@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.21.1](https://github.com/The-Vibe-Company/quivr/compare/v2.21.0...v2.21.1) (2026-12-05)
+
+
+### Performance Improvements
+
+* **catalog:** browse filtered records with Weaviate keysets ([#4312](https://github.com/The-Vibe-Company/quivr/issues/4312)) ([e1cda45](https://github.com/The-Vibe-Company/quivr/commit/e1cda459d63e002d6a65839a80ccd86cc181c736))
+* **postgres:** compact facet postings and serve modality snapshots ([#4313](https://github.com/The-Vibe-Company/quivr/issues/4313)) ([e90b878](https://github.com/The-Vibe-Company/quivr/commit/e90b878e7b70b8b0ed82522f3bcc9b1e34ca6379))
+* **postgres:** eliminate redundant PG round trips in count, facets, and catalog control paths ([#4309](https://github.com/The-Vibe-Company/quivr/issues/4309)) ([81c2c2f](https://github.com/The-Vibe-Company/quivr/commit/81c2c2fae18cd3281bee2a05445027e0048546f2))
+* **postgres:** offload large version metadata ([#4314](https://github.com/The-Vibe-Company/quivr/issues/4314)) ([7f8f09c](https://github.com/The-Vibe-Company/quivr/commit/7f8f09c90e4ea1ec4a9083cc4c70ff3590fd8038))
+* **postgres:** replace segments_lead index with segmentations.lead_segment_id, set HOT fillfactor, and raise change_events prune throughput ([#4307](https://github.com/The-Vibe-Company/quivr/issues/4307)) ([acafa45](https://github.com/The-Vibe-Company/quivr/commit/acafa457eb4615d9809125d9d706d97d00190a74))
+* **retrieval:** deduplicate delegated visibility checks, coverage cache, and media rechecks ([#4306](https://github.com/The-Vibe-Company/quivr/issues/4306)) ([1abcc01](https://github.com/The-Vibe-Company/quivr/commit/1abcc01d4e2cc52c0091e68628c15cb85c9cbcea))
+* **retrieval:** fence projected passage hydration in postgres ([#4311](https://github.com/The-Vibe-Company/quivr/issues/4311)) ([0c3cc6d](https://github.com/The-Vibe-Company/quivr/commit/0c3cc6d719cbc488cad6892f3744530932be68ed))
+* **weaviate:** enable PathSeer and centered RQ-4 ([#4310](https://github.com/The-Vibe-Company/quivr/issues/4310)) ([dfbc3e6](https://github.com/The-Vibe-Company/quivr/commit/dfbc3e6a38212f0aa63ed05212a4649929b1b869))
+* **weaviate:** use native GroupBy on dense search, disable wasted full-text filter indexes, and enable number range filters ([#4305](https://github.com/The-Vibe-Company/quivr/issues/4305)) ([2ff44b9](https://github.com/The-Vibe-Company/quivr/commit/2ff44b9a8c26209e005357874d2efef0c68ffdf7))
+
 ## [2.21.0](https://github.com/The-Vibe-Company/quivr/compare/v2.20.1...v2.21.0) (2026-12-05)
 
 
