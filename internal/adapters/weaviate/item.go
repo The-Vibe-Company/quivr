@@ -2364,6 +2364,9 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 			if !errors.Is(err, errGroupByUnavailable) {
 				return byVersion, err
 			}
+			if smallSemantic {
+				startDepth = fetched
+			}
 		}
 	}
 	// The passages of a depth are the best first of a deeper request, so one
@@ -2381,13 +2384,14 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		fetched = unfilteredPassageScan
 		bySegment := branch
 		bySegment.groupBy = "segmentId"
-		bySegment.groupCount = limit + 2
+		bySegment.groupCount = min(fetched, limit+2)
 		rows, err = s.searchRankedPassages(ctx, collection, bySegment, where, fetched)
-		if errors.Is(err, errGroupByUnavailable) {
-			rows, err = s.searchRows(ctx, collection, branch, where, searchOrder{}, fetched, true, false)
-		} else {
-			startDepth = bySegment.groupCount
+		cappedTie := err == nil && bySegment.groupCount < fetched &&
+			len(rows) == bySegment.groupCount && groupedCutoffTies(rows, limit)
+		if errors.Is(err, errGroupByUnavailable) || cappedTie {
+			rows, err = s.searchRankedPassages(ctx, collection, branch, where, fetched)
 		}
+		startDepth = fetched
 	} else {
 		rows, err = s.searchRankedPassages(ctx, collection, branch, where, fetched)
 	}
@@ -2420,6 +2424,10 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 // range, so other requests keep every version in the ladder's final window.
 func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int, smallSemantic bool) (map[candidateID]content.Candidate, error) {
 	branch.groupBy = "versionId"
+	if smallSemantic {
+		// A runner-up lets us detect ties hidden by one passage per group.
+		branch.groupSize = 2
+	}
 	// A short group reply can represent a full page of passages; continue
 	// the ladder until enough versions are found or the budget is exhausted.
 	for ; ; depth = min(maxDepth, depth*2) {
@@ -2430,6 +2438,9 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 		rows, err := s.searchRankedPassages(ctx, collection, branch, where, depth)
 		if err != nil {
 			return nil, err
+		}
+		if smallSemantic && len(rows) == branch.groupCount && groupedCutoffTies(rows, limit) {
+			return nil, errGroupByUnavailable
 		}
 		dense := make(map[candidateID]content.Candidate, len(rows))
 		var scores map[float64]bool
@@ -2452,6 +2463,23 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 			return dense, nil
 		}
 	}
+}
+
+// A full native reply can omit groups tied at its worst distance. If that
+// distance reaches the requested cutoff, order the raw passages in Go.
+func groupedCutoffTies(rows []itemRow, limit int) bool {
+	worst := 1 - *rows[0].Additional.Distance
+	ties := 0
+	for _, row := range rows {
+		score := 1 - *row.Additional.Distance
+		if score < worst {
+			worst, ties = score, 0
+		}
+		if score == worst {
+			ties++
+		}
+	}
+	return len(rows)-ties < limit
 }
 
 func fuseItems(sparse, dense map[candidateID]content.Candidate, alpha float64, fusion string, grouped bool) []content.Candidate {

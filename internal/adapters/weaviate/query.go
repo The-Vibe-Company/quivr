@@ -233,6 +233,7 @@ type searchBranch struct {
 	match      *retrieval.KeywordMatch
 	groupBy    string
 	groupCount int
+	groupSize  int
 }
 
 // errKeywordMatch rejects a keyword match Weaviate cannot apply as asked.
