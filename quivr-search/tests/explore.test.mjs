@@ -1922,6 +1922,7 @@ test("Explorer page runs corpus() concurrently with search() and avoids duplicat
 });
 
 test("Explorer resumes a split modality listing through empty upstream pages without reordering corpora", async () => {
+  const metadata = [{ field: "desk", any_of: ["news"] }];
   let unavailableReads = 0;
   const missing = { corpus_id: "unmapped", fields: ["desk"] };
   const excluded = [missing, { corpus_id: "unavailable", reason: "unavailable", fields: [] }];
@@ -1931,6 +1932,7 @@ test("Explorer resumes a split modality listing through empty upstream pages wit
         const query = new URL(path, "http://local").searchParams;
         const corpus = query.get("corpus_ids");
         assert.equal(query.get("modality"), "image");
+        assert.deepEqual(JSON.parse(query.get("metadata")), metadata);
         if (corpus.includes(",")) return { status: 422, data: { code: "filter_too_broad" } };
         if (corpus === "unmapped") return { status: 200, data: { items: [], excluded_corpora: [missing] } };
         if (corpus === "unavailable") {
@@ -1956,7 +1958,7 @@ test("Explorer resumes a split modality listing through empty upstream pages wit
   });
   const params = new URLSearchParams({
     modality: "image",
-    metadata: JSON.stringify([{ field: "desk", any_of: ["news"] }]),
+    metadata: JSON.stringify(metadata),
   });
   const first = await explorer.page(params);
   assert.deepEqual(first.items, []);

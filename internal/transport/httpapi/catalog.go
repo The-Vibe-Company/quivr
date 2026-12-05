@@ -241,7 +241,7 @@ func (a *API) listRecords(w http.ResponseWriter, r *http.Request, s corpus.Scope
 			p.AfterAcceptedAt = position.AcceptedAt
 		}
 		var next string
-		if position.VersionID != "" {
+		if position.VersionID != "" && (len(query.Metadata) > 0 || query.Modality != "") {
 			p.Version, p.AfterVersion = 4, position.VersionID
 			p.Bucket = catalogBucket(p.Order, p.AfterAcceptedAt)
 			next, _ = pagetoken.Seal(a.CursorKey, recordPageDomain, p)

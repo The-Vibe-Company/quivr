@@ -258,11 +258,7 @@ func (s Service) BrowseRecordsAcross(ctx context.Context, scope corpus.Scope, id
 	}
 	records = records[:q.Limit-1]
 	last := records[len(records)-1]
-	next := &CatalogPosition{RecordID: last.ID, AcceptedAt: last.CurrentAcceptedAt}
-	if len(q.Metadata) > 0 || q.Modality != "" {
-		next.VersionID = last.CurrentVersionID
-	}
-	return records, next, nil
+	return records, &CatalogPosition{RecordID: last.ID, VersionID: last.CurrentVersionID, AcceptedAt: last.CurrentAcceptedAt}, nil
 }
 
 const (
