@@ -87,11 +87,11 @@ func TestFacetRequestAuthorizationAndRouting(t *testing.T) {
 	}
 	// A fast request names each routed Corpus's filter fields, which a
 	// snapshot counts, and relays how its counts were made.
-	fast := call(catalogReader, `{"corpus_ids":["corpus_a","corpus_b"],"fields":[{"field":"metadata.language"}],"accuracy":"fast"}`, 200)
+	fast := call(catalogReader, `{"corpus_ids":["corpus_a","corpus_b"],"fields":[{"field":"metadata.language"}],"accuracy":"fast","modality":"image"}`, 200)
 	if fast["as_of"] != "2026-10-09T03:00:00Z" || fast["approximate"] != true || fast["sample_fraction"] != 0.25 {
 		t.Fatalf("fast markers: %v", fast)
 	}
-	if declared := storage.query.Declared["corpus_a"]; !storage.query.Fast || len(declared) != len(corpus.CommonFilterFields())+1 || declared[len(declared)-1] != (content.FacetField{Field: "rating", Type: "number"}) {
+	if declared := storage.query.Declared["corpus_a"]; storage.query.Modality != "image" || !storage.query.Fast || len(declared) != len(corpus.CommonFilterFields())+1 || declared[len(declared)-1] != (content.FacetField{Field: "rating", Type: "number"}) {
 		t.Fatalf("fast request: %#v", storage.query)
 	}
 	custom := `{"corpus_ids":["corpus_a","corpus_b"],"fields":[{"field":"rating"}],"filter":{"metadata":[{"field":"metadata.language","any_of":["en"]}],"source_namespaces":["source"]}}`
@@ -110,6 +110,7 @@ func TestFacetRequestAuthorizationAndRouting(t *testing.T) {
 		status int
 	}{
 		{`{"corpus_ids":[],"fields":[{"field":"metadata.language"}]}`, 422},
+		{`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language"}],"modality":"unsupported"}`, 422},
 		{`{"corpus_ids":["corpus_a","corpus_a"],"fields":[{"field":"metadata.language"}]}`, 422},
 		{`{"corpus_ids":["corpus_a"],"fields":[]}`, 422},
 		{`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language","limit":101}]}`, 422},

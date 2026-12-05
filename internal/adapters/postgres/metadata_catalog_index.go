@@ -71,6 +71,13 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	if len(q.CorpusIDs) == 0 {
 		q.CorpusIDs = []string{corpusID}
 	}
+	// A modality-only caller does not need metadata mappings to use the
+	// bounded window. The modality predicate resolves the served route.
+	if len(q.FilterRoutes) == 0 && len(q.Metadata) == 0 && q.Modality != "" {
+		for _, id := range q.CorpusIDs {
+			q.FilterRoutes = append(q.FilterRoutes, content.CatalogFilterRoute{CorpusID: id})
+		}
+	}
 	result = []content.Record{}
 	seen := map[string]bool{}
 	for _, id := range q.CorpusIDs {
@@ -173,22 +180,24 @@ func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org,
 	if err != nil || complete {
 		return page, err
 	}
-	ready, err := checkFilterValuesReady(pool, org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
-		return metadataScan(ctx, tx, sql, args, dest...)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if ready {
-		// Each filter owns at most one bounded anchor. A broad first predicate
-		// cannot consume the next predicate's allowance (up to 16 per Corpus).
-		for _, filter := range route.Filters {
-			versions, complete, err := metadataAnchor(ctx, tx, org, id, route.GenerationID, filter)
-			if err != nil {
-				return nil, err
-			}
-			if complete {
-				return metadataCandidatePage(ctx, tx, org, id, q, versions)
+	if len(route.Filters) > 0 {
+		ready, err := checkFilterValuesReady(pool, org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
+			return metadataScan(ctx, tx, sql, args, dest...)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			// Each filter owns at most one bounded anchor. A broad first predicate
+			// cannot consume the next predicate's allowance (up to 16 per Corpus).
+			for _, filter := range route.Filters {
+				versions, complete, err := metadataAnchor(ctx, tx, org, id, route.GenerationID, filter)
+				if err != nil {
+					return nil, err
+				}
+				if complete {
+					return metadataCandidatePage(ctx, tx, org, id, q, versions)
+				}
 			}
 		}
 	}
@@ -196,6 +205,7 @@ func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org,
 	for size := 1024; scanned < metadataOrderedLimit; size *= 2 {
 		window := q
 		window.AfterID = last.ID
+		window.AfterVersionID = ""
 		window.AfterAcceptedAt = last.CurrentAcceptedAt
 		window.Limit = q.Limit - len(page)
 		count := min(size, metadataOrderedLimit-scanned)
@@ -217,12 +227,13 @@ func metadataOrderedWindow(ctx context.Context, tx pgx.Tx, org, id string, q con
 	args := []any{org, id}
 	unfiltered := q
 	unfiltered.Metadata = nil
+	unfiltered.Modality = ""
 	where := catalogRange(unfiltered, &args)
 	cursor, order := catalogCursor(q, &args)
 	where += cursor + visibilityPredicate(ctx, &args, "records")
 	args = append(args, size)
 	limit := fmt.Sprintf("$%d", len(args))
-	matched := catalogMetadataDates(q, &args, true)
+	matched := catalogMetadataDates(q, &args, true) + catalogModality(q.Modality, &args)
 	sql := `WITH records AS MATERIALIZED (SELECT organization,` + catalogColumns + ` FROM records WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ` + limit + `)
  SELECT ` + catalogColumns + `, (true` + matched + `) AS matched FROM records ORDER BY ` + order
 	results, err := metadataStatement(ctx, tx, sql, args...)

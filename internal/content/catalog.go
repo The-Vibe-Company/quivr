@@ -20,17 +20,20 @@ const (
 type CatalogFilterRoute struct {
 	CorpusID     string
 	GenerationID string
+	Generation   Generation `json:"-"`
 	Filters      []corpus.TypedFilter
 }
 
 type RecordQuery struct {
 	CorpusIDs       []string
 	Metadata        []corpus.MetadataFilter
+	Modality        string
 	FilterRoutes    []CatalogFilterRoute
 	Order           RecordOrder
 	AcceptedAfter   *time.Time
 	AcceptedBefore  *time.Time
 	AfterID         string
+	AfterVersionID  string
 	AfterAcceptedAt *time.Time
 	Limit           int
 }
@@ -147,6 +150,9 @@ func (s Service) Records(ctx context.Context, scope corpus.Scope, corpusID strin
 			return nil, err
 		}
 	}
+	if !ValidModality(q.Modality) {
+		return nil, ErrInvalid
+	}
 	q.CorpusIDs = []string{corpusID}
 	return s.Catalog.Records(ctx, scope.Organization, corpusID, q)
 }
@@ -175,16 +181,137 @@ func (s Service) RecordsAcross(ctx context.Context, scope corpus.Scope, ids []st
 // RecordsAcrossRouted can prepare metadata filters from the same batch that
 // checked the Corpora. A nil route map leaves routing to the caller.
 func (s Service) RecordsAcrossRouted(ctx context.Context, scope corpus.Scope, ids []string, q RecordQuery, router CatalogRouter, prepare func(map[string]CatalogCorpus) (RecordQuery, error)) ([]Record, error) {
-	routes, err := s.authorizeCatalogCorpora(ctx, scope, ids, router)
+	q, err := s.prepareCatalog(ctx, scope, ids, q, router, prepare)
 	if err != nil {
 		return nil, err
+	}
+	return s.Catalog.Records(ctx, scope.Organization, ids[0], q)
+}
+
+func (s Service) prepareCatalog(ctx context.Context, scope corpus.Scope, ids []string, q RecordQuery, router CatalogRouter, prepare func(map[string]CatalogCorpus) (RecordQuery, error)) (RecordQuery, error) {
+	routes, err := s.authorizeCatalogCorpora(ctx, scope, ids, router)
+	if err != nil {
+		return q, err
 	}
 	if prepare != nil {
 		q, err = prepare(routes)
 		if err != nil {
-			return nil, err
+			return q, err
 		}
 	}
+	if !ValidModality(q.Modality) {
+		return q, ErrInvalid
+	}
 	q.CorpusIDs = ids
-	return s.Catalog.Records(ctx, scope.Organization, ids[0], q)
+	return q, nil
+}
+
+// CatalogPosition is an exclusive seek key. A nil date marks an undated
+// position in acceptance order. An empty RecordID starts at the first item.
+type CatalogPosition struct {
+	RecordID, VersionID string
+	AcceptedAt          *time.Time
+}
+
+type CatalogCandidate struct {
+	CatalogPosition
+	CorpusID, GenerationID string
+}
+
+type CatalogSeek func(context.Context, CatalogPosition, int) ([]CatalogCandidate, error)
+
+type CatalogIndex interface {
+	OpenCatalogBrowse(context.Context, corpus.Scope, RecordQuery) (CatalogSeek, error)
+}
+
+type CatalogFence interface {
+	FenceCatalog(context.Context, string, []CatalogCandidate) (map[int]Record, error)
+}
+
+type RoutedCatalog struct {
+	RecordCatalog
+	Index CatalogIndex
+	Fence CatalogFence
+}
+
+// BrowseRecordsAcross authorizes and prepares a page before opening its
+// candidate index. The canonical catalog also understands the seek position
+// so an unavailable index can fall back at any page boundary.
+func (s Service) BrowseRecordsAcross(ctx context.Context, scope corpus.Scope, ids []string, q RecordQuery, router CatalogRouter, prepare func(map[string]CatalogCorpus) (RecordQuery, error)) ([]Record, *CatalogPosition, error) {
+	q, err := s.prepareCatalog(ctx, scope, ids, q, router, prepare)
+	if err != nil {
+		return nil, nil, err
+	}
+	if q.Limit < 1 {
+		return nil, nil, ErrInvalid
+	}
+	if catalog, ok := s.Catalog.(RoutedCatalog); ok && (len(q.Metadata) > 0 || q.Modality != "") && len(q.FilterRoutes) > 0 {
+		records, next, fallback, err := catalog.browse(ctx, scope, q)
+		if !fallback || ctx.Err() != nil {
+			return records, next, err
+		}
+	}
+	q.Limit++
+	records, err := s.Catalog.Records(ctx, scope.Organization, ids[0], q)
+	if err != nil || len(records) < q.Limit {
+		return records, nil, err
+	}
+	records = records[:q.Limit-1]
+	last := records[len(records)-1]
+	return records, &CatalogPosition{RecordID: last.ID, VersionID: last.CurrentVersionID, AcceptedAt: last.CurrentAcceptedAt}, nil
+}
+
+const (
+	catalogRefillBatches = 4
+	// Leave time within the HTTP route's deadline for a canonical fallback
+	// after a slow schema read, visibility prefilter, or range seek.
+	catalogIndexBudget = 3 * time.Second
+)
+
+func (c RoutedCatalog) browse(ctx context.Context, scope corpus.Scope, q RecordQuery) ([]Record, *CatalogPosition, bool, error) {
+	indexCtx, cancel := context.WithTimeout(ctx, catalogIndexBudget)
+	defer cancel()
+	seek, err := c.Index.OpenCatalogBrowse(indexCtx, scope, q)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	position := CatalogPosition{RecordID: q.AfterID, VersionID: q.AfterVersionID, AcceptedAt: q.AfterAcceptedAt}
+	admitted := make([]CatalogCandidate, 0, q.Limit)
+	records := make([]Record, 0, q.Limit)
+	for range catalogRefillBatches {
+		remaining := q.Limit - len(admitted)
+		window, err := seek(indexCtx, position, remaining+1)
+		if err != nil {
+			return nil, nil, true, err
+		}
+		more := len(window) > remaining
+		window = window[:min(len(window), remaining)]
+		if len(window) > 0 {
+			position = window[len(window)-1].CatalogPosition
+		}
+		// Recheck earlier admissions in the same snapshot as the refill.
+		// This is the final authorization read after the asynchronous seek.
+		batch := append(admitted, window...)
+		fenced, err := c.Fence.FenceCatalog(ctx, scope.Organization, batch)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		admitted = admitted[:0]
+		records = records[:0]
+		seen := make(map[string]bool, len(fenced))
+		for i, hit := range batch {
+			if r, ok := fenced[i]; ok && !seen[r.ID] {
+				records = append(records, r)
+				admitted = append(admitted, hit)
+				seen[r.ID] = true
+			}
+		}
+		if !more {
+			return records, nil, false, nil
+		}
+		if len(records) == q.Limit {
+			break
+		}
+	}
+	return records, &position, false, nil
 }

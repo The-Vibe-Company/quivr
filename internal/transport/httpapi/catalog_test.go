@@ -347,3 +347,88 @@ func (c *memoryCatalog) RecordCount(ctx context.Context, org, id string, q conte
 func (c *memoryCatalog) CorpusStats(context.Context, string, string, content.CorpusStatsQuery) (content.CorpusStats, error) {
 	return content.CorpusStats{}, content.ErrUnsupported
 }
+
+// A projection may contain a run of revoked entries. The page budget can
+// leave a continuation even when none of those entries may be disclosed.
+func TestFilteredCatalogCursorConcealsRejectedPositions(t *testing.T) {
+	index := &catalogCursorFixture{}
+	routes := &facetRouting{generations: map[string]content.Generation{
+		"corpus_a": {ID: "generation_a", MetadataProjected: true},
+	}}
+	keys := map[string]corpus.Scope{
+		catalogReader: {Organization: "org_a", Actions: []string{"content:read"}, Corpora: []string{"*"}},
+	}
+	h, err := httpapi.New(knownCorpora{}, content.Service{Catalog: content.RoutedCatalog{
+		RecordCatalog: &memoryCatalog{}, Index: index, Fence: index,
+	}}, retrieval.Service{Routing: routes}, uploads.Service{}, keys, catalogCursorKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(h)
+	defer s.Close()
+	path := "/v0/records?corpus_id=corpus_a&order=accepted_at_desc&limit=1&modality=image"
+	first := getJSON(t, s, path, catalogReader, 200)
+	if len(first["items"].([]any)) != 0 {
+		t.Fatal("rejected candidate returned", first)
+	}
+	token, ok := first["next_page_cursor"].(string)
+	if !ok {
+		t.Fatal("expected continuation after a bounded empty page", first)
+	}
+	for _, part := range strings.Split(token, ".") {
+		raw, _ := base64.RawURLEncoding.DecodeString(part)
+		if strings.Contains(string(raw), "private_") {
+			t.Fatal("continuation contains a readable rejected identity")
+		}
+	}
+	next := path + "&page_cursor=" + url.QueryEscape(token)
+	tampered := []byte(token)
+	if tampered[len(tampered)-2] == 'a' {
+		tampered[len(tampered)-2] = 'b'
+	} else {
+		tampered[len(tampered)-2] = 'a'
+	}
+	if got := getJSON(t, s, path+"&page_cursor="+url.QueryEscape(string(tampered)), catalogReader, 422); got["code"] != "invalid_cursor" {
+		t.Fatal(got)
+	}
+	if got := getJSON(t, s, strings.Replace(next, "modality=image", "modality=text", 1), catalogReader, 409); got["code"] != "cursor_scope_changed" {
+		t.Fatal(got)
+	}
+	second := getJSON(t, s, next, catalogReader, 200)
+	rows := second["items"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["record_id"] != "visible" || second["next_page_cursor"] != nil {
+		t.Fatal("continuation did not resume past rejected positions", second)
+	}
+	routes.generations["corpus_a"] = content.Generation{ID: "generation_b", MetadataProjected: true}
+	if got := getJSON(t, s, next, catalogReader, 409); got["code"] != "cursor_scope_changed" {
+		t.Fatal(got)
+	}
+}
+
+type catalogCursorFixture struct{}
+
+func (*catalogCursorFixture) OpenCatalogBrowse(context.Context, corpus.Scope, content.RecordQuery) (content.CatalogSeek, error) {
+	ids := []string{"private_4", "private_3", "private_2", "private_1", "visible"}
+	return func(_ context.Context, after content.CatalogPosition, limit int) ([]content.CatalogCandidate, error) {
+		var out []content.CatalogCandidate
+		for _, id := range ids {
+			if after.RecordID == "" || id < after.RecordID || id == "visible" {
+				out = append(out, content.CatalogCandidate{CatalogPosition: content.CatalogPosition{RecordID: id, VersionID: id + "_v"}})
+			}
+			if len(out) == limit {
+				break
+			}
+		}
+		return out, nil
+	}, nil
+}
+
+func (*catalogCursorFixture) FenceCatalog(_ context.Context, _ string, hits []content.CatalogCandidate) (map[int]content.Record, error) {
+	out := make(map[int]content.Record)
+	for i, hit := range hits {
+		if hit.RecordID == "visible" {
+			out[i] = content.Record{ID: hit.RecordID, CurrentVersionID: hit.VersionID, Source: content.Source{CorpusID: "corpus_a", Namespace: "fixture", RecordKey: "visible"}}
+		}
+	}
+	return out, nil
+}

@@ -435,7 +435,8 @@ func TestBulkPreparedPublicationKeepsMaterializationFallback(t *testing.T) {
 		if scenario.deadline {
 			provider.deadlineFailures = 2
 		}
-		search := retrieval.Service{Routing: stores, Content: contents, Projection: preparedProjection{}}
+		projection := &preparedProjection{}
+		search := retrieval.Service{Routing: stores, Content: contents, Projection: projection}
 		processor := processing.Service{Content: contents, Routing: stores, Retrieval: search, Plugin: &processing.PluginDeriver{Content: contents, Plugin: provider}}
 		done := make(chan error, 1)
 		go func() { done <- processor.Run(batch, org, r.ID) }()
@@ -485,6 +486,13 @@ func TestBulkPreparedPublicationKeepsMaterializationFallback(t *testing.T) {
 			}
 		} else if v.Availability.State != "retrieval_ready" || v.Steps.Enriched != nil {
 			t.Fatalf("healthy baseline not ready before vectors: %+v", v)
+		}
+		if !fails && !scenario.race && !scenario.deadline {
+			if len(projection.acceptanceTimes) == 0 || projection.acceptanceTimes[0] == nil ||
+				v.AcceptedAt == nil || !projection.acceptanceTimes[0].Equal(*v.AcceptedAt) {
+				t.Fatalf("prepared projection acceptance times %v differ from canonical Version %s at %v",
+					projection.acceptanceTimes, v.ID, v.AcceptedAt)
+			}
 		}
 		if scenario.deadline {
 			// The dependency reports budget exhaustion in both prepared and
@@ -539,13 +547,14 @@ func (p *preparedProvider) SegmentAndEmbed(ctx context.Context, _, _ string, v c
 	return []processing.PluginSegment{{SegmentInput: content.SegmentInput{PartKey: "body", End: len([]rune(v.Manifest.Parts[0].Content.Text))}}}, nil
 }
 
-type preparedProjection struct{}
+type preparedProjection struct{ acceptanceTimes []*time.Time }
 
 func (preparedProjection) Search(context.Context, []retrieval.Route, corpus.Scope, retrieval.Request) ([]content.Candidate, error) {
 	return nil, errors.New("search dependency disabled")
 }
 
-func (preparedProjection) Publish(context.Context, content.Generation, string, string, string, content.Version, content.Segmentation) error {
+func (p *preparedProjection) Publish(_ context.Context, _ content.Generation, _, _, _ string, v content.Version, _ content.Segmentation) error {
+	p.acceptanceTimes = append(p.acceptanceTimes, v.AcceptedAt)
 	return nil
 }
 func (preparedProjection) PublishEmbeddings(context.Context, content.Generation, string, []content.EmbeddingData) error {

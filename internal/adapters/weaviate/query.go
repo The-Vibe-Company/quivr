@@ -78,6 +78,12 @@ func graphOperator(op pb.Filters_Operator) string {
 		return "Not"
 	case pb.Filters_OPERATOR_CONTAINS_ANY:
 		return "ContainsAny"
+	case pb.Filters_OPERATOR_GREATER_THAN:
+		return "GreaterThan"
+	case pb.Filters_OPERATOR_LESS_THAN:
+		return "LessThan"
+	case pb.Filters_OPERATOR_IS_NULL:
+		return "IsNull"
 	case pb.Filters_OPERATOR_GREATER_THAN_EQUAL:
 		return "GreaterThanEqual"
 	case pb.Filters_OPERATOR_LESS_THAN_EQUAL:

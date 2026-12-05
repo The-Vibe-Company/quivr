@@ -371,14 +371,14 @@ test("one field is counted alone, once, fast when asked, and says how its counts
     await assert.rejects(ask(params), (error) => error.status === 422, JSON.stringify(params));
 });
 
-// Textes counts texts only (?modality=text), as its list shows them; a source
-// type picked stays as picked, and without a mode nothing is scoped.
-test("facets scope Textes counts to text source types, keeping a source type picked", async () => {
+test("facets send native modality alongside explicit predicates and retry on older engines", async () => {
   const sent = [];
+  let legacy = false;
   const explorer = createExplorer({
     upstream: async (path, method, body) => {
       if (path !== "/v0/facets") return { status: 200, data: { name: "Example corpus", effective_retrieval: { fields: [] } } };
-      sent.push(body.filter?.metadata || []);
+      sent.push([body.modality, body.filter?.metadata || []]);
+      if (legacy && body.modality) return { status: 422, data: { code: "invalid_schema" } };
       return { status: 200, data: { items: body.fields.map((f) => ({ field: f.field, buckets: [at("fr", 2)] })) } };
     },
     picked: async () => ["c1"],
@@ -394,7 +394,11 @@ test("facets scope Textes counts to text source types, keeping a source type pic
   await ask({ modality: "text", metadata: JSON.stringify([picked]) });
   await ask({});
   await ask({ modality: "all", metadata: JSON.stringify([desk]) });
-  assert.deepEqual(sent, [[texts], [desk, texts], [picked], [], [desk]]);
+  assert.deepEqual(sent, [["text", []], ["text", [desk]], ["text", [picked]], [undefined, []], [undefined, [desk]]]);
+
+  legacy = true;
+  await ask({ modality: "text", metadata: JSON.stringify([desk]) });
+  assert.deepEqual(sent.slice(-2), [["text", [desk]], [undefined, [desk, texts]]]);
   await assert.rejects(ask({ modality: "audio" }), (error) => error.status === 422);
 });
 
@@ -1123,15 +1127,16 @@ test("Explorer modality=image search searches a corpus again once its background
 });
 
 test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_unavailable via split cursor and scans legacy corpora", async () => {
-  const imageBrowseMetadata = [];
+  const imageBrowse = [];
   const explorer = createExplorer({
     upstream: async (path) => {
       if (path.startsWith("/v0/records?")) {
         const url = new URL(path, "http://local");
         const cids = url.searchParams.get("corpus_ids");
         const metadata = JSON.parse(url.searchParams.get("metadata") || "[]");
-        imageBrowseMetadata.push({ cids, metadata });
-        assert.deepEqual(metadata, [{ field: "metadata.source_type", any_of: ["image", "photo"] }]);
+        imageBrowse.push(cids);
+        assert.equal(url.searchParams.get("modality"), "image");
+        assert.deepEqual(metadata, []);
         if (cids.includes("archive")) {
           return { status: 422, data: { code: "filter_too_broad" } };
         }
@@ -1163,7 +1168,7 @@ test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_u
   });
 
   const page = await explorer.page(new URLSearchParams({ modality: "image" }));
-  assert.ok(imageBrowseMetadata.length >= 4);
+  assert.ok(imageBrowse.length >= 4);
   assert.deepEqual(page.items.map((i) => i.record_id), ["rec_new", "rec_old"]);
   assert.deepEqual(page.excluded_corpora, [
     { corpus_id: "archive", fields: [], reason: "filter_too_broad" },
@@ -1178,7 +1183,9 @@ test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_u
         const url = new URL(path, "http://local");
         const hasMetadata = url.searchParams.has("metadata");
         const parsedMeta = hasMetadata ? JSON.parse(url.searchParams.get("metadata")) : null;
-        legacyCalls.push({ hasMetadata, metadata: parsedMeta });
+        const modality = url.searchParams.get("modality");
+        legacyCalls.push({ modality, metadata: parsedMeta });
+        if (modality) return { status: 422, data: { code: "invalid_query" } };
         if (hasMetadata) {
           return { status: 422, data: { code: "metadata_filter_unavailable" } };
         }
@@ -1199,8 +1206,9 @@ test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_u
   });
   const scanned = await legacyBrowse.page(new URLSearchParams({ modality: "image" }));
   assert.deepEqual(legacyCalls, [
-    { hasMetadata: true, metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }] },
-    { hasMetadata: false, metadata: null },
+    { modality: "image", metadata: null },
+    { modality: null, metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }] },
+    { modality: null, metadata: null },
   ]);
   assert.deepEqual(scanned.items.map((i) => i.record_id), ["rec_img"]);
   assert.equal("bounded" in scanned, false);
@@ -1210,7 +1218,7 @@ test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_u
     upstream: async (path) => {
       if (path.startsWith("/v0/records?")) {
         const url = new URL(path, "http://local");
-        if (url.searchParams.has("metadata")) {
+        if (url.searchParams.get("modality") === "image") {
           return { status: 422, data: { code: "filter_too_broad" } };
         }
         return {
@@ -1237,7 +1245,7 @@ test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_u
   ]);
 });
 
-test("Explorer modality=text keeps text source_type filtering with per-corpus isolation for search and browse", async () => {
+test("Explorer modality=text keeps per-corpus isolation for search and sends native text modality for browse", async () => {
   const searchCalls = [];
   const browseCalls = [];
   const explorer = createExplorer({
@@ -1257,7 +1265,8 @@ test("Explorer modality=text keeps text source_type filtering with per-corpus is
         const cids = url.searchParams.get("corpus_ids");
         const metadata = JSON.parse(url.searchParams.get("metadata") || "[]");
         browseCalls.push({ cids, metadata });
-        assert.ok(metadata.some((p) => p.field === "metadata.source_type" && p.any_of.includes("article")));
+        assert.equal(url.searchParams.get("modality"), "text");
+        assert.deepEqual(metadata, []);
         if (cids.includes("broken")) {
           return { status: 422, data: { code: "filter_too_broad" } };
         }
@@ -1351,7 +1360,7 @@ test("Explorer modality=image browse recovers images via bounded page-1 scan new
       if (path.startsWith("/v0/records?")) {
         const url = new URL(path, "http://local");
         const cids = url.searchParams.get("corpus_ids");
-        if (url.searchParams.has("metadata")) {
+        if (url.searchParams.get("modality") === "image") {
           return { status: 422, data: { code: "filter_too_broad" } };
         }
         if (cids === "photos_old") {
@@ -1910,4 +1919,55 @@ test("Explorer page runs corpus() concurrently with search() and avoids duplicat
     (err) => err.status === 422 && err.code === "filter_too_broad",
   );
   assert.equal(corpusAborted, true, "failing search must abort orphaned in-flight corpus read");
+});
+
+test("Explorer resumes a split modality listing through empty upstream pages without reordering corpora", async () => {
+  const metadata = [{ field: "desk", any_of: ["news"] }];
+  let unavailableReads = 0;
+  const missing = { corpus_id: "unmapped", fields: ["desk"] };
+  const excluded = [missing, { corpus_id: "unavailable", reason: "unavailable", fields: [] }];
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?")) {
+        const query = new URL(path, "http://local").searchParams;
+        const corpus = query.get("corpus_ids");
+        assert.equal(query.get("modality"), "image");
+        assert.deepEqual(JSON.parse(query.get("metadata")), metadata);
+        if (corpus.includes(",")) return { status: 422, data: { code: "filter_too_broad" } };
+        if (corpus === "unmapped") return { status: 200, data: { items: [], excluded_corpora: [missing] } };
+        if (corpus === "unavailable") {
+          unavailableReads++;
+          return { status: 503, data: { code: "unavailable" } };
+        }
+        if (corpus === "first") {
+          const cursor = Number(query.get("page_cursor"));
+          if (cursor < 4) return { status: 200, data: { items: [], next_page_cursor: String(cursor + 1) } };
+          return { status: 200, data: { items: [imageRecord("rec_new", "first")] } };
+        }
+        return { status: 200, data: { items: [imageRecord("rec_old", "second")] } };
+      }
+      if (path === "/v0/records/rec_old/versions/ver_rec_old")
+        return { status: 200, data: imageVersion("rec_old", "Old photo", "2026-10-04T08:00:00Z") };
+      if (path === "/v0/records/rec_new/versions/ver_rec_new")
+        return { status: 200, data: imageVersion("rec_new", "New photo", "2026-10-05T08:00:00Z") };
+      return { status: 200, data: { effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["first", "second", "unavailable", "unmapped"],
+    demo: () => "first",
+    history: { note() {}, of: () => [] },
+  });
+  const params = new URLSearchParams({
+    modality: "image",
+    metadata: JSON.stringify(metadata),
+  });
+  const first = await explorer.page(params);
+  assert.deepEqual(first.items, []);
+  assert.ok(first.next_cursor);
+  assert.deepEqual(first.excluded_corpora, excluded);
+  params.set("cursor", first.next_cursor);
+  const next = await explorer.page(params);
+  assert.deepEqual(idsOf(next), ["rec_new", "rec_old"]);
+  assert.equal(next.next_cursor, undefined);
+  assert.deepEqual(next.excluded_corpora, excluded);
+  assert.equal(unavailableReads, 1);
 });

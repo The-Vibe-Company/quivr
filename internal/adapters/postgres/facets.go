@@ -19,6 +19,9 @@ var _ content.FacetReader = RecordStore{}
 // CountFacets aggregates current eligible Record Versions in one statement,
 // so every field sees the same snapshot. Arrays count documents, not members.
 func (s RecordStore) CountFacets(ctx context.Context, org string, q content.FacetQuery) ([]content.Facet, error) {
+	if err := q.ResolveModality(); err != nil {
+		return nil, err
+	}
 	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
 		return decodeFacets(q.Fields, make([][]rawBucket, len(q.Fields)))
 	}

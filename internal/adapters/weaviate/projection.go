@@ -611,7 +611,7 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 	for _, name := range []string{"title", "body", lexicalProperty} {
 		properties = append(properties, searchable(name))
 	}
-	schema := map[string]any{"class": collection, "properties": properties, "vectorConfig": map[string]any{legacyVector: vectorConfig("cosine", s.DefaultIndex)}, "invertedIndexConfig": map[string]any{"stopwords": map[string]any{"preset": "none"}}, "replicationConfig": map[string]any{"factor": 1}}
+	schema := map[string]any{"class": collection, "properties": properties, "vectorConfig": map[string]any{legacyVector: vectorConfig("cosine", s.DefaultIndex)}, "invertedIndexConfig": map[string]any{"stopwords": map[string]any{"preset": "none"}, "indexNullState": true}, "replicationConfig": map[string]any{"factor": 1}}
 	if collection == InitialCollection {
 		// A read already admitted before archive may still reach its shard.
 		// Canonical routing rejects new reads while the Corpus is archived.
@@ -1174,6 +1174,9 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				// Objects a previous binary wrote may lack properties added
 				// since; their immutable bytes stay as written.
 				tolerated := []string{modalitiesProperty}
+				if item && stored.Properties[catalogIndexed] == nil {
+					tolerated = append(tolerated, catalogIndexed, catalogAcceptedAt)
+				}
 				if !item {
 					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty, displayPayload}
 				}
@@ -1367,6 +1370,10 @@ func itemAnchor(g content.Generation, org, corpusID, namespace string, v content
 		}
 	}
 	id := uuidOf(content.StableID("item-keywords", org, g.ID, v.ID))
+	props[catalogIndexed] = catalogDateSupported(v.AcceptedAt) && catalogMetadataDatesSupported(g, metadata)
+	if v.AcceptedAt != nil {
+		props[catalogAcceptedAt] = v.AcceptedAt.UTC().Format(time.RFC3339Nano)
+	}
 	return projectionObject{Class: g.Collection, ID: id, Properties: props}
 }
 

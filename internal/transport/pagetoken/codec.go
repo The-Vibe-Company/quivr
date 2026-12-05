@@ -3,6 +3,8 @@
 package pagetoken
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -74,4 +76,42 @@ func sign(key []byte, domain string, payload []byte) []byte {
 	h.Write([]byte(domain + "\x00"))
 	h.Write(payload)
 	return h.Sum(nil)
+}
+
+// Seal authenticates and conceals positions that may contain identities the
+// caller was not authorized to see. The prefix distinguishes encrypted tokens
+// from signed tokens issued before confidential positions were needed.
+func Seal(key []byte, domain string, payload any) (string, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sealed := pageCipher(key).Seal(nil, nil, raw, []byte(domain))
+	return "sealed." + base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func Open(key []byte, domain, token string, payload any) error {
+	encoded, ok := strings.CutPrefix(token, "sealed.")
+	if !ok {
+		return ErrInvalid
+	}
+	sealed, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return ErrInvalid
+	}
+	raw, err := pageCipher(key).Open(nil, nil, sealed, []byte(domain))
+	if err != nil || json.Unmarshal(raw, payload) != nil {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func pageCipher(key []byte) cipher.AEAD {
+	// AES-256 and its 128-bit block size are fixed, so construction
+	// cannot fail. GCM generates and prepends a fresh nonce to every token.
+	h := hmac.New(sha256.New, key)
+	h.Write([]byte("quivr/page-token-seal/v1"))
+	block, _ := aes.NewCipher(h.Sum(nil))
+	aead, _ := cipher.NewGCMWithRandomNonce(block)
+	return aead
 }
