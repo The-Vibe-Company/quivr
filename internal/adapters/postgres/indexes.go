@@ -63,6 +63,7 @@ var concurrentIndexes = []indexDefinition{
 	{Name: "projection_metadata_filter_source", Table: "projection_metadata_filter_values", Columns: []string{"organization", "version_id", "generation_id"}},
 	{Name: "projection_metadata_filter_values_lookup", Table: "projection_metadata_filter_values", Columns: []string{"organization", "corpus_id", "generation_id", "field", "value", "version_id"}},
 	{Name: "projection_metadata_filter_dates_lookup", Table: "projection_metadata_filter_values", Columns: []string{"organization", "corpus_id", "generation_id", "field", "date_epoch_ms", "version_id"}, Predicate: "(date_epoch_ms IS NOT NULL)"},
+	{Name: "projection_metadata_compact_pending", Table: "projection_metadata", Columns: []string{"organization", "generation_id", "version_id"}, Predicate: "(NOT compact_indexed)"},
 	{Name: "projection_metadata_filter_pending", Table: "projection_metadata", Columns: []string{"organization", "generation_id", "version_id"}, Predicate: "(NOT filter_indexed)"},
 }
 
@@ -106,13 +107,18 @@ func ensureMetadataCatalogSync(ctx context.Context, conn *pgx.Conn) error {
 	// name; transition tables tell the two generations apart. The first keeps
 	// that name and function so earlier binaries still find it installed.
 	var installed bool
-	if err := conn.QueryRow(ctx, `SELECT count(*)=4 FROM pg_trigger
+	if err := conn.QueryRow(ctx, `SELECT count(*)=8 FROM pg_trigger
  WHERE tgrelid='projection_metadata'::regclass AND tgenabled='O' AND NOT tgisinternal AND (
   (tgname='projection_metadata_filter_mark' AND tgfoid=to_regprocedure('projection_metadata_filter_mark()') AND tgtype&1=1)
   OR (tgname IN ('projection_metadata_filter_sync','projection_metadata_filter_sync_update') AND tgnewtable IS NOT NULL
       AND tgfoid=to_regprocedure('projection_metadata_filter_sync()') AND tgtype&1=0)
   OR (tgname='projection_metadata_filter_sync_delete' AND tgoldtable IS NOT NULL
-      AND tgfoid=to_regprocedure('projection_metadata_filter_sync()') AND tgtype&1=0))`).Scan(&installed); err != nil {
+      AND tgfoid=to_regprocedure('projection_metadata_filter_sync()') AND tgtype&1=0)
+  OR (tgname='projection_metadata_compact_mark' AND tgfoid=to_regprocedure('projection_metadata_compact_mark()') AND tgtype&1=1)
+  OR (tgname IN ('projection_metadata_compact_sync','projection_metadata_compact_sync_update') AND tgnewtable IS NOT NULL
+      AND tgfoid=to_regprocedure('projection_metadata_compact_sync()') AND tgtype&1=0)
+  OR (tgname='projection_metadata_compact_sync_delete' AND tgoldtable IS NOT NULL
+      AND tgfoid=to_regprocedure('projection_metadata_compact_sync()') AND tgtype&1=0))`).Scan(&installed); err != nil {
 		return err
 	}
 	if installed {
@@ -203,10 +209,25 @@ LEFT JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass($1)`,
 		}
 		return true, valid, matches, nil
 	}
+	var legacyRetired bool
+	if err := conn.QueryRow(ctx, `SELECT retired FROM facet_legacy_retirement`).Scan(&legacyRetired); err != nil {
+		return err
+	}
 	for _, index := range concurrentIndexes {
 		found, valid, matches, err := inspect(index)
 		if err != nil {
 			return fmt.Errorf("inspect index %s: %w", index.Name, err)
+		}
+		if legacyRetired && (index.Table == "projection_metadata_filter_values" || index.Name == "projection_metadata_filter_pending") {
+			if found && !matches {
+				return fmt.Errorf("index %s has an incompatible definition; refusing retirement: %w", index.Name, ErrIndexConflict)
+			}
+			if found {
+				if _, err := conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+pgx.Identifier{index.Name}.Sanitize()); err != nil {
+					return fmt.Errorf("retire index %s: %w", index.Name, err)
+				}
+			}
+			continue
 		}
 		if found {
 			if !matches {
@@ -268,14 +289,36 @@ LEFT JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass($1)`,
 			return fmt.Errorf("retire index %s: %w", retired.Index.Name, err)
 		}
 	}
-	// Population commits short batches, so cancellation/restart resumes from the
-	// remaining source rows and never holds a write fence across the corpus.
+	// Work commits in short batches so a restart only sees remaining sources.
+	if !legacyRetired {
+		if err := backfillFacetIndex(ctx, conn, "filter_indexed", "data=pm.data"); err != nil {
+			return err
+		}
+	}
+	if err := backfillFacetIndex(ctx, conn, "compact_indexed", "compact_indexed=true"); err != nil {
+		return err
+	}
+	if legacyRetired {
+		// Vacuum can release the empty heap while respecting snapshots that
+		// started before retirement and can still see the deleted rows.
+		if _, err := conn.Exec(ctx, `VACUUM projection_metadata_filter_values`); err != nil {
+			return err
+		}
+	} else if err := pruneLegacyFacets(ctx, conn); err != nil {
+		return err
+	}
+	// All consumers now use point probes or scoped B-tree entries.
+	_, err = conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS projection_metadata_values")
+	return err
+}
+
+func backfillFacetIndex(ctx context.Context, conn *pgx.Conn, marker, assignment string) error {
 	for {
 		result, err := conn.Exec(ctx, `WITH pending AS MATERIALIZED (
  SELECT organization,version_id,generation_id FROM projection_metadata
- WHERE NOT filter_indexed ORDER BY organization,generation_id,version_id
+ WHERE NOT `+marker+` ORDER BY organization,generation_id,version_id
  LIMIT 500 FOR UPDATE SKIP LOCKED)
- UPDATE projection_metadata pm SET data=pm.data FROM pending p
+ UPDATE projection_metadata pm SET `+assignment+` FROM pending p
  WHERE (pm.organization,pm.version_id,pm.generation_id)=(p.organization,p.version_id,p.generation_id)`)
 		if err != nil {
 			return err
@@ -285,14 +328,60 @@ LEFT JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass($1)`,
 		}
 	}
 	var pending bool
-	if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT FROM projection_metadata WHERE NOT filter_indexed)`).Scan(&pending); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT FROM projection_metadata WHERE NOT `+marker+`)`).Scan(&pending); err != nil {
 		return err
 	}
 	if pending {
 		return ErrIndexBusy
 	}
-	// All consumers now use point probes or scoped Btree entries. Retiring this
-	// installation-wide GIN avoids paying for two complete metadata indexes.
-	_, err = conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS projection_metadata_values")
-	return err
+	return nil
+}
+
+func pruneLegacyFacets(ctx context.Context, conn *pgx.Conn) error {
+	type scope struct{ org, corpus, generation string }
+	rows, err := conn.Query(ctx, `SELECT organization,corpus_id,generation_id FROM facet_scopes WHERE legacy_retired ORDER BY scope_id`)
+	if err != nil {
+		return err
+	}
+	scopes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (scope, error) {
+		var s scope
+		err := row.Scan(&s.org, &s.corpus, &s.generation)
+		return s, err
+	})
+	if err != nil {
+		return err
+	}
+	for _, s := range scopes {
+		var field, value, version *string
+		for {
+			// Retired scopes receive no new legacy rows. The keyset avoids
+			// repeatedly stepping over deleted entries in a large scope. A
+			// restart can begin at the first remaining entry.
+			err := conn.QueryRow(ctx, `WITH batch AS MATERIALIZED (
+ SELECT ctid,field,value,version_id FROM projection_metadata_filter_values
+ WHERE (organization,corpus_id,generation_id)=($1,$2,$3)
+ AND ($4::text IS NULL OR (field,value,version_id)>($4,$5::text::jsonb,$6::text))
+ ORDER BY field,value,version_id LIMIT 10000 FOR UPDATE SKIP LOCKED
+ ), removed AS (
+ DELETE FROM projection_metadata_filter_values v USING batch b WHERE v.ctid=b.ctid
+ )
+ SELECT field,value::text,version_id FROM batch ORDER BY field DESC,value DESC,version_id DESC LIMIT 1`,
+				s.org, s.corpus, s.generation, field, value, version).Scan(&field, &value, &version)
+			if errors.Is(err, pgx.ErrNoRows) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+		}
+		var remaining bool
+		if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT FROM projection_metadata_filter_values
+ WHERE (organization,corpus_id,generation_id)=($1,$2,$3))`, s.org, s.corpus, s.generation).Scan(&remaining); err != nil {
+			return err
+		}
+		if remaining {
+			return ErrIndexBusy
+		}
+	}
+	return nil
 }

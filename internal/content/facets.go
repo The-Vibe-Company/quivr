@@ -32,8 +32,9 @@ type FacetQuery struct {
 	// Fast lets the reader answer from a stored snapshot or a uniform sample
 	// when exact counting would be slow; FacetCounts says which it used.
 	Fast bool
-	// Declared holds, per routed Corpus, every filter field of its routed
-	// generation with its type: what a snapshot of that Corpus counts.
+	// Declared holds the typed fields of each routed Generation. A Corpus
+	// snapshot counts these for the whole Corpus and for each serving
+	// modality. A Version can contribute to several modality rollups.
 	Declared map[string][]FacetField
 }
 

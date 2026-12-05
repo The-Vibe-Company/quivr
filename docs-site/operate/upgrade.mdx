@@ -73,6 +73,37 @@ If both versions support the data written so far, application rollback can use t
 
 If the release calls for `quivr migrate --contract`, review every deferred change and confirm that the current application works both before and after those changes. Drain and stop every previous API and worker and wait for their in-flight work to finish before applying the contracts. The command applies all pending contracts and closes the application rollback window.
 
+## Retire the legacy facet index
+
+After upgrading to a release with compact facets, keep the API and workers running until index setup is ready. Allow disk space for both copies during the backfill. Drain and stop every older API and worker before starting retirement. The first successful scope retirement closes the rollback window for binaries that require the legacy facet index.
+
+1. Connect to PostgreSQL with `psql` as the database role that runs migrations. Verify and retire each Corpus generation using the following commands. A failed parity check leaves that generation on dual writes. Resolve the error and rerun the commands. Each successfully verified generation is committed separately. If PostgreSQL reports that a scope exhausted its compact IDs, rebuild the Corpus with a smaller filter mapping and let the old generation finish purging before retrying.
+
+   ```sql
+   \set ON_ERROR_STOP on
+   SELECT format('SELECT retire_legacy_facet_scope(%L, %L, %L);',
+                 organization, corpus_id, generation_id)
+   FROM facet_scopes
+   WHERE NOT legacy_retired
+   ORDER BY scope_id
+   \gexec
+   ```
+
+2. Restart one current API or worker to prune the retired rows. Check the restarted instance’s private `/readyz` until `X-Quivr-Index-Setup` reports `ready`. An interrupted prune resumes in batches.
+3. Stop legacy writes for future generations. If a generation was added during the prune, verify and prune it before retrying.
+
+   ```sql
+   SELECT finish_legacy_facet_retirement();
+   ```
+
+4. Restart one current API or worker again and wait for index setup to report `ready`. Maintenance drops the legacy indexes concurrently and vacuums the empty table. Confirm that the following query returns zero for both counts.
+
+   ```sql
+   SELECT (SELECT count(*) FROM projection_metadata_filter_values) AS remaining_rows,
+          (SELECT count(*) FROM pg_index
+           WHERE indrelid = 'projection_metadata_filter_values'::regclass) AS remaining_indexes;
+   ```
+
 ## Initialize document totals
 
 Historical document totals initialize by default. If any API or worker that predates document totals can still write during the rollout, set `corpus_stats.bootstrap_enabled` to `false` on the new processes until those older writers have drained and stopped. Then remove the override and restart the new processes. Keep an enabled process running until the [document totals](/guides/follow-changes#read-document-totals) report `complete: true`. Once initialization starts, only writers that maintain these totals can safely run.

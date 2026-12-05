@@ -246,7 +246,7 @@ func TestMetadataFilterSyncStatementParity(t *testing.T) {
 		}},
 	}
 	run := func() []string {
-		exec(`TRUNCATE projection_metadata, projection_metadata_filter_values`)
+		exec(`TRUNCATE projection_metadata, projection_metadata_filter_values, facet_scopes, facet_fields, facet_values, facet_versions, facet_postings`)
 		out := make([]string, len(steps))
 		for i, step := range steps {
 			step.run()

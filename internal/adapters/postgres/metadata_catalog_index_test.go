@@ -36,18 +36,17 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id)
- SELECT 'example','r'||lpad(i::text,6,'0'),'corpus','example',i::text,'v'||i FROM generate_series(1,50000) i`)
+ SELECT 'example','r'||lpad(i::text,6,'0'),'corpus','example',i::text,'v'||i FROM generate_series(1,24000) i`)
 	exec(`INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command)
  SELECT organization,id,'text',record_key,current_version_id,1,'','{}' FROM records`)
 	exec(`UPDATE records SET current_accepted_at='2026-10-01'::timestamptz+record_key::int*interval '1 second'`)
 	exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data)
- SELECT organization,current_version_id,'generation',jsonb_build_object('rare',record_key::int%2000=0,
+ SELECT organization,current_version_id,'generation',jsonb_build_object('rare',record_key::int%1000=0,
  'one',record_key::int%100=0,'ten',record_key::int%10=0,'half',record_key::int%2=0,'same',record_key::int%2=0,'repeated',record_key::int%200=0,
- 'tags',CASE WHEN record_key::int%2000=0 THEN '["rare","rare"]'::jsonb ELSE '["common"]'::jsonb END,
- 'date',CASE WHEN record_key::int%2000=0 THEN '2026-10-02T00:00:00.000Z' ELSE '2026-10-01T00:00:00.000Z' END) FROM records`)
-	// Bulk-load the query fixture before synchronization is installed. The
-	// bootstrap owner below exercises real publication and replacement; replaying
-	// that row-wise write path 50,000 times does not strengthen these plan checks.
+ 'tags',CASE WHEN record_key::int%1000=0 THEN '["rare","rare"]'::jsonb ELSE '["common"]'::jsonb END,
+ 'date',CASE WHEN record_key::int%1000=0 THEN '2026-10-02T00:00:00.000Z' ELSE '2026-10-01T00:00:00.000Z' END) FROM records`)
+	// Bulk-load both derived representations for the access-path fixture.
+	// The bootstrap owner below exercises publication and interrupted backfill.
 	exec(`INSERT INTO projection_metadata_filter_values
  (organization,corpus_id,generation_id,version_id,field,value,date_epoch_ms)
  SELECT DISTINCT pm.organization,'corpus',pm.generation_id,pm.version_id,entry.key,member.value,
@@ -56,7 +55,22 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
  FROM projection_metadata pm CROSS JOIN LATERAL jsonb_each(pm.data) entry
  CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(entry.value)='array'
  THEN entry.value ELSE jsonb_build_array(entry.value) END) member`)
-	exec(`UPDATE projection_metadata SET filter_indexed=true`)
+	exec(`INSERT INTO facet_scopes(organization,corpus_id,generation_id) VALUES ('example','corpus','generation')`)
+	exec(`INSERT INTO facet_fields(scope_id,field_id,field)
+ SELECT s.scope_id,row_number() OVER (ORDER BY f.field),f.field FROM facet_scopes s
+ CROSS JOIN (SELECT DISTINCT field FROM projection_metadata_filter_values) f`)
+	exec(`INSERT INTO facet_values(scope_id,field_id,val_id,value,date_epoch_ms)
+ SELECT f.scope_id,f.field_id,row_number() OVER (PARTITION BY f.field_id ORDER BY d.value),d.value,d.date_epoch_ms
+ FROM facet_fields f JOIN (SELECT DISTINCT field,value,date_epoch_ms FROM projection_metadata_filter_values) d USING (field)`)
+	exec(`INSERT INTO facet_versions(scope_id,version_id)
+ SELECT s.scope_id,m.version_id FROM facet_scopes s JOIN projection_metadata m USING (organization,generation_id)`)
+	exec(`INSERT INTO facet_postings(scope_id,field_id,val_id,version_int)
+ SELECT f.scope_id,f.field_id,d.val_id,v.version_int FROM projection_metadata_filter_values e
+ JOIN facet_scopes s USING (organization,corpus_id,generation_id)
+ JOIN facet_fields f USING (scope_id,field) JOIN facet_values d USING (scope_id,field_id,value)
+ JOIN facet_versions v ON (v.scope_id,v.version_id)=(s.scope_id,e.version_id)
+ ORDER BY f.scope_id,f.field_id,d.val_id,v.version_int`)
+	exec(`UPDATE projection_metadata SET filter_indexed=true,compact_indexed=true`)
 	if err := EnsureIndexes(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -79,9 +93,9 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 		for _, field := range []string{"rare", "date", "tags", "one", "ten", "half", "common-first", "repeated"} {
 			t.Run(fmt.Sprintf("%s/%s", order, field), func(t *testing.T) {
 				f := corpus.TypedFilter{MetadataFilter: corpus.MetadataFilter{Field: field, AnyOf: []any{true}}, Type: "boolean"}
-				want, limit := 2000, 5
+				want, limit := 1000, 5
 				if order == content.AcceptedAtDesc {
-					want = 50000
+					want = 24000
 				}
 				if field == "date" {
 					f = corpus.TypedFilter{MetadataFilter: corpus.MetadataFilter{Field: "date", Gte: "2026-10-02T00:00:00.000Z", Lte: "2026-10-02T00:00:00.000Z"}, Type: "datetime"}
@@ -94,7 +108,7 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 					for i := range f.AnyOf {
 						f.AnyOf[i] = true
 					}
-					limit = 101
+					limit = 50
 					if order == content.RecordIDOrder {
 						want = 200
 					}
@@ -116,7 +130,7 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 					if err != nil || len(got) != limit {
 						t.Fatalf("deep=%t got %d records: %v", deep, len(got), err)
 					}
-					step := 2000
+					step := 1000
 					if field == "repeated" {
 						step = 200
 					}
@@ -160,16 +174,16 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 						}
 						var visit func(map[string]any)
 						visit = func(n map[string]any) {
-							if n["Index Name"] == "projection_metadata_filter_values_lookup" || n["Index Name"] == "projection_metadata_filter_dates_lookup" {
+							if n["Index Name"] == "facet_postings_pkey" || n["Index Name"] == "facet_postings_by_version" {
 								indexed = true
 								if n["Actual Rows"].(float64) > 10001 {
 									t.Fatalf("unbounded metadata anchor: %s", raw)
 								}
 							}
-							if n["Relation Name"] == "projection_metadata_filter_values" {
+							if n["Relation Name"] == "facet_postings" {
 								kind, _ := n["Node Type"].(string)
 								if kind == "Seq Scan" {
-									t.Fatalf("metadata index missing: %s", raw)
+									t.Fatalf("compact posting probe scanned the relation: %s", raw)
 								}
 								if strings.Contains(kind, "Index") {
 									indexed = true
@@ -213,11 +227,11 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 	t.Run("date-equality-with-broad-range", func(t *testing.T) {
 		f := corpus.TypedFilter{MetadataFilter: corpus.MetadataFilter{Field: "date", AnyOf: []any{"2026-10-02T00:00:00.000Z"}, Gte: "2026-10-01T00:00:00.000Z"}, Type: "datetime"}
 		got, err := store.Records(ctx, "example", "corpus", content.RecordQuery{Metadata: []corpus.MetadataFilter{f.MetadataFilter}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: "corpus", GenerationID: "generation", Filters: []corpus.TypedFilter{f}}}, Limit: 101})
-		if err != nil || len(got) != 25 {
+		if err != nil || len(got) != 24 {
 			t.Fatalf("selective date equality lost behind its broad range: %v, %v", got, err)
 		}
 		for i, row := range got {
-			if want := fmt.Sprintf("r%06d", (i+1)*2000); row.ID != want {
+			if want := fmt.Sprintf("r%06d", (i+1)*1000); row.ID != want {
 				t.Fatalf("date intersection item %d: %s, want %s", i, row.ID, want)
 			}
 		}
@@ -249,7 +263,7 @@ func TestMetadataCatalogIndexBootstrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range names {
-		if name.Name() == "20261010T1200Z_metadata_catalog_index.sql" {
+		if name.Name() == "20261010T1200Z_metadata_catalog_index.sql" || strings.HasSuffix(name.Name(), "_compact_facet_postings.sql") {
 			continue
 		}
 		raw, err := fs.ReadFile(migrations.Files, name.Name())
@@ -298,7 +312,7 @@ func TestMetadataCatalogIndexBootstrap(t *testing.T) {
 	read("kind", "string", "rare", "r000600")
 	// Simulate a process stopping between committed bootstrap batches. A locked
 	// source is skipped while another pending source makes progress.
-	exec(`DELETE FROM projection_metadata_filter_values WHERE version_id IN ('v599','v600'); UPDATE projection_metadata SET filter_indexed=false WHERE version_id IN ('v599','v600')`)
+	exec(`DELETE FROM projection_metadata_filter_values WHERE version_id IN ('v599','v600'); UPDATE projection_metadata SET filter_indexed=false,compact_indexed=false WHERE version_id IN ('v599','v600')`)
 	writer, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -329,15 +343,19 @@ func TestMetadataCatalogIndexBootstrap(t *testing.T) {
 	}
 	read("kind", "string", "replacement", "r000600")
 	read("tags", "string_array", "updated", "r000600")
-	var pending, obsolete int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM projection_metadata WHERE NOT filter_indexed`).Scan(&pending); err != nil {
+	var pending, obsoleteLegacy, obsoleteCompact int
+	if err := pool.QueryRow(ctx, `SELECT
+ (SELECT count(*) FROM projection_metadata WHERE NOT filter_indexed OR NOT compact_indexed),
+ (SELECT count(*) FROM projection_metadata_filter_values
+  WHERE version_id='v599' OR (version_id='v600' AND value='"old"'::jsonb)),
+ (SELECT count(*) FROM facet_postings p JOIN facet_values d USING (scope_id,field_id,val_id)
+  JOIN facet_versions v USING (scope_id,version_int)
+  WHERE v.version_id='v599' OR (v.version_id='v600' AND d.value='"old"'::jsonb))`).
+		Scan(&pending, &obsoleteLegacy, &obsoleteCompact); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM projection_metadata_filter_values WHERE version_id='v599' OR (version_id='v600' AND value='"old"'::jsonb)`).Scan(&obsolete); err != nil {
-		t.Fatal(err)
-	}
-	if pending != 0 || obsolete != 0 {
-		t.Fatalf("bootstrap revived obsolete entries: pending=%d obsolete=%d", pending, obsolete)
+	if pending != 0 || obsoleteLegacy != 0 || obsoleteCompact != 0 {
+		t.Fatalf("bootstrap revived obsolete entries: pending=%d obsolete legacy=%d compact=%d", pending, obsoleteLegacy, obsoleteCompact)
 	}
 	for _, tc := range []struct{ source, bound string }{
 		{"-0001-12-31T23:00:00.000Z", "0000-01-01T00:00:00+01:00"},

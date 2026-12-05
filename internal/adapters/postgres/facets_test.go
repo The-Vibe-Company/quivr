@@ -436,8 +436,8 @@ func TestFastFacets(t *testing.T) {
 	if err = (postgres.RecordStore{Pool: tightPool}).RefreshFacetSnapshot(ctx, scope.Organization, sampled, g.ID, declared); err != nil {
 		t.Fatalf("refresh with tight connection transaction_timeout: %v", err)
 	}
-	if !tracer.sawTx || !tracer.sawStmt || tracer.stmtTimeout != "300000" || tracer.txTimeout != "305000" || tracer.workMem != "64MB" {
-		t.Fatalf("snapshot refresh config = (tx=%t stmt=%t stmtTimeout=%q txTimeout=%q work_mem=%q), want stmt=300000 tx=305000 work_mem=64MB",
+	if !tracer.sawTx || !tracer.sawStmt || tracer.stmtTimeout != "300000" || tracer.txTimeout != "1805000" || tracer.workMem != "64MB" {
+		t.Fatalf("snapshot refresh config = (tx=%t stmt=%t stmtTimeout=%q txTimeout=%q work_mem=%q), want stmt=300000 tx=1805000 work_mem=64MB",
 			tracer.sawTx, tracer.sawStmt, tracer.stmtTimeout, tracer.txTimeout, tracer.workMem)
 	}
 	var restoredTimeout string
@@ -463,7 +463,7 @@ func TestFastFacets(t *testing.T) {
 	}
 
 	// A failed snapshot refresh shrinks its lease to a short back-off instead
-	// of holding the full 6-minute refresh lease.
+	// of holding the full refresh lease.
 	broken, _, err := cs.Create(ctx, scope, corpus.CreateInput{Key: "broken-snap", Name: "Broken"})
 	if err != nil {
 		t.Fatal(err)
@@ -472,7 +472,7 @@ func TestFastFacets(t *testing.T) {
 	// A malformed date reaches the failing cast only when the count reads
 	// projection_metadata: the filter-values index holds no epoch for it, and
 	// publication never writes one. Leave this version unindexed.
-	if _, err = pool.Exec(ctx, `UPDATE projection_metadata SET filter_indexed=false WHERE organization=$1 AND version_id=(SELECT current_version_id FROM records WHERE organization=$1 AND id=$2)`, scope.Organization, badRecord); err != nil {
+	if _, err = pool.Exec(ctx, `UPDATE projection_metadata SET filter_indexed=false,compact_indexed=false WHERE organization=$1 AND version_id=(SELECT current_version_id FROM records WHERE organization=$1 AND id=$2)`, scope.Organization, badRecord); err != nil {
 		t.Fatal(err)
 	}
 	err = rs.RefreshFacetSnapshot(ctx, scope.Organization, broken.ID, g.ID, []content.FacetField{{Field: "metadata.published_at", Type: "datetime"}})

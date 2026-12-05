@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -163,6 +164,20 @@ func metadataScan(ctx context.Context, tx pgx.Tx, sql string, args []any, dest .
 }
 
 func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org, id string, q content.RecordQuery, route content.CatalogFilterRoute) ([]content.Record, error) {
+	store := legacyPostings
+	if len(route.Filters) > 0 {
+		ready, retired, err := facetPostingStatus(org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
+			return metadataScan(ctx, tx, sql, args, dest...)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			store = compactPostings
+		} else if retired {
+			store = projectionJSON
+		}
+	}
 	for _, f := range route.Filters {
 		if f.Gte == "" && f.Lte == "" {
 			continue
@@ -176,27 +191,35 @@ func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org,
 		}
 		break
 	}
-	page, last, complete, err := metadataOrderedWindow(ctx, tx, org, id, q, 512)
+	page, last, complete, err := metadataOrderedWindow(ctx, tx, org, id, q, 512, store)
 	if err != nil || complete {
 		return page, err
 	}
-	if len(route.Filters) > 0 {
-		ready, err := checkFilterValuesReady(pool, org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
-			return metadataScan(ctx, tx, sql, args, dest...)
-		})
-		if err != nil {
-			return nil, err
+	if len(route.Filters) > 0 && store != projectionJSON {
+		ready := store == compactPostings
+		if !ready {
+			ready, err = checkFilterValuesReady(pool, org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
+				return metadataScan(ctx, tx, sql, args, dest...)
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 		if ready {
-			// Each filter owns at most one bounded anchor. A broad first predicate
-			// cannot consume the next predicate's allowance (up to 16 per Corpus).
 			for _, filter := range route.Filters {
-				versions, complete, err := metadataAnchor(ctx, tx, org, id, route.GenerationID, filter)
+				var versions []string
+				var complete bool
+				var err error
+				if store == compactPostings {
+					versions, complete, err = compactMetadataAnchor(ctx, tx, org, id, route.GenerationID, filter)
+				} else {
+					versions, complete, err = metadataAnchor(ctx, tx, org, id, route.GenerationID, filter)
+				}
 				if err != nil {
 					return nil, err
 				}
 				if complete {
-					return metadataCandidatePage(ctx, tx, org, id, q, versions)
+					return metadataCandidatePage(ctx, tx, org, id, q, versions, store)
 				}
 			}
 		}
@@ -209,7 +232,7 @@ func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org,
 		window.AfterAcceptedAt = last.CurrentAcceptedAt
 		window.Limit = q.Limit - len(page)
 		count := min(size, metadataOrderedLimit-scanned)
-		more, end, done, e := metadataOrderedWindow(ctx, tx, org, id, window, count)
+		more, end, done, e := metadataOrderedWindow(ctx, tx, org, id, window, count, store)
 		if e != nil {
 			return nil, e
 		}
@@ -223,7 +246,7 @@ func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org,
 	return nil, publicerr.FilterTooBroad
 }
 
-func metadataOrderedWindow(ctx context.Context, tx pgx.Tx, org, id string, q content.RecordQuery, size int) (page []content.Record, last content.Record, complete bool, err error) {
+func metadataOrderedWindow(ctx context.Context, tx pgx.Tx, org, id string, q content.RecordQuery, size int, store facetPostingStore) (page []content.Record, last content.Record, complete bool, err error) {
 	args := []any{org, id}
 	unfiltered := q
 	unfiltered.Metadata = nil
@@ -233,7 +256,7 @@ func metadataOrderedWindow(ctx context.Context, tx pgx.Tx, org, id string, q con
 	where += cursor + visibilityPredicate(ctx, &args, "records")
 	args = append(args, size)
 	limit := fmt.Sprintf("$%d", len(args))
-	matched := catalogMetadataDates(q, &args, true) + catalogModality(q.Modality, &args)
+	matched := metadataCatalogPredicate(q, &args, store) + catalogModality(q.Modality, &args)
 	sql := `WITH records AS MATERIALIZED (SELECT organization,` + catalogColumns + ` FROM records WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ` + limit + `)
  SELECT ` + catalogColumns + `, (true` + matched + `) AS matched FROM records ORDER BY ` + order
 	results, err := metadataStatement(ctx, tx, sql, args...)
@@ -264,6 +287,55 @@ func metadataOrderedWindow(ctx context.Context, tx pgx.Tx, org, id string, q con
 	err = rows.Err()
 	complete = count < size || len(page) >= q.Limit
 	return
+}
+
+func metadataCatalogPredicate(q content.RecordQuery, args *[]any, store facetPostingStore) string {
+	if store != compactPostings {
+		return catalogMetadataDates(q, args, store == legacyPostings)
+	}
+	if len(q.Metadata) == 0 {
+		return ""
+	}
+	bind := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
+	route := q.FilterRoutes[0]
+	where := []string{
+		"(s.organization,s.corpus_id,s.generation_id)=(records.organization,records.corpus_id," + bind(route.GenerationID) + ")",
+		"fv.version_id=records.current_version_id",
+	}
+	for _, f := range route.Filters {
+		where = append(where, compactVersionFilter(f, "fv", bind))
+	}
+	return " AND EXISTS(SELECT 1 FROM facet_scopes s JOIN facet_versions fv USING (scope_id) WHERE " +
+		strings.Join(where, " AND ") + " OFFSET 0)"
+}
+
+func compactMetadataAnchor(ctx context.Context, tx pgx.Tx, org, id, generation string, f corpus.TypedFilter) (_ []string, _ bool, err error) {
+	if len(f.AnyOf) == 0 && f.Gte == "" && f.Lte == "" {
+		return nil, false, nil
+	}
+	args := []any{org, id, generation}
+	bind := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
+	// Limit the narrow postings before decoding IDs. A broad anchor consumes
+	// at most the overflow sentinel, without sorting or scanning other scopes.
+	sql := `WITH candidates AS MATERIALIZED (
+ SELECT p.scope_id,p.version_int` + compactFilterFrom + `
+ WHERE p.scope_id=(SELECT scope_id FROM facet_scopes WHERE (organization,corpus_id,generation_id)=($1,$2,$3)) AND ` +
+		compactFilterValues(f, bind) + ` LIMIT ` + bind(metadataCandidateLimit+1) + `
+ ) SELECT v.version_id FROM candidates JOIN facet_versions v USING (scope_id,version_int)`
+	results, err := metadataStatement(ctx, tx, sql, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { err = errors.Join(err, results.Close()) }()
+	rows, err := results.Query()
+	if err != nil {
+		return nil, false, err
+	}
+	versions, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(versions) > metadataCandidateLimit {
+		return nil, false, err
+	}
+	return union(versions, nil), true, nil
 }
 
 func metadataAnchor(ctx context.Context, tx pgx.Tx, org, id, generation string, f corpus.TypedFilter) ([]string, bool, error) {
@@ -347,14 +419,14 @@ func metadataAnchor(ctx context.Context, tx pgx.Tx, org, id, generation string, 
 	return union(all, nil), true, nil
 }
 
-func metadataCandidatePage(ctx context.Context, tx pgx.Tx, org, id string, q content.RecordQuery, versions []string) (_ []content.Record, err error) {
+func metadataCandidatePage(ctx context.Context, tx pgx.Tx, org, id string, q content.RecordQuery, versions []string, store facetPostingStore) (_ []content.Record, err error) {
 	if len(versions) == 0 {
 		return []content.Record{}, nil
 	}
 	args := []any{org, id, versions}
 	unfiltered := q
 	unfiltered.Metadata = nil
-	where := catalogRange(unfiltered, &args) + catalogMetadataDates(q, &args, true)
+	where := catalogRange(unfiltered, &args) + metadataCatalogPredicate(q, &args, store)
 	cursor, order := catalogCursor(q, &args)
 	where += cursor + visibilityPredicate(ctx, &args, "records")
 	args = append(args, q.Limit)

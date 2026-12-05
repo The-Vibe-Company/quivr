@@ -16,16 +16,21 @@ func catalogModality(modality string, args *[]any) string {
 		return ""
 	}
 	*args = append(*args, modality)
-	return ` AND EXISTS (
- SELECT 1 FROM projection_coverage pc JOIN segments sg
+	return " AND EXISTS (SELECT 1" + catalogModalityMembershipSQL(routedGenerationSQL("records.organization", "records.corpus_id")) +
+		" AND " + segmentModalitySQL + "=" + fmt.Sprintf("$%d", len(*args)) + ")"
+}
+
+const segmentModalitySQL = `COALESCE(NULLIF(sg.derivation->>'modality',''),
+ CASE WHEN sg.derivation->'region' IS NOT NULL AND sg.derivation->'region'<>'null'::jsonb THEN 'image' ELSE 'text' END)`
+
+func catalogModalityMembershipSQL(generation string) string {
+	return ` FROM projection_coverage pc JOIN segments sg
    ON (sg.organization,sg.segmentation_id)=(pc.organization,pc.segmentation_id)
  JOIN record_versions v ON (v.organization,v.id)=(pc.organization,pc.version_id)
  WHERE pc.organization=records.organization AND pc.version_id=records.current_version_id
- AND pc.generation_id=` + routedGenerationSQL("records.organization", "records.corpus_id") + `
+ AND pc.generation_id=` + generation + `
  AND ` + effectiveCoverageSQL("pc") + `
- AND ` + strings.ReplaceAll(eligibleVersionPointSQL, "r.", "records.") + `
- AND COALESCE(NULLIF(sg.derivation->>'modality',''),
-   CASE WHEN sg.derivation->'region' IS NOT NULL AND sg.derivation->'region'<>'null'::jsonb THEN 'image' ELSE 'text' END)=` + fmt.Sprintf("$%d", len(*args)) + ")"
+ AND ` + strings.ReplaceAll(eligibleVersionPointSQL, "r.", "records.")
 }
 
 // FenceCatalog checks the route, identity, timestamp, visibility and canonical
