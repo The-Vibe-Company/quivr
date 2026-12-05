@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -334,7 +335,15 @@ func compactFilterValues(f corpus.TypedFilter, bind func(any) string) string {
 			raw, _ := json.Marshal(value)
 			values[i] = string(raw)
 		}
-		where += " AND d.value=ANY(" + bind(values) + "::text[]::jsonb[])"
+		// Repeated AnyOf values describe the same membership. Keep bound
+		// dictionary probes independent of duplicate request values.
+		slices.Sort(values)
+		values = slices.Compact(values)
+		if len(values) == 1 {
+			where += " AND d.value=" + bind(values[0]) + "::jsonb"
+		} else {
+			where += " AND d.value=ANY(" + bind(values) + "::text[]::jsonb[])"
+		}
 	}
 	if f.Gte != "" {
 		where += " AND d.date_epoch_ms>=projection_metadata_filter_epoch(" + bind(f.Gte) + ")"
