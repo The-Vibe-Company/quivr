@@ -413,8 +413,9 @@ func (r *delayedVisibilityResolver) SourceVersions(context.Context, string, stri
 }
 
 type schemaCountingTransport struct {
-	gets  atomic.Int64
-	posts atomic.Int64
+	gets   atomic.Int64
+	posts  atomic.Int64
+	schema string
 }
 
 func (t *schemaCountingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -423,6 +424,9 @@ func (t *schemaCountingTransport) RoundTrip(r *http.Request) (*http.Response, er
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/schema/"):
 		t.gets.Add(1)
 		body = `{"properties":[]}`
+		if t.schema != "" {
+			body = t.schema
+		}
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/properties"):
 		t.posts.Add(1)
 	case r.URL.Path == "/v1/graphql":
@@ -462,7 +466,7 @@ func TestResolveVisibilityParallelBounded(t *testing.T) {
 		scope := corpus.Scope{Organization: "org", Corpora: corpora}
 
 		start := time.Now()
-		allowed, filters, revisions, err := store.resolveVisibility(t.Context(), routes, scope, []string{"group:reader"})
+		allowed, filters, revisions, err := store.resolveVisibility(t.Context(), routes, scope, []string{"group:reader"}, false)
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("resolveVisibility failed: %v", err)
@@ -486,7 +490,7 @@ func TestResolveVisibilityParallelBounded(t *testing.T) {
 		}
 
 		// Warm call must reuse memoized properties with zero additional schema requests.
-		if _, _, _, err := store.resolveVisibility(t.Context(), routes, scope, []string{"group:reader"}); err != nil {
+		if _, _, _, err := store.resolveVisibility(t.Context(), routes, scope, []string{"group:reader"}, false); err != nil {
 			t.Fatalf("warm resolveVisibility failed: %v", err)
 		}
 		if gets, posts := transport.gets.Load(), transport.posts.Load(); gets != 1 || posts != 2 {

@@ -74,7 +74,7 @@ const displayReadBatch = 128
 func (s *Store) searchRankedPassages(ctx context.Context, collection string, branch searchBranch, where filter, depth int) ([]itemRow, error) {
 	if depth <= displayReadBatch && s.hasProperties(collection, []string{displayPayload}) {
 		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false, true)
-		if err == nil || ctx.Err() != nil {
+		if err == nil || err == errGroupByUnavailable || ctx.Err() != nil {
 			return rows, err
 		}
 		// A reader may still be reaching a replica with the previous schema.

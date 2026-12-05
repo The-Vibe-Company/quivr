@@ -343,9 +343,10 @@ func searchRequest(collection string, branch searchBranch, where filter, order s
 		Properties: &pb.PropertiesRequest{NonRefProperties: fields},
 		Metadata:   &pb.MetadataRequest{},
 	}
-	if branch.groupVersions {
+	if branch.groupBy != "" {
 		request.GroupBy = &pb.GroupBy{
-			Path: []string{"versionId"}, NumberOfGroups: int32(limit), ObjectsPerGroup: 1,
+			Path: []string{branch.groupBy}, NumberOfGroups: int32(branch.groupCount),
+			ObjectsPerGroup: int32(max(1, branch.groupSize)),
 		}
 	}
 	if order.field != "" {
@@ -492,12 +493,20 @@ func (s *Store) grpcSearch(ctx context.Context, request *pb.SearchRequest, opera
 	results = make([]*pb.SearchResult, 0, len(groups))
 	for _, group := range groups {
 		hits := group.GetObjects()
-		if len(hits) != 1 || !hits[0].GetMetadata().GetDistancePresent() {
+		if len(hits) == 0 || len(hits) > int(request.GroupBy.ObjectsPerGroup) || !hits[0].GetMetadata().GetDistancePresent() {
 			return nil, errGroupByUnavailable
 		}
 		result := hits[0]
+		if len(hits) == 2 {
+			// The server breaks distance ties before Quivr can order by
+			// Segment ID. Read the raw window when the best passage ties.
+			next := hits[1].GetMetadata()
+			if !next.GetDistancePresent() || 1-float64(next.GetDistance()) >= 1-float64(result.GetMetadata().GetDistance()) {
+				return nil, errGroupByUnavailable
+			}
+		}
 		fields := result.GetProperties().GetNonRefProps().GetFields()
-		if group.GetName() == "" || fields["versionId"].GetTextValue() != group.GetName() ||
+		if group.GetName() == "" || fields[request.GroupBy.Path[0]].GetTextValue() != group.GetName() ||
 			fields["generationId"].GetTextValue() == "" || fields["segmentId"].GetTextValue() == "" {
 			return nil, errGroupByUnavailable
 		}
