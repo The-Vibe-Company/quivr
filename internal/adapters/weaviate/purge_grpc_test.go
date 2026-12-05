@@ -2,7 +2,7 @@ package weaviate
 
 import (
 	"context"
-	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -52,7 +52,8 @@ func TestVersionPurgeGRPCCompletionAndFallback(t *testing.T) {
 				if r.Method != http.MethodDelete || r.URL.Path != "/v1/batch/objects" {
 					t.Errorf("unexpected REST request %s %s", r.Method, r.URL.Path)
 				}
-				fmt.Fprint(w, `{"results":{"matches":0,"limit":4,"successful":0,"failed":0}}`)
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, "{\"results\":{\"matches\":0,\"limit\":4,\"successful\":0,\"failed\":0}}")
 			}))
 			defer rest.Close()
 			store := New(rest.URL)
