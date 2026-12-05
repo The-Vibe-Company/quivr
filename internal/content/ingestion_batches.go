@@ -189,6 +189,6 @@ func (s Service) PreparePublication(ctx context.Context, org, receiptID string, 
 	if err != nil {
 		return PublicationCommit{}, Version{}, false, err
 	}
-	v := Version{ID: w.VersionID, RecordID: w.RecordID, SourceMediaType: w.Command.SourceMediaType, Manifest: manifest, Extensions: w.Command.Extensions, Provenance: w.Command.Provenance, Availability: Availability{State: "materialized"}}
+	v := Version{ID: w.VersionID, RecordID: w.RecordID, AcceptedAt: w.AcceptedAt, SourceMediaType: w.Command.SourceMediaType, Manifest: manifest, Extensions: w.Command.Extensions, Provenance: w.Command.Provenance, Availability: Availability{State: "materialized"}}
 	return PublicationCommit{Work: w, Publication: p}, v, true, nil
 }

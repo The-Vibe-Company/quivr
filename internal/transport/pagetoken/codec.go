@@ -109,8 +109,9 @@ func Open(key []byte, domain, token string, payload any) error {
 func pageCipher(key []byte) cipher.AEAD {
 	// AES-256 and its 128-bit block size are fixed, so construction
 	// cannot fail. GCM generates and prepends a fresh nonce to every token.
-	digest := sha256.Sum256(key)
-	block, _ := aes.NewCipher(digest[:])
+	h := hmac.New(sha256.New, key)
+	h.Write([]byte("quivr/page-token-seal/v1"))
+	block, _ := aes.NewCipher(h.Sum(nil))
 	aead, _ := cipher.NewGCMWithRandomNonce(block)
 	return aead
 }

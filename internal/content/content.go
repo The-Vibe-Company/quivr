@@ -348,6 +348,7 @@ type Work struct {
 	Organization, ReceiptID, RecordID, VersionID, Digest, Slot string
 	Order                                                      int64
 	Position, PredecessorID                                    string
+	AcceptedAt                                                 *time.Time
 	Command                                                    Command
 }
 

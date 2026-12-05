@@ -1133,18 +1133,23 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const failed = read.filter((r) => !r.ok && !r.deferred);
     const changed = failed.find((r) => r.response?.status === 409);
     if (changed) throw listRefusal(changed.response);
+    const ok = read.filter((r) => r.ok);
+    const left = new Map(excluded.map((e) => [e.corpus_id, e]));
+    for (const e of ok.flatMap((r) => r.excluded)) if (!left.has(e.corpus_id)) left.set(e.corpus_id, e);
+    for (const r of failed) left.set(r.id, { corpus_id: r.id, fields: [], reason: exclusionReason(r.response) });
     // A filtered lane can advance through several empty pages. Until its
     // next head is known, a row from another lane could be out of order.
     if (deferred.some((entry) => entry.lane.cursor !== lanes.get(entry.id).cursor)) {
       const pending = new Map(lanes);
       for (const entry of deferred) pending.set(entry.id, entry.lane);
+      for (const id of left.keys()) pending.delete(id);
+      const pendingExcluded = [...left.values()];
       return {
         items: [],
-        ...(excluded.length ? { excluded_corpora: excluded } : {}),
-        next_page_cursor: writeSplit(pending, excluded, done, modality),
+        ...(pendingExcluded.length ? { excluded_corpora: pendingExcluded } : {}),
+        next_page_cursor: writeSplit(pending, pendingExcluded, done, modality),
       };
     }
-    const ok = read.filter((r) => r.ok);
     if (!ok.length) {
       // None answers: a refusal other than the filter's breadth says why, else that one.
       if (!failed.length || deferred.length) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
@@ -1202,9 +1207,6 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       else if (h.next) after.set(h.id, { cursor: h.next, skip: 0, last: null });
     }
     for (const d of deferred) after.set(d.id, d.lane);
-    const left = new Map(excluded.map((e) => [e.corpus_id, e]));
-    for (const e of ok.flatMap((r) => r.excluded)) if (!left.has(e.corpus_id)) left.set(e.corpus_id, e);
-    for (const r of failed) left.set(r.id, { corpus_id: r.id, fields: [], reason: exclusionReason(r.response) });
     const exhausted = new Set(done);
     for (const h of heads) if (!after.has(h.id) && !left.has(h.id)) exhausted.add(h.id);
     const next_page_cursor = writeSplit(after, [...left.values()], [...exhausted], modality);

@@ -1922,6 +1922,9 @@ test("Explorer page runs corpus() concurrently with search() and avoids duplicat
 });
 
 test("Explorer resumes a split modality listing through empty upstream pages without reordering corpora", async () => {
+  let unavailableReads = 0;
+  const missing = { corpus_id: "unmapped", fields: ["desk"] };
+  const excluded = [missing, { corpus_id: "unavailable", reason: "unavailable", fields: [] }];
   const explorer = createExplorer({
     upstream: async (path) => {
       if (path.startsWith("/v0/records?")) {
@@ -1929,6 +1932,11 @@ test("Explorer resumes a split modality listing through empty upstream pages wit
         const corpus = query.get("corpus_ids");
         assert.equal(query.get("modality"), "image");
         if (corpus.includes(",")) return { status: 422, data: { code: "filter_too_broad" } };
+        if (corpus === "unmapped") return { status: 200, data: { items: [], excluded_corpora: [missing] } };
+        if (corpus === "unavailable") {
+          unavailableReads++;
+          return { status: 503, data: { code: "unavailable" } };
+        }
         if (corpus === "first") {
           const cursor = Number(query.get("page_cursor"));
           if (cursor < 4) return { status: 200, data: { items: [], next_page_cursor: String(cursor + 1) } };
@@ -1942,17 +1950,22 @@ test("Explorer resumes a split modality listing through empty upstream pages wit
         return { status: 200, data: imageVersion("rec_new", "New photo", "2026-10-05T08:00:00Z") };
       return { status: 200, data: { effective_retrieval: { fields: [] } } };
     },
-    picked: async () => ["first", "second"],
+    picked: async () => ["first", "second", "unavailable", "unmapped"],
     demo: () => "first",
     history: { note() {}, of: () => [] },
   });
-  const params = new URLSearchParams({ modality: "image" });
+  const params = new URLSearchParams({
+    modality: "image",
+    metadata: JSON.stringify([{ field: "desk", any_of: ["news"] }]),
+  });
   const first = await explorer.page(params);
   assert.deepEqual(first.items, []);
   assert.ok(first.next_cursor);
+  assert.deepEqual(first.excluded_corpora, excluded);
   params.set("cursor", first.next_cursor);
   const next = await explorer.page(params);
   assert.deepEqual(idsOf(next), ["rec_new", "rec_old"]);
   assert.equal(next.next_cursor, undefined);
-  assert.equal(next.excluded_corpora, undefined);
+  assert.deepEqual(next.excluded_corpora, excluded);
+  assert.equal(unavailableReads, 1);
 });

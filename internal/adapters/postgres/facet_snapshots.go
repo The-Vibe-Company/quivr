@@ -74,8 +74,8 @@ type snapshotField struct {
 type dayRange struct{ from, to time.Time }
 
 func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.FacetQuery) (content.FacetCounts, error) {
-	if q.Modality != "" {
-		q.Records.Modality = q.Modality
+	if err := q.ResolveModality(); err != nil {
+		return content.FacetCounts{}, err
 	}
 	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
 		items, err := decodeFacets(q.Fields, make([][]rawBucket, len(q.Fields)))
