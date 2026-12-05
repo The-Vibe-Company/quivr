@@ -1,0 +1,16 @@
+{
+  "skill_name": "alexandria",
+  "description": "10 trigger-routing evals (5 should-trigger EN/FR for Alexandria browse/run/save + 5 should-not-trigger near-misses for captain, autoresearch, deep-dive, agent-instructions).",
+  "queries": [
+    {"id": 1, "should_trigger": true, "query": "Qu'est-ce qu'on a comme prompts dans Alexandria ?"},
+    {"id": 2, "should_trigger": true, "query": "Lance le prompt d'audit de texte et d'ablation d'Alexandria sur ce repo."},
+    {"id": 3, "should_trigger": true, "query": "Sauvegarde ce prompt dans Alexandria pour qu'on puisse le réutiliser plus tard."},
+    {"id": 4, "should_trigger": true, "query": "Run the Alexandria prompt for auditing AGENTS.md and skills with blinded ablation evals."},
+    {"id": 5, "should_trigger": true, "query": "Add this debugging checklist prompt to our Alexandria library and index it."},
+    {"id": 6, "should_trigger": false, "expected_owner": "captain", "query": "Onboard this monorepo on OpenBoard + Armada and ship these 8 feature tickets in parallel."},
+    {"id": 7, "should_trigger": false, "expected_owner": "autoresearch", "query": "Run a Karpathy autoresearch loop overnight to maximize nDCG@10 under 400ms p95."},
+    {"id": 8, "should_trigger": false, "expected_owner": "deep-dive", "query": "Explore how to migrate our auth to OAuth2/PKCE using 4 parallel read-only subagents."},
+    {"id": 9, "should_trigger": false, "expected_owner": "ship-pr-dev", "query": "Review my current branch, fix CI, and open a clean PR."},
+    {"id": 10, "should_trigger": false, "expected_owner": "tdd", "query": "Fix this null pointer bug in parser.ts test-first."}
+  ]
+}

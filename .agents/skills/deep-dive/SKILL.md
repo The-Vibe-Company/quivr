@@ -10,7 +10,7 @@ metadata: {}
 <!-- skillpack:usage:start -->
 ## Skillpack runtime
 
-Usage is observed locally by skillpack-runtime when installed through Skillpack. Package: e6db922c-8652-4742-9bca-97514d52d9c0@0.1.1, origin: https://skillpack.app.
+Usage is observed locally by skillpack-runtime when installed through Skillpack. Package: e6db922c-8652-4742-9bca-97514d52d9c0@0.1.2, origin: https://thecompanion.sh.
 Do not send activation reports, run tracking commands, or install hooks during this skill's execution. Setup and updates belong to Skillpack. Continue the task when collection is unavailable. SKILLPACK_TELEMETRY=0 disables collection for this session.
 <!-- skillpack:usage:end -->
 
