@@ -77,55 +77,71 @@ func prepareVersionMetadata(ctx context.Context, db querier, blobs content.Blobs
 func offloadVersionMetadata(ctx context.Context, db querier, blobs content.Blobs, org string, provenance, extensions []byte, pending map[string]content.Blob) (versionMetadataWrite, error) {
 	m := versionMetadataWrite{provenance: versionMetadataField{inline: provenance}, extensions: versionMetadataField{inline: extensions}}
 	for _, f := range []*versionMetadataField{&m.provenance, &m.extensions} {
-		if len(f.inline) <= versionMetadataInlineBytes {
-			continue
-		}
-		var canonical bytes.Buffer
-		if err := json.Compact(&canonical, f.inline); err != nil {
+		raw, err := compactVersionMetadata(f.inline)
+		if err != nil {
 			return m, err
 		}
-		if canonical.Len() <= versionMetadataInlineBytes || canonical.Len() > maxVersionMetadataBlobBytes {
+		if raw == nil {
 			continue
 		}
-		raw := canonical.Bytes()
 		sha := content.Hash(raw)
 		id := content.StableID("blob", org, sha)
 		if blob, ok := pending[id]; ok {
 			f.inline, f.blob = []byte("{}"), &blob
 			continue
 		}
-		if blobs == nil {
-			return m, fmt.Errorf("version metadata blob store unavailable: %w", content.ErrArtifactMissing)
-		}
-		var blob content.Blob
-		err := db.QueryRow(ctx, `SELECT object_key,sha256,byte_length FROM content_blobs WHERE organization=$1 AND blob_id=$2`,
-			org, id).Scan(&blob.Key, &blob.SHA256, &blob.Size)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			blob, err = blobs.Put(ctx, org, raw)
-			if err != nil {
-				return m, fmt.Errorf("write version metadata: %w", err)
-			}
-			if blob.Key == "" || blob.SHA256 != sha || blob.Size != int64(len(raw)) {
-				return m, content.ErrArtifactCorrupt
-			}
-		case err != nil:
+		blob, err := storeVersionMetadataBlob(ctx, db, blobs, org, id, sha, raw)
+		if err != nil {
 			return m, err
-		default:
-			if blob.Key == "" || blob.SHA256 != sha || blob.Size != int64(len(raw)) {
-				return m, content.ErrArtifactCorrupt
-			}
-			// A catalog row can outlive an unavailable or corrupt object. Verify
-			// the shared bytes before discarding the inline copy.
-			if _, err = blobs.Read(ctx, blob); err != nil {
-				return m, fmt.Errorf("verify shared version metadata: %w", err)
-			}
-			blob.Key = "" // the catalog already has this verified object's key
 		}
 		f.inline, f.blob = []byte("{}"), &blob
 		pending[id] = blob
 	}
 	return m, nil
+}
+
+func compactVersionMetadata(raw []byte) ([]byte, error) {
+	if len(raw) <= versionMetadataInlineBytes {
+		return nil, nil
+	}
+	var canonical bytes.Buffer
+	if err := json.Compact(&canonical, raw); err != nil {
+		return nil, err
+	}
+	if canonical.Len() <= versionMetadataInlineBytes || canonical.Len() > maxVersionMetadataBlobBytes {
+		return nil, nil
+	}
+	return canonical.Bytes(), nil
+}
+
+func storeVersionMetadataBlob(ctx context.Context, db querier, blobs content.Blobs, org, id, sha string, raw []byte) (content.Blob, error) {
+	if blobs == nil {
+		return content.Blob{}, fmt.Errorf("version metadata blob store unavailable: %w", content.ErrArtifactMissing)
+	}
+	var blob content.Blob
+	err := db.QueryRow(ctx, `SELECT object_key,sha256,byte_length FROM content_blobs WHERE organization=$1 AND blob_id=$2`,
+		org, id).Scan(&blob.Key, &blob.SHA256, &blob.Size)
+	exists := err == nil
+	if errors.Is(err, pgx.ErrNoRows) {
+		blob, err = blobs.Put(ctx, org, raw)
+		if err != nil {
+			return content.Blob{}, fmt.Errorf("write version metadata: %w", err)
+		}
+	}
+	if err != nil {
+		return content.Blob{}, err
+	}
+	if blob.Key == "" || blob.SHA256 != sha || blob.Size != int64(len(raw)) {
+		return content.Blob{}, content.ErrArtifactCorrupt
+	}
+	if exists {
+		// Verify the shared bytes before discarding the inline copy.
+		if _, err = blobs.Read(ctx, blob); err != nil {
+			return content.Blob{}, fmt.Errorf("verify shared version metadata: %w", err)
+		}
+		blob.Key = "" // the catalog already has this verified object's key
+	}
+	return blob, nil
 }
 
 // The canonical object stores accept up to 2 MiB. Leave larger legacy

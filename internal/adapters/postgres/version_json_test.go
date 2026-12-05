@@ -88,6 +88,71 @@ func versionHTTPRequest(ctx context.Context, recordID, versionID string) *http.R
 	return r
 }
 
+type pausedMetadataPut struct {
+	content.Blobs
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (p pausedMetadataPut) Put(ctx context.Context, org string, raw []byte) (content.Blob, error) {
+	close(p.started)
+	select {
+	case <-p.resume:
+		return p.Blobs.Put(ctx, org, raw)
+	case <-ctx.Done():
+		return content.Blob{}, ctx.Err()
+	}
+}
+
+func TestVersionMetadataCompactionCanBeDisabledDuringUpload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pool := queueWorkPool(t, ctx)
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	const org = "metadata-compaction"
+	seedQueueCorpus(t, ctx, pool, org)
+	seedQueueRecord(t, ctx, pool, org, "record", "version", "slot", "idle", 1, true)
+	if _, err := pool.Exec(ctx, `
+ UPDATE record_versions SET provenance=jsonb_build_object('producer',repeat('a',512));
+ INSERT INTO version_metadata_compaction(enabled) VALUES(true)`); err != nil {
+		t.Fatal(err)
+	}
+	blobs, _ := newVersionObjectStore(t)
+	paused := pausedMetadataPut{Blobs: blobs, started: make(chan struct{}), resume: make(chan struct{})}
+	compactor := VersionMetadataCompactor{Pool: pool, Blobs: paused}
+	result := make(chan error, 1)
+	go func() {
+		_, err := compactor.CompactBatch(ctx, 1)
+		result <- err
+	}()
+	select {
+	case <-paused.started:
+	case err := <-result:
+		t.Fatalf("compaction returned before the upload: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	// The operator's update must commit while the object store is blocked.
+	_, disableErr := pool.Exec(ctx, `
+ SET lock_timeout='250ms';
+ UPDATE version_metadata_compaction SET enabled=false;
+ RESET lock_timeout`)
+	close(paused.resume)
+	if err := <-result; disableErr != nil || !errors.Is(err, ErrVersionMetadataCompactionDisabled) {
+		t.Fatalf("disable during upload: disable=%v, compaction=%v", disableErr, err)
+	}
+	var preserved bool
+	if err := pool.QueryRow(ctx, `SELECT provenance_blob_id IS NULL
+ AND provenance=jsonb_build_object('producer',repeat('a',512))
+ AND (SELECT version_id='' FROM version_metadata_compaction)
+ FROM record_versions WHERE organization=$1 AND id='version'`, org).Scan(&preserved); err != nil || !preserved {
+		t.Fatalf("disabled compaction changed inline metadata or checkpoint: %t, %v", preserved, err)
+	}
+}
+
 // Exercises the migration's default, publication, HTTP representation,
 // restartable backfill, shared references through withdrawal, and S3 integrity
 // as one real PostgreSQL lifecycle.
