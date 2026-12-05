@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
+	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -49,6 +50,9 @@ func runStorage(cfg Config, args []string, out io.Writer) error {
 	if args[0] == "status" {
 		return json.NewEncoder(out).Encode(map[string]bool{"compact": true})
 	}
+	if err := cfg.loadObjectStoreSecrets(); err != nil {
+		return err
+	}
 	blobs, err := cfg.newObjectStore()
 	if err != nil {
 		return err
@@ -63,8 +67,10 @@ func runStorage(cfg Config, args []string, out io.Writer) error {
 	pageTimeout := time.Duration(millis) * time.Millisecond * 9 / 10
 	compactor := postgres.VersionMetadataCompactor{Pool: pool, Blobs: blobs}
 	var scanned int64
-	batch := 64
+	const maxBatch = 64
+	batch, conflicts := maxBatch, 0
 	for {
+		start := time.Now()
 		page, cancel := context.WithTimeout(ctx, pageTimeout)
 		visited, err := compactor.CompactBatch(page, batch)
 		elapsed := errors.Is(page.Err(), context.DeadlineExceeded)
@@ -73,6 +79,10 @@ func runStorage(cfg Config, args []string, out io.Writer) error {
 			// The checkpoint is transactional. Retry a smaller page when many
 			// distinct external objects exceed the whole-page time bound.
 			batch /= 2
+			continue
+		}
+		if errors.Is(err, content.ErrConflict) && ctx.Err() == nil && conflicts < 3 {
+			conflicts++
 			continue
 		}
 		if errors.Is(err, postgres.ErrVersionMetadataCompactionDisabled) {
@@ -85,6 +95,10 @@ func runStorage(cfg Config, args []string, out io.Writer) error {
 			return json.NewEncoder(out).Encode(map[string]int64{"versions_scanned": scanned})
 		}
 		scanned += int64(visited)
+		conflicts = 0
+		if visited == batch && time.Since(start) < min(pageTimeout, 30*time.Second)/3 {
+			batch = min(maxBatch, 2*batch)
+		}
 	}
 }
 

@@ -120,7 +120,11 @@ offload disabled so previous binaries still read the inline JSON.
    ON CONFLICT (singleton) DO UPDATE SET enabled = true;
    ```
 
-3. Set `QUIVR_CONFIG` to the current deployment's JSON file and make its
+3. Ingest a document whose extensions or provenance exceeds 256 bytes. Fetch
+   its Version and confirm the API returns the full metadata. In PostgreSQL,
+   confirm that the corresponding `extensions_blob_id` or `provenance_blob_id`
+   is populated on its `record_versions` row before compacting older Versions.
+4. Set `QUIVR_CONFIG` to the current deployment's JSON file and make its
    database and object storage credentials available. Run one copy at a time.
    Each batch saves its position, so rerun the same command after an interruption.
    If ingestion was in flight when you enabled offload, run a second pass after
@@ -130,7 +134,7 @@ offload disabled so previous binaries still read the inline JSON.
    quivr storage compact-version-metadata
    ```
 
-4. Check that the command exits successfully and reports `versions_scanned`
+5. Check that the command exits successfully and reports `versions_scanned`
    for that invocation. PostgreSQL can reuse the freed space during ordinary
    vacuum. To return space to the filesystem, schedule `VACUUM FULL record_versions`
    in a maintenance window that can accommodate an exclusive lock and temporary

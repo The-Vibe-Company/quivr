@@ -92,6 +92,7 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 	seen := map[string]bool{}
 	preparations := make([]journalPreparation, len(entries))
 	members := make([]context.Context, len(entries))
+	pending := make(map[string]content.Blob)
 	for i, e := range entries {
 		if e.Organization != org || e.RecordID == "" || seen[e.RecordID] || e.Context == nil {
 			return content.ErrInvalid
@@ -105,8 +106,15 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 			if w.Organization != org || w.RecordID != e.RecordID || p.Quarantine != nil {
 				return content.ErrInvalid
 			}
-			var err error
-			metadata, err = s.publicationMetadata(ingestionMemberContext{ctx, e.Context}, w)
+			if err := e.Context.Err(); err != nil {
+				return err
+			}
+			prepareCtx, cancel := context.WithCancel(ingestionMemberContext{ctx, e.Context})
+			stop := context.AfterFunc(e.Context, cancel)
+			prepared, err := s.publicationMetadata(prepareCtx, w, pending)
+			stop()
+			cancel()
+			metadata = prepared
 			if err != nil {
 				return err
 			}

@@ -41,7 +41,7 @@ func (m versionMetadataWrite) blobs() []content.Blob {
 	return blobs
 }
 
-func prepareVersionMetadata(ctx context.Context, db querier, blobs content.Blobs, w content.Work, enabled func() (bool, error)) (versionMetadataWrite, error) {
+func prepareVersionMetadata(ctx context.Context, db querier, blobs content.Blobs, w content.Work, pending map[string]content.Blob, enabled func() (bool, error)) (versionMetadataWrite, error) {
 	var m versionMetadataWrite
 	provenance, err := json.Marshal(w.Command.Provenance)
 	if err != nil {
@@ -68,7 +68,10 @@ func prepareVersionMetadata(ctx context.Context, db querier, blobs content.Blobs
 	if err = db.QueryRow(ctx, `SELECT $1::jsonb::text, $2::jsonb::text`, string(provenance), string(rawExtensions)).Scan(&provenance, &rawExtensions); err != nil {
 		return m, err
 	}
-	return offloadVersionMetadata(ctx, db, blobs, w.Organization, provenance, rawExtensions, nil)
+	if pending == nil {
+		pending = make(map[string]content.Blob)
+	}
+	return offloadVersionMetadata(ctx, db, blobs, w.Organization, provenance, rawExtensions, pending)
 }
 
 func offloadVersionMetadata(ctx context.Context, db querier, blobs content.Blobs, org string, provenance, extensions []byte, pending map[string]content.Blob) (versionMetadataWrite, error) {
@@ -120,9 +123,7 @@ func offloadVersionMetadata(ctx context.Context, db querier, blobs content.Blobs
 			blob.Key = "" // the catalog already has this verified object's key
 		}
 		f.inline, f.blob = []byte("{}"), &blob
-		if pending != nil {
-			pending[id] = blob
-		}
+		pending[id] = blob
 	}
 	return m, nil
 }

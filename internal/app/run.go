@@ -332,8 +332,7 @@ func Run(command string, args ...string) error {
 	if err = decoder.Decode(new(any)); err != io.EOF {
 		return badConfig(configInvalid, ConfigEnv, "invalid configuration JSON: expected a single object")
 	}
-	databaseOnly := command == "journal" || (command == "storage" && (len(args) != 1 || args[0] != "compact-version-metadata"))
-	if err := cfg.loadSecrets(databaseOnly); err != nil {
+	if err := cfg.loadSecrets(command == "storage" || command == "journal"); err != nil {
 		return err
 	}
 	if command == "journal" {

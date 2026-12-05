@@ -1,4 +1,6 @@
 -- Legacy binaries continue to use the inline columns during the expansion.
+-- Include both references in any future canonical Blob collection. Foreign
+-- keys into existing relations require a separate contract migration.
 ALTER TABLE record_versions
  ADD COLUMN extensions_blob_id text,
  ADD COLUMN provenance_blob_id text;

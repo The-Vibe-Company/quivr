@@ -37,21 +37,45 @@ func (cfg *Config) loadSecrets(databaseOnly bool) error {
 		return nil
 	}
 
-	type secretBinding struct {
-		name, field string
-		target      *string
-	}
-	bindings := []secretBinding{
+	if err := applySecretBindings([]secretBinding{
 		{"QUIVR_CURSOR_KEY", "cursor_key", &cfg.CursorKey},
 		{"QUIVR_CREDENTIAL_KEY", "credential_key", &cfg.CredentialKey},
 		{"WEAVIATE_API_KEY", "weaviate_api_key", &cfg.WeaviateAPIKey},
+	}); err != nil {
+		return err
 	}
-	if cfg.usesS3() {
-		bindings = append(bindings,
-			secretBinding{"S3_ACCESS_KEY", "s3.access_key", &cfg.S3.AccessKey},
-			secretBinding{"S3_SECRET_KEY", "s3.secret_key", &cfg.S3.SecretKey},
-		)
+	if err := cfg.loadObjectStoreSecrets(); err != nil {
+		return err
 	}
+
+	if err := loadSecretMap("QUIVR_API_KEYS", "keys", &cfg.Keys); err != nil {
+		return err
+	}
+	if err := loadSecretMap("QUIVR_ADMIN_KEYS", "admin_keys", &cfg.AdminKeys); err != nil {
+		return err
+	}
+	if err := loadSecretMap("QUIVR_TELEMETRY_HEADERS", "telemetry.headers", &cfg.Telemetry.Headers); err != nil {
+		return err
+	}
+	return nil
+}
+
+type secretBinding struct {
+	name, field string
+	target      *string
+}
+
+func (cfg *Config) loadObjectStoreSecrets() error {
+	if !cfg.usesS3() {
+		return nil
+	}
+	return applySecretBindings([]secretBinding{
+		{"S3_ACCESS_KEY", "s3.access_key", &cfg.S3.AccessKey},
+		{"S3_SECRET_KEY", "s3.secret_key", &cfg.S3.SecretKey},
+	})
+}
+
+func applySecretBindings(bindings []secretBinding) error {
 	for _, binding := range bindings {
 		value, err := boundSecret(binding.name, binding.field)
 		if err != nil {
@@ -63,16 +87,6 @@ func (cfg *Config) loadSecrets(databaseOnly bool) error {
 		if *binding.target != "" && strings.TrimSpace(*binding.target) == "" {
 			return badConfig(configInvalid, binding.field, "secret must contain a non-whitespace value")
 		}
-	}
-
-	if err := loadSecretMap("QUIVR_API_KEYS", "keys", &cfg.Keys); err != nil {
-		return err
-	}
-	if err := loadSecretMap("QUIVR_ADMIN_KEYS", "admin_keys", &cfg.AdminKeys); err != nil {
-		return err
-	}
-	if err := loadSecretMap("QUIVR_TELEMETRY_HEADERS", "telemetry.headers", &cfg.Telemetry.Headers); err != nil {
-		return err
 	}
 	return nil
 }

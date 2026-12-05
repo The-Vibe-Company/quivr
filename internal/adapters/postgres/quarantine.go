@@ -483,7 +483,7 @@ const quarantineRepublishHintSQL = `SELECT EXISTS(SELECT 1 FROM quarantine_repro
 func (s QuarantineStore) republishAttempt(ctx context.Context, org, id string, item quarantine.Item, w content.Work, p content.Publication, released *bool) error {
 	db := database(ctx, s.Pool)
 	w.Organization = org
-	metadata, err := prepareVersionMetadata(ctx, db, s.Blobs, w, func() (bool, error) {
+	metadata, err := prepareVersionMetadata(ctx, db, s.Blobs, w, nil, func() (bool, error) {
 		var enabled bool
 		err := db.QueryRow(ctx, quarantineRepublishHintSQL+" AND "+versionMetadataEnabledSQL, org, id, item.VersionID).Scan(&enabled)
 		return enabled, err

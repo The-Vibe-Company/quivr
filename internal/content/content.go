@@ -1321,11 +1321,33 @@ func (s Service) versionBlob(ctx context.Context, key blobCacheKey) (*blobCacheE
 }
 
 func (s Service) resolveVersionMetadata(ctx context.Context, org string, v StoredVersion) (StoredVersion, error) {
-	if err := s.readVersionMetadata(ctx, org, v.ProvenanceBlob, &v.Provenance); err != nil {
-		return v, fmt.Errorf("read version provenance: %w", err)
+	var extErr error
+	if v.ProvenanceBlob != nil && v.ExtensionsBlob != nil {
+		// The two objects are independent. Keep provenance error precedence
+		// while allowing its failure to cancel the concurrent extensions read.
+		extensionsCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			defer recoverLookupRead(extensionsCtx, "version extensions", &extErr)
+			extErr = s.readVersionMetadata(extensionsCtx, org, v.ExtensionsBlob, &v.Extensions)
+		})
+		provenanceErr := s.readVersionMetadata(ctx, org, v.ProvenanceBlob, &v.Provenance)
+		if provenanceErr != nil {
+			cancel()
+		}
+		wg.Wait()
+		if provenanceErr != nil {
+			return v, fmt.Errorf("read version provenance: %w", provenanceErr)
+		}
+	} else {
+		if err := s.readVersionMetadata(ctx, org, v.ProvenanceBlob, &v.Provenance); err != nil {
+			return v, fmt.Errorf("read version provenance: %w", err)
+		}
+		extErr = s.readVersionMetadata(ctx, org, v.ExtensionsBlob, &v.Extensions)
 	}
-	if err := s.readVersionMetadata(ctx, org, v.ExtensionsBlob, &v.Extensions); err != nil {
-		return v, fmt.Errorf("read version extensions: %w", err)
+	if extErr != nil {
+		return v, fmt.Errorf("read version extensions: %w", extErr)
 	}
 	return v, nil
 }
