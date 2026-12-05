@@ -2387,7 +2387,7 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		bySegment.groupCount = min(fetched, limit+2)
 		rows, err = s.searchRankedPassages(ctx, collection, bySegment, where, fetched)
 		cappedTie := err == nil && bySegment.groupCount < fetched &&
-			len(rows) == bySegment.groupCount && groupedCutoffTies(rows, limit)
+			len(rows) == bySegment.groupCount && groupCapCouldHideTie(rows, limit)
 		if errors.Is(err, errGroupByUnavailable) || cappedTie {
 			rows, err = s.searchRankedPassages(ctx, collection, branch, where, fetched)
 		}
@@ -2439,7 +2439,7 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 		if err != nil {
 			return nil, err
 		}
-		if smallSemantic && len(rows) == branch.groupCount && groupedCutoffTies(rows, limit) {
+		if smallSemantic && len(rows) == branch.groupCount && groupCapCouldHideTie(rows, limit) {
 			return nil, errGroupByUnavailable
 		}
 		dense := make(map[candidateID]content.Candidate, len(rows))
@@ -2465,9 +2465,10 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 	}
 }
 
-// A full native reply can omit groups tied at its worst distance. If that
-// distance reaches the requested cutoff, order the raw passages in Go.
-func groupedCutoffTies(rows []itemRow, limit int) bool {
+// Weaviate keeps the groups with the best minimum distances. An omitted
+// group can at best tie the worst retained score. When K ranks strictly
+// better than that score, Go can order any ties among the returned groups.
+func groupCapCouldHideTie(rows []itemRow, limit int) bool {
 	worst := 1 - *rows[0].Additional.Distance
 	ties := 0
 	for _, row := range rows {

@@ -83,6 +83,11 @@ func TestSmallSemanticSearchGroupsVersionsInGRPC(t *testing.T) {
 				// Consecutive pairs tie on distance. Reverse the reply to
 				// exercise both score order and the Segment ID tie-break.
 				distance := float32(i/2) / 20
+				if i == k {
+					// The tie at K stays within the grouped reply when
+					// its last group has a worse score.
+					distance = float32((k-1)/2) / 20
+				}
 				if tc.tieAcrossCutoff && i >= k-1 {
 					distance = 0.4
 				}
