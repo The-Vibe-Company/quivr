@@ -478,8 +478,20 @@ func (s QuarantineStore) republish(ctx context.Context, org, id string, item qua
 	return err
 }
 
+const quarantineRepublishHintSQL = `SELECT EXISTS(SELECT 1 FROM quarantine_reprocess_items i JOIN record_versions v ON (v.organization,v.id)=(i.organization,i.version_id) WHERE i.organization=$1 AND i.operation_id=$2 AND i.version_id=$3 AND i.phase='renormalizing' AND v.quarantined AND NOT EXISTS(SELECT 1 FROM segmentations sg WHERE sg.organization=$1 AND sg.version_id=$3))`
+
 func (s QuarantineStore) republishAttempt(ctx context.Context, org, id string, item quarantine.Item, w content.Work, p content.Publication, released *bool) error {
-	tx, err := database(ctx, s.Pool).Begin(ctx)
+	db := database(ctx, s.Pool)
+	w.Organization = org
+	metadata, err := prepareVersionMetadata(ctx, db, s.Blobs, w, nil, func() (bool, error) {
+		var enabled bool
+		err := db.QueryRow(ctx, quarantineRepublishHintSQL+" AND "+versionMetadataEnabledSQL, org, id, item.VersionID).Scan(&enabled)
+		return enabled, err
+	})
+	if err != nil {
+		return err
+	}
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -491,12 +503,14 @@ func (s QuarantineStore) republishAttempt(ctx context.Context, org, id string, i
 		return err
 	}
 	var hint bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM quarantine_reprocess_items i JOIN record_versions v ON (v.organization,v.id)=(i.organization,i.version_id) WHERE i.organization=$1 AND i.operation_id=$2 AND i.version_id=$3 AND i.phase='renormalizing' AND v.quarantined AND NOT EXISTS(SELECT 1 FROM segmentations sg WHERE sg.organization=$1 AND sg.version_id=$3))`, org, id, item.VersionID).Scan(&hint); err != nil {
+	if err = tx.QueryRow(ctx, quarantineRepublishHintSQL, org, id, item.VersionID).Scan(&hint); err != nil {
 		return err
 	}
 	var stage pgx.Tx
 	if hint {
-		stage, err = prepareJournal(ctx, tx, func(stage pgx.Tx) error { return insertPublicationBlobs(ctx, stage, org, p) })
+		stage, err = prepareJournal(ctx, tx, func(stage pgx.Tx) error {
+			return insertPublicationBlobs(ctx, stage, org, p, metadata)
+		})
 		if err != nil {
 			return err
 		}
@@ -545,18 +559,6 @@ func (s QuarantineStore) republishAttempt(ctx context.Context, org, id string, i
 	if stage == nil {
 		return content.ErrConflict
 	}
-	provenance, err := json.Marshal(w.Command.Provenance)
-	if err != nil {
-		return err
-	}
-	extensions := w.Command.Extensions
-	if extensions == nil {
-		extensions = content.Extensions{}
-	}
-	extensionsJSON, err := json.Marshal(extensions)
-	if err != nil {
-		return err
-	}
 	if _, err = tx.Exec(ctx, `DELETE FROM version_parts WHERE organization=$1 AND version_id=$2`, org, item.VersionID); err != nil {
 		return err
 	}
@@ -569,8 +571,8 @@ VALUES($1,$2,$3,$4,$5,$6,$7)`, org, item.VersionID, part.Key, part.Role, content
 	if err = replaceVersionMedia(ctx, tx, org, item.VersionID, p); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE record_versions SET text_blob_id=$3,manifest_blob_id=$4,provenance=$5,extensions=$6,materialized_at=clock_timestamp() WHERE organization=$1 AND id=$2`,
-		org, item.VersionID, content.StableID("blob", org, p.Normalized.SHA256), content.StableID("blob", org, p.Manifest.SHA256), provenance, extensionsJSON); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE record_versions SET text_blob_id=$3,manifest_blob_id=$4,provenance=$5,extensions=$6,provenance_blob_id=$7,extensions_blob_id=$8,materialized_at=clock_timestamp() WHERE organization=$1 AND id=$2`,
+		org, item.VersionID, content.StableID("blob", org, p.Normalized.SHA256), content.StableID("blob", org, p.Manifest.SHA256), metadata.provenance.inline, metadata.extensions.inline, metadata.provenance.blobID(org), metadata.extensions.blobID(org)); err != nil {
 		return err
 	}
 	if err = release(ctx, tx, org, item.VersionID, item.ReceiptID); err != nil {
@@ -761,4 +763,7 @@ var (
 )
 
 // QuarantineStore persists quarantine state.
-type QuarantineStore struct{ Pool *pgxpool.Pool }
+type QuarantineStore struct {
+	Pool  *pgxpool.Pool
+	Blobs content.Blobs
+}

@@ -13,7 +13,7 @@ Every command of the `quivr` binary, from the tables the binary itself dispatche
 | [`quivr api`](#quivr-api) | a configuration file (`QUIVR_CONFIG`) | Serve the public HTTP API until interrupted. |
 | [`quivr worker`](#quivr-worker) | a configuration file (`QUIVR_CONFIG`) | Run the background work that processes content, pulls connectors and delivers events, until interrupted. |
 | [`quivr journal`](#quivr-journal) | a configuration file (`QUIVR_CONFIG`) | Inspect change publication and explicitly switch its deployment-wide mode. |
-| [`quivr storage`](#quivr-storage) | a configuration file (`QUIVR_CONFIG`) | Check PostgreSQL schema readiness and report compact storage. |
+| [`quivr storage`](#quivr-storage) | a configuration file (`QUIVR_CONFIG`) | Check PostgreSQL schema readiness or compact historical Version metadata. |
 | [`quivr migrate`](#quivr-migrate) | a configuration file (`QUIVR_CONFIG`) | Prepare PostgreSQL, object storage and the search projections, then exit. Rerun it to finish a step whose dependency was not ready. |
 | [`quivr --version`](#quivr---version) | nothing: works offline | Print build identity without configuration or a running server. |
 | [`quivr plugin dev`](#quivr-plugin-dev) | nothing: works offline | Run a plugin locally, check its discovery against the manifest and replay a fixture; restarts it on change with `--watch`. |
@@ -27,7 +27,7 @@ Every command of the `quivr` binary, from the tables the binary itself dispatche
 
 ## Engine commands
 
-Engine commands run Quivr itself and read the JSON configuration file named by `QUIVR_CONFIG`; `api`, `worker` and `migrate` connect to PostgreSQL, Temporal, object storage and Weaviate. `api` and `worker` run until interrupted; `migrate` exits when done. `migrate --contract` also applies deferred contract migrations and closes the application rollback window. `api` and `worker` take no flags. `storage status` and `journal` connect only to PostgreSQL. `journal status` reads publication progress; mode changes require the documented writer-drain acknowledgement.
+Engine commands run Quivr itself and read the JSON configuration file named by `QUIVR_CONFIG`; `api`, `worker` and `migrate` connect to PostgreSQL, Temporal, object storage and Weaviate. `api` and `worker` run until interrupted; `migrate` exits when done. `migrate --contract` also applies deferred contract migrations and closes the application rollback window. `api` and `worker` take no flags. `storage status` and `journal` connect only to PostgreSQL. `storage compact-version-metadata` also connects to object storage and resumes the historical backfill after operators enable offload. `journal status` reads publication progress; mode changes require the documented writer-drain acknowledgement.
 
 | Environment variable | Meaning |
 | --- | --- |
@@ -68,10 +68,11 @@ quivr journal restored --writers-drained
 
 ### quivr storage
 
-Check PostgreSQL schema readiness and report compact storage.
+Check PostgreSQL schema readiness or compact historical Version metadata.
 
 ```text
 quivr storage status
+quivr storage compact-version-metadata
 ```
 
 ### quivr migrate

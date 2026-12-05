@@ -34,10 +34,17 @@ func prepareJournal(ctx context.Context, tx pgx.Tx, prepare func(pgx.Tx) error) 
 	return stage, nil
 }
 
-func insertPublicationBlobs(ctx context.Context, tx pgx.Tx, org string, p content.Publication) error {
-	blobs := []content.Blob{p.Normalized, p.Manifest}
+func insertPublicationBlobs(ctx context.Context, tx pgx.Tx, org string, p content.Publication, metadata versionMetadataWrite) error {
+	blobs := append([]content.Blob{p.Normalized, p.Manifest}, metadata.blobs()...)
 	for _, part := range p.Parts {
 		blobs = append(blobs, part.Blob)
+	}
+	return insertContentBlobs(ctx, tx, org, blobs)
+}
+
+func insertContentBlobs(ctx context.Context, tx pgx.Tx, org string, blobs []content.Blob) error {
+	if len(blobs) == 0 {
+		return nil
 	}
 	// Preserve the first supplied key for a hash, while acquiring shared hash
 	// identities in the same order across publications to avoid avoidable cycles.
@@ -60,22 +67,11 @@ func insertPublicationBlobs(ctx context.Context, tx pgx.Tx, org string, p conten
 // A Version and its Parts are immutable canonical facts. Prepare them with
 // their blobs, then let the fresh receipt/source guard accept the preparation
 // or roll it back before any events or mutable receipt state can commit.
-func insertPublicationVersion(ctx context.Context, tx pgx.Tx, w content.Work, p content.Publication) (bool, error) {
-	if err := insertPublicationBlobs(ctx, tx, w.Organization, p); err != nil {
+func insertPublicationVersion(ctx context.Context, tx pgx.Tx, w content.Work, p content.Publication, metadata versionMetadataWrite) (bool, error) {
+	if err := insertPublicationBlobs(ctx, tx, w.Organization, p, metadata); err != nil {
 		return false, err
 	}
-	provenance, err := json.Marshal(w.Command.Provenance)
-	if err != nil {
-		return false, err
-	}
-	extensions := w.Command.Extensions
-	if extensions == nil {
-		extensions = content.Extensions{}
-	}
-	extensionsJSON, err := json.Marshal(extensions)
-	if err != nil {
-		return false, err
-	}
+	var err error
 	var quarantine []byte
 	processing, code := "queued", ""
 	if q := p.Quarantine; q != nil {
@@ -92,14 +88,14 @@ func insertPublicationVersion(ctx context.Context, tx pgx.Tx, w content.Work, p 
 	}
 	var created bool
 	err = tx.QueryRow(ctx, `WITH version AS (
- INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,predecessor_id,text_blob_id,manifest_blob_id,provenance,extensions,quarantined,processing,error_code,quarantine,materialized_at,quarantined_at,quarantine_stage)
- VALUES($1,$2,$3,$4,$5,$6,$7,nullif($8,''),$9,$10,$11,$12,$13,$14,$15,$16,clock_timestamp(),CASE WHEN $13 THEN clock_timestamp() END,CASE WHEN $13 THEN 'normalization' END)
+ INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,predecessor_id,text_blob_id,manifest_blob_id,provenance,extensions,quarantined,processing,error_code,quarantine,materialized_at,quarantined_at,quarantine_stage,provenance_blob_id,extensions_blob_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,nullif($8,''),$9,$10,$11,$12,$13,$14,$15,$16,clock_timestamp(),CASE WHEN $13 THEN clock_timestamp() END,CASE WHEN $13 THEN 'normalization' END,$22,$23)
  ON CONFLICT(organization,id) DO NOTHING RETURNING id
 ), parts AS (
  INSERT INTO version_parts(organization,version_id,part_key,role,blob_id,pack_offset,pack_length)
  SELECT $1,v.id,p.part_key,p.role,p.blob_id,p.pack_offset,p.pack_length FROM version v
  CROSS JOIN unnest($17::text[],$18::text[],$19::text[],$20::bigint[],$21::bigint[]) p(part_key,role,blob_id,pack_offset,pack_length)
-) SELECT EXISTS(SELECT 1 FROM version)`, w.Organization, w.VersionID, w.RecordID, w.Slot, w.Digest, w.Order, w.Position, w.PredecessorID, content.StableID("blob", w.Organization, p.Normalized.SHA256), content.StableID("blob", w.Organization, p.Manifest.SHA256), provenance, extensionsJSON, p.Quarantine != nil, processing, code, quarantine, keys, roles, blobs, offsets, lengths).Scan(&created)
+) SELECT EXISTS(SELECT 1 FROM version)`, w.Organization, w.VersionID, w.RecordID, w.Slot, w.Digest, w.Order, w.Position, w.PredecessorID, content.StableID("blob", w.Organization, p.Normalized.SHA256), content.StableID("blob", w.Organization, p.Manifest.SHA256), metadata.provenance.inline, metadata.extensions.inline, p.Quarantine != nil, processing, code, quarantine, keys, roles, blobs, offsets, lengths, metadata.provenance.blobID(w.Organization), metadata.extensions.blobID(w.Organization)).Scan(&created)
 	if err == nil && created {
 		err = insertVersionMedia(ctx, tx, w.Organization, w.VersionID, p)
 	}

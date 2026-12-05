@@ -28,14 +28,14 @@ func (s Service) TrustedVersion(ctx context.Context, org, corpusID, recordID, id
 
 // TrustedVersionsContent reads the canonical content of many Versions within
 // the Organization and Corpus established by durable work, keyed by Version
-// ID: one metadata read, then the Manifest objects read concurrently, each
-// verified against its SHA-256 by Blobs.Read.
+// ID: one database read, then bounded concurrent reads of each Version’s
+// Manifest and any external metadata. Blobs.Read verifies their SHA-256.
 //
 // It is the derivation fast path of TrustedVersion. It does not read the
 // normalized text object, which is a function of the verified Manifest, nor
 // resolve Relations or read availability, processing and diagnostics: those
 // fields stay zero. A requested Version absent from the result is missing,
-// outside the Corpus, or has a Manifest object that is missing, corrupt or
+// outside the Corpus, or needs an object that is missing, corrupt or
 // undecodable; callers read it with TrustedVersion to get the error it
 // returns for that Version. A VersionReader without batched reads yields an
 // empty result.
@@ -72,6 +72,13 @@ func (s Service) TrustedVersionsContent(ctx context.Context, org, corpusID strin
 			var manifest Manifest
 			if json.Unmarshal(data, &manifest) != nil {
 				return nil
+			}
+			v, err = s.resolveVersionMetadata(gctx, org, v)
+			if errors.Is(err, ErrArtifactMissing) || errors.Is(err, ErrArtifactCorrupt) {
+				return nil
+			}
+			if err != nil {
+				return err
 			}
 			versions[i], read[i] = canonicalVersion(v.RecordID, v.ID, v, manifest), true
 			return nil

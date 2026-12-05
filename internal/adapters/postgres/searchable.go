@@ -625,8 +625,8 @@ func hydrationLookupsSQL(response, hot bool) string {
 	if response {
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation"
 		innerSegmentFields = segmentFields
-		outerVersionFields = ",v.manifest_blob_id,v.common_metadata"
-		innerVersionFields = ",v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata"
+		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.extensions_blob_id"
+		innerVersionFields = ",v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata,v.extensions_blob_id"
 		generationFields = ",g.spaces,g.space_id," + servedSpacesSQL + " AS served_spaces"
 	}
 	if response || hot {
@@ -731,7 +731,7 @@ var hydrateSourcesSQL = `CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='
 ) END`
 
 // hydrateRowFieldsSQL lists the columns of a hit or lead row of hydrateSQL.
-const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,manifest_blob_id,common_metadata,title`
+const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,manifest_blob_id,common_metadata,extensions_blob_id,title`
 
 // For pre-expansion writes, sort only the requested segmentation's segments
 // to retain the lowest-ordinal, then lowest-ID ordering of the old lead index.
@@ -818,9 +818,15 @@ var hydrateTailSQL = `
 SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
  jsonb_build_object('source_ranges',c.derivation->'source_ranges','source_separator',c.derivation->'source_separator','region',c.derivation->'region','ordinal',coalesce((c.derivation->>'ordinal')::integer,0)),
  ` + hydrateSourcesSQL + `,
- coalesce(c.title,''),c.common_metadata,coalesce(s.segment_count,0),
+ coalesce(c.title,''),c.common_metadata,
+ CASE WHEN NOT c.lead AND c.extensions_blob_id IS NOT NULL THEN
+ jsonb_build_object('key',xb.object_key,'sha256',xb.sha256,'size',xb.byte_length) END,
+ coalesce(s.segment_count,0),
  coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,'')
 FROM rows c
+LEFT JOIN LATERAL (SELECT xb.organization,xb.blob_id,xb.object_key,xb.sha256,xb.byte_length FROM content_blobs xb
+ WHERE NOT c.lead AND c.extensions_blob_id IS NOT NULL AND (xb.organization,xb.blob_id)>=(c.organization,c.extensions_blob_id)
+ ORDER BY xb.organization,xb.blob_id LIMIT 1) xb ON (xb.organization,xb.blob_id)=(c.organization,c.extensions_blob_id)
 LEFT JOIN storage_orgs so ON NOT c.lead AND so.organization=c.organization
 LEFT JOIN storage_space_ids sp ON NOT c.lead AND sp.space_id=c.embedding_space
 LEFT JOIN LATERAL (SELECT s.organization,s.id,s.segment_count FROM segmentations s
@@ -1356,12 +1362,12 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		var lead bool
 		var l content.Located
 		var corpusID string
-		var derivation, sourcesRaw, commonMetadata []byte
+		var derivation, sourcesRaw, commonMetadata, extensionsBlob []byte
 		var media content.HitMedia
 		var mediaWidth, mediaHeight int32
 		h := &l.Hydrated
 		if err = rows.Scan(&n, &lead, &h.RecordID, &h.VersionID, &corpusID, &h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
-			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &h.TotalPassages,
+			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &extensionsBlob, &h.TotalPassages,
 			&media.PartKey, &media.MediaType, &media.BlobID, &mediaWidth, &mediaHeight, &media.ThumbnailObjectKey); err != nil {
 			return nil, err
 		}
@@ -1377,6 +1383,16 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		}
 		if !scope.Contains(corpusID) {
 			continue
+		}
+		metadataBlob, err := versionJSONBlob(extensionsBlob)
+		if err != nil {
+			return nil, err
+		}
+		if metadataBlob != nil {
+			if metadataBlob.Key == "" {
+				return nil, content.ErrArtifactMissing
+			}
+			l.ExtensionsBlob = *metadataBlob
 		}
 		if l.ManifestBlob.Key == "" {
 			if l.Sources, err = decodeHydratedSources(len(h.Segment.Derivation.SourceRanges), sourcesRaw); err != nil {

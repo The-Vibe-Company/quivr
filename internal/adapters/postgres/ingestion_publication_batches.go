@@ -92,21 +92,39 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 	seen := map[string]bool{}
 	preparations := make([]journalPreparation, len(entries))
 	members := make([]context.Context, len(entries))
+	pending := make(map[string]content.Blob)
 	for i, e := range entries {
 		if e.Organization != org || e.RecordID == "" || seen[e.RecordID] || e.Context == nil {
 			return content.ErrInvalid
 		}
 		seen[e.RecordID] = true
 		members[i] = e.Context
+		var metadata versionMetadataWrite
+		switch e.Kind {
+		case content.CommitPublication, content.CommitMaterialization:
+			w, p := e.Publication.Work, e.Publication.Publication
+			if w.Organization != org || w.RecordID != e.RecordID || p.Quarantine != nil {
+				return content.ErrInvalid
+			}
+			if err := e.Context.Err(); err != nil {
+				return err
+			}
+			prepareCtx, cancel := context.WithCancel(ingestionMemberContext{ctx, e.Context})
+			stop := context.AfterFunc(e.Context, cancel)
+			prepared, err := s.publicationMetadata(prepareCtx, w, pending)
+			stop()
+			cancel()
+			metadata = prepared
+			if err != nil {
+				return err
+			}
+		}
 		preparations[i] = func(groupCtx context.Context, tx pgx.Tx) (journalFinish, error) {
 			member := context.WithValue(ingestionMemberContext{groupCtx, e.Context}, journalGroupKey{}, journalGroupOf(groupCtx))
 			switch e.Kind {
 			case content.CommitPublication, content.CommitMaterialization:
 				w, p := e.Publication.Work, e.Publication.Publication
-				if w.Organization != org || w.RecordID != e.RecordID || p.Quarantine != nil {
-					return nil, content.ErrInvalid
-				}
-				finish, err := preparePublication(member, tx, w, p)
+				finish, err := preparePublication(member, tx, w, p, metadata)
 				if finish == nil && err == nil && e.Kind == content.CommitPublication {
 					// Another worker may have materialized the receipt while its
 					// provider ran. Resolution alone does not prove keyword readiness.

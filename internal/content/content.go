@@ -338,11 +338,14 @@ type StoredVersion struct {
 	AcceptedAt             *time.Time
 	Steps                  Steps
 	ManifestBlob, TextBlob Blob
-	Provenance             map[string]any
-	Extensions             Extensions
-	Availability           Availability
-	Processing             Processing
-	Diagnostics            []Diagnostic
+	// Non-nil descriptors are authoritative for the corresponding metadata.
+	// The content service resolves them after authorizing the Version.
+	ProvenanceBlob, ExtensionsBlob *Blob
+	Provenance                     map[string]any
+	Extensions                     Extensions
+	Availability                   Availability
+	Processing                     Processing
+	Diagnostics                    []Diagnostic
 }
 type Work struct {
 	Organization, ReceiptID, RecordID, VersionID, Digest, Slot string
@@ -1043,7 +1046,11 @@ func (s Service) Lookup(ctx context.Context, scope corpus.Scope, entries []Looku
 		ref := pending[i]
 		read := versions[ref]
 		defer recoverLookupRead(ctx, "version", &read.err)
-		v := stored[ref].value
+		v, err := s.resolveVersionMetadata(ctx, org, stored[ref].value)
+		if err != nil {
+			read.err = err
+			return
+		}
 		manifest, err := s.versionManifest(ctx, org, v)
 		if err != nil {
 			read.err = err
@@ -1266,6 +1273,10 @@ func scopedVersion(scope corpus.Scope, stored StoredVersion, err error) (StoredV
 	return stored, nil
 }
 func (s Service) versionFromStored(ctx context.Context, scope corpus.Scope, recordID, id string, stored StoredVersion) (Version, error) {
+	stored, err := s.resolveVersionMetadata(ctx, scope.Organization, stored)
+	if err != nil {
+		return Version{}, err
+	}
 	manifest, err := s.versionManifest(ctx, scope.Organization, stored)
 	if err != nil {
 		return Version{}, err
@@ -1307,6 +1318,55 @@ func (s Service) versionBlob(ctx context.Context, key blobCacheKey) (*blobCacheE
 		}
 		return newBlobEntry(key, string(data)), nil
 	})
+}
+
+func (s Service) resolveVersionMetadata(ctx context.Context, org string, v StoredVersion) (StoredVersion, error) {
+	var extErr error
+	if v.ProvenanceBlob != nil && v.ExtensionsBlob != nil {
+		// The two objects are independent. Keep provenance error precedence
+		// while allowing its failure to cancel the concurrent extensions read.
+		extensionsCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			defer recoverLookupRead(extensionsCtx, "version extensions", &extErr)
+			extErr = s.readVersionMetadata(extensionsCtx, org, v.ExtensionsBlob, &v.Extensions)
+		})
+		provenanceErr := s.readVersionMetadata(ctx, org, v.ProvenanceBlob, &v.Provenance)
+		if provenanceErr != nil {
+			cancel()
+		}
+		wg.Wait()
+		if provenanceErr != nil {
+			return v, fmt.Errorf("read version provenance: %w", provenanceErr)
+		}
+	} else {
+		if err := s.readVersionMetadata(ctx, org, v.ProvenanceBlob, &v.Provenance); err != nil {
+			return v, fmt.Errorf("read version provenance: %w", err)
+		}
+		extErr = s.readVersionMetadata(ctx, org, v.ExtensionsBlob, &v.Extensions)
+	}
+	if extErr != nil {
+		return v, fmt.Errorf("read version extensions: %w", extErr)
+	}
+	return v, nil
+}
+
+func (s Service) readVersionMetadata(ctx context.Context, org string, blob *Blob, dst any) error {
+	if blob == nil {
+		return nil
+	}
+	if blob.Key == "" || s.Blobs == nil {
+		return ErrArtifactMissing
+	}
+	entry, err := s.versionBlob(ctx, blobCacheKey{organization: org, key: blob.Key, sha256: blob.SHA256, size: blob.Size})
+	if err != nil {
+		return err
+	}
+	if err = json.Unmarshal([]byte(entry.text), dst); err != nil {
+		return ErrArtifactCorrupt
+	}
+	return nil
 }
 
 // versionManifest reads a Version's Manifest and normalized text Blobs and

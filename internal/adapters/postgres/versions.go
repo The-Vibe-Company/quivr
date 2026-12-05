@@ -31,19 +31,24 @@ var _ content.VersionReader = VersionStore{}
 // storedVersionSQL selects a Version's canonical columns, scanned into
 // storedVersionRow.targets, from record_versions v joined by
 // storedVersionJoinsSQL.
-const storedVersionSQL = `v.record_id,v.id,r.corpus_id,t.object_key,t.sha256,t.byte_length,m.object_key,m.sha256,m.byte_length,v.provenance,v.extensions,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),r.record_acl`
+const storedVersionSQL = `v.record_id,v.id,r.corpus_id,t.object_key,t.sha256,t.byte_length,m.object_key,m.sha256,m.byte_length,` + versionJSONFieldsSQL + `,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),r.record_acl`
 
-const storedVersionJoinsSQL = ` JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) JOIN content_blobs t ON (t.organization,t.blob_id)=(v.organization,v.text_blob_id) JOIN content_blobs m ON (m.organization,m.blob_id)=(v.organization,v.manifest_blob_id) LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot) LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order`
+const storedVersionJoinsSQL = ` JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) JOIN content_blobs t ON (t.organization,t.blob_id)=(v.organization,v.text_blob_id) JOIN content_blobs m ON (m.organization,m.blob_id)=(v.organization,v.manifest_blob_id) LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot) LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order` + versionJSONJoinsSQL
 
 // storedVersionRow is one scanned row of storedVersionSQL.
 type storedVersionRow struct {
-	v                      content.StoredVersion
-	provenance, extensions []byte
+	v        content.StoredVersion
+	metadata versionJSON
 }
 
 func (r *storedVersionRow) targets() []any {
 	v := &r.v
-	return []any{&v.RecordID, &v.ID, &v.CorpusID, &v.TextBlob.Key, &v.TextBlob.SHA256, &v.TextBlob.Size, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size, &r.provenance, &r.extensions, &v.AcceptedAt, &v.Steps.Materialized, &v.Steps.Segmented, &v.Steps.RetrievalReady, &v.Steps.Enriched, &v.Steps.Evaluated, &v.Steps.Quarantined, &v.Steps.Withdrawn, &v.SourceMediaType, &v.RecordACL}
+	targets := []any{&v.RecordID, &v.ID, &v.CorpusID, &v.TextBlob.Key, &v.TextBlob.SHA256, &v.TextBlob.Size, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size}
+	return appendVersionMetadataTargets(targets, v, &r.metadata)
+}
+
+func appendVersionMetadataTargets(targets []any, v *content.StoredVersion, metadata *versionJSON) []any {
+	return append(append(targets, metadata.targets()...), &v.AcceptedAt, &v.Steps.Materialized, &v.Steps.Segmented, &v.Steps.RetrievalReady, &v.Steps.Enriched, &v.Steps.Evaluated, &v.Steps.Quarantined, &v.Steps.Withdrawn, &v.SourceMediaType, &v.RecordACL)
 }
 
 // decode completes the scanned Version: UTC steps, provenance and extensions.
@@ -52,9 +57,22 @@ func (r *storedVersionRow) decode() (content.StoredVersion, error) {
 	v.Steps.Accepted = v.AcceptedAt
 	v.Steps = utcSteps(v.Steps)
 	v.AcceptedAt = v.Steps.Accepted
-	err := json.Unmarshal(r.provenance, &v.Provenance)
-	if err == nil {
-		err = json.Unmarshal(r.extensions, &v.Extensions)
+	// Carry external metadata references into the content service. It reads
+	// their bytes only after checking the caller's Corpus and archive scope.
+	var err error
+	if v.ProvenanceBlob, err = versionJSONBlob(r.metadata.provenanceBlob); err != nil {
+		return v, err
+	}
+	if v.ExtensionsBlob, err = versionJSONBlob(r.metadata.extensionsBlob); err != nil {
+		return v, err
+	}
+	if v.ProvenanceBlob == nil {
+		if err = json.Unmarshal(r.metadata.provenance, &v.Provenance); err != nil {
+			return v, err
+		}
+	}
+	if v.ExtensionsBlob == nil {
+		err = json.Unmarshal(r.metadata.extensions, &v.Extensions)
 	}
 	return v, err
 }
@@ -108,9 +126,9 @@ var _ interface {
 // them.
 type batchedVersion struct {
 	ref     content.VersionRef
-	v       content.StoredVersion
 	status  versionStatusRow
 	sources diagnosticSources
+	v       content.StoredVersion
 	err     error
 }
 
@@ -215,8 +233,8 @@ func (s VersionStore) scanVersionsByID(ctx context.Context, sql string, args []a
 	defer rows.Close()
 	var out []*batchedVersion
 	for rows.Next() {
-		var row storedVersionRow
 		f := &batchedVersion{}
+		var row storedVersionRow
 		st := &f.status
 		if err = rows.Scan(append(row.targets(), &st.baseline, &st.quarantined, &st.withdrawn, &st.current, &st.processing, &st.errorCode, &st.enrichmentState, &st.enrichmentError, &st.servedComplete, &f.sources.enrichmentReason, &f.sources.quarantine)...); err != nil {
 			return nil, err
@@ -243,13 +261,13 @@ func (r keyedRow) Scan(dest ...any) error {
 // Organization in a single statement. Unlike Version it skips the normalized
 // text Blob, availability, processing and diagnostics, which derivation does
 // not read. Versions that are absent or not visible produce no row.
-const canonicalVersionsSQL = `SELECT v.record_id,v.id,r.corpus_id,m.object_key,m.sha256,m.byte_length,v.provenance,v.extensions,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),r.record_acl
+const canonicalVersionsSQL = `SELECT v.record_id,v.id,r.corpus_id,m.object_key,m.sha256,m.byte_length,` + versionJSONFieldsSQL + `,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),r.record_acl
  FROM unnest($2::text[]) AS x(id)
  JOIN record_versions v ON v.organization=$1 AND v.id=x.id
  JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
  JOIN content_blobs m ON (m.organization,m.blob_id)=(v.organization,v.manifest_blob_id)
  LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
- LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order
+ LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order` + versionJSONJoinsSQL + `
  WHERE true`
 
 // CanonicalVersions reads the canonical content metadata of many Versions in
@@ -272,21 +290,17 @@ func (s VersionStore) CanonicalVersions(ctx context.Context, org string, version
 	defer rows.Close()
 	out := make([]content.StoredVersion, 0, len(ids))
 	for rows.Next() {
-		var v content.StoredVersion
-		var provenance, extensions []byte
-		if err = rows.Scan(&v.RecordID, &v.ID, &v.CorpusID, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size, &provenance, &extensions, &v.AcceptedAt, &v.Steps.Materialized, &v.Steps.Segmented, &v.Steps.RetrievalReady, &v.Steps.Enriched, &v.Steps.Evaluated, &v.Steps.Quarantined, &v.Steps.Withdrawn, &v.SourceMediaType, &v.RecordACL); err != nil {
+		var row storedVersionRow
+		v := &row.v
+		targets := []any{&v.RecordID, &v.ID, &v.CorpusID, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size}
+		if err = rows.Scan(appendVersionMetadataTargets(targets, v, &row.metadata)...); err != nil {
 			return nil, err
 		}
-		v.Steps.Accepted = v.AcceptedAt
-		v.Steps = utcSteps(v.Steps)
-		v.AcceptedAt = v.Steps.Accepted
-		if err = json.Unmarshal(provenance, &v.Provenance); err != nil {
+		decoded, err := row.decode()
+		if err != nil {
 			return nil, err
 		}
-		if err = json.Unmarshal(extensions, &v.Extensions); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
+		out = append(out, decoded)
 	}
 	return out, rows.Err()
 }
