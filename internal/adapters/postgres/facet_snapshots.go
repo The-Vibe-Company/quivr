@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
@@ -55,12 +56,20 @@ const (
 	queryCanceled = "57014"
 )
 
+var errSnapshotRouteChanged = errors.New("facet snapshot generation changed during refresh")
+
 var _ content.FastFacetReader = RecordStore{}
 
 // One snapshot refresh at a time in this process.
 var facetRefreshes = make(chan struct{}, 1)
 
 type facetSnapshot struct {
+	Fields     map[string]snapshotField    `json:"fields"`
+	Modalities map[string]snapshotModality `json:"modalities,omitempty"`
+}
+
+type snapshotModality struct {
+	Count  int64                    `json:"count"`
 	Fields map[string]snapshotField `json:"fields"`
 }
 type snapshotField struct {
@@ -159,84 +168,86 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 	return out, err
 }
 
-// boundedFieldRows counts every field of a query with no predicate in one
-// repeatable-read snapshot, as a single statement would. The fields that the
-// filter-values index can count share one statement over that index, which
-// joins the current Records and their Versions once for all of them: one
-// statement per field would read and hash both tables again for each field.
-// One statement over projection_metadata reads and detoasts every Record's
-// metadata, where such a field needs only its own rows of the index; the
-// other fields still share that one statement.
-func (s RecordStore) boundedFieldRows(ctx context.Context, org string, q content.FacetQuery, limit time.Duration, workMem string) ([][]rawBucket, error) {
+// All fields share the compact scan when it is ready. During the backfill,
+// fields supported by the legacy index still share its scan, with canonical
+// JSON aggregation for the other fields.
+func countSnapshotFields(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org string, q content.FacetQuery) ([][]rawBucket, error) {
+	if len(q.Fields) == 0 {
+		return nil, nil
+	}
+	ready, retired, err := facetPostingStatus(org, q.Records.FilterRoutes, func(sql string, args []any, dest ...any) error {
+		return tx.QueryRow(ctx, sql, args...).Scan(dest...)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ready {
+		sql, args := compactFacetRowsSQL(ctx, org, q)
+		return scanFacetRows(ctx, tx, len(q.Fields), sql, args)
+	}
 	out := make([][]rawBucket, len(q.Fields))
-	err := s.bounded(ctx, limit, workMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
-		var indexed, rest []int
-		for i, f := range q.Fields {
-			one := q
-			one.Fields = []content.FacetField{f}
-			if canUseFilterValuesFacets(one) {
-				indexed = append(indexed, i)
-			} else {
+	var indexed, rest []int
+	for i, f := range q.Fields {
+		one := q
+		one.Fields = []content.FacetField{f}
+		if canUseFilterValuesFacets(one) {
+			indexed = append(indexed, i)
+		} else {
+			rest = append(rest, i)
+		}
+	}
+	if len(indexed) > 0 {
+		ready, err := filterValuesReady(ctx, tx, org, q.Records.FilterRoutes, pool)
+		if err != nil {
+			return nil, err
+		}
+		if !ready || retired {
+			indexed, rest = nil, nil
+			for i := range q.Fields {
 				rest = append(rest, i)
 			}
 		}
-		if len(indexed) > 0 {
-			ready, err := filterValuesReady(ctx, tx, org, q.Records.FilterRoutes, s.Pool)
-			if err != nil {
-				return err
-			}
-			if !ready {
-				indexed, rest = nil, nil
-				for i := range q.Fields {
-					rest = append(rest, i)
-				}
-			}
+	}
+	if len(indexed) > 0 {
+		if err := hashJoinsOnly(ctx, tx); err != nil {
+			return nil, err
 		}
-		if len(indexed) > 0 {
-			if err := hashJoinsOnly(ctx, tx); err != nil {
-				return err
-			}
-			these := q
-			these.Fields = make([]content.FacetField, len(indexed))
-			for j, i := range indexed {
-				these.Fields[j] = q.Fields[i]
-			}
-			sql, args := filterValuesFacetRowsSQL(ctx, org, these, "")
-			counted, err := scanFacetRows(ctx, tx, len(indexed), sql, args)
-			if err != nil {
-				return err
-			}
-			for j, i := range indexed {
-				out[i] = counted[j]
-			}
+		these := q
+		these.Fields = make([]content.FacetField, len(indexed))
+		for j, i := range indexed {
+			these.Fields[j] = q.Fields[i]
 		}
-		if len(rest) == 0 {
-			return nil
-		}
-		// The remaining fields read projection_metadata, where the planner's
-		// own join choice stands.
-		if _, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop','on',true)`); err != nil {
-			return err
-		}
-		others := q
-		others.Fields = make([]content.FacetField, len(rest))
-		for j, i := range rest {
-			others.Fields[j] = q.Fields[i]
-		}
-		sql, args, _, err := planFacetRows(ctx, tx, s.Pool, org, others, "")
+		sql, args := filterValuesFacetRowsSQL(ctx, org, these, "")
+		counted, err := scanFacetRows(ctx, tx, len(indexed), sql, args)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		counted, err := scanFacetRows(ctx, tx, len(rest), sql, args)
-		if err != nil {
-			return err
-		}
-		for j, i := range rest {
+		for j, i := range indexed {
 			out[i] = counted[j]
 		}
-		return nil
-	})
-	return out, err
+	}
+	if len(rest) == 0 {
+		return out, nil
+	}
+	// The remaining fields read projection_metadata, where the planner's
+	// own join choice stands.
+	if _, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop','on',true)`); err != nil {
+		return nil, err
+	}
+	others := q
+	others.Fields = make([]content.FacetField, len(rest))
+	for j, i := range rest {
+		others.Fields[j] = q.Fields[i]
+	}
+	sql, args := facetRowsSQL(ctx, org, others, "")
+	counted, err := scanFacetRows(ctx, tx, len(rest), sql, args)
+	if err != nil {
+		return nil, err
+	}
+	for j, i := range rest {
+		out[i] = counted[j]
+	}
+	return out, nil
 }
 
 // bounded runs fn in a read-only transaction under the statement limit and
@@ -276,7 +287,7 @@ func (s RecordStore) bounded(ctx context.Context, limit time.Duration, workMem s
 // predicate, or only whole UTC days of the single date field it counts.
 func snapshotScope(q content.FacetQuery) (dayRange, bool) {
 	var days dayRange
-	if q.Modality != "" || q.Records.Modality != "" || len(q.SourceNamespaces) > 0 || q.Records.AcceptedAfter != nil || q.Records.AcceptedBefore != nil {
+	if len(q.SourceNamespaces) > 0 || q.Records.AcceptedAfter != nil || q.Records.AcceptedBefore != nil {
 		return days, false
 	}
 	for i, route := range q.Records.FilterRoutes {
@@ -333,11 +344,12 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		routes[r.CorpusID] = r.GenerationID
 		ids = append(ids, r.CorpusID)
 	}
-	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT c.id,c.archived,s.generation_id,s.data,s.taken_at,
+	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT c.id,c.archived,s.generation_id,
+ CASE WHEN $5::text='' THEN s.data->'fields' ELSE s.data->'modalities'->$5->'fields' END,s.taken_at,
  s.taken_at < now()-greatest($3::float8*interval '1 second',s.duration_ms*$4::float8*interval '1 millisecond'),
  COALESCE(s.duration_ms,0)
  FROM corpora c LEFT JOIN facet_snapshots s ON s.organization=c.organization AND s.corpus_id=c.id AND s.data IS NOT NULL
- WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids, facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost))
+ WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids, facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost), q.Records.Modality)
 	if err != nil {
 		return content.FacetCounts{}, false, false, err
 	}
@@ -363,13 +375,13 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 			continue
 		}
 		totalDurationMS += durationMS
-		if generation == nil || *generation != routes[id] {
+		if generation == nil || *generation != routes[id] || data == nil {
 			usable = false
 			refresh = append(refresh, id)
 			continue
 		}
 		var snap facetSnapshot
-		if err = json.Unmarshal(data, &snap); err != nil {
+		if err = json.Unmarshal(data, &snap.Fields); err != nil {
 			rows.Close()
 			return content.FacetCounts{}, false, false, err
 		}
@@ -534,7 +546,7 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 	err := s.Pool.QueryRow(ctx, `INSERT INTO facet_snapshots(organization,corpus_id,refreshing_until) VALUES($1,$2,now()+$4::float8*interval '1 second')
  ON CONFLICT(organization,corpus_id) DO UPDATE SET refreshing_until=EXCLUDED.refreshing_until
  WHERE (facet_snapshots.refreshing_until IS NULL OR facet_snapshots.refreshing_until<now())
- AND (facet_snapshots.data IS NULL OR facet_snapshots.generation_id<>$3
+ AND (facet_snapshots.data IS NULL OR facet_snapshots.generation_id<>$3 OR NOT (facet_snapshots.data ? 'modalities')
   OR facet_snapshots.taken_at<now()-greatest($5::float8*interval '1 second',facet_snapshots.duration_ms*$6::float8*interval '1 millisecond'))
  RETURNING clock_timestamp(),refreshing_until`, org, corpusID, generation, facetSnapshotLease.Seconds(), facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost)).Scan(&started, &leaseUntil)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -559,26 +571,93 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 		}
 	}
 	q := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{corpusID}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: corpusID, GenerationID: generation}}}, Fields: fields}
-	counted, err := s.boundedFieldRows(ctx, org, q, facetSnapshotDeadline, facetSnapshotWorkMem)
+	var snap facetSnapshot
+	err = s.bounded(ctx, facetSnapshotDeadline, facetSnapshotWorkMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
+		var err error
+		snap, err = s.buildFacetSnapshot(ctx, tx, org, q)
+		return err
+	})
+	if errors.Is(err, errSnapshotRouteChanged) {
+		_, err = s.Pool.Exec(ctx, `UPDATE facet_snapshots SET refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$3`, org, corpusID, leaseUntil)
+		return err
+	}
 	if err != nil {
 		shrinkLease()
 		return err
-	}
-	snap := facetSnapshot{Fields: map[string]snapshotField{}}
-	for i, f := range fields {
-		snap.Fields[f.Field] = snapshotField{Type: f.Type, Complete: len(counted[i]) < f.Limit, Buckets: append([]rawBucket{}, counted[i]...)}
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {
 		shrinkLease()
 		return err
 	}
-	_, err = s.Pool.Exec(ctx, `UPDATE facet_snapshots SET generation_id=$3,data=$4,taken_at=$5,duration_ms=$6,refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`,
-		org, corpusID, generation, data, started, time.Since(started).Milliseconds())
+	_, err = s.Pool.Exec(ctx, `UPDATE facet_snapshots SET generation_id=$3,data=$4,taken_at=$5,duration_ms=$6,refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$7`,
+		org, corpusID, generation, data, started, time.Since(started).Milliseconds(), leaseUntil)
 	if err != nil {
 		shrinkLease()
 	}
 	return err
+}
+
+func (s RecordStore) buildFacetSnapshot(ctx context.Context, tx pgx.Tx, org string, q content.FacetQuery) (facetSnapshot, error) {
+	var generation *string
+	route := q.Records.FilterRoutes[0]
+	if err := tx.QueryRow(ctx, "SELECT "+routedGenerationSQL("$1", "$2"), org, route.CorpusID).Scan(&generation); err != nil {
+		return facetSnapshot{}, err
+	}
+	if generation == nil || *generation != route.GenerationID {
+		return facetSnapshot{}, errSnapshotRouteChanged
+	}
+	// Find serving modalities from the same repeatable-read snapshot as the
+	// unfiltered and per-modality field counts. DISTINCT counts a Version with
+	// multiple passages of one modality only once.
+	args := []any{org, q.Records.CorpusIDs}
+	where := catalogRange(q.Records, &args)
+	rows, err := tx.Query(ctx, `SELECT m.modality,count(*) FROM records
+ CROSS JOIN LATERAL (SELECT DISTINCT `+segmentModalitySQL+` AS modality`+
+		catalogModalityMembershipSQL(routedGenerationSQL("records.organization", "records.corpus_id"))+`) m
+ WHERE `+where+` GROUP BY m.modality`, args...)
+	if err != nil {
+		return facetSnapshot{}, err
+	}
+	counts := map[string]int64{}
+	var mode string
+	var count int64
+	_, err = pgx.ForEachRow(rows, []any{&mode, &count}, func() error {
+		counts[mode] = count
+		return nil
+	})
+	if err != nil {
+		return facetSnapshot{}, err
+	}
+	counted, err := countSnapshotFields(ctx, tx, s.Pool, org, q)
+	if err != nil {
+		return facetSnapshot{}, err
+	}
+	snap := facetSnapshot{Fields: snapshotFields(q.Fields, counted), Modalities: map[string]snapshotModality{}}
+	for _, mode := range []string{content.ModalityText, content.ModalityImage, content.ModalityAudio, content.ModalityVideo} {
+		var buckets [][]rawBucket
+		if counts[mode] > 0 {
+			q.Records.Modality = mode
+			buckets, err = countSnapshotFields(ctx, tx, s.Pool, org, q)
+			if err != nil {
+				return facetSnapshot{}, err
+			}
+		}
+		snap.Modalities[mode] = snapshotModality{Count: counts[mode], Fields: snapshotFields(q.Fields, buckets)}
+	}
+	return snap, nil
+}
+
+func snapshotFields(fields []content.FacetField, counted [][]rawBucket) map[string]snapshotField {
+	out := make(map[string]snapshotField, len(fields))
+	for i, f := range fields {
+		var buckets []rawBucket
+		if len(counted) > 0 {
+			buckets = counted[i]
+		}
+		out[f.Field] = snapshotField{Type: f.Type, Complete: len(buckets) < f.Limit, Buckets: append([]rawBucket{}, buckets...)}
+	}
+	return out
 }
 
 // sampleFacets counts the Records whose ID falls in a range sized for about

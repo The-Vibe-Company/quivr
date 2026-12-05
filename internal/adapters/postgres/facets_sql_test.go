@@ -3,9 +3,11 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,11 +176,11 @@ func (t *facetSQLTracer) count(substr string) int {
 	return n
 }
 
-// Owns byte-identical bucket parity between the projection_metadata_filter_values
-// index-only path and the canonical projection_metadata path on real PostgreSQL 17,
+// Owns bucket parity for compact and legacy postings against the canonical
+// JSON projection on PostgreSQL 17,
 // including tie-breaking, duplicate/empty/null arrays, eligibility fences, ACLs,
 // metadata AnyOf filters, sampling (below), and fallback when filter_indexed=false.
-func TestFacetsFilterValuesIndexParity(t *testing.T) {
+func TestFacetPostingParity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := queueWorkPool(t, ctx)
@@ -200,7 +202,7 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 	for _, c := range []struct {
 		id       string
 		archived bool
-	}{{"ca", false}, {"cb", false}, {"cc", true}} {
+	}{{"ca", false}, {"cb", false}, {"cc", true}, {"empty", false}} {
 		exec(`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval,archived) VALUES($1,$2,$2,'\x'::bytea,$2,'{}'::jsonb,$3)`, org, c.id, c.archived)
 	}
 	exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES($1,'b1','k1','s1',1)`, org)
@@ -407,8 +409,8 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.below == "" {
-				if !tracer.saw("FROM projection_metadata_filter_values fv") {
-					t.Fatalf("expected index-only projection_metadata_filter_values query")
+				if !tracer.saw("JOIN facet_postings p") || tracer.saw("FROM projection_metadata_filter_values fv") {
+					t.Fatal("ready scope did not count from compact postings")
 				}
 				if tracer.saw("JOIN projection_metadata pm") {
 					t.Fatalf("unexpected join on projection_metadata when filter_indexed=true")
@@ -446,9 +448,7 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 			if tracer.saw("FROM pg_index") {
 				t.Fatal("warm facet count checked pg_index")
 			}
-			if !tracer.saw("set_config('enable_nestloop','off',true)") {
-				t.Fatalf("the filter-values count did not plan with hash joins only")
-			}
+
 		})
 	}
 
@@ -493,12 +493,17 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 	snapshotFields := append(append([]content.FacetField(nil), multiFields...), content.FacetField{Field: "metadata.rating", Type: "number", Limit: 10})
 	snapshotQuery := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}, Fields: snapshotFields}
 	tracer.reset()
-	got, err := RecordStore{Pool: tracedPool}.boundedFieldRows(ctx, org, snapshotQuery, time.Minute, "")
+	tx, err := tracedPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := tracer.count("FROM projection_metadata_filter_values fv"); n != 1 {
-		t.Fatalf("snapshot refresh ran %d filter-values statements, want 1 for all %d indexed fields", n, len(multiFields))
+	got, err := countSnapshotFields(ctx, tx, tracedPool, org, snapshotQuery)
+	_ = tx.Rollback(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := tracer.count("JOIN facet_postings p"); n != 1 || tracer.saw("JOIN projection_metadata pm") {
+		t.Fatalf("snapshot refresh used %d compact count statements, want one for all fields", n)
 	}
 	pmSQL, pmArgs := facetRowsSQL(ctx, org, snapshotQuery, "")
 	if want := runSQL(ctx, len(snapshotFields), pmSQL, pmArgs); !reflect.DeepEqual(got, want) || len(want[len(want)-1]) == 0 {
@@ -559,25 +564,22 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 		t.Fatalf("multi-field statement read %d buffers, want fewer than the %d of one statement per field", together, apart)
 	}
 
-	// Flipping one row to filter_indexed=false must fall back to projection_metadata
-	// and preserve exact bucket parity.
-	exec(`UPDATE projection_metadata SET filter_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
+	// A pending compact row keeps the whole generation on the legacy path.
+	// If legacy is also pending, canonical JSON still yields identical counts.
 	tc := cases[1]
-	tracer.reset()
-	got, err = facetRows(tc.ctx, tracedPool, org, tc.q, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !tracer.saw("JOIN projection_metadata pm") {
-		t.Fatalf("expected fallback to projection_metadata when filter_indexed=false")
-	}
-	if tracer.saw("FROM projection_metadata_filter_values fv") {
-		t.Fatalf("unexpected projection_metadata_filter_values scan when filter_indexed=false")
-	}
 	pmSQL, pmArgs = facetRowsSQL(tc.ctx, org, tc.q, "")
 	want := runSQL(tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("fallback buckets = %#v, want %#v", got, want)
+	exec(`UPDATE projection_metadata SET compact_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
+	tracer.reset()
+	got, err = facetRows(tc.ctx, tracedPool, org, tc.q, "")
+	if err != nil || !reflect.DeepEqual(got, want) || !tracer.saw("FROM projection_metadata_filter_values fv") {
+		t.Fatalf("legacy fallback = %#v, want %#v during compact backfill: %v", got, want, err)
+	}
+	exec(`UPDATE projection_metadata SET filter_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
+	tracer.reset()
+	got, err = facetRows(tc.ctx, tracedPool, org, tc.q, "")
+	if err != nil || !reflect.DeepEqual(got, want) || !tracer.saw("JOIN projection_metadata pm") {
+		t.Fatalf("JSON fallback = %#v, want %#v during both backfills: %v", got, want, err)
 	}
 	tracer.reset()
 	if _, err = (RecordStore{Pool: tracedPool}).CountFacets(tc.ctx, org, tc.q); err != nil {
@@ -586,4 +588,82 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 	if tracer.saw("enable_nestloop") {
 		t.Fatalf("a count that reads projection_metadata must keep the planner's join choice")
 	}
+	t.Run("resumable retirement while publishing", func(t *testing.T) {
+		retire := func(corpus string) error {
+			_, err := pool.Exec(ctx, `SELECT retire_legacy_facet_scope($1,$2,$3)`, org, corpus, gen)
+			return err
+		}
+		if err := retire("ca"); err == nil {
+			t.Fatal("retirement accepted a generation with pending rows")
+		}
+		if err := EnsureIndexes(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+		exec(`DELETE FROM facet_postings p USING facet_scopes s, facet_versions fv WHERE
+ (p.scope_id,p.version_int)=(fv.scope_id,fv.version_int) AND p.scope_id=s.scope_id
+ AND s.organization=$1 AND fv.version_id='v1'`, org)
+		if err := retire("ca"); err == nil {
+			t.Fatal("retirement accepted a generation with missing postings")
+		}
+		exec(`UPDATE projection_metadata SET data=data WHERE organization=$1 AND version_id='v1'`, org)
+
+		// An existing lock on a legacy row makes the first prune incomplete.
+		// A new publication to the retired scope must still commit and count.
+		lock, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Rollback(ctx)
+		if _, err = lock.Exec(ctx, `SELECT FROM projection_metadata_filter_values
+ WHERE organization=$1 AND corpus_id='ca' AND version_id='v1' FOR UPDATE`, org); err != nil {
+			t.Fatal(err)
+		}
+		if err = retire("ca"); err != nil {
+			t.Fatal(err)
+		}
+		if err = EnsureIndexes(ctx, pool); !errors.Is(err, ErrIndexBusy) {
+			t.Fatalf("prune with locked rows: got %v, want resumable busy", err)
+		}
+		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.subjects}','["new","new"]')
+ WHERE organization=$1 AND version_id='v1'`, org)
+		if err = lock.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, corpus := range []string{"cb", "cc"} {
+			if err = retire(corpus); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = EnsureIndexes(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+		exec(`SELECT finish_legacy_facet_retirement()`)
+		if err = EnsureIndexes(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.subjects}','["new","new","later"]')
+ WHERE organization=$1 AND version_id='v1'`, org)
+
+		var legacyRows, legacyIndexes int
+		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM projection_metadata_filter_values),
+ (SELECT count(*) FROM pg_index WHERE indrelid='projection_metadata_filter_values'::regclass)`).Scan(&legacyRows, &legacyIndexes); err != nil {
+			t.Fatal(err)
+		}
+		if legacyRows != 0 || legacyIndexes != 0 {
+			t.Fatalf("retired EAV has %d rows and %d indexes", legacyRows, legacyIndexes)
+		}
+		query := tc.q
+		query.Records.CorpusIDs = append(slices.Clone(query.Records.CorpusIDs), "empty")
+		query.Records.FilterRoutes = append(slices.Clone(query.Records.FilterRoutes), content.CatalogFilterRoute{CorpusID: "empty", GenerationID: gen})
+		tracer.reset()
+		got, err := (RecordStore{Pool: tracedPool}).CountFacets(ctx, org, query)
+		if !tracer.saw("JOIN facet_postings p") || tracer.saw("JOIN projection_metadata pm") {
+			t.Fatal("an empty corpus forced the retired generation back to JSON")
+		}
+		want, decodeErr := decodeFacets(tc.q.Fields, runSQL(ctx, len(tc.q.Fields), pmSQL, pmArgs))
+		if err != nil || decodeErr != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("counts after retirement = %v, want %v: %v, %v", got, want, err, decodeErr)
+		}
+	})
+
 }

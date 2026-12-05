@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 )
 
 var _ content.FacetReader = RecordStore{}
@@ -99,12 +100,16 @@ func planFacetRows(ctx context.Context, db querier, pool *pgxpool.Pool, org stri
 	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
 		return "", nil, false, nil
 	}
-	if below == "" && canUseFilterValuesFacets(q) {
-		ready, err := filterValuesReady(ctx, db, org, q.Records.FilterRoutes, pool)
+	if below == "" {
+		from, err := facetPostingSource(ctx, db, pool, org, q)
 		if err != nil {
 			return "", nil, false, err
 		}
-		if ready {
+		switch from {
+		case compactPostings:
+			sql, args := compactFacetRowsSQL(ctx, org, q)
+			return sql, args, false, nil
+		case legacyPostings:
 			sql, args := filterValuesFacetRowsSQL(ctx, org, q, below)
 			return sql, args, true, nil
 		}
@@ -258,6 +263,147 @@ func checkFilterValuesReady(pool *pgxpool.Pool, org string, routes []content.Cat
 	return valid && noPending, err
 }
 
+type facetPostingStore uint8
+
+const (
+	projectionJSON facetPostingStore = iota
+	legacyPostings
+	compactPostings
+)
+
+// A ready scope and its publication markers are read in the same snapshot as
+// the consumer. If some routes are still pending and any route has retired its
+// legacy rows, the canonical JSON projection can answer for all routes.
+// A missing scope with no pending sources contributes zero postings.
+const compactFacetStatusSQL = `SELECT EXISTS(SELECT FROM facet_legacy_retirement) AND coalesce(bool_and(NOT EXISTS(
+ SELECT FROM projection_metadata pm WHERE pm.organization=$1 AND pm.generation_id=route.generation_id AND NOT pm.compact_indexed)),false),
+ coalesce(bool_or(s.legacy_retired),false) OR EXISTS(SELECT FROM facet_legacy_retirement WHERE retired)
+ FROM unnest($2::text[],$3::text[]) route(corpus_id,generation_id)
+ LEFT JOIN facet_scopes s ON (s.organization,s.corpus_id,s.generation_id)=($1,route.corpus_id,route.generation_id)`
+
+func facetPostingStatus(org string, routes []content.CatalogFilterRoute, scan func(string, []any, ...any) error) (ready, retired bool, err error) {
+	corpora, generations := make([]string, len(routes)), make([]string, len(routes))
+	for i, r := range routes {
+		corpora[i], generations[i] = r.CorpusID, r.GenerationID
+	}
+	err = scan(compactFacetStatusSQL, []any{org, corpora, generations}, &ready, &retired)
+	return
+}
+
+func facetPostingSource(ctx context.Context, db querier, pool *pgxpool.Pool, org string, q content.FacetQuery) (facetPostingStore, error) {
+	for _, f := range q.Fields {
+		switch f.Type {
+		case "string", "string_array", "datetime", "number", "boolean":
+		default:
+			return projectionJSON, nil
+		}
+	}
+	for _, route := range q.Records.FilterRoutes {
+		for _, f := range route.Filters {
+			if f.NumberRange != nil {
+				return projectionJSON, nil
+			}
+		}
+	}
+	ready, retired, err := facetPostingStatus(org, q.Records.FilterRoutes, func(sql string, args []any, dest ...any) error {
+		return db.QueryRow(ctx, sql, args...).Scan(dest...)
+	})
+	if err != nil {
+		return projectionJSON, err
+	}
+	if ready {
+		return compactPostings, nil
+	}
+	if !retired && canUseFilterValuesFacets(q) {
+		legacy, err := filterValuesReady(ctx, db, org, q.Records.FilterRoutes, pool)
+		if legacy {
+			return legacyPostings, nil
+		}
+		return projectionJSON, err
+	}
+	return projectionJSON, nil
+}
+
+// compactFilterValues matches dictionary entries in a field. The caller can
+// use the integer IDs to scan an anchor or probe a known Version's postings.
+func compactFilterValues(f corpus.TypedFilter, bind func(any) string) string {
+	where := "f.field=" + bind(f.Field) + "::text"
+	if len(f.AnyOf) > 0 {
+		values := make([]string, len(f.AnyOf))
+		for i, value := range f.AnyOf {
+			raw, _ := json.Marshal(value)
+			values[i] = string(raw)
+		}
+		where += " AND d.value=ANY(" + bind(values) + "::text[]::jsonb[])"
+	}
+	if f.Gte != "" {
+		where += " AND d.date_epoch_ms>=projection_metadata_filter_epoch(" + bind(f.Gte) + ")"
+	}
+	if f.Lte != "" {
+		where += " AND d.date_epoch_ms<=projection_metadata_filter_epoch(" + bind(f.Lte) + ")"
+	}
+	return where
+}
+
+const compactFilterFrom = ` FROM facet_fields f JOIN facet_values d USING (scope_id,field_id)
+ JOIN facet_postings p USING (scope_id,field_id,val_id)`
+
+func compactVersionFilter(f corpus.TypedFilter, versionAlias string, bind func(any) string) string {
+	return `EXISTS (SELECT 1` + compactFilterFrom + ` WHERE (p.scope_id,p.version_int)=(` + versionAlias +
+		`.scope_id,` + versionAlias + `.version_int) AND ` + compactFilterValues(f, bind) + `) `
+}
+
+func compactFacetRowsSQL(ctx context.Context, org string, q content.FacetQuery) (string, []any) {
+	args := []any{org, q.Records.CorpusIDs}
+	bind := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
+	where := facetRecordPredicates(ctx, q, "", &args)
+	routes := make([]string, 0, len(q.Records.FilterRoutes))
+	for _, route := range q.Records.FilterRoutes {
+		scope := `(SELECT scope_id FROM facet_scopes WHERE (organization,corpus_id,generation_id)=($1,` +
+			bind(route.CorpusID) + "," + bind(route.GenerationID) + "))"
+		conds := []string{"fv.scope_id=" + scope}
+		for _, f := range route.Filters {
+			// Build the matching posting IDs once per filter. The planner can
+			// start with a selective dictionary value before visiting Records.
+			conds = append(conds, "fv.version_int IN (SELECT p.version_int"+compactFilterFrom+
+				" WHERE p.scope_id="+scope+" AND "+compactFilterValues(f, bind)+")")
+		}
+		routes = append(routes, "SELECT fv.scope_id,fv.version_id,fv.version_int FROM facet_versions fv WHERE "+strings.Join(conds, " AND "))
+	}
+	fields := make([]string, len(q.Fields))
+	for i, f := range q.Fields {
+		fields[i] = f.Field
+	}
+	// Aggregate integer keys first. Decode the dictionary only once per
+	// distinct value before merging buckets across scopes and calendar periods.
+	eligible := "NOT MATERIALIZED"
+	if q.Records.Modality != "" {
+		// Membership can inspect several passages. Evaluate it once per
+		// eligible Record, before fanning out to that Record's facet values.
+		eligible = "MATERIALIZED"
+	}
+	sql := `WITH eligible AS ` + eligible + ` (
+ SELECT records.corpus_id,records.current_version_id FROM records
+ JOIN record_versions v ON (v.organization,v.id)=(records.organization,records.current_version_id)
+ WHERE ` + where + `
+ ), routed_versions AS (` + strings.Join(routes, " UNION ALL ") + `
+ ), integer_counts AS (
+ SELECT p.scope_id,p.field_id,p.val_id,count(*) AS documents
+ FROM routed_versions fv JOIN facet_scopes s USING (scope_id)
+ JOIN eligible e ON (e.corpus_id,e.current_version_id)=(s.corpus_id,fv.version_id)
+ JOIN facet_postings p USING (scope_id,version_int)
+ JOIN facet_fields f USING (scope_id,field_id)
+ WHERE f.field=ANY(` + bind(fields) + `::text[])
+ GROUP BY p.scope_id,p.field_id,p.val_id
+ ), counted AS (
+ SELECT f.field,d.value,CASE WHEN d.date_epoch_ms BETWEEN ` + fmt.Sprint(minFacetEpochMS) + ` AND ` + fmt.Sprint(maxFacetEpochMS) + `
+ THEN (d.date_epoch_ms+` + fmt.Sprint(-minFacetEpochMS) + `)/86400000 END AS day,ic.documents
+ FROM integer_counts ic JOIN facet_fields f USING (scope_id,field_id) JOIN facet_values d USING (scope_id,field_id,val_id)
+ ),`
+	sql += rankedFacetBuckets(q.Fields, "NOT spec.is_date OR c.day IS NOT NULL", bind)
+	return sql, args
+}
+
 func filterValuesFacetRowsSQL(ctx context.Context, org string, q content.FacetQuery, below string) (string, []any) {
 	args := []any{org, q.Records.CorpusIDs}
 	bind := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
@@ -307,10 +453,7 @@ var (
 // route each Corpus to its generation and keep its AnyOf filters.
 func filterValuesScope(ctx context.Context, q content.FacetQuery, below string, args *[]any) (records, values string) {
 	bind := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
-	rangeQuery := q.Records
-	rangeQuery.Metadata = nil
-	records = catalogRange(rangeQuery, args)
-	records += visibilityPredicate(ctx, args, "records")
+	records = facetRecordPredicates(ctx, q, below, args)
 
 	branches := make([]string, 0, len(q.Records.FilterRoutes))
 	for _, route := range q.Records.FilterRoutes {
@@ -329,14 +472,21 @@ func filterValuesScope(ctx context.Context, q content.FacetQuery, below string, 
 		branches = append(branches, "("+strings.Join(conds, " AND ")+")")
 	}
 	values = "fv.organization=$1 AND (" + strings.Join(branches, " OR ") + ")"
+	return records, values
+}
+
+func facetRecordPredicates(ctx context.Context, q content.FacetQuery, below string, args *[]any) string {
+	bind := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
+	rangeQuery := q.Records
+	rangeQuery.Metadata = nil
+	where := catalogRange(rangeQuery, args) + visibilityPredicate(ctx, args, "records")
 	if len(q.SourceNamespaces) > 0 {
-		records += " AND records.namespace=ANY(" + bind(q.SourceNamespaces) + "::text[])"
+		where += " AND records.namespace=ANY(" + bind(q.SourceNamespaces) + "::text[])"
 	}
 	if below != "" {
-		records += ` AND records.id COLLATE "C" >= ` + bind(recordIDPrefix) + ` AND records.id COLLATE "C" < ` + bind(below)
+		where += ` AND records.id COLLATE "C" >= ` + bind(recordIDPrefix) + ` AND records.id COLLATE "C" < ` + bind(below)
 	}
-	records += " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
-	return records, values
+	return where + " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
 }
 
 // filterValuesFieldsSQL counts several fields in one statement. The filter
@@ -348,12 +498,9 @@ func filterValuesScope(ctx context.Context, q content.FacetQuery, below string, 
 func filterValuesFieldsSQL(fields []content.FacetField, records, values string, args *[]any) string {
 	bind := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
 	var plain, dated []string
-	idx, names, isDate, units, limits := make([]int, len(fields)), make([]string, len(fields)), make([]bool, len(fields)), make([]string, len(fields)), make([]int, len(fields))
-	for i, f := range fields {
-		idx[i], names[i], isDate[i], units[i], limits[i] = i, f.Field, f.Type == "datetime", "day", f.Limit
-		if isDate[i] {
+	for _, f := range fields {
+		if f.Type == "datetime" {
 			dated = append(dated, f.Field)
-			units[i] = f.Interval
 		} else {
 			plain = append(plain, f.Field)
 		}
@@ -373,9 +520,20 @@ func filterValuesFieldsSQL(fields []content.FacetField, records, values string, 
 		` JOIN records ON records.organization=fv.organization AND records.corpus_id=fv.corpus_id AND records.current_version_id=fv.version_id` +
 		` JOIN record_versions v ON v.organization=records.organization AND v.id=records.current_version_id` +
 		` WHERE ` + records + ` GROUP BY 1,2,3),` +
-		` buckets AS (SELECT spec.idx,spec.is_date,spec.lim,CASE WHEN spec.is_date THEN to_jsonb(to_char(date_trunc(spec.unit,(date '0001-01-01'+c.day::int)::timestamp),'YYYY-MM-DD"T"HH24:MI:SS"Z"')) ELSE c.value END AS value,sum(c.documents)::bigint AS count` +
+		rankedFacetBuckets(fields, "(c.day IS NOT NULL)=spec.is_date", bind)
+}
+
+func rankedFacetBuckets(fields []content.FacetField, dayPredicate string, bind func(any) string) string {
+	idx, names, isDate, units, limits := make([]int, len(fields)), make([]string, len(fields)), make([]bool, len(fields)), make([]string, len(fields)), make([]int, len(fields))
+	for i, f := range fields {
+		idx[i], names[i], isDate[i], units[i], limits[i] = i, f.Field, f.Type == "datetime", "day", f.Limit
+		if isDate[i] {
+			units[i] = f.Interval
+		}
+	}
+	return ` buckets AS (SELECT spec.idx,spec.is_date,spec.lim,CASE WHEN spec.is_date THEN to_jsonb(to_char(date_trunc(spec.unit,(date '0001-01-01'+c.day::int)::timestamp),'YYYY-MM-DD"T"HH24:MI:SS"Z"')) ELSE c.value END AS value,sum(c.documents)::bigint AS count` +
 		` FROM unnest(` + bind(idx) + `::int[],` + bind(names) + `::text[],` + bind(isDate) + `::bool[],` + bind(units) + `::text[],` + bind(limits) + `::int[]) spec(idx,field,is_date,unit,lim)` +
-		` JOIN counted c ON c.field=spec.field AND (c.day IS NOT NULL)=spec.is_date GROUP BY 1,2,3,4)` +
+		` JOIN counted c ON c.field=spec.field AND (` + dayPredicate + `) GROUP BY 1,2,3,4)` +
 		` SELECT idx,value,count FROM (SELECT b.idx,b.is_date,b.value,b.count,b.lim,row_number() OVER (PARTITION BY b.idx ORDER BY b.count DESC,b.value::text COLLATE "C") AS rank FROM buckets b) ranked` +
 		` WHERE rank<=lim ORDER BY idx,CASE WHEN is_date THEN value::text END COLLATE "C",count DESC,value::text COLLATE "C"`
 }
@@ -389,18 +547,8 @@ const (
 func facetRowsSQL(ctx context.Context, org string, q content.FacetQuery, below string) (string, []any) {
 	args := []any{org, q.Records.CorpusIDs}
 	bind := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
-	rangeQuery := q.Records
-	rangeQuery.Metadata = nil
-	where := catalogRange(rangeQuery, &args)
-	where += visibilityPredicate(ctx, &args, "records")
+	where := facetRecordPredicates(ctx, q, below, &args)
 	where += " AND (" + metadataRouteConditions(q.Records, &args) + ")"
-	if len(q.SourceNamespaces) > 0 {
-		where += " AND records.namespace=ANY(" + bind(q.SourceNamespaces) + "::text[])"
-	}
-	if below != "" {
-		where += ` AND records.id COLLATE "C" >= ` + bind(recordIDPrefix) + ` AND records.id COLLATE "C" < ` + bind(below)
-	}
-	where += " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
 
 	columns := make([]string, 0, len(q.Fields))
 	dateFields := []int{}
