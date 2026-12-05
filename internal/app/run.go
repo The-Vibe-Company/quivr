@@ -279,7 +279,7 @@ var Commands = []Command{
 	{Name: "api", Summary: "Serve the public HTTP API until interrupted."},
 	{Name: "worker", Summary: "Run the background work that processes content, pulls connectors and delivers events, until interrupted."},
 	{Name: "journal", Summary: "Inspect change publication and explicitly switch its deployment-wide mode."},
-	{Name: "storage", Summary: "Check PostgreSQL schema readiness and report compact storage."},
+	{Name: "storage", Summary: "Check PostgreSQL schema readiness or compact historical Version metadata."},
 	{Name: "migrate", Summary: "Prepare PostgreSQL, object storage and the search projections, then exit. Rerun it to finish a step whose dependency was not ready."},
 }
 
@@ -332,7 +332,8 @@ func Run(command string, args ...string) error {
 	if err = decoder.Decode(new(any)); err != io.EOF {
 		return badConfig(configInvalid, ConfigEnv, "invalid configuration JSON: expected a single object")
 	}
-	if err := cfg.loadSecrets(command == "storage" || command == "journal"); err != nil {
+	databaseOnly := command == "journal" || (command == "storage" && (len(args) != 1 || args[0] != "compact-version-metadata"))
+	if err := cfg.loadSecrets(databaseOnly); err != nil {
 		return err
 	}
 	if command == "journal" {
@@ -639,7 +640,7 @@ func Run(command string, args ...string) error {
 
 	blobs.SetMetrics(dependencyMetrics)
 	devhost.SetTransport(tlsSettings.plugins)
-	materialization := postgres.MaterializationStore{Pool: pool}
+	materialization := postgres.MaterializationStore{Pool: pool, Blobs: blobs}
 	normalizations := postgres.NormalizationStore{Pool: pool, Blobs: blobs, RetainImportAuditDetail: cfg.RetainImportAuditDetail}
 	baseline := postgres.ProjectionStore{Pool: pool}
 	embeddings := postgres.EmbeddingStore{Pool: pool}
@@ -647,7 +648,7 @@ func Run(command string, args ...string) error {
 	backfills := postgres.BackfillStore{Pool: pool}
 	operationStore := postgres.OperationStore{Pool: pool, RebuildCollection: weaviate.InitialCollection}
 	rebuilds := postgres.RebuildStore{Pool: pool}
-	quarantines := postgres.QuarantineStore{Pool: pool}
+	quarantines := postgres.QuarantineStore{Pool: pool, Blobs: blobs}
 	journal := postgres.ChangeStore{Pool: pool}
 	activity := postgres.ActivityStore{Pool: pool}
 	uploadStore := postgres.UploadStore{Pool: pool}
@@ -666,11 +667,11 @@ func Run(command string, args ...string) error {
 	receipts := postgres.ReceiptStore{Pool: pool}
 	records := postgres.RecordStore{Pool: pool}
 	grants := &postgres.VisibilityStore{Pool: pool}
-	versions := postgres.VersionStore{Pool: pool}
 	var hydrationBlobCache *content.HydrationBlobCache
 	if command == "api" {
 		hydrationBlobCache = content.NewHydrationBlobCache(hydrationBlobCacheBytes)
 	}
+	versions := postgres.VersionStore{Pool: pool}
 	contents := content.Service{Submissions: submissions, Receipts: receipts, RecordStore: records, Versions: versions, Materialization: materialization, Catalog: records, Stats: postgres.CorpusStatsStore{Pool: pool}, Facets: records, Blobs: blobs, BlobCache: hydrationBlobCache, Baseline: baseline, Embeddings: embeddings, BlobSource: uploadStore, Relations: records, Extensions: live, Normalizations: normalizations, Supersession: normalizations, Routes: live, Parts: versions, Streams: blobs,
 		Received: recorder.Received}
 	uploadService := uploads.Service{Store: uploadStore, Transfer: blobs}
@@ -1093,7 +1094,7 @@ func Run(command string, args ...string) error {
 		// process; a check a restart interrupted runs again after its lease.
 		loops.Go(func(ctx context.Context) { pluginRegistry.RunChecks(ctx, 5*time.Second, 2*time.Minute) })
 		// Subscription previews call the subscription plugins from the API.
-		previews := postgres.EvaluationStore{Pool: pool}
+		previews := postgres.EvaluationStore{Pool: pool, Blobs: blobs}
 		apiOptions := []httpapi.Option{
 			httpapi.WithVisibility(grants),
 			httpapi.WithChanges(changes.Service{Journal: journal, Key: []byte(cfg.CursorKey), Retention: retention}, streamPoll),
@@ -1151,7 +1152,7 @@ func Run(command string, args ...string) error {
 			// Monitoring evaluation keeps its durable state in PostgreSQL and runs
 			// independently of Temporal availability.
 			loops.Go(func(ctx context.Context) {
-				evaluation := postgres.EvaluationStore{Pool: pool}
+				evaluation := postgres.EvaluationStore{Pool: pool, Blobs: blobs}
 				monitoring.Engine{Store: evaluation, Versions: versionParts{content: contents, metadata: evaluation, vectors: baseline}, Evaluators: evaluators, Workers: 4, Lease: time.Minute, Metrics: evaluationMetrics, Matched: recorder.Matched}.Run(workqueue.WithTracker(ctx, attemptTracker))
 			})
 			// Webhook delivery is a separate PostgreSQL-leased loop: admission and

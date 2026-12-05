@@ -104,6 +104,43 @@ After upgrading to a release with compact facets, keep the API and workers runni
            WHERE indrelid = 'projection_metadata_filter_values'::regclass) AS remaining_indexes;
    ```
 
+## Compact Version metadata
+
+Large Version extensions and provenance can move from PostgreSQL to the same
+object store that holds text and Manifests. During a rolling upgrade, leave
+offload disabled so previous binaries still read the inline JSON.
+
+1. Drain and stop every previous API and worker. Ingest a document and fetch
+   its Version to verify the current release can write and read objects. The
+   first offloaded Version closes the application rollback window.
+2. Connect to PostgreSQL with the migration role and enable offload for new writes.
+
+   ```sql
+   INSERT INTO version_metadata_compaction (enabled) VALUES (true)
+   ON CONFLICT (singleton) DO UPDATE SET enabled = true;
+   ```
+
+3. Set `QUIVR_CONFIG` to the current deployment's JSON file and make its
+   database and object storage credentials available. Run one copy at a time.
+   Each batch saves its position, so rerun the same command after an interruption.
+   If ingestion was in flight when you enabled offload, run a second pass after
+   that work finishes.
+
+   ```bash
+   quivr storage compact-version-metadata
+   ```
+
+4. Check that the command exits successfully and reports `versions_scanned`
+   for that invocation. PostgreSQL can reuse the freed space during ordinary
+   vacuum. To return space to the filesystem, schedule `VACUUM FULL record_versions`
+   in a maintenance window that can accommodate an exclusive lock and temporary
+   disk space for the rewrite.
+
+Metadata of 256 bytes or less stays inline. The backfill retains historical values whose
+JSONB text exceeds the object store's 2 MiB limit. Text-pack Part rows keep the
+keys and byte ranges that canonical hydration uses. Keep the PostgreSQL
+database and canonical objects together in backups and restores.
+
 ## Initialize document totals
 
 Historical document totals initialize by default. If any API or worker that predates document totals can still write during the rollout, set `corpus_stats.bootstrap_enabled` to `false` on the new processes until those older writers have drained and stopped. Then remove the override and restart the new processes. Keep an enabled process running until the [document totals](/guides/follow-changes#read-document-totals) report `complete: true`. Once initialization starts, only writers that maintain these totals can safely run.

@@ -22,7 +22,8 @@ const fanOutEvents = 50
 
 // EvaluationStore is the PostgreSQL evaluation dispatch and Match commit.
 type EvaluationStore struct {
-	Pool *pgxpool.Pool
+	Pool  *pgxpool.Pool
+	Blobs content.Blobs
 	// Page overrides fanOutPage; tests use it to exercise pagination.
 	Page int
 }

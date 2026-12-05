@@ -476,7 +476,10 @@ type Located struct {
 	Blob         Blob
 	Pack         PackRange
 	ManifestBlob Blob
-	Sources      []LocatedSource
+	// ExtensionsBlob carries Version extensions whose common metadata is
+	// resolved with the excerpt reads before the final serving fence.
+	ExtensionsBlob Blob
+	Sources        []LocatedSource
 	// Lead is the candidate's inline lead segment (see LeadHydrator).
 	Lead *Located
 }
@@ -1389,6 +1392,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		source    SourceRange
 		pack      PackRange
 		ranges    []SourceRange
+		metadata  bool
 	}
 	var regionOnly map[int]bool
 	total := 0
@@ -1430,7 +1434,14 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		return nil
 	}
 	at := 0
+	var metadataAt []int
 	for i, l := range located {
+		if l.ExtensionsBlob.Key != "" {
+			if err := addRequest(l.ExtensionsBlob, request{at: len(metadataAt), metadata: true}); err != nil {
+				return nil, false, err
+			}
+			metadataAt = append(metadataAt, i)
+		}
 		if l.VerifiedText || regionOnly[i] {
 			continue
 		}
@@ -1468,6 +1479,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		order[groups[r.group].end] = j
 		groups[r.group].end++
 	}
+	metadata := make([]json.RawMessage, len(metadataAt))
 	// cutBlob writes the excerpts of one group's requests into their pieces;
 	// requests of distinct groups write distinct pieces.
 	cutBlob := func(e *blobCacheEntry, g blobGroup) error {
@@ -1481,8 +1493,27 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		var whole textIndex
 		indexed := false
 		var parts map[[2]int64]textIndex
+		var commonMetadata json.RawMessage
+		var decodedMetadata bool
 		for _, j := range order[g.start:g.end] {
 			req := &requests[j]
+			if req.metadata {
+				if !decodedMetadata {
+					var extensions struct {
+						Common struct{ Data json.RawMessage } `json:"quivr.metadata"`
+					}
+					if err := json.Unmarshal([]byte(blob), &extensions); err != nil {
+						return ErrArtifactCorrupt
+					}
+					raw := extensions.Common.Data
+					if len(raw) > 0 && raw[0] == '{' && string(raw) != "{}" {
+						commonMetadata = raw
+					}
+					decodedMetadata = true
+				}
+				metadata[req.at] = commonMetadata
+				continue
+			}
 			if len(req.ranges) > 0 {
 				if manifestParts == nil {
 					var manifest Manifest
@@ -1631,6 +1662,11 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 			return nil, readBlobs, failure
 		}
 	}
+	for at, i := range metadataAt {
+		l := located[i]
+		l.CommonMetadata = metadata[at]
+		located[i] = l
+	}
 	out := make(map[int]string, len(located))
 	for i, l := range located {
 		if l.VerifiedText {
@@ -1746,6 +1782,7 @@ func (p *blobPrefetch) start(located map[int]Located) {
 // startBlobs starts the reads of the blobs the excerpt pass cuts l from.
 // The caller holds p.mu.
 func (p *blobPrefetch) startBlobs(l Located) {
+	p.startRead(l.ExtensionsBlob)
 	switch {
 	case len(l.Sources) == 0 && l.ManifestBlob.Key != "" && len(l.Segment.Derivation.SourceRanges) > 0:
 		p.startRead(l.ManifestBlob)

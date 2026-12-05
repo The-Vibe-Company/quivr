@@ -46,16 +46,21 @@ RETURNING i.kind,i.organization,i.subscription_id,i.subscription_version_id,i.se
 // cannot use.
 func (s EvaluationStore) RecordMetadata(ctx context.Context, org, recordID, versionID string) (monitoring.RecordMetadata, error) {
 	var m monitoring.RecordMetadata
-	var provenance, extensions []byte
+	var metadata versionJSON
 	var acceptedAt *time.Time
 	var requestKey *string
-	err := s.Pool.QueryRow(ctx, `SELECT r.namespace,r.record_key,v.source_position,v.provenance,v.extensions,rc.accepted_at,rc.request_key
+	err := s.Pool.QueryRow(ctx, `SELECT r.namespace,r.record_key,v.source_position,`+versionJSONFieldsSQL+`,rc.accepted_at,rc.request_key
 FROM record_versions v
 JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
 LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order
-WHERE v.organization=$1 AND v.record_id=$2 AND v.id=$3`, org, recordID, versionID).Scan(&m.Source.Namespace, &m.Source.RecordKey, &m.Source.Position, &provenance, &extensions, &acceptedAt, &requestKey)
+`+versionJSONJoinsSQL+`
+WHERE v.organization=$1 AND v.record_id=$2 AND v.id=$3`, org, recordID, versionID).Scan(append(append([]any{&m.Source.Namespace, &m.Source.RecordKey, &m.Source.Position}, metadata.targets()...), &acceptedAt, &requestKey)...)
 	if err != nil {
 		return m, notFound(err)
+	}
+	provenance, extensions, err := metadata.resolve(ctx, s.Blobs)
+	if err != nil {
+		return m, err
 	}
 	if acceptedAt != nil {
 		m.AcceptedAt = acceptedAt.UTC()

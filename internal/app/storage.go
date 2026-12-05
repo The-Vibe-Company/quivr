@@ -3,12 +3,16 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -17,14 +21,12 @@ type storageError struct{ code string }
 
 func (e *storageError) Error() string { return e.code }
 
-// runStorage verifies that PostgreSQL has the schema required by this binary.
-// It does not boot plugins, a tokenizer, Temporal or a search index, and never
-// invokes an embedder or object-storage client.
+// runStorage runs maintenance without starting plugins, Temporal or search.
 func runStorage(cfg Config, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return &storageError{code: "storage_usage"}
 	}
-	if args[0] != "status" {
+	if args[0] != "status" && args[0] != "compact-version-metadata" {
 		return &storageError{code: "storage_unknown_command"}
 	}
 	if len(args) != 1 {
@@ -44,5 +46,50 @@ func runStorage(cfg Config, args []string, out io.Writer) error {
 	if err := postgres.SchemaReady(ctx, pool); err != nil {
 		return &storageError{code: "storage_status_failed"}
 	}
-	return json.NewEncoder(out).Encode(map[string]bool{"compact": true})
+	if args[0] == "status" {
+		return json.NewEncoder(out).Encode(map[string]bool{"compact": true})
+	}
+	blobs, err := cfg.newObjectStore()
+	if err != nil {
+		return err
+	}
+	// poolConfig sets the session bound in milliseconds. End the page
+	// before PostgreSQL closes the connection, even during object I/O when
+	// the driver may only see a closed connection instead of SQLSTATE 25P04.
+	millis, err := strconv.ParseInt(poolConfig.ConnConfig.RuntimeParams["transaction_timeout"], 10, 64)
+	if err != nil || millis <= 0 {
+		return &storageError{code: "storage_invalid_database_settings"}
+	}
+	pageTimeout := time.Duration(millis) * time.Millisecond * 9 / 10
+	compactor := postgres.VersionMetadataCompactor{Pool: pool, Blobs: blobs}
+	var scanned int64
+	batch := 64
+	for {
+		page, cancel := context.WithTimeout(ctx, pageTimeout)
+		visited, err := compactor.CompactBatch(page, batch)
+		elapsed := errors.Is(page.Err(), context.DeadlineExceeded)
+		cancel()
+		if err != nil && batch > 1 && ctx.Err() == nil && (elapsed || compactPageTimedOut(err)) {
+			// The checkpoint is transactional. Retry a smaller page when many
+			// distinct external objects exceed the whole-page time bound.
+			batch /= 2
+			continue
+		}
+		if errors.Is(err, postgres.ErrVersionMetadataCompactionDisabled) {
+			return &storageError{code: "storage_version_metadata_compaction_disabled"}
+		}
+		if err != nil {
+			return &storageError{code: "storage_version_metadata_compaction_failed"}
+		}
+		if visited == 0 {
+			return json.NewEncoder(out).Encode(map[string]int64{"versions_scanned": scanned})
+		}
+		scanned += int64(visited)
+	}
+}
+
+func compactPageTimedOut(err error) bool {
+	var pg *pgconn.PgError
+	return errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &pg) && pg.Code == "25P04") // PostgreSQL transaction_timeout
 }

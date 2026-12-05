@@ -21,7 +21,7 @@ func cliSource() (commands.Source, error) {
 	engine := commands.Group{
 		Title: "Engine commands",
 		Needs: "a configuration file (`" + app.ConfigEnv + "`)",
-		Intro: "Engine commands run Quivr itself and read the JSON configuration file named by `" + app.ConfigEnv + "`; `api`, `worker` and `migrate` connect to PostgreSQL, Temporal, object storage and Weaviate. `api` and `worker` run until interrupted; `migrate` exits when done. `migrate --contract` also applies deferred contract migrations and closes the application rollback window. `api` and `worker` take no flags. `storage status` and `journal` connect only to PostgreSQL. `journal status` reads publication progress; mode changes require the documented writer-drain acknowledgement.",
+		Intro: "Engine commands run Quivr itself and read the JSON configuration file named by `" + app.ConfigEnv + "`; `api`, `worker` and `migrate` connect to PostgreSQL, Temporal, object storage and Weaviate. `api` and `worker` run until interrupted; `migrate` exits when done. `migrate --contract` also applies deferred contract migrations and closes the application rollback window. `api` and `worker` take no flags. `storage status` and `journal` connect only to PostgreSQL. `storage compact-version-metadata` also connects to object storage and resumes the historical backfill after operators enable offload. `journal status` reads publication progress; mode changes require the documented writer-drain acknowledgement.",
 		Env:   []commands.EnvVar{{Name: app.ConfigEnv, Meaning: "path of the JSON configuration file"}},
 		ExitCodes: []commands.ExitCode{
 			{Code: 0, Meaning: "stopped cleanly, or migrate finished"},
@@ -35,7 +35,7 @@ func cliSource() (commands.Source, error) {
 			usage += " [--contract]"
 		}
 		if c.Name == "storage" {
-			usage += " status"
+			usage += " status\nquivr storage compact-version-metadata"
 		}
 		if c.Name == "journal" {
 			usage += " status\nquivr journal activate --previous-writers-retired\nquivr journal legacy --writers-drained\nquivr journal restored --writers-drained"

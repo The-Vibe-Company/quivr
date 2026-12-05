@@ -98,15 +98,25 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 		}
 		seen[e.RecordID] = true
 		members[i] = e.Context
+		var metadata versionMetadataWrite
+		switch e.Kind {
+		case content.CommitPublication, content.CommitMaterialization:
+			w, p := e.Publication.Work, e.Publication.Publication
+			if w.Organization != org || w.RecordID != e.RecordID || p.Quarantine != nil {
+				return content.ErrInvalid
+			}
+			var err error
+			metadata, err = s.publicationMetadata(ingestionMemberContext{ctx, e.Context}, w)
+			if err != nil {
+				return err
+			}
+		}
 		preparations[i] = func(groupCtx context.Context, tx pgx.Tx) (journalFinish, error) {
 			member := context.WithValue(ingestionMemberContext{groupCtx, e.Context}, journalGroupKey{}, journalGroupOf(groupCtx))
 			switch e.Kind {
 			case content.CommitPublication, content.CommitMaterialization:
 				w, p := e.Publication.Work, e.Publication.Publication
-				if w.Organization != org || w.RecordID != e.RecordID || p.Quarantine != nil {
-					return nil, content.ErrInvalid
-				}
-				finish, err := preparePublication(member, tx, w, p)
+				finish, err := preparePublication(member, tx, w, p, metadata)
 				if finish == nil && err == nil && e.Kind == content.CommitPublication {
 					// Another worker may have materialized the receipt while its
 					// provider ran. Resolution alone does not prove keyword readiness.

@@ -13,7 +13,10 @@ import (
 )
 
 // MaterializationStore persists receipt work and canonical publication.
-type MaterializationStore struct{ Pool *pgxpool.Pool }
+type MaterializationStore struct {
+	Pool  *pgxpool.Pool
+	Blobs content.Blobs
+}
 
 func lockJournal(ctx context.Context, tx pgx.Tx, org string) error {
 	// Keep the routing-before-journal lock order, sending its statements in
@@ -201,13 +204,31 @@ func (s MaterializationStore) Publish(ctx context.Context, w content.Work, publi
 	return err
 }
 
+// Prepare the immutable objects before taking publication locks. An already
+// resolved receipt or existing Version never requires a metadata object read.
+func (s MaterializationStore) publicationMetadata(ctx context.Context, w content.Work) (versionMetadataWrite, error) {
+	db := database(ctx, s.Pool)
+	return prepareVersionMetadata(ctx, db, s.Blobs, w, func() (bool, error) {
+		var enabled bool
+		err := db.QueryRow(ctx, `SELECT `+versionMetadataEnabledSQL+`
+ AND EXISTS(SELECT 1 FROM ingestion_receipts WHERE organization=$1 AND id=$2 AND state='pending')
+ AND NOT EXISTS(SELECT 1 FROM record_versions WHERE organization=$1 AND id=$3)`,
+			w.Organization, w.ReceiptID, w.VersionID).Scan(&enabled)
+		return enabled, err
+	})
+}
+
 func (s MaterializationStore) publishAttempt(ctx context.Context, w content.Work, publication content.Publication) error {
+	metadata, err := s.publicationMetadata(ctx, w)
+	if err != nil {
+		return err
+	}
 	tx, err := database(ctx, s.Pool).Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	finish, err := preparePublication(ctx, tx, w, publication)
+	finish, err := preparePublication(ctx, tx, w, publication, metadata)
 	if err != nil {
 		return err
 	}
@@ -223,7 +244,7 @@ func (s MaterializationStore) publishAttempt(ctx context.Context, w content.Work
 	return tx.Commit(ctx)
 }
 
-func preparePublication(ctx context.Context, tx pgx.Tx, w content.Work, publication content.Publication) (journalFinish, error) {
+func preparePublication(ctx context.Context, tx pgx.Tx, w content.Work, publication content.Publication, metadata versionMetadataWrite) (journalFinish, error) {
 	var err error
 
 	var state string
@@ -266,7 +287,7 @@ func preparePublication(ctx context.Context, tx pgx.Tx, w content.Work, publicat
 	if reserved != nil && *reserved == w.Digest && !withdrawn && !exists {
 		stage, err = prepareJournal(ctx, tx, func(stage pgx.Tx) error {
 			var err error
-			created, err = insertPublicationVersion(ctx, stage, w, publication)
+			created, err = insertPublicationVersion(ctx, stage, w, publication, metadata)
 			return err
 		})
 		if err != nil {
