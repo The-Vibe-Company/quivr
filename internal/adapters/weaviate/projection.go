@@ -208,7 +208,8 @@ func (s *Store) hnswFilterStrategy(ctx context.Context) string {
 }
 
 func needsPathseer(config map[string]any, strategy string) bool {
-	return strategy == filterPathseer && config["filterStrategy"] == filterAcorn
+	current := config["filterStrategy"]
+	return config != nil && strategy == filterPathseer && (current == nil || current == filterAcorn)
 }
 
 // hnswQueryConfig locates the query settings on a named HNSW vector.
@@ -357,7 +358,7 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		index, tuneRescore := s.runtimeIndex(sp)
 		raw, exists := configs[name]
 		cfg := hnswQueryConfig(raw)
-		if filterStrategy == "" && (!exists || cfg["filterStrategy"] == filterAcorn) {
+		if filterStrategy == "" && (!exists || needsPathseer(cfg, filterPathseer)) {
 			filterStrategy = s.hnswFilterStrategy(ctx)
 		}
 		if !exists {
@@ -620,7 +621,7 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 		}
 		needQuerySettings := cfg != nil && s.DefaultIndex != nil && !hnswQuerySettingsMatch(cfg, s.DefaultIndex)
 		var filterStrategy string
-		if cfg["filterStrategy"] == filterAcorn {
+		if needsPathseer(cfg, filterPathseer) {
 			filterStrategy = s.hnswFilterStrategy(ctx)
 		}
 		needFilter := needsPathseer(cfg, filterStrategy)

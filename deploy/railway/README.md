@@ -73,9 +73,10 @@ migration.
 
 ## Upgrade the search database
 
-The template pins Weaviate 1.40.8 by digest. Existing 1.37.15 data needs no
-Quivr rebuild or re-ingestion when following the [upstream upgrade route](https://docs.weaviate.io/deploy/migration):
-back up the volume, pause writes, upgrade one minor at a time, then resume writes.
+The template pins Weaviate 1.40.8 by digest. Follow the
+[upstream upgrade route](https://docs.weaviate.io/deploy/migration) to keep the
+existing search data. Back up the volume, pause writes, upgrade one minor at
+a time, then resume writes.
 Keep the same `/var/lib/weaviate` volume and `CLUSTER_HOSTNAME` at every step.
 Before each clean shutdown, check `/v1/.well-known/ready` and
 `/v1/cluster/statistics`: there must be one node and top-level `synchronized: true`.
@@ -90,6 +91,10 @@ backup if needed. A newer volume may be incompatible with an older server.
 
 Quivr updates existing ACORN HNSW indexes to PathSeer in place. Existing
 vector compression stays in place, and RQ-8 is the default for new indexes.
+Filtered Catalog browsing falls back to PostgreSQL for older collections
+created without `indexNullState`. To use the Weaviate browse index for that
+data, populate a new collection with null indexing enabled and route the
+projection to it. The image upgrade preserves the old collection's schema.
 
 Set Weaviate overrides in the [shared declaration profile](../infrastructure.md),
 then apply and redeploy; avoid a separate set of hand-edited service variables:

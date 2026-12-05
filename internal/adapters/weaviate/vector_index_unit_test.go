@@ -114,8 +114,10 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 	}
 
 	// 2. After the server upgrade, reconcile the existing ACORN index in place.
+	oldLegacy := legacyCfg()
 	mu.Lock()
 	version = "1.40.8"
+	delete(oldLegacy, "filterStrategy")
 	mu.Unlock()
 	optIn := weaviate.New(server.URL)
 	optIn.DefaultIndex = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 200, EF: 128}
@@ -151,6 +153,9 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 	}
 
 	// Reopen store with a higher EF on the same named vector and verify in-place PUT reconciliation.
+	mu.Lock()
+	delete(namedCfg, "filterStrategy")
+	mu.Unlock()
 	reopened := weaviate.New(server.URL)
 	reopened.RuntimeIndex = func(string) content.VectorIndex {
 		return content.VectorIndex{Quantization: content.QuantizationRQ4, RescoreLimit: 80, EF: 512}
@@ -163,8 +168,8 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 	namedCfg = schema["vectorConfig"].(map[string]any)[vecName].(map[string]any)["vectorIndexConfig"].(map[string]any)
 	gotPuts := puts
 	mu.Unlock()
-	if namedCfg["ef"] != float64(512) || namedCfg["rq"].(map[string]any)["rescoreLimit"] != float64(80) || gotPuts < 3 {
-		t.Fatalf("after reconciliation: cfg=%v puts=%d; want ef=512 rescoreLimit=80", namedCfg, gotPuts)
+	if namedCfg["ef"] != float64(512) || namedCfg["rq"].(map[string]any)["rescoreLimit"] != float64(80) || namedCfg["filterStrategy"] != "pathseer" || gotPuts < 3 {
+		t.Fatalf("after reconciliation: cfg=%v puts=%d; want ef=512 rescoreLimit=80 filterStrategy=pathseer", namedCfg, gotPuts)
 	}
 
 	// Resetting EF back to 0 clears the explicit ef override cleanly.
