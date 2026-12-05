@@ -45,10 +45,13 @@ const (
 	facetSnapshotCost   = 10
 	// A refresh holds its lease while running; on failure it shrinks the lease
 	// to a short back-off so transient failures recover promptly.
-	facetSnapshotDeadline    = 5 * time.Minute
-	facetSnapshotLease       = 6 * time.Minute
-	facetSnapshotFailBackoff = 30 * time.Second
-	facetSnapshotWorkMem     = "64MB"
+	// A snapshot includes a membership scan, the unfiltered count, and up
+	// to four modality counts in the same repeatable-read transaction.
+	facetSnapshotStatementDeadline = 5 * time.Minute
+	facetSnapshotDeadline          = 6 * facetSnapshotStatementDeadline
+	facetSnapshotLease             = facetSnapshotDeadline + time.Minute
+	facetSnapshotFailBackoff       = 30 * time.Second
+	facetSnapshotWorkMem           = "64MB"
 	// Record IDs are this prefix and a SHA-256 in hex: a range of IDs is a
 	// uniform sample, read from the catalog index.
 	recordIDPrefix = "record_"
@@ -152,7 +155,7 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 	var out [][]rawBucket
 	// Readiness and the count must share a snapshot: a concurrent publication
 	// can commit a row left unindexed while the managed indexes were building.
-	err := s.bounded(ctx, limit, workMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
+	err := s.bounded(ctx, limit, limit, workMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
 		sql, args, indexed, err := planFacetRows(ctx, tx, s.Pool, org, q, below)
 		if err != nil {
 			return err
@@ -252,13 +255,13 @@ func countSnapshotFields(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org
 
 // bounded runs fn in a read-only transaction under the statement limit and
 // work_mem it names; see boundedFacetRows for why the timeouts are set so.
-func (s RecordStore) bounded(ctx context.Context, limit time.Duration, workMem string, isolation pgx.TxIsoLevel, fn func(pgx.Tx) error) error {
+func (s RecordStore) bounded(ctx context.Context, limit, transactionBudget time.Duration, workMem string, isolation pgx.TxIsoLevel, fn func(pgx.Tx) error) error {
 	conn, err := s.Pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
 	stmtMS := max(limit.Milliseconds(), 1)
-	txMS := min(stmtMS+5000, int64(2147483647))
+	txMS := min(max(stmtMS, transactionBudget.Milliseconds())+5000, int64(2147483647))
 	if _, err = conn.Exec(ctx, `SELECT set_config('transaction_timeout',$1,false)`, fmt.Sprint(txMS)); err != nil {
 		conn.Release()
 		return err
@@ -571,10 +574,12 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 		}
 	}
 	q := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{corpusID}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: corpusID, GenerationID: generation}}}, Fields: fields}
+	work, cancel := context.WithTimeout(ctx, facetSnapshotDeadline)
+	defer cancel()
 	var snap facetSnapshot
-	err = s.bounded(ctx, facetSnapshotDeadline, facetSnapshotWorkMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
+	err = s.bounded(work, facetSnapshotStatementDeadline, facetSnapshotDeadline, facetSnapshotWorkMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
 		var err error
-		snap, err = s.buildFacetSnapshot(ctx, tx, org, q)
+		snap, err = s.buildFacetSnapshot(work, tx, org, q)
 		return err
 	})
 	if errors.Is(err, errSnapshotRouteChanged) {
@@ -680,7 +685,7 @@ func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.Fac
 		bound = int(math.Ceil(float64(facetSampleRecords) * span / 256 / float64(probe)))
 	}
 	// The rest of the request's time bounds the count on the server too.
-	limit := facetSnapshotDeadline
+	limit := facetSnapshotStatementDeadline
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = time.Until(deadline)
 	}

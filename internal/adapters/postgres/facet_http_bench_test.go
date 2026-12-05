@@ -83,6 +83,10 @@ func BenchmarkFacetHTTP(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Logf("PostgreSQL %s, %d Records", version, records)
+	var hasCompactPostings bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('facet_postings') IS NOT NULL").Scan(&hasCompactPostings); err != nil {
+		b.Fatal(err)
+	}
 	for _, relations := range [][]string{
 		{"projection_metadata_filter_values"},
 		{"facet_scopes", "facet_fields", "facet_values", "facet_versions", "facet_postings", "facet_legacy_retirement"},
@@ -130,11 +134,12 @@ func BenchmarkFacetHTTP(b *testing.B) {
 	for _, tc := range []struct {
 		name, params string
 		total        int64
+		snapshot     bool
 	}{
-		{"unfiltered-fast", `"accuracy":"fast"`, records},
-		{"image-fast", `"accuracy":"fast","modality":"image"`, records / 4},
-		{"image-exact", `"accuracy":"exact","modality":"image"`, records / 4},
-		{"filtered-exact", `"accuracy":"exact",` + selectMetadata, records / 100},
+		{"unfiltered-fast", `"accuracy":"fast"`, records, true},
+		{"image-fast", `"accuracy":"fast","modality":"image"`, records / 4, hasCompactPostings},
+		{"image-exact", `"accuracy":"exact","modality":"image"`, records / 4, false},
+		{"filtered-exact", `"accuracy":"exact",` + selectMetadata, records / 100, false},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			body := fmt.Sprintf(`{"corpus_ids":[%q],%s,%s}`, cid, fieldRequest, tc.params)
@@ -171,7 +176,10 @@ func BenchmarkFacetHTTP(b *testing.B) {
 			if total != tc.total {
 				b.Fatalf("warmup total=%d, want %d", total, tc.total)
 			}
-			b.Logf("snapshot=%t", warm.AsOf != "")
+			if actual := warm.AsOf != ""; actual != tc.snapshot {
+				b.Fatalf("snapshot=%t, want %t for %s", actual, tc.snapshot, tc.name)
+			}
+			b.Logf("snapshot=%t", tc.snapshot)
 			counter.queries.Store(0)
 			for b.Loop() {
 				run(b.Context())

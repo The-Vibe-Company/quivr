@@ -112,6 +112,12 @@ func TestCatalogAndFacetsFilterByServingModality(t *testing.T) {
 	}
 
 	t.Run("snapshot membership and caller isolation", func(t *testing.T) {
+		exec := func(sql string, args ...any) {
+			t.Helper()
+			if _, err := pool.Exec(ctx, sql, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
 		exec(`INSERT INTO visibility_grants(organization,corpus_id,source_namespace,visibility,allowed_principals)
  VALUES ($1,$2,'source','public','{}'),($1,$3,'source','public','{}')`, org, cid, second)
 		exec(`UPDATE records SET record_acl=ARRAY['another-reader'] WHERE organization=$1 AND id='r2'`, org)

@@ -8,6 +8,7 @@ CREATE TABLE facet_scopes (
     corpus_id text NOT NULL,
     generation_id text NOT NULL,
     legacy_retired boolean NOT NULL DEFAULT false,
+    compact_unavailable boolean NOT NULL DEFAULT false,
     UNIQUE (organization, corpus_id, generation_id)
 );
 

@@ -343,15 +343,19 @@ func TestMetadataCatalogIndexBootstrap(t *testing.T) {
 	}
 	read("kind", "string", "replacement", "r000600")
 	read("tags", "string_array", "updated", "r000600")
-	var pending, obsolete int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM projection_metadata WHERE NOT filter_indexed OR NOT compact_indexed`).Scan(&pending); err != nil {
+	var pending, obsoleteLegacy, obsoleteCompact int
+	if err := pool.QueryRow(ctx, `SELECT
+ (SELECT count(*) FROM projection_metadata WHERE NOT filter_indexed OR NOT compact_indexed),
+ (SELECT count(*) FROM projection_metadata_filter_values
+  WHERE version_id='v599' OR (version_id='v600' AND value='"old"'::jsonb)),
+ (SELECT count(*) FROM facet_postings p JOIN facet_values d USING (scope_id,field_id,val_id)
+  JOIN facet_versions v USING (scope_id,version_int)
+  WHERE v.version_id='v599' OR (v.version_id='v600' AND d.value='"old"'::jsonb))`).
+		Scan(&pending, &obsoleteLegacy, &obsoleteCompact); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM projection_metadata_filter_values WHERE version_id='v599' OR (version_id='v600' AND value='"old"'::jsonb)`).Scan(&obsolete); err != nil {
-		t.Fatal(err)
-	}
-	if pending != 0 || obsolete != 0 {
-		t.Fatalf("bootstrap revived obsolete entries: pending=%d obsolete=%d", pending, obsolete)
+	if pending != 0 || obsoleteLegacy != 0 || obsoleteCompact != 0 {
+		t.Fatalf("bootstrap revived obsolete entries: pending=%d obsolete legacy=%d compact=%d", pending, obsoleteLegacy, obsoleteCompact)
 	}
 	for _, tc := range []struct{ source, bound string }{
 		{"-0001-12-31T23:00:00.000Z", "0000-01-01T00:00:00+01:00"},

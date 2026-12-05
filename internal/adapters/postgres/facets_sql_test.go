@@ -589,6 +589,12 @@ func TestFacetPostingParity(t *testing.T) {
 		t.Fatalf("a count that reads projection_metadata must keep the planner's join choice")
 	}
 	t.Run("resumable retirement while publishing", func(t *testing.T) {
+		exec := func(sql string, args ...any) {
+			t.Helper()
+			if _, err := pool.Exec(ctx, sql, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
 		retire := func(corpus string) error {
 			_, err := pool.Exec(ctx, `SELECT retire_legacy_facet_scope($1,$2,$3)`, org, corpus, gen)
 			return err
@@ -626,6 +632,13 @@ func TestFacetPostingParity(t *testing.T) {
 		}
 		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.subjects}','["new","new"]')
  WHERE organization=$1 AND version_id='v1'`, org)
+		var unique, shared bool
+		if err = pool.QueryRow(ctx, `SELECT
+ COALESCE(bool_or(d.value='"sea"'::jsonb),false), COALESCE(bool_or(d.value='"wind"'::jsonb),false)
+ FROM facet_scopes s JOIN facet_fields f USING(scope_id) JOIN facet_values d USING(scope_id,field_id)
+ WHERE (s.organization,s.corpus_id,s.generation_id,f.field)=($1,'ca',$2,'metadata.subjects')`, org, gen).Scan(&unique, &shared); err != nil || unique || !shared {
+			t.Fatalf("replacing an array should remove its unused value and keep the shared one: unused=%t shared=%t err=%v", unique, shared, err)
+		}
 		if err = lock.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -663,6 +676,20 @@ func TestFacetPostingParity(t *testing.T) {
 		want, decodeErr := decodeFacets(tc.q.Fields, runSQL(ctx, len(tc.q.Fields), pmSQL, pmArgs))
 		if err != nil || decodeErr != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("counts after retirement = %v, want %v: %v, %v", got, want, err, decodeErr)
+		}
+
+		// An exhausted dictionary must never reject publication or expose
+		// stale compact results, even after the legacy index has retired.
+		exec(`INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'last-field'
+ FROM facet_scopes WHERE organization=$1 AND corpus_id='ca'`, org)
+		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.extra}','"new-value"')
+ WHERE organization=$1 AND version_id='v1'`, org)
+		query.Fields = []content.FacetField{{Field: "metadata.extra", Type: "string", Limit: 1}}
+		tracer.reset()
+		got, err = (RecordStore{Pool: tracedPool}).CountFacets(ctx, org, query)
+		want = []content.Facet{{Field: "metadata.extra", Buckets: []content.FacetBucket{{Value: "new-value", Count: 1}}}}
+		if err != nil || !reflect.DeepEqual(got, want) || !tracer.saw("JOIN projection_metadata pm") {
+			t.Fatalf("overflow fallback = %v, want canonical counts %v: %v", got, want, err)
 		}
 	})
 
