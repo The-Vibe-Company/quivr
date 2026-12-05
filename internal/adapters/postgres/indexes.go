@@ -18,6 +18,7 @@ import (
 type indexDefinition struct {
 	Name, Table string
 	Columns     []string
+	Include     []string
 	Predicate   string
 	// ExpressionKeys is the complete key list in pg_get_indexdef spelling.
 	// Expression indexes compare the full definition, including key options.
@@ -29,6 +30,11 @@ var concurrentIndexes = []indexDefinition{
 	{Name: "parallel_queue_observations_by_age", Table: "parallel_queue_observations", Columns: []string{"dirty_since"}, Predicate: "(revision <> applied_revision)"},
 	{Name: "change_events_by_corpus", Table: "change_events", Columns: []string{"organization", "corpus_id", "sequence"}},
 	{Name: "segments_by_segmentation", Table: "segments", Columns: []string{"organization", "segmentation_id"}},
+	// Keep ACL arrays and Segment derivations off btree pages. The hot
+	// fence reads those facts through point lookups on the table.
+	{Name: "serving_record_versions", Table: "record_versions", Columns: []string{"organization", "id"}, Include: []string{"record_id", "slot", "baseline_ready", "quarantined"}},
+	{Name: "serving_segmentations", Table: "segmentations", Columns: []string{"organization", "id"}, Include: []string{"version_id", "segment_count", "lead_segment_id"}},
+	{Name: "serving_segment_digests", Table: "segments", Columns: []string{"organization", "id"}, Include: []string{"version_id", "segmentation_id", "text_sha256"}},
 	{Name: "projection_purges_cleanup_due", Table: "projection_purges", Columns: []string{"noticed_at"}, Predicate: "((purged_at IS NULL) OR (cleanup_stage < 3))"},
 	{Name: "queue_enrichment_pending", Table: "queue_enrichment_records", Columns: []string{"organization", "version_id"}, Predicate: "pending"},
 	{Name: "queue_versions_by_record", Table: "record_versions", Columns: []string{"organization", "record_id"}, Predicate: "((NOT baseline_ready) AND (NOT quarantined) AND (processing = ANY (ARRAY['queued'::text, 'running'::text, 'retrying'::text])))"},
@@ -170,22 +176,25 @@ func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
 	inspect := func(index indexDefinition) (found, valid, matches bool, err error) {
 		err = conn.QueryRow(ctx, `SELECT COALESCE(i.indisvalid, false), COALESCE(
  i.indrelid=to_regclass($2) AND am.amname='btree' AND NOT i.indisunique AND
- CASE WHEN $5<>'' THEN pg_get_indexdef(c.oid)=format('CREATE INDEX %I ON %I.%I USING btree (%s)%s',
-  c.relname, ns.nspname, tab.relname, $5, CASE WHEN $4='' THEN '' ELSE ' WHERE ' || $4 END)
- ELSE i.indexprs IS NULL AND i.indnatts=i.indnkeyatts
+ CASE WHEN $5<>'' THEN pg_get_indexdef(c.oid)=format('CREATE INDEX %I ON %I.%I USING btree (%s)%s%s',
+  c.relname, ns.nspname, tab.relname, $5,
+  CASE WHEN cardinality($6::text[])>0 THEN ' INCLUDE (' ||
+   (SELECT string_agg(quote_ident(col), ', ' ORDER BY n) FROM unnest($6::text[]) WITH ORDINALITY AS included(col,n)) || ')' ELSE '' END,
+  CASE WHEN $4='' THEN '' ELSE ' WHERE ' || $4 END)
+ ELSE i.indexprs IS NULL AND i.indnkeyatts=cardinality($3::text[])
  AND NOT EXISTS(SELECT FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ordinal)
                 JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
                 JOIN pg_opclass opc ON opc.oid=i.indclass[k.ordinal::int-1]
                 WHERE i.indcollation[k.ordinal::int-1]<>a.attcollation OR NOT opc.opcdefault)
  AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ordinal)
            JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
-           ORDER BY k.ordinal)=$3::text[]
+           ORDER BY k.ordinal)=($3::text[] || $6::text[])
  AND COALESCE(pg_get_expr(i.indpred, i.indrelid), '')=$4 END, false)
 FROM pg_class c LEFT JOIN pg_index i ON i.indexrelid=c.oid
 LEFT JOIN pg_class tab ON tab.oid=i.indrelid
 LEFT JOIN pg_namespace ns ON ns.oid=tab.relnamespace
 LEFT JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass($1)`,
-			index.Name, index.Table, index.Columns, index.Predicate, index.ExpressionKeys).Scan(&valid, &matches)
+			index.Name, index.Table, index.Columns, index.Predicate, index.ExpressionKeys, index.Include).Scan(&valid, &matches)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, false, false, nil
 		}
@@ -220,6 +229,13 @@ LEFT JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass($1)`,
 		}
 		sql := "CREATE INDEX CONCURRENTLY IF NOT EXISTS " + pgx.Identifier{index.Name}.Sanitize() +
 			" ON " + pgx.Identifier{index.Table}.Sanitize() + " (" + keys + ")"
+		if len(index.Include) > 0 {
+			included := make([]string, len(index.Include))
+			for n, column := range index.Include {
+				included[n] = pgx.Identifier{column}.Sanitize()
+			}
+			sql += " INCLUDE (" + strings.Join(included, ", ") + ")"
+		}
 		if index.Predicate != "" {
 			sql += " WHERE " + index.Predicate
 		}

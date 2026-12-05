@@ -620,16 +620,34 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 // repeating their control-table probes for every hit and embedding lookup.
 // Each hit's rollback gap and accepted revision are sought once in located
 // (resolvedRoutingSQL) and read by both the serving decision and the response.
-func hydrationLookupsSQL(response bool) string {
-	segmentFields, outerVersionFields, innerVersionFields, generationFields, leadArg, leadField := "", "", "", "", "", ""
+func hydrationLookupsSQL(response, hot bool) string {
+	segmentFields, innerSegmentFields, outerVersionFields, innerVersionFields, generationFields, leadArg, leadField := "", "", "", "", "", "", ""
 	if response {
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation"
+		innerSegmentFields = segmentFields
 		outerVersionFields = ",v.manifest_blob_id,v.common_metadata"
 		innerVersionFields = ",v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata"
 		generationFields = ",g.spaces,g.space_id," + servedSpacesSQL + " AS served_spaces"
+	}
+	if response || hot {
 		leadArg, leadField = ",$8::boolean[]", ",include_lead"
 	}
-	routingFields, routingJoins := resolvedRoutingSQL(response)
+	if hot {
+		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text"
+		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
+		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
+		    CASE WHEN jsonb_typeof(sg.derivation->'source_ranges')='array' THEN jsonb_array_length(sg.derivation->'source_ranges') ELSE 0 END AS source_ranges,
+		    coalesce(sg.derivation->>'source_separator','') AS source_separator,
+		    sg.end_offset>sg.start_offset AND sg.derivation->'region' IS NULL AND sg.derivation->'temporal' IS NULL AS simple_text`
+		generationFields = ",g.space_id," + servedSpacesSQL + " AS served_spaces"
+	}
+	routingFields, routingJoins := resolvedRoutingSQL(response || hot)
+	seek := func(key, target string) string {
+		if hot {
+			return "(" + key + ")=(" + target + ") OFFSET 0"
+		}
+		return "(" + key + ")>=(" + target + ") ORDER BY " + key + " LIMIT 1"
+	}
 	return `WITH candidates AS MATERIALIZED (
  SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[]` + leadArg + `) WITH ORDINALITY AS c(organization,segment_id,generation_id,evaluation_plugin,evaluation_space` + leadField + `,n)
 ), generations AS MATERIALIZED (
@@ -640,15 +658,12 @@ func hydrationLookupsSQL(response bool) string {
  SELECT c.*,sg.version_id,sg.segmentation_id` + segmentFields + `,
  v.record_id,v.slot,v.baseline_ready,v.quarantined` + outerVersionFields + `,r.corpus_id,r.current_version_id,r.withdrawn,r.record_acl,r.namespace` + routingFields + `
 FROM candidates c JOIN generations g ON g.id=c.generation_id LEFT JOIN gaps ON true
-JOIN LATERAL (SELECT sg.organization,sg.id,sg.version_id,sg.segmentation_id` + segmentFields + `
- FROM segments sg WHERE (sg.organization,sg.id)>=(c.organization,c.segment_id)
- ORDER BY sg.organization,sg.id LIMIT 1) sg ON (sg.organization,sg.id)=(c.organization,c.segment_id)
+JOIN LATERAL (SELECT sg.organization,sg.id,sg.version_id,sg.segmentation_id` + innerSegmentFields + `
+ FROM segments sg WHERE ` + seek("sg.organization,sg.id", "c.organization,c.segment_id") + `) sg ON (sg.organization,sg.id)=(c.organization,c.segment_id)
 JOIN LATERAL (SELECT v.organization,v.id,v.record_id,v.slot,v.baseline_ready,v.quarantined` + innerVersionFields + ` FROM record_versions v
- WHERE (v.organization,v.id)>=(c.organization,sg.version_id)
- ORDER BY v.organization,v.id LIMIT 1) v ON (v.organization,v.id)=(c.organization,sg.version_id)
+ WHERE ` + seek("v.organization,v.id", "c.organization,sg.version_id") + `) v ON (v.organization,v.id)=(c.organization,sg.version_id)
 JOIN LATERAL (SELECT r.organization,r.id,r.corpus_id,r.current_version_id,r.withdrawn,r.record_acl,r.namespace FROM records r
- WHERE (r.organization,r.id)>=(c.organization,v.record_id)
- ORDER BY r.organization,r.id LIMIT 1) r ON (r.organization,r.id)=(c.organization,v.record_id)` + routingJoins + `
+ WHERE ` + seek("r.organization,r.id", "c.organization,v.record_id") + `) r ON (r.organization,r.id)=(c.organization,v.record_id)` + routingJoins + `
 ), routes AS MATERIALIZED (
  SELECT requested.organization,requested.corpus_id,cp.archived,
  ` + routedGenerationSQL("requested.organization", "requested.corpus_id") + ` AS generation_id
@@ -751,7 +766,7 @@ const leadSegmentLookupSQL = `JOIN LATERAL (
 // counts and embedding coverage only for hits.
 func hydrateSQL(acl string) string { return hydrateHeadSQL + acl + hydrateTailSQL }
 
-var hydrateHeadSQL = hydrationLookupsSQL(true) + `, hits AS MATERIALIZED (
+var hydrateHeadSQL = hydrationLookupsSQL(true, false) + `, hits AS MATERIALIZED (
  SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
 // With stale statistics, filtering on Version and sorting by Part preference
@@ -767,6 +782,20 @@ const hydrateImagePartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.widt
   ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES) bp
  WHERE (present.organization,present.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%'
  ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1`
+
+const hydrateEmbeddingSQL = `LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256,'hex') AS id,c.embedding_space AS space_id
+ FROM (SELECT k.organization_id,k.id,k.segment_id FROM storage_segments k
+  WHERE NOT c.lead AND so.id IS NOT NULL AND sp.id IS NOT NULL AND (k.organization_id,k.segment_id)>=(so.id,c.segment_id)
+  ORDER BY k.organization_id,k.segment_id LIMIT 1) k
+ JOIN LATERAL (SELECT ce.organization_id,ce.segment_id,ce.space_id,ce.file_id,ce.ordinal,ce.artifact_sha256 FROM compact_embeddings ce
+  WHERE (ce.organization_id,ce.segment_id,ce.space_id)>=(k.organization_id,k.id,sp.id)
+  ORDER BY ce.organization_id,ce.segment_id,ce.space_id LIMIT 1) ce
+  ON (ce.organization_id,ce.segment_id,ce.space_id)=(k.organization_id,k.id,sp.id)
+ JOIN LATERAL (SELECT cc.organization_id,cc.file_id,cc.generation_id,cc.covered FROM compact_embedding_coverage cc
+  WHERE (cc.organization_id,cc.file_id,cc.generation_id)>=(ce.organization_id,ce.file_id,c.generation_id)
+  ORDER BY cc.organization_id,cc.file_id,cc.generation_id LIMIT 1) cc
+  ON (cc.organization_id,cc.file_id,cc.generation_id)=(ce.organization_id,ce.file_id,c.generation_id)
+ WHERE (k.organization_id,k.segment_id)=(so.id,c.segment_id) AND get_bit(cc.covered,ce.ordinal)=1) e ON true`
 
 var hydrateTailSQL = `
 ), storage_orgs AS MATERIALIZED (
@@ -806,19 +835,7 @@ LEFT JOIN LATERAL (SELECT mb.organization,mb.blob_id,mb.object_key,mb.sha256,mb.
 LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_length FROM content_blobs b
  WHERE c.derivation->'region' IS NULL AND mb.blob_id IS NULL AND p.blob_id IS NOT NULL AND (b.organization,b.blob_id)>=(c.organization,p.blob_id)
  ORDER BY b.organization,b.blob_id LIMIT 1) b ON (b.organization,b.blob_id)=(c.organization,p.blob_id)
-LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256,'hex') AS id,c.embedding_space AS space_id
- FROM (SELECT k.organization_id,k.id,k.segment_id FROM storage_segments k
-  WHERE NOT c.lead AND so.id IS NOT NULL AND sp.id IS NOT NULL AND (k.organization_id,k.segment_id)>=(so.id,c.segment_id)
-  ORDER BY k.organization_id,k.segment_id LIMIT 1) k
- JOIN LATERAL (SELECT ce.organization_id,ce.segment_id,ce.space_id,ce.file_id,ce.ordinal,ce.artifact_sha256 FROM compact_embeddings ce
-  WHERE (ce.organization_id,ce.segment_id,ce.space_id)>=(k.organization_id,k.id,sp.id)
-  ORDER BY ce.organization_id,ce.segment_id,ce.space_id LIMIT 1) ce
-  ON (ce.organization_id,ce.segment_id,ce.space_id)=(k.organization_id,k.id,sp.id)
- JOIN LATERAL (SELECT cc.organization_id,cc.file_id,cc.generation_id,cc.covered FROM compact_embedding_coverage cc
-  WHERE (cc.organization_id,cc.file_id,cc.generation_id)>=(ce.organization_id,ce.file_id,c.generation_id)
-  ORDER BY cc.organization_id,cc.file_id,cc.generation_id LIMIT 1) cc
-  ON (cc.organization_id,cc.file_id,cc.generation_id)=(ce.organization_id,ce.file_id,c.generation_id)
- WHERE (k.organization_id,k.segment_id)=(so.id,c.segment_id) AND get_bit(cc.covered,ce.ordinal)=1) e ON true
+` + hydrateEmbeddingSQL + `
 LEFT JOIN LATERAL (` + hydrateImagePartSQL + `) bp ON true
 LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
  WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
@@ -878,7 +895,7 @@ func decodeHydratedSources(expected int, raw []byte) ([]content.LocatedSource, e
 	return sources, nil
 }
 
-var recheckSQL = hydrationLookupsSQL(false) + `SELECT c.n,r.corpus_id ` + hydrationCandidatesSQL + hydrationFenceSQL
+var recheckSQL = hydrationLookupsSQL(false, false) + `SELECT c.n,r.corpus_id,c.version_id ` + hydrationCandidatesSQL + hydrationFenceSQL
 
 // RecheckHydration checks only mutable serving fences after canonical bytes
 // have been read. Immutable Part/blob/embedding metadata stays in the initial
@@ -896,11 +913,11 @@ func (s ProjectionStore) RecheckHydration(ctx context.Context, scope corpus.Scop
 	defer rows.Close()
 	for rows.Next() {
 		var n int
-		var corpusID string
-		if err = rows.Scan(&n, &corpusID); err != nil {
+		var corpusID, versionID string
+		if err = rows.Scan(&n, &corpusID, &versionID); err != nil {
 			return nil, err
 		}
-		if scope.Contains(corpusID) {
+		if scope.Contains(corpusID) && (cs[n-1].VersionID == "" || cs[n-1].VersionID == versionID) {
 			out[n-1] = true
 		}
 	}
@@ -955,6 +972,15 @@ func (s ProjectionStore) HydrateStreaming(ctx context.Context, scope corpus.Scop
 	if len(cs) == 0 {
 		return map[int]content.Located{}, nil
 	}
+	for _, c := range cs {
+		if c.DisplayPayload != nil {
+			return s.hydrateProjected(ctx, scope, cs, ready)
+		}
+	}
+	return s.hydrateCanonical(ctx, scope, cs, ready)
+}
+
+func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scope, cs []content.Candidate, ready func(map[int]content.Located)) (map[int]content.Located, error) {
 	db := database(ctx, s.Pool)
 	if s.Pool != nil && db == s.Pool {
 		if shards := hydrateShards(len(cs), s.Pool.Config().MaxConns); shards > 1 {
@@ -962,6 +988,155 @@ func (s ProjectionStore) HydrateStreaming(ctx context.Context, scope corpus.Scop
 		}
 	}
 	return s.hydrateBatch(ctx, db, scope, cs)
+}
+
+// The hot read shares the canonical routing, eligibility and ACL predicates.
+// It omits Part, Blob, Manifest, derivative and lead-excerpt assembly.
+var hotHydrateHeadSQL = hydrationLookupsSQL(false, true) + `, hits AS MATERIALIZED (
+ SELECT c.*,false AS lead,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
+
+const hotHydrateTailSQL = `
+)
+SELECT c.n,c.corpus_id,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
+ c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),coalesce(seg.segment_count,0),
+ c.ordinal,c.source_ranges,c.source_separator,
+ c.simple_text AND NOT EXISTS (
+  SELECT 1 FROM (
+   SELECT organization,version_id,media_type FROM version_blob_parts bp WHERE (bp.organization,bp.version_id)>=(c.organization,c.version_id)
+   ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES
+  ) bp WHERE (bp.organization,bp.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%'),
+ coalesce(e.id,''),coalesce(e.space_id,''),coalesce(ls.id,''),coalesce(ls.text_sha256,'')
+FROM hits c
+LEFT JOIN LATERAL (
+ SELECT segment_count,lead_segment_id FROM segmentations seg
+ WHERE (seg.organization,seg.id,seg.version_id)=(c.organization,c.segmentation_id,c.version_id) OFFSET 0
+) seg ON true
+LEFT JOIN storage_organizations so ON so.organization=c.organization
+LEFT JOIN storage_spaces sp ON sp.space_id=c.embedding_space
+` + hydrateEmbeddingSQL + `
+LEFT JOIN LATERAL (
+ SELECT id,text_sha256 FROM segments ls
+ WHERE c.include_lead AND c.ordinal>0 AND seg.lead_segment_id IS NOT NULL
+   AND (ls.organization,ls.id,ls.version_id,ls.segmentation_id)=(c.organization,seg.lead_segment_id,c.version_id,c.segmentation_id)
+ OFFSET 0
+) ls ON true`
+
+func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scope, cs []content.Candidate, ready func(map[int]content.Located)) (map[int]content.Located, error) {
+	out, fallback, err := s.hotHydrate(ctx, scope, cs)
+	if err != nil || len(fallback) == 0 {
+		return out, err
+	}
+	legacy := make([]content.Candidate, len(fallback))
+	for j, i := range fallback {
+		legacy[j] = cs[i]
+	}
+	remap := func(in map[int]content.Located) map[int]content.Located {
+		result := make(map[int]content.Located, len(in))
+		for j, l := range in {
+			if c := legacy[j]; c.VersionID == "" || c.VersionID == l.VersionID {
+				result[fallback[j]] = l
+			}
+		}
+		return result
+	}
+	var report func(map[int]content.Located)
+	if ready != nil {
+		report = func(in map[int]content.Located) { ready(remap(in)) }
+	}
+	located, err := s.hydrateCanonical(ctx, scope, legacy, report)
+	if err != nil {
+		return nil, err
+	}
+	for i, l := range remap(located) {
+		out[i] = l
+	}
+	// The two lookups may have observed different snapshots. Fence every
+	// surviving candidate together after the fallback lookup. Content also
+	// rechecks after any asynchronous Blob reads.
+	check := make([]content.Candidate, 0, len(out))
+	indices := make([]int, 0, len(out))
+	for i, l := range out {
+		c := cs[i]
+		c.VersionID = l.VersionID
+		check = append(check, c)
+		indices = append(indices, i)
+	}
+	still, err := s.RecheckHydration(ctx, scope, check)
+	if err != nil {
+		return nil, err
+	}
+	for j, i := range indices {
+		if !still[j] {
+			delete(out, i)
+		}
+	}
+	return out, nil
+}
+
+func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, []int, error) {
+	acl, args := hydrationVisibility(ctx, scope, cs, true)
+	rows, err := database(ctx, s.Pool).Query(ctx, hotHydrateHeadSQL+acl+hotHydrateTailSQL, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	out := make(map[int]content.Located, len(cs))
+	var fallback []int
+	for rows.Next() {
+		var n, sourceRanges int
+		var corpusID, leadID, leadDigest string
+		var simpleText bool
+		var l content.Located
+		h := &l.Hydrated
+		p := &h.Segment
+		if err := rows.Scan(&n, &corpusID, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
+			&p.PartKey, &p.Start, &p.End, &h.Title, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText,
+			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest); err != nil {
+			return nil, nil, err
+		}
+		i := n - 1
+		c := cs[i]
+		if !scope.Contains(corpusID) || (c.VersionID != "" && c.VersionID != h.VersionID) {
+			continue
+		}
+		d := c.DisplayPayload
+		if !simpleText || sourceRanges > 1 || !matchesDisplay(c, h) {
+			fallback = append(fallback, i)
+			continue
+		}
+		if c.IncludeLead && p.Derivation.Ordinal > 0 && leadID != c.SegmentID {
+			if leadID == "" || d.LeadSegmentID != leadID || !content.VerifiesPassage(d.LeadText, leadDigest) {
+				fallback = append(fallback, i)
+				continue
+			}
+			l.Lead = &content.Located{VerifiedText: true, Hydrated: content.Hydrated{
+				Segment: content.Segment{ID: leadID, Text: d.LeadText},
+			}}
+		}
+		h.GenerationID = c.GenerationID
+		h.Availability = content.Availability{State: "retrieval_ready", Current: true, Searchable: true}
+		// The fenced identities bind this display metadata to the immutable
+		// Version. Only canonical records and coverage authorize serving.
+		h.CommonMetadata = d.CommonMetadata
+		p.ID, p.Text = c.SegmentID, c.Text
+		if sourceRanges == 1 {
+			r := content.SourceRange{PartKey: p.PartKey, Start: p.Start, End: p.End}
+			p.Derivation.SourceRanges = []content.SourceRange{r}
+			p.SourceExcerpts = []content.SourceExcerpt{{SourceRange: r, Text: c.Text}}
+		}
+		l.VerifiedText = true
+		out[i] = l
+	}
+	return out, fallback, rows.Err()
+}
+
+func matchesDisplay(c content.Candidate, h *content.Hydrated) bool {
+	d := c.DisplayPayload
+	p := &h.Segment
+	return d != nil && d.GenerationID == c.GenerationID && d.SegmentID == c.SegmentID &&
+		d.VersionID == h.VersionID && d.RecordID == h.RecordID && d.SegmentationID == h.SegmentationID &&
+		d.PartKey == p.PartKey && d.Start == p.Start && d.End == p.End && d.Ordinal == p.Derivation.Ordinal &&
+		d.TotalPassages == h.TotalPassages && d.Region == nil && content.VerifiesPassage(c.Text, h.TextSHA256)
 }
 
 // hydrateSnapshotBeginSQL opens a shard's transaction: REPEATABLE READ reads

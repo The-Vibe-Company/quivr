@@ -92,10 +92,10 @@ SELECT lead.id FROM unnest(ARRAY['example','example'],ARRAY['version','version']
 	plan := strings.Join(lines, "\n")
 	_, legacyScan, _ := strings.Cut(plan, "Index Scan using segments_by_segmentation")
 	legacyScan, _, _ = strings.Cut(legacyScan, "\n")
-	if !strings.Contains(plan, "Index Scan using segments_pkey") ||
-		!strings.Contains(legacyScan, "loops=1)") ||
-		strings.Contains(plan, "Seq Scan on segments") {
-		t.Fatalf("expected primary-key lookups and one indexed legacy fallback:\n%s", plan)
+	pointLookup := strings.Contains(plan, "Index Scan using segments_pkey") ||
+		strings.Contains(plan, "Index Only Scan using serving_segment_digests")
+	if !pointLookup || !strings.Contains(legacyScan, "loops=1)") || strings.Contains(plan, "Seq Scan on segments") {
+		t.Fatalf("expected point lookups by Segment ID and one indexed legacy fallback:\n%s", plan)
 	}
 	t.Log(plan)
 }
