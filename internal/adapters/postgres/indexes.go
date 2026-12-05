@@ -26,6 +26,7 @@ type indexDefinition struct {
 }
 
 var concurrentIndexes = []indexDefinition{
+	{Name: "embedding_files_by_version", Table: "embedding_files", Columns: []string{"organization_id", "version_id", "id"}},
 	{Name: "audit_events_by_actor_id", Table: "audit_events", ExpressionKeys: "organization, " + auditActorExpression + ", id"},
 	{Name: "parallel_queue_observations_by_age", Table: "parallel_queue_observations", Columns: []string{"dirty_since"}, Predicate: "(revision <> applied_revision)"},
 	{Name: "change_events_by_corpus", Table: "change_events", Columns: []string{"organization", "corpus_id", "sequence"}},
@@ -107,7 +108,8 @@ func ensureMetadataCatalogSync(ctx context.Context, conn *pgx.Conn) error {
 	// name; transition tables tell the two generations apart. The first keeps
 	// that name and function so earlier binaries still find it installed.
 	var installed bool
-	if err := conn.QueryRow(ctx, `SELECT count(*)=8 FROM pg_trigger
+	if err := conn.QueryRow(ctx, `SELECT to_regprocedure('projection_metadata_compact_prune(integer,integer[],integer[],boolean)') IS NOT NULL
+ AND count(*)=8 FROM pg_trigger
  WHERE tgrelid='projection_metadata'::regclass AND tgenabled='O' AND NOT tgisinternal AND (
   (tgname='projection_metadata_filter_mark' AND tgfoid=to_regprocedure('projection_metadata_filter_mark()') AND tgtype&1=1)
   OR (tgname IN ('projection_metadata_filter_sync','projection_metadata_filter_sync_update') AND tgnewtable IS NOT NULL
