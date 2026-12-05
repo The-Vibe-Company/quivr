@@ -525,15 +525,27 @@ func (s *Store) send(ctx context.Context, client *http.Client, method, path stri
 	res, err := client.Do(req)
 	if err != nil {
 		failure := errors.New("projection connection unavailable")
+		if ctx.Err() != nil {
+			return 0, errors.Join(failure, ctx.Err())
+		}
 		var timeout net.Error
-		if ctx.Err() == nil && errors.As(err, &timeout) && timeout.Timeout() {
+		if errors.As(err, &timeout) && timeout.Timeout() {
 			return 0, errors.Join(failure, workqueue.DependencyTimeout)
 		}
-		return 0, failure
+		return 0, errors.Join(failure, workqueue.DependencyUnavailable)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return res.StatusCode, errors.New("projection request failed")
+		failure := errors.New("projection request failed")
+		switch res.StatusCode {
+		case http.StatusTooManyRequests:
+			return res.StatusCode, errors.Join(failure, workqueue.ProviderThrottled)
+		case http.StatusBadGateway, http.StatusServiceUnavailable:
+			return res.StatusCode, errors.Join(failure, workqueue.DependencyUnavailable)
+		case http.StatusGatewayTimeout:
+			return res.StatusCode, errors.Join(failure, workqueue.DependencyTimeout)
+		}
+		return res.StatusCode, failure
 	}
 	if out != nil {
 		buf := responseBufPool.Get().(*bytes.Buffer)
@@ -1152,16 +1164,10 @@ func (s *Store) insertBatch(ctx context.Context, objects []projectionObject) err
 	if err != nil {
 		if status == 0 {
 			verified := s.verifyBatch(ctx, objects)
-			if verified != nil && errors.Is(err, workqueue.DependencyTimeout) {
-				return errors.Join(verified, workqueue.DependencyTimeout)
+			if verified != nil && sharedFailure(err) {
+				return errors.Join(verified, err)
 			}
 			return verified
-		}
-		switch status {
-		case http.StatusTooManyRequests:
-			err = errors.Join(err, workqueue.ProviderThrottled)
-		case http.StatusServiceUnavailable:
-			err = errors.Join(err, workqueue.DependencyUnavailable)
 		}
 		if status >= 400 {
 			return fmt.Errorf("projection batch request failed (HTTP %d): %w", status, err)

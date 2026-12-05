@@ -3,6 +3,7 @@ package weaviate
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -187,6 +188,79 @@ func TestBulkPublishUnavailableFailsWindowOnce(t *testing.T) {
 		if f.searches != 1 || f.batches != 0 {
 			t.Fatalf("searches=%d batches=%d, want one failed lookup and no write", f.searches, f.batches)
 		}
+	})
+}
+
+type congestedWrites struct {
+	*fakeWeaviate
+	status codes.Code
+	sends  int
+}
+
+func (w *congestedWrites) BatchObjects(context.Context, *pb.BatchObjectsRequest, ...grpc.CallOption) (*pb.BatchObjectsReply, error) {
+	w.sends++
+	return nil, status.Error(w.status, "injected dependency failure")
+}
+
+type unavailableLookups struct {
+	*fakeWeaviate
+	calls int
+}
+
+func (f *unavailableLookups) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/v1/graphql" {
+		f.calls++
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+	}
+	return f.fakeWeaviate.RoundTrip(r)
+}
+
+func TestBulkPublishCongestionFailsWindowOnce(t *testing.T) {
+	g := batchGeneration(true)
+	docs := ingestDocuments(t, g, 64)
+	for _, tc := range []struct {
+		code  codes.Code
+		cause workqueue.Congestion
+	}{
+		{codes.ResourceExhausted, workqueue.QueueSaturated},
+		{codes.Unavailable, workqueue.DependencyUnavailable},
+		{codes.DeadlineExceeded, workqueue.DependencyTimeout},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeWeaviate()
+				s := f.store()
+				writes := &congestedWrites{fakeWeaviate: f, status: tc.code}
+				s.grpc = writes
+				bulk := workqueue.WithClass(t.Context(), workqueue.Bulk)
+				for i, err := range publishConcurrently(s, g, sameContext(bulk, len(docs)), docs) {
+					if !errors.Is(err, tc.cause) {
+						t.Errorf("document %d error=%v, want %v", i, err, tc.cause)
+					}
+				}
+				if writes.sends != 1 || f.searches != 1 {
+					t.Fatalf("writes=%d lookups=%d, want one of each", writes.sends, f.searches)
+				}
+			})
+		})
+	}
+	t.Run("REST lookup", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFakeWeaviate()
+			s := f.store()
+			s.grpc = nil
+			lookups := &unavailableLookups{fakeWeaviate: f}
+			s.Client.Transport = lookups
+			bulk := workqueue.WithClass(t.Context(), workqueue.Bulk)
+			for i, err := range publishConcurrently(s, g, sameContext(bulk, len(docs)), docs) {
+				if !errors.Is(err, workqueue.DependencyUnavailable) {
+					t.Errorf("document %d error=%v, want a dependency outage", i, err)
+				}
+			}
+			if lookups.calls != 1 {
+				t.Fatalf("REST lookups=%d, want one failed lookup", lookups.calls)
+			}
+		})
 	})
 }
 

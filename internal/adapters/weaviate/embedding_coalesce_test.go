@@ -50,6 +50,27 @@ func publishEmbeddingsConcurrently(s *Store, g content.Generation, ctxs []contex
 	return errs
 }
 
+func TestBulkPublishEmbeddingsCongestionFailsWindowOnce(t *testing.T) {
+	g := batchGeneration(true)
+	docs := batchDocuments(t, g, 64, 2, 8, 1)
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeWeaviate()
+		s := f.store()
+		data := seededEmbeddings(t, f, s, g, docs)
+		writes := &congestedWrites{fakeWeaviate: f, status: codes.ResourceExhausted}
+		s.grpc = writes
+		bulk := workqueue.WithClass(t.Context(), workqueue.Bulk)
+		for i, err := range publishEmbeddingsConcurrently(s, g, sameContext(bulk, len(data)), data) {
+			if !errors.Is(err, workqueue.QueueSaturated) {
+				t.Errorf("document %d error=%v, want queue saturation", i, err)
+			}
+		}
+		if writes.sends != 1 {
+			t.Fatalf("writes=%d, want one failed write", writes.sends)
+		}
+	})
+}
+
 // Thirty-two concurrent bulk embedding publications of one tenant share one
 // PublishEmbeddingsBatch call, wait exactly one window, and leave the objects
 // one-at-a-time publication leaves. A live publication never waits.

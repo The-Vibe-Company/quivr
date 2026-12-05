@@ -216,7 +216,9 @@ func (c *coalescer[K, T]) close() {
 // overloaded Weaviate fails every document alike, and bisecting would only
 // multiply calls against it.
 func sharedFailure(err error) bool {
-	return errors.Is(err, retrieval.ErrUnavailable)
+	return errors.Is(err, retrieval.ErrUnavailable) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		workqueue.IsSaturationError(err)
 }
 
 // publishKey routes documents to one tenant of one generation, the scope one
