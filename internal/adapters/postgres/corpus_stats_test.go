@@ -229,6 +229,22 @@ func TestCorpusStatsBoundedReads(t *testing.T) {
 		}
 	}
 
+	// The internal count caller can pass metadata even though the HTTP count
+	// accepts only time bounds. More than 10,000 matches must remain exact.
+	if _, err = pool.Exec(ctx, `UPDATE records SET current_version_id='v'||record_key WHERE record_key::int<=11000;
+ INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+ SELECT organization,current_version_id,'generation','{"topic":"guide"}' FROM records WHERE current_version_id IS NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
+	filter := corpus.MetadataFilter{Field: "topic", AnyOf: []any{"guide"}}
+	filtered := content.RecordQuery{Metadata: []corpus.MetadataFilter{filter}, FilterRoutes: []content.CatalogFilterRoute{{
+		CorpusID: "corpus", GenerationID: "generation", Filters: []corpus.TypedFilter{{MetadataFilter: filter, Type: "string"}},
+	}}}
+	result, err = service.RecordCount(ctx, scope, "corpus", filtered)
+	if err != nil || result.Count != 11000 || result.Approximate || !result.Complete {
+		t.Fatalf("metadata-filtered count: %+v %v", result, err)
+	}
+
 	if _, err = pool.Exec(ctx, `UPDATE corpus_record_bootstrap SET complete=false`); err != nil {
 		t.Fatal(err)
 	}

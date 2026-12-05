@@ -57,6 +57,23 @@ func TestCatalogRoutesBatchCorpusChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("unfiltered", func(t *testing.T) {
+		query := url.Values{"corpus_ids": {"corpus_a,corpus_b"}}
+		req := httptest.NewRequest(http.MethodGet, "/v0/records?"+query.Encode(), nil).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer wide")
+		resp := httptest.NewRecorder()
+		trace.reset()
+		handler.ServeHTTP(resp, req)
+		if resp.Code != http.StatusOK || strings.Contains(resp.Body.String(), "excluded_corpora") {
+			t.Fatalf("unfiltered catalog returned %d: %s", resp.Code, resp.Body)
+		}
+		if controlReads := trace.count("projection_generations"); controlReads != 1 {
+			t.Fatalf("got %d corpus authorization statements, want one", controlReads)
+		}
+		if trace.saw("g.spaces,g.ingestion_routing") {
+			t.Fatal("unfiltered catalog fetched the generation's routing payload")
+		}
+	})
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		for _, tc := range []struct {
 			ids, token, marker string

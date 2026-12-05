@@ -46,13 +46,13 @@ func (s CorpusStatsStore) recordCount(ctx context.Context, org, id string, q con
 	defer tx.Rollback(context.WithoutCancel(ctx))
 	args := []any{org, id}
 	acl := visibilityPredicate(ctx, &args, "records")
-	capped := acl == "" && q.AcceptedAfter == nil && q.AcceptedBefore == nil
+	capped := acl == "" && q.AcceptedAfter == nil && q.AcceptedBefore == nil && len(q.Metadata) == 0
 	header, err := statsCorpus(ctx, tx, org, id, capped, checkCorpus)
 	if err != nil {
 		return out, err
 	}
 	out = content.RecordCountResult{ObservedAt: header.ObservedAt, Complete: true}
-	if capped && len(q.Metadata) == 0 && header.Complete && header.CatalogTotal > recordCountProbeLimit {
+	if capped && header.Complete && header.CatalogTotal > recordCountProbeLimit {
 		out.Count, out.Approximate = header.CatalogTotal, true
 		return out, tx.Commit(ctx)
 	}
@@ -379,7 +379,7 @@ func sharesCatalogPool(corpora corpus.Store, pool *pgxpool.Pool) bool {
 }
 
 func (s Store) ReadCatalogCorpora(ctx context.Context, org string, ids []string) (map[string]content.CatalogCorpus, error) {
-	return readCatalogCorpora(ctx, database(ctx, s.Pool), org, ids)
+	return readCatalogCorpora(ctx, database(ctx, s.Pool), org, ids, false)
 }
 
 // ReadRoutedCatalogCorpora resolves the catalog's filter mapping and Corpus
@@ -388,10 +388,10 @@ func (s ProjectionStore) ReadRoutedCatalogCorpora(ctx context.Context, corpora c
 	if !sharesCatalogPool(corpora, s.Pool) {
 		return nil, nil
 	}
-	return readCatalogCorpora(ctx, database(ctx, s.Pool), org, ids)
+	return readCatalogCorpora(ctx, database(ctx, s.Pool), org, ids, true)
 }
 
-func readCatalogCorpora(ctx context.Context, db querier, org string, ids []string) (map[string]content.CatalogCorpus, error) {
+func readCatalogCorpora(ctx context.Context, db querier, org string, ids []string, routed bool) (map[string]content.CatalogCorpus, error) {
 	// PostgreSQL rejects a whole text array containing an unencodable ID.
 	// Fall back to ordered reads so an earlier Corpus error still wins.
 	for _, id := range ids {
@@ -399,10 +399,15 @@ func readCatalogCorpora(ctx context.Context, db querier, org string, ids []strin
 			return nil, nil
 		}
 	}
-	rows, err := db.Query(ctx, `SELECT c.id,c.archived,COALESCE(g.retrieval,c.retrieval),
+	// Unfiltered listings only need the Corpus state and the effective
+	// retrieval configuration checked by Store.Read.
+	sql := `SELECT c.id,c.archived,` + effectiveRetrievalSQL + ` FROM corpora c`
+	if routed {
+		sql = `SELECT c.id,c.archived,COALESCE(g.retrieval,c.retrieval),
  g.id,COALESCE(g.metadata_projected,false),g.spaces,g.ingestion_routing
- FROM corpora c LEFT JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("c.organization", "c.id")+`
- WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids)
+ FROM corpora c LEFT JOIN ` + effectiveGenerationsSQL + ` g ON g.id=` + routedGenerationSQL("c.organization", "c.id")
+	}
+	rows, err := db.Query(ctx, sql+` WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +418,11 @@ func readCatalogCorpora(ctx context.Context, db querier, org string, ids []strin
 		var activeGeneration *string
 		var archived bool
 		var generation generationRow
-		if err := rows.Scan(&id, &archived, &generation.cfg, &activeGeneration, &generation.g.MetadataProjected, &generation.spaces, &generation.routing); err != nil {
+		targets := []any{&id, &archived, &generation.cfg}
+		if routed {
+			targets = append(targets, &activeGeneration, &generation.g.MetadataProjected, &generation.spaces, &generation.routing)
+		}
+		if err := rows.Scan(targets...); err != nil {
 			return nil, err
 		}
 		var cfg corpus.Retrieval
@@ -422,6 +431,7 @@ func readCatalogCorpora(ctx context.Context, db querier, org string, ids []strin
 		case row.Err != nil:
 		case archived:
 			row.Err = corpus.ErrArchived
+		case !routed:
 		case activeGeneration == nil:
 			row.GenerationErr = pgx.ErrNoRows
 		default:
