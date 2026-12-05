@@ -97,7 +97,7 @@ func planFacetRows(ctx context.Context, db querier, pool *pgxpool.Pool, org stri
 		return "", nil, false, nil
 	}
 	if below == "" && canUseFilterValuesFacets(q) {
-		ready, err := filterValuesReady(pool, org, q.Records.FilterRoutes, filterValuesScan(ctx, db))
+		ready, err := filterValuesReady(ctx, db, org, q.Records.FilterRoutes, pool)
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -207,13 +207,17 @@ const filterIndexesValidSQL = `(SELECT count(*)=4 FROM pg_index WHERE indexrelid
 const noPendingFilterValuesSQL = `NOT EXISTS(SELECT FROM projection_metadata
  WHERE organization=$1 AND generation_id=ANY($2::text[]) AND NOT filter_indexed)`
 
-func filterValuesScan(ctx context.Context, db querier) func(string, []any, ...any) error {
-	return func(sql string, args []any, dest ...any) error {
-		return db.QueryRow(ctx, sql, args...).Scan(dest...)
+func filterValuesReady(ctx context.Context, db querier, org string, routes []content.CatalogFilterRoute, transactionPool ...*pgxpool.Pool) (bool, error) {
+	pool, _ := db.(*pgxpool.Pool)
+	if len(transactionPool) > 0 {
+		pool = transactionPool[0]
 	}
+	return checkFilterValuesReady(pool, org, routes, func(sql string, args []any, dest ...any) error {
+		return db.QueryRow(ctx, sql, args...).Scan(dest...)
+	})
 }
 
-func filterValuesReady(pool *pgxpool.Pool, org string, routes []content.CatalogFilterRoute, scan func(string, []any, ...any) error) (bool, error) {
+func checkFilterValuesReady(pool *pgxpool.Pool, org string, routes []content.CatalogFilterRoute, scan func(string, []any, ...any) error) (bool, error) {
 	gens := make([]string, 0, len(routes))
 	for _, r := range routes {
 		gens = append(gens, r.GenerationID)

@@ -178,7 +178,7 @@ func (s RecordStore) boundedFieldRows(ctx context.Context, org string, q content
 			}
 		}
 		if len(indexed) > 0 {
-			ready, err := filterValuesReady(s.Pool, org, q.Records.FilterRoutes, filterValuesScan(ctx, tx))
+			ready, err := filterValuesReady(ctx, tx, org, q.Records.FilterRoutes, s.Pool)
 			if err != nil {
 				return err
 			}

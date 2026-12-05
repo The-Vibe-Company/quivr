@@ -173,7 +173,7 @@ func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org,
 	if err != nil || complete {
 		return page, err
 	}
-	ready, err := filterValuesReady(pool, org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
+	ready, err := checkFilterValuesReady(pool, org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
 		return metadataScan(ctx, tx, sql, args, dest...)
 	})
 	if err != nil {
