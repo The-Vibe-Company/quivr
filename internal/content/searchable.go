@@ -360,11 +360,11 @@ type Candidate struct {
 // DisplayPayload is an immutable projection copy. Only canonical hydration
 // can authorize its use and verify the passage and any requested lead.
 type DisplayPayload struct {
-	GenerationID   string          `json:"generationId"`
-	VersionID      string          `json:"versionId"`
-	SegmentationID string          `json:"segmentationId"`
-	SegmentID      string          `json:"segmentId"`
-	RecordID       string          `json:"recordId"`
+	GenerationID   string          `json:"generationId,omitempty"`
+	VersionID      string          `json:"versionId,omitempty"`
+	SegmentationID string          `json:"segmentationId,omitempty"`
+	SegmentID      string          `json:"segmentId,omitempty"`
+	RecordID       string          `json:"recordId,omitempty"`
 	Title          string          `json:"title,omitempty"`
 	CommonMetadata json.RawMessage `json:"commonMetadata,omitempty"`
 	LeadSegmentID  string          `json:"leadSegmentId,omitempty"`

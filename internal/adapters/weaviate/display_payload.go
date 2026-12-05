@@ -6,15 +6,17 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
 const displayPayload = "displayPayload"
+const compactDisplayPayload = "compactDisplayPayload"
 
-func displayPayloadProperty() map[string]any {
+func displayPayloadProperty(name string) map[string]any {
 	// Weaviate only builds null-state and length indexes for searchable
 	// or filterable properties, even when a collection enables them.
 	return map[string]any{
-		"name": displayPayload, "dataType": []string{"text"},
+		"name": name, "dataType": []string{"text"},
 		"indexSearchable": false, "indexFilterable": false, "indexRangeFilters": false,
 	}
 }
@@ -42,29 +44,38 @@ func newSegmentDisplay(v content.Version, seg content.Segmentation) segmentDispl
 	return d
 }
 
-func (d segmentDisplay) add(object *projectionObject, generationID string, v content.Version, seg content.Segmentation, i int) {
+func (d segmentDisplay) add(object *projectionObject, seg content.Segmentation, i int) {
 	p := seg.Segments[i]
 	payload := content.DisplayPayload{
-		GenerationID: generationID, VersionID: v.ID, SegmentationID: seg.ID,
-		RecordID: v.RecordID, SegmentID: p.ID, Title: d.title, CommonMetadata: d.metadata,
+		Title: d.title, CommonMetadata: d.metadata,
 		Ordinal: p.Derivation.Ordinal, TotalPassages: len(seg.Segments), PartKey: p.PartKey,
 		Start: p.Start, End: p.End, Region: p.Derivation.Region,
 	}
-	if p.ID != d.lead.ID {
-		payload.LeadSegmentID, payload.LeadText = d.lead.ID, d.lead.Text
+	if p.Derivation.Ordinal > 0 && p.ID != d.lead.ID {
+		payload.LeadSegmentID = d.lead.ID
 	}
 	if raw, err := json.Marshal(payload); err == nil {
-		object.Properties[displayPayload] = string(raw)
+		object.Properties[compactDisplayPayload] = string(raw)
 	}
 }
 
 func (r itemRow) attachDisplay(c *content.Candidate) {
-	if r.Display == "" || (c.VersionID != "" && c.VersionID != r.VersionID) {
+	if c.VersionID != "" && c.VersionID != r.VersionID {
 		return
 	}
 	var payload content.DisplayPayload
-	if json.Unmarshal([]byte(r.Display), &payload) == nil {
+	if r.CompactDisplay != "" && json.Unmarshal([]byte(r.CompactDisplay), &payload) == nil {
+		payload.GenerationID, payload.VersionID, payload.SegmentID = r.GenerationID, r.VersionID, r.SegmentID
+		payload.RecordID, payload.SegmentationID = r.RecordID, r.SegmentationID
+		payload.LeadText = ""
 		c.DisplayPayload, c.Text = &payload, r.Text
+		return
+	}
+	if r.Display != "" {
+		var legacy content.DisplayPayload
+		if json.Unmarshal([]byte(r.Display), &legacy) == nil {
+			c.DisplayPayload, c.Text = &legacy, r.Text
+		}
 	}
 }
 
@@ -84,8 +95,9 @@ func (s *Store) searchRankedPassages(ctx context.Context, collection string, bra
 }
 
 func (s *Store) ensureDisplaySchema(ctx context.Context, collection string) error {
-	return s.ensurePropertiesLazy(ctx, collection, []string{displayPayload}, func() []map[string]any {
-		return []map[string]any{displayPayloadProperty()}
+	return s.ensurePropertiesLazy(ctx, collection, []string{displayPayload, compactDisplayPayload}, func() []map[string]any {
+		// Add the legacy property first so old readers can still search.
+		return []map[string]any{displayPayloadProperty(displayPayload), displayPayloadProperty(compactDisplayPayload)}
 	})
 }
 
@@ -101,7 +113,6 @@ func (s *Store) noteDisplaySchema(collection string, present bool) {
 			s.metadataProperties = make(map[string]bool)
 		}
 		s.metadataProperties[collection+"/"+displayPayload] = true
-		delete(s.displaySchemaProbe, collection)
 		return
 	}
 	s.scheduleDisplayProbe(collection, time.Now())
@@ -116,29 +127,45 @@ func (s *Store) scheduleDisplayProbe(collection string, now time.Time) {
 
 func (s *Store) displayAvailable(ctx context.Context, collection string) bool {
 	s.metadataMu.Lock()
-	if s.metadataProperties[collection+"/"+displayPayload] {
+	legacy := s.metadataProperties[collection+"/"+displayPayload]
+	if s.metadataProperties[collection+"/"+compactDisplayPayload] {
 		s.metadataMu.Unlock()
 		return true
 	}
 	now := time.Now()
 	if now.Before(s.displaySchemaProbe[collection]) {
 		s.metadataMu.Unlock()
-		return false
+		return legacy
 	}
 	s.scheduleDisplayProbe(collection, now)
 	s.metadataMu.Unlock()
 
 	var schema projectionPropertyNames
 	if _, err := s.call(ctx, "GET", "/v1/schema/"+collection, nil, &schema); err != nil {
-		return false
+		return legacy
 	}
 	for _, prop := range schema.Properties {
 		if prop.Name == displayPayload {
 			s.noteDisplaySchema(collection, true)
-			return true
+			legacy = true
+		}
+		if prop.Name == compactDisplayPayload {
+			s.noteCompactDisplaySchema(collection, true)
 		}
 	}
-	return false
+	return legacy
+}
+
+func (s *Store) noteCompactDisplaySchema(collection string, present bool) {
+	if !present {
+		return
+	}
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	if s.metadataProperties == nil {
+		s.metadataProperties = make(map[string]bool)
+	}
+	s.metadataProperties[collection+"/"+compactDisplayPayload] = true
 }
 
 // loadCandidateDisplay reads only the ranked candidates, after the broad
@@ -173,7 +200,7 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 		}
 		copies := make(map[candidateID]itemRow, len(rows))
 		for _, r := range rows {
-			if r.Display != "" {
+			if r.Display != "" || r.CompactDisplay != "" {
 				copies[rowCandidateKey(r, false)] = r
 			}
 		}
@@ -181,6 +208,56 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 			c := &batch[i]
 			if c.DisplayPayload == nil {
 				copies[candidateKey(*c, false)].attachDisplay(c)
+			}
+		}
+	}
+}
+
+// Fetch each referenced lead once for the selected hits of a route.
+// Hydration checks the expected lead ID and both passage digests in PostgreSQL.
+func (s *Store) loadCandidateLeads(ctx context.Context, routes []retrieval.Route, org string, candidates []content.Candidate) {
+	for _, route := range routes {
+		g := route.Generation
+		if !g.ItemKeywordsProjected {
+			continue
+		}
+		tctx, err := tenantContext(ctx, g.Collection, org, route.CorpusID, g.ID)
+		if err != nil {
+			continue
+		}
+		type leadKey struct{ record, version, segmentation, segment string }
+		byLead := make(map[leadKey][]*content.DisplayPayload)
+		var ids []string
+		for _, c := range candidates {
+			d := c.DisplayPayload
+			if c.GenerationID != g.ID || d == nil || d.LeadSegmentID == "" || d.LeadText != "" {
+				continue
+			}
+			key := leadKey{d.RecordID, d.VersionID, d.SegmentationID, d.LeadSegmentID}
+			if len(byLead[key]) == 0 {
+				ids = append(ids, key.segment)
+			}
+			byLead[key] = append(byLead[key], d)
+		}
+		for start := 0; start < len(ids); start += displayReadBatch {
+			batch := ids[start:min(start+displayReadBatch, len(ids))]
+			where := and(generationFilter(tctx, org, g.ID), equal(itemKind, segmentKind),
+				containsAny("segmentId", batch), routeVisibility(ctx, route.CorpusID))
+			if tenantFrom(tctx) == "" {
+				where = and(where, equal("corpusId", route.CorpusID))
+			}
+			rows, err := s.searchRows(tctx, g.Collection, searchBranch{}, where, searchOrder{}, 2*len(batch), true, true, true)
+			if err != nil {
+				continue
+			}
+			for _, row := range rows {
+				if row.GenerationID != g.ID {
+					continue
+				}
+				key := leadKey{row.RecordID, row.VersionID, row.SegmentationID, row.SegmentID}
+				for _, d := range byLead[key] {
+					d.LeadText = row.Text
+				}
 			}
 		}
 	}

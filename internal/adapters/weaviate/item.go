@@ -209,6 +209,7 @@ func (s *Store) ensureProperties(ctx context.Context, collection string, props [
 	}
 	prefix := collection + "/"
 	s.noteDisplaySchema(collection, present[displayPayload])
+	s.noteCompactDisplaySchema(collection, present[compactDisplayPayload])
 	for _, p := range missing {
 		name := p["name"].(string)
 		if !present[name] {
@@ -236,12 +237,15 @@ func (s *Store) ensureProperties(ctx context.Context, collection string, props [
 }
 
 type itemRow struct {
-	SegmentID    string `json:"segmentId"`
-	GenerationID string `json:"generationId"`
-	VersionID    string `json:"versionId"`
-	Text         string `json:"passageText"`
-	Display      string `json:"displayPayload"`
-	Additional   struct {
+	SegmentID      string `json:"segmentId"`
+	GenerationID   string `json:"generationId"`
+	VersionID      string `json:"versionId"`
+	RecordID       string `json:"recordId"`
+	SegmentationID string `json:"segmentationId"`
+	Text           string `json:"passageText"`
+	Display        string `json:"displayPayload"`
+	CompactDisplay string `json:"compactDisplayPayload"`
+	Additional     struct {
 		Score    *string  `json:"score"`
 		Distance *float64 `json:"distance"`
 	} `json:"_additional"`
@@ -284,7 +288,7 @@ var queryBufPool = sync.Pool{
 
 const maxPooledQueryCap = 64 << 10
 
-func buildSearchRowsRequestBody(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...bool) []byte {
+func buildSearchRowsRequestBody(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text, display, compact bool) []byte {
 	bufPtr := queryBufPool.Get().(*[]byte)
 	qb := (*bufPtr)[:0]
 	est := len("{Get{(") + len(collection) + branch.encodedLen() + order.encodedLen() + where.encodedLen() + 128
@@ -316,9 +320,13 @@ func buildSearchRowsRequestBody(ctx context.Context, collection string, branch s
 		qb = append(qb, ' ')
 		qb = append(qb, passageText...)
 	}
-	if len(display) > 0 && display[0] {
+	if display {
 		qb = append(qb, ' ')
 		qb = append(qb, displayPayload...)
+	}
+	if compact {
+		qb = append(qb, " recordId segmentationId "...)
+		qb = append(qb, compactDisplayPayload...)
 	}
 	qb = append(qb, " _additional{score distance}}}}"...)
 
@@ -336,6 +344,7 @@ func buildSearchRowsRequestBody(ctx context.Context, collection string, branch s
 
 func (s *Store) searchRows(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...bool) ([]itemRow, error) {
 	wantDisplay := len(display) > 0 && display[0]
+	wantCompact := wantDisplay && s.hasProperties(collection, []string{compactDisplayPayload})
 	text = text || wantDisplay
 	responseLimit := 2 << 20
 	if text {
@@ -354,12 +363,15 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 		if wantDisplay {
 			fields = append(fields, displayPayload)
 		}
+		if wantCompact {
+			fields = append(fields, "recordId", "segmentationId", compactDisplayPayload)
+		}
 		return s.grpcSearchRows(ctx, collection, branch, where, order, limit, fields, responseLimit, true)
 	}
 	if _, err := keywordOperator(branch.match); err != nil {
 		return nil, err
 	}
-	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text, wantDisplay)
+	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text, wantDisplay, wantCompact)
 	client := s.Client
 	if _, bounded := ctx.Deadline(); bounded && client.Timeout != 0 {
 		// Search queries are already bounded by their caller. Keep the shared
@@ -1125,17 +1137,24 @@ func (s *jsonStream) decodeItemRow(wantItem, wantText bool, lastGenID *string) (
 					return row, err
 				}
 			}
-		case passageText, displayPayload:
+		case passageText, displayPayload, compactDisplayPayload, "recordId", "segmentationId":
 			if wantText {
 				val, ok, err := s.readOptionalString()
 				if err != nil {
 					return row, err
 				}
 				if ok {
-					if field == passageText {
+					switch field {
+					case passageText:
 						row.Text = val
-					} else {
+					case displayPayload:
 						row.Display = val
+					case compactDisplayPayload:
+						row.CompactDisplay = val
+					case "recordId":
+						row.RecordID = val
+					case "segmentationId":
+						row.SegmentationID = val
 					}
 				}
 			} else {
@@ -2536,6 +2555,9 @@ func (s *Store) searchCollection(ctx context.Context, routes []retrieval.Route, 
 			if g.ItemKeywordsProjected {
 				if s.displayAvailable(ctx, g.Collection) {
 					s.loadCandidateDisplay(ctx, g.Collection, scope.Organization, out)
+					if s.hasProperties(g.Collection, []string{compactDisplayPayload}) {
+						s.loadCandidateLeads(ctx, routes, scope.Organization, out)
+					}
 				}
 				break
 			}

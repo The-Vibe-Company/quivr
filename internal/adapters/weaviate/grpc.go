@@ -388,9 +388,12 @@ func classifyGRPCError(ctx, rpcCtx context.Context, err error) (classified error
 	}
 	// During a rolling schema update a replica may reject just the
 	// optional display property. The caller can retry with required fields.
-	if (code == codes.Unknown || code == codes.InvalidArgument) &&
-		strings.Contains(status.Convert(err).Message(), "no such prop with name '"+displayPayload+"'") {
-		return errors.New("projection display property unavailable"), false
+	if code == codes.Unknown || code == codes.InvalidArgument {
+		message := status.Convert(err).Message()
+		if strings.Contains(message, "no such prop with name '"+displayPayload+"'") ||
+			strings.Contains(message, "no such prop with name '"+compactDisplayPayload+"'") {
+			return errors.New("projection display property unavailable"), false
+		}
 	}
 	switch code {
 	case codes.Unavailable, codes.Internal, codes.Unknown, codes.DataLoss, codes.ResourceExhausted:
@@ -514,8 +517,11 @@ func (s *Store) grpcSearchRows(ctx context.Context, collection string, branch se
 		row.SegmentID = fields["segmentId"].GetTextValue()
 		row.GenerationID = fields["generationId"].GetTextValue()
 		row.VersionID = fields["versionId"].GetTextValue()
+		row.RecordID = fields["recordId"].GetTextValue()
+		row.SegmentationID = fields["segmentationId"].GetTextValue()
 		row.Text = fields[passageText].GetTextValue()
 		row.Display = fields[displayPayload].GetTextValue()
+		row.CompactDisplay = fields[compactDisplayPayload].GetTextValue()
 		if m := result.GetMetadata(); m != nil {
 			if m.ScorePresent {
 				if scores == nil {
