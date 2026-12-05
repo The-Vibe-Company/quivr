@@ -48,13 +48,12 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 		return 0, err
 	}
 	type candidate struct {
-		org, id                string
-		provenance, extensions []byte
-		metadata               versionMetadataWrite
+		org, id  string
+		metadata versionMetadataWrite
 	}
 	candidates, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (candidate, error) {
 		var c candidate
-		err := r.Scan(&c.org, &c.id, &c.provenance, &c.extensions)
+		err := r.Scan(&c.org, &c.id, &c.metadata.provenance.inline, &c.metadata.extensions.inline)
 		return c, err
 	})
 	if err != nil {
@@ -62,52 +61,53 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 	}
 	// JSONB emitted the canonical spelling in the page read. Compact it and
 	// prove each distinct object before acquiring the checkpoint row lock.
-	type object struct {
-		org, id, sha string
-		raw          []byte
-		blob         content.Blob
-	}
-	objects := make(map[string]*object)
-	for i := range candidates {
-		c := &candidates[i]
-		for j, input := range [][]byte{c.provenance, c.extensions} {
-			raw, err := compactVersionMetadata(input)
-			if err != nil {
-				return 0, err
-			}
-			if raw == nil {
-				continue
-			}
-			sha := content.Hash(raw)
-			id := content.StableID("blob", c.org, sha)
-			obj := objects[id]
-			if obj == nil {
-				obj = &object{org: c.org, id: id, sha: sha, raw: raw}
-				objects[id] = obj
-			}
-			if j == 0 {
-				c.metadata.provenance.blob = &obj.blob
-			} else {
-				c.metadata.extensions.blob = &obj.blob
-			}
-		}
-	}
+	// Scheduling each upload as we go bounds the number of compacted buffers.
 	const concurrentObjects = 16
 	group, uploadCtx := errgroup.WithContext(ctx)
 	group.SetLimit(concurrentObjects)
-	for _, obj := range objects {
-		group.Go(func() error {
-			if err := uploadCtx.Err(); err != nil {
-				return err
+	objects := make(map[string]*content.Blob)
+	for i := range candidates {
+		if uploadCtx.Err() != nil {
+			break
+		}
+		c := &candidates[i]
+		org := c.org
+		for _, field := range []*versionMetadataField{&c.metadata.provenance, &c.metadata.extensions} {
+			raw, err := compactVersionMetadata(field.inline)
+			if err != nil {
+				cancel()
+				_ = group.Wait()
+				return 0, err
 			}
-			var err error
-			obj.blob, err = storeVersionMetadataBlob(uploadCtx, s.Pool, s.Blobs, obj.org, obj.id, obj.sha, obj.raw)
-			return err
-		})
+			if raw == nil {
+				field.inline = nil // only offloaded fields need an optimistic JSONB guard
+				continue
+			}
+			sha := content.Hash(raw)
+			id := content.StableID("blob", org, sha)
+			blob := objects[id]
+			if blob == nil {
+				blob = new(content.Blob)
+				objects[id] = blob
+				group.Go(func() error {
+					if err := uploadCtx.Err(); err != nil {
+						return err
+					}
+					var err error
+					*blob, err = storeVersionMetadataBlob(uploadCtx, s.Pool, s.Blobs, org, id, sha, raw)
+					return err
+				})
+			}
+			field.blob = blob
+		}
 	}
 	if err := group.Wait(); err != nil {
 		return 0, err
 	}
+	// Until the page commits its catalog rows, new objects can be uncataloged.
+	// A retry of the same bytes reuses the immutable key. A changed or abandoned
+	// page may leave that key uncataloged. Deleting it here would race other
+	// compactions or publications that can commit a reference to the same key.
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -163,7 +163,7 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
  WHERE organization=$1 AND id=$2
  AND ($3::text IS NULL OR (provenance_blob_id IS NULL AND provenance=$5::jsonb))
  AND ($4::text IS NULL OR (extensions_blob_id IS NULL AND extensions=$6::jsonb))`,
-			c.org, c.id, provenanceID, extensionsID, c.provenance, c.extensions).Exec(func(tag pgconn.CommandTag) error {
+			c.org, c.id, provenanceID, extensionsID, c.metadata.provenance.inline, c.metadata.extensions.inline).Exec(func(tag pgconn.CommandTag) error {
 			if tag.RowsAffected() != 1 {
 				// Retry a concurrent republish from the last committed cursor.
 				return fmt.Errorf("version metadata changed during compaction: %w", content.ErrConflict)
