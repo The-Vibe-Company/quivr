@@ -229,3 +229,63 @@ func TestHistoryRetentionPreservesReplayAndUnansweredWork(t *testing.T) {
 		t.Fatal("ordinary attempt deletion was allowed")
 	}
 }
+
+// Cleanup must leave a page intact while a reconciler holds a revision or a
+// request writer is between claiming and locking its key. A new pass can reclaim
+// that same page, keeping pending work and legacy or unexpired claim rows.
+func TestHistoryRetentionResumesJournalShadowCleanup(t *testing.T) {
+	ctx := t.Context()
+	pool := scratchDatabase(t, ctx)
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+INSERT INTO parallel_queue_observations(organization,record_id,revision,applied_revision,changed_at)
+VALUES ('example','a-settled',2,2,now()-interval '40 days'),
+       ('example','b-pending',2,1,now()-interval '40 days'),
+       ('example','c-recent',2,2,now());
+INSERT INTO journal_request_claims(organization,family,request_key,retention_started_at)
+VALUES ('example','ingestion','a-expired',now()-interval '40 days'),
+       ('example','ingestion','b-legacy',NULL),
+       ('example','ingestion','c-recent',now());`); err != nil {
+		t.Fatal(err)
+	}
+	policy := history.Policy{ImportDetail: 30 * 24 * time.Hour, AlertDetail: 30 * 24 * time.Hour}
+	prune := func(want int) {
+		t.Helper()
+		n, err := (postgres.HistoryStore{Pool: pool}).PruneHistory(ctx, policy, 1)
+		if err != nil || n != want {
+			t.Fatalf("retention reclaimed %d rows, want %d: %v", n, want, err)
+		}
+	}
+	writer, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback(ctx)
+	if _, err = writer.Exec(ctx, `
+SELECT revision FROM parallel_queue_observations WHERE organization='example' AND record_id='a-settled';
+INSERT INTO journal_request_claims(organization,family,request_key)
+VALUES ('example','ingestion','a-expired') ON CONFLICT DO NOTHING;`); err != nil {
+		t.Fatal(err)
+	}
+	prune(0)
+	if err = writer.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	prune(2)
+	prune(0)
+	prune(0)
+
+	var pending, recentQueue, currentClaims int
+	if err = pool.QueryRow(ctx, `SELECT
+  (SELECT count(*) FROM parallel_queue_observations WHERE record_id='b-pending' AND revision<>applied_revision),
+  (SELECT count(*) FROM parallel_queue_observations WHERE record_id='c-recent'),
+  (SELECT count(*) FROM journal_request_claims WHERE request_key IN ('b-legacy','c-recent')
+   AND retention_started_at>=now()-interval '30 days')`).Scan(&pending, &recentQueue, &currentClaims); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 || recentQueue != 1 || currentClaims != 2 {
+		t.Fatalf("retention lost protected rows: pending=%d recent queue=%d current claims=%d", pending, recentQueue, currentClaims)
+	}
+}

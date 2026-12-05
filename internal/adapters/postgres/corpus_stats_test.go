@@ -67,7 +67,7 @@ func TestCorpusRecordLedgerTransitions(t *testing.T) {
 	observe()
 	var buckets int
 	var hour time.Time
-	if err := pool.QueryRow(ctx, `SELECT count(*),min(hour) FROM corpus_record_hours WHERE catalog>0`).Scan(&buckets, &hour); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*),min(hour) FROM corpus_record_hours`).Scan(&buckets, &hour); err != nil {
 		t.Fatal(err)
 	}
 	if buckets != 1 || !hour.Equal(time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)) {
