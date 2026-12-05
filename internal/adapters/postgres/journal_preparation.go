@@ -87,15 +87,16 @@ func insertPublicationVersion(ctx context.Context, tx pgx.Tx, w content.Work, p 
 		offsets[i], lengths[i] = part.Pack.Offset, part.Pack.Length
 	}
 	var created bool
-	err = tx.QueryRow(ctx, `WITH version AS (
- INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,predecessor_id,text_blob_id,manifest_blob_id,provenance,extensions,quarantined,processing,error_code,quarantine,materialized_at,quarantined_at,quarantine_stage,provenance_blob_id,extensions_blob_id)
- VALUES($1,$2,$3,$4,$5,$6,$7,nullif($8,''),$9,$10,$11,$12,$13,$14,$15,$16,clock_timestamp(),CASE WHEN $13 THEN clock_timestamp() END,CASE WHEN $13 THEN 'normalization' END,$22,$23)
+	err = tx.QueryRow(ctx, `WITH stamp AS (SELECT clock_timestamp() AS published_at), version AS (
+ INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,predecessor_id,text_blob_id,manifest_blob_id,provenance,extensions,quarantined,processing,error_code,quarantine,materialized_at,quarantined_at,quarantine_stage,provenance_blob_id,extensions_blob_id,has_image_parts,image_parts_materialized_at)
+ SELECT $1,$2,$3,$4,$5,$6,$7,nullif($8,''),$9,$10,$11,$12,$13,$14,$15,$16,stamp.published_at,CASE WHEN $13 THEN clock_timestamp() END,CASE WHEN $13 THEN 'normalization' END,$22,$23,CASE WHEN $24 THEN false END,stamp.published_at
+ FROM stamp
  ON CONFLICT(organization,id) DO NOTHING RETURNING id
 ), parts AS (
  INSERT INTO version_parts(organization,version_id,part_key,role,blob_id,pack_offset,pack_length)
  SELECT $1,v.id,p.part_key,p.role,p.blob_id,p.pack_offset,p.pack_length FROM version v
  CROSS JOIN unnest($17::text[],$18::text[],$19::text[],$20::bigint[],$21::bigint[]) p(part_key,role,blob_id,pack_offset,pack_length)
-) SELECT EXISTS(SELECT 1 FROM version)`, w.Organization, w.VersionID, w.RecordID, w.Slot, w.Digest, w.Order, w.Position, w.PredecessorID, content.StableID("blob", w.Organization, p.Normalized.SHA256), content.StableID("blob", w.Organization, p.Manifest.SHA256), metadata.provenance.inline, metadata.extensions.inline, p.Quarantine != nil, processing, code, quarantine, keys, roles, blobs, offsets, lengths, metadata.provenance.blobID(w.Organization), metadata.extensions.blobID(w.Organization)).Scan(&created)
+) SELECT EXISTS(SELECT 1 FROM version)`, w.Organization, w.VersionID, w.RecordID, w.Slot, w.Digest, w.Order, w.Position, w.PredecessorID, content.StableID("blob", w.Organization, p.Normalized.SHA256), content.StableID("blob", w.Organization, p.Manifest.SHA256), metadata.provenance.inline, metadata.extensions.inline, p.Quarantine != nil, processing, code, quarantine, keys, roles, blobs, offsets, lengths, metadata.provenance.blobID(w.Organization), metadata.extensions.blobID(w.Organization), len(p.BlobParts) == 0).Scan(&created)
 	if err == nil && created {
 		err = insertVersionMedia(ctx, tx, w.Organization, w.VersionID, p)
 	}

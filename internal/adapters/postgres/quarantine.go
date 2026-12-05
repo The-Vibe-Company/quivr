@@ -568,11 +568,13 @@ VALUES($1,$2,$3,$4,$5,$6,$7)`, org, item.VersionID, part.Key, part.Role, content
 			return err
 		}
 	}
-	if err = replaceVersionMedia(ctx, tx, org, item.VersionID, p); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE record_versions SET text_blob_id=$3,manifest_blob_id=$4,provenance=$5,extensions=$6,provenance_blob_id=$7,extensions_blob_id=$8,
+ materialized_at=stamp.published_at,has_image_parts=CASE WHEN $9 THEN false END,image_parts_materialized_at=stamp.published_at
+ FROM (SELECT clock_timestamp() AS published_at) stamp WHERE organization=$1 AND id=$2`,
+		org, item.VersionID, content.StableID("blob", org, p.Normalized.SHA256), content.StableID("blob", org, p.Manifest.SHA256), metadata.provenance.inline, metadata.extensions.inline, metadata.provenance.blobID(org), metadata.extensions.blobID(org), len(p.BlobParts) == 0); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE record_versions SET text_blob_id=$3,manifest_blob_id=$4,provenance=$5,extensions=$6,provenance_blob_id=$7,extensions_blob_id=$8,materialized_at=clock_timestamp() WHERE organization=$1 AND id=$2`,
-		org, item.VersionID, content.StableID("blob", org, p.Normalized.SHA256), content.StableID("blob", org, p.Manifest.SHA256), metadata.provenance.inline, metadata.extensions.inline, metadata.provenance.blobID(org), metadata.extensions.blobID(org)); err != nil {
+	if err = replaceVersionMedia(ctx, tx, org, item.VersionID, p); err != nil {
 		return err
 	}
 	if err = release(ctx, tx, org, item.VersionID, item.ReceiptID); err != nil {

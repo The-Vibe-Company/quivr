@@ -383,7 +383,7 @@ type hotFenceTrace struct {
 }
 
 func (m *hotFenceTrace) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.Contains(data.SQL, "coalesce(ls.text_sha256") {
+	if strings.Contains(data.SQL, "hits AS MATERIALIZED") && strings.Contains(data.SQL, "simple_text") {
 		m.sql, m.args = data.SQL, data.Args
 	}
 	return m.leadStatementCounter.TraceQueryStart(ctx, conn, data)
@@ -500,6 +500,11 @@ func TestHotFenceHydration(t *testing.T) {
 		t.Fatalf("corrupt canonical fallback returned %d hits, error=%v", len(got), err)
 	}
 	corrupt.Store(false)
+	forgedLead := slices.Clone(projected[:1])
+	display := *forgedLead[0].DisplayPayload
+	display.LeadText = "unverified projection lead"
+	forgedLead[0].DisplayPayload = &display
+	check(forgedLead, top, 1)
 	check(projected, want, 1) // the legacy multipart path reads its canonical Manifest
 
 	setGrant("restricted")
@@ -562,4 +567,20 @@ func TestHotFenceHydration(t *testing.T) {
 			check(projected[:1], top, 0)
 		})
 	}
+
+	// Legacy segmentation writers can name the lead without caching its digest.
+	exec(`UPDATE segmentations SET lead_text_sha256=NULL WHERE organization=$1 AND id=$2`, f.org, r.segmentationID)
+	check(projected[:1], top, 0)
+	check(forgedLead, top, 1)
+
+	// A previous writer's media replacement advances materialized_at without
+	// touching the cached image flag. The final Version must still serve media.
+	exec(`INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+ VALUES($1,$2,'image','image-blob','image','image/png',1,$3)`, f.org, versionID, content.Hash([]byte{1}))
+	exec(`UPDATE record_versions SET materialized_at=clock_timestamp() WHERE organization=$1 AND id=$2`, f.org, versionID)
+	withImage, err := reader.Hydrate(ctx, f.scope, legacy[:1])
+	if err != nil || withImage[0].Media == nil || withImage[0].Media.BlobID != "image-blob" {
+		t.Fatalf("canonical hydration lost republished image: %+v, err=%v", withImage[0].Media, err)
+	}
+	check(projected[:1], withImage, 1)
 }

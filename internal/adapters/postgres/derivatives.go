@@ -20,14 +20,16 @@ const insertVersionMediaSQL = `WITH blob_parts AS (
  FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::int[],$8::int[],$9::int[],$10::bool[]) p(part_key,blob_id,role,parent_key,width,height,orientation,normalized)
  JOIN verified_blobs b ON b.organization=$1 AND b.blob_id=p.blob_id
  ON CONFLICT DO NOTHING
- RETURNING part_key
+ RETURNING part_key,media_type
 ), derivatives AS (
  INSERT INTO version_derivatives(organization,version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
  SELECT $1,$2,d.part_key,d.kind,d.variant,d.object_key,d.media_type,d.byte_length,d.sha256,d.width,d.height,d.producer
  FROM unnest($11::text[],$12::text[],$13::text[],$14::text[],$15::text[],$16::bigint[],$17::text[],$18::int[],$19::int[],$20::text[]) d(part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
  JOIN blob_parts p ON p.part_key=d.part_key
  ON CONFLICT DO NOTHING
-) SELECT 1`
+) UPDATE record_versions SET has_image_parts=EXISTS (
+ SELECT 1 FROM blob_parts WHERE lower(media_type) LIKE 'image/%'
+) WHERE organization=$1 AND id=$2`
 
 // insertVersionMedia records a publication's Blob Parts and derivatives in the
 // caller's transaction, so they commit atomically with the Version.
