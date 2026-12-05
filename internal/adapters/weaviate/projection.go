@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
@@ -526,16 +527,38 @@ func (s *Store) send(ctx context.Context, client *http.Client, method, path stri
 	req.Header.Set("Content-Type", "application/json")
 	res, err := client.Do(req)
 	if err != nil {
-		failure := errors.New("projection connection unavailable")
+		failure := errors.New("projection request failed")
+		if ctx.Err() != nil {
+			return 0, errors.Join(failure, ctx.Err())
+		}
+		// A response accompanying an error means the client refused a redirect.
+		if res != nil {
+			return 0, failure
+		}
 		var timeout net.Error
-		if ctx.Err() == nil && errors.As(err, &timeout) && timeout.Timeout() {
+		if errors.As(err, &timeout) && timeout.Timeout() {
 			return 0, errors.Join(failure, workqueue.DependencyTimeout)
+		}
+		var op *net.OpError
+		if (errors.As(err, &op) && (op.Op == "dial" || op.Op == "connect" || op.Op == "proxyconnect")) ||
+			errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+			errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, errors.Join(failure, workqueue.DependencyUnavailable)
 		}
 		return 0, failure
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return res.StatusCode, errors.New("projection request failed")
+		failure := errors.New("projection request failed")
+		switch res.StatusCode {
+		case http.StatusTooManyRequests:
+			return res.StatusCode, errors.Join(failure, workqueue.ProviderThrottled)
+		case http.StatusBadGateway, http.StatusServiceUnavailable:
+			return res.StatusCode, errors.Join(failure, workqueue.DependencyUnavailable)
+		case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+			return res.StatusCode, errors.Join(failure, workqueue.DependencyTimeout)
+		}
+		return res.StatusCode, failure
 	}
 	if out != nil {
 		buf := responseBufPool.Get().(*bytes.Buffer)
@@ -1154,16 +1177,10 @@ func (s *Store) insertBatch(ctx context.Context, objects []projectionObject) err
 	if err != nil {
 		if status == 0 {
 			verified := s.verifyBatch(ctx, objects)
-			if verified != nil && errors.Is(err, workqueue.DependencyTimeout) {
-				return errors.Join(verified, workqueue.DependencyTimeout)
+			if verified != nil && sharedFailure(err) {
+				return errors.Join(verified, err)
 			}
 			return verified
-		}
-		switch status {
-		case http.StatusTooManyRequests:
-			err = errors.Join(err, workqueue.ProviderThrottled)
-		case http.StatusServiceUnavailable:
-			err = errors.Join(err, workqueue.DependencyUnavailable)
 		}
 		if status >= 400 {
 			return fmt.Errorf("projection batch request failed (HTTP %d): %w", status, err)

@@ -1,6 +1,7 @@
 package weaviate
 
 import (
+	"container/list"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -8,6 +9,59 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
+
+// Keep failure state local to a collection, tenant and operation. The
+// cache lets healthy breakers age out in insertion order and can grow
+// past its target capacity while breakers are still failing.
+type breakerScope struct {
+	collection string
+	tenant     string
+	operation  string
+	bulk       bool
+}
+
+type scopedBreaker struct {
+	scope   breakerScope
+	breaker *circuitBreaker
+}
+
+type circuitBreakers struct {
+	mu      sync.RWMutex
+	entries map[breakerScope]*list.Element
+	recent  list.List
+}
+
+func (b *circuitBreakers) forScope(scope breakerScope) *circuitBreaker {
+	const maxScopes = 2048
+	b.mu.RLock()
+	entry := b.entries[scope]
+	b.mu.RUnlock()
+	if entry != nil {
+		return entry.Value.(scopedBreaker).breaker
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if entry := b.entries[scope]; entry != nil {
+		return entry.Value.(scopedBreaker).breaker
+	}
+	if b.entries == nil {
+		b.entries = make(map[breakerScope]*list.Element)
+	}
+	for entry := b.recent.Back(); entry != nil && len(b.entries) >= maxScopes; {
+		previous := entry.Prev()
+		candidate := entry.Value.(scopedBreaker)
+		// fastClosed is true only for a closed breaker with no failure streak.
+		if candidate.breaker.fastClosed.Load() {
+			delete(b.entries, candidate.scope)
+			b.recent.Remove(entry)
+		}
+		entry = previous
+	}
+	breaker := newCircuitBreaker(defaultBreakerThreshold, defaultBreakerCooldown, nil)
+	b.entries[scope] = b.recent.PushFront(scopedBreaker{scope: scope, breaker: breaker})
+	return breaker
+}
 
 const (
 	defaultBreakerThreshold = 5
@@ -25,8 +79,7 @@ const (
 	breakerHalfOpen
 )
 
-// circuitBreaker is a generic consecutive-failure circuit breaker owned per
-// pooled gRPC client (one instance per Store created by NewWithTransport).
+// circuitBreaker tracks consecutive failures within one request scope.
 // In the healthy closed state, Allow and RecordSuccess use a lock-free atomic
 // fast path. Once open, requests fast-fail with ErrCircuitOpen until cooldown
 // elapses, at which point half-open admits exactly one probe.
@@ -120,17 +173,17 @@ func (b *circuitBreaker) RecordFailure(isProbe bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if isProbe {
+		b.fastClosed.Store(false)
 		b.probeInFlight = false
 		b.state = breakerOpen
 		b.openedAt = b.now()
-		b.fastClosed.Store(false)
 		return
 	}
 	if b.state != breakerClosed {
 		return
 	}
-	b.consecutiveFailures++
 	b.fastClosed.Store(false)
+	b.consecutiveFailures++
 	if b.consecutiveFailures >= b.threshold {
 		b.state = breakerOpen
 		b.openedAt = b.now()
