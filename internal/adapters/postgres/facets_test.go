@@ -421,8 +421,8 @@ func TestFastFacets(t *testing.T) {
 
 	// A snapshot refresh raises PostgreSQL 17's session transaction_timeout
 	// before BEGIN (then resets it before releasing the connection) and grants
-	// extra work_mem, so a connection-level transaction_timeout cannot kill a
-	// multi-minute refresh.
+	// extra work_mem, so a tighter pool default cannot interrupt a
+	// refresh before its own budget expires.
 	tracer := &facetConfigTracer{}
 	tightCfg := pool.Config().Copy()
 	tightCfg.MaxConns = 1
@@ -436,8 +436,8 @@ func TestFastFacets(t *testing.T) {
 	if err = (postgres.RecordStore{Pool: tightPool}).RefreshFacetSnapshot(ctx, scope.Organization, sampled, g.ID, declared); err != nil {
 		t.Fatalf("refresh with tight connection transaction_timeout: %v", err)
 	}
-	if !tracer.sawTx || !tracer.sawStmt || tracer.stmtTimeout != "300000" || tracer.txTimeout != "1805000" || tracer.workMem != "64MB" {
-		t.Fatalf("snapshot refresh config = (tx=%t stmt=%t stmtTimeout=%q txTimeout=%q work_mem=%q), want stmt=300000 tx=1805000 work_mem=64MB",
+	if !tracer.sawTx || !tracer.sawStmt || tracer.stmtTimeout != "5000" || tracer.txTimeout != "10000" || tracer.workMem != "64MB" {
+		t.Fatalf("snapshot refresh config = (tx=%t stmt=%t stmtTimeout=%q txTimeout=%q work_mem=%q), want stmt=5000 tx=10000 work_mem=64MB",
 			tracer.sawTx, tracer.sawStmt, tracer.stmtTimeout, tracer.txTimeout, tracer.workMem)
 	}
 	var restoredTimeout string

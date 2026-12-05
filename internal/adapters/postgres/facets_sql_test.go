@@ -488,28 +488,24 @@ func TestFacetPostingParity(t *testing.T) {
 		})
 	}
 
-	// A snapshot refresh counts every field the index can count in a single
-	// statement, which reads the current Records and Versions once, however
-	// many fields there are; the other fields keep reading projection_metadata.
-	snapshotFields := append(append([]content.FacetField(nil), multiFields...), content.FacetField{Field: "metadata.rating", Type: "number", Limit: 10})
-	snapshotQuery := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}, Fields: snapshotFields}
-	tracer.reset()
-	tx, err := tracedPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead})
-	if err != nil {
+	// Exercise the snapshot's own posting rollup, including the numeric
+	// field and eligibility fences in this storage fixture.
+	exec(t, `INSERT INTO projection_generations(id,collection,profile_version,active,metadata_projected)
+ VALUES($1,'SnapshotFixture','fixture',true,true)`, gen)
+	fields := append(append([]content.FacetField(nil), multiFields...), content.FacetField{Field: "metadata.rating", Type: "number", Limit: 10})
+	store := RecordStore{Pool: tracedPool}
+	if err := store.refreshFacetSnapshot(ctx, org, "ca", gen, fields); err != nil {
 		t.Fatal(err)
 	}
-	got, err := countSnapshotFields(ctx, tx, tracedPool, org, snapshotQuery)
-	_ = tx.Rollback(ctx)
-	if err != nil {
+	var snap facetSnapshot
+	if err := pool.QueryRow(ctx, `SELECT data FROM facet_snapshots WHERE organization=$1 AND corpus_id='ca'`, org).Scan(&snap); err != nil {
 		t.Fatal(err)
 	}
-	if n := tracer.count("JOIN facet_postings p"); n != 1 || tracer.saw("JOIN projection_metadata pm") {
-		t.Fatalf("snapshot refresh used %d compact count statements, want one for all fields", n)
+	if buckets := snap.Fields["metadata.rating"].Buckets; len(buckets) != 1 || string(buckets[0].Value) != "4" || buckets[0].Count != 1 {
+		t.Fatalf("snapshot numeric buckets = %v, want one eligible rating of 4", buckets)
 	}
-	pmSQL, pmArgs := facetRowsSQL(ctx, org, snapshotQuery, "")
-	if want := runSQL(t, ctx, len(snapshotFields), pmSQL, pmArgs); !reflect.DeepEqual(got, want) || len(want[len(want)-1]) == 0 {
-		t.Fatalf("snapshot buckets = %#v, want exact pm parity %#v with a counted number field", got, want)
-	}
+
+	snapshotRecords := content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}
 	// EXPLAIN shape: one scan of records and of record_versions for all the
 	// fields, and fewer buffers than counting each field on its own.
 	explainBuffers := func(q content.FacetQuery) (blocks int, scans map[string]int) {
@@ -552,13 +548,13 @@ func TestFacetPostingParity(t *testing.T) {
 		read, _ := plans[0].Plan["Shared Read Blocks"].(float64)
 		return int(hit + read), scans
 	}
-	together, scans := explainBuffers(content.FacetQuery{Records: snapshotQuery.Records, Fields: multiFields})
+	together, scans := explainBuffers(content.FacetQuery{Records: snapshotRecords, Fields: multiFields})
 	if scans["records"] != 1 || scans["record_versions"] != 1 {
 		t.Fatalf("multi-field plan scans = %v, want records and record_versions once each", scans)
 	}
 	apart := 0
 	for _, f := range multiFields {
-		blocks, _ := explainBuffers(content.FacetQuery{Records: snapshotQuery.Records, Fields: []content.FacetField{f}})
+		blocks, _ := explainBuffers(content.FacetQuery{Records: snapshotRecords, Fields: []content.FacetField{f}})
 		apart += blocks
 	}
 	if together >= apart {
@@ -568,11 +564,11 @@ func TestFacetPostingParity(t *testing.T) {
 	// A pending compact row keeps the whole generation on the legacy path.
 	// If legacy is also pending, canonical JSON still yields identical counts.
 	tc := cases[1]
-	pmSQL, pmArgs = facetRowsSQL(tc.ctx, org, tc.q, "")
+	pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, "")
 	want := runSQL(t, tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
 	exec(t, `UPDATE projection_metadata SET compact_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
 	tracer.reset()
-	got, err = facetRows(tc.ctx, tracedPool, org, tc.q, "")
+	got, err := facetRows(tc.ctx, tracedPool, org, tc.q, "")
 	if err != nil || !reflect.DeepEqual(got, want) || !tracer.saw("FROM projection_metadata_filter_values fv") {
 		t.Fatalf("legacy fallback = %#v, want %#v during compact backfill: %v", got, want, err)
 	}

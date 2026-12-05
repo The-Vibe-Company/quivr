@@ -23,6 +23,15 @@ func catalogModality(modality string, args *[]any) string {
 const segmentModalitySQL = `COALESCE(NULLIF(sg.derivation->>'modality',''),
  CASE WHEN sg.derivation->'region' IS NOT NULL AND sg.derivation->'region'<>'null'::jsonb THEN 'image' ELSE 'text' END)`
 
+// The bit assignments match the snapshot modes and the operator backfill.
+const segmentModalityBitSQL = `(CASE ` + segmentModalitySQL + `
+ WHEN 'text' THEN 1 WHEN 'image' THEN 2 WHEN 'audio' THEN 4 WHEN 'video' THEN 8 ELSE 0 END)::smallint`
+
+// sg is scoped to one segmentation by its immutable header. Lexical
+// enrichment changes only lexical text, leaving this summary valid.
+const segmentationModalityMaskSQL = `SELECT bit_or(` + segmentModalityBitSQL + `)
+ FROM segments sg WHERE (sg.organization,sg.segmentation_id)`
+
 func catalogModalityMembershipSQL(generation string) string {
 	return ` FROM projection_coverage pc JOIN segments sg
    ON (sg.organization,sg.segmentation_id)=(pc.organization,pc.segmentation_id)
