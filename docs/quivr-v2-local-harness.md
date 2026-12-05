@@ -52,21 +52,22 @@ publishes TEI on a loopback port.
 `QUIVR_PROJECT=<name>` selects another project for `down`, `reset` and `migrate`,
 for example a verification run kept with `QUIVR_KEEP_ON_FAILURE=1`.
 
-Before restarting an existing 1.37.15 development or demo stack with the new
-Weaviate 1.39.14 pin, back up its volume and follow the
+Before restarting an older development or demo stack with the Weaviate
+1.40.8 pin, back up its volume and follow the
 [sequential search-database upgrade procedure](../deploy/railway/README.md#upgrade-the-search-database).
-For Compose, while 1.37.15 is still running, check readiness and Raft synchronization
+For Compose, while the old server is still running, check readiness and Raft synchronization
 as described above before stopping it. Stop a running `make demo` with Ctrl+C
 (its shutdown preserves data). Use `QUIVR_PROJECT=<existing-stack-name> make down` to stop the selected
 stack; its name is the directory name under `.scratch/` that holds its `state.json`.
 Bare `make down` selects only the development stack. Then use that same Compose
-project, volume and `CLUSTER_HOSTNAME` with a temporary
-image override to start only Weaviate 1.38.20. Check readiness, `/v1/meta` and
-Raft synchronization, stop it cleanly, remove the override, and run `make dev`
-(or `make demo` for that stack) with 1.39.14. Do not use `reset` during an upgrade.
-The core verification lane runs `scripts/weaviate_upgrade.py` on its own disposable
-volume: it writes/searches on 1.37.15, then verifies original objects and all three
-search modes on 1.38.20 and 1.39.14, without recreating or publishing the fixture.
+project, volume and `CLUSTER_HOSTNAME` with a temporary image override to run
+any remaining intermediate minors. From 1.37.15, run 1.38.20 and 1.39.14 in order.
+Check readiness, `/v1/meta` and Raft synchronization at each step and stop the server
+cleanly. Remove the override, then use `make dev` or `make demo` to start 1.40.8.
+Keep the existing volume through all these steps.
+The nightly `scripts/weaviate_upgrade.py` check writes and searches on 1.37.15,
+then verifies the original objects and all three search modes at each later step
+on the same disposable volume.
 
 `verify` uses its own project name, volumes, network, fixture identities and
 temporary credentials. It must not reuse or reset the developer's stack. Publish
