@@ -10,6 +10,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/history"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -45,6 +46,7 @@ func (s HistoryStore) PruneHistory(ctx context.Context, p history.Policy, batch 
 
 type historyStage struct {
 	kind, table, keys, guard, mutation string
+	tableLock                          string
 	imports, clock                     bool
 }
 
@@ -91,6 +93,20 @@ var historyStages = []historyStage{
  AND NOT COALESCE((SELECT true FROM deliveries d WHERE d.organization=c.organization AND d.match_id=c.id AND d.state<>'delivered' LIMIT 1),false)
  AND NOT ` + historyPendingEvaluation,
 		mutation: `UPDATE matches h SET evidence='null'::jsonb`},
+	// A pending dirty revision is never purged. Drain even readers that
+	// captured a revision before it became clean so a recreated revision
+	// cannot be mistakenly acknowledged by either version of the reconciler.
+	{kind: "queue_observations", table: "parallel_queue_observations", keys: "organization,record_id", imports: true,
+		tableLock: "ACCESS EXCLUSIVE",
+		guard:     `c.revision=c.applied_revision AND c.changed_at<now()-make_interval(secs=>$4::double precision)`,
+		mutation:  `DELETE FROM parallel_queue_observations h`},
+	// Claim rows are serialization locks. The durable receipt, operation and
+	// monitoring tables own replay. Drain writers to exclude the gap between
+	// INSERT ON CONFLICT DO NOTHING and SELECT FOR UPDATE in old binaries too.
+	{kind: "request_claims", table: "journal_request_claims", keys: "organization,family,request_key", imports: true, clock: true,
+		tableLock: "SHARE ROW EXCLUSIVE",
+		guard:     `c.retention_started_at<now()-make_interval(secs=>$4::double precision)`,
+		mutation:  `DELETE FROM journal_request_claims h`},
 }
 
 func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, stage historyStage, batch int) (int, error) {
@@ -142,8 +158,18 @@ func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, sta
 	if err != nil {
 		return 0, err
 	}
-	// Writers changing eligibility always take the journal before row locks.
-	if err = lockJournal(ctx, tx, org); err != nil {
+	if stage.tableLock != "" {
+		// Acquire the fence immediately or leave this page for the next pass.
+		// In particular, never queue an exclusive lock in front of writers.
+		if _, err = tx.Exec(ctx, `LOCK TABLE `+stage.table+` IN `+stage.tableLock+` MODE NOWAIT`); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+				return 0, nil
+			}
+			return 0, err
+		}
+	} else if err = lockJournal(ctx, tx, org); err != nil {
+		// Writers changing eligibility take the journal before row locks.
 		return 0, err
 	}
 	age := p.AlertDetail

@@ -29,6 +29,7 @@ var concurrentIndexes = []indexDefinition{
 	{Name: "embedding_files_by_version", Table: "embedding_files", Columns: []string{"organization_id", "version_id", "id"}},
 	{Name: "audit_events_by_actor_id", Table: "audit_events", ExpressionKeys: "organization, " + auditActorExpression + ", id"},
 	{Name: "parallel_queue_observations_by_age", Table: "parallel_queue_observations", Columns: []string{"dirty_since"}, Predicate: "(revision <> applied_revision)"},
+	{Name: "change_events_prune_prefix", Table: "change_events", Columns: []string{"organization", "sequence"}, Include: []string{"occurred_at"}},
 	{Name: "change_events_by_corpus", Table: "change_events", Columns: []string{"organization", "corpus_id", "sequence"}},
 	{Name: "segments_by_segmentation", Table: "segments", Columns: []string{"organization", "segmentation_id"}},
 	// Keep ACL arrays and Segment derivations off btree pages. The hot
