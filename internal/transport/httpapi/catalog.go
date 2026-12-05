@@ -182,9 +182,13 @@ func (a *API) listRecords(w http.ResponseWriter, r *http.Request, s corpus.Scope
 	}
 	query.Limit = limit + 1
 	var exclusions []corpus.CorpusExclusion
-	records, err := a.Content.RecordsAcross(r.Context(), s, query.CorpusIDs, query, func() (content.RecordQuery, error) {
+	var router content.CatalogRouter
+	if len(query.Metadata) > 0 {
+		router, _ = a.Retrieval.Routing.(content.CatalogRouter)
+	}
+	records, err := a.Content.RecordsAcrossRouted(r.Context(), s, query.CorpusIDs, query, router, func(routes map[string]content.CatalogCorpus) (content.RecordQuery, error) {
 		var filterErr error
-		query, exclusions, filterErr = a.catalogFilters(r.Context(), s, query)
+		query, exclusions, filterErr = a.catalogFilters(r.Context(), s, query, routes)
 		if filterErr != nil {
 			return query, filterErr
 		}
@@ -249,7 +253,7 @@ func catalogFilterScope(q content.RecordQuery) string {
 	}{q.Metadata, q.FilterRoutes})
 	return content.Hash(raw)
 }
-func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.RecordQuery) (content.RecordQuery, []corpus.CorpusExclusion, error) {
+func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.RecordQuery, routes map[string]content.CatalogCorpus) (content.RecordQuery, []corpus.CorpusExclusion, error) {
 	if len(q.Metadata) == 0 {
 		return q, nil, nil
 	}
@@ -257,7 +261,7 @@ func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.Reco
 		return q, nil, publicerr.ContentUnavailable
 	}
 	var excluded []corpus.CorpusExclusion
-	generations, errs := a.routedGenerations(ctx, s.Organization, q.CorpusIDs)
+	generations, errs := a.routedGenerations(ctx, s.Organization, q.CorpusIDs, routes)
 	for i, id := range q.CorpusIDs {
 		g := generations[i]
 		if errs[i] != nil {

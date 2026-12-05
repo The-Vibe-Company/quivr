@@ -17,14 +17,21 @@ const maxRoutedGenerationReads = 16
 
 var errRoutingReadPanicked = errors.New("routing read panicked")
 
-// routedGenerations reads the routed generation of each Corpus concurrently,
-// one storage round trip for the whole request instead of one per Corpus.
+// routedGenerations uses preloaded catalog routes when available. Other
+// routing adapters resolve each generation concurrently.
 // Results and errors keep request order, so callers that judge the Corpora in
 // order still let the lowest failing Corpus decide the answer. A failed read
 // does not cancel the others: an earlier Corpus may decide a different error.
-func (a *API) routedGenerations(ctx context.Context, org string, ids []string) ([]content.Generation, []error) {
+func (a *API) routedGenerations(ctx context.Context, org string, ids []string, routes map[string]content.CatalogCorpus) ([]content.Generation, []error) {
 	generations := make([]content.Generation, len(ids))
 	errs := make([]error, len(ids))
+	if routes != nil {
+		for i, id := range ids {
+			row := routes[id]
+			generations[i], errs[i] = row.Generation, row.GenerationErr
+		}
+		return generations, errs
+	}
 	read := func(i int) {
 		defer func() {
 			if rec := recover(); rec != nil {

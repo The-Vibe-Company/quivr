@@ -35,21 +35,103 @@ type RecordQuery struct {
 	Limit           int
 }
 
-func (s Service) authorizeCatalog(ctx context.Context, scope corpus.Scope, corpusID string) error {
+// CatalogCorpus holds the storage authorization result separately from routing
+// so all requested Corpora are authorized before any route error is exposed.
+type CatalogCorpus struct {
+	Err           error
+	Generation    Generation
+	GenerationErr error
+}
+
+type CatalogRouter interface {
+	ReadRoutedCatalogCorpora(context.Context, corpus.Store, string, []string) (map[string]CatalogCorpus, error)
+}
+
+type catalogCorpusReader interface {
+	ReadCatalogCorpora(context.Context, string, []string) (map[string]CatalogCorpus, error)
+}
+
+func authorizeCatalogScope(scope corpus.Scope, id string) error {
 	if err := scope.Require(corpus.ActionContentRecords); err != nil {
 		return err
 	}
-	if !scope.Contains(corpusID) {
+	if !scope.Contains(id) {
 		return corpus.ErrNotFound
 	}
-	if s.Corpora != nil {
-		c, err := s.Corpora.Read(ctx, scope.Organization, corpusID)
-		if err == nil && c.Archived {
-			return corpus.ErrArchived
-		}
+	return nil
+}
+
+func (s Service) readCatalogCorpus(ctx context.Context, org, id string) error {
+	if s.Corpora == nil {
+		return nil
+	}
+	c, err := s.Corpora.Read(ctx, org, id)
+	if err == nil && c.Archived {
+		return corpus.ErrArchived
+	}
+	return err
+}
+
+func (s Service) authorizeCatalog(ctx context.Context, scope corpus.Scope, id string) error {
+	if err := authorizeCatalogScope(scope, id); err != nil {
 		return err
 	}
-	return nil
+	return s.readCatalogCorpus(ctx, scope.Organization, id)
+}
+
+func (s Service) authorizeCatalogCorpora(ctx context.Context, scope corpus.Scope, ids []string, router CatalogRouter) (map[string]CatalogCorpus, error) {
+	if len(ids) == 0 || len(ids) > 16 {
+		return nil, ErrInvalid
+	}
+	// Only fetch the valid, in-scope prefix. Its storage errors precede the
+	// first validation/scope error, just as when each Corpus is read in order.
+	seen := map[string]bool{}
+	var nextErr error
+	n := 0
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			nextErr = ErrInvalid
+			break
+		}
+		if nextErr = authorizeCatalogScope(scope, id); nextErr != nil {
+			break
+		}
+		seen[id] = true
+		n++
+	}
+	if n == 0 {
+		return nil, nextErr
+	}
+	var routed, batch map[string]CatalogCorpus
+	var err error
+	if router != nil && nextErr == nil {
+		routed, err = router.ReadRoutedCatalogCorpora(ctx, s.Corpora, scope.Organization, ids)
+		if err != nil {
+			return nil, err
+		}
+		batch = routed
+	}
+	if batch == nil {
+		if reader, ok := s.Corpora.(catalogCorpusReader); ok {
+			batch, err = reader.ReadCatalogCorpora(ctx, scope.Organization, ids[:n])
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, id := range ids[:n] {
+		if batch == nil {
+			err = s.readCatalogCorpus(ctx, scope.Organization, id)
+		} else if row, ok := batch[id]; ok {
+			err = row.Err
+		} else {
+			err = corpus.ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return routed, nextErr
 }
 
 // Records authorizes before preparing a query, so an invalid or differently
@@ -82,22 +164,23 @@ func (s Service) CountRecords(ctx context.Context, scope corpus.Scope, corpusID 
 // RecordsAcross authorizes every requested Corpus, including those whose
 // mappings exclude it, before evaluating query/cursor details.
 func (s Service) RecordsAcross(ctx context.Context, scope corpus.Scope, ids []string, q RecordQuery, prepare func() (RecordQuery, error)) ([]Record, error) {
-	if len(ids) == 0 || len(ids) > 16 {
-		return nil, ErrInvalid
+	if prepare == nil {
+		return s.RecordsAcrossRouted(ctx, scope, ids, q, nil, nil)
 	}
-	seen := map[string]bool{}
-	for _, id := range ids {
-		if id == "" || seen[id] {
-			return nil, ErrInvalid
-		}
-		seen[id] = true
-		if err := s.authorizeCatalog(ctx, scope, id); err != nil {
-			return nil, err
-		}
+	return s.RecordsAcrossRouted(ctx, scope, ids, q, nil, func(map[string]CatalogCorpus) (RecordQuery, error) {
+		return prepare()
+	})
+}
+
+// RecordsAcrossRouted can prepare metadata filters from the same batch that
+// checked the Corpora. A nil route map leaves routing to the caller.
+func (s Service) RecordsAcrossRouted(ctx context.Context, scope corpus.Scope, ids []string, q RecordQuery, router CatalogRouter, prepare func(map[string]CatalogCorpus) (RecordQuery, error)) ([]Record, error) {
+	routes, err := s.authorizeCatalogCorpora(ctx, scope, ids, router)
+	if err != nil {
+		return nil, err
 	}
-	var err error
 	if prepare != nil {
-		q, err = prepare()
+		q, err = prepare(routes)
 		if err != nil {
 			return nil, err
 		}

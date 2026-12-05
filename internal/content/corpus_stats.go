@@ -78,7 +78,17 @@ func (s Service) CorpusStats(ctx context.Context, scope corpus.Scope, id string,
 	return s.Stats.CorpusStats(ctx, scope.Organization, id, q)
 }
 func (s Service) RecordCount(ctx context.Context, scope corpus.Scope, id string, q RecordQuery) (RecordCountResult, error) {
-	if err := s.authorizeCatalog(ctx, scope, id); err != nil {
+	if err := authorizeCatalogScope(scope, id); err != nil {
+		return RecordCountResult{}, err
+	}
+	if stats, ok := s.Stats.(interface {
+		RecordCountWithCorpusCheck(context.Context, corpus.Store, string, string, RecordQuery) (RecordCountResult, bool, error)
+	}); ok {
+		if out, handled, err := stats.RecordCountWithCorpusCheck(ctx, s.Corpora, scope.Organization, id, q); handled {
+			return out, err
+		}
+	}
+	if err := s.readCatalogCorpus(ctx, scope.Organization, id); err != nil {
 		return RecordCountResult{}, err
 	}
 	if s.Stats == nil {

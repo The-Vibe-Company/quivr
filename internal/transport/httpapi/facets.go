@@ -104,9 +104,10 @@ func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.S
 		}
 	}
 	var excluded []corpus.CorpusExclusion
-	counts, err := a.Content.CountFacets(ctx, scope, q, func() (content.FacetQuery, error) {
+	router, _ := a.Retrieval.Routing.(content.CatalogRouter)
+	counts, err := a.Content.CountFacetsRouted(ctx, scope, q, router, func(routes map[string]content.CatalogCorpus) (content.FacetQuery, error) {
 		var err error
-		q, excluded, err = a.facetRoutes(ctx, scope, q)
+		q, excluded, err = a.facetRoutes(ctx, scope, q, routes)
 		return q, err
 	})
 	if err != nil {
@@ -127,13 +128,13 @@ func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.S
 	}{counts.Items, exclusionsToTransport(excluded), counts.AsOf, counts.SampleFraction > 0, counts.SampleFraction})
 }
 
-func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.FacetQuery) (content.FacetQuery, []corpus.CorpusExclusion, error) {
+func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.FacetQuery, routes map[string]content.CatalogCorpus) (content.FacetQuery, []corpus.CorpusExclusion, error) {
 	if a.Retrieval.Routing == nil {
 		return q, nil, publicerr.ContentUnavailable
 	}
 	var excluded []corpus.CorpusExclusion
 	types := map[string]string{}
-	generations, errs := a.routedGenerations(ctx, scope.Organization, q.Records.CorpusIDs)
+	generations, errs := a.routedGenerations(ctx, scope.Organization, q.Records.CorpusIDs, routes)
 	for i, id := range q.Records.CorpusIDs {
 		g := generations[i]
 		if errs[i] != nil {

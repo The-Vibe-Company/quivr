@@ -141,7 +141,7 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 	// Readiness and the count must share a snapshot: a concurrent publication
 	// can commit a row left unindexed while the managed indexes were building.
 	err := s.bounded(ctx, limit, workMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
-		sql, args, indexed, err := planFacetRows(ctx, tx, org, q, below)
+		sql, args, indexed, err := planFacetRows(ctx, tx, s.Pool, org, q, below)
 		if err != nil {
 			return err
 		}
@@ -178,7 +178,7 @@ func (s RecordStore) boundedFieldRows(ctx context.Context, org string, q content
 			}
 		}
 		if len(indexed) > 0 {
-			ready, err := filterValuesReady(ctx, tx, org, q.Records.FilterRoutes)
+			ready, err := filterValuesReady(ctx, tx, org, q.Records.FilterRoutes, s.Pool)
 			if err != nil {
 				return err
 			}
@@ -220,7 +220,7 @@ func (s RecordStore) boundedFieldRows(ctx context.Context, org string, q content
 		for j, i := range rest {
 			others.Fields[j] = q.Fields[i]
 		}
-		sql, args, _, err := planFacetRows(ctx, tx, org, others, "")
+		sql, args, _, err := planFacetRows(ctx, tx, s.Pool, org, others, "")
 		if err != nil {
 			return err
 		}
@@ -262,11 +262,8 @@ func (s RecordStore) bounded(ctx context.Context, limit time.Duration, workMem s
 		return err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),CASE WHEN $2<>'' THEN set_config('work_mem',$2,true) END`,
+	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),set_config('plan_cache_mode','force_custom_plan',true),CASE WHEN $2<>'' THEN set_config('work_mem',$2,true) END`,
 		fmt.Sprint(stmtMS), workMem); err != nil {
-		return err
-	}
-	if err = customPlans(ctx, tx); err != nil {
 		return err
 	}
 	return fn(tx)
