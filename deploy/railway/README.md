@@ -96,7 +96,7 @@ then apply and redeploy; avoid a separate set of hand-edited service variables:
 
 | Variable | Purpose |
 | --- | --- |
-| `RAFT_BOOTSTRAP_TIMEOUT` | Seconds allowed to bootstrap/rejoin while loading the database. Quivr's deployment value is **600 s**. Increase it if index loading needs longer and allow the deployment's startup deadline to cover it. |
+| `RAFT_BOOTSTRAP_TIMEOUT` | Seconds allowed to bootstrap/rejoin while loading the database. The `small` profile defaults to **600 s** and the `large` profile to **3600 s**. Increase the timeout if index loading needs longer and allow the deployment's startup deadline to cover it. |
 | `GOMEMLIMIT` | Go runtime soft memory limit, for example `3GiB` on a 4 GiB service. Budget the Go runtime separately from index file cache: the large profile uses `16GiB` within 64 GB. This does not bound total RSS. |
 
 The [pinned configuration source](https://github.com/weaviate/weaviate/blob/v1.40.8/usecases/config/environment.go)

@@ -54,6 +54,7 @@ from deploy.weaviate_client import WeaviateClient, WeaviateClientError, api_key_
 
 RESERVED_PORTS = (54397, 54398, 54399, 54400, 54401, 54402)
 RESERVED_COLLECTION = "QuivrColdIndexProofV1"
+WEAVIATE_VERSION = "1.40.8"
 DIMENSIONS = 768
 OBJECT_CAP = 100_000
 DEFAULT_OBJECTS = 2_000
@@ -944,8 +945,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         resolved = infrastructure.resolve(profile="small", environ={})
         image = resolved["weaviate"]["image"]
-        if ":1.40.8@sha256:" not in image:
-            raise MeasurementError("infrastructure did not resolve pinned Weaviate 1.40.8")
+        if infrastructure.weaviate_version(image) != WEAVIATE_VERSION:
+            raise MeasurementError(f"infrastructure did not resolve pinned Weaviate {WEAVIATE_VERSION}")
         report["image"] = image
         report["dataset"] = dataset_manifest(args.objects)
 
