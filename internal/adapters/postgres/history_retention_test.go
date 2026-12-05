@@ -231,31 +231,47 @@ func TestHistoryRetentionPreservesReplayAndUnansweredWork(t *testing.T) {
 }
 
 // Cleanup must leave a page intact while a reconciler holds a revision or a
-// request writer is between claiming and locking its key. A new pass can reclaim
-// that same page, keeping pending work and legacy or unexpired claim rows.
+// request writer is between claiming and locking its key, and roll back a page
+// that exceeds the statement timeout. Later passes reclaim bounded pages while
+// keeping pending work and legacy or unexpired claim rows.
 func TestHistoryRetentionResumesJournalShadowCleanup(t *testing.T) {
 	ctx := t.Context()
 	pool := scratchDatabase(t, ctx)
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`
 INSERT INTO parallel_queue_observations(organization,record_id,revision,applied_revision,changed_at)
-VALUES ('example','a-settled',2,2,now()-interval '40 days'),
-       ('example','b-pending',2,1,now()-interval '40 days'),
+SELECT 'example','a-settled-'||n,2,2,now()-interval '40 days' FROM generate_series(1,101) n;
+INSERT INTO parallel_queue_observations(organization,record_id,revision,applied_revision,changed_at)
+VALUES ('example','b-pending',2,1,now()-interval '40 days'),
        ('example','c-recent',2,2,now());
 INSERT INTO journal_request_claims(organization,family,request_key,retention_started_at)
-VALUES ('example','ingestion','a-expired',now()-interval '40 days'),
-       ('example','ingestion','b-legacy',NULL),
-       ('example','ingestion','c-recent',now());`); err != nil {
-		t.Fatal(err)
-	}
+SELECT 'example','ingestion','a-expired-'||n,now()-interval '40 days' FROM generate_series(1,101) n;
+INSERT INTO journal_request_claims(organization,family,request_key,retention_started_at)
+VALUES ('example','ingestion','b-legacy',NULL),
+       ('example','ingestion','c-recent',now());`)
 	policy := history.Policy{ImportDetail: 30 * 24 * time.Hour, AlertDetail: 30 * 24 * time.Hour}
-	prune := func(want int) {
+	prune := func(want, wantExpiredPerTable int) {
 		t.Helper()
-		n, err := (postgres.HistoryStore{Pool: pool}).PruneHistory(ctx, policy, 1)
+		n, err := (postgres.HistoryStore{Pool: pool}).PruneHistory(ctx, policy, 1000)
 		if err != nil || n != want {
 			t.Fatalf("retention reclaimed %d rows, want %d: %v", n, want, err)
+		}
+		var queue, claims int
+		if err := pool.QueryRow(ctx, `SELECT
+  (SELECT count(*) FROM parallel_queue_observations WHERE record_id LIKE 'a-settled-%'),
+  (SELECT count(*) FROM journal_request_claims WHERE request_key LIKE 'a-expired-%')`).Scan(&queue, &claims); err != nil {
+			t.Fatal(err)
+		}
+		if queue != wantExpiredPerTable || claims != wantExpiredPerTable {
+			t.Fatalf("expired rows remaining: queue=%d claims=%d, want %d in each table", queue, claims, wantExpiredPerTable)
 		}
 	}
 	writer, err := pool.Begin(ctx)
@@ -264,18 +280,51 @@ VALUES ('example','ingestion','a-expired',now()-interval '40 days'),
 	}
 	defer writer.Rollback(ctx)
 	if _, err = writer.Exec(ctx, `
-SELECT revision FROM parallel_queue_observations WHERE organization='example' AND record_id='a-settled';
+SELECT revision FROM parallel_queue_observations WHERE organization='example' AND record_id='a-settled-1';
 INSERT INTO journal_request_claims(organization,family,request_key)
-VALUES ('example','ingestion','a-expired') ON CONFLICT DO NOTHING;`); err != nil {
+VALUES ('example','ingestion','a-expired-1') ON CONFLICT DO NOTHING;`); err != nil {
 		t.Fatal(err)
 	}
-	prune(0)
+	prune(0, 101)
 	if err = writer.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	prune(2)
-	prune(0)
-	prune(0)
+
+	// Stall each delete after it has changed rows. The advisory lock holder
+	// touches neither table, so NOWAIT succeeds and PostgreSQL cancels the
+	// delete itself when its 250ms statement budget expires.
+	exec(`
+CREATE FUNCTION stall_history_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF current_setting('statement_timeout') <> '250ms' THEN
+    RAISE EXCEPTION 'expected cleanup statement_timeout=250ms, got %', current_setting('statement_timeout');
+  END IF;
+  PERFORM set_config('lock_timeout', '0', true);
+  PERFORM pg_advisory_xact_lock(1);
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER stall_history_delete AFTER DELETE ON parallel_queue_observations
+FOR EACH STATEMENT EXECUTE FUNCTION stall_history_delete();
+CREATE TRIGGER stall_history_delete AFTER DELETE ON journal_request_claims
+FOR EACH STATEMENT EXECUTE FUNCTION stall_history_delete();`)
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback(ctx)
+	if _, err = blocker.Exec(ctx, `SELECT pg_advisory_xact_lock(1)`); err != nil {
+		t.Fatal(err)
+	}
+	prune(0, 101)
+	if err = blocker.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	exec(`
+DROP TRIGGER stall_history_delete ON parallel_queue_observations;
+DROP TRIGGER stall_history_delete ON journal_request_claims;`)
+	prune(200, 1)
+	prune(2, 0)
 
 	var pending, recentQueue, currentClaims int
 	if err = pool.QueryRow(ctx, `SELECT
