@@ -1,6 +1,8 @@
 -- Run one batch with psql -v organization=example -v after='' -f this-file.sql.
 -- Pass the returned next_after as after for the next batch. A NULL cursor
 -- ends the pass. Restart at '' to revisit rows skipped under a writer's lock.
+-- Before running, confirm the managed segments_by_segmentation index is valid.
+-- Each batch relies on it for the per-segmentation lookup within the timeout.
 \set ON_ERROR_STOP on
 BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL statement_timeout = '5s';

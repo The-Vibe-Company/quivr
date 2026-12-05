@@ -166,7 +166,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 			writes.Queue(`UPDATE ingestion_receipts SET state='resolved',outcome='created',version_id=$3,processing='idle',error_code='' WHERE organization=$1 AND id=$2`, group.organization, w.ReceiptID, w.VersionID)
 			queueEvent(member, writes, eventInput{Organization: group.organization, CorpusID: guard.corpus, Kind: "receipt.resolved", Resource: "receipt", ResourceID: w.ReceiptID})
 			if group.segmented[seg.VersionID] {
-				writes.Queue(`UPDATE record_versions SET segmented_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND segmented_at IS NULL AND materialized_at IS NOT NULL`, group.organization, seg.VersionID)
+				writes.Queue(finishSegmentationSQL, group.organization, seg.VersionID, seg.ID)
 				writes.Queue(`INSERT INTO projection_purge_candidates(organization,version_id) VALUES($1,$2) ON CONFLICT(organization,version_id) DO UPDATE SET version_id=EXCLUDED.version_id`, group.organization, seg.VersionID)
 			}
 		}

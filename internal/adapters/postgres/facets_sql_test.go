@@ -492,10 +492,19 @@ func TestFacetPostingParity(t *testing.T) {
 	// field and eligibility fences in this storage fixture.
 	exec(t, `INSERT INTO projection_generations(id,collection,profile_version,active,metadata_projected)
  VALUES($1,'SnapshotFixture','fixture',true,true)`, gen)
-	fields := append(append([]content.FacetField(nil), multiFields...), content.FacetField{Field: "metadata.rating", Type: "number", Limit: 10})
+	fields := []content.FacetField{
+		{Field: "metadata.language", Type: "string", Limit: 10},
+		{Field: "metadata.subjects", Type: "string_array", Limit: 10},
+		{Field: "metadata.published_at", Type: "datetime", Interval: "day", Limit: 10},
+		{Field: "metadata.rating", Type: "number", Limit: 10},
+	}
 	store := RecordStore{Pool: tracedPool}
+	tracer.reset()
 	if err := store.refreshFacetSnapshot(ctx, org, "ca", gen, fields); err != nil {
 		t.Fatal(err)
+	}
+	if n := tracer.count("JOIN facet_postings p"); n != 1 {
+		t.Fatalf("snapshot refresh used %d compact count statements, want one for all fields and modalities", n)
 	}
 	var snap facetSnapshot
 	if err := pool.QueryRow(ctx, `SELECT data FROM facet_snapshots WHERE organization=$1 AND corpus_id='ca'`, org).Scan(&snap); err != nil {
@@ -503,6 +512,15 @@ func TestFacetPostingParity(t *testing.T) {
 	}
 	if buckets := snap.Fields["metadata.rating"].Buckets; len(buckets) != 1 || string(buckets[0].Value) != "4" || buckets[0].Count != 1 {
 		t.Fatalf("snapshot numeric buckets = %v, want one eligible rating of 4", buckets)
+	}
+	snapshotQuery := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca"}, FilterRoutes: routes[:1]}, Fields: fields}
+	pmSQL, pmArgs := facetRowsSQL(ctx, org, snapshotQuery, "")
+	wantBuckets := runSQL(t, ctx, len(fields), pmSQL, pmArgs)
+	for i, field := range fields {
+		got := snap.Fields[field.Field].Buckets
+		if len(wantBuckets[i]) == 0 || !reflect.DeepEqual(got, wantBuckets[i]) {
+			t.Fatalf("snapshot %s buckets = %#v, want nonempty JSON projection parity %#v", field.Field, got, wantBuckets[i])
+		}
 	}
 
 	snapshotRecords := content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}
@@ -564,7 +582,7 @@ func TestFacetPostingParity(t *testing.T) {
 	// A pending compact row keeps the whole generation on the legacy path.
 	// If legacy is also pending, canonical JSON still yields identical counts.
 	tc := cases[1]
-	pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, "")
+	pmSQL, pmArgs = facetRowsSQL(tc.ctx, org, tc.q, "")
 	want := runSQL(t, tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
 	exec(t, `UPDATE projection_metadata SET compact_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
 	tracer.reset()

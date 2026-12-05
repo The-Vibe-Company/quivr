@@ -136,6 +136,16 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 	if err = <-done; err != nil {
 		t.Fatal(err)
 	}
+	for _, entry := range entries {
+		var mask *int16
+		if err := pool.QueryRow(ctx, `SELECT modality_mask FROM segmentations WHERE organization=$1 AND id=$2`,
+			org, entry.Segmentation.ID).Scan(&mask); err != nil {
+			t.Fatalf("read published segmentation %s: %v", entry.Segmentation.ID, err)
+		}
+		if mask == nil || *mask != 1 {
+			t.Fatalf("published segmentation %s has mask %v, want text bit 1", entry.Segmentation.ID, mask)
+		}
+	}
 	final, err := stores.ReadChanges(ctx, org, c.ID, head.Head, 100, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
