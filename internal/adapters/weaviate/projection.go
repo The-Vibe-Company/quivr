@@ -70,6 +70,8 @@ type Store struct {
 	displaySchemaProbe map[string]time.Time
 	schemaSync         map[string]*semaphore.Weighted
 	metrics            atomic.Pointer[telemetry.DependencyMetrics]
+
+	catalogSchemaExpiry atomic.Pointer[time.Time]
 	// bulkWrites admits bulk-class gRPC batch writes; nil admits all.
 	bulkWrites *semaphore.Weighted
 	// publishes coalesces bulk-class Publish calls; nil publishes each alone.

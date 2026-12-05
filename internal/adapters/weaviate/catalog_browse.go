@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	catalogAcceptedAt = "acceptedAt"
-	catalogIndexed    = "catalogIndexed"
+	catalogAcceptedAt    = "acceptedAt"
+	catalogIndexed       = "catalogIndexed"
+	catalogSchemaRefresh = 30 * time.Second
 )
 
 var errCatalogBrowseUnavailable = errors.New("catalog item index unavailable")
@@ -32,10 +33,38 @@ func catalogProperties() []map[string]any {
 	}
 }
 
+// Cache successful probes of the managed collection for a bounded interval.
+// An unavailable schema can recover as soon as its properties are reconciled.
+func (s *Store) catalogSchemaReady(ctx context.Context, collection string) error {
+	if collection != InitialCollection {
+		return s.checkCatalogSchema(ctx, collection)
+	}
+	if expiry := s.catalogSchemaExpiry.Load(); expiry != nil && time.Now().Before(*expiry) {
+		return nil
+	}
+	s.metadataMu.Lock()
+	lock := s.collectionSchemaLock(collection)
+	s.metadataMu.Unlock()
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer lock.Release(1)
+	now := time.Now()
+	if expiry := s.catalogSchemaExpiry.Load(); expiry != nil && now.Before(*expiry) {
+		return nil
+	}
+	if err := s.checkCatalogSchema(ctx, collection); err != nil {
+		return err
+	}
+	expiry := now.Add(catalogSchemaRefresh)
+	s.catalogSchemaExpiry.Store(&expiry)
+	return nil
+}
+
 // Inspect the schema without mutating it: null indexing can only be enabled
 // at collection creation. The marker distinguishes an undated Version from
 // a pre-upgrade item that never projected its acceptance time.
-func (s *Store) catalogSchemaReady(ctx context.Context, collection string) error {
+func (s *Store) checkCatalogSchema(ctx context.Context, collection string) error {
 	var schema struct {
 		InvertedIndexConfig struct {
 			IndexNullState bool `json:"indexNullState"`
