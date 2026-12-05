@@ -20,11 +20,18 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 	var mu sync.Mutex
 	var schema map[string]any
 	var puts int
+	version := "1.39.14"
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/meta":
+			if version == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"version": version})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/schema/IndexConfigTest":
 			if schema == nil {
 				w.WriteHeader(http.StatusNotFound)
@@ -95,14 +102,27 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 		t.Errorf("missing schema properties: %v", wantSearchable)
 	}
 
-	// 2. Opt-in DefaultIndex reconciles rescoreLimit and HNSW ef on existing collection.
+	mu.Lock()
+	version = ""
+	mu.Unlock()
+	if err := store.Bootstrap(context.Background(), "IndexConfigTest"); err != nil {
+		t.Fatalf("bootstrap with unavailable server metadata: %v", err)
+	}
+	if cfg := legacyCfg(); cfg["filterStrategy"] != "acorn" {
+		t.Fatalf("missing server metadata changed the existing filter strategy: %v", cfg)
+	}
+
+	// 2. After the server upgrade, reconcile the existing ACORN index in place.
+	mu.Lock()
+	version = "1.41.1"
+	mu.Unlock()
 	optIn := weaviate.New(server.URL)
 	optIn.DefaultIndex = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 200, EF: 128}
 	if err := optIn.Bootstrap(context.Background(), "IndexConfigTest"); err != nil {
 		t.Fatalf("opt-in bootstrap reconciliation failed: %v", err)
 	}
-	if cfg := legacyCfg(); cfg["rq"].(map[string]any)["rescoreLimit"] != float64(200) || cfg["ef"] != float64(128) {
-		t.Fatalf("reconciled legacy vectorIndexConfig = %v; want rq.rescoreLimit=200 ef=128", cfg)
+	if cfg := legacyCfg(); cfg["rq"].(map[string]any)["rescoreLimit"] != float64(200) || cfg["ef"] != float64(128) || cfg["filterStrategy"] != "pathseer" {
+		t.Fatalf("reconciled legacy vectorIndexConfig = %v; want rq.rescoreLimit=200 ef=128 filterStrategy=pathseer", cfg)
 	}
 
 	// 3. Named vector added via Search(ensureVectors) serializes rescoreLimit and ef,
@@ -112,7 +132,7 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 		ID: "gen-1", Collection: "IndexConfigTest", SpaceID: space, SpacesProjected: true,
 		Spaces: []content.GenerationSpace{{
 			ID: space, Metric: "cosine",
-			Index: &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 64, EF: 256},
+			Index: &content.VectorIndex{Quantization: content.QuantizationRQ4, RescoreLimit: 64, EF: 256},
 		}},
 	}
 	scope := corpus.Scope{Organization: "org-1", Corpora: []string{"*"}}
@@ -124,13 +144,16 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 	mu.Lock()
 	namedCfg := schema["vectorConfig"].(map[string]any)[vecName].(map[string]any)["vectorIndexConfig"].(map[string]any)
 	mu.Unlock()
-	if namedCfg["rq"].(map[string]any)["rescoreLimit"] != float64(64) || namedCfg["ef"] != float64(256) {
-		t.Fatalf("named vectorIndexConfig = %v; want rescoreLimit=64 ef=256", namedCfg)
+	rq := namedCfg["rq"].(map[string]any)
+	if rq["enabled"] != true || rq["bits"] != float64(4) || rq["centering"] != true || rq["rescoreLimit"] != float64(64) || namedCfg["ef"] != float64(256) || namedCfg["filterStrategy"] != "pathseer" {
+		t.Fatalf("named vectorIndexConfig = %v; want centered RQ-4 with rescoreLimit=64 ef=256 filterStrategy=pathseer", namedCfg)
 	}
 
 	// Reopen store with a higher EF on the same named vector and verify in-place PUT reconciliation.
 	reopened := weaviate.New(server.URL)
-	gen.Spaces[0].Index = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 64, EF: 512}
+	reopened.RuntimeIndex = func(string) content.VectorIndex {
+		return content.VectorIndex{Quantization: content.QuantizationRQ4, RescoreLimit: 80, EF: 512}
+	}
 	if _, err := reopened.Search(context.Background(), []retrieval.Route{{CorpusID: "c1", Generation: gen}}, scope,
 		retrieval.Request{Query: "test", Mode: "semantic", Space: space, Vector: []float32{1, 0}}); err != nil {
 		t.Fatalf("reconciled semantic search failed: %v", err)
@@ -139,13 +162,13 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 	namedCfg = schema["vectorConfig"].(map[string]any)[vecName].(map[string]any)["vectorIndexConfig"].(map[string]any)
 	gotPuts := puts
 	mu.Unlock()
-	if namedCfg["ef"] != float64(512) || gotPuts < 3 {
-		t.Fatalf("after ef reconciliation: cfg=%v puts=%d; want ef=512", namedCfg, gotPuts)
+	if namedCfg["ef"] != float64(512) || namedCfg["rq"].(map[string]any)["rescoreLimit"] != float64(80) || gotPuts < 3 {
+		t.Fatalf("after reconciliation: cfg=%v puts=%d; want ef=512 rescoreLimit=80", namedCfg, gotPuts)
 	}
 
 	// Resetting EF back to 0 clears the explicit ef override cleanly.
 	resetStore := weaviate.New(server.URL)
-	gen.Spaces[0].Index = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 64, EF: 0}
+	gen.Spaces[0].Index.EF = 0
 	if _, err := resetStore.Search(context.Background(), []retrieval.Route{{CorpusID: "c1", Generation: gen}}, scope,
 		retrieval.Request{Query: "test", Mode: "semantic", Space: space, Vector: []float32{1, 0}}); err != nil {
 		t.Fatalf("reset ef=0 semantic search failed: %v", err)

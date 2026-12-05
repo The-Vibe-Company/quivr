@@ -64,6 +64,7 @@ type Store struct {
 	// vectors remembers the named vectors known to exist, by collection.
 	vectors            *sync.Map
 	vectorSchema       *semaphore.Weighted
+	pathseerSupported  atomic.Bool
 	metadataMu         sync.Mutex
 	metadataProperties map[string]bool
 	schemaSync         map[string]*semaphore.Weighted
@@ -80,6 +81,11 @@ type Store struct {
 // legacyVector is the named vector of the built-in space and of every
 // generation built before named spaces.
 const legacyVector = "semantic_text_v1"
+
+const (
+	filterAcorn    = "acorn"
+	filterPathseer = "pathseer"
+)
 
 // lexicalProperty holds an ingestion plugin's keyword-search text.
 const lexicalProperty = "lexicalText"
@@ -127,55 +133,81 @@ func distance(metric string) string {
 // vectorConfig declares an HNSW named vector stored as index says; a nil
 // index (a space recorded before index settings) gets the default. "none"
 // also opts out of a quantization the database applies by default.
-func vectorConfig(metric string, index *content.VectorIndex) map[string]any {
-	if index == nil {
-		index = &content.VectorIndex{Quantization: content.QuantizationRQ8}
-	}
+func vectorConfig(metric string, index *content.VectorIndex, filterStrategy string) map[string]any {
 	config := map[string]any{
-		"distance": distance(metric), "filterStrategy": "acorn", "flatSearchCutoff": 40000,
+		"distance": distance(metric), "filterStrategy": filterStrategy, "flatSearchCutoff": 40000,
 	}
-	applyHNSWQuerySettings(config, index)
-
-	switch index.Quantization {
-	case content.QuantizationRQ8, content.QuantizationRQ1:
-		rq := map[string]any{"enabled": true, "bits": 8}
-		if index.Quantization == content.QuantizationRQ1 {
-			rq["bits"] = 1
-		}
-		if index.Quantization == content.QuantizationRQ8 || index.RescoreLimit != 0 {
-			rq["rescoreLimit"] = index.RescoreLimit
+	if index != nil {
+		applyHNSWQuerySettings(config, index)
+	}
+	if bits, limit := rqConfig(index); bits != 0 {
+		rq := map[string]any{"enabled": true, "bits": bits, "rescoreLimit": limit}
+		if bits == 4 {
+			rq["centering"] = true
 		}
 		config["rq"] = rq
-	case content.QuantizationNone:
+	} else if index.Quantization == content.QuantizationNone {
 		config["skipDefaultQuantization"] = true
 	}
 	return map[string]any{"vectorizer": map[string]any{"none": nil}, "vectorIndexType": "hnsw", "vectorIndexConfig": config}
 }
 
-// rqSetting locates the mutable limit on an index with the expected RQ bits.
-func rqSetting(raw any, index *content.VectorIndex) (map[string]any, int, bool) {
-	bits := float64(8)
-	limit := 0
-	if index != nil {
-		limit = index.RescoreLimit
-		switch index.Quantization {
-		case content.QuantizationRQ8:
-		case content.QuantizationRQ1:
-			bits = 1
-			if limit == 0 {
-				limit = 512 // Weaviate 1.39 default for RQ-1.
-			}
-		default:
-			return nil, 0, false
-		}
+func rqConfig(index *content.VectorIndex) (bits, limit int) {
+	if index == nil {
+		return 8, 0
 	}
-	vector, _ := raw.(map[string]any)
-	config, _ := vector["vectorIndexConfig"].(map[string]any)
+	switch index.Quantization {
+	case content.QuantizationRQ8:
+		return 8, index.RescoreLimit
+	case content.QuantizationRQ4:
+		return 4, index.RescoreLimit
+	case content.QuantizationRQ1:
+		if index.RescoreLimit == 0 {
+			return 1, 512 // Preserve the historical effective RQ-1 limit.
+		}
+		return 1, index.RescoreLimit
+	}
+	return 0, 0
+}
+
+// rqSetting locates the mutable limit on an index with the expected RQ format.
+func rqSetting(raw any, index *content.VectorIndex) (map[string]any, int, bool) {
+	bits, limit := rqConfig(index)
+	config := hnswQueryConfig(raw)
 	rq, _ := config["rq"].(map[string]any)
-	if vector["vectorIndexType"] != "hnsw" || rq["enabled"] != true || rq["bits"] != bits {
+	if bits == 0 || rq["enabled"] != true || rq["bits"] != float64(bits) || (bits == 4 && rq["centering"] != true) {
 		return nil, 0, false
 	}
 	return rq, limit, true
+}
+
+// Before 1.40, Weaviate rejects PathSeer during collection creation and updates.
+// Use ACORN until the endpoint reports a version that supports PathSeer.
+func (s *Store) hnswFilterStrategy(ctx context.Context) string {
+	if s.pathseerSupported.Load() {
+		return filterPathseer
+	}
+	var meta struct {
+		Version string `json:"version"`
+	}
+	if _, err := s.call(ctx, http.MethodGet, "/v1/meta", nil, &meta); err != nil {
+		return filterAcorn
+	}
+	if parts := strings.SplitN(meta.Version, ".", 3); len(parts) == 3 {
+		major, majorErr := strconv.Atoi(parts[0])
+		minor, err := strconv.Atoi(parts[1])
+		patch, _, _ := strings.Cut(parts[2], "-")
+		patch, _, _ = strings.Cut(patch, "+")
+		if _, patchErr := strconv.ParseUint(patch, 10, 32); majorErr == nil && err == nil && patchErr == nil && (major > 1 || (major == 1 && minor >= 40)) {
+			s.pathseerSupported.Store(true)
+			return filterPathseer
+		}
+	}
+	return filterAcorn
+}
+
+func needsPathseer(config map[string]any, strategy string) bool {
+	return strategy == filterPathseer && config["filterStrategy"] == filterAcorn
 }
 
 // hnswQueryConfig locates the query settings on a named HNSW vector.
@@ -308,14 +340,22 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 	if configs == nil {
 		configs = map[string]any{}
 	}
+	var filterStrategy string
 	changed := false
 	rescoreSettings := map[string]*content.VectorIndex{}
 	querySettings := map[string]*content.VectorIndex{}
+	filterUpdates := map[string]bool{}
 	for _, sp := range spaces {
 		name := s.VectorName(g, sp.ID)
 		index, tuneRescore := s.runtimeIndex(sp)
-		if _, ok := configs[name]; !ok {
-			configs[name] = vectorConfig(sp.Metric, index)
+		raw, exists := configs[name]
+		cfg := hnswQueryConfig(raw)
+		if filterStrategy == "" && (!exists || cfg["filterStrategy"] == filterAcorn) {
+			filterStrategy = s.hnswFilterStrategy(ctx)
+		}
+		if !exists {
+			configs[name] = vectorConfig(sp.Metric, index, filterStrategy)
+			filterUpdates[name] = true
 			changed = true
 			if index == nil || index.Quantization != content.QuantizationNone {
 				rescoreSettings[name] = index
@@ -331,9 +371,16 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 					changed = true
 				}
 			}
-			if cfg := hnswQueryConfig(configs[name]); cfg != nil && index != nil {
-				querySettings[name] = index
-				if !hnswQuerySettingsMatch(cfg, index) {
+			if cfg != nil {
+				if needsPathseer(cfg, filterStrategy) {
+					cfg["filterStrategy"] = filterStrategy
+					filterUpdates[name] = true
+					changed = true
+				}
+				if index != nil {
+					querySettings[name] = index
+				}
+				if index != nil && !hnswQuerySettingsMatch(cfg, index) {
 					applyHNSWQuerySettings(cfg, index)
 					changed = true
 				}
@@ -355,6 +402,9 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		name := s.VectorName(g, sp.ID)
 		if _, ok := configs[name]; !ok {
 			return errors.New("projection named vector missing")
+		}
+		if filterUpdates[name] && hnswQueryConfig(configs[name])["filterStrategy"] != filterStrategy {
+			return errors.New("projection named vector HNSW filter strategy differs")
 		}
 		if index, check := rescoreSettings[name]; check {
 			rq, limit, ok := rqSetting(configs[name], index)
@@ -554,7 +604,12 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 		needRescore := checkRescore && rq["rescoreLimit"] != float64(wantRescore)
 		cfg := hnswQueryConfig(existing.VectorConfig[legacyVector])
 		needQuerySettings := cfg != nil && s.DefaultIndex != nil && !hnswQuerySettingsMatch(cfg, s.DefaultIndex)
-		if needRescore || needQuerySettings {
+		var filterStrategy string
+		if cfg["filterStrategy"] == filterAcorn {
+			filterStrategy = s.hnswFilterStrategy(ctx)
+		}
+		needFilter := needsPathseer(cfg, filterStrategy)
+		if needRescore || needQuerySettings || needFilter {
 			var class map[string]any
 			if _, err = s.call(ctx, "GET", "/v1/schema/"+collection, nil, &class); err != nil {
 				return err
@@ -567,12 +622,17 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 				}
 				rq["rescoreLimit"] = wantRescore
 			}
-			if needQuerySettings {
+			if needQuerySettings || needFilter {
 				cfg := hnswQueryConfig(configs[legacyVector])
 				if cfg == nil {
 					return errors.New("projection legacy vector setting changed")
 				}
-				applyHNSWQuerySettings(cfg, s.DefaultIndex)
+				if needQuerySettings {
+					applyHNSWQuerySettings(cfg, s.DefaultIndex)
+				}
+				if needFilter {
+					cfg["filterStrategy"] = filterStrategy
+				}
 			}
 			if _, err = s.call(ctx, "PUT", "/v1/schema/"+collection, class, nil); err != nil {
 				return err
@@ -592,6 +652,9 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 					return errors.New("projection legacy vector HNSW query settings differ")
 				}
 			}
+			if needFilter && hnswQueryConfig(existing.VectorConfig[legacyVector])["filterStrategy"] != filterStrategy {
+				return errors.New("projection legacy vector HNSW filter strategy differs")
+			}
 		}
 		return nil
 	}
@@ -610,7 +673,8 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 	for _, name := range []string{"title", "body", lexicalProperty} {
 		properties = append(properties, searchable(name))
 	}
-	schema := map[string]any{"class": collection, "properties": properties, "vectorConfig": map[string]any{legacyVector: vectorConfig("cosine", s.DefaultIndex)}, "invertedIndexConfig": map[string]any{"stopwords": map[string]any{"preset": "none"}}, "replicationConfig": map[string]any{"factor": 1}}
+	filterStrategy := s.hnswFilterStrategy(ctx)
+	schema := map[string]any{"class": collection, "properties": properties, "vectorConfig": map[string]any{legacyVector: vectorConfig("cosine", s.DefaultIndex, filterStrategy)}, "invertedIndexConfig": map[string]any{"stopwords": map[string]any{"preset": "none"}}, "replicationConfig": map[string]any{"factor": 1}}
 	if collection == InitialCollection {
 		// A read already admitted before archive may still reach its shard.
 		// Canonical routing rejects new reads while the Corpus is archived.

@@ -14,8 +14,8 @@ import (
 
 // VectorIndexSetting is how the search index stores a space's vectors. An
 // omitted space setting takes the deployment's, except that a space set to
-// "none" has nothing to rescore. A limit of -1 rescores the whole shortlist.
-// Zero disables RQ-8 rescoring or uses the RQ-1 default. EF of -1 selects
+// "none" has nothing to rescore. A limit of -1 uses automatic rescoring.
+// Zero disables RQ-8 and RQ-4 rescoring or uses the RQ-1 default. EF of -1 selects
 // dynamic ef. Zero uses Weaviate's default for EF and the dynamic ef settings.
 type VectorIndexSetting struct {
 	Quantization    string `json:"quantization,omitempty"`
@@ -65,7 +65,7 @@ func (c VectorIndexConfig) For(key, id string) content.VectorIndex {
 	}
 	if rescore != nil {
 		out.RescoreLimit = *rescore
-	} else if out.Quantization != content.QuantizationRQ8 {
+	} else if out.Quantization != content.QuantizationRQ8 && out.Quantization != content.QuantizationRQ4 {
 		out.RescoreLimit = 0
 	}
 	return out

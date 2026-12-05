@@ -16,6 +16,8 @@ from deploy import infrastructure
 from deploy.weaviate_client import WeaviateClient, WeaviateClientError, api_key_from_environment
 OLD_IMAGE = 'cr.weaviate.io/semitechnologies/weaviate:1.37.15@sha256:cede92f9f43f9b4be25a9f453e756173bbe171d2e88210a0e5b7ab72e8b96d96'
 BRIDGE_IMAGE = 'cr.weaviate.io/semitechnologies/weaviate:1.38.20@sha256:d23d7bb6242026106ee1ec5aefdbb6a867e260ff171cedc9c3af55c9688e30f6'
+BRIDGE_139_IMAGE = 'cr.weaviate.io/semitechnologies/weaviate:1.39.14@sha256:6b66785a400f6e458cbc201aa18309d798008def5a7d6ab13a97cac6c3ada5ac'
+BRIDGE_140_IMAGE = 'cr.weaviate.io/semitechnologies/weaviate:1.40.8@sha256:eafe08f9f61a38a735d339da0159da51f1188ad19216602a0b8e200096abe118'
 OWNER = 'TestPersistedProjectionAcrossWeaviateUpgrade'
 
 
@@ -31,7 +33,8 @@ def exercise(directory, negative_control=False):
     snapshot = directory / 'snapshot.json'
     target = infrastructure.resolve(environ={})['weaviate']['image']
     api_key = api_key_from_environment()
-    report = {'images': [OLD_IMAGE, BRIDGE_IMAGE, target], 'stages': [], 'result': 'failed', 'negative_control': negative_control}
+    report = {'images': [OLD_IMAGE, BRIDGE_IMAGE, BRIDGE_139_IMAGE, BRIDGE_140_IMAGE, target],
+              'stages': [], 'result': 'failed', 'negative_control': negative_control}
     started = time.monotonic()
 
     def compose(*args, **kwargs):
