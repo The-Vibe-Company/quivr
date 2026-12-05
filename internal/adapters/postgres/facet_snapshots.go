@@ -74,6 +74,9 @@ type snapshotField struct {
 type dayRange struct{ from, to time.Time }
 
 func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.FacetQuery) (content.FacetCounts, error) {
+	if q.Modality != "" {
+		q.Records.Modality = q.Modality
+	}
 	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
 		items, err := decodeFacets(q.Fields, make([][]rawBucket, len(q.Fields)))
 		return content.FacetCounts{Items: items}, err
@@ -273,7 +276,7 @@ func (s RecordStore) bounded(ctx context.Context, limit time.Duration, workMem s
 // predicate, or only whole UTC days of the single date field it counts.
 func snapshotScope(q content.FacetQuery) (dayRange, bool) {
 	var days dayRange
-	if len(q.SourceNamespaces) > 0 || q.Records.AcceptedAfter != nil || q.Records.AcceptedBefore != nil {
+	if q.Modality != "" || q.Records.Modality != "" || len(q.SourceNamespaces) > 0 || q.Records.AcceptedAfter != nil || q.Records.AcceptedBefore != nil {
 		return days, false
 	}
 	for i, route := range q.Records.FilterRoutes {

@@ -26,6 +26,7 @@ type Facet struct {
 }
 type FacetQuery struct {
 	Records          RecordQuery
+	Modality         string
 	Fields           []FacetField
 	SourceNamespaces []string
 	// Fast lets the reader answer from a stored snapshot or a uniform sample
@@ -83,6 +84,12 @@ func (s Service) CountFacetsRouted(ctx context.Context, scope corpus.Scope, q Fa
 		}
 	}
 	q.Records.CorpusIDs = authorized
+	if !ValidModality(q.Modality) || !ValidModality(q.Records.Modality) {
+		return FacetCounts{}, ErrInvalid
+	}
+	if q.Modality != "" {
+		q.Records.Modality = q.Modality
+	}
 	if s.Facets == nil {
 		return FacetCounts{}, publicerr.ContentUnavailable
 	}

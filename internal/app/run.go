@@ -683,6 +683,7 @@ func Run(command string, args ...string) error {
 	}
 	projection.SetMetrics(dependencyMetrics)
 	projection.Visibility = grants
+	contents.Catalog = content.RoutedCatalog{RecordCatalog: records, Index: projection, Fence: records}
 	projection.PurgeTimeout = purgeTimeout
 	builtin := BuiltinSpace()
 	projection.LegacySpace = builtin.ID

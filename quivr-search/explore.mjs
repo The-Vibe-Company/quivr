@@ -730,15 +730,28 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     return failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
   }
 
-  function recordsPath(ids, predicates, limit, cursor) {
+  function recordsPath(ids, predicates, limit, cursor, modality = "all") {
     const query = new URLSearchParams({
       corpus_ids: ids.join(","),
       order: "accepted_at_desc",
       limit: String(limit),
     });
     if (predicates.length) query.set("metadata", JSON.stringify(predicates));
+    if (modality !== "all") query.set("modality", modality);
     if (cursor) query.set("page_cursor", cursor);
     return `/v0/records?${query}`;
+  }
+
+  // Older engines reject unknown query parameters before decoding the cursor.
+  // Repeat the legacy predicates when that engine issues the next cursor.
+  async function browseOnce(ids, predicates, limit, cursor, modality, budget, signal) {
+    const read = (filters, mode) =>
+      upstream(recordsPath(ids, filters, limit, cursor, mode), "GET", undefined, budget(READ_TIMEOUT_MS), signal);
+    const response = await read(predicates, modality);
+    if (modality !== "all" && response.status === 422 && rejectionCode(response) === "invalid_query") {
+      return read(withModalityPredicates(predicates, modality), "all");
+    }
+    return response;
   }
 
   // Short-lived negative capability cache (30 s TTL, matching images.mjs)
@@ -890,12 +903,11 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       if (leftMs <= 0) return 0;
       return Math.min(cap, leftMs);
     };
-    const effective = withModalityPredicates(predicates, modality);
     const isolatedCodes = modality === "all" ? LIST_ISOLATED : MODALITY_LIST_ISOLATED;
 
     if (cursor?.startsWith(SPLIT_CURSOR))
-      return listApart(ids, effective, limit, readSplit(cursor, ids, effective), signal, listBudget, isolatedCodes);
-    const response = await upstream(recordsPath(ids, effective, limit, cursor), "GET", undefined, listBudget(READ_TIMEOUT_MS), signal);
+      return listApart(ids, predicates, limit, readSplit(cursor, ids, predicates, modality), signal, listBudget, isolatedCodes, modality);
+    const response = await browseOnce(ids, predicates, limit, cursor, modality, listBudget, signal);
     if (response.status === 200) {
       rememberSources(response.data?.items);
       return response.data;
@@ -918,7 +930,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
     const shouldSplit =
       ids.length > 1 &&
-      effective.length &&
+      (predicates.length || modality !== "all") &&
       !cursor &&
       ((response.status === 422 && isolatedCodes.has(response.data?.code)) ||
         (modality !== "all" && response.status >= 500));
@@ -967,7 +979,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         };
       };
       try {
-        const split = await listApart(ids, effective, limit, { lanes, excluded: [], done: [] }, signal, listBudget, isolatedCodes);
+        const split = await listApart(ids, predicates, limit, { lanes, excluded: [], done: [] }, signal, listBudget, isolatedCodes, modality);
         if (modality === "image" && !predicates.length && !split.items?.length) {
           const broadIds = (split.excluded_corpora || [])
             .filter((e) => e?.reason === "filter_too_broad" && e?.corpus_id)
@@ -1022,19 +1034,20 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   // cursor of the page it reads (null for the first), how many of that
   // page's rows were shown and the last one shown; the corpora left out;
   // and the corpora whose rows were already exhausted.
-  function writeSplit(lanes, excluded, done) {
+  function writeSplit(lanes, excluded, done, modality) {
     if (!lanes.size) return undefined;
     const state = {
       l: [...lanes].map(([id, lane]) => [id, lane.cursor, lane.skip, lane.last]),
       x: excluded.map((e) => [e.corpus_id, e.reason ?? null, e.fields]),
       d: done,
+      ...(modality === "all" ? {} : { m: modality }),
     };
     return SPLIT_CURSOR + Buffer.from(JSON.stringify(state)).toString("base64url");
   }
 
   // A split cursor read back; one for other corpora or filters, or not one
   // of ours, is a list that changed, as the engine says of its own cursors.
-  function readSplit(cursor, ids, predicates) {
+  function readSplit(cursor, ids, predicates, modality) {
     const changed = () => failure(409, "La liste a changé. Rechargez-la.");
     let state;
     try {
@@ -1043,7 +1056,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       throw changed();
     }
     const known = new Set(ids);
-    const fields = new Set(predicates.map((p) => p.field));
+    const fields = new Set(withModalityPredicates(predicates, modality).map((p) => p.field));
     const text = (v) => v === null || (typeof v === "string" && v.length > 0);
     const lane = (l) =>
       Array.isArray(l) && l.length === 4 && known.has(l[0]) && text(l[1]) && Number.isInteger(l[2]) && l[2] >= 0 && l[2] <= MAX_PAGE_SKIP && text(l[3]);
@@ -1053,6 +1066,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const done = Array.isArray(state?.d) ? state.d : [];
     if (
       !state ||
+      (state.m ?? "all") !== modality ||
       !Array.isArray(state.l) ||
       !state.l.length ||
       !state.l.every(lane) ||
@@ -1085,13 +1099,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   // moved: its rows already shown end at the last one shown when it is still
   // there. A corpus that fails, other than for a listing that changed, is
   // left out; one the browser left stops all.
-  async function lanePage(id, lane, predicates, limit, signal, budget) {
+  async function lanePage(id, lane, predicates, limit, signal, budget, modality) {
     let { cursor, skip, last } = lane;
     try {
       for (let reads = 0; reads < 3; reads++) {
         const timeout = budget(READ_TIMEOUT_MS);
         if (timeout <= 0) return { id, deferred: true, lane: { cursor, skip, last } };
-        const response = await upstream(recordsPath([id], predicates, limit, cursor), "GET", undefined, timeout, signal);
+        const response = await browseOnce([id], predicates, limit, cursor, modality, budget, signal);
         if (response.status !== 200) return { id, response };
         const items = response.data?.items || [];
         rememberSources(items);
@@ -1102,7 +1116,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
           return { id, ok: true, cursor, skip: from, last, items: items.slice(from), next, excluded: response.data?.excluded_corpora || [] };
         [cursor, skip, last] = [next, 0, null];
       }
-      return { id, response: null };
+      return { id, deferred: true, lane: { cursor, skip, last } };
     } catch (error) {
       if (signal?.aborted) throw error;
       return { id, response: null };
@@ -1113,12 +1127,23 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   // Version's acceptance time (read once, kept for the page's rows), then by
   // Record id. A corpus whose read rows run out while it has more ends the
   // page there, so no later page holds a newer row.
-  async function listApart(ids, predicates, limit, { lanes, excluded, done = [] }, signal, budget, isolatedCodes = LIST_ISOLATED) {
-    const read = await Promise.all(ids.filter((id) => lanes.has(id)).map((id) => lanePage(id, lanes.get(id), predicates, limit, signal, budget)));
+  async function listApart(ids, predicates, limit, { lanes, excluded, done = [] }, signal, budget, isolatedCodes = LIST_ISOLATED, modality = "all") {
+    const read = await Promise.all(ids.filter((id) => lanes.has(id)).map((id) => lanePage(id, lanes.get(id), predicates, limit, signal, budget, modality)));
     const deferred = read.filter((r) => r.deferred);
     const failed = read.filter((r) => !r.ok && !r.deferred);
     const changed = failed.find((r) => r.response?.status === 409);
     if (changed) throw listRefusal(changed.response);
+    // A filtered lane can advance through several empty pages. Until its
+    // next head is known, a row from another lane could be out of order.
+    if (deferred.some((entry) => entry.lane.cursor !== lanes.get(entry.id).cursor)) {
+      const pending = new Map(lanes);
+      for (const entry of deferred) pending.set(entry.id, entry.lane);
+      return {
+        items: [],
+        ...(excluded.length ? { excluded_corpora: excluded } : {}),
+        next_page_cursor: writeSplit(pending, excluded, done, modality),
+      };
+    }
     const ok = read.filter((r) => r.ok);
     if (!ok.length) {
       // None answers: a refusal other than the filter's breadth says why, else that one.
@@ -1182,7 +1207,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     for (const r of failed) left.set(r.id, { corpus_id: r.id, fields: [], reason: exclusionReason(r.response) });
     const exhausted = new Set(done);
     for (const h of heads) if (!after.has(h.id) && !left.has(h.id)) exhausted.add(h.id);
-    const next_page_cursor = writeSplit(after, [...left.values()], [...exhausted]);
+    const next_page_cursor = writeSplit(after, [...left.values()], [...exhausted], modality);
     return {
       items,
       ...(left.size ? { excluded_corpora: [...left.values()] } : {}),
@@ -1643,8 +1668,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   }
 
   // One count of field values, as the engine answers it.
-  async function count(body, signal) {
-    const response = await upstream("/v0/facets", "POST", body, FACET_TIMEOUT_MS, signal);
+  async function count(body, signal, modality) {
+    const read = (request) => upstream("/v0/facets", "POST", request, FACET_TIMEOUT_MS, signal);
+    let response = await read(modality === "all" ? body : { ...body, modality });
+    if (modality !== "all" && response.status === 422 && ["invalid_schema", "invalid_query"].includes(rejectionCode(response))) {
+      const metadata = withModalityPredicates(body.filter?.metadata || [], modality);
+      response = await read({ ...body, filter: { ...body.filter, metadata } });
+    }
     if (response.status === 422 && response.data?.code === "metadata_filter_unavailable")
       throw failure(
         422,
@@ -1800,7 +1830,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
      */
     async facets(params, signal) {
       const ids = await picked(params);
-      const predicates = withModalityPredicates(predicatesOf(params.get("metadata")), modalityOf(params.get("modality")));
+      const predicates = predicatesOf(params.get("metadata"));
+      const modality = modalityOf(params.get("modality"));
       const accuracy = params.get("accuracy") || defaultAccuracy;
       if (!["exact", "fast"].includes(accuracy)) throw failure(422, "Cette précision de comptage n’est pas valide.");
       const infos = await Promise.all(ids.map((id) => corpus(id, signal)));
@@ -1811,7 +1842,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         if (!fields.length) throw failure(422, "Ce filtre n’est pas valide.");
       }
       return countFacets({
-        count: (body) => count(body, signal),
+        count: (body) => count(body, signal, modality),
         ids,
         fields,
         predicates,

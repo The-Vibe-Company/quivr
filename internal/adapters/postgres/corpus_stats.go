@@ -404,7 +404,9 @@ func readCatalogCorpora(ctx context.Context, db querier, org string, ids []strin
 	sql := `SELECT c.id,c.archived,` + effectiveRetrievalSQL + ` FROM corpora c`
 	if routed {
 		sql = `SELECT c.id,c.archived,COALESCE(g.retrieval,c.retrieval),
- g.id,COALESCE(g.metadata_projected,false),g.spaces,g.ingestion_routing
+ g.id,COALESCE(g.metadata_projected,false),g.spaces,g.ingestion_routing,
+ COALESCE(g.collection,''),COALESCE(g.source_namespace_projected,false),
+ COALESCE(g.item_keywords_projected,false),COALESCE(g.modality_projected,false)
  FROM corpora c LEFT JOIN ` + effectiveGenerationsSQL + ` g ON g.id=` + routedGenerationSQL("c.organization", "c.id")
 	}
 	rows, err := db.Query(ctx, sql+` WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids)
@@ -420,7 +422,8 @@ func readCatalogCorpora(ctx context.Context, db querier, org string, ids []strin
 		var generation generationRow
 		targets := []any{&id, &archived, &generation.cfg}
 		if routed {
-			targets = append(targets, &activeGeneration, &generation.g.MetadataProjected, &generation.spaces, &generation.routing)
+			targets = append(targets, &activeGeneration, &generation.g.MetadataProjected, &generation.spaces, &generation.routing,
+				&generation.g.Collection, &generation.g.SourceNamespaceProjected, &generation.g.ItemKeywordsProjected, &generation.g.ModalityProjected)
 		}
 		if err := rows.Scan(targets...); err != nil {
 			return nil, err

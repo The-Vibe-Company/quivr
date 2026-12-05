@@ -44,12 +44,13 @@ func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.S
 		After    *string `json:"accepted_after"`
 		Before   *string `json:"accepted_before"`
 		Accuracy string  `json:"accuracy"`
+		Modality string  `json:"modality"`
 	}
 	if json.Unmarshal(encoded, &wire) != nil {
 		writeError(w, publicerr.InvalidSchema, nil)
 		return
 	}
-	q := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: wire.CorpusIDs}, Fields: wire.Fields, Fast: wire.Accuracy == "fast"}
+	q := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: wire.CorpusIDs}, Fields: wire.Fields, Modality: wire.Modality, Fast: wire.Accuracy == "fast"}
 	if wire.Filter != nil {
 		q.Records.Metadata = wire.Filter.Metadata
 		q.SourceNamespaces = wire.Filter.Sources

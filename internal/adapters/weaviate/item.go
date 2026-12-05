@@ -113,7 +113,7 @@ func (s *Store) ensureItemSchema(ctx context.Context, g content.Generation) erro
 	}
 	itemFields := content.ItemFields(g.Fields)
 	names := make([]string, 0, 4+len(itemFields)*2)
-	names = append(names, itemKind, "recordId", embeddingRevision, passageText)
+	names = append(names, itemKind, "recordId", embeddingRevision, passageText, catalogAcceptedAt, catalogIndexed)
 	fieldProps := make([]string, len(itemFields))
 	for i, f := range itemFields {
 		prop := itemProperty(f)
@@ -127,6 +127,7 @@ func (s *Store) ensureItemSchema(ctx context.Context, g content.Generation) erro
 		return nil
 	}
 	props := make([]map[string]any, 0, len(names))
+	props = append(props, catalogProperties()...)
 	props = append(props,
 		filterable(itemKind),
 		filterable("recordId"),

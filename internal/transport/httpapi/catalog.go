@@ -17,6 +17,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 	transport "github.com/The-Vibe-Company/quivr/internal/transport/generated"
+	"github.com/The-Vibe-Company/quivr/internal/transport/pagetoken"
 )
 
 // recordPage binds the Corpus, authorization scope, order and time-bound
@@ -30,6 +31,8 @@ type recordPage struct {
 	AcceptedAfter   *time.Time          `json:"lo,omitempty"`
 	AcceptedBefore  *time.Time          `json:"hi,omitempty"`
 	AfterAcceptedAt *time.Time          `json:"at,omitempty"`
+	AfterVersion    string              `json:"av,omitempty"`
+	Bucket          string              `json:"b,omitempty"`
 	FilterScope     string              `json:"f,omitempty"`
 }
 
@@ -46,7 +49,15 @@ func sameTime(a, b *time.Time) bool {
 
 func (a *API) decodeRecordPage(token, corpusID string, s corpus.Scope, q content.RecordQuery) (content.RecordQuery, error) {
 	var p recordPage
-	if a.decodePage(recordPageDomain, token, &p) != nil || (p.Version != 1 && p.Version != 2 && p.Version != 3) || p.After == "" {
+	var valid bool
+	if strings.HasPrefix(token, "sealed.") {
+		valid = pagetoken.Open(a.CursorKey, recordPageDomain, token, &p) == nil &&
+			p.Version == 4 && p.AfterVersion != "" && p.Bucket == catalogBucket(p.Order, p.AfterAcceptedAt)
+	} else {
+		valid = a.decodePage(recordPageDomain, token, &p) == nil && p.Version >= 1 && p.Version <= 3 &&
+			p.AfterVersion == "" && p.Bucket == ""
+	}
+	if !valid || p.After == "" {
 		return q, errors.New("invalid_cursor")
 	}
 	order := p.Order
@@ -56,7 +67,7 @@ func (a *API) decodeRecordPage(token, corpusID string, s corpus.Scope, q content
 	if p.Corpus != corpusID || p.Scope != scopeDigest(s) || order != q.Order || !sameTime(p.AcceptedAfter, q.AcceptedAfter) || !sameTime(p.AcceptedBefore, q.AcceptedBefore) || p.FilterScope != catalogFilterScope(q) {
 		return q, errPageScope
 	}
-	q.AfterID, q.AfterAcceptedAt = p.After, p.AfterAcceptedAt
+	q.AfterID, q.AfterAcceptedAt, q.AfterVersionID = p.After, p.AfterAcceptedAt, p.AfterVersion
 	return q, nil
 }
 
@@ -64,7 +75,7 @@ func (a *API) recordQuery(w http.ResponseWriter, r *http.Request, count bool) (s
 	values := r.URL.Query()
 	q := content.RecordQuery{Order: content.RecordIDOrder}
 	for k, v := range values {
-		allowed := k == "corpus_id" || k == "accepted_after" || k == "accepted_before" || (!count && (k == "order" || k == "page_cursor" || k == "limit" || k == "corpus_ids" || k == "metadata"))
+		allowed := k == "corpus_id" || k == "accepted_after" || k == "accepted_before" || (!count && (k == "order" || k == "page_cursor" || k == "limit" || k == "corpus_ids" || k == "metadata" || k == "modality"))
 		if !allowed || len(v) != 1 {
 			writeError(w, publicerr.InvalidQuery, nil)
 			return "", q, false
@@ -118,6 +129,13 @@ func (a *API) recordQuery(w http.ResponseWriter, r *http.Request, count bool) (s
 		}
 		var extra any
 		if decoder.Decode(&extra) != io.EOF {
+			writeError(w, publicerr.InvalidQuery, nil)
+			return "", q, false
+		}
+	}
+	if values.Has("modality") {
+		q.Modality = values.Get("modality")
+		if q.Modality == "" || !content.ValidModality(q.Modality) {
 			writeError(w, publicerr.InvalidQuery, nil)
 			return "", q, false
 		}
@@ -180,13 +198,13 @@ func (a *API) listRecords(w http.ResponseWriter, r *http.Request, s corpus.Scope
 	if !ok {
 		return
 	}
-	query.Limit = limit + 1
+	query.Limit = limit
 	var exclusions []corpus.CorpusExclusion
 	var router content.CatalogRouter
-	if len(query.Metadata) > 0 {
+	if len(query.Metadata) > 0 || query.Modality != "" {
 		router, _ = a.Retrieval.Routing.(content.CatalogRouter)
 	}
-	records, err := a.Content.RecordsAcrossRouted(r.Context(), s, query.CorpusIDs, query, router, func(routes map[string]content.CatalogCorpus) (content.RecordQuery, error) {
+	records, position, err := a.Content.BrowseRecordsAcross(r.Context(), s, query.CorpusIDs, query, router, func(routes map[string]content.CatalogCorpus) (content.RecordQuery, error) {
 		var filterErr error
 		query, exclusions, filterErr = a.catalogFilters(r.Context(), s, query, routes)
 		if filterErr != nil {
@@ -213,21 +231,36 @@ func (a *API) listRecords(w http.ResponseWriter, r *http.Request, s corpus.Scope
 		writeError(w, err, publicerr.ContentUnavailable)
 		return
 	}
-	page := transport.RecordPage{ExcludedCorpora: exclusionsToTransport(exclusions), Items: make([]transport.Record, 0, min(len(records), limit))}
-	for i, record := range records {
-		if i == limit {
-			last := records[limit-1]
-			p := recordPage{Version: 3, FilterScope: catalogFilterScope(query), Corpus: corpusID, Scope: scopeDigest(s), After: last.ID, Order: query.Order, AcceptedAfter: query.AcceptedAfter, AcceptedBefore: query.AcceptedBefore}
-			if query.Order == content.AcceptedAtDesc {
-				p.AfterAcceptedAt = last.CurrentAcceptedAt
-			}
-			next := a.encodeRecordPage(p)
-			page.NextPageCursor = &next
-			break
-		}
+	page := transport.RecordPage{ExcludedCorpora: exclusionsToTransport(exclusions), Items: make([]transport.Record, 0, len(records))}
+	for _, record := range records {
 		page.Items = append(page.Items, recordToTransport(record))
 	}
+	if position != nil {
+		p := recordPage{Version: 3, FilterScope: catalogFilterScope(query), Corpus: corpusID, Scope: scopeDigest(s), After: position.RecordID, Order: query.Order, AcceptedAfter: query.AcceptedAfter, AcceptedBefore: query.AcceptedBefore}
+		if query.Order == content.AcceptedAtDesc {
+			p.AfterAcceptedAt = position.AcceptedAt
+		}
+		var next string
+		if position.VersionID != "" {
+			p.Version, p.AfterVersion = 4, position.VersionID
+			p.Bucket = catalogBucket(p.Order, p.AfterAcceptedAt)
+			next, _ = pagetoken.Seal(a.CursorKey, recordPageDomain, p)
+		} else {
+			next = a.encodeRecordPage(p)
+		}
+		page.NextPageCursor = &next
+	}
 	send(w, 200, page)
+}
+
+func catalogBucket(order content.RecordOrder, at *time.Time) string {
+	if order == content.RecordIDOrder {
+		return "id"
+	}
+	if at == nil {
+		return "undated"
+	}
+	return "dated"
 }
 
 func (a *API) countRecords(w http.ResponseWriter, r *http.Request, s corpus.Scope) {
@@ -244,20 +277,24 @@ func (a *API) countRecords(w http.ResponseWriter, r *http.Request, s corpus.Scop
 }
 
 func catalogFilterScope(q content.RecordQuery) string {
-	if len(q.Metadata) == 0 {
+	if len(q.Metadata) == 0 && q.Modality == "" {
 		return ""
 	}
 	raw, _ := json.Marshal(struct {
 		Metadata []corpus.MetadataFilter
 		Routes   []content.CatalogFilterRoute
-	}{q.Metadata, q.FilterRoutes})
+		Modality string `json:",omitempty"`
+	}{q.Metadata, q.FilterRoutes, q.Modality})
 	return content.Hash(raw)
 }
 func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.RecordQuery, routes map[string]content.CatalogCorpus) (content.RecordQuery, []corpus.CorpusExclusion, error) {
-	if len(q.Metadata) == 0 {
+	if len(q.Metadata) == 0 && q.Modality == "" {
 		return q, nil, nil
 	}
 	if a.Retrieval.Routing == nil {
+		if len(q.Metadata) == 0 {
+			return q, nil, nil
+		}
 		return q, nil, publicerr.ContentUnavailable
 	}
 	var excluded []corpus.CorpusExclusion
@@ -275,10 +312,10 @@ func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.Reco
 			excluded = append(excluded, corpus.CorpusExclusion{CorpusID: id, Fields: missing})
 			continue
 		}
-		if !g.MetadataProjected {
+		if len(filters) > 0 && !g.MetadataProjected {
 			return q, nil, publicerr.MetadataFilterUnavailable
 		}
-		q.FilterRoutes = append(q.FilterRoutes, content.CatalogFilterRoute{CorpusID: id, GenerationID: g.ID, Filters: filters})
+		q.FilterRoutes = append(q.FilterRoutes, content.CatalogFilterRoute{CorpusID: id, GenerationID: g.ID, Generation: g, Filters: filters})
 	}
 	return q, excluded, nil
 }

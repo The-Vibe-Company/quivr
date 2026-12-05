@@ -297,14 +297,15 @@ export function createMixedFakeCore() {
           predicates = [];
         }
       }
-      const wantsImage = predicates.some(
+      const modality = url.searchParams.get("modality");
+      const wantsImage = modality === "image" || predicates.some(
         (p) => p.field === "metadata.source_type" && Array.isArray(p.any_of) && p.any_of.includes("image"),
       );
       if (wantsImage && state.failExploreImages) {
         return json(res, 500, { code: "internal_error", message: "Injected image listing failure" });
       }
       // Mixed-corpus realism: large text-only `archive` rejects broad source_type listing with 422 filter_too_broad.
-      if (wantsImage && cids.includes("archive")) {
+      if (!modality && wantsImage && cids.includes("archive")) {
         return json(res, 422, { code: "filter_too_broad", message: "Filter too broad on large text-only corpus" });
       }
 
@@ -312,6 +313,7 @@ export function createMixedFakeCore() {
       const before = url.searchParams.get("accepted_before");
       const filtered = records.filter((r) => {
         if (!cids.includes(r.corpus_id)) return false;
+        if (modality && (r.media ? "image" : "text") !== modality) return false;
         const t = Date.parse(r.accepted_at);
         if (after && t < Date.parse(after)) return false;
         if (before && t >= Date.parse(before)) return false;
@@ -360,7 +362,9 @@ export function createMixedFakeCore() {
     if (path === "/v0/facets" && req.method === "POST") {
       const body = await readJsonBody(req);
       const cids = Array.isArray(body.corpus_ids) ? body.corpus_ids : corpora.map((c) => c.corpus_id);
-      const scoped = records.filter((r) => cids.includes(r.corpus_id));
+      const scoped = records.filter(
+        (r) => cids.includes(r.corpus_id) && (!body.modality || (r.media ? "image" : "text") === body.modality),
+      );
       const fields = (body.fields || []).map((f) => {
         if (f.field === "metadata.published_at") {
           const buckets = new Map();
