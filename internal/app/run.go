@@ -817,7 +817,11 @@ func Run(command string, args ...string) error {
 	queueSnapshots := postgres.QueueSnapshots{Pool: pool, RefreshInterval: queueRefreshInterval}
 	acquisition.Acquirer.Queues = queueSnapshots
 	loops.Go(func(ctx context.Context) {
+		facets := postgres.PurgeStore{Pool: pool}
 		for {
+			if err := facets.PruneFacetValues(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("facet dictionary cleanup unavailable")
+			}
 			maintenance, cancel := context.WithTimeout(ctx, 10*time.Second)
 			more, err := queueSnapshots.Maintain(maintenance)
 			cancel()
@@ -1175,7 +1179,7 @@ func Run(command string, args ...string) error {
 		// Projection purge (THE-698): a bounded PostgreSQL-leased sweep that
 		// deletes objects no route or current Version can serve again.
 		loops.Go(func(ctx context.Context) {
-			retrieval.Purger{Store: purges, Projection: projection, Grace: purgeGrace, RequestTimeout: purgeTimeout, Interval: time.Second, Batch: 4, Metrics: purgeMetrics}.Run(ctx)
+			retrieval.Purger{Store: purges, Projection: projection, Grace: purgeGrace, RequestTimeout: purgeTimeout, Interval: time.Second, Batch: 4, CoverageBatch: 128, Metrics: purgeMetrics}.Run(ctx)
 		})
 		// One bulk limiter bounds bulk documents across every bulk activity of
 		// this process; live work keeps priority over it.

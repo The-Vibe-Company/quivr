@@ -2163,8 +2163,9 @@ func (s *Store) PurgeVersion(ctx context.Context, collection, org, versionID str
 	if collection == InitialCollection || org == "" || versionID == "" {
 		return retrieval.PurgeResult{}, errors.New("incomplete version purge filter")
 	}
-	result, err := s.deleteWhere(ctx, s.purgeClient(), collection, map[string]any{"operator": "And", "operands": []any{
-		equalText("organization", org), equalText("versionId", versionID)}})
+	result, err := s.deleteVersionWhere(ctx, s.purgeClient(), collection,
+		and(equal("organization", org), equal("versionId", versionID)),
+		map[string]any{"operator": "And", "operands": []any{equalText("organization", org), equalText("versionId", versionID)}})
 	if s.collectionRetired(ctx, collection, err) {
 		return retrieval.PurgeResult{Complete: true}, nil
 	}
@@ -2182,7 +2183,7 @@ func (s *Store) PurgeVersionInGeneration(ctx context.Context, collection, org, c
 		return retrieval.PurgeResult{}, err
 	}
 	client := s.purgeClient()
-	result, err := s.deleteWhere(ctx, client, collection, equalText("versionId", versionID))
+	result, err := s.deleteVersionWhere(ctx, client, collection, equal("versionId", versionID), equalText("versionId", versionID))
 	if archived {
 		// Batch delete can auto-activate a tenant even with no matches.
 		cleanup, cancel := lifecycle.CleanupContext(ctx, 5*time.Second)
@@ -2198,6 +2199,35 @@ func (s *Store) PurgeVersionInGeneration(ctx context.Context, collection, org, c
 			return result, nil
 		}
 	}
+	return result, err
+}
+
+// Version deletes use the provider cap to prove completion. Older servers
+// can omit the cap, so REST confirms an otherwise indistinguishable empty
+// protobuf reply before a purge becomes terminal.
+func (s *Store) deleteVersionWhere(ctx context.Context, client *http.Client, collection string, where filter, restWhere map[string]any) (retrieval.PurgeResult, error) {
+	if !className.MatchString(collection) {
+		return retrieval.PurgeResult{}, errors.New("invalid projection collection")
+	}
+	if s.grpc == nil {
+		return s.deleteWhere(ctx, client, collection, restWhere)
+	}
+	reply, err := s.grpcPurge(ctx, collection, where)
+	if errors.Is(err, errBatchDeleteUnavailable) {
+		return s.deleteWhere(ctx, client, collection, restWhere)
+	}
+	if err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	if reply.Limit == nil && reply.GetMatches() == 0 {
+		return s.deleteWhere(ctx, client, collection, restWhere)
+	}
+	result, err := grpcPurgeResult(reply)
+	matches, limit := reply.GetMatches(), reply.GetLimit()
+	if limit > 0 {
+		result.RemainingAtLeast = int(max(0, matches-limit))
+	}
+	result.Complete = err == nil && reply.GetSuccessful() == matches && (matches == 0 || (limit > 0 && matches < limit))
 	return result, err
 }
 

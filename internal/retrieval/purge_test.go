@@ -20,6 +20,7 @@ type recorded struct {
 	item     retrieval.PurgeItem
 	deleted  int
 	complete bool
+	limit    int
 }
 
 type fakePurgeStore struct {
@@ -48,11 +49,11 @@ func (s *fakePurgeStore) ClaimPurges(ctx context.Context, grace, lease time.Dura
 	return s.items, nil
 }
 
-func (s *fakePurgeStore) RecordPurge(ctx context.Context, item retrieval.PurgeItem, deleted int, complete bool, _ int) (bool, error) {
+func (s *fakePurgeStore) RecordPurge(ctx context.Context, item retrieval.PurgeItem, deleted int, complete bool, limit int) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	s.records = append(s.records, recorded{item, deleted, complete})
+	s.records = append(s.records, recorded{item, deleted, complete, limit})
 	return complete, nil
 }
 
@@ -120,12 +121,13 @@ func TestPurgerContinuesWithTenantOnlyVersionAfterFailure(t *testing.T) {
 
 func TestPurgerSweepIsBoundedAndRecordsOutcomes(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		timeout, budget time.Duration
+		name                             string
+		timeout, budget                  time.Duration
+		coverageBatch, wantCoverageLimit int
 	}{
-		{"default", 0, 135 * time.Second},
-		{"maximum", 2 * time.Minute, 255 * time.Second},
-		{"clamped", 5 * time.Minute, 255 * time.Second},
+		{"default", 0, 135 * time.Second, 0, 3},
+		{"maximum", 2 * time.Minute, 255 * time.Second, 128, 128},
+		{"clamped", 5 * time.Minute, 255 * time.Second, -1, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakePurgeStore{items: []retrieval.PurgeItem{
@@ -136,7 +138,7 @@ func TestPurgerSweepIsBoundedAndRecordsOutcomes(t *testing.T) {
 			}}
 			projection := &fakePurgeProjection{results: map[string]retrieval.PurgeResult{"version/C1/o/big": {Deleted: 10000, Complete: false}}}
 			metrics := retrieval.NewPurgeMetrics()
-			done, err := retrieval.Purger{Store: store, Projection: projection, Batch: 3, RequestTimeout: tc.timeout, Grace: 2 * time.Hour, Metrics: metrics}.Sweep(context.Background())
+			done, err := retrieval.Purger{Store: store, Projection: projection, Batch: 3, CoverageBatch: tc.coverageBatch, RequestTimeout: tc.timeout, Grace: 2 * time.Hour, Metrics: metrics}.Sweep(context.Background())
 			if err != nil || done != 2 {
 				t.Fatalf("sweep completed %d %v", done, err)
 			}
@@ -155,13 +157,17 @@ func TestPurgerSweepIsBoundedAndRecordsOutcomes(t *testing.T) {
 					t.Fatalf("calls %v, want %v", projection.calls, wantCalls)
 				}
 			}
-			want := []recorded{{store.items[0], 2, true}, {store.items[1], 4, true}, {store.items[2], 10000, false}}
+			want := []recorded{
+				{store.items[0], 2, true, tc.wantCoverageLimit},
+				{store.items[1], 4, true, tc.wantCoverageLimit},
+				{store.items[2], 10000, false, tc.wantCoverageLimit},
+			}
 			if len(store.records) != len(want) {
 				t.Fatalf("records %+v", store.records)
 			}
 			for i := range want {
 				got := store.records[i]
-				if got.item.VersionID != want[i].item.VersionID || got.deleted != want[i].deleted || got.complete != want[i].complete {
+				if got.item.VersionID != want[i].item.VersionID || got.deleted != want[i].deleted || got.complete != want[i].complete || got.limit != want[i].limit {
 					t.Fatalf("record %d = %+v, want %+v", i, got, want[i])
 				}
 			}
