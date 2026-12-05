@@ -59,3 +59,33 @@ func TestSignedPageToken(t *testing.T) {
 		})
 	}
 }
+
+func TestSealedPageToken(t *testing.T) {
+	type position struct{ After string }
+	key := []byte("0123456789abcdef0123456789abcdef")
+	want := position{After: "record_7"}
+	token, err := pagetoken.Seal(key, "records", want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got position
+	if err = pagetoken.Open(key, "records", token, &got); err != nil || got != want {
+		t.Fatalf("Open returned %+v, %v; want %+v", got, err, want)
+	}
+	for _, tc := range []struct {
+		name, token, domain string
+		key                 []byte
+	}{
+		{"wrong route", token, "corpora", key},
+		{"wrong key", token, "records", []byte("another key")},
+		{"missing prefix", strings.TrimPrefix(token, "sealed."), "records", key},
+		{"invalid encoding", "sealed.%", "records", key},
+		{"short ciphertext", "sealed.YQ", "records", key},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := pagetoken.Open(tc.key, tc.domain, tc.token, &position{}); !errors.Is(err, pagetoken.ErrInvalid) {
+				t.Fatalf("Open returned %v; want invalid token", err)
+			}
+		})
+	}
+}

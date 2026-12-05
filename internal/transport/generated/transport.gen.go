@@ -2452,6 +2452,9 @@ type FacetRequest struct {
 
 	// Filter Candidate filter applied before ranking. Every present condition must hold. A requested Corpus served by a Projection Generation built before source filtering existed returns 422 source_filter_unavailable; rebuild that Corpus once (rebuildCorpusProjection) to enable it. Unfiltered search is unaffected.
 	Filter *FacetFilter `json:"filter,omitempty"`
+
+	// Modality Count current Versions with at least one passage of this modality.
+	Modality *Modality `json:"modality,omitempty"`
 }
 
 // FacetRequestAccuracy Absent or exact counts every current document now. fast is best effort: Quivr may answer sooner, usually within a few seconds, from stored snapshots (as_of), a uniform sample (approximate), or an exact count that ended within about a second (neither marker). The 25-second request deadline still applies.
@@ -4269,7 +4272,10 @@ type ListRecordsParams struct {
 	CorpusIds *[]string `form:"corpus_ids,omitempty" json:"corpus_ids,omitempty"`
 
 	// Metadata JSON array of MetadataFilter predicates, at most 16. Applied before ordering and pagination to current Versions projected in the routed generation. Withdrawn Records can be omitted after projection purge or rebuild; use the unfiltered catalog for full resynchronization. Repeat on later pages. Filters require a metadata-capable generation; rebuild older Corpora first.
-	Metadata *string                 `form:"metadata,omitempty" json:"metadata,omitempty"`
+	Metadata *string `form:"metadata,omitempty" json:"metadata,omitempty"`
+
+	// Modality Select current Versions with at least one passage of this modality.
+	Modality *Modality               `form:"modality,omitempty" json:"modality,omitempty"`
 	Order    *ListRecordsParamsOrder `form:"order,omitempty" json:"order,omitempty"`
 
 	// AcceptedAfter Inclusive lower bound on the current Version's acceptance time. RFC 3339 with an offset and at most 9 fractional-second digits; clients convert local days into bounds. Quivr applies no time-zone rules.

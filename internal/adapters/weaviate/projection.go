@@ -67,6 +67,7 @@ type Store struct {
 	pathseerSupported  atomic.Bool
 	metadataMu         sync.Mutex
 	metadataProperties map[string]bool
+	displaySchemaProbe map[string]time.Time
 	schemaSync         map[string]*semaphore.Weighted
 	metrics            atomic.Pointer[telemetry.DependencyMetrics]
 	// bulkWrites admits bulk-class gRPC batch writes; nil admits all.
@@ -688,7 +689,7 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 		properties = append(properties, searchable(name))
 	}
 	filterStrategy := s.hnswFilterStrategy(ctx)
-	schema := map[string]any{"class": collection, "properties": properties, "vectorConfig": map[string]any{legacyVector: vectorConfig("cosine", s.DefaultIndex, filterStrategy)}, "invertedIndexConfig": map[string]any{"stopwords": map[string]any{"preset": "none"}}, "replicationConfig": map[string]any{"factor": 1}}
+	schema := map[string]any{"class": collection, "properties": properties, "vectorConfig": map[string]any{legacyVector: vectorConfig("cosine", s.DefaultIndex, filterStrategy)}, "invertedIndexConfig": map[string]any{"stopwords": map[string]any{"preset": "none"}, "indexNullState": true}, "replicationConfig": map[string]any{"factor": 1}}
 	if collection == InitialCollection {
 		// A read already admitted before archive may still reach its shard.
 		// Canonical routing rejects new reads while the Corpus is archived.
@@ -854,7 +855,7 @@ func enrichedID(org, generation, segment, payloadSHA string) string {
 	return uuidOf(content.StableID("projection-embedding", org, generation, segment, payloadSHA))
 }
 
-var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, modalityProperty, regionLabelProperty}
+var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, displayPayload, modalityProperty, regionLabelProperty}
 
 type storedObject struct {
 	Properties map[string]any       `json:"properties"`
@@ -1251,8 +1252,11 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				// Objects a previous binary wrote may lack properties added
 				// since; their immutable bytes stay as written.
 				tolerated := []string{modalitiesProperty}
+				if item && stored.Properties[catalogIndexed] == nil {
+					tolerated = append(tolerated, catalogIndexed, catalogAcceptedAt)
+				}
 				if !item {
-					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty}
+					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty, displayPayload}
 				}
 				for _, key := range tolerated {
 					if stored.Properties[key] == nil {
@@ -1322,6 +1326,10 @@ func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, co
 		return err
 	}
 	metadata := projectionMetadata(g, v)
+	var display segmentDisplay
+	if g.ItemKeywordsProjected {
+		display = newSegmentDisplay(v, seg)
+	}
 	texts, _ := content.ProjectionText(v, seg, g.Fields)
 	objects := make([]projectionObject, 0, projectionBatch)
 	flush := func() error {
@@ -1337,7 +1345,11 @@ func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, co
 				return err
 			}
 		}
-		objects = append(objects, segmentAnchor(g, org, corpusID, namespace, v, seg, i, texts[i], metadata))
+		object := segmentAnchor(g, org, corpusID, namespace, v, seg, i, texts[i], metadata)
+		if g.ItemKeywordsProjected {
+			display.add(&object, g.ID, v, seg, i)
+		}
+		objects = append(objects, object)
 	}
 	if g.ItemKeywordsProjected {
 		objects = append(objects, itemAnchor(g, org, corpusID, namespace, v, seg, metadata))
@@ -1355,6 +1367,11 @@ func (s *Store) ensurePublishSchema(ctx context.Context, g content.Generation, a
 	}
 	if err := s.ensureItemSchema(ctx, g); err != nil {
 		return err
+	}
+	if g.ItemKeywordsProjected {
+		if err := s.ensureDisplaySchema(ctx, g.Collection); err != nil {
+			return err
+		}
 	}
 	return s.ensureMetadata(ctx, g)
 }
@@ -1431,6 +1448,10 @@ func itemAnchor(g content.Generation, org, corpusID, namespace string, v content
 		}
 	}
 	id := uuidOf(content.StableID("item-keywords", org, g.ID, v.ID))
+	props[catalogIndexed] = catalogDateSupported(v.AcceptedAt) && catalogMetadataDatesSupported(g, metadata)
+	if v.AcceptedAt != nil {
+		props[catalogAcceptedAt] = v.AcceptedAt.UTC().Format(time.RFC3339Nano)
+	}
 	return projectionObject{Class: g.Collection, ID: id, Properties: props}
 }
 

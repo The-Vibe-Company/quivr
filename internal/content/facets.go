@@ -26,6 +26,7 @@ type Facet struct {
 }
 type FacetQuery struct {
 	Records          RecordQuery
+	Modality         string
 	Fields           []FacetField
 	SourceNamespaces []string
 	// Fast lets the reader answer from a stored snapshot or a uniform sample
@@ -34,6 +35,19 @@ type FacetQuery struct {
 	// Declared holds, per routed Corpus, every filter field of its routed
 	// generation with its type: what a snapshot of that Corpus counts.
 	Declared map[string][]FacetField
+}
+
+// ResolveModality validates the facet selector and copies it to the record
+// selection shared by the live, indexed and sampled count plans.
+func (q *FacetQuery) ResolveModality() error {
+	mode, recordMode := q.Modality, q.Records.Modality
+	if !ValidModality(mode) || !ValidModality(recordMode) || (mode != "" && recordMode != "" && mode != recordMode) {
+		return ErrInvalid
+	}
+	if mode != "" {
+		q.Records.Modality = mode
+	}
+	return nil
 }
 
 // FacetCounts are counted fields and how they were counted. Both markers
@@ -83,6 +97,9 @@ func (s Service) CountFacetsRouted(ctx context.Context, scope corpus.Scope, q Fa
 		}
 	}
 	q.Records.CorpusIDs = authorized
+	if err := q.ResolveModality(); err != nil {
+		return FacetCounts{}, err
+	}
 	if s.Facets == nil {
 		return FacetCounts{}, publicerr.ContentUnavailable
 	}

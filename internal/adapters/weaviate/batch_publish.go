@@ -3,6 +3,7 @@ package weaviate
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 
 	"golang.org/x/sync/errgroup"
@@ -110,7 +111,7 @@ func (s *Store) publishDocumentsDirect(ctx context.Context, g content.Generation
 		for _, i := range replayed {
 			objects = append(objects, plans[i].objects...)
 		}
-		if err := s.verifyBatch(tctx, objects); err != nil {
+		if err := s.verifyDocumentReplay(tctx, objects); err != nil {
 			if ctxErr := tctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
@@ -138,6 +139,31 @@ func (s *Store) publishDocumentsDirect(ctx context.Context, g content.Generation
 	return nil
 }
 
+// A replay may find an immutable object created before display copies were
+// projected. Preserve its identity and still verify every existing property
+// and vector the batch would write.
+func (s *Store) verifyDocumentReplay(ctx context.Context, objects []projectionObject) error {
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(verifyConcurrency)
+	for _, object := range objects {
+		goRecover(gctx, g, "verify_document_replay", func() error {
+			stored, found, err := s.object(gctx, object.Class, object.ID)
+			if err != nil {
+				return err
+			}
+			if stored.Properties[displayPayload] == nil {
+				object.Properties = maps.Clone(object.Properties)
+				delete(object.Properties, displayPayload)
+			}
+			if !found || !sameProperties(stored.Properties, object.Properties) || !sameVectors(stored.Vectors, object) {
+				return errors.New("document replay verification mismatch")
+			}
+			return nil
+		})
+	}
+	return g.Wait()
+}
+
 // planDocument builds a document's final objects from the same anchors and
 // enrichment Publish and PublishEmbeddings write, so either path leaves the
 // same objects. Embeddings the batch cannot place leave the document to them.
@@ -153,6 +179,7 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 		plan.legacy = true
 	}
 	metadata := projectionMetadata(g, v)
+	display := newSegmentDisplay(v, seg)
 	texts, _ := content.ProjectionText(v, seg, g.Fields)
 	placed := 0
 	seen := make(map[string]struct{}, len(seg.Segments))
@@ -172,6 +199,7 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 			object = enriched
 			placed++
 		}
+		display.add(&object, g.ID, v, seg, i)
 		plan.objects = append(plan.objects, object)
 	}
 	if placed != len(order) {

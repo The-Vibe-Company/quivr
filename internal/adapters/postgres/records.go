@@ -98,7 +98,7 @@ func catalogPredicates(q content.RecordQuery, args *[]any, corpusSQL string) str
 	// The scalar primary-key lookup preserves the ordered plan even without
 	// corpus statistics. A bound corpus needs only one archive check per page.
 	where := " AND NOT COALESCE((SELECT c.archived FROM corpora c WHERE c.organization=$1 AND c.id=" + corpusSQL + "),false)"
-	where += catalogMetadata(q, args)
+	where += catalogMetadata(q, args) + catalogModality(q.Modality, args)
 	if q.AcceptedAfter != nil || q.AcceptedBefore != nil {
 		where += " AND current_accepted_at IS NOT NULL"
 	}
@@ -115,7 +115,7 @@ func catalogPredicates(q content.RecordQuery, args *[]any, corpusSQL string) str
 
 // Records reads one keyset page, defaulting to the original byte-wise ID order.
 func (s RecordStore) Records(ctx context.Context, org, corpusID string, q content.RecordQuery) ([]content.Record, error) {
-	if len(q.Metadata) > 0 {
+	if len(q.Metadata) > 0 || q.Modality != "" {
 		return s.metadataRecords(ctx, org, corpusID, q)
 	}
 	q.CorpusIDs = union(q.CorpusIDs, nil)
@@ -165,11 +165,21 @@ func catalogCursor(q content.RecordQuery, args *[]any) (where, order string) {
 				after = pgtype.Timestamptz{Time: *q.AfterAcceptedAt, Valid: true}
 			}
 			*args = append(*args, after, q.AfterID)
-			where += fmt.Sprintf(` AND (%s,id COLLATE "C") < ($%d,$%d)`, catalogTimeSQL, len(*args)-1, len(*args))
+			if q.AfterVersionID == "" {
+				where += fmt.Sprintf(` AND (%s,id COLLATE "C") < ($%d,$%d)`, catalogTimeSQL, len(*args)-1, len(*args))
+			} else {
+				*args = append(*args, q.AfterVersionID)
+				where += fmt.Sprintf(` AND (%s,id COLLATE "C",coalesce(current_version_id,'') COLLATE "C") < ($%d,$%d,$%d)`, catalogTimeSQL, len(*args)-2, len(*args)-1, len(*args))
+			}
 		}
 	} else {
 		*args = append(*args, q.AfterID)
-		where += fmt.Sprintf(` AND id > $%d COLLATE "C"`, len(*args))
+		if q.AfterVersionID == "" {
+			where += fmt.Sprintf(` AND id > $%d COLLATE "C"`, len(*args))
+		} else {
+			*args = append(*args, q.AfterVersionID)
+			where += fmt.Sprintf(` AND (id COLLATE "C",coalesce(current_version_id,'') COLLATE "C") > ($%d,$%d)`, len(*args)-1, len(*args))
+		}
 	}
 	return where, order
 }

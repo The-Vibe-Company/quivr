@@ -347,12 +347,34 @@ type Candidate struct {
 	SegmentID, GenerationID string
 	VersionID               string
 	Score                   float64
+	DisplayPayload          *DisplayPayload
+	Text                    string
 	// EvaluationPlugin explicitly selects a separate owner's projection.
 	EvaluationPlugin string
 	EvaluationSpace  string
 	// IncludeLead asks a LeadHydrator to resolve, in the same lookup, the
 	// opening text segment of the candidate's segmentation (Hydrated.Lead).
 	IncludeLead bool
+}
+
+// DisplayPayload is an immutable projection copy. Only canonical hydration
+// can authorize its use and verify the passage and any requested lead.
+type DisplayPayload struct {
+	GenerationID   string          `json:"generationId"`
+	VersionID      string          `json:"versionId"`
+	SegmentationID string          `json:"segmentationId"`
+	SegmentID      string          `json:"segmentId"`
+	RecordID       string          `json:"recordId"`
+	Title          string          `json:"title,omitempty"`
+	CommonMetadata json.RawMessage `json:"commonMetadata,omitempty"`
+	LeadSegmentID  string          `json:"leadSegmentId,omitempty"`
+	LeadText       string          `json:"leadText,omitempty"`
+	Ordinal        int             `json:"ordinal"`
+	TotalPassages  int             `json:"totalPassages"`
+	PartKey        string          `json:"partKey"`
+	Start          int             `json:"startOffset"`
+	End            int             `json:"endOffset"`
+	Region         *ImageRegion    `json:"regionJson,omitempty"`
 }
 type Hydrated struct {
 	RecordID, VersionID, SegmentationID string
@@ -448,6 +470,9 @@ type HydrationRechecker interface {
 // reads one object per Version instead of one per Part.
 type Located struct {
 	Hydrated
+	// VerifiedText marks an excerpt checked against the fenced Segment digest.
+	// Its Segment already carries the excerpt and any source coordinates.
+	VerifiedText bool
 	Blob         Blob
 	Pack         PackRange
 	ManifestBlob Blob
@@ -1369,6 +1394,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	total := 0
 	for i, l := range located {
 		switch {
+		case l.VerifiedText:
 		case len(l.Sources) == 0 && l.Blob.Key == "" && l.ManifestBlob.Key == "" && (l.Segment.Derivation.Region != nil || l.Segment.Derivation.Temporal != nil) && l.Segment.Start == 0 && l.Segment.End == 0:
 			if regionOnly == nil {
 				regionOnly = map[int]bool{}
@@ -1405,7 +1431,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	}
 	at := 0
 	for i, l := range located {
-		if regionOnly[i] {
+		if l.VerifiedText || regionOnly[i] {
 			continue
 		}
 		var err error
@@ -1606,6 +1632,11 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		}
 	}
 	out := make(map[int]string, len(located))
+	for i, l := range located {
+		if l.VerifiedText {
+			out[i] = l.Segment.Text
+		}
+	}
 	for i := range regionOnly {
 		if !hashMatches("", located[i].TextSHA256) {
 			return nil, readBlobs, fmt.Errorf("canonical excerpt mismatch: %w", ErrArtifactCorrupt)
@@ -1821,6 +1852,9 @@ func hashMatches(s, want string) bool {
 	hex.Encode(digest[:], sum[:])
 	return string(digest[:]) == want
 }
+
+// VerifiesPassage reports whether text has the canonical Segment digest.
+func VerifiesPassage(text, digest string) bool { return hashMatches(text, digest) }
 
 // bounds returns a half-open byte interval. Check the length with subtraction
 // first so corrupt BIGINT offsets cannot overflow during addition.

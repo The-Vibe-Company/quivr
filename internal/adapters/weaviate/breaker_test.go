@@ -13,6 +13,8 @@ import (
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -119,8 +121,11 @@ type controllableGRPCServer struct {
 	release chan struct{}
 }
 
-func (s *controllableGRPCServer) Search(ctx context.Context, _ *pb.SearchRequest) (*pb.SearchReply, error) {
+func (s *controllableGRPCServer) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchReply, error) {
 	s.hits.Add(1)
+	if slices.Contains(req.GetProperties().GetNonRefProperties(), displayPayload) {
+		return nil, status.Error(codes.Unknown, "no such prop with name 'displayPayload' found in class 'Example' in the schema")
+	}
 	if s.entered != nil {
 		select {
 		case s.entered <- struct{}{}:
@@ -150,7 +155,8 @@ func TestGRPCBreaker(t *testing.T) {
 	}
 	addr := lis.Addr().String()
 	srv1 := grpc.NewServer()
-	pb.RegisterWeaviateServer(srv1, &controllableGRPCServer{})
+	initialServer := &controllableGRPCServer{}
+	pb.RegisterWeaviateServer(srv1, initialServer)
 	go func() { _ = srv1.Serve(lis) }()
 	t.Cleanup(srv1.Stop)
 
@@ -174,6 +180,19 @@ func TestGRPCBreaker(t *testing.T) {
 	}
 
 	const cooldown = 5 * time.Second
+	t.Run("optional display field", func(t *testing.T) {
+		breaker := newCircuitBreaker(1, cooldown, clock)
+		store.grpcPooled().breaker = breaker
+		store.noteDisplaySchema("Example", true)
+		before := initialServer.hits.Load()
+		rows, err := store.searchRankedPassages(t.Context(), "Example", searchBranch{}, filter{}, 1)
+		if err != nil || len(rows) != 1 || rows[0].SegmentID != "seg-1" || rows[0].Display != "" {
+			t.Fatalf("required-field retry returned %+v: %v", rows, err)
+		}
+		if calls := initialServer.hits.Load() - before; calls != 2 || breaker.State() != breakerClosed {
+			t.Fatalf("optional schema error used %d RPCs with breaker state %v, want two RPCs and a closed breaker", calls, breaker.State())
+		}
+	})
 	breaker := newCircuitBreaker(5, cooldown, clock)
 	store.grpcPooled().breaker = breaker
 

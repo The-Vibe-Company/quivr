@@ -168,7 +168,17 @@ func (s MaterializationStore) Work(ctx context.Context, org, id string) (content
 	w := content.Work{Organization: org, ReceiptID: id}
 	var command []byte
 	var state string
-	err := s.Pool.QueryRow(ctx, `SELECT r.record_id,a.command,r.state,r.slot,r.digest,a.version_id,a.acceptance_order,a.source_position,coalesce(a.predecessor_id,''),a.source_media_type FROM ingestion_receipts r JOIN accepted_revisions a ON (a.organization,a.record_id,a.slot)=(r.organization,r.record_id,r.slot) WHERE r.organization=$1 AND r.id=$2`, org, id).Scan(&w.RecordID, &command, &state, &w.Slot, &w.Digest, &w.VersionID, &w.Order, &w.Position, &w.PredecessorID, &w.Command.SourceMediaType)
+	// Use the receipt that reserved the Version, as the canonical Version and
+	// Record reads do. Another receipt can reference the same accepted slot.
+	err := s.Pool.QueryRow(ctx, `SELECT r.record_id,a.command,r.state,r.slot,r.digest,a.version_id,
+ a.acceptance_order,a.source_position,coalesce(a.predecessor_id,''),a.source_media_type,
+ CASE WHEN r.acceptance_order=a.acceptance_order THEN r.accepted_at ELSE (
+  SELECT accepted_at FROM ingestion_receipts original
+  WHERE (original.organization,original.record_id,original.acceptance_order)=(a.organization,a.record_id,a.acceptance_order)
+ ) END
+ FROM ingestion_receipts r JOIN accepted_revisions a ON (a.organization,a.record_id,a.slot)=(r.organization,r.record_id,r.slot)
+ WHERE r.organization=$1 AND r.id=$2`, org, id).Scan(&w.RecordID, &command, &state, &w.Slot, &w.Digest,
+		&w.VersionID, &w.Order, &w.Position, &w.PredecessorID, &w.Command.SourceMediaType, &w.AcceptedAt)
 	if err != nil {
 		return w, false, err
 	}

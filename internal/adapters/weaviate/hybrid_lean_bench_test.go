@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
@@ -26,7 +27,15 @@ func (t *hybridLeanSchemaTransport) RoundTrip(req *http.Request) (*http.Response
 	body := `{}`
 	switch {
 	case req.Method == http.MethodGet && req.URL.Path == "/v1/schema/HybridLean":
-		body = `{"properties":[]}`
+		properties := make([]hybridLeanPropertyFlags, 0, len(t.properties))
+		for _, prop := range t.properties {
+			properties = append(properties, prop)
+		}
+		raw, err := json.Marshal(map[string]any{"properties": properties})
+		if err != nil {
+			return nil, err
+		}
+		body = string(raw)
 	case req.Method == http.MethodPost && req.URL.Path == "/v1/schema/HybridLean/properties":
 		var flags hybridLeanPropertyFlags
 		if err := json.NewDecoder(req.Body).Decode(&flags); err != nil {
@@ -49,6 +58,9 @@ func TestHybridLeanSchemaPropertyFlags(t *testing.T) {
 	if err := store.ensureItemSchema(t.Context(), gen); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.ensureDisplaySchema(t.Context(), gen.Collection); err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []struct {
 		name       string
 		filterable bool
@@ -57,6 +69,7 @@ func TestHybridLeanSchemaPropertyFlags(t *testing.T) {
 		{"recordId", true},
 		{"embeddingRevision", false},
 		{"passageText", false},
+		{"displayPayload", false},
 	} {
 		got := transport.properties[want.name]
 		if got.Filterable == nil || *got.Filterable != want.filterable {
@@ -97,5 +110,45 @@ func BenchmarkHybridLeanGroupedDenseCandidates(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// GraphQL returns the optional display object as a JSON string alongside
+// the passage. A row from an older generation carries neither display copy.
+func TestDisplayPayloadGraphQLRows(t *testing.T) {
+	const reply = `{"data":{"Get":{"Passages":[
+		{"segmentId":"s1","generationId":"generation","versionId":"v1","passageText":"écho","displayPayload":"{\"segmentId\":\"s1\",\"title\":\"Survey\"}"},
+		{"segmentId":"s2","generationId":"generation","versionId":"v2","displayPayload":null}
+	]}}}`
+	rows, err := decodeItemRows(strings.NewReader(reply), "Passages", true, true, 2)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("decoded %d/2 rows: %v", len(rows), err)
+	}
+	modern, legacy := rows[0].candidate(false), rows[1].candidate(false)
+	if modern.DisplayPayload == nil || modern.DisplayPayload.SegmentID != "s1" ||
+		modern.DisplayPayload.Title != "Survey" || modern.Text != "écho" ||
+		legacy.SegmentID != "s2" || legacy.DisplayPayload != nil {
+		t.Fatalf("modern and legacy projection rows decoded incorrectly: %+v / %+v", modern, legacy)
+	}
+}
+
+func TestSearchDiscoversDisplayPropertyAddedByWorker(t *testing.T) {
+	transport := &hybridLeanSchemaTransport{properties: make(map[string]hybridLeanPropertyFlags)}
+	reader, writer := New("http://index.invalid"), New("http://index.invalid")
+	reader.Client.Transport, writer.Client.Transport = transport, transport
+	gen := content.Generation{Collection: "HybridLean", ItemKeywordsProjected: true}
+	if err := reader.ensureItemSchema(t.Context(), gen); err != nil {
+		t.Fatal(err)
+	}
+	if reader.displayAvailable(t.Context(), gen.Collection) {
+		t.Fatal("display property appeared before publication")
+	}
+	if err := writer.ensureDisplaySchema(t.Context(), gen.Collection); err != nil {
+		t.Fatal(err)
+	}
+	// Advance the expiry without waiting for a real timer.
+	reader.displaySchemaProbe[gen.Collection] = time.Now().Add(-time.Minute)
+	if !reader.displayAvailable(t.Context(), gen.Collection) {
+		t.Fatal("running reader could not discover the published display property")
 	}
 }

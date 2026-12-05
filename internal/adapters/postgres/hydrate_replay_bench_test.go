@@ -2,13 +2,17 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -272,6 +276,290 @@ func BenchmarkHydrateMultiLegReplay(b *testing.B) {
 			} {
 				b.ReportMetric(float64(m.value.Load())/float64(b.N)/m.scale, m.unit)
 			}
+		})
+	}
+}
+
+// projectedPassages carries the immutable fixture bytes and their identities
+// as the projection would. Canonical hydration supplies only the baseline for
+// measuring parity and identifying each fixture Version.
+func projectedPassages(candidates []content.Candidate, canonical map[int]content.Hydrated) []content.Candidate {
+	out := slices.Clone(candidates)
+	for i, c := range out {
+		h, ok := canonical[i]
+		if !ok {
+			continue
+		}
+		p := h.Segment
+		d := &content.DisplayPayload{
+			GenerationID: c.GenerationID, VersionID: h.VersionID, SegmentationID: h.SegmentationID,
+			RecordID: h.RecordID, SegmentID: p.ID, Title: h.Title, CommonMetadata: h.CommonMetadata,
+			Ordinal: p.Derivation.Ordinal, TotalPassages: h.TotalPassages,
+			PartKey: p.PartKey, Start: p.Start, End: p.End,
+		}
+		if h.Lead != nil {
+			d.LeadSegmentID, d.LeadText = h.Lead.SegmentID, h.Lead.Text
+		}
+		c.VersionID, c.Text, c.DisplayPayload = h.VersionID, p.Text, d
+		out[i] = c
+	}
+	return out
+}
+
+// BenchmarkHybridLeanHydration compares complete hydration on the same
+// admitted 198 passages, with cold Quivr blob reads through a loopback HTTP
+// endpoint. The 48-slot pool permits all twelve canonical hydration shards.
+func BenchmarkHybridLeanHydration(b *testing.B) {
+	ctx := visibility.WithPrincipals(b.Context(), []string{"reader"})
+	pool := adapterPool(b, ctx)
+	f := newLeadFixture(b, ctx, pool, 61)
+	if _, err := pool.Exec(ctx, `UPDATE records SET record_acl=ARRAY['reader'] WHERE organization=$1`, f.org); err != nil {
+		b.Fatal(err)
+	}
+	for _, table := range []string{"segments", "segmentations", "record_versions", "records"} {
+		if _, err := pool.Exec(ctx, "VACUUM (ANALYZE) "+table); err != nil {
+			b.Fatal(err)
+		}
+	}
+	canonical := f.candidates(true)
+	canonical = canonical[:len(canonical)-2] // exclude the packed multipart fixture
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := f.objects.Read(r.Context(), content.Blob{Key: strings.TrimPrefix(r.URL.Path, "/")})
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	server.Client().Transport.(*http.Transport).MaxIdleConnsPerHost = 128
+	metrics := &hydrationReplayTimer{}
+	cfg := pool.Config().Copy()
+	cfg.MaxConns = 48
+	cfg.ConnConfig.Tracer = metrics
+	observed, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer observed.Close()
+	reader := content.Service{
+		Baseline: postgres.ProjectionStore{Pool: observed},
+		Blobs:    hydrationReplayBlobs{f.objects, server.URL, server.Client(), metrics},
+	}
+	want, err := reader.Hydrate(ctx, f.scope, canonical)
+	if err != nil || len(want) != len(canonical) {
+		b.Fatalf("canonical fixture hydrated %d/%d: %v", len(want), len(canonical), err)
+	}
+	projected := projectedPassages(canonical, want)
+	for _, op := range []struct {
+		name       string
+		candidates []content.Candidate
+	}{{"canonical", canonical}, {"hot", projected}} {
+		b.Run(op.name, func(b *testing.B) {
+			got, err := reader.Hydrate(ctx, f.scope, op.candidates)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				b.Fatalf("hydration parity returned %d/%d candidates: %v", len(got), len(want), err)
+			}
+			metrics.exchanges.Store(0)
+			metrics.gets.Store(0)
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := reader.Hydrate(ctx, f.scope, op.candidates)
+				if err != nil || len(got) != len(want) {
+					b.Fatalf("hydrated %d/%d candidates: %v", len(got), len(want), err)
+				}
+			}
+			b.ReportMetric(float64(metrics.exchanges.Load())/float64(b.N), "queries/op")
+			b.ReportMetric(float64(metrics.gets.Load())/float64(b.N), "blob_gets/op")
+		})
+	}
+}
+
+type hotFenceTrace struct {
+	leadStatementCounter
+	sql  string
+	args []any
+}
+
+func (m *hotFenceTrace) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "coalesce(ls.text_sha256") {
+		m.sql, m.args = data.SQL, data.Args
+	}
+	return m.leadStatementCounter.TraceQueryStart(ctx, conn, data)
+}
+
+// The database owns serving state and the digest. The test submits the same
+// stale projection payload after changing each authority, then forces a
+// grant revocation while a mixed batch is waiting on canonical object bytes.
+func TestHotFenceHydration(t *testing.T) {
+	ctx := visibility.WithPrincipals(t.Context(), []string{"reader"})
+	pool := adapterPool(t, ctx)
+	f := newLeadFixture(t, ctx, pool, 1)
+	r := f.records[0]
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var corpusID, versionID string
+	if err := pool.QueryRow(ctx, `SELECT corpus_id,current_version_id FROM records WHERE organization=$1 AND id=$2`, f.org, r.id).Scan(&corpusID, &versionID); err != nil {
+		t.Fatal(err)
+	}
+	grants := postgres.VisibilityStore{Pool: pool}
+	setGrant := func(access string) {
+		t.Helper()
+		if err := grants.SetGrant(ctx, f.org, corpusID, "adapter", visibility.Grant{Visibility: access}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setGrant("public")
+	trace := &hotFenceTrace{}
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.Tracer = trace
+	observed, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observed.Close()
+
+	metrics := &hydrationReplayTimer{}
+	var onGet atomic.Pointer[func()]
+	var corrupt atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if hook := onGet.Load(); hook != nil {
+			(*hook)()
+		}
+		b, err := f.objects.Read(req.Context(), content.Blob{Key: strings.TrimPrefix(req.URL.Path, "/")})
+		if err != nil {
+			http.NotFound(w, req)
+			return
+		}
+		if corrupt.Load() {
+			b = slices.Clone(b)
+			b[0] ^= 1
+		}
+		_, _ = w.Write(b)
+	}))
+	defer server.Close()
+	reader := content.Service{Baseline: postgres.ProjectionStore{Pool: observed},
+		Blobs: hydrationReplayBlobs{f.objects, server.URL, server.Client(), metrics}}
+	legacy := []content.Candidate{{SegmentID: r.segments[1].ID, VersionID: versionID, GenerationID: f.generation, IncludeLead: true},
+		{SegmentID: f.records[1].segments[0].ID, GenerationID: f.generation}}
+	want, err := reader.Hydrate(ctx, f.scope, legacy)
+	if err != nil || len(want) != len(legacy) {
+		t.Fatalf("canonical fixture hydrated %d/%d: %v", len(want), len(legacy), err)
+	}
+	projected := projectedPassages(legacy, want)
+	hydrate := func(cs []content.Candidate) (map[int]content.Hydrated, error) {
+		t.Helper()
+		trace.reset()
+		metrics.gets.Store(0)
+		return reader.Hydrate(ctx, f.scope, cs)
+	}
+	check := func(cs []content.Candidate, expected map[int]content.Hydrated, gets int64) {
+		t.Helper()
+		got, err := hydrate(cs)
+		if err != nil || !reflect.DeepEqual(got, expected) || metrics.gets.Load() != gets {
+			t.Fatalf("hydrated %d hits, want %d with exact hydration parity, Blob GETs=%d want %d: %v", len(got), len(expected), metrics.gets.Load(), gets, err)
+		}
+	}
+	top := map[int]content.Hydrated{0: want[0]}
+	check(projected[:1], top, 0)
+	if trace.n.Load() != 1 {
+		t.Fatalf("hot hydration used %d PG queries, want 1", trace.n.Load())
+	}
+	for _, table := range []string{"segments", "segmentations", "record_versions", "records"} {
+		exec("VACUUM (ANALYZE) " + table)
+	}
+	rows, err := pool.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+trace.sql, trace.args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(&plan, line)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("PostgreSQL hot fence after VACUUM:\n%s", plan.String())
+
+	check(legacy[:1], top, 1)
+	tampered := slices.Clone(projected[:1])
+	tampered[0].Text = "unverified projection text"
+	check(tampered, top, 1)
+	corrupt.Store(true)
+	if got, err := hydrate(tampered); !errors.Is(err, content.ErrArtifactCorrupt) || len(got) != 0 {
+		t.Fatalf("corrupt canonical fallback returned %d hits, error=%v", len(got), err)
+	}
+	corrupt.Store(false)
+	check(projected, want, 1) // the legacy multipart path reads its canonical Manifest
+
+	setGrant("restricted")
+	check(projected[:1], map[int]content.Hydrated{}, 0)
+	exec(`UPDATE records SET record_acl=ARRAY['reader'] WHERE organization=$1 AND id=$2`, f.org, r.id)
+	check(projected[:1], top, 0)
+	setGrant("public")
+	exec(`UPDATE records SET record_acl=ARRAY['other'] WHERE organization=$1 AND id=$2`, f.org, r.id)
+	check(projected[:1], map[int]content.Hydrated{}, 0)
+	exec(`UPDATE records SET record_acl=NULL WHERE organization=$1 AND id=$2`, f.org, r.id)
+	check(projected[:1], top, 0)
+
+	var revoke sync.Once
+	revokeOnGet := func() {
+		revoke.Do(func() {
+			if err := grants.DeleteGrant(ctx, f.org, corpusID, "adapter"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	onGet.Store(&revokeOnGet)
+	if got, err := hydrate(projected); err != nil || len(got) != 0 || metrics.gets.Load() == 0 {
+		t.Fatalf("mixed batch after mid-flight source revocation returned %d hits, did %d GETs: %v", len(got), metrics.gets.Load(), err)
+	}
+	onGet.Store(nil)
+	setGrant("public")
+
+	var changeACL sync.Once
+	revokeRecordOnGet := func() {
+		changeACL.Do(func() {
+			if _, err := pool.Exec(ctx, `UPDATE records SET record_acl=ARRAY['other'] WHERE organization=$1 AND id=$2`, f.org, r.id); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	onGet.Store(&revokeRecordOnGet)
+	check(projected, map[int]content.Hydrated{1: want[1]}, 1)
+	onGet.Store(nil)
+	exec(`UPDATE records SET record_acl=NULL WHERE organization=$1 AND id=$2`, f.org, r.id)
+	check(projected[:1], top, 0)
+
+	exec(`INSERT INTO record_versions (organization,id,record_id,slot,digest,acceptance_order,source_position,text_blob_id,manifest_blob_id,provenance,baseline_ready)
+ SELECT organization,'replacement-version',record_id,'replacement',digest,acceptance_order+1,source_position,text_blob_id,manifest_blob_id,provenance,true
+ FROM record_versions WHERE organization=$1 AND id=$2`, f.org, versionID)
+	for _, change := range []struct{ name, apply, undo string }{
+		{"withdrawn", `UPDATE records SET withdrawn=true WHERE organization=$1 AND id=$2`, `UPDATE records SET withdrawn=false WHERE organization=$1 AND id=$2`},
+		{"tombstoned", `INSERT INTO tombstones(organization,record_id) VALUES($1,$2)`, `DELETE FROM tombstones WHERE organization=$1 AND record_id=$2`},
+		{"stale", `UPDATE records SET current_version_id='replacement-version' WHERE organization=$1 AND id=$2`, `UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2`},
+		{"quarantined", `UPDATE record_versions SET quarantined=true WHERE organization=$1 AND record_id=$2`, `UPDATE record_versions SET quarantined=false WHERE organization=$1 AND record_id=$2`},
+		{"unready", `UPDATE record_versions SET baseline_ready=false WHERE organization=$1 AND record_id=$2`, `UPDATE record_versions SET baseline_ready=true WHERE organization=$1 AND record_id=$2`},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			exec(change.apply, f.org, r.id)
+			check(projected[:1], map[int]content.Hydrated{}, 0)
+			args := []any{f.org, r.id}
+			if change.name == "stale" {
+				args = append(args, versionID)
+			}
+			exec(change.undo, args...)
+			check(projected[:1], top, 0)
 		})
 	}
 }

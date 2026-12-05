@@ -383,6 +383,12 @@ func classifyGRPCError(ctx, rpcCtx context.Context, err error) (classified error
 	if errors.Is(rpcCtx.Err(), context.Canceled) {
 		return fmt.Errorf("projection query failed (gRPC %s): %w", code, context.Canceled), false
 	}
+	// During a rolling schema update a replica may reject just the
+	// optional display property. The caller can retry with required fields.
+	if (code == codes.Unknown || code == codes.InvalidArgument) &&
+		strings.Contains(status.Convert(err).Message(), "no such prop with name '"+displayPayload+"'") {
+		return errors.New("projection display property unavailable"), false
+	}
 	switch code {
 	case codes.Unavailable, codes.Internal, codes.Unknown, codes.DataLoss, codes.ResourceExhausted:
 		return fmt.Errorf("projection query failed (gRPC %s): %w", code, retrieval.ErrUnavailable), true
@@ -506,6 +512,7 @@ func (s *Store) grpcSearchRows(ctx context.Context, collection string, branch se
 		row.GenerationID = fields["generationId"].GetTextValue()
 		row.VersionID = fields["versionId"].GetTextValue()
 		row.Text = fields[passageText].GetTextValue()
+		row.Display = fields[displayPayload].GetTextValue()
 		if m := result.GetMetadata(); m != nil {
 			if m.ScorePresent {
 				if scores == nil {

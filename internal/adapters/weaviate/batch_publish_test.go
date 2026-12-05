@@ -177,6 +177,15 @@ func (o *fakeObject) matches(where *pb.Filters) bool {
 	panic("fake weaviate: unsupported filter " + where.GetOperator().String())
 }
 
+// The multi-tenant collection stores route identities without indexing them.
+func unindexedTenantFilter(where *pb.Filters) bool {
+	switch where.GetTarget().GetProperty() {
+	case "organization", "corpusId", "generationId":
+		return true
+	}
+	return slices.ContainsFunc(where.GetFilters(), unindexedTenantFilter)
+}
+
 func (f *fakeWeaviate) Search(_ context.Context, req *pb.SearchRequest, _ ...grpc.CallOption) (*pb.SearchReply, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -185,6 +194,9 @@ func (f *fakeWeaviate) Search(_ context.Context, req *pb.SearchRequest, _ ...grp
 		if err := f.beforeSearch(f.searches); err != nil {
 			return nil, err
 		}
+	}
+	if req.GetCollection() == InitialCollection && unindexedTenantFilter(req.GetFilters()) {
+		return nil, status.Error(codes.InvalidArgument, "tenant route property is not filterable")
 	}
 	prefix := fakeKey(req.GetTenant(), "")
 	var hits []*fakeObject
@@ -882,5 +894,42 @@ func BenchmarkPublishEmbeddingsBatch(b *testing.B) {
 			b.ReportMetric(float64(grpcCalls)/float64(b.N), "grpc-calls/op")
 			b.ReportMetric(float64(restCalls)/float64(b.N), "rest-calls/op")
 		})
+	}
+}
+
+// Migrating a search segment from its lexical seed to an embedding snapshot
+// must retain the display copy and exact passage text returned by gRPC.
+func TestDisplayPayloadSurvivesEmbeddingReplacement(t *testing.T) {
+	ctx := t.Context()
+	g := batchGeneration(true)
+	g.Collection = InitialCollection
+	f := newFakeWeaviate()
+	store := f.store()
+	doc := batchDocuments(t, g, 1, 1, 4, 1)[0]
+	doc.Version.Manifest.Parts = []content.Part{{Key: "title", Role: "title", Content: content.Text{Kind: "text", Text: "Tidal survey"}}}
+	doc.Version.Extensions = content.Extensions{content.CommonMetadataNamespace: {Data: map[string]any{"language": "en"}}}
+	doc.Segmentation.Segments[0].PartKey = "body"
+	doc.Segmentation.Segments[0].End = 23
+	embeddings := doc.Embeddings
+	doc.Embeddings = nil
+	if err := store.PublishDocuments(ctx, g, batchOrg, "corpus", []retrieval.DocumentProjection{doc}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PublishEmbeddings(ctx, g, batchOrg, embeddings); err != nil {
+		t.Fatal(err)
+	}
+	cs := []content.Candidate{{SegmentID: "segment-000-0", VersionID: "version-000", GenerationID: g.ID}}
+	tenant, err := tenantContext(ctx, g.Collection, batchOrg, "corpus", g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.loadCandidateDisplay(tenant, g.Collection, batchOrg, cs)
+	c := cs[0]
+	d := c.DisplayPayload
+	if d == nil || c.Text != "passage 0 of document 0" || d.Title != "Tidal survey" ||
+		string(d.CommonMetadata) != `{"language":"en"}` || d.RecordID != "record-000" ||
+		d.SegmentID != c.SegmentID || d.SegmentationID != "segmentation-000" || d.PartKey != "body" ||
+		d.End != 23 || d.TotalPassages != 1 {
+		t.Fatalf("published display copy missing or changed: candidate=%+v display=%+v", c, d)
 	}
 }
