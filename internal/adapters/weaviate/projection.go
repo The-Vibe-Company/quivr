@@ -102,7 +102,11 @@ func (s *Store) VectorName(g content.Generation, space string) string {
 		return legacyVector
 	}
 	if index := spaceIndex(g, space); index != nil {
-		return "s_" + content.Hash([]byte("quivr/named-vector/v2\x00" + space + "\x00" + index.Quantization + "\x00" + strconv.Itoa(index.RescoreLimit)))[:24]
+		key := space + "\x00" + index.Quantization + "\x00" + strconv.Itoa(index.RescoreLimit)
+		if index.MaxConnections != 0 {
+			return "s_" + content.Hash([]byte("quivr/named-vector/v3\x00" + key + "\x00" + strconv.Itoa(index.MaxConnections)))[:24]
+		}
+		return "s_" + content.Hash([]byte("quivr/named-vector/v2\x00" + key))[:24]
 	}
 	if space == s.LegacySpace {
 		return legacyVector
@@ -139,6 +143,9 @@ func vectorConfig(metric string, index *content.VectorIndex, filterStrategy stri
 		"distance": distance(metric), "filterStrategy": filterStrategy, "flatSearchCutoff": 40000,
 	}
 	if index != nil {
+		if index.MaxConnections != 0 {
+			config["maxConnections"] = index.MaxConnections
+		}
 		applyHNSWQuerySettings(config, index)
 	}
 	if bits, limit := rqConfig(index); bits != 0 {
@@ -250,7 +257,7 @@ func hnswQuerySettingsMatch(config map[string]any, index *content.VectorIndex) b
 			return false
 		}
 	}
-	return true
+	return index.FlatSearchCutoff == nil || config["flatSearchCutoff"] == float64(*index.FlatSearchCutoff)
 }
 
 func applyHNSWQuerySettings(config map[string]any, index *content.VectorIndex) {
@@ -260,6 +267,9 @@ func applyHNSWQuerySettings(config map[string]any, index *content.VectorIndex) {
 		} else {
 			config[option.key] = option.want
 		}
+	}
+	if index.FlatSearchCutoff != nil {
+		config["flatSearchCutoff"] = *index.FlatSearchCutoff
 	}
 }
 
@@ -282,6 +292,7 @@ func (s *Store) runtimeIndex(sp content.GenerationSpace) (*content.VectorIndex, 
 	index.DynamicEFMin = runtime.DynamicEFMin
 	index.DynamicEFMax = runtime.DynamicEFMax
 	index.DynamicEFFactor = runtime.DynamicEFFactor
+	index.FlatSearchCutoff = runtime.FlatSearchCutoff
 	sameQuantization := index.Quantization == runtime.Quantization
 	if sameQuantization {
 		index.RescoreLimit = runtime.RescoreLimit
@@ -428,6 +439,9 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 			cfg := hnswQueryConfig(configs[name])
 			if cfg == nil || !hnswQuerySettingsMatch(cfg, index) {
 				return errors.New("projection named vector HNSW query settings differ")
+			}
+			if index.MaxConnections != 0 && cfg["maxConnections"] != float64(index.MaxConnections) {
+				return errors.New("projection named vector HNSW maxConnections differs")
 			}
 		}
 	}

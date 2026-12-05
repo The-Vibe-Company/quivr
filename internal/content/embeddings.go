@@ -73,13 +73,19 @@ const (
 // the index default and -1 selects dynamic ef. DynamicEFMin, DynamicEFMax,
 // and DynamicEFFactor configure how Weaviate derives ef from the query limit.
 // Zero uses the index default for each dynamic setting.
+// MaxConnections is fixed when a graph is built. Zero uses Weaviate's default.
+// FlatSearchCutoff is the allow-list size below which Weaviate scans instead of
+// traversing the graph. Nil lets the graph use its existing cutoff, or 40000
+// on creation. An explicit zero disables this fallback.
 type VectorIndex struct {
-	Quantization    string `json:"quantization"`
-	RescoreLimit    int    `json:"rescore_limit,omitempty"`
-	EF              int    `json:"ef,omitempty"`
-	DynamicEFMin    int    `json:"dynamic_ef_min,omitempty"`
-	DynamicEFMax    int    `json:"dynamic_ef_max,omitempty"`
-	DynamicEFFactor int    `json:"dynamic_ef_factor,omitempty"`
+	Quantization     string `json:"quantization"`
+	RescoreLimit     int    `json:"rescore_limit,omitempty"`
+	EF               int    `json:"ef,omitempty"`
+	DynamicEFMin     int    `json:"dynamic_ef_min,omitempty"`
+	DynamicEFMax     int    `json:"dynamic_ef_max,omitempty"`
+	DynamicEFFactor  int    `json:"dynamic_ef_factor,omitempty"`
+	MaxConnections   int    `json:"max_connections,omitempty"`
+	FlatSearchCutoff *int   `json:"flat_search_cutoff,omitempty"`
 	// InitialRescoreLimit is the fallback for creating a graph after its
 	// deployment changes quantization. Older generations use RescoreLimit
 	// for that fallback and for their historical named-vector identity.
@@ -90,7 +96,7 @@ type VectorIndex struct {
 // full-precision rescoring.
 var DefaultVectorIndex = VectorIndex{Quantization: QuantizationRQ8, RescoreLimit: -1}
 
-// Validate checks quantization, rescoring, and HNSW query settings.
+// Validate checks quantization, rescoring, and HNSW settings.
 func (x VectorIndex) Validate() error {
 	switch x.Quantization {
 	case QuantizationRQ8, QuantizationRQ4, QuantizationRQ1, QuantizationNone:
@@ -102,6 +108,12 @@ func (x VectorIndex) Validate() error {
 	}
 	if x.RescoreLimit != 0 && x.Quantization == QuantizationNone {
 		return errors.New("rescore_limit needs a quantization to rescore")
+	}
+	if x.MaxConnections != 0 && (x.MaxConnections < 4 || x.MaxConnections > 2047) {
+		return errors.New("max_connections must be 0 (default) or between 4 and 2047")
+	}
+	if x.FlatSearchCutoff != nil && *x.FlatSearchCutoff < 0 {
+		return errors.New("flat_search_cutoff must be zero or positive")
 	}
 	if x.EF < -1 || x.EF > MaxVectorIndexEF {
 		return fmt.Errorf("ef must be -1 (dynamic), 0 (default), or between 1 and %d", MaxVectorIndexEF)

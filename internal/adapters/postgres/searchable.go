@@ -101,6 +101,7 @@ func (s ProjectionStore) AlignDefaultGeneration(ctx context.Context) (DefaultMov
     recorded.e->>'role' IS DISTINCT FROM vs.role
  OR recorded.e->>'owner_plugin_id' IS DISTINCT FROM vs.owner_plugin_id
  OR COALESCE(recorded.e->'index'->>'quantization','rq-8') IS DISTINCT FROM COALESCE(vs.vector_index->>'quantization','rq-8')
+ OR COALESCE(recorded.e->'index'->>'max_connections','0') IS DISTINCT FROM COALESCE(vs.vector_index->>'max_connections','0')
  )))))
 FROM `+effectiveGenerationsSQL+` d WHERE d.active`).Scan(&move.Previous, &matches)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && matches) {

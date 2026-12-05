@@ -416,9 +416,13 @@ A deployment with one retrieval plugin and no map keeps its existing short names
 
 ## Search index compression
 
-`vector_index` configures the HNSW index for each vector space. `quantization` is `rq-8` (the default, 8-bit rotational quantization), `rq-1` (1-bit), or `none` (full precision). A compressed index keeps full-precision vectors on disk for rescoring. RQ-8 defaults to `rescore_limit: -1`, which rescores the entire HNSW candidate shortlist. Set `0` to disable RQ-8 rescoring. A positive limit caps the shortlist before rescoring when it is at least the requested result count. With RQ-1, `0` uses Weaviate's limit of 512.
+`vector_index` configures the HNSW index for each vector space. `quantization` is `rq-8` (the default, 8-bit rotational quantization), `rq-4` (centered 4-bit), `rq-1` (1-bit), or `none` (full precision). A compressed index keeps full-precision vectors on disk for rescoring. RQ-8 and RQ-4 default to `rescore_limit: -1`, which rescores the entire HNSW candidate shortlist. Set `0` to disable RQ-8 or RQ-4 rescoring. A positive limit caps the shortlist before rescoring when it is at least the result count Quivr requests from Weaviate. With RQ-1, `0` uses Weaviate's limit of 512.
 
 Set `ef` to `-1` for dynamic search or to a fixed value from 1 to 4096. With dynamic search, Weaviate multiplies the requested result count by `dynamic_ef_factor` and constrains it to `dynamic_ef_min` and `dynamic_ef_max`. These settings default to 8, 100, and 500 respectively. Zero uses Weaviate's default for each HNSW setting. Explicit dynamic settings range from 1 to 4096, and the effective minimum must be at most the effective maximum. In either mode, Weaviate raises `ef` to the requested result count if the configured or computed value is smaller.
+
+`max_connections` sets the HNSW graph's connection limit when Quivr creates it. Use an integer from 4 to 2047. Omit it or use `0` for Weaviate's default of 32.
+
+`flat_search_cutoff` is the number of objects allowed by a filter below which Weaviate scans the allowed vectors. Set it to `0` to disable that fallback. If you omit the setting, new graphs use 40000 and existing graphs keep their current cutoff. Set it explicitly to 40000 to restore that cutoff on existing graphs.
 
 `vector_index.spaces` overrides settings by declared id or full `<id>@<version>` key. Omitted override fields inherit deployment settings. An override to `none` drops the inherited rescore limit. Invalid settings, including an explicit nonzero limit with `none`, prevent startup.
 
@@ -433,9 +437,9 @@ Set `ef` to `-1` for dynamic search or to a fixed value from 1 to 4096. With dyn
 }
 ```
 
-Rescore and HNSW query settings update existing indexes in place. Use the same configuration for migrate, API, and workers. Drain processes using the old version or settings, run `quivr migrate`, and start the replacements. Migration updates the built-in legacy vector. The first vector search or vector write from a replacement process updates the generation's named vectors without changing their names or rebuilding data.
+Use the same configuration for migrate, API, and workers. Drain processes using the old version or settings, run `quivr migrate`, and start the replacements. Migration updates the built-in legacy vector's query settings. The first vector search or vector write against a generation also applies its rescore and HNSW query settings, including `flat_search_cutoff`, in place.
 
-Changing quantization applies to new Corpora. Existing Corpora keep their index format and its rescore limit until rebuilt. Start the rebuild with `POST /v0/corpora/{corpus_id}/rebuilds` and a body containing a new `idempotency_key`, using a key with `projections:rebuild`. Follow the returned Operation with `GET /v0/operations/{operation_id}`, using `operations:read`. The Corpus keeps serving its previous generation until the rebuild activates.
+Changing quantization or `max_connections` applies to new Corpora. Existing Corpora keep their graph format until rebuilt. If you change quantization, the previous format also keeps its rescore limit. Start the rebuild with `POST /v0/corpora/{corpus_id}/rebuilds` and a body containing a new `idempotency_key`, using a key with `projections:rebuild`. Follow the returned Operation with `GET /v0/operations/{operation_id}`, using `operations:read`. The Corpus keeps serving its previous generation until the rebuild activates.
 
 ## Webhook destinations
 

@@ -44,7 +44,7 @@ func TestSpaceAddedLaterGetsItsIndexSetting(t *testing.T) {
 		Spaces: []content.GenerationSpace{
 			{ID: space, Metric: "cosine", Index: &content.VectorIndex{Quantization: content.QuantizationRQ1, RescoreLimit: 64}},
 			{ID: large, Metric: "dot", Index: &content.VectorIndex{Quantization: content.QuantizationNone}},
-			{ID: centered, Metric: "cosine", Index: &content.VectorIndex{Quantization: content.QuantizationRQ4, RescoreLimit: 40}},
+			{ID: centered, Metric: "cosine", Index: &content.VectorIndex{Quantization: content.QuantizationRQ4, RescoreLimit: 40, MaxConnections: 16}},
 		}}
 	for _, g := range []content.Generation{before, after} {
 		seg := f.segmentation(strings.TrimPrefix(g.ID, "generation-"), "harbour strike")
@@ -72,6 +72,7 @@ func TestSpaceAddedLaterGetsItsIndexSetting(t *testing.T) {
 			VectorIndexConfig struct {
 				FilterStrategy          string `json:"filterStrategy"`
 				SkipDefaultQuantization bool   `json:"skipDefaultQuantization"`
+				MaxConnections          int    `json:"maxConnections"`
 				RQ                      struct {
 					Enabled      bool `json:"enabled"`
 					Bits         int  `json:"bits"`
@@ -109,9 +110,21 @@ func TestSpaceAddedLaterGetsItsIndexSetting(t *testing.T) {
 		if got.VectorIndexType != "hnsw" || got.VectorIndexConfig.FilterStrategy != "pathseer" || rq.Enabled != want.rq || (want.rq && rq.Bits != want.bits) || (want.rq && rq.RescoreLimit != want.rescore) || rq.Centering != (want.bits == 4) || got.VectorIndexConfig.SkipDefaultQuantization == want.rq {
 			t.Fatalf("%s: %s index %+v, want hnsw rq=%v bits=%d rescore=%d", want.name, vector, got, want.rq, want.bits, want.rescore)
 		}
+		wantConnections := 32
+		if want.space == centered {
+			wantConnections = 16
+		}
+		if got.VectorIndexConfig.MaxConnections != wantConnections {
+			t.Fatalf("%s: maxConnections=%d, want %d", want.name, got.VectorIndexConfig.MaxConnections, wantConnections)
+		}
 	}
 	if f.store.VectorName(before, space) == f.store.VectorName(after, space) {
 		t.Fatal("generations with different index settings share a named vector")
+	}
+	defaultGraph := after
+	defaultGraph.Spaces = []content.GenerationSpace{{ID: centered, Index: &content.VectorIndex{Quantization: content.QuantizationRQ4, RescoreLimit: 40}}}
+	if f.store.VectorName(defaultGraph, centered) == f.store.VectorName(after, centered) {
+		t.Fatal("graphs with different max_connections share a named vector")
 	}
 
 	// Reopen the same populated collection as one created before the zero
@@ -185,7 +198,7 @@ func TestSpaceAddedLaterGetsItsIndexSetting(t *testing.T) {
 	f.store = weaviate.New(server.URL, f.apiKey)
 	f.store.RuntimeIndex = func(key string) content.VectorIndex {
 		if key == centered {
-			return content.VectorIndex{Quantization: content.QuantizationRQ4, RescoreLimit: 80}
+			return content.VectorIndex{Quantization: content.QuantizationRQ4, RescoreLimit: 80, MaxConnections: 32, FlatSearchCutoff: new(10000)}
 		}
 		return content.VectorIndex{Quantization: content.QuantizationRQ8}
 	}
@@ -222,6 +235,10 @@ func TestSpaceAddedLaterGetsItsIndexSetting(t *testing.T) {
 		if cfg["filterStrategy"] != "pathseer" || cfg["rq"].(map[string]any)["rescoreLimit"] != want.limit {
 			t.Fatalf("reconciled %s: got %v, want PathSeer and rescoreLimit=%v", want.name, cfg, want.limit)
 		}
+	}
+	centeredCfg := configs[centeredName].(map[string]any)["vectorIndexConfig"].(map[string]any)
+	if centeredCfg["maxConnections"] != float64(16) || centeredCfg["flatSearchCutoff"] != float64(10000) {
+		t.Fatalf("reconciled centered graph: %v, want maxConnections=16 flatSearchCutoff=10000", centeredCfg)
 	}
 	candidates, err := f.store.Search(f.ctx, routes[1:], scope, retrieval.Request{
 		Query: "harbour", Mode: "semantic", Space: centered, Vector: smallVector(2, 768),

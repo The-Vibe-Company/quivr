@@ -18,18 +18,20 @@ import (
 // Zero disables RQ-8 and RQ-4 rescoring or uses the RQ-1 default. EF of -1 selects
 // dynamic ef. Zero uses Weaviate's default for EF and the dynamic ef settings.
 type VectorIndexSetting struct {
-	Quantization    string `json:"quantization,omitempty"`
-	RescoreLimit    *int   `json:"rescore_limit,omitempty"`
-	EF              *int   `json:"ef,omitempty"`
-	DynamicEFMin    *int   `json:"dynamic_ef_min,omitempty"`
-	DynamicEFMax    *int   `json:"dynamic_ef_max,omitempty"`
-	DynamicEFFactor *int   `json:"dynamic_ef_factor,omitempty"`
+	Quantization     string `json:"quantization,omitempty"`
+	RescoreLimit     *int   `json:"rescore_limit,omitempty"`
+	EF               *int   `json:"ef,omitempty"`
+	DynamicEFMin     *int   `json:"dynamic_ef_min,omitempty"`
+	DynamicEFMax     *int   `json:"dynamic_ef_max,omitempty"`
+	DynamicEFFactor  *int   `json:"dynamic_ef_factor,omitempty"`
+	MaxConnections   *int   `json:"max_connections,omitempty"`
+	FlatSearchCutoff *int   `json:"flat_search_cutoff,omitempty"`
 }
 
 // VectorIndexConfig is the deployment's vector index setting, rq-8 when
 // omitted, with overrides by space id ("<id>" or "<id>@<version>"). RQ
-// rescoring and HNSW query controls apply to existing indexes. A change in
-// quantization applies to newly built generations.
+// rescoring and HNSW query controls apply to existing indexes. Quantization
+// and max_connections apply to newly built generations.
 type VectorIndexConfig struct {
 	VectorIndexSetting
 	Spaces map[string]VectorIndexSetting `json:"spaces,omitempty"`
@@ -58,6 +60,12 @@ func (c VectorIndexConfig) For(key, id string) content.VectorIndex {
 		}
 		if setting.DynamicEFFactor != nil {
 			out.DynamicEFFactor = *setting.DynamicEFFactor
+		}
+		if setting.MaxConnections != nil {
+			out.MaxConnections = *setting.MaxConnections
+		}
+		if setting.FlatSearchCutoff != nil {
+			out.FlatSearchCutoff = setting.FlatSearchCutoff
 		}
 	}
 	if override.Quantization == content.QuantizationNone && override.RescoreLimit == nil {
@@ -91,6 +99,7 @@ func (cfg Config) projectionSpaces(pins *plugins.PinSet) []content.RegisteredSpa
 		index.DynamicEFMin = 0
 		index.DynamicEFMax = 0
 		index.DynamicEFFactor = 0
+		index.FlatSearchCutoff = nil
 	}
 	return spaces
 }

@@ -75,7 +75,7 @@ func BenchmarkRQ4PathSeer(b *testing.B) {
 
 	// Random, nested allow-lists independent of vector similarity.
 	selectivity := []int{5, 50, 300, 700, 1000} // per thousand
-	rows, queries, ranks := indexBenchData()
+	rows, queries, ranks := indexBenchData(indexBenchObjects, indexBenchQueries)
 	want := indexBenchTruth(b, rows, queries, ranks, selectivity)
 	queryBytes := make([][]byte, len(queries))
 	for i, query := range queries {
@@ -233,7 +233,7 @@ func (s *indexBenchStats) String() string {
 		at(.50).Round(time.Microsecond), at(.95).Round(time.Microsecond), len(s.latencies))
 }
 
-func indexBenchData() (rows, queries [][]float32, ranks []int) {
+func indexBenchData(objects, heldOut int) (rows, queries [][]float32, ranks []int) {
 	rng := rand.New(rand.NewPCG(742, 184))
 	// A shared offset and 32 topics give centering a nonzero mean to learn.
 	vector := func(topic int) []float32 {
@@ -252,10 +252,10 @@ func indexBenchData() (rows, queries [][]float32, ranks []int) {
 		}
 		return v
 	}
-	for i := range indexBenchObjects {
+	for i := range objects {
 		rows = append(rows, vector(i%32))
 	}
-	for i := range indexBenchQueries {
+	for i := range heldOut {
 		queries = append(queries, vector(i%32))
 	}
 	return rows, queries, rng.Perm(len(rows))

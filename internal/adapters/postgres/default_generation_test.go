@@ -127,6 +127,14 @@ func TestNewCorporaStartOnTheRegisteredSpaces(t *testing.T) {
 	if again := f.routed(f.corpus("indexed-later")); again != indexed.ID {
 		t.Fatalf("an RQ-1 rescore change moved the default from %s to %s", indexed.ID, again)
 	}
+	served.Index.MaxConnections = 16
+	if err := app.BootstrapDatabase(ctx, pool, []content.RegisteredSpace{served, evaluation}); err != nil {
+		t.Fatal(err)
+	}
+	graph, err := store.Generation(ctx, f.org, f.corpus("smaller-graph"))
+	if err != nil || graph.ID == indexed.ID || len(graph.Spaces) != 2 || graph.Spaces[0].Index == nil || graph.Spaces[0].Index.MaxConnections != 16 {
+		t.Fatalf("new Corpus with max_connections=16: got generation %+v, previous %s: %v", graph, indexed.ID, err)
+	}
 
 	// The same space key rejects new dimensions. A new version rotates the default.
 	served.Dimensions++

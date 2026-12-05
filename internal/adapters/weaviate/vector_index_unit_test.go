@@ -120,12 +120,12 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 	delete(oldLegacy, "filterStrategy")
 	mu.Unlock()
 	optIn := weaviate.New(server.URL)
-	optIn.DefaultIndex = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 200, EF: 128}
+	optIn.DefaultIndex = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 200, EF: 128, FlatSearchCutoff: new(0)}
 	if err := optIn.Bootstrap(context.Background(), "IndexConfigTest"); err != nil {
 		t.Fatalf("opt-in bootstrap reconciliation failed: %v", err)
 	}
-	if cfg := legacyCfg(); cfg["rq"].(map[string]any)["rescoreLimit"] != float64(200) || cfg["ef"] != float64(128) || cfg["filterStrategy"] != "pathseer" {
-		t.Fatalf("reconciled legacy vectorIndexConfig = %v; want rq.rescoreLimit=200 ef=128 filterStrategy=pathseer", cfg)
+	if cfg := legacyCfg(); cfg["rq"].(map[string]any)["rescoreLimit"] != float64(200) || cfg["ef"] != float64(128) || cfg["filterStrategy"] != "pathseer" || cfg["flatSearchCutoff"] != float64(0) {
+		t.Fatalf("reconciled legacy vectorIndexConfig = %v, want rq.rescoreLimit=200 ef=128 filterStrategy=pathseer flatSearchCutoff=0", cfg)
 	}
 
 	// 3. Named vector added via Search(ensureVectors) serializes rescoreLimit and ef,
