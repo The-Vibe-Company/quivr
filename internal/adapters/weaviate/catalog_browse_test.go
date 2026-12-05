@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -108,4 +111,60 @@ func TestCatalogBrowseKeyset(t *testing.T) {
 	if _, err := grpc.OpenCatalogBrowse(ctx, scope, q); !errors.Is(err, errCatalogBrowseUnavailable) {
 		t.Fatalf("legacy item should keep the generation on canonical fallback: %v", err)
 	}
+}
+
+func TestCatalogBrowseRechecksExpiredSchema(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		s := New("http://projection.example")
+		const schemaPath = "/v1/schema/" + InitialCollection
+		const ready = `{
+			"invertedIndexConfig":{"indexNullState":true},
+			"properties":[
+				{"name":"acceptedAt","dataType":["date"],"indexRangeFilters":true,"indexFilterable":true},
+				{"name":"catalogIndexed","dataType":["boolean"],"indexFilterable":true},
+				{"name":"modalities","dataType":["text[]"],"indexFilterable":true}
+			]
+		}`
+		schema := `{"invertedIndexConfig":{"indexNullState":false}}`
+		gets := 0
+		s.Client.Transport = catalogProbeTransport(func(r *http.Request) (*http.Response, error) {
+			var body string
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == schemaPath:
+				gets++
+				body = schema
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/graphql":
+				body = `{"data":{"Get":{"QuivrTextV5":[]}}}`
+			default:
+				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		scope := corpus.Scope{Organization: "org", Corpora: []string{"corpus"}}
+		g := content.Generation{ID: "generation", Collection: InitialCollection, ItemKeywordsProjected: true, ModalityProjected: true}
+		q := content.RecordQuery{FilterRoutes: []content.CatalogFilterRoute{{CorpusID: "corpus", GenerationID: g.ID, Generation: g}}}
+		check := func(want error, wantGets int) {
+			t.Helper()
+			_, err := s.OpenCatalogBrowse(ctx, scope, q)
+			if !errors.Is(err, want) || gets != wantGets {
+				t.Fatalf("catalog open returned %v after %d schema GETs, want %v after %d GETs", err, gets, want, wantGets)
+			}
+		}
+		check(errCatalogBrowseUnavailable, 1)
+		schema = ready
+		check(nil, 2)
+		check(nil, 2)
+		// A collection recreated without null indexing must fall back after
+		// the last positive probe expires.
+		schema = `{"invertedIndexConfig":{"indexNullState":false}}`
+		<-time.After(30 * time.Second)
+		check(errCatalogBrowseUnavailable, 3)
+	})
+}
+
+type catalogProbeTransport func(*http.Request) (*http.Response, error)
+
+func (f catalogProbeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
