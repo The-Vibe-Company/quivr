@@ -172,23 +172,34 @@ func TestBulkPublishIsolatesFailingDocument(t *testing.T) {
 
 // An unreachable Weaviate fails every document of a window from one lookup,
 // without bisecting against it.
-func TestBulkPublishUnavailableFailsWindowOnce(t *testing.T) {
+func TestBulkPublishLookupFailureFailsWindowOnce(t *testing.T) {
 	g := batchGeneration(true)
 	docs := ingestDocuments(t, g, 8)
-	synctest.Test(t, func(t *testing.T) {
-		f := newFakeWeaviate()
-		f.beforeSearch = func(int) error { return status.Error(codes.Unavailable, "down") }
-		s := f.store()
-		bulk := workqueue.WithClass(context.Background(), workqueue.Bulk)
-		for i, err := range publishConcurrently(s, g, sameContext(bulk, len(docs)), docs) {
-			if !errors.Is(err, retrieval.ErrUnavailable) {
-				t.Fatalf("document %d error=%v, want retrieval.ErrUnavailable", i, err)
-			}
-		}
-		if f.searches != 1 || f.batches != 0 {
-			t.Fatalf("searches=%d batches=%d, want one failed lookup and no write", f.searches, f.batches)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"unavailable", status.Error(codes.Unavailable, "down"), retrieval.ErrUnavailable},
+		{"bare deadline", context.DeadlineExceeded, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeWeaviate()
+				f.beforeSearch = func(int) error { return tc.err }
+				s := f.store()
+				bulk := workqueue.WithClass(t.Context(), workqueue.Bulk)
+				for i, err := range publishConcurrently(s, g, sameContext(bulk, len(docs)), docs) {
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("document %d error=%v, want %v", i, err, tc.want)
+					}
+				}
+				if f.searches != 1 || f.batches != 0 {
+					t.Fatalf("searches=%d batches=%d, want one failed lookup and no write", f.searches, f.batches)
+				}
+			})
+		})
+	}
 }
 
 type congestedWrites struct {

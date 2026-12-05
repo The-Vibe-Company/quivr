@@ -11,8 +11,8 @@ import (
 )
 
 // Keep failure state local to a collection, tenant and operation. The
-// bounded cache lets retired generations age out without taking healthy
-// tenants' circuits down with them.
+// cache lets healthy breakers age out in insertion order and can grow
+// past its target capacity while breakers are still failing.
 type breakerScope struct {
 	collection string
 	tenant     string
@@ -26,26 +26,37 @@ type scopedBreaker struct {
 }
 
 type circuitBreakers struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	entries map[breakerScope]*list.Element
 	recent  list.List
 }
 
 func (b *circuitBreakers) forScope(scope breakerScope) *circuitBreaker {
 	const maxScopes = 2048
+	b.mu.RLock()
+	entry := b.entries[scope]
+	b.mu.RUnlock()
+	if entry != nil {
+		return entry.Value.(scopedBreaker).breaker
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if entry := b.entries[scope]; entry != nil {
-		b.recent.MoveToFront(entry)
 		return entry.Value.(scopedBreaker).breaker
 	}
 	if b.entries == nil {
 		b.entries = make(map[breakerScope]*list.Element)
 	}
-	if len(b.entries) == maxScopes {
-		oldest := b.recent.Back()
-		delete(b.entries, oldest.Value.(scopedBreaker).scope)
-		b.recent.Remove(oldest)
+	for entry := b.recent.Back(); entry != nil && len(b.entries) >= maxScopes; {
+		previous := entry.Prev()
+		candidate := entry.Value.(scopedBreaker)
+		// fastClosed is true only for a closed breaker with no failure streak.
+		if candidate.breaker.fastClosed.Load() {
+			delete(b.entries, candidate.scope)
+			b.recent.Remove(entry)
+		}
+		entry = previous
 	}
 	breaker := newCircuitBreaker(defaultBreakerThreshold, defaultBreakerCooldown, nil)
 	b.entries[scope] = b.recent.PushFront(scopedBreaker{scope: scope, breaker: breaker})
@@ -162,17 +173,17 @@ func (b *circuitBreaker) RecordFailure(isProbe bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if isProbe {
+		b.fastClosed.Store(false)
 		b.probeInFlight = false
 		b.state = breakerOpen
 		b.openedAt = b.now()
-		b.fastClosed.Store(false)
 		return
 	}
 	if b.state != breakerClosed {
 		return
 	}
-	b.consecutiveFailures++
 	b.fastClosed.Store(false)
+	b.consecutiveFailures++
 	if b.consecutiveFailures >= b.threshold {
 		b.state = breakerOpen
 		b.openedAt = b.now()

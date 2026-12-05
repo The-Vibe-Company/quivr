@@ -37,8 +37,9 @@ var ErrGRPCAddress = errors.New("weaviate_grpc_address must be a host and port")
 
 // grpcConnPool spreads calls round-robin across healthy connections.
 type grpcConnPool struct {
-	conns []*grpc.ClientConn
-	next  atomic.Uint64
+	conns       []*grpc.ClientConn
+	next        atomic.Uint64
+	lastProbeAt atomic.Pointer[time.Time]
 }
 
 func isUsableConn(conn *grpc.ClientConn) bool {
@@ -58,10 +59,17 @@ func (p *grpcConnPool) pickRoundRobin() *grpc.ClientConn {
 	return p.conns[start%uint64(n)]
 }
 
-// prepareProbe resets reconnect backoff across pooled connections so a
-// half-open breaker probe attempts an immediate dial instead of failing on a
-// cached TRANSIENT_FAILURE state.
+// prepareProbe gives half-open probes a chance to reconnect promptly. Each
+// pool resets backoff at most once per cooldown across all breaker scopes.
 func (p *grpcConnPool) prepareProbe(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	last := p.lastProbeAt.Load()
+	now := time.Now()
+	if (last != nil && now.Sub(*last) < defaultBreakerCooldown) || !p.lastProbeAt.CompareAndSwap(last, &now) {
+		return
+	}
 	for _, conn := range p.conns {
 		conn.ResetConnectBackoff()
 		conn.Connect()

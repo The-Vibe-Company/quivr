@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,6 +113,45 @@ func TestCircuitBreakerStateMachine(t *testing.T) {
 	b.RecordSuccess(probe)
 	if b.State() != breakerClosed || !b.fastClosed.Load() {
 		t.Fatalf("state=%v fastClosed=%v, want closed+fastClosed", b.State(), b.fastClosed.Load())
+	}
+}
+
+func TestScopedBreakerCachePreservesFailureState(t *testing.T) {
+	const capacity = 2048
+	var breakers circuitBreakers
+	scope := func(i int) breakerScope { return breakerScope{tenant: strconv.Itoa(i)} }
+	open := breakers.forScope(scope(0))
+	open.now = func() time.Time { return time.Time{} }
+	for range defaultBreakerThreshold {
+		open.RecordFailure(false)
+	}
+	var now time.Time
+	halfOpen := breakers.forScope(scope(1))
+	halfOpen.now = func() time.Time { return now }
+	for range defaultBreakerThreshold {
+		halfOpen.RecordFailure(false)
+	}
+	now = now.Add(defaultBreakerCooldown)
+	if allowed, probe := halfOpen.Allow(); !allowed || !probe {
+		t.Fatal("expected an in-flight half-open probe")
+	}
+	for i := 2; i <= capacity; i++ {
+		breakers.forScope(scope(i)).RecordFailure(false)
+	}
+
+	for i := 0; i <= 1; i++ {
+		if allowed, _ := breakers.forScope(scope(i)).Allow(); allowed {
+			t.Errorf("scope %d admitted a request after cache growth", i)
+		}
+	}
+	for i := 2; i <= capacity; i++ {
+		breaker := breakers.forScope(scope(i))
+		for range defaultBreakerThreshold - 1 {
+			breaker.RecordFailure(false)
+		}
+		if allowed, _ := breaker.Allow(); allowed {
+			t.Fatalf("scope %d lost its failure streak after cache growth", i)
+		}
 	}
 }
 

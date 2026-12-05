@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
@@ -524,15 +525,25 @@ func (s *Store) send(ctx context.Context, client *http.Client, method, path stri
 	req.Header.Set("Content-Type", "application/json")
 	res, err := client.Do(req)
 	if err != nil {
-		failure := errors.New("projection connection unavailable")
+		failure := errors.New("projection request failed")
 		if ctx.Err() != nil {
 			return 0, errors.Join(failure, ctx.Err())
+		}
+		// A response accompanying an error means the client refused a redirect.
+		if res != nil {
+			return 0, failure
 		}
 		var timeout net.Error
 		if errors.As(err, &timeout) && timeout.Timeout() {
 			return 0, errors.Join(failure, workqueue.DependencyTimeout)
 		}
-		return 0, errors.Join(failure, workqueue.DependencyUnavailable)
+		var op *net.OpError
+		if (errors.As(err, &op) && (op.Op == "dial" || op.Op == "connect" || op.Op == "proxyconnect")) ||
+			errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+			errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, errors.Join(failure, workqueue.DependencyUnavailable)
+		}
+		return 0, failure
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
@@ -542,7 +553,7 @@ func (s *Store) send(ctx context.Context, client *http.Client, method, path stri
 			return res.StatusCode, errors.Join(failure, workqueue.ProviderThrottled)
 		case http.StatusBadGateway, http.StatusServiceUnavailable:
 			return res.StatusCode, errors.Join(failure, workqueue.DependencyUnavailable)
-		case http.StatusGatewayTimeout:
+		case http.StatusRequestTimeout, http.StatusGatewayTimeout:
 			return res.StatusCode, errors.Join(failure, workqueue.DependencyTimeout)
 		}
 		return res.StatusCode, failure

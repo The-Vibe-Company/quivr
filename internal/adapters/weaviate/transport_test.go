@@ -1,13 +1,16 @@
 package weaviate_test
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/weaviate"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 func TestDefaultClientRetainsConnectionsForConcurrentIndexRequests(t *testing.T) {
@@ -57,6 +60,42 @@ func TestDefaultClientUsesCustomRoundTripper(t *testing.T) {
 	store := weaviate.New("http://index.test")
 	if err := store.Ready(t.Context()); err != nil || requests != 1 {
 		t.Fatalf("ready error=%v custom transport requests=%d, want one successful request", err, requests)
+	}
+}
+
+func TestStoreHTTPFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		err    error
+		want   workqueue.Congestion
+	}{
+		{name: "redirect refused", status: http.StatusFound},
+		{name: "client error", err: errors.New("invalid request")},
+		{name: "connection refused", err: syscall.ECONNREFUSED, want: workqueue.DependencyUnavailable},
+		{name: "connection reset", err: syscall.ECONNRESET, want: workqueue.DependencyUnavailable},
+		{name: "end of stream", err: io.EOF, want: workqueue.DependencyUnavailable},
+		{name: "request timeout", status: http.StatusRequestTimeout, want: workqueue.DependencyTimeout},
+		{name: "gateway timeout", status: http.StatusGatewayTimeout, want: workqueue.DependencyTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := weaviate.New("http://index.test")
+			store.Client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return &http.Response{
+					StatusCode: tc.status,
+					Header:     http.Header{"Location": []string{"http://other.test"}},
+					Body:       http.NoBody,
+				}, nil
+			})
+			err := store.Ready(t.Context())
+			var got workqueue.Congestion
+			if err == nil || errors.As(err, &got) != (tc.want != "") || got != tc.want {
+				t.Fatalf("Ready error=%v classified as %q, want an error with classification %q", err, got, tc.want)
+			}
+		})
 	}
 }
 
