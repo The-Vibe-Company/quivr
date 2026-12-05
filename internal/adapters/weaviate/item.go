@@ -169,6 +169,12 @@ func (s *Store) collectionSchemaLock(collection string) *semaphore.Weighted {
 	return sem
 }
 
+type projectionPropertyNames struct {
+	Properties []struct {
+		Name string `json:"name"`
+	} `json:"properties"`
+}
+
 // Reconcile additive schemas once per process, including concurrent creation.
 func (s *Store) ensureProperties(ctx context.Context, collection string, props []map[string]any) error {
 	s.metadataMu.Lock()
@@ -192,11 +198,7 @@ func (s *Store) ensureProperties(ctx context.Context, collection string, props [
 		return nil
 	}
 
-	var schema struct {
-		Properties []struct {
-			Name string `json:"name"`
-		} `json:"properties"`
-	}
+	var schema projectionPropertyNames
 	if _, err := s.call(ctx, "GET", "/v1/schema/"+collection, nil, &schema); err != nil {
 		return err
 	}
@@ -205,6 +207,7 @@ func (s *Store) ensureProperties(ctx context.Context, collection string, props [
 		present[p.Name] = true
 	}
 	prefix := collection + "/"
+	s.noteDisplaySchema(collection, present[displayPayload])
 	for _, p := range missing {
 		name := p["name"].(string)
 		if !present[name] {
@@ -236,6 +239,7 @@ type itemRow struct {
 	GenerationID string `json:"generationId"`
 	VersionID    string `json:"versionId"`
 	Text         string `json:"passageText"`
+	Display      string `json:"displayPayload"`
 	Additional   struct {
 		Score    *string  `json:"score"`
 		Distance *float64 `json:"distance"`
@@ -265,7 +269,9 @@ func (r itemRow) candidate(dense bool) content.Candidate {
 			score, _ = strconv.ParseFloat(*r.Additional.Score, 64)
 		}
 	}
-	return content.Candidate{SegmentID: r.SegmentID, GenerationID: r.GenerationID, VersionID: r.VersionID, Score: score}
+	c := content.Candidate{SegmentID: r.SegmentID, GenerationID: r.GenerationID, VersionID: r.VersionID, Score: score}
+	r.attachDisplay(&c)
+	return c
 }
 
 var queryBufPool = sync.Pool{
@@ -277,7 +283,7 @@ var queryBufPool = sync.Pool{
 
 const maxPooledQueryCap = 64 << 10
 
-func buildSearchRowsRequestBody(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool) []byte {
+func buildSearchRowsRequestBody(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...bool) []byte {
 	bufPtr := queryBufPool.Get().(*[]byte)
 	qb := (*bufPtr)[:0]
 	est := len("{Get{(") + len(collection) + branch.encodedLen() + order.encodedLen() + where.encodedLen() + 128
@@ -309,6 +315,10 @@ func buildSearchRowsRequestBody(ctx context.Context, collection string, branch s
 		qb = append(qb, ' ')
 		qb = append(qb, passageText...)
 	}
+	if len(display) > 0 && display[0] {
+		qb = append(qb, ' ')
+		qb = append(qb, displayPayload...)
+	}
 	qb = append(qb, " _additional{score distance}}}}"...)
 
 	body := make([]byte, 0, len(qb)+len(`{"query":""}`)+32)
@@ -323,7 +333,9 @@ func buildSearchRowsRequestBody(ctx context.Context, collection string, branch s
 	return body
 }
 
-func (s *Store) searchRows(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool) ([]itemRow, error) {
+func (s *Store) searchRows(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...bool) ([]itemRow, error) {
+	wantDisplay := len(display) > 0 && display[0]
+	text = text || wantDisplay
 	responseLimit := 2 << 20
 	if text {
 		// The bounded window can carry more text than a 128-row page.
@@ -338,12 +350,15 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 		if text {
 			fields = append(fields, passageText)
 		}
+		if wantDisplay {
+			fields = append(fields, displayPayload)
+		}
 		return s.grpcSearchRows(ctx, collection, branch, where, order, limit, fields, responseLimit, true)
 	}
 	if _, err := keywordOperator(branch.match); err != nil {
 		return nil, err
 	}
-	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text)
+	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text, wantDisplay)
 	client := s.Client
 	if _, bounded := ctx.Deadline(); bounded && client.Timeout != 0 {
 		// Search queries are already bounded by their caller. Keep the shared
@@ -1063,7 +1078,8 @@ func (s *jsonStream) decodeItemRow(wantItem, wantText bool, lastGenID *string) (
 		if err := s.expectByte(':'); err != nil {
 			return row, err
 		}
-		switch string(key) {
+		field := string(key)
+		switch field {
 		case "segmentId":
 			val, ok, err := s.readOptionalString()
 			if err != nil {
@@ -1108,14 +1124,18 @@ func (s *jsonStream) decodeItemRow(wantItem, wantText bool, lastGenID *string) (
 					return row, err
 				}
 			}
-		case passageText:
+		case passageText, displayPayload:
 			if wantText {
 				val, ok, err := s.readOptionalString()
 				if err != nil {
 					return row, err
 				}
 				if ok {
-					row.Text = val
+					if field == passageText {
+						row.Text = val
+					} else {
+						row.Display = val
+					}
 				}
 			} else {
 				if err := s.skipValue(0); err != nil {
@@ -2343,14 +2363,14 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	// from its prefix: the same candidates as a request per depth, in one
 	// round trip. A deeper request is made only when the ladder passes a
 	// full answer.
-	rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, fetched, true, false)
+	rows, err := s.searchRankedPassages(ctx, collection, branch, where, fetched)
 	if err != nil {
 		return nil, err
 	}
 	next := 0
 	for depth := startDepth; ; depth = min(maxDepth, depth*2) {
 		if depth > fetched && len(rows) == fetched {
-			if rows, err = s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false); err != nil {
+			if rows, err = s.searchRankedPassages(ctx, collection, branch, where, depth); err != nil {
 				return nil, err
 			}
 			fetched = depth
@@ -2375,7 +2395,7 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 	// A short group reply can represent a full page of passages; continue
 	// the ladder until enough versions are found or the budget is exhausted.
 	for ; ; depth = min(maxDepth, depth*2) {
-		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false)
+		rows, err := s.searchRankedPassages(ctx, collection, branch, where, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -2508,6 +2528,17 @@ func (s *Store) searchCollection(ctx context.Context, routes []retrieval.Route, 
 	})
 	if q.K > 0 && len(out) > q.K {
 		out = out[:q.K]
+	}
+	if len(out) > 0 {
+		for _, route := range routes {
+			g := route.Generation
+			if g.ItemKeywordsProjected {
+				if s.displayAvailable(ctx, g.Collection) {
+					s.loadCandidateDisplay(ctx, g.Collection, scope.Organization, out)
+				}
+				break
+			}
+		}
 	}
 	return out, nil
 }

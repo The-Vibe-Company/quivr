@@ -66,6 +66,7 @@ type Store struct {
 	vectorSchema       *semaphore.Weighted
 	metadataMu         sync.Mutex
 	metadataProperties map[string]bool
+	displaySchemaProbe map[string]time.Time
 	schemaSync         map[string]*semaphore.Weighted
 	metrics            atomic.Pointer[telemetry.DependencyMetrics]
 	// bulkWrites admits bulk-class gRPC batch writes; nil admits all.
@@ -776,7 +777,7 @@ func enrichedID(org, generation, segment, payloadSHA string) string {
 	return uuidOf(content.StableID("projection-embedding", org, generation, segment, payloadSHA))
 }
 
-var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, modalityProperty, regionLabelProperty}
+var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, displayPayload, modalityProperty, regionLabelProperty}
 
 type storedObject struct {
 	Properties map[string]any       `json:"properties"`
@@ -1174,7 +1175,7 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				// since; their immutable bytes stay as written.
 				tolerated := []string{modalitiesProperty}
 				if !item {
-					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty}
+					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty, displayPayload}
 				}
 				for _, key := range tolerated {
 					if stored.Properties[key] == nil {
@@ -1244,6 +1245,10 @@ func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, co
 		return err
 	}
 	metadata := projectionMetadata(g, v)
+	var display segmentDisplay
+	if g.ItemKeywordsProjected {
+		display = newSegmentDisplay(v, seg)
+	}
 	texts, _ := content.ProjectionText(v, seg, g.Fields)
 	objects := make([]projectionObject, 0, projectionBatch)
 	flush := func() error {
@@ -1259,7 +1264,11 @@ func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, co
 				return err
 			}
 		}
-		objects = append(objects, segmentAnchor(g, org, corpusID, namespace, v, seg, i, texts[i], metadata))
+		object := segmentAnchor(g, org, corpusID, namespace, v, seg, i, texts[i], metadata)
+		if g.ItemKeywordsProjected {
+			display.add(&object, g.ID, v, seg, i)
+		}
+		objects = append(objects, object)
 	}
 	if g.ItemKeywordsProjected {
 		objects = append(objects, itemAnchor(g, org, corpusID, namespace, v, seg, metadata))
@@ -1277,6 +1286,11 @@ func (s *Store) ensurePublishSchema(ctx context.Context, g content.Generation, a
 	}
 	if err := s.ensureItemSchema(ctx, g); err != nil {
 		return err
+	}
+	if g.ItemKeywordsProjected {
+		if err := s.ensureDisplaySchema(ctx, g.Collection); err != nil {
+			return err
+		}
 	}
 	return s.ensureMetadata(ctx, g)
 }

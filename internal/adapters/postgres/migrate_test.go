@@ -85,7 +85,9 @@ FROM pg_index i WHERE i.indexrelid=to_regclass($1)`, name).Scan(&oid, &valid, &d
 			if err := postgres.EnsureIndexes(ctx, pool); err != nil {
 				t.Fatal(err)
 			}
+			const coveringDefinition = "CREATE INDEX serving_record_versions ON public.record_versions USING btree (organization, id) INCLUDE (record_id, slot, baseline_ready, quarantined)"
 			oid, rebuildOID := segmentIndex(), rebuildIndex()
+			coveringOID := index("serving_record_versions", coveringDefinition)
 			bootstrap()
 			if err := postgres.EnsureIndexes(ctx, pool); err != nil {
 				t.Fatal(err)
@@ -97,7 +99,18 @@ FROM pg_index i WHERE i.indexrelid=to_regclass($1)`, name).Scan(&oid, &valid, &d
 				t.Fatalf("rerun rebuilt current-version index: OID %d became %d", rebuildOID, got)
 			}
 
+			if got := index("serving_record_versions", coveringDefinition); got != coveringOID {
+				t.Fatalf("rerun rebuilt covering index: OID %d became %d", coveringOID, got)
+			}
 			if !upgraded {
+				const incorrectCover = "CREATE INDEX serving_record_versions ON public.record_versions USING btree (organization, id) INCLUDE (record_id, slot, baseline_ready)"
+				if _, err := pool.Exec(ctx, "DROP INDEX serving_record_versions; "+incorrectCover); err != nil {
+					t.Fatal(err)
+				}
+				if err := postgres.EnsureIndexes(ctx, pool); !errors.Is(err, postgres.ErrIndexConflict) {
+					t.Fatalf("wrong INCLUDE columns: want an index definition conflict, got %v", err)
+				}
+				index("serving_record_versions", incorrectCover)
 				return
 			}
 			if _, err := pool.Exec(ctx, "DROP INDEX segments_by_segmentation"); err != nil {
