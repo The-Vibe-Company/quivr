@@ -944,6 +944,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         resolved = infrastructure.resolve(profile="small", environ={})
         image = resolved["weaviate"]["image"]
+        if ":1.40.8@sha256:" not in image:
+            raise MeasurementError("infrastructure did not resolve pinned Weaviate 1.40.8")
         report["image"] = image
         report["dataset"] = dataset_manifest(args.objects)
 

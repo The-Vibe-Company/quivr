@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -114,7 +115,7 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 
 	// 2. After the server upgrade, reconcile the existing ACORN index in place.
 	mu.Lock()
-	version = "1.41.1"
+	version = "1.40.8"
 	mu.Unlock()
 	optIn := weaviate.New(server.URL)
 	optIn.DefaultIndex = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 200, EF: 128}
@@ -178,5 +179,35 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 	mu.Unlock()
 	if _, hasEF := namedCfg["ef"]; hasEF {
 		t.Fatalf("after ef=0 reset: cfg=%v; want ef override removed", namedCfg)
+	}
+
+	// An existing PathSeer graph proves support even when metadata is unavailable.
+	mu.Lock()
+	version = ""
+	mu.Unlock()
+	added := gen
+	added.Spaces = append([]content.GenerationSpace{{ID: "example.added@1", Metric: "cosine"}}, gen.Spaces...)
+	reloaded := weaviate.New(server.URL)
+	if _, err := reloaded.Search(context.Background(), []retrieval.Route{{CorpusID: "c1", Generation: added}}, scope,
+		retrieval.Request{Query: "test", Mode: "semantic", Space: space, Vector: []float32{1, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	configs := schema["vectorConfig"].(map[string]any)
+	addedCfg := configs[reloaded.VectorName(added, "example.added@1")].(map[string]any)["vectorIndexConfig"].(map[string]any)
+	mu.Unlock()
+	if addedCfg["filterStrategy"] != "pathseer" {
+		t.Fatalf("new graph in a PathSeer collection: %v", addedCfg)
+	}
+
+	// Centering is immutable. Reject drift in the stored graph format.
+	mu.Lock()
+	configs[vecName].(map[string]any)["vectorIndexConfig"].(map[string]any)["rq"].(map[string]any)["centering"] = false
+	mu.Unlock()
+	drifted := weaviate.New(server.URL)
+	_, err := drifted.Search(context.Background(), []retrieval.Route{{CorpusID: "c1", Generation: gen}}, scope,
+		retrieval.Request{Query: "test", Mode: "semantic", Space: space, Vector: []float32{1, 0}})
+	if err == nil || !strings.Contains(err.Error(), "requires centered RQ-4") {
+		t.Fatalf("search on a non-centered RQ-4 graph: %v", err)
 	}
 }

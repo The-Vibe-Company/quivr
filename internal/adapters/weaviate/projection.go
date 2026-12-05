@@ -341,6 +341,12 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		configs = map[string]any{}
 	}
 	var filterStrategy string
+	for _, raw := range configs {
+		if hnswQueryConfig(raw)["filterStrategy"] == filterPathseer {
+			filterStrategy = filterPathseer
+			break
+		}
+	}
 	changed := false
 	rescoreSettings := map[string]*content.VectorIndex{}
 	querySettings := map[string]*content.VectorIndex{}
@@ -364,7 +370,11 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 				querySettings[name] = index
 			}
 		} else {
-			if rq, limit, ok := rqSetting(configs[name], index); ok && tuneRescore {
+			rq, limit, rqMatches := rqSetting(raw, index)
+			if index != nil && index.Quantization == content.QuantizationRQ4 && !rqMatches {
+				return errors.New("projection named vector requires centered RQ-4")
+			}
+			if rqMatches && tuneRescore {
 				rescoreSettings[name] = index
 				if rq["rescoreLimit"] != float64(limit) {
 					rq["rescoreLimit"] = limit
@@ -603,6 +613,10 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 		rq, wantRescore, checkRescore := rqSetting(existing.VectorConfig[legacyVector], s.DefaultIndex)
 		needRescore := checkRescore && rq["rescoreLimit"] != float64(wantRescore)
 		cfg := hnswQueryConfig(existing.VectorConfig[legacyVector])
+		existingRQ, _ := cfg["rq"].(map[string]any)
+		if s.DefaultIndex != nil && s.DefaultIndex.Quantization == content.QuantizationRQ4 && existingRQ["bits"] == float64(4) && !checkRescore {
+			return errors.New("projection legacy vector requires centered RQ-4")
+		}
 		needQuerySettings := cfg != nil && s.DefaultIndex != nil && !hnswQuerySettingsMatch(cfg, s.DefaultIndex)
 		var filterStrategy string
 		if cfg["filterStrategy"] == filterAcorn {

@@ -67,8 +67,8 @@ const (
 
 // VectorIndex is how the search index stores one space's vectors: an HNSW
 // graph over vectors compressed by Quantization. A compressed index keeps
-// the full-precision vectors on disk. A rescore limit of -1 uses Weaviate's
-// automatic limit. Zero disables RQ-8 and RQ-4 rescoring or uses the historical
+// the full-precision vectors on disk. A rescore limit of -1 rescores the whole
+// candidate shortlist. Zero disables RQ-8 and RQ-4 rescoring or uses the historical
 // RQ-1 rescore default. EF sets HNSW query-time ef. Zero uses
 // the index default and -1 selects dynamic ef. DynamicEFMin, DynamicEFMax,
 // and DynamicEFFactor configure how Weaviate derives ef from the query limit.

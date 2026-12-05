@@ -154,7 +154,7 @@
       "restart": "unless-stopped"
     },
     "weaviate": {
-      "image": "cr.weaviate.io/semitechnologies/weaviate:1.41.1@sha256:a62665bb036f04e23fbc49689e068896e7162e35419d700b955469916ed386eb",
+      "image": "cr.weaviate.io/semitechnologies/weaviate:1.40.8@sha256:eafe08f9f61a38a735d339da0159da51f1188ad19216602a0b8e200096abe118",
       "hostname": "quivr-index",
       "environment": {
         "AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED": "true",
