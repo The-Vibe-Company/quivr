@@ -31,7 +31,8 @@ import (
 // Reading a snapshot that is missing or old refreshes it in the background,
 // at most once at a time per process and per Corpus across processes.
 const (
-	facetExactAttempt = time.Second
+	facetExactAttempt   = time.Second
+	facetSampleDeadline = 5 * time.Minute
 	// About this many Records are counted in a sample.
 	facetSampleRecords = 15000
 	// A snapshot keeps this many values of a field, and days of a date field.
@@ -46,11 +47,10 @@ const (
 	// to a short back-off so transient failures recover promptly.
 	// A snapshot counts all modalities in one statement. Bound its MVCC
 	// snapshot lifetime independently of the request-path sample timeout.
-	facetSnapshotStatementDeadline = 5 * time.Minute
-	facetSnapshotDeadline          = 5 * time.Second
-	facetSnapshotLease             = facetSnapshotDeadline + time.Minute
-	facetSnapshotFailBackoff       = 30 * time.Second
-	facetSnapshotWorkMem           = "64MB"
+	facetSnapshotDeadline    = 2 * time.Minute
+	facetSnapshotLease       = facetSnapshotDeadline + time.Minute
+	facetSnapshotFailBackoff = 30 * time.Second
+	facetSnapshotWorkMem     = "64MB"
 	// Record IDs are this prefix and a SHA-256 in hex: a range of IDs is a
 	// uniform sample, read from the catalog index.
 	recordIDPrefix = "record_"
@@ -552,7 +552,7 @@ func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.Fac
 		bound = int(math.Ceil(float64(facetSampleRecords) * span / 256 / float64(probe)))
 	}
 	// The rest of the request's time bounds the count on the server too.
-	limit := facetSnapshotStatementDeadline
+	limit := facetSampleDeadline
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = time.Until(deadline)
 	}
