@@ -73,37 +73,47 @@ migration.
 
 ## Upgrade the search database
 
-The template pins Weaviate 1.39.14 by digest. Existing 1.37.15 data needs no
-Quivr rebuild or re-ingestion when following the [upstream upgrade route](https://docs.weaviate.io/deploy/migration):
-back up the volume, pause writes, upgrade one minor at a time, then resume writes.
+The template pins Weaviate 1.40.8 by digest. Follow the
+[upstream upgrade route](https://docs.weaviate.io/deploy/migration) to keep the
+existing search data. Back up the volume, pause writes, upgrade one minor at
+a time, then resume writes.
 Keep the same `/var/lib/weaviate` volume and `CLUSTER_HOSTNAME` at every step.
 Before each clean shutdown, check `/v1/.well-known/ready` and
 `/v1/cluster/statistics`: there must be one node and top-level `synchronized: true`.
 Stop if a deployment is killed or runs out of memory instead of shutting down cleanly.
 
-For a 1.37 deployment, temporarily set the service image to
-`cr.weaviate.io/semitechnologies/weaviate:1.38.20@sha256:d23d7bb6242026106ee1ec5aefdbb6a867e260ff171cedc9c3af55c9688e30f6`
-and redeploy. Wait for readiness and synchronized metadata, then deploy the
-1.39.14 image from `deploy/infrastructure.json` on that same volume. Check `/v1/meta` for the
-expected version and exercise lexical, semantic and hybrid search before resuming
-writes. Recover from the pre-upgrade backup if needed; do not assume a newer
-volume can be downgraded safely. Preview drop-vector-index functionality in
-1.39 is not enabled by this template. Index types and compression are unchanged.
+Use the pinned intermediate images in [the upgrade check](../../scripts/weaviate_upgrade.py).
+A 1.37 deployment must run 1.38.20 and then 1.39.14 before deploying the
+1.40.8 image from `deploy/infrastructure.json`. A 1.39 deployment can go directly
+to 1.40.8. Check `/v1/meta` at each step. After the final step, exercise lexical,
+semantic and hybrid search before resuming writes. Recover from the pre-upgrade
+backup if needed. A newer volume may be incompatible with an older server.
+
+Restart the Quivr API and workers after the final Weaviate server is healthy
+to clear cached vector settings. Quivr reconciles the legacy HNSW index at
+bootstrap and named HNSW indexes on first use. It updates ACORN to PathSeer
+in place after confirming support and keeps ACORN on older servers or when
+support is uncertain. Existing vector compression stays in place, and RQ-8
+is the default for new indexes.
+Filtered Catalog browsing falls back to PostgreSQL for older collections
+created without `indexNullState`. To use the Weaviate browse index for that
+data, populate a new collection with null indexing enabled and route the
+projection to it. The image upgrade preserves the old collection's schema.
 
 Set Weaviate overrides in the [shared declaration profile](../infrastructure.md),
 then apply and redeploy; avoid a separate set of hand-edited service variables:
 
 | Variable | Purpose |
 | --- | --- |
-| `RAFT_BOOTSTRAP_TIMEOUT` | Seconds allowed to bootstrap/rejoin while loading the database. The pinned 1.39.14 default is **600 s**; increase it if index loading needs longer, and allow the deployment's startup deadline to cover it. |
+| `RAFT_BOOTSTRAP_TIMEOUT` | Seconds allowed to bootstrap/rejoin while loading the database. The `small` profile defaults to **600 s** and the `large` profile to **3600 s**. Increase the timeout if index loading needs longer and allow the deployment's startup deadline to cover it. |
 | `GOMEMLIMIT` | Go runtime soft memory limit, for example `3GiB` on a 4 GiB service. Budget the Go runtime separately from index file cache: the large profile uses `16GiB` within 64 GB. This does not bound total RSS. |
 
-The [pinned configuration source](https://github.com/weaviate/weaviate/blob/v1.39.14/usecases/config/environment.go)
+The [pinned configuration source](https://github.com/weaviate/weaviate/blob/v1.40.8/usecases/config/environment.go)
 still honors deprecated `HNSW_STARTUP_WAIT_FOR_VECTOR_CACHE`; leave it unset so
 shard loading determines prefill behavior. Startup prefill does not keep BM25 and object pages resident after idle periods. The [shared memory profile](../infrastructure.md#profiles) reserves file-cache room; verify RAM and random-read IOPS for your data. `ASYNC_INDEXING_BATCH_SIZE` was removed.
-The 1.38–1.39 release-note review found no required Quivr schema migration:
-1.39.1's auto-schema named-vector default does not apply because Quivr disables
-auto-schema and declares named vectors explicitly. See [memory sizing](https://docs.weaviate.io/weaviate/concepts/resources).
+Quivr disables auto-schema and declares named vectors explicitly, so the
+1.40 removal of the server-wide default vectorizer has no effect on Quivr
+collections. See [memory sizing](https://docs.weaviate.io/weaviate/concepts/resources).
 
 Webhook delivery and the RSS connector refuse private and internal addresses
 (checked after DNS resolution, so Railway's private network is unreachable

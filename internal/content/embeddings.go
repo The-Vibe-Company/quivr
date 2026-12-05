@@ -46,10 +46,11 @@ type RegisteredSpace struct {
 	Index *VectorIndex
 }
 
-// Quantizations of a vector index: 8-bit or 1-bit rotational quantization,
-// or full-precision vectors only.
+// Quantizations of a vector index: 8-bit, centered 4-bit, or 1-bit
+// rotational quantization, or full-precision vectors only.
 const (
 	QuantizationRQ8  = "rq-8"
+	QuantizationRQ4  = "rq-4"
 	QuantizationRQ1  = "rq-1"
 	QuantizationNone = "none"
 )
@@ -57,7 +58,7 @@ const (
 // MaxVectorIndexEF bounds HNSW query-time ef and its dynamic settings.
 const MaxVectorIndexEF = 4096
 
-// These defaults match the HNSW query settings in Weaviate 1.39.
+// These defaults match the HNSW query settings in Weaviate.
 const (
 	DefaultDynamicEFMin    = 100
 	DefaultDynamicEFMax    = 500
@@ -67,8 +68,8 @@ const (
 // VectorIndex is how the search index stores one space's vectors: an HNSW
 // graph over vectors compressed by Quantization. A compressed index keeps
 // the full-precision vectors on disk. A rescore limit of -1 rescores the whole
-// candidate shortlist. Zero disables RQ-8 rescoring or uses Weaviate's RQ-1
-// rescore default. EF sets HNSW query-time ef. Zero uses
+// candidate shortlist. Zero disables RQ-8 and RQ-4 rescoring or uses the historical
+// RQ-1 rescore default. EF sets HNSW query-time ef. Zero uses
 // the index default and -1 selects dynamic ef. DynamicEFMin, DynamicEFMax,
 // and DynamicEFFactor configure how Weaviate derives ef from the query limit.
 // Zero uses the index default for each dynamic setting.
@@ -92,9 +93,9 @@ var DefaultVectorIndex = VectorIndex{Quantization: QuantizationRQ8, RescoreLimit
 // Validate checks quantization, rescoring, and HNSW query settings.
 func (x VectorIndex) Validate() error {
 	switch x.Quantization {
-	case QuantizationRQ8, QuantizationRQ1, QuantizationNone:
+	case QuantizationRQ8, QuantizationRQ4, QuantizationRQ1, QuantizationNone:
 	default:
-		return fmt.Errorf("quantization must be %s, %s or %s", QuantizationRQ8, QuantizationRQ1, QuantizationNone)
+		return fmt.Errorf("quantization must be %s, %s, %s or %s", QuantizationRQ8, QuantizationRQ4, QuantizationRQ1, QuantizationNone)
 	}
 	if x.RescoreLimit < -1 {
 		return errors.New("rescore_limit must be -1 (automatic), 0, or positive")

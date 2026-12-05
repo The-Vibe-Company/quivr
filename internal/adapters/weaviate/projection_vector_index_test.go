@@ -26,6 +26,7 @@ func TestVectorNamesFromV211(t *testing.T) {
 		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"rq-8"}}]}`, "s_f3e618503db3ff7d92bfc45b"},
 		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"rq-8","rescore_limit":64,"ef":256}}]}`, "s_12c2659a5265a18dc19f5fb0"},
 		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"rq-1","rescore_limit":64}}]}`, "s_4a48d5b6f77fe9cf6891ed58"},
+		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"rq-4","initial_rescore_limit":40}}]}`, "s_a99688cff84ec8868896220f"},
 		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"none"}}]}`, "s_274df7db4395c5dfa509cc0f"},
 		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"rq-8","initial_rescore_limit":-1}}]}`, "s_f3e618503db3ff7d92bfc45b"},
 	} {

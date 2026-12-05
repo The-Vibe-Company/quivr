@@ -53,7 +53,7 @@
       }
     },
     "weaviate": {
-      "image": "cr.weaviate.io/semitechnologies/weaviate:1.39.14@sha256:6b66785a400f6e458cbc201aa18309d798008def5a7d6ab13a97cac6c3ada5ac",
+      "image": "cr.weaviate.io/semitechnologies/weaviate:1.40.8@sha256:eafe08f9f61a38a735d339da0159da51f1188ad19216602a0b8e200096abe118",
       "environment": {
         "AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED": "true",
         "AUTOSCHEMA_ENABLED": "false",
