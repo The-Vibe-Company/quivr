@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 )
 
 var ErrVersionMetadataCompactionDisabled = errors.New("version metadata compaction is disabled")
@@ -29,28 +30,16 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
-	if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout='250ms'; SET LOCAL statement_timeout='5s'`); err != nil {
-		return 0, err
-	}
 	var organization, after string
-	err = tx.QueryRow(ctx, `SELECT organization,version_id FROM version_metadata_compaction
- WHERE singleton AND enabled FOR UPDATE`).Scan(&organization, &after)
+	err := s.Pool.QueryRow(ctx, `SELECT organization,version_id FROM version_metadata_compaction
+ WHERE singleton AND enabled`).Scan(&organization, &after)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrVersionMetadataCompactionDisabled
 	}
 	if err != nil {
 		return 0, err
 	}
-	rows, err := tx.Query(ctx, `SELECT organization,id,
+	rows, err := s.Pool.Query(ctx, `SELECT organization,id,
  CASE WHEN provenance_blob_id IS NULL AND octet_length(provenance::text) BETWEEN $3 AND $4 THEN provenance::text END,
  CASE WHEN extensions_blob_id IS NULL AND octet_length(extensions::text) BETWEEN $3 AND $4 THEN extensions::text END
  FROM record_versions WHERE (organization,id)>($1,$2) ORDER BY organization,id LIMIT $5`,
@@ -71,18 +60,77 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 	if err != nil {
 		return 0, err
 	}
-	// Reuse objects for equal bytes across this page. A failed transaction
-	// can leave an immutable object, and retrying Put is safe for its SHA-256.
-	pending := map[string]content.Blob{}
+	// JSONB emitted the canonical spelling in the page read. Compact it and
+	// prove each distinct object before acquiring the checkpoint row lock.
+	type object struct {
+		org, id, sha string
+		raw          []byte
+		blob         content.Blob
+	}
+	objects := make(map[string]*object)
 	for i := range candidates {
 		c := &candidates[i]
-		c.metadata, err = offloadVersionMetadata(ctx, tx, s.Blobs, c.org, c.provenance, c.extensions, pending)
-		if err != nil {
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
+		for j, input := range [][]byte{c.provenance, c.extensions} {
+			raw, err := compactVersionMetadata(input)
+			if err != nil {
+				return 0, err
 			}
-			return 0, err
+			if raw == nil {
+				continue
+			}
+			sha := content.Hash(raw)
+			id := content.StableID("blob", c.org, sha)
+			obj := objects[id]
+			if obj == nil {
+				obj = &object{org: c.org, id: id, sha: sha, raw: raw}
+				objects[id] = obj
+			}
+			if j == 0 {
+				c.metadata.provenance.blob = &obj.blob
+			} else {
+				c.metadata.extensions.blob = &obj.blob
+			}
 		}
+	}
+	const concurrentObjects = 16
+	group, uploadCtx := errgroup.WithContext(ctx)
+	group.SetLimit(concurrentObjects)
+	for _, obj := range objects {
+		group.Go(func() error {
+			if err := uploadCtx.Err(); err != nil {
+				return err
+			}
+			var err error
+			obj.blob, err = storeVersionMetadataBlob(uploadCtx, s.Pool, s.Blobs, obj.org, obj.id, obj.sha, obj.raw)
+			return err
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return 0, err
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
+	if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout='250ms'; SET LOCAL statement_timeout='5s'`); err != nil {
+		return 0, err
+	}
+	var currentOrg, currentAfter string
+	err = tx.QueryRow(ctx, `SELECT organization,version_id FROM version_metadata_compaction
+ WHERE singleton AND enabled FOR UPDATE`).Scan(&currentOrg, &currentAfter)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrVersionMetadataCompactionDisabled
+	}
+	if err != nil {
+		return 0, err
+	}
+	if currentOrg != organization || currentAfter != after {
+		return 0, fmt.Errorf("version metadata checkpoint changed during compaction: %w", content.ErrConflict)
 	}
 	// Candidates are already ordered by Organization. Acquire catalog rows in
 	// the same hash order as publication before updating any Version tuples.
