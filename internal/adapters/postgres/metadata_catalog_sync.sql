@@ -169,17 +169,28 @@ BEGIN
             ), missing_fields AS (
                 SELECT DISTINCT m.field FROM members m
                 WHERE NOT EXISTS (SELECT FROM facet_fields f WHERE (f.scope_id,f.field)=(sid,m.field))
+            ), numbered_fields AS MATERIALIZED (
+                SELECT COALESCE((SELECT max(field_id)::integer FROM facet_fields WHERE scope_id=sid),-32769)
+                        +row_number() OVER (ORDER BY field) AS field_id,field
+                FROM missing_fields
+            ), capacity AS (
+                SELECT COALESCE(max(field_id)<=32767,true) AS fits FROM numbered_fields
+            ), unavailable_scope AS (
+                -- Enforce the dictionary's capacity before casting IDs.
+                -- The source projection and its legacy writes can continue.
+                UPDATE facet_scopes SET compact_unavailable=true
+                WHERE scope_id=sid AND NOT (SELECT fits FROM capacity)
             ), inserted_fields AS (
                 INSERT INTO facet_fields (scope_id,field_id,field)
-                SELECT sid,COALESCE((SELECT max(field_id)::integer FROM facet_fields WHERE scope_id=sid),-32769)
-                           +row_number() OVER (ORDER BY field),field FROM missing_fields
+                SELECT sid,field_id,field FROM numbered_fields WHERE (SELECT fits FROM capacity)
                 RETURNING field_id,field
             ), fields AS MATERIALIZED (
                 SELECT field_id,field FROM facet_fields WHERE scope_id=sid
                 UNION ALL SELECT field_id,field FROM inserted_fields
             ), missing_values AS (
                 SELECT DISTINCT f.field_id,m.value FROM members m JOIN fields f USING (field)
-                WHERE NOT EXISTS (SELECT FROM facet_values d WHERE (d.scope_id,d.field_id,d.value)=(sid,f.field_id,m.value))
+                WHERE (SELECT fits FROM capacity)
+                  AND NOT EXISTS (SELECT FROM facet_values d WHERE (d.scope_id,d.field_id,d.value)=(sid,f.field_id,m.value))
             ), inserted_values AS (
                 INSERT INTO facet_values (scope_id,field_id,val_id,value,date_epoch_ms)
                 SELECT sid,field_id,
@@ -195,6 +206,7 @@ BEGIN
             SELECT sid,d.field_id,d.val_id,m.version_int
             FROM members m JOIN fields f USING (field)
             JOIN dictionary d ON (d.field_id,d.value)=(f.field_id,m.value)
+            WHERE (SELECT fits FROM capacity)
             ORDER BY d.field_id,d.val_id,m.version_int
             ON CONFLICT (scope_id,field_id,val_id,version_int) DO NOTHING;
             IF TG_OP = 'UPDATE' THEN
@@ -204,9 +216,8 @@ BEGIN
                                   WHERE (p.scope_id,p.field_id,p.val_id)=(sid,d.field_id,d.val_id));
             END IF;
         EXCEPTION WHEN numeric_value_out_of_range THEN
-            -- A pinned Generation can outgrow the compact ID space. Keep
-            -- publication running and fence this scope out of compact reads.
-            -- The subtransaction rolls back any partial dictionary changes.
+            -- Value IDs also have a fixed width. Roll back this batch of
+            -- compact writes and keep publishing through the fallback path.
             UPDATE facet_scopes SET compact_unavailable=true WHERE scope_id=sid;
         END;
     END LOOP;

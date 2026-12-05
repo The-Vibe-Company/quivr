@@ -14,8 +14,8 @@ CREATE TABLE facet_scopes (
 
 CREATE TABLE facet_fields (
     scope_id integer NOT NULL,
-    -- Synchronization uses the full signed range. A scope that exhausts it
-    -- falls back to legacy or JSON reads and continues accepting metadata.
+    -- Synchronization checks the signed capacity before allocating a batch
+    -- of field IDs. Exhausted scopes keep publishing and use fallback reads.
     field_id smallint NOT NULL,
     field text NOT NULL,
     PRIMARY KEY (scope_id, field_id),
