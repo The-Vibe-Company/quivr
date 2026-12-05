@@ -31,9 +31,12 @@ func (s *Store) grpcPooled() *grpcPooledClient {
 	return nil
 }
 
-func (s *Store) grpcBreaker() *circuitBreaker {
+func (s *Store) grpcBreaker(ctx context.Context, collection, operation string) *circuitBreaker {
 	if pooled := s.grpcPooled(); pooled != nil {
-		return pooled.breaker
+		return pooled.breakers.forScope(breakerScope{
+			collection: collection, tenant: tenantFrom(ctx), operation: operation,
+			bulk: workqueue.Class(ctx) == workqueue.Bulk,
+		})
 	}
 	return nil
 }
@@ -403,7 +406,7 @@ func (s *Store) grpcSearch(ctx context.Context, request *pb.SearchRequest, opera
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, fmt.Errorf("projection query aborted: %w", ctxErr)
 	}
-	breaker := s.grpcBreaker()
+	breaker := s.grpcBreaker(ctx, request.Collection, operation)
 	var isProbe bool
 	if breaker != nil {
 		var allowed bool
@@ -434,7 +437,7 @@ func (s *Store) grpcSearch(ctx context.Context, request *pb.SearchRequest, opera
 	defer cancel()
 	if isProbe {
 		if pooled := s.grpcPooled(); pooled != nil {
-			pooled.pool.prepareProbe(rpcCtx)
+			pooled.requestPool(rpcCtx, pb.Weaviate_Search_FullMethodName).prepareProbe(rpcCtx)
 		}
 	}
 	reply, callErr := s.grpc.Search(rpcCtx, request, grpc.MaxCallRecvMsgSize(responseLimit))

@@ -2,6 +2,7 @@ package weaviate
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/The-Vibe-Company/quivr/internal/outbound"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 const (
@@ -33,9 +35,7 @@ const (
 
 var ErrGRPCAddress = errors.New("weaviate_grpc_address must be a host and port")
 
-// grpcConnPool spreads every call round-robin across its healthy
-// connections, so bulk BatchObjects streams never share one connection's
-// HTTP/2 flow-control window with every live search.
+// grpcConnPool spreads calls round-robin across healthy connections.
 type grpcConnPool struct {
 	conns []*grpc.ClientConn
 	next  atomic.Uint64
@@ -86,15 +86,33 @@ func (p *grpcConnPool) NewStream(ctx context.Context, desc *grpc.StreamDesc, met
 type grpcPooledClient struct {
 	pb.WeaviateClient
 	pool      *grpcConnPool
-	breaker   *circuitBreaker
+	bulkPool  *grpcConnPool
+	breakers  circuitBreakers
 	authMD    metadata.MD
 	closeOnce sync.Once
 }
 
+func (c *grpcPooledClient) requestPool(ctx context.Context, method string) *grpcConnPool {
+	if method != pb.Weaviate_Search_FullMethodName || workqueue.Class(ctx) == workqueue.Bulk {
+		return c.bulkPool
+	}
+	return c.pool
+}
+
+func (c *grpcPooledClient) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	return c.requestPool(ctx, method).Invoke(ctx, method, args, reply, opts...)
+}
+
+func (c *grpcPooledClient) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	return c.requestPool(ctx, method).NewStream(ctx, desc, method, opts...)
+}
+
 func (c *grpcPooledClient) close() {
 	c.closeOnce.Do(func() {
-		for _, conn := range c.pool.conns {
-			_ = conn.Close()
+		for _, pool := range []*grpcConnPool{c.pool, c.bulkPool} {
+			for _, conn := range pool.conns {
+				_ = conn.Close()
+			}
 		}
 	})
 }
@@ -122,6 +140,27 @@ func NewWithTransport(endpoint, grpcAddress string, settings outbound.TLS, apiKe
 		return nil, nil, ErrGRPCAddress
 	}
 	target := "dns:///" + grpcAddress
+	readPool, err := newGRPCConnPool(target, config)
+	if err != nil {
+		return nil, nil, err
+	}
+	bulkPool, err := newGRPCConnPool(target, config)
+	if err != nil {
+		for _, conn := range readPool.conns {
+			_ = conn.Close()
+		}
+		return nil, nil, err
+	}
+	client := &grpcPooledClient{pool: readPool, bulkPool: bulkPool}
+	if store.apiKey != "" {
+		client.authMD = metadata.Pairs("authorization", "Bearer "+store.apiKey)
+	}
+	client.WeaviateClient = pb.NewWeaviateClient(client)
+	store.grpc = client
+	return store, func() { store.Close(); client.close() }, nil
+}
+
+func newGRPCConnPool(target string, config *tls.Config) (*grpcConnPool, error) {
 	conns := make([]*grpc.ClientConn, 0, defaultGRPCPoolSize)
 	for range defaultGRPCPoolSize {
 		transport := insecure.NewCredentials()
@@ -152,22 +191,10 @@ func NewWithTransport(endpoint, grpcAddress string, settings outbound.TLS, apiKe
 			for _, openConn := range conns {
 				_ = openConn.Close()
 			}
-			return nil, nil, ErrGRPCAddress
+			return nil, ErrGRPCAddress
 		}
 		conn.Connect()
 		conns = append(conns, conn)
 	}
-	pool := &grpcConnPool{conns: conns}
-	var authMD metadata.MD
-	if store.apiKey != "" {
-		authMD = metadata.Pairs("authorization", "Bearer "+store.apiKey)
-	}
-	client := &grpcPooledClient{
-		WeaviateClient: pb.NewWeaviateClient(pool),
-		pool:           pool,
-		breaker:        newCircuitBreaker(defaultBreakerThreshold, defaultBreakerCooldown, nil),
-		authMD:         authMD,
-	}
-	store.grpc = client
-	return store, func() { store.Close(); client.close() }, nil
+	return &grpcConnPool{conns: conns}, nil
 }

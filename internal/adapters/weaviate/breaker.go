@@ -1,6 +1,7 @@
 package weaviate
 
 import (
+	"container/list"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -8,6 +9,48 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
+
+// Keep failure state local to a collection, tenant and operation. The
+// bounded cache lets retired generations age out without taking healthy
+// tenants' circuits down with them.
+type breakerScope struct {
+	collection string
+	tenant     string
+	operation  string
+	bulk       bool
+}
+
+type scopedBreaker struct {
+	scope   breakerScope
+	breaker *circuitBreaker
+}
+
+type circuitBreakers struct {
+	mu      sync.Mutex
+	entries map[breakerScope]*list.Element
+	recent  list.List
+}
+
+func (b *circuitBreakers) forScope(scope breakerScope) *circuitBreaker {
+	const maxScopes = 2048
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if entry := b.entries[scope]; entry != nil {
+		b.recent.MoveToFront(entry)
+		return entry.Value.(scopedBreaker).breaker
+	}
+	if b.entries == nil {
+		b.entries = make(map[breakerScope]*list.Element)
+	}
+	if len(b.entries) == maxScopes {
+		oldest := b.recent.Back()
+		delete(b.entries, oldest.Value.(scopedBreaker).scope)
+		b.recent.Remove(oldest)
+	}
+	breaker := newCircuitBreaker(defaultBreakerThreshold, defaultBreakerCooldown, nil)
+	b.entries[scope] = b.recent.PushFront(scopedBreaker{scope: scope, breaker: breaker})
+	return breaker
+}
 
 const (
 	defaultBreakerThreshold = 5
@@ -25,8 +68,7 @@ const (
 	breakerHalfOpen
 )
 
-// circuitBreaker is a generic consecutive-failure circuit breaker owned per
-// pooled gRPC client (one instance per Store created by NewWithTransport).
+// circuitBreaker tracks consecutive failures within one request scope.
 // In the healthy closed state, Allow and RecordSuccess use a lock-free atomic
 // fast path. Once open, requests fast-fail with ErrCircuitOpen until cooldown
 // elapses, at which point half-open admits exactly one probe.

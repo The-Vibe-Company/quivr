@@ -20,6 +20,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/outbound"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 )
 
 func TestCircuitBreakerStateMachine(t *testing.T) {
@@ -116,13 +117,17 @@ func TestCircuitBreakerStateMachine(t *testing.T) {
 
 type controllableGRPCServer struct {
 	pb.UnimplementedWeaviateServer
-	hits    atomic.Int64
-	entered chan struct{}
-	release chan struct{}
+	hits          atomic.Int64
+	entered       chan struct{}
+	release       chan struct{}
+	timeoutTenant string
 }
 
 func (s *controllableGRPCServer) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchReply, error) {
 	s.hits.Add(1)
+	if s.timeoutTenant != "" && req.GetTenant() == s.timeoutTenant {
+		return nil, status.Error(codes.DeadlineExceeded, "injected tenant timeout")
+	}
 	if slices.Contains(req.GetProperties().GetNonRefProperties(), displayPayload) {
 		return nil, status.Error(codes.Unknown, "no such prop with name 'displayPayload' found in class 'Example' in the schema")
 	}
@@ -146,6 +151,41 @@ func (s *controllableGRPCServer) Search(ctx context.Context, req *pb.SearchReque
 		}}},
 		Metadata: &pb.MetadataResult{ScorePresent: true, Score: 1.0},
 	}}}, nil
+}
+
+func TestGRPCBreakerIsolatesTenantAndOperation(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpc := grpc.NewServer()
+	pb.RegisterWeaviateServer(rpc, &controllableGRPCServer{timeoutTenant: "slow-tenant"})
+	go func() { _ = rpc.Serve(lis) }()
+	t.Cleanup(rpc.Stop)
+	store, closeStore, err := NewWithTransport("http://weaviate.test", lis.Addr().String(), outbound.TLS{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeStore)
+	request := func(tenant, operation string) error {
+		ctx := context.WithValue(t.Context(), tenantKey{}, tenant)
+		_, err := store.grpcSearch(ctx, &pb.SearchRequest{Collection: InitialCollection}, operation, 2<<20, false)
+		return err
+	}
+	for range defaultBreakerThreshold {
+		if err := request("slow-tenant", telemetry.OpQuery); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("slow query = %v, want timeout", err)
+		}
+	}
+	if err := request("slow-tenant", telemetry.OpQuery); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("slow query = %v, want open circuit", err)
+	}
+	if err := request("slow-tenant", telemetry.OpRead); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("slow tenant read = %v, want a new RPC and its timeout", err)
+	}
+	if err := request("healthy-tenant", telemetry.OpQuery); err != nil {
+		t.Fatalf("healthy tenant query = %v, want success", err)
+	}
 }
 
 func TestGRPCBreaker(t *testing.T) {
@@ -181,8 +221,8 @@ func TestGRPCBreaker(t *testing.T) {
 
 	const cooldown = 5 * time.Second
 	t.Run("optional display field", func(t *testing.T) {
-		breaker := newCircuitBreaker(1, cooldown, clock)
-		store.grpcPooled().breaker = breaker
+		breaker := store.grpcBreaker(t.Context(), "Example", telemetry.OpRead)
+		breaker.threshold, breaker.now = 1, clock
 		store.noteDisplaySchema("Example", true)
 		before := initialServer.hits.Load()
 		rows, err := store.searchRankedPassages(t.Context(), "Example", searchBranch{}, filter{}, 1)
@@ -193,8 +233,8 @@ func TestGRPCBreaker(t *testing.T) {
 			t.Fatalf("optional schema error used %d RPCs with breaker state %v, want two RPCs and a closed breaker", calls, breaker.State())
 		}
 	})
-	breaker := newCircuitBreaker(5, cooldown, clock)
-	store.grpcPooled().breaker = breaker
+	breaker := store.grpcBreaker(t.Context(), "Example", telemetry.OpQuery)
+	breaker.now = clock
 
 	routes := []retrieval.Route{{CorpusID: "corpus", Generation: content.Generation{ID: "gen-1", Collection: "Example"}}}
 	scope := corpus.Scope{Organization: "org"}
