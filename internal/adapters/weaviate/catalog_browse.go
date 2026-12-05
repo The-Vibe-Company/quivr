@@ -145,7 +145,7 @@ func (s *Store) OpenCatalogBrowse(ctx context.Context, scope corpus.Scope, q con
 			return nil, errCatalogBrowseUnavailable
 		}
 		var err error
-		routes, visibilityFilters, _, err = s.resolveVisibility(ctx, routes, scope, principals)
+		routes, visibilityFilters, _, err = s.resolveVisibility(ctx, routes, scope, principals, false)
 		if err != nil {
 			return nil, err
 		}

@@ -319,9 +319,9 @@ func searchRequest(collection string, branch searchBranch, where filter, order s
 		Properties: &pb.PropertiesRequest{NonRefProperties: fields},
 		Metadata:   &pb.MetadataRequest{},
 	}
-	if branch.groupVersions {
+	if branch.groupBy != "" {
 		request.GroupBy = &pb.GroupBy{
-			Path: []string{"versionId"}, NumberOfGroups: int32(limit), ObjectsPerGroup: 1,
+			Path: []string{branch.groupBy}, NumberOfGroups: int32(branch.groupCount), ObjectsPerGroup: 1,
 		}
 	}
 	if order.field != "" {
@@ -473,7 +473,7 @@ func (s *Store) grpcSearch(ctx context.Context, request *pb.SearchRequest, opera
 		}
 		result := hits[0]
 		fields := result.GetProperties().GetNonRefProps().GetFields()
-		if group.GetName() == "" || fields["versionId"].GetTextValue() != group.GetName() ||
+		if group.GetName() == "" || fields[request.GroupBy.Path[0]].GetTextValue() != group.GetName() ||
 			fields["generationId"].GetTextValue() == "" || fields["segmentId"].GetTextValue() == "" {
 			return nil, errGroupByUnavailable
 		}

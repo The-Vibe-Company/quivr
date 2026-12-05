@@ -462,7 +462,7 @@ func TestResolveVisibilityParallelBounded(t *testing.T) {
 		scope := corpus.Scope{Organization: "org", Corpora: corpora}
 
 		start := time.Now()
-		allowed, filters, revisions, err := store.resolveVisibility(t.Context(), routes, scope, []string{"group:reader"})
+		allowed, filters, revisions, err := store.resolveVisibility(t.Context(), routes, scope, []string{"group:reader"}, false)
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("resolveVisibility failed: %v", err)
@@ -486,7 +486,7 @@ func TestResolveVisibilityParallelBounded(t *testing.T) {
 		}
 
 		// Warm call must reuse memoized properties with zero additional schema requests.
-		if _, _, _, err := store.resolveVisibility(t.Context(), routes, scope, []string{"group:reader"}); err != nil {
+		if _, _, _, err := store.resolveVisibility(t.Context(), routes, scope, []string{"group:reader"}, false); err != nil {
 			t.Fatalf("warm resolveVisibility failed: %v", err)
 		}
 		if gets, posts := transport.gets.Load(), transport.posts.Load(); gets != 1 || posts != 2 {

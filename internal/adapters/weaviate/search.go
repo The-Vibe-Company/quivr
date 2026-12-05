@@ -76,8 +76,11 @@ func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corp
 	if !comparableSemanticScores(routes, q) {
 		q.RankAcrossRoutes = q.RankAcrossRoutes || s.UsesRouteRankFusion(routes)
 	}
+	unfilteredDense := s.grpc != nil && q.Mode == "semantic" &&
+		q.Field != retrieval.FieldLexical && len(routes) == 1 &&
+		routes[0].Generation.Collection == InitialCollection && routes[0].Generation.ItemKeywordsProjected
 	for range 2 {
-		allowed, filters, revisions, err := s.resolveVisibility(ctx, routes, scope, principals)
+		allowed, filters, revisions, err := s.resolveVisibility(ctx, routes, scope, principals, unfilteredDense)
 		if err != nil {
 			return nil, err
 		}

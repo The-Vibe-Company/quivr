@@ -2351,12 +2351,19 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	}
 	fetched := max(startDepth, min(maxDepth, minDensePassageScan))
 	// The shared legacy collection can hold one Version in several generations.
-	// Also keep Go grouping when the first cutoff is a prefix of the fetched
-	// window: one hit per group loses the positions of the skipped passages.
-	if grouped && s.grpc != nil && len(routes) == 1 && startDepth == fetched {
-		byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, startDepth, maxDepth)
-		if !errors.Is(err, errGroupByUnavailable) {
-			return byVersion, err
+	if grouped && s.grpc != nil && len(routes) == 1 {
+		// Small semantic requests only expose the top K. Hybrid fusion needs
+		// the original ladder's score range, including any skipped passages.
+		smallSemantic := q.Mode == "semantic" && limit < minDensePassageScan/2
+		if smallSemantic || startDepth == fetched {
+			depth := startDepth
+			if smallSemantic {
+				depth = fetched
+			}
+			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic)
+			if !errors.Is(err, errGroupByUnavailable) {
+				return byVersion, err
+			}
 		}
 	}
 	// The passages of a depth are the best first of a deeper request, so one
@@ -2364,7 +2371,26 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	// from its prefix: the same candidates as a request per depth, in one
 	// round trip. A deeper request is made only when the ladder passes a
 	// full answer.
-	rows, err := s.searchRankedPassages(ctx, collection, branch, where, fetched)
+	var rows []itemRow
+	// Removing the full-corpus ACL bitmap can move the query from a flat
+	// scan to HNSW. A wider limit raises dynamic ef. Group on segment ID
+	// so Weaviate returns only the top hits from that wider search.
+	const unfilteredPassageScan = 48
+	visibilityFilters, _ := ctx.Value(routeVisibilityKey{}).(map[string]filter)
+	if !grouped && len(visibilityFilters) > 0 && s.grpc != nil && q.Mode == "semantic" && where.operator == 0 && fetched < unfilteredPassageScan {
+		fetched = unfilteredPassageScan
+		bySegment := branch
+		bySegment.groupBy = "segmentId"
+		bySegment.groupCount = limit + 2
+		rows, err = s.searchRankedPassages(ctx, collection, bySegment, where, fetched)
+		if errors.Is(err, errGroupByUnavailable) {
+			rows, err = s.searchRows(ctx, collection, branch, where, searchOrder{}, fetched, true, false)
+		} else {
+			startDepth = bySegment.groupCount
+		}
+	} else {
+		rows, err = s.searchRankedPassages(ctx, collection, branch, where, fetched)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2389,28 +2415,38 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	}
 }
 
-// Weaviate applies the passage depth before grouping. Keep every version in
-// the original ladder's final window because fusion uses the whole score range.
-func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int) (map[candidateID]content.Candidate, error) {
-	branch.groupVersions = true
+// Weaviate applies the passage depth before grouping. Small semantic requests
+// cap the response independently of that depth. Fusion uses the entire score
+// range, so other requests keep every version in the ladder's final window.
+func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int, smallSemantic bool) (map[candidateID]content.Candidate, error) {
+	branch.groupBy = "versionId"
 	// A short group reply can represent a full page of passages; continue
 	// the ladder until enough versions are found or the budget is exhausted.
 	for ; ; depth = min(maxDepth, depth*2) {
+		branch.groupCount = depth
+		if smallSemantic {
+			branch.groupCount = limit + 2
+		}
 		rows, err := s.searchRankedPassages(ctx, collection, branch, where, depth)
 		if err != nil {
 			return nil, err
 		}
 		dense := make(map[candidateID]content.Candidate, len(rows))
-		scores := make(map[float64]bool, len(rows))
+		var scores map[float64]bool
+		if !smallSemantic {
+			scores = make(map[float64]bool, len(rows))
+		}
 		for _, row := range rows {
 			candidate := row.candidate(true)
 			key := candidateKey(candidate, true)
 			if _, duplicate := dense[key]; duplicate || scores[candidate.Score] {
-				// Go orders equal scores by Segment ID.
+				// Preserve the original tie handling for the fusion pool.
 				return nil, errGroupByUnavailable
 			}
 			dense[key] = candidate
-			scores[candidate.Score] = true
+			if scores != nil {
+				scores[candidate.Score] = true
+			}
 		}
 		if len(dense) >= limit || len(dense) == 0 || depth >= maxDepth {
 			return dense, nil
