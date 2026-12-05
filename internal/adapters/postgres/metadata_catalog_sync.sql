@@ -79,7 +79,7 @@ DECLARE
     batch record;
     sid integer;
     unavailable boolean;
-    removed_fields smallint[];
+    removed_fields integer[];
     removed_values integer[];
 BEGIN
     -- Take the global fence before any scope locks. A concurrent cutoff
@@ -170,11 +170,11 @@ BEGIN
                 SELECT DISTINCT m.field FROM members m
                 WHERE NOT EXISTS (SELECT FROM facet_fields f WHERE (f.scope_id,f.field)=(sid,m.field))
             ), numbered_fields AS MATERIALIZED (
-                SELECT COALESCE((SELECT max(field_id)::integer FROM facet_fields WHERE scope_id=sid),-32769)
+                SELECT COALESCE((SELECT max(field_id) FROM facet_fields WHERE scope_id=sid),0)
                         +row_number() OVER (ORDER BY field) AS field_id,field
                 FROM missing_fields
             ), capacity AS (
-                SELECT COALESCE(max(field_id)<=32767,true) AS fits FROM numbered_fields
+                SELECT COALESCE(max(field_id)<=2147483647,true) AS fits FROM numbered_fields
             ), unavailable_scope AS (
                 -- Enforce the dictionary's capacity before casting IDs.
                 -- The source projection and its legacy writes can continue.

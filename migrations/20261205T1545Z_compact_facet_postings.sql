@@ -14,9 +14,7 @@ CREATE TABLE facet_scopes (
 
 CREATE TABLE facet_fields (
     scope_id integer NOT NULL,
-    -- Synchronization checks the signed capacity before allocating a batch
-    -- of field IDs. Exhausted scopes keep publishing and use fallback reads.
-    field_id smallint NOT NULL,
+    field_id integer NOT NULL,
     field text NOT NULL,
     PRIMARY KEY (scope_id, field_id),
     UNIQUE (scope_id, field)
@@ -24,7 +22,7 @@ CREATE TABLE facet_fields (
 
 CREATE TABLE facet_values (
     scope_id integer NOT NULL,
-    field_id smallint NOT NULL,
+    field_id integer NOT NULL,
     val_id integer NOT NULL,
     value jsonb NOT NULL,
     date_epoch_ms bigint,
@@ -44,7 +42,7 @@ CREATE TABLE facet_versions (
 
 CREATE TABLE facet_postings (
     scope_id integer NOT NULL,
-    field_id smallint NOT NULL,
+    field_id integer NOT NULL,
     val_id integer NOT NULL,
     version_int bigint NOT NULL,
     PRIMARY KEY (scope_id, field_id, val_id, version_int)

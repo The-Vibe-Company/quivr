@@ -648,7 +648,7 @@ func TestFacetPostingParity(t *testing.T) {
  VALUES ($1,'prepared','text','prepared','prepared-version',1,'','{}')`, org)
 		exec(t, `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
  VALUES ($1,'prepared-version',$2,'{"metadata.language":"en"}')`, org, gen)
-		exec(t, `INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'last-field'
+		exec(t, `INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,2147483647,'last-field'
  FROM facet_scopes WHERE organization=$1 AND corpus_id='cc'`, org)
 		exec(t, `UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.extra}','"overflow"')
  WHERE organization=$1 AND version_id='v7'`, org)
@@ -695,9 +695,25 @@ func TestFacetPostingParity(t *testing.T) {
 			t.Fatalf("counts after retirement = %v, want %v: %v, %v", got, want, err, decodeErr)
 		}
 
+		// A scope can allocate a new field after the smallint boundary and
+		// serve it from compact postings even after legacy retirement.
+		exec(t, `INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'boundary-field'
+ FROM facet_scopes WHERE organization=$1 AND corpus_id='ca'`, org)
+		exec(t, `UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.wide}','"wide-value"')
+ WHERE organization=$1 AND version_id='v1'`, org)
+		exec(t, `UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.wide}','"replacement"')
+ WHERE organization=$1 AND version_id='v1'`, org)
+		query.Fields = []content.FacetField{{Field: "metadata.wide", Type: "string", Limit: 1}}
+		tracer.reset()
+		got, err = (RecordStore{Pool: tracedPool}).CountFacets(ctx, org, query)
+		want = []content.Facet{{Field: "metadata.wide", Buckets: []content.FacetBucket{{Value: "replacement", Count: 1}}}}
+		if err != nil || !reflect.DeepEqual(got, want) || !tracer.saw("JOIN facet_postings p") || tracer.saw("JOIN projection_metadata pm") {
+			t.Fatalf("wide field = %v, want compact counts %v: %v", got, want, err)
+		}
+
 		// An exhausted dictionary must never reject publication or expose
 		// stale compact results, even after the legacy index has retired.
-		exec(t, `INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'last-field'
+		exec(t, `INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,2147483647,'last-field'
  FROM facet_scopes WHERE organization=$1 AND corpus_id='ca'`, org)
 		exec(t, `UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.extra}','"new-value"')
  WHERE organization=$1 AND version_id='v1'`, org)
