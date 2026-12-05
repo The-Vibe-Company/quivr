@@ -82,6 +82,30 @@ LIMIT $1 ON CONFLICT DO NOTHING`, limit, s.TenantCollection)
 	return noticed + int(tag.RowsAffected()), nil
 }
 
+// PruneFacetValues advances reclamation for removals that could not acquire
+// dictionary locks without waiting or could not take a fresh snapshot.
+func (s PurgeStore) PruneFacetValues(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	var pending bool
+	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM facet_value_prunes)`).Scan(&pending); err != nil || !pending {
+		return err
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `WITH pending AS MATERIALIZED (
+ SELECT scope_id,field_id,val_id FROM facet_value_prunes ORDER BY id LIMIT 128
+)
+SELECT projection_metadata_compact_prune(scope_id,array_agg(field_id ORDER BY field_id,val_id),
+ array_agg(val_id ORDER BY field_id,val_id),false) FROM pending GROUP BY scope_id ORDER BY scope_id`); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // ClaimPurges leases up to limit unpurged items noticed before now-grace. The
 // claim rechecks that each item is still dead; permanence makes that a guard,
 // not a race.
@@ -197,24 +221,42 @@ func (s PurgeStore) RecordPurge(ctx context.Context, it retrieval.PurgeItem, del
 	return complete, tx.Commit(purgeCtx)
 }
 
-// Each stage scans primary keys before checking corpus/generation ownership.
-// Advancing over live rows bounds discovery as well as deletion, and prevents
-// a neighboring corpus sharing the default from starving reclamation.
+// Version cleanup seeks the exact version in each table. Generation cleanup
+// may scan across corpora that share a default, bounding discovery separately
+// from ownership checks. Both paths preserve the persisted cursor tuples.
 func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, stage int, cursor json.RawMessage, limit int) (int, json.RawMessage, error) {
 	for stage < 3 {
 		var query string
 		args := []any{it.Organization, it.Kind, it.CorpusID, it.GenerationID, it.VersionID, limit, cursor}
-		if stage == 0 {
+		if stage == 0 && it.Kind == retrieval.PurgeVersion {
+			args = []any{it.Organization, it.VersionID, limit, cursor}
+			query = `WITH candidates AS MATERIALIZED (
+    SELECT f.organization_id,cc.file_id,cc.generation_id FROM embedding_files f
+    JOIN LATERAL (
+     SELECT file_id,generation_id FROM compact_embedding_coverage cc
+     WHERE (cc.organization_id,cc.file_id)=(f.organization_id,f.id)
+       AND (cc.file_id,cc.generation_id)>(COALESCE(($4::jsonb->>0)::bigint,0),COALESCE($4::jsonb->>1,''))
+     ORDER BY cc.generation_id LIMIT $3
+    ) cc ON true
+    WHERE f.organization_id=(SELECT id FROM storage_organizations WHERE organization=$1)
+      AND f.version_id=$2 AND f.id>=COALESCE(($4::jsonb->>0)::bigint,0)
+    ORDER BY f.id,cc.generation_id LIMIT $3
+   ), removed AS (
+    DELETE FROM compact_embedding_coverage cc USING candidates c
+    WHERE (cc.organization_id,cc.file_id,cc.generation_id)=(c.organization_id,c.file_id,c.generation_id)
+   ) SELECT count(*),COALESCE((SELECT jsonb_build_array(file_id,generation_id) FROM candidates ORDER BY file_id DESC,generation_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
+		} else if stage == 0 {
+			args = []any{it.Organization, it.CorpusID, it.GenerationID, limit, cursor}
 			query = `WITH candidates AS MATERIALIZED (
     SELECT cc.organization_id,cc.file_id,cc.generation_id FROM compact_embedding_coverage cc
     WHERE cc.organization_id=(SELECT id FROM storage_organizations WHERE organization=$1)
-     AND (cc.file_id,cc.generation_id)>(COALESCE(($7::jsonb->>0)::bigint,0),COALESCE($7::jsonb->>1,''))
-    ORDER BY cc.file_id,cc.generation_id LIMIT $6
+     AND (cc.file_id,cc.generation_id)>(COALESCE(($5::jsonb->>0)::bigint,0),COALESCE($5::jsonb->>1,''))
+    ORDER BY cc.file_id,cc.generation_id LIMIT $4
    ), removed AS (
     DELETE FROM compact_embedding_coverage cc USING candidates c
     WHERE (cc.organization_id,cc.file_id,cc.generation_id)=(c.organization_id,c.file_id,c.generation_id)
      AND EXISTS(SELECT 1 FROM embedding_files f WHERE f.id=c.file_id AND f.organization_id=c.organization_id
-     AND CASE WHEN $2::text='generation' THEN c.generation_id=$4 AND f.corpus_id=$3 ELSE f.version_id=$5 END LIMIT 1)
+     AND c.generation_id=$3 AND f.corpus_id=$2 LIMIT 1)
    ) SELECT count(*),COALESCE((SELECT jsonb_build_array(file_id,generation_id) FROM candidates ORDER BY file_id DESC,generation_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
 		} else {
 			table, pluginKey := "projection_coverage", ",pc.plugin_id"
@@ -247,6 +289,10 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
    ) SELECT count(*),COALESCE((SELECT jsonb_build_array(version_id,generation_id) FROM candidates ORDER BY version_id DESC,generation_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
 			}
 			if query == "" {
+				versionScope := ""
+				if it.Kind == retrieval.PurgeVersion {
+					versionScope = " AND pc.version_id=$5"
+				}
 				keys := "pc.version_id,pc.generation_id" + pluginKey
 				desc := "version_id DESC,generation_id DESC"
 				if stage == 1 {
@@ -259,7 +305,7 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
 					jsonKeys += ",plugin_id"
 				}
 				query = `WITH candidates AS MATERIALIZED (
-    SELECT pc.organization,` + keys + ` FROM ` + table + ` pc WHERE pc.organization=$1 AND (` + keys + `)>(` + cursorKeys + `)
+    SELECT pc.organization,` + keys + ` FROM ` + table + ` pc WHERE pc.organization=$1` + versionScope + ` AND (` + keys + `)>(` + cursorKeys + `)
     ORDER BY ` + keys + ` LIMIT $6
    ), removed AS (
     DELETE FROM ` + table + ` pc USING candidates c WHERE pc.organization=c.organization AND (` + keys + `)=(` + candidateKeys + `)

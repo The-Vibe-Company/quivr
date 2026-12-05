@@ -73,18 +73,70 @@ BEGIN
     RETURN NEW;
 END $$;
 
+-- Publishers pin live dictionary rows with KEY SHARE before writing postings.
+-- A pruner can take UPDATE only if those pins are absent. The existence
+-- check after taking the lock must see every committed posting for the value.
+CREATE OR REPLACE FUNCTION projection_metadata_compact_prune(
+    sid integer, fields integer[], vals integer[], enqueue boolean
+) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    locked_fields integer[];
+    locked_vals integer[];
+BEGIN
+    IF current_setting('transaction_isolation') IN ('read committed','read uncommitted') THEN
+        SELECT array_agg(d.field_id ORDER BY d.field_id,d.val_id),
+               array_agg(d.val_id ORDER BY d.field_id,d.val_id)
+        INTO locked_fields,locked_vals
+        FROM (
+            SELECT d.field_id,d.val_id FROM facet_values d
+            JOIN (SELECT DISTINCT field_id,val_id FROM unnest(fields,vals) AS k(field_id,val_id)) k
+                USING (field_id,val_id)
+            WHERE d.scope_id=sid
+            ORDER BY d.field_id,d.val_id FOR UPDATE OF d SKIP LOCKED
+        ) d;
+
+        IF NOT enqueue THEN
+            -- Check postings again after consuming visible receipts. A
+            -- concurrent remover can append a new receipt without waiting.
+            DELETE FROM facet_value_prunes q USING unnest(fields,vals) AS k(field_id,val_id)
+            WHERE (q.scope_id,q.field_id,q.val_id)=(sid,k.field_id,k.val_id)
+              AND (EXISTS (SELECT FROM unnest(locked_fields,locked_vals) AS l(field_id,val_id)
+                           WHERE (l.field_id,l.val_id)=(k.field_id,k.val_id))
+                   OR NOT EXISTS (SELECT FROM facet_values d
+                                  WHERE (d.scope_id,d.field_id,d.val_id)=(sid,k.field_id,k.val_id)));
+        END IF;
+
+        DELETE FROM facet_values d USING unnest(locked_fields,locked_vals) AS k(field_id,val_id)
+        WHERE (d.scope_id,d.field_id,d.val_id)=(sid,k.field_id,k.val_id)
+          AND NOT EXISTS (SELECT FROM facet_postings p
+                          WHERE (p.scope_id,p.field_id,p.val_id)=(sid,k.field_id,k.val_id));
+    END IF;
+
+    IF enqueue THEN
+        INSERT INTO facet_value_prunes (scope_id,field_id,val_id)
+        SELECT sid,k.field_id,k.val_id FROM unnest(fields,vals) AS k(field_id,val_id)
+        WHERE EXISTS (SELECT FROM facet_values d WHERE (d.scope_id,d.field_id,d.val_id)=(sid,k.field_id,k.val_id))
+          AND NOT EXISTS (SELECT FROM unnest(locked_fields,locked_vals) AS l(field_id,val_id)
+                          WHERE (l.field_id,l.val_id)=(k.field_id,k.val_id))
+        ORDER BY k.field_id,k.val_id;
+    END IF;
+END $$;
+
 CREATE OR REPLACE FUNCTION projection_metadata_compact_sync() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
     batch record;
     sid integer;
     unavailable boolean;
+    closed boolean;
     removed_fields integer[];
     removed_values integer[];
+    members jsonb;
+    complete boolean;
 BEGIN
-    -- Take the global fence before any scope locks. A concurrent cutoff
-    -- can neither miss a legacy writer nor invert the writers' lock order.
-    PERFORM 1 FROM facet_legacy_retirement FOR SHARE;
+    -- The global cutoff can neither miss an in-flight legacy writer nor
+    -- invert the writers' lock order. Scope retirement uses the next lock.
+    SELECT retired INTO STRICT closed FROM facet_legacy_retirement FOR SHARE;
     IF TG_OP = 'DELETE' THEN
         FOR batch IN
             SELECT DISTINCT s.scope_id,s.organization,s.corpus_id,s.generation_id
@@ -93,27 +145,22 @@ BEGIN
             ORDER BY s.organization,s.corpus_id,s.generation_id
         LOOP
             sid := batch.scope_id;
-            UPDATE facet_scopes SET legacy_retired=legacy_retired WHERE scope_id=sid;
+            PERFORM 1 FROM facet_scopes WHERE scope_id=sid FOR SHARE;
             WITH removed_versions AS (
-                DELETE FROM facet_versions v USING facet_scopes s, old_rows o
-                WHERE s.scope_id=sid AND v.scope_id=sid AND (s.organization,s.generation_id,v.version_id)=
+                DELETE FROM facet_versions v USING old_rows o
+                WHERE v.scope_id=sid AND (batch.organization,batch.generation_id,v.version_id)=
                       (o.organization,o.generation_id,o.version_id)
                 RETURNING v.version_int
             ), removed_postings AS (
                 DELETE FROM facet_postings p USING removed_versions r
                 WHERE (p.scope_id,p.version_int)=(sid,r.version_int)
                 RETURNING p.field_id,p.val_id
-            ), touched AS (
-                SELECT DISTINCT field_id,val_id FROM removed_postings
             )
-            DELETE FROM facet_values d USING touched t
-            WHERE (d.scope_id,d.field_id,d.val_id)=(sid,t.field_id,t.val_id)
-              -- The CTEs share a snapshot, so explicitly subtract the
-              -- Versions deleted by this statement from the remaining uses.
-              AND NOT EXISTS (
-                SELECT FROM facet_postings p WHERE (p.scope_id,p.field_id,p.val_id)=(sid,t.field_id,t.val_id)
-                  AND NOT EXISTS (SELECT FROM removed_versions r WHERE r.version_int=p.version_int)
-              );
+            SELECT array_agg(field_id ORDER BY field_id,val_id),array_agg(val_id ORDER BY field_id,val_id)
+            INTO removed_fields,removed_values FROM (SELECT DISTINCT field_id,val_id FROM removed_postings) touched;
+            IF removed_fields IS NOT NULL THEN
+                PERFORM projection_metadata_compact_prune(sid,removed_fields,removed_values,true);
+            END IF;
         END LOOP;
         RETURN NULL;
     END IF;
@@ -127,24 +174,22 @@ BEGIN
         ) resolved WHERE corpus_id IS NOT NULL
         GROUP BY organization,corpus_id,generation_id ORDER BY organization,corpus_id,generation_id
     LOOP
-        INSERT INTO facet_scopes (organization,corpus_id,generation_id)
-        SELECT batch.organization,batch.corpus_id,batch.generation_id
+        INSERT INTO facet_scopes (organization,corpus_id,generation_id,legacy_retired)
+        SELECT batch.organization,batch.corpus_id,batch.generation_id,closed
         WHERE NOT EXISTS (SELECT FROM facet_scopes WHERE (organization,corpus_id,generation_id)=
                           (batch.organization,batch.corpus_id,batch.generation_id))
         ON CONFLICT (organization,corpus_id,generation_id) DO NOTHING;
 
-        -- Write the scope fence even when the flag is unchanged. A writer
-        -- with an older repeatable-read snapshot must retry before allocating
-        -- dictionary IDs or removing values referenced by a newer writer.
-        UPDATE facet_scopes SET legacy_retired=legacy_retired
-        WHERE (organization,corpus_id,generation_id)=(batch.organization,batch.corpus_id,batch.generation_id)
-        RETURNING scope_id,compact_unavailable INTO STRICT sid,unavailable;
-        IF unavailable THEN CONTINUE; END IF;
-
         BEGIN
+            SELECT scope_id,compact_unavailable INTO STRICT sid,unavailable FROM facet_scopes
+            WHERE (organization,corpus_id,generation_id)=(batch.organization,batch.corpus_id,batch.generation_id)
+            FOR SHARE;
+            IF unavailable THEN CONTINUE; END IF;
+
             INSERT INTO facet_versions (scope_id,version_id)
             SELECT sid,version_id FROM unnest(batch.versions) AS ids(version_id)
-            WHERE NOT EXISTS (SELECT FROM facet_versions v WHERE (v.scope_id,v.version_id)=(sid,ids.version_id));
+            WHERE NOT EXISTS (SELECT FROM facet_versions v WHERE (v.scope_id,v.version_id)=(sid,ids.version_id))
+            ON CONFLICT (scope_id,version_id) DO NOTHING;
 
             IF TG_OP = 'UPDATE' THEN
                 WITH removed AS (
@@ -158,7 +203,8 @@ BEGIN
                 FROM (SELECT DISTINCT field_id,val_id FROM removed) touched;
             END IF;
 
-            WITH members AS MATERIALIZED (
+            SELECT jsonb_agg(to_jsonb(m)) INTO members
+            FROM (
                 SELECT DISTINCT v.version_int,entry.key AS field,member.value
                 FROM new_rows n JOIN facet_versions v ON (v.scope_id,v.version_id)=(sid,n.version_id)
                 CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(n.data)='object' THEN n.data ELSE '{}'::jsonb END) entry
@@ -166,59 +212,61 @@ BEGIN
                     THEN entry.value ELSE jsonb_build_array(entry.value) END) member
                 WHERE n.organization=batch.organization AND n.generation_id=batch.generation_id
                   AND n.version_id=ANY(batch.versions) AND jsonb_typeof(member.value) IN ('string','number','boolean')
-            ), missing_fields AS (
-                SELECT DISTINCT m.field FROM members m
+            ) m;
+
+            INSERT INTO facet_fields (scope_id,field_id,field)
+            SELECT sid,CASE WHEN EXISTS (SELECT FROM facet_fields WHERE (scope_id,field_id)=(sid,2147483647))
+                            THEN 2147483648::bigint ELSE nextval('facet_field_ids') END,missing.field
+            FROM (
+                SELECT DISTINCT m.field FROM jsonb_to_recordset(members) AS m(field text)
                 WHERE NOT EXISTS (SELECT FROM facet_fields f WHERE (f.scope_id,f.field)=(sid,m.field))
-            ), numbered_fields AS MATERIALIZED (
-                SELECT COALESCE((SELECT max(field_id) FROM facet_fields WHERE scope_id=sid),0)
-                        +row_number() OVER (ORDER BY field) AS field_id,field
-                FROM missing_fields
-            ), capacity AS (
-                SELECT COALESCE(max(field_id)<=2147483647,true) AS fits FROM numbered_fields
-            ), unavailable_scope AS (
-                -- Enforce the dictionary's capacity before casting IDs.
-                -- The source projection and its legacy writes can continue.
-                UPDATE facet_scopes SET compact_unavailable=true
-                WHERE scope_id=sid AND NOT (SELECT fits FROM capacity)
-            ), inserted_fields AS (
-                INSERT INTO facet_fields (scope_id,field_id,field)
-                SELECT sid,field_id,field FROM numbered_fields WHERE (SELECT fits FROM capacity)
-                RETURNING field_id,field
-            ), fields AS MATERIALIZED (
-                SELECT field_id,field FROM facet_fields WHERE scope_id=sid
-                UNION ALL SELECT field_id,field FROM inserted_fields
-            ), missing_values AS (
-                SELECT DISTINCT f.field_id,m.value FROM members m JOIN fields f USING (field)
-                WHERE (SELECT fits FROM capacity)
-                  AND NOT EXISTS (SELECT FROM facet_values d WHERE (d.scope_id,d.field_id,d.value)=(sid,f.field_id,m.value))
-            ), inserted_values AS (
+                ORDER BY m.field
+            ) missing ON CONFLICT (scope_id,field) DO NOTHING;
+
+            LOOP
                 INSERT INTO facet_values (scope_id,field_id,val_id,value,date_epoch_ms)
-                SELECT sid,field_id,
-                    COALESCE((SELECT max(val_id) FROM facet_values d WHERE (d.scope_id,d.field_id)=(sid,m.field_id)),0)
-                    +row_number() OVER (PARTITION BY field_id ORDER BY value),value,
-                    CASE WHEN jsonb_typeof(value)='string' THEN projection_metadata_filter_epoch(value #>> '{}') END
-                FROM missing_values m RETURNING field_id,val_id,value
-            ), dictionary AS (
-                SELECT field_id,val_id,value FROM facet_values WHERE scope_id=sid
-                UNION ALL SELECT field_id,val_id,value FROM inserted_values
-            )
-            INSERT INTO facet_postings (scope_id,field_id,val_id,version_int)
-            SELECT sid,d.field_id,d.val_id,m.version_int
-            FROM members m JOIN fields f USING (field)
-            JOIN dictionary d ON (d.field_id,d.value)=(f.field_id,m.value)
-            WHERE (SELECT fits FROM capacity)
-            ORDER BY d.field_id,d.val_id,m.version_int
-            ON CONFLICT (scope_id,field_id,val_id,version_int) DO NOTHING;
-            IF TG_OP = 'UPDATE' THEN
-                DELETE FROM facet_values d USING unnest(removed_fields,removed_values) AS touched(field_id,val_id)
-                WHERE (d.scope_id,d.field_id,d.val_id)=(sid,touched.field_id,touched.val_id)
-                  AND NOT EXISTS (SELECT FROM facet_postings p
-                                  WHERE (p.scope_id,p.field_id,p.val_id)=(sid,d.field_id,d.val_id));
+                SELECT sid,missing.field_id,nextval('facet_value_ids'),missing.value,
+                       CASE WHEN jsonb_typeof(missing.value)='string' THEN projection_metadata_filter_epoch(missing.value #>> '{}') END
+                FROM (
+                    SELECT DISTINCT f.field_id,m.value FROM jsonb_to_recordset(members) AS m(field text,value jsonb)
+                    JOIN facet_fields f ON (f.scope_id,f.field)=(sid,m.field)
+                    WHERE NOT EXISTS (SELECT FROM facet_values d WHERE (d.scope_id,d.field_id,d.value)=(sid,f.field_id,m.value))
+                    ORDER BY f.field_id,m.value
+                ) missing ON CONFLICT (scope_id,field_id,value) DO NOTHING;
+
+                -- A separate statement sees the winning insert after a
+                -- conflict. The pin also excludes concurrent reclamation.
+                WITH wanted AS MATERIALIZED (
+                    SELECT m.version_int,f.field_id,m.value
+                    FROM jsonb_to_recordset(members) AS m(version_int bigint,field text,value jsonb)
+                    JOIN facet_fields f ON (f.scope_id,f.field)=(sid,m.field)
+                ), keys AS MATERIALIZED (
+                    SELECT DISTINCT field_id,value FROM wanted
+                ), pinned AS MATERIALIZED (
+                    SELECT d.field_id,d.val_id,d.value FROM keys k
+                    JOIN facet_values d ON (d.scope_id,d.field_id,d.value)=(sid,k.field_id,k.value)
+                    ORDER BY d.field_id,d.value FOR KEY SHARE OF d
+                ), posted AS (
+                    INSERT INTO facet_postings (scope_id,field_id,val_id,version_int)
+                    SELECT sid,d.field_id,d.val_id,w.version_int FROM wanted w JOIN pinned d USING (field_id,value)
+                    ORDER BY d.field_id,d.val_id,w.version_int
+                    ON CONFLICT (scope_id,field_id,val_id,version_int) DO NOTHING
+                )
+                SELECT (SELECT count(*) FROM pinned)=(SELECT count(*) FROM keys) INTO complete;
+                EXIT WHEN complete;
+                -- A pruner removed a value before its pin. A fresh
+                -- statement can allocate it again at READ COMMITTED.
+                IF current_setting('transaction_isolation') IN ('repeatable read','serializable') THEN
+                    RAISE EXCEPTION 'facet dictionary changed during publication' USING ERRCODE='40001';
+                END IF;
+            END LOOP;
+            IF TG_OP = 'UPDATE' AND removed_fields IS NOT NULL THEN
+                PERFORM projection_metadata_compact_prune(sid,removed_fields,removed_values,true);
             END IF;
-        EXCEPTION WHEN numeric_value_out_of_range THEN
-            -- Value IDs also have a fixed width. Roll back this batch of
-            -- compact writes and keep publishing through the fallback path.
-            UPDATE facet_scopes SET compact_unavailable=true WHERE scope_id=sid;
+        EXCEPTION WHEN numeric_value_out_of_range OR sequence_generator_limit_exceeded THEN
+            -- Release the subtransaction's pins before marking the scope.
+            -- Source metadata and legacy writes can still publish.
+            UPDATE facet_scopes SET compact_unavailable=true WHERE scope_id=sid AND NOT compact_unavailable;
         END;
     END LOOP;
     RETURN NULL;
@@ -331,6 +379,11 @@ DECLARE
 BEGIN
     SELECT retired INTO STRICT closed FROM facet_legacy_retirement FOR UPDATE;
     IF closed THEN RETURN; END IF;
+    -- The checks must see writers that committed while this lock waited.
+    IF current_setting('transaction_isolation') IN ('repeatable read','serializable') THEN
+        RAISE EXCEPTION 'facet retirement requires a fresh snapshot after acquiring its fence'
+            USING ERRCODE='25001';
+    END IF;
     IF EXISTS (SELECT FROM facet_scopes WHERE NOT legacy_retired)
         OR EXISTS (SELECT FROM projection_metadata WHERE NOT compact_indexed OR NOT filter_indexed)
         OR EXISTS (SELECT FROM projection_metadata_filter_values) THEN

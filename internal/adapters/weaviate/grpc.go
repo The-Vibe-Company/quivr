@@ -280,28 +280,49 @@ func (s *Store) grpcSendBatch(ctx context.Context, objects []*pb.BatchObject) ([
 // grpcDeletePurgeWindow deletes a previously selected, bounded set of IDs.
 // The REST selection still supplies the provider cap and proves completion.
 func (s *Store) grpcDeletePurgeWindow(ctx context.Context, collection string, where filter, count int) (retrieval.PurgeResult, error) {
+	reply, err := s.grpcPurge(ctx, collection, where)
+	if err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	if reply.GetMatches() > int64(count) {
+		return retrieval.PurgeResult{}, errors.New("projection purge result exceeds selection")
+	}
+	return grpcPurgeResult(reply)
+}
+
+func (s *Store) grpcPurge(ctx context.Context, collection string, where filter) (*pb.BatchDeleteReply, error) {
 	rpcCtx, cancel := s.rpcContextTimeout(ctx, telemetry.OpWrite, false, s.purgeRequestTimeout())
 	defer cancel()
-	reply, err := s.grpc.BatchDelete(rpcCtx, &pb.BatchDeleteRequest{
-		Collection: collection, Filters: where.proto(),
-	})
+	req := &pb.BatchDeleteRequest{Collection: collection, Filters: where.proto()}
+	if tenant := tenantFrom(ctx); tenant != "" {
+		req.Tenant = &tenant
+	}
+	reply, err := s.grpc.BatchDelete(rpcCtx, req)
 	if err != nil {
 		code := status.Code(err)
 		if code == codes.Unimplemented {
-			return retrieval.PurgeResult{}, errBatchDeleteUnavailable
+			return nil, errBatchDeleteUnavailable
 		}
 		if code == codes.DeadlineExceeded && ctx.Err() == nil {
-			return retrieval.PurgeResult{}, context.DeadlineExceeded
+			return nil, context.DeadlineExceeded
 		}
-		if code == codes.NotFound {
-			return retrieval.PurgeResult{}, &purgeRejected{message: "projection purge gRPC NotFound"}
+		// Weaviate also returns Unknown for some application errors when a
+		// class has been retired. A separate schema read must confirm absence.
+		if code == codes.NotFound || code == codes.Unknown {
+			return nil, &purgeRejected{message: "projection purge gRPC " + code.String()}
 		}
-		return retrieval.PurgeResult{}, fmt.Errorf("projection purge gRPC %s", code)
+		return nil, fmt.Errorf("projection purge gRPC %s", code)
 	}
 	matches, successful, failed := reply.GetMatches(), reply.GetSuccessful(), reply.GetFailed()
-	if reply == nil || matches < 0 || matches > int64(count) || successful < 0 || failed < 0 || successful > matches || failed > matches-successful {
-		return retrieval.PurgeResult{}, errors.New("projection purge result missing or invalid")
+	if reply == nil || matches < 0 || int64(int(matches)) != matches ||
+		successful < 0 || failed < 0 || successful > matches || failed > matches-successful {
+		return nil, errors.New("projection purge result missing or invalid")
 	}
+	return reply, nil
+}
+
+func grpcPurgeResult(reply *pb.BatchDeleteReply) (retrieval.PurgeResult, error) {
+	successful, failed := reply.GetSuccessful(), reply.GetFailed()
 	result := retrieval.PurgeResult{Deleted: int(successful)}
 	if failed > 0 {
 		return result, fmt.Errorf("projection delete: %d failed, %d successful", failed, successful)

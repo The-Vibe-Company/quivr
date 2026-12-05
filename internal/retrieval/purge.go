@@ -118,7 +118,9 @@ type Purger struct {
 	Grace      time.Duration
 	Interval   time.Duration
 	Batch      int
-	Metrics    *PurgeMetrics
+	// CoverageBatch bounds SQL cleanup independently from the item lease.
+	CoverageBatch int
+	Metrics       *PurgeMetrics
 	// RequestTimeout reserves enough sweep time for selection and one delete.
 	RequestTimeout time.Duration
 }
@@ -160,6 +162,10 @@ func (p Purger) Sweep(ctx context.Context) (int, error) {
 	batch, grace := p.Batch, p.Grace
 	if batch <= 0 {
 		batch = 100
+	}
+	coverageBatch := p.CoverageBatch
+	if coverageBatch <= 0 {
+		coverageBatch = batch
 	}
 	if grace <= 0 {
 		grace = DefaultPurgeGrace
@@ -226,7 +232,7 @@ func (p Purger) Sweep(ctx context.Context) (int, error) {
 		// cleanup context retains the managed process shutdown budget.
 		checkpoint, finish := lifecycle.CleanupContext(ctx, 5*time.Second)
 		var recordErr error
-		complete, recordErr = p.Store.RecordPurge(checkpoint, item, deleted, complete, batch)
+		complete, recordErr = p.Store.RecordPurge(checkpoint, item, deleted, complete, coverageBatch)
 		finish()
 		if recordErr != nil {
 			return completed, errors.Join(failure, recordErr)
