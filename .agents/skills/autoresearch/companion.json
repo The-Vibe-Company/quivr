@@ -1,7 +1,7 @@
 {
   "$schema": "https://skillpack.app/schemas/companion-manifest.v2.schema.json",
   "name": "autoresearch",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "icon": "activity",
   "title": "Autoresearch",
   "description": "Karpathy-style iterative optimization loop with upfront contract, Linkup SOTA feeder scout, immutable baseline & held-out evaluator, parallel Armada competing arms, keep/discard ledger, and cold live verification.",
@@ -11,10 +11,21 @@
     "usage": {
       "schemaVersion": 1,
       "skillId": "831cea54-1043-46e1-952e-bbd6707008a8",
-      "version": "0.1.1",
-      "origin": "https://skillpack.app"
+      "version": "0.1.2",
+      "origin": "https://thecompanion.sh",
+      "migration": {
+        "parentVersion": "0.1.1",
+        "parentChecksum": "sha256:1f649e5068e5997cca8e8e6211be1f4232d6d59955682ad33e37a74ee6eccf0a"
+      }
     },
     "changelog": [
+      {
+        "version": "0.1.2",
+        "date": "2026-12-02",
+        "changes": [
+          "Replace model activation reporting with automatic Skillpack runtime collection."
+        ]
+      },
       {
         "version": "0.1.1",
         "date": "2026-11-30",

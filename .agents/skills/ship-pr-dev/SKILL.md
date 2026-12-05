@@ -16,7 +16,7 @@ allowed-tools: Bash Read Edit Write Glob Grep Agent
 <!-- skillpack:usage:start -->
 ## Skillpack runtime
 
-Usage is observed locally by skillpack-runtime when installed through Skillpack. Package: bccb0c35-71bf-4fe8-ad7c-7a931889fa84@1.6.2, origin: https://skillpack.app.
+Usage is observed locally by skillpack-runtime when installed through Skillpack. Package: bccb0c35-71bf-4fe8-ad7c-7a931889fa84@1.6.3, origin: https://thecompanion.sh.
 Do not send activation reports, run tracking commands, or install hooks during this skill's execution. Setup and updates belong to Skillpack. Continue the task when collection is unavailable. SKILLPACK_TELEMETRY=0 disables collection for this session.
 <!-- skillpack:usage:end -->
 
@@ -35,7 +35,6 @@ Own delivery from the current branch to a PR that is ready for human review. The
 7. Never bypass checks, use `--no-verify`, weaken validation, or claim success while CI is pending, stale, partially inspected, failed, cancelled, or attached to another SHA.
 8. Never expose secrets. Stop push/PR work, redact values, and give rotation guidance if one is found.
 9. Write artifacts only under ignored `plans/ship-pr-dev/runs/<timestamp>-<repo-slug>/`.
-10. **OpenBoard task mandatory (when configured in repo)**: detect OpenBoard configuration from repo rules (`AGENTS.md` / `CLAUDE.md` / `.agents/skills/openboard/`). When configured, run an OpenBoard preflight (`ob doctor` / `ob whoami`) before creating or updating a PR to verify or create the task ID in the configured channel (block if configured but unreachable or missing), and include `OpenBoard #<id>` in the PR body (never `Closes #<id>`). Never call `ob tasks complete` before merge; only after all Invariant #6 readiness gates pass (fresh local verification, complete Alibaba review with no unresolved critical/high findings, every visible non-skipped check green on the latest pushed SHA, and the report-only `capture-learning-tools` pass), label `pr=<N> ci=green cubic=0`, reply with the PR URL, and hold via `ob tasks block <id> "PR #<N> ready for review & merge — <URL>" --kind pr_review`.
 
 ## References
 

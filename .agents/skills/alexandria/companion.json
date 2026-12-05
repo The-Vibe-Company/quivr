@@ -1,0 +1,33 @@
+{
+  "$schema": "https://skillpack.app/schemas/companion-manifest.v2.schema.json",
+  "name": "alexandria",
+  "version": "0.1.0",
+  "icon": "bookmark",
+  "title": "Alexandria",
+  "description": "Curated prompt library for saving, browsing, recommending, and running reusable engineering prompts on demand.",
+  "notes": "## Alexandria\n\nLightweight, file-per-prompt library bundled with the Captain suite so high-leverage engineering prompts stay curated and out of the context window until invoked.\n\n- **Browse / Recommend**: inspect the one-line-per-prompt index in `SKILL.md` without loading full prompt bodies.\n- **Run**: load only `prompts/<slug>.md` and execute it against the current repository.\n- **Save / Curate**: append new prompts as `prompts/<kebab-slug>.md`, index them in `SKILL.md`, validate, and republish via Skillpack.\n\n### Initial Prompts\n- `audit-agent-text-ablation`: audit `AGENTS.md`, skills, rules, and docs; replace enforceable prose with code/types/lints/tests; validate remaining text via blinded 3-condition ablation evals.",
+  "metadata": {
+    "companionSkillId": "b0ec3eca-0989-4ce3-9738-829df799e8ce",
+    "usage": {
+      "schemaVersion": 1,
+      "skillId": "b0ec3eca-0989-4ce3-9738-829df799e8ce",
+      "version": "0.1.0",
+      "origin": "https://skillpack.app"
+    },
+    "changelog": [
+      {
+        "version": "0.1.0",
+        "date": "2026-12-05",
+        "changes": [
+          "Initial release of Alexandria prompt library with Browse/Run/Save workflow and first prompt (`audit-agent-text-ablation`)."
+        ]
+      }
+    ]
+  },
+  "environment": {
+    "env": {},
+    "secrets": {}
+  },
+  "dependencies": {},
+  "commands": []
+}

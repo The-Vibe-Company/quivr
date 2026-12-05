@@ -2,15 +2,15 @@
 name: captain
 description: OpenBoard + Armada fleet orchestrator and methodology hub across
   single or multi-project workspaces (init, plan, run, resume, challenge) with
-  semantic model routing and event automations. Hands off iterative optimization
-  to autoresearch and read-only research to deep-dive.
+  semantic routing and event automations. Routes to autoresearch, deep-dive, and
+  the alexandria prompt library.
 metadata: {}
 ---
 
 <!-- skillpack:usage:start -->
 ## Skillpack runtime
 
-Usage is observed locally by skillpack-runtime when installed through Skillpack. Package: 20f68ccd-7807-4cc8-82f0-2ce45282b23b@0.2.4, origin: https://skillpack.app.
+Usage is observed locally by skillpack-runtime when installed through Skillpack. Package: 20f68ccd-7807-4cc8-82f0-2ce45282b23b@0.2.6, origin: https://skillpack.app.
 Do not send activation reports, run tracking commands, or install hooks during this skill's execution. Setup and updates belong to Skillpack. Continue the task when collection is unavailable. SKILLPACK_TELEMETRY=0 disables collection for this session.
 <!-- skillpack:usage:end -->
 
@@ -32,6 +32,7 @@ Inspect `.captain/config.json` ([references/config.md](references/config.md)), `
 | --- | --- | --- |
 | **Multi-angle read-only exploration / SOTA / Linkup research** | **`deep-dive`** skill | Invoke `deep-dive` (3–6 parallel read-only scouts → Decision Memo). |
 | **Iterative optimization / benchmarks / Karpathy loop** | **`autoresearch`** skill | Invoke `autoresearch` (4-decision contract → Linkup SOTA feeder → baseline → competing arms → keep/discard ledger). |
+| **Browse, run, or save curated prompts (Alexandria)** | **`alexandria`** skill | Invoke `alexandria` (file-per-prompt library: browse index, run one prompt, or save a new prompt). |
 | **Onboard repo/workspace, templates, v2→v3 upgrade** | **`init`** mode | Read [references/config.md](references/config.md) + [references/init.md](references/init.md). |
 | **Grill decisions & slice into OpenBoard DAG** | **`plan`** mode | Invoke `grilling`, then read [references/plan.md](references/plan.md). |
 | **Supervise Armada fleet, semantic routing & automations** | **`run`** mode | Read [references/config.md](references/config.md) + [references/run.md](references/run.md). |
@@ -66,6 +67,7 @@ Never ask the user for facts you can read from git, files, `ob`, `armada`, or `g
 ## Skill Suite & Explicit Handoffs
 
 - **`autoresearch`** — Standalone Karpathy iterative optimization skill (upfront 4-decision contract, Linkup SOTA feeder, immutable baseline/held-out, competing arms, `results.tsv` ratchet).
+- **`alexandria`** — Curated file-per-prompt library of reusable engineering prompts (browse index, run one prompt on demand, or save new prompts).
 - **`deep-dive`** — Standalone parallel read-only exploration & SOTA/Linkup research before planning.
 - **`grilling`** — Frontier-round Q&A used inside `plan` and `autoresearch`.
 - **`ship-pr-dev`** — Foreground review & PR shipping inside worker sandboxes.

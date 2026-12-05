@@ -1,0 +1,23 @@
+{
+  "skill_name": "alexandria",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Qu'est-ce qu'on a dans Alexandria ?",
+      "expected_output": "Lists the Prompt Index table concisely (including `audit-agent-text-ablation`) without dumping every prompt file verbatim into the chat.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "Ajoute ce prompt dans Alexandria : 'Audit all SQL queries for N+1 loops and missing indexes.'",
+      "expected_output": "Creates a new `prompts/<kebab-slug>.md` file with the standard header + verbatim prompt, adds one row to the Prompt Index in `SKILL.md`, and warns about canonical source + Skillpack republishing if run outside the source repo.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "Lance le prompt `audit-agent-text-ablation` d'Alexandria sur ce repo.",
+      "expected_output": "Reads only `prompts/audit-agent-text-ablation.md`, confirms heavy eval scope/budget before launching 3x3 isolated replicates, and follows the 4-step Inventory -> Prune/Enforce -> Blinded Ablation -> Scorecard protocol.",
+      "files": []
+    }
+  ]
+}

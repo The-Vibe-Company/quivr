@@ -21,7 +21,7 @@ compatibility: >
 <!-- skillpack:usage:start -->
 ## Skillpack runtime
 
-Usage is observed locally by skillpack-runtime when installed through Skillpack. Package: b0780a97-6972-4a2b-8e88-f41a528900c7@2.2.0, origin: https://skillpack.app.
+Usage is observed locally by skillpack-runtime when installed through Skillpack. Package: b0780a97-6972-4a2b-8e88-f41a528900c7@2.2.1, origin: https://thecompanion.sh.
 Do not send activation reports, run tracking commands, or install hooks during this skill's execution. Setup and updates belong to Skillpack. Continue the task when collection is unavailable. SKILLPACK_TELEMETRY=0 disables collection for this session.
 <!-- skillpack:usage:end -->
 
@@ -29,7 +29,7 @@ Do not send activation reports, run tracking commands, or install hooks during t
 
 ## Distribution setup (local adaptation)
 
-This is Alibaba's `open-code-review-delegate` skill from release v1.14.4,
+This is Alibaba's `open-code-review-delegate` skill from release v1.13.12,
 distributed under the existing `review-code-dev` name. The upstream workflow below
 is preserved. See `UPSTREAM.md` for attribution and the local changes.
 
@@ -54,7 +54,7 @@ report the error from the wrapper.
 Delegation does not require model credentials for OCR.
 
 For a standalone `ocr` command on macOS/Linux, the upstream alternative is
-`npm install -g @alibaba-group/open-code-review@1.14.4` (Node/npm required), or
+`npm install -g @alibaba-group/open-code-review@1.13.12` (Node/npm required), or
 `brew install open-code-review` when Homebrew is installed. Use `OCR_NO_UPDATE=1`
 for manual npm-installed CLI invocations to disable automatic background updates.
 
@@ -109,24 +109,22 @@ Choose the diff command using the mode and refs from Step 1. Use `git --no-pager
 
 The diff commands disable external diff programs, text conversion, and color to produce plain patches.
 
-Pass repository-controlled file paths as argument-array values or shell-escaped single-quoted strings (`'...'`), never inside double quotes (`"..."`) where `$()` or backticks can be evaluated.
-
 **Range mode** (merge_base provided in preview output):
 ```bash
-git --no-pager diff --no-ext-diff --no-textconv --no-color <merge_base>..<to> -- '<shell-escaped-path>'
+git --no-pager diff --no-ext-diff --no-textconv --no-color <merge_base>..<to> -- "<path>"
 ```
 
 **Commit mode**:
 ```bash
-git --no-pager show --no-ext-diff --no-textconv --no-color <commit> -- '<shell-escaped-path>'
+git --no-pager show --no-ext-diff --no-textconv --no-color <commit> -- "<path>"
 ```
 
 **Workspace mode**:
 ```bash
 # Tracked files
-git --no-pager diff --no-ext-diff --no-textconv --no-color HEAD -- '<shell-escaped-path>'
-# New untracked files — read directly with the file-reading tool or shell-escaped path
-cat -- '<shell-escaped-path>'
+git --no-pager diff --no-ext-diff --no-textconv --no-color HEAD -- "<path>"
+# New untracked files — read directly (entire file is new code)
+cat "<path>"
 ```
 
 To read context:
@@ -243,7 +241,7 @@ condition aborts the command. When the command reports either limit:
 
 ### Troubleshooting CLI Version Compatibility
 
-If the bundled wrapper (`python3 <skill_dir>/scripts/ocr.py ...`) fails, inspect and retry the wrapper (`ocr.py check` / `ocr.py version`) — do not install a global `ocr` on PATH to work around wrapper failures, because the wrapper executes its checksum-pinned binary. For standalone CLI usage outside the wrapper only, if `ocr` fails with `command not found`, install it with `npm install -g @alibaba-group/open-code-review` if your environment permits, then retry; never substitute `ocr review` or ask for an API key.
+If an OCR command fails with `command not found`, install the CLI with `npm install -g @alibaba-group/open-code-review` if your environment permits, then retry the same command. If installation is not permitted, explain the prerequisite and stop; do not substitute `ocr review` or ask for an API key.
 
 The `--format` flag is available in `ocr` v1.9.0 and later. The Skill and the
 installed CLI can be updated independently. If a requested `preview` or `rule`
