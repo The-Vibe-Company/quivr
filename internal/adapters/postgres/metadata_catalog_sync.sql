@@ -153,7 +153,9 @@ BEGIN
                 RETURNING v.version_int
             ), removed_postings AS (
                 DELETE FROM facet_postings p USING removed_versions r
-                WHERE (p.scope_id,p.version_int)=(sid,r.version_int)
+                -- Keep scope as a residual fence. A scope_id index qual
+                -- can choose the postings primary index and scan the scope.
+                WHERE p.version_int=r.version_int AND p.scope_id IS NOT DISTINCT FROM sid
                 RETURNING p.field_id,p.val_id
             )
             SELECT array_agg(field_id ORDER BY field_id,val_id),array_agg(val_id ORDER BY field_id,val_id)
@@ -195,7 +197,7 @@ BEGIN
                 WITH removed AS (
                     DELETE FROM facet_postings p USING facet_versions v
                     WHERE v.scope_id=sid AND v.version_id=ANY(batch.versions)
-                      AND (p.scope_id,p.version_int)=(v.scope_id,v.version_int)
+                      AND p.version_int=v.version_int AND p.scope_id IS NOT DISTINCT FROM sid
                     RETURNING p.field_id,p.val_id
                 )
                 SELECT array_agg(field_id ORDER BY field_id,val_id),array_agg(val_id ORDER BY field_id,val_id)
