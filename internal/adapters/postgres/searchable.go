@@ -1115,6 +1115,8 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		}
 		h.GenerationID = c.GenerationID
 		h.Availability = content.Availability{State: "retrieval_ready", Current: true, Searchable: true}
+		// The fenced identities bind this display metadata to the immutable
+		// Version. Only canonical records and coverage authorize serving.
 		h.CommonMetadata = d.CommonMetadata
 		p.ID, p.Text = c.SegmentID, c.Text
 		if sourceRanges == 1 {
