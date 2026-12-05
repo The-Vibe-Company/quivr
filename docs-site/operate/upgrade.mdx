@@ -77,7 +77,7 @@ If the release calls for `quivr migrate --contract`, review every deferred chang
 
 After upgrading to a release with compact facets, keep the API and workers running until index setup is ready. Allow disk space for both copies during the backfill. Drain and stop every older API and worker before starting retirement. The first successful scope retirement closes the rollback window for binaries that require the legacy facet index.
 
-1. Connect to PostgreSQL with `psql` as the database role that runs migrations. Verify and retire each Corpus generation using the following commands. A failed parity check leaves that generation on dual writes. Resolve the error and rerun the commands. Each successfully verified generation is committed separately.
+1. Connect to PostgreSQL with `psql` as the database role that runs migrations. Verify and retire each Corpus generation using the following commands. A failed parity check leaves that generation on dual writes. Resolve the error and rerun the commands. Each successfully verified generation is committed separately. If PostgreSQL reports that a scope exhausted its compact IDs, rebuild the Corpus with a smaller filter mapping and let the old generation finish purging before retrying.
 
    ```sql
    \set ON_ERROR_STOP on

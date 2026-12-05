@@ -225,6 +225,8 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
 				cursorKeys = "COALESCE($7::jsonb->>0,''),COALESCE($7::jsonb->>1,'')"
 			}
 			if stage == 2 && it.Kind == retrieval.PurgeGeneration {
+				// Prepared publication can write metadata before the accepted
+				// Version materializes. Resolve its Corpus as publication does.
 				args = []any{it.Organization, it.GenerationID, it.CorpusID, limit, cursor}
 				query = `WITH candidates AS MATERIALIZED (
     SELECT pm.organization,pm.version_id,pm.generation_id FROM projection_metadata pm
@@ -234,9 +236,14 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
    ), removed AS (
     DELETE FROM projection_metadata pm USING candidates c
     WHERE (pm.organization,pm.version_id,pm.generation_id)=(c.organization,c.version_id,c.generation_id)
-      AND EXISTS(
-       SELECT 1 FROM record_versions v JOIN records r ON(r.organization,r.id)=(v.organization,v.record_id)
-       WHERE v.organization=c.organization AND v.id=c.version_id AND r.corpus_id=$3 LIMIT 1)
+      AND $3=(
+       SELECT corpus_id FROM (
+        SELECT r.corpus_id FROM accepted_revisions a JOIN records r ON(r.organization,r.id)=(a.organization,a.record_id)
+        WHERE a.organization=c.organization AND a.version_id=c.version_id
+        UNION ALL
+        SELECT r.corpus_id FROM record_versions v JOIN records r ON(r.organization,r.id)=(v.organization,v.record_id)
+        WHERE v.organization=c.organization AND v.id=c.version_id
+       ) owner LIMIT 1)
    ) SELECT count(*),COALESCE((SELECT jsonb_build_array(version_id,generation_id) FROM candidates ORDER BY version_id DESC,generation_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
 			}
 			if query == "" {

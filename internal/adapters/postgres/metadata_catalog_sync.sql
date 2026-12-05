@@ -273,7 +273,21 @@ BEGIN
     SELECT scope_id,legacy_retired,compact_unavailable INTO STRICT sid,retired,unavailable FROM facet_scopes
     WHERE (organization,corpus_id,generation_id)=(org,corpus,generation);
     IF retired THEN RETURN; END IF;
-    IF unavailable THEN RAISE EXCEPTION 'compact facet IDs are exhausted for this scope'; END IF;
+    IF unavailable THEN
+        -- A replacement Generation can use a fresh dictionary. After a
+        -- purge, verify the old scope has no sources or derived entries.
+        -- Serialize this check with any publication to the scope.
+        PERFORM 1 FROM facet_scopes WHERE scope_id=sid FOR NO KEY UPDATE;
+        IF EXISTS (SELECT FROM projection_metadata pm WHERE pm.organization=org AND pm.generation_id=generation
+                   AND projection_metadata_corpus(pm.organization,pm.version_id)=corpus)
+            OR EXISTS (SELECT FROM facet_postings WHERE scope_id=sid)
+            OR EXISTS (SELECT FROM projection_metadata_filter_values
+                       WHERE (organization,corpus_id,generation_id)=(org,corpus,generation)) THEN
+            RAISE EXCEPTION 'compact facet IDs are exhausted; rebuild and purge this generation before retirement';
+        END IF;
+        UPDATE facet_scopes SET legacy_retired=true,compact_unavailable=false WHERE scope_id=sid;
+        RETURN;
+    END IF;
     IF EXISTS (SELECT FROM projection_metadata WHERE organization=org AND generation_id=generation
                AND (NOT compact_indexed OR NOT filter_indexed)) THEN
         RAISE EXCEPTION 'facet backfill is incomplete';

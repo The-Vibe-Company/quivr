@@ -19,6 +19,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
@@ -642,10 +643,32 @@ func TestFacetPostingParity(t *testing.T) {
 		if err = lock.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
-		for _, corpus := range []string{"cb", "cc"} {
-			if err = retire(corpus); err != nil {
-				t.Fatal(err)
-			}
+		if err = retire("cb"); err != nil {
+			t.Fatal(err)
+		}
+		// An exhausted scope with live sources cannot retire. Once its old
+		// Generation has been purged, the empty scope can finish retirement.
+		exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key)
+ VALUES ($1,'prepared','cc','pub','prepared')`, org)
+		exec(`INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command)
+ VALUES ($1,'prepared','text','prepared','prepared-version',1,'','{}')`, org)
+		exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+ VALUES ($1,'prepared-version',$2,'{"metadata.language":"en"}')`, org, gen)
+		exec(`INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'last-field'
+ FROM facet_scopes WHERE organization=$1 AND corpus_id='cc'`, org)
+		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.extra}','"overflow"')
+ WHERE organization=$1 AND version_id='v7'`, org)
+		if err = retire("cc"); err == nil {
+			t.Fatal("an exhausted scope retired before its source was purged")
+		}
+		exec(`INSERT INTO projection_purges(organization,kind,corpus_id,generation_id,version_id)
+ VALUES ($1,'generation','cc',$2,'')`, org, gen)
+		item := retrieval.PurgeItem{Kind: retrieval.PurgeGeneration, Organization: org, CorpusID: "cc", GenerationID: gen}
+		if done, err := (PurgeStore{Pool: pool}).RecordPurge(ctx, item, 0, true, 100); err != nil || !done {
+			t.Fatalf("purge abandoned generation: done=%t err=%v", done, err)
+		}
+		if err = retire("cc"); err != nil {
+			t.Fatalf("empty scope blocked retirement after purge: %v", err)
 		}
 		if err = EnsureIndexes(ctx, pool); err != nil {
 			t.Fatal(err)
