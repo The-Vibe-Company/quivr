@@ -121,6 +121,9 @@ func TestCatalogAndFacetsFilterByServingModality(t *testing.T) {
 		exec(`INSERT INTO visibility_grants(organization,corpus_id,source_namespace,visibility,allowed_principals)
  VALUES ($1,$2,'source','public','{}'),($1,$3,'source','public','{}')`, org, cid, second)
 		exec(`UPDATE records SET record_acl=ARRAY['another-reader'] WHERE organization=$1 AND id='r2'`, org)
+		// Give v1 a stored text mask over image segments to distinguish the
+		// header from segment derivation. v2 still infers image from its region.
+		exec(`UPDATE segmentations SET modality_mask=1 WHERE organization=$1 AND id='v1'`, org)
 		fields := []content.FacetField{{Field: "metadata.language", Type: "string", Limit: 10}}
 		q := content.FacetQuery{Modality: "image", Fields: fields, Records: content.RecordQuery{
 			CorpusIDs: []string{cid, second}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: cid, GenerationID: g.ID}, {CorpusID: second, GenerationID: g.ID}},
@@ -136,8 +139,8 @@ func TestCatalogAndFacetsFilterByServingModality(t *testing.T) {
 		var nativeImages int
 		if err := pool.QueryRow(ctx, `UPDATE facet_snapshots SET taken_at=taken_at-interval '10 seconds'
  WHERE organization=$1 AND corpus_id=$2 RETURNING taken_at,(data->'modalities'->'image'->>'count')::int`,
-			org, cid).Scan(&oldest, &nativeImages); err != nil || nativeImages != 2 {
-			t.Fatalf("native image count = %d, want two Records: %v", nativeImages, err)
+			org, cid).Scan(&oldest, &nativeImages); err != nil || nativeImages != 1 {
+			t.Fatalf("native image count = %d, want one legacy Record: %v", nativeImages, err)
 		}
 		tracer := &facetSQLTracer{}
 		cfg := pool.Config().Copy()
@@ -161,10 +164,10 @@ func TestCatalogAndFacetsFilterByServingModality(t *testing.T) {
 				t.Fatalf("snapshot as_of=%v with %d queries, want %v with one query", got.AsOf, tracer.count(""), oldest)
 			}
 		}
-		check(ctx, q, 3, true)
+		check(ctx, q, 2, true)
 		check(visibility.WithPrincipals(ctx, []string{"reader"}), q, 2, false)
 		q.Modality = "text"
-		check(ctx, q, 1, true)
+		check(ctx, q, 2, true)
 
 		// A previous binary's payload still serves its unfiltered rollup. A
 		// mode request scans until that payload has been refreshed.

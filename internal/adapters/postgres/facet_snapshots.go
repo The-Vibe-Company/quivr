@@ -13,7 +13,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
@@ -32,7 +31,8 @@ import (
 // Reading a snapshot that is missing or old refreshes it in the background,
 // at most once at a time per process and per Corpus across processes.
 const (
-	facetExactAttempt = time.Second
+	facetExactAttempt   = time.Second
+	facetSampleDeadline = 5 * time.Minute
 	// About this many Records are counted in a sample.
 	facetSampleRecords = 15000
 	// A snapshot keeps this many values of a field, and days of a date field.
@@ -45,13 +45,12 @@ const (
 	facetSnapshotCost   = 10
 	// A refresh holds its lease while running; on failure it shrinks the lease
 	// to a short back-off so transient failures recover promptly.
-	// A snapshot includes a membership scan, the unfiltered count, and up
-	// to four modality counts in the same repeatable-read transaction.
-	facetSnapshotStatementDeadline = 5 * time.Minute
-	facetSnapshotDeadline          = 6 * facetSnapshotStatementDeadline
-	facetSnapshotLease             = facetSnapshotDeadline + time.Minute
-	facetSnapshotFailBackoff       = 30 * time.Second
-	facetSnapshotWorkMem           = "64MB"
+	// A snapshot counts all modalities in one statement. Bound its MVCC
+	// snapshot lifetime independently of the request-path sample timeout.
+	facetSnapshotDeadline    = 2 * time.Minute
+	facetSnapshotLease       = facetSnapshotDeadline + time.Minute
+	facetSnapshotFailBackoff = 30 * time.Second
+	facetSnapshotWorkMem     = "64MB"
 	// Record IDs are this prefix and a SHA-256 in hex: a range of IDs is a
 	// uniform sample, read from the catalog index.
 	recordIDPrefix = "record_"
@@ -169,88 +168,6 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 		return err
 	})
 	return out, err
-}
-
-// All fields share the compact scan when it is ready. During the backfill,
-// fields supported by the legacy index still share its scan, with canonical
-// JSON aggregation for the other fields.
-func countSnapshotFields(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org string, q content.FacetQuery) ([][]rawBucket, error) {
-	if len(q.Fields) == 0 {
-		return nil, nil
-	}
-	ready, retired, err := facetPostingStatus(org, q.Records.FilterRoutes, func(sql string, args []any, dest ...any) error {
-		return tx.QueryRow(ctx, sql, args...).Scan(dest...)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if ready {
-		sql, args := compactFacetRowsSQL(ctx, org, q)
-		return scanFacetRows(ctx, tx, len(q.Fields), sql, args)
-	}
-	out := make([][]rawBucket, len(q.Fields))
-	var indexed, rest []int
-	for i, f := range q.Fields {
-		one := q
-		one.Fields = []content.FacetField{f}
-		if canUseFilterValuesFacets(one) {
-			indexed = append(indexed, i)
-		} else {
-			rest = append(rest, i)
-		}
-	}
-	if len(indexed) > 0 {
-		ready, err := filterValuesReady(ctx, tx, org, q.Records.FilterRoutes, pool)
-		if err != nil {
-			return nil, err
-		}
-		if !ready || retired {
-			indexed, rest = nil, nil
-			for i := range q.Fields {
-				rest = append(rest, i)
-			}
-		}
-	}
-	if len(indexed) > 0 {
-		if err := hashJoinsOnly(ctx, tx); err != nil {
-			return nil, err
-		}
-		these := q
-		these.Fields = make([]content.FacetField, len(indexed))
-		for j, i := range indexed {
-			these.Fields[j] = q.Fields[i]
-		}
-		sql, args := filterValuesFacetRowsSQL(ctx, org, these, "")
-		counted, err := scanFacetRows(ctx, tx, len(indexed), sql, args)
-		if err != nil {
-			return nil, err
-		}
-		for j, i := range indexed {
-			out[i] = counted[j]
-		}
-	}
-	if len(rest) == 0 {
-		return out, nil
-	}
-	// The remaining fields read projection_metadata, where the planner's
-	// own join choice stands.
-	if _, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop','on',true)`); err != nil {
-		return nil, err
-	}
-	others := q
-	others.Fields = make([]content.FacetField, len(rest))
-	for j, i := range rest {
-		others.Fields[j] = q.Fields[i]
-	}
-	sql, args := facetRowsSQL(ctx, org, others, "")
-	counted, err := scanFacetRows(ctx, tx, len(rest), sql, args)
-	if err != nil {
-		return nil, err
-	}
-	for j, i := range rest {
-		out[i] = counted[j]
-	}
-	return out, nil
 }
 
 // bounded runs fn in a read-only transaction under the statement limit and
@@ -577,7 +494,7 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 	work, cancel := context.WithTimeout(ctx, facetSnapshotDeadline)
 	defer cancel()
 	var snap facetSnapshot
-	err = s.bounded(work, facetSnapshotStatementDeadline, facetSnapshotDeadline, facetSnapshotWorkMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
+	err = s.bounded(work, facetSnapshotDeadline, facetSnapshotDeadline, facetSnapshotWorkMem, pgx.ReadCommitted, func(tx pgx.Tx) error {
 		var err error
 		snap, err = s.buildFacetSnapshot(work, tx, org, q)
 		return err
@@ -601,56 +518,6 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 		shrinkLease()
 	}
 	return err
-}
-
-func (s RecordStore) buildFacetSnapshot(ctx context.Context, tx pgx.Tx, org string, q content.FacetQuery) (facetSnapshot, error) {
-	var generation *string
-	route := q.Records.FilterRoutes[0]
-	if err := tx.QueryRow(ctx, "SELECT "+routedGenerationSQL("$1", "$2"), org, route.CorpusID).Scan(&generation); err != nil {
-		return facetSnapshot{}, err
-	}
-	if generation == nil || *generation != route.GenerationID {
-		return facetSnapshot{}, errSnapshotRouteChanged
-	}
-	// Find serving modalities from the same repeatable-read snapshot as the
-	// unfiltered and per-modality field counts. DISTINCT counts a Version with
-	// multiple passages of one modality only once.
-	args := []any{org, q.Records.CorpusIDs}
-	where := catalogRange(q.Records, &args)
-	rows, err := tx.Query(ctx, `SELECT m.modality,count(*) FROM records
- CROSS JOIN LATERAL (SELECT DISTINCT `+segmentModalitySQL+` AS modality`+
-		catalogModalityMembershipSQL(routedGenerationSQL("records.organization", "records.corpus_id"))+`) m
- WHERE `+where+` GROUP BY m.modality`, args...)
-	if err != nil {
-		return facetSnapshot{}, err
-	}
-	counts := map[string]int64{}
-	var mode string
-	var count int64
-	_, err = pgx.ForEachRow(rows, []any{&mode, &count}, func() error {
-		counts[mode] = count
-		return nil
-	})
-	if err != nil {
-		return facetSnapshot{}, err
-	}
-	counted, err := countSnapshotFields(ctx, tx, s.Pool, org, q)
-	if err != nil {
-		return facetSnapshot{}, err
-	}
-	snap := facetSnapshot{Fields: snapshotFields(q.Fields, counted), Modalities: map[string]snapshotModality{}}
-	for _, mode := range []string{content.ModalityText, content.ModalityImage, content.ModalityAudio, content.ModalityVideo} {
-		var buckets [][]rawBucket
-		if counts[mode] > 0 {
-			q.Records.Modality = mode
-			buckets, err = countSnapshotFields(ctx, tx, s.Pool, org, q)
-			if err != nil {
-				return facetSnapshot{}, err
-			}
-		}
-		snap.Modalities[mode] = snapshotModality{Count: counts[mode], Fields: snapshotFields(q.Fields, buckets)}
-	}
-	return snap, nil
 }
 
 func snapshotFields(fields []content.FacetField, counted [][]rawBucket) map[string]snapshotField {
@@ -685,7 +552,7 @@ func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.Fac
 		bound = int(math.Ceil(float64(facetSampleRecords) * span / 256 / float64(probe)))
 	}
 	// The rest of the request's time bounds the count on the server too.
-	limit := facetSnapshotStatementDeadline
+	limit := facetSampleDeadline
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = time.Until(deadline)
 	}

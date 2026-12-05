@@ -73,6 +73,10 @@ func TestBaselinePromotionRollbackAndHydrationFences(t *testing.T) {
 	if err = service.SaveSegmentation(ctx, scope.Organization, v, seg); err != nil {
 		t.Fatal("retry changed segmentation", err)
 	}
+	var mask *int16
+	if err := pool.QueryRow(ctx, `SELECT modality_mask FROM segmentations WHERE organization=$1 AND id=$2`, scope.Organization, seg.ID).Scan(&mask); err != nil || mask == nil || *mask != 1 {
+		t.Fatalf("persisted text segmentation has modality mask %v, want text bit: %v", mask, err)
+	}
 	// Immutable artifact writes do not wait for unrelated journal commits.
 	// The real row lock controls the slow path; a deadline bounds observation.
 	journal, err := pool.Begin(ctx)

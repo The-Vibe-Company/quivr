@@ -248,6 +248,15 @@ const saveSegmentationSQL = `WITH input AS MATERIALIZED (
 SELECT EXISTS(SELECT 1 FROM seg),
  (SELECT digest FROM segmentations WHERE organization=$1 AND id=$2)`
 
+// Both publication paths summarize persisted rows, so a segment ID collision
+// cannot add a modality that was not written to this segmentation.
+const finishSegmentationSQL = `WITH summary AS (
+ UPDATE segmentations SET modality_mask=COALESCE((` + segmentationModalityMaskSQL + `=($1,$3)),0)
+ WHERE organization=$1 AND id=$3
+)
+UPDATE record_versions SET segmented_at=clock_timestamp()
+ WHERE organization=$1 AND id=$2 AND segmented_at IS NULL AND materialized_at IS NOT NULL`
+
 type segmentInsertBatch struct {
 	IDs         []string
 	PartKeys    []string
@@ -333,7 +342,7 @@ func prepareSegmentation(ctx context.Context, tx pgx.Tx, org string, result cont
 	}
 	return func() error {
 		// Mutable progress follows the journal fence in prepared groups.
-		if _, err := tx.Exec(ctx, `UPDATE record_versions SET segmented_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND segmented_at IS NULL AND materialized_at IS NOT NULL`, org, result.VersionID); err != nil {
+		if _, err := tx.Exec(ctx, finishSegmentationSQL, org, result.VersionID, result.ID); err != nil {
 			return err
 		}
 		return enqueueProjectionPurge(ctx, tx, org, result.VersionID)
