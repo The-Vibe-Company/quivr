@@ -194,7 +194,7 @@ func TestFacetPostingParity(t *testing.T) {
 
 	const org = "fv-parity"
 	const gen = "gen-parity"
-	exec := func(sql string, args ...any) {
+	exec := func(t *testing.T, sql string, args ...any) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, sql, args...); err != nil {
 			t.Fatal(err)
@@ -204,10 +204,10 @@ func TestFacetPostingParity(t *testing.T) {
 		id       string
 		archived bool
 	}{{"ca", false}, {"cb", false}, {"cc", true}, {"empty", false}} {
-		exec(`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval,archived) VALUES($1,$2,$2,'\x'::bytea,$2,'{}'::jsonb,$3)`, org, c.id, c.archived)
+		exec(t, `INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval,archived) VALUES($1,$2,$2,'\x'::bytea,$2,'{}'::jsonb,$3)`, org, c.id, c.archived)
 	}
-	exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES($1,'b1','k1','s1',1)`, org)
-	exec(`INSERT INTO visibility_grants(organization,corpus_id,source_namespace,visibility,allowed_principals) VALUES
+	exec(t, `INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES($1,'b1','k1','s1',1)`, org)
+	exec(t, `INSERT INTO visibility_grants(organization,corpus_id,source_namespace,visibility,allowed_principals) VALUES
 		($1,'ca','pub','public','{}'),
 		($1,'cb','pub','public','{}'),
 		($1,'ca','priv','restricted',ARRAY['user:alice']),
@@ -215,18 +215,18 @@ func TestFacetPostingParity(t *testing.T) {
 
 	seedDoc := func(corpusID, recordID, ns, versionID string, acceptedAt string, acl []string, withdrawn, ready, quarantined, tombstoned bool, meta map[string]any) {
 		t.Helper()
-		exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id,current_accepted_at,withdrawn,record_acl)
+		exec(t, `INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id,current_accepted_at,withdrawn,record_acl)
 			VALUES($1,$2,$3,$4,$2,$5,$6::timestamptz,$7,$8)`, org, recordID, corpusID, ns, versionID, acceptedAt, withdrawn, acl)
-		exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready,quarantined)
+		exec(t, `INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready,quarantined)
 			VALUES($1,$2,$3,'text',$2,1,'','{}'::jsonb,'b1','b1',$4,$5)`, org, versionID, recordID, ready, quarantined)
 		if tombstoned {
-			exec(`INSERT INTO tombstones(organization,record_id) VALUES($1,$2)`, org, recordID)
+			exec(t, `INSERT INTO tombstones(organization,record_id) VALUES($1,$2)`, org, recordID)
 		}
 		raw, err := json.Marshal(meta)
 		if err != nil {
 			t.Fatal(err)
 		}
-		exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,$2,$3,$4::jsonb)`, org, versionID, gen, string(raw))
+		exec(t, `INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,$2,$3,$4::jsonb)`, org, versionID, gen, string(raw))
 	}
 
 	// Eligible documents covering duplicate array members, ties in C byte order,
@@ -275,9 +275,9 @@ func TestFacetPostingParity(t *testing.T) {
 	seedDoc("cb", "record_70", "pub", "v10", "2026-10-01T00:00:00Z", nil, false, false, false, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}, "metadata.published_at": "2020-01-01T00:00:00.000Z"})
 	seedDoc("cb", "record_80", "pub", "v11", "2026-10-01T00:00:00Z", nil, false, true, false, true, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}, "metadata.published_at": "2020-01-01T00:00:00.000Z"})
 	// Superseded non-current version must not be counted.
-	exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready,quarantined)
+	exec(t, `INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready,quarantined)
 		VALUES($1,'v1_old','record_10','old','v1_old',0,'','{}'::jsonb,'b1','b1',true,false)`, org)
-	exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,'v1_old',$2,'{"metadata.language":"stale","metadata.subjects":["stale"],"metadata.published_at":"1999-01-01T00:00:00.000Z"}'::jsonb)`, org, gen)
+	exec(t, `INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,'v1_old',$2,'{"metadata.language":"stale","metadata.subjects":["stale"],"metadata.published_at":"1999-01-01T00:00:00.000Z"}'::jsonb)`, org, gen)
 
 	tracer := &facetSQLTracer{}
 	cfg := pool.Config().Copy()
@@ -290,7 +290,7 @@ func TestFacetPostingParity(t *testing.T) {
 
 	// runSQL reads the buckets of a statement counting that many fields, with
 	// hash joins only when it reads the filter values, as the store does.
-	runSQL := func(qCtx context.Context, fields int, sql string, args []any) [][]rawBucket {
+	runSQL := func(t *testing.T, qCtx context.Context, fields int, sql string, args []any) [][]rawBucket {
 		t.Helper()
 		tx, err := tracedPool.BeginTx(qCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 		if err != nil {
@@ -422,7 +422,7 @@ func TestFacetPostingParity(t *testing.T) {
 				t.Fatalf("expected a sample to read projection_metadata")
 			}
 			pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, tc.below)
-			want := runSQL(tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
+			want := runSQL(t, tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
 			if strings.HasPrefix(tc.name, "datetime") && len(want[0]) < 2 {
 				t.Fatalf("pm buckets = %#v; a date case needs several buckets to compare", want)
 			}
@@ -479,9 +479,9 @@ func TestFacetPostingParity(t *testing.T) {
 	for _, tc := range multiCases {
 		t.Run(tc.name, func(t *testing.T) {
 			fvSQL, fvArgs := filterValuesFacetRowsSQL(tc.ctx, org, tc.q, "")
-			got := runSQL(tc.ctx, len(tc.q.Fields), fvSQL, fvArgs)
+			got := runSQL(t, tc.ctx, len(tc.q.Fields), fvSQL, fvArgs)
 			pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, "")
-			want := runSQL(tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
+			want := runSQL(t, tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("buckets = %#v, want exact pm parity %#v", got, want)
 			}
@@ -507,7 +507,7 @@ func TestFacetPostingParity(t *testing.T) {
 		t.Fatalf("snapshot refresh used %d compact count statements, want one for all fields", n)
 	}
 	pmSQL, pmArgs := facetRowsSQL(ctx, org, snapshotQuery, "")
-	if want := runSQL(ctx, len(snapshotFields), pmSQL, pmArgs); !reflect.DeepEqual(got, want) || len(want[len(want)-1]) == 0 {
+	if want := runSQL(t, ctx, len(snapshotFields), pmSQL, pmArgs); !reflect.DeepEqual(got, want) || len(want[len(want)-1]) == 0 {
 		t.Fatalf("snapshot buckets = %#v, want exact pm parity %#v with a counted number field", got, want)
 	}
 	// EXPLAIN shape: one scan of records and of record_versions for all the
@@ -569,14 +569,14 @@ func TestFacetPostingParity(t *testing.T) {
 	// If legacy is also pending, canonical JSON still yields identical counts.
 	tc := cases[1]
 	pmSQL, pmArgs = facetRowsSQL(tc.ctx, org, tc.q, "")
-	want := runSQL(tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
-	exec(`UPDATE projection_metadata SET compact_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
+	want := runSQL(t, tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
+	exec(t, `UPDATE projection_metadata SET compact_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
 	tracer.reset()
 	got, err = facetRows(tc.ctx, tracedPool, org, tc.q, "")
 	if err != nil || !reflect.DeepEqual(got, want) || !tracer.saw("FROM projection_metadata_filter_values fv") {
 		t.Fatalf("legacy fallback = %#v, want %#v during compact backfill: %v", got, want, err)
 	}
-	exec(`UPDATE projection_metadata SET filter_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
+	exec(t, `UPDATE projection_metadata SET filter_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
 	tracer.reset()
 	got, err = facetRows(tc.ctx, tracedPool, org, tc.q, "")
 	if err != nil || !reflect.DeepEqual(got, want) || !tracer.saw("JOIN projection_metadata pm") {
@@ -590,12 +590,6 @@ func TestFacetPostingParity(t *testing.T) {
 		t.Fatalf("a count that reads projection_metadata must keep the planner's join choice")
 	}
 	t.Run("resumable retirement while publishing", func(t *testing.T) {
-		exec := func(sql string, args ...any) {
-			t.Helper()
-			if _, err := pool.Exec(ctx, sql, args...); err != nil {
-				t.Fatal(err)
-			}
-		}
 		retire := func(corpus string) error {
 			_, err := pool.Exec(ctx, `SELECT retire_legacy_facet_scope($1,$2,$3)`, org, corpus, gen)
 			return err
@@ -606,13 +600,13 @@ func TestFacetPostingParity(t *testing.T) {
 		if err := EnsureIndexes(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
-		exec(`DELETE FROM facet_postings p USING facet_scopes s, facet_versions fv WHERE
+		exec(t, `DELETE FROM facet_postings p USING facet_scopes s, facet_versions fv WHERE
  (p.scope_id,p.version_int)=(fv.scope_id,fv.version_int) AND p.scope_id=s.scope_id
  AND s.organization=$1 AND fv.version_id='v1'`, org)
 		if err := retire("ca"); err == nil {
 			t.Fatal("retirement accepted a generation with missing postings")
 		}
-		exec(`UPDATE projection_metadata SET data=data WHERE organization=$1 AND version_id='v1'`, org)
+		exec(t, `UPDATE projection_metadata SET data=data WHERE organization=$1 AND version_id='v1'`, org)
 
 		// An existing lock on a legacy row makes the first prune incomplete.
 		// A new publication to the retired scope must still commit and count.
@@ -631,7 +625,7 @@ func TestFacetPostingParity(t *testing.T) {
 		if err = EnsureIndexes(ctx, pool); !errors.Is(err, ErrIndexBusy) {
 			t.Fatalf("prune with locked rows: got %v, want resumable busy", err)
 		}
-		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.subjects}','["new","new"]')
+		exec(t, `UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.subjects}','["new","new"]')
  WHERE organization=$1 AND version_id='v1'`, org)
 		var unique, shared bool
 		if err = pool.QueryRow(ctx, `SELECT
@@ -648,20 +642,20 @@ func TestFacetPostingParity(t *testing.T) {
 		}
 		// An exhausted scope with live sources cannot retire. Once its old
 		// Generation has been purged, the empty scope can finish retirement.
-		exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key)
+		exec(t, `INSERT INTO records(organization,id,corpus_id,namespace,record_key)
  VALUES ($1,'prepared','cc','pub','prepared')`, org)
-		exec(`INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command)
+		exec(t, `INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command)
  VALUES ($1,'prepared','text','prepared','prepared-version',1,'','{}')`, org)
-		exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+		exec(t, `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
  VALUES ($1,'prepared-version',$2,'{"metadata.language":"en"}')`, org, gen)
-		exec(`INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'last-field'
+		exec(t, `INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'last-field'
  FROM facet_scopes WHERE organization=$1 AND corpus_id='cc'`, org)
-		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.extra}','"overflow"')
+		exec(t, `UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.extra}','"overflow"')
  WHERE organization=$1 AND version_id='v7'`, org)
 		if err = retire("cc"); err == nil {
 			t.Fatal("an exhausted scope retired before its source was purged")
 		}
-		exec(`INSERT INTO projection_purges(organization,kind,corpus_id,generation_id,version_id)
+		exec(t, `INSERT INTO projection_purges(organization,kind,corpus_id,generation_id,version_id)
  VALUES ($1,'generation','cc',$2,'')`, org, gen)
 		item := retrieval.PurgeItem{Kind: retrieval.PurgeGeneration, Organization: org, CorpusID: "cc", GenerationID: gen}
 		if done, err := (PurgeStore{Pool: pool}).RecordPurge(ctx, item, 0, true, 100); err != nil || !done {
@@ -673,11 +667,11 @@ func TestFacetPostingParity(t *testing.T) {
 		if err = EnsureIndexes(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
-		exec(`SELECT finish_legacy_facet_retirement()`)
+		exec(t, `SELECT finish_legacy_facet_retirement()`)
 		if err = EnsureIndexes(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
-		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.subjects}','["new","new","later"]')
+		exec(t, `UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.subjects}','["new","new","later"]')
  WHERE organization=$1 AND version_id='v1'`, org)
 
 		var legacyRows, legacyIndexes int
@@ -696,16 +690,16 @@ func TestFacetPostingParity(t *testing.T) {
 		if !tracer.saw("JOIN facet_postings p") || tracer.saw("JOIN projection_metadata pm") {
 			t.Fatal("an empty corpus forced the retired generation back to JSON")
 		}
-		want, decodeErr := decodeFacets(tc.q.Fields, runSQL(ctx, len(tc.q.Fields), pmSQL, pmArgs))
+		want, decodeErr := decodeFacets(tc.q.Fields, runSQL(t, ctx, len(tc.q.Fields), pmSQL, pmArgs))
 		if err != nil || decodeErr != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("counts after retirement = %v, want %v: %v, %v", got, want, err, decodeErr)
 		}
 
 		// An exhausted dictionary must never reject publication or expose
 		// stale compact results, even after the legacy index has retired.
-		exec(`INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'last-field'
+		exec(t, `INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,32767,'last-field'
  FROM facet_scopes WHERE organization=$1 AND corpus_id='ca'`, org)
-		exec(`UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.extra}','"new-value"')
+		exec(t, `UPDATE projection_metadata SET data=jsonb_set(data,'{metadata.extra}','"new-value"')
  WHERE organization=$1 AND version_id='v1'`, org)
 		query.Fields = []content.FacetField{{Field: "metadata.extra", Type: "string", Limit: 1}}
 		tracer.reset()
