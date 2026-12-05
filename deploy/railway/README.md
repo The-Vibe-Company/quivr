@@ -89,8 +89,10 @@ to 1.40.8. Check `/v1/meta` at each step. After the final step, exercise lexical
 semantic and hybrid search before resuming writes. Recover from the pre-upgrade
 backup if needed. A newer volume may be incompatible with an older server.
 
-Quivr updates existing ACORN HNSW indexes to PathSeer in place. Existing
-vector compression stays in place, and RQ-8 is the default for new indexes.
+Quivr updates existing ACORN HNSW indexes to PathSeer in place after it
+confirms server support. Quivr keeps ACORN on older servers and when support
+cannot be confirmed. Existing vector compression stays in place, and RQ-8
+is the default for new indexes.
 Filtered Catalog browsing falls back to PostgreSQL for older collections
 created without `indexNullState`. To use the Weaviate browse index for that
 data, populate a new collection with null indexing enabled and route the
