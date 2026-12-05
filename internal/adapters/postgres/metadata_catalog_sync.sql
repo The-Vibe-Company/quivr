@@ -92,6 +92,8 @@ BEGIN
             JOIN (SELECT DISTINCT field_id,val_id FROM unnest(fields,vals) AS k(field_id,val_id)) k
                 USING (field_id,val_id)
             WHERE d.scope_id=sid
+              AND (NOT enqueue OR NOT EXISTS (SELECT FROM facet_postings p
+                     WHERE (p.scope_id,p.field_id,p.val_id)=(sid,d.field_id,d.val_id)))
             ORDER BY d.field_id,d.val_id FOR UPDATE OF d SKIP LOCKED
         ) d;
 
@@ -263,6 +265,19 @@ BEGIN
                 END IF;
             END LOOP;
             IF TG_OP = 'UPDATE' AND removed_fields IS NOT NULL THEN
+                -- Values reposted by this transaction stay live until a
+                -- later removal. Keep their shared pins through any INSERT
+                -- trigger for the same upsert.
+                SELECT array_agg(k.field_id ORDER BY k.field_id,k.val_id),
+                       array_agg(k.val_id ORDER BY k.field_id,k.val_id)
+                INTO removed_fields,removed_values
+                FROM unnest(removed_fields,removed_values) AS k(field_id,val_id)
+                WHERE NOT EXISTS (
+                    SELECT FROM facet_versions v JOIN facet_postings p
+                        ON p.version_int=v.version_int AND p.scope_id IS NOT DISTINCT FROM sid
+                    WHERE v.scope_id=sid AND v.version_id=ANY(batch.versions)
+                      AND (p.field_id,p.val_id)=(k.field_id,k.val_id)
+                );
                 PERFORM projection_metadata_compact_prune(sid,removed_fields,removed_values,true);
             END IF;
         EXCEPTION WHEN numeric_value_out_of_range OR sequence_generator_limit_exceeded THEN
@@ -335,8 +350,9 @@ BEGIN
     WHERE (organization,corpus_id,generation_id)=(org,corpus,generation);
     IF retired THEN RETURN; END IF;
     IF unavailable THEN
-        -- A replacement Generation can use a fresh dictionary. After a
-        -- purge, verify the old scope has no sources or derived entries.
+        -- The cluster-wide facet_value_ids sequence supplies negative IDs to
+        -- every scope. A replacement generation cannot reset that sequence.
+        -- After a purge, verify the old scope has no sources or derived entries.
         -- Serialize this check with any publication to the scope.
         PERFORM 1 FROM facet_scopes WHERE scope_id=sid FOR NO KEY UPDATE;
         IF EXISTS (SELECT FROM projection_metadata pm WHERE pm.organization=org AND pm.generation_id=generation

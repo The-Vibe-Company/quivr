@@ -145,6 +145,33 @@ func TestFacetPruneRechecksPinnedDictionaryValue(t *testing.T) {
 	}
 }
 
+func TestFacetReplayLeavesPublishedDictionaryValueShareable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	pool := facetConcurrencyPool(t, ctx)
+	if err := (RecordStore{Pool: pool}).SaveProjectionMetadata(ctx, "fixture", "older", "generation",
+		map[string]any{"category": "shared"}); err != nil {
+		t.Fatal(err)
+	}
+
+	replay, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replay.Rollback(ctx)
+	if _, err := replay.Exec(ctx, `UPDATE projection_metadata SET data=data WHERE version_id='older'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// An INSERT trigger in a competing mixed upsert must be able to pin the
+	// value while the replay's UPDATE trigger still holds its locks.
+	var valID int
+	if err := pool.QueryRow(ctx, `SELECT val_id FROM facet_values
+ WHERE value='"shared"'::jsonb FOR KEY SHARE NOWAIT`).Scan(&valID); err != nil {
+		t.Fatalf("pin value during an uncommitted replay: %v", err)
+	}
+}
+
 func facetConcurrencyPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
 	pool := queueWorkPool(t, ctx)
