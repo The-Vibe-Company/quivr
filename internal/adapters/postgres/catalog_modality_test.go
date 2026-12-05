@@ -121,6 +121,9 @@ func TestCatalogAndFacetsFilterByServingModality(t *testing.T) {
 		exec(`INSERT INTO visibility_grants(organization,corpus_id,source_namespace,visibility,allowed_principals)
  VALUES ($1,$2,'source','public','{}'),($1,$3,'source','public','{}')`, org, cid, second)
 		exec(`UPDATE records SET record_acl=ARRAY['another-reader'] WHERE organization=$1 AND id='r2'`, org)
+		// The snapshot must count both a populated header and a legacy
+		// header whose image modality is inferred from its region.
+		exec(`UPDATE segmentations SET modality_mask=2 WHERE organization=$1 AND id IN ('v1','v5')`, org)
 		fields := []content.FacetField{{Field: "metadata.language", Type: "string", Limit: 10}}
 		q := content.FacetQuery{Modality: "image", Fields: fields, Records: content.RecordQuery{
 			CorpusIDs: []string{cid, second}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: cid, GenerationID: g.ID}, {CorpusID: second, GenerationID: g.ID}},

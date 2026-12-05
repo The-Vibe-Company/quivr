@@ -276,11 +276,13 @@ const (
 // the consumer. If some routes are still pending and any route has retired its
 // legacy rows, the canonical JSON projection can answer for all routes.
 // A missing scope with no pending sources contributes zero postings.
-const compactFacetStatusSQL = `SELECT EXISTS(SELECT FROM facet_legacy_retirement) AND coalesce(bool_and(NOT coalesce(s.compact_unavailable,false) AND NOT EXISTS(
+const compactFacetStatusSelectSQL = `SELECT EXISTS(SELECT FROM facet_legacy_retirement) AND coalesce(bool_and(NOT coalesce(s.compact_unavailable,false) AND NOT EXISTS(
  SELECT FROM projection_metadata pm WHERE pm.organization=$1 AND pm.generation_id=route.generation_id AND NOT pm.compact_indexed)),false),
- coalesce(bool_or(s.legacy_retired),false) OR EXISTS(SELECT FROM facet_legacy_retirement WHERE retired)
- FROM unnest($2::text[],$3::text[]) route(corpus_id,generation_id)
- LEFT JOIN facet_scopes s ON (s.organization,s.corpus_id,s.generation_id)=($1,route.corpus_id,route.generation_id)`
+ coalesce(bool_or(s.legacy_retired),false) OR EXISTS(SELECT FROM facet_legacy_retirement WHERE retired)`
+
+const compactFacetStatusScopeSQL = ` LEFT JOIN facet_scopes s ON (s.organization,s.corpus_id,s.generation_id)=($1,route.corpus_id,route.generation_id)`
+
+const compactFacetStatusSQL = compactFacetStatusSelectSQL + ` FROM unnest($2::text[],$3::text[]) route(corpus_id,generation_id)` + compactFacetStatusScopeSQL
 
 func facetPostingStatus(org string, routes []content.CatalogFilterRoute, scan func(string, []any, ...any) error) (ready, retired bool, err error) {
 	corpora, generations := make([]string, len(routes)), make([]string, len(routes))
