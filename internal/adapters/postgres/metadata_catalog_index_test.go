@@ -111,7 +111,7 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 				}
 				q := content.RecordQuery{CorpusIDs: []string{"corpus"}, Metadata: []corpus.MetadataFilter{{Field: "requested"}}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: "corpus", GenerationID: "generation", Filters: filters}}, Order: order, Limit: limit}
 				for _, deep := range []bool{false, true} {
-					trace.queries = nil
+					*trace = metadataPageTrace{}
 					got, err := store.Records(ctx, "example", "corpus", q)
 					if err != nil || len(got) != limit {
 						t.Fatalf("deep=%t got %d records: %v", deep, len(got), err)
@@ -139,8 +139,14 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 					if deep && got[0].ID == q.AfterID {
 						t.Fatal("cursor repeated its record")
 					}
+					if trace.unbatchedTimeouts != 1 || trace.batches < 1 {
+						t.Fatalf("expected one setup timeout and batched data reads, got %d standalone timeouts and %d read batches", trace.unbatchedTimeouts, trace.batches)
+					}
 					indexed := false
 					for _, query := range trace.queries {
+						if deep && strings.Contains(query.sql, "FROM pg_index") {
+							t.Fatal("warm catalog page checked pg_index")
+						}
 						if !strings.HasPrefix(query.sql, "WITH ") && !strings.HasPrefix(query.sql, "SELECT ") {
 							continue
 						}
@@ -358,10 +364,30 @@ type metadataPageQuery struct {
 	sql  string
 	args []any
 }
-type metadataPageTrace struct{ queries []metadataPageQuery }
+type metadataPageTrace struct {
+	queries           []metadataPageQuery
+	batches           int
+	unbatchedTimeouts int
+}
 
 func (s *metadataPageTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, "set_config('statement_timeout'") {
+		s.unbatchedTimeouts++
+	}
 	s.queries = append(s.queries, metadataPageQuery{d.SQL, append([]any(nil), d.Args...)})
 	return ctx
 }
 func (*metadataPageTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (s *metadataPageTrace) TraceBatchStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
+	if d.Batch.Len() == 2 {
+		s.batches++
+	}
+	return ctx
+}
+
+func (s *metadataPageTrace) TraceBatchQuery(_ context.Context, _ *pgx.Conn, d pgx.TraceBatchQueryData) {
+	s.queries = append(s.queries, metadataPageQuery{d.SQL, d.Args})
+}
+
+func (*metadataPageTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}

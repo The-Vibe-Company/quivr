@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/The-Vibe-Company/quivr/internal/content"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Owns the storage delta contract: retrying an observation cannot add another
@@ -142,7 +145,9 @@ func TestCorpusStatsBoundedReads(t *testing.T) {
  SELECT 'example','corpus','source-'||lpad(i::text,6,'0'),'unknown',0,1,1 FROM generate_series(1,20000)i;
  INSERT INTO corpus_record_hours(organization,corpus_id,hour,shard,eligible,catalog)
  SELECT 'example','corpus','2025-01-01'::timestamptz+i*interval '1 hour',0,1,1 FROM generate_series(0,8759)i;
- INSERT INTO corpus_record_bootstrap(organization,corpus_id,complete) VALUES('example','corpus',true); ANALYZE`); err != nil {
+ INSERT INTO corpus_record_bootstrap(organization,corpus_id,complete) VALUES('example','corpus',true);
+ UPDATE records SET current_accepted_at='2025-01-01',record_acl=ARRAY['user:reader'] WHERE id='r1';
+ UPDATE records SET current_accepted_at='2025-01-02' WHERE id='r2'; ANALYZE`); err != nil {
 		t.Fatal(err)
 	}
 	trace := &statsReadTrace{}
@@ -158,9 +163,15 @@ func TestCorpusStatsBoundedReads(t *testing.T) {
 	if err != nil || got.Total != 20000 || len(got.Sources.Items) != 10 || got.Sources.Next == nil {
 		t.Fatalf("source page: %+v %v", got, err)
 	}
-	result, err := store.RecordCount(ctx, "example", "corpus", content.RecordQuery{})
+	service := content.Service{Stats: store, Corpora: Store{Pool: traced}}
+	scope := corpus.Scope{Organization: "example", Corpora: []string{"*"}, Actions: []string{"content:read"}}
+	before := len(trace.Queries)
+	result, err := service.RecordCount(ctx, scope, "corpus", content.RecordQuery{})
 	if err != nil || result.Count != 20000 || !result.Approximate || !result.Complete {
 		t.Fatalf("unbounded count: %+v %v", result, err)
+	}
+	if queries := trace.Queries[before:]; len(queries) != 1 || strings.Contains(queries[0].SQL, "corpus_record_hours") {
+		t.Fatalf("large complete count must issue only its total header, got %v", queries)
 	}
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	to := from.Add(365 * 24 * time.Hour)
@@ -198,6 +209,51 @@ func TestCorpusStatsBoundedReads(t *testing.T) {
 			}
 		}
 		walk(plans[0].Plan)
+	}
+
+	until := from.Add(24 * time.Hour)
+	bounded := content.RecordQuery{AcceptedAfter: &from, AcceptedBefore: &until}
+	delegated := visibility.WithPrincipals(ctx, []string{"user:reader"})
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		q    content.RecordQuery
+	}{
+		{name: "bounded", ctx: ctx, q: bounded},
+		{name: "delegated", ctx: delegated},
+		{name: "bounded delegated", ctx: delegated, q: bounded},
+	} {
+		got, err := service.RecordCount(tc.ctx, scope, "corpus", tc.q)
+		if err != nil || got.Count != 1 || got.Approximate || !got.Complete {
+			t.Fatalf("%s count: %+v %v", tc.name, got, err)
+		}
+	}
+
+	if _, err = pool.Exec(ctx, `UPDATE corpus_record_bootstrap SET complete=false`); err != nil {
+		t.Fatal(err)
+	}
+	before = len(trace.Queries)
+	result, err = service.RecordCount(ctx, scope, "corpus", content.RecordQuery{})
+	if err != nil || result.Count != 20000 || !result.Approximate || result.Complete || len(trace.Queries)-before != 3 {
+		t.Fatalf("large incomplete count must check the canonical cap: %+v %v (%d commands)", result, err, len(trace.Queries)-before)
+	}
+	if _, err = pool.Exec(ctx, `DELETE FROM records WHERE record_key::int>10000;
+ UPDATE corpus_record_totals SET catalog=10000;
+ UPDATE corpus_record_bootstrap SET complete=true`); err != nil {
+		t.Fatal(err)
+	}
+	result, err = service.RecordCount(ctx, scope, "corpus", content.RecordQuery{})
+	if err != nil || result.Count != 10000 || result.Approximate || !result.Complete {
+		t.Fatalf("count at threshold: %+v %v", result, err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE corpora SET archived=true WHERE id='corpus'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.RecordCount(delegated, scope, "corpus", bounded); !errors.Is(err, corpus.ErrArchived) {
+		t.Fatalf("archived count: %v", err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE corpora SET archived=false WHERE id='corpus'`); err != nil {
+		t.Fatal(err)
 	}
 
 	// A lock outage is infrastructure, not an oversized time window. Exercise

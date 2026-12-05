@@ -2,12 +2,15 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
-	"github.com/The-Vibe-Company/quivr/internal/visibility"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,32 +20,60 @@ type CorpusStatsStore struct{ Pool *pgxpool.Pool }
 
 var _ content.CorpusStatsReader = CorpusStatsStore{}
 
-// RecordCount keeps exact bounded catalog semantics. A large unbounded query
-// cannot count the corpus: its only canonical read is a capped membership probe.
-func (s CorpusStatsStore) RecordCount(ctx context.Context, org, id string, q content.RecordQuery) (out content.RecordCountResult, err error) {
+// RecordCount uses the rollup for large unfiltered, unbounded counts once
+// bootstrap is complete. Small catalogs still use an exact membership count.
+func (s CorpusStatsStore) RecordCount(ctx context.Context, org, id string, q content.RecordQuery) (content.RecordCountResult, error) {
+	return s.recordCount(ctx, org, id, q, false)
+}
+
+// RecordCountWithCorpusCheck folds the catalog's corpus read into the count
+// snapshot when both operations use the same PostgreSQL store.
+func (s CorpusStatsStore) RecordCountWithCorpusCheck(ctx context.Context, corpora corpus.Store, org, id string, q content.RecordQuery) (content.RecordCountResult, bool, error) {
+	if !sharesCatalogPool(corpora, s.Pool) || database(ctx, s.Pool) != s.Pool {
+		return content.RecordCountResult{}, false, nil
+	}
+	out, err := s.recordCount(ctx, org, id, q, true)
+	return out, true, err
+}
+
+const recordCountProbeLimit = 10000
+
+func (s CorpusStatsStore) recordCount(ctx context.Context, org, id string, q content.RecordQuery, checkCorpus bool) (out content.RecordCountResult, err error) {
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return out, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	var header content.CorpusStats
-	if _, enforced := visibility.Principals(ctx); enforced {
-		header, err = statsCorpus(ctx, tx, org, id)
-	} else {
-		header, err = statsHeader(ctx, tx, org, id)
-	}
+	args := []any{org, id}
+	acl := visibilityPredicate(ctx, &args, "records")
+	capped := acl == "" && q.AcceptedAfter == nil && q.AcceptedBefore == nil
+	header, err := statsCorpus(ctx, tx, org, id, capped, checkCorpus)
 	if err != nil {
 		return out, err
 	}
 	out = content.RecordCountResult{ObservedAt: header.ObservedAt, Complete: true}
+	if capped && len(q.Metadata) == 0 && header.Complete && header.CatalogTotal > recordCountProbeLimit {
+		out.Count, out.Approximate = header.CatalogTotal, true
+		return out, tx.Commit(ctx)
+	}
+
 	q.CorpusIDs = []string{id}
-	args := []any{org, id}
-	where := catalogRange(q, &args)
-	acl := visibilityPredicate(ctx, &args, "records")
-	where += acl
+	// The header already checked archive state in this repeatable-read snapshot.
+	where := "records.organization=$1 AND records.corpus_id=$2" + acl + catalogMetadata(q, &args)
+	if q.AcceptedAfter != nil || q.AcceptedBefore != nil {
+		where += " AND current_accepted_at IS NOT NULL"
+	}
+	if q.AcceptedAfter != nil {
+		args = append(args, catalogBound(*q.AcceptedAfter))
+		where += fmt.Sprintf(" AND %s >= $%d", catalogTimeSQL, len(args))
+	}
+	if q.AcceptedBefore != nil {
+		args = append(args, catalogBound(*q.AcceptedBefore))
+		where += fmt.Sprintf(" AND %s < $%d", catalogTimeSQL, len(args))
+	}
 	sql := `SELECT count(*) FROM records WHERE ` + where
-	if acl == "" && q.AcceptedAfter == nil && q.AcceptedBefore == nil {
-		sql = `SELECT count(*) FROM (SELECT 1 FROM records WHERE ` + where + ` LIMIT 10001) capped`
+	if capped {
+		sql = `SELECT count(*) FROM (SELECT 1 FROM records WHERE ` + where + fmt.Sprintf(" LIMIT %d) capped", recordCountProbeLimit+1)
 	}
 
 	// Apply the size budget only to the count statement, on the server. A
@@ -55,13 +86,43 @@ func (s CorpusStatsStore) RecordCount(ctx context.Context, org, id string, q con
 		return out, recordCountQueryError(ctx, err)
 	}
 
-	if acl == "" && q.AcceptedAfter == nil && q.AcceptedBefore == nil && out.Count > 10000 {
+	if capped && out.Count > recordCountProbeLimit {
 		out.Count = header.CatalogTotal
 		out.Approximate = true
 		out.Complete = header.Complete
 	}
 	err = tx.Commit(ctx)
 	return out, err
+}
+
+func statsCorpus(ctx context.Context, tx pgx.Tx, org, id string, rollup, checkCorpus bool) (content.CorpusStats, error) {
+	out := content.CorpusStats{CorpusID: id}
+	var archived bool
+	var config []byte
+	sql := `SELECT c.archived,coalesce(b.complete,false),statement_timestamp()`
+	targets := []any{&archived, &out.Complete, &out.ObservedAt}
+	if rollup {
+		sql += `, (SELECT coalesce(sum(catalog),0) FROM corpus_record_totals WHERE organization=$1 AND corpus_id=$2)`
+		targets = append(targets, &out.CatalogTotal)
+	}
+	if checkCorpus {
+		sql += "," + effectiveRetrievalSQL
+		targets = append(targets, &config)
+	}
+	sql += ` FROM corpora c LEFT JOIN corpus_record_bootstrap b ON (b.organization,b.corpus_id)=(c.organization,c.id) WHERE c.organization=$1 AND c.id=$2`
+	if err := tx.QueryRow(ctx, sql, org, id).Scan(targets...); err != nil {
+		return out, notFound(err)
+	}
+	if checkCorpus {
+		var cfg corpus.Retrieval
+		if err := json.Unmarshal(config, &cfg); err != nil {
+			return out, err
+		}
+	}
+	if archived {
+		return out, corpus.ErrArchived
+	}
+	return out, nil
 }
 
 // Classify only the count statement's own server execution timeout. Pool,
@@ -138,21 +199,8 @@ func (s CorpusStatsStore) Bootstrap(ctx context.Context, limit int) (bool, error
 	return true, tx.Commit(ctx)
 }
 
-func statsCorpus(ctx context.Context, tx pgx.Tx, org, id string) (content.CorpusStats, error) {
-	out := content.CorpusStats{CorpusID: id}
-	var archived bool
-	err := tx.QueryRow(ctx, `SELECT c.archived,coalesce(b.complete,false),statement_timestamp() FROM corpora c LEFT JOIN corpus_record_bootstrap b ON (b.organization,b.corpus_id)=(c.organization,c.id) WHERE c.organization=$1 AND c.id=$2`, org, id).Scan(&archived, &out.Complete, &out.ObservedAt)
-	if err != nil {
-		return out, notFound(err)
-	}
-	if archived {
-		return out, corpus.ErrArchived
-	}
-	return out, nil
-}
-
 func statsHeader(ctx context.Context, tx pgx.Tx, org, id string) (content.CorpusStats, error) {
-	out, err := statsCorpus(ctx, tx, org, id)
+	out, err := statsCorpus(ctx, tx, org, id, false, false)
 	if err != nil {
 		return out, err
 	}
@@ -306,7 +354,7 @@ func statsHeaderForCaller(ctx context.Context, tx pgx.Tx, org, id string) (conte
 	if acl == "" {
 		return statsHeader(ctx, tx, org, id)
 	}
-	out, err := statsCorpus(ctx, tx, org, id)
+	out, err := statsCorpus(ctx, tx, org, id, false, false)
 	if err != nil {
 		return out, err
 	}
@@ -317,4 +365,70 @@ func statsHeaderForCaller(ctx context.Context, tx pgx.Tx, org, id string) (conte
  date_trunc('hour',min(r.current_accepted_at),'UTC'),date_trunc('hour',max(r.current_accepted_at),'UTC')`+
 		statsRecordsSQL+acl, args...).Scan(&out.Total, &out.CatalogTotal, &out.UndatedTotal, &out.CatalogUndatedTotal, &out.FirstCatalogHour, &out.LastCatalogHour)
 	return out, err
+}
+
+func sharesCatalogPool(corpora corpus.Store, pool *pgxpool.Pool) bool {
+	switch store := corpora.(type) {
+	case Store:
+		return store.Pool == pool
+	case *Store:
+		return store != nil && store.Pool == pool
+	default:
+		return false
+	}
+}
+
+func (s Store) ReadCatalogCorpora(ctx context.Context, org string, ids []string) (map[string]content.CatalogCorpus, error) {
+	return readCatalogCorpora(ctx, database(ctx, s.Pool), org, ids)
+}
+
+// ReadRoutedCatalogCorpora resolves the catalog's filter mapping and Corpus
+// state together when the catalog and routing share a PostgreSQL pool.
+func (s ProjectionStore) ReadRoutedCatalogCorpora(ctx context.Context, corpora corpus.Store, org string, ids []string) (map[string]content.CatalogCorpus, error) {
+	if !sharesCatalogPool(corpora, s.Pool) {
+		return nil, nil
+	}
+	return readCatalogCorpora(ctx, database(ctx, s.Pool), org, ids)
+}
+
+func readCatalogCorpora(ctx context.Context, db querier, org string, ids []string) (map[string]content.CatalogCorpus, error) {
+	// PostgreSQL rejects a whole text array containing an unencodable ID.
+	// Fall back to ordered reads so an earlier Corpus error still wins.
+	for _, id := range ids {
+		if !utf8.ValidString(id) || strings.IndexByte(id, 0) >= 0 {
+			return nil, nil
+		}
+	}
+	rows, err := db.Query(ctx, `SELECT c.id,c.archived,COALESCE(g.retrieval,c.retrieval),
+ g.id,COALESCE(g.metadata_projected,false),g.spaces,g.ingestion_routing
+ FROM corpora c LEFT JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("c.organization", "c.id")+`
+ WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]content.CatalogCorpus, len(ids))
+	for rows.Next() {
+		var id string
+		var activeGeneration *string
+		var archived bool
+		var generation generationRow
+		if err := rows.Scan(&id, &archived, &generation.cfg, &activeGeneration, &generation.g.MetadataProjected, &generation.spaces, &generation.routing); err != nil {
+			return nil, err
+		}
+		var cfg corpus.Retrieval
+		row := content.CatalogCorpus{Err: json.Unmarshal(generation.cfg, &cfg)}
+		switch {
+		case row.Err != nil:
+		case archived:
+			row.Err = corpus.ErrArchived
+		case activeGeneration == nil:
+			row.GenerationErr = pgx.ErrNoRows
+		default:
+			generation.g.ID = *activeGeneration
+			row.Generation, row.GenerationErr = generation.decode()
+		}
+		result[id] = row
+	}
+	return result, rows.Err()
 }

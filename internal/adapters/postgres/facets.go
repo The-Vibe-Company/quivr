@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -35,7 +37,7 @@ func (s RecordStore) CountFacets(ctx context.Context, org string, q content.Face
 		}
 		db = tx
 	}
-	sql, args, indexed, err := planFacetRows(ctx, db, org, q, "")
+	sql, args, indexed, err := planFacetRows(ctx, db, pool, org, q, "")
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +77,8 @@ func decodeFacets(fields []content.FacetField, counted [][]rawBucket) ([]content
 // facetRows counts each field's buckets; below, when set, keeps only Records
 // whose ID sorts under it: a uniform sample, since Record IDs are hashes.
 func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery, below string) ([][]rawBucket, error) {
-	sql, args, _, err := planFacetRows(ctx, db, org, q, below)
+	pool, _ := db.(*pgxpool.Pool)
+	sql, args, _, err := planFacetRows(ctx, db, pool, org, q, below)
 	if err != nil {
 		return nil, err
 	}
@@ -89,12 +92,12 @@ func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery
 // 15 000 Records is read from projection_metadata instead: finding those
 // Records' values in the filter-values table takes one index probe for each
 // field of each Record, many times the work of reading their metadata rows.
-func planFacetRows(ctx context.Context, db querier, org string, q content.FacetQuery, below string) (string, []any, bool, error) {
+func planFacetRows(ctx context.Context, db querier, pool *pgxpool.Pool, org string, q content.FacetQuery, below string) (string, []any, bool, error) {
 	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
 		return "", nil, false, nil
 	}
 	if below == "" && canUseFilterValuesFacets(q) {
-		ready, err := filterValuesReady(ctx, db, org, q.Records.FilterRoutes)
+		ready, err := filterValuesReady(pool, org, q.Records.FilterRoutes, filterValuesScan(ctx, db))
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -180,22 +183,72 @@ func canUseFilterValuesFacets(q content.FacetQuery) bool {
 	return true
 }
 
-func filterValuesReady(ctx context.Context, db querier, org string, routes []content.CatalogFilterRoute) (bool, error) {
-	gens := make([]string, 0, len(routes))
-	seen := make(map[string]bool, len(routes))
-	for _, r := range routes {
-		if !seen[r.GenerationID] {
-			seen[r.GenerationID] = true
-			gens = append(gens, r.GenerationID)
-		}
+// Index validity can be reused briefly. The pending marker must still be
+// read in the query's snapshot: a publisher can leave a row unindexed while
+// another transaction is building or replacing a managed index.
+const filterIndexReadyTTL = 30 * time.Second
+const filterIndexCacheLimit = 1024
+
+type filterIndexKey struct {
+	pool       *pgxpool.Pool
+	org        string
+	generation string
+}
+
+var filterIndexReadiness = struct {
+	sync.Mutex
+	expires map[filterIndexKey]time.Time
+}{expires: make(map[filterIndexKey]time.Time)}
+
+const filterIndexesValidSQL = `(SELECT count(*)=4 FROM pg_index WHERE indexrelid IN
+ (to_regclass('projection_metadata_filter_source'),to_regclass('projection_metadata_filter_values_lookup'),
+  to_regclass('projection_metadata_filter_dates_lookup'),to_regclass('projection_metadata_filter_pending')) AND indisvalid)`
+
+const noPendingFilterValuesSQL = `NOT EXISTS(SELECT FROM projection_metadata
+ WHERE organization=$1 AND generation_id=ANY($2::text[]) AND NOT filter_indexed)`
+
+func filterValuesScan(ctx context.Context, db querier) func(string, []any, ...any) error {
+	return func(sql string, args []any, dest ...any) error {
+		return db.QueryRow(ctx, sql, args...).Scan(dest...)
 	}
-	var ready bool
-	err := db.QueryRow(ctx, `SELECT
- (SELECT count(*)=4 FROM pg_index WHERE indexrelid IN
-  (to_regclass('projection_metadata_filter_source'),to_regclass('projection_metadata_filter_values_lookup'),
-   to_regclass('projection_metadata_filter_dates_lookup'),to_regclass('projection_metadata_filter_pending')) AND indisvalid)
- AND NOT EXISTS(SELECT FROM projection_metadata WHERE organization=$1 AND generation_id=ANY($2::text[]) AND NOT filter_indexed)`, org, gens).Scan(&ready)
-	return ready, err
+}
+
+func filterValuesReady(pool *pgxpool.Pool, org string, routes []content.CatalogFilterRoute, scan func(string, []any, ...any) error) (bool, error) {
+	gens := make([]string, 0, len(routes))
+	for _, r := range routes {
+		gens = append(gens, r.GenerationID)
+	}
+	now := time.Now()
+	cached := pool != nil
+	if cached {
+		filterIndexReadiness.Lock()
+		for _, gen := range gens {
+			if !now.Before(filterIndexReadiness.expires[filterIndexKey{pool, org, gen}]) {
+				cached = false
+				break
+			}
+		}
+		filterIndexReadiness.Unlock()
+	}
+	var noPending bool
+	if cached {
+		err := scan("SELECT "+noPendingFilterValuesSQL, []any{org, gens}, &noPending)
+		return noPending, err
+	}
+	var valid bool
+	err := scan(`SELECT valid, CASE WHEN valid THEN `+noPendingFilterValuesSQL+` ELSE false END
+ FROM (SELECT `+filterIndexesValidSQL+` AS valid OFFSET 0) indexes`, []any{org, gens}, &valid, &noPending)
+	if err == nil && valid && pool != nil {
+		filterIndexReadiness.Lock()
+		if len(filterIndexReadiness.expires)+len(gens) > filterIndexCacheLimit {
+			clear(filterIndexReadiness.expires)
+		}
+		for _, gen := range gens {
+			filterIndexReadiness.expires[filterIndexKey{pool, org, gen}] = now.Add(filterIndexReadyTTL)
+		}
+		filterIndexReadiness.Unlock()
+	}
+	return valid && noPending, err
 }
 
 func filterValuesFacetRowsSQL(ctx context.Context, org string, q content.FacetQuery, below string) (string, []any) {

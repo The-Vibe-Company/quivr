@@ -443,6 +443,9 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 			if !reflect.DeepEqual(facets, wantFacets) {
 				t.Fatalf("CountFacets = %#v, want %#v", facets, wantFacets)
 			}
+			if tracer.saw("FROM pg_index") {
+				t.Fatal("warm facet count checked pg_index")
+			}
 			if !tracer.saw("set_config('enable_nestloop','off',true)") {
 				t.Fatalf("the filter-values count did not plan with hash joins only")
 			}

@@ -13,6 +13,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // These are installation-independent work bounds, not usage entitlements.
@@ -27,7 +28,8 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	acquire, stopAcquire := context.WithTimeout(parent, metadataReadBudget)
 	var tx pgx.Tx
 	db := database(parent, s.Pool)
-	if db == s.Pool {
+	pool, _ := db.(*pgxpool.Pool)
+	if pool != nil {
 		tx, err = s.Pool.BeginTx(acquire, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	} else {
 		tx, err = db.Begin(acquire)
@@ -56,6 +58,15 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 		defer stop()
 		_ = tx.Rollback(cleanup)
 	}()
+	// pgx may prepare a cold batch before executing its queued timeout.
+	// Start with a server guard for preparation as well as execution.
+	timeout, err := metadataTimeout(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, metadataTimeoutSQL, timeout); err != nil {
+		return nil, err
+	}
 	q.CorpusIDs = union(q.CorpusIDs, nil)
 	if len(q.CorpusIDs) == 0 {
 		q.CorpusIDs = []string{corpusID}
@@ -70,7 +81,7 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 			single := q
 			single.CorpusIDs = []string{id}
 			single.FilterRoutes = []content.CatalogFilterRoute{route}
-			page, e := metadataCorpusPage(ctx, tx, org, id, single, route)
+			page, e := metadataCorpusPage(ctx, tx, pool, org, id, single, route)
 			if e != nil {
 				return nil, e
 			}
@@ -104,28 +115,53 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	return result, nil
 }
 
-// Every statement gets only the time left on the shared data-read deadline.
-// Earlier windows and probes consume the same budget as the final page.
-func metadataStatement(ctx context.Context, tx pgx.Tx) error {
+const metadataTimeoutSQL = `SELECT set_config('statement_timeout',$1,true)`
+
+func metadataTimeout(ctx context.Context) (string, error) {
 	deadline, _ := ctx.Deadline()
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return publicerr.FilterTooBroad
+		return "", publicerr.FilterTooBroad
 	}
-	_, err := tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true)`, fmt.Sprint(max(1, remaining.Milliseconds())))
-	return err
+	return fmt.Sprint(max(1, remaining.Milliseconds())), nil
 }
 
-func metadataCorpusPage(ctx context.Context, tx pgx.Tx, org, id string, q content.RecordQuery, route content.CatalogFilterRoute) ([]content.Record, error) {
+// Every statement gets only the time left on the shared data-read deadline.
+// Earlier windows and probes consume the same budget as the final page.
+func metadataStatement(ctx context.Context, tx pgx.Tx, sql string, args ...any) (pgx.BatchResults, error) {
+	timeout, err := metadataTimeout(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Queue setup with the read so each window gets its remaining server
+	// budget without waiting for a separate set_config response.
+	batch := &pgx.Batch{}
+	batch.Queue(metadataTimeoutSQL, timeout)
+	batch.Queue(sql, args...)
+	results := tx.SendBatch(ctx, batch)
+	if _, err := results.Exec(); err != nil {
+		_ = results.Close()
+		return nil, err
+	}
+	return results, nil
+}
+
+func metadataScan(ctx context.Context, tx pgx.Tx, sql string, args []any, dest ...any) error {
+	results, err := metadataStatement(ctx, tx, sql, args...)
+	if err != nil {
+		return err
+	}
+	err = results.QueryRow().Scan(dest...)
+	return errors.Join(err, results.Close())
+}
+
+func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org, id string, q content.RecordQuery, route content.CatalogFilterRoute) ([]content.Record, error) {
 	for _, f := range route.Filters {
 		if f.Gte == "" && f.Lte == "" {
 			continue
 		}
-		if err := metadataStatement(ctx, tx); err != nil {
-			return nil, err
-		}
 		var datesReady bool
-		if err := tx.QueryRow(ctx, `SELECT to_regprocedure('projection_metadata_filter_epoch(text)') IS NOT NULL`).Scan(&datesReady); err != nil {
+		if err := metadataScan(ctx, tx, `SELECT to_regprocedure('projection_metadata_filter_epoch(text)') IS NOT NULL`, nil, &datesReady); err != nil {
 			return nil, err
 		}
 		if !datesReady {
@@ -137,15 +173,9 @@ func metadataCorpusPage(ctx context.Context, tx pgx.Tx, org, id string, q conten
 	if err != nil || complete {
 		return page, err
 	}
-	if err := metadataStatement(ctx, tx); err != nil {
-		return nil, err
-	}
-	var ready bool
-	err = tx.QueryRow(ctx, `SELECT
- (SELECT count(*)=4 FROM pg_index WHERE indexrelid IN
-  (to_regclass('projection_metadata_filter_source'),to_regclass('projection_metadata_filter_values_lookup'),
-   to_regclass('projection_metadata_filter_dates_lookup'),to_regclass('projection_metadata_filter_pending')) AND indisvalid)
- AND NOT EXISTS(SELECT FROM projection_metadata WHERE organization=$1 AND generation_id=$2 AND NOT filter_indexed)`, org, route.GenerationID).Scan(&ready)
+	ready, err := filterValuesReady(pool, org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
+		return metadataScan(ctx, tx, sql, args, dest...)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -195,10 +225,12 @@ func metadataOrderedWindow(ctx context.Context, tx pgx.Tx, org, id string, q con
 	matched := catalogMetadataDates(q, &args, true)
 	sql := `WITH records AS MATERIALIZED (SELECT organization,` + catalogColumns + ` FROM records WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ` + limit + `)
  SELECT ` + catalogColumns + `, (true` + matched + `) AS matched FROM records ORDER BY ` + order
-	if err = metadataStatement(ctx, tx); err != nil {
+	results, err := metadataStatement(ctx, tx, sql, args...)
+	if err != nil {
 		return
 	}
-	rows, e := tx.Query(ctx, sql, args...)
+	defer func() { err = errors.Join(err, results.Close()) }()
+	rows, e := results.Query()
 	if e != nil {
 		err = e
 		return
@@ -272,37 +304,31 @@ func metadataAnchor(ctx context.Context, tx pgx.Tx, org, id, generation string, 
 			// complete anchor must not be needed to find its overflow sentinel.
 			size := min(512, metadataCandidateLimit+1-len(all))
 			sql := `SELECT version_id,` + dateColumn + ` FROM projection_metadata_filter_values WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ` + bind(size)
-			if err := metadataStatement(ctx, tx); err != nil {
-				return nil, false, err
-			}
-			rows, err := tx.Query(ctx, sql, args...)
+			results, err := metadataStatement(ctx, tx, sql, args...)
 			if err != nil {
 				return nil, false, err
 			}
-			count := 0
-			for rows.Next() {
-				var version string
-				var date *int64
-				if err = rows.Scan(&version, &date); err != nil {
-					rows.Close()
-					return nil, false, err
-				}
+			rows, err := results.Query()
+			if err != nil {
+				return nil, false, errors.Join(err, results.Close())
+			}
+			var version string
+			var date *int64
+			tag, err := pgx.ForEachRow(rows, []any{&version, &date}, func() error {
 				all = append(all, version)
 				lastVersion = version
 				if date != nil {
 					lastDate = *date
 				}
-				count++
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
+				return nil
+			})
+			if err = errors.Join(err, results.Close()); err != nil {
 				return nil, false, err
 			}
 			if len(all) > metadataCandidateLimit {
 				return nil, false, nil
 			}
-			if count < size {
+			if tag.RowsAffected() < int64(size) {
 				break
 			}
 		}
@@ -310,7 +336,7 @@ func metadataAnchor(ctx context.Context, tx pgx.Tx, org, id, generation string, 
 	return union(all, nil), true, nil
 }
 
-func metadataCandidatePage(ctx context.Context, tx pgx.Tx, org, id string, q content.RecordQuery, versions []string) ([]content.Record, error) {
+func metadataCandidatePage(ctx context.Context, tx pgx.Tx, org, id string, q content.RecordQuery, versions []string) (_ []content.Record, err error) {
 	if len(versions) == 0 {
 		return []content.Record{}, nil
 	}
@@ -327,10 +353,12 @@ func metadataCandidatePage(ctx context.Context, tx pgx.Tx, org, id string, q con
  SELECT records.* FROM candidates CROSS JOIN LATERAL (
  SELECT ` + catalogColumns + ` FROM records WHERE ` + where + ` AND current_version_id=candidates.version_id LIMIT 1
  ) records ORDER BY ` + order + fmt.Sprintf(" LIMIT $%d", len(args))
-	if err := metadataStatement(ctx, tx); err != nil {
+	results, err := metadataStatement(ctx, tx, sql, args...)
+	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, sql, args...)
+	defer func() { err = errors.Join(err, results.Close()) }()
+	rows, err := results.Query()
 	if err != nil {
 		return nil, err
 	}

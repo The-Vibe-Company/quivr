@@ -60,23 +60,24 @@ type FastFacetReader interface {
 // routes. A Corpus excluded by a missing field still needs authorization.
 // A fast request falls back to exact counting when the reader has no fast path.
 func (s Service) CountFacets(ctx context.Context, scope corpus.Scope, q FacetQuery, prepare func() (FacetQuery, error)) (FacetCounts, error) {
-	if len(q.Records.CorpusIDs) == 0 || len(q.Records.CorpusIDs) > 16 {
-		return FacetCounts{}, ErrInvalid
+	if prepare == nil {
+		return s.CountFacetsRouted(ctx, scope, q, nil, nil)
 	}
+	return s.CountFacetsRouted(ctx, scope, q, nil, func(map[string]CatalogCorpus) (FacetQuery, error) {
+		return prepare()
+	})
+}
+
+// CountFacetsRouted can prepare facet routes from the same batch that checked
+// the Corpora. A nil route map leaves routing to the caller.
+func (s Service) CountFacetsRouted(ctx context.Context, scope corpus.Scope, q FacetQuery, router CatalogRouter, prepare func(map[string]CatalogCorpus) (FacetQuery, error)) (FacetCounts, error) {
 	authorized := append([]string(nil), q.Records.CorpusIDs...)
-	seen := map[string]bool{}
-	for _, id := range authorized {
-		if id == "" || seen[id] {
-			return FacetCounts{}, ErrInvalid
-		}
-		seen[id] = true
-		if err := s.authorizeCatalog(ctx, scope, id); err != nil {
-			return FacetCounts{}, err
-		}
+	routes, err := s.authorizeCatalogCorpora(ctx, scope, authorized, router)
+	if err != nil {
+		return FacetCounts{}, err
 	}
 	if prepare != nil {
-		var err error
-		q, err = prepare()
+		q, err = prepare(routes)
 		if err != nil {
 			return FacetCounts{}, err
 		}
