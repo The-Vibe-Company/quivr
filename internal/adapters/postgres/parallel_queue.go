@@ -242,13 +242,21 @@ func reconcileParallelQueueRecords(ctx context.Context, tx pgx.Tx, dirty []paral
 
 	derived := &pgx.Batch{}
 	queueCorpusRecordObservations(derived, orgs, records)
+	var dirtyOrgs, dirtyRecords []string
+	var revisions []int64
 	for _, item := range dirty {
-		if item.revision <= 0 {
-			continue
+		if item.revision > 0 {
+			dirtyOrgs = append(dirtyOrgs, item.organization)
+			dirtyRecords = append(dirtyRecords, item.record)
+			revisions = append(revisions, item.revision)
 		}
-		derived.Queue(`UPDATE parallel_queue_observations
- SET applied_revision=$3
- WHERE organization=$1 AND record_id=$2 AND revision=$3 AND applied_revision<=$3`, item.organization, item.record, item.revision)
+	}
+	if len(revisions) > 0 {
+		derived.Queue(`UPDATE parallel_queue_observations q
+ SET applied_revision=k.revision
+ FROM unnest($1::text[],$2::text[],$3::bigint[]) k(organization,record_id,revision)
+ WHERE (q.organization,q.record_id,q.revision)=(k.organization,k.record_id,k.revision)
+ AND q.applied_revision<=k.revision`, dirtyOrgs, dirtyRecords, revisions)
 	}
 	return tx.SendBatch(ctx, derived).Close()
 }

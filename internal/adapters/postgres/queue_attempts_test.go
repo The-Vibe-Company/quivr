@@ -81,8 +81,8 @@ func TestAttemptLaneCoalescesDistinctItemsAndWithdrawsCanceled(t *testing.T) {
 	results := make(chan outcome, 8)
 	submit := func(ctx context.Context, item string) {
 		go func() {
-			token, err := lane.do(ctx, item)
-			results <- outcome{item, token, err}
+			result := lane.do(ctx, item)
+			results <- outcome{item, result.token, result.err}
 		}()
 	}
 	submit(ctx, "x")

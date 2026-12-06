@@ -65,23 +65,43 @@ func collectAttemptKeys(rows pgx.Rows, token bool) (map[attemptKey]int64, error)
 	return out, rows.Err()
 }
 
-// claimQueueAttempts takes over or inserts one row per distinct key, in key order
-// so concurrent claimers lock shared rows in one order, and returns each
-// key's new fencing token.
-func claimQueueAttempts(ctx context.Context, pool *pgxpool.Pool, keys []attemptKey, lease time.Duration) (map[attemptKey]int64, error) {
+// Resolve ingestion receipts in the same statement as the coalesced lease
+// claim. Return the input identity for dispatch and the canonical identity
+// for renewing and releasing the exact row that was claimed.
+func claimQueueAttempts(ctx context.Context, pool *pgxpool.Pool, keys []attemptKey, lease time.Duration) (map[attemptKey]heldAttempt, error) {
 	orgs, kinds, works, documents := attemptArrays(keys)
-	rows, err := pool.Query(ctx, `INSERT INTO queue_document_attempts(organization,kind,work_id,document_id,token,lease_until)
-SELECT k.organization,k.kind,k.work_id,k.document_id,nextval('queue_document_attempt_tokens'),clock_timestamp()+make_interval(secs => $5::double precision)
-FROM unnest($1::text[],$2::text[],$3::text[],$4::text[]) k(organization,kind,work_id,document_id)
-ORDER BY k.organization,k.kind,k.work_id,k.document_id
-ON CONFLICT (organization,kind,work_id,document_id) DO UPDATE
-SET token=EXCLUDED.token,
-    lease_until=clock_timestamp()+make_interval(secs => $5::double precision)
-RETURNING organization,kind,work_id,document_id,token`, orgs, kinds, works, documents, lease.Seconds())
+	rows, err := pool.Query(ctx, `WITH input AS MATERIALIZED (
+ SELECT k.*,coalesce(nullif(rc.version_id,''),ar.version_id,rc.id,k.document_id) AS canonical_id
+ FROM unnest($1::text[],$2::text[],$3::text[],$4::text[]) k(organization,kind,work_id,document_id)
+ LEFT JOIN ingestion_receipts rc ON k.kind='ingestion' AND (rc.organization,rc.id,rc.route_family)=(k.organization,k.work_id,'ingestion')
+ LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(rc.organization,rc.record_id,rc.slot)
+), claimed AS (
+ INSERT INTO queue_document_attempts(organization,kind,work_id,document_id,token,lease_until)
+ SELECT organization,kind,work_id,canonical_id,nextval('queue_document_attempt_tokens'),clock_timestamp()+make_interval(secs => $5::double precision)
+ FROM input ORDER BY organization,kind,work_id,canonical_id
+ ON CONFLICT(organization,kind,work_id,document_id) DO UPDATE
+ SET token=EXCLUDED.token,lease_until=EXCLUDED.lease_until
+ RETURNING organization,kind,work_id,document_id,token
+)
+SELECT i.organization,i.kind,i.work_id,i.document_id,c.document_id,c.token
+FROM input i JOIN claimed c ON (i.organization,i.kind,i.work_id,i.canonical_id)=(c.organization,c.kind,c.work_id,c.document_id)`, orgs, kinds, works, documents, lease.Seconds())
 	if err != nil {
 		return nil, err
 	}
-	return collectAttemptKeys(rows, true)
+	defer rows.Close()
+	out := make(map[attemptKey]heldAttempt, len(keys))
+	for rows.Next() {
+		var input attemptKey
+		var canonical string
+		var token int64
+		if err := rows.Scan(&input.organization, &input.kind, &input.workID, &input.documentID, &canonical, &token); err != nil {
+			return nil, err
+		}
+		key := input
+		key.documentID = canonical
+		out[input] = heldAttempt{key: key, token: token}
+	}
+	return out, rows.Err()
 }
 
 // renewQueueAttempts extends the leases whose fencing token still holds the row and
@@ -114,8 +134,8 @@ RETURNING a.organization,a.kind,a.work_id,a.document_id`, orgs, kinds, works, do
 }
 
 type laneResult struct {
-	token int64
-	err   error
+	heldAttempt
+	err error
 }
 
 type laneRequest[T comparable] struct {
@@ -128,19 +148,20 @@ type laneRequest[T comparable] struct {
 // flushes at once; requests arriving while a statement is in flight share the
 // next one. Nothing waits on a clock, so a lone request costs what it did alone.
 type attemptLane[T comparable] struct {
-	mu      sync.Mutex
-	queue   []*laneRequest[T]
-	running bool
-	timeout time.Duration
-	flush   func(context.Context, []T) []laneResult
+	mu       sync.Mutex
+	queue    []*laneRequest[T]
+	running  bool
+	timeout  time.Duration
+	flush    func(context.Context, []T) []laneResult
+	batchKey func(T) T
 }
 
 // do submits item and waits for its outcome. A request still queued when ctx
 // ends is withdrawn without effects; one already sent waits for its statement,
 // which its own timeout bounds, so a claim is never left behind unreleased.
-func (l *attemptLane[T]) do(ctx context.Context, item T) (int64, error) {
+func (l *attemptLane[T]) do(ctx context.Context, item T) laneResult {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return laneResult{err: err}
 	}
 	req := &laneRequest[T]{item: item, done: make(chan laneResult, 1)}
 	l.mu.Lock()
@@ -152,18 +173,18 @@ func (l *attemptLane[T]) do(ctx context.Context, item T) (int64, error) {
 	l.mu.Unlock()
 	select {
 	case out := <-req.done:
-		return out.token, out.err
+		return out
 	case <-ctx.Done():
 	}
 	l.mu.Lock()
 	if !req.taken {
 		l.queue = slices.DeleteFunc(l.queue, func(r *laneRequest[T]) bool { return r == req })
 		l.mu.Unlock()
-		return 0, ctx.Err()
+		return laneResult{err: ctx.Err()}
 	}
 	l.mu.Unlock()
 	out := <-req.done
-	return out.token, out.err
+	return out
 }
 
 // take removes up to maxAttemptBatch queued requests with distinct items, in
@@ -174,11 +195,15 @@ func (l *attemptLane[T]) take() []*laneRequest[T] {
 	seen := make(map[T]bool, cap(batch))
 	rest := l.queue[:0]
 	for _, req := range l.queue {
-		if len(batch) == maxAttemptBatch || seen[req.item] {
+		key := req.item
+		if l.batchKey != nil {
+			key = l.batchKey(key)
+		}
+		if len(batch) == maxAttemptBatch || seen[key] {
 			rest = append(rest, req)
 			continue
 		}
-		seen[req.item] = true
+		seen[key] = true
 		req.taken = true
 		batch = append(batch, req)
 	}
@@ -233,23 +258,29 @@ type attemptBatcher struct {
 
 func newAttemptBatcher(pool *pgxpool.Pool, lease time.Duration) *attemptBatcher {
 	b := &attemptBatcher{pool: pool, lease: lease, tracked: map[*trackedAttempt]struct{}{}}
-	b.claims = attemptLane[attemptKey]{timeout: lease, flush: b.flushClaims}
+	b.claims = attemptLane[attemptKey]{timeout: lease, flush: b.flushClaims, batchKey: func(k attemptKey) attemptKey {
+		// Two hints for the same receipt can resolve to the same lease row.
+		if k.kind == "ingestion" {
+			k.documentID = ""
+		}
+		return k
+	}}
 	b.releases = attemptLane[heldAttempt]{timeout: lease, flush: b.flushReleases}
 	return b
 }
 
 func (b *attemptBatcher) flushClaims(ctx context.Context, keys []attemptKey) []laneResult {
 	out := make([]laneResult, len(keys))
-	tokens, err := claimQueueAttempts(ctx, b.pool, keys, b.lease)
+	claimed, err := claimQueueAttempts(ctx, b.pool, keys, b.lease)
 	for i, k := range keys {
-		token, ok := tokens[k]
+		held, ok := claimed[k]
 		switch {
 		case err != nil:
 			out[i].err = err
 		case !ok:
 			out[i].err = pgx.ErrNoRows
 		default:
-			out[i].token = token
+			out[i].heldAttempt = held
 		}
 	}
 	return out

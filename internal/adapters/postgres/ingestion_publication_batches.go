@@ -91,15 +91,13 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 	org := entries[0].Organization
 	seen := map[string]bool{}
 	preparations := make([]journalPreparation, len(entries))
-	members := make([]context.Context, len(entries))
+	metadata := make([]versionMetadataWrite, len(entries))
 	pending := make(map[string]content.Blob)
 	for i, e := range entries {
 		if e.Organization != org || e.RecordID == "" || seen[e.RecordID] || e.Context == nil {
 			return content.ErrInvalid
 		}
 		seen[e.RecordID] = true
-		members[i] = e.Context
-		var metadata versionMetadataWrite
 		switch e.Kind {
 		case content.CommitPublication, content.CommitMaterialization:
 			w, p := e.Publication.Work, e.Publication.Publication
@@ -114,7 +112,7 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 			prepared, err := s.publicationMetadata(prepareCtx, w, pending)
 			stop()
 			cancel()
-			metadata = prepared
+			metadata[i] = prepared
 			if err != nil {
 				return err
 			}
@@ -124,7 +122,7 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 			switch e.Kind {
 			case content.CommitPublication, content.CommitMaterialization:
 				w, p := e.Publication.Work, e.Publication.Publication
-				finish, err := preparePublication(member, tx, w, p, metadata)
+				finish, err := preparePublication(member, tx, w, p, metadata[i])
 				if finish == nil && err == nil && e.Kind == content.CommitPublication {
 					// Another worker may have materialized the receipt while its
 					// provider ran. Resolution alone does not prove keyword readiness.
@@ -161,13 +159,13 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 			}
 		}
 	}
-	return commitJournalGroup(ctx, s.Pool, org, preparations, members, entries)
+	return commitJournalGroup(ctx, s.Pool, org, preparations, metadata, entries)
 }
 
-func commitJournalGroup(ctx context.Context, pool *pgxpool.Pool, org string, preparations []journalPreparation, members []context.Context, entries []content.IngestionCommit) error {
+func commitJournalGroup(ctx context.Context, pool *pgxpool.Pool, org string, preparations []journalPreparation, metadata []versionMetadataWrite, entries []content.IngestionCommit) error {
 	memberError := func() error {
-		for _, member := range members {
-			if err := member.Err(); err != nil {
+		for _, entry := range entries {
+			if err := entry.Context.Err(); err != nil {
 				return err
 			}
 		}
@@ -182,30 +180,58 @@ func commitJournalGroup(ctx context.Context, pool *pgxpool.Pool, org string, pre
 			return err
 		}
 		defer tx.Rollback(context.WithoutCancel(ctx))
-		if err = lockProjectionRouting(ctx, tx); err != nil {
-			return err
-		}
+		locks := &pgx.Batch{}
+		locks.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
 		keys := make([]string, len(entries))
+		var vectorRecords, vectorVersions []string
 		for i, entry := range entries {
 			keys[i] = entry.RecordID
+			if entry.Kind == content.CommitVectors {
+				vectorRecords = append(vectorRecords, entry.RecordID)
+				vectorVersions = append(vectorVersions, entry.Segmentation.VersionID)
+			}
 		}
-		if err = lockJournalRecords(ctx, tx, org, keys); err != nil {
+		queueJournalRecordLocks(locks, org, keys)
+		if len(vectorVersions) != 0 {
+			// Validate that the grouped Record locks protect the actual Versions.
+			locks.Queue(`SELECT count(*) FROM unnest($2::text[],$3::text[]) k(record_id,version_id)
+ JOIN record_versions v ON (v.organization,v.record_id,v.id)=($1,k.record_id,k.version_id)`, org, vectorRecords, vectorVersions).QueryRow(func(row pgx.Row) error {
+				var found int
+				if err := row.Scan(&found); err != nil {
+					return err
+				}
+				if found != len(vectorVersions) {
+					return ErrGenerationChanged
+				}
+				return nil
+			})
+		}
+		if len(entries) > 1 {
+			queuePublicationGroupGuards(locks, org, entries)
+		}
+		if err = tx.SendBatch(ctx, locks).Close(); err != nil {
 			return err
 		}
 		group := &journalGroup{organization: org, records: map[string]bool{}, entries: entries, preparedVectors: map[string]bool{}, segmented: map[string]bool{}}
 		ctx = context.WithValue(ctx, journalGroupKey{}, group)
-		finishes := make([]journalFinish, 0, len(preparations))
-		for _, prepare := range preparations {
-			finish, err := prepare(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if finish != nil {
-				finishes = append(finishes, finish)
-			}
+		bulk, err := group.prepareBulk(ctx, tx, metadata)
+		if err != nil {
+			return err
 		}
-		if len(finishes) == 0 {
-			return nil
+		finishes := make([]journalFinish, 0, len(preparations))
+		if !bulk {
+			for _, prepare := range preparations {
+				finish, err := prepare(ctx, tx)
+				if err != nil {
+					return err
+				}
+				if finish != nil {
+					finishes = append(finishes, finish)
+				}
+			}
+			if len(finishes) == 0 {
+				return nil
+			}
 		}
 		if err = memberError(); err != nil {
 			return err
@@ -216,6 +242,11 @@ func commitJournalGroup(ctx context.Context, pool *pgxpool.Pool, org string, pre
 		}
 		group.locked = true
 		if !pipelined {
+			if bulk {
+				// Roll back all speculative writes before the single-member path
+				// handles exceptional routing, evaluation, or receipt states.
+				return ErrGenerationChanged
+			}
 			for _, finish := range group.beforeFinishes {
 				if err = finish(); err != nil {
 					return err

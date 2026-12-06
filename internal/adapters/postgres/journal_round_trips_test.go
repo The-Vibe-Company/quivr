@@ -71,6 +71,7 @@ type lockedRoundTrips struct {
 	locked          map[*pgx.Conn]bool
 	observationOnly []string
 	lockedTrips     int
+	totalTrips      int
 	locksSeen       int
 }
 
@@ -84,6 +85,7 @@ func journalLock(sql string) bool {
 func (r *lockedRoundTrips) trip(c *pgx.Conn, sqls []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.totalTrips++
 	normalized := make([]string, len(sqls))
 	for i, sql := range sqls {
 		normalized[i] = strings.ToLower(strings.Join(strings.Fields(sql), " "))

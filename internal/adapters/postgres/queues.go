@@ -72,8 +72,8 @@ func (t QueueTracker) validate(org, kind, workID, documentID string) error {
 
 // Track claims one document attempt, renews its lease while run executes and
 // releases it with the latest fencing token. The row is an observation only:
-// run receives ctx unchanged and Track returns run's result. A failed lookup,
-// claim, renewal or release is logged and leaves the row to expire. A retry
+// run receives ctx unchanged and Track returns run's result. A failed claim,
+// renewal or release is logged and leaves the row to expire. A retry
 // takes the row over; Temporal and the batch and operation leases, not this
 // row, keep two workers off the same document.
 func (t QueueTracker) Track(ctx context.Context, org, kind, workID, documentID string, run func(context.Context) error) error {
@@ -87,22 +87,17 @@ func (t QueueTracker) Track(ctx context.Context, org, kind, workID, documentID s
 		slog.WarnContext(ctx, "work tracking failed; the work continues", "event", "quivr.workqueue.tracking_failed",
 			"step", step, "kind", kind, "work_id", workID, "error", err.Error())
 	}
-	documentID, err := t.canonicalDocumentID(ctx, kind, org, workID, documentID)
-	if err != nil {
-		failed("lookup", err)
-		return run(ctx)
-	}
 	attempts := t.attempts
 	if attempts == nil {
 		attempts = newAttemptBatcher(t.Pool, t.leaseDuration())
 	}
 	key := attemptKey{organization: org, kind: kind, workID: workID, documentID: documentID}
-	token, err := attempts.claims.do(ctx, key)
-	if err != nil {
-		failed("claim", err)
+	claim := attempts.claims.do(ctx, key)
+	if claim.err != nil {
+		failed("claim", claim.err)
 		return run(ctx)
 	}
-	held := &trackedAttempt{held: heldAttempt{key: key, token: token}, failed: failed}
+	held := &trackedAttempt{held: claim.heldAttempt, failed: failed}
 	attempts.hold(held)
 	defer func() {
 		attempts.drop(held)
@@ -112,47 +107,24 @@ func (t QueueTracker) Track(ctx context.Context, org, kind, workID, documentID s
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		if _, err := attempts.releases.do(cleanup, held.held); err != nil {
-			failed("release", err)
+		if release := attempts.releases.do(cleanup, held.held); release.err != nil {
+			failed("release", release.err)
 		}
 	}()
 	return run(ctx)
 }
 
-// canonicalDocumentID maps an ingestion receipt attempt to the Version it
-// reserved. Acceptance creates that reservation before publication, so a
-// receipt lease and the later Version/evaluation/projection rows collapse to
-// one document in the backlog snapshot. Other work kinds already pass their
-// Version ID directly.
-func (t QueueTracker) canonicalDocumentID(ctx context.Context, kind, org, workID, documentID string) (string, error) {
-	if kind != "ingestion" {
-		return documentID, nil
-	}
-	var canonical string
-	err := t.Pool.QueryRow(ctx, `SELECT COALESCE(NULLIF(rc.version_id,''),ar.version_id,rc.id)
-FROM ingestion_receipts rc
-LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(rc.organization,rc.record_id,rc.slot)
-WHERE rc.organization=$1 AND rc.id=$2 AND rc.route_family='ingestion'`, org, workID).Scan(&canonical)
-	if errors.Is(err, pgx.ErrNoRows) {
-		// Keep the generic tracker useful for a caller that claims a work item
-		// before its source row is visible. Once the receipt exists, the
-		// reservation above is the canonical identity.
-		return documentID, nil
-	}
-	return canonical, err
-}
-
 func (t QueueTracker) claim(ctx context.Context, org, kind, workID, documentID string, lease time.Duration) (int64, error) {
 	key := attemptKey{organization: org, kind: kind, workID: workID, documentID: documentID}
-	tokens, err := claimQueueAttempts(ctx, t.Pool, []attemptKey{key}, lease)
+	claimed, err := claimQueueAttempts(ctx, t.Pool, []attemptKey{key}, lease)
 	if err != nil {
 		return 0, err
 	}
-	token, ok := tokens[key]
+	held, ok := claimed[key]
 	if !ok {
 		return 0, pgx.ErrNoRows
 	}
-	return token, nil
+	return held.token, nil
 }
 
 func (t QueueTracker) renew(ctx context.Context, org, kind, workID, documentID string, token int64, lease time.Duration) (int64, error) {

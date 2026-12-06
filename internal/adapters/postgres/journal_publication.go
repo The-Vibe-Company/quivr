@@ -273,10 +273,15 @@ func lockJournalRecord(ctx context.Context, tx pgx.Tx, org, record string) error
 // speculative Version writes. Sorted acquisition keeps multi-Record commits
 // from inverting another group's locks.
 func lockJournalRecords(ctx context.Context, tx pgx.Tx, org string, records []string) error {
+	batch := &pgx.Batch{}
+	queueJournalRecordLocks(batch, org, records)
+	return tx.SendBatch(ctx, batch).Close()
+}
+
+func queueJournalRecordLocks(batch *pgx.Batch, org string, records []string) {
 	keys := slices.Clone(records)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
-	batch := &pgx.Batch{}
 	batch.Queue(`INSERT INTO journal_request_claims(organization,family,request_key)
  SELECT $1,'record',k FROM unnest($2::text[]) k WHERE `+parallelJournalSQL+`
  ORDER BY k
@@ -285,7 +290,6 @@ func lockJournalRecords(ctx context.Context, tx pgx.Tx, org string, records []st
  WHERE organization=$1 AND family='record' AND request_key=ANY($2::text[]) AND `+parallelJournalSQL+`
  ORDER BY request_key FOR UPDATE`, org, keys)
 	batch.Queue(`SELECT id FROM records WHERE organization=$1 AND id=ANY($2) AND `+parallelJournalSQL+` ORDER BY id FOR UPDATE`, org, keys)
-	return tx.SendBatch(ctx, batch).Close()
 }
 
 func lockJournalVersion(ctx context.Context, tx pgx.Tx, org, version string) error {

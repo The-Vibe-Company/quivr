@@ -107,6 +107,7 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 	trips.mu.Lock()
 	trips.lockedTrips = 0
 	trips.locksSeen = 0
+	trips.totalTrips = 0
 	trips.mu.Unlock()
 	// Progress by independent writers under injected insert latency, without
 	// a flaky elapsed-time ratio in CI.
@@ -116,9 +117,13 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 	trips.mu.Lock()
 	lockedTrips := trips.lockedTrips
 	captured := trips.locksSeen
+	totalTrips := trips.totalTrips
 	trips.mu.Unlock()
 	if captured == 0 {
 		t.Fatal("publication exchange guard captured no journal lock statements")
+	}
+	if totalTrips > 10 {
+		t.Errorf("group commit took %d total exchanges, want at most 10", totalTrips)
 	}
 	if lockedTrips > 2 {
 		t.Errorf("publication held journal across %d round trips, want at most 2", lockedTrips)
@@ -321,6 +326,7 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 		trips.mu.Lock()
 		trips.lockedTrips = 0
 		trips.locksSeen = 0
+		trips.totalTrips = 0
 		trips.mu.Unlock()
 		if err = errors.Join(stores.CommitIngestion(ctx, commits)...); err != nil {
 			t.Fatal(err)
@@ -328,9 +334,13 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 		trips.mu.Lock()
 		lockedTrips := trips.lockedTrips
 		captured := trips.locksSeen
+		totalTrips := trips.totalTrips
 		trips.mu.Unlock()
 		if captured == 0 {
 			t.Fatal("enrichment exchange guard captured no journal lock statements")
+		}
+		if totalTrips > 10 {
+			t.Errorf("group commit took %d total exchanges, want at most 10", totalTrips)
 		}
 		if lockedTrips > 2 {
 			t.Errorf("enrichment held journal across %d round trips, want at most 2", lockedTrips)
