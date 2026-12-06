@@ -76,11 +76,12 @@ func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corp
 	if !comparableSemanticScores(routes, q) {
 		q.RankAcrossRoutes = q.RankAcrossRoutes || s.UsesRouteRankFusion(routes)
 	}
-	unfilteredDense := s.grpc != nil && q.Mode == "semantic" &&
-		q.Field != retrieval.FieldLexical && len(routes) == 1 &&
-		routes[0].Generation.Collection == InitialCollection && routes[0].Generation.ItemKeywordsProjected
+	// Item search sends its dense and sparse legs to each route's tenant.
+	// Visibility omission is decided per route and covered by the revision
+	// check for the whole candidate set.
+	fencedItemSearch := s.grpc != nil && q.Field != retrieval.FieldLexical
 	for range 2 {
-		allowed, filters, revisions, err := s.resolveVisibility(ctx, routes, scope, principals, unfilteredDense)
+		allowed, filters, revisions, err := s.resolveVisibility(ctx, routes, scope, principals, fencedItemSearch)
 		if err != nil {
 			return nil, err
 		}

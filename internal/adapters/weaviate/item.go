@@ -43,6 +43,7 @@ const (
 	passagesPerTailItem         = 4
 	missingPassageConcurrency   = 8
 	minDensePassageScan         = 64
+	minHybridGroupingScan       = 40
 	maxDensePassageScan         = maxItemPassages
 
 	// Minimum lexical information density for a substantive passage. Shorter
@@ -59,7 +60,53 @@ const (
 	passageBM25MinTerms = 24.0
 )
 
+const maxCachedItemProperties = 1024
+
+// Role order and nil values are part of the serialized field identity.
+type itemPropertyKey struct {
+	name, sourcePointer, fieldType, analyzer string
+	partRole, partKeyPrefix, valuePointer    string
+	roles                                    [2]string
+	roleCount, boost                         int
+	hasRoles, hasBoost                       bool
+}
+
+var itemProperties = struct {
+	sync.RWMutex
+	names map[itemPropertyKey]string
+}{names: make(map[itemPropertyKey]string)}
+
 func itemProperty(f corpus.Field) string {
+	// Valid configurations have at most two distinct roles. Keep the
+	// original hash for historical fields that don't fit the cache key.
+	if len(f.Roles) > 2 {
+		return hashItemProperty(f)
+	}
+	key := itemPropertyKey{
+		name: f.Name, sourcePointer: f.SourcePointer, fieldType: f.Type, analyzer: f.Analyzer,
+		partRole: f.PartRole, partKeyPrefix: f.PartKeyPrefix, valuePointer: f.ValuePointer,
+		roleCount: len(f.Roles), hasRoles: f.Roles != nil, hasBoost: f.Boost != nil,
+	}
+	copy(key.roles[:], f.Roles)
+	if f.Boost != nil {
+		key.boost = *f.Boost
+	}
+	itemProperties.RLock()
+	name, ok := itemProperties.names[key]
+	itemProperties.RUnlock()
+	if ok {
+		return name
+	}
+	name = hashItemProperty(f)
+	itemProperties.Lock()
+	if len(itemProperties.names) < maxCachedItemProperties {
+		itemProperties.names[key] = name
+	}
+	itemProperties.Unlock()
+	return name
+}
+
+func hashItemProperty(f corpus.Field) string {
 	b, _ := json.Marshal(f)
 	return "k_" + content.Hash(b)[:32]
 }
@@ -2352,15 +2399,18 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	fetched := max(startDepth, min(maxDepth, minDensePassageScan))
 	// The shared legacy collection can hold one Version in several generations.
 	if grouped && s.grpc != nil && len(routes) == 1 {
-		// Small semantic requests only expose the top K. Hybrid fusion needs
-		// the original ladder's score range, including any skipped passages.
 		smallSemantic := q.Mode == "semantic" && limit < minDensePassageScan/2
-		if smallSemantic || startDepth == fetched {
-			depth := startDepth
-			if smallSemantic {
-				depth = fetched
+		// Hybrid needs the original passage ladder. Relative score uses the
+		// range of that window, and a lower-ranked dense group can still
+		// contribute through a sparse match in ranked fusion. Keep the
+		// wider initial read for short windows to preserve the ANN prefix.
+		hybridGrouping := q.Mode == "hybrid" && startDepth >= minHybridGroupingScan && startDepth < fetched
+		if smallSemantic || hybridGrouping || startDepth == fetched {
+			depth := fetched
+			if hybridGrouping {
+				depth = startDepth
 			}
-			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic)
+			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic, smallSemantic || hybridGrouping)
 			if !errors.Is(err, errGroupByUnavailable) {
 				return byVersion, err
 			}
@@ -2380,7 +2430,13 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	// so Weaviate returns only the top hits from that wider search.
 	const unfilteredPassageScan = 48
 	visibilityFilters, _ := ctx.Value(routeVisibilityKey{}).(map[string]filter)
-	if !grouped && len(visibilityFilters) > 0 && s.grpc != nil && q.Mode == "semantic" && where.operator == 0 && fetched < unfilteredPassageScan {
+	unfiltered := !grouped && len(visibilityFilters) > 0 && s.grpc != nil && where.operator == 0 && fetched < unfilteredPassageScan
+	if unfiltered && q.Mode == "hybrid" {
+		// Widen HNSW's search while still feeding the original K-passage
+		// prefix to fusion so its normalization window stays the same.
+		fetched = unfilteredPassageScan
+	}
+	if unfiltered && q.Mode == "semantic" {
 		fetched = unfilteredPassageScan
 		bySegment := branch
 		bySegment.groupBy = "segmentId"
@@ -2419,12 +2475,11 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	}
 }
 
-// Weaviate applies the passage depth before grouping. Small semantic requests
-// cap the response independently of that depth. Fusion uses the entire score
-// range, so other requests keep every version in the ladder's final window.
-func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int, smallSemantic bool) (map[candidateID]content.Candidate, error) {
+// Weaviate applies the passage depth before grouping. Relative score fusion
+// keeps every group in the returned passage window to retain its score range.
+func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int, capped, checkPassageTies bool) (map[candidateID]content.Candidate, error) {
 	branch.groupBy = "versionId"
-	if smallSemantic {
+	if checkPassageTies {
 		// A runner-up lets us detect ties hidden by one passage per group.
 		branch.groupSize = 2
 	}
@@ -2432,19 +2487,19 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 	// the ladder until enough versions are found or the budget is exhausted.
 	for ; ; depth = min(maxDepth, depth*2) {
 		branch.groupCount = depth
-		if smallSemantic {
+		if capped {
 			branch.groupCount = limit + 2
 		}
 		rows, err := s.searchRankedPassages(ctx, collection, branch, where, depth)
 		if err != nil {
 			return nil, err
 		}
-		if smallSemantic && len(rows) == branch.groupCount && groupCapCouldHideTie(rows, limit) {
+		if capped && len(rows) == branch.groupCount && groupCapCouldHideTie(rows, limit) {
 			return nil, errGroupByUnavailable
 		}
 		dense := make(map[candidateID]content.Candidate, len(rows))
 		var scores map[float64]bool
-		if !smallSemantic {
+		if !capped {
 			scores = make(map[float64]bool, len(rows))
 		}
 		for _, row := range rows {
@@ -2469,10 +2524,11 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 // group can at best tie the worst retained score. When K ranks strictly
 // better than that score, Go can order any ties among the returned groups.
 func groupCapCouldHideTie(rows []itemRow, limit int) bool {
-	worst := 1 - *rows[0].Additional.Distance
+	worst := math.Inf(1)
 	ties := 0
 	for _, row := range rows {
-		score := 1 - *row.Additional.Distance
+		// Native grouping requires a distance for every returned leader.
+		score := 1 - row.distanceVal
 		if score < worst {
 			worst, ties = score, 0
 		}
