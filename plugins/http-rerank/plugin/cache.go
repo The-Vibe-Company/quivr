@@ -8,6 +8,7 @@ import (
 )
 
 type pairKey struct {
+	organizationID            string
 	endpoint, protocol, model string
 	query, doc                [sha256.Size]byte
 }
@@ -57,12 +58,13 @@ func (c *pairCache) put(key pairKey, score float64) {
 	c.entries[key] = c.recent.PushFront(value)
 }
 
-func (r retriever) scoreDocuments(ctx context.Context, cfg configuration, query string, docs []string) ([]float64, string, error) {
+func (r retriever) scoreDocuments(ctx context.Context, cfg configuration, organizationID, query string, docs []string) ([]float64, string, error) {
 	if !cfg.CacheScores || r.cache == nil {
 		return r.rerank(ctx, cfg, query, docs)
 	}
 	key := pairKey{
-		endpoint: cfg.Endpoint, protocol: cfg.Protocol, model: cfg.Model,
+		organizationID: organizationID,
+		endpoint:       cfg.Endpoint, protocol: cfg.Protocol, model: cfg.Model,
 		query: sha256.Sum256([]byte(query)),
 	}
 	scores := make([]float64, len(docs))

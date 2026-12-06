@@ -251,7 +251,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		if r.stats != nil && titleFormatted > 0 {
 			r.stats.titleAnchorsFormatted.Add(int64(titleFormatted))
 		}
-		scores, timeoutPhase, err = r.scoreDocuments(callCtx, cfg, req.Query.Text, docs)
+		scores, timeoutPhase, err = r.scoreDocuments(callCtx, cfg, req.OrganizationID, req.Query.Text, docs)
 	}
 	log := requestLogger(req)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
@@ -87,6 +88,37 @@ func TestSearchCachesOnlySuccessfulPairScores(t *testing.T) {
 	for range 2 {
 		search("query", "fixed", "bad")
 		wantBatch("bad")
+	}
+}
+
+func TestSearchScopesCachedPairScoresByOrganization(t *testing.T) {
+	t.Setenv("RERANKER_API_KEY", "")
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `[{"index":0,"score":%d}]`, calls.Add(1))
+	}))
+	defer server.Close()
+
+	r := New()
+	req := searchRequest(server.URL, `,"cache_scores":true,"model":"fixed","fallback_on_error":false`)
+	req.Served[0].Candidates = []quivrplugin.Candidate{{SegmentID: "a", Text: "same passage"}}
+	for _, test := range []struct {
+		organizationID string
+		wantScore      float64
+	}{
+		{"org-a", 1},
+		{"org-b", 2},
+		{"org-a", 1},
+		{"org-b", 2},
+	} {
+		req.OrganizationID = test.organizationID
+		answer, err := r.Search(t.Context(), req)
+		if err != nil {
+			t.Fatalf("search for organization %q: %v", req.OrganizationID, err)
+		}
+		if len(answer.Ranking) != 1 || answer.Ranking[0].Score != test.wantScore {
+			t.Fatalf("ranking for organization %q = %+v, want one hit with score %g", req.OrganizationID, answer.Ranking, test.wantScore)
+		}
 	}
 }
 
