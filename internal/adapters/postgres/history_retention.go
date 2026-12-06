@@ -111,7 +111,7 @@ var historyStages = []historyStage{
 		mutation:  `DELETE FROM journal_request_claims h`},
 }
 
-func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, stage historyStage, batch int) (removed int, err error) {
+func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, stage historyStage, batch int) (int, error) {
 	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 	defer cancel()
 	tx, err := s.Pool.Begin(ctx)
@@ -123,16 +123,6 @@ func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, sta
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
-	if stage.tableLock != "" {
-		batch = min(batch, tableLockHistoryBatchCap)
-		defer func() {
-			// Rollback leaves the same page available to the next pass.
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014") {
-				removed, err = 0, nil
-			}
-		}()
-	}
 	if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout='100ms'; SET LOCAL statement_timeout='3s'`); err != nil {
 		return 0, err
 	}
@@ -171,9 +161,14 @@ func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, sta
 		return 0, err
 	}
 	if stage.tableLock != "" {
+		batch = min(batch, tableLockHistoryBatchCap)
 		// Acquire the fence immediately or leave this page for the next pass.
 		// In particular, never queue an exclusive lock in front of writers.
 		if _, err = tx.Exec(ctx, `LOCK TABLE `+stage.table+` IN `+stage.tableLock+` MODE NOWAIT`); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+				return 0, nil
+			}
 			return 0, err
 		}
 		if _, err = tx.Exec(ctx, `SET LOCAL statement_timeout = '250ms'`); err != nil {
@@ -209,8 +204,14 @@ func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, sta
 	}
 	query := candidate + `mutated AS (` + mutation + `) SELECT
  COALESCE((SELECT jsonb_build_array(` + stage.keys + `) FROM candidates ORDER BY ` + strings.Join(desc, ",") + ` LIMIT 1),'[]'::jsonb),(SELECT count(*) FROM mutated)`
+	var removed int
 	err = tx.QueryRow(ctx, query, cursor, org, batch, age.Seconds()).Scan(&cursor, &removed)
 	if err != nil {
+		// A canceled cleanup rolls back without advancing the checkpoint.
+		var pgErr *pgconn.PgError
+		if stage.tableLock != "" && errors.As(err, &pgErr) && pgErr.Code == "57014" {
+			return 0, nil
+		}
 		return 0, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE history_retention_progress SET cursor=$2 WHERE kind=$1`, stage.kind, cursor); err != nil {

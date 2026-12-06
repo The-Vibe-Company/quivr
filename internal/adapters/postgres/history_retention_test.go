@@ -12,6 +12,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/history"
 	"github.com/The-Vibe-Company/quivr/internal/monitoring"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Owns reclamation at the real storage boundary: expired detail disappears,
@@ -336,5 +337,20 @@ DROP TRIGGER stall_history_delete ON journal_request_claims;`)
 	}
 	if pending != 1 || recentQueue != 1 || currentClaims != 2 {
 		t.Fatalf("retention lost protected rows: pending=%d recent queue=%d current claims=%d", pending, recentQueue, currentClaims)
+	}
+
+	// Cancellation during checkpoint setup must still reach the caller.
+	exec(`
+CREATE FUNCTION cancel_history_progress() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION SQLSTATE '57014' USING MESSAGE = 'checkpoint setup canceled';
+END;
+$$;
+CREATE TRIGGER cancel_history_progress BEFORE INSERT ON history_retention_progress
+FOR EACH ROW WHEN (NEW.kind = 'queue_observations') EXECUTE FUNCTION cancel_history_progress();`)
+	n, err := (postgres.HistoryStore{Pool: pool}).PruneHistory(ctx, policy, 1000)
+	var pgErr *pgconn.PgError
+	if n != 0 || !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+		t.Fatalf("checkpoint cancellation returned (%d, %v), want zero rows and SQLSTATE 57014", n, err)
 	}
 }
