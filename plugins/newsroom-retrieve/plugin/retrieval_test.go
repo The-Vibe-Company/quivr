@@ -141,13 +141,13 @@ func TestFastProfileBoundsTextQueryLegs(t *testing.T) {
 		limit      int
 		want       []int
 	}{
-		{name: "text", modalities: []string{"text"}, limit: 10, want: []int{40, 40, 30, 30}},
+		{name: "text", modalities: []string{"text"}, limit: 10, want: []int{40, 30}},
 		{name: "photos", modalities: []string{"image"}, limit: 10, want: []int{30, 35}},
 		{name: "unconstrained", limit: 25, want: []int{50, 50}},
 		{name: "video", modalities: []string{"video"}, limit: 10, want: []int{40, 30}},
-		{name: "bounded lookahead", modalities: []string{"text"}, limit: 50, want: []int{80, 80, 60, 60}},
-		{name: "large page", modalities: []string{"text"}, limit: 80, want: []int{80, 80, 80, 80}},
-		{name: "above lookahead cap", modalities: []string{"text"}, limit: 100, want: []int{80, 80, 80, 80}},
+		{name: "bounded lookahead", modalities: []string{"text"}, limit: 50, want: []int{80, 60}},
+		{name: "large page", modalities: []string{"text"}, limit: 80, want: []int{80, 80}},
+		{name: "above lookahead cap", modalities: []string{"text"}, limit: 100, want: []int{80, 80}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &quivrplugin.SearchRequest{
@@ -177,10 +177,37 @@ func TestFastProfileBoundsTextQueryLegs(t *testing.T) {
 			if len(tc.modalities) == 1 {
 				wantSpace = tc.modalities[0]
 			}
-			if answer.Requests[0].Space != wantSpace {
-				t.Fatalf("dense leg = %+v, want space %q", answer.Requests[0], wantSpace)
+			if leg := answer.Requests[0]; leg.Primitive != quivrplugin.PrimitiveNearVector || leg.Space != wantSpace {
+				t.Fatalf("dense leg = %+v, want near_vector in space %q", leg, wantSpace)
+			}
+			if leg := answer.Requests[1]; leg.Primitive != quivrplugin.PrimitiveBM25 {
+				t.Fatalf("lexical leg = %+v, want BM25", leg)
 			}
 		})
+	}
+}
+
+func TestFastTextProfileSkipsConfiguredReranker(t *testing.T) {
+	f := newTEI(t, confidentScore)
+	req := poolRequest(f.srv.URL, "", "TT", []string{"text"}, 2)
+	req.Profile = "fast"
+	cfg, err := readConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fast := cfg.forFastTextQuery(req)
+	if fast.DenseViewMode != "none" || fast.LexicalViewMode != "none" {
+		t.Errorf("fast view modes = (%q, %q), want (none, none)", fast.DenseViewMode, fast.LexicalViewMode)
+	}
+	answer, err := (retriever{client: f.srv.Client()}).Search(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(); got != 0 {
+		t.Errorf("fast called the rerank endpoint %d times, want zero", got)
+	}
+	if got := rankIDs(answer); len(got) != 2 || got[0] != "T000" || got[1] != "T001" {
+		t.Errorf("fast ranking = %v, want the initial ranking [T000 T001]", got)
 	}
 }
 

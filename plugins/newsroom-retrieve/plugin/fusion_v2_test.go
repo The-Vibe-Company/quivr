@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -209,7 +210,11 @@ func TestLexicalCoverageScalesFalseFriendCaptionLeg(t *testing.T) {
 		photo("B1", "A cat asleep in a wicker basket.", 8.7),
 		photo("B2", "Oranges for sale in a basket.", 8.2),
 	}
-	rank := func(query, extra string, extras []extraLeg) []string {
+	type scoredRecord struct {
+		id    string
+		score float64
+	}
+	rank := func(query, extra string, extras []extraLeg) []scoredRecord {
 		t.Helper()
 		cfg, err := readConfig(json.RawMessage(`{"fusion":"asinh_rrf"` + extra + `}`))
 		if err != nil {
@@ -219,17 +224,17 @@ func TestLexicalCoverageScalesFalseFriendCaptionLeg(t *testing.T) {
 		req.Query.Text = query
 		req.Scope.Modalities = []string{"image"}
 		bundles, _ := fuseAndScore(req, cfg, visual, lexical, extras)
-		ids := make([]string, len(bundles))
+		ranked := make([]scoredRecord, len(bundles))
 		for i, b := range bundles {
-			ids[i] = b.RecordID
+			ranked[i] = scoredRecord{id: b.RecordID, score: b.FinalScore}
 		}
-		return ids
+		return ranked
 	}
 	const fr = "joueur de basket noir"
 	// visualFirst reports whether every visual hit ranks above every caption hit.
-	visualFirst := func(ids []string) bool {
-		for i, id := range ids {
-			if strings.HasPrefix(id, "rec_B") {
+	visualFirst := func(ranked []scoredRecord) bool {
+		for i, record := range ranked {
+			if strings.HasPrefix(record.id, "rec_B") {
 				return i == len(visual)
 			}
 		}
@@ -242,16 +247,14 @@ func TestLexicalCoverageScalesFalseFriendCaptionLeg(t *testing.T) {
 		t.Fatalf("with coverage 1/3 every visual hit must rank above the false-friend captions: %v", on)
 	}
 	const en = "basket apples"
-	if off, on := rank(en, "", nil), rank(en, `,"lexical_coverage_power":1`, nil); fmt.Sprint(off) != fmt.Sprint(on) {
-		t.Fatalf("a fully covered query must fuse unchanged: %v vs %v", off, on)
+	if off, on := rank(en, "", nil), rank(en, `,"lexical_coverage_power":1`, nil); !slices.Equal(off, on) {
+		t.Fatalf("a fully covered query must preserve ranking and scores: %v vs %v", off, on)
 	}
-	// Composition with the other lexical-stage knobs (soft-AND and the
-	// question-view BM25 leg): the view leg is scaled too, so it cannot carry
-	// the false friend back to the top.
+	// The question-view BM25 leg is scaled too, so it cannot carry the false
+	// friend back to the top.
 	view := []extraLeg{{Name: legLexView, Weight: 0.10, Cands: lexical}}
-	all := `,"lexical_coverage_power":1,"bm25_soft_and_ratio":0.6,"lexical_view_mode":"question"`
-	if on := rank(fr, all, view); !visualFirst(on) {
-		t.Fatalf("with every lexical knob on, the visual leg must still lead: %v", on)
+	if on := rank(fr, `,"lexical_coverage_power":1`, view); !visualFirst(on) {
+		t.Fatalf("with coverage scaling on both BM25 legs, the visual leg must still lead: %v", on)
 	}
 	if _, err := readConfig(json.RawMessage(`{"lexical_coverage_power":5}`)); err == nil {
 		t.Fatal("lexical_coverage_power above 4 must be rejected")

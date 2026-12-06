@@ -21,5 +21,5 @@ if __name__ == "__main__":
         stage='Rank matching records',
         plugin='newsroom.retrieve',
         after=('Search results', None),
-        alt='Newsroom search ranks matching records from an indexed archive for the requested modality.',
+        alt='Newsroom search ranks matching records from an indexed archive for each search request.',
     )

@@ -13,14 +13,14 @@ Newsroom search supports text and photo retrieval in the same archive.
 
 <div style={{ maxWidth: "30rem" }}>
   <Frame>
-    <img className="block dark:hidden" src="/images/diagrams/newsroom-retrieve.png" alt="Newsroom search ranks matching records from an indexed archive for the requested modality." />
-    <img className="hidden dark:block" src="/images/diagrams/newsroom-retrieve-dark.png" alt="Newsroom search ranks matching records from an indexed archive for the requested modality." />
+    <img className="block dark:hidden" src="/images/diagrams/newsroom-retrieve.png" alt="Newsroom search ranks matching records from an indexed archive for each search request." />
+    <img className="hidden dark:block" src="/images/diagrams/newsroom-retrieve-dark.png" alt="Newsroom search ranks matching records from an indexed archive for each search request." />
   </Frame>
 </div>
 
 ## What it does
 
-Set `filter.modalities` to search a particular modality. For articles, ranking considers the headline, opening paragraph and where the match occurs. For photos, ranking uses visual similarity and caption matches. Without a modality filter, the plugin uses the standard dense and lexical search legs.
+Use `scope.modalities` to constrain plugin retrieval to a particular modality. For articles, ranking considers the headline, opening paragraph and where the match occurs. Without a modality constraint, the plugin uses the standard retrieval legs for the chosen query mode.
 
 ## Before you start
 
@@ -41,7 +41,7 @@ Have an indexed news collection and an API key with `content:read` and `search:q
 
 ### Search articles or photos
 
-Start with a hybrid query such as `ferry terminal` and select the `newsroom` profile. Set `filter.modalities` to `["text"]` to find articles, or `["image"]` to find photos. Use `include_media: true` to request thumbnail links in the response. To find similar photos, submit an image blob query. See the [search guide](/guides/search).
+Start with a hybrid query such as `ferry terminal` and select the `newsroom` profile. Scope the search to text to find articles or to images to find photos. Use `include_media: true` to request thumbnail links in the response. To find similar photos, submit an image blob query. See the [search guide](/guides/search).
 
 ### Reranking options
 
@@ -49,21 +49,23 @@ Start with a hybrid query such as `ferry terminal` and select the `newsroom` pro
 | --- | --- |
 | [Jev reranker](/plugins/jev-rerank) | Paid TypeSafe Jev service over Core search's hybrid results. |
 | [HTTP reranker](/plugins/http-rerank) | A scoring model you choose, behind a TEI- or Cohere-compatible endpoint. |
-| [Newsroom search](/plugins/newsroom-retrieve) | The `deep` and text-scoped `fast` profiles can rerank articles through an endpoint you configure. |
+| [Newsroom search](/plugins/newsroom-retrieve) | The `deep` profile can rerank articles in semantic or hybrid mode through an endpoint you configure. |
 
 ## Settings
 
 <PluginSettings plugin={plugin} />
 
-In text searches, the full reranking tier can score extra candidates in the Recall Band when the requested limit exceeds `rerank_band_start`. By default, `rerank_score_space: logit` reads raw margins and `rerank_ranking: zscore` standardizes scores before blending them. The `fast` profile uses a shorter rerank window and document budget.
+In text searches, the full reranking tier can score extra candidates in the Recall Band when the requested limit exceeds `rerank_band_start`. By default, `rerank_score_space: logit` reads raw margins and `rerank_ranking: zscore` standardizes scores before blending them.
+
+The `fast` profile honors `query.mode` for dense (`semantic`), `lexical`, and `hybrid` search. It uses single-view legs (`DenseViewMode` and `LexicalViewMode` are both `"none"`), skips lead hydration, and makes zero reranker calls (`max_cost_cents: 0`).
 
 ## What it produces
 
-You get ranked records with matching passages or photos. Image-scoped text queries use visual vectors and caption BM25. Image blob queries use visual similarity.
+You get ranked records with matching passages or photos. For image-scoped text queries, lexical mode uses caption BM25, semantic mode uses visual vectors, and hybrid mode uses both when a visual space is available. Image blob queries use visual similarity.
 
 ## Limits and troubleshooting
 
-With `rerank_endpoint` unset, both profiles return the initial ranking. Image searches return their visual ranking directly in every profile. If photo search misses images with little caption text, check whether your served vector space indexes images.
+Lexical searches, image searches, and searches with `rerank_endpoint` unset return the initial ranking. Standard semantic retrieval requires a served space that accepts text queries. Hybrid can fall back to BM25 when that space is unavailable. If photo search misses images with little caption text, check whether your served vector space indexes images.
 
 ## Related plugins
 

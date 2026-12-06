@@ -8,8 +8,8 @@ See the [public plugin guide](https://docs.quivr.thevibecompany.co/plugins/newsr
 
 | Request | Retrieval |
 | --- | --- |
-| Text query with `filter.modalities: ["text"]` | Dense passages, source BM25, and additional query views for structured questions. Ranking can use headlines, leads, distinct supporting passages, and metadata. |
-| Text query with `filter.modalities: ["image"]` | Visual `near_vector` in image-indexing spaces and caption BM25 in hybrid mode. Use `visual_query_prefix` to prefix visual queries and `visual_regions` to select full-frame or joint image segments. |
+| Text query with `scope.modalities: ["text"]` | Dense passages and source BM25 according to query mode. Profiles with query expansion can add views for structured questions. Ranking can use headlines, leads, distinct supporting passages, and metadata. |
+| Text query with `scope.modalities: ["image"]` | Lexical mode uses caption BM25, semantic mode uses visual `near_vector` in image-indexing spaces, and hybrid mode uses both when a visual space is available. Use `visual_query_prefix` to prefix visual queries and `visual_regions` to select full-frame or joint image segments. |
 | Image blob query | Visual `near_vector` with `query_blob_id` in spaces that accept image queries. Localized crops can match and the best segment represents each photo. |
 | Other scopes or no modality filter | Standard dense and lexical retrieval using one served text-query space and the caller's filter. |
 
@@ -24,9 +24,10 @@ All profiles return the initial image ranking directly.
 - `newsroom.retrieve/default` uses editorial hybrid retrieval. Configure
   `dense_k` and `lexical_k` for candidate depth and `dense_view_mode` and
   `lexical_view_mode` for question-based query expansion.
-- `newsroom.retrieve/fast` caps candidate depths and skips lead hydration.
-  Text scopes keep the configured query views and can use a bounded cross-encoder
-  pass with `cascade_medium_top_k` and `cascade_medium_max_doc_chars`.
+- `newsroom.retrieve/fast` honors `query.mode` for dense (`semantic`), `lexical`,
+  and `hybrid` search. It caps candidate depths, uses single-view legs
+  (`DenseViewMode` and `LexicalViewMode` are both `"none"`), skips lead hydration,
+  and makes zero reranker calls (`max_cost_cents: 0`).
 - `newsroom.retrieve/deep` can rerank text result pools using `rerank_endpoint`.
   Configure its main window with `rerank_top_k`. The full tier can also score
   and reorder the Recall Band when the requested limit extends into it. With

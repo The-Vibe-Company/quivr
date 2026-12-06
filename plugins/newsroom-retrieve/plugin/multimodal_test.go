@@ -547,9 +547,23 @@ func TestUnconstrainedDeepSearchUsesStandardRetrieval(t *testing.T) {
 		t.Fatalf("got rank %v and %d rerank calls, want both Stage-1 hits and no calls", rankIDs(answer), f.count())
 	}
 
-	req.Round, req.Spaces, req.Served, req.Query.Mode = 1, nil, nil, "semantic"
-	empty, err := ret.Search(t.Context(), req)
-	if err != nil || len(empty.Requests) != 0 || len(empty.Ranking) != 0 {
-		t.Fatalf("semantic request without a served space should return an empty ranking, got %+v, %v", empty, err)
+	req.Round, req.Served = 1, nil
+	req.Spaces = []quivrplugin.SearchSpace{
+		{ID: "image-only", Role: "served", Indexes: []string{"image"}, QueryModalities: []string{"image"}},
+		{ID: "eval-text", Role: "evaluation", Indexes: []string{"text"}, QueryModalities: []string{"text"}},
+	}
+	req.Query.Mode = "semantic"
+	_, err = ret.Search(t.Context(), req)
+	var searchErr *quivrplugin.SearchError
+	if !errors.As(err, &searchErr) || searchErr.Code != "missing_served_space" || searchErr.Retryable {
+		t.Fatalf("semantic request without a served text-query space: got %v, want terminal missing_served_space", err)
+	}
+	req.Query.Mode = "hybrid"
+	plan, err = ret.Search(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Requests) != 1 || plan.Requests[0].Primitive != quivrplugin.PrimitiveBM25 {
+		t.Fatalf("hybrid without a served text-query space: got %+v, want a single BM25 leg", plan.Requests)
 	}
 }

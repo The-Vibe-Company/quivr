@@ -1490,6 +1490,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_md = render_markdown_report(result)
 
     out_dir = pathlib.Path(args.out_dir) if args.out_dir else None
+    config_out = pathlib.Path(args.config_out) if args.config_out else None
+    config_paths = []
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / 'calibration.json').write_text(
@@ -1497,11 +1499,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             encoding='utf-8',
         )
         (out_dir / 'report.md').write_text(report_md, encoding='utf-8')
-        if result['newsroom_config'] is not None:
-            (out_dir / 'newsroom_config.json').write_text(
-                json.dumps(result['newsroom_config'], indent=2, allow_nan=False) + '\n',
-                encoding='utf-8',
-            )
+        config_paths.append(out_dir / 'newsroom_config.json')
 
     if args.json_out:
         path = pathlib.Path(args.json_out)
@@ -1511,13 +1509,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         path = pathlib.Path(args.report_out)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(report_md, encoding='utf-8')
-    if args.config_out and result['newsroom_config'] is not None:
-        path = pathlib.Path(args.config_out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(result['newsroom_config'], indent=2, allow_nan=False) + '\n',
-            encoding='utf-8',
-        )
+    if config_out is not None:
+        config_paths.append(config_out)
+    newsroom_config = result['newsroom_config']
+    for path in config_paths:
+        if newsroom_config is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(newsroom_config, indent=2, allow_nan=False) + '\n', encoding='utf-8')
 
     if not any((out_dir, args.json_out, args.report_out, args.config_out)):
         print(json.dumps(result, indent=2, allow_nan=False))
@@ -1525,6 +1525,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not result['feasible']:
         print(
             f"refused ({result['refusal_code']}): {result['refusal_reason']}",
+            file=sys.stderr,
+        )
+        return 2
+    if config_out is not None and newsroom_config is None:
+        print(
+            f'error: no deployable newsroom configuration for {config_out}. '
+            'Use text-only calibration data or omit --config-out to generate a report.',
             file=sys.stderr,
         )
         return 2

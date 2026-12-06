@@ -36,8 +36,8 @@ func entityAspects(query string) map[string]bool {
 // preferring capitalized entity aspects when the query has any, and returns a
 // penalty of strength for every document with text evidence that lacks it. A
 // generic-word-only match ("president") therefore cannot outrank the true
-// entity match ("Obama"). Documents without any text evidence (captionless
-// photos) are never penalized. Returns nil when the gate does not apply.
+// entity match ("Obama"). Documents without text or metadata evidence are
+// never penalized. Returns nil when the gate does not apply.
 func entityGatePenalties(query string, head []*recordBundle, strength float64) []float64 {
 	if strength <= 0 || len(head) < 2 {
 		return nil
@@ -106,7 +106,7 @@ func bundleEvidenceText(b *recordBundle) string {
 	if b.LeadSeg != nil {
 		parts = append(parts, candidateBodyText(*b.LeadSeg))
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(appendEvidenceMetadata(parts, b.CommonMetadata), " ")
 }
 
 // entityGate returns the configured entity gate penalties of the reranked
@@ -241,9 +241,9 @@ func queryGateTerms(query string) []gateTerm {
 // the share of them it lacks. With proximity > 0 it also checks each pair of
 // adjacent query terms that some but not all documents hold within
 // proximityWindow tokens (the query's phrase, such as "banque centrale"), and
-// adds strength * proximity times the share of the query's pairs a document
-// breaks. Captionless photos are never penalized. Returns nil when no
-// document is penalized.
+// adds strength * proximity times the share of discriminating pairs a document
+// breaks. Documents without text or metadata evidence are never penalized.
+// Returns nil when no document is penalized.
 func multiEntityGatePenalties(query string, head []*recordBundle, strength, proximity float64) []float64 {
 	if strength <= 0 || len(head) < 2 {
 		return nil
@@ -288,6 +288,7 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 	}
 	pairOK := make([][]bool, len(pairs))
 	discriminating := make([]bool, len(pairs))
+	discriminatingPairs := 0
 	for pi, p := range pairs {
 		pairOK[pi] = make([]bool, len(docs))
 		ok := 0
@@ -297,7 +298,10 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 				ok++
 			}
 		}
-		discriminating[pi] = ok > 0 && ok < len(docs)
+		if ok > 0 && ok < len(docs) {
+			discriminating[pi] = true
+			discriminatingPairs++
+		}
 	}
 
 	pen := make([]float64, len(head))
@@ -315,14 +319,14 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 			}
 			pen[di] += strength * float64(missing) / float64(len(picked))
 		}
-		if len(pairs) > 0 {
+		if discriminatingPairs > 0 {
 			broken := 0
 			for pi := range pairs {
 				if discriminating[pi] && !pairOK[pi][di] {
 					broken++
 				}
 			}
-			pen[di] += strength * proximity * float64(broken) / float64(len(pairs))
+			pen[di] += strength * proximity * float64(broken) / float64(discriminatingPairs)
 		}
 		any = any || pen[di] > 0
 	}

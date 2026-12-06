@@ -21,7 +21,7 @@ func TestStage2ConfigDefaultsUseLiteralKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantInstruction = "Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query"
+	const wantInstruction = "Given a newsroom search query, judge whether the news article directly answers the query"
 	if cfg.RerankInstruction != wantInstruction || cfg.RerankMaxDocChars != 2000 ||
 		cfg.RerankConfidenceGateLo != -2.2 || cfg.RerankConfidenceGateHi != 2.2 || cfg.RerankDepthPolicy != "fixed" {
 		t.Fatalf("unexpected text reranking defaults: %+v", cfg)
@@ -328,31 +328,26 @@ func TestMapProgressiveExtensionFailureFallsBackToProbe(t *testing.T) {
 }
 
 func TestRerankConfidenceGateAndInstructionEndToEnd(t *testing.T) {
-	for _, profile := range []string{"deep", "fast"} {
-		t.Run(profile, func(t *testing.T) {
-			// The cross-encoder prefers later documents. The confidence gate
-			// only lets it override Stage-1 when its scores are confident.
-			run := func(offset float64) []string {
-				t.Helper()
-				f := newTEI(t, func(_ string, idx int) float64 { return offset + 0.1*float64(idx) })
-				req := poolRequest(f.srv.URL, `,"rerank_band_end":0`, "TTTTTTTT", []string{"text"}, 8)
-				req.Profile = profile
-				ans, err := (retriever{client: f.srv.Client()}).Search(t.Context(), req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if f.count() != 1 || f.instr[0] != defaultRerankInstruction {
-					t.Fatalf("expected one text rerank call with its instruction, got %v", f.instr)
-				}
-				return rankIDs(ans)
-			}
-			if unsure := run(-6); unsure[0] != "T000" || unsure[7] != "T007" {
-				t.Fatalf("an unsure reranker must keep Stage-1 order, got %v", unsure)
-			}
-			if confident := run(3); confident[0] != "T007" {
-				t.Fatalf("a confident reranker must override Stage-1, got %v", confident)
-			}
-		})
+	// The cross-encoder prefers later documents. The confidence gate
+	// only lets it override Stage-1 when its scores are confident.
+	run := func(offset float64) []string {
+		t.Helper()
+		f := newTEI(t, func(_ string, idx int) float64 { return offset + 0.1*float64(idx) })
+		req := poolRequest(f.srv.URL, `,"rerank_band_end":0`, "TTTTTTTT", []string{"text"}, 8)
+		ans, err := (retriever{client: f.srv.Client()}).Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.count() != 1 || f.instr[0] != defaultRerankInstruction {
+			t.Fatalf("expected one text rerank call with its instruction, got %v", f.instr)
+		}
+		return rankIDs(ans)
+	}
+	if unsure := run(-6); unsure[0] != "T000" || unsure[7] != "T007" {
+		t.Fatalf("an unsure reranker must keep Stage-1 order, got %v", unsure)
+	}
+	if confident := run(3); confident[0] != "T007" {
+		t.Fatalf("a confident reranker must override Stage-1, got %v", confident)
 	}
 }
 

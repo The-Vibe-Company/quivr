@@ -473,17 +473,24 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
             for line in legacy_path.read_text(encoding='utf-8').splitlines():
                 row = json.loads(line)
                 row['pipeline'].update(SCORE_SCALE)
-                row['top1_carz'] = None
-                pinned_rows.append(json.dumps(row))
-            sample_path.write_text('\n'.join(pinned_rows) + '\n', encoding='utf-8')
+                pinned_rows.append(row)
+            sample_path.write_text(
+                '\n'.join(json.dumps(row) for row in pinned_rows) + '\n', encoding='utf-8',
+            )
+            text_path = pathlib.Path(tmp) / 'text-only.jsonl'
+            text_path.write_text(
+                '\n'.join(json.dumps({**row, 'top1_carz': None}) for row in pinned_rows) + '\n',
+                encoding='utf-8',
+            )
             out_dir = pathlib.Path(tmp) / 'out'
-            code = cf.main([
-                '--input', str(sample_path),
+            config_out = pathlib.Path(tmp) / 'explicit-config.json'
+            options = [
                 '--alphas', '0.05,0.1,0.2',
                 '--target-alpha', '0.1',
                 '--delta', '0.1',
                 '--out-dir', str(out_dir),
-            ])
+            ]
+            code = cf.main(['--input', str(text_path), *options, '--config-out', str(config_out)])
             self.assertEqual(code, 0)
 
             cfg = json.loads((out_dir / 'newsroom_config.json').read_text(encoding='utf-8'))
@@ -494,6 +501,7 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
             self.assertGreaterEqual(cfg['abstention_logit_floor'], cf.LOGIT_FLOOR_MIN)
             self.assertLessEqual(cfg['abstention_logit_floor'], cf.LOGIT_FLOOR_MAX)
             self.assertEqual(cfg['relevance_cutoff_min_keep'], 0)
+            self.assertEqual(json.loads(config_out.read_text(encoding='utf-8')), cfg)
 
             cal_json = json.loads((out_dir / 'calibration.json').read_text(encoding='utf-8'))
             self.assertTrue(cal_json['feasible'])
@@ -507,6 +515,23 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
             report_md = (out_dir / 'report.md').read_text(encoding='utf-8')
             self.assertIn(cal_json['pipeline_hash'], report_md)
             self.assertIn('Held-out empirical No-Answer FPR', report_md)
+
+            # A report-only run removes the deployable config left in the reused directory.
+            self.assertEqual(cf.main(['--input', str(sample_path), *options]), 0)
+            historical = json.loads((out_dir / 'calibration.json').read_text(encoding='utf-8'))
+            self.assertTrue(historical['feasible'])
+            self.assertTrue(historical['score_scale_pinned'])
+            self.assertIsNone(historical['newsroom_config'])
+            self.assertFalse((out_dir / 'newsroom_config.json').exists())
+            self.assertIn('Historical visual CARZ calibration',
+                          (out_dir / 'report.md').read_text(encoding='utf-8'))
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                code = cf.main(['--input', str(sample_path), *options, '--config-out', str(config_out)])
+            self.assertNotEqual(code, 0)
+            self.assertFalse(config_out.exists())
+            self.assertIn('Use text-only calibration data or omit --config-out', err_buf.getvalue())
 
             # Mixed hash JSONL exits with code 2 (refusal).
             mixed_path = pathlib.Path(tmp) / 'mixed.jsonl'

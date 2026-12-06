@@ -21,7 +21,7 @@ import (
 const (
 	maxCandidates = 400
 	// Maintain the default instruction sent to the text reranker.
-	defaultRerankInstruction = "Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query"
+	defaultRerankInstruction = "Given a newsroom search query, judge whether the news article directly answers the query"
 )
 
 const (
@@ -185,9 +185,7 @@ func (c configuration) forFastTextQuery(req *quivrplugin.SearchRequest) configur
 	}
 	c.DenseK = min(clampK(c.DenseK, req.Limit), denseCap)
 	c.LexicalK = min(clampK(c.LexicalK, req.Limit), max(lexicalFloor, lookahead))
-	if !isTextOnlyScope(req.Scope.Modalities) {
-		c.DenseViewMode, c.LexicalViewMode = "none", "none"
-	}
+	c.DenseViewMode, c.LexicalViewMode = "none", "none"
 	includeLead := false
 	c.IncludeLead = &includeLead
 	return c
@@ -470,9 +468,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	decision := cascadeDecision{Tier: cascadeTierFull}
-	if req.Profile == "fast" {
-		decision.Tier = cascadeTierFast
-	} else if cfg.AdaptiveCascade {
+	if cfg.AdaptiveCascade {
 		decision.Confidence = computeStage1Confidence(denseForQPP, lexicalFull, bundles)
 		decision.Tier = decideCascadeTier(decision.Confidence, cfg.cascadeThresholds())
 	}
@@ -499,10 +495,6 @@ func textRerankActive(req *quivrplugin.SearchRequest, cfg configuration, bundles
 		return false
 	}
 	switch req.Profile {
-	case "fast":
-		if !isTextOnlyScope(req.Scope.Modalities) {
-			return false
-		}
 	case "deep":
 		if len(req.Scope.Modalities) > 0 && !isTextOnlyScope(req.Scope.Modalities) {
 			return false
@@ -657,7 +649,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 
 	// Standard retrieval uses a single text-query space and the caller's scope.
 	textSpace := servedQuerySpace(req)
-	if mode == "semantic" && textSpace == nil && len(req.Scope.Modalities) > 0 {
+	if mode == "semantic" && textSpace == nil {
 		return nil, quivrplugin.TerminalSearchError("missing_served_space", "semantic search requires a served vector space")
 	}
 

@@ -420,19 +420,23 @@ func TestMultiEntityGateIsLanguageSafe(t *testing.T) {
 		textDoc("A", "Marie Dupont remporte l'élection municipale."),
 		textDoc("B", "En mars, l'élection municipale a été reportée."),
 		textDoc("C", "Résultats de l'élection régionale."),
+		textDoc("D", "Annonce du résultat de l'élection."),
+		textDoc("E", "Mise à jour du résultat de l'élection."),
 	}
+	head[3].CommonMetadata = &quivrplugin.CommonMetadata{Persons: []string{"Marie Dupont"}}
+	head[4].CommonMetadata = &quivrplugin.CommonMetadata{Author: []string{"Marie Dupont"}}
 	// The French light stemmer folds "Marie" and "mars" to the same stem, so
 	// the single gate sees the entity in B.
 	if frenchLightStem("marie") != frenchLightStem("mars") {
 		t.Fatal("test premise: marie and mars share a light stem")
 	}
 	single := entityGatePenalties("Marie élection", head, 1)
-	if single == nil || single[1] != 0 {
-		t.Fatalf("test premise: the single gate conflates Marie with mars: %v", single)
+	if want := []float64{0, 0, 1, 0, 0}; !slices.Equal(single, want) {
+		t.Fatalf("single gate penalties (including stem match and metadata matches) = %v, want %v", single, want)
 	}
 	multi := multiEntityGatePenalties("Marie élection", head, 1, 0)
-	if multi == nil || multi[0] != 0 || multi[1] != 1 || multi[2] != 1 {
-		t.Fatalf("multi gate must match the name exactly: %v", multi)
+	if want := []float64{0, 1, 1, 0, 0}; !slices.Equal(multi, want) {
+		t.Fatalf("multi gate penalties (including exact names in metadata) = %v, want %v", multi, want)
 	}
 }
 
@@ -449,21 +453,23 @@ func TestMultiEntityGateRequiresTwoRarestEntitiesAndPhrases(t *testing.T) {
 	}
 	// Phrase proximity: every document holds all three words, so only the
 	// adjacency of "banque centrale" and "centrale europeenne" discriminates.
+	// The trailing "europeenne taux" pair never matches and must not dilute the penalty.
 	phrase := []*recordBundle{
-		textDoc("A", "La banque centrale européenne relève ses taux."),
-		textDoc("B", "La banque publique finance depuis des années une nouvelle centrale solaire, un projet salué par la Commission européenne."),
-		textDoc("C", "Selon la banque centrale, la croissance de la zone ralentit nettement selon la Commission européenne."),
+		textDoc("A", "Taux en hausse. La banque centrale européenne publie son rapport."),
+		textDoc("B", "Taux en hausse. La banque publique finance depuis des années une nouvelle centrale solaire, un projet salué par la Commission européenne."),
+		textDoc("C", "Taux en hausse. Selon la banque centrale, la croissance de la zone ralentit nettement selon la Commission européenne."),
 	}
-	if multiEntityGatePenalties("banque centrale européenne", phrase, 1, 0) != nil {
+	const phraseQuery = "banque centrale européenne taux"
+	if multiEntityGatePenalties(phraseQuery, phrase, 1, 0) != nil {
 		t.Fatal("without proximity no term discriminates: no penalty")
 	}
-	pen = multiEntityGatePenalties("banque centrale européenne", phrase, 1, 0.5)
-	if pen == nil || pen[0] != 0 || !(pen[1] > pen[2]) || !(pen[2] > 0) {
-		t.Fatalf("proximity penalties = %v: the phrase match must be free, the scattered words worst", pen)
+	pen = multiEntityGatePenalties(phraseQuery, phrase, 1, 0.5)
+	if want := []float64{0, 0.5, 0.25}; !slices.Equal(pen, want) {
+		t.Fatalf("proximity penalties = %v, want %v from two discriminating pairs", pen, want)
 	}
 	// The configuration routes to the right gate.
 	cfg, _ := readConfig(json.RawMessage(`{"entity_gate_strength":1,"entity_gate_mode":"multi","entity_gate_proximity":0.5}`))
-	if got := cfg.entityGate("banque centrale européenne", phrase); !slices.Equal(got, pen) {
+	if got := cfg.entityGate(phraseQuery, phrase); !slices.Equal(got, pen) {
 		t.Fatalf("entityGate(multi) = %v, want %v", got, pen)
 	}
 	legacy, _ := readConfig(json.RawMessage(`{"entity_gate_strength":1}`))

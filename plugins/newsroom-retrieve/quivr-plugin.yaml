@@ -13,15 +13,16 @@ contributions:
         max_cost_cents: 0
       fast:
         description: >-
-          Low-latency retrieval with bounded candidate pools and no lead hydration.
-          Text scopes use multi-view hybrid retrieval and an optional bounded text
-          rerank. With lookahead = 2 * min(limit, 40), dense legs cap at max(40,
+          Low-latency retrieval honors query.mode (dense via semantic, lexical,
+          or hybrid) with single-view legs (DenseViewMode and LexicalViewMode
+          both "none"), no lead hydration, and zero reranker calls.
+          With lookahead = 2 * min(limit, 40), dense legs cap at max(40,
           lookahead) and lexical legs cap at max(30, lookahead). For image scopes,
           visual legs cap at 30 and caption BM25 caps at max(35, lookahead).
         max_latency_ms: 1000
         max_cost_cents: 0
       deep:
-        description: Editorial hybrid retrieval with optional text cross-encoder reranking, Recall Band scoring, and Stage-1 fallback. Image scopes use visual and caption retrieval.
+        description: Editorial hybrid retrieval with optional text cross-encoder reranking and Stage-1 fallback. Full-tier Recall Band scoring runs when the requested limit reaches into the band. Image scopes use visual and caption retrieval according to query mode.
         max_latency_ms: 5000
         max_cost_cents: 1
     limits:
@@ -192,7 +193,7 @@ configuration:
         type: string
       rerank_instruction:
         type: string
-        default: Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query
+        default: Given a newsroom search query, judge whether the news article directly answers the query
         description: Rubric/instruction forwarded to instruction-aware TEI rerankers (e.g. Qwen3-Reranker). Set an empty string to omit the instruction.
       rerank_top_k:
         type: integer

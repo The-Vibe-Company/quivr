@@ -288,9 +288,10 @@ func decodeRerankScoresFull(raw []byte, protocol string, count int) (rerankScore
 	return out, nil
 }
 
-// Progressive depth policies score a ten-document probe and at most one
-// extension. joint_15_20 retains its historical name and scores the first 15
-// text candidates in one request.
+// The map policies score a probe of up to 10 documents and at most one
+// extension. joint_15_20 scores up to 15 text candidates in one request by
+// default, extending the full-tier prefix to cover the adaptive cascade's
+// medium tier when enabled.
 const (
 	depthPolicyFixed     = "fixed"
 	depthPolicyMapSafe   = "map_safe"

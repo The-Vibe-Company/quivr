@@ -1,1 +1,1 @@
-Newsroom search ranks matching records from an indexed archive for the requested modality.
+Newsroom search ranks matching records from an indexed archive for each search request.

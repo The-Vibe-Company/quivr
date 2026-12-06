@@ -37,6 +37,17 @@ type queryDate struct {
 	Month int // 0 when year-only, 1..12 when month is specified
 }
 
+func appendEvidenceMetadata(parts []string, m *quivrplugin.CommonMetadata) []string {
+	if m == nil {
+		return parts
+	}
+	parts = append(parts, m.Source)
+	for _, values := range [][]string{m.Author, m.Subjects, m.Tags, m.Country, m.Place, m.Persons} {
+		parts = append(parts, values...)
+	}
+	return parts
+}
+
 // metadataTokenSet builds a folded, lightly-stemmed token set from semantic
 // CommonMetadata fields (subjects, tags, place, country, author, source, and
 // the depicted persons of Plugin API 0.25, counted exactly like subjects).
