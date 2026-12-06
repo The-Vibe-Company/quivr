@@ -246,6 +246,11 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	defer cancel()
 	inner := sv.s
 	inner.Ranker = ranker
+	if m := ranker.Manifest(); m.ID == "core.retrieve" && m.Version == "1.3.1" {
+		// Core Retrieve 1.3.1 ranks and deduplicates by these three fields.
+		// A different version may consume the full candidate transcript.
+		inner.Ranker = scoreOnlyRanker{ranker}
+	}
 	result, err := inner.rankProfile(innerCtx, innerCtx, sv.scope, q, sv.routes, Result{Hits: []Hit{}, Profile: full}, time.Now(), sv.chain, sv.frames, nil, false)
 	if err != nil {
 		return nil, nil, Phases{}, err
@@ -294,4 +299,32 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 		}
 	}
 	return out, fallback, phases, nil
+}
+
+// scoreOnlyRanker projects the inner round at the transport boundary. The
+// engine keeps the original session and hydrated hits for visibility checks,
+// the composed consumer, and saved fallback.
+type scoreOnlyRanker struct{ Ranker }
+
+func (r scoreOnlyRanker) Round(ctx context.Context, request plugins.SearchRequest) ([]byte, error) {
+	if len(request.Served) == 0 {
+		return r.Ranker.Round(ctx, request)
+	}
+	served := make([]plugins.ServedRequest, len(request.Served))
+	for i, entry := range request.Served {
+		// Build a fresh entry because the original can cache its full encoding.
+		served[i] = plugins.ServedRequest{
+			Round: entry.Round, RequestIndex: entry.RequestIndex, Request: entry.Request,
+			Candidates: make([]plugins.Candidate, len(entry.Candidates)),
+		}
+		for j, c := range entry.Candidates {
+			// Keep the Plugin API's required identifiers and offsets.
+			served[i].Candidates[j] = plugins.Candidate{
+				SegmentID: c.SegmentID, RecordID: c.RecordID, Score: c.Score,
+				VersionID: c.VersionID, PartKey: c.PartKey, Start: c.Start, End: c.End,
+			}
+		}
+	}
+	request.Served = served
+	return r.Ranker.Round(ctx, request)
 }
