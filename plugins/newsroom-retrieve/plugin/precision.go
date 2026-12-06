@@ -12,10 +12,6 @@ import (
 // documented default) leaves requests and rankings exactly as before.
 
 const (
-	// bucketImageJoint is the calibration bucket of joint image+text segments
-	// when split_visual_joint_buckets is set. Its modality is still "image".
-	bucketImageJoint = "image_joint"
-
 	entityGateSingle = "single"
 	entityGateMulti  = "multi"
 
@@ -24,33 +20,9 @@ const (
 	nearDupMinTokens = 4
 )
 
-// baseModality maps a calibration bucket key back to its modality.
-func baseModality(key string) string {
-	if key == bucketImageJoint {
-		return "image"
-	}
-	return key
-}
-
-// denseBucketKey is the calibration bucket of a dense hit of modality mod: the
-// modality itself, except that joint image+text segments get their own bucket
-// when split_visual_joint_buckets is set, because their cosine scale differs
-// from whole-image (visual_full) segments.
-func (c configuration) denseBucketKey(cand quivrplugin.Candidate, mod string) string {
-	if c.SplitVisualJointBuckets && mod == "image" && isJointImageCandidate(cand) {
-		return bucketImageJoint
-	}
-	return mod
-}
-
 func validatePrecision(cfg *configuration) error {
-	if !(cfg.RerankMultimodalScale >= 0 && cfg.RerankMultimodalScale <= 10) ||
-		!(cfg.RerankMultimodalBias >= -30 && cfg.RerankMultimodalBias <= 30) {
-		return quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_scale must be between 0 and 10 and rerank_multimodal_bias between -30 and 30")
-	}
-	if (cfg.AbstentionLogitFloor != nil && !(*cfg.AbstentionLogitFloor >= -30 && *cfg.AbstentionLogitFloor <= 30)) ||
-		!(cfg.AbstentionCARZFloor >= 0 && cfg.AbstentionCARZFloor <= 20) {
-		return quivrplugin.TerminalSearchError("invalid_configuration", "abstention_logit_floor must be between -30 and 30 and abstention_carz_floor between 0 and 20")
+	if cfg.AbstentionLogitFloor != nil && !(*cfg.AbstentionLogitFloor >= -30 && *cfg.AbstentionLogitFloor <= 30) {
+		return quivrplugin.TerminalSearchError("invalid_configuration", "abstention_logit_floor must be between -30 and 30")
 	}
 	if cfg.SoftAbstention && cfg.AbstentionLogitFloor == nil {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "soft_abstention requires abstention_logit_floor")
@@ -60,9 +32,6 @@ func validatePrecision(cfg *configuration) error {
 	}
 	if !(cfg.LexicalCoveragePower >= 0 && cfg.LexicalCoveragePower <= 4) {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "lexical_coverage_power must be between 0 and 4")
-	}
-	if !(cfg.CARZJointSigma > 0 && cfg.CARZJointSigma <= 1) || !(cfg.CARZJointMu >= -1 && cfg.CARZJointMu <= 1) {
-		return quivrplugin.TerminalSearchError("invalid_configuration", "carz_joint_mu must be between -1 and 1 and carz_joint_sigma above 0 and at most 1")
 	}
 	if cfg.EntityGateMode == "" {
 		cfg.EntityGateMode = entityGateSingle
@@ -191,16 +160,8 @@ func jaccard(a, b map[string]bool) float64 {
 	return float64(inter) / float64(len(a)+len(b)-inter)
 }
 
-// shouldAbstain implements the opt-in zero-relevance abstention. It answers
-// "nothing in this corpus matches" when the reranker scored at least one
-// Record and every scored Record lies below abstention_logit_floor (in
-// rerank_score_space), and no photo the text reranker could not judge (a
-// pure-visual photo it did not see through the multimodal reranker) carries a
-// Stage-1 visual CARZ z-score of at least abstention_carz_floor. It reads the
-// raw reranker scores, not the confidence-gated blend, so a query whose
-// reranker is unsure (where the gate falls back to Stage-1 order) still
-// abstains when every candidate is confidently rejected, while a sparse genuine
-// hit scoring above the floor keeps the whole result.
+// shouldAbstain reports whether the cross-encoder scored at least one record
+// and every scored record falls below the configured relevance floor.
 func shouldAbstain(bundles []*recordBundle, cfg configuration) bool {
 	if cfg.AbstentionLogitFloor == nil || len(bundles) == 0 {
 		return false
@@ -212,26 +173,9 @@ func shouldAbstain(bundles []*recordBundle, cfg configuration) bool {
 			continue
 		}
 		scored++
-		if b.RerankScore >= floor || b.RerankNeutral {
-			return false // a passing or an unjudged Record keeps the result
+		if b.RerankScore >= floor {
+			return false
 		}
 	}
-	if scored == 0 {
-		return false
-	}
-	null := cfg.stage1CARZ(bundles)
-	for _, b := range bundles {
-		if !isPhotoBundle(b) || b.MultimodalScored || !isPureVisualBundle(b) {
-			continue
-		}
-		for key, h := range b.DenseByModality {
-			if baseModality(key) != "image" {
-				continue
-			}
-			if cz, ok := null[key]; ok && cz.z(h.Score) >= cfg.AbstentionCARZFloor {
-				return false
-			}
-		}
-	}
-	return true
+	return scored > 0
 }

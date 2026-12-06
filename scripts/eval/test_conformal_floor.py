@@ -464,6 +464,8 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
                                       '--out-dir', str(legacy_out)]), 0)
             legacy_json = json.loads((legacy_out / 'calibration.json').read_text(encoding='utf-8'))
             self.assertFalse(legacy_json['score_scale_pinned'])
+            self.assertIsNone(legacy_json['newsroom_config'])
+            self.assertFalse((legacy_out / 'newsroom_config.json').exists())
             self.assertIn('Unpinned score scale', (legacy_out / 'report.md').read_text(encoding='utf-8'))
 
             sample_path = pathlib.Path(tmp) / 'pinned.jsonl'
@@ -471,6 +473,7 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
             for line in legacy_path.read_text(encoding='utf-8').splitlines():
                 row = json.loads(line)
                 row['pipeline'].update(SCORE_SCALE)
+                row['top1_carz'] = None
                 pinned_rows.append(json.dumps(row))
             sample_path.write_text('\n'.join(pinned_rows) + '\n', encoding='utf-8')
             out_dir = pathlib.Path(tmp) / 'out'
@@ -486,12 +489,10 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
             cfg = json.loads((out_dir / 'newsroom_config.json').read_text(encoding='utf-8'))
             self.assertEqual(
                 set(cfg),
-                {'abstention_logit_floor', 'abstention_carz_floor', 'relevance_cutoff_min_keep'},
+                {'abstention_logit_floor', 'relevance_cutoff_min_keep'},
             )
             self.assertGreaterEqual(cfg['abstention_logit_floor'], cf.LOGIT_FLOOR_MIN)
             self.assertLessEqual(cfg['abstention_logit_floor'], cf.LOGIT_FLOOR_MAX)
-            self.assertGreaterEqual(cfg['abstention_carz_floor'], cf.CARZ_FLOOR_MIN)
-            self.assertLessEqual(cfg['abstention_carz_floor'], cf.CARZ_FLOOR_MAX)
             self.assertEqual(cfg['relevance_cutoff_min_keep'], 0)
 
             cal_json = json.loads((out_dir / 'calibration.json').read_text(encoding='utf-8'))

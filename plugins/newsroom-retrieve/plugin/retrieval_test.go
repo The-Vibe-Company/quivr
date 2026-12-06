@@ -68,8 +68,8 @@ func TestHighPerfDefaultsEnabledOutOfTheBox(t *testing.T) {
 		cfg.CascadeMediumJaccardThreshold != 0.30 || cfg.CascadeMediumMarginThreshold != 0.08 || cfg.CascadeMediumDGapThreshold != 1.50 {
 		t.Fatalf("unexpected 3-tier adaptive cascade defaults: %+v", cfg)
 	}
-	if cfg.VisualDenseK != 50 || cfg.VisualQueryPrefix != "" || cfg.ModalityCalibration != "minmax" || cfg.RerankVisualMode != "rerank_all" {
-		t.Fatalf("unexpected multimodal defaults: %+v", cfg)
+	if cfg.VisualQueryPrefix != "" {
+		t.Fatalf("unexpected visual query prefix: %+v", cfg)
 	}
 	if got := clampK(250, 10); got != 250 {
 		t.Fatalf("expected Plugin API 0.21 deep pool k=250 preserved, got %d", got)
@@ -141,12 +141,13 @@ func TestFastProfileBoundsTextQueryLegs(t *testing.T) {
 		limit      int
 		want       []int
 	}{
-		{name: "text", modalities: []string{"text"}, limit: 10, want: []int{40, 30}},
+		{name: "text", modalities: []string{"text"}, limit: 10, want: []int{40, 40, 30, 30}},
 		{name: "photos", modalities: []string{"image"}, limit: 10, want: []int{30, 35}},
-		{name: "mixed", modalities: []string{"text", "image"}, limit: 25, want: []int{50, 50, 30}},
-		{name: "bounded lookahead", modalities: []string{"text"}, limit: 50, want: []int{80, 60}},
-		{name: "large page", modalities: []string{"text"}, limit: 80, want: []int{80, 80}},
-		{name: "above lookahead cap", modalities: []string{"text"}, limit: 100, want: []int{80, 80}},
+		{name: "unconstrained", limit: 25, want: []int{50, 50}},
+		{name: "video", modalities: []string{"video"}, limit: 10, want: []int{40, 30}},
+		{name: "bounded lookahead", modalities: []string{"text"}, limit: 50, want: []int{80, 80, 60, 60}},
+		{name: "large page", modalities: []string{"text"}, limit: 80, want: []int{80, 80, 80, 80}},
+		{name: "above lookahead cap", modalities: []string{"text"}, limit: 100, want: []int{80, 80, 80, 80}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &quivrplugin.SearchRequest{
@@ -154,6 +155,7 @@ func TestFastProfileBoundsTextQueryLegs(t *testing.T) {
 				Spaces: []quivrplugin.SearchSpace{
 					{ID: "text", Role: "served", Indexes: []string{"text"}},
 					{ID: "image", Role: "served", Indexes: []string{"image"}},
+					{ID: "video", Role: "served", Indexes: []string{"video"}},
 				},
 			}
 			req.Query.Text = "Harbour strike\nWhich ferries were affected by the strike?"
@@ -171,14 +173,12 @@ func TestFastProfileBoundsTextQueryLegs(t *testing.T) {
 					t.Errorf("request %d = %+v, want K=%d and no lead hydration", i, leg, tc.want[i])
 				}
 			}
-			if tc.modalities[0] != "text" || len(tc.modalities) > 1 {
-				visual := answer.Requests[0]
-				if len(tc.modalities) > 1 {
-					visual = answer.Requests[2]
-				}
-				if visual.Space != "image" || visual.Primitive != quivrplugin.PrimitiveNearVector {
-					t.Errorf("visual leg = %+v, want near_vector in image space", visual)
-				}
+			wantSpace := "text"
+			if len(tc.modalities) == 1 {
+				wantSpace = tc.modalities[0]
+			}
+			if answer.Requests[0].Space != wantSpace {
+				t.Fatalf("dense leg = %+v, want space %q", answer.Requests[0], wantSpace)
 			}
 		})
 	}
@@ -379,7 +379,7 @@ func TestRecallBandStraddlesCutAndPreservesHeadAndMonotonicity(t *testing.T) {
 	}
 	req := &quivrplugin.SearchRequest{Profile: "deep", Round: 2, Limit: 6}
 	req.Query.Text = "q"
-	out, meta, _, err := ret.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull, nil)
+	out, meta, err := ret.applyTextRerank(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull)
 	if err != nil {
 		t.Fatal(err)
 	}

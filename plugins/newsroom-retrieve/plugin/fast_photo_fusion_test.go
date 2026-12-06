@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -13,15 +12,17 @@ import (
 
 func TestFastPhotoFullFrameRRFSearch(t *testing.T) {
 	for _, space := range []string{"logit", "prob"} {
-		t.Run(space, func(t *testing.T) { testFastPhotoFullFrameRRFSearch(t, space) })
+		for _, profile := range []string{"default", "fast", "deep"} {
+			t.Run(space+"/"+profile, func(t *testing.T) { testFastPhotoFullFrameRRFSearch(t, space, profile) })
+		}
 	}
 }
 
-func testFastPhotoFullFrameRRFSearch(t *testing.T, space string) {
+func testFastPhotoFullFrameRRFSearch(t *testing.T, space, profile string) {
 	t.Helper()
 	retriever := New()
 	req := quivrplugin.SearchRequest{
-		Profile: "default", Round: 1, Limit: 10,
+		Profile: profile, Round: 1, Limit: 10,
 		Spaces: []quivrplugin.SearchSpace{{
 			ID: "served", Role: "served", Indexes: []string{"text", "image"},
 			QueryModalities: []string{"text", "image"},
@@ -61,7 +62,7 @@ func testFastPhotoFullFrameRRFSearch(t *testing.T, space string) {
 	}
 
 	for name, modify := range map[string]func(*quivrplugin.SearchRequest){
-		"deep":    func(req *quivrplugin.SearchRequest) { req.Profile = "deep" },
+
 		"text":    func(req *quivrplugin.SearchRequest) { req.Scope.Modalities = []string{"text"} },
 		"mixed":   func(req *quivrplugin.SearchRequest) { req.Scope.Modalities = []string{"text", "image"} },
 		"lexical": func(req *quivrplugin.SearchRequest) { req.Query.Mode = "lexical" },
@@ -88,15 +89,8 @@ func testFastPhotoFullFrameRRFSearch(t *testing.T, space string) {
 			t.Fatalf("flag omitted should still search both spaces and request caption BM25, got %+v", baseline)
 		}
 
-		multi.Configuration = []byte("{" + config + `,"fast_photo_full_frame_rrf":true}`)
-		for _, round := range []int{1, 2} {
-			multi.Round = round
-			answer, err := retriever.Search(t.Context(), &multi)
-			var failure *quivrplugin.SearchError
-			if answer != nil || !errors.As(err, &failure) || failure.Retryable ||
-				failure.Code != "fast_photo_multiple_spaces" || !strings.Contains(failure.Message, "disable the flag") {
-				t.Fatalf("round %d should reject multi-space activation with an actionable terminal error, got %+v, %v", round, answer, err)
-			}
+		if got := enabled(t, multi).Requests; !reflect.DeepEqual(got, baseline) {
+			t.Fatalf("multiple spaces should use the ordinary photo legs, got %+v", got)
 		}
 	})
 

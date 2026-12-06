@@ -1,1 +1,1 @@
-Newsroom search takes indexed articles and photos and ranks them for the results list.
+Newsroom search ranks matching records from an indexed archive for the requested modality.

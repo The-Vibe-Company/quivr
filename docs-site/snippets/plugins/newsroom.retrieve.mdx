@@ -13,12 +13,6 @@ export const plugin = {
   "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/newsroom-retrieve",
   "settings": [
     {
-      "key": "abstention_carz_floor",
-      "type": "number",
-      "required": false,
-      "default": 4.2
-    },
-    {
       "key": "abstention_logit_floor",
       "type": "number",
       "required": false
@@ -52,42 +46,6 @@ export const plugin = {
       "type": "number",
       "required": false,
       "default": 0
-    },
-    {
-      "key": "carz_image_mu",
-      "type": "number",
-      "required": false,
-      "default": 0.53
-    },
-    {
-      "key": "carz_image_sigma",
-      "type": "number",
-      "required": false,
-      "default": 0.032
-    },
-    {
-      "key": "carz_joint_mu",
-      "type": "number",
-      "required": false,
-      "default": 0.53
-    },
-    {
-      "key": "carz_joint_sigma",
-      "type": "number",
-      "required": false,
-      "default": 0.032
-    },
-    {
-      "key": "carz_text_mu",
-      "type": "number",
-      "required": false,
-      "default": 0.52
-    },
-    {
-      "key": "carz_text_sigma",
-      "type": "number",
-      "required": false,
-      "default": 0.045
     },
     {
       "key": "cascade_dgap_threshold",
@@ -299,43 +257,6 @@ export const plugin = {
       "default": 0.08
     },
     {
-      "key": "modality_calibration",
-      "type": "string",
-      "required": false,
-      "allowedValues": [
-        "none",
-        "minmax",
-        "carz_static",
-        "carz_moor",
-        "carz_moor_gap"
-      ],
-      "default": "minmax"
-    },
-    {
-      "key": "moor_delta_gap",
-      "type": "number",
-      "required": false,
-      "default": 1.5
-    },
-    {
-      "key": "moor_gate_floor",
-      "type": "number",
-      "required": false,
-      "default": 0.7
-    },
-    {
-      "key": "moor_peakness_gamma",
-      "type": "number",
-      "required": false,
-      "default": 0.7
-    },
-    {
-      "key": "moor_peakness_tau",
-      "type": "number",
-      "required": false,
-      "default": 4.2
-    },
-    {
       "key": "near_dup_jaccard",
       "type": "number",
       "required": false,
@@ -431,30 +352,6 @@ export const plugin = {
       "default": 0.85
     },
     {
-      "key": "rerank_bimodal_div_lambda",
-      "type": "number",
-      "required": false,
-      "default": 0.0
-    },
-    {
-      "key": "rerank_bimodal_floor_logits",
-      "type": "number",
-      "required": false,
-      "default": -5.5
-    },
-    {
-      "key": "rerank_bimodal_gap_logits",
-      "type": "number",
-      "required": false,
-      "default": 6.5
-    },
-    {
-      "key": "rerank_captionless_vlm_weight",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
       "key": "rerank_confidence_gate_hi",
       "type": "number",
       "required": false,
@@ -474,8 +371,7 @@ export const plugin = {
         "fixed",
         "map_safe",
         "map_fast",
-        "joint_15_20",
-        "probe_cv"
+        "joint_15_20"
       ],
       "default": "fixed"
     },
@@ -514,162 +410,10 @@ export const plugin = {
       ]
     },
     {
-      "key": "rerank_multimodal_agree_jaccard",
-      "type": "number",
-      "required": false,
-      "default": 0.6
-    },
-    {
-      "key": "rerank_multimodal_agree_margin",
-      "type": "number",
-      "required": false,
-      "default": 1.0
-    },
-    {
-      "key": "rerank_multimodal_alpha",
-      "type": "number",
-      "required": false,
-      "default": 1
-    },
-    {
-      "key": "rerank_multimodal_aspects",
-      "type": "boolean",
-      "required": false,
-      "default": false
-    },
-    {
-      "key": "rerank_multimodal_bias",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_depth_policy",
-      "type": "string",
-      "required": false,
-      "allowedValues": [
-        "fixed",
-        "disagreement"
-      ],
-      "default": "fixed"
-    },
-    {
-      "key": "rerank_multimodal_endpoint",
-      "type": "string",
-      "required": false
-    },
-    {
-      "key": "rerank_multimodal_instruction",
-      "type": "string",
-      "required": false
-    },
-    {
-      "key": "rerank_multimodal_io_bias",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_io_scale",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_rescue_floor",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_scale",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_send_caption",
-      "type": "boolean",
-      "required": false,
-      "default": true
-    },
-    {
-      "key": "rerank_multimodal_short_cap_io_runes",
-      "type": "integer",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_short_cap_trigger_runes",
-      "type": "integer",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_short_cap_trigger_vis_z",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_skip_4b_margin",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_multimodal_timeout_ms",
-      "type": "integer",
-      "required": false,
-      "default": 500
-    },
-    {
-      "key": "rerank_multimodal_top_k",
-      "type": "integer",
-      "required": false,
-      "default": 20
-    },
-    {
-      "key": "rerank_multimodal_top_k_min",
-      "type": "integer",
-      "required": false,
-      "default": 8
-    },
-    {
-      "key": "rerank_multimodal_weak_caption",
-      "type": "boolean",
-      "required": false,
-      "default": false
-    },
-    {
       "key": "rerank_parallel_requests",
       "type": "integer",
       "required": false,
       "default": 2
-    },
-    {
-      "key": "rerank_photo_max_chars",
-      "type": "integer",
-      "required": false,
-      "default": 800
-    },
-    {
-      "key": "rerank_photo_rich_runes",
-      "type": "integer",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_photo_weight",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_progressive_skip_vl_text",
-      "type": "boolean",
-      "required": false,
-      "default": false
     },
     {
       "key": "rerank_protocol",
@@ -722,39 +466,6 @@ export const plugin = {
       "default": 50
     },
     {
-      "key": "rerank_visual_mode",
-      "type": "string",
-      "required": false,
-      "allowedValues": [
-        "preserve_rank",
-        "rerank_all",
-        "skip_rerank"
-      ],
-      "default": "rerank_all"
-    },
-    {
-      "key": "rerank_visual_protect",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
-      "key": "rerank_visual_protect_source",
-      "type": "string",
-      "required": false,
-      "allowedValues": [
-        "fused",
-        "visual_only"
-      ],
-      "default": "fused"
-    },
-    {
-      "key": "rerank_visual_protect_tau",
-      "type": "number",
-      "required": false,
-      "default": 0
-    },
-    {
       "key": "rerank_weight",
       "type": "number",
       "required": false,
@@ -773,12 +484,6 @@ export const plugin = {
       "default": false
     },
     {
-      "key": "split_visual_joint_buckets",
-      "type": "boolean",
-      "required": false,
-      "default": false
-    },
-    {
       "key": "tail_drop_gap",
       "type": "number",
       "required": false,
@@ -791,12 +496,6 @@ export const plugin = {
       "default": 0.12
     },
     {
-      "key": "visual_dense_k",
-      "type": "integer",
-      "required": false,
-      "default": 50
-    },
-    {
       "key": "visual_query_prefix",
       "type": "string",
       "required": false,
@@ -806,12 +505,6 @@ export const plugin = {
       "key": "visual_regions",
       "type": "array",
       "required": false
-    },
-    {
-      "key": "visual_reserve_k",
-      "type": "integer",
-      "required": false,
-      "default": 0
     }
   ],
   "sources": [],

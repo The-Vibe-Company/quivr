@@ -1,6 +1,6 @@
 id: newsroom.retrieve
 version: 0.5.0
-description: High-performance editorial hybrid and multimodal retrieval (Plugin API 0.27) supporting Text-to-Text, Text-to-Image, Image-to-Image, and mixed corpora with per-modality min-max calibration, visual query prefixing, rich candidate metadata, hydrated lead passages, deep candidate pools, optional HTTP cross-encoder reranking with pure-visual rank protection, inverted-pyramid aboutness signals, multi-view query expansion, and calibrated recall-band support.
+description: Editorial hybrid retrieval for text, text-to-image search using visual vectors and caption BM25, image-to-image similarity, and optional text cross-encoder reranking.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
   plugin_api: ">=0.27.0 <0.28.0"
@@ -8,21 +8,20 @@ contributions:
   retrieval:
     profiles:
       default:
-        description: Zero-GPU editorial hybrid and multimodal retrieval with stopword-cleaned BM25, boilerplate-stripped multi-view legs, dedicated visual near_vector legs with per-modality min-max calibration, Image-to-Image blob queries, convex fusion, inverted-pyramid aboutness signals, hydrated leads, and CommonMetadata boosting.
+        description: Editorial hybrid search with multi-view queries, lead passages, and metadata boosts. Image scopes use visual similarity and caption BM25. Image queries use visual similarity.
         max_latency_ms: 2000
         max_cost_cents: 0
       fast:
         description: >-
-          Low-latency text queries use single-view search legs (DenseViewMode and
-          LexicalViewMode are "none") and disable lead passage hydration
-          (IncludeLead=false). Text-only scopes disable the title and lead boost
-          (TitleLeadWeight=0). With lookahead = 2 * min(limit, 40), dense legs
-          cap at max(40, lookahead) and lexical legs cap at max(30, lookahead).
-          Visual legs cap at 30 and photo-only caption BM25 caps at max(35, lookahead).
+          Low-latency retrieval with bounded candidate pools and no lead hydration.
+          Text scopes use multi-view hybrid retrieval and an optional bounded text
+          rerank. With lookahead = 2 * min(limit, 40), dense legs cap at max(40,
+          lookahead) and lexical legs cap at max(30, lookahead). For image scopes,
+          visual legs cap at 30 and caption BM25 caps at max(35, lookahead).
         max_latency_ms: 1000
         max_cost_cents: 0
       deep:
-        description: Full-performance open-source cross-encoder reranking over inverted-pyramid surrogates with hydrated leads, pure-visual rank preservation, unsaturated logit Z-score calibration, Recall Band 31-80, sharded requests, and graceful Stage-1 fallback.
+        description: Editorial hybrid retrieval with optional text cross-encoder reranking, Recall Band scoring, and Stage-1 fallback. Image scopes use visual and caption retrieval.
         max_latency_ms: 5000
         max_cost_cents: 1
     limits:
@@ -92,7 +91,7 @@ configuration:
       fast_photo_full_frame_rrf:
         type: boolean
         default: false
-        description: Experimentally reserve full-frame and joint pools for fast photo-only text queries and fuse them with caption BM25 and the incumbent order. Short captions contribute one quarter of the usual BM25 weight. Image queries and deep search retain their existing routes.
+        description: Use grouped full-frame and joint visual pools and caption BM25 for text queries scoped to images. Short captions receive less BM25 weight. Searches with multiple eligible image spaces use the standard photo legs.
       dense_weight:
         type: number
         minimum: 0
@@ -184,7 +183,7 @@ configuration:
         format: uri
         # Exclude embedded userinfo and fragments; allow optional ports 0-65535 and valid percent escapes.
         pattern: '^https?://(?:\[[0-9A-Fa-f:.]+(?:%25[-A-Za-z0-9._~]+)?\]|[-A-Za-z0-9._~]+)(?::0*(?:[0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:[/?](?:%[0-9A-Fa-f]{2}|[^%#\s])*)?$'
-        description: Optional HTTP(S) reranker endpoint for the deep profile.
+        description: Optional HTTP(S) endpoint for text cross-encoder scoring in deep and explicitly text-scoped fast searches. Supports TEI and Cohere-compatible endpoints.
       rerank_protocol:
         type: string
         enum: [tei, cohere]
@@ -194,7 +193,7 @@ configuration:
       rerank_instruction:
         type: string
         default: Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query
-        description: Rubric/instruction forwarded to instruction-aware TEI rerankers (e.g. Qwen3-Reranker). The default is one rubric for mixed corpora that judges articles and photos alike; set an empty string to send none.
+        description: Rubric/instruction forwarded to instruction-aware TEI rerankers (e.g. Qwen3-Reranker). Set an empty string to omit the instruction.
       rerank_top_k:
         type: integer
         minimum: 1
@@ -222,12 +221,6 @@ configuration:
         maximum: 32000
         default: 2000
         description: Maximum surrogate length per text candidate sent to the reranker.
-      rerank_photo_max_chars:
-        type: integer
-        minimum: 200
-        maximum: 4000
-        default: 800
-        description: Maximum surrogate length per photo candidate (never above the text or band cap in force). Sections are kept in the order [TITLE], [CAPTION], [LOCATION], [DATE], [TOPICS], [AUTHOR]; each metadata line has a reserved budget (at most a eighth of the cap) and only the caption is truncated to fit, so long captions never wipe the metadata. Photos without caption, title or metadata are sent as "[PHOTO] (no caption)".
       rerank_confidence_gate_lo:
         type: number
         minimum: -50
@@ -242,9 +235,9 @@ configuration:
         description: Upper end of the confidence gate. The best raw logit maps linearly from [lo, hi] onto [0, 1] and scales rerank_weight; at or above it the full weight applies. A value not above rerank_confidence_gate_lo disables the gate.
       rerank_depth_policy:
         type: string
-        enum: [fixed, map_safe, map_fast, joint_15_20, probe_cv]
+        enum: [fixed, map_safe, map_fast, joint_15_20]
         default: fixed
-        description: Reranking depth. "fixed" scores the top rerank_top_k candidates in one request. "map_safe" and "map_fast" are modality-adaptive progressive policies (full tier only) that use a probe request (10 candidates, or 5 text + 5 photos on mixed scopes), read the intent from the probe, then score only the extra candidates that intent warrants in at most one more request, ranking the scored set above the Stage-1 tail. "map_safe" keeps ranking quality at about 43% fewer reranker tokens, "map_fast" about 53% fewer. "joint_15_20" (full tier only) scores the Stage-1 top 15 in one request, except on a mixed pool whose Stage-1 CARZ text and image peaks lie within 2.5 z of each other, where a 5 text + 5 photo probe extends to 10 text + 10 photos when its best text and photo scores are bimodal (rerank_bimodal_gap_logits, rerank_bimodal_floor_logits) and to the Stage-1 top 15 otherwise. "probe_cv" (full tier only) scores a 10-document probe (5 text + 5 photos on mixed pools), then picks the depth (10, 15, 20, 30, 45 or 50, capped by rerank_top_k) with cross-validated ordinal logistic heads over the probe scores and Stage-1 CARZ signals, scoring the rest in at most one more request.
+        description: Text reranking depth on the full tier. "fixed" scores up to rerank_top_k. "map_safe" and "map_fast" score a ten-document probe and extend to the top 45 or 50 respectively, capped by rerank_top_k. "joint_15_20" scores up to 15 text documents in one request.
       rerank_timeout_ms:
         type: integer
         minimum: 100
@@ -306,13 +299,13 @@ configuration:
         minimum: 0
         maximum: 400
         default: 20
-        description: Number of top Stage-1 candidates reranked in the medium-confidence fast tier when adaptive_cascade is enabled (set 0 to disable the medium tier for binary skip/full cascade).
+        description: Maximum records to rerank in the adaptive medium tier and in explicitly text-scoped fast search. 0 disables both.
       cascade_medium_max_doc_chars:
         type: integer
         minimum: 200
         maximum: 32000
         default: 1000
-        description: Maximum surrogate character length per candidate in the medium-confidence fast cascade tier.
+        description: Maximum document length for text reranking in the adaptive medium tier and in explicitly text-scoped fast search.
       cascade_medium_jaccard_threshold:
         type: number
         minimum: 0
@@ -331,112 +324,11 @@ configuration:
         maximum: 10
         default: 1.50
         description: Minimum dense score distribution gap (QPP) for the medium-confidence fast cascade tier.
-      visual_dense_k:
-        type: integer
-        minimum: 0
-        maximum: 400
-        default: 50
-        description: Candidate pool size for the dedicated visual near_vector leg when searching mixed corpora (set 0 to disable the extra visual leg).
       visual_query_prefix:
         type: string
         maxLength: 64
         default: ""
         description: Optional prefix prepended to query_text only on visual near_vector legs (e.g. "photo of "); skipped when the query already starts with it (case-insensitive).
-      modality_calibration:
-        type: string
-        enum: [none, minmax, carz_static, carz_moor, carz_moor_gap]
-        default: minmax
-        description: Per-modality dense score calibration when candidates span multiple modalities (text and image). "minmax" normalizes each modality bucket independently to [0, 1] before fusion. "carz_static" standardizes each modality against a null prior (carz_*_mu / carz_*_sigma, replaced by the median and IQR of the candidate tail when enough candidates exist) and maps it through a strictly increasing transfer, so a modality with no real peak is not stretched to the top. "carz_moor" also scales each modality by a peakness gate (moor_*). "carz_moor_gap" lowers a modality toward moor_gate_floor only when it shows no peak of its own and another modality peaks more than moor_delta_gap z higher, so a query with peaks in both modalities keeps both at full weight. In mixed pools, passage aboutness bonuses go to text Records only and are zero-centered over the text pool. CARZ needs no stored data and leaves single-modality ranking unchanged.
-      carz_text_mu:
-        type: number
-        minimum: -1
-        maximum: 1
-        default: 0.52
-        description: Static null mean of text dense scores for carz_static and carz_moor (the default is measured for google/embeddinggemma-2).
-      carz_text_sigma:
-        type: number
-        exclusiveMinimum: 0
-        maximum: 1
-        default: 0.045
-        description: Static null standard deviation of text dense scores; also the floor of the query-conditioned estimate.
-      carz_image_mu:
-        type: number
-        minimum: -1
-        maximum: 1
-        default: 0.53
-        description: Static null mean of image dense scores for carz_static and carz_moor (the default is measured for google/embeddinggemma-2).
-      carz_image_sigma:
-        type: number
-        exclusiveMinimum: 0
-        maximum: 1
-        default: 0.032
-        description: Static null standard deviation of image dense scores; also the floor of the query-conditioned estimate.
-      moor_peakness_tau:
-        type: number
-        minimum: 0
-        maximum: 20
-        default: 4.2
-        description: carz_moor peakness midpoint in null z-score units; a modality whose best hit sits above it keeps full weight.
-      moor_peakness_gamma:
-        type: number
-        exclusiveMinimum: 0
-        maximum: 10
-        default: 0.7
-        description: carz_moor gate steepness in z-score units.
-      moor_gate_floor:
-        type: number
-        minimum: 0
-        maximum: 1
-        default: 0.70
-        description: Lowest weight carz_moor and carz_moor_gap give a modality whose best hit shows no peak.
-      moor_delta_gap:
-        type: number
-        minimum: 0
-        maximum: 20
-        default: 1.5
-        description: carz_moor_gap margin in null z-score units by which another modality's peak must exceed this modality's peak before the gate lowers it.
-      rerank_bimodal_div_lambda:
-        type: number
-        minimum: 0
-        maximum: 5
-        default: 0.0
-        description: Opt-in bimodal interleaving of the reranked head. When above 0 and the head holds text and photo Records, both modality peaks are aligned and each later Record of a modality is lowered by lambda * log1p(rank within its modality), both scaled by the probability that the query is bimodal (rerank_bimodal_gap_logits, rerank_bimodal_floor_logits). 0 keeps the ranking unchanged.
-      rerank_bimodal_gap_logits:
-        type: number
-        minimum: 0
-        maximum: 30
-        default: 6.5
-        description: Largest gap between the best text and best photo reranker scores (logits by default) at which a query reads as bimodal, for joint_15_20 and rerank_bimodal_div_lambda.
-      rerank_bimodal_floor_logits:
-        type: number
-        minimum: -30
-        maximum: 20
-        default: -5.5
-        description: Lowest score the weaker modality's best reranker score may have for a query to read as bimodal, for joint_15_20 and rerank_bimodal_div_lambda.
-      rerank_photo_weight:
-        type: number
-        minimum: 0
-        maximum: 1
-        default: 0
-        description: Opt-in reranker weight for photo Records in the "zscore" blend (confidence-gated like rerank_weight). 0 uses rerank_weight for every modality.
-      rerank_photo_rich_runes:
-        type: integer
-        minimum: 0
-        maximum: 4000
-        default: 0
-        description: Opt-in caption-richness gate. When above 0, a photo's reranker weight is scaled by min(1, caption runes / this value), so a captionless photo keeps its Stage-1 (visual) score. 0 disables the gate.
-      rerank_visual_protect_tau:
-        type: number
-        minimum: 0
-        maximum: 10
-        default: 0
-        description: Opt-in one-sided visual-evidence protection. A photo whose Stage-1 z-score within the reranked head is at least this value has its negative reranker z-score damped by rerank_visual_protect; positive reranker evidence is never reduced. 0 disables it.
-      rerank_visual_protect:
-        type: number
-        minimum: 0
-        maximum: 1
-        default: 0
-        description: Fraction of a protected photo's negative reranker z-score that is removed (see rerank_visual_protect_tau).
       entity_gate_strength:
         type: number
         minimum: 0
@@ -447,7 +339,7 @@ configuration:
         type: number
         minimum: -30
         maximum: 30
-        description: Opt-in calibrated relevance floor in rerank_score_space. When set and the top reranked Record scores at least relevance_cutoff_conf, reranked Records below the floor (beyond relevance_cutoff_min_keep, unless visually protected) are dropped, together with the never-reranked Stage-1 tail. Unset disables the cutoff.
+        description: Opt-in calibrated relevance floor in rerank_score_space. When set and the top reranked Record scores at least relevance_cutoff_conf, reranked Records below the floor (beyond relevance_cutoff_min_keep) are dropped, together with the never-reranked Stage-1 tail. Unset disables the cutoff.
       relevance_cutoff_conf:
         type: number
         minimum: -30
@@ -463,7 +355,7 @@ configuration:
       relevance_cutoff_fill:
         type: boolean
         default: false
-        description: Opt in to filling a shortened deep result up to the requested limit with remaining candidates from the returned fast page, in fast order. Preserves the surviving deep prefix and leaves empty results empty.
+        description: Opt in to filling a shortened deep result up to the requested limit with remaining candidates from the initial page, in its original order. Preserves the surviving deep prefix and leaves empty results empty.
       relevance_fill_min_prefix:
         type: integer
         minimum: 0
@@ -474,29 +366,11 @@ configuration:
         type: number
         minimum: -30
         maximum: 30
-        description: Opt-in zero-relevance abstention in rerank_score_space. When set and every Record the deep reranker scored falls below it, the search returns no results, unless a photo the text reranker could not judge (a near-captionless photo not scored by the multimodal reranker) has a Stage-1 visual CARZ z-score of at least abstention_carz_floor. It reads the raw reranker scores, independently of the confidence-gated blend and of relevance_cutoff_conf, so a genuine hit scoring above the floor keeps the whole result. Unset disables it.
+        description: Optional zero-relevance floor in rerank_score_space. The search abstains when the text reranker scores at least one record and every scored record falls below the floor. The floor reads the cross-encoder score before blending.
       soft_abstention:
         type: boolean
         default: false
-        description: On zero-relevance abstention, return the limit-capped fast page with a low-confidence marker on each hit. Requires abstention_logit_floor.
-      abstention_carz_floor:
-        type: number
-        minimum: 0
-        maximum: 20
-        default: 4.2
-        description: Stage-1 visual CARZ z-score from which a near-captionless photo vetoes zero-relevance abstention (the default matches moor_peakness_tau, the peakness of a real visual match).
-      rerank_multimodal_scale:
-        type: number
-        minimum: 0
-        maximum: 10
-        default: 0
-        description: Opt-in calibrated affine bridge for mixed text+photo pools. Above 0, every multimodal margin m becomes rerank_multimodal_scale * m + rerank_multimodal_bias on the text reranker's scale (instead of being z-scored onto the text scores of the same photos), so those photos are no longer sent to the text reranker. 0 keeps the per-reranker z-score mapping.
-      rerank_multimodal_bias:
-        type: number
-        minimum: -30
-        maximum: 30
-        default: 0
-        description: Offset of the multimodal affine bridge (see rerank_multimodal_scale).
+        description: On zero-relevance abstention, return the limit-capped initial page with a low-confidence marker on each hit. Requires abstention_logit_floor.
       rerank_query_snippets:
         type: boolean
         default: false
@@ -504,7 +378,7 @@ configuration:
       rerank_metadata_header:
         type: boolean
         default: false
-        description: Opt-in compact CommonMetadata line ([DATE], [LOCATION], [TOPICS]) after the [TITLE] of text reranker documents, within the same rerank_max_doc_chars budget. Photo documents already carry this metadata.
+        description: Opt-in compact CommonMetadata line ([DATE], [LOCATION], [TOPICS]) after the [TITLE] of text reranker documents, within the same rerank_max_doc_chars budget.
       bm25_soft_and_ratio:
         type: number
         minimum: 0
@@ -523,22 +397,6 @@ configuration:
         maximum: 4
         default: 0
         description: Opt-in. Above 0, scales the fused contribution of the BM25 legs (primary and question view) by c^power, where c is the share of the query's content words found in at least one lexical candidate (title, text, passage, lead, metadata). A query whose words the corpus does not know, such as a French query over English captions, then cannot let a single shared word (a false friend like "basket") outweigh the visual and dense legs. Queries with fewer than two content words, and queries whose words all appear in the lexical candidates (c = 1), are never scaled; c is read from the returned candidates (lexical_k), not the whole corpus vocabulary. 0 keeps the plain fusion.
-      split_visual_joint_buckets:
-        type: boolean
-        default: false
-        description: Opt-in separate calibration buckets for whole-image (visual_full) and joint image+text segments, whose cosine scales differ, instead of one raw-max image bucket. The joint bucket uses carz_joint_mu and carz_joint_sigma under the CARZ calibrations; both buckets remain the image modality.
-      carz_joint_mu:
-        type: number
-        minimum: -1
-        maximum: 1
-        default: 0.53
-        description: Static null mean of joint image+text dense scores when split_visual_joint_buckets is set.
-      carz_joint_sigma:
-        type: number
-        exclusiveMinimum: 0
-        maximum: 1
-        default: 0.032
-        description: Static null standard deviation of joint image+text dense scores; also the floor of the query-conditioned estimate.
       entity_gate_mode:
         type: string
         enum: [single, multi]
@@ -555,93 +413,13 @@ configuration:
         minimum: 0
         maximum: 1
         default: 0
-        description: Opt-in pre-rerank near-duplicate folding. A text Record whose title+lead token set has at least this Jaccard similarity with a higher-ranked Record of the rerank window moves past everything the reranker scores (the rerank window and, on the full tier, the Recall Band), so the reranker scores distinct stories; folded Records stay in the result. Photos are never folded. 0 disables it.
-      rerank_visual_mode:
-        type: string
-        enum: [preserve_rank, rerank_all, skip_rerank]
-        default: rerank_all
-        description: Deep cross-encoder policy for visual candidates. "preserve_rank" (opt-in) holds pure-visual image candidates at their pre-rerank rank slots while reranking text candidates around them; "rerank_all" reranks visual candidates alongside text within the configured rerank window (rerank_top_k plus any Recall Band); "skip_rerank" skips reranking when scope.modalities is ["image"] (Image-to-Image queries always skip text reranking).
-      rerank_multimodal_endpoint:
-        type: string
-        format: uri
-        pattern: '^https?://(?:\[[0-9A-Fa-f:.]+(?:%25[-A-Za-z0-9._~]+)?\]|[-A-Za-z0-9._~]+)(?::0*(?:[0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:[/?](?:%[0-9A-Fa-f]{2}|[^%#\s])*)?$'
-        description: Optional (opt-in) multimodal VLM reranker endpoint for the deep profile, e.g. the co-located Qwen3-VL-Reranker route POST /v1/rerank-multimodal. When set, photo legs ask the core for the thumbnails of their top rerank_multimodal_top_k image candidates and the deep rerank scores those photos from their pixels plus caption surrogate; empty (the default) leaves every request and score unchanged. Uses the same RERANKER_API_KEY as rerank_endpoint.
-      rerank_multimodal_top_k:
-        type: integer
-        minimum: 1
-        maximum: 30
-        default: 20
-        description: Most photos (with thumbnails, in Stage-1 order within the rerank window) sent to the multimodal reranker; also the thumbnails each photo leg asks for.
-      rerank_multimodal_timeout_ms:
-        type: integer
-        minimum: 1
-        maximum: 10000
-        default: 500
-        description: Timeout of the multimodal reranker call, which runs concurrently with the text reranker; on error or timeout the photos keep (or, when their text pass was skipped, get) their text-reranker margins.
-      rerank_multimodal_instruction:
-        type: string
-        maxLength: 2048
-        description: Optional instruction for the multimodal reranker; defaults to a news-photo instruction that asks about the visual content and, when present, the caption and metadata.
-      rerank_multimodal_send_caption:
-        type: boolean
-        default: true
-        description: Send each photo's caption surrogate (the same text the text reranker sees) with its thumbnail; false scores the pixels alone.
-      rerank_multimodal_depth_policy:
-        type: string
-        enum: [fixed, disagreement]
-        default: fixed
-        description: Opt-in multimodal VLM depth routing policy. "fixed" sends up to rerank_multimodal_top_k photos inside the depth policy's reachable scored set. "disagreement" skips the VLM when fewer than 2 photos are in the scored set, and lowers the VLM cap to rerank_multimodal_top_k_min when the visual-leg and text/caption-leg top-10 Jaccard reaches rerank_multimodal_agree_jaccard and the visual top-1 z-margin reaches rerank_multimodal_agree_margin.
-      rerank_multimodal_top_k_min:
-        type: integer
-        minimum: 1
-        maximum: 30
-        default: 8
-        description: Reduced multimodal VLM photo budget used by rerank_multimodal_depth_policy "disagreement" when visual and caption legs agree (clamped to rerank_multimodal_top_k).
-      rerank_multimodal_agree_jaccard:
-        type: number
-        minimum: 0
-        maximum: 1
-        default: 0.6
-        description: Minimum visual-leg vs text/caption-leg top-10 Jaccard overlap for rerank_multimodal_depth_policy "disagreement" to shrink K_vlm to rerank_multimodal_top_k_min.
-      rerank_multimodal_agree_margin:
-        type: number
-        minimum: 0
-        maximum: 20
-        default: 1.0
-        description: Minimum visual top-1 z-margin (z_0 - z_1 over scored photos' visual scores) for rerank_multimodal_depth_policy "disagreement" to shrink K_vlm to rerank_multimodal_top_k_min.
-      rerank_multimodal_rescue_floor:
-        type: number
-        minimum: 0
-        maximum: 30
-        default: 0
-        description: Opt-in raw VLM margin rescue floor (0 disables). Above 0, a photo with raw VLM margin at least this value is protected from relevance_floor and tail_drop_gap cutoffs, and VLM-scored photos pass zero-relevance abstention iff their raw VLM margin reaches this floor.
-      rerank_multimodal_skip_4b_margin:
-        type: number
-        minimum: 0
-        maximum: 30
-        default: 0
-        description: Opt-in conditional VLM skip threshold in logit space (0 disables, running VLM concurrently). Above 0, runs the text reranker first and skips the VLM call when the top-3 photo caption margins are at least this value and no reserved pure-visual candidate disagrees. It never skips when rerank_multimodal_aspects requests aspects for the query or when a candidate photo has a weak (short, query-unrelated or missing) caption or a short one under rerank_multimodal_short_cap_io_runes.
-      rerank_progressive_skip_vl_text:
-        type: boolean
-        default: false
-        description: Omit a progressive extension text batch only when concurrent VL reranking fully replaces every score in that batch. Keep text probes and partially covered, blended or text-dependent batches. Score the original extension on VL failure.
-      visual_reserve_k:
-        type: integer
-        minimum: 0
-        maximum: 400
-        default: 0
-        description: Opt-in Stage-1 pure-visual recall reserve (0 disables). Above 0, guarantees the top visual_reserve_k pure-visual (whole-image, non-joint) photos enter the Stage-2 and VLM rerank window even when BM25/caption legs score them 0.
-      rerank_visual_protect_source:
-        type: string
-        enum: [fused, visual_only]
-        default: fused
-        description: Z-score source checked by rerank_visual_protect_tau in visualAwareBlend. "fused" checks Stage-1 fused zb; "visual_only" checks pure-visual dense cosine z-scores across photos in the reranked head.
+        description: Opt-in pre-rerank near-duplicate folding. A text Record whose title+lead token set has at least this Jaccard similarity with a higher-ranked Record of the rerank window moves past everything the reranker scores (the rerank window and, on the full tier, the Recall Band), so the reranker scores distinct stories; folded Records stay in the result. 0 disables it.
       tail_drop_gap:
         type: number
         minimum: 0
         maximum: 50
         default: 0
-        description: Opt-in top-1 logit drop gap cutoff in rerank_score_space (0 disables). When the top document clears relevance_cutoff_conf, drops reranked Records at rank >= relevance_cutoff_min_keep whose score trails top1 by more than tail_drop_gap (unless visually protected, neutral, or rescued by rerank_multimodal_rescue_floor), plus the unscored Stage-1 tail. The gap is measured from the reranker score of the Record ranked first by the blend, on the rerank_score_space scale (with a probability endpoint in "prob" space a gap of 1 or more never fires; "prob" pass-through of raw logits uses logit-scale gaps). Pinned preserve_rank photos are never dropped as unscored tail.
+        description: Optional maximum reranker score gap below the first ranked record. When the first result meets relevance_cutoff_conf, drop scored records beyond relevance_cutoff_min_keep whose gap exceeds this value. When a scored record is dropped, also drop the unscored tail. 0 disables the gap.
       genre_prior_weight:
         type: number
         minimum: 0
@@ -656,14 +434,6 @@ configuration:
           type: string
           maxLength: 128
         description: Optional operator-supplied phrase list folded and matched against title and opening lead for the structural genre prior (empty by default).
-      rerank_multimodal_weak_caption:
-        type: boolean
-        default: false
-        description: Opt-in weak_caption hint on VLM documents (false keeps the request body byte-identical; endpoints older than the hint reject the key). When true and captions are sent (rerank_multimodal_send_caption), a photo whose caption is under 80 runes (or absent) and whose title, caption, place, country, subjects, tags and author share no content word with the query (or, with rerank_multimodal_short_cap_io_runes, whose caption has at most that many runes) is flagged and the request opts in with weak_caption_image_only, so an endpoint whose MM_WEAK_CAPTION_IMAGE_ONLY ceiling allows it scores the photo on its pixels alone (mode image_only). Deploy the endpoint first.
-      rerank_multimodal_aspects:
-        type: boolean
-        default: false
-        description: Opt-in aspect verification on VLM requests (false keeps the request body byte-identical; endpoints older than aspect verification reject the key). When true, an "<entity> <descriptor>" query sends its aspects, derived with casing evidence from the whole rerank window, with the aspect_verify opt-in (honoured when the endpoint's MM_ASPECT_VERIFY ceiling allows it), and the conditional VLM skip never applies to it. Deploy the endpoint first.
       visual_regions:
         type: array
         minItems: 1
@@ -672,48 +442,6 @@ configuration:
           type: string
           enum: [full, joint, visual_full]
         description: Opt-in region selection for Text-to-Image visual legs. Full and visual_full select whole-image segments, including unlabeled ones. Joint selects image-plus-text segments. When omitted, the visual legs keep every image region except the four visual_crop_* corners. Image-to-Image legs keep every region.
-      rerank_multimodal_short_cap_io_runes:
-        type: integer
-        minimum: 0
-        maximum: 4000
-        default: 0
-        description: Opt-in short-caption image-only routing (0 disables). Above 0, a VLM photo whose caption has at most this many runes is flagged weak_caption, so an endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores it on its pixels alone in the same VLM call. Requires rerank_multimodal_weak_caption.
-      rerank_multimodal_short_cap_trigger_runes:
-        type: integer
-        minimum: 0
-        maximum: 4000
-        default: 0
-        description: Opt-in query-level VLM trigger for rerank_multimodal_skip_4b_margin (0 disables). Above 0, the VLM is never skipped while a photo it would score has a caption of at most this many runes and a pure-visual z-score of at least rerank_multimodal_short_cap_trigger_vis_z.
-      rerank_multimodal_short_cap_trigger_vis_z:
-        type: number
-        minimum: -10
-        maximum: 10
-        default: 0
-        description: Pure-visual cosine z-score (over the reranked head's photos) a short-caption photo needs to fire rerank_multimodal_short_cap_trigger_runes.
-      rerank_multimodal_io_scale:
-        type: number
-        minimum: 0
-        maximum: 30
-        default: 0
-        description: Opt-in affine bridge for image-only VLM margins (0 uses rerank_multimodal_scale for them too; requires rerank_multimodal_scale > 0). Above 0, a margin m of a photo the VLM scored on its image alone (reported mode image_only or image, or sent without text) becomes rerank_multimodal_io_scale * m + rerank_multimodal_io_bias, as image-only logits have their own scale.
-      rerank_multimodal_io_bias:
-        type: number
-        minimum: -30
-        maximum: 30
-        default: 0
-        description: Offset of the image-only affine bridge (see rerank_multimodal_io_scale).
-      rerank_multimodal_alpha:
-        type: number
-        minimum: 0
-        maximum: 1
-        default: 1
-        description: Blend of the bridged VLM margin with the text reranker margin for image+text VLM photos, alpha * bridged + (1 - alpha) * text (1 replaces the text margin; below 1 requires rerank_multimodal_scale > 0 and keeps the VLM photos in the text reranker call). Image-only margins are never blended.
-      rerank_captionless_vlm_weight:
-        type: number
-        minimum: 0
-        maximum: 1
-        default: 0
-        description: Opt-in z-score blend weight of the VLM verdict for pixel-only VLM photos (0 disables). Above 0, a VLM-scored captionless photo gets w * z(rerank) + (1 - w) * z(stage1) instead of its caption-length weighted blend, and a captioned photo the VLM scored image-only gets it when that lifts the photo.
     if:
       properties:
         rerank_protocol:

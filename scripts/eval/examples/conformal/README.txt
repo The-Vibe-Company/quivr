@@ -7,8 +7,9 @@ neutral synthetic IDs (zero private or held-out evaluation data).
 ## Files
 
 - `calibration_sample.jsonl`: 200 synthetic queries (120 `cal`, 80 `eval`)
-  matching the primary `conformal_floor.py` JSONL schema with a single pinned
-  `google/embeddinggemma-2` + `Qwen/Qwen3-Reranker-4B` pipeline hash.
+  from a historical pipeline using `google/embeddinggemma-2` and
+  `Qwen/Qwen3-Reranker-4B`. Its visual scores are available for report-only
+  calibration.
 - `qpp_paired_sample.jsonl`: 60 synthetic paired Stage-1 vs reranked queries
   with Stage-1 dense/lexical/fused candidate score arrays, `top1_logit`,
   multimodal `vlm_text_disagreement` (on a subset), and latencies.
@@ -23,6 +24,7 @@ at `alpha = 0.1`, `delta = 0.1`:
 ```bash
 python3 scripts/eval/conformal_floor.py \
   --input scripts/eval/examples/conformal/calibration_sample.jsonl \
+  --allow-unpinned-score-scale \
   --alphas 0.05,0.1,0.2 \
   --target-alpha 0.1 \
   --delta 0.1 \
