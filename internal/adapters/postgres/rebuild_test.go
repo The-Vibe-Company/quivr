@@ -452,22 +452,8 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	if _, err = f.store.CoverRebuild(ctx, f.org, op.ID, seed, nil); err != nil {
 		t.Fatal(err)
 	}
-	// Clone a valid canonical fixture in SQL to cross the 2048-record page
-	// boundary without adding thousands of ingestion round trips to this
-	// storage contract owner.
-	for _, sql := range []string{
-		`INSERT INTO records SELECT (jsonb_populate_record(NULL::records,to_jsonb(r)||jsonb_build_object('id','r'||lpad(n::text,6,'0'),'record_key',n::text,'current_version_id','version_zz'||lpad(n::text,6,'0'),'desired_version_id','version_zz'||lpad(n::text,6,'0')))).* FROM records r CROSS JOIN generate_series(1,2052) n WHERE r.organization=$1 AND r.current_version_id=$2`,
-		`INSERT INTO record_versions SELECT (jsonb_populate_record(NULL::record_versions,to_jsonb(v)||jsonb_build_object('id','version_zz'||lpad(n::text,6,'0'),'record_id','r'||lpad(n::text,6,'0'),'provenance','{}'::jsonb))).* FROM record_versions v CROSS JOIN generate_series(1,2052) n WHERE v.organization=$1 AND v.id=$2`,
-		`INSERT INTO accepted_revisions SELECT (jsonb_populate_record(NULL::accepted_revisions,to_jsonb(a)||jsonb_build_object('record_id','r'||lpad(n::text,6,'0'),'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM accepted_revisions a CROSS JOIN generate_series(1,2052) n WHERE a.organization=$1 AND a.version_id=$2`,
-		`INSERT INTO version_parts SELECT (jsonb_populate_record(NULL::version_parts,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0')))).* FROM version_parts p CROSS JOIN generate_series(1,2052) n WHERE p.organization=$1 AND p.version_id=$2`,
-		`INSERT INTO segmentations SELECT (jsonb_populate_record(NULL::segmentations,to_jsonb(s)||jsonb_build_object('id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segmentations s CROSS JOIN generate_series(1,2052) n WHERE s.organization=$1 AND s.version_id=$2`,
-		`INSERT INTO segments SELECT (jsonb_populate_record(NULL::segments,to_jsonb(s)||jsonb_build_object('id','segment'||n,'segmentation_id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segments s CROSS JOIN generate_series(1,2052) n WHERE s.organization=$1 AND s.version_id=$2`,
-		`INSERT INTO projection_coverage SELECT (jsonb_populate_record(NULL::projection_coverage,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0'),'segmentation_id','seg'||n))).* FROM projection_coverage p CROSS JOIN generate_series(1,2052) n WHERE p.organization=$1 AND p.version_id=$2`,
-	} {
-		if _, err = pool.Exec(ctx, sql, f.org, seed.VersionID); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Cross the 2048-record validation page boundary.
+	cloneCoveredRebuildRecords(t, f, seed.VersionID, 2052)
 	if err = f.store.CheckpointRebuild(ctx, f.org, op.ID, "version_zz002052"); err != nil {
 		t.Fatal(err)
 	}
@@ -596,6 +582,41 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("terminal validation scratch remaining=%d after polling", remaining)
+	}
+}
+
+// cloneCoveredRebuildRecords builds full validation pages without ingestion round trips.
+func cloneCoveredRebuildRecords(t *testing.T, f controlFixture, version string, count int) {
+	t.Helper()
+	// Use the seed row as the base and expand the LATERAL result. Expanding
+	// (jsonb_populate_record(...)).* in the SELECT list repeats the conversion
+	// per column, and converting the seed to JSON first copies every field.
+	for _, sql := range []string{
+		`INSERT INTO records SELECT clone.* FROM records r CROSS JOIN generate_series(1,$3) n
+		 CROSS JOIN LATERAL jsonb_populate_record(r,jsonb_build_object('id','r'||lpad(n::text,6,'0'),'record_key',n::text,'current_version_id','version_zz'||lpad(n::text,6,'0'),'desired_version_id','version_zz'||lpad(n::text,6,'0'))) clone
+		 WHERE r.organization=$1 AND r.current_version_id=$2`,
+		`INSERT INTO record_versions SELECT clone.* FROM record_versions v CROSS JOIN generate_series(1,$3) n
+		 CROSS JOIN LATERAL jsonb_populate_record(v,jsonb_build_object('id','version_zz'||lpad(n::text,6,'0'),'record_id','r'||lpad(n::text,6,'0'),'provenance','{}'::jsonb)) clone
+		 WHERE v.organization=$1 AND v.id=$2`,
+		`INSERT INTO accepted_revisions SELECT clone.* FROM accepted_revisions a CROSS JOIN generate_series(1,$3) n
+		 CROSS JOIN LATERAL jsonb_populate_record(a,jsonb_build_object('record_id','r'||lpad(n::text,6,'0'),'version_id','version_zz'||lpad(n::text,6,'0'))) clone
+		 WHERE a.organization=$1 AND a.version_id=$2`,
+		`INSERT INTO version_parts SELECT clone.* FROM version_parts p CROSS JOIN generate_series(1,$3) n
+		 CROSS JOIN LATERAL jsonb_populate_record(p,jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0'))) clone
+		 WHERE p.organization=$1 AND p.version_id=$2`,
+		`INSERT INTO segmentations SELECT clone.* FROM segmentations s CROSS JOIN generate_series(1,$3) n
+		 CROSS JOIN LATERAL jsonb_populate_record(s,jsonb_build_object('id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0'))) clone
+		 WHERE s.organization=$1 AND s.version_id=$2`,
+		`INSERT INTO segments SELECT clone.* FROM segments s CROSS JOIN generate_series(1,$3) n
+		 CROSS JOIN LATERAL jsonb_populate_record(s,jsonb_build_object('id','segment'||n,'segmentation_id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0'))) clone
+		 WHERE s.organization=$1 AND s.version_id=$2`,
+		`INSERT INTO projection_coverage SELECT clone.* FROM projection_coverage p CROSS JOIN generate_series(1,$3) n
+		 CROSS JOIN LATERAL jsonb_populate_record(p,jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0'),'segmentation_id','seg'||n)) clone
+		 WHERE p.organization=$1 AND p.version_id=$2`,
+	} {
+		if _, err := f.pool.Exec(f.ctx, sql, f.org, version, count); err != nil {
+			t.Fatalf("clone covered rebuild records: %v", err)
+		}
 	}
 }
 
@@ -968,19 +989,7 @@ func TestRebuildValidationSkipsCleanWritesAndActivatesUnderSharedLoad(t *testing
 		t.Fatal(err)
 	}
 	// Clone 4100 covered records (4101 total -> 3 pages of 2048).
-	for _, sql := range []string{
-		`INSERT INTO records SELECT (jsonb_populate_record(NULL::records,to_jsonb(r)||jsonb_build_object('id','r'||lpad(n::text,6,'0'),'record_key',n::text,'current_version_id','version_zz'||lpad(n::text,6,'0'),'desired_version_id','version_zz'||lpad(n::text,6,'0')))).* FROM records r CROSS JOIN generate_series(1,4100) n WHERE r.organization=$1 AND r.current_version_id=$2`,
-		`INSERT INTO record_versions SELECT (jsonb_populate_record(NULL::record_versions,to_jsonb(v)||jsonb_build_object('id','version_zz'||lpad(n::text,6,'0'),'record_id','r'||lpad(n::text,6,'0'),'provenance','{}'::jsonb))).* FROM record_versions v CROSS JOIN generate_series(1,4100) n WHERE v.organization=$1 AND v.id=$2`,
-		`INSERT INTO accepted_revisions SELECT (jsonb_populate_record(NULL::accepted_revisions,to_jsonb(a)||jsonb_build_object('record_id','r'||lpad(n::text,6,'0'),'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM accepted_revisions a CROSS JOIN generate_series(1,4100) n WHERE a.organization=$1 AND a.version_id=$2`,
-		`INSERT INTO version_parts SELECT (jsonb_populate_record(NULL::version_parts,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0')))).* FROM version_parts p CROSS JOIN generate_series(1,4100) n WHERE p.organization=$1 AND p.version_id=$2`,
-		`INSERT INTO segmentations SELECT (jsonb_populate_record(NULL::segmentations,to_jsonb(s)||jsonb_build_object('id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segmentations s CROSS JOIN generate_series(1,4100) n WHERE s.organization=$1 AND s.version_id=$2`,
-		`INSERT INTO segments SELECT (jsonb_populate_record(NULL::segments,to_jsonb(s)||jsonb_build_object('id','segment'||n,'segmentation_id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segments s CROSS JOIN generate_series(1,4100) n WHERE s.organization=$1 AND s.version_id=$2`,
-		`INSERT INTO projection_coverage SELECT (jsonb_populate_record(NULL::projection_coverage,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0'),'segmentation_id','seg'||n))).* FROM projection_coverage p CROSS JOIN generate_series(1,4100) n WHERE p.organization=$1 AND p.version_id=$2`,
-	} {
-		if _, err = pool.Exec(ctx, sql, f.org, seed.VersionID); err != nil {
-			t.Fatal(err)
-		}
-	}
+	cloneCoveredRebuildRecords(t, f, seed.VersionID, 4100)
 
 	trace := &rebuildStatements{}
 	cfg := pool.Config()

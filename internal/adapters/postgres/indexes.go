@@ -114,6 +114,7 @@ func ensureMetadataCatalogSync(ctx context.Context, conn *pgx.Conn) error {
 	// that name and function so earlier binaries still find it installed.
 	var installed bool
 	if err := conn.QueryRow(ctx, `SELECT to_regprocedure('projection_metadata_compact_prune(integer,integer[],integer[],boolean)') IS NOT NULL
+ AND to_regprocedure('projection_metadata_legacy_closed()') IS NOT NULL
  AND count(*)=8 FROM pg_trigger
  WHERE tgrelid='projection_metadata'::regclass AND tgenabled='O' AND NOT tgisinternal AND (
   (tgname='projection_metadata_filter_mark' AND tgfoid=to_regprocedure('projection_metadata_filter_mark()') AND tgtype&1=1)
@@ -141,6 +142,12 @@ func ensureMetadataCatalogSync(ctx context.Context, conn *pgx.Conn) error {
 		_ = tx.Rollback(cleanup)
 	}()
 	if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout='2s'; SET LOCAL statement_timeout='5s'`); err != nil {
+		return err
+	}
+	// Drain the old trigger and background-pruner statements before switching
+	// both to the same locking protocol. Older binaries still recognize the
+	// installed trigger identities and call the database's current functions.
+	if _, err = tx.Exec(ctx, `LOCK TABLE projection_metadata,facet_value_prunes IN ACCESS EXCLUSIVE MODE`); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, metadataCatalogSync); err != nil {
