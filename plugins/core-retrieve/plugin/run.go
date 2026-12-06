@@ -78,6 +78,7 @@ func (retriever) Search(_ context.Context, req *quivrplugin.SearchRequest) (*qui
 		return quivrplugin.Ask(requests...), nil
 	}
 	// Served candidates rank by score, then segment id; the Record dedupe below keeps the first in that order.
+	// Composed calls may omit candidate text and other ranking-independent fields.
 	hits := []quivrplugin.RankedHit{}
 	segmentRecords := map[string]string{}
 	for _, s := range req.Served {

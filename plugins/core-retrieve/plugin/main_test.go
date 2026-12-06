@@ -185,6 +185,24 @@ func TestSearchesEveryServedSpaceAndDeduplicatesHits(t *testing.T) {
 	if answer.Ranking[1].Explanation != "keywords and vectors in pdf@1, alpha 0.7, ranked fusion (RRF)" {
 		t.Fatalf("explanation = %q, want configured weight and fusion", answer.Ranking[1].Explanation)
 	}
+	compact, err := json.Marshal(answer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range req.Served {
+		for j := range req.Served[i].Candidates {
+			c := &req.Served[i].Candidates[j]
+			c.VersionID, c.PartKey, c.Text, c.PassageText = "v1", "title", "Title", "Title\n\nPassage"
+			c.CommonMetadata = &quivrplugin.CommonMetadata{Language: "en"}
+		}
+	}
+	answer, err = (retriever{}).Search(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full, err := json.Marshal(answer); err != nil || !bytes.Equal(compact, full) {
+		t.Fatalf("full candidates yielded %s (%v), compact candidates yielded %s", full, err, compact)
+	}
 }
 
 // The full search-protocol space boundary takes two candidate rounds and

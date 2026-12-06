@@ -1,6 +1,7 @@
 package retrieval_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -134,6 +135,65 @@ func (p profileMap) Profiles() []retrieval.Profile { return nil }
 func (p profileMap) Resolve(name string) (retrieval.Ranker, string, bool) {
 	r, ok := p[name]
 	return r, "default", ok
+}
+
+func TestComposedCoreRetrieveProjectsOnlyInnerCandidates(t *testing.T) {
+	manifest := (&scriptedRanker{}).Manifest()
+	manifest.ID = "core.retrieve"
+	manifest.Compatibility.PluginAPI = ">=0.23.0 <0.24.0"
+	outer := &profileRanker{m: *(&scriptedRanker{}).Manifest()}
+	outer.m.Compatibility.PluginAPI = ">=0.17.0 <0.21.0"
+	outer.m.Requires = []plugins.Requirement{{Plugin: "core.retrieve", Version: ">=1.0.0 <2.0.0", Profiles: []string{"default"}}}
+	outer.round = func(ctx context.Context, q plugins.SearchRequest) ([]byte, error) {
+		if q.Round == 1 {
+			return []byte(`{"requests":[{"primitive":"profile","profile":{"name":"core.retrieve/default","limit":2}}]}`), nil
+		}
+		got := q.Served[0].Candidates
+		if len(got) != 2 || got[0].Text != segmentText || got[1].Text != segmentText {
+			t.Fatalf("outer ranker needs the full candidates: %+v", got)
+		}
+		return passthrough(ctx, q)
+	}
+	var fullRanking []byte
+	for _, version := range []string{"1.3.2", "1.3.1"} {
+		inner := &profileRanker{m: *manifest}
+		inner.m.Version = version
+		inner.round = func(ctx context.Context, q plugins.SearchRequest) ([]byte, error) {
+			ranking, err := passthrough(ctx, q)
+			if err != nil || q.Round == 1 {
+				return ranking, err
+			}
+			first := q.Served[0]
+			wire, err := first.MarshalCachedJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if version == "1.3.2" {
+				if !bytes.Contains(wire, []byte(segmentText)) {
+					t.Fatalf("an unrecognized child version lost text: %s", wire)
+				}
+				fullRanking = ranking
+				return ranking, nil
+			}
+			if bytes.Contains(wire, []byte(segmentText)) || len(first.Candidates) != 2 ||
+				first.Candidates[0].RecordID != "record-a" || !bytes.Equal(fullRanking, ranking) {
+				t.Fatalf("inner request %s returned %s, want compact candidates and ranking %s", wire, ranking, fullRanking)
+			}
+			return ranking, nil
+		}
+		p := &fakeProjection{candidates: []content.Candidate{
+			{SegmentID: "a", GenerationID: "gen", Score: 3},
+			{SegmentID: "b", GenerationID: "gen", Score: 2},
+		}}
+		s := service(p, &fakeEmbeddings{})
+		s.ProfilesRouter = profileMap{"default": outer, "core.retrieve/default": inner}
+		got, err := s.Search(t.Context(), searchScope, retrieval.Request{
+			Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"corpus"}, Limit: 2,
+		})
+		if err != nil || len(got.Hits) != 2 || got.Hits[0].Segment.ID != "a" || got.Hits[1].Segment.ID != "b" {
+			t.Fatalf("child version %s: search returned %+v (%v)", version, got.Hits, err)
+		}
+	}
 }
 
 // Budget observations are synchronous: no waits for a clock to expire. The
