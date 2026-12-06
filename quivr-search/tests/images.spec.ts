@@ -83,11 +83,10 @@ test("l’ancienne adresse des Images ouvre l’Explorer en mode Images, avec sa
   await expect(page.getByRole("complementary", { name: "Filtres" })).toHaveCount(0);
   expect(asked).toEqual([]);
 
-  // Back to texts and images together: the reading room, its facets counted.
-  const back = listed(page);
+  // Tout restores the text workspace and its facets.
+  engine.explorer.listed = [...PHOTOS, "rec_wport"];
   await modality(page).getByRole("button", { name: "Tout" }).click();
-  expect((await back).has("modality")).toBe(false);
-  await expect(page.getByRole("listbox", { name: "Documents" }).getByRole("option")).toHaveCount(3);
+  await expect(page.getByRole("listbox", { name: "Documents" }).getByRole("option")).toContainText(["Port reopens"]);
   await expect(page).not.toHaveURL(/modality=/);
   await expect.poll(() => asked.length).toBeGreaterThan(0);
   expect(asked.filter((a) => a.startsWith("metadata.published_at"))).toEqual([]);
@@ -225,7 +224,8 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
 });
 
 test("la recherche par image part du sélecteur ou d’un dépôt, s’affiche en vignette et s’efface", async ({ page }) => {
-  // From texts and images together: a search by image turns to the gallery.
+  // From the Tout search workspace, a search by image turns to the gallery.
+  engine.explorer.listed = [...PHOTOS, "rec_wport"];
   await page.goto("/?view=explorer&corpora=wires&q=port");
   await expect(page.getByRole("listbox", { name: "Documents" })).toBeVisible();
   // The camera, an icon alone, says what it takes on hover.

@@ -224,6 +224,14 @@ function withSourceType(predicates, values) {
   return [...predicates, { field: "metadata.source_type", any_of: values }];
 }
 
+// The legacy search still needs the modality constraint when a source type is selected.
+function searchSourceTypes(predicates, allowed) {
+  const sourceType = predicates.find((p) => p.field === "metadata.source_type");
+  if (!sourceType) return withSourceType(predicates, allowed);
+  const anyOf = sourceType.any_of ? allowed.filter((value) => sourceType.any_of.includes(value)) : allowed;
+  return anyOf.length ? predicates.map((p) => p === sourceType ? { ...p, any_of: anyOf } : p) : null;
+}
+
 /** The predicates scoped to a mode by source type; a source type picked stays as picked. */
 function withModalityPredicates(predicates, modality) {
   if (modality === "image") return withSourceType(predicates, IMAGE_SOURCE_TYPES);
@@ -1352,7 +1360,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
   // The best documents for a text under the predicates, as listing rows
   // would carry them: one per Record, in rank order.
-  async function search(ids, predicates, query, modality, profile, signal) {
+  async function search(ids, predicates, query, modality, profile, limit, signal) {
     // Share one request-wide deadline across search, retries/fan-out, and
     // Record source hydration so slow searches never overrun the browser budget.
     const startedAt = Date.now();
@@ -1370,7 +1378,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const request = {
       query,
       corpus_ids: ids,
-      limit: SEARCH_LIMIT,
+      limit,
       ...(profile ? { profile } : {}),
     };
 
@@ -1415,9 +1423,11 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       // Fall back to metadata.source_type / lexical ONLY when all corpora reject modality filtering.
       if (response.status !== 200 && isModalityFallbackCandidate(response)) {
         fallback = "source_type_metadata";
+        const metadata = searchSourceTypes(predicates, IMAGE_SOURCE_TYPES);
+        if (!metadata) return { rows: [] };
         const fallbackBody = {
           ...request,
-          filter: { metadata: withSourceType(predicates, IMAGE_SOURCE_TYPES) },
+          filter: { metadata },
         };
         let fb = await upstream("/v0/search", "POST", fallbackBody, budget(SEARCH_TIMEOUT_MS), signal);
         if (
@@ -1448,7 +1458,9 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       response = await searchOnce(ids, body, signal, budget);
       if (response.status === 422 && rejectionCode(response) === "modality_filter_unavailable") {
         fallback = "source_type_metadata";
-        body = { ...request, filter: { metadata: withSourceType(predicates, TEXT_SOURCE_TYPES) } };
+        const metadata = searchSourceTypes(predicates, TEXT_SOURCE_TYPES);
+        if (!metadata) return { rows: [] };
+        body = { ...request, filter: { metadata } };
         response = await searchOnce(ids, body, signal, budget);
       }
       if (ids.length > 1 && isModalitySearchIsolated(response)) {
@@ -1662,7 +1674,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       ...(excluded.length ? { excluded_corpora: excluded } : {}),
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.
-      bounded: (response.data.items || []).length >= SEARCH_LIMIT,
+      bounded: (response.data.items || []).length >= limit,
       ...(fallback ? { fallback } : {}),
       ...(Object.keys(timing).length ? { timing } : {}),
     };
@@ -1838,8 +1850,12 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const profile = requestedProfiles.length === 1 && SEARCH_PROFILES.has(requestedProfiles[0])
         ? requestedProfiles[0]
         : undefined;
+      const rawLimit = params.get("limit");
+      const limit = query && rawLimit !== null ? Number(rawLimit) : SEARCH_LIMIT;
+      if (query && (!Number.isInteger(limit) || limit < 1 || limit > SEARCH_LIMIT))
+        throw failure(422, "Ce nombre de résultats n’est pas valide.");
       const dataPromise = query
-        ? search(ids, predicates, query, modality, profile, signal)
+        ? search(ids, predicates, query, modality, profile, limit, signal)
         : list(ids, predicates, PAGE, params.get("cursor"), modality, signal);
       const corporaController = new AbortController();
       const abortCorpora = () => corporaController.abort(signal.reason);

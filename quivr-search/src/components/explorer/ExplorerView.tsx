@@ -64,7 +64,7 @@ const PhotoGrid = memo(ImageGrid);
 // The modes of the switcher: texts and images together, images alone in the
 // gallery, texts alone.
 const MODALITIES = [
-  ["all", "Tout", "Images et textes"],
+  ["all", "Tout", "Textes et images en parallèle"],
   ["image", "Images", "Images seules, en galerie"],
   ["text", "Textes", "Textes seuls"],
 ] as const;
@@ -74,6 +74,8 @@ const SEARCH_PROFILES = [
 ] as const;
 // How many results a search by image shows.
 const VISUAL_LIMIT = 48;
+const PARALLEL_MODALITIES = ["text", "image"] as const;
+const IMAGE_STRIP_LIMIT = 16;
 
 /** A document with an image, as the gallery and its viewer show it. */
 const asImage = (item: ExploreItem): ImageItem | null =>
@@ -150,6 +152,7 @@ export function ExplorerView({
   const [searchReset, setSearchReset] = useState(0);
   const [page, setPage] = useState<ExplorePage | null>(null);
   const [pageKey, setPageKey] = useState("");
+  const [imageStrip, setImageStrip] = useState<{ key: string; page?: ExplorePage; elapsedMs?: number } | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState("");
   const [more, setMore] = useState<"idle" | "loading" | "error">("idle");
@@ -243,14 +246,14 @@ export function ExplorerView({
     });
   }, [corpora, types, state.selection]);
   const modality: Modality = state.modality === "image" || state.modality === "text" ? state.modality : "all";
-  // The mode goes to the facade as is (?modality=), which searches texts
-  // and images natively: the predicates hold the filters picked only.
   const predicates = useMemo(
     () => predicatesOf(state.selection, types, state.range),
     [state.selection, state.range, types],
   );
   // Images, or any search by image, show as a gallery.
   const gallery = modality === "image" || !!visual;
+  const parallel = modality === "all" && !!state.q && !visual;
+  const workspaceModality = parallel ? "text" : modality;
   const listKey = JSON.stringify([picked, predicates, state.q, modality, profile]);
   // The list's current reads: a filter or corpus change aborts the page of
   // "more" still on its way, which belongs to the list it leaves.
@@ -301,7 +304,7 @@ export function ExplorerView({
     corpora: picked,
     predicates,
     window: state.window,
-    modality,
+    modality: workspaceModality,
     fields: countedFields,
     enabled: listActive && typed && !visual,
     onUnauthorized,
@@ -346,6 +349,8 @@ export function ExplorerView({
     setStatus("loading");
     setMore("idle");
     setViewer(null);
+    setImageStrip(null);
+    const signal = controller.signal;
     const show = (data: ExplorePage, first: { byDate?: string; byRank?: string }) => {
       setPage(data);
       setPageKey(listKey);
@@ -356,28 +361,65 @@ export function ExplorerView({
       if (listBox.current && listBox.current.getBoundingClientRect().top < 0)
         listBox.current.scrollIntoView({ block: "start" });
     };
-    Promise.resolve().then(() => {
-      controller.signal.throwIfAborted();
+    const leadOf = (data: ExplorePage) => ({
+      byDate: byDate(data.items)[0]?.record_id,
+      byRank: data.items[0]?.record_id,
+    });
+    const showError = (e: unknown) => {
+      if (signal.aborted) return;
+      if (e instanceof APIError && e.status === 401) {
+        controller.abort();
+        return onUnauthorized();
+      }
+      setError(e instanceof APIError ? e.message : "Les documents ne s’affichent pas.");
+      setStatus("error");
+    };
+    Promise.resolve().then(async () => {
+      signal.throwIfAborted();
       const cached = !openedList.current && !attempt ? recentExplore.get(listKey) : undefined;
       openedList.current = true;
       if (cached) {
         show(cached.page, cached.lead);
+        if (cached.parallel) setImageStrip({ key: listKey, ...cached.parallel });
         return;
       }
-      return fetchExplore(picked, predicates, { q: state.q, modality, profile }, controller.signal);
-    })
-      .then((data) => {
-        if (!data || controller.signal.aborted) return;
-        const first = { byDate: byDate(data.items)[0]?.record_id, byRank: data.items[0]?.record_id };
+      if (!parallel) {
+        const data = await fetchExplore(picked, predicates, { q: state.q, modality: workspaceModality, profile }, signal);
+        if (signal.aborted) return;
+        const first = leadOf(data);
         recentExplore.set(listKey, { page: data, lead: first });
         show(data, first);
-      })
-      .catch((e) => {
-        if (controller.signal.aborted) return;
-        if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setError(e instanceof APIError ? e.message : "Les documents ne s’affichent pas.");
-        setStatus("error");
-      });
+        return;
+      }
+      const started = performance.now();
+      // Render each workspace as soon as its own search settles.
+      const settled = await Promise.allSettled(PARALLEL_MODALITIES.map(async (mode) => {
+        try {
+          const data = await fetchExplore(picked, predicates, {
+            q: state.q, modality: mode, profile,
+            ...(mode === "image" ? { limit: IMAGE_STRIP_LIMIT } : {}),
+          }, signal);
+          signal.throwIfAborted();
+          if (mode === "text") show(data, leadOf(data));
+          if (mode === "image") setImageStrip({ key: listKey, page: data });
+          return data;
+        } catch (e) {
+          if (mode === "text" || (e instanceof APIError && e.status === 401)) showError(e);
+          if (mode === "image" && !signal.aborted) setImageStrip({ key: listKey });
+          throw e;
+        }
+      }));
+      if (signal.aborted) return;
+      const results = new Map(PARALLEL_MODALITIES.map((mode, index) => [mode, settled[index]]));
+      const text = results.get("text");
+      const images = results.get("image");
+      const elapsedMs = Math.round(performance.now() - started);
+      const strip = { page: images?.status === "fulfilled" ? images.value : undefined, elapsedMs };
+      setImageStrip({ key: listKey, ...strip });
+      if (text?.status === "fulfilled" && images?.status === "fulfilled") {
+        recentExplore.set(listKey, { page: text.value, lead: leadOf(text.value), parallel: strip });
+      }
+    }).catch(showError);
     return () => controller.abort();
     // The key holds the corpora, predicates, query, modality and search profile.
   }, [listKey, attempt, listActive, typed, searchingByImage, waitingForProfile, onUnauthorized]);
@@ -515,24 +557,39 @@ export function ExplorerView({
   const timeline = timelineCount?.fields?.[0];
   // A search keeps its rank on request; otherwise rows go by date.
   const byDay = !state.q || state.sort !== "relevance";
-  const items = useMemo(() => (byDay ? byDate(page?.items || []) : page?.items || []), [page, byDay]);
+  const workspacePage = parallel && !pageCurrent ? null : page;
+  const items = useMemo(() => (byDay ? byDate(workspacePage?.items || []) : workspacePage?.items || []), [workspacePage, byDay]);
   const first = lead?.key === listKey ? (byDay ? lead.byDate : lead.byRank) : undefined;
-  const previewed = state.selected || first || items[0]?.record_id || null;
+  const previewed = parallel && !items.some((item) => item.record_id === state.selected)
+    ? first || null
+    : state.selected || first || items[0]?.record_id || null;
   const previewItem = items.find((item) => item.record_id === previewed);
-  // The gallery's photos: the search by image's, else the documents with an image.
+  const currentStrip = parallel && imageStrip?.key === listKey ? imageStrip : null;
+  const photoPage = parallel ? currentStrip?.page : page;
+  // The viewer follows the gallery or the rail, in the same order as its cards.
   const photos = useMemo(
-    () => (visual ? found?.items || [] : items.map(asImage).filter((i): i is ImageItem => !!i)),
-    [visual, found, items],
+    () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : items).map(asImage).filter((i): i is ImageItem => !!i)),
+    [visual, found, parallel, photoPage, items],
   );
+  const stripLoading = parallel && !currentStrip && typed && !waitingForProfile;
   const visualReady = !!visual && !!blobId && foundStatus === "ready" && !!found;
   const timingMs = visual
     ? undefined
+    : parallel ? currentStrip?.elapsedMs
     : state.q && status === "ready" ? searchTimingMs(page?.timing) : undefined;
   const timingText = visualReady
     ? formatImageTiming(found!.timing, found!.mode)
     : timingMs !== undefined ? `${countLabel(timingMs)} ms` : "";
   const timingDetail = visualReady
     ? formatTimingDetail(found!.timing?.phases)
+    : parallel && timingMs !== undefined
+      ? [
+          "Durée des recherches en parallèle",
+          ...([["Textes", workspacePage], ["Images", currentStrip?.page]] as const).flatMap(([label, result]) => {
+            const detail = formatTimingDetail(result?.timing);
+            return detail ? [`${label} : ${detail}`] : [];
+          }),
+        ].join("\n")
     : timingMs !== undefined ? formatTimingDetail(page?.timing) : "";
   const noun = (n: number, word: string) => `${word}${n > 1 ? "s" : ""}`;
   const shown = gallery ? photos.length : items.length;
@@ -541,8 +598,8 @@ export function ExplorerView({
       ? `${countLabel(found!.total)} ${noun(found!.total, "image")} ${noun(found!.total, "similaire")}`
       : ""
     : state.q
-      ? status === "ready" && page
-        ? page.bounded
+      ? status === "ready" && workspacePage
+        ? workspacePage.bounded
           ? `${countLabel(shown)} ${noun(shown, "premier")} ${noun(shown, "résultat")}`
           : `${countLabel(shown)} ${noun(shown, "résultat")}`
         : ""
@@ -646,6 +703,8 @@ export function ExplorerView({
             ? state.q || active
               ? "Aucune image pour ces critères."
               : "Aucune image pour l’instant."
+            : parallel && photos.length > 0
+              ? "Aucun texte pour ces critères."
             : state.q || active
               ? "Aucun document pour ces critères."
               : "Aucun document pour l’instant."
@@ -688,6 +747,8 @@ export function ExplorerView({
     >
       {visual
         ? "Essayez une autre image de référence, ou élargissez aux autres corpus."
+        : parallel && photos.length > 0
+          ? "Les images trouvées sont disponibles ci-dessus."
         : state.q || active
           ? "Élargissez la période ou retirez un filtre pour voir plus de documents."
           : gallery
@@ -917,6 +978,26 @@ export function ExplorerView({
             {galleryNote}
           </p>
         )}
+        {parallel && (photos.length > 0 || stripLoading) && (
+          <section className="explorer-image-strip" aria-label="Images trouvées">
+            <header className="explorer-image-strip-head">
+              <h2>Images</h2>
+              {photos.length > 0 && (
+                <>
+                  <span className="explorer-image-strip-count">
+                    {countLabel(photos.length)}{currentStrip?.page?.bounded ? "+" : ""} {noun(photos.length, "image")}
+                  </span>
+                  <button type="button" className="link-button" onClick={() => setModality("image")}>
+                    Voir toutes les images
+                  </button>
+                </>
+              )}
+            </header>
+            {stripLoading ? <PhotoSkeleton count={6} /> : (
+              <PhotoGrid items={photos} label="Miniatures" corpusName={nameOf} onOpen={setViewer} onSimilar={image.similar} />
+            )}
+          </section>
+        )}
         {gallery ? (
           <section className="explorer-gallery" aria-label="Images trouvées" ref={listBox}>
             {galleryBody}
@@ -948,19 +1029,19 @@ export function ExplorerView({
               )}
               {!state.q && <span className="explorer-sort explorer-sort-fixed">Plus récentes</span>}
               <div className="explorer-scroll" ref={scroller}>
-                {state.q && status === "ready" && page?.retrieval_profile?.degraded?.some((d) => d.reason === "vectors_unavailable") && (
+                {state.q && status === "ready" && workspacePage?.retrieval_profile?.degraded?.some((d) => d.reason === "vectors_unavailable") && (
                   <Notice tone="info" title="Recherche par sens indisponible pendant la reconstruction, résultats par mots-clés pour les corpus concernés" />
                 )}
-                {status === "loading" && !page ? (
+                {(parallel && !pageCurrent && status !== "error") || (status === "loading" && !workspacePage) ? (
                   <WireSkeleton />
                 ) : status === "error" ? (
                   <Notice title="Les documents ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>
                     {error}
                   </Notice>
-                ) : page && items.length === 0 && !nextCursor ? (
+                ) : workspacePage && items.length === 0 && !nextCursor ? (
                   empty
                 ) : (
-                  page && (
+                  workspacePage && (
                     <div data-pending={status === "loading" || undefined} className="explorer-rows">
                       <WireList
                         items={items}

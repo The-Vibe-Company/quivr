@@ -190,7 +190,8 @@ test("hover shares the pending preview, reads older diffs on demand, and Back ke
   await page.getByRole("button", { name: "Tous les documents" }).click();
   await expect(row).toHaveAttribute("aria-selected", "true");
   expect(await row.evaluate((node, first) => node === first, original)).toBe(true);
-  expect(lookedUp.filter((path) => path === recordPath || path === "/demo/explore")).toEqual(["/demo/explore", recordPath]);
+  expect(lookedUp.filter((path) => path === recordPath || path === "/demo/explore"))
+    .toEqual(["/demo/explore", "/demo/explore", recordPath]);
 });
 
 test("an open record refreshes when the delayed wire lists a newer version", async ({ page }) => {

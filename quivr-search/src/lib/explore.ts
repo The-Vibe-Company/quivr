@@ -306,23 +306,24 @@ const query = (corpora: string[], predicates: MetadataFilter[], extra: Record<st
   return params;
 };
 
-// The facade returns a single bounded page of text search results. Only
-// browsing uses a cursor, so a cursor request never carries a profile.
+// The facade returns a single bounded page of search results. Only
+// browsing uses a cursor, so a cursor request never carries search options.
 type ExploreRequest = { modality?: Modality } & (
-  | { cursor: string; q?: never; profile?: never }
-  | { cursor?: never; q?: string; profile?: SearchTarget }
+  | { cursor: string; q?: never; profile?: never; limit?: never }
+  | { cursor?: never; q?: string; profile?: SearchTarget; limit?: never }
+  | { cursor?: never; q: string; profile?: SearchTarget; limit?: number }
 );
 
 export const fetchExplore = (
   corpora: string[],
   predicates: MetadataFilter[],
-  { cursor, q, modality, profile }: ExploreRequest,
+  { cursor, q, modality, profile, limit }: ExploreRequest,
   signal?: AbortSignal,
 ) =>
   request<ExplorePage>(
     `/demo/explore?${query(corpora, predicates, {
       ...(cursor ? { cursor } : {}),
-      ...(q ? { q, ...(profile ? { profile } : {}) } : {}),
+      ...(q ? { q, ...(profile ? { profile } : {}), ...(limit !== undefined ? { limit: String(limit) } : {}) } : {}),
       ...(modality === "image" || modality === "text" ? { modality } : {}),
     })}`,
     undefined,
