@@ -233,6 +233,13 @@ function searchSourceTypes(predicates, allowed) {
 }
 
 /** The predicates scoped to a mode by source type; a source type picked stays as picked. */
+function isImageItem(item) {
+  if (!item) return false;
+  if (item.media?.part_key || item.modality === "image") return true;
+  const sourceTypes = item.metadata?.["metadata.source_type"];
+  return Array.isArray(sourceTypes) && sourceTypes.some((v) => IMAGE_SOURCE_TYPES.includes(String(v).toLowerCase()));
+}
+
 function withModalityPredicates(predicates, modality) {
   if (modality === "image") return withSourceType(predicates, IMAGE_SOURCE_TYPES);
   if (modality === "text") return withSourceType(predicates, TEXT_SOURCE_TYPES);
@@ -1882,8 +1889,9 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         if (!infos) corporaController.abort();
       }
       const rows = data.rows ?? (await hydrate(data.items || [], signal));
+      const mapped = rows.map((r) => row(r, infos.get(r.record.source?.corpus_id) || { common: COMMON_FIELDS, own: [] }));
       const page = {
-        items: rows.map((r) => row(r, infos.get(r.record.source?.corpus_id) || { common: COMMON_FIELDS, own: [] })),
+        items: modality === "text" ? mapped.filter((item) => !isImageItem(item)) : mapped,
       };
       if (data.next_page_cursor) page.next_cursor = data.next_page_cursor;
       if (data.excluded_corpora?.length) page.excluded_corpora = data.excluded_corpora;

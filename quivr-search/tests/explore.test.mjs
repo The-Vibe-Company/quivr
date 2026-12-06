@@ -2191,3 +2191,65 @@ test("fast facets batch common fields, coalesce waiters and serve stale during r
   await assert.rejects(explorer.facets(invalid), { status: 422 });
   assert.equal(posts.length, 2);
 });
+
+test("Explorer modality=text excludes captioned image/photo records while preserving pure text articles", async () => {
+  const explorer = createExplorer({
+    upstream: async (path, _method, _body) => {
+      if (path.startsWith("/v0/corpora/")) {
+        return { status: 200, data: { name: "Mixed", effective_retrieval: { fields: [] } } };
+      }
+      if (path === "/v0/search") {
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_photo_media",
+                version_id: "ver_photo_media",
+                rank: 1,
+                score: 0.95,
+                modality: "text",
+                title: "Chocolate ganache display",
+                text: "This photograph shows chocolate ganaches.",
+                source: { corpus_id: "c_mixed" },
+                common_metadata: { language: "en", source_type: "photo" },
+                media: { part_key: "image", media_type: "image/jpeg" },
+              },
+              {
+                record_id: "rec_photo_source_type",
+                version_id: "ver_photo_source_type",
+                rank: 2,
+                score: 0.90,
+                modality: "text",
+                title: "Cocoa pods harvest",
+                text: "Photo caption without inline media descriptor.",
+                source: { corpus_id: "c_mixed" },
+                common_metadata: { language: "en", source_type: "image" },
+              },
+              {
+                record_id: "rec_article",
+                version_id: "ver_article",
+                rank: 3,
+                score: 0.85,
+                modality: "text",
+                title: "Cocoa prices rise after dry season",
+                text: "Article body text about cocoa markets.",
+                source: { corpus_id: "c_mixed" },
+                common_metadata: { language: "fr", source_type: "news_item" },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 200, data: {} };
+    },
+    picked: async () => ["c_mixed"],
+    demo: () => "c_mixed",
+    history: { note() {}, of: () => [] },
+  });
+
+  const textPage = await explorer.page(new URLSearchParams({ q: "chocolate", modality: "text" }));
+  assert.deepEqual(textPage.items.map((item) => item.record_id), ["rec_article"]);
+  const allPage = await explorer.page(new URLSearchParams({ q: "chocolate", modality: "all" }));
+  assert.equal(allPage.items.length, 3);
+});

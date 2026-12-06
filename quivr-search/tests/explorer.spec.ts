@@ -806,16 +806,21 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
     await route.fallback();
   });
   const requests: URLSearchParams[] = [];
+  const facetRequests: string[] = [];
   page.on("request", (request) => {
     const url = new URL(request.url());
     if (["/demo/explore", "/demo/explore/search"].includes(url.pathname) && url.searchParams.has("q"))
       requests.push(url.searchParams);
+    if (url.pathname === "/demo/explore/facets")
+      facetRequests.push(url.search);
   });
   const strip = page.locator("section.explorer-image-strip");
   const workspace = page.getByRole("region", { name: "Documents trouvés" });
   try {
     await page.goto("/?view=explorer&corpora=wires");
     await expect(headlines(page).filter({ hasText: "Harbor at dawn" })).toBeVisible();
+    await expect(facets(page, "Langue").getByRole("button").first()).toBeVisible();
+    const facetsBeforeQuery = facetRequests.length;
     await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("harbor");
     await expect.poll(() => requests.map((params) => params.get("modality")).sort()).toEqual(["image", "text"]);
     expect(requests.map((params) => [params.get("q"), params.get("corpora")])).toEqual([
@@ -825,8 +830,11 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
     await expect(headlines(page).filter({ hasText: "Harbor at dawn" })).toHaveCount(0);
     releaseText();
     await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
+    await expect(workspace.locator("[data-media='true']")).toHaveCount(0);
     await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Port reopens after three-day closure");
     await expect(strip.locator("[aria-busy=true]")).toBeVisible();
+    // Changing the query in Tout mode must never reload the left-sidebar facets.
+    expect(facetRequests.length).toBe(facetsBeforeQuery);
   } finally {
     releaseText();
     releaseImages();

@@ -398,9 +398,14 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		}
 		extraByName[name] = &extraLeg{Name: name, Weight: weight, Cands: cp}
 	}
+	textOnly := isTextOnlyScope(req.Scope.Modalities)
 	for _, s := range req.Served {
 		if s.Round != 1 {
 			continue
+		}
+		cands := s.Candidates
+		if textOnly {
+			cands = filterTextScopeCandidates(cands)
 		}
 		name := ""
 		if s.RequestIndex >= 0 && s.RequestIndex < len(specs) && requestMatchesSpec(s.Request, specs[s.RequestIndex].Req) {
@@ -408,24 +413,24 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		}
 		switch name {
 		case legDense, legVisualDense:
-			denseUngrouped = append(denseUngrouped, s.Candidates...)
+			denseUngrouped = append(denseUngrouped, cands...)
 		case legFastPhotoFull:
-			fullFrame = append(fullFrame, s.Candidates...)
+			fullFrame = append(fullFrame, cands...)
 		case legFastPhotoJoint:
-			jointFrame = append(jointFrame, s.Candidates...)
+			jointFrame = append(jointFrame, cands...)
 		case legLexical:
-			lexicalFull = s.Candidates
+			lexicalFull = cands
 		case legDenseView:
-			addExtra(legDenseView, cfg.DenseViewWeight, s.Candidates)
+			addExtra(legDenseView, cfg.DenseViewWeight, cands)
 		case legLexView:
-			addExtra(legLexView, cfg.LexicalViewWeight, s.Candidates)
+			addExtra(legLexView, cfg.LexicalViewWeight, cands)
 		default:
 			switch s.Request.Primitive {
 			case quivrplugin.PrimitiveNearVector:
-				denseUngrouped = append(denseUngrouped, s.Candidates...)
+				denseUngrouped = append(denseUngrouped, cands...)
 			case quivrplugin.PrimitiveBM25:
 				if len(lexicalFull) == 0 {
-					lexicalFull = s.Candidates
+					lexicalFull = cands
 				}
 			}
 		}
@@ -487,6 +492,32 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	logTextRerankDecision(ctx, req, cfg, started, decision, meta, nil)
 
 	return finalizeTextResults(ctx, req, cfg, bundles, initialPage, softPage), nil
+}
+
+// isImageRecordCandidate reports whether a candidate belongs to an image or
+// photo Record (either an image segment/region or a caption text segment whose
+// common metadata identifies the Record as an image or photo).
+func isImageRecordCandidate(c quivrplugin.Candidate) bool {
+	if strings.EqualFold(strings.TrimSpace(c.Modality), "image") || c.Region != nil {
+		return true
+	}
+	if c.CommonMetadata != nil {
+		switch strings.ToLower(strings.TrimSpace(c.CommonMetadata.SourceType)) {
+		case "image", "photo":
+			return true
+		}
+	}
+	return false
+}
+
+func filterTextScopeCandidates(cands []quivrplugin.Candidate) []quivrplugin.Candidate {
+	out := make([]quivrplugin.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if !isImageRecordCandidate(c) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // textRerankActive allows the cross-encoder to score a text-only result pool.

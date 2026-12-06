@@ -253,7 +253,6 @@ export function ExplorerView({
   // Images, or any search by image, show as a gallery.
   const gallery = modality === "image" || !!visual;
   const parallel = modality === "all" && !!state.q && !visual;
-  const workspaceModality = parallel ? "text" : modality;
   const listKey = JSON.stringify([picked, predicates, state.q, modality, profile]);
   // The list's current reads: a filter or corpus change aborts the page of
   // "more" still on its way, which belongs to the list it leaves.
@@ -304,7 +303,7 @@ export function ExplorerView({
     corpora: picked,
     predicates,
     window: state.window,
-    modality: workspaceModality,
+    modality,
     fields: countedFields,
     enabled: listActive && typed && !visual,
     onUnauthorized,
@@ -384,7 +383,7 @@ export function ExplorerView({
         return;
       }
       if (!parallel) {
-        const data = await fetchExplore(picked, predicates, { q: state.q, modality: workspaceModality, profile }, signal);
+        const data = await fetchExplore(picked, predicates, { q: state.q, modality, profile }, signal);
         if (signal.aborted) return;
         const first = leadOf(data);
         recentExplore.set(listKey, { page: data, lead: first });
@@ -549,7 +548,7 @@ export function ExplorerView({
   // The corpora left out, as the list and the common fields' counts of the
   // same filters report them.
   const excluded = mergeExclusions([
-    ...(page?.excluded_corpora || []),
+    ...(status === "ready" && pageCurrent ? page?.excluded_corpora || [] : []),
     ...[...counts]
       .filter(([field, count]) => field.startsWith("metadata.") && count.key === facetsKey)
       .flatMap(([, count]) => count.excluded_corpora || []),
@@ -633,7 +632,7 @@ export function ExplorerView({
       onMore={() => setMoreOpen(true)}
       onRetry={retryCounts}
       single={single}
-      excluded={status === "ready" ? excluded : []}
+      excluded={excluded}
       corpora={corpora}
       selection={state.selection}
       onToggle={toggle}
