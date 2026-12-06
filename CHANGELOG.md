@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.21.2](https://github.com/The-Vibe-Company/quivr/compare/v2.21.1...v2.21.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **weaviate:** stop overload retry storms and isolate read/write gRPC pools ([#4318](https://github.com/The-Vibe-Company/quivr/issues/4318)) ([10b986d](https://github.com/The-Vibe-Company/quivr/commit/10b986d1a70d1a6e2b40549fd2a681221aa13873))
+
+
+### Performance Improvements
+
+* **postgres:** consolidate facet snapshot counts with routing-scoped modality masks ([#4322](https://github.com/The-Vibe-Company/quivr/issues/4322)) ([8b4b834](https://github.com/The-Vibe-Company/quivr/commit/8b4b8347a48ceb1c650d15db50b20dc50bad5f8a))
+* **postgres:** move metadata uploads outside compaction transactions ([#4316](https://github.com/The-Vibe-Company/quivr/issues/4316)) ([cb4678c](https://github.com/The-Vibe-Company/quivr/commit/cb4678cda8d37fcd87d4424bbb789e87b4944ce7))
+* **postgres:** parallelize compact facet writes and index version purges ([#4319](https://github.com/The-Vibe-Company/quivr/issues/4319)) ([9c39f84](https://github.com/The-Vibe-Company/quivr/commit/9c39f84692fa52086d0c61501373f0f053b2606c))
+* **postgres:** scale change-event retention and eliminate observation and shadow churn ([#4323](https://github.com/The-Vibe-Company/quivr/issues/4323)) ([1d8089c](https://github.com/The-Vibe-Company/quivr/commit/1d8089c3886a736a172ec5d8a3c7556f75331243))
+* **postgres:** slim segments storage by retiring serving_segment_digests and adding has_image_parts ([#4324](https://github.com/The-Vibe-Company/quivr/issues/4324)) ([bf47dc1](https://github.com/The-Vibe-Company/quivr/commit/bf47dc1b14b740023f8d819d40c0f54a82413b51))
+* **weaviate:** cache catalog browse schema readiness ([#4317](https://github.com/The-Vibe-Company/quivr/issues/4317)) ([745594c](https://github.com/The-Vibe-Company/quivr/commit/745594c13bc437b38360da8d4410506856bf1b08))
+* **weaviate:** unlock unfiltered 0-ACL HNSW and native pb.GroupBy for small K ([#4321](https://github.com/The-Vibe-Company/quivr/issues/4321)) ([80d26f0](https://github.com/The-Vibe-Company/quivr/commit/80d26f01a8e9ec0224cf39ee15cdeff95de8f0e5))
+
 ## [2.21.1](https://github.com/The-Vibe-Company/quivr/compare/v2.21.0...v2.21.1) (2026-12-05)
 
 
