@@ -20,6 +20,7 @@ type indexDefinition struct {
 	Columns     []string
 	Include     []string
 	Predicate   string
+	Unique      bool
 	// ExpressionKeys is the complete key list in pg_get_indexdef spelling.
 	// Expression indexes compare the full definition, including key options.
 	ExpressionKeys string
@@ -36,7 +37,6 @@ var concurrentIndexes = []indexDefinition{
 	// fence reads those facts through point lookups on the table.
 	{Name: "serving_record_versions", Table: "record_versions", Columns: []string{"organization", "id"}, Include: []string{"record_id", "slot", "baseline_ready", "quarantined"}},
 	{Name: "serving_segmentations", Table: "segmentations", Columns: []string{"organization", "id"}, Include: []string{"version_id", "segment_count", "lead_segment_id"}},
-	{Name: "serving_segment_digests", Table: "segments", Columns: []string{"organization", "id"}, Include: []string{"version_id", "segmentation_id", "text_sha256"}},
 	{Name: "projection_purges_cleanup_due", Table: "projection_purges", Columns: []string{"noticed_at"}, Predicate: "((purged_at IS NULL) OR (cleanup_stage < 3))"},
 	{Name: "queue_enrichment_pending", Table: "queue_enrichment_records", Columns: []string{"organization", "version_id"}, Predicate: "pending"},
 	{Name: "queue_versions_by_record", Table: "record_versions", Columns: []string{"organization", "record_id"}, Predicate: "((NOT baseline_ready) AND (NOT quarantined) AND (processing = ANY (ARRAY['queued'::text, 'running'::text, 'retrying'::text])))"},
@@ -83,6 +83,10 @@ var retiredIndexes = []struct {
 	{
 		Index:       indexDefinition{Name: "segments_lead", Table: "segments", ExpressionKeys: "organization, segmentation_id, COALESCE(((derivation ->> 'ordinal'::text))::integer, 0), id", Predicate: "((derivation -> 'region'::text) IS NULL)"},
 		Replacement: indexDefinition{Name: "segments_by_segmentation", Table: "segments", Columns: []string{"organization", "segmentation_id"}},
+	},
+	{
+		Index:       indexDefinition{Name: "serving_segment_digests", Table: "segments", Columns: []string{"organization", "id"}, Include: []string{"version_id", "segmentation_id", "text_sha256"}},
+		Replacement: indexDefinition{Name: "segments_pkey", Table: "segments", Columns: []string{"organization", "id"}, Unique: true},
 	},
 }
 
@@ -184,7 +188,7 @@ func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
 	}
 	inspect := func(index indexDefinition) (found, valid, matches bool, err error) {
 		err = conn.QueryRow(ctx, `SELECT COALESCE(i.indisvalid, false), COALESCE(
- i.indrelid=to_regclass($2) AND am.amname='btree' AND NOT i.indisunique AND
+ i.indrelid=to_regclass($2) AND am.amname='btree' AND i.indisunique=$7 AND
  CASE WHEN $5<>'' THEN pg_get_indexdef(c.oid)=format('CREATE INDEX %I ON %I.%I USING btree (%s)%s%s',
   c.relname, ns.nspname, tab.relname, $5,
   CASE WHEN cardinality($6::text[])>0 THEN ' INCLUDE (' ||
@@ -203,7 +207,7 @@ FROM pg_class c LEFT JOIN pg_index i ON i.indexrelid=c.oid
 LEFT JOIN pg_class tab ON tab.oid=i.indrelid
 LEFT JOIN pg_namespace ns ON ns.oid=tab.relnamespace
 LEFT JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass($1)`,
-			index.Name, index.Table, index.Columns, index.Predicate, index.ExpressionKeys, index.Include).Scan(&valid, &matches)
+			index.Name, index.Table, index.Columns, index.Predicate, index.ExpressionKeys, index.Include, index.Unique).Scan(&valid, &matches)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, false, false, nil
 		}

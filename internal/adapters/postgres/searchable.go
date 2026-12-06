@@ -229,12 +229,13 @@ func insertSegmentation(ctx context.Context, tx pgx.Tx, org string, result conte
 const saveSegmentationSQL = `WITH input AS MATERIALIZED (
  SELECT * FROM unnest($8::text[],$9::text[],$10::integer[],$11::integer[],$12::text[],$13::jsonb[])
   WITH ORDINALITY AS x(id,part_key,start_offset,end_offset,text_sha256,derivation,pos)
+), lead AS (
+ SELECT id,text_sha256 FROM input WHERE derivation->'region' IS NULL
+ ORDER BY coalesce((derivation->>'ordinal')::integer,0),id,pos LIMIT 1
 ), seg AS (
- INSERT INTO segmentations(organization,id,version_id,recipe,digest,provenance,segment_count,lead_segment_id)
- VALUES($1,$2,$3,$4,$5,$6,$7,(
-  SELECT id FROM input WHERE derivation->'region' IS NULL
-  ORDER BY coalesce((derivation->>'ordinal')::integer,0),id LIMIT 1
- ))
+ INSERT INTO segmentations(organization,id,version_id,recipe,digest,provenance,segment_count,lead_segment_id,lead_text_sha256)
+ SELECT $1,$2,$3,$4,$5,$6,$7,lead.id,lead.text_sha256
+ FROM (SELECT 1) header LEFT JOIN lead ON true
  ON CONFLICT(organization,id) DO NOTHING
  RETURNING id
 ), rows AS (
@@ -244,9 +245,13 @@ const saveSegmentationSQL = `WITH input AS MATERIALIZED (
  CROSS JOIN input x
  ORDER BY x.id, x.pos
  ON CONFLICT(organization,id) DO NOTHING
+ RETURNING id,text_sha256
 )
 SELECT EXISTS(SELECT 1 FROM seg),
- (SELECT digest FROM segmentations WHERE organization=$1 AND id=$2)`
+ (SELECT digest FROM segmentations WHERE organization=$1 AND id=$2),
+ NOT EXISTS(SELECT 1 FROM lead WHERE NOT EXISTS(
+  SELECT 1 FROM rows WHERE (rows.id,rows.text_sha256)=(lead.id,lead.text_sha256)
+ ))`
 
 // Both publication paths summarize persisted rows, so a segment ID collision
 // cannot add a modality that was not written to this segmentation.
@@ -319,10 +324,10 @@ func prepareSegmentation(ctx context.Context, tx pgx.Tx, org string, result cont
 		provenance = json.RawMessage("{}")
 	}
 	digest := content.SegmentationDigest(result)
-	var inserted bool
+	var inserted, leadStored bool
 	var existing *string
 	if err = tx.QueryRow(ctx, saveSegmentationSQL, org, result.ID, result.VersionID, result.Recipe, digest, provenance, len(result.Segments),
-		batch.IDs, batch.PartKeys, batch.Starts, batch.Ends, batch.TextSHA256s, batch.Derivations).Scan(&inserted, &existing); err != nil {
+		batch.IDs, batch.PartKeys, batch.Starts, batch.Ends, batch.TextSHA256s, batch.Derivations).Scan(&inserted, &existing, &leadStored); err != nil {
 		return nil, err
 	}
 	if !inserted {
@@ -336,6 +341,13 @@ func prepareSegmentation(ctx context.Context, tx pgx.Tx, org string, result cont
 			return nil, content.ErrConflict
 		}
 		return nil, nil
+	}
+	if !leadStored {
+		// A conflicting Segment ID can suppress the lead insert. Keep the
+		// existing membership check authoritative in that case.
+		if _, err = tx.Exec(ctx, `UPDATE segmentations SET lead_text_sha256=NULL WHERE organization=$1 AND id=$2`, org, result.ID); err != nil {
+			return nil, err
+		}
 	}
 	if group := journalGroupOf(ctx); group != nil {
 		group.segmented[result.VersionID] = true
@@ -642,6 +654,10 @@ func hydrationLookupsSQL(response, hot bool) string {
 		leadArg, leadField = ",$8::boolean[]", ",include_lead"
 	}
 	if hot {
+		// Older binaries can republish media under the same Version ID.
+		// Their materialized_at update invalidates the cached image flag.
+		outerVersionFields = ",v.has_image_parts"
+		innerVersionFields = ",CASE WHEN v.image_parts_materialized_at=v.materialized_at THEN v.has_image_parts END AS has_image_parts"
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text"
 		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
 		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
@@ -1015,15 +1031,18 @@ const hotHydrateTailSQL = `
 SELECT c.n,c.corpus_id,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
  c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),coalesce(seg.segment_count,0),
  c.ordinal,c.source_ranges,c.source_separator,
- c.simple_text AND NOT EXISTS (
+ c.simple_text AND CASE WHEN c.has_image_parts IS FALSE THEN true ELSE NOT EXISTS (
   SELECT 1 FROM (
    SELECT organization,version_id,media_type FROM version_blob_parts bp WHERE (bp.organization,bp.version_id)>=(c.organization,c.version_id)
    ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES
-  ) bp WHERE (bp.organization,bp.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%'),
- coalesce(e.id,''),coalesce(e.space_id,''),coalesce(ls.id,''),coalesce(ls.text_sha256,'')
+  ) bp WHERE (bp.organization,bp.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%') END,
+ coalesce(e.id,''),coalesce(e.space_id,''),
+ CASE WHEN c.include_lead AND c.ordinal>0 THEN coalesce(
+  CASE WHEN seg.lead_text_sha256 IS NOT NULL THEN seg.lead_segment_id END,ls.id,'') ELSE '' END,
+ CASE WHEN c.include_lead AND c.ordinal>0 THEN coalesce(seg.lead_text_sha256,ls.text_sha256,'') ELSE '' END
 FROM hits c
 LEFT JOIN LATERAL (
- SELECT segment_count,lead_segment_id FROM segmentations seg
+ SELECT segment_count,lead_segment_id,lead_text_sha256 FROM segmentations seg
  WHERE (seg.organization,seg.id,seg.version_id)=(c.organization,c.segmentation_id,c.version_id) OFFSET 0
 ) seg ON true
 LEFT JOIN storage_organizations so ON so.organization=c.organization
@@ -1031,7 +1050,7 @@ LEFT JOIN storage_spaces sp ON sp.space_id=c.embedding_space
 ` + hydrateEmbeddingSQL + `
 LEFT JOIN LATERAL (
  SELECT id,text_sha256 FROM segments ls
- WHERE c.include_lead AND c.ordinal>0 AND seg.lead_segment_id IS NOT NULL
+ WHERE c.include_lead AND c.ordinal>0 AND seg.lead_segment_id IS NOT NULL AND seg.lead_text_sha256 IS NULL
    AND (ls.organization,ls.id,ls.version_id,ls.segmentation_id)=(c.organization,seg.lead_segment_id,c.version_id,c.segmentation_id)
  OFFSET 0
 ) ls ON true`

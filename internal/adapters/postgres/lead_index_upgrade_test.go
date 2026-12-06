@@ -31,7 +31,9 @@ INSERT INTO segments(organization,id,segmentation_id,version_id,part_key,start_o
  CASE WHEN j=0 THEN '{"region":{}}'::jsonb ELSE jsonb_build_object('ordinal',j/2+1) END
  FROM generate_series(1,4096) i CROSS JOIN generate_series(0,4) j;
 CREATE INDEX segments_lead ON segments(organization,segmentation_id,coalesce((derivation->>'ordinal')::integer,0),id)
- WHERE derivation->'region' IS NULL;`)
+ WHERE derivation->'region' IS NULL;
+CREATE INDEX serving_segment_digests ON segments(organization,id)
+ INCLUDE (version_id,segmentation_id,text_sha256);`)
 
 	const physicalFiles = `SELECT ARRAY(SELECT pg_relation_filenode(rel) FROM
  unnest(ARRAY['records'::regclass,'record_versions'::regclass,'segmentations'::regclass]) rel)`
@@ -59,8 +61,8 @@ CREATE INDEX segments_lead ON segments(organization,segmentation_id,coalesce((de
 		t.Fatal(err)
 	}
 	var retired bool
-	if err := pool.QueryRow(ctx, "SELECT to_regclass('segments_lead') IS NULL").Scan(&retired); err != nil || !retired {
-		t.Fatalf("segments_lead retired = %t, err=%v", retired, err)
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('segments_lead') IS NULL AND to_regclass('serving_segment_digests') IS NULL").Scan(&retired); err != nil || !retired {
+		t.Fatalf("legacy lead and digest indexes retired = %t, err=%v", retired, err)
 	}
 	// One row has the new header value. The legacy row has an earlier region
 	// and a tie between its first text segments.
@@ -92,8 +94,7 @@ SELECT lead.id FROM unnest(ARRAY['example','example'],ARRAY['version','version']
 	plan := strings.Join(lines, "\n")
 	_, legacyScan, _ := strings.Cut(plan, "Index Scan using segments_by_segmentation")
 	legacyScan, _, _ = strings.Cut(legacyScan, "\n")
-	pointLookup := strings.Contains(plan, "Index Scan using segments_pkey") ||
-		strings.Contains(plan, "Index Only Scan using serving_segment_digests")
+	pointLookup := strings.Contains(plan, "Index Scan using segments_pkey")
 	if !pointLookup || !strings.Contains(legacyScan, "loops=1)") || strings.Contains(plan, "Seq Scan on segments") {
 		t.Fatalf("expected point lookups by Segment ID and one indexed legacy fallback:\n%s", plan)
 	}

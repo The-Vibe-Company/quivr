@@ -3,7 +3,6 @@ package postgres_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -376,19 +375,6 @@ func BenchmarkHybridLeanHydration(b *testing.B) {
 	}
 }
 
-type hotFenceTrace struct {
-	leadStatementCounter
-	sql  string
-	args []any
-}
-
-func (m *hotFenceTrace) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.Contains(data.SQL, "coalesce(ls.text_sha256") {
-		m.sql, m.args = data.SQL, data.Args
-	}
-	return m.leadStatementCounter.TraceQueryStart(ctx, conn, data)
-}
-
 // The database owns serving state and the digest. The test submits the same
 // stale projection payload after changing each authority, then forces a
 // grant revocation while a mixed batch is waiting on canonical object bytes.
@@ -415,7 +401,7 @@ func TestHotFenceHydration(t *testing.T) {
 		}
 	}
 	setGrant("public")
-	trace := &hotFenceTrace{}
+	trace := &leadStatementCounter{}
 	cfg := pool.Config().Copy()
 	cfg.ConnConfig.Tracer = trace
 	observed, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -470,26 +456,6 @@ func TestHotFenceHydration(t *testing.T) {
 	if trace.n.Load() != 1 {
 		t.Fatalf("hot hydration used %d PG queries, want 1", trace.n.Load())
 	}
-	for _, table := range []string{"segments", "segmentations", "record_versions", "records"} {
-		exec("VACUUM (ANALYZE) " + table)
-	}
-	rows, err := pool.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+trace.sql, trace.args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		fmt.Fprintln(&plan, line)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("PostgreSQL hot fence after VACUUM:\n%s", plan.String())
 
 	check(legacy[:1], top, 1)
 	tampered := slices.Clone(projected[:1])
@@ -500,6 +466,11 @@ func TestHotFenceHydration(t *testing.T) {
 		t.Fatalf("corrupt canonical fallback returned %d hits, error=%v", len(got), err)
 	}
 	corrupt.Store(false)
+	forgedLead := slices.Clone(projected[:1])
+	display := *forgedLead[0].DisplayPayload
+	display.LeadText = "unverified projection lead"
+	forgedLead[0].DisplayPayload = &display
+	check(forgedLead, top, 1)
 	check(projected, want, 1) // the legacy multipart path reads its canonical Manifest
 
 	setGrant("restricted")
@@ -562,4 +533,26 @@ func TestHotFenceHydration(t *testing.T) {
 			check(projected[:1], top, 0)
 		})
 	}
+
+	// Legacy segmentation writers can name the lead without caching its digest.
+	exec(`UPDATE segmentations SET lead_text_sha256=NULL WHERE organization=$1 AND id=$2`, f.org, r.segmentationID)
+	check(projected[:1], top, 0)
+	check(forgedLead, top, 1)
+
+	// A previous writer's media replacement advances materialized_at without
+	// touching the cached image flag. The final Version must still serve media.
+	var hasCurrentNoImageHint bool
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(has_image_parts IS FALSE AND image_parts_materialized_at=materialized_at,false)
+ FROM record_versions WHERE organization=$1 AND id=$2`, f.org, versionID).Scan(&hasCurrentNoImageHint); err != nil || !hasCurrentNoImageHint {
+		t.Fatalf("Version %s needs a current no-image hint before republishing: %t, err=%v", versionID, hasCurrentNoImageHint, err)
+	}
+	exec(`INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+ VALUES($1,$2,'image','image-blob','image','image/png',1,$3)`, f.org, versionID, content.Hash([]byte{1}))
+	exec(`UPDATE record_versions SET materialized_at=materialized_at + interval '1 microsecond' WHERE organization=$1 AND id=$2`, f.org, versionID)
+	withImage, err := reader.Hydrate(ctx, f.scope, legacy[:1])
+	hit, ok := withImage[0]
+	if err != nil || len(withImage) != 1 || !ok || hit.Media == nil || hit.Media.BlobID != "image-blob" {
+		t.Fatalf("Version %s: canonical hydration lost republished image: %+v, err=%v", versionID, withImage, err)
+	}
+	check(projected[:1], withImage, 1)
 }
