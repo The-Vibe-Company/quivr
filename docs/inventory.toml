@@ -86,6 +86,7 @@ excluded = [
 "docs/agents/issue-tracker.md" = { audience = "contributor", kind = "guide", summary = "how specs and tickets are written and tracked" }
 "docs/agents/migrations.md" = { audience = "contributor", kind = "guide", summary = "add compatible expansions and defer destructive contracts" }
 "docs/agents/news-set.md" = { audience = "contributor", kind = "guide", summary = "build an encrypted French news search set and validate its human review" }
+"docs/agents/performance.md" = { audience = "contributor", kind = "guide", summary = "proven performance patterns, measurement rules and verified dead-ends" }
 "docs/agents/testing.md" = { audience = "contributor", kind = "guide", summary = "what a good test looks like here" }
 "docs/agents/triage-labels.md" = { audience = "contributor", kind = "guide", summary = "the five triage labels" }
 "docs/dated/README.md" = { audience = "contributor", kind = "index", summary = "frozen design records, evidence and research, as decided at their date" }
@@ -157,6 +158,7 @@ excluded = [
 "docs/agents/migrations.md" = 78
 "docs/agents/news-set.md" = 272
 "docs/agents/oss-embeddings.md" = 85
+"docs/agents/performance.md" = 119
 "docs/agents/testing.md" = 85
 "docs/agents/triage-labels.md" = 15
 "docs/eval-engine-confirmation.md" = 174
