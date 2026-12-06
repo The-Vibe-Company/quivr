@@ -211,6 +211,39 @@ func TestFastTextProfileSkipsConfiguredReranker(t *testing.T) {
 	}
 }
 
+func TestTextScopeExcludesPhotoCaptionCandidatesBeforeFusionAndRerank(t *testing.T) {
+	var rerankedTexts []string
+	f := newTEI(t, func(text string, _ int) float64 {
+		rerankedTexts = append(rerankedTexts, text)
+		return 4.0
+	})
+	for _, profile := range []string{"fast", "deep"} {
+		t.Run(profile, func(t *testing.T) {
+			rerankedTexts = nil
+			req := poolRequest(f.srv.URL, "", "TTT", []string{"text"}, 10)
+			req.Profile = profile
+			// Mark T000 and T001 as captioned photo records (caption text segment
+			// with modality "text", common metadata source_type "photo"/"image").
+			for i := range req.Served {
+				req.Served[i].Candidates[0].CommonMetadata = &quivrplugin.CommonMetadata{SourceType: "photo"}
+				req.Served[i].Candidates[1].CommonMetadata = &quivrplugin.CommonMetadata{SourceType: "image"}
+				req.Served[i].Candidates[2].CommonMetadata = &quivrplugin.CommonMetadata{SourceType: "news_item"}
+			}
+			answer, err := (retriever{client: f.srv.Client()}).Search(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := rankIDs(answer)
+			if len(got) != 1 || got[0] != "T002" {
+				t.Fatalf("%s text scope ranked = %v, want only text article [T002]", profile, got)
+			}
+			if profile == "deep" && len(rerankedTexts) != 1 {
+				t.Fatalf("deep reranked %d candidates (%v), want only the 1 text article", len(rerankedTexts), rerankedTexts)
+			}
+		})
+	}
+}
+
 func TestExtractZoneTextsHandlesMultiParagraphPackedTitleLead(t *testing.T) {
 	title := "Accord commercial européen"
 	body := "Premier paragraphe du chapeau.\n\nDeuxième paragraphe dans le même segment."
