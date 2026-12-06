@@ -420,8 +420,10 @@ def _load_onnx_model(model_dir, lock, threads, *, intra_op_threads=None, max_tok
     options.intra_op_num_threads = effective_intra_op
     options.inter_op_num_threads = 1
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    # Passive worker wakeup prevents ORT threadpool spin contention with co-located Go API workers.
-    options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+    # Give workers a short window to pick up the next operator before sleeping.
+    options.add_session_config_entry('session.intra_op.allow_spinning', '1')
+    options.add_session_config_entry('session.intra_op.spin_duration_us', '1000')
+    options.add_session_config_entry('session.intra_op.spin_backoff_max', '8')
     options.add_session_config_entry(
         'session.model_external_initializers_file_folder_path',
         str(model_path.parent),
@@ -483,7 +485,6 @@ def load_model(model_dir=DEFAULT_MODEL_DIR, *, threads=None, lock_path=None, bac
     """Verify assets, load the CPU text model, and warm it before readiness."""
     threads = _resolve_threads(threads)
     effective_max_running = _resolve_max_running(threads=threads, max_running=max_running)
-    intra_op_threads = _resolve_intra_op_threads(threads=threads, max_running=effective_max_running)
     effective_max_tokens = _resolve_max_tokens(max_tokens)
     os.environ['HF_HUB_OFFLINE'] = '1'
     os.environ['TRANSFORMERS_OFFLINE'] = '1'
@@ -494,11 +495,15 @@ def load_model(model_dir=DEFAULT_MODEL_DIR, *, threads=None, lock_path=None, bac
 
     # Runtime imports happen only after the complete asset tree has passed its lock.
     if selected_backend == BACKEND_ONNX:
+        # Concurrent calls share one session's pool. ORT creates N - 1 workers
+        # for N intra-op threads, since each running request also supplies a caller.
+        intra_op_threads = max(1, threads - effective_max_running + 1)
         model, runtime_metadata = _load_onnx_model(
             model_dir, lock, threads,
             intra_op_threads=intra_op_threads, max_tokens=effective_max_tokens,
         )
     else:
+        intra_op_threads = _resolve_intra_op_threads(threads=threads, max_running=effective_max_running)
         model, runtime_metadata = _load_pytorch_model(
             model_dir, lock, threads,
             intra_op_threads=intra_op_threads, max_tokens=effective_max_tokens,
