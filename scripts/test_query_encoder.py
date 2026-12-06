@@ -659,6 +659,21 @@ class OnnxEncoderBackendTest(unittest.TestCase):
                 os.environ.pop('QUIVR_QUERY_ENCODER_MAX_RUNNING', None)
                 os.environ.pop('QUIVR_QUERY_ENCODER_MAX_TOKENS', None)
                 os.environ.pop('OMP_WAIT_POLICY', None)
+                with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_RUNNING': '8'}):
+                    capped_model, capped_metadata = text_encoder.load_model(
+                        model_dir, threads=4, lock_path=lock_path,
+                    )
+                    self.assertEqual(capped_metadata['max_running'], 4)
+                    with text_encoder.create_server(
+                        capped_model, metadata=capped_metadata, port=0,
+                    ) as server:
+                        self.assertEqual(server.max_running, 4)
+                    self.assertEqual(recorded['options'].intra_op_num_threads, 1)
+                    _, explicit_metadata = text_encoder.load_model(
+                        model_dir, threads=4, lock_path=lock_path, max_running=6,
+                    )
+                    self.assertEqual(explicit_metadata['max_running'], 4)
+
                 model, metadata = text_encoder.load_model(model_dir, threads=4, lock_path=lock_path)
                 self.assertEqual(os.environ.get('OMP_WAIT_POLICY'), 'PASSIVE')
 
@@ -678,18 +693,20 @@ class OnnxEncoderBackendTest(unittest.TestCase):
             self.assertEqual(metadata['precision'], 'int8')
             self.assertEqual(metadata['threads'], 4)
             self.assertEqual(metadata['max_running'], 2)
-            self.assertEqual(metadata['intra_op_threads'], 2)
+            self.assertEqual(metadata['intra_op_threads'], 3)
             self.assertEqual(metadata['max_tokens'], 256)
             self.assertEqual(metadata['onnxruntime_version'], '1.32.0')
             self.assertNotIn('torch_version', metadata)
-            # Default 4-thread budget splits cleanly across 2 concurrent slots (2 * 2 <= 4).
-            self.assertEqual(recorded['options'].intra_op_num_threads, 2)
+            # Two ORT pool workers and two callers fit within the four-thread budget.
+            self.assertEqual(recorded['options'].intra_op_num_threads, 3)
             self.assertEqual(recorded['options'].inter_op_num_threads, 1)
             self.assertEqual(recorded['options'].graph_optimization_level, 'all')
             self.assertEqual(
                 recorded['options'].config_entries['session.intra_op.allow_spinning'],
-                '0',
+                '1',
             )
+            self.assertEqual(recorded['options'].config_entries['session.intra_op.spin_duration_us'], '1000')
+            self.assertEqual(recorded['options'].config_entries['session.intra_op.spin_backoff_max'], '8')
             self.assertEqual(
                 recorded['options'].config_entries['session.model_external_initializers_file_folder_path'],
                 str(onnx_dir),

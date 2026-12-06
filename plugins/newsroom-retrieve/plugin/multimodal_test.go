@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -241,6 +242,16 @@ func TestImageToImagePathUsesQueryBlobIDSkipsBM25AndRerank(t *testing.T) {
 	}
 	if ans2.Ranking[0].Score != 0.91 || ans2.Ranking[1].Score != 0.86 {
 		t.Fatalf("unexpected visual scores: %+v", ans2.Ranking)
+	}
+
+	r1.Profile, r2.Profile = "fast", "fast"
+	fastPlan, err := ret.Search(t.Context(), r1)
+	if err != nil || !reflect.DeepEqual(fastPlan.Requests, ans1.Requests) {
+		t.Fatalf("fast image query plan = %+v (%v), want %+v", fastPlan, err, ans1.Requests)
+	}
+	fastRank, err := ret.Search(t.Context(), r2)
+	if err != nil || !slices.Equal(fastRank.Ranking, ans2.Ranking) {
+		t.Fatalf("fast image ranking = %+v (%v), want %+v", fastRank, err, ans2.Ranking)
 	}
 }
 

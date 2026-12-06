@@ -133,6 +133,57 @@ func TestRound1AsksMultiViewForStructuredQuestionsAndTwoLegsForShortQueries(t *t
 	}
 }
 
+func TestFastProfileBoundsTextQueryLegs(t *testing.T) {
+	r := New()
+	for _, tc := range []struct {
+		name       string
+		modalities []string
+		limit      int
+		want       []int
+	}{
+		{name: "text", modalities: []string{"text"}, limit: 10, want: []int{40, 30}},
+		{name: "photos", modalities: []string{"image"}, limit: 10, want: []int{30, 35}},
+		{name: "mixed", modalities: []string{"text", "image"}, limit: 25, want: []int{50, 50, 30}},
+		{name: "bounded lookahead", modalities: []string{"text"}, limit: 50, want: []int{80, 60}},
+		{name: "large page", modalities: []string{"text"}, limit: 80, want: []int{80, 80}},
+		{name: "above lookahead cap", modalities: []string{"text"}, limit: 100, want: []int{80, 80}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &quivrplugin.SearchRequest{
+				Profile: "fast", Round: 1, Limit: tc.limit,
+				Spaces: []quivrplugin.SearchSpace{
+					{ID: "text", Role: "served", Indexes: []string{"text"}},
+					{ID: "image", Role: "served", Indexes: []string{"image"}},
+				},
+			}
+			req.Query.Text = "Harbour strike\nWhich ferries were affected by the strike?"
+			req.Query.Mode = "hybrid"
+			req.Scope.Modalities = tc.modalities
+			answer, err := r.Search(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(answer.Requests) != len(tc.want) {
+				t.Fatalf("requests = %+v, want depths %v", answer.Requests, tc.want)
+			}
+			for i, leg := range answer.Requests {
+				if leg.K != tc.want[i] || leg.IncludeLead {
+					t.Errorf("request %d = %+v, want K=%d and no lead hydration", i, leg, tc.want[i])
+				}
+			}
+			if tc.modalities[0] != "text" || len(tc.modalities) > 1 {
+				visual := answer.Requests[0]
+				if len(tc.modalities) > 1 {
+					visual = answer.Requests[2]
+				}
+				if visual.Space != "image" || visual.Primitive != quivrplugin.PrimitiveNearVector {
+					t.Errorf("visual leg = %+v, want near_vector in image space", visual)
+				}
+			}
+		})
+	}
+}
+
 func TestExtractZoneTextsHandlesMultiParagraphPackedTitleLead(t *testing.T) {
 	title := "Accord commercial européen"
 	body := "Premier paragraphe du chapeau.\n\nDeuxième paragraphe dans le même segment."
