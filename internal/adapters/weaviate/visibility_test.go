@@ -42,6 +42,38 @@ func (p testSourcePartitions) SourceVersions(_ context.Context, _, corpusID stri
 	return nil, fmt.Errorf("unexpected exact namespace request %v", namespaces)
 }
 
+func TestDefaultFieldLexicalSearchKeepsSourceACLFilter(t *testing.T) {
+	// An all-allowed source partition still excludes anchors with a record ACL.
+	policy := testSourcePartitions{"corpus": {Allowed: []string{"public"}}}
+	var hasACLGuard func(*pb.Filters) bool
+	hasACLGuard = func(f *pb.Filters) bool {
+		switch f.GetOperator() {
+		case pb.Filters_OPERATOR_AND:
+			return slices.ContainsFunc(f.GetFilters(), hasACLGuard)
+		case pb.Filters_OPERATOR_OR:
+			return len(f.GetFilters()) > 0 && !slices.ContainsFunc(f.GetFilters(), func(child *pb.Filters) bool {
+				return !hasACLGuard(child)
+			})
+		case pb.Filters_OPERATOR_NOT_EQUAL:
+			return f.GetTarget().GetProperty() == "recordAclRestricted" && f.GetValueBoolean()
+		default:
+			return false
+		}
+	}
+	var checked atomic.Bool
+	client := denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+		if req.GetBm25Search() == nil || !hasACLGuard(req.GetFilters()) {
+			t.Errorf("want an item BM25 request excluding ACL-restricted anchors, got %v", req)
+		}
+		checked.Store(true)
+		return &pb.SearchReply{}, nil
+	}}
+	ctx := visibility.WithPrincipals(t.Context(), []string{"group:reader"})
+	if _, err := runDenseGRPCSearch(ctx, policy, retrieval.Request{Mode: "lexical", Query: "harbour", K: 10}, client); err != nil || !checked.Load() {
+		t.Fatalf("lexical request observed = %t, search error = %v", checked.Load(), err)
+	}
+}
+
 func TestVisibilityPrefilterOnSharedAndTenantCollections(t *testing.T) {
 	httpStore, grpcStore := realTenantStores(t)
 	if grpcStore.grpc == nil {

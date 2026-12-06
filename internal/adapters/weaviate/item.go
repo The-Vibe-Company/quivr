@@ -2404,13 +2404,14 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		// range of that window, and a lower-ranked dense group can still
 		// contribute through a sparse match in ranked fusion. Keep the
 		// wider initial read for short windows to preserve the ANN prefix.
-		hybridGrouping := q.Mode == "hybrid" && startDepth >= minHybridGroupingScan && startDepth < fetched
-		if smallSemantic || hybridGrouping || startDepth == fetched {
+		shortHybridGrouping := q.Mode == "hybrid" && startDepth >= minHybridGroupingScan && startDepth < fetched
+		if smallSemantic || shortHybridGrouping || startDepth == fetched {
 			depth := fetched
-			if hybridGrouping {
+			if shortHybridGrouping {
 				depth = startDepth
 			}
-			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic, smallSemantic || hybridGrouping)
+			checkPassageTies := smallSemantic || (q.Mode == "hybrid" && depth >= minHybridGroupingScan)
+			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic, checkPassageTies)
 			if !errors.Is(err, errGroupByUnavailable) {
 				return byVersion, err
 			}

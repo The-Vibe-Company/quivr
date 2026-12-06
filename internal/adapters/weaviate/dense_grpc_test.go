@@ -298,6 +298,38 @@ func (p *multiRouteACLRevision) Current(_ context.Context, _ string, revisions m
 	return revisions["first"] == 2 && revisions["second"] == 1, nil
 }
 
+func TestHybridNativeGroupingChecksPassageTiesAt64(t *testing.T) {
+	winner := denseSearchResult("a-passage", "version", 0.1)
+	other := denseSearchResult("z-passage", "version", 0.1)
+	denseCalls := 0
+	client := denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+		if req.GetBm25Search() != nil {
+			return &pb.SearchReply{}, nil
+		}
+		denseCalls++
+		group := req.GetGroupBy()
+		if req.GetNearVector() != nil && req.GetLimit() == 64 {
+			if denseCalls == 1 && slices.Equal(group.GetPath(), []string{"versionId"}) &&
+				group.GetNumberOfGroups() == 64 && group.GetObjectsPerGroup() == 2 {
+				return &pb.SearchReply{GroupByResults: []*pb.GroupByResult{{
+					Name: "version", Objects: []*pb.SearchResult{other, winner},
+				}}}, nil
+			}
+			if denseCalls == 2 && group == nil {
+				return &pb.SearchReply{Results: []*pb.SearchResult{other, winner}}, nil
+			}
+		}
+		t.Errorf("unexpected dense request %d: %v", denseCalls, req)
+		return nil, status.Error(codes.InvalidArgument, "expected grouped tie check and raw fallback at 64 passages")
+	}}
+	hits, err := runDenseGRPCSearch(t.Context(), nil, retrieval.Request{
+		Mode: "hybrid", Query: "harbour", Vector: []float32{1}, K: 32, GroupBy: "record",
+	}, client)
+	if got := denseHitSegments(hits); err != nil || denseCalls != 2 || !slices.Equal(got, []string{"a-passage"}) {
+		t.Fatalf("hybrid hits = %v, dense calls = %d, err = %v; want [a-passage] after the raw fallback", got, denseCalls, err)
+	}
+}
+
 func TestHybridNativeGroupingRetriesOnlyWithCurrentRouteVisibility(t *testing.T) {
 	for _, fusion := range []string{retrieval.FusionRelativeScore, retrieval.FusionRanked} {
 		t.Run(fusion, func(t *testing.T) {
