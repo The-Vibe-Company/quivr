@@ -11,9 +11,8 @@
 // (`POST /v0/facets`, THE-1184) under the same corpora and predicates as the
 // list. A date field gives a histogram whose step suits the period picked;
 // the publication date is the page's timeline (THE-1204), counted outside the
-// range it picks, within the span it shows. The browser asks one field at a
-// time; a fast count (THE-1387) may come from the engine's stored counts,
-// dated, or from a sample, approximate, and says so.
+// range it picks, within the span it shows. A fast count (THE-1387) may come
+// from the engine's stored counts, dated, or from a sample, approximate.
 //
 // A text query searches the same corpora under the same predicates
 // (`POST /v0/search`), its documents shown as the list's rows.
@@ -53,6 +52,9 @@ const FACET_TIMEOUT_MS = 30000;
 const FACET_CONCURRENCY = 3;
 // The engine counts at most this many fields per request.
 const FACET_FIELDS = 16;
+const MAX_FACET_CACHE = 128;
+const FACET_FRESH_MS = 20_000;
+const FACET_STALE_MS = FACET_FRESH_MS + 120_000;
 // A search's upstream bound, its keyword retry's too: as long as the browser
 // waits (src/lib/search.ts), above the engine's own hard search deadline.
 export const SEARCH_TIMEOUT_MS = 20000;
@@ -569,7 +571,7 @@ function awaitWaiter(entry, signal, timeout) {
 function coalesce(inFlight, key, signal, timeout, run) {
   signal?.throwIfAborted();
   let entry = inFlight.get(key);
-  if (!entry) {
+  if (!entry || entry.controller.signal.aborted) {
     const controller = new AbortController();
     entry = { controller, waiters: 0, done: false, promise: null };
     inFlight.set(key, entry);
@@ -590,6 +592,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   // What a facet request without ?accuracy= asks for. Exact unless the
   // deployment opts into fast counts (QUIVR_DEMO_FACET_ACCURACY).
   const defaultAccuracy = facetAccuracy === "fast" ? "fast" : "exact";
+  const facetCache = new Map();
+  const facetsInFlight = new Map();
   // Corpora as the engine describes them, read again after a minute.
   const corpora = new Map();
   const corporaInFlight = new Map();
@@ -1434,11 +1438,19 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         response = fb;
       }
     } else if (modality === "text") {
-      const body = {
+      let body = {
         ...request,
-        filter: { metadata: withSourceType(predicates, TEXT_SOURCE_TYPES) },
+        filter: {
+          modalities: ["text"],
+          ...(predicates.length ? { metadata: predicates } : {}),
+        },
       };
       response = await searchOnce(ids, body, signal, budget);
+      if (response.status === 422 && rejectionCode(response) === "modality_filter_unavailable") {
+        fallback = "source_type_metadata";
+        body = { ...request, filter: { metadata: withSourceType(predicates, TEXT_SOURCE_TYPES) } };
+        response = await searchOnce(ids, body, signal, budget);
+      }
       if (ids.length > 1 && isModalitySearchIsolated(response)) {
         ({ response, left } = await searchApart(ids, body, signal, response, budget, {
           isolated: isModalitySearchIsolated,
@@ -1487,14 +1499,6 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const lowConfidence = hits.length > 0 && hits.every(
       (hit) => typeof hit.explanation === "string" && hit.explanation.endsWith(" [newsroom:low_confidence=abstained]"),
     );
-    // Inline sources are known already; the rest is read in one request.
-    for (const hit of hits) if (hit.source?.corpus_id) rememberSource(hit.record_id, hit.source);
-    const absent = await prefetch(
-      hits,
-      signal,
-      Math.min(READ_TIMEOUT_MS, Math.max(1, SEARCH_TIMEOUT_MS - (Date.now() - startedAt))),
-    );
-    signal?.throwIfAborted();
     const toSearchRow = (hit, source, versionData) => {
       const hitMedia = normalizeMedia(hit.media);
       const score = finiteNumber(hit.score);
@@ -1513,13 +1517,55 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       };
     };
     const hydratedRows = [];
+    const scopedHits = hits.filter((hit) => !hit.source?.corpus_id || ids.includes(hit.source.corpus_id));
+    for (const hit of scopedHits) if (hit.source?.corpus_id) rememberSource(hit.record_id, hit.source);
+    const richHits = scopedHits.filter((hit) =>
+      hit.version_id && hit.source?.corpus_id && hit.common_metadata &&
+      typeof hit.common_metadata === "object" && !Array.isArray(hit.common_metadata) &&
+      (nonEmpty(hit.title) || nonEmpty(hit.text) || nonEmpty(hit.excerpt?.text) || hit.media?.part_key),
+    );
+    // Preserve fields mapped to corpus-specific Version data when the hit
+    // only carries common metadata. These hits still use manifest hydration.
+    const richCorpora = new Set(richHits.map((hit) => hit.source.corpus_id));
+    const compactCorpora = new Set();
+    await Promise.all([...richCorpora].map(async (id) => {
+      const info = await corpus(id, signal);
+      if (info.own.every((field) => field.source_pointer?.startsWith("/extensions/quivr.metadata/data/")))
+        compactCorpora.add(id);
+    }));
+    const compact = new Set(richHits.filter((hit) => compactCorpora.has(hit.source.corpus_id)).map((hit) => hit.record_id));
+    const absent = await prefetch(
+      scopedHits.filter((hit) => !compact.has(hit.record_id)),
+      signal,
+      Math.min(READ_TIMEOUT_MS, Math.max(1, SEARCH_TIMEOUT_MS - (Date.now() - startedAt))),
+    );
+    signal?.throwIfAborted();
     const versionErrors = [];
     const queue = [];
     let resolvedCount = 0;
     let hydrationFailed = false;
-    for (let index = 0; index < hits.length; index++) {
-      const hit = hits[index];
+    for (let index = 0; index < scopedHits.length; index++) {
+      const hit = scopedHits[index];
       if (absent.has(hit.record_id)) continue;
+      if (compact.has(hit.record_id)) {
+        // Use the same row formatter as browsing without caching a partial
+        // Version. Opening the Record reads its full Version and provenance.
+        const metadata = hit.common_metadata;
+        hydratedRows[index] = toSearchRow(hit, hit.source, {
+          version_id: hit.version_id,
+          accepted_at: nonEmpty(hit.accepted_at) || undefined,
+          manifest: { parts: [
+            { role: "title", content: { kind: "text", text: nonEmpty(hit.title) } },
+            { role: "body", content: { kind: "text", text: nonEmpty(hit.text) || nonEmpty(hit.excerpt?.text) } },
+          ] },
+          extensions: {
+            "quivr.metadata": { data: metadata },
+            "connector.rss": { data: { item: { published: metadata.published_at, link: hit.link } } },
+          },
+        });
+        resolvedCount++;
+        continue;
+      }
       const inlineSource = hit.source?.corpus_id ? hit.source : null;
       const cachedSource = inlineSource || (sources.has(hit.record_id) ? sources.get(hit.record_id) : null);
       const hasCachedVersion = !hit.version_id || versions.has(hit.version_id);
@@ -1606,7 +1652,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     if (hits.length > 0 && resolvedCount === 0 && hydrationFailed)
       throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
     const timing = parseServerTiming(response.serverTiming);
-    const rows = hydratedRows.filter(Boolean);
+    const rows = hydratedRows.filter((value) => value && ids.includes(value.record.source?.corpus_id));
     return {
       rows,
       ...(lowConfidence && rows.length ? { low_confidence: true } : {}),
@@ -1752,11 +1798,9 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
   return {
     /** GET /demo/corpora: the corpora the demo reads and their fields. */
-    async corpora() {
-      // The configured names are looked up again: a corpus recreated under
-      // its name shows after a reload. A corpus the engine cannot describe
-      // now is listed by its id with the common fields; it is read again on
-      // the next call.
+    async corpora({ fresh = false } = {}) {
+      // A corpus the engine temporarily cannot describe is listed by id. An
+      // explicit refresh resolves configured names immediately.
       const fallback = (id) => ({
         corpus_id: id,
         name: id === demo() ? "Espace démo" : id,
@@ -1767,11 +1811,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       return {
         items: (
           await Promise.all(
-            (await readable({ fresh: true })).map(async (id) => {
+            (await readable({ fresh })).map(async (id) => {
               // One gone since it was looked up is left out.
-              const described = await corpus(id).catch((error) => (error.status === 404 ? null : fallback(id)));
+              const [described, count] = await Promise.all([
+                corpus(id).catch((error) => (error.status === 404 ? null : fallback(id))),
+                documents(id),
+              ]);
               if (!described) return null;
-              const count = await documents(id);
               return count === undefined ? described : { ...described, documents: count };
             }),
           )
@@ -1836,23 +1882,73 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const modality = modalityOf(params.get("modality"));
       const accuracy = params.get("accuracy") || defaultAccuracy;
       if (!["exact", "fast"].includes(accuracy)) throw failure(422, "Cette précision de comptage n’est pas valide.");
-      const infos = await Promise.all(ids.map((id) => corpus(id, signal)));
-      let fields = [...COMMON_FIELDS, ...(ids.length === 1 ? infos[0].own : [])];
       const field = params.get("field");
-      if (field) {
-        fields = fields.filter((f) => f.name === field);
-        if (!fields.length) throw failure(422, "Ce filtre n’est pas valide.");
+      const multiple = params.get("fields");
+      const names = multiple === null ? (field ? [field] : []) : multiple.split(",");
+      if ((multiple !== null && (params.has("field") || params.getAll("fields").length > 1)) ||
+          names.length > FACET_FIELDS || new Set(names).size !== names.length ||
+          names.some((name) => !FIELD.test(name)))
+        throw failure(422, "Ce filtre n’est pas valide.");
+      const timeline = !names.length || names.includes(TIMELINE_FIELD)
+        ? { field: TIMELINE_FIELD, window: windowOf(params.get("window")) }
+        : undefined;
+      const read = async (sharedSignal) => {
+        const infos = await Promise.all(ids.map((id) => corpus(id, sharedSignal)));
+        let fields = [...COMMON_FIELDS, ...(ids.length === 1 ? infos[0].own : [])];
+        if (names.length) {
+          const byName = new Map(fields.map((spec) => [spec.name, spec]));
+          fields = names.map((name) => byName.get(name));
+          if (fields.some((spec) => !spec)) throw failure(422, "Ce filtre n’est pas valide.");
+        }
+        return countFacets({
+          count: (body) => count(body, sharedSignal, modality),
+          ids,
+          fields,
+          predicates,
+          accuracy,
+          timeline,
+        });
+      };
+      if (accuracy === "exact") return read(signal);
+      signal?.throwIfAborted();
+      const key = JSON.stringify([ids, modality, names, predicates, timeline]);
+      const cached = facetCache.get(key);
+      const age = cached ? Date.now() - cached.at : Infinity;
+      if (cached && age < FACET_STALE_MS) {
+        facetCache.delete(key);
+        facetCache.set(key, cached);
+        if (age < FACET_FRESH_MS) return cached.value;
       }
-      return countFacets({
-        count: (body) => count(body, signal, modality),
-        ids,
-        fields,
-        predicates,
-        accuracy,
-        ...(!field || field === TIMELINE_FIELD
-          ? { timeline: { field: TIMELINE_FIELD, window: windowOf(params.get("window")) } }
-          : {}),
+      const refresh = (waiter) => coalesce(facetsInFlight, key, waiter, FACET_TIMEOUT_MS, async (sharedSignal) => {
+        const value = await read(sharedSignal);
+        // An unfiltered sample is provisional while the engine builds its
+        // snapshot. Let the browser's follow-up check see it as soon as it lands.
+        sharedSignal.throwIfAborted();
+        if (!(value.approximate && !predicates.length && !timeline?.window)) {
+          facetCache.delete(key);
+          facetCache.set(key, { at: Date.now(), value, ids });
+          if (facetCache.size > MAX_FACET_CACHE) facetCache.delete(facetCache.keys().next().value);
+        }
+        return value;
       });
+      if (cached && age < FACET_STALE_MS) {
+        if (!facetsInFlight.has(key)) refresh().catch(() => {});
+        return cached.value;
+      }
+      return refresh(signal);
+    },
+    /** Drop cached counts when a configured corpus leaves the readable scope. */
+    dropFacets(ids) {
+      for (const [key, cached] of facetCache) {
+        if (cached.ids.some((id) => ids.has(id))) facetCache.delete(key);
+      }
+      for (const [key, entry] of facetsInFlight) {
+        const [scope] = JSON.parse(key);
+        if (scope.some((id) => ids.has(id))) {
+          facetsInFlight.delete(key);
+          entry.controller.abort(failure(403, "Corpus non autorisé."));
+        }
+      }
     },
     /**
      * GET /demo/explore/records/{id}: the Record, its current Version, the
@@ -1866,19 +1962,23 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       if (response.status !== 200 || !(await readable()).includes(record.source?.corpus_id))
         throw failure(404, "Document introuvable.");
       rememberSource(id, record.source);
-      const current = record.current_version_id ? await version(id, record.current_version_id) : null;
+      const readVersion = async () => {
+        const current = record.current_version_id ? await version(id, record.current_version_id) : null;
+        const reads = await Promise.all(
+          (current?.provenance?.source_blob_ids || []).slice(0, MAX_BLOBS).map((blob) =>
+            upstream(`/v0/blobs/${encodeURIComponent(blob)}`).catch(() => null),
+          ),
+        );
+        return { current, blobs: reads.filter((read) => read?.status === 200).map((read) => read.data) };
+      };
+      const [{ current, blobs }, info] = await Promise.all([readVersion(), corpus(record.source.corpus_id)]);
       // The current Version heads the history, even one read long ago.
       if (current) history.note(id, current.version_id, current.accepted_at);
-      const blobs = [];
-      for (const blob of (current?.provenance?.source_blob_ids || []).slice(0, MAX_BLOBS)) {
-        const read = await upstream(`/v0/blobs/${encodeURIComponent(blob)}`).catch(() => null);
-        if (read?.status === 200) blobs.push(read.data);
-      }
       return {
         record,
         version: current,
         versions: history.of(id).reverse(),
-        corpus: await corpus(record.source.corpus_id),
+        corpus: info,
         blobs,
       };
     },

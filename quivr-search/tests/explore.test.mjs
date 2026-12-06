@@ -14,9 +14,9 @@ test("Explorer forwards allowlisted profiles on searches and the image metadata 
     upstream: async (path, method, body) => {
       if (path === "/v0/search" && method === "POST") {
         searches.push(body);
-        if (body.filter?.modalities)
+        if (body.filter?.modalities?.includes("image"))
           return { status: 422, data: { code: "modality_filter_unavailable" } };
-        if (searches[0].filter?.modalities && body.mode !== "lexical")
+        if (searches[0].filter?.modalities?.includes("image") && body.mode !== "lexical")
           return { status: 503, data: { code: "model_unavailable" } };
       }
       return { status: 200, data: { items: [], name: "Example corpus" } };
@@ -397,7 +397,7 @@ test("facets send native modality alongside explicit predicates and retry on old
   assert.deepEqual(sent, [["text", []], ["text", [desk]], ["text", [picked]], [undefined, []], [undefined, [desk]]]);
 
   legacy = true;
-  await ask({ modality: "text", metadata: JSON.stringify([desk]) });
+  await ask({ accuracy: "exact", modality: "text", metadata: JSON.stringify([desk]) });
   assert.deepEqual(sent.slice(-2), [["text", [desk]], [undefined, [desk, texts]]]);
   await assert.rejects(ask({ modality: "audio" }), (error) => error.status === 422);
 });
@@ -1288,7 +1288,7 @@ test("Explorer modality=text keeps per-corpus isolation for search and sends nat
   assert.deepEqual(searched.excluded_corpora, [
     { corpus_id: "broken", fields: [], reason: "metadata_filter_unavailable" },
   ]);
-  assert.ok(searchCalls[0].filter.metadata.some((p) => p.field === "metadata.source_type" && p.any_of.includes("article")));
+  assert.deepEqual(searchCalls[0].filter, { modalities: ["text"] });
 
   const browsed = await explorer.page(new URLSearchParams({ modality: "text" }));
   assert.ok(browseCalls.length >= 2);
@@ -1970,4 +1970,155 @@ test("Explorer resumes a split modality listing through empty upstream pages wit
   assert.equal(next.next_cursor, undefined);
   assert.deepEqual(next.excluded_corpora, excluded);
   assert.equal(unavailableReads, 1);
+});
+
+test("text search retries only the native modality refusal with legacy source types", async () => {
+  const filters = [];
+  const explorer = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path !== "/v0/search") return { status: 200, data: { name: "Example corpus" } };
+      filters.push(body.filter);
+      if (body.filter.modalities) return { status: 422, data: { code: "modality_filter_unavailable" } };
+      return { status: 200, data: { items: [] } };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+  });
+  const predicate = { field: "metadata.language", any_of: ["fr"] };
+  const params = new URLSearchParams({ q: "port", modality: "text", metadata: JSON.stringify([predicate]) });
+  assert.equal((await explorer.page(params)).fallback, "source_type_metadata");
+  assert.deepEqual(filters, [
+    { modalities: ["text"], metadata: [predicate] },
+    { metadata: [
+      predicate,
+      { field: "metadata.source_type", any_of: ["news_item", "rss", "document", "mail", "social", "text", "article", "web"] },
+    ] },
+  ]);
+});
+
+test("rich hits render Explorer rows, hydrate only legacy hits and fetch manifests on open", async () => {
+  const reads = [];
+  const source = { corpus_id: "c1", namespace: "example", record_key: "note" };
+  const accepted = "2025-06-02T09:00:00Z";
+  const manifest = imageVersion("inline", "Manifest title", accepted, { withBlob: false });
+  const upstream = async (path, _method, body) => {
+    if (path === "/v0/corpora/c1") {
+      return { status: 200, data: {
+        name: "Example corpus",
+        effective_retrieval: { fields: [
+          { name: "desk", type: "string", roles: ["filter"], source_pointer: "/extensions/quivr.metadata/data/source" },
+        ] },
+      } };
+    }
+    reads.push([path, body]);
+    if (path === "/v0/search") {
+      const inline = {
+        record_id: "inline", version_id: "ver_inline", rank: 2, source, title: " Port  update ",
+        text: " Harbor   traffic resumed. ", common_metadata: {
+          language: "en", subjects: ["shipping"], published_at: "2025-06-01T08:00:00Z", source: "Dispatch",
+        },
+        accepted_at: accepted, link: "https://example.org/port", score: 0.8, modality: "text",
+        media: { part_key: "photo", blob_id: "blob_inline", media_type: "image/jpeg", width: 640, height: 480 },
+      };
+      return { status: 200, data: { items: [
+        inline,
+        { record_id: "legacy", version_id: "ver_legacy", rank: 1 },
+        { ...inline, record_id: "private", source: { ...source, corpus_id: "c2" } },
+      ] } };
+    }
+    if (path === "/v0/records/lookup") {
+      return { status: 200, data: { items: [{
+        record: imageRecord("legacy", "c1"),
+        version: imageVersion("legacy", "Legacy item", accepted),
+      }] } };
+    }
+    if (path === "/v0/records/inline") return { status: 200, data: imageRecord("inline", "c1") };
+    if (path === "/v0/records/inline/versions/ver_inline") return { status: 200, data: manifest };
+    return { status: 404, data: {} };
+  };
+  const explorer = createExplorer({
+    upstream, picked: async () => ["c1"], readable: async () => ["c1"], demo: () => "c1", history: createHistory(),
+  });
+  const page = await explorer.page(new URLSearchParams({ q: "port" }));
+  assert.deepEqual(page.items.map(({ record_id, title }) => [record_id, title]), [
+    ["legacy", "Legacy item"], ["inline", "Port update"],
+  ]);
+  assert.deepEqual(reads, [
+    ["/v0/search", { query: "port", corpus_ids: ["c1"], limit: 50 }],
+    ["/v0/records/lookup", { items: [{ record_id: "legacy", version_id: "ver_legacy" }] }],
+  ]);
+  assert.deepEqual(page.items[1], {
+    record_id: "inline", version_id: "ver_inline", corpus_id: "c1", namespace: "example",
+    title: "Port update", excerpt: "Harbor traffic resumed.",
+    published_at: "2025-06-01T08:00:00.000Z", received_at: accepted, link: "https://example.org/port",
+    media: { part_key: "photo", blob_id: "blob_inline", media_type: "image/jpeg", width: 640, height: 480 },
+    metadata: {
+      "metadata.language": ["en"], "metadata.published_at": ["2025-06-01T08:00:00Z"],
+      "metadata.source": ["Dispatch"], "metadata.subjects": ["shipping"], desk: ["Dispatch"],
+    },
+    version: 1, modality: "text", score: 0.8,
+  });
+
+  const detail = await explorer.record("inline");
+  assert.equal(detail.version.manifest.parts[0].content.text, "Manifest title");
+  assert.ok(reads.some(([path]) => path === "/v0/records/inline/versions/ver_inline"));
+});
+
+test("fast facets batch common fields, coalesce waiters and serve stale during refresh", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const posts = [];
+  let engine = Promise.withResolvers();
+  let started = Promise.withResolvers();
+  const explorer = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path !== "/v0/facets") return { status: 200, data: { name: "Example corpus" } };
+      posts.push(body);
+      started.resolve();
+      const n = await engine.promise;
+      return { status: 200, data: { items: body.fields.map(({ field }) => ({ field, buckets: [at("value", n)] })) } };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+  });
+  const params = new URLSearchParams("fields=metadata.language,metadata.subjects,metadata.country&accuracy=fast&modality=text");
+  const controller = new AbortController();
+  const first = explorer.facets(params, controller.signal);
+  const second = explorer.facets(params);
+  await started.promise;
+  controller.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  engine.resolve(42);
+  const cold = await second;
+  assert.deepEqual(posts, [{
+    corpus_ids: ["c1"], accuracy: "fast", modality: "text",
+    fields: [
+      { field: "metadata.language", limit: 100 },
+      { field: "metadata.subjects", limit: 100 },
+      { field: "metadata.country", limit: 100 },
+    ],
+  }]);
+  assert.deepEqual(cold.fields.map(({ field, values }) => [field, values[0].count]), [
+    ["metadata.language", 42], ["metadata.subjects", 42], ["metadata.country", 42],
+  ]);
+  assert.deepEqual(await explorer.facets(params), cold);
+  assert.equal(posts.length, 1);
+
+  now += 20_001;
+  engine = Promise.withResolvers();
+  started = Promise.withResolvers();
+  const stale = await explorer.facets(params);
+  await started.promise;
+  assert.deepEqual(stale, cold);
+  assert.deepEqual(await explorer.facets(params), cold);
+  assert.equal(posts.length, 2);
+  engine.resolve(43);
+  // Drain the promise continuations that publish the completed refresh.
+  await new Promise(setImmediate);
+  assert.deepEqual((await explorer.facets(params)).fields.map((f) => f.values[0].count), [43, 43, 43]);
+  assert.equal(posts.length, 2);
+
+  const invalid = new URLSearchParams("fields=metadata.language,metadata.unknown&accuracy=fast");
+  await assert.rejects(explorer.facets(invalid), { status: 422 });
+  assert.equal(posts.length, 2);
 });

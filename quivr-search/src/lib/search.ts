@@ -35,35 +35,62 @@ export async function request<T>(
     await Promise.resolve();
     signal.throwIfAborted();
   }
-  const response = await fetch(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(timeout)])
-      : AbortSignal.timeout(timeout),
-  }).catch((error) => {
+  let detach = () => {};
+  let data: T & { code?: string; message?: string; retryable?: boolean; field?: string };
+  let response: Response | undefined;
+  try {
+    const deadline = AbortSignal.timeout(timeout);
+    let combined = deadline;
+    if (signal && typeof AbortSignal.any === "function") {
+      combined = AbortSignal.any([signal, deadline]);
+    } else if (signal) {
+      const controller = new AbortController();
+      const abort = () => controller.abort(signal.reason);
+      const expire = () => controller.abort(deadline.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      deadline.addEventListener("abort", expire, { once: true });
+      detach = () => {
+        signal.removeEventListener("abort", abort);
+        deadline.removeEventListener("abort", expire);
+      };
+      combined = controller.signal;
+    }
+    response = await fetch(path, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: combined,
+    });
+    const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim();
+    if (!contentType || !/^application\/(?:json|[\w.+-]+\+json)$/i.test(contentType))
+      throw new Error("Unexpected response content type");
+    data = await response.json();
+    signal?.throwIfAborted();
+  } catch (error) {
     if (signal?.aborted) throw error;
+    const status = response && !response.ok ? response.status : 503;
+    const retryable = status === 408 || status === 429 || status >= 500;
     throw new APIError(
-      503,
-      "Connexion interrompue. Réessayez dans un instant.",
-      true,
+      status,
+      retryable ? "Connexion interrompue. Réessayez dans un instant." : "La demande a échoué.",
+      retryable,
     );
-  });
-  const data = await response.json();
+  } finally {
+    detach();
+  }
   // The demo's databases were reset: its session names a corpus that is gone.
-  if (data.code === "demo_corpus_changed") location.reload();
+  if (data?.code === "demo_corpus_changed") location.reload();
   if (!response.ok)
     throw new APIError(
       response.status,
-      data.code === "query_too_long"
+      data?.code === "query_too_long"
         ? "Cette requête est trop longue. Raccourcissez-la."
-        : data.code === "unsupported_search"
+        : data?.code === "unsupported_search"
           ? "La recherche par sens est indisponible. Réessayez par mots-clés."
-          : data.message || "La demande a échoué.",
-      data.retryable === true,
-      typeof data.code === "string" ? data.code : "",
-      typeof data.field === "string" ? data.field : "",
+          : typeof data?.message === "string" && data.message ? data.message : "La demande a échoué.",
+      data?.retryable === true,
+      typeof data?.code === "string" ? data.code : "",
+      typeof data?.field === "string" ? data.field : "",
     );
   return data as T;
 }

@@ -331,19 +331,21 @@ export const fetchExplore = (
     25000,
   );
 
-// One field's counts. An exact count may take the engine 25 s, and the
+// An exact count may take the engine 25 s, and the
 // facade chains a few; a fast one answers within seconds.
 export const fetchFacets = (
   corpora: string[],
   predicates: MetadataFilter[],
   window: Range | undefined,
-  { field, accuracy, modality }: { field: string; accuracy: Accuracy; modality?: Modality },
+  { field, fields, accuracy, modality }: (
+    { field: string; fields?: never } | { field?: never; fields: string[] }
+  ) & { accuracy: Accuracy; modality?: Modality },
   signal?: AbortSignal,
 ) => {
   const bounds = window && rangeBounds(window);
   return request<Facets>(
     `/demo/explore/facets?${query(corpora, predicates, {
-      field,
+      ...(field === undefined ? { fields: fields.join(",") } : { field }),
       accuracy,
       ...(bounds ? { window: `${bounds.gte},${bounds.lte}` } : {}),
       // Textes counts texts only; the gallery counts no text field.
@@ -699,9 +701,8 @@ export function searchTimingMs(timing?: Record<string, number>): number | undefi
     ([, ms]) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0,
   );
   if (!entries.length) return undefined;
-  if (typeof timing.total === "number" && Number.isFinite(timing.total) && timing.total >= 0) {
-    return Math.round(timing.total);
-  }
+  const total = timing.total ?? timing.app;
+  if (typeof total === "number" && Number.isFinite(total) && total >= 0) return Math.round(total);
   return Math.round(entries.reduce((sum, [, ms]) => sum + ms, 0));
 }
 

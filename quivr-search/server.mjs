@@ -51,6 +51,7 @@ const corpora = demoCorpora({
   configured: process.env.QUIVR_DEMO_CORPORA,
   onDropped: (ids) => {
     const dropped = new Set(ids);
+    explorer.dropFacets(dropped);
     for (const id of ids) {
       liveFeeds.get(id)?.stop();
       liveFeeds.delete(id);
@@ -694,7 +695,7 @@ const tag = (body) =>
 const fresh = (req, etag) =>
   (req.headers["if-none-match"] || "")
     .split(",")
-    .some((value) => value.trim().replace(/^W\//, "") === etag);
+    .some((value) => value.trim().replace(/^W\//, "") === etag.replace(/^W\//, ""));
 // A JSON answer. A successful read carries an ETag and is revalidated on each
 // use, so a browser reading the same snapshot or list again gets a 304.
 async function send(res, status, data, headers = {}) {
@@ -714,9 +715,11 @@ async function send(res, status, data, headers = {}) {
     ]
       .filter(Boolean)
       .join(", ");
-  if (status === 200 && req.method === "GET" && !headers["Cache-Control"]) {
-    head.ETag = tag(body);
-    head["Cache-Control"] = "private, no-cache";
+  head.Vary ??= "Accept-Encoding";
+  if (status === 200 && req.method === "GET") {
+    // The same JSON can be sent as identity, gzip or Brotli.
+    head.ETag = `W/${tag(body)}`;
+    head["Cache-Control"] = headers["Cache-Control"] ?? "private, no-cache";
     if (fresh(req, head.ETag)) {
       res.writeHead(304, head);
       res.end();
@@ -729,7 +732,7 @@ async function send(res, status, data, headers = {}) {
 async function reply(res, status, head, body, encoded) {
   const coding =
     body.length >= COMPRESS_MIN && encoded !== null ? encoding(res.req) : "";
-  head.Vary = "Accept-Encoding";
+  head.Vary ??= "Accept-Encoding";
   if (coding) {
     body = encoded?.[coding] || (await compress(body, coding));
     head["Content-Encoding"] = coding;
@@ -1137,7 +1140,11 @@ async function handle(req, res) {
       }
       // The Explorer: the corpora read, a page of documents, facet values, one document.
       if (path === "/demo/corpora" && req.method === "GET") {
-        await send(res, 200, await explorer.corpora());
+        const fresh = url.searchParams.get("fresh") === "1";
+        await send(res, 200, await explorer.corpora({ fresh }), fresh ? {} : {
+          "Cache-Control": "private, max-age=30, stale-while-revalidate=60",
+          Vary: "Accept-Encoding, Cookie",
+        });
         return;
       }
       if (path === "/demo/explore" && req.method === "GET") {
@@ -1160,7 +1167,12 @@ async function handle(req, res) {
           if (!res.writableEnded) left.abort();
         });
         if (res.destroyed) left.abort();
-        await send(res, 200, await explorer.facets(url.searchParams, left.signal));
+        const facets = await explorer.facets(url.searchParams, left.signal);
+        const accuracy = url.searchParams.get("accuracy") || process.env.QUIVR_DEMO_FACET_ACCURACY;
+        await send(res, 200, facets, accuracy === "fast" && !facets.approximate ? {
+          "Cache-Control": "private, max-age=15, stale-while-revalidate=60",
+          Vary: "Accept-Encoding, Cookie",
+        } : {});
         return;
       }
       const explored = path.match(/^\/demo\/explore\/records\/([\w-]+)$/);
