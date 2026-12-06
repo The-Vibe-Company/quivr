@@ -260,7 +260,8 @@ test("imageMetadataOf, imagePartOf, imageFactRows, textsOf, and searchTimingMs h
   assert.equal(wordCount(version), 6);
 
   assert.equal(searchTimingMs({ routing: 1.5, encode: 4.25, fuse: 0.8 }), 7);
-  assert.equal(searchTimingMs({ total: 42.3, encode: 10 }), 42);
+  assert.equal(searchTimingMs({ total: 42.3, app: 40, encode: 10 }), 42);
+  assert.equal(searchTimingMs({ app: 50.2, routing: 3, plugin: 39, encode: 15, index: 20 }), 50);
   assert.equal(searchTimingMs({}), undefined);
   assert.equal(searchTimingMs(undefined), undefined);
   assert.match(formatTimingDetail({ routing: 1.5, encode: 4.2 }), /routing : 1,5 ms · encode : 4,2 ms/);

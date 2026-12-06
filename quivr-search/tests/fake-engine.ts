@@ -698,16 +698,24 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       });
     }
     if (path === "/demo/explore/facets") {
-      const field = url.searchParams.get("field") || "";
+      const names = (url.searchParams.get("fields") || url.searchParams.get("field") || "").split(",");
       const accuracy = url.searchParams.get("accuracy") || "exact";
-      await explorer.hold?.get(`${field}:${accuracy}`);
-      if (explorer.fail?.has(`${field}:${accuracy}`))
+      await Promise.all(names.map((name) => explorer.hold?.get(`${name}:${accuracy}`)));
+      if (names.some((name) => explorer.fail?.has(`${name}:${accuracy}`)))
         return json(route, { message: "Les nombres sont momentanément indisponibles. Réessayez." }, 503);
-      const { fields, total, ...marks } = (accuracy === "fast" && explorer.fast?.(field)) || explorer.facets;
+      const replies = names.map((name) => (accuracy === "fast" && explorer.fast?.(name)) || explorer.facets);
+      const asOf = replies
+        .flatMap((reply) => reply.as_of && !Number.isNaN(Date.parse(reply.as_of)) ? [reply.as_of] : [])
+        .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+      const timeline = names.indexOf("metadata.published_at");
+      const total = replies[timeline]?.total;
       return json(route, {
-        ...marks,
-        fields: [fields.find((f) => f.field === field) || { field, type: "string", values: [] }],
-        ...(field === "metadata.published_at" && total !== undefined ? { total } : {}),
+        ...(asOf ? { as_of: asOf } : {}),
+        ...(replies.some((reply) => reply.approximate) ? { approximate: true } : {}),
+        fields: names.map((field, index) =>
+          replies[index].fields.find((f) => f.field === field) || { field, type: "string", values: [] },
+        ),
+        ...(total !== undefined ? { total } : {}),
         ...excluded,
       });
     }

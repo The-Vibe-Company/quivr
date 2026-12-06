@@ -2,7 +2,7 @@
 // demo itself, and the corpora QUIVR_DEMO_CORPORA names, found through the
 // engine by name or id. Nothing here outlives a reset of the engine's
 // databases: a demo corpus that is gone is forgotten and created again, and
-// the names are revalidated when the corpus list is requested or the cache expires.
+// the names are revalidated on explicit refresh or when the cache expires.
 const NAME = "Espace démo";
 const MAX_PAGES = 50;
 const CONFIGURED_TTL_MS = 60_000;

@@ -1177,16 +1177,19 @@ test("answers are compressed, revalidated with an ETag and say what they waited 
     const first = await raw(`${base}/v0/connectors`, { "Accept-Encoding": coding });
     assert.equal(first.status, 200);
     assert.equal(first.headers["content-encoding"], coding);
+    assert.match(first.headers.etag, /^W\/"[^"]+"$/);
     assert.equal(first.headers.vary, "Accept-Encoding");
     assert.deepEqual(JSON.parse(decode(first)).items, items);
     assert.equal(first.headers["cache-control"], "private, no-cache");
     assert.match(first.headers["server-timing"], /^core;dur=[\d.]+;desc="1 call"$/);
     // The same answer read again is a 304 without a body.
     const again = await raw(`${base}/v0/connectors`, {
-      "Accept-Encoding": coding,
-      "If-None-Match": first.headers.etag,
+      "Accept-Encoding": coding === "br" ? "gzip" : "identity",
+      "If-None-Match": first.headers.etag.replace(/^W\//, ""),
     });
     assert.equal(again.status, 304);
+    assert.equal(again.headers.vary, "Accept-Encoding");
+    assert.equal(again.headers.etag, first.headers.etag);
     assert.equal(again.body.length, 0);
   }
   // A coding the client refuses (q=0) is never chosen.
@@ -1557,6 +1560,23 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
     type: "string",
     values: [{ value: "economy", count: 1 }],
   });
+  const batchPath = "/demo/explore/facets?corpora=wires&fields=metadata.language,metadata.subjects,metadata.country&accuracy=fast";
+  const batchFields = ["metadata.language", "metadata.subjects", "metadata.country"];
+  const countsBeforeBatch = counts.length;
+  const batch = await fetch(base + batchPath);
+  assert.equal(batch.status, 200);
+  assert.equal(batch.headers.get("cache-control"), "private, no-cache");
+  assert.equal(batch.headers.get("vary"), "Accept-Encoding, Cookie");
+  assert.deepEqual((await batch.json()).fields.map((f) => f.field), batchFields);
+  const countsAfterBatch = counts.length;
+  assert.equal(countsAfterBatch - countsBeforeBatch, 1);
+  assert.deepEqual(counts[countsBeforeBatch].fields.map((f) => f.field), batchFields);
+  const etag = batch.headers.get("etag");
+  assert.match(etag, /^W\//);
+  const revalidated = await fetch(base + batchPath, { headers: { "If-None-Match": etag } });
+  assert.equal(revalidated.status, 304);
+  assert.equal(revalidated.headers.get("vary"), "Accept-Encoding, Cookie");
+  assert.equal(counts.length, countsAfterBatch);
   for (const path of [
     "/demo/explore?corpora=private",
     "/demo/explore/facets?corpora=wires,private",
@@ -2783,7 +2803,10 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
 
   // 4. Dropping "extra" from readable() immediately revokes cached auth and fails closed (404, no-store).
   extraReadable = false;
-  const refreshed = await fetch(`${base}/demo/corpora`, { headers: { Cookie: cookie } });
+  const cached = await fetch(`${base}/demo/corpora`, { headers: { Cookie: cookie } });
+  assert.equal(cached.headers.get("cache-control"), "private, max-age=30, stale-while-revalidate=60");
+  assert.match(cached.headers.get("vary"), /Cookie/i);
+  const refreshed = await fetch(`${base}/demo/corpora?fresh=1`, { headers: { Cookie: cookie } });
   assert.equal(refreshed.status, 200);
 
   const beforeRevoked = seen.length;

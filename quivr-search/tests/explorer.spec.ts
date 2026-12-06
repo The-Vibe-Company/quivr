@@ -62,6 +62,7 @@ const listed = (page: Page) =>
     .then((r) => new URL(r.url()).searchParams);
 // The timeline count for the next view. Other fields can still be queued for
 // the preceding view (THE-1336); their requests cannot identify this action.
+const facetFields = (params: URLSearchParams) => (params.get("fields") || params.get("field") || "").split(",");
 const counted = (page: Page) =>
   page
     .waitForRequest((r) => {
@@ -266,6 +267,8 @@ test("la marque ramène au Fil vidé, et les anciennes adresses ouvrent toujours
 });
 
 test("la chronologie choisit une période en glissant, et l’adresse garde la vue au rechargement", async ({ page }) => {
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
   await page.goto("/?view=explorer&corpora=wires");
   const toggle = page.getByRole("button", { name: "Chronologie" });
   const opened = counted(page);
@@ -312,17 +315,19 @@ test("la chronologie choisit une période en glissant, et l’adresse garde la v
   });
   const zoomQueued = page.waitForRequest((request) => {
     const url = new URL(request.url());
-    return url.pathname === "/demo/explore/facets" && url.searchParams.has("window") && url.searchParams.get("field") === "metadata.country";
+    return url.pathname === "/demo/explore/facets" && url.searchParams.has("window") && facetFields(url.searchParams).includes("metadata.country");
   });
-  let asked = counted(page);
+  const asked = counted(page);
   await page.getByRole("button", { name: "Zoomer sur la période" }).click();
   expect((await asked).get("window")).toBe(`${range.gte},${range.lte}`);
   await expect(bar).toHaveCount(2);
   await zoomQueued;
-  asked = counted(page);
   releaseZoom();
+  // Expire the cached overview so returning to it issues a timeline request.
+  await page.clock.setFixedTime(now + 30_000);
+  const overview = counted(page);
   await page.getByRole("button", { name: "Vue d’ensemble" }).click();
-  expect((await asked).has("window")).toBe(false);
+  expect((await overview).has("window")).toBe(false);
   await expect(bar).toHaveCount(3);
 
   // A value and a document picked: the address keeps them all.
@@ -349,7 +354,7 @@ test("la chronologie choisit une période en glissant, et l’adresse garde la v
   await expect(page).not.toHaveURL(/range=/);
 });
 
-// Large corpora (THE-1387): each field is counted on its own, fast first.
+// Large corpora (THE-1387): counts come back fast first.
 // Answers the fake engine holds back, by "field:accuracy", released when
 // the step that waits for them is done, and after each test in any case.
 let releases: (() => void)[] = [];
@@ -369,7 +374,8 @@ const askedFacets = (page: Page) => {
   const asked: string[] = [];
   page.on("request", (r) => {
     const url = new URL(r.url());
-    if (url.pathname === "/demo/explore/facets") asked.push(`${url.searchParams.get("field")}:${url.searchParams.get("accuracy")}`);
+    if (url.pathname === "/demo/explore/facets")
+      asked.push(...facetFields(url.searchParams).map((name) => `${name}:${url.searchParams.get("accuracy")}`));
   });
   return asked;
 };
@@ -383,7 +389,7 @@ test("les nombres disent comment ils ont été comptés : âge, estimation, puis
       ? { ...WIRE_FACETS, approximate: true, fields: [facet("metadata.language", [["en", 1200], ["fr", 800]])] }
       : { ...WIRE_FACETS, as_of: asOf };
   const exactLanguage = hold("metadata.language:exact");
-  await page.goto("/?view=explorer&corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires&f=desk:economy");
   await page.getByRole("button", { name: "Chronologie" }).click();
   await expect(counts(page, "Langue")).toHaveText(["anglais≈ 1\u202f200", "français≈ 800"]);
   await expect(facets(page, "Langue")).toContainText("estimation, calcul exact…");
@@ -393,10 +399,10 @@ test("les nombres disent comment ils ont été comptés : âge, estimation, puis
   await expect(counts(page, "Langue")).toHaveText(["anglais2", "français2"]);
   await expect(facets(page, "Langue")).not.toContainText("estimation");
 
-  // Exact counts that fail leave the estimate said to be one, and ask again on request.
+  // An exact count failure leaves the estimate visible and can be retried.
   engine.explorer.fail = new Set(["metadata.language:exact"]);
   answer(["rec_wport", "rec_wcup"], { ...WIRE_FACETS, total: 2 });
-  await facets(page, "Desk").getByRole("button", { name: /^economy/ }).click();
+  await facets(page, "Desk").getByRole("button", { name: /^politics/ }).click();
   await expect(facets(page, "Langue")).toContainText("Les nombres sont momentanément indisponibles.");
   await expect(counts(page, "Langue")).toHaveText(["anglais≈ 1\u202f200", "français≈ 800"]);
   await expect(facets(page, "Langue").locator(".facet-estimate")).toHaveText("estimation");
@@ -405,32 +411,28 @@ test("les nombres disent comment ils ont été comptés : âge, estimation, puis
   await expect(counts(page, "Langue")).toHaveText(["anglais2", "français2"]);
 });
 
-// One slow or failing field holds back no other; a retry asks for it
-// alone; the other common fields are counted once opened.
-test("chaque filtre arrive seul, se réessaie seul, et les autres champs se comptent à l’ouverture", async ({ page }) => {
+test("un champ du corpus se compte et se réessaie seul, les autres champs se comptent à l’ouverture", async ({ page }) => {
   const asked = askedFacets(page);
   const desk = hold("desk:fast");
-  engine.explorer.fail = new Set(["metadata.subjects:fast"]);
+  engine.explorer.fail = new Set(["desk:fast"]);
   await page.goto("/?view=explorer&corpora=wires");
   await expect(counts(page, "Langue")).toHaveText(["anglais2", "français2"]);
   await expect(facets(page, "Desk")).toHaveAttribute("aria-busy", "true");
-  await expect(facets(page, "Sujets")).toContainText("Les nombres sont momentanément indisponibles.");
   await expect(rows(page)).toHaveCount(4);
   desk();
-  await expect(counts(page, "Desk")).toHaveText(["economy2", "politics1", "sport1"]);
+  await expect(facets(page, "Desk")).toContainText("Les nombres sont momentanément indisponibles.");
 
   engine.explorer.fail.clear();
   const before = asked.length;
-  await facets(page, "Sujets").getByRole("button", { name: "Réessayer Sujets" }).click();
-  await expect(facets(page, "Sujets")).toHaveCount(0);
-  expect(asked.slice(before)).toEqual(["metadata.subjects:fast"]);
+  await facets(page, "Desk").getByRole("button", { name: "Réessayer Desk" }).click();
+  await expect(counts(page, "Desk")).toHaveText(["economy2", "politics1", "sport1"]);
+  expect(asked.slice(before)).toEqual(["desk:fast"]);
 
   expect(asked.filter((a) => a.startsWith("metadata.source"))).toEqual([]);
-  const opened = page.waitForRequest((r) => new URL(r.url()).searchParams.get("field") === "metadata.source");
+  const opened = page.waitForRequest((r) => facetFields(new URL(r.url()).searchParams).includes("metadata.source"));
   await page.getByText("Autres champs").click();
   expect((await opened).url()).toContain("accuracy=fast");
   await expect(page.getByRole("complementary", { name: "Filtres" })).toContainText("Aucune valeur pour ces filtres.");
-  // Opening asks for the other fields only; nothing counted is asked again.
   expect(asked.filter((a) => a === "metadata.language:fast")).toHaveLength(1);
 });
 

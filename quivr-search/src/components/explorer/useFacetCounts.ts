@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { APIError } from "../../lib/search";
-import { fetchFacets, type Accuracy, type Facets, type MetadataFilter, type Modality, type Range } from "../../lib/explore";
+import { fetchFacets, TIMELINE_FIELD, type Accuracy, type Facets, type MetadataFilter, type Modality, type Range } from "../../lib/explore";
 
-// Fields one view counts at once: the engine admits eight counts per instance.
+// Requests one view runs at once: the engine admits eight counts per instance.
 const AT_ONCE = 3;
+const FAST_BATCH_SIZE = 3;
+const CACHE_KEYS = 30;
+const CACHE_FRESH_MS = 20_000;
+const CACHE_DISPLAY_MS = 120_000;
 // How often the age of stored counts is read again.
 const AGE_TICK_MS = 30000;
-// Delay before re-checking stored counts when multiple unfiltered fields returned
-// sample estimates while a background snapshot is warming.
+// Delay before rechecking stored counts while a snapshot is warming.
 const SNAPSHOT_WARM_WAIT_MS = 2000;
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -69,15 +72,14 @@ interface Session {
   refineFailed: Set<string>;
 }
 
+type CachedCounts = Map<string, { at: number; count: FieldCount }>;
+
 type Put = (field: string, change: (count?: FieldCount) => FieldCount | undefined) => void;
 
 /**
- * Each field's counts (THE-1387), read one field at a time so a slow field
- * holds back no other: first fast, from the engine's stored counts or a
- * sample, then, for an estimate, exactly, one field after another. Counts
- * read for other filters stay shown until replaced; other corpora clear
- * them. Fields shown later join the reads under way; `retry` asks again
- * only for what failed.
+ * Common fields sharing a filter are batched for fast counts. Timeline and
+ * per-field refinements read independently. Recent counts are restored when
+ * revisiting a scope. Fields shown later join the reads under way.
  */
 export function useFacetCounts({
   corpora,
@@ -100,6 +102,7 @@ export function useFacetCounts({
   const [counts, setCounts] = useState<Map<string, FieldCount>>(() => new Map());
   const latest = useRef(counts);
   latest.current = counts;
+  const cache = useRef(new Map<string, CachedCounts>());
   const key = JSON.stringify([corpora, predicates, window, modality === "text" ? modality : undefined]);
   const session = useRef<Session | null>(null);
   const shownFor = useRef(corpora.join(","));
@@ -120,24 +123,39 @@ export function useFacetCounts({
       });
     const ask = (field: string, accuracy: Accuracy) =>
       fetchFacets(corpora, predicates, window, { field, accuracy, modality }, signal);
+    const save = (field: string, data: Facets, refining = false) => {
+      if (signal.aborted) return;
+      const entry = cache.current.get(s.key) ?? new Map<string, { at: number; count: FieldCount }>();
+      const count = { ...data, key: s.key };
+      entry.set(field, { count, at: Date.now() });
+      cache.current.delete(s.key);
+      cache.current.set(s.key, entry);
+      if (cache.current.size > CACHE_KEYS) {
+        const oldest = cache.current.keys().next();
+        if (!oldest.done) cache.current.delete(oldest.value);
+      }
+      put(field, () => ({ ...count, refining }));
+    };
     // Whether a failure ends the reads: this view left, or the session did.
     const over = (e: unknown) => {
       if (signal.aborted) return true;
       if (e instanceof APIError && e.status === 401) {
         // Signed out: every read of this session stops.
         s.controller.abort();
+        cache.current.clear();
+        setCounts(new Map());
         onUnauthorized();
         return true;
       }
       return false;
     };
-    const message = (e: unknown) => (e instanceof Error ? e.message : "Les nombres ne s’affichent pas.");
+    const message = (e: unknown) => (e instanceof APIError ? e.message : "Les nombres ne s’affichent pas.");
     const refineExact = (name: string) => {
       s.exact = s.exact.then(async () => {
         if (signal.aborted) return;
         try {
           const data = await ask(name, "exact");
-          put(name, () => ({ ...data, key: s.key }));
+          save(name, data);
         } catch (e) {
           if (over(e)) return;
           // The estimate stays, said to be one.
@@ -148,12 +166,12 @@ export function useFacetCounts({
         }
       });
     };
+    const snapshot = !predicates.length && !window;
     const flushRefines = () => {
       if (s.active > 0 || s.queue.length > 0 || !s.pendingRefine.length) return;
       const names = s.pendingRefine.splice(0);
-      const unfiltered = !predicates.length && !window && modality !== "text";
-      if (unfiltered && names.length > 1) {
-        // Multiple unfiltered fields returned estimates: a corpus snapshot is
+      if (snapshot) {
+        // Unfiltered fields should read from the corpus snapshot, which may be
         // warming in the background. Wait briefly and probe fast counts instead
         // of flooding full-table exact scans that compete with the refresh.
         s.exact = s.exact.then(async () => {
@@ -165,7 +183,7 @@ export function useFacetCounts({
             try {
               const data = await ask(name, "fast");
               if (!data.approximate) {
-                put(name, () => ({ ...data, key: s.key }));
+                save(name, data);
                 continue;
               }
             } catch (e) {
@@ -192,41 +210,62 @@ export function useFacetCounts({
     };
     while (s.active < AT_ONCE && s.queue.length) {
       const name = s.queue.shift()!;
+      const names = [name];
+      const shared = (field: string) =>
+        field.startsWith("metadata.") && field !== TIMELINE_FIELD && !predicates.some((p) => p.field === field);
+      if (shared(name)) {
+        for (let i = 0; i < s.queue.length && names.length < FAST_BATCH_SIZE;) {
+          if (shared(s.queue[i])) names.push(...s.queue.splice(i, 1));
+          else i++;
+        }
+      }
       s.active++;
-      ask(name, "fast")
+      const read = names.length === 1
+        ? ask(name, "fast")
+        : fetchFacets(corpora, predicates, window, { fields: names, accuracy: "fast", modality }, signal);
+      read
         .then((data) => {
-          put(name, () => ({ ...data, key: s.key, refining: data.approximate }));
-          if (data.approximate) s.pendingRefine.push(name);
+          if (signal.aborted) return;
+          for (const field of names) {
+            const value = names.length === 1 ? data : { ...data, fields: data.fields.filter((f) => f.field === field) };
+            save(field, value, data.approximate && !snapshot);
+            if (data.approximate) s.pendingRefine.push(field);
+          }
         })
         .catch((e) => {
           if (over(e)) return;
-          s.failed.add(name);
-          put(name, (count) => ({ ...(count || { key: "" }), error: message(e) }));
+          for (const field of names) {
+            s.failed.add(field);
+            put(field, (count) => ({ ...(count || { key: "" }), error: message(e) }));
+          }
         })
         .finally(() => {
           s.active--;
           if (!signal.aborted) {
             pump(s);
-            flushRefines();
           }
         });
     }
-    return { put, refine: refineExact };
+    flushRefines();
+    return {
+      put,
+      refine: snapshot ? (name) => s.pendingRefine.push(name) : refineExact,
+    };
   }, []);
 
-  // Asks for the fields a session has not asked for yet; estimates already
-  // shown for its filters wait for their exact counts again.
+  // Restore cached fields and queue the reads this session still needs.
   const ask = useCallback(
     (s: Session, names: string[]) => {
-      const { put, refine } = pump(s);
+      const { put } = pump(s);
       for (const name of names) {
         if (s.asked.has(name)) continue;
         s.asked.add(name);
-        const count = latest.current.get(name);
-        if (count?.key === s.key && !count.error) {
-          if (count.refining) refine(name);
-          continue;
+        const cached = cache.current.get(s.key)?.get(name);
+        if (cached && Date.now() - cached.at < CACHE_DISPLAY_MS) {
+          put(name, () => cached.count);
+          if (!cached.count.approximate && Date.now() - cached.at < CACHE_FRESH_MS) continue;
         }
+        const count = latest.current.get(name);
         // A failure under other filters is not this read's: it loads again.
         if (count?.error) put(name, (c) => (c ? { ...c, error: undefined } : c));
         s.queue.push(name);
@@ -239,6 +278,11 @@ export function useFacetCounts({
   // Other corpora, filters or span: the reads under way stop, new ones start.
   useEffect(() => {
     if (!enabled) return;
+    const cached = cache.current.get(key);
+    if (cached) {
+      cache.current.delete(key);
+      cache.current.set(key, cached);
+    }
     if (shownFor.current !== corpora.join(",")) {
       shownFor.current = corpora.join(",");
       latest.current = new Map();
@@ -282,7 +326,7 @@ export function useFacetCounts({
       s.queue.push(name);
     }
     for (const name of s.refineFailed) {
-      put(name, (c) => (c?.key === s.key ? { ...c, refineError: undefined, refining: true } : c));
+      put(name, (c) => c?.key === s.key ? { ...c, refineError: undefined, refining: !!s.predicates.length || !!s.window } : c);
       refine(name);
     }
     s.failed.clear();
@@ -290,5 +334,16 @@ export function useFacetCounts({
     pump(s);
   }, [pump]);
 
-  return { counts, key, retry };
+  // Restore a previous scope on its first render, before effects restart reads.
+  const sameCorpora = shownFor.current === corpora.join(",");
+  const cached = cache.current.get(key);
+  let visible = sameCorpora ? counts : new Map<string, FieldCount>();
+  if (cached && session.current?.key !== key) {
+    visible = new Map(visible);
+    const now = Date.now();
+    for (const [field, { count, at }] of cached) {
+      if (now - at < CACHE_DISPLAY_MS) visible.set(field, count);
+    }
+  }
+  return { counts: visible, key, retry };
 }
