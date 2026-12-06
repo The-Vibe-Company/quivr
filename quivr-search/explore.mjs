@@ -1529,8 +1529,11 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const richCorpora = new Set(richHits.map((hit) => hit.source.corpus_id));
     const compactCorpora = new Set();
     await Promise.all([...richCorpora].map(async (id) => {
-      const info = await corpus(id, signal);
-      if (info.own.every((field) => field.source_pointer?.startsWith("/extensions/quivr.metadata/data/")))
+      const info = await corpus(id, signal).catch((err) => {
+        if (signal?.aborted) throw err;
+        return null;
+      });
+      if (info?.own?.every((field) => field.source_pointer?.startsWith("/extensions/quivr.metadata/data/")))
         compactCorpora.add(id);
     }));
     const compact = new Set(richHits.filter((hit) => compactCorpora.has(hit.source.corpus_id)).map((hit) => hit.record_id));
@@ -1844,14 +1847,20 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         if (signal.aborted) corporaController.abort(signal.reason);
         else signal.addEventListener("abort", abortCorpora, { once: true });
       }
-      const corporaPromise = Promise.all(ids.map((id) => corpus(id, corporaController.signal)));
+      const corporaPromise = Promise.all(ids.map((id) =>
+        corpus(id, corporaController.signal).catch((err) => {
+          // Search can render hydrated hits with common fields while a describe is unavailable.
+          if (!query || corporaController.signal.aborted || err.status === 404) throw err;
+          return null;
+        }),
+      ));
       // Prevent unhandledRejection if search/list rejects before corporaPromise is awaited.
       corporaPromise.catch(() => {});
       let data;
       let infos;
       try {
         data = await dataPromise;
-        infos = new Map((await corporaPromise).map((c) => [c.corpus_id, c]));
+        infos = new Map((await corporaPromise).filter(Boolean).map((c) => [c.corpus_id, c]));
       } finally {
         if (signal) signal.removeEventListener("abort", abortCorpora);
         if (!infos) corporaController.abort();

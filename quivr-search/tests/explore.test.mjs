@@ -2064,6 +2064,36 @@ test("rich hits render Explorer rows, hydrate only legacy hits and fetch manifes
   assert.ok(reads.some(([path]) => path === "/v0/records/inline/versions/ver_inline"));
 });
 
+test("rich-hit search prefetches the version when the corpus describe fails", async () => {
+  const version = imageVersion("inline", "Manifest title", "2025-06-02T09:00:00Z", { withBlob: false });
+  const lookups = [];
+  const explorer = createExplorer({
+    upstream: async (path, method, body) => {
+      if (path === "/v0/corpora/c1") return { status: 503, data: {} };
+      if (path === "/v0/search") return { status: 200, data: { items: [{
+        record_id: "inline",
+        version_id: "ver_inline",
+        source: { corpus_id: "c1", namespace: "example", record_key: "note" },
+        title: "Inline title",
+        common_metadata: {},
+      }] } };
+      if (path === "/v0/records/lookup" && method === "POST") {
+        lookups.push(body.items);
+        return { status: 200, data: { items: [{ version }] } };
+      }
+      assert.fail(`Unexpected upstream request: ${method} ${path}`);
+    },
+    picked: async () => ["c1"],
+    readable: async () => ["c1"],
+    demo: () => "c1",
+    history: createHistory(),
+  });
+
+  const page = await explorer.page(new URLSearchParams({ q: "port" }));
+  assert.deepEqual(lookups, [[{ record_id: "inline", version_id: "ver_inline" }]]);
+  assert.deepEqual(page.items.map(({ record_id, title }) => [record_id, title]), [["inline", "Manifest title"]]);
+});
+
 test("fast facets batch common fields, coalesce waiters and serve stale during refresh", async (t) => {
   let now = 100_000;
   t.mock.method(Date, "now", () => now);
