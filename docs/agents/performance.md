@@ -49,8 +49,8 @@
 - Before using an inline compact display payload, verify the passage SHA-256,
   `simple_text` constraints and lead digest against canonical PostgreSQL
   facts. Use canonical hydration if the payload cannot be verified. Select
-  properties from the collection's schema cache (`cachedDisplayFields`) to
-  avoid unknown-property gRPC errors on fresh collections.
+  display properties from the collection's schema cache to avoid
+  unknown-property gRPC errors on fresh collections.
 - Use gRPC `BatchDelete` for bulk seed cleanup. Bound hot property-name caches,
   guard them with a mutex and key them on all inputs that affect the name.
 
