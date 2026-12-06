@@ -144,7 +144,9 @@ func TestFastProfileBoundsTextQueryLegs(t *testing.T) {
 		{name: "text", modalities: []string{"text"}, limit: 10, want: []int{40, 30}},
 		{name: "photos", modalities: []string{"image"}, limit: 10, want: []int{30, 35}},
 		{name: "mixed", modalities: []string{"text", "image"}, limit: 25, want: []int{50, 50, 30}},
+		{name: "bounded lookahead", modalities: []string{"text"}, limit: 50, want: []int{80, 60}},
 		{name: "large page", modalities: []string{"text"}, limit: 80, want: []int{80, 80}},
+		{name: "above lookahead cap", modalities: []string{"text"}, limit: 100, want: []int{80, 80}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &quivrplugin.SearchRequest{

@@ -12,7 +12,13 @@ contributions:
         max_latency_ms: 2000
         max_cost_cents: 0
       fast:
-        description: Low-latency text queries with one view per search leg, smaller candidate pools, and no lead passage hydration.
+        description: >-
+          Low-latency text queries use single-view search legs (DenseViewMode and
+          LexicalViewMode are "none") and disable lead passage hydration
+          (IncludeLead=false). Text-only scopes disable the title and lead boost
+          (TitleLeadWeight=0). With lookahead = 2 * min(limit, 40), dense legs
+          cap at max(40, lookahead) and lexical legs cap at max(30, lookahead).
+          Visual legs cap at 30 and photo-only caption BM25 caps at max(35, lookahead).
         max_latency_ms: 1000
         max_cost_cents: 0
       deep:

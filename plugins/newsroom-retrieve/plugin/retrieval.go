@@ -237,7 +237,7 @@ func (c configuration) includeLead() bool {
 
 func (c configuration) forFastTextQuery(req *quivrplugin.SearchRequest) configuration {
 	const visualCap = 30
-	lookahead := 2 * min(req.Limit, 30)
+	lookahead := 2 * min(req.Limit, 40)
 	denseCap, lexicalFloor := max(40, lookahead), 30
 	if isImageOnlyScope(req.Scope.Modalities) {
 		// Keep caption coverage and title scoring for text-to-image queries.
@@ -797,8 +797,12 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 	if mode == "" {
 		mode = "hybrid"
 	}
-	lexK := clampK(cfg.LexicalK, req.Limit)
-	denseK := clampK(cfg.DenseK, req.Limit)
+	// Fast text-query depths already account for the page limit.
+	lexK, denseK := cfg.LexicalK, cfg.DenseK
+	if req.Profile != "fast" {
+		lexK = clampK(lexK, req.Limit)
+		denseK = clampK(denseK, req.Limit)
+	}
 	includeLead := cfg.includeLead()
 
 	// Path B — Text->Image: scope.modalities is ["image"]. Issue near_vector

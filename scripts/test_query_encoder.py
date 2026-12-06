@@ -659,6 +659,21 @@ class OnnxEncoderBackendTest(unittest.TestCase):
                 os.environ.pop('QUIVR_QUERY_ENCODER_MAX_RUNNING', None)
                 os.environ.pop('QUIVR_QUERY_ENCODER_MAX_TOKENS', None)
                 os.environ.pop('OMP_WAIT_POLICY', None)
+                with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_RUNNING': '8'}):
+                    capped_model, capped_metadata = text_encoder.load_model(
+                        model_dir, threads=4, lock_path=lock_path,
+                    )
+                    self.assertEqual(capped_metadata['max_running'], 4)
+                    with text_encoder.create_server(
+                        capped_model, metadata=capped_metadata, port=0,
+                    ) as server:
+                        self.assertEqual(server.max_running, 4)
+                    self.assertEqual(recorded['options'].intra_op_num_threads, 1)
+                    _, explicit_metadata = text_encoder.load_model(
+                        model_dir, threads=4, lock_path=lock_path, max_running=6,
+                    )
+                    self.assertEqual(explicit_metadata['max_running'], 4)
+
                 model, metadata = text_encoder.load_model(model_dir, threads=4, lock_path=lock_path)
                 self.assertEqual(os.environ.get('OMP_WAIT_POLICY'), 'PASSIVE')
 
