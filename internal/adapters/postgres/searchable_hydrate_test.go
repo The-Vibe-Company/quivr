@@ -75,7 +75,7 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	}
 	// The caller's access predicate fences hits, before leads are derived from
 	// them, and binds after the per-candidate lead requests.
-	acl, args := hydrationVisibility(visibility.WithPrincipals(context.Background(), []string{"reader"}), corpus.Scope{Organization: "org"}, []content.Candidate{{SegmentID: "s1", GenerationID: "g1", IncludeLead: true}}, true)
+	acl, args := hydrationVisibility(visibility.WithPrincipals(context.Background(), []string{"reader"}), corpus.Scope{Organization: "org"}, []content.Candidate{{SegmentID: "s1", GenerationID: "g1", IncludeLead: true}}, true, false)
 	if !strings.Contains(acl, "c.record_acl && $9::text[]") ||
 		!strings.Contains(acl, "FROM visibility_grants vg") ||
 		!strings.Contains(acl, "vg.allowed_principals && $9::text[]") || len(args) != 9 {

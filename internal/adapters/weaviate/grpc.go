@@ -410,8 +410,9 @@ func classifyGRPCError(ctx, rpcCtx context.Context, err error) (classified error
 	// During a rolling schema update a replica may reject just the
 	// optional display property. The caller can retry with required fields.
 	if (code == codes.Unknown || code == codes.InvalidArgument) &&
-		strings.Contains(status.Convert(err).Message(), "no such prop with name '"+displayPayload+"'") {
-		return errors.New("projection display property unavailable"), false
+		(strings.Contains(status.Convert(err).Message(), "no such prop with name '"+displayPayload+"'") ||
+			strings.Contains(status.Convert(err).Message(), "no such prop with name '"+compactDisplayProperty+"'")) {
+		return errDisplayUnavailable, false
 	}
 	switch code {
 	case codes.Unavailable, codes.Internal, codes.Unknown, codes.DataLoss, codes.ResourceExhausted:
@@ -543,6 +544,7 @@ func (s *Store) grpcSearchRows(ctx context.Context, collection string, branch se
 		row.VersionID = fields["versionId"].GetTextValue()
 		row.Text = fields[passageText].GetTextValue()
 		row.Display = fields[displayPayload].GetTextValue()
+		row.CompactDisplay = fields[compactDisplayProperty].GetTextValue()
 		if m := result.GetMetadata(); m != nil {
 			row.scoreVal, row.hasScore = float64(m.Score), m.ScorePresent
 			row.distanceVal, row.hasDistance = float64(m.Distance), m.DistancePresent

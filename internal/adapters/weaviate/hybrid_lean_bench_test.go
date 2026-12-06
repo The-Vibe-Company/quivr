@@ -69,7 +69,7 @@ func TestHybridLeanSchemaPropertyFlags(t *testing.T) {
 		{"recordId", true},
 		{"embeddingRevision", false},
 		{"passageText", false},
-		{"displayPayload", false},
+		{compactDisplayProperty, false},
 	} {
 		got := transport.properties[want.name]
 		if got.Filterable == nil || *got.Filterable != want.filterable {
@@ -118,17 +118,32 @@ func BenchmarkHybridLeanGroupedDenseCandidates(b *testing.B) {
 func TestDisplayPayloadGraphQLRows(t *testing.T) {
 	const reply = `{"data":{"Get":{"Passages":[
 		{"segmentId":"s1","generationId":"generation","versionId":"v1","passageText":"écho","displayPayload":"{\"segmentId\":\"s1\",\"title\":\"Survey\"}"},
-		{"segmentId":"s2","generationId":"generation","versionId":"v2","displayPayload":null}
+		{"segmentId":"s2","generationId":"generation","versionId":"v2","passageText":"opening","compactDisplayPayload":"{\"cm\":{\"language\":\"en\"},\"l\":\"lead\"}"},
+		{"segmentId":"s3","generationId":"generation","versionId":"v3","displayPayload":null}
 	]}}}`
-	rows, err := decodeItemRows(strings.NewReader(reply), "Passages", true, true, 2)
-	if err != nil || len(rows) != 2 {
-		t.Fatalf("decoded %d/2 rows: %v", len(rows), err)
+	rows, err := decodeItemRows(strings.NewReader(reply), "Passages", true, true, 3)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("decoded %d/3 rows: %v", len(rows), err)
 	}
-	modern, legacy := rows[0].candidate(false), rows[1].candidate(false)
-	if modern.DisplayPayload == nil || modern.DisplayPayload.SegmentID != "s1" ||
-		modern.DisplayPayload.Title != "Survey" || modern.Text != "écho" ||
-		legacy.SegmentID != "s2" || legacy.DisplayPayload != nil {
-		t.Fatalf("modern and legacy projection rows decoded incorrectly: %+v / %+v", modern, legacy)
+	legacy, compact, absent := rows[0].candidate(false), rows[1].candidate(false), rows[2].candidate(false)
+	for _, c := range []content.Candidate{legacy, compact, absent} {
+		if c.DisplayPayload != nil {
+			t.Fatalf("ranking decoded display for %s", c.SegmentID)
+		}
+	}
+	rows[0].attachDisplay(&legacy)
+	rows[1].attachDisplay(&compact)
+	rows[2].attachDisplay(&absent)
+	if legacy.DisplayPayload == nil || legacy.DisplayPayload.SegmentID != "s1" ||
+		legacy.DisplayPayload.Title != "Survey" || legacy.Text != "écho" {
+		t.Fatalf("legacy projection decoded incorrectly: %+v", legacy)
+	}
+	if d := compact.DisplayPayload; d == nil || !d.Compact || d.LeadSegmentID != "lead" ||
+		string(d.CommonMetadata) != `{"language":"en"}` || compact.Text != "opening" {
+		t.Fatalf("compact projection decoded incorrectly: %+v / %+v", compact, d)
+	}
+	if absent.SegmentID != "s3" || absent.DisplayPayload != nil {
+		t.Fatalf("unexpected display for absent projection: %+v", absent)
 	}
 }
 

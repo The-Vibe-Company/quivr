@@ -393,6 +393,8 @@ func TestHotFenceHydration(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT corpus_id,current_version_id FROM records WHERE organization=$1 AND id=$2`, f.org, r.id).Scan(&corpusID, &versionID); err != nil {
 		t.Fatal(err)
 	}
+	exec(`UPDATE record_versions SET extensions=jsonb_set(coalesce(extensions,'{}'::jsonb),
+	 '{quivr.metadata}', '{"data":{"language":"en"}}') WHERE organization=$1 AND id=$2`, f.org, versionID)
 	grants := postgres.VisibilityStore{Pool: pool}
 	setGrant := func(access string) {
 		t.Helper()
@@ -471,6 +473,28 @@ func TestHotFenceHydration(t *testing.T) {
 	display.LeadText = "unverified projection lead"
 	forgedLead[0].DisplayPayload = &display
 	check(forgedLead, top, 1)
+
+	compact := slices.Clone(projected[:1])
+	compact[0].DisplayPayload = &content.DisplayPayload{
+		Compact: true, VersionID: versionID, LeadSegmentID: display.LeadSegmentID, LeadText: projected[0].DisplayPayload.LeadText,
+	}
+	check(compact, top, 0)
+	if trace.n.Load() != 1 {
+		t.Fatalf("compact hot hydration used %d PG queries, want 1", trace.n.Load())
+	}
+	unversioned := slices.Clone(compact)
+	unversioned[0].VersionID = ""
+	check(unversioned, top, 0)
+	tamperedCompact := slices.Clone(compact)
+	tamperedCompact[0].Text = "unverified compact passage"
+	check(tamperedCompact, top, 1)
+	forgedCompactLead := slices.Clone(compact)
+	forgedCompactLead[0].DisplayPayload = &content.DisplayPayload{
+		Compact: true, LeadSegmentID: display.LeadSegmentID, LeadText: "unverified compact lead",
+	}
+	check(forgedCompactLead, top, 1)
+	forgedCompactLead[0].DisplayPayload.LeadSegmentID = r.segments[2].ID
+	check(forgedCompactLead, top, 1)
 	check(projected, want, 1) // the legacy multipart path reads its canonical Manifest
 
 	setGrant("restricted")
@@ -525,6 +549,7 @@ func TestHotFenceHydration(t *testing.T) {
 		t.Run(change.name, func(t *testing.T) {
 			exec(change.apply, f.org, r.id)
 			check(projected[:1], map[int]content.Hydrated{}, 0)
+			check(compact, map[int]content.Hydrated{}, 0)
 			args := []any{f.org, r.id}
 			if change.name == "stale" {
 				args = append(args, versionID)

@@ -3,7 +3,6 @@ package weaviate
 import (
 	"context"
 	"errors"
-	"maps"
 	"slices"
 
 	"golang.org/x/sync/errgroup"
@@ -151,11 +150,7 @@ func (s *Store) verifyDocumentReplay(ctx context.Context, objects []projectionOb
 			if err != nil {
 				return err
 			}
-			if stored.Properties[displayPayload] == nil {
-				object.Properties = maps.Clone(object.Properties)
-				delete(object.Properties, displayPayload)
-			}
-			if !found || !sameProperties(stored.Properties, object.Properties) || !sameVectors(stored.Vectors, object) {
+			if !found || !sameProperties(stored.Properties, replayDisplayProperties(stored.Properties, object.Properties)) || !sameVectors(stored.Vectors, object) {
 				return errors.New("document replay verification mismatch")
 			}
 			return nil
@@ -199,7 +194,7 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 			object = enriched
 			placed++
 		}
-		display.add(&object, g.ID, v, seg, i)
+		display.add(&object, seg.Segments[i])
 		plan.objects = append(plan.objects, object)
 	}
 	if placed != len(order) {

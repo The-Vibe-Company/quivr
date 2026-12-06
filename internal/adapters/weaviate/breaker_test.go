@@ -263,7 +263,7 @@ func TestGRPCBreaker(t *testing.T) {
 	t.Run("optional display field", func(t *testing.T) {
 		breaker := store.grpcBreaker(t.Context(), "Example", telemetry.OpRead)
 		breaker.threshold, breaker.now = 1, clock
-		store.noteDisplaySchema("Example", true)
+		store.noteDisplaySchema("Example", true, false)
 		before := initialServer.hits.Load()
 		rows, err := store.searchRankedPassages(t.Context(), "Example", searchBranch{}, filter{}, 1)
 		if err != nil || len(rows) != 1 || rows[0].SegmentID != "seg-1" || rows[0].Display != "" {

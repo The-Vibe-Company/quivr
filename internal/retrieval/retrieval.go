@@ -111,7 +111,9 @@ type Request struct {
 	// IncludeMedia asks for a short-lived signed thumbnail URL on hits whose
 	// Version has a thumbnail, minted only after the hits' final recheck.
 	IncludeMedia bool
-	CorpusIDs    []string
+	// IncludeLead requests the opening passage alongside a projected hit.
+	IncludeLead bool
+	CorpusIDs   []string
 	// EvaluationPlugin selects one ingestion plugin's projected vectors and
 	// anchors for an evaluation query. An empty value follows the generation's
 	// normal served routing.

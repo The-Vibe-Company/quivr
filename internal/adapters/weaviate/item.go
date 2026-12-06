@@ -255,7 +255,7 @@ func (s *Store) ensureProperties(ctx context.Context, collection string, props [
 		present[p.Name] = true
 	}
 	prefix := collection + "/"
-	s.noteDisplaySchema(collection, present[displayPayload])
+	s.noteDisplaySchema(collection, present[displayPayload], present[compactDisplayProperty])
 	for _, p := range missing {
 		name := p["name"].(string)
 		if !present[name] {
@@ -283,12 +283,14 @@ func (s *Store) ensureProperties(ctx context.Context, collection string, props [
 }
 
 type itemRow struct {
-	SegmentID    string `json:"segmentId"`
-	GenerationID string `json:"generationId"`
-	VersionID    string `json:"versionId"`
-	Text         string `json:"passageText"`
-	Display      string `json:"displayPayload"`
-	Additional   struct {
+	SegmentID          string `json:"segmentId"`
+	GenerationID       string `json:"generationId"`
+	VersionID          string `json:"versionId"`
+	Text               string `json:"passageText"`
+	Display            string `json:"displayPayload"`
+	CompactDisplay     string `json:"compactDisplayPayload"`
+	compactDisplayRead bool
+	Additional         struct {
 		Score    *string  `json:"score"`
 		Distance *float64 `json:"distance"`
 	} `json:"_additional"`
@@ -317,9 +319,7 @@ func (r itemRow) candidate(dense bool) content.Candidate {
 			score, _ = strconv.ParseFloat(*r.Additional.Score, 64)
 		}
 	}
-	c := content.Candidate{SegmentID: r.SegmentID, GenerationID: r.GenerationID, VersionID: r.VersionID, Score: score}
-	r.attachDisplay(&c)
-	return c
+	return content.Candidate{SegmentID: r.SegmentID, GenerationID: r.GenerationID, VersionID: r.VersionID, Score: score}
 }
 
 var queryBufPool = sync.Pool{
@@ -331,7 +331,7 @@ var queryBufPool = sync.Pool{
 
 const maxPooledQueryCap = 64 << 10
 
-func buildSearchRowsRequestBody(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...bool) []byte {
+func buildSearchRowsRequestBody(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...string) []byte {
 	bufPtr := queryBufPool.Get().(*[]byte)
 	qb := (*bufPtr)[:0]
 	est := len("{Get{(") + len(collection) + branch.encodedLen() + order.encodedLen() + where.encodedLen() + 128
@@ -363,9 +363,9 @@ func buildSearchRowsRequestBody(ctx context.Context, collection string, branch s
 		qb = append(qb, ' ')
 		qb = append(qb, passageText...)
 	}
-	if len(display) > 0 && display[0] {
+	for _, field := range display {
 		qb = append(qb, ' ')
-		qb = append(qb, displayPayload...)
+		qb = append(qb, field...)
 	}
 	qb = append(qb, " _additional{score distance}}}}"...)
 
@@ -381,9 +381,8 @@ func buildSearchRowsRequestBody(ctx context.Context, collection string, branch s
 	return body
 }
 
-func (s *Store) searchRows(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...bool) ([]itemRow, error) {
-	wantDisplay := len(display) > 0 && display[0]
-	text = text || wantDisplay
+func (s *Store) searchRows(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...string) ([]itemRow, error) {
+	text = text || len(display) > 0
 	responseLimit := 2 << 20
 	if text {
 		// The bounded window can carry more text than a 128-row page.
@@ -398,15 +397,14 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 		if text {
 			fields = append(fields, passageText)
 		}
-		if wantDisplay {
-			fields = append(fields, displayPayload)
-		}
-		return s.grpcSearchRows(ctx, collection, branch, where, order, limit, fields, responseLimit, true)
+		fields = append(fields, display...)
+		rows, err := s.grpcSearchRows(ctx, collection, branch, where, order, limit, fields, responseLimit, true)
+		return markCompactDisplayRead(rows, display), err
 	}
 	if _, err := keywordOperator(branch.match); err != nil {
 		return nil, err
 	}
-	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text, wantDisplay)
+	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text, display...)
 	client := s.Client
 	if _, bounded := ctx.Deadline(); bounded && client.Timeout != 0 {
 		// Search queries are already bounded by their caller. Keep the shared
@@ -436,7 +434,7 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 	if err != nil {
 		return nil, s.safeError(err)
 	}
-	return rows, nil
+	return markCompactDisplayRead(rows, display), nil
 }
 
 // Streaming typed GraphQL response decoder backed by pooled read buffers.
@@ -1172,17 +1170,20 @@ func (s *jsonStream) decodeItemRow(wantItem, wantText bool, lastGenID *string) (
 					return row, err
 				}
 			}
-		case passageText, displayPayload:
+		case passageText, displayPayload, compactDisplayProperty:
 			if wantText {
 				val, ok, err := s.readOptionalString()
 				if err != nil {
 					return row, err
 				}
 				if ok {
-					if field == passageText {
+					switch field {
+					case passageText:
 						row.Text = val
-					} else {
+					case displayPayload:
 						row.Display = val
+					case compactDisplayProperty:
+						row.CompactDisplay = val
 					}
 				}
 			} else {
@@ -1976,7 +1977,7 @@ type itemPartition struct {
 // itemSearch consolidates sparse copies and max passage scores BEFORE fusion.
 // Alpha is applied once to one sparse/dense score per item, irrespective of
 // the number of passages, analyzers, or Corpus configuration partitions.
-func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
+func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, displayRows map[displayRowID]itemRow) ([]content.Candidate, error) {
 	collection := routes[0].Generation.Collection
 	grouped := q.GroupBy == "record"
 	limit := q.K
@@ -2031,7 +2032,7 @@ func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope 
 		goRecover(legCtx, legs, "item_dense", func() error {
 			defer close(denseDone)
 			var err error
-			dense, err = s.itemDense(legCtx, collection, routes, scope, q, limit, grouped)
+			dense, err = s.itemDense(legCtx, collection, routes, scope, q, limit, grouped, displayRows)
 			return err
 		})
 	}
@@ -2364,7 +2365,7 @@ func itemBM25(p *itemPartition, query string, match *retrieval.KeywordMatch) []s
 	return branches
 }
 
-func (s *Store) itemDense(ctx context.Context, collection string, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, limit int, grouped bool) (map[candidateID]content.Candidate, error) {
+func (s *Store) itemDense(ctx context.Context, collection string, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, limit int, grouped bool, displayRows map[displayRowID]itemRow) (map[candidateID]content.Candidate, error) {
 	where, matched, err := s.itemWhereMatched(ctx, routes, scope, q, "vector")
 	if err != nil || !matched {
 		return nil, err
@@ -2411,7 +2412,7 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 				depth = startDepth
 			}
 			checkPassageTies := smallSemantic || (q.Mode == "hybrid" && depth >= minHybridGroupingScan)
-			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic, checkPassageTies)
+			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic, checkPassageTies, displayRows)
 			if !errors.Is(err, errGroupByUnavailable) {
 				return byVersion, err
 			}
@@ -2467,6 +2468,7 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		for _, r := range rows[next:end] {
 			if r.SegmentID != "" {
 				keepBest(dense, r.candidate(true), grouped)
+				r.rememberDisplay(displayRows)
 			}
 		}
 		next = end
@@ -2478,7 +2480,7 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 
 // Weaviate applies the passage depth before grouping. Relative score fusion
 // keeps every group in the returned passage window to retain its score range.
-func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int, capped, checkPassageTies bool) (map[candidateID]content.Candidate, error) {
+func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int, capped, checkPassageTies bool, displayRows map[displayRowID]itemRow) (map[candidateID]content.Candidate, error) {
 	branch.groupBy = "versionId"
 	if checkPassageTies {
 		// A runner-up lets us detect ties hidden by one passage per group.
@@ -2511,6 +2513,7 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 				return nil, errGroupByUnavailable
 			}
 			dense[key] = candidate
+			row.rememberDisplay(displayRows)
 			if scores != nil {
 				scores[candidate.Score] = true
 			}
@@ -2613,6 +2616,7 @@ func (s *Store) searchCollection(ctx context.Context, routes []retrieval.Route, 
 	}
 	sort.Strings(keys)
 	var out []content.Candidate
+	displayRows := make(map[displayRowID]itemRow)
 	// Each partition's BM25 and hybrid scores are normalized over its own
 	// candidates (item and passage BM25 also score different populations).
 	// Reciprocal ranks put mixed partitions on a common scale without
@@ -2624,7 +2628,7 @@ func (s *Store) searchCollection(ctx context.Context, routes []retrieval.Route, 
 		var rows []content.Candidate
 		var err error
 		if p.item {
-			rows, err = s.itemSearch(ctx, p.routes, scope, q)
+			rows, err = s.itemSearch(ctx, p.routes, scope, q, displayRows)
 		} else {
 			if len(q.RecordIDs) > 0 {
 				for _, r := range p.routes {
@@ -2657,7 +2661,7 @@ func (s *Store) searchCollection(ctx context.Context, routes []retrieval.Route, 
 			g := route.Generation
 			if g.ItemKeywordsProjected {
 				if s.displayAvailable(ctx, g.Collection) {
-					s.loadCandidateDisplay(ctx, g.Collection, scope.Organization, out)
+					s.loadCandidateDisplay(ctx, g.Collection, scope.Organization, out, displayRows, q.IncludeLead)
 				}
 				break
 			}
