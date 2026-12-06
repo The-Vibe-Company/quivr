@@ -356,17 +356,19 @@ func (s ChangeStore) PruneChanges(ctx context.Context, retention time.Duration, 
 		return 0, err
 	}
 	deleted := 0
-	for _, org := range orgs {
-		for range batches {
+	for round := 0; round < batches && len(orgs) > 0; round++ {
+		remaining := orgs[:0]
+		for _, org := range orgs {
 			n, err := s.pruneBatch(ctx, org, retention, batch)
 			deleted += n
 			if err != nil {
 				return deleted, err
 			}
-			if n == 0 {
-				break
+			if n > 0 {
+				remaining = append(remaining, org)
 			}
 		}
+		orgs = remaining
 	}
 	return deleted, nil
 }
@@ -382,7 +384,11 @@ func (s ChangeStore) pruneBatch(ctx context.Context, org string, retention time.
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
 	if _, err = tx.Exec(ctx, `INSERT INTO change_journal_prunes(organization) VALUES($1) ON CONFLICT DO NOTHING`, org); err != nil {
 		return 0, err
 	}
@@ -401,30 +407,39 @@ func (s ChangeStore) pruneBatch(ctx context.Context, org string, retention time.
       ORDER BY expires_at,id LIMIT $2)`, org, batch); err != nil {
 		return 0, err
 	}
-	head := "COALESCE(" + journalHeadSQL("$1") + ",0)"
+	// Publication, evaluation dispatch and exact starts bound the page before
+	// visiting events. The covering index supplies ages in sequence order.
 	var upper int64
 	if err = tx.QueryRow(ctx, `
-WITH bound AS (
-  SELECT LEAST(`+head+`,
+WITH bound AS MATERIALIZED (
+  SELECT `+journalHeadSQL("$1")+` AS safe_head,
+    statement_timestamp()-make_interval(secs => $4::double precision) AS cutoff
+), pinned AS MATERIALIZED (
+  SELECT LEAST(b.safe_head,
     COALESCE((SELECT position FROM monitoring_checkpoints WHERE organization=$1),
-      (SELECT min(activation_position) FROM subscription_versions WHERE organization=$1))) AS upper,
-    `+head+` AS safe_head
-), page AS MATERIALIZED (
-  SELECT sequence FROM change_events, bound b
-  WHERE organization=$1 AND sequence>$2 AND sequence<=b.upper
-  ORDER BY sequence LIMIT $3
-), limited AS (
-  SELECT CASE WHEN (SELECT count(*) FROM page)=$3 THEN (SELECT max(sequence) FROM page)
-    ELSE b.upper END AS upper, b.safe_head FROM bound b
-), pinned AS (
-  SELECT min(f.position) AS position
-  FROM change_feed_starts f, bound b
-  WHERE f.organization=$1 AND f.expires_at>clock_timestamp() AND f.ceiling>=b.safe_head
+      (SELECT min(activation_position) FROM subscription_versions WHERE organization=$1)),
+    (SELECT min(f.position) FROM change_feed_starts f
+     WHERE f.organization=$1 AND f.expires_at>statement_timestamp() AND f.ceiling>=b.safe_head)
+  ) AS upper, b.cutoff FROM bound b
 )
-SELECT LEAST(b.upper,COALESCE(p.position,b.upper),COALESCE((SELECT min(sequence)-1 FROM change_events
-  WHERE organization=$1 AND sequence>$2 AND sequence<=b.upper
-    AND occurred_at>=clock_timestamp()-make_interval(secs => $4::double precision)),b.upper))
-FROM limited b CROSS JOIN pinned p`, org, pruned, batch, retention.Seconds()).Scan(&upper); err != nil {
+SELECT CASE
+  WHEN first.sequence IS NULL THEN p.upper
+  WHEN first.occurred_at>=p.cutoff THEN first.sequence-1
+  ELSE (
+    SELECT LEAST(CASE WHEN count(*)=$3 THEN max(sequence) ELSE p.upper END,
+                 min(sequence) FILTER (WHERE occurred_at>=p.cutoff)-1)
+    FROM (
+      SELECT sequence, occurred_at FROM change_events
+      WHERE organization=$1 AND sequence>=first.sequence AND sequence<=p.upper
+      ORDER BY sequence LIMIT $3
+    ) page
+  )
+END
+FROM pinned p LEFT JOIN LATERAL (
+  SELECT sequence, occurred_at FROM change_events
+  WHERE organization=$1 AND sequence>$2 AND sequence<=p.upper
+  ORDER BY sequence LIMIT 1
+) first ON true`, org, pruned, batch, retention.Seconds()).Scan(&upper); err != nil {
 		return 0, err
 	}
 	if upper <= pruned {

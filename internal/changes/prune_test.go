@@ -27,7 +27,7 @@ func TestPrunerRunsBoundedPassesAndCountsThem(t *testing.T) {
 		metrics := &telemetry.ChangePrune{}
 		var passes int
 		store := pruneStoreFunc(func(work context.Context, retention time.Duration, organizations []string, batch, batches int) (int, error) {
-			if retention != time.Hour || !slices.Equal(organizations, []string{"org_r"}) || batch != 1000 || batches != 100 {
+			if retention != time.Hour || !slices.Equal(organizations, []string{"org_r"}) || batch != 1000 || batches != 1000 {
 				t.Fatalf("prune pass = retention %s, organizations %v, %d batches of %d", retention, organizations, batches, batch)
 			}
 			if elapsed := time.Since(start); elapsed != time.Duration(passes)*time.Minute {

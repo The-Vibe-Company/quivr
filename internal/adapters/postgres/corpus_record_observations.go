@@ -12,8 +12,11 @@ var legacyQueueObservationKeysSQL = strings.Replace(queueObservationKeysSQL,
 
 // Canonical locks precede ledger locks. Lock the entire ledger set in one
 // statement, then read canonical state in the next READ COMMITTED snapshot.
-// Aggregate writes follow the same table/key order in every batch. The small
-// previous-key object survives only until cleanup in this transaction.
+// Aggregate writes follow the same table/key order in every batch. The before
+// snapshot supplies the former keys without persisting them on the ledger.
+// Pass only emptied bucket keys to the following statements. The setting
+// is transaction-local and overwritten by every invocation in the batch.
+// Deletes need a new snapshot to see the upserts that emptied the buckets.
 var corpusRecordObservationSQL = []string{
 	`INSERT INTO corpus_record_observations(organization,record_id)
  SELECT DISTINCT organization,record_id FROM (` + queueObservationKeysSQL + `) k
@@ -45,12 +48,11 @@ var corpusRecordObservationSQL = []string{
  AND p.accepted_at IS NOT NULL LIMIT 1) p ON true
  ), updated AS (
  UPDATE corpus_record_observations o SET corpus_id=s.corpus_id,namespace=s.namespace,
- connector_id=s.connector_id,shard=s.shard,hour=s.hour,catalog=s.catalog,eligible=s.eligible,
- previous=jsonb_build_object('corpus_id',o.corpus_id,'namespace',o.namespace,'connector_id',o.connector_id,'shard',o.shard,'hour',o.hour)
+ connector_id=s.connector_id,shard=s.shard,hour=s.hour,catalog=s.catalog,eligible=s.eligible
  FROM states s WHERE (o.organization,o.record_id)=(s.organization,s.record_id)
  AND (o.corpus_id,o.namespace,o.connector_id,o.shard,o.hour,o.catalog,o.eligible)
  IS DISTINCT FROM (s.corpus_id,s.namespace,s.connector_id,s.shard,s.hour,s.catalog,s.eligible)
- RETURNING o.*
+ RETURNING o.organization,o.record_id,o.corpus_id,o.namespace,o.connector_id,o.shard,o.hour,o.catalog,o.eligible
  ), changes AS MATERIALIZED (
  SELECT b.organization,b.corpus_id,b.namespace,b.connector_id,b.shard,b.hour,b.catalog,b.eligible,-1 AS sign
  FROM before b JOIN updated u USING(organization,record_id)
@@ -76,8 +78,8 @@ var corpusRecordObservationSQL = []string{
  ORDER BY organization,corpus_id,hour,shard
  ON CONFLICT(organization,corpus_id,hour,shard) DO UPDATE SET
  eligible=corpus_record_hours.eligible+EXCLUDED.eligible,catalog=corpus_record_hours.catalog+EXCLUDED.catalog
- RETURNING 1
- )
+ RETURNING organization,corpus_id,hour,shard,eligible,catalog
+ ), sources AS (
  INSERT INTO corpus_record_sources(organization,corpus_id,namespace,connector_id,shard,eligible,catalog)
  SELECT organization,corpus_id,namespace,connector_id,shard,sum(eligible::int*sign),sum(catalog::int*sign)
  FROM changes
@@ -85,24 +87,28 @@ var corpusRecordObservationSQL = []string{
  HAVING sum(eligible::int*sign)<>0 OR sum(catalog::int*sign)<>0
  ORDER BY organization,corpus_id,namespace COLLATE "C",connector_id COLLATE "C",shard
  ON CONFLICT(organization,corpus_id,namespace,connector_id,shard) DO UPDATE SET
- eligible=corpus_record_sources.eligible+EXCLUDED.eligible,catalog=corpus_record_sources.catalog+EXCLUDED.catalog`,
-	// Delete only this batch's changed keys. A zero key must disappear so occupied
-	// range seeks and source pagination never accumulate dead history.
-	`DELETE FROM corpus_record_hours h USING (` + corpusChangedKeysSQL + `) d
- WHERE (h.organization,h.corpus_id,h.hour,h.shard)=(d.organization,d.corpus_id,d.hour,d.shard) AND h.catalog=0 AND h.eligible=0`,
-	`DELETE FROM corpus_record_sources s USING (` + corpusChangedKeysSQL + `) d
- WHERE (s.organization,s.corpus_id,s.namespace,s.connector_id,s.shard)=(d.organization,d.corpus_id,d.namespace,d.connector_id,d.shard) AND s.catalog=0 AND s.eligible=0`,
-	`UPDATE corpus_record_observations o SET previous=NULL FROM (` + queueObservationKeysSQL + `) k
- WHERE (o.organization,o.record_id)=(k.organization,k.record_id) AND previous IS NOT NULL`,
+ eligible=corpus_record_sources.eligible+EXCLUDED.eligible,catalog=corpus_record_sources.catalog+EXCLUDED.catalog
+ RETURNING organization,corpus_id,namespace,connector_id,shard,eligible,catalog
+ )
+ SELECT 1 FROM set_config('quivr.empty_corpus_record_hours', COALESCE((
+  SELECT jsonb_agg(jsonb_build_object('organization',organization,'corpus_id',corpus_id,'hour',hour,'shard',shard))
+  FROM hours WHERE catalog=0 AND eligible=0
+ ),'[]'::jsonb)::text, true) AS hour_keys,
+ set_config('quivr.empty_corpus_record_sources', COALESCE((
+  SELECT jsonb_agg(jsonb_build_object('organization',organization,'corpus_id',corpus_id,'namespace',namespace,'connector_id',connector_id,'shard',shard))
+  FROM sources WHERE catalog=0 AND eligible=0
+ ),'[]'::jsonb)::text, true) AS source_keys`,
+	`DELETE FROM corpus_record_hours h
+ USING jsonb_to_recordset(current_setting('quivr.empty_corpus_record_hours')::jsonb)
+   d(organization text,corpus_id text,hour timestamptz,shard smallint)
+ WHERE (h.organization,h.corpus_id,h.hour,h.shard)=(d.organization,d.corpus_id,d.hour,d.shard)
+   AND h.catalog=0 AND h.eligible=0 AND h.organization=ANY($1::text[]) AND cardinality($2::text[])>0`,
+	`DELETE FROM corpus_record_sources s
+ USING jsonb_to_recordset(current_setting('quivr.empty_corpus_record_sources')::jsonb)
+   d(organization text,corpus_id text,namespace text,connector_id text,shard smallint)
+ WHERE (s.organization,s.corpus_id,s.namespace,s.connector_id,s.shard)=(d.organization,d.corpus_id,d.namespace COLLATE "C",d.connector_id COLLATE "C",d.shard)
+   AND s.catalog=0 AND s.eligible=0 AND s.organization=ANY($1::text[]) AND cardinality($2::text[])>0`,
 }
-
-const corpusChangedKeysSQL = `SELECT o.organization,d.* FROM (` + queueObservationKeysSQL + `) k
- JOIN LATERAL (SELECT * FROM corpus_record_observations o WHERE (o.organization,o.record_id)=(k.organization,k.record_id) LIMIT 1) o ON true
- CROSS JOIN LATERAL (
- SELECT o.corpus_id,o.namespace,o.connector_id,o.shard,o.hour
- UNION ALL SELECT p.corpus_id,p.namespace,p.connector_id,p.shard,p.hour
- FROM jsonb_to_record(o.previous) p(corpus_id text,namespace text,connector_id text,shard smallint,hour timestamptz)
- ) d WHERE o.previous IS NOT NULL`
 
 func queueCorpusRecordObservations(batch *pgx.Batch, organizations, records []string) {
 	for _, sql := range corpusRecordObservationSQL {

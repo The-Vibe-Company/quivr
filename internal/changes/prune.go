@@ -14,7 +14,7 @@ import (
 // and an overall time budget for each pass.
 const (
 	PruneBatch   = 1000
-	PruneBatches = 100
+	PruneBatches = 1000
 	pruneBudget  = 8 * time.Second
 	auditBatches = 10
 )
