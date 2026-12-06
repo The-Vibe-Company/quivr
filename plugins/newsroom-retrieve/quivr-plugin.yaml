@@ -14,7 +14,7 @@ contributions:
       fast:
         description: >-
           Low-latency retrieval honors query.mode (dense via semantic, lexical,
-          or hybrid) with single-view legs (DenseViewMode and LexicalViewMode
+          or hybrid) with single-view legs (dense_view_mode and lexical_view_mode
           both "none"), no lead hydration, and zero reranker calls.
           With lookahead = 2 * min(limit, 40), dense legs cap at max(40,
           lookahead) and lexical legs cap at max(30, lookahead). For image scopes,

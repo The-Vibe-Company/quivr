@@ -57,7 +57,7 @@ Start with a hybrid query such as `ferry terminal` and select the `newsroom` pro
 
 In text searches, the full reranking tier can score extra candidates in the Recall Band when the requested limit exceeds `rerank_band_start`. By default, `rerank_score_space: logit` reads raw margins and `rerank_ranking: zscore` standardizes scores before blending them.
 
-The `fast` profile honors `query.mode` for dense (`semantic`), `lexical`, and `hybrid` search. It uses single-view legs (`DenseViewMode` and `LexicalViewMode` are both `"none"`), skips lead hydration, and makes zero reranker calls (`max_cost_cents: 0`).
+The `fast` profile honors `query.mode` for dense (`semantic`), `lexical`, and `hybrid` search. It uses single-view legs (`dense_view_mode` and `lexical_view_mode` are both `"none"`), skips lead hydration, and makes zero reranker calls (`max_cost_cents: 0`).
 
 ## What it produces
 

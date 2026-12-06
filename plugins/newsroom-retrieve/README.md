@@ -26,7 +26,7 @@ All profiles return the initial image ranking directly.
   `lexical_view_mode` for question-based query expansion.
 - `newsroom.retrieve/fast` honors `query.mode` for dense (`semantic`), `lexical`,
   and `hybrid` search. It caps candidate depths, uses single-view legs
-  (`DenseViewMode` and `LexicalViewMode` are both `"none"`), skips lead hydration,
+  (`dense_view_mode` and `lexical_view_mode` are both `"none"`), skips lead hydration,
   and makes zero reranker calls (`max_cost_cents: 0`).
 - `newsroom.retrieve/deep` can rerank text result pools using `rerank_endpoint`.
   Configure its main window with `rerank_top_k`. The full tier can also score

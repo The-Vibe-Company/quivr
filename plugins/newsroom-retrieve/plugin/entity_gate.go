@@ -286,6 +286,12 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 			pairs = append(pairs, pair{terms[i], terms[i+1]})
 		}
 	}
+	nonEmptyDocs := 0
+	for _, d := range docs {
+		if !d.empty() {
+			nonEmptyDocs++
+		}
+	}
 	pairOK := make([][]bool, len(pairs))
 	discriminating := make([]bool, len(pairs))
 	discriminatingPairs := 0
@@ -293,12 +299,15 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 		pairOK[pi] = make([]bool, len(docs))
 		ok := 0
 		for di, d := range docs {
+			if d.empty() {
+				continue
+			}
 			if near(d.positions(p.a), d.positions(p.b), proximityWindow) {
 				pairOK[pi][di] = true
 				ok++
 			}
 		}
-		if ok > 0 && ok < len(docs) {
+		if ok > 0 && ok < nonEmptyDocs {
 			discriminating[pi] = true
 			discriminatingPairs++
 		}

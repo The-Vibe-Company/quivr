@@ -529,7 +529,7 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf):
                 code = cf.main(['--input', str(sample_path), *options, '--config-out', str(config_out)])
-            self.assertNotEqual(code, 0)
+            self.assertEqual(code, 2)
             self.assertFalse(config_out.exists())
             self.assertIn('Use text-only calibration data or omit --config-out', err_buf.getvalue())
 

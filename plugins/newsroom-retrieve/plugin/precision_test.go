@@ -467,6 +467,16 @@ func TestMultiEntityGateRequiresTwoRarestEntitiesAndPhrases(t *testing.T) {
 	if want := []float64{0, 0.5, 0.25}; !slices.Equal(pen, want) {
 		t.Fatalf("proximity penalties = %v, want %v from two discriminating pairs", pen, want)
 	}
+	// A captionless bundle has no evidence and must not make a pair universal among
+	// evidence-bearing hits look discriminating.
+	withEmpty := []*recordBundle{
+		textDoc("A", "La banque centrale européenne publie son rapport."),
+		textDoc("B", "Selon la banque centrale, la croissance ralentit pour la Commission européenne."),
+		textDoc("E", ""),
+	}
+	if got, want := multiEntityGatePenalties("banque centrale européenne", withEmpty, 1, 0.5), []float64{0, 0.5, 0}; !slices.Equal(got, want) {
+		t.Fatalf("proximity with empty bundle = %v, want %v", got, want)
+	}
 	// The configuration routes to the right gate.
 	cfg, _ := readConfig(json.RawMessage(`{"entity_gate_strength":1,"entity_gate_mode":"multi","entity_gate_proximity":0.5}`))
 	if got := cfg.entityGate(phraseQuery, phrase); !slices.Equal(got, pen) {

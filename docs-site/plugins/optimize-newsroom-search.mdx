@@ -15,7 +15,7 @@ These profiles share a single Weaviate vector and lexical index backed by one em
 | Profile | What it runs |
 | --- | --- |
 | `newsroom.retrieve/default` | Combines keyword and vector candidates with signals from the headline, lead passage and matching metadata. |
-| `newsroom.retrieve/fast` | Honors `query.mode` for dense (`semantic`), `lexical`, and `hybrid` search. Caps candidate depth, uses single-view legs (`DenseViewMode` and `LexicalViewMode` both `"none"`), and skips lead hydration and reranking (`max_cost_cents: 0`). |
+| `newsroom.retrieve/fast` | Honors `query.mode` for dense (`semantic`), `lexical`, and `hybrid` search. Caps candidate depth, uses single-view legs (`dense_view_mode` and `lexical_view_mode` both `"none"`), and skips lead hydration and reranking (`max_cost_cents: 0`). |
 | `newsroom.retrieve/deep` | Optional reranking of article candidates via `rerank_endpoint`. The full tier scores up to `rerank_top_k` candidates (default 50) and can extend scoring into the Recall Band when the requested limit reaches it. The medium and adaptive skip tiers omit the Recall Band. By default reranking blends logit margins with the initial scores using Z-score fusion. |
 
 ### Configure text reranking
