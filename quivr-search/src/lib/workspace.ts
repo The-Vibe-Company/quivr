@@ -76,6 +76,7 @@ export function useFeedStream(
     const controller = new AbortController();
     let retry: ReturnType<typeof setTimeout>;
     let loads = 0;
+    let loaded = false;
     // The batch of live changes not shown yet: the lists are already in the
     // refs, the render, the highlight and the announcement wait for the batch.
     let batch: ReturnType<typeof setTimeout> | undefined;
@@ -152,6 +153,7 @@ export function useFeedStream(
           }
           replay = null;
           commit(list, pendingRef.current);
+          loaded = true;
           // Liveness comes only from the stream's own ordered status events.
           setStatus("ready");
         })
@@ -165,16 +167,22 @@ export function useFeedStream(
         });
     };
     // Read one snapshot at startup and another after each reconnection.
-    // A failed initial connection also needs to catch up when it opens.
+    // The first open also replaces a failed startup snapshot.
     let source: EventSource | undefined;
     queueMicrotask(() => {
       if (controller.signal.aborted) return;
       const stream = new EventSource(feedStream(scope));
       source = stream;
-      void load();
+      const initial = load();
       let catchUp = false;
       stream.onopen = () => {
         if (catchUp) void load();
+        else if (!loaded) {
+          // Reuse an in-flight snapshot. A reconnect or reset may supersede it.
+          void initial.then(() => {
+            if (!loaded && loads === 1 && !controller.signal.aborted) void load();
+          });
+        }
         catchUp = true;
       };
       stream.onerror = () => {

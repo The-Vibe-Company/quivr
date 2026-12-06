@@ -16,6 +16,9 @@ const dayKeyFormat = new Intl.DateTimeFormat("sv-SE");
 
 const sameYear = (at: Date) => at.getFullYear() === new Date().getFullYear();
 
+// Allow for two headline lines, a subject line, and row padding, or a thumbnail.
+const estimatedRowHeight = 68;
+
 const format = (iso: string, formatter: Intl.DateTimeFormat) => {
   const at = new Date(iso);
   return Number.isNaN(at.getTime()) ? "" : formatter.format(at);
@@ -138,7 +141,7 @@ export const WireList = memo(function WireList({
           className="wire-group"
           role="group"
           aria-labelledby={`wire-day-${g}`}
-          style={{ containIntrinsicBlockSize: `auto ${30 + group.items.length * 50}px` }}
+          style={{ containIntrinsicBlockSize: `auto ${30 + group.items.length * estimatedRowHeight}px` }}
         >
           <div className="wire-day" id={`wire-day-${g}`}>
             {group.label}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { ArrowLeft } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import { fieldLabel } from "../../lib/corpora";
@@ -64,8 +64,12 @@ export function RecordPage({
     if (loaded) heading.current?.focus();
   }, [loaded]);
 
+  // A response can be ahead of the listing. Only a change in the requested
+  // version or an explicit retry should trigger another read.
+  const currentDetail = useEffectEvent(() => detail);
   useEffect(() => {
-    if (detail) return;
+    const detail = currentDetail();
+    if (detail && (!expectedVersion || detail.version?.version_id === expectedVersion)) return;
     let active = true;
     setError("");
     loadRecord(id, expectedVersion)
@@ -81,7 +85,7 @@ export function RecordPage({
         setError(e instanceof APIError ? e.message : "Ce document ne s’affiche pas.");
       });
     return () => { active = false; };
-  }, [id, expectedVersion, detail, attempt, onUnauthorized]);
+  }, [id, expectedVersion, attempt, onUnauthorized]);
 
   // The Version shown and the one before it, read when not known yet.
   const versions = detail?.versions || [];

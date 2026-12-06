@@ -637,6 +637,7 @@ export function ExplorerView({
 
   const empty = (
     <EmptyState
+      className="empty-state"
       icon={gallery ? <ImageIcon size={26} aria-hidden="true" /> : undefined}
       title={
         visual

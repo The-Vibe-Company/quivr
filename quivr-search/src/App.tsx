@@ -105,7 +105,7 @@ function prefetchTabs() {
     // Leave bandwidth for the first view's data and images. Hover and
     // keyboard focus can still warm any individual tab immediately.
     timer = setTimeout(() => {
-      if ("requestIdleCallback" in window) idle = requestIdleCallback(() => void load());
+      if ("requestIdleCallback" in window) idle = requestIdleCallback(() => void load(), { timeout: 4000 });
       else void load();
     }, 4000);
   };

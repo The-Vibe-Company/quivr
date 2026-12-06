@@ -46,14 +46,43 @@ for (const view of ["explorer", "images"]) {
 }
 
 test("the feed stream opening uses the snapshot already in flight", async ({ page }) => {
-  const snapshots: string[] = [];
-  page.on("request", (r) => {
-    if (pathname(r.url()) === "/demo/feed") snapshots.push(r.url());
+  const snapshot = gate();
+  let snapshots = 0;
+  await page.route((url) => url.pathname === "/demo/feed", async (route) => {
+    snapshots++;
+    await snapshot.pending;
+    await route.fallback();
   });
-  await page.goto("/");
+  try {
+    await page.goto("/");
+    await expect(page.locator(".bar-live")).toHaveAttribute("data-state", "live");
+  } finally {
+    snapshot.release();
+  }
   await expect(page.locator(".feed-rows .row").first()).toBeVisible();
-  await expect(page.locator(".bar-live")).toHaveAttribute("data-state", "live");
-  expect(snapshots).toHaveLength(1);
+  expect(snapshots).toBe(1);
+});
+
+test("the first feed stream opening recovers a failed snapshot", async ({ page }) => {
+  const stream = gate();
+  let snapshotAvailable = false;
+  await page.route("**/demo/feed/stream", async (route) => {
+    await stream.pending;
+    await route.fallback();
+  });
+  await page.route((url) => url.pathname === "/demo/feed", (route) =>
+    snapshotAvailable
+      ? route.fallback()
+      : route.fulfill({ status: 503, json: { message: "Instantané indisponible." } }),
+  );
+  try {
+    await page.goto("/");
+    await expect(page.getByText("Instantané indisponible.")).toBeVisible();
+    snapshotAvailable = true;
+  } finally {
+    stream.release();
+  }
+  await expect(page.locator(".feed-rows .row").first()).toBeVisible();
 });
 
 test("typing stays local until commit and the wire reuses its date formatters", async ({ page }) => {
@@ -155,4 +184,25 @@ test("hover shares the pending preview, reads older diffs on demand, and Back ke
   await expect(row).toHaveAttribute("aria-selected", "true");
   expect(await row.evaluate((node, first) => node === first, original)).toBe(true);
   expect(lookedUp.filter((path) => path === recordPath || path === "/demo/explore")).toEqual(["/demo/explore", recordPath]);
+});
+
+test("an open record refreshes when the delayed wire lists a newer version", async ({ page }) => {
+  const target = engine.ws.wires.find((article) => article.record_id === "rec_wport")!;
+  const wire = gate();
+  await page.route((url) => url.pathname === "/demo/explore", async (route) => {
+    await wire.pending;
+    await route.fallback();
+  });
+  const title = page.locator("#record-title");
+  try {
+    await page.goto(`/?view=explorer&corpora=wires&selected=${target.record_id}`);
+    const preview = page.getByRole("complementary", { name: "Aperçu" });
+    await preview.getByRole("button", { name: "Ouvrir" }).click();
+    await expect(title).toHaveText(target.title);
+    target.title = "Le port rouvre après inspection";
+    target.version_id = "ver_port_corrected";
+  } finally {
+    wire.release();
+  }
+  await expect(title).toHaveText("Le port rouvre après inspection");
 });

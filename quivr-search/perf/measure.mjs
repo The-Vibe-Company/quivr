@@ -29,7 +29,7 @@ const { profile } = budgets;
 const PAGES = [
   { name: "Fil", path: "/", ready: ".feed-rows .row", chunk: "FeedPage" },
   { name: "Recherche", path: "/?q=port", ready: ".feed-rows .row", chunk: "FeedPage" },
-  { name: "Explorer", path: "/?view=explorer", ready: ".wire-list .wire-row", chunk: "ExplorerView" },
+  { name: "Explorer", path: "/?view=explorer", ready: ".wire-list .wire-row, .empty-state", chunk: "ExplorerView" },
   { name: "Alertes", path: "/?view=alerts", ready: ".alerts-table tbody tr, .alerts-empty, .empty-state", chunk: "AlertsView" },
   { name: "Sources", path: "/?view=sources", ready: ".source-cards .source-card", chunk: "ConnectorsView" },
   { name: "Admin", path: "/?view=admin", ready: ".flow-rows .flow-row, .admin-board .notice", chunk: "AdminView" },

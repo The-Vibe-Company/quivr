@@ -492,7 +492,7 @@ test("la recherche cherche dans le corpus choisi, et une liste vide propose d’
   next = listed(page);
   await search.fill("introuvable");
   await next;
-  await expect(page.getByRole("heading", { name: "Aucun document pour ces critères." })).toBeVisible();
+  await expect(page.locator(".empty-state").getByRole("heading", { name: "Aucun document pour ces critères." })).toBeVisible();
   answer(WIRES);
   next = listed(page);
   await page.getByRole("button", { name: "Effacer la recherche" }).click();
