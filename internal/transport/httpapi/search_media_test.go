@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -79,13 +80,18 @@ func (s *imageSearch) Search(_ context.Context, _ []retrieval.Route, _ corpus.Sc
 	return []content.Candidate{{SegmentID: "segment-image", GenerationID: "generation", Score: 0.9}}, nil
 }
 
-type imageSearchBaseline struct{ content.BaselineRepository }
+type imageSearchBaseline struct {
+	content.BaselineRepository
+	display content.Hydrated
+}
 
-func (imageSearchBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+func (b *imageSearchBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
 	out := map[int]content.Located{}
 	for i, c := range cs {
 		out[i] = content.Located{Hydrated: content.Hydrated{
 			RecordID: "record-image", VersionID: "version-image", SegmentationID: "segmentation-image", GenerationID: c.GenerationID,
+			CorpusID: b.display.CorpusID, Namespace: b.display.Namespace, RecordKey: b.display.RecordKey,
+			AcceptedAt: b.display.AcceptedAt, Title: b.display.Title, CommonMetadata: b.display.CommonMetadata,
 			EmbeddingID: "embedding-image", SpaceID: "image@1", TextSHA256: content.Hash(nil),
 			Availability: content.Availability{State: "retrieval_ready", Current: true, Searchable: true},
 			Media:        &content.HitMedia{PartKey: "photo", MediaType: "image/png", BlobID: "blob-photo", Width: 640, Height: 480, ThumbnailObjectKey: "derivatives/thumb-photo"},
@@ -123,8 +129,13 @@ func (imageSearchSigner) PresignGet(_ context.Context, key string, ttl time.Dura
 // media, whose storage locator never leaves the engine.
 func TestSearchImageQueryWireContract(t *testing.T) {
 	s := &imageSearch{}
+	baseline := &imageSearchBaseline{display: content.Hydrated{
+		CorpusID: "corpus_a", Namespace: "gallery", RecordKey: "harbour",
+		AcceptedAt: time.Date(2026, 10, 2, 3, 4, 5, 0, time.UTC),
+		Title:      "Harbour at dawn", CommonMetadata: json.RawMessage(`{"tags":["landscape"],"featured":true}`),
+	}}
 	handler, err := httpapi.New(knownCorpora{}, content.Service{}, retrieval.Service{Ranker: s, Routing: s, Projection: s, Registry: s, Spaces: s, Thumbnails: imageSearchSigner{},
-		Content: content.Service{Baseline: imageSearchBaseline{}, BlobSource: imageSearchBlobs{}}}, uploads.Service{},
+		Content: content.Service{Baseline: baseline, BlobSource: imageSearchBlobs{}}}, uploads.Service{},
 		map[string]corpus.Scope{observer: {Organization: "org_a", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}}, catalogCursorKey)
 	if err != nil {
 		t.Fatal(err)
@@ -153,6 +164,16 @@ func TestSearchImageQueryWireContract(t *testing.T) {
 		t.Fatalf("filter.modalities reached the projection as %v", got)
 	}
 	hit := body["items"].([]any)[0].(map[string]any)
+	for key, want := range map[string]any{
+		"source":          map[string]any{"corpus_id": "corpus_a", "namespace": "gallery", "record_key": "harbour"},
+		"accepted_at":     "2026-10-02T03:04:05Z",
+		"title":           "Harbour at dawn",
+		"common_metadata": map[string]any{"tags": []any{"landscape"}, "featured": true},
+	} {
+		if got := hit[key]; !reflect.DeepEqual(got, want) {
+			t.Errorf("hit.%s = %v, want %v", key, got, want)
+		}
+	}
 	media, _ := hit["media"].(map[string]any)
 	if hit["modality"] != "image" || media == nil || media["part_key"] != "photo" || media["media_type"] != "image/png" || media["blob_id"] != "blob-photo" ||
 		media["width"] != float64(640) || media["height"] != float64(480) ||
@@ -163,12 +184,19 @@ func TestSearchImageQueryWireContract(t *testing.T) {
 		t.Fatalf("media carries its storage locator: %v", media)
 	}
 
-	// Without the opt-in, media has no URL.
+	// A hit without display metadata omits it. Media has no URL without opt-in.
+	baseline.display = content.Hydrated{}
 	status, body = post(`{"query_blob_id":"blob-query","corpus_ids":["corpus_a"]}`)
 	if status != 200 {
 		t.Fatalf("image search without include_media: %d %v", status, body)
 	}
-	media = body["items"].([]any)[0].(map[string]any)["media"].(map[string]any)
+	hit = body["items"].([]any)[0].(map[string]any)
+	for _, key := range []string{"source", "accepted_at", "title", "common_metadata"} {
+		if value, present := hit[key]; present {
+			t.Errorf("hit.%s = %v, want omitted", key, value)
+		}
+	}
+	media = hit["media"].(map[string]any)
 	if _, signed := media["thumbnail_url"]; signed || media["blob_id"] != "blob-photo" {
 		t.Fatalf("media without include_media = %v", media)
 	}

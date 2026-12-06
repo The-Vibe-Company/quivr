@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -151,6 +152,24 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 	}
 	for i, h := range result.Hits {
 		hit := transport.SearchHit{EmbeddingArtifactId: optionalString(h.EmbeddingID), VectorSpaceId: optionalString(h.SpaceID), RecordId: h.RecordID, VersionId: h.VersionID, PartKey: h.Segment.PartKey, SegmentId: h.Segment.ID, SegmentationId: h.SegmentationID, ProjectionGenerationId: h.GenerationID, Rank: i + 1, Excerpt: transport.SearchExcerpt{Text: h.Segment.AnchorText(), Start: h.Segment.Start, End: h.Segment.End, CoordinateSystem: "unicode_codepoint"}, Availability: availabilityToTransport(h.Availability), Explanation: optionalString(h.Explanation)}
+		if h.CorpusID != "" {
+			source := sourceToTransport(content.Source{CorpusID: h.CorpusID, Namespace: h.Namespace, RecordKey: h.RecordKey})
+			hit.Source = &source
+		}
+		if !h.AcceptedAt.IsZero() {
+			acceptedAt := h.AcceptedAt.UTC()
+			hit.AcceptedAt = &acceptedAt
+		}
+		hit.Title = optionalString(h.Title)
+		if len(h.CommonMetadata) > 0 {
+			var metadata map[string]any
+			decoder := json.NewDecoder(bytes.NewReader(h.CommonMetadata))
+			decoder.UseNumber()
+			if err := decoder.Decode(&metadata); err == nil && len(metadata) > 0 &&
+				len(bytes.TrimSpace(h.CommonMetadata[decoder.InputOffset():])) == 0 {
+				hit.CommonMetadata = &metadata
+			}
+		}
 		if h.Segment.Derivation.Region != nil {
 			r := h.Segment.Derivation.Region
 			region := transport.ImageRegion{

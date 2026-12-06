@@ -154,15 +154,16 @@ func servingOwnerSQL(pc, generation, gapOwner, sourceOwner string) string {
 // without a response resolves them only for the served, coverage-routed rows
 // that read them.
 func resolvedRoutingSQL(response bool) (columns, joins string) {
-	gate := ""
+	gate, acceptedAt := "", ",ar.accepted_at"
 	if !response {
 		gate = `g.coverage_routed AND c.evaluation_plugin='' AND `
+		acceptedAt = ""
 	}
-	columns = `,gap.gap_owner,gap.gap_space,ar.record_id IS NOT NULL AS accepted,ar.title,ar.source_media_type`
+	columns = `,gap.gap_owner,gap.gap_space,ar.record_id IS NOT NULL AS accepted,ar.title,ar.source_media_type` + acceptedAt
 	joins = `
 LEFT JOIN LATERAL (SELECT gap.fallback_owner AS gap_owner,gap.fallback_space AS gap_space FROM routing_coverage_gaps gap
  WHERE c.evaluation_plugin='' AND ` + gate + `(gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,c.organization,v.record_id) AND gap.version_id=sg.version_id) gap ON true
-LEFT JOIN LATERAL (SELECT ar.organization,ar.record_id,ar.slot,ar.title,ar.source_media_type FROM accepted_revisions ar
+LEFT JOIN LATERAL (SELECT ar.organization,ar.record_id,ar.slot,ar.title,ar.source_media_type` + acceptedAt + ` FROM accepted_revisions ar
  WHERE ` + gate + `(ar.organization,ar.record_id,ar.slot)>=(c.organization,v.record_id,v.slot)
  ORDER BY ar.organization,ar.record_id,ar.slot LIMIT 1) ar ON (ar.organization,ar.record_id,ar.slot)=(c.organization,v.record_id,v.slot)`
 	return columns, joins

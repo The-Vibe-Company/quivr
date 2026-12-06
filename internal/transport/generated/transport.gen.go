@@ -3346,8 +3346,13 @@ type SearchFilter struct {
 
 // SearchHit One authorized segment hit. Rehydrate from canonical storage and recheck Organization/Corpus access, currentness, quarantine and Tombstone before returning. Rank is contiguous and one-based after hydration/filtering. Projection Generation, segmentation, segment and optional Embedding Artifact/Vector Space are logical durable IDs, not physical collection names or workflow IDs. Embedding references are omitted when that segment has lexical coverage only. They do not assert that the dense branch contributed to its rank. All hits inherit the response retrieval profile. Raw scores/explainScore stay internal.
 type SearchHit struct {
-	Availability        Availability `json:"availability"`
-	EmbeddingArtifactId *string      `json:"embedding_artifact_id,omitempty"`
+	// AcceptedAt When Quivr accepted the revision this hit's Version publishes, if available.
+	AcceptedAt   *time.Time   `json:"accepted_at,omitempty"`
+	Availability Availability `json:"availability"`
+
+	// CommonMetadata The hit's common metadata from the quivr.metadata extension, when present.
+	CommonMetadata      *map[string]interface{} `json:"common_metadata,omitempty"`
+	EmbeddingArtifactId *string                 `json:"embedding_artifact_id,omitempty"`
 
 	// Excerpt Exact canonical normalized Part text slice [start,end), using Unicode code points, not UTF-8 bytes or UTF-16 units. End must be >= start and end-start must equal the excerpt code-point length. Bounds are checked against the referenced immutable Part. No synthetic highlights or rewritten snippets.
 	Excerpt SearchExcerpt `json:"excerpt"`
@@ -3369,9 +3374,10 @@ type SearchHit struct {
 	RecordId               string  `json:"record_id"`
 
 	// Region Normalized bounding-box provenance for an image hit, origin at top-left in [0, 1], with x + width <= 1 and y + height <= 1.
-	Region         *ImageRegion `json:"region,omitempty"`
-	SegmentId      string       `json:"segment_id"`
-	SegmentationId string       `json:"segmentation_id"`
+	Region         *ImageRegion    `json:"region,omitempty"`
+	SegmentId      string          `json:"segment_id"`
+	SegmentationId string          `json:"segmentation_id"`
+	Source         *SourceIdentity `json:"source,omitempty"`
 	SourceExcerpts *[]struct {
 		CoordinateSystem SearchHitSourceExcerptsCoordinateSystem `json:"coordinate_system"`
 		End              int                                     `json:"end"`
@@ -3379,6 +3385,9 @@ type SearchHit struct {
 		Start            int                                     `json:"start"`
 		Text             string                                  `json:"text"`
 	} `json:"source_excerpts,omitempty"`
+
+	// Title The title of the hit's Version, when available.
+	Title         *string `json:"title,omitempty"`
 	VectorSpaceId *string `json:"vector_space_id,omitempty"`
 	VersionId     string  `json:"version_id"`
 }

@@ -382,6 +382,8 @@ type DisplayPayload struct {
 }
 type Hydrated struct {
 	RecordID, VersionID, SegmentationID string
+	CorpusID, Namespace, RecordKey      string
+	AcceptedAt                          time.Time
 	GenerationID                        string
 	TextSHA256                          string
 	EmbeddingID, SpaceID                string
