@@ -18,6 +18,7 @@ scope. Both profiles use the same plugin configuration.
 | `rerank_weight` | 0.7 | Reranker weight for `linear`. The base weight is the remainder. |
 | `max_doc_chars` | 4000 | Unicode code points per document after composing title and passage, from 200 to 32000. |
 | `include_title` | true | Prepend a title anchor when the candidate supplies one and has separate passage text. Existing passage text stays intact. The retrieval contract exposes no separate record title for ordinary body candidates. |
+| `cache_scores` | false | Reuse up to 4096 pair scores per plugin process. Enable only when the model is pinned and a pair's score is independent of the other documents in a batch. Restart the plugin when changing the model behind the same endpoint and model name. |
 | `timeout_ms` | 2500 | HTTP deadline, from 100 to 10000 ms, bounded by the search budget with time reserved for the response. |
 | `fallback_on_error` | true | Keep base order and scores on HTTP, timeout, or response errors. Set false to report a retryable search error. |
 

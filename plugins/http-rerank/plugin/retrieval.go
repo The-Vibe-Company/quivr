@@ -37,6 +37,7 @@ type configuration struct {
 	RerankWeight    float64 `json:"rerank_weight"`
 	MaxDocChars     int     `json:"max_doc_chars"`
 	IncludeTitle    bool    `json:"include_title"`
+	CacheScores     bool    `json:"cache_scores"`
 	TimeoutMS       int     `json:"timeout_ms"`
 	FallbackOnError bool    `json:"fallback_on_error"`
 }
@@ -124,6 +125,7 @@ type retriever struct {
 	client *http.Client
 	apiKey string
 	stats  *diagnostics
+	cache  *pairCache
 }
 
 // Connection pool sizing. Go's default transport keeps only two idle connections per host, so a
@@ -164,6 +166,7 @@ func New() quivrplugin.Retriever {
 		},
 		apiKey: os.Getenv("RERANKER_API_KEY"),
 		stats:  &diagnostics{},
+		cache:  &pairCache{capacity: 4096},
 	}
 }
 
@@ -243,7 +246,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		if r.stats != nil && titleFormatted > 0 {
 			r.stats.titleAnchorsFormatted.Add(int64(titleFormatted))
 		}
-		scores, timeoutPhase, err = r.rerank(callCtx, cfg, req.Query.Text, docs)
+		scores, timeoutPhase, err = r.scoreDocuments(callCtx, cfg, req.Query.Text, docs)
 	}
 	log := requestLogger(req)
 	if err != nil {
