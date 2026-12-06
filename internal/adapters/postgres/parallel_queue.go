@@ -252,6 +252,10 @@ func reconcileParallelQueueRecords(ctx context.Context, tx pgx.Tx, dirty []paral
 		}
 	}
 	if len(revisions) > 0 {
+		// Acquire dirty row locks in producer order before the set-based update.
+		derived.Queue(`SELECT q.record_id FROM (`+queueObservationKeysSQL+`) k
+ JOIN LATERAL (SELECT record_id FROM parallel_queue_observations q
+ WHERE (q.organization,q.record_id)=(k.organization,k.record_id) LIMIT 1 FOR UPDATE) q ON true`, dirtyOrgs, dirtyRecords)
 		derived.Queue(`UPDATE parallel_queue_observations q
  SET applied_revision=k.revision
  FROM unnest($1::text[],$2::text[],$3::bigint[]) k(organization,record_id,revision)

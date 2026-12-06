@@ -82,6 +82,9 @@ func batchObject(object projectionObject) (*pb.BatchObject, error) {
 	out := &pb.BatchObject{Collection: object.Class, Tenant: object.Tenant, Uuid: object.ID,
 		Properties: &pb.BatchObject_Properties{NonRefProperties: &structpb.Struct{Fields: fields}}}
 	for name, value := range object.Properties {
+		if !utf8.ValidString(name) {
+			return nil, errors.New("invalid projection property name")
+		}
 		if values, ok := value.([]string); ok {
 			if len(values) == 0 {
 				out.Properties.EmptyListProps = append(out.Properties.EmptyListProps, name)
@@ -89,9 +92,6 @@ func batchObject(object projectionObject) (*pb.BatchObject, error) {
 				out.Properties.TextArrayProperties = append(out.Properties.TextArrayProperties, &pb.TextArrayProperties{PropName: name, Values: values})
 			}
 			continue
-		}
-		if !utf8.ValidString(name) {
-			return nil, errors.New("invalid projection property name")
 		}
 		encoded, err := structpb.NewValue(value)
 		if err != nil {

@@ -2103,7 +2103,7 @@ func (s *Store) removeSegmentSeeds(ctx context.Context, collection string, ids [
 				return errors.New("projection seed deletion made invalid progress")
 			}
 			remaining -= deleted
-			if complete || remaining == 0 {
+			if complete {
 				break
 			}
 			// If the provider truncated this request, delete only the same
@@ -2115,23 +2115,27 @@ func (s *Store) removeSegmentSeeds(ctx context.Context, collection string, ids [
 }
 
 func (s *Store) deleteSeedWindow(ctx context.Context, collection string, ids []string) (int, bool, error) {
-	if s.grpc == nil {
-		where := map[string]any{"path": []string{"id"}, "operator": "ContainsAny", "valueTextArray": ids}
-		result, err := s.deleteWhere(ctx, s.Client, collection, where)
-		return result.Deleted, result.Complete, err
+	if s.grpc != nil {
+		reply, err := s.grpcPurge(ctx, collection, containsAny("id", ids))
+		if err == nil {
+			matches, limit := reply.GetMatches(), reply.GetLimit()
+			if limit > 0 {
+				s.purgeLimit.Store(limit)
+			}
+			if matches > int64(len(ids)) {
+				return 0, false, errors.New("projection seed deletion exceeded selection")
+			}
+			result, err := grpcPurgeResult(reply)
+			complete := err == nil && reply.GetSuccessful() == matches && (matches == 0 || (limit > 0 && matches < limit))
+			return result.Deleted, complete, err
+		}
+		if !errors.Is(err, errBatchDeleteUnavailable) {
+			return 0, false, err
+		}
 	}
-	reply, err := s.grpcPurge(ctx, collection, containsAny("id", ids))
-	if err != nil {
-		return 0, false, err
-	}
-	result, err := grpcPurgeResult(reply)
-	if limit := reply.GetLimit(); limit > 0 {
-		s.purgeLimit.Store(limit)
-	}
-	if reply.GetMatches() > int64(len(ids)) {
-		return 0, false, errors.New("projection seed deletion exceeded selection")
-	}
-	return result.Deleted, reply.GetMatches() == reply.GetSuccessful(), err
+	where := map[string]any{"path": []string{"id"}, "operator": "ContainsAny", "valueTextArray": ids}
+	result, err := s.deleteWhere(ctx, s.Client, collection, where)
+	return result.Deleted, result.Complete, err
 }
 
 // An interrupted series of replacements can exceed the shared inventory.

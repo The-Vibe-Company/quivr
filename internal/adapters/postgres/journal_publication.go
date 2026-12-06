@@ -269,15 +269,15 @@ func lockJournalRecord(ctx context.Context, tx pgx.Tx, org, record string) error
 	return tx.SendBatch(ctx, batch).Close()
 }
 
-// lockJournalRecords uses the same identity fence as acceptance before any
-// speculative Version writes. Sorted acquisition keeps multi-Record commits
-// from inverting another group's locks.
+// lockJournalRecords acquires the acceptance identity fences for a group of Records.
 func lockJournalRecords(ctx context.Context, tx pgx.Tx, org string, records []string) error {
 	batch := &pgx.Batch{}
 	queueJournalRecordLocks(batch, org, records)
 	return tx.SendBatch(ctx, batch).Close()
 }
 
+// queueJournalRecordLocks acquires fences in sorted order so multi-Record
+// commits cannot invert another group's locks.
 func queueJournalRecordLocks(batch *pgx.Batch, org string, records []string) {
 	keys := slices.Clone(records)
 	slices.Sort(keys)
