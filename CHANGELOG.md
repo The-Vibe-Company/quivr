@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.22.0](https://github.com/The-Vibe-Company/quivr/compare/v2.21.2...v2.22.0) (2026-12-06)
+
+
+### Features
+
+* **search:** include optional display metadata on search hits ([#4335](https://github.com/The-Vibe-Company/quivr/issues/4335)) ([b15c1f8](https://github.com/The-Vibe-Company/quivr/commit/b15c1f85fc846b21fdb56216b9469d7253877cb7))
+
+
+### Bug Fixes
+
+* **explorer:** guard non-JSON facet errors and accelerate BFF search ([#4329](https://github.com/The-Vibe-Company/quivr/issues/4329)) ([7add17b](https://github.com/The-Vibe-Company/quivr/commit/7add17b2d0ad81d66c534934ed50e926590cc3b7))
+
+
+### Performance Improvements
+
+* **explorer:** reduce startup requests and render work ([#4326](https://github.com/The-Vibe-Company/quivr/issues/4326)) ([7c049dd](https://github.com/The-Vibe-Company/quivr/commit/7c049dd5154410350ebae235f0cdde39832cfcd1))
+* **ingestion:** batch publication commits and accelerate Weaviate serving ([#4334](https://github.com/The-Vibe-Company/quivr/issues/4334)) ([929e084](https://github.com/The-Vibe-Company/quivr/commit/929e084bc2b9cbb706ee54ba4258e080156aee8c))
+* **postgres:** eliminate facet trigger lock contention and skip no-op upserts ([#4330](https://github.com/The-Vibe-Company/quivr/issues/4330)) ([d68c7bc](https://github.com/The-Vibe-Company/quivr/commit/d68c7bcf8f8a8c582cd8bbb3e21495d64a9830b2))
+* **rerank:** compact inner retrieval payloads with opt-in score cache and adaptive depth ([#4328](https://github.com/The-Vibe-Company/quivr/issues/4328)) ([2d49b8e](https://github.com/The-Vibe-Company/quivr/commit/2d49b8e2169ffa5ee861aa1eadb9f4faa36933d9))
+* **retrieval:** tune local query encoder concurrency and add fast profile ([#4327](https://github.com/The-Vibe-Company/quivr/issues/4327)) ([8869ed7](https://github.com/The-Vibe-Company/quivr/commit/8869ed7c3a49cbbc8ed377c789f6d21e91f07725))
+* **weaviate:** accelerate revision-fenced hybrid retrieval ([#4325](https://github.com/The-Vibe-Company/quivr/issues/4325)) ([7f90ad4](https://github.com/The-Vibe-Company/quivr/commit/7f90ad4b08fe9487267f69ecdc910ec4240cd6e2))
+* **weaviate:** compact display payload v2 and collapse sparse item RTTs ([#4333](https://github.com/The-Vibe-Company/quivr/issues/4333)) ([8e92c1f](https://github.com/The-Vibe-Company/quivr/commit/8e92c1f2c8baf29232094c873069f1c09fb5df4b))
+
 ## [2.21.2](https://github.com/The-Vibe-Company/quivr/compare/v2.21.1...v2.21.2) (2026-12-06)
 
 
