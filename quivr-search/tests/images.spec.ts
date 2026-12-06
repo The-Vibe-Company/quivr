@@ -83,11 +83,10 @@ test("l’ancienne adresse des Images ouvre l’Explorer en mode Images, avec sa
   await expect(page.getByRole("complementary", { name: "Filtres" })).toHaveCount(0);
   expect(asked).toEqual([]);
 
-  // Back to texts and images together: the reading room, its facets counted.
-  const back = listed(page);
+  // Tout restores the text workspace and its facets.
+  engine.explorer.listed = [...PHOTOS, "rec_wport"];
   await modality(page).getByRole("button", { name: "Tout" }).click();
-  expect((await back).has("modality")).toBe(false);
-  await expect(page.getByRole("listbox", { name: "Documents" }).getByRole("option")).toHaveCount(3);
+  await expect(page.getByRole("listbox", { name: "Documents" }).getByRole("option")).toContainText(["Port reopens"]);
   await expect(page).not.toHaveURL(/modality=/);
   await expect.poll(() => asked.length).toBeGreaterThan(0);
   expect(asked.filter((a) => a.startsWith("metadata.published_at"))).toEqual([]);

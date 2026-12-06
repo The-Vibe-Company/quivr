@@ -1041,14 +1041,15 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
     history: { note() {}, of: () => [] },
   });
 
-  const fbPage = await allLegacy.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  const fbPage = await allLegacy.page(new URLSearchParams({ q: "harbor", modality: "image", limit: "1" }));
   assert.equal(fbPage.fallback, "source_type_metadata");
+  assert.equal(fbPage.bounded, true);
   assert.equal(fbPage.items.length, 1);
   assert.equal(fbPage.items[0].record_id, "rec_fb");
   assert.deepEqual(fbCalls.at(-1), {
     query: "harbor",
     corpus_ids: ["legacy_a", "legacy_b"],
-    limit: 50,
+    limit: 1,
     mode: "lexical",
     filter: { metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }] },
   });
@@ -1994,6 +1995,36 @@ test("text search retries only the native modality refusal with legacy source ty
       { field: "metadata.source_type", any_of: ["news_item", "rss", "document", "mail", "social", "text", "article", "web"] },
     ] },
   ]);
+});
+
+test("Explorer search fallback intersects selected source types with the requested modality", async () => {
+  const searches = [];
+  const explorer = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path !== "/v0/search") return { status: 200, data: { name: "Example corpus" } };
+      searches.push(body.filter);
+      if (body.filter.modalities) return { status: 422, data: { code: "modality_filter_unavailable" } };
+      return { status: 200, data: { items: [] } };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+  });
+  const ask = (modality, anyOf) => explorer.page(new URLSearchParams({
+    q: "port", modality, metadata: JSON.stringify([{ field: "metadata.source_type", any_of: anyOf }]),
+  }));
+  await ask("text", ["image", "rss"]);
+  await ask("image", ["rss", "photo"]);
+  const imageOnly = await ask("text", ["image"]);
+  const textOnly = await ask("image", ["rss"]);
+  assert.deepEqual(searches, [
+    { modalities: ["text"], metadata: [{ field: "metadata.source_type", any_of: ["image", "rss"] }] },
+    { metadata: [{ field: "metadata.source_type", any_of: ["rss"] }] },
+    { modalities: ["image"], metadata: [{ field: "metadata.source_type", any_of: ["rss", "photo"] }] },
+    { metadata: [{ field: "metadata.source_type", any_of: ["photo"] }] },
+    { modalities: ["text"], metadata: [{ field: "metadata.source_type", any_of: ["image"] }] },
+    { modalities: ["image"], metadata: [{ field: "metadata.source_type", any_of: ["rss"] }] },
+  ]);
+  assert.deepEqual([imageOnly.items, textOnly.items], [[], []]);
 });
 
 test("rich hits render Explorer rows, hydrate only legacy hits and fetch manifests on open", async () => {

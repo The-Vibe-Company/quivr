@@ -311,6 +311,57 @@
 .explorer-gallery .empty {
   padding: 48px 24px;
 }
+.explorer-image-strip {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--ex-line);
+  border-radius: var(--ex-radius);
+  background: var(--panel);
+}
+.explorer-image-strip-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin: 0 2px 6px;
+}
+.explorer-image-strip-head h2 {
+  margin: 0;
+  font-size: 14px;
+}
+.explorer-image-strip-count {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--ink-faint);
+  font-size: 11px;
+}
+.explorer-image-strip-head .link-button {
+  margin-inline-start: auto;
+  font-size: 12px;
+}
+.explorer-image-strip .photo-grid {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  padding-bottom: 3px;
+}
+.explorer-image-strip .photo-grid::after,
+.explorer-image-strip :is(.photo-caption, .photo-overlay) {
+  display: none;
+}
+.explorer-image-strip .photo-card {
+  --row: 88px;
+  min-width: 0;
+  flex: 0 0 calc(var(--shape) * var(--row));
+}
+.explorer-image-strip .photo-open {
+  border-radius: calc(var(--ex-radius) - 3px);
+}
+.explorer-image-strip .photo-open:focus-visible {
+  outline-offset: -2px;
+}
 .timeline-loading {
   height: 118px;
 }

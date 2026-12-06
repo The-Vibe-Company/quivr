@@ -42,6 +42,7 @@ const versions = new Recent<VersionDetail>(26, 60_000);
 export const recentExplore = new Recent<{
   page: ExplorePage;
   lead: { byDate?: string; byRank?: string };
+  parallel?: { page?: ExplorePage; elapsedMs: number };
 }>(10, 15_000);
 const pendingRecords = new Map<string, Promise<RecordDetail>>();
 const pendingVersions = new Map<string, Promise<VersionDetail>>();

@@ -685,12 +685,17 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
     const excluded = explorer.excluded?.length ? { excluded_corpora: explorer.excluded } : {};
     if (path === "/demo/explore") {
       const start = Number(url.searchParams.get("cursor") || 0);
-      const listed = explorer.listed.map((id) => find(id)!);
       const searching = !!url.searchParams.get("q")?.trim();
-      const items = (searching ? listed : listed.slice(start, start + 3)).map(exploreItem);
-      const imageQuery = url.searchParams.get("modality") === "image" && searching;
+      const modality = url.searchParams.get("modality");
+      const listed = explorer.listed.map((id) => find(id)!).filter((item) =>
+        !searching || !modality || modality === "all" || (modality === "image" ? !!item.media : !item.media),
+      );
+      const limit = Number(url.searchParams.get("limit") || 50);
+      const items = (searching ? listed.slice(0, limit) : listed.slice(start, start + 3)).map(exploreItem);
+      const imageQuery = modality === "image" && searching;
       return json(route, {
         items,
+        ...(searching && listed.length >= limit ? { bounded: true } : {}),
         next_cursor: !searching && start + 3 < listed.length ? String(start + 3) : undefined,
         ...(url.searchParams.has("q") && explorer.timing ? { timing: explorer.timing } : {}),
         ...(imageQuery && items.length > 0 && explorer.lowConfidence ? { low_confidence: true } : {}),

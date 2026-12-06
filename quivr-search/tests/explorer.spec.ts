@@ -747,10 +747,12 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   const closestNotice = page.getByRole("heading", { name: "Aucune correspondance exacte" });
   await expect(closestNotice).toBeHidden();
   engine.explorer.lowConfidence = true;
+  engine.explorer.timing = { routing: 12.2, encode: 24.4, fuse: 5.4 };
   await page.goto("/?view=explorer&corpora=wires&modality=image&q=quay");
   await expect(closestNotice).toBeVisible();
   await expect(page.getByText("Voici les images les plus proches.")).toBeVisible();
   await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveText([/Harbor at dawn/]);
+  await expect(pills(page).locator(".explorer-timing")).toHaveText("42 ms");
   engine.explorer.lowConfidence = false;
   await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
 
@@ -766,7 +768,10 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   await expect(page).toHaveURL(/modality=text/);
   await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
 
-  // Tout: texts and images together, the mode left out of the address.
+  // Tout browse lists texts and images together.
+  next = listed(page);
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("");
+  expect((await next).has("q")).toBe(false);
   answer(["rec_photo", "rec_wport"]);
   next = listed(page);
   const allCounts = page.waitForRequest((r) => new URL(r.url()).pathname === "/demo/explore/facets");
@@ -777,24 +782,129 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   await expect(page).not.toHaveURL(/modality=/);
   await expect(headlines(page)).toHaveText(["Harbor at dawn", "Port reopens after three-day closure"]);
 
-  // Search timing pill appears when timing is reported without altering the status count.
-  engine.explorer.timing = { routing: 12.2, encode: 24.4, fuse: 5.4 };
-  answer(["rec_photo"]);
-  next = listed(page);
-  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("harbor");
-  await next;
-  await expect(pills(page).getByRole("status")).toHaveText("1 résultat pour « harbor »");
-  await expect(pills(page).locator(".explorer-timing")).toHaveText("42 ms");
-
-  // No horizontal overflow on desktop or mobile, light or dark, and zero CSP violations.
-  for (const scheme of ["light", "dark"] as const) {
-    await page.emulateMedia({ colorScheme: scheme });
-    for (const vp of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
-      await page.setViewportSize(vp);
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
-      expect(overflow, `${scheme} ${vp.width}x${vp.height}`).toBe(false);
-    }
-  }
   cspViolations.push(...(await page.evaluate(() => (window as unknown as { __csp: string[] }).__csp)));
   expect(cspViolations).toEqual([]);
+});
+
+test("Tout lance les recherches en parallèle et présente les images dans un rail", async ({ page }) => {
+  // Enough hits to require scrolling inside the rail even on a desktop.
+  const original = engine.ws.photos.find((photo) => photo.record_id === "rec_photo")!;
+  const extras = Array.from({ length: 15 }, (_, i) => ({
+    ...original, record_id: `rec_example_${i}`, title: `Photo exemple ${i + 1}`,
+  }));
+  engine.ws.photos.push(...extras);
+  answer(["rec_photo", "rec_photo_tram", ...extras.map((photo) => photo.record_id), "rec_wport"]);
+  engine.explorer.timing = { routing: 12.2, encode: 24.4, fuse: 5.4 };
+  let releaseText!: () => void;
+  let releaseImages!: () => void;
+  const text = new Promise<void>((resolve) => { releaseText = resolve; });
+  const images = new Promise<void>((resolve) => { releaseImages = resolve; });
+  await page.route((url) => url.pathname === "/demo/explore" && url.searchParams.has("q"), async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("modality") === "text") await text;
+    if (params.get("modality") === "image" && params.has("limit")) await images;
+    await route.fallback();
+  });
+  const requests: URLSearchParams[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (["/demo/explore", "/demo/explore/search"].includes(url.pathname) && url.searchParams.has("q"))
+      requests.push(url.searchParams);
+  });
+  const strip = page.locator("section.explorer-image-strip");
+  const workspace = page.getByRole("region", { name: "Documents trouvés" });
+  try {
+    await page.goto("/?view=explorer&corpora=wires");
+    await expect(headlines(page).filter({ hasText: "Harbor at dawn" })).toBeVisible();
+    await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("harbor");
+    await expect.poll(() => requests.map((params) => params.get("modality")).sort()).toEqual(["image", "text"]);
+    expect(requests.map((params) => [params.get("q"), params.get("corpora")])).toEqual([
+      ["harbor", "wires"], ["harbor", "wires"],
+    ]);
+    await expect(strip.locator("[aria-busy=true]")).toBeVisible();
+    await expect(headlines(page).filter({ hasText: "Harbor at dawn" })).toHaveCount(0);
+    releaseText();
+    await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Port reopens after three-day closure");
+    await expect(strip.locator("[aria-busy=true]")).toBeVisible();
+  } finally {
+    releaseText();
+    releaseImages();
+  }
+  await expect(strip.getByRole("heading", { name: "Images", exact: true })).toBeVisible();
+  await expect(strip.getByText("16+ images")).toBeVisible();
+  expect((await strip.boundingBox())!.y).toBeLessThan((await workspace.boundingBox())!.y);
+  await expect(workspace.getByRole("combobox", { name: "Trier" })).toBeVisible();
+  await expect(pills(page).getByRole("status")).toHaveText("1 résultat pour « harbor »");
+  await expect(pills(page).locator(".explorer-timing")).toHaveText(/\d+\s*ms/);
+  await expect(pills(page).locator(".explorer-timing")).toHaveAttribute("title", /Textes : routing.*\nImages : routing/);
+
+  let lightBackground = "";
+  for (const scheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    const background = await strip.evaluate((el) => getComputedStyle(el).backgroundColor);
+    if (scheme === "light") lightBackground = background;
+    else expect(background).not.toBe(lightBackground);
+    for (const vp of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(vp);
+      const rail = strip.getByRole("list");
+      expect(await rail.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(vp.width);
+    }
+  }
+
+  const thumbnail = strip.getByRole("button", { name: /Ouvrir l’image : Harbor at dawn/ });
+  await expect.poll(() => thumbnail.locator("img").evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+  await thumbnail.click();
+  const lightbox = page.getByRole("dialog", { name: "Harbor at dawn" });
+  await expect(lightbox.getByRole("button", { name: "Similaires" })).toBeVisible();
+  await lightbox.getByRole("button", { name: "Image suivante" }).click();
+  const nextImage = page.getByRole("dialog", { name: "Morning tram crossing the bridge" });
+  await expect(nextImage).toBeVisible();
+  await nextImage.getByRole("button", { name: "Fermer la visionneuse" }).click();
+  expect(requests.map((params) => params.get("modality")).sort()).toEqual(["image", "text"]);
+
+  await strip.getByRole("button", { name: "Voir toutes les images" }).click();
+  await expect(page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Images" }))
+    .toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveCount(17);
+  await expect(strip).toHaveCount(0);
+  expect(Object.fromEntries(new URL(page.url()).searchParams)).toMatchObject({ q: "harbor", corpora: "wires", modality: "image" });
+  expect(Object.fromEntries(requests.at(-1)!)).toEqual({ q: "harbor", corpora: "wires", modality: "image" });
+
+  await page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Tout" }).click();
+  await thumbnail.click();
+  await lightbox.getByRole("button", { name: "Similaires" }).click();
+  await expect(page.getByRole("list", { name: "Images similaires" })).toBeVisible();
+  expect(engine.imageSearches.at(-1)).toMatchObject({ query_blob_id: "blob_rec_photo", corpora: ["wires"] });
+});
+
+test("Tout gère les recherches sans images ou sans textes", async ({ page }) => {
+  await page.route((url) => url.pathname === "/demo/explore" && url.searchParams.get("modality") === "image" &&
+    url.searchParams.get("q") === "indisponible", (route) =>
+    route.fulfill({ status: 422, json: { code: "modality_filter_unavailable" } }));
+  const strip = page.getByRole("region", { name: "Images trouvées" });
+  const search = page.getByRole("searchbox", { name: "Chercher dans les documents" });
+  const timing = pills(page).locator(".explorer-timing");
+  await page.goto("/?view=explorer&corpora=wires&q=texte");
+  await expect(headlines(page)).toHaveCount(4);
+  await expect(timing).toBeVisible();
+  await expect(strip).toHaveCount(0);
+
+  await search.fill("indisponible");
+  await expect(pills(page).getByRole("status")).toHaveText("4 résultats pour « indisponible »");
+  await expect(timing).toBeVisible();
+  await expect(strip).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  answer(["rec_photo"]);
+  await search.fill("images seules");
+  await expect(strip.getByText("1 image")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Aucun texte pour ces critères." })).toBeVisible();
+
+  answer([]);
+  await search.fill("introuvable");
+  await expect(page.getByRole("heading", { name: "Aucun document pour ces critères." })).toBeVisible();
+  await expect(timing).toBeVisible();
+  await expect(strip).toHaveCount(0);
 });
