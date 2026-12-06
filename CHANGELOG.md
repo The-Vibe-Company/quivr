@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.0](https://github.com/The-Vibe-Company/quivr/compare/v2.22.0...v2.23.0) (2026-12-06)
+
+
+### Features
+
+* **explorer:** search modalities in parallel with image strip in Tout view ([#4336](https://github.com/The-Vibe-Company/quivr/issues/4336)) ([ba0eb0c](https://github.com/The-Vibe-Company/quivr/commit/ba0eb0c0559a2303ce3bde99a5e5e73441cd1021))
+
 ## [2.22.0](https://github.com/The-Vibe-Company/quivr/compare/v2.21.2...v2.22.0) (2026-12-06)
 
 
