@@ -918,18 +918,64 @@ func TestDisplayPayloadSurvivesEmbeddingReplacement(t *testing.T) {
 	if err := store.PublishEmbeddings(ctx, g, batchOrg, embeddings); err != nil {
 		t.Fatal(err)
 	}
-	cs := []content.Candidate{{SegmentID: "segment-000-0", VersionID: "version-000", GenerationID: g.ID}}
+	// A legacy lexical leg returns an unversioned candidate. The display
+	// lookup still binds the payload to the Version ID of its row.
+	cs := []content.Candidate{{SegmentID: "segment-000-0", GenerationID: g.ID}}
 	tenant, err := tenantContext(ctx, g.Collection, batchOrg, "corpus", g.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.loadCandidateDisplay(tenant, g.Collection, batchOrg, cs)
+	store.loadCandidateDisplay(tenant, g.Collection, batchOrg, cs, nil, false)
 	c := cs[0]
 	d := c.DisplayPayload
-	if d == nil || c.Text != "passage 0 of document 0" || d.Title != "Tidal survey" ||
-		string(d.CommonMetadata) != `{"language":"en"}` || d.RecordID != "record-000" ||
-		d.SegmentID != c.SegmentID || d.SegmentationID != "segmentation-000" || d.PartKey != "body" ||
-		d.End != 23 || d.TotalPassages != 1 {
+	if d == nil || !d.Compact || d.VersionID != "version-000" || c.Text != "passage 0 of document 0" ||
+		string(d.CommonMetadata) != `{"language":"en"}` || d.LeadSegmentID != "" {
 		t.Fatalf("published display copy missing or changed: candidate=%+v display=%+v", c, d)
+	}
+}
+
+// A compact hit and its opening passage use the ranked copies when both
+// survive. A missing opening passage costs one text-only read, gated by opt-in.
+func TestLoadCandidateDisplayFetchesLeadsOnDemand(t *testing.T) {
+	g := batchGeneration(true)
+	f := newFakeWeaviate()
+	store := f.store()
+	doc := batchDocuments(t, g, 1, 2, 4, 1)[0]
+	doc.Segmentation.Segments[1].Derivation.Ordinal = 1
+	if err := store.PublishDocuments(t.Context(), g, batchOrg, "corpus", []retrieval.DocumentProjection{doc}); err != nil {
+		t.Fatal(err)
+	}
+	lead := doc.Segmentation.Segments[0]
+	hit := doc.Segmentation.Segments[1]
+	leadRow := itemRow{SegmentID: lead.ID, VersionID: doc.Version.ID, GenerationID: g.ID, Text: lead.Text, compactDisplayRead: true}
+	hitRow := itemRow{SegmentID: hit.ID, VersionID: doc.Version.ID, GenerationID: g.ID, Text: hit.Text,
+		CompactDisplay: `{"l":"segment-000-0"}`, compactDisplayRead: true}
+	for _, tc := range []struct {
+		name             string
+		lead, rankedLead bool
+		calls            int
+		want             string
+	}{
+		{name: "disabled"},
+		{name: "in the result window", lead: true, rankedLead: true, want: lead.Text},
+		{name: "outside the result window", lead: true, calls: 1, want: lead.Text},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.reset()
+			rows := map[displayRowID]itemRow{displayRowKey(hitRow): hitRow}
+			cs := []content.Candidate{hitRow.candidate(false)}
+			if tc.rankedLead {
+				rows[displayRowKey(leadRow)] = leadRow
+				cs = append(cs, leadRow.candidate(false))
+			}
+			store.loadCandidateDisplay(t.Context(), g.Collection, batchOrg, cs, rows, tc.lead)
+			d := cs[0].DisplayPayload
+			if d == nil || d.LeadSegmentID != lead.ID || d.LeadText != tc.want || f.searches != tc.calls {
+				t.Fatalf("display=%+v, reads=%d, want lead text %q and %d reads", d, f.searches, tc.want, tc.calls)
+			}
+			if tc.rankedLead && cs[1].DisplayPayload != nil {
+				t.Fatalf("opening passage without a display copy should hydrate canonically: %+v", cs[1])
+			}
+		})
 	}
 }

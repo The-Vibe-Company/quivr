@@ -168,8 +168,10 @@ func (s *controllableGRPCServer) Search(ctx context.Context, req *pb.SearchReque
 	if s.timeoutTenant != "" && req.GetTenant() == s.timeoutTenant {
 		return nil, status.Error(codes.DeadlineExceeded, "injected tenant timeout")
 	}
-	if slices.Contains(req.GetProperties().GetNonRefProperties(), displayPayload) {
-		return nil, status.Error(codes.Unknown, "no such prop with name 'displayPayload' found in class 'Example' in the schema")
+	for _, field := range []string{displayPayload, compactDisplayProperty} {
+		if slices.Contains(req.GetProperties().GetNonRefProperties(), field) {
+			return nil, status.Error(codes.Unknown, "no such prop with name '"+field+"'")
+		}
 	}
 	if s.entered != nil {
 		select {
@@ -260,19 +262,26 @@ func TestGRPCBreaker(t *testing.T) {
 	}
 
 	const cooldown = 5 * time.Second
-	t.Run("optional display field", func(t *testing.T) {
-		breaker := store.grpcBreaker(t.Context(), "Example", telemetry.OpRead)
-		breaker.threshold, breaker.now = 1, clock
-		store.noteDisplaySchema("Example", true)
-		before := initialServer.hits.Load()
-		rows, err := store.searchRankedPassages(t.Context(), "Example", searchBranch{}, filter{}, 1)
-		if err != nil || len(rows) != 1 || rows[0].SegmentID != "seg-1" || rows[0].Display != "" {
-			t.Fatalf("required-field retry returned %+v: %v", rows, err)
-		}
-		if calls := initialServer.hits.Load() - before; calls != 2 || breaker.State() != breakerClosed {
-			t.Fatalf("optional schema error used %d RPCs with breaker state %v, want two RPCs and a closed breaker", calls, breaker.State())
-		}
-	})
+	for _, field := range []string{displayPayload, compactDisplayProperty} {
+		t.Run(field, func(t *testing.T) {
+			breaker := store.grpcBreaker(t.Context(), "Example", telemetry.OpRead)
+			breaker.threshold, breaker.now = 1, clock
+			if _, err := store.searchRows(t.Context(), "Example", searchBranch{}, filter{}, searchOrder{}, 1, true, false, field); !errors.Is(err, errDisplayUnavailable) || breaker.State() != breakerClosed {
+				t.Fatalf("missing %s returned %v with breaker state %v, want errDisplayUnavailable and a closed breaker", field, err, breaker.State())
+			}
+			store.noteDisplaySchema("Example", field == displayPayload, field == compactDisplayProperty)
+			for _, wantCalls := range []int64{2, 1} {
+				before := initialServer.hits.Load()
+				rows, err := store.searchRankedPassages(t.Context(), "Example", searchBranch{}, filter{}, 1)
+				if err != nil || len(rows) != 1 || rows[0].SegmentID != "seg-1" {
+					t.Fatalf("required-field search returned %+v: %v", rows, err)
+				}
+				if calls := initialServer.hits.Load() - before; calls != wantCalls || breaker.State() != breakerClosed {
+					t.Fatalf("required-field search used %d RPCs with breaker state %v, want %d RPCs and a closed breaker", calls, breaker.State(), wantCalls)
+				}
+			}
+		})
+	}
 	breaker := store.grpcBreaker(t.Context(), "Example", telemetry.OpQuery)
 	breaker.now = clock
 

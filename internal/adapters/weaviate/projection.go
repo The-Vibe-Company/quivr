@@ -881,7 +881,7 @@ func enrichedID(org, generation, segment, payloadSHA string) string {
 	return uuidOf(content.StableID("projection-embedding", org, generation, segment, payloadSHA))
 }
 
-var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, displayPayload, modalityProperty, regionLabelProperty}
+var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, displayPayload, compactDisplayProperty, modalityProperty, regionLabelProperty}
 
 type storedObject struct {
 	Properties map[string]any       `json:"properties"`
@@ -1276,7 +1276,7 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 					tolerated = append(tolerated, catalogIndexed, catalogAcceptedAt)
 				}
 				if !item {
-					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty, displayPayload}
+					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty, displayPayload, compactDisplayProperty}
 				}
 				for _, key := range tolerated {
 					if stored.Properties[key] == nil {
@@ -1367,7 +1367,7 @@ func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, co
 		}
 		object := segmentAnchor(g, org, corpusID, namespace, v, seg, i, texts[i], metadata)
 		if g.ItemKeywordsProjected {
-			display.add(&object, g.ID, v, seg, i)
+			display.add(&object, seg.Segments[i])
 		}
 		objects = append(objects, object)
 	}

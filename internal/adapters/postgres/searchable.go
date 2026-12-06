@@ -1,6 +1,8 @@
 package postgres
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -654,10 +656,14 @@ func hydrationLookupsSQL(response, hot bool) string {
 		leadArg, leadField = ",$8::boolean[]", ",include_lead"
 	}
 	if hot {
+		leadArg += ",$9::boolean[]"
+		leadField += ",compact_metadata_missing"
 		// Older binaries can republish media under the same Version ID.
 		// Their materialized_at update invalidates the cached image flag.
-		outerVersionFields = ",v.has_image_parts"
-		innerVersionFields = ",CASE WHEN v.image_parts_materialized_at=v.materialized_at THEN v.has_image_parts END AS has_image_parts"
+		outerVersionFields = ",v.has_image_parts,v.common_metadata,v.needs_extensions_blob"
+		innerVersionFields = `,CASE WHEN v.image_parts_materialized_at=v.materialized_at THEN v.has_image_parts END AS has_image_parts,
+		    CASE WHEN c.compact_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
+		    c.compact_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob`
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text"
 		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
 		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
@@ -712,7 +718,7 @@ CROSS JOIN LATERAL (SELECT pc.organization,pc.version_id,pc.plugin_id FROM proje
 // hydrationVisibility applies the canonical access predicate to the Record
 // fields from the lookup in located, avoiding a second seek for the same row.
 // leads binds the per-candidate requests ($8) that only hydrateSQL reads.
-func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.Candidate, leads bool) (string, []any) {
+func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.Candidate, leads, hot bool) (string, []any) {
 	args := hydrationArgs(scope, cs)
 	if leads {
 		include := make([]bool, len(cs))
@@ -720,6 +726,14 @@ func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.C
 			include[i] = c.IncludeLead
 		}
 		args = append(args, include)
+	}
+	if hot {
+		missing := make([]bool, len(cs))
+		for i, c := range cs {
+			d := c.DisplayPayload
+			missing[i] = d != nil && d.Compact && len(d.CommonMetadata) == 0
+		}
+		args = append(args, missing)
 	}
 	acl := visibilityPredicate(ctx, &args, "c")
 	return acl, args
@@ -936,7 +950,7 @@ func (s ProjectionStore) RecheckHydration(ctx context.Context, scope corpus.Scop
 	if len(cs) == 0 {
 		return out, nil
 	}
-	acl, args := hydrationVisibility(ctx, scope, cs, false)
+	acl, args := hydrationVisibility(ctx, scope, cs, false, false)
 	rows, err := database(ctx, s.Pool).Query(ctx, recheckSQL+acl, args...)
 	if err != nil {
 		return nil, err
@@ -1029,7 +1043,7 @@ var hotHydrateHeadSQL = hydrationLookupsSQL(false, true) + `, hits AS MATERIALIZ
 const hotHydrateTailSQL = `
 )
 SELECT c.n,c.corpus_id,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
- c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),coalesce(seg.segment_count,0),
+ c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,c.needs_extensions_blob,coalesce(seg.segment_count,0),
  c.ordinal,c.source_ranges,c.source_separator,
  c.simple_text AND CASE WHEN c.has_image_parts IS FALSE THEN true ELSE NOT EXISTS (
   SELECT 1 FROM (
@@ -1108,7 +1122,7 @@ func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scop
 }
 
 func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, []int, error) {
-	acl, args := hydrationVisibility(ctx, scope, cs, true)
+	acl, args := hydrationVisibility(ctx, scope, cs, true, true)
 	rows, err := database(ctx, s.Pool).Query(ctx, hotHydrateHeadSQL+acl+hotHydrateTailSQL, args...)
 	if err != nil {
 		return nil, nil, err
@@ -1119,12 +1133,13 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 	for rows.Next() {
 		var n, sourceRanges int
 		var corpusID, leadID, leadDigest string
-		var simpleText bool
+		var simpleText, needsExtensionsBlob bool
+		var commonMetadata []byte
 		var l content.Located
 		h := &l.Hydrated
 		p := &h.Segment
 		if err := rows.Scan(&n, &corpusID, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
-			&p.PartKey, &p.Start, &p.End, &h.Title, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText,
+			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText,
 			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest); err != nil {
 			return nil, nil, err
 		}
@@ -1134,7 +1149,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			continue
 		}
 		d := c.DisplayPayload
-		if !simpleText || sourceRanges > 1 || !matchesDisplay(c, h) {
+		if !simpleText || sourceRanges > 1 || needsExtensionsBlob || !matchesDisplay(c, h) {
 			fallback = append(fallback, i)
 			continue
 		}
@@ -1151,7 +1166,11 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		h.Availability = content.Availability{State: "retrieval_ready", Current: true, Searchable: true}
 		// The fenced identities bind this display metadata to the immutable
 		// Version. Only canonical records and coverage authorize serving.
-		h.CommonMetadata = d.CommonMetadata
+		if !d.Compact || len(d.CommonMetadata) > 0 {
+			h.CommonMetadata = d.CommonMetadata
+		} else {
+			h.CommonMetadata = commonMetadataObject(commonMetadata)
+		}
 		p.ID, p.Text = c.SegmentID, c.Text
 		if sourceRanges == 1 {
 			r := content.SourceRange{PartKey: p.PartKey, Start: p.Start, End: p.End}
@@ -1167,10 +1186,26 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 func matchesDisplay(c content.Candidate, h *content.Hydrated) bool {
 	d := c.DisplayPayload
 	p := &h.Segment
-	return d != nil && d.GenerationID == c.GenerationID && d.SegmentID == c.SegmentID &&
+	if d == nil {
+		return false
+	}
+	if d.Compact {
+		// Legacy lexical legs do not return a Version ID during ranking.
+		// The later display read carries it from the same row as the text.
+		return cmp.Or(c.VersionID, d.VersionID) == h.VersionID && content.VerifiesPassage(c.Text, h.TextSHA256)
+	}
+	return d.GenerationID == c.GenerationID && d.SegmentID == c.SegmentID &&
 		d.VersionID == h.VersionID && d.RecordID == h.RecordID && d.SegmentationID == h.SegmentationID &&
 		d.PartKey == p.PartKey && d.Start == p.Start && d.End == p.End && d.Ordinal == p.Derivation.Ordinal &&
 		d.TotalPassages == h.TotalPassages && d.Region == nil && content.VerifiesPassage(c.Text, h.TextSHA256)
+}
+
+func commonMetadataObject(data []byte) json.RawMessage {
+	data = bytes.TrimSpace(data)
+	if len(data) > 0 && data[0] == '{' && string(data) != "{}" {
+		return data
+	}
+	return nil
 }
 
 // hydrateSnapshotBeginSQL opens a shard's transaction: REPEATABLE READ reads
@@ -1377,7 +1412,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 	if len(cs) == 0 {
 		return out, nil
 	}
-	acl, args := hydrationVisibility(ctx, scope, cs, true)
+	acl, args := hydrationVisibility(ctx, scope, cs, true, false)
 	rows, err := db.Query(ctx, hydrateSQL(acl), args...)
 	if err != nil {
 		return nil, err
@@ -1406,9 +1441,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		if err = json.Unmarshal(derivation, &h.Segment.Derivation); err != nil {
 			return nil, err
 		}
-		if len(commonMetadata) > 0 && commonMetadata[0] == '{' && string(commonMetadata) != "{}" {
-			h.CommonMetadata = commonMetadata
-		}
+		h.CommonMetadata = commonMetadataObject(commonMetadata)
 		if !scope.Contains(corpusID) {
 			continue
 		}

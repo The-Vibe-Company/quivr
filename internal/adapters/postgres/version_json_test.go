@@ -229,7 +229,13 @@ func TestVersionMetadataOffload(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidates := []content.Candidate{{SegmentID: segment.ID, VersionID: legacy.VersionID, GenerationID: generation.ID}}
-	hydrate := func() content.Hydrated {
+	compactCandidate := candidates[0]
+	compactCandidate.Text = "A ferry"
+	compactCandidate.DisplayPayload = &content.DisplayPayload{Compact: true, VersionID: legacy.VersionID}
+	if got, err := projection.Hydrate(ctx, scope, []content.Candidate{compactCandidate}); err != nil || len(got) != 1 || !got[0].VerifiedText {
+		t.Fatalf("compact candidate with inline metadata should use hot hydration: %+v, %v", got, err)
+	}
+	hydrate := func(candidates []content.Candidate) content.Hydrated {
 		t.Helper()
 		got, err := service.Hydrate(ctx, scope, candidates)
 		if err != nil || len(got) != 1 || got[0].Segment.Text != "A ferry" {
@@ -237,7 +243,7 @@ func TestVersionMetadataOffload(t *testing.T) {
 		}
 		return got[0]
 	}
-	inlineMetadata := hydrate().CommonMetadata
+	inlineMetadata := hydrate(candidates).CommonMetadata
 	if !bytes.Contains(inlineMetadata, []byte(`"en"`)) {
 		t.Fatalf("missing inline common metadata: %s", inlineMetadata)
 	}
@@ -308,13 +314,16 @@ func TestVersionMetadataOffload(t *testing.T) {
 	if got := get(legacy); !bytes.Equal(got, inline) {
 		t.Fatalf("offload changed Version JSON\ninline: %s\noffloaded: %s", inline, got)
 	}
-	gotMetadata := hydrate().CommonMetadata
+	gotMetadata := hydrate(candidates).CommonMetadata
 	var inlineCompact, gotCompact bytes.Buffer
 	if err := json.Compact(&inlineCompact, inlineMetadata); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Compact(&gotCompact, gotMetadata); err != nil || !bytes.Equal(inlineCompact.Bytes(), gotCompact.Bytes()) {
 		t.Fatalf("offload changed common metadata: inline=%s offloaded=%s err=%v", inlineMetadata, gotMetadata, err)
+	}
+	if got := hydrate([]content.Candidate{compactCandidate}).CommonMetadata; !bytes.Equal(got, gotMetadata) {
+		t.Fatalf("compact display without metadata lost the extensions Blob: got %s, want %s", got, gotMetadata)
 	}
 	evaluator := EvaluationStore{Pool: pool, Blobs: blobs}
 	m, err := evaluator.RecordMetadata(ctx, org, legacy.RecordID, legacy.VersionID)

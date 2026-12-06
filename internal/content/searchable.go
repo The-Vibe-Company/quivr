@@ -360,6 +360,10 @@ type Candidate struct {
 // DisplayPayload is an immutable projection copy. Only canonical hydration
 // can authorize its use and verify the passage and any requested lead.
 type DisplayPayload struct {
+	// Compact copies omit segment, generation and record identities plus structural metadata;
+	// they keep VersionID. Hydration takes those facts from the authorized segment and
+	// verifies both texts. json:"-" keeps stored JSON from setting Compact.
+	Compact        bool            `json:"-"`
 	GenerationID   string          `json:"generationId"`
 	VersionID      string          `json:"versionId"`
 	SegmentationID string          `json:"segmentationId"`

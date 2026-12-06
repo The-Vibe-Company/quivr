@@ -1179,7 +1179,7 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		}
 		text = normalized
 	}
-	pq := Request{EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces, Modalities: q.Modalities, Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs, GroupBy: c.GroupBy, Space: c.Space, Field: c.EffectiveField(), Limit: c.K}
+	pq := Request{EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces, Modalities: q.Modalities, Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs, GroupBy: c.GroupBy, IncludeLead: c.IncludeLead, Space: c.Space, Field: c.EffectiveField(), Limit: c.K}
 	switch c.Primitive {
 	case plugins.PrimitiveBM25:
 		pq.Mode, pq.Space = "lexical", ""

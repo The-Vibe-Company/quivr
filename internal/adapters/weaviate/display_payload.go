@@ -3,30 +3,31 @@ package weaviate
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
 
-const displayPayload = "displayPayload"
+const (
+	displayPayload         = "displayPayload"
+	compactDisplayProperty = "compactDisplayPayload"
+)
 
-func displayPayloadProperty() map[string]any {
-	// Weaviate only builds null-state and length indexes for searchable
-	// or filterable properties, even when a collection enables them.
-	return map[string]any{
-		"name": displayPayload, "dataType": []string{"text"},
-		"indexSearchable": false, "indexFilterable": false, "indexRangeFilters": false,
-	}
+type compactDisplayPayload struct {
+	CommonMetadata json.RawMessage `json:"cm,omitempty"`
+	LeadSegmentID  string          `json:"l,omitempty"`
 }
 
 type segmentDisplay struct {
-	title    string
 	metadata json.RawMessage
 	lead     content.Segment
 }
 
 func newSegmentDisplay(v content.Version, seg content.Segmentation) segmentDisplay {
-	d := segmentDisplay{title: content.Title(content.Command{Manifest: &v.Manifest})}
+	var d segmentDisplay
 	if data := v.Extensions[content.CommonMetadataNamespace].Data; len(data) > 0 {
 		d.metadata, _ = json.Marshal(data)
 	}
@@ -42,65 +43,100 @@ func newSegmentDisplay(v content.Version, seg content.Segmentation) segmentDispl
 	return d
 }
 
-func (d segmentDisplay) add(object *projectionObject, generationID string, v content.Version, seg content.Segmentation, i int) {
-	p := seg.Segments[i]
-	payload := content.DisplayPayload{
-		GenerationID: generationID, VersionID: v.ID, SegmentationID: seg.ID,
-		RecordID: v.RecordID, SegmentID: p.ID, Title: d.title, CommonMetadata: d.metadata,
-		Ordinal: p.Derivation.Ordinal, TotalPassages: len(seg.Segments), PartKey: p.PartKey,
-		Start: p.Start, End: p.End, Region: p.Derivation.Region,
+func (d segmentDisplay) add(object *projectionObject, p content.Segment) {
+	payload := compactDisplayPayload{CommonMetadata: d.metadata}
+	if p.Derivation.Ordinal > 0 && p.ID != d.lead.ID {
+		payload.LeadSegmentID = d.lead.ID
 	}
-	if p.ID != d.lead.ID {
-		payload.LeadSegmentID, payload.LeadText = d.lead.ID, d.lead.Text
+	if len(payload.CommonMetadata) == 0 && payload.LeadSegmentID == "" {
+		return
 	}
 	if raw, err := json.Marshal(payload); err == nil {
-		object.Properties[displayPayload] = string(raw)
+		object.Properties[compactDisplayProperty] = string(raw)
 	}
 }
 
+func markCompactDisplayRead(rows []itemRow, fields []string) []itemRow {
+	if slices.Contains(fields, compactDisplayProperty) {
+		for i := range rows {
+			rows[i].compactDisplayRead = true
+		}
+	}
+	return rows
+}
+
+func (r itemRow) rememberDisplay(rows map[displayRowID]itemRow) {
+	if r.hasDisplay() {
+		rows[displayRowKey(r)] = r
+	}
+}
+
+func (r itemRow) hasDisplay() bool {
+	return r.Display != "" || r.CompactDisplay != "" || r.compactDisplayRead
+}
+
 func (r itemRow) attachDisplay(c *content.Candidate) {
-	if r.Display == "" || (c.VersionID != "" && c.VersionID != r.VersionID) {
+	if !r.hasDisplay() || r.SegmentID != c.SegmentID || r.GenerationID != c.GenerationID ||
+		(c.VersionID != "" && c.VersionID != r.VersionID) {
 		return
 	}
+	if r.CompactDisplay != "" {
+		var payload compactDisplayPayload
+		if json.Unmarshal([]byte(r.CompactDisplay), &payload) == nil {
+			c.DisplayPayload = &content.DisplayPayload{
+				Compact: true, VersionID: r.VersionID, CommonMetadata: payload.CommonMetadata, LeadSegmentID: payload.LeadSegmentID,
+			}
+			c.Text = r.Text
+			return
+		}
+	}
 	var payload content.DisplayPayload
-	if json.Unmarshal([]byte(r.Display), &payload) == nil {
+	if r.Display != "" && json.Unmarshal([]byte(r.Display), &payload) == nil {
 		c.DisplayPayload, c.Text = &payload, r.Text
 	}
 }
 
 const displayReadBatch = 128
 
+var errDisplayUnavailable = errors.New("projection display property unavailable")
+
 // Read the display copy in the ranked reply when its window is small.
 func (s *Store) searchRankedPassages(ctx context.Context, collection string, branch searchBranch, where filter, depth int) ([]itemRow, error) {
-	if depth <= displayReadBatch && s.hasProperties(collection, []string{displayPayload}) {
-		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false, true)
+	if fields := s.cachedDisplayFields(collection); depth <= displayReadBatch && len(fields) > 0 {
+		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false, fields...)
 		if err == nil || err == errGroupByUnavailable || ctx.Err() != nil {
 			return rows, err
 		}
 		// A reader may still be reaching a replica with the previous schema.
-		// Repeat the ranked query with mandatory properties under the same deadline.
 	}
 	return s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false)
 }
 
 func (s *Store) ensureDisplaySchema(ctx context.Context, collection string) error {
-	return s.ensurePropertiesLazy(ctx, collection, []string{displayPayload}, func() []map[string]any {
-		return []map[string]any{displayPayloadProperty()}
+	return s.ensurePropertiesLazy(ctx, collection, []string{compactDisplayProperty}, func() []map[string]any {
+		// The display copy does not participate in ranking or filtering.
+		return []map[string]any{{
+			"name": compactDisplayProperty, "dataType": []string{"text"},
+			"indexSearchable": false, "indexFilterable": false, "indexRangeFilters": false,
+		}}
 	})
 }
 
 const displaySchemaRefresh = 30 * time.Second
 
-// Writers reconcile the additive property. Search processes can outlive a
-// worker deployment, so remember an absent property only for a bounded time.
-func (s *Store) noteDisplaySchema(collection string, present bool) {
+func (s *Store) noteDisplaySchema(collection string, legacy, compact bool) {
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
-	if present {
+	if legacy || compact {
 		if s.metadataProperties == nil {
 			s.metadataProperties = make(map[string]bool)
 		}
-		s.metadataProperties[collection+"/"+displayPayload] = true
+		if legacy {
+			s.metadataProperties[collection+"/"+displayPayload] = true
+		}
+		if compact {
+			s.metadataProperties[collection+"/"+compactDisplayProperty] = true
+		}
 		delete(s.displaySchemaProbe, collection)
 		return
 	}
@@ -114,9 +150,42 @@ func (s *Store) scheduleDisplayProbe(collection string, now time.Time) {
 	s.displaySchemaProbe[collection] = now.Add(displaySchemaRefresh)
 }
 
-func (s *Store) displayAvailable(ctx context.Context, collection string) bool {
+func (s *Store) invalidateDisplaySchema(collection string) {
 	s.metadataMu.Lock()
-	if s.metadataProperties[collection+"/"+displayPayload] {
+	defer s.metadataMu.Unlock()
+	delete(s.metadataProperties, collection+"/"+compactDisplayProperty)
+	delete(s.metadataProperties, collection+"/"+displayPayload)
+	// A schema read can reach a different replica than Search. Back off
+	// before probing so subsequent searches can use the required fields.
+	s.scheduleDisplayProbe(collection, time.Now())
+}
+
+func (s *Store) cachedDisplayFields(collection string) []string {
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	var fields []string
+	for _, field := range [...]string{compactDisplayProperty, displayPayload} {
+		if s.metadataProperties[collection+"/"+field] {
+			fields = append(fields, field)
+		}
+	}
+	return fields
+}
+
+func (s *Store) displayAvailable(ctx context.Context, collection string) bool {
+	if len(s.cachedDisplayFields(collection)) > 0 {
+		return true
+	}
+	return s.probeDisplaySchema(ctx, collection, false)
+}
+
+// Probe a known legacy schema only when a display read comes back empty.
+// This also lets a long-lived reader follow an additive writer rollout.
+func (s *Store) probeDisplaySchema(ctx context.Context, collection string, missingLegacy bool) bool {
+	s.metadataMu.Lock()
+	compact := s.metadataProperties[collection+"/"+compactDisplayProperty]
+	legacy := s.metadataProperties[collection+"/"+displayPayload]
+	if compact || (legacy && !missingLegacy) {
 		s.metadataMu.Unlock()
 		return true
 	}
@@ -133,55 +202,200 @@ func (s *Store) displayAvailable(ctx context.Context, collection string) bool {
 		return false
 	}
 	for _, prop := range schema.Properties {
-		if prop.Name == displayPayload {
-			s.noteDisplaySchema(collection, true)
-			return true
-		}
+		legacy = legacy || prop.Name == displayPayload
+		compact = compact || prop.Name == compactDisplayProperty
 	}
-	return false
+	if !missingLegacy || compact {
+		s.noteDisplaySchema(collection, legacy, compact)
+	}
+	return compact || (legacy && !missingLegacy)
 }
 
-// loadCandidateDisplay reads only the ranked candidates, after the broad
-// passage scans and fusion. An absent or unreadable copy leaves the candidate
-// eligible for the canonical hydration path.
-func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string, candidates []content.Candidate) {
-	for start := 0; start < len(candidates); start += displayReadBatch {
-		batch := candidates[start:min(start+displayReadBatch, len(candidates))]
-		ids := make([]string, 0, len(batch))
+// A replay may find either format or a segment written before display
+// projection existed. Verify the compact copy whenever the object has one.
+func replayDisplayProperties(stored, want map[string]any) map[string]any {
+	for _, property := range [...]string{displayPayload, compactDisplayProperty} {
+		if stored[property] == nil && want[property] != nil {
+			want = maps.Clone(want)
+			delete(want, property)
+		}
+	}
+	return want
+}
+
+type displayRowID struct {
+	candidateID
+	versionID string
+}
+
+func displayRowKey(r itemRow) displayRowID {
+	return displayRowID{rowCandidateKey(r, false), r.VersionID}
+}
+
+func displayCandidateKey(c content.Candidate, segmentID string) displayRowID {
+	version := c.VersionID
+	if version == "" && c.DisplayPayload != nil {
+		version = c.DisplayPayload.VersionID
+	}
+	return displayRowID{candidateID{c.GenerationID, segmentID}, version}
+}
+
+func copyDisplayLeads(candidates []content.Candidate, rows map[displayRowID]itemRow) {
+	for i := range candidates {
+		c := &candidates[i]
+		d := c.DisplayPayload
+		if d != nil && d.Compact && d.LeadSegmentID != "" {
+			d.LeadText = rows[displayCandidateKey(*c, d.LeadSegmentID)].Text
+		}
+	}
+}
+
+func displayIDs(candidates []content.Candidate, rows map[displayRowID]itemRow, leads bool) []displayRowID {
+	var ids []displayRowID
+	for _, c := range candidates {
+		if leads {
+			if d := c.DisplayPayload; d != nil && d.Compact && d.LeadSegmentID != "" && d.LeadText == "" {
+				ids = append(ids, displayCandidateKey(c, d.LeadSegmentID))
+			}
+		} else if c.DisplayPayload == nil {
+			ids = append(ids, displayCandidateKey(c, c.SegmentID))
+		}
+	}
+	return slices.DeleteFunc(ids, func(id displayRowID) bool { return rows[id].Text != "" })
+}
+
+func (s *Store) readDisplayRows(ctx context.Context, collection, org string, ids []displayRowID, fields []string, into map[displayRowID]itemRow) {
+	for start := 0; start < len(ids); start += displayReadBatch {
+		batch := ids[start:min(start+displayReadBatch, len(ids))]
+		segments := make([]string, 0, len(batch))
 		generations := make([]string, 0, len(batch))
-		seen := make(map[string]bool)
-		for _, c := range batch {
-			if c.DisplayPayload != nil {
-				continue
+		seenSegments, seenGenerations := map[string]bool{}, map[string]bool{}
+		var unversioned map[candidateID]bool
+		for _, id := range batch {
+			if id.versionID == "" {
+				if unversioned == nil {
+					unversioned = make(map[candidateID]bool)
+				}
+				unversioned[id.candidateID] = true
 			}
-			ids = append(ids, c.SegmentID)
-			if !seen[c.GenerationID] {
-				generations = append(generations, c.GenerationID)
-				seen[c.GenerationID] = true
+			if !seenSegments[id.id] {
+				segments = append(segments, id.id)
+				seenSegments[id.id] = true
+			}
+			if !seenGenerations[id.generationID] {
+				generations = append(generations, id.generationID)
+				seenGenerations[id.generationID] = true
 			}
 		}
-		if len(ids) == 0 {
-			continue
-		}
-		where := and(containsAny("segmentId", ids), equal(itemKind, segmentKind))
+		where := and(containsAny("segmentId", segments), equal(itemKind, segmentKind))
 		if tenantFrom(ctx) == "" {
 			where = and(where, equal("organization", org), containsAny("generationId", generations))
 		}
-		rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(ids), true, true, true)
+		rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(batch), true, true, fields...)
+		if err != nil && ctx.Err() == nil && len(fields) == 2 {
+			rows, err = s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(batch), true, true, displayPayload)
+		}
 		if err != nil {
 			continue
 		}
-		copies := make(map[candidateID]itemRow, len(rows))
 		for _, r := range rows {
-			if r.Display != "" {
-				copies[rowCandidateKey(r, false)] = r
-			}
-		}
-		for i := range batch {
-			c := &batch[i]
-			if c.DisplayPayload == nil {
-				copies[candidateKey(*c, false)].attachDisplay(c)
+			key := displayRowKey(r)
+			into[key] = r
+			if unversioned[key.candidateID] {
+				into[displayRowID{candidateID: key.candidateID}] = r
 			}
 		}
 	}
+}
+
+// Attach display only for the final candidate window. Reuse rows already
+// returned by ranking or a display read before requesting missing leads.
+func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string, candidates []content.Candidate, rankedRows map[displayRowID]itemRow, includeLead bool) {
+	rows := make(map[displayRowID]itemRow, len(candidates))
+	for i := range candidates {
+		c := &candidates[i]
+		key := displayCandidateKey(*c, c.SegmentID)
+		if r, ok := rankedRows[key]; ok {
+			r.attachDisplay(c)
+			// An empty compact field still leaves usable text for another hit's lead.
+			if c.DisplayPayload != nil || (r.compactDisplayRead && r.CompactDisplay == "") {
+				rows[key] = r
+			}
+		}
+	}
+	if includeLead {
+		copyDisplayLeads(candidates, rows)
+	}
+	fields := s.cachedDisplayFields(collection)
+	ids := displayIDs(candidates, rows, false)
+	if len(ids) > 0 {
+		if includeLead {
+			ids = append(ids, displayIDs(candidates, rows, true)...)
+		}
+		s.readDisplayRows(ctx, collection, org, ids, fields, rows)
+		if slices.Equal(fields, []string{displayPayload}) {
+			for _, id := range ids {
+				if r := rows[id]; r.Text != "" && r.Display == "" && s.probeDisplaySchema(ctx, collection, true) {
+					s.readDisplayRows(ctx, collection, org, ids, s.cachedDisplayFields(collection), rows)
+					break
+				}
+			}
+		}
+		for i := range candidates {
+			c := &candidates[i]
+			if c.DisplayPayload == nil {
+				rows[displayCandidateKey(*c, c.SegmentID)].attachDisplay(c)
+			}
+		}
+	}
+	if includeLead {
+		copyDisplayLeads(candidates, rows)
+		for _, id := range displayIDs(candidates, rows, true) {
+			if r, ok := rankedRows[id]; ok {
+				rows[id] = r
+			}
+		}
+		missing := displayIDs(candidates, rows, true)
+		if len(missing) > 0 {
+			s.readDisplayRows(ctx, collection, org, missing, nil, rows)
+		}
+		copyDisplayLeads(candidates, rows)
+	}
+}
+
+// A complete small window needs neither the server's segment-ID sort nor
+// another request for ambiguous passages. A full or duplicate window must
+// use the canonical sorted scan, whose cutoff affects passage selection.
+func (s *Store) smallSparsePassageWindow(ctx context.Context, collection string, where filter, versions, limit int) ([]itemRow, bool) {
+	const maxInlineVersions = 64
+	if versions > maxInlineVersions || s.grpc == nil {
+		return nil, false
+	}
+	fields := s.cachedDisplayFields(collection)
+	if !slices.Contains(fields, compactDisplayProperty) {
+		return nil, false
+	}
+	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, limit, true, true, fields...)
+	if err != nil || len(rows) >= limit {
+		return nil, false
+	}
+	seen := make(map[candidateID]struct{}, len(rows))
+	for _, r := range rows {
+		key := rowCandidateKey(r, false)
+		if _, dup := seen[key]; dup {
+			return nil, false
+		}
+		seen[key] = struct{}{}
+	}
+	return rows, true
+}
+
+func (s *Store) searchPassageText(ctx context.Context, collection string, where filter, order searchOrder, limit int) ([]itemRow, error) {
+	if fields := s.cachedDisplayFields(collection); slices.Contains(fields, compactDisplayProperty) {
+		rows, err := s.searchRows(ctx, collection, searchBranch{}, where, order, limit, true, true, fields...)
+		if err == nil || ctx.Err() != nil {
+			return rows, err
+		}
+	}
+	return s.searchRows(ctx, collection, searchBranch{}, where, order, limit, true, true)
 }

@@ -314,7 +314,8 @@ func TestGRPCLatencyProfile(t *testing.T) {
 		if got := h.fake.groupedCalls.Load() - groupedBefore; got != int64(conc*perWorker) {
 			t.Fatalf("conc=%d grouped gRPC calls = %d, want one per search", conc, got)
 		}
-		wantCalls := int64(conc * perWorker * 4)
+		// Two keyword copies and one grouped dense search cover every item.
+		wantCalls := int64(conc * perWorker * 3)
 		if res.grpcCalls != wantCalls {
 			t.Fatalf("conc=%d grpc calls = %d, want %d", conc, res.grpcCalls, wantCalls)
 		}
