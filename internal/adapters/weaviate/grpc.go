@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -465,6 +466,10 @@ func (s *Store) grpcSearch(ctx context.Context, request *pb.SearchRequest, opera
 	reply, callErr := s.grpc.Search(rpcCtx, request, grpc.MaxCallRecvMsgSize(responseLimit))
 	if callErr != nil {
 		classified, tripBreaker := classifyGRPCError(ctx, rpcCtx, callErr)
+		fields := request.GetProperties().GetNonRefProperties()
+		if errors.Is(classified, errDisplayUnavailable) && (slices.Contains(fields, compactDisplayProperty) || slices.Contains(fields, displayPayload)) {
+			s.invalidateDisplaySchema(request.Collection)
+		}
 		if breaker != nil {
 			if tripBreaker {
 				breaker.RecordFailure(isProbe)

@@ -80,9 +80,9 @@ func (r itemRow) attachDisplay(c *content.Candidate) {
 		(c.VersionID != "" && c.VersionID != r.VersionID) {
 		return
 	}
-	if r.CompactDisplay != "" || (r.Display == "" && r.compactDisplayRead) {
+	if r.CompactDisplay != "" {
 		var payload compactDisplayPayload
-		if r.CompactDisplay == "" || json.Unmarshal([]byte(r.CompactDisplay), &payload) == nil {
+		if json.Unmarshal([]byte(r.CompactDisplay), &payload) == nil {
 			c.DisplayPayload = &content.DisplayPayload{
 				Compact: true, VersionID: r.VersionID, CommonMetadata: payload.CommonMetadata, LeadSegmentID: payload.LeadSegmentID,
 			}
@@ -148,6 +148,16 @@ func (s *Store) scheduleDisplayProbe(collection string, now time.Time) {
 		s.displaySchemaProbe = make(map[string]time.Time)
 	}
 	s.displaySchemaProbe[collection] = now.Add(displaySchemaRefresh)
+}
+
+func (s *Store) invalidateDisplaySchema(collection string) {
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	delete(s.metadataProperties, collection+"/"+compactDisplayProperty)
+	delete(s.metadataProperties, collection+"/"+displayPayload)
+	// A schema read can reach a different replica than Search. Back off
+	// before probing so subsequent searches can use the required fields.
+	s.scheduleDisplayProbe(collection, time.Now())
 }
 
 func (s *Store) cachedDisplayFields(collection string) []string {
@@ -307,7 +317,8 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 		key := displayCandidateKey(*c, c.SegmentID)
 		if r, ok := rankedRows[key]; ok {
 			r.attachDisplay(c)
-			if c.DisplayPayload != nil {
+			// An empty compact field still leaves usable text for another hit's lead.
+			if c.DisplayPayload != nil || (r.compactDisplayRead && r.CompactDisplay == "") {
 				rows[key] = r
 			}
 		}

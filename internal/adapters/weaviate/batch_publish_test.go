@@ -973,8 +973,8 @@ func TestLoadCandidateDisplayFetchesLeadsOnDemand(t *testing.T) {
 			if d == nil || d.LeadSegmentID != lead.ID || d.LeadText != tc.want || f.searches != tc.calls {
 				t.Fatalf("display=%+v, reads=%d, want lead text %q and %d reads", d, f.searches, tc.want, tc.calls)
 			}
-			if tc.rankedLead && (cs[1].DisplayPayload == nil || cs[1].Text != lead.Text) {
-				t.Fatalf("omitted compact copy lost the opening passage: %+v", cs[1])
+			if tc.rankedLead && cs[1].DisplayPayload != nil {
+				t.Fatalf("opening passage without a display copy should hydrate canonically: %+v", cs[1])
 			}
 		})
 	}

@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -659,8 +660,10 @@ func hydrationLookupsSQL(response, hot bool) string {
 		leadField += ",compact_metadata_missing"
 		// Older binaries can republish media under the same Version ID.
 		// Their materialized_at update invalidates the cached image flag.
-		outerVersionFields = ",v.has_image_parts,v.common_metadata"
-		innerVersionFields = ",CASE WHEN v.image_parts_materialized_at=v.materialized_at THEN v.has_image_parts END AS has_image_parts,CASE WHEN c.compact_metadata_missing THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata"
+		outerVersionFields = ",v.has_image_parts,v.common_metadata,v.needs_extensions_blob"
+		innerVersionFields = `,CASE WHEN v.image_parts_materialized_at=v.materialized_at THEN v.has_image_parts END AS has_image_parts,
+		    CASE WHEN c.compact_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
+		    c.compact_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob`
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text"
 		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
 		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
@@ -1040,7 +1043,7 @@ var hotHydrateHeadSQL = hydrationLookupsSQL(false, true) + `, hits AS MATERIALIZ
 const hotHydrateTailSQL = `
 )
 SELECT c.n,c.corpus_id,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
- c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,coalesce(seg.segment_count,0),
+ c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,c.needs_extensions_blob,coalesce(seg.segment_count,0),
  c.ordinal,c.source_ranges,c.source_separator,
  c.simple_text AND CASE WHEN c.has_image_parts IS FALSE THEN true ELSE NOT EXISTS (
   SELECT 1 FROM (
@@ -1130,12 +1133,13 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 	for rows.Next() {
 		var n, sourceRanges int
 		var corpusID, leadID, leadDigest string
-		var simpleText bool
+		var simpleText, needsExtensionsBlob bool
+		var commonMetadata []byte
 		var l content.Located
 		h := &l.Hydrated
 		p := &h.Segment
 		if err := rows.Scan(&n, &corpusID, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
-			&p.PartKey, &p.Start, &p.End, &h.Title, &h.CommonMetadata, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText,
+			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText,
 			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest); err != nil {
 			return nil, nil, err
 		}
@@ -1145,7 +1149,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			continue
 		}
 		d := c.DisplayPayload
-		if !simpleText || sourceRanges > 1 || !matchesDisplay(c, h) {
+		if !simpleText || sourceRanges > 1 || needsExtensionsBlob || !matchesDisplay(c, h) {
 			fallback = append(fallback, i)
 			continue
 		}
@@ -1164,6 +1168,8 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		// Version. Only canonical records and coverage authorize serving.
 		if !d.Compact || len(d.CommonMetadata) > 0 {
 			h.CommonMetadata = d.CommonMetadata
+		} else {
+			h.CommonMetadata = commonMetadataObject(commonMetadata)
 		}
 		p.ID, p.Text = c.SegmentID, c.Text
 		if sourceRanges == 1 {
@@ -1192,6 +1198,14 @@ func matchesDisplay(c content.Candidate, h *content.Hydrated) bool {
 		d.VersionID == h.VersionID && d.RecordID == h.RecordID && d.SegmentationID == h.SegmentationID &&
 		d.PartKey == p.PartKey && d.Start == p.Start && d.End == p.End && d.Ordinal == p.Derivation.Ordinal &&
 		d.TotalPassages == h.TotalPassages && d.Region == nil && content.VerifiesPassage(c.Text, h.TextSHA256)
+}
+
+func commonMetadataObject(data []byte) json.RawMessage {
+	data = bytes.TrimSpace(data)
+	if len(data) > 0 && data[0] == '{' && string(data) != "{}" {
+		return data
+	}
+	return nil
 }
 
 // hydrateSnapshotBeginSQL opens a shard's transaction: REPEATABLE READ reads
@@ -1427,9 +1441,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		if err = json.Unmarshal(derivation, &h.Segment.Derivation); err != nil {
 			return nil, err
 		}
-		if len(commonMetadata) > 0 && commonMetadata[0] == '{' && string(commonMetadata) != "{}" {
-			h.CommonMetadata = commonMetadata
-		}
+		h.CommonMetadata = commonMetadataObject(commonMetadata)
 		if !scope.Contains(corpusID) {
 			continue
 		}

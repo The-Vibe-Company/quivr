@@ -482,6 +482,18 @@ func TestHotFenceHydration(t *testing.T) {
 	if trace.n.Load() != 1 {
 		t.Fatalf("compact hot hydration used %d PG queries, want 1", trace.n.Load())
 	}
+	setMetadata := func(data string) {
+		exec(`UPDATE record_versions SET extensions=jsonb_set(extensions,'{quivr.metadata,data}',$3::jsonb)
+		 WHERE organization=$1 AND id=$2`, f.org, versionID, data)
+	}
+	for _, data := range []string{`{}`, `[]`} {
+		setMetadata(data)
+		got, err := hydrate(compact)
+		if err != nil || len(got) != 1 || len(got[0].CommonMetadata) != 0 || metrics.gets.Load() != 0 {
+			t.Fatalf("hot hydration with inline metadata %s returned %d hits, metadata %s, Blob GETs=%d: %v", data, len(got), got[0].CommonMetadata, metrics.gets.Load(), err)
+		}
+	}
+	setMetadata(`{"language":"en"}`)
 	unversioned := slices.Clone(compact)
 	unversioned[0].VersionID = ""
 	check(unversioned, top, 0)

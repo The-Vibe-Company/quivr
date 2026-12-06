@@ -119,12 +119,13 @@ func TestDisplayPayloadGraphQLRows(t *testing.T) {
 	const reply = `{"data":{"Get":{"Passages":[
 		{"segmentId":"s1","generationId":"generation","versionId":"v1","passageText":"écho","displayPayload":"{\"segmentId\":\"s1\",\"title\":\"Survey\"}"},
 		{"segmentId":"s2","generationId":"generation","versionId":"v2","passageText":"opening","compactDisplayPayload":"{\"cm\":{\"language\":\"en\"},\"l\":\"lead\"}"},
-		{"segmentId":"s3","generationId":"generation","versionId":"v3","displayPayload":null}
+		{"segmentId":"s3","generationId":"generation","versionId":"v3","passageText":"no copy","compactDisplayPayload":""}
 	]}}}`
 	rows, err := decodeItemRows(strings.NewReader(reply), "Passages", true, true, 3)
 	if err != nil || len(rows) != 3 {
 		t.Fatalf("decoded %d/3 rows: %v", len(rows), err)
 	}
+	markCompactDisplayRead(rows, []string{compactDisplayProperty})
 	legacy, compact, absent := rows[0].candidate(false), rows[1].candidate(false), rows[2].candidate(false)
 	for _, c := range []content.Candidate{legacy, compact, absent} {
 		if c.DisplayPayload != nil {
