@@ -1169,8 +1169,9 @@ async function handle(req, res) {
         if (res.destroyed) left.abort();
         const facets = await explorer.facets(url.searchParams, left.signal);
         const accuracy = url.searchParams.get("accuracy") || process.env.QUIVR_DEMO_FACET_ACCURACY;
+        // Recheck scope on reuse so an ETag cannot bypass a dropped corpus.
         await send(res, 200, facets, accuracy === "fast" && !facets.approximate ? {
-          "Cache-Control": "private, max-age=15, stale-while-revalidate=60",
+          "Cache-Control": "private, no-cache",
           Vary: "Accept-Encoding, Cookie",
         } : {});
         return;

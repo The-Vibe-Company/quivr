@@ -267,6 +267,8 @@ test("la marque ramène au Fil vidé, et les anciennes adresses ouvrent toujours
 });
 
 test("la chronologie choisit une période en glissant, et l’adresse garde la vue au rechargement", async ({ page }) => {
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
   await page.goto("/?view=explorer&corpora=wires");
   const toggle = page.getByRole("button", { name: "Chronologie" });
   const opened = counted(page);
@@ -321,7 +323,11 @@ test("la chronologie choisit une période en glissant, et l’adresse garde la v
   await expect(bar).toHaveCount(2);
   await zoomQueued;
   releaseZoom();
+  // Expire the cached overview so returning to it issues a timeline request.
+  await page.clock.setFixedTime(now + 30_000);
+  const overview = counted(page);
   await page.getByRole("button", { name: "Vue d’ensemble" }).click();
+  expect((await overview).has("window")).toBe(false);
   await expect(bar).toHaveCount(3);
 
   // A value and a document picked: the address keeps them all.

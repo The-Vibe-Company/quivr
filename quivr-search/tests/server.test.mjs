@@ -1561,16 +1561,22 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
     values: [{ value: "economy", count: 1 }],
   });
   const batchPath = "/demo/explore/facets?corpora=wires&fields=metadata.language,metadata.subjects,metadata.country&accuracy=fast";
+  const batchFields = ["metadata.language", "metadata.subjects", "metadata.country"];
+  const countsBeforeBatch = counts.length;
   const batch = await fetch(base + batchPath);
   assert.equal(batch.status, 200);
-  assert.equal(batch.headers.get("cache-control"), "private, max-age=15, stale-while-revalidate=60");
+  assert.equal(batch.headers.get("cache-control"), "private, no-cache");
   assert.equal(batch.headers.get("vary"), "Accept-Encoding, Cookie");
-  assert.deepEqual((await batch.json()).fields.map((f) => f.field), [
-    "metadata.language", "metadata.subjects", "metadata.country",
-  ]);
-  const revalidated = await fetch(base + batchPath, { headers: { "If-None-Match": batch.headers.get("etag") } });
+  assert.deepEqual((await batch.json()).fields.map((f) => f.field), batchFields);
+  const countsAfterBatch = counts.length;
+  assert.equal(countsAfterBatch - countsBeforeBatch, 1);
+  assert.deepEqual(counts[countsBeforeBatch].fields.map((f) => f.field), batchFields);
+  const etag = batch.headers.get("etag");
+  assert.match(etag, /^W\//);
+  const revalidated = await fetch(base + batchPath, { headers: { "If-None-Match": etag } });
   assert.equal(revalidated.status, 304);
   assert.equal(revalidated.headers.get("vary"), "Accept-Encoding, Cookie");
+  assert.equal(counts.length, countsAfterBatch);
   for (const path of [
     "/demo/explore?corpora=private",
     "/demo/explore/facets?corpora=wires,private",

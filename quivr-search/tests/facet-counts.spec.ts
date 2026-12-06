@@ -4,12 +4,13 @@ import { createMixedFakeCore, startDemoServer } from "./demo-tester-army-fixture
 
 test("text facets recover from a proxy error, recheck snapshots and restore counts", async ({ page }) => {
   const core = createMixedFakeCore();
-  core.server.listen(0, "127.0.0.1");
-  await once(core.server, "listening");
-  const address = core.server.address();
-  if (!address || typeof address === "string") throw new Error("Expected TCP port");
-  const demo = await startDemoServer(address.port, "");
+  let demo: Awaited<ReturnType<typeof startDemoServer>> | undefined;
   try {
+    core.server.listen(0, "127.0.0.1");
+    await once(core.server, "listening");
+    const address = core.server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP port");
+    demo = await startDemoServer(address.port, "");
     const requests: { modality: string | null; accuracy: string | null; fields: string[] }[] = [];
     await page.clock.install();
     await page.route("**/demo/explore/facets?*", async (route) => {
@@ -53,8 +54,11 @@ test("text facets recover from a proxy error, recheck snapshots and restore coun
     await expect(facets.filter({ hasText: "48" })).toHaveCount(3);
     expect(requests).toHaveLength(before);
   } finally {
-    await demo.close();
-    core.server.closeAllConnections();
-    core.server.close();
+    try {
+      await demo?.close();
+    } finally {
+      core.server.closeAllConnections();
+      core.server.close();
+    }
   }
 });

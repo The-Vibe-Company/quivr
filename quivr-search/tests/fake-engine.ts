@@ -704,7 +704,9 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       if (names.some((name) => explorer.fail?.has(`${name}:${accuracy}`)))
         return json(route, { message: "Les nombres sont momentanément indisponibles. Réessayez." }, 503);
       const replies = names.map((name) => (accuracy === "fast" && explorer.fast?.(name)) || explorer.facets);
-      const asOf = replies.flatMap((reply) => reply.as_of ? [reply.as_of] : []).sort()[0];
+      const asOf = replies
+        .flatMap((reply) => reply.as_of && !Number.isNaN(Date.parse(reply.as_of)) ? [reply.as_of] : [])
+        .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
       const timeline = names.indexOf("metadata.published_at");
       const total = replies[timeline]?.total;
       return json(route, {

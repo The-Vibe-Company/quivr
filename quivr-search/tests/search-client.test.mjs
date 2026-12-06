@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { APIError, request } from "../src/lib/search.ts";
+import { APIError, request, search } from "../src/lib/search.ts";
+
+test("search gives the engine's 25-second cap transport headroom", async (t) => {
+  const deadline = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ items: [] }));
+
+  await search("harbor", "lexical", "demo");
+
+  assert.equal(deadline.mock.callCount(), 1);
+  assert.equal(deadline.mock.calls[0].arguments[0], 35_000);
+});
 
 test("JSON reads localize proxy errors and preserve structured API errors", async (t) => {
   const cases = [

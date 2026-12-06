@@ -118,6 +118,9 @@ export const search = (
       ...(sources.length ? { filter: { source_namespaces: sources } } : {}),
     },
     signal,
+    "POST",
+    // Leave transport headroom beyond the engine's 25-second cap.
+    35_000,
   );
 export const searchProfiles = (signal?: AbortSignal) =>
   request<{ items: SearchProfile[] }>("/v0/search/profiles", undefined, signal);
