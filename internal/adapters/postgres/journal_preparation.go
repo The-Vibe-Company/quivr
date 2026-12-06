@@ -1,10 +1,8 @@
 package postgres
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
-	"slices"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5"
@@ -42,26 +40,31 @@ func insertPublicationBlobs(ctx context.Context, tx pgx.Tx, org string, p conten
 	return insertContentBlobs(ctx, tx, org, blobs)
 }
 
+// Lock shared blob identities in one order across independent publications.
+const insertContentBlobsSQL = `INSERT INTO content_blobs
+ SELECT $1,id,key,sha,size FROM unnest($2::text[],$3::text[],$4::text[],$5::bigint[]) b(id,key,sha,size)
+ ORDER BY sha COLLATE "C" ON CONFLICT DO NOTHING`
+
 func insertContentBlobs(ctx context.Context, tx pgx.Tx, org string, blobs []content.Blob) error {
 	if len(blobs) == 0 {
 		return nil
 	}
-	// Preserve the first supplied key for a hash, while acquiring shared hash
-	// identities in the same order across publications to avoid avoidable cycles.
-	seen := map[string]bool{}
-	unique := blobs[:0]
+	_, err := tx.Exec(ctx, insertContentBlobsSQL, contentBlobInsertArgs(org, blobs)...)
+	return err
+}
+
+func contentBlobInsertArgs(org string, blobs []content.Blob) []any {
+	ids, keys, hashes, sizes := make([]string, 0, len(blobs)), make([]string, 0, len(blobs)), make([]string, 0, len(blobs)), make([]int64, 0, len(blobs))
+	// Keep the first supplied key for each hash.
+	seen := make(map[string]bool, len(blobs))
 	for _, b := range blobs {
-		if !seen[b.SHA256] {
-			unique = append(unique, b)
-			seen[b.SHA256] = true
+		if seen[b.SHA256] {
+			continue
 		}
+		seen[b.SHA256] = true
+		ids, keys, hashes, sizes = append(ids, content.StableID("blob", org, b.SHA256)), append(keys, b.Key), append(hashes, b.SHA256), append(sizes, b.Size)
 	}
-	slices.SortFunc(unique, func(a, b content.Blob) int { return cmp.Compare(a.SHA256, b.SHA256) })
-	writes := &pgx.Batch{}
-	for _, b := range unique {
-		writes.Queue("INSERT INTO content_blobs VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", org, content.StableID("blob", org, b.SHA256), b.Key, b.SHA256, b.Size)
-	}
-	return tx.SendBatch(ctx, writes).Close()
+	return []any{org, ids, keys, hashes, sizes}
 }
 
 // A Version and its Parts are immutable canonical facts. Prepare them with

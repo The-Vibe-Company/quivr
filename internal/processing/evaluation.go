@@ -19,10 +19,7 @@ type EvaluationStore interface {
 	CompleteIngestionEvaluation(context.Context, string, string, string, *content.Diagnostic) error
 }
 
-type EvaluationProjection interface {
-	Publish(context.Context, content.Generation, string, string, string, content.Version, content.Segmentation) error
-	PublishEmbeddings(context.Context, content.Generation, string, []content.EmbeddingData) error
-}
+type EvaluationProjection = content.ProjectionWriter
 
 // Evaluator runs after served publication, on dedicated activity capacity.
 // Plugin failures end only this job; dependency publication failures retry it.

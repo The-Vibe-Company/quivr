@@ -37,6 +37,11 @@ func insertVersionMedia(ctx context.Context, tx pgx.Tx, org, versionID string, p
 	if len(p.BlobParts) == 0 {
 		return nil
 	}
+	_, err := tx.Exec(ctx, insertVersionMediaSQL, versionMediaArgs(org, versionID, p)...)
+	return err
+}
+
+func versionMediaArgs(org, versionID string, p content.Publication) []any {
 	n := len(p.BlobParts)
 	keys, blobs, roles, parents := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
 	widths, heights, orientations, normalized := make([]int32, n), make([]int32, n), make([]int32, n), make([]bool, n)
@@ -52,9 +57,8 @@ func insertVersionMedia(ctx context.Context, tx pgx.Tx, org, versionID string, p
 		dKeys[i], kinds[i], variants[i], objects[i], types[i], sums[i], producers[i] = d.PartKey, d.Kind, d.Variant, d.Blob.Key, d.MediaType, d.Blob.SHA256, d.Producer
 		sizes[i], dWidths[i], dHeights[i] = d.Blob.Size, int32(d.Width), int32(d.Height)
 	}
-	_, err := tx.Exec(ctx, insertVersionMediaSQL, org, versionID, keys, blobs, roles, parents, widths, heights, orientations, normalized,
-		dKeys, kinds, variants, objects, types, sizes, sums, dWidths, dHeights, producers)
-	return err
+	return []any{org, versionID, keys, blobs, roles, parents, widths, heights, orientations, normalized,
+		dKeys, kinds, variants, objects, types, sizes, sums, dWidths, dHeights, producers}
 }
 
 // replaceVersionMedia is insertVersionMedia for a quarantined Version that is

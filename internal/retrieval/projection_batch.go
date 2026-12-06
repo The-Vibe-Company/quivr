@@ -7,22 +7,8 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 )
 
-// DocumentProjection is one Version to project into a generation with the
-// segmentation it was derived from and the embeddings of its segments.
-type DocumentProjection struct {
-	Namespace    string
-	Version      content.Version
-	Segmentation content.Segmentation
-	Embeddings   []content.EmbeddingData
-}
-
-// UnifiedBatchProjection is an optional Projection capability that publishes
-// the lexical objects and the embeddings of several Versions of one Corpus
-// together. Its result equals, per document, Publish followed by
-// PublishEmbeddings when the document has embeddings, and it may be retried.
-type UnifiedBatchProjection interface {
-	PublishDocuments(ctx context.Context, g content.Generation, org, corpusID string, docs []DocumentProjection) error
-}
+type DocumentProjection = content.DocumentProjection
+type UnifiedBatchProjection = content.UnifiedBatchProjection
 
 // EmbeddingBatchProjection is an optional Projection capability that attaches
 // the embeddings of several Versions of one generation together. The result
@@ -32,23 +18,8 @@ type EmbeddingBatchProjection interface {
 	PublishEmbeddingsBatch(ctx context.Context, g content.Generation, org string, docs [][]content.EmbeddingData) []error
 }
 
-// PublishDocuments publishes docs through p's batch capability when it has
-// one and otherwise one document at a time.
-func PublishDocuments(ctx context.Context, p Projection, g content.Generation, org, corpusID string, docs []DocumentProjection) error {
-	if batch, ok := p.(UnifiedBatchProjection); ok {
-		return batch.PublishDocuments(ctx, g, org, corpusID, docs)
-	}
-	for _, d := range docs {
-		if err := p.Publish(ctx, g, org, corpusID, d.Namespace, d.Version, d.Segmentation); err != nil {
-			return err
-		}
-		if len(d.Embeddings) > 0 {
-			if err := p.PublishEmbeddings(ctx, g, org, d.Embeddings); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+func PublishDocuments(ctx context.Context, p content.ProjectionWriter, g content.Generation, org, corpusID string, docs []DocumentProjection) error {
+	return content.PublishDocuments(ctx, p, g, org, corpusID, docs)
 }
 
 // PublishEmbeddingsBatch attaches each document's embeddings through p's

@@ -108,19 +108,23 @@ func (h *batchProjectionHTTP) RoundTrip(r *http.Request) (*http.Response, error)
 		var body struct {
 			Match struct {
 				Where struct {
-					Operands []struct {
-						ID string `json:"valueText"`
-					} `json:"operands"`
-				} `json:"where"`
-			} `json:"match"`
+					Operator string
+					Path     []string
+					IDs      []string `json:"valueTextArray"`
+				}
+			}
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			return nil, err
 		}
+		where := body.Match.Where
+		if where.Operator != "ContainsAny" || len(where.Path) != 1 || where.Path[0] != "id" {
+			return reply(400, nil)
+		}
 		deleted := 0
-		for _, operand := range body.Match.Where.Operands {
-			if _, ok := h.objects[operand.ID]; ok {
-				delete(h.objects, operand.ID)
+		for _, id := range where.IDs {
+			if _, ok := h.objects[id]; ok {
+				delete(h.objects, id)
 				deleted++
 			}
 		}

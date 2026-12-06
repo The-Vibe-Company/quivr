@@ -3,10 +3,10 @@ package processing
 import (
 	"context"
 	"errors"
-	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 	"slices"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 // ServingProjectionStore owns the independently pinned publication required
@@ -83,11 +83,18 @@ func (e Evaluator) RunServing(ctx context.Context, org, id string) error {
 			reason.Plugin, reason.Plan, reason.Contribution = j.PluginID, j.PlanID, "ingestion"
 			return e.Serving.CompleteServingProjection(ctx, j, "failed", reason)
 		}
-		if err = e.Projection.Publish(ctx, g, org, record.Source.CorpusID, record.Source.Namespace, v, seg); err != nil {
-			return err
-		}
-		if err = e.Projection.PublishEmbeddings(ctx, g, org, data); err != nil {
-			return err
+		if g.ItemKeywordsProjected {
+			doc := content.DocumentProjection{Namespace: record.Source.Namespace, Version: v, Segmentation: seg, Embeddings: data}
+			if err = content.PublishDocuments(ctx, e.Projection, g, org, record.Source.CorpusID, []content.DocumentProjection{doc}); err != nil {
+				return err
+			}
+		} else {
+			if err = e.Projection.Publish(ctx, g, org, record.Source.CorpusID, record.Source.Namespace, v, seg); err != nil {
+				return err
+			}
+			if err = e.Projection.PublishEmbeddings(ctx, g, org, data); err != nil {
+				return err
+			}
 		}
 		artifacts := make([]content.Embedding, len(data))
 		for i, d := range data {

@@ -618,20 +618,11 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 		// A collection created before source routing, named spaces, or lexical
 		// plugin metadata gains the missing properties. Older objects lack a
 		// value, so their immutable anchors keep their original bytes.
-		properties := []struct {
-			name   string
-			config map[string]any
-		}{
-			{projectionPluginProperty, filterable(projectionPluginProperty)},
-			{sourceMediaTypeProperty, filterable(sourceMediaTypeProperty)},
-			{sourceNamespaceProperty, filterable(sourceNamespaceProperty)},
-			{lexicalProperty, searchable(lexicalProperty)},
-		}
-		for _, property := range properties {
-			if present[property.name] {
+		for _, property := range legacyAnchorProperties() {
+			if present[property["name"].(string)] {
 				continue
 			}
-			if _, err = s.call(ctx, "POST", "/v1/schema/"+collection+"/properties", property.config, nil); err != nil {
+			if _, err = s.call(ctx, "POST", "/v1/schema/"+collection+"/properties", property, nil); err != nil {
 				return err
 			}
 		}
@@ -883,6 +874,41 @@ func enrichedID(org, generation, segment, payloadSHA string) string {
 
 var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, displayPayload, compactDisplayProperty, modalityProperty, regionLabelProperty}
 
+var legacyAnchorFields = []string{projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, lexicalProperty}
+
+func legacyAnchorProperties() []map[string]any {
+	return []map[string]any{
+		filterable(projectionPluginProperty), filterable(sourceMediaTypeProperty),
+		filterable(sourceNamespaceProperty), searchable(lexicalProperty),
+	}
+}
+
+func (s *Store) anchorPropertyNames(g content.Generation) []string {
+	fields := make([]string, 0, len(lexicalProperties))
+	for _, name := range lexicalProperties {
+		switch name {
+		case displayPayload, compactDisplayProperty:
+			continue
+		case "recordId", itemKind, passageText:
+			if !g.ItemKeywordsProjected {
+				continue
+			}
+		case modalityProperty, regionLabelProperty:
+			if !g.ModalityProjected {
+				continue
+			}
+		}
+		fields = append(fields, name)
+	}
+	fields = append(fields, s.cachedDisplayFields(g.Collection)...)
+	if g.MetadataProjected {
+		for _, field := range corpus.FilterFields(g.Fields) {
+			fields = append(fields, metadataPropertyFor(g, field))
+		}
+	}
+	return fields
+}
+
 type storedObject struct {
 	Properties map[string]any       `json:"properties"`
 	Vectors    map[string][]float32 `json:"vectors"`
@@ -914,7 +940,7 @@ const anchorFetchConcurrency = 16
 // fetchAnchors deduplicates anchor IDs and retrieves their properties in one
 // gRPC batch query when available, falling back to bounded parallel REST GETs
 // for any IDs not returned or when operating over HTTP only.
-func (s *Store) fetchAnchors(ctx context.Context, collection string, ids []string) (map[string]storedObject, error) {
+func (s *Store) fetchAnchors(ctx context.Context, g content.Generation, ids []string) (map[string]storedObject, error) {
 	unique := make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -929,7 +955,18 @@ func (s *Store) fetchAnchors(ctx context.Context, collection string, ids []strin
 	}
 	missing := unique
 	if s.grpc != nil {
-		propsByID, err := s.grpcAnchorProperties(ctx, collection, unique)
+		// Weaviate rejects requests for properties absent from the collection.
+		// Reconcile the ACL schema even for an unrestricted batch: an anchor
+		// may belong to a restricted Record written by another worker.
+		if err := s.ensurePublishSchema(ctx, g, true); err != nil {
+			return nil, err
+		}
+		// Collections predating named spaces may also lack these additive
+		// lexical fields even though they can already accept vectors.
+		if err := s.ensurePropertiesLazy(ctx, g.Collection, legacyAnchorFields, legacyAnchorProperties); err != nil {
+			return nil, err
+		}
+		propsByID, err := s.grpcAnchorProperties(ctx, g.Collection, unique, s.anchorPropertyNames(g))
 		if err != nil && !errors.Is(err, errResponseLimit) {
 			return nil, err
 		}
@@ -948,11 +985,11 @@ func (s *Store) fetchAnchors(ctx context.Context, collection string, ids []strin
 		return anchors, nil
 	}
 	var mu sync.Mutex
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(anchorFetchConcurrency)
+	workers, gctx := errgroup.WithContext(ctx)
+	workers.SetLimit(anchorFetchConcurrency)
 	for _, id := range missing {
-		goRecover(gctx, g, "fetch_anchors", func() error {
-			anchor, projected, err := s.anchorProperties(gctx, collection, id)
+		goRecover(gctx, workers, "fetch_anchors", func() error {
+			anchor, projected, err := s.anchorProperties(gctx, g.Collection, id)
 			if err != nil {
 				return err
 			}
@@ -965,7 +1002,7 @@ func (s *Store) fetchAnchors(ctx context.Context, collection string, ids []strin
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
+	if err := workers.Wait(); err != nil {
 		return nil, err
 	}
 	return anchors, nil
@@ -1930,7 +1967,7 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		specs = append(specs, pendingSpec{object: object, anchorID: anchorID, replacing: replacing, revision: revision})
 		anchorIDs = append(anchorIDs, anchorID)
 	}
-	anchors, err := s.fetchAnchors(ctx, g.Collection, anchorIDs)
+	anchors, err := s.fetchAnchors(ctx, g, anchorIDs)
 	if err != nil {
 		return err
 	}
@@ -2049,26 +2086,56 @@ func (s *Store) removeStaleEnriched(ctx context.Context, g content.Generation, o
 
 // Retire only the seed identities observed alongside a confirmed snapshot.
 func (s *Store) removeSegmentSeeds(ctx context.Context, collection string, ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	operands := make([]any, 0, len(ids))
-	for _, id := range ids {
-		operands = append(operands, equalText("id", id))
-	}
-	where := map[string]any{"operator": "Or", "operands": operands}
-	result, err := s.deleteWhere(ctx, s.Client, collection, where)
-	if err != nil || result.Complete {
-		return err
-	}
-	// The deployment may cap a batch below our write size. Delete the
-	// observed identities directly so truncation never leaves seeds behind.
-	for _, id := range ids {
-		if status, err := s.call(ctx, "DELETE", tenantPath(ctx, "/v1/objects/"+collection+"/"+id), nil, nil); err != nil && status != http.StatusNotFound {
-			return err
+	const seedDeleteBatch = 250
+	for len(ids) != 0 {
+		batchSize := seedDeleteBatch
+		if limit := s.purgeLimit.Load(); limit > 0 && limit < seedDeleteBatch {
+			batchSize = int(limit)
 		}
+		window := ids[:min(len(ids), batchSize)]
+		remaining := len(window)
+		for {
+			deleted, complete, err := s.deleteSeedWindow(ctx, collection, window)
+			if err != nil {
+				return err
+			}
+			if deleted > remaining || (!complete && deleted == 0) {
+				return errors.New("projection seed deletion made invalid progress")
+			}
+			remaining -= deleted
+			if complete {
+				break
+			}
+			// If the provider truncated this request, delete only the same
+			// observed seed IDs again. An absent seed means another call won.
+		}
+		ids = ids[len(window):]
 	}
 	return nil
+}
+
+func (s *Store) deleteSeedWindow(ctx context.Context, collection string, ids []string) (int, bool, error) {
+	if s.grpc != nil {
+		reply, err := s.grpcPurge(ctx, collection, containsAny("id", ids))
+		if err == nil {
+			matches, limit := reply.GetMatches(), reply.GetLimit()
+			if limit > 0 {
+				s.purgeLimit.Store(limit)
+			}
+			if matches > int64(len(ids)) {
+				return 0, false, errors.New("projection seed deletion exceeded selection")
+			}
+			result, err := grpcPurgeResult(reply)
+			complete := err == nil && reply.GetSuccessful() == matches && (matches == 0 || (limit > 0 && matches < limit))
+			return result.Deleted, complete, err
+		}
+		if !errors.Is(err, errBatchDeleteUnavailable) {
+			return 0, false, err
+		}
+	}
+	where := map[string]any{"path": []string{"id"}, "operator": "ContainsAny", "valueTextArray": ids}
+	result, err := s.deleteWhere(ctx, s.purgeClient(), collection, where)
+	return result.Deleted, result.Complete, err
 }
 
 // An interrupted series of replacements can exceed the shared inventory.

@@ -35,10 +35,14 @@ import (
 // requests each needs. Schema calls are answered and not counted.
 type fakeWeaviate struct {
 	pb.WeaviateClient
-	mu      sync.Mutex
-	objects map[string]*fakeObject
-	clock   int64
-	deleted int
+	mu          sync.Mutex
+	objects     map[string]*fakeObject
+	clock       int64
+	deleted     int
+	deleteCalls int
+	deleteCap   int
+	capMatches  bool
+	deleteErr   error
 	// beforeSearch, when set, runs before each read with its 1-based count
 	// since the last reset and fails the read with a non-nil error.
 	beforeSearch func(n int) error
@@ -66,14 +70,14 @@ func (f *fakeWeaviate) store() *Store {
 func (f *fakeWeaviate) reset() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.searches, f.batches = 0, 0
+	f.searches, f.batches, f.deleteCalls = 0, 0, 0
 	clear(f.rest)
 }
 
 func (f *fakeWeaviate) grpcCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.searches + f.batches
+	return f.searches + f.batches + f.deleteCalls
 }
 
 func (f *fakeWeaviate) restCalls() int {
@@ -132,6 +136,36 @@ func (f *fakeWeaviate) BatchObjects(_ context.Context, req *pb.BatchObjectsReque
 		f.objects[key] = &fakeObject{message: proto.Clone(object).(*pb.BatchObject), props: storedProperties(object), created: created}
 	}
 	return &pb.BatchObjectsReply{}, nil
+}
+
+func (f *fakeWeaviate) BatchDelete(_ context.Context, req *pb.BatchDeleteRequest, _ ...grpc.CallOption) (*pb.BatchDeleteReply, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteCalls++
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
+	capacity := f.deleteCap
+	if capacity == 0 {
+		capacity = 10000
+	}
+	limit := int64(capacity)
+	reply := &pb.BatchDeleteReply{Limit: &limit}
+	for key, object := range f.objects {
+		if object.message.GetCollection() != req.GetCollection() || object.message.GetTenant() != req.GetTenant() || !object.matches(req.GetFilters()) {
+			continue
+		}
+		reply.Matches++
+		if reply.Successful < limit {
+			delete(f.objects, key)
+			f.deleted++
+			reply.Successful++
+		}
+	}
+	if f.capMatches {
+		reply.Matches = min(reply.Matches, limit)
+	}
+	return reply, nil
 }
 
 func propertyText(value *pb.Value) []string {
@@ -287,21 +321,23 @@ func (f *fakeWeaviate) RoundTrip(r *http.Request) (*http.Response, error) {
 		f.rest["batch-delete"]++
 		var body struct {
 			Match struct {
+				Class string
 				Where struct {
-					Operands []struct {
-						ValueText string `json:"valueText"`
-					} `json:"operands"`
-				} `json:"where"`
-			} `json:"match"`
+					Operator       string
+					Path           []string
+					ValueTextArray []string
+				}
+			}
 		}
 		raw, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(raw, &body); err != nil {
+		if err := json.Unmarshal(raw, &body); err != nil || body.Match.Where.Operator != "ContainsAny" || !slices.Equal(body.Match.Where.Path, []string{"id"}) {
 			return reply(http.StatusBadRequest, nil)
 		}
 		matched := 0
-		for _, operand := range body.Match.Where.Operands {
-			if _, ok := f.objects[fakeKey(tenant, operand.ValueText)]; ok {
-				delete(f.objects, fakeKey(tenant, operand.ValueText))
+		for _, id := range body.Match.Where.ValueTextArray {
+			key := fakeKey(tenant, id)
+			if object, ok := f.objects[key]; ok && object.message.GetCollection() == body.Match.Class {
+				delete(f.objects, key)
 				f.deleted++
 				matched++
 			}
@@ -975,6 +1011,92 @@ func TestLoadCandidateDisplayFetchesLeadsOnDemand(t *testing.T) {
 			}
 			if tc.rankedLead && cs[1].DisplayPayload != nil {
 				t.Fatalf("opening passage without a display copy should hydrate canonically: %+v", cs[1])
+			}
+		})
+	}
+}
+
+func TestAnchorPropertyNamesUsesCollectionDisplaySchema(t *testing.T) {
+	store := New("http://weaviate.invalid")
+	for _, tc := range []struct {
+		collection      string
+		legacy, compact bool
+	}{
+		{collection: "CompactOnly", compact: true},
+		{collection: "LegacyOnly", legacy: true},
+		{collection: "Mixed", legacy: true, compact: true},
+		{collection: "NoDisplay"},
+	} {
+		store.noteDisplaySchema(tc.collection, tc.legacy, tc.compact)
+		fields := store.anchorPropertyNames(content.Generation{Collection: tc.collection, ItemKeywordsProjected: true})
+		if legacy, compact := slices.Contains(fields, displayPayload), slices.Contains(fields, compactDisplayProperty); legacy != tc.legacy || compact != tc.compact {
+			t.Errorf("%s: requested legacy=%t and compact=%t, want legacy=%t and compact=%t", tc.collection, legacy, compact, tc.legacy, tc.compact)
+		}
+	}
+}
+
+// A low server cap can truncate the first seed deletion. Two cleanups
+// observing the same IDs must converge without touching the enriched object
+// or the same seed IDs belonging to another tenant.
+func TestNativeSeedCleanupRespectsCapAndTenant(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		capMatches bool
+		deleteErr  error
+		workers    int
+		wantREST   int
+	}{
+		{name: "concurrent cleanup", workers: 2},
+		{name: "capped match count", capMatches: true, workers: 1},
+		{name: "unimplemented gRPC fallback", deleteErr: status.Error(codes.Unimplemented, "old server"), workers: 1, wantREST: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newFakeWeaviate()
+			fixture.deleteCap = 1
+			fixture.capMatches = tc.capMatches
+			fixture.deleteErr = tc.deleteErr
+			store := fixture.store()
+			const collection = InitialCollection
+			ctx, err := tenantContext(t.Context(), collection, "org", "corpus", "gen")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tenant := tenantFrom(ctx)
+			ids := []string{"seed-a", "seed-b", "seed-c"}
+			req := &pb.BatchObjectsRequest{}
+			for _, id := range ids {
+				req.Objects = append(req.Objects,
+					&pb.BatchObject{Collection: collection, Tenant: tenant, Uuid: id},
+					&pb.BatchObject{Collection: collection, Tenant: "other", Uuid: id})
+			}
+			req.Objects = append(req.Objects, &pb.BatchObject{Collection: collection, Tenant: tenant, Uuid: "enriched"})
+			if _, err := fixture.BatchObjects(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+
+			var workers sync.WaitGroup
+			results := make(chan error, tc.workers)
+			for range tc.workers {
+				workers.Go(func() { results <- store.removeSegmentSeeds(ctx, collection, ids) })
+			}
+			workers.Wait()
+			close(results)
+			for err := range results {
+				if err != nil {
+					t.Fatalf("seed cleanup: %v", err)
+				}
+			}
+			if fixture.deleted != len(ids) || fixture.rest["batch-delete"] != tc.wantREST || fixture.restCalls() != tc.wantREST {
+				t.Fatalf("deleted %d seeds, REST batch deletes %d, total REST calls %d, want %d seeds and %d REST batch deletes",
+					fixture.deleted, fixture.rest["batch-delete"], fixture.restCalls(), len(ids), tc.wantREST)
+			}
+			for _, id := range ids {
+				if fixture.objects[fakeKey(tenant, id)] != nil || fixture.objects[fakeKey("other", id)] == nil {
+					t.Fatalf("seed %s was not deleted exclusively from its tenant", id)
+				}
+			}
+			if fixture.objects[fakeKey(tenant, "enriched")] == nil {
+				t.Fatal("cleanup deleted enriched winner")
 			}
 		})
 	}

@@ -27,8 +27,7 @@ func lockJournal(ctx context.Context, tx pgx.Tx, org string) error {
 
 func journalBatch(org string) *pgx.Batch {
 	batch := &pgx.Batch{}
-	batch.Queue(`WITH mode AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($2))
- SELECT pg_advisory_xact_lock_shared($1) FROM mode`, projectionRoutingLock, journalModeLock)
+	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
 	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
 	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
 	return batch
@@ -268,11 +267,13 @@ func preparePublication(ctx context.Context, tx pgx.Tx, w content.Work, publicat
 		}
 		return tx.QueryRow(ctx, guard, args...).Scan(&state, &reserved, &withdrawn, &exists)
 	}
-	if err = lockProjectionRouting(ctx, tx); err != nil {
-		return nil, err
-	}
-	if err = lockJournalRecord(ctx, tx, w.Organization, w.RecordID); err != nil {
-		return nil, err
+	if journalGroupOf(ctx) == nil {
+		if err = lockProjectionRouting(ctx, tx); err != nil {
+			return nil, err
+		}
+		if err = lockJournalRecord(ctx, tx, w.Organization, w.RecordID); err != nil {
+			return nil, err
+		}
 	}
 	if err = read(false); err != nil {
 		return nil, err

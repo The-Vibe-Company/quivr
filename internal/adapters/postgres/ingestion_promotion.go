@@ -16,9 +16,11 @@ import (
 // locks. A route cutover takes it exclusively, after validating the plan.
 const projectionRoutingLock = 642003
 
+const lockProjectionRoutingSQL = `WITH mode AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($2))
+ SELECT pg_advisory_xact_lock_shared($1) FROM mode`
+
 func lockProjectionRouting(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `WITH mode AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($2))
- SELECT pg_advisory_xact_lock_shared($1) FROM mode`, projectionRoutingLock, journalModeLock)
+	_, err := tx.Exec(ctx, lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
 	return err
 }
 

@@ -438,3 +438,34 @@ func (f *attachFixture) matchesExcluding(segmentID, id string) bool {
 	}
 	return false
 }
+
+// The REST WhereFilter array field is distinct from GraphQL's. Exercise
+// both transports against Weaviate and verify the seed is actually gone.
+func TestUnifiedEmbeddingAttachmentRetiresSeed(t *testing.T) {
+	for _, protocol := range []string{"configured", "REST"} {
+		t.Run(protocol, func(t *testing.T) {
+			f := newAttachFixture(t)
+			if protocol == "REST" {
+				f.store = weaviate.New(f.url, f.apiKey)
+				t.Cleanup(f.store.Close)
+			}
+			g := f.gen
+			g.ItemKeywordsProjected = true
+			seg := f.segmentation("segment-seeded", "lantern in the harbour")
+			f.publish(g, seg)
+			id := seg.Segments[0].ID
+			if seeds, vectors := shape(f.objects(g, id)); seeds != 1 || vectors != 0 {
+				t.Fatalf("before attachment: %d seeds and %d vectors, want 1 and 0", seeds, vectors)
+			}
+			data := []content.EmbeddingData{f.embedding(g, id, unitVector(7))}
+			for range 2 {
+				if err := f.store.PublishEmbeddings(f.ctx, g, f.org, data); err != nil {
+					t.Fatal(err)
+				}
+				if seeds, vectors := shape(f.objects(g, id)); seeds != 0 || vectors != 1 {
+					t.Fatalf("after attachment: %d seeds and %d vectors, want 0 and 1", seeds, vectors)
+				}
+			}
+		})
+	}
+}
