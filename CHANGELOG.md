@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.1](https://github.com/The-Vibe-Company/quivr/compare/v2.23.0...v2.23.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **explorer:** stop reloading facets on query changes and exclude photos from text results ([#4339](https://github.com/The-Vibe-Company/quivr/issues/4339)) ([7bee4c0](https://github.com/The-Vibe-Company/quivr/commit/7bee4c0d7f58a2e3a07735332b3e803b50152667))
+
 ## [2.23.0](https://github.com/The-Vibe-Company/quivr/compare/v2.22.0...v2.23.0) (2026-12-06)
 
 
