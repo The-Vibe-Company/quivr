@@ -248,6 +248,61 @@ func TestFacetPublisherRejectsDictionaryFromStaleSnapshot(t *testing.T) {
 	}
 }
 
+func TestFacetPublisherRejectsDictionaryAddedAfterSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		skipAllocation bool
+	}{
+		{name: "concurrent insert"},
+		{name: "incomplete allocation", skipAllocation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			pool := facetConcurrencyPool(t, ctx)
+			store := RecordStore{Pool: pool}
+			if err := store.SaveProjectionMetadata(ctx, "fixture", "older", "generation", map[string]any{"category": "shared"}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.skipAllocation {
+				// PostgreSQL normally rejects the invisible unique conflict
+				// itself. Suppress the stale insert to exercise the publisher's
+				// own check after allocation returns with a missing field.
+				execFacetConcurrency(t, ctx, pool, `CREATE FUNCTION skip_stale_facet_field() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_setting('transaction_isolation') = 'repeatable read' THEN RETURN NULL; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER skip_stale_facet_field BEFORE INSERT ON facet_fields
+FOR EACH ROW WHEN (NEW.field = 'status') EXECUTE FUNCTION skip_stale_facet_field();`)
+			}
+
+			stale, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stale.Rollback(ctx)
+			if _, err := stale.Exec(ctx, `SELECT pg_current_snapshot()`); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := store.SaveProjectionMetadata(ctx, "fixture", "newer", "generation", map[string]any{"status": "ready"}); err != nil {
+				t.Fatal(err)
+			}
+			_, err = stale.Exec(ctx, `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+VALUES ('fixture','latest','generation','{"status":"ready"}')`)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "40001" {
+				t.Fatalf("publishing status=ready from a snapshot predating its dictionary entry: got %v, want SQLSTATE 40001", err)
+			}
+			if tc.skipAllocation && pgErr.Message != "facet dictionary changed during publication" {
+				t.Fatalf("incomplete dictionary allocation returned %q, want the publication guard error", pgErr.Message)
+			}
+		})
+	}
+}
+
 func TestFacetIDExhaustionKeepsCanonicalPublication(t *testing.T) {
 	for _, tc := range []struct {
 		name, exhaust string

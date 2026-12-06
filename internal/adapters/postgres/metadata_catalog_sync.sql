@@ -218,6 +218,7 @@ DECLARE
     members jsonb;
     version_keys jsonb;
     dictionary_missing boolean;
+    dictionary_complete boolean;
     transaction_snapshot boolean := current_setting('transaction_isolation') IN ('repeatable read','serializable');
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -330,14 +331,22 @@ BEGIN
         END IF;
 
         IF transaction_snapshot THEN
-            -- A pruner may have committed before we acquired the scope
-            -- fence, after this transaction's snapshot. Make that conflict
-            -- a serialization failure instead of posting a retired ID.
-            PERFORM d.val_id FROM facet_values d
-            JOIN facet_fields f USING (scope_id,field_id)
-            JOIN (SELECT DISTINCT field,value FROM jsonb_to_recordset(members) AS m(field text,value jsonb)) k
-              ON (k.field,k.value)=(f.field,d.value)
-            WHERE d.scope_id=sid ORDER BY d.field_id,d.value FOR KEY SHARE OF d;
+            -- Pin visible values and reject incomplete mappings before
+            -- publishing postings from this transaction's fixed snapshot.
+            WITH keys AS MATERIALIZED (
+                SELECT DISTINCT field,value FROM jsonb_to_recordset(members) AS m(field text,value jsonb)
+            ), pinned AS MATERIALIZED (
+                SELECT d.val_id FROM facet_values d
+                JOIN facet_fields f USING (scope_id,field_id)
+                JOIN keys k ON (k.field,k.value)=(f.field,d.value)
+                WHERE d.scope_id=sid ORDER BY d.field_id,d.value FOR KEY SHARE OF d
+            )
+            SELECT (SELECT count(*) FROM pinned)=(SELECT count(*) FROM keys)
+            INTO dictionary_complete;
+            IF NOT dictionary_complete OR
+                (SELECT count(*) FROM jsonb_object_keys(version_keys)) <> cardinality(batch.versions) THEN
+                RAISE EXCEPTION 'facet dictionary changed during publication' USING ERRCODE='40001';
+            END IF;
         END IF;
 
         INSERT INTO facet_postings (scope_id,field_id,val_id,version_int)
