@@ -28,25 +28,29 @@ const profileLimit = 50
 const responseMargin = 50 * time.Millisecond
 
 type configuration struct {
-	Endpoint        string  `json:"endpoint"`
-	Protocol        string  `json:"protocol"`
-	Model           string  `json:"model"`
-	BaseProfile     string  `json:"base_profile"`
-	CandidateCount  int     `json:"candidate_count"`
-	Ranking         string  `json:"ranking"`
-	RerankWeight    float64 `json:"rerank_weight"`
-	MaxDocChars     int     `json:"max_doc_chars"`
-	IncludeTitle    bool    `json:"include_title"`
-	CacheScores     bool    `json:"cache_scores"`
-	TimeoutMS       int     `json:"timeout_ms"`
-	FallbackOnError bool    `json:"fallback_on_error"`
+	Endpoint            string  `json:"endpoint"`
+	Protocol            string  `json:"protocol"`
+	Model               string  `json:"model"`
+	BaseProfile         string  `json:"base_profile"`
+	CandidateCount      int     `json:"candidate_count"`
+	Ranking             string  `json:"ranking"`
+	RerankWeight        float64 `json:"rerank_weight"`
+	MaxDocChars         int     `json:"max_doc_chars"`
+	IncludeTitle        bool    `json:"include_title"`
+	CacheScores         bool    `json:"cache_scores"`
+	SkipRerankMargin    float64 `json:"skip_rerank_margin"`
+	NarrowRerankMargin  float64 `json:"narrow_rerank_margin"`
+	NarrowRerankCount   int     `json:"narrow_rerank_count"`
+	RerankTopScoreFloor float64 `json:"rerank_top_score_floor"`
+	TimeoutMS           int     `json:"timeout_ms"`
+	FallbackOnError     bool    `json:"fallback_on_error"`
 }
 
 func readConfig(raw json.RawMessage) (configuration, error) {
 	cfg := configuration{
 		Protocol: "tei", BaseProfile: "core.retrieve/default", CandidateCount: 50,
 		Ranking: "rerank_only", RerankWeight: 0.7, MaxDocChars: 4000, IncludeTitle: true,
-		TimeoutMS: 2500, FallbackOnError: true,
+		TimeoutMS: 2500, FallbackOnError: true, NarrowRerankCount: 15,
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "invalid reranker configuration")
@@ -206,6 +210,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		return quivrplugin.Rank(), nil
 	}
 	rerankCount := min(max(cfg.CandidateCount, 0), len(servedCandidates))
+	rerankCount = adaptiveDepth(cfg, req.Query.Mode, servedCandidates, rerankCount, req.Limit)
 	candidates := servedCandidates[:rerankCount]
 	tail := servedCandidates[rerankCount:]
 	if len(candidates) == 0 {
@@ -295,6 +300,26 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		"errors_total", snap.Errors, "title_anchors_formatted_total", snap.TitleAnchorsFormatted)
 	hits := appendTail(rank(cfg, candidates, scores), tail)
 	return quivrplugin.Rank(hits[:min(len(hits), req.Limit)]...), nil
+}
+
+// adaptiveDepth uses the base profile's top-two score gap for hybrid queries.
+// Thresholds are calibrated on the score scale of the configured base profile.
+func adaptiveDepth(cfg configuration, mode string, candidates []quivrplugin.Candidate, depth, limit int) int {
+	if mode != "hybrid" || (cfg.SkipRerankMargin == 0 && cfg.NarrowRerankMargin == 0) || depth < 2 {
+		return depth
+	}
+	top, second := candidates[0].Score, candidates[1].Score
+	if top <= 0 || top < cfg.RerankTopScoreFloor || second < 0 || math.IsInf(top, 0) {
+		return depth
+	}
+	margin := top - second
+	if cfg.SkipRerankMargin > 0 && margin >= cfg.SkipRerankMargin {
+		return 0
+	}
+	if cfg.NarrowRerankMargin > 0 && margin >= cfg.NarrowRerankMargin {
+		return min(depth, max(limit, cfg.NarrowRerankCount))
+	}
+	return depth
 }
 
 // appendTail appends untouched base-ranker tail candidates below the reranked

@@ -76,6 +76,27 @@ configuration:
         type: boolean
         default: false
         description: Reuse up to 4096 pair scores in memory. Enable only for a pinned model with batch-independent scores.
+      skip_rerank_margin:
+        type: number
+        minimum: 0
+        default: 0
+        description: Skip reranking in hybrid mode when the difference between the top two base scores reaches this value. Zero disables skipping.
+      narrow_rerank_margin:
+        type: number
+        minimum: 0
+        default: 0
+        description: Narrow the rerank shortlist in hybrid mode when the difference between the top two base scores reaches this value. Zero disables narrowing.
+      narrow_rerank_count:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 15
+        description: Target shortlist depth when narrowing, with a lower bound of the requested result limit.
+      rerank_top_score_floor:
+        type: number
+        minimum: 0
+        default: 0
+        description: Minimum top base score for enabling either adaptive decision.
       timeout_ms:
         type: integer
         minimum: 100
