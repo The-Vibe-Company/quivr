@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Finite-sample conformal & Learn-Then-Test (LTT) calibration for zero-relevance abstention.
 
-Fits the opt-in ``newsroom.retrieve`` abstention knobs (``abstention_logit_floor``,
-``abstention_carz_floor``, and ``relevance_cutoff_min_keep: 0``) with finite-sample
+Fits ``abstention_logit_floor`` from text reranker scores with finite-sample
 false-positive-rate (FPR) guarantees on no-answer queries, using Python stdlib only.
+Historical runs with visual CARZ signals can still be analyzed. They produce a
+calibration report without a deployable configuration fragment.
 
 Primary JSONL input schema (one JSON object per line)::
 
@@ -12,7 +13,7 @@ Primary JSONL input schema (one JSON object per line)::
       "split": "cal",
       "answerable": false,
       "top1_margin": -2.45,
-      "top1_carz": 2.80,
+      "top1_carz": null,
       "n_returned": 50,
       "pipeline": {
         "reranker": "Qwen/Qwen3-Reranker-4B",
@@ -30,8 +31,8 @@ Field semantics:
   - ``answerable``: boolean (``false`` for zero-relevance / no-answer queries).
   - ``top1_margin``: finite float (highest raw reranker score in
     ``rerank_score_space``) or ``null`` when no candidate was scored by a reranker.
-  - ``top1_carz``: finite float (highest Stage-1 visual CARZ z-score among
-    near-captionless photos unjudged by the reranker) or ``null`` when absent.
+  - ``top1_carz``: legacy visual evidence for historical runs. Omit or use
+    ``null`` for text-only calibration.
   - ``n_returned``: non-negative integer count of returned items prior to abstention.
   - ``pipeline``: object with required keys ``reranker``, ``instruction_sha``,
     ``top_k``, and ``embedder``. All records must share one canonical SHA-256
@@ -715,15 +716,7 @@ def query_returns_items(
     logit_floor: float,
     carz_floor: float,
 ) -> bool:
-    """Mirror newsroom.retrieve shouldAbstain: return True iff >= 1 item is returned.
-
-    Matches plugins/newsroom-retrieve/plugin/precision.go:
-      - If no items exist prior to abstention (n_returned == 0), result is empty.
-      - If the reranker scored no record (top1_margin is None), shouldAbstain
-        does not abstain (returns items).
-      - Otherwise, returns items iff top1_margin >= logit_floor OR
-        (top1_carz is not None and top1_carz >= carz_floor).
-    """
+    """Evaluate the text abstention floor and the visual veto in historical runs."""
     if record.n_returned == 0:
         return False
     if record.top1_margin is None:
@@ -1128,20 +1121,16 @@ def fit_ltt_grid(
 
 def build_newsroom_config_fragment(
     logit_floor: float,
-    carz_floor: float,
     *,
     min_keep: int = 0,
 ) -> dict[str, Any]:
     """Build a pure newsroom.retrieve configuration fragment matching quivr-plugin.yaml."""
     if not _is_finite_number(logit_floor) or not (LOGIT_FLOOR_MIN <= float(logit_floor) <= LOGIT_FLOOR_MAX):
         raise ValueError(f'abstention_logit_floor must be in [{LOGIT_FLOOR_MIN}, {LOGIT_FLOOR_MAX}]')
-    if not _is_finite_number(carz_floor) or not (CARZ_FLOOR_MIN <= float(carz_floor) <= CARZ_FLOOR_MAX):
-        raise ValueError(f'abstention_carz_floor must be in [{CARZ_FLOOR_MIN}, {CARZ_FLOOR_MAX}]')
     if type(min_keep) is not int or not (MIN_KEEP_MIN <= min_keep <= MIN_KEEP_MAX):
         raise ValueError(f'relevance_cutoff_min_keep must be an integer in [{MIN_KEEP_MIN}, {MIN_KEEP_MAX}]')
     return {
         'abstention_logit_floor': float(logit_floor),
-        'abstention_carz_floor': float(carz_floor),
         'relevance_cutoff_min_keep': min_keep,
     }
 
@@ -1255,7 +1244,10 @@ def calibrate(
         cf = selected_source['abstention_carz_floor']
 
     result['feasible'] = True
-    result['newsroom_config'] = build_newsroom_config_fragment(lf, cf, min_keep=0)
+    result['newsroom_config'] = (
+        None if any(record.top1_carz is not None for record in records)
+        else build_newsroom_config_fragment(lf)
+    )
     result['heldout_evaluation'] = (
         evaluate_thresholds(heldout_records, lf, cf) if heldout_records else None
     )
@@ -1363,7 +1355,7 @@ def render_markdown_report(result: dict[str, Any]) -> str:
         ])
 
     lines.extend(['', '## Selected `newsroom.retrieve` Configuration Fragment', ''])
-    if result['feasible']:
+    if result['newsroom_config'] is not None:
         lines.extend([
             f"Method: `{result['method']}` at `alpha = {result['target_alpha']}`.",
             '',
@@ -1371,6 +1363,8 @@ def render_markdown_report(result: dict[str, Any]) -> str:
             json.dumps(result['newsroom_config'], indent=2),
             '```',
         ])
+    elif result['feasible']:
+        lines.append('Historical visual CARZ calibration is available for analysis only.')
     else:
         lines.append(
             f"**REFUSED (`{result['refusal_code']}`):** {result['refusal_reason']}"
@@ -1496,6 +1490,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_md = render_markdown_report(result)
 
     out_dir = pathlib.Path(args.out_dir) if args.out_dir else None
+    config_out = pathlib.Path(args.config_out) if args.config_out else None
+    config_paths = []
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / 'calibration.json').write_text(
@@ -1503,11 +1499,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             encoding='utf-8',
         )
         (out_dir / 'report.md').write_text(report_md, encoding='utf-8')
-        if result['feasible']:
-            (out_dir / 'newsroom_config.json').write_text(
-                json.dumps(result['newsroom_config'], indent=2, allow_nan=False) + '\n',
-                encoding='utf-8',
-            )
+        config_paths.append(out_dir / 'newsroom_config.json')
 
     if args.json_out:
         path = pathlib.Path(args.json_out)
@@ -1517,13 +1509,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         path = pathlib.Path(args.report_out)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(report_md, encoding='utf-8')
-    if args.config_out and result['feasible']:
-        path = pathlib.Path(args.config_out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(result['newsroom_config'], indent=2, allow_nan=False) + '\n',
-            encoding='utf-8',
-        )
+    if config_out is not None:
+        config_paths.append(config_out)
+    newsroom_config = result['newsroom_config']
+    for path in config_paths:
+        if newsroom_config is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(newsroom_config, indent=2, allow_nan=False) + '\n', encoding='utf-8')
 
     if not any((out_dir, args.json_out, args.report_out, args.config_out)):
         print(json.dumps(result, indent=2, allow_nan=False))
@@ -1531,6 +1525,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not result['feasible']:
         print(
             f"refused ({result['refusal_code']}): {result['refusal_reason']}",
+            file=sys.stderr,
+        )
+        return 2
+    if config_out is not None and newsroom_config is None:
+        print(
+            f'error: no deployable newsroom configuration for {config_out}. '
+            'Use text-only calibration data or omit --config-out to generate a report.',
             file=sys.stderr,
         )
         return 2

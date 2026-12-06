@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -171,7 +172,7 @@ func TestGenrePriorWeightZeroUnchangedAndDemotesLowCoverageDigest(t *testing.T) 
 		digest := makeTextArticle("digest", "Harbour | Budget | Rail | Weather", digestBody, digestBody, 1.50)
 		article := makeTextArticle("article", "Automated gantry cranes open at northern terminal", articleBody, articleBody, 1.30)
 		fullCovDigest := makeTextArticle("digest_cov", "Harbour | Budget | Rail | Weather", highCovDigestBody, highCovDigestBody, 1.20)
-		photo := photoBundle(0, true, 1.10)
+		photo := &recordBundle{RecordID: "photo", Modality: "image", FinalScore: 1.10}
 		photo.Title = "A | B | C | D"
 		return []*recordBundle{digest, article, fullCovDigest, photo}
 	}
@@ -233,11 +234,13 @@ func TestGenrePriorEndToEndDeepRerank(t *testing.T) {
 			makeTextArticle("bg2", "Coastal weather advisory", "High winds expected along the southern coast.", "High winds expected along the southern coast.", 0.55),
 		}
 	}
-	req := deepReq("automated gantry cranes northern terminal", "text")
+	req := &quivrplugin.SearchRequest{Profile: "deep", Limit: 10}
+	req.Query.Text = "automated gantry cranes northern terminal"
+	req.Scope.Modalities = []string{"text"}
 	r := retriever{client: newRerankHTTPClient()}
 
-	cfgOff := mmConfig(t, tei.srv.URL, "", "")
-	outOff, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfgOff, time.Now(), makePool(), cascadeTierFull, nil)
+	cfgOff := configurationForGenreTest(t, tei.srv.URL, "")
+	outOff, _, err := r.applyTextRerank(context.Background(), req, cfgOff, time.Now(), makePool(), cascadeTierFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,8 +248,8 @@ func TestGenrePriorEndToEndDeepRerank(t *testing.T) {
 		t.Fatalf("baseline expected digest at #1, got %s", outOff[0].RecordID)
 	}
 
-	cfgOn := mmConfig(t, tei.srv.URL, "", `,"genre_prior_weight":0.5`)
-	outOn, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfgOn, time.Now(), makePool(), cascadeTierFull, nil)
+	cfgOn := configurationForGenreTest(t, tei.srv.URL, `,"genre_prior_weight":0.5`)
+	outOn, _, err := r.applyTextRerank(context.Background(), req, cfgOn, time.Now(), makePool(), cascadeTierFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,4 +311,13 @@ func TestGenrePriorPenaltyScalesWithNonZScoreRankings(t *testing.T) {
 			}
 		}
 	}
+}
+
+func configurationForGenreTest(t *testing.T, endpoint, extra string) configuration {
+	t.Helper()
+	cfg, err := readConfig(json.RawMessage(fmt.Sprintf(`{"rerank_endpoint":%q%s}`, endpoint, extra)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }

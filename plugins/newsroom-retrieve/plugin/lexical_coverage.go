@@ -54,11 +54,5 @@ func lexicalPoolCoverage(aspects []string, lexical []quivrplugin.Candidate) floa
 // lead and the CommonMetadata fields the source text carries.
 func lexicalEvidence(c quivrplugin.Candidate) string {
 	parts := []string{c.Title, c.Text, c.PassageText, c.LeadPassage}
-	if m := c.CommonMetadata; m != nil {
-		parts = append(parts, m.Source)
-		for _, list := range [][]string{m.Author, m.Subjects, m.Tags, m.Country, m.Place, m.Persons} {
-			parts = append(parts, list...)
-		}
-	}
-	return strings.Join(parts, " ")
+	return strings.Join(appendEvidenceMetadata(parts, c.CommonMetadata), " ")
 }

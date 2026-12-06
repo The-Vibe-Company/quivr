@@ -8,18 +8,19 @@ Quivr ships a general-purpose retrieval plugin (`core.retrieve`) and a configura
 
 This guide explains how to deploy **`newsroom.retrieve`** alongside tuned **`multimodal.embed`** packing, and outlines the disciplined evaluation loop used to build and validate domain search plugins.
 
-## Two search profiles on one index
+## Search profiles on one index
 
-Both retrieval tiers share a single Weaviate vector and lexical index backed by one embedding space (`google/embeddinggemma-2`, 768 dimensions):
+These profiles share a single Weaviate vector and lexical index backed by one embedding space (`google/embeddinggemma-2`, 768 dimensions):
 
 | Profile | What it runs |
 | --- | --- |
 | `newsroom.retrieve/default` | Combines keyword and vector candidates with signals from the headline, lead passage and matching metadata. |
-| `newsroom.retrieve/deep` | Optional reranking of article and photo candidates via `rerank_endpoint`. The full tier scores up to `rerank_top_k` candidates (default 50) and can extend scoring into its limit-gated Recall Band. By default it blends logit margins with the initial scores using Z-score fusion. |
+| `newsroom.retrieve/fast` | Honors `query.mode` for dense (`semantic`), `lexical`, and `hybrid` search. Caps candidate depth, uses single-view legs (`dense_view_mode` and `lexical_view_mode` both `"none"`), and skips lead hydration and reranking (`max_cost_cents: 0`). |
+| `newsroom.retrieve/deep` | Optional reranking of article candidates via `rerank_endpoint`. The full tier scores up to `rerank_top_k` candidates (default 50) and can extend scoring into the Recall Band when the requested limit reaches it. The medium and adaptive skip tiers omit the Recall Band. By default reranking blends logit margins with the initial scores using Z-score fusion. |
 
-### Configure deep reranking
+### Configure text reranking
 
-Set `rerank_endpoint` to have the service score the query against each shortlisted candidate’s text. With the default `rerank_visual_mode: "rerank_all"`, this includes photo candidates, using text such as their captions. Image-to-image searches skip this pass. With the endpoint unset, the profile uses the initial ranking.
+Set `rerank_endpoint` to score shortlisted articles on the `deep` profile in semantic or hybrid mode. Set `scope.modalities` to `["text"]` to restrict the shortlist to articles. Lexical searches, the `fast` profile, image searches, and searches with the endpoint unset return the initial ranking.
 
 - **Recall Band.** On the full tier, `rerank_band_start` and `rerank_band_end` define the ranks the band can reorder. The defaults are 30 and 80, so the band covers ranks 31 through 80. The full tier can score extra candidates if the band extends beyond the main rerank window and the requested `limit` is greater than the band start.
 - **Score space.** The default `rerank_score_space: "logit"` reads margins from `raw_score` when the endpoint includes them. It converts probabilities to log-odds when the endpoint returns only probabilities.

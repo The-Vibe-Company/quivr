@@ -20,9 +20,8 @@ import (
 
 const (
 	maxCandidates = 400
-	// defaultRerankInstruction is one rubric for mixed newsroom corpora: it
-	// judges articles and photos (via caption and metadata) against the query.
-	defaultRerankInstruction = "Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query"
+	// Maintain the default instruction sent to the text reranker.
+	defaultRerankInstruction = "Given a newsroom search query, judge whether the news article directly answers the query"
 )
 
 const (
@@ -81,7 +80,6 @@ type configuration struct {
 	RerankBandEnd                 int     `json:"rerank_band_end"`
 	RerankBandMaxChars            int     `json:"rerank_band_max_chars"`
 	RerankBandWeight              float64 `json:"rerank_band_weight"`
-	RerankPhotoMaxChars           int     `json:"rerank_photo_max_chars"`
 	RerankConfidenceGateLo        float64 `json:"rerank_confidence_gate_lo"`
 	RerankConfidenceGateHi        float64 `json:"rerank_confidence_gate_hi"`
 	RerankDepthPolicy             string  `json:"rerank_depth_policy"`
@@ -95,35 +93,15 @@ type configuration struct {
 	CascadeMediumJaccardThreshold float64 `json:"cascade_medium_jaccard_threshold"`
 	CascadeMediumMarginThreshold  float64 `json:"cascade_medium_margin_threshold"`
 	CascadeMediumDGapThreshold    float64 `json:"cascade_medium_dgap_threshold"`
-	VisualDenseK                  int     `json:"visual_dense_k"`
-	VisualQueryPrefix             string  `json:"visual_query_prefix"`
-	ModalityCalibration           string  `json:"modality_calibration"`
-	RerankVisualMode              string  `json:"rerank_visual_mode"`
+
+	VisualQueryPrefix string `json:"visual_query_prefix"`
 
 	AsinhScale            float64 `json:"asinh_scale"`
 	AsinhScoreWeight      float64 `json:"asinh_score_weight"`
 	PhotoAsinhScoreWeight float64 `json:"photo_asinh_score_weight"`
 	PhotoRRFK             float64 `json:"photo_rrf_k"`
-	CARZTextMu            float64 `json:"carz_text_mu"`
-	CARZTextSigma         float64 `json:"carz_text_sigma"`
-	CARZImageMu           float64 `json:"carz_image_mu"`
-	CARZImageSigma        float64 `json:"carz_image_sigma"`
-	MOORPeaknessTau       float64 `json:"moor_peakness_tau"`
-	MOORPeaknessGamma     float64 `json:"moor_peakness_gamma"`
-	MOORGateFloor         float64 `json:"moor_gate_floor"`
-	MOORDeltaGap          float64 `json:"moor_delta_gap"`
 
-	RerankBimodalDivLambda   float64 `json:"rerank_bimodal_div_lambda"`
-	RerankBimodalGapLogits   float64 `json:"rerank_bimodal_gap_logits"`
-	RerankBimodalFloorLogits float64 `json:"rerank_bimodal_floor_logits"`
-
-	// Visual-aware reranking (all opt-in; zero values keep the pooled blend).
-	RerankPhotoWeight         float64 `json:"rerank_photo_weight"`
-	RerankPhotoRichRunes      int     `json:"rerank_photo_rich_runes"`
-	RerankVisualProtectTau    float64 `json:"rerank_visual_protect_tau"`
-	RerankVisualProtect       float64 `json:"rerank_visual_protect"`
-	RerankVisualProtectSource string  `json:"rerank_visual_protect_source"`
-	EntityGateStrength        float64 `json:"entity_gate_strength"`
+	EntityGateStrength float64 `json:"entity_gate_strength"`
 
 	// Calibrated relevance floor & tail drop gap (opt-in: nil / 0 disables).
 	RelevanceFloor         *float64 `json:"relevance_floor"`
@@ -133,42 +111,7 @@ type configuration struct {
 	RelevanceFillMinPrefix int      `json:"relevance_fill_min_prefix"`
 	TailDropGap            float64  `json:"tail_drop_gap"`
 
-	// Multimodal (photo + caption) VLM reranking (opt-in: an empty endpoint
-	// disables it and leaves every request and score unchanged).
-	RerankMultimodalEndpoint    string `json:"rerank_multimodal_endpoint"`
-	RerankMultimodalTopK        int    `json:"rerank_multimodal_top_k"`
-	RerankMultimodalTimeoutMS   int    `json:"rerank_multimodal_timeout_ms"`
-	RerankMultimodalInstruction string `json:"rerank_multimodal_instruction"`
-	RerankMultimodalSendCaption *bool  `json:"rerank_multimodal_send_caption"`
-	// Optional affine bridge from VLM margins onto the text reranker's scale
-	// for mixed pools (0 keeps the per-reranker z-score mapping).
-	RerankMultimodalScale float64 `json:"rerank_multimodal_scale"`
-	RerankMultimodalBias  float64 `json:"rerank_multimodal_bias"`
-	// Disagreement-based VLM depth routing, rescue floor & conditional skip (opt-in).
-	RerankMultimodalDepthPolicy  string  `json:"rerank_multimodal_depth_policy"`
-	RerankMultimodalTopKMin      int     `json:"rerank_multimodal_top_k_min"`
-	RerankMultimodalAgreeJaccard float64 `json:"rerank_multimodal_agree_jaccard"`
-	RerankMultimodalAgreeMargin  float64 `json:"rerank_multimodal_agree_margin"`
-	RerankMultimodalRescueFloor  float64 `json:"rerank_multimodal_rescue_floor"`
-	RerankMultimodalSkip4BMargin float64 `json:"rerank_multimodal_skip_4b_margin"`
-	RerankProgressiveSkipVLText  bool    `json:"rerank_progressive_skip_vl_text"`
-	// Opt-in VLM request extensions (default false: the request body is
-	// byte-identical for endpoints that reject unknown keys).
-	RerankMultimodalWeakCaption bool `json:"rerank_multimodal_weak_caption"`
-	RerankMultimodalAspects     bool `json:"rerank_multimodal_aspects"`
-	// Short-caption image-only routing, image-only bridge, VLM/text blend and
-	// captionless VLM weight (opt-in; see short_caption.go).
-	RerankMultimodalShortCapIORunes      int      `json:"rerank_multimodal_short_cap_io_runes"`
-	RerankMultimodalShortCapTriggerRunes int      `json:"rerank_multimodal_short_cap_trigger_runes"`
-	RerankMultimodalShortCapTriggerVisZ  float64  `json:"rerank_multimodal_short_cap_trigger_vis_z"`
-	RerankMultimodalIOScale              float64  `json:"rerank_multimodal_io_scale"`
-	RerankMultimodalIOBias               float64  `json:"rerank_multimodal_io_bias"`
-	RerankMultimodalAlpha                float64  `json:"rerank_multimodal_alpha"`
-	RerankCaptionlessVLMWeight           float64  `json:"rerank_captionless_vlm_weight"`
-	VisualRegions                        []string `json:"visual_regions"`
-
-	// Stage-1 pure-visual recall reserve (opt-in: 0 disables it).
-	VisualReserveK int `json:"visual_reserve_k"`
+	VisualRegions []string `json:"visual_regions"`
 
 	// Structural genre prior for text documents (opt-in: 0 disables it).
 	GenrePriorWeight float64  `json:"genre_prior_weight"`
@@ -176,8 +119,8 @@ type configuration struct {
 
 	// Zero-relevance abstention (opt-in: nil disables it).
 	AbstentionLogitFloor *float64 `json:"abstention_logit_floor"`
-	AbstentionCARZFloor  float64  `json:"abstention_carz_floor"`
-	SoftAbstention       bool     `json:"soft_abstention"`
+
+	SoftAbstention bool `json:"soft_abstention"`
 
 	// Query-focused text surrogates (opt-in).
 	RerankQuerySnippets  bool `json:"rerank_query_snippets"`
@@ -189,11 +132,6 @@ type configuration struct {
 
 	// Lexical coverage scaling of the BM25 legs (opt-in: 0 disables).
 	LexicalCoveragePower float64 `json:"lexical_coverage_power"`
-
-	// Separate visual_full and joint image calibration buckets (opt-in).
-	SplitVisualJointBuckets bool    `json:"split_visual_joint_buckets"`
-	CARZJointMu             float64 `json:"carz_joint_mu"`
-	CARZJointSigma          float64 `json:"carz_joint_sigma"`
 
 	// Entity gate variant and phrase proximity (opt-in beyond "single").
 	EntityGateMode      string  `json:"entity_gate_mode"`
@@ -247,7 +185,6 @@ func (c configuration) forFastTextQuery(req *quivrplugin.SearchRequest) configur
 	}
 	c.DenseK = min(clampK(c.DenseK, req.Limit), denseCap)
 	c.LexicalK = min(clampK(c.LexicalK, req.Limit), max(lexicalFloor, lookahead))
-	c.VisualDenseK = min(c.VisualDenseK, visualCap)
 	c.DenseViewMode, c.LexicalViewMode = "none", "none"
 	includeLead := false
 	c.IncludeLead = &includeLead
@@ -325,7 +262,6 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		RerankBandMaxChars:            900,
 		RerankBandWeight:              0.85,
 		RerankInstruction:             defaultRerankInstruction,
-		RerankPhotoMaxChars:           800,
 		RerankConfidenceGateLo:        -2.2,
 		RerankConfidenceGateHi:        2.2,
 		RerankDepthPolicy:             depthPolicyFixed,
@@ -338,38 +274,20 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		CascadeMediumJaccardThreshold: 0.30,
 		CascadeMediumMarginThreshold:  0.08,
 		CascadeMediumDGapThreshold:    1.50,
-		VisualDenseK:                  50,
-		VisualQueryPrefix:             "",
-		ModalityCalibration:           "minmax",
-		RerankVisualMode:              "rerank_all",
-		AsinhScale:                    3.0,
-		AsinhScoreWeight:              0.70,
-		PhotoAsinhScoreWeight:         0.55,
-		PhotoRRFK:                     20,
-		CARZTextMu:                    0.52,
-		CARZTextSigma:                 0.045,
-		CARZImageMu:                   0.53,
-		CARZImageSigma:                0.032,
-		MOORPeaknessTau:               4.2,
-		MOORPeaknessGamma:             0.7,
-		MOORGateFloor:                 0.70,
-		MOORDeltaGap:                  1.5,
-		RerankBimodalDivLambda:        0,
-		RerankBimodalGapLogits:        6.5,
-		RerankBimodalFloorLogits:      -5.5,
-		RelevanceCutoffConf:           2.0,
-		RelevanceCutoffMinKeep:        3,
-		RerankVisualProtectSource:     visualProtectFused,
-		RerankMultimodalDepthPolicy:   multimodalDepthFixed,
-		RerankMultimodalTopKMin:       defaultRerankMultimodalTopKMin,
-		RerankMultimodalAgreeJaccard:  defaultRerankMultimodalAgreeJaccard,
-		RerankMultimodalAgreeMargin:   defaultRerankMultimodalAgreeMargin,
-		RerankMultimodalAlpha:         1,
-		AbstentionCARZFloor:           4.2,
-		BM25SoftAndMinAspects:         3,
-		CARZJointMu:                   0.53,
-		CARZJointSigma:                0.032,
-		EntityGateMode:                entityGateSingle,
+
+		VisualQueryPrefix: "",
+
+		AsinhScale:            3.0,
+		AsinhScoreWeight:      0.70,
+		PhotoAsinhScoreWeight: 0.55,
+		PhotoRRFK:             20,
+
+		RelevanceCutoffConf:    2.0,
+		RelevanceCutoffMinKeep: 3,
+
+		BM25SoftAndMinAspects: 3,
+
+		EntityGateMode: entityGateSingle,
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -382,60 +300,11 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_endpoint must be an absolute HTTP(S) URL without embedded credentials or fragment")
 		}
 	}
-	if err := validateMultimodal(&cfg); err != nil {
-		return cfg, err
-	}
-	if cfg.VisualDenseK < 0 || cfg.VisualDenseK > maxCandidates {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_dense_k must be between 0 and 400")
-	}
 	if utf8.RuneCountInString(cfg.VisualQueryPrefix) > maxVisualPrefixRunes {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_query_prefix must be at most 64 characters")
 	}
-	if cfg.ModalityCalibration == "" {
-		cfg.ModalityCalibration = calibrationMinMax
-	}
-	switch cfg.ModalityCalibration {
-	case calibrationNone, calibrationMinMax, calibrationCARZStatic, calibrationCARZMOOR, calibrationCARZMOORGap:
-	default:
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "modality_calibration must be \"none\", \"minmax\", \"carz_static\", \"carz_moor\", or \"carz_moor_gap\"")
-	}
-	if !(cfg.MOORDeltaGap >= 0 && cfg.MOORDeltaGap <= 20) {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "moor_delta_gap must be between 0 and 20")
-	}
-	if !(cfg.RerankBimodalDivLambda >= 0 && cfg.RerankBimodalDivLambda <= 5) ||
-		!(cfg.RerankBimodalGapLogits >= 0 && cfg.RerankBimodalGapLogits <= 30) ||
-		!(cfg.RerankBimodalFloorLogits >= -30 && cfg.RerankBimodalFloorLogits <= 20) {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_bimodal_div_lambda must be between 0 and 5, rerank_bimodal_gap_logits between 0 and 30, and rerank_bimodal_floor_logits between -30 and 20")
-	}
 	if !(cfg.AsinhScale > 0) || !(cfg.PhotoRRFK >= 1) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "asinh_scale must be positive and photo_rrf_k at least 1")
-	}
-	if !(cfg.CARZTextSigma > 0) || !(cfg.CARZImageSigma > 0) || !(cfg.MOORPeaknessGamma > 0) {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "carz_text_sigma, carz_image_sigma and moor_peakness_gamma must be positive")
-	}
-	if !(cfg.MOORGateFloor >= 0 && cfg.MOORGateFloor <= 1) {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "moor_gate_floor must be between 0 and 1")
-	}
-	if cfg.RerankVisualMode == "" {
-		cfg.RerankVisualMode = "rerank_all"
-	}
-	if cfg.RerankVisualMode != "preserve_rank" && cfg.RerankVisualMode != "rerank_all" && cfg.RerankVisualMode != "skip_rerank" {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_mode must be \"preserve_rank\", \"rerank_all\", or \"skip_rerank\"")
-	}
-	if cfg.RerankPhotoMaxChars < 200 || cfg.RerankPhotoMaxChars > 4000 {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_max_chars must be between 200 and 4000")
-	}
-	if !(cfg.RerankPhotoWeight >= 0 && cfg.RerankPhotoWeight <= 1) || cfg.RerankPhotoRichRunes < 0 || cfg.RerankPhotoRichRunes > 4000 {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_weight must be between 0 and 1 and rerank_photo_rich_runes between 0 and 4000")
-	}
-	if !(cfg.RerankVisualProtectTau >= 0 && cfg.RerankVisualProtectTau <= 10) || !(cfg.RerankVisualProtect >= 0 && cfg.RerankVisualProtect <= 1) {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_protect_tau must be between 0 and 10 and rerank_visual_protect between 0 and 1")
-	}
-	if cfg.RerankVisualProtectSource == "" {
-		cfg.RerankVisualProtectSource = visualProtectFused
-	}
-	if cfg.RerankVisualProtectSource != visualProtectFused && cfg.RerankVisualProtectSource != visualProtectVisualOnly {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_protect_source must be \"fused\" or \"visual_only\"")
 	}
 	if !(cfg.EntityGateStrength >= 0 && cfg.EntityGateStrength <= 5) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "entity_gate_strength must be between 0 and 5")
@@ -451,28 +320,8 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if cfg.RelevanceFillMinPrefix < 0 || cfg.RelevanceFillMinPrefix > maxCandidates {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "relevance_fill_min_prefix must be between 0 and 400")
 	}
-	if cfg.RerankMultimodalDepthPolicy == "" {
-		cfg.RerankMultimodalDepthPolicy = multimodalDepthFixed
-	}
-	if cfg.RerankMultimodalDepthPolicy != multimodalDepthFixed && cfg.RerankMultimodalDepthPolicy != multimodalDepthDisagreement {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_depth_policy must be \"fixed\" or \"disagreement\"")
-	}
-	if cfg.RerankMultimodalTopKMin < 1 || cfg.RerankMultimodalTopKMin > quivrplugin.MaxCandidateThumbnails {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", fmt.Sprintf("rerank_multimodal_top_k_min must be between 1 and %d", quivrplugin.MaxCandidateThumbnails))
-	}
-	if !(cfg.RerankMultimodalAgreeJaccard >= 0 && cfg.RerankMultimodalAgreeJaccard <= 1) ||
-		!(cfg.RerankMultimodalAgreeMargin >= 0 && cfg.RerankMultimodalAgreeMargin <= 20) {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_agree_jaccard must be between 0 and 1 and rerank_multimodal_agree_margin between 0 and 20")
-	}
-	if !(cfg.RerankMultimodalRescueFloor >= 0 && cfg.RerankMultimodalRescueFloor <= 30) ||
-		!(cfg.RerankMultimodalSkip4BMargin >= 0 && cfg.RerankMultimodalSkip4BMargin <= 30) {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_rescue_floor and rerank_multimodal_skip_4b_margin must be between 0 and 30")
-	}
-	if err := validateShortCaption(&cfg); err != nil {
+	if err := validateVisualRegions(&cfg); err != nil {
 		return cfg, err
-	}
-	if cfg.VisualReserveK < 0 || cfg.VisualReserveK > maxCandidates {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_reserve_k must be between 0 and 400")
 	}
 	if !(cfg.GenrePriorWeight >= 0 && cfg.GenrePriorWeight <= 5) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "genre_prior_weight must be between 0 and 5")
@@ -492,9 +341,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		cfg.RerankDepthPolicy = depthPolicyFixed
 	}
 	switch cfg.RerankDepthPolicy {
-	case depthPolicyFixed, depthPolicyMapSafe, depthPolicyMapFast, depthPolicyJoint1520, depthPolicyProbeCV:
+	case depthPolicyFixed, depthPolicyMapSafe, depthPolicyMapFast, depthPolicyJoint1520:
 	default:
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_depth_policy must be \"fixed\", \"map_safe\", \"map_fast\", \"joint_15_20\", or \"probe_cv\"")
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_depth_policy must be \"fixed\", \"map_safe\", \"map_fast\", or \"joint_15_20\"")
 	}
 	return cfg, nil
 }
@@ -522,21 +371,19 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		cfg = cfg.forFastTextQuery(req)
 	}
 
-	if cfg.fastPhotoFusionActive(req) && len(textToImageSpaces(req)) > 1 {
-		return nil, quivrplugin.TerminalSearchError("fast_photo_multiple_spaces",
-			"fast_photo_full_frame_rrf supports one eligible image space per search; disable the flag or search one image space")
-	}
-
 	if req.Round == 1 {
 		reqs, err := buildRound1Requests(req, cfg)
 		if err != nil {
 			return nil, err
 		}
+		if len(reqs) == 0 {
+			return quivrplugin.Rank(), nil
+		}
 		return quivrplugin.Ask(reqs...), nil
 	}
 
 	specs, _ := round1Specs(req, cfg)
-	var denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate
+	var denseUngrouped, lexicalFull []quivrplugin.Candidate
 	var fullFrame, jointFrame []quivrplugin.Candidate
 	extraByName := map[string]*extraLeg{}
 	addExtra := func(name string, weight float64, cands []quivrplugin.Candidate) {
@@ -560,10 +407,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			name = specs[s.RequestIndex].Name
 		}
 		switch name {
-		case legDense:
+		case legDense, legVisualDense:
 			denseUngrouped = append(denseUngrouped, s.Candidates...)
-		case legVisualDense:
-			visualDense = append(visualDense, s.Candidates...)
 		case legFastPhotoFull:
 			fullFrame = append(fullFrame, s.Candidates...)
 		case legFastPhotoJoint:
@@ -577,11 +422,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		default:
 			switch s.Request.Primitive {
 			case quivrplugin.PrimitiveNearVector:
-				if s.Request.QueryBlobID != "" || requestFiltersOnlyImage(s.Request) {
-					visualDense = append(visualDense, s.Candidates...)
-				} else {
-					denseUngrouped = append(denseUngrouped, s.Candidates...)
-				}
+				denseUngrouped = append(denseUngrouped, s.Candidates...)
 			case quivrplugin.PrimitiveBM25:
 				if len(lexicalFull) == 0 {
 					lexicalFull = s.Candidates
@@ -593,11 +434,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	// Path A — Image->Image: deduplicate by record keeping best visual score,
 	// skipping text scoring and text cross-encoder reranking.
 	if isImageQuery(req) {
-		allVisual := visualDense
-		if len(allVisual) == 0 {
-			allVisual = denseUngrouped
-		}
-		bundles := fuseImageToImage(allVisual)
+		bundles := fuseImageToImage(denseUngrouped)
 		if len(bundles) == 0 {
 			return quivrplugin.Rank(), nil
 		}
@@ -611,121 +448,66 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		}
 	}
 
-	bundles, denseForQPP, pureVisual := fuseAndScoreWithVisualDetailed(req, cfg, denseUngrouped, visualDense, lexicalFull, extras)
+	bundles, denseForQPP := fuseAndScore(req, cfg, denseUngrouped, lexicalFull, extras)
 	if cfg.fastPhotoFusionActive(req) && len(fullFrame) > 0 {
 		return rankTopBundles(fuseFastPhoto(bundles, fullFrame, jointFrame, lexicalFull), req.Limit), nil
 	}
-	if len(bundles) == 0 {
-		return quivrplugin.Rank(), nil
+	if len(bundles) == 0 || !textRerankActive(req, cfg, bundles) {
+		return rankTopBundles(bundles, req.Limit), nil
 	}
 
-	var rawVLM map[*recordBundle]float64
-	var fastPage []*recordBundle
+	var initialPage []*recordBundle
 	var softPage *quivrplugin.SearchAnswer
-	if deepRerankActive(req, cfg) {
-		if cfg.RelevanceCutoffFill && req.Limit > 0 {
-			// Fast has no reranker scores for abstention or the relevance floor.
-			// Snapshot the same fused page fast returns before deep reorders it.
-			fastPage = slices.Clone(resultPage(bundles, req.Limit))
-		}
-		if cfg.SoftAbstention {
-			// Save Stage-1 IDs, scores and explanations before reranking mutates the bundles.
-			softPage = rankTopBundles(bundles, req.Limit)
-		}
-		if cfg.RerankVisualMode == "preserve_rank" {
-			isPinned, textBundles, pinnedCount := partitionPureVisual(bundles)
-			if pinnedCount > 0 {
-				if len(textBundles) == 0 {
-					for _, b := range bundles {
-						appendExplanationTag(b, "visual=preserved")
-					}
-					logDeepDecision(ctx, req, cfg, started, cascadeDecision{Tier: cascadeTierSkip}, rerankExecMeta{}, nil)
-				} else {
-					decision := cascadeDecision{Tier: cascadeTierFull}
-					if cfg.AdaptiveCascade {
-						textDenseQPP := filterQPPForBundles(denseForQPP, textBundles)
-						decision.Confidence = computeStage1Confidence(textDenseQPP, lexicalFull, textBundles)
-						decision.Tier = decideCascadeTier(decision.Confidence, cfg.cascadeThresholds())
-					}
-					var meta rerankExecMeta
-					if decision.Tier == cascadeTierSkip {
-						annotateBundleExplanations(bundles, decision.Tier, "")
-					} else {
-						rerankedText, rmeta, rVLM, rerr := r.applyDeepRerankWithState(ctx, req, cfg, started, textBundles, decision.Tier, pureVisual)
-						if rerr != nil {
-							logDeepDecision(ctx, req, cfg, started, decision, rmeta, rerr)
-							return nil, rerr
-						}
-						meta = rmeta
-						rawVLM = rVLM
-						bundles = reassemblePreservedVisual(bundles, isPinned, rerankedText, rmeta.Fallback)
-						for i, b := range bundles {
-							if !isPinned[i] {
-								continue
-							}
-							if rmeta.Fallback {
-								annotateBundleExplanation(b, decision.Tier, rmeta.FallbackReason)
-							} else {
-								appendExplanationTag(b, "visual=preserved")
-							}
-						}
-					}
-					logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
-				}
-				pinned := make(map[*recordBundle]bool, pinnedCount)
-				for i, b := range bundles {
-					if isPinned[i] {
-						pinned[b] = true
-					}
-				}
-				return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, pinned, fastPage, softPage), nil
-			}
-		}
-
-		decision := cascadeDecision{Tier: cascadeTierFull}
-		if cfg.AdaptiveCascade {
-			decision.Confidence = computeStage1Confidence(denseForQPP, lexicalFull, bundles)
-			decision.Tier = decideCascadeTier(decision.Confidence, cfg.cascadeThresholds())
-		}
-		var meta rerankExecMeta
-		if decision.Tier == cascadeTierSkip {
-			annotateBundleExplanations(bundles, decision.Tier, "")
-		} else {
-			reranked, rmeta, rVLM, rerr := r.applyDeepRerankWithState(ctx, req, cfg, started, bundles, decision.Tier, pureVisual)
-			if rerr != nil {
-				logDeepDecision(ctx, req, cfg, started, decision, rmeta, rerr)
-				return nil, rerr
-			}
-			bundles = reranked
-			meta = rmeta
-			rawVLM = rVLM
-		}
-		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
+	if cfg.RelevanceCutoffFill && req.Limit > 0 {
+		// Snapshot the initial fused page before the text reranker reorders it.
+		initialPage = slices.Clone(resultPage(bundles, req.Limit))
+	}
+	if cfg.SoftAbstention {
+		// Save Stage-1 IDs, scores and explanations before reranking mutates the bundles.
+		softPage = rankTopBundles(bundles, req.Limit)
 	}
 
-	return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage), nil
-}
-
-// deepRerankActive reports whether Round 2 will run the deep cross-encoder
-// rerank for req. Round 1 reads it too, so photo legs ask for thumbnails only
-// when a multimodal rerank can actually consume them.
-func deepRerankActive(req *quivrplugin.SearchRequest, cfg configuration) bool {
-	skipImageOnlyRerank := cfg.RerankVisualMode == "skip_rerank" && isImageOnlyScope(req.Scope.Modalities)
-	return req.Profile == "deep" && cfg.RerankEndpoint != "" && req.Query.Mode != "lexical" && !skipImageOnlyRerank && !isImageQuery(req)
-}
-
-// blendParams returns the visual-aware zscore blend parameters.
-func (c configuration) blendParams(gateLo, gateHi float64) blendParams {
-	return blendParams{
-		W:             c.RerankWeight,
-		PhotoW:        c.RerankPhotoWeight,
-		Lo:            gateLo,
-		Hi:            gateHi,
-		RichRunes:     c.RerankPhotoRichRunes,
-		ProtectTau:    c.RerankVisualProtectTau,
-		Protect:       c.RerankVisualProtect,
-		ProtectSource: c.RerankVisualProtectSource,
+	decision := cascadeDecision{Tier: cascadeTierFull}
+	if cfg.AdaptiveCascade {
+		decision.Confidence = computeStage1Confidence(denseForQPP, lexicalFull, bundles)
+		decision.Tier = decideCascadeTier(decision.Confidence, cfg.cascadeThresholds())
 	}
+	var meta rerankExecMeta
+	if decision.Tier == cascadeTierSkip {
+		annotateBundleExplanations(bundles, decision.Tier, "")
+	} else {
+		reranked, rmeta, rerr := r.applyTextRerank(ctx, req, cfg, started, bundles, decision.Tier)
+		if rerr != nil {
+			logTextRerankDecision(ctx, req, cfg, started, decision, rmeta, rerr)
+			return nil, rerr
+		}
+		bundles = reranked
+		meta = rmeta
+	}
+	logTextRerankDecision(ctx, req, cfg, started, decision, meta, nil)
+
+	return finalizeTextResults(ctx, req, cfg, bundles, initialPage, softPage), nil
+}
+
+// textRerankActive allows the cross-encoder to score a text-only result pool.
+func textRerankActive(req *quivrplugin.SearchRequest, cfg configuration, bundles []*recordBundle) bool {
+	if cfg.RerankEndpoint == "" || req.Query.Mode == "lexical" {
+		return false
+	}
+	switch req.Profile {
+	case "deep":
+		if len(req.Scope.Modalities) > 0 && !isTextOnlyScope(req.Scope.Modalities) {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, b := range bundles {
+		if b.effectiveModality() != "text" {
+			return false
+		}
+	}
+	return true
 }
 
 func resultPage(bundles []*recordBundle, limit int) []*recordBundle {
@@ -823,7 +605,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 				maxVisual = maxRequests - 1
 			}
 			var photoLegs []namedRequest
-			if cfg.fastPhotoFusionActive(req) {
+			if cfg.fastPhotoFusionActive(req) && len(imgSpaces) == 1 {
 				photoLegs = cfg.fastPhotoLegs(visQuery, imgSpaces[0].ID, denseK)
 				if len(imgSpaces)+len(photoLegs) > maxVisual {
 					photoLegs = nil
@@ -836,12 +618,11 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 				specs = append(specs, namedRequest{
 					Name: legVisualDense,
 					Req: quivrplugin.CandidateRequest{
-						Primitive:  quivrplugin.PrimitiveNearVector,
-						QueryText:  visQuery,
-						Space:      sp.ID,
-						K:          denseK,
-						Filter:     cfg.textToImageVisualFilter(),
-						Thumbnails: cfg.thumbnailsFor(req),
+						Primitive: quivrplugin.PrimitiveNearVector,
+						QueryText: visQuery,
+						Space:     sp.ID,
+						K:         denseK,
+						Filter:    cfg.textToImageVisualFilter(),
 					},
 				})
 			}
@@ -855,28 +636,20 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			specs = append(specs, namedRequest{
 				Name: legLexical,
 				Req: quivrplugin.CandidateRequest{
-					Primitive:  quivrplugin.PrimitiveBM25,
-					QueryText:  lexQuery,
-					Field:      quivrplugin.FieldSource,
-					K:          lexK,
-					GroupBy:    "record",
-					Thumbnails: cfg.thumbnailsFor(req),
+					Primitive: quivrplugin.PrimitiveBM25,
+					QueryText: lexQuery,
+					Field:     quivrplugin.FieldSource,
+					K:         lexK,
+					GroupBy:   "record",
 				},
 			})
 		}
 		return specs, nil
 	}
 
-	// Path C (Text->Mixed) & Pure-Text Grand Champion path.
-	textSpace := servedTextSpace(req)
-	var mixedImgSpaces []quivrplugin.SearchSpace
-	if scopeAllowsImage(req.Scope.Modalities) {
-		mixedImgSpaces = servedImageIndexSpaces(req)
-	}
-	visK := clampVisualK(cfg.VisualDenseK)
-	emitVisual := (mode == "semantic" || mode == "hybrid") && len(mixedImgSpaces) > 0 && visK > 0
-
-	if mode == "semantic" && textSpace == nil && !emitVisual {
+	// Standard retrieval uses a single text-query space and the caller's scope.
+	textSpace := servedQuerySpace(req)
+	if mode == "semantic" && textSpace == nil {
 		return nil, quivrplugin.TerminalSearchError("missing_served_space", "semantic search requires a served vector space")
 	}
 
@@ -942,25 +715,6 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			})
 		}
 	}
-	if emitVisual {
-		visQuery := applyVisualQueryPrefix(req.Query.Text, cfg.VisualQueryPrefix)
-		for _, sp := range mixedImgSpaces {
-			if len(specs) >= maxRequests {
-				break
-			}
-			specs = append(specs, namedRequest{
-				Name: legVisualDense,
-				Req: quivrplugin.CandidateRequest{
-					Primitive:  quivrplugin.PrimitiveNearVector,
-					QueryText:  visQuery,
-					Space:      sp.ID,
-					K:          visK,
-					Filter:     cfg.textToImageVisualFilter(),
-					Thumbnails: cfg.thumbnailsFor(req),
-				},
-			})
-		}
-	}
 	return specs, nil
 }
 
@@ -996,32 +750,9 @@ func fuseAndScore(
 	denseUngrouped, lexicalFull []quivrplugin.Candidate,
 	extras []extraLeg,
 ) ([]*recordBundle, []quivrplugin.Candidate) {
-	return fuseAndScoreWithVisual(req, cfg, denseUngrouped, nil, lexicalFull, extras)
-}
-
-func fuseAndScoreWithVisual(
-	req *quivrplugin.SearchRequest,
-	cfg configuration,
-	denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate,
-	extras []extraLeg,
-) ([]*recordBundle, []quivrplugin.Candidate) {
-	bundles, denseForQPP, _ := fuseAndScoreWithVisualDetailed(req, cfg, denseUngrouped, visualDense, lexicalFull, extras)
-	return bundles, denseForQPP
-}
-
-func fuseAndScoreWithVisualDetailed(
-	req *quivrplugin.SearchRequest,
-	cfg configuration,
-	denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate,
-	extras []extraLeg,
-) ([]*recordBundle, []quivrplugin.Candidate, map[*recordBundle]float64) {
-	// Ignore pure-I2I corner-crop segments during T2I scoring (with safe
-	// fallback if only crops were returned) so 2D I2I crops never pollute T2I.
-	if req != nil && isImageOnlyScope(req.Scope.Modalities) {
-		visualDense = filterNonCropVisualCandidates(visualDense)
+	photoScope := req != nil && isImageOnlyScope(req.Scope.Modalities)
+	if photoScope {
 		denseUngrouped = filterNonCropVisualCandidates(denseUngrouped)
-	} else if len(visualDense) > 0 {
-		visualDense = filterNonCropVisualCandidates(visualDense)
 	}
 	byRecord := map[string]*recordBundle{}
 	// Modality-safe bundle lookup: dense passages always take precedence over
@@ -1045,9 +776,6 @@ func fuseAndScoreWithVisualDetailed(
 		}
 		if c.TotalPassages > b.TotalPassages {
 			b.TotalPassages = c.TotalPassages
-		}
-		if b.Thumbnail == nil && c.Thumbnail != nil && len(c.Thumbnail.Data) > 0 {
-			b.Thumbnail = c.Thumbnail
 		}
 		if lp := strings.TrimSpace(c.LeadPassage); lp != "" {
 			if b.LeadPassage == "" || (fromDense && !b.LeadPassageFromDense) {
@@ -1090,49 +818,18 @@ func fuseAndScoreWithVisualDetailed(
 		return b
 	}
 
-	// Primary ungrouped dense leg + optional dedicated visual dense leg:
-	// tracks FirstP/MaxP, PassageCount, BestSeg, SecondSeg, per-modality hits,
-	// and text-isolated floor so cross-modal image scores never distort text
-	// FirstP/MaxP ratios.
-	ungrpFloor := 0.0
-	textUngrpFloor := 0.0
-	hasTextFloor := false
-	anyUngrpFloor := 0.0
-	hasAnyFloor := false
-	denseMods := map[string]bool{}
-	seenSeg := make(map[string]bool, len(denseUngrouped)+len(visualDense))
+	// Track the best dense passage per record and the floor of the dense pool.
+	var ungrpFloor float64
+	var hasFloor bool
+	seenSeg := make(map[string]bool, len(denseUngrouped))
 	seenOrdinal := map[string]bool{}
-	pureVisual := map[*recordBundle]float64{}
 
-	ingestDense := func(c quivrplugin.Candidate, fromVisual bool) {
-		if fromVisual && strings.TrimSpace(c.Modality) == "" {
-			c.Modality = "image"
-		}
-		mod := candidateModality(c, fromVisual)
-		// key is the calibration bucket: the modality, or image_joint for joint
-		// image+text segments when split_visual_joint_buckets is set.
-		key := cfg.denseBucketKey(c, mod)
-		denseMods[key] = true
-		if !hasAnyFloor || c.Score < anyUngrpFloor {
-			anyUngrpFloor = c.Score
-			hasAnyFloor = true
-		}
-		if mod == "text" && (!hasTextFloor || c.Score < textUngrpFloor) {
-			textUngrpFloor = c.Score
-			hasTextFloor = true
+	ingestDense := func(c quivrplugin.Candidate) {
+		mod := candidateModality(c, photoScope)
+		if !hasFloor || c.Score < ungrpFloor {
+			ungrpFloor, hasFloor = c.Score, true
 		}
 		b := getBundle(c, true)
-		if mod == "image" && !isJointImageCandidate(c) && !isVisualCropCandidate(c) {
-			if prev, ok := pureVisual[b]; !ok || c.Score > prev {
-				pureVisual[b] = c.Score
-			}
-		}
-		if b.DenseByModality == nil {
-			b.DenseByModality = map[string]modDenseHit{}
-		}
-		if prev, ok := b.DenseByModality[key]; !ok || c.Score > prev.Score || (c.Score == prev.Score && c.SegmentID < prev.BestSeg.SegmentID) {
-			b.DenseByModality[key] = modDenseHit{BestSeg: c, Score: c.Score}
-		}
 		firstTimeSeg := !seenSeg[c.SegmentID]
 		if firstTimeSeg {
 			seenSeg[c.SegmentID] = true
@@ -1175,20 +872,11 @@ func fuseAndScoreWithVisualDetailed(
 		}
 	}
 	for _, c := range denseUngrouped {
-		ingestDense(c, false)
+		ingestDense(c)
 	}
-	for _, c := range visualDense {
-		ingestDense(c, true)
-	}
-	if hasTextFloor {
-		ungrpFloor = textUngrpFloor
-	} else if hasAnyFloor {
-		ungrpFloor = anyUngrpFloor
-	}
-
 	// Build deduplicated primary dense ranking for leg stats & QPP.
 	var densePrimary []quivrplugin.Candidate
-	if len(denseUngrouped) > 0 || len(visualDense) > 0 {
+	if len(denseUngrouped) > 0 {
 		dedup := make([]*recordBundle, 0, len(byRecord))
 		for _, b := range byRecord {
 			if b.HasDense {
@@ -1210,91 +898,6 @@ func fuseAndScoreWithVisualDetailed(
 		}
 	}
 	denseStats := computeLegStats(densePrimary)
-
-	// Per-modality dense calibration stats when dense candidates span >1 modality.
-	modKeys := sortedModalityKeys(denseMods)
-	multiModalDense := len(modKeys) > 1
-	useModalityCal := multiModalDense && cfg.ModalityCalibration != calibrationNone
-	var modStats map[string]modalityBucket
-	if useModalityCal {
-		modStats = make(map[string]modalityBucket, len(modKeys))
-		for _, mod := range modKeys {
-			var modBundles []*recordBundle
-			for _, b := range byRecord {
-				if _, ok := b.DenseByModality[mod]; ok {
-					modBundles = append(modBundles, b)
-				}
-			}
-			sort.Slice(modBundles, func(i, j int) bool {
-				si := modBundles[i].DenseByModality[mod].Score
-				sj := modBundles[j].DenseByModality[mod].Score
-				if si != sj {
-					return si > sj
-				}
-				return modBundles[i].RecordID < modBundles[j].RecordID
-			})
-			modCands := make([]quivrplugin.Candidate, len(modBundles))
-			for i, b := range modBundles {
-				h := b.DenseByModality[mod]
-				h.Rank = i + 1
-				b.DenseByModality[mod] = h
-				c := h.BestSeg
-				c.Score = h.Score
-				modCands[i] = c
-			}
-			modStats[mod] = cfg.newModalityBucket(mod, modCands)
-		}
-		cfg.applyMOORGapGates(modStats)
-	}
-
-	// bestModalityHit picks the record's best calibrated modality hit. forQPP
-	// selects the bounded scale used for the adaptive-cascade distribution.
-	bestModalityHit := func(b *recordBundle, forQPP bool) (cal, raw float64, mod string, seg quivrplugin.Candidate, ok bool) {
-		for _, m := range modKeys {
-			hit, has := b.DenseByModality[m]
-			if !has {
-				continue
-			}
-			c := cfg.calibrateModalityHit(m, hit.Score, hit.Rank, modStats[m], forQPP)
-			if !ok || c > cal || (c == cal && (hit.Score > raw || (hit.Score == raw && hit.BestSeg.SegmentID < seg.SegmentID))) {
-				cal, raw, mod, seg, ok = c, hit.Score, baseModality(m), hit.BestSeg, true
-			}
-		}
-		return cal, raw, mod, seg, ok
-	}
-
-	// Build QPP dense distribution from calibrated modality scores when
-	// per-modality calibration is active (minmax or CARZ) so mixed raw cosine
-	// scales do not distort distShapeQPP / adaptive cascade tier selection.
-	denseForQPP := densePrimary
-	if useModalityCal && len(densePrimary) > 0 {
-		type qppItem struct {
-			recID string
-			cand  quivrplugin.Candidate
-			cal   float64
-		}
-		items := make([]qppItem, 0, len(densePrimary))
-		for _, b := range byRecord {
-			if !b.HasDense {
-				continue
-			}
-			if bestCal, _, _, bestSeg, ok := bestModalityHit(b, true); ok {
-				c := bestSeg
-				c.Score = bestCal
-				items = append(items, qppItem{recID: b.RecordID, cand: c, cal: bestCal})
-			}
-		}
-		sort.Slice(items, func(i, j int) bool {
-			if items[i].cal != items[j].cal {
-				return items[i].cal > items[j].cal
-			}
-			return items[i].recID < items[j].recID
-		})
-		denseForQPP = make([]quivrplugin.Candidate, len(items))
-		for i, it := range items {
-			denseForQPP[i] = it.cand
-		}
-	}
 
 	// Primary BM25 leg.
 	lexStats := computeLegStats(lexicalFull)
@@ -1318,9 +921,6 @@ func fuseAndScoreWithVisualDetailed(
 
 	// Secondary query-view legs (question-stripped dense & BM25).
 	extraStats := make([]legStats, len(extras))
-	extraModStats := make([]map[string]modalityBucket, len(extras))
-	extraModKeys := make([][]string, len(extras))
-	extraModHits := make([]map[string]map[string]legHit, len(extras))
 	for li, el := range extras {
 		fromDense := el.Name == legDenseView
 		records := dedupByRecord(el.Cands)
@@ -1337,50 +937,6 @@ func fuseAndScoreWithVisualDetailed(
 				b.BestSeg = c
 				b.HasBestSeg = true
 				b.Modality = candidateModality(c, false)
-			}
-		}
-		if fromDense && cfg.ModalityCalibration != calibrationNone {
-			// Preserve best hit per (record, modality) before bucketing so a
-			// record's lower-raw-score modality is not discarded prior to calibration.
-			byRecMod := map[string]map[string]quivrplugin.Candidate{}
-			modsSeen := map[string]bool{}
-			for _, c := range el.Cands {
-				mod := candidateModality(c, false)
-				modsSeen[mod] = true
-				rk := recordKey(c)
-				if byRecMod[mod] == nil {
-					byRecMod[mod] = map[string]quivrplugin.Candidate{}
-				}
-				if prev, ok := byRecMod[mod][rk]; !ok || c.Score > prev.Score || (c.Score == prev.Score && c.SegmentID < prev.SegmentID) {
-					byRecMod[mod][rk] = c
-				}
-			}
-			if len(modsSeen) > 1 {
-				keys := sortedModalityKeys(modsSeen)
-				extraModKeys[li] = keys
-				extraModStats[li] = make(map[string]modalityBucket, len(keys))
-				extraModHits[li] = make(map[string]map[string]legHit)
-				for _, mod := range keys {
-					mc := make([]quivrplugin.Candidate, 0, len(byRecMod[mod]))
-					for _, c := range byRecMod[mod] {
-						mc = append(mc, c)
-					}
-					sort.Slice(mc, func(i, j int) bool {
-						if mc[i].Score != mc[j].Score {
-							return mc[i].Score > mc[j].Score
-						}
-						return recordKey(mc[i]) < recordKey(mc[j])
-					})
-					extraModStats[li][mod] = cfg.newModalityBucket(mod, mc)
-					for idx, c := range mc {
-						rk := recordKey(c)
-						if extraModHits[li][rk] == nil {
-							extraModHits[li][rk] = map[string]legHit{}
-						}
-						extraModHits[li][rk][mod] = legHit{Score: c.Score, Rank: idx + 1}
-					}
-				}
-				cfg.applyMOORGapGates(extraModStats[li])
 			}
 		}
 	}
@@ -1412,51 +968,28 @@ func fuseAndScoreWithVisualDetailed(
 		activeWeightSum = 1.0
 	}
 
+	spec := cfg.fusionSpec("text")
+	if photoScope {
+		spec = cfg.fusionSpec("image")
+	}
 	for _, b := range bundles {
 		fused := 0.0
 		legs := 0
 		if b.HasDense {
-			if useModalityCal {
-				if bestCal, _, bestMod, bestSeg, ok := bestModalityHit(b, false); ok {
-					b.BestSeg = bestSeg
-					b.Modality = bestMod
-					fused += cfg.DenseWeight * bestCal
-				}
-			} else {
-				fused += cfg.DenseWeight * normalizeLegScore(b.DenseScore, b.DenseRank, denseStats, cfg.fusionSpec(b.effectiveModality()))
-			}
+			fused += cfg.DenseWeight * normalizeLegScore(b.DenseScore, b.DenseRank, denseStats, spec)
 			legs++
 		}
 		if b.HasLexical {
-			fused += lexScale * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, cfg.fusionSpec(b.effectiveModality()))
+			fused += lexScale * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, spec)
 			legs++
 		}
 		for li, el := range extras {
 			if h, ok := b.Extra[el.Name]; ok && el.Weight > 0 {
-				if extraModStats[li] != nil {
-					bestCal := -1.0
-					hasBest := false
-					for _, mod := range extraModKeys[li] {
-						mh, ok := extraModHits[li][b.RecordID][mod]
-						if !ok {
-							continue
-						}
-						cal := cfg.calibrateModalityHit(mod, mh.Score, mh.Rank, extraModStats[li][mod], false)
-						if !hasBest || cal > bestCal {
-							bestCal = cal
-							hasBest = true
-						}
-					}
-					if hasBest {
-						fused += el.Weight * bestCal
-					}
-				} else {
-					w := el.Weight
-					if el.Name == legLexView {
-						w *= lexScale
-					}
-					fused += w * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.fusionSpec(b.effectiveModality()))
+				w := el.Weight
+				if el.Name == legLexView {
+					w *= lexScale
 				}
+				fused += w * normalizeLegScore(h.Score, h.Rank, extraStats[li], spec)
 				legs++
 			}
 		}
@@ -1469,7 +1002,7 @@ func fuseAndScoreWithVisualDetailed(
 	}
 
 	var aspects []string
-	if cfg.TitleLeadWeight > 0 || cfg.MetadataOverlapWeight > 0 {
+	if req != nil && (cfg.TitleLeadWeight > 0 || cfg.MetadataOverlapWeight > 0) {
 		aspects = queryAspects(req.Query.Text)
 	}
 
@@ -1524,31 +1057,10 @@ func fuseAndScoreWithVisualDetailed(
 			}
 			return ratioBonus, supportBonus
 		}
-		if useModalityCal {
-			// Cross-modal pools: aboutness signals are defined on text passages, so
-			// only text Records receive them, and they are zero-centered over the
-			// text pool so text never carries an additive offset over photos.
-			var textBundles []*recordBundle
-			var bonuses []float64
-			sum := 0.0
-			for _, b := range bundles {
-				if b.effectiveModality() != "text" {
-					continue
-				}
-				rb, sb := stage3Bonus(b)
-				textBundles = append(textBundles, b)
-				bonuses = append(bonuses, rb+sb)
-				sum += rb + sb
-			}
-			for i, b := range textBundles {
-				b.FinalScore += bonuses[i] - sum/float64(len(textBundles))
-			}
-		} else {
-			for _, b := range bundles {
-				rb, sb := stage3Bonus(b)
-				b.FinalScore += rb
-				b.FinalScore += sb
-			}
+		for _, b := range bundles {
+			rb, sb := stage3Bonus(b)
+			b.FinalScore += rb
+			b.FinalScore += sb
 		}
 	}
 
@@ -1574,7 +1086,7 @@ func fuseAndScoreWithVisualDetailed(
 	}
 	if cfg.DateAlignmentWeight > 0 || cfg.RecencyWeight > 0 {
 		var qDates []queryDate
-		if cfg.DateAlignmentWeight > 0 {
+		if cfg.DateAlignmentWeight > 0 && req != nil {
 			qDates = extractQueryDates(req.Query.Text)
 		}
 		if len(qDates) > 0 || cfg.RecencyWeight > 0 {
@@ -1609,14 +1121,10 @@ func fuseAndScoreWithVisualDetailed(
 	}
 
 	for _, b := range bundles {
-		if useModalityCal {
-			b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d,cal=%s)", cfg.Fusion, b.LegsMatched, cfg.ModalityCalibration)
-		} else {
-			b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d)", cfg.Fusion, b.LegsMatched)
-		}
+		b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d)", cfg.Fusion, b.LegsMatched)
 	}
 	sortBundlesDeterministic(bundles)
-	return bundles, denseForQPP, pureVisual
+	return bundles, densePrimary
 }
 
 type rerankExecMeta struct {
@@ -1630,15 +1138,6 @@ type rerankExecMeta struct {
 	// progressive extension request failed and the probe logits were kept.
 	Requests      int
 	PartialReason string
-	// MultimodalDocs counts photos scored by the multimodal reranker;
-	// MultimodalFallback is set when its call failed and the text margins
-	// were kept; MultimodalSkipped is set when the conditional VLM skip fired.
-	MultimodalDocs     int
-	MultimodalFallback string
-	MultimodalSkipped  bool
-	// TextSkipped counts VLM photos left out of the text reranker request
-	// because their multimodal scores fully replace the text ones.
-	TextSkipped int
 }
 
 func recallBandWindow(tier cascadeTier, cfg configuration, reqLimit, topK, tailLen int) (bandStartIdx, tailOffset, bandN int, gatedByLimit bool) {
@@ -1681,7 +1180,7 @@ func annotateBundleExplanations(bundles []*recordBundle, tier cascadeTier, fallb
 	}
 }
 
-func logDeepDecision(
+func logTextRerankDecision(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
 	cfg configuration,
@@ -1695,6 +1194,7 @@ func logDeepDecision(
 	}
 	attrs := []any{
 		"component", "newsroom.retrieve",
+		"profile", req.Profile,
 		"tier", string(decision.Tier),
 		"adaptive_cascade", cfg.AdaptiveCascade,
 		"jaccard10", decision.Confidence.Jaccard10,
@@ -1709,45 +1209,36 @@ func logDeepDecision(
 		"rerank_requests", meta.Requests,
 		"depth_policy", cfg.RerankDepthPolicy,
 		"partial_reason", meta.PartialReason,
-		"multimodal_docs", meta.MultimodalDocs,
-		"multimodal_fallback", meta.MultimodalFallback,
-		"multimodal_depth_policy", cfg.RerankMultimodalDepthPolicy,
-		"multimodal_skipped", meta.MultimodalSkipped,
-		"text_skipped", meta.TextSkipped,
 		"fallback", meta.Fallback,
 		"fallback_reason", meta.FallbackReason,
 		"elapsed_ms", time.Since(started).Milliseconds(),
 	}
 	if err != nil {
 		attrs = append(attrs, "error", err.Error())
-		req.Logger().WarnContext(ctx, "newsroom deep rerank failed", attrs...)
+		req.Logger().WarnContext(ctx, "newsroom text rerank failed", attrs...)
 		return
 	}
 	if meta.Fallback {
-		req.Logger().WarnContext(ctx, "newsroom deep rerank degraded to Stage-1", attrs...)
+		req.Logger().WarnContext(ctx, "newsroom text rerank degraded to Stage-1", attrs...)
 		return
 	}
-	req.Logger().InfoContext(ctx, "newsroom deep retrieval decision", attrs...)
+	req.Logger().InfoContext(ctx, "newsroom text rerank decision", attrs...)
 }
 
-func (r retriever) applyDeepRerankWithState(
+func (r retriever) applyTextRerank(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
 	cfg configuration,
 	started time.Time,
 	bundles []*recordBundle,
 	tier cascadeTier,
-	pureVisual map[*recordBundle]float64,
-) ([]*recordBundle, rerankExecMeta, map[*recordBundle]float64, error) {
+) ([]*recordBundle, rerankExecMeta, error) {
 	cfgTopK, maxDocChars := cfg.rerankParams(tier)
 	topK := min(cfgTopK, len(bundles))
 	if topK <= 0 {
-		return bundles, rerankExecMeta{}, nil, nil
+		return bundles, rerankExecMeta{}, nil
 	}
-	// Near-duplicate folding works on exactly the list being reranked (the
-	// text Records under preserve_rank) and parks duplicates past every
-	// document this tier may score: the window and, on the full tier, the
-	// Recall Band.
+	// Park near-duplicates beyond the rerank window and recall band.
 	horizon := topK
 	if tier == cascadeTierFull {
 		horizon = max(horizon, cfg.RerankBandEnd)
@@ -1756,10 +1247,6 @@ func (r retriever) applyDeepRerankWithState(
 	// A pool no larger than the window would pull the folded Records back in.
 	for topK > 1 && bundles[topK-1].NearDup {
 		topK--
-	}
-	var reservedSet, promotedSet map[*recordBundle]bool
-	if cfg.VisualReserveK > 0 {
-		bundles, reservedSet, promotedSet = reserveVisualWindow(bundles, topK, cfg.VisualReserveK, pureVisual)
 	}
 	head := bundles[:topK]
 	tail := bundles[topK:]
@@ -1777,9 +1264,9 @@ func (r retriever) applyDeepRerankWithState(
 		meta.FallbackReason = "budget"
 		if cfg.fallbackOnError() {
 			annotateBundleExplanations(bundles, tier, meta.FallbackReason)
-			return bundles, meta, nil, nil
+			return bundles, meta, nil
 		}
-		return nil, meta, nil, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: "reranker budget exhausted", Retryable: true}
+		return nil, meta, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: "reranker budget exhausted", Retryable: true}
 	}
 	callCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -1789,22 +1276,6 @@ func (r retriever) applyDeepRerankWithState(
 		preRerank[b] = b.FinalScore
 	}
 
-	// Compute the policy's reachable scored set before launching the VLM so
-	// photos outside head+band are never sent to the VLM (work-shedding), then
-	// apply optional disagreement depth routing and visual recall reserve.
-	possibleScored := possibleScoredBundles(req, cfg, bundles[:topK], bundles, tier, reservedSet)
-	mmPhotos := selectMultimodalPhotos(req, cfg, bundles[:topK], possibleScored, pureVisual, reservedSet)
-	var mmAspects []multimodalAspect
-	if len(mmPhotos) > 0 {
-		mmAspects = cfg.multimodalRequestAspects(req.Query.Text, bundles[:topK])
-	}
-	deferVLM := cfg.RerankMultimodalSkip4BMargin > 0 && cfg.RerankScoreSpace == "logit" && len(mmPhotos) > 0
-	var neutral []int // indices into all of photos given a neutral score
-	var mmCh <-chan multimodalResult
-	if !deferVLM {
-		mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects)
-	}
-	var mmRes *multimodalResult
 	opts := newSurrogateOpts(cfg, req.Query.Text)
 
 	var all []float64
@@ -1812,39 +1283,28 @@ func (r retriever) applyDeepRerankWithState(
 	partialReason := ""
 	if tier == cascadeTierFull && cfg.RerankDepthPolicy != depthPolicyFixed {
 		var pr progressiveResult
-		pr, err = r.scoreProgressive(callCtx, req, cfg, opts, bundles[:topK], bundles, maxDocChars, tier, reservedSet, mmPhotos, mmCh)
+		pr, err = r.scoreProgressive(callCtx, req, cfg, opts, bundles, topK, maxDocChars)
 		head, tail, all = pr.head, pr.tail, pr.scores
 		bs, tailOffset, bandN, bandGated = pr.bs, pr.tailOffset, pr.bandN, pr.bandGated
 		partialReason = pr.partialReason
-		meta.DocsSent, meta.Requests, meta.TextSkipped = pr.docsSent, pr.requests, pr.textSkipped
-		mmRes = pr.mm
+		meta.DocsSent, meta.Requests = pr.docsSent, pr.requests
 		meta.HeadDocs, meta.BandDocs, meta.BandGatedByLimit = len(head), bandN, bandGated
 		meta.PartialReason = partialReason
 	} else {
 		docs := make([]string, len(head), len(head)+bandN)
-		scoredSet := make([]*recordBundle, len(head), len(head)+bandN)
-		copy(scoredSet, head)
 		for i, b := range head {
-			docs[i] = opts.rerankDoc(b, maxDocChars, cfg.RerankPhotoMaxChars, false)
+			docs[i] = opts.rerankDoc(b, maxDocChars, false)
 		}
 		for i := 0; i < bandN; i++ {
 			b := tail[tailOffset+i]
-			docs = append(docs, opts.rerankDoc(b, cfg.RerankBandMaxChars, cfg.RerankPhotoMaxChars, true))
-			scoredSet = append(scoredSet, b)
+			docs = append(docs, opts.rerankDoc(b, cfg.RerankBandMaxChars, true))
 		}
-		var skip []bool
-		if !deferVLM {
-			skip = textSkipMask(cfg, scoredSet, mmPhotos)
-		}
-		var fs fixedScores
-		fs, err = r.scoreFixedWindow(callCtx, cfg, req.Query.Text, docs, skip, mmCh)
-		all, mmRes, neutral = fs.scores, fs.mm, fs.neutral
-		meta.DocsSent, meta.Requests, meta.TextSkipped = fs.docsSent, fs.requests, fs.textSkipped
-		if fs.neutralReason != "" {
-			partialReason = fs.neutralReason
-			meta.PartialReason = partialReason
-		}
+		var scores rerankScores
+		scores, err = r.callRerankerSharded(callCtx, cfg, req.Query.Text, docs, cfg.RerankParallelRequests)
+		all = cfg.scoresOf(scores)
+		meta.DocsSent, meta.Requests = len(docs), shardedRequests(cfg, len(docs))
 	}
+
 	if err != nil {
 		reason := "error"
 		if errors.Is(err, errRerankTimeout) {
@@ -1854,57 +1314,9 @@ func (r retriever) applyDeepRerankWithState(
 		meta.FallbackReason = reason
 		if cfg.fallbackOnError() {
 			annotateBundleExplanations(bundles, tier, reason)
-			return bundles, meta, nil, nil
+			return bundles, meta, nil
 		}
-		return nil, meta, nil, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: err.Error(), Retryable: true}
-	}
-	mmTag := ""
-	if deferVLM {
-		if shouldSkipMultimodal(head, all[:len(head)], mmPhotos, reservedSet, promotedSet, pureVisual, cfg, req.Query.Text, mmAspects) {
-			meta.MultimodalSkipped = true
-			mmTag = "mm_skip"
-		} else {
-			mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects)
-		}
-	}
-	var rawVLM map[*recordBundle]float64
-	var vlmScored, vlmImageOnly map[*recordBundle]bool
-	if mmCh != nil {
-		scored := make([]*recordBundle, 0, len(head)+bandN)
-		scored = append(scored, head...)
-		for i := 0; i < bandN && len(head)+i < len(all); i++ {
-			scored = append(scored, tail[tailOffset+i])
-		}
-		if mmRes == nil {
-			res := <-mmCh
-			mmRes = &res
-		}
-		if mmRes.err != nil {
-			meta.MultimodalFallback = "error"
-			if errors.Is(mmRes.err, errMultimodalTimeout) {
-				meta.MultimodalFallback = "timeout"
-			}
-			mmTag = "mm_fallback=" + meta.MultimodalFallback
-		} else {
-			if len(mmRes.margins) > 0 {
-				rawVLM = make(map[*recordBundle]float64, len(mmRes.margins))
-				for _, b := range scored {
-					if m, ok := mmRes.margins[b]; ok {
-						rawVLM[b] = m
-					}
-				}
-			}
-			if n := applyMultimodalResult(cfg, scored, all[:len(scored)], *mmRes); n > 0 {
-				meta.MultimodalDocs = n
-				meta.Requests++
-				mmTag = "mm"
-				vlmScored = make(map[*recordBundle]bool, len(mmRes.margins))
-				for b := range mmRes.margins {
-					vlmScored[b] = true
-				}
-				vlmImageOnly = mmRes.imageOnly
-			}
-		}
+		return nil, meta, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: err.Error(), Retryable: true}
 	}
 	scores := all[:len(head)]
 
@@ -1916,13 +1328,6 @@ func (r retriever) applyDeepRerankWithState(
 	for i := 0; i < bandN && len(head)+i < len(all); i++ {
 		b := tail[tailOffset+i]
 		b.RerankScore, b.HasRerankScore = all[len(head)+i], true
-	}
-	for _, i := range neutral {
-		if i < len(head) {
-			head[i].RerankNeutral = true
-		} else if j := tailOffset + i - len(head); j < len(tail) {
-			tail[j].RerankNeutral = true
-		}
 	}
 
 	switch cfg.RerankRanking {
@@ -1951,22 +1356,7 @@ func (r retriever) applyDeepRerankWithState(
 		if cfg.RerankScoreSpace != "logit" {
 			gateLo, gateHi = 0, 0
 		}
-		info := make([]blendInfo, len(reranked))
-		for i, b := range reranked {
-			vis, hasVis := bundlePureVisualScore(b, pureVisual)
-			info[i] = blendInfo{
-				IsPhoto:        isPhotoBundle(b),
-				CaptionRunes:   photoCaptionRunes(b),
-				VisualScore:    vis,
-				HasVisualScore: hasVis,
-			}
-		}
-		bp := cfg.blendParams(gateLo, gateHi)
-		if len(vlmScored) > 0 { // the margins replaced the photos' scores
-			bp.ExtraGate = vlmGateMargins(cfg, reranked, rawVLM)
-		}
-		blended, protected := visualAwareBlend(scores, baseScores, info, bp)
-		applyCaptionlessVLMWeight(cfg.RerankCaptionlessVLMWeight, blended, protected, scores, baseScores, reranked, vlmScored, vlmImageOnly)
+		blended, _ := gatedZBlend(scores, baseScores, cfg.RerankWeight, gateLo, gateHi)
 		if pen := cfg.entityGate(req.Query.Text, reranked); pen != nil {
 			for i := range blended {
 				blended[i] -= pen[i]
@@ -1976,7 +1366,6 @@ func (r retriever) applyDeepRerankWithState(
 		for i, b := range reranked {
 			b.FinalScore = blended[i]
 			b.Explanation = exp
-			b.VisualProtected = protected[i]
 		}
 	case "linear":
 		baseScores := make([]float64, len(reranked))
@@ -1998,16 +1387,6 @@ func (r retriever) applyDeepRerankWithState(
 		}
 	}
 	applyGenrePrior(req.Query.Text, reranked, cfg)
-	if applyBimodalAlign(reranked, scores, cfg.RerankBimodalDivLambda, cfg.RerankBimodalGapLogits, cfg.RerankBimodalFloorLogits) {
-		for _, b := range reranked {
-			b.Explanation = strings.TrimSuffix(b.Explanation, ")") + ",bialign)"
-		}
-	}
-	if mmTag != "" {
-		for _, b := range reranked {
-			b.Explanation = strings.TrimSuffix(b.Explanation, ")") + "," + mmTag + ")"
-		}
-	}
 	sortBundlesDeterministic(reranked)
 	if partialReason != "" {
 		for _, b := range reranked {
@@ -2073,5 +1452,5 @@ func (r retriever) applyDeepRerankWithState(
 			annotateBundleExplanation(b, tier, "")
 		}
 	}
-	return out, meta, rawVLM, nil
+	return out, meta, nil
 }

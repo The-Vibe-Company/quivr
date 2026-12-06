@@ -39,35 +39,15 @@ type recordBundle struct {
 	PassageCount         int
 	Extra                map[string]legHit
 	Modality             string
-	DenseByModality      map[string]modDenseHit
 	Stage1Score          float64
 	FinalScore           float64
-	// RerankScore is the cross-encoder score (in rerank_score_space) when the
-	// Record was sent to the deep reranker; VisualProtected marks photos whose
-	// negative text score was damped by the visual-evidence protection.
-	RerankScore     float64
-	HasRerankScore  bool
-	VisualProtected bool
-	// MultimodalScored marks photos whose reranker score came from the
-	// multimodal (pixels + caption) reranker.
-	MultimodalScored bool
-	// RerankNeutral marks a photo whose reranker score is a neutral
-	// placeholder because no reranker could score it (see scoreFixedWindow):
-	// the abstention gate and the relevance floor never judge it.
-	RerankNeutral bool
+	// RerankScore is the cross-encoder score in the configured score space.
+	RerankScore    float64
+	HasRerankScore bool
 	// NearDup marks a Record folded as a near-duplicate before reranking.
 	NearDup     bool
 	LegsMatched int
 	Explanation string
-	// Thumbnail is the photo's stored thumbnail when a photo leg asked the
-	// core for it (multimodal reranking only).
-	Thumbnail *quivrplugin.CandidateThumbnail
-}
-
-type modDenseHit struct {
-	BestSeg quivrplugin.Candidate
-	Score   float64
-	Rank    int
 }
 
 func (b *recordBundle) effectiveModality() string {
@@ -571,12 +551,6 @@ func recordKey(c quivrplugin.Candidate) string {
 }
 
 func joinUniqueTrimmed(lists ...[]string) string {
-	return joinUniqueTrimmedSep(", ", lists...)
-}
-
-// joinUniqueTrimmedSep is joinUniqueTrimmed with a custom separator; [PERSONS]
-// uses "; " because a name may itself hold a comma ("Kerry, John").
-func joinUniqueTrimmedSep(sep string, lists ...[]string) string {
 	seen := map[string]bool{}
 	var out []string
 	for _, list := range lists {
@@ -589,181 +563,12 @@ func joinUniqueTrimmedSep(sep string, lists ...[]string) string {
 			out = append(out, s)
 		}
 	}
-	return strings.Join(out, sep)
+	return strings.Join(out, ", ")
 }
 
-// looksLikeFilename reports whether s is a bare media filename (for example
-// "IMG_0042.JPG" or "dsc-1234.jpeg"). Ingest pipelines often copy the blob name
-// into Title or segment text when a photo has no caption; such strings carry
-// no semantics and must never count as caption evidence.
-func looksLikeFilename(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" || strings.ContainsAny(s, " \t\n") {
-		return false
-	}
-	dot := strings.LastIndexByte(s, '.')
-	if dot <= 0 || dot == len(s)-1 {
-		return false
-	}
-	switch strings.ToLower(s[dot+1:]) {
-	case "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "heic", "heif", "bmp", "avif", "raw", "dng", "cr2", "nef":
-		return true
-	}
-	return false
-}
-
-// semanticPhotoText trims raw and drops non-semantic filename strings.
-func semanticPhotoText(raw string) string {
-	s := strings.TrimSpace(raw)
-	if looksLikeFilename(s) {
-		return ""
-	}
-	return s
-}
-
-// photoTitleAndCaption extracts the semantic title and caption of a photo
-// Record, ignoring bare filenames. The caption falls back from the best
-// segment to the lead segment, lead passage and second segment.
-func photoTitleAndCaption(b *recordBundle) (title, caption string) {
-	title = semanticPhotoText(b.Title)
-	if title == "" {
-		title = semanticPhotoText(b.BestSeg.Title)
-	}
-	if title == "" && b.LeadSeg != nil {
-		title = semanticPhotoText(b.LeadSeg.Title)
-	}
-
-	caption = semanticPhotoText(candidateBodyText(b.BestSeg))
-	if caption == "" && b.LeadSeg != nil {
-		_, leadBody := extractOpeningParts(*b.LeadSeg, title)
-		caption = semanticPhotoText(leadBody)
-		if caption == "" {
-			caption = semanticPhotoText(candidateBodyText(*b.LeadSeg))
-		}
-	}
-	if caption == "" && strings.TrimSpace(b.LeadPassage) != "" {
-		caption = semanticPhotoText(stripLeadingTitle(title, b.LeadPassage))
-	}
-	if caption == "" && b.SecondSeg != nil {
-		caption = semanticPhotoText(candidateBodyText(*b.SecondSeg))
-	}
-	caption = strings.TrimSpace(stripLeadingTitle(title, caption))
-	return title, caption
-}
-
-// photoCaptionRunes returns the caption length (in runes) of a photo Record;
-// 0 for captionless photos and for non-photo Records.
-func photoCaptionRunes(b *recordBundle) int {
-	if b == nil || !b.HasBestSeg || b.effectiveModality() != "image" {
-		return 0
-	}
-	_, caption := photoTitleAndCaption(b)
-	return utf8.RuneCountInString(caption)
-}
-
-// photoPersonsCap bounds the [PERSONS] line, label included: a fifth of the
-// surrogate, at least 40 runes (two typical names fit at maxChars 200) and at
-// most 300 like the title.
-func photoPersonsCap(maxChars int) int {
-	return min(300, max(40, maxChars/5))
-}
-
-// photoNoCaptionMarker is the reranker document of a photo Record without any
-// caption, title or structured metadata. It keeps the photo out of the text
-// surrogate path (which would label it a deep body excerpt) and gives the
-// cross-encoder an explicit "nothing to judge" document.
-const photoNoCaptionMarker = "[PHOTO] (no caption)"
-
-// buildPhotoSurrogate formats a compact photo-aware surrogate for image Records:
-//
-//	[TITLE] ...
-//	[PERSONS] a; b
-//	[CAPTION] ...
-//	[LOCATION] ...
-//	[DATE] ...
-//	[TOPICS] ...
-//	[AUTHOR] ...
-//
-// Empty sections are omitted and the result is strictly capped at maxChars
-// runes. The structured metadata lines get a guaranteed budget (each capped at
-// maxChars/8 runes) and only the caption is truncated to fit, so a long caption
-// never wipes [LOCATION] / [DATE] / [TOPICS] / [AUTHOR]. Photos without any
-// caption, title or metadata return photoNoCaptionMarker so they never fall
-// through to the text surrogate. Returns ("", false) only for non-photo
-// Records.
-//
-// [PERSONS] lists CommonMetadata.Persons, the people the photo shows (IPTC
-// PersonInImage, Plugin API 0.25), so the rerankers can tell who is shown from
-// who the caption only mentions. It is capped at photoPersonsCap runes and
-// counted before the caption budget, so caption truncation never removes it.
-// Without persons the surrogate is byte-identical to the one before 0.25.
-func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
-	if b == nil || !b.HasBestSeg || maxChars <= 0 || b.effectiveModality() != "image" {
-		return "", false
-	}
-	title, caption := photoTitleAndCaption(b)
-
-	var location, dateStr, topics, author, persons string
-	if m := b.CommonMetadata; m != nil {
-		persons = joinUniqueTrimmedSep("; ", m.Persons)
-		location = joinUniqueTrimmed(m.Place, m.Country)
-		if t, ok := parsePublishedAt(m); ok {
-			dateStr = t.UTC().Format("2006-01-02")
-		} else if raw := strings.TrimSpace(m.PublishedAt); raw != "" {
-			dateStr = raw
-		}
-		topics = joinUniqueTrimmed(m.Subjects, m.Tags)
-		author = joinUniqueTrimmed(m.Author)
-	}
-
-	if title == "" && caption == "" && persons == "" && location == "" && dateStr == "" && topics == "" && author == "" {
-		return truncateRunes(photoNoCaptionMarker, maxChars), true
-	}
-
-	var sections []string
-	if title != "" {
-		sections = append(sections, "[TITLE] "+truncateRunes(title, min(300, max(1, maxChars/4))))
-	}
-	if persons != "" {
-		sections = append(sections, truncateRunes("[PERSONS] "+persons, photoPersonsCap(maxChars)))
-	}
-	lineCap := max(24, maxChars/8)
-	var tailSections []string
-	for _, kv := range [][2]string{{"[LOCATION] ", location}, {"[DATE] ", dateStr}, {"[TOPICS] ", topics}, {"[AUTHOR] ", author}} {
-		if kv[1] != "" {
-			tailSections = append(tailSections, truncateRunes(kv[0]+kv[1], lineCap))
-		}
-	}
-	if caption != "" {
-		const captionPrefix = "[CAPTION] "
-		used := 0
-		for _, sec := range sections {
-			used += utf8.RuneCountInString(sec) + 1
-		}
-		for _, sec := range tailSections {
-			used += utf8.RuneCountInString(sec) + 1
-		}
-		budget := maxChars - used - utf8.RuneCountInString(captionPrefix)
-		if budget > 0 {
-			sections = append(sections, captionPrefix+truncateRunes(caption, budget))
-		}
-	}
-	sections = append(sections, tailSections...)
-	res := strings.Join(sections, "\n")
-	if utf8.RuneCountInString(res) > maxChars {
-		return truncateRunes(res, maxChars), true
-	}
-	return res, true
-}
-
-// buildSurrogate builds the inverted-pyramid document text passed to the deep
-// reranker, strictly capped at maxChars runes including zone labels.
 func buildSurrogate(b *recordBundle, maxChars int) string {
 	if !b.HasBestSeg || maxChars <= 0 {
 		return ""
-	}
-	if photo, ok := buildPhotoSurrogate(b, maxChars); ok {
-		return photo
 	}
 	var out strings.Builder
 	explicitTitle := strings.TrimSpace(b.Title)
@@ -851,17 +656,8 @@ func buildSurrogate(b *recordBundle, maxChars int) string {
 	return res
 }
 
-// buildRerankDoc builds the reranker document for b. Photo Records use the
-// compact photo surrogate capped at photoMaxChars (never above maxChars); every
-// other Record keeps the full inverted-pyramid surrogate (or, when lead is set,
-// the compact title+lead view) capped at maxChars.
-func buildRerankDoc(b *recordBundle, maxChars, photoMaxChars int, lead bool) string {
-	if photoMaxChars <= 0 || photoMaxChars > maxChars {
-		photoMaxChars = maxChars
-	}
-	if photo, ok := buildPhotoSurrogate(b, photoMaxChars); ok {
-		return photo
-	}
+// buildRerankDoc builds the text surrogate for a head or recall-band hit.
+func buildRerankDoc(b *recordBundle, maxChars int, lead bool) string {
 	if lead {
 		return buildLeadView(b, maxChars)
 	}
@@ -873,9 +669,6 @@ func buildRerankDoc(b *recordBundle, maxChars, photoMaxChars int, lead bool) str
 func buildLeadView(b *recordBundle, maxChars int) string {
 	if !b.HasBestSeg || maxChars <= 0 {
 		return ""
-	}
-	if photo, ok := buildPhotoSurrogate(b, maxChars); ok {
-		return photo
 	}
 	explicitTitle := strings.TrimSpace(b.Title)
 	if explicitTitle == "" {
@@ -1013,50 +806,18 @@ func sortBundlesDeterministic(bundles []*recordBundle) {
 // the bimodal probability.
 const bimodalAlignSteepness = 0.6
 
-// bimodalProbability is the probability that a query wants both text and photo
-// Records: high when the best text and best photo reranker scores are close
-// (within gapThresh) and both clear floorThresh.
-func bimodalProbability(maxText, maxPhoto, gapThresh, floorThresh float64) float64 {
-	return sigmoid((gapThresh-math.Abs(maxText-maxPhoto))/bimodalAlignSteepness) *
-		sigmoid((min(maxText, maxPhoto)-floorThresh)/bimodalAlignSteepness)
-}
-
-// applyBimodalAlign interleaves the reranked head of a mixed pool. With pBi the
-// bimodal probability of the head's reranker scores, each modality's blended
-// scores are lifted by pBi * (peakRef - peakM), so both modality peaks align at
-// the top, and the r-th Record (0-based) of a modality loses
-// lambda * pBi * log1p(r), a submodular decay that favours alternating
-// modalities. The caller re-sorts. It does nothing (and returns false) when
-// lambda is 0 or the head lacks a text or a photo Record, so the default
-// configuration is bit-identical to the plain blend.
-func applyBimodalAlign(head []*recordBundle, scores []float64, lambda, gapThresh, floorThresh float64) bool {
-	if !(lambda > 0) {
-		return false
+func meanSD(xs []float64) (float64, float64) {
+	if len(xs) == 0 {
+		return math.NaN(), 0
 	}
-	byMod := map[bool][]*recordBundle{}
-	maxScore := map[bool]float64{}
-	for i, b := range head {
-		photo := isPhotoBundle(b)
-		if prev, ok := maxScore[photo]; !ok || scores[i] > prev {
-			maxScore[photo] = scores[i]
-		}
-		byMod[photo] = append(byMod[photo], b)
+	var sum float64
+	for _, x := range xs {
+		sum += x
 	}
-	if len(byMod[false]) == 0 || len(byMod[true]) == 0 {
-		return false
+	mean := sum / float64(len(xs))
+	var ss float64
+	for _, x := range xs {
+		ss += (x - mean) * (x - mean)
 	}
-	pBi := bimodalProbability(maxScore[false], maxScore[true], gapThresh, floorThresh)
-	peak := map[bool]float64{}
-	for photo, bs := range byMod {
-		sortBundlesDeterministic(bs)
-		peak[photo] = bs[0].FinalScore
-	}
-	peakRef := max(peak[false], peak[true])
-	for photo, bs := range byMod {
-		lift := pBi * (peakRef - peak[photo])
-		for r, b := range bs {
-			b.FinalScore += lift - lambda*pBi*math.Log1p(float64(r))
-		}
-	}
-	return true
+	return mean, math.Sqrt(ss / float64(len(xs)))
 }

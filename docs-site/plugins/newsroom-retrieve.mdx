@@ -9,22 +9,22 @@ import { plugin } from "/snippets/plugins/newsroom.retrieve.mdx"
 
 <PluginHeader plugin={plugin} />
 
-Newsroom search ranks articles and photos from the same archive.
+Newsroom search supports text and photo retrieval in the same archive.
 
 <div style={{ maxWidth: "30rem" }}>
   <Frame>
-    <img className="block dark:hidden" src="/images/diagrams/newsroom-retrieve.png" alt="Newsroom search takes indexed articles and photos and ranks them for the results list." />
-    <img className="hidden dark:block" src="/images/diagrams/newsroom-retrieve-dark.png" alt="Newsroom search takes indexed articles and photos and ranks them for the results list." />
+    <img className="block dark:hidden" src="/images/diagrams/newsroom-retrieve.png" alt="Newsroom search ranks matching records from an indexed archive for each search request." />
+    <img className="hidden dark:block" src="/images/diagrams/newsroom-retrieve-dark.png" alt="Newsroom search ranks matching records from an indexed archive for each search request." />
   </Frame>
 </div>
 
 ## What it does
 
-Use Newsroom search to rank articles and photos together. For articles, it considers signals such as the headline, opening paragraph and where in the article a match occurs. For photos, it can combine captions and metadata with matches based on the image itself.
+Use `scope.modalities` to constrain plugin retrieval to a particular modality. For articles, ranking considers the headline, opening paragraph and where the match occurs. Without a modality constraint, the plugin uses the standard retrieval legs for the chosen query mode.
 
 ## Before you start
 
-Have an indexed news collection and an API key with `content:read` and `search:query` on it. To search photos by appearance, use [EmbeddingGemma 2](/plugins/multimodal-embed) with an image-capable endpoint and serve a vector space that indexes images. For the second ranking pass (reranking), prepare a TEI- or Cohere-compatible service that compares the query with each shortlisted result.
+Have an indexed news collection and an API key with `content:read` and `search:query` on it. To search photos by appearance, use [EmbeddingGemma 2](/plugins/multimodal-embed) with an image-capable endpoint and serve a vector space that indexes images. For the second ranking pass (reranking), prepare a TEI- or Cohere-compatible service that compares the query with each shortlisted article.
 
 ## Enable it
 
@@ -33,15 +33,15 @@ Have an indexed news collection and an API key with `content:read` and `search:q
     Run the plugin from `plugins/newsroom-retrieve` using its manifest's run command. Follow [Pin a plugin](/operate/manage-plugins#pin-a-plugin) to register its manifest and running URL. Keep your existing `default` alias and add `newsroom` for `newsroom.retrieve/default` in [search profiles](/reference/configuration#search-profiles).
   </Step>
   <Step title="Add the deep profile for a second pass">
-    For a TEI service, set the full scoring URL in the plugin's `configuration.rerank_endpoint` and set `rerank_protocol` to `tei`. For Cohere-compatible scoring, set `rerank_protocol` to `cohere` and set `rerank_model` to the service's model name. Add `newsroom-deep` for `newsroom.retrieve/deep`. If your service requires a Bearer token, set `RERANKER_API_KEY` in the plugin process and use HTTPS.
+    For a TEI service, set the full scoring URL in the plugin's `configuration.rerank_endpoint` and set `rerank_protocol` to `tei`. For Cohere-compatible scoring, set `rerank_protocol` to `cohere` and set `rerank_model` to the service's model name. Add `newsroom-deep` for `newsroom.retrieve/deep` and optionally `newsroom-fast` for `newsroom.retrieve/fast`. If your service requires a Bearer token, set `RERANKER_API_KEY` in the plugin process and use HTTPS.
   </Step>
 </Steps>
 
 ## Use it
 
-### Compare article and photo rankings
+### Search articles or photos
 
-Start with the [search guide](/guides/search). Use a hybrid query such as `ferry terminal`, select the `newsroom` profile and inspect results across both articles and photos. To find only photos, set `filter.modalities` to `["image"]` and repeat. Set `include_media` to `true` to request thumbnail links where available. If you configured a rerank service, repeat with `newsroom-deep` and compare the top hits for the same scope.
+Start with a hybrid query such as `ferry terminal` and select the `newsroom` profile. Scope the search to text to find articles or to images to find photos. Use `include_media: true` to request thumbnail links in the response. To find similar photos, submit an image blob query. See the [search guide](/guides/search).
 
 ### Reranking options
 
@@ -49,21 +49,23 @@ Start with the [search guide](/guides/search). Use a hybrid query such as `ferry
 | --- | --- |
 | [Jev reranker](/plugins/jev-rerank) | Paid TypeSafe Jev service over Core search's hybrid results. |
 | [HTTP reranker](/plugins/http-rerank) | A scoring model you choose, behind a TEI- or Cohere-compatible endpoint. |
-| [Newsroom search](/plugins/newsroom-retrieve) | The `deep` profile can rerank its own shortlist through an endpoint you configure. |
+| [Newsroom search](/plugins/newsroom-retrieve) | The `deep` profile can rerank articles in semantic or hybrid mode through an endpoint you configure. |
 
 ## Settings
 
 <PluginSettings plugin={plugin} />
 
-The default `rerank_visual_mode` is `rerank_all`, which scores photos alongside articles in the `rerank_top_k` shortlist. On the full reranking path, the text scorer also covers the extra candidates in the Recall Band when the requested limit exceeds `rerank_band_start` and the pool has enough candidates. By default, `rerank_score_space: logit` uses raw scores and `rerank_ranking: zscore` combines scores after putting them on a common scale.
+In text searches, the full reranking tier can score extra candidates in the Recall Band when the requested limit exceeds `rerank_band_start`. By default, `rerank_score_space: logit` reads raw margins and `rerank_ranking: zscore` standardizes scores before blending them.
+
+The `fast` profile honors `query.mode` for dense (`semantic`), `lexical`, and `hybrid` search. It uses single-view legs (`dense_view_mode` and `lexical_view_mode` are both `"none"`), skips lead hydration, and makes zero reranker calls (`max_cost_cents: 0`).
 
 ## What it produces
 
-You get ranked documents with the passages or photos that matched. In `deep`, the text reranker scores article excerpts and photo descriptions built from captions and metadata. If you configure both `rerank_endpoint` and `rerank_multimodal_endpoint`, the image-aware reranker can use stored thumbnails to score eligible photos in the main shortlist.
+You get ranked records with matching passages or photos. For image-scoped text queries, lexical mode uses caption BM25, semantic mode uses visual vectors, and hybrid mode uses both when a visual space is available. Image blob queries use visual similarity.
 
 ## Limits and troubleshooting
 
-Without `rerank_endpoint`, `deep` returns the first ranking. Image-to-image searches skip text reranking. With `rerank_visual_mode: skip_rerank`, a text search also skips reranking when you set `filter.modalities` to `["image"]`. If photo search misses images with little caption text, check which vector space serves the collection and whether it indexes images.
+Lexical searches, image searches, and searches with `rerank_endpoint` unset return the initial ranking. Standard semantic retrieval requires a served space that accepts text queries. Hybrid can fall back to BM25 when that space is unavailable. If photo search misses images with little caption text, check whether your served vector space indexes images.
 
 ## Related plugins
 

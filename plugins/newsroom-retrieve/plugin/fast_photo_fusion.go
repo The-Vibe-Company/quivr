@@ -17,7 +17,6 @@ const (
 
 func (c configuration) fastPhotoFusionActive(req *quivrplugin.SearchRequest) bool {
 	return c.FastPhotoFullFrameRRF &&
-		(req.Profile == "" || req.Profile == "default") &&
 		isImageOnlyScope(req.Scope.Modalities) && !isImageQuery(req) &&
 		req.Query.Mode != "lexical"
 }

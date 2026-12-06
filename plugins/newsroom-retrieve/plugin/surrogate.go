@@ -30,22 +30,16 @@ func newSurrogateOpts(cfg configuration, query string) surrogateOpts {
 func (o surrogateOpts) enabled() bool { return o.snippets || o.metaHeader }
 
 // rerankDoc builds the reranker document of b like buildRerankDoc, applying
-// the enabled text refinements. Photo Records always use the photo surrogate.
-func (o surrogateOpts) rerankDoc(b *recordBundle, maxChars, photoMaxChars int, lead bool) string {
+// the enabled text refinements.
+func (o surrogateOpts) rerankDoc(b *recordBundle, maxChars int, lead bool) string {
 	if !o.enabled() {
-		return buildRerankDoc(b, maxChars, photoMaxChars, lead)
-	}
-	if photoMaxChars <= 0 || photoMaxChars > maxChars {
-		photoMaxChars = maxChars
-	}
-	if photo, ok := buildPhotoSurrogate(b, photoMaxChars); ok {
-		return photo
+		return buildRerankDoc(b, maxChars, lead)
 	}
 	if !b.HasBestSeg || maxChars <= 0 {
 		return ""
 	}
 	if !o.snippets {
-		return withMetadataHeader(b, maxChars, photoMaxChars, lead)
+		return withMetadataHeader(b, maxChars, lead)
 	}
 	title, titleCap, zones := textSurrogateZones(b, maxChars, lead)
 	return o.assemble(b, maxChars, title, titleCap, zones)
@@ -54,14 +48,14 @@ func (o surrogateOpts) rerankDoc(b *recordBundle, maxChars, photoMaxChars int, l
 // withMetadataHeader is the header-only document: the unchanged legacy text
 // surrogate built on the budget the header leaves, with the header line
 // inserted after its [TITLE] line (or first when it has none).
-func withMetadataHeader(b *recordBundle, maxChars, photoMaxChars int, lead bool) string {
+func withMetadataHeader(b *recordBundle, maxChars int, lead bool) string {
 	const sep = "\n\n"
 	h := metadataHeader(b, max(48, maxChars/5))
 	budget := maxChars - utf8.RuneCountInString(h) - utf8.RuneCountInString(sep)
 	if h == "" || budget <= 0 {
-		return buildRerankDoc(b, maxChars, photoMaxChars, lead)
+		return buildRerankDoc(b, maxChars, lead)
 	}
-	doc := buildRerankDoc(b, budget, photoMaxChars, lead)
+	doc := buildRerankDoc(b, budget, lead)
 	if doc == "" {
 		return h
 	}
