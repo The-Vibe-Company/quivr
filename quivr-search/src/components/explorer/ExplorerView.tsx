@@ -548,7 +548,7 @@ export function ExplorerView({
   // The corpora left out, as the list and the common fields' counts of the
   // same filters report them.
   const excluded = mergeExclusions([
-    ...(page?.excluded_corpora || []),
+    ...(status === "ready" && pageCurrent ? page?.excluded_corpora || [] : []),
     ...[...counts]
       .filter(([field, count]) => field.startsWith("metadata.") && count.key === facetsKey)
       .flatMap(([, count]) => count.excluded_corpora || []),
