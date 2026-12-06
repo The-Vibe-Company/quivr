@@ -224,7 +224,8 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
 });
 
 test("la recherche par image part du sélecteur ou d’un dépôt, s’affiche en vignette et s’efface", async ({ page }) => {
-  // From texts and images together: a search by image turns to the gallery.
+  // From the Tout search workspace, a search by image turns to the gallery.
+  engine.explorer.listed = [...PHOTOS, "rec_wport"];
   await page.goto("/?view=explorer&corpora=wires&q=port");
   await expect(page.getByRole("listbox", { name: "Documents" })).toBeVisible();
   // The camera, an icon alone, says what it takes on hover.
