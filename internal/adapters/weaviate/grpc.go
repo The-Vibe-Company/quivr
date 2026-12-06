@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"google.golang.org/grpc"
@@ -78,22 +78,26 @@ func vectorMessage(name string, vector []float32) (*pb.Vectors, error) {
 }
 
 func batchObject(object projectionObject) (*pb.BatchObject, error) {
-	props := maps.Clone(object.Properties)
-	out := &pb.BatchObject{Collection: object.Class, Tenant: object.Tenant, Uuid: object.ID, Properties: &pb.BatchObject_Properties{}}
-	for name, value := range props {
+	fields := make(map[string]*structpb.Value, len(object.Properties))
+	out := &pb.BatchObject{Collection: object.Class, Tenant: object.Tenant, Uuid: object.ID,
+		Properties: &pb.BatchObject_Properties{NonRefProperties: &structpb.Struct{Fields: fields}}}
+	for name, value := range object.Properties {
 		if values, ok := value.([]string); ok {
 			if len(values) == 0 {
 				out.Properties.EmptyListProps = append(out.Properties.EmptyListProps, name)
 			} else {
 				out.Properties.TextArrayProperties = append(out.Properties.TextArrayProperties, &pb.TextArrayProperties{PropName: name, Values: values})
 			}
-			delete(props, name)
+			continue
 		}
-	}
-	var err error
-	out.Properties.NonRefProperties, err = structpb.NewStruct(props)
-	if err != nil {
-		return nil, err
+		if !utf8.ValidString(name) {
+			return nil, errors.New("invalid projection property name")
+		}
+		encoded, err := structpb.NewValue(value)
+		if err != nil {
+			return nil, err
+		}
+		fields[name] = encoded
 	}
 	if len(object.Vectors) > 0 {
 		out.Vectors = make([]*pb.Vectors, 0, len(object.Vectors))
@@ -599,13 +603,13 @@ func (s *Store) grpcProjectionRows(ctx context.Context, collection string, where
 
 const grpcAnchorBatchLimit = 16 << 20
 
-func (s *Store) grpcAnchorProperties(ctx context.Context, collection string, ids []string) (out map[string]map[string]any, err error) {
+func (s *Store) grpcAnchorProperties(ctx context.Context, collection string, ids, fields []string) (out map[string]map[string]any, err error) {
 	request := &pb.SearchRequest{
 		Collection:  collection,
 		Limit:       uint32(len(ids)),
 		Filters:     containsAny("id", ids).proto(),
 		Uses_127Api: true,
-		Properties:  &pb.PropertiesRequest{ReturnAllNonrefProperties: true},
+		Properties:  &pb.PropertiesRequest{NonRefProperties: fields},
 		Metadata:    &pb.MetadataRequest{Uuid: true},
 	}
 	results, err := s.grpcSearch(ctx, request, telemetry.OpRead, grpcAnchorBatchLimit, false)

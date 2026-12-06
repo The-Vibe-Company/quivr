@@ -66,7 +66,7 @@ func (f *writeGRPC) BatchObjects(ctx context.Context, req *pb.BatchObjectsReques
 }
 
 func (f *writeGRPC) Search(_ context.Context, req *pb.SearchRequest, _ ...grpc.CallOption) (*pb.SearchReply, error) {
-	if !req.GetProperties().GetReturnAllNonrefProperties() {
+	if req.GetFilters().GetTarget().GetProperty() != "_id" {
 		return &pb.SearchReply{}, nil
 	}
 	ids := req.GetFilters().GetValueTextArray().GetValues()

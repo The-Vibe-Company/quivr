@@ -231,10 +231,7 @@ type Routing interface {
 	Generation(ctx context.Context, org, corpusID string) (content.Generation, error)
 }
 type Projection interface {
-	// Publish projects a Version's segments into a generation, tagged with
-	// their Organization, Corpus and Source Namespace.
-	Publish(ctx context.Context, g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation) error
-	PublishEmbeddings(context.Context, content.Generation, string, []content.EmbeddingData) error
+	content.ProjectionWriter
 	Search(context.Context, []Route, corpus.Scope, Request) ([]content.Candidate, error)
 }
 

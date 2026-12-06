@@ -1147,6 +1147,9 @@ func runItemSearch(ctx context.Context, transport http.RoundTripper, q retrieval
 
 func TestItemSearchAndReplayWithLegacyAndUnifiedSegments(t *testing.T) {
 	f := newAttachFixture(t)
+	// This test observes search immediately before the REST seed deletion.
+	f.store = weaviate.New(f.url, f.apiKey)
+	t.Cleanup(f.store.Close)
 	g := f.gen
 	g.ItemKeywordsProjected, g.SpacesProjected = true, true
 	f.store.LegacySpace = g.SpaceID

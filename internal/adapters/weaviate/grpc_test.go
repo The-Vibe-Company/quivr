@@ -104,6 +104,7 @@ type grpcPublishFixture struct {
 	pb.UnimplementedWeaviateServer
 	mu               sync.Mutex
 	anchorBatchCalls int
+	anchorRequest    *pb.PropertiesRequest
 	anchors          map[string]*pb.Properties
 	inserted         []*pb.BatchObject
 }
@@ -111,15 +112,22 @@ type grpcPublishFixture struct {
 func (f *grpcPublishFixture) Search(_ context.Context, req *pb.SearchRequest) (*pb.SearchReply, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if req.GetProperties().GetReturnAllNonrefProperties() {
+	if req.GetFilters().GetTarget().GetProperty() == "_id" {
 		f.anchorBatchCalls++
+		f.anchorRequest = req.GetProperties()
 		ids := req.GetFilters().GetValueTextArray().GetValues()
 		results := make([]*pb.SearchResult, 0, len(ids))
 		for _, id := range ids {
 			if props, ok := f.anchors[id]; ok {
+				fields := map[string]*pb.Value{}
+				for _, name := range f.anchorRequest.GetNonRefProperties() {
+					if value := props.GetFields()[name]; value != nil {
+						fields[name] = value
+					}
+				}
 				results = append(results, &pb.SearchResult{
 					Metadata:   &pb.MetadataResult{Id: id},
-					Properties: &pb.PropertiesResult{NonRefProps: props},
+					Properties: &pb.PropertiesResult{NonRefProps: &pb.Properties{Fields: fields}},
 				})
 			}
 		}
@@ -135,8 +143,8 @@ func (f *grpcPublishFixture) BatchObjects(_ context.Context, req *pb.BatchObject
 	return &pb.BatchObjectsReply{}, nil
 }
 
-// PublishEmbeddings with gRPC configured fetches all anchor properties in one
-// batched gRPC Search call (ReturnAllNonrefProperties) with zero REST object GETs.
+// PublishEmbeddings reads specific lexical, ACL and metadata fields for all
+// the anchors in one gRPC Search without fetching REST objects.
 func TestPublishEmbeddingsUsesSingleGRPCBatchForAnchors(t *testing.T) {
 	var restObjectGets atomic.Int32
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -154,7 +162,9 @@ func TestPublishEmbeddingsUsesSingleGRPCBatchForAnchors(t *testing.T) {
 	}))
 	defer httpServer.Close()
 
-	g := content.Generation{ID: "gen-1", Collection: "BatchGRPC", SpaceID: "space"}
+	g := content.Generation{ID: "gen-1", Collection: "BatchGRPC", SpaceID: "space", MetadataProjected: true,
+		Fields: []corpus.Field{{Name: "tag", Type: "string", Roles: []string{"filter"}}}}
+	const tag = "m_d4af26e612302211e474d5f19d75f47a"
 	fixture := &grpcPublishFixture{anchors: map[string]*pb.Properties{}}
 	var data []content.EmbeddingData
 	for _, segID := range []string{"seg-1", "seg-2", "seg-3"} {
@@ -166,7 +176,7 @@ func TestPublishEmbeddingsUsesSingleGRPCBatchForAnchors(t *testing.T) {
 			"segmentId":    {Kind: &pb.Value_TextValue{TextValue: segID}},
 			"title":        {Kind: &pb.Value_TextValue{TextValue: "Title " + segID}},
 			"body":         {Kind: &pb.Value_TextValue{TextValue: "Body " + segID}},
-			"m_tag":        {Kind: &pb.Value_TextValue{TextValue: "news"}},
+			tag:            {Kind: &pb.Value_TextValue{TextValue: "news"}},
 			"recordAcl":    {Kind: &pb.Value_ListValue{ListValue: &pb.ListValue{Kind: &pb.ListValue_TextValues{TextValues: &pb.TextValues{Values: []string{"group:a"}}}}}},
 		}}
 		vec := []float32{0.5, 0.5}
@@ -209,12 +219,15 @@ func TestPublishEmbeddingsUsesSingleGRPCBatchForAnchors(t *testing.T) {
 	if fixture.anchorBatchCalls != 1 {
 		t.Fatalf("expected 1 batched gRPC anchor Search, got %d", fixture.anchorBatchCalls)
 	}
+	if fixture.anchorRequest.GetReturnAllNonrefProperties() || len(fixture.anchorRequest.GetNonRefProperties()) == 0 {
+		t.Fatalf("anchor request did not select properties: %v", fixture.anchorRequest)
+	}
 	if len(fixture.inserted) != 3 {
 		t.Fatalf("expected 3 inserted embedding objects, got %d", len(fixture.inserted))
 	}
 	for _, obj := range fixture.inserted {
 		fields := obj.GetProperties().GetNonRefProperties().GetFields()
-		if fields["m_tag"].GetStringValue() != "news" || !strings.HasPrefix(fields["title"].GetStringValue(), "Title seg-") {
+		if fields[tag].GetStringValue() != "news" || !strings.HasPrefix(fields["title"].GetStringValue(), "Title seg-") {
 			t.Fatalf("anchor properties not copied to enriched object: %v", fields)
 		}
 		if len(obj.GetProperties().GetTextArrayProperties()) != 1 || obj.GetProperties().GetTextArrayProperties()[0].GetPropName() != "recordAcl" {

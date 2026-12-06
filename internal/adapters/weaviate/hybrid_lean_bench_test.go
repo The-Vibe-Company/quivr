@@ -119,22 +119,23 @@ func TestDisplayPayloadGraphQLRows(t *testing.T) {
 	const reply = `{"data":{"Get":{"Passages":[
 		{"segmentId":"s1","generationId":"generation","versionId":"v1","passageText":"écho","displayPayload":"{\"segmentId\":\"s1\",\"title\":\"Survey\"}"},
 		{"segmentId":"s2","generationId":"generation","versionId":"v2","passageText":"opening","compactDisplayPayload":"{\"cm\":{\"language\":\"en\"},\"l\":\"lead\"}"},
-		{"segmentId":"s3","generationId":"generation","versionId":"v3","passageText":"no copy","compactDisplayPayload":""}
+		{"segmentId":"s3","generationId":"generation","versionId":"v3","passageText":"no copy","compactDisplayPayload":""},
+		{"segmentId":"s4","generationId":"generation","versionId":"v4","passageText":"no copy","displayPayload":null}
 	]}}}`
-	rows, err := decodeItemRows(strings.NewReader(reply), "Passages", true, true, 3)
-	if err != nil || len(rows) != 3 {
-		t.Fatalf("decoded %d/3 rows: %v", len(rows), err)
+	rows, err := decodeItemRows(strings.NewReader(reply), "Passages", true, true, 4)
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("decoded %d/4 rows: %v", len(rows), err)
 	}
 	markCompactDisplayRead(rows, []string{compactDisplayProperty})
-	legacy, compact, absent := rows[0].candidate(false), rows[1].candidate(false), rows[2].candidate(false)
-	for _, c := range []content.Candidate{legacy, compact, absent} {
-		if c.DisplayPayload != nil {
-			t.Fatalf("ranking decoded display for %s", c.SegmentID)
+	candidates := make([]content.Candidate, len(rows))
+	for i, row := range rows {
+		candidates[i] = row.candidate(false)
+		if candidates[i].DisplayPayload != nil {
+			t.Fatalf("ranking decoded display for %s", candidates[i].SegmentID)
 		}
+		row.attachDisplay(&candidates[i])
 	}
-	rows[0].attachDisplay(&legacy)
-	rows[1].attachDisplay(&compact)
-	rows[2].attachDisplay(&absent)
+	legacy, compact := candidates[0], candidates[1]
 	if legacy.DisplayPayload == nil || legacy.DisplayPayload.SegmentID != "s1" ||
 		legacy.DisplayPayload.Title != "Survey" || legacy.Text != "écho" {
 		t.Fatalf("legacy projection decoded incorrectly: %+v", legacy)
@@ -143,8 +144,10 @@ func TestDisplayPayloadGraphQLRows(t *testing.T) {
 		string(d.CommonMetadata) != `{"language":"en"}` || compact.Text != "opening" {
 		t.Fatalf("compact projection decoded incorrectly: %+v / %+v", compact, d)
 	}
-	if absent.SegmentID != "s3" || absent.DisplayPayload != nil {
-		t.Fatalf("unexpected display for absent projection: %+v", absent)
+	for i, id := range []string{"s3", "s4"} {
+		if absent := candidates[i+2]; absent.SegmentID != id || absent.DisplayPayload != nil || absent.Text != "" {
+			t.Fatalf("%s: unexpected display for absent projection: %+v", id, absent)
+		}
 	}
 }
 
