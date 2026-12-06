@@ -21,27 +21,34 @@ function gate() {
 const pathname = (url: string) => new URL(url).pathname;
 const listing = (page: Page) => page.waitForRequest((r) => pathname(r.url()) === "/demo/explore");
 
-for (const view of ["explorer", "images"]) {
-  test(`${view} starts the corpora and profiles while session is pending`, async ({ page }) => {
-    const releaseSession = gate();
+for (const view of ["feed", "explorer", "images"]) {
+  test(`${view} waits for the session before requesting protected data`, async ({ page }) => {
+    const session = gate();
     await page.route("**/demo/session", async (route) => {
-      await releaseSession.pending;
+      await session.pending;
       await route.fallback();
     });
-    const requests: string[] = [];
+    let sessionConfirmed = false;
+    const premature: string[] = [];
+    page.on("response", (response) => {
+      if (pathname(response.url()) === "/demo/session" && response.ok()) sessionConfirmed = true;
+    });
     page.on("request", (r) => {
       const path = pathname(r.url());
-      if (/^\/(demo|v0)\//.test(path)) requests.push(path);
+      if (!sessionConfirmed && path !== "/demo/session" && /^\/(demo|v0)\//.test(path)) {
+        premature.push(path);
+      }
     });
     const corpora = page.waitForRequest("**/demo/corpora");
     const profiles = page.waitForRequest("**/v0/search/profiles");
     try {
       await page.goto(`/?view=${view}`);
-      await Promise.all([corpora, profiles]);
-      expect([...requests].sort()).toEqual(["/demo/corpora", "/demo/session", "/v0/search/profiles"]);
+      await expect(page.getByRole("status")).toHaveText("Connexion à votre espace…");
     } finally {
-      releaseSession.release();
+      session.release();
     }
+    await Promise.all([corpora, profiles]);
+    expect(premature).toEqual([]);
   });
 }
 
@@ -65,24 +72,24 @@ test("the feed stream opening uses the snapshot already in flight", async ({ pag
 
 test("the first feed stream opening recovers a failed snapshot", async ({ page }) => {
   const stream = gate();
-  let snapshotAvailable = false;
+  let snapshots = 0;
   await page.route("**/demo/feed/stream", async (route) => {
     await stream.pending;
     await route.fallback();
   });
   await page.route((url) => url.pathname === "/demo/feed", (route) =>
-    snapshotAvailable
+    ++snapshots > 1
       ? route.fallback()
       : route.fulfill({ status: 503, json: { message: "Instantané indisponible." } }),
   );
   try {
     await page.goto("/");
     await expect(page.getByText("Instantané indisponible.")).toBeVisible();
-    snapshotAvailable = true;
   } finally {
     stream.release();
   }
   await expect(page.locator(".feed-rows .row").first()).toBeVisible();
+  expect(snapshots).toBe(2);
 });
 
 test("typing stays local until commit and the wire reuses its date formatters", async ({ page }) => {

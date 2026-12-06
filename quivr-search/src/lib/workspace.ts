@@ -76,7 +76,7 @@ export function useFeedStream(
     const controller = new AbortController();
     let retry: ReturnType<typeof setTimeout>;
     let loads = 0;
-    let loaded = false;
+    let initialFailed = false;
     // The batch of live changes not shown yet: the lists are already in the
     // refs, the render, the highlight and the announcement wait for the batch.
     let batch: ReturnType<typeof setTimeout> | undefined;
@@ -153,7 +153,6 @@ export function useFeedStream(
           }
           replay = null;
           commit(list, pendingRef.current);
-          loaded = true;
           // Liveness comes only from the stream's own ordered status events.
           setStatus("ready");
         })
@@ -162,6 +161,7 @@ export function useFeedStream(
           replay = null;
           if (e instanceof APIError && e.status === 401)
             return onUnauthorized();
+          initialFailed = ticket === 1;
           setError(e instanceof Error ? e.message : "Le fil est indisponible.");
           setStatus("error");
         });
@@ -177,10 +177,10 @@ export function useFeedStream(
       let catchUp = false;
       stream.onopen = () => {
         if (catchUp) void load();
-        else if (!loaded) {
-          // Reuse an in-flight snapshot. A reconnect or reset may supersede it.
+        else {
+          // Let the initial snapshot settle. A reconnect or reset can supersede it.
           void initial.then(() => {
-            if (!loaded && loads === 1 && !controller.signal.aborted) void load();
+            if (initialFailed && loads === 1 && !controller.signal.aborted) void load();
           });
         }
         catchUp = true;

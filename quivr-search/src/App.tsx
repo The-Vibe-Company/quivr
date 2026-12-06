@@ -213,8 +213,7 @@ class TabBoundary extends Component<{ children: ReactNode }, { failed: boolean }
 }
 
 // The tab the address opens on loads with the page, not after the session.
-export const opening = urlState().view;
-void loaders[opening]().catch(() => {});
+void loaders[urlState().view]().catch(() => {});
 
 export default function App() {
   const [auth, setAuth] = useState<Auth>("loading");
@@ -229,6 +228,7 @@ export default function App() {
     try {
       sessionRead.current ??= session().finally(() => { sessionRead.current = null; });
       const config = await sessionRead.current;
+      // The facade returns 200 for signed-in sessions and passwordless demos.
       setCorpus(config.corpus_id);
       setAuth("ready");
     } catch (error) {
