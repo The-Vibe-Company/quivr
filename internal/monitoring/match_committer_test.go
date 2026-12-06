@@ -96,7 +96,15 @@ func TestReadyMatchCommitsKeepOrganizationsIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		base, engine, _ := batchScenario(&phraseEvaluator{max: 32}, "strike")
-		store := &readyMatchStore{fakeEvaluation: base, mode: "organizations", calls: make(chan []monitoring.MatchCommit, 8), claimNext: make(chan struct{}), release: make(chan struct{})}
+		store := &readyMatchStore{
+			fakeEvaluation: base,
+			mode:           "organizations",
+			calls:          make(chan []monitoring.MatchCommit, 8),
+			// Shutdown can retry an interrupted commit while the test waits for Run.
+			retries:   make(chan string, 2),
+			claimNext: make(chan struct{}),
+			release:   make(chan struct{}),
+		}
 		store.target = base.targets["subv-0"]
 		store.intents = nil
 		for _, v := range []string{"first", "second"} {

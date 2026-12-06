@@ -23,6 +23,12 @@ export const plugin = {
       "default": "core.retrieve/default"
     },
     {
+      "key": "cache_scores",
+      "type": "boolean",
+      "required": false,
+      "default": false
+    },
+    {
       "key": "candidate_count",
       "type": "integer",
       "required": false,
@@ -63,6 +69,18 @@ export const plugin = {
       ]
     },
     {
+      "key": "narrow_rerank_count",
+      "type": "integer",
+      "required": false,
+      "default": 15
+    },
+    {
+      "key": "narrow_rerank_margin",
+      "type": "number",
+      "required": false,
+      "default": 0
+    },
+    {
       "key": "protocol",
       "type": "string",
       "required": false,
@@ -84,10 +102,22 @@ export const plugin = {
       "default": "rerank_only"
     },
     {
+      "key": "rerank_top_score_floor",
+      "type": "number",
+      "required": false,
+      "default": 0
+    },
+    {
       "key": "rerank_weight",
       "type": "number",
       "required": false,
       "default": 0.7
+    },
+    {
+      "key": "skip_rerank_margin",
+      "type": "number",
+      "required": false,
+      "default": 0
     },
     {
       "key": "timeout_ms",
