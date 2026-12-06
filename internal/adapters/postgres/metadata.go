@@ -69,7 +69,9 @@ func (s RecordStore) SaveProjectionMetadataBatch(ctx context.Context, org, gener
 	// publish repeats exactly these values, including when a plugin adds vectors.
 	_, err = tx.Exec(ctx, `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
  SELECT $1,k.version_id,$2,k.data::jsonb FROM unnest($3::text[],$4::text[]) k(version_id,data) ORDER BY k.version_id
- ON CONFLICT(organization,version_id,generation_id) DO UPDATE SET data=EXCLUDED.data`, org, generationID, writable, values)
+ ON CONFLICT(organization,version_id,generation_id) DO UPDATE SET data=EXCLUDED.data
+ WHERE projection_metadata.data IS DISTINCT FROM EXCLUDED.data OR NOT projection_metadata.compact_indexed
+    OR (EXCLUDED.filter_indexed AND NOT projection_metadata.filter_indexed)`, org, generationID, writable, values)
 	if err != nil {
 		return err
 	}
