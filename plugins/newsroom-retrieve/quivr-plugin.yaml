@@ -11,6 +11,10 @@ contributions:
         description: Zero-GPU editorial hybrid and multimodal retrieval with stopword-cleaned BM25, boilerplate-stripped multi-view legs, dedicated visual near_vector legs with per-modality min-max calibration, Image-to-Image blob queries, convex fusion, inverted-pyramid aboutness signals, hydrated leads, and CommonMetadata boosting.
         max_latency_ms: 2000
         max_cost_cents: 0
+      fast:
+        description: Low-latency text queries with one view per search leg, smaller candidate pools, and no lead passage hydration.
+        max_latency_ms: 1000
+        max_cost_cents: 0
       deep:
         description: Full-performance open-source cross-encoder reranking over inverted-pyramid surrogates with hydrated leads, pure-visual rank preservation, unsaturated logit Z-score calibration, Recall Band 31-80, sharded requests, and graceful Stage-1 fallback.
         max_latency_ms: 5000

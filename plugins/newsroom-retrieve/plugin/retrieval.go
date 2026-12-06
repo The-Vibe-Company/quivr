@@ -235,6 +235,25 @@ func (c configuration) includeLead() bool {
 	return *c.IncludeLead
 }
 
+func (c configuration) forFastTextQuery(req *quivrplugin.SearchRequest) configuration {
+	const visualCap = 30
+	lookahead := 2 * min(req.Limit, 30)
+	denseCap, lexicalFloor := max(40, lookahead), 30
+	if isImageOnlyScope(req.Scope.Modalities) {
+		// Keep caption coverage and title scoring for text-to-image queries.
+		denseCap, lexicalFloor = visualCap, 35
+	} else if !scopeAllowsImage(req.Scope.Modalities) {
+		c.TitleLeadWeight = 0
+	}
+	c.DenseK = min(clampK(c.DenseK, req.Limit), denseCap)
+	c.LexicalK = min(clampK(c.LexicalK, req.Limit), max(lexicalFloor, lookahead))
+	c.VisualDenseK = min(c.VisualDenseK, visualCap)
+	c.DenseViewMode, c.LexicalViewMode = "none", "none"
+	includeLead := false
+	c.IncludeLead = &includeLead
+	return c
+}
+
 func (c configuration) fallbackOnError() bool {
 	if c.FallbackOnError == nil {
 		return true
@@ -498,6 +517,9 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	cfg, err := readConfig(req.Configuration)
 	if err != nil {
 		return nil, err
+	}
+	if req.Profile == "fast" && !isImageQuery(req) {
+		cfg = cfg.forFastTextQuery(req)
 	}
 
 	if cfg.fastPhotoFusionActive(req) && len(textToImageSpaces(req)) > 1 {
