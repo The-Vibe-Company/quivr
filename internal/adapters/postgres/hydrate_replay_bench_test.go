@@ -393,6 +393,8 @@ func TestHotFenceHydration(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT corpus_id,current_version_id FROM records WHERE organization=$1 AND id=$2`, f.org, r.id).Scan(&corpusID, &versionID); err != nil {
 		t.Fatal(err)
 	}
+	acceptedAt := time.Date(2026, 10, 2, 3, 4, 5, 0, time.UTC)
+	exec(`UPDATE accepted_revisions SET accepted_at=$3 WHERE organization=$1 AND record_id=$2`, f.org, r.id, acceptedAt)
 	exec(`UPDATE record_versions SET extensions=jsonb_set(coalesce(extensions,'{}'::jsonb),
 	 '{quivr.metadata}', '{"data":{"language":"en"}}') WHERE organization=$1 AND id=$2`, f.org, versionID)
 	grants := postgres.VisibilityStore{Pool: pool}
@@ -438,6 +440,10 @@ func TestHotFenceHydration(t *testing.T) {
 	want, err := reader.Hydrate(ctx, f.scope, legacy)
 	if err != nil || len(want) != len(legacy) {
 		t.Fatalf("canonical fixture hydrated %d/%d: %v", len(want), len(legacy), err)
+	}
+	if h := want[0]; h.CorpusID != corpusID || h.Namespace != "adapter" || h.RecordKey != "record-0" || !h.AcceptedAt.Equal(acceptedAt) {
+		t.Fatalf("canonical hit source = (%q, %q, %q), accepted_at = %v, want (%q, adapter, record-0) at %v",
+			h.CorpusID, h.Namespace, h.RecordKey, h.AcceptedAt, corpusID, acceptedAt)
 	}
 	projected := projectedPassages(legacy, want)
 	hydrate := func(cs []content.Candidate) (map[int]content.Hydrated, error) {

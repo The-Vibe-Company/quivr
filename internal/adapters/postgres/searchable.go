@@ -645,6 +645,7 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 // (resolvedRoutingSQL) and read by both the serving decision and the response.
 func hydrationLookupsSQL(response, hot bool) string {
 	segmentFields, innerSegmentFields, outerVersionFields, innerVersionFields, generationFields, leadArg, leadField := "", "", "", "", "", "", ""
+	recordKey := ""
 	if response {
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation"
 		innerSegmentFields = segmentFields
@@ -654,6 +655,7 @@ func hydrationLookupsSQL(response, hot bool) string {
 	}
 	if response || hot {
 		leadArg, leadField = ",$8::boolean[]", ",include_lead"
+		recordKey = ",r.record_key"
 	}
 	if hot {
 		leadArg += ",$9::boolean[]"
@@ -687,13 +689,13 @@ func hydrationLookupsSQL(response, hot bool) string {
  JOIN ` + effectiveGenerationsSQL + ` g ON g.id=requested.generation_id
 ), ` + gapsSQL + `, located AS MATERIALIZED (
  SELECT c.*,sg.version_id,sg.segmentation_id` + segmentFields + `,
- v.record_id,v.slot,v.baseline_ready,v.quarantined` + outerVersionFields + `,r.corpus_id,r.current_version_id,r.withdrawn,r.record_acl,r.namespace` + routingFields + `
+ v.record_id,v.slot,v.baseline_ready,v.quarantined` + outerVersionFields + `,r.corpus_id,r.current_version_id,r.withdrawn,r.record_acl,r.namespace` + recordKey + routingFields + `
 FROM candidates c JOIN generations g ON g.id=c.generation_id LEFT JOIN gaps ON true
 JOIN LATERAL (SELECT sg.organization,sg.id,sg.version_id,sg.segmentation_id` + innerSegmentFields + `
  FROM segments sg WHERE ` + seek("sg.organization,sg.id", "c.organization,c.segment_id") + `) sg ON (sg.organization,sg.id)=(c.organization,c.segment_id)
 JOIN LATERAL (SELECT v.organization,v.id,v.record_id,v.slot,v.baseline_ready,v.quarantined` + innerVersionFields + ` FROM record_versions v
  WHERE ` + seek("v.organization,v.id", "c.organization,sg.version_id") + `) v ON (v.organization,v.id)=(c.organization,sg.version_id)
-JOIN LATERAL (SELECT r.organization,r.id,r.corpus_id,r.current_version_id,r.withdrawn,r.record_acl,r.namespace FROM records r
+JOIN LATERAL (SELECT r.organization,r.id,r.corpus_id,r.current_version_id,r.withdrawn,r.record_acl,r.namespace` + recordKey + ` FROM records r
  WHERE ` + seek("r.organization,r.id", "c.organization,v.record_id") + `) r ON (r.organization,r.id)=(c.organization,v.record_id)` + routingJoins + `
 ), routes AS MATERIALIZED (
  SELECT requested.organization,requested.corpus_id,cp.archived,
@@ -770,7 +772,7 @@ var hydrateSourcesSQL = `CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='
 ) END`
 
 // hydrateRowFieldsSQL lists the columns of a hit or lead row of hydrateSQL.
-const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,manifest_blob_id,common_metadata,extensions_blob_id,title`
+const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,extensions_blob_id,title`
 
 // For pre-expansion writes, sort only the requested segmentation's segments
 // to retain the lowest-ordinal, then lowest-ID ordering of the old lead index.
@@ -854,7 +856,8 @@ var hydrateTailSQL = `
  UNION ALL
  SELECT l.n,true,l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
 )
-SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
+SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.namespace,c.record_key,c.accepted_at,
+ c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
  jsonb_build_object('source_ranges',c.derivation->'source_ranges','source_separator',c.derivation->'source_separator','region',c.derivation->'region','ordinal',coalesce((c.derivation->>'ordinal')::integer,0)),
  ` + hydrateSourcesSQL + `,
  coalesce(c.title,''),c.common_metadata,
@@ -1042,7 +1045,7 @@ var hotHydrateHeadSQL = hydrationLookupsSQL(false, true) + `, hits AS MATERIALIZ
 
 const hotHydrateTailSQL = `
 )
-SELECT c.n,c.corpus_id,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
+SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
  c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,c.needs_extensions_blob,coalesce(seg.segment_count,0),
  c.ordinal,c.source_ranges,c.source_separator,
  c.simple_text AND CASE WHEN c.has_image_parts IS FALSE THEN true ELSE NOT EXISTS (
@@ -1132,20 +1135,21 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 	var fallback []int
 	for rows.Next() {
 		var n, sourceRanges int
-		var corpusID, leadID, leadDigest string
+		var leadID, leadDigest string
+		var acceptedAt *time.Time
 		var simpleText, needsExtensionsBlob bool
 		var commonMetadata []byte
 		var l content.Located
 		h := &l.Hydrated
 		p := &h.Segment
-		if err := rows.Scan(&n, &corpusID, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
+		if err := rows.Scan(&n, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
 			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText,
 			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest); err != nil {
 			return nil, nil, err
 		}
 		i := n - 1
 		c := cs[i]
-		if !scope.Contains(corpusID) || (c.VersionID != "" && c.VersionID != h.VersionID) {
+		if !scope.Contains(h.CorpusID) || (c.VersionID != "" && c.VersionID != h.VersionID) {
 			continue
 		}
 		d := c.DisplayPayload
@@ -1163,6 +1167,9 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			}}
 		}
 		h.GenerationID = c.GenerationID
+		if acceptedAt != nil {
+			h.AcceptedAt = *acceptedAt
+		}
 		h.Availability = content.Availability{State: "retrieval_ready", Current: true, Searchable: true}
 		// The fenced identities bind this display metadata to the immutable
 		// Version. Only canonical records and coverage authorize serving.
@@ -1424,12 +1431,13 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		var n int
 		var lead bool
 		var l content.Located
-		var corpusID string
+		var acceptedAt *time.Time
 		var derivation, sourcesRaw, commonMetadata, extensionsBlob []byte
 		var media content.HitMedia
 		var mediaWidth, mediaHeight int32
 		h := &l.Hydrated
-		if err = rows.Scan(&n, &lead, &h.RecordID, &h.VersionID, &corpusID, &h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
+		if err = rows.Scan(&n, &lead, &h.RecordID, &h.VersionID, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt,
+			&h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
 			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &extensionsBlob, &h.TotalPassages,
 			&media.PartKey, &media.MediaType, &media.BlobID, &mediaWidth, &mediaHeight, &media.ThumbnailObjectKey); err != nil {
 			return nil, err
@@ -1442,7 +1450,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 			return nil, err
 		}
 		h.CommonMetadata = commonMetadataObject(commonMetadata)
-		if !scope.Contains(corpusID) {
+		if !scope.Contains(h.CorpusID) {
 			continue
 		}
 		metadataBlob, err := versionJSONBlob(extensionsBlob)
@@ -1462,6 +1470,9 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		}
 		c := cs[n-1]
 		h.GenerationID = c.GenerationID
+		if acceptedAt != nil {
+			h.AcceptedAt = *acceptedAt
+		}
 		h.Availability = content.Availability{State: "retrieval_ready", Current: true, Searchable: true}
 		if lead {
 			if leads == nil {

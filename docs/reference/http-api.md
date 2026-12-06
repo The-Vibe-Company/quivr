@@ -11492,6 +11492,10 @@ One authorized segment hit. Rehydrate from canonical storage and recheck Organiz
 | --- | --- | --- | --- |
 | `record_id` | string | yes | Minimum length `1`. |
 | `version_id` | string | yes | Minimum length `1`. |
+| `source` | [`SourceIdentity`](#sourceidentity) |  |  |
+| `accepted_at` | string (date-time) |  | When Quivr accepted the revision this hit's Version publishes, if available. |
+| `title` | string |  | The title of the hit's Version, when available. |
+| `common_metadata` | object |  | The hit's common metadata from the quivr.metadata extension, when present. |
 | `part_key` | string | yes | Minimum length `1`. |
 | `segment_id` | string | yes | Minimum length `1`. |
 | `segmentation_id` | string | yes | Minimum length `1`. |
@@ -11528,6 +11532,19 @@ properties:
   version_id:
     type: string
     minLength: 1
+  source:
+    $ref: '#/components/schemas/SourceIdentity'
+  accepted_at:
+    type: string
+    format: date-time
+    description: When Quivr accepted the revision this hit's Version publishes, if available.
+  title:
+    type: string
+    description: The title of the hit's Version, when available.
+  common_metadata:
+    type: object
+    additionalProperties: true
+    description: The hit's common metadata from the quivr.metadata extension, when present.
   part_key:
     type: string
     minLength: 1
