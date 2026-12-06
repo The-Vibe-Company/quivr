@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Camera, ChartBar, Image as ImageIcon, MagnifyingGlass, UploadSimple, X } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import {
@@ -30,6 +30,7 @@ import {
   type Modality,
   type Range,
 } from "../../lib/explore";
+import { recentExplore } from "../../lib/recordCache";
 import type { SearchProfile } from "../../types";
 import {
   formatImageTiming,
@@ -38,8 +39,8 @@ import {
   type ImagesSearchResponse,
 } from "../../lib/images";
 import { EmptyState, Notice } from "../ui";
-import { PhotoGrid, PhotoSkeleton } from "../images/PhotoGrid";
-import { IMAGE_ACCEPT, useVisualQuery } from "../images/useVisualQuery";
+import { PhotoGrid as ImageGrid, PhotoSkeleton } from "../images/PhotoGrid";
+import { IMAGE_ACCEPT, useVisualQuery, type VisualQuery } from "../images/useVisualQuery";
 import { FacetColumn, FIRST } from "./Facets";
 import { Preview } from "./Preview";
 import { useFacetCounts, useNow } from "./useFacetCounts";
@@ -57,7 +58,8 @@ const UploadImage = lazy(() => import("../UploadImage").then((m) => ({ default: 
 
 // Below this width the page is one column and a row opens its document.
 const NARROW = "(max-width: 1099px)";
-const SEARCH_DELAY_MS = 300;
+const SEARCH_DELAY_MS = 180;
+const PhotoGrid = memo(ImageGrid);
 
 // The modes of the switcher: texts and images together, images alone in the
 // gallery, texts alone.
@@ -116,6 +118,7 @@ export function ExplorerView({
   onPicked,
   record,
   onRecord,
+  onReady,
   initial,
   onState,
   notify,
@@ -135,6 +138,7 @@ export function ExplorerView({
   onPicked: (ids: string[]) => void;
   record: string | null;
   onRecord: (id: string | null) => void;
+  onReady: () => void;
   /** The address the view starts from. */
   initial: string;
   /** The view's own part of the address, on each change. */
@@ -143,7 +147,7 @@ export function ExplorerView({
   onUnauthorized: () => void;
 }) {
   const [state, setState] = useState<ExplorerState>(() => readState(new URLSearchParams(initial)));
-  const [input, setInput] = useState(state.q);
+  const [searchReset, setSearchReset] = useState(0);
   const [page, setPage] = useState<ExplorePage | null>(null);
   const [pageKey, setPageKey] = useState("");
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
@@ -164,11 +168,17 @@ export function ExplorerView({
   const [viewer, setViewer] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
   const narrow = useSyncExternalStore(subscribeNarrow, () => narrowQuery().matches);
-  const fileInput = useRef<HTMLInputElement>(null);
-  const searchField = useRef<HTMLInputElement>(null);
+  const [listOpened, setListOpened] = useState(!record);
+  const listActive = listOpened || !record;
+  useEffect(() => {
+    if (!record) setListOpened(true);
+  }, [record]);
+  useEffect(() => {
+    if (record || status !== "loading") onReady();
+  }, [record, status, onReady]);
   // A search by image replaces the search by words.
   const dropText = useCallback(() => {
-    setInput("");
+    setSearchReset((n) => n + 1);
     setState((s) => (s.q ? { ...s, q: "", selected: null, sort: "recent" } : s));
   }, []);
   const single = picked.length === 1 ? corpora.find((c) => c.corpus_id === picked[0]) : undefined;
@@ -197,16 +207,11 @@ export function ExplorerView({
     corporaShown.current = picked.join(",");
     setState((s) => (s.selected ? { ...s, selected: null } : s));
   }, [picked]);
-  // A search waits for a pause in typing; words typed replace a search by image.
   const clearVisual = image.clear;
-  useEffect(() => {
-    const q = input.trim();
-    const timer = setTimeout(() => {
-      if (q) clearVisual();
-      setState((s) => (s.q === q ? s : { ...s, q, selected: null, sort: q ? s.sort : "recent" }));
-    }, SEARCH_DELAY_MS);
-    return () => clearTimeout(timer);
-  }, [input, clearVisual]);
+  const commitQuery = useCallback((q: string) => {
+    if (q) clearVisual();
+    setState((s) => (s.q === q ? s : { ...s, q, selected: null, sort: q ? s.sort : "recent" }));
+  }, [clearVisual]);
 
   // Every field of the corpora read, for its type: the picked corpora's
   // first, so a name two corpora share takes the type of the one browsed.
@@ -250,9 +255,33 @@ export function ExplorerView({
   // The list's current reads: a filter or corpus change aborts the page of
   // "more" still on its way, which belongs to the list it leaves.
   const reads = useRef<AbortController | null>(null);
+  const openedList = useRef(false);
+  const moreReading = useRef<AbortController | null>(null);
   // The list's own scroll, on a desktop.
   const scroller = useRef<HTMLDivElement>(null);
   const listBox = useRef<HTMLElement>(null);
+  const listPosition = useRef<{ window: number; list: number; focused: HTMLElement | null }>(null);
+  const openRecord = useCallback((id: string) => {
+    listPosition.current = {
+      window: window.scrollY,
+      list: (scroller.current || listBox.current)?.scrollTop || 0,
+      focused: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+    onRecord(id);
+  }, [onRecord]);
+  const closeRecord = useCallback(() => onRecord(null), [onRecord]);
+  useLayoutEffect(() => {
+    if (record) {
+      window.scrollTo(0, 0);
+      return;
+    }
+    const old = listPosition.current;
+    if (!old) return;
+    listPosition.current = null;
+    (scroller.current || listBox.current)?.scrollTo({ top: old.list });
+    window.scrollTo(0, old.window);
+    old.focused?.focus({ preventScroll: true });
+  }, [record]);
   // Filters restored from the address wait for the fields' types, unless
   // the corpora could not be read; "Tous" waits for the corpora.
   const typed = (corporaRead || !Object.keys(state.selection).length) && picked.length > 0;
@@ -274,7 +303,7 @@ export function ExplorerView({
     window: state.window,
     modality,
     fields: countedFields,
-    enabled: !record && typed && !visual,
+    enabled: listActive && typed && !visual,
     onUnauthorized,
   });
 
@@ -301,7 +330,7 @@ export function ExplorerView({
       .catch((e) => {
         if (controller.signal.aborted) return;
         if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setFoundError(e instanceof Error ? e.message : "Les images ne s’affichent pas.");
+        setFoundError(e instanceof APIError ? e.message : "Les images ne s’affichent pas.");
         setFoundStatus("error");
       });
     return () => controller.abort();
@@ -310,58 +339,72 @@ export function ExplorerView({
   const searchingByImage = !!visual;
   const waitingForProfile = !!(state.q && state.profile && !profiles);
   useEffect(() => {
-    if (record || !typed || searchingByImage || waitingForProfile) return;
+    if (!listActive || !typed || searchingByImage || waitingForProfile) return;
     const controller = new AbortController();
     reads.current = controller;
     near.current = false;
     setStatus("loading");
     setMore("idle");
     setViewer(null);
-    fetchExplore(picked, predicates, { q: state.q, modality, profile }, controller.signal)
+    const show = (data: ExplorePage, first: { byDate?: string; byRank?: string }) => {
+      setPage(data);
+      setPageKey(listKey);
+      setLead({ key: listKey, ...first });
+      setStatus("ready");
+      // A different result list starts at the top.
+      (gallery ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
+      if (listBox.current && listBox.current.getBoundingClientRect().top < 0)
+        listBox.current.scrollIntoView({ block: "start" });
+    };
+    Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      const cached = !openedList.current && !attempt ? recentExplore.get(listKey) : undefined;
+      openedList.current = true;
+      if (cached) {
+        show(cached.page, cached.lead);
+        return;
+      }
+      return fetchExplore(picked, predicates, { q: state.q, modality, profile }, controller.signal);
+    })
       .then((data) => {
-        setPage(data);
-        setPageKey(listKey);
-        setLead({ key: listKey, byDate: byDate(data.items)[0]?.record_id, byRank: data.items[0]?.record_id });
-        setStatus("ready");
-        // Another list starts from its top: the list or gallery's own scroll
-        // on a desktop, else the page brought back to the list when past it.
-        (gallery ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
-        if (listBox.current && listBox.current.getBoundingClientRect().top < 0)
-          listBox.current.scrollIntoView({ block: "start" });
+        if (!data || controller.signal.aborted) return;
+        const first = { byDate: byDate(data.items)[0]?.record_id, byRank: data.items[0]?.record_id };
+        recentExplore.set(listKey, { page: data, lead: first });
+        show(data, first);
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
         if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setError(e instanceof Error ? e.message : "Les documents ne s’affichent pas.");
+        setError(e instanceof APIError ? e.message : "Les documents ne s’affichent pas.");
         setStatus("error");
       });
     return () => controller.abort();
     // The key holds the corpora, predicates, query, modality and search profile.
-  }, [listKey, attempt, record, typed, searchingByImage, waitingForProfile, onUnauthorized]);
+  }, [listKey, attempt, listActive, typed, searchingByImage, waitingForProfile, onUnauthorized]);
 
   const pageCurrent = pageKey === listKey;
   // The facade returns one bounded set of search hits. Cursors belong to browsing.
   const nextCursor = state.q ? undefined : page?.next_cursor;
   const loadMore = () => {
     const controller = reads.current;
-    if (!pageCurrent || !nextCursor || more === "loading" || !controller) return;
+    if (!pageCurrent || !page || !nextCursor || more === "loading" || !controller || moreReading.current === controller) return;
+    moreReading.current = controller;
     setMore("loading");
     fetchExplore(picked, predicates, { cursor: nextCursor, modality }, controller.signal)
       .then((next) => {
         if (controller.signal.aborted) return;
-        setPage((shown) => ({
-          ...next,
-          items: [
-            ...(shown?.items || []),
-            ...next.items.filter((i) => !shown?.items.some((s) => s.record_id === i.record_id)),
-          ],
-        }));
+        const shown = new Set(page.items.map((item) => item.record_id));
+        const combined = { ...next, items: [...page.items, ...next.items.filter((item) => !shown.has(item.record_id))] };
+        setPage(combined);
         setMore("idle");
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
         if (e instanceof APIError && e.status === 401) return onUnauthorized();
         setMore("error");
+      })
+      .finally(() => {
+        if (moreReading.current === controller) moreReading.current = null;
       });
   };
 
@@ -381,7 +424,7 @@ export function ExplorerView({
       observer.disconnect();
       element.removeEventListener("scroll", measure);
     };
-  }, [narrow, corpora]);
+  }, [narrow, corpora, listActive]);
 
   // The next page loads as the end of the list comes near, the button
   // staying as a fallback; a failed page waits for its "Réessayer". Only
@@ -391,7 +434,7 @@ export function ExplorerView({
   const near = useRef(false);
   const loadNext = useRef(loadMore);
   loadNext.current = loadMore;
-  const hasMore = pageCurrent && !!nextCursor && more === "idle" && status === "ready" && !visual;
+  const hasMore = !record && pageCurrent && !!nextCursor && more === "idle" && status === "ready" && !visual;
   useEffect(() => {
     const target = sentinel.current;
     if (!hasMore || !target) return;
@@ -409,8 +452,9 @@ export function ExplorerView({
   }, [hasMore, narrow, gallery, page]);
 
   // A filter change starts the list again, with nothing selected.
-  const filter = (change: (s: ExplorerState) => Partial<ExplorerState>) =>
+  const filter = useCallback((change: (s: ExplorerState) => Partial<ExplorerState>) => {
     setState((s) => ({ ...s, ...change(s), selected: null }));
+  }, []);
   const toggle = (field: string, value: string) =>
     filter((s) => {
       const values = s.selection[field] || [];
@@ -426,7 +470,8 @@ export function ExplorerView({
       if (!period) delete selection[field];
       return { selection };
     });
-  const setRange = (range: Range | undefined) => filter(() => ({ range }));
+  const setRange = useCallback((range: Range | undefined) => filter(() => ({ range })), [filter]);
+  const setWindow = useCallback((window: Range | undefined) => setState((s) => ({ ...s, window })), []);
   const setModality = (next: Modality) => {
     // Another mode leaves a search by image.
     if (visual) image.clear();
@@ -434,10 +479,13 @@ export function ExplorerView({
   };
   const clearAll = () => filter(() => ({ selection: {}, range: undefined, window: undefined }));
   // On a narrow screen there is no preview: a click opens the document.
-  const select = (id: string, by: "click" | "key") =>
-    narrow && by === "click" ? onRecord(id) : setState((s) => ({ ...s, selected: id }));
+  const select = useCallback((id: string, by: "click" | "key") => {
+    if (narrow && by === "click") openRecord(id);
+    else setState((s) => s.selected === id ? s : { ...s, selected: id });
+  }, [narrow, openRecord]);
 
-  const nameOf = (id?: string) => corpora.find((c) => c.corpus_id === id)?.name || id || "";
+  const nameOf = useCallback((id?: string) => corpora.find((c) => c.corpus_id === id)?.name || id || "", [corpora]);
+  const corpusOf = useCallback((item: ExploreItem) => picked.length > 1 ? nameOf(item.corpus_id) : "", [picked.length, nameOf]);
   const all = allPicked || (corpora.length > 0 && corpora.every((c) => picked.includes(c.corpus_id)));
   // How many documents the corpora picked hold, once each is counted.
   const counted = corpora.filter((c) => picked.includes(c.corpus_id));
@@ -470,6 +518,7 @@ export function ExplorerView({
   const items = useMemo(() => (byDay ? byDate(page?.items || []) : page?.items || []), [page, byDay]);
   const first = lead?.key === listKey ? (byDay ? lead.byDate : lead.byRank) : undefined;
   const previewed = state.selected || first || items[0]?.record_id || null;
+  const previewItem = items.find((item) => item.record_id === previewed);
   // The gallery's photos: the search by image's, else the documents with an image.
   const photos = useMemo(
     () => (visual ? found?.items || [] : items.map(asImage).filter((i): i is ImageItem => !!i)),
@@ -518,16 +567,6 @@ export function ExplorerView({
       : exclusionNotice(galleryExcluded, corpora)
     : "";
 
-  if (record)
-    return (
-      <main className="board explorer-board" data-record>
-        <h1 className="visually-hidden">Explorer</h1>
-        <Suspense fallback={<WireSkeleton rows={6} />}>
-          <RecordPage id={record} onBack={() => onRecord(null)} onUnauthorized={onUnauthorized} />
-        </Suspense>
-      </main>
-    );
-
   const facetColumn = (
     <FacetColumn
       counts={counts}
@@ -543,121 +582,6 @@ export function ExplorerView({
       onToggle={toggle}
       onPick={pickPeriod}
     />
-  );
-
-  const submitText = () => {
-    const q = input.trim();
-    if (q && visual) image.clear();
-    setState((s) => (s.q === q ? s : { ...s, q, selected: null }));
-  };
-  const search = (
-    <form
-      role="search"
-      className="explorer-search"
-      data-active={!!input || !!visual || undefined}
-      onSubmit={(event) => {
-        event.preventDefault();
-        submitText();
-      }}
-    >
-      <span className="explorer-search-icon" aria-hidden="true">
-        <MagnifyingGlass size={18} />
-      </span>
-      {visual && (
-        <span className="explorer-visual" role="status">
-          {visual.previewSrc ? (
-            <img src={visual.previewSrc} alt="" className="explorer-visual-thumb" />
-          ) : (
-            <span className="explorer-visual-thumb">
-              <ImageIcon size={14} aria-hidden="true" />
-            </span>
-          )}
-          <span className="explorer-visual-label">
-            <span className="explorer-visual-kind">
-              {image.uploading ? "Analyse de l’image…" : visual.kind === "similar" ? "Images similaires à" : "Recherche par image"}
-            </span>{" "}
-            <span className="explorer-visual-name">{visual.label}</span>
-          </span>
-          <button
-            type="button"
-            className="explorer-visual-clear"
-            aria-label="Effacer la recherche par image"
-            onClick={() => {
-              image.clear();
-              searchField.current?.focus();
-            }}
-          >
-            <X size={12} aria-hidden="true" />
-          </button>
-        </span>
-      )}
-      <input
-        id="explorer-search"
-        ref={searchField}
-        type="search"
-        aria-label="Chercher dans les documents"
-        placeholder={
-          visual
-            ? "Ou tapez des mots pour chercher par texte"
-            : gallery
-              ? "Décrire l’image cherchée : un lieu, un objet, une scène…"
-              : documents !== undefined
-                ? `Chercher dans ${countLabel(documents)} document${documents > 1 ? "s" : ""}`
-                : "Chercher dans les documents"
-        }
-        value={input}
-        maxLength={500}
-        autoComplete="off"
-        onChange={(event) => setInput(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && input) {
-            event.preventDefault();
-            setInput("");
-          }
-        }}
-      />
-      {input ? (
-        <button
-          type="button"
-          className="explorer-search-clear"
-          onClick={() => {
-            setInput("");
-            searchField.current?.focus();
-          }}
-        >
-          Effacer
-        </button>
-      ) : (
-        !visual && (
-          <kbd className="bar-kbd" aria-hidden="true">
-            /
-          </kbd>
-        )
-      )}
-      <input
-        ref={fileInput}
-        type="file"
-        accept={IMAGE_ACCEPT}
-        className="visually-hidden"
-        tabIndex={-1}
-        aria-label="Rechercher par image"
-        onChange={(event) => {
-          const chosen = event.target.files?.[0];
-          event.target.value = "";
-          if (chosen) void image.searchFile(chosen);
-        }}
-      />
-      <button
-        type="button"
-        className="explorer-camera"
-        title="Rechercher par image : choisissez ou déposez une photo"
-        disabled={image.uploading}
-        onClick={() => fileInput.current?.click()}
-      >
-        <Camera size={18} aria-hidden="true" />
-        <span className="visually-hidden">Rechercher par image</span>
-      </button>
-    </form>
   );
 
   const switcher = corpora.length > 1 && (
@@ -713,6 +637,7 @@ export function ExplorerView({
 
   const empty = (
     <EmptyState
+      className="empty-state"
       icon={gallery ? <ImageIcon size={26} aria-hidden="true" /> : undefined}
       title={
         visual
@@ -748,7 +673,7 @@ export function ExplorerView({
             </button>
           )}
           {!visual && state.q && (
-            <button type="button" className="button" onClick={() => setInput("")}>
+            <button type="button" className="button" onClick={dropText}>
               Effacer la recherche
             </button>
           )}
@@ -823,8 +748,23 @@ export function ExplorerView({
       </div>
     );
 
-  return (
-    <main className="board explorer-board" data-gallery={gallery || undefined} {...image.drop}>
+  const documentPage = record && (
+    <main className="board explorer-board" data-record>
+      <h1 className="visually-hidden">Explorer</h1>
+      <Suspense fallback={<WireSkeleton rows={6} />}>
+        <RecordPage
+          key={record}
+          id={record}
+          expectedVersion={items.find((item) => item.record_id === record)?.version_id}
+          onBack={closeRecord}
+          onUnauthorized={onUnauthorized}
+        />
+      </Suspense>
+    </main>
+  );
+
+  const list = listActive && (
+    <main className="board explorer-board" hidden={!!record} data-gallery={gallery || undefined} {...image.drop}>
       <h1 className="visually-hidden">Explorer</h1>
       {image.dragging && (
         <div className="explorer-drop" aria-hidden="true">
@@ -838,7 +778,17 @@ export function ExplorerView({
       <div className="explorer">
         <header className="explorer-head">
           <div className="explorer-search-row">
-            {search}
+            <ExplorerSearchBar
+              key={searchReset}
+              query={state.q}
+              onCommitQuery={commitQuery}
+              visual={visual}
+              uploading={image.uploading}
+              gallery={gallery}
+              documents={documents}
+              clearImage={clearVisual}
+              searchFile={image.searchFile}
+            />
             <button type="button" className="button explorer-import" onClick={() => setImporting(true)}>
               <UploadSimple size={16} aria-hidden="true" />
               <span>Importer une image</span>
@@ -914,7 +864,7 @@ export function ExplorerView({
                 range={state.range}
                 window={state.window}
                 onRange={setRange}
-                onWindow={(window) => setState((s) => ({ ...s, window }))}
+                onWindow={setWindow}
               />
             </Suspense>
           </div>
@@ -1016,9 +966,9 @@ export function ExplorerView({
                         items={items}
                         byDay={byDay}
                         selected={previewed}
-                        corpusOf={(item) => (picked.length > 1 ? nameOf(item.corpus_id) : "")}
+                        corpusOf={corpusOf}
                         onSelect={select}
-                        onOpen={(id) => onRecord(id)}
+                        onOpen={openRecord}
                       />
                       {moreButton ||
                         (items.length > 0 && (
@@ -1034,7 +984,13 @@ export function ExplorerView({
             {!narrow && (
               <aside className="explorer-preview" aria-label="Aperçu">
                 {previewed ? (
-                  <Preview id={previewed} onOpen={() => onRecord(previewed)} onUnauthorized={onUnauthorized} />
+                  <Preview
+                    key={`${previewed}:${previewItem?.version_id || ""}`}
+                    id={previewed}
+                    item={previewItem}
+                    onOpen={openRecord}
+                    onUnauthorized={onUnauthorized}
+                  />
                 ) : (
                   <p className="facets-note">
                     {status === "ready" ? "Choisissez un document pour le lire ici." : ""}
@@ -1059,7 +1015,7 @@ export function ExplorerView({
             }}
             onExplore={(id) => {
               setViewer(null);
-              onRecord(id);
+              openRecord(id);
             }}
             onUnauthorized={onUnauthorized}
           />
@@ -1077,12 +1033,13 @@ export function ExplorerView({
             corpus={corpus}
             onClose={() => setImporting(false)}
             onAdded={() => {
+              recentExplore.clear();
               notify("Image importée. Elle apparaît dans l’Explorer dès qu’elle est indexée.");
               if (!visual) setAttempt((n) => n + 1);
             }}
             onOpen={(id) => {
               setImporting(false);
-              onRecord(id);
+              openRecord(id);
             }}
             onUnauthorized={onUnauthorized}
           />
@@ -1090,7 +1047,154 @@ export function ExplorerView({
       )}
     </main>
   );
+
+  return <>{documentPage}{list}</>;
 }
+
+const ExplorerSearchBar = memo(function ExplorerSearchBar({
+  query,
+  onCommitQuery,
+  visual,
+  uploading,
+  gallery,
+  documents,
+  clearImage,
+  searchFile,
+}: {
+  query: string;
+  onCommitQuery: (query: string) => void;
+  visual: VisualQuery | null;
+  uploading: boolean;
+  gallery: boolean;
+  documents?: number;
+  clearImage: () => void;
+  searchFile: (file?: File) => Promise<void>;
+}) {
+  const [input, setInput] = useState(query);
+  const searchField = useRef<HTMLInputElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const submitText = () => {
+    clearTimeout(timer.current);
+    onCommitQuery(input.trim());
+  };
+  useEffect(() => {
+    const typed = input.trim();
+    if (typed === query) return;
+    timer.current = setTimeout(() => onCommitQuery(typed), SEARCH_DELAY_MS);
+    return () => clearTimeout(timer.current);
+  }, [input, query, onCommitQuery]);
+
+  return (
+    <form
+      role="search"
+      className="explorer-search"
+      data-active={!!input || !!visual || undefined}
+      onSubmit={(event) => {
+        event.preventDefault();
+        submitText();
+      }}
+    >
+      <span className="explorer-search-icon" aria-hidden="true">
+        <MagnifyingGlass size={18} />
+      </span>
+      {visual && (
+        <span className="explorer-visual" role="status">
+          {visual.previewSrc ? (
+            <img src={visual.previewSrc} alt="" className="explorer-visual-thumb" />
+          ) : (
+            <span className="explorer-visual-thumb">
+              <ImageIcon size={14} aria-hidden="true" />
+            </span>
+          )}
+          <span className="explorer-visual-label">
+            <span className="explorer-visual-kind">
+              {uploading ? "Analyse de l’image…" : visual.kind === "similar" ? "Images similaires à" : "Recherche par image"}
+            </span>{" "}
+            <span className="explorer-visual-name">{visual.label}</span>
+          </span>
+          <button
+            type="button"
+            className="explorer-visual-clear"
+            aria-label="Effacer la recherche par image"
+            onClick={() => {
+              clearImage();
+              searchField.current?.focus();
+            }}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </span>
+      )}
+      <input
+        id="explorer-search"
+        ref={searchField}
+        type="search"
+        aria-label="Chercher dans les documents"
+        placeholder={
+          visual
+            ? "Ou tapez des mots pour chercher par texte"
+            : gallery
+              ? "Décrire l’image cherchée : un lieu, un objet, une scène…"
+              : documents !== undefined
+                ? `Chercher dans ${countLabel(documents)} document${documents > 1 ? "s" : ""}`
+                : "Chercher dans les documents"
+        }
+        value={input}
+        maxLength={500}
+        autoComplete="off"
+        onChange={(event) => setInput(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && input) {
+            event.preventDefault();
+            setInput("");
+          }
+        }}
+      />
+      {input ? (
+        <button
+          type="button"
+          className="explorer-search-clear"
+          onClick={() => {
+            setInput("");
+            searchField.current?.focus();
+          }}
+        >
+          Effacer
+        </button>
+      ) : (
+        !visual && (
+          <kbd className="bar-kbd" aria-hidden="true">
+            /
+          </kbd>
+        )
+      )}
+      <input
+        ref={fileInput}
+        type="file"
+        accept={IMAGE_ACCEPT}
+        className="visually-hidden"
+        tabIndex={-1}
+        aria-label="Rechercher par image"
+        onChange={(event) => {
+          const chosen = event.target.files?.[0];
+          event.target.value = "";
+          if (chosen) void searchFile(chosen);
+        }}
+      />
+      <button
+        type="button"
+        className="explorer-camera"
+        title="Rechercher par image : choisissez ou déposez une photo"
+        disabled={uploading}
+        onClick={() => fileInput.current?.click()}
+      >
+        <Camera size={18} aria-hidden="true" />
+        <span className="visually-hidden">Rechercher par image</span>
+      </button>
+    </form>
+  );
+});
 
 /** One exclusion per corpus, with every field it lacks, or else why it was left out. */
 function mergeExclusions(list: Exclusion[]) {

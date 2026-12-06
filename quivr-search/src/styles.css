@@ -1735,3 +1735,22 @@ html[data-input="keyboard"] a {
     transform: none;
   }
 }
+
+/* Keep the Explorer's list mounted while the record page is open. */
+.explorer-board[hidden] {
+  display: none;
+}
+
+/* Keep the feed filters in place while the counts are loading. */
+.feed-board .filters .segments .chip:not(:has(.chip-count))::after {
+  content: "";
+  width: calc(var(--count-digits, 3) * 1ch + 14px);
+  font-size: 12px;
+}
+
+/* Reserve the Alertes menu's place before availability is known. */
+@media (min-width: 1200px) {
+  [data-alerts-pending] .feed-board .filters > .menu:last-of-type {
+    margin-inline-start: 158px;
+  }
+}

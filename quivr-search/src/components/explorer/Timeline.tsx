@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import {
   ageLabel,
   estimateLabel,
@@ -72,7 +72,7 @@ function tickLabel(period: string, interval: Interval) {
  * the bar under the pointer. "Zoomer" narrows the span shown to the range,
  * and the step follows the span. Estimated counts read "≈".
  */
-export function Timeline({
+export const Timeline = memo(function Timeline({
   facet,
   stale,
   approximate,
@@ -100,17 +100,20 @@ export function Timeline({
   onWindow: (window: Range | undefined) => void;
 }) {
   const interval = facet?.interval || "day";
-  const counts = new Map((facet?.values || []).map(({ value, count }) => [String(value), count]));
+  const counts = useMemo(
+    () => new Map((facet?.values || []).map(({ value, count }) => [String(value), count])),
+    [facet],
+  );
   // The span shown: the window, else from the first dated document to the last.
-  const span = shown
+  const span = useMemo(() => shown
     ? rangeAt(shown, interval)
     : facet?.values.length
       ? { from: String(facet.values[0].value), to: String(facet.values.at(-1)!.value) }
-      : undefined;
-  const periods = span
+      : undefined, [shown, facet, interval]);
+  const periods = useMemo(() => span
     ? periodsBetween(span.from, span.to, interval) || (facet?.values || []).map(({ value }) => String(value))
-    : [];
-  const most = Math.max(1, ...counts.values());
+    : [], [span, interval, facet]);
+  const most = useMemo(() => Math.max(1, ...counts.values()), [counts]);
   const [bars, width] = useWidth<HTMLDivElement>();
   // A drag in progress: the period it started on and the one under the
   // pointer, by name, so new counts arriving meanwhile cannot shift it.
@@ -119,15 +122,15 @@ export function Timeline({
   // The period under the pointer, read out in the caption.
   const [hover, setHover] = useState<string>();
 
-  const between = (i: number, j: number): Range => ({
+  const between = useCallback((i: number, j: number): Range => ({
     from: periods[Math.min(i, j)],
     to: periods[Math.max(i, j)],
-  });
+  }), [periods]);
   // A drag over periods no longer drawn is dropped.
-  const dragged =
+  const dragged = useMemo(() =>
     drag && periods.includes(drag.anchor) && periods.includes(drag.at)
       ? between(periods.indexOf(drag.anchor), periods.indexOf(drag.at))
-      : undefined;
+      : undefined, [drag, periods, between]);
   const picked = dragged || range;
   const indexAt = (x: number) => {
     const box = bars.current?.getBoundingClientRect();
@@ -135,10 +138,10 @@ export function Timeline({
     return Math.max(0, Math.min(periods.length - 1, Math.floor(((x - box.left) / box.width) * periods.length)));
   };
   // A Shift+click extends the range from its first period.
-  const extend = (i: number) => {
+  const extend = useCallback((i: number) => {
     const from = range ? periods.findIndex((p) => overlaps(p, range)) : -1;
     return from >= 0 ? between(from, i) : between(i, i);
-  };
+  }, [range, periods, between]);
 
   const down = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -184,7 +187,43 @@ export function Timeline({
   const draggedCount = dragged
     ? periods.filter((p) => overlaps(p, dragged)).reduce((n, p) => n + (counts.get(p) || 0), 0)
     : 0;
-  const ticks = ticksOf(periods, interval, width);
+  const ticks = useMemo(() => ticksOf(periods, interval, width), [periods, interval, width]);
+  // Hover only changes the caption and the highlight on one bar.
+  const readIndex = read ? periods.indexOf(read) : -1;
+  useLayoutEffect(() => {
+    const bar = bars.current?.children[readIndex];
+    bar?.setAttribute("data-hover", "true");
+    return () => bar?.removeAttribute("data-hover");
+  }, [bars, readIndex, periods]);
+
+  const barButtons = useMemo(() => periods.map((p, i) => {
+    const count = counts.get(p) || 0;
+    const documents = `${estimateLabel(count, approximate)} ${count > 1 ? "documents" : "document"}`;
+    const inside = !!picked && overlaps(p, picked);
+    return (
+      <button
+        key={p}
+        type="button"
+        className="timeline-bar"
+        aria-pressed={inside}
+        data-outside={(picked && !inside) || undefined}
+        tabIndex={p === current ? 0 : -1}
+        onFocus={() => setFocused(p)}
+        aria-label={`${periodLabel(p)} : ${documents}`}
+        onClick={(event) => {
+          // A pointer picks on release, over the whole drag; keys pick here.
+          if (event.detail !== 0) return;
+          onRange(event.shiftKey ? extend(i) : between(i, i));
+        }}
+      >
+        <span
+          className="timeline-fill"
+          data-empty={count === 0 || undefined}
+          style={count ? { height: `${Math.max(4, (count / most) * 100)}%` } : undefined}
+        />
+      </button>
+    );
+  }), [periods, counts, most, approximate, picked, current, onRange, extend, between]);
   return (
     <section className="timeline" aria-label="Chronologie" data-stale={stale || undefined}>
       <div className="timeline-head">
@@ -254,35 +293,7 @@ export function Timeline({
         onPointerCancel={() => setDrag(null)}
         onKeyDown={keys}
       >
-        {periods.map((p, i) => {
-          const count = counts.get(p) || 0;
-          const documents = `${estimateLabel(count, approximate)} ${count > 1 ? "documents" : "document"}`;
-          const inside = !!picked && overlaps(p, picked);
-          return (
-            <button
-              key={p}
-              type="button"
-              className="timeline-bar"
-              aria-pressed={inside}
-              data-outside={(picked && !inside) || undefined}
-              data-hover={p === read || undefined}
-              tabIndex={p === current ? 0 : -1}
-              onFocus={() => setFocused(p)}
-              aria-label={`${periodLabel(p)} : ${documents}`}
-              onClick={(event) => {
-                // A pointer picks on release, over the whole drag; keys pick here.
-                if (event.detail !== 0) return;
-                onRange(event.shiftKey ? extend(i) : between(i, i));
-              }}
-            >
-              <span
-                className="timeline-fill"
-                data-empty={count === 0 || undefined}
-                style={count ? { height: `${Math.max(4, (count / most) * 100)}%` } : undefined}
-              />
-            </button>
-          );
-        })}
+        {barButtons}
       </div>
       <div className="timeline-axis" aria-hidden="true">
         {periods.length > 0 &&
@@ -299,4 +310,4 @@ export function Timeline({
       </div>
     </section>
   );
-}
+});

@@ -1,10 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { ArrowLeft } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import { fieldLabel } from "../../lib/corpora";
 import {
-  fetchRecordDetail,
-  fetchVersion,
   fieldValues,
   filenameFrom,
   imageFactRows,
@@ -13,11 +11,11 @@ import {
   sizeLabel,
   textsOf,
   valueLabel,
-  type RecordDetail,
   type VersionDetail,
 } from "../../lib/explore";
 import { diffWords, summarize } from "../../lib/diff";
 import { formatAbsolute } from "../../lib/connectors";
+import { loadRecord, loadVersion, peekRecord } from "../../lib/recordCache";
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
@@ -34,19 +32,23 @@ const fullText = (version: VersionDetail) => {
  */
 export function RecordPage({
   id,
+  expectedVersion,
   onBack,
   onUnauthorized,
 }: {
   id: string;
+  expectedVersion?: string;
   onBack: () => void;
   onUnauthorized: () => void;
 }) {
-  const [detail, setDetail] = useState<RecordDetail | null>(null);
+  const [detail, setDetail] = useState(() => peekRecord(id, expectedVersion));
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   // The Version shown, and the ones read to compare, by id.
-  const [shown, setShown] = useState<string | null>(null);
-  const [read, setRead] = useState<Map<string, VersionDetail>>(new Map());
+  const [shown, setShown] = useState<string | null>(detail?.version?.version_id || null);
+  const [read, setRead] = useState(() =>
+    new Map<string, VersionDetail>(detail?.version ? [[detail.version.version_id, detail.version]] : []),
+  );
   // Versions that could not be read, until asked again.
   const [failed, setFailed] = useState<Set<string>>(new Set());
   const retryVersion = (id: string) =>
@@ -62,39 +64,47 @@ export function RecordPage({
     if (loaded) heading.current?.focus();
   }, [loaded]);
 
+  // A response can be ahead of the listing. Only a change in the requested
+  // version or an explicit retry should trigger another read.
+  const currentDetail = useEffectEvent(() => detail);
   useEffect(() => {
-    const controller = new AbortController();
+    const detail = currentDetail();
+    if (detail && (!expectedVersion || detail.version?.version_id === expectedVersion)) return;
+    let active = true;
     setError("");
-    fetchRecordDetail(id, controller.signal)
+    loadRecord(id, expectedVersion)
       .then((data) => {
+        if (!active) return;
         setDetail(data);
         setShown(data.version?.version_id || null);
         setRead(new Map(data.version ? [[data.version.version_id, data.version]] : []));
       })
       .catch((e) => {
-        if (controller.signal.aborted) return;
+        if (!active) return;
         if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setError(e instanceof Error ? e.message : "Ce document ne s’affiche pas.");
+        setError(e instanceof APIError ? e.message : "Ce document ne s’affiche pas.");
       });
-    return () => controller.abort();
-  }, [id, attempt, onUnauthorized]);
+    return () => { active = false; };
+  }, [id, expectedVersion, attempt, onUnauthorized]);
 
   // The Version shown and the one before it, read when not known yet.
   const versions = detail?.versions || [];
   const at = versions.findIndex((v) => v.version_id === shown);
   const before = at >= 0 ? versions[at + 1] : undefined;
   useEffect(() => {
-    const controller = new AbortController();
+    let active = true;
     for (const wanted of [shown, before?.version_id])
       if (wanted && !read.has(wanted) && !failed.has(wanted))
-        fetchVersion(id, wanted, controller.signal)
-          .then((v) => setRead((known) => new Map(known).set(v.version_id, v)))
+        loadVersion(id, wanted)
+          .then((v) => {
+            if (active) setRead((known) => new Map(known).set(v.version_id, v));
+          })
           .catch((e) => {
-            if (controller.signal.aborted) return;
+            if (!active) return;
             if (e instanceof APIError && e.status === 401) return onUnauthorized();
             setFailed((known) => new Set(known).add(wanted));
           });
-    return () => controller.abort();
+    return () => { active = false; };
   }, [id, shown, before?.version_id, read, failed, onUnauthorized]);
 
   const version = shown ? read.get(shown) : undefined;
@@ -118,7 +128,13 @@ export function RecordPage({
         </Notice>
       </div>
     );
-  if (!detail) return <LoadingState label="Chargement du document…" rows={4} />;
+  if (!detail)
+    return (
+      <div className="record-page">
+        {back}
+        <LoadingState label="Chargement du document…" rows={4} />
+      </div>
+    );
 
   const { record, corpus, blobs } = detail;
   const current = detail.version;
