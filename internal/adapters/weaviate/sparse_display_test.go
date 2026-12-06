@@ -1,0 +1,70 @@
+package weaviate
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
+)
+
+func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T) {
+	const collection = "Passages"
+	const text = "Ferry repairs are complete and harbour inspection teams published the full inspection schedule for winter."
+	for _, tc := range []struct {
+		name      string
+		duplicate bool
+		wantCalls int
+	}{
+		{name: "complete", wantCalls: 1},
+		{name: "duplicate snapshot", duplicate: true, wantCalls: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := New("http://index.invalid")
+			store.noteDisplaySchema(collection, false, true)
+			segment := func(id, passage string) *pb.SearchResult {
+				return &pb.SearchResult{Properties: &pb.PropertiesResult{NonRefProps: &pb.Properties{
+					Fields: map[string]*pb.Value{
+						"segmentId":            {Kind: &pb.Value_TextValue{TextValue: id}},
+						"versionId":            {Kind: &pb.Value_TextValue{TextValue: "version"}},
+						"generationId":         {Kind: &pb.Value_TextValue{TextValue: "generation"}},
+						passageText:            {Kind: &pb.Value_TextValue{TextValue: passage}},
+						compactDisplayProperty: {Kind: &pb.Value_TextValue{TextValue: `{"cm":{"language":"en"}}`}},
+					},
+				}}}
+			}
+			first := segment("a-footer", "Page 1 of 8")
+			best := segment("z-inspection", text)
+			calls := 0
+			store.grpc = denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+				calls++
+				sortBy := req.GetSortBy()
+				fields := req.GetProperties().GetNonRefProperties()
+				if calls == 1 {
+					if len(sortBy) != 0 || !slices.Contains(fields, compactDisplayProperty) ||
+						!slices.Contains(fields, passageText) {
+						t.Fatalf("small window must read text and display in one unsorted call: %v", req)
+					}
+					if tc.duplicate {
+						return &pb.SearchReply{Results: []*pb.SearchResult{best, first, best}}, nil
+					}
+					return &pb.SearchReply{Results: []*pb.SearchResult{best, first}}, nil
+				}
+				if len(sortBy) != 1 || !slices.Equal(sortBy[0].GetPath(), []string{"segmentId"}) {
+					t.Fatalf("duplicate window must recover with segment-ID order: %v", req)
+				}
+				if calls == 2 {
+					return &pb.SearchReply{Results: []*pb.SearchResult{segment("a-footer", ""), segment("z-inspection", "")}}, nil
+				}
+				return &pb.SearchReply{Results: []*pb.SearchResult{first, best}}, nil
+			}}
+			top := []content.Candidate{{GenerationID: "generation", VersionID: "version"}}
+			rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, equal(itemKind, segmentKind),
+				top, itemPassageTerms("harbour inspection", nil), 1, 1, nil, false, nil)
+			if err != nil || exhausted || len(rows) != 1 || rows[0].SegmentID != "z-inspection" ||
+				rows[0].Text != text || rows[0].CompactDisplay == "" || calls != tc.wantCalls {
+				t.Fatalf("selected %+v after %d calls, exhausted=%t, err=%v", rows, calls, exhausted, err)
+			}
+		})
+	}
+}

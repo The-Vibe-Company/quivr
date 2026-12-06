@@ -351,3 +351,40 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 		copyDisplayLeads(candidates, rows)
 	}
 }
+
+// A complete small window needs neither the server's segment-ID sort nor
+// another request for ambiguous passages. A full or duplicate window must
+// use the canonical sorted scan, whose cutoff affects passage selection.
+func (s *Store) smallSparsePassageWindow(ctx context.Context, collection string, where filter, versions, limit int) ([]itemRow, bool) {
+	const maxInlineVersions = 64
+	if versions > maxInlineVersions || s.grpc == nil {
+		return nil, false
+	}
+	fields := s.cachedDisplayFields(collection)
+	if !slices.Contains(fields, compactDisplayProperty) {
+		return nil, false
+	}
+	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, limit, true, true, fields...)
+	if err != nil || len(rows) >= limit {
+		return nil, false
+	}
+	seen := make(map[candidateID]struct{}, len(rows))
+	for _, r := range rows {
+		key := rowCandidateKey(r, false)
+		if _, dup := seen[key]; dup {
+			return nil, false
+		}
+		seen[key] = struct{}{}
+	}
+	return rows, true
+}
+
+func (s *Store) searchPassageText(ctx context.Context, collection string, where filter, order searchOrder, limit int) ([]itemRow, error) {
+	if fields := s.cachedDisplayFields(collection); slices.Contains(fields, compactDisplayProperty) {
+		rows, err := s.searchRows(ctx, collection, searchBranch{}, where, order, limit, true, true, fields...)
+		if err == nil || ctx.Err() != nil {
+			return rows, err
+		}
+	}
+	return s.searchRows(ctx, collection, searchBranch{}, where, order, limit, true, true)
+}

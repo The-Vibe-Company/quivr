@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1636,17 +1638,16 @@ type passageScore struct {
 	uniqueRunes int
 }
 
-func passageDensity(text string) (uniqueTerms, uniqueRunes int, substantive bool) {
-	seen := map[string]struct{}{}
-	for word := range strings.FieldsSeq(keywords.Folded.Analyze(text)) {
-		if _, ok := seen[word]; !ok {
-			seen[word] = struct{}{}
-			uniqueRunes += utf8.RuneCountInString(word)
-		}
+func (s *passageScore) countUnique(word string, seen map[string]struct{}) {
+	if _, ok := seen[word]; !ok {
+		seen[word] = struct{}{}
+		s.uniqueTerms++
+		s.uniqueRunes += utf8.RuneCountInString(word)
 	}
-	uniqueTerms = len(seen)
-	substantive = uniqueTerms >= minSubstantiveTerms && uniqueRunes >= minSubstantiveRunes
-	return uniqueTerms, uniqueRunes, substantive
+}
+
+func (s *passageScore) finishDensity() {
+	s.substantive = s.uniqueTerms >= minSubstantiveTerms && s.uniqueRunes >= minSubstantiveRunes
 }
 
 func betterPassage(a, b passageScore, segA, segB string) bool {
@@ -1677,37 +1678,55 @@ func betterPassage(a, b passageScore, segA, segB string) bool {
 func pickBestPassage(group []itemRow, query []passageTerms) itemRow {
 	n := len(group)
 	scores := make([]passageScore, n)
+	seen := map[string]struct{}{}
+	folded := slices.IndexFunc(query, func(q passageTerms) bool { return q.analyzer.Name == keywords.Folded.Name })
 	substantiveCount := 0
-	for i, row := range group {
-		uniqueTerms, uniqueRunes, substantive := passageDensity(row.Text)
-		scores[i] = passageScore{
-			substantive: substantive,
-			uniqueTerms: uniqueTerms,
-			uniqueRunes: uniqueRunes,
-		}
-		if substantive {
-			substantiveCount++
+	if folded < 0 {
+		for i, row := range group {
+			clear(seen)
+			for word := range strings.FieldsSeq(keywords.Folded.Analyze(row.Text)) {
+				scores[i].countUnique(word, seen)
+			}
+			scores[i].finishDensity()
+			if scores[i].substantive {
+				substantiveCount++
+			}
 		}
 	}
-	for _, q := range query {
-		tfs := make([]map[string]int, n)
-		dls := make([]float64, n)
-		df := make(map[string]int, len(q.terms))
-		totalDL := 0.0
-		substantiveDL := 0.0
+
+	tfs := make([]map[string]int, n)
+	dls := make([]float64, n)
+	df := map[string]int{}
+	var idfs []float64
+	adjust := func(q passageTerms, measureDensity bool) {
+		clear(df)
+		totalDL, substantiveDL := 0.0, 0.0
 		for i, row := range group {
 			count := 0
-			var tf map[string]int
+			terms := tfs[i]
+			clear(terms)
+			if measureDensity {
+				clear(seen)
+			}
 			for word := range strings.FieldsSeq(q.analyzer.Analyze(row.Text)) {
 				count++
+				if measureDensity {
+					scores[i].countUnique(word, seen)
+				}
 				if _, ok := q.terms[word]; ok {
-					if tf == nil {
-						tf = map[string]int{}
+					if terms == nil {
+						terms = map[string]int{}
 					}
-					tf[word]++
+					terms[word]++
 				}
 			}
-			for word := range tf {
+			if measureDensity {
+				scores[i].finishDensity()
+				if scores[i].substantive {
+					substantiveCount++
+				}
+			}
+			for word := range terms {
 				df[word]++
 			}
 			dl := float64(count)
@@ -1715,13 +1734,17 @@ func pickBestPassage(group []itemRow, query []passageTerms) itemRow {
 				dl = max(dl, passageBM25MinTerms)
 				substantiveDL += dl
 			}
-			tfs[i] = tf
-			dls[i] = dl
+			tfs[i], dls[i] = terms, dl
 			totalDL += dl
 		}
 		avgdl := max(totalDL/float64(n), 1.0)
 		if substantiveCount > 0 {
 			avgdl = max(substantiveDL/float64(substantiveCount), passageBM25MinTerms)
+		}
+		idfs = slices.Grow(idfs[:0], len(q.orderedTerms))
+		for _, term := range q.orderedTerms {
+			docs := float64(df[term])
+			idfs = append(idfs, math.Log(1+(float64(n)-docs+0.5)/(docs+0.5)))
 		}
 		for i := range group {
 			cov := len(tfs[i])
@@ -1730,20 +1753,27 @@ func pickBestPassage(group []itemRow, query []passageTerms) itemRow {
 			}
 			norm := 1 - passageBM25B + passageBM25B*(dls[i]/avgdl)
 			bm25 := 0.0
-			for _, term := range q.orderedTerms {
+			for j, term := range q.orderedTerms {
 				freq := tfs[i][term]
 				if freq == 0 {
 					continue
 				}
-				idf := math.Log(1 + (float64(n)-float64(df[term])+0.5)/(float64(df[term])+0.5))
 				tfNorm := (float64(freq) * (passageBM25K1 + 1)) / (float64(freq) + passageBM25K1*norm)
-				bm25 += idf * tfNorm
+				bm25 += idfs[j] * tfNorm
 			}
 			if cov > scores[i].coverage || (cov == scores[i].coverage && bm25 > scores[i].bm25) {
 				scores[i].hasMatch = true
 				scores[i].coverage = cov
 				scores[i].bm25 = bm25
 			}
+		}
+	}
+	if folded >= 0 {
+		adjust(query[folded], true)
+	}
+	for i, q := range query {
+		if i != folded {
+			adjust(q, false)
 		}
 	}
 	bestIdx := 0
@@ -1936,7 +1966,8 @@ func (s *Store) resolveAmbiguousPassages(ctx context.Context, collection string,
 		}
 	}
 	// Reserve room for the seed and replacement of a segment during a swap.
-	textRows, err := s.searchRows(ctx, collection, searchBranch{}, and(where, idFilter), passageOrder, 2*len(rows), true, true)
+	textWhere := and(where, idFilter)
+	textRows, err := s.searchPassageText(ctx, collection, textWhere, passageOrder, 2*len(rows))
 	if errors.Is(err, errResponseLimit) {
 		// Retain the canonical first passage already captured per item in the
 		// metadata window for byte-limit recovery.
@@ -2026,6 +2057,7 @@ func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope 
 		alpha, fusion = q.Hybrid.Alpha, q.Hybrid.Fusion
 	}
 	var sparse, dense map[candidateID]content.Candidate
+	var sparseDisplayRows map[displayRowID]itemRow
 	legs, legCtx := errgroup.WithContext(ctx)
 	denseDone := make(chan struct{})
 	if q.Mode != "lexical" {
@@ -2039,6 +2071,7 @@ func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope 
 	if q.Mode != "semantic" {
 		goRecover(legCtx, legs, "item_sparse", func() error {
 			sparse = make(map[candidateID]content.Candidate, limit)
+			sparseDisplayRows = make(map[displayRowID]itemRow)
 			var densePassages func() map[candidateID]content.Candidate
 			if q.Mode != "lexical" && alpha > 0 && fusion != retrieval.FusionRanked {
 				densePassages = func() map[candidateID]content.Candidate {
@@ -2051,7 +2084,7 @@ func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope 
 				}
 			}
 			for _, part := range orderedPartitions {
-				if err := s.itemSparse(legCtx, collection, part, scope, q, limit, grouped, sparse, densePassages); err != nil {
+				if err := s.itemSparse(legCtx, collection, part, scope, q, limit, grouped, sparse, densePassages, sparseDisplayRows); err != nil {
 					return err
 				}
 			}
@@ -2061,6 +2094,7 @@ func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope 
 	if err := legs.Wait(); err != nil {
 		return nil, err
 	}
+	maps.Copy(displayRows, sparseDisplayRows)
 	if q.Mode == "lexical" {
 		return ordered(sparse), nil
 	}
@@ -2070,7 +2104,7 @@ func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope 
 	return fuseItems(sparse, dense, alpha, fusion, grouped), nil
 }
 
-func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartition, scope corpus.Scope, q retrieval.Request, limit int, grouped bool, sparse map[candidateID]content.Candidate, densePassages func() map[candidateID]content.Candidate) error {
+func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartition, scope corpus.Scope, q retrieval.Request, limit int, grouped bool, sparse map[candidateID]content.Candidate, densePassages func() map[candidateID]content.Candidate, displayRows map[displayRowID]itemRow) error {
 	where, matched, err := s.itemWhereMatched(ctx, p.routes, scope, q, "item")
 	if err != nil || !matched {
 		return err
@@ -2136,7 +2170,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 				}
 			}
 		} else {
-			rows, exhausted, err = s.selectSparseGroupedPassages(ctx, collection, passageWhere, ranked, query, passageSelectionLimit(q, limit), stopTarget, densePassages)
+			rows, exhausted, err = s.selectSparseGroupedPassages(ctx, collection, passageWhere, ranked, query, passageSelectionLimit(q, limit), stopTarget, densePassages, q.IncludeLead, displayRows)
 			if err != nil {
 				return err
 			}
@@ -2157,6 +2191,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 			// On equal scores keep the passage chosen before the refill.
 			if prev, ok := sparse[id]; !ok || c.Score > prev.Score {
 				sparse[id] = c
+				row.rememberDisplay(displayRows)
 			}
 		}
 		if len(chosen) >= stopTarget || !more || depth >= maxItemPassages || exhausted {
@@ -2166,37 +2201,69 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 	return nil
 }
 
-func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere filter, ranked []content.Candidate, query []passageTerms, selectK, minTotal int, densePassages func() map[candidateID]content.Candidate) ([]itemRow, bool, error) {
+func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere filter, ranked []content.Candidate, query []passageTerms, selectK, minTotal int, densePassages func() map[candidateID]content.Candidate, includeLead bool, displayRows map[displayRowID]itemRow) ([]itemRow, bool, error) {
 	topCount := min(len(ranked), selectK)
 	top := ranked[:topCount]
 	tail := ranked[topCount:]
 
+	var denseMap map[candidateID]content.Candidate
+	if densePassages != nil {
+		denseMap = densePassages()
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+	// A dense representative can supply every top item without a passage
+	// scan. For partial coverage, retain the full Version filter: removing
+	// just some Versions could move the old shared scan's cutoff within a
+	// high-passage Version, changing its representative.
+	allDense := len(top) > 0
+	for _, c := range top {
+		if _, ok := denseMap[candidateKey(c, true)]; !ok {
+			allDense = false
+			break
+		}
+	}
+
+	var topRows []itemRow
+	var inline bool
 	topLimit := topPassageScanLimit(len(top))
-	topRows, err := s.searchRows(ctx, collection, searchBranch{}, and(passageWhere, versionFilter(top)), passageOrder, topLimit, true, false)
-	if err != nil {
-		return nil, false, err
+	if len(top) > 0 && !allDense {
+		topWhere := and(passageWhere, versionFilter(top))
+		topRows, inline = s.smallSparsePassageWindow(ctx, collection, topWhere, len(top), topLimit)
+		if !inline {
+			var err error
+			topRows, err = s.searchRows(ctx, collection, searchBranch{}, topWhere, passageOrder, topLimit, true, false)
+			if err != nil {
+				return nil, false, err
+			}
+		}
 	}
 	best, ambiguous := groupPassageRows(topRows)
-
-	var denseMap map[candidateID]content.Candidate
-	if densePassages != nil && (len(ambiguous) > 0 || len(tail) > 0 || len(best) < len(top)) {
-		denseMap = densePassages()
-		for key := range denseMap {
+	for _, c := range top {
+		key := candidateKey(c, true)
+		if d, ok := denseMap[key]; ok {
 			delete(ambiguous, key)
+			if _, present := best[key]; !present {
+				best[key] = itemRow{SegmentID: d.SegmentID, GenerationID: d.GenerationID, VersionID: d.VersionID}
+			}
 		}
-		for _, c := range top {
-			key := candidateKey(c, true)
-			if _, ok := best[key]; !ok {
-				if d, ok := denseMap[key]; ok {
-					best[key] = itemRow{SegmentID: d.SegmentID, GenerationID: d.GenerationID, VersionID: d.VersionID}
-				}
+	}
+	if inline {
+		for key, group := range ambiguous {
+			best[key] = pickBestPassage(group, query)
+		}
+		clear(ambiguous)
+		if includeLead {
+			for _, row := range topRows {
+				row.rememberDisplay(displayRows)
 			}
 		}
 	}
 
 	// If a high-passage version filled the shared segmentId-ordered scan cap,
 	// recover omitted top-ranked versions individually so none are starved.
-	if len(topRows) == topLimit {
+	if topLimit > 0 && len(topRows) == topLimit {
 		if missingTop := missingCandidates(top, best); len(missingTop) > 0 {
 			recovered, err := s.recoverMissingPassages(ctx, collection, passageWhere, missingTop, passagesPerTopItem)
 			if err != nil {
