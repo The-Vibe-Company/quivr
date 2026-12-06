@@ -1016,7 +1016,7 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
   //    and caches every rejecting corpus so a subsequent multi-corpus request when all are cached returns empty 200
   //    with skipped exclusions without re-probing upstream.
   const fbCalls = [];
-  const allLegacy = createExplorer({
+  const createLegacyExplorer = () => createExplorer({
     upstream: async (path, _method, body) => {
       if (path === "/v0/search") {
         fbCalls.push(body);
@@ -1041,21 +1041,29 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
     history: { note() {}, of: () => [] },
   });
 
-  const fbPage = await allLegacy.page(new URLSearchParams({ q: "harbor", modality: "image", limit: "1" }));
+  const allLegacy = createLegacyExplorer();
+  const fbPage = await allLegacy.page(new URLSearchParams({ q: "harbor", modality: "image" }));
   assert.equal(fbPage.fallback, "source_type_metadata");
-  assert.equal(fbPage.bounded, true);
   assert.equal(fbPage.items.length, 1);
   assert.equal(fbPage.items[0].record_id, "rec_fb");
   assert.deepEqual(fbCalls.at(-1), {
     query: "harbor",
     corpus_ids: ["legacy_a", "legacy_b"],
-    limit: 1,
+    limit: 50,
     mode: "lexical",
     filter: { metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }] },
   });
   assert.deepEqual(fbPage.retrieval_profile.degraded, [
     { reason: "vectors_unavailable", corpus_ids: ["legacy_a", "legacy_b"] },
   ]);
+
+  // Use a fresh explorer so cached modality rejections do not skip the fallback.
+  const boundedPage = await createLegacyExplorer().page(
+    new URLSearchParams({ q: "harbor", modality: "image", limit: "1" }),
+  );
+  assert.equal(boundedPage.fallback, "source_type_metadata");
+  assert.equal(boundedPage.bounded, true);
+  assert.equal(fbCalls.at(-1).limit, 1);
 
   // All selected corpora cached as modality-incompatible: returns empty 200 with skipped exclusions and zero upstream calls.
   const callsBeforeAllCached = fbCalls.length;

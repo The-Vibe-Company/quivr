@@ -310,7 +310,8 @@ const query = (corpora: string[], predicates: MetadataFilter[], extra: Record<st
 // browsing uses a cursor, so a cursor request never carries search options.
 type ExploreRequest = { modality?: Modality } & (
   | { cursor: string; q?: never; profile?: never; limit?: never }
-  | { cursor?: never; q?: string; profile?: SearchTarget; limit?: number }
+  | { cursor?: never; q?: string; profile?: SearchTarget; limit?: never }
+  | { cursor?: never; q: string; profile?: SearchTarget; limit?: number }
 );
 
 export const fetchExplore = (
