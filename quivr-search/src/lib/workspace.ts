@@ -23,6 +23,7 @@ export function useFeedStream(
   onUnauthorized: () => void,
   /** The corpora followed, joined by commas; "" for the demo corpus. */
   scope = "",
+  enabled = true,
 ) {
   const [items, setItems] = useState<FeedItem[]>([]);
   const [pending, setPending] = useState<FeedItem[]>([]);
@@ -63,6 +64,7 @@ export function useFeedStream(
   );
 
   useEffect(() => {
+    if (!enabled) return;
     // Other corpora picked: what was shown or waited belongs to the ones
     // left, so the feed starts over from their snapshot.
     if (scopeRef.current !== scope) {
@@ -139,7 +141,7 @@ export function useFeedStream(
       replay = new Map();
       return fetchFeed(scope, controller.signal)
         .then((data) => {
-          if (ticket !== loads) return; // A newer snapshot is on its way.
+          if (controller.signal.aborted || ticket !== loads) return;
           const waiting = new Set(pendingRef.current.map((i) => i.record_id));
           let list = data.items
             .filter((i) => !waiting.has(i.record_id))
@@ -162,40 +164,50 @@ export function useFeedStream(
           setStatus("error");
         });
     };
-    // The snapshot shows at once; every (re)connection of the stream rereads
-    // it, so nothing that arrived while the stream was down is missed.
-    const source = new EventSource(feedStream(scope));
-    void load();
-    source.onopen = () => void load();
-    source.onerror = () => {
-      setLive(false);
-      if (source.readyState === EventSource.CLOSED) {
-        // The facade refused the stream: the snapshot says why.
-        void load();
-        retry = setTimeout(() => setAttempt((n) => n + 1), 3000);
-      }
-    };
-    source.addEventListener("status", (event) =>
-      setLive(JSON.parse((event as MessageEvent).data).live === true),
-    );
-    source.addEventListener("item", (event) => {
-      const item: FeedItem = JSON.parse((event as MessageEvent).data);
-      replay?.set(item.record_id, item);
-      arrive(item);
+    // Read one snapshot at startup and another after each reconnection.
+    // A failed initial connection also needs to catch up when it opens.
+    let source: EventSource | undefined;
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      const stream = new EventSource(feedStream(scope));
+      source = stream;
+      void load();
+      let catchUp = false;
+      stream.onopen = () => {
+        if (catchUp) void load();
+        catchUp = true;
+      };
+      stream.onerror = () => {
+        catchUp = true;
+        setLive(false);
+        if (stream.readyState === EventSource.CLOSED) {
+          // The facade refused the stream: the snapshot says why.
+          void load();
+          retry = setTimeout(() => setAttempt((n) => n + 1), 3000);
+        }
+      };
+      stream.addEventListener("status", (event) =>
+        setLive(JSON.parse((event as MessageEvent).data).live === true),
+      );
+      stream.addEventListener("item", (event) => {
+        const item: FeedItem = JSON.parse((event as MessageEvent).data);
+        replay?.set(item.record_id, item);
+        arrive(item);
+      });
+      stream.addEventListener("remove", (event) => {
+        const id = JSON.parse((event as MessageEvent).data).record_id;
+        replay?.set(id, null);
+        drop(id);
+      });
+      stream.addEventListener("reset", () => void load());
     });
-    source.addEventListener("remove", (event) => {
-      const id = JSON.parse((event as MessageEvent).data).record_id;
-      replay?.set(id, null);
-      drop(id);
-    });
-    source.addEventListener("reset", () => void load());
     return () => {
-      source.close();
+      source?.close();
       controller.abort();
       clearTimeout(retry);
       clearTimeout(batch);
     };
-  }, [attempt, onUnauthorized, commit, flash, scope]);
+  }, [attempt, onUnauthorized, commit, flash, scope, enabled]);
 
   const showPending = useCallback(() => {
     const waiting = pendingRef.current;
@@ -230,28 +242,33 @@ export function useFeedStream(
 }
 
 /** The alerts, what each caught (record id → alert ids), kept current. */
-export function useAlertList(onUnauthorized: () => void) {
+export function useAlertList(onUnauthorized: () => void, enabled = true) {
   const [list, setList] = useState<AlertList | null>(null);
+  const [ready, setReady] = useState(false);
   const reload = useCallback(async (signal?: AbortSignal) => {
     try {
-      setList(await fetchAlerts(signal));
+      const next = await fetchAlerts(signal);
+      if (!signal?.aborted) setList(next);
     } catch (e) {
-      if (e instanceof APIError && e.status === 401) onUnauthorized();
+      if (!signal?.aborted && e instanceof APIError && e.status === 401) onUnauthorized();
+    } finally {
+      if (!signal?.aborted) setReady(true);
     }
   }, [onUnauthorized]);
   // While the facade first indexes, what the alerts caught is dated as it
   // goes: read again after 3 s, then less and less often.
   const waited = useRef(0);
   useEffect(() => {
-    if (!list?.dated?.building) {
+    if (!enabled || !list?.dated?.building) {
       waited.current = 0;
       return;
     }
     waited.current = Math.min(60000, waited.current ? waited.current * 2 : 3000);
     const timer = setTimeout(() => void reload(), waited.current);
     return () => clearTimeout(timer);
-  }, [list, reload]);
+  }, [enabled, list, reload]);
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     void reload(controller.signal);
     const stop = followMonitoring({
@@ -262,14 +279,14 @@ export function useAlertList(onUnauthorized: () => void) {
       controller.abort();
       stop();
     };
-  }, [reload, onUnauthorized]);
-  return { list, reload };
+  }, [enabled, reload, onUnauthorized]);
+  return { list, ready, reload };
 }
 
 const CONNECTORS_INTERVAL = 30000;
 
 /** The demo's Connector Instances, reread on a slow timer and on demand. */
-export function useConnectorList(onUnauthorized: () => void) {
+export function useConnectorList(onUnauthorized: () => void, enabled = true) {
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [available, setAvailable] = useState(true);
   // Reads can overlap (the timer, a menu opening): only the latest one counts.
@@ -279,11 +296,11 @@ export function useConnectorList(onUnauthorized: () => void) {
       const read = ++latest.current;
       try {
         const list = await fetchConnectors(signal);
-        if (read !== latest.current) return;
+        if (signal?.aborted || read !== latest.current) return;
         setConnectors(list);
         setAvailable(true);
       } catch (e) {
-        if (read !== latest.current) return;
+        if (signal?.aborted || read !== latest.current) return;
         if (e instanceof APIError && e.status === 401) onUnauthorized();
         else if (e instanceof APIError && e.status === 403) setAvailable(false);
       }
@@ -291,6 +308,7 @@ export function useConnectorList(onUnauthorized: () => void) {
     [onUnauthorized],
   );
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     void reload(controller.signal);
     const timer = setInterval(() => {
@@ -300,6 +318,6 @@ export function useConnectorList(onUnauthorized: () => void) {
       controller.abort();
       clearInterval(timer);
     };
-  }, [reload]);
+  }, [enabled, reload]);
   return { connectors, available, reload };
 }

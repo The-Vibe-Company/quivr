@@ -24,16 +24,17 @@ const budgets = JSON.parse(readFileSync(new URL("budgets.json", import.meta.url)
 const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(base).hostname);
 const { profile } = budgets;
 
-// Each tab but the Fil has its own chunk (vite build); a page's JavaScript is
+// Each tab has its own chunk (vite build); a page's JavaScript is
 // the shared bundle and its own chunk, not the others fetched when idle.
 const PAGES = [
-  { name: "Fil", path: "/", ready: ".feed-rows .row" },
-  { name: "Recherche", path: "/?q=port", ready: ".feed-rows .row" },
+  { name: "Fil", path: "/", ready: ".feed-rows .row", chunk: "FeedPage" },
+  { name: "Recherche", path: "/?q=port", ready: ".feed-rows .row", chunk: "FeedPage" },
+  { name: "Explorer", path: "/?view=explorer", ready: ".wire-list .wire-row", chunk: "ExplorerView" },
   { name: "Alertes", path: "/?view=alerts", ready: ".alerts-table tbody tr, .alerts-empty, .empty-state", chunk: "AlertsView" },
   { name: "Sources", path: "/?view=sources", ready: ".source-cards .source-card", chunk: "ConnectorsView" },
   { name: "Admin", path: "/?view=admin", ready: ".flow-rows .flow-row, .admin-board .notice", chunk: "AdminView" },
 ];
-const TAB_CHUNK = /\/assets\/(AlertsView|ConnectorsView|AdminView|AddText)-[^/]+\.js$/;
+const TAB_CHUNK = /\/assets\/(FeedPage|ExplorerView|AlertsView|ConnectorsView|AdminView|AddText)-[^/]+\.js$/;
 
 const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 const percentile = (values, p) =>

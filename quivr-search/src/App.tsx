@@ -11,7 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ArrowRight, LockKey } from "@phosphor-icons/react";
+import { ArrowRight } from "@phosphor-icons/react";
 import {
   AdminIcon,
   AlertsIcon,
@@ -32,24 +32,42 @@ import { useAlertList, useConnectorList, useFeedStream } from "./lib/workspace";
 import { catches } from "./lib/alerts";
 import { useReadState } from "./lib/readState";
 import { rememberSourceNames } from "./lib/sourceNames";
-import { groupSources } from "./components/connectors/SourceList";
-import { displayState } from "./components/connectors/HealthBadge";
+import { displayState, groupSources } from "./lib/connectors";
 import { needsCheck } from "./lib/format";
 import { currentTheme, onSystemTheme, saveTheme, type Theme } from "./lib/theme";
 import { ChartTip } from "./components/ChartTip";
 import { fetchCorpora, scopeOf, type Corpus } from "./lib/corpora";
 import type { SearchProfile } from "./types";
 
-// Every tab loads on first use: the one the address opens on starts with
-// the page, the others and the text form are fetched while the browser is
-// idle so a click does not wait.
+// Share the opening preload with React.lazy, including its styles.
+function reuseLoad<T>(load: () => Promise<T>) {
+  let pending: Promise<T> | undefined;
+  return () => {
+    pending ??= load().catch((error) => {
+      pending = undefined;
+      throw error;
+    });
+    return pending;
+  };
+}
+
+const loadAlertStyles = reuseLoad(() => import("./alerts.css"));
 const loaders = {
-  explorer: () => import("./components/explorer/ExplorerView"),
-  feed: () => import("./components/feed/FeedPage"),
-  alerts: () => import("./components/alerts/AlertsView"),
-  sources: () => import("./components/connectors/ConnectorsView"),
-  admin: () => import("./components/admin/AdminView"),
-  addText: () => import("./components/AddText"),
+  explorer: reuseLoad(() => import("./components/explorer/ExplorerView")),
+  feed: reuseLoad(async () => {
+    const [view] = await Promise.all([import("./components/feed/FeedPage"), loadAlertStyles()]);
+    return view;
+  }),
+  alerts: reuseLoad(async () => {
+    const [view] = await Promise.all([import("./components/alerts/AlertsView"), loadAlertStyles()]);
+    return view;
+  }),
+  sources: reuseLoad(() => import("./components/connectors/ConnectorsView")),
+  admin: reuseLoad(async () => {
+    const [view] = await Promise.all([import("./components/admin/AdminView"), import("./admin.css")]);
+    return view;
+  }),
+  addText: reuseLoad(() => import("./components/AddText")),
 };
 const FeedPage = lazy(() => loaders.feed().then((m) => ({ default: m.FeedPage })));
 const AlertsView = lazy(() => loaders.alerts().then((m) => ({ default: m.AlertsView })));
@@ -65,16 +83,40 @@ const AddText = lazy(() => loaders.addText().then((m) => ({ default: m.AddText }
 // shell does not load the Fil's code to reset it.
 const ALL: Filter = { read: "all", alerts: [], sources: [] };
 
+const savingData = () =>
+  (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData === true;
+
+function prefetchTab(target: keyof typeof loaders) {
+  if (!savingData()) void loaders[target]().catch(() => {});
+}
+
 function prefetchTabs() {
-  const load = () => {
-    for (const load of Object.values(loaders)) void load().catch(() => {});
+  if (savingData()) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let idle: number | undefined;
+  let stopped = false;
+  const load = async () => {
+    for (const target of [...TABS.map((tab) => tab.view), "addText"] as const) {
+      if (stopped || savingData()) return;
+      await loaders[target]().catch(() => {});
+    }
   };
-  if ("requestIdleCallback" in window) {
-    const id = requestIdleCallback(load, { timeout: 4000 });
-    return () => cancelIdleCallback(id);
-  }
-  const id = setTimeout(load, 1500);
-  return () => clearTimeout(id);
+  const schedule = () => {
+    // Leave bandwidth for the first view's data and images. Hover and
+    // keyboard focus can still warm any individual tab immediately.
+    timer = setTimeout(() => {
+      if ("requestIdleCallback" in window) idle = requestIdleCallback(() => void load());
+      else void load();
+    }, 4000);
+  };
+  if (document.readyState === "complete") schedule();
+  else window.addEventListener("load", schedule, { once: true });
+  return () => {
+    stopped = true;
+    window.removeEventListener("load", schedule);
+    clearTimeout(timer);
+    if (idle !== undefined) cancelIdleCallback(idle);
+  };
 }
 
 type Auth = "loading" | "login" | "ready" | "error";
@@ -171,7 +213,7 @@ class TabBoundary extends Component<{ children: ReactNode }, { failed: boolean }
 }
 
 // The tab the address opens on loads with the page, not after the session.
-const opening = urlState().view;
+export const opening = urlState().view;
 void loaders[opening]().catch(() => {});
 
 export default function App() {
@@ -180,11 +222,13 @@ export default function App() {
   const [authError, setAuthError] = useState("");
   const [password, setPassword] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
+  const sessionRead = useRef<ReturnType<typeof session> | null>(null);
   const connect = useCallback(async () => {
     setAuthError("");
     setAuth("loading");
     try {
-      const config = await session();
+      sessionRead.current ??= session().finally(() => { sessionRead.current = null; });
+      const config = await sessionRead.current;
       setCorpus(config.corpus_id);
       setAuth("ready");
     } catch (error) {
@@ -213,7 +257,10 @@ export default function App() {
       window.removeEventListener("pointerdown", pointer);
     };
   }, []);
-  const onUnauthorized = useCallback(() => setAuth("login"), []);
+  const onUnauthorized = useCallback(() => {
+    void import("./lib/recordCache").then((cache) => cache.clearExplorerCache()).catch(() => {});
+    setAuth("login");
+  }, []);
 
   if (auth === "ready")
     return <Dashboard corpus={corpus} onUnauthorized={onUnauthorized} />;
@@ -224,7 +271,10 @@ export default function App() {
       </a>
       <main className="auth-card">
         <div className="modal-icon">
-          <LockKey size={25} aria-hidden="true" />
+          {/* Phosphor's regular LockKey (MIT), the only weight used here. */}
+          <svg width={25} height={25} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+            <path d="M128,112a28,28,0,0,0-8,54.83V184a8,8,0,0,0,16,0V166.83A28,28,0,0,0,128,112Zm0,40a12,12,0,1,1,12-12A12,12,0,0,1,128,152Zm80-72H176V56a48,48,0,0,0-96,0V80H48A16,16,0,0,0,32,96V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V96A16,16,0,0,0,208,80ZM96,56a32,32,0,0,1,64,0V80H96ZM208,208H48V96H208V208Z" />
+          </svg>
         </div>
         <h1>Votre espace de démo.</h1>
         <p className="muted">Suivez vos sources. Soyez prévenu de ce qui compte.</p>
@@ -351,12 +401,26 @@ function Dashboard({
   const scroller = useRef<HTMLDivElement>(null);
   const query = input.trim();
 
-  // New articles go straight into the timeline, marked unread, unless
-  // arrivals are paused from the rail.
+  // Keep the opening Explorer free of monitoring work until its list paints.
+  // Other views can use that data immediately, including links and badges.
+  const [explorerReady, setExplorerReady] = useState(false);
+  const [backgroundReady, setBackgroundReady] = useState(false);
+  const explorerPainted = useCallback(() => setExplorerReady(true), []);
+  useEffect(() => {
+    if (backgroundReady || (view === "explorer" && !explorerReady)) return;
+    let afterPaint = 0;
+    const frame = requestAnimationFrame(() => {
+      afterPaint = requestAnimationFrame(() => setBackgroundReady(true));
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      cancelAnimationFrame(afterPaint);
+    };
+  }, [backgroundReady, explorerReady, view]);
   const hold = () => paused;
-  const feed = useFeedStream(hold, onUnauthorized, scope);
-  const alerts = useAlertList(onUnauthorized);
-  const sources = useConnectorList(onUnauthorized);
+  const feed = useFeedStream(hold, onUnauthorized, scope, backgroundReady || view !== "explorer");
+  const alerts = useAlertList(onUnauthorized, backgroundReady || view === "feed" || view === "alerts");
+  const sources = useConnectorList(onUnauthorized, backgroundReady || view !== "explorer");
   // Before any child renders: every label of a source reads these names.
   useMemo(() => rememberSourceNames(sources.connectors), [sources.connectors]);
   const reading = useReadState();
@@ -365,10 +429,15 @@ function Dashboard({
     [feed.items],
   );
 
-  useEffect(prefetchTabs, []);
+  useEffect(() => {
+    if (backgroundReady) return prefetchTabs();
+  }, [backgroundReady]);
   useEffect(() => {
     const controller = new AbortController();
-    fetchCorpora(controller.signal)
+    Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      return fetchCorpora(controller.signal);
+    })
       .then((list) => {
         if (controller.signal.aborted) return;
         setAllCorpora(list.items);
@@ -395,8 +464,13 @@ function Dashboard({
   }, [corpus, onUnauthorized]);
   useEffect(() => {
     const controller = new AbortController();
-    searchProfiles(controller.signal)
-      .then((list) => setProfiles(list.items || []))
+    Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      return searchProfiles(controller.signal);
+    })
+      .then((list) => {
+        if (!controller.signal.aborted) setProfiles(list.items || []);
+      })
       .catch(() => {
         if (!controller.signal.aborted) setProfiles([]);
       });
@@ -468,7 +542,7 @@ function Dashboard({
         ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")
       ) {
         // The Explorer has its own search field.
-        const field = document.querySelector<HTMLInputElement>("#explorer-search") || searchRef.current;
+        const field = document.querySelector<HTMLInputElement>("main:not([hidden]) #explorer-search") || searchRef.current;
         if (!field) return;
         event.preventDefault();
         field.focus();
@@ -484,9 +558,10 @@ function Dashboard({
   const caught = useMemo(() => catches(alerts.list, feed.items).byRecord, [alerts.list, feed.items]);
   let alertCount = 0;
   for (const item of caught.values()) if (reading.isUnread(item)) alertCount += 1;
-  const toCheck = groupSources(sources.connectors).filter((c) =>
-    needsCheck(displayState(c)),
-  ).length;
+  const toCheck = useMemo(
+    () => groupSources(sources.connectors).filter((c) => needsCheck(displayState(c))).length,
+    [sources.connectors],
+  );
   const badges: Record<View, string> = {
     explorer: "",
     feed: "",
@@ -511,7 +586,7 @@ function Dashboard({
   useEffect(() => onSystemTheme(setTheme), []);
 
   return (
-    <div className="shell" data-view={view}>
+    <div className="shell" data-view={view} data-alerts-pending={!alerts.ready || undefined}>
       <nav className="rail" aria-label="Sections">
         <a
           className="rail-brand"
@@ -540,6 +615,8 @@ function Dashboard({
               data-section={target}
               data-tip={label}
               aria-current={view === target ? "page" : undefined}
+              onMouseEnter={() => prefetchTab(target)}
+              onFocus={() => prefetchTab(target)}
               onClick={(event) => {
                 event.preventDefault();
                 if (target === "alerts") setAlert(null);
@@ -764,10 +841,8 @@ function Dashboard({
               all={!explored.length}
               onPicked={setExplored}
               record={record}
-              onRecord={(id) => {
-                setRecord(id);
-                window.scrollTo(0, 0);
-              }}
+              onRecord={setRecord}
+              onReady={explorerPainted}
               initial={explorerParams}
               onState={setExplorerParams}
               notify={notify}

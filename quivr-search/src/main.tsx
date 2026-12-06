@@ -1,16 +1,21 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import App from "./App";
+import App, { opening } from "./App";
 import { applySavedTheme } from "./lib/theme";
 import { readEarly } from "./lib/search";
 import "./styles.css";
-import "./alerts.css";
 import "./dashboard.css";
-import "./admin.css";
 
 applySavedTheme();
-// Every page reads these first: start them alongside React's first render.
-readEarly(["/demo/session", "/demo/feed", "/demo/alerts", "/v0/connectors"]);
+// Start the opening tab's reads alongside React's first render.
+const earlyPaths = {
+  explorer: ["/demo/corpora", "/v0/search/profiles"],
+  feed: ["/demo/corpora", "/demo/feed", "/demo/alerts", "/v0/connectors"],
+  alerts: ["/demo/alerts"],
+  sources: ["/v0/connectors"],
+  admin: ["/v0/connectors"],
+};
+readEarly(["/demo/session", ...earlyPaths[opening]]);
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

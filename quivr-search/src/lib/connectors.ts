@@ -239,3 +239,54 @@ export function formatRelative(value: string, now = Date.now()): string {
     ? "à l’instant"
     : relative.format(seconds, "second");
 }
+
+// Besides the core's Connector Health states, the Sources list shows
+// "paused", "failing" (the latest run failed after the latest success) and
+// "starting" (no run finished yet); see displayState.
+export type DisplayState = HealthState | "paused" | "failing" | "starting";
+
+/** How a source reads in the list: paused, failing or starting first. */
+export function displayState(c: Connector): DisplayState {
+  if (!c.enabled) return "paused";
+  const { state, last_error, last_success_at } = c.health;
+  if (state === "access_error" || state === "credential_expiring")
+    return state;
+  if (
+    last_error &&
+    (!last_success_at || Date.parse(last_error.at) > Date.parse(last_success_at))
+  )
+    return "failing";
+  if (!last_success_at) return "starting";
+  return state;
+}
+
+/**
+ * One row per Source Namespace: a paused then resumed source has several
+ * instances, and the newest one speaks for it.
+ */
+export function groupSources(connectors: Connector[]) {
+  const newest = new Map<string, Connector>();
+  const lastItem = new Map<string, string>();
+  for (const c of connectors) {
+    const seen = newest.get(c.source_namespace);
+    if (!seen || Date.parse(c.created_at) > Date.parse(seen.created_at))
+      newest.set(c.source_namespace, c);
+    // The last article of the source, whichever instance collected it.
+    const item = c.health.last_item_at;
+    const known = lastItem.get(c.source_namespace);
+    if (item && (!known || Date.parse(item) > Date.parse(known)))
+      lastItem.set(c.source_namespace, item);
+  }
+  return [...newest.values()]
+    .map((c) => {
+      const item = lastItem.get(c.source_namespace);
+      return item && item !== c.health.last_item_at
+        ? { ...c, health: { ...c.health, last_item_at: item } }
+        : c;
+    })
+    .sort(
+    (a, b) =>
+      Number(b.enabled) - Number(a.enabled) ||
+      (a.display_name || a.source_namespace).localeCompare(b.display_name || b.source_namespace, "fr"),
+  );
+}

@@ -7,12 +7,9 @@ import {
   PauseCircle,
   WarningCircle,
 } from "@phosphor-icons/react";
-import type { Connector, HealthState } from "../../lib/connectors";
+import type { DisplayState } from "../../lib/connectors";
 
-// Besides the core's Connector Health states, the Sources list shows
-// "paused", "failing" (the latest run failed after the latest success) and
-// "starting" (no run finished yet); see displayState.
-export type DisplayState = HealthState | "paused" | "failing" | "starting";
+export { displayState, type DisplayState } from "../../lib/connectors";
 
 const STATES: Record<
   DisplayState,
@@ -34,21 +31,6 @@ const STATES: Record<
 
 export const healthLabel = (state: string) =>
   STATES[state as DisplayState]?.label || state;
-
-/** How a source reads in the list: paused, failing or starting first. */
-export function displayState(c: Connector): DisplayState {
-  if (!c.enabled) return "paused";
-  const { state, last_error, last_success_at } = c.health;
-  if (state === "access_error" || state === "credential_expiring")
-    return state;
-  if (
-    last_error &&
-    (!last_success_at || Date.parse(last_error.at) > Date.parse(last_success_at))
-  )
-    return "failing";
-  if (!last_success_at) return "starting";
-  return state;
-}
 
 /** Health state as icon plus text, never colour alone. */
 export function HealthBadge({ state }: { state: string }) {

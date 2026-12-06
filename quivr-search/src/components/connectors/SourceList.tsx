@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowClockwise } from "@phosphor-icons/react";
 import {
+  displayState,
   formatAbsolute,
   formatInterval,
   formatRelative,
@@ -8,7 +9,6 @@ import {
   type ConnectorKind,
 } from "../../lib/connectors";
 import { daily, dayLabel } from "../../lib/moments";
-import { displayState } from "./HealthBadge";
 import { plural, sourceProblem, sourceState } from "../../lib/format";
 import { sourceSummary } from "./summary";
 import { SourceLogo } from "../feed/SourceLogo";
@@ -34,36 +34,7 @@ export const FAILURES: Record<string, string> = {
   address_not_allowed: "adresse privée refusée",
 };
 
-/**
- * One row per Source Namespace: a paused then resumed source has several
- * instances, and the newest one speaks for it.
- */
-export function groupSources(connectors: Connector[]) {
-  const newest = new Map<string, Connector>();
-  const lastItem = new Map<string, string>();
-  for (const c of connectors) {
-    const seen = newest.get(c.source_namespace);
-    if (!seen || Date.parse(c.created_at) > Date.parse(seen.created_at))
-      newest.set(c.source_namespace, c);
-    // The last article of the source, whichever instance collected it.
-    const item = c.health.last_item_at;
-    const known = lastItem.get(c.source_namespace);
-    if (item && (!known || Date.parse(item) > Date.parse(known)))
-      lastItem.set(c.source_namespace, item);
-  }
-  return [...newest.values()]
-    .map((c) => {
-      const item = lastItem.get(c.source_namespace);
-      return item && item !== c.health.last_item_at
-        ? { ...c, health: { ...c.health, last_item_at: item } }
-        : c;
-    })
-    .sort(
-    (a, b) =>
-      Number(b.enabled) - Number(a.enabled) ||
-      (a.display_name || a.source_namespace).localeCompare(b.display_name || b.source_namespace, "fr"),
-  );
-}
+export { groupSources } from "../../lib/connectors";
 
 /** Resuming recreates the instance, so only credential-free ones can. */
 export const resumable = (c: Connector, kind?: ConnectorKind) =>

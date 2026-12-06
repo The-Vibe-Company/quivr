@@ -1,25 +1,25 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowSquareOut, CaretDown } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import {
   changeSummary,
   countLabel,
-  fetchRecordDetail,
-  fetchVersion,
   fieldValues,
   filenameFrom,
   imageFactRows,
   imageMetadataOf,
   imagePartOf,
+  partContentUrl,
   textsOf,
   valueLabel,
   wordCount,
-  type RecordDetail,
+  type ExploreItem,
   type VersionDetail,
 } from "../../lib/explore";
+import { loadRecord, loadVersion, peekRecord } from "../../lib/recordCache";
 import { Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
-import { dayLabel, timeLabel } from "./WireList";
+import { dateOf, dayLabel, timeLabel } from "./WireList";
 
 // The history shows this many Versions, the newest.
 const MAX_VERSIONS = 10;
@@ -28,65 +28,45 @@ const MAX_VERSIONS = 10;
  * The preview panel (THE-1204, THE-1211): the selected document read
  * without leaving the list. Its language, date and whether it was
  * corrected; its headline and lede; a few fields; its Versions on a line,
- * each with what changed from the one before; and what Quivr keeps of its
- * source, on demand. The document shown stays, dimmed, until the next one
- * is read, so the panel never collapses between two.
+ * with changes read as they are needed. The row supplies an immediate
+ * preview while the full document loads.
  */
-export function Preview({
+export const Preview = memo(function Preview({
   id,
+  item,
   onOpen,
   onUnauthorized,
 }: {
   id: string;
-  onOpen: () => void;
+  item?: ExploreItem;
+  onOpen: (id: string) => void;
   onUnauthorized: () => void;
 }) {
-  const [detail, setDetail] = useState<RecordDetail | null>(null);
+  const expectedVersion = item?.version_id;
+  const [detail, setDetail] = useState(() => peekRecord(id, expectedVersion));
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
-  // Every Version read so far, by id, to compare each with the one before.
-  const [read, setRead] = useState<Map<string, VersionDetail>>(new Map());
   const [source, setSource] = useState(false);
 
   useEffect(() => {
-    const controller = new AbortController();
+    let active = true;
     setError("");
-    setSource(false);
-    fetchRecordDetail(id, controller.signal)
+    loadRecord(id, expectedVersion)
       .then((data) => {
-        setDetail(data);
-        setRead(new Map(data.version ? [[data.version.version_id, data.version]] : []));
+        if (active) setDetail(data);
       })
       .catch((e) => {
-        if (controller.signal.aborted) return;
+        if (!active) return;
         if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setError(e instanceof Error ? e.message : "Ce document ne s’affiche pas.");
+        setError(e instanceof APIError ? e.message : "Ce document ne s’affiche pas.");
       });
-    return () => controller.abort();
-  }, [id, attempt, onUnauthorized]);
+    return () => { active = false; };
+  }, [id, expectedVersion, attempt, onUnauthorized]);
 
-  // The earlier Versions, each read once per document shown; one that
-  // cannot be read says so and can be asked again.
-  const [failed, setFailed] = useState<Set<string>>(new Set());
-  const [again, setAgain] = useState(0);
-  useEffect(() => {
-    // The document left behind while the new one loads is not read again.
-    if (!detail || detail.record.record_id !== id) return;
-    const controller = new AbortController();
-    setFailed(new Set());
-    for (const { version_id } of detail.versions.slice(0, MAX_VERSIONS))
-      if (version_id !== detail.version?.version_id)
-        fetchVersion(id, version_id, controller.signal)
-          .then((v) => {
-            if (!controller.signal.aborted) setRead((known) => new Map(known).set(v.version_id, v));
-          })
-          .catch((e) => {
-            if (controller.signal.aborted) return;
-            if (e instanceof APIError && e.status === 401) return onUnauthorized();
-            setFailed((known) => new Set(known).add(version_id));
-          });
-    return () => controller.abort();
-  }, [id, detail, again, onUnauthorized]);
+  const version = detail?.version;
+  const contents = useMemo(() => version && textsOf(version), [version]);
+  const imageMeta = useMemo(() => imageMetadataOf(version), [version]);
+  const words = useMemo(() => version ? wordCount(version) : 0, [version]);
 
   if (error)
     return (
@@ -94,25 +74,19 @@ export function Preview({
         {error}
       </Notice>
     );
-  if (!detail) return <PreviewSkeleton />;
+  if (!detail)
+    return item ? <InitialPreview item={item} onOpen={onOpen} /> : <PreviewSkeleton />;
 
   const { record, corpus, blobs } = detail;
-  const loading = record.record_id !== id;
-  const version = detail.version;
-  if (!version)
-    return (
-      <p className="facets-note" data-pending={loading || undefined}>
-        Ce document n’a plus de version lisible.
-      </p>
-    );
+  if (!version || !contents)
+    return <p className="facets-note">Ce document n’a plus de version lisible.</p>;
   const versions = detail.versions.slice(0, MAX_VERSIONS);
   const field = (name: string) => [...corpus.common, ...corpus.own].find((f) => f.name === name);
   const values = (name: string) => {
     const f = field(name);
     return f ? fieldValues(version, f) : [];
   };
-  const { title, texts, captions, metadata } = textsOf(version);
-  const imageMeta = imageMetadataOf(version);
+  const { title, texts, captions, metadata } = contents;
   const imagePart = imagePartOf(version);
   const rawCaption = captions[0]?.text.trim() || imageMeta?.caption?.trim();
   const headline =
@@ -135,7 +109,6 @@ export function Preview({
   const at = String(values("metadata.published_at")[0] || imageMeta?.captured_at || version.accepted_at || "");
   const corrected = detail.versions.length > 1;
   const list = (name: string) => values(name).map((v) => valueLabel(v, undefined, name)).join(", ");
-  const words = wordCount(version);
   const rows = [
     ["Lieu", list("metadata.place")],
     ["Pays", list("metadata.country")],
@@ -160,7 +133,7 @@ export function Preview({
   );
 
   return (
-    <article className="preview" aria-labelledby="preview-title" aria-busy={loading || undefined} data-pending={loading || undefined}>
+    <article className="preview" aria-labelledby="preview-title">
       <p className="preview-meta">
         {language && <span className="wire-lang">{language.slice(0, 3).toUpperCase()}</span>}
         {at && (
@@ -222,11 +195,9 @@ export function Preview({
         <ol>
           {versions.map((v, i) => {
             const before = versions[i + 1];
-            const mine = read.get(v.version_id);
-            const theirs = before && read.get(before.version_id);
             const n = detail.versions.length - i;
             return (
-              <li key={v.version_id} data-current={i === 0 || undefined}>
+              <li key={`${v.version_id}:${before?.version_id || ""}`} data-current={i === 0 || undefined}>
                 <span className="preview-version-n">v{n}</span>
                 {v.accepted_at && <time dateTime={v.accepted_at}>{when(v.accepted_at)}</time>}
                 <span className="preview-version-change">
@@ -234,17 +205,15 @@ export function Preview({
                     "première version"
                   ) : !before ? (
                     "versions plus anciennes non lues"
-                  ) : mine && theirs ? (
-                    changeSummary(theirs, mine)
-                  ) : failed.has(v.version_id) || failed.has(before.version_id) ? (
-                    <>
-                      changements illisibles pour l’instant{" "}
-                      <button type="button" className="link-button" onClick={() => setAgain((n) => n + 1)}>
-                        Réessayer
-                      </button>
-                    </>
                   ) : (
-                    "…"
+                    <VersionChange
+                      id={id}
+                      versionId={v.version_id}
+                      previousId={before.version_id}
+                      current={version}
+                      latest={i === 0}
+                      onUnauthorized={onUnauthorized}
+                    />
                   )}
                 </span>
               </li>
@@ -253,7 +222,7 @@ export function Preview({
         </ol>
       </section>
       <div className="preview-actions">
-        <button type="button" className="button preview-open" onClick={onOpen}>
+        <button type="button" className="button preview-open" onClick={() => onOpen(id)}>
           Ouvrir <ArrowSquareOut size={14} aria-hidden="true" />
         </button>
         <button
@@ -275,7 +244,124 @@ export function Preview({
       )}
     </article>
   );
+});
+
+function InitialPreview({ item, onOpen }: { item: ExploreItem; onOpen: (id: string) => void }) {
+  const at = dateOf(item);
+  const language = String(item.metadata["metadata.language"]?.[0] || "");
+  const rows = [
+    ["Lieu", "metadata.place"],
+    ["Pays", "metadata.country"],
+    ["Sujets", "metadata.subjects"],
+    ["Source", "metadata.source"],
+  ].flatMap(([label, field]) => {
+    const values = item.metadata[field];
+    return values?.length ? [[label, values.map((value) => valueLabel(value, undefined, field)).join(", ")]] : [];
+  });
+  const headline = item.title || "Sans titre";
+  return (
+    <article className="preview" aria-labelledby="preview-title" aria-busy="true">
+      <p className="preview-meta">
+        {language && <span className="wire-lang">{language.slice(0, 3).toUpperCase()}</span>}
+        {at && <time dateTime={at}>{dayLabel(at)} <span className="preview-time">{timeLabel(at)}</span></time>}
+        {(item.version || 1) > 1 && <span className="preview-corrected">corrigée</span>}
+      </p>
+      <h2 id="preview-title" dir="auto">{headline}</h2>
+      {item.media?.part_key && item.version_id && (
+        <div className="explorer-image" data-compact>
+          <div className="explorer-image-trigger" style={{ aspectRatio: item.media.width && item.media.height ? String(Math.max(0.75, Math.min(2.2, item.media.width / item.media.height))) : "3 / 2" }}>
+            <img
+              src={partContentUrl(item.record_id, item.version_id, item.media.part_key, "thumbnail")}
+              alt={headline}
+              width={item.media.width}
+              height={item.media.height}
+              decoding="async"
+            />
+          </div>
+        </div>
+      )}
+      {item.excerpt && <p className="preview-lede" dir="auto">{item.excerpt}</p>}
+      {rows.length > 0 && (
+        <dl className="preview-fields">
+          {rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd dir="auto">{value}</dd></div>)}
+        </dl>
+      )}
+      <div className="preview-actions">
+        <button type="button" className="button preview-open" onClick={() => onOpen(item.record_id)}>
+          Ouvrir <ArrowSquareOut size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </article>
+  );
 }
+
+function VersionChange({
+  id,
+  versionId,
+  previousId,
+  current,
+  latest,
+  onUnauthorized,
+}: {
+  id: string;
+  versionId: string;
+  previousId: string;
+  current: VersionDetail;
+  latest: boolean;
+  onUnauthorized: () => void;
+}) {
+  const placeholder = useRef<HTMLSpanElement>(null);
+  const [requested, setRequested] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [pair, setPair] = useState<[VersionDetail, VersionDetail]>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const target = placeholder.current;
+    if (!latest || requested || !target) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) setRequested(true);
+    });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [latest, requested]);
+
+  useEffect(() => {
+    if (!requested) return;
+    let active = true;
+    setFailed(false);
+    Promise.all([
+      loadVersion(id, previousId),
+      versionId === current.version_id ? Promise.resolve(current) : loadVersion(id, versionId),
+    ]).then((result) => {
+      if (active) setPair(result);
+    }).catch((e) => {
+      if (!active) return;
+      if (e instanceof APIError && e.status === 401) return onUnauthorized();
+      setFailed(true);
+    });
+    return () => { active = false; };
+  }, [id, previousId, versionId, current, requested, attempt, onUnauthorized]);
+
+  const changes = useMemo(() => pair && changeSummary(...pair), [pair]);
+  if (changes !== undefined) return changes;
+  if (failed)
+    return (
+      <>
+        changements illisibles pour l’instant{" "}
+        <button type="button" className="link-button" onClick={() => setAttempt((n) => n + 1)}>
+          Réessayer
+        </button>
+      </>
+    );
+  if (!latest && !requested)
+    return (
+      <button type="button" className="link-button" onClick={() => setRequested(true)}>
+        Voir les changements
+      </button>
+    );
+  return <span ref={placeholder}>…</span>;
+}
+
 
 /** The panel's shape while the first document is read. */
 function PreviewSkeleton() {
