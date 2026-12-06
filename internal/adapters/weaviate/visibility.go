@@ -89,7 +89,7 @@ type resolvedRouteVisibility struct {
 	possible  bool
 }
 
-func (s *Store) resolveRouteVisibility(ctx context.Context, route retrieval.Route, org string, principals []string, fencedDense bool) (res resolvedRouteVisibility, err error) {
+func (s *Store) resolveRouteVisibility(ctx context.Context, route retrieval.Route, org string, principals []string, fencedItemSearch bool) (res resolvedRouteVisibility, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			logRecoveredPanic(ctx, "resolve_visibility", r)
@@ -103,7 +103,8 @@ func (s *Store) resolveRouteVisibility(ctx context.Context, route retrieval.Rout
 	}
 	// First ACL admission advances the corpus revision. Only use the empty
 	// predicate when the caller checks that revision before releasing hits.
-	if fencedDense && !sources.RecordOverride && len(sources.Denied) == 0 && len(sources.Allowed) > 0 {
+	if fencedItemSearch && route.Generation.Collection == InitialCollection && route.Generation.ItemKeywordsProjected &&
+		!sources.RecordOverride && len(sources.Denied) == 0 && len(sources.Allowed) > 0 {
 		return resolvedRouteVisibility{revision: sources.Revision, possible: true}, nil
 	}
 	predicate, possible, err := s.routeVisibilityFilter(ctx, org, route, sources, principals)
@@ -117,7 +118,7 @@ func (s *Store) resolveRouteVisibility(ctx context.Context, route retrieval.Rout
 	}, nil
 }
 
-func (s *Store) resolveVisibility(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, principals []string, fencedDense bool) ([]retrieval.Route, map[string]filter, map[string]int64, error) {
+func (s *Store) resolveVisibility(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, principals []string, fencedItemSearch bool) ([]retrieval.Route, map[string]filter, map[string]int64, error) {
 	for _, route := range routes {
 		if !className.MatchString(route.Generation.Collection) || !scope.Contains(route.CorpusID) {
 			return nil, nil, nil, retrieval.ErrUnavailable
@@ -125,7 +126,7 @@ func (s *Store) resolveVisibility(ctx context.Context, routes []retrieval.Route,
 	}
 	resolved := make([]resolvedRouteVisibility, len(routes))
 	if len(routes) == 1 {
-		res, err := s.resolveRouteVisibility(ctx, routes[0], scope.Organization, principals, fencedDense)
+		res, err := s.resolveRouteVisibility(ctx, routes[0], scope.Organization, principals, fencedItemSearch)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -141,7 +142,7 @@ func (s *Store) resolveVisibility(ctx context.Context, routes []retrieval.Route,
 				if err := gctx.Err(); err != nil {
 					return err
 				}
-				res, err := s.resolveRouteVisibility(gctx, route, scope.Organization, principals, fencedDense)
+				res, err := s.resolveRouteVisibility(gctx, route, scope.Organization, principals, fencedItemSearch)
 				if err != nil {
 					return err
 				}

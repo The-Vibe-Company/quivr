@@ -75,7 +75,7 @@ func (s *grpcBenchServer) Search(_ context.Context, req *pb.SearchRequest) (*pb.
 	s.calls.Add(1)
 	if group := req.GetGroupBy(); group != nil {
 		s.groupedCalls.Add(1)
-		if !slices.Equal(group.GetPath(), []string{"versionId"}) || group.GetObjectsPerGroup() != 1 {
+		if !slices.Equal(group.GetPath(), []string{"versionId"}) || group.GetObjectsPerGroup() != 2 {
 			return nil, fmt.Errorf("unexpected grouping %v", group)
 		}
 		return s.grouped, nil

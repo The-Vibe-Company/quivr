@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"maps"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"time"
 
@@ -536,8 +535,6 @@ func (s *Store) grpcSearchRows(ctx context.Context, collection string, branch se
 		}
 	}()
 	rows = make([]itemRow, len(results))
-	var scores []string
-	var distances []float64
 	for i, result := range results {
 		fields := result.GetProperties().GetNonRefProps().GetFields()
 		row := &rows[i]
@@ -547,20 +544,8 @@ func (s *Store) grpcSearchRows(ctx context.Context, collection string, branch se
 		row.Text = fields[passageText].GetTextValue()
 		row.Display = fields[displayPayload].GetTextValue()
 		if m := result.GetMetadata(); m != nil {
-			if m.ScorePresent {
-				if scores == nil {
-					scores = make([]string, len(results))
-				}
-				scores[i] = strconv.FormatFloat(float64(m.Score), 'g', -1, 32)
-				row.Additional.Score = &scores[i]
-			}
-			if m.DistancePresent {
-				if distances == nil {
-					distances = make([]float64, len(results))
-				}
-				distances[i] = float64(m.Distance)
-				row.Additional.Distance = &distances[i]
-			}
+			row.scoreVal, row.hasScore = float64(m.Score), m.ScorePresent
+			row.distanceVal, row.hasDistance = float64(m.Distance), m.DistancePresent
 		}
 	}
 	return rows, nil

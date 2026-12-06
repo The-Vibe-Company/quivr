@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -275,6 +276,127 @@ func TestFencedDenseSearchGroupsSegmentsAndChecksACLRevision(t *testing.T) {
 			}, client)
 			if got := denseHitSegments(hits); err != nil || calls != tc.wantCalls || !slices.Equal(got, tc.want) {
 				t.Fatalf("search hits = %v, calls = %d, err = %v; want %v in %d calls", got, calls, err, tc.want, tc.wantCalls)
+			}
+		})
+	}
+}
+
+type multiRouteACLRevision struct {
+	testSourcePartitions
+	admitted atomic.Bool
+}
+
+func (p *multiRouteACLRevision) Sources(_ context.Context, _, corpusID string, _ []string) (visibility.Sources, error) {
+	var revision int64 = 1
+	if corpusID == "first" && p.admitted.Load() {
+		revision = 2
+	}
+	return visibility.Sources{Allowed: []string{"public"}, RecordOverride: corpusID == "second" || revision == 2, Revision: revision}, nil
+}
+
+func (p *multiRouteACLRevision) Current(_ context.Context, _ string, revisions map[string]int64) (bool, error) {
+	return revisions["first"] == 2 && revisions["second"] == 1, nil
+}
+
+func TestHybridNativeGroupingChecksPassageTiesAt64(t *testing.T) {
+	winner := denseSearchResult("a-passage", "version", 0.1)
+	other := denseSearchResult("z-passage", "version", 0.1)
+	denseCalls := 0
+	client := denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+		if req.GetBm25Search() != nil {
+			return &pb.SearchReply{}, nil
+		}
+		denseCalls++
+		group := req.GetGroupBy()
+		if req.GetNearVector() != nil && req.GetLimit() == 64 {
+			if denseCalls == 1 && slices.Equal(group.GetPath(), []string{"versionId"}) &&
+				group.GetNumberOfGroups() == 64 && group.GetObjectsPerGroup() == 2 {
+				return &pb.SearchReply{GroupByResults: []*pb.GroupByResult{{
+					Name: "version", Objects: []*pb.SearchResult{other, winner},
+				}}}, nil
+			}
+			if denseCalls == 2 && group == nil {
+				return &pb.SearchReply{Results: []*pb.SearchResult{other, winner}}, nil
+			}
+		}
+		t.Errorf("unexpected dense request %d: %v", denseCalls, req)
+		return nil, status.Error(codes.InvalidArgument, "expected grouped tie check and raw fallback at 64 passages")
+	}}
+	hits, err := runDenseGRPCSearch(t.Context(), nil, retrieval.Request{
+		Mode: "hybrid", Query: "harbour", Vector: []float32{1}, K: 32, GroupBy: "record",
+	}, client)
+	if got := denseHitSegments(hits); err != nil || denseCalls != 2 || !slices.Equal(got, []string{"a-passage"}) {
+		t.Fatalf("hybrid hits = %v, dense calls = %d, err = %v; want [a-passage] after the raw fallback", got, denseCalls, err)
+	}
+}
+
+func TestHybridNativeGroupingRetriesOnlyWithCurrentRouteVisibility(t *testing.T) {
+	for _, fusion := range []string{retrieval.FusionRelativeScore, retrieval.FusionRanked} {
+		t.Run(fusion, func(t *testing.T) {
+			const org = "organization"
+			const generation = "generation"
+			policy := &multiRouteACLRevision{}
+			publicTenant := tenantName(org, "first", generation)
+			controlTenant := tenantName(org, "second", generation)
+			var publicCalls, controlCalls atomic.Int32
+			groupsFor := func(tenant string, restricted bool) []*pb.GroupByResult {
+				groups := make([]*pb.GroupByResult, 0, 21)
+				if restricted {
+					groups = append(groups, denseSearchGroup("new-acl", denseSearchResult("restricted", "new-acl", 0.01)))
+				}
+				for i := range 20 {
+					id := fmt.Sprintf("%s-%02d", tenant, i)
+					groups = append(groups, denseSearchGroup(id, denseSearchResult(id, id, 0.2+float32(i)/100)))
+				}
+				return groups
+			}
+			client := denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+				if req.GetBm25Search() != nil {
+					return &pb.SearchReply{}, nil
+				}
+				group := req.GetGroupBy()
+				if req.GetNearVector() == nil || req.GetLimit() != 40 || group.GetNumberOfGroups() != 40 ||
+					group.GetObjectsPerGroup() != 2 || !slices.Equal(group.GetPath(), []string{"versionId"}) {
+					t.Errorf("unexpected hybrid dense request: %v", req)
+					return nil, status.Error(codes.InvalidArgument, "expected native version grouping")
+				}
+				switch req.GetTenant() {
+				case publicTenant:
+					switch publicCalls.Add(1) {
+					case 1:
+						if req.GetFilters() != nil {
+							t.Error("first route should start without the ACL filter")
+						}
+						policy.admitted.Store(true)
+						return &pb.SearchReply{GroupByResults: groupsFor("first", true)}, nil
+					case 2:
+						if req.GetFilters() == nil || matchesDenseACL(t, req.GetFilters(), []string{"user:other"}) {
+							t.Error("retry must exclude the admitted ACL")
+						}
+						return &pb.SearchReply{GroupByResults: groupsFor("first", false)}, nil
+					}
+				case controlTenant:
+					controlCalls.Add(1)
+					if req.GetFilters() == nil || matchesDenseACL(t, req.GetFilters(), []string{"user:other"}) {
+						t.Error("ACL control must remain filtered on every attempt")
+					}
+					return &pb.SearchReply{GroupByResults: groupsFor("second", false)}, nil
+				}
+				return nil, status.Error(codes.InvalidArgument, "unexpected tenant or attempt")
+			}}
+			store := New("http://index.invalid")
+			store.Client.Transport = &schemaCountingTransport{schema: `{"properties":[{"name":"displayPayload"}]}`}
+			store.grpc, store.Visibility = client, policy
+			gen := content.Generation{ID: generation, Collection: InitialCollection, ItemKeywordsProjected: true}
+			routes := []retrieval.Route{{CorpusID: "first", Generation: gen}, {CorpusID: "second", Generation: gen}}
+			ctx := visibility.WithPrincipals(t.Context(), []string{"user:reader"})
+			request := retrieval.Request{Mode: "hybrid", Query: "public documents", Vector: []float32{1}, K: 20, GroupBy: "record",
+				Hybrid: &retrieval.HybridOptions{Alpha: 0.5, Fusion: fusion}}
+			hits, err := store.Search(ctx, routes, corpus.Scope{Organization: org, Corpora: []string{"*"}}, request)
+			got := denseHitSegments(hits)
+			if err != nil || publicCalls.Load() != 2 || controlCalls.Load() != 2 || len(got) != 20 ||
+				!slices.Contains(got, "first-00") || !slices.Contains(got, "second-00") || slices.Contains(got, "restricted") {
+				t.Fatalf("hits=%v, public calls=%d, control calls=%d, err=%v", got, publicCalls.Load(), controlCalls.Load(), err)
 			}
 		})
 	}
