@@ -2134,7 +2134,7 @@ func (s *Store) deleteSeedWindow(ctx context.Context, collection string, ids []s
 		}
 	}
 	where := map[string]any{"path": []string{"id"}, "operator": "ContainsAny", "valueTextArray": ids}
-	result, err := s.deleteWhere(ctx, s.Client, collection, where)
+	result, err := s.deleteWhere(ctx, s.purgeClient(), collection, where)
 	return result.Deleted, result.Complete, err
 }
 
