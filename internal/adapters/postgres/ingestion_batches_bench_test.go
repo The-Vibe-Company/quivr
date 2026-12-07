@@ -140,10 +140,11 @@ func BenchmarkRoutedBlobStage1(b *testing.B) {
 		calls.Store(0)
 		b.StartTimer()
 		start := time.Now()
-		err = contents.Materialize(ctx, org, receipt.ID)
+		stage := content.WithStage1Normalization(ctx, org, receipt.ID)
+		err = contents.Materialize(stage, org, receipt.ID)
 		if errors.Is(err, content.ErrNormalizationPending) {
-			if err = normalizer.Normalize(ctx, org, receipt.ID); err == nil {
-				err = contents.Materialize(ctx, org, receipt.ID)
+			if err = normalizer.Normalize(stage, org, receipt.ID); err == nil {
+				err = contents.Materialize(stage, org, receipt.ID)
 			}
 		}
 		samples[i] = time.Since(start)

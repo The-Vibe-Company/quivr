@@ -281,6 +281,7 @@ func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Di
 	if err != nil {
 		return err
 	}
+	pinned = content.WithStage1Normalization(pinned, in.Organization, in.ReceiptID)
 	for round := 0; ; round++ {
 		if err = ctx.Err(); err != nil {
 			return err

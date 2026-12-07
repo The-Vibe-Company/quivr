@@ -89,12 +89,14 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	var digest atomic.Value
+	var invocations atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/v0/discovery" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"plugin_api": "0.22.0", "plugin": map[string]any{"id": "example.photo", "version": "1.0.0"}, "manifest_digest": digest.Load(), "contributions": []string{"normalizer"}})
 			return
 		}
+		invocations.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
 		_ = json.NewEncoder(w).Encode(plugins.NormalizerResponse{
 			Manifest: content.Manifest{Kind: "manifest", Parts: []content.Part{
@@ -116,23 +118,62 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 	store := contentStores(pool)
 	objects := &objectMemory{objects: map[string][]byte{blob.Blob.Key: input}}
 	contents := content.Service{Corpora: postgres.Store{Pool: pool}, Submissions: store, Receipts: store, RecordStore: store, Versions: store, Materialization: store, Catalog: store, Blobs: objects,
-		BlobSource: verifiedSource{blob}, Relations: store, Routes: liveOf(t, pin), Normalizations: store, Parts: store, Streams: objects}
+		BlobSource: store.UploadStore, Relations: store, Routes: liveOf(t, pin), Normalizations: store.NormalizationStore, Supersession: store.NormalizationStore, Parts: store, Streams: objects}
 	source := content.Source{CorpusID: c.ID, Namespace: "photos", RecordKey: "harbour"}
 	receipt, err := contents.Accept(ctx, scope, content.Command{Key: "photo-" + run, Source: source, ACL: []string{"group:editors"}, Content: content.Text{Kind: "blob", BlobID: blob.ID, MediaType: "image/png"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	normalizer := normalization.Service{Content: contents, Store: store, Signer: staticSigner{}, Plugin: pluginhttp.Normalizer{}, Pin: liveOf(t, pin)}
-	if err := normalizer.Normalize(ctx, org, receipt.ID); err != nil {
+	stage := content.WithStage1Normalization(ctx, org, receipt.ID)
+	if err := contents.Materialize(stage, org, receipt.ID); !errors.Is(err, content.ErrNormalizationPending) {
+		t.Fatalf("new routed receipt: got %v, want pending normalization", err)
+	}
+	if err := normalizer.Normalize(stage, org, receipt.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := contents.Materialize(ctx, org, receipt.ID); err != nil {
+	if err := contents.Materialize(stage, org, receipt.ID); err != nil {
 		t.Fatal(err)
+	}
+	if err := contents.Materialize(stage, org, receipt.ID); err != nil {
+		t.Fatalf("resolved receipt replay: %v", err)
 	}
 	resolved, err := contents.Receipt(ctx, scope, receipt.ID)
 	if err != nil || resolved.Outcome != "created" {
 		t.Fatalf("receipt %+v %v", resolved, err)
 	}
+	// A newer acceptance between materialization and normalization must
+	// prevent the plugin call, even though the activity retained Work.
+	t.Run("superseded between stages", func(t *testing.T) {
+		command := content.Command{
+			Key: "older-" + run, Revision: "older", Position: "1",
+			Source:  content.Source{CorpusID: c.ID, Namespace: "photos", RecordKey: "superseded"},
+			Content: content.Text{Kind: "blob", BlobID: blob.ID, MediaType: "image/png"},
+		}
+		older, err := contents.Accept(ctx, scope, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage := content.WithStage1Normalization(ctx, org, older.ID)
+		if err := contents.Materialize(stage, org, older.ID); !errors.Is(err, content.ErrNormalizationPending) {
+			t.Fatalf("older receipt: got %v, want pending normalization", err)
+		}
+		command.Key, command.Revision, command.Position = "newer-"+run, "newer", "2"
+		if _, err := contents.Accept(ctx, scope, command); err != nil {
+			t.Fatal(err)
+		}
+		before := invocations.Load()
+		if err := normalizer.Normalize(stage, org, older.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := invocations.Load(); got != before {
+			t.Fatalf("superseded receipt reached the plugin: calls %d before, %d after", before, got)
+		}
+		if err := contents.Materialize(stage, org, older.ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	recordID, versionID := resolved.RecordID, resolved.VersionID
 
 	// The Blob Part takes its type, length and checksum from the verified

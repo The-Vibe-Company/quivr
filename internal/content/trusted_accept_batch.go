@@ -4,11 +4,13 @@ import (
 	"context"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 	"golang.org/x/sync/errgroup"
 )
 
 // MaxTrustedAcceptBatch bounds canonical writes and lock hold time per transaction.
-const MaxTrustedAcceptBatch = 25
+const MaxTrustedAcceptBatch = 100
+const maxLiveTrustedAcceptBatch = 25
 
 type AcceptanceResult struct {
 	Receipt Receipt
@@ -26,8 +28,12 @@ type firstRevisionStore interface {
 func (s Service) TrustedAcceptBatch(ctx context.Context, org, corpusID string, commands []Command, concurrency int) []AcceptanceResult {
 	scope := corpus.Scope{Organization: org, Corpora: []string{corpusID}}
 	results := make([]AcceptanceResult, len(commands))
-	for start := 0; start < len(commands); start += MaxTrustedAcceptBatch {
-		end := min(start+MaxTrustedAcceptBatch, len(commands))
+	limit := maxLiveTrustedAcceptBatch
+	if workqueue.Class(ctx) == workqueue.Bulk {
+		limit = MaxTrustedAcceptBatch
+	}
+	for start := 0; start < len(commands); start += limit {
+		end := min(start+limit, len(commands))
 		s.acceptTrustedGroup(ctx, scope, commands[start:end], results[start:end], concurrency)
 	}
 	return results

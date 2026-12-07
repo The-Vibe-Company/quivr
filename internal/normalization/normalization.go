@@ -119,6 +119,7 @@ func MaxAttempts(n *plugins.Normalizer) int {
 type invocation struct {
 	org, receiptID string
 	work           content.Work
+	stage          *content.Stage1Normalization
 	optional       bool
 	budget         int
 	provenance     content.Normalization
@@ -133,6 +134,25 @@ type invocation struct {
 // no longer routed: publication decides those. A nil error means an outcome is
 // recorded or none is needed; an error means the activity must retry.
 func (s Service) Normalize(ctx context.Context, org, receiptID string) error {
+	if stage := content.TakeStage1Normalization(ctx, org, receiptID); stage != nil {
+		reads, handled, err := s.Content.Stage1Reads(ctx, stage.Work)
+		if err != nil {
+			return err
+		}
+		if handled {
+			switch {
+			case reads.Resolved:
+				return nil
+			case reads.Found:
+				content.FinishStage1Normalization(ctx, stage, reads.Outcome, nil)
+				return nil
+			case reads.Withdrawn || reads.Superseded:
+				return nil
+			default:
+				return s.invoke(ctx, org, receiptID, stage.Work, stage, reads.Input, reads.InputErr)
+			}
+		}
+	}
 	return s.normalize(ctx, org, receiptID, false)
 }
 
@@ -164,6 +184,11 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 			return nil
 		}
 	}
+	return s.invoke(ctx, org, receiptID, work, nil, content.VerifiedBlob{}, nil)
+}
+
+func (s Service) invoke(ctx context.Context, org, receiptID string, work content.Work, stage *content.Stage1Normalization, input content.VerifiedBlob, inputErr error) error {
+	c := work.Command
 	if s.Pin == nil {
 		return nil
 	}
@@ -173,10 +198,13 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 	}
 	plugin := s.Plugin
 	normalizer := pin.Manifest.Contributions.Normalizer
-	inv := invocation{org: org, receiptID: receiptID, work: work, optional: route.Mode == plugins.RouteOptional, budget: MaxAttempts(normalizer),
+	inv := invocation{org: org, receiptID: receiptID, work: work, stage: stage, optional: route.Mode == plugins.RouteOptional, budget: MaxAttempts(normalizer),
 		provenance: content.Normalization{PluginID: pin.Manifest.ID, PluginVersion: pin.Manifest.Version, PluginAPI: pin.PluginAPI(), Contribution: Contribution, InvocationID: plugins.InvocationID(),
 			IdempotencyKey: plugins.NormalizerKey(pin.Generation(), Contribution, org, work.VersionID, c.Content.BlobSHA256), InputSHA256: c.Content.BlobSHA256}}
-	input, err := s.Content.BlobSource.VerifiedBlob(ctx, org, c.Content.BlobID)
+	err := inputErr
+	if stage == nil {
+		input, err = s.Content.BlobSource.VerifiedBlob(ctx, org, c.Content.BlobID)
+	}
 	if errors.Is(err, content.ErrUnverifiedBlob) || (err == nil && (input.Blob.SHA256 != c.Content.BlobSHA256 || input.MediaType != c.Content.MediaType)) {
 		return s.fail(ctx, inv, CodeInputUnverified, "The input Blob is no longer the verified accepted input.", false)
 	}
@@ -191,6 +219,7 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 	if err := s.Content.Materialization.Progress(ctx, org, receiptID, "running", ""); err != nil {
 		return err
 	}
+	stage.NormalizationRunning()
 	timeout := plugins.InvocationTimeout(pin, "normalize")
 	signed, expires, err := s.Signer.PresignGet(ctx, input.Blob.Key, timeout+referenceMargin)
 	if err != nil {
@@ -293,6 +322,7 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 			return s.retry(ctx, org, receiptID, "normalization_store_unavailable", err)
 		}
 	}
+	content.FinishStage1Normalization(ctx, stage, stored, raw)
 	return nil
 }
 
@@ -571,6 +601,7 @@ func (s Service) fail(ctx context.Context, inv invocation, code, message string,
 	slog.Warn("normalization failed", "code", code, "optional", inv.optional, "receipt_id", inv.receiptID, "version_id", inv.work.VersionID, "plugin_id", inv.provenance.PluginID, "invocation_id", inv.provenance.InvocationID)
 	failure := &content.NormalizationFailure{Code: code, Message: message, Retryable: retryable, Plan: inv.plan}
 	outcome := content.Normalized{Outcome: content.OutcomeFailed, Provenance: inv.provenance, InputBlobID: inv.work.Command.Content.BlobID, Failure: failure}
+	var manifest []byte
 	if inv.optional {
 		m, err := s.Content.BuiltinManifest(ctx, inv.org, inv.work.Command.Content)
 		switch {
@@ -592,14 +623,17 @@ func (s Service) fail(ctx context.Context, inv invocation, code, message string,
 			}
 			outcome.Outcome = content.OutcomeFallback
 			outcome.Manifest = blob
+			manifest = raw
 			outcome.Provenance.Fallback = &content.NormalizationFallback{Code: code, Message: message}
 		case !content.BuiltinRefusal(err):
 			return s.retry(ctx, inv.org, inv.receiptID, "blob_verification_unavailable", err)
 		}
 	}
-	if _, err := s.Store.SaveNormalized(ctx, inv.org, inv.work.VersionID, outcome); err != nil {
+	stored, err := s.Store.SaveNormalized(ctx, inv.org, inv.work.VersionID, outcome)
+	if err != nil {
 		return s.retry(ctx, inv.org, inv.receiptID, "normalization_store_unavailable", err)
 	}
+	content.FinishStage1Normalization(ctx, inv.stage, stored, manifest)
 	return nil
 }
 

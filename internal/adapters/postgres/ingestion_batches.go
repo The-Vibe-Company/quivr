@@ -144,3 +144,75 @@ func (s MaterializationStore) IngestionBatchDispatched(ctx context.Context, id s
 	_, err := s.Pool.Exec(ctx, "DELETE FROM "+batches+" WHERE id=$1", id)
 	return err
 }
+
+const stage1ReceiptStateSQL = `SELECT state FROM ingestion_receipts WHERE organization=$1 AND id=$2`
+
+// Stage1Resolved checks whether another attempt settled a receipt while
+// normalization was completing, without decoding its accepted command again.
+func (s MaterializationStore) Stage1Resolved(ctx context.Context, org, id string) (bool, error) {
+	var state string
+	err := s.Pool.QueryRow(ctx, stage1ReceiptStateSQL, org, id).Scan(&state)
+	return state == "resolved", err
+}
+
+// Stage1Reads groups receipt-dependent lookups on the same database. Mixed
+// store configurations use the ordinary independent reads.
+func (s NormalizationStore) Stage1Reads(ctx context.Context, w content.Work, supersession content.Supersession, source content.BlobSource, forInvocation bool) (content.Stage1Reads, bool, error) {
+	supersededStore, sameSupersession := supersession.(NormalizationStore)
+	uploads, sameUploads := source.(UploadStore)
+	var out content.Stage1Reads
+	if !sameSupersession || !sameUploads || supersededStore.Pool != s.Pool || uploads.Pool != s.Pool {
+		return out, false, nil
+	}
+	batch := &pgx.Batch{}
+	batch.Queue(stage1ReceiptStateSQL, w.Organization, w.ReceiptID)
+	batch.Queue(`SELECT EXISTS(SELECT 1 FROM normalizations WHERE organization=$1 AND version_id=$2)`, w.Organization, w.VersionID)
+	batch.Queue(`SELECT `+recordGoneSQL+`, coalesce(r.desired_version_id,'') FROM records r WHERE r.organization=$1 AND r.id=$2`, w.Organization, w.RecordID)
+	if forInvocation {
+		batch.Queue(`SELECT blob_id,object_key,sha256,byte_length,media_type FROM verified_blobs WHERE organization=$1 AND blob_id=$2`, w.Organization, w.Command.Content.BlobID)
+	}
+	rows := s.Pool.SendBatch(ctx, batch)
+	defer rows.Close()
+	var state string
+	if err := rows.QueryRow().Scan(&state); err != nil {
+		return out, true, err
+	}
+	if state == "resolved" {
+		out.Resolved = true
+		return out, true, rows.Close()
+	}
+	var normalized bool
+	if err := rows.QueryRow().Scan(&normalized); err != nil {
+		return out, true, err
+	}
+	if normalized {
+		// Compact outcomes can require an object read. Release the batch
+		// connection before opening the ordinary outcome reader.
+		if err := rows.Close(); err != nil {
+			return out, true, err
+		}
+		var err error
+		out.Outcome, out.Found, err = s.Normalized(ctx, w.Organization, w.VersionID)
+		if err == nil && !out.Found {
+			// Quarantine reprocessing removed the outcome between reads.
+			// Let the ordinary path repeat its eligibility checks.
+			return out, false, nil
+		}
+		return out, true, err
+	}
+	var desired string
+	if err := rows.QueryRow().Scan(&out.Withdrawn, &desired); err != nil {
+		return out, true, err
+	}
+	out.Superseded = desired != "" && desired != w.VersionID
+	if forInvocation && !out.Withdrawn && !out.Superseded {
+		b := &out.Input
+		out.InputErr = rows.QueryRow().Scan(&b.ID, &b.Blob.Key, &b.Blob.SHA256, &b.Blob.Size, &b.MediaType)
+		if errors.Is(out.InputErr, pgx.ErrNoRows) {
+			out.InputErr = content.ErrUnverifiedBlob
+		} else if out.InputErr != nil {
+			return out, true, nil
+		}
+	}
+	return out, true, rows.Close()
+}
