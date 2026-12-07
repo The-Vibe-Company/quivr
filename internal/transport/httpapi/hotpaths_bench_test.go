@@ -173,10 +173,10 @@ func BenchmarkHTTPHotPaths(b *testing.B) {
 		b.Cleanup(transport.CloseIdleConnections)
 		client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 		for _, request := range requests {
-			for _, encoding := range []string{"identity", "gzip"} {
+			for _, acceptEncoding := range []string{"identity", "gzip"} {
 				for _, clients := range []int{1, 8} {
-					b.Run(fmt.Sprintf("%s/K%d/%s/C%d", request.name, k, encoding, clients), func(b *testing.B) {
-						benchHTTPHotPath(b, client, server.URL, request, encoding, clients)
+					b.Run(fmt.Sprintf("%s/K%d/accept=%s/C%d", request.name, k, acceptEncoding, clients), func(b *testing.B) {
+						benchHTTPHotPath(b, client, server.URL, request, acceptEncoding, clients)
 					})
 				}
 			}
@@ -184,7 +184,7 @@ func BenchmarkHTTPHotPaths(b *testing.B) {
 	}
 }
 
-func benchHTTPHotPath(b *testing.B, client *http.Client, baseURL string, request hotPathRequest, encoding string, clients int) {
+func benchHTTPHotPath(b *testing.B, client *http.Client, baseURL string, request hotPathRequest, acceptEncoding string, clients int) {
 	call := func(enc string) (*http.Response, error) {
 		req, err := http.NewRequest(request.method, baseURL+request.path, strings.NewReader(request.body))
 		if err != nil {
@@ -209,6 +209,24 @@ func benchHTTPHotPath(b *testing.B, client *http.Client, baseURL string, request
 		b.Fatalf("%s: status=%d items=%d want=%d code=%s decode=%v", request.path, warm.StatusCode, len(body.Items), request.items, body.Code, decodeErr)
 	}
 
+	// The request header describes the client's capabilities. Measure the
+	// server-selected encoding independently so a gzip-capable client can
+	// also benchmark a server that sends identity.
+	negotiated, err := call(acceptEncoding)
+	if err != nil {
+		b.Fatal(err)
+	}
+	responseEncoding := negotiated.Header.Get("Content-Encoding")
+	_, readErr := io.Copy(io.Discard, negotiated.Body)
+	negotiated.Body.Close()
+	if negotiated.StatusCode != http.StatusOK || readErr != nil {
+		b.Fatalf("%s: status=%d read=%v", request.path, negotiated.StatusCode, readErr)
+	}
+	var gzipResponse float64
+	if responseEncoding == "gzip" {
+		gzipResponse = 1
+	}
+
 	latencies := make([]time.Duration, b.N)
 	var bytes atomic.Int64
 	var next atomic.Int64
@@ -223,7 +241,7 @@ func benchHTTPHotPath(b *testing.B, client *http.Client, baseURL string, request
 					return
 				}
 				start := time.Now()
-				response, err := call(encoding)
+				response, err := call(acceptEncoding)
 				if err != nil {
 					b.Error(err)
 					return
@@ -247,6 +265,7 @@ func benchHTTPHotPath(b *testing.B, client *http.Client, baseURL string, request
 	b.ReportMetric(float64(p50)/float64(time.Microsecond), "p50-us/op")
 	b.ReportMetric(float64(p95)/float64(time.Microsecond), "p95-us/op")
 	b.ReportMetric(wire, "wire-B/op")
+	b.ReportMetric(gzipResponse, "gzip/warmup")
 	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "req/s")
 	b.ReportMetric(30+wire/2500+float64(p50)/float64(time.Millisecond), "wan-p50-ms/op")
 }
