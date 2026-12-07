@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -226,6 +227,43 @@ func TestControlPlaneFanOut(t *testing.T) {
 	})
 }
 
+type batchedControlPlane struct {
+	*latentControlPlane
+	batches int
+}
+
+func (c *batchedControlPlane) AuthorizeAndRoute(_ context.Context, _ corpus.Scope, ids []string) ([]content.Generation, []error, error) {
+	c.batches++
+	generations := make([]content.Generation, len(ids))
+	for i, id := range ids {
+		generations[i] = c.generation(id)
+	}
+	return generations, make([]error, len(ids)), nil
+}
+
+func TestSearchBatchRoutingPreservesRankerInputs(t *testing.T) {
+	cp := &latentControlPlane{evaluation: true}
+	q := retrieval.Request{Query: "lanterne", CorpusIDs: []string{"c2", "c1", "c0"}}
+	separateRanker := &scriptedRanker{answer: passthrough}
+	if _, err := controlPlaneService(cp, separateRanker).Search(t.Context(), searchScope, q); err != nil {
+		t.Fatal(err)
+	}
+	batchRanker := &scriptedRanker{answer: passthrough}
+	batchCP := &batchedControlPlane{latentControlPlane: &latentControlPlane{evaluation: true}}
+	s := controlPlaneService(batchCP.latentControlPlane, batchRanker)
+	s.Routing = batchCP
+	if _, err := s.Search(t.Context(), searchScope, q); err != nil {
+		t.Fatal(err)
+	}
+	if batchCP.batches != 1 || batchCP.authorizations.Load() != 0 || batchCP.generations.Load() != 0 {
+		t.Fatalf("batch routing made %d batched, %d authorization and %d generation calls", batchCP.batches, batchCP.authorizations.Load(), batchCP.generations.Load())
+	}
+	if len(batchRanker.sent) == 0 || !reflect.DeepEqual(batchRanker.sent[0].Spaces, separateRanker.sent[0].Spaces) ||
+		!slices.Equal(batchRanker.sent[0].Scope.CorpusIDs, q.CorpusIDs) {
+		t.Fatalf("batch routing changed the ordered Corpus and space inputs to the ranker: %+v", batchRanker.sent)
+	}
+}
+
 // principalProjection records the principals each keyword query ran under.
 type principalProjection struct {
 	*rebuildProjection
@@ -446,4 +484,38 @@ func benchmarkOrchestration(b *testing.B, latency time.Duration, n int, warm boo
 
 func (slowRefusal) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
 	return nil, content.ErrInvalid
+}
+
+type searchRoutingBatch struct {
+	retrieval.Routing
+	read func(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error)
+}
+
+func (b searchRoutingBatch) AuthorizeAndRoute(ctx context.Context, scope corpus.Scope, ids []string) ([]content.Generation, []error, error) {
+	return b.read(ctx, scope, ids)
+}
+
+func TestSearchBatchRoutingErrorContract(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"forbidden", corpus.ErrForbidden, corpus.ErrForbidden},
+		{"archived", corpus.ErrArchived, corpus.ErrArchived},
+		{"storage", errors.New("storage error"), retrieval.ErrUnavailable},
+		{"context", context.DeadlineExceeded, retrieval.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ranker := &scriptedRanker{answer: passthrough}
+			s := controlPlaneService(&latentControlPlane{}, ranker)
+			s.Routing = searchRoutingBatch{read: func(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error) {
+				return nil, nil, tc.err
+			}}
+			_, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "harbor", CorpusIDs: []string{"c1"}})
+			if err != tc.want || len(ranker.sent) != 0 {
+				t.Fatalf("Search returned %v and called the ranker %d times, want %v and zero calls", err, len(ranker.sent), tc.want)
+			}
+		})
+	}
 }

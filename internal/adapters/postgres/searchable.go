@@ -197,6 +197,61 @@ func (s ProjectionStore) Authorize(ctx context.Context, scope corpus.Scope, ids 
 	return nil
 }
 
+var _ retrieval.BatchRouting = ProjectionStore{}
+
+// AuthorizeAndRoute reads Corpus state and effective generation together.
+// Missing Corpora take precedence over archived ones, and a generation error
+// is reported only after authorization has succeeded for the entire request.
+func (s ProjectionStore) AuthorizeAndRoute(ctx context.Context, scope corpus.Scope, ids []string) ([]content.Generation, []error, error) {
+	for _, id := range ids {
+		if !scope.Contains(id) {
+			return nil, nil, corpus.ErrForbidden
+		}
+	}
+	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT c.id,c.archived,
+ COALESCE(g.id,''),COALESCE(g.collection,''),COALESCE(g.profile_version,''),COALESCE(g.space_id,''),
+ COALESCE(g.source_namespace_projected,false),g.spaces,COALESCE(g.spaces_projected,false),
+ COALESCE(g.metadata_projected,false),COALESCE(g.item_keywords_projected,false),
+ COALESCE(g.retrieval,c.retrieval),g.ingestion_routing,COALESCE(g.modality_projected,false)
+ FROM corpora c LEFT JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("c.organization", "c.id")+
+		` WHERE c.organization=$1 AND c.id=ANY($2::text[])`, scope.Organization, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	found := make(map[string]generationRow, len(ids))
+	var archived bool
+	for rows.Next() {
+		var id string
+		var isArchived bool
+		var row generationRow
+		if err = rows.Scan(append([]any{&id, &isArchived}, row.targets()...)...); err != nil {
+			return nil, nil, err
+		}
+		found[id] = row
+		archived = archived || isArchived
+	}
+	if err = rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	if len(found) != len(ids) {
+		return nil, nil, corpus.ErrForbidden
+	}
+	if archived {
+		return nil, nil, corpus.ErrArchived
+	}
+	generations, errs := make([]content.Generation, len(ids)), make([]error, len(ids))
+	for i, id := range ids {
+		row := found[id]
+		if row.g.ID == "" {
+			errs[i] = pgx.ErrNoRows
+			continue
+		}
+		generations[i], errs[i] = row.decode()
+	}
+	return generations, errs, nil
+}
+
 // ErrGenerationChanged means routing moved while work targeted an older
 // generation; the caller retries against the current route.
 var ErrGenerationChanged = errors.New("projection generation changed")

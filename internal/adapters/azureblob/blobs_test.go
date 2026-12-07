@@ -1,0 +1,70 @@
+package azureblob
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
+)
+
+type storedVersion struct{ content.StoredVersion }
+
+func (s storedVersion) Version(context.Context, string, string, string) (content.StoredVersion, error) {
+	return s.StoredVersion, nil
+}
+
+func TestVersionRejectsCorruptAzureBlobBeforeCacheAdmission(t *testing.T) {
+	const text = "genuine"
+	manifest, err := json.Marshal(content.Manifest{Kind: "manifest", Parts: []content.Part{{
+		Key: "body", Role: "body", Content: content.Text{Kind: "text", Text: text},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var textGets atomic.Int32
+	store, err := newStore(Config{Endpoint: "https://example.test", Container: "objects"}, emulatorCredential{},
+		testRoundTripper(func(req *http.Request) (*http.Response, error) {
+			data := string(manifest)
+			if req.URL.Path == "/objects/text" {
+				if textGets.Add(1) <= 2 {
+					data = "forged!"
+				} else {
+					data = text
+				}
+			}
+			return &http.Response{StatusCode: http.StatusOK, Request: req,
+				Header: http.Header{"Content-Length": {strconv.Itoa(len(data))}}, Body: io.NopCloser(strings.NewReader(data))}, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := content.StoredVersion{RecordID: "record", ID: "version", CorpusID: "corpus",
+		TextBlob:     content.Blob{Key: "text", SHA256: content.Hash([]byte(text)), Size: int64(len(text))},
+		ManifestBlob: content.Blob{Key: "manifest", SHA256: content.Hash(manifest), Size: int64(len(manifest))}}
+	svc := content.Service{Versions: storedVersion{v}, Blobs: store, BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}
+	scope := corpus.Scope{Organization: "org", Actions: []string{"content:read"}, Corpora: []string{"corpus"}}
+	for range 2 {
+		if got, err := svc.Version(t.Context(), scope, "record", "version"); !errors.Is(err, content.ErrArtifactCorrupt) || got.ID != "" {
+			t.Fatalf("corrupt Azure response returned Version %q and error %v", got.ID, err)
+		}
+		if n := svc.BlobCache.Stats().Entries; n != 1 {
+			t.Fatalf("cache holds %d blobs, want only the valid manifest", n)
+		}
+	}
+	for range 2 {
+		if got, err := svc.Version(t.Context(), scope, "record", "version"); err != nil || content.NormalizedText(got.Manifest) != text {
+			t.Fatalf("verified retry returned Version %+v and error %v", got, err)
+		}
+	}
+	if n := textGets.Load(); n != 3 {
+		t.Fatalf("made %d text GETs, want two corrupt reads and one verified cache fill", n)
+	}
+}

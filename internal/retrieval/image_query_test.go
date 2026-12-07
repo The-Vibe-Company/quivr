@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -366,5 +367,62 @@ func TestImageQueryNeverRanksInEvaluationSpaces(t *testing.T) {
 	}
 	if got := s.events.list(); slices.Contains(got, "image:org/"+imageEvaluationSpace+"/query-img") {
 		t.Fatalf("events = %v: the evaluation space encoded the query", got)
+	}
+}
+
+type gatedQueryBlobs struct {
+	content.BlobSource
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b gatedQueryBlobs) VerifiedBlob(ctx context.Context, org, id string) (content.VerifiedBlob, error) {
+	close(b.started)
+	<-b.release
+	return b.BlobSource.VerifiedBlob(ctx, org, id)
+}
+
+func TestImageQueryVerificationOverlapsBatchRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, blobID string
+		routeErr     error
+	}{
+		{"authorized", "query-img", nil},
+		{"archived wins over invalid blob", "missing", corpus.ErrArchived},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newImageSearch(">=0.23.0 <0.24.0", true)
+				base := s.svc.Routing
+				routeStarted, blobStarted, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				s.svc.Routing = searchRoutingBatch{Routing: base, read: func(ctx context.Context, scope corpus.Scope, ids []string) ([]content.Generation, []error, error) {
+					close(routeStarted)
+					<-release
+					if tc.routeErr != nil {
+						return nil, nil, tc.routeErr
+					}
+					g, err := base.Generation(ctx, scope.Organization, ids[0])
+					return []content.Generation{g}, []error{err}, nil
+				}}
+				s.svc.Content.BlobSource = gatedQueryBlobs{s.svc.Content.BlobSource, blobStarted, release}
+				done := make(chan error, 1)
+				go func() {
+					_, err := s.svc.Search(t.Context(), searchScope, retrieval.Request{QueryBlobID: tc.blobID, CorpusIDs: []string{"corpus"}, Limit: 5})
+					done <- err
+				}()
+				synctest.Wait()
+				for _, started := range []chan struct{}{routeStarted, blobStarted} {
+					select {
+					case <-started:
+					default:
+						t.Error("routing and Blob verification did not overlap")
+					}
+				}
+				close(release)
+				if err := <-done; err != tc.routeErr {
+					t.Fatalf("Search returned %v, want %v", err, tc.routeErr)
+				}
+			})
+		})
 	}
 }

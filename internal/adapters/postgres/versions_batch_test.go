@@ -96,18 +96,16 @@ func TestVersionsByIDMatchesVersion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := statements.n.Load()
+			acquires := pool.Stat().AcquireCount()
 			got, err := f.stores.VersionsByID(tc.ctx, f.org, refs)
 			if err != nil {
 				t.Fatal(err)
 			}
-			// One statement finds the Versions; a pipelined batch of two reads
-			// the diagnostics of those found.
-			want := int64(3)
-			if len(got) == 0 {
-				want = 1
+			if n := statements.n.Load() - before; n != 3 {
+				t.Fatalf("VersionsByID sent %d statements, want 3", n)
 			}
-			if n := statements.n.Load() - before; n != want {
-				t.Fatalf("VersionsByID found %d Versions with %d statements, want %d", len(got), n, want)
+			if n := pool.Stat().AcquireCount() - acquires; n != 1 {
+				t.Fatalf("VersionsByID acquired %d connections, want 1", n)
 			}
 			seen := 0
 			for _, ref := range refs {
@@ -222,9 +220,9 @@ func TestLookupMatchesSingleReads(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before := statements.n.Load()
 			got := service.Lookup(tc.ctx, tc.scope, entries)
-			// One Record, three Version and one Corpus statement.
-			if n := statements.n.Load() - before; n > 5 {
-				t.Fatalf("Lookup of %d entries sent %d statements, want at most 5", len(entries), n)
+			// The Record statement also returns Corpus visibility.
+			if n := statements.n.Load() - before; n > 4 {
+				t.Fatalf("Lookup of %d entries sent %d statements, want at most 4", len(entries), n)
 			}
 			for i, e := range entries {
 				record, err := service.Record(tc.ctx, tc.scope, e.RecordID)
@@ -243,6 +241,21 @@ func TestLookupMatchesSingleReads(t *testing.T) {
 			}
 		})
 	}
+	if _, err := pool.Exec(ctx, "UPDATE corpora SET archived=true WHERE organization=$1 AND id=$2", f.org, f.corpusID); err != nil {
+		t.Fatal(err)
+	}
+	service.BlobCache = content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)
+	before := f.objects.reads.Load()
+	scope := corpus.Scope{Organization: f.org, Actions: []string{"content:read"}, Corpora: []string{f.corpusID}}
+	for i, got := range service.Lookup(ctx, scope, entries) {
+		if !errors.Is(got.Err, corpus.ErrNotFound) || got.Record.ID != "" || got.Version != nil {
+			t.Fatalf("archived entry %d leaked content: %+v", i, got)
+		}
+	}
+	if n := f.objects.reads.Load() - before; n != 0 {
+		t.Fatalf("archived lookup made %d Blob reads", n)
+	}
+
 }
 
 // unbatchedRecords and unbatchedVersions hide the batched reads, as a store
@@ -314,5 +327,60 @@ func TestVersionsByIDIsolatesUndecodableVersions(t *testing.T) {
 	}
 	if got[refs[1]].Err == nil {
 		t.Fatal("the undecodable Version read without error")
+	}
+}
+
+func TestAuthorizeAndRouteMatchesSingleReads(t *testing.T) {
+	ctx := t.Context()
+	pool, statements := countedPool(t, ctx)
+	f := seedCanonicalVersions(t, ctx, pool, 1)
+	scope := corpus.Scope{Organization: f.org, Actions: []string{"corpora:write"}, Corpora: []string{"*"}}
+	corpora := corpus.Service{Store: postgres.Store{Pool: pool}}
+	router := postgres.ProjectionStore{Pool: pool}
+
+	other, _, err := corpora.Create(ctx, scope, corpus.CreateInput{Key: "other", Name: "Other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := "route-" + f.org
+	if _, err := pool.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version)
+ VALUES($1,'pinned-collection','fixture-profile')`, pinned); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id)
+ VALUES($1,$2,$3)`, f.org, other.ID, pinned); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{other.ID, f.corpusID}
+	before, acquires := statements.n.Load(), pool.Stat().AcquireCount()
+	got, routeErrs, err := router.AuthorizeAndRoute(ctx, scope, ids)
+	if err != nil || len(got) != len(ids) || len(routeErrs) != len(ids) {
+		t.Fatalf("batch routing returned %d generations, %v route errors and %v", len(got), routeErrs, err)
+	}
+	if statements.n.Load()-before != 1 || pool.Stat().AcquireCount()-acquires != 1 {
+		t.Fatalf("routing sent %d statements with %d acquisitions", statements.n.Load()-before, pool.Stat().AcquireCount()-acquires)
+	}
+	if got[0].ID != pinned || got[1].ID == pinned {
+		t.Fatalf("want the pinned generation only for the first Corpus, got %+v", got)
+	}
+	for i, id := range ids {
+		want, err := router.Generation(ctx, f.org, id)
+		if err != nil || routeErrs[i] != nil || want.ID == "" || !reflect.DeepEqual(got[i], want) {
+			t.Fatalf("route %s: got %+v (%v), want %+v (%v)", id, got[i], routeErrs[i], want, err)
+		}
+	}
+	if _, err = pool.Exec(ctx, "UPDATE corpora SET archived=true WHERE organization=$1 AND id=$2", f.org, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ids  []string
+		want error
+	}{
+		{ids, corpus.ErrArchived},
+		{[]string{other.ID, "missing"}, corpus.ErrForbidden},
+	} {
+		if got, _, err := router.AuthorizeAndRoute(ctx, scope, tc.ids); !errors.Is(err, tc.want) || len(got) != 0 {
+			t.Fatalf("refused Corpora returned %d routes and %v, want %v", len(got), err, tc.want)
+		}
 	}
 }

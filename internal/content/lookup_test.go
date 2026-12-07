@@ -177,3 +177,33 @@ func TestVersionLargeBlobsShareResidentAndInFlightReads(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestLookupOverlapsMetadataAndContentBlobs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		objects := &countingBlobs{}
+		v := putVersion(t, objects, "corpus", "version", "canonical text")
+		provenance, err := objects.Put(t.Context(), "org", []byte(`{"producer":"example"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		extensions, err := objects.Put(t.Context(), "org", []byte(`{"example.payload":{"schema_version":"1","data":{"name":"source"}}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.ProvenanceBlob, v.ExtensionsBlob = &provenance, &extensions
+		blobs := &gatedBlobs{Blobs: objects, release: make(chan struct{})}
+		svc := Service{Blobs: blobs, Versions: &storedVersions{byID: map[string]StoredVersion{v.ID: v}},
+			RecordStore: storedRecords{v.RecordID: {ID: v.RecordID, Source: Source{CorpusID: "corpus"}}}}
+		done := make(chan []LookupResult, 1)
+		go func() {
+			done <- svc.Lookup(t.Context(), versionReadScope("org"), []LookupEntry{{RecordID: v.RecordID, VersionID: v.ID}})
+		}()
+		synctest.Wait()
+		inFlight := blobs.inFlight.Load()
+		close(blobs.release)
+		got := (<-done)[0]
+		if inFlight != 4 || got.Err != nil || got.Version == nil || got.Version.Provenance["producer"] != "example" {
+			t.Fatalf("got %d concurrent Blob reads and result %+v, want all 4 reads in one wave", inFlight, got)
+		}
+	})
+}

@@ -175,6 +175,12 @@ func (s *Store) putImmutable(ctx context.Context, b content.Blob, data []byte, m
 }
 
 func (s *Store) Read(ctx context.Context, b content.Blob) ([]byte, error) {
+	return s.ReadVerified(ctx, b)
+}
+
+// ReadVerified returns a buffered object only after the streaming verifier
+// has checked its entire size and SHA-256.
+func (s *Store) ReadVerified(ctx context.Context, b content.Blob) ([]byte, error) {
 	return s.read(ctx, b, canonicalLimit)
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -78,22 +79,16 @@ func (r *storedVersionRow) decode() (content.StoredVersion, error) {
 }
 
 func (s VersionStore) Version(ctx context.Context, org, recordID, id string) (content.StoredVersion, error) {
-	var row storedVersionRow
-	args := []any{org, recordID, id}
-	acl := visibilityPredicate(ctx, &args, "r")
-	err := s.Pool.QueryRow(ctx, `SELECT `+storedVersionSQL+` FROM record_versions v`+storedVersionJoinsSQL+` WHERE v.organization=$1 AND v.record_id=$2 AND v.id=$3`+acl, args...).Scan(row.targets()...)
-	v := row.v
-	if err == nil {
-		v, err = row.decode()
+	ref := content.VersionRef{RecordID: recordID, ID: id}
+	found, err := s.VersionsByID(ctx, org, []content.VersionRef{ref})
+	if err != nil {
+		return content.StoredVersion{}, err
 	}
-	var code string
-	if err == nil {
-		v.Availability, v.Processing, code, err = s.VersionStatus(ctx, org, id)
+	read, ok := found[ref]
+	if !ok {
+		return content.StoredVersion{}, notFound(pgx.ErrNoRows)
 	}
-	if err == nil {
-		v.Diagnostics, err = s.versionDiagnostics(ctx, org, id, v.Availability.State == "quarantined", enrichmentBlocked(v.Processing), code)
-	}
-	return v, notFound(err)
+	return read.Version, read.Err
 }
 
 // versionsByIDSQL reads, in one statement, what Version reads for many
@@ -106,16 +101,23 @@ var versionsByIDSQL = `SELECT ` + storedVersionSQL + `,
  v.enrichment_state,v.enrichment_error,
  CASE WHEN v.baseline_ready AND NOT v.quarantined AND v.enrichment_state='blocked' AND v.enrichment_error=$4 THEN ` + servedVectorsCompleteSQL + ` ELSE false END,
  v.enrichment_reason,v.quarantine
- FROM (SELECT DISTINCT * FROM unnest($2::text[],$3::text[]) AS x(record_id,id)) x
- JOIN record_versions v ON v.organization=$1 AND v.record_id=x.record_id AND v.id=x.id` + storedVersionJoinsSQL + `
- WHERE true`
+ FROM ` + versionRefsSQL + storedVersionJoinsSQL + ` WHERE true`
 
-// versionDiagnosticsByIDSQL and versionNormalizationsByIDSQL read the
-// diagnostic sources versionDiagnostics reads, for many Versions ($2) of one
-// Organization ($1) at once.
-const versionDiagnosticsByIDSQL = `SELECT version_id,diagnostic FROM ingestion_evaluations WHERE organization=$1 AND version_id=ANY($2::text[]) AND state='failed' AND diagnostic IS NOT NULL ORDER BY version_id,plugin_id,created_at`
+const versionRefsSQL = `(SELECT DISTINCT * FROM unnest($2::text[],$3::text[]) AS x(record_id,id)) x
+ JOIN record_versions v ON v.organization=$1 AND v.record_id=x.record_id AND v.id=x.id`
 
-const versionNormalizationsByIDSQL = `SELECT version_id,` + normalizationMetadataColumns + `, '{}'::jsonb, '', '', 0, NULL::jsonb FROM normalizations WHERE organization=$1 AND version_id=ANY($2::text[])`
+// Both diagnostic reads use the requested Record/Version pairs and visibility
+// predicate so the batch can be sent before the canonical rows are known.
+const diagnosticVersionIDsSQL = ` AND version_id IN (SELECT v.id FROM ` + versionRefsSQL +
+	` JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) WHERE true`
+
+const versionDiagnosticsByIDSQL = `SELECT version_id,diagnostic FROM ingestion_evaluations WHERE organization=$1 AND state='failed' AND diagnostic IS NOT NULL`
+
+// These columns are sufficient for Normalized.Diagnostics. In particular,
+// diagnostics do not decode normalization artifacts or their metadata.
+const versionNormalizationsByIDSQL = `SELECT version_id,outcome,plugin_id,plugin_version,contribution,invocation_id,
+ failure_code,failure_message,failure_retryable,coalesce(failure_plan,''),coalesce(conflict_invocation_id,'')
+ FROM normalizations WHERE organization=$1`
 
 var _ interface {
 	VersionsByID(context.Context, string, []content.VersionRef) (map[content.VersionRef]content.VersionRead, error)
@@ -132,12 +134,9 @@ type batchedVersion struct {
 	err     error
 }
 
-// VersionsByID reads many Versions of one Organization, each exactly as
-// Version reads it, in two round trips whatever their number: one statement
-// for their canonical and status columns, then one pipelined batch for their
-// evaluation diagnostics and normalizations. A Version that is absent, not of
-// its named Record, or not visible is omitted; one whose stored JSON does not
-// decode fails alone, with the error Version fails with.
+// VersionsByID pipelines canonical metadata and both diagnostic reads in one
+// batch. Missing or invisible Versions are omitted, and decoding errors are
+// returned per Version.
 func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []content.VersionRef) (map[content.VersionRef]content.VersionRead, error) {
 	out := make(map[content.VersionRef]content.VersionRead, len(refs))
 	if len(refs) == 0 {
@@ -149,74 +148,44 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 	}
 	args := []any{org, recordIDs, ids, content.CodeRebuildRequired}
 	acl := visibilityPredicate(ctx, &args, "r")
-	found, err := s.scanVersionsByID(ctx, versionsByIDSQL+acl, args)
-	if err != nil {
-		return nil, err
-	}
-	if len(found) == 0 {
-		return out, nil
-	}
-	// A Version ID names one Version of an Organization; its diagnostic
-	// sources are keyed by it alone, as versionDiagnostics reads them. Like
-	// Version's single-row read, the first row of a Version wins.
-	byID := make(map[string]*batchedVersion, len(found))
-	foundIDs := make([]string, 0, len(found))
-	unique := found[:0]
-	for _, f := range found {
-		if byID[f.ref.ID] != nil {
-			continue
-		}
-		byID[f.ref.ID] = f
-		unique = append(unique, f)
-		// An undecodable Version fails alone: its diagnostics are not read.
-		if f.err == nil {
-			foundIDs = append(foundIDs, f.ref.ID)
-		}
-	}
-	found = unique
+	diagArgs := []any{org, recordIDs, ids}
+	diagACL := visibilityPredicate(ctx, &diagArgs, "r")
+	diagFilter := diagnosticVersionIDsSQL + diagACL + ")"
+	byID := make(map[string]*batchedVersion, len(refs))
 	batch := &pgx.Batch{}
-	batch.Queue(versionDiagnosticsByIDSQL, org, foundIDs).Query(func(rows pgx.Rows) error {
+	batch.Queue(versionsByIDSQL+acl, args...).Query(func(rows pgx.Rows) error {
+		return scanVersionsByID(rows, byID)
+	})
+	batch.Queue(versionDiagnosticsByIDSQL+diagFilter+" ORDER BY version_id,plugin_id,created_at", diagArgs...).Query(func(rows pgx.Rows) error {
 		for rows.Next() {
 			var id string
 			var raw []byte
 			if err := rows.Scan(&id, &raw); err != nil {
 				return err
 			}
-			if f := byID[id]; f != nil {
+			if f := byID[id]; f != nil && f.err == nil {
 				f.sources.evaluations = append(f.sources.evaluations, raw)
 			}
 		}
 		return rows.Err()
 	})
-	normalizations := NormalizationStore{Pool: s.Pool}
-	batch.Queue(versionNormalizationsByIDSQL, org, foundIDs).Query(func(rows pgx.Rows) error {
-		for rows.Next() {
-			var id string
-			n, err := normalizations.scanNormalization(ctx, keyedRow{rows, &id})
-			if err != nil {
-				return err
-			}
-			if f := byID[id]; f != nil {
-				f.sources.normalization = &n
-			}
-		}
-		return rows.Err()
+	batch.Queue(versionNormalizationsByIDSQL+diagFilter, diagArgs...).Query(func(rows pgx.Rows) error {
+		return scanVersionNormalizations(rows, rows.Conn().TypeMap(), byID)
 	})
-	if len(foundIDs) > 0 {
-		if err = s.Pool.SendBatch(ctx, batch).Close(); err != nil {
-			return nil, err
-		}
+	if err := s.Pool.SendBatch(ctx, batch).Close(); err != nil {
+		return nil, err
 	}
-	for _, f := range found {
+	for _, f := range byID {
 		if f.err != nil {
-			out[f.ref] = content.VersionRead{Err: f.err}
+			out[f.ref] = content.VersionRead{Version: f.v, Err: f.err}
 			continue
 		}
 		v := f.v
 		var code string
 		v.Availability, v.Processing, code = f.status.status()
+		var err error
 		if v.Diagnostics, err = f.sources.diagnostics(v.Availability.State == "quarantined", enrichmentBlocked(v.Processing), code); err != nil {
-			out[f.ref] = content.VersionRead{Err: err}
+			out[f.ref] = content.VersionRead{Version: v, Err: err}
 			continue
 		}
 		out[f.ref] = content.VersionRead{Version: v}
@@ -224,37 +193,56 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 	return out, nil
 }
 
-// scanVersionsByID runs a versionsByIDSQL statement and scans its rows.
-func (s VersionStore) scanVersionsByID(ctx context.Context, sql string, args []any) ([]*batchedVersion, error) {
-	rows, err := s.Pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
+// Decode directly from the row buffers. Rows.Scan closes the shared result on
+// a conversion failure, which would discard diagnostics for later Versions.
+func scanVersionNormalizations(rows pgx.Rows, types *pgtype.Map, byID map[string]*batchedVersion) error {
+	fields := rows.FieldDescriptions()
+	for rows.Next() {
+		values := rows.RawValues()
+		var id string
+		if err := types.Scan(fields[0].DataTypeOID, fields[0].Format, values[0], &id); err != nil {
+			return err
+		}
+		f := byID[id]
+		if f == nil || f.err != nil {
+			continue
+		}
+		var n content.Normalized
+		var failure content.NormalizationFailure
+		var conflict content.NormalizationConflict
+		p := &n.Provenance
+		if err := pgx.ScanRow(types, fields, values, nil, &n.Outcome, &p.PluginID, &p.PluginVersion, &p.Contribution, &p.InvocationID,
+			&failure.Code, &failure.Message, &failure.Retryable, &failure.Plan, &conflict.InvocationID); err != nil {
+			f.err = err
+			continue
+		}
+		if failure.Code != "" {
+			n.Failure = &failure
+		}
+		if conflict.InvocationID != "" {
+			n.Conflict = &conflict
+		}
+		f.sources.normalization = &n
 	}
-	defer rows.Close()
-	var out []*batchedVersion
+	return rows.Err()
+}
+
+func scanVersionsByID(rows pgx.Rows, byID map[string]*batchedVersion) error {
 	for rows.Next() {
 		f := &batchedVersion{}
 		var row storedVersionRow
 		st := &f.status
-		if err = rows.Scan(append(row.targets(), &st.baseline, &st.quarantined, &st.withdrawn, &st.current, &st.processing, &st.errorCode, &st.enrichmentState, &st.enrichmentError, &st.servedComplete, &f.sources.enrichmentReason, &f.sources.quarantine)...); err != nil {
-			return nil, err
+		if err := rows.Scan(append(row.targets(), &st.baseline, &st.quarantined, &st.withdrawn, &st.current, &st.processing, &st.errorCode, &st.enrichmentState, &st.enrichmentError, &st.servedComplete, &f.sources.enrichmentReason, &f.sources.quarantine)...); err != nil {
+			return err
+		}
+		if byID[row.v.ID] != nil {
+			continue
 		}
 		f.ref = content.VersionRef{RecordID: row.v.RecordID, ID: row.v.ID}
 		f.v, f.err = row.decode()
-		out = append(out, f)
+		byID[f.ref.ID] = f
 	}
-	return out, rows.Err()
-}
-
-// keyedRow scans a row whose first column is a key into key, and the rest
-// into the targets a single-row scanner passes.
-type keyedRow struct {
-	rows pgx.Rows
-	key  *string
-}
-
-func (r keyedRow) Scan(dest ...any) error {
-	return r.rows.Scan(append([]any{r.key}, dest...)...)
+	return rows.Err()
 }
 
 // canonicalVersionsSQL reads the canonical columns of many Versions of one
@@ -303,52 +291,6 @@ func (s VersionStore) CanonicalVersions(ctx context.Context, org string, version
 		out = append(out, decoded)
 	}
 	return out, rows.Err()
-}
-
-// versionDiagnostics explains a Version: its structured quarantine reason
-// (or, for quarantines that predate it, its code) or the reason its
-// enrichment stopped with, then the failure a normalizer fallback records and
-// a recorded normalizer conflict.
-func (s VersionStore) versionDiagnostics(ctx context.Context, org, id string, quarantined, enrichmentStopped bool, code string) ([]content.Diagnostic, error) {
-	var src diagnosticSources
-	rows, err := s.Pool.Query(ctx, `SELECT diagnostic FROM ingestion_evaluations WHERE organization=$1 AND version_id=$2 AND state='failed' AND diagnostic IS NOT NULL ORDER BY plugin_id,created_at`, org, id)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var raw []byte
-		if err = rows.Scan(&raw); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		src.evaluations = append(src.evaluations, raw)
-	}
-	rows.Close()
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	if enrichmentStopped {
-		if err := s.Pool.QueryRow(ctx, `SELECT enrichment_reason FROM record_versions WHERE organization=$1 AND id=$2`, org, id).Scan(&src.enrichmentReason); err != nil {
-			return nil, err
-		}
-	}
-	if quarantined {
-		if err := s.Pool.QueryRow(ctx, `SELECT quarantine FROM record_versions WHERE organization=$1 AND id=$2`, org, id).Scan(&src.quarantine); err != nil {
-			return nil, err
-		}
-	}
-	n, found, err := (NormalizationStore{Pool: s.Pool}).diagnosticNormalization(ctx, org, id)
-	if err != nil {
-		out, derr := src.diagnostics(quarantined, enrichmentStopped, code)
-		if derr != nil {
-			return nil, derr
-		}
-		return out, err
-	}
-	if found {
-		src.normalization = &n
-	}
-	return src.diagnostics(quarantined, enrichmentStopped, code)
 }
 
 // diagnosticSources holds the stored facts a Version's diagnostics derive

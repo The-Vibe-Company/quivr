@@ -230,6 +230,13 @@ type Routing interface {
 	Authorize(context.Context, corpus.Scope, []string) error
 	Generation(ctx context.Context, org, corpusID string) (content.Generation, error)
 }
+
+// BatchRouting authorizes the entire request and returns generations and
+// generation errors in Corpus request order, from one snapshot.
+type BatchRouting interface {
+	AuthorizeAndRoute(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error)
+}
+
 type Projection interface {
 	content.ProjectionWriter
 	Search(context.Context, []Route, corpus.Scope, Request) ([]content.Candidate, error)
@@ -355,6 +362,61 @@ func (s Service) PrepareIndex(ctx context.Context, org string, v content.Version
 	return g, err
 }
 
+func (s Service) authorizeAndRoute(ctx context.Context, scope corpus.Scope, q Request) (generations []content.Generation, errs []error, queryBlob content.VerifiedBlob, authorized bool, err error) {
+	readQueryBlob := func(ctx context.Context) error {
+		if q.QueryBlobID == "" {
+			return nil
+		}
+		var err error
+		queryBlob, err = s.verifyQueryBlob(ctx, scope.Organization, q.QueryBlobID)
+		return err
+	}
+	if batch, ok := s.Routing.(BatchRouting); ok {
+		route := func(ctx context.Context) error {
+			var routeErr error
+			generations, errs, routeErr = batch.AuthorizeAndRoute(ctx, scope, q.CorpusIDs)
+			switch {
+			case errors.Is(routeErr, corpus.ErrForbidden), errors.Is(routeErr, corpus.ErrArchived):
+				return routeErr
+			case routeErr != nil:
+				return unavailable(routeErr)
+			case len(generations) != len(q.CorpusIDs) || len(errs) != len(q.CorpusIDs):
+				return ErrUnavailable
+			}
+			authorized = true
+			return nil
+		}
+		if q.QueryBlobID == "" {
+			err = guard(ctx, "routing.batch", func() error { return route(ctx) })
+			return
+		}
+		// Verification reads an Organization-scoped descriptor. Authorization
+		// still decides whether the descriptor or its error can be used.
+		blobErrs, routeErr := readEachBeside(ctx, "routing.batch", route, 1, "routing.query_blob", func(ctx context.Context, _ int) error {
+			return readQueryBlob(ctx)
+		})
+		err = routeErr
+		if err == nil {
+			err = blobErrs[0]
+		}
+		return
+	}
+	// Keep authorization and the query Blob ahead of route errors. Stores
+	// with separate reads can overlap them while preserving request order.
+	generations = make([]content.Generation, len(q.CorpusIDs))
+	errs, err = readEachBeside(ctx, "routing.authorize", func(ctx context.Context) error {
+		if err := s.Routing.Authorize(ctx, scope, q.CorpusIDs); err != nil {
+			return err
+		}
+		authorized = true
+		return readQueryBlob(ctx)
+	}, len(q.CorpusIDs), "routing.generation", func(ctx context.Context, i int) (err error) {
+		generations[i], err = s.Routing.Generation(ctx, scope.Organization, q.CorpusIDs[i])
+		return err
+	})
+	return
+}
+
 // Search validates and authorizes a search, routes each Corpus to its
 // generation, and lets the pinned retrieval plugin rank it from the
 // candidates the engine serves (rank).
@@ -440,29 +502,7 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		return out, err
 	}
 	started := time.Now()
-	// Authorization and each Corpus's routing are independent reads of the
-	// caller's Organization, so they share one round trip. No route is judged
-	// or used unless authorization, then the query Blob, passed: a refusal
-	// cancels the routing reads and decides the error. The routes are judged
-	// in request order, so the lowest failing Corpus decides the error.
-	authorized := false
-	var queryBlob content.VerifiedBlob
-	generations := make([]content.Generation, len(q.CorpusIDs))
-	errs, leadErr := readEachBeside(ctx, "routing.authorize", func(ctx context.Context) error {
-		if err := s.Routing.Authorize(ctx, scope, q.CorpusIDs); err != nil {
-			return err
-		}
-		authorized = true
-		if q.QueryBlobID == "" {
-			return nil
-		}
-		var err error
-		queryBlob, err = s.verifyQueryBlob(ctx, scope.Organization, q.QueryBlobID)
-		return err
-	}, len(q.CorpusIDs), "routing.generation", func(ctx context.Context, i int) (err error) {
-		generations[i], err = s.Routing.Generation(ctx, scope.Organization, q.CorpusIDs[i])
-		return err
-	})
+	generations, errs, queryBlob, authorized, leadErr := s.authorizeAndRoute(ctx, scope, q)
 	if leadErr != nil {
 		if !authorized {
 			elapsed := time.Since(started)
