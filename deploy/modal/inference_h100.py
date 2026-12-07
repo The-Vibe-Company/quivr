@@ -87,6 +87,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sys
 import time
 
@@ -267,18 +268,56 @@ def _local_files(image):
 
 
 app = modal.App('quivr-inference')
-_gpu_image = (modal.Image.debian_slim(python_version='3.12')
-              .pip_install('torch==2.8.0', 'torchvision==0.23.0', index_url='https://download.pytorch.org/whl/cu126')
-              .pip_install('sentence-transformers==6.1.0', 'transformers==5.19.0',
-                           'sentencepiece==0.2.1', 'pillow==13.0.0'))
+_cu126_index = 'https://download.pytorch.org/whl/cu126'
+# The official FA3 wheel requires Torch >=2.9. Keep its TorchVision and TorchAO builds aligned.
+_torch_version, _vision_version, _torchao_version = (
+    ('2.9.1+cu126', '0.24.1+cu126', '0.15.0+cu126') if RERANKER_ATTN == 'fa3'
+    else ('2.8.0+cu126', '0.23.0+cu126', '0.13.0+cu126')
+)
+_gpu_packages = [
+    f'torch=={_torch_version}', f'torchvision=={_vision_version}',
+    'sentence-transformers==6.1.0', 'transformers==5.19.0', 'sentencepiece==0.2.1', 'pillow==13.0.0',
+]
+_abi_checks = [
+    'import torch, torchvision, transformers, sentence_transformers',
+    'from transformers import PreTrainedModel',
+    f'assert torch.__version__ == {_torch_version!r}, torch.__version__',
+    f'assert torchvision.__version__ == {_vision_version!r}, torchvision.__version__',
+]
 if RERANKER_QUANT == 'fp8':
-    _gpu_image = _gpu_image.pip_install('torchao==0.13.0')
+    _gpu_packages.append(f'torchao=={_torchao_version}')
+    _abi_checks.extend([
+        'import torchao',
+        'from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerTensor, quantize_',
+        # TorchAO can swallow native extension load errors.
+        'from pathlib import Path',
+        'libraries = {str(path.resolve()) for path in Path(torchao.__file__).parent.glob("_C*.so")}',
+        'assert libraries and libraries <= torch.ops.loaded_libraries, "TorchAO native libraries failed to load"',
+    ])
 if RERANKER_ATTN == 'fa2':
-    _gpu_image = _gpu_image.pip_install('flash-attn==2.8.3', extra_options='--no-build-isolation')
+    # Use the upstream binary for Python 3.12, Torch 2.8 (C++11 ABI), and CUDA 12.
+    _gpu_packages.append(
+        'flash-attn @ https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/'
+        'flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl'
+        '#sha256=f25da18657a87fc83dc1bfb8b7751b82246e9db355510226b674fd437c34b5fb'
+    )
+    _abi_checks.append('import flash_attn')
 elif RERANKER_ATTN == 'fa3':
-    _gpu_image = _gpu_image.pip_install('kernels==0.10.2', 'flash-attn-3',
-                                        index_url='https://download.pytorch.org/whl/cu126',
-                                        extra_index_url='https://pypi.org/simple')
+    # The wheel ships the native interface Transformers imports, so it works offline.
+    _gpu_packages.append(
+        f'flash-attn-3 @ {_cu126_index}/flash_attn_3-3.0.1-cp310-abi3-manylinux_2_28_x86_64.whl'
+        '#sha256=ad5a4df356a786e817dd2ba2e63bb6406dc13d1695fae0b6ba090b8968832ad9'
+    )
+    _abi_checks.extend([
+        'import flash_attn_interface',
+        'from flash_attn_interface import flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache',
+    ])
+_gpu_image = (
+    modal.Image.debian_slim(python_version='3.12')
+    # Resolve the optional wheels together with both explicit Torch-family pins.
+    .pip_install(*_gpu_packages, extra_index_url=_cu126_index)
+    .run_commands(f'HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -c {shlex.quote("; ".join(_abi_checks))}')
+)
 gpu_image = (
     _local_files(_gpu_image)
     .env({'HF_HOME': '/opt/huggingface', 'HF_HUB_DISABLE_TELEMETRY': '1', 'TOKENIZERS_PARALLELISM': 'false'})
@@ -737,7 +776,7 @@ class Inference:
             reranker_kwargs['attn_implementation'] = attn_impl
         self.reranker = AutoModelForCausalLM.from_pretrained('/models/reranker', **reranker_kwargs).to('cuda').eval()
         if RERANKER_QUANT == 'fp8':
-            # torchao==0.13.0 PerTensor() (NEVER PerRow(), which caused NaNs on 88.3% of Qwen3-VL pairs
+            # Use PerTensor() (NEVER PerRow(), which caused NaNs on 88.3% of Qwen3-VL pairs
             # and under torch.compile(Qwen3-Reranker-4B) in live 1x H100 bakeoff).
             from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerTensor, quantize_
             quantize_(self.reranker, Float8DynamicActivationFloat8WeightConfig(granularity=PerTensor()),
