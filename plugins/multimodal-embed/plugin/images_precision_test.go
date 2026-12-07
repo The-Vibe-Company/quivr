@@ -9,7 +9,6 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"image/png"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -292,9 +291,9 @@ func TestImageCropsDecodeWebPAndHonourExifOrientation(t *testing.T) {
 	}
 	h := imageHandler(t, c, nil)
 	webpBytes := solidWebP(200, 100, color.RGBA{R: 10, G: 200, B: 30, A: 255})
-	// Orientation 6 puts red above blue. This frame is large enough for
-	// the upright crops to require downsampling.
-	rotated := exifJPEG(t, halvesImage(960, 640), 6, binary.BigEndian)
+	// Stored 200x100, left red / right blue; orientation 6 shows it 100x200
+	// with red on top and blue at the bottom.
+	rotated := exifJPEG(t, halvesImage(200, 100), 6, binary.BigEndian)
 	req := ingestRequest(c, "", false)
 	req.Parts = []quivrplugin.IngestPart{}
 	req.Spaces = []string{c.spaceID()}
@@ -327,37 +326,11 @@ func TestImageCropsDecodeWebPAndHonourExifOrientation(t *testing.T) {
 	isRed := func(c color.Color) bool { r, _, b, _ := c.RGBA(); return r > 2*b }
 	isBlue := func(c color.Color) bool { r, _, b, _ := c.RGBA(); return b > 2*r }
 	tl, bl := decodeItem(t, pure[1]), decodeItem(t, pure[3])
-	if b := tl.Bounds(); b.Dx() != 341 || b.Dy() != 512 {
-		t.Fatalf("rotated crop is %dx%d, want an upright 341x512", b.Dx(), b.Dy())
+	if b := tl.Bounds(); b.Dx() != 70 || b.Dy() != 140 {
+		t.Fatalf("rotated crop is %dx%d, want an upright 70x140", b.Dx(), b.Dy())
 	}
-	if !isRed(tl.At(170, 5)) || !isBlue(bl.At(170, 507)) {
-		t.Fatalf("rotated crops are not upright: top-left crop top %v, bottom-left crop bottom %v", tl.At(170, 5), bl.At(170, 507))
-	}
-
-	// The image service drops alpha by converting PNG to RGB. In particular,
-	// hidden red channels must survive downsampling a transparent PNG.
-	provider.mu.Lock()
-	provider.images = nil
-	provider.mu.Unlock()
-	transparent := image.NewNRGBA(image.Rect(0, 0, 960, 640))
-	for n := 0; n < len(transparent.Pix); n += 4 {
-		transparent.Pix[n] = 255
-	}
-	var encoded bytes.Buffer
-	if err := png.Encode(&encoded, transparent); err != nil {
-		t.Fatal(err)
-	}
-	req.BlobParts = []quivrplugin.IngestBlobPart{fileBlob(t, "photo-alpha", "image/png", encoded.Bytes())}
-	if got := invokeIngestion(t, h, c, "segment_and_embed", req); got.Code != 200 {
-		t.Fatalf("transparent PNG: %d %s", got.Code, got.Body)
-	}
-	pure, _ = imageItemsByKind(t, provider)
-	if len(pure) != 5 {
-		t.Fatalf("transparent PNG: %d items, want 5", len(pure))
-	}
-	alphaCrop := decodeItem(t, pure[1])
-	if alphaCrop.Bounds().Dx() != 512 || !isRed(alphaCrop.At(200, 200)) {
-		t.Fatalf("transparent PNG crop lost red when resized: %v %v", alphaCrop.Bounds(), alphaCrop.At(200, 200))
+	if !isRed(tl.At(35, 5)) || !isBlue(bl.At(35, 135)) {
+		t.Fatalf("rotated crops are not upright: top-left crop top %v, bottom-left crop bottom %v", tl.At(35, 5), bl.At(35, 135))
 	}
 }
 

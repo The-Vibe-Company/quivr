@@ -52,7 +52,7 @@ func BenchmarkQuads70CropEncoding(b *testing.B) {
 	var samples []time.Duration
 	for b.Loop() {
 		start := time.Now()
-		for n, crop := range encodeImageCrops(decoded, format, raw, "image/jpeg", quads70Crops, defaultImageMaxEdge) {
+		for n, crop := range encodeImageCrops(decoded, format, raw, "image/jpeg", quads70Crops) {
 			sizes[n] = len(crop.data)
 		}
 		samples = append(samples, time.Since(start))

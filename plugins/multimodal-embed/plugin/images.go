@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"image/png"
@@ -22,7 +21,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
-	xdraw "golang.org/x/image/draw"
 	// Registers the WebP decoder with image.Decode, so WebP crops are cut
 	// from real pixels instead of repeating the full frame.
 	_ "golang.org/x/image/webp"
@@ -411,10 +409,13 @@ func (b *jpegCropBuffer) WriteByte(v byte) error {
 func (*jpegCropBuffer) Flush() error { return nil }
 
 // cropImageBytes extracts a normalized sub-region from a decoded, upright
-// JPEG/PNG/WebP image, caps its long edge, and re-encodes it (PNG stays PNG,
-// anything else becomes JPEG). If the crop cannot be encoded within
-// maxImageBytes, it falls back to raw bytes.
-func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType string, crop imageCropSpec, maxEdge int) ([]byte, string) {
+// JPEG/PNG/WebP image and re-encodes it (PNG stays PNG, anything else becomes
+// JPEG). If decoding failed (corrupt bytes) or the crop cannot be encoded
+// within maxImageBytes, it falls back to raw bytes.
+func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType string, crop imageCropSpec) ([]byte, string) {
+	if decoded == nil {
+		return raw, mediaType
+	}
 	bounds := decoded.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w < 2 || h < 2 {
@@ -436,27 +437,15 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 		return raw, mediaType
 	}
 	rect := image.Rect(x0, y0, x1, y1)
-	isPNG := mediaType == "image/png" || format == "png"
 	var cropped image.Image
-	if edge := max(rect.Dx(), rect.Dy()); edge > maxEdge {
-		width := max(1, int(math.RoundToEven(float64(rect.Dx()*maxEdge)/float64(edge))))
-		height := max(1, int(math.RoundToEven(float64(rect.Dy()*maxEdge)/float64(edge))))
-		if isPNG {
-			// The provider converts PNG to straight RGB before resizing.
-			// A premultiplied resize would change colors near transparency.
-			if src, ok := decoded.(interface{ Opaque() bool }); !ok || !src.Opaque() {
-				decoded = opaqueCropImage{decoded}
-			}
-		}
-		cropped = resizeCrop(decoded, rect, width, height)
-	} else if si, ok := decoded.(subImager); ok {
+	if si, ok := decoded.(subImager); ok {
 		cropped = si.SubImage(rect)
 	} else {
-		dst := image.NewRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
+		dst := image.NewRGBA(image.Rect(0, 0, x1-x0, y1-y0))
 		draw.Draw(dst, dst.Bounds(), decoded, rect.Min, draw.Src)
 		cropped = dst
 	}
-	if isPNG {
+	if mediaType == "image/png" || format == "png" {
 		var buf bytes.Buffer
 		if err := png.Encode(&buf, cropped); err != nil || buf.Len() == 0 || int64(buf.Len()) > maxImageBytes {
 			return raw, mediaType
@@ -465,7 +454,7 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 	}
 	// Estimate initial capacity from the original's compressed bytes per
 	// pixel. Cap the estimate since detail can vary across crops.
-	area := int64(cropped.Bounds().Dx()) * int64(cropped.Bounds().Dy())
+	area := int64(rect.Dx()) * int64(rect.Dy())
 	sourceArea := int64(w) * int64(h)
 	capacity := min(256<<10, 1024+int(int64(len(raw))*area/sourceArea))
 	buf := make(jpegCropBuffer, 0, capacity)
@@ -475,44 +464,12 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 	return buf, "image/jpeg"
 }
 
-type opaqueCropImage struct{ image.Image }
-
-func (src opaqueCropImage) At(x, y int) color.Color {
-	pixel := src.Image.At(x, y)
-	if c, ok := pixel.(color.NRGBA64); ok {
-		c.A = 0xffff
-		return c
-	}
-	c := color.NRGBAModel.Convert(pixel).(color.NRGBA)
-	c.A = 255
-	return c
-}
-
-// Resize along one row or column at a time. The 8-bit intermediate avoids
-// x/image's full-frame float64 scratch (32 bytes per pixel). Both passes
-// use the provider's bicubic kernel.
-func resizeCrop(src image.Image, rect image.Rectangle, width, height int) *image.RGBA {
-	rows := image.NewRGBA(image.Rect(0, 0, width, rect.Dy()))
-	horizontal := xdraw.CatmullRom.NewScaler(width, 1, rect.Dx(), 1)
-	for y := range rect.Dy() {
-		horizontal.Scale(rows, image.Rect(0, y, width, y+1), src,
-			image.Rect(rect.Min.X, rect.Min.Y+y, rect.Max.X, rect.Min.Y+y+1), draw.Src, nil)
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, width, height))
-	vertical := xdraw.CatmullRom.NewScaler(1, height, 1, rect.Dy())
-	for x := range width {
-		vertical.Scale(dst, image.Rect(x, 0, x+1, height), rows,
-			image.Rect(x, 0, x+1, rect.Dy()), draw.Src, nil)
-	}
-	return dst
-}
-
 // encodeImageCrops shares read-only decoded pixels across the requested crops.
-func encodeImageCrops(decoded image.Image, format string, raw []byte, mediaType string, crops []imageCropSpec, maxEdge int) []imageInput {
+func encodeImageCrops(decoded image.Image, format string, raw []byte, mediaType string, crops []imageCropSpec) []imageInput {
 	out := make([]imageInput, len(crops))
 	var workers sync.WaitGroup
 	encode := func(n int, crop imageCropSpec) {
-		out[n].data, out[n].mediaType = cropImageBytes(decoded, format, raw, mediaType, crop, maxEdge)
+		out[n].data, out[n].mediaType = cropImageBytes(decoded, format, raw, mediaType, crop)
 	}
 	for n, crop := range crops {
 		if n == len(crops)-1 {
@@ -633,7 +590,7 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 			} else {
 				set := crops[cropSource{digest, mediaType}]
 				if set.inputs == nil {
-					set.inputs = encodeImageCrops(dec.img, dec.format, raw, mediaType, set.regions, i.config.ImageMaxEdge)
+					set.inputs = encodeImageCrops(dec.img, dec.format, raw, mediaType, set.regions)
 				}
 				derivative := set.inputs[slices.Index(set.regions, *spec.crop)]
 				data, mediaType = derivative.data, derivative.mediaType

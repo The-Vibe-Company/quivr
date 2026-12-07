@@ -190,8 +190,8 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	}
 
 	var imageDone chan imageResult
-	if len(plan.visuals) > 0 {
-		visualSpecs := slices.Clone(plan.visuals)
+	visualSpecs := slices.Clone(plan.visuals)
+	if len(visualSpecs) > 0 {
 		// Use the current invocation's credentials. A stored plan has no
 		// signed URLs, and a Stage-1 URL may have expired before Stage 2.
 		for n := range visualSpecs {
@@ -205,14 +205,16 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 				}
 			}
 		}
-		// The caller can reuse its request after a text error. The image
-		// worker owns this copy and can publish even if nobody is waiting.
-		imageReq := *req
-		imageDone = make(chan imageResult, 1)
-		go func() {
-			visual, err := i.embedImageSpecs(ctx, &imageReq, visualSpecs)
-			imageDone <- imageResult{vectors: visual, err: err}
-		}()
+		if len(calls) > 0 {
+			// The caller can reuse its request after a text error. The image
+			// worker owns this copy and can publish even if nobody is waiting.
+			imageReq := *req
+			imageDone = make(chan imageResult, 1)
+			go func() {
+				visual, err := i.embedImageSpecs(ctx, &imageReq, visualSpecs)
+				imageDone <- imageResult{vectors: visual, err: err}
+			}()
+		}
 	}
 
 	// Submit in order with a bounded window. Collect in the same order so the
@@ -272,8 +274,13 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 			i.put(keys[k], out.vectors[n])
 		}
 	}
-	if imageDone != nil {
-		out := <-imageDone
+	if len(visualSpecs) > 0 {
+		var out imageResult
+		if imageDone == nil {
+			out.vectors, out.err = i.embedImageSpecs(ctx, req, visualSpecs)
+		} else {
+			out = <-imageDone
+		}
 		if out.err != nil {
 			return nil, out.err
 		}
