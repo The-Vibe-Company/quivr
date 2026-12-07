@@ -946,6 +946,8 @@ func fuseAndScore(
 			b.LexicalScore = c.Score
 			b.LexicalRank = i + 1
 			b.HasLexical = true
+			cp := c
+			b.LexSeg = &cp
 		}
 		if !b.HasBestSeg {
 			b.BestSeg = c

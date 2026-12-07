@@ -69,7 +69,10 @@ func candidateLexicalCoverageScale(aspects []string, b *recordBundle) float64 {
 	if len(aspects) < 2 || b == nil {
 		return 1
 	}
-	parts := []string{b.BestSeg.Title, b.BestSeg.Text, b.BestSeg.PassageText, b.BestSeg.LeadPassage}
+	parts := []string{b.Title, b.LeadPassage, b.BestSeg.Title, b.BestSeg.Text, b.BestSeg.PassageText, b.BestSeg.LeadPassage}
+	if b.LexSeg != nil {
+		parts = append(parts, b.LexSeg.Title, b.LexSeg.Text, b.LexSeg.PassageText, b.LexSeg.LeadPassage)
+	}
 	if b.LeadSeg != nil {
 		parts = append(parts, b.LeadSeg.Title, b.LeadSeg.Text, b.LeadSeg.PassageText, b.LeadSeg.LeadPassage)
 	}

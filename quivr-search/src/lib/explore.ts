@@ -272,13 +272,16 @@ export function readState(params: URLSearchParams): ExplorerState {
   const rawModality = params.get("modality");
   const modality: Modality | undefined =
     rawModality === "image" || rawModality === "text" ? rawModality : undefined;
+  const defaultSort: Sort = modality === "image" ? "relevance" : "recent";
+  const rawSort = params.get("sort");
+  const sort: Sort = rawSort === "relevance" || rawSort === "recent" ? rawSort : defaultSort;
   const profile = params.get("profile");
   return {
     q: params.get("q") || "",
     selection,
     range: rangeOf(params.get("range")),
     window: rangeOf(params.get("window")),
-    sort: params.get("sort") === "relevance" ? "relevance" : "recent",
+    sort,
     selected: params.get("selected"),
     ...(modality ? { modality } : {}),
     ...(profile === "fast" || profile === "deep" ? { profile } : {}),
@@ -293,7 +296,8 @@ export function writeState(state: ExplorerState, defaultMode?: ExplorerProfile) 
     for (const value of values) p.append("f", `${field}:${value}`);
   if (state.range) p.set("range", `${state.range.from}..${state.range.to}`);
   if (state.window) p.set("window", `${state.window.from}..${state.window.to}`);
-  if (state.sort !== "recent") p.set("sort", state.sort);
+  const defaultSort: Sort = state.modality === "image" ? "relevance" : "recent";
+  if (state.sort !== defaultSort) p.set("sort", state.sort);
   if (state.selected) p.set("selected", state.selected);
   if (state.modality === "image" || state.modality === "text") p.set("modality", state.modality);
   if (state.profile && state.profile !== defaultMode) p.set("profile", state.profile);

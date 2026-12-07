@@ -587,8 +587,9 @@ test("la recherche en mode Images trie par pertinence par défaut et permet de b
     "Weak tail hit (mid-date, rank 3)",
   ]);
 
-  // Switching explicitly to Plus récentes re-orders chronologically.
+  // Switching explicitly to Plus récentes re-orders chronologically and persists in URL.
   await sortSelect.selectOption("recent");
+  await expect(page).toHaveURL(/sort=recent/);
   expect(await titles(page).allTextContents()).toEqual([
     "Red motorcycle at show (newest, rank 2)",
     "Weak tail hit (mid-date, rank 3)",
