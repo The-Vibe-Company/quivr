@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.2](https://github.com/The-Vibe-Company/quivr/compare/v2.23.1...v2.23.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **explorer:** display image title, caption, and common metadata in lightbox ([#4346](https://github.com/The-Vibe-Company/quivr/issues/4346)) ([d6b8ae7](https://github.com/The-Vibe-Company/quivr/commit/d6b8ae7e71f4441ea69cd1a2d8122a3f9cdd0ae1))
+
 ## [2.23.1](https://github.com/The-Vibe-Company/quivr/compare/v2.23.0...v2.23.1) (2026-12-06)
 
 
