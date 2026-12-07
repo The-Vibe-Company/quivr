@@ -1,0 +1,120 @@
+package postgres_test
+
+import (
+	"context"
+	"os"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func projectedMediaFixture(tb testing.TB, rtt time.Duration) (leadFixture, content.Service, []content.Candidate, map[int]content.Hydrated, *hydrationReplayTimer) {
+	tb.Helper()
+	ctx := tb.Context()
+	pool := adapterPool(tb, ctx)
+	f := newLeadFixture(tb, ctx, pool, 10)
+	metrics := &hydrationReplayTimer{rtt: rtt}
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.Tracer = metrics
+	observed, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(observed.Close)
+	blobs := mediaHydrationBlobs{f.objects, metrics}
+	reader := content.Service{Baseline: postgres.ProjectionStore{Pool: observed}, Blobs: blobs}
+	cs := make([]content.Candidate, 10)
+	for i, r := range f.records[:len(cs)] {
+		var version string
+		if err := pool.QueryRow(ctx, `SELECT current_version_id FROM records WHERE organization=$1 AND id=$2`, f.org, r.id).Scan(&version); err != nil {
+			tb.Fatal(err)
+		}
+		cs[i] = content.Candidate{VersionID: version, SegmentID: r.segments[0].ID, GenerationID: f.generation}
+		if i < 2 {
+			continue
+		}
+		// Both a matching Part and an earlier-sorting alternate are present
+		// on image hits. Text hits should use the first available image.
+		if _, err := pool.Exec(ctx, `INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256,width,height)
+ VALUES($1,$2,'photo','image-blob','image','image/png',1,$3,640,480),
+       ($1,$2,'alternate','alternate-blob','image','image/jpeg',1,$3,200,100)`, f.org, version, content.Hash([]byte{1})); err != nil {
+			tb.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO version_derivatives(organization,version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
+ SELECT organization,version_id,part_key,$3,$4,'thumbnail-'||part_key,media_type,byte_length,sha256,width,height,'fixture'
+ FROM version_blob_parts WHERE (organization,version_id)=($1,$2)`, f.org, version, content.DerivativeImageRendition, content.VariantThumbnail); err != nil {
+			tb.Fatal(err)
+		}
+		// Simulate a Version published before the image-presence hint.
+		if _, err := pool.Exec(ctx, `UPDATE record_versions SET materialized_at=materialized_at + interval '1 microsecond'
+ WHERE (organization,id)=($1,$2)`, f.org, version); err != nil {
+			tb.Fatal(err)
+		}
+		if i >= 6 {
+			if _, err := pool.Exec(ctx, `UPDATE segments SET part_key='photo', start_offset=0,end_offset=0,text_sha256=$3,
+ derivation='{"region":{"coordinate_system":"normalized_bbox","x":0.25,"y":0,"width":0.75,"height":1}}'
+ WHERE (organization,id)=($1,$2)`, f.org, cs[i].SegmentID, content.Hash(nil)); err != nil {
+				tb.Fatal(err)
+			}
+		}
+	}
+	want, err := reader.Hydrate(ctx, f.scope, cs)
+	if err != nil || len(want) != len(cs) {
+		tb.Fatalf("canonical hydration returned %d/%d matches: %v", len(want), len(cs), err)
+	}
+	for i := range cs {
+		h, ok := want[i]
+		if !ok || h.Segment.ID != cs[i].SegmentID || h.VersionID != cs[i].VersionID {
+			tb.Fatalf("candidate %d missing canonical identity: %+v", i, h)
+		}
+		cs[i].Text = h.Segment.Text
+		cs[i].DisplayPayload = &content.DisplayPayload{Compact: true, VersionID: cs[i].VersionID}
+	}
+	return f, reader, cs, want, metrics
+}
+
+type mediaHydrationBlobs struct {
+	content.Blobs
+	metrics *hydrationReplayTimer
+}
+
+func (s mediaHydrationBlobs) Read(ctx context.Context, blob content.Blob) ([]byte, error) {
+	s.metrics.gets.Add(1)
+	return s.Blobs.Read(ctx, blob)
+}
+
+func BenchmarkHydrateProjectedMedia(b *testing.B) {
+	rtt, err := time.ParseDuration(os.Getenv("QUIVR_HYDRATION_REPLAY_RTT"))
+	if os.Getenv("QUIVR_HYDRATION_REPLAY_RTT") != "" && err != nil {
+		b.Fatal(err)
+	}
+	f, reader, projected, want, m := projectedMediaFixture(b, rtt)
+	b.Run("K10", func(b *testing.B) {
+		if got, err := reader.Hydrate(b.Context(), f.scope, projected); err != nil || !reflect.DeepEqual(want, got) {
+			b.Fatalf("projected hydration diverged from canonical for %d candidates: %v", len(want), err)
+		}
+		samples := make([]time.Duration, b.N)
+		m.exchanges.Store(0)
+		m.gets.Store(0)
+		b.ResetTimer()
+		for i := range samples {
+			start := time.Now()
+			got, err := reader.Hydrate(b.Context(), f.scope, projected)
+			samples[i] = time.Since(start)
+			if err != nil || len(got) != len(want) {
+				b.Fatalf("hydration returned %d/%d hits: %v", len(got), len(want), err)
+			}
+		}
+		b.StopTimer()
+		slices.Sort(samples)
+		b.ReportMetric(float64(samples[(len(samples)+1)/2-1].Nanoseconds())/1000, "p50_us")
+		b.ReportMetric(float64(samples[(95*len(samples)+99)/100-1].Nanoseconds())/1000, "p95_us")
+		b.ReportMetric(float64(m.exchanges.Load())/float64(b.N), "pg_exchange/op")
+		b.ReportMetric(float64(m.gets.Load())/float64(b.N), "blob_get/op")
+	})
+}
