@@ -2170,7 +2170,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 				}
 			}
 		} else {
-			rows, exhausted, err = s.selectSparseGroupedPassages(ctx, collection, passageWhere, ranked, query, passageSelectionLimit(q, limit), stopTarget, densePassages, q.IncludeLead, displayRows)
+			rows, exhausted, err = s.selectSparseGroupedPassages(ctx, collection, passageWhere, ranked, query, passageSelectionLimit(q, limit), stopTarget, densePassages, q, displayRows)
 			if err != nil {
 				return err
 			}
@@ -2201,7 +2201,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 	return nil
 }
 
-func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere filter, ranked []content.Candidate, query []passageTerms, selectK, minTotal int, densePassages func() map[candidateID]content.Candidate, includeLead bool, displayRows map[displayRowID]itemRow) ([]itemRow, bool, error) {
+func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere filter, ranked []content.Candidate, query []passageTerms, selectK, minTotal int, densePassages func() map[candidateID]content.Candidate, q retrieval.Request, displayRows map[displayRowID]itemRow) ([]itemRow, bool, error) {
 	topCount := min(len(ranked), selectK)
 	top := ranked[:topCount]
 	tail := ranked[topCount:]
@@ -2234,6 +2234,10 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 	if len(top) > 0 && !allDense {
 		topWhere := and(passageWhere, versionFilter(top))
 		topRows, inline = s.smallSparsePassageWindow(ctx, collection, topWhere, len(top), topLimit)
+		if !inline && s.grpc != nil && topLimit <= maxTopKPassageScan && slices.Equal(q.Modalities, []string{"image"}) &&
+			!slices.Contains(s.cachedDisplayFields(collection), compactDisplayProperty) {
+			topRows, inline = s.photoSparsePassageWindow(ctx, collection, topWhere, topLimit)
+		}
 		if !inline {
 			var err error
 			topRows, err = s.searchRows(ctx, collection, searchBranch{}, topWhere, passageOrder, topLimit, true, false)
@@ -2257,7 +2261,7 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 			best[key] = pickBestPassage(group, query)
 		}
 		clear(ambiguous)
-		if includeLead {
+		if q.IncludeLead {
 			for _, row := range topRows {
 				row.rememberDisplay(displayRows)
 			}
@@ -2390,6 +2394,26 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 		selected = append(selected, row)
 	}
 	return selected, exhausted, nil
+}
+
+// Read text with the ordered image window when the collection cannot use the
+// compact display read. Image modality alone cannot prove that existing
+// passages have identical text, so run the same scorer. A full window or duplicate
+// segment IDs require the existing metadata scan and pinned text read.
+func (s *Store) photoSparsePassageWindow(ctx context.Context, collection string, where filter, limit int) ([]itemRow, bool) {
+	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, passageOrder, limit, true, true)
+	if err != nil || len(rows) >= limit {
+		return nil, false
+	}
+	seen := make(map[candidateID]struct{}, len(rows))
+	for _, row := range rows {
+		key := rowCandidateKey(row, false)
+		if _, dup := seen[key]; dup {
+			return nil, false
+		}
+		seen[key] = struct{}{}
+	}
+	return rows, true
 }
 
 func itemBM25(p *itemPartition, query string, match *retrieval.KeywordMatch) []searchBranch {
@@ -2556,6 +2580,7 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 		// A runner-up lets us detect ties hidden by one passage per group.
 		branch.groupSize = 2
 	}
+	initialDepth := depth
 	// A short group reply can represent a full page of passages; continue
 	// the ladder until enough versions are found or the budget is exhausted.
 	for ; ; depth = min(maxDepth, depth*2) {
@@ -2570,9 +2595,20 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 		if capped && len(rows) == branch.groupCount && groupCapCouldHideTie(rows, limit) {
 			return nil, errGroupByUnavailable
 		}
+		// A serving tenant uses one shard. Its first full hybrid window
+		// shares the raw ANN depth, so a worse leader proves the entire
+		// interior tie is visible. Fusion consumes the whole pool, so
+		// keep the fallback at the lowest score. Short and expanded
+		// windows can use different raw depths. Across shards, groups
+		// and raw passages are merged under different limits.
+		boundaryOnly := !capped && checkPassageTies && tenantFrom(ctx) != "" &&
+			depth == initialDepth && depth >= minDensePassageScan && len(rows) >= limit
+		if boundaryOnly && worstGroupScoreCount(rows) > 1 {
+			return nil, errGroupByUnavailable
+		}
 		dense := make(map[candidateID]content.Candidate, len(rows))
 		var scores map[float64]bool
-		if !capped {
+		if !capped && !boundaryOnly {
 			scores = make(map[float64]bool, len(rows))
 		}
 		for _, row := range rows {
@@ -2598,6 +2634,10 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 // group can at best tie the worst retained score. When K ranks strictly
 // better than that score, Go can order any ties among the returned groups.
 func groupCapCouldHideTie(rows []itemRow, limit int) bool {
+	return len(rows)-worstGroupScoreCount(rows) < limit
+}
+
+func worstGroupScoreCount(rows []itemRow) int {
 	worst := math.Inf(1)
 	ties := 0
 	for _, row := range rows {
@@ -2610,7 +2650,7 @@ func groupCapCouldHideTie(rows []itemRow, limit int) bool {
 			ties++
 		}
 	}
-	return len(rows)-ties < limit
+	return ties
 }
 
 func fuseItems(sparse, dense map[candidateID]content.Candidate, alpha float64, fusion string, grouped bool) []content.Candidate {

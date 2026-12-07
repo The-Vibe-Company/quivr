@@ -330,6 +330,65 @@ func TestHybridNativeGroupingChecksPassageTiesAt64(t *testing.T) {
 	}
 }
 
+func TestHybridNativeGroupingChecksVersionTiesAgainstThePassageWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		tenant       bool
+		boundaryTie  bool
+		shortWindow  bool
+		wantFallback bool
+	}{
+		{name: "interior tie in a serving tenant", tenant: true},
+		{name: "boundary tie in a serving tenant", tenant: true, boundaryTie: true, wantFallback: true},
+		{name: "interior tie across possible shards", wantFallback: true},
+		{name: "interior tie after a short initial window", tenant: true, shortWindow: true, wantFallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.tenant {
+				ctx = context.WithValue(ctx, tenantKey{}, "tenant")
+			}
+			high := denseSearchResult("a", "high", 0.1)
+			tied := denseSearchResult("b", "tied", 0.1)
+			distance := float32(0.2)
+			if tc.boundaryTie {
+				distance = 0.1
+			}
+			low := denseSearchResult("c", "low", distance)
+			initialDepth, maxDepth := 64, 64
+			if tc.shortWindow {
+				initialDepth, maxDepth = 40, 80
+			}
+			store := New("http://index.invalid")
+			store.grpc = denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+				if req.GetGroupBy().GetObjectsPerGroup() != 2 {
+					return nil, status.Error(codes.InvalidArgument, "expected two passages per group")
+				}
+				if tc.shortWindow && req.GetLimit() == 40 {
+					return &pb.SearchReply{GroupByResults: []*pb.GroupByResult{denseSearchGroup("high", high)}}, nil
+				}
+				if req.GetLimit() != uint32(maxDepth) {
+					return nil, status.Error(codes.InvalidArgument, "unexpected passage depth")
+				}
+				return &pb.SearchReply{GroupByResults: []*pb.GroupByResult{
+					denseSearchGroup("tied", tied), denseSearchGroup("high", high), denseSearchGroup("low", low),
+				}}, nil
+			}}
+			branch := searchBranch{mode: "semantic", vector: []float32{1}}
+			dense, err := store.itemDenseGrouped(ctx, "Passages", branch, filter{}, 2, initialDepth, maxDepth, false, true, map[displayRowID]itemRow{})
+			if tc.wantFallback {
+				if err != errGroupByUnavailable {
+					t.Fatalf("grouped search error = %v, want raw fallback", err)
+				}
+				return
+			}
+			if got := denseHitSegments(ordered(dense)); err != nil || !slices.Equal(got, []string{"a", "b", "c"}) {
+				t.Fatalf("hits = %v, err = %v; want [a b c]", got, err)
+			}
+		})
+	}
+}
+
 func TestHybridNativeGroupingRetriesOnlyWithCurrentRouteVisibility(t *testing.T) {
 	for _, fusion := range []string{retrieval.FusionRelativeScore, retrieval.FusionRanked} {
 		t.Run(fusion, func(t *testing.T) {
