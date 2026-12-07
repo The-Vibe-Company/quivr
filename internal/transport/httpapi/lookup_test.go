@@ -237,6 +237,17 @@ func TestLookupRecordsRefusals(t *testing.T) {
 			}
 		})
 	}
+	// Validate and serve the same last value when a JSON member is repeated.
+	payload := json.RawMessage(`{"items":[{"record_id":false,"record_id":"rec-1"}]}`)
+	status, body := lookupCall(t, handler, "POST", "/v0/records/lookup", "reader", payload, "")
+	if status != http.StatusOK {
+		t.Fatalf("lookup with a repeated member: %d %v", status, body)
+	}
+	item := body["items"].([]any)[0].(map[string]any)
+	if record, ok := item["record"].(map[string]any); !ok || record["record_id"] != "rec-1" {
+		t.Fatalf("lookup selected the wrong member: %v", item)
+	}
+
 }
 
 // panickingLookupStore panics on reads of the named Records and Versions, as a
