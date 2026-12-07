@@ -164,24 +164,44 @@ export function ImageLightbox({
     meta?.credit || meta?.source || commonMeta?.source || item.source;
 
   const factRows: [string, string][] = [];
-  const seenFactLabels = new Set<string>();
+  const factIndex = new Map<string, number>();
   const addFact = (label: string, value: string) => {
-    if (!value || seenFactLabels.has(label)) return;
-    seenFactLabels.add(label);
-    factRows.push([label, value]);
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const existingAt = factIndex.get(label);
+    if (existingAt === undefined) {
+      factIndex.set(label, factRows.length);
+      factRows.push([label, trimmed]);
+      return;
+    }
+    const existing = factRows[existingAt][1];
+    if (existing.toLowerCase() === trimmed.toLowerCase()) return;
+    const seen = new Set(
+      existing
+        .split(",")
+        .map((part) => part.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const extras = trimmed
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part && !seen.has(part.toLowerCase()));
+    if (extras.length) {
+      factRows[existingAt] = [label, `${existing}, ${extras.join(", ")}`];
+    }
   };
   if (meta) {
     for (const [label, value] of imageFactRows(meta, { includeKeywords: true })) {
       addFact(label, value);
     }
   }
-  if (!seenFactLabels.has("Dimensions") && item.media.width && item.media.height) {
+  if (!factIndex.has("Dimensions") && item.media.width && item.media.height) {
     addFact(
       "Dimensions",
       `${countLabel(item.media.width)} × ${countLabel(item.media.height)} px`,
     );
   }
-  if (!seenFactLabels.has("Format") && item.media.media_type) {
+  if (!factIndex.has("Format") && item.media.media_type) {
     addFact(
       "Format",
       item.media.media_type.replace(/^image\//i, "").toUpperCase(),
@@ -189,7 +209,6 @@ export function ImageLightbox({
   }
   if (commonMeta) {
     for (const [label, value] of commonMetadataFactRows(commonMeta)) {
-      if (label === "Date" && seenFactLabels.has("Prise de vue")) continue;
       addFact(label, value);
     }
   }

@@ -725,7 +725,7 @@ export function commonMetadataOf(version: VersionDetail | null | undefined): Com
 export function commonMetadataFactRows(meta: CommonMetadata): [string, string][] {
   const rows: [string, string][] = [];
   if (meta.published_at) {
-    rows.push(["Date", valueLabel(meta.published_at, "datetime")]);
+    rows.push(["Publication", valueLabel(meta.published_at, "datetime")]);
   }
   if (meta.author?.length) {
     rows.push(["Auteur", meta.author.join(", ")]);

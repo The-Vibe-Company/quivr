@@ -24,6 +24,18 @@ const failure = (status, message, code) =>
 const nonEmpty = (value) =>
   typeof value === "string" && value.trim() ? value.trim() : "";
 
+const validTimestamp = (value) => {
+  const raw = nonEmpty(value);
+  return raw && !Number.isNaN(Date.parse(raw)) ? raw : "";
+};
+
+const timestampMs = (value) => {
+  const raw = nonEmpty(value);
+  if (!raw) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
+};
+
 const positiveDim = (value) =>
   typeof value === "number" && Number.isFinite(value) && value > 0
     ? Math.round(value)
@@ -113,9 +125,15 @@ const byScoreThenRank = (a, b) => {
   return (a?.rank ?? 0) - (b?.rank ?? 0);
 };
 
-const newestFirst = (a, b) =>
-  (b.created_at || "").localeCompare(a.created_at || "") ||
-  a.record_id.localeCompare(b.record_id);
+const newestFirst = (a, b) => {
+  const ta = timestampMs(a.created_at);
+  const tb = timestampMs(b.created_at);
+  if (ta !== tb) return tb - ta;
+  return (
+    (b.created_at || "").localeCompare(a.created_at || "") ||
+    a.record_id.localeCompare(b.record_id)
+  );
+};
 
 const toImageItem = (record, version) => {
   const described = describe(record, version, version.accepted_at);
@@ -153,11 +171,11 @@ const toImageItem = (record, version) => {
     nonEmpty(record.source?.namespace) ||
     nonEmpty(described.namespace);
   const createdAt =
-    nonEmpty(meta?.captured_at) ||
-    nonEmpty(commonMeta?.published_at) ||
-    nonEmpty(described.published_at) ||
-    nonEmpty(version.accepted_at) ||
-    nonEmpty(described.received_at) ||
+    validTimestamp(meta?.captured_at) ||
+    validTimestamp(commonMeta?.published_at) ||
+    validTimestamp(described.published_at) ||
+    validTimestamp(version.accepted_at) ||
+    validTimestamp(described.received_at) ||
     null;
 
   return {
