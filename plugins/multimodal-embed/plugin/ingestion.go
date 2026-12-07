@@ -223,7 +223,12 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		for submitted < min(n+window, len(calls)) && (submitted == 0 || calls[submitted-1].err == nil) {
 			call := &calls[submitted]
 			if c.BatchWaitMS > 0 {
-				call.result, call.err = i.documents.submit(ctx, req.OrganizationID, call.inputs, req.InvocationID, call.tokens)
+				// Wait for a queue slot only when there is no outstanding
+				// result to consume. A full queue must not hide an earlier error.
+				call.result, call.err = i.documents.submitWithAdmission(ctx, req.OrganizationID, call.inputs, req.InvocationID, submitted == n, call.tokens)
+				if call.result == nil && call.err == nil {
+					break
+				}
 			} else {
 				invocation := req.InvocationID
 				result := make(chan documentResult, 1)

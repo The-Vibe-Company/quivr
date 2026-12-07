@@ -206,18 +206,34 @@ func awaitDocumentResult(ctx context.Context, result <-chan documentResult) ([][
 // submit transfers a bounded subrequest to the queue. Its slot is retained
 // until dispatch completes, even when the caller cancels while waiting.
 func (b *documentBatcher) submit(ctx context.Context, organization string, inputs []string, invocation string, knownCost ...int) (<-chan documentResult, error) {
+	return b.submitWithAdmission(ctx, organization, inputs, invocation, true, knownCost...)
+}
+
+// submitWithAdmission returns a nil result and nil error when the queue is
+// full and the caller can collect an earlier result before trying again.
+func (b *documentBatcher) submitWithAdmission(ctx context.Context, organization string, inputs []string, invocation string, wait bool, knownCost ...int) (<-chan documentResult, error) {
 	timing := embeddingTimingFrom(ctx)
 	start := timing.start()
+	if err := ctx.Err(); err != nil {
+		return nil, quivrplugin.RetryableIngestError("provider_unavailable", "document admission cancelled")
+	}
 	select {
 	case b.slots <- struct{}{}:
-		if timing != nil {
-			timing.add(embeddingSample{admission: time.Since(start)})
+	default:
+		if !wait {
+			return nil, nil
 		}
-	case <-ctx.Done():
-		if timing != nil {
-			timing.add(embeddingSample{admission: time.Since(start)})
+		select {
+		case b.slots <- struct{}{}:
+		case <-ctx.Done():
+			if timing != nil {
+				timing.add(embeddingSample{admission: time.Since(start)})
+			}
+			return nil, quivrplugin.RetryableIngestError("provider_unavailable", "document admission cancelled")
 		}
-		return nil, quivrplugin.RetryableIngestError("provider_unavailable", "document admission cancelled")
+	}
+	if timing != nil {
+		timing.add(embeddingSample{admission: time.Since(start)})
 	}
 	c := b.provider.config
 	var tokens int

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"image/png"
@@ -435,14 +436,19 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 		return raw, mediaType
 	}
 	rect := image.Rect(x0, y0, x1, y1)
+	isPNG := mediaType == "image/png" || format == "png"
 	var cropped image.Image
 	if edge := max(rect.Dx(), rect.Dy()); edge > maxEdge {
 		width := max(1, int(math.RoundToEven(float64(rect.Dx()*maxEdge)/float64(edge))))
 		height := max(1, int(math.RoundToEven(float64(rect.Dy()*maxEdge)/float64(edge))))
-		dst := image.NewRGBA(image.Rect(0, 0, width, height))
-		// The provider also uses bicubic downsampling on upright RGB pixels.
-		xdraw.CatmullRom.Scale(dst, dst.Bounds(), decoded, rect, draw.Src, nil)
-		cropped = dst
+		if isPNG {
+			// The provider converts PNG to straight RGB before resizing.
+			// A premultiplied resize would change colors near transparency.
+			if src, ok := decoded.(interface{ Opaque() bool }); !ok || !src.Opaque() {
+				decoded = opaqueCropImage{decoded}
+			}
+		}
+		cropped = resizeCrop(decoded, rect, width, height)
 	} else if si, ok := decoded.(subImager); ok {
 		cropped = si.SubImage(rect)
 	} else {
@@ -450,7 +456,7 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 		draw.Draw(dst, dst.Bounds(), decoded, rect.Min, draw.Src)
 		cropped = dst
 	}
-	if mediaType == "image/png" || format == "png" {
+	if isPNG {
 		var buf bytes.Buffer
 		if err := png.Encode(&buf, cropped); err != nil || buf.Len() == 0 || int64(buf.Len()) > maxImageBytes {
 			return raw, mediaType
@@ -467,6 +473,38 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 		return raw, mediaType
 	}
 	return buf, "image/jpeg"
+}
+
+type opaqueCropImage struct{ image.Image }
+
+func (src opaqueCropImage) At(x, y int) color.Color {
+	pixel := src.Image.At(x, y)
+	if c, ok := pixel.(color.NRGBA64); ok {
+		c.A = 0xffff
+		return c
+	}
+	c := color.NRGBAModel.Convert(pixel).(color.NRGBA)
+	c.A = 255
+	return c
+}
+
+// Resize along one row or column at a time. The 8-bit intermediate avoids
+// x/image's full-frame float64 scratch (32 bytes per pixel). Both passes
+// use the provider's bicubic kernel.
+func resizeCrop(src image.Image, rect image.Rectangle, width, height int) *image.RGBA {
+	rows := image.NewRGBA(image.Rect(0, 0, width, rect.Dy()))
+	horizontal := xdraw.CatmullRom.NewScaler(width, 1, rect.Dx(), 1)
+	for y := range rect.Dy() {
+		horizontal.Scale(rows, image.Rect(0, y, width, y+1), src,
+			image.Rect(rect.Min.X, rect.Min.Y+y, rect.Max.X, rect.Min.Y+y+1), draw.Src, nil)
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, width, height))
+	vertical := xdraw.CatmullRom.NewScaler(1, height, 1, rect.Dy())
+	for x := range width {
+		vertical.Scale(dst, image.Rect(x, 0, x+1, height), rows,
+			image.Rect(x, 0, x+1, rect.Dy()), draw.Src, nil)
+	}
+	return dst
 }
 
 // encodeImageCrops shares read-only decoded pixels across the requested crops.

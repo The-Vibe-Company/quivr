@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"image/png"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -331,6 +332,32 @@ func TestImageCropsDecodeWebPAndHonourExifOrientation(t *testing.T) {
 	}
 	if !isRed(tl.At(170, 5)) || !isBlue(bl.At(170, 507)) {
 		t.Fatalf("rotated crops are not upright: top-left crop top %v, bottom-left crop bottom %v", tl.At(170, 5), bl.At(170, 507))
+	}
+
+	// The image service drops alpha by converting PNG to RGB. In particular,
+	// hidden red channels must survive downsampling a transparent PNG.
+	provider.mu.Lock()
+	provider.images = nil
+	provider.mu.Unlock()
+	transparent := image.NewNRGBA(image.Rect(0, 0, 960, 640))
+	for n := 0; n < len(transparent.Pix); n += 4 {
+		transparent.Pix[n] = 255
+	}
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, transparent); err != nil {
+		t.Fatal(err)
+	}
+	req.BlobParts = []quivrplugin.IngestBlobPart{fileBlob(t, "photo-alpha", "image/png", encoded.Bytes())}
+	if got := invokeIngestion(t, h, c, "segment_and_embed", req); got.Code != 200 {
+		t.Fatalf("transparent PNG: %d %s", got.Code, got.Body)
+	}
+	pure, _ = imageItemsByKind(t, provider)
+	if len(pure) != 5 {
+		t.Fatalf("transparent PNG: %d items, want 5", len(pure))
+	}
+	alphaCrop := decodeItem(t, pure[1])
+	if alphaCrop.Bounds().Dx() != 512 || !isRed(alphaCrop.At(200, 200)) {
+		t.Fatalf("transparent PNG crop lost red when resized: %v %v", alphaCrop.Bounds(), alphaCrop.At(200, 200))
 	}
 }
 
