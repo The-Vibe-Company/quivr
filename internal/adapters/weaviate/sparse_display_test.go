@@ -15,12 +15,14 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 	for _, tc := range []struct {
 		name      string
 		compact   bool
+		emptyText bool
 		duplicate bool
 		wantCalls int
 	}{
 		{name: "complete", compact: true, wantCalls: 1},
 		{name: "duplicate snapshot", compact: true, duplicate: true, wantCalls: 3},
 		{name: "photo without compact display", wantCalls: 1},
+		{name: "empty photo passages without compact display", emptyText: true, wantCalls: 1},
 		{name: "duplicate photo without compact display", duplicate: true, wantCalls: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,6 +40,11 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 			}
 			first := segment("a-footer", "Page 1 of 8")
 			best := segment("z-inspection", text)
+			wantSegment, wantText := "z-inspection", text
+			if tc.emptyText {
+				first, best = segment("a-footer", ""), segment("z-inspection", "")
+				wantSegment, wantText = "a-footer", ""
+			}
 			if tc.compact {
 				best.Properties.NonRefProps.Fields[compactDisplayProperty] = &pb.Value{Kind: &pb.Value_TextValue{TextValue: `{"cm":{"language":"en"}}`}}
 			}
@@ -75,8 +82,8 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 			}
 			rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, equal(itemKind, segmentKind),
 				top, itemPassageTerms("harbour inspection", nil), 1, 1, nil, q, nil)
-			if err != nil || exhausted || len(rows) != 1 || rows[0].SegmentID != "z-inspection" ||
-				rows[0].Text != text || (rows[0].CompactDisplay != "") != tc.compact || calls != tc.wantCalls {
+			if err != nil || exhausted || len(rows) != 1 || rows[0].SegmentID != wantSegment ||
+				rows[0].Text != wantText || (rows[0].CompactDisplay != "") != tc.compact || calls != tc.wantCalls {
 				t.Fatalf("selected %+v after %d calls, exhausted=%t, err=%v", rows, calls, exhausted, err)
 			}
 		})

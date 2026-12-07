@@ -2397,8 +2397,8 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 }
 
 // Read text with the ordered image window when the collection cannot use the
-// compact display read. Score the actual text, since a joint passage can carry
-// a caption even if the visual passage is empty. A full window or duplicate
+// compact display read. Image modality alone cannot prove that existing
+// passages have identical text, so run the same scorer. A full window or duplicate
 // segment IDs require the existing metadata scan and pinned text read.
 func (s *Store) photoSparsePassageWindow(ctx context.Context, collection string, where filter, limit int) ([]itemRow, bool) {
 	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, passageOrder, limit, true, true)
@@ -2580,6 +2580,7 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 		// A runner-up lets us detect ties hidden by one passage per group.
 		branch.groupSize = 2
 	}
+	initialDepth := depth
 	// A short group reply can represent a full page of passages; continue
 	// the ladder until enough versions are found or the budget is exhausted.
 	for ; ; depth = min(maxDepth, depth*2) {
@@ -2594,12 +2595,14 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 		if capped && len(rows) == branch.groupCount && groupCapCouldHideTie(rows, limit) {
 			return nil, errGroupByUnavailable
 		}
-		// In a shared passage window, a worse leader proves the entire
-		// interior tie is visible. Keep the raw fallback at the lowest
-		// score because fusion consumes the whole group pool. A short
-		// hybrid request can use a different ANN window on fallback, so
-		// retain its broader tie check.
-		boundaryOnly := !capped && checkPassageTies && depth >= minDensePassageScan
+		// A serving tenant uses one shard. Its first full hybrid window
+		// shares the raw ANN depth, so a worse leader proves the entire
+		// interior tie is visible. Fusion consumes the whole pool, so
+		// keep the fallback at the lowest score. Short and expanded
+		// windows can use different raw depths. Across shards, groups
+		// and raw passages are merged under different limits.
+		boundaryOnly := !capped && checkPassageTies && tenantFrom(ctx) != "" &&
+			depth == initialDepth && depth >= minDensePassageScan && len(rows) >= limit
 		if boundaryOnly && worstGroupScoreCount(rows) > 1 {
 			return nil, errGroupByUnavailable
 		}
