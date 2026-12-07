@@ -22,6 +22,8 @@ test("the upload receipt timeout covers the header and keep-alive timeouts", () 
     const listen = mock.method(http.Server.prototype, "listen", function () {
       assert.ok(this.requestTimeout >= this.headersTimeout,
         \`request timeout \${this.requestTimeout}ms must cover header timeout \${this.headersTimeout}ms\`);
+      assert.ok(this.requestTimeout >= 70_000,
+        \`request timeout \${this.requestTimeout}ms must allow at least 70 seconds\`);
       assert.ok(this.headersTimeout > this.keepAliveTimeout,
         \`header timeout \${this.headersTimeout}ms must exceed keep-alive timeout \${this.keepAliveTimeout}ms\`);
       return this;
