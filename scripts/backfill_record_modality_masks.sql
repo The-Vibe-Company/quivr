@@ -6,22 +6,19 @@
 BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL statement_timeout = '5s';
 
-CREATE TEMP TABLE record_modality_batch (id text PRIMARY KEY, version_id text) ON COMMIT DROP;
-INSERT INTO record_modality_batch
+WITH batch AS MATERIALIZED (
  SELECT id,current_version_id FROM records
  WHERE organization=:'organization' AND id>:'after' AND current_modality_mask IS NULL
  AND current_version_id IS NOT NULL
- ORDER BY id LIMIT 1000 FOR NO KEY UPDATE SKIP LOCKED;
-
-WITH masks AS MATERIALIZED (
- SELECT id,record_catalog_modality_mask(:'organization',version_id) AS mask
- FROM record_modality_batch
+ ORDER BY id LIMIT 1000 FOR NO KEY UPDATE SKIP LOCKED
+), masks AS MATERIALIZED (
+ SELECT id,record_catalog_modality_mask(:'organization',current_version_id) AS mask FROM batch
 ), updated AS (
  UPDATE records r SET current_modality_mask=m.mask FROM masks m
  WHERE (r.organization,r.id)=(:'organization',m.id)
  AND r.current_modality_mask IS DISTINCT FROM m.mask
  RETURNING r.id
 )
-SELECT (SELECT count(*) FROM updated) AS updated,max(id) AS next_after FROM record_modality_batch;
+SELECT (SELECT count(*) FROM updated) AS updated,max(id) AS next_after FROM batch;
 
 COMMIT;

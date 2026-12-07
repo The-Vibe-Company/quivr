@@ -95,39 +95,35 @@ func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.
 	}
 	// Shared snapshots contain corpus-wide counts. Delegated reads instead
 	// take the bounded live count below, then a caller-scoped sample on timeout.
-	checkedSlow, skipExact := false, false
-	if _, enforced := visibility.Principals(ctx); !enforced {
-		if days, ok := snapshotScope(q); ok {
-			counts, ok, durationMS, err := s.snapshotFacets(ctx, org, q, days)
-			if err != nil || ok {
-				return counts, err
-			}
-			checkedSlow, skipExact = true, durationMS > facetExactAttempt.Milliseconds()
-			// On a cold, broad modal request, probe the same ID range
-			// the sampler uses before starting a full membership scan.
-			if durationMS == 0 && days == (dayRange{}) && q.Records.Modality != "" {
-				bound, err := s.facetSampleBound(ctx, org, q)
-				if err != nil {
-					return content.FacetCounts{}, err
-				}
-				if bound <= facetSampleSpan/4 {
-					return s.countFacetSample(ctx, org, q, bound)
-				}
-			}
+	days, snapshotable := snapshotScope(q)
+	var durationMS int64
+	if _, enforced := visibility.Principals(ctx); !enforced && snapshotable {
+		counts, ok, duration, err := s.snapshotFacets(ctx, org, q, days)
+		if err != nil || ok {
+			return counts, err
 		}
-	}
-	if !checkedSlow {
-		slow, err := s.snapshotDurationExceedsExactAttempt(ctx, org, q.Records.FilterRoutes)
+		durationMS = duration
+	} else {
+		duration, err := s.facetSnapshotDuration(ctx, org, q.Records.FilterRoutes)
 		if err != nil {
 			return content.FacetCounts{}, err
 		}
-		skipExact = slow
+		durationMS = duration
 	}
-	// If prior snapshot builds for these corpora already exceeded facetExactAttempt,
-	// skip the doomed 1s exact attempt and go straight to sampling. Small corpora
-	// still return exact unmarked counts because sampleFacets sets below="".
-	if skipExact {
+	// Previous slow builds predict that an exact count will exhaust its budget.
+	if durationMS > facetExactAttempt.Milliseconds() {
 		return s.sampleFacets(ctx, org, q)
+	}
+	// For a cold, broad modal request, probe the sample range before starting
+	// a full membership scan. Selective filters still get an exact attempt.
+	if durationMS == 0 && snapshotable && days == (dayRange{}) && q.Records.Modality != "" {
+		bound, err := s.facetSampleBound(ctx, org, q)
+		if err != nil {
+			return content.FacetCounts{}, err
+		}
+		if bound <= facetSampleSpan/4 {
+			return s.countFacetSample(ctx, org, q, bound)
+		}
 	}
 	counted, err := s.boundedFacetRows(ctx, org, q, "", facetExactAttempt, "")
 	var pgErr *pgconn.PgError
@@ -141,17 +137,17 @@ func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.
 	return content.FacetCounts{Items: items}, err
 }
 
-func (s RecordStore) snapshotDurationExceedsExactAttempt(ctx context.Context, org string, routes []content.CatalogFilterRoute) (bool, error) {
+func (s RecordStore) facetSnapshotDuration(ctx context.Context, org string, routes []content.CatalogFilterRoute) (int64, error) {
 	ids := make([]string, 0, len(routes))
 	for _, r := range routes {
 		ids = append(ids, r.CorpusID)
 	}
-	var slow bool
-	err := database(ctx, s.Pool).QueryRow(ctx, `SELECT COALESCE(SUM(s.duration_ms),0) > $3
+	var duration int64
+	err := database(ctx, s.Pool).QueryRow(ctx, `SELECT COALESCE(SUM(s.duration_ms),0)
  FROM corpora c JOIN facet_snapshots s ON s.organization=c.organization AND s.corpus_id=c.id
  WHERE c.organization=$1 AND c.id=ANY($2::text[]) AND NOT c.archived AND s.data IS NOT NULL`,
-		org, ids, facetExactAttempt.Milliseconds()).Scan(&slow)
-	return slow, err
+		org, ids).Scan(&duration)
+	return duration, err
 }
 
 // boundedFacetRows counts in a read-only transaction whose statement
@@ -208,7 +204,9 @@ func (s RecordStore) bounded(ctx context.Context, limit, transactionBudget time.
 		return err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),set_config('plan_cache_mode','force_custom_plan',true),CASE WHEN $2<>'' THEN set_config('work_mem',$2,true) END`,
+	// Compilation can consume most of the short facet budget on installations
+	// with JIT enabled, even when the indexed sample itself is small.
+	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),set_config('plan_cache_mode','force_custom_plan',true),set_config('jit','off',true),CASE WHEN $2<>'' THEN set_config('work_mem',$2,true) END`,
 		fmt.Sprint(stmtMS), workMem); err != nil {
 		return err
 	}

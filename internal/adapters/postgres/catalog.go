@@ -50,10 +50,7 @@ func catalogServedModality(bit int, versionJoined, maskMatches bool) string {
 	}
 	mask := ""
 	if !maskMatches {
-		mask = fmt.Sprintf(` AND (COALESCE(records.current_modality_mask,(
- SELECT COALESCE(header.modality_mask,(`+segmentationModalityMaskSQL+`=(header.organization,header.id)))
- FROM segmentations header WHERE (header.organization,header.id)=(pc.organization,pc.segmentation_id)
- )) & %d) <> 0`, bit)
+		mask = fmt.Sprintf(` AND (COALESCE(records.current_modality_mask,%s) & %d) <> 0`, coverageModalityMaskSQL, bit)
 	}
 	return ` AND EXISTS (SELECT 1 FROM projection_coverage pc` + join +
 		` WHERE pc.organization=records.organization AND pc.version_id=records.current_version_id
@@ -72,6 +69,13 @@ const segmentModalityBitSQL = `(CASE ` + segmentModalitySQL + `
 // enrichment changes only lexical text, leaving this summary valid.
 const segmentationModalityMaskSQL = `SELECT bit_or(` + segmentModalityBitSQL + `)
  FROM segments sg WHERE (sg.organization,sg.segmentation_id)`
+
+// A populated Record mask bypasses this coverage header lookup. Only
+// legacy headers need to open the segments index.
+const coverageModalityMaskSQL = `(
+ SELECT COALESCE(header.modality_mask,(` + segmentationModalityMaskSQL + `=(header.organization,header.id)))
+ FROM segmentations header WHERE (header.organization,header.id)=(pc.organization,pc.segmentation_id)
+)`
 
 // FenceCatalog checks the route, identity, timestamp, visibility and canonical
 // eligibility together. Candidates select only point lookups in one snapshot.

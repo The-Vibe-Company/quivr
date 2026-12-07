@@ -113,11 +113,8 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
  AND NOT COALESCE((SELECT c.archived FROM corpora c WHERE (c.organization,c.id)=($1,$2)),false)
  AND ` + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.") + acl + `
  ), covered AS (
- SELECT pc.version_id,bit_or(COALESCE(e.current_modality_mask,header.modality_mask,(
-   ` + segmentationModalityMaskSQL + `=(header.organization,header.id)
- ))) AS mask
+ SELECT pc.version_id,bit_or(COALESCE(e.current_modality_mask,` + coverageModalityMaskSQL + `)) AS mask
  FROM projection_coverage pc JOIN eligible e USING (version_id)
- JOIN segmentations header ON (header.organization,header.id)=(pc.organization,pc.segmentation_id)
  JOIN ` + effectiveGenerationsSQL + ` g ON g.id=pc.generation_id
  WHERE pc.organization=$1 AND pc.generation_id=$3 AND ` + effectiveServingSQL("pc", "g") + `
  GROUP BY pc.version_id
