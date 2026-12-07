@@ -7,7 +7,6 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"sync"
 
 	xdraw "golang.org/x/image/draw"
 )
@@ -62,34 +61,54 @@ func renderRenditions(ctx context.Context, img image.Image, orientation int, cfg
 	// A preview is already composited onto white. Keep the original
 	// Catmull-Rom path for its thumbnail if the source had transparency.
 	thumb := flattenRendition(source, tw, th, sourceOpaque || preview != nil, sourceOpaque)
-	if preview == nil {
+	if preview == nil || ctx.Err() != nil {
 		r.thumbnail, r.thumbnailErr = encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
+		if preview != nil {
+			return r, ctx.Err()
+		}
 		return r, nil
 	}
-	var previewResult thumbnail
-	var previewErr error
-	var encoders sync.WaitGroup
-	encoders.Go(func() {
-		previewResult, previewErr = encodeRendition(preview, orientation, previewMaxBytes)
-	})
-	r.thumbnail, r.thumbnailErr = encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
-	// Preserve the cancellation boundary after encoding the thumbnail.
-	err := ctx.Err()
-	encoders.Wait()
-	if err != nil {
-		return r, err
+	type previewEncoding struct {
+		thumbnail thumbnail
+		err       error
 	}
-	r.preview, r.previewErr = previewResult, previewErr
+	// The worker can publish its result even if cancellation ends the call.
+	encoded := make(chan previewEncoding, 1)
+	go func() {
+		previewResult, err := encodeRenditionContext(ctx, preview, orientation, previewMaxBytes)
+		encoded <- previewEncoding{previewResult, err}
+	}()
+	r.thumbnail, r.thumbnailErr = encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
+
+	select {
+	case <-ctx.Done():
+		return r, ctx.Err()
+	case result := <-encoded:
+		if err := ctx.Err(); err != nil {
+			return r, err
+		}
+		r.preview, r.previewErr = result.thumbnail, result.err
+	}
 	return r, nil
 }
 
 // encodeRendition encodes an already resampled rendition upright, lowering
 // the JPEG quality and then the edge until it fits maxBytes.
 func encodeRendition(scaled *image.RGBA, orientation, maxBytes int) (thumbnail, error) {
+	return encodeRenditionContext(context.Background(), scaled, orientation, maxBytes)
+}
+
+func encodeRenditionContext(ctx context.Context, scaled *image.RGBA, orientation, maxBytes int) (thumbnail, error) {
 	w, h := scaled.Bounds().Dx(), scaled.Bounds().Dy()
 	for {
+		if err := ctx.Err(); err != nil {
+			return thumbnail{}, err
+		}
 		upright := orient(scaled, orientation)
 		for _, q := range thumbnailQualities {
+			if err := ctx.Err(); err != nil {
+				return thumbnail{}, err
+			}
 			var buf bytes.Buffer
 			if err := jpeg.Encode(&buf, upright, &jpeg.Options{Quality: q}); err != nil {
 				return thumbnail{}, fmt.Errorf("the thumbnail cannot be encoded: %v", err)
@@ -98,6 +117,9 @@ func encodeRendition(scaled *image.RGBA, orientation, maxBytes int) (thumbnail, 
 				ub := upright.Bounds()
 				return thumbnail{data: buf.Bytes(), width: ub.Dx(), height: ub.Dy()}, nil
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return thumbnail{}, err
 		}
 		edge := max(w, h) * 3 / 4
 		if edge < minThumbnailEdge {
