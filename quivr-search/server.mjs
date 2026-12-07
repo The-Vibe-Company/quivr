@@ -57,6 +57,7 @@ const corpora = demoCorpora({
     thumbnails.clear();
     thumbnailBytes = 0;
     explorer.dropCorpora(dropped);
+    images.dropCorpora(dropped);
     for (const id of ids) {
       liveFeeds.get(id)?.stop();
       liveFeeds.delete(id);
@@ -351,15 +352,17 @@ const MAX_THUMBNAILS = 4096;
 const thumbnails = new Map();
 let thumbnailBytes = 0;
 
-function rememberThumbnail(key, head, bytes) {
+function evictThumbnail(key) {
   thumbnailBytes -= thumbnails.get(key)?.bytes.length ?? 0;
   thumbnails.delete(key);
-  thumbnails.set(key, { head, bytes });
+}
+
+function rememberThumbnail(key, head, bytes, upstreamTag) {
+  evictThumbnail(key);
+  thumbnails.set(key, { head, bytes, upstreamTag });
   thumbnailBytes += bytes.length;
   while (thumbnailBytes > MAX_THUMBNAIL_CACHE_BYTES || thumbnails.size > MAX_THUMBNAILS) {
-    const [oldest, entry] = thumbnails.entries().next().value;
-    thumbnailBytes -= entry.bytes.length;
-    thumbnails.delete(oldest);
+    evictThumbnail(thumbnails.keys().next().value);
   }
 }
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -669,6 +672,12 @@ function decodeSegment(raw) {
 const agentOptions = { keepAlive: true, timeout: 60_000, maxSockets: 64 };
 const httpAgent = new http.Agent(agentOptions);
 const httpsAgent = new https.Agent(agentOptions);
+const decompressors = new Map([
+  ["br", zlib.createBrotliDecompress],
+  ["deflate", zlib.createInflate],
+  ["gzip", zlib.createGunzip],
+  ["x-gzip", zlib.createGunzip],
+]);
 
 function coreRequest(url, { method, headers, body, signal }) {
   const target = new URL(url);
@@ -676,7 +685,7 @@ function coreRequest(url, { method, headers, body, signal }) {
   return new Promise((resolve, reject) => {
     const request = transport.request(target, {
       method,
-      headers,
+      headers: { "Accept-Encoding": "identity", ...headers },
       signal,
       agent: transport === https ? httpsAgent : httpAgent,
     }, (response) => {
@@ -686,11 +695,22 @@ function coreRequest(url, { method, headers, body, signal }) {
         reject(new Error("Unexpected upstream redirect"));
         return;
       }
-      resolve({
-        status,
-        headers: new Headers(response.headers),
-        body: Readable.toWeb(response),
-      });
+      const headers = new Headers(response.headers);
+      const codings = status === 204 || status === 304 ? [] :
+        (headers.get("content-encoding") || "").split(",").map((coding) => coding.trim().toLowerCase())
+          .filter((coding) => coding && coding !== "identity").reverse();
+      if (codings.some((coding) => !decompressors.has(coding))) {
+        response.destroy();
+        reject(new Error("Unsupported upstream content encoding"));
+        return;
+      }
+      let body = response;
+      if (codings.length) {
+        const decoders = codings.map((coding) => decompressors.get(coding)());
+        body = decoders.at(-1);
+        void pipeline(response, ...decoders).catch(() => {});
+      }
+      resolve({ status, headers, body: Readable.toWeb(body) });
     });
     request.on("error", reject);
     request.end(body);
@@ -1275,31 +1295,32 @@ async function handle(req, res) {
         const generation = authorized.generation;
         if (generation !== recordReads.generation()) throw fail(404, "Document introuvable.");
         const cached = cacheKey && thumbnails.get(cacheKey);
-        if (cached) {
-          thumbnails.delete(cacheKey);
-          thumbnails.set(cacheKey, cached);
-          if (ifNoneMatch?.trim() === "*" || fresh(req, cached.head.ETag)) {
-            const { "Content-Length": length, ...head } = cached.head;
-            res.writeHead(304, head);
-            res.end();
-          } else {
-            res.writeHead(200, cached.head);
-            res.end(cached.bytes);
-          }
-          return;
-        }
+        // The bytes are immutable, but the engine still checks withdrawal,
+        // version quarantine and finer-grained authorization before its 304.
         const upstreamRes = await upstreamStream(upstreamPath, {
-          ifNoneMatch,
+          ifNoneMatch: cached?.upstreamTag ?? ifNoneMatch,
           signal: left.signal,
         });
         if (upstreamRes.status === 304) {
           await upstreamRes.body?.cancel();
+          if (generation !== recordReads.generation()) throw fail(404, "Document introuvable.");
+          if (cached) {
+            if (thumbnails.get(cacheKey) === cached) {
+              thumbnails.delete(cacheKey);
+              thumbnails.set(cacheKey, cached);
+            }
+            if (ifNoneMatch?.trim() !== "*" && !fresh(req, cached.head.ETag)) {
+              res.writeHead(200, cached.head);
+              res.end(cached.bytes);
+              return;
+            }
+          }
           const head = {
             "Cache-Control": PART_CONTENT_CACHE_CONTROL,
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": CONTENT_CSP,
           };
-          const etag = upstreamRes.headers.get("etag");
+          const etag = upstreamRes.headers.get("etag") ?? cached?.upstreamTag;
           if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
           res.writeHead(304, head);
           res.end();
@@ -1307,8 +1328,10 @@ async function handle(req, res) {
         }
         if (upstreamRes.status !== 200) {
           await upstreamRes.body?.cancel();
-          if (upstreamRes.status === 404 || upstreamRes.status === 403)
+          if (upstreamRes.status === 404 || upstreamRes.status === 403) {
+            if (cached && thumbnails.get(cacheKey) === cached) evictThumbnail(cacheKey);
             throw fail(404, "Contenu introuvable.");
+          }
           if (upstreamRes.status === 400 || upstreamRes.status === 422)
             throw fail(upstreamRes.status, "Requête de contenu invalide.");
           if (upstreamRes.status === 429)
@@ -1317,6 +1340,10 @@ async function handle(req, res) {
             503,
             "Ce contenu est momentanément indisponible. Réessayez.",
           );
+        }
+        if (generation !== recordReads.generation()) {
+          await upstreamRes.body?.cancel();
+          throw fail(404, "Document introuvable.");
         }
         const rawType = (upstreamRes.headers.get("content-type") || "").trim();
         const mediaType = rawType.split(";", 1)[0].trim().toLowerCase();
@@ -1348,7 +1375,7 @@ async function handle(req, res) {
           res.end();
           return;
         }
-        if (cacheKey && SAFE_INLINE_IMAGES.has(contentType) &&
+        if (cacheKey && etag && SAFE_INLINE_IMAGES.has(contentType) &&
             (!length || Number(length) <= MAX_THUMBNAIL_BYTES)) {
           let size = 0;
           const chunks = [];
@@ -1363,9 +1390,8 @@ async function handle(req, res) {
               const bytes = Buffer.concat(chunks, size);
               rememberThumbnail(cacheKey, {
                 ...head,
-                ETag: head.ETag ?? `W/${tag(bytes)}`,
                 "Content-Length": bytes.length,
-              }, bytes);
+              }, bytes, etag);
             }
           }, res);
         } else {

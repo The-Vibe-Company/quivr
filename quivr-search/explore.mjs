@@ -617,6 +617,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const fresh = corpora.get(id);
       if (fresh && Date.now() - fresh.at < CORPUS_TTL_MS) return fresh.value;
       const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, sharedTimeout, sharedSignal);
+      sharedSignal.throwIfAborted();
       if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
       // A corpus the key cannot read, or that is gone, is not offered; any
       // other answer is passing, and the corpus is described again later.
@@ -635,6 +636,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   }
 
   const corpusStats = new Map();
+  let corpusGeneration = 0;
   function statsFor(id) {
     let entry = corpusStats.get(id);
     if (entry?.refresh || (entry && Date.now() < entry.until)) return entry;
@@ -863,6 +865,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         break;
       }
       const pageRecords = Array.isArray(response.data?.items) ? response.data.items : [];
+      signal?.throwIfAborted();
       rememberSources(pageRecords);
       const hydrated = await hydrate(pageRecords, signal);
       let truncatedPage = false;
@@ -914,6 +917,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       return listApart(ids, predicates, limit, readSplit(cursor, ids, predicates, modality), signal, listBudget, isolatedCodes, modality);
     const response = await browseOnce(ids, predicates, limit, cursor, modality, listBudget, signal);
     if (response.status === 200) {
+      signal?.throwIfAborted();
       rememberSources(response.data?.items);
       return response.data;
     }
@@ -1113,6 +1117,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         const response = await browseOnce([id], predicates, limit, cursor, modality, budget, signal);
         if (response.status !== 200) return { id, response };
         const items = response.data?.items || [];
+        signal?.throwIfAborted();
         rememberSources(items);
         const at = last ? items.findIndex((r) => r.record_id === last) : -1;
         const from = at >= 0 ? at + 1 : Math.min(skip, items.length);
@@ -1734,6 +1739,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
   // The current Version of each listed Record, in order; withdrawn ones left out.
   async function hydrate(records, signal) {
+    signal?.throwIfAborted();
     const shown = records.filter((r) => !r.withdrawn && r.current_version_id);
     if (!shown.length) return [];
     rememberSources(shown);
@@ -1804,30 +1810,31 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         common: COMMON_FIELDS,
         own: [],
       });
-      return {
-        items: (
-          await Promise.all(
-            (await readable({ fresh })).map(async (id) => {
-              // One gone since it was looked up is left out.
-              const described = await corpus(id).catch((error) => (error.status === 404 ? null : fallback(id)));
-              if (!described) return null;
-              const stats = statsFor(id);
-              if (waitForCounts) await stats.refresh;
-              if (corpusStats.get(id) !== stats) return null;
-              return {
-                ...described,
-                documents: stats.documents,
-                has_images: Date.now() < stats.until ? stats.has_images : undefined,
-                has_images_until: stats.has_images === undefined ? undefined : stats.until,
-              };
-            }),
-          )
-        ).filter(Boolean),
-      };
+      const ids = await readable({ fresh });
+      const generation = corpusGeneration;
+      let countsRefreshing = false;
+      const items = await Promise.all(ids.map(async (id) => {
+        const described = await corpus(id).catch((error) => (error.status === 404 ? null : fallback(id)));
+        if (!described || generation !== corpusGeneration) return null;
+        const stats = statsFor(id);
+        if (waitForCounts) await stats.refresh;
+        else if (stats.refresh) countsRefreshing = true;
+        if (corpusStats.get(id) !== stats) return null;
+        const hasImages = Date.now() < stats.until ? stats.has_images : undefined;
+        return {
+          ...described,
+          documents: stats.documents,
+          has_images: hasImages,
+          has_images_until: hasImages === undefined ? undefined : stats.until,
+        };
+      }));
+      if (generation !== corpusGeneration) return this.corpora({ waitForCounts });
+      return { items: items.filter(Boolean), ...(countsRefreshing ? { counts_refreshing: true } : {}) };
     },
     /** GET /demo/explore: a page of documents, newest first, or a search's best (?q=). */
     async page(params, signal) {
       const ids = await picked(params);
+      signal = records.signal(signal);
       const predicates = predicatesOf(params.get("metadata"));
       const modality = modalityOf(params.get("modality"));
       const query = (params.get("q") || "").trim();
@@ -1868,6 +1875,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         if (!infos) corporaController.abort();
       }
       const rows = data.rows ?? (await hydrate(data.items || [], signal));
+      signal.throwIfAborted();
       const mapped = rows.map((r) => row(r, infos.get(r.record.source?.corpus_id) || { common: COMMON_FIELDS, own: [] }));
       const page = {
         items: modality === "text" ? mapped.filter((item) => !isImageItem(item)) : mapped,
@@ -1951,6 +1959,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     },
     /** Invalidate scope-dependent Explorer caches. */
     dropCorpora(ids) {
+      corpusGeneration++;
       for (const id of ids) {
         corpora.delete(id);
         corporaInFlight.get(id)?.controller.abort(failure(403, "Corpus non autorisé."));

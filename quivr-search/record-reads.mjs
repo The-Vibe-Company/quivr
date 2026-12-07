@@ -22,19 +22,25 @@ export function createRecordReads() {
   const versions = new Recent();
   const sources = new Recent();
   let generation = 0;
+  let scope = new AbortController();
   let lookupUnsupportedUntil = 0;
 
   return {
     versions,
     sources,
     generation: () => generation,
+    signal: (signal) => signal ? AbortSignal.any([signal, scope.signal]) : scope.signal,
     clear() {
       generation++;
+      const previous = scope;
+      scope = new AbortController();
       versions.clear();
       sources.clear();
+      previous.abort(Object.assign(new Error("La liste des corpus a changé. Réessayez."), { status: 409 }));
     },
     // Retry slices individually on older engines or if a lookup cannot answer.
     async lookup(upstream, wanted, accept, timeout, signal) {
+      signal?.throwIfAborted();
       if (!wanted.length || Date.now() < lookupUnsupportedUntil) return;
       const started = generation;
       for (let at = 0; at < wanted.length; at += LOOKUP_LIMIT) {
@@ -46,6 +52,7 @@ export function createRecordReads() {
           if (signal?.aborted) throw error;
           return;
         }
+        signal?.throwIfAborted();
         if (generation !== started) return;
         const answers = response.data?.items;
         if ([404, 405, 501].includes(response.status) ||

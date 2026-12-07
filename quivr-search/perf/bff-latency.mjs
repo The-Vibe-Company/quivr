@@ -16,10 +16,16 @@ const version = (id) => ({
 });
 const bytes = Buffer.alloc(24 * 1024, 1);
 const routes = [];
+let storageReads = 0;
 const core = http.createServer(async (req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
   routes.push(path);
   if (path.endsWith("/content")) {
+    if (req.headers["if-none-match"] === '"fixture"') {
+      res.writeHead(304, { ETag: '"fixture"' });
+      return res.end();
+    }
+    storageReads++;
     // A fixed upstream delay keeps transport changes measurable on loopback.
     await new Promise((done) => setTimeout(done, 8));
     res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": bytes.length, ETag: '"fixture"' });
@@ -71,6 +77,7 @@ try {
   const base = "http://" + String(output).match(/127\.0\.0\.1:\d+/)[0];
   async function request(path, options, expectedItems) {
     routes.length = 0;
+    storageReads = 0;
     const started = performance.now();
     const response = await fetch(base + path, options);
     assert.equal(response.status, 200, path);
@@ -80,7 +87,7 @@ try {
     } else {
       await response.arrayBuffer();
     }
-    return { calls: routes.length, ms: performance.now() - started };
+    return { calls: routes.length, storageReads, ms: performance.now() - started };
   }
   await request("/demo/session");
   const images = await request("/demo/images/search", {
@@ -123,7 +130,8 @@ try {
     brotli_q5_bytes: compress(5).length, brotli_q2_bytes: compress(2).length,
     thumbnail_cold_ms: median(cold.map((sample) => sample.ms)),
     thumbnail_warm_ms: median(warm.map((sample) => sample.ms)),
-    thumbnail_warm_core_calls: median(warm.map((sample) => sample.calls)),
+    thumbnail_warm_core_calls: Number(median(warm.map((sample) => sample.calls))),
+    thumbnail_warm_storage_reads: Number(median(warm.map((sample) => sample.storageReads))),
   }, null, 2));
 } finally {
   if (demo.exitCode === null && demo.signalCode === null) {

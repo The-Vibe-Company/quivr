@@ -4,6 +4,7 @@ import { once } from "node:events";
 import http from "node:http";
 import test from "node:test";
 import { createImages } from "../images.mjs";
+import { createRecordReads } from "../record-reads.mjs";
 
 const photoRecord = (id, corpus = "demo", extra = {}) => ({
   record_id: id,
@@ -229,6 +230,7 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
                 version_id: "ver_match",
                 source: { corpus_id: "wires", namespace: "Photo Pool" },
                 title: "Similar harbor view",
+                excerpt: { text: "A matching passage from another part." },
                 common_metadata: {
                   caption: hasCaption ? "Mooring lines in morning mist" : undefined,
                   published_at: "2030-01-02T00:00:00Z",
@@ -1063,4 +1065,29 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
   assert.deepEqual(fenced.calls, ["POST /v0/search", "POST /v0/records/lookup"]);
   assert.equal(fencedSearch.items.length, 48);
   assert.ok(!fencedSearch.items.some((item) => item.record_id === "rec_02" || item.record_id === "rec_05"));
+});
+
+
+test("an image page admitted before a scope change cannot hydrate dropped records", async () => {
+  const listing = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const records = createRecordReads();
+  const calls = [];
+  const images = createImages({
+    readable: async () => ["archive"],
+    records,
+    upstream: async (path) => {
+      calls.push(path);
+      started.resolve();
+      return listing.promise;
+    },
+  });
+
+  const page = images.feed(new URLSearchParams());
+  await started.promise;
+  records.clear();
+  images.dropCorpora(["archive"]);
+  listing.resolve({ status: 200, data: { items: [photoRecord("photo", "archive")] } });
+  await assert.rejects(page, { status: 409 });
+  assert.equal(calls.length, 1, "the dropped listing must not trigger record/version hydration");
 });

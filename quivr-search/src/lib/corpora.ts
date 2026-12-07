@@ -43,7 +43,7 @@ export const COMMON_TYPES: [string, FieldType][] = [
 ];
 
 export const fetchCorpora = (signal?: AbortSignal, waitForCounts = false) =>
-  request<{ items: Corpus[] }>(waitForCounts ? "/demo/corpora?counts=wait" : "/demo/corpora", undefined, signal, "GET", waitForCounts ? 40_000 : 20_000);
+  request<{ items: Corpus[]; counts_refreshing?: boolean }>(waitForCounts ? "/demo/corpora?counts=wait" : "/demo/corpora", undefined, signal, "GET", waitForCounts ? 40_000 : 20_000);
 
 const COMMON_LABELS: Record<string, string> = {
   "metadata.language": "Langue",

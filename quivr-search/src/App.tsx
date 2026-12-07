@@ -453,10 +453,10 @@ function Dashboard({
       controller.signal.throwIfAborted();
       return fetchCorpora(controller.signal);
     })
-      .then(async ({ items }) => {
+      .then(async ({ items, counts_refreshing }) => {
         if (controller.signal.aborted) return;
         applyCorpora(items);
-        if (items.some((item) => item.documents === undefined)) {
+        if (counts_refreshing) {
           const withCounts = await fetchCorpora(controller.signal, true);
           if (!controller.signal.aborted) applyCorpora(withCounts.items);
         }

@@ -196,8 +196,8 @@ const parseLimit = (raw, fallback) => {
   return Math.min(n, MAX_LIMIT);
 };
 
-export function createImages({ upstream, readable, history, records = createRecordReads() }) {
-  const { versions, sources } = records;
+export function createImages({ upstream, readable, history, records: recordReads = createRecordReads() }) {
+  const { versions, sources } = recordReads;
   // Short-lived hint of corpora whose active generation rejects modality search
   // (used only to skip failing corpora on multi-corpus "Tous" requests).
   const noModalityUntil = new Map();
@@ -264,7 +264,7 @@ export function createImages({ upstream, readable, history, records = createReco
           : { record_id: recordId },
       );
     }
-    await records.lookup(call, wanted, (entry, item) => {
+    await recordReads.lookup(call, wanted, (entry, item) => {
       if (item?.record?.source?.corpus_id) {
         rememberSource(entry.record_id, item.record.source);
       }
@@ -283,7 +283,7 @@ export function createImages({ upstream, readable, history, records = createReco
       const cached = versions.get(versionId);
       return cached;
     }
-    const generation = records.generation();
+    const generation = recordReads.generation();
     const response = await call(
       `/v0/records/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}`,
       "GET",
@@ -294,7 +294,7 @@ export function createImages({ upstream, readable, history, records = createReco
     if (response.status === 404 || response.status === 403) return null;
     if (response.status !== 200)
       throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
-    if (generation === records.generation()) rememberVersion(recordId, versionId, response.data);
+    if (generation === recordReads.generation()) rememberVersion(recordId, versionId, response.data);
     return response.data;
   }
 
@@ -303,7 +303,7 @@ export function createImages({ upstream, readable, history, records = createReco
       const cached = sources.get(recordId);
       return cached;
     }
-    const generation = records.generation();
+    const generation = recordReads.generation();
     const response = await call(
       `/v0/records/${encodeURIComponent(recordId)}`,
       "GET",
@@ -314,11 +314,12 @@ export function createImages({ upstream, readable, history, records = createReco
     if (response.status === 404 || response.status === 403) return null;
     if (response.status !== 200)
       throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
-    if (generation === records.generation()) rememberSource(recordId, response.data.source);
+    if (generation === recordReads.generation()) rememberSource(recordId, response.data.source);
     return response.data.source;
   }
 
   async function hydrateRecords(call, records, signal) {
+    signal?.throwIfAborted();
     const seen = new Set();
     const unique = [];
     for (const r of records) {
@@ -508,6 +509,9 @@ export function createImages({ upstream, readable, history, records = createReco
   }
 
   return {
+    dropCorpora(ids) {
+      for (const id of ids) noModalityUntil.delete(id);
+    },
     /** GET /demo/images/feed?corpora=...&limit=60 */
     async feed(params, signal) {
       const started = performance.now();
@@ -517,6 +521,7 @@ export function createImages({ upstream, readable, history, records = createReco
           ? rawCorpora.split(",").map((s) => s.trim())
           : undefined;
       const ids = await resolveCorpora(requested);
+      signal = recordReads.signal(signal);
       const limit = parseLimit(params.get("limit"), DEFAULT_FEED_LIMIT);
 
       if (!ids.length) {
@@ -693,6 +698,7 @@ export function createImages({ upstream, readable, history, records = createReco
       if (!primaryItems.length && !excludedItems.length && !broadItems.length && failedCount > 0)
         throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
 
+      signal.throwIfAborted();
       let merged = primaryItems;
       if (excludedItems.length || broadItems.length || records.length > primaryItems.length || ids.length > 1) {
         const byId = new Map();
@@ -767,6 +773,7 @@ export function createImages({ upstream, readable, history, records = createReco
         throw failure(400, "Identifiant d’image invalide.");
 
       const ids = await resolveCorpora(body.corpora);
+      signal = recordReads.signal(signal);
       const limit = parseLimit(body.limit, DEFAULT_SEARCH_LIMIT);
       const mode = query ? "text_to_image" : "image_to_image";
 
@@ -868,6 +875,7 @@ export function createImages({ upstream, readable, history, records = createReco
               return { corpusId, response: res };
             }
             if (isCorpusCapabilityRejection(res)) {
+              signal.throwIfAborted();
               rememberNoModality(corpusId);
               return { corpusId, excluded: true };
             }
@@ -1014,6 +1022,7 @@ export function createImages({ upstream, readable, history, records = createReco
         }
       }
 
+      signal.throwIfAborted();
       const rawHits = Array.isArray(response.data?.items)
         ? [...response.data.items]
         : [];
@@ -1030,7 +1039,7 @@ export function createImages({ upstream, readable, history, records = createReco
         const hitMedia = normalizeMedia(hit.media);
         const metadata = hit.common_metadata;
         const hitHeadline = nonEmpty(hit.headline) || nonEmpty(hit.title) || nonEmpty(metadata?.title);
-        const hitCaption = nonEmpty(hit.caption) || nonEmpty(metadata?.caption) || nonEmpty(hit.excerpt?.text);
+        const hitCaption = nonEmpty(hit.caption) || nonEmpty(metadata?.caption);
         const hitCorpus = nonEmpty(hit.source?.corpus_id ?? hit.corpus_id);
         const namespace = nonEmpty(hit.source?.namespace) || nonEmpty(hit.source) || nonEmpty(hit.namespace);
         const sourceName = nonEmpty(metadata?.source) || namespace;
@@ -1041,8 +1050,8 @@ export function createImages({ upstream, readable, history, records = createReco
         const rank = finiteNumber(hit.rank) ?? index + 1;
         const explanation = nonEmpty(hit.explanation);
 
-        // Read the full Version when the hit lacks display text. The
-        // Lightbox always reads canonical captions and metadata separately.
+        // A match excerpt can come from any Part. Use an explicit caption
+        // here, or read the full Version to find the canonical caption.
         if (hitMedia && hitHeadline && hitCorpus && hitCaption && hitCaption !== hitHeadline) {
           enriched[index] = {
             record_id: hit.record_id,
@@ -1110,9 +1119,8 @@ export function createImages({ upstream, readable, history, records = createReco
           if (mergedMedia) {
             const headline = hitHeadline || base?.headline || hit.record_id;
             const caption =
-              hitCaption && hitCaption !== headline
-                ? hitCaption
-                : base?.caption || "";
+              [hitCaption, base?.caption, nonEmpty(hit.excerpt?.text)]
+                .find((candidate) => candidate && candidate !== headline) || "";
             enriched[index] = {
               record_id: hit.record_id,
               version_id: hit.version_id,
@@ -1134,13 +1142,14 @@ export function createImages({ upstream, readable, history, records = createReco
 
         // Last resort: core hydrated hit.media even if the version fetch missed.
         if (hitMedia) {
-          const headline = hitHeadline || hitCaption || hit.record_id;
+          const caption = hitCaption || nonEmpty(hit.excerpt?.text);
+          const headline = hitHeadline || caption || hit.record_id;
           enriched[index] = {
             record_id: hit.record_id,
             version_id: hit.version_id,
             corpus_id: hitCorpus || source?.corpus_id || "",
             headline,
-            caption: hitCaption && hitCaption !== headline ? hitCaption : "",
+            caption: caption && caption !== headline ? caption : "",
             source: sourceName || nonEmpty(source?.namespace),
             created_at: createdAt,
             media: hitMedia,

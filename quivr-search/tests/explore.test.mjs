@@ -109,7 +109,7 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
   assert.equal(ok.searches[1].body.profile, "deep");
   assert.deepEqual(ok.searches[1].body.corpus_ids, ["corpus_a", "corpus_b"]);
   assert.deepEqual(ok.searches[1].body.filter, { metadata: [filter] });
-  assert.equal(ok.searches[1].signal, signal);
+  assert.equal(ok.searches[1].signal.aborted, false);
   assert.ok(ok.searches[0].timeout > 34000 && ok.searches[0].timeout <= 35000);
   assert.ok(ok.searches[1].timeout > 34000 && ok.searches[1].timeout <= 35000);
   assert.deepEqual(page.items.map((i) => i.record_id ?? i.record?.record_id), ["rec-1"]);
@@ -435,7 +435,7 @@ test("Explorer page forwards abort signal and stops follow-up hydration when cli
     (error) => error.name === "AbortError",
   );
   assert.equal(seen[0].path, "/v0/search");
-  assert.equal(seen[0].signal, controller.signal);
+  assert.equal(seen[0].signal.aborted, true);
   // Aborting during the first record read prevents all remaining workers and queued records from starting.
   assert.equal(seen.filter((s) => s.path.startsWith("/v0/records/")).length, 1);
 });
@@ -2362,7 +2362,9 @@ test("corpus counts and image capability refresh without blocking the corpus pic
       return { status: 200, data: { name: "Text archive" } };
     },
   });
-  assert.equal((await explorer.corpora()).items[0].documents, undefined);
+  const cold = await explorer.corpora();
+  assert.equal(cold.items[0].documents, undefined);
+  assert.equal(cold.counts_refreshing, true);
   const initial = explorer.corpora({ waitForCounts: true });
   count.resolve({ status: 200, data: { count: 12 } });
   const [first] = (await initial).items;
@@ -2371,8 +2373,9 @@ test("corpus counts and image capability refresh without blocking the corpus pic
 
   t.mock.timers.tick(60_000);
   count = Promise.withResolvers();
-  const [stale] = (await explorer.corpora()).items;
-  assert.equal(stale.documents, 12);
+  const stale = await explorer.corpora();
+  assert.equal(stale.items[0].documents, 12);
+  assert.equal(stale.counts_refreshing, true);
   const pending = explorer.corpora({ waitForCounts: true });
   count.resolve({ status: 200, data: { count: 15 } });
   assert.equal((await pending).items[0].documents, 15);
@@ -2382,4 +2385,26 @@ test("corpus counts and image capability refresh without blocking the corpus pic
   count = Promise.withResolvers();
   assert.equal((await explorer.corpora()).items[0].documents, undefined);
   count.resolve({ status: 200, data: { count: 8 } });
+});
+
+
+test("a dropped corpus cannot seed counts after its pending description settles", async () => {
+  const description = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let ids = ["archive"];
+  const explorer = createExplorer({
+    readable: async () => ids,
+    demo: () => "demo",
+    upstream: async (path) => {
+      assert.equal(path, "/v0/corpora/archive");
+      started.resolve();
+      return description.promise;
+    },
+  });
+  const pending = explorer.corpora();
+  await started.promise;
+  ids = [];
+  explorer.dropCorpora(new Set(["archive"]));
+  description.resolve({ status: 200, data: { name: "Archive" } });
+  assert.deepEqual((await pending).items, []);
 });
