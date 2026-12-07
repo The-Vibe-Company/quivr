@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"strings"
 	"unicode"
@@ -72,7 +73,7 @@ func (c configuration) documentInput(title, body string) string {
 const noOffsetsJSONSize = 18
 
 // tokenInputJSONSize returns the exact UTF-8 byte length that encoding/json
-// produces for one tokenInput row without allocating or marshaling.
+// produces for one tokenInput row without allocating for valid UTF-8.
 func tokenInputJSONSize(in tokenInput) int {
 	// {"text":"","special":true} = 26 bytes; {"text":"","special":false} = 27 bytes.
 	n := 27
@@ -104,7 +105,10 @@ func tokenInputJSONSize(in tokenInput) int {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		switch {
 		case r == utf8.RuneError && size == 1:
-			n += 6 // encoding/json escapes each invalid byte as \ufffd
+			// The encoder can emit either an escape or a literal replacement
+			// rune depending on the Go version. Use the wire encoding here.
+			raw, _ := json.Marshal(in)
+			return len(raw)
 		case r == '\u2028' || r == '\u2029':
 			n += 6
 		default:
