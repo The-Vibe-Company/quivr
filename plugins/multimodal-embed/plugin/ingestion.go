@@ -189,6 +189,15 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		start = end
 	}
 
+	workCtx, cancelWork := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		// Stop sibling work on an early return and wait for any image cache
+		// writes to finish before handing the request back to the caller.
+		cancelWork()
+		workers.Wait()
+	}()
+
 	var imageDone chan imageResult
 	visualSpecs := slices.Clone(plan.visuals)
 	if len(visualSpecs) > 0 {
@@ -206,14 +215,11 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 			}
 		}
 		if len(calls) > 0 {
-			// The caller can reuse its request after a text error. The image
-			// worker owns this copy and can publish even if nobody is waiting.
-			imageReq := *req
 			imageDone = make(chan imageResult, 1)
-			go func() {
-				visual, err := i.embedImageSpecs(ctx, &imageReq, visualSpecs)
+			workers.Go(func() {
+				visual, err := i.embedImageSpecs(workCtx, req, visualSpecs)
 				imageDone <- imageResult{vectors: visual, err: err}
-			}()
+			})
 		}
 	}
 
@@ -227,7 +233,7 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 			if c.BatchWaitMS > 0 {
 				// Wait for a queue slot only when there is no outstanding
 				// result to consume. A full queue must not hide an earlier error.
-				call.result, call.err = i.documents.submitWithAdmission(ctx, req.OrganizationID, call.inputs, req.InvocationID, submitted == n, call.tokens)
+				call.result, call.err = i.documents.submitWithAdmission(workCtx, req.OrganizationID, call.inputs, req.InvocationID, submitted == n, call.tokens)
 				if call.result == nil && call.err == nil {
 					break
 				}
@@ -236,13 +242,13 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 				result := make(chan documentResult, 1)
 				call.result = result
 				run := func() {
-					vectors, err := i.provider.requestWithCost(ctx, call.inputs, "document", []string{invocation}, false, &call.tokens)
+					vectors, err := i.provider.requestWithCost(workCtx, call.inputs, "document", []string{invocation}, false, &call.tokens)
 					result <- documentResult{vectors: vectors, err: err}
 				}
 				if window == 1 {
 					run()
 				} else {
-					go run()
+					workers.Go(run)
 				}
 			}
 			submitted++
@@ -251,7 +257,7 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		out := documentResult{err: call.err}
 		if out.err == nil {
 			if c.BatchWaitMS > 0 {
-				out.vectors, out.err = awaitDocumentResult(ctx, call.result)
+				out.vectors, out.err = awaitDocumentResult(workCtx, call.result)
 			} else {
 				out = <-call.result
 			}
@@ -277,7 +283,7 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	if len(visualSpecs) > 0 {
 		var out imageResult
 		if imageDone == nil {
-			out.vectors, out.err = i.embedImageSpecs(ctx, req, visualSpecs)
+			out.vectors, out.err = i.embedImageSpecs(workCtx, req, visualSpecs)
 		} else {
 			out = <-imageDone
 		}
