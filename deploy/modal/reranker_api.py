@@ -19,6 +19,7 @@ QWEN_PREFIX = (
 )
 QWEN_SUFFIX = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
 QWEN_INSTRUCTION = 'Given a web search query, retrieve relevant passages that answer the query'
+QWEN_DOCUMENT_PREFIX = '<Document>: '
 
 
 class InvalidRequest(ValueError):
@@ -83,8 +84,12 @@ def parse_request(body):
                          raw_score, body.get('return_text', False))
 
 
+def qwen_query_prefix(query, instruction):
+    return f'<Instruct>: {instruction or QWEN_INSTRUCTION}\n<Query>: {query}\n'
+
+
 def qwen_pair(query, text, instruction):
-    return f'<Instruct>: {instruction or QWEN_INSTRUCTION}\n<Query>: {query}\n<Document>: {text}'
+    return qwen_query_prefix(query, instruction) + QWEN_DOCUMENT_PREFIX + text
 
 
 def classifier_query(query, instruction):

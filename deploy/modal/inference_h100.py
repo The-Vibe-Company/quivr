@@ -1384,7 +1384,7 @@ class Inference:
 
     def _prepare(self, request, *, tokenizer=None, prefix=None, suffix=None, max_tokens=None):
         """Token ids per pair, or None when even the instruction and an alert overflow the window."""
-        from reranker_api import qwen_pair
+        from reranker_api import QWEN_DOCUMENT_PREFIX, qwen_pair, qwen_query_prefix
         tokenizer = self.tokenizer if tokenizer is None else tokenizer
         prefix = self.prefix if prefix is None else prefix
         suffix = self.suffix if suffix is None else suffix
@@ -1416,6 +1416,24 @@ class Inference:
             prompts, truncate = build(fitted), False
         else:
             tokenizer.truncation_side = request.direction
+            query = pairs[0][0] if pairs else None
+            if budget > 0 and len(pairs) > 1 and all(q == query for q, _ in pairs):
+                # Both pinned Qwen tokenizers pre-split before "<Document". Keep the newline
+                # with the query: trailing query punctuation and whitespace can merge with it.
+                # The fixed marker also keeps document whitespace and punctuation joins intact.
+                shared, *documents = tokenizer(
+                    [qwen_query_prefix(query, request.instruction),
+                     *(QWEN_DOCUMENT_PREFIX + text for _, text in pairs)],
+                    add_special_tokens=False, truncation=False, verbose=False)['input_ids']
+                if not request.truncate:
+                    start = prefix + shared
+                    return [{'input_ids': start + doc + suffix} for doc in documents]
+                bodies = [shared + doc for doc in documents]
+                if request.direction == 'left':
+                    bodies = [body[-budget:] for body in bodies]
+                else:
+                    bodies = [body[:budget] for body in bodies]
+                return [{'input_ids': prefix + body + suffix} for body in bodies]
             prompts, truncate = [qwen_pair(query, text, request.instruction) for query, text in pairs], request.truncate
         bodies = tokenizer(prompts, add_special_tokens=False, truncation=truncate,
                            max_length=budget, verbose=False)['input_ids']
