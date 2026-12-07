@@ -17,6 +17,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/transport/httpapi"
 	"github.com/The-Vibe-Company/quivr/internal/uploads"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -257,6 +258,7 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 			}
 		}
 		checkPages(t, false)
+		checkPages(t, true)
 
 		installModalitySync(t)
 		exec(`UPDATE records SET current_modality_mask=record_catalog_modality_mask(organization,current_version_id)
@@ -315,23 +317,53 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 				t.Fatalf("record %s mask = %v, want %v: %v", id, got, want, err)
 			}
 		}
-		text, image := pgtype.Int2{Int16: 1, Valid: true}, pgtype.Int2{Int16: 2, Valid: true}
+		text := pgtype.Int2{Int16: 1, Valid: true}
 		exec(`UPDATE records SET current_version_id=NULL WHERE (organization,id)=($1,'r3')`, org)
 		check("r3", pgtype.Int2{})
 		exec(`UPDATE records SET current_version_id='v3' WHERE (organization,id)=($1,'r3')`, org)
 		check("r3", text)
 		exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest,modality_mask)
- VALUES($1,'alternate','v3','plugin:alternate@1','alternate',2)`, org)
-		exec(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role)
- VALUES($1,'v3',$2,'alternate','evaluation')`, org, g.ID)
-		check("r3", pgtype.Int2{})
-		exec(`DELETE FROM projection_coverage WHERE (organization,version_id,generation_id,plugin_id)=($1,'v3',$2,'')`, org, g.ID)
+ VALUES($1,'alternate','v3','plugin:alternate@1','alternate',2),
+ ($1,'other-alternate','v3','plugin:other@1','other-alternate',2)`, org)
+		// Independent backfills keep shared Record locks through commit.
+		// Neither coverage publication may need to upgrade either lock.
+		deadline, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		insertCoverage := func(segmentation string) pgx.Tx {
+			t.Helper()
+			tx, err := pool.Begin(deadline)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = tx.Rollback(context.WithoutCancel(ctx)) })
+			if _, err = tx.Exec(deadline, `SELECT id FROM records WHERE (organization,id)=($1,'r3') FOR SHARE`, org); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tx.Exec(deadline, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role)
+ VALUES($1,'v3',$2,$3,'evaluation')`, org, g.ID, segmentation); err != nil {
+				t.Fatal(err)
+			}
+			return tx
+		}
+		first, next := insertCoverage("alternate"), insertCoverage("other-alternate")
+		if err := first.Commit(deadline); err != nil {
+			t.Fatal(err)
+		}
+		if err := next.Commit(deadline); err != nil {
+			t.Fatal(err)
+		}
+		exec(`UPDATE projection_coverage SET role='evaluation' WHERE (organization,version_id,generation_id,plugin_id)=($1,'v3',$2,'')`, org, g.ID)
 		exec(`UPDATE projection_coverage SET role='served' WHERE (organization,version_id,generation_id,plugin_id)=($1,'v3',$2,'alternate')`, org, g.ID)
-		check("r3", image)
+		check("r3", text)
 		q := content.RecordQuery{CorpusIDs: []string{cid}, Modality: "text", Limit: 10}
 		got, err := store.Records(visibility.WithPrincipals(ctx, []string{"user:reader"}), org, cid, q)
 		if err != nil || len(got) != 1 || got[0].ID != "r1" {
 			t.Fatalf("text records after coverage switch = %v: %v", got, err)
+		}
+		q.Modality = "image"
+		got, err = store.Records(visibility.WithPrincipals(ctx, []string{"user:reader"}), org, cid, q)
+		if err != nil || len(got) != 1 || got[0].ID != "r3" {
+			t.Fatalf("image records after coverage switch = %v: %v", got, err)
 		}
 	})
 

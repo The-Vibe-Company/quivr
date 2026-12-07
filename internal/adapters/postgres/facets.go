@@ -125,7 +125,7 @@ func planFacetRows(ctx context.Context, db querier, pool *pgxpool.Pool, org stri
 // how few Records a sample keeps, so it estimates every count as small, and
 // the nested-loop plans it chooses read a field one index probe at a time.
 func customPlans(ctx context.Context, tx querier) error {
-	_, err := tx.Exec(ctx, `SELECT set_config('plan_cache_mode','force_custom_plan',true)`)
+	_, err := tx.Exec(ctx, `SELECT set_config('plan_cache_mode','force_custom_plan',true),set_config('jit','off',true)`)
 	return err
 }
 

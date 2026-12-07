@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +40,27 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+		defer stop()
+		_ = tx.Rollback(cleanup)
+	}()
+	q.CorpusIDs = union(q.CorpusIDs, nil)
+	if len(q.CorpusIDs) == 0 {
+		q.CorpusIDs = []string{corpusID}
+	}
+	if q.Modality != "" && len(q.CorpusIDs) > 1 {
+		// Prove which corpora have a modal candidate in this same
+		// snapshot. During rollout a pending, empty corpus can need
+		// more work than a bounded metadata scan allows.
+		q.CorpusIDs, err = metadataModalCorpora(parent, tx, org, q)
+		if err != nil {
+			return nil, err
+		}
+		if len(q.CorpusIDs) == 0 {
+			return []content.Record{}, nil
+		}
+	}
 	ctx, cancel := context.WithTimeout(parent, metadataReadBudget)
 	defer cancel()
 	defer func() {
@@ -54,11 +76,6 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 			err = publicerr.FilterTooBroad
 		}
 	}()
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer stop()
-		_ = tx.Rollback(cleanup)
-	}()
 	// pgx may prepare a cold batch before executing its queued timeout.
 	// Start with a server guard for preparation as well as execution.
 	timeout, err := metadataTimeout(ctx)
@@ -67,10 +84,6 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	}
 	if _, err = tx.Exec(ctx, metadataTimeoutSQL, timeout); err != nil {
 		return nil, err
-	}
-	q.CorpusIDs = union(q.CorpusIDs, nil)
-	if len(q.CorpusIDs) == 0 {
-		q.CorpusIDs = []string{corpusID}
 	}
 	result = []content.Record{}
 	seen := map[string]bool{}
@@ -114,6 +127,28 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 		result = result[:q.Limit]
 	}
 	return result, nil
+}
+
+func metadataModalCorpora(ctx context.Context, tx pgx.Tx, org string, q content.RecordQuery) ([]string, error) {
+	routes := make([]string, 0, len(q.FilterRoutes))
+	for _, route := range q.FilterRoutes {
+		if slices.Contains(q.CorpusIDs, route.CorpusID) {
+			routes = append(routes, route.CorpusID)
+		}
+	}
+	args := []any{org, routes}
+	q.Metadata = nil
+	where := "records.organization=$1 AND records.corpus_id=requested.corpus_id" +
+		catalogPredicates(q, &args, "requested.corpus_id")
+	cursor, order := catalogCursor(q, &args)
+	where += cursor + visibilityPredicate(ctx, &args, "records")
+	page := catalogWindow("id,current_accepted_at", where, order, "1", q.Modality)
+	rows, err := tx.Query(ctx, `SELECT requested.corpus_id FROM unnest($2::text[]) AS requested(corpus_id)
+ CROSS JOIN LATERAL (`+page+`) candidate`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 const metadataTimeoutSQL = `SELECT set_config('statement_timeout',$1,true)`

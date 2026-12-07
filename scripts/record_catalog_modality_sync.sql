@@ -21,6 +21,7 @@ RETURNS smallint LANGUAGE sql AS $$
    WHERE (pc.organization,pc.version_id)=(org,version) LIMIT 2
   ) covering HAVING count(*)=1
  ) candidate JOIN segmentations header ON (header.organization,header.id)=(org,candidate.id)
+ WHERE NOT EXISTS(SELECT FROM record_modality_conflicts c WHERE (c.organization,c.version_id)=(org,version))
 $$;
 
 CREATE OR REPLACE FUNCTION record_catalog_modality_on_current() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -40,26 +41,31 @@ CREATE OR REPLACE FUNCTION record_catalog_modality_on_coverage() RETURNS trigger
 DECLARE
  org text;
  version text;
- record text;
- current_version text;
- mask smallint;
 BEGIN
- IF TG_OP='UPDATE' AND NEW.segmentation_id IS NOT DISTINCT FROM OLD.segmentation_id THEN
+ IF TG_OP='UPDATE'
+ AND (NEW.organization,NEW.version_id,NEW.segmentation_id) IS NOT DISTINCT FROM
+     (OLD.organization,OLD.version_id,OLD.segmentation_id) THEN
   RETURN NULL;
  END IF;
  org := COALESCE(NEW.organization,OLD.organization);
  version := COALESCE(NEW.version_id,OLD.version_id);
- -- Serialize with current-pointer publication and backfill, even when
- -- coverage is being installed for a version that is not yet current.
- SELECT r.id,r.current_version_id INTO record,current_version
- FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
- WHERE (v.organization,v.id)=(org,version) FOR NO KEY UPDATE OF r;
- IF current_version=version THEN
-  IF current_setting('transaction_isolation')='read committed' THEN
-   mask := record_catalog_modality_mask(org,version);
-  END IF;
-  UPDATE records r SET current_modality_mask=mask
-  WHERE (r.organization,r.id)=(org,record) AND r.current_modality_mask IS DISTINCT FROM mask;
+ -- Run after the writer has finished its guarded work, including any
+ -- legacy journal acquisition. Never upgrade a shared Record lock.
+ -- Committing coverage writes for an Organization serialize so simultaneous
+ -- inserts of two different segmentations cannot both certify uniqueness.
+ PERFORM pg_advisory_xact_lock(hashtextextended(org,642015));
+ IF current_setting('transaction_isolation')<>'read committed' OR TG_OP='UPDATE'
+ OR (TG_OP='INSERT' AND EXISTS (
+  SELECT FROM projection_coverage pc WHERE (pc.organization,pc.version_id)=(org,version)
+  AND pc.segmentation_id<>NEW.segmentation_id
+ )) OR (TG_OP='DELETE' AND NOT EXISTS (
+  SELECT FROM projection_coverage pc WHERE (pc.organization,pc.version_id)=(org,version)
+  AND pc.segmentation_id=OLD.segmentation_id
+ )) THEN
+  INSERT INTO record_modality_conflicts(organization,version_id,record_id)
+  SELECT v.organization,v.id,v.record_id FROM record_versions v
+  WHERE (v.organization,v.id)=(org,version)
+  ON CONFLICT DO NOTHING;
  END IF;
  RETURN NULL;
 END
@@ -68,7 +74,8 @@ $$;
 CREATE OR REPLACE TRIGGER record_catalog_modality_current
  BEFORE INSERT OR UPDATE OF current_version_id ON records
  FOR EACH ROW EXECUTE FUNCTION record_catalog_modality_on_current();
-CREATE OR REPLACE TRIGGER record_catalog_modality_coverage
+DROP TRIGGER IF EXISTS record_catalog_modality_coverage ON projection_coverage;
+CREATE CONSTRAINT TRIGGER record_catalog_modality_coverage
  AFTER INSERT OR DELETE OR UPDATE OF segmentation_id ON projection_coverage
- FOR EACH ROW EXECUTE FUNCTION record_catalog_modality_on_coverage();
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION record_catalog_modality_on_coverage();
 COMMIT;

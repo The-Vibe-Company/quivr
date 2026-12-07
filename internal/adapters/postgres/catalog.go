@@ -9,16 +9,18 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
 
-// catalogModality narrows candidates with the Record mask and then checks
-// current eligibility and serving coverage. The mask is populated only when
-// every coverage row for the current Version refers to the same segmentation.
+// Once a Version has changed or conflicting coverage, the routed
+// segmentation is authoritative. The conflict is permanent for that Version.
+const catalogModalityConflictSQL = `EXISTS (SELECT 1 FROM record_modality_conflicts conflict
+ WHERE (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id))`
+
 func catalogModality(modality string, versionJoined bool) string {
 	bit := catalogModalityBit(modality)
 	if bit == 0 {
 		return ""
 	}
-	return " AND (" + recordModalityBitSQL(bit) + " OR records.current_modality_mask IS NULL)" +
-		catalogServedModality(bit, versionJoined, false)
+	return " AND (" + recordModalityBitSQL(bit) + " OR records.current_modality_mask IS NULL OR " + catalogModalityConflictSQL + ")" +
+		catalogServedModality(versionJoined, catalogModalityMembership(bit, true))
 }
 
 func catalogModalityBit(modality string) int {
@@ -42,20 +44,29 @@ func recordModalityBitSQL(bit int) string {
 	return fmt.Sprintf("(records.current_modality_mask & %d) <> 0", bit)
 }
 
-func catalogServedModality(bit int, versionJoined, maskMatches bool) string {
+func catalogModalityMembership(bit int, useRecordMask bool) string {
+	// An individual filter needs only the first matching legacy segment.
+	match := fmt.Sprintf(`(SELECT COALESCE((header.modality_mask & %[1]d) <> 0,EXISTS(
+ SELECT 1 FROM segments sg WHERE (sg.organization,sg.segmentation_id)=(header.organization,header.id)
+ AND (%[2]s & %[1]d) <> 0))
+ FROM segmentations header WHERE (header.organization,header.id)=(pc.organization,pc.segmentation_id))`, bit, segmentModalityBitSQL)
+	if useRecordMask {
+		cached := fmt.Sprintf("CASE WHEN NOT %s THEN (records.current_modality_mask & %d) <> 0 END", catalogModalityConflictSQL, bit)
+		match = "COALESCE(" + cached + "," + match + ")"
+	}
+	return " AND " + match
+}
+
+func catalogServedModality(versionJoined bool, membership string) string {
 	join, eligible := "", ""
 	if !versionJoined {
 		join = " JOIN record_versions v ON (v.organization,v.id)=(pc.organization,pc.version_id)"
 		eligible = " AND " + strings.ReplaceAll(eligibleVersionPointSQL, "r.", "records.")
 	}
-	mask := ""
-	if !maskMatches {
-		mask = fmt.Sprintf(` AND (COALESCE(records.current_modality_mask,%s) & %d) <> 0`, coverageModalityMaskSQL, bit)
-	}
 	return ` AND EXISTS (SELECT 1 FROM projection_coverage pc` + join +
 		` WHERE pc.organization=records.organization AND pc.version_id=records.current_version_id
  AND pc.generation_id=` + routedGenerationSQL("records.organization", "records.corpus_id") +
-		` AND ` + effectiveCoverageSQL("pc") + eligible + mask + " OFFSET 0)"
+		` AND ` + effectiveCoverageSQL("pc") + eligible + membership + " OFFSET 0)"
 }
 
 const segmentModalitySQL = `COALESCE(NULLIF(sg.derivation->>'modality',''),

@@ -154,6 +154,11 @@ func (s RecordStore) Records(ctx context.Context, org, corpusID string, q conten
 	return records, rows.Err()
 }
 
+// RecordsByModality offers the routed catalog its canonical modality seek.
+func (s RecordStore) RecordsByModality(ctx context.Context, org, corpusID string, q content.RecordQuery) ([]content.Record, error) {
+	return s.Records(ctx, org, corpusID, q)
+}
+
 // catalogWindow seeks the populated and pending masks separately so neither
 // branch hides the other's partial index. Both use the same cursor and cap
 // before merging. Coverage and eligibility still fence each admitted Record.
@@ -164,9 +169,16 @@ func catalogWindow(columns, where, order, limit, modality string) string {
 	if bit != 1 && bit != 2 {
 		return selectRows + catalogModality(modality, false) + ordered
 	}
-	populated := selectRows + " AND " + recordModalityBitSQL(bit) + catalogServedModality(bit, false, true)
-	pending := selectRows + " AND records.current_modality_mask IS NULL" + catalogServedModality(bit, false, false)
-	return "SELECT * FROM ((" + populated + ordered + ") UNION ALL (" + pending + ordered + ")) AS modality_page" + ordered
+	populated := selectRows + " AND " + recordModalityBitSQL(bit) + " AND NOT " + catalogModalityConflictSQL + catalogServedModality(false, "")
+	fallback := catalogServedModality(false, catalogModalityMembership(bit, false))
+	pending := selectRows + " AND records.current_modality_mask IS NULL" + fallback
+	// Drive ambiguous populated masks from the conflict keys instead of
+	// walking the catalog to prove most corpora have none.
+	conflicted := `SELECT candidate.* FROM record_modality_conflicts conflict CROSS JOIN LATERAL (` +
+		selectRows + ` AND records.id=conflict.record_id AND records.current_version_id=conflict.version_id
+ AND records.current_modality_mask IS NOT NULL` + fallback + ` LIMIT 1) candidate
+ WHERE conflict.organization=$1` + ordered
+	return "SELECT * FROM ((" + populated + ordered + ") UNION ALL (" + pending + ordered + ") UNION ALL (" + conflicted + ")) AS modality_page" + ordered
 }
 
 // catalogCursor is shared by ordered windows and candidate pages, so the
