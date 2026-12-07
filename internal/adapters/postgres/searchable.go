@@ -411,12 +411,10 @@ func prepareSegmentation(ctx context.Context, tx pgx.Tx, org string, result cont
 	}
 	return func() error {
 		// Mutable progress follows the journal fence in prepared groups.
-		writes := &pgx.Batch{}
-		writes.Queue(finishSegmentationSQL, org, result.VersionID, result.ID)
-		// Match enqueueProjectionPurge: the upsert must survive a concurrent notice.
-		writes.Queue(`INSERT INTO projection_purge_candidates(organization,version_id)
- VALUES($1,$2) ON CONFLICT(organization,version_id) DO UPDATE SET version_id=EXCLUDED.version_id`, org, result.VersionID)
-		return tx.SendBatch(ctx, writes).Close()
+		if _, err := tx.Exec(ctx, finishSegmentationSQL, org, result.VersionID, result.ID); err != nil {
+			return err
+		}
+		return enqueueProjectionPurge(ctx, tx, org, result.VersionID)
 	}, nil
 }
 
