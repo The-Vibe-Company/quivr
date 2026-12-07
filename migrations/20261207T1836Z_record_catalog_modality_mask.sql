@@ -7,6 +7,5 @@ ALTER TABLE records ADD COLUMN current_modality_mask smallint;
 CREATE TABLE record_modality_conflicts (
  organization text NOT NULL,
  version_id text NOT NULL,
- record_id text NOT NULL,
  PRIMARY KEY (organization,version_id)
 );

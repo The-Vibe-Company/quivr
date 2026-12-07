@@ -62,10 +62,8 @@ BEGIN
   SELECT FROM projection_coverage pc WHERE (pc.organization,pc.version_id)=(org,version)
   AND pc.segmentation_id=OLD.segmentation_id
  )) THEN
-  INSERT INTO record_modality_conflicts(organization,version_id,record_id)
-  SELECT v.organization,v.id,v.record_id FROM record_versions v
-  WHERE (v.organization,v.id)=(org,version)
-  ON CONFLICT DO NOTHING;
+  INSERT INTO record_modality_conflicts(organization,version_id)
+  VALUES(org,version) ON CONFLICT DO NOTHING;
  END IF;
  RETURN NULL;
 END

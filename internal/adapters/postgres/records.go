@@ -175,8 +175,8 @@ func catalogWindow(columns, where, order, limit, modality string) string {
 	// Drive ambiguous populated masks from the conflict keys instead of
 	// walking the catalog to prove most corpora have none.
 	conflicted := `SELECT candidate.* FROM record_modality_conflicts conflict CROSS JOIN LATERAL (` +
-		selectRows + ` AND records.id=conflict.record_id AND records.current_version_id=conflict.version_id
- AND records.current_modality_mask IS NOT NULL` + fallback + ` LIMIT 1) candidate
+		selectRows + ` AND records.current_version_id=conflict.version_id
+ AND records.current_modality_mask IS NOT NULL` + fallback + ` OFFSET 0) candidate
  WHERE conflict.organization=$1` + ordered
 	return "SELECT * FROM ((" + populated + ordered + ") UNION ALL (" + pending + ordered + ") UNION ALL (" + conflicted + ")) AS modality_page" + ordered
 }
