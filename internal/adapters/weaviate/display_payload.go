@@ -56,10 +56,10 @@ func (d segmentDisplay) add(object *projectionObject, p content.Segment) {
 	}
 }
 
-func markCompactDisplayRead(rows []itemRow, fields []string) []itemRow {
-	if slices.Contains(fields, compactDisplayProperty) {
+func markPassageTextRead(rows []itemRow, text bool) []itemRow {
+	if text {
 		for i := range rows {
-			rows[i].compactDisplayRead = true
+			rows[i].passageTextRead = true
 		}
 	}
 	return rows
@@ -72,7 +72,13 @@ func (r itemRow) rememberDisplay(rows map[displayRowID]itemRow) {
 }
 
 func (r itemRow) hasDisplay() bool {
-	return r.Display != "" || r.CompactDisplay != "" || r.compactDisplayRead
+	return r.Display != "" || r.CompactDisplay != "" || r.hasPassageCopy()
+}
+
+// An image passage can have no projected text. Only use its Version ID as
+// a hint after a passage read; canonical hydration decides whether it is an image.
+func (r itemRow) hasPassageCopy() bool {
+	return r.Text != "" || (r.passageTextRead && r.VersionID != "")
 }
 
 func (r itemRow) attachDisplay(c *content.Candidate) {
@@ -93,6 +99,9 @@ func (r itemRow) attachDisplay(c *content.Candidate) {
 	var payload content.DisplayPayload
 	if r.Display != "" && json.Unmarshal([]byte(r.Display), &payload) == nil {
 		c.DisplayPayload, c.Text = &payload, r.Text
+	} else if r.hasPassageCopy() {
+		c.DisplayPayload = &content.DisplayPayload{Compact: true, VersionID: r.VersionID}
+		c.Text = r.Text
 	}
 }
 
@@ -102,12 +111,19 @@ var errDisplayUnavailable = errors.New("projection display property unavailable"
 
 // Read the display copy in the ranked reply when its window is small.
 func (s *Store) searchRankedPassages(ctx context.Context, collection string, branch searchBranch, where filter, depth int) ([]itemRow, error) {
-	if fields := s.cachedDisplayFields(collection); depth <= displayReadBatch && len(fields) > 0 {
-		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false, fields...)
-		if err == nil || err == errGroupByUnavailable || ctx.Err() != nil {
+	if depth <= displayReadBatch {
+		// All callers rank ItemKeywordsProjected passages, whose required
+		// schema includes passageText and versionId. Display fields are additive.
+		fields := s.cachedDisplayFields(collection)
+		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, true, fields...)
+		if err != nil && !errors.Is(err, errGroupByUnavailable) && len(fields) > 0 && ctx.Err() == nil {
+			// A replica can lag the optional schema without missing passage text.
+			rows, err = s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, true)
+		}
+		if !errors.Is(err, errResponseLimit) || ctx.Err() != nil {
 			return rows, err
 		}
-		// A reader may still be reaching a replica with the previous schema.
+		// Preserve the ranked window when adding text exceeds its byte budget.
 	}
 	return s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false)
 }
@@ -311,14 +327,34 @@ func (s *Store) readDisplayRows(ctx context.Context, collection, org string, ids
 // Attach display only for the final candidate window. Reuse rows already
 // returned by ranking or a display read before requesting missing leads.
 func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string, candidates []content.Candidate, rankedRows map[displayRowID]itemRow, includeLead bool) {
+	fields := s.cachedDisplayFields(collection)
+	refresh := len(fields) == 0 && s.displayAvailable(ctx, collection)
+	if !refresh && slices.Equal(fields, []string{displayPayload}) {
+		for _, c := range candidates {
+			r := rankedRows[displayCandidateKey(c, c.SegmentID)]
+			if r.hasPassageCopy() && r.Display == "" {
+				// A compact writer may have replaced the legacy copy. A
+				// usable passage must still give the reader a chance to
+				// discover the new field and its lead and metadata.
+				refresh = s.probeDisplaySchema(ctx, collection, true)
+				break
+			}
+		}
+	}
+	if refresh {
+		fields = s.cachedDisplayFields(collection)
+	}
 	rows := make(map[displayRowID]itemRow, len(candidates))
 	for i := range candidates {
 		c := &candidates[i]
 		key := displayCandidateKey(*c, c.SegmentID)
 		if r, ok := rankedRows[key]; ok {
+			if refresh {
+				// Prefer the full display read after discovering new fields.
+				continue
+			}
 			r.attachDisplay(c)
-			// An empty compact field still leaves usable text for another hit's lead.
-			if c.DisplayPayload != nil || (r.compactDisplayRead && r.CompactDisplay == "") {
+			if c.DisplayPayload != nil {
 				rows[key] = r
 			}
 		}
@@ -326,9 +362,8 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 	if includeLead {
 		copyDisplayLeads(candidates, rows)
 	}
-	fields := s.cachedDisplayFields(collection)
 	ids := displayIDs(candidates, rows, false)
-	if len(ids) > 0 {
+	if len(fields) > 0 && len(ids) > 0 {
 		if includeLead {
 			ids = append(ids, displayIDs(candidates, rows, true)...)
 		}
@@ -344,7 +379,11 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 		for i := range candidates {
 			c := &candidates[i]
 			if c.DisplayPayload == nil {
-				rows[displayCandidateKey(*c, c.SegmentID)].attachDisplay(c)
+				key := displayCandidateKey(*c, c.SegmentID)
+				rows[key].attachDisplay(c)
+				if c.DisplayPayload == nil {
+					rankedRows[key].attachDisplay(c)
+				}
 			}
 		}
 	}

@@ -294,7 +294,7 @@ func projectedPassages(candidates []content.Candidate, canonical map[int]content
 			GenerationID: c.GenerationID, VersionID: h.VersionID, SegmentationID: h.SegmentationID,
 			RecordID: h.RecordID, SegmentID: p.ID, Title: h.Title, CommonMetadata: h.CommonMetadata,
 			Ordinal: p.Derivation.Ordinal, TotalPassages: h.TotalPassages,
-			PartKey: p.PartKey, Start: p.Start, End: p.End,
+			PartKey: p.PartKey, Start: p.Start, End: p.End, Region: p.Derivation.Region,
 		}
 		if h.Lead != nil {
 			d.LeadSegmentID, d.LeadText = h.Lead.SegmentID, h.Lead.Text
@@ -597,5 +597,8 @@ func TestHotFenceHydration(t *testing.T) {
 	if err != nil || len(withImage) != 1 || !ok || hit.Media == nil || hit.Media.BlobID != "image-blob" {
 		t.Fatalf("Version %s: canonical hydration lost republished image: %+v, err=%v", versionID, withImage, err)
 	}
-	check(projected[:1], withImage, 1)
+	check(projected[:1], withImage, 0)
+	if trace.n.Load() != 1 {
+		t.Fatalf("text hit with a republished image used %d PG queries, want 1", trace.n.Load())
+	}
 }
