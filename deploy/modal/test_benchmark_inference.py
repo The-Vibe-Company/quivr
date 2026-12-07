@@ -1,5 +1,6 @@
 """GPU-free verification of the trial runner's request and timing contract."""
 
+import argparse
 import base64
 import json
 from pathlib import Path
@@ -8,6 +9,39 @@ import unittest
 from unittest.mock import patch
 
 import benchmark_inference as bench
+import benchmark_reranker_scores as score_bench
+
+
+class RerankerScoreBenchmarkTest(unittest.TestCase):
+    def test_capture_accepts_named_research_origins_and_rejects_production(self):
+        self.assertEqual(score_bench.research_host('https://example--quivr-inference-fp8-research-web.modal.run'),
+                         'example--quivr-inference-fp8-research-web.modal.run')
+        for origin in ('https://example--quivr-inference-web.modal.run',
+                       'https://example.org', 'https://example--quivr-inference-fp8-research-web.modal.run:1234'):
+            with self.subTest(origin=origin), self.assertRaises(argparse.ArgumentTypeError):
+                score_bench.research_host(origin)
+
+    def test_fp8_comparison_pairs_document_indices_and_requires_matching_configuration(self):
+        requests = [{'query': 'coastal weather', 'texts': [f'report {i}' for i in range(11)]}]
+        health = {'gpu': 'H100', 'embedder': {'model': 'google/embeddinggemma-2'},
+                  'reranker': {'model': 'Qwen/Qwen3-Reranker-4B', 'revision': 'fixture'}}
+
+        def capture(quant, margins):
+            headers = {'x-quivr-reranker-config': f'quant={quant}, attn=fa3, compile=1, funnel=off',
+                       'x-quivr-reranker-score-scale': 'yes-no-margin'}
+            rows = [{'index': i, 'score': margins[i], 'raw_score': margins[i]}
+                    for i in sorted(range(len(margins)), key=margins.__getitem__, reverse=True)]
+            with patch.object(score_bench, 'fetch', side_effect=((health, {}), (rows, headers))):
+                return score_bench.capture('research.test', 'fixture', requests)
+
+        before = capture('bf16', list(range(11)))
+        after = capture('fp8', [1.25, *range(1, 11)])
+        result = score_bench.compare(before, after, 1.25, 0.9)
+        self.assertEqual(result, {'cases': 1, 'max_abs_margin_delta': 1.25, 'min_top10_overlap': 0.9, 'passed': True})
+        self.assertFalse(score_bench.compare(before, after, 1.25, 1.0)['passed'])
+        after['config']['attn'] = 'sdpa'
+        with self.assertRaisesRegex(ValueError, 'same model, fixture and settings'):
+            score_bench.compare(before, after, 1.25, 0.9)
 
 
 class BenchmarkTest(unittest.TestCase):

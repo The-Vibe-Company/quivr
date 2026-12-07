@@ -90,6 +90,9 @@ On one H100 80 GB (torch 2.8, torchao 0.13), compiled 4B BF16 took 70.6 ms at K=
 The bakeoff recorded 13.0 GB with all three models loaded. Budget about 16–19 GB for the full runtime.
 Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
 
+See the [CPU preparation benchmark](benchmark_reranker_prepare.py) and
+[isolated H100 score comparison](benchmark_reranker_scores.py) for packed reranking and FP8 evaluation.
+
 For shared search and ingestion traffic, deploy the gateway with
 `INFERENCE_PRIORITIZE_SEARCH=1` to send paired embeddings and marked ingestion
 from the live lane to the existing bulk lane. Search reranking and unmarked live
