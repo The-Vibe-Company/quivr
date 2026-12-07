@@ -80,7 +80,7 @@ type rerankResult struct {
 // endpoint exposes them, unsaturated raw relevance margins (e.g. logit(yes)-logit(no)).
 type rerankScores struct {
 	Prob []float64
-	Raw  []float64 // nil when no raw margins are supplied; NaN marks a missing margin
+	Raw  []float64 // may be nil; NaN marks a missing margin in a populated slice
 }
 
 // logitSpace returns per-document unsaturated relevance margins: the endpoint's

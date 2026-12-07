@@ -120,14 +120,27 @@ func TestPairCacheLRUAndTTL(t *testing.T) {
 	var cache pairCache
 	now := time.Unix(100, 0)
 	ttl := time.Minute
-	a, b, c := pairKey{model: "a"}, pairKey{model: "b"}, pairKey{model: "c"}
+	a := pairKey{organizationID: "org-a", model: "a"}
+	b := pairKey{organizationID: "org-a", model: "b"}
+	c := pairKey{organizationID: "org-a", model: "c"}
+	other := pairKey{organizationID: "org-b", model: "a"}
 	want := pairScore{prob: 0.9, raw: 4.5}
 	cache.put(a, want, now, ttl, 2)
 	cache.put(b, pairScore{}, now, ttl, 2)
 	if got, ok := cache.get(a, now.Add(time.Second), ttl); !ok || got != want {
 		t.Fatalf("fresh entry = %v, %t; want %v", got, ok, want)
 	}
+	cache.put(other, want, now, ttl, 1)
+	if got, ok := cache.get(a, now, ttl); !ok || got != want {
+		t.Fatalf("another organization's lower limit evicted a live entry: %v, %t", got, ok)
+	}
 	cache.put(c, pairScore{}, now, ttl, 2)
+	if got, ok := cache.get(other, now, ttl); !ok || got != want {
+		t.Fatalf("another organization's lower limit or eviction changed the entry: %v, %t", got, ok)
+	}
+	if _, ok := cache.get(other, now.Add(2*time.Second), time.Second); ok {
+		t.Fatal("entry reused beyond a shortened TTL")
+	}
 	if _, ok := cache.get(b, now, ttl); ok {
 		t.Fatal("least recently used entry survived capacity")
 	}

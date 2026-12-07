@@ -6,14 +6,13 @@ import math
 import os
 import pathlib
 import queue
-import select
 import socket
 import sys
 import tempfile
 import threading
-import time
 import types
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from deploy.cpu import text_encoder
@@ -105,26 +104,53 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         self.assertEqual(len(response['data']), 2)
         self.assertEqual(self.model.calls[0][0], texts)
 
-    def assert_dripping_headers_expire(self, client):
-        client.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\nX-Drip: ')
-        stop = time.monotonic() + 2
-        while time.monotonic() < stop:
-            # Wait for closure between writes. A per-read timeout alone would
-            # keep resetting as these bytes arrive and leave the socket open.
-            readable, _, _ = select.select([client], [], [], 0.02)
-            try:
-                if readable:
-                    self.assertEqual(client.recv(1), b'')
-                    return
-                client.sendall(b'x')
-            except (ConnectionResetError, BrokenPipeError):
-                return
-        self.fail('connection stayed open while incomplete headers dripped past the deadline')
+    @contextmanager
+    def header_clock(self):
+        clock = types.SimpleNamespace(now=100.0)
+        clock.monotonic = lambda: clock.now
+        reads = queue.Queue()
+        readinto = text_encoder.HeaderReader.readinto
+
+        def observe_read(reader, buffer):
+            size = readinto(reader, buffer)
+            if size:
+                reads.put((bytes(buffer[:size]), reader.connection.gettimeout()))
+            return size
+
+        with patch.object(text_encoder, 'time', clock), \
+                patch.object(text_encoder.HeaderReader, 'readinto', observe_read):
+            yield clock, reads
+
+    def assert_dripping_headers_expire(self, client, clock, reads):
+        def drip(data):
+            client.sendall(data)
+            received = bytearray()
+            while len(received) < len(data):
+                try:
+                    chunk, socket_timeout = reads.get(timeout=2)
+                    received.extend(chunk)
+                except queue.Empty:
+                    self.fail('connection stopped receiving incomplete headers before the deadline')
+            self.assertEqual(received, data)
+            return socket_timeout
+
+        deadline = clock.now + text_encoder.HEADER_TIMEOUT_SECONDS
+        drip(b'GET /health HTTP/1.1\r\nHost: localhost\r\nX-Drip: ')
+        drip(b'a')  # Receipt of a separate byte establishes the header read phase.
+        clock.now = deadline - 1
+        drip(b'b')  # Release any read that began before advancing the clock.
+        self.assertEqual(drip(b'c'), 1)  # The fresh blocking read uses the time left.
+        clock.now = deadline
+        try:
+            client.sendall(b'd')  # Wake a read that was already waiting on the socket.
+            self.assertEqual(client.recv(1), b'')
+        except (ConnectionResetError, BrokenPipeError):
+            pass
 
     def test_slow_headers_expire_and_complete_headers_succeed(self):
-        with patch.object(text_encoder, 'HEADER_TIMEOUT_SECONDS', 0.25):
+        with self.header_clock() as (clock, reads):
             with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2) as client:
-                self.assert_dripping_headers_expire(client)
+                self.assert_dripping_headers_expire(client, clock, reads)
             status, _ = self.request(method='GET', path='/health')
             self.assertEqual(status, 200)
 
@@ -258,8 +284,7 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         self.assertTrue(all(status == 200 for status, _ in results))
 
     def test_keep_alive_subsequent_request_has_its_own_header_deadline(self):
-        with patch.object(text_encoder, 'HEADER_TIMEOUT_SECONDS', 0.25), \
-                patch.object(text_encoder, 'KEEPALIVE_TIMEOUT_SECONDS', 5):
+        with self.header_clock() as (clock, reads):
             connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)
             try:
                 connection.request('GET', '/health')
@@ -267,7 +292,11 @@ class QueryEncoderHTTPTest(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.getheader('Connection'), 'keep-alive')
                 response.read()
-                self.assert_dripping_headers_expire(connection.sock)
+                while not reads.empty():
+                    reads.get_nowait()
+                # Reuse after the original header deadline, within the idle allowance.
+                clock.now += text_encoder.HEADER_TIMEOUT_SECONDS + 1
+                self.assert_dripping_headers_expire(connection.sock, clock, reads)
             finally:
                 connection.close()
 

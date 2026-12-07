@@ -27,60 +27,82 @@ type pairScore struct {
 }
 
 type pairEntry struct {
-	key       pairKey
-	score     pairScore
-	storedAt  time.Time
-	expiresAt time.Time
+	key        pairKey
+	score      pairScore
+	storedAt   time.Time
+	expiresAt  time.Time
+	globalNode *list.Element
+	tenantNode *list.Element
 }
 
-// pairCache stores successful scores in a process-wide LRU. Each Search
-// rebuilds the authorized shortlist and ranks it independently.
+// pairCache stores successful scores. Each organization has its own LRU
+// limit, and a fixed process-wide ceiling bounds memory across organizations.
 type pairCache struct {
 	mu      sync.Mutex
 	recent  list.List
-	entries map[pairKey]*list.Element
+	tenants map[string]*list.List
+	entries map[pairKey]*pairEntry
 }
 
 func (c *pairCache) get(key pairKey, now time.Time, ttl time.Duration) (pairScore, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	elem, ok := c.entries[key]
-	if !ok {
+	entry := c.entries[key]
+	if entry == nil {
 		return pairScore{}, false
 	}
-	entry := elem.Value.(pairEntry)
 	if !now.Before(entry.expiresAt) {
-		c.remove(elem)
+		c.remove(entry)
 		return pairScore{}, false
 	}
 	if now.Sub(entry.storedAt) >= ttl {
 		return pairScore{}, false
 	}
-	c.recent.MoveToFront(elem)
+	c.recent.MoveToFront(entry.globalNode)
+	c.tenants[key.organizationID].MoveToFront(entry.tenantNode)
 	return entry.score, true
 }
 
 func (c *pairCache) put(key pairKey, score pairScore, now time.Time, ttl time.Duration, capacity int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry := pairEntry{key: key, score: score, storedAt: now, expiresAt: now.Add(ttl)}
-	if elem, ok := c.entries[key]; ok {
-		elem.Value = entry
-		c.recent.MoveToFront(elem)
-	} else {
-		if c.entries == nil {
-			c.entries = make(map[pairKey]*list.Element)
-		}
-		c.entries[key] = c.recent.PushFront(entry)
+	if c.entries == nil {
+		c.entries = make(map[pairKey]*pairEntry)
+		c.tenants = make(map[string]*list.List)
 	}
-	for len(c.entries) > capacity {
-		c.remove(c.recent.Back())
+	tenant := c.tenants[key.organizationID]
+	if tenant == nil {
+		tenant = new(list.List)
+		c.tenants[key.organizationID] = tenant
+	}
+	entry := c.entries[key]
+	if entry == nil {
+		entry = &pairEntry{key: key}
+		entry.globalNode = c.recent.PushFront(entry)
+		entry.tenantNode = tenant.PushFront(entry)
+		c.entries[key] = entry
+	} else {
+		c.recent.MoveToFront(entry.globalNode)
+		tenant.MoveToFront(entry.tenantNode)
+	}
+	entry.score, entry.storedAt, entry.expiresAt = score, now, now.Add(ttl)
+	for tenant.Len() > capacity {
+		c.remove(tenant.Back().Value.(*pairEntry))
+	}
+	if c.recent.Len() > maxCacheMaxEntries {
+		c.remove(c.recent.Back().Value.(*pairEntry))
 	}
 }
 
-func (c *pairCache) remove(elem *list.Element) {
-	delete(c.entries, elem.Value.(pairEntry).key)
-	c.recent.Remove(elem)
+func (c *pairCache) remove(entry *pairEntry) {
+	delete(c.entries, entry.key)
+	c.recent.Remove(entry.globalNode)
+	org := entry.key.organizationID
+	tenant := c.tenants[org]
+	tenant.Remove(entry.tenantNode)
+	if tenant.Len() == 0 {
+		delete(c.tenants, org)
+	}
 }
 
 // scoreDocuments returns scores in shortlist order and the number of documents

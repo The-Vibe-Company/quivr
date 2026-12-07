@@ -204,7 +204,7 @@ configuration:
         minimum: 1
         maximum: 65536
         default: 4096
-        description: Maximum size of the shared process LRU after inserting scores for this configuration.
+        description: Maximum cached scores per organization after insertion. A separate fixed ceiling of 65536 entries bounds the whole process.
       cache_ttl_seconds:
         type: integer
         minimum: 1
