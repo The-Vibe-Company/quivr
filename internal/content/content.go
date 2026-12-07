@@ -1941,7 +1941,7 @@ func RunNormalizationRounds(ctx context.Context, maxRounds int, run func(int) er
 		if !errors.Is(err, ErrNormalizationPending) {
 			return err
 		}
-		if round == maxRounds {
+		if round >= maxRounds {
 			return ErrNormalizationRoundsExceeded
 		}
 		if err := ctx.Err(); err != nil {
