@@ -112,7 +112,11 @@ const diagnosticVersionIDsSQL = ` AND version_id IN (SELECT v.id FROM ` + versio
 
 const versionDiagnosticsByIDSQL = `SELECT version_id,diagnostic FROM ingestion_evaluations WHERE organization=$1 AND state='failed' AND diagnostic IS NOT NULL`
 
-const versionNormalizationsByIDSQL = `SELECT version_id,` + normalizationMetadataColumns + `, '{}'::jsonb, '', '', 0, NULL::jsonb FROM normalizations WHERE organization=$1`
+// These columns are sufficient for Normalized.Diagnostics. In particular,
+// diagnostics do not decode normalization artifacts or their metadata.
+const versionNormalizationsByIDSQL = `SELECT version_id,outcome,plugin_id,plugin_version,contribution,invocation_id,
+ failure_code,failure_message,failure_retryable,coalesce(failure_plan,''),coalesce(conflict_invocation_id,'')
+ FROM normalizations WHERE organization=$1`
 
 var _ interface {
 	VersionsByID(context.Context, string, []content.VersionRef) (map[content.VersionRef]content.VersionRead, error)
@@ -164,15 +168,24 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 		}
 		return rows.Err()
 	})
-	normalizations := NormalizationStore{Pool: s.Pool}
 	batch.Queue(versionNormalizationsByIDSQL+diagFilter, diagArgs...).Query(func(rows pgx.Rows) error {
 		for rows.Next() {
 			var id string
-			n, err := normalizations.scanNormalization(ctx, keyedRow{rows, &id})
-			if err != nil {
+			var n content.Normalized
+			var failure content.NormalizationFailure
+			var conflict content.NormalizationConflict
+			p := &n.Provenance
+			if err := rows.Scan(&id, &n.Outcome, &p.PluginID, &p.PluginVersion, &p.Contribution, &p.InvocationID,
+				&failure.Code, &failure.Message, &failure.Retryable, &failure.Plan, &conflict.InvocationID); err != nil {
 				return err
 			}
 			if f := byID[id]; f != nil && f.err == nil {
+				if failure.Code != "" {
+					n.Failure = &failure
+				}
+				if conflict.InvocationID != "" {
+					n.Conflict = &conflict
+				}
 				f.sources.normalization = &n
 			}
 		}
@@ -215,17 +228,6 @@ func scanVersionsByID(rows pgx.Rows, byID map[string]*batchedVersion) error {
 		byID[f.ref.ID] = f
 	}
 	return rows.Err()
-}
-
-// keyedRow scans a row whose first column is a key into key, and the rest
-// into the targets a single-row scanner passes.
-type keyedRow struct {
-	rows pgx.Rows
-	key  *string
-}
-
-func (r keyedRow) Scan(dest ...any) error {
-	return r.rows.Scan(append([]any{r.key}, dest...)...)
 }
 
 // canonicalVersionsSQL reads the canonical columns of many Versions of one

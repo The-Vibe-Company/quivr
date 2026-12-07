@@ -232,7 +232,8 @@ type Routing interface {
 }
 
 // BatchRouting authorizes the entire request and returns generations and
-// generation errors in Corpus request order, from one snapshot.
+// generation errors in Corpus request order, from one snapshot. Its top-level
+// error represents failure to authorize the request.
 type BatchRouting interface {
 	AuthorizeAndRoute(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error)
 }
@@ -381,6 +382,8 @@ func (s Service) authorizeAndRoute(ctx context.Context, scope corpus.Scope, q Re
 			err = ErrUnavailable
 			return
 		}
+		// The batch already overlapped routing with authorization. A query
+		// Blob is accessed only once authorization succeeds, as below.
 		authorized = true
 		err = readQueryBlob(ctx)
 		return
