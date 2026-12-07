@@ -2,13 +2,12 @@ package postgres
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -21,7 +20,8 @@ var _ content.RecordCatalog = RecordStore{}
 var _ content.RelationResolver = RecordStore{}
 
 // recordSQL selects the columns of a Record that recordTargets scans.
-const recordSQL = "SELECT id,corpus_id,namespace,record_key,withdrawn,coalesce(current_version_id,''),record_acl FROM records"
+const recordColumnsSQL = "records.id,records.corpus_id,records.namespace,records.record_key,records.withdrawn,coalesce(records.current_version_id,''),records.record_acl"
+const recordSQL = "SELECT " + recordColumnsSQL + " FROM records"
 
 func recordTargets(r *content.Record) []any {
 	return []any{&r.ID, &r.Source.CorpusID, &r.Source.Namespace, &r.Source.RecordKey, &r.Withdrawn, &r.CurrentVersionID, &r.ACL}
@@ -43,25 +43,58 @@ var _ interface {
 // exactly as Record reads it. A Record that is absent or not visible is
 // omitted.
 func (s RecordStore) RecordsByID(ctx context.Context, org string, ids []string) (map[string]content.Record, error) {
+	records, _, err := s.LookupRecordsByID(ctx, nil, org, ids)
+	return records, err
+}
+
+// LookupRecordsByID also reads Corpus visibility when both stores share the
+// same database. Other Corpus stores remain responsible for their own checks.
+func (s RecordStore) LookupRecordsByID(ctx context.Context, corpora corpus.Store, org string, ids []string) (map[string]content.Record, map[string]error, error) {
 	out := make(map[string]content.Record, len(ids))
 	if len(ids) == 0 {
-		return out, nil
+		return out, nil, nil
 	}
 	args := []any{org, ids}
-	where := visibilityPredicate(ctx, &args, "records")
-	rows, err := database(ctx, s.Pool).Query(ctx, recordSQL+" WHERE organization=$1 AND id=ANY($2::text[])"+where, args...)
+	acl := visibilityPredicate(ctx, &args, "records")
+	sql := recordSQL
+	var visible map[string]error
+	if sharesCatalogPool(corpora, s.Pool) {
+		visible = make(map[string]error)
+		sql = "SELECT " + recordColumnsSQL + ",c.archived," + effectiveRetrievalSQL +
+			" FROM records LEFT JOIN corpora c ON (c.organization,c.id)=(records.organization,records.corpus_id)"
+	}
+	rows, err := database(ctx, s.Pool).Query(ctx, sql+" WHERE records.organization=$1 AND records.id=ANY($2::text[])"+acl, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var r content.Record
-		if err = rows.Scan(recordTargets(&r)...); err != nil {
-			return nil, err
+		var archived *bool
+		var cfg []byte
+		targets := recordTargets(&r)
+		if visible != nil {
+			targets = append(targets, &archived, &cfg)
+		}
+		if err = rows.Scan(targets...); err != nil {
+			return nil, nil, err
+		}
+		if _, known := visible[r.Source.CorpusID]; visible != nil && !known {
+			var err error
+			if archived == nil {
+				err = corpus.ErrNotFound
+			} else {
+				var retrieval corpus.Retrieval
+				err = json.Unmarshal(cfg, &retrieval)
+				if err == nil && *archived {
+					err = corpus.ErrNotFound
+				}
+			}
+			visible[r.Source.CorpusID] = err
 		}
 		out[r.ID] = r
 	}
-	return out, rows.Err()
+	return out, visible, rows.Err()
 }
 
 // catalogTimeSQL maps undated Records below every finite acceptance timestamp.
@@ -227,24 +260,49 @@ func (s RecordStore) CountRecords(ctx context.Context, org, corpusID string, q c
 // with no target IDs.
 func (s RecordStore) Resolve(ctx context.Context, scope corpus.Scope, relations []content.Relation) ([]content.ResolvedRelation, error) {
 	resolved := make([]content.ResolvedRelation, len(relations))
+	var corpora, namespaces, keys []string
+	var positions []int32
 	for i, relation := range relations {
 		resolved[i] = content.ResolvedRelation{Source: relation, Status: "unavailable"}
-		if !scope.Contains(relation.Target.CorpusID) {
-			continue
+		target := relation.Target
+		if scope.Contains(target.CorpusID) {
+			corpora = append(corpora, target.CorpusID)
+			namespaces = append(namespaces, target.Namespace)
+			keys = append(keys, target.RecordKey)
+			positions = append(positions, int32(i))
 		}
+	}
+	if len(positions) == 0 {
+		return resolved, nil
+	}
+	args := []any{scope.Organization, corpora, namespaces, keys, positions}
+	acl := visibilityPredicate(ctx, &args, "r")
+	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT x.pos,r.id,r.current_version_id
+ FROM unnest($2::text[],$3::text[],$4::text[],$5::int[]) AS x(corpus_id,namespace,record_key,pos)
+ JOIN records r ON r.organization=$1 AND (r.corpus_id,r.namespace,r.record_key)=(x.corpus_id,x.namespace,x.record_key)
+ JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)
+ WHERE `+eligibleVersionSQL+` AND NOT EXISTS(SELECT 1 FROM corpora c WHERE c.organization=r.organization AND c.id=r.corpus_id AND c.archived)`+acl, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
 		var recordID, versionID string
-		args := []any{scope.Organization, relation.Target.CorpusID, relation.Target.Namespace, relation.Target.RecordKey}
-		acl := visibilityPredicate(ctx, &args, "r")
-		err := database(ctx, s.Pool).QueryRow(ctx, `SELECT r.id,r.current_version_id FROM records r JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id) WHERE r.organization=$1 AND r.corpus_id=$2 AND r.namespace=$3 AND r.record_key=$4 AND `+eligibleVersionSQL+` AND NOT EXISTS(SELECT 1 FROM corpora c WHERE c.organization=r.organization AND c.id=r.corpus_id AND c.archived)`+acl, args...).Scan(&recordID, &versionID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
-		}
-		if err != nil {
+		if err := rows.Scan(&i, &recordID, &versionID); err != nil {
 			return nil, err
 		}
 		resolved[i].Status = "available"
 		resolved[i].TargetRecordID = recordID
 		resolved[i].TargetVersionID = versionID
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return resolved, nil
+}
+
+// ResolveBatch accepts Relations from multiple Versions in one lookup.
+func (s RecordStore) ResolveBatch(ctx context.Context, scope corpus.Scope, relations []content.Relation) ([]content.ResolvedRelation, error) {
+	return s.Resolve(ctx, scope, relations)
 }

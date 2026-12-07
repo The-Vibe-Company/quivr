@@ -68,16 +68,6 @@ func (s NormalizationStore) Normalized(ctx context.Context, org, versionID strin
 	return n, err == nil, err
 }
 
-// Public diagnostics need only operational SQL fields, not the bulky produced
-// extensions. Keep this read independent of object-storage availability.
-func (s NormalizationStore) diagnosticNormalization(ctx context.Context, org, versionID string) (content.Normalized, bool, error) {
-	n, err := s.scanNormalization(ctx, s.Pool.QueryRow(ctx, `SELECT `+normalizationMetadataColumns+`, '{}'::jsonb, '', '', 0, NULL::jsonb FROM normalizations WHERE organization=$1 AND version_id=$2`, org, versionID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return content.Normalized{}, false, nil
-	}
-	return n, err == nil, err
-}
-
 // SaveNormalized records the first normalization outcome of a Record Version
 // and returns the recorded one: a concurrent or repeated attempt never
 // overwrites it.

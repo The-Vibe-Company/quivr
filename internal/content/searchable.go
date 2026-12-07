@@ -1716,6 +1716,11 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	return out, readBlobs, nil
 }
 
+// verifiedBlobReader returns bytes only after verifying the full object.
+type verifiedBlobReader interface {
+	ReadVerified(context.Context, Blob) ([]byte, error)
+}
+
 // readBlob reads a missed blob, through one shared flight per cacheable key
 // when BlobCache is set, and admits it to BlobCache only when its bytes match
 // the size and SHA-256 that canonical storage recorded.
@@ -1725,12 +1730,20 @@ func (s Service) readBlob(ctx context.Context, key blobCacheKey) (*blobCacheEntr
 		if e := s.BlobCache.resident(key); e != nil {
 			return e, nil
 		}
-		data, err := s.Blobs.Read(ctx, Blob{Key: key.key, SHA256: key.sha256, Size: key.size})
+		blob := Blob{Key: key.key, SHA256: key.sha256, Size: key.size}
+		reader, verified := s.Blobs.(verifiedBlobReader)
+		var data []byte
+		var err error
+		if verified {
+			data, err = reader.ReadVerified(ctx, blob)
+		} else {
+			data, err = s.Blobs.Read(ctx, blob)
+		}
 		if err != nil {
 			return nil, err
 		}
 		e := newBlobEntry(key, string(data))
-		if s.BlobCache != nil && key.cacheable() && int64(len(data)) == key.size && Hash(data) == key.sha256 {
+		if s.BlobCache != nil && key.cacheable() && int64(len(data)) == key.size && (verified || Hash(data) == key.sha256) {
 			e = s.BlobCache.put(e)
 		}
 		return e, nil

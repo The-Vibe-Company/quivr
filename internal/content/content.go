@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/big"
 	"runtime/debug"
 	"strings"
@@ -389,6 +390,16 @@ type canonicalVersionReader interface {
 // or invisible Records.
 type batchRecordReader interface {
 	RecordsByID(ctx context.Context, org string, ids []string) (map[string]Record, error)
+}
+
+// lookupRecordReader can also provide the configured Corpus store's visibility
+// for the Corpora of the returned Records. A missing map entry needs a read.
+type lookupRecordReader interface {
+	LookupRecordsByID(ctx context.Context, corpora corpus.Store, org string, ids []string) (map[string]Record, map[string]error, error)
+}
+
+type batchRelationResolver interface {
+	ResolveBatch(context.Context, corpus.Scope, []Relation) ([]ResolvedRelation, error)
 }
 
 // VersionRef names one Version of one Record.
@@ -937,10 +948,8 @@ type LookupResult struct {
 }
 
 // lookupReadConcurrency bounds the per-entry reads of one lookup that run at
-// the same time: Version Blob reads, and the Record and Version metadata reads
-// of a store without batched reads. A 50-entry page reads its cold Blobs in
-// one wave; at two Blobs per Version, a full wave fits the object store
-// client's 128 idle connections.
+// the same time: Version artifact groups, and the Record and Version metadata
+// reads of a store without batched reads.
 const lookupReadConcurrency = 64
 
 // lookupRelationConcurrency bounds the Versions of one lookup resolving their
@@ -991,7 +1000,7 @@ func (s Service) Lookup(ctx context.Context, scope corpus.Scope, entries []Looku
 	if len(refs) > 0 {
 		wg.Go(func() { stored = s.lookupStoredVersions(ctx, org, refs) })
 	}
-	records = s.lookupRecords(ctx, org, recordIDs)
+	records, visible := s.lookupRecords(ctx, org, recordIDs)
 	wg.Wait()
 	for id, r := range records {
 		r.value, r.err = scopedRecord(scope, r.value, r.err)
@@ -1002,19 +1011,26 @@ func (s Service) Lookup(ctx context.Context, scope corpus.Scope, entries []Looku
 		stored[ref] = v
 	}
 
-	// Each distinct Corpus a readable entry needs passes visibleCorpus once.
+	// Read only the Corpora whose visibility was not inlined by the Record store.
 	corpora := map[string]bool{}
 	for _, r := range records {
-		if r.err == nil {
+		if _, known := visible[r.value.Source.CorpusID]; r.err == nil && !known {
 			corpora[r.value.Source.CorpusID] = true
 		}
 	}
 	for ref, v := range stored {
-		if records[ref.RecordID].err == nil && v.err == nil {
+		if _, known := visible[v.value.CorpusID]; !known && records[ref.RecordID].err == nil && v.err == nil {
 			corpora[v.value.CorpusID] = true
 		}
 	}
-	visible := s.lookupVisibleCorpora(ctx, org, corpora)
+	if len(corpora) > 0 {
+		fallback := s.lookupVisibleCorpora(ctx, org, corpora)
+		if visible == nil {
+			visible = fallback
+		} else {
+			maps.Copy(visible, fallback)
+		}
+	}
 	recordErr := func(id string) error {
 		if r := records[id]; r.err != nil {
 			return r.err
@@ -1038,26 +1054,22 @@ func (s Service) Lookup(ctx context.Context, scope corpus.Scope, entries []Looku
 			pending = append(pending, ref)
 		}
 	}
-	// A Version with Relations resolves them off its Blob reader, so waiting
-	// for a relation slot never holds back other Versions' Blob reads.
+	// Resolvers that support lookup-wide batching get one call after all
+	// manifests have been verified. Other resolvers keep per-Version outcomes.
+	batch, canBatch := s.Relations.(batchRelationResolver)
 	relationSlots := make(chan struct{}, lookupRelationConcurrency)
 	var resolving sync.WaitGroup
 	forEachBounded(len(pending), func(i int) {
 		ref := pending[i]
 		read := versions[ref]
 		defer recoverLookupRead(ctx, "version", &read.err)
-		v, err := s.resolveVersionMetadata(ctx, org, stored[ref].value)
+		v, manifest, err := s.readVersionArtifacts(ctx, org, stored[ref].value)
 		if err != nil {
 			read.err = err
 			return
 		}
-		manifest, err := s.versionManifest(ctx, org, v)
-		if err != nil {
-			read.err = err
-			return
-		}
-		if len(manifest.Relations) == 0 {
-			read.value, read.err = s.finishVersion(ctx, scope, ref.RecordID, ref.ID, v, manifest)
+		if canBatch || len(manifest.Relations) == 0 {
+			read.value = versionWithRelations(ref.RecordID, ref.ID, v, manifest, []ResolvedRelation{})
 			return
 		}
 		resolving.Go(func() {
@@ -1073,6 +1085,9 @@ func (s Service) Lookup(ctx context.Context, scope corpus.Scope, entries []Looku
 		})
 	})
 	resolving.Wait()
+	if canBatch {
+		resolveLookupRelations(ctx, scope, batch, pending, versions)
+	}
 
 	for i, e := range entries {
 		if err := recordErr(e.RecordID); err != nil {
@@ -1098,6 +1113,38 @@ func (s Service) Lookup(ctx context.Context, scope corpus.Scope, entries []Looku
 	return out
 }
 
+func resolveLookupRelations(ctx context.Context, scope corpus.Scope, batch batchRelationResolver, refs []VersionRef, versions map[VersionRef]*lookupRead[Version]) {
+	var sources []Relation
+	var related []*lookupRead[Version]
+	for _, ref := range refs {
+		read := versions[ref]
+		if read.err == nil && len(read.value.Manifest.Relations) > 0 {
+			sources = append(sources, read.value.Manifest.Relations...)
+			related = append(related, read)
+		}
+	}
+	if len(sources) == 0 {
+		return
+	}
+	var resolved []ResolvedRelation
+	var err error
+	func() {
+		defer recoverLookupRead(ctx, "relations batch", &err)
+		resolved, err = batch.ResolveBatch(ctx, scope, sources)
+		if err == nil && len(resolved) != len(sources) {
+			err = errors.New("relation resolution incomplete")
+		}
+	}()
+	for _, read := range related {
+		read.err = err
+		if err == nil {
+			n := len(read.value.Manifest.Relations)
+			read.value.Relations = resolved[:n:n]
+			resolved = resolved[n:]
+		}
+	}
+}
+
 // lookupRead is the outcome of one read of a lookup.
 type lookupRead[T any] struct {
 	value T
@@ -1106,11 +1153,22 @@ type lookupRead[T any] struct {
 
 // lookupRecords reads the distinct Records ids, in one batch when the store
 // can. An absent Record reads corpus.ErrNotFound, as Record does.
-func (s Service) lookupRecords(ctx context.Context, org string, ids []string) map[string]lookupRead[Record] {
+func (s Service) lookupRecords(ctx context.Context, org string, ids []string) (map[string]lookupRead[Record], map[string]error) {
+	var visible map[string]error
+	var read func() (map[string]Record, error)
+	if b, ok := s.RecordStore.(lookupRecordReader); ok && s.Corpora != nil {
+		read = func() (map[string]Record, error) {
+			found, corpora, err := b.LookupRecordsByID(ctx, s.Corpora, org, ids)
+			visible = corpora
+			return found, err
+		}
+	} else if b, ok := s.RecordStore.(batchRecordReader); ok {
+		read = func() (map[string]Record, error) { return b.RecordsByID(ctx, org, ids) }
+	}
 	var batch func() (map[string]lookupRead[Record], error)
-	if b, ok := s.RecordStore.(batchRecordReader); ok {
+	if read != nil {
 		batch = func() (map[string]lookupRead[Record], error) {
-			found, err := b.RecordsByID(ctx, org, ids)
+			found, err := read()
 			out := make(map[string]lookupRead[Record], len(found))
 			for id, r := range found {
 				out[id] = lookupRead[Record]{value: r}
@@ -1118,9 +1176,10 @@ func (s Service) lookupRecords(ctx context.Context, org string, ids []string) ma
 			return out, err
 		}
 	}
-	return lookupMany(ctx, "record", ids, batch, func(id string) (Record, error) {
+	records := lookupMany(ctx, "record", ids, batch, func(id string) (Record, error) {
 		return s.RecordStore.Record(ctx, org, id)
 	})
+	return records, visible
 }
 
 // lookupStoredVersions reads the distinct Versions refs, in one batch when the
@@ -1273,15 +1332,38 @@ func scopedVersion(scope corpus.Scope, stored StoredVersion, err error) (StoredV
 	return stored, nil
 }
 func (s Service) versionFromStored(ctx context.Context, scope corpus.Scope, recordID, id string, stored StoredVersion) (Version, error) {
-	stored, err := s.resolveVersionMetadata(ctx, scope.Organization, stored)
-	if err != nil {
-		return Version{}, err
-	}
-	manifest, err := s.versionManifest(ctx, scope.Organization, stored)
+	stored, manifest, err := s.readVersionArtifacts(ctx, scope.Organization, stored)
 	if err != nil {
 		return Version{}, err
 	}
 	return s.finishVersion(ctx, scope, recordID, id, stored, manifest)
+}
+
+// External metadata and canonical content are independent once the Version
+// is authorized. Keep metadata error precedence when both reads fail.
+func (s Service) readVersionArtifacts(ctx context.Context, org string, stored StoredVersion) (StoredVersion, Manifest, error) {
+	if stored.ProvenanceBlob == nil && stored.ExtensionsBlob == nil {
+		manifest, err := s.versionManifest(ctx, org, stored)
+		return stored, manifest, err
+	}
+	readCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	var manifest Manifest
+	var manifestErr error
+	wg.Go(func() {
+		defer recoverLookupRead(readCtx, "version manifest", &manifestErr)
+		manifest, manifestErr = s.versionManifest(readCtx, org, stored)
+	})
+	v, err := s.resolveVersionMetadata(ctx, org, stored)
+	if err != nil {
+		return v, Manifest{}, err
+	}
+	wg.Wait()
+	return v, manifest, manifestErr
 }
 
 // versionBlobShare is the inverse of the largest share of BlobCache one Version
@@ -1423,12 +1505,16 @@ func (s Service) finishVersion(ctx context.Context, scope corpus.Scope, recordID
 	if err != nil {
 		return Version{}, err
 	}
+	return versionWithRelations(recordID, id, stored, manifest, relations), nil
+}
+
+func versionWithRelations(recordID, id string, stored StoredVersion, manifest Manifest, relations []ResolvedRelation) Version {
 	v := canonicalVersion(recordID, id, stored, manifest)
 	v.Relations = relations
 	if v.Diagnostics == nil {
 		v.Diagnostics = []Diagnostic{}
 	}
-	return v, nil
+	return v
 }
 
 // canonicalVersion maps stored metadata and its verified Manifest to a
@@ -1441,12 +1527,8 @@ func canonicalVersion(recordID, id string, stored StoredVersion, manifest Manife
 // Manifest. A resolver outage is an infrastructure failure, never a silent
 // "unavailable" that could be mistaken for a negative trust decision.
 func (s Service) resolveRelations(ctx context.Context, scope corpus.Scope, relations []Relation) ([]ResolvedRelation, error) {
-	out := make([]ResolvedRelation, len(relations))
-	for i, r := range relations {
-		out[i] = ResolvedRelation{Source: r, Status: "unavailable"}
-	}
 	if len(relations) == 0 {
-		return out, nil
+		return []ResolvedRelation{}, nil
 	}
 	if s.Relations == nil {
 		return nil, errors.New("relation resolution unavailable")
