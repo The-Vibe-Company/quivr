@@ -49,18 +49,6 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	if len(q.CorpusIDs) == 0 {
 		q.CorpusIDs = []string{corpusID}
 	}
-	if q.Modality != "" && len(q.CorpusIDs) > 1 {
-		// Prove which corpora have a modal candidate in this same
-		// snapshot. During rollout a pending, empty corpus can need
-		// more work than a bounded metadata scan allows.
-		q.CorpusIDs, err = metadataModalCorpora(parent, tx, org, q)
-		if err != nil {
-			return nil, err
-		}
-		if len(q.CorpusIDs) == 0 {
-			return []content.Record{}, nil
-		}
-	}
 	ctx, cancel := context.WithTimeout(parent, metadataReadBudget)
 	defer cancel()
 	defer func() {
@@ -84,6 +72,13 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	}
 	if _, err = tx.Exec(ctx, metadataTimeoutSQL, timeout); err != nil {
 		return nil, err
+	}
+	if q.Modality != "" && len(q.CorpusIDs) > 1 {
+		// Skip empty modality corpora in the same snapshot and read budget.
+		q.CorpusIDs, err = metadataModalCorpora(ctx, tx, org, q)
+		if err != nil {
+			return nil, err
+		}
 	}
 	result = []content.Record{}
 	seen := map[string]bool{}
@@ -129,7 +124,7 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	return result, nil
 }
 
-func metadataModalCorpora(ctx context.Context, tx pgx.Tx, org string, q content.RecordQuery) ([]string, error) {
+func metadataModalCorpora(ctx context.Context, tx pgx.Tx, org string, q content.RecordQuery) (_ []string, err error) {
 	routes := make([]string, 0, len(q.FilterRoutes))
 	for _, route := range q.FilterRoutes {
 		if slices.Contains(q.CorpusIDs, route.CorpusID) {
@@ -143,8 +138,13 @@ func metadataModalCorpora(ctx context.Context, tx pgx.Tx, org string, q content.
 	cursor, order := catalogCursor(q, &args)
 	where += cursor + visibilityPredicate(ctx, &args, "records")
 	page := catalogWindow("id,current_accepted_at", where, order, "1", q.Modality)
-	rows, err := tx.Query(ctx, `SELECT requested.corpus_id FROM unnest($2::text[]) AS requested(corpus_id)
+	results, err := metadataStatement(ctx, tx, `SELECT requested.corpus_id FROM unnest($2::text[]) AS requested(corpus_id)
  CROSS JOIN LATERAL (`+page+`) candidate`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, results.Close()) }()
+	rows, err := results.Query()
 	if err != nil {
 		return nil, err
 	}

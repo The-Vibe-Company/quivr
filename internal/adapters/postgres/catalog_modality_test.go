@@ -324,28 +324,39 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		check("r3", text)
 		exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest,modality_mask)
  VALUES($1,'alternate','v3','plugin:alternate@1','alternate',2),
- ($1,'other-alternate','v3','plugin:other@1','other-alternate',2)`, org)
+ ($1,'other-alternate','v3','plugin:other@1','other-alternate',2),
+ ($1,'unrelated','v1','plugin:alternate@1','unrelated',2)`, org)
 		// Independent backfills keep shared Record locks through commit.
 		// Neither coverage publication may need to upgrade either lock.
 		deadline, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		insertCoverage := func(segmentation string) pgx.Tx {
+		insertCoverage := func(record, version, segmentation string) pgx.Tx {
 			t.Helper()
 			tx, err := pool.Begin(deadline)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = tx.Rollback(context.WithoutCancel(ctx)) })
-			if _, err = tx.Exec(deadline, `SELECT id FROM records WHERE (organization,id)=($1,'r3') FOR SHARE`, org); err != nil {
+			if _, err = tx.Exec(deadline, `SELECT id FROM records WHERE (organization,id)=($1,$2) FOR SHARE`, org, record); err != nil {
 				t.Fatal(err)
 			}
 			if _, err = tx.Exec(deadline, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role)
- VALUES($1,'v3',$2,$3,'evaluation')`, org, g.ID, segmentation); err != nil {
+ VALUES($1,$2,$3,$4,'evaluation')`, org, version, g.ID, segmentation); err != nil {
 				t.Fatal(err)
 			}
 			return tx
 		}
-		first, next := insertCoverage("alternate"), insertCoverage("other-alternate")
+		first := insertCoverage("r3", "v3", "alternate")
+		next := insertCoverage("r3", "v3", "other-alternate")
+		if _, err := first.Exec(deadline, "SET CONSTRAINTS record_catalog_modality_coverage IMMEDIATE"); err != nil {
+			t.Fatal(err)
+		}
+		// The first transaction now holds its Version lock. A different
+		// Version in the same Organization must still publish and commit.
+		unrelated := insertCoverage("r1", "v1", "unrelated")
+		if err := unrelated.Commit(deadline); err != nil {
+			t.Fatalf("unrelated coverage could not commit: %v", err)
+		}
 		if err := first.Commit(deadline); err != nil {
 			t.Fatal(err)
 		}
@@ -364,6 +375,26 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		got, err = store.Records(visibility.WithPrincipals(ctx, []string{"user:reader"}), org, cid, q)
 		if err != nil || len(got) != 1 || got[0].ID != "r3" {
 			t.Fatalf("image records after coverage switch = %v: %v", got, err)
+		}
+	})
+
+	t.Run("populated audio and video masks", func(t *testing.T) {
+		for _, tc := range []struct {
+			modality string
+			mask     int16
+		}{{"audio", 4}, {"video", 8}} {
+			execSQL(t, `UPDATE segmentations SET modality_mask=$2 WHERE (organization,id)=($1,'v5')`, org, tc.mask)
+			execSQL(t, `UPDATE records SET current_modality_mask=$2 WHERE (organization,id)=($1,'r5')`, org, tc.mask)
+			q := content.RecordQuery{CorpusIDs: []string{second}, Modality: tc.modality, Limit: 1}
+			for _, acceptedOrder := range []bool{false, true} {
+				if acceptedOrder {
+					q.Order = content.AcceptedAtDesc
+				}
+				got, err := store.Records(ctx, org, second, q)
+				if err != nil || len(got) != 1 || got[0].ID != "r5" {
+					t.Fatalf("%s accepted order=%t: got %v, want r5: %v", tc.modality, acceptedOrder, got, err)
+				}
+			}
 		}
 	})
 

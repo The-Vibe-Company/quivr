@@ -166,8 +166,8 @@ func catalogWindow(columns, where, order, limit, modality string) string {
 	selectRows := "SELECT " + columns + " FROM records WHERE " + where
 	ordered := " ORDER BY " + order + " LIMIT " + limit
 	bit := catalogModalityBit(modality)
-	if bit != 1 && bit != 2 {
-		return selectRows + catalogModality(modality, false) + ordered
+	if bit == 0 {
+		return selectRows + ordered
 	}
 	populated := selectRows + " AND " + recordModalityBitSQL(bit) + " AND NOT " + catalogModalityConflictSQL + catalogServedModality(false, "")
 	fallback := catalogServedModality(false, catalogModalityMembership(bit, false))

@@ -37,10 +37,32 @@ BEGIN
 END
 $$;
 
+-- Collect keys before the deferred trigger starts. Batches may write
+-- coverage in different orders, so acquire the actual lock keys in sorted
+-- order at commit rather than acquiring them in trigger event order.
+CREATE OR REPLACE FUNCTION record_catalog_modality_stage_coverage() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='UPDATE'
+ AND (NEW.organization,NEW.version_id,NEW.segmentation_id) IS NOT DISTINCT FROM
+     (OLD.organization,OLD.version_id,OLD.segmentation_id) THEN
+  RETURN NULL;
+ END IF;
+ IF to_regclass('pg_temp.record_catalog_modality_locks') IS NULL THEN
+  CREATE TEMP TABLE record_catalog_modality_locks (lock_key bigint PRIMARY KEY) ON COMMIT DELETE ROWS;
+ END IF;
+ INSERT INTO pg_temp.record_catalog_modality_locks
+ VALUES (hashtextextended(jsonb_build_array(
+  COALESCE(NEW.organization,OLD.organization),COALESCE(NEW.version_id,OLD.version_id)
+ )::text,642015)) ON CONFLICT DO NOTHING;
+ RETURN NULL;
+END
+$$;
+
 CREATE OR REPLACE FUNCTION record_catalog_modality_on_coverage() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
  org text;
  version text;
+ key bigint;
 BEGIN
  IF TG_OP='UPDATE'
  AND (NEW.organization,NEW.version_id,NEW.segmentation_id) IS NOT DISTINCT FROM
@@ -51,9 +73,14 @@ BEGIN
  version := COALESCE(NEW.version_id,OLD.version_id);
  -- Run after the writer has finished its guarded work, including any
  -- legacy journal acquisition. Never upgrade a shared Record lock.
- -- Committing coverage writes for an Organization serialize so simultaneous
- -- inserts of two different segmentations cannot both certify uniqueness.
- PERFORM pg_advisory_xact_lock(hashtextextended(org,642015));
+ -- Serialize only overlapping Versions. The first deferred event takes
+ -- all keys before any event checks coverage in a fresh statement snapshot.
+ FOR key IN
+  WITH staged AS (DELETE FROM pg_temp.record_catalog_modality_locks RETURNING lock_key)
+  SELECT lock_key FROM staged ORDER BY lock_key
+ LOOP
+  PERFORM pg_advisory_xact_lock(key);
+ END LOOP;
  IF current_setting('transaction_isolation')<>'read committed' OR TG_OP='UPDATE'
  OR (TG_OP='INSERT' AND EXISTS (
   SELECT FROM projection_coverage pc WHERE (pc.organization,pc.version_id)=(org,version)
@@ -73,6 +100,11 @@ CREATE OR REPLACE TRIGGER record_catalog_modality_current
  BEFORE INSERT OR UPDATE OF current_version_id ON records
  FOR EACH ROW EXECUTE FUNCTION record_catalog_modality_on_current();
 DROP TRIGGER IF EXISTS record_catalog_modality_coverage ON projection_coverage;
+-- The staging trigger must sort before the constraint trigger when an
+-- operator explicitly runs the constraint immediately.
+CREATE OR REPLACE TRIGGER record_catalog_modality_collect_coverage
+ AFTER INSERT OR DELETE OR UPDATE OF segmentation_id ON projection_coverage
+ FOR EACH ROW EXECUTE FUNCTION record_catalog_modality_stage_coverage();
 CREATE CONSTRAINT TRIGGER record_catalog_modality_coverage
  AFTER INSERT OR DELETE OR UPDATE OF segmentation_id ON projection_coverage
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION record_catalog_modality_on_coverage();
