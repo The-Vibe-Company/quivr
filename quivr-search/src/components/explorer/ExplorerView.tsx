@@ -182,7 +182,9 @@ export function ExplorerView({
   // A search by image replaces the search by words.
   const dropText = useCallback(() => {
     setSearchReset((n) => n + 1);
-    setState((s) => (s.q ? { ...s, q: "", selected: null, sort: "recent" } : s));
+    setState((s) =>
+      s.q ? { ...s, q: "", selected: null, sort: s.modality === "image" ? "relevance" : "recent" } : s,
+    );
   }, []);
   const single = picked.length === 1 ? corpora.find((c) => c.corpus_id === picked[0]) : undefined;
   const image = useVisualQuery({
@@ -213,7 +215,11 @@ export function ExplorerView({
   const clearVisual = image.clear;
   const commitQuery = useCallback((q: string) => {
     if (q) clearVisual();
-    setState((s) => (s.q === q ? s : { ...s, q, selected: null, sort: q ? s.sort : "recent" }));
+    setState((s) =>
+      s.q === q
+        ? s
+        : { ...s, q, selected: null, sort: q ? s.sort : s.modality === "image" ? "relevance" : "recent" },
+    );
   }, [clearVisual]);
 
   // Every field of the corpora read, for its type: the picked corpora's
@@ -516,7 +522,10 @@ export function ExplorerView({
   const setModality = (next: Modality) => {
     // Another mode leaves a search by image.
     if (visual) image.clear();
-    filter(() => ({ modality: next === "all" ? undefined : next }));
+    filter(() => ({
+      modality: next === "all" ? undefined : next,
+      sort: next === "image" ? "relevance" : "recent",
+    }));
   };
   const clearAll = () => filter(() => ({ selection: {}, range: undefined, window: undefined }));
   // On a narrow screen there is no preview: a click opens the document.
@@ -565,10 +574,15 @@ export function ExplorerView({
   const previewItem = items.find((item) => item.record_id === previewed);
   const currentStrip = parallel && imageStrip?.key === listKey ? imageStrip : null;
   const photoPage = parallel ? currentStrip?.page : page;
+  const galleryItems = useMemo(() => {
+    const raw = page?.items || [];
+    if (!state.q || state.sort === "recent") return byDate(raw);
+    return raw;
+  }, [page, state.q, state.sort]);
   // The viewer follows the gallery or the rail, in the same order as its cards.
   const photos = useMemo(
-    () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : items).map(asImage).filter((i): i is ImageItem => !!i)),
-    [visual, found, parallel, photoPage, items],
+    () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : galleryItems).map(asImage).filter((i): i is ImageItem => !!i)),
+    [visual, found, parallel, photoPage, galleryItems],
   );
   const stripLoading = parallel && !currentStrip && typed && !waitingForProfile;
   const visualReady = !!visual && !!blobId && foundStatus === "ready" && !!found;
@@ -961,6 +975,20 @@ export function ExplorerView({
               </button>
             )}
           </div>
+          {gallery && !visual && state.q && (
+            <label className="explorer-sort">
+              <span className="visually-hidden">Trier</span>
+              <select
+                value={state.sort}
+                onChange={(event) =>
+                  setState((s) => ({ ...s, sort: event.target.value === "recent" ? "recent" : "relevance" }))
+                }
+              >
+                <option value="relevance">Pertinence</option>
+                <option value="recent">Plus récentes</option>
+              </select>
+            </label>
+          )}
           {!gallery && !narrow && (
             <button
               type="button"

@@ -56,3 +56,40 @@ func lexicalEvidence(c quivrplugin.Candidate) string {
 	parts := []string{c.Title, c.Text, c.PassageText, c.LeadPassage}
 	return strings.Join(appendEvidenceMetadata(parts, c.CommonMetadata), " ")
 }
+
+// candidateLexicalCoverageScale returns a per-candidate dampening factor in
+// [0, 1] for multi-aspect photo queries. When a candidate has observable
+// lexical evidence (caption, title, lead, or common metadata) and matches only
+// a fraction of the query's content aspects (for example, matching only "rouge"
+// in "Baton Rouge" for the query "moto rouge"), its lexical weight is scaled by
+// coverage^2 so single-term false friends cannot outrank visual matches while
+// full-query caption/proper-noun matches stay at 1.0. Candidates without any
+// hydrated lexical evidence return 1.0 so unhydrated fixtures are not penalized.
+func candidateLexicalCoverageScale(aspects []string, b *recordBundle) float64 {
+	if len(aspects) < 2 || b == nil {
+		return 1
+	}
+	parts := []string{b.Title, b.LeadPassage, b.BestSeg.Title, b.BestSeg.Text, b.BestSeg.PassageText, b.BestSeg.LeadPassage}
+	if b.LexSeg != nil {
+		parts = append(parts, b.LexSeg.Title, b.LexSeg.Text, b.LexSeg.PassageText, b.LexSeg.LeadPassage)
+	}
+	if b.LeadSeg != nil {
+		parts = append(parts, b.LeadSeg.Title, b.LeadSeg.Text, b.LeadSeg.PassageText, b.LeadSeg.LeadPassage)
+	}
+	evidence := strings.Join(appendEvidenceMetadata(parts, b.CommonMetadata), " ")
+	tokens := tokenSetOf(evidence)
+	if len(tokens) == 0 {
+		return 1
+	}
+	covered := 0
+	for _, a := range aspects {
+		if tokens[a] {
+			covered++
+		}
+	}
+	if covered >= len(aspects) {
+		return 1
+	}
+	cov := float64(covered) / float64(len(aspects))
+	return cov * cov
+}

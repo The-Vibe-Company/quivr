@@ -240,11 +240,16 @@ func TestLexicalCoverageScalesFalseFriendCaptionLeg(t *testing.T) {
 		}
 		return true
 	}
-	if off := rank(fr, "", nil); visualFirst(off) {
-		t.Fatalf("without the knob the false-friend captions must cut into the visual hits (the bug this knob addresses): %v", off)
+	off := rank(fr, "", nil)
+	if !visualFirst(off) {
+		t.Fatalf("per-candidate coverage must keep every visual hit above single-term false-friend captions by default: %v", off)
 	}
-	if on := rank(fr, `,"lexical_coverage_power":1`, nil); !visualFirst(on) {
+	on := rank(fr, `,"lexical_coverage_power":1`, nil)
+	if !visualFirst(on) {
 		t.Fatalf("with coverage 1/3 every visual hit must rank above the false-friend captions: %v", on)
+	}
+	if !(on[len(visual)].score < off[len(visual)].score) {
+		t.Fatalf("lexical_coverage_power=1 must further dampen false-friend captions: on=%v off=%v", on[len(visual)], off[len(visual)])
 	}
 	const en = "basket apples"
 	if off, on := rank(en, "", nil), rank(en, `,"lexical_coverage_power":1`, nil); !slices.Equal(off, on) {

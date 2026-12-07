@@ -32,6 +32,7 @@ type recordBundle struct {
 	LexicalScore         float64
 	HasLexical           bool
 	LexicalRank          int
+	LexSeg               *quivrplugin.Candidate
 	FirstP               float64
 	HasFirstP            bool
 	MaxP                 float64

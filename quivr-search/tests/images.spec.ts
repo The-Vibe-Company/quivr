@@ -529,3 +529,70 @@ test("la visionneuse affiche titre, légende complète et métadonnées quivr.me
   await expect(facts).toContainText("culture, festival");
   await expect(facts).toContainText("AUTUMN, PARADE");
 });
+
+test("la recherche en mode Images trie par pertinence par défaut et permet de basculer vers Plus récentes", async ({ page }) => {
+  await page.route("**/demo/explore?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("modality") !== "image" || params.get("q") !== "moto rouge") return route.fallback();
+    return route.fulfill({
+      json: {
+        items: [
+          {
+            record_id: "rec_rank1_old",
+            version_id: "ver_1",
+            corpus_id: "demo",
+            namespace: "photos",
+            title: "Red motorcycle on track (older, rank 1)",
+            excerpt: "Red racing motorcycle leaning into a corner.",
+            metadata: { "metadata.published_at": ["2026-10-25T10:00:00Z"] },
+            media: { part_key: "media", blob_id: "blob_1", media_type: "image/jpeg", width: 1200, height: 800 },
+            score: 0.92,
+          },
+          {
+            record_id: "rec_rank2_mid",
+            version_id: "ver_2",
+            corpus_id: "demo",
+            namespace: "photos",
+            title: "Red motorcycle at show (newest, rank 2)",
+            excerpt: "Red street motorcycle displayed under bright lights.",
+            metadata: { "metadata.published_at": ["2026-11-06T10:00:00Z"] },
+            media: { part_key: "media", blob_id: "blob_2", media_type: "image/jpeg", width: 1200, height: 800 },
+            score: 0.85,
+          },
+          {
+            record_id: "rec_rank3_tail",
+            version_id: "ver_3",
+            corpus_id: "demo",
+            namespace: "photos",
+            title: "Weak tail hit (mid-date, rank 3)",
+            excerpt: "Lower relevance hit dated between the two motorcycles.",
+            metadata: { "metadata.published_at": ["2026-11-04T10:00:00Z"] },
+            media: { part_key: "media", blob_id: "blob_3", media_type: "image/jpeg", width: 1200, height: 800 },
+            score: 0.31,
+          },
+        ],
+      },
+    });
+  });
+
+  await page.goto("/?view=explorer&modality=image&q=moto+rouge");
+  await expect(cards(page)).toHaveCount(3);
+  const sortSelect = page.getByLabel("Trier");
+  await expect(sortSelect).toBeVisible();
+  await expect(sortSelect).toHaveValue("relevance");
+  // Default search order in Images mode is rank/relevance, NOT chronological.
+  expect(await titles(page).allTextContents()).toEqual([
+    "Red motorcycle on track (older, rank 1)",
+    "Red motorcycle at show (newest, rank 2)",
+    "Weak tail hit (mid-date, rank 3)",
+  ]);
+
+  // Switching explicitly to Plus récentes re-orders chronologically and persists in URL.
+  await sortSelect.selectOption("recent");
+  await expect(page).toHaveURL(/sort=recent/);
+  expect(await titles(page).allTextContents()).toEqual([
+    "Red motorcycle at show (newest, rank 2)",
+    "Weak tail hit (mid-date, rank 3)",
+    "Red motorcycle on track (older, rank 1)",
+  ]);
+});
