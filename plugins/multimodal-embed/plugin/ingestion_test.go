@@ -564,6 +564,8 @@ func TestRetryResumeAndRefusal(t *testing.T) {
 			c.BatchSize = 1
 			c.MaxTokens = 18
 			c.MaxRetries = 1
+			// The fake scripts statuses by call order to test a partial retry.
+			c.MaxConcurrentRequests = 1
 			i := newIngester(c, "fake-key", slog.Default())
 			req := ingestRequest(c, "aaaaaaaaaabbbbbbbbbbcccccccccc", true)
 			fake.Enqueue(append([]int{http.StatusOK}, tc.statuses...)...)

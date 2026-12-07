@@ -2,18 +2,21 @@ package plugin
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -394,5 +397,85 @@ func TestConcurrentCropAndJointIngestionIsRaceFree(t *testing.T) {
 	close(errs)
 	for e := range errs {
 		t.Fatal(e)
+	}
+}
+
+// Block the first text response until the next text batch and the image reach
+// the provider. Distinct vectors make a completion-order mixup observable.
+func TestSegmentAndEmbedOverlapsTextBatchesAndImage(t *testing.T) {
+	for _, wait := range []int{0, 5} {
+		t.Run("batch_wait_"+strconv.Itoa(wait), func(t *testing.T) {
+			arrived := make(chan int, 3)
+			releaseFirst := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct{ Input []json.RawMessage }
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Input) != 1 {
+					http.Error(w, "one input expected", http.StatusBadRequest)
+					return
+				}
+				var text string
+				lane := 2 // image
+				if json.Unmarshal(body.Input[0], &text) == nil {
+					lane = 0
+					if strings.Contains(text, "bbbb") {
+						lane = 1
+					}
+				}
+				arrived <- lane
+				if lane == 0 {
+					select {
+					case <-releaseFirst:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				var vector [8]int
+				vector[lane] = 1
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"index": 0, "embedding": vector}},
+				})
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+
+			c := testConfig("openai", server.URL)
+			c.EnableImages, c.ImageMaxEdge = true, defaultImageMaxEdge
+			c.BatchWaitMS, c.BatchSize, c.MaxTokens = wait, 1, 18
+			ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+			req := ingestRequest(c, "aaaaaaaaaabbbbbbbbbb", true)
+			req.BlobParts = []quivrplugin.IngestBlobPart{fileBlob(t, "photo", "image/jpeg", exifJPEG(t, halvesImage(64, 48), 1, binary.BigEndian))}
+			type outcome struct {
+				segments []quivrplugin.Segment
+				err      error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				segments, err := ing.SegmentAndEmbed(ctx, req)
+				done <- outcome{segments, err}
+			}()
+			var seen [3]bool
+			for range seen {
+				select {
+				case lane := <-arrived:
+					seen[lane] = true
+				case out := <-done:
+					t.Fatalf("ingestion returned before all requests arrived: %v", out.err)
+				case <-ctx.Done():
+					t.Fatalf("requests did not overlap: saw text 1, text 2, image = %v", seen)
+				}
+			}
+			close(releaseFirst)
+			out := <-done
+			if out.err != nil || len(out.segments) != len(seen) || !seen[0] || !seen[1] || !seen[2] {
+				t.Fatalf("ingestion got %d segments, observed requests %v: %v", len(out.segments), seen, out.err)
+			}
+			for n, segment := range out.segments {
+				vector := segment.Vectors[c.spaceID()]
+				if len(vector) != 8 || vector[n] != 1 {
+					t.Fatalf("segment %d has vector %v, want unit vector at index %d", n, vector, n)
+				}
+			}
+		})
 	}
 }

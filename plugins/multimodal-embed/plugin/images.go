@@ -14,8 +14,10 @@ import (
 	"image/png"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
@@ -462,6 +464,24 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 	return buf, "image/jpeg"
 }
 
+// encodeImageCrops shares read-only decoded pixels across the requested crops.
+func encodeImageCrops(decoded image.Image, format string, raw []byte, mediaType string, crops []imageCropSpec) []imageInput {
+	out := make([]imageInput, len(crops))
+	var workers sync.WaitGroup
+	encode := func(n int, crop imageCropSpec) {
+		out[n].data, out[n].mediaType = cropImageBytes(decoded, format, raw, mediaType, crop)
+	}
+	for n, crop := range crops {
+		if n == len(crops)-1 {
+			encode(n, crop)
+		} else {
+			workers.Go(func() { encode(n, crop) })
+		}
+	}
+	workers.Wait()
+	return out
+}
+
 // embedImageSpecs returns one vector per image segment spec, reading each
 // uncached Blob Part at most once. Pure image and joint image+text inputs are
 // cut into separate requests of at most maxImagesPerRequest images and
@@ -503,18 +523,32 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		format string
 		err    error
 	}
-	type cropKey struct {
+	type cropSource struct {
 		digest    string
 		mediaType string
-		crop      imageCropSpec
 	}
-	type cropDerivative struct {
-		data      []byte
-		mediaType string
+	type cropSet struct {
+		regions []imageCropSpec
+		inputs  []imageInput
+	}
+	crops := map[cropSource]*cropSet{}
+	for _, idx := range missing {
+		spec := specs[idx]
+		if spec.crop == nil {
+			continue
+		}
+		key := cropSource{spec.bp.SHA256, spec.bp.MediaType}
+		set := crops[key]
+		if set == nil {
+			set = &cropSet{}
+			crops[key] = set
+		}
+		if !slices.Contains(set.regions, *spec.crop) {
+			set.regions = append(set.regions, *spec.crop)
+		}
 	}
 	rawBlobs := map[string][]byte{}
 	decodedBlobs := map[string]decodedImage{}
-	crops := map[cropKey]cropDerivative{}
 	warned := map[string]bool{}
 	readRaw := func(bp quivrplugin.IngestBlobPart) ([]byte, error) {
 		if data, ok := rawBlobs[bp.Key]; ok {
@@ -554,13 +588,11 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 					warned[spec.bp.Key] = true
 				}
 			} else {
-				// The declared type controls the encoding and the raw fallback.
-				key := cropKey{digest: digest, mediaType: mediaType, crop: *spec.crop}
-				derivative, ok := crops[key]
-				if !ok {
-					derivative.data, derivative.mediaType = cropImageBytes(dec.img, dec.format, raw, mediaType, *spec.crop)
-					crops[key] = derivative
+				set := crops[cropSource{digest, mediaType}]
+				if set.inputs == nil {
+					set.inputs = encodeImageCrops(dec.img, dec.format, raw, mediaType, set.regions)
 				}
+				derivative := set.inputs[slices.Index(set.regions, *spec.crop)]
 				data, mediaType = derivative.data, derivative.mediaType
 			}
 		}

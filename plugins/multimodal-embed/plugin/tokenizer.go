@@ -184,13 +184,19 @@ for line in sys.stdin.buffer:
     try:
         rows=json.loads(line)
         if len(line)>4*1024*1024 or len(rows)>512: raise ValueError('tokenizer limit')
-        result=[]
-        for row in rows:
-            e=t.encode(row['text'],add_special_tokens=row['special'])
-            if row['special'] or row.get('no_offsets'):
-                result.append({'tokens':len(e.ids)})
-            else:
-                result.append({'tokens':len(e.ids),'offsets':e.offsets})
+        result=[None]*len(rows)
+        groups={False:[],True:[]}
+        for i,row in enumerate(rows):
+            groups[row['special']].append(i)
+        for special,indexes in groups.items():
+            if not indexes:
+                continue
+            encodings=t.encode_batch([rows[i]['text'] for i in indexes],add_special_tokens=special)
+            for i,e in zip(indexes,encodings):
+                item={'tokens':len(e.ids)}
+                if not special and not rows[i].get('no_offsets'):
+                    item['offsets']=e.offsets
+                result[i]=item
         print(json.dumps(result,separators=(',',':')),flush=True)
     except Exception:
         print('null',flush=True)
