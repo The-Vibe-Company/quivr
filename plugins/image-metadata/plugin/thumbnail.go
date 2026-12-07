@@ -51,14 +51,17 @@ func renderRenditions(ctx context.Context, img image.Image, orientation int, cfg
 	var r renditions
 	b := img.Bounds()
 	source := img
+	sourceOpaque := opaque(img)
 	var preview *image.RGBA
 	if r.hasPreview = wantsPreview(img, cfg.ThumbnailMaxEdge); r.hasPreview {
 		pw, ph := fit(b.Dx(), b.Dy(), previewMaxEdge)
-		preview = flatten(img, pw, ph)
+		preview = flattenRendition(img, pw, ph, sourceOpaque, sourceOpaque)
 		source = preview
 	}
 	tw, th := fit(b.Dx(), b.Dy(), cfg.ThumbnailMaxEdge)
-	thumb := flatten(source, tw, th)
+	// A preview is already composited onto white. Keep the original
+	// Catmull-Rom path for its thumbnail if the source had transparency.
+	thumb := flattenRendition(source, tw, th, sourceOpaque || preview != nil, sourceOpaque)
 	if preview == nil {
 		r.thumbnail, r.thumbnailErr = encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
 		return r, nil
@@ -122,16 +125,21 @@ func fit(w, h, edge int) (int, int) {
 // Catmull-Rom when the size changes. An image that cannot hold transparency,
 // or holds none, is drawn directly: compositing it over white changes nothing.
 func flatten(img image.Image, w, h int) *image.RGBA {
+	isOpaque := opaque(img)
+	return flattenRendition(img, w, h, isOpaque, isOpaque)
+}
+
+func flattenRendition(img image.Image, w, h int, isOpaque, allowBox bool) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	op := xdraw.Src
-	if !opaque(img) {
+	if !isOpaque {
 		xdraw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, xdraw.Src)
 		op = xdraw.Over
 	}
 	b := img.Bounds()
 	if b.Dx() == w && b.Dy() == h {
 		xdraw.Draw(dst, dst.Bounds(), img, b.Min, op)
-	} else {
+	} else if !allowBox || !scaleOpaqueBoxes(dst, img) {
 		scaleRendition(dst, img, op)
 	}
 	return dst

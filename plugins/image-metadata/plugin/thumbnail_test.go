@@ -215,15 +215,29 @@ func TestCascadedThumbnailMatchesDirectDownscale(t *testing.T) {
 	if got := psnr(over, flatten(small, 512, 379)); got < 60 {
 		t.Fatalf("drawing an opaque image directly differs from compositing it: PSNR %.1f dB", got)
 	}
-	// Transparency still flattens onto white in both renditions.
-	r, err = renderRenditions(t.Context(), image.NewNRGBA(image.Rect(0, 0, 1100, 700)), 1, cfg)
-	if err != nil {
-		t.Fatal(err)
+	// A transparent source must keep the original scaling path for both
+	// renditions, even though the preview is opaque after compositing.
+	transparent := fillImage(529, 521, func(x, y int) color.NRGBA {
+		c := noise(x, y)
+		c.A = uint8(x + y)
+		return c
+	})
+	cfg.ThumbnailMaxEdge = 128
+	r, err = renderRenditions(t.Context(), transparent, 6, cfg)
+	if err != nil || r.thumbnailErr != nil || r.previewErr != nil || !r.hasPreview {
+		t.Fatalf("transparent renditions: %v, %v, %v, preview %t", err, r.thumbnailErr, r.previewErr, r.hasPreview)
 	}
-	for _, th := range []thumbnail{r.thumbnail, r.preview} {
-		if img := decodeThumbnail(t, th); !near(img.At(th.width/2, th.height/2), white) {
-			t.Fatalf("transparent pixel rendered as %v", img.At(th.width/2, th.height/2))
-		}
+	box := transparent.Bounds()
+	preview := image.NewRGBA(box)
+	xdraw.Draw(preview, box, image.NewUniform(color.White), image.Point{}, xdraw.Src)
+	xdraw.Draw(preview, box, transparent, box.Min, xdraw.Over)
+	tw, th = fit(box.Dx(), box.Dy(), cfg.ThumbnailMaxEdge)
+	thumb := image.NewRGBA(image.Rect(0, 0, tw, th))
+	xdraw.CatmullRom.Scale(thumb, thumb.Bounds(), preview, box, xdraw.Src, nil)
+	wantThumb, _ := encodeRendition(thumb, 6, cfg.ThumbnailMaxBytes)
+	wantPreview, _ := encodeRendition(preview, 6, previewMaxBytes)
+	if !bytes.Equal(r.thumbnail.data, wantThumb.data) || !bytes.Equal(r.preview.data, wantPreview.data) {
+		t.Fatal("transparent source changed thumbnail or preview JPEG bytes")
 	}
 }
 

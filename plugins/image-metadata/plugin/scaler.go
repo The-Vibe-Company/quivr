@@ -21,9 +21,6 @@ var renditionScalers struct {
 }
 
 func scaleRendition(dst *image.RGBA, src image.Image, op xdraw.Op) {
-	if op == xdraw.Src && scaleOpaqueBoxes(dst, src) {
-		return
-	}
 	dr, sr := dst.Bounds(), src.Bounds()
 	size := scaleSize{dr.Dx(), dr.Dy(), sr.Dx(), sr.Dy()}
 	// x/image uses 32 bytes of scratch per destination column and source
