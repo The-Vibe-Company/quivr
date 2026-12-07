@@ -683,6 +683,80 @@ export function imageFactRows(meta: ImageMetadata, { includeKeywords = false } =
   return rows;
 }
 
+/** Structured common editorial metadata from `version.extensions["quivr.metadata"].data`. */
+export interface CommonMetadata {
+  language?: string;
+  published_at?: string;
+  source?: string;
+  source_type?: string;
+  author?: string[];
+  place?: string[];
+  country?: string[];
+  subjects?: string[];
+  tags?: string[];
+}
+
+export function commonMetadataOf(version: VersionDetail | null | undefined): CommonMetadata | null {
+  const raw = asRecord(version?.extensions?.["quivr.metadata"]?.data);
+  if (!raw) return null;
+  const out: CommonMetadata = {};
+  const language = nonEmpty(raw.language);
+  const publishedAt = nonEmpty(raw.published_at);
+  const source = nonEmpty(raw.source);
+  const sourceType = nonEmpty(raw.source_type);
+  const author = stringList(raw.author);
+  const place = stringList(raw.place);
+  const country = stringList(raw.country);
+  const subjects = stringList(raw.subjects);
+  const tags = stringList(raw.tags);
+  if (language) out.language = language;
+  if (publishedAt) out.published_at = publishedAt;
+  if (source) out.source = source;
+  if (sourceType) out.source_type = sourceType;
+  if (author) out.author = author;
+  if (place) out.place = place;
+  if (country) out.country = country;
+  if (subjects) out.subjects = subjects;
+  if (tags) out.tags = tags;
+  return Object.keys(out).length ? out : null;
+}
+
+/** Editorial metadata facts from `quivr.metadata` formatted as `[label, value]` pairs. */
+export function commonMetadataFactRows(meta: CommonMetadata): [string, string][] {
+  const rows: [string, string][] = [];
+  if (meta.published_at) {
+    rows.push(["Date", valueLabel(meta.published_at, "datetime")]);
+  }
+  if (meta.author?.length) {
+    rows.push(["Auteur", meta.author.join(", ")]);
+  }
+  const locationParts: string[] = [];
+  const seenLocation = new Set<string>();
+  for (const part of [...(meta.place || []), ...(meta.country || [])]) {
+    const key = part.toLowerCase();
+    if (!seenLocation.has(key)) {
+      seenLocation.add(key);
+      locationParts.push(part);
+    }
+  }
+  if (locationParts.length) {
+    rows.push(["Lieu", locationParts.join(", ")]);
+  }
+  if (meta.language) {
+    rows.push(["Langue", valueLabel(meta.language, undefined, "metadata.language")]);
+  }
+  if (meta.source) {
+    rows.push(["Source", meta.source]);
+  }
+  if (meta.subjects?.length) {
+    rows.push(["Sujets", meta.subjects.join(", ")]);
+  }
+  if (meta.tags?.length) {
+    rows.push(["Mots-clés", meta.tags.join(", ")]);
+  }
+  return rows;
+}
+
 /** Filename extracted from a Record's source key, used as fallback title for untitled images. */
 export function filenameFrom(recordKey?: string) {
   if (!recordKey) return "";

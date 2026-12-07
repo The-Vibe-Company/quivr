@@ -174,6 +174,7 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
   await harbor.getByRole("button", { name: "Ouvrir l’image : Harbor at dawn" }).click();
   const viewer = page.getByRole("dialog", { name: "Harbor at dawn" });
   await expect(viewer.getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
+  await expect(viewer.locator(".img-lightbox-caption")).toHaveText("Fishing boats moored beside the northern pier.");
   await expect(viewer.locator(".img-lightbox-stage img")).toHaveAttribute(
     "src",
     "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=preview",
@@ -181,6 +182,8 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
   const exif = viewer.getByRole("region", { name: "EXIF / IPTC" });
   await expect(exif).toContainText("ExampleCam M5 · 50mm f/1.8");
   await expect(exif).toContainText("50 mm · f/2,8 · 1/250 s · ISO 400");
+  await expect(exif).toContainText("Langue");
+  await expect(exif).toContainText("Sujets");
   const at = shown.indexOf("Harbor at dawn");
   const lightbox = page.locator("dialog.img-lightbox");
   if (at < shown.length - 1) {
@@ -426,4 +429,103 @@ test("la galerie tient sans débordement horizontal à 1440, 900 et 390 px, en c
   await switched;
   await expect.poll(() => gallery.evaluate((el) => el.scrollTop)).toBe(0);
   expect(await csp(page)).toEqual([]);
+});
+
+test("la visionneuse affiche titre, légende complète et métadonnées quivr.metadata sans extension EXIF", async ({ page }) => {
+  await page.route("**/demo/explore?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("modality") !== "image") return route.fallback();
+    return route.fulfill({
+      json: {
+        items: [
+          {
+            record_id: "rec_wire_photo",
+            version_id: "ver_wire_photo",
+            corpus_id: "demo",
+            namespace: "wire-photos",
+            title: "wire.example:20261101:PH-42",
+            excerpt: "",
+            metadata: { "metadata.source": ["Example Wire Photo"] },
+            media: {
+              part_key: "media",
+              blob_id: "blob_wire_photo",
+              media_type: "image/jpeg",
+              width: 1024,
+              height: 683,
+            },
+          },
+        ],
+      },
+    });
+  });
+  await page.route("**/demo/explore/records/rec_wire_photo", (route) =>
+    route.fulfill({
+      json: {
+        record: {
+          record_id: "rec_wire_photo",
+          source: { corpus_id: "demo", namespace: "wire-photos", record_key: "wire.example:20261101:PH-42" },
+          withdrawn: false,
+          current_version_id: "ver_wire_photo",
+        },
+        version: {
+          record_id: "rec_wire_photo",
+          version_id: "ver_wire_photo",
+          accepted_at: "2026-11-01T12:00:00Z",
+          manifest: {
+            parts: [
+              { key: "slugline-1", role: "body", content: { kind: "text", text: "FESTIVAL-DANCERS-PARADE" } },
+              { key: "headline-1", role: "title", content: { kind: "text", text: "Festival dancers perform in town square" } },
+              {
+                key: "caption-1",
+                role: "caption",
+                content: {
+                  kind: "text",
+                  text: "Dancers in traditional dresses celebrate the annual autumn festival in the central square.",
+                },
+              },
+              { key: "media", role: "image", content: { kind: "blob", blob_id: "blob_wire_photo", media_type: "image/jpeg" } },
+            ],
+          },
+          extensions: {
+            "quivr.metadata": {
+              schema_version: "1",
+              data: {
+                language: "en",
+                published_at: "2026-11-01T00:00:00Z",
+                source: "Example Wire Photo",
+                source_type: "photo",
+                author: ["Jordan Photographer"],
+                place: ["River City", "North State"],
+                country: ["EXM"],
+                subjects: ["culture", "festival"],
+                tags: ["AUTUMN", "PARADE"],
+              },
+            },
+          },
+          availability: { state: "retrieval_ready", is_current: true, searchable: true },
+        },
+        versions: [{ version_id: "ver_wire_photo", accepted_at: "2026-11-01T12:00:00Z" }],
+        corpus: { corpus_id: "demo", name: "Espace démo", demo: true, common: [], own: [] },
+        blobs: [],
+      },
+    }),
+  );
+
+  await page.goto("/?view=explorer&modality=image");
+  await expect(cards(page)).toHaveCount(1);
+  await cards(page).first().getByRole("button", { name: /^Ouvrir l’image/ }).click();
+  const viewer = page.locator("dialog.img-lightbox");
+  await expect(viewer.getByRole("heading", { level: 2 })).toHaveText("Festival dancers perform in town square");
+  await expect(viewer.locator(".img-lightbox-caption")).toHaveText(
+    "Dancers in traditional dresses celebrate the annual autumn festival in the central square.",
+  );
+  const facts = viewer.getByRole("region", { name: "EXIF / IPTC" });
+  await expect(facts).toContainText("1\u202f024 × 683 px");
+  await expect(facts).toContainText("JPEG");
+  await expect(facts).toContainText("Jordan Photographer");
+  await expect(facts).toContainText("River City, North State, EXM");
+  await expect(facts).toContainText("anglais");
+  await expect(facts).toContainText("Example Wire Photo");
+  await expect(facts).toContainText("culture, festival");
+  await expect(facts).toContainText("AUTUMN, PARADE");
 });

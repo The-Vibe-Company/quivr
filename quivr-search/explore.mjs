@@ -1541,7 +1541,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const richHits = scopedHits.filter((hit) =>
       hit.version_id && hit.source?.corpus_id && hit.common_metadata &&
       typeof hit.common_metadata === "object" && !Array.isArray(hit.common_metadata) &&
-      (nonEmpty(hit.title) || nonEmpty(hit.text) || nonEmpty(hit.excerpt?.text) || hit.media?.part_key),
+      (nonEmpty(hit.title) || nonEmpty(hit.text) || nonEmpty(hit.excerpt?.text)),
     );
     // Preserve fields mapped to corpus-specific Version data when the hit
     // only carries common metadata. These hits still use manifest hydration.

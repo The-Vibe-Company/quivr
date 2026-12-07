@@ -124,6 +124,7 @@ const toImageItem = (record, version) => {
 
   const metaA = version.extensions?.["image-metadata.image"]?.data;
   const metaB = version.extensions?.["crossmodal.image.metadata"]?.data;
+  const commonMeta = version.extensions?.["quivr.metadata"]?.data;
   const meta =
     metaA && typeof metaA === "object"
       ? metaA
@@ -148,10 +149,12 @@ const toImageItem = (record, version) => {
   const source =
     nonEmpty(meta?.credit) ||
     nonEmpty(meta?.source) ||
+    nonEmpty(commonMeta?.source) ||
     nonEmpty(record.source?.namespace) ||
     nonEmpty(described.namespace);
   const createdAt =
     nonEmpty(meta?.captured_at) ||
+    nonEmpty(commonMeta?.published_at) ||
     nonEmpty(described.published_at) ||
     nonEmpty(version.accepted_at) ||
     nonEmpty(described.received_at) ||

@@ -93,14 +93,29 @@ export function describe(record, version, receivedAt) {
       part.role !== "source_html" &&
       collapse(part.content.text),
   );
+  const imagePart =
+    parts.find(
+      (part) => part.content?.kind === "blob" && part.role === "image",
+    ) ||
+    parts.find(
+      (part) =>
+        part.content?.kind === "blob" &&
+        typeof part.content.media_type === "string" &&
+        part.content.media_type.toLowerCase().startsWith("image/"),
+    );
   const titlePart = texts.find((part) => part.role === "title");
   const rest = texts.filter((part) => part !== titlePart);
-  const bodyPart =
-    rest.find((part) => part.role === "body") ||
-    rest.find((part) => part.role === "summary") ||
-    rest.find((part) => part.role === "caption") ||
-    rest.find((part) => part.role !== "metadata") ||
-    rest.find((part) => part.role === "metadata");
+  const bodyPart = imagePart
+    ? rest.find((part) => part.role === "caption") ||
+      rest.find((part) => part.role === "summary") ||
+      rest.find((part) => part.role === "body") ||
+      rest.find((part) => part.role !== "metadata") ||
+      rest.find((part) => part.role === "metadata")
+    : rest.find((part) => part.role === "body") ||
+      rest.find((part) => part.role === "summary") ||
+      rest.find((part) => part.role === "caption") ||
+      rest.find((part) => part.role !== "metadata") ||
+      rest.find((part) => part.role === "metadata");
   let title = collapse(titlePart?.content.text);
   let excerpt = collapse(bodyPart?.content.text);
   if (!title) {
@@ -128,16 +143,6 @@ export function describe(record, version, receivedAt) {
     title: clip(title, TITLE_CHARS),
     excerpt: clip(excerpt, EXCERPT_CHARS),
   };
-  const imagePart =
-    parts.find(
-      (part) => part.content?.kind === "blob" && part.role === "image",
-    ) ||
-    parts.find(
-      (part) =>
-        part.content?.kind === "blob" &&
-        typeof part.content.media_type === "string" &&
-        part.content.media_type.toLowerCase().startsWith("image/"),
-    );
   if (imagePart?.key) {
     const metaA = version.extensions?.["image-metadata.image"]?.data;
     const metaB = version.extensions?.["crossmodal.image.metadata"]?.data;

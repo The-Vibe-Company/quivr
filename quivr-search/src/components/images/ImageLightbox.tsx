@@ -8,12 +8,15 @@ import {
   X,
 } from "@phosphor-icons/react";
 import {
+  commonMetadataFactRows,
+  commonMetadataOf,
   countLabel,
   fetchRecordDetail,
   imageFactRows,
   imageMetadataOf,
   imagePartOf,
   partContentUrl,
+  textsOf,
   type RecordDetail,
 } from "../../lib/explore";
 import {
@@ -144,29 +147,59 @@ export function ImageLightbox({
           stage,
         );
 
+  const contents = detail?.version ? textsOf(detail.version) : null;
   const meta = imageMetadataOf(detail?.version);
-  const exifRows = meta ? imageFactRows(meta, { includeKeywords: true }) : [];
-  const fallbackRows: [string, string][] = [];
-  if (!exifRows.length) {
-    if (item.media.width && item.media.height) {
-      fallbackRows.push([
-        "Dimensions",
-        `${countLabel(item.media.width)} × ${countLabel(item.media.height)} px`,
-      ]);
-    }
-    if (item.media.media_type) {
-      fallbackRows.push([
-        "Format",
-        item.media.media_type.replace(/^image\//i, "").toUpperCase(),
-      ]);
+  const commonMeta = commonMetadataOf(detail?.version);
+  const fullCaption =
+    contents?.captions
+      .map((part) => part.text.trim())
+      .filter(Boolean)
+      .join("\n\n") ||
+    meta?.caption?.trim() ||
+    item.caption;
+  const headline =
+    contents?.title || meta?.headline || meta?.title || item.headline;
+  const caption = fullCaption && fullCaption !== headline ? fullCaption : "";
+  const sourceText =
+    meta?.credit || meta?.source || commonMeta?.source || item.source;
+
+  const factRows: [string, string][] = [];
+  const seenFactLabels = new Set<string>();
+  const addFact = (label: string, value: string) => {
+    if (!value || seenFactLabels.has(label)) return;
+    seenFactLabels.add(label);
+    factRows.push([label, value]);
+  };
+  if (meta) {
+    for (const [label, value] of imageFactRows(meta, { includeKeywords: true })) {
+      addFact(label, value);
     }
   }
-  const factRows = exifRows.length ? exifRows : fallbackRows;
+  if (!seenFactLabels.has("Dimensions") && item.media.width && item.media.height) {
+    addFact(
+      "Dimensions",
+      `${countLabel(item.media.width)} × ${countLabel(item.media.height)} px`,
+    );
+  }
+  if (!seenFactLabels.has("Format") && item.media.media_type) {
+    addFact(
+      "Format",
+      item.media.media_type.replace(/^image\//i, "").toUpperCase(),
+    );
+  }
+  if (commonMeta) {
+    for (const [label, value] of commonMetadataFactRows(commonMeta)) {
+      if (label === "Date" && seenFactLabels.has("Prise de vue")) continue;
+      addFact(label, value);
+    }
+  }
 
   const resolvedBlobId =
     item.media.blob_id || imagePartOf(detail?.version)?.content.blob_id || "";
   const scoreText = formatScore(item.score);
-  const dateText = formatImageDate(item.created_at);
+  const dateText = formatImageDate(
+    meta?.captured_at || commonMeta?.published_at || item.created_at,
+  );
   const explorerHref = `/?view=explorer&${
     item.corpus_id ? `corpora=${encodeURIComponent(item.corpus_id)}&` : ""
   }record=${encodeURIComponent(item.record_id)}`;
@@ -175,7 +208,7 @@ export function ImageLightbox({
     <dialog
       ref={dialogRef}
       className="img-lightbox"
-      aria-label={item.headline || "Aperçu de l’image"}
+      aria-label={headline || "Aperçu de l’image"}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -223,7 +256,7 @@ export function ImageLightbox({
               <img
                 key={mediaKey + ":" + stage}
                 src={stageUrl}
-                alt={item.headline}
+                alt={headline}
                 width={item.media.width}
                 height={item.media.height}
                 decoding="async"
@@ -261,13 +294,13 @@ export function ImageLightbox({
 
           <aside className="img-lightbox-aside">
             <div className="img-lightbox-meta">
-              <h2>{item.headline}</h2>
-              {item.caption && (
-                <p className="img-lightbox-caption">{item.caption}</p>
+              <h2>{headline}</h2>
+              {caption && (
+                <p className="img-lightbox-caption">{caption}</p>
               )}
-              {(item.source || dateText) && (
+              {(sourceText || dateText) && (
                 <p className="img-lightbox-byline">
-                  {[item.source, dateText].filter(Boolean).join(" · ")}
+                  {[sourceText, dateText].filter(Boolean).join(" · ")}
                 </p>
               )}
             </div>
@@ -317,7 +350,7 @@ export function ImageLightbox({
               className="img-lightbox-facts"
               aria-label="EXIF / IPTC"
             >
-              <h3>Informations EXIF / IPTC</h3>
+              <h3>Métadonnées &amp; EXIF / IPTC</h3>
               {loadingDetail && !factRows.length ? (
                 <p className="img-lightbox-note">
                   Chargement des métadonnées…
