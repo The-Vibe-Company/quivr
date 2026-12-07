@@ -16,9 +16,22 @@ func TestRerankCacheThroughSearch(t *testing.T) {
 	const allKnobs = `,"rerank_max_doc_chars":220,"adaptive_cascade":true,"rerank_query_snippets":true,"rerank_metadata_header":true,"near_dup_jaccard":0.99,"genre_prior_weight":0.1,"genre_phrases":["briefing"],"bm25_soft_and_ratio":0.5,"lexical_coverage_power":0.5,"fast_photo_full_frame_rrf":true,"visual_query_prefix":"photo of ","visual_regions":["full"],"entity_gate_strength":0.2,"entity_gate_mode":"multi","entity_gate_proximity":0.2,"relevance_floor":0.01,"relevance_cutoff_fill":true,"relevance_fill_min_prefix":2,"tail_drop_gap":15,"abstention_logit_floor":0.01,"soft_abstention":true,"recency_weight":0.05,"fallback_on_error":false,"fusion":"asinh_rrf"`
 	const cache = `,"cache_scores":true,"cache_max_entries":64,"cache_ttl_seconds":60`
 
-	for _, space := range []string{"logit", "prob"} {
-		for _, depth := range []string{"fixed", "map_safe"} {
-			t.Run(space+"/"+depth, func(t *testing.T) {
+	fixtures := []struct {
+		language, query, filler, evidence, marker string
+	}{
+		{"en", "harbour cranes coastal rail", " The region issued a detailed infrastructure plan.",
+			" Coastal rail links are part of the plan for new cranes.", "Coastal rail"},
+		{"fr", "grues portuaires trains électriques", " Le comité a présenté le plan des infrastructures.",
+			" Les trains électriques desservent les nouvelles grues portuaires.", "trains électriques"},
+	}
+	configs := []struct{ space, depth string }{
+		{"logit", "fixed"}, {"logit", "map_safe"},
+		{"prob", "fixed"}, {"prob", "map_safe"},
+	}
+	for _, fixture := range fixtures {
+		for _, config := range configs {
+			space, depth := config.space, config.depth
+			t.Run(fixture.language+"/"+space+"/"+depth, func(t *testing.T) {
 				tei := newProbabilityTEI(t, func(doc string) float64 {
 					if strings.Contains(doc, "T009") {
 						return 5
@@ -31,7 +44,7 @@ func TestRerankCacheThroughSearch(t *testing.T) {
 					t.Helper()
 					req := poolRequest(tei.srv.URL, cfg+extra, strings.Repeat("T", n), scope, n)
 					req.OrganizationID = org
-					req.Query.Text, req.Query.Mode = "harbour cranes coastal rail", "hybrid"
+					req.Query.Text, req.Query.Mode = fixture.query, "hybrid"
 					candidates := req.Served[0].Candidates
 					for i := range candidates {
 						c := &candidates[i]
@@ -40,8 +53,7 @@ func TestRerankCacheThroughSearch(t *testing.T) {
 							Place:       []string{"Harbour"},
 							Subjects:    []string{"Transport"},
 						}
-						c.Text += strings.Repeat(" The region issued a detailed infrastructure plan.", 9) +
-							" Coastal rail links are part of the plan for new cranes."
+						c.Text += strings.Repeat(fixture.filler, 9) + fixture.evidence
 					}
 					if photo {
 						c := &candidates[n-1]
@@ -74,7 +86,7 @@ func TestRerankCacheThroughSearch(t *testing.T) {
 				tei.mu.Lock()
 				firstDoc := tei.requests[0][0]
 				tei.mu.Unlock()
-				if !strings.Contains(firstDoc, "[LOCATION] Harbour") || !strings.Contains(firstDoc, "Coastal rail") {
+				if !strings.Contains(firstDoc, "[LOCATION] Harbour") || !strings.Contains(firstDoc, fixture.marker) {
 					t.Fatalf("composition fixture did not exercise the metadata header and focused snippet: %q", firstDoc)
 				}
 				if warm := run("a", cache, 10, text, false); !slices.Equal(warm, first) || tei.count() != coldCalls {
@@ -118,6 +130,8 @@ func TestRerankCacheThroughSearch(t *testing.T) {
 
 func TestPairCacheLRUAndTTL(t *testing.T) {
 	var cache pairCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 	now := time.Unix(100, 0)
 	ttl := time.Minute
 	a := pairKey{organizationID: "org-a", model: "a"}
@@ -125,26 +139,26 @@ func TestPairCacheLRUAndTTL(t *testing.T) {
 	c := pairKey{organizationID: "org-a", model: "c"}
 	other := pairKey{organizationID: "org-b", model: "a"}
 	want := pairScore{prob: 0.9, raw: 4.5}
-	cache.put(a, want, now, ttl, 2)
-	cache.put(b, pairScore{}, now, ttl, 2)
-	if got, ok := cache.get(a, now.Add(time.Second), ttl); !ok || got != want {
+	cache.putLocked(a, want, now, ttl, 2)
+	cache.putLocked(b, pairScore{}, now, ttl, 2)
+	if got, ok := cache.getLocked(a, now.Add(time.Second), ttl); !ok || got != want {
 		t.Fatalf("fresh entry = %v, %t; want %v", got, ok, want)
 	}
-	cache.put(other, want, now, ttl, 1)
-	if got, ok := cache.get(a, now, ttl); !ok || got != want {
+	cache.putLocked(other, want, now, ttl, 1)
+	if got, ok := cache.getLocked(a, now, ttl); !ok || got != want {
 		t.Fatalf("another organization's lower limit evicted a live entry: %v, %t", got, ok)
 	}
-	cache.put(c, pairScore{}, now, ttl, 2)
-	if got, ok := cache.get(other, now, ttl); !ok || got != want {
+	cache.putLocked(c, pairScore{}, now, ttl, 2)
+	if got, ok := cache.getLocked(other, now, ttl); !ok || got != want {
 		t.Fatalf("another organization's lower limit or eviction changed the entry: %v, %t", got, ok)
 	}
-	if _, ok := cache.get(other, now.Add(2*time.Second), time.Second); ok {
+	if _, ok := cache.getLocked(other, now.Add(2*time.Second), time.Second); ok {
 		t.Fatal("entry reused beyond a shortened TTL")
 	}
-	if _, ok := cache.get(b, now, ttl); ok {
+	if _, ok := cache.getLocked(b, now, ttl); ok {
 		t.Fatal("least recently used entry survived capacity")
 	}
-	if _, ok := cache.get(a, now.Add(ttl), 2*ttl); ok {
+	if _, ok := cache.getLocked(a, now.Add(ttl), 2*ttl); ok {
 		t.Fatal("expired entry reused after TTL increased")
 	}
 }

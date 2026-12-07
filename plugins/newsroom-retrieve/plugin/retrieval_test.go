@@ -691,6 +691,15 @@ func TestExplicitTitleAndHydratedLeadEnrichAboutnessAndSurrogates(t *testing.T) 
 		t.Fatalf("expected hydrated LeadPassage to replace missing-lead banner, got %q", sur)
 	}
 
+	const deepAtLimit = "[TITLE]: Accord commercial europée\n\n[LEAD]: Bruxelles et ses partenaires ont signé un accord d\n\n[MAT"
+	if got := buildSurrogate(b, 100); got != deepAtLimit {
+		t.Fatalf("100-rune surrogate = %q, want %q", got, deepAtLimit)
+	}
+	const leadAtLimit = "[TITLE]: Accord commercial européen\n\n[LEAD]: Bruxelles et ses partenaires ont signé"
+	if got := buildLeadView(b, 83); got != leadAtLimit {
+		t.Fatalf("83-rune lead view = %q, want %q", got, leadAtLimit)
+	}
+
 	lv := buildLeadView(b, 600)
 	if !strings.Contains(lv, "[TITLE]: Accord commercial européen") || !strings.Contains(lv, "[LEAD]: Bruxelles et ses partenaires") || strings.Contains(lv, "[MATCHED DEEP PASSAGE]") {
 		t.Fatalf("expected Recall Band lead view built from explicit Title + LeadPassage, got %q", lv)
