@@ -134,7 +134,13 @@ type invocation struct {
 // no longer routed: publication decides those. A nil error means an outcome is
 // recorded or none is needed; an error means the activity must retry.
 func (s Service) Normalize(ctx context.Context, org, receiptID string) error {
-	if stage := content.TakeStage1Normalization(ctx, org, receiptID); stage != nil {
+	return s.normalize(ctx, org, receiptID, false)
+}
+
+// NormalizeStage1 reuses accepted Work and checks the current eligibility
+// before issuing an input reference to the pinned normalizer.
+func (s Service) NormalizeStage1(ctx context.Context, org, receiptID string, stage *content.Stage1Normalization) error {
+	if stage.Pending {
 		reads, handled, err := s.Content.Stage1Reads(ctx, stage.Work)
 		if err != nil {
 			return err
@@ -144,7 +150,7 @@ func (s Service) Normalize(ctx context.Context, org, receiptID string) error {
 			case reads.Resolved:
 				return nil
 			case reads.Found:
-				content.FinishStage1Normalization(ctx, stage, reads.Outcome, nil)
+				stage.Outcome = &reads.Outcome
 				return nil
 			case reads.Withdrawn || reads.Superseded:
 				return nil
@@ -216,10 +222,12 @@ func (s Service) invoke(ctx context.Context, org, receiptID string, work content
 	}
 	// Running only once the plugin answers: an outage keeps the receipt's
 	// retrying plugin_unavailable diagnostic between attempts.
-	if err := s.Content.Materialization.Progress(ctx, org, receiptID, "running", ""); err != nil {
+	if err := s.Content.ReceiptProgress(ctx, org, receiptID, "running", ""); err != nil {
 		return err
 	}
-	stage.NormalizationRunning()
+	if stage != nil {
+		stage.Running = true
+	}
 	timeout := plugins.InvocationTimeout(pin, "normalize")
 	signed, expires, err := s.Signer.PresignGet(ctx, input.Blob.Key, timeout+referenceMargin)
 	if err != nil {
@@ -322,7 +330,9 @@ func (s Service) invoke(ctx context.Context, org, receiptID string, work content
 			return s.retry(ctx, org, receiptID, "normalization_store_unavailable", err)
 		}
 	}
-	content.FinishStage1Normalization(ctx, stage, stored, raw)
+	if stage != nil {
+		stage.Outcome, stage.Manifest = &stored, raw
+	}
 	return nil
 }
 
@@ -573,7 +583,7 @@ func (s Service) unavailable(ctx context.Context, inv invocation, pin *plugins.P
 
 // retry reports a failure that retrying can fix; it never records an outcome.
 func (s Service) retry(ctx context.Context, org, receiptID, code string, err error) error {
-	_ = s.Content.Materialization.Progress(ctx, org, receiptID, "retrying", code)
+	_ = s.Content.ReceiptProgress(ctx, org, receiptID, "retrying", code)
 	return fmt.Errorf("%s: %w", code, err)
 }
 
@@ -633,7 +643,9 @@ func (s Service) fail(ctx context.Context, inv invocation, code, message string,
 	if err != nil {
 		return s.retry(ctx, inv.org, inv.receiptID, "normalization_store_unavailable", err)
 	}
-	content.FinishStage1Normalization(ctx, inv.stage, stored, manifest)
+	if inv.stage != nil {
+		inv.stage.Outcome, inv.stage.Manifest = &stored, manifest
+	}
 	return nil
 }
 

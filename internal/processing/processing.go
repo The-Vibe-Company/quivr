@@ -221,12 +221,60 @@ func (s Service) Normalize(ctx context.Context, org, receiptID string) error {
 }
 
 func (s Service) Run(ctx context.Context, org, receiptID string) error {
-	if handled, err := s.runPrepared(ctx, org, receiptID); handled {
+	if handled, err := s.runPreparedGuarded(ctx, org, receiptID); handled {
 		return err
 	}
 	if err := s.Content.Materialize(ctx, org, receiptID); err != nil {
 		return err
 	}
+	return s.runBaseline(ctx, org, receiptID)
+}
+
+func (s Service) runPreparedGuarded(ctx context.Context, org, receiptID string) (bool, error) {
+	s.Content.Materialization = content.GuardReceiptProgress(s.Content.Materialization)
+	return s.runPrepared(ctx, org, receiptID)
+}
+
+// RunStage1 materializes and derives one receipt in a batch activity. The
+// activity supplies independently timed steps so normalization doesn't spend
+// the derivation budget. Only materialization resumes after normalization.
+func (s Service) RunStage1(ctx context.Context, org, receiptID string, derive, normalize func(func(context.Context) error) error, maxRounds int) error {
+	var stage content.Stage1Normalization
+	for round := 0; ; round++ {
+		err := derive(func(attempt context.Context) error {
+			if round == 0 {
+				if handled, err := s.runPreparedGuarded(attempt, org, receiptID); handled {
+					return err
+				}
+			}
+			if err := s.Content.MaterializeStage1(attempt, org, receiptID, &stage); err != nil {
+				return err
+			}
+			return s.runBaseline(attempt, org, receiptID)
+		})
+		if !errors.Is(err, content.ErrNormalizationPending) {
+			return err
+		}
+		if round == maxRounds {
+			return content.ErrNormalizationRoundsExceeded
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := normalize(func(attempt context.Context) error {
+			if inline, ok := s.Normalizer.(interface {
+				NormalizeStage1(context.Context, string, string, *content.Stage1Normalization) error
+			}); ok {
+				return inline.NormalizeStage1(attempt, org, receiptID, &stage)
+			}
+			return s.Normalize(attempt, org, receiptID)
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func (s Service) runBaseline(ctx context.Context, org, receiptID string) error {
 	v, err := s.Content.ProcessingVersion(ctx, org, receiptID)
 	if err != nil || v.ID == "" {
 		return err

@@ -1592,76 +1592,54 @@ func NewerPosition(incoming, existing string) bool {
 	return a.Cmp(b) >= 0
 }
 
-// Stage1Normalization carries one receipt's work across the independently
-// timed materialization and normalization steps of a batch activity.
+// Stage1Normalization holds the materialization inputs and durable outcome
+// for one execution of the batched processor.
 type Stage1Normalization struct {
 	Work     Work
-	outcome  *Normalized
-	manifest []byte
-	running  bool
+	Pending  bool
+	Outcome  *Normalized
+	Manifest []byte
+	Running  bool
 }
 
-type stage1NormalizationKey struct{}
-
-type stage1NormalizationState struct {
-	org, receiptID     string
-	pending, completed *Stage1Normalization
+// ReceiptProgress uses a replay-safe update when the repository supports one.
+func (s Service) ReceiptProgress(ctx context.Context, org, id, state, code string) error {
+	return GuardReceiptProgress(s.Materialization).Progress(ctx, org, id, state, code)
 }
 
-// WithStage1Normalization scopes the handoff to one receipt in one activity
-// attempt. Durable state remains authoritative after an interrupted attempt.
-func WithStage1Normalization(ctx context.Context, org, receiptID string) context.Context {
-	return context.WithValue(ctx, stage1NormalizationKey{}, &stage1NormalizationState{org: org, receiptID: receiptID})
+type guardedReceiptProgress struct {
+	MaterializationStore
+	progress func(context.Context, string, string, string, string) error
 }
 
-func stage1Normalization(ctx context.Context, org, receiptID string) *stage1NormalizationState {
-	s, _ := ctx.Value(stage1NormalizationKey{}).(*stage1NormalizationState)
-	if s == nil || s.org != org || s.receiptID != receiptID {
-		return nil
+func (s guardedReceiptProgress) Progress(ctx context.Context, org, id, state, code string) error {
+	return s.progress(ctx, org, id, state, code)
+}
+
+// GuardReceiptProgress also supplies the guarded writer to prepared publication.
+func GuardReceiptProgress(store MaterializationStore) MaterializationStore {
+	if distinct, ok := store.(interface {
+		ProgressIfChanged(context.Context, string, string, string, string) error
+	}); ok {
+		return guardedReceiptProgress{MaterializationStore: store, progress: distinct.ProgressIfChanged}
 	}
-	return s
-}
-
-// TakeStage1Normalization returns the inputs already read by materialization.
-func TakeStage1Normalization(ctx context.Context, org, receiptID string) *Stage1Normalization {
-	s := stage1Normalization(ctx, org, receiptID)
-	if s == nil {
-		return nil
-	}
-	pending := s.pending
-	s.pending = nil
-	return pending
-}
-
-// NormalizationRunning records a successful progress update by the normalizer.
-func (n *Stage1Normalization) NormalizationRunning() {
-	if n != nil {
-		n.running = true
-	}
-}
-
-// FinishStage1Normalization hands publication the outcome returned by the
-// durable store and, when available, the bytes that were just written.
-func FinishStage1Normalization(ctx context.Context, input *Stage1Normalization, outcome Normalized, manifest []byte) {
-	if input == nil {
-		return
-	}
-	if s := stage1Normalization(ctx, input.Work.Organization, input.Work.ReceiptID); s != nil {
-		input.outcome, input.manifest = &outcome, manifest
-		s.completed = input
-	}
+	return store
 }
 
 // Materialize performs I/O outside publication's canonical transaction.
 func (s Service) Materialize(ctx context.Context, org, receiptID string) error {
-	stage := stage1Normalization(ctx, org, receiptID)
+	return s.MaterializeStage1(ctx, org, receiptID, nil)
+}
+
+// MaterializeStage1 retains Work when inline normalization is needed.
+func (s Service) MaterializeStage1(ctx context.Context, org, receiptID string, stage *Stage1Normalization) error {
 	var work Work
-	var completed *Stage1Normalization
+	var reads *Stage1Reads
 	if stage != nil {
-		completed, stage.completed = stage.completed, nil
+		stage.Pending = false
 	}
-	if completed != nil {
-		work = completed.Work
+	if stage != nil && stage.Outcome != nil {
+		work = stage.Work
 		var done bool
 		var err error
 		if store, ok := s.Materialization.(interface {
@@ -1677,7 +1655,7 @@ func (s Service) Materialize(ctx context.Context, org, receiptID string) error {
 	} else {
 		var done bool
 		var err error
-		work, done, err = s.Materialization.Work(ctx, org, receiptID)
+		work, done, reads, err = s.loadMaterialization(ctx, org, receiptID, stage != nil)
 		if err != nil || done {
 			return err
 		}
@@ -1686,17 +1664,14 @@ func (s Service) Materialize(ctx context.Context, org, receiptID string) error {
 	routed := work.Command.Content.Kind == "blob"
 	stageRouted := stage != nil && routed
 	if !stageRouted {
-		if err := s.Materialization.Progress(ctx, org, receiptID, "running", ""); err != nil {
+		if err := s.ReceiptProgress(ctx, org, receiptID, "running", ""); err != nil {
 			return err
 		}
 	}
 	routedOutput := routedPublication{manifest: ManifestFor(work.Command)}
 	if routed {
 		var err error
-		routedOutput, err = s.routedManifest(ctx, &work, stage, completed)
-		if routedOutput.done {
-			return nil
-		}
+		routedOutput, err = s.routedManifest(ctx, &work, reads, stage)
 		if errors.Is(err, errWithdrawn) {
 			// The canonical transaction resolves a withdrawn Record as a
 			// conflict without reading any object.
@@ -1705,23 +1680,24 @@ func (s Service) Materialize(ctx context.Context, org, receiptID string) error {
 		if err != nil {
 			code := "blob_verification_unavailable"
 			if errors.Is(err, ErrNormalizationPending) {
-				if stageRouted && stage.pending != nil {
+				if stageRouted && s.Normalizations != nil {
+					stage.Work, stage.Pending = work, true
 					return err
 				}
 				code = "normalization_pending"
 			}
-			_ = s.Materialization.Progress(ctx, org, receiptID, "retrying", code)
+			_ = s.ReceiptProgress(ctx, org, receiptID, "retrying", code)
 			return err
 		}
 	}
-	if stageRouted && (completed == nil || !completed.running) {
-		if err := s.Materialization.Progress(ctx, org, receiptID, "running", ""); err != nil {
+	if stageRouted && !stage.Running {
+		if err := s.ReceiptProgress(ctx, org, receiptID, "running", ""); err != nil {
 			return err
 		}
 	}
 	publication, err := s.objectsWithManifest(ctx, org, routedOutput.manifest, routedOutput.persisted)
 	if err != nil {
-		_ = s.Materialization.Progress(ctx, org, receiptID, "retrying", "blob_verification_unavailable")
+		_ = s.ReceiptProgress(ctx, org, receiptID, "retrying", "blob_verification_unavailable")
 		return err
 	}
 	publication.Quarantine = routedOutput.quarantine
@@ -1731,7 +1707,7 @@ func (s Service) Materialize(ctx context.Context, org, receiptID string) error {
 
 func (s Service) publishMaterialized(ctx context.Context, org, receiptID string, work Work, publication Publication) error {
 	if err := s.Materialization.Publish(ctx, work, publication); err != nil {
-		_ = s.Materialization.Progress(ctx, org, receiptID, "retrying", "publication_unavailable")
+		_ = s.ReceiptProgress(ctx, org, receiptID, "retrying", "publication_unavailable")
 		return errors.New("canonical transaction unavailable")
 	}
 	return nil
@@ -1953,6 +1929,10 @@ type NormalizationStore interface {
 // outcome yet; publication retries after normalization.
 var ErrNormalizationPending = errors.New("normalization_pending")
 
+// ErrNormalizationRoundsExceeded reports a routed receipt that still has no
+// outcome after the bounded inline normalization rounds.
+var ErrNormalizationRoundsExceeded = errors.New("normalization recorded no outcome")
+
 var errWithdrawn = errors.New("record withdrawn")
 
 // BuiltinManifest is the built-in text path's Manifest for a text Blob: one
@@ -1978,17 +1958,18 @@ type routedPublication struct {
 	media      *NormalizedMedia
 	quarantine *Diagnostic
 	persisted  Blob
-	done       bool
 }
 
 // Stage1NormalizationReads lets a durable store batch the reads whose keys
 // are already available on Work.
 type Stage1NormalizationReads interface {
-	Stage1Reads(context.Context, Work, Supersession, BlobSource, bool) (Stage1Reads, bool, error)
+	LoadStage1(context.Context, string, string, MaterializationStore, Supersession, BlobSource) (Work, bool, *Stage1Reads, bool, error)
+	Stage1Reads(context.Context, Work, Supersession, BlobSource) (Stage1Reads, bool, error)
 }
 
 type Stage1Reads struct {
 	Outcome                                Normalized
+	OutcomeErr                             error
 	Found, Resolved, Withdrawn, Superseded bool
 	Input                                  VerifiedBlob
 	InputErr                               error
@@ -2002,28 +1983,37 @@ func (s Service) Stage1Reads(ctx context.Context, work Work) (Stage1Reads, bool,
 	if !ok {
 		return Stage1Reads{}, false, nil
 	}
-	return store.Stage1Reads(ctx, work, s.Supersession, s.BlobSource, true)
+	return store.Stage1Reads(ctx, work, s.Supersession, s.BlobSource)
+}
+
+func (s Service) loadMaterialization(ctx context.Context, org, id string, stage1 bool) (Work, bool, *Stage1Reads, error) {
+	if store, ok := s.Normalizations.(Stage1NormalizationReads); ok && stage1 {
+		work, done, reads, handled, err := store.LoadStage1(ctx, org, id, s.Materialization, s.Supersession, s.BlobSource)
+		if handled || err != nil {
+			return work, done, reads, err
+		}
+	}
+	work, done, err := s.Materialization.Work(ctx, org, id)
+	return work, done, nil, err
 }
 
 // routedManifest uses the durable outcome first, retaining provenance and
 // extensions on Work. Pending work can move directly to normalization.
-func (s Service) routedManifest(ctx context.Context, work *Work, stage *stage1NormalizationState, completed *Stage1Normalization) (routedPublication, error) {
-	if completed != nil {
-		return s.manifestFromOutcome(ctx, work, *completed.outcome, completed.manifest)
+func (s Service) routedManifest(ctx context.Context, work *Work, loaded *Stage1Reads, stage *Stage1Normalization) (routedPublication, error) {
+	if stage != nil && stage.Outcome != nil {
+		return s.manifestFromOutcome(ctx, work, *stage.Outcome, stage.Manifest)
 	}
 	if s.Normalizations == nil {
 		return routedPublication{}, ErrNormalizationPending
 	}
 	var reads Stage1Reads
-	var batched bool
-	var err error
-	if store, ok := s.Normalizations.(Stage1NormalizationReads); ok && stage != nil {
-		reads, batched, err = store.Stage1Reads(ctx, *work, s.Supersession, s.BlobSource, false)
-		if err != nil {
-			return routedPublication{}, err
+	if loaded != nil {
+		reads = *loaded
+		if reads.OutcomeErr != nil {
+			return routedPublication{}, reads.OutcomeErr
 		}
-	}
-	if !batched {
+	} else {
+		var err error
 		reads.Outcome, reads.Found, err = s.Normalizations.Normalized(ctx, work.Organization, work.VersionID)
 		if err != nil {
 			return routedPublication{}, err
@@ -2035,17 +2025,10 @@ func (s Service) routedManifest(ctx context.Context, work *Work, stage *stage1No
 			}
 		}
 	}
-	if reads.Resolved {
-		return routedPublication{done: true}, nil
-	}
 	if reads.Found {
 		return s.manifestFromOutcome(ctx, work, reads.Outcome, nil)
 	}
-	out, err := s.manifestWithoutOutcome(ctx, work, reads.Withdrawn, reads.Superseded)
-	if stage != nil && errors.Is(err, ErrNormalizationPending) {
-		stage.pending = &Stage1Normalization{Work: *work}
-	}
-	return out, err
+	return s.manifestWithoutOutcome(ctx, work, reads.Withdrawn, reads.Superseded)
 }
 
 func (s Service) manifestFromOutcome(ctx context.Context, work *Work, n Normalized, raw []byte) (routedPublication, error) {

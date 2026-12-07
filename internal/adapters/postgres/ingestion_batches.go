@@ -145,6 +145,74 @@ func (s MaterializationStore) IngestionBatchDispatched(ctx context.Context, id s
 	return err
 }
 
+// ProgressIfChanged guards the Stage-1 receipt write, including legacy
+// normalization and prepared publication callers through the content service.
+func (s MaterializationStore) ProgressIfChanged(ctx context.Context, org, id, state, code string) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE ingestion_receipts SET processing=$3,error_code=$4
+WHERE organization=$1 AND id=$2 AND state='pending'
+AND (processing,error_code) IS DISTINCT FROM ($3,$4)`, org, id, state, code)
+	return err
+}
+
+// LoadStage1 reads Work and its routed inputs in one snapshot. It mirrors
+// Work's receipt/accepted revision identity, including the original acceptance
+// time when the caller's receipt reused a reserved slot.
+func (s NormalizationStore) LoadStage1(ctx context.Context, org, id string, materialization content.MaterializationStore, supersession content.Supersession, source content.BlobSource) (content.Work, bool, *content.Stage1Reads, bool, error) {
+	store, sameWork := materialization.(MaterializationStore)
+	w := content.Work{Organization: org, ReceiptID: id}
+	if !sameWork || store.Pool != s.Pool || !s.sameStage1Stores(supersession, source) {
+		return w, false, nil, false, nil
+	}
+
+	var command []byte
+	var state, desired string
+	var normalized bool
+	var reads content.Stage1Reads
+	b := &reads.Input
+	err := s.Pool.QueryRow(ctx, `SELECT rc.record_id,a.command,rc.state,rc.slot,rc.digest,a.version_id,
+ a.acceptance_order,a.source_position,coalesce(a.predecessor_id,''),a.source_media_type,
+ CASE WHEN rc.acceptance_order=a.acceptance_order THEN rc.accepted_at ELSE (
+  SELECT accepted_at FROM ingestion_receipts original
+  WHERE (original.organization,original.record_id,original.acceptance_order)=(a.organization,a.record_id,a.acceptance_order)
+ ) END, n.version_id IS NOT NULL, coalesce(`+recordGoneSQL+`,false), coalesce(r.desired_version_id,''),
+ coalesce(v.blob_id,''),coalesce(v.object_key,''),coalesce(v.sha256,''),coalesce(v.byte_length,0),coalesce(v.media_type,'')
+ FROM ingestion_receipts rc
+ JOIN accepted_revisions a ON (a.organization,a.record_id,a.slot)=(rc.organization,rc.record_id,rc.slot)
+ LEFT JOIN normalizations n ON (n.organization,n.version_id)=(a.organization,a.version_id)
+  AND rc.state='pending' AND a.command #>> '{content,kind}'='blob'
+ LEFT JOIN records r ON (r.organization,r.id)=(a.organization,a.record_id)
+  AND rc.state='pending' AND a.command #>> '{content,kind}'='blob' AND n.version_id IS NULL
+ LEFT JOIN verified_blobs v ON v.organization=r.organization AND v.blob_id=a.command #>> '{content,blob_id}'
+  AND NOT `+recordGoneSQL+` AND (r.desired_version_id IS NULL OR r.desired_version_id=a.version_id)
+ WHERE rc.organization=$1 AND rc.id=$2`, org, id).Scan(&w.RecordID, &command, &state, &w.Slot, &w.Digest,
+		&w.VersionID, &w.Order, &w.Position, &w.PredecessorID, &w.Command.SourceMediaType, &w.AcceptedAt,
+		&normalized, &reads.Withdrawn, &desired, &b.ID, &b.Blob.Key, &b.Blob.SHA256, &b.Blob.Size, &b.MediaType)
+	if err == nil {
+		err = json.Unmarshal(command, &w.Command)
+	}
+	if err != nil || state == "resolved" || w.Command.Content.Kind != "blob" {
+		return w, state == "resolved", nil, true, err
+	}
+	reads.Superseded = desired != "" && desired != w.VersionID
+	if b.ID == "" {
+		reads.InputErr = content.ErrUnverifiedBlob
+	}
+	if normalized {
+		// Read compact outcomes after releasing the query's connection.
+		reads.Outcome, reads.Found, reads.OutcomeErr = s.Normalized(ctx, org, w.VersionID)
+		if !reads.Found && reads.OutcomeErr == nil {
+			return w, false, nil, true, nil
+		}
+	}
+	return w, false, &reads, true, nil
+}
+
+func (s NormalizationStore) sameStage1Stores(supersession content.Supersession, source content.BlobSource) bool {
+	supersededStore, sameSupersession := supersession.(NormalizationStore)
+	uploads, sameUploads := source.(UploadStore)
+	return sameSupersession && sameUploads && supersededStore.Pool == s.Pool && uploads.Pool == s.Pool
+}
+
 const stage1ReceiptStateSQL = `SELECT state FROM ingestion_receipts WHERE organization=$1 AND id=$2`
 
 // Stage1Resolved checks whether another attempt settled a receipt while
@@ -157,20 +225,16 @@ func (s MaterializationStore) Stage1Resolved(ctx context.Context, org, id string
 
 // Stage1Reads groups receipt-dependent lookups on the same database. Mixed
 // store configurations use the ordinary independent reads.
-func (s NormalizationStore) Stage1Reads(ctx context.Context, w content.Work, supersession content.Supersession, source content.BlobSource, forInvocation bool) (content.Stage1Reads, bool, error) {
-	supersededStore, sameSupersession := supersession.(NormalizationStore)
-	uploads, sameUploads := source.(UploadStore)
+func (s NormalizationStore) Stage1Reads(ctx context.Context, w content.Work, supersession content.Supersession, source content.BlobSource) (content.Stage1Reads, bool, error) {
 	var out content.Stage1Reads
-	if !sameSupersession || !sameUploads || supersededStore.Pool != s.Pool || uploads.Pool != s.Pool {
+	if !s.sameStage1Stores(supersession, source) {
 		return out, false, nil
 	}
 	batch := &pgx.Batch{}
 	batch.Queue(stage1ReceiptStateSQL, w.Organization, w.ReceiptID)
 	batch.Queue(`SELECT EXISTS(SELECT 1 FROM normalizations WHERE organization=$1 AND version_id=$2)`, w.Organization, w.VersionID)
 	batch.Queue(`SELECT `+recordGoneSQL+`, coalesce(r.desired_version_id,'') FROM records r WHERE r.organization=$1 AND r.id=$2`, w.Organization, w.RecordID)
-	if forInvocation {
-		batch.Queue(`SELECT blob_id,object_key,sha256,byte_length,media_type FROM verified_blobs WHERE organization=$1 AND blob_id=$2`, w.Organization, w.Command.Content.BlobID)
-	}
+	batch.Queue(`SELECT blob_id,object_key,sha256,byte_length,media_type FROM verified_blobs WHERE organization=$1 AND blob_id=$2`, w.Organization, w.Command.Content.BlobID)
 	rows := s.Pool.SendBatch(ctx, batch)
 	defer rows.Close()
 	var state string
@@ -205,7 +269,7 @@ func (s NormalizationStore) Stage1Reads(ctx context.Context, w content.Work, sup
 		return out, true, err
 	}
 	out.Superseded = desired != "" && desired != w.VersionID
-	if forInvocation && !out.Withdrawn && !out.Superseded {
+	if !out.Withdrawn && !out.Superseded {
 		b := &out.Input
 		out.InputErr = rows.QueryRow().Scan(&b.ID, &b.Blob.Key, &b.Blob.SHA256, &b.Blob.Size, &b.MediaType)
 		if errors.Is(out.InputErr, pgx.ErrNoRows) {
