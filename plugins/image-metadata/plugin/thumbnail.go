@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"sync"
 
 	xdraw "golang.org/x/image/draw"
 )
@@ -57,13 +58,25 @@ func renderRenditions(ctx context.Context, img image.Image, orientation int, cfg
 		source = preview
 	}
 	tw, th := fit(b.Dx(), b.Dy(), cfg.ThumbnailMaxEdge)
-	r.thumbnail, r.thumbnailErr = encodeRendition(flatten(source, tw, th), orientation, cfg.ThumbnailMaxBytes)
-	if preview != nil {
-		if err := ctx.Err(); err != nil {
-			return r, err
-		}
-		r.preview, r.previewErr = encodeRendition(preview, orientation, previewMaxBytes)
+	thumb := flatten(source, tw, th)
+	if preview == nil {
+		r.thumbnail, r.thumbnailErr = encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
+		return r, nil
 	}
+	var previewResult thumbnail
+	var previewErr error
+	var encoders sync.WaitGroup
+	encoders.Go(func() {
+		previewResult, previewErr = encodeRendition(preview, orientation, previewMaxBytes)
+	})
+	r.thumbnail, r.thumbnailErr = encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
+	// Preserve the cancellation boundary after encoding the thumbnail.
+	err := ctx.Err()
+	encoders.Wait()
+	if err != nil {
+		return r, err
+	}
+	r.preview, r.previewErr = previewResult, previewErr
 	return r, nil
 }
 

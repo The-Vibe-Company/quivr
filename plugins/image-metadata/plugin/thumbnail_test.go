@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -186,11 +188,14 @@ func TestCascadedThumbnailMatchesDirectDownscale(t *testing.T) {
 	img := photoLike(2000, 1500)
 	b := img.Bounds()
 	tw, th := fit(b.Dx(), b.Dy(), defaultThumbnailMaxEdge)
-	direct := flatten(img, tw, th)
+	direct := image.NewRGBA(image.Rect(0, 0, tw, th))
+	xdraw.CatmullRom.Scale(direct, direct.Bounds(), img, b, xdraw.Src, nil)
 	pw, ph := fit(b.Dx(), b.Dy(), previewMaxEdge)
 	cascaded := flatten(flatten(img, pw, ph), tw, th)
-	if got := psnr(direct, cascaded); got < 38 {
-		t.Fatalf("cascaded thumbnail PSNR %.1f dB, want at least 38 dB", got)
+	quality := psnr(direct, cascaded)
+	t.Logf("cascaded thumbnail: %.2f dB", quality)
+	if quality < 38 {
+		t.Fatalf("cascaded thumbnail PSNR %.1f dB, want at least 38 dB", quality)
 	}
 	// 1100x815 fits a 1024x759 preview, whose own fit is 512x380: the
 	// thumbnail follows the full image, 512x379.
@@ -219,6 +224,46 @@ func TestCascadedThumbnailMatchesDirectDownscale(t *testing.T) {
 		if img := decodeThumbnail(t, th); !near(img.At(th.width/2, th.height/2), white) {
 			t.Fatalf("transparent pixel rendered as %v", img.At(th.width/2, th.height/2))
 		}
+	}
+}
+
+// Concurrent encoding produces the same bytes as serial encoding, and
+// cancellation keeps the completed thumbnail while dropping the preview.
+func TestRenditionEncodingResults(t *testing.T) {
+	img := photoLike(519, 349)
+	cfg, _ := decodeConfig(nil)
+	cfg.ThumbnailMaxEdge = 128
+	pw, ph := fit(img.Bounds().Dx(), img.Bounds().Dy(), previewMaxEdge)
+	tw, th := fit(img.Bounds().Dx(), img.Bounds().Dy(), cfg.ThumbnailMaxEdge)
+	preview := flatten(img, pw, ph)
+	thumb := flatten(preview, tw, th)
+	for orientation := 1; orientation <= 8; orientation++ {
+		wantThumb, err := encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantPreview, err := encodeRendition(preview, orientation, previewMaxBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := renderRenditions(t.Context(), img, orientation, cfg)
+		if err != nil || got.thumbnailErr != nil || got.previewErr != nil ||
+			!bytes.Equal(got.thumbnail.data, wantThumb.data) || !bytes.Equal(got.preview.data, wantPreview.data) {
+			t.Fatalf("orientation %d: parallel and serial encodings differ (errors: %v, %v, %v)",
+				orientation, err, got.thumbnailErr, got.previewErr)
+		}
+	}
+	cfg.ThumbnailMaxBytes = 1
+	got, err := renderRenditions(t.Context(), img, 6, cfg)
+	if err != nil || got.thumbnailErr == nil || got.previewErr != nil || len(got.preview.data) == 0 {
+		t.Fatalf("thumbnail failure must preserve preview: %v, %v, %v", err, got.thumbnailErr, got.previewErr)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	got, err = renderRenditions(ctx, img, 6, cfg)
+	if !errors.Is(err, context.Canceled) || got.thumbnailErr == nil || got.previewErr != nil || len(got.preview.data) != 0 {
+		t.Fatalf("cancellation must preserve thumbnail error and suppress preview: %v, %v, %v",
+			err, got.thumbnailErr, got.previewErr)
 	}
 }
 
