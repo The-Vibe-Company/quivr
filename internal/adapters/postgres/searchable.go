@@ -659,13 +659,13 @@ func hydrationLookupsSQL(response, hot bool) string {
 	}
 	if hot {
 		leadArg += ",$9::boolean[]"
-		leadField += ",compact_metadata_missing"
+		leadField += ",display_metadata_missing"
 		// Older binaries can republish media under the same Version ID.
 		// Their materialized_at update invalidates the cached image flag.
 		outerVersionFields = ",v.has_image_parts,v.common_metadata,v.needs_extensions_blob"
 		innerVersionFields = `,CASE WHEN v.image_parts_materialized_at=v.materialized_at THEN v.has_image_parts END AS has_image_parts,
-		    CASE WHEN c.compact_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
-		    c.compact_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob`
+		    CASE WHEN c.display_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
+		    c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob`
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text,sg.image_region"
 		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
 		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
@@ -734,7 +734,7 @@ func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.C
 		missing := make([]bool, len(cs))
 		for i, c := range cs {
 			d := c.DisplayPayload
-			missing[i] = d != nil && d.Compact && len(d.CommonMetadata) == 0
+			missing[i] = d != nil && (d.Compact || d.Region != nil) && len(d.CommonMetadata) == 0
 		}
 		args = append(args, missing)
 	}
@@ -1175,7 +1175,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			continue
 		}
 		d := c.DisplayPayload
-		if needsExtensionsBlob || sourceRanges > 1 || !matchesDisplay(c, h) {
+		if d == nil || needsExtensionsBlob || sourceRanges > 1 {
 			fallback = append(fallback, i)
 			continue
 		}
@@ -1186,13 +1186,17 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		}
 		if !simpleText {
 			// An image has an empty excerpt and a canonical region on the
-			// same image Part. matchesDisplay still checks its excerpt digest.
-			if !d.Compact || c.Text != "" || sourceRanges != 0 || len(region) == 0 ||
+			// same image Part. matchesDisplay checks its excerpt digest.
+			if c.Text != "" || sourceRanges != 0 || len(region) == 0 ||
 				h.Media == nil || h.Media.BlobID == "" || h.Media.PartKey != p.PartKey ||
 				json.Unmarshal(region, &p.Derivation.Region) != nil || !p.Derivation.Region.Valid() {
 				fallback = append(fallback, i)
 				continue
 			}
+		}
+		if !matchesDisplay(c, h) {
+			fallback = append(fallback, i)
+			continue
 		}
 		if c.IncludeLead && p.Derivation.Ordinal > 0 && leadID != c.SegmentID && (simpleText || !imageWithoutLead) {
 			if leadID == "" || d.LeadSegmentID != leadID || !content.VerifiesPassage(d.LeadText, leadDigest) {
@@ -1210,7 +1214,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		h.Availability = content.Availability{State: "retrieval_ready", Current: true, Searchable: true}
 		// The fenced identities bind this display metadata to the immutable
 		// Version. Only canonical records and coverage authorize serving.
-		if !d.Compact || len(d.CommonMetadata) > 0 {
+		if len(d.CommonMetadata) > 0 {
 			h.CommonMetadata = d.CommonMetadata
 		} else {
 			h.CommonMetadata = commonMetadataObject(commonMetadata)
@@ -1230,18 +1234,17 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 func matchesDisplay(c content.Candidate, h *content.Hydrated) bool {
 	d := c.DisplayPayload
 	p := &h.Segment
-	if d == nil {
-		return false
-	}
 	if d.Compact {
 		// Legacy lexical legs do not return a Version ID during ranking.
 		// The later display read carries it from the same row as the text.
 		return cmp.Or(c.VersionID, d.VersionID) == h.VersionID && content.VerifiesPassage(c.Text, h.TextSHA256)
 	}
+	region := p.Derivation.Region
+	sameRegion := d.Region == region || (d.Region != nil && region != nil && *d.Region == *region)
 	return d.GenerationID == c.GenerationID && d.SegmentID == c.SegmentID &&
 		d.VersionID == h.VersionID && d.RecordID == h.RecordID && d.SegmentationID == h.SegmentationID &&
 		d.PartKey == p.PartKey && d.Start == p.Start && d.End == p.End && d.Ordinal == p.Derivation.Ordinal &&
-		d.TotalPassages == h.TotalPassages && d.Region == nil && content.VerifiesPassage(c.Text, h.TextSHA256)
+		d.TotalPassages == h.TotalPassages && sameRegion && content.VerifiesPassage(c.Text, h.TextSHA256)
 }
 
 func commonMetadataObject(data []byte) json.RawMessage {

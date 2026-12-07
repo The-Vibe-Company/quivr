@@ -180,6 +180,46 @@ func TestProjectedMediaHydration(t *testing.T) {
 		})
 	}
 
+	t.Run("legacy image display", func(t *testing.T) {
+		c := projected[6]
+		pool := reader.Baseline.(postgres.ProjectionStore).Pool
+		if _, err := pool.Exec(t.Context(), `UPDATE record_versions SET extensions=jsonb_set(coalesce(extensions,'{}'::jsonb),
+ '{quivr.metadata}', '{"data":{"language":"en"}}') WHERE (organization,id)=($1,$2)`, f.org, c.VersionID); err != nil {
+			t.Fatal(err)
+		}
+		c.DisplayPayload = nil
+		canonical, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
+		if err != nil || canonical[0].Segment.ID != c.SegmentID || len(canonical[0].CommonMetadata) == 0 {
+			t.Fatalf("canonical legacy image fixture: %+v, %v", canonical, err)
+		}
+		cs := projectedPassages([]content.Candidate{c}, canonical)
+		cs[0].DisplayPayload.CommonMetadata = nil
+		for _, tc := range []struct {
+			name      string
+			label     string
+			exchanges int64
+		}{
+			{name: "matching region", exchanges: 1},
+			{name: "mismatched region", label: "tampered", exchanges: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := cs[0]
+				display := *c.DisplayPayload
+				region := *display.Region
+				region.Label = tc.label
+				display.Region = &region
+				c.DisplayPayload = &display
+				m.exchanges.Store(0)
+				m.gets.Store(0)
+				got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
+				if err != nil || !reflect.DeepEqual(got, canonical) ||
+					m.exchanges.Load() != tc.exchanges || m.gets.Load() != 0 {
+					t.Fatalf("legacy image %s: hits=%+v PG exchanges=%d Blob GETs=%d error=%v", c.SegmentID, got, m.exchanges.Load(), m.gets.Load(), err)
+				}
+			})
+		}
+	})
+
 	t.Run("several regions in a segmentation without a lead", func(t *testing.T) {
 		ctx := t.Context()
 		pool := reader.Baseline.(postgres.ProjectionStore).Pool

@@ -294,7 +294,7 @@ func projectedPassages(candidates []content.Candidate, canonical map[int]content
 			GenerationID: c.GenerationID, VersionID: h.VersionID, SegmentationID: h.SegmentationID,
 			RecordID: h.RecordID, SegmentID: p.ID, Title: h.Title, CommonMetadata: h.CommonMetadata,
 			Ordinal: p.Derivation.Ordinal, TotalPassages: h.TotalPassages,
-			PartKey: p.PartKey, Start: p.Start, End: p.End,
+			PartKey: p.PartKey, Start: p.Start, End: p.End, Region: p.Derivation.Region,
 		}
 		if h.Lead != nil {
 			d.LeadSegmentID, d.LeadText = h.Lead.SegmentID, h.Lead.Text
