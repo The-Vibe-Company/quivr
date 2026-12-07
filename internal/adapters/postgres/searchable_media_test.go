@@ -89,9 +89,13 @@ func (s mediaHydrationBlobs) Read(ctx context.Context, blob content.Blob) ([]byt
 }
 
 func BenchmarkHydrateProjectedMedia(b *testing.B) {
-	rtt, err := time.ParseDuration(os.Getenv("QUIVR_HYDRATION_REPLAY_RTT"))
-	if os.Getenv("QUIVR_HYDRATION_REPLAY_RTT") != "" && err != nil {
-		b.Fatal(err)
+	var rtt time.Duration
+	if raw := os.Getenv("QUIVR_HYDRATION_REPLAY_RTT"); raw != "" {
+		var err error
+		rtt, err = time.ParseDuration(raw)
+		if err != nil || rtt < 0 {
+			b.Fatalf("invalid QUIVR_HYDRATION_REPLAY_RTT %q", raw)
+		}
 	}
 	f, reader, projected, want, m := projectedMediaFixture(b, rtt)
 	b.Run("K10", func(b *testing.B) {
