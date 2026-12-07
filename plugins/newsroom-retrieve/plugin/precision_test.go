@@ -576,7 +576,8 @@ func TestPrecisionConfigDefaultsAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.SoftAbstention || cfg.AbstentionLogitFloor != nil ||
+	if cfg.CacheScores || cfg.CacheMaxEntries != 4096 || cfg.CacheTTLSeconds != 300 ||
+		cfg.SoftAbstention || cfg.AbstentionLogitFloor != nil ||
 		cfg.RerankQuerySnippets || cfg.RerankMetadataHeader || cfg.BM25SoftAndRatio != 0 || cfg.BM25SoftAndMinAspects != 3 ||
 
 		cfg.EntityGateMode != "single" || cfg.EntityGateProximity != 0 || cfg.NearDupJaccard != 0 || cfg.RelevanceCutoffMinKeep != 3 {
@@ -593,6 +594,8 @@ func TestPrecisionConfigDefaultsAndBounds(t *testing.T) {
 		"abst": `{"abstention_logit_floor":31}`,
 
 		"soft_abstention_no_floor": `{"soft_abstention":true}`,
+		"cache_max_entries":        `{"cache_max_entries":65537}`,
+		"cache_ttl_seconds":        `{"cache_ttl_seconds":0}`,
 		"ratio":                    `{"bm25_soft_and_ratio":1.5}`,
 		"min_aspects":              `{"bm25_soft_and_min_aspects":1}`,
 

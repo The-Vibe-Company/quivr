@@ -285,17 +285,21 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 // NFC and NFKC leave ASCII text unchanged.
 const maxNormalizedExpansion = 11
 
-// queryTokenBound bounds from above the tokens a tokenizer makes of input with
-// its special tokens: every other token spans at least one byte of the
-// normalized text, as byte-level and byte-fallback pieces are at least a byte
-// and word pieces at least a character. ASCII bytes count once, other bytes
-// as their largest normalized expansion, and the special-token reserve covers
-// the specials and a prepended word marker.
+// queryTokenBound counts UTF-8 bytes as an upper bound on byte-fallback or
+// subword pieces. ASCII counts once (the EmbeddingGemma space marker has its
+// own token). Every Latin rune in U+00C0..U+024F occupies at most 3 UTF-8 bytes
+// after NFC or NFKC; e.g. NFKC expands U+01C4 to DŽ. Other runes retain the
+// general normalization bound. The reserve covers special tokens.
 func queryTokenBound(input string) int {
-	bound := len(input) + specialTokens
-	for i := 0; i < len(input); i++ {
-		if input[i] >= utf8.RuneSelf {
-			bound += maxNormalizedExpansion - 1
+	bound := specialTokens
+	for _, r := range input {
+		switch {
+		case r < utf8.RuneSelf:
+			bound++
+		case r >= 0x00C0 && r <= 0x024F:
+			bound += 3
+		default:
+			bound += utf8.RuneLen(r) * maxNormalizedExpansion
 		}
 	}
 	return bound
