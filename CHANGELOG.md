@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.3](https://github.com/The-Vibe-Company/quivr/compare/v2.23.2...v2.23.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* **retrieval:** sort image search by relevance and harden photo retrieval ([#4348](https://github.com/The-Vibe-Company/quivr/issues/4348)) ([7672faa](https://github.com/The-Vibe-Company/quivr/commit/7672faaea57e6bafc130337f1eb8fa65e0d5ec74))
+
 ## [2.23.2](https://github.com/The-Vibe-Company/quivr/compare/v2.23.1...v2.23.2) (2026-12-07)
 
 
