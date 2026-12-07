@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -632,6 +633,89 @@ func TestSegmentAndEmbedReturnsIncompleteWithoutBackoff(t *testing.T) {
 	if got := ing.provider.gate.limit; got != c.MaxConcurrentRequests {
 		t.Fatalf("malformed provider vector changed admission to %d, want %d", got, c.MaxConcurrentRequests)
 	}
+}
+
+func TestSegmentAndEmbedCancelsAndJoinsWorkersOnTextRefusal(t *testing.T) {
+	c := imageConfig(t, "https://provider.example")
+	c.BatchSize = 1
+	c.BatchWaitMS = 0
+	c.MaxTokens = 18
+	c.MaxConcurrentRequests = 3
+	req := ingestRequest(c, "aaaaaaaaaabbbbbbbbbb", true)
+	req.BlobParts = []quivrplugin.IngestBlobPart{fileBlob(t, "photo", "image/jpeg", []byte{0xff, 0xd8, 0xff})}
+
+	synctest.Test(t, func(t *testing.T) {
+		imageStarted, textStarted := make(chan struct{}), make(chan struct{})
+		imageCanceled, textCanceled := make(chan struct{}), make(chan struct{})
+		finishRequests := make(chan struct{}, 2)
+		defer close(finishRequests)
+
+		ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+		ing.provider.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			var body struct {
+				Input []json.RawMessage `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			if len(body.Input) != 1 {
+				t.Errorf("expected one input per request, got %d", len(body.Input))
+				return nil, errors.New("unexpected batch size")
+			}
+			if string(body.Input[0]) == `"aaaaaaaaaa"` {
+				<-imageStarted
+				<-textStarted
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"param":"input"}}`)),
+				}, nil
+			}
+			started, canceled := imageStarted, imageCanceled
+			if string(body.Input[0]) == `"bbbbbbbbbb"` {
+				started, canceled = textStarted, textCanceled
+			}
+			close(started)
+			<-r.Context().Done()
+			close(canceled)
+			<-finishRequests
+			return nil, r.Context().Err()
+		})}
+		done := make(chan error, 1)
+		go func() {
+			_, err := ing.SegmentAndEmbed(t.Context(), req)
+			done <- err
+		}()
+
+		synctest.Wait()
+		select {
+		case <-imageCanceled:
+		default:
+			t.Error("image request was not canceled after the first text batch returned HTTP 400")
+		}
+		select {
+		case <-textCanceled:
+		default:
+			t.Error("sibling text request was not canceled after the first text batch returned HTTP 400")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("SegmentAndEmbed returned %v while sibling requests were still unwinding", err)
+		default:
+		}
+
+		finishRequests <- struct{}{}
+		finishRequests <- struct{}{}
+		err := <-done
+		var refusal *quivrplugin.IngestError
+		if !errors.As(err, &refusal) || refusal.Retryable || refusal.Code != "inference_refused" {
+			t.Fatalf("want terminal inference_refused from the first text batch, got %v", err)
+		}
+		synctest.Wait()
+		if len(ing.cache) != 0 {
+			t.Fatalf("failed or canceled batches populated the resume cache with %d entries", len(ing.cache))
+		}
+	})
 }
 
 func testConfig(format, url string) configuration {
