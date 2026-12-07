@@ -411,10 +411,10 @@ func prepareSegmentation(ctx context.Context, tx pgx.Tx, org string, result cont
 	}
 	return func() error {
 		// Mutable progress follows the journal fence in prepared groups.
-		if _, err := tx.Exec(ctx, finishSegmentationSQL, org, result.VersionID, result.ID); err != nil {
-			return err
-		}
-		return enqueueProjectionPurge(ctx, tx, org, result.VersionID)
+		writes := &pgx.Batch{}
+		writes.Queue(finishSegmentationSQL, org, result.VersionID, result.ID)
+		writes.Queue(enqueueProjectionPurgeSQL, org, result.VersionID)
+		return tx.SendBatch(ctx, writes).Close()
 	}, nil
 }
 
