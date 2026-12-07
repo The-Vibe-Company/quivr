@@ -1051,8 +1051,13 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
   assert.deepEqual(feedEngine.calls, ["GET /v0/records", "POST /v0/records/lookup"]);
   assert.equal(feed.items.length, 25);
 
-  // 3. 405 is remembered (no repeated lookup probe on next search), while 503 is retried.
-  await single.images.search({ query: "second", limit: 50 });
+  // Older engines still recheck the Record, and reuse its Version after
+  // the independently fetched source and Version have been joined.
+  const beforeRepeat = single.calls.length;
+  await single.images.search({ query: "first", limit: 50 });
+  const repeat = single.calls.slice(beforeRepeat);
+  assert.equal(repeat.length, 51, "search and 50 Record checks");
+  assert.ok(!repeat.some((call) => call.includes("/versions/")));
   assert.equal(single.lookups.length, 1, "405 fallback must suppress lookup for retry window");
 
   const transient = makeEngine({ lookup: "503" });

@@ -91,6 +91,7 @@ async function listeningURL() {
   } finally {
     clearTimeout(timeout);
     lines.close();
+    demo.stdout.resume();
   }
 }
 

@@ -255,6 +255,8 @@ export function createImages({ upstream, readable, history, records: recordReads
     const asked = new Set();
     for (const { record_id: recordId, version_id: versionId, hasSource } of entries) {
       if (!recordId || asked.has(recordId)) continue;
+      // Legacy hits need a current Record authorization. Cached source
+      // identities alone cannot establish that a Record remains readable.
       const needsSource = !hasSource;
       const needsVersion = Boolean(versionId) && !recordReads.getVersion(recordId, versionId);
       if (!needsSource && !needsVersion) continue;
@@ -1223,7 +1225,11 @@ export function createImages({ upstream, readable, history, records: recordReads
                       ? fetchVersion(timed.call, hit.record_id, hit.version_id, signal)
                       : null,
                   ]);
-                  if (source && ids.includes(source.corpus_id)) finalizeHit(next, source, versionData);
+                  signal.throwIfAborted();
+                  if (source && ids.includes(source.corpus_id)) {
+                    if (versionData) recordReads.setVersion(hit.record_id, hit.version_id, versionData);
+                    finalizeHit(next, source, versionData);
+                  }
                 }
               },
             ),

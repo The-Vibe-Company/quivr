@@ -74,8 +74,7 @@ test("ordinary confirmations serve stale state while an explicit check awaits ev
   assert.equal(await corpora.confirm(), true);
   assert.equal(checks, 1);
   assert.deepEqual(dropped, []);
-  t.mock.timers.tick(5_000);
-  const fresh = corpora.confirm();
+  const fresh = corpora.confirm({ fresh: true });
   resolve({ status: 404 });
   assert.equal(await fresh, false);
   assert.equal(corpora.demo(), undefined);

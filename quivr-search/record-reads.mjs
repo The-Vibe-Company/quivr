@@ -4,10 +4,25 @@ const LOOKUP_LIMIT = 100;
 const LOOKUP_RETRY_MS = 5 * 60_000;
 
 class Recent extends Map {
+  constructor(onRemove = () => {}) {
+    super();
+    this.onRemove = onRemove;
+  }
+
   get(key) {
     const value = super.get(key);
-    if (value !== undefined) this.set(key, value);
+    if (value !== undefined) {
+      super.delete(key);
+      super.set(key, value);
+    }
     return value;
+  }
+
+  delete(key) {
+    const value = super.get(key);
+    if (!super.delete(key)) return false;
+    this.onRemove(key, value);
+    return true;
   }
 
   set(key, value) {
@@ -19,7 +34,12 @@ class Recent extends Map {
 }
 
 export function createRecordReads() {
-  const versions = new Recent();
+  const versionsByRecord = new Map();
+  const versions = new Recent((id, { recordId }) => {
+    const ids = versionsByRecord.get(recordId);
+    ids.delete(id);
+    if (!ids.size) versionsByRecord.delete(recordId);
+  });
   const sources = new Recent();
   const scopes = new Map();
   let lookupUnsupportedUntil = 0;
@@ -37,13 +57,14 @@ export function createRecordReads() {
     },
     setVersion(recordId, versionId, data) {
       const corpusId = sources.get(recordId)?.corpus_id;
-      if (corpusId) versions.set(versionId, { recordId, corpusId, data });
+      if (!corpusId) return;
+      versions.set(versionId, { recordId, corpusId, data });
+      if (!versionsByRecord.has(recordId)) versionsByRecord.set(recordId, new Set());
+      versionsByRecord.get(recordId).add(versionId);
     },
     dropRecord(recordId) {
       sources.delete(recordId);
-      for (const [id, entry] of versions) {
-        if (entry.recordId === recordId) versions.delete(id);
-      }
+      for (const id of versionsByRecord.get(recordId) || []) versions.delete(id);
     },
     signal(ids, signal) {
       const signals = ids.map(scopeOf);

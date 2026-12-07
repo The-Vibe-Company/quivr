@@ -295,6 +295,9 @@ async function upstream(path, method = "GET", body, timeout = 8000, signal) {
   const started = performance.now();
   try {
     return await upstreamCall(path, method, body, timeout, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
   } finally {
     if (spent) {
       spent.calls++;
@@ -713,7 +716,7 @@ function coreRequest(url, { method, headers, body, signal }) {
       }
       resolve({ status, headers, body: Readable.toWeb(body) });
     });
-    request.on("error", reject);
+    request.on("error", (error) => reject(signal?.aborted ? signal.reason : error));
     request.end(body);
   });
 }

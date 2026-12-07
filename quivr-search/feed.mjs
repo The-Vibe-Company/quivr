@@ -284,6 +284,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
 
   async function prefetchVersions(listed) {
     const absent = new Set();
+    const denied = new Set();
     const unresolved = [];
     const wanted = [];
     for (const record of listed) {
@@ -312,17 +313,20 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
       }
     }, undefined, signal);
     await records.lookup(upstream, unresolved, (entry, item) => {
-      if (item?.record?.withdrawn || (!item?.record && !item?.error?.retryable &&
-          ["not_found", "forbidden"].includes(item?.error?.code))) {
+      if (item?.record?.withdrawn || (!item?.record && !item?.error?.retryable && item?.error?.code === "not_found")) {
         markAbsent(entry.record_id);
+      } else if (!item?.record && item?.error?.code === "forbidden") {
+        denied.add(entry.record_id);
+        records.dropRecord(entry.record_id);
       }
     }, undefined, signal);
-    return absent;
+    return { absent, denied };
   }
 
   async function hydrate(id, receivedAt) {
     const response = await upstream(`/v0/records/${encodeURIComponent(id)}`);
-    if ([403, 404].includes(response.status)) return remove(id);
+    if (response.status === 404) return remove(id);
+    if (response.status === 403) records.dropRecord(id);
     if (response.status !== 200) throw failure(response.status, "record read");
     await hydrateListed(response.data, receivedAt);
   }
@@ -374,8 +378,8 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
       if (!page.next_page_cursor) break;
     }
     if (stopped) return;
-    const absent = await prefetchVersions(listed);
-    const queue = listed.filter((record) => !absent.has(record.record_id));
+    const { absent, denied } = await prefetchVersions(listed);
+    const queue = listed.filter((record) => !absent.has(record.record_id) && !denied.has(record.record_id));
     await Promise.all(
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         // One unreadable Record must not keep the others out of the feed.
@@ -508,7 +512,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
       )
       .map((record, index) => ({ record, index }));
     if (stopped) throw unlisted(409);
-    const absent = await prefetchVersions(queue.map(({ record }) => record));
+    const { absent, denied } = await prefetchVersions(queue.map(({ record }) => record));
     await Promise.all(
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         for (let next; (next = queue.shift()); ) {
@@ -518,6 +522,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
             out[index] = known;
             continue;
           }
+          if (denied.has(record.record_id)) throw unlisted(503);
           if (absent.has(record.record_id)) continue;
           const version = await readVersion(record).catch(() => { throw unlisted(503); });
           if (!version) continue;
