@@ -330,6 +330,50 @@ func TestHybridNativeGroupingChecksPassageTiesAt64(t *testing.T) {
 	}
 }
 
+func TestHybridNativeGroupingFallsBackOnlyAtPassageWindowBoundary(t *testing.T) {
+	for _, boundaryTie := range []bool{false, true} {
+		t.Run(fmt.Sprintf("boundaryTie=%t", boundaryTie), func(t *testing.T) {
+			high := denseSearchResult("a", "high", 0.1)
+			tied := denseSearchResult("b", "tied", 0.1)
+			distance := float32(0.2)
+			wantCalls := 1
+			if boundaryTie {
+				distance = 0.1
+				wantCalls = 2
+			}
+			low := denseSearchResult("c", "low", distance)
+			calls := 0
+			store := New("http://index.invalid")
+			store.grpc = denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+				calls++
+				if calls == 2 && req.GetGroupBy() == nil {
+					return &pb.SearchReply{Results: []*pb.SearchResult{tied, high, low}}, nil
+				}
+				if calls != 1 || req.GetLimit() != 64 || req.GetGroupBy().GetObjectsPerGroup() != 2 {
+					return nil, status.Error(codes.InvalidArgument, "expected a 64-passage grouped window with two passages per version")
+				}
+				return &pb.SearchReply{GroupByResults: []*pb.GroupByResult{
+					denseSearchGroup("tied", tied), denseSearchGroup("high", high), denseSearchGroup("low", low),
+				}}, nil
+			}}
+			branch := searchBranch{mode: "semantic", vector: []float32{1}}
+			rows := map[displayRowID]itemRow{}
+			dense, err := store.itemDenseGrouped(t.Context(), "Passages", branch, filter{}, 2, 64, 64, false, true, rows)
+			if boundaryTie && err == errGroupByUnavailable {
+				raw, rawErr := store.searchRankedPassages(t.Context(), "Passages", branch, filter{}, 64)
+				err = rawErr
+				dense = make(map[candidateID]content.Candidate)
+				for _, row := range raw {
+					keepBest(dense, row.candidate(true), true)
+				}
+			}
+			if got := denseHitSegments(ordered(dense)); err != nil || calls != wantCalls || !slices.Equal(got, []string{"a", "b", "c"}) {
+				t.Fatalf("hits = %v, dense calls = %d, err = %v; want [a b c] in %d calls", got, calls, err, wantCalls)
+			}
+		})
+	}
+}
+
 func TestHybridNativeGroupingRetriesOnlyWithCurrentRouteVisibility(t *testing.T) {
 	for _, fusion := range []string{retrieval.FusionRelativeScore, retrieval.FusionRanked} {
 		t.Run(fusion, func(t *testing.T) {
