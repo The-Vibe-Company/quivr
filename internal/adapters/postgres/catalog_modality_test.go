@@ -399,6 +399,7 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 	})
 
 	t.Run("coverage writer without database TEMP", func(t *testing.T) {
+		installModalitySync(t)
 		exec := func(sql string, args ...any) { execSQL(t, sql, args...) }
 		var db string
 		if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&db); err != nil {
@@ -418,8 +419,9 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest,modality_mask)
  VALUES($1,'writer-text','v2','plugin:writer@1','text',1),
        ($1,'writer-image','v4','plugin:writer@1','image',2)`, org)
-		exec(`UPDATE records SET current_version_id=NULL WHERE organization=$1 AND id IN ('r2','r4')`, org)
-		exec(`UPDATE records SET current_version_id='v'||right(id,1) WHERE organization=$1 AND id IN ('r2','r4')`, org)
+		exec(`UPDATE segmentations SET modality_mask=8 WHERE (organization,id)=($1,'v5')`, org)
+		exec(`UPDATE records SET current_version_id=NULL WHERE organization=$1 AND id IN ('r2','r4','r5')`, org)
+		exec(`UPDATE records SET current_version_id='v'||right(id,1) WHERE organization=$1 AND id IN ('r2','r4','r5')`, org)
 
 		// Use fresh sessions so the restricted writer cannot inherit objects
 		// created by setup on the administrator's pooled connections.

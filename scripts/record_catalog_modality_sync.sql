@@ -37,9 +37,8 @@ BEGIN
 END
 $$;
 
--- Transition tables let COPY and bulk writes stage the entire statement
--- once. Keep one batch per transaction so the deferred event can sort all
--- advisory keys before any checks, including writes in separate statements.
+-- Transition tables let COPY and bulk inserts/deletes stage a whole statement
+-- once. Append batches so staging work stays linear across statements.
 CREATE OR REPLACE FUNCTION record_catalog_modality_stage_coverage() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -55,15 +54,10 @@ BEGIN
    SELECT DISTINCT organization,version_id,segmentation_id,'delete' AS operation FROM old_coverage
   ) change;
  WHEN 'UPDATE' THEN
+  -- Only changes to the Version or its segmentation reach this row trigger.
   SELECT jsonb_agg(to_jsonb(change)) INTO batch FROM (
-   SELECT DISTINCT organization,version_id,'invalidate' AS operation FROM (
-    SELECT organization,version_id,segmentation_id FROM (
-     SELECT organization,version_id,segmentation_id,-1 AS delta FROM old_coverage
-     UNION ALL
-     SELECT organization,version_id,segmentation_id,1 AS delta FROM new_coverage
-    ) changes
-    GROUP BY organization,version_id,segmentation_id HAVING sum(delta)<>0
-   ) changed
+   SELECT DISTINCT organization,version_id,'invalidate' AS operation
+   FROM (VALUES (OLD.organization,OLD.version_id),(NEW.organization,NEW.version_id)) AS keys(organization,version_id)
   ) change;
  WHEN 'TRUNCATE' THEN
   -- TRUNCATE already excludes concurrent coverage writers. Invalidate the
@@ -73,9 +67,8 @@ BEGIN
   ON CONFLICT DO NOTHING;
  END CASE;
  IF batch IS NOT NULL THEN
-  INSERT INTO public.record_modality_coverage_batches AS batches(transaction_id,changes)
-  VALUES (pg_current_xact_id(),batch)
-  ON CONFLICT (transaction_id) DO UPDATE SET changes=batches.changes||EXCLUDED.changes;
+  INSERT INTO public.record_modality_coverage_batches(transaction_id,changes)
+  VALUES (pg_current_xact_id(),batch);
  END IF;
  RETURN NULL;
 END
@@ -84,17 +77,24 @@ $$;
 CREATE OR REPLACE FUNCTION record_catalog_modality_on_coverage() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
- batch jsonb;
+ batches jsonb[];
  key bigint;
 BEGIN
- DELETE FROM public.record_modality_coverage_batches
- WHERE transaction_id=NEW.transaction_id RETURNING changes INTO batch;
+ -- The first deferred event drains all statements for this transaction.
+ WITH drained AS (
+  DELETE FROM public.record_modality_coverage_batches
+  WHERE transaction_id=NEW.transaction_id RETURNING changes
+ )
+ SELECT array_agg(changes) INTO batches FROM drained;
+ IF batches IS NULL THEN
+  RETURN NULL;
+ END IF;
 
  -- Wait only after the writer's guarded work, including legacy journal
  -- acquisition. Sort the actual lock IDs to account for hash collisions.
  FOR key IN
   SELECT DISTINCT hashtextextended(jsonb_build_array(organization,version_id)::text,642015)
-  FROM jsonb_to_recordset(batch) AS change(organization text,version_id text)
+  FROM unnest(batches) AS batch CROSS JOIN LATERAL jsonb_to_recordset(batch) AS change(organization text,version_id text)
   ORDER BY 1
  LOOP
   PERFORM pg_advisory_xact_lock(key);
@@ -104,7 +104,7 @@ BEGIN
  -- that held an overlapping lock. A fixed snapshot must invalidate the mask.
  INSERT INTO public.record_modality_conflicts(organization,version_id)
  SELECT DISTINCT change.organization,change.version_id
- FROM jsonb_to_recordset(batch) AS change(organization text,version_id text,segmentation_id text,operation text)
+ FROM unnest(batches) AS batch CROSS JOIN LATERAL jsonb_to_recordset(batch) AS change(organization text,version_id text,segmentation_id text,operation text)
  WHERE current_setting('transaction_isolation')<>'read committed'
  OR change.operation='invalidate'
  OR (change.operation='insert' AND EXISTS (
@@ -135,8 +135,10 @@ CREATE OR REPLACE TRIGGER record_catalog_modality_collect_delete
  AFTER DELETE ON projection_coverage REFERENCING OLD TABLE AS old_coverage
  FOR EACH STATEMENT EXECUTE FUNCTION record_catalog_modality_stage_coverage();
 CREATE OR REPLACE TRIGGER record_catalog_modality_collect_update
- AFTER UPDATE ON projection_coverage REFERENCING OLD TABLE AS old_coverage NEW TABLE AS new_coverage
- FOR EACH STATEMENT EXECUTE FUNCTION record_catalog_modality_stage_coverage();
+ AFTER UPDATE OF organization,version_id,segmentation_id ON projection_coverage
+ FOR EACH ROW WHEN ((OLD.organization,OLD.version_id,OLD.segmentation_id)
+  IS DISTINCT FROM (NEW.organization,NEW.version_id,NEW.segmentation_id))
+ EXECUTE FUNCTION record_catalog_modality_stage_coverage();
 CREATE OR REPLACE TRIGGER record_catalog_modality_collect_truncate
  BEFORE TRUNCATE ON projection_coverage
  FOR EACH STATEMENT EXECUTE FUNCTION record_catalog_modality_stage_coverage();
