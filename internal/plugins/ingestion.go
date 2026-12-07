@@ -197,22 +197,29 @@ type IngestionAnswer struct {
 // requested space with the declared dimensions and finite values, and
 // bounded lexical text and provenance.
 func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Manifest) []Issue {
+	_, issues := CheckAndDecodeSegmentAndEmbed(raw, request, m)
+	return issues
+}
+
+// CheckAndDecodeSegmentAndEmbed validates the response and returns the decoded
+// answer only when every schema and contract check succeeds.
+func CheckAndDecodeSegmentAndEmbed(raw []byte, request IngestionRequestView, m *Manifest) (IngestionAnswer, []Issue) {
 	if limit := IngestionMaxResponseBytes(m); len(raw) > limit {
-		return []Issue{{Code: CodeResponseTooLarge, Message: fmt.Sprintf("the response is %d bytes; the limit is %d (declared max_response_bytes, capped by the engine at %d)", len(raw), limit, EngineMaxResponseBytes)}}
+		return IngestionAnswer{}, []Issue{{Code: CodeResponseTooLarge, Message: fmt.Sprintf("the response is %d bytes; the limit is %d (declared max_response_bytes, capped by the engine at %d)", len(raw), limit, EngineMaxResponseBytes)}}
 	}
 	answer, masks, ok := decodeSegmentAndEmbedStrict(raw, m)
 	if !ok {
 		if issues := ValidateDocument("ingestion-segment-and-embed-response.schema.json", raw); len(issues) > 0 {
-			return issues
+			return IngestionAnswer{}, issues
 		}
 		if err := json.Unmarshal(raw, &answer); err != nil {
-			return []Issue{{Code: CodeSchema, Path: "/segments", Message: err.Error()}}
+			return IngestionAnswer{}, []Issue{{Code: CodeSchema, Path: "/segments", Message: err.Error()}}
 		}
 		var wire struct {
 			Segments []map[string]json.RawMessage `json:"segments"`
 		}
 		if err := json.Unmarshal(raw, &wire); err != nil {
-			return []Issue{{Code: CodeSchema, Path: "/segments", Message: err.Error()}}
+			return IngestionAnswer{}, []Issue{{Code: CodeSchema, Path: "/segments", Message: err.Error()}}
 		}
 		masks = make([]segmentFieldMask, len(answer.Segments))
 		for i := range answer.Segments {
@@ -378,7 +385,10 @@ func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Man
 		}
 	}
 	issues = append(issues, ingestionPageIssues(answer, request, m)...)
-	return issues
+	if len(issues) > 0 {
+		return IngestionAnswer{}, issues
+	}
+	return answer, nil
 }
 
 func ingestionPageIssues(answer IngestionAnswer, request IngestionRequestView, m *Manifest) []Issue {
