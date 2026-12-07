@@ -49,6 +49,31 @@ def fetch(host, token, path, payload=None):
         connection.close()
 
 
+def valid_reranker(value):
+    return isinstance(value, dict) and all(
+        isinstance(value.get(key), str) and value[key].strip() for key in ('model', 'revision'))
+
+
+def finite_score(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validate_capture(value, name):
+    if not isinstance(value, dict) or not valid_reranker(value.get('reranker')):
+        raise ValueError(f'{name} capture must include a reranker model and revision')
+    config = value.get('config')
+    if not isinstance(config, dict) or not all(isinstance(setting, str) for setting in config.values()):
+        raise ValueError(f'{name} capture config must be an object with string values')
+    margins = value.get('margins')
+    if not isinstance(margins, dict) or not margins or any(
+            not isinstance(scores, list) or len(scores) <= 10 or not all(map(finite_score, scores))
+            for scores in margins.values()):
+        raise ValueError(f'{name} capture must include a nonempty margins object with at least 11 finite scores per case')
+
+
 def capture(host, token, requests):
     if not isinstance(requests, list) or not requests:
         raise ValueError('fixture must be a nonempty JSON array of /rerank requests')
@@ -61,8 +86,11 @@ def capture(host, token, requests):
         body['raw_score'] = True
         bodies.append((json.dumps(body, sort_keys=True).encode(), len(parsed.texts)))
     health, _ = fetch(host, token, '/health')
-    if health['gpu'] != 'H100' or health['embedder']['model'] != MODEL:
+    if (not isinstance(health, dict) or health.get('gpu') != 'H100'
+            or not isinstance(health.get('embedder'), dict) or health['embedder'].get('model') != MODEL):
         raise ValueError('/health must advertise H100 and EmbeddingGemma 2')
+    if not valid_reranker(health.get('reranker')):
+        raise ValueError('/health must include a reranker model and revision')
 
     scores = {}
     config = None
@@ -73,14 +101,16 @@ def capture(host, token, requests):
                 or (config is not None and config != seen_config)):
             raise ValueError('missing or inconsistent reranker configuration or raw margin scale')
         config = seen_config
-        indices = [row['index'] for row in result]
+        if not isinstance(result, list) or any(not isinstance(row, dict) for row in result):
+            raise ValueError('/rerank response must be a JSON array of row objects')
+        indices = [row.get('index') for row in result]
         if (any(type(index) is not int for index in indices)
                 or sorted(indices) != list(range(count))):
             raise ValueError('rerank response must include each document index once')
-        margins = {row['index']: row['raw_score'] for row in result}
-        if any(type(row['raw_score']) not in (int, float) or not math.isfinite(row['raw_score'])
+        if any(not finite_score(row.get('raw_score')) or not finite_score(row.get('score'))
                or row['score'] != row['raw_score'] for row in result):
             raise ValueError('rerank score must equal the finite raw margin')
+        margins = {row['index']: row['raw_score'] for row in result}
         scores[hashlib.sha256(body).hexdigest()] = [margins[i] for i in range(len(indices))]
 
     settings = dict(part.split('=', 1) for part in config.split(', '))
@@ -93,22 +123,23 @@ def compare(before, after, max_delta, min_overlap):
     def top10(margins):
         return set(sorted(range(len(margins)), key=margins.__getitem__, reverse=True)[:10])
 
+    validate_capture(before, 'BF16')
+    validate_capture(after, 'FP8')
     left, right = before['margins'], after['margins']
     baseline_config = dict(before['config'])
     candidate_config = dict(after['config'])
     if (before['reranker'] != after['reranker'] or baseline_config.pop('quant', None) != 'bf16'
             or candidate_config.pop('quant', None) != 'fp8' or baseline_config != candidate_config
             or baseline_config.get('funnel') != 'off'
-            or left.keys() != right.keys() or not left):
+            or left.keys() != right.keys()):
         raise ValueError('expected the same model, fixture and settings with BF16 and FP8 and the funnel off')
 
     worst_delta = 0.0
     worst_overlap = 1.0
     for key, baseline in left.items():
         candidate = right[key]
-        if (len(baseline) <= 10 or len(baseline) != len(candidate)
-                or any(type(m) not in (int, float) or not math.isfinite(m) for m in baseline + candidate)):
-            raise ValueError('captures must have matching finite margins for at least 11 texts per request')
+        if len(baseline) != len(candidate):
+            raise ValueError('captures must have matching margin counts per request')
         worst_delta = max(worst_delta, max(abs(a - b) for a, b in zip(baseline, candidate)))
         worst_overlap = min(worst_overlap, len(top10(baseline) & top10(candidate)) / 10)
     return {'cases': len(left), 'max_abs_margin_delta': worst_delta, 'min_top10_overlap': worst_overlap,

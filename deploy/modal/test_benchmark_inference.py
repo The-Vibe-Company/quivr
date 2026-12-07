@@ -43,6 +43,42 @@ class RerankerScoreBenchmarkTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'same model, fixture and settings'):
             score_bench.compare(before, after, 1.25, 0.9)
 
+    def test_capture_rejects_malformed_endpoint_json(self):
+        requests = [{'query': 'coastal weather', 'texts': [f'report {i}' for i in range(11)]}]
+        health = {'gpu': 'H100', 'embedder': {'model': 'google/embeddinggemma-2'},
+                  'reranker': {'model': 'Qwen/Qwen3-Reranker-4B', 'revision': 'fixture'}}
+        headers = {'x-quivr-reranker-config': 'quant=bf16, funnel=off',
+                   'x-quivr-reranker-score-scale': 'yes-no-margin'}
+        rows = [{'index': i, 'score': i, 'raw_score': i} for i in range(11)]
+        for broken_health, broken_rows, error in (
+            (None, rows, '/health must advertise'),
+            ({**health, 'embedder': []}, rows, '/health must advertise'),
+            ({**health, 'reranker': {'model': 'model', 'revision': None}}, rows, '/health must include'),
+            (health, {'rows': rows}, 'array of row objects'),
+            (health, [None, *rows[1:]], 'array of row objects'),
+            (health, [{}, *rows[1:]], 'include each document index once'),
+            (health, [{'index': 0, 'score': False, 'raw_score': 0}, *rows[1:]], 'finite raw margin'),
+        ):
+            with self.subTest(error=error, health=broken_health), patch.object(
+                    score_bench, 'fetch', side_effect=((broken_health, {}), (broken_rows, headers))):
+                with self.assertRaisesRegex(ValueError, error):
+                    score_bench.capture('research.test', 'fixture', requests)
+
+    def test_compare_rejects_malformed_saved_capture_json(self):
+        valid = {'reranker': {'model': 'Qwen/Qwen3-Reranker-4B', 'revision': 'fixture'},
+                 'config': {'quant': 'fp8', 'funnel': 'off'}, 'margins': {'case': list(range(11))}}
+        baseline = {**valid, 'config': {**valid['config'], 'quant': 'bf16'}}
+        for candidate, error in (
+            ([], 'reranker model and revision'),
+            ({**valid, 'reranker': 'model'}, 'reranker model and revision'),
+            ({**valid, 'config': ['fp8']}, 'config must be an object'),
+            ({**valid, 'margins': []}, 'nonempty margins object'),
+            ({**valid, 'margins': {'case': None}}, 'finite scores per case'),
+            ({**valid, 'margins': {'case': [10**400, *range(10)]}}, 'finite scores per case'),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, f'FP8 capture .*{error}'):
+                score_bench.compare(baseline, candidate, 1.25, 0.9)
+
 
 class BenchmarkTest(unittest.TestCase):
     def test_first_request_after_idle_counts_only_if_it_starts_a_worker(self):
