@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
+	"unicode/utf8"
 )
 
 // VectorSpace is a registered vector space: ID is its identity (for a
@@ -226,16 +228,65 @@ func EmbeddingInput(org, corpusID string, v Version, seg Segmentation, p Segment
 	return Embedding{DerivationID: StableID("embedding-derivation", org, p.ID, space.ID, p.Derivation.ModelInputSHA256, producer), Organization: org, CorpusID: corpusID, VersionID: v.ID, SegmentID: p.ID, PartKey: p.PartKey, SegmentationID: seg.ID, Recipe: seg.Recipe, SourceSHA: p.Derivation.NormalizedSHA256, SliceSHA: Hash([]byte(p.Text)), InputSHA: p.Derivation.ModelInputSHA256, InputBytes: len(p.Derivation.ModelInput), SpaceID: space.ID, Producer: producer}
 }
 
-// All manifest values are bounded integers or ASCII identifiers. Sorting object
-// keys gives the RFC 8785 representation for this restricted manifest vocabulary.
+// embeddingManifest is hashed into the canonical EmbeddingArtifactId. Field
+// order, escaping, and number formatting must match the original JSON map
+// round trip. The file and ordinal are storage details outside that identity.
 func embeddingManifest(e Embedding) []byte {
-	e.File = nil
-	e.Ordinal = 0
-	b, _ := json.Marshal(e)
-	var fields map[string]any
-	_ = json.Unmarshal(b, &fields)
-	b, _ = json.Marshal(fields)
+	type manifestBlob struct {
+		Key    string  `json:"key"`
+		SHA256 string  `json:"sha256"`
+		Size   float64 `json:"size"`
+	}
+	blob := func(b Blob) manifestBlob {
+		return manifestBlob{manifestString(b.Key), manifestString(b.SHA256), float64(b.Size)}
+	}
+	b, _ := json.Marshal(struct {
+		CorpusID       string       `json:"corpus_id"`
+		DerivationID   string       `json:"derivation_id"`
+		ID             string       `json:"embedding_artifact_id"`
+		InputBytes     float64      `json:"input_bytes"`
+		InputSHA       string       `json:"input_sha256"`
+		Manifest       manifestBlob `json:"manifest"`
+		SourceSHA      string       `json:"normalized_content_sha256"`
+		Organization   string       `json:"organization_id"`
+		PartKey        string       `json:"part_key"`
+		Payload        manifestBlob `json:"payload"`
+		Producer       string       `json:"producer"`
+		SegmentID      string       `json:"segment_id"`
+		SegmentationID string       `json:"segmentation_id"`
+		Recipe         string       `json:"segmentation_recipe"`
+		SliceSHA       string       `json:"slice_sha256"`
+		SpaceID        string       `json:"vector_space_id"`
+		VersionID      string       `json:"version_id"`
+	}{
+		CorpusID:       manifestString(e.CorpusID),
+		DerivationID:   manifestString(e.DerivationID),
+		ID:             manifestString(e.ID),
+		InputBytes:     float64(e.InputBytes),
+		InputSHA:       manifestString(e.InputSHA),
+		Manifest:       blob(e.Manifest),
+		SourceSHA:      manifestString(e.SourceSHA),
+		Organization:   manifestString(e.Organization),
+		PartKey:        manifestString(e.PartKey),
+		Payload:        blob(e.Payload),
+		Producer:       manifestString(e.Producer),
+		SegmentID:      manifestString(e.SegmentID),
+		SegmentationID: manifestString(e.SegmentationID),
+		Recipe:         manifestString(e.Recipe),
+		SliceSHA:       manifestString(e.SliceSHA),
+		SpaceID:        manifestString(e.SpaceID),
+		VersionID:      manifestString(e.VersionID),
+	})
 	return b
+}
+
+// The legacy unmarshal turned each escaped invalid byte into a literal U+FFFD
+// before the final marshal. Keep that distinction for invalid UTF-8 strings.
+func manifestString(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.Map(func(r rune) rune { return r }, s)
 }
 
 // CheckCoverage checks that vectors cover a segmentation in a generation:

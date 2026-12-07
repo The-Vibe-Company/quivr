@@ -268,35 +268,41 @@ func TestSaveEmbeddingGroupHonorsPrefetchOnlyOnFirstAttempt(t *testing.T) {
 		queriedEmbs: map[embPrefetchKey]struct{}{{org: "org", spaceID: space.ID, segmentationID: seg.ID}: {}},
 		embs:        map[embPrefetchKey]StoredEmbeddingGroup{},
 	})
-	t.Run("first attempt skips the repository read", func(t *testing.T) {
-		files := &memoryEmbeddingFiles{}
-		got, err := (Service{Embeddings: files, Blobs: &countingBlobs{}}).SaveEmbeddingGroup(absent, seg, space, data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if files.groupReads != 0 || len(got) != len(data) {
-			t.Fatalf("group reads=%d rows=%d, want 0 reads and %d rows", files.groupReads, len(got), len(data))
-		}
+	absentSegmentation := WithDerivationPrefetch(context.Background(), &DerivationPrefetch{
+		queriedSegs: map[segPrefetchKey]struct{}{{org: "org", versionID: seg.VersionID, recipe: seg.Recipe}: {}},
 	})
-	t.Run("CAS retry reads the repository", func(t *testing.T) {
-		files, blobs := &memoryEmbeddingFiles{}, &countingBlobs{}
-		svc := Service{Embeddings: files, Blobs: blobs}
-		// Another writer stores part of the group after the snapshot was taken.
-		if _, err := svc.SaveEmbeddingGroup(context.Background(), seg, space, data[1:3]); err != nil {
-			t.Fatal(err)
-		}
-		before := files.groupReads
-		got, err := svc.SaveEmbeddingGroup(absent, seg, space, data)
-		if err != nil {
-			t.Fatalf("stale prefetch: %v", err)
-		}
-		if reads := files.groupReads - before; reads != 1 {
-			t.Fatalf("group reads=%d, want exactly one fresh read after the CAS miss", reads)
-		}
-		if len(got) != len(data) || len(files.rows) != len(data) {
-			t.Fatalf("rows=%d stored=%d, want %d", len(got), len(files.rows), len(data))
-		}
-	})
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		invalid bool
+	}{
+		{name: "group absent", ctx: absent},
+		{name: "segmentation absent", ctx: absentSegmentation},
+		{name: "invalid candidate after a segmentation miss", ctx: absentSegmentation, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files, blobs := &memoryEmbeddingFiles{}, &countingBlobs{}
+			svc := Service{Embeddings: files, Blobs: blobs}
+			// Fresh output can save without rereading since prefetch found no
+			// group, directly or because its segmentation was absent.
+			got, err := svc.SaveEmbeddingGroup(tc.ctx, seg, space, data[1:3])
+			if err != nil || files.groupReads != 0 || len(got) != 2 {
+				t.Fatalf("first save: group reads=%d rows=%d, want 0 reads and 2 rows: %v", files.groupReads, len(got), err)
+			}
+			// The same snapshot has become stale. Retry against canonical
+			// rows on a CAS miss or if a candidate row cannot be encoded.
+			input := data
+			if tc.invalid {
+				input = append([]EmbeddingData(nil), data...)
+				input[1].Vector = nil
+			}
+			got, err = svc.SaveEmbeddingGroup(tc.ctx, seg, space, input)
+			if err != nil || files.groupReads != 1 || len(got) != len(data) || len(files.rows) != len(data) {
+				t.Fatalf("stale prefetch: reads=%d rows=%d stored=%d, want 1 read and %d rows: %v",
+					files.groupReads, len(got), len(files.rows), len(data), err)
+			}
+		})
+	}
 }
 
 // BenchmarkSaveEmbeddingGroup compares the readback a repository without

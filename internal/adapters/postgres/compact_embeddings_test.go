@@ -20,6 +20,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/migrations"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -446,6 +447,22 @@ func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
 		t.Fatalf("stale save: id=%d saved=%v err=%v", id, saved, err)
 	}
 
+	rowTuple := func() string {
+		t.Helper()
+		var tuple string
+		if err := pool.QueryRow(ctx, `SELECT ctid::text FROM embedding_files WHERE id=$1`, file.ID).Scan(&tuple); err != nil {
+			t.Fatal(err)
+		}
+		return tuple
+	}
+	beforeReplay := rowTuple()
+	if id, saved, err := f.stores.SaveEmbeddingGroupID(ctx, file, f.space, artifacts, file.Blob.SHA256); id != file.ID || !saved || err != nil {
+		t.Fatalf("idempotent replay: id=%d saved=%v err=%v, want id=%d and saved", id, saved, err, file.ID)
+	}
+	if afterReplay := rowTuple(); afterReplay != beforeReplay {
+		t.Fatalf("idempotent replay rewrote the file tuple: %s → %s", beforeReplay, afterReplay)
+	}
+
 	// The same fresh save through the readback sends two statements more.
 	cost := func(svc content.Service, recipe string) int64 {
 		seg, data := f.segment(t, ctx, recipe)
@@ -459,6 +476,109 @@ func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
 	readback := cost(content.Service{Embeddings: readbackEmbeddings{f.stores}, Blobs: objects}, "plugin:core.ingest@1.0.2")
 	if readback-zero != 2 {
 		t.Fatalf("readback save sent %d statements, zero-readback %d; want 2 fewer", readback, zero)
+	}
+}
+
+func TestSaveEmbeddingGroupReinternsResetDictionaryKeys(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	pool := scratchDatabase(t, ctx)
+	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
+		t.Fatal(err)
+	}
+	f := newEmbeddingGroupFixture(t, ctx, pool, 2)
+	svc := content.Service{Embeddings: f.stores.EmbeddingStore, Blobs: f.stores.objects}
+	seg, data := f.segment(t, ctx, "plugin:bench.before-reset@1.0.0")
+	if _, err := svc.SaveEmbeddingGroup(ctx, seg, f.space, data); err != nil {
+		t.Fatal(err)
+	}
+	var oldOrg, oldSpace int64
+	if err := pool.QueryRow(ctx, `SELECT organization_id,space_id FROM embedding_files WHERE segmentation_id=$1`, seg.ID).Scan(&oldOrg, &oldSpace); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the same pool and advance both sequences so the previous cache
+	// entry has different numeric identities from the rebuilt dictionaries.
+	if _, err := pool.Exec(ctx, `TRUNCATE embedding_files, compact_embeddings, storage_segments, storage_organizations, storage_spaces`); err != nil {
+		t.Fatal(err)
+	}
+	seg, data = f.segment(t, ctx, "plugin:bench.after-reset@1.0.0")
+	got, err := svc.SaveEmbeddingGroup(ctx, seg, f.space, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newOrg, newSpace int64
+	if err := pool.QueryRow(ctx, `SELECT organization_id,space_id FROM embedding_files WHERE id=$1`, got[0].Artifact.File.ID).Scan(&newOrg, &newSpace); err != nil {
+		t.Fatal(err)
+	}
+	_, stored, err := f.stores.EmbeddingGroup(ctx, f.org, seg.ID, f.space.ID)
+	if err != nil || newOrg == oldOrg || newSpace == oldSpace || len(stored) != len(got) {
+		t.Fatalf("reset dictionary org/space %d/%d → %d/%d, read %d of %d artifacts: %v", oldOrg, oldSpace, newOrg, newSpace, len(stored), len(got), err)
+	}
+	for i, row := range stored {
+		if row.ID != got[i].Artifact.ID {
+			t.Fatalf("ordinal %d has artifact %q, want %q", i, row.ID, got[i].Artifact.ID)
+		}
+	}
+}
+
+func TestSaveEmbeddingGroupRejectsIncompleteDictionaries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	pool := scratchDatabase(t, ctx)
+	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
+		t.Fatal(err)
+	}
+	// PostgreSQL normally reports invisible unique conflicts itself. Suppress
+	// one allocation in the writer session to exercise the missing-row guards.
+	if _, err := pool.Exec(ctx, `CREATE FUNCTION skip_embedding_dictionary_insert() RETURNS trigger
+ LANGUAGE plpgsql AS $$
+ BEGIN
+   IF current_setting('application_name') = TG_TABLE_NAME THEN RETURN NULL; END IF;
+   RETURN NEW;
+ END $$;
+ CREATE TRIGGER skip_org BEFORE INSERT ON storage_organizations
+ FOR EACH ROW EXECUTE FUNCTION skip_embedding_dictionary_insert();
+ CREATE TRIGGER skip_segment BEFORE INSERT ON storage_segments
+ FOR EACH ROW EXECUTE FUNCTION skip_embedding_dictionary_insert();`); err != nil {
+		t.Fatal(err)
+	}
+	for _, isolation := range []string{"repeatable read", "serializable"} {
+		for _, dictionary := range []struct {
+			table, message string
+		}{
+			{"storage_organizations", "embedding dictionary keys missing from transaction snapshot"},
+			{"storage_segments", "embedding segment keys missing from transaction snapshot"},
+		} {
+			t.Run(isolation+"/"+dictionary.table, func(t *testing.T) {
+				f := newEmbeddingGroupFixture(t, ctx, pool, 2)
+				seg, data := f.segment(t, ctx, "plugin:bench.guard@1.0.0")
+				// Use independent pools so the test does not change the default
+				// isolation or trigger behavior of the fixture connections.
+				cfg := pool.Config()
+				cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = isolation
+				cfg.ConnConfig.RuntimeParams["application_name"] = dictionary.table
+				writer, err := pgxpool.NewWithConfig(ctx, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer writer.Close()
+				if dictionary.table == "storage_organizations" {
+					if _, err := pool.Exec(ctx, `DELETE FROM storage_organizations WHERE organization=$1`, f.org); err != nil {
+						t.Fatal(err)
+					}
+				}
+				svc := content.Service{Embeddings: postgres.EmbeddingStore{Pool: writer}, Blobs: f.stores.objects}
+				_, err = svc.SaveEmbeddingGroup(ctx, seg, f.space, data)
+				var pgErr *pgconn.PgError
+				if !errors.As(err, &pgErr) || pgErr.Code != "40001" || pgErr.Message != dictionary.message {
+					t.Fatalf("incomplete %s in %s: got %v, want SQLSTATE 40001 (%s)", dictionary.table, isolation, err, dictionary.message)
+				}
+				var committed int
+				if err := pool.QueryRow(ctx, `SELECT count(*) FROM embedding_files WHERE segmentation_id=$1`, seg.ID).Scan(&committed); err != nil || committed != 0 {
+					t.Fatalf("failed save left %d file descriptors: %v", committed, err)
+				}
+			})
+		}
 	}
 }
 
