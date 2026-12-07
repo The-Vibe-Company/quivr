@@ -1,6 +1,6 @@
--- Run with psql after applying the record modality mask expansion and before
--- running backfill_record_modality_masks.sql. Previous binaries also maintain
--- the cache through these triggers. Until installation all masks are NULL.
+-- Run with psql as the schema owner after applying the record modality mask
+-- and coverage batch expansions. Rerun on existing installs to replace the
+-- coverage triggers. A fresh install runs this before the mask backfill.
 \set ON_ERROR_STOP on
 \ir record_catalog_modality_sync.sql
 
