@@ -1,4 +1,4 @@
-import { APIError } from "./search";
+import { APIError, readJSON } from "./search";
 import type { Receipt } from "../types";
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -116,7 +116,7 @@ export async function uploadImage(
   if (!response.ok) {
     let data: Record<string, unknown> = {};
     try {
-      data = (await response.json()) as Record<string, unknown>;
+      data = (await readJSON(response)) as Record<string, unknown>;
     } catch {
       data = {};
     }
@@ -134,7 +134,7 @@ export async function uploadImage(
 
   let data: Record<string, unknown>;
   try {
-    data = (await response.json()) as Record<string, unknown>;
+    data = (await readJSON(response)) as Record<string, unknown>;
   } catch (error) {
     if (options.signal?.aborted) throw error;
     throw new APIError(

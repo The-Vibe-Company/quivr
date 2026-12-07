@@ -20,6 +20,8 @@
    width from its own shape. */
 .photo-card {
   --row: 220px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
   position: relative;
   flex: var(--shape, 1.33) 1 calc(var(--shape, 1.33) * var(--row));
   display: flex;
@@ -50,7 +52,7 @@
 }
 .photo-open:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 /* What a photo says on hover or focus: its corpus, its score, "Similaires". */
 .photo-overlay {
@@ -277,7 +279,17 @@
   overflow: hidden;
 }
 
-.img-lightbox-stage img {
+.img-lightbox-media {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+.img-lightbox-media img {
+  grid-area: 1 / 1;
+
   max-width: 100%;
   max-height: 100%;
   width: auto;
@@ -285,6 +297,10 @@
   object-fit: contain;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-md);
+}
+
+.img-lightbox-media img[data-loading] {
+  opacity: 0;
 }
 
 .img-lightbox-fallback {

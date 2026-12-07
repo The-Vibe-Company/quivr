@@ -12,6 +12,8 @@
 // keep it. The change event's occurred_at stands in only for a core that does
 // not send it.
 
+import { createRecordReads } from "./record-reads.mjs";
+
 const MAX_ITEMS = 1000;
 const SNAPSHOT_ITEMS = 300;
 const CATALOG_PAGES = 10;
@@ -220,7 +222,7 @@ export const unlisted = (status) =>
           : "Les articles de ce jour sont momentanément indisponibles. Réessayez.",
       );
 
-export function createFeed({ core, key, corpus, upstream, index, onVersion }) {
+export function createFeed({ core, key, corpus, upstream, index, onVersion, records = createRecordReads() }) {
   const items = new Map();
   // The streams of browsers following this corpus (views.mjs), told of each
   // item, removal, reset and liveness.
@@ -264,25 +266,62 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion }) {
     if (items.delete(id)) broadcast("remove", { record_id: id });
   }
 
+  const versionOf = (record) => records.versions.get(record.current_version_id);
+
+  async function readVersion(record) {
+    const cached = versionOf(record);
+    if (cached) return cached;
+    const generation = records.generation();
+    const response = await upstream(
+      `/v0/records/${encodeURIComponent(record.record_id)}/versions/${encodeURIComponent(record.current_version_id)}`,
+    );
+    if (response.status === 404) return null;
+    if (response.status !== 200) throw failure(response.status, "version read");
+    if (!stopped && generation === records.generation())
+      records.versions.set(record.current_version_id, response.data);
+    return response.data;
+  }
+
+  async function prefetchVersions(listed) {
+    const absent = new Set();
+    const wanted = [];
+    for (const record of listed) {
+      if (record.withdrawn || record.source?.corpus_id !== corpus || !record.current_version_id) continue;
+      if (!stopped) records.sources.set(record.record_id, record.source);
+      if (items.get(record.record_id)?.version_id !== record.current_version_id &&
+          !records.versions.has(record.current_version_id)) {
+        wanted.push({ record_id: record.record_id, version_id: record.current_version_id });
+      }
+    }
+    await records.lookup(upstream, wanted, (entry, item) => {
+      if (stopped) return;
+      if (item?.record?.source?.corpus_id === corpus && item.version?.version_id === entry.version_id) {
+        records.versions.set(entry.version_id, item.version);
+      } else if (item?.error?.code === "not_found" && !item.error.retryable) {
+        absent.add(entry.record_id);
+      }
+    });
+    return absent;
+  }
+
   async function hydrate(id, receivedAt) {
-    const path = `/v0/records/${encodeURIComponent(id)}`;
-    const record = await upstream(path);
-    if (record.status === 404) return remove(id);
-    if (record.status !== 200) throw failure(record.status, "record read");
-    const current = record.data;
-    if (current.source?.corpus_id !== corpus || current.withdrawn)
-      return remove(id);
-    if (!current.current_version_id) return;
+    const response = await upstream(`/v0/records/${encodeURIComponent(id)}`);
+    if (response.status === 404) return remove(id);
+    if (response.status !== 200) throw failure(response.status, "record read");
+    await hydrateListed(response.data, receivedAt);
+  }
+
+  async function hydrateListed(current, receivedAt) {
+    const id = current.record_id;
+    if (current.source?.corpus_id !== corpus || current.withdrawn) return remove(id);
+    if (!current.current_version_id || stopped) return;
     const known = items.get(id);
     if (known?.version_id === current.current_version_id) return;
-    const version = await upstream(
-      `${path}/versions/${encodeURIComponent(current.current_version_id)}`,
-    );
-    if (version.status === 404) return;
-    if (version.status !== 200) throw failure(version.status, "version read");
-    const arrived = date(version.data.accepted_at) || receivedAt;
-    onVersion?.(id, version.data.version_id, arrived);
-    const item = describe(current, version.data, arrived || known?.received_at);
+    const version = await readVersion(current);
+    if (!version || stopped) return;
+    const arrived = date(version.accepted_at) || receivedAt;
+    onVersion?.(id, version.version_id, arrived);
+    const item = describe(current, version, arrived || known?.received_at);
     // A new Version of an article already in the feed whose title or text
     // changed is a correction: the reader says so, dated by that Version's
     // arrival. A feed that only re-dates its items (a new Version on every
@@ -305,7 +344,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion }) {
     const start = await upstream(`/v0/changes?${query({ limit: "1" })}`);
     if (start.status !== 200) throw unavailable(start.status);
     const position = start.data.next_cursor;
-    const ids = [];
+    const listed = [];
     let page;
     // Newest first, so the items kept are the latest ones.
     for (let n = 0; n < CATALOG_PAGES; n++) {
@@ -314,19 +353,23 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion }) {
       const response = await upstream(`/v0/records?${query(extra)}`);
       if (response.status !== 200) throw unavailable(response.status);
       page = response.data;
-      ids.push(...page.items.map((record) => record.record_id));
+      listed.push(...page.items);
       if (!page.next_page_cursor) break;
     }
-    const queue = [...ids];
+    const absent = await prefetchVersions(listed);
+    const queue = listed.filter((record) => !absent.has(record.record_id));
     await Promise.all(
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         // One unreadable Record must not keep the others out of the feed.
-        for (let id; (id = queue.shift());) await hydrate(id).catch(() => {});
+        for (let record; !stopped && (record = queue.shift());) {
+          const read = record.source?.corpus_id ? hydrateListed(record) : hydrate(record.record_id);
+          await read.catch(() => {});
+        }
       }),
     );
     if (!page?.next_page_cursor) {
-      const listed = new Set(ids);
-      for (const id of [...items.keys()]) if (!listed.has(id)) remove(id);
+      const present = new Set(listed.filter((record) => !absent.has(record.record_id)).map((record) => record.record_id));
+      for (const id of items.keys()) if (!present.has(id)) remove(id);
     }
     cursor = position;
   }
@@ -446,6 +489,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion }) {
           record.source?.corpus_id === corpus,
       )
       .map((record, index) => ({ record, index }));
+    const absent = await prefetchVersions(queue.map(({ record }) => record));
     await Promise.all(
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         for (let next; (next = queue.shift()); ) {
@@ -455,13 +499,12 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion }) {
             out[index] = known;
             continue;
           }
-          const version = await upstream(
-            `/v0/records/${encodeURIComponent(record.record_id)}/versions/${encodeURIComponent(record.current_version_id)}`,
-          ).catch(() => ({ status: 503 }));
-          if (version.status === 404) continue;
-          if (version.status !== 200) throw unlisted(503);
-          onVersion?.(record.record_id, version.data.version_id, date(version.data.accepted_at));
-          out[index] = describe(record, version.data, date(version.data.accepted_at));
+          if (absent.has(record.record_id)) continue;
+          const version = await readVersion(record).catch(() => { throw unlisted(503); });
+          if (!version) continue;
+          const acceptedAt = date(version.accepted_at);
+          onVersion?.(record.record_id, version.version_id, acceptedAt);
+          out[index] = describe(record, version, acceptedAt);
         }
       }),
     );

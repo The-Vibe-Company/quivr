@@ -1,5 +1,7 @@
 import type { CSSProperties } from "react";
 import { Sparkle } from "@phosphor-icons/react";
+import { loadRecord } from "../../lib/recordCache";
+import { APIError } from "../../lib/search";
 import { partContentUrl } from "../../lib/explore";
 import { formatImageDate, formatScore, type ImageItem } from "../../lib/images";
 import "../../images.css";
@@ -27,12 +29,14 @@ export function PhotoGrid({
   corpusName,
   onOpen,
   onSimilar,
+  onUnauthorized,
 }: {
   items: ImageItem[];
   label: string;
   corpusName: (id: string) => string;
   onOpen: (index: number) => void;
   onSimilar: (item: ImageItem, blobId: string) => void;
+  onUnauthorized: () => void;
 }) {
   return (
     <ul className="photo-grid" role="list" aria-label={label}>
@@ -40,6 +44,11 @@ export function PhotoGrid({
         const shape = shapeOf(item);
         const score = formatScore(item.score);
         const meta = [item.source || corpusName(item.corpus_id), formatImageDate(item.created_at)].filter(Boolean);
+        const warm = () => {
+          void loadRecord(item.record_id, item.version_id).catch((error) => {
+            if (error instanceof APIError && error.status === 401) onUnauthorized();
+          });
+        };
         return (
           <li
             key={item.record_id}
@@ -50,6 +59,8 @@ export function PhotoGrid({
               type="button"
               className="photo-open"
               onClick={() => onOpen(index)}
+              onPointerEnter={warm}
+              onFocus={warm}
               aria-label={`Ouvrir l’image : ${item.headline}`}
             >
               <img
@@ -57,7 +68,8 @@ export function PhotoGrid({
                 alt={item.headline}
                 width={item.media.width}
                 height={item.media.height}
-                loading="lazy"
+                loading={index < 6 ? "eager" : "lazy"}
+                fetchPriority={index < 4 ? "high" : undefined}
                 decoding="async"
               />
             </button>

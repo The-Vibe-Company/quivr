@@ -61,10 +61,7 @@ export async function request<T>(
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: combined,
     });
-    const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim();
-    if (!contentType || !/^application\/(?:json|[\w.+-]+\+json)$/i.test(contentType))
-      throw new Error("Unexpected response content type");
-    data = await response.json();
+    data = await readJSON(response);
     signal?.throwIfAborted();
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -94,6 +91,13 @@ export async function request<T>(
     );
   return data as T;
 }
+export async function readJSON(response: Response) {
+  const type = response.headers.get("content-type")?.split(";", 1)[0].trim();
+  if (!type || !/^application\/(?:json|[\w.+-]+\+json)$/i.test(type))
+    throw new Error("Unexpected response content type");
+  return response.json();
+}
+
 export const session = () =>
   request<{ corpus_id: string; name: string }>("/demo/session");
 export const login = (password: string) => request("/demo/login", { password });

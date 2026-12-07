@@ -82,6 +82,10 @@ export function loadRecord(id: string, version?: string) {
   });
 }
 
+export function peekVersion(id: string, version: string) {
+  return versions.get(JSON.stringify([id, version]));
+}
+
 export function loadVersion(id: string, version: string) {
   const key = JSON.stringify([id, version]);
   const cached = versions.get(key);

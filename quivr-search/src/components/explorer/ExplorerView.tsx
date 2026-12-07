@@ -259,6 +259,10 @@ export function ExplorerView({
   // Images, or any search by image, show as a gallery.
   const gallery = modality === "image" || !!visual;
   const parallel = modality === "all" && !!state.q && !visual;
+  const textOnly = picked.length > 0 && picked.every((id) => corpora.some((corpus) =>
+    corpus.corpus_id === id && corpus.has_images === false &&
+    (corpus.has_images_until === undefined || Date.now() < corpus.has_images_until),
+  ));
   const listKey = JSON.stringify([picked, predicates, state.q, modality, profile]);
   // The list's current reads: a filter or corpus change aborts the page of
   // "more" still on its way, which belongs to the list it leaves.
@@ -398,11 +402,12 @@ export function ExplorerView({
       }
       const started = performance.now();
       // Render each workspace as soon as its own search settles.
-      const settled = await Promise.allSettled(PARALLEL_MODALITIES.map(async (mode) => {
+      const modes = textOnly ? PARALLEL_MODALITIES.slice(0, 1) : PARALLEL_MODALITIES;
+      const settled = await Promise.allSettled(modes.map(async (mode) => {
         try {
           const data = await fetchExplore(picked, predicates, {
-            q: state.q, modality: mode, profile,
-            ...(mode === "image" ? { limit: IMAGE_STRIP_LIMIT } : {}),
+            q: state.q, modality: mode,
+            ...(mode === "image" ? { limit: IMAGE_STRIP_LIMIT, profile: "fast" } : { profile }),
           }, signal);
           signal.throwIfAborted();
           if (mode === "text") show(data, leadOf(data));
@@ -415,18 +420,19 @@ export function ExplorerView({
         }
       }));
       if (signal.aborted) return;
-      const results = new Map(PARALLEL_MODALITIES.map((mode, index) => [mode, settled[index]]));
+      const results = new Map(modes.map((mode, index) => [mode, settled[index]]));
       const text = results.get("text");
       const images = results.get("image");
       const elapsedMs = Math.round(performance.now() - started);
       const strip = { page: images?.status === "fulfilled" ? images.value : undefined, elapsedMs };
       setImageStrip({ key: listKey, ...strip });
-      if (text?.status === "fulfilled" && images?.status === "fulfilled") {
+      if (text?.status === "fulfilled" && (!images || images.status === "fulfilled")) {
         recentExplore.set(listKey, { page: text.value, lead: leadOf(text.value), parallel: strip });
       }
     }).catch(showError);
     return () => controller.abort();
     // The key holds the corpora, predicates, query, modality and search profile.
+    // Hints arriving from the background counts read apply to the next search.
   }, [listKey, attempt, listActive, typed, searchingByImage, waitingForProfile, onUnauthorized]);
 
   const pageCurrent = pageKey === listKey;
@@ -584,7 +590,7 @@ export function ExplorerView({
     () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : galleryItems).map(asImage).filter((i): i is ImageItem => !!i)),
     [visual, found, parallel, photoPage, galleryItems],
   );
-  const stripLoading = parallel && !currentStrip && typed && !waitingForProfile;
+  const stripLoading = parallel && !textOnly && !currentStrip && typed && !waitingForProfile;
   const visualReady = !!visual && !!blobId && foundStatus === "ready" && !!found;
   const timingMs = visual
     ? undefined
@@ -812,6 +818,7 @@ export function ExplorerView({
           corpusName={nameOf}
           onOpen={setViewer}
           onSimilar={image.similar}
+          onUnauthorized={onUnauthorized}
         />
         {moreButton ||
           (photos.length > 0 && !visual && (
@@ -1021,7 +1028,7 @@ export function ExplorerView({
               )}
             </header>
             {stripLoading ? <PhotoSkeleton count={6} /> : (
-              <PhotoGrid items={photos} label="Miniatures" corpusName={nameOf} onOpen={setViewer} onSimilar={image.similar} />
+              <PhotoGrid items={photos} label="Miniatures" corpusName={nameOf} onOpen={setViewer} onSimilar={image.similar} onUnauthorized={onUnauthorized} />
             )}
           </section>
         )}

@@ -438,7 +438,7 @@ function Dashboard({
       controller.signal.throwIfAborted();
       return fetchCorpora(controller.signal);
     })
-      .then((list) => {
+      .then(async (list) => {
         if (controller.signal.aborted) return;
         setAllCorpora(list.items);
         // A corpus the address names that the demo no longer reads is dropped.
@@ -454,6 +454,12 @@ function Dashboard({
           return kept.length === ids.length ? ids : kept;
         });
         setCorporaRead(true);
+        if (list.items.some((item) => item.documents === undefined)) {
+          const withCounts = await fetchCorpora(controller.signal, true);
+          if (controller.signal.aborted) return;
+          const byId = new Map(withCounts.items.map((item) => [item.corpus_id, item]));
+          setAllCorpora((current) => current.map((item) => byId.get(item.corpus_id) ?? item));
+        }
       })
       .catch((error) => {
         if (controller.signal.aborted) return;

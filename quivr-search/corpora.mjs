@@ -6,9 +6,7 @@
 const NAME = "Espace démo";
 const MAX_PAGES = 50;
 const CONFIGURED_TTL_MS = 60_000;
-// How long a check that the demo corpus exists holds: the reads of one page
-// load share it.
-const CHECK_MS = 2000;
+const CHECK_MS = 30_000;
 
 const failure = (status, message) => Object.assign(new Error(message), { status });
 
@@ -66,6 +64,7 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
   function forget(id) {
     if (demo !== id) return;
     demo = undefined;
+    checked = undefined;
     // The configured corpora may be gone too: they are looked up again.
     if (expiresAt !== undefined) expiresAt = 0;
     lookup = undefined;
@@ -103,25 +102,26 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
       return [id, ...found.filter((other) => other !== id)];
     },
     /**
-     * Whether the demo corpus is still there; a corpus the engine no longer
-     * has is forgotten. A check in progress, or done in the last CHECK_MS
-     * unless fresh, answers for it. An engine that does not answer keeps it.
+     * Serve the last confirmed demo corpus while one refresh runs. Session
+     * and failed writes wait for that refresh before proceeding.
      */
     confirm({ fresh = false } = {}) {
       const id = demo;
       if (!id) return Promise.resolve(true);
-      if (checked?.id === id && (!checked.at || (!fresh && Date.now() - checked.at < CHECK_MS)))
-        return checked.promise;
+      if (checked?.id === id) {
+        if (!checked.at) return fresh ? checked.promise : Promise.resolve(true);
+        if (!fresh && Date.now() - checked.at < CHECK_MS) return checked.promise;
+      }
       const check = { id };
       check.promise = upstream(`/v0/corpora/${encodeURIComponent(id)}`)
-        .then((response) => response.status !== 404, () => true)
+        .then((response) => ![403, 404, 409].includes(response.status), () => true)
         .then((there) => {
           check.at = Date.now();
-          if (!there) forget(id);
+          if (!there && checked === check) forget(id);
           return there;
         });
       checked = check;
-      return check.promise;
+      return fresh ? check.promise : Promise.resolve(true);
     },
     /** The startup check: one line naming QUIVR_DEMO_CORPORA when an entry matches no corpus. */
     async check() {

@@ -11,21 +11,72 @@ import {
   commonMetadataFactRows,
   commonMetadataOf,
   countLabel,
-  fetchRecordDetail,
   imageFactRows,
   imageMetadataOf,
   imagePartOf,
   partContentUrl,
   textsOf,
-  type RecordDetail,
+  type VersionDetail,
 } from "../../lib/explore";
 import {
   formatImageDate,
   formatScore,
   type ImageItem,
 } from "../../lib/images";
+import { loadRecord, loadVersion, peekVersion } from "../../lib/recordCache";
 import { APIError } from "../../lib/search";
 import "../../images.css";
+
+const imageUrl = (item: ImageItem, variant: "preview" | "thumbnail" | "original") =>
+  partContentUrl(item.record_id, item.version_id, item.media.part_key, variant);
+
+async function loadImageVersion(recordId: string, versionId: string) {
+  const cached = peekVersion(recordId, versionId);
+  if (cached) return cached;
+  const detail = await loadRecord(recordId, versionId);
+  return detail.version?.version_id === versionId ? detail.version : loadVersion(recordId, versionId);
+}
+
+function LightboxMedia({ item, headline }: { item: ImageItem; headline: string }) {
+  const [preview, setPreview] = useState<"loading" | "ready" | "failed">("loading");
+  const [thumbnailFailed, setThumbnailFailed] = useState(false);
+  if (preview === "failed" && thumbnailFailed) {
+    return (
+      <div className="img-lightbox-fallback">
+        <span>Aperçu indisponible</span>
+        <a href={imageUrl(item, "original")} target="_blank" rel="noopener noreferrer" className="button">
+          Ouvrir l’original <ArrowSquareOut size={15} aria-hidden="true" />
+        </a>
+      </div>
+    );
+  }
+  return (
+    <div className="img-lightbox-media">
+      {preview !== "ready" && !thumbnailFailed && (
+        <img
+          src={imageUrl(item, "thumbnail")}
+          alt={headline}
+          width={item.media.width}
+          height={item.media.height}
+          decoding="async"
+          onError={() => setThumbnailFailed(true)}
+        />
+      )}
+      {preview !== "failed" && (
+        <img
+          src={imageUrl(item, "preview")}
+          alt={preview === "ready" ? headline : ""}
+          width={item.media.width}
+          height={item.media.height}
+          decoding="async"
+          data-loading={preview === "loading" || undefined}
+          onLoad={() => setPreview("ready")}
+          onError={() => setPreview("failed")}
+        />
+      )}
+    </div>
+  );
+}
 
 export function ImageLightbox({
   items,
@@ -48,10 +99,10 @@ export function ImageLightbox({
 }) {
   const item = items[index];
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const cacheRef = useRef(new Map<string, RecordDetail>());
-  const [stage, setStage] = useState<"preview" | "thumbnail" | "failed">("preview");
-  const [detail, setDetail] = useState<RecordDetail | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detail, setDetail] = useState<{ key: string; version?: VersionDetail }>();
+  const recordId = item?.record_id;
+  const versionId = item?.version_id;
+  const detailKey = JSON.stringify([recordId, versionId]);
 
   const hasPrev = index > 0;
   const hasNext = index < items.length - 1;
@@ -91,65 +142,48 @@ export function ImageLightbox({
     return () => window.removeEventListener("keydown", onKey);
   }, [hasPrev, hasNext, index, onClose, onIndex]);
 
-  // Reset preview fallback stage when navigating to another image.
-  const mediaKey = item
-    ? `${item.record_id}:${item.version_id}:${item.media.part_key}`
-    : "";
   useEffect(() => {
-    setStage("preview");
-  }, [mediaKey]);
+    if (!recordId || !versionId) return;
+    let active = true;
+    loadImageVersion(recordId, versionId).then(
+      (version) => { if (active) setDetail({ key: detailKey, version }); },
+      (error) => {
+        if (!active) return;
+        if (error instanceof APIError && error.status === 401) onUnauthorized();
+        else setDetail({ key: detailKey });
+      },
+    );
+    return () => { active = false; };
+  }, [recordId, versionId, detailKey, onUnauthorized]);
 
-  // Lazily fetch full record detail (EXIF/IPTC facts) with local cache.
+  const previous = items[index - 1];
+  const next = items[index + 1];
   useEffect(() => {
-    if (!item) return;
-    const cached = cacheRef.current.get(item.record_id);
-    if (cached) {
-      setDetail(cached);
-      setLoadingDetail(false);
-      return;
-    }
-    const controller = new AbortController();
-    setDetail(null);
-    setLoadingDetail(true);
-    fetchRecordDetail(item.record_id, controller.signal)
-      .then((res) => {
-        if (controller.signal.aborted) return;
-        cacheRef.current.set(item.record_id, res);
-        setDetail(res);
-        setLoadingDetail(false);
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) return;
-        if (error instanceof APIError && error.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        setLoadingDetail(false);
+    let active = true;
+    const preloads = [previous, next].flatMap((neighbor) => {
+      if (!neighbor) return [];
+      const image = new Image();
+      image.fetchPriority = "low";
+      image.src = imageUrl(neighbor, "preview");
+      void loadImageVersion(neighbor.record_id, neighbor.version_id).catch((error) => {
+        if (active && error instanceof APIError && error.status === 401) onUnauthorized();
       });
-    return () => controller.abort();
-  }, [item, onUnauthorized]);
+      return [image];
+    });
+    return () => {
+      active = false;
+      for (const image of preloads) image.removeAttribute("src");
+    };
+  }, [previous, next, onUnauthorized]);
 
   if (!item) return null;
 
-  const originalUrl = partContentUrl(
-    item.record_id,
-    item.version_id,
-    item.media.part_key,
-    "original",
-  );
-  const stageUrl =
-    stage === "failed"
-      ? undefined
-      : partContentUrl(
-          item.record_id,
-          item.version_id,
-          item.media.part_key,
-          stage,
-        );
-
-  const contents = detail?.version ? textsOf(detail.version) : null;
-  const meta = imageMetadataOf(detail?.version);
-  const commonMeta = commonMetadataOf(detail?.version);
+  const originalUrl = imageUrl(item, "original");
+  const version = detail?.key === detailKey ? detail.version : peekVersion(item.record_id, item.version_id);
+  const loadingDetail = !version && detail?.key !== detailKey;
+  const contents = version ? textsOf(version) : null;
+  const meta = imageMetadataOf(version);
+  const commonMeta = commonMetadataOf(version);
   const fullCaption =
     contents?.captions
       .map((part) => part.text.trim())
@@ -214,7 +248,7 @@ export function ImageLightbox({
   }
 
   const resolvedBlobId =
-    item.media.blob_id || imagePartOf(detail?.version)?.content.blob_id || "";
+    item.media.blob_id || imagePartOf(version)?.content.blob_id || "";
   const scoreText = formatScore(item.score);
   const dateText = formatImageDate(
     meta?.captured_at || commonMeta?.published_at || item.created_at,
@@ -271,34 +305,7 @@ export function ImageLightbox({
               <ArrowLeft size={20} aria-hidden="true" />
             </button>
 
-            {stageUrl ? (
-              <img
-                key={mediaKey + ":" + stage}
-                src={stageUrl}
-                alt={headline}
-                width={item.media.width}
-                height={item.media.height}
-                decoding="async"
-                onError={() =>
-                  setStage((current) =>
-                    current === "preview" ? "thumbnail" : "failed",
-                  )
-                }
-              />
-            ) : (
-              <div className="img-lightbox-fallback">
-                <span>Aperçu indisponible</span>
-                <a
-                  href={originalUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="button"
-                >
-                  Ouvrir l’original{" "}
-                  <ArrowSquareOut size={15} aria-hidden="true" />
-                </a>
-              </div>
-            )}
+            <LightboxMedia key={originalUrl} item={item} headline={headline} />
 
             <button
               type="button"

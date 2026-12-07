@@ -1,5 +1,6 @@
 // Same-origin demo entrypoint. Core credentials and corpus scope stay server-side.
 import http from "node:http";
+import https from "node:https";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
@@ -21,6 +22,7 @@ import { corporaPicker, createViews } from "./views.mjs";
 import { demoCorpora } from "./corpora.mjs";
 import { createExplorer, createHistory } from "./explore.mjs";
 import { createImages } from "./images.mjs";
+import { createRecordReads } from "./record-reads.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "dist");
 const core = process.env.QUIVR_API_URL?.replace(/\/$/, "");
@@ -51,7 +53,10 @@ const corpora = demoCorpora({
   configured: process.env.QUIVR_DEMO_CORPORA,
   onDropped: (ids) => {
     const dropped = new Set(ids);
-    explorer.dropFacets(dropped);
+    recordReads.clear();
+    thumbnails.clear();
+    thumbnailBytes = 0;
+    explorer.dropCorpora(dropped);
     for (const id of ids) {
       liveFeeds.get(id)?.stop();
       liveFeeds.delete(id);
@@ -149,6 +154,7 @@ const liveFeeds = new Map();
 const catalogs = new Map();
 // The Versions the demo read of each Record, for the Explorer's history.
 const history = createHistory();
+const recordReads = createRecordReads();
 // Every article of a corpus, indexed for the demo's numbers (THE-1038).
 // Alerts watch the demo corpus only.
 const catalogFor = (corpus) => {
@@ -175,6 +181,7 @@ const feedFor = (corpus) => {
         upstream,
         index: catalogFor(corpus),
         onVersion: history.note,
+        records: recordReads,
       }),
     );
   return liveFeeds.get(corpus);
@@ -193,12 +200,14 @@ const explorer = createExplorer({
   picked,
   demo: corpora.demo,
   history,
+  records: recordReads,
   facetAccuracy: process.env.QUIVR_DEMO_FACET_ACCURACY,
 });
 const images = createImages({
   upstream: (...args) => upstream(...args),
   readable,
   history,
+  records: recordReads,
 });
 // The plugins the engine runs, for the Admin tab's Plugins section (THE-797).
 const plugins = activePlugins({ upstream: (...args) => upstream(...args) });
@@ -257,7 +266,7 @@ const changed = () =>
 // The engine's answer to a write on the demo corpus; a 404 because the
 // corpus is gone forgets it.
 async function written(response) {
-  if (response.status === 404 && !(await corpora.confirm({ fresh: true }))) throw changed();
+  if ([404, 409].includes(response.status) && !(await corpora.confirm({ fresh: true }))) throw changed();
   return response;
 }
 async function jsonBody(req) {
@@ -295,7 +304,7 @@ async function upstreamCall(path, method, body, timeout, signal) {
   const isAdmin = path === "/v0/admin" || path.startsWith("/v0/admin/");
   const targetCore = isAdmin ? adminCore : core;
   const targetKey = isAdmin ? adminKey : key;
-  const response = await fetch(targetCore + path, {
+  const response = await coreRequest(targetCore + path, {
     method,
     headers: {
       Authorization: `Bearer ${targetKey}`,
@@ -303,7 +312,6 @@ async function upstreamCall(path, method, body, timeout, signal) {
     },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
-    redirect: "error",
   });
   const chunks = [];
   let size = 0;
@@ -335,10 +343,25 @@ const SAFE_INLINE_IMAGES = new Set([
 ]);
 const CONTENT_CSP =
   "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-// Versioned part content (record_id, version_id, part_key, variant) is
-// immutable and session-scoped; private caching avoids re-fetching grids while
-// keeping shared caches out and error/unauthorized answers no-store.
-const PART_CONTENT_CACHE_CONTROL = "private, max-age=86400, immutable";
+// Revalidate part content through the session and corpus gates.
+const PART_CONTENT_CACHE_CONTROL = "private, no-cache";
+const MAX_THUMBNAIL_CACHE_BYTES = 64 << 20;
+const MAX_THUMBNAIL_BYTES = 2 << 20;
+const MAX_THUMBNAILS = 4096;
+const thumbnails = new Map();
+let thumbnailBytes = 0;
+
+function rememberThumbnail(key, head, bytes) {
+  thumbnailBytes -= thumbnails.get(key)?.bytes.length ?? 0;
+  thumbnails.delete(key);
+  thumbnails.set(key, { head, bytes });
+  thumbnailBytes += bytes.length;
+  while (thumbnailBytes > MAX_THUMBNAIL_CACHE_BYTES || thumbnails.size > MAX_THUMBNAILS) {
+    const [oldest, entry] = thumbnails.entries().next().value;
+    thumbnailBytes -= entry.bytes.length;
+    thumbnails.delete(oldest);
+  }
+}
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
 const UPLOAD_IMAGE_TYPES = new Set([
   "image/jpeg",
@@ -640,14 +663,47 @@ function decodeSegment(raw) {
     throw fail(400, "Identifiant invalide.");
   return decoded;
 }
+// Node's built-in fetch does not expose its Agent in Node 22. Reuse the
+// standard HTTP(S) agents for bounded JSON and part reads. Change streams
+// keep their separate transport, so they do not hold these slots open.
+const agentOptions = { keepAlive: true, timeout: 60_000, maxSockets: 64 };
+const httpAgent = new http.Agent(agentOptions);
+const httpsAgent = new https.Agent(agentOptions);
+
+function coreRequest(url, { method, headers, body, signal }) {
+  const target = new URL(url);
+  const transport = target.protocol === "https:" ? https : http;
+  return new Promise((resolve, reject) => {
+    const request = transport.request(target, {
+      method,
+      headers,
+      signal,
+      agent: transport === https ? httpsAgent : httpAgent,
+    }, (response) => {
+      const status = response.statusCode;
+      if (status >= 300 && status < 400 && status !== 304) {
+        response.destroy();
+        reject(new Error("Unexpected upstream redirect"));
+        return;
+      }
+      resolve({
+        status,
+        headers: new Headers(response.headers),
+        body: Readable.toWeb(response),
+      });
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
 async function upstreamStream(path, { ifNoneMatch, signal } = {}) {
   const timeout = AbortSignal.timeout(30000);
-  return fetch(core + path, {
+  return coreRequest(core + path, {
     headers: {
       Authorization: `Bearer ${key}`,
       ...(ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
     },
-    redirect: "error",
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
 }
@@ -684,7 +740,7 @@ async function compress(body, coding) {
   if (coding === "br")
     return brotli(body, {
       params: {
-        [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 2,
         [zlib.constants.BROTLI_PARAM_SIZE_HINT]: body.length,
       },
     });
@@ -1099,9 +1155,8 @@ async function handle(req, res) {
     ) {
       if (!authenticated(req))
         throw fail(401, "Ouvrez la démo pour continuer.");
-      // Every request checks the demo corpus is still there (its databases may
-      // have been reset), the reads of one page load with one call; the
-      // session always asks.
+      // Ordinary requests can use the confirmed corpus while it revalidates.
+      // Session always waits for the latest check.
       await corpora.confirm({ fresh: path === "/demo/session" });
       const id = await corpora.ready();
       if (path === "/demo/session" && req.method === "GET") {
@@ -1141,8 +1196,8 @@ async function handle(req, res) {
       // The Explorer: the corpora read, a page of documents, facet values, one document.
       if (path === "/demo/corpora" && req.method === "GET") {
         const fresh = url.searchParams.get("fresh") === "1";
-        await send(res, 200, await explorer.corpora({ fresh }), fresh ? {} : {
-          "Cache-Control": "private, max-age=30, stale-while-revalidate=60",
+        const waitForCounts = url.searchParams.get("counts") === "wait";
+        await send(res, 200, await explorer.corpora({ fresh, waitForCounts }), {
           Vary: "Accept-Encoding, Cookie",
         });
         return;
@@ -1216,6 +1271,22 @@ async function handle(req, res) {
           typeof req.headers["if-none-match"] === "string"
             ? req.headers["if-none-match"]
             : undefined;
+        const cacheKey = variant === "thumbnail" ? JSON.stringify([recordId, versionId, partKey, variant]) : null;
+        const generation = recordReads.generation();
+        const cached = cacheKey && thumbnails.get(cacheKey);
+        if (cached) {
+          thumbnails.delete(cacheKey);
+          thumbnails.set(cacheKey, cached);
+          if (ifNoneMatch?.trim() === "*" || fresh(req, cached.head.ETag)) {
+            const { "Content-Length": length, ...head } = cached.head;
+            res.writeHead(304, head);
+            res.end();
+          } else {
+            res.writeHead(200, cached.head);
+            res.end(cached.bytes);
+          }
+          return;
+        }
         const upstreamRes = await upstreamStream(upstreamPath, {
           ifNoneMatch,
           signal: left.signal,
@@ -1228,7 +1299,7 @@ async function handle(req, res) {
             "Content-Security-Policy": CONTENT_CSP,
           };
           const etag = upstreamRes.headers.get("etag");
-          if (etag) head.ETag = etag;
+          if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
           res.writeHead(304, head);
           res.end();
           return;
@@ -1263,7 +1334,7 @@ async function handle(req, res) {
           "Content-Security-Policy": CONTENT_CSP,
         };
         const etag = upstreamRes.headers.get("etag");
-        if (etag) head.ETag = etag;
+        if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
         const length = upstreamRes.headers.get("content-length");
         if (
           length &&
@@ -1276,7 +1347,29 @@ async function handle(req, res) {
           res.end();
           return;
         }
-        await pipeline(Readable.fromWeb(upstreamRes.body), res);
+        if (cacheKey && SAFE_INLINE_IMAGES.has(contentType) &&
+            (!length || Number(length) <= MAX_THUMBNAIL_BYTES)) {
+          let size = 0;
+          const chunks = [];
+          await pipeline(Readable.fromWeb(upstreamRes.body), async function* (source) {
+            for await (const chunk of source) {
+              size += chunk.length;
+              if (size <= MAX_THUMBNAIL_BYTES) chunks.push(chunk);
+              else if (chunks.length) chunks.length = 0;
+              yield chunk;
+            }
+            if (chunks.length && generation === recordReads.generation()) {
+              const bytes = Buffer.concat(chunks, size);
+              rememberThumbnail(cacheKey, {
+                ...head,
+                ETag: head.ETag ?? `W/${tag(bytes)}`,
+                "Content-Length": bytes.length,
+              }, bytes);
+            }
+          }, res);
+        } else {
+          await pipeline(Readable.fromWeb(upstreamRes.body), res);
+        }
         return;
       }
       if (path === "/demo/images/feed" && req.method === "GET") {
@@ -1507,7 +1600,8 @@ async function handle(req, res) {
   }
 }
 server.requestTimeout = 15000;
-server.headersTimeout = 10000;
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 server.listen(port, host, () => {
   console.log(`Quivr demo listening on ${host}:${server.address().port}`);
   corpora.check().then((problem) => problem && console.error(problem));
