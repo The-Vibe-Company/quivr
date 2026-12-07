@@ -7,6 +7,8 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T) {
@@ -17,6 +19,7 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 		compact   bool
 		emptyText bool
 		duplicate bool
+		oversize  bool
 		wantCalls int
 	}{
 		{name: "complete", compact: true, wantCalls: 1},
@@ -24,6 +27,7 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 		{name: "photo without compact display", wantCalls: 1},
 		{name: "empty photo passages without compact display", emptyText: true, wantCalls: 1},
 		{name: "duplicate photo without compact display", duplicate: true, wantCalls: 3},
+		{name: "oversize photo window", oversize: true, wantCalls: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := New("http://index.invalid")
@@ -61,6 +65,9 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 						!slices.Contains(fields, passageText) {
 						t.Fatalf("expected text in the first window: %v", req)
 					}
+					if tc.oversize {
+						return nil, status.Error(codes.ResourceExhausted, "received message larger than max")
+					}
 					rows := []*pb.SearchResult{best, first}
 					if !tc.compact {
 						rows = []*pb.SearchResult{first, best}
@@ -71,7 +78,14 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 					return &pb.SearchReply{Results: rows}, nil
 				}
 				if calls == 2 {
+					if slices.Contains(fields, passageText) {
+						t.Fatalf("expected metadata-only fallback: %v", req)
+					}
 					return &pb.SearchReply{Results: []*pb.SearchResult{segment("a-footer", ""), segment("z-inspection", "")}}, nil
+				}
+				if !slices.Contains(fields, passageText) ||
+					!protoHasContainsAny(req.GetFilters(), "segmentId", []string{"a-footer", "z-inspection"}) {
+					t.Fatalf("expected a text read pinned to both segment IDs: %v", req)
 				}
 				return &pb.SearchReply{Results: []*pb.SearchResult{first, best}}, nil
 			}}
