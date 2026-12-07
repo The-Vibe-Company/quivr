@@ -198,7 +198,7 @@ configuration:
       cache_scores:
         type: boolean
         default: false
-        description: Reuse successful query-document scores within an organization. Enable only for endpoints that score pairs independently. Requests without an organization bypass the cache.
+        description: Reuse successful query-document scores within an organization. Enable only for endpoints that score pairs independently with stable availability of raw_score. Requests without an organization bypass the cache.
       cache_max_entries:
         type: integer
         minimum: 1

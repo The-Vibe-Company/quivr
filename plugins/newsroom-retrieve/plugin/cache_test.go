@@ -3,16 +3,17 @@ package plugin
 import (
 	"fmt"
 	"math"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
 func TestRerankCacheThroughSearch(t *testing.T) {
 	t.Setenv("RERANKER_API_KEY", "")
-	const allKnobs = `,"adaptive_cascade":true,"rerank_query_snippets":true,"rerank_metadata_header":true,"near_dup_jaccard":0.99,"genre_prior_weight":0.1,"genre_phrases":["briefing"],"bm25_soft_and_ratio":0.5,"lexical_coverage_power":0.5,"fast_photo_full_frame_rrf":true,"visual_query_prefix":"photo of ","visual_regions":["full"],"entity_gate_strength":0.2,"entity_gate_mode":"multi","entity_gate_proximity":0.2,"relevance_floor":0.01,"relevance_cutoff_fill":true,"relevance_fill_min_prefix":2,"tail_drop_gap":15,"abstention_logit_floor":0.01,"soft_abstention":true,"recency_weight":0.05,"fallback_on_error":false,"fusion":"asinh_rrf"`
+	const allKnobs = `,"rerank_max_doc_chars":220,"adaptive_cascade":true,"rerank_query_snippets":true,"rerank_metadata_header":true,"near_dup_jaccard":0.99,"genre_prior_weight":0.1,"genre_phrases":["briefing"],"bm25_soft_and_ratio":0.5,"lexical_coverage_power":0.5,"fast_photo_full_frame_rrf":true,"visual_query_prefix":"photo of ","visual_regions":["full"],"entity_gate_strength":0.2,"entity_gate_mode":"multi","entity_gate_proximity":0.2,"relevance_floor":0.01,"relevance_cutoff_fill":true,"relevance_fill_min_prefix":2,"tail_drop_gap":15,"abstention_logit_floor":0.01,"soft_abstention":true,"recency_weight":0.05,"fallback_on_error":false,"fusion":"asinh_rrf"`
 	const cache = `,"cache_scores":true,"cache_max_entries":64,"cache_ttl_seconds":60`
 
 	for _, space := range []string{"logit", "prob"} {
@@ -26,35 +27,71 @@ func TestRerankCacheThroughSearch(t *testing.T) {
 				})
 				ranker := New()
 				cfg := allKnobs + fmt.Sprintf(`,"rerank_score_space":%q,"rerank_depth_policy":%q,"rerank_parallel_requests":2`, space, depth)
-				run := func(org, extra string, n int, scope []string, photo bool) []string {
+				run := func(org, extra string, n int, scope []string, photo bool) []quivrplugin.RankedHit {
 					t.Helper()
 					req := poolRequest(tei.srv.URL, cfg+extra, strings.Repeat("T", n), scope, n)
 					req.OrganizationID = org
+					req.Query.Text, req.Query.Mode = "harbour cranes coastal rail", "hybrid"
+					candidates := req.Served[0].Candidates
+					for i := range candidates {
+						c := &candidates[i]
+						c.CommonMetadata = &quivrplugin.CommonMetadata{
+							PublishedAt: fmt.Sprintf("2026-01-%02dT00:00:00Z", 28-i),
+							Place:       []string{"Harbour"},
+							Subjects:    []string{"Transport"},
+						}
+						c.Text += strings.Repeat(" The region issued a detailed infrastructure plan.", 9) +
+							" Coastal rail links are part of the plan for new cranes."
+					}
 					if photo {
-						c := &req.Served[0].Candidates[n-1]
+						c := &candidates[n-1]
 						c.SegmentID, c.Modality = "photo", "image"
 					}
+					lexical := slices.Clone(candidates[max(0, n-2):])
+					for i := range lexical {
+						lexical[i].Score = float64(7 - i)
+					}
+					req.Served = append(req.Served, quivrplugin.ServedRequest{
+						Round: 1, RequestIndex: 1,
+						Request: quivrplugin.CandidateRequest{
+							Primitive: quivrplugin.PrimitiveBM25, QueryText: req.Query.Text,
+							Field: quivrplugin.FieldSource, K: 60, GroupBy: "record",
+						},
+						Candidates: lexical,
+					})
 					answer, err := ranker.Search(t.Context(), req)
 					if err != nil {
 						t.Fatal(err)
 					}
-					return rankIDs(answer)
+					return answer.Ranking
 				}
 				text := []string{"text"}
 				first := run("a", cache, 10, text, false)
 				coldCalls := tei.count()
-				if coldCalls == 0 || len(first) == 0 || first[0] != "T009" {
+				if coldCalls == 0 || len(first) == 0 || first[0].SegmentID != "T009" {
 					t.Fatalf("cold ranking %v and %d calls; want reranked T009 first", first, coldCalls)
+				}
+				tei.mu.Lock()
+				firstDoc := tei.requests[0][0]
+				tei.mu.Unlock()
+				if !strings.Contains(firstDoc, "[LOCATION] Harbour") || !strings.Contains(firstDoc, "Coastal rail") {
+					t.Fatalf("composition fixture did not exercise the metadata header and focused snippet: %q", firstDoc)
 				}
 				if warm := run("a", cache, 10, text, false); !slices.Equal(warm, first) || tei.count() != coldCalls {
 					t.Fatalf("warm ranking %v and %d calls; want %v and %d", warm, tei.count(), first, coldCalls)
 				}
 				partial := run("a", cache, 12, text, false)
-				if tei.count() != coldCalls+1 || !slices.Equal(tei.ids(coldCalls), []string{"T010", "T011"}) {
-					t.Fatalf("partial hit must send only T010 and T011, got %d calls", tei.count()-coldCalls)
+				var missed []string
+				for call := coldCalls; call < tei.count(); call++ {
+					missed = append(missed, tei.ids(call)...)
 				}
-				if uncached := run("a", "", 12, text, false); !slices.Equal(partial, uncached) {
-					t.Fatalf("partial hit ranking %v differs from uncached ranking %v", partial, uncached)
+				slices.Sort(missed)
+				if !slices.Equal(missed, []string{"T010", "T011"}) {
+					t.Fatalf("partial hit must send only T010 and T011, sent %v", missed)
+				}
+				beforeUncached := tei.count()
+				if uncached := run("a", "", 12, text, false); !slices.Equal(partial, uncached) || tei.count() == beforeUncached {
+					t.Fatalf("partial and uncached rankings %v and %v; uncached calls = %d", partial, uncached, tei.count()-beforeUncached)
 				}
 				for _, org := range []string{"b", "", ""} {
 					prev := tei.count()
@@ -70,7 +107,7 @@ func TestRerankCacheThroughSearch(t *testing.T) {
 						n = 1
 					}
 					without := run("a", "", n, scope, true)
-					if with := run("a", cache, n, scope, true); !slices.Contains(with, "photo") || !slices.Equal(with, without) || tei.count() != prev {
+					if with := run("a", cache, n, scope, true); !slices.ContainsFunc(with, func(hit quivrplugin.RankedHit) bool { return hit.SegmentID == "photo" }) || !slices.Equal(with, without) || tei.count() != prev {
 						t.Fatalf("scope %v ranked %v with cache versus %v without cache, rerank calls %d", scope, with, without, tei.count()-prev)
 					}
 				}
@@ -105,7 +142,7 @@ func TestMixedRawResponseUsesLogOddsAcrossBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := scores.logitSpace(); !reflect.DeepEqual(got, []float64{math.Log(3), 0}) {
+	if got := scores.logitSpace(); !slices.Equal(got, []float64{math.Log(3), 0}) {
 		t.Fatalf("mixed raw scores = %v; want log-odds for every document", got)
 	}
 }

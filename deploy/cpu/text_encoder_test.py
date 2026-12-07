@@ -4,10 +4,12 @@ Run from the repository root: python3 -m unittest deploy.cpu.text_encoder_test
 """
 import base64
 import http.client
+import io
 import json
 import struct
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 from deploy.cpu import text_encoder
 
@@ -73,6 +75,24 @@ class EncodingFormatTest(unittest.TestCase):
             status, body = self.embed(encoding_format=value)
             self.assertEqual(status, 400, value)
             self.assertEqual(body['error']['code'], 'invalid_request')
+
+
+class HeaderDeadlineTest(unittest.TestCase):
+    def test_partial_socket_reads_share_one_deadline(self):
+        connection = Mock()
+
+        def recv_into(buffer):
+            buffer[:1] = b'x'
+            return 1
+
+        connection.recv_into.side_effect = recv_into
+        with patch.object(text_encoder.time, 'monotonic', side_effect=[1, 5, 11]):
+            with io.BufferedReader(text_encoder.HeaderReader(connection, 10)) as reader:
+                with self.assertRaises(TimeoutError):
+                    reader.readline(65537)
+
+        self.assertEqual([call.args for call in connection.settimeout.call_args_list], [(9,), (5,)])
+        self.assertEqual(connection.recv_into.call_count, 2)
 
 
 if __name__ == '__main__':
