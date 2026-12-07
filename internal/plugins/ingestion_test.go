@@ -232,12 +232,9 @@ func TestSegmentAndEmbedSinglePassFloat32Validation(t *testing.T) {
 	}
 
 	valid := []byte(`{"segments":[{"part_key":"body","start":0,"end":11,"vectors":{"acme.embedder.small":[0.25,-0.5,0.75,0.125]}}]}`)
-	if issues := plugins.CheckSegmentAndEmbedOutput(valid, view, manifest); len(issues) != 0 {
-		t.Fatalf("valid response rejected: %+v", issues)
-	}
-	ans, err := plugins.DecodeSegmentAndEmbed(valid)
-	if err != nil {
-		t.Fatalf("DecodeSegmentAndEmbed: %v", err)
+	ans, issues := plugins.CheckAndDecodeSegmentAndEmbed(valid, view, manifest)
+	if len(issues) != 0 || len(ans.Segments) != 1 {
+		t.Fatalf("valid response: segments=%d issues=%+v", len(ans.Segments), issues)
 	}
 	gotVec := ans.Segments[0].Vectors["acme.embedder.small"]
 	wantVec := []float32{0.25, -0.5, 0.75, 0.125}
@@ -296,7 +293,10 @@ func TestSegmentAndEmbedSinglePassFloat32Validation(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			issues := plugins.CheckSegmentAndEmbedOutput([]byte(tc.raw), view, manifest)
+			ans, issues := plugins.CheckAndDecodeSegmentAndEmbed([]byte(tc.raw), view, manifest)
+			if len(ans.Segments) != 0 {
+				t.Fatal("invalid response exposed decoded segments")
+			}
 			if len(issues) == 0 {
 				t.Fatalf("expected issue %s, got none", tc.code)
 			}

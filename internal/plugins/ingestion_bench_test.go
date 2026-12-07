@@ -121,19 +121,14 @@ func BenchmarkCheckAndDecodeSegmentAndEmbed768(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		issues := plugins.CheckSegmentAndEmbedOutput(raw, view, manifest)
-		if len(issues) > 0 {
-			b.Fatalf("unexpected issues: %+v", issues)
-		}
-		ans, err := plugins.DecodeSegmentAndEmbed(raw)
-		if err != nil || len(ans.Segments) != 16 {
-			b.Fatalf("unexpected decode result: len=%d err=%v", len(ans.Segments), err)
+		ans, issues := plugins.CheckAndDecodeSegmentAndEmbed(raw, view, manifest)
+		if len(issues) > 0 || len(ans.Segments) != 16 {
+			b.Fatalf("unexpected result: len=%d issues=%+v", len(ans.Segments), issues)
 		}
 		for _, seg := range ans.Segments {
 			for _, vec := range seg.Vectors {
-				f32 := plugins.Float32s(vec)
-				if len(f32) != 768 {
-					b.Fatalf("unexpected vector length %d", len(f32))
+				if len(vec) != 768 {
+					b.Fatalf("unexpected vector length %d", len(vec))
 				}
 			}
 		}

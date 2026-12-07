@@ -256,10 +256,12 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 		return nil, err
 	}
 	view := plugins.IngestionRequestView{Parts: parts, BlobParts: blobParts, Spaces: ids}
-	m := &i.Pin.Manifest
+	var answer plugins.IngestionAnswer
 	started := time.Now()
-	result, err := call.Invoke(ctx, i.Pin, call.SegmentAndEmbed, call.Bytes(body), func(ctx context.Context, b []byte) []plugins.Issue {
-		return plugins.CheckSegmentAndEmbedOutput(b, view, m)
+	result, err := call.Invoke(ctx, i.Pin, call.SegmentAndEmbed, call.Bytes(body), func(_ context.Context, b []byte) []plugins.Issue {
+		var issues []plugins.Issue
+		answer, issues = plugins.CheckAndDecodeSegmentAndEmbed(b, view, &i.Pin.Manifest)
+		return issues
 	}, nil)
 	observe(i.Pin, org, OpSegmentAndEmbed, started, result, err)
 	if err != nil {
@@ -268,15 +270,11 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 		}
 		return nil, err
 	}
-	answer, err := plugins.DecodeSegmentAndEmbed(result.Body)
-	if err != nil {
-		return nil, i.refused("%s@%s answered segments the engine cannot read: %v", m.ID, m.Version, err)
-	}
 	out := make([]processing.PluginSegment, len(answer.Segments))
 	for n, s := range answer.Segments {
-		vectors := map[string][]float32{}
+		vectors := make(map[string][]float32, len(s.Vectors))
 		for id, vector := range s.Vectors {
-			vectors[byID[id]] = plugins.Float32s(vector)
+			vectors[byID[id]] = vector
 		}
 		ranges := make([]content.SourceRange, len(s.SourceRanges))
 		for k, r := range s.SourceRanges {
