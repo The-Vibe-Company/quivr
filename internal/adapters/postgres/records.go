@@ -3,8 +3,11 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -259,6 +262,13 @@ func (s RecordStore) CountRecords(ctx context.Context, org, corpusID string, q c
 // withdrawn, quarantined and inaccessible targets all resolve to "unavailable"
 // with no target IDs.
 func (s RecordStore) Resolve(ctx context.Context, scope corpus.Scope, relations []content.Relation) ([]content.ResolvedRelation, error) {
+	if err := checkRelationTargets(scope, relations); err != nil {
+		return nil, err
+	}
+	return s.resolve(ctx, scope, relations)
+}
+
+func (s RecordStore) resolve(ctx context.Context, scope corpus.Scope, relations []content.Relation) ([]content.ResolvedRelation, error) {
 	resolved := make([]content.ResolvedRelation, len(relations))
 	var corpora, namespaces, keys []string
 	var positions []int32
@@ -302,7 +312,42 @@ func (s RecordStore) Resolve(ctx context.Context, scope corpus.Scope, relations 
 	return resolved, nil
 }
 
-// ResolveBatch accepts Relations from multiple Versions in one lookup.
-func (s RecordStore) ResolveBatch(ctx context.Context, scope corpus.Scope, relations []content.Relation) ([]content.ResolvedRelation, error) {
-	return s.Resolve(ctx, scope, relations)
+// ResolveBatch shares the query across Versions while keeping an unencodable
+// target's failure local to its Version.
+func (s RecordStore) ResolveBatch(ctx context.Context, scope corpus.Scope, groups [][]content.Relation) ([]content.RelationRead, error) {
+	var relations []content.Relation
+	out := make([]content.RelationRead, len(groups))
+	for i, group := range groups {
+		out[i].Err = checkRelationTargets(scope, group)
+		if out[i].Err == nil {
+			relations = append(relations, group...)
+		}
+	}
+	resolved, err := s.resolve(ctx, scope, relations)
+	if err != nil {
+		return nil, err
+	}
+	for i, group := range groups {
+		if out[i].Err == nil {
+			n := len(group)
+			out[i].Relations = resolved[:n:n]
+			resolved = resolved[n:]
+		}
+	}
+	return out, nil
+}
+
+func checkRelationTargets(scope corpus.Scope, relations []content.Relation) error {
+	for _, r := range relations {
+		target := r.Target
+		if !scope.Contains(target.CorpusID) {
+			continue
+		}
+		for _, field := range [...]string{target.CorpusID, target.Namespace, target.RecordKey} {
+			if !utf8.ValidString(field) || strings.IndexByte(field, 0) >= 0 {
+				return errors.New("relation target cannot be encoded as PostgreSQL text")
+			}
+		}
+	}
+	return nil
 }

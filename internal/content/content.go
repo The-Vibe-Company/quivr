@@ -398,8 +398,14 @@ type lookupRecordReader interface {
 	LookupRecordsByID(ctx context.Context, corpora corpus.Store, org string, ids []string) (map[string]Record, map[string]error, error)
 }
 
+// RelationRead is the resolved view or error for one Version's Relations.
+type RelationRead struct {
+	Relations []ResolvedRelation
+	Err       error
+}
+
 type batchRelationResolver interface {
-	ResolveBatch(context.Context, corpus.Scope, []Relation) ([]ResolvedRelation, error)
+	ResolveBatch(context.Context, corpus.Scope, [][]Relation) ([]RelationRead, error)
 }
 
 // VersionRef names one Version of one Record.
@@ -1114,19 +1120,19 @@ func (s Service) Lookup(ctx context.Context, scope corpus.Scope, entries []Looku
 }
 
 func resolveLookupRelations(ctx context.Context, scope corpus.Scope, batch batchRelationResolver, refs []VersionRef, versions map[VersionRef]*lookupRead[Version]) {
-	var sources []Relation
+	var sources [][]Relation
 	var related []*lookupRead[Version]
 	for _, ref := range refs {
 		read := versions[ref]
 		if read.err == nil && len(read.value.Manifest.Relations) > 0 {
-			sources = append(sources, read.value.Manifest.Relations...)
+			sources = append(sources, read.value.Manifest.Relations)
 			related = append(related, read)
 		}
 	}
 	if len(sources) == 0 {
 		return
 	}
-	var resolved []ResolvedRelation
+	var resolved []RelationRead
 	var err error
 	func() {
 		defer recoverLookupRead(ctx, "relations batch", &err)
@@ -1135,12 +1141,18 @@ func resolveLookupRelations(ctx context.Context, scope corpus.Scope, batch batch
 			err = errors.New("relation resolution incomplete")
 		}
 	}()
-	for _, read := range related {
+	for i, read := range related {
 		read.err = err
-		if err == nil {
-			n := len(read.value.Manifest.Relations)
-			read.value.Relations = resolved[:n:n]
-			resolved = resolved[n:]
+		if err != nil {
+			continue
+		}
+		read.err = resolved[i].Err
+		if read.err == nil {
+			if len(resolved[i].Relations) != len(sources[i]) {
+				read.err = errors.New("relation resolution incomplete")
+				continue
+			}
+			read.value.Relations = resolved[i].Relations
 		}
 	}
 }

@@ -244,6 +244,7 @@ func TestLookupMatchesSingleReads(t *testing.T) {
 	if _, err := pool.Exec(ctx, "UPDATE corpora SET archived=true WHERE organization=$1 AND id=$2", f.org, f.corpusID); err != nil {
 		t.Fatal(err)
 	}
+	service.BlobCache = content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)
 	before := f.objects.reads.Load()
 	scope := corpus.Scope{Organization: f.org, Actions: []string{"content:read"}, Corpora: []string{f.corpusID}}
 	for i, got := range service.Lookup(ctx, scope, entries) {
@@ -341,6 +342,15 @@ func TestAuthorizeAndRouteMatchesSingleReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pinned := "route-" + f.org
+	if _, err := pool.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version)
+ VALUES($1,'pinned-collection','fixture-profile')`, pinned); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id)
+ VALUES($1,$2,$3)`, f.org, other.ID, pinned); err != nil {
+		t.Fatal(err)
+	}
 	ids := []string{other.ID, f.corpusID}
 	before, acquires := statements.n.Load(), pool.Stat().AcquireCount()
 	got, routeErrs, err := router.AuthorizeAndRoute(ctx, scope, ids)
@@ -349,6 +359,9 @@ func TestAuthorizeAndRouteMatchesSingleReads(t *testing.T) {
 	}
 	if statements.n.Load()-before != 1 || pool.Stat().AcquireCount()-acquires != 1 {
 		t.Fatalf("routing sent %d statements with %d acquisitions", statements.n.Load()-before, pool.Stat().AcquireCount()-acquires)
+	}
+	if got[0].ID != pinned || got[1].ID == pinned {
+		t.Fatalf("want the pinned generation only for the first Corpus, got %+v", got)
 	}
 	for i, id := range ids {
 		want, err := router.Generation(ctx, f.org, id)

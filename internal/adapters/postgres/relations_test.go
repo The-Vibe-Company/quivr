@@ -82,6 +82,27 @@ func TestRelationResolutionEligibilityGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	assert(t, "available")
+	invalid := relation
+	invalid.Target.RecordKey = "invalid\x00key"
+	groups := [][]content.Relation{{relation}, {relation, invalid}, {relation, relation}}
+	batch, err := store.ResolveBatch(ctx, scope, groups)
+	if err != nil || len(batch) != len(groups) {
+		t.Fatalf("batched relation groups: %+v (%v)", batch, err)
+	}
+	if batch[1].Err == nil || len(batch[1].Relations) != 0 {
+		t.Fatalf("invalid target should fail its entire group: %+v", batch[1])
+	}
+	for _, i := range []int{0, 2} {
+		if batch[i].Err != nil || len(batch[i].Relations) != len(groups[i]) {
+			t.Fatalf("valid group %d: %+v", i, batch[i])
+		}
+		for _, got := range batch[i].Relations {
+			if got.Status != "available" || got.TargetVersionID != work.VersionID || got.TargetRecordID != work.RecordID {
+				t.Fatalf("valid group %d lost its target: %+v", i, got)
+			}
+		}
+	}
+
 	if _, err = pool.Exec(ctx, `UPDATE record_versions SET quarantined=true WHERE organization=$1 AND id=$2`, scope.Organization, work.VersionID); err != nil {
 		t.Fatal(err)
 	}

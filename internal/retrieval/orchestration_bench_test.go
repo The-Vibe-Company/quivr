@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -224,6 +225,43 @@ func TestControlPlaneFanOut(t *testing.T) {
 			})
 		}
 	})
+}
+
+type batchedControlPlane struct {
+	*latentControlPlane
+	batches int
+}
+
+func (c *batchedControlPlane) AuthorizeAndRoute(_ context.Context, _ corpus.Scope, ids []string) ([]content.Generation, []error, error) {
+	c.batches++
+	generations := make([]content.Generation, len(ids))
+	for i, id := range ids {
+		generations[i] = c.generation(id)
+	}
+	return generations, make([]error, len(ids)), nil
+}
+
+func TestSearchBatchRoutingPreservesRankerInputs(t *testing.T) {
+	cp := &latentControlPlane{evaluation: true}
+	q := retrieval.Request{Query: "lanterne", CorpusIDs: []string{"c2", "c1", "c0"}}
+	separateRanker := &scriptedRanker{answer: passthrough}
+	if _, err := controlPlaneService(cp, separateRanker).Search(t.Context(), searchScope, q); err != nil {
+		t.Fatal(err)
+	}
+	batchRanker := &scriptedRanker{answer: passthrough}
+	batchCP := &batchedControlPlane{latentControlPlane: &latentControlPlane{evaluation: true}}
+	s := controlPlaneService(batchCP.latentControlPlane, batchRanker)
+	s.Routing = batchCP
+	if _, err := s.Search(t.Context(), searchScope, q); err != nil {
+		t.Fatal(err)
+	}
+	if batchCP.batches != 1 || batchCP.authorizations.Load() != 0 || batchCP.generations.Load() != 0 {
+		t.Fatalf("batch routing made %d batched, %d authorization and %d generation calls", batchCP.batches, batchCP.authorizations.Load(), batchCP.generations.Load())
+	}
+	if len(batchRanker.sent) == 0 || !reflect.DeepEqual(batchRanker.sent[0].Spaces, separateRanker.sent[0].Spaces) ||
+		!slices.Equal(batchRanker.sent[0].Scope.CorpusIDs, q.CorpusIDs) {
+		t.Fatalf("batch routing changed the ordered Corpus and space inputs to the ranker: %+v", batchRanker.sent)
+	}
 }
 
 // principalProjection records the principals each keyword query ran under.
