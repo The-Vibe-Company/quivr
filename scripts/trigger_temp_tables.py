@@ -11,6 +11,7 @@ def function_declarations(sql):
     # scanner treats as single tokens even when they contain semicolons.
     tokens = [token for token in scan(sql) if token.name not in ('SQL_COMMENT', 'C_COMMENT')]
     names = [token.name for token in tokens]
+    sql_bytes = sql.encode('utf-8')
     for index, name in enumerate(names):
         if name != 'CREATE' or (names[index + 1:index + 2] != ['FUNCTION']
                                 and names[index + 1:index + 4] != ['OR', 'REPLACE', 'FUNCTION']):
@@ -20,10 +21,14 @@ def function_declarations(sql):
         if not any(names[pos] == 'AS' and names[pos + 1] in ('SCONST', 'USCONST')
                    for pos in range(index + 1, end - 1)):
             continue
-        # pglast.scan on str reports character offsets, including for UTF-8 input.
+        # The Python scanner converts PostgreSQL's byte offsets to character
+        # indices. Translate back before slicing the UTF-8 source bytes.
         start = tokens[index].start
         stop = tokens[end].start if end < len(tokens) else len(sql)
-        yield parse_sql(sql[start:stop])[0].stmt
+        if len(sql_bytes) != len(sql):
+            start = len(sql[:start].encode('utf-8'))
+            stop = len(sql[:stop].encode('utf-8'))
+        yield parse_sql(sql_bytes[start:stop].decode('utf-8'))[0].stmt
 
 
 def creates_temp_table(body):

@@ -10,7 +10,8 @@ class TriggerTempTableTest(unittest.TestCase):
         fixtures = {
             'scripts/staging.sql': r"""
                 \set ON_ERROR_STOP on
-                SELECT :'setting', 'é漢';
+                SELECT :'setting';
+                -- Étape de préparation
                 CREATE OR REPLACE FUNCTION public.stage() RETURNS pg_catalog.trigger
                 LANGUAGE plpgsql AS $stage$
                 BEGIN
@@ -21,6 +22,7 @@ class TriggerTempTableTest(unittest.TestCase):
                 $stage$;
             """,
             'migrations/001_fixture.sql': """
+                -- Vérification du DDL
                 CREATE FUNCTION on_ddl() RETURNS event_trigger
                 LANGUAGE plpgsql AS 'BEGIN CREATE TEMP TABLE scratch AS SELECT 1; END';
 
