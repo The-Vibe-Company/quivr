@@ -9,6 +9,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"time"
 	"weak"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -344,7 +345,9 @@ func (s EmbeddingStore) SaveEmbeddingGroupID(ctx context.Context, f content.Embe
 	// before returning the connection to the pool on any unsuccessful save.
 	defer func() {
 		if conn.Conn().PgConn().TxStatus() != 'I' {
-			_, _ = conn.Exec(ctx, "rollback")
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			_, _ = conn.Exec(cleanup, "rollback")
 		}
 	}()
 

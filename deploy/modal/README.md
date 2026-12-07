@@ -82,16 +82,16 @@ INFERENCE_MIN_CONTAINERS=1 INFERENCE_MAX_CONTAINERS=1 RERANKER_MODEL=Qwen/Qwen3-
   MM_RERANKER_MODEL=Qwen/Qwen3-VL-Reranker-2B MM_PREFIX_CACHE=0 MM_IMAGE_MAX_EDGE=320 modal deploy deploy/modal/inference_h100.py
 ```
 
-Set `INFERENCE_GPU` at deploy time to `H100` (default), `L40S`, `A100-40GB`, or `L4`.
-The service accepts one device and at most one GPU container. `/health` reports the configured SKU
-as `gpu` without waking it. FA3 requires H100. Text FP8 requires H100, L40S, or L4.
+Set `INFERENCE_GPU` to `H100` (default), `L40S`, `A100-40GB`, or `L4`. The service runs at most one GPU container with one device.
+`/health` reports the configured SKU as `gpu` without waking it. FA3 requires H100. Text FP8 requires H100, L40S, or L4.
 Use 320 px for speed or the 512 px default for more captionless detail (range 256–1024 px).
-On one H100 80 GB (torch 2.8, torchao 0.13), compiled 4B BF16 took 70.6 ms at K=20 (0 NaNs, Spearman 0.9998).
-The bakeoff recorded 13.0 GB with all three models loaded. Budget about 16–19 GB for the full runtime.
+The live four-way H100 A/B (OpenBoard #30853) measured **1.94×** and **1.90×** faster warm end-to-end p50
+for EN K=20 and K=50, and **1.25×** for long FR K=50, with BF16 + SDPA + `RERANKER_COMPILE=1` versus eager.
+It measured Spearman 0.99965, 99% mean top-10 overlap, ~33 s cold start, and ~10.9 GiB peak allocated VRAM
+with `google/embeddinggemma-2` co-located on one H100. The code default is `RERANKER_COMPILE=0`. Budget 16–19 GB with all three models.
 Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
 
-See the [CPU preparation benchmark](benchmark_reranker_prepare.py) and
-[isolated H100 score comparison](benchmark_reranker_scores.py) for packed reranking and FP8 evaluation.
+See the [CPU preparation benchmark](benchmark_reranker_prepare.py) and [isolated H100 score comparison](benchmark_reranker_scores.py).
 
 For shared search and ingestion traffic, deploy the gateway with
 `INFERENCE_PRIORITIZE_SEARCH=1` to send paired embeddings and marked ingestion

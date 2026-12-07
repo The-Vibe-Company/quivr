@@ -2,9 +2,15 @@ package plugin
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 )
+
+var errRerankFlightAborted = errors.New("shared reranker request aborted")
 
 type rerankFlightKey struct {
 	pairKey
@@ -60,17 +66,22 @@ func (f *rerankFlights) join(
 			timeout = defaultRerankTimeoutMS
 		}
 		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(timeout)*time.Millisecond)
-		call = &rerankFlight{done: make(chan struct{}), cancel: cancel}
+		call = &rerankFlight{done: make(chan struct{}), cancel: cancel, err: errRerankFlightAborted}
 		f.active[key] = call
 		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("shared reranker request panicked", "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+				}
+				cancel()
+				f.mu.Lock()
+				if f.active[key] == call {
+					delete(f.active, key)
+				}
+				close(call.done)
+				f.mu.Unlock()
+			}()
 			call.scores, call.err = send(workCtx)
-			cancel()
-			f.mu.Lock()
-			if f.active[key] == call {
-				delete(f.active, key)
-			}
-			close(call.done)
-			f.mu.Unlock()
 		}()
 	}
 	call.waiters++

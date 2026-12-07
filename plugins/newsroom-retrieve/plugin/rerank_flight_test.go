@@ -150,6 +150,37 @@ func testConcurrentRerankMisses(t *testing.T, cacheEnabled bool) {
 
 func sameFloatBits(a, b float64) bool { return math.Float64bits(a) == math.Float64bits(b) }
 
+func TestRerankFlightPanicReleasesWaitersAndAllowsRetry(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	var flights rerankFlights
+	key := rerankFlightKey{timeoutMS: int(time.Minute / time.Millisecond)}
+	work := make(chan context.Context, 1)
+	release := make(chan struct{})
+	leader, _ := flights.join(ctx, key, func(workCtx context.Context) (rerankScores, error) {
+		work <- workCtx
+		<-release
+		panic("upstream panic")
+	})
+	retry := func(context.Context) (rerankScores, error) { return rerankScores{Prob: []float64{0.75}}, nil }
+	waiter, started := flights.join(ctx, key, retry)
+	close(release)
+	if started {
+		t.Fatal("waiter started a second upstream request")
+	}
+	for _, call := range []*rerankFlight{leader, waiter} {
+		if _, err := flights.wait(ctx, key, call); !errors.Is(err, errRerankFlightAborted) {
+			t.Fatalf("panicked flight returned %v, want an aborted request", err)
+		}
+	}
+	if workCtx := <-work; !errors.Is(workCtx.Err(), context.Canceled) {
+		t.Fatalf("panicked flight left transport active: %v", workCtx.Err())
+	}
+	if scores, started, err := flights.score(ctx, key, retry); !started || err != nil || !slices.Equal(scores.Prob, []float64{0.75}) {
+		t.Fatalf("retry returned %+v, started=%t, err=%v", scores, started, err)
+	}
+}
+
 func TestAbandonedRerankFlightCancelsUpstreamAndAllowsRetry(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
