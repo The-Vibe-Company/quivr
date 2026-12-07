@@ -109,6 +109,8 @@ class Tokenizer:
             ids = [1] + ids + [2]
             offsets = [[0, 0]] + offsets + [[0, 0]]
         return _Enc(ids, offsets)
+    def encode_batch(self, texts, add_special_tokens=False):
+        return [self.encode(text, add_special_tokens) for text in texts]
 `
 	if err := os.WriteFile(stubMod, []byte(stubSource), 0600); err != nil {
 		tb.Fatal(err)

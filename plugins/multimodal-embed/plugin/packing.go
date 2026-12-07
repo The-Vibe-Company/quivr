@@ -104,7 +104,7 @@ func tokenInputJSONSize(in tokenInput) int {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		switch {
 		case r == utf8.RuneError && size == 1:
-			n += 3 // encoding/json emits literal UTF-8 U+FFFD (3 bytes)
+			n += 6 // encoding/json escapes each invalid byte as \ufffd
 		case r == '\u2028' || r == '\u2029':
 			n += 6
 		default:

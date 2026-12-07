@@ -14,11 +14,14 @@ import (
 	"image/png"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
+	xdraw "golang.org/x/image/draw"
 	// Registers the WebP decoder with image.Decode, so WebP crops are cut
 	// from real pixels instead of repeating the full frame.
 	_ "golang.org/x/image/webp"
@@ -407,13 +410,10 @@ func (b *jpegCropBuffer) WriteByte(v byte) error {
 func (*jpegCropBuffer) Flush() error { return nil }
 
 // cropImageBytes extracts a normalized sub-region from a decoded, upright
-// JPEG/PNG/WebP image and re-encodes it (PNG stays PNG, anything else becomes
-// JPEG). If decoding failed (corrupt bytes) or the crop cannot be encoded
-// within maxImageBytes, it falls back to raw bytes.
-func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType string, crop imageCropSpec) ([]byte, string) {
-	if decoded == nil {
-		return raw, mediaType
-	}
+// JPEG/PNG/WebP image, caps its long edge, and re-encodes it (PNG stays PNG,
+// anything else becomes JPEG). If the crop cannot be encoded within
+// maxImageBytes, it falls back to raw bytes.
+func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType string, crop imageCropSpec, maxEdge int) ([]byte, string) {
 	bounds := decoded.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w < 2 || h < 2 {
@@ -436,10 +436,17 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 	}
 	rect := image.Rect(x0, y0, x1, y1)
 	var cropped image.Image
-	if si, ok := decoded.(subImager); ok {
+	if edge := max(rect.Dx(), rect.Dy()); edge > maxEdge {
+		width := max(1, int(math.RoundToEven(float64(rect.Dx()*maxEdge)/float64(edge))))
+		height := max(1, int(math.RoundToEven(float64(rect.Dy()*maxEdge)/float64(edge))))
+		dst := image.NewRGBA(image.Rect(0, 0, width, height))
+		// The provider also uses bicubic downsampling on upright RGB pixels.
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), decoded, rect, draw.Src, nil)
+		cropped = dst
+	} else if si, ok := decoded.(subImager); ok {
 		cropped = si.SubImage(rect)
 	} else {
-		dst := image.NewRGBA(image.Rect(0, 0, x1-x0, y1-y0))
+		dst := image.NewRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
 		draw.Draw(dst, dst.Bounds(), decoded, rect.Min, draw.Src)
 		cropped = dst
 	}
@@ -452,7 +459,7 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 	}
 	// Estimate initial capacity from the original's compressed bytes per
 	// pixel. Cap the estimate since detail can vary across crops.
-	area := int64(rect.Dx()) * int64(rect.Dy())
+	area := int64(cropped.Bounds().Dx()) * int64(cropped.Bounds().Dy())
 	sourceArea := int64(w) * int64(h)
 	capacity := min(256<<10, 1024+int(int64(len(raw))*area/sourceArea))
 	buf := make(jpegCropBuffer, 0, capacity)
@@ -460,6 +467,24 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 		return raw, mediaType
 	}
 	return buf, "image/jpeg"
+}
+
+// encodeImageCrops shares read-only decoded pixels across the requested crops.
+func encodeImageCrops(decoded image.Image, format string, raw []byte, mediaType string, crops []imageCropSpec, maxEdge int) []imageInput {
+	out := make([]imageInput, len(crops))
+	var workers sync.WaitGroup
+	encode := func(n int, crop imageCropSpec) {
+		out[n].data, out[n].mediaType = cropImageBytes(decoded, format, raw, mediaType, crop, maxEdge)
+	}
+	for n, crop := range crops {
+		if n == len(crops)-1 {
+			encode(n, crop)
+		} else {
+			workers.Go(func() { encode(n, crop) })
+		}
+	}
+	workers.Wait()
+	return out
 }
 
 // embedImageSpecs returns one vector per image segment spec, reading each
@@ -503,18 +528,32 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		format string
 		err    error
 	}
-	type cropKey struct {
+	type cropSource struct {
 		digest    string
 		mediaType string
-		crop      imageCropSpec
 	}
-	type cropDerivative struct {
-		data      []byte
-		mediaType string
+	type cropSet struct {
+		regions []imageCropSpec
+		inputs  []imageInput
+	}
+	crops := map[cropSource]*cropSet{}
+	for _, idx := range missing {
+		spec := specs[idx]
+		if spec.crop == nil {
+			continue
+		}
+		key := cropSource{spec.bp.SHA256, spec.bp.MediaType}
+		set := crops[key]
+		if set == nil {
+			set = &cropSet{}
+			crops[key] = set
+		}
+		if !slices.Contains(set.regions, *spec.crop) {
+			set.regions = append(set.regions, *spec.crop)
+		}
 	}
 	rawBlobs := map[string][]byte{}
 	decodedBlobs := map[string]decodedImage{}
-	crops := map[cropKey]cropDerivative{}
 	warned := map[string]bool{}
 	readRaw := func(bp quivrplugin.IngestBlobPart) ([]byte, error) {
 		if data, ok := rawBlobs[bp.Key]; ok {
@@ -554,13 +593,11 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 					warned[spec.bp.Key] = true
 				}
 			} else {
-				// The declared type controls the encoding and the raw fallback.
-				key := cropKey{digest: digest, mediaType: mediaType, crop: *spec.crop}
-				derivative, ok := crops[key]
-				if !ok {
-					derivative.data, derivative.mediaType = cropImageBytes(dec.img, dec.format, raw, mediaType, *spec.crop)
-					crops[key] = derivative
+				set := crops[cropSource{digest, mediaType}]
+				if set.inputs == nil {
+					set.inputs = encodeImageCrops(dec.img, dec.format, raw, mediaType, set.regions, i.config.ImageMaxEdge)
 				}
+				derivative := set.inputs[slices.Index(set.regions, *spec.crop)]
 				data, mediaType = derivative.data, derivative.mediaType
 			}
 		}

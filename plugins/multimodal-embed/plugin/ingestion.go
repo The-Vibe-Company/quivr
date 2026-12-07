@@ -152,7 +152,7 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	inputs, costs := plan.inputs, plan.costs
 	vectors := make([][]float32, len(inputs))
 	keys := make([][32]byte, len(inputs))
-	missing := []int{}
+	var missing []int
 	for n, input := range inputs {
 		keys[n] = sha256.Sum256([]byte(req.OrganizationID + "\x00" + input))
 		vectors[n] = i.get(keys[n])
@@ -160,9 +160,18 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 			missing = append(missing, n)
 		}
 	}
+
+	type textCall struct {
+		indexes []int
+		inputs  []string
+		tokens  int
+		result  <-chan documentResult
+		err     error
+	}
+	var calls []textCall
 	for start := 0; start < len(missing); {
 		end, tokens := start, 0
-		batch := []string{}
+		var batch []string
 		for end < len(missing) && end-start < c.BatchSize {
 			idx := missing[end]
 			cost := costs[idx]
@@ -176,32 +185,11 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		if end == start {
 			return nil, quivrplugin.TerminalIngestError("segmentation_limit", "model input exceeds max_batch_tokens")
 		}
-		var v [][]float32
-		var err error
-		if c.BatchWaitMS == 0 {
-			v, err = i.provider.requestWithCost(ctx, batch, "document", []string{req.InvocationID}, false, &tokens)
-		} else {
-			v, err = i.documents.embed(ctx, req.OrganizationID, batch, tokens, req.InvocationID)
-		}
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				err = quivrplugin.RetryableIngestError("provider_unavailable", "document embedding cancelled")
-			}
-			var e *quivrplugin.IngestError
-			if errors.As(err, &e) {
-				if e.Retryable {
-					return nil, incompleteEmbedding(e, "document embedding is incomplete; completed batches are kept for retry")
-				}
-				return nil, e
-			}
-			return nil, err
-		}
-		for n, k := range missing[start:end] {
-			vectors[k] = v[n]
-			i.put(keys[k], v[n])
-		}
+		calls = append(calls, textCall{indexes: missing[start:end], inputs: batch, tokens: tokens})
 		start = end
 	}
+
+	var imageDone chan imageResult
 	if len(plan.visuals) > 0 {
 		visualSpecs := slices.Clone(plan.visuals)
 		// Use the current invocation's credentials. A stored plan has no
@@ -217,11 +205,74 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 				}
 			}
 		}
-		visual, err := i.embedImageSpecs(ctx, req, visualSpecs)
-		if err != nil {
+		// The caller can reuse its request after a text error. The image
+		// worker owns this copy and can publish even if nobody is waiting.
+		imageReq := *req
+		imageDone = make(chan imageResult, 1)
+		go func() {
+			visual, err := i.embedImageSpecs(ctx, &imageReq, visualSpecs)
+			imageDone <- imageResult{vectors: visual, err: err}
+		}()
+	}
+
+	// Submit in order with a bounded window. Collect in the same order so the
+	// first failed batch and the successfully cached prefix stay deterministic.
+	window := min(c.MaxConcurrentRequests, len(calls))
+	submitted := 0
+	for n := range calls {
+		for submitted < min(n+window, len(calls)) && (submitted == 0 || calls[submitted-1].err == nil) {
+			call := &calls[submitted]
+			if c.BatchWaitMS > 0 {
+				call.result, call.err = i.documents.submit(ctx, req.OrganizationID, call.inputs, req.InvocationID, call.tokens)
+			} else {
+				invocation := req.InvocationID
+				result := make(chan documentResult, 1)
+				call.result = result
+				run := func() {
+					vectors, err := i.provider.requestWithCost(ctx, call.inputs, "document", []string{invocation}, false, &call.tokens)
+					result <- documentResult{vectors: vectors, err: err}
+				}
+				if window == 1 {
+					run()
+				} else {
+					go run()
+				}
+			}
+			submitted++
+		}
+		call := calls[n]
+		out := documentResult{err: call.err}
+		if out.err == nil {
+			if c.BatchWaitMS > 0 {
+				out.vectors, out.err = awaitDocumentResult(ctx, call.result)
+			} else {
+				out = <-call.result
+			}
+		}
+		if err := out.err; err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				err = quivrplugin.RetryableIngestError("provider_unavailable", "document embedding cancelled")
+			}
+			var e *quivrplugin.IngestError
+			if errors.As(err, &e) {
+				if e.Retryable {
+					return nil, incompleteEmbedding(e, "document embedding is incomplete; completed batches are kept for retry")
+				}
+				return nil, e
+			}
 			return nil, err
 		}
-		vectors = append(vectors, visual...)
+		for n, k := range call.indexes {
+			vectors[k] = out.vectors[n]
+			i.put(keys[k], out.vectors[n])
+		}
+	}
+	if imageDone != nil {
+		out := <-imageDone
+		if out.err != nil {
+			return nil, out.err
+		}
+		vectors = append(vectors, out.vectors...)
 	}
 	segments := slices.Clone(plan.segments)
 	for n := range segments {
@@ -229,6 +280,7 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	}
 	return segments, nil
 }
+
 func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest) ([]float32, error) {
 	c := i.config
 	if req.Space != i.spaceID {

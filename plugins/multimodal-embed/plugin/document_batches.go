@@ -191,6 +191,10 @@ func (b *documentBatcher) embed(ctx context.Context, organization string, inputs
 	if err != nil {
 		return nil, err
 	}
+	return awaitDocumentResult(ctx, result)
+}
+
+func awaitDocumentResult(ctx context.Context, result <-chan documentResult) ([][]float32, error) {
 	select {
 	case out := <-result:
 		return out.vectors, out.err
