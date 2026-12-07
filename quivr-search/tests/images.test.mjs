@@ -4,6 +4,7 @@ import { once } from "node:events";
 import http from "node:http";
 import test from "node:test";
 import { createImages } from "../images.mjs";
+import { createRecordReads } from "../record-reads.mjs";
 
 const photoRecord = (id, corpus = "demo", extra = {}) => ({
   record_id: id,
@@ -211,6 +212,7 @@ test("POST /demo/images/search Text->Image sends modalities without include_medi
 
 test("POST /demo/images/search uses hydrated hit.media without include_media or extra version reads", async () => {
   let versionCalls = 0;
+  let hasCaption = true;
   const images = createImages({
     readable: async () => ["wires"],
     upstream: async (path, method, body) => {
@@ -226,10 +228,13 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
               {
                 record_id: "rec_match",
                 version_id: "ver_match",
-                corpus_id: "wires",
-                headline: "Similar harbor view",
-                caption: "Mooring lines in morning mist",
-                source: "Photo Pool",
+                source: { corpus_id: "wires", namespace: "Photo Pool" },
+                title: "Similar harbor view",
+                excerpt: { text: "A matching passage from another part." },
+                common_metadata: {
+                  caption: hasCaption ? "Mooring lines in morning mist" : undefined,
+                  published_at: "2030-01-02T00:00:00Z",
+                },
                 rank: 1,
                 score: 0.94,
                 modality: "image",
@@ -248,7 +253,21 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
         };
       }
       versionCalls++;
-      return { status: 404, data: {} };
+      assert.equal(path, "/v0/records/lookup");
+      return {
+        status: 200,
+        data: {
+          items: [{
+            version: {
+              version_id: "ver_match",
+              manifest: { parts: [
+                { key: "image", role: "image", content: { kind: "blob", blob_id: "blob_match", media_type: "image/jpeg" } },
+                { key: "caption", role: "caption", content: { kind: "text", text: "Full caption from the immutable version." } },
+              ] },
+            },
+          }],
+        },
+      };
     },
   });
 
@@ -260,7 +279,16 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
   assert.equal("thumbnail_url" in data.items[0].media, false);
   assert.equal("thumbnail_expires_at" in data.items[0].media, false);
   assert.equal(data.items[0].score, 0.94);
+  assert.equal(data.items[0].corpus_id, "wires");
+  assert.equal(data.items[0].source, "Photo Pool");
+  assert.equal(data.items[0].created_at, "2030-01-02T00:00:00Z");
+  assert.equal(data.items[0].caption, "Mooring lines in morning mist");
   assert.equal(data.timing.phases.encode, 35);
+
+  hasCaption = false;
+  const partial = await images.search({ query_blob_id: "blob_seed" });
+  assert.equal(versionCalls, 1);
+  assert.equal(partial.data.items[0].caption, "Full caption from the immutable version.");
 });
 
 test("GET /demo/images/feed legacy fallback pages past text-heavy pages and merges excluded corpora newest-first", async () => {
@@ -1011,9 +1039,11 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
   assert.equal(single.calls.length, 102, "search + refused lookup + 50 record GETs + 50 version GETs");
   assert.deepEqual(batchedSearch.items, singleSearch.items);
 
-  // Warm repeat search hits caches with zero lookup or record/version GETs.
+  // Warm legacy hits recheck live Record access without reading their Versions.
   await batched.images.search({ query: "first", limit: 50 });
-  assert.deepEqual(batched.calls.slice(2), ["POST /v0/search"]);
+  assert.deepEqual(batched.calls.slice(2), ["POST /v0/search", "POST /v0/records/lookup"]);
+  assert.equal(batched.lookups[1].items.length, 50);
+  assert.ok(batched.lookups[1].items.every((item) => !item.version_id));
 
   // 2. Cold feed batches 25 version reads into 1 POST /v0/records/lookup call.
   const feedEngine = makeEngine();
@@ -1021,8 +1051,13 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
   assert.deepEqual(feedEngine.calls, ["GET /v0/records", "POST /v0/records/lookup"]);
   assert.equal(feed.items.length, 25);
 
-  // 3. 405 is remembered (no repeated lookup probe on next search), while 503 is retried.
-  await single.images.search({ query: "second", limit: 50 });
+  // Older engines still recheck the Record, and reuse its Version after
+  // the independently fetched source and Version have been joined.
+  const beforeRepeat = single.calls.length;
+  await single.images.search({ query: "first", limit: 50 });
+  const repeat = single.calls.slice(beforeRepeat);
+  assert.equal(repeat.length, 51, "search and 50 Record checks");
+  assert.ok(!repeat.some((call) => call.includes("/versions/")));
   assert.equal(single.lookups.length, 1, "405 fallback must suppress lookup for retry window");
 
   const transient = makeEngine({ lookup: "503" });
@@ -1037,4 +1072,34 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
   assert.deepEqual(fenced.calls, ["POST /v0/search", "POST /v0/records/lookup"]);
   assert.equal(fencedSearch.items.length, 48);
   assert.ok(!fencedSearch.items.some((item) => item.record_id === "rec_02" || item.record_id === "rec_05"));
+});
+
+
+test("a corpus drop cancels only image pages that include the dropped corpus", async () => {
+  const archive = Promise.withResolvers();
+  const retained = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const records = createRecordReads();
+  let upstreamCalls = 0;
+  const images = createImages({
+    readable: async () => ["archive", "retained"],
+    records,
+    upstream: async (path) => {
+      if (++upstreamCalls === 2) started.resolve();
+      const ids = new URL(path, "http://fixture").searchParams.get("corpus_ids");
+      assert.ok(ids === "archive" || ids === "retained");
+      return ids === "archive" ? archive.promise : retained.promise;
+    },
+  });
+
+  const droppedPage = images.feed(new URLSearchParams({ corpora: "archive" }));
+  const retainedPage = images.feed(new URLSearchParams({ corpora: "retained" }));
+  await started.promise;
+  records.dropCorpora(new Set(["archive"]));
+  images.dropCorpora(["archive"]);
+  archive.resolve({ status: 200, data: { items: [photoRecord("photo", "archive")] } });
+  retained.resolve({ status: 200, data: { items: [] } });
+  await assert.rejects(droppedPage, { status: 409 });
+  assert.deepEqual((await retainedPage).corpora, ["retained"]);
+  assert.equal(upstreamCalls, 2, "the dropped listing must not trigger record/version hydration");
 });

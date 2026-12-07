@@ -214,3 +214,28 @@ test("an open record refreshes when the delayed wire lists a newer version", asy
   }
   await expect(title).toHaveText("Le port rouvre après inspection");
 });
+
+test("Explorer paints with stale counts while the refreshed corpus count is pending", async ({ page }) => {
+  const stats = gate();
+  await page.route((url) => url.pathname === "/demo/corpora", async (route) => {
+    const waiting = new URL(route.request().url()).searchParams.get("counts") === "wait";
+    if (waiting) await stats.pending;
+    await route.fulfill({ json: {
+      items: [
+        { corpus_id: "demo", name: "Espace démo", demo: true, common: [], own: [], documents: 1 },
+        { corpus_id: "wires", name: "Archive", demo: false, common: [], own: [], documents: waiting ? 15 : 12 },
+      ],
+      ...(!waiting ? { counts_refreshing: true } : {}),
+    } });
+  });
+  const refreshed = page.waitForResponse("**/demo/corpora?counts=wait");
+  try {
+    await page.goto("/?view=explorer");
+    await expect(page.getByText("Port reopens after three-day closure").first()).toBeVisible();
+    await expect(page.getByRole("group", { name: "Corpus" }).getByRole("button", { name: /Archive.*12/ })).toBeVisible();
+  } finally {
+    stats.release();
+  }
+  expect((await refreshed).ok()).toBe(true);
+  await expect(page.getByRole("group", { name: "Corpus" }).getByRole("button", { name: /Archive.*15/ })).toBeVisible();
+});

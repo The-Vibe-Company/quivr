@@ -6,16 +6,16 @@
 const NAME = "Espace démo";
 const MAX_PAGES = 50;
 const CONFIGURED_TTL_MS = 60_000;
-// How long a check that the demo corpus exists holds: the reads of one page
-// load share it.
-const CHECK_MS = 2000;
+const CHECK_MS = 30_000;
+const REFRESH_MS = 25_000;
+const RETRY_MS = 2_000;
 
 const failure = (status, message) => Object.assign(new Error(message), { status });
 
 export function demoCorpora({ upstream, configured = "", onDropped = () => {} }) {
   const entries = [...new Set(configured.split(",").map((entry) => entry.trim()).filter(Boolean))];
   let demo;
-  // The latest check that the demo corpus exists: { id, promise, at once done }.
+  // The last successful existence check and any refresh in flight.
   let checked;
   // The configured corpora found, and the lookup that refreshes them.
   let found = [];
@@ -66,6 +66,7 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
   function forget(id) {
     if (demo !== id) return;
     demo = undefined;
+    checked = undefined;
     // The configured corpora may be gone too: they are looked up again.
     if (expiresAt !== undefined) expiresAt = 0;
     lookup = undefined;
@@ -84,7 +85,7 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
       });
       if (response.status !== 201) throw failure(503, "La démo se prépare. Réessayez dans un instant.");
       demo = response.data.corpus_id;
-      checked = { id: demo, promise: Promise.resolve(true), at: Date.now() };
+      checked = { at: Date.now() };
       return demo;
     },
     /** The demo corpus first, then the configured ones; fresh looks the names up again. */
@@ -102,26 +103,40 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
       if (demo !== id) return this.readable();
       return [id, ...found.filter((other) => other !== id)];
     },
-    /**
-     * Whether the demo corpus is still there; a corpus the engine no longer
-     * has is forgotten. A check in progress, or done in the last CHECK_MS
-     * unless fresh, answers for it. An engine that does not answer keeps it.
-     */
+    /** Refresh during the last five seconds of freshness, then wait at expiry. */
     confirm({ fresh = false } = {}) {
       const id = demo;
       if (!id) return Promise.resolve(true);
-      if (checked?.id === id && (!checked.at || (!fresh && Date.now() - checked.at < CHECK_MS)))
-        return checked.promise;
-      const check = { id };
-      check.promise = upstream(`/v0/corpora/${encodeURIComponent(id)}`)
-        .then((response) => response.status !== 404, () => true)
-        .then((there) => {
-          check.at = Date.now();
-          if (!there) forget(id);
-          return there;
-        });
-      checked = check;
-      return check.promise;
+      const now = Date.now();
+      const check = checked;
+      const age = now - check.at;
+      const unavailable = () => failure(503, "La démo se prépare. Réessayez dans un instant.");
+      if (!fresh && age < REFRESH_MS) return Promise.resolve(true);
+      if (!fresh && !check.promise && now < check.retryAt)
+        return age >= CHECK_MS ? Promise.reject(unavailable()) : Promise.resolve(true);
+      check.promise ??= Promise.resolve()
+        .then(() => upstream(`/v0/corpora/${encodeURIComponent(id)}`))
+        .catch(() => null)
+        .then((response) => {
+          if (response?.status === 404) {
+            if (checked === check) forget(id);
+            return false;
+          }
+          if (response?.status === 200) {
+            check.at = Date.now();
+            check.retryAt = undefined;
+            return true;
+          }
+          // Preserve the identity on a transient failure and retry soon.
+          check.retryAt = Date.now() + RETRY_MS;
+          return null;
+        })
+        .finally(() => { check.promise = undefined; });
+      if (!fresh && age < CHECK_MS) return Promise.resolve(true);
+      return check.promise.then((there) => {
+        if (there === null && age >= CHECK_MS) throw unavailable();
+        return there ?? true;
+      });
     },
     /** The startup check: one line naming QUIVR_DEMO_CORPORA when an entry matches no corpus. */
     async check() {

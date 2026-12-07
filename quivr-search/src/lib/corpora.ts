@@ -25,6 +25,8 @@ export interface Corpus {
   own: Field[];
   /** How many documents it holds, when the engine could count them. */
   documents?: number;
+  has_images?: boolean;
+  has_images_until?: number;
 }
 
 /** The common fields of every corpus (quivr.metadata), by type, as the facade declares them. */
@@ -40,8 +42,8 @@ export const COMMON_TYPES: [string, FieldType][] = [
   ["metadata.place", "string_array"],
 ];
 
-export const fetchCorpora = (signal?: AbortSignal) =>
-  request<{ items: Corpus[] }>("/demo/corpora", undefined, signal);
+export const fetchCorpora = (signal?: AbortSignal, waitForCounts = false) =>
+  request<{ items: Corpus[]; counts_refreshing?: boolean }>(waitForCounts ? "/demo/corpora?counts=wait" : "/demo/corpora", undefined, signal, "GET", waitForCounts ? 40_000 : 20_000);
 
 const COMMON_LABELS: Record<string, string> = {
   "metadata.language": "Langue",

@@ -157,15 +157,55 @@ test("la galerie signale une page sans image et laisse afficher la suite", async
   await expect(emptyPage).toHaveCount(0);
 });
 
+test("the Lightbox reuses hover details, paints the thumbnail first and preloads a neighbor", async ({ page }) => {
+  await page.goto("/?view=explorer&modality=image");
+  await expect(cards(page)).toHaveCount(3);
+  const harbor = cards(page).filter({ hasText: "Harbor at dawn" });
+  const details = "**/demo/explore/records/rec_photo";
+  const previewPath = "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content";
+  let detailReads = 0;
+  await page.route(details, (route) => {
+    detailReads++;
+    return route.fallback();
+  });
+  let releasePreview!: () => void;
+  const delayedPreview = new Promise<void>((resolve) => { releasePreview = resolve; });
+  await page.route((url) => url.pathname === previewPath && url.searchParams.get("variant") === "preview", async (route) => {
+    await delayedPreview;
+    await route.fallback();
+  });
+  const warmed = page.waitForResponse(details);
+  const adjacent = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname !== previewPath && url.pathname.endsWith("/content") && url.searchParams.get("variant") === "preview";
+  });
+  const opener = harbor.getByRole("button", { name: "Ouvrir l’image : Harbor at dawn" });
+  const viewer = page.getByRole("dialog", { name: "Harbor at dawn" });
+  try {
+    await opener.hover();
+    await warmed;
+    await opener.click();
+    await expect(viewer.getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
+    await expect(viewer.locator(".img-lightbox-caption")).toHaveText("Fishing boats moored beside the northern pier.");
+    await expect(viewer.getByRole("img", { name: "Harbor at dawn" })).toHaveAttribute("src", /variant=thumbnail$/);
+    await adjacent;
+    expect(detailReads).toBe(1);
+  } finally {
+    releasePreview();
+  }
+  await expect(viewer.getByRole("img", { name: "Harbor at dawn" })).toHaveAttribute("src", /variant=preview$/);
+});
+
 test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvre la fiche", async ({ page }) => {
   await page.goto("/?view=explorer&modality=image");
   await expect(cards(page)).toHaveCount(3);
   const shown = await titles(page).allTextContents();
   expect([...shown].sort()).toEqual(["Basketball court at dusk", "Harbor at dawn", "Morning tram crossing the bridge"]);
 
-  // Lazy thumbnails, loaded, each keeping its own shape.
+  // The first tiles load eagerly and keep their own shape.
   const first = cards(page).first().locator("img");
-  await expect(first).toHaveAttribute("loading", "lazy");
+  await expect(first).toHaveAttribute("loading", "eager");
+  await expect(first).toHaveAttribute("fetchpriority", "high");
   await expect(first).toHaveAttribute("src", /\/parts\/image\/content\?variant=thumbnail$/);
   await expect.poll(() => first.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
 
@@ -174,11 +214,6 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
   await harbor.getByRole("button", { name: "Ouvrir l’image : Harbor at dawn" }).click();
   const viewer = page.getByRole("dialog", { name: "Harbor at dawn" });
   await expect(viewer.getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
-  await expect(viewer.locator(".img-lightbox-caption")).toHaveText("Fishing boats moored beside the northern pier.");
-  await expect(viewer.locator(".img-lightbox-stage img")).toHaveAttribute(
-    "src",
-    "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=preview",
-  );
   const exif = viewer.getByRole("region", { name: "EXIF / IPTC" });
   await expect(exif).toContainText("ExampleCam M5 · 50mm f/1.8");
   await expect(exif).toContainText("50 mm · f/2,8 · 1/250 s · ISO 400");

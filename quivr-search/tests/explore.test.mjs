@@ -109,9 +109,9 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
   assert.equal(ok.searches[1].body.profile, "deep");
   assert.deepEqual(ok.searches[1].body.corpus_ids, ["corpus_a", "corpus_b"]);
   assert.deepEqual(ok.searches[1].body.filter, { metadata: [filter] });
-  assert.equal(ok.searches[1].signal, signal);
-  assert.ok(ok.searches[0].timeout > 19000 && ok.searches[0].timeout <= 20000);
-  assert.ok(ok.searches[1].timeout > 19000 && ok.searches[1].timeout <= 20000);
+  assert.equal(ok.searches[1].signal.aborted, false);
+  assert.ok(ok.searches[0].timeout > 34000 && ok.searches[0].timeout <= 35000);
+  assert.ok(ok.searches[1].timeout > 34000 && ok.searches[1].timeout <= 35000);
   assert.deepEqual(page.items.map((i) => i.record_id ?? i.record?.record_id), ["rec-1"]);
   // A corpus the filter excluded was not searched, so it is not marked degraded.
   assert.deepEqual(page.retrieval_profile.degraded, [{ reason: "vectors_unavailable", corpus_ids: ["corpus_a"] }]);
@@ -435,7 +435,7 @@ test("Explorer page forwards abort signal and stops follow-up hydration when cli
     (error) => error.name === "AbortError",
   );
   assert.equal(seen[0].path, "/v0/search");
-  assert.equal(seen[0].signal, controller.signal);
+  assert.equal(seen[0].signal.aborted, true);
   // Aborting during the first record read prevents all remaining workers and queued records from starting.
   assert.equal(seen.filter((s) => s.path.startsWith("/v0/records/")).length, 1);
 });
@@ -631,8 +631,8 @@ const rows = (prefix, n, day) =>
 const imageOnly = JSON.stringify([{ field: "metadata.source_type", any_of: ["image"] }]);
 const idsOf = (page) => page.items.map((i) => i.record_id ?? i.record?.record_id);
 
-test("Explorer reads the engine within the raised bounds: 20 s for a search, 15 s for a page, a Record, a Version or a corpus", async () => {
-  assert.equal(SEARCH_TIMEOUT_MS, 20000);
+test("Explorer reads the engine within the raised bounds: 35 s for a search, 15 s for a page, a Record, a Version or a corpus", async () => {
+  assert.equal(SEARCH_TIMEOUT_MS, 35000);
   assert.equal(READ_TIMEOUT_MS, 15000);
   const calls = [];
   const explorer = createExplorer({
@@ -645,7 +645,7 @@ test("Explorer reads the engine within the raised bounds: 20 s for a search, 15 
   await explorer.page(new URLSearchParams());
   const timeouts = (match) => calls.filter((c) => match(c.path)).map((c) => c.timeout);
   const within = (list, bound) => list.length > 0 && list.every((ms) => ms > bound - 1000 && ms <= bound);
-  assert.ok(within(timeouts((p) => p === "/v0/search"), 20000));
+  assert.ok(within(timeouts((p) => p === "/v0/search"), 35000));
   assert.ok(within(timeouts((p) => p.startsWith("/v0/records?")), 15000));
   assert.ok(within(timeouts((p) => /^\/v0\/records\/[^/?]+$/.test(p)), 15000));
   assert.ok(within(timeouts((p) => p.includes("/versions/")), 15000));
@@ -769,7 +769,7 @@ test("Explorer search leaves out a corpus that refuses the modality filter", asy
   const searched = calls.filter((c) => c.path === "/v0/search").map((c) => c.body.corpus_ids.join(","));
   assert.deepEqual(searched.at(-1), "img_a,img_b");
   assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.body.profile === "fast"));
-  assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.timeout > 0 && c.timeout <= 20000));
+  assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.timeout > 0 && c.timeout <= 35000));
 
   // A transport timeout on one corpus during search fan-out excludes it as unavailable
   // while still returning hits from healthy corpora; if none answer, returns 503.
@@ -1417,7 +1417,7 @@ test("Explorer modality=image browse recovers images via bounded page-1 scan new
   assert.equal(page.next_cursor, undefined);
 });
 
-test("Explorer coalesces concurrent record/version fetches and reuses sources cached from browse", async () => {
+test("Explorer coalesces concurrent record/version fetches and reuses versions cached from browse", async () => {
   const counts = new Map();
   let releaseReads;
   const gate = new Promise((resolve) => {
@@ -1463,6 +1463,10 @@ test("Explorer coalesces concurrent record/version fetches and reuses sources ca
         inFlightVersions--;
         return { status: 200, data: imageVersion("rec_shared", "Shared doc", "2026-11-29T08:00:00Z", { withBlob: false }) };
       }
+      if (path === "/v0/records/rec_browsed") {
+        await gate;
+        return { status: 200, data: imageRecord("rec_browsed", "c1") };
+      }
       if (path === "/v0/records/rec_browsed/versions/ver_browsed") {
         return { status: 200, data: imageVersion("rec_browsed", "Browsed doc", "2026-11-29T07:00:00Z", { withBlob: false }) };
       }
@@ -1477,8 +1481,8 @@ test("Explorer coalesces concurrent record/version fetches and reuses sources ca
   await explorer.page(new URLSearchParams());
 
   // 2. Two concurrent searches hitting rec_shared + rec_browsed must coalesce
-  //    rec_shared's record and version reads into 1 upstream call each, skip
-  //    GET /v0/records/rec_browsed entirely, and pipeline source + version reads.
+  //    rec_shared's record and version reads into one upstream call each.
+  //    The earlier browse saves the Version read for rec_browsed.
   const pending = Promise.all([
     explorer.page(new URLSearchParams({ q: "shared" })),
     explorer.page(new URLSearchParams({ q: "shared" })),
@@ -1491,7 +1495,7 @@ test("Explorer coalesces concurrent record/version fetches and reuses sources ca
   assert.deepEqual(p2.items.map((i) => i.record_id), ["rec_shared", "rec_browsed"]);
   assert.equal(counts.get("/v0/records/rec_shared"), 1, "concurrent record reads must coalesce");
   assert.equal(counts.get("/v0/records/rec_shared/versions/ver_shared"), 1, "concurrent version reads must coalesce");
-  assert.equal(counts.get("/v0/records/rec_browsed"), undefined, "record source warmed by browse must skip GET /v0/records/{id}");
+  assert.equal(counts.get("/v0/records/rec_browsed"), 1, "legacy hits must recheck the Record before using its cached Version");
   assert.equal(counts.get("/v0/records/rec_browsed/versions/ver_browsed"), 1, "version cached by browse must not be re-fetched");
   assert.equal(overlappedSourceAndVersion, true, "source and version reads must pipeline concurrently");
 });
@@ -1700,9 +1704,11 @@ test("Explorer cold search reads its 50 rows with one lookup and renders the row
   assert.equal(single.reads().length, 102, "the search, the refused lookup, then 50 Record and 50 Version reads");
   assert.deepEqual(page, before);
 
-  // Warm, nothing is read again.
+  // Warm legacy hits only recheck the Records.
   await batched.explorer.page(new URLSearchParams({ q: "a" }));
-  assert.deepEqual(batched.reads().slice(2), ["POST /v0/search"]);
+  assert.deepEqual(batched.reads().slice(2), ["POST /v0/search", "POST /v0/records/lookup"]);
+  assert.equal(batched.lookups[1].items.length, 50);
+  assert.ok(batched.lookups[1].items.every((item) => !item.version_id));
 });
 
 // An entry the key may not read is left out as its single reads leave it out,
@@ -1767,32 +1773,24 @@ function cachedVersionEngine(ids, answer) {
 
 const lookupVersion = (id) => imageVersion(id, `Title ${id}`, "2026-10-01T08:00:00Z", { withBlob: false });
 
-// A Version kept already is not read again when only its Record's source is
-// missing: the lookup entry names the Record alone.
-test("Explorer lookup omits version_id for a Version it keeps when only the Record's source is missing", async () => {
-  let withRecord = false;
+test("Explorer rechecks withdrawal before serving a cached Version from a legacy hit", async () => {
+  let withdrawn = false;
   const engine = cachedVersionEngine(["rec_a"], (body) =>
     body.items.map((entry, index) => ({
       index,
-      ...(withRecord ? { record: imageRecord(entry.record_id, "c1") } : {}),
+      record: { ...imageRecord(entry.record_id, "c1"), withdrawn },
       ...(entry.version_id ? { version: lookupVersion(entry.record_id) } : {}),
     })),
   );
-  // The first lookup keeps the Version but not the source, whose single read
-  // then answers 404: the row is left out.
-  const first = await engine.explorer.page(new URLSearchParams({ q: "a" }));
-  assert.equal(first.items.length, 0);
-  assert.deepEqual(engine.lookups[0].items, [{ record_id: "rec_a", version_id: "ver_rec_a" }]);
-  assert.deepEqual(engine.gets, ["GET /v0/records/rec_a"]);
-
-  withRecord = true;
-  const second = await engine.explorer.page(new URLSearchParams({ q: "b" }));
-  assert.deepEqual(engine.lookups[1].items, [{ record_id: "rec_a" }], "a Version kept must not be read again");
-  assert.deepEqual(engine.gets, ["GET /v0/records/rec_a"], "the lookup answers the source, so no single read follows");
-  assert.deepEqual(
-    second.items.map((item) => item.record_id),
-    ["rec_a"],
-  );
+  const search = () => engine.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.equal((await search()).items.length, 1);
+  withdrawn = true;
+  assert.equal((await search()).items.length, 0);
+  assert.deepEqual(engine.lookups[1].items, [{ record_id: "rec_a" }]);
+  withdrawn = false;
+  assert.equal((await search()).items.length, 1);
+  assert.deepEqual(engine.lookups[2].items, [{ record_id: "rec_a", version_id: "ver_rec_a" }]);
+  assert.deepEqual(engine.gets, []);
 });
 
 // An answer whose index is not an in-range integer is matched by its position,
@@ -2338,4 +2336,73 @@ test("image search hit without inline title or text prefetches Version and prefe
     "Performers in colorful dresses dance in the town square during the festival.",
   );
   assert.deepEqual(page.items[0].metadata["metadata.author"], ["Sam Photographer"]);
+});
+
+test("corpus counts and image capability refresh without blocking the corpus picker", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  let count = Promise.withResolvers();
+  let countCalls = 0;
+  const explorer = createExplorer({
+    readable: async () => ["text"],
+    demo: () => "text",
+    upstream: async (path) => {
+      const url = new URL(path, "http://fixture");
+      if (url.pathname === "/v0/records/count") {
+        countCalls++;
+        return count.promise;
+      }
+      if (url.pathname === "/v0/records") {
+        assert.equal(url.searchParams.get("limit"), "1");
+        assert.equal(url.searchParams.get("modality"), "image");
+        return { status: 200, data: { items: [] } };
+      }
+      assert.equal(path, "/v0/corpora/text");
+      return { status: 200, data: { name: "Text archive" } };
+    },
+  });
+  const cold = await explorer.corpora();
+  assert.equal(cold.items[0].documents, undefined);
+  assert.equal(cold.counts_refreshing, true);
+  const initial = explorer.corpora({ waitForCounts: true });
+  count.resolve({ status: 200, data: { count: 12 } });
+  const [first] = (await initial).items;
+  assert.equal(first.documents, 12);
+  assert.equal(first.has_images, false);
+
+  t.mock.timers.tick(60_000);
+  count = Promise.withResolvers();
+  const stale = await explorer.corpora();
+  assert.equal(stale.items[0].documents, 12);
+  assert.equal(stale.counts_refreshing, true);
+  const pending = explorer.corpora({ waitForCounts: true });
+  count.resolve({ status: 200, data: { count: 15 } });
+  assert.equal((await pending).items[0].documents, 15);
+  assert.equal(countCalls, 2);
+
+  explorer.dropCorpora(new Set(["text"]));
+  count = Promise.withResolvers();
+  assert.equal((await explorer.corpora()).items[0].documents, undefined);
+  count.resolve({ status: 200, data: { count: 8 } });
+});
+
+
+test("a dropped corpus cannot seed counts after its pending description settles", async () => {
+  const description = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let ids = ["archive"];
+  const explorer = createExplorer({
+    readable: async () => ids,
+    demo: () => "demo",
+    upstream: async (path) => {
+      assert.equal(path, "/v0/corpora/archive");
+      started.resolve();
+      return description.promise;
+    },
+  });
+  const pending = explorer.corpora();
+  await started.promise;
+  ids = [];
+  explorer.dropCorpora(new Set(["archive"]));
+  description.resolve({ status: 200, data: { name: "Archive" } });
+  assert.deepEqual((await pending).items, []);
 });

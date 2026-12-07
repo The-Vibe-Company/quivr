@@ -19,6 +19,7 @@
 //
 // The engine lists no Record's Versions: the history shows those the demo
 // read since it started (the feeds reread each new Version), bounded.
+import { createRecordReads } from "./record-reads.mjs";
 import { describe } from "./feed.mjs";
 import { parseServerTiming } from "./phases.mjs";
 
@@ -57,7 +58,7 @@ const FACET_FRESH_MS = 20_000;
 const FACET_STALE_MS = FACET_FRESH_MS + 120_000;
 // A search's upstream bound, its keyword retry's too: as long as the browser
 // waits (src/lib/search.ts), above the engine's own hard search deadline.
-export const SEARCH_TIMEOUT_MS = 20000;
+export const SEARCH_TIMEOUT_MS = 35_000;
 // The upstream bound of one listing page, Record, Version or corpus read.
 export const READ_TIMEOUT_MS = 15000;
 // Refusals that concern one corpus of several: the others still answer.
@@ -112,16 +113,9 @@ const modalityExclusionReason = (response) => {
 // or years when they span more than this many.
 const DAYS_UP_TO_MONTHS = 2;
 const YEARS_FROM_MONTHS = 36;
-const MAX_VERSIONS = 20000;
 const CORPUS_TTL_MS = 60000;
 const MAX_BLOBS = 5;
 const HYDRATE_CONCURRENCY = 12;
-// Entries one POST /v0/records/lookup reads at most (the engine's bound).
-const LOOKUP_LIMIT = 100;
-// An engine without the lookup read (404, 405 or 501, as during a rolling
-// upgrade) is asked again only after this long; meanwhile each Record and
-// Version is read alone, as before.
-const LOOKUP_RETRY_MS = 5 * 60_000;
 const MAX_HISTORY_RECORDS = 20000;
 const MAX_HISTORY_VERSIONS = 50;
 const FIELD = /^(metadata\.)?[a-z][a-z0-9_]{0,63}$/;
@@ -477,12 +471,15 @@ async function countFacets({ count, ids, fields, predicates, timeline, accuracy 
       intervals.set(name, "year");
     }
   }
-  for (const [name, interval] of again) {
-    const data = await ask([name], keptBy.get(name), { [name]: interval });
-    for (const item of data.items) {
-      buckets.set(item.field, item.buckets);
-      intervals.set(item.field, interval);
-    }
+  // Keep the extra requests within the same per-request concurrency limit.
+  for (let start = 0; start < again.length; start += FACET_CONCURRENCY) {
+    await Promise.all(again.slice(start, start + FACET_CONCURRENCY).map(async ([name, interval]) => {
+      const data = await ask([name], keptBy.get(name), { [name]: interval });
+      for (const item of data.items) {
+        buckets.set(item.field, item.buckets);
+        intervals.set(item.field, interval);
+      }
+    }));
   }
 
   const sum = (list = []) => list.reduce((n, b) => n + b.count, 0);
@@ -603,7 +600,7 @@ function coalesce(inFlight, key, signal, timeout, run) {
   return awaitWaiter(entry, signal, timeout);
 }
 
-export function createExplorer({ upstream, readable, picked, demo, history, facetAccuracy }) {
+export function createExplorer({ upstream, readable, picked, demo, history, facetAccuracy, records: recordReads = createRecordReads() }) {
   // What a facet request without ?accuracy= asks for. Exact unless the
   // deployment opts into fast counts (QUIVR_DEMO_FACET_ACCURACY).
   const defaultAccuracy = facetAccuracy === "fast" ? "fast" : "exact";
@@ -620,6 +617,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const fresh = corpora.get(id);
       if (fresh && Date.now() - fresh.at < CORPUS_TTL_MS) return fresh.value;
       const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, sharedTimeout, sharedSignal);
+      sharedSignal.throwIfAborted();
       if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
       // A corpus the key cannot read, or that is gone, is not offered; any
       // other answer is passing, and the corpus is described again later.
@@ -637,31 +635,43 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     });
   }
 
-  // How many documents a corpus holds, for the corpus switcher only, read
-  // again after a minute; a count the engine cannot give now is left out.
-  const counts = new Map();
-  async function documents(id) {
-    const known = counts.get(id);
-    if (known && Date.now() - known.at < CORPUS_TTL_MS) return known.value;
-    const response = await upstream(`/v0/records/count?corpus_id=${encodeURIComponent(id)}`).catch(() => null);
-    const value = response?.status === 200 && Number.isInteger(response.data?.count) ? response.data.count : undefined;
-    if (value !== undefined) counts.set(id, { at: Date.now(), value });
-    return value;
+  const corpusStats = new Map();
+  let corpusGeneration = 0;
+  function statsFor(id) {
+    let entry = corpusStats.get(id);
+    if (entry?.refresh || (entry && Date.now() < entry.until)) return entry;
+    entry = { ...entry, until: Date.now() + CORPUS_TTL_MS };
+    corpusStats.set(id, entry);
+    const params = new URLSearchParams({ corpus_id: id });
+    const documents = upstream(`/v0/records/count?${params}`, "GET", undefined, SEARCH_TIMEOUT_MS)
+      .then((response) => {
+        if (response.status === 200 && Number.isInteger(response.data?.count)) entry.documents = response.data.count;
+      });
+    // An unfiltered, one-item image listing distinguishes a text-only corpus
+    // from an empty result for a particular query. Older engines may refuse it.
+    params.set("modality", "image");
+    params.set("limit", "1");
+    const images = upstream(`/v0/records?${params}`)
+      .then(({ status, data }) => {
+        if (status === 200 && Array.isArray(data?.items) && !data.excluded_corpora?.length) {
+          entry.has_images = Boolean(data.items.length || data.next_page_cursor);
+        }
+      });
+    entry.refresh = Promise.allSettled([documents, images]).then(() => { entry.refresh = undefined; });
+    // A failed refresh may keep the count, but cannot renew a capability hint.
+    delete entry.has_images;
+    return entry;
   }
 
-  // Versions are immutable: each is read once and kept, the latest MAX_VERSIONS.
-  const versions = new Map();
+  const { sources } = recordReads;
   const versionsInFlight = new Map();
   async function version(record, id, signal, timeout = READ_TIMEOUT_MS) {
     signal?.throwIfAborted();
-    if (versions.has(id)) {
-      const cached = versions.get(id);
-      versions.delete(id);
-      versions.set(id, cached);
-      return cached;
-    }
+    const cached = recordReads.getVersion(record, id);
+    if (cached) return cached;
     return coalesce(versionsInFlight, id, signal, timeout, async (sharedSignal, sharedTimeout) => {
-      if (versions.has(id)) return versions.get(id);
+      const cached = recordReads.getVersion(record, id);
+      if (cached) return cached;
       const response = await upstream(
         `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(id)}`,
         "GET",
@@ -671,14 +681,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       );
       if (response.status === 404) return null;
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+      sharedSignal.throwIfAborted();
       rememberVersion(record, id, response.data);
       return response.data;
     });
   }
   function rememberVersion(record, id, data) {
-    versions.delete(id);
-    versions.set(id, data);
-    if (versions.size > MAX_VERSIONS) versions.delete(versions.keys().next().value);
+    recordReads.setVersion(record, id, data);
     history.note(record, id, data.accepted_at);
   }
 
@@ -688,49 +697,38 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   // answered absent or inaccessible, whose row is left out without another
   // read. An entry it could not answer now, or an engine without the lookup
   // read, is left to the single reads.
-  let lookupUnsupportedUntil = 0;
   async function prefetch(entries, signal, timeout = READ_TIMEOUT_MS) {
     const absent = new Set();
+    const confirmedSources = new Map();
     const wanted = [];
     const asked = new Set();
-    for (const { record_id: record, version_id: id } of entries) {
+    for (const { record_id: record, version_id: id, source } of entries) {
       if (!record || asked.has(record)) continue;
-      const needsSource = !sources.has(record);
-      const needsVersion = Boolean(id) && !versions.has(id);
+      const needsSource = !source?.corpus_id;
+      const needsVersion = Boolean(id) && !recordReads.getVersion(record, id);
       if (!needsSource && !needsVersion) continue;
       asked.add(record);
       // A Version already cached is not read again with its Record.
       wanted.push(needsVersion ? { record_id: record, version_id: id } : { record_id: record });
     }
-    if (!wanted.length || Date.now() < lookupUnsupportedUntil) return absent;
-    for (let at = 0; at < wanted.length; at += LOOKUP_LIMIT) {
-      const items = wanted.slice(at, at + LOOKUP_LIMIT);
-      let response;
-      try {
-        response = await upstream("/v0/records/lookup", "POST", { items }, timeout, signal);
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        return absent;
+    await recordReads.lookup(upstream, wanted, (entry, item) => {
+      if (item?.record?.withdrawn) {
+        recordReads.dropRecord(entry.record_id);
+        absent.add(entry.record_id);
+        return;
       }
-      const answered = response?.status === 200 && Array.isArray(response.data?.items) ? response.data.items : null;
-      if ([404, 405, 501].includes(response?.status) || (response?.status === 200 && answered?.length !== items.length)) {
-        lookupUnsupportedUntil = Date.now() + LOOKUP_RETRY_MS;
-        return absent;
+      if (item?.record?.source?.corpus_id) {
+        rememberSource(entry.record_id, item.record.source);
+        confirmedSources.set(entry.record_id, item.record.source);
       }
-      if (!answered) return absent;
-      answered.forEach((item, index) => {
-        // Only an in-range integer index names an entry: any other value
-        // falls back to the answer's position, never to an Array property.
-        const idx = Number.isInteger(item?.index) && item.index >= 0 && item.index < items.length ? item.index : index;
-        const entry = items[idx];
-        if (item?.record?.source?.corpus_id) rememberSource(entry.record_id, item.record.source);
-        if (entry.version_id && item?.version?.version_id === entry.version_id)
-          rememberVersion(entry.record_id, entry.version_id, item.version);
-        else if (item?.error && !item.error.retryable && ["not_found", "forbidden"].includes(item.error.code))
-          absent.add(entry.record_id);
-      });
-    }
-    return absent;
+      if (entry.version_id && item?.version?.version_id === entry.version_id)
+        rememberVersion(entry.record_id, entry.version_id, item.version);
+      else if (item?.error && !item.error.retryable && ["not_found", "forbidden"].includes(item.error.code)) {
+        recordReads.dropRecord(entry.record_id);
+        absent.add(entry.record_id);
+      }
+    }, timeout, signal);
+    return { absent, confirmedSources };
   }
 
   // The engine's refusal of a listing page, as the Explorer says it.
@@ -877,6 +875,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         break;
       }
       const pageRecords = Array.isArray(response.data?.items) ? response.data.items : [];
+      signal?.throwIfAborted();
       rememberSources(pageRecords);
       const hydrated = await hydrate(pageRecords, signal);
       let truncatedPage = false;
@@ -928,6 +927,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       return listApart(ids, predicates, limit, readSplit(cursor, ids, predicates, modality), signal, listBudget, isolatedCodes, modality);
     const response = await browseOnce(ids, predicates, limit, cursor, modality, listBudget, signal);
     if (response.status === 200) {
+      signal?.throwIfAborted();
       rememberSources(response.data?.items);
       return response.data;
     }
@@ -1127,6 +1127,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         const response = await browseOnce([id], predicates, limit, cursor, modality, budget, signal);
         if (response.status !== 200) return { id, response };
         const items = response.data?.items || [];
+        signal?.throwIfAborted();
         rememberSources(items);
         const at = last ? items.findIndex((r) => r.record_id === last) : -1;
         const from = at >= 0 ? at + 1 : Math.min(skip, items.length);
@@ -1556,7 +1557,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         compactCorpora.add(id);
     }));
     const compact = new Set(richHits.filter((hit) => compactCorpora.has(hit.source.corpus_id)).map((hit) => hit.record_id));
-    const absent = await prefetch(
+    const { absent, confirmedSources } = await prefetch(
       scopedHits.filter((hit) => !compact.has(hit.record_id)),
       signal,
       Math.min(READ_TIMEOUT_MS, Math.max(1, SEARCH_TIMEOUT_MS - (Date.now() - startedAt))),
@@ -1589,19 +1590,9 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         continue;
       }
       const inlineSource = hit.source?.corpus_id ? hit.source : null;
-      const cachedSource = inlineSource || (sources.has(hit.record_id) ? sources.get(hit.record_id) : null);
-      const hasCachedVersion = !hit.version_id || versions.has(hit.version_id);
-      if (cachedSource && hasCachedVersion) {
-        if (!inlineSource) {
-          sources.delete(hit.record_id);
-          sources.set(hit.record_id, cachedSource);
-        }
-        let cachedVersion = null;
-        if (hit.version_id) {
-          cachedVersion = versions.get(hit.version_id);
-          versions.delete(hit.version_id);
-          versions.set(hit.version_id, cachedVersion);
-        }
+      const cachedSource = inlineSource || confirmedSources.get(hit.record_id);
+      const cachedVersion = recordReads.getVersion(hit.record_id, hit.version_id);
+      if (cachedSource && (!hit.version_id || cachedVersion)) {
         resolvedCount++;
         if (cachedVersion) hydratedRows[index] = toSearchRow(hit, cachedSource, cachedVersion);
         continue;
@@ -1623,7 +1614,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
             if (inlineSource) rememberSource(hit.record_id, inlineSource);
             const sourcePromise = inlineSource
               ? Promise.resolve(inlineSource)
-              : sourceOf(hit.record_id, signal, readTimeout).catch((error) => {
+              : Promise.resolve(confirmedSources.get(hit.record_id) || sourceOf(hit.record_id, signal, readTimeout)).catch((error) => {
                   if (signal?.aborted) throw error;
                   hydrationFailed = true;
                   return null;
@@ -1660,7 +1651,11 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
                 continue;
               }
               resolvedCount++;
-              if (prefetched.data) hydratedRows[index] = toSearchRow(hit, source, prefetched.data);
+              if (prefetched.data) {
+                signal?.throwIfAborted();
+                recordReads.setVersion(hit.record_id, hit.version_id, prefetched.data);
+                hydratedRows[index] = toSearchRow(hit, source, prefetched.data);
+              }
             } finally {
               if (signal) signal.removeEventListener("abort", abortVersion);
             }
@@ -1707,31 +1702,28 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   }
 
   // A Record's source identity, which never changes: read once, the latest kept.
-  const sources = new Map();
   const sourcesInFlight = new Map();
   function rememberSource(recordId, source) {
     if (!recordId || !source?.corpus_id) return;
-    sources.delete(recordId);
     sources.set(recordId, source);
-    if (sources.size > MAX_VERSIONS) sources.delete(sources.keys().next().value);
   }
   function rememberSources(items) {
     if (!Array.isArray(items)) return;
-    for (const item of items) rememberSource(item?.record_id, item?.source);
+    for (const item of items) {
+      if (item?.withdrawn) recordReads.dropRecord(item.record_id);
+      else rememberSource(item?.record_id, item?.source);
+    }
   }
   async function sourceOf(record, signal, timeout = READ_TIMEOUT_MS) {
     signal?.throwIfAborted();
-    if (sources.has(record)) {
-      const cached = sources.get(record);
-      sources.delete(record);
-      sources.set(record, cached);
-      return cached;
-    }
     return coalesce(sourcesInFlight, record, signal, timeout, async (sharedSignal, sharedTimeout) => {
-      if (sources.has(record)) return sources.get(record);
       const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, sharedTimeout, sharedSignal);
-      if (response.status === 404 || response.status === 403) return null;
+      if ([403, 404].includes(response.status) || response.data?.withdrawn) {
+        recordReads.dropRecord(record);
+        return null;
+      }
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+      sharedSignal.throwIfAborted();
       rememberSource(record, response.data.source);
       return response.data.source;
     });
@@ -1758,13 +1750,14 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
   // The current Version of each listed Record, in order; withdrawn ones left out.
   async function hydrate(records, signal) {
+    signal?.throwIfAborted();
     const shown = records.filter((r) => !r.withdrawn && r.current_version_id);
     if (!shown.length) return [];
     rememberSources(shown);
-    const absent = await prefetch(
+    const { absent } = await prefetch(
       shown
-        .filter((r) => !versions.has(r.current_version_id))
-        .map((r) => ({ record_id: r.record_id, version_id: r.current_version_id })),
+        .filter((r) => !recordReads.getVersion(r.record_id, r.current_version_id))
+        .map((r) => ({ record_id: r.record_id, version_id: r.current_version_id, source: r.source })),
       signal,
     );
     signal?.throwIfAborted();
@@ -1773,10 +1766,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     for (let index = 0; index < shown.length; index++) {
       const record = shown[index];
       if (absent.has(record.record_id)) continue;
-      if (versions.has(record.current_version_id)) {
-        const cached = versions.get(record.current_version_id);
-        versions.delete(record.current_version_id);
-        versions.set(record.current_version_id, cached);
+      const cached = recordReads.getVersion(record.record_id, record.current_version_id);
+      if (cached) {
         out[index] = { record, version: cached };
         continue;
       }
@@ -1820,7 +1811,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
   return {
     /** GET /demo/corpora: the corpora the demo reads and their fields. */
-    async corpora({ fresh = false } = {}) {
+    async corpora({ fresh = false, waitForCounts = false } = {}) {
       // A corpus the engine temporarily cannot describe is listed by id. An
       // explicit refresh resolves configured names immediately.
       const fallback = (id) => ({
@@ -1830,25 +1821,31 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         common: COMMON_FIELDS,
         own: [],
       });
-      return {
-        items: (
-          await Promise.all(
-            (await readable({ fresh })).map(async (id) => {
-              // One gone since it was looked up is left out.
-              const [described, count] = await Promise.all([
-                corpus(id).catch((error) => (error.status === 404 ? null : fallback(id))),
-                documents(id),
-              ]);
-              if (!described) return null;
-              return count === undefined ? described : { ...described, documents: count };
-            }),
-          )
-        ).filter(Boolean),
-      };
+      const ids = await readable({ fresh });
+      const generation = corpusGeneration;
+      let countsRefreshing = false;
+      const items = await Promise.all(ids.map(async (id) => {
+        const described = await corpus(id).catch((error) => (error.status === 404 ? null : fallback(id)));
+        if (!described || generation !== corpusGeneration) return null;
+        const stats = statsFor(id);
+        if (waitForCounts) await stats.refresh;
+        else if (stats.refresh) countsRefreshing = true;
+        if (corpusStats.get(id) !== stats) return null;
+        const hasImages = Date.now() < stats.until ? stats.has_images : undefined;
+        return {
+          ...described,
+          documents: stats.documents,
+          has_images: hasImages,
+          has_images_until: hasImages === undefined ? undefined : stats.until,
+        };
+      }));
+      if (generation !== corpusGeneration) return this.corpora({ fresh, waitForCounts });
+      return { items: items.filter(Boolean), ...(countsRefreshing ? { counts_refreshing: true } : {}) };
     },
     /** GET /demo/explore: a page of documents, newest first, or a search's best (?q=). */
     async page(params, signal) {
       const ids = await picked(params);
+      signal = recordReads.signal(ids, signal);
       const predicates = predicatesOf(params.get("metadata"));
       const modality = modalityOf(params.get("modality"));
       const query = (params.get("q") || "").trim();
@@ -1889,6 +1886,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         if (!infos) corporaController.abort();
       }
       const rows = data.rows ?? (await hydrate(data.items || [], signal));
+      signal.throwIfAborted();
       const mapped = rows.map((r) => row(r, infos.get(r.record.source?.corpus_id) || { common: COMMON_FIELDS, own: [] }));
       const page = {
         items: modality === "text" ? mapped.filter((item) => !isImageItem(item)) : mapped,
@@ -1970,8 +1968,16 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       }
       return refresh(signal);
     },
-    /** Drop cached counts when a configured corpus leaves the readable scope. */
-    dropFacets(ids) {
+    /** Invalidate scope-dependent Explorer caches. */
+    dropCorpora(ids) {
+      corpusGeneration++;
+      for (const id of ids) {
+        corpora.delete(id);
+        corporaInFlight.get(id)?.controller.abort(failure(403, "Corpus non autorisé."));
+        corporaInFlight.delete(id);
+        corpusStats.delete(id);
+        noModalityUntil.delete(id);
+      }
       for (const [key, cached] of facetCache) {
         if (cached.ids.some((id) => ids.has(id))) facetCache.delete(key);
       }
@@ -1992,11 +1998,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const response = await upstream(`/v0/records/${encodeURIComponent(id)}`);
       if (response.status >= 500) throw failure(503, "Ce document est momentanément indisponible. Réessayez.");
       const record = response.data;
-      if (response.status !== 200 || !(await readable()).includes(record.source?.corpus_id))
+      if ([403, 404].includes(response.status) || record?.withdrawn) recordReads.dropRecord(id);
+      if (response.status !== 200 || record?.withdrawn || !(await readable()).includes(record.source?.corpus_id))
         throw failure(404, "Document introuvable.");
+      const signal = recordReads.signal([record.source.corpus_id]);
       rememberSource(id, record.source);
       const readVersion = async () => {
-        const current = record.current_version_id ? await version(id, record.current_version_id) : null;
+        const current = record.current_version_id ? await version(id, record.current_version_id, signal) : null;
         const reads = await Promise.all(
           (current?.provenance?.source_blob_ids || []).slice(0, MAX_BLOBS).map((blob) =>
             upstream(`/v0/blobs/${encodeURIComponent(blob)}`).catch(() => null),
@@ -2004,7 +2012,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         );
         return { current, blobs: reads.filter((read) => read?.status === 200).map((read) => read.data) };
       };
-      const [{ current, blobs }, info] = await Promise.all([readVersion(), corpus(record.source.corpus_id)]);
+      const [{ current, blobs }, info] = await Promise.all([readVersion(), corpus(record.source.corpus_id, signal)]);
+      signal.throwIfAborted();
       // The current Version heads the history, even one read long ago.
       if (current) history.note(id, current.version_id, current.accepted_at);
       return {

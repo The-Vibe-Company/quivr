@@ -1,6 +1,7 @@
 // Dedicated Images BFF facade (OpenBoard #3650): visual gallery feed and
 // multimodal search (Text->Image and Image->Image via query_blob_id) over the
 // corpora the demo reads, with graceful fallback for pre-0.23 generations.
+import { createRecordReads } from "./record-reads.mjs";
 import { describe } from "./feed.mjs";
 import { parseServerTiming } from "./phases.mjs";
 
@@ -11,9 +12,6 @@ const MAX_FALLBACK_PAGES = 10;
 const MAX_CORPORA = 16;
 const QUERY_CHARS = 500;
 const HYDRATE_CONCURRENCY = 6;
-const LOOKUP_LIMIT = 100;
-const LOOKUP_RETRY_MS = 5 * 60_000;
-const MAX_VERSIONS = 5000;
 const NO_MODALITY_TTL_MS = 30_000;
 const BLOB_ID_RE = /^[A-Za-z0-9:._-]{1,128}$/;
 const IMAGE_SOURCE_TYPES = ["image", "photo"];
@@ -135,7 +133,7 @@ const newestFirst = (a, b) => {
   );
 };
 
-const toImageItem = (record, version) => {
+const toImageItem = (record, version, preferredHeadline) => {
   const described = describe(record, version, version.accepted_at);
   const media = normalizeMedia(described.media);
   if (!media) return null;
@@ -155,6 +153,7 @@ const toImageItem = (record, version) => {
   );
 
   const headline =
+    preferredHeadline ||
     nonEmpty(meta?.headline) ||
     nonEmpty(meta?.title) ||
     nonEmpty(described.title) ||
@@ -162,7 +161,7 @@ const toImageItem = (record, version) => {
   const rawCaption =
     nonEmpty(meta?.caption) ||
     nonEmpty(captionPart?.content?.text) ||
-    nonEmpty(described.excerpt);
+    nonEmpty(commonMeta?.caption);
   const caption = rawCaption && rawCaption !== headline ? rawCaption : "";
   const source =
     nonEmpty(meta?.credit) ||
@@ -197,10 +196,8 @@ const parseLimit = (raw, fallback) => {
   return Math.min(n, MAX_LIMIT);
 };
 
-export function createImages({ upstream, readable, history }) {
-  // Immutable Version cache and Record source cache, bounded like explore.mjs.
-  const versions = new Map();
-  const sources = new Map();
+export function createImages({ upstream, readable, history, records: recordReads = createRecordReads() }) {
+  const { sources } = recordReads;
   // Short-lived hint of corpora whose active generation rejects modality search
   // (used only to skip failing corpora on multi-corpus "Tous" requests).
   const noModalityUntil = new Map();
@@ -241,30 +238,27 @@ export function createImages({ upstream, readable, history }) {
 
   function rememberVersion(recordId, versionId, data) {
     if (!versionId || !data) return;
-    versions.delete(versionId);
-    versions.set(versionId, data);
-    if (versions.size > MAX_VERSIONS) versions.delete(versions.keys().next().value);
+    recordReads.setVersion(recordId, versionId, data);
     history?.note(recordId, versionId, data?.accepted_at);
   }
 
   function rememberSource(recordId, source) {
     if (!recordId || !source?.corpus_id) return;
-    sources.delete(recordId);
     sources.set(recordId, source);
-    if (sources.size > MAX_VERSIONS) sources.delete(sources.keys().next().value);
   }
-
-  let lookupUnsupportedUntil = 0;
 
   async function prefetch(call, entries, signal) {
     const absent = new Set();
     const forbidden = new Set();
+    const confirmedSources = new Map();
     const wanted = [];
     const asked = new Set();
     for (const { record_id: recordId, version_id: versionId, hasSource } of entries) {
       if (!recordId || asked.has(recordId)) continue;
-      const needsSource = !hasSource && !sources.has(recordId);
-      const needsVersion = Boolean(versionId) && !versions.has(versionId);
+      // Legacy hits need a current Record authorization. Cached source
+      // identities alone cannot establish that a Record remains readable.
+      const needsSource = !hasSource;
+      const needsVersion = Boolean(versionId) && !recordReads.getVersion(recordId, versionId);
       if (!needsSource && !needsVersion) continue;
       asked.add(recordId);
       wanted.push(
@@ -273,57 +267,31 @@ export function createImages({ upstream, readable, history }) {
           : { record_id: recordId },
       );
     }
-    if (!wanted.length || Date.now() < lookupUnsupportedUntil) {
-      return { absent, forbidden };
-    }
-    for (let at = 0; at < wanted.length; at += LOOKUP_LIMIT) {
-      const items = wanted.slice(at, at + LOOKUP_LIMIT);
-      let response;
-      try {
-        response = await call("/v0/records/lookup", "POST", { items }, 8000, signal);
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        return { absent, forbidden };
+    await recordReads.lookup(call, wanted, (entry, item) => {
+      if (item?.record?.withdrawn) {
+        recordReads.dropRecord(entry.record_id);
+        forbidden.add(entry.record_id);
+        return;
       }
-      const answered =
-        response?.status === 200 && Array.isArray(response.data?.items)
-          ? response.data.items
-          : null;
-      if (
-        [404, 405, 501].includes(response?.status) ||
-        (response?.status === 200 && answered?.length !== items.length)
-      ) {
-        lookupUnsupportedUntil = Date.now() + LOOKUP_RETRY_MS;
-        return { absent, forbidden };
+      if (item?.record?.source?.corpus_id) {
+        rememberSource(entry.record_id, item.record.source);
+        confirmedSources.set(entry.record_id, item.record.source);
       }
-      if (!answered) return { absent, forbidden };
-      answered.forEach((item, index) => {
-        const idx =
-          Number.isInteger(item?.index) && item.index >= 0 && item.index < items.length
-            ? item.index
-            : index;
-        const entry = items[idx];
-        if (item?.record?.source?.corpus_id) {
-          rememberSource(entry.record_id, item.record.source);
-        }
-        if (entry.version_id && item?.version?.version_id === entry.version_id) {
-          rememberVersion(entry.record_id, entry.version_id, item.version);
-        } else if (item?.error && !item.error.retryable) {
-          if (item.error.code === "forbidden") forbidden.add(entry.record_id);
-          else if (item.error.code === "not_found") absent.add(entry.record_id);
-        }
-      });
-    }
-    return { absent, forbidden };
+      if (entry.version_id && item?.version?.version_id === entry.version_id) {
+        rememberVersion(entry.record_id, entry.version_id, item.version);
+      } else if (item?.error && !item.error.retryable) {
+        if (item.error.code === "forbidden" || item.error.code === "not_found")
+          recordReads.dropRecord(entry.record_id);
+        if (item.error.code === "forbidden") forbidden.add(entry.record_id);
+        else if (item.error.code === "not_found") absent.add(entry.record_id);
+      }
+    }, 8000, signal);
+    return { absent, forbidden, confirmedSources };
   }
 
   async function fetchVersion(call, recordId, versionId, signal) {
-    if (versions.has(versionId)) {
-      const cached = versions.get(versionId);
-      versions.delete(versionId);
-      versions.set(versionId, cached);
-      return cached;
-    }
+    const cached = recordReads.getVersion(recordId, versionId);
+    if (cached) return cached;
     const response = await call(
       `/v0/records/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}`,
       "GET",
@@ -334,17 +302,12 @@ export function createImages({ upstream, readable, history }) {
     if (response.status === 404 || response.status === 403) return null;
     if (response.status !== 200)
       throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
+    signal?.throwIfAborted();
     rememberVersion(recordId, versionId, response.data);
     return response.data;
   }
 
   async function fetchSource(call, recordId, signal) {
-    if (sources.has(recordId)) {
-      const cached = sources.get(recordId);
-      sources.delete(recordId);
-      sources.set(recordId, cached);
-      return cached;
-    }
     const response = await call(
       `/v0/records/${encodeURIComponent(recordId)}`,
       "GET",
@@ -352,17 +315,23 @@ export function createImages({ upstream, readable, history }) {
       8000,
       signal,
     );
-    if (response.status === 404 || response.status === 403) return null;
+    if (response.status === 404 || response.status === 403 || response.data?.withdrawn) {
+      recordReads.dropRecord(recordId);
+      return null;
+    }
     if (response.status !== 200)
       throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
+    signal?.throwIfAborted();
     rememberSource(recordId, response.data.source);
     return response.data.source;
   }
 
   async function hydrateRecords(call, records, signal) {
+    signal?.throwIfAborted();
     const seen = new Set();
     const unique = [];
     for (const r of records) {
+      if (r?.withdrawn) recordReads.dropRecord(r.record_id);
       if (!r || r.withdrawn || !r.record_id || !r.current_version_id) continue;
       if (seen.has(r.record_id)) continue;
       seen.add(r.record_id);
@@ -385,10 +354,8 @@ export function createImages({ upstream, readable, history }) {
     for (let index = 0; index < unique.length; index++) {
       const record = unique[index];
       if (absent.has(record.record_id) || forbidden.has(record.record_id)) continue;
-      if (versions.has(record.current_version_id)) {
-        const cached = versions.get(record.current_version_id);
-        versions.delete(record.current_version_id);
-        versions.set(record.current_version_id, cached);
+      const cached = recordReads.getVersion(record.record_id, record.current_version_id);
+      if (cached) {
         out[index] = toImageItem(record, cached);
         continue;
       }
@@ -551,6 +518,9 @@ export function createImages({ upstream, readable, history }) {
   }
 
   return {
+    dropCorpora(ids) {
+      for (const id of ids) noModalityUntil.delete(id);
+    },
     /** GET /demo/images/feed?corpora=...&limit=60 */
     async feed(params, signal) {
       const started = performance.now();
@@ -560,6 +530,7 @@ export function createImages({ upstream, readable, history }) {
           ? rawCorpora.split(",").map((s) => s.trim())
           : undefined;
       const ids = await resolveCorpora(requested);
+      signal = recordReads.signal(ids, signal);
       const limit = parseLimit(params.get("limit"), DEFAULT_FEED_LIMIT);
 
       if (!ids.length) {
@@ -736,6 +707,7 @@ export function createImages({ upstream, readable, history }) {
       if (!primaryItems.length && !excludedItems.length && !broadItems.length && failedCount > 0)
         throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
 
+      signal.throwIfAborted();
       let merged = primaryItems;
       if (excludedItems.length || broadItems.length || records.length > primaryItems.length || ids.length > 1) {
         const byId = new Map();
@@ -810,6 +782,7 @@ export function createImages({ upstream, readable, history }) {
         throw failure(400, "Identifiant d’image invalide.");
 
       const ids = await resolveCorpora(body.corpora);
+      signal = recordReads.signal(ids, signal);
       const limit = parseLimit(body.limit, DEFAULT_SEARCH_LIMIT);
       const mode = query ? "text_to_image" : "image_to_image";
 
@@ -911,6 +884,7 @@ export function createImages({ upstream, readable, history }) {
               return { corpusId, response: res };
             }
             if (isCorpusCapabilityRejection(res)) {
+              signal.throwIfAborted();
               rememberNoModality(corpusId);
               return { corpusId, excluded: true };
             }
@@ -1057,6 +1031,7 @@ export function createImages({ upstream, readable, history }) {
         }
       }
 
+      signal.throwIfAborted();
       const rawHits = Array.isArray(response.data?.items)
         ? [...response.data.items]
         : [];
@@ -1071,25 +1046,32 @@ export function createImages({ upstream, readable, history }) {
       for (let index = 0; index < hits.length; index++) {
         const hit = hits[index];
         const hitMedia = normalizeMedia(hit.media);
-        const hitHeadline = nonEmpty(hit.headline) || nonEmpty(hit.title);
-        const hitCaption = nonEmpty(hit.caption) || nonEmpty(hit.excerpt?.text);
-        const hitCorpus = nonEmpty(hit.corpus_id);
+        const metadata = hit.common_metadata;
+        const hitHeadline = nonEmpty(hit.headline) || nonEmpty(hit.title) || nonEmpty(metadata?.title);
+        const hitCaption = nonEmpty(hit.caption) || nonEmpty(metadata?.caption);
+        const hitCorpus = nonEmpty(hit.source?.corpus_id ?? hit.corpus_id);
+        const namespace = nonEmpty(hit.source?.namespace) || nonEmpty(hit.source) || nonEmpty(hit.namespace);
+        if (hitCorpus && !ids.includes(hitCorpus)) continue;
+        if (hitCorpus) rememberSource(hit.record_id, hit.source?.corpus_id ? hit.source : { corpus_id: hitCorpus, namespace });
+        const sourceName = nonEmpty(metadata?.source) || namespace;
+        const createdAt = validTimestamp(metadata?.published_at) || validTimestamp(hit.created_at) ||
+          validTimestamp(hit.published_at) || validTimestamp(hit.accepted_at) || null;
         const score = finiteNumber(hit.score);
         const modality = nonEmpty(hit.modality) || "image";
         const rank = finiteNumber(hit.rank) ?? index + 1;
         const explanation = nonEmpty(hit.explanation);
 
-        // Use hydrated hit.media directly when it already carries full metadata.
-        if (hitMedia && hitHeadline && hitCorpus) {
+        // A match excerpt can come from any Part. Use an explicit caption
+        // here, or read the full Version to find the canonical caption.
+        if (hitMedia && hitHeadline && hitCorpus && hitCaption && hitCaption !== hitHeadline) {
           enriched[index] = {
             record_id: hit.record_id,
             version_id: hit.version_id,
             corpus_id: hitCorpus,
             headline: hitHeadline,
-            caption: hitCaption !== hitHeadline ? hitCaption : "",
-            source: nonEmpty(hit.source) || nonEmpty(hit.namespace),
-            created_at:
-              nonEmpty(hit.created_at) || nonEmpty(hit.published_at) || null,
+            caption: hitCaption,
+            source: sourceName,
+            created_at: createdAt,
             media: hitMedia,
             modality,
             rank,
@@ -1106,6 +1088,9 @@ export function createImages({ upstream, readable, history }) {
           hitHeadline,
           hitCaption,
           hitCorpus,
+          namespace,
+          sourceName,
+          createdAt,
           score,
           modality,
           rank,
@@ -1121,6 +1106,9 @@ export function createImages({ upstream, readable, history }) {
           hitHeadline,
           hitCaption,
           hitCorpus,
+          namespace,
+          sourceName,
+          createdAt,
           score,
           modality,
           rank,
@@ -1130,10 +1118,11 @@ export function createImages({ upstream, readable, history }) {
           const base = toImageItem(
             {
               record_id: hit.record_id,
-              source: source || { corpus_id: hitCorpus, namespace: "" },
+              source: source || { corpus_id: hitCorpus, namespace },
               current_version_id: hit.version_id,
             },
             versionData,
+            hitHeadline,
           );
           const mergedMedia = hitMedia
             ? { ...(base?.media || {}), ...hitMedia }
@@ -1141,9 +1130,8 @@ export function createImages({ upstream, readable, history }) {
           if (mergedMedia) {
             const headline = hitHeadline || base?.headline || hit.record_id;
             const caption =
-              hitCaption && hitCaption !== headline
-                ? hitCaption
-                : base?.caption || "";
+              [hitCaption, base?.caption]
+                .find((candidate) => candidate && candidate !== headline) || "";
             enriched[index] = {
               record_id: hit.record_id,
               version_id: hit.version_id,
@@ -1151,8 +1139,8 @@ export function createImages({ upstream, readable, history }) {
                 base?.corpus_id || hitCorpus || source?.corpus_id || "",
               headline,
               caption,
-              source: base?.source || nonEmpty(hit.source),
-              created_at: base?.created_at || null,
+              source: base?.source || sourceName,
+              created_at: base?.created_at || createdAt,
               media: mergedMedia,
               modality,
               rank,
@@ -1165,18 +1153,16 @@ export function createImages({ upstream, readable, history }) {
 
         // Last resort: core hydrated hit.media even if the version fetch missed.
         if (hitMedia) {
-          const headline = hitHeadline || hitCaption || hit.record_id;
+          const caption = hitCaption;
+          const headline = hitHeadline || caption || hit.record_id;
           enriched[index] = {
             record_id: hit.record_id,
             version_id: hit.version_id,
             corpus_id: hitCorpus || source?.corpus_id || "",
             headline,
-            caption: hitCaption && hitCaption !== headline ? hitCaption : "",
-            source:
-              nonEmpty(hit.source) ||
-              nonEmpty(source?.namespace) ||
-              nonEmpty(hit.namespace),
-            created_at: nonEmpty(hit.created_at) || null,
+            caption: caption && caption !== headline ? caption : "",
+            source: sourceName || nonEmpty(source?.namespace),
+            created_at: createdAt,
             media: hitMedia,
             modality,
             rank,
@@ -1187,7 +1173,7 @@ export function createImages({ upstream, readable, history }) {
       };
 
       if (pending.length > 0) {
-        const { absent, forbidden } = await prefetch(
+        const { absent, forbidden, confirmedSources } = await prefetch(
           timed.call,
           pending.map(({ hit, hitCorpus }) => ({
             record_id: hit.record_id,
@@ -1200,32 +1186,23 @@ export function createImages({ upstream, readable, history }) {
 
         const queue = [];
         for (const entry of pending) {
-          const { hit, hitCorpus } = entry;
+          const { hit, hitCorpus, namespace } = entry;
           if (forbidden.has(hit.record_id)) continue;
           if (absent.has(hit.record_id)) {
+            if (!hitCorpus) continue;
             const source = hitCorpus
-              ? { corpus_id: hitCorpus, namespace: nonEmpty(hit.namespace) }
+              ? { corpus_id: hitCorpus, namespace }
               : null;
             finalizeHit(entry, source, null);
             continue;
           }
           const inlineSource = hitCorpus
-            ? { corpus_id: hitCorpus, namespace: nonEmpty(hit.namespace) }
+            ? { corpus_id: hitCorpus, namespace }
             : null;
           const cachedSource =
-            inlineSource || (sources.has(hit.record_id) ? sources.get(hit.record_id) : null);
-          const hasCachedVersion = !hit.version_id || versions.has(hit.version_id);
-          if (cachedSource && hasCachedVersion) {
-            if (!inlineSource) {
-              sources.delete(hit.record_id);
-              sources.set(hit.record_id, cachedSource);
-            }
-            let cachedVersion = null;
-            if (hit.version_id) {
-              cachedVersion = versions.get(hit.version_id);
-              versions.delete(hit.version_id);
-              versions.set(hit.version_id, cachedVersion);
-            }
+            inlineSource || confirmedSources.get(hit.record_id);
+          const cachedVersion = recordReads.getVersion(hit.record_id, hit.version_id);
+          if (cachedSource && (!hit.version_id || cachedVersion)) {
             finalizeHit(entry, cachedSource, cachedVersion);
             continue;
           }
@@ -1238,17 +1215,21 @@ export function createImages({ upstream, readable, history }) {
               { length: Math.min(HYDRATE_CONCURRENCY, queue.length) },
               async () => {
                 for (let next; !signal?.aborted && (next = queue.shift()); ) {
-                  const { hit, hitCorpus } = next;
+                  const { hit, hitCorpus, namespace } = next;
                   // Fallback to individual cached Record source & immutable Version reads.
                   const [source, versionData] = await Promise.all([
                     hitCorpus
-                      ? { corpus_id: hitCorpus, namespace: nonEmpty(hit.namespace) }
-                      : fetchSource(timed.call, hit.record_id, signal),
+                      ? { corpus_id: hitCorpus, namespace }
+                      : confirmedSources.get(hit.record_id) || fetchSource(timed.call, hit.record_id, signal),
                     hit.version_id
                       ? fetchVersion(timed.call, hit.record_id, hit.version_id, signal)
                       : null,
                   ]);
-                  finalizeHit(next, source, versionData);
+                  signal.throwIfAborted();
+                  if (source && ids.includes(source.corpus_id)) {
+                    if (versionData) recordReads.setVersion(hit.record_id, hit.version_id, versionData);
+                    finalizeHit(next, source, versionData);
+                  }
                 }
               },
             ),
@@ -1257,7 +1238,7 @@ export function createImages({ upstream, readable, history }) {
       }
       signal?.throwIfAborted();
 
-      const items = enriched.filter(Boolean).slice(0, limit);
+      const items = enriched.filter((item) => item && ids.includes(item.corpus_id)).slice(0, limit);
       const phases = parseServerTiming(response.serverTiming);
       const data = {
         mode,

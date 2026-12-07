@@ -787,6 +787,10 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
 });
 
 test("Tout lance les recherches en parallèle et présente les images dans un rail", async ({ page }) => {
+  engine.options.profiles = [
+    { name: "default", provider: { kind: "engine" } },
+    { name: "deep", provider: { kind: "plugin" } },
+  ];
   // Enough hits to require scrolling inside the rail even on a desktop.
   const original = engine.ws.photos.find((photo) => photo.record_id === "rec_photo")!;
   const extras = Array.from({ length: 15 }, (_, i) => ({
@@ -826,6 +830,9 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
     expect(requests.map((params) => [params.get("q"), params.get("corpora")])).toEqual([
       ["harbor", "wires"], ["harbor", "wires"],
     ]);
+    const imageRequest = requests.find((params) => params.get("modality") === "image");
+    expect(imageRequest?.get("profile")).toBe("default");
+    expect(imageRequest?.get("limit")).toBe("16");
     await expect(strip.locator("[aria-busy=true]")).toBeVisible();
     await expect(headlines(page).filter({ hasText: "Harbor at dawn" })).toHaveCount(0);
     releaseText();
@@ -841,6 +848,10 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
   }
   await expect(strip.getByRole("heading", { name: "Images", exact: true })).toBeVisible();
   await expect(strip.getByText("16+ images")).toBeVisible();
+  const thumbnails = strip.locator(".photo-card img");
+  await expect(thumbnails.nth(3)).toHaveAttribute("fetchpriority", "high");
+  await expect(thumbnails.nth(5)).toHaveAttribute("loading", "eager");
+  await expect(thumbnails.nth(6)).toHaveAttribute("loading", "lazy");
   expect((await strip.boundingBox())!.y).toBeLessThan((await workspace.boundingBox())!.y);
   await expect(workspace.getByRole("combobox", { name: "Trier" })).toBeVisible();
   await expect(pills(page).getByRole("status")).toHaveText("1 résultat pour « harbor »");
@@ -915,4 +926,24 @@ test("Tout gère les recherches sans images ou sans textes", async ({ page }) =>
   await expect(page.getByRole("heading", { name: "Aucun document pour ces critères." })).toBeVisible();
   await expect(timing).toBeVisible();
   await expect(strip).toHaveCount(0);
+});
+
+test("Tout skips the image strip when all selected corpora are text-only", async ({ page }) => {
+  answer(["rec_wport", "rec_photo"]);
+  await page.route("**/demo/corpora", async (route) => {
+    await route.fulfill({ json: { items: [
+      { corpus_id: "wires", name: "Archive", demo: false, common: [], own: [], documents: 2, has_images: false },
+    ] } });
+  });
+  const modalities: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/demo/explore" && url.searchParams.get("q") === "port")
+      modalities.push(url.searchParams.get("modality") || "");
+  });
+
+  await page.goto("/?view=explorer&q=port");
+  await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
+  await expect(page.locator(".explorer-image-strip")).toHaveCount(0);
+  expect(modalities).toEqual(["text"]);
 });

@@ -1472,7 +1472,7 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
   };
 
   // The corpora read, with the common fields and each one's filterable own fields.
-  const listed = (await get("/demo/corpora")).data.items;
+  const listed = (await get("/demo/corpora?counts=wait")).data.items;
   assert.deepEqual(listed.map((c) => [c.corpus_id, c.name, c.demo]), [["demo", "Espace démo", true], ["wires", "Dépêches", false]]);
   assert.ok(listed[1].common.some((f) => f.name === "metadata.language"));
   assert.deepEqual(listed[1].own.map((f) => f.name), ["desk"]);
@@ -1909,12 +1909,14 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
         return res.end(thumbBytes);
       }
       if (partKey === "image" && variant === "original") {
+        const gzipped = zlib.gzipSync(largeOriginal);
         res.writeHead(200, {
           "Content-Type": "image/png",
-          "Content-Length": String(largeOriginal.length),
+          "Content-Length": String(gzipped.length),
+          "Content-Encoding": "gzip",
           ETag: '"orig-sha256"',
         });
-        return res.end(largeOriginal);
+        return res.end(gzipped);
       }
       if (partKey === "vector") {
         res.writeHead(200, {
@@ -1941,13 +1943,13 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   const expectedCsp =
     "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-  // Default variant is thumbnail; safe raster image is served inline with strict CSP, ETag, and private immutable caching.
+  // The default thumbnail is served inline with strict CSP and a weak validator.
   const thumb = await fetch(`${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content`);
   assert.equal(thumb.status, 200);
   assert.equal(thumb.headers.get("content-type"), "image/jpeg");
   assert.equal(thumb.headers.get("content-disposition"), "inline");
-  assert.equal(thumb.headers.get("etag"), '"thumb-sha256"');
-  assert.equal(thumb.headers.get("cache-control"), "private, max-age=86400, immutable");
+  assert.equal(thumb.headers.get("etag"), 'W/"thumb-sha256"');
+  assert.equal(thumb.headers.get("cache-control"), "private, no-cache");
   assert.equal(thumb.headers.get("x-content-type-options"), "nosniff");
   assert.equal(thumb.headers.get("content-security-policy"), expectedCsp);
   assert.deepEqual(Buffer.from(await thumb.arrayBuffer()), thumbBytes);
@@ -1955,19 +1957,20 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   assert.equal(thumbCall.url, "/v0/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail");
   assert.equal(thumbCall.auth, "Bearer fixture-server-key");
 
-  // If-None-Match is forwarded (exact and multi-value weak validators) and yields 304 Not Modified.
+  // The engine rechecks content access with the cached validator before the
+  // facade answers exact and multi-value weak browser validators.
   for (const validator of ['"thumb-sha256"', '"other-sha256", W/"thumb-sha256"']) {
     const notModified = await fetch(
       `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail`,
       { headers: { "If-None-Match": validator } },
     );
     assert.equal(notModified.status, 304, validator);
-    assert.equal(notModified.headers.get("etag"), '"thumb-sha256"', validator);
-    assert.equal(notModified.headers.get("cache-control"), "private, max-age=86400, immutable", validator);
+    assert.equal(notModified.headers.get("etag"), 'W/"thumb-sha256"', validator);
+    assert.equal(notModified.headers.get("cache-control"), "private, no-cache", validator);
     assert.equal(notModified.headers.get("x-content-type-options"), "nosniff", validator);
     assert.equal(notModified.headers.get("content-security-policy"), expectedCsp, validator);
     assert.equal((await notModified.arrayBuffer()).byteLength, 0, validator);
-    assert.equal(seen.at(-1).ifNoneMatch, validator);
+    assert.equal(seen.at(-1).ifNoneMatch, '"thumb-sha256"');
   }
 
   // Encoded Part keys containing characters outside \w.- (e.g. colons) decode and proxy cleanly.
@@ -1981,15 +1984,16 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   );
   assert.deepEqual(Buffer.from(await encodedKey.arrayBuffer()), thumbBytes);
 
-  // Original variant streams > 2 MiB binary payload without hitting JSON buffer caps.
+  // Decode an encoded upstream part while streaming > 2 MiB past the JSON buffer cap.
   const orig = await fetch(
     `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content?variant=original`,
   );
   assert.equal(orig.status, 200);
   assert.equal(orig.headers.get("content-type"), "image/png");
   assert.equal(orig.headers.get("content-disposition"), "inline");
-  assert.equal(orig.headers.get("cache-control"), "private, max-age=86400, immutable");
-  assert.equal(orig.headers.get("content-length"), String(largeOriginal.length));
+  assert.equal(orig.headers.get("cache-control"), "private, no-cache");
+  assert.equal(orig.headers.get("content-length"), null);
+  assert.equal(orig.headers.get("content-encoding"), null);
   assert.deepEqual(Buffer.from(await orig.arrayBuffer()), largeOriginal);
 
   // Non-raster types (SVG) and missing Content-Type are forced to attachment and safe defaults.
@@ -2622,13 +2626,15 @@ test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size
         Origin: base,
         Cookie: cookie,
         "Content-Type": "image/png",
+        Connection: "close",
         ...(chunked ? { "Transfer-Encoding": "chunked" } : { "Content-Length": String(oversized.length) }),
       };
       const req = http.request(
         { host: "127.0.0.1", port, method: "POST", path: "/demo/uploads/image", headers },
         (res) => {
+          res.once("end", () => resolve(res.statusCode));
+          res.once("error", reject);
           res.resume();
-          resolve(res.statusCode);
         },
       );
       req.on("error", (err) => {
@@ -2651,6 +2657,7 @@ test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size
 test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no-store, and fails closed when a corpus is dropped", async (t) => {
   const thumbBytes = SAMPLE_JPEG;
   let extraReadable = true;
+  let quarantine = false;
   const seen = [];
   const makeRecord = (recordId, corpusId) => ({
     record_id: recordId,
@@ -2682,7 +2689,7 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
     for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
     const url = new URL(req.url, "http://127.0.0.1");
-    seen.push({ method: req.method, path: url.pathname });
+    seen.push({ method: req.method, path: url.pathname, validator: req.headers["if-none-match"] });
     const json = (status, data) => {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(data));
@@ -2728,10 +2735,16 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
     }
     const content = url.pathname.match(/^\/v0\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/);
     if (req.method === "GET" && content) {
+      if (quarantine && content[1] === "rec_extra") return json(404, { code: "not_found" });
+      const etag = `"etag-${content[1]}"`;
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, { ETag: etag });
+        return res.end();
+      }
       res.writeHead(200, {
         "Content-Type": "image/jpeg",
         "Content-Length": String(thumbBytes.length),
-        ETag: `"etag-${content[1]}"`,
+        ETag: etag,
       });
       return res.end(thumbBytes);
     }
@@ -2754,6 +2767,7 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
   const unauth = await fetch(`${base}/demo/explore/records/rec_demo/versions/ver_rec_demo/parts/image/content`);
   assert.equal(unauth.status, 401);
   assert.equal(unauth.headers.get("cache-control"), "no-store");
+  assert.equal(unauth.headers.get("clear-site-data"), null);
   assert.deepEqual(
     seen.slice(beforeUnauth).filter((c) => c.path.startsWith("/v0/records/")),
     [],
@@ -2780,7 +2794,7 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
       headers: { Cookie: cookie },
     });
     assert.equal(res.status, 200, id);
-    assert.equal(res.headers.get("cache-control"), "private, max-age=86400, immutable", id);
+    assert.equal(res.headers.get("cache-control"), "private, no-cache", id);
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), thumbBytes);
   }
   const thumbCalls = seen.slice(beforeThumbs);
@@ -2794,6 +2808,23 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
     2,
   );
 
+  const extraThumb = `${base}/demo/explore/records/rec_extra/versions/ver_rec_extra/parts/image/content`;
+  const beforeWarm = seen.length;
+  const warm = await fetch(extraThumb, { headers: { Cookie: cookie } });
+  assert.deepEqual(Buffer.from(await warm.arrayBuffer()), thumbBytes);
+  assert.equal(seen.length, beforeWarm + 1);
+  assert.equal(seen.at(-1).validator, '"etag-rec_extra"', "warm bytes are revalidated by the engine");
+  assert.equal((await fetch(extraThumb)).status, 401, "cached bytes still require a session");
+  assert.equal(seen.length, beforeWarm + 1);
+
+  quarantine = true;
+  assert.equal((await fetch(extraThumb, { headers: { Cookie: cookie } })).status, 404,
+    "a cached thumbnail cannot disclose a version that the engine has since quarantined");
+  quarantine = false;
+  const refilled = await fetch(extraThumb, { headers: { Cookie: cookie } });
+  assert.equal(refilled.status, 200);
+  await refilled.arrayBuffer();
+
   // 3. Upstream 503 during record authorization returns 503 with Cache-Control: no-store.
   const flaky = await fetch(`${base}/demo/explore/records/rec_flaky/versions/ver_1/parts/image/content`, {
     headers: { Cookie: cookie },
@@ -2804,7 +2835,7 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
   // 4. Dropping "extra" from readable() immediately revokes cached auth and fails closed (404, no-store).
   extraReadable = false;
   const cached = await fetch(`${base}/demo/corpora`, { headers: { Cookie: cookie } });
-  assert.equal(cached.headers.get("cache-control"), "private, max-age=30, stale-while-revalidate=60");
+  assert.equal(cached.headers.get("cache-control"), "private, no-cache");
   assert.match(cached.headers.get("vary"), /Cookie/i);
   const refreshed = await fetch(`${base}/demo/corpora?fresh=1`, { headers: { Cookie: cookie } });
   assert.equal(refreshed.status, 200);
@@ -2819,4 +2850,14 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
     seen.slice(beforeRevoked).every((c) => !c.path.includes("/parts/")),
     "revoked corpus record must fail closed without fetching part content",
   );
+
+  extraReadable = true;
+  assert.equal((await fetch(`${base}/demo/corpora?fresh=1`, { headers: { Cookie: cookie } })).status, 200);
+  const beforeRestored = seen.length;
+  const restored = await fetch(extraThumb, { headers: { Cookie: cookie } });
+  assert.equal(restored.status, 200);
+  assert.deepEqual(Buffer.from(await restored.arrayBuffer()), thumbBytes);
+  const restoredReads = seen.slice(beforeRestored).filter((c) => c.path.includes("/parts/"));
+  assert.equal(restoredReads.length, 1);
+  assert.equal(restoredReads[0].validator, undefined, "the dropped corpus's cached bytes were evicted");
 });

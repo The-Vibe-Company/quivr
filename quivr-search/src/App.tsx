@@ -434,26 +434,32 @@ function Dashboard({
   }, [backgroundReady]);
   useEffect(() => {
     const controller = new AbortController();
+    const applyCorpora = (items: Corpus[]) => {
+      setAllCorpora(items);
+      // A corpus the address names that the demo no longer reads is dropped.
+      const known = new Set(items.map((c) => c.corpus_id));
+      setFeedCorpora((ids) => {
+        const kept = ids.filter((id) => known.has(id));
+        return kept.length === ids.length ? ids : kept.length ? kept : [corpus];
+      });
+      // Every corpus named gone: the Explorer spans them all.
+      setExplored((ids) => {
+        const kept = ids.filter((id) => known.has(id));
+        return kept.length === ids.length ? ids : kept;
+      });
+      setCorporaRead(true);
+    };
     Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
       return fetchCorpora(controller.signal);
     })
-      .then((list) => {
+      .then(async ({ items, counts_refreshing }) => {
         if (controller.signal.aborted) return;
-        setAllCorpora(list.items);
-        // A corpus the address names that the demo no longer reads is dropped.
-        const known = new Set(list.items.map((c) => c.corpus_id));
-        const keep = (ids: string[]) => {
-          const kept = ids.filter((id) => known.has(id));
-          return kept.length === ids.length ? ids : kept.length ? kept : [corpus];
-        };
-        setFeedCorpora(keep);
-        // Every corpus named gone: the Explorer spans them all.
-        setExplored((ids) => {
-          const kept = ids.filter((id) => known.has(id));
-          return kept.length === ids.length ? ids : kept;
-        });
-        setCorporaRead(true);
+        applyCorpora(items);
+        if (counts_refreshing) {
+          const withCounts = await fetchCorpora(controller.signal, true);
+          if (!controller.signal.aborted) applyCorpora(withCounts.items);
+        }
       })
       .catch((error) => {
         if (controller.signal.aborted) return;

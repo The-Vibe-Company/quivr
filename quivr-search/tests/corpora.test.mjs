@@ -49,3 +49,58 @@ test("ordinary reads revalidate configured corpora after 60 seconds", async (t) 
   listStatus = 200;
   assert.deepEqual(await corpora.readable(), ["demo", "archive-new"]);
 });
+
+test("ordinary confirmations serve stale state while an explicit check awaits eviction", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const { promise, resolve } = Promise.withResolvers();
+  const dropped = [];
+  let checks = 0;
+  const corpora = demoCorpora({
+    onDropped: (ids) => dropped.push(...ids),
+    upstream: async (path, method) => {
+      if (method === "POST") return { status: 201, data: { corpus_id: "demo" } };
+      assert.equal(path, "/v0/corpora/demo");
+      checks++;
+      return promise;
+    },
+  });
+
+  await corpora.ready();
+  t.mock.timers.tick(24_999);
+  assert.equal(await corpora.confirm(), true);
+  assert.equal(checks, 0);
+  t.mock.timers.tick(1);
+  assert.equal(await corpora.confirm(), true);
+  assert.equal(await corpora.confirm(), true);
+  assert.equal(checks, 1);
+  assert.deepEqual(dropped, []);
+  const fresh = corpora.confirm({ fresh: true });
+  resolve({ status: 404 });
+  assert.equal(await fresh, false);
+  assert.equal(corpora.demo(), undefined);
+  assert.deepEqual(dropped, ["demo"]);
+});
+
+
+test("an expired confirmation preserves the corpus on errors and retries after backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const dropped = [];
+  const statuses = [403, 409, 503, 200];
+  const corpora = demoCorpora({
+    onDropped: (ids) => dropped.push(...ids),
+    upstream: async (path, method) => method === "POST"
+      ? { status: 201, data: { corpus_id: "demo" } }
+      : { status: statuses.shift() },
+  });
+  await corpora.ready();
+  t.mock.timers.tick(30_000);
+  for (const remaining of [3, 2, 1]) {
+    await assert.rejects(corpora.confirm(), { status: 503 });
+    assert.equal(corpora.demo(), "demo");
+    await assert.rejects(corpora.confirm(), { status: 503 });
+    assert.equal(statuses.length, remaining);
+    t.mock.timers.tick(2000);
+  }
+  assert.deepEqual(dropped, []);
+  assert.equal(await corpora.confirm(), true);
+});
