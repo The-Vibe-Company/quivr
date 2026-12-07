@@ -98,7 +98,7 @@ func catalogPredicates(q content.RecordQuery, args *[]any, corpusSQL string) str
 	// The scalar primary-key lookup preserves the ordered plan even without
 	// corpus statistics. A bound corpus needs only one archive check per page.
 	where := " AND NOT COALESCE((SELECT c.archived FROM corpora c WHERE c.organization=$1 AND c.id=" + corpusSQL + "),false)"
-	where += catalogMetadata(q, args) + catalogModality(q.Modality, args)
+	where += catalogMetadata(q, args)
 	if q.AcceptedAfter != nil || q.AcceptedBefore != nil {
 		where += " AND current_accepted_at IS NOT NULL"
 	}
@@ -115,7 +115,7 @@ func catalogPredicates(q content.RecordQuery, args *[]any, corpusSQL string) str
 
 // Records reads one keyset page, defaulting to the original byte-wise ID order.
 func (s RecordStore) Records(ctx context.Context, org, corpusID string, q content.RecordQuery) ([]content.Record, error) {
-	if len(q.Metadata) > 0 || q.Modality != "" {
+	if len(q.Metadata) > 0 {
 		return s.metadataRecords(ctx, org, corpusID, q)
 	}
 	q.CorpusIDs = union(q.CorpusIDs, nil)
@@ -132,10 +132,11 @@ func (s RecordStore) Records(ctx context.Context, org, corpusID string, q conten
 	args = append(args, q.Limit)
 	// Each corpus contributes at most one page. The outer merge can never
 	// sort the corpus; its input is bounded by the requested corpus count.
-	page := `SELECT id,corpus_id,namespace,record_key,withdrawn,coalesce(current_version_id,'') AS current_version_id,current_accepted_at FROM records WHERE ` + where + ` ORDER BY ` + order + fmt.Sprintf(" LIMIT $%d", len(args))
+	limit := fmt.Sprintf("$%d", len(args))
+	page := catalogWindow(catalogColumns, where, order, limit, q.Modality)
 	sql := page
 	if len(q.CorpusIDs) > 1 {
-		sql = `SELECT page.* FROM unnest($2::text[]) AS requested(corpus_id) CROSS JOIN LATERAL (` + page + `) page ORDER BY ` + order + fmt.Sprintf(" LIMIT $%d", len(args))
+		sql = `SELECT page.* FROM unnest($2::text[]) AS requested(corpus_id) CROSS JOIN LATERAL (` + page + `) page ORDER BY ` + order + ` LIMIT ` + limit
 	}
 	rows, err := database(ctx, s.Pool).Query(ctx, sql, args...)
 	if err != nil {
@@ -151,6 +152,21 @@ func (s RecordStore) Records(ctx context.Context, org, corpusID string, q conten
 		records = append(records, r)
 	}
 	return records, rows.Err()
+}
+
+// catalogWindow seeks the populated and pending masks separately so neither
+// branch hides the other's partial index. Both use the same cursor and cap
+// before merging. Coverage and eligibility still fence each admitted Record.
+func catalogWindow(columns, where, order, limit, modality string) string {
+	selectRows := "SELECT " + columns + " FROM records WHERE " + where
+	ordered := " ORDER BY " + order + " LIMIT " + limit
+	bit := catalogModalityBit(modality)
+	if bit != 1 && bit != 2 {
+		return selectRows + catalogModality(modality, false) + ordered
+	}
+	populated := selectRows + " AND " + recordModalityBitSQL(bit) + catalogServedModality(bit, false, true)
+	pending := selectRows + " AND records.current_modality_mask IS NULL" + catalogServedModality(bit, false, false)
+	return "SELECT * FROM ((" + populated + ordered + ") UNION ALL (" + pending + ordered + ")) AS modality_page" + ordered
 }
 
 // catalogCursor is shared by ordered windows and candidate pages, so the
@@ -188,7 +204,7 @@ func (s RecordStore) CountRecords(ctx context.Context, org, corpusID string, q c
 	args := []any{org, corpusID}
 	var count int64
 	where := catalogRange(q, &args)
-	where += visibilityPredicate(ctx, &args, "records")
+	where += visibilityPredicate(ctx, &args, "records") + catalogModality(q.Modality, false)
 	err := database(ctx, s.Pool).QueryRow(ctx, "SELECT count(*) FROM records WHERE "+where, args...).Scan(&count)
 	return count, err
 }

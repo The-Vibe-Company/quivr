@@ -9,15 +9,56 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
 
-// catalogModality uses the segmentation of the serving projection. Legacy
-// derivations use the same region-or-text inference as InferredModality.
-func catalogModality(modality string, args *[]any) string {
-	if modality == "" {
+// catalogModality narrows candidates with the Record mask and then checks
+// current eligibility and serving coverage. The mask is populated only when
+// every coverage row for the current Version refers to the same segmentation.
+func catalogModality(modality string, versionJoined bool) string {
+	bit := catalogModalityBit(modality)
+	if bit == 0 {
 		return ""
 	}
-	*args = append(*args, modality)
-	return " AND EXISTS (SELECT 1" + catalogModalityMembershipSQL(routedGenerationSQL("records.organization", "records.corpus_id")) +
-		" AND " + segmentModalitySQL + "=" + fmt.Sprintf("$%d", len(*args)) + ")"
+	return " AND (" + recordModalityBitSQL(bit) + " OR records.current_modality_mask IS NULL)" +
+		catalogServedModality(bit, versionJoined, false)
+}
+
+func catalogModalityBit(modality string) int {
+	switch modality {
+	case content.ModalityText:
+		return 1
+	case content.ModalityImage:
+		return 2
+	case content.ModalityAudio:
+		return 4
+	case content.ModalityVideo:
+		return 8
+	default:
+		return 0
+	}
+}
+
+func recordModalityBitSQL(bit int) string {
+	// Literals let PostgreSQL prove the partial-index predicate even when
+	// the connection uses a generic plan.
+	return fmt.Sprintf("(records.current_modality_mask & %d) <> 0", bit)
+}
+
+func catalogServedModality(bit int, versionJoined, maskMatches bool) string {
+	join, eligible := "", ""
+	if !versionJoined {
+		join = " JOIN record_versions v ON (v.organization,v.id)=(pc.organization,pc.version_id)"
+		eligible = " AND " + strings.ReplaceAll(eligibleVersionPointSQL, "r.", "records.")
+	}
+	mask := ""
+	if !maskMatches {
+		mask = fmt.Sprintf(` AND (COALESCE(records.current_modality_mask,(
+ SELECT COALESCE(header.modality_mask,(`+segmentationModalityMaskSQL+`=(header.organization,header.id)))
+ FROM segmentations header WHERE (header.organization,header.id)=(pc.organization,pc.segmentation_id)
+ )) & %d) <> 0`, bit)
+	}
+	return ` AND EXISTS (SELECT 1 FROM projection_coverage pc` + join +
+		` WHERE pc.organization=records.organization AND pc.version_id=records.current_version_id
+ AND pc.generation_id=` + routedGenerationSQL("records.organization", "records.corpus_id") +
+		` AND ` + effectiveCoverageSQL("pc") + eligible + mask + " OFFSET 0)"
 }
 
 const segmentModalitySQL = `COALESCE(NULLIF(sg.derivation->>'modality',''),
@@ -31,16 +72,6 @@ const segmentModalityBitSQL = `(CASE ` + segmentModalitySQL + `
 // enrichment changes only lexical text, leaving this summary valid.
 const segmentationModalityMaskSQL = `SELECT bit_or(` + segmentModalityBitSQL + `)
  FROM segments sg WHERE (sg.organization,sg.segmentation_id)`
-
-func catalogModalityMembershipSQL(generation string) string {
-	return ` FROM projection_coverage pc JOIN segments sg
-   ON (sg.organization,sg.segmentation_id)=(pc.organization,pc.segmentation_id)
- JOIN record_versions v ON (v.organization,v.id)=(pc.organization,pc.version_id)
- WHERE pc.organization=records.organization AND pc.version_id=records.current_version_id
- AND pc.generation_id=` + generation + `
- AND ` + effectiveCoverageSQL("pc") + `
- AND ` + strings.ReplaceAll(eligibleVersionPointSQL, "r.", "records.")
-}
 
 // FenceCatalog checks the route, identity, timestamp, visibility and canonical
 // eligibility together. Candidates select only point lookups in one snapshot.

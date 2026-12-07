@@ -369,7 +369,9 @@ func compactFacetRowsSQL(ctx context.Context, org string, q content.FacetQuery) 
 	bind := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	where := facetRecordPredicates(ctx, q, "", &args)
 	routes := make([]string, 0, len(q.Records.FilterRoutes))
+	filtered := false
 	for _, route := range q.Records.FilterRoutes {
+		filtered = filtered || len(route.Filters) > 0
 		scope := `(SELECT scope_id FROM facet_scopes WHERE (organization,corpus_id,generation_id)=($1,` +
 			bind(route.CorpusID) + "," + bind(route.GenerationID) + "))"
 		conds := []string{"fv.scope_id=" + scope}
@@ -388,7 +390,7 @@ func compactFacetRowsSQL(ctx context.Context, org string, q content.FacetQuery) 
 	// Aggregate integer keys first. Decode the dictionary only once per
 	// distinct value before merging buckets across scopes and calendar periods.
 	eligible := "NOT MATERIALIZED"
-	if q.Records.Modality != "" {
+	if q.Records.Modality != "" && !filtered {
 		// Membership can inspect several passages. Evaluate it once per
 		// eligible Record, before fanning out to that Record's facet values.
 		eligible = "MATERIALIZED"
@@ -497,7 +499,7 @@ func facetRecordPredicates(ctx context.Context, q content.FacetQuery, below stri
 	if below != "" {
 		where += ` AND records.id COLLATE "C" >= ` + bind(recordIDPrefix) + ` AND records.id COLLATE "C" < ` + bind(below)
 	}
-	return where + " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
+	return where + " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.") + catalogModality(q.Records.Modality, true)
 }
 
 // filterValuesFieldsSQL counts several fields in one statement. The filter

@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestCatalogAndFacetsFilterByServingModality(t *testing.T) {
+func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 	ctx := t.Context()
 	pool := queueWorkPool(t, ctx)
 	if err := Migrate(ctx, pool); err != nil {
@@ -165,14 +165,14 @@ func TestCatalogAndFacetsFilterByServingModality(t *testing.T) {
 			}
 		}
 		check(ctx, q, 2, true)
-		check(visibility.WithPrincipals(ctx, []string{"reader"}), q, 2, false)
+		check(visibility.WithPrincipals(ctx, []string{"reader"}), q, 1, false)
 		q.Modality = "text"
 		check(ctx, q, 2, true)
 
 		// A previous binary's payload still serves its unfiltered rollup. A
 		// mode request scans until that payload has been refreshed.
 		exec(`UPDATE facet_snapshots SET data=data-'modalities' WHERE organization=$1 AND corpus_id=$2`, org, cid)
-		check(ctx, q, 1, false)
+		check(ctx, q, 2, false)
 		q.Modality = ""
 		check(ctx, q, 5, true)
 	})

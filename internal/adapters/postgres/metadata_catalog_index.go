@@ -72,13 +72,6 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	if len(q.CorpusIDs) == 0 {
 		q.CorpusIDs = []string{corpusID}
 	}
-	// A modality-only caller does not need metadata mappings to use the
-	// bounded window. The modality predicate resolves the served route.
-	if len(q.FilterRoutes) == 0 && len(q.Metadata) == 0 && q.Modality != "" {
-		for _, id := range q.CorpusIDs {
-			q.FilterRoutes = append(q.FilterRoutes, content.CatalogFilterRoute{CorpusID: id})
-		}
-	}
 	result = []content.Record{}
 	seen := map[string]bool{}
 	for _, id := range q.CorpusIDs {
@@ -250,14 +243,14 @@ func metadataOrderedWindow(ctx context.Context, tx pgx.Tx, org, id string, q con
 	args := []any{org, id}
 	unfiltered := q
 	unfiltered.Metadata = nil
-	unfiltered.Modality = ""
 	where := catalogRange(unfiltered, &args)
 	cursor, order := catalogCursor(q, &args)
 	where += cursor + visibilityPredicate(ctx, &args, "records")
 	args = append(args, size)
 	limit := fmt.Sprintf("$%d", len(args))
-	matched := metadataCatalogPredicate(q, &args, store) + catalogModality(q.Modality, &args)
-	sql := `WITH records AS MATERIALIZED (SELECT organization,` + catalogColumns + ` FROM records WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ` + limit + `)
+	matched := metadataCatalogPredicate(q, &args, store)
+	window := catalogWindow("organization,"+catalogColumns, where, order, limit, q.Modality)
+	sql := `WITH records AS MATERIALIZED (` + window + `)
  SELECT ` + catalogColumns + `, (true` + matched + `) AS matched FROM records ORDER BY ` + order
 	results, err := metadataStatement(ctx, tx, sql, args...)
 	if err != nil {
@@ -426,7 +419,7 @@ func metadataCandidatePage(ctx context.Context, tx pgx.Tx, org, id string, q con
 	args := []any{org, id, versions}
 	unfiltered := q
 	unfiltered.Metadata = nil
-	where := catalogRange(unfiltered, &args) + metadataCatalogPredicate(q, &args, store)
+	where := catalogRange(unfiltered, &args) + metadataCatalogPredicate(q, &args, store) + catalogModality(q.Modality, false)
 	cursor, order := catalogCursor(q, &args)
 	where += cursor + visibilityPredicate(ctx, &args, "records")
 	args = append(args, q.Limit)

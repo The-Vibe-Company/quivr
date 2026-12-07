@@ -35,6 +35,7 @@ const (
 	facetSampleDeadline = 5 * time.Minute
 	// About this many Records are counted in a sample.
 	facetSampleRecords = 15000
+	facetSampleSpan    = 1 << 16
 	// A snapshot keeps this many values of a field, and days of a date field.
 	facetSnapshotValues = 1000
 	facetSnapshotDays   = 100000
@@ -97,11 +98,22 @@ func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.
 	checkedSlow, skipExact := false, false
 	if _, enforced := visibility.Principals(ctx); !enforced {
 		if days, ok := snapshotScope(q); ok {
-			counts, ok, slow, err := s.snapshotFacets(ctx, org, q, days)
+			counts, ok, durationMS, err := s.snapshotFacets(ctx, org, q, days)
 			if err != nil || ok {
 				return counts, err
 			}
-			checkedSlow, skipExact = true, slow
+			checkedSlow, skipExact = true, durationMS > facetExactAttempt.Milliseconds()
+			// On a cold, broad modal request, probe the same ID range
+			// the sampler uses before starting a full membership scan.
+			if durationMS == 0 && days == (dayRange{}) && q.Records.Modality != "" {
+				bound, err := s.facetSampleBound(ctx, org, q)
+				if err != nil {
+					return content.FacetCounts{}, err
+				}
+				if bound <= facetSampleSpan/4 {
+					return s.countFacetSample(ctx, org, q, bound)
+				}
+			}
 		}
 	}
 	if !checkedSlow {
@@ -255,9 +267,9 @@ func wholeDay(bound string, before time.Duration) (time.Time, bool) {
 // snapshotFacets merges the routed Corpora's snapshots. It answers only when
 // every Corpus has one of its routed generation and, across several Corpora,
 // every field kept all its values; it refreshes those missing or old. The third
-// return value reports whether the non-archived routed Corpora's stored snapshot
-// durations already exceed facetExactAttempt.
-func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.FacetQuery, days dayRange) (content.FacetCounts, bool, bool, error) {
+// return value sums the last snapshot build durations of the routed,
+// non-archived Corpora.
+func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.FacetQuery, days dayRange) (content.FacetCounts, bool, int64, error) {
 	routes := map[string]string{}
 	ids := []string{}
 	for _, r := range q.Records.FilterRoutes {
@@ -271,7 +283,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
  FROM corpora c LEFT JOIN facet_snapshots s ON s.organization=c.organization AND s.corpus_id=c.id AND s.data IS NOT NULL
  WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids, facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost), q.Records.Modality)
 	if err != nil {
-		return content.FacetCounts{}, false, false, err
+		return content.FacetCounts{}, false, 0, err
 	}
 	snapshots := []facetSnapshot{}
 	var asOf *time.Time
@@ -288,7 +300,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		var durationMS int64
 		if err = rows.Scan(&id, &archived, &generation, &data, &taken, &old, &durationMS); err != nil {
 			rows.Close()
-			return content.FacetCounts{}, false, false, err
+			return content.FacetCounts{}, false, 0, err
 		}
 		// An archived Corpus counts nothing, as in a live count.
 		if archived {
@@ -303,7 +315,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		var snap facetSnapshot
 		if err = json.Unmarshal(data, &snap.Fields); err != nil {
 			rows.Close()
-			return content.FacetCounts{}, false, false, err
+			return content.FacetCounts{}, false, 0, err
 		}
 		if *old {
 			refresh = append(refresh, id)
@@ -315,7 +327,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
-		return content.FacetCounts{}, false, false, err
+		return content.FacetCounts{}, false, 0, err
 	}
 	stale := []snapshotTarget{}
 	for _, id := range refresh {
@@ -326,19 +338,18 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 	if len(stale) > 0 {
 		s.refreshLater(ctx, org, stale)
 	}
-	skipExact := totalDurationMS > facetExactAttempt.Milliseconds()
 	if !usable {
-		return content.FacetCounts{}, false, skipExact, nil
+		return content.FacetCounts{}, false, totalDurationMS, nil
 	}
 	merged := make([][]rawBucket, len(q.Fields))
 	for i, f := range q.Fields {
 		var ok bool
 		if merged[i], ok = mergeSnapshots(snapshots, f, days); !ok {
-			return content.FacetCounts{}, false, skipExact, nil
+			return content.FacetCounts{}, false, totalDurationMS, nil
 		}
 	}
 	items, err := decodeFacets(q.Fields, merged)
-	return content.FacetCounts{Items: items, AsOf: asOf}, err == nil, skipExact, err
+	return content.FacetCounts{Items: items, AsOf: asOf}, err == nil, totalDurationMS, err
 }
 
 // mergeSnapshots selects a field's buckets as the live aggregation does:
@@ -535,6 +546,14 @@ func snapshotFields(fields []content.FacetField, counted [][]rawBucket) map[stri
 // sampleFacets counts the Records whose ID falls in a range sized for about
 // facetSampleRecords of them, and scales the counts up.
 func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.FacetQuery) (content.FacetCounts, error) {
+	bound, err := s.facetSampleBound(ctx, org, q)
+	if err != nil {
+		return content.FacetCounts{}, err
+	}
+	return s.countFacetSample(ctx, org, q, bound)
+}
+
+func (s RecordStore) facetSampleBound(ctx context.Context, org string, q content.FacetQuery) (int, error) {
 	ids := []string{}
 	for _, r := range q.Records.FilterRoutes {
 		ids = append(ids, r.CorpusID)
@@ -544,20 +563,22 @@ func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.Fac
 	args := []any{org, ids, recordIDPrefix, recordIDPrefix + "01"}
 	acl := visibilityPredicate(ctx, &args, "records")
 	if err := database(ctx, s.Pool).QueryRow(ctx, `SELECT count(*) FROM records WHERE organization=$1 AND corpus_id=ANY($2::text[]) AND id COLLATE "C">=$3 AND id COLLATE "C"<$4`+acl, args...).Scan(&probe); err != nil {
-		return content.FacetCounts{}, err
+		return 0, err
 	}
-	const span = 1 << 16
-	bound := span
-	if probe > 0 {
-		bound = int(math.Ceil(float64(facetSampleRecords) * span / 256 / float64(probe)))
+	if probe == 0 {
+		return facetSampleSpan, nil
 	}
+	return int(math.Ceil(float64(facetSampleRecords) * facetSampleSpan / 256 / float64(probe))), nil
+}
+
+func (s RecordStore) countFacetSample(ctx context.Context, org string, q content.FacetQuery, bound int) (content.FacetCounts, error) {
 	// The rest of the request's time bounds the count on the server too.
 	limit := facetSampleDeadline
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = time.Until(deadline)
 	}
 	below := ""
-	if bound < span {
+	if bound < facetSampleSpan {
 		below = recordIDPrefix + fmt.Sprintf("%04x", bound)
 	}
 	counted, err := s.boundedFacetRows(ctx, org, q, below, limit, "")
@@ -568,7 +589,7 @@ func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.Fac
 		items, err := decodeFacets(q.Fields, counted)
 		return content.FacetCounts{Items: items}, err
 	}
-	fraction := float64(bound) / span
+	fraction := float64(bound) / facetSampleSpan
 	for _, buckets := range counted {
 		for i := range buckets {
 			buckets[i].Count = int64(math.Round(float64(buckets[i].Count) / fraction))

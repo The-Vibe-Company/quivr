@@ -245,7 +245,7 @@ func (s Service) BrowseRecordsAcross(ctx context.Context, scope corpus.Scope, id
 	if q.Limit < 1 {
 		return nil, nil, ErrInvalid
 	}
-	if catalog, ok := s.Catalog.(RoutedCatalog); ok && (len(q.Metadata) > 0 || q.Modality != "") && len(q.FilterRoutes) > 0 {
+	if catalog, ok := s.Catalog.(RoutedCatalog); ok && len(q.Metadata) > 0 && len(q.FilterRoutes) > 0 {
 		records, next, fallback, err := catalog.browse(ctx, scope, q)
 		if !fallback || ctx.Err() != nil {
 			return records, next, err
