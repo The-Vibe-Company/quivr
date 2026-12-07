@@ -411,10 +411,10 @@ func prepareSegmentation(ctx context.Context, tx pgx.Tx, org string, result cont
 	}
 	return func() error {
 		// Mutable progress follows the journal fence in prepared groups.
-		if _, err := tx.Exec(ctx, finishSegmentationSQL, org, result.VersionID, result.ID); err != nil {
-			return err
-		}
-		return enqueueProjectionPurge(ctx, tx, org, result.VersionID)
+		writes := &pgx.Batch{}
+		writes.Queue(finishSegmentationSQL, org, result.VersionID, result.ID)
+		writes.Queue(enqueueProjectionPurgeSQL, org, result.VersionID)
+		return tx.SendBatch(ctx, writes).Close()
 	}, nil
 }
 
@@ -1631,21 +1631,34 @@ FROM unnest($1::text[],$2::text[],$3::text[]) AS req(organization,version_id,seg
 
 var _ content.LeadSegmentLocator = ProjectionStore{}
 
-// Storage omits empty derivation values without changing the domain encoding
-// used by segment/segmentation identity or the packed source-range contract.
+// Keep the storage encoding sparse while preserving the domain encoding used
+// by segment identity. Conversion checks that the fields and types still match.
+type storedSegmentDerivation struct {
+	SourceRanges     []content.SourceRange   `json:"source_ranges,omitempty"`
+	SourceSeparator  string                  `json:"source_separator,omitempty"`
+	Region           *content.ImageRegion    `json:"region,omitempty"`
+	Temporal         *content.TemporalAnchor `json:"temporal,omitempty"`
+	Modality         string                  `json:"modality,omitempty"`
+	Ordinal          int                     `json:"ordinal,omitempty"`
+	UTF8Start        int                     `json:"utf8_start,omitempty"`
+	UTF8End          int                     `json:"utf8_end,omitempty"`
+	TokenStart       int                     `json:"token_start,omitempty"`
+	TokenEnd         int                     `json:"token_end,omitempty"`
+	Overlap          int                     `json:"overlap_tokens,omitempty"`
+	HardStart        bool                    `json:"hard_start,omitempty"`
+	HardEnd          bool                    `json:"hard_end,omitempty"`
+	NormalizedSHA256 string                  `json:"normalized_content_sha256,omitempty"`
+	TitleFullSHA256  string                  `json:"full_title_sha256,omitempty"`
+	TitleUsedSHA256  string                  `json:"title_used_sha256,omitempty"`
+	TitleTokens      int                     `json:"title_tokens,omitempty"`
+	TitleTruncated   bool                    `json:"title_truncated,omitempty"`
+	ModelInput       string                  `json:"model_input,omitempty"`
+	ModelInputSHA256 string                  `json:"model_input_sha256,omitempty"`
+	ModelTokens      int                     `json:"model_tokens,omitempty"`
+	LexicalText      string                  `json:"lexical_text,omitempty"`
+	Provenance       json.RawMessage         `json:"provenance,omitempty"`
+}
+
 func compactSegmentDerivation(d content.SegmentDerivation) ([]byte, error) {
-	raw, err := json.Marshal(d)
-	if err != nil {
-		return nil, err
-	}
-	var fields map[string]json.RawMessage
-	if err = json.Unmarshal(raw, &fields); err != nil {
-		return nil, err
-	}
-	for key, value := range fields {
-		if key != "provenance" && (string(value) == "0" || string(value) == "false" || string(value) == `""` || string(value) == "null") {
-			delete(fields, key)
-		}
-	}
-	return json.Marshal(fields)
+	return json.Marshal(storedSegmentDerivation(d))
 }

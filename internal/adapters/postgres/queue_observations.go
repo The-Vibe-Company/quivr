@@ -206,11 +206,10 @@ func observeQueueVersion(ctx context.Context, tx pgx.Tx, organization, version s
 	return observeQueueRecords(ctx, tx, []string{organization}, []string{record})
 }
 
-func enqueueProjectionPurge(ctx context.Context, tx pgx.Tx, organization, version string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO projection_purge_candidates(organization,version_id)
- VALUES($1,$2) ON CONFLICT(organization,version_id) DO UPDATE SET version_id=EXCLUDED.version_id`, organization, version)
-	return err
-}
+// A concurrent notice can delete the existing candidate. Keep the upsert so
+// a writer re-enqueues the candidate even when it races with that notice.
+const enqueueProjectionPurgeSQL = `INSERT INTO projection_purge_candidates(organization,version_id)
+ VALUES($1,$2) ON CONFLICT(organization,version_id) DO UPDATE SET version_id=EXCLUDED.version_id`
 
 // The bootstrap observes records written before observation existed, in
 // bounded keyset passes. Writers maintain observations themselves, so once a
