@@ -119,11 +119,6 @@ func TestPackedVectorsReuseCanonicalPartialOutput(t *testing.T) {
 		before := len(objects.objects)
 		var packed []content.EmbeddingData
 		expectedVectors, expectedObjects := [][]float32{{1, 2}, {3, 4}}, 1
-		if partial {
-			// The empty-digest attempt may upload one candidate before it
-			// discovers the existing canonical rows and retries the save.
-			expectedObjects = 2
-		}
 		if scenario.race {
 			gated := &concurrentVectorBlobs{Blobs: objects, arrived: make(chan struct{}, 2), release: make(chan struct{})}
 			service.Blobs = gated
@@ -420,8 +415,8 @@ func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if g, r := groupReads.Load()-groups, objects.reads.Load()-reads; g != tc.reads || r != tc.reads {
-			t.Fatalf("%s: %d group reads and %d object reads, want %d and %d", tc.name, g, r, tc.reads, tc.reads)
+		if g, r := groupReads.Load()-groups, objects.reads.Load()-reads; g != 1 || r != tc.reads {
+			t.Fatalf("%s: %d group reads and %d object reads, want 1 and %d", tc.name, g, r, tc.reads)
 		}
 		_, stored, err := f.stores.EmbeddingGroup(ctx, f.org, seg.ID, f.space.ID)
 		if err != nil {

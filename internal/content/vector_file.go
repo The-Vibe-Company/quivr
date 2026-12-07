@@ -417,7 +417,6 @@ func (s Service) SaveEmbeddingGroup(ctx context.Context, seg Segmentation, space
 	}
 	first := data[0].Artifact
 	var ids artifactHasher
-	var speculativeErr error
 	for attempt := 0; attempt < 8; attempt++ {
 		var old EmbeddingFile
 		var stored []Embedding
@@ -433,19 +432,15 @@ func (s Service) SaveEmbeddingGroup(ctx context.Context, seg Segmentation, space
 				} else {
 					err = corpus.ErrNotFound
 				}
+			} else if _, found, hit := prefetchedSegmentation(ctx, first.Organization, seg.VersionID, seg.Recipe); hit && !found {
+				// Prefetch found no segmentation, so it had no group key to
+				// query. Try the empty-digest CAS. A miss reloads the group.
+				prefetched = true
+				err = corpus.ErrNotFound
 			}
 		}
-		speculative := attempt == 0 && !prefetched
-		switch {
-		case speculative:
-			// Try an empty expected digest before fetching a group. The
-			// repository's CAS will reject it if a group already exists.
-			err = corpus.ErrNotFound
-		case !prefetched:
+		if !prefetched {
 			old, stored, err = repo.EmbeddingGroup(ctx, first.Organization, seg.ID, space.ID)
-		}
-		if speculativeErr != nil && errors.Is(err, corpus.ErrNotFound) {
-			return nil, speculativeErr
 		}
 		if err != nil && !errors.Is(err, corpus.ErrNotFound) {
 			return nil, err
@@ -471,14 +466,54 @@ func (s Service) SaveEmbeddingGroup(ctx context.Context, seg Segmentation, space
 				bySegment[d.Artifact.SegmentID] = d
 			}
 		}
-		f, artifacts, vectors, err := s.buildEmbeddingGroup(ctx, seg, space, data, bySegment, &ids)
-		if err != nil {
-			if speculative {
-				// Existing canonical rows can supersede a candidate that
-				// could not be encoded or stored. Give adoption a chance.
-				speculativeErr = err
+		for _, d := range data {
+			e := d.Artifact
+			if e.Organization != first.Organization || e.VersionID != seg.VersionID || e.SegmentationID != seg.ID || e.SpaceID != space.ID || e.Producer != first.Producer || e.CorpusID != first.CorpusID || e.Recipe != seg.Recipe {
+				return nil, ErrInvalid
+			}
+			if _, ok := bySegment[e.SegmentID]; ok {
 				continue
 			}
+			raw, err := VectorBytes(d.Vector)
+			if err != nil || space.Dimensions > 0 && len(d.Vector) != space.Dimensions {
+				return nil, ErrInvalid
+			}
+			e.Payload = virtualBlob(e.Organization, raw)
+			e.ID = ""
+			e.Manifest = Blob{}
+			manifest := embeddingManifest(e)
+			e.ID = ids.id(manifest, raw)
+			e.Manifest = virtualBlob(e.Organization, manifest)
+			bySegment[e.SegmentID] = EmbeddingData{e, d.Vector}
+		}
+		dimensions := len(data[0].Vector)
+		f := EmbeddingFile{Organization: first.Organization, CorpusID: first.CorpusID, VersionID: seg.VersionID, SegmentationID: seg.ID, Recipe: seg.Recipe, SpaceID: space.ID, Producer: first.Producer, Dimensions: dimensions, RowCount: len(seg.Segments), Presence: make([]byte, (len(seg.Segments)+7)/8)}
+		vectors := make([][]float32, len(seg.Segments))
+		artifacts := make([]Embedding, 0, len(bySegment))
+		for i, p := range seg.Segments {
+			if d, ok := bySegment[p.ID]; ok {
+				if len(d.Vector) != dimensions {
+					return nil, ErrConflict
+				}
+				MarkPresent(f.Presence, i)
+				vectors[i] = d.Vector
+				d.Artifact.Ordinal = i
+				artifacts = append(artifacts, d.Artifact)
+			}
+		}
+		if len(artifacts) != len(bySegment) {
+			return nil, ErrInvalid
+		}
+		raw, err := EncodeEmbeddingFile(f, vectors)
+		if err != nil {
+			return nil, err
+		}
+		if writer, ok := s.Blobs.(vectorFileWriter); ok {
+			f.Blob, err = writer.PutVectorFile(ctx, f.Organization, raw)
+		} else {
+			f.Blob, err = s.Blobs.Put(ctx, f.Organization, raw)
+		}
+		if err != nil {
 			return nil, err
 		}
 		var fileID int64
@@ -507,61 +542,6 @@ func (s Service) SaveEmbeddingGroup(ctx context.Context, seg Segmentation, space
 		return s.LoadEmbeddingData(ctx, artifacts)
 	}
 	return nil, ErrConflict
-}
-
-func (s Service) buildEmbeddingGroup(ctx context.Context, seg Segmentation, space VectorSpace, data []EmbeddingData, bySegment map[string]EmbeddingData, ids *artifactHasher) (EmbeddingFile, []Embedding, [][]float32, error) {
-	first := data[0].Artifact
-	for _, d := range data {
-		e := d.Artifact
-		if e.Organization != first.Organization || e.VersionID != seg.VersionID || e.SegmentationID != seg.ID || e.SpaceID != space.ID || e.Producer != first.Producer || e.CorpusID != first.CorpusID || e.Recipe != seg.Recipe {
-			return EmbeddingFile{}, nil, nil, ErrInvalid
-		}
-		if _, ok := bySegment[e.SegmentID]; ok {
-			continue
-		}
-		raw, err := VectorBytes(d.Vector)
-		if err != nil || space.Dimensions > 0 && len(d.Vector) != space.Dimensions {
-			return EmbeddingFile{}, nil, nil, ErrInvalid
-		}
-		e.Payload = virtualBlob(e.Organization, raw)
-		e.ID = ""
-		e.Manifest = Blob{}
-		manifest := embeddingManifest(e)
-		e.ID = ids.id(manifest, raw)
-		e.Manifest = virtualBlob(e.Organization, manifest)
-		bySegment[e.SegmentID] = EmbeddingData{e, d.Vector}
-	}
-	dimensions := len(data[0].Vector)
-	f := EmbeddingFile{Organization: first.Organization, CorpusID: first.CorpusID, VersionID: seg.VersionID, SegmentationID: seg.ID, Recipe: seg.Recipe, SpaceID: space.ID, Producer: first.Producer, Dimensions: dimensions, RowCount: len(seg.Segments), Presence: make([]byte, (len(seg.Segments)+7)/8)}
-	vectors := make([][]float32, len(seg.Segments))
-	artifacts := make([]Embedding, 0, len(bySegment))
-	for i, p := range seg.Segments {
-		if d, ok := bySegment[p.ID]; ok {
-			if len(d.Vector) != dimensions {
-				return EmbeddingFile{}, nil, nil, ErrConflict
-			}
-			MarkPresent(f.Presence, i)
-			vectors[i] = d.Vector
-			d.Artifact.Ordinal = i
-			artifacts = append(artifacts, d.Artifact)
-		}
-	}
-	if len(artifacts) != len(bySegment) {
-		return EmbeddingFile{}, nil, nil, ErrInvalid
-	}
-	raw, err := EncodeEmbeddingFile(f, vectors)
-	if err != nil {
-		return EmbeddingFile{}, nil, nil, err
-	}
-	if writer, ok := s.Blobs.(vectorFileWriter); ok {
-		f.Blob, err = writer.PutVectorFile(ctx, f.Organization, raw)
-	} else {
-		f.Blob, err = s.Blobs.Put(ctx, f.Organization, raw)
-	}
-	if err != nil {
-		return EmbeddingFile{}, nil, nil, err
-	}
-	return f, artifacts, vectors, nil
 }
 
 // committedEmbeddingData returns the rows a successful save committed exactly
