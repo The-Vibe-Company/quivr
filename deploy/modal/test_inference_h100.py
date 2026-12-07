@@ -87,7 +87,7 @@ def load_entrypoint(env=None, *, supports_routing=True):
             return self
 
         def pip_install(self, *packages, **kwargs):
-            self.build_steps.append(('pip_install', packages))
+            self.build_steps.append(('pip_install', (packages, kwargs)))
             return self
 
         def run_commands(self, *commands, **kwargs):
@@ -153,12 +153,11 @@ class GpuImageTest(unittest.TestCase):
                     _, recorded = load_entrypoint({'RERANKER_ATTN': attention, 'RERANKER_QUANT': precision})
                     (gpu_cls,) = recorded['cls']
                     steps = gpu_cls['image'].build_steps
-                    checks = [i for i, (kind, _) in enumerate(steps) if kind == 'run_commands']
-                    self.assertEqual(len(checks), 1, 'GPU images must run an ABI check at build time')
-                    (check_index,) = checks
-                    self.assertTrue(all(kind == 'pip_install' for kind, _ in steps[:check_index]))
-                    self.assertTrue(all(kind == 'run_function' for kind, _ in steps[check_index + 1:]))
-                    packages = {package for _, group in steps[:check_index] for package in group}
+                    self.assertEqual([kind for kind, _ in steps[:2]], ['pip_install', 'run_commands'],
+                                     'Resolve all GPU dependencies together, then check the ABI')
+                    self.assertTrue(all(kind == 'run_function' for kind, _ in steps[2:]))
+                    packages, install_options = steps[0][1]
+                    self.assertEqual(install_options.get('extra_index_url'), 'https://download.pytorch.org/whl/cu126')
                     for package in packages:
                         self.assertRegex(package, r'^(?:[\w-]+==[\w.+]+|'
                                                   r'[\w-]+ @ https://[^ ]+\.whl#sha256=[a-f0-9]{64})$')
@@ -171,8 +170,9 @@ class GpuImageTest(unittest.TestCase):
                         wheel_version = 'flash_attn-2.8.3+' if attention == 'fa2' else 'flash_attn_3-3.0.1-'
                         self.assertTrue(any(wheel_version in package for package in packages))
 
-                    (check_command,) = steps[check_index][1]
-                    *_, python, flag, script = shlex.split(check_command)
+                    (check_command,) = steps[1][1]
+                    *env, python, flag, script = shlex.split(check_command)
+                    self.assertTrue({'HF_HUB_OFFLINE=1', 'TRANSFORMERS_OFFLINE=1'} <= set(env))
                     self.assertEqual((python, flag), ('python', '-c'))
                     imports = set()
                     for node in ast.parse(script).body:
@@ -183,8 +183,13 @@ class GpuImageTest(unittest.TestCase):
                     self.assertTrue({'torch', 'torchvision', 'transformers', 'sentence_transformers',
                                      'transformers.PreTrainedModel'} <= imports)
                     self.assertEqual('torchao' in imports, precision == 'fp8')
+                    self.assertEqual('torch.ops.loaded_libraries' in script, precision == 'fp8')
                     if flash_import:
                         self.assertIn(flash_import, imports)
+                    if attention == 'fa3':
+                        self.assertTrue({'flash_attn_interface.flash_attn_func',
+                                         'flash_attn_interface.flash_attn_varlen_func',
+                                         'flash_attn_interface.flash_attn_with_kvcache'} <= imports)
                     self.assertIn(expected_torch + '+cu126', script)
                     self.assertIn(expected_vision + '+cu126', script)
 
