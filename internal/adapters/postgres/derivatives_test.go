@@ -23,6 +23,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/normalization"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -89,12 +90,14 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	var digest atomic.Value
+	var invocations atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/v0/discovery" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"plugin_api": "0.22.0", "plugin": map[string]any{"id": "example.photo", "version": "1.0.0"}, "manifest_digest": digest.Load(), "contributions": []string{"normalizer"}})
 			return
 		}
+		invocations.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
 		_ = json.NewEncoder(w).Encode(plugins.NormalizerResponse{
 			Manifest: content.Manifest{Kind: "manifest", Parts: []content.Part{
@@ -115,24 +118,65 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 
 	store := contentStores(pool)
 	objects := &objectMemory{objects: map[string][]byte{blob.Blob.Key: input}}
-	contents := content.Service{Corpora: postgres.Store{Pool: pool}, Submissions: store, Receipts: store, RecordStore: store, Versions: store, Materialization: store, Catalog: store, Blobs: objects,
-		BlobSource: verifiedSource{blob}, Relations: store, Routes: liveOf(t, pin), Normalizations: store, Parts: store, Streams: objects}
+	contents := content.Service{Corpora: postgres.Store{Pool: pool}, Submissions: store, Receipts: store, RecordStore: store, Versions: store, Materialization: store.MaterializationStore, Catalog: store, Blobs: objects,
+		BlobSource: store.UploadStore, Relations: store, Routes: liveOf(t, pin), Normalizations: store.NormalizationStore, Supersession: store.NormalizationStore, Parts: store, Streams: objects}
 	source := content.Source{CorpusID: c.ID, Namespace: "photos", RecordKey: "harbour"}
 	receipt, err := contents.Accept(ctx, scope, content.Command{Key: "photo-" + run, Source: source, ACL: []string{"group:editors"}, Content: content.Text{Kind: "blob", BlobID: blob.ID, MediaType: "image/png"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	normalizer := normalization.Service{Content: contents, Store: store, Signer: staticSigner{}, Plugin: pluginhttp.Normalizer{}, Pin: liveOf(t, pin)}
-	if err := normalizer.Normalize(ctx, org, receipt.ID); err != nil {
+	stage := &content.Stage1Normalization{}
+	if err := contents.MaterializeStage1(ctx, org, receipt.ID, stage); !errors.Is(err, content.ErrNormalizationPending) {
+		t.Fatalf("new routed receipt: got %v, want pending normalization", err)
+	}
+	if err := normalizer.NormalizeStage1(ctx, org, receipt.ID, stage); err != nil {
 		t.Fatal(err)
 	}
-	if err := contents.Materialize(ctx, org, receipt.ID); err != nil {
+	if err := contents.MaterializeStage1(ctx, org, receipt.ID, stage); err != nil {
 		t.Fatal(err)
+	}
+	if err := contents.MaterializeStage1(ctx, org, receipt.ID, stage); err != nil {
+		t.Fatalf("resolved receipt replay: %v", err)
 	}
 	resolved, err := contents.Receipt(ctx, scope, receipt.ID)
 	if err != nil || resolved.Outcome != "created" {
 		t.Fatalf("receipt %+v %v", resolved, err)
 	}
+	// A newer acceptance between materialization and normalization must
+	// prevent the plugin call, even though the activity retained Work.
+	t.Run("superseded between stages", func(t *testing.T) {
+		command := content.Command{
+			Key: "older-" + run, Revision: "older", Position: "1",
+			Source:  content.Source{CorpusID: c.ID, Namespace: "photos", RecordKey: "superseded"},
+			Content: content.Text{Kind: "blob", BlobID: blob.ID, MediaType: "image/png"},
+		}
+		older, err := contents.Accept(ctx, scope, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		processor := processing.Service{Content: contents, Normalizer: normalizer}
+		derive := func(run func(context.Context) error) error { return run(ctx) }
+		normalize := func(invoke func(context.Context) error) error {
+			command.Key, command.Revision, command.Position = "newer-"+run, "newer", "2"
+			if _, err := contents.Accept(ctx, scope, command); err != nil {
+				return err
+			}
+			return invoke(ctx)
+		}
+		before := invocations.Load()
+		if err := processor.RunStage1(ctx, org, older.ID, derive, normalize, 3); err != nil {
+			t.Fatal(err)
+		}
+		if got := invocations.Load(); got != before {
+			t.Fatalf("superseded receipt reached the plugin: calls %d before, %d after", before, got)
+		}
+		view, err := contents.ProcessingVersion(ctx, org, older.ID)
+		if err != nil || view.Availability.State != "quarantined" || len(view.Diagnostics) != 1 || view.Diagnostics[0].Code != content.CodeNormalizationSuperseded {
+			t.Fatalf("superseded version availability=%+v diagnostics=%+v error=%v", view.Availability, view.Diagnostics, err)
+		}
+	})
+
 	recordID, versionID := resolved.RecordID, resolved.VersionID
 
 	// The Blob Part takes its type, length and checksum from the verified

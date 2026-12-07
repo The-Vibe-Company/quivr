@@ -445,7 +445,7 @@ var (
 
 func (s ProjectionStore) BaselineProgress(ctx context.Context, org, id, state, code string, quarantined bool) error {
 	if !quarantined {
-		return updatePinnedVersion(ctx, s.Pool, org, id, `UPDATE record_versions SET processing=$3,error_code=$4 WHERE organization=$1 AND id=$2 AND NOT baseline_ready AND NOT quarantined`, state, code)
+		return updatePinnedVersion(ctx, s.Pool, org, id, `UPDATE record_versions SET processing=$3,error_code=$4 WHERE organization=$1 AND id=$2 AND NOT baseline_ready AND NOT quarantined AND (processing,error_code) IS DISTINCT FROM ($3,$4)`, state, code)
 	}
 	return s.quarantine(ctx, org, id, state, code, nil)
 }

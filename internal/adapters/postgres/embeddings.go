@@ -14,7 +14,7 @@ import (
 // Only withdrawn work can settle without publishing its enrichment. The
 // quarantine guard preserves its terminal diagnostics.
 var settleWithdrawnEnrichmentSQL = `UPDATE record_versions v SET enrichment_state='idle',enrichment_error='',enrichment_reason=NULL
-FROM records r WHERE (r.organization,r.id)=(v.organization,v.record_id) AND v.organization=$1 AND v.id=$2 AND v.baseline_ready AND NOT v.quarantined AND ` + recordGoneSQL
+FROM records r WHERE (r.organization,r.id)=(v.organization,v.record_id) AND v.organization=$1 AND v.id=$2 AND v.baseline_ready AND NOT v.quarantined AND (v.enrichment_state,v.enrichment_error,v.enrichment_reason) IS DISTINCT FROM ('idle','',NULL) AND ` + recordGoneSQL
 
 func (s EmbeddingStore) EnrichmentProgress(ctx context.Context, org, id, state, code string) error {
 	err := retryJournalWrite(ctx, "EnrichmentProgress", func(ctx context.Context) error {
@@ -42,7 +42,7 @@ func (s EmbeddingStore) enrichmentProgressAttempt(ctx context.Context, org, id, 
 		}
 		return tx.Commit(ctx)
 	}
-	return updatePinnedVersion(ctx, s.Pool, org, id, `UPDATE record_versions SET enrichment_state=$3,enrichment_error=$4,enrichment_reason=NULL WHERE organization=$1 AND id=$2 AND baseline_ready AND NOT quarantined AND enrichment_state!='idle'`, state, code)
+	return updatePinnedVersion(ctx, s.Pool, org, id, `UPDATE record_versions SET enrichment_state=$3,enrichment_error=$4,enrichment_reason=NULL WHERE organization=$1 AND id=$2 AND baseline_ready AND NOT quarantined AND enrichment_state!='idle' AND (enrichment_state,enrichment_error,enrichment_reason) IS DISTINCT FROM ($3,$4,NULL)`, state, code)
 }
 
 // BlockEnrichment stops an enrichment with its reason, under the guards of

@@ -281,42 +281,53 @@ func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Di
 	if err != nil {
 		return err
 	}
-	for round := 0; ; round++ {
-		if err = ctx.Err(); err != nil {
+	derive := func(run func(context.Context) error) error {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		attempt, cancel := context.WithTimeoutCause(pinned, 30*time.Second, workqueue.ErrDeriveBudgetExpired)
-		err = steps.Run(attempt, in.Organization, in.ReceiptID)
+		err := run(attempt)
 		cause := context.Cause(attempt)
 		cancel()
-		if cause == workqueue.ErrDeriveBudgetExpired {
-			queue := workqueue.Class(ctx)
-			slog.WarnContext(ctx, "receipt derive budget expired", "receipt_id", in.ReceiptID, "work_queue", queue)
-			if queue == workqueue.Bulk {
-				workqueue.BulkLimiterFrom(ctx).RecordDeriveBudgetExpiry()
-			}
-			if !errors.Is(err, content.ErrNormalizationPending) {
-				if err == nil {
-					err = context.DeadlineExceeded
-				}
-				return errors.Join(err, cause)
-			}
-		}
-		if !errors.Is(err, content.ErrNormalizationPending) {
-			break
-		}
-		if round == maxNormalizationRounds {
-			return temporal.NewNonRetryableApplicationError("normalization recorded no outcome", "NormalizationRoundsExceeded", nil)
-		}
-		if err = ctx.Err(); err != nil {
+		if cause != workqueue.ErrDeriveBudgetExpired {
 			return err
 		}
-		attempt, cancel = context.WithTimeout(pinned, normalizationActivityTimeout)
-		err = steps.Normalize(attempt, in.Organization, in.ReceiptID)
-		cancel()
-		if err != nil {
+		queue := workqueue.Class(ctx)
+		slog.WarnContext(ctx, "receipt derive budget expired", "receipt_id", in.ReceiptID, "work_queue", queue)
+		if queue == workqueue.Bulk {
+			workqueue.BulkLimiterFrom(ctx).RecordDeriveBudgetExpiry()
+		}
+		if errors.Is(err, content.ErrNormalizationPending) {
 			return err
 		}
+		if err == nil {
+			err = context.DeadlineExceeded
+		}
+		return errors.Join(err, cause)
+	}
+	normalize := func(run func(context.Context) error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		attempt, cancel := context.WithTimeout(pinned, normalizationActivityTimeout)
+		defer cancel()
+		return run(attempt)
+	}
+	if stage1, ok := steps.(interface {
+		RunStage1(context.Context, string, string, func(func(context.Context) error) error, func(func(context.Context) error) error, int) error
+	}); ok {
+		err = stage1.RunStage1(ctx, in.Organization, in.ReceiptID, derive, normalize, maxNormalizationRounds)
+	} else {
+		// Steps used outside the production processor may still expose the
+		// separately timed activity entry points.
+		err = content.RunNormalizationRounds(ctx, maxNormalizationRounds, func(int) error {
+			return derive(func(attempt context.Context) error { return steps.Run(attempt, in.Organization, in.ReceiptID) })
+		}, func() error {
+			return normalize(func(attempt context.Context) error { return steps.Normalize(attempt, in.Organization, in.ReceiptID) })
+		})
+	}
+	if errors.Is(err, content.ErrNormalizationRoundsExceeded) {
+		return temporal.NewNonRetryableApplicationError("normalization recorded no outcome", "NormalizationRoundsExceeded", nil)
 	}
 	if err != nil {
 		return err
