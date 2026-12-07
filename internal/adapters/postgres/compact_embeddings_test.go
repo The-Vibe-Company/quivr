@@ -20,6 +20,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/migrations"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -476,6 +477,60 @@ func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
 	readback := cost(content.Service{Embeddings: readbackEmbeddings{f.stores}, Blobs: objects}, "plugin:core.ingest@1.0.2")
 	if readback-zero != 2 {
 		t.Fatalf("readback save sent %d statements, zero-readback %d; want 2 fewer", readback, zero)
+	}
+}
+
+func TestSaveEmbeddingGroupRollsBackAfterCallerCancellation(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	pool, _ := countedPool(t, ctx)
+	f := newEmbeddingGroupFixture(t, ctx, pool, 2)
+	seg, _ := f.segment(t, ctx, "plugin:core.ingest@1.0.0")
+
+	caller, cancel := context.WithCancel(ctx)
+	defer cancel()
+	trace := &cancelEmbeddingSetup{cancel: cancel}
+	cfg := pool.Config()
+	cfg.MaxConns = 1
+	cfg.ConnConfig.Tracer = trace
+	writer, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+
+	file := content.EmbeddingFile{
+		Organization: f.org, CorpusID: f.corpus, VersionID: f.version.ID,
+		SegmentationID: seg.ID, SpaceID: f.space.ID,
+	}
+	store := postgres.EmbeddingStore{Pool: writer}
+	if id, saved, err := store.SaveEmbeddingGroupID(caller, file, f.space, nil, "stale"); id != 0 || saved || err != nil {
+		t.Fatalf("stale save: id=%d saved=%v err=%v", id, saved, err)
+	}
+	if trace.pid == 0 || !errors.Is(caller.Err(), context.Canceled) {
+		t.Fatal("setup did not cancel the caller with an open transaction")
+	}
+	var reused uint32
+	if err := writer.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&reused); err != nil {
+		t.Fatal(err)
+	}
+	if reused != trace.pid {
+		t.Fatalf("pool replaced backend %d with %d instead of rolling back", trace.pid, reused)
+	}
+}
+
+type cancelEmbeddingSetup struct {
+	statementCounter
+	cancel context.CancelFunc
+	pid    uint32
+}
+
+func (s *cancelEmbeddingSetup) TraceBatchEnd(_ context.Context, conn *pgx.Conn, data pgx.TraceBatchEndData) {
+	// Cancel after the setup batch has finished communicating, with the
+	// transaction still open and the stale-digest check about to refuse.
+	if data.Err == nil && conn.PgConn().TxStatus() == 'T' {
+		s.pid = conn.PgConn().PID()
+		s.cancel()
 	}
 }
 

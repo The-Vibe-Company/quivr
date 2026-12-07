@@ -169,10 +169,11 @@ func (s RecordStore) Records(ctx context.Context, org, corpusID string, q conten
 	// Each corpus contributes at most one page. The outer merge can never
 	// sort the corpus; its input is bounded by the requested corpus count.
 	limit := fmt.Sprintf("$%d", len(args))
-	page := catalogWindow(catalogColumns, where, order, limit, q.Modality)
-	sql := page
+	cte, page := catalogWindowParts(catalogColumns, where, order, limit, q.Modality)
+	sql := cte + page
 	if len(q.CorpusIDs) > 1 {
-		sql = `SELECT page.* FROM unnest($2::text[]) AS requested(corpus_id) CROSS JOIN LATERAL (` + page + `) page ORDER BY ` + order + ` LIMIT ` + limit
+		// Share the organization-wide conflict probe across all lateral pages.
+		sql = cte + `SELECT page.* FROM unnest($2::text[]) AS requested(corpus_id) CROSS JOIN LATERAL (` + page + `) page ORDER BY ` + order + ` LIMIT ` + limit
 	}
 	rows, err := database(ctx, s.Pool).Query(ctx, sql, args...)
 	if err != nil {
@@ -195,15 +196,20 @@ func (s RecordStore) RecordsByModality(ctx context.Context, org, corpusID string
 	return s.Records(ctx, org, corpusID, q)
 }
 
-// catalogWindow seeks the populated and pending masks separately so neither
+func catalogWindow(columns, where, order, limit, modality string) string {
+	cte, page := catalogWindowParts(columns, where, order, limit, modality)
+	return cte + page
+}
+
+// catalogWindowParts seeks the populated and pending masks separately so neither
 // branch hides the other's partial index. Both use the same cursor and cap
 // before merging. Coverage and eligibility still fence each admitted Record.
-func catalogWindow(columns, where, order, limit, modality string) string {
+func catalogWindowParts(columns, where, order, limit, modality string) (cte, page string) {
 	selectRows := "SELECT " + columns + " FROM records WHERE " + where
 	ordered := " ORDER BY " + order + " LIMIT " + limit
 	bit := catalogModalityBit(modality)
 	if bit == 0 {
-		return selectRows + ordered
+		return "", selectRows + ordered
 	}
 	// Below the cutoff conflict_keys contains the full set for the Organization.
 	// Reuse it for both the populated-mask exclusion and the conflict seeks.
@@ -227,7 +233,7 @@ func catalogWindow(columns, where, order, limit, modality string) string {
  WHERE (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id)),false)`
 	densePage := selectRows + " AND " + dense + " AND (CASE WHEN records.current_modality_mask IS NULL OR " +
 		conflictPoint + " THEN true" + fallback + " ELSE " + recordModalityBitSQL(bit) + catalogServedModality(false, "") + " END)" + ordered
-	return "WITH conflict_keys AS MATERIALIZED (" + conflictKeys + ") SELECT * FROM ((" + sparse + " WHERE NOT " + dense + ordered +
+	return "WITH conflict_keys AS MATERIALIZED (" + conflictKeys + ") ", "SELECT * FROM ((" + sparse + " WHERE NOT " + dense + ordered +
 		") UNION ALL (" + densePage + ")) AS modality_page" + ordered
 }
 
