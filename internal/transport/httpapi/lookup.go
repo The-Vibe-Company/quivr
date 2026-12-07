@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -28,38 +27,30 @@ func (a *API) handleLookupRecords(w http.ResponseWriter, r *http.Request, scope 
 	if !ok {
 		return
 	}
-	var request transport.RecordLookupRequest
-	b, err := json.Marshal(raw)
-	if err == nil {
-		err = json.Unmarshal(b, &request)
-	}
-	if err != nil {
-		writeError(w, publicerr.InvalidSchema, nil)
-		return
-	}
+	// Project the validated document so duplicate JSON members retain the
+	// same last-value semantics as schema validation.
+	input := raw.(map[string]any)["items"].([]any)
 	// A key that may not read Records or Versions is refused whole, as each
 	// single read would refuse it, before any entry is attempted.
 	if err := scope.Require(corpus.ActionContentRecord); err != nil {
 		writeError(w, err, publicerr.ContentUnavailable)
 		return
 	}
-	for _, entry := range request.Items {
-		if entry.VersionId != nil {
-			if err := scope.Require(corpus.ActionContentVersion); err != nil {
-				writeError(w, err, publicerr.ContentUnavailable)
-				return
-			}
-			break
+	entries := make([]content.LookupEntry, len(input))
+	hasVersions := false
+	for i, value := range input {
+		item := value.(map[string]any)
+		version, _ := item["version_id"].(string)
+		entries[i] = content.LookupEntry{RecordID: item["record_id"].(string), VersionID: version}
+		hasVersions = hasVersions || version != ""
+	}
+	if hasVersions {
+		if err := scope.Require(corpus.ActionContentVersion); err != nil {
+			writeError(w, err, publicerr.ContentUnavailable)
+			return
 		}
 	}
 	ctx := r.Context()
-	entries := make([]content.LookupEntry, len(request.Items))
-	for i, entry := range request.Items {
-		entries[i] = content.LookupEntry{RecordID: entry.RecordId}
-		if entry.VersionId != nil {
-			entries[i].VersionID = *entry.VersionId
-		}
-	}
 	results := a.Content.Lookup(ctx, scope, entries)
 	items := make([]transport.RecordLookupItem, len(results))
 	next := make(chan int)

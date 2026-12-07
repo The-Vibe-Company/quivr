@@ -137,7 +137,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 		writeError(w, err, publicerr.SearchUnavailable)
 		return
 	}
-	response := transport.SearchResponse{ExcludedCorpora: exclusionsToTransport(result.ExcludedCorpora), Items: []transport.SearchHit{}, RetrievalProfile: transport.SearchProfile{Name: result.Profile, Version: result.ProfileVersion}}
+	response := transport.SearchResponse{ExcludedCorpora: exclusionsToTransport(result.ExcludedCorpora), RetrievalProfile: transport.SearchProfile{Name: result.Profile, Version: result.ProfileVersion}}
 	if len(result.Degraded) > 0 {
 		degraded := make([]transport.SearchDegradation, 0, len(result.Degraded))
 		reasons := make([]string, 0, len(result.Degraded))
@@ -150,7 +150,18 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 		w.Header().Set("X-Quivr-Degraded", "true")
 		w.Header().Set("X-Quivr-Degraded-Reason", strings.Join(reasons, ","))
 	}
-	for i, h := range result.Hits {
+	response.Items = searchHitsToTransport(result.Hits)
+	if u := result.Usage; u != nil {
+		response.Usage = usageToTransport(*u)
+		w.Header().Set("Server-Timing", serverTiming(u.Phases, requestTiming{queue: queued, app: time.Since(entered)}))
+	}
+	wroteResponse = true
+	send(w, 200, response)
+}
+
+func searchHitsToTransport(hits []retrieval.Hit) []transport.SearchHit {
+	items := make([]transport.SearchHit, len(hits))
+	for i, h := range hits {
 		hit := transport.SearchHit{EmbeddingArtifactId: optionalString(h.EmbeddingID), VectorSpaceId: optionalString(h.SpaceID), RecordId: h.RecordID, VersionId: h.VersionID, PartKey: h.Segment.PartKey, SegmentId: h.Segment.ID, SegmentationId: h.SegmentationID, ProjectionGenerationId: h.GenerationID, Rank: i + 1, Excerpt: transport.SearchExcerpt{Text: h.Segment.AnchorText(), Start: h.Segment.Start, End: h.Segment.End, CoordinateSystem: "unicode_codepoint"}, Availability: availabilityToTransport(h.Availability), Explanation: optionalString(h.Explanation)}
 		if h.CorpusID != "" {
 			source := sourceToTransport(content.Source{CorpusID: h.CorpusID, Namespace: h.Namespace, RecordKey: h.RecordKey})
@@ -197,32 +208,22 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 		}
 		if len(h.Segment.SourceExcerpts) > 0 {
 			hit.PassageText = optionalString(h.Segment.Text)
-			excerpts := []struct {
+			type excerpt = struct {
 				CoordinateSystem transport.SearchHitSourceExcerptsCoordinateSystem `json:"coordinate_system"`
 				End              int                                               `json:"end"`
 				PartKey          string                                            `json:"part_key"`
 				Start            int                                               `json:"start"`
 				Text             string                                            `json:"text"`
-			}{}
-			for _, source := range h.Segment.SourceExcerpts {
-				excerpts = append(excerpts, struct {
-					CoordinateSystem transport.SearchHitSourceExcerptsCoordinateSystem `json:"coordinate_system"`
-					End              int                                               `json:"end"`
-					PartKey          string                                            `json:"part_key"`
-					Start            int                                               `json:"start"`
-					Text             string                                            `json:"text"`
-				}{"unicode_codepoint", source.End, source.PartKey, source.Start, source.Text})
+			}
+			excerpts := make([]excerpt, len(h.Segment.SourceExcerpts))
+			for j, source := range h.Segment.SourceExcerpts {
+				excerpts[j] = excerpt{"unicode_codepoint", source.End, source.PartKey, source.Start, source.Text}
 			}
 			hit.SourceExcerpts = &excerpts
 		}
-		response.Items = append(response.Items, hit)
+		items[i] = hit
 	}
-	if u := result.Usage; u != nil {
-		response.Usage = usageToTransport(*u)
-		w.Header().Set("Server-Timing", serverTiming(u.Phases, requestTiming{queue: queued, app: time.Since(entered)}))
-	}
-	wroteResponse = true
-	send(w, 200, response)
+	return items
 }
 
 // mediaToTransport returns a hit's media without its storage locator; the

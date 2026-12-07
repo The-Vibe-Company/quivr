@@ -99,6 +99,11 @@ func TestFacetRequestAuthorizationAndRouting(t *testing.T) {
 	if len(excluded) != 1 || excluded[0].(map[string]any)["corpus_id"] != "corpus_b" || excluded[0].(map[string]any)["fields"].([]any)[0] != "rating" || len(storage.query.Records.FilterRoutes) != 1 || storage.query.SourceNamespaces[0] != "source" {
 		t.Fatalf("custom routing: %v %#v", excluded, storage.query)
 	}
+	numeric := `{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language"}],"filter":{"metadata":[{"field":"rating","any_of":[2.5]}]}}`
+	call(catalogReader, numeric, 200)
+	if got := storage.query.Records.Metadata[0].AnyOf[0]; got != float64(2.5) {
+		t.Fatalf("facet numeric filter value = %#v (%T), want float64(2.5)", got, got)
+	}
 	reads := routing.reads.Load()
 	call(catalogScoped, custom, 404)
 	call(catalogDenied, common, 403)
@@ -114,6 +119,7 @@ func TestFacetRequestAuthorizationAndRouting(t *testing.T) {
 		{`{"corpus_ids":["corpus_a","corpus_a"],"fields":[{"field":"metadata.language"}]}`, 422},
 		{`{"corpus_ids":["corpus_a"],"fields":[]}`, 422},
 		{`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language","limit":101}]}`, 422},
+		{`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language","limit":1e1}]}`, 422},
 		{`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language","limit":0}]}`, 422},
 		{`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language"},{"field":"metadata.language"}]}`, 422},
 		{`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language","interval":"day"}]}`, 422},

@@ -28,39 +28,78 @@ func (a *API) CountFacets(ctx context.Context, in transport.CountFacetsRequestOb
 	return transport.CountFacetsResponseFunc(func(w http.ResponseWriter) { a.countFacets(w, in.HTTPRequest, requestScope(ctx)) }), nil
 }
 
+// facetQueryFromValidated projects the already validated OpenAPI document.
+func facetQueryFromValidated(input map[string]any) (content.FacetQuery, error) {
+	var q content.FacetQuery
+	corpusIDs := input["corpus_ids"].([]any)
+	q.Records.CorpusIDs = make([]string, len(corpusIDs))
+	for i, id := range corpusIDs {
+		q.Records.CorpusIDs[i] = id.(string)
+	}
+	q.Modality, _ = input["modality"].(string)
+	q.Fast = input["accuracy"] == "fast"
+	fields := input["fields"].([]any)
+	q.Fields = make([]content.FacetField, len(fields))
+	for i, item := range fields {
+		field := item.(map[string]any)
+		q.Fields[i].Field = field["field"].(string)
+		q.Fields[i].Interval, _ = field["interval"].(string)
+		if number, ok := field["limit"].(json.Number); ok {
+			// Keep encoding/json's integer syntax and the schema's range.
+			limit, err := number.Int64()
+			if err != nil {
+				return q, err
+			}
+			q.Fields[i].Limit = int(limit)
+		}
+	}
+	filter, _ := input["filter"].(map[string]any)
+	if sources, ok := filter["source_namespaces"].([]any); ok {
+		q.SourceNamespaces = make([]string, len(sources))
+		for i, source := range sources {
+			q.SourceNamespaces[i] = source.(string)
+		}
+	}
+	if metadata, ok := filter["metadata"].([]any); ok {
+		q.Records.Metadata = make([]corpus.MetadataFilter, len(metadata))
+		for i, item := range metadata {
+			raw := item.(map[string]any)
+			predicate := &q.Records.Metadata[i]
+			predicate.Field = raw["field"].(string)
+			predicate.Gte, _ = raw["gte"].(string)
+			predicate.Lte, _ = raw["lte"].(string)
+			predicate.AnyOf, _ = raw["any_of"].([]any)
+			for j, value := range predicate.AnyOf {
+				if number, ok := value.(json.Number); ok {
+					// The previous wire decoder exposed numeric predicates as float64.
+					decoded, err := number.Float64()
+					if err != nil {
+						return q, err
+					}
+					predicate.AnyOf[j] = decoded
+				}
+			}
+		}
+	}
+	return q, nil
+}
+
 func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.Scope) {
 	raw, ok := decodeRequest(w, r, a.schemas["FacetRequest"])
 	if !ok {
 		return
 	}
-	encoded, _ := json.Marshal(raw)
-	var wire struct {
-		CorpusIDs []string             `json:"corpus_ids"`
-		Fields    []content.FacetField `json:"fields"`
-		Filter    *struct {
-			Metadata []corpus.MetadataFilter `json:"metadata"`
-			Sources  []string                `json:"source_namespaces"`
-		} `json:"filter"`
-		After    *string `json:"accepted_after"`
-		Before   *string `json:"accepted_before"`
-		Accuracy string  `json:"accuracy"`
-		Modality string  `json:"modality"`
-	}
-	if json.Unmarshal(encoded, &wire) != nil {
+	input := raw.(map[string]any)
+	q, err := facetQueryFromValidated(input)
+	if err != nil {
 		writeError(w, publicerr.InvalidSchema, nil)
 		return
 	}
-	q := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: wire.CorpusIDs}, Fields: wire.Fields, Modality: wire.Modality, Fast: wire.Accuracy == "fast"}
-	if wire.Filter != nil {
-		q.Records.Metadata = wire.Filter.Metadata
-		q.SourceNamespaces = wire.Filter.Sources
-	}
 	values := url.Values{}
-	if wire.After != nil {
-		values.Set("accepted_after", *wire.After)
-	}
-	if wire.Before != nil {
-		values.Set("accepted_before", *wire.Before)
+	for _, key := range []string{"accepted_after", "accepted_before"} {
+		if value, exists := input[key]; exists {
+			values.Set(key, value.(string))
+		}
 	}
 	if q.Records.AcceptedAfter, ok = recordTime(w, values, "accepted_after"); !ok {
 		return

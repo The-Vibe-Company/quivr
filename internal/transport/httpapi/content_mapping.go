@@ -103,7 +103,7 @@ func recordToTransport(r content.Record) transport.Record {
 }
 func versionToTransport(v content.Version) (transport.Version, error) {
 	steps := stepsToTransport(v.Steps)
-	out := transport.Version{RecordId: v.RecordID, VersionId: v.ID, AcceptedAt: v.AcceptedAt, Steps: &steps, Availability: availabilityToTransport(v.Availability), Processing: processingToTransport(v.Processing), Relations: []transport.ResolvedRelation{}, Manifest: transport.ManifestContent{Kind: transport.ManifestContentKind(v.Manifest.Kind), Parts: []transport.Part{}}}
+	out := transport.Version{RecordId: v.RecordID, VersionId: v.ID, AcceptedAt: v.AcceptedAt, Steps: &steps, Availability: availabilityToTransport(v.Availability), Processing: processingToTransport(v.Processing), Relations: make([]transport.ResolvedRelation, 0, len(v.Relations)), Manifest: transport.ManifestContent{Kind: transport.ManifestContentKind(v.Manifest.Kind), Parts: make([]transport.Part, 0, len(v.Manifest.Parts))}}
 	if len(v.Diagnostics) > 0 {
 		diagnostics := diagnosticsToTransport(v.Diagnostics)
 		out.Diagnostics = &diagnostics
