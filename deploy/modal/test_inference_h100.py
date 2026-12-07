@@ -9,6 +9,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import struct
 import sys
 import types
@@ -79,9 +80,22 @@ def load_entrypoint(env=None, *, supports_routing=True):
     class FakeImage:
         def __init__(self):
             self.env_vars = {}
+            self.build_steps = []
 
         def env(self, mapping):
             self.env_vars.update(mapping)
+            return self
+
+        def pip_install(self, *packages, **kwargs):
+            self.build_steps.append(('pip_install', (packages, kwargs)))
+            return self
+
+        def run_commands(self, *commands, **kwargs):
+            self.build_steps.append(('run_commands', commands))
+            return self
+
+        def run_function(self, function, **kwargs):
+            self.build_steps.append(('run_function', function))
             return self
 
         def __getattr__(self, _name):
@@ -125,6 +139,59 @@ def load_entrypoint(env=None, *, supports_routing=True):
     with patch.dict(os.environ, env or {}, clear=False), patch.dict(sys.modules, {'modal': fake_modal}):
         spec.loader.exec_module(module)
     return module, recorded
+
+
+class GpuImageTest(unittest.TestCase):
+    def test_all_attention_and_precision_modes_build_with_pinned_abi_checks(self):
+        for attention, expected_torch, expected_vision, flash_import in (
+            ('sdpa', '2.8.0', '0.23.0', None),
+            ('fa2', '2.8.0', '0.23.0', 'flash_attn'),
+            ('fa3', '2.9.1', '0.24.1', 'flash_attn_interface'),
+        ):
+            for precision in ('bf16', 'fp8'):
+                with self.subTest(attention=attention, precision=precision), patch.dict(os.environ, clear=True):
+                    _, recorded = load_entrypoint({'RERANKER_ATTN': attention, 'RERANKER_QUANT': precision})
+                    (gpu_cls,) = recorded['cls']
+                    steps = gpu_cls['image'].build_steps
+                    self.assertEqual([kind for kind, _ in steps[:2]], ['pip_install', 'run_commands'],
+                                     'Resolve all GPU dependencies together, then check the ABI')
+                    self.assertTrue(all(kind == 'run_function' for kind, _ in steps[2:]))
+                    packages, install_options = steps[0][1]
+                    self.assertEqual(install_options.get('extra_index_url'), 'https://download.pytorch.org/whl/cu126')
+                    for package in packages:
+                        self.assertRegex(package, r'^(?:[\w-]+==[\w.+]+|'
+                                                  r'[\w-]+ @ https://[^ ]+\.whl#sha256=[a-f0-9]{64})$')
+                    self.assertIn(f'torch=={expected_torch}+cu126', packages)
+                    self.assertIn(f'torchvision=={expected_vision}+cu126', packages)
+                    torchao = '0.15.0' if attention == 'fa3' else '0.13.0'
+                    self.assertEqual({p for p in packages if p.startswith('torchao')},
+                                     {f'torchao=={torchao}+cu126'} if precision == 'fp8' else set())
+                    if flash_import:
+                        wheel_version = 'flash_attn-2.8.3+' if attention == 'fa2' else 'flash_attn_3-3.0.1-'
+                        self.assertTrue(any(wheel_version in package for package in packages))
+
+                    (check_command,) = steps[1][1]
+                    *env, python, flag, script = shlex.split(check_command)
+                    self.assertTrue({'HF_HUB_OFFLINE=1', 'TRANSFORMERS_OFFLINE=1'} <= set(env))
+                    self.assertEqual((python, flag), ('python', '-c'))
+                    imports = set()
+                    for node in ast.parse(script).body:
+                        if isinstance(node, ast.Import):
+                            imports.update(alias.name for alias in node.names)
+                        elif isinstance(node, ast.ImportFrom):
+                            imports.update(f'{node.module}.{alias.name}' for alias in node.names)
+                    self.assertTrue({'torch', 'torchvision', 'transformers', 'sentence_transformers',
+                                     'transformers.PreTrainedModel'} <= imports)
+                    self.assertEqual('torchao' in imports, precision == 'fp8')
+                    self.assertEqual('torch.ops.loaded_libraries' in script, precision == 'fp8')
+                    if flash_import:
+                        self.assertIn(flash_import, imports)
+                    if attention == 'fa3':
+                        self.assertTrue({'flash_attn_interface.flash_attn_func',
+                                         'flash_attn_interface.flash_attn_varlen_func',
+                                         'flash_attn_interface.flash_attn_with_kvcache'} <= imports)
+                    self.assertIn(expected_torch + '+cu126', script)
+                    self.assertIn(expected_vision + '+cu126', script)
 
 
 class OneGpuGuardTest(unittest.TestCase):
@@ -2400,7 +2467,8 @@ class QwenPreparationParityTest(unittest.TestCase):
 
 class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
     def test_flags_default_off_validate_strictly_and_preserve_h100_and_gemma_invariants(self):
-        default_mod, recorded = load_entrypoint()
+        with patch.dict(os.environ, clear=True):
+            default_mod, recorded = load_entrypoint()
         self.assertEqual(default_mod.RERANKER_ATTN, 'sdpa')
         self.assertEqual(default_mod.RERANKER_COMPILE, '0')
         self.assertFalse(default_mod.RERANKER_COMPILE_ENABLED)
