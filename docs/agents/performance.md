@@ -2,79 +2,84 @@
 
 ## Measurement discipline
 
-- Run paired before/after benchmarks on fixed fixtures. Keep query seeds, corpus,
-  candidate limits, concurrency and cache state comparable. Report p50 and p95
-  separately, and record the conditions that produced the result.
-- For DB and RPC changes, measure over a container hop or use `tc netem` and confirm roughly 1 ms round-trip
-  time (RTT). Loopback hides the cost of successive round trips. Count calls alongside latency so added round
-  trips are visible even when local timings improve.
-- Require Recall and NDCG parity on the same queries. Preserve ACL enforcement,
-  withdrawal, tombstone handling and SHA-256 verification on every fast path
-  and fallback. Follow the [evaluation guide](evaluation.md) for ranking checks.
+- Run paired before/after benchmarks on fixed fixtures with matching query seeds, corpus, candidate limits,
+  concurrency and cache state. Report p50, p95 and the measured conditions.
+- For DB and RPC changes, measure across a container hop or with `tc netem` at roughly 1 ms RTT. Count calls as well
+  as latency because loopback hides the cost of extra round trips.
+- Require Recall and NDCG parity on the same queries. Preserve ACLs, withdrawal, tombstones and SHA-256 verification
+  across fast paths and fallbacks. See the [evaluation guide](evaluation.md).
 
 ## PostgreSQL 17 hot paths and lock hygiene
 
-- Avoid explicit parent-row `FOR KEY SHARE` locks in high-concurrency facet and ingestion triggers. Coordinate
-  writers with transaction-scoped `pg_advisory_xact_lock` on consistent keys in a fixed order. Background
-  pruners should use `pg_try_advisory_xact_lock` and defer work on contention.
-- Guard metadata upsert updates with `IS DISTINCT FROM` on the values being written. Identical replays should
-  create neither dead tuples nor extra WAL from an update.
-- Under `REPEATABLE READ` or `SERIALIZABLE`, after `INSERT ... ON CONFLICT DO NOTHING` in a dictionary lookup,
-  compare the number of locked or returned rows with the number of distinct requested keys. Raise SQLSTATE
-  `40001` on any mismatch so the caller retries the transaction. A concurrent insert can win the conflict
-  while its row is still invisible to the current snapshot, silently dropping postings.
-- Replace per-record SQL loops with set-based `UNNEST` or batch statements. Keep hydration in one batch for
-  `K < 128`. Sharding with `pg_export_snapshot` adds snapshot round trips that can regress p50 even when
-  individual reads are faster.
-- Prefer query or function optimizations that require no migration. Follow the
-  [migration guide](migrations.md) when storage or schema must change.
+- Avoid parent-row `FOR KEY SHARE` in high-concurrency facet and ingest triggers. Use consistent keys and sorted
+  `pg_advisory_xact_lock` IDs. Pruners should use `pg_try_advisory_xact_lock` and defer on contention.
+- Use `IS DISTINCT FROM` to suppress metadata replay updates, dead tuples and extra WAL.
+- Under `REPEATABLE READ` or `SERIALIZABLE`, a winning concurrent insert can be invisible after
+  `INSERT ... ON CONFLICT DO NOTHING`. In dictionary lookups, compare locked or returned rows to distinct requested keys and raise
+  `40001` on a mismatch so the transaction retries instead of dropping postings.
+- Replace per-record SQL loops with set-based `UNNEST` or batch statements.
+  Keep hydration in one batch for `K < 128`. Sharding with
+  `pg_export_snapshot` adds snapshot round trips that can regress p50 even
+  when individual reads are faster.
+- Prefer migration-free query and function changes. See the [migration guide](migrations.md) for storage or schema changes.
 
 ## Weaviate and retrieval hot paths
 
-- Omit a per-route ACL filter only for a default-field, non-lexical request (`q.Mode != "lexical"`). Require
-  `InitialCollection`, `ItemKeywordsProjected`, at least one allowed source, no denied principals and no
-  record overrides. Fence results on the visibility revision and retry with ACL filtering on drift.
-- Use `groupSize=2` in native `pb.GroupBy` wherever intra-group ties need detection, including 64-passage
-  windows. Fall back automatically to an ungrouped read on a tie that can change ranking. Keep the
-  `smallSemantic` cutoff at 32 or below and avoid filter-only native grouping on Weaviate 1.40.x.
-- Before using an inline compact display payload, verify the passage SHA-256, `simple_text` constraints and
-  lead digest against canonical PostgreSQL facts. Use canonical hydration if the payload cannot be verified.
-  Select display properties from the collection's schema cache to avoid unknown-property gRPC errors on fresh
-  collections.
+- Omit a per-route ACL filter only for a default-field, non-lexical request
+  (`q.Mode != "lexical"`). Require `InitialCollection`,
+  `ItemKeywordsProjected`, at least one allowed source, no denied principals
+  and no record overrides. Fence results on the visibility revision and
+  retry with ACL filtering on drift.
+- Use `groupSize=2` in native `pb.GroupBy` wherever intra-group ties need
+  detection, including 64-passage windows. Fall back automatically to an
+  ungrouped read on a tie that can change ranking. Keep the `smallSemantic`
+  cutoff at 32 or below and avoid filter-only native grouping on Weaviate 1.40.x.
+- Before using an inline compact display payload, verify the passage SHA-256,
+  `simple_text` constraints and lead digest against canonical PostgreSQL
+  facts. Use canonical hydration if the payload cannot be verified. Select
+  display properties from the collection's schema cache to avoid
+  unknown-property gRPC errors on fresh collections.
 - Use gRPC `BatchDelete` for bulk seed cleanup. Bound hot property-name caches,
   guard them with a mutex and key them on all inputs that affect the name.
 
 ## Local ONNX encoder and reranking plugins
 
-- Use `google/embeddinggemma-2` (EmbeddingGemma 2) as the mandatory embedder,
-  including for the local ONNX query encoder.
-- Before starting the ONNX session or server, clamp `effective_max_running <= threads`, then set
-  `intra_op_threads = max(1, threads - effective_max_running + 1)`. ONNX Runtime uses `N - 1` intra-op workers
-  for `N` intra-op threads, with admitted callers sharing the CPU budget.
-- Use bounded spinning with `spin_duration_us=1000` and `spin_backoff_max=8`. This bounds idle CPU use while
-  giving workers a chance to pick up the next operator without the passive wakeup cost.
-- Strip ranking-independent fields on internal composed `core.retrieve` hops while preserving the data the
-  final response needs. Key opt-in rerank score caches by `OrganizationID` plus model, endpoint and protocol
-  so one tenant's requests cannot warm another tenant's cache.
-- Require opt-in hybrid score margins before query performance prediction (QPP) can skip or narrow reranking.
-  Keep complete passages for the cross-encoder and avoid trimming them to 256 bytes.
+- Use the mandatory `google/embeddinggemma-2` (EmbeddingGemma 2), including for the local ONNX query encoder.
+- Before starting the ONNX session or server, clamp
+  `effective_max_running <= threads`, then set
+  `intra_op_threads = max(1, threads - effective_max_running + 1)`.
+  ONNX Runtime uses `N - 1` intra-op workers for `N` intra-op threads, with
+  admitted callers sharing the CPU budget.
+- Use `spin_duration_us=1000` and `spin_backoff_max=8` to bound idle CPU while avoiding passive wakeup costs.
+- Strip ranking-independent fields on composed `core.retrieve` hops while preserving the final response fields. Key
+  opt-in rerank score caches by `OrganizationID`, model, endpoint and protocol for tenant isolation.
+- Require opt-in hybrid score margins before query performance prediction
+  (QPP) can skip or narrow reranking. Keep complete passages for the
+  cross-encoder and avoid trimming them to 256 bytes.
 
 ## BFF and web UI performance and browser resilience
 
-- Check the content type before every `response.json()` call and catch parse errors. Safari/WebKit can report
-  "The string did not match the expected pattern." for HTML proxy errors or empty bodies. Provide an
-  `AbortSignal.any` fallback. Set the search fetch timeout above the engine's 25 s hard cap, for example 35 s.
-- Wait for `/demo/session` to confirm authentication before making any protected `/demo/*` request. Batch
-  independent fast facets and use stale-while-revalidate caching in the BFF, purged on corpus drop. Serve
-  scope-sensitive browser responses with `private, no-cache` and revalidate with a weak ETag.
-- Use native `filter.modalities` and handle `422 modality_filter_unavailable` with an explicit fallback. Avoid
-  multi-OR `source_type` predicates, and preserve the selected filter in any fallback that returns results.
+- Check the content type before every `response.json()` call and catch parse
+  errors. Safari/WebKit can report "The string did not match the expected
+  pattern." for HTML proxy errors or empty bodies. Provide an
+  `AbortSignal.any` fallback. Set the search fetch timeout above the engine's
+  25 s hard cap, for example 35 s.
+- Wait for `/demo/session` to confirm authentication before making any
+  protected `/demo/*` request. Batch independent fast facets and use
+  stale-while-revalidate caching in the BFF, purged on corpus drop. Serve
+  scope-sensitive browser responses with `private, no-cache` and revalidate
+  with a weak ETag.
+- Use native `filter.modalities` and handle `422 modality_filter_unavailable`
+  with an explicit fallback. Avoid multi-OR `source_type` predicates, and
+  preserve the selected filter in any fallback that returns results.
   Read `Server-Timing` as `total ?? app` without summing overlapping phases.
-- In the [web app](../../quivr-search/README.md), keep heavy list views mounted across detail navigation. Mark
-  the inactive view `hidden` and keep a single accessible `<main>` and `<h1>`. Bound cache size and TTL, and
+- In the [web app](../../quivr-search/README.md), keep heavy list views
+  mounted across detail navigation. Mark the inactive view `hidden` and keep
+  a single accessible `<main>` and `<h1>`. Bound cache size and TTL, and
   clear cached state on `401`.
-- For timeline hover, update the affected `data-hover` attributes in `useLayoutEffect` to avoid reconciling
-  thousands of bars. Pass a bounded `{ timeout }` to `requestIdleCallback` so work cannot wait indefinitely.
+- For timeline hover, update the affected `data-hover` attributes in
+  `useLayoutEffect` to avoid reconciling thousands of bars. Pass a bounded
+  `{ timeout }` to `requestIdleCallback` so work cannot wait indefinitely.
 
 ## Proven patterns
 
@@ -85,8 +90,7 @@
 
 ## Dead-end graveyard
 
-Retry only when the underlying constraint changes. Reproduce the failure on
-the same fixture before comparing a new approach.
+Retry only when the constraint changes. Reproduce the failure on the same fixture before testing a new approach.
 
 | Attempt | Observed failure |
 | --- | --- |

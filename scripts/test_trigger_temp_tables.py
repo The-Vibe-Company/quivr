@@ -10,7 +10,7 @@ class TriggerTempTableTest(unittest.TestCase):
         fixtures = {
             'scripts/staging.sql': r"""
                 \set ON_ERROR_STOP on
-                SELECT :'setting';
+                SELECT :'setting', 'é漢';
                 CREATE OR REPLACE FUNCTION public.stage() RETURNS pg_catalog.trigger
                 LANGUAGE plpgsql AS $stage$
                 BEGIN

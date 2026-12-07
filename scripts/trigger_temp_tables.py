@@ -20,8 +20,10 @@ def function_declarations(sql):
         if not any(names[pos] == 'AS' and names[pos + 1] in ('SCONST', 'USCONST')
                    for pos in range(index + 1, end - 1)):
             continue
+        # pglast.scan on str reports character offsets, including for UTF-8 input.
+        start = tokens[index].start
         stop = tokens[end].start if end < len(tokens) else len(sql)
-        yield from (raw.stmt for raw in parse_sql(sql[tokens[index].start:stop]))
+        yield parse_sql(sql[start:stop])[0].stmt
 
 
 def creates_temp_table(body):
