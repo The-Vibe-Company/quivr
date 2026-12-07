@@ -83,6 +83,13 @@ type rerankScores struct {
 	Raw  []float64 // may be nil; NaN marks a missing margin in a populated slice
 }
 
+func (s rerankScores) rawAt(i int) float64 {
+	if s.Raw == nil {
+		return math.NaN()
+	}
+	return s.Raw[i]
+}
+
 // logitSpace returns per-document unsaturated relevance margins: the endpoint's
 // explicit raw_score when present, else log(p/(1-p)) with p clamped away from 0
 // and 1. Endpoints returning raw logits directly in score (without raw_score)
@@ -164,10 +171,7 @@ func (r retriever) callRerankerSharded(ctx context.Context, cfg configuration, q
 	for s := range shards {
 		for j, idx := range shards[s] {
 			out.Prob[idx] = results[s].Prob[j]
-			out.Raw[idx] = math.NaN()
-			if results[s].Raw != nil {
-				out.Raw[idx] = results[s].Raw[j]
-			}
+			out.Raw[idx] = results[s].rawAt(j)
 		}
 	}
 	return out, nil
@@ -230,17 +234,21 @@ func (r retriever) callRerankerScores(ctx context.Context, cfg configuration, qu
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return rerankScores{}, fmt.Errorf("reranker returned HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRerankResponseBytes+1))
-	if err != nil {
+	var response bytes.Buffer
+	// Reserve room for the usual index, probability and raw margin per hit.
+	// The limit still applies to unusually large responses.
+	const responseBytesPerDoc = 96
+	response.Grow(min(len(docs), maxRerankResponseBytes/responseBytesPerDoc) * responseBytesPerDoc)
+	if _, err := response.ReadFrom(io.LimitReader(resp.Body, maxRerankResponseBytes+1)); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return rerankScores{}, errRerankTimeout
 		}
 		return rerankScores{}, errors.New("reranker read failed")
 	}
-	if len(raw) > maxRerankResponseBytes {
+	if response.Len() > maxRerankResponseBytes {
 		return rerankScores{}, errors.New("reranker response exceeds size limit")
 	}
-	return decodeRerankScoresFull(raw, cfg.RerankProtocol, len(docs))
+	return decodeRerankScoresFull(response.Bytes(), cfg.RerankProtocol, len(docs))
 }
 
 func decodeRerankScoresFull(raw []byte, protocol string, count int) (rerankScores, error) {

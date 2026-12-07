@@ -571,7 +571,8 @@ func buildSurrogate(b *recordBundle, maxChars int) string {
 	if !b.HasBestSeg || maxChars <= 0 {
 		return ""
 	}
-	var out strings.Builder
+	var parts [8]string
+	out := parts[:0]
 	explicitTitle := strings.TrimSpace(b.Title)
 	if explicitTitle == "" {
 		explicitTitle = strings.TrimSpace(b.BestSeg.Title)
@@ -580,81 +581,66 @@ func buildSurrogate(b *recordBundle, maxChars int) string {
 	if bestIsLead {
 		title, body := extractOpeningParts(b.BestSeg, explicitTitle)
 		if title != "" {
-			out.WriteString("[TITLE]: ")
-			out.WriteString(truncateRunes(title, min(300, maxChars)))
+			out = append(out, "[TITLE]: ", truncateRunes(title, min(300, maxChars)))
 		}
 		if body != "" {
-			if out.Len() > 0 {
-				out.WriteString("\n\n")
+			if len(out) > 0 {
+				out = append(out, "\n\n")
 			}
-			out.WriteString("[LEAD]: ")
-			out.WriteString(body)
+			out = append(out, "[LEAD]: ", body)
 		}
 		if b.SecondSeg != nil && b.SecondSeg.SegmentID != b.BestSeg.SegmentID {
 			secondText := strings.TrimSpace(candidateBodyText(*b.SecondSeg))
 			if secondText != "" {
-				out.WriteString("\n\n[SUPPORTING PASSAGE]: ")
-				out.WriteString(truncateRunes(secondText, max(400, maxChars/3)))
+				out = append(out, "\n\n[SUPPORTING PASSAGE]: ", truncateRunes(secondText, max(400, maxChars/3)))
 			}
 		}
 	} else if b.LeadSeg != nil {
 		title, leadBody := extractOpeningParts(*b.LeadSeg, explicitTitle)
 		if title != "" {
-			out.WriteString("[TITLE]: ")
-			out.WriteString(truncateRunes(title, min(300, maxChars/4)))
+			out = append(out, "[TITLE]: ", truncateRunes(title, min(300, maxChars/4)))
 		}
 		if leadBody != "" {
-			if out.Len() > 0 {
-				out.WriteString("\n\n")
+			if len(out) > 0 {
+				out = append(out, "\n\n")
 			}
-			out.WriteString("[LEAD]: ")
-			out.WriteString(truncateRunes(leadBody, min(600, maxChars/2)))
+			out = append(out, "[LEAD]: ", truncateRunes(leadBody, min(600, maxChars/2)))
 		}
 		bestText := strings.TrimSpace(candidateBodyText(b.BestSeg))
 		if bestText != "" {
-			if out.Len() > 0 {
-				out.WriteString("\n\n")
+			if len(out) > 0 {
+				out = append(out, "\n\n")
 			}
-			out.WriteString("[MATCHED DEEP PASSAGE]: ")
-			out.WriteString(bestText)
+			out = append(out, "[MATCHED DEEP PASSAGE]: ", bestText)
 		}
 	} else if leadText := strings.TrimSpace(b.LeadPassage); leadText != "" {
 		title := explicitTitle
 		leadBody := stripLeadingTitle(title, leadText)
 		if title != "" {
-			out.WriteString("[TITLE]: ")
-			out.WriteString(truncateRunes(title, min(300, maxChars/4)))
+			out = append(out, "[TITLE]: ", truncateRunes(title, min(300, maxChars/4)))
 		}
 		if leadBody != "" {
-			if out.Len() > 0 {
-				out.WriteString("\n\n")
+			if len(out) > 0 {
+				out = append(out, "\n\n")
 			}
-			out.WriteString("[LEAD]: ")
-			out.WriteString(truncateRunes(leadBody, min(600, maxChars/2)))
+			out = append(out, "[LEAD]: ", truncateRunes(leadBody, min(600, maxChars/2)))
 		}
 		bestText := strings.TrimSpace(candidateBodyText(b.BestSeg))
 		if bestText != "" {
-			if out.Len() > 0 {
-				out.WriteString("\n\n")
+			if len(out) > 0 {
+				out = append(out, "\n\n")
 			}
-			out.WriteString("[MATCHED DEEP PASSAGE]: ")
-			out.WriteString(bestText)
+			out = append(out, "[MATCHED DEEP PASSAGE]: ", bestText)
 		}
 	} else {
 		if explicitTitle != "" {
-			out.WriteString("[TITLE]: ")
-			out.WriteString(truncateRunes(explicitTitle, min(300, maxChars/4)))
-			out.WriteString("\n\n")
+			out = append(out, "[TITLE]: ", truncateRunes(explicitTitle, min(300, maxChars/4)))
+			out = append(out, "\n\n")
 		}
 		bestText := strings.TrimSpace(candidateBodyText(b.BestSeg))
-		out.WriteString("[DEEP BODY EXCERPT — NOT IN ARTICLE LEAD]: ")
-		out.WriteString(bestText)
+		out = append(out, "[DEEP BODY EXCERPT — NOT IN ARTICLE LEAD]: ", bestText)
 	}
-	res := out.String()
-	if utf8.RuneCountInString(res) > maxChars {
-		return truncateRunes(res, maxChars)
-	}
-	return res
+	return joinRerankParts(out, maxChars)
 }
 
 // buildRerankDoc builds the text surrogate for a head or recall-band hit.
@@ -686,23 +672,33 @@ func buildLeadView(b *recordBundle, maxChars int) string {
 	} else {
 		return buildSurrogate(b, maxChars)
 	}
-	var out strings.Builder
+	var parts [8]string
+	out := parts[:0]
 	if title != "" {
-		out.WriteString("[TITLE]: ")
-		out.WriteString(truncateRunes(title, min(300, maxChars)))
+		out = append(out, "[TITLE]: ", truncateRunes(title, min(300, maxChars)))
 	}
 	if body != "" {
-		if out.Len() > 0 {
-			out.WriteString("\n\n")
+		if len(out) > 0 {
+			out = append(out, "\n\n")
 		}
-		out.WriteString("[LEAD]: ")
-		out.WriteString(body)
+		out = append(out, "[LEAD]: ", body)
 	}
-	res := out.String()
-	if utf8.RuneCountInString(res) > maxChars {
-		return truncateRunes(res, maxChars)
+	return joinRerankParts(out, maxChars)
+}
+
+// joinRerankParts applies the document budget before copying any text.
+// Keep even a partial label or separator if the legacy cut lands there.
+func joinRerankParts(parts []string, remaining int) string {
+	for i, part := range parts {
+		for offset := range part {
+			if remaining == 0 {
+				parts[i] = part[:offset]
+				return strings.Join(parts[:i+1], "")
+			}
+			remaining--
+		}
 	}
-	return res
+	return strings.Join(parts, "")
 }
 
 // zScores standardizes values per query: (v - mean) / std (0 when flat).
