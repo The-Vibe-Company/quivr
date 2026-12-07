@@ -7,6 +7,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -169,27 +170,7 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 		return rows.Err()
 	})
 	batch.Queue(versionNormalizationsByIDSQL+diagFilter, diagArgs...).Query(func(rows pgx.Rows) error {
-		for rows.Next() {
-			var id string
-			var n content.Normalized
-			var failure content.NormalizationFailure
-			var conflict content.NormalizationConflict
-			p := &n.Provenance
-			if err := rows.Scan(&id, &n.Outcome, &p.PluginID, &p.PluginVersion, &p.Contribution, &p.InvocationID,
-				&failure.Code, &failure.Message, &failure.Retryable, &failure.Plan, &conflict.InvocationID); err != nil {
-				return err
-			}
-			if f := byID[id]; f != nil && f.err == nil {
-				if failure.Code != "" {
-					n.Failure = &failure
-				}
-				if conflict.InvocationID != "" {
-					n.Conflict = &conflict
-				}
-				f.sources.normalization = &n
-			}
-		}
-		return rows.Err()
+		return scanVersionNormalizations(rows, rows.Conn().TypeMap(), byID)
 	})
 	if err := s.Pool.SendBatch(ctx, batch).Close(); err != nil {
 		return nil, err
@@ -210,6 +191,40 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 		out[f.ref] = content.VersionRead{Version: v}
 	}
 	return out, nil
+}
+
+// Decode directly from the row buffers. Rows.Scan closes the shared result on
+// a conversion failure, which would discard diagnostics for later Versions.
+func scanVersionNormalizations(rows pgx.Rows, types *pgtype.Map, byID map[string]*batchedVersion) error {
+	fields := rows.FieldDescriptions()
+	for rows.Next() {
+		values := rows.RawValues()
+		var id string
+		if err := types.Scan(fields[0].DataTypeOID, fields[0].Format, values[0], &id); err != nil {
+			return err
+		}
+		f := byID[id]
+		if f == nil || f.err != nil {
+			continue
+		}
+		var n content.Normalized
+		var failure content.NormalizationFailure
+		var conflict content.NormalizationConflict
+		p := &n.Provenance
+		if err := pgx.ScanRow(types, fields, values, nil, &n.Outcome, &p.PluginID, &p.PluginVersion, &p.Contribution, &p.InvocationID,
+			&failure.Code, &failure.Message, &failure.Retryable, &failure.Plan, &conflict.InvocationID); err != nil {
+			f.err = err
+			continue
+		}
+		if failure.Code != "" {
+			n.Failure = &failure
+		}
+		if conflict.InvocationID != "" {
+			n.Conflict = &conflict
+		}
+		f.sources.normalization = &n
+	}
+	return rows.Err()
 }
 
 func scanVersionsByID(rows pgx.Rows, byID map[string]*batchedVersion) error {

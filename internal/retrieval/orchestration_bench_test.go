@@ -485,3 +485,37 @@ func benchmarkOrchestration(b *testing.B, latency time.Duration, n int, warm boo
 func (slowRefusal) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
 	return nil, content.ErrInvalid
 }
+
+type searchRoutingBatch struct {
+	retrieval.Routing
+	read func(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error)
+}
+
+func (b searchRoutingBatch) AuthorizeAndRoute(ctx context.Context, scope corpus.Scope, ids []string) ([]content.Generation, []error, error) {
+	return b.read(ctx, scope, ids)
+}
+
+func TestSearchBatchRoutingErrorContract(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"forbidden", corpus.ErrForbidden, corpus.ErrForbidden},
+		{"archived", corpus.ErrArchived, corpus.ErrArchived},
+		{"storage", errors.New("storage error"), retrieval.ErrUnavailable},
+		{"context", context.DeadlineExceeded, retrieval.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ranker := &scriptedRanker{answer: passthrough}
+			s := controlPlaneService(&latentControlPlane{}, ranker)
+			s.Routing = searchRoutingBatch{read: func(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error) {
+				return nil, nil, tc.err
+			}}
+			_, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "harbor", CorpusIDs: []string{"c1"}})
+			if err != tc.want || len(ranker.sent) != 0 {
+				t.Fatalf("Search returned %v and called the ranker %d times, want %v and zero calls", err, len(ranker.sent), tc.want)
+			}
+		})
+	}
+}

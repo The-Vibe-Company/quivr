@@ -232,8 +232,7 @@ type Routing interface {
 }
 
 // BatchRouting authorizes the entire request and returns generations and
-// generation errors in Corpus request order, from one snapshot. Its top-level
-// error represents failure to authorize the request.
+// generation errors in Corpus request order, from one snapshot.
 type BatchRouting interface {
 	AuthorizeAndRoute(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error)
 }
@@ -373,19 +372,33 @@ func (s Service) authorizeAndRoute(ctx context.Context, scope corpus.Scope, q Re
 		return err
 	}
 	if batch, ok := s.Routing.(BatchRouting); ok {
-		defer recovered(ctx, "routing.batch", &err)
-		generations, errs, err = batch.AuthorizeAndRoute(ctx, scope, q.CorpusIDs)
-		if err != nil {
+		route := func(ctx context.Context) error {
+			var routeErr error
+			generations, errs, routeErr = batch.AuthorizeAndRoute(ctx, scope, q.CorpusIDs)
+			switch {
+			case errors.Is(routeErr, corpus.ErrForbidden), errors.Is(routeErr, corpus.ErrArchived):
+				return routeErr
+			case routeErr != nil:
+				return unavailable(routeErr)
+			case len(generations) != len(q.CorpusIDs) || len(errs) != len(q.CorpusIDs):
+				return ErrUnavailable
+			}
+			authorized = true
+			return nil
+		}
+		if q.QueryBlobID == "" {
+			err = guard(ctx, "routing.batch", func() error { return route(ctx) })
 			return
 		}
-		if len(generations) != len(q.CorpusIDs) || len(errs) != len(q.CorpusIDs) {
-			err = ErrUnavailable
-			return
+		// Verification reads an Organization-scoped descriptor. Authorization
+		// still decides whether the descriptor or its error can be used.
+		blobErrs, routeErr := readEachBeside(ctx, "routing.batch", route, 1, "routing.query_blob", func(ctx context.Context, _ int) error {
+			return readQueryBlob(ctx)
+		})
+		err = routeErr
+		if err == nil {
+			err = blobErrs[0]
 		}
-		// The batch already overlapped routing with authorization. A query
-		// Blob is accessed only once authorization succeeds, as below.
-		authorized = true
-		err = readQueryBlob(ctx)
 		return
 	}
 	// Keep authorization and the query Blob ahead of route errors. Stores
