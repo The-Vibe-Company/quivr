@@ -195,6 +195,22 @@ configuration:
         type: string
         default: Given a newsroom search query, judge whether the news article directly answers the query
         description: Rubric/instruction forwarded to instruction-aware TEI rerankers (e.g. Qwen3-Reranker). Set an empty string to omit the instruction.
+      cache_scores:
+        type: boolean
+        default: false
+        description: Reuse successful query-document scores within an organization. Enable only for endpoints that score pairs independently. Requests without an organization bypass the cache.
+      cache_max_entries:
+        type: integer
+        minimum: 1
+        maximum: 65536
+        default: 4096
+        description: Maximum size of the shared process LRU after inserting scores for this configuration.
+      cache_ttl_seconds:
+        type: integer
+        minimum: 1
+        maximum: 86400
+        default: 300
+        description: Maximum age in seconds of a reusable score.
       rerank_top_k:
         type: integer
         minimum: 1
