@@ -1,5 +1,6 @@
 """GPU-free verification of the trial runner's request and timing contract."""
 
+import argparse
 import base64
 import json
 from pathlib import Path
@@ -8,6 +9,75 @@ import unittest
 from unittest.mock import patch
 
 import benchmark_inference as bench
+import benchmark_reranker_scores as score_bench
+
+
+class RerankerScoreBenchmarkTest(unittest.TestCase):
+    def test_capture_accepts_named_research_origins_and_rejects_production(self):
+        self.assertEqual(score_bench.research_host('https://example--quivr-inference-fp8-research-web.modal.run'),
+                         'example--quivr-inference-fp8-research-web.modal.run')
+        for origin in ('https://example--quivr-inference-web.modal.run',
+                       'https://example.org', 'https://example--quivr-inference-fp8-research-web.modal.run:1234'):
+            with self.subTest(origin=origin), self.assertRaises(argparse.ArgumentTypeError):
+                score_bench.research_host(origin)
+
+    def test_fp8_comparison_pairs_document_indices_and_requires_matching_configuration(self):
+        requests = [{'query': 'coastal weather', 'texts': [f'report {i}' for i in range(11)]}]
+        health = {'gpu': 'H100', 'embedder': {'model': 'google/embeddinggemma-2'},
+                  'reranker': {'model': 'Qwen/Qwen3-Reranker-4B', 'revision': 'fixture'}}
+
+        def capture(quant, margins):
+            headers = {'x-quivr-reranker-config': f'quant={quant}, attn=fa3, compile=1, funnel=off',
+                       'x-quivr-reranker-score-scale': 'yes-no-margin'}
+            rows = [{'index': i, 'score': margins[i], 'raw_score': margins[i]}
+                    for i in sorted(range(len(margins)), key=margins.__getitem__, reverse=True)]
+            with patch.object(score_bench, 'fetch', side_effect=((health, {}), (rows, headers))):
+                return score_bench.capture('research.test', 'fixture', requests)
+
+        before = capture('bf16', list(range(11)))
+        after = capture('fp8', [1.25, *range(1, 11)])
+        result = score_bench.compare(before, after, 1.25, 0.9)
+        self.assertEqual(result, {'cases': 1, 'max_abs_margin_delta': 1.25, 'min_top10_overlap': 0.9, 'passed': True})
+        self.assertFalse(score_bench.compare(before, after, 1.25, 1.0)['passed'])
+        after['config']['attn'] = 'sdpa'
+        with self.assertRaisesRegex(ValueError, 'same model, fixture and settings'):
+            score_bench.compare(before, after, 1.25, 0.9)
+
+    def test_capture_rejects_malformed_endpoint_json(self):
+        requests = [{'query': 'coastal weather', 'texts': [f'report {i}' for i in range(11)]}]
+        health = {'gpu': 'H100', 'embedder': {'model': 'google/embeddinggemma-2'},
+                  'reranker': {'model': 'Qwen/Qwen3-Reranker-4B', 'revision': 'fixture'}}
+        headers = {'x-quivr-reranker-config': 'quant=bf16, funnel=off',
+                   'x-quivr-reranker-score-scale': 'yes-no-margin'}
+        rows = [{'index': i, 'score': i, 'raw_score': i} for i in range(11)]
+        for broken_health, broken_rows, error in (
+            (None, rows, '/health must advertise'),
+            ({**health, 'embedder': []}, rows, '/health must advertise'),
+            ({**health, 'reranker': {'model': 'model', 'revision': None}}, rows, '/health must include'),
+            (health, {'rows': rows}, 'array of row objects'),
+            (health, [None, *rows[1:]], 'array of row objects'),
+            (health, [{}, *rows[1:]], 'include each document index once'),
+            (health, [{'index': 0, 'score': False, 'raw_score': 0}, *rows[1:]], 'finite raw margin'),
+        ):
+            with self.subTest(error=error, health=broken_health), patch.object(
+                    score_bench, 'fetch', side_effect=((broken_health, {}), (broken_rows, headers))):
+                with self.assertRaisesRegex(ValueError, error):
+                    score_bench.capture('research.test', 'fixture', requests)
+
+    def test_compare_rejects_malformed_saved_capture_json(self):
+        valid = {'reranker': {'model': 'Qwen/Qwen3-Reranker-4B', 'revision': 'fixture'},
+                 'config': {'quant': 'fp8', 'funnel': 'off'}, 'margins': {'case': list(range(11))}}
+        baseline = {**valid, 'config': {**valid['config'], 'quant': 'bf16'}}
+        for candidate, error in (
+            ([], 'reranker model and revision'),
+            ({**valid, 'reranker': 'model'}, 'reranker model and revision'),
+            ({**valid, 'config': ['fp8']}, 'config must be an object'),
+            ({**valid, 'margins': []}, 'nonempty margins object'),
+            ({**valid, 'margins': {'case': None}}, 'finite scores per case'),
+            ({**valid, 'margins': {'case': [10**400, *range(10)]}}, 'finite scores per case'),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, f'FP8 capture .*{error}'):
+                score_bench.compare(baseline, candidate, 1.25, 0.9)
 
 
 class BenchmarkTest(unittest.TestCase):

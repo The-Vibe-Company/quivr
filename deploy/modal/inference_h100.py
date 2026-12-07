@@ -51,6 +51,9 @@ INFERENCE_MAX_CONTAINERS (default 1, never above 1), RERANKER_MODEL (Qwen3-Reran
 RERANKER_ATTN ("sdpa" default, "fa2" for FlashAttention-2, or "fa3" for FlashAttention-3; fa2/fa3
 enable padding-free 1-row varlen packing via cu_seqlens + position_ids resets when prefix-KV does
 not dominate, and automatically keep Wave-1 prefix-KV when shared prefixes save >= 35% of tokens),
+RERANKER_MAX_BATCH_SIZE (packed sequence limit: default 32, range 1-128),
+RERANKER_MAX_BATCH_TOKENS (packed token budget: default 12288, range 4096-12288).
+Standard padded scoring and fallback keep the 32-sequence and 12288-token limits.
 RERANKER_COMPILE ("0" default or "1": regionally compiles decoder blocks with mode="default",
 dynamic=True, bounded recompiles, and load-time bucket warmup; live H100 BF16 K=20: 70.6 ms,
 -36.5% vs eager, 0 NaNs, Spearman 0.9998),
@@ -58,6 +61,10 @@ RERANKER_QUANT ("bf16" default or "fp8": torchao PerTensor W8A8 excluding lm_hea
 which produces NaNs on torchao==0.13.0 under torch.compile and VLM; live H100 PerTensor + compile
 K=20: 63.7 ms total / 56.8 ms GPU, 0 NaNs, Spearman 0.9944; validate parity with the 200-pair
 EN/FR harness in rerank_funnel.py before rollout),
+Successful /rerank responses on non-default quantization, attention, compile or funnel deployments
+carry X-Quivr-Reranker-Config and X-Quivr-Reranker-Score-Scale. The attention mode describes the
+configuration, which can fall back to padded scoring. With raw_score=true the score is an
+unsaturated yes-no-margin. Otherwise the score is sigmoid-yes-no-margin.
 RERANKER_FUNNEL (unset/empty default = off; strictly opt-in since compiled 4B K=20 at 70.6 ms
 beats 0.6B(80)->4B(20) at 219.9 ms on H100; "<small_model>:<keep>:<protect>" such as
 "Qwen/Qwen3-Reranker-0.6B:24:8" co-loads 0.6B (~1.2 GB bf16) with top-keep union first-protect
@@ -192,6 +199,22 @@ if routing_region := os.environ.get('INFERENCE_ROUTING_REGION', '').strip():
     PLACEMENT['routing_region'] = routing_region
 MAX_BATCH_TOKENS = 12288  # reranker token budget per forward pass
 MAX_BATCH_SIZE = 32
+
+
+def _packed_batch_limit(key, default, minimum, maximum):
+    try:
+        limit = int(os.environ.get(key, default))
+    except ValueError:
+        limit = 0
+    if not minimum <= limit <= maximum:
+        raise ValueError(f'{key} must be an integer from {minimum} to {maximum}')
+    return limit
+
+
+# Only varlen packing can fit extra sequences without increasing the activation token budget.
+PACKED_MAX_BATCH_SIZE = _packed_batch_limit('RERANKER_MAX_BATCH_SIZE', MAX_BATCH_SIZE, 1, 128)
+PACKED_MAX_BATCH_TOKENS = _packed_batch_limit(
+    'RERANKER_MAX_BATCH_TOKENS', MAX_BATCH_TOKENS, RERANKER_MAX_TOKENS, MAX_BATCH_TOKENS)
 STATIC_PREFIX_CACHE_MAX = 8  # bounded LRU of static system+instruction KV caches per reranker
 EMBEDDING_VISION_INPUTS = ('pixel_values', 'image_position_ids')
 
@@ -201,6 +224,8 @@ DEPLOY_ENV = {
     'RERANKER_QUANT': RERANKER_QUANT,
     'RERANKER_ATTN': RERANKER_ATTN,
     'RERANKER_COMPILE': RERANKER_COMPILE,
+    'RERANKER_MAX_BATCH_SIZE': str(PACKED_MAX_BATCH_SIZE),
+    'RERANKER_MAX_BATCH_TOKENS': str(PACKED_MAX_BATCH_TOKENS),
     'RERANKER_FUNNEL': RERANKER_FUNNEL_RAW,
     'MM_RERANKER_MODEL': MM_RERANKER_MODEL,
     'MM_PREFIX_CACHE': MM_PREFIX_CACHE,
@@ -310,8 +335,9 @@ def _expand_prefix_cache(base_cache, batch_size):
             if keys is None or values is None or keys.shape[0] != 1 or values.shape[0] != 1:
                 return None
             new_layer = copy.copy(layer)
-            new_layer.keys = keys.expand(batch_size, *keys.shape[1:])
-            new_layer.values = values.expand(batch_size, *values.shape[1:])
+            if batch_size > 1:
+                new_layer.keys = keys.expand(batch_size, *keys.shape[1:])
+                new_layer.values = values.expand(batch_size, *values.shape[1:])
             expanded_layers.append(new_layer)
         cache = copy.copy(base_cache)
         cache.layers = expanded_layers
@@ -608,7 +634,6 @@ def _pack_score_inputs(batch_inputs):
         'input_ids': _pin_memory(torch.tensor([meta['input_ids']], dtype=torch.long)),
         'position_ids': _pin_memory(torch.tensor([meta['position_ids']], dtype=torch.long)),
         'cu_seq_lens_q': cu_seqlens,
-        'cu_seq_lens_k': cu_seqlens,
         'max_length_q': meta['max_seqlen'],
         'max_length_k': meta['max_seqlen'],
         'last_token_indices': _pin_memory(torch.tensor(meta['last_token_indices'], dtype=torch.long)),
@@ -635,14 +660,13 @@ def _warmup_reranker(model, *, attn_mode='sdpa', max_tokens=RERANKER_MAX_TOKENS,
                     'input_ids': torch.tensor([[pad_token_id] * length], dtype=torch.long),
                     'position_ids': torch.tensor([list(range(first)) + list(range(second))], dtype=torch.long),
                     'cu_seq_lens_q': torch.tensor([0, first, length], dtype=int32),
-                    'cu_seq_lens_k': torch.tensor([0, first, length], dtype=int32),
                     'last_token_indices': torch.tensor([first - 1, length - 1], dtype=torch.long),
                 })
                 model(
                     input_ids=packed['input_ids'],
                     position_ids=packed['position_ids'],
                     cu_seq_lens_q=packed['cu_seq_lens_q'],
-                    cu_seq_lens_k=packed['cu_seq_lens_k'],
+                    cu_seq_lens_k=packed['cu_seq_lens_q'],
                     max_length_q=max(first, second),
                     max_length_k=max(first, second),
                     use_cache=False,
@@ -1006,8 +1030,8 @@ class Inference:
                 lengths, prefix_len, max_batch_tokens=MAX_BATCH_TOKENS, max_batch_size=MAX_BATCH_SIZE)
         )
         if use_packed:
-            packed_indices = plan_packed_batches(inputs, max_batch_tokens=MAX_BATCH_TOKENS,
-                                                 max_batch_size=MAX_BATCH_SIZE)
+            packed_indices = plan_packed_batches(inputs, max_batch_tokens=PACKED_MAX_BATCH_TOKENS,
+                                                 max_batch_size=PACKED_MAX_BATCH_SIZE)
             packed_batches = []
             for indices in packed_indices:
                 batch_inputs = [inputs[i] for i in indices]
@@ -1242,6 +1266,7 @@ class Inference:
 
     def _mm_score_standard(self, features, count):
         cuda_features = _to_cuda_bf16(features)
+        _clear_model_rope_deltas(self.mm_reranker)
         try:
             logits = self.mm_reranker(**cuda_features, use_cache=False, logits_to_keep=1).logits[:, -1, :]
         finally:
@@ -1384,7 +1409,7 @@ class Inference:
 
     def _prepare(self, request, *, tokenizer=None, prefix=None, suffix=None, max_tokens=None):
         """Token ids per pair, or None when even the instruction and an alert overflow the window."""
-        from reranker_api import qwen_pair
+        from reranker_api import QWEN_DOCUMENT_PREFIX, qwen_pair, qwen_query_prefix
         tokenizer = self.tokenizer if tokenizer is None else tokenizer
         prefix = self.prefix if prefix is None else prefix
         suffix = self.suffix if suffix is None else suffix
@@ -1416,6 +1441,24 @@ class Inference:
             prompts, truncate = build(fitted), False
         else:
             tokenizer.truncation_side = request.direction
+            query = pairs[0][0] if pairs else None
+            if budget > 0 and len(pairs) > 1 and all(q == query for q, _ in pairs):
+                # Both pinned Qwen tokenizers pre-split before "<Document". Keep the newline
+                # with the query: trailing query punctuation and whitespace can merge with it.
+                # The fixed marker also keeps document whitespace and punctuation joins intact.
+                shared, *documents = tokenizer(
+                    [qwen_query_prefix(query, request.instruction),
+                     *(QWEN_DOCUMENT_PREFIX + text for _, text in pairs)],
+                    add_special_tokens=False, truncation=False, verbose=False)['input_ids']
+                if not request.truncate:
+                    start = prefix + shared
+                    return [{'input_ids': start + doc + suffix} for doc in documents]
+                bodies = [shared + doc for doc in documents]
+                if request.direction == 'left':
+                    bodies = [body[-budget:] for body in bodies]
+                else:
+                    bodies = [body[:budget] for body in bodies]
+                return [{'input_ids': prefix + body + suffix} for body in bodies]
             prompts, truncate = [qwen_pair(query, text, request.instruction) for query, text in pairs], request.truncate
         bodies = tokenizer(prompts, add_special_tokens=False, truncation=truncate,
                            max_length=budget, verbose=False)['input_ids']
@@ -1431,6 +1474,8 @@ class Inference:
     def _score_packed(self, batch_inputs, *, model=None, label_ids=None, prepared_packed=None):
         """Padding-free 1-row FlashAttention varlen forward pass (`cu_seqlens` + `position_ids`)."""
         model = self.reranker if model is None else model
+        if _is_mrope_model(model):
+            return None  # This path uses text-only 2D position IDs.
         label_ids = self.label_ids if label_ids is None else label_ids
         if prepared_packed is None:
             prepared_packed = _pack_score_inputs(batch_inputs)
@@ -1441,7 +1486,7 @@ class Inference:
             input_ids=cuda_packed['input_ids'],
             position_ids=cuda_packed['position_ids'],
             cu_seq_lens_q=cuda_packed['cu_seq_lens_q'],
-            cu_seq_lens_k=cuda_packed['cu_seq_lens_k'],
+            cu_seq_lens_k=cuda_packed['cu_seq_lens_q'],
             max_length_q=cuda_packed['max_length_q'],
             max_length_k=cuda_packed['max_length_k'],
             use_cache=False,
@@ -1463,6 +1508,8 @@ class Inference:
                            *, model=None, label_ids=None, pad_fn=None):
         import torch
         model = self.reranker if model is None else model
+        if _is_mrope_model(model):
+            return None
         label_ids = self.label_ids if label_ids is None else label_ids
         pad_fn = self._pad_score_inputs if pad_fn is None else pad_fn
         if prepared_suffix is None:
@@ -1473,13 +1520,14 @@ class Inference:
         cache = _expand_prefix_cache(base_cache, batch_size)
         if cache is None or _cache_seq_length(cache) != prefix_len:
             return None
-        prefix_mask = torch.ones((batch_size, prefix_len), dtype=suffix['attention_mask'].dtype,
-                                 device=getattr(suffix['attention_mask'], 'device', 'cuda'))
-        full_mask = torch.cat([prefix_mask, suffix['attention_mask']], dim=1)
-        position_ids = full_mask.long().cumsum(-1) - 1
-        position_ids.masked_fill_(full_mask == 0, 1)
+        suffix_mask = suffix['attention_mask']
+        prefix_mask = torch.ones((batch_size, prefix_len), dtype=suffix_mask.dtype,
+                                 device=suffix_mask.device)
+        full_mask = torch.cat([prefix_mask, suffix_mask], dim=1)
+        position_ids = suffix_mask.long().cumsum(-1) + (prefix_len - 1)
+        position_ids.masked_fill_(suffix_mask == 0, 1)
         logits = model(input_ids=suffix['input_ids'], attention_mask=full_mask,
-                       position_ids=position_ids[:, prefix_len:], past_key_values=cache,
+                       position_ids=position_ids, past_key_values=cache,
                        use_cache=True, logits_to_keep=1).logits[:, -1, label_ids]
         return logits if tuple(logits.shape) == (batch_size, len(label_ids)) else None
 
@@ -1490,11 +1538,15 @@ class Inference:
         if prepared_batch is None:
             prepared_batch = pad_fn(batch_inputs)
         batch = _to_cuda_bf16(prepared_batch)
-        return model(**batch, use_cache=False, logits_to_keep=1).logits[:, -1, label_ids]
+        _clear_model_rope_deltas(model)
+        try:
+            return model(**batch, use_cache=False, logits_to_keep=1).logits[:, -1, label_ids]
+        finally:
+            _clear_model_rope_deltas(model)
 
     def _score_prepared(self, prepared, *, model, cache_store, label_ids, pad_fn):
         """Execute a prepared batch plan (packed varlen or prefix-KV/padded) with safe fallback."""
-        from reranker_api import logit_margin, unsort_scores
+        from reranker_api import logit_margin, plan_dynamic_batches, unsort_scores
 
         packed_batches = prepared.get('packed_batches')
         if packed_batches is not None:
@@ -1516,9 +1568,21 @@ class Inference:
                         packed_ok = False
                         yield
                 if logits is None:
-                    logits = self._score_standard(batch_inputs, model=model, label_ids=label_ids, pad_fn=pad_fn)
-                batch_scores.append([logit_margin(row) for row in logits.float().tolist()])
-                del logits
+                    # An unpadded slice may exceed the memory budget once left-padded.
+                    fallback_batches = plan_dynamic_batches(
+                        batch_inputs, max_batch_tokens=MAX_BATCH_TOKENS, max_batch_size=MAX_BATCH_SIZE)
+                    fallback_scores = []
+                    for i, subset in enumerate(fallback_batches):
+                        if i:
+                            yield
+                        logits = self._score_standard([batch_inputs[j] for j in subset],
+                                                      model=model, label_ids=label_ids, pad_fn=pad_fn)
+                        fallback_scores.append([logit_margin(row) for row in logits.float().tolist()])
+                        del logits
+                    batch_scores.append(unsort_scores(fallback_batches, fallback_scores))
+                else:
+                    batch_scores.append([logit_margin(row) for row in logits.float().tolist()])
+                    del logits
             return unsort_scores(batch_indices, batch_scores)
 
         prefix_len = prepared['prefix_len']
@@ -1658,6 +1722,13 @@ def web():
                            gpu=GPU,
                            embedder_revision=EMBEDDER[1], reranker_model=RERANKER_MODEL,
                            reranker_revision=RERANKER_REVISION,
+                           reranker_config=(
+                               f'quant={RERANKER_QUANT}, attn={RERANKER_ATTN}, compile={RERANKER_COMPILE}, '
+                               f'packed_max_batch_size={PACKED_MAX_BATCH_SIZE}, '
+                               f'packed_max_batch_tokens={PACKED_MAX_BATCH_TOKENS}, '
+                               f'funnel={"on" if RERANKER_FUNNEL else "off"}'
+                           ) if (RERANKER_QUANT != 'bf16' or RERANKER_ATTN != 'sdpa'
+                                 or RERANKER_COMPILE_ENABLED or RERANKER_FUNNEL is not None) else None,
                            mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,
                            mm_reranker_revision=MM_RERANKER_REVISION,
                            mm_image_max_edge=MM_IMAGE_MAX_EDGE,

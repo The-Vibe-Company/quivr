@@ -1875,6 +1875,7 @@ async def _until_disconnect(call, receive):
 
 
 def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision,
+               reranker_config=None,
                mm_reranker_model=None, mm_reranker_revision=None, mm_image_max_edge=None,
                mm_weak_caption_image_only=None, paired_embeddings=False, prioritize_search=False,
                bulk_text_max_items=emb.MAX_TEXT_ITEMS, gpu=DEFAULT_GPU):
@@ -2057,6 +2058,11 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                      MM_RERANK_ROUTE: 'documents'}.get(path, 'article')
             await error(400, 'input_too_long', param)
             return
-        await reply(200, result)
+        extra = ()
+        if path == '/rerank' and reranker_config is not None:
+            scale = b'yes-no-margin' if request.raw_score else b'sigmoid-yes-no-margin'
+            extra = ((b'x-quivr-reranker-config', reranker_config.encode('ascii')),
+                     (b'x-quivr-reranker-score-scale', scale))
+        await reply(200, result, extra=extra)
 
     return app

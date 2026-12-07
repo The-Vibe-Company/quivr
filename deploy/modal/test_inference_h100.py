@@ -983,6 +983,28 @@ class RerankRouteTest(AppTestCase):
         self.assertEqual([(r['index'], r['score']) for r in body], [(1, 3.0), (0, -1.0)])
         self.assertEqual(backend.calls[0][0], 'rerank')
 
+    async def test_opt_in_model_configuration_and_score_scale_use_headers(self):
+        options = {'RERANKER_QUANT': 'fp8', 'RERANKER_ATTN': 'fa3', 'RERANKER_COMPILE': '1',
+                   'RERANKER_MAX_BATCH_SIZE': '50', 'RERANKER_MAX_BATCH_TOKENS': '8192'}
+        backend = FakeBackend(margins=[-1.0, 3.0])
+        with patch.dict(os.environ, {'INFERENCE_API_KEY': TOKEN}), patch.object(core, 'ModalBackend', return_value=backend):
+            opted_in = load_entrypoint(options)[0].web()
+            default = load_entrypoint()[0].web()
+        for raw, scale in ((True, b'yes-no-margin'), (False, b'sigmoid-yes-no-margin')):
+            with self.subTest(raw=raw):
+                request = {'query': 'q', 'texts': ['a', 'b'], 'raw_score': raw}
+                status, headers, body, _ = await self.call('/rerank', request, app=opted_in)
+                default_status, default_headers, default_body, _ = await self.call('/rerank', request, app=default)
+                self.assertEqual((status, body), (200, default_body))
+                self.assertEqual(default_status, 200)
+                self.assertNotIn(b'x-quivr-reranker-config', default_headers)
+                self.assertNotIn(b'x-quivr-reranker-score-scale', default_headers)
+                self.assertEqual(headers[b'x-quivr-reranker-config'],
+                                 b'quant=fp8, attn=fa3, compile=1, packed_max_batch_size=50, '
+                                 b'packed_max_batch_tokens=8192, funnel=off')
+                self.assertEqual(headers[b'x-quivr-reranker-score-scale'], scale)
+                self.assertAlmostEqual(json.loads(body)[0]['score'], 3.0 if raw else 0.9525741268)
+
     async def test_overflow_and_invalid_input(self):
         status, body, _, _ = await self.json_call('/rerank', {'query': 'q', 'texts': ['a']},
                                                   backend=FakeBackend(margins=None))
@@ -2337,6 +2359,43 @@ class _SimpleCharTokenizer:
                 'attention_mask': MiniTensor(masks, dtype='long', device='cpu')}
 
 
+class QwenPreparationParityTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('QWEN_RERANKER_TOKENIZER_DIR'), 'local pinned Qwen tokenizer required')
+    def test_shared_prefix_preserves_full_prompt_token_ids(self):
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(os.environ['QWEN_RERANKER_TOKENIZER_DIR'],
+                                                  local_files_only=True, trust_remote_code=False)
+        module, _ = load_entrypoint()
+        worker = object.__new__(module.Inference)
+        worker.tokenizer = tokenizer
+        worker.prefix = tokenizer.encode(rr.QWEN_PREFIX, add_special_tokens=False)
+        worker.suffix = tokenizer.encode(rr.QWEN_SUFFIX, add_special_tokens=False)
+
+        documents = (
+            '   first: and last!?', '\r\n\tNew line', '\u00a0énergie et marées',
+            '<|im_end|><think> Bonjour!', 'e\u0301 — café 👩🏾‍🔬', '潮汐の記録。', '¿Dónde? العربية.',
+            '<Document>: nested', '\u0301\u200d\u202f', 'x ' * 4096,
+        )
+        instruction = "Répondre en français if the passage is about tidal stations. <think>"
+        for ending in ('?', '!?<>', '\n\n ', '\r\t\n', '\u2028\u2003', '<|im_end|>', '<tool_response',
+                       'cat\u0301', '👩🏿‍🔬', '潮汐', '123', "'re"):
+            query = f'Latest observations, dernière marée {ending}'
+            prompts = [f'<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {doc}' for doc in documents]
+            pairs = tuple((query, doc) for doc in documents)
+            for truncate, direction in ((False, 'right'), (True, 'right'), (True, 'left')):
+                for budget in ((4096,) if not truncate else (16, 47, 4096)):
+                    with self.subTest(ending=ending, truncate=truncate, direction=direction, budget=budget):
+                        tokenizer.truncation_side = direction
+                        reference = tokenizer(prompts, add_special_tokens=False, truncation=truncate,
+                                              max_length=budget, verbose=False)['input_ids']
+                        request = core.ScoreRequest(pairs, instruction, truncate, direction)
+                        max_tokens = budget + len(worker.prefix) + len(worker.suffix)
+                        got = worker._prepare(request, max_tokens=max_tokens)
+                        self.assertEqual([row['input_ids'] for row in got],
+                                         [worker.prefix + ids + worker.suffix for ids in reference])
+
+
 class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
     def test_flags_default_off_validate_strictly_and_preserve_h100_and_gemma_invariants(self):
         default_mod, recorded = load_entrypoint()
@@ -2352,6 +2411,11 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         for bad_env in (
             {'RERANKER_ATTN': 'eager'},
             {'RERANKER_COMPILE': 'yes'},
+            {'RERANKER_MAX_BATCH_SIZE': '129'},
+            {'RERANKER_MAX_BATCH_SIZE': '0'},
+            {'RERANKER_MAX_BATCH_TOKENS': 'invalid'},
+            {'RERANKER_MAX_BATCH_TOKENS': '12289'},
+            {'RERANKER_MAX_BATCH_TOKENS': '4095'},
             {'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-4B:24:8'},
             {'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:0:8'},
         ):
@@ -2447,6 +2511,36 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             for a, b in zip(fallback_scores, ref_scores):
                 self.assertAlmostEqual(a, b, places=10)
 
+    def test_fa3_k50_packed_slice_falls_back_to_bounded_padded_forwards(self):
+        module, _ = load_entrypoint({'RERANKER_ATTN': 'fa3', 'RERANKER_COMPILE': '1',
+                                     'RERANKER_MAX_BATCH_SIZE': '50'})
+        worker = object.__new__(module.Inference)
+        worker.reranker = _CausalVarlenAttentionModel()
+        worker.label_ids = [1, 2]
+        pad = _SimpleCharTokenizer().pad
+        inputs = [{'input_ids': [i + 100] + [i % 17 + 1] * (i % 13 + 12 if i < 37 else 799)}
+                  for i in range(50)]
+        with patch.dict(sys.modules, {'torch': fake_torch_module()}):
+            plan = worker._build_score_plan(inputs, static_ids=None, pad_fn=pad)
+            ref = [rr.logit_margin(row) for row in worker._score_standard(inputs, pad_fn=pad).tolist()]
+            worker.reranker.calls.clear()
+            packed_scores = finish_score(worker._score_prepared(
+                plan, model=worker.reranker, cache_store={}, label_ids=worker.label_ids, pad_fn=pad))
+            (packed,) = worker.reranker.calls
+            self.assertEqual((packed[0], len(packed[2])), ('packed', 51))
+            self.assertEqual(packed_scores, ref)
+
+            worker.reranker.fail_packed = True
+            worker.reranker.calls.clear()
+            fallback_scores = finish_score(worker._score_prepared(
+                plan, model=worker.reranker, cache_store={}, label_ids=worker.label_ids, pad_fn=pad))
+            packed, *padded = worker.reranker.calls
+            self.assertEqual((packed[0], len(packed[2])), ('packed', 51))
+            self.assertEqual([call[1] for call in padded], [32, 15, 3])
+            self.assertTrue(all(call[1] * call[2] <= 12288 for call in padded))
+            self.assertTrue(all(call[0] == 'padded' and not call[4] for call in padded))
+            self.assertEqual(fallback_scores, ref)
+
     def test_load_default_unchanged_and_opt_in_quantize_before_compile_warmup_and_funnel(self):
         # 1. Default flags: exact baseline load path (no attn_implementation, no compile, no quant, no funnel).
         default_mod, _ = load_entrypoint()
@@ -2503,11 +2597,18 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                 from_pretrained=lambda directory, **kwargs: (
                     events.append(('from_pretrained', directory, kwargs)) or FakeModel(directory)))
             auto_tok = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTok())
+            def quantize(model, cfg, filter_fn):
+                linear = fake_torch.nn.Linear()
+                self.assertTrue(filter_fn(linear, 'model.layers.0.mlp.up_proj'))
+                self.assertFalse(filter_fn(linear, 'lm_head'))
+                self.assertFalse(filter_fn(object(), 'model.layers.0.input_layernorm'))
+                events.append(('quantize_', model.tag, cfg))
+
             ao_quant = types.SimpleNamespace(
                 Float8DynamicActivationFloat8WeightConfig=lambda **kw: ('fp8_cfg', kw),
                 PerTensor=lambda: 'PerTensor',
                 PerRow=lambda: (_ for _ in ()).throw(AssertionError('PerRow must NEVER be used for torchao FP8')),
-                quantize_=lambda model, cfg, filter_fn=None: events.append(('quantize_', model.tag, cfg)),
+                quantize_=quantize,
             )
             return {
                 'torch': fake_torch,
@@ -2723,8 +2824,8 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         image_pad = 9001
 
         class Img:
-            def __init__(self, tag):
-                self.width, self.height = 512, 352
+            def __init__(self, tag, source_hw=(64, 64)):
+                self.height, self.width = core.smart_resize(*source_hw)
                 self.pixel_tag = tag
                 self.closed = False
 
@@ -2758,9 +2859,11 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                     i = 0
                     while i < len(prompt):
                         if prompt.startswith('<IMG>', i):
-                            ids.extend([image_pad] * 4)
-                            tts.extend([1] * 4)
-                            grids.append([1, 2, 2])
+                            image = images[img_idx]
+                            height, width = image.height // core.MM_GRID, image.width // core.MM_GRID
+                            ids.extend([image_pad] * (height * width))
+                            tts.extend([1] * (height * width))
+                            grids.append([1, height, width])
                             img_idx += 1
                             i += 5
                         else:
@@ -2791,6 +2894,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                 id_rows = input_ids.tolist()
                 mask_rows = attention_mask.tolist()
                 t_rows, h_rows, w_rows = [], [], []
+                grids = iter(image_grid_thw.tolist())
                 for ids, mask in zip(id_rows, mask_rows):
                     tr, hr, wr = [], [], []
                     pos, img_seen = 0, 0
@@ -2798,10 +2902,12 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                         if not m:
                             tr.append(1); hr.append(1); wr.append(1)
                         elif tok == image_pad:
-                            tr.append(pos); hr.append(pos + (img_seen // 2)); wr.append(pos + (img_seen % 2))
+                            if img_seen == 0:
+                                _, height, width = next(grids)
+                            tr.append(pos); hr.append(pos + (img_seen // width)); wr.append(pos + (img_seen % width))
                             img_seen += 1
-                            if img_seen == 4:
-                                pos += 2
+                            if img_seen == height * width:
+                                pos += max(height, width)
                                 img_seen = 0
                         else:
                             tr.append(pos); hr.append(pos); wr.append(pos)
@@ -2829,6 +2935,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                     'rope_deltas_at_entry': self.model.rope_deltas,
                 })
                 if self.fail_on_past and past_key_values is not None:
+                    self.model.rope_deltas = [[-240]] * bs
                     raise RuntimeError('simulated vlm prefix cache failure')
                 mask_rows = [[1] * seq_len for _ in range(bs)] if attention_mask is None else attention_mask.tolist()
                 suffix_masks = [row[-seq_len:] for row in mask_rows]
@@ -2865,6 +2972,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                     raise ValueError('unexpected position_ids shape')
 
                 pix_iter = iter(pixel_values.tolist() if pixel_values is not None else [])
+                grids = iter(image_grid_thw.tolist() if image_grid_thw is not None else [])
                 k_data = []
                 for b in range(bs):
                     row_kv = []
@@ -2877,7 +2985,8 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                         if tok == image_pad:
                             if img_left == 0:
                                 cur_pix = next(pix_iter)
-                                img_left = 4
+                                _, height, width = next(grids)
+                                img_left = height * width
                             val = cur_pix * 100.0
                             img_left -= 1
                         else:
@@ -2924,10 +3033,15 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                 'coastal fog', 'judge photos', (('c1', Img(1.0)), ('c2', Img(3.0)), ('c3', None)))
             finish_score(inference._mm_score(req2))
             self.assertIsNone(inference.mm_reranker.model.rope_deltas)
+            fallback = inference.mm_reranker.calls[-1]
+            self.assertFalse(fallback['use_cache'])
+            self.assertIsNone(fallback['rope_deltas_at_entry'])
 
             # 3. Compute exact uncached use_cache=False reference for req3.
             inference.mm_reranker.fail_on_past = False
-            docs3 = (('lighthouse photo', Img(4.25)), ('longer dock caption', Img(8.5)))
+            strip = Img(4.25, (2, 100000))
+            self.assertEqual((strip.height, strip.width), (32, 8192))
+            docs3 = (('lighthouse photo', strip), ('longer dock caption', Img(8.5)))
             req3_ref = core.MultimodalScoreRequest('harbour sunset', 'judge photos', docs3)
             raw_prompts = [inference.mm_processor.apply_chat_template(
                 core.mm_messages(req3_ref.instruction, req3_ref.query, t, img is not None),
@@ -2942,14 +3056,14 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             inference.mm_reranker.model.rope_deltas = [[-240], [-240], [-240]]
             inference.mm_reranker.calls.clear()
             got3 = finish_score(inference._mm_score(core.MultimodalScoreRequest(
-                'harbour sunset', 'judge photos', (('lighthouse photo', Img(4.25)), ('longer dock caption', Img(8.5))))))
+                'harbour sunset', 'judge photos',
+                (('lighthouse photo', Img(4.25, (2, 100000))), ('longer dock caption', Img(8.5))))))
             self.assertEqual(len(inference.mm_reranker.calls), 2)  # query delta + suffix batch (static hit!)
             delta_call = inference.mm_reranker.calls[0]
             self.assertTrue(delta_call['has_past'])
             self.assertIsNone(delta_call['rope_deltas_at_entry'])
             self.assertEqual(delta_call['pos_shape'][:2], (4, 1))
-            for a, b in zip(got3, ref3):
-                self.assertAlmostEqual(a, b, places=8)
+            self.assertEqual(got3, ref3)
 
     def test_vlm_prefix_cache_is_opt_in_off_by_default_while_text_4b_prefix_cache_stays_on(self):
         """VLM prefix cache defaults off (MM_PREFIX_CACHE=0/off) for zero jitter; text-4B stays cached."""
