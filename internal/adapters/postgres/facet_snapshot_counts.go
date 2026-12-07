@@ -107,17 +107,15 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
 	sql := `/* facet snapshot */ WITH route AS MATERIALIZED (
  SELECT COALESCE(` + routedGenerationSQL("$1", "$2") + `=$3,false) AS ok
  ), eligible AS MATERIALIZED (
- SELECT records.current_version_id AS version_id FROM records
+ SELECT records.current_version_id AS version_id,CASE WHEN conflict.version_id IS NULL THEN records.current_modality_mask END AS current_modality_mask FROM records
+ LEFT JOIN record_modality_conflicts conflict ON (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id)
  JOIN record_versions v ON (v.organization,v.id)=(records.organization,records.current_version_id)
  WHERE (records.organization,records.corpus_id)=($1,$2) AND (SELECT ok FROM route)
  AND NOT COALESCE((SELECT c.archived FROM corpora c WHERE (c.organization,c.id)=($1,$2)),false)
  AND ` + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.") + acl + `
  ), covered AS (
- SELECT pc.version_id,bit_or(COALESCE(header.modality_mask,(
-   ` + segmentationModalityMaskSQL + `=(header.organization,header.id)
- ))) AS mask
+ SELECT pc.version_id,bit_or(COALESCE(e.current_modality_mask,` + coverageModalityMaskSQL + `)) AS mask
  FROM projection_coverage pc JOIN eligible e USING (version_id)
- JOIN segmentations header ON (header.organization,header.id)=(pc.organization,pc.segmentation_id)
  JOIN ` + effectiveGenerationsSQL + ` g ON g.id=pc.generation_id
  WHERE pc.organization=$1 AND pc.generation_id=$3 AND ` + effectiveServingSQL("pc", "g") + `
  GROUP BY pc.version_id

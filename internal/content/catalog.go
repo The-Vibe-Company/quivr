@@ -234,6 +234,12 @@ type RoutedCatalog struct {
 	Fence CatalogFence
 }
 
+// modalityRecordCatalog is the canonical ordered modality seek offered by
+// stores that can read serving membership directly.
+type modalityRecordCatalog interface {
+	RecordsByModality(context.Context, string, string, RecordQuery) ([]Record, error)
+}
+
 // BrowseRecordsAcross authorizes and prepares a page before opening its
 // candidate index. The canonical catalog also understands the seek position
 // so an unavailable index can fall back at any page boundary.
@@ -245,14 +251,19 @@ func (s Service) BrowseRecordsAcross(ctx context.Context, scope corpus.Scope, id
 	if q.Limit < 1 {
 		return nil, nil, ErrInvalid
 	}
+	read := s.Catalog.Records
 	if catalog, ok := s.Catalog.(RoutedCatalog); ok && (len(q.Metadata) > 0 || q.Modality != "") && len(q.FilterRoutes) > 0 {
-		records, next, fallback, err := catalog.browse(ctx, scope, q)
-		if !fallback || ctx.Err() != nil {
-			return records, next, err
+		if modal, ok := catalog.RecordCatalog.(modalityRecordCatalog); ok && len(q.Metadata) == 0 {
+			read = modal.RecordsByModality
+		} else {
+			records, next, fallback, err := catalog.browse(ctx, scope, q)
+			if !fallback || ctx.Err() != nil {
+				return records, next, err
+			}
 		}
 	}
 	q.Limit++
-	records, err := s.Catalog.Records(ctx, scope.Organization, ids[0], q)
+	records, err := read(ctx, scope.Organization, ids[0], q)
 	if err != nil || len(records) < q.Limit {
 		return records, nil, err
 	}

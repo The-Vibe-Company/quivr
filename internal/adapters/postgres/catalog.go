@@ -9,15 +9,64 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
 
-// catalogModality uses the segmentation of the serving projection. Legacy
-// derivations use the same region-or-text inference as InferredModality.
-func catalogModality(modality string, args *[]any) string {
-	if modality == "" {
+// Once a Version has changed or conflicting coverage, the routed
+// segmentation is authoritative. The conflict is permanent for that Version.
+const catalogModalityConflictSQL = `EXISTS (SELECT 1 FROM record_modality_conflicts conflict
+ WHERE (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id))`
+
+func catalogModality(modality string, versionJoined bool) string {
+	bit := catalogModalityBit(modality)
+	if bit == 0 {
 		return ""
 	}
-	*args = append(*args, modality)
-	return " AND EXISTS (SELECT 1" + catalogModalityMembershipSQL(routedGenerationSQL("records.organization", "records.corpus_id")) +
-		" AND " + segmentModalitySQL + "=" + fmt.Sprintf("$%d", len(*args)) + ")"
+	return " AND (" + recordModalityBitSQL(bit) + " OR records.current_modality_mask IS NULL OR " + catalogModalityConflictSQL + ")" +
+		catalogServedModality(versionJoined, catalogModalityMembership(bit, true))
+}
+
+func catalogModalityBit(modality string) int {
+	switch modality {
+	case content.ModalityText:
+		return 1
+	case content.ModalityImage:
+		return 2
+	case content.ModalityAudio:
+		return 4
+	case content.ModalityVideo:
+		return 8
+	default:
+		return 0
+	}
+}
+
+func recordModalityBitSQL(bit int) string {
+	// Literals let PostgreSQL prove the partial-index predicate even when
+	// the connection uses a generic plan.
+	return fmt.Sprintf("(records.current_modality_mask & %d) <> 0", bit)
+}
+
+func catalogModalityMembership(bit int, useRecordMask bool) string {
+	// An individual filter needs only the first matching legacy segment.
+	match := fmt.Sprintf(`(SELECT COALESCE((header.modality_mask & %[1]d) <> 0,EXISTS(
+ SELECT 1 FROM segments sg WHERE (sg.organization,sg.segmentation_id)=(header.organization,header.id)
+ AND (%[2]s & %[1]d) <> 0))
+ FROM segmentations header WHERE (header.organization,header.id)=(pc.organization,pc.segmentation_id))`, bit, segmentModalityBitSQL)
+	if useRecordMask {
+		cached := fmt.Sprintf("CASE WHEN NOT %s THEN (records.current_modality_mask & %d) <> 0 END", catalogModalityConflictSQL, bit)
+		match = "COALESCE(" + cached + "," + match + ")"
+	}
+	return " AND " + match
+}
+
+func catalogServedModality(versionJoined bool, membership string) string {
+	join, eligible := "", ""
+	if !versionJoined {
+		join = " JOIN record_versions v ON (v.organization,v.id)=(pc.organization,pc.version_id)"
+		eligible = " AND " + strings.ReplaceAll(eligibleVersionPointSQL, "r.", "records.")
+	}
+	return ` AND EXISTS (SELECT 1 FROM projection_coverage pc` + join +
+		` WHERE pc.organization=records.organization AND pc.version_id=records.current_version_id
+ AND pc.generation_id=` + routedGenerationSQL("records.organization", "records.corpus_id") +
+		` AND ` + effectiveCoverageSQL("pc") + eligible + membership + " OFFSET 0)"
 }
 
 const segmentModalitySQL = `COALESCE(NULLIF(sg.derivation->>'modality',''),
@@ -32,15 +81,12 @@ const segmentModalityBitSQL = `(CASE ` + segmentModalitySQL + `
 const segmentationModalityMaskSQL = `SELECT bit_or(` + segmentModalityBitSQL + `)
  FROM segments sg WHERE (sg.organization,sg.segmentation_id)`
 
-func catalogModalityMembershipSQL(generation string) string {
-	return ` FROM projection_coverage pc JOIN segments sg
-   ON (sg.organization,sg.segmentation_id)=(pc.organization,pc.segmentation_id)
- JOIN record_versions v ON (v.organization,v.id)=(pc.organization,pc.version_id)
- WHERE pc.organization=records.organization AND pc.version_id=records.current_version_id
- AND pc.generation_id=` + generation + `
- AND ` + effectiveCoverageSQL("pc") + `
- AND ` + strings.ReplaceAll(eligibleVersionPointSQL, "r.", "records.")
-}
+// A populated Record mask bypasses this coverage header lookup. Only
+// legacy headers need to open the segments index.
+const coverageModalityMaskSQL = `(
+ SELECT COALESCE(header.modality_mask,(` + segmentationModalityMaskSQL + `=(header.organization,header.id)))
+ FROM segmentations header WHERE (header.organization,header.id)=(pc.organization,pc.segmentation_id)
+)`
 
 // FenceCatalog checks the route, identity, timestamp, visibility and canonical
 // eligibility together. Candidates select only point lookups in one snapshot.

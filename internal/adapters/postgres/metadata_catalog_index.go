@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +40,15 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+		defer stop()
+		_ = tx.Rollback(cleanup)
+	}()
+	q.CorpusIDs = union(q.CorpusIDs, nil)
+	if len(q.CorpusIDs) == 0 {
+		q.CorpusIDs = []string{corpusID}
+	}
 	ctx, cancel := context.WithTimeout(parent, metadataReadBudget)
 	defer cancel()
 	defer func() {
@@ -54,11 +64,6 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 			err = publicerr.FilterTooBroad
 		}
 	}()
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer stop()
-		_ = tx.Rollback(cleanup)
-	}()
 	// pgx may prepare a cold batch before executing its queued timeout.
 	// Start with a server guard for preparation as well as execution.
 	timeout, err := metadataTimeout(ctx)
@@ -68,15 +73,11 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	if _, err = tx.Exec(ctx, metadataTimeoutSQL, timeout); err != nil {
 		return nil, err
 	}
-	q.CorpusIDs = union(q.CorpusIDs, nil)
-	if len(q.CorpusIDs) == 0 {
-		q.CorpusIDs = []string{corpusID}
-	}
-	// A modality-only caller does not need metadata mappings to use the
-	// bounded window. The modality predicate resolves the served route.
-	if len(q.FilterRoutes) == 0 && len(q.Metadata) == 0 && q.Modality != "" {
-		for _, id := range q.CorpusIDs {
-			q.FilterRoutes = append(q.FilterRoutes, content.CatalogFilterRoute{CorpusID: id})
+	if q.Modality != "" && len(q.CorpusIDs) > 1 {
+		// Skip empty modality corpora in the same snapshot and read budget.
+		q.CorpusIDs, err = metadataModalCorpora(ctx, tx, org, q)
+		if err != nil {
+			return nil, err
 		}
 	}
 	result = []content.Record{}
@@ -121,6 +122,33 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 		result = result[:q.Limit]
 	}
 	return result, nil
+}
+
+func metadataModalCorpora(ctx context.Context, tx pgx.Tx, org string, q content.RecordQuery) (_ []string, err error) {
+	routes := make([]string, 0, len(q.FilterRoutes))
+	for _, route := range q.FilterRoutes {
+		if slices.Contains(q.CorpusIDs, route.CorpusID) {
+			routes = append(routes, route.CorpusID)
+		}
+	}
+	args := []any{org, routes}
+	q.Metadata = nil
+	where := "records.organization=$1 AND records.corpus_id=requested.corpus_id" +
+		catalogPredicates(q, &args, "requested.corpus_id")
+	cursor, order := catalogCursor(q, &args)
+	where += cursor + visibilityPredicate(ctx, &args, "records")
+	page := catalogWindow("id,current_accepted_at", where, order, "1", q.Modality)
+	results, err := metadataStatement(ctx, tx, `SELECT requested.corpus_id FROM unnest($2::text[]) AS requested(corpus_id)
+ CROSS JOIN LATERAL (`+page+`) candidate`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, results.Close()) }()
+	rows, err := results.Query()
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 const metadataTimeoutSQL = `SELECT set_config('statement_timeout',$1,true)`
@@ -250,14 +278,14 @@ func metadataOrderedWindow(ctx context.Context, tx pgx.Tx, org, id string, q con
 	args := []any{org, id}
 	unfiltered := q
 	unfiltered.Metadata = nil
-	unfiltered.Modality = ""
 	where := catalogRange(unfiltered, &args)
 	cursor, order := catalogCursor(q, &args)
 	where += cursor + visibilityPredicate(ctx, &args, "records")
 	args = append(args, size)
 	limit := fmt.Sprintf("$%d", len(args))
-	matched := metadataCatalogPredicate(q, &args, store) + catalogModality(q.Modality, &args)
-	sql := `WITH records AS MATERIALIZED (SELECT organization,` + catalogColumns + ` FROM records WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ` + limit + `)
+	matched := metadataCatalogPredicate(q, &args, store)
+	window := catalogWindow("organization,"+catalogColumns, where, order, limit, q.Modality)
+	sql := `WITH records AS MATERIALIZED (` + window + `)
  SELECT ` + catalogColumns + `, (true` + matched + `) AS matched FROM records ORDER BY ` + order
 	results, err := metadataStatement(ctx, tx, sql, args...)
 	if err != nil {
@@ -426,7 +454,7 @@ func metadataCandidatePage(ctx context.Context, tx pgx.Tx, org, id string, q con
 	args := []any{org, id, versions}
 	unfiltered := q
 	unfiltered.Metadata = nil
-	where := catalogRange(unfiltered, &args) + metadataCatalogPredicate(q, &args, store)
+	where := catalogRange(unfiltered, &args) + metadataCatalogPredicate(q, &args, store) + catalogModality(q.Modality, false)
 	cursor, order := catalogCursor(q, &args)
 	where += cursor + visibilityPredicate(ctx, &args, "records")
 	args = append(args, q.Limit)
