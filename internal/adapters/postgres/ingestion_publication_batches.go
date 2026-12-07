@@ -3,10 +3,11 @@ package postgres
 import (
 	"context"
 	"errors"
+	"slices"
+
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"slices"
 )
 
 type journalFinish func() error
@@ -35,11 +36,12 @@ func journalGroupOf(ctx context.Context) *journalGroup {
 }
 
 // CommitIngestion reports success per member only after a durable group commit.
-// A failed group has rolled back in full; single-member retries isolate poison
-// without retaining another receipt's prepared objects or journal positions.
+// Invalid metadata or an unavailable object excludes its dependents before
+// publication. If the journal transaction fails, single-member retries isolate
+// the failure after the transaction rolls back.
 func (s MaterializationStore) CommitIngestion(ctx context.Context, entries []content.IngestionCommit) []error {
 	outcomes := make([]error, len(entries))
-	err := s.commitIngestionGroup(ctx, entries)
+	err := s.commitIngestionGroup(ctx, entries, outcomes)
 	if err == nil {
 		return outcomes
 	}
@@ -52,10 +54,15 @@ func (s MaterializationStore) CommitIngestion(ctx context.Context, entries []con
 			outcomes[i] = e.Context.Err()
 			continue
 		}
+		if outcomes[i] != nil {
+			continue
+		}
 		// A cancelled sibling may abort the group, but healthy members retain
 		// their own activity/stage context and can commit independently.
 		if e.Kind == content.CommitPublication {
-			outcomes[i] = s.commitIngestionGroup(e.Context, []content.IngestionCommit{e})
+			if err := s.commitIngestionGroup(e.Context, entries[i:i+1], outcomes[i:i+1]); err != nil {
+				outcomes[i] = err
+			}
 			continue
 		}
 		outcomes[i] = retryJournalWrite(e.Context, "ingestion fallback", func(ctx context.Context) error {
@@ -81,7 +88,7 @@ type ingestionMemberContext struct {
 
 func (c ingestionMemberContext) Value(key any) any { return c.values.Value(key) }
 
-func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries []content.IngestionCommit) error {
+func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries []content.IngestionCommit, outcomes []error) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -90,10 +97,7 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 	}
 	org := entries[0].Organization
 	seen := map[string]bool{}
-	preparations := make([]journalPreparation, len(entries))
-	metadata := make([]versionMetadataWrite, len(entries))
-	pending := make(map[string]content.Blob)
-	for i, e := range entries {
+	for _, e := range entries {
 		if e.Organization != org || e.RecordID == "" || seen[e.RecordID] || e.Context == nil {
 			return content.ErrInvalid
 		}
@@ -107,22 +111,28 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 			if err := e.Context.Err(); err != nil {
 				return err
 			}
-			prepareCtx, cancel := context.WithCancel(ingestionMemberContext{ctx, e.Context})
-			stop := context.AfterFunc(e.Context, cancel)
-			prepared, err := s.publicationMetadata(prepareCtx, w, pending)
-			stop()
-			cancel()
-			metadata[i] = prepared
-			if err != nil {
-				return err
-			}
 		}
-		preparations[i] = func(groupCtx context.Context, tx pgx.Tx) (journalFinish, error) {
+	}
+	staged, err := s.stageIngestionMetadata(ctx, org, entries, outcomes)
+	if err != nil {
+		return err
+	}
+	preparations := make([]journalPreparation, 0, len(entries))
+	metadata := make([]versionMetadataWrite, 0, len(entries))
+	healthy := make([]content.IngestionCommit, 0, len(entries))
+	for i, e := range entries {
+		if outcomes[i] != nil {
+			continue
+		}
+		healthy = append(healthy, e)
+		prepared := staged[i]
+		metadata = append(metadata, prepared)
+		preparations = append(preparations, func(groupCtx context.Context, tx pgx.Tx) (journalFinish, error) {
 			member := context.WithValue(ingestionMemberContext{groupCtx, e.Context}, journalGroupKey{}, journalGroupOf(groupCtx))
 			switch e.Kind {
 			case content.CommitPublication, content.CommitMaterialization:
 				w, p := e.Publication.Work, e.Publication.Publication
-				finish, err := preparePublication(member, tx, w, p, metadata[i])
+				finish, err := preparePublication(member, tx, w, p, prepared)
 				if finish == nil && err == nil && e.Kind == content.CommitPublication {
 					// Another worker may have materialized the receipt while its
 					// provider ran. Resolution alone does not prove keyword readiness.
@@ -157,9 +167,34 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 			default:
 				return nil, content.ErrInvalid
 			}
+		})
+	}
+	if len(healthy) == 0 {
+		return nil
+	}
+	return commitJournalGroup(ctx, s.Pool, org, preparations, metadata, healthy)
+}
+
+func (s MaterializationStore) stageIngestionMetadata(ctx context.Context, org string, entries []content.IngestionCommit, outcomes []error) ([]versionMetadataWrite, error) {
+	prepareCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	db := database(ctx, s.Pool)
+	for _, e := range entries {
+		if e.Kind != content.CommitPublication && e.Kind != content.CommitMaterialization {
+			continue
+		}
+		stop := context.AfterFunc(e.Context, cancel)
+		defer stop()
+		if len(entries) == 1 {
+			prepareCtx = ingestionMemberContext{prepareCtx, e.Context}
+			db = database(e.Context, s.Pool)
+		}
+		if database(e.Context, s.Pool) != db {
+			// A member bound to another audited transaction needs its own reads.
+			return nil, content.ErrInvalid
 		}
 	}
-	return commitJournalGroup(ctx, s.Pool, org, preparations, metadata, entries)
+	return prepareIngestionMetadata(prepareCtx, db, s.Blobs, org, entries, outcomes)
 }
 
 func commitJournalGroup(ctx context.Context, pool *pgxpool.Pool, org string, preparations []journalPreparation, metadata []versionMetadataWrite, entries []content.IngestionCommit) error {

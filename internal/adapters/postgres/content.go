@@ -205,22 +205,25 @@ func (s MaterializationStore) Publish(ctx context.Context, w content.Work, publi
 
 // Prepare the immutable objects before taking publication locks. An already
 // resolved receipt or existing Version never requires a metadata object read.
-func (s MaterializationStore) publicationMetadata(ctx context.Context, w content.Work, pending map[string]content.Blob) (versionMetadataWrite, error) {
+func (s MaterializationStore) publicationMetadata(ctx context.Context, w content.Work) (versionMetadataWrite, error) {
 	db := database(ctx, s.Pool)
-	return prepareVersionMetadata(ctx, db, s.Blobs, w, pending, func() (bool, error) {
+	return prepareVersionMetadata(ctx, db, s.Blobs, w, nil, func() (bool, error) {
 		var enabled bool
-		err := db.QueryRow(ctx, `SELECT `+versionMetadataEnabledSQL+`
- AND EXISTS(SELECT 1 FROM ingestion_receipts WHERE organization=$1 AND id=$2 AND state='pending')
- AND NOT EXISTS(SELECT 1 FROM record_versions WHERE organization=$1 AND id=$3)
- AND EXISTS(SELECT 1 FROM accepted_revisions WHERE organization=$1 AND record_id=$4 AND slot=$5 AND digest=$6)
- AND EXISTS(SELECT 1 FROM records WHERE organization=$1 AND id=$4 AND NOT withdrawn)`,
+		err := db.QueryRow(ctx, `SELECT `+versionMetadataEnabledSQL+` AND `+publicationMetadataEligibleSQL+`
+ FROM (VALUES ($2::text,$3::text,$4::text,$5::text,$6::text)) m(receipt_id,version_id,record_id,slot,digest)`,
 			w.Organization, w.ReceiptID, w.VersionID, w.RecordID, w.Slot, w.Digest).Scan(&enabled)
 		return enabled, err
 	})
 }
 
+// $1 is the Organization and m is the candidate publication.
+const publicationMetadataEligibleSQL = `EXISTS(SELECT 1 FROM ingestion_receipts WHERE organization=$1 AND id=m.receipt_id AND state='pending')
+ AND NOT EXISTS(SELECT 1 FROM record_versions WHERE organization=$1 AND id=m.version_id)
+ AND EXISTS(SELECT 1 FROM accepted_revisions WHERE organization=$1 AND record_id=m.record_id AND slot=m.slot AND digest=m.digest)
+ AND EXISTS(SELECT 1 FROM records WHERE organization=$1 AND id=m.record_id AND NOT withdrawn)`
+
 func (s MaterializationStore) publishAttempt(ctx context.Context, w content.Work, publication content.Publication) error {
-	metadata, err := s.publicationMetadata(ctx, w, nil)
+	metadata, err := s.publicationMetadata(ctx, w)
 	if err != nil {
 		return err
 	}
