@@ -791,6 +791,12 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
                 self.server.admission.release()
 
 
+class LoopbackEncoderHandler(EncoderHandler):
+    # Headers and JSON are separate writes. On reused loopback sockets, Nagle
+    # can hold the body until the client sends a delayed ACK for the headers.
+    disable_nagle_algorithm = True
+
+
 def _send_overload(request):
     body = b'{"error":{"message":"overloaded","type":"server_error","code":"overloaded","param":null}}'
     response = (b'HTTP/1.1 503 Service Unavailable\r\n'
@@ -876,7 +882,7 @@ def create_server(model, *, metadata=None, host='127.0.0.1', port=DEFAULT_PORT,
         'status': 'ok', 'model': MODEL, 'model_revision': MODEL_REVISION,
         'source_revision': SOURCE_REVISION, 'dimensions': DIMENSIONS,
     }
-    return BoundedHTTPServer((host, port), EncoderHandler, model, metadata,
+    return BoundedHTTPServer((host, port), LoopbackEncoderHandler, model, metadata,
                              max_handlers=max_handlers, max_running=max_running,
                              max_waiting=max_waiting)
 
