@@ -5,11 +5,14 @@ Run from the repository root: python3 -m unittest deploy.cpu.text_encoder_test
 import base64
 import http.client
 import json
+import queue
+import socket
 import struct
 import threading
 import unittest
+from unittest.mock import patch
 
-from deploy.cpu import text_encoder
+from deploy.cpu import embedding_server, text_encoder
 
 
 # float32 values a decimal round trip could disturb, padded to the model width.
@@ -73,6 +76,25 @@ class EncodingFormatTest(unittest.TestCase):
             status, body = self.embed(encoding_format=value)
             self.assertEqual(status, 400, value)
             self.assertEqual(body['error']['code'], 'invalid_request')
+
+
+class SocketPolicyTest(unittest.TestCase):
+    def test_only_the_query_encoder_disables_nagle(self):
+        observed = queue.Queue()
+
+        def inspect_socket(handler):
+            observed.put(handler.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+
+        with patch.object(text_encoder.EncoderHandler, 'handle', inspect_socket), \
+                text_encoder.create_server(_Model(), port=0) as query_server, \
+                embedding_server.create_server(_Model(), 'test-token', host='127.0.0.1', port=0) as network_server:
+            for server, expected in ((query_server, 1), (network_server, 0)):
+                with self.subTest(server=server.RequestHandlerClass.__name__):
+                    worker = threading.Thread(target=server.handle_request, daemon=True)
+                    worker.start()
+                    with socket.create_connection(server.server_address, timeout=2):
+                        self.assertEqual(observed.get(timeout=2), expected)
+                    worker.join(2)
 
 
 if __name__ == '__main__':
