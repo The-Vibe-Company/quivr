@@ -12,6 +12,7 @@ import tempfile
 import threading
 import types
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from deploy.cpu import text_encoder
@@ -103,44 +104,55 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         self.assertEqual(len(response['data']), 2)
         self.assertEqual(self.model.calls[0][0], texts)
 
-    def test_slow_headers_have_total_deadline_and_completed_headers_cancel_watchdog(self):
-        timers = queue.Queue()
+    @contextmanager
+    def header_clock(self):
+        clock = types.SimpleNamespace(now=100.0)
+        clock.monotonic = lambda: clock.now
+        reads = queue.Queue()
+        readinto = text_encoder.HeaderReader.readinto
 
-        class ControlledTimer:
-            def __init__(self, _seconds, callback):
-                self.callback = callback
-                self.cancelled = threading.Event()
+        def observe_read(reader, buffer):
+            size = readinto(reader, buffer)
+            if size:
+                reads.put((bytes(buffer[:size]), reader.connection.gettimeout()))
+            return size
 
-            def start(self):
-                timers.put(self)
+        with patch.object(text_encoder, 'time', clock), \
+                patch.object(text_encoder.HeaderReader, 'readinto', observe_read):
+            yield clock, reads
 
-            def cancel(self):
-                self.cancelled.set()
+    def assert_dripping_headers_expire(self, client, clock, reads):
+        def drip(data):
+            client.sendall(data)
+            received = bytearray()
+            while len(received) < len(data):
+                try:
+                    chunk, socket_timeout = reads.get(timeout=2)
+                    received.extend(chunk)
+                except queue.Empty:
+                    self.fail('connection stopped receiving incomplete headers before the deadline')
+            self.assertEqual(received, data)
+            return socket_timeout
 
-            def fire(self):
-                self.callback()
+        deadline = clock.now + text_encoder.HEADER_TIMEOUT_SECONDS
+        drip(b'GET /health HTTP/1.1\r\nHost: localhost\r\nX-Drip: ')
+        drip(b'a')  # Receipt of a separate byte establishes the header read phase.
+        clock.now = deadline - 1
+        drip(b'b')  # Release any read that began before advancing the clock.
+        self.assertEqual(drip(b'c'), 1)  # The fresh blocking read uses the time left.
+        clock.now = deadline
+        try:
+            client.sendall(b'd')  # Wake a read that was already waiting on the socket.
+            self.assertEqual(client.recv(1), b'')
+        except (ConnectionResetError, BrokenPipeError):
+            pass
 
-        client = None
-        completed = None
-        with patch.object(text_encoder.threading, 'Timer', ControlledTimer):
-            try:
-                client = socket.create_connection(('127.0.0.1', self.server.server_port), timeout=1)
-                client.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n')
-                timers.get(timeout=1).fire()
-                self.assertEqual(client.recv(1), b'')
-
-                completed = socket.create_connection(
-                    ('127.0.0.1', self.server.server_port), timeout=1)
-                completed.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n')
-                timer = timers.get(timeout=1)
-                response = completed.recv(4096)
-                self.assertIn(b' 200 ', response)
-                self.assertTrue(timer.cancelled.wait(1))
-            finally:
-                if client is not None:
-                    client.close()
-                if completed is not None:
-                    completed.close()
+    def test_slow_headers_expire_and_complete_headers_succeed(self):
+        with self.header_clock() as (clock, reads):
+            with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2) as client:
+                self.assert_dripping_headers_expire(client, clock, reads)
+            status, _ = self.request(method='GET', path='/health')
+            self.assertEqual(status, 200)
 
     def test_malformed_request_and_output_are_sanitized(self):
         valid = {'model': 'google/embeddinggemma-2', 'input': 'question'}
@@ -271,71 +283,22 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         self.assertEqual(len(results), total_admitted)
         self.assertTrue(all(status == 200 for status, _ in results))
 
-    def test_keep_alive_subsequent_request_rearms_header_watchdog(self):
-        timers = queue.Queue()
-
-        class ControlledTimer:
-            def __init__(self, seconds, callback):
-                self.seconds = seconds
-                self.callback = callback
-                self.cancelled = threading.Event()
-
-            def start(self):
-                timers.put(self)
-
-            def cancel(self):
-                self.cancelled.set()
-
-            def fire(self):
-                self.callback()
-
-        def read_http_response(sock):
-            buf = bytearray()
-            while b'\r\n\r\n' not in buf:
-                chunk = sock.recv(4096)
-                self.assertTrue(chunk, 'unexpected EOF before HTTP headers completed')
-                buf.extend(chunk)
-            header_end = buf.index(b'\r\n\r\n') + 4
-            header_bytes = bytes(buf[:header_end])
-            content_length = 0
-            for line in header_bytes.decode('latin-1').split('\r\n')[1:]:
-                if line.lower().startswith('content-length:'):
-                    content_length = int(line.split(':', 1)[1].strip())
-                    break
-            while len(buf) - header_end < content_length:
-                chunk = sock.recv(4096)
-                self.assertTrue(chunk, 'unexpected EOF before HTTP body completed')
-                buf.extend(chunk)
-            return bytes(buf)
-
-        client = None
-        with patch.object(text_encoder.threading, 'Timer', ControlledTimer):
+    def test_keep_alive_subsequent_request_has_its_own_header_deadline(self):
+        with self.header_clock() as (clock, reads):
+            connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)
             try:
-                client = socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2)
-                # First request completes and keeps the connection alive; consume the
-                # entire response (headers + Content-Length body) before reusing the socket.
-                client.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n')
-                first_timer = timers.get(timeout=1)
-                response = read_http_response(client)
-                self.assertIn(b' 200 ', response)
-                self.assertIn(b'keep-alive', response.lower())
-                self.assertTrue(first_timer.cancelled.wait(1))
-
-                # Idle watchdog is armed while waiting for the next request line.
-                idle_timer = timers.get(timeout=1)
-                self.assertEqual(idle_timer.seconds, text_encoder.KEEPALIVE_TIMEOUT_SECONDS)
-
-                # Send a second request line without completing its headers; a fresh
-                # HEADER_TIMEOUT_SECONDS watchdog must arm and close the socket on fire.
-                client.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n')
-                second_header_timer = timers.get(timeout=1)
-                self.assertEqual(second_header_timer.seconds, text_encoder.HEADER_TIMEOUT_SECONDS)
-                self.assertTrue(idle_timer.cancelled.wait(1))
-                second_header_timer.fire()
-                self.assertEqual(client.recv(1), b'')
+                connection.request('GET', '/health')
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader('Connection'), 'keep-alive')
+                response.read()
+                while not reads.empty():
+                    reads.get_nowait()
+                # Reuse after the original header deadline, within the idle allowance.
+                clock.now += text_encoder.HEADER_TIMEOUT_SECONDS + 1
+                self.assert_dripping_headers_expire(connection.sock, clock, reads)
             finally:
-                if client is not None:
-                    client.close()
+                connection.close()
 
     def test_http11_keep_alive_reuses_connection_and_honors_close(self):
         conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)

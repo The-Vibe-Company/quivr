@@ -43,6 +43,9 @@ type extraLeg struct {
 }
 
 type configuration struct {
+	CacheScores                   bool    `json:"cache_scores"`
+	CacheMaxEntries               int     `json:"cache_max_entries"`
+	CacheTTLSeconds               int     `json:"cache_ttl_seconds"`
 	DenseK                        int     `json:"dense_k"`
 	LexicalK                      int     `json:"lexical_k"`
 	IncludeLead                   *bool   `json:"include_lead"`
@@ -230,6 +233,8 @@ func (c configuration) rerankParams(tier cascadeTier) (topK, maxDocChars int) {
 // box; callers override individual fields to opt out for lighter cost/latency.
 func readConfig(raw json.RawMessage) (configuration, error) {
 	cfg := configuration{
+		CacheMaxEntries:               defaultCacheMaxEntries,
+		CacheTTLSeconds:               defaultCacheTTLSeconds,
 		DenseK:                        100,
 		LexicalK:                      60,
 		CleanLexicalQuery:             true,
@@ -295,6 +300,10 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", err.Error())
 		}
 	}
+	if cfg.CacheMaxEntries < 1 || cfg.CacheMaxEntries > maxCacheMaxEntries ||
+		cfg.CacheTTLSeconds < 1 || cfg.CacheTTLSeconds > maxCacheTTLSeconds {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "cache_max_entries must be between 1 and 65536 and cache_ttl_seconds between 1 and 86400")
+	}
 	if cfg.RerankEndpoint != "" {
 		u, err := url.Parse(cfg.RerankEndpoint)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
@@ -352,6 +361,7 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 type retriever struct {
 	client *http.Client
 	apiKey string
+	cache  *pairCache
 }
 
 // New creates a newsroom retriever for the Quivr plugin SDK.
@@ -359,6 +369,7 @@ func New() quivrplugin.Retriever {
 	return retriever{
 		client: newRerankHTTPClient(),
 		apiKey: os.Getenv("RERANKER_API_KEY"),
+		cache:  &pairCache{},
 	}
 }
 
@@ -1355,9 +1366,9 @@ func (r retriever) applyTextRerank(
 			docs = append(docs, opts.rerankDoc(b, cfg.RerankBandMaxChars, true))
 		}
 		var scores rerankScores
-		scores, err = r.callRerankerSharded(callCtx, cfg, req.Query.Text, docs, cfg.RerankParallelRequests)
+		scores, meta.DocsSent, err = r.scoreDocuments(callCtx, cfg, req.OrganizationID, req.Query.Text, docs, cfg.RerankParallelRequests)
 		all = cfg.scoresOf(scores)
-		meta.DocsSent, meta.Requests = len(docs), shardedRequests(cfg, len(docs))
+		meta.Requests = shardedRequests(cfg.RerankParallelRequests, meta.DocsSent)
 	}
 
 	if err != nil {

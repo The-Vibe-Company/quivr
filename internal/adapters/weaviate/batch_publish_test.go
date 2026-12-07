@@ -983,9 +983,9 @@ func TestLoadCandidateDisplayFetchesLeadsOnDemand(t *testing.T) {
 	}
 	lead := doc.Segmentation.Segments[0]
 	hit := doc.Segmentation.Segments[1]
-	leadRow := itemRow{SegmentID: lead.ID, VersionID: doc.Version.ID, GenerationID: g.ID, Text: lead.Text, compactDisplayRead: true}
+	leadRow := itemRow{SegmentID: lead.ID, VersionID: doc.Version.ID, GenerationID: g.ID, Text: lead.Text}
 	hitRow := itemRow{SegmentID: hit.ID, VersionID: doc.Version.ID, GenerationID: g.ID, Text: hit.Text,
-		CompactDisplay: `{"l":"segment-000-0"}`, compactDisplayRead: true}
+		CompactDisplay: `{"l":"segment-000-0"}`}
 	for _, tc := range []struct {
 		name             string
 		lead, rankedLead bool
@@ -1009,8 +1009,12 @@ func TestLoadCandidateDisplayFetchesLeadsOnDemand(t *testing.T) {
 			if d == nil || d.LeadSegmentID != lead.ID || d.LeadText != tc.want || f.searches != tc.calls {
 				t.Fatalf("display=%+v, reads=%d, want lead text %q and %d reads", d, f.searches, tc.want, tc.calls)
 			}
-			if tc.rankedLead && cs[1].DisplayPayload != nil {
-				t.Fatalf("opening passage without a display copy should hydrate canonically: %+v", cs[1])
+			if tc.rankedLead {
+				opening := cs[1]
+				if d := opening.DisplayPayload; d == nil || !d.Compact || d.VersionID != opening.VersionID ||
+					d.LeadSegmentID != "" || opening.Text != lead.Text {
+					t.Fatalf("opening passage should carry its text for verification: %+v / %+v", opening, d)
+				}
 			}
 		})
 	}

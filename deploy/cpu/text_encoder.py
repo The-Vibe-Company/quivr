@@ -1,8 +1,10 @@
 """Loopback-only, offline CPU text embeddings for the hosted query path."""
 
 import argparse
+import functools
 import http.server
 import importlib.metadata
+import io
 import json
 import os
 import pathlib
@@ -349,6 +351,15 @@ class OnnxTextEncoder:
         self._pad_id = 0 if pad_id is None else pad_id
         tokenizer.enable_padding(pad_id=self._pad_id, pad_token='<pad>')
         tokenizer.enable_truncation(max_length=max_length)
+        # A singleton has no padded positions under batch-longest padding.
+        # Reuse small masks across queries of the same token length.
+        @functools.lru_cache(maxsize=32)
+        def single_mask(length):
+            mask = np_module.asarray([[1] * length], dtype=np_module.int64)
+            mask.flags.writeable = False
+            return mask
+
+        self._single_mask = single_mask
         self._empty_features = np_module.zeros((0, MULTIMODAL_FEATURE_DIM), dtype=np_module.float32)
         self._empty_features.flags.writeable = False
 
@@ -362,6 +373,12 @@ class OnnxTextEncoder:
             texts = [prompt + text for text in texts]
         if not texts:
             return np.zeros((0, DIMENSIONS), dtype=np.float32)
+        if len(texts) == 1:
+            ids = self._tokenizer.encode_batch(texts)[0].ids
+            input_ids = np.asarray([ids], dtype=np.int64)
+            attention_mask = self._single_mask(len(ids))
+            result = self._embed(input_ids, attention_mask, normalize_embeddings)
+            return result if convert_to_numpy else result.tolist()
         chunks = []
         step = max(1, int(batch_size))
         for start in range(0, len(texts), step):
@@ -541,33 +558,27 @@ def _reject_json_constant(value):
     raise ValueError('non-finite JSON number')
 
 
-class HeaderWatchdog:
-    """Close an accepted socket if its complete HTTP headers take too long."""
+class HeaderReader(io.RawIOBase):
+    """Apply an absolute deadline at each socket refill of the HTTP buffer."""
 
-    def __init__(self, connection, seconds):
+    def __init__(self, connection, deadline):
+        super().__init__()
         self.connection = connection
-        self._lock = threading.Lock()
-        self._cancelled = False
-        self.timer = threading.Timer(seconds, self._expire)
-        self.timer.daemon = True
+        self.deadline = deadline
 
-    def start(self):
-        self.timer.start()
+    def readable(self):
+        return True
 
-    def cancel(self):
-        with self._lock:
-            self._cancelled = True
-        self.timer.cancel()
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('HTTP header deadline exceeded')
+        return remaining
 
-    def _expire(self):
-        with self._lock:
-            if self._cancelled:
-                return
-            self._cancelled = True
-        try:
-            self.connection.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+    def readinto(self, buffer):
+        if self.deadline is not None:
+            self.connection.settimeout(self.remaining())
+        return self.connection.recv_into(buffer)
 
 
 class EncoderHandler(http.server.BaseHTTPRequestHandler):
@@ -582,60 +593,49 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
     def log_error(self, *_args):
         return
 
+    def __init__(self, request, client_address, server, *, header_deadline):
+        self.header_reader = HeaderReader(request, header_deadline)
+        self.keepalive_reuse = False
+        super().__init__(request, client_address, server)
+
     def setup(self):
-        self._header_watchdog = self.server._take_header_watchdog(self.request)
-        try:
-            super().setup()
-        except BaseException:
-            self._cancel_header_watchdog()
-            raise
-
-    def finish(self):
-        self._cancel_header_watchdog()
-        super().finish()
-
-    def _cancel_header_watchdog(self):
-        watchdog = getattr(self, '_header_watchdog', None)
-        if watchdog is not None:
-            self._header_watchdog = None
-            watchdog.cancel()
-
-    def _arm_header_watchdog(self, seconds):
-        self._cancel_header_watchdog()
-        watchdog = HeaderWatchdog(self.request, seconds)
-        self._header_watchdog = watchdog
-        watchdog.start()
+        super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(self.header_reader)
 
     def handle_one_request(self):
-        if getattr(self, '_header_watchdog', None) is None:
-            # On keep-alive reuse, bound idle + request-line receipt so a client
-            # cannot drip the next request line slowly past KEEPALIVE_TIMEOUT_SECONDS.
-            self._arm_header_watchdog(KEEPALIVE_TIMEOUT_SECONDS)
-            self._keepalive_idle_watchdog = True
-        else:
-            self._keepalive_idle_watchdog = False
+        if self.keepalive_reuse:
+            # The idle deadline covers receipt of the entire next request line.
+            self.header_reader.deadline = time.monotonic() + KEEPALIVE_TIMEOUT_SECONDS
         try:
             super().handle_one_request()
         finally:
-            self._cancel_header_watchdog()
+            self.keepalive_reuse = True
 
     def parse_request(self):
-        if getattr(self, '_keepalive_idle_watchdog', False) or getattr(self, '_header_watchdog', None) is None:
-            # Once a subsequent keep-alive request line arrives, rearm the strict
-            # total header deadline so header dripping cannot hold a handler slot.
-            self._keepalive_idle_watchdog = False
-            self.connection.settimeout(HEADER_TIMEOUT_SECONDS)
-            self._arm_header_watchdog(HEADER_TIMEOUT_SECONDS)
+        # A complete line can come from the buffer without a socket refill.
+        self.header_reader.remaining()
+        if self.keepalive_reuse:
+            self.header_reader.deadline = time.monotonic() + HEADER_TIMEOUT_SECONDS
         try:
-            return super().parse_request()
+            parsed = super().parse_request()
+            if parsed:
+                self.header_reader.remaining()
+            return parsed
         finally:
-            # The body and inference use their own propagated deadline after
-            # this point; a completed header parse must stop the watchdog.
-            self._cancel_header_watchdog()
+            # The body and inference use the propagated request deadline.
+            self.header_reader.deadline = None
+            self.connection.settimeout(HEADER_TIMEOUT_SECONDS)
+
+    def handle_expect_100(self):
+        self.connection.settimeout(self.header_reader.remaining())
+        return super().handle_expect_100()
 
     def send_error(self, code, *_args, **_kwargs):
         # BaseHTTPRequestHandler's default error page can echo request details.
-        self._cancel_header_watchdog()
+        if self.header_reader.deadline is not None:
+            self.header_reader.remaining()
+            self.header_reader.deadline = None
         status = code if 400 <= code <= 599 else 400
         self._error(status, 'invalid_request')
 
@@ -827,26 +827,11 @@ class BoundedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.max_running = resolved_running
         self.max_waiting = max_waiting
         self._handler_slots = threading.BoundedSemaphore(max_handlers)
-        self._header_watchdogs = {}
-        self._header_watchdogs_lock = threading.Lock()
         self.model = model
         self.metadata = metadata
         self.admission = threading.BoundedSemaphore(resolved_running + max_waiting)
         self.running = threading.Semaphore(resolved_running)
         super().__init__(server_address, handler_cls)
-
-    def _register_header_watchdog(self, request, watchdog):
-        with self._header_watchdogs_lock:
-            self._header_watchdogs[id(request)] = watchdog
-
-    def _take_header_watchdog(self, request):
-        with self._header_watchdogs_lock:
-            return self._header_watchdogs.pop(id(request), None)
-
-    def _cancel_registered_header_watchdog(self, request):
-        watchdog = self._take_header_watchdog(request)
-        if watchdog is not None:
-            watchdog.cancel()
 
     def process_request(self, request, client_address):
         if not self._handler_slots.acquire(blocking=False):
@@ -854,29 +839,29 @@ class BoundedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self.shutdown_request(request)
             return
         try:
-            # A client that drips headers must not occupy a handler forever.
-            request.settimeout(MAX_TIMEOUT_MS / 1000)
-            watchdog = HeaderWatchdog(request, HEADER_TIMEOUT_SECONDS)
-            self._register_header_watchdog(request, watchdog)
-            watchdog.start()
+            # Charge handler scheduling to the first header deadline.
+            deadline = time.monotonic() + HEADER_TIMEOUT_SECONDS
             thread = threading.Thread(
                 target=self.process_request_thread,
-                args=(request, client_address),
+                args=(request, client_address, deadline),
                 daemon=self.daemon_threads,
             )
             thread.start()
         except BaseException:
-            self._cancel_registered_header_watchdog(request)
             self._handler_slots.release()
             self.shutdown_request(request)
             raise
 
-    def process_request_thread(self, request, client_address):
+    def process_request_thread(self, request, client_address, deadline):
         try:
-            socketserver.ThreadingMixIn.process_request_thread(self, request, client_address)
+            self.RequestHandlerClass(request, client_address, self, header_deadline=deadline)
+        except Exception:
+            self.handle_error(request, client_address)
         finally:
-            self._cancel_registered_header_watchdog(request)
-            self._handler_slots.release()
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._handler_slots.release()
 
     def handle_error(self, *_args):
         # Do not emit dependency errors or request content through the stdlib logger.

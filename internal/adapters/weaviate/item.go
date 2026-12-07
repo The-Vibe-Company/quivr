@@ -285,14 +285,14 @@ func (s *Store) ensureProperties(ctx context.Context, collection string, props [
 }
 
 type itemRow struct {
-	SegmentID          string `json:"segmentId"`
-	GenerationID       string `json:"generationId"`
-	VersionID          string `json:"versionId"`
-	Text               string `json:"passageText"`
-	Display            string `json:"displayPayload"`
-	CompactDisplay     string `json:"compactDisplayPayload"`
-	compactDisplayRead bool
-	Additional         struct {
+	SegmentID       string `json:"segmentId"`
+	GenerationID    string `json:"generationId"`
+	VersionID       string `json:"versionId"`
+	Text            string `json:"passageText"`
+	Display         string `json:"displayPayload"`
+	CompactDisplay  string `json:"compactDisplayPayload"`
+	passageTextRead bool
+	Additional      struct {
 		Score    *string  `json:"score"`
 		Distance *float64 `json:"distance"`
 	} `json:"_additional"`
@@ -401,7 +401,7 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 		}
 		fields = append(fields, display...)
 		rows, err := s.grpcSearchRows(ctx, collection, branch, where, order, limit, fields, responseLimit, true)
-		return markCompactDisplayRead(rows, display), err
+		return markPassageTextRead(rows, text), err
 	}
 	if _, err := keywordOperator(branch.match); err != nil {
 		return nil, err
@@ -436,7 +436,7 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 	if err != nil {
 		return nil, s.safeError(err)
 	}
-	return markCompactDisplayRead(rows, display), nil
+	return markPassageTextRead(rows, text), nil
 }
 
 // Streaming typed GraphQL response decoder backed by pooled read buffers.
@@ -2730,9 +2730,7 @@ func (s *Store) searchCollection(ctx context.Context, routes []retrieval.Route, 
 		for _, route := range routes {
 			g := route.Generation
 			if g.ItemKeywordsProjected {
-				if s.displayAvailable(ctx, g.Collection) {
-					s.loadCandidateDisplay(ctx, g.Collection, scope.Organization, out, displayRows, q.IncludeLead)
-				}
+				s.loadCandidateDisplay(ctx, g.Collection, scope.Organization, out, displayRows, q.IncludeLead)
 				break
 			}
 		}

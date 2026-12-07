@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -79,7 +80,7 @@ type rerankResult struct {
 // endpoint exposes them, unsaturated raw relevance margins (e.g. logit(yes)-logit(no)).
 type rerankScores struct {
 	Prob []float64
-	Raw  []float64 // nil when the endpoint returns no raw margins
+	Raw  []float64 // may be nil; NaN marks a missing margin in a populated slice
 }
 
 // logitSpace returns per-document unsaturated relevance margins: the endpoint's
@@ -87,10 +88,9 @@ type rerankScores struct {
 // and 1. Endpoints returning raw logits directly in score (without raw_score)
 // should set rerank_score_space: "prob" so values pass through untransformed.
 func (s rerankScores) logitSpace() []float64 {
-	if s.Raw != nil {
-		out := make([]float64, len(s.Raw))
-		copy(out, s.Raw)
-		return out
+	// Use one scale across the entire batch, including partial cache hits.
+	if s.Raw != nil && !slices.ContainsFunc(s.Raw, math.IsNaN) {
+		return slices.Clone(s.Raw)
 	}
 	out := make([]float64, len(s.Prob))
 	const eps = 1e-7
@@ -105,8 +105,9 @@ func newRerankHTTPClient() *http.Client {
 	rt := http.DefaultTransport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := base.Clone()
-		cloned.MaxIdleConns = 32
-		cloned.MaxIdleConnsPerHost = 16
+		cloned.ForceAttemptHTTP2 = true
+		cloned.MaxIdleConns = 64
+		cloned.MaxIdleConnsPerHost = 32
 		rt = cloned
 	}
 	return &http.Client{
@@ -161,12 +162,10 @@ func (r retriever) callRerankerSharded(ctx context.Context, cfg configuration, q
 	}
 	out := rerankScores{Prob: make([]float64, len(docs)), Raw: make([]float64, len(docs))}
 	for s := range shards {
-		if results[s].Raw == nil {
-			out.Raw = nil
-		}
 		for j, idx := range shards[s] {
 			out.Prob[idx] = results[s].Prob[j]
-			if out.Raw != nil {
+			out.Raw[idx] = math.NaN()
+			if results[s].Raw != nil {
 				out.Raw[idx] = results[s].Raw[j]
 			}
 		}
@@ -176,12 +175,12 @@ func (r retriever) callRerankerSharded(ctx context.Context, cfg configuration, q
 
 // shardedRequests is the number of HTTP requests callRerankerSharded issues
 // for n documents.
-func shardedRequests(cfg configuration, n int) int {
+func shardedRequests(parallel, n int) int {
 	if n == 0 {
 		return 0
 	}
-	if p := cfg.RerankParallelRequests; p > 1 && n >= 2*p {
-		return p
+	if parallel > 1 && n >= 2*parallel {
+		return parallel
 	}
 	return 1
 }
@@ -262,7 +261,7 @@ func decodeRerankScoresFull(raw []byte, protocol string, count int) (rerankScore
 	}
 	scores := make([]float64, count)
 	rawScores := make([]float64, count)
-	allRaw := count > 0
+	hasRaw := false
 	seen := make([]bool, count)
 	for _, entry := range results {
 		score := entry.Score
@@ -277,12 +276,13 @@ func decodeRerankScoresFull(raw []byte, protocol string, count int) (rerankScore
 		seen[*entry.Index] = true
 		if entry.RawScore != nil && !math.IsNaN(*entry.RawScore) && !math.IsInf(*entry.RawScore, 0) {
 			rawScores[*entry.Index] = *entry.RawScore
+			hasRaw = true
 		} else {
-			allRaw = false
+			rawScores[*entry.Index] = math.NaN()
 		}
 	}
 	out := rerankScores{Prob: scores}
-	if allRaw {
+	if hasRaw {
 		out.Raw = rawScores
 	}
 	return out, nil
@@ -345,9 +345,9 @@ func (r retriever) scoreProgressive(
 
 	var res progressiveResult
 	score := func(docs []string) ([]float64, error) {
-		res.docsSent += len(docs)
-		res.requests++
-		rs, err := r.callRerankerScores(ctx, cfg, req.Query.Text, docs)
+		rs, sent, err := r.scoreDocuments(ctx, cfg, req.OrganizationID, req.Query.Text, docs, 1)
+		res.docsSent += sent
+		res.requests += shardedRequests(1, sent)
 		return cfg.scoresOf(rs), err
 	}
 	headDocs := make([]string, depth)

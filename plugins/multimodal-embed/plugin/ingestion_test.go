@@ -1569,3 +1569,21 @@ func TestPackedGemmaUsesHeadlineTitleAndKeepsMetadataOut(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryTokenBoundLatinAndCompatibility(t *testing.T) {
+	const french = "task: search result | query: Réévaluation des dépenses des hôpitaux à côté de l'école, où l'équipe étudie l'accès, l'été et la sécurité."
+	if got := queryTokenBound(french); got < len(french)+specialTokens || got > 256 {
+		t.Fatalf("French query bound %d must cover %d bytes plus the reserve and fit 256 tokens", got, len(french))
+	}
+	for _, tc := range []struct{ original, normalized string }{
+		{"Ŀ", "L·"}, {"ŉ", "ʼn"}, {"Ǆ", "DŽ"},
+		{"e\u0301", "é"}, {"ﬃ", "ffi"}, {"ﷺ", "صلى الله عليه وسلم"},
+	} {
+		if got, want := queryTokenBound(tc.original), len(tc.normalized)+specialTokens; got < want {
+			t.Errorf("bound for %q = %d, below %d UTF-8 bytes plus reserve for %q", tc.original, got, want, tc.normalized)
+		}
+	}
+	if got := queryTokenBound(strings.Repeat("ﷺ", 8)); got <= 256 {
+		t.Fatalf("bound %d must trigger an exact token count for expanding compatibility ligatures", got)
+	}
+}
