@@ -13,7 +13,7 @@
 
 - Avoid parent-row `FOR KEY SHARE` in high-concurrency facet and ingest triggers. Use consistent keys and sorted
   `pg_advisory_xact_lock` IDs. Pruners should use `pg_try_advisory_xact_lock` and defer on contention.
-- Use `IS DISTINCT FROM` to suppress metadata replay updates, dead tuples and extra WAL.
+- Guard metadata upserts with `IS DISTINCT FROM` on the values being written. Identical replays should create neither dead tuples nor extra WAL.
 - Under `REPEATABLE READ` or `SERIALIZABLE`, a winning concurrent insert can be invisible after
   `INSERT ... ON CONFLICT DO NOTHING`. In dictionary lookups, compare locked or returned rows to distinct requested keys and raise
   `40001` on a mismatch so the transaction retries instead of dropping postings.
