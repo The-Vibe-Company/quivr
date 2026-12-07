@@ -118,3 +118,108 @@ func BenchmarkHydrateProjectedMedia(b *testing.B) {
 		b.ReportMetric(float64(m.gets.Load())/float64(b.N), "blob_get/op")
 	})
 }
+
+// Exercise the bounded PostgreSQL path with cold objects and the same
+// candidate shape emitted by Weaviate without compactDisplayPayload.
+func TestProjectedMediaHydration(t *testing.T) {
+	f, reader, projected, want, m := projectedMediaFixture(t, 0)
+	for _, tc := range []struct {
+		name       string
+		partKey    string
+		thumbnail  string
+		at         int
+		withRegion bool
+	}{
+		{name: "text", at: 0},
+		{name: "text with image", at: 2, partKey: "alternate", thumbnail: "thumbnail-alternate"},
+		{name: "image", at: 6, partKey: "photo", thumbnail: "thumbnail-photo", withRegion: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := want[tc.at]
+			if tc.partKey != "" && (h.Media == nil || h.Media.PartKey != tc.partKey || h.Media.ThumbnailObjectKey != tc.thumbnail) {
+				t.Fatalf("%s: incorrect fixture media %+v", h.Segment.ID, h.Media)
+			}
+			if (h.Segment.Derivation.Region != nil) != tc.withRegion {
+				t.Fatalf("%s: incorrect fixture region %+v", h.Segment.ID, h.Segment.Derivation.Region)
+			}
+			m.exchanges.Store(0)
+			m.gets.Store(0)
+			got, err := reader.Hydrate(t.Context(), f.scope, projected[tc.at:tc.at+1])
+			if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], h) {
+				t.Fatalf("%s: projected hit %+v differs from canonical %+v: %v", h.Segment.ID, got[0], h, err)
+			}
+			if pg, blobs := m.exchanges.Load(), m.gets.Load(); pg != 1 || blobs != 0 {
+				t.Fatalf("%s: %d PG exchanges and %d Blob GETs, want 1 and 0", h.Segment.ID, pg, blobs)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		at        int
+		exchanges int64
+		gets      int64
+		rechecks  int64
+	}{
+		{name: "text digest mismatch", at: 0, exchanges: 3, gets: 1, rechecks: 1},
+		{name: "image excerpt mismatch", at: 6, exchanges: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := projected[tc.at]
+			candidate.Text = "tampered"
+			m.exchanges.Store(0)
+			m.gets.Store(0)
+			m.rechecks.Store(0)
+			got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{candidate})
+			if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], want[tc.at]) {
+				t.Fatalf("mismatched digest must return canonical hit %s: %+v, %v", candidate.SegmentID, got, err)
+			}
+			if pg, blobs, rechecks := m.exchanges.Load(), m.gets.Load(), m.rechecks.Load(); pg != tc.exchanges || blobs != tc.gets || rechecks != tc.rechecks {
+				t.Fatalf("%s: PG exchanges=%d, Blob GETs=%d, rechecks=%d, want %d, %d, %d", candidate.SegmentID, pg, blobs, rechecks, tc.exchanges, tc.gets, tc.rechecks)
+			}
+		})
+	}
+
+	t.Run("several regions in a segmentation without a lead", func(t *testing.T) {
+		ctx := t.Context()
+		pool := reader.Baseline.(postgres.ProjectionStore).Pool
+		r := f.records[6]
+		var ids []string
+		for _, segment := range r.segments {
+			ids = append(ids, segment.ID)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE segments p SET part_key='photo',start_offset=0,end_offset=0,text_sha256=$4,
+ derivation=jsonb_build_object('region',seed.derivation->'region','ordinal',array_position($3::text[],p.id)-1)
+ FROM segments seed WHERE (p.organization,p.segmentation_id)=($1,$2) AND p.id=ANY($3::text[])
+   AND (seed.organization,seed.id)=($1,($3::text[])[1])`, f.org, r.segmentationID, ids, content.Hash(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE segmentations SET lead_segment_id=NULL,lead_text_sha256=NULL
+ WHERE (organization,id)=($1,$2)`, f.org, r.segmentationID); err != nil {
+			t.Fatal(err)
+		}
+		var cs []content.Candidate
+		for _, id := range ids[1:] {
+			c := projected[6]
+			c.SegmentID, c.IncludeLead, c.DisplayPayload = id, true, nil
+			cs = append(cs, c)
+		}
+		want, err := reader.Hydrate(ctx, f.scope, cs)
+		if err != nil || len(want) != len(cs) {
+			t.Fatalf("canonical hydration returned %d/%d regions: %v", len(want), len(cs), err)
+		}
+		for i := range cs {
+			if h := want[i]; h.Segment.ID != cs[i].SegmentID || h.Lead == nil || h.Lead.SegmentID != "" {
+				t.Fatalf("region %s needs an empty lead: %+v", cs[i].SegmentID, h)
+			}
+			cs[i].DisplayPayload = projected[6].DisplayPayload
+		}
+		m.exchanges.Store(0)
+		m.gets.Store(0)
+		got, err := reader.Hydrate(ctx, f.scope, cs)
+		if err != nil || !reflect.DeepEqual(got, want) || m.exchanges.Load() != 1 || m.gets.Load() != 0 {
+			t.Fatalf("hydrated %d/%d canonical regions with %d exchanges and %d Blob GETs: %v", len(got), len(want), m.exchanges.Load(), m.gets.Load(), err)
+		}
+	})
+
+}

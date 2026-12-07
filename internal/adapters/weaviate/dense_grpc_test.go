@@ -401,3 +401,76 @@ func TestHybridNativeGroupingRetriesOnlyWithCurrentRouteVisibility(t *testing.T)
 		})
 	}
 }
+
+// A collection with the required item schema but no optional display
+// properties can return passages and image identities in the ranked reply.
+func TestRankedPassagesWithoutDisplaySchema(t *testing.T) {
+	ctx := t.Context()
+	store := New("http://index.invalid")
+	store.Client.Transport = &schemaCountingTransport{schema: `{"properties":[{"name":"versionId"},{"name":"passageText"}]}`}
+	const text = "The ferry departs before dawn."
+	textRow := denseSearchResult("text-segment", "text-version", 0.25)
+	imageRow := denseSearchResult("image-segment", "image-version", 0.5)
+	for _, r := range []*pb.SearchResult{textRow, imageRow} {
+		delete(r.Properties.NonRefProps.Fields, displayPayload)
+	}
+	textRow.Properties.NonRefProps.Fields[passageText] = &pb.Value{Kind: &pb.Value_TextValue{TextValue: text}}
+	var searches atomic.Int64
+	store.grpc = denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+		searches.Add(1)
+		fields := req.GetProperties().GetNonRefProperties()
+		if !slices.Contains(fields, "versionId") || !slices.Contains(fields, passageText) ||
+			slices.Contains(fields, compactDisplayProperty) || slices.Contains(fields, displayPayload) {
+			return nil, fmt.Errorf("unexpected ranked projection fields: %v", fields)
+		}
+		return &pb.SearchReply{Results: []*pb.SearchResult{imageRow, textRow}}, nil
+	}}
+	routes := []retrieval.Route{{CorpusID: "corpus", Generation: content.Generation{
+		ID: "generation", Collection: InitialCollection, ItemKeywordsProjected: true,
+	}}}
+	scope := corpus.Scope{Organization: "organization", Corpora: []string{"corpus"}}
+	hits, err := store.Search(ctx, routes, scope, retrieval.Request{
+		Mode: "semantic", Query: "ferry", K: 2,
+		Vector: []float32{1, 0},
+	})
+	if err != nil || !slices.Equal(denseHitSegments(hits), []string{"text-segment", "image-segment"}) || searches.Load() != 1 {
+		t.Fatalf("ranked hits=%+v searches=%d error=%v, want text and image in score order from one RPC", hits, searches.Load(), err)
+	}
+	for i, want := range []struct{ version, text string }{{"text-version", text}, {"image-version", ""}} {
+		h := hits[i]
+		if d := h.DisplayPayload; d == nil || !d.Compact || d.VersionID != want.version || h.Text != want.text {
+			t.Fatalf("hit %s should carry its ranked text and Version ID: %+v / %+v", h.SegmentID, h, d)
+		}
+	}
+}
+
+// A reader that cached the legacy field can transition to a compact writer
+// even when the ranked passage is already usable without it.
+func TestRankedPassageDiscoversCompactDisplayAfterLegacyCache(t *testing.T) {
+	store := New("http://index.invalid")
+	const collection = "Passages"
+	transport := &schemaCountingTransport{schema: `{"properties":[{"name":"displayPayload"},{"name":"compactDisplayPayload"}]}`}
+	store.Client.Transport = transport
+	store.noteDisplaySchema(collection, true, false)
+	ranked := itemRow{SegmentID: "hit", VersionID: "version", GenerationID: "generation", Text: "the later passage"}
+	candidate := ranked.candidate(false)
+	candidates := []content.Candidate{candidate}
+	var calls int
+	store.grpc = denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+		calls++
+		fields := req.GetProperties().GetNonRefProperties()
+		if !slices.Contains(fields, compactDisplayProperty) {
+			return nil, fmt.Errorf("display read missed the newly discovered property: %v", fields)
+		}
+		r := denseSearchResult(ranked.SegmentID, ranked.VersionID, 0.25)
+		r.Properties.NonRefProps.Fields[passageText] = &pb.Value{Kind: &pb.Value_TextValue{TextValue: ranked.Text}}
+		r.Properties.NonRefProps.Fields[compactDisplayProperty] = &pb.Value{Kind: &pb.Value_TextValue{TextValue: `{"cm":{"language":"en"}}`}}
+		return &pb.SearchReply{Results: []*pb.SearchResult{r}}, nil
+	}}
+	store.loadCandidateDisplay(t.Context(), collection, "organization", candidates, map[displayRowID]itemRow{displayRowKey(ranked): ranked}, false)
+	got := candidates[0]
+	if d := got.DisplayPayload; d == nil || !d.Compact || got.Text != ranked.Text ||
+		string(d.CommonMetadata) != `{"language":"en"}` || transport.gets.Load() != 1 || calls != 1 {
+		t.Fatalf("compact display after rollout = %+v for %s, schema reads=%d display reads=%d", d, got.SegmentID, transport.gets.Load(), calls)
+	}
+}

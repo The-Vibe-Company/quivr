@@ -597,5 +597,8 @@ func TestHotFenceHydration(t *testing.T) {
 	if err != nil || len(withImage) != 1 || !ok || hit.Media == nil || hit.Media.BlobID != "image-blob" {
 		t.Fatalf("Version %s: canonical hydration lost republished image: %+v, err=%v", versionID, withImage, err)
 	}
-	check(projected[:1], withImage, 1)
+	check(projected[:1], withImage, 0)
+	if trace.n.Load() != 1 {
+		t.Fatalf("text hit with a republished image used %d PG queries, want 1", trace.n.Load())
+	}
 }

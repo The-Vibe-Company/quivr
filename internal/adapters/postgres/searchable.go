@@ -666,12 +666,13 @@ func hydrationLookupsSQL(response, hot bool) string {
 		innerVersionFields = `,CASE WHEN v.image_parts_materialized_at=v.materialized_at THEN v.has_image_parts END AS has_image_parts,
 		    CASE WHEN c.compact_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
 		    c.compact_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob`
-		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text"
+		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text,sg.image_region"
 		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
 		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
 		    CASE WHEN jsonb_typeof(sg.derivation->'source_ranges')='array' THEN jsonb_array_length(sg.derivation->'source_ranges') ELSE 0 END AS source_ranges,
 		    coalesce(sg.derivation->>'source_separator','') AS source_separator,
-		    sg.end_offset>sg.start_offset AND sg.derivation->'region' IS NULL AND sg.derivation->'temporal' IS NULL AS simple_text`
+		    sg.end_offset>sg.start_offset AND sg.derivation->'region' IS NULL AND sg.derivation->'temporal' IS NULL AS simple_text,
+		    CASE WHEN sg.start_offset=0 AND sg.end_offset=0 AND sg.derivation->'temporal' IS NULL THEN sg.derivation->'region' END AS image_region`
 		generationFields = ",g.space_id," + servedSpacesSQL + " AS served_spaces"
 	}
 	routingFields, routingJoins := resolvedRoutingSQL(response || hot)
@@ -824,6 +825,12 @@ const hydrateImagePartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.widt
  WHERE (present.organization,present.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%'
  ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1`
 
+const hydrateMediaFieldsSQL = `coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,'')`
+
+const hydrateThumbnailSQL = `LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
+ WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
+ ORDER BY td.organization,td.version_id,td.part_key,td.kind,td.variant LIMIT 1) td ON (td.organization,td.version_id,td.part_key,td.kind,td.variant)=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')`
+
 const hydrateEmbeddingSQL = `LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256,'hex') AS id,c.embedding_space AS space_id
  FROM (SELECT k.organization_id,k.id,k.segment_id FROM storage_segments k
   WHERE NOT c.lead AND so.id IS NOT NULL AND sp.id IS NOT NULL AND (k.organization_id,k.segment_id)>=(so.id,c.segment_id)
@@ -864,7 +871,7 @@ SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.namespace,c.record_key,
  CASE WHEN NOT c.lead AND c.extensions_blob_id IS NOT NULL THEN
  jsonb_build_object('key',xb.object_key,'sha256',xb.sha256,'size',xb.byte_length) END,
  coalesce(s.segment_count,0),
- coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,'')
+ ` + hydrateMediaFieldsSQL + `
 FROM rows c
 LEFT JOIN LATERAL (SELECT xb.organization,xb.blob_id,xb.object_key,xb.sha256,xb.byte_length FROM content_blobs xb
  WHERE NOT c.lead AND c.extensions_blob_id IS NOT NULL AND (xb.organization,xb.blob_id)>=(c.organization,c.extensions_blob_id)
@@ -885,9 +892,7 @@ LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_
  ORDER BY b.organization,b.blob_id LIMIT 1) b ON (b.organization,b.blob_id)=(c.organization,p.blob_id)
 ` + hydrateEmbeddingSQL + `
 LEFT JOIN LATERAL (` + hydrateImagePartSQL + `) bp ON true
-LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
- WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
- ORDER BY td.organization,td.version_id,td.part_key,td.kind,td.variant LIMIT 1) td ON (td.organization,td.version_id,td.part_key,td.kind,td.variant)=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')`
+` + hydrateThumbnailSQL
 
 // prefixed qualifies each column of a comma-separated list with prefix.
 func prefixed(prefix, columns string) string {
@@ -1039,25 +1044,38 @@ func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scop
 }
 
 // The hot read shares the canonical routing, eligibility and ACL predicates.
-// It omits Part, Blob, Manifest, derivative and lead-excerpt assembly.
+// It reads canonical image and thumbnail references but skips excerpt Blob assembly.
 var hotHydrateHeadSQL = hydrationLookupsSQL(false, true) + `, hits AS MATERIALIZED (
  SELECT c.*,false AS lead,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
-const hotHydrateTailSQL = `
+var hotHydrateTailSQL = `
+), image_leads AS MATERIALIZED (
+ SELECT req.organization,req.version_id,req.segmentation_id,NOT EXISTS (
+  SELECT FROM segments p WHERE (p.organization,p.segmentation_id,p.version_id)=(req.organization,req.segmentation_id,req.version_id)
+    AND p.derivation->'region' IS NULL
+ ) AS no_lead
+ FROM (SELECT DISTINCT organization,version_id,segmentation_id FROM hits
+       WHERE image_region IS NOT NULL AND include_lead AND ordinal>0) req
+ JOIN segmentations seg ON (seg.organization,seg.id,seg.version_id)=(req.organization,req.segmentation_id,req.version_id)
+ WHERE seg.lead_segment_id IS NULL
 )
 SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
  c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,c.needs_extensions_blob,coalesce(seg.segment_count,0),
  c.ordinal,c.source_ranges,c.source_separator,
- c.simple_text AND CASE WHEN c.has_image_parts IS FALSE THEN true ELSE NOT EXISTS (
-  SELECT 1 FROM (
-   SELECT organization,version_id,media_type FROM version_blob_parts bp WHERE (bp.organization,bp.version_id)>=(c.organization,c.version_id)
-   ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES
-  ) bp WHERE (bp.organization,bp.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%') END,
+ c.simple_text,c.image_region,
+ CASE WHEN c.has_image_parts IS NOT FALSE THEN (
+  SELECT jsonb_build_object('PartKey',bp.part_key,'MediaType',bp.media_type,'BlobID',bp.blob_id,
+    'Width',coalesce(bp.width,0),'Height',coalesce(bp.height,0),'ThumbnailObjectKey',coalesce(td.object_key,''))
+  FROM LATERAL (` + hydrateImagePartSQL + `) bp
+  ` + hydrateThumbnailSQL + `
+ ) END,
  coalesce(e.id,''),coalesce(e.space_id,''),
  CASE WHEN c.include_lead AND c.ordinal>0 THEN coalesce(
   CASE WHEN seg.lead_text_sha256 IS NOT NULL THEN seg.lead_segment_id END,ls.id,'') ELSE '' END,
- CASE WHEN c.include_lead AND c.ordinal>0 THEN coalesce(seg.lead_text_sha256,ls.text_sha256,'') ELSE '' END
+ CASE WHEN c.include_lead AND c.ordinal>0 THEN coalesce(seg.lead_text_sha256,ls.text_sha256,'') ELSE '' END,
+ coalesce(il.no_lead,false)
 FROM hits c
+LEFT JOIN image_leads il ON (il.organization,il.version_id,il.segmentation_id)=(c.organization,c.version_id,c.segmentation_id)
 LEFT JOIN LATERAL (
  SELECT segment_count,lead_segment_id,lead_text_sha256 FROM segmentations seg
  WHERE (seg.organization,seg.id,seg.version_id)=(c.organization,c.segmentation_id,c.version_id) OFFSET 0
@@ -1098,6 +1116,10 @@ func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scop
 	if err != nil {
 		return nil, err
 	}
+	// The canonical lookup already shares one snapshot across its results.
+	if len(out) == 0 {
+		return remap(located), nil
+	}
 	for i, l := range remap(located) {
 		out[i] = l
 	}
@@ -1137,14 +1159,14 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		var n, sourceRanges int
 		var leadID, leadDigest string
 		var acceptedAt *time.Time
-		var simpleText, needsExtensionsBlob bool
-		var commonMetadata []byte
+		var simpleText, needsExtensionsBlob, imageWithoutLead bool
+		var commonMetadata, region, image []byte
 		var l content.Located
 		h := &l.Hydrated
 		p := &h.Segment
 		if err := rows.Scan(&n, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
-			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText,
-			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest); err != nil {
+			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText, &region, &image,
+			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest, &imageWithoutLead); err != nil {
 			return nil, nil, err
 		}
 		i := n - 1
@@ -1153,11 +1175,26 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			continue
 		}
 		d := c.DisplayPayload
-		if !simpleText || sourceRanges > 1 || needsExtensionsBlob || !matchesDisplay(c, h) {
+		if needsExtensionsBlob || sourceRanges > 1 || !matchesDisplay(c, h) {
 			fallback = append(fallback, i)
 			continue
 		}
-		if c.IncludeLead && p.Derivation.Ordinal > 0 && leadID != c.SegmentID {
+		if len(image) > 0 {
+			if err := json.Unmarshal(image, &h.Media); err != nil {
+				return nil, nil, err
+			}
+		}
+		if !simpleText {
+			// An image has an empty excerpt and a canonical region on the
+			// same image Part. matchesDisplay still checks its excerpt digest.
+			if !d.Compact || c.Text != "" || sourceRanges != 0 || len(region) == 0 ||
+				h.Media == nil || h.Media.BlobID == "" || h.Media.PartKey != p.PartKey ||
+				json.Unmarshal(region, &p.Derivation.Region) != nil || !p.Derivation.Region.Valid() {
+				fallback = append(fallback, i)
+				continue
+			}
+		}
+		if c.IncludeLead && p.Derivation.Ordinal > 0 && leadID != c.SegmentID && (simpleText || !imageWithoutLead) {
 			if leadID == "" || d.LeadSegmentID != leadID || !content.VerifiesPassage(d.LeadText, leadDigest) {
 				fallback = append(fallback, i)
 				continue

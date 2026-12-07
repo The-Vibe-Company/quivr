@@ -126,7 +126,7 @@ func TestDisplayPayloadGraphQLRows(t *testing.T) {
 	if err != nil || len(rows) != 4 {
 		t.Fatalf("decoded %d/4 rows: %v", len(rows), err)
 	}
-	markCompactDisplayRead(rows, []string{compactDisplayProperty})
+	markPassageTextRead(rows, true)
 	candidates := make([]content.Candidate, len(rows))
 	for i, row := range rows {
 		candidates[i] = row.candidate(false)
@@ -145,8 +145,10 @@ func TestDisplayPayloadGraphQLRows(t *testing.T) {
 		t.Fatalf("compact projection decoded incorrectly: %+v / %+v", compact, d)
 	}
 	for i, id := range []string{"s3", "s4"} {
-		if absent := candidates[i+2]; absent.SegmentID != id || absent.DisplayPayload != nil || absent.Text != "" {
-			t.Fatalf("%s: unexpected display for absent projection: %+v", id, absent)
+		hit := candidates[i+2]
+		if d := hit.DisplayPayload; hit.SegmentID != id || hit.Text != "no copy" ||
+			d == nil || !d.Compact || d.VersionID != hit.VersionID || len(d.CommonMetadata) != 0 || d.LeadSegmentID != "" {
+			t.Fatalf("%s: expected a passage and Version ID without optional display: %+v / %+v", id, hit, d)
 		}
 	}
 }
