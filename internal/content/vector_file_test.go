@@ -272,9 +272,14 @@ func TestSaveEmbeddingGroupHonorsPrefetchOnlyOnFirstAttempt(t *testing.T) {
 		queriedSegs: map[segPrefetchKey]struct{}{{org: "org", versionID: seg.VersionID, recipe: seg.Recipe}: {}},
 	})
 	for _, tc := range []struct {
-		name string
-		ctx  context.Context
-	}{{"group absent", absent}, {"segmentation absent", absentSegmentation}} {
+		name    string
+		ctx     context.Context
+		invalid bool
+	}{
+		{name: "group absent", ctx: absent},
+		{name: "segmentation absent", ctx: absentSegmentation},
+		{name: "invalid candidate after a segmentation miss", ctx: absentSegmentation, invalid: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files, blobs := &memoryEmbeddingFiles{}, &countingBlobs{}
 			svc := Service{Embeddings: files, Blobs: blobs}
@@ -284,9 +289,14 @@ func TestSaveEmbeddingGroupHonorsPrefetchOnlyOnFirstAttempt(t *testing.T) {
 			if err != nil || files.groupReads != 0 || len(got) != 2 {
 				t.Fatalf("first save: group reads=%d rows=%d, want 0 reads and 2 rows: %v", files.groupReads, len(got), err)
 			}
-			// The same snapshot has become stale. A CAS miss reloads it and
-			// adopts the existing rows instead of spinning on the old miss.
-			got, err = svc.SaveEmbeddingGroup(tc.ctx, seg, space, data)
+			// The same snapshot has become stale. Retry against canonical
+			// rows on a CAS miss or if a candidate row cannot be encoded.
+			input := data
+			if tc.invalid {
+				input = append([]EmbeddingData(nil), data...)
+				input[1].Vector = nil
+			}
+			got, err = svc.SaveEmbeddingGroup(tc.ctx, seg, space, input)
 			if err != nil || files.groupReads != 1 || len(got) != len(data) || len(files.rows) != len(data) {
 				t.Fatalf("stale prefetch: reads=%d rows=%d stored=%d, want 1 read and %d rows: %v",
 					files.groupReads, len(got), len(files.rows), len(data), err)
