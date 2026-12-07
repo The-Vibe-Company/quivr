@@ -130,7 +130,9 @@ def check(root):
         print(f'migrations: note: {name} is on main but not here; rebase if you are behind main', file=sys.stderr)
     found = problems(base, head, datetime.datetime.now(datetime.timezone.utc))
     from migration_policy import check as policy_check
+    from trigger_temp_tables import check as trigger_check
     found.extend(policy_check(root, base_ref(), set(base)))
+    found.extend(trigger_check(root))
     for problem in found:
         print(f'migrations: {problem}', file=sys.stderr)
     return 1 if found else 0
