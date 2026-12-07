@@ -50,19 +50,44 @@ func renderRenditions(ctx context.Context, img image.Image, orientation int, cfg
 	var r renditions
 	b := img.Bounds()
 	source := img
+	sourceOpaque := opaque(img)
 	var preview *image.RGBA
 	if r.hasPreview = wantsPreview(img, cfg.ThumbnailMaxEdge); r.hasPreview {
 		pw, ph := fit(b.Dx(), b.Dy(), previewMaxEdge)
-		preview = flatten(img, pw, ph)
+		preview = flattenRendition(img, pw, ph, sourceOpaque, sourceOpaque)
 		source = preview
 	}
 	tw, th := fit(b.Dx(), b.Dy(), cfg.ThumbnailMaxEdge)
-	r.thumbnail, r.thumbnailErr = encodeRendition(flatten(source, tw, th), orientation, cfg.ThumbnailMaxBytes)
-	if preview != nil {
+	// A preview is already composited onto white. Keep the original
+	// Catmull-Rom path for its thumbnail if the source had transparency.
+	thumb := flattenRendition(source, tw, th, sourceOpaque || preview != nil, sourceOpaque)
+	if preview == nil || ctx.Err() != nil {
+		r.thumbnail, r.thumbnailErr = encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
+		if preview != nil {
+			return r, ctx.Err()
+		}
+		return r, nil
+	}
+	type previewEncoding struct {
+		thumbnail thumbnail
+		err       error
+	}
+	// The worker can publish its result even if cancellation ends the call.
+	encoded := make(chan previewEncoding, 1)
+	go func() {
+		previewResult, err := encodeRenditionContext(ctx, preview, orientation, previewMaxBytes)
+		encoded <- previewEncoding{previewResult, err}
+	}()
+	r.thumbnail, r.thumbnailErr = encodeRendition(thumb, orientation, cfg.ThumbnailMaxBytes)
+
+	select {
+	case <-ctx.Done():
+		return r, ctx.Err()
+	case result := <-encoded:
 		if err := ctx.Err(); err != nil {
 			return r, err
 		}
-		r.preview, r.previewErr = encodeRendition(preview, orientation, previewMaxBytes)
+		r.preview, r.previewErr = result.thumbnail, result.err
 	}
 	return r, nil
 }
@@ -70,10 +95,20 @@ func renderRenditions(ctx context.Context, img image.Image, orientation int, cfg
 // encodeRendition encodes an already resampled rendition upright, lowering
 // the JPEG quality and then the edge until it fits maxBytes.
 func encodeRendition(scaled *image.RGBA, orientation, maxBytes int) (thumbnail, error) {
+	return encodeRenditionContext(context.Background(), scaled, orientation, maxBytes)
+}
+
+func encodeRenditionContext(ctx context.Context, scaled *image.RGBA, orientation, maxBytes int) (thumbnail, error) {
 	w, h := scaled.Bounds().Dx(), scaled.Bounds().Dy()
 	for {
+		if err := ctx.Err(); err != nil {
+			return thumbnail{}, err
+		}
 		upright := orient(scaled, orientation)
 		for _, q := range thumbnailQualities {
+			if err := ctx.Err(); err != nil {
+				return thumbnail{}, err
+			}
 			var buf bytes.Buffer
 			if err := jpeg.Encode(&buf, upright, &jpeg.Options{Quality: q}); err != nil {
 				return thumbnail{}, fmt.Errorf("the thumbnail cannot be encoded: %v", err)
@@ -82,6 +117,9 @@ func encodeRendition(scaled *image.RGBA, orientation, maxBytes int) (thumbnail, 
 				ub := upright.Bounds()
 				return thumbnail{data: buf.Bytes(), width: ub.Dx(), height: ub.Dy()}, nil
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return thumbnail{}, err
 		}
 		edge := max(w, h) * 3 / 4
 		if edge < minThumbnailEdge {
@@ -109,16 +147,21 @@ func fit(w, h, edge int) (int, int) {
 // Catmull-Rom when the size changes. An image that cannot hold transparency,
 // or holds none, is drawn directly: compositing it over white changes nothing.
 func flatten(img image.Image, w, h int) *image.RGBA {
+	isOpaque := opaque(img)
+	return flattenRendition(img, w, h, isOpaque, isOpaque)
+}
+
+func flattenRendition(img image.Image, w, h int, isOpaque, allowBox bool) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	op := xdraw.Src
-	if !opaque(img) {
+	if !isOpaque {
 		xdraw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, xdraw.Src)
 		op = xdraw.Over
 	}
 	b := img.Bounds()
 	if b.Dx() == w && b.Dy() == h {
 		xdraw.Draw(dst, dst.Bounds(), img, b.Min, op)
-	} else {
+	} else if !allowBox || !scaleOpaqueBoxes(dst, img) {
 		scaleRendition(dst, img, op)
 	}
 	return dst
