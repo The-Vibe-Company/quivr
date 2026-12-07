@@ -585,6 +585,9 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     server_version = 'QuivrQueryEncoder'
     sys_version = ''
+    # Headers and JSON are separate writes. On reused loopback sockets, Nagle
+    # can hold the body until the client sends a delayed ACK for the headers.
+    disable_nagle_algorithm = True
 
     def log_message(self, *_args):
         # Requests and dependency diagnostics must never enter service logs.
