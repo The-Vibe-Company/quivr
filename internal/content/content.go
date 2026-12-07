@@ -1933,6 +1933,26 @@ var ErrNormalizationPending = errors.New("normalization_pending")
 // outcome after the bounded inline normalization rounds.
 var ErrNormalizationRoundsExceeded = errors.New("normalization recorded no outcome")
 
+// RunNormalizationRounds retries materialization after a normalizer records
+// an outcome. Both inline processing and older worker steps use this cap.
+func RunNormalizationRounds(ctx context.Context, maxRounds int, run func(int) error, normalize func() error) error {
+	for round := 0; ; round++ {
+		err := run(round)
+		if !errors.Is(err, ErrNormalizationPending) {
+			return err
+		}
+		if round == maxRounds {
+			return ErrNormalizationRoundsExceeded
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := normalize(); err != nil {
+			return err
+		}
+	}
+}
+
 var errWithdrawn = errors.New("record withdrawn")
 
 // BuiltinManifest is the built-in text path's Manifest for a text Blob: one

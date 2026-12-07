@@ -154,7 +154,7 @@ AND (processing,error_code) IS DISTINCT FROM ($3,$4)`, org, id, state, code)
 	return err
 }
 
-// LoadStage1 reads Work and its routed inputs in one snapshot. It mirrors
+// LoadStage1 reads Work and its publication eligibility in one snapshot. It mirrors
 // Work's receipt/accepted revision identity, including the original acceptance
 // time when the caller's receipt reused a reserved slot.
 func (s NormalizationStore) LoadStage1(ctx context.Context, org, id string, materialization content.MaterializationStore, supersession content.Supersession, source content.BlobSource) (content.Work, bool, *content.Stage1Reads, bool, error) {
@@ -168,25 +168,21 @@ func (s NormalizationStore) LoadStage1(ctx context.Context, org, id string, mate
 	var state, desired string
 	var normalized bool
 	var reads content.Stage1Reads
-	b := &reads.Input
 	err := s.Pool.QueryRow(ctx, `SELECT rc.record_id,a.command,rc.state,rc.slot,rc.digest,a.version_id,
  a.acceptance_order,a.source_position,coalesce(a.predecessor_id,''),a.source_media_type,
  CASE WHEN rc.acceptance_order=a.acceptance_order THEN rc.accepted_at ELSE (
   SELECT accepted_at FROM ingestion_receipts original
   WHERE (original.organization,original.record_id,original.acceptance_order)=(a.organization,a.record_id,a.acceptance_order)
- ) END, n.version_id IS NOT NULL, coalesce(`+recordGoneSQL+`,false), coalesce(r.desired_version_id,''),
- coalesce(v.blob_id,''),coalesce(v.object_key,''),coalesce(v.sha256,''),coalesce(v.byte_length,0),coalesce(v.media_type,'')
+ ) END, n.version_id IS NOT NULL, coalesce(`+recordGoneSQL+`,false), coalesce(r.desired_version_id,'')
  FROM ingestion_receipts rc
  JOIN accepted_revisions a ON (a.organization,a.record_id,a.slot)=(rc.organization,rc.record_id,rc.slot)
  LEFT JOIN normalizations n ON (n.organization,n.version_id)=(a.organization,a.version_id)
   AND rc.state='pending' AND a.command #>> '{content,kind}'='blob'
  LEFT JOIN records r ON (r.organization,r.id)=(a.organization,a.record_id)
   AND rc.state='pending' AND a.command #>> '{content,kind}'='blob' AND n.version_id IS NULL
- LEFT JOIN verified_blobs v ON v.organization=r.organization AND v.blob_id=a.command #>> '{content,blob_id}'
-  AND NOT `+recordGoneSQL+` AND (r.desired_version_id IS NULL OR r.desired_version_id=a.version_id)
  WHERE rc.organization=$1 AND rc.id=$2`, org, id).Scan(&w.RecordID, &command, &state, &w.Slot, &w.Digest,
 		&w.VersionID, &w.Order, &w.Position, &w.PredecessorID, &w.Command.SourceMediaType, &w.AcceptedAt,
-		&normalized, &reads.Withdrawn, &desired, &b.ID, &b.Blob.Key, &b.Blob.SHA256, &b.Blob.Size, &b.MediaType)
+		&normalized, &reads.Withdrawn, &desired)
 	if err == nil {
 		err = json.Unmarshal(command, &w.Command)
 	}
@@ -194,9 +190,6 @@ func (s NormalizationStore) LoadStage1(ctx context.Context, org, id string, mate
 		return w, state == "resolved", nil, true, err
 	}
 	reads.Superseded = desired != "" && desired != w.VersionID
-	if b.ID == "" {
-		reads.InputErr = content.ErrUnverifiedBlob
-	}
 	if normalized {
 		// Read compact outcomes after releasing the query's connection.
 		reads.Outcome, reads.Found, reads.OutcomeErr = s.Normalized(ctx, org, w.VersionID)

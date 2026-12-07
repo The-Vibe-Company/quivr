@@ -320,20 +320,11 @@ func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Di
 	} else {
 		// Steps used outside the production processor may still expose the
 		// separately timed activity entry points.
-		for round := 0; ; round++ {
-			err = derive(func(attempt context.Context) error { return steps.Run(attempt, in.Organization, in.ReceiptID) })
-			if !errors.Is(err, content.ErrNormalizationPending) {
-				break
-			}
-			if round == maxNormalizationRounds {
-				err = content.ErrNormalizationRoundsExceeded
-				break
-			}
-			err = normalize(func(attempt context.Context) error { return steps.Normalize(attempt, in.Organization, in.ReceiptID) })
-			if err != nil {
-				break
-			}
-		}
+		err = content.RunNormalizationRounds(ctx, maxNormalizationRounds, func(int) error {
+			return derive(func(attempt context.Context) error { return steps.Run(attempt, in.Organization, in.ReceiptID) })
+		}, func() error {
+			return normalize(func(attempt context.Context) error { return steps.Normalize(attempt, in.Organization, in.ReceiptID) })
+		})
 	}
 	if errors.Is(err, content.ErrNormalizationRoundsExceeded) {
 		return temporal.NewNonRetryableApplicationError("normalization recorded no outcome", "NormalizationRoundsExceeded", nil)

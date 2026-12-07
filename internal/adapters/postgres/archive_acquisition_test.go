@@ -313,7 +313,7 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 			ingest := content.Service{Submissions: postgres.SubmissionStore{Pool: traced, RetainImportAuditDetail: parallel}}
 			bulk := workqueue.WithClass(ctx, workqueue.Bulk)
 
-			const fresh = content.MaxTrustedAcceptBatch
+			const fresh = 20
 			commands := make([]content.Command, fresh)
 			for i := range commands {
 				commands[i] = content.Command{

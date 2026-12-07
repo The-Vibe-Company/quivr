@@ -240,8 +240,8 @@ func (s Service) runPreparedGuarded(ctx context.Context, org, receiptID string) 
 // the derivation budget. Only materialization resumes after normalization.
 func (s Service) RunStage1(ctx context.Context, org, receiptID string, derive, normalize func(func(context.Context) error) error, maxRounds int) error {
 	var stage content.Stage1Normalization
-	for round := 0; ; round++ {
-		err := derive(func(attempt context.Context) error {
+	return content.RunNormalizationRounds(ctx, maxRounds, func(round int) error {
+		return derive(func(attempt context.Context) error {
 			if round == 0 {
 				if handled, err := s.runPreparedGuarded(attempt, org, receiptID); handled {
 					return err
@@ -252,26 +252,16 @@ func (s Service) RunStage1(ctx context.Context, org, receiptID string, derive, n
 			}
 			return s.runBaseline(attempt, org, receiptID)
 		})
-		if !errors.Is(err, content.ErrNormalizationPending) {
-			return err
-		}
-		if round == maxRounds {
-			return content.ErrNormalizationRoundsExceeded
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := normalize(func(attempt context.Context) error {
+	}, func() error {
+		return normalize(func(attempt context.Context) error {
 			if inline, ok := s.Normalizer.(interface {
 				NormalizeStage1(context.Context, string, string, *content.Stage1Normalization) error
 			}); ok {
 				return inline.NormalizeStage1(attempt, org, receiptID, &stage)
 			}
 			return s.Normalize(attempt, org, receiptID)
-		}); err != nil {
-			return err
-		}
-	}
+		})
+	})
 }
 
 func (s Service) runBaseline(ctx context.Context, org, receiptID string) error {

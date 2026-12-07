@@ -143,6 +143,21 @@ func TestIngestionBatchBoundsWorkAndRetriesOnlyUnfinishedReceipts(t *testing.T) 
 	})
 }
 
+func TestBatchNormalizationRoundCapIsNonRetryable(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	steps := &batchSteps{release: release, runs: map[string]int{}, parents: map[string]string{}, poison: true}
+	pins := &batchPins{steps: steps, held: map[string]bool{}}
+	err := processReceipt(t.Context(), steps, pins, content.Dispatch{Organization: "org", ReceiptID: "0"}, receiptLanes{})
+	var appErr *sdktemporal.ApplicationError
+	if !errors.As(err, &appErr) || appErr.Type() != "NormalizationRoundsExceeded" || !appErr.NonRetryable() {
+		t.Fatalf("round cap returned %v, want a non-retryable NormalizationRoundsExceeded", err)
+	}
+	if got := steps.runs["0"]; got != maxNormalizationRounds+1 {
+		t.Fatalf("ran %d materialization attempts, want %d", got, maxNormalizationRounds+1)
+	}
+}
+
 type batchSteps struct {
 	started      chan struct{}
 	release      chan struct{}
