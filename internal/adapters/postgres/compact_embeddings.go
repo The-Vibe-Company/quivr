@@ -2,14 +2,19 @@ package postgres
 
 import (
 	"cmp"
+	"container/list"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
+	"sync"
+	"weak"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func (s EmbeddingStore) EmbeddingGroup(ctx context.Context, org, segmentation, space string) (content.EmbeddingFile, []content.Embedding, error) {
@@ -158,6 +163,63 @@ CROSS JOIN storage_organizations o
 CROSS JOIN storage_spaces s
 WHERE vs.id=$1 AND o.organization=$3 AND s.space_id=$4`
 
+// Cached IDs are hints. Recheck both names in the transaction before using
+// numeric IDs, so a reset, pool retarget, or older snapshot cannot misroute a
+// write. The vector space manifest is compared on every save.
+const lookupCachedEmbeddingGroupStateSQL = lookupEmbeddingGroupStateSQL + ` AND o.id=$6 AND s.id=$7`
+
+const embeddingKeyCacheCapacity = 1024
+
+type embeddingKeyCacheKey struct {
+	pool         weak.Pointer[pgxpool.Pool]
+	organization string
+	space        string
+	vectorSpace  string
+}
+
+type embeddingKeyIDs struct {
+	organization int64
+	space        int32
+}
+
+type embeddingKeyCacheEntry struct {
+	key embeddingKeyCacheKey
+	ids embeddingKeyIDs
+}
+
+var embeddingKeyCache = struct {
+	sync.Mutex
+	recent list.List
+	keys   map[embeddingKeyCacheKey]*list.Element
+}{keys: make(map[embeddingKeyCacheKey]*list.Element)}
+
+func cachedEmbeddingKeys(key embeddingKeyCacheKey) (embeddingKeyIDs, bool) {
+	embeddingKeyCache.Lock()
+	defer embeddingKeyCache.Unlock()
+	if elem := embeddingKeyCache.keys[key]; elem != nil {
+		embeddingKeyCache.recent.MoveToFront(elem)
+		return elem.Value.(embeddingKeyCacheEntry).ids, true
+	}
+	return embeddingKeyIDs{}, false
+}
+
+func rememberEmbeddingKeys(key embeddingKeyCacheKey, ids embeddingKeyIDs) {
+	embeddingKeyCache.Lock()
+	defer embeddingKeyCache.Unlock()
+	entry := embeddingKeyCacheEntry{key: key, ids: ids}
+	if elem := embeddingKeyCache.keys[key]; elem != nil {
+		elem.Value = entry
+		embeddingKeyCache.recent.MoveToFront(elem)
+		return
+	}
+	if embeddingKeyCache.recent.Len() == embeddingKeyCacheCapacity {
+		old := embeddingKeyCache.recent.Back()
+		delete(embeddingKeyCache.keys, old.Value.(embeddingKeyCacheEntry).key)
+		embeddingKeyCache.recent.Remove(old)
+	}
+	embeddingKeyCache.keys[key] = embeddingKeyCache.recent.PushFront(entry)
+}
+
 // upsertEmbeddingFileAndSegmentsSQL upserts the embedding_files descriptor and
 // interns all storage_segments in sorted segment_id order so concurrent writers
 // on overlapping segment sets acquire PK locks in the same direction.
@@ -168,28 +230,47 @@ const upsertEmbeddingFileAndSegmentsSQL = `WITH ef AS (
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
  ON CONFLICT(organization_id,segmentation_id,space_id) DO UPDATE SET object_key=EXCLUDED.object_key,sha256=EXCLUDED.sha256,byte_length=EXCLUDED.byte_length,presence=EXCLUDED.presence
  WHERE embedding_files.producer=EXCLUDED.producer AND embedding_files.dimensions=EXCLUDED.dimensions AND embedding_files.row_count=EXCLUDED.row_count
+ AND (embedding_files.object_key,embedding_files.sha256,embedding_files.byte_length,embedding_files.presence)
+ IS DISTINCT FROM (EXCLUDED.object_key,EXCLUDED.sha256,EXCLUDED.byte_length,EXCLUDED.presence)
  RETURNING id
+), file AS MATERIALIZED (
+ SELECT id FROM ef
+ UNION ALL
+ SELECT id FROM embedding_files
+ WHERE organization_id=$1 AND segmentation_id=$3 AND space_id=$4
+ AND (producer,dimensions,row_count)=($7,$11,$12)
+ AND (object_key,sha256,byte_length,presence)=($8,$9,$10,$13)
+ AND NOT EXISTS (SELECT 1 FROM ef)
 ), ss AS (
  INSERT INTO storage_segments(organization_id,segment_id)
  SELECT $1,x.segment_id
- FROM ef
+ FROM file
  CROSS JOIN unnest($14::text[]) AS x(segment_id)
  ORDER BY x.segment_id
  ON CONFLICT(organization_id,segment_id) DO NOTHING
 )
-SELECT id FROM ef`
+SELECT id FROM file`
 
 // insertCompactEmbeddingsSQL maps external segment IDs to interned numeric IDs
-// and inserts compact_embeddings in ascending (k.id, x.pos) order so lock
-// acquisition follows primary-key order while duplicate segment IDs in a single
-// batch deterministically keep the first input artifact on ON CONFLICT DO NOTHING.
-const insertCompactEmbeddingsSQL = `INSERT INTO compact_embeddings(organization_id,segment_id,space_id,file_id,ordinal,vector_sha256,artifact_sha256)
-SELECT $1,k.id,$3,$4,x.ordinal,x.vector_sha256,x.artifact_sha256
-FROM unnest($2::text[],$5::integer[],$6::bytea[],$7::bytea[])
+// and inserts compact_embeddings in ascending (id, pos) order. The resolved
+// keys also witness dictionary visibility, including keys for rows that already
+// exist in compact_embeddings.
+const insertCompactEmbeddingsSQL = `WITH resolved AS MATERIALIZED (
+ SELECT k.id,x.ordinal,x.vector_sha256,x.artifact_sha256,x.pos,f.id AS file_id
+ FROM unnest($2::text[],$5::integer[],$6::bytea[],$7::bytea[])
  WITH ORDINALITY AS x(segment_id,ordinal,vector_sha256,artifact_sha256,pos)
-JOIN storage_segments k ON k.organization_id=$1 AND k.segment_id=x.segment_id
-ORDER BY k.id, x.pos
-ON CONFLICT(organization_id,segment_id,space_id) DO NOTHING`
+ JOIN storage_segments k ON k.organization_id=$1 AND k.segment_id=x.segment_id
+ LEFT JOIN embedding_files f ON f.organization_id=$1 AND f.segmentation_id=$4 AND f.space_id=$3
+ AND (f.producer,f.dimensions,f.row_count)=($8,$9,$10)
+), written AS (
+ INSERT INTO compact_embeddings(organization_id,segment_id,space_id,file_id,ordinal,vector_sha256,artifact_sha256)
+ SELECT $1,x.id,$3,x.file_id,x.ordinal,x.vector_sha256,x.artifact_sha256
+ FROM resolved x
+ WHERE x.file_id IS NOT NULL
+ ORDER BY x.id, x.pos
+ ON CONFLICT(organization_id,segment_id,space_id) DO NOTHING
+)
+SELECT count(DISTINCT id) FROM resolved`
 
 type compactEmbeddingBatch struct {
 	UniqueSegmentIDs []string
@@ -254,39 +335,55 @@ func (s EmbeddingStore) SaveEmbeddingGroup(ctx context.Context, f content.Embedd
 // embedding_files ID its upsert already RETURNs, so the writer need not read
 // the group back to learn it. The ID is zero unless saved is true.
 func (s EmbeddingStore) SaveEmbeddingGroupID(ctx context.Context, f content.EmbeddingFile, space content.VectorSpace, artifacts []content.Embedding, expected string) (int64, bool, error) {
-	tx, err := s.Pool.Begin(ctx)
+	conn, err := s.Pool.Acquire(ctx)
 	if err != nil {
 		return 0, false, err
 	}
-	defer tx.Rollback(ctx)
-	if err = lockProcessingVersion(ctx, tx, f.Organization, f.VersionID); err != nil {
-		return 0, false, err
-	}
-	// Intern shared keys once, then read them in a second statement of the same
-	// batch so READ COMMITTED takes a fresh snapshot after any concurrent insert.
+	defer conn.Release()
+	// BEGIN travels with the setup batch, so clean up an open transaction
+	// before returning the connection to the pool on any unsuccessful save.
+	defer func() {
+		if conn.Conn().PgConn().TxStatus() != 'I' {
+			_, _ = conn.Exec(ctx, "rollback")
+		}
+	}()
+
+	key := embeddingKeyCacheKey{weak.Make(s.Pool), f.Organization, f.SpaceID, space.ID}
+	cached, hit := cachedEmbeddingKeys(key)
 	setup := &pgx.Batch{}
-	setup.Queue(internEmbeddingKeysSQL, space.ID, space.Manifest, f.Organization, f.SpaceID)
-	setup.Queue(lookupEmbeddingGroupStateSQL, space.ID, space.Manifest, f.Organization, f.SpaceID, f.SegmentationID)
-	setupRes := tx.SendBatch(ctx, setup)
-	if _, err = setupRes.Exec(); err != nil {
-		setupRes.Close()
+	setup.Queue("begin")
+	// Match lockProcessingVersion's route fence and then its Version row lock.
+	setup.Queue("SELECT pg_advisory_xact_lock_shared($1)", projectionRoutingLock)
+	setup.Queue("SELECT id FROM record_versions WHERE organization=$1 AND id=$2 FOR UPDATE", f.Organization, f.VersionID)
+	args := []any{space.ID, space.Manifest, f.Organization, f.SpaceID, f.SegmentationID}
+	queueLookup := func(batch *pgx.Batch, useCache bool) *embeddingGroupState {
+		if useCache {
+			return queueEmbeddingGroupLookup(batch, lookupCachedEmbeddingGroupStateSQL, append(args, cached.organization, cached.space)...)
+		}
+		batch.Queue(internEmbeddingKeysSQL, args[:4]...)
+		return queueEmbeddingGroupLookup(batch, lookupEmbeddingGroupStateSQL, args...)
+	}
+	state := queueLookup(setup, hit)
+	err = conn.SendBatch(ctx, setup).Close()
+	if hit && errors.Is(err, pgx.ErrNoRows) {
+		// A cached row disappeared or its ID changed. Re-intern by name while
+		// holding the same Version lock, then recheck the transaction snapshot.
+		setup = &pgx.Batch{}
+		state = queueLookup(setup, false)
+		err = conn.SendBatch(ctx, setup).Close()
+		hit = false
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		// One key was requested from each dictionary; each must be visible.
+		return 0, false, &pgconn.PgError{Code: "40001", Message: "embedding dictionary keys missing from transaction snapshot"}
+	}
+	if err != nil {
 		return 0, false, err
 	}
-	var same bool
-	var organizationID int64
-	var spaceID int32
-	var previous string
-	if err = setupRes.QueryRow().Scan(&same, &organizationID, &spaceID, &previous); err != nil {
-		setupRes.Close()
-		return 0, false, err
-	}
-	if err = setupRes.Close(); err != nil {
-		return 0, false, err
-	}
-	if !same {
+	if !state.sameManifest {
 		return 0, false, content.ErrConflict
 	}
-	if previous != expected {
+	if state.previous != expected {
 		return 0, false, nil
 	}
 	sha, err := hex.DecodeString(f.Blob.SHA256)
@@ -297,26 +394,55 @@ func (s EmbeddingStore) SaveEmbeddingGroupID(ctx context.Context, f content.Embe
 	if err != nil {
 		return 0, false, err
 	}
+	ids := state.ids
+	writes := &pgx.Batch{}
 	var fileID int64
-	err = tx.QueryRow(ctx, upsertEmbeddingFileAndSegmentsSQL,
-		organizationID, f.VersionID, f.SegmentationID, spaceID, f.CorpusID, f.Recipe, f.Producer, f.Blob.Key, sha, f.Blob.Size, f.Dimensions, f.RowCount, f.Presence,
-		batch.UniqueSegmentIDs).Scan(&fileID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	writes.Queue(upsertEmbeddingFileAndSegmentsSQL,
+		ids.organization, f.VersionID, f.SegmentationID, ids.space, f.CorpusID, f.Recipe, f.Producer, f.Blob.Key, sha, f.Blob.Size, f.Dimensions, f.RowCount, f.Presence,
+		batch.UniqueSegmentIDs).QueryRow(func(row pgx.Row) error {
+		return row.Scan(&fileID)
+	})
+	if len(batch.SegmentIDs) > 0 {
+		writes.Queue(insertCompactEmbeddingsSQL,
+			ids.organization, batch.SegmentIDs, ids.space, f.SegmentationID, batch.Ordinals, batch.VectorSHAs, batch.ArtifactSHAs,
+			f.Producer, f.Dimensions, f.RowCount).QueryRow(func(row pgx.Row) error {
+			var resolved int
+			if err := row.Scan(&resolved); err != nil {
+				return err
+			}
+			if resolved != len(batch.UniqueSegmentIDs) {
+				return &pgconn.PgError{Code: "40001", Message: "embedding segment keys missing from transaction snapshot"}
+			}
+			return nil
+		})
+	}
+	if err = conn.SendBatch(ctx, writes).Close(); errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, content.ErrConflict
 	}
 	if err != nil {
 		return 0, false, err
 	}
-	if len(batch.SegmentIDs) > 0 {
-		if _, err = tx.Exec(ctx, insertCompactEmbeddingsSQL,
-			organizationID, batch.SegmentIDs, spaceID, fileID, batch.Ordinals, batch.VectorSHAs, batch.ArtifactSHAs); err != nil {
-			return 0, false, err
-		}
-	}
-	if err = tx.Commit(ctx); err != nil {
+	if _, err = conn.Exec(ctx, "commit"); err != nil {
 		return 0, false, err
 	}
+	if !hit {
+		rememberEmbeddingKeys(key, ids)
+	}
 	return fileID, true, nil
+}
+
+type embeddingGroupState struct {
+	sameManifest bool
+	ids          embeddingKeyIDs
+	previous     string
+}
+
+func queueEmbeddingGroupLookup(batch *pgx.Batch, sql string, args ...any) *embeddingGroupState {
+	var state embeddingGroupState
+	batch.Queue(sql, args...).QueryRow(func(row pgx.Row) error {
+		return row.Scan(&state.sameManifest, &state.ids.organization, &state.ids.space, &state.previous)
+	})
+	return &state
 }
 
 var _ content.EmbeddingFileRepository = EmbeddingStore{}

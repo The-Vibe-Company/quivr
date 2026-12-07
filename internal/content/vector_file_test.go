@@ -197,7 +197,12 @@ func TestSaveEmbeddingGroupReturnsCommittedRowsWithoutReadback(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		partial bool
-	}{{"fresh", false}, {"adopts a stored partial group", true}} {
+		invalid bool
+	}{
+		{name: "fresh"},
+		{name: "adopts a stored partial group", partial: true},
+		{name: "adopts canonical rows over an invalid candidate", partial: true, invalid: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			type run struct {
 				files *memoryEmbeddingFiles
@@ -221,15 +226,20 @@ func TestSaveEmbeddingGroupReturnsCommittedRowsWithoutReadback(t *testing.T) {
 					}
 					priorReads = 1 // adopting the stored rows reads their file once
 				}
+				if tc.invalid {
+					// The pre-existing row takes precedence over this invalid
+					// candidate even when the empty-digest attempt cannot encode it.
+					data[1].Vector = []float32{99}
+				}
 				groupReads, reads := r.files.groupReads, r.blobs.reads
 				got, err := r.svc.SaveEmbeddingGroup(ctx, seg, space, data)
 				if err != nil {
 					t.Fatalf("%s: %v", name, err)
 				}
 				groupReads, reads = r.files.groupReads-groupReads, r.blobs.reads-reads
-				wantGroupReads, wantReads := 2, priorReads+1
+				wantGroupReads, wantReads := priorReads+1, priorReads+1
 				if name == "fast" {
-					wantGroupReads, wantReads = 1, priorReads
+					wantGroupReads, wantReads = priorReads, priorReads
 				}
 				if groupReads != wantGroupReads || reads != wantReads {
 					t.Fatalf("%s: %d group reads and %d object reads, want %d and %d", name, groupReads, reads, wantGroupReads, wantReads)

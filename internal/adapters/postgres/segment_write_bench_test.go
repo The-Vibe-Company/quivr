@@ -160,7 +160,7 @@ func TestSegmentWriteUnnestSQLContracts(t *testing.T) {
 				"FROM unnest($2::text[],$5::integer[],$6::bytea[],$7::bytea[])",
 				"WITH ORDINALITY AS x(segment_id,ordinal,vector_sha256,artifact_sha256,pos)",
 				"JOIN storage_segments k ON k.organization_id=$1 AND k.segment_id=x.segment_id",
-				"ORDER BY k.id, x.pos",
+				"ORDER BY x.id, x.pos",
 				"ON CONFLICT(organization_id,segment_id,space_id) DO NOTHING",
 			},
 		},
