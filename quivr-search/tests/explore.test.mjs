@@ -1417,7 +1417,7 @@ test("Explorer modality=image browse recovers images via bounded page-1 scan new
   assert.equal(page.next_cursor, undefined);
 });
 
-test("Explorer coalesces concurrent record/version fetches and reuses sources cached from browse", async () => {
+test("Explorer coalesces concurrent record/version fetches and reuses versions cached from browse", async () => {
   const counts = new Map();
   let releaseReads;
   const gate = new Promise((resolve) => {
@@ -1463,6 +1463,10 @@ test("Explorer coalesces concurrent record/version fetches and reuses sources ca
         inFlightVersions--;
         return { status: 200, data: imageVersion("rec_shared", "Shared doc", "2026-11-29T08:00:00Z", { withBlob: false }) };
       }
+      if (path === "/v0/records/rec_browsed") {
+        await gate;
+        return { status: 200, data: imageRecord("rec_browsed", "c1") };
+      }
       if (path === "/v0/records/rec_browsed/versions/ver_browsed") {
         return { status: 200, data: imageVersion("rec_browsed", "Browsed doc", "2026-11-29T07:00:00Z", { withBlob: false }) };
       }
@@ -1477,8 +1481,8 @@ test("Explorer coalesces concurrent record/version fetches and reuses sources ca
   await explorer.page(new URLSearchParams());
 
   // 2. Two concurrent searches hitting rec_shared + rec_browsed must coalesce
-  //    rec_shared's record and version reads into 1 upstream call each, skip
-  //    GET /v0/records/rec_browsed entirely, and pipeline source + version reads.
+  //    rec_shared's record and version reads into one upstream call each.
+  //    The earlier browse saves the Version read for rec_browsed.
   const pending = Promise.all([
     explorer.page(new URLSearchParams({ q: "shared" })),
     explorer.page(new URLSearchParams({ q: "shared" })),
@@ -1491,7 +1495,7 @@ test("Explorer coalesces concurrent record/version fetches and reuses sources ca
   assert.deepEqual(p2.items.map((i) => i.record_id), ["rec_shared", "rec_browsed"]);
   assert.equal(counts.get("/v0/records/rec_shared"), 1, "concurrent record reads must coalesce");
   assert.equal(counts.get("/v0/records/rec_shared/versions/ver_shared"), 1, "concurrent version reads must coalesce");
-  assert.equal(counts.get("/v0/records/rec_browsed"), undefined, "record source warmed by browse must skip GET /v0/records/{id}");
+  assert.equal(counts.get("/v0/records/rec_browsed"), 1, "legacy hits must recheck the Record before using its cached Version");
   assert.equal(counts.get("/v0/records/rec_browsed/versions/ver_browsed"), 1, "version cached by browse must not be re-fetched");
   assert.equal(overlappedSourceAndVersion, true, "source and version reads must pipeline concurrently");
 });
@@ -1700,9 +1704,11 @@ test("Explorer cold search reads its 50 rows with one lookup and renders the row
   assert.equal(single.reads().length, 102, "the search, the refused lookup, then 50 Record and 50 Version reads");
   assert.deepEqual(page, before);
 
-  // Warm, nothing is read again.
+  // Warm legacy hits only recheck the Records.
   await batched.explorer.page(new URLSearchParams({ q: "a" }));
-  assert.deepEqual(batched.reads().slice(2), ["POST /v0/search"]);
+  assert.deepEqual(batched.reads().slice(2), ["POST /v0/search", "POST /v0/records/lookup"]);
+  assert.equal(batched.lookups[1].items.length, 50);
+  assert.ok(batched.lookups[1].items.every((item) => !item.version_id));
 });
 
 // An entry the key may not read is left out as its single reads leave it out,
@@ -1767,32 +1773,24 @@ function cachedVersionEngine(ids, answer) {
 
 const lookupVersion = (id) => imageVersion(id, `Title ${id}`, "2026-10-01T08:00:00Z", { withBlob: false });
 
-// A Version kept already is not read again when only its Record's source is
-// missing: the lookup entry names the Record alone.
-test("Explorer lookup omits version_id for a Version it keeps when only the Record's source is missing", async () => {
-  let withRecord = false;
+test("Explorer rechecks withdrawal before serving a cached Version from a legacy hit", async () => {
+  let withdrawn = false;
   const engine = cachedVersionEngine(["rec_a"], (body) =>
     body.items.map((entry, index) => ({
       index,
-      ...(withRecord ? { record: imageRecord(entry.record_id, "c1") } : {}),
+      record: { ...imageRecord(entry.record_id, "c1"), withdrawn },
       ...(entry.version_id ? { version: lookupVersion(entry.record_id) } : {}),
     })),
   );
-  // The first lookup keeps the Version but not the source, whose single read
-  // then answers 404: the row is left out.
-  const first = await engine.explorer.page(new URLSearchParams({ q: "a" }));
-  assert.equal(first.items.length, 0);
-  assert.deepEqual(engine.lookups[0].items, [{ record_id: "rec_a", version_id: "ver_rec_a" }]);
-  assert.deepEqual(engine.gets, ["GET /v0/records/rec_a"]);
-
-  withRecord = true;
-  const second = await engine.explorer.page(new URLSearchParams({ q: "b" }));
-  assert.deepEqual(engine.lookups[1].items, [{ record_id: "rec_a" }], "a Version kept must not be read again");
-  assert.deepEqual(engine.gets, ["GET /v0/records/rec_a"], "the lookup answers the source, so no single read follows");
-  assert.deepEqual(
-    second.items.map((item) => item.record_id),
-    ["rec_a"],
-  );
+  const search = () => engine.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.equal((await search()).items.length, 1);
+  withdrawn = true;
+  assert.equal((await search()).items.length, 0);
+  assert.deepEqual(engine.lookups[1].items, [{ record_id: "rec_a" }]);
+  withdrawn = false;
+  assert.equal((await search()).items.length, 1);
+  assert.deepEqual(engine.lookups[2].items, [{ record_id: "rec_a", version_id: "ver_rec_a" }]);
+  assert.deepEqual(engine.gets, []);
 });
 
 // An answer whose index is not an in-range integer is matched by its position,

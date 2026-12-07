@@ -600,7 +600,7 @@ function coalesce(inFlight, key, signal, timeout, run) {
   return awaitWaiter(entry, signal, timeout);
 }
 
-export function createExplorer({ upstream, readable, picked, demo, history, facetAccuracy, records = createRecordReads() }) {
+export function createExplorer({ upstream, readable, picked, demo, history, facetAccuracy, records: recordReads = createRecordReads() }) {
   // What a facet request without ?accuracy= asks for. Exact unless the
   // deployment opts into fast counts (QUIVR_DEMO_FACET_ACCURACY).
   const defaultAccuracy = facetAccuracy === "fast" ? "fast" : "exact";
@@ -663,17 +663,15 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     return entry;
   }
 
-  const { versions, sources } = records;
+  const { sources } = recordReads;
   const versionsInFlight = new Map();
   async function version(record, id, signal, timeout = READ_TIMEOUT_MS) {
     signal?.throwIfAborted();
-    if (versions.has(id)) {
-      const cached = versions.get(id);
-      return cached;
-    }
+    const cached = recordReads.getVersion(record, id);
+    if (cached) return cached;
     return coalesce(versionsInFlight, id, signal, timeout, async (sharedSignal, sharedTimeout) => {
-      if (versions.has(id)) return versions.get(id);
-      const generation = records.generation();
+      const cached = recordReads.getVersion(record, id);
+      if (cached) return cached;
       const response = await upstream(
         `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(id)}`,
         "GET",
@@ -683,12 +681,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       );
       if (response.status === 404) return null;
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
-      if (generation === records.generation()) rememberVersion(record, id, response.data);
+      sharedSignal.throwIfAborted();
+      rememberVersion(record, id, response.data);
       return response.data;
     });
   }
   function rememberVersion(record, id, data) {
-    versions.set(id, data);
+    recordReads.setVersion(record, id, data);
     history.note(record, id, data.accepted_at);
   }
 
@@ -700,25 +699,36 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   // read, is left to the single reads.
   async function prefetch(entries, signal, timeout = READ_TIMEOUT_MS) {
     const absent = new Set();
+    const confirmedSources = new Map();
     const wanted = [];
     const asked = new Set();
-    for (const { record_id: record, version_id: id } of entries) {
+    for (const { record_id: record, version_id: id, source } of entries) {
       if (!record || asked.has(record)) continue;
-      const needsSource = !sources.has(record);
-      const needsVersion = Boolean(id) && !versions.has(id);
+      const needsSource = !source?.corpus_id;
+      const needsVersion = Boolean(id) && !recordReads.getVersion(record, id);
       if (!needsSource && !needsVersion) continue;
       asked.add(record);
       // A Version already cached is not read again with its Record.
       wanted.push(needsVersion ? { record_id: record, version_id: id } : { record_id: record });
     }
-    await records.lookup(upstream, wanted, (entry, item) => {
-      if (item?.record?.source?.corpus_id) rememberSource(entry.record_id, item.record.source);
+    await recordReads.lookup(upstream, wanted, (entry, item) => {
+      if (item?.record?.withdrawn) {
+        recordReads.dropRecord(entry.record_id);
+        absent.add(entry.record_id);
+        return;
+      }
+      if (item?.record?.source?.corpus_id) {
+        rememberSource(entry.record_id, item.record.source);
+        confirmedSources.set(entry.record_id, item.record.source);
+      }
       if (entry.version_id && item?.version?.version_id === entry.version_id)
         rememberVersion(entry.record_id, entry.version_id, item.version);
-      else if (item?.error && !item.error.retryable && ["not_found", "forbidden"].includes(item.error.code))
+      else if (item?.error && !item.error.retryable && ["not_found", "forbidden"].includes(item.error.code)) {
+        recordReads.dropRecord(entry.record_id);
         absent.add(entry.record_id);
+      }
     }, timeout, signal);
-    return absent;
+    return { absent, confirmedSources };
   }
 
   // The engine's refusal of a listing page, as the Explorer says it.
@@ -1547,7 +1557,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         compactCorpora.add(id);
     }));
     const compact = new Set(richHits.filter((hit) => compactCorpora.has(hit.source.corpus_id)).map((hit) => hit.record_id));
-    const absent = await prefetch(
+    const { absent, confirmedSources } = await prefetch(
       scopedHits.filter((hit) => !compact.has(hit.record_id)),
       signal,
       Math.min(READ_TIMEOUT_MS, Math.max(1, SEARCH_TIMEOUT_MS - (Date.now() - startedAt))),
@@ -1580,13 +1590,9 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         continue;
       }
       const inlineSource = hit.source?.corpus_id ? hit.source : null;
-      const cachedSource = inlineSource || (sources.has(hit.record_id) ? sources.get(hit.record_id) : null);
-      const hasCachedVersion = !hit.version_id || versions.has(hit.version_id);
-      if (cachedSource && hasCachedVersion) {
-        let cachedVersion = null;
-        if (hit.version_id) {
-          cachedVersion = versions.get(hit.version_id);
-        }
+      const cachedSource = inlineSource || confirmedSources.get(hit.record_id);
+      const cachedVersion = recordReads.getVersion(hit.record_id, hit.version_id);
+      if (cachedSource && (!hit.version_id || cachedVersion)) {
         resolvedCount++;
         if (cachedVersion) hydratedRows[index] = toSearchRow(hit, cachedSource, cachedVersion);
         continue;
@@ -1608,7 +1614,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
             if (inlineSource) rememberSource(hit.record_id, inlineSource);
             const sourcePromise = inlineSource
               ? Promise.resolve(inlineSource)
-              : sourceOf(hit.record_id, signal, readTimeout).catch((error) => {
+              : Promise.resolve(confirmedSources.get(hit.record_id) || sourceOf(hit.record_id, signal, readTimeout)).catch((error) => {
                   if (signal?.aborted) throw error;
                   hydrationFailed = true;
                   return null;
@@ -1645,7 +1651,11 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
                 continue;
               }
               resolvedCount++;
-              if (prefetched.data) hydratedRows[index] = toSearchRow(hit, source, prefetched.data);
+              if (prefetched.data) {
+                signal?.throwIfAborted();
+                recordReads.setVersion(hit.record_id, hit.version_id, prefetched.data);
+                hydratedRows[index] = toSearchRow(hit, source, prefetched.data);
+              }
             } finally {
               if (signal) signal.removeEventListener("abort", abortVersion);
             }
@@ -1699,21 +1709,22 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   }
   function rememberSources(items) {
     if (!Array.isArray(items)) return;
-    for (const item of items) rememberSource(item?.record_id, item?.source);
+    for (const item of items) {
+      if (item?.withdrawn) recordReads.dropRecord(item.record_id);
+      else rememberSource(item?.record_id, item?.source);
+    }
   }
   async function sourceOf(record, signal, timeout = READ_TIMEOUT_MS) {
     signal?.throwIfAborted();
-    if (sources.has(record)) {
-      const cached = sources.get(record);
-      return cached;
-    }
     return coalesce(sourcesInFlight, record, signal, timeout, async (sharedSignal, sharedTimeout) => {
-      if (sources.has(record)) return sources.get(record);
-      const generation = records.generation();
       const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, sharedTimeout, sharedSignal);
-      if (response.status === 404 || response.status === 403) return null;
+      if ([403, 404].includes(response.status) || response.data?.withdrawn) {
+        recordReads.dropRecord(record);
+        return null;
+      }
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
-      if (generation === records.generation()) rememberSource(record, response.data.source);
+      sharedSignal.throwIfAborted();
+      rememberSource(record, response.data.source);
       return response.data.source;
     });
   }
@@ -1743,10 +1754,10 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const shown = records.filter((r) => !r.withdrawn && r.current_version_id);
     if (!shown.length) return [];
     rememberSources(shown);
-    const absent = await prefetch(
+    const { absent } = await prefetch(
       shown
-        .filter((r) => !versions.has(r.current_version_id))
-        .map((r) => ({ record_id: r.record_id, version_id: r.current_version_id })),
+        .filter((r) => !recordReads.getVersion(r.record_id, r.current_version_id))
+        .map((r) => ({ record_id: r.record_id, version_id: r.current_version_id, source: r.source })),
       signal,
     );
     signal?.throwIfAborted();
@@ -1755,8 +1766,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     for (let index = 0; index < shown.length; index++) {
       const record = shown[index];
       if (absent.has(record.record_id)) continue;
-      if (versions.has(record.current_version_id)) {
-        const cached = versions.get(record.current_version_id);
+      const cached = recordReads.getVersion(record.record_id, record.current_version_id);
+      if (cached) {
         out[index] = { record, version: cached };
         continue;
       }
@@ -1828,13 +1839,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
           has_images_until: hasImages === undefined ? undefined : stats.until,
         };
       }));
-      if (generation !== corpusGeneration) return this.corpora({ waitForCounts });
+      if (generation !== corpusGeneration) return this.corpora({ fresh, waitForCounts });
       return { items: items.filter(Boolean), ...(countsRefreshing ? { counts_refreshing: true } : {}) };
     },
     /** GET /demo/explore: a page of documents, newest first, or a search's best (?q=). */
     async page(params, signal) {
       const ids = await picked(params);
-      signal = records.signal(signal);
+      signal = recordReads.signal(ids, signal);
       const predicates = predicatesOf(params.get("metadata"));
       const modality = modalityOf(params.get("modality"));
       const query = (params.get("q") || "").trim();
@@ -1967,10 +1978,6 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         corpusStats.delete(id);
         noModalityUntil.delete(id);
       }
-      for (const pending of [versionsInFlight, sourcesInFlight]) {
-        for (const entry of pending.values()) entry.controller.abort(failure(403, "Corpus non autorisé."));
-        pending.clear();
-      }
       for (const [key, cached] of facetCache) {
         if (cached.ids.some((id) => ids.has(id))) facetCache.delete(key);
       }
@@ -1991,11 +1998,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const response = await upstream(`/v0/records/${encodeURIComponent(id)}`);
       if (response.status >= 500) throw failure(503, "Ce document est momentanément indisponible. Réessayez.");
       const record = response.data;
-      if (response.status !== 200 || !(await readable()).includes(record.source?.corpus_id))
+      if ([403, 404].includes(response.status) || record?.withdrawn) recordReads.dropRecord(id);
+      if (response.status !== 200 || record?.withdrawn || !(await readable()).includes(record.source?.corpus_id))
         throw failure(404, "Document introuvable.");
+      const signal = recordReads.signal([record.source.corpus_id]);
       rememberSource(id, record.source);
       const readVersion = async () => {
-        const current = record.current_version_id ? await version(id, record.current_version_id) : null;
+        const current = record.current_version_id ? await version(id, record.current_version_id, signal) : null;
         const reads = await Promise.all(
           (current?.provenance?.source_blob_ids || []).slice(0, MAX_BLOBS).map((blob) =>
             upstream(`/v0/blobs/${encodeURIComponent(blob)}`).catch(() => null),
@@ -2003,7 +2012,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         );
         return { current, blobs: reads.filter((read) => read?.status === 200).map((read) => read.data) };
       };
-      const [{ current, blobs }, info] = await Promise.all([readVersion(), corpus(record.source.corpus_id)]);
+      const [{ current, blobs }, info] = await Promise.all([readVersion(), corpus(record.source.corpus_id, signal)]);
+      signal.throwIfAborted();
       // The current Version heads the history, even one read long ago.
       if (current) history.note(id, current.version_id, current.accepted_at);
       return {

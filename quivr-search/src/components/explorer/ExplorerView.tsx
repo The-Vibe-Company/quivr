@@ -407,7 +407,7 @@ export function ExplorerView({
         try {
           const data = await fetchExplore(picked, predicates, {
             q: state.q, modality: mode,
-            ...(mode === "image" ? { limit: IMAGE_STRIP_LIMIT, profile: "fast" } : { profile }),
+            ...(mode === "image" ? { limit: IMAGE_STRIP_LIMIT, profile: profileModes?.targets.fast } : { profile }),
           }, signal);
           signal.throwIfAborted();
           if (mode === "text") show(data, leadOf(data));

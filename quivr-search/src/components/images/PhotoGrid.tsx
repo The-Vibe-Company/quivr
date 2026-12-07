@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { useEffect, useRef, type CSSProperties } from "react";
 import { Sparkle } from "@phosphor-icons/react";
 import { loadRecord } from "../../lib/recordCache";
 import { APIError } from "../../lib/search";
@@ -38,17 +38,25 @@ export function PhotoGrid({
   onSimilar: (item: ImageItem, blobId: string) => void;
   onUnauthorized: () => void;
 }) {
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelWarm = () => clearTimeout(timer.current);
+  const warm = (item: ImageItem) => {
+    cancelWarm();
+    if ((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData) return;
+    timer.current = setTimeout(() => {
+      void loadRecord(item.record_id, item.version_id).catch((error) => {
+        if (error instanceof APIError && error.status === 401) onUnauthorized();
+      });
+    }, 80);
+  };
+  useEffect(() => () => clearTimeout(timer.current), [items]);
+
   return (
     <ul className="photo-grid" role="list" aria-label={label}>
       {items.map((item, index) => {
         const shape = shapeOf(item);
         const score = formatScore(item.score);
         const meta = [item.source || corpusName(item.corpus_id), formatImageDate(item.created_at)].filter(Boolean);
-        const warm = () => {
-          void loadRecord(item.record_id, item.version_id).catch((error) => {
-            if (error instanceof APIError && error.status === 401) onUnauthorized();
-          });
-        };
         return (
           <li
             key={item.record_id}
@@ -59,8 +67,10 @@ export function PhotoGrid({
               type="button"
               className="photo-open"
               onClick={() => onOpen(index)}
-              onPointerEnter={warm}
-              onFocus={warm}
+              onPointerEnter={() => warm(item)}
+              onPointerLeave={cancelWarm}
+              onFocus={() => warm(item)}
+              onBlur={cancelWarm}
               aria-label={`Ouvrir l’image : ${item.headline}`}
             >
               <img

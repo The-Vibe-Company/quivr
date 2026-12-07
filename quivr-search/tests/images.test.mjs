@@ -1039,9 +1039,11 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
   assert.equal(single.calls.length, 102, "search + refused lookup + 50 record GETs + 50 version GETs");
   assert.deepEqual(batchedSearch.items, singleSearch.items);
 
-  // Warm repeat search hits caches with zero lookup or record/version GETs.
+  // Warm legacy hits recheck live Record access without reading their Versions.
   await batched.images.search({ query: "first", limit: 50 });
-  assert.deepEqual(batched.calls.slice(2), ["POST /v0/search"]);
+  assert.deepEqual(batched.calls.slice(2), ["POST /v0/search", "POST /v0/records/lookup"]);
+  assert.equal(batched.lookups[1].items.length, 50);
+  assert.ok(batched.lookups[1].items.every((item) => !item.version_id));
 
   // 2. Cold feed batches 25 version reads into 1 POST /v0/records/lookup call.
   const feedEngine = makeEngine();
@@ -1068,26 +1070,31 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
 });
 
 
-test("an image page admitted before a scope change cannot hydrate dropped records", async () => {
-  const listing = Promise.withResolvers();
+test("a corpus drop cancels only image pages that include the dropped corpus", async () => {
+  const archive = Promise.withResolvers();
+  const retained = Promise.withResolvers();
   const started = Promise.withResolvers();
   const records = createRecordReads();
-  const calls = [];
+  let upstreamCalls = 0;
   const images = createImages({
-    readable: async () => ["archive"],
+    readable: async () => ["archive", "retained"],
     records,
     upstream: async (path) => {
-      calls.push(path);
-      started.resolve();
-      return listing.promise;
+      if (++upstreamCalls === 2) started.resolve();
+      const ids = new URL(path, "http://fixture").searchParams.get("corpus_ids");
+      assert.ok(ids === "archive" || ids === "retained");
+      return ids === "archive" ? archive.promise : retained.promise;
     },
   });
 
-  const page = images.feed(new URLSearchParams());
+  const droppedPage = images.feed(new URLSearchParams({ corpora: "archive" }));
+  const retainedPage = images.feed(new URLSearchParams({ corpora: "retained" }));
   await started.promise;
-  records.clear();
+  records.dropCorpora(new Set(["archive"]));
   images.dropCorpora(["archive"]);
-  listing.resolve({ status: 200, data: { items: [photoRecord("photo", "archive")] } });
-  await assert.rejects(page, { status: 409 });
-  assert.equal(calls.length, 1, "the dropped listing must not trigger record/version hydration");
+  archive.resolve({ status: 200, data: { items: [photoRecord("photo", "archive")] } });
+  retained.resolve({ status: 200, data: { items: [] } });
+  await assert.rejects(droppedPage, { status: 409 });
+  assert.deepEqual((await retainedPage).corpora, ["retained"]);
+  assert.equal(upstreamCalls, 2, "the dropped listing must not trigger record/version hydration");
 });

@@ -20,8 +20,6 @@
    width from its own shape. */
 .photo-card {
   --row: 220px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 240px;
   position: relative;
   flex: var(--shape, 1.33) 1 calc(var(--shape, 1.33) * var(--row));
   display: flex;
@@ -30,6 +28,10 @@
   min-width: 0;
   max-width: 100%;
   margin: 0;
+}
+.explorer-gallery .photo-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
 }
 .photo-open {
   display: block;

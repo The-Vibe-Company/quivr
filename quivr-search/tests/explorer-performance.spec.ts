@@ -232,6 +232,7 @@ test("Explorer paints with stale counts while the refreshed corpus count is pend
   try {
     await page.goto("/?view=explorer");
     await expect(page.getByText("Port reopens after three-day closure").first()).toBeVisible();
+    await expect(page.getByRole("group", { name: "Corpus" }).getByRole("button", { name: /Archive.*12/ })).toBeVisible();
   } finally {
     stats.release();
   }

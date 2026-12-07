@@ -262,51 +262,67 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
     broadcast("item", item);
   }
   function remove(id) {
+    records.dropRecord(id);
     index?.drop(id);
     if (items.delete(id)) broadcast("remove", { record_id: id });
   }
 
-  const versionOf = (record) => records.versions.get(record.current_version_id);
+  const versionOf = (record) => records.getVersion(record.record_id, record.current_version_id);
 
   async function readVersion(record) {
     const cached = versionOf(record);
     if (cached) return cached;
-    const generation = records.generation();
     const response = await upstream(
       `/v0/records/${encodeURIComponent(record.record_id)}/versions/${encodeURIComponent(record.current_version_id)}`,
     );
     if (response.status === 404) return null;
     if (response.status !== 200) throw failure(response.status, "version read");
-    if (!stopped && generation === records.generation())
-      records.versions.set(record.current_version_id, response.data);
+    if (!stopped)
+      records.setVersion(record.record_id, record.current_version_id, response.data);
     return response.data;
   }
 
   async function prefetchVersions(listed) {
     const absent = new Set();
+    const unresolved = [];
     const wanted = [];
     for (const record of listed) {
+      if (record.withdrawn) records.dropRecord(record.record_id);
       if (record.withdrawn || record.source?.corpus_id !== corpus || !record.current_version_id) continue;
       if (!stopped) records.sources.set(record.record_id, record.source);
       if (items.get(record.record_id)?.version_id !== record.current_version_id &&
-          !records.versions.has(record.current_version_id)) {
+          !versionOf(record)) {
         wanted.push({ record_id: record.record_id, version_id: record.current_version_id });
       }
     }
+    function markAbsent(id) {
+      absent.add(id);
+      records.dropRecord(id);
+    }
+    const signal = records.signal([corpus]);
     await records.lookup(upstream, wanted, (entry, item) => {
-      if (stopped) return;
-      if (item?.record?.source?.corpus_id === corpus && item.version?.version_id === entry.version_id) {
-        records.versions.set(entry.version_id, item.version);
-      } else if (item?.error?.code === "not_found" && !item.error.retryable) {
-        absent.add(entry.record_id);
+      if (item?.record?.withdrawn) {
+        markAbsent(entry.record_id);
+      } else if (item?.record?.source?.corpus_id === corpus && item.version?.version_id === entry.version_id) {
+        records.setVersion(entry.record_id, entry.version_id, item.version);
+      } else if (!item?.record && !item?.error?.retryable &&
+          ["not_found", "forbidden"].includes(item?.error?.code)) {
+        // Combined lookups can report either missing resource with the same error.
+        unresolved.push({ record_id: entry.record_id });
       }
-    });
+    }, undefined, signal);
+    await records.lookup(upstream, unresolved, (entry, item) => {
+      if (item?.record?.withdrawn || (!item?.record && !item?.error?.retryable &&
+          ["not_found", "forbidden"].includes(item?.error?.code))) {
+        markAbsent(entry.record_id);
+      }
+    }, undefined, signal);
     return absent;
   }
 
   async function hydrate(id, receivedAt) {
     const response = await upstream(`/v0/records/${encodeURIComponent(id)}`);
-    if (response.status === 404) return remove(id);
+    if ([403, 404].includes(response.status)) return remove(id);
     if (response.status !== 200) throw failure(response.status, "record read");
     await hydrateListed(response.data, receivedAt);
   }
@@ -315,6 +331,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
     const id = current.record_id;
     if (current.source?.corpus_id !== corpus || current.withdrawn) return remove(id);
     if (!current.current_version_id || stopped) return;
+    records.sources.set(id, current.source);
     const known = items.get(id);
     if (known?.version_id === current.current_version_id) return;
     const version = await readVersion(current);
@@ -356,6 +373,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
       listed.push(...page.items);
       if (!page.next_page_cursor) break;
     }
+    if (stopped) return;
     const absent = await prefetchVersions(listed);
     const queue = listed.filter((record) => !absent.has(record.record_id));
     await Promise.all(
@@ -489,6 +507,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
           record.source?.corpus_id === corpus,
       )
       .map((record, index) => ({ record, index }));
+    if (stopped) throw unlisted(409);
     const absent = await prefetchVersions(queue.map(({ record }) => record));
     await Promise.all(
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
@@ -508,6 +527,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
         }
       }),
     );
+    if (stopped) throw unlisted(409);
     return out.filter(Boolean);
   }
 

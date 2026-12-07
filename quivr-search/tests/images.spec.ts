@@ -157,20 +157,9 @@ test("la galerie signale une page sans image et laisse afficher la suite", async
   await expect(emptyPage).toHaveCount(0);
 });
 
-test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvre la fiche", async ({ page }) => {
+test("the Lightbox reuses hover details, paints the thumbnail first and preloads a neighbor", async ({ page }) => {
   await page.goto("/?view=explorer&modality=image");
   await expect(cards(page)).toHaveCount(3);
-  const shown = await titles(page).allTextContents();
-  expect([...shown].sort()).toEqual(["Basketball court at dusk", "Harbor at dawn", "Morning tram crossing the bridge"]);
-
-  // The first tiles load eagerly and keep their own shape.
-  const first = cards(page).first().locator("img");
-  await expect(first).toHaveAttribute("loading", "eager");
-  await expect(first).toHaveAttribute("fetchpriority", "high");
-  await expect(first).toHaveAttribute("src", /\/parts\/image\/content\?variant=thumbnail$/);
-  await expect.poll(() => first.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
-
-  // The viewer: ←/→ move, Échap closes; the facts come from the record.
   const harbor = cards(page).filter({ hasText: "Harbor at dawn" });
   const details = "**/demo/explore/records/rec_photo";
   const previewPath = "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content";
@@ -205,6 +194,26 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
     releasePreview();
   }
   await expect(viewer.getByRole("img", { name: "Harbor at dawn" })).toHaveAttribute("src", /variant=preview$/);
+});
+
+test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvre la fiche", async ({ page }) => {
+  await page.goto("/?view=explorer&modality=image");
+  await expect(cards(page)).toHaveCount(3);
+  const shown = await titles(page).allTextContents();
+  expect([...shown].sort()).toEqual(["Basketball court at dusk", "Harbor at dawn", "Morning tram crossing the bridge"]);
+
+  // The first tiles load eagerly and keep their own shape.
+  const first = cards(page).first().locator("img");
+  await expect(first).toHaveAttribute("loading", "eager");
+  await expect(first).toHaveAttribute("fetchpriority", "high");
+  await expect(first).toHaveAttribute("src", /\/parts\/image\/content\?variant=thumbnail$/);
+  await expect.poll(() => first.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
+
+  // The viewer: ←/→ move, Échap closes; the facts come from the record.
+  const harbor = cards(page).filter({ hasText: "Harbor at dawn" });
+  await harbor.getByRole("button", { name: "Ouvrir l’image : Harbor at dawn" }).click();
+  const viewer = page.getByRole("dialog", { name: "Harbor at dawn" });
+  await expect(viewer.getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
   const exif = viewer.getByRole("region", { name: "EXIF / IPTC" });
   await expect(exif).toContainText("ExampleCam M5 · 50mm f/1.8");
   await expect(exif).toContainText("50 mm · f/2,8 · 1/250 s · ISO 400");

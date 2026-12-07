@@ -787,6 +787,10 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
 });
 
 test("Tout lance les recherches en parallèle et présente les images dans un rail", async ({ page }) => {
+  engine.options.profiles = [
+    { name: "default", provider: { kind: "engine" } },
+    { name: "deep", provider: { kind: "plugin" } },
+  ];
   // Enough hits to require scrolling inside the rail even on a desktop.
   const original = engine.ws.photos.find((photo) => photo.record_id === "rec_photo")!;
   const extras = Array.from({ length: 15 }, (_, i) => ({
@@ -827,7 +831,7 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
       ["harbor", "wires"], ["harbor", "wires"],
     ]);
     const imageRequest = requests.find((params) => params.get("modality") === "image");
-    expect(imageRequest?.get("profile")).toBe("fast");
+    expect(imageRequest?.get("profile")).toBe("default");
     expect(imageRequest?.get("limit")).toBe("16");
     await expect(strip.locator("[aria-busy=true]")).toBeVisible();
     await expect(headlines(page).filter({ hasText: "Harbor at dawn" })).toHaveCount(0);

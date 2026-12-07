@@ -2767,6 +2767,7 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
   const unauth = await fetch(`${base}/demo/explore/records/rec_demo/versions/ver_rec_demo/parts/image/content`);
   assert.equal(unauth.status, 401);
   assert.equal(unauth.headers.get("cache-control"), "no-store");
+  assert.equal(unauth.headers.get("clear-site-data"), null);
   assert.deepEqual(
     seen.slice(beforeUnauth).filter((c) => c.path.startsWith("/v0/records/")),
     [],
@@ -2820,7 +2821,9 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
   assert.equal((await fetch(extraThumb, { headers: { Cookie: cookie } })).status, 404,
     "a cached thumbnail cannot disclose a version that the engine has since quarantined");
   quarantine = false;
-  await (await fetch(extraThumb, { headers: { Cookie: cookie } })).arrayBuffer();
+  const refilled = await fetch(extraThumb, { headers: { Cookie: cookie } });
+  assert.equal(refilled.status, 200);
+  await refilled.arrayBuffer();
 
   // 3. Upstream 503 during record authorization returns 503 with Cache-Control: no-store.
   const flaky = await fetch(`${base}/demo/explore/records/rec_flaky/versions/ver_1/parts/image/content`, {

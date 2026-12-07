@@ -66,7 +66,7 @@ test("ordinary confirmations serve stale state while an explicit check awaits ev
   });
 
   await corpora.ready();
-  t.mock.timers.tick(29_999);
+  t.mock.timers.tick(24_999);
   assert.equal(await corpora.confirm(), true);
   assert.equal(checks, 0);
   t.mock.timers.tick(1);
@@ -74,9 +74,34 @@ test("ordinary confirmations serve stale state while an explicit check awaits ev
   assert.equal(await corpora.confirm(), true);
   assert.equal(checks, 1);
   assert.deepEqual(dropped, []);
-  const fresh = corpora.confirm({ fresh: true });
+  t.mock.timers.tick(5_000);
+  const fresh = corpora.confirm();
   resolve({ status: 404 });
   assert.equal(await fresh, false);
   assert.equal(corpora.demo(), undefined);
   assert.deepEqual(dropped, ["demo"]);
+});
+
+
+test("an expired confirmation preserves the corpus on errors and retries after backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const dropped = [];
+  const statuses = [403, 409, 503, 200];
+  const corpora = demoCorpora({
+    onDropped: (ids) => dropped.push(...ids),
+    upstream: async (path, method) => method === "POST"
+      ? { status: 201, data: { corpus_id: "demo" } }
+      : { status: statuses.shift() },
+  });
+  await corpora.ready();
+  t.mock.timers.tick(30_000);
+  for (const remaining of [3, 2, 1]) {
+    await assert.rejects(corpora.confirm(), { status: 503 });
+    assert.equal(corpora.demo(), "demo");
+    await assert.rejects(corpora.confirm(), { status: 503 });
+    assert.equal(statuses.length, remaining);
+    t.mock.timers.tick(2000);
+  }
+  assert.deepEqual(dropped, []);
+  assert.equal(await corpora.confirm(), true);
 });

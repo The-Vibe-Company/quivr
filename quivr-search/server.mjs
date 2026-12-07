@@ -53,9 +53,10 @@ const corpora = demoCorpora({
   configured: process.env.QUIVR_DEMO_CORPORA,
   onDropped: (ids) => {
     const dropped = new Set(ids);
-    recordReads.clear();
-    thumbnails.clear();
-    thumbnailBytes = 0;
+    recordReads.dropCorpora(dropped);
+    for (const [key, entry] of thumbnails) {
+      if (dropped.has(entry.corpusId)) evictThumbnail(key);
+    }
     explorer.dropCorpora(dropped);
     images.dropCorpora(dropped);
     for (const id of ids) {
@@ -357,9 +358,9 @@ function evictThumbnail(key) {
   thumbnails.delete(key);
 }
 
-function rememberThumbnail(key, head, bytes, upstreamTag) {
+function rememberThumbnail(key, head, bytes, upstreamTag, corpusId) {
   evictThumbnail(key);
-  thumbnails.set(key, { head, bytes, upstreamTag });
+  thumbnails.set(key, { head, bytes, upstreamTag, corpusId });
   thumbnailBytes += bytes.length;
   while (thumbnailBytes > MAX_THUMBNAIL_CACHE_BYTES || thumbnails.size > MAX_THUMBNAILS) {
     evictThumbnail(thumbnails.keys().next().value);
@@ -957,7 +958,7 @@ async function authorizeRecordCorpus(id, signal) {
       if (allowed.includes(cached.corpusId)) {
         recordCorpora.delete(id);
         recordCorpora.set(id, cached);
-        return { status: 200, generation: recordReads.generation() };
+        return { status: 200, corpusId: cached.corpusId, scope: recordReads.signal([cached.corpusId]) };
       }
       // Cached corpus is no longer in readable(): evict and fail closed.
       recordCorpora.delete(id);
@@ -968,10 +969,13 @@ async function authorizeRecordCorpus(id, signal) {
   const record = await fetchRecordCorpus(id, signal);
   if (record.status >= 500) return record;
   const corpusId = record.data?.source?.corpus_id;
-  if (record.status !== 200 || !corpusId || !(await readable()).includes(corpusId))
+  if (record.status !== 200 || record.data?.withdrawn || !corpusId || !(await readable()).includes(corpusId)) {
+    recordReads.dropRecord(id);
+    recordCorpora.delete(id);
     throw fail(404, "Document introuvable.");
+  }
   rememberRecordCorpus(id, corpusId);
-  return { ...record, generation: recordReads.generation() };
+  return { ...record, corpusId, scope: recordReads.signal([corpusId]) };
 }
 
 async function authorizeRecord(id, signal) {
@@ -984,8 +988,11 @@ async function authorizeRecord(id, signal) {
   );
   if (record.status >= 500) return record;
   const corpusId = record.data?.source?.corpus_id;
-  if (record.status !== 200 || !corpusId || !(await readable()).includes(corpusId))
+  if (record.status !== 200 || record.data?.withdrawn || !corpusId || !(await readable()).includes(corpusId)) {
+    recordReads.dropRecord(id);
+    recordCorpora.delete(id);
     throw fail(404, "Document introuvable.");
+  }
   rememberRecordCorpus(id, corpusId);
   return record;
 }
@@ -1175,7 +1182,7 @@ async function handle(req, res) {
     ) {
       if (!authenticated(req))
         throw fail(401, "Ouvrez la démo pour continuer.");
-      // Ordinary requests can use the confirmed corpus while it revalidates.
+      // Ordinary requests refresh near expiry and wait once the check expires.
       // Session always waits for the latest check.
       await corpora.confirm({ fresh: path === "/demo/session" });
       const id = await corpora.ready();
@@ -1292,18 +1299,18 @@ async function handle(req, res) {
             ? req.headers["if-none-match"]
             : undefined;
         const cacheKey = variant === "thumbnail" ? JSON.stringify([recordId, versionId, partKey, variant]) : null;
-        const generation = authorized.generation;
-        if (generation !== recordReads.generation()) throw fail(404, "Document introuvable.");
+        const scope = authorized.scope;
+        const signal = AbortSignal.any([left.signal, scope]);
         const cached = cacheKey && thumbnails.get(cacheKey);
         // The bytes are immutable, but the engine still checks withdrawal,
         // version quarantine and finer-grained authorization before its 304.
         const upstreamRes = await upstreamStream(upstreamPath, {
           ifNoneMatch: cached?.upstreamTag ?? ifNoneMatch,
-          signal: left.signal,
+          signal,
         });
         if (upstreamRes.status === 304) {
           await upstreamRes.body?.cancel();
-          if (generation !== recordReads.generation()) throw fail(404, "Document introuvable.");
+          if (scope.aborted) throw fail(404, "Document introuvable.");
           if (cached) {
             if (thumbnails.get(cacheKey) === cached) {
               thumbnails.delete(cacheKey);
@@ -1341,7 +1348,7 @@ async function handle(req, res) {
             "Ce contenu est momentanément indisponible. Réessayez.",
           );
         }
-        if (generation !== recordReads.generation()) {
+        if (scope.aborted) {
           await upstreamRes.body?.cancel();
           throw fail(404, "Document introuvable.");
         }
@@ -1386,12 +1393,12 @@ async function handle(req, res) {
               else if (chunks.length) chunks.length = 0;
               yield chunk;
             }
-            if (chunks.length && generation === recordReads.generation()) {
+            if (chunks.length && !scope.aborted) {
               const bytes = Buffer.concat(chunks, size);
               rememberThumbnail(cacheKey, {
                 ...head,
                 "Content-Length": bytes.length,
-              }, bytes, etag);
+              }, bytes, etag, authorized.corpusId);
             }
           }, res);
         } else {
@@ -1550,7 +1557,7 @@ async function handle(req, res) {
             ? await authorizeRecordCorpus(record[1])
             : await authorizeRecord(record[1]);
           if (record[2] && response.status === 200) {
-            response = await upstream(path);
+            response = await upstream(path, "GET", undefined, 8000, response.scope);
             // A Version read here joins the Record's history in the Explorer.
             if (response.status === 200)
               history.note(record[1], response.data.version_id, response.data.accepted_at);
@@ -1612,7 +1619,6 @@ async function handle(req, res) {
   } catch (error) {
     if (res.headersSent || res.destroyed) return void res.destroy();
     const status = error.status || 503;
-    if (status === 401) res.setHeader("Clear-Site-Data", '"cache"');
     await send(res, status, {
       code:
         error.status && error.code

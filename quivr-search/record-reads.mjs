@@ -21,28 +21,52 @@ class Recent extends Map {
 export function createRecordReads() {
   const versions = new Recent();
   const sources = new Recent();
-  let generation = 0;
-  let scope = new AbortController();
+  const scopes = new Map();
   let lookupUnsupportedUntil = 0;
 
+  function scopeOf(id) {
+    if (!scopes.has(id)) scopes.set(id, new AbortController());
+    return scopes.get(id).signal;
+  }
+
   return {
-    versions,
     sources,
-    generation: () => generation,
-    signal: (signal) => signal ? AbortSignal.any([signal, scope.signal]) : scope.signal,
-    clear() {
-      generation++;
-      const previous = scope;
-      scope = new AbortController();
-      versions.clear();
-      sources.clear();
-      previous.abort(Object.assign(new Error("La liste des corpus a changé. Réessayez."), { status: 409 }));
+    getVersion(recordId, versionId) {
+      const entry = versions.get(versionId);
+      return entry?.recordId === recordId ? entry.data : undefined;
+    },
+    setVersion(recordId, versionId, data) {
+      const corpusId = sources.get(recordId)?.corpus_id;
+      if (corpusId) versions.set(versionId, { recordId, corpusId, data });
+    },
+    dropRecord(recordId) {
+      sources.delete(recordId);
+      for (const [id, entry] of versions) {
+        if (entry.recordId === recordId) versions.delete(id);
+      }
+    },
+    signal(ids, signal) {
+      const signals = ids.map(scopeOf);
+      if (signal) signals.push(signal);
+      return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+    },
+    dropCorpora(ids) {
+      for (const [id, source] of sources) {
+        if (ids.has(source.corpus_id)) sources.delete(id);
+      }
+      for (const [id, entry] of versions) {
+        if (ids.has(entry.corpusId)) versions.delete(id);
+      }
+      for (const id of ids) {
+        const scope = scopes.get(id);
+        scopes.delete(id);
+        scope?.abort(Object.assign(new Error("La liste des corpus a changé. Réessayez."), { status: 409 }));
+      }
     },
     // Retry slices individually on older engines or if a lookup cannot answer.
     async lookup(upstream, wanted, accept, timeout, signal) {
       signal?.throwIfAborted();
       if (!wanted.length || Date.now() < lookupUnsupportedUntil) return;
-      const started = generation;
       for (let at = 0; at < wanted.length; at += LOOKUP_LIMIT) {
         const items = wanted.slice(at, at + LOOKUP_LIMIT);
         let response;
@@ -53,7 +77,6 @@ export function createRecordReads() {
           return;
         }
         signal?.throwIfAborted();
-        if (generation !== started) return;
         const answers = response.data?.items;
         if ([404, 405, 501].includes(response.status) ||
             (response.status === 200 && (!Array.isArray(answers) || answers.length !== items.length))) {

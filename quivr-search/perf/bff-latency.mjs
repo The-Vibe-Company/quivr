@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import http from "node:http";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
 import { brotliCompressSync, constants } from "node:zlib";
 
 const records = Array.from({ length: 48 }, (_, i) => ({
@@ -67,14 +69,33 @@ const core = http.createServer(async (req, res) => {
 core.listen(0, "127.0.0.1");
 await once(core, "listening");
 const demo = spawn(process.execPath, ["server.mjs"], {
-  cwd: resolve(process.argv[2] ?? "quivr-search"),
+  cwd: process.argv[2] ? resolve(process.argv[2]) : fileURLToPath(new URL("../", import.meta.url)),
   env: { QUIVR_API_URL: `http://127.0.0.1:${core.address().port}`, QUIVR_API_KEY: "fixture", DEMO_PASSWORD: "", QUIVR_DEMO_CORPORA: "", HOST: "127.0.0.1", PORT: "0" },
   stdio: ["ignore", "pipe", "inherit"],
 });
-const median = (values) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)].toFixed(3);
+function median(values) {
+  values.sort((a, b) => a - b);
+  const middle = Math.floor(values.length / 2);
+  const value = values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+  return Math.round(value * 1000) / 1000;
+}
+async function listeningURL() {
+  const lines = createInterface({ input: demo.stdout, crlfDelay: Infinity });
+  const timeout = setTimeout(() => lines.close(), 5_000);
+  try {
+    for await (const line of lines) {
+      const address = /^Quivr demo listening on (127\.0\.0\.1:\d+)$/.exec(line)?.[1];
+      if (address) return `http://${address}`;
+    }
+    throw new Error("Demo exited or timed out before announcing its listening address");
+  } finally {
+    clearTimeout(timeout);
+    lines.close();
+  }
+}
+
 try {
-  const [output] = await once(demo.stdout, "data", { signal: AbortSignal.timeout(5_000) });
-  const base = "http://" + String(output).match(/127\.0\.0\.1:\d+/)[0];
+  const base = await listeningURL();
   async function request(path, options, expectedItems) {
     routes.length = 0;
     storageReads = 0;
@@ -130,8 +151,8 @@ try {
     brotli_q5_bytes: compress(5).length, brotli_q2_bytes: compress(2).length,
     thumbnail_cold_ms: median(cold.map((sample) => sample.ms)),
     thumbnail_warm_ms: median(warm.map((sample) => sample.ms)),
-    thumbnail_warm_core_calls: Number(median(warm.map((sample) => sample.calls))),
-    thumbnail_warm_storage_reads: Number(median(warm.map((sample) => sample.storageReads))),
+    thumbnail_warm_core_calls: median(warm.map((sample) => sample.calls)),
+    thumbnail_warm_storage_reads: median(warm.map((sample) => sample.storageReads)),
   }, null, 2));
 } finally {
   if (demo.exitCode === null && demo.signalCode === null) {
