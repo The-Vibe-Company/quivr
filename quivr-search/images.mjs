@@ -133,7 +133,7 @@ const newestFirst = (a, b) => {
   );
 };
 
-const toImageItem = (record, version) => {
+const toImageItem = (record, version, preferredHeadline) => {
   const described = describe(record, version, version.accepted_at);
   const media = normalizeMedia(described.media);
   if (!media) return null;
@@ -153,6 +153,7 @@ const toImageItem = (record, version) => {
   );
 
   const headline =
+    preferredHeadline ||
     nonEmpty(meta?.headline) ||
     nonEmpty(meta?.title) ||
     nonEmpty(described.title) ||
@@ -1029,7 +1030,7 @@ export function createImages({ upstream, readable, history, records = createReco
         const hitMedia = normalizeMedia(hit.media);
         const metadata = hit.common_metadata;
         const hitHeadline = nonEmpty(hit.headline) || nonEmpty(hit.title) || nonEmpty(metadata?.title);
-        const hitCaption = nonEmpty(hit.caption) || nonEmpty(metadata?.caption);
+        const hitCaption = nonEmpty(hit.caption) || nonEmpty(metadata?.caption) || nonEmpty(hit.excerpt?.text);
         const hitCorpus = nonEmpty(hit.source?.corpus_id ?? hit.corpus_id);
         const namespace = nonEmpty(hit.source?.namespace) || nonEmpty(hit.source) || nonEmpty(hit.namespace);
         const sourceName = nonEmpty(metadata?.source) || namespace;
@@ -1040,8 +1041,8 @@ export function createImages({ upstream, readable, history, records = createReco
         const rank = finiteNumber(hit.rank) ?? index + 1;
         const explanation = nonEmpty(hit.explanation);
 
-        // An excerpt may be a passage. Read the Version for a missing title
-        // or caption, and never store the compact hit as a complete Version.
+        // Read the full Version when the hit lacks display text. The
+        // Lightbox always reads canonical captions and metadata separately.
         if (hitMedia && hitHeadline && hitCorpus && hitCaption && hitCaption !== hitHeadline) {
           enriched[index] = {
             record_id: hit.record_id,
@@ -1101,6 +1102,7 @@ export function createImages({ upstream, readable, history, records = createReco
               current_version_id: hit.version_id,
             },
             versionData,
+            hitHeadline,
           );
           const mergedMedia = hitMedia
             ? { ...(base?.media || {}), ...hitMedia }
@@ -1132,14 +1134,13 @@ export function createImages({ upstream, readable, history, records = createReco
 
         // Last resort: core hydrated hit.media even if the version fetch missed.
         if (hitMedia) {
-          const caption = hitCaption || nonEmpty(hit.excerpt?.text);
-          const headline = hitHeadline || caption || hit.record_id;
+          const headline = hitHeadline || hitCaption || hit.record_id;
           enriched[index] = {
             record_id: hit.record_id,
             version_id: hit.version_id,
             corpus_id: hitCorpus || source?.corpus_id || "",
             headline,
-            caption: caption && caption !== headline ? caption : "",
+            caption: hitCaption && hitCaption !== headline ? hitCaption : "",
             source: sourceName || nonEmpty(source?.namespace),
             created_at: createdAt,
             media: hitMedia,

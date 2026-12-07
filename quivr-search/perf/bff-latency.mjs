@@ -62,12 +62,12 @@ core.listen(0, "127.0.0.1");
 await once(core, "listening");
 const demo = spawn(process.execPath, ["server.mjs"], {
   cwd: resolve(process.argv[2] ?? "quivr-search"),
-  env: { ...process.env, QUIVR_API_URL: `http://127.0.0.1:${core.address().port}`, QUIVR_API_KEY: "fixture", DEMO_PASSWORD: "", QUIVR_DEMO_CORPORA: "", HOST: "127.0.0.1", PORT: "0" },
+  env: { QUIVR_API_URL: `http://127.0.0.1:${core.address().port}`, QUIVR_API_KEY: "fixture", DEMO_PASSWORD: "", QUIVR_DEMO_CORPORA: "", HOST: "127.0.0.1", PORT: "0" },
   stdio: ["ignore", "pipe", "inherit"],
 });
 const median = (values) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)].toFixed(3);
 try {
-  const [output] = await once(demo.stdout, "data");
+  const [output] = await once(demo.stdout, "data", { signal: AbortSignal.timeout(5_000) });
   const base = "http://" + String(output).match(/127\.0\.0\.1:\d+/)[0];
   async function request(path, options, expectedItems) {
     routes.length = 0;
@@ -95,9 +95,12 @@ try {
     cold.push(await request(path));
     warm.push(await request(path));
   }
-  const payload = Buffer.from(JSON.stringify(Array.from({ length: 1750 }, (_, i) => ({
-    id: i, title: "A publication from the archive", body: `The page includes a photo and an accompanying caption ${i * 3497}.`,
-  }))));
+  const hits = Array.from({ length: 1600 }, (_, i) => ({
+    id: i, title: "A publication from the archive",
+    body: `The page includes a photo and an accompanying caption ${i * 3497}.`,
+  }));
+  const raw = JSON.stringify({ hits, note: "" });
+  const payload = Buffer.from(JSON.stringify({ hits, note: " ".repeat(200_000 - raw.length) }));
   const compress = (quality) => brotliCompressSync(payload, { params: {
     [constants.BROTLI_PARAM_QUALITY]: quality,
     [constants.BROTLI_PARAM_SIZE_HINT]: payload.length,
@@ -123,8 +126,11 @@ try {
     thumbnail_warm_core_calls: median(warm.map((sample) => sample.calls)),
   }, null, 2));
 } finally {
-  demo.kill();
+  if (demo.exitCode === null && demo.signalCode === null) {
+    const exited = once(demo, "exit");
+    demo.kill();
+    await exited;
+  }
   core.closeAllConnections();
   core.close();
-  await once(demo, "exit");
 }

@@ -1472,7 +1472,7 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
   };
 
   // The corpora read, with the common fields and each one's filterable own fields.
-  const listed = (await get("/demo/corpora")).data.items;
+  const listed = (await get("/demo/corpora?counts=wait")).data.items;
   assert.deepEqual(listed.map((c) => [c.corpus_id, c.name, c.demo]), [["demo", "Espace démo", true], ["wires", "Dépêches", false]]);
   assert.ok(listed[1].common.some((f) => f.name === "metadata.language"));
   assert.deepEqual(listed[1].own.map((f) => f.name), ["desk"]);
@@ -1941,13 +1941,13 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   const expectedCsp =
     "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-  // Default variant is thumbnail; safe raster image is served inline with strict CSP, ETag, and private immutable caching.
+  // The default thumbnail is served inline with strict CSP and a weak validator.
   const thumb = await fetch(`${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content`);
   assert.equal(thumb.status, 200);
   assert.equal(thumb.headers.get("content-type"), "image/jpeg");
   assert.equal(thumb.headers.get("content-disposition"), "inline");
-  assert.equal(thumb.headers.get("etag"), '"thumb-sha256"');
-  assert.equal(thumb.headers.get("cache-control"), "private, max-age=86400, immutable");
+  assert.equal(thumb.headers.get("etag"), 'W/"thumb-sha256"');
+  assert.equal(thumb.headers.get("cache-control"), "private, no-cache");
   assert.equal(thumb.headers.get("x-content-type-options"), "nosniff");
   assert.equal(thumb.headers.get("content-security-policy"), expectedCsp);
   assert.deepEqual(Buffer.from(await thumb.arrayBuffer()), thumbBytes);
@@ -1955,19 +1955,19 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   assert.equal(thumbCall.url, "/v0/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail");
   assert.equal(thumbCall.auth, "Bearer fixture-server-key");
 
-  // If-None-Match is forwarded (exact and multi-value weak validators) and yields 304 Not Modified.
+  // Once authorized, exact and multi-value weak validators use local bytes.
   for (const validator of ['"thumb-sha256"', '"other-sha256", W/"thumb-sha256"']) {
     const notModified = await fetch(
       `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail`,
       { headers: { "If-None-Match": validator } },
     );
     assert.equal(notModified.status, 304, validator);
-    assert.equal(notModified.headers.get("etag"), '"thumb-sha256"', validator);
-    assert.equal(notModified.headers.get("cache-control"), "private, max-age=86400, immutable", validator);
+    assert.equal(notModified.headers.get("etag"), 'W/"thumb-sha256"', validator);
+    assert.equal(notModified.headers.get("cache-control"), "private, no-cache", validator);
     assert.equal(notModified.headers.get("x-content-type-options"), "nosniff", validator);
     assert.equal(notModified.headers.get("content-security-policy"), expectedCsp, validator);
     assert.equal((await notModified.arrayBuffer()).byteLength, 0, validator);
-    assert.equal(seen.at(-1).ifNoneMatch, validator);
+    assert.equal(seen.filter((call) => call.url.includes("/parts/image/content")).length, 1);
   }
 
   // Encoded Part keys containing characters outside \w.- (e.g. colons) decode and proxy cleanly.
@@ -1988,7 +1988,7 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   assert.equal(orig.status, 200);
   assert.equal(orig.headers.get("content-type"), "image/png");
   assert.equal(orig.headers.get("content-disposition"), "inline");
-  assert.equal(orig.headers.get("cache-control"), "private, max-age=86400, immutable");
+  assert.equal(orig.headers.get("cache-control"), "private, no-cache");
   assert.equal(orig.headers.get("content-length"), String(largeOriginal.length));
   assert.deepEqual(Buffer.from(await orig.arrayBuffer()), largeOriginal);
 
@@ -2780,7 +2780,7 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
       headers: { Cookie: cookie },
     });
     assert.equal(res.status, 200, id);
-    assert.equal(res.headers.get("cache-control"), "private, max-age=86400, immutable", id);
+    assert.equal(res.headers.get("cache-control"), "private, no-cache", id);
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), thumbBytes);
   }
   const thumbCalls = seen.slice(beforeThumbs);
@@ -2794,6 +2794,14 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
     2,
   );
 
+  const extraThumb = `${base}/demo/explore/records/rec_extra/versions/ver_rec_extra/parts/image/content`;
+  const beforeWarm = seen.length;
+  const warm = await fetch(extraThumb, { headers: { Cookie: cookie } });
+  assert.deepEqual(Buffer.from(await warm.arrayBuffer()), thumbBytes);
+  assert.equal(seen.length, beforeWarm, "a warm thumbnail reuses the authorized bytes");
+  assert.equal((await fetch(extraThumb)).status, 401, "cached bytes still require a session");
+  assert.equal(seen.length, beforeWarm);
+
   // 3. Upstream 503 during record authorization returns 503 with Cache-Control: no-store.
   const flaky = await fetch(`${base}/demo/explore/records/rec_flaky/versions/ver_1/parts/image/content`, {
     headers: { Cookie: cookie },
@@ -2804,7 +2812,7 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
   // 4. Dropping "extra" from readable() immediately revokes cached auth and fails closed (404, no-store).
   extraReadable = false;
   const cached = await fetch(`${base}/demo/corpora`, { headers: { Cookie: cookie } });
-  assert.equal(cached.headers.get("cache-control"), "private, max-age=30, stale-while-revalidate=60");
+  assert.equal(cached.headers.get("cache-control"), "private, no-cache");
   assert.match(cached.headers.get("vary"), /Cookie/i);
   const refreshed = await fetch(`${base}/demo/corpora?fresh=1`, { headers: { Cookie: cookie } });
   assert.equal(refreshed.status, 200);
@@ -2819,4 +2827,13 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
     seen.slice(beforeRevoked).every((c) => !c.path.includes("/parts/")),
     "revoked corpus record must fail closed without fetching part content",
   );
+
+  extraReadable = true;
+  assert.equal((await fetch(`${base}/demo/corpora?fresh=1`, { headers: { Cookie: cookie } })).status, 200);
+  const beforeRestored = seen.length;
+  const restored = await fetch(extraThumb, { headers: { Cookie: cookie } });
+  assert.equal(restored.status, 200);
+  assert.deepEqual(Buffer.from(await restored.arrayBuffer()), thumbBytes);
+  assert.equal(seen.slice(beforeRestored).filter((c) => c.path.includes("/parts/")).length, 1,
+    "restoring the corpus must fetch its thumbnail again");
 });

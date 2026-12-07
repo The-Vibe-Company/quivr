@@ -937,7 +937,7 @@ async function authorizeRecordCorpus(id, signal) {
       if (allowed.includes(cached.corpusId)) {
         recordCorpora.delete(id);
         recordCorpora.set(id, cached);
-        return { status: 200 };
+        return { status: 200, generation: recordReads.generation() };
       }
       // Cached corpus is no longer in readable(): evict and fail closed.
       recordCorpora.delete(id);
@@ -951,7 +951,7 @@ async function authorizeRecordCorpus(id, signal) {
   if (record.status !== 200 || !corpusId || !(await readable()).includes(corpusId))
     throw fail(404, "Document introuvable.");
   rememberRecordCorpus(id, corpusId);
-  return record;
+  return { ...record, generation: recordReads.generation() };
 }
 
 async function authorizeRecord(id, signal) {
@@ -1272,7 +1272,8 @@ async function handle(req, res) {
             ? req.headers["if-none-match"]
             : undefined;
         const cacheKey = variant === "thumbnail" ? JSON.stringify([recordId, versionId, partKey, variant]) : null;
-        const generation = recordReads.generation();
+        const generation = authorized.generation;
+        if (generation !== recordReads.generation()) throw fail(404, "Document introuvable.");
         const cached = cacheKey && thumbnails.get(cacheKey);
         if (cached) {
           thumbnails.delete(cacheKey);
@@ -1585,6 +1586,7 @@ async function handle(req, res) {
   } catch (error) {
     if (res.headersSent || res.destroyed) return void res.destroy();
     const status = error.status || 503;
+    if (status === 401) res.setHeader("Clear-Site-Data", '"cache"');
     await send(res, status, {
       code:
         error.status && error.code

@@ -110,8 +110,8 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
   assert.deepEqual(ok.searches[1].body.corpus_ids, ["corpus_a", "corpus_b"]);
   assert.deepEqual(ok.searches[1].body.filter, { metadata: [filter] });
   assert.equal(ok.searches[1].signal, signal);
-  assert.ok(ok.searches[0].timeout > 19000 && ok.searches[0].timeout <= 20000);
-  assert.ok(ok.searches[1].timeout > 19000 && ok.searches[1].timeout <= 20000);
+  assert.ok(ok.searches[0].timeout > 34000 && ok.searches[0].timeout <= 35000);
+  assert.ok(ok.searches[1].timeout > 34000 && ok.searches[1].timeout <= 35000);
   assert.deepEqual(page.items.map((i) => i.record_id ?? i.record?.record_id), ["rec-1"]);
   // A corpus the filter excluded was not searched, so it is not marked degraded.
   assert.deepEqual(page.retrieval_profile.degraded, [{ reason: "vectors_unavailable", corpus_ids: ["corpus_a"] }]);
@@ -631,8 +631,8 @@ const rows = (prefix, n, day) =>
 const imageOnly = JSON.stringify([{ field: "metadata.source_type", any_of: ["image"] }]);
 const idsOf = (page) => page.items.map((i) => i.record_id ?? i.record?.record_id);
 
-test("Explorer reads the engine within the raised bounds: 20 s for a search, 15 s for a page, a Record, a Version or a corpus", async () => {
-  assert.equal(SEARCH_TIMEOUT_MS, 20000);
+test("Explorer reads the engine within the raised bounds: 35 s for a search, 15 s for a page, a Record, a Version or a corpus", async () => {
+  assert.equal(SEARCH_TIMEOUT_MS, 35000);
   assert.equal(READ_TIMEOUT_MS, 15000);
   const calls = [];
   const explorer = createExplorer({
@@ -645,7 +645,7 @@ test("Explorer reads the engine within the raised bounds: 20 s for a search, 15 
   await explorer.page(new URLSearchParams());
   const timeouts = (match) => calls.filter((c) => match(c.path)).map((c) => c.timeout);
   const within = (list, bound) => list.length > 0 && list.every((ms) => ms > bound - 1000 && ms <= bound);
-  assert.ok(within(timeouts((p) => p === "/v0/search"), 20000));
+  assert.ok(within(timeouts((p) => p === "/v0/search"), 35000));
   assert.ok(within(timeouts((p) => p.startsWith("/v0/records?")), 15000));
   assert.ok(within(timeouts((p) => /^\/v0\/records\/[^/?]+$/.test(p)), 15000));
   assert.ok(within(timeouts((p) => p.includes("/versions/")), 15000));
@@ -769,7 +769,7 @@ test("Explorer search leaves out a corpus that refuses the modality filter", asy
   const searched = calls.filter((c) => c.path === "/v0/search").map((c) => c.body.corpus_ids.join(","));
   assert.deepEqual(searched.at(-1), "img_a,img_b");
   assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.body.profile === "fast"));
-  assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.timeout > 0 && c.timeout <= 20000));
+  assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.timeout > 0 && c.timeout <= 35000));
 
   // A transport timeout on one corpus during search fan-out excludes it as unavailable
   // while still returning hits from healthy corpora; if none answer, returns 503.
@@ -2338,4 +2338,48 @@ test("image search hit without inline title or text prefetches Version and prefe
     "Performers in colorful dresses dance in the town square during the festival.",
   );
   assert.deepEqual(page.items[0].metadata["metadata.author"], ["Sam Photographer"]);
+});
+
+test("corpus counts and image capability refresh without blocking the corpus picker", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  let count = Promise.withResolvers();
+  let countCalls = 0;
+  const explorer = createExplorer({
+    readable: async () => ["text"],
+    demo: () => "text",
+    upstream: async (path) => {
+      const url = new URL(path, "http://fixture");
+      if (url.pathname === "/v0/records/count") {
+        countCalls++;
+        return count.promise;
+      }
+      if (url.pathname === "/v0/records") {
+        assert.equal(url.searchParams.get("limit"), "1");
+        assert.equal(url.searchParams.get("modality"), "image");
+        return { status: 200, data: { items: [] } };
+      }
+      assert.equal(path, "/v0/corpora/text");
+      return { status: 200, data: { name: "Text archive" } };
+    },
+  });
+  assert.equal((await explorer.corpora()).items[0].documents, undefined);
+  const initial = explorer.corpora({ waitForCounts: true });
+  count.resolve({ status: 200, data: { count: 12 } });
+  const [first] = (await initial).items;
+  assert.equal(first.documents, 12);
+  assert.equal(first.has_images, false);
+
+  t.mock.timers.tick(60_000);
+  count = Promise.withResolvers();
+  const [stale] = (await explorer.corpora()).items;
+  assert.equal(stale.documents, 12);
+  const pending = explorer.corpora({ waitForCounts: true });
+  count.resolve({ status: 200, data: { count: 15 } });
+  assert.equal((await pending).items[0].documents, 15);
+  assert.equal(countCalls, 2);
+
+  explorer.dropCorpora(new Set(["text"]));
+  count = Promise.withResolvers();
+  assert.equal((await explorer.corpora()).items[0].documents, undefined);
+  count.resolve({ status: 200, data: { count: 8 } });
 });

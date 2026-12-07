@@ -211,6 +211,7 @@ test("POST /demo/images/search Text->Image sends modalities without include_medi
 
 test("POST /demo/images/search uses hydrated hit.media without include_media or extra version reads", async () => {
   let versionCalls = 0;
+  let hasCaption = true;
   const images = createImages({
     readable: async () => ["wires"],
     upstream: async (path, method, body) => {
@@ -226,10 +227,12 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
               {
                 record_id: "rec_match",
                 version_id: "ver_match",
-                corpus_id: "wires",
-                headline: "Similar harbor view",
-                caption: "Mooring lines in morning mist",
-                source: "Photo Pool",
+                source: { corpus_id: "wires", namespace: "Photo Pool" },
+                title: "Similar harbor view",
+                common_metadata: {
+                  caption: hasCaption ? "Mooring lines in morning mist" : undefined,
+                  published_at: "2030-01-02T00:00:00Z",
+                },
                 rank: 1,
                 score: 0.94,
                 modality: "image",
@@ -248,7 +251,21 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
         };
       }
       versionCalls++;
-      return { status: 404, data: {} };
+      assert.equal(path, "/v0/records/lookup");
+      return {
+        status: 200,
+        data: {
+          items: [{
+            version: {
+              version_id: "ver_match",
+              manifest: { parts: [
+                { key: "image", role: "image", content: { kind: "blob", blob_id: "blob_match", media_type: "image/jpeg" } },
+                { key: "caption", role: "caption", content: { kind: "text", text: "Full caption from the immutable version." } },
+              ] },
+            },
+          }],
+        },
+      };
     },
   });
 
@@ -260,7 +277,16 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
   assert.equal("thumbnail_url" in data.items[0].media, false);
   assert.equal("thumbnail_expires_at" in data.items[0].media, false);
   assert.equal(data.items[0].score, 0.94);
+  assert.equal(data.items[0].corpus_id, "wires");
+  assert.equal(data.items[0].source, "Photo Pool");
+  assert.equal(data.items[0].created_at, "2030-01-02T00:00:00Z");
+  assert.equal(data.items[0].caption, "Mooring lines in morning mist");
   assert.equal(data.timing.phases.encode, 35);
+
+  hasCaption = false;
+  const partial = await images.search({ query_blob_id: "blob_seed" });
+  assert.equal(versionCalls, 1);
+  assert.equal(partial.data.items[0].caption, "Full caption from the immutable version.");
 });
 
 test("GET /demo/images/feed legacy fallback pages past text-heavy pages and merges excluded corpora newest-first", async () => {
