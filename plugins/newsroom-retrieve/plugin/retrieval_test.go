@@ -143,6 +143,7 @@ func TestFastProfileBoundsTextQueryLegs(t *testing.T) {
 	}{
 		{name: "text", modalities: []string{"text"}, limit: 10, want: []int{40, 30}},
 		{name: "photos", modalities: []string{"image"}, limit: 10, want: []int{30, 35}},
+		{name: "photos large page", modalities: []string{"image"}, limit: 50, want: []int{50, 60}},
 		{name: "unconstrained", limit: 25, want: []int{50, 50}},
 		{name: "video", modalities: []string{"video"}, limit: 10, want: []int{40, 30}},
 		{name: "bounded lookahead", modalities: []string{"text"}, limit: 50, want: []int{80, 60}},
@@ -241,6 +242,118 @@ func TestTextScopeExcludesPhotoCaptionCandidatesBeforeFusionAndRerank(t *testing
 				t.Fatalf("deep reranked %d candidates (%v), want only the 1 text article", len(rerankedTexts), rerankedTexts)
 			}
 		})
+	}
+}
+
+func TestPhotoScopeGroupedVisualSoftAndAndPerCandidateLexicalCoverage(t *testing.T) {
+	r := New()
+	cfgJSON := []byte(`{"fusion":"asinh_rrf","bm25_soft_and_ratio":0.66,"bm25_soft_and_min_aspects":2,"photo_asinh_score_weight":0.65}`)
+
+	// Round 1: photo scope groups legVisualDense by record and attaches both
+	// non-crop image filter and soft-AND KeywordMatch to legLexical.
+	r1 := &quivrplugin.SearchRequest{
+		Round:         1,
+		Limit:         50,
+		Configuration: cfgJSON,
+		Spaces:        []quivrplugin.SearchSpace{{ID: "img", Role: "served", Indexes: []string{"image"}}},
+	}
+	r1.Query.Text = "moto rouge"
+	r1.Query.Mode = "hybrid"
+	r1.Scope.Modalities = []string{"image"}
+	ans1, err := r.Search(t.Context(), r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ans1.Requests) != 2 {
+		t.Fatalf("round 1 requests = %d, want 2", len(ans1.Requests))
+	}
+	if ans1.Requests[0].GroupBy != "record" {
+		t.Errorf("legVisualDense GroupBy = %q, want record", ans1.Requests[0].GroupBy)
+	}
+	lexReq := ans1.Requests[1]
+	if lexReq.Filter == nil || len(lexReq.Filter.ExcludeRegionLabels) == 0 {
+		t.Errorf("legLexical Filter = %+v, want non-crop image filter", lexReq.Filter)
+	}
+	if lexReq.KeywordMatch == nil || lexReq.KeywordMatch.MinimumOrTokensMatch != 2 {
+		t.Errorf("legLexical KeywordMatch = %+v, want MinimumOrTokensMatch=2", lexReq.KeywordMatch)
+	}
+
+	// Round 2: a single-term lexical false friend ("Baton Rouge" matching only
+	// "rouge") must not outrank visually matched motorcycles, while a full-query
+	// caption match ("moto rouge") retains full lexical weight.
+	ord1 := 1
+	r2 := &quivrplugin.SearchRequest{
+		Round:         2,
+		Limit:         5,
+		Configuration: cfgJSON,
+		Spaces:        []quivrplugin.SearchSpace{{ID: "img", Role: "served", Indexes: []string{"image"}}},
+		Served: []quivrplugin.ServedRequest{
+			{
+				Round:        1,
+				RequestIndex: 0,
+				Request:      ans1.Requests[0],
+				Candidates: []quivrplugin.Candidate{
+					{RecordID: "vis_top", VersionID: "v1", SegmentID: "s_vt", Modality: "image", Score: 0.72, PassageOrdinal: &ord1, TotalPassages: 3},
+					{RecordID: "vis_mid", VersionID: "v1", SegmentID: "s_vm", Modality: "image", Score: 0.65, PassageOrdinal: &ord1, TotalPassages: 3},
+					{RecordID: "vis_tail", VersionID: "v1", SegmentID: "s_vl", Modality: "image", Score: 0.58, PassageOrdinal: &ord1, TotalPassages: 3},
+				},
+			},
+			{
+				Round:        1,
+				RequestIndex: 1,
+				Request:      ans1.Requests[1],
+				Candidates: []quivrplugin.Candidate{
+					{
+						RecordID:       "lex_false_friend",
+						VersionID:      "v1",
+						SegmentID:      "s_ff",
+						Modality:       "image",
+						Score:          18.0,
+						Title:          "Press conference in Baton Rouge",
+						Text:           "Speakers address reporters in Baton Rouge, Louisiana.",
+						CommonMetadata: &quivrplugin.CommonMetadata{Place: []string{"Baton Rouge", "Louisiana"}},
+						TotalPassages:  1,
+					},
+					{
+						RecordID:      "lex_full_match",
+						VersionID:     "v1",
+						SegmentID:     "s_fm",
+						Modality:      "image",
+						Score:         12.0,
+						Title:         "Une moto rouge sur circuit",
+						Text:          "Un pilote passe devant les tribunes sur une moto rouge.",
+						TotalPassages: 1,
+					},
+				},
+			},
+		},
+	}
+	r2.Query.Text = "moto rouge"
+	r2.Query.Mode = "hybrid"
+	r2.Scope.Modalities = []string{"image"}
+	ans2, err := r.Search(t.Context(), r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := rankIDs(ans2)
+	if len(got) != 5 {
+		t.Fatalf("ranked = %v, want 5 hits", got)
+	}
+	if got[len(got)-1] != "s_ff" {
+		t.Fatalf("ranked = %v, want single-term lexical false friend (s_ff) last (below all visual hits and full-query lexical match)", got)
+	}
+	// Full-query lexical match must outrank the partial false friend cleanly.
+	var fullIdx, falseIdx int
+	for i, id := range got {
+		if id == "s_fm" {
+			fullIdx = i
+		}
+		if id == "s_ff" {
+			falseIdx = i
+		}
+	}
+	if fullIdx >= falseIdx {
+		t.Fatalf("ranked = %v, want s_fm before s_ff", got)
 	}
 }
 

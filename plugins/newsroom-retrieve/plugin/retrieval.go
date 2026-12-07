@@ -178,8 +178,9 @@ func (c configuration) forFastTextQuery(req *quivrplugin.SearchRequest) configur
 	lookahead := 2 * min(req.Limit, 40)
 	denseCap, lexicalFloor := max(40, lookahead), 30
 	if isImageOnlyScope(req.Scope.Modalities) {
-		// Keep caption coverage and title scoring for text-to-image queries.
-		denseCap, lexicalFloor = visualCap, 35
+		// Keep caption coverage and title scoring for text-to-image queries,
+		// and never starve the grouped visual leg below the requested limit.
+		denseCap, lexicalFloor = max(visualCap, req.Limit), 35
 	} else if !scopeAllowsImage(req.Scope.Modalities) {
 		c.TitleLeadWeight = 0
 	}
@@ -653,6 +654,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 						QueryText: visQuery,
 						Space:     sp.ID,
 						K:         denseK,
+						GroupBy:   "record",
 						Filter:    cfg.textToImageVisualFilter(),
 					},
 				})
@@ -667,11 +669,13 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			specs = append(specs, namedRequest{
 				Name: legLexical,
 				Req: quivrplugin.CandidateRequest{
-					Primitive: quivrplugin.PrimitiveBM25,
-					QueryText: lexQuery,
-					Field:     quivrplugin.FieldSource,
-					K:         lexK,
-					GroupBy:   "record",
+					Primitive:    quivrplugin.PrimitiveBM25,
+					QueryText:    lexQuery,
+					Field:        quivrplugin.FieldSource,
+					K:            lexK,
+					GroupBy:      "record",
+					Filter:       textToImageFilter(),
+					KeywordMatch: cfg.softAndMatch(lexQuery),
 				},
 			})
 		}
@@ -999,11 +1003,24 @@ func fuseAndScore(
 		activeWeightSum = 1.0
 	}
 
+	var aspects []string
+	if req != nil && (photoScope || cfg.TitleLeadWeight > 0 || cfg.MetadataOverlapWeight > 0) {
+		aspects = queryAspects(req.Query.Text)
+	}
+	candLexScales := make([]float64, len(bundles))
+	for i, b := range bundles {
+		if photoScope && len(aspects) >= 2 && b.HasLexical {
+			candLexScales[i] = candidateLexicalCoverageScale(aspects, b)
+		} else {
+			candLexScales[i] = 1.0
+		}
+	}
+
 	spec := cfg.fusionSpec("text")
 	if photoScope {
 		spec = cfg.fusionSpec("image")
 	}
-	for _, b := range bundles {
+	for i, b := range bundles {
 		fused := 0.0
 		legs := 0
 		if b.HasDense {
@@ -1011,14 +1028,14 @@ func fuseAndScore(
 			legs++
 		}
 		if b.HasLexical {
-			fused += lexScale * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, spec)
+			fused += lexScale * candLexScales[i] * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, spec)
 			legs++
 		}
 		for li, el := range extras {
 			if h, ok := b.Extra[el.Name]; ok && el.Weight > 0 {
 				w := el.Weight
 				if el.Name == legLexView {
-					w *= lexScale
+					w *= lexScale * candLexScales[i]
 				}
 				fused += w * normalizeLegScore(h.Score, h.Rank, extraStats[li], spec)
 				legs++
@@ -1030,11 +1047,6 @@ func fuseAndScore(
 		b.LegsMatched = legs
 		b.Stage1Score = fused
 		b.FinalScore = fused
-	}
-
-	var aspects []string
-	if req != nil && (cfg.TitleLeadWeight > 0 || cfg.MetadataOverlapWeight > 0) {
-		aspects = queryAspects(req.Query.Text)
 	}
 
 	// Stage 2: Title + Lead pool-IDF aspect coverage (single-pass tokenization).
@@ -1052,12 +1064,18 @@ func fuseAndScore(
 		}
 		idfs := computePoolIDF(aspects, titleLeadSets)
 		for i, b := range bundles {
-			b.FinalScore += cfg.TitleLeadWeight * scoreAspectCoverage(aspects, idfs, titleLeadSets[i])
+			bonusScale := 1.0
+			if photoScope && !b.HasDense && candLexScales[i] < 1.0 {
+				bonusScale = candLexScales[i]
+			}
+			b.FinalScore += bonusScale * cfg.TitleLeadWeight * scoreAspectCoverage(aspects, idfs, titleLeadSets[i])
 		}
 	}
 
 	// Stage 3: Inverted-pyramid FirstP/MaxP ratio & multi-passage corroboration.
-	if cfg.PassageRatioWeight > 0 || cfg.PassageSupportWeight > 0 {
+	// Skipped on image-only scopes where image segments live after caption text
+	// segments (Ordinal >= 1) and have no inverted-pyramid lead-vs-body structure.
+	if !photoScope && (cfg.PassageRatioWeight > 0 || cfg.PassageSupportWeight > 0) {
 		// stage3Bonus returns the FirstP/MaxP ratio and multi-passage support bonuses.
 		stage3Bonus := func(b *recordBundle) (ratioBonus, supportBonus float64) {
 			if cfg.PassageRatioWeight > 0 {
@@ -1110,7 +1128,11 @@ func fuseAndScore(
 			idfs := computePoolIDF(aspects, metaSets)
 			for i, b := range bundles {
 				if len(metaSets[i]) > 0 {
-					b.FinalScore += cfg.MetadataOverlapWeight * scoreAspectCoverage(aspects, idfs, metaSets[i])
+					bonusScale := 1.0
+					if photoScope && !b.HasDense && candLexScales[i] < 1.0 {
+						bonusScale = candLexScales[i]
+					}
+					b.FinalScore += bonusScale * cfg.MetadataOverlapWeight * scoreAspectCoverage(aspects, idfs, metaSets[i])
 				}
 			}
 		}

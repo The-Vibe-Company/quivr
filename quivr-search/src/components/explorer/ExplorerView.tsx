@@ -29,6 +29,7 @@ import {
   type ExplorerState,
   type Modality,
   type Range,
+  type Sort,
 } from "../../lib/explore";
 import { recentExplore } from "../../lib/recordCache";
 import type { SearchProfile } from "../../types";
@@ -149,6 +150,10 @@ export function ExplorerView({
   onUnauthorized: () => void;
 }) {
   const [state, setState] = useState<ExplorerState>(() => readState(new URLSearchParams(initial)));
+  // Gallery image searches default to relevance so weak tail hits never jump to the middle by date.
+  const [gallerySort, setGallerySort] = useState<Sort>(() =>
+    new URLSearchParams(initial).get("sort") === "recent" ? "recent" : "relevance",
+  );
   const [searchReset, setSearchReset] = useState(0);
   const [page, setPage] = useState<ExplorePage | null>(null);
   const [pageKey, setPageKey] = useState("");
@@ -565,10 +570,15 @@ export function ExplorerView({
   const previewItem = items.find((item) => item.record_id === previewed);
   const currentStrip = parallel && imageStrip?.key === listKey ? imageStrip : null;
   const photoPage = parallel ? currentStrip?.page : page;
+  const galleryItems = useMemo(() => {
+    const raw = page?.items || [];
+    if (!state.q) return byDate(raw);
+    return gallerySort === "recent" ? byDate(raw) : raw;
+  }, [page, state.q, gallerySort]);
   // The viewer follows the gallery or the rail, in the same order as its cards.
   const photos = useMemo(
-    () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : items).map(asImage).filter((i): i is ImageItem => !!i)),
-    [visual, found, parallel, photoPage, items],
+    () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : galleryItems).map(asImage).filter((i): i is ImageItem => !!i)),
+    [visual, found, parallel, photoPage, galleryItems],
   );
   const stripLoading = parallel && !currentStrip && typed && !waitingForProfile;
   const visualReady = !!visual && !!blobId && foundStatus === "ready" && !!found;
@@ -961,6 +971,20 @@ export function ExplorerView({
               </button>
             )}
           </div>
+          {gallery && !visual && state.q && (
+            <label className="explorer-sort">
+              <span className="visually-hidden">Trier</span>
+              <select
+                value={gallerySort}
+                onChange={(event) =>
+                  setGallerySort(event.target.value === "recent" ? "recent" : "relevance")
+                }
+              >
+                <option value="relevance">Pertinence</option>
+                <option value="recent">Plus récentes</option>
+              </select>
+            </label>
+          )}
           {!gallery && !narrow && (
             <button
               type="button"
