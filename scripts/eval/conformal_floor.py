@@ -40,7 +40,7 @@ Field semantics:
     guarantees break under distribution/pipeline drift.
   - Score-scale fingerprint (``SCORE_SCALE_PIPELINE_KEYS``, in ``pipeline``):
     every server/plugin knob that changes the reranker score distribution the
-    floors are fitted on -- ``reranker_quant`` (RERANKER_QUANT),
+    floors are fitted on -- ``reranker_quant`` (RERANKER_QUANT), ``reranker_attn`` (RERANKER_ATTN),
     ``reranker_compile`` (RERANKER_COMPILE), ``reranker_funnel``
     (RERANKER_FUNNEL), the VLM (``mm_reranker``, ``mm_instruction_sha``,
     ``mm_image_max_edge``), ``mm_weak_caption_image_only``
@@ -96,6 +96,7 @@ REQUIRED_PIPELINE_KEYS = ('reranker', 'instruction_sha', 'top_k', 'embedder')
 # refused by the CLI (and by calibrate(require_score_scale=True)).
 SCORE_SCALE_PIPELINE_KEYS = (
     'reranker_quant',               # RERANKER_QUANT
+    'reranker_attn',                # RERANKER_ATTN
     'reranker_compile',             # RERANKER_COMPILE
     'reranker_funnel',              # RERANKER_FUNNEL
     'mm_reranker',                  # MM_RERANKER_MODEL (+ revision): the VLM itself

@@ -983,7 +983,7 @@ class RerankRouteTest(AppTestCase):
         self.assertEqual([(r['index'], r['score']) for r in body], [(1, 3.0), (0, -1.0)])
         self.assertEqual(backend.calls[0][0], 'rerank')
 
-    async def test_opt_in_model_configuration_and_score_scale_use_headers(self):
+    async def test_model_configuration_and_score_scale_use_headers(self):
         options = {'RERANKER_QUANT': 'fp8', 'RERANKER_ATTN': 'fa3', 'RERANKER_COMPILE': '1',
                    'RERANKER_MAX_BATCH_SIZE': '50', 'RERANKER_MAX_BATCH_TOKENS': '8192'}
         backend = FakeBackend(margins=[-1.0, 3.0])
@@ -997,8 +997,10 @@ class RerankRouteTest(AppTestCase):
                 default_status, default_headers, default_body, _ = await self.call('/rerank', request, app=default)
                 self.assertEqual((status, body), (200, default_body))
                 self.assertEqual(default_status, 200)
-                self.assertNotIn(b'x-quivr-reranker-config', default_headers)
-                self.assertNotIn(b'x-quivr-reranker-score-scale', default_headers)
+                self.assertEqual(default_headers[b'x-quivr-reranker-config'],
+                                 b'quant=bf16, attn=sdpa, compile=0, packed_max_batch_size=32, '
+                                 b'packed_max_batch_tokens=12288, funnel=off')
+                self.assertEqual(default_headers[b'x-quivr-reranker-score-scale'], scale)
                 self.assertEqual(headers[b'x-quivr-reranker-config'],
                                  b'quant=fp8, attn=fa3, compile=1, packed_max_batch_size=50, '
                                  b'packed_max_batch_tokens=8192, funnel=off')

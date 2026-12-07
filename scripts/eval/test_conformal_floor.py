@@ -26,6 +26,7 @@ BASE_PIPELINE = cf.PipelineSpec(
 # A fully fingerprinted deployment: every knob that changes the score distribution is stated.
 SCORE_SCALE = {
     'reranker_quant': 'bf16',
+    'reranker_attn': 'sdpa',
     'reranker_compile': False,
     'reranker_funnel': None,
     'mm_reranker': 'Qwen/Qwen3-VL-Reranker-2B@rev-a',
@@ -46,6 +47,7 @@ SCORE_SCALE = {
 # A changed value for each knob, as a deploy or plugin config change would produce.
 SCORE_SCALE_CHANGED = {
     'reranker_quant': 'fp8',
+    'reranker_attn': 'fa3',
     'reranker_compile': True,
     'reranker_funnel': 'Qwen/Qwen3-Reranker-0.6B:30:5',
     'mm_reranker': None,
@@ -308,7 +310,7 @@ class ScoreScaleFingerprintTest(unittest.TestCase):
     def test_fixtures_cover_exactly_the_required_knobs(self):
         self.assertEqual(set(SCORE_SCALE), set(cf.SCORE_SCALE_PIPELINE_KEYS))
         self.assertEqual(set(SCORE_SCALE_CHANGED), set(cf.SCORE_SCALE_PIPELINE_KEYS))
-        for key in ('reranker_quant', 'reranker_compile', 'reranker_funnel', 'mm_aspect_verify',
+        for key in ('reranker_quant', 'reranker_attn', 'reranker_compile', 'reranker_funnel', 'mm_aspect_verify',
                     'mm_weak_caption_image_only', 'mm_image_max_edge', 'modality_calibration',
                     'rerank_multimodal_scale', 'rerank_multimodal_bias', 'mm_reranker', 'mm_aspect_top_k',
                     'mm_aspect_image_edge', 'mm_aspect_lambda', 'mm_aspect_theta', 'mm_aspect_instruction_sha'):

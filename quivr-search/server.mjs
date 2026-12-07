@@ -1636,7 +1636,7 @@ async function handle(req, res) {
     });
   }
 }
-server.requestTimeout = 15000;
+server.requestTimeout = 70_000;
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
 server.listen(port, host, () => {

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { existsSync, readFileSync } from "node:fs";
@@ -11,6 +11,32 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import zlib from "node:zlib";
 import { describe as describeRecord } from "../feed.mjs";
+
+test("the upload receipt timeout covers the header and keep-alive timeouts", () => {
+  // Observe the configured HTTP server at startup without opening a port.
+  execFileSync(process.execPath, ["--input-type=module", "--eval", `
+    import assert from "node:assert/strict";
+    import http from "node:http";
+    import { mock } from "node:test";
+
+    const listen = mock.method(http.Server.prototype, "listen", function () {
+      assert.ok(this.requestTimeout >= this.headersTimeout,
+        \`request timeout \${this.requestTimeout}ms must cover header timeout \${this.headersTimeout}ms\`);
+      assert.ok(this.headersTimeout > this.keepAliveTimeout,
+        \`header timeout \${this.headersTimeout}ms must exceed keep-alive timeout \${this.keepAliveTimeout}ms\`);
+      return this;
+    });
+    await import("./server.mjs");
+    assert.equal(listen.mock.callCount(), 1);
+  `], {
+    cwd: new URL("../", import.meta.url),
+    env: {
+      HOST: "127.0.0.1",
+      QUIVR_API_URL: "http://127.0.0.1:1",
+      QUIVR_API_KEY: "fixture-server-key",
+    },
+  });
+});
 
 test("upstream read failures remain retryable; out-of-corpus resources stay hidden", async (t) => {
   const upstream = http.createServer((req, res) => {

@@ -61,8 +61,8 @@ RERANKER_QUANT ("bf16" default or "fp8": torchao PerTensor W8A8 excluding lm_hea
 which produces NaNs on torchao==0.13.0 under torch.compile and VLM; live H100 PerTensor + compile
 K=20: 63.7 ms total / 56.8 ms GPU, 0 NaNs, Spearman 0.9944; validate parity with the 200-pair
 EN/FR harness in rerank_funnel.py before rollout),
-Successful /rerank responses on non-default quantization, attention, compile or funnel deployments
-carry X-Quivr-Reranker-Config and X-Quivr-Reranker-Score-Scale. The attention mode describes the
+Successful /rerank responses carry X-Quivr-Reranker-Config (including default values) and
+X-Quivr-Reranker-Score-Scale. The attention mode describes the
 configuration, which can fall back to padded scoring. With raw_score=true the score is an
 unsaturated yes-no-margin. Otherwise the score is sigmoid-yes-no-margin.
 RERANKER_FUNNEL (unset/empty default = off; strictly opt-in since compiled 4B K=20 at 70.6 ms
@@ -1727,8 +1727,7 @@ def web():
                                f'packed_max_batch_size={PACKED_MAX_BATCH_SIZE}, '
                                f'packed_max_batch_tokens={PACKED_MAX_BATCH_TOKENS}, '
                                f'funnel={"on" if RERANKER_FUNNEL else "off"}'
-                           ) if (RERANKER_QUANT != 'bf16' or RERANKER_ATTN != 'sdpa'
-                                 or RERANKER_COMPILE_ENABLED or RERANKER_FUNNEL is not None) else None,
+                           ),
                            mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,
                            mm_reranker_revision=MM_RERANKER_REVISION,
                            mm_image_max_edge=MM_IMAGE_MAX_EDGE,
