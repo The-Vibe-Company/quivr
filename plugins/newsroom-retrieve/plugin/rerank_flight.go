@@ -70,8 +70,9 @@ func (f *rerankFlights) join(
 		f.active[key] = call
 		go func() {
 			defer func() {
+				// Recover panics on this flight goroutine so waiters receive its error.
 				if r := recover(); r != nil {
-					slog.Error("shared reranker request panicked", "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+					slog.ErrorContext(workCtx, "shared reranker request panicked", "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
 				}
 				cancel()
 				f.mu.Lock()

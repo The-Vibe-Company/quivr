@@ -87,8 +87,8 @@ Set `INFERENCE_GPU` to `H100` (default), `L40S`, `A100-40GB`, or `L4`. The servi
 Use 320 px for speed or the 512 px default for more captionless detail (range 256–1024 px).
 The live four-way H100 A/B (OpenBoard #30853) measured **1.94×** and **1.90×** faster warm end-to-end p50
 for EN K=20 and K=50, and **1.25×** for long FR K=50, with BF16 + SDPA + `RERANKER_COMPILE=1` versus eager.
-It measured Spearman 0.99965, 99% mean top-10 overlap, ~33 s cold start, and ~10.9 GiB peak allocated VRAM
-with `google/embeddinggemma-2` co-located on one H100. The code default is `RERANKER_COMPILE=0`. Budget 16–19 GB with all three models.
+The R2 arm reached Spearman 0.99965, 99% mean top-10 overlap, and ~33 s cold start. The text reranker and co-located
+`google/embeddinggemma-2` peaked at ~10.9 GiB allocated. Budget ~15–18 GiB with VL-2B also loaded. The code default is `RERANKER_COMPILE=0`.
 Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
 
 See the [CPU preparation benchmark](benchmark_reranker_prepare.py) and [isolated H100 score comparison](benchmark_reranker_scores.py).
