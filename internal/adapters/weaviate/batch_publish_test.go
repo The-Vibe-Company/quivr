@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"google.golang.org/grpc"
@@ -660,46 +661,97 @@ func TestPublishEmbeddingsBatchCoalescesDocuments(t *testing.T) {
 	}
 }
 
-// A cancellation during a later chunk fails only the documents it interrupted;
-// documents whose segments were all published in earlier chunks keep a nil
-// result, including none of the document split across the chunk boundary.
+type interruptedEmbeddingWrites struct {
+	*fakeWeaviate
+	started      chan struct{}
+	release      chan struct{}
+	rejectSecond bool
+}
+
+func (w *interruptedEmbeddingWrites) BatchObjects(ctx context.Context, req *pb.BatchObjectsRequest, opts ...grpc.CallOption) (*pb.BatchObjectsReply, error) {
+	size := len(req.GetObjects())
+	w.started <- struct{}{}
+	if size < embeddingBatch {
+		if w.rejectSecond {
+			return nil, status.Error(codes.PermissionDenied, "write rejected")
+		}
+		<-ctx.Done()
+		return nil, status.Error(codes.Canceled, "context canceled")
+	}
+	select {
+	case <-ctx.Done():
+		return nil, status.Error(codes.Canceled, "context canceled")
+	case <-w.release:
+		return w.fakeWeaviate.BatchObjects(ctx, req, opts...)
+	}
+}
+
+// Independent chunks can write together. Cancellation keeps completed
+// documents and takes precedence over later errors for a split document.
 func TestPublishEmbeddingsBatchCancellationKeepsCompletedDocuments(t *testing.T) {
-	g := batchGeneration(true)
-	// 90 documents of 3 segments: the first chunk holds documents 0-82 and
-	// the first segment of document 83; the second chunk the rest.
-	docs := batchDocuments(t, g, 90, 3, 4, 1)
-	data := make([][]content.EmbeddingData, len(docs))
-	f := newFakeWeaviate()
-	s := f.store()
-	for i, d := range docs {
-		data[i] = d.Embeddings
-		if err := s.Publish(context.Background(), g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
-			t.Fatal(err)
-		}
-	}
-	f.reset()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// The first chunk reads its inventory, its anchors and its inventory
-	// again; the second chunk is cancelled on its first read.
-	f.beforeSearch = func(n int) error {
-		if n == 4 {
-			cancel()
-			return status.Error(codes.Canceled, "context canceled")
-		}
-		return nil
-	}
-	errs := s.PublishEmbeddingsBatch(ctx, g, batchOrg, data)
-	for i, err := range errs {
-		if i < 83 && err != nil {
-			t.Fatalf("completed document %d error=%v, want nil", i, err)
-		}
-		if i >= 83 && !errors.Is(err, context.Canceled) {
-			t.Fatalf("interrupted document %d error=%v, want context.Canceled", i, err)
-		}
-	}
-	if kinds := f.kinds(); kinds["segment+vectors"] != 250 {
-		t.Fatalf("stored kinds=%v, want the first chunk's 250 segments enriched", kinds)
+	for _, tc := range []struct {
+		name         string
+		rejectSecond bool
+	}{
+		{name: "later chunk interrupted"},
+		{name: "earlier chunk interrupted", rejectSecond: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := batchGeneration(true)
+				// The first chunk holds documents 0–82 and one segment of document 83.
+				docs := batchDocuments(t, g, 90, 3, 4, 1)
+				data := make([][]content.EmbeddingData, len(docs))
+				f := newFakeWeaviate()
+				s := f.store()
+				for i, d := range docs {
+					data[i] = d.Embeddings
+					if err := s.Publish(t.Context(), g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
+						t.Fatal(err)
+					}
+				}
+				w := &interruptedEmbeddingWrites{
+					fakeWeaviate: f, started: make(chan struct{}, 2),
+					release: make(chan struct{}), rejectSecond: tc.rejectSecond,
+				}
+				s.grpc = w
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan []error, 1)
+				go func() { done <- s.PublishEmbeddingsBatch(ctx, g, batchOrg, data) }()
+
+				synctest.Wait()
+				if started := len(w.started); started != 2 {
+					t.Fatalf("chunks writing concurrently=%d, want 2", started)
+				}
+				if !tc.rejectSecond {
+					close(w.release)
+					synctest.Wait()
+				}
+				cancel()
+				errs := <-done
+				if tc.rejectSecond {
+					if !errors.Is(errs[83], context.Canceled) {
+						t.Fatalf("split document error=%v, want context.Canceled", errs[83])
+					}
+					if errs[84] == nil || errors.Is(errs[84], context.Canceled) {
+						t.Fatalf("rejected document error=%v, want its settled write error", errs[84])
+					}
+					return
+				}
+				for i, err := range errs {
+					if i < 83 && err != nil {
+						t.Fatalf("completed document %d error=%v, want nil", i, err)
+					}
+					if i >= 83 && !errors.Is(err, context.Canceled) {
+						t.Fatalf("interrupted document %d error=%v, want context.Canceled", i, err)
+					}
+				}
+				if kinds := f.kinds(); kinds["segment+vectors"] != 250 {
+					t.Fatalf("stored kinds=%v, want the first chunk's 250 segments enriched", kinds)
+				}
+			})
+		})
 	}
 }
 
@@ -931,6 +983,42 @@ func BenchmarkPublishEmbeddingsBatch(b *testing.B) {
 			b.ReportMetric(float64(restCalls)/float64(b.N), "rest-calls/op")
 		})
 	}
+}
+
+// BenchmarkPublishEmbeddingsBatchModeledLatency measures four 250-segment
+// chunks with a modeled 1 ms round trip for inventory, anchor reads and writes.
+func BenchmarkPublishEmbeddingsBatchModeledLatency(b *testing.B) {
+	ctx := context.Background()
+	g := batchGeneration(true)
+	docs := batchDocuments(b, g, 250, 4, 768, 1)
+	data := make([][]content.EmbeddingData, len(docs))
+	for i := range docs {
+		data[i] = docs[i].Embeddings
+		docs[i].Embeddings = nil
+	}
+	seeded := newFakeWeaviate()
+	if err := seeded.store().PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
+		b.Fatal(err)
+	}
+	f := newFakeWeaviate()
+	s := f.store()
+	s.grpc = &slowWeaviate{fakeWeaviate: f, slots: make(chan struct{}, 8), rtt: time.Millisecond}
+	var calls int
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		clear(f.objects)
+		for id, object := range seeded.objects {
+			f.objects[id] = object
+		}
+		f.reset()
+		b.StartTimer()
+		if err := errors.Join(s.PublishEmbeddingsBatch(ctx, g, batchOrg, data)...); err != nil {
+			b.Fatal(err)
+		}
+		calls += f.grpcCalls()
+	}
+	b.ReportMetric(float64(calls)/float64(b.N), "grpc-calls/op")
 }
 
 // Migrating a search segment from its lexical seed to an embedding snapshot
