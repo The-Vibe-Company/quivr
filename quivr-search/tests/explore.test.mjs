@@ -2253,3 +2253,89 @@ test("Explorer modality=text excludes captioned image/photo records while preser
   const allPage = await explorer.page(new URLSearchParams({ q: "chocolate", modality: "all" }));
   assert.equal(allPage.items.length, 3);
 });
+
+test("image search hit without inline title or text prefetches Version and prefers caption over slugline body", async () => {
+  const lookups = [];
+  const source = { corpus_id: "c_photos", namespace: "photos", record_key: "wire%3A2026%3APH-123" };
+  const fullVersion = {
+    record_id: "rec_img",
+    version_id: "ver_img",
+    accepted_at: "2026-11-01T10:00:00Z",
+    manifest: {
+      parts: [
+        { key: "slugline-1", role: "body", content: { kind: "text", text: "WIRE-FESTIVAL-DANCERS-PARADE" } },
+        { key: "headline-1", role: "title", content: { kind: "text", text: "Dancers celebrate autumn festival" } },
+        {
+          key: "caption-1",
+          role: "caption",
+          content: { kind: "text", text: "Performers in colorful dresses dance in the town square during the festival." },
+        },
+        { key: "media", role: "image", content: { kind: "blob", blob_id: "blob_img", media_type: "image/jpeg" } },
+      ],
+    },
+    extensions: {
+      "quivr.metadata": {
+        data: {
+          language: "en",
+          published_at: "2026-11-01T00:00:00Z",
+          source: "Example Wire",
+          source_type: "photo",
+          author: ["Sam Photographer"],
+          place: ["River City"],
+          country: ["EXM"],
+          subjects: ["culture", "festival"],
+        },
+      },
+    },
+  };
+  const explorer = createExplorer({
+    upstream: async (path, method, body) => {
+      if (path === "/v0/corpora/c_photos") {
+        return { status: 200, data: { name: "Photos", effective_retrieval: { fields: [] } } };
+      }
+      if (path === "/v0/search") {
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_img",
+                version_id: "ver_img",
+                rank: 1,
+                modality: "image",
+                source,
+                excerpt: { text: "" },
+                common_metadata: {
+                  language: "en",
+                  published_at: "2026-11-01T00:00:00Z",
+                  source: "Example Wire",
+                  source_type: "photo",
+                },
+                media: { part_key: "media", blob_id: "blob_img", media_type: "image/jpeg", width: 1024, height: 683 },
+              },
+            ],
+          },
+        };
+      }
+      if (path === "/v0/records/lookup" && method === "POST") {
+        lookups.push(body.items);
+        return { status: 200, data: { items: [{ record: { record_id: "rec_img", source }, version: fullVersion }] } };
+      }
+      assert.fail(`Unexpected upstream request: ${method} ${path}`);
+    },
+    picked: async () => ["c_photos"],
+    readable: async () => ["c_photos"],
+    demo: () => "c_photos",
+    history: createHistory(),
+  });
+
+  const page = await explorer.page(new URLSearchParams({ q: "dancing", modality: "image" }));
+  assert.deepEqual(lookups, [[{ record_id: "rec_img", version_id: "ver_img" }]]);
+  assert.equal(page.items.length, 1);
+  assert.equal(page.items[0].title, "Dancers celebrate autumn festival");
+  assert.equal(
+    page.items[0].excerpt,
+    "Performers in colorful dresses dance in the town square during the festival.",
+  );
+  assert.deepEqual(page.items[0].metadata["metadata.author"], ["Sam Photographer"]);
+});
