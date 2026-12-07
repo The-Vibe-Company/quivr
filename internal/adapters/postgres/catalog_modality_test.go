@@ -398,4 +398,197 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		}
 	})
 
+	t.Run("coverage writer without database TEMP", func(t *testing.T) {
+		installModalitySync(t)
+		exec := func(sql string, args ...any) { execSQL(t, sql, args...) }
+		var db string
+		if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&db); err != nil {
+			t.Fatal(err)
+		}
+		role := pgx.Identifier{db + "_coverage_writer"}.Sanitize()
+		exec("CREATE ROLE " + role)
+		t.Cleanup(func() {
+			if _, err := pool.Exec(context.WithoutCancel(ctx), "DROP OWNED BY "+role+"; DROP ROLE "+role); err != nil {
+				t.Errorf("drop coverage writer: %v", err)
+			}
+		})
+		exec("REVOKE TEMP ON DATABASE " + pgx.Identifier{db}.Sanitize() + " FROM PUBLIC")
+		exec("GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON projection_coverage TO " + role)
+		exec("GRANT SELECT ON segmentations TO " + role)
+		exec(`INSERT INTO projection_generations(id,collection,profile_version) VALUES('writer-alternate','WriterAlternate','fixture')`)
+		exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest,modality_mask)
+ VALUES($1,'writer-text','v2','plugin:writer@1','text',1),
+       ($1,'writer-image','v4','plugin:writer@1','image',2)`, org)
+		exec(`UPDATE segmentations SET modality_mask=8 WHERE (organization,id)=($1,'v5')`, org)
+		exec(`UPDATE records SET current_version_id=NULL WHERE organization=$1 AND id IN ('r2','r4','r5')`, org)
+		exec(`UPDATE records SET current_version_id='v'||right(id,1) WHERE organization=$1 AND id IN ('r2','r4','r5')`, org)
+
+		// Use fresh sessions so the restricted writer cannot inherit objects
+		// created by setup on the administrator's pooled connections.
+		writerPool, err := pgxpool.NewWithConfig(ctx, pool.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(writerPool.Close)
+		writerTx := func(ctx context.Context) pgx.Tx {
+			t.Helper()
+			tx, err := writerPool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = tx.Rollback(context.WithoutCancel(ctx)) })
+			if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+role); err != nil {
+				t.Fatal(err)
+			}
+			return tx
+		}
+		write := func(sql string, args ...any) {
+			t.Helper()
+			tx := writerTx(ctx)
+			if _, err := tx.Exec(ctx, sql, args...); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkMask := func(id string, mask int16, conflicted bool) {
+			t.Helper()
+			var got pgtype.Int2
+			var conflict bool
+			err := pool.QueryRow(ctx, `SELECT current_modality_mask,EXISTS(
+ SELECT FROM record_modality_conflicts c WHERE (c.organization,c.version_id)=(r.organization,r.current_version_id))
+ FROM records r WHERE (organization,id)=($1,$2)`, org, id).Scan(&got, &conflict)
+			if err != nil || !got.Valid || got.Int16 != mask || conflict != conflicted {
+				t.Fatalf("%s mask=%v conflicted=%t, want %d / %t: %v", id, got, conflict, mask, conflicted, err)
+			}
+		}
+		checkMembership := func(corpusID, id, modality string, want bool) {
+			t.Helper()
+			got, err := store.Records(ctx, org, corpusID, content.RecordQuery{Modality: modality, Limit: 10})
+			if err != nil || slices.ContainsFunc(got, func(r content.Record) bool { return r.ID == id }) != want {
+				t.Fatalf("%s in %s browse=%t, got %v: %v", id, modality, want, got, err)
+			}
+		}
+
+		tx := writerTx(ctx)
+		var temp, create bool
+		if err := tx.QueryRow(ctx, `SELECT has_database_privilege(current_database(),'TEMP'),
+ has_schema_privilege('public','CREATE')`).Scan(&temp, &create); err != nil || temp || create {
+			t.Fatalf("coverage writer privileges: TEMP=%t CREATE=%t: %v", temp, create, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		write(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
+ VALUES($1,'v2','writer-alternate','v2')`, org)
+		checkMask("r2", 2, false)
+		write(`UPDATE projection_coverage SET segmentation_id='writer-text'
+ WHERE (organization,version_id,generation_id)=($1,'v2',$2)`, org, g.ID)
+		checkMask("r2", 2, true)
+		checkMembership(cid, "r2", "text", true)
+		checkMembership(cid, "r2", "image", false)
+		// Historical conflict keys switch browse to the ordered catalog seek.
+		// The live conflict still uses serving coverage in both query paths.
+		exec(`INSERT INTO record_modality_conflicts(organization,version_id)
+ SELECT $1,'historical-'||i FROM generate_series(1,129) i`, org)
+		checkMembership(cid, "r2", "text", true)
+		checkMembership(cid, "r2", "image", false)
+		write(`DELETE FROM projection_coverage WHERE (organization,version_id,generation_id)=($1,'v5',$2)`, org, g.ID)
+		checkMask("r5", 8, true)
+		checkMembership(second, "r5", "video", false)
+
+		exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,
+ source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready)
+ VALUES($1,'v6','r2','image','v6',2,'','{}','blob','blob',true)`, org)
+		exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest,modality_mask)
+ VALUES($1,'writer-first','v6','plugin:first@1','writer-first',1),
+       ($1,'writer-second','v6','plugin:second@1','writer-second',2)`, org)
+		// Two writers visit the same Versions in opposite statement order.
+		// A gate on the smaller advisory key witnesses that the first writer
+		// waits before holding the larger key, even though it wrote it first.
+		deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var versions []string
+		var keys []int64
+		if err := pool.QueryRow(deadline, `SELECT array_agg(version ORDER BY key),array_agg(key ORDER BY key)
+ FROM (SELECT version,hashtextextended(jsonb_build_array($1::text,version)::text,642015) AS key
+ FROM unnest(ARRAY['v2','v6']) version) keyed`, org).Scan(&versions, &keys); err != nil {
+			t.Fatal(err)
+		}
+		first, secondWriter := writerTx(deadline), writerTx(deadline)
+		for _, change := range []struct {
+			tx         pgx.Tx
+			generation string
+			order      []string
+		}{{first, "writer-first", []string{versions[1], versions[0]}}, {secondWriter, "writer-second", versions}} {
+			exec(`INSERT INTO projection_generations(id,collection,profile_version) VALUES($1,$1,'fixture')`, change.generation)
+			for _, version := range change.order {
+				if _, err := change.tx.Exec(deadline, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
+ VALUES($1,$2,$3,CASE WHEN $2='v6' THEN $3 ELSE $2 END)`, org, version, change.generation); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		gate, err := pool.Begin(deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gate.Rollback(context.WithoutCancel(ctx))
+		if _, err := gate.Exec(deadline, "SELECT pg_advisory_xact_lock($1)", keys[0]); err != nil {
+			t.Fatal(err)
+		}
+		observer, err := pool.Acquire(deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer observer.Release()
+		pid := int32(first.Conn().PgConn().PID())
+		committed := make(chan error, 2)
+		inFlight := 1
+		defer func() {
+			cancel()
+			for range inFlight {
+				<-committed
+			}
+		}()
+		go func() { committed <- first.Commit(deadline) }()
+		if err := waitForPostgresBlock(deadline, observer, pid, int32(gate.Conn().PgConn().PID())); err != nil {
+			t.Fatalf("first writer did not wait on the gate: %v", err)
+		}
+		var higherFree bool
+		if err := gate.QueryRow(deadline, "SELECT pg_try_advisory_xact_lock($1)", keys[1]).Scan(&higherFree); err != nil || !higherFree {
+			t.Fatalf("first writer acquired higher lock before lower: free=%t, %v", higherFree, err)
+		}
+		secondPID := int32(secondWriter.Conn().PgConn().PID())
+		inFlight++
+		go func() { committed <- secondWriter.Commit(deadline) }()
+		if err := waitForPostgresBlock(deadline, observer, secondPID, int32(gate.Conn().PgConn().PID())); err != nil {
+			t.Fatalf("second writer did not wait on the gate: %v", err)
+		}
+		if err := gate.Commit(deadline); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			err := <-committed
+			inFlight--
+			if err != nil {
+				t.Fatalf("coverage writer could not commit: %v", err)
+			}
+		}
+
+		var conflicted bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (
+ SELECT FROM record_modality_conflicts WHERE (organization,version_id)=($1,'v6'))`, org).Scan(&conflicted); err != nil || !conflicted {
+			t.Fatalf("after both writers commit, v6 must be conflicted: conflicted=%t, %v", conflicted, err)
+		}
+		checkMask("r4", 1, false)
+		write("TRUNCATE projection_coverage")
+		checkMask("r4", 1, true)
+		write(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
+ VALUES($1,'v4',$2,'writer-image')`, org, g.ID)
+		checkMembership(cid, "r4", "image", true)
+		checkMembership(cid, "r4", "text", false)
+	})
+
 }

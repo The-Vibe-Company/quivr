@@ -205,16 +205,30 @@ func catalogWindow(columns, where, order, limit, modality string) string {
 	if bit == 0 {
 		return selectRows + ordered
 	}
-	populated := selectRows + " AND " + recordModalityBitSQL(bit) + " AND NOT " + catalogModalityConflictSQL + catalogServedModality(false, "")
+	// Below the cutoff conflict_keys contains the full set for the Organization.
+	// Reuse it for both the populated-mask exclusion and the conflict seeks.
+	const sparseConflict = "COALESCE(records.current_version_id = ANY(ARRAY(SELECT version_id FROM conflict_keys)),false)"
+	populated := selectRows + " AND " + recordModalityBitSQL(bit) + " AND NOT " + sparseConflict + catalogServedModality(false, "")
 	fallback := catalogServedModality(false, catalogModalityMembership(bit, false))
 	pending := selectRows + " AND records.current_modality_mask IS NULL" + fallback
 	// Drive ambiguous populated masks from the conflict keys instead of
 	// walking the catalog to prove most corpora have none.
-	conflicted := `SELECT candidate.* FROM record_modality_conflicts conflict CROSS JOIN LATERAL (` +
+	conflicted := `SELECT candidate.* FROM conflict_keys conflict CROSS JOIN LATERAL (` +
 		selectRows + ` AND records.current_version_id=conflict.version_id
- AND records.current_modality_mask IS NOT NULL` + fallback + ` OFFSET 0) candidate
- WHERE conflict.organization=$1` + ordered
-	return "SELECT * FROM ((" + populated + ordered + ") UNION ALL (" + pending + ordered + ") UNION ALL (" + conflicted + ")) AS modality_page" + ordered
+ AND records.current_modality_mask IS NOT NULL` + fallback + ` OFFSET 0) candidate` + ordered
+	// A dense conflict branch must check every routed segmentation before it
+	// can sort its first page. Bound the probe, then use the ordinary catalog
+	// order and test conflict membership by primary key only as rows are read.
+	const conflictProbeLimit = "129"
+	const conflictKeys = `SELECT version_id FROM record_modality_conflicts WHERE organization=$1 ORDER BY version_id LIMIT ` + conflictProbeLimit
+	const dense = "(SELECT count(*)=" + conflictProbeLimit + " FROM conflict_keys)"
+	sparse := "SELECT * FROM ((" + populated + ordered + ") UNION ALL (" + pending + ordered + ") UNION ALL (" + conflicted + ")) AS sparse"
+	conflictPoint := `COALESCE((SELECT true FROM record_modality_conflicts conflict
+ WHERE (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id)),false)`
+	densePage := selectRows + " AND " + dense + " AND (CASE WHEN records.current_modality_mask IS NULL OR " +
+		conflictPoint + " THEN true" + fallback + " ELSE " + recordModalityBitSQL(bit) + catalogServedModality(false, "") + " END)" + ordered
+	return "WITH conflict_keys AS MATERIALIZED (" + conflictKeys + ") SELECT * FROM ((" + sparse + " WHERE NOT " + dense + ordered +
+		") UNION ALL (" + densePage + ")) AS modality_page" + ordered
 }
 
 // catalogCursor is shared by ordered windows and candidate pages, so the
