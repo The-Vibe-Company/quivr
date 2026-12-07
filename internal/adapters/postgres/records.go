@@ -205,7 +205,10 @@ func catalogWindow(columns, where, order, limit, modality string) string {
 	if bit == 0 {
 		return selectRows + ordered
 	}
-	populated := selectRows + " AND " + recordModalityBitSQL(bit) + " AND NOT " + catalogModalityConflictSQL + catalogServedModality(false, "")
+	// Below the cutoff conflict_keys contains the full set for the Organization.
+	// Reuse it for both the populated-mask exclusion and the conflict seeks.
+	const sparseConflict = "COALESCE(records.current_version_id = ANY(ARRAY(SELECT version_id FROM conflict_keys)),false)"
+	populated := selectRows + " AND " + recordModalityBitSQL(bit) + " AND NOT " + sparseConflict + catalogServedModality(false, "")
 	fallback := catalogServedModality(false, catalogModalityMembership(bit, false))
 	pending := selectRows + " AND records.current_modality_mask IS NULL" + fallback
 	// Drive ambiguous populated masks from the conflict keys instead of
@@ -216,8 +219,9 @@ func catalogWindow(columns, where, order, limit, modality string) string {
 	// A dense conflict branch must check every routed segmentation before it
 	// can sort its first page. Bound the probe, then use the ordinary catalog
 	// order and test conflict membership by primary key only as rows are read.
-	const conflictKeys = `SELECT version_id FROM record_modality_conflicts WHERE organization=$1 ORDER BY version_id LIMIT 129`
-	const dense = "(SELECT count(*)=129 FROM conflict_keys)"
+	const conflictProbeLimit = "129"
+	const conflictKeys = `SELECT version_id FROM record_modality_conflicts WHERE organization=$1 ORDER BY version_id LIMIT ` + conflictProbeLimit
+	const dense = "(SELECT count(*)=" + conflictProbeLimit + " FROM conflict_keys)"
 	sparse := "SELECT * FROM ((" + populated + ordered + ") UNION ALL (" + pending + ordered + ") UNION ALL (" + conflicted + ")) AS sparse"
 	conflictPoint := `COALESCE((SELECT true FROM record_modality_conflicts conflict
  WHERE (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id)),false)`

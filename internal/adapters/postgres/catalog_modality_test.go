@@ -496,6 +496,12 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		checkMask("r5", 8, true)
 		checkMembership(second, "r5", "video", false)
 
+		exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,
+ source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready)
+ VALUES($1,'v6','r2','image','v6',2,'','{}','blob','blob',true)`, org)
+		exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest,modality_mask)
+ VALUES($1,'writer-first','v6','plugin:first@1','writer-first',1),
+       ($1,'writer-second','v6','plugin:second@1','writer-second',2)`, org)
 		// Two writers visit the same Versions in opposite statement order.
 		// A gate on the smaller advisory key witnesses that the first writer
 		// waits before holding the larger key, even though it wrote it first.
@@ -505,7 +511,7 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		var keys []int64
 		if err := pool.QueryRow(deadline, `SELECT array_agg(version ORDER BY key),array_agg(key ORDER BY key)
  FROM (SELECT version,hashtextextended(jsonb_build_array($1::text,version)::text,642015) AS key
- FROM unnest(ARRAY['v2','v5']) version) keyed`, org).Scan(&versions, &keys); err != nil {
+ FROM unnest(ARRAY['v2','v6']) version) keyed`, org).Scan(&versions, &keys); err != nil {
 			t.Fatal(err)
 		}
 		first, secondWriter := writerTx(deadline), writerTx(deadline)
@@ -517,7 +523,7 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 			exec(`INSERT INTO projection_generations(id,collection,profile_version) VALUES($1,$1,'fixture')`, change.generation)
 			for _, version := range change.order {
 				if _, err := change.tx.Exec(deadline, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
- VALUES($1,$2,$3,$2)`, org, version, change.generation); err != nil {
+ VALUES($1,$2,$3,CASE WHEN $2='v6' THEN $3 ELSE $2 END)`, org, version, change.generation); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -569,6 +575,11 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 			}
 		}
 
+		var conflicted bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (
+ SELECT FROM record_modality_conflicts WHERE (organization,version_id)=($1,'v6'))`, org).Scan(&conflicted); err != nil || !conflicted {
+			t.Fatalf("after both writers commit, v6 must be conflicted: conflicted=%t, %v", conflicted, err)
+		}
 		checkMask("r4", 1, false)
 		write("TRUNCATE projection_coverage")
 		checkMask("r4", 1, true)
