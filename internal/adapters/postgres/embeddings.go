@@ -7,6 +7,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -187,9 +188,11 @@ func (s EmbeddingStore) EnrichmentEligible(ctx context.Context, org, id string) 
 }
 func (s EmbeddingStore) CommitEnrichment(ctx context.Context, org string, seg content.Segmentation, g content.Generation, artifacts []content.Embedding) error {
 	if content.IngestionBatchActive(ctx) {
-		var record string
-		if err := s.Pool.QueryRow(ctx, `SELECT record_id FROM record_versions WHERE organization=$1 AND id=$2`, org, seg.VersionID).Scan(&record); err != nil {
-			return err
+		record := processing.EnrichmentRecordID(ctx, org, seg.VersionID)
+		if record == "" {
+			if err := s.Pool.QueryRow(ctx, `SELECT record_id FROM record_versions WHERE organization=$1 AND id=$2`, org, seg.VersionID).Scan(&record); err != nil {
+				return err
+			}
 		}
 		if handled, err := content.EnqueueIngestion(ctx, content.IngestionCommit{Kind: content.CommitVectors, Organization: org, RecordID: record, Segmentation: seg, Generation: g, Artifacts: artifacts}); handled {
 			return err

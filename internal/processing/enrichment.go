@@ -10,6 +10,27 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 )
 
+type enrichmentRecordKey struct{}
+
+type enrichmentRecord struct {
+	organization, version, record string
+}
+
+// WithEnrichmentRecord carries the Version's canonical Record identity through
+// the indexer to the journal enqueue without changing the store interfaces.
+func WithEnrichmentRecord(ctx context.Context, org string, v content.Version) context.Context {
+	return context.WithValue(ctx, enrichmentRecordKey{}, enrichmentRecord{org, v.ID, v.RecordID})
+}
+
+// EnrichmentRecordID returns a hint only for the exact Version being committed.
+func EnrichmentRecordID(ctx context.Context, org, version string) string {
+	hint, _ := ctx.Value(enrichmentRecordKey{}).(enrichmentRecord)
+	if hint.organization == org && hint.version == version {
+		return hint.record
+	}
+	return ""
+}
+
 type EnrichmentIndexer interface {
 	IndexEmbeddings(context.Context, string, content.Version, content.Segmentation, []content.EmbeddingData) error
 }
@@ -108,6 +129,7 @@ func (s Service) enrich(ctx context.Context, org string, v content.Version) Deri
 		return DerivationResult{Terminal: reason, Cause: out.Cause}
 	}
 	if out.Terminal == nil && out.Retry == nil {
+		ctx = WithEnrichmentRecord(ctx, org, v)
 		if s.LexicalEnricher != nil {
 			// Opt-in Phase-2 lexical enrichment runs before CommitEnrichment so
 			// transient failures retry idempotently (reusing stored vectors) and
