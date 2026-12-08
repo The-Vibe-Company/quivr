@@ -101,11 +101,15 @@ func TestInvocationOwnsDeadlineInsideOuterEnvelope(t *testing.T) {
 	for _, operation := range operations {
 		t.Run(operation, func(t *testing.T) {
 			var deadline bool
+			wantMax := 2 * time.Second
+			if operation == call.SearchRound {
+				wantMax = plugins.RetrievalDeadlineCap
+			}
 			_, err := call.Invoke(context.Background(), pin, operation, func(ctx context.Context, _ string) ([]byte, error) {
 				end, ok := ctx.Deadline()
 				deadline = ok
-				if !ok || time.Until(end) > 2*time.Second {
-					t.Errorf("%s deadline %v, want <= declared 2s", operation, end)
+				if remaining := time.Until(end); !ok || remaining > wantMax || remaining < wantMax-time.Second {
+					t.Errorf("%s remaining deadline %s, want in (%s, %s]", operation, remaining, wantMax-time.Second, wantMax)
 				}
 				return nil, errors.New("request construction ended")
 			}, nil, nil)
@@ -187,7 +191,7 @@ var operations = []string{call.Normalize, call.SegmentAndEmbed, call.EmbedQuery,
 
 func policyPin() *plugins.Pin {
 	return &plugins.Pin{Endpoint: "http://127.0.0.1:1", ManifestDigest: "sha256:" + strings.Repeat("a", 64), Configuration: json.RawMessage(`{}`), Manifest: plugins.Manifest{ID: "test.calls", Version: "1.0.0", Compatibility: plugins.Compatibility{PluginAPI: ">=0.6.0 <0.14.0"}, Contributions: plugins.Contributions{
-		Normalizer: &plugins.Normalizer{TimeoutMS: 2000}, Ingestion: &plugins.Ingestion{TimeoutMS: 2000, QueryTimeoutMS: 2000}, Subscription: &plugins.Subscription{TimeoutMS: 2000}, Connector: &plugins.Connector{TimeoutMS: 2000, Attachments: &plugins.ConnectorAttachments{TimeoutMS: 2000}}, Retrieval: &plugins.Retrieval{},
+		Normalizer: &plugins.Normalizer{TimeoutMS: 2000}, Ingestion: &plugins.Ingestion{TimeoutMS: 2000, QueryTimeoutMS: 2000}, Subscription: &plugins.Subscription{TimeoutMS: 2000}, Connector: &plugins.Connector{TimeoutMS: 2000, Attachments: &plugins.ConnectorAttachments{TimeoutMS: 2000}}, Retrieval: &plugins.Retrieval{Profiles: map[string]plugins.RetrievalProfile{"fast": {MaxLatencyMS: 1000}}},
 	}}}
 }
 func peer(t *testing.T, pin *plugins.Pin, post http.HandlerFunc) *httptest.Server {
