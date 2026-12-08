@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.5](https://github.com/The-Vibe-Company/quivr/compare/v2.23.4...v2.23.5) (2026-12-08)
+
+
+### Bug Fixes
+
+* **retrieval:** use 25s safety cap for all retrieval profile hard deadlines ([#4374](https://github.com/The-Vibe-Company/quivr/issues/4374)) ([a2385f0](https://github.com/The-Vibe-Company/quivr/commit/a2385f0ee5181bb4736748c397746763fffd8ef9))
+
 ## [2.23.4](https://github.com/The-Vibe-Company/quivr/compare/v2.23.3...v2.23.4) (2026-12-07)
 
 
