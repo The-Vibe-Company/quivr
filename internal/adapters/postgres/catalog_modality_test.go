@@ -686,8 +686,10 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		if start < 0 {
 			t.Fatal("prepare_record_modality_masks.sql missing bounded conflict reclamation DO block")
 		}
-		if _, err := pool.Exec(ctx, prepareSQL[start:]); err != nil {
-			t.Fatal(err)
+		for range 2 {
+			if _, err := pool.Exec(ctx, prepareSQL[start:]); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if hasConflict("leaked-historical-dead") {
 			t.Fatalf("prepare cleanup must reclaim leaked dead conflict entries")
