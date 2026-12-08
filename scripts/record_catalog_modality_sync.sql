@@ -102,19 +102,60 @@ BEGIN
 
  -- At READ COMMITTED this statement sees mutations committed by writers
  -- that held an overlapping lock. A fixed snapshot must invalidate the mask.
+ -- Dead Versions (withdrawn, tombstoned, or neither current nor desired) can
+ -- never be served again (ADR 0003), so purging their coverage must not
+ -- accumulate permanent conflict keys that trip the dense-scan threshold.
+ -- Point-lookup subqueries (COALESCE + LIMIT 1) keep PostgreSQL on primary-key
+ -- probes instead of decorrelating into full-table anti-joins.
  INSERT INTO public.record_modality_conflicts(organization,version_id)
  SELECT DISTINCT change.organization,change.version_id
  FROM unnest(batches) AS batch CROSS JOIN LATERAL jsonb_to_recordset(batch) AS change(organization text,version_id text,segmentation_id text,operation text)
  WHERE current_setting('transaction_isolation')<>'read committed'
  OR change.operation='invalidate'
- OR (change.operation='insert' AND EXISTS (
-  SELECT FROM public.projection_coverage pc WHERE (pc.organization,pc.version_id)=(change.organization,change.version_id)
+ OR (change.operation='insert' AND COALESCE((
+  SELECT true FROM public.projection_coverage pc
+  WHERE pc.organization=change.organization AND pc.version_id=change.version_id
   AND pc.segmentation_id<>change.segmentation_id
- )) OR (change.operation='delete' AND NOT EXISTS (
-  SELECT FROM public.projection_coverage pc WHERE (pc.organization,pc.version_id)=(change.organization,change.version_id)
+  LIMIT 1
+ ),false)) OR (change.operation='delete' AND NOT COALESCE((
+  SELECT true FROM public.projection_coverage pc
+  WHERE pc.organization=change.organization AND pc.version_id=change.version_id
   AND pc.segmentation_id=change.segmentation_id
- ))
+  LIMIT 1
+ ),false) AND COALESCE((
+  SELECT true FROM public.record_versions v
+  JOIN public.records r ON r.organization=v.organization AND r.id=v.record_id
+  WHERE v.organization=change.organization AND v.id=change.version_id
+  AND NOT r.withdrawn
+  AND NOT COALESCE((SELECT true FROM public.tombstones t WHERE t.organization=r.organization AND t.record_id=r.id),false)
+  AND (v.id IS NOT DISTINCT FROM r.current_version_id OR v.id IS NOT DISTINCT FROM r.desired_version_id)
+  LIMIT 1
+ ),false))
  ON CONFLICT DO NOTHING;
+
+ -- Reclaim any historical conflict entry once a dead Version loses its last
+ -- coverage row. MVCC preserves prior entries for older read snapshots.
+ DELETE FROM public.record_modality_conflicts c
+ USING (
+  SELECT DISTINCT change.organization,change.version_id
+  FROM unnest(batches) AS batch CROSS JOIN LATERAL jsonb_to_recordset(batch) AS change(organization text,version_id text,segmentation_id text,operation text)
+  WHERE current_setting('transaction_isolation')='read committed'
+  AND change.operation='delete'
+  AND NOT COALESCE((
+   SELECT true FROM public.projection_coverage pc
+   WHERE pc.organization=change.organization AND pc.version_id=change.version_id
+   LIMIT 1
+  ),false) AND NOT COALESCE((
+   SELECT true FROM public.record_versions v
+   JOIN public.records r ON r.organization=v.organization AND r.id=v.record_id
+   WHERE v.organization=change.organization AND v.id=change.version_id
+   AND NOT r.withdrawn
+   AND NOT COALESCE((SELECT true FROM public.tombstones t WHERE t.organization=r.organization AND t.record_id=r.id),false)
+   AND (v.id IS NOT DISTINCT FROM r.current_version_id OR v.id IS NOT DISTINCT FROM r.desired_version_id)
+   LIMIT 1
+  ),false)
+ ) dead
+ WHERE c.organization=dead.organization AND c.version_id=dead.version_id;
  RETURN NULL;
 END
 $$;
