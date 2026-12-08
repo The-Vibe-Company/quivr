@@ -591,4 +591,98 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		checkMembership(cid, "r4", "text", false)
 	})
 
+	t.Run("dead Version coverage deletes do not accumulate conflicts", func(t *testing.T) {
+		installModalitySync(t)
+		exec := func(sql string, args ...any) { execSQL(t, sql, args...) }
+		var db string
+		if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&db); err != nil {
+			t.Fatal(err)
+		}
+		role := pgx.Identifier{db + "_purge_writer"}.Sanitize()
+		exec("CREATE ROLE " + role)
+		t.Cleanup(func() {
+			if _, err := pool.Exec(context.WithoutCancel(ctx), "DROP OWNED BY "+role+"; DROP ROLE "+role); err != nil {
+				t.Errorf("drop purge writer: %v", err)
+			}
+		})
+		exec("GRANT SELECT, INSERT, UPDATE, DELETE ON projection_coverage TO " + role)
+		exec("GRANT SELECT ON segmentations TO " + role)
+
+		// Set up four records covering superseded, withdrawn, tombstoned, and
+		// in-flight desired versions, plus a pre-existing stale conflict row.
+		exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id,desired_version_id,withdrawn)
+ VALUES($1,'dead-superseded',$2,'source','dead-superseded','v-sup-cur','v-sup-cur',false),
+       ($1,'dead-withdrawn',$2,'source','dead-withdrawn','v-wd','v-wd',true),
+       ($1,'dead-tombstoned',$2,'source','dead-tombstoned','v-tomb','v-tomb',false),
+       ($1,'live-promoting',$2,'source','live-promoting','v-prom-cur','v-prom-next',false)`, org, cid)
+		exec(`INSERT INTO tombstones(organization,record_id) VALUES($1,'dead-tombstoned')`, org)
+		exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready)
+ VALUES($1,'v-sup-old','dead-superseded','s1','d1',1,'','{}','blob','blob',true),
+       ($1,'v-sup-prev-conflict','dead-superseded','s2','d2',2,'','{}','blob','blob',true),
+       ($1,'v-sup-cur','dead-superseded','s3','d3',3,'','{}','blob','blob',true),
+       ($1,'v-wd','dead-withdrawn','s1','d1',1,'','{}','blob','blob',true),
+       ($1,'v-tomb','dead-tombstoned','s1','d1',1,'','{}','blob','blob',true),
+       ($1,'v-prom-cur','live-promoting','s1','d1',1,'','{}','blob','blob',true),
+       ($1,'v-prom-next','live-promoting','s2','d2',2,'','{}','blob','blob',true)`, org)
+		exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest,modality_mask)
+ SELECT organization,id,id,'fixture',id,1 FROM record_versions
+ WHERE organization=$1 AND id IN ('v-sup-old','v-sup-prev-conflict','v-sup-cur','v-wd','v-tomb','v-prom-cur','v-prom-next')`, org)
+		exec(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
+ SELECT organization,id,$2,id FROM record_versions
+ WHERE organization=$1 AND id IN ('v-sup-old','v-sup-prev-conflict','v-sup-cur','v-wd','v-tomb','v-prom-cur','v-prom-next')`, org, g.ID)
+		// Seed a previously-conflicted superseded version and an already-purged leaked conflict.
+		exec(`INSERT INTO record_modality_conflicts(organization,version_id)
+ VALUES($1,'v-sup-prev-conflict'),($1,'leaked-historical-dead') ON CONFLICT DO NOTHING`, org)
+
+		hasConflict := func(versionID string) bool {
+			t.Helper()
+			var exists bool
+			if err := pool.QueryRow(ctx, `SELECT EXISTS(
+ SELECT FROM record_modality_conflicts WHERE (organization,version_id)=($1,$2))`, org, versionID).Scan(&exists); err != nil {
+				t.Fatal(err)
+			}
+			return exists
+		}
+		deleteAsPurger := func(versionID string) {
+			t.Helper()
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(context.WithoutCancel(ctx))
+			if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+role); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM projection_coverage WHERE (organization,version_id)=($1,$2)`, org, versionID); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Purging superseded, withdrawn, and tombstoned versions must not add conflicts,
+		// and removing the last coverage of a previously-conflicted dead version reclaims it.
+		for _, dead := range []string{"v-sup-old", "v-sup-prev-conflict", "v-wd", "v-tomb"} {
+			deleteAsPurger(dead)
+			if hasConflict(dead) {
+				t.Fatalf("dead version %s must not remain in record_modality_conflicts after coverage purge", dead)
+			}
+		}
+		// Deleting coverage of a still-desired version must still mark it conflicted.
+		deleteAsPurger("v-prom-next")
+		if !hasConflict("v-prom-next") {
+			t.Fatalf("desired version v-prom-next must be marked conflicted after coverage delete")
+		}
+		// Re-installing the sync script reclaims previously-leaked dead conflicts
+		// while preserving live conflicts.
+		installModalitySync(t)
+		if hasConflict("leaked-historical-dead") {
+			t.Fatalf("sync install must reclaim leaked dead conflict entries")
+		}
+		if !hasConflict("v-prom-next") {
+			t.Fatalf("sync install must preserve live conflict entries")
+		}
+	})
+
 }
