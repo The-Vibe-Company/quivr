@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -653,8 +654,8 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 			if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+role); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tx.Exec(ctx, `DELETE FROM projection_coverage WHERE (organization,version_id)=($1,$2)`, org, versionID); err != nil {
-				t.Fatal(err)
+			if tag, err := tx.Exec(ctx, `DELETE FROM projection_coverage WHERE (organization,version_id)=($1,$2)`, org, versionID); err != nil || tag.RowsAffected() != 1 {
+				t.Fatalf("purge coverage %s rows=%d, want 1: %v", versionID, tag.RowsAffected(), err)
 			}
 			if err := tx.Commit(ctx); err != nil {
 				t.Fatal(err)
@@ -674,14 +675,25 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		if !hasConflict("v-prom-next") {
 			t.Fatalf("desired version v-prom-next must be marked conflicted after coverage delete")
 		}
-		// Re-installing the sync script reclaims previously-leaked dead conflicts
-		// while preserving live conflicts.
-		installModalitySync(t)
+		// The bounded prepare cleanup block reclaims previously-leaked dead
+		// conflicts while preserving live conflicts.
+		prepareBytes, err := os.ReadFile("../../../scripts/prepare_record_modality_masks.sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepareSQL := string(prepareBytes)
+		start := strings.Index(prepareSQL, "DO $$")
+		if start < 0 {
+			t.Fatal("prepare_record_modality_masks.sql missing bounded conflict reclamation DO block")
+		}
+		if _, err := pool.Exec(ctx, prepareSQL[start:]); err != nil {
+			t.Fatal(err)
+		}
 		if hasConflict("leaked-historical-dead") {
-			t.Fatalf("sync install must reclaim leaked dead conflict entries")
+			t.Fatalf("prepare cleanup must reclaim leaked dead conflict entries")
 		}
 		if !hasConflict("v-prom-next") {
-			t.Fatalf("sync install must preserve live conflict entries")
+			t.Fatalf("prepare cleanup must preserve live conflict entries")
 		}
 	})
 

@@ -187,21 +187,4 @@ DROP TRIGGER IF EXISTS record_catalog_modality_coverage ON record_modality_cover
 CREATE CONSTRAINT TRIGGER record_catalog_modality_coverage
  AFTER INSERT ON record_modality_coverage_batches
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION record_catalog_modality_on_coverage();
-
--- Reclaim historical conflict entries belonging to dead, uncovered Versions
--- accumulated before this trigger update. Live or covered Versions stay marked.
-DELETE FROM public.record_modality_conflicts c
-WHERE NOT COALESCE((
- SELECT true FROM public.projection_coverage pc
- WHERE pc.organization=c.organization AND pc.version_id=c.version_id
- LIMIT 1
-),false) AND NOT COALESCE((
- SELECT true FROM public.record_versions v
- JOIN public.records r ON r.organization=v.organization AND r.id=v.record_id
- WHERE v.organization=c.organization AND v.id=c.version_id
- AND NOT r.withdrawn
- AND NOT COALESCE((SELECT true FROM public.tombstones t WHERE t.organization=r.organization AND t.record_id=r.id),false)
- AND (v.id IS NOT DISTINCT FROM r.current_version_id OR v.id IS NOT DISTINCT FROM r.desired_version_id)
- LIMIT 1
-),false);
 COMMIT;
