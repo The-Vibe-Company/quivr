@@ -43,10 +43,13 @@ func readFile(t *testing.T, path string) string {
 // timeout so transient storage or cold-cache spikes do not abort healthy
 // searches, while Objective() continues to reflect max_latency_ms.
 func TestSearchHardBound(t *testing.T) {
+	if plugins.RetrievalDeadlineCap != 25*time.Second || plugins.RetrievalDeadlineCap >= 30*time.Second {
+		t.Fatalf("RetrievalDeadlineCap = %s, want 25s (< 30s API write timeout)", plugins.RetrievalDeadlineCap)
+	}
 	for _, objective := range []int{50, 1000, 2000, 3000, 6250, 10000} {
 		p := plugins.RetrievalProfile{MaxLatencyMS: objective}
-		if got := p.Deadline(); got != plugins.RetrievalDeadlineCap {
-			t.Errorf("objective %d ms: bound %s, want %s", objective, got, plugins.RetrievalDeadlineCap)
+		if got := p.Deadline(); got != 25*time.Second {
+			t.Errorf("objective %d ms: bound %s, want 25s", objective, got)
 		}
 		if got := p.Objective(); got != time.Duration(objective)*time.Millisecond {
 			t.Errorf("objective %d ms: Objective() %s, want %s", objective, got, time.Duration(objective)*time.Millisecond)

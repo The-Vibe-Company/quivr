@@ -108,8 +108,8 @@ func TestInvocationOwnsDeadlineInsideOuterEnvelope(t *testing.T) {
 			_, err := call.Invoke(context.Background(), pin, operation, func(ctx context.Context, _ string) ([]byte, error) {
 				end, ok := ctx.Deadline()
 				deadline = ok
-				if !ok || time.Until(end) > wantMax {
-					t.Errorf("%s deadline %v, want <= declared %s", operation, end, wantMax)
+				if remaining := time.Until(end); !ok || remaining > wantMax || remaining < wantMax-time.Second {
+					t.Errorf("%s remaining deadline %s, want in (%s, %s]", operation, remaining, wantMax-time.Second, wantMax)
 				}
 				return nil, errors.New("request construction ended")
 			}, nil, nil)
