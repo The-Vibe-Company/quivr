@@ -1,5 +1,37 @@
 # Changelog
 
+## [2.23.4](https://github.com/The-Vibe-Company/quivr/compare/v2.23.3...v2.23.4) (2026-12-07)
+
+
+### Bug Fixes
+
+* **catalog:** bound modality conflict lookups and remove TEMP trigger ([#4368](https://github.com/The-Vibe-Company/quivr/issues/4368)) ([c43e119](https://github.com/The-Vibe-Company/quivr/commit/c43e119730a4b2e46d6e7d2b45cf099b7c7283ae))
+* **modal:** fix FA3 wheel ABI and check imports at build time ([#4370](https://github.com/The-Vibe-Company/quivr/issues/4370)) ([672d23c](https://github.com/The-Vibe-Company/quivr/commit/672d23c259f5de88d06dcea8c5924e6d97ca1f27))
+* **perf:** harden rollback, single-flight cleanup, multi-corpus conflicts, and H100 compile recipe ([#4373](https://github.com/The-Vibe-Company/quivr/issues/4373)) ([1f16c4b](https://github.com/The-Vibe-Company/quivr/commit/1f16c4b23226cb7229f95802f137003f38fe980c))
+* **robustness:** cancel embedding siblings and harden inference metadata and timeouts ([#4365](https://github.com/The-Vibe-Company/quivr/issues/4365)) ([313d752](https://github.com/The-Vibe-Company/quivr/commit/313d7520ebf8f5410c553d2afcb1a9cb104e1a99))
+
+
+### Performance Improvements
+
+* **catalog:** seek modality pages and bound cold facets ([#4353](https://github.com/The-Vibe-Company/quivr/issues/4353)) ([e9037f2](https://github.com/The-Vibe-Company/quivr/commit/e9037f2438043430edbb9d8ab016a391ed7bbb7a))
+* **content:** batch lookup reads and search routing ([#4362](https://github.com/The-Vibe-Company/quivr/issues/4362)) ([a6600a6](https://github.com/The-Vibe-Company/quivr/commit/a6600a62a7de4ef9c686393499f96424751c5806))
+* **httpapi:** reduce query mapping allocations ([#4372](https://github.com/The-Vibe-Company/quivr/issues/4372)) ([e10d175](https://github.com/The-Vibe-Company/quivr/commit/e10d175e372cbace0d77cd5cf7885a0e5e791420))
+* **image-metadata:** stream box-filtered renditions ([#4359](https://github.com/The-Vibe-Company/quivr/issues/4359)) ([8d43ebe](https://github.com/The-Vibe-Company/quivr/commit/8d43ebeee88e69afec2b0ad57079d7e3558cc7dd))
+* **inference:** optimize Qwen rerank preparation and packed batches ([#4354](https://github.com/The-Vibe-Company/quivr/issues/4354)) ([77528d1](https://github.com/The-Vibe-Company/quivr/commit/77528d149f75eb17a57009bddf6a1e29457d27d6))
+* **ingest:** batch fresh compact embedding saves ([#4363](https://github.com/The-Vibe-Company/quivr/issues/4363)) ([1ce1aed](https://github.com/The-Vibe-Company/quivr/commit/1ce1aedd84560e34176332704864deadd15f410d))
+* **ingest:** batch journal writes and skip enrichment lookup ([#4364](https://github.com/The-Vibe-Company/quivr/issues/4364)) ([d14e00c](https://github.com/The-Vibe-Company/quivr/commit/d14e00cde3d7b9d929bfee0d499217c379f12c7a))
+* **ingest:** batch version metadata offloads ([#4355](https://github.com/The-Vibe-Company/quivr/issues/4355)) ([de02b3e](https://github.com/The-Vibe-Company/quivr/commit/de02b3e65460465f4f1d5df8682f378098ac3e7c))
+* **ingest:** inline routed normalization in stage one ([#4358](https://github.com/The-Vibe-Company/quivr/issues/4358)) ([7ff8e72](https://github.com/The-Vibe-Company/quivr/commit/7ff8e7226d7a8ed2e846b25c6dc4a762a1d63e58))
+* **multimodal-embed:** overlap ingestion and parallelize encoding ([#4360](https://github.com/The-Vibe-Company/quivr/issues/4360)) ([d84f1ae](https://github.com/The-Vibe-Company/quivr/commit/d84f1ae401b2744fd7eb6d4248295cd9cf7b5798))
+* **newsroom-retrieve:** coalesce concurrent rerank batches ([#4369](https://github.com/The-Vibe-Company/quivr/issues/4369)) ([fb757b6](https://github.com/The-Vibe-Company/quivr/commit/fb757b6e44e7883b21b9cfbb47f38f56c311e00d))
+* **postgres:** batch segmentation finalization and compact encoding ([#4367](https://github.com/The-Vibe-Company/quivr/issues/4367)) ([5f2a826](https://github.com/The-Vibe-Company/quivr/commit/5f2a82651d3f06a6f089b1bee40c022a186e4d4e))
+* **query-encoder:** remove loopback keep-alive response stalls ([#4366](https://github.com/The-Vibe-Company/quivr/issues/4366)) ([5d0a33f](https://github.com/The-Vibe-Company/quivr/commit/5d0a33faa98b947514913a66dbcbc68e262eb202))
+* **rebuild:** parallelize embedding writes and reuse validated plugin responses ([#4361](https://github.com/The-Vibe-Company/quivr/issues/4361)) ([b7d4cf3](https://github.com/The-Vibe-Company/quivr/commit/b7d4cf37b1f2fcd2439fae8fb223e2b274d2dd4b))
+* **retrieval:** cache rerank scores and reduce encoder overhead ([#4351](https://github.com/The-Vibe-Company/quivr/issues/4351)) ([7217289](https://github.com/The-Vibe-Company/quivr/commit/7217289c23ad3e26e5f3d608fdb348fc420fa6b4))
+* **retrieval:** hydrate verified passages and media in one lookup ([#4352](https://github.com/The-Vibe-Company/quivr/issues/4352)) ([0ba8abe](https://github.com/The-Vibe-Company/quivr/commit/0ba8abe9536168b13cf37ffff6648c628e9ce6f2))
+* **search-ui:** accelerate image search, feed and gallery ([#4350](https://github.com/The-Vibe-Company/quivr/issues/4350)) ([14352b7](https://github.com/The-Vibe-Company/quivr/commit/14352b701835a8761c52ddac59b03529f5510b92))
+* **weaviate:** avoid redundant grouped and photo reads ([#4357](https://github.com/The-Vibe-Company/quivr/issues/4357)) ([accb1f8](https://github.com/The-Vibe-Company/quivr/commit/accb1f8faf0fe41d6c7a6e6786655337c974c550))
+
 ## [2.23.3](https://github.com/The-Vibe-Company/quivr/compare/v2.23.2...v2.23.3) (2026-12-07)
 
 
