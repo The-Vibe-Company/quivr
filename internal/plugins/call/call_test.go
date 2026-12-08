@@ -191,7 +191,7 @@ var operations = []string{call.Normalize, call.SegmentAndEmbed, call.EmbedQuery,
 
 func policyPin() *plugins.Pin {
 	return &plugins.Pin{Endpoint: "http://127.0.0.1:1", ManifestDigest: "sha256:" + strings.Repeat("a", 64), Configuration: json.RawMessage(`{}`), Manifest: plugins.Manifest{ID: "test.calls", Version: "1.0.0", Compatibility: plugins.Compatibility{PluginAPI: ">=0.6.0 <0.14.0"}, Contributions: plugins.Contributions{
-		Normalizer: &plugins.Normalizer{TimeoutMS: 2000}, Ingestion: &plugins.Ingestion{TimeoutMS: 2000, QueryTimeoutMS: 2000}, Subscription: &plugins.Subscription{TimeoutMS: 2000}, Connector: &plugins.Connector{TimeoutMS: 2000, Attachments: &plugins.ConnectorAttachments{TimeoutMS: 2000}}, Retrieval: &plugins.Retrieval{},
+		Normalizer: &plugins.Normalizer{TimeoutMS: 2000}, Ingestion: &plugins.Ingestion{TimeoutMS: 2000, QueryTimeoutMS: 2000}, Subscription: &plugins.Subscription{TimeoutMS: 2000}, Connector: &plugins.Connector{TimeoutMS: 2000, Attachments: &plugins.ConnectorAttachments{TimeoutMS: 2000}}, Retrieval: &plugins.Retrieval{Profiles: map[string]plugins.RetrievalProfile{"fast": {MaxLatencyMS: 1000}}},
 	}}}
 }
 func peer(t *testing.T, pin *plugins.Pin, post http.HandlerFunc) *httptest.Server {
