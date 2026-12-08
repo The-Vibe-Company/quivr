@@ -39,13 +39,17 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
-// A profile's hard bound gives a search four times its latency objective,
-// never less than 2 s, and capped at 25 s so the error that ends a search
-// always reaches the client before the api's 30 s write timeout (THE-813).
+// Every profile shares the 25 s hard bound under the api's 30 s HTTP write
+// timeout so transient storage or cold-cache spikes do not abort healthy
+// searches, while Objective() continues to reflect max_latency_ms.
 func TestSearchHardBound(t *testing.T) {
-	for objective, want := range map[int]time.Duration{50: 2 * time.Second, 1000: 4 * time.Second, 2000: 8 * time.Second, 3000: 12 * time.Second, 6250: 25 * time.Second, 10000: 25 * time.Second} {
-		if got := (plugins.RetrievalProfile{MaxLatencyMS: objective}).Deadline(); got != want {
-			t.Errorf("objective %d ms: bound %s, want %s", objective, got, want)
+	for _, objective := range []int{50, 1000, 2000, 3000, 6250, 10000} {
+		p := plugins.RetrievalProfile{MaxLatencyMS: objective}
+		if got := p.Deadline(); got != plugins.RetrievalDeadlineCap {
+			t.Errorf("objective %d ms: bound %s, want %s", objective, got, plugins.RetrievalDeadlineCap)
+		}
+		if got := p.Objective(); got != time.Duration(objective)*time.Millisecond {
+			t.Errorf("objective %d ms: Objective() %s, want %s", objective, got, time.Duration(objective)*time.Millisecond)
 		}
 	}
 }

@@ -233,10 +233,9 @@ func TestPluginAnswersTheEngineRefuses(t *testing.T) {
 }
 
 // max_latency_ms is the profile's objective, not its deadline (THE-813): a
-// search may run past it, up to the profile's hard bound, four times the
-// objective and at least 2 s. The plugin's rounds see how long they have left.
-// A search past its objective still answers, and is flagged so the search
-// rollups count it (THE-828).
+// search may run past it, up to RetrievalDeadlineCap (25 s). The plugin's
+// rounds see how long they have left. A search past its objective still
+// answers, and is flagged so the search rollups count it (THE-828).
 func TestASearchMayRunPastItsObjective(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := &fakeProjection{candidates: []content.Candidate{{SegmentID: "a", GenerationID: "gen"}}}
@@ -263,8 +262,8 @@ func TestASearchMayRunPastItsObjective(t *testing.T) {
 				t.Fatalf("profile %s: usage %+v; want over its objective %v", profile, result.Usage, over)
 			}
 		}
-		if left["deep"] != 2*time.Second {
-			t.Fatalf("deep’s first round had %s left under a 50 ms objective; want its 2 s hard bound", left["deep"])
+		if left["deep"] != plugins.RetrievalDeadlineCap {
+			t.Fatalf("deep’s first round had %s left under a 50 ms objective; want %s hard bound", left["deep"], plugins.RetrievalDeadlineCap)
 		}
 	})
 }

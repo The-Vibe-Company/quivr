@@ -101,11 +101,15 @@ func TestInvocationOwnsDeadlineInsideOuterEnvelope(t *testing.T) {
 	for _, operation := range operations {
 		t.Run(operation, func(t *testing.T) {
 			var deadline bool
+			wantMax := 2 * time.Second
+			if operation == call.SearchRound {
+				wantMax = plugins.RetrievalDeadlineCap
+			}
 			_, err := call.Invoke(context.Background(), pin, operation, func(ctx context.Context, _ string) ([]byte, error) {
 				end, ok := ctx.Deadline()
 				deadline = ok
-				if !ok || time.Until(end) > 2*time.Second {
-					t.Errorf("%s deadline %v, want <= declared 2s", operation, end)
+				if !ok || time.Until(end) > wantMax {
+					t.Errorf("%s deadline %v, want <= declared %s", operation, end, wantMax)
 				}
 				return nil, errors.New("request construction ended")
 			}, nil, nil)
