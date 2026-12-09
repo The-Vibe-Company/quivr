@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,6 +48,7 @@ func (emulatorCredential) GetToken(context.Context, policy.TokenRequestOptions) 
 func startAzurite(t testing.TB) (*Store, *http.Client) {
 	t.Helper()
 	const host = "devstoreaccount1.localhost"
+	const startupTimeout = 15 * time.Second
 	dir := t.TempDir()
 	cert := filepath.Join(dir, "cert.pem")
 	key := filepath.Join(dir, "key.pem")
@@ -61,7 +63,7 @@ func startAzurite(t testing.TB) (*Store, *http.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command.Stderr = os.Stderr
+	command.Stderr = command.Stdout
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -70,11 +72,21 @@ func startAzurite(t testing.TB) (*Store, *http.Client) {
 		_ = command.Wait()
 	})
 	ready := make(chan string, 1)
+	var outputMu sync.Mutex
+	var startupOutput strings.Builder
+	startupLog := func() string {
+		outputMu.Lock()
+		defer outputMu.Unlock()
+		return startupOutput.String()
+	}
 	go func() {
 		defer close(ready)
 		reader := bufio.NewReader(lines)
 		for {
 			line, err := reader.ReadString('\n')
+			outputMu.Lock()
+			startupOutput.WriteString(line)
+			outputMu.Unlock()
 			if err != nil {
 				return
 			}
@@ -89,10 +101,10 @@ func startAzurite(t testing.TB) (*Store, *http.Client) {
 	select {
 	case address = <-ready:
 		if address == "" {
-			t.Fatal("Azurite exited before listening")
+			t.Fatalf("Azurite exited before listening; startup output:\n%s", startupLog())
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Azurite did not start within five seconds")
+	case <-time.After(startupTimeout):
+		t.Fatalf("Azurite did not start within %s; startup output:\n%s", startupTimeout, startupLog())
 	}
 	address = strings.TrimPrefix(address, "https://")
 	_, port, err := net.SplitHostPort(address)
