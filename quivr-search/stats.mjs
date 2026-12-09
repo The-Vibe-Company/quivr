@@ -44,12 +44,14 @@ export const unread = (row, since, readIds) =>
  * facet between each two of `query.buckets` (instants, newest first).
  */
 export function feedStats(rows, query, matched) {
-  const every = filterOf(query, matched);
-  const butRead = filterOf(query, matched, "read");
-  const butSources = filterOf(query, matched, "sources");
-  const butAlerts = filterOf(query, matched, "alerts");
-  const since = query.since ?? Infinity;
+  const { after = -Infinity, before = Infinity } = query;
+  const sources = new Set(query.sources || []);
+  const muted = new Set(query.muted || []);
+  const alerts = query.alerts || [];
+  const alertSet = new Set(alerts);
   const readIds = new Set(query.readIds || []);
+  const since = query.since ?? Infinity;
+  const unreadMode = query.read === "unread";
   const bounds = query.buckets || [];
   const out = {
     total: 0,
@@ -62,21 +64,32 @@ export function feedStats(rows, query, matched) {
     buckets: bounds.slice(1).map(() => 0),
   };
   for (const row of rows) {
-    if (every(row)) out.total += 1;
-    if (butRead(row)) {
+    const namespace = row.namespace;
+    const caught = matched.get(row.record_id);
+    const notMuted = !(muted.has(namespace) && !sources.has(namespace));
+    const inPeriod = row.at >= after && row.at < before;
+    const isUnreadRow =
+      row.at > since &&
+      !(readIds.size && readIds.has(`${row.record_id}:${row.version_id}`));
+    const unreadOk = !unreadMode || isUnreadRow;
+    const alertOk = !alerts.length || (caught && caught.some((id) => alertSet.has(id)));
+    const sourceOk = !sources.size || sources.has(namespace);
+    const every = notMuted && inPeriod && unreadOk && alertOk && sourceOk;
+    if (every) out.total += 1;
+    if (notMuted && inPeriod && alertOk && sourceOk) {
       out.all += 1;
-      if (unread(row, since, readIds)) out.unread += 1;
+      if (isUnreadRow) out.unread += 1;
     }
-    if (butSources(row))
-      out.sources[row.namespace] = (out.sources[row.namespace] || 0) + 1;
-    if (butAlerts(row)) {
-      const caught = matched.get(row.record_id);
+    if (notMuted && inPeriod && unreadOk && alertOk)
+      out.sources[namespace] = (out.sources[namespace] || 0) + 1;
+    if (notMuted && inPeriod && unreadOk && sourceOk) {
       if (caught?.length) {
         out.any_alert += 1;
-        for (const id of new Set(caught)) out.alerts[id] = (out.alerts[id] || 0) + 1;
+        if (caught.length === 1) out.alerts[caught[0]] = (out.alerts[caught[0]] || 0) + 1;
+        else for (const id of new Set(caught)) out.alerts[id] = (out.alerts[id] || 0) + 1;
       }
     }
-    if (bounds.length > 1 && every(row, false)) {
+    if (bounds.length > 1 && notMuted && unreadOk && alertOk && sourceOk) {
       const i = bucketOf(bounds, row.at);
       if (i >= 0) out.buckets[i] += 1;
     }
