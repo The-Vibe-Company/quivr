@@ -127,6 +127,54 @@ func BenchmarkHydrateProjectedMedia(b *testing.B) {
 // candidate shape emitted by Weaviate without compactDisplayPayload.
 func TestProjectedMediaHydration(t *testing.T) {
 	f, reader, projected, want, m := projectedMediaFixture(t, 0)
+	t.Run("audio and transcript timestamps", func(t *testing.T) {
+		c := projected[1]
+		pool := reader.Baseline.(postgres.ProjectionStore).Pool
+		if _, err := pool.Exec(t.Context(), `INSERT INTO version_blob_parts
+ (organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+ VALUES($1,$2,'source','audio-blob','source','audio/mpeg',1,$3)`, f.org, c.VersionID, content.Hash([]byte{1})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(t.Context(), `UPDATE record_versions SET extensions=
+ '{"audio-transcribe.transcript":{"schema_version":"1","data":{"duration_ms":9000,"segments":[
+  {"part_key":"body","start_rune":0,"end_rune":4,"start_ms":0,"end_ms":12},
+  {"part_key":"body","start_rune":4,"end_rune":10,"start_ms":25,"end_ms":54},
+  {"part_key":"other","start_rune":0,"end_rune":50,"start_ms":0,"end_ms":8000},
+  {"part_key":"body","start_rune":80,"end_rune":100,"start_ms":6000,"end_ms":9000}
+ ]}}}' WHERE (organization,id)=($1,$2)`, f.org, c.VersionID); err != nil {
+			t.Fatal(err)
+		}
+		canonical := c
+		canonical.DisplayPayload = nil
+		for _, tc := range []struct {
+			name      string
+			candidate content.Candidate
+		}{
+			{"canonical", canonical},
+			{"projected", c},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m.exchanges.Store(0)
+				got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{tc.candidate})
+				hit := got[0]
+				if err != nil || len(got) != 1 || hit.Segment.ID != c.SegmentID || hit.VersionID != c.VersionID {
+					t.Fatalf("audio hit %s: %+v, %v", c.SegmentID, got, err)
+				}
+				wantAnchor := content.TemporalAnchor{Unit: content.TemporalUnit, StartMS: 0, EndMS: 54}
+				if anchor := hit.Segment.Derivation.Temporal; anchor == nil || *anchor != wantAnchor {
+					t.Fatalf("overlapping transcript timestamps: %+v, want %+v", anchor, wantAnchor)
+				}
+				if media := hit.Media; media == nil || media.PartKey != "source" || media.MediaType != "audio/mpeg" ||
+					media.Modality != "audio" || media.DurationMS == nil || *media.DurationMS != 9000 || media.ThumbnailObjectKey != "" {
+					t.Fatalf("audio media: %+v", media)
+				}
+				if tc.name == "projected" && m.exchanges.Load() != 1 {
+					t.Fatalf("projected audio hydration used %d SQL exchanges, want one", m.exchanges.Load())
+				}
+			})
+		}
+	})
+
 	for _, tc := range []struct {
 		name       string
 		partKey    string

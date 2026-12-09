@@ -704,8 +704,8 @@ func hydrationLookupsSQL(response, hot bool) string {
 	if response {
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation"
 		innerSegmentFields = segmentFields
-		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.extensions_blob_id"
-		innerVersionFields = ",v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata,v.extensions_blob_id"
+		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.extensions_blob_id,v.transcript"
+		innerVersionFields = ",v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata,v.extensions_blob_id,v.extensions->'audio-transcribe.transcript'->'data' AS transcript"
 		generationFields = ",g.spaces,g.space_id," + servedSpacesSQL + " AS served_spaces"
 	}
 	if response || hot {
@@ -715,19 +715,18 @@ func hydrationLookupsSQL(response, hot bool) string {
 	if hot {
 		leadArg += ",$9::boolean[]"
 		leadField += ",display_metadata_missing"
-		// Older binaries can republish media under the same Version ID.
-		// Their materialized_at update invalidates the cached image flag.
-		outerVersionFields = ",v.has_image_parts,v.common_metadata,v.needs_extensions_blob"
-		innerVersionFields = `,CASE WHEN v.image_parts_materialized_at=v.materialized_at THEN v.has_image_parts END AS has_image_parts,
-		    CASE WHEN c.display_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
-		    c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob`
-		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text,sg.image_region"
+		outerVersionFields = ",v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript"
+		innerVersionFields = `,CASE WHEN c.display_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
+		    c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob,
+		    v.extensions_blob_id,v.extensions->'audio-transcribe.transcript'->'data' AS transcript`
+		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text,sg.image_region,sg.temporal,sg.modality"
 		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
 		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
 		    CASE WHEN jsonb_typeof(sg.derivation->'source_ranges')='array' THEN jsonb_array_length(sg.derivation->'source_ranges') ELSE 0 END AS source_ranges,
 		    coalesce(sg.derivation->>'source_separator','') AS source_separator,
-		    sg.end_offset>sg.start_offset AND sg.derivation->'region' IS NULL AND sg.derivation->'temporal' IS NULL AS simple_text,
-		    CASE WHEN sg.start_offset=0 AND sg.end_offset=0 AND sg.derivation->'temporal' IS NULL THEN sg.derivation->'region' END AS image_region`
+		    sg.end_offset>sg.start_offset AND sg.derivation->'region' IS NULL AS simple_text,
+		    CASE WHEN sg.start_offset=0 AND sg.end_offset=0 AND sg.derivation->'temporal' IS NULL THEN sg.derivation->'region' END AS image_region,
+		    sg.derivation->'temporal' AS temporal,coalesce(sg.derivation->>'modality','') AS modality`
 		generationFields = ",g.space_id," + servedSpacesSQL + " AS served_spaces"
 	}
 	routingFields, routingJoins := resolvedRoutingSQL(response || hot)
@@ -828,7 +827,7 @@ var hydrateSourcesSQL = `CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='
 ) END`
 
 // hydrateRowFieldsSQL lists the columns of a hit or lead row of hydrateSQL.
-const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,extensions_blob_id,title`
+const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,extensions_blob_id,title,transcript`
 
 // For pre-expansion writes, sort only the requested segmentation's segments
 // to retain the lowest-ordinal, then lowest-ID ordering of the old lead index.
@@ -869,21 +868,23 @@ var hydrateHeadSQL = hydrationLookupsSQL(true, false) + `, hits AS MATERIALIZED 
 // With stale statistics, filtering on Version and sorting by Part preference
 // in the same query lets PostgreSQL scan the Organization's blob-ID index for
 // each hit. Seek the Version prefix first, rejecting the next key on a miss,
-// then read that Version's Parts and select the preferred image.
-const hydrateImagePartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height
+// then read that Version's Parts and select the preferred media Part. Keep image priority for legacy hits.
+const hydrateMediaPartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height,
+ CASE WHEN lower(bp.media_type) LIKE 'audio/%' THEN 'audio' ELSE 'image' END AS modality
  FROM (SELECT bp.organization,bp.version_id FROM version_blob_parts bp
   WHERE NOT c.lead AND (bp.organization,bp.version_id)>=(c.organization,c.version_id)
   ORDER BY bp.organization,bp.version_id LIMIT 1) present
  CROSS JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
   WHERE (bp.organization,bp.version_id)>=(present.organization,present.version_id)
   ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES) bp
- WHERE (present.organization,present.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%'
- ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1`
+ WHERE (present.organization,present.version_id)=(c.organization,c.version_id) AND (lower(bp.media_type) LIKE 'image/%' OR lower(bp.media_type) LIKE 'audio/%')
+ ORDER BY bp.part_key<>c.part_key,
+ (lower(bp.media_type) LIKE 'audio/%')<>(c.modality='audio' OR c.transcript IS NOT NULL),bp.part_key LIMIT 1`
 
-const hydrateMediaFieldsSQL = `coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,'')`
+const hydrateMediaFieldsSQL = `coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,''),CASE WHEN bp.modality='audio' THEN 'audio' ELSE '' END`
 
 const hydrateThumbnailSQL = `LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
- WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
+ WHERE bp.modality='image' AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
  ORDER BY td.organization,td.version_id,td.part_key,td.kind,td.variant LIMIT 1) td ON (td.organization,td.version_id,td.part_key,td.kind,td.variant)=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')`
 
 const hydrateEmbeddingSQL = `LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256,'hex') AS id,c.embedding_space AS space_id
@@ -914,18 +915,18 @@ var hydrateTailSQL = `
   ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) req
  ` + leadSegmentLookupSQL + `
 ), rows AS (
- SELECT h.n,false AS lead,h.segment_id,h.part_key,h.start_offset,h.end_offset,h.text_sha256,h.derivation,h.embedding_space,` + prefixed("h.", hydrateRowFieldsSQL) + ` FROM hits h
+ SELECT h.n,false AS lead,coalesce(h.derivation->>'modality','') AS modality,h.segment_id,h.part_key,h.start_offset,h.end_offset,h.text_sha256,h.derivation,h.embedding_space,` + prefixed("h.", hydrateRowFieldsSQL) + ` FROM hits h
  UNION ALL
- SELECT l.n,true,l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
+ SELECT l.n,true,'',l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
 )
 SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.namespace,c.record_key,c.accepted_at,
  c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
- jsonb_build_object('source_ranges',c.derivation->'source_ranges','source_separator',c.derivation->'source_separator','region',c.derivation->'region','ordinal',coalesce((c.derivation->>'ordinal')::integer,0)),
+ jsonb_build_object('source_ranges',c.derivation->'source_ranges','source_separator',c.derivation->'source_separator','region',c.derivation->'region','temporal',c.derivation->'temporal','modality',c.derivation->'modality','ordinal',coalesce((c.derivation->>'ordinal')::integer,0)),
  ` + hydrateSourcesSQL + `,
  coalesce(c.title,''),c.common_metadata,
  CASE WHEN NOT c.lead AND c.extensions_blob_id IS NOT NULL THEN
  jsonb_build_object('key',xb.object_key,'sha256',xb.sha256,'size',xb.byte_length) END,
- coalesce(s.segment_count,0),
+ coalesce(s.segment_count,0),c.transcript,
  ` + hydrateMediaFieldsSQL + `
 FROM rows c
 LEFT JOIN LATERAL (SELECT xb.organization,xb.blob_id,xb.object_key,xb.sha256,xb.byte_length FROM content_blobs xb
@@ -946,7 +947,7 @@ LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_
  WHERE c.derivation->'region' IS NULL AND mb.blob_id IS NULL AND p.blob_id IS NOT NULL AND (b.organization,b.blob_id)>=(c.organization,p.blob_id)
  ORDER BY b.organization,b.blob_id LIMIT 1) b ON (b.organization,b.blob_id)=(c.organization,p.blob_id)
 ` + hydrateEmbeddingSQL + `
-LEFT JOIN LATERAL (` + hydrateImagePartSQL + `) bp ON true
+LEFT JOIN LATERAL (` + hydrateMediaPartSQL + `) bp ON true
 ` + hydrateThumbnailSQL
 
 // prefixed qualifies each column of a comma-separated list with prefix.
@@ -1099,7 +1100,7 @@ func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scop
 }
 
 // The hot read shares the canonical routing, eligibility and ACL predicates.
-// It reads canonical image and thumbnail references but skips excerpt Blob assembly.
+// It reads canonical media and thumbnail references but skips excerpt Blob assembly.
 var hotHydrateHeadSQL = hydrationLookupsSQL(false, true) + `, hits AS MATERIALIZED (
  SELECT c.*,false AS lead,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
@@ -1117,19 +1118,26 @@ var hotHydrateTailSQL = `
 SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
  c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,c.needs_extensions_blob,coalesce(seg.segment_count,0),
  c.ordinal,c.source_ranges,c.source_separator,
- c.simple_text,c.image_region,
- CASE WHEN c.has_image_parts IS NOT FALSE THEN (
-  SELECT jsonb_build_object('PartKey',bp.part_key,'MediaType',bp.media_type,'BlobID',bp.blob_id,
+ c.simple_text,c.image_region,c.temporal,c.modality,c.transcript,
+ CASE WHEN bp.part_key IS NOT NULL THEN
+  jsonb_build_object('PartKey',bp.part_key,'MediaType',bp.media_type,'BlobID',bp.blob_id,'Modality',CASE WHEN bp.modality='audio' THEN 'audio' ELSE '' END,
     'Width',coalesce(bp.width,0),'Height',coalesce(bp.height,0),'ThumbnailObjectKey',coalesce(td.object_key,''))
-  FROM LATERAL (` + hydrateImagePartSQL + `) bp
-  ` + hydrateThumbnailSQL + `
- ) END,
+ END,
+ CASE WHEN bp.modality='audio' AND c.extensions_blob_id IS NOT NULL THEN
+  jsonb_build_object('key',xb.object_key,'sha256',xb.sha256,'size',xb.byte_length)
+ END,
  coalesce(e.id,''),coalesce(e.space_id,''),
  CASE WHEN c.include_lead AND c.ordinal>0 THEN coalesce(
   CASE WHEN seg.lead_text_sha256 IS NOT NULL THEN seg.lead_segment_id END,ls.id,'') ELSE '' END,
  CASE WHEN c.include_lead AND c.ordinal>0 THEN coalesce(seg.lead_text_sha256,ls.text_sha256,'') ELSE '' END,
  coalesce(il.no_lead,false)
 FROM hits c
+LEFT JOIN LATERAL (` + hydrateMediaPartSQL + `) bp ON true
+` + hydrateThumbnailSQL + `
+LEFT JOIN LATERAL (
+ SELECT object_key,sha256,byte_length FROM content_blobs xb
+ WHERE bp.modality='audio' AND (xb.organization,xb.blob_id)=(c.organization,c.extensions_blob_id) OFFSET 0
+) xb ON true
 LEFT JOIN image_leads il ON (il.organization,il.version_id,il.segmentation_id)=(c.organization,c.version_id,c.segmentation_id)
 LEFT JOIN LATERAL (
  SELECT segment_count,lead_segment_id,lead_text_sha256 FROM segmentations seg
@@ -1215,12 +1223,12 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		var leadID, leadDigest string
 		var acceptedAt *time.Time
 		var simpleText, needsExtensionsBlob, imageWithoutLead bool
-		var commonMetadata, region, image []byte
+		var commonMetadata, region, temporal, media, extensionsBlob []byte
 		var l content.Located
 		h := &l.Hydrated
 		p := &h.Segment
 		if err := rows.Scan(&n, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
-			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText, &region, &image,
+			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText, &region, &temporal, &p.Derivation.Modality, &l.Transcript, &media, &extensionsBlob,
 			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest, &imageWithoutLead); err != nil {
 			return nil, nil, err
 		}
@@ -1230,16 +1238,33 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			continue
 		}
 		d := c.DisplayPayload
-		if d == nil || needsExtensionsBlob || sourceRanges > 1 {
+		if d == nil || needsExtensionsBlob && len(extensionsBlob) == 0 || sourceRanges > 1 {
 			fallback = append(fallback, i)
 			continue
 		}
-		if len(image) > 0 {
-			if err := json.Unmarshal(image, &h.Media); err != nil {
+		if len(media) > 0 {
+			if err := json.Unmarshal(media, &h.Media); err != nil {
 				return nil, nil, err
 			}
 		}
-		if !simpleText {
+		if len(temporal) > 0 {
+			if err := json.Unmarshal(temporal, &p.Derivation.Temporal); err != nil {
+				return nil, nil, err
+			}
+		}
+		if len(extensionsBlob) > 0 {
+			blob, err := versionJSONBlob(extensionsBlob)
+			if err != nil {
+				return nil, nil, err
+			}
+			if blob == nil || blob.Key == "" {
+				return nil, nil, content.ErrArtifactMissing
+			}
+			l.ExtensionsBlob = *blob
+		}
+		audio := p.Derivation.Modality == content.ModalityAudio && p.Derivation.Temporal.Valid() &&
+			h.Media != nil && h.Media.PartKey == p.PartKey && h.Media.Modality == content.ModalityAudio
+		if !simpleText && !audio {
 			// An image has an empty excerpt and a canonical region on the
 			// same image Part. matchesDisplay checks its excerpt digest.
 			if c.Text != "" || sourceRanges != 0 || len(region) == 0 ||
@@ -1533,8 +1558,8 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		h := &l.Hydrated
 		if err = rows.Scan(&n, &lead, &h.RecordID, &h.VersionID, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt,
 			&h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
-			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &extensionsBlob, &h.TotalPassages,
-			&media.PartKey, &media.MediaType, &media.BlobID, &mediaWidth, &mediaHeight, &media.ThumbnailObjectKey); err != nil {
+			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &extensionsBlob, &h.TotalPassages, &l.Transcript,
+			&media.PartKey, &media.MediaType, &media.BlobID, &mediaWidth, &mediaHeight, &media.ThumbnailObjectKey, &media.Modality); err != nil {
 			return nil, err
 		}
 		if media.PartKey != "" {

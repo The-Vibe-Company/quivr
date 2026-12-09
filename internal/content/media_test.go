@@ -84,7 +84,9 @@ func TestPluginSegmentationAnchors(t *testing.T) {
 		{"image region", SegmentInput{PartKey: "clip", Region: region, Modality: ModalityImage}, true},
 		{"video keyframe crop", SegmentInput{PartKey: "clip", Region: region, Temporal: instant, Modality: ModalityVideo}, true},
 		{"audio window", SegmentInput{PartKey: "clip", Temporal: &TemporalAnchor{Unit: TemporalUnit, StartMS: 0, EndMS: 900}, Modality: ModalityAudio}, true},
-		{"temporal text", SegmentInput{PartKey: "caption", End: 7, Temporal: instant}, false},
+		{"temporal text", SegmentInput{PartKey: "caption", End: 7, Temporal: instant}, true},
+		{"audio transcript", SegmentInput{PartKey: "caption", End: 7, Temporal: instant, Modality: ModalityAudio}, true},
+		{"audio transcript without a timestamp", SegmentInput{PartKey: "caption", End: 7, Modality: ModalityAudio}, false},
 		{"image text", SegmentInput{PartKey: "caption", End: 7, Modality: ModalityImage}, false},
 		{"unknown modality", SegmentInput{PartKey: "clip", Region: region, Modality: "smell"}, false},
 		{"temporal without modality", SegmentInput{PartKey: "clip", Temporal: instant}, false},
@@ -99,7 +101,8 @@ func TestPluginSegmentationAnchors(t *testing.T) {
 		}
 		if tc.ok {
 			d := seg.Segments[0].Derivation
-			if d.Modality != tc.input.Modality || (d.Temporal == nil) != (tc.input.Temporal == nil) {
+			if d.Modality != tc.input.Modality || (d.Temporal == nil) != (tc.input.Temporal == nil) ||
+				d.Temporal != nil && *d.Temporal != *tc.input.Temporal {
 				t.Fatalf("%s: derivation %+v", tc.name, d)
 			}
 			// The save boundary accepts what construction accepts,
@@ -109,15 +112,15 @@ func TestPluginSegmentationAnchors(t *testing.T) {
 			}
 		}
 	}
-	// A stored text segment that gained a temporal anchor is refused on save.
+	// A stored text segment with an invalid temporal anchor is refused on save.
 	seg, err := PluginSegmentation("org_media", v, "recipe", nil, []SegmentInput{{PartKey: "caption", End: 7}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seg.Segments[0].Derivation.Temporal = instant
+	seg.Segments[0].Derivation.Temporal = &TemporalAnchor{Unit: TemporalUnit, StartMS: 9, EndMS: 8}
 	seg.Segments[0].ID = SegmentID("org_media", seg.ID, seg.Segments[0])
 	if err := (Service{Baseline: savedSegmentations{}}).SaveSegmentation(context.Background(), "org_media", v, seg); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("temporal text segment saved: %v", err)
+		t.Fatalf("invalid temporal text segment saved: %v", err)
 	}
 }
 

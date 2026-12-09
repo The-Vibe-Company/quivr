@@ -24,6 +24,9 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/normalization"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/transport/httpapi"
+	"github.com/The-Vibe-Company/quivr/internal/uploads"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -270,6 +273,35 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 
 	otherScope := scope
 	otherScope.Corpora = []string{other.ID}
+	delegated, delegatedOther := scope, otherScope
+	delegated.VisibilityMode, delegatedOther.VisibilityMode = visibility.Enforce, visibility.Enforce
+	handler, err := httpapi.New(corpora.Store, contents, retrieval.Service{}, uploads.Service{},
+		map[string]corpus.Scope{"delegated": delegated, "other": delegatedOther}, []byte("part-content-cursor-key-0123456789"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeGET := func(key, principal string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v0/records/"+recordID+"/versions/"+versionID+"/parts/image/content", nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("X-Quivr-Actor", "0123456789abcdef0123456789abcdef")
+		req.Header.Set("X-Quivr-Principals", principal)
+		req.Header.Set("Range", "bytes=0-2")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	if res := rangeGET("delegated", "group:editors"); res.Code != http.StatusPartialContent || !bytes.Equal(res.Body.Bytes(), input[:3]) {
+		t.Fatalf("authorized range: HTTP %d, body %q", res.Code, res.Body)
+	}
+	for _, tc := range []struct{ key, principal string }{
+		{"delegated", "group:visitors"},
+		{"other", "group:editors"},
+	} {
+		if res := rangeGET(tc.key, tc.principal); res.Code != http.StatusNotFound || res.Header().Get("Content-Range") != "" {
+			t.Fatalf("hidden range for %s/%s: HTTP %d, headers %v", tc.key, tc.principal, res.Code, res.Header())
+		}
+	}
+
 	hidden := map[string]func() error{
 		"principal outside the ACL": func() error {
 			_, _, err := read(visibility.WithPrincipals(ctx, []string{"group:visitors"}), scope, recordID, "image", "")
@@ -339,4 +371,8 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 	if _, _, err := read(editor, scope, recordID, "image", "thumbnail"); !errors.Is(err, corpus.ErrNotFound) {
 		t.Fatalf("withdrawn: %v", err)
 	}
+	if res := rangeGET("delegated", "group:editors"); res.Code != http.StatusNotFound || res.Header().Get("Content-Range") != "" {
+		t.Fatalf("tombstoned range: HTTP %d, headers %v", res.Code, res.Header())
+	}
+
 }

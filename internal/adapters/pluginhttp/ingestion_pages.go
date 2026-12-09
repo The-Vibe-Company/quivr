@@ -127,7 +127,7 @@ func (i Ingestor) SegmentAndEmbedPage(ctx context.Context, org, corpusID string,
 			for k, r := range s.SourceRanges {
 				ranges[k] = content.SourceRange{PartKey: r.PartKey, Start: pos.RuneStart + r.Start, End: pos.RuneStart + r.End}
 			}
-			page.Segments[n] = processing.PluginSegment{SegmentInput: content.SegmentInput{PartKey: s.PartKey, Start: pos.RuneStart + s.Start, End: pos.RuneStart + s.End, SourceRanges: ranges, SourceSeparator: s.SourceSeparator, LexicalText: s.LexicalText, Provenance: s.Provenance}, Vectors: vectors}
+			page.Segments[n] = processing.PluginSegment{SegmentInput: content.SegmentInput{PartKey: s.PartKey, Start: pos.RuneStart + s.Start, End: pos.RuneStart + s.End, SourceRanges: ranges, SourceSeparator: s.SourceSeparator, LexicalText: s.LexicalText, Provenance: s.Provenance, Temporal: (*content.TemporalAnchor)(s.Temporal), Modality: s.Modality}, Vectors: vectors}
 		}
 		if answer.NextStart != nil {
 			pos.PageStart = *answer.NextStart

@@ -68,6 +68,10 @@ func TestIngestionPagesCoverLargeMultipartText(t *testing.T) {
 					end = min(start+chunkRunes, length)
 					segments = append(segments, map[string]any{"part_key": req.Parts[0].Key, "start": start, "end": end, "lexical_text": string([]rune(req.Parts[0].Text)[start:end]), "source_ranges": []map[string]any{{"part_key": req.Parts[0].Key, "start": start, "end": end}}, "vectors": map[string]any{"example.paged.text": []float32{1, 0, 0, 0}}})
 				}
+				if len(segments) > 0 {
+					segments[0]["temporal"] = map[string]any{"unit": "milliseconds", "start_ms": 120, "end_ms": 350}
+					segments[0]["modality"] = "audio"
+				}
 				answer := map[string]any{"segments": segments}
 				if end < length {
 					answer["next_start"] = end
@@ -87,7 +91,9 @@ func TestIngestionPagesCoverLargeMultipartText(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pin, err = plugins.LoadPinManifest([]byte(strings.Replace(strings.Replace(string(raw), "max_segments: 2", "max_segments: 16", 1), "max_response_bytes: 65536", "max_response_bytes: 2048", 1)), "paged", plugins.PinConfig{Endpoint: server.URL})
+			pin, err = plugins.LoadPinManifest([]byte(strings.NewReplacer("max_segments: 2", "max_segments: 16",
+				"max_response_bytes: 65536", "max_response_bytes: 2048",
+				">=0.18.0 <0.19.0", ">=0.23.0 <0.24.0").Replace(string(raw))), "paged", plugins.PinConfig{Endpoint: server.URL})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,7 +139,11 @@ func TestIngestionPagesCoverLargeMultipartText(t *testing.T) {
 						t.Fatalf("equivalent durable cursor changed page identity: %v vs %v", firstKeys, retryKeys)
 					}
 				}
-				for _, seg := range page.Segments {
+				for i, seg := range page.Segments {
+					if i == 0 && (seg.Modality != "audio" || seg.Temporal == nil || seg.Temporal.Unit != "milliseconds" ||
+						seg.Temporal.StartMS != 120 || seg.Temporal.EndMS != 350) {
+						t.Fatalf("page lost audio anchors: %+v", seg)
+					}
 					if seg.Start != ends[seg.PartKey] || len(seg.SourceRanges) != 1 || seg.SourceRanges[0].Start != seg.Start || seg.SourceRanges[0].End != seg.End {
 						t.Fatalf("lost/repeated source: %+v", seg)
 					}

@@ -42,9 +42,10 @@ func (p *partObjects) OpenVerified(_ context.Context, b content.Blob) (io.ReadCl
 // TestPartContentServesProtectedBytes owns the HTTP shape of the
 // Record-scoped content route: the verified bytes with their recorded type,
 // length and strong ETag; headers that forbid shared caching, sniffing and
-// active content; inline only for raster images; 304 without touching
+// active content; inline for allowlisted media; 304 without touching
 // storage; and the content read's refusals.
 func TestPartContentServesProtectedBytes(t *testing.T) {
+	audio := []byte("ID3samples")
 	thumb := []byte("\xff\xd8\xff thumbnail bytes")
 	svg := []byte("<svg xmlns='http://www.w3.org/2000/svg'/>")
 	corrupt := []byte("these are not the verified bytes")
@@ -52,9 +53,10 @@ func TestPartContentServesProtectedBytes(t *testing.T) {
 		objects: map[string]content.PartObject{
 			"image/thumbnail":  {MediaType: "image/jpeg", Blob: content.Blob{Key: "thumb", SHA256: content.Hash(thumb), Size: int64(len(thumb))}, Width: 16, Height: 12},
 			"drawing/original": {MediaType: "image/svg+xml", Blob: content.Blob{Key: "svg", SHA256: content.Hash(svg), Size: int64(len(svg))}},
+			"audio/original":   {MediaType: "audio/mpeg", Blob: content.Blob{Key: "audio", SHA256: content.Hash(audio), Size: int64(len(audio))}},
 			"broken/original":  {MediaType: "image/png", Blob: content.Blob{Key: "broken", SHA256: content.Hash([]byte("original")), Size: int64(len(corrupt))}},
 		},
-		data: map[string][]byte{"thumb": thumb, "svg": svg, "broken": corrupt},
+		data: map[string][]byte{"thumb": thumb, "svg": svg, "broken": corrupt, "audio": audio},
 	}
 	keys := map[string]corpus.Scope{
 		"reader": {Organization: "example", Actions: []string{"content:read"}, Corpora: []string{"photos"}},
@@ -111,6 +113,48 @@ func TestPartContentServesProtectedBytes(t *testing.T) {
 		t.Fatalf("corrupt object served %d of %d bytes", w.Body.Len(), len(corrupt))
 	}
 
+	audioETag := `"` + content.Hash(audio) + `"`
+	for _, tc := range []struct {
+		name, request, ifRange, contentRange, body string
+		status                                     int
+	}{
+		{"closed", "bytes=2-4", "", "bytes 2-4/10", "3sa", http.StatusPartialContent},
+		{"suffix", "bytes=-3", audioETag, "bytes 7-9/10", "les", http.StatusPartialContent},
+		{"open-ended", "bytes=7-", "", "bytes 7-9/10", "les", http.StatusPartialContent},
+		{"clamped", "bytes=7-24", "", "bytes 7-9/10", "les", http.StatusPartialContent},
+		{"out of bounds", "bytes=10-", "", "bytes */10", "", http.StatusRequestedRangeNotSatisfiable},
+		{"inverted", "bytes=7-5", "", "bytes */10", "", http.StatusRequestedRangeNotSatisfiable},
+		{"malformed", "bytes=+2-4", "", "bytes */10", "", http.StatusRequestedRangeNotSatisfiable},
+		{"stale validator", "bytes=2-4", `"stale"`, "", string(audio), http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := []string{"Range", tc.request}
+			if tc.ifRange != "" {
+				headers = append(headers, "If-Range", tc.ifRange)
+			}
+			opened := objects.opened
+			w := get("reader", base+"audio/content", headers...)
+			h := w.Header()
+			if w.Code != tc.status || h.Get("Accept-Ranges") != "bytes" ||
+				h.Get("Content-Range") != tc.contentRange || w.Body.String() != tc.body || h.Get("ETag") != audioETag {
+				t.Fatalf("audio response for %q: %d %v %q", tc.request, w.Code, h, w.Body)
+			}
+			if tc.status == http.StatusRequestedRangeNotSatisfiable {
+				if objects.opened != opened {
+					t.Fatal("invalid range opened storage")
+				}
+			} else if h.Get("Content-Type") != "audio/mpeg" || h.Get("Content-Disposition") != "inline" ||
+				h.Get("Content-Length") != strconv.Itoa(len(tc.body)) {
+				t.Fatalf("audio response headers: %v", h)
+			}
+		})
+	}
+	if w := get("reader", base+"broken/content", "Range", "bytes=0-2"); w.Code == http.StatusPartialContent || w.Header().Get("Content-Range") != "" {
+		t.Fatalf("corrupt range served before whole-object verification: %d %v", w.Code, w.Header())
+	}
+
+	opened = objects.opened
+
 	for _, tc := range []struct {
 		key, path string
 		status    int
@@ -122,8 +166,9 @@ func TestPartContentServesProtectedBytes(t *testing.T) {
 		{"other", base + "image/content?variant=thumbnail", http.StatusNotFound},
 		{"writer", base + "image/content?variant=thumbnail", http.StatusForbidden},
 	} {
-		w := get(tc.key, tc.path)
-		if w.Code != tc.status || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("ETag") != "" {
+		w := get(tc.key, tc.path, "Range", "bytes=0-0")
+		if w.Code != tc.status || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("ETag") != "" ||
+			w.Header().Get("Content-Range") != "" || objects.opened != opened {
 			t.Fatalf("%s %s: %d %v %s", tc.key, tc.path, w.Code, w.Header(), w.Body)
 		}
 	}

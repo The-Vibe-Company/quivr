@@ -292,28 +292,36 @@ func (a API) CandidateCommonMetadata(raw json.RawMessage) json.RawMessage {
 
 // Candidate is one served candidate: an authorized, current segment.
 type Candidate struct {
-	SegmentID       string          `json:"segment_id"`
-	RecordID        string          `json:"record_id"`
-	VersionID       string          `json:"version_id"`
-	PartKey         string          `json:"part_key"`
-	Text            string          `json:"text"`
-	Start           int             `json:"start"`
-	End             int             `json:"end"`
-	PassageText     string          `json:"passage_text,omitempty"`
-	SourceRanges    []SourceRange   `json:"source_ranges,omitempty"`
-	SourceSeparator string          `json:"source_separator,omitempty"`
-	Region          *ImageRegion    `json:"region,omitempty"`
-	Modality        string          `json:"modality,omitempty"`
-	Score           float64         `json:"score"`
-	Explanation     string          `json:"explanation,omitempty"`
-	Title           string          `json:"title,omitempty"`
-	CommonMetadata  json.RawMessage `json:"common_metadata,omitempty"`
-	PassageOrdinal  *int            `json:"passage_ordinal,omitempty"`
-	TotalPassages   int             `json:"total_passages,omitempty"`
-	LeadPassage     string          `json:"lead_passage,omitempty"`
+	SegmentID       string             `json:"segment_id"`
+	RecordID        string             `json:"record_id"`
+	VersionID       string             `json:"version_id"`
+	PartKey         string             `json:"part_key"`
+	Text            string             `json:"text"`
+	Start           int                `json:"start"`
+	End             int                `json:"end"`
+	PassageText     string             `json:"passage_text,omitempty"`
+	SourceRanges    []SourceRange      `json:"source_ranges,omitempty"`
+	SourceSeparator string             `json:"source_separator,omitempty"`
+	Region          *ImageRegion       `json:"region,omitempty"`
+	Modality        string             `json:"modality,omitempty"`
+	Temporal        *CandidateTemporal `json:"temporal,omitempty"`
+	Score           float64            `json:"score"`
+	Explanation     string             `json:"explanation,omitempty"`
+	Title           string             `json:"title,omitempty"`
+	CommonMetadata  json.RawMessage    `json:"common_metadata,omitempty"`
+	PassageOrdinal  *int               `json:"passage_ordinal,omitempty"`
+	TotalPassages   int                `json:"total_passages,omitempty"`
+	LeadPassage     string             `json:"lead_passage,omitempty"`
 	// Thumbnail is set only for an image candidate of a request that asked
 	// for thumbnails (Plugin API 0.24).
 	Thumbnail *CandidateThumbnail `json:"thumbnail,omitempty"`
+}
+
+// CandidateTemporal locates a passage on its media timeline.
+type CandidateTemporal struct {
+	Unit    string `json:"unit"`
+	StartMS int64  `json:"start_ms"`
+	EndMS   int64  `json:"end_ms"`
 }
 
 // servedCache memoizes the canonical json.Marshal bytes of an immutable
@@ -447,6 +455,14 @@ func appendCandidateJSON(dst []byte, c *Candidate, compactBuf, htmlBuf *bytes.Bu
 	if c.Modality != "" {
 		dst = append(dst, `,"modality":`...)
 		dst = appendJSONString(dst, c.Modality)
+	}
+	if c.Temporal != nil {
+		raw, err := json.Marshal(c.Temporal)
+		if err != nil {
+			return nil, false
+		}
+		dst = append(dst, `,"temporal":`...)
+		dst = append(dst, raw...)
 	}
 	dst = append(dst, `,"score":`...)
 	var ok bool
