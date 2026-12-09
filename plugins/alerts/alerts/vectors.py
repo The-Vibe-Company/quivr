@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import operator
 from typing import Any
 
 from quivr_plugin import Decision, Evaluation, TerminalError, match, no_match, not_ready
@@ -22,6 +21,11 @@ def _unit(vector: Any) -> list[float] | None:
         values = vector if types == {float} else list(map(float, vector))
     except (OverflowError, ValueError):
         return None
+    norm_sq = math.sumprod(values, values)
+    if 0.0 < norm_sq < math.inf and math.isfinite(norm_sq):
+        inv_norm = 1.0 / math.sqrt(norm_sq)
+        return [value * inv_norm for value in values]
+    # Zero, overflow or underflow needs the scale fallback; NaN/Inf never match.
     if not math.isfinite(sum(values)) and not all(map(math.isfinite, values)):
         return None
     scale = max(map(abs, values))
@@ -32,7 +36,7 @@ def _unit(vector: Any) -> list[float] | None:
         scaled = [value * inv_scale for value in values]
     else:
         scaled = [value / scale for value in values]
-    norm = math.sqrt(math.fsum(map(operator.mul, scaled, scaled)))
+    norm = math.sqrt(math.sumprod(scaled, scaled))
     inv_norm = 1.0 / norm
     return [value * inv_norm for value in scaled]
 
@@ -75,10 +79,8 @@ def _query_vector_fields(evaluation: Evaluation) -> tuple[str | None, Any]:
 def _best_segment(prepared: PreparedVectors, query_vector: list[float]) -> tuple[float, str, str] | None:
     """The (similarity, part key, segment ID) of the segment closest to a unit query vector, if any share its dimensions."""
     best: tuple[float, str, str] | None = None
-    fsum = math.fsum
-    mul = operator.mul
     for vector, part_key, segment_id in prepared.by_dim.get(len(query_vector)) or ():
-        similarity = fsum(map(mul, query_vector, vector))
+        similarity = math.sumprod(query_vector, vector)
         if similarity > 1.0:
             similarity = 1.0
         elif similarity < -1.0:

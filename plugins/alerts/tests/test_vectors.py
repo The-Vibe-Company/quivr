@@ -1,5 +1,7 @@
 """Local-vector decisions at the subscription handler, without model or network calls."""
 import math
+import operator
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -7,12 +9,39 @@ from unittest.mock import patch
 from quivr_plugin import TerminalError
 from quivr_plugin.testing import invoke_subscription_fixture
 
+from alerts import vectors as alerts_vectors
 from alerts.rule import plugin
 from support import handler_decisions
 
 SPACE = "text-space-1"
 DESCRIPTION = "Dock workers going on strike at a harbour"
 FIXTURES = Path(__file__).resolve().parent / "data"
+
+
+def legacy_unit(vector):
+    if not isinstance(vector, list) or not vector:
+        return None
+    types = set(map(type, vector))
+    if not types.issubset(alerts_vectors._NUMBER_TYPES):
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in vector):
+            return None
+    try:
+        values = vector if types == {float} else list(map(float, vector))
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(sum(values)) and not all(map(math.isfinite, values)):
+        return None
+    scale = max(map(abs, values))
+    if scale == 0.0:
+        return None
+    inv_scale = 1.0 / scale
+    if math.isfinite(inv_scale) and inv_scale != 0.0:
+        scaled = [value * inv_scale for value in values]
+    else:
+        scaled = [value / scale for value in values]
+    norm = math.sqrt(math.fsum(map(operator.mul, scaled, scaled)))
+    inv_norm = 1.0 / norm
+    return [value * inv_norm for value in scaled]
 
 
 def expression(kind="meaning", term="dockers"):
@@ -152,6 +181,40 @@ class Vectors(unittest.TestCase):
         self.assertEqual([item["decision"] for item in decisions], ["match"] * 5)
         # 3 article segments normalized once + 5 query vectors = 8 calls (not 3*5 + 5 = 20).
         self.assertEqual(unit_spy.call_count, 8)
+
+
+    def test_unit_normalization_preserves_bool_nan_inf_zero_and_extreme_values(self):
+        for invalid in ([], [0, 0], [0.0, -0.0], [True, 0], [False], [math.nan, 0], [math.inf, 0],
+                        [-math.inf, 0], ["1", 0], [10 ** 400, 1]):
+            with self.subTest(vector=invalid):
+                self.assertIsNone(alerts_vectors._unit(invalid))
+        self.assertEqual(alerts_vectors._unit([1, 0]), [1.0, 0.0])
+        self.assertEqual(alerts_vectors._unit([2, 0]), [1.0, 0.0])
+        self.assertEqual(alerts_vectors._unit([0, -1]), [0.0, -1.0])
+        self.assertEqual(alerts_vectors._unit([1e200]), [1.0])
+        self.assertEqual(alerts_vectors._unit([1e-300, 0]), [1.0, 0.0])
+        self.assertEqual(alerts_vectors._unit([5e-324, 0]), [1.0, 0.0])
+        for vector in ([1e308, 1e308], [1e-200, 1e-200], [1e200, 1e200, 1e200],
+                       [1e-320, 1e-320], [1e154, 1e154], [1e155, 1e155]):
+            with self.subTest(vector=vector):
+                self.assertEqual(alerts_vectors._unit(vector), legacy_unit(vector))
+
+    def test_unit_normalization_before_after_benchmark(self):
+        vector = [((number % 23) - 11) / 7.0 for number in range(2048)]
+        repetitions = 300
+        started = time.perf_counter()
+        for _ in range(repetitions):
+            legacy_unit(vector)
+        legacy_seconds = time.perf_counter() - started
+        started = time.perf_counter()
+        for _ in range(repetitions):
+            alerts_vectors._unit(vector)
+        current_seconds = time.perf_counter() - started
+        current = alerts_vectors._unit(vector)
+        expected = legacy_unit(vector)
+        self.assertTrue(all(abs(left - right) < 1e-12 for left, right in zip(current, expected)))
+        print(f'\n_unit 2048 values x {repetitions}: before {legacy_seconds:.6f}s, after {current_seconds:.6f}s')
+        self.assertLess(current_seconds, legacy_seconds)
 
 
 if __name__ == "__main__":

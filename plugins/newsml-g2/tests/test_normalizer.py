@@ -1,16 +1,57 @@
 """NewsML mapping, safety and limits at the SDK invocation boundary."""
+import html
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from xml.etree.ElementTree import fromstring
 
 import jsonschema
 import yaml
 from quivr_plugin.testing import build_request, expect_response, invoke_fixture
+from newsml_g2 import normalizer as normalizer_module
 from newsml_g2.normalizer import plugin
 
 ROOT = Path(__file__).resolve().parent.parent
 NAR = 'http://iptc.org/std/nar/2006-10-01/'
+
+
+def legacy_bound_fields(data, budget, *, marker=False):
+    if normalizer_module._json_bytes(data) <= budget:
+        return False
+    keys = list(data)
+    if marker:
+        data['truncated'] = True
+    for key in reversed(keys):
+        if normalizer_module._json_bytes(data) <= budget:
+            break
+        if key != 'source_type':
+            del data[key]
+    return True
+
+
+def legacy_editorial_notes(item):
+    notes = []
+    seen = set()
+    for node in item.findall('contentMeta/description', {'': NAR}):
+        if not normalizer_module._is_quarantined_description(node):
+            continue
+        text = normalizer_module._text(node)
+        if not text:
+            continue
+        bounded_text = text[:normalizer_module.MAX_EDITORIAL_NOTE_CHARS]
+        key = ' '.join(bounded_text.split())
+        if key in seen:
+            continue
+        if normalizer_module._json_bytes(notes + [bounded_text]) > normalizer_module.MAX_EDITORIAL_NOTES_BYTES:
+            break
+        seen.add(key)
+        notes.append(bounded_text)
+        if len(notes) >= normalizer_module.MAX_EDITORIAL_NOTES:
+            break
+    return notes
 
 
 class Normalizer(unittest.TestCase):
@@ -646,3 +687,97 @@ class Normalizer(unittest.TestCase):
         self.assertEqual(large_remote[0]['residref'], 'res:0')
         self.assertEqual(large_remote[1]['residref'], 'res:1')
         self._validate_document_and_common_schemas(large_resp)
+
+    def test_inherited_context_is_copied_only_when_language_or_direction_is_mutated(self):
+        xml = (
+            f'<newsMessage xmlns="{NAR}"><itemSet>'
+            '<newsItem guid="urn:example:one" version="1"><contentMeta><language tag="fr"/><headline>Un</headline></contentMeta>'
+            '<contentSet><inlineXML><p xmlns="">Texte</p></inlineXML></contentSet></newsItem>'
+            '<newsItem guid="urn:example:two" version="1"><contentMeta><headline>Two</headline></contentMeta>'
+            '<contentSet><inlineXML><p xmlns="">Body</p></inlineXML></contentSet></newsItem>'
+            '</itemSet></newsMessage>'
+        )
+        response = expect_response(self.invoke(xml))
+        self.assertEqual(response.language, 'fr')
+        parts = [p for p in response.manifest.parts if p.content.kind == 'text']
+        self.assertEqual([p.content.text for p in parts], ['Un', 'Texte', 'Two', 'Body'])
+        self.assertEqual(parts[0].extensions['newsml-g2.text'].data, {'language': 'fr'})
+        self.assertEqual(parts[1].extensions['newsml-g2.text'].data, {'language': 'fr'})
+        self.assertIsNone(parts[2].extensions)
+        self.assertIsNone(parts[3].extensions)
+
+    def test_json_budget_helpers_preserve_exact_bytes(self):
+        for index in range(60):
+            data = {'source_type': 'news_item', 'truncated': index % 3 == 0,
+                    'language': 'en', 'dir': 'rtl'}
+            for number in range(index % 8):
+                data[f'key-{number}'] = ('a&<b>' * (number + 1)) + 'é' * (index % 4) + ('\u2028' if number % 2 else '')
+            for budget in (0, 10, 50, 120, 400):
+                for marker in (False, True):
+                    with self.subTest(index=index, budget=budget, marker=marker):
+                        legacy = dict(data)
+                        current = dict(data)
+                        expected = legacy_bound_fields(legacy, budget, marker=marker)
+                        actual = normalizer_module._bound_fields(current, budget, marker=marker)
+                        self.assertEqual(actual, expected)
+                        self.assertEqual(current, legacy)
+
+        data = {'source_type': 'news_item'}
+        data.update({f'key-{number:03d}': ('a&<b>' * 20) + str(number) for number in range(300)})
+        budget = normalizer_module._json_bytes(data) // 2
+        legacy_times, current_times = [], []
+        for _ in range(3):
+            legacy = dict(data)
+            started = time.perf_counter()
+            legacy_bound_fields(legacy, budget, marker=True)
+            legacy_times.append(time.perf_counter() - started)
+            current = dict(data)
+            started = time.perf_counter()
+            normalizer_module._bound_fields(current, budget, marker=True)
+            current_times.append(time.perf_counter() - started)
+        self.assertEqual(current, legacy)
+        legacy_seconds, current_seconds = min(legacy_times), min(current_times)
+        print(f'\nbound_fields 300 keys: before {legacy_seconds:.6f}s, after {current_seconds:.6f}s')
+        self.assertLess(current_seconds, legacy_seconds)
+
+    def test_editorial_note_budget_matches_legacy_bytes_at_boundaries(self):
+        text = ('A&B<C>' * 70) + ('é' * 40) + '\u2028'
+        descriptions = ''.join(
+            f'<description role="extrole:comment">{html.escape(f"{text}{number}")}</description>'
+            for number in range(30)
+        )
+        xml = f'<newsItem xmlns="{NAR}"><contentMeta>{descriptions}</contentMeta></newsItem>'
+        item = fromstring(xml)
+        notes = normalizer_module._editorial_notes(item)
+        self.assertEqual(notes, legacy_editorial_notes(item))
+        self.assertLessEqual(len(notes), normalizer_module.MAX_EDITORIAL_NOTES)
+        if len(notes) < 30:
+            next_note = f'{text}{len(notes)}'
+            self.assertGreater(
+                normalizer_module._json_bytes(notes + [next_note]),
+                normalizer_module.MAX_EDITORIAL_NOTES_BYTES,
+            )
+        response = expect_response(self.invoke(xml))
+        self.assertEqual(response.extensions['newsml-g2.document'].data['editorial_notes'], notes)
+
+    def test_editorial_note_benchmark_before_after(self):
+        text = 'A&B<C>' * 50
+        descriptions = ''.join(
+            f'<description role="extrole:comment">{html.escape(f"{text}{number}")}</description>'
+            for number in range(500)
+        )
+        item = fromstring(f'<newsItem xmlns="{NAR}"><contentMeta>{descriptions}</contentMeta></newsItem>')
+        with patch.object(normalizer_module, 'MAX_EDITORIAL_NOTES', 500), \
+                patch.object(normalizer_module, 'MAX_EDITORIAL_NOTES_BYTES', 10 ** 9):
+            legacy_times, current_times = [], []
+            for _ in range(3):
+                started = time.perf_counter()
+                legacy = legacy_editorial_notes(item)
+                legacy_times.append(time.perf_counter() - started)
+                started = time.perf_counter()
+                current = normalizer_module._editorial_notes(item)
+                current_times.append(time.perf_counter() - started)
+        self.assertEqual(current, legacy)
+        legacy_seconds, current_seconds = min(legacy_times), min(current_times)
+        print(f'\neditorial_notes 500 notes: before {legacy_seconds:.6f}s, after {current_seconds:.6f}s')
+        self.assertLess(current_seconds, legacy_seconds)
