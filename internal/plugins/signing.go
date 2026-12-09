@@ -11,11 +11,13 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
-
-	"github.com/The-Vibe-Company/quivr/internal/secretinput"
 )
 
 // EnvSigningKeys maps plugin ids to independent key rings. Secrets are
@@ -47,6 +49,14 @@ type SigningKey struct {
 type SigningKeys struct {
 	Active string       `json:"active"`
 	Keys   []SigningKey `json:"keys"`
+
+	prepared *preparedSigningKey
+}
+
+type preparedSigningKey struct {
+	key    SigningKey
+	secret []byte
+	header string
 }
 
 func (k SigningKey) validAt(now int64) bool {
@@ -56,6 +66,10 @@ func (k SigningKey) validAt(now int64) bool {
 // ParseSigningKeys deliberately returns a constant error: malformed secret
 // configuration must never leak into logs or public diagnostics.
 func ParseSigningKeys(raw []byte) (SigningKeys, error) {
+	return parseSigningKeys(raw, false)
+}
+
+func parseSigningKeys(raw []byte, prepare bool) (SigningKeys, error) {
 	var ring SigningKeys
 	if jsonv2.Unmarshal(raw, &ring, jsonv2.RejectUnknownMembers(true)) != nil || len(ring.Keys) == 0 || len(ring.Keys) > 16 || ring.Active == "" {
 		return SigningKeys{}, ErrSigningKeys
@@ -67,6 +81,8 @@ func ParseSigningKeys(raw []byte) (SigningKeys, error) {
 	if jsonv2.Unmarshal(raw, &fields) != nil {
 		return SigningKeys{}, ErrSigningKeys
 	}
+	var active SigningKey
+	var activeSecret []byte
 	for i, key := range ring.Keys {
 		if bytes.Equal(bytes.TrimSpace(fields.Keys[i]["not_before"]), []byte("null")) || bytes.Equal(bytes.TrimSpace(fields.Keys[i]["not_after"]), []byte("null")) {
 			return SigningKeys{}, ErrSigningKeys
@@ -76,9 +92,15 @@ func ParseSigningKeys(raw []byte) (SigningKeys, error) {
 			return SigningKeys{}, ErrSigningKeys
 		}
 		seen[key.ID] = true
+		if key.ID == ring.Active {
+			active, activeSecret = key, secret
+		}
 	}
-	if !seen[ring.Active] {
+	if activeSecret == nil {
 		return SigningKeys{}, ErrSigningKeys
+	}
+	if prepare {
+		ring.prepared = &preparedSigningKey{key: active, secret: activeSecret, header: encodeEngineHeader(active.ID)}
 	}
 	return ring, nil
 }
@@ -102,15 +124,117 @@ func ParseEngineSigningKeys(raw []byte, now time.Time) (map[string]SigningKeys, 
 
 // EngineSigningKeys resolves one plugin's secret ring, including registry pins.
 func EngineSigningKeys(id string) (SigningKeys, error) {
-	raw, err := secretinput.Read(EnvSigningKeys)
-	if err != nil {
+	ring, err := engineSigningKeys(id)
+	// Callers may edit their ring. The cache and request contexts share its
+	// original slice, so only give callers a copy.
+	ring.Keys = slices.Clone(ring.Keys)
+	return ring, err
+}
+
+type engineSigningSource struct {
+	value string
+	path  string
+	file  os.FileInfo
+}
+
+type engineSigningSnapshot struct {
+	source engineSigningSource
+	rings  map[string]SigningKeys
+}
+
+var engineSigningCache atomic.Pointer[engineSigningSnapshot]
+
+func engineSigningKeys(id string) (SigningKeys, error) {
+	ring, ok := loadEngineSigningKeys()[id]
+	if !ok {
 		return SigningKeys{}, ErrSigningKeys
 	}
-	all, err := decodeEngineSigningKeys([]byte(raw))
-	if err != nil {
-		return SigningKeys{}, err
+	return ring, nil
+}
+
+func currentEngineSigningSource() (engineSigningSource, error) {
+	value := os.Getenv(EnvSigningKeys)
+	path := os.Getenv(EnvSigningKeys + "_FILE")
+	if path == "" {
+		return engineSigningSource{value: value}, nil
 	}
-	return ParseSigningKeys(all[id])
+	if value != "" {
+		return engineSigningSource{}, ErrSigningKeys
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return engineSigningSource{}, ErrSigningKeys
+	}
+	return engineSigningSource{path: path, file: info}, nil
+}
+
+func sameSigningFile(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size() && a.Mode() == b.Mode()
+}
+
+func (s *engineSigningSnapshot) matches(source engineSigningSource) bool {
+	if s == nil || s.source.path != source.path || s.source.value != source.value {
+		return false
+	}
+	return source.file == nil || sameSigningFile(s.source.file, source.file)
+}
+
+func (s *engineSigningSource) read() ([]byte, error) {
+	if s.file == nil {
+		return []byte(s.value), nil
+	}
+	file, err := os.Open(s.path)
+	if err != nil {
+		return nil, ErrSigningKeys
+	}
+	defer file.Close()
+	before, err := file.Stat()
+	if err != nil {
+		return nil, ErrSigningKeys
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		return nil, ErrSigningKeys
+	}
+	// Use the opened file's identity in case a rotation occurred between
+	// stat and open. Reject in-place edits observed during the read.
+	after, err := file.Stat()
+	if err != nil || !sameSigningFile(before, after) {
+		return nil, ErrSigningKeys
+	}
+	s.file = after
+	return raw, nil
+}
+
+func loadEngineSigningKeys() map[string]SigningKeys {
+	source, err := currentEngineSigningSource()
+	if err != nil {
+		return nil
+	}
+	snapshot := engineSigningCache.Load()
+	if snapshot.matches(source) {
+		return snapshot.rings
+	}
+	raw, err := source.read()
+	if err != nil {
+		return nil
+	}
+	all, _ := decodeEngineSigningKeys(raw)
+	rings := make(map[string]SigningKeys, len(all))
+	for id, rawRing := range all {
+		ring, err := parseSigningKeys(rawRing, true)
+		if err != nil {
+			// Runtime lookup has always validated the requested ring separately.
+			continue
+		}
+		rings[id] = ring
+	}
+	if source.file == nil || source.file.Mode().IsRegular() {
+		// Publish an immutable snapshot without replacing one installed by
+		// a concurrent lookup while we were loading this version.
+		engineSigningCache.CompareAndSwap(snapshot, &engineSigningSnapshot{source: source, rings: rings})
+	}
+	return rings
 }
 
 func decodeEngineSigningKeys(raw []byte) (map[string]json.RawMessage, error) {
@@ -130,6 +254,28 @@ func (ring SigningKeys) activeAt(now time.Time) SigningKey {
 	return SigningKey{}
 }
 
+type engineTokenHeader struct {
+	Algorithm string `json:"alg"`
+	KeyID     string `json:"kid"`
+	Type      string `json:"typ"`
+}
+
+func encodeEngineHeader(keyID string) string {
+	header, _ := json.Marshal(engineTokenHeader{Algorithm: "HS256", KeyID: keyID, Type: "quivr-engine+jwt"})
+	return base64.RawURLEncoding.EncodeToString(header)
+}
+
+type engineTokenClaims struct {
+	Audience     string `json:"aud"`
+	BodySHA256   string `json:"body_sha256"`
+	Contribution string `json:"contribution"`
+	ExpiresAt    int64  `json:"exp"`
+	IssuedAt     int64  `json:"iat"`
+	Method       string `json:"method"`
+	PluginID     string `json:"plugin_id"`
+	Target       string `json:"target"`
+}
+
 // EngineToken binds exact request bytes and the operation to a plugin audience.
 // Tokens last at most 60 seconds and are issued separately for every request.
 func EngineToken(ring SigningKeys, pluginID, method, target string, body []byte, now time.Time, expiry time.Time) (string, error) {
@@ -140,19 +286,36 @@ func EngineToken(ring SigningKeys, pluginID, method, target string, body []byte,
 		return "", ErrSigningKeys
 	}
 	selected := ring.activeAt(now)
-	secret, err := base64.RawURLEncoding.Strict().DecodeString(selected.Secret)
-	if err != nil || len(secret) < 32 {
-		return "", ErrSigningKeys
+	var secret []byte
+	var header string
+	// Honor edits to returned rings and keep supporting manually built rings.
+	if prepared := ring.prepared; prepared != nil && prepared.key == selected {
+		secret, header = prepared.secret, prepared.header
+	} else {
+		var err error
+		secret, err = base64.RawURLEncoding.Strict().DecodeString(selected.Secret)
+		if err != nil || len(secret) < 32 {
+			return "", ErrSigningKeys
+		}
+		header = encodeEngineHeader(selected.ID)
 	}
-	header, _ := json.Marshal(map[string]string{"alg": "HS256", "typ": "quivr-engine+jwt", "kid": selected.ID})
 	contribution := "discovery"
 	path := strings.SplitN(target, "?", 2)[0]
 	if parts := strings.Split(path, "/"); len(parts) >= 4 && parts[1] == "v0" && parts[2] == "contributions" {
 		contribution = parts[3]
 	}
 	sum := sha256.Sum256(body)
-	claims, _ := json.Marshal(map[string]any{"aud": pluginID, "plugin_id": pluginID, "contribution": contribution, "method": method, "target": target, "iat": now.Unix(), "exp": expiry.Unix(), "body_sha256": hex.EncodeToString(sum[:])})
-	input := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
+	claims, _ := json.Marshal(engineTokenClaims{
+		Audience:     pluginID,
+		BodySHA256:   hex.EncodeToString(sum[:]),
+		Contribution: contribution,
+		ExpiresAt:    expiry.Unix(),
+		IssuedAt:     now.Unix(),
+		Method:       method,
+		PluginID:     pluginID,
+		Target:       target,
+	})
+	input := header + "." + base64.RawURLEncoding.EncodeToString(claims)
 	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write([]byte(input))
 	return input + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
@@ -191,7 +354,7 @@ func SigningContext(ctx context.Context, pin *Pin) (context.Context, error) {
 	if !pin.Speaks(FeatureSignedCalls) {
 		return ctx, nil
 	}
-	ring, err := EngineSigningKeys(pin.Manifest.ID)
+	ring, err := engineSigningKeys(pin.Manifest.ID)
 	if err != nil {
 		return ctx, err
 	}
