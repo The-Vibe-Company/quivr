@@ -35,16 +35,16 @@ type Config struct {
 }
 
 type Store struct {
-	service   *service.Client
-	container *container.Client
-	name      string
-	metrics   atomic.Pointer[telemetry.DependencyMetrics]
+	service     *service.Client
+	container   *container.Client
+	name        string
+	baseBlobURL string
+	metrics     atomic.Pointer[telemetry.DependencyMetrics]
 
 	stagingDeletes chan struct{}
 
 	delegationMu sync.Mutex
-	delegation   *service.UserDelegationCredential
-	keyExpiry    time.Time
+	delegation   atomic.Pointer[delegationKey]
 }
 
 // New authenticates with the projected Microsoft Entra workload identity.
@@ -90,7 +90,16 @@ func newStore(cfg Config, credential azcore.TokenCredential, transport http.Roun
 	if err != nil {
 		return nil, errors.New("Azure Blob client setup failed")
 	}
-	return &Store{service: client, container: client.NewContainerClient(cfg.Container), name: cfg.Container, stagingDeletes: make(chan struct{}, 16)}, nil
+	objects := client.NewContainerClient(cfg.Container)
+	base, err := url.Parse(objects.URL())
+	if err != nil || base.Scheme != "https" || base.Hostname() == "" ||
+		base.User != nil || base.ForceQuery || base.RawQuery != "" || base.Fragment != "" {
+		return nil, errors.New("invalid Azure Blob container URL")
+	}
+	return &Store{
+		service: client, container: objects, name: cfg.Container,
+		baseBlobURL: base.String() + "/", stagingDeletes: make(chan struct{}, 16),
+	}, nil
 }
 
 func (s *Store) SetMetrics(m *telemetry.DependencyMetrics) {
