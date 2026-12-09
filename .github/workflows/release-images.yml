@@ -12,6 +12,9 @@ jobs:
   verification:
     if: startsWith(github.event.release.tag_name, 'v2.')
     uses: ./.github/workflows/verify.yml
+    permissions:
+      contents: read
+      pull-requests: read
     with:
       ref: ${{ github.sha }}
   prepare:

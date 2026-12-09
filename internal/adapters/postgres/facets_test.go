@@ -22,6 +22,7 @@ import (
 // Owns aggregation on real storage: current eligible documents, distinct array
 // members, typed values, UTC buckets and predicates before bounded top values.
 func TestFacetsAcrossCorpora(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -190,6 +191,7 @@ func publishFaceted(t *testing.T, ctx context.Context, pool *pgxpool.Pool, svc c
 // until it is refreshed, serves whole days of the timeline, and steps aside
 // for another generation; a sample is scaled and says so.
 func TestFastFacets(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -534,6 +536,7 @@ func TestFastFacets(t *testing.T) {
 // string_array fields) and asserting exact parity with multi-field aggregation
 // across CountFacets, CountFacetsFast, and sampled facetRows (below != "").
 func TestFacetsSingleField(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

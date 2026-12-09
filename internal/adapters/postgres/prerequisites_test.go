@@ -16,6 +16,7 @@ import (
 // The stock server and DBA-provisioned login own compatibility at the SQL
 // boundary. TestMain bootstraps the blank database with this same login.
 func TestExternalPostgresPrerequisites(t *testing.T) {
+	// This test changes permissions on the shared restricted-login database.
 	if os.Getenv("QUIVR_EXTERNAL_POSTGRES") != "1" {
 		t.Skip("requires the stock PostgreSQL fixture and restricted login")
 	}

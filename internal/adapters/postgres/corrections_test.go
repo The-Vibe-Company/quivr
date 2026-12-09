@@ -26,9 +26,10 @@ import (
 // admission refuses superseded and withdrawn ordinary notices but admits the
 // withdrawal notice.
 func TestCorrectionAndWithdrawalNotices(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f := newCorrectionFixture(t, ctx, "adapter-corrections-")
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-corrections-")
 	pool, org, scope, store, contents, service := f.pool, f.org, f.scope, f.store, f.contents, f.service
 	publish, count, noticeOf, commit := f.publish, f.count, f.noticeOf, f.commit
 	var err error
@@ -282,9 +283,10 @@ func TestCorrectionAndWithdrawalNotices(t *testing.T) {
 // before that correction finishes; afterwards the work is parked without a
 // new attempt and leaves the backlog, and the correction is admitted.
 func TestNoLongerMatchesSupersededByLaterCorrection(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f := newCorrectionFixture(t, ctx, "adapter-rematch-")
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-rematch-")
 	sub := f.subscribe("s")
 	evaluation := postgres.EvaluationStore{Pool: f.store.Pool}
 	ds := postgres.DeliveryStore{Pool: f.store.Pool, Organization: f.org}
@@ -370,9 +372,10 @@ func TestNoLongerMatchesSupersededByLaterCorrection(t *testing.T) {
 // linking its invalidated Match; one that matched only B gets a
 // match.no_longer_matches for B's Match.
 func TestRevertNotices(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f := newCorrectionFixture(t, ctx, "adapter-revert-")
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-revert-")
 	onA, onB := f.subscribe("a"), f.subscribe("b")
 	evaluation := postgres.EvaluationStore{Pool: f.store.Pool}
 	decide := func(sub monitoring.Subscription, record, version string, matches bool, want string) {
@@ -421,9 +424,8 @@ type correctionFixture struct {
 	query    monitoring.SavedQuery
 }
 
-func newCorrectionFixture(t *testing.T, ctx context.Context, prefix string) *correctionFixture {
+func newCorrectionFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, prefix string) *correctionFixture {
 	t.Helper()
-	pool := adapterPool(t, ctx)
 	f := &correctionFixture{t: t, ctx: ctx, pool: pool, run: fmt.Sprint(time.Now().UnixNano()), store: contentStores(pool)}
 	f.org = prefix + f.run
 	f.scope = corpus.Scope{Organization: f.org, Actions: []string{"corpora:write", "content:write", "content:read", "monitoring:read", "monitoring:write"}, Corpora: []string{"*"}}

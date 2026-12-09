@@ -2,9 +2,7 @@ package postgres_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"os"
 	"sort"
 	"testing"
 	"time"
@@ -12,34 +10,16 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestRecordCatalogKeysetTraversal reads the real catalog: stable key order,
 // withdrawn Records included, Corpus and Organization isolation, and bounded
 // exclusive-key pages.
 func TestRecordCatalogKeysetTraversal(t *testing.T) {
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := adapterPool(t, ctx)
 	store := contentStores(pool)
 	service := content.Service{Submissions: store, Receipts: store, RecordStore: store, Versions: store, Materialization: store, Catalog: store}
 	corpora := corpus.Service{Store: postgres.Store{Pool: pool}}
@@ -103,6 +83,7 @@ func TestRecordCatalogKeysetTraversal(t *testing.T) {
 // Owns the storage contracts for current-Version dates, range counts, and tuple
 // paging under arrivals. The ID-order owner above covers resynchronization.
 func TestRecordCatalogAcceptanceTraversal(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

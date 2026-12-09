@@ -13,12 +13,10 @@ import (
 // Prune discovery must include organizations in any of the three sources,
 // and visit index boundaries instead of scanning their history.
 func TestPruneOrganizationDiscoverySeeks(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if _, err := pool.Exec(ctx, `
 INSERT INTO organization_journals (organization) VALUES ('head-only'), ('events-a');
 INSERT INTO change_events (organization,sequence,event_id,corpus_id,event_type,resource_type,resource_id)

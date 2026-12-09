@@ -93,7 +93,7 @@ contributions:
 
 func newBackfillFixtureForPlugin(t *testing.T, ctx context.Context, enriched, unenriched int, pluginID string) *backfillFixture {
 	t.Helper()
-	return newBackfillFixtureWithPool(t, ctx, rebuildAdapterPool(t, ctx), enriched, unenriched, pluginID)
+	return newBackfillFixtureWithPool(t, ctx, adapterPool(t, ctx), enriched, unenriched, pluginID)
 }
 
 func newBackfillFixtureWithPool(t *testing.T, ctx context.Context, pool *pgxpool.Pool, enriched, unenriched int, pluginID string) *backfillFixture {
@@ -316,13 +316,30 @@ func addSecondaryOwner(t *testing.T, ctx context.Context, f *backfillFixture) (r
 // first step, fills Versions after its checkpoint without a content event,
 // and stops committing as soon as it is paused or canceled.
 func TestBackfillScopeCheckpointAndControl(t *testing.T) {
+	parallelAdapterTest(t)
 	// A fresh bulk acceptance can outpace PostgreSQL's statistics refresh.
 	// The API gives an estimate five seconds; candidate lookup must also keep
 	// progressing after committed coverage, without waiting for autovacuum.
 	t.Run("fresh corpus progresses before statistics refresh", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 		defer cancel()
-		f := newBackfillFixture(t, ctx, 92, 100)
+		cfg := postgres.AdapterPoolConfig(t, ctx)
+		// Only fixture seeding uses asynchronous commits. The backfill reads
+		// and writes below use the configured pool after seeding.
+		seedConfig := cfg.Copy()
+		seedConfig.ConnConfig.RuntimeParams["synchronous_commit"] = "off"
+		seed, err := pgxpool.NewWithConfig(ctx, seedConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(seed.Close)
+		f := newBackfillFixtureWithPool(t, ctx, seed, 92, 100, "example.fill")
+		pool, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		f.pool, f.store = pool, contentStores(pool)
 		query, done := context.WithTimeout(ctx, 5*time.Second)
 		size, err := f.store.BackfillSize(query, f.org, f.spec(nil), f.corpusID)
 		done()
@@ -584,6 +601,7 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 // an existing owner's cuts stay on the Fill path even when those cuts differ
 // from the served segmentation.
 func TestBackfillEvaluationSelectionAndAtomicCoverage(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	f := newBackfillFixture(t, ctx, 3, 0)
@@ -814,9 +832,10 @@ func countMatchingSQL(queries []string, substr string) int {
 // mixed standard/independent/skip/withdrawn accounting, idempotent replay,
 // and pause/generation fencing.
 func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	basePool := rebuildAdapterPool(t, ctx)
+	basePool := adapterPool(t, ctx)
 	tracer := &backfillQueryCounter{}
 	cfg := basePool.Config()
 	cfg.ConnConfig.Tracer = tracer

@@ -26,6 +26,7 @@ import (
 // The service owns secret generation/comparison and scoped administration. No
 // fake implements those contracts; expiry is moved in SQL instead of sleeping.
 func TestConnectorTokensStayScopedAndRotateWithoutExtendingOldSecrets(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -200,6 +201,7 @@ func (s *tokenPushSource) Receive(_ context.Context, r connectors.ReceiveRequest
 // This owns transport/auth integration against real durable tokens. The only
 // stand-in is the source receiver; it does not implement token authorization.
 func TestConnectorTokenHTTPShowsSecretsOnceAndAuthenticatesBeforeReceiving(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

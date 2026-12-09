@@ -2,11 +2,7 @@ package postgres_test
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -23,10 +19,12 @@ import (
 // Owns nonblocking database setup and resumable performance-index maintenance
 // against real PostgreSQL, including invalid-index recovery and name conflicts.
 func TestDatabaseSetupAndBackgroundLookupIndexes(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	parallelAdapterTest(t)
 	for _, upgraded := range []bool{false, true} {
 		t.Run(map[bool]string{false: "fresh", true: "upgrade"}[upgraded], func(t *testing.T) {
+			parallelAdapterTest(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
 			pool := scratchDatabase(t, ctx)
 			if upgraded {
 				if err := postgres.Migrate(ctx, pool); err != nil {
@@ -254,51 +252,7 @@ AND wait_event_type='Lock' AND pid<>pg_backend_pid() LIMIT 1), 0)`).Scan(&buildP
 // migration history can be exercised without touching shared state.
 func scratchDatabase(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	admin, err := pgxpool.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(admin.Close)
-	suffix := make([]byte, 6)
-	if _, err = rand.Read(suffix); err != nil {
-		t.Fatal(err)
-	}
-	name := "quivr_migrate_" + hex.EncodeToString(suffix)
-	if _, err = admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
-			t.Errorf("drop %s: %v", name, err)
-		}
-	})
-	scratch, err := pgxpool.ParseConfig(cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scratch.ConnConfig.Database = name
-	pool, err := pgxpool.NewWithConfig(ctx, scratch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return postgres.EmptyAdapterPool(t, ctx)
 }
 
 // embedded copies the embedded migrations whose names match keep.
@@ -323,6 +277,7 @@ func embedded(t *testing.T, keep *regexp.Regexp) fstest.MapFS {
 }
 
 func TestDatabaseAtNumberedHeadMigratesForwardToStampedMigrations(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := scratchDatabase(t, ctx)
@@ -361,6 +316,7 @@ func TestDatabaseAtNumberedHeadMigratesForwardToStampedMigrations(t *testing.T) 
 }
 
 func TestSchemaReadyRequiresEveryEmbeddedMigration(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := scratchDatabase(t, ctx)
@@ -408,6 +364,7 @@ func TestSchemaReadyRequiresEveryEmbeddedMigration(t *testing.T) {
 // The real database owns the opt-in contract guarantee: default migrations
 // leave old writers usable, and a failed contract rolls back its bookkeeping.
 func TestContractMigrationRequiresExplicitOperator(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool := scratchDatabase(t, ctx)

@@ -19,9 +19,10 @@ import (
 // This owns the cross-Version transaction boundary. Single-Version refusal,
 // retirement, replay and rollback remain owned by the atomic match test.
 func TestMatchGroupSharesJournalAcrossRecordVersions(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	f := newCorrectionFixture(t, ctx, "adapter-match-group-")
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-match-group-")
 	sub := f.subscribe("s")
 	evaluation := postgres.EvaluationStore{Pool: f.pool}
 	intent := func(record, version string) monitoring.Intent {

@@ -16,6 +16,7 @@ import (
 // Owns PostgreSQL query/batch dependency counting via pgx tracer hooks without
 // requiring OTLP export or a live database.
 func TestAttachDependencyMetricsCountsQueriesAndBatches(t *testing.T) {
+	t.Parallel()
 	cfg, err := pgxpool.ParseConfig("postgres://localhost/bench?sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +61,7 @@ func TestAttachDependencyMetricsCountsQueriesAndBatches(t *testing.T) {
 // The PGX callbacks own the production grouping used in the slow derive log.
 // A batch with a lock is charged once, even if it contains several statements.
 func TestDeriveTimingGroupsPGXWork(t *testing.T) {
+	// This test replaces the process-wide default logger.
 	var logs strings.Builder
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))

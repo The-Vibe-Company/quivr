@@ -174,6 +174,7 @@ func (w *pluginWorld) version(receiptID string) (content.Receipt, content.Versio
 // Temporal activity does: nothing is recorded by the lost invocation and the
 // Version ends with exactly one published Manifest.
 func TestPluginKilledMidInvocationConvergesOnOneManifest(t *testing.T) {
+	// This test sets the process-wide plugin discovery TTL.
 	// This test owns durable recovery independently of discovery expiry.
 	t.Setenv("QUIVR_PLUGIN_DISCOVERY_TTL", "0")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -265,6 +266,7 @@ func (h *hangingInvocation) Write(p []byte) (int, error) {
 // input Manifest quarantined, with the structured reason on the Version read
 // and the Receipt, and a record.quarantined Change Event.
 func TestFailedNormalizationsQuarantineBeforeAnyCanonicalCommit(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	w := newPluginWorld(t, ctx, "normalizer-failures")

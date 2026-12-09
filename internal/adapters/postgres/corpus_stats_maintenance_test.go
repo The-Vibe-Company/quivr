@@ -15,6 +15,7 @@ import (
 // Bootstrap failures can contain driver connection details or server payloads.
 // The error logged by maintenance keeps only diagnostics safe to share.
 func TestCorpusStatsBootstrapErrorRedaction(t *testing.T) {
+	t.Parallel()
 	const privateDetail = "fixture-private-database-payload"
 	for _, tc := range []struct {
 		name string

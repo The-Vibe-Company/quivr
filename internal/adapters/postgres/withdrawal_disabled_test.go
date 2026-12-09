@@ -21,9 +21,10 @@ import (
 // so a pause longer than the window still delivers it, while a Delivery that
 // was already admissible before the disable keeps its original window.
 func TestWithdrawalNoticeSurvivesDisableAndReenable(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f := newCorrectionFixture(t, ctx, "adapter-reenable-")
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-reenable-")
 	sub := f.subscribe("s")
 	evaluation := postgres.EvaluationStore{Pool: f.store.Pool}
 	ds := postgres.DeliveryStore{Pool: f.store.Pool, Organization: f.org}

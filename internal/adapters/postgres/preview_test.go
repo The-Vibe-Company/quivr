@@ -13,9 +13,10 @@ import (
 // correction's acceptance; a withdrawn one does not appear; the window and
 // the limit bound the listing.
 func TestRecentListsCurrentEligibleVersionsNewestFirst(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	f := newCorrectionFixture(t, ctx, "adapter-preview-")
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-preview-")
 	corrected, _ := f.publish("corrected", "first", "First text")
 	older, olderVersion := f.publish("older", "second", "Second text")
 	withdrawn, _ := f.publish("withdrawn", "third", "Third text")

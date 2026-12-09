@@ -32,6 +32,7 @@ func mergeSnap(field string, f snapshotField) facetSnapshot {
 // when every other Corpus holds no value of the field, never for dates, and
 // only when it kept at least the values asked for.
 func TestFacetSnapshotMergeExactness(t *testing.T) {
+	t.Parallel()
 	const name = "metadata.subjects"
 	full := topBuckets(facetSnapshotValues)
 	incomplete := snapshotField{Type: "string", Complete: false, Buckets: full}

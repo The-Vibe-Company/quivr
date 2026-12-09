@@ -3,12 +3,10 @@ package postgres
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -104,6 +102,7 @@ func (*segmentWriteTracer) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBa
 // vectorization, deterministic ascending lock order, and idempotent conflict
 // handling.
 func TestSegmentWriteUnnestSQLContracts(t *testing.T) {
+	t.Parallel()
 	checks := []struct {
 		name      string
 		sql       string
@@ -212,6 +211,7 @@ func TestSegmentWriteUnnestSQLContracts(t *testing.T) {
 }
 
 func TestPrepareSegmentInsertBatchBuildsAlignedArraysWithoutMutatingInput(t *testing.T) {
+	t.Parallel()
 	empty, err := prepareSegmentInsertBatch(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -261,6 +261,7 @@ func TestPrepareSegmentInsertBatchBuildsAlignedArraysWithoutMutatingInput(t *tes
 }
 
 func TestPrepareCompactEmbeddingBatchSortsDeduplicatesAndValidatesDigests(t *testing.T) {
+	t.Parallel()
 	empty, err := prepareCompactEmbeddingBatch(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -311,6 +312,7 @@ func TestPrepareCompactEmbeddingBatchSortsDeduplicatesAndValidatesDigests(t *tes
 }
 
 func TestPrepareCompactCoverageBatchValidatesAndMergesBitmaps(t *testing.T) {
+	t.Parallel()
 	seg := content.Segmentation{ID: "seg-id", VersionID: "ver-id"}
 	g := content.Generation{ID: "gen-id", SpaceID: "space-a", Spaces: []content.GenerationSpace{{ID: "space-a"}, {ID: "space-b"}}, SpacesProjected: true}
 	f2 := &content.EmbeddingFile{ID: 20, RowCount: 10}
@@ -350,6 +352,7 @@ func TestPrepareCompactCoverageBatchValidatesAndMergesBitmaps(t *testing.T) {
 }
 
 func TestSegmentWriteTracerCountsStatementsAndRoundtrips(t *testing.T) {
+	t.Parallel()
 	tr := &segmentWriteTracer{}
 	ctx := context.Background()
 
@@ -376,62 +379,24 @@ func TestSegmentWriteTracerCountsStatementsAndRoundtrips(t *testing.T) {
 
 func segmentWritePool(tb testing.TB, ctx context.Context, maxConns int32, tracer pgx.QueryTracer) *pgxpool.Pool {
 	tb.Helper()
-	configPath := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if configPath == "" {
-		tb.Skip("real PostgreSQL suite runs inside make adapter-postgres")
+	template := "template0"
+	if _, test := tb.(*testing.T); test && adapterDatabases.migrated != "" {
+		template = adapterDatabases.migrated
 	}
-	raw, err := os.ReadFile(configPath)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	var config struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(raw, &config); err != nil {
-		tb.Fatal(err)
-	}
-	admin, err := pgxpool.New(ctx, config.DatabaseURL)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	suffix := make([]byte, 6)
-	if _, err = rand.Read(suffix); err != nil {
-		admin.Close()
-		tb.Fatal(err)
-	}
-	name := "seg_write_" + hex.EncodeToString(suffix)
-	if _, err = admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		admin.Close()
-		tb.Fatal(err)
-	}
-	poolCfg, err := pgxpool.ParseConfig(config.DatabaseURL)
-	if err != nil {
-		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
-		admin.Close()
-		tb.Fatal(err)
-	}
-	poolCfg.ConnConfig.Database = name
+	poolCfg := adapterDatabaseConfig(tb, ctx, template)
 	poolCfg.MaxConns = maxConns
 	if tracer != nil {
 		poolCfg.ConnConfig.Tracer = tracer
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
-		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
-		admin.Close()
 		tb.Fatal(err)
 	}
-	tb.Cleanup(func() {
-		pool.Close()
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(cleanupCtx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
-			tb.Errorf("drop %s: %v", name, err)
+	tb.Cleanup(pool.Close)
+	if template == "template0" {
+		if err := Migrate(ctx, pool); err != nil {
+			tb.Fatal(err)
 		}
-		admin.Close()
-	})
-	if err = Migrate(ctx, pool); err != nil {
-		tb.Fatal(err)
 	}
 	return pool
 }
@@ -543,6 +508,7 @@ func buildTestEmbeddings(org, corpusID string, seg content.Segmentation, space c
 // statement-count gate (N=500) and byte-identical row round-trip for
 // SaveSegmentation, SaveEmbeddingGroup, and insertCompactCoverage.
 func TestSaveSegmentationAndEmbeddingsStatementBounds(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	tracer := &segmentWriteTracer{}
@@ -701,6 +667,7 @@ func TestSaveSegmentationAndEmbeddingsStatementBounds(t *testing.T) {
 //  2. Mid-batch failure interruption followed by replay converges cleanly with
 //     byte-identical rows via ON CONFLICT DO NOTHING.
 func TestSortedSegmentUnnestDeadlockFreeAndReplayConverges(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := segmentWritePool(t, ctx, 32, nil)

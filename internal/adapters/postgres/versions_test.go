@@ -2,9 +2,7 @@ package postgres_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -47,24 +45,7 @@ func (*statementCounter) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatc
 // countedPool connects to the suite's bootstrapped database, counting statements.
 func countedPool(tb testing.TB, ctx context.Context) (*pgxpool.Pool, *statementCounter) {
 	tb.Helper()
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		tb.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		tb.Fatal(err)
-	}
-	config, err := pgxpool.ParseConfig(cfg.DatabaseURL)
-	if err != nil {
-		tb.Fatal(err)
-	}
+	config := postgres.AdapterPoolConfig(tb, ctx)
 	counter := &statementCounter{}
 	config.ConnConfig.Tracer = counter
 	pool, err := pgxpool.NewWithConfig(ctx, config)
@@ -149,6 +130,7 @@ func (f canonicalFixture) ids() []string {
 // equal to Version's, and leaves the columns it skips zero. Duplicate and
 // unknown IDs are harmless; invisible Versions are omitted as Version hides them.
 func TestCanonicalVersionsMatchVersionInOneStatement(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	pool, statements := countedPool(t, ctx)
@@ -217,6 +199,7 @@ func TestCanonicalVersionsMatchVersionInOneStatement(t *testing.T) {
 // read per Version, where TrustedVersion needs several statements and reads
 // the normalized text too.
 func TestTrustedVersionsContentMatchesTrustedVersion(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	pool, statements := countedPool(t, ctx)

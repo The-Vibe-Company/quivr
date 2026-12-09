@@ -10,6 +10,7 @@ import (
 )
 
 func TestPostgresTLSPolicyCoversEveryHost(t *testing.T) {
+	parallelAdapterTest(t)
 	enabled, disabled := true, false
 	for _, tc := range []struct {
 		name, dsn  string

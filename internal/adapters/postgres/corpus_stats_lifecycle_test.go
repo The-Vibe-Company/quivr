@@ -13,6 +13,7 @@ import (
 // The ledger owner uses canonical fixtures; this owner protects the distinct
 // risk of a real publication/acceptance transaction omitting its observation.
 func TestCorpusStatsPublicationLifecycle(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

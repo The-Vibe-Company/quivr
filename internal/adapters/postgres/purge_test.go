@@ -95,6 +95,7 @@ func backdate(t *testing.T, ctx context.Context, pool *pgxpool.Pool, org string)
 // generation of an unrouted Corpus are never selected. Claims honour the grace
 // period and leases, and a completed purge is recorded once.
 func TestPurgeSelectsOnlyAbandonedGenerations(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "purge-generations")
 	defer cancel()
 	routedCorpus, unrouted := f.corpus("routed"), f.corpus("unrouted")
@@ -187,9 +188,10 @@ func TestPurgeSelectsOnlyAbandonedGenerations(t *testing.T) {
 // revert semantics ever re-point a Record to an old Version, this test fails
 // and the purge must also clear that Version's coverage.
 func TestPurgeSelectsOnlyDeadVersionsAndSurvivesRevert(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f := newCorrectionFixture(t, ctx, "adapter-purge-versions-")
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-purge-versions-")
 	record, v1 := f.publish("r", "r-1", "Dépêche A")
 	_, v2 := f.publish("r", "r-2", "Dépêche B")
 	_, w1 := f.publish("w", "w-1", "Dépêche W")
@@ -341,9 +343,10 @@ func TestPurgeSelectsOnlyDeadVersionsAndSurvivesRevert(t *testing.T) {
 // A revert under an explicit Source Position older than the desired Version is
 // a stale replay: it converges on the earlier Version and never moves desired.
 func TestStaleRevertKeepsNewerDesiredVersion(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f := newCorrectionFixture(t, ctx, "adapter-stale-revert-")
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-stale-revert-")
 	positioned := func(key, text, position string) content.Command {
 		c := correctionCommand(f.corpusID, "s", key, text)
 		c.Position = position
@@ -383,9 +386,10 @@ func TestStaleRevertKeepsNewerDesiredVersion(t *testing.T) {
 // Routing is real; packed file rows represent retained coverage from an old
 // worker. Deleting one corpus must preserve its neighbor and current generation.
 func TestPurgeRetiresAbandonedCompactCoverage(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -508,9 +512,10 @@ func TestPurgeRetiresAbandonedCompactCoverage(t *testing.T) {
 // durable cursor in a fresh store, and preserve the old tuple cursor boundary
 // when the same Version appears in generations on either side of that cursor.
 func TestGenerationPurgeMetadataBatchesAndLegacyCursor(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	p := scratchDatabase(t, ctx)
+	p := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, p, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -637,9 +642,10 @@ WHERE organization=$1 AND kind='generation' AND generation_id='generation-a'`, o
 // synchronously, so this exercises the transaction lock fence without a sleep
 // or a timing assertion, and the persisted cursor remains resumable.
 func TestRecordPurgeLockTimeoutRollsBackProgress(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	p := scratchDatabase(t, ctx)
+	p := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, p, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -683,9 +689,10 @@ WHERE organization=$1 AND kind='generation' AND corpus_id='corpus' AND generatio
 // its durable cursor or completion flag changes. The tracer coordinates on the
 // production SELECT rather than sleeping for a lock timeout.
 func TestRecordPurgeCancellationRollsBackProgress(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	p := scratchDatabase(t, ctx)
+	p := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, p, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}

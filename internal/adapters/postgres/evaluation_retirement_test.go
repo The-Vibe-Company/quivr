@@ -31,7 +31,7 @@ func newRetirementFixture(t *testing.T) retirementFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +85,7 @@ func newRetirementFixture(t *testing.T) retirementFixture {
 }
 
 func TestRetireEvaluationsAfterEvaluatorMigration(t *testing.T) {
+	parallelAdapterTest(t)
 	fixture := newRetirementFixture(t)
 	ctx, pool, scope, live, service, subscription := fixture.ctx, fixture.pool, fixture.scope, fixture.live, fixture.service, fixture.subscription
 	evaluations := postgres.EvaluationStore{Pool: fixture.store.Pool}
@@ -179,6 +180,7 @@ VALUES($1,$2,$3,$4,$5,$6,$7,'evaluator_unavailable')`, scope.Organization, item.
 }
 
 func TestEvaluationRetirementScopeAndLeases(t *testing.T) {
+	parallelAdapterTest(t)
 	fixture := newRetirementFixture(t)
 	ctx, pool, scope, service := fixture.ctx, fixture.pool, fixture.scope, fixture.service
 	old := fixture.subscription.Current
@@ -282,9 +284,10 @@ VALUES($1,$2,107,$3,$4,'new-record','new-version','evaluator_unavailable')`, sco
 }
 
 func TestEmptyRetirementBeforeOrganizationInitialization(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}

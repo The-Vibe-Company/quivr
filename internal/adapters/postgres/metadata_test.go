@@ -13,6 +13,7 @@ import (
 // Owns SQL filtering before keyset limits. Version fixtures use the existing
 // acceptance/materialization interfaces; assertions read only catalog pages.
 func TestMetadataCatalogFiltersBeforePagination(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

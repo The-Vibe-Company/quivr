@@ -22,12 +22,10 @@ import (
 // document, and correction/fencing move or remove only the eligible membership.
 // The independent recount uses canonical rows, never the observation ledger.
 func TestCorpusRecordLedgerTransitions(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	exec := func(sql string) {
 		t.Helper()
@@ -131,12 +129,10 @@ func (*statsReadTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryE
 // Owns request work bounds, rather than machine-dependent timing. Plans from
 // real adapter calls must not visit the ledger or enumerate every source.
 func TestCorpusStatsBoundedReads(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	if _, err := pool.Exec(ctx, `INSERT INTO records(organization,id,corpus_id,namespace,record_key)
  SELECT 'example','r'||i,'corpus','source',i::text FROM generate_series(1,20000)i;
@@ -299,12 +295,10 @@ func TestCorpusStatsBoundedReads(t *testing.T) {
 // after the ledger lock. Distinct writers must also serialize aggregate deltas
 // without losing increments. Both regressions are invisible in serial fixtures.
 func TestCorpusRecordConcurrentObservers(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	if _, err := pool.Exec(ctx, `INSERT INTO records(organization,id,corpus_id,namespace,record_key) SELECT 'example','r'||i,'corpus','source',i::text FROM generate_series(1,32)i`); err != nil {
 		t.Fatal(err)
@@ -381,12 +375,10 @@ func TestCorpusRecordConcurrentObservers(t *testing.T) {
 // adapter must resume the durable cursor; complete results reconcile both
 // memberships and preserve history older than a year.
 func TestCorpusStatsResumableBootstrap(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	if _, err := pool.Exec(ctx, `INSERT INTO records(organization,id,corpus_id,namespace,record_key)
  VALUES('example','one','corpus','source','one'),('example','two','corpus','source','two'),('example','three','corpus','source','three');
@@ -469,6 +461,7 @@ func observeCorpusRecords(ctx context.Context, db interface {
 // Owns the external PostgreSQL error classification, cheaply and without
 // waiting for a server timeout. Only an execution-budget cancellation is broad.
 func TestRecordCountErrorClassification(t *testing.T) {
+	t.Parallel()
 	canceled, stop := context.WithCancel(context.Background())
 	stop()
 	for _, tc := range []struct {

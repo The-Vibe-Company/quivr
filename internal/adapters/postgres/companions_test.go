@@ -73,6 +73,7 @@ func normalizerServer(t *testing.T, id, api, mediaType string, answer func(plugi
 // Record whose desired Version has the document's description and persons
 // and the media file as an image Blob Part with its facts and thumbnail.
 func TestMetadataDocumentAndMediaFileBecomeOneVersionInEitherOrder(t *testing.T) {
+	// This test sets the process-wide plugin signing keys.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

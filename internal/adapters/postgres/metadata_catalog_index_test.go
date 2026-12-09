@@ -22,12 +22,11 @@ import (
 // Owns selective-page access paths; tiny pagination fixtures cannot catch a
 // rare match forcing an ordered walk of the entire corpus. No latency assertion.
 func TestMetadataCatalogIndexedPageWork(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The indexed-page work assertions use the real catalog read budget.
+	// Avoid competing bulk loads while this test measures access paths.
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	exec := func(sql string) {
 		t.Helper()
@@ -79,7 +78,8 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 	// ANALYZE's random sample to expose the optimizer's uncorrelated subplan.
 	exec(`ALTER TABLE projection_metadata ALTER COLUMN organization SET STATISTICS 0`)
 	exec(`ALTER TABLE projection_metadata ALTER COLUMN generation_id SET STATISTICS 0`)
-	exec("ANALYZE")
+	exec(`ANALYZE records, accepted_revisions, projection_metadata, projection_metadata_filter_values,
+ facet_scopes, facet_fields, facet_values, facet_versions, facet_postings`)
 	trace := &metadataPageTrace{}
 	cfg := pool.Config()
 	cfg.ConnConfig.Tracer = trace
@@ -254,6 +254,7 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 // Owns historical bootstrap, interrupted source locking, replacement and delete.
 // A real old-schema fixture tests rollout; the page owner tests read work.
 func TestMetadataCatalogIndexBootstrap(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool := queueWorkPool(t, ctx)

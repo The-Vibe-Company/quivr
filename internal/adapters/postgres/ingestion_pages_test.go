@@ -55,9 +55,10 @@ func (p *pageIngestor) SegmentAndEmbedPage(_ context.Context, _, _ string, v con
 // The real store owns restart durability: negotiated passages are never
 // recalculated and completeness is published only after the last page.
 func TestPagedIngestionResumesCommittedPassages(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := contentStores(pool)
 	manifest, err := os.ReadFile("../../../contracts/plugins/v0/fixtures/manifests/valid/ingestion-paged.yaml")
 	if err != nil {

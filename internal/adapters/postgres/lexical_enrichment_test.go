@@ -18,9 +18,10 @@ import (
 // cleanly, Segment.ID and text_sha256 remain unchanged, retries are idempotent,
 // and stale digests fail with ErrConflict.
 func TestUpdateSegmentLexicalTextPersistsCanonicalDerivationAndDigest(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	store := contentStores(pool)
 
 	org := fmt.Sprintf("adapter-lexical-%d", time.Now().UnixNano())

@@ -26,9 +26,10 @@ import (
 // of the active default. It runs on a scratch database because it moves the
 // deployment's default generation.
 func TestNewCorporaStartOnTheRegisteredSpaces(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := contentStores(pool)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
@@ -149,9 +150,10 @@ func TestNewCorporaStartOnTheRegisteredSpaces(t *testing.T) {
 }
 
 func TestCollectionUpgradeKeepsExistingRoutes(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	spaces := app.Config{}.DeploymentSpaces(nil)
 	if err := app.BootstrapDatabase(ctx, pool, spaces); err != nil {
 		t.Fatal(err)

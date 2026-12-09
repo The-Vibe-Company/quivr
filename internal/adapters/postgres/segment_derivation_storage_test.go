@@ -9,6 +9,7 @@ import (
 )
 
 func TestCompactSegmentDerivationKeepsNestedZerosAndExplicitNullProvenance(t *testing.T) {
+	t.Parallel()
 	derivation := content.SegmentDerivation{
 		SourceRanges: []content.SourceRange{{PartKey: "body", End: 4}},
 		Temporal:     &content.TemporalAnchor{Unit: "ms", EndMS: 8},
@@ -46,6 +47,7 @@ func TestCompactSegmentDerivationKeepsNestedZerosAndExplicitNullProvenance(t *te
 // Stored JSON must decode through the same keys as older persisted derivations.
 // Struct conversion alone does not check tags.
 func TestCompactSegmentDerivationRoundTripsEveryField(t *testing.T) {
+	t.Parallel()
 	frame := int64(3)
 	want := content.SegmentDerivation{
 		SourceRanges:     []content.SourceRange{{PartKey: "body", Start: 2, End: 10}},

@@ -52,11 +52,13 @@ func (p *evaluationPublication) PublishEmbeddings(_ context.Context, _ content.G
 // and either fills independent cuts or records its own failure without changing
 // served readiness, coverage or event delivery.
 func TestIngestionEvaluationRunsAfterServedCommit(t *testing.T) {
+	parallelAdapterTest(t)
 	for _, mode := range []string{"ingestion-split", "ingestion-offset"} {
 		t.Run(mode, func(t *testing.T) {
+			parallelAdapterTest(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			pool := scratchDatabase(t, ctx)
+			pool := postgres.MigratedAdapterPool(t, ctx)
 			manifest := "../../../tests/plugin-contract/ingestion-valid/quivr-plugin.yaml"
 			endpoint := startIngestionFixture(t, ctx, manifest, mode)
 			pins, err := plugins.LoadPins([]plugins.PinConfig{{Manifest: hashEmbedder, Endpoint: "http://127.0.0.1:9960", Spaces: hashSpaces}, {Manifest: manifest, Spaces: map[string]string{"certified.ingestion-valid.small": "served", "certified.ingestion-valid.large": "evaluation"}, Endpoint: endpoint}})

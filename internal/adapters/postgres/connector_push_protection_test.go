@@ -31,6 +31,7 @@ import (
 // Time advances by aging persisted timestamps, never by sleeping. Losing the
 // shared bucket or key lock invokes the plugin twice or admits an extra push.
 func TestConnectorPushProtectionAcrossReplicas(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	basePool := adapterPool(t, ctx)

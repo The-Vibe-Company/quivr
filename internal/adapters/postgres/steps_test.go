@@ -17,6 +17,7 @@ import (
 // step, a retried step never moves it, and the list pages the newest
 // accepted Versions of the Organization across its Corpora.
 func TestStepTimesAreWrittenOnceByTheirStep(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

@@ -129,10 +129,7 @@ func filterFixtureSources(ctx context.Context, tb testing.TB, pool *pgxpool.Pool
 
 func filterFixturePool(ctx context.Context, tb testing.TB) *pgxpool.Pool {
 	tb.Helper()
-	pool := queueWorkPool(tb, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		tb.Fatal(err)
-	}
+	pool := MigratedAdapterPool(tb, ctx)
 	seedQueueCorpus(tb, ctx, pool, "example")
 	filterFixtureSources(ctx, tb, pool)
 	if err := EnsureIndexes(ctx, pool); err != nil {
@@ -180,6 +177,7 @@ func filterSyncTriggerOIDs(ctx context.Context, tb testing.TB, pool *pgxpool.Poo
 // leave byte-identical state after every step. Facets and catalog pages read
 // only these two relations, so equal state is equal answers.
 func TestMetadataFilterSyncStatementParity(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := filterFixturePool(ctx, t)
@@ -294,6 +292,7 @@ func TestMetadataFilterSyncStatementParity(t *testing.T) {
 // Owns serialization of repeated publication: a writer waiting on the source
 // row must replace, not merge with, the first writer's entries.
 func TestMetadataFilterSyncSerializesRepeatedPublication(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := filterFixturePool(ctx, t)

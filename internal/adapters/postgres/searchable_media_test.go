@@ -126,6 +126,7 @@ func BenchmarkHydrateProjectedMedia(b *testing.B) {
 // Exercise the bounded PostgreSQL path with cold objects and the same
 // candidate shape emitted by Weaviate without compactDisplayPayload.
 func TestProjectedMediaHydration(t *testing.T) {
+	parallelAdapterTest(t)
 	f, reader, projected, want, m := projectedMediaFixture(t, 0)
 	t.Run("audio and transcript timestamps", func(t *testing.T) {
 		c := projected[1]
