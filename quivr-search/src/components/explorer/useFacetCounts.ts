@@ -1,34 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError } from "../../lib/search";
-import { fetchFacets, TIMELINE_FIELD, type Accuracy, type Facets, type MetadataFilter, type Modality, type Range } from "../../lib/explore";
+import { fetchFacets, TIMELINE_FIELD, type Facets, type MetadataFilter, type Modality, type Range } from "../../lib/explore";
 
 // Requests one view runs at once: the engine admits eight counts per instance.
 const AT_ONCE = 3;
 const FAST_BATCH_SIZE = 3;
-const CACHE_KEYS = 30;
-const CACHE_FRESH_MS = 20_000;
-const CACHE_DISPLAY_MS = 120_000;
-// How often the age of stored counts is read again.
+// Filter values per corpus set change slowly: keep them for the session's
+// working time, bounded. The timeline's counts follow every filter and expire sooner.
+const CACHE_KEYS = 200;
+const OPTIONS_FRESH_MS = 30 * 60_000;
+const TIMELINE_FRESH_MS = 20_000;
+// How often the age of the timeline's stored counts is read again.
 const AGE_TICK_MS = 30000;
-// Delay before rechecking stored counts while a snapshot is warming.
-const SNAPSHOT_WARM_WAIT_MS = 2000;
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) return resolve();
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-/** The time now, read again every 30 s while `active`, so ages shown agree. */
+/** The time now, read again every 30 s while `active`, for the timeline's age. */
 export function useNow(active: boolean) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -40,46 +25,71 @@ export function useNow(active: boolean) {
   return now;
 }
 
-/** One field's counts, and the corpora, filters and span (`key`) they were read for. */
+/** One field's values, and the scope (`key`) they were read for. */
 export interface FieldCount extends Partial<Facets> {
   key: string;
-  /** Exact counts are on their way to replace these estimates. */
-  refining?: boolean;
-  /** Why the last read failed; the counts last read stay shown. */
+  /** Whether these values were read for the scope shown now. */
+  current: boolean;
+  /** Why the last read failed; the values last read stay shown. */
   error?: string;
-  /** Why exact counts could not replace these estimates. */
-  refineError?: string;
 }
 
-/** The reads for one set of corpora, filters and span. */
-interface Session {
+/** What one field is read for. */
+interface Scope {
   key: string;
   corpora: string[];
+  field: string;
   predicates: MetadataFilter[];
   window?: Range;
   modality?: Modality;
-  controller: AbortController;
-  /** Fields read, or waiting to be. */
-  asked: Set<string>;
-  queue: string[];
-  active: number;
-  /** Exact counts replace estimates one field after another. */
-  exact: Promise<void>;
-  /** Approximate fields waiting for fast reads to finish before refining. */
-  pendingRefine: string[];
-  /** Fields whose counts, or whose exact counts, failed in this session. */
-  failed: Set<string>;
-  refineFailed: Set<string>;
+  /** Common fields read for the corpora alone share one request. */
+  shared: boolean;
 }
 
-type CachedCounts = Map<string, { at: number; count: FieldCount }>;
+/**
+ * What a field is read for. The sidebar's filters only list the values a
+ * corpus set offers, so they are read once per corpus set: a filter ticked,
+ * another mode or another span asks for nothing. A date field keeps its own
+ * period, which picks the step it zooms to. The timeline follows every filter.
+ */
+function scopeOf(
+  corpora: string[],
+  field: string,
+  predicates: MetadataFilter[],
+  window: Range | undefined,
+  modality: Modality | undefined,
+): Scope {
+  if (field === TIMELINE_FIELD) {
+    const mode = modality === "text" || modality === "audio" ? modality : undefined;
+    return {
+      key: JSON.stringify(["timeline", corpora, predicates, window || null, mode || null]),
+      corpora,
+      field,
+      predicates,
+      window,
+      modality: mode,
+      shared: false,
+    };
+  }
+  const own = predicates.filter((p) => p.field === field && p.any_of === undefined);
+  return {
+    key: JSON.stringify(["options", corpora, field, own]),
+    corpora,
+    field,
+    predicates: own,
+    shared: !own.length && field.startsWith("metadata."),
+  };
+}
 
-type Put = (field: string, change: (count?: FieldCount) => FieldCount | undefined) => void;
+interface Cached {
+  at: number;
+  data: Facets;
+}
 
 /**
- * Common fields sharing a filter are batched for fast counts. Timeline and
- * per-field refinements read independently. Recent counts are restored when
- * revisiting a scope. Fields shown later join the reads under way.
+ * The values each filter offers, read fast once per corpus set and kept in
+ * memory; no exact recount ever follows. Fields shown later join the reads.
+ * A `401` clears everything and signs out; `retry` asks again for what failed.
  */
 export function useFacetCounts({
   corpora,
@@ -93,257 +103,168 @@ export function useFacetCounts({
   corpora: string[];
   predicates: MetadataFilter[];
   window?: Range;
-  /** The mode shown: Textes counts texts only. */
+  /** The mode shown: only the timeline counts by mode. */
   modality?: Modality;
   fields: string[];
   enabled: boolean;
   onUnauthorized: () => void;
 }) {
-  const [counts, setCounts] = useState<Map<string, FieldCount>>(() => new Map());
-  const latest = useRef(counts);
-  latest.current = counts;
-  const cache = useRef(new Map<string, CachedCounts>());
-  const key = JSON.stringify([corpora, predicates, window, modality === "text" ? modality : undefined]);
-  const session = useRef<Session | null>(null);
-  const shownFor = useRef(corpora.join(","));
-  // What a new session reads, as of the last render.
-  const reading = useRef({ corpora, predicates, window, modality, fields, onUnauthorized });
-  reading.current = { corpora, predicates, window, modality, fields, onUnauthorized };
+  const cache = useRef(new Map<string, Cached>());
+  const errors = useRef(new Map<string, string>());
+  // Requests under way, by scope key, and the reads waiting for a slot.
+  const inflight = useRef(new Map<string, AbortController>());
+  const queue = useRef<Scope[]>([]);
+  // The last values shown per field, for the corpora shown, while new ones load.
+  const shown = useRef(new Map<string, FieldCount>());
+  const [version, setVersion] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+  const bump = useCallback(() => setVersion((v) => v + 1), []);
+  const unauthorized = useRef(onUnauthorized);
+  unauthorized.current = onUnauthorized;
 
-  // Starts the reads a session still owes, within its bound, and returns
-  // how to queue an estimate's exact count.
-  const pump = useCallback((s: Session): { put: Put; refine: (name: string) => void } => {
-    const { corpora, predicates, window, modality } = s;
-    const { onUnauthorized } = reading.current;
-    const { signal } = s.controller;
-    const put: Put = (field, change) =>
-      setCounts((all) => {
-        const next = change(all.get(field));
-        return next ? new Map(all).set(field, next) : all;
-      });
-    const ask = (field: string, accuracy: Accuracy) =>
-      fetchFacets(corpora, predicates, window, { field, accuracy, modality }, signal);
-    const save = (field: string, data: Facets, refining = false) => {
-      if (signal.aborted) return;
-      const entry = cache.current.get(s.key) ?? new Map<string, { at: number; count: FieldCount }>();
-      const count = { ...data, key: s.key };
-      entry.set(field, { count, at: Date.now() });
-      cache.current.delete(s.key);
-      cache.current.set(s.key, entry);
-      if (cache.current.size > CACHE_KEYS) {
-        const oldest = cache.current.keys().next();
-        if (!oldest.done) cache.current.delete(oldest.value);
-      }
-      put(field, () => ({ ...count, refining }));
-    };
-    // Whether a failure ends the reads: this view left, or the session did.
-    const over = (e: unknown) => {
-      if (signal.aborted) return true;
-      if (e instanceof APIError && e.status === 401) {
-        // Signed out: every read of this session stops.
-        s.controller.abort();
-        cache.current.clear();
-        setCounts(new Map());
-        onUnauthorized();
-        return true;
-      }
-      return false;
-    };
-    const message = (e: unknown) => (e instanceof APIError ? e.message : "Les nombres ne s’affichent pas.");
-    const refineExact = (name: string) => {
-      s.exact = s.exact.then(async () => {
-        if (signal.aborted) return;
-        try {
-          const data = await ask(name, "exact");
-          save(name, data);
-        } catch (e) {
-          if (over(e)) return;
-          // The estimate stays, said to be one.
-          s.refineFailed.add(name);
-          put(name, (count) =>
-            count?.key === s.key ? { ...count, refining: false, refineError: message(e) } : undefined,
-          );
-        }
-      });
-    };
-    const snapshot = !predicates.length && !window;
-    const flushRefines = () => {
-      if (s.active > 0 || s.queue.length > 0 || !s.pendingRefine.length) return;
-      const names = s.pendingRefine.splice(0);
-      if (snapshot) {
-        // Unfiltered fields should read from the corpus snapshot, which may be
-        // warming in the background. Wait briefly and probe fast counts instead
-        // of flooding full-table exact scans that compete with the refresh.
-        s.exact = s.exact.then(async () => {
-          await sleep(SNAPSHOT_WARM_WAIT_MS, signal);
-          if (signal.aborted) return;
-          for (let i = 0; i < names.length; i++) {
-            const name = names[i];
-            if (signal.aborted) return;
-            try {
-              const data = await ask(name, "fast");
-              if (!data.approximate) {
-                save(name, data);
-                continue;
-              }
-            } catch (e) {
-              if (over(e)) return;
-              s.refineFailed.add(name);
-              put(name, (count) =>
-                count?.key === s.key ? { ...count, refining: false, refineError: message(e) } : undefined,
-              );
-              for (const rest of names.slice(i + 1)) {
-                put(rest, (count) => (count?.key === s.key ? { ...count, refining: false } : undefined));
-              }
-              return;
-            }
-            // Snapshot is still warming; keep the fast sample estimate cleanly.
-            for (const rest of names.slice(i)) {
-              put(rest, (count) => (count?.key === s.key ? { ...count, refining: false } : undefined));
-            }
-            return;
-          }
-        });
-        return;
-      }
-      for (const name of names) refineExact(name);
-    };
-    while (s.active < AT_ONCE && s.queue.length) {
-      const name = s.queue.shift()!;
-      const names = [name];
-      const shared = (field: string) =>
-        field.startsWith("metadata.") && field !== TIMELINE_FIELD && !predicates.some((p) => p.field === field);
-      if (shared(name)) {
-        for (let i = 0; i < s.queue.length && names.length < FAST_BATCH_SIZE;) {
-          if (shared(s.queue[i])) names.push(...s.queue.splice(i, 1));
-          else i++;
+  const corporaKey = corpora.join(",");
+  const timelineOn = fields.includes(TIMELINE_FIELD);
+  // Only the timeline depends on the filters, the span and the mode.
+  const timelineKey = timelineOn
+    ? JSON.stringify([predicates, window || null, modality === "text" || modality === "audio" ? modality : null])
+    : "";
+  const ownPeriods = JSON.stringify(predicates.filter((p) => p.any_of === undefined && fields.includes(p.field)));
+  const fieldsKey = fields.join("\n");
+  const scopes = useMemo(
+    () => fields.map((field) => scopeOf(corpora, field, predicates, window, modality)),
+    // Each scope's key names what it depends on; the keys above hold them.
+    [corporaKey, fieldsKey, timelineKey, ownPeriods],
+  );
+
+  const fresh = (scope: Scope) => {
+    const hit = cache.current.get(scope.key);
+    return !!hit && Date.now() - hit.at < (scope.field === TIMELINE_FIELD ? TIMELINE_FRESH_MS : OPTIONS_FRESH_MS);
+  };
+
+  const pump = useCallback(() => {
+    while (inflight.current.size < AT_ONCE && queue.current.length) {
+      const first = queue.current.shift()!;
+      const batch = [first];
+      if (first.shared) {
+        for (let i = 0; i < queue.current.length && batch.length < FAST_BATCH_SIZE;) {
+          const next = queue.current[i];
+          if (next.shared && next.corpora.join(",") === first.corpora.join(",")) {
+            batch.push(...queue.current.splice(i, 1));
+          } else i++;
         }
       }
-      s.active++;
-      const read = names.length === 1
-        ? ask(name, "fast")
-        : fetchFacets(corpora, predicates, window, { fields: names, accuracy: "fast", modality }, signal);
+      const controller = new AbortController();
+      for (const s of batch) inflight.current.set(s.key, controller);
+      const read =
+        batch.length === 1
+          ? fetchFacets(first.corpora, first.predicates, first.window, { field: first.field, accuracy: "fast", modality: first.modality }, controller.signal)
+          : fetchFacets(first.corpora, [], undefined, { fields: batch.map((s) => s.field), accuracy: "fast" }, controller.signal);
       read
         .then((data) => {
-          if (signal.aborted) return;
-          for (const field of names) {
-            const value = names.length === 1 ? data : { ...data, fields: data.fields.filter((f) => f.field === field) };
-            save(field, value, data.approximate && !snapshot);
-            if (data.approximate) s.pendingRefine.push(field);
+          if (controller.signal.aborted) return;
+          for (const s of batch) {
+            const value = batch.length === 1 ? data : { ...data, fields: data.fields.filter((f) => f.field === s.field) };
+            cache.current.delete(s.key);
+            cache.current.set(s.key, { at: Date.now(), data: value });
+            errors.current.delete(s.key);
+          }
+          while (cache.current.size > CACHE_KEYS) {
+            const oldest = cache.current.keys().next();
+            if (oldest.done) break;
+            cache.current.delete(oldest.value);
           }
         })
         .catch((e) => {
-          if (over(e)) return;
-          for (const field of names) {
-            s.failed.add(field);
-            put(field, (count) => ({ ...(count || { key: "" }), error: message(e) }));
+          if (controller.signal.aborted) return;
+          if (e instanceof APIError && e.status === 401) {
+            // Signed out: every read stops and nothing read stays.
+            for (const c of inflight.current.values()) c.abort();
+            inflight.current.clear();
+            queue.current = [];
+            cache.current.clear();
+            errors.current.clear();
+            shown.current.clear();
+            bump();
+            unauthorized.current();
+            return;
           }
+          const message = e instanceof APIError ? e.message : "Les filtres ne s’affichent pas.";
+          for (const s of batch) errors.current.set(s.key, message);
         })
         .finally(() => {
-          s.active--;
-          if (!signal.aborted) {
-            pump(s);
+          for (const s of batch) if (inflight.current.get(s.key) === controller) inflight.current.delete(s.key);
+          if (!controller.signal.aborted) {
+            bump();
+            pump();
           }
         });
     }
-    flushRefines();
-    return {
-      put,
-      refine: snapshot ? (name) => s.pendingRefine.push(name) : refineExact,
-    };
-  }, []);
+  }, [bump]);
 
-  // Restore cached fields and queue the reads this session still needs.
-  const ask = useCallback(
-    (s: Session, names: string[]) => {
-      const { put } = pump(s);
-      for (const name of names) {
-        if (s.asked.has(name)) continue;
-        s.asked.add(name);
-        const cached = cache.current.get(s.key)?.get(name);
-        if (cached && Date.now() - cached.at < CACHE_DISPLAY_MS) {
-          put(name, () => cached.count);
-          if (!cached.count.approximate && Date.now() - cached.at < CACHE_FRESH_MS) continue;
-        }
-        const count = latest.current.get(name);
-        // A failure under other filters is not this read's: it loads again.
-        if (count?.error) put(name, (c) => (c ? { ...c, error: undefined } : c));
-        s.queue.push(name);
-      }
-      pump(s);
-    },
-    [pump],
-  );
-
-  // Other corpora, filters or span: the reads under way stop, new ones start.
+  // Ask for the scopes shown that are neither stored, failed nor under way;
+  // reads no longer wanted stop.
   useEffect(() => {
     if (!enabled) return;
-    const cached = cache.current.get(key);
-    if (cached) {
-      cache.current.delete(key);
-      cache.current.set(key, cached);
+    const wanted = new Set(scopes.map((s) => s.key));
+    queue.current = queue.current.filter((s) => wanted.has(s.key));
+    for (const [key, controller] of [...inflight.current]) {
+      if (wanted.has(key)) continue;
+      // A batch still serving a wanted field keeps going.
+      const shared = [...inflight.current].some(([k, c]) => c === controller && wanted.has(k));
+      if (!shared) controller.abort();
+      inflight.current.delete(key);
     }
-    if (shownFor.current !== corpora.join(",")) {
-      shownFor.current = corpora.join(",");
-      latest.current = new Map();
-      setCounts(new Map());
+    for (const s of scopes) {
+      if (fresh(s) || errors.current.has(s.key) || inflight.current.has(s.key)) continue;
+      if (queue.current.some((q) => q.key === s.key)) continue;
+      queue.current.push(s);
     }
-    const s: Session = {
-      key,
-      corpora: reading.current.corpora,
-      predicates: reading.current.predicates,
-      window: reading.current.window,
-      modality: reading.current.modality,
-      controller: new AbortController(),
-      asked: new Set(),
-      queue: [],
-      active: 0,
-      exact: Promise.resolve(),
-      pendingRefine: [],
-      failed: new Set(),
-      refineFailed: new Set(),
-    };
-    session.current = s;
-    ask(s, reading.current.fields);
-    return () => s.controller.abort();
-    // The key holds the corpora, the predicates, the span and the mode shown.
-  }, [key, enabled, ask]);
+    pump();
+    // `fresh` reads refs only.
+  }, [scopes, enabled, attempt, pump]);
 
-  // More fields shown: they join the reads under way.
-  const fieldsKey = fields.join("\n");
+  // Leaving the view, or disabled: reads under way stop, stored values stay.
   useEffect(() => {
-    if (enabled && session.current?.key === key) ask(session.current, reading.current.fields);
-  }, [fieldsKey, enabled, key, ask]);
+    if (!enabled) return;
+    const running = inflight.current;
+    return () => {
+      for (const c of running.values()) c.abort();
+      running.clear();
+      queue.current = [];
+    };
+  }, [enabled]);
 
-  /** Asks again for what failed: a field's counts, or an estimate's exact counts. */
+  /** Asks again for what failed. */
   const retry = useCallback(() => {
-    const s = session.current;
-    if (!s || s.controller.signal.aborted) return;
-    const { put, refine } = pump(s);
-    for (const name of s.failed) {
-      // Counts read for other filters show dimmed while they load again.
-      put(name, (c) => (c ? { ...c, error: undefined } : c));
-      s.queue.push(name);
-    }
-    for (const name of s.refineFailed) {
-      put(name, (c) => c?.key === s.key ? { ...c, refineError: undefined, refining: !!s.predicates.length || !!s.window } : c);
-      refine(name);
-    }
-    s.failed.clear();
-    s.refineFailed.clear();
-    pump(s);
-  }, [pump]);
+    errors.current.clear();
+    setAttempt((n) => n + 1);
+  }, []);
 
-  // Restore a previous scope on its first render, before effects restart reads.
-  const sameCorpora = shownFor.current === corpora.join(",");
-  const cached = cache.current.get(key);
-  let visible = sameCorpora ? counts : new Map<string, FieldCount>();
-  if (cached && session.current?.key !== key) {
-    visible = new Map(visible);
-    const now = Date.now();
-    for (const [field, { count, at }] of cached) {
-      if (now - at < CACHE_DISPLAY_MS) visible.set(field, count);
-    }
+  // The values shown: those read for the scope shown, else the last values
+  // read for the same corpora, dimmed while new ones load.
+  const shownFor = useRef(corporaKey);
+  if (shownFor.current !== corporaKey) {
+    shownFor.current = corporaKey;
+    shown.current = new Map();
   }
-  return { counts: visible, key, retry };
+  const counts = useMemo(() => {
+    const out = new Map<string, FieldCount>();
+    for (const s of scopes) {
+      const hit = cache.current.get(s.key);
+      const error = errors.current.get(s.key);
+      if (hit) {
+        const count: FieldCount = { ...hit.data, key: s.key, current: true, ...(error ? { error } : {}) };
+        shown.current.set(s.field, count);
+        out.set(s.field, count);
+        continue;
+      }
+      const last = shown.current.get(s.field);
+      if (last) out.set(s.field, { ...last, current: false, ...(error ? { error } : { error: undefined }) });
+      else if (error) out.set(s.field, { key: s.key, current: false, error });
+    }
+    return out;
+    // `version` marks every read stored or failed.
+  }, [scopes, version, attempt]);
+
+  return { counts, retry };
 }

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { fakeEngine, type Engine } from "./fake-engine";
+import { daysAgo, fakeEngine, type Engine } from "./fake-engine";
 
 let engine: Engine;
 test.beforeEach(async ({ page }) => {
@@ -238,4 +238,69 @@ test("Explorer paints with stale counts while the refreshed corpus count is pend
   }
   expect((await refreshed).ok()).toBe(true);
   await expect(page.getByRole("group", { name: "Corpus" }).getByRole("button", { name: /Archive.*15/ })).toBeVisible();
+});
+
+// OpenBoard #33350: the filters column reads its values once per corpus set.
+// A value ticked, another mode or a date span picked asks the facets route
+// only for the timeline the user opened, never for the column, never exactly.
+test("an Explorer session reads the filters column once, whatever is filtered", async ({ page }) => {
+  const day = (n: number) => daysAgo(n, 12).slice(0, 10);
+  const facet = (field: string, values: [string, number][], interval?: "day") => ({
+    field,
+    type: interval ? ("datetime" as const) : ("string" as const),
+    ...(interval ? { interval } : {}),
+    values: values.map(([value, count]) => ({ value, count })),
+  });
+  Object.assign(engine.explorer, {
+    listed: ["rec_wport", "rec_wgrain"],
+    facets: {
+      total: 2,
+      approximate: true,
+      fields: [
+        facet("metadata.language", [["en", 1], ["fr", 1]]),
+        facet("metadata.published_at", [[day(2), 1], [day(1), 1]], "day"),
+        facet("desk", [["economy", 1], ["politics", 1]]),
+      ],
+    },
+  });
+  const asked: { field: string; accuracy: string | null }[] = [];
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (url.pathname !== "/demo/explore/facets") return;
+    for (const field of (url.searchParams.get("fields") || url.searchParams.get("field") || "").split(","))
+      asked.push({ field, accuracy: url.searchParams.get("accuracy") });
+  });
+  const column = page.getByRole("complementary", { name: "Filtres" });
+  const language = column.getByRole("region", { name: "Langue" });
+  await page.goto("/?view=explorer&corpora=wires");
+  await expect(language.getByRole("button", { name: "anglais" })).toBeVisible();
+  await expect(column.getByRole("region", { name: "Desk" }).getByRole("button", { name: "politics" })).toBeVisible();
+  const loaded = asked.length;
+  expect(asked.map((a) => a.field).sort()).toEqual(["desk", "metadata.country", "metadata.language", "metadata.subjects"]);
+
+  const listed = () => page.waitForRequest((r) => new URL(r.url()).pathname === "/demo/explore");
+  let next = listed();
+  await language.getByRole("button", { name: "anglais" }).click();
+  await next;
+  await expect(language.getByRole("button", { name: "anglais" })).toHaveAttribute("aria-pressed", "true");
+  const modality = page.getByRole("group", { name: "Type de contenu" });
+  next = listed();
+  await modality.getByRole("button", { name: "Textes" }).click();
+  await next;
+  next = listed();
+  await modality.getByRole("button", { name: "Tout" }).click();
+  await next;
+  await expect(language.getByRole("button", { name: "anglais" })).toHaveAttribute("aria-pressed", "true");
+
+  // A date span: the timeline opened is read, the column is not.
+  await page.getByRole("button", { name: "Chronologie" }).click();
+  const bars = page.getByRole("region", { name: "Chronologie" }).getByRole("group", { name: "Documents par jour" }).getByRole("button");
+  await expect(bars).toHaveCount(2);
+  next = listed();
+  await bars.nth(0).click();
+  await next;
+  await expect(bars.nth(0)).toHaveAttribute("aria-pressed", "true");
+  expect(asked.slice(loaded).filter((a) => a.field !== "metadata.published_at")).toEqual([]);
+  expect(asked.filter((a) => a.accuracy !== "fast")).toEqual([]);
+  await expect(column).not.toContainText(/\d|estimation|Nombres comptés/);
 });
