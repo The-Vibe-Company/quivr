@@ -83,13 +83,8 @@ jobs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.12.16
-        cache: pip
-        cache-dependency-path: |
-          scripts/ci-requirements-*.txt
-          scripts/ci-constraints.txt
-    - run: python3 scripts/ci_fetch.py -- python3 -m pip install --require-hashes -r scripts/ci-requirements-base.txt
     - id: select
-      run: python3 scripts/ci_select.py
+      run: python3 -ES scripts/ci_select.py
       env:
         CI_DIFF_BASE: ${{ steps.resolve.outputs.base }}
         CI_FULL_LABEL: ${{ steps.labels.outputs.full }}
@@ -345,6 +340,14 @@ jobs:
         key: playwright-${{ runner.os }}-${{ hashFiles('quivr-search/package-lock.json') }}
     - if: matrix.part == 'demo'
       run: python3 scripts/ci_fetch.py -- npm ci --prefix quivr-search
+    - name: Restore verification binaries
+      id: verify-binaries
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      with:
+        path: .scratch/bin
+        key: verify-bin-${{ runner.os }}-${{ runner.arch }}-${{ matrix.part }}-${{ hashFiles('go.mod', 'scripts/go_bin_cache.py') }}-${{ needs.paths-filter.outputs.ref }}
+        restore-keys: verify-bin-${{ runner.os }}-${{ runner.arch }}-${{ matrix.part }}-${{ hashFiles('go.mod', 'scripts/go_bin_cache.py') }}-
     - name: Reserve disk for the verification stack if needed
       run: |
         free_gb=$(df -BG --output=avail / | tail -n 1)
@@ -360,6 +363,13 @@ jobs:
     - run: make verify part=${{ matrix.part }}
       env:
         QUIVR_VERIFY_BASE: ${{ needs.paths-filter.outputs.full != 'true' && needs.paths-filter.outputs.base || '' }}
+    - name: Cache verification binaries on main
+      if: steps.verify-binaries.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      with:
+        path: .scratch/bin
+        key: ${{ steps.verify-binaries.outputs.cache-primary-key }}
     - name: Pack bounded failure evidence
       if: failure()
       run: python3 scripts/ci_artifacts.py .scratch vulnerabilities.json --output "${{ runner.temp }}/failure.tar.gz"
@@ -430,6 +440,8 @@ jobs:
   vulnerabilities:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      GOVULNCHECK_VERSION: v1.8.0
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -441,13 +453,38 @@ jobs:
         cache-dependency-path: '**/go.sum'
     - name: Fetch pinned Go modules
       run: python3 scripts/ci_fetch.py -- go mod download
-    - run: python3 scripts/ci_fetch.py -- go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
-    - name: Check every Go module for reachable vulnerabilities
+    - name: Locate govulncheck
+      id: scanner
+      run: echo "path=$(go env GOPATH)/bin/govulncheck" >> "$GITHUB_OUTPUT"
+    - name: Cache govulncheck
+      id: govulncheck-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      with:
+        path: ${{ steps.scanner.outputs.path }}
+        key: govulncheck-${{ env.GOVULNCHECK_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod') }}
+    - name: Install govulncheck on a cache miss
+      env:
+        CACHE_HIT: ${{ steps.govulncheck-cache.outputs.cache-hit }}
+        SCANNER: ${{ steps.scanner.outputs.path }}
       run: |
-        while IFS= read -r module; do
-          echo "Scanning $module"
-          (cd "$(dirname "$module")" && govulncheck ./...)
-        done < <(git ls-files '**/go.mod' 'go.mod')
+        if [ "$CACHE_HIT" != true ] || [ ! -x "$SCANNER" ]; then
+          GOBIN="$(dirname "$SCANNER")" python3 scripts/ci_fetch.py -- go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+        fi
+    - name: Check every Go module for reachable vulnerabilities
+      env:
+        SCANNER: ${{ steps.scanner.outputs.path }}
+        GOMAXPROCS: '2'
+      run: |
+        set -o pipefail
+        git ls-files -z '**/go.mod' 'go.mod' | xargs -0 -r -n 1 -P 4 bash -c '
+          printf "Scanning %s\n" "$1"
+          (cd "$(dirname -- "$1")" && "$SCANNER" ./...) || {
+            status=$?
+            printf "Scan failed for %s (exit %s)\n" "$1" "$status" >&2
+            exit 1
+          }
+        ' scan-module
     - name: Pack bounded failure evidence
       if: failure()
       run: python3 scripts/ci_artifacts.py .scratch vulnerabilities.json --output "${{ runner.temp }}/failure.tar.gz"

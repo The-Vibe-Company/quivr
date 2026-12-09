@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -125,7 +126,7 @@ class GoBinCache(unittest.TestCase):
                         self.assertEqual(build.call_count, 1)
                     self.assertEqual(subprocess.check_output([str(rebuilt)], text=True), 'dep-v2:embed-v1:td-v2:7f454c4602')
 
-    def test_concurrent_ensure_serializes_and_detects_mismatched_inode_stamp(self):
+    def test_concurrent_ensure_reuses_restored_binary_and_rejects_replacement(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cache = root / 'bin'
@@ -140,11 +141,21 @@ class GoBinCache(unittest.TestCase):
             self.assertEqual(build.call_count, 1)
             self.assertTrue(all(p == cache / 'concurrent' for p in results))
 
-            # A stamp whose recorded inode disagrees with the binary forces a clean rebuild.
-            stamp_path = cache / 'concurrent.stamp'
-            record = json.loads(stamp_path.read_text())
-            record['inode'] = -1
-            stamp_path.write_text(json.dumps(record))
+            # Restoring an archive creates a distinct inode with identical bytes.
+            original = results[0]
+            replacement = cache / 'restored'
+            shutil.copy2(original, replacement)
+            replacement.replace(original)
+            with mock.patch.object(go_bin_cache, '_build_uncached', wraps=go_bin_cache._build_uncached) as build:
+                restored = go_bin_cache.ensure('concurrent', app, '.', go=GO, cache_dir=cache, env=self.env)
+            self.assertEqual(build.call_count, 0)
+            self.assertEqual(subprocess.check_output([str(restored)], text=True), 'dep-v1:embed-v1:td-v1:7f454c4601')
+
+            # A replacement with the same length and mode must still rebuild.
+            shutil.copy2(restored, replacement)
+            with replacement.open('r+b') as stream:
+                stream.write(b'bad')
+            replacement.replace(restored)
             with mock.patch.object(go_bin_cache, '_build_uncached', wraps=go_bin_cache._build_uncached) as build:
                 rebuilt = go_bin_cache.ensure('concurrent', app, '.', go=GO, cache_dir=cache, env=self.env)
             self.assertEqual(build.call_count, 1)

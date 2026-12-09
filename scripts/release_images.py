@@ -8,8 +8,6 @@ import json
 import pathlib
 import re
 
-import yaml
-
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
@@ -23,6 +21,21 @@ def version(tag):
     return tag[1:]
 
 
+def manifest_image_id(manifest):
+    # First-party manifests use JSON or declare id as a single top-level YAML
+    # scalar. The selector only needs that field. Other checks validate the manifest.
+    text = manifest.read_text(encoding='utf-8-sig')
+    if text.lstrip().startswith('{'):
+        plugin_id = json.loads(text).get('id')
+    else:
+        fields = re.findall(r'''^(?:id|"id"|'id')[ \t]*:[ \t]*(.*)$''', text, re.MULTILINE)
+        match = re.fullmatch(r'''(['"]?)([a-z0-9._-]+)\1(?:[ \t]+#.*)?[ \t]*''', fields[0]) if len(fields) == 1 else None
+        plugin_id = match[2] if match else None
+    if not isinstance(plugin_id, str) or not re.fullmatch(r'[a-z0-9]+(?:[._-][a-z0-9]+)*', plugin_id):
+        raise ValueError(f'{manifest}: expected one top-level image id on a single line')
+    return plugin_id
+
+
 def inventory(root, repository):
     owner = repository.split('/')[0].lower()
     images = [{'plugin': '', 'image': f'ghcr.io/{owner}/quivr',
@@ -30,9 +43,9 @@ def inventory(root, repository):
     seen = set()
     for manifest in sorted((root / 'plugins').glob('*/quivr-plugin.yaml')):
         folder = manifest.parent
-        plugin_id = yaml.safe_load(manifest.read_text())['id']
-        if not re.fullmatch(r'[a-z0-9]+(?:[._-][a-z0-9]+)*', plugin_id) or plugin_id in seen:
-            raise ValueError(f'invalid or duplicate image id: {plugin_id}')
+        plugin_id = manifest_image_id(manifest)
+        if plugin_id in seen:
+            raise ValueError(f'{manifest}: duplicate image id {plugin_id}')
         seen.add(plugin_id)
         if (folder / 'go.mod').exists():
             target = folder.name if folder.name in {'core-ingest', 'multimodal-embed'} else 'go-plugin'
