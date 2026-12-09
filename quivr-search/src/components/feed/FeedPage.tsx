@@ -5,6 +5,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -332,13 +333,33 @@ export function FeedPage({
     () => new Map((list?.items || []).map((a) => [a.alert_id, a])),
     [list],
   );
-  const caughtBy = useCallback(
-    (record: string) =>
-      (list?.matched[record] || [])
-        .map((id) => alertsById.get(id))
-        .filter((a): a is Alert => !!a),
-    [list, alertsById],
-  );
+  // Each record's alerts once per alert list: every render asks for all rows.
+  const caughtBy = useMemo(() => {
+    const known = new Map<string, Alert[]>();
+    return (record: string) => {
+      let caught = known.get(record);
+      if (!caught) {
+        caught = (list?.matched[record] || [])
+          .map((id) => alertsById.get(id))
+          .filter((a): a is Alert => !!a);
+        known.set(record, caught);
+      }
+      return caught;
+    };
+  }, [list, alertsById]);
+  // Each row's time once per clock tick: formatting dates is the costliest
+  // part of rendering a long list again.
+  const timeOf = useMemo(() => {
+    const known = new WeakMap<FeedItem, string>();
+    return (item: FeedItem) => {
+      let time = known.get(item);
+      if (time === undefined) {
+        time = rowTimeOf(item, now);
+        known.set(item, time);
+      }
+      return time;
+    };
+  }, [now]);
 
   // The connector whose site gives each source its logo.
   const logoOf = useMemo(() => logoIds(connectors), [connectors]);
@@ -390,18 +411,21 @@ export function FeedPage({
   const stale = listed !== filter;
   // A row passes every facet of the filter but `skip`, so each facet's
   // counts read what picking it would show.
-  const pass = (row: Row, skip?: Facet) => {
+  // The pipelines below are memoized: ↑ ↓ stepping, a clock tick or an
+  // arrival elsewhere renders the page again without refiltering every row.
+  const isUnread = reading.isUnread;
+  // The engine already searched within the chosen sources, so its hits pass
+  // even when they are older than the feed and their source is unknown here.
+  const engineNarrowed = !!query && searchedSources.length > 0;
+  const pass = useCallback((row: Row, skip?: Facet) => {
     const id = row.item.record_id;
     if (skip !== "read") {
-      if (listed.read === "unread" && !reading.isUnread(row.item)) return false;
+      if (listed.read === "unread" && !isUnread(row.item)) return false;
     }
     if (skip !== "alerts" && listed.alerts.length) {
       const caught = list?.matched[id] || [];
       if (!listed.alerts.some((a) => caught.includes(a))) return false;
     }
-    // The engine already searched within the chosen sources, so its hits pass
-    // even when they are older than the feed and their source is unknown here.
-    const engineNarrowed = !!query && searchedSources.length > 0;
     if (
       skip !== "sources" &&
       listed.sources.length &&
@@ -410,38 +434,50 @@ export function FeedPage({
     )
       return false;
     return true;
-  };
+  }, [listed, isUnread, list, engineNarrowed]);
   // Muted sources leave the feed, not the search, unless picked.
-  const shown = query
-    ? base
-    : base.filter(
-        (r) => !muted.has(r.item.namespace) || listed.sources.includes(r.item.namespace),
-      );
-  const dated = day
-    ? shown.filter((r) => when(r.item) && dayOf(when(r.item)) === day)
-    : shown;
-  const rows = dated.filter((r) => pass(r));
-  const facet = (skip: Facet) => dated.filter((r) => pass(r, skip)).map((r) => r.item);
-  const readable = facet("read");
+  const shown = useMemo(
+    () =>
+      query
+        ? base
+        : base.filter(
+            (r) => !muted.has(r.item.namespace) || listed.sources.includes(r.item.namespace),
+          ),
+    [query, base, muted, listed.sources],
+  );
+  const dated = useMemo(
+    () => (day ? shown.filter((r) => when(r.item) && dayOf(when(r.item)) === day) : shown),
+    [day, shown],
+  );
+  const rows = useMemo(() => dated.filter((r) => pass(r)), [dated, pass]);
+  const facets = useMemo(() => {
+    const facet = (skip: Facet) => dated.filter((r) => pass(r, skip)).map((r) => r.item);
+    return { read: facet("read"), alerts: facet("alerts"), sources: facet("sources") };
+  }, [dated, pass]);
+  const readable = facets.read;
   // Every day of the list, for the date menu and the day-by-day chart.
-  const span = shown.filter((r) => pass(r)).map((r) => r.item);
-  const days = new Map<string, number>();
+  const span = useMemo(() => shown.filter((r) => pass(r)).map((r) => r.item), [shown, pass]);
   // Out of a search, every day Quivr holds, with the articles that arrived
   // since it counted; the loaded articles' days until it answers.
   const inQuivr = !query && !!counts;
-  const live = counts ? liveSince(counts.asOf) : [];
-  if (inQuivr) {
-    for (const [d, n] of counts.days) days.set(d, n);
-    for (const item of live) {
-      const d = dayOf(item.received_at!);
-      days.set(d, (days.get(d) || 0) + 1);
-    }
-  } else
-    for (const item of span) {
-      const at = when(item);
-      if (at) days.set(dayOf(at), (days.get(dayOf(at)) || 0) + 1);
-    }
-  if (day && !days.has(day)) days.set(day, 0);
+  // liveSince is new on every render but reads only feed.items.
+  const live = useMemo(() => (counts ? liveSince(counts.asOf) : []), [counts, feed.items]);
+  const days = useMemo(() => {
+    const days = new Map<string, number>();
+    if (!query && counts) {
+      for (const [d, n] of counts.days) days.set(d, n);
+      for (const item of live) {
+        const d = dayOf(item.received_at!);
+        days.set(d, (days.get(d) || 0) + 1);
+      }
+    } else
+      for (const item of span) {
+        const at = when(item);
+        if (at) days.set(dayOf(at), (days.get(dayOf(at)) || 0) + 1);
+      }
+    if (day && !days.has(day)) days.set(day, 0);
+    return days;
+  }, [query, counts, live, span, day]);
   const everyDay = inQuivr ? counts.total + live.length : span.length;
   // Without a source or alert picked, Tout is what Quivr holds for the period.
   const facetFree = !filter.alerts.length && !filter.sources.length;
@@ -481,10 +517,14 @@ export function FeedPage({
       : undefined;
   const pick = (picked: string[], value: string) =>
     picked.includes(value) ? picked.filter((v) => v !== value) : [...picked, value];
-  const alertItems = facet("alerts");
-  const sourceItems = facet("sources");
+  const alertItems = facets.alerts;
+  const sourceItems = facets.sources;
+  const grouped = useMemo(
+    () => groupSources(connectors).map((c) => c.source_namespace),
+    [connectors],
+  );
   const sourceRows = [
-    ...groupSources(connectors).map((c) => c.source_namespace),
+    ...grouped,
     ...(sourceItems.some((i) => i.namespace === HAND_NAMESPACE) ||
     filter.sources.includes(HAND_NAMESPACE) ||
     muted.has(HAND_NAMESPACE)
@@ -506,7 +546,10 @@ export function FeedPage({
     setDay(value);
     scroller.current?.scrollTo({ top: 0 });
   };
-  const timeline = query ? [] : moments(rows, (r) => when(r.item) || undefined, now);
+  const timeline = useMemo(
+    () => (query ? [] : moments(rows, (r) => when(r.item) || undefined, now)),
+    [query, rows, now],
+  );
   // Coming back to the Fil, or from a search to the feed, mounts the rows
   // the window shows at once and the others right after, without holding
   // the frame that answers the click.
@@ -527,9 +570,13 @@ export function FeedPage({
     });
 
   // ↑ ↓ open the next shown article, Escape closes it (then clears the search).
-  const ids = (
-    query ? rows : timeline.flatMap((m) => (folded.has(m.key) ? [] : m.rows))
-  ).map((r) => r.item);
+  const ids = useMemo(
+    () =>
+      (query ? rows : timeline.flatMap((m) => (folded.has(m.key) ? [] : m.rows))).map(
+        (r) => r.item,
+      ),
+    [query, rows, timeline, folded],
+  );
   const at = ids.findIndex((i) => i.record_id === doc?.record);
   const step = (delta: 1 | -1) => {
     if (!ids.length) return;
@@ -541,8 +588,15 @@ export function FeedPage({
       .querySelector(`[data-record="${CSS.escape(ids[next].record_id)}"]`)
       ?.scrollIntoView({ block: "nearest" });
   };
+  // The listener is attached once; it reads the current list and handlers
+  // through this ref, written after each commit.
+  const keys = useRef({ doc, query, ids, step, onClose, onQuery });
+  useLayoutEffect(() => {
+    keys.current = { doc, query, ids, step, onClose, onQuery };
+  });
   useEffect(() => {
     const listener = (event: KeyboardEvent) => {
+      const { doc, query, ids, step, onClose, onQuery } = keys.current;
       const target = event.target as HTMLElement;
       const typing =
         ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) ||
@@ -565,7 +619,7 @@ export function FeedPage({
     };
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
-  });
+  }, []);
 
   // Closing the reader from the keyboard puts focus back on the article's
   // row; closing it with the mouse leaves focus where the click put it.
@@ -677,7 +731,7 @@ export function FeedPage({
       item={item}
       hit={hit}
       terms={terms}
-      time={rowTimeOf(item, now)}
+      time={timeOf(item)}
       logo={logoOf.get(item.namespace)}
       source={item.namespace && sourceName(item.namespace)}
       corpusName={
