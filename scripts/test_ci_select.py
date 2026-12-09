@@ -327,7 +327,7 @@ class ImageBatch(unittest.TestCase):
             def run(command, **kwargs):
                 if command[:3] == ['docker', 'image', 'rm']:
                     removed.append(command[-1])
-                if command[0] == 'bash' and command[1].name == 'scan_image.sh' and '/quivr-web@' in command[2]:
+                if command[0] == 'bash' and command[1].name == 'scan_image.sh' and kwargs['cwd'].name == 'quivr-web':
                     (kwargs['cwd'] / 'scan-report.txt').write_text('Critical fixed findings')
                     raise subprocess.CalledProcessError(1, command)
                 if command[0] == 'timeout' and 'bash' in command:
@@ -447,7 +447,7 @@ class Workflow(unittest.TestCase):
             for name, image in images.items():
                 with self.subTest(cache_event=event, ref=ref, image=name):
                     command = scan_image_batch.build_command(image, 'builder', 'local', 'sha', '/inputs', export_cache)
-                    scope = {'': 'engine', 'core': 'core'}.get(name)
+                    scope = image['plugin'] or {'': 'engine', 'core': 'core', 'web': 'web'}.get(name)
                     for flag, expected in [
                         ('--cache-from', f'type=gha,scope=scan-{scope}' if scope else None),
                         ('--cache-to', f'type=gha,mode=min,scope=scan-{scope}' if exports and scope else None),
