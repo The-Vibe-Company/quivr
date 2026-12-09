@@ -1,5 +1,5 @@
 """Which alert-rule plugins the local harness pins (THE-723). Runs without Docker."""
-import os, shutil, unittest, uuid
+import os, shutil, signal, sys, unittest, uuid
 from unittest import mock
 
 import local
@@ -96,6 +96,33 @@ class Described(unittest.TestCase):
     def test_an_installation_without_a_key_pins_local_kinds_only(self):
         sp.select(self.stack, True, 'fake')
         self.assertEqual(self.alerts_pin(described='off')['kinds'], ['keywords', 'meaning', 'keywords_or_meaning', 'keywords_and_meaning'])
+
+
+class Outage(unittest.TestCase):
+    def test_recovery_waits_for_restarted_alert_plugin(self):
+        stack = local.Stack('quivr-test-' + uuid.uuid4().hex[:10])
+        self.addCleanup(shutil.rmtree, stack.directory)
+        sp.select(stack, True, template=False)
+        sp.pins(stack)
+        stack.state['alerts_plugin_port_pid'] = 41001
+        stack.save()
+        events = []
+
+        def probe(*args):
+            if stack.state.get('alerts_plugin_port_pid') == 41002:
+                events.append('ready')
+                return True
+            return False
+
+        with mock.patch.object(sp.os, 'killpg') as stop, \
+                mock.patch.object(sp.normalizer_plugin, 'python', return_value=sys.executable), \
+                mock.patch.object(sp.subprocess, 'Popen', return_value=mock.Mock(pid=41002, **{'poll.return_value': None})), \
+                mock.patch.object(sp, 'healthy', side_effect=probe), \
+                mock.patch.object(stack, 'tests', side_effect=lambda pattern, env: events.append(pattern)):
+            sp.outage(stack)
+
+        stop.assert_called_once_with(41001, signal.SIGTERM)
+        self.assertEqual(events, ['^TestAlertPluginOutageDelays$', 'ready', '^TestAlertPluginOutageRecovers$'])
 
 
 if __name__ == '__main__':

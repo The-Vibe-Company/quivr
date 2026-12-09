@@ -299,5 +299,5 @@ def outage(stack):
     """With the rule plugins stopped, evaluation waits and the platform stays healthy; it completes after the restart."""
     stop(stack)
     stack.tests('^TestAlertPluginOutageDelays$', environment())
-    start(stack)
+    normalizer_plugin.await_sidecars(spawn(stack))
     stack.tests('^TestAlertPluginOutageRecovers$', environment())
