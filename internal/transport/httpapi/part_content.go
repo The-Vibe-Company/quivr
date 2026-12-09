@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -28,6 +27,9 @@ var inlineMediaTypes = map[string]bool{
 	"audio/mpeg": true, "audio/wav": true, "audio/mp4": true,
 	"audio/ogg": true, "audio/flac": true, "audio/webm": true,
 }
+
+// Keep the last bytes of a range until the whole Blob passes verification.
+const partRangeTailBytes = 64 << 10
 
 // handlePartContent serves the verified bytes of a Blob Part or derivative.
 // Authorization and every content fence run before storage is read; the
@@ -61,19 +63,17 @@ func (a *API) handlePartContent(w http.ResponseWriter, r *http.Request, scope co
 		return
 	}
 	defer body.Close()
-	var response io.Reader = body
+	var buffered []byte
 	if partial {
-		// Verification covers the whole object. Spool only the requested
-		// window and finish verifying before committing the partial response.
-		window, err := verifiedWindow(body, start, length)
+		if _, err = io.CopyN(io.Discard, body, start); err == nil && length <= partRangeTailBytes {
+			// Small ranges can be verified before writing any response bytes.
+			buffered, err = verifiedRangeTail(body, length)
+		}
 		if err != nil {
 			slog.WarnContext(r.Context(), "part content range unavailable", "record_id", recordID, "version_id", versionID, "error", err)
 			writeError(w, err, publicerr.ContentUnavailable)
 			return
 		}
-		defer os.Remove(window.Name())
-		defer window.Close()
-		response = window
 	}
 	h := w.Header()
 	protectContent(h, etag)
@@ -91,9 +91,22 @@ func (a *API) handlePartContent(w http.ResponseWriter, r *http.Request, scope co
 		status = http.StatusPartialContent
 	}
 	w.WriteHeader(status)
-	// The reader withholds the final bytes of an object that is not the
-	// verified one; the declared length then tells the client it is incomplete.
-	if _, err := io.Copy(w, response); err != nil {
+	switch {
+	case !partial:
+		_, err = io.Copy(w, body)
+	case buffered != nil:
+		_, err = w.Write(buffered)
+	default:
+		// As for a full response, an unverified stream ends before its
+		// declared length. Buffer only the tail, including when seeking
+		// to the start of a large object.
+		if _, err = io.CopyN(w, body, length-partRangeTailBytes); err == nil {
+			if buffered, err = verifiedRangeTail(body, partRangeTailBytes); err == nil {
+				_, err = w.Write(buffered)
+			}
+		}
+	}
+	if err != nil {
 		slog.WarnContext(r.Context(), "part content stream ended early", "record_id", recordID, "version_id", versionID, "variant", variant, "error", err)
 	}
 }
@@ -149,30 +162,16 @@ func byteRangeNumber(s string) (uint64, bool) {
 	return n, err == nil || errors.Is(err, strconv.ErrRange)
 }
 
-func verifiedWindow(body io.Reader, start, length int64) (_ *os.File, err error) {
-	if _, err := io.CopyN(io.Discard, body, start); err != nil {
+func verifiedRangeTail(body io.Reader, length int64) ([]byte, error) {
+	tail := make([]byte, length)
+	if _, err := io.ReadFull(body, tail); err != nil {
 		return nil, err
 	}
-	window, err := os.CreateTemp("", "quivr-part-")
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			window.Close()
-			os.Remove(window.Name())
-		}
-	}()
-	if _, err := io.CopyN(window, body, length); err != nil {
-		return nil, err
-	}
+	// A partial range can end before the verified reader checks the digest.
 	if _, err := io.Copy(io.Discard, body); err != nil {
 		return nil, err
 	}
-	if _, err := window.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	return window, nil
+	return tail, nil
 }
 
 // protectContent sets the headers of every content answer: the strong ETag,

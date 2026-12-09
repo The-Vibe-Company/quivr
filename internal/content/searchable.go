@@ -487,7 +487,10 @@ type Located struct {
 	ExtensionsBlob Blob
 	// Transcript contains the inline audio-transcribe.transcript extension data.
 	Transcript json.RawMessage
-	Sources    []LocatedSource
+	// TranscriptAudio is available when a compacted extension can match a
+	// text hit to audio on a Version whose default media is an image.
+	TranscriptAudio *HitMedia
+	Sources         []LocatedSource
 	// Lead is the candidate's inline lead segment (see LeadHydrator).
 	Lead *Located
 }
@@ -1332,8 +1335,15 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 
 func (l *Located) applyTranscript(transcript transcriptMetadata) {
 	segment := &l.Segment
-	if segment.Derivation.Temporal == nil && segment.Derivation.Region == nil {
-		segment.Derivation.Temporal = transcript.anchor(*segment)
+	if segment.Derivation.Region == nil {
+		if anchor := transcript.anchor(*segment); anchor != nil {
+			if segment.Derivation.Temporal == nil {
+				segment.Derivation.Temporal = anchor
+			}
+			if l.TranscriptAudio != nil {
+				l.Media = l.TranscriptAudio
+			}
+		}
 	}
 	if l.Media != nil && l.Media.Modality == ModalityAudio && transcript.DurationMS != nil && *transcript.DurationMS > 0 {
 		media := *l.Media

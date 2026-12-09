@@ -46,17 +46,20 @@ func (p *partObjects) OpenVerified(_ context.Context, b content.Blob) (io.ReadCl
 // storage; and the content read's refusals.
 func TestPartContentServesProtectedBytes(t *testing.T) {
 	audio := []byte("ID3samples")
+	longAudio := bytes.Repeat([]byte("audio samples "), 16384)
 	thumb := []byte("\xff\xd8\xff thumbnail bytes")
 	svg := []byte("<svg xmlns='http://www.w3.org/2000/svg'/>")
 	corrupt := []byte("these are not the verified bytes")
 	objects := &partObjects{
 		objects: map[string]content.PartObject{
-			"image/thumbnail":  {MediaType: "image/jpeg", Blob: content.Blob{Key: "thumb", SHA256: content.Hash(thumb), Size: int64(len(thumb))}, Width: 16, Height: 12},
-			"drawing/original": {MediaType: "image/svg+xml", Blob: content.Blob{Key: "svg", SHA256: content.Hash(svg), Size: int64(len(svg))}},
-			"audio/original":   {MediaType: "audio/mpeg", Blob: content.Blob{Key: "audio", SHA256: content.Hash(audio), Size: int64(len(audio))}},
-			"broken/original":  {MediaType: "image/png", Blob: content.Blob{Key: "broken", SHA256: content.Hash([]byte("original")), Size: int64(len(corrupt))}},
+			"image/thumbnail":        {MediaType: "image/jpeg", Blob: content.Blob{Key: "thumb", SHA256: content.Hash(thumb), Size: int64(len(thumb))}, Width: 16, Height: 12},
+			"drawing/original":       {MediaType: "image/svg+xml", Blob: content.Blob{Key: "svg", SHA256: content.Hash(svg), Size: int64(len(svg))}},
+			"audio/original":         {MediaType: "audio/mpeg", Blob: content.Blob{Key: "audio", SHA256: content.Hash(audio), Size: int64(len(audio))}},
+			"long-audio/original":    {MediaType: "audio/mpeg", Blob: content.Blob{Key: "long", SHA256: content.Hash(longAudio), Size: int64(len(longAudio))}},
+			"corrupt-audio/original": {MediaType: "audio/mpeg", Blob: content.Blob{Key: "long", SHA256: content.Hash(nil), Size: int64(len(longAudio))}},
+			"broken/original":        {MediaType: "image/png", Blob: content.Blob{Key: "broken", SHA256: content.Hash([]byte("original")), Size: int64(len(corrupt))}},
 		},
-		data: map[string][]byte{"thumb": thumb, "svg": svg, "broken": corrupt, "audio": audio},
+		data: map[string][]byte{"thumb": thumb, "svg": svg, "broken": corrupt, "audio": audio, "long": longAudio},
 	}
 	keys := map[string]corpus.Scope{
 		"reader": {Organization: "example", Actions: []string{"content:read"}, Corpora: []string{"photos"}},
@@ -151,6 +154,25 @@ func TestPartContentServesProtectedBytes(t *testing.T) {
 	}
 	if w := get("reader", base+"broken/content", "Range", "bytes=0-2"); w.Code == http.StatusPartialContent || w.Header().Get("Content-Range") != "" {
 		t.Fatalf("corrupt range served before whole-object verification: %d %v", w.Code, w.Header())
+	}
+
+	// A larger range streams with a bounded verified tail. Corruption
+	// outside the requested bytes still prevents a complete response.
+	const rangeLength = 131072
+	for _, tc := range []struct {
+		part         string
+		wantComplete bool
+	}{
+		{"long-audio", true},
+		{"corrupt-audio", false},
+	} {
+		res := get("reader", base+tc.part+"/content", "Range", "bytes=32-131103")
+		got := res.Body.Bytes()
+		if res.Code != http.StatusPartialContent || res.Header().Get("Content-Length") != strconv.Itoa(rangeLength) ||
+			(len(got) == rangeLength) != tc.wantComplete || len(got) == 0 ||
+			!bytes.Equal(got, longAudio[32:32+min(len(got), rangeLength)]) {
+			t.Fatalf("%s range: HTTP %d, headers %v, got %d bytes, want complete=%v", tc.part, res.Code, res.Header(), len(got), tc.wantComplete)
+		}
 	}
 
 	opened = objects.opened
