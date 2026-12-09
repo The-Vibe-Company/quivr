@@ -15,7 +15,7 @@ import { createPortal } from "react-dom";
 export function ChartTip() {
   const [tip, setTip] = useState<{
     text: string;
-    x: number;
+    left: number;
     y: number;
     below: boolean;
     host: Element;
@@ -23,16 +23,24 @@ export function ChartTip() {
   const shown = useRef<Element | null>(null);
 
   useEffect(() => {
+    const readZoom = () =>
+      parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+    let zoom = readZoom();
     const place = (bar: Element) => {
+      if (!bar.isConnected) return show(null);
       // The page is drawn zoomed on desktop: rectangles come zoomed, fixed
       // positions are zoomed again.
-      const zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+      zoom = readZoom();
       const r = bar.getBoundingClientRect();
       // Above the bar, or below it when the window's top is too close.
       const below = r.top / zoom < 44;
+      const x = (r.left + r.width / 2) / zoom;
+      // Kept inside the window at both ends: half its widest, plus a margin.
+      const width = window.innerWidth / zoom;
+      const left = Math.min(Math.max(x, 138), width - 138);
       const next = {
         text: bar.getAttribute("data-tip") || "",
-        x: (r.left + r.width / 2) / zoom,
+        left,
         y: (below ? r.bottom : r.top) / zoom,
         below,
         host: bar.closest("dialog[open]") || document.body,
@@ -41,7 +49,7 @@ export function ChartTip() {
       setTip((t) =>
         t &&
         t.text === next.text &&
-        t.x === next.x &&
+        t.left === next.left &&
         t.y === next.y &&
         t.below === next.below &&
         t.host === next.host
@@ -49,39 +57,54 @@ export function ChartTip() {
           : next,
       );
     };
-    // A change anywhere may move the bar (its own words or height, its chart,
-    // content above it, a resized window reflowing the grid) or remove it: the
-    // bar is measured again, once a frame at most, however many changes come.
+    // A change inside the chart may move the bar (its own words or height, its
+    // chart, or a resized window reflowing the grid) or remove it: the bar is
+    // measured again, once a frame at most, however many changes come.
     let frame = 0;
     const measure = () => {
-      if (!shown.current || frame) return;
+      const bar = shown.current;
+      if (!bar) return;
+      if (!bar.isConnected) return show(null);
+      if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        if (shown.current?.isConnected) place(shown.current);
+        if (!shown.current?.isConnected) return show(null);
+        place(shown.current);
       });
     };
+    const onResize = () => {
+      zoom = readZoom();
+      measure();
+    };
     const watch = new MutationObserver(() => {
-      if (!shown.current?.isConnected) return show(null);
+      if (!shown.current?.isConnected) {
+        watch.disconnect();
+        return show(null);
+      }
       measure();
     });
     function show(bar: Element | null) {
+      if (bar && !bar.isConnected) bar = null;
       if (bar === shown.current) return;
       shown.current?.removeAttribute("data-hover");
       shown.current = bar;
+      watch.disconnect();
       if (!bar) {
-        watch.disconnect();
         cancelAnimationFrame(frame);
         frame = 0;
         return setTip(null);
       }
       bar.setAttribute("data-hover", "");
       place(bar);
-      watch.observe(document.body, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: ["data-tip", "style"],
-      });
+      const scope = bar.closest("[data-tips]");
+      if (scope && bar.isConnected) {
+        watch.observe(scope, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ["data-tip", "style"],
+        });
+      }
     }
     const bars = (chart: Element) => [...chart.querySelectorAll("[data-tip]")];
     const barAt = (chart: Element, x: number) => {
@@ -134,25 +157,28 @@ export function ChartTip() {
     };
     const scroll = () => {
       const bar = shown.current;
+      if (!bar || !bar.isConnected) return show(null);
       const active = document.activeElement;
       // Following the keyboard, the words move with their bar (focusing a
       // chart scrolls it into view); under a still pointer, they go.
-      if (bar && active?.matches(":focus-visible") && (active === bar || active.contains(bar))) place(bar);
+      if (active?.matches(":focus-visible") && (active === bar || active.contains(bar))) place(bar);
       else show(null);
     };
     const hide = () => show(null);
     // A click may redraw the chart under a still pointer: its words would be stale.
-    document.addEventListener("pointermove", move);
+    document.addEventListener("pointermove", move, { passive: true });
     document.addEventListener("pointerdown", hide);
     document.documentElement.addEventListener("pointerleave", hide);
     document.addEventListener("focusin", focus);
     document.addEventListener("focusout", hide);
     document.addEventListener("keydown", key);
-    document.addEventListener("scroll", scroll, true);
-    window.addEventListener("resize", measure);
+    document.addEventListener("scroll", scroll, { capture: true, passive: true });
+    window.addEventListener("resize", onResize);
     return () => {
       watch.disconnect();
       cancelAnimationFrame(frame);
+      shown.current?.removeAttribute("data-hover");
+      shown.current = null;
       document.removeEventListener("pointermove", move);
       document.removeEventListener("pointerdown", hide);
       document.documentElement.removeEventListener("pointerleave", hide);
@@ -160,21 +186,17 @@ export function ChartTip() {
       document.removeEventListener("focusout", hide);
       document.removeEventListener("keydown", key);
       document.removeEventListener("scroll", scroll, true);
-      window.removeEventListener("resize", measure);
+      window.removeEventListener("resize", onResize);
     };
   }, []);
 
   if (!tip) return null;
-  // Kept inside the window at both ends: half its widest, plus a margin.
-  const zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-  const width = window.innerWidth / zoom;
-  const left = Math.min(Math.max(tip.x, 138), width - 138);
   return createPortal(
     <div
       className="chart-tip"
       aria-hidden="true"
       data-below={tip.below || undefined}
-      style={{ left, top: tip.y }}
+      style={{ left: tip.left, top: tip.y }}
     >
       {tip.text}
     </div>,

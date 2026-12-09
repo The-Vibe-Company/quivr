@@ -11,10 +11,10 @@ import {
   useRef,
   useState,
 } from "react";
-import { ArrowRight } from "@phosphor-icons/react";
 import {
   AdminIcon,
   AlertsIcon,
+  ArrowRightIcon,
   ExplorerIcon,
   FeedIcon,
   MoonIcon,
@@ -330,7 +330,7 @@ export default function App() {
             )}
             <button className="button primary" disabled={!password || loginBusy}>
               {loginBusy ? "Connexion…" : "Ouvrir la démo"}
-              <ArrowRight size={17} aria-hidden="true" />
+              <ArrowRightIcon size={17} />
             </button>
           </form>
         )}
@@ -500,7 +500,7 @@ function Dashboard({
   // Opening an article marks it read in this browser: in the same render
   // when opened from a page, which answers the click once (THE-1056), and
   // after it for an article the address or an alert opens.
-  const { markRead } = reading;
+  const { isUnread, markRead } = reading;
   const open = useCallback((record: string, version: string) => {
     setView("feed");
     setDoc({ record, version });
@@ -567,8 +567,11 @@ function Dashboard({
   // Articles an alert caught that this browser has not read yet, dated by
   // the facade's index (every catch, not only the feed's latest articles).
   const caught = useMemo(() => catches(alerts.list, feed.items).byRecord, [alerts.list, feed.items]);
-  let alertCount = 0;
-  for (const item of caught.values()) if (reading.isUnread(item)) alertCount += 1;
+  const alertCount = useMemo(() => {
+    let count = 0;
+    for (const item of caught.values()) if (isUnread(item)) count += 1;
+    return count;
+  }, [caught, isUnread]);
   const toCheck = useMemo(
     () => groupSources(sources.connectors).filter((c) => needsCheck(displayState(c))).length,
     [sources.connectors],

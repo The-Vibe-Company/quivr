@@ -2,7 +2,7 @@
 // header, top-bar places and loading, empty and error states.
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ArrowClockwise, Info, WarningCircle } from "@phosphor-icons/react";
+import { ArrowClockwiseIcon, InfoIcon, WarningCircleIcon } from "./RailIcons";
 
 /** A page's title, one-line purpose and an optional aside. */
 export function PageHeader({
@@ -109,14 +109,14 @@ export function Notice({
   onRetry?: () => void;
   actions?: ReactNode;
 }) {
-  const Icon = tone === "error" ? WarningCircle : Info;
+  const Icon = tone === "error" ? WarningCircleIcon : InfoIcon;
   return (
     <div
       className="notice"
       data-tone={tone}
       role={tone === "error" ? "alert" : "status"}
     >
-      <Icon size={22} className="notice-icon" aria-hidden="true" />
+      <Icon size={22} className="notice-icon" />
       <div className="notice-body">
         <h2>{title}</h2>
         {children && <p>{children}</p>}
@@ -124,7 +124,7 @@ export function Notice({
           <div className="notice-actions">
             {onRetry && (
               <button className="button" onClick={onRetry}>
-                <ArrowClockwise size={16} aria-hidden="true" /> Réessayer
+                <ArrowClockwiseIcon size={16} /> Réessayer
               </button>
             )}
             {actions}

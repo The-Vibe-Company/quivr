@@ -235,3 +235,92 @@ export const ExplorerIcon = ({ size }: { size?: number }) => (
     <path d="M4 18h4" />
   </Icon>
 );
+
+/**
+ * Icônes d'interface du shell, reprises de Phosphor Icons (MIT, phosphoricons.com)
+ * en un seul poids afin d'éviter de charger @phosphor-icons/react dans le bundle initial :
+ * arrow-right (regular), feather (fill), arrow-clockwise (regular),
+ * info (regular) et warning-circle (regular).
+ */
+function PhosphorIcon({
+  size = "1em",
+  className,
+  children,
+}: {
+  size?: number | string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 256 256"
+      fill="currentColor"
+      className={className}
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
+  );
+}
+
+export const ArrowRightIcon = ({
+  size = 17,
+  className,
+}: {
+  size?: number | string;
+  className?: string;
+}) => (
+  <PhosphorIcon size={size} className={className}>
+    <path d="M221.66,133.66l-72,72a8,8,0,0,1-11.32-11.32L196.69,136H40a8,8,0,0,1,0-16H196.69L138.34,61.66a8,8,0,0,1,11.32-11.32l72,72A8,8,0,0,1,221.66,133.66Z" />
+  </PhosphorIcon>
+);
+
+export const FeatherFillIcon = ({
+  size = "1em",
+  className,
+}: {
+  size?: number | string;
+  className?: string;
+}) => (
+  <PhosphorIcon size={size} className={className}>
+    <path d="M211.84,134.81l-59.79,60.47,0,0a15.75,15.75,0,0,1-11.2,4.68H75.32L45.66,229.66a8,8,0,0,1-11.32-11.32l22.59-22.58h0L124.7,128H209A4,4,0,0,1,211.84,134.81ZM216.7,30.57a64,64,0,0,0-85.9,4.14l-9.6,9.48A4,4,0,0,0,120,47v63l55-55a8,8,0,0,1,11.31,11.31L140.71,112h88.38a4,4,0,0,0,3.56-2.16A64.08,64.08,0,0,0,216.7,30.57ZM62.83,167.23,104,126.06V70.76a4,4,0,0,0-6.81-2.84L60.69,104A15.9,15.9,0,0,0,56,115.31V164.4A4,4,0,0,0,62.83,167.23Z" />
+  </PhosphorIcon>
+);
+
+export const ArrowClockwiseIcon = ({
+  size = 16,
+  className,
+}: {
+  size?: number | string;
+  className?: string;
+}) => (
+  <PhosphorIcon size={size} className={className}>
+    <path d="M240,56v48a8,8,0,0,1-8,8H184a8,8,0,0,1,0-16H211.4L184.81,71.64l-.25-.24a80,80,0,1,0-1.67,114.78,8,8,0,0,1,11,11.63A95.44,95.44,0,0,1,128,224h-1.32A96,96,0,1,1,195.75,60L224,85.8V56a8,8,0,1,1,16,0Z" />
+  </PhosphorIcon>
+);
+
+export const InfoIcon = ({
+  size = 22,
+  className,
+}: {
+  size?: number | string;
+  className?: string;
+}) => (
+  <PhosphorIcon size={size} className={className}>
+    <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40A8,8,0,0,1,144,176ZM112,84a12,12,0,1,1,12,12A12,12,0,0,1,112,84Z" />
+  </PhosphorIcon>
+);
+
+export const WarningCircleIcon = ({
+  size = 22,
+  className,
+}: {
+  size?: number | string;
+  className?: string;
+}) => (
+  <PhosphorIcon size={size} className={className}>
+    <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-80V80a8,8,0,0,1,16,0v56a8,8,0,0,1-16,0Zm20,36a12,12,0,1,1-12-12A12,12,0,0,1,140,172Z" />
+  </PhosphorIcon>
+);
