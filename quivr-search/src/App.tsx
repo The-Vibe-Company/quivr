@@ -51,15 +51,19 @@ function reuseLoad<T>(load: () => Promise<T>) {
   };
 }
 
+// The Fil and Alertes share the reader and the filter menus. Both load
+// feed.css then alerts.css, always in that order, so alerts.css wins ties.
+const loadFeedStyles = reuseLoad(() => import("./feed.css"));
 const loadAlertStyles = reuseLoad(() => import("./alerts.css"));
+const loadPageStyles = () => Promise.all([loadFeedStyles(), loadAlertStyles()]);
 const loaders = {
   explorer: reuseLoad(() => import("./components/explorer/ExplorerView")),
   feed: reuseLoad(async () => {
-    const [view] = await Promise.all([import("./components/feed/FeedPage"), loadAlertStyles()]);
+    const [view] = await Promise.all([import("./components/feed/FeedPage"), loadPageStyles()]);
     return view;
   }),
   alerts: reuseLoad(async () => {
-    const [view] = await Promise.all([import("./components/alerts/AlertsView"), loadAlertStyles()]);
+    const [view] = await Promise.all([import("./components/alerts/AlertsView"), loadPageStyles()]);
     return view;
   }),
   sources: reuseLoad(() => import("./components/connectors/ConnectorsView")),

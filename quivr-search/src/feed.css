@@ -1,0 +1,911 @@
+/* The Fil (feed, reader, side column), loaded with FeedPage and with
+   AlertsView, which shares its reader and filter menus (see App.tsx). Rules
+   keep their order from dashboard.css and styles.css; a few stay there where
+   moving them would change which rule wins. */
+/* Keep the feed filters in place while the counts are loading. */
+.feed-board .filters .segments .chip:not(:has(.chip-count))::after {
+  content: "";
+  width: calc(var(--count-digits, 3) * 1ch + 14px);
+  font-size: 12px;
+}
+/* Reserve the Alertes menu's place before availability is known. */
+@media (min-width: 1200px) {
+  [data-alerts-pending] .feed-board .filters > .menu:last-of-type {
+    margin-inline-start: 158px;
+  }
+}
+
+/* Feed: a timeline, each article hung on it by its source's logo. Alerts
+   read in the accent green here. */
+.feed-board {
+  --feed-bg: color-mix(in srgb, var(--panel) 60%, var(--page));
+  --hot: var(--accent);
+  --hot-text: var(--accent);
+  --hot-bg: var(--tint);
+  --hot-strong: var(--accent-hover);
+}
+.feed-board .segments {
+  background: var(--panel);
+  box-shadow: var(--raise);
+}
+.feed-board .segments .chip[aria-pressed="true"] {
+  background: var(--page);
+  box-shadow: none;
+}
+.filters-clear {
+  margin-left: 4px;
+}
+/* Waiting for the list to show the filter picked: dimmed only when that
+   takes long enough to be seen. */
+.mark-read:disabled {
+  opacity: 0.5;
+  cursor: default;
+  transition: opacity 120ms 200ms;
+}
+/* Fixed widths, so that counts and picks never shift the bar. */
+/* Counts read like a moment's: a small pill, as wide as the longest count
+   the page has shown (--count-digits, three at least; a digit is narrower
+   than 1ch), so a filter that drops a digit never shifts the bar. */
+.filters .chip-count {
+  min-width: calc(var(--count-digits, 3) * 1ch + 14px);
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--page);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 20px;
+  text-align: center;
+}
+.filters .chip[aria-pressed="true"] .chip-count {
+  background: var(--panel);
+}
+.filters .menu-button {
+  width: 150px;
+}
+.filters .menu-chevron {
+  margin-left: auto;
+}
+.menu-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 230px;
+  height: 34px;
+  padding: 0 9px 0 11px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: var(--raise);
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.menu-button:hover {
+  color: var(--ink);
+}
+.menu-button[data-active] {
+  background: var(--tint);
+  box-shadow: none;
+  color: var(--accent);
+}
+.menu-icon,
+.menu-chevron {
+  display: flex;
+}
+.menu-icon {
+  color: var(--accent);
+}
+.menu-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.menu-chevron {
+  color: var(--ink-faint);
+  transition: transform 160ms var(--ease-out);
+}
+.menu-button[aria-expanded="true"] .menu-chevron {
+  transform: rotate(180deg);
+}
+.menu-option[aria-pressed="true"] .menu-check {
+  background: var(--accent);
+  box-shadow: none;
+  color: var(--panel);
+}
+.menu-option[aria-pressed="true"] .menu-check[data-single] {
+  background: var(--panel);
+  box-shadow: inset 0 0 0 5px var(--accent);
+}
+.menu-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.menu-note {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+.menu-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.menu-row .menu-option {
+  flex: 1;
+  min-width: 0;
+}
+.menu-row[data-muted] .menu-option {
+  opacity: 0.55;
+}
+.menu-empty {
+  margin: 0;
+  padding: 8px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+.menu-footer {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 9px 8px 5px;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+}
+.menu-footer:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+/* A search's title has a line of its own, cut to it (the whole of it on
+   hover): the search tools below start at the same place however long the
+   words typed. */
+.panel-head .feed-title {
+  flex-basis: 100%;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.3px;
+  line-height: 1.15;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.segments .chip {
+  height: 28px;
+}
+.segments .chip[aria-pressed="true"] {
+  background: var(--panel);
+  box-shadow: var(--raise);
+}
+.chip:hover {
+  color: var(--ink);
+}
+
+.chip-count {
+  font-size: 12px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.search-tools {
+  display: contents;
+}
+.near-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.near-switch[aria-checked="true"] .switch-track {
+  background: var(--accent);
+}
+.near-switch[aria-checked="true"] .switch-knob {
+  left: 12px;
+}
+.near-switch[aria-disabled="true"] {
+  color: var(--ink-faint);
+  cursor: default;
+}
+.near-switch[aria-disabled="true"] .switch-track {
+  opacity: 0.55;
+}
+.sorts {
+  display: flex;
+  gap: 2px;
+}
+.sorts button {
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-faint);
+  font-size: 13px;
+  font-weight: 500;
+}
+.sorts button[aria-pressed="true"] {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 5px;
+}
+.feed-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.feed-none {
+  padding: 72px 24px;
+  text-align: center;
+}
+.feed-none p {
+  margin: 0 auto;
+  max-width: 44ch;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+.feed-rows {
+  list-style: none;
+  margin: 0;
+  padding: 2px 0 32px;
+  transition: opacity 120ms;
+}
+/* Rows still showing the previous filter while the new ones render: dimmed
+   only when that takes long enough to be seen. */
+.feed-rows[data-pending] {
+  opacity: 0.6;
+  transition-delay: 200ms;
+}
+.feed-more {
+  display: flex;
+  justify-content: center;
+  margin: -12px 0 0;
+  padding: 0 22px 32px;
+}
+.feed-end {
+  margin: -12px auto 0;
+  max-width: 52ch;
+  padding: 0 22px 32px;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+.feed-end strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+.feed-rows > .moment:first-child::before {
+  top: 28px;
+  background: linear-gradient(var(--rail-accent), var(--spine));
+}
+button.moment-pill {
+  width: 172px;
+  padding: 0 5px 0 10px;
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+button.moment-pill:hover {
+  box-shadow: 0 0 0 1px var(--ink-faint);
+}
+.moment-chevron {
+  display: flex;
+  margin-left: -3px;
+  color: var(--ink-faint);
+  transition: transform 160ms var(--ease-out);
+}
+.moment-pill[aria-expanded="false"] .moment-chevron {
+  transform: rotate(-90deg);
+}
+/* An article: its title on one line, then source, time and tags, smaller
+   and quieter. Unread titles are darker and bolder. */
+.row-title {
+  margin: 0;
+  font-size: 15.5px;
+  line-height: 1.4;
+  letter-spacing: -0.15px;
+  font-weight: 500;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+.row-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.row-body {
+  position: relative;
+  min-width: 0;
+}
+.row-tip {
+  position: absolute;
+  z-index: 5;
+  top: 27px;
+  left: -10px;
+  max-width: min(560px, calc(100% + 20px));
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--strong-button);
+  color: var(--strong-button-text);
+  box-shadow: 0 10px 28px rgb(16 18 24 / 0.22);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 120ms,
+    visibility 0s 120ms;
+}
+/* The open article's title is whole in the reader: no tooltip on its row. */
+.row[data-selected] .row-tip {
+  display: none;
+}
+.row-title:hover + .row-tip,
+.row-title:has(.row-link:focus-visible) + .row-tip {
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity 120ms 300ms,
+    visibility 0s 300ms;
+}
+.row[data-unread] .row-title,
+.row:hover .row-title {
+  color: var(--ink);
+}
+.row[data-unread] .row-title {
+  font-weight: 640;
+}
+.row-link {
+  color: inherit;
+  border-radius: 3px;
+  text-decoration: none;
+}
+/* The title is cut to one line, so the keyboard ring goes round the row. */
+.row-link:focus-visible {
+  outline: none;
+}
+.row:has(.row-link:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.row-tags li {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+}
+/* An alert's tag filters the feed on that alert. */
+.row-tags button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 21px;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--tint);
+  color: var(--accent);
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The alerts icon (RailIcons' AlertsIcon) drawn by CSS: a feed of
+   300 rows with several tags each would otherwise hold thousands of SVG
+   nodes (THE-1056). In forced-colors mode it takes the system's text colour
+   (forced colours would otherwise paint its background over it). */
+.row-tags button::before {
+  content: "";
+  flex: none;
+  width: 13px;
+  height: 13px;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0'/%3E%3Cpath d='M15.51 15.56a5 5 0 1 0 -3.51 1.44'/%3E%3Cpath d='M18.832 17.86a9 9 0 1 0 -6.832 3.14'/%3E%3Cpath d='M12 12v9'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0'/%3E%3Cpath d='M15.51 15.56a5 5 0 1 0 -3.51 1.44'/%3E%3Cpath d='M18.832 17.86a9 9 0 1 0 -6.832 3.14'/%3E%3Cpath d='M12 12v9'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+@media (forced-colors: active) {
+  .row-tags button::before {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+}
+.row-tag-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.row-tags button:hover {
+  background: color-mix(in srgb, var(--accent) 18%, var(--tint));
+}
+.row-tags button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--panel);
+}
+.row-near,
+.row-updated {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.row-near {
+  background: var(--tint);
+  color: var(--accent);
+}
+.row-updated {
+  background: var(--warn-bg);
+  color: var(--warning);
+}
+/* Recherche approfondie: why a hit ranks here, and what the search spent */
+.row-why {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.row-why[data-kind="other"] {
+  white-space: normal;
+}
+.why-meter {
+  position: relative;
+  width: 34px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+.deep-status:empty {
+  display: none;
+}
+.deep-summary {
+  padding: 10px 22px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-faint);
+}
+.deep-summary p {
+  margin: 0;
+}
+.deep-summary p:first-child > span {
+  white-space: nowrap;
+}
+.deep-summary-name {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+.deep-paid {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.deep-paid svg {
+  flex: none;
+}
+.deep-summary .deep-fallback {
+  margin-top: 4px;
+  max-width: 72ch;
+  color: var(--warning);
+}
+.deep-wait {
+  margin: 20px 22px -8px;
+  font-size: 12.5px;
+  color: var(--ink-faint);
+}
+.row-excerpt {
+  margin: 7px 0 0;
+  max-width: 72ch;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+
+/* Beside the feed: no boxes, on the page itself. */
+.side {
+  flex: none;
+  width: 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  min-height: 0;
+  padding: 6px 4px 24px;
+}
+.side-card {
+  flex: none;
+}
+.side-total {
+  font-size: 12.5px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+.topic {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px 10px;
+  padding: 7px 10px 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+}
+.topic:hover {
+  background: var(--panel);
+}
+.topic[aria-pressed="true"] {
+  background: var(--tint);
+}
+.topic-rank {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+.topic-label {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topic[aria-pressed="true"] .topic-label {
+  color: var(--accent);
+}
+.topic-count {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.topic-bar {
+  grid-column: 2 / 4;
+  grid-row: 2;
+  height: 3px;
+  min-width: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  transition: background 160ms;
+}
+.topic:hover .topic-bar,
+.topic[aria-pressed="true"] .topic-bar {
+  background: var(--accent);
+}
+.pulse-days {
+  gap: 8px;
+}
+.pulse-days span {
+  flex: 1;
+  text-align: center;
+}
+
+.source-mute {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-faint);
+  opacity: 0;
+}
+.source-mute:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.menu-row:hover .source-mute,
+.source-mute:focus-visible,
+.source-mute[aria-pressed="true"] {
+  opacity: 1;
+}
+@media (hover: none) {
+  .source-mute {
+    opacity: 1;
+  }
+}
+.reader-top {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 16px 10px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+.reader-tool {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-soft);
+}
+.reader-tool:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.reader-steps {
+  display: flex;
+  gap: 2px;
+  margin-right: 8px;
+  padding-left: 6px;
+  border-left: 1px solid var(--line-soft);
+}
+.reader-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.reader-when {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.reader-source {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+.reader-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 28px 32px 36px;
+}
+.reader-scroll > h2:focus {
+  outline: none;
+}
+.reader-caught strong {
+  font-weight: 650;
+  color: var(--hot-strong);
+}
+.reader-updated {
+  margin: 0 0 20px;
+  padding: 10px 16px;
+  border-left: 2px solid var(--warn-line);
+  background: var(--warn-bg);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--warning);
+}
+.reader-updated p {
+  margin: 0;
+}
+.reader-updated-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.reader-near {
+  margin-top: 32px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line-soft);
+}
+.reader-near ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.reader-near button {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+}
+.reader-near button:hover {
+  background: var(--hover);
+}
+.reader-near .logo,
+.reader-near-blank {
+  flex: none;
+  margin-top: 1px;
+}
+.reader-near-blank {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--pressed);
+}
+.reader-near-text {
+  min-width: 0;
+}
+.reader-near-title {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.reader-near-meta {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+/* The reader's actions: the original first, then the subject to dig. The
+   keys are told by the top bar's tooltips. */
+.reader-foot {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 14px 20px 16px;
+  border-top: 1px solid var(--line-soft);
+}
+.reader-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--page);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.reader-action:hover {
+  background: var(--pressed);
+}
+.reader-action[data-main] {
+  background: var(--tint);
+  color: var(--accent);
+}
+.reader-host {
+  font-weight: 500;
+  opacity: 0.7;
+}
+/* Without a pointer that hovers (a touch screen), titles keep two lines
+   instead of a tooltip. */
+@media (hover: none) {
+  .row-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+  }
+  .row-tip {
+    display: none;
+  }
+}
+@media (min-width: 1000px) {
+  .feed-scroll {
+    -webkit-mask-image: linear-gradient(#000 calc(100% - 64px), transparent);
+    mask-image: linear-gradient(#000 calc(100% - 64px), transparent);
+  }
+  .feed-scroll[data-scrolled] {
+    -webkit-mask-image: linear-gradient(transparent, #000 28px, #000 calc(100% - 64px), transparent);
+    mask-image: linear-gradient(transparent, #000 28px, #000 calc(100% - 64px), transparent);
+  }
+  .feed-rows {
+    padding-bottom: 72px;
+  }
+  /* What follows the list clears the fade at the bottom instead. */
+  .feed-rows:has(+ .feed-more, + .feed-end) {
+    padding-bottom: 32px;
+  }
+  .feed-more,
+  .feed-end {
+    padding-bottom: 72px;
+  }
+  .feed-scroll,
+.side,
+.form-panel,
+.list-panel > .panel-pad {
+    overflow-y: auto;
+  }
+}
+@media (max-width: 999px) {
+  .side,
+  .form-panel {
+    width: auto;
+    flex: none;
+    min-width: 0;
+  }
+}
+@media (max-width: 760px) {
+  .row-unread {
+    top: 10px;
+  }
+  .filters .segments,
+  .filters-clear {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+  .filters .menu-button {
+    width: 100%;
+    gap: 6px;
+    padding: 0 8px;
+    justify-content: center;
+  }
+  /* A menu opens under the whole bar, as wide as it, so nothing is cut. */
+  .filters {
+    position: relative;
+  }
+  .filters .menu {
+    position: static;
+  }
+  .feed-panel {
+    overflow: visible;
+  }
+  .filters .menu-chevron {
+    display: none;
+  }
+  .row-title {
+    font-size: 15px;
+  }
+  .reader-scroll {
+    padding: 20px 18px 28px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* No fade, but still no flash: the dim keeps its delay. */
+  .feed-rows,
+  .mark-read:disabled {
+    transition-duration: 0s;
+  }
+}
+@media (forced-colors: active) {
+  .row:has(.row-link:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+.exclusion-note {
+  margin: 12px 22px 0;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--warn-bg);
+  box-shadow: inset 3px 0 0 var(--warn-line);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
