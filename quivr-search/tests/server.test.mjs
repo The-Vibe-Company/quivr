@@ -155,7 +155,7 @@ async function spawnDemo(t, upstreamPort, env = {}) {
   return { base: `http://127.0.0.1:${port}`, errors };
 }
 
-test("search relays the engine's profile list and the chosen profile", async (t) => {
+test("search relays the chosen profile and shares profile reads until core refuses authorization", async (t) => {
   const seen = [];
   const profiles = {
     items: [
@@ -163,11 +163,13 @@ test("search relays the engine's profile list and the chosen profile", async (t)
       { name: "deep", provider: { kind: "plugin", plugin_id: "jev.rerank" } },
     ],
   };
+  let refused = false;
   const upstream = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     seen.push({ method: req.method, url: req.url, body: Buffer.concat(chunks).toString("utf8") });
-    res.writeHead(200, {
+    const status = refused && req.url === "/v0/records/denied" ? 401 : 200;
+    res.writeHead(status, {
       "Content-Type": "application/json",
       "Server-Timing": "routing;dur=1.5, encode;dur=4",
     });
@@ -175,7 +177,9 @@ test("search relays the engine's profile list and the chosen profile", async (t)
       JSON.stringify(
         req.url === "/v0/search/profiles"
           ? profiles
-          : { items: [], retrieval_profile: { name: "deep", version: "v" } },
+          : req.url === "/v0/records/article/versions/revision"
+            ? { version_id: "revision" }
+            : { items: [{ record_id: "article", source: { corpus_id: "demo" } }], retrieval_profile: { name: "deep", version: "v" } },
       ),
     );
   });
@@ -187,9 +191,20 @@ test("search relays the engine's profile list and the chosen profile", async (t)
   });
   const base = await startDemo(t, upstream.address().port);
 
-  const list = await fetch(base + "/v0/search/profiles");
-  assert.equal(list.status, 200);
-  assert.deepEqual(await list.json(), profiles);
+  const readProfiles = () => fetch(base + "/v0/search/profiles");
+  const profileCalls = () => seen.filter((r) => r.url === "/v0/search/profiles").length;
+  for (const list of await Promise.all(Array.from({ length: 4 }, readProfiles))) {
+    assert.equal(list.status, 200);
+    assert.deepEqual(await list.json(), profiles);
+  }
+  const warm = await readProfiles();
+  assert.deepEqual(await warm.json(), profiles);
+  assert.equal(warm.headers.get("server-timing"), null);
+  assert.equal(profileCalls(), 1);
+  refused = true;
+  assert.equal((await fetch(base + "/v0/records/denied")).status, 404);
+  assert.deepEqual(await (await readProfiles()).json(), profiles);
+  assert.equal(profileCalls(), 2);
   const body = { query: "q", mode: "hybrid", profile: "deep", limit: 50, corpus_ids: ["demo"] };
   const search = await fetch(base + "/v0/search", {
     method: "POST",
@@ -201,6 +216,14 @@ test("search relays the engine's profile list and the chosen profile", async (t)
   // The engine's phases reach the browser, with the facade's own core time
   // after them, and feed the Admin tab's per-phase numbers.
   assert.match(search.headers.get("server-timing"), /^routing;dur=1\.5, encode;dur=4, core;dur=[\d.]+;desc="\d+ calls?"$/);
+  const firstVersion = seen.length;
+  const versionPath = "/v0/records/article/versions/revision";
+  for (let i = 0; i < 2; i++) {
+    const version = await fetch(base + versionPath);
+    assert.equal(version.status, 200);
+    assert.deepEqual(await version.json(), { version_id: "revision" });
+  }
+  assert.deepEqual(seen.slice(firstVersion).map((r) => r.url), [versionPath, versionPath]);
   const phases = await fetch(base + "/demo/admin/search-phases");
   assert.deepEqual(await phases.json(), {
     searches: 1,
@@ -209,6 +232,41 @@ test("search relays the engine's profile list and the chosen profile", async (t)
       { phase: "encode", p50_ms: 4, p95_ms: 4 },
     ],
   });
+});
+
+test("closing a search request aborts the engine request", { timeout: 5000 }, async (t) => {
+  const { promise: arrived, resolve: markArrived } = Promise.withResolvers();
+  const { promise: disconnected, resolve: markDisconnected } = Promise.withResolvers();
+  const core = http.createServer((req, res) => {
+    if (req.url === "/v0/corpora") {
+      req.resume();
+      res.writeHead(201, { "Content-Type": "application/json" });
+      return res.end('{"corpus_id":"demo"}');
+    }
+    if (req.url === "/v0/search") {
+      res.once("close", markDisconnected);
+      req.once("end", markArrived);
+      req.resume();
+    }
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+  const { base } = await spawnDemo(t, core.address().port);
+  const browser = new AbortController();
+  const response = fetch(base + "/v0/search", {
+    method: "POST",
+    headers: { Origin: base, "Content-Type": "application/json" },
+    body: JSON.stringify({ query: "harbor", corpus_ids: ["demo"] }),
+    signal: browser.signal,
+  });
+  await Promise.race([arrived, response.then((res) => assert.fail(`Search answered early: ${res.status}`))]);
+  browser.abort();
+  await assert.rejects(response, { name: "AbortError" });
+  await disconnected;
 });
 
 test("connector routes are fenced to the demo corpus and mutations must be same-origin", async (t) => {
@@ -557,8 +615,16 @@ test("source logos: an RSS source of the demo corpus only, raster images served 
     rss_outside: { kind: "rss", config: { url: `${origin}/feed` }, corpus_id: "private-corpus" },
     other_kind: { kind: "webhook", config: { url: `${origin}/feed` } },
   };
+  let ownerReads = 0;
   const upstream = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/v0/connectors/rss_ok/disable") {
+      req.resume();
+      delete connectors.rss_ok;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end("{}");
+    }
     const id = req.url.match(/^\/v0\/connectors\/([\w-]+)$/)?.[1];
+    if (id === "rss_ok") ownerReads++;
     const found = id && connectors[id];
     res.writeHead(found ? 200 : 404, { "Content-Type": "application/json" });
     res.end(
@@ -590,6 +656,15 @@ test("source logos: an RSS source of the demo corpus only, raster images served 
   const fetched = hits.length;
   assert.equal((await fetch(`${base}/demo/sources/logo/rss_ok`)).status, 200);
   assert.equal(hits.length, fetched);
+  assert.equal(ownerReads, 1);
+  const disabled = await fetch(`${base}/v0/connectors/rss_ok/disable`, {
+    method: "POST",
+    headers: { Origin: base, "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(disabled.status, 200);
+  assert.equal((await fetch(`${base}/demo/sources/logo/rss_ok`)).status, 404);
+  assert.equal(ownerReads, 3, "the mutation and the next logo read both recheck ownership");
   // Another corpus, another kind, an unknown connector and a site without an
   // icon all answer 404.
   for (const id of ["rss_outside", "other_kind", "missing", "rss_bare"])

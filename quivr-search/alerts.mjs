@@ -79,6 +79,7 @@ export function excerpt(text, terms) {
 
 export function alertRoutes({
   upstream,
+  records,
   jsonBody,
   fail,
   evaluator,
@@ -94,10 +95,8 @@ export function alertRoutes({
     version: pluginVersion,
     configuration: {},
   };
-  // Saved Query Versions and Record Versions are immutable: read them once.
+  // Saved Query Versions are immutable. Record reads share the facade cache.
   const queries = new Map();
-  const versions = new Map();
-  const sources = new Map();
 
   const key = (body) => {
     const value = body?.idempotency_key;
@@ -186,8 +185,10 @@ export function alertRoutes({
 
   // The Subscription and its pinned query when it is one of the demo's alerts;
   // a core outage is passed on, anything else is 404.
-  async function own(id, corpus) {
-    const sub = await upstream(`/v0/subscriptions/${encodeURIComponent(id)}`);
+  async function own(id, corpus, listed) {
+    const sub = listed
+      ? { status: 200, data: listed }
+      : await upstream(`/v0/subscriptions/${encodeURIComponent(id)}`);
     if (sub.status >= 500) return { response: sub };
     if (sub.status !== 200 || sub.data.owner !== owner || sub.data.deleted)
       throw fail(404, "Alerte introuvable.");
@@ -232,22 +233,60 @@ export function alertRoutes({
     created_at: registry.created?.(sub.subscription_id),
   });
 
-  async function article(match) {
-    const { record_id: record, record_version_id: version } = match;
-    if (!versions.has(version)) {
-      const [read, source] = await Promise.all([
-        upstream(
-          `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(version)}`,
-        ),
-        sources.has(record)
-          ? { status: 200, data: { source: sources.get(record) } }
-          : upstream(`/v0/records/${encodeURIComponent(record)}`),
-      ]);
-      if (read.status >= 500 || source.status >= 500) throw read;
-      if (source.status === 200) sources.set(record, source.data.source);
-      versions.set(version, read.status === 200 ? read.data : null);
+  async function articles(shown, corpus, signal) {
+    signal.throwIfAborted();
+    const wanted = shown.map(({ record_id, record_version_id }) => ({
+      record_id, version_id: record_version_id,
+    }));
+    const rows = new Map();
+    function accept(entry, record, version) {
+      const source = record?.source;
+      if (record?.withdrawn || source?.corpus_id !== corpus) {
+        records.dropRecord(entry.record_id);
+        rows.set(entry, {});
+        return;
+      }
+      records.sources.set(entry.record_id, source);
+      if (version?.version_id === entry.version_id) {
+        records.setVersion(entry.record_id, entry.version_id, version);
+        rows.set(entry, { source, version });
+      }
     }
-    const doc = versions.get(version);
+
+    // The shared cache stores immutable content, but has no visibility
+    // revision. Reauthorize each alert's matches in a single core request.
+    await records.lookup(upstream, wanted, (entry, item) => {
+      if (item?.record?.record_id === entry.record_id) {
+        accept(entry, item.record, item.version);
+      } else if (["not_found", "forbidden"].includes(item?.error?.code) && !item.error.retryable) {
+        records.dropRecord(entry.record_id);
+        rows.set(entry, {});
+      }
+    }, undefined, signal);
+
+    // Older engines and incomplete/oversized replies use the individual reads.
+    await mapLimit(wanted.filter((entry) => !rows.has(entry)), PARALLEL, async (entry) => {
+      const path = `/v0/records/${encodeURIComponent(entry.record_id)}`;
+      const record = await upstream(path, "GET", undefined, 8000, signal);
+      signal.throwIfAborted();
+      if (record.status >= 500 || record.status === 401) throw record;
+      if (record.status !== 200 || record.data?.withdrawn || record.data?.source?.corpus_id !== corpus) {
+        accept(entry);
+        return;
+      }
+      const version = await upstream(`${path}/versions/${encodeURIComponent(entry.version_id)}`, "GET", undefined, 8000, signal);
+      signal.throwIfAborted();
+      if (version.status >= 500 || version.status === 401) throw version;
+      if (version.status === 200) accept(entry, record.data, version.data);
+      else records.dropRecord(entry.record_id);
+      if (!rows.has(entry)) rows.set(entry, { source: record.data.source });
+    });
+    signal.throwIfAborted();
+    return shown.map((match, i) => article(match, rows.get(wanted[i])));
+  }
+
+  function article(match, { source, version: doc }) {
+    const { record_id: record, record_version_id: version } = match;
     const parts = doc?.manifest?.parts || [];
     const text = (role) =>
       parts.find((p) => p.role === role && p.content?.kind === "text")?.content
@@ -282,7 +321,7 @@ export function alertRoutes({
               terms.map((t) => t.term),
             )
           : "",
-      source: sources.get(record)?.namespace || "",
+      source: source?.namespace || "",
       explanation: match.evidence?.explanation || "",
       terms,
       fields: Array.isArray(details.fields) ? details.fields : [],
@@ -293,7 +332,7 @@ export function alertRoutes({
 
   async function list(corpus) {
     // Active alerts of the owner, then the registry, which also holds paused ones.
-    const active = [];
+    const active = new Map();
     let cursor = "";
     for (let page = 0; page < 20; page++) {
       const query = new URLSearchParams({ owner, limit: "100" });
@@ -305,17 +344,17 @@ export function alertRoutes({
           data: { available: false, described, items: [], matched: {} },
         };
       if (response.status !== 200) return response;
-      active.push(...response.data.items.map((s) => s.subscription_id));
+      for (const sub of response.data.items) active.set(sub.subscription_id, sub);
       cursor = response.data.next_page_cursor;
       if (!cursor) break;
     }
     const known = registry.ids();
-    const added = active.filter((id) => !known.includes(id));
+    const added = [...active.keys()].filter((id) => !known.includes(id));
     if (added.length) await registry.add(added);
     const gone = [];
     const items = await mapLimit(registry.ids(), PARALLEL, async (id) => {
       try {
-        const { sub, query, response } = await own(id, corpus);
+        const { sub, query, response } = await own(id, corpus, active.get(id));
         if (response) throw response;
         const caught = await matches(id);
         return { alert: view(sub, query, caught), caught };
@@ -494,6 +533,7 @@ export function alertRoutes({
   }
 
   async function detail(id, corpus) {
+    const signal = records.signal([corpus]);
     const { sub, query, response } = await own(id, corpus);
     if (response) return response;
     const caught = await matches(id);
@@ -502,7 +542,7 @@ export function alertRoutes({
       status: 200,
       data: {
         ...view(sub, query, caught),
-        matches: await mapLimit(shown, PARALLEL, article),
+        matches: await articles(shown, corpus, signal),
       },
     };
   }
@@ -510,6 +550,7 @@ export function alertRoutes({
   // What an alert being written would have caught among the newest articles,
   // judged by the core with the plugin itself: nothing is saved or sent.
   async function preview(req, corpus) {
+    const signal = records.signal([corpus]);
     const body = await jsonBody(req);
     const match = expression(body);
     const response = await upstream("/v0/subscription-previews", "POST", {
@@ -519,16 +560,14 @@ export function alertRoutes({
     });
     if (response.status !== 200) return response;
     const result = response.data;
-    const shown = result.matches.slice(0, PREVIEW_SHOWN);
+    const shown = result.matches.slice(0, PREVIEW_SHOWN).map((m) => ({ ...m, match_id: null }));
     return {
       status: 200,
       data: {
         evaluated: result.evaluated,
         matched: result.matched,
         complete: result.complete,
-        items: await mapLimit(shown, PARALLEL, (m) =>
-          article({ ...m, match_id: null }),
-        ),
+        items: await articles(shown, corpus, signal),
       },
     };
   }

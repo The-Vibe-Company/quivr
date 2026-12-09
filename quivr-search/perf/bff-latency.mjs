@@ -7,10 +7,23 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { brotliCompressSync, constants } from "node:zlib";
 
+const samples = 21;
+const alertSize = 30;
 const records = Array.from({ length: 48 }, (_, i) => ({
   record_id: `record-${i}`, current_version_id: `version-${i}`,
   source: { corpus_id: "demo", namespace: "archive" },
 }));
+const versionRecords = Array.from({ length: samples }, (_, i) => ({
+  record_id: `version-probe-${i}`, source: { corpus_id: "demo", namespace: "archive" },
+}));
+const searchRecords = Array.from({ length: samples }, (_, i) => ({
+  record_id: `search-probe-${i}`, source: { corpus_id: "demo", namespace: "archive" },
+}));
+const alertRecords = Array.from({ length: samples * alertSize }, (_, i) => ({
+  record_id: `alert-record-${i}`, current_version_id: `alert-version-${i}`,
+  source: { corpus_id: "demo", namespace: "archive" },
+}));
+const byId = new Map([...records, ...versionRecords, ...searchRecords, ...alertRecords].map((r) => [r.record_id, r]));
 const media = { part_key: "image", media_type: "image/jpeg", blob_id: "example-image" };
 const version = (id) => ({
   version_id: id, accepted_at: "2026-01-01T12:00:00Z",
@@ -20,7 +33,8 @@ const bytes = Buffer.alloc(24 * 1024, 1);
 const routes = [];
 let storageReads = 0;
 const core = http.createServer(async (req, res) => {
-  const path = new URL(req.url, "http://localhost").pathname;
+  const url = new URL(req.url, "http://localhost");
+  const path = url.pathname;
   routes.push(path);
   if (path.endsWith("/content")) {
     if (req.headers["if-none-match"] === '"fixture"') {
@@ -33,6 +47,9 @@ const core = http.createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": bytes.length, ETag: '"fixture"' });
     return res.end(bytes);
   }
+  // Simulate roughly 1 ms of RPC latency on each probe-related call.
+  if (/^\/v0\/(search\/profiles|subscriptions\/|saved-queries\/|matches|records\/(lookup|alert-record-|version-probe-|search-probe-))/.test(path))
+    await new Promise((done) => setTimeout(done, 1));
   let data;
   let status = 200;
   if (path === "/v0/corpora" && req.method === "POST") {
@@ -41,17 +58,35 @@ const core = http.createServer(async (req, res) => {
   } else if (path === "/v0/corpora/demo") {
     data = { corpus_id: "demo" };
   } else if (path === "/v0/search") {
-    req.resume();
-    data = { items: records.map(({ record_id, current_version_id, source }, i) => ({
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    if (body.query === "search-probe") {
+      data = { items: searchRecords.map((record, i) => ({ ...record, version_id: `search-version-${i}`, rank: i + 1 })) };
+    } else data = { items: records.map(({ record_id, current_version_id, source }, i) => ({
       record_id, version_id: current_version_id, source, title: "Harbor",
       common_metadata: { source: "Archive", caption: "Ships at dawn" }, media, rank: i + 1,
+    })) };
+  } else if (path === "/v0/search/profiles") {
+    data = { items: [{ name: "default" }] };
+  } else if (path.startsWith("/v0/subscriptions/")) {
+    data = {
+      subscription_id: path.split("/").at(-1), owner: "quivr-web-demo", enabled: true,
+      current_version: { saved_query_id: "query", saved_query_version_id: "query-version" },
+    };
+  } else if (path === "/v0/saved-queries/query/versions/query-version") {
+    data = { definition: { corpus_ids: ["demo"], expression: { kind: "keywords" } } };
+  } else if (path === "/v0/matches") {
+    const i = Number(url.searchParams.get("subscription_id").split("-").at(-1));
+    data = { items: alertRecords.slice((i - 1) * alertSize, i * alertSize).map((record) => ({
+      match_id: record.record_id, record_id: record.record_id, record_version_id: record.current_version_id,
     })) };
   } else if (path === "/v0/records/lookup") {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const { items } = JSON.parse(Buffer.concat(chunks));
     data = { items: items.map((item, index) => ({
-      index, record: records.find((record) => record.record_id === item.record_id),
+      index, record: byId.get(item.record_id),
       version: item.version_id ? version(item.version_id) : undefined,
     })) };
   } else if (path === "/v0/records") {
@@ -60,7 +95,7 @@ const core = http.createServer(async (req, res) => {
   } else if (path.includes("/versions/")) {
     data = version(path.split("/").at(-1));
   } else {
-    data = records.find((record) => path.endsWith("/" + record.record_id));
+    data = byId.get(path.split("/").at(-1));
     if (!data) { status = 404; data = {}; }
   }
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -78,6 +113,14 @@ function median(values) {
   const middle = Math.floor(values.length / 2);
   const value = values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
   return Math.round(value * 1000) / 1000;
+}
+function summarize(values) {
+  const sorted = values.map((sample) => sample.ms).sort((a, b) => a - b);
+  return {
+    p50_ms: median(sorted),
+    p95_ms: Math.round(sorted[Math.ceil(sorted.length * 0.95) - 1] * 1000) / 1000,
+    core_calls: median(values.map((sample) => sample.calls)),
+  };
 }
 async function listeningURL() {
   const lines = createInterface({ input: demo.stdout, crlfDelay: Infinity });
@@ -97,7 +140,7 @@ async function listeningURL() {
 
 try {
   const base = await listeningURL();
-  async function request(path, options, expectedItems) {
+  async function request(path, options, expectedItems, select = (data) => data.items) {
     routes.length = 0;
     storageReads = 0;
     const started = performance.now();
@@ -105,7 +148,7 @@ try {
     assert.equal(response.status, 200, path);
     if (expectedItems !== undefined) {
       assert.match(response.headers.get("content-type"), /^application\/json/);
-      assert.equal((await response.json()).items.length, expectedItems);
+      assert.equal(select(await response.json()).length, expectedItems);
     } else {
       await response.arrayBuffer();
     }
@@ -119,10 +162,33 @@ try {
   const feed = await request("/demo/feed/page?after=2026-01-01T00:00:00Z&before=2026-01-02T00:00:00Z", undefined, 40);
   const cold = [];
   const warm = [];
-  for (let i = 0; i < 21; i++) {
+  for (let i = 0; i < samples; i++) {
     const path = `/demo/explore/records/record-${i}/versions/version-${i}/parts/image/content?variant=thumbnail`;
     cold.push(await request(path));
     warm.push(await request(path));
+  }
+  const profiles = [await request("/v0/search/profiles", undefined, 1)];
+  const profileWarm = [];
+  const versionCold = [];
+  const versionWarm = [];
+  const searchFollowup = [];
+  const alertCold = [];
+  const alertWarm = [];
+  await request("/v0/search", {
+    method: "POST", headers: { "Content-Type": "application/json", Origin: base },
+    body: JSON.stringify({ query: "search-probe", corpus_ids: ["demo"] }),
+  }, samples);
+  // Prime the saved query without warming any of the measured records.
+  await request("/demo/alerts/alert-0", undefined, 0, (data) => data.matches);
+  for (let i = 0; i < samples; i++) {
+    profileWarm.push(await request("/v0/search/profiles", undefined, 1));
+    const versionPath = `/v0/records/version-probe-${i}/versions/probe-version-${i}`;
+    versionCold.push(await request(versionPath));
+    versionWarm.push(await request(versionPath));
+    searchFollowup.push(await request(`/v0/records/search-probe-${i}/versions/search-version-${i}`));
+    const alertPath = `/demo/alerts/alert-${i + 1}`;
+    alertCold.push(await request(alertPath, undefined, alertSize, (data) => data.matches.filter((m) => m.available)));
+    alertWarm.push(await request(alertPath, undefined, alertSize, (data) => data.matches.filter((m) => m.available)));
   }
   const hits = Array.from({ length: 1600 }, (_, i) => ({
     id: i, title: "A publication from the archive",
@@ -146,6 +212,13 @@ try {
     }
   }
   console.log(JSON.stringify({
+    profiles_cold: summarize(profiles),
+    profiles_warm: summarize(profileWarm),
+    version_cold: summarize(versionCold),
+    version_warm: summarize(versionWarm),
+    version_after_search: summarize(searchFollowup),
+    alert_cold: summarize(alertCold),
+    alert_warm: summarize(alertWarm),
     images_core_calls: images.calls, feed_core_calls: feed.calls,
     brotli_payload_bytes: payload.length,
     brotli_q5_cpu_ms: median(timings[5]), brotli_q2_cpu_ms: median(timings[2]),

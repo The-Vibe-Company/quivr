@@ -10,12 +10,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { alertRoutes } from "../alerts.mjs";
+import { createRecordReads } from "../record-reads.mjs";
 
 const KEY = "fixture-server-key";
 const OWNER = "quivr-web-demo";
 
 test("a preview upstream deadline is a retryable timeout", async () => {
   const route = alertRoutes({
+    records: createRecordReads(),
     upstream: async () => { throw new DOMException("deadline exceeded", "TimeoutError"); },
     jsonBody: async () => ({ expression: { kind: "keywords", match: { term: "orage" } } }),
     evaluator: "alerts@0.3.0",
@@ -183,6 +185,16 @@ function fakeCore() {
           (x) => x.subscription_id === url.searchParams.get("subscription_id"),
         ),
       });
+    if (p === "/v0/records/lookup" && req.method === "POST") {
+      return send(200, {
+        items: body.items.map(({ record_id, version_id }, index) => {
+          const record = records.get(record_id);
+          return record && record.version.version_id === version_id
+            ? { index, record: { record_id, source: record.source, withdrawn: record.withdrawn }, version: record.version }
+            : { index, error: { code: "not_found" } };
+        }).reverse(),
+      });
+    }
     if ((m = p.match(/^\/v0\/records\/(\w+)(?:\/versions\/(\w+))?$/))) {
       const record = records.get(m[1]);
       if (!record) return send(404, { code: "not_found" });
@@ -456,6 +468,13 @@ test("an alert's page shows each caught article once, newest first, with the mat
 
   const page = await call("/demo/alerts/mine");
   assert.equal(page.status, 200);
+  const reads = core.seen.filter((r) => r.url.startsWith("/v0/records/"));
+  assert.deepEqual(reads.map((r) => [r.method, r.url, r.body.items]), [
+    ["POST", "/v0/records/lookup", [
+      { record_id: "r1", version_id: "r1v" },
+      { record_id: "r2", version_id: "r2v" },
+    ]],
+  ]);
   assert.equal(page.data.match_count, 2);
   assert.deepEqual(
     page.data.matches.map((m) => [m.match_id, m.title, m.source]),
@@ -476,6 +495,12 @@ test("an alert's page shows each caught article once, newest first, with the mat
     r1: ["mine"],
     r2: ["mine"],
   });
+  core.records.get("r1").withdrawn = true;
+  const revised = await call("/demo/alerts/mine");
+  assert.deepEqual(
+    revised.data.matches.map((m) => [m.match_id, m.available, m.title, m.source]),
+    [["m3", false, "", ""], ["m2", true, "Bulletin du soir", "web-demo"]],
+  );
 });
 
 test("a query the evaluator refuses is explained and leaves no saved search behind", async (t) => {
@@ -650,7 +675,9 @@ test("a preview asks the core about the newest articles with the alert's own rul
     ],
   );
   assert.ok(
-    core.seen.every((r) => r.method === "GET" || r.url === "/v0/subscription-previews"),
+    core.seen.every((r) =>
+      r.method === "GET" || ["/v0/subscription-previews", "/v0/records/lookup"].includes(r.url),
+    ),
     "a preview creates nothing",
   );
 });
@@ -670,6 +697,8 @@ test("the list is read once while the demo corpus has not changed, and again onc
   assert.deepEqual(lists.map((l) => l.data.items[0].match_count), [0, 0, 0]);
   await call("/demo/alerts");
   assert.equal(reads() - before, 1, "one read of the Matches for four lists");
+  assert.equal(core.seen.filter((r) => r.url === `/v0/subscriptions/${id}`).length, 0,
+    "active subscriptions are read from the owner listing");
   // A Match arrives: the change feed moves, and the next list shows it.
   core.matches.push({
     match_id: "m1",
