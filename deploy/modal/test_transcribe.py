@@ -200,6 +200,29 @@ class GatewayTests(unittest.TestCase):
         ):
             self.assertIn(f'name="{name}"\r\n\r\n{value}\r\n'.encode(), forwarded)
 
+    def test_model_aliases_are_rewritten_only_for_the_served_variant(self):
+        variants = (
+            ('CohereLabs/cohere-transcribe-2.0-vllm', 'cohere-transcribe-2.0', 'cohere-transcribe-2.0-vllm'),
+            ('CohereLabs/cohere-transcribe-2.0-nano-vllm', 'cohere-transcribe-2.0-nano', 'cohere-transcribe-2.0-nano-vllm'),
+        )
+        for served, *aliases in variants:
+            config = core.config_from_env({'TRANSCRIBE_MODEL': served})
+            app = core.create_app('example-key', config, self.upstream)
+            for variant in variants:
+                for requested in variant:
+                    with self.subTest(served=served, requested=requested):
+                        self.upstream.reset_mock()
+                        mime, body = upload(fields=(('model', requested),))
+                        status, _, _ = request(app, headers={b'content-type': mime}, chunks=(body,))
+                        if requested in (served, *aliases):
+                            self.assertEqual(status, 200)
+                            self.upstream.assert_awaited_once()
+                            _, _, forwarded = self.upstream.await_args.args
+                            self.assertIn(f'name="model"\r\n\r\n{served}\r\n'.encode(), forwarded)
+                        else:
+                            self.assertEqual(status, 400)
+                            self.upstream.assert_not_awaited()
+
     def test_rejects_unusable_bearer_keys(self):
         for key in ('', 'two words', 'clé', 'key\n'):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'visible ASCII'):

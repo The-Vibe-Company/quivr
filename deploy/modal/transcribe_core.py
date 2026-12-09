@@ -161,7 +161,8 @@ def parse_upload(content_type, body, model):
     if audio is None:
         raise RequestError(400, 'An audio file is required')
 
-    if fields.get('model', model) not in (model, 'cohere'):
+    short_model = model.rsplit('/', 1)[-1]
+    if fields.get('model', model) not in (model, 'cohere', short_model, short_model.removesuffix('-vllm')):
         raise RequestError(400, 'Requested model is unavailable')
     fields['model'] = model
     response_format = fields.setdefault('response_format', 'json')
