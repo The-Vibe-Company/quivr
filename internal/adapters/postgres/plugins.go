@@ -368,6 +368,12 @@ func (s PluginStore) EvaluatorRegistrations(ctx context.Context) ([]registry.Reg
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (registry.Registration, error) { return scanRegistration(row) })
 }
 
+const workPinPlanSQL = `CASE WHEN $1='ingestion' THEN COALESCE((SELECT plan_id FROM active_pipeline_plan),$4) ELSE $4 END`
+
+const workPinConflictSQL = `ON CONFLICT (kind,organization,work_id) DO UPDATE
+ SET plan_id=EXCLUDED.plan_id,pinned_at=now(),unavailable_attempts=0,stopped_at=NULL
+ WHERE pipeline_plan_work.kind='connector_run' AND pipeline_plan_work.pinned_at<=now()-interval '` + connectorRunPinExpiry + `'`
+
 // PinWork pins a piece of work to plan unless it is pinned already, and
 // returns the plan it is pinned to: its first attempt's, whatever the active
 // plan is when it retries. stopped reports that a rollback stopped the work
@@ -383,14 +389,79 @@ func (s PluginStore) PinWork(ctx context.Context, kind, org, id, plan string) (p
 	if err = lockProjectionRouting(ctx, tx); err != nil {
 		return "", false, err
 	}
-	err = tx.QueryRow(ctx, `WITH pinned AS (INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id) VALUES($1,$2,$3,CASE WHEN $1='ingestion' THEN COALESCE((SELECT plan_id FROM active_pipeline_plan),$4) ELSE $4 END)
- ON CONFLICT (kind,organization,work_id) DO UPDATE SET plan_id=EXCLUDED.plan_id,pinned_at=now(),unavailable_attempts=0,stopped_at=NULL
- WHERE pipeline_plan_work.kind='connector_run' AND pipeline_plan_work.pinned_at<=now()-interval '`+connectorRunPinExpiry+`' RETURNING plan_id,stopped_at IS NOT NULL)
+	err = tx.QueryRow(ctx, `WITH pinned AS (INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id) VALUES($1,$2,$3,`+workPinPlanSQL+`)
+ `+workPinConflictSQL+` RETURNING plan_id,stopped_at IS NOT NULL)
 	 SELECT plan_id, stopped_at IS NOT NULL OR `+routingWorkStoppedSQL+` FROM pipeline_plan_work w WHERE kind=$1 AND organization=$2 AND work_id=$3 AND NOT EXISTS(SELECT FROM pinned) UNION ALL SELECT * FROM pinned LIMIT 1`, kind, org, id, plan).Scan(&pinned, &stopped)
 	if err != nil {
 		return pinned, stopped, err
 	}
 	return pinned, stopped, tx.Commit(ctx)
+}
+
+// PinWorks applies PinWork's plan and expiry rules to parallel orgs and ids.
+// Results follow input order, including repeated work identities.
+func (s PluginStore) PinWorks(ctx context.Context, kind string, orgs, ids []string, plan string) ([]plugins.WorkPlan, error) {
+	if len(orgs) != len(ids) {
+		return nil, fmt.Errorf("pin works: %d organizations for %d ids", len(orgs), len(ids))
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	tx, err := database(ctx, s.Pool).Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	batch := &pgx.Batch{}
+	// Take journal mode before projection routing, just as PinWork does.
+	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	// Only connector runs can replace an existing pin. Replaying ingestion
+	// avoids holding tuple locks across the batch against a rollback stop.
+	conflict := "ON CONFLICT (kind,organization,work_id) DO NOTHING"
+	if kind == plugins.WorkConnectorRun {
+		conflict = workPinConflictSQL
+	}
+	// Upsert each identity once, in consistent order for overlapping batches.
+	// The final read uses RETURNING for rows written by the CTE and the
+	// statement snapshot for existing pins and their routing fences.
+	batch.Queue(`WITH requested AS (
+ SELECT organization,work_id,ordinality FROM unnest($2::text[],$3::text[]) WITH ORDINALITY AS r(organization,work_id,ordinality)
+), pinned AS (
+ INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id)
+ SELECT $1,organization,work_id,`+workPinPlanSQL+`
+ FROM (SELECT DISTINCT organization,work_id FROM requested) AS work ORDER BY organization,work_id
+ `+conflict+`
+ RETURNING organization,work_id,plan_id,stopped_at IS NOT NULL AS stopped
+)
+SELECT COALESCE(p.plan_id,w.plan_id),
+ CASE WHEN p.plan_id IS NOT NULL THEN p.stopped ELSE w.stopped_at IS NOT NULL OR `+routingWorkStoppedSQL+` END
+ FROM requested r LEFT JOIN pinned p USING (organization,work_id)
+ LEFT JOIN pipeline_plan_work w ON w.kind=$1 AND w.organization=r.organization AND w.work_id=r.work_id
+ ORDER BY r.ordinality`, kind, orgs, ids, plan)
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	if _, err := results.Exec(); err != nil {
+		return nil, err
+	}
+	rows, err := results.Query()
+	if err != nil {
+		return nil, err
+	}
+	plans, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (plugins.WorkPlan, error) {
+		var plan plugins.WorkPlan
+		err := row.Scan(&plan.Plan, &plan.Stopped)
+		return plan, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := results.Close(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return plans, nil
 }
 
 // ReleaseWork forgets a finished piece of work; a registration it kept

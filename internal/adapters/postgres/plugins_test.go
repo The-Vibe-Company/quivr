@@ -522,11 +522,35 @@ func TestPinnedWorkDrainsTheRegistrationItNames(t *testing.T) {
 	}
 	hash := registration("example.hash_embedder")
 	core := registration("core.ingest")
+	live, err := plugins.NewLive(first.Plan, set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := plugins.Work{Kind: plugins.WorkIngestion, Organization: "org_a", ID: "receipt_old", Plan: first.Plan}
+	bindCalls := 0
+	work.SetIngestionBinder(func(ctx context.Context, id string) error {
+		bindCalls++
+		return store.BindIngestionWork(ctx, work.Kind, work.Organization, work.ID, id)
+	})
+	workCtx, err := live.Pin(ctx, work, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := &plugins.Pin{Registration: hash.ID}
+	if err := plugins.BindIngestion(workCtx, owner); !errors.Is(err, registry.ErrConflict) {
+		t.Fatalf("binding before the receipt is pinned: %v, want conflict", err)
+	}
 	if pinned, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old", first.Plan); err != nil || pinned != first.Plan {
 		t.Fatalf("pinning work to the active plan: %q (%v)", pinned, err)
 	}
-	if err = store.BindIngestionWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old", hash.ID); err != nil {
+	if err = plugins.BindIngestion(workCtx, owner); err != nil {
 		t.Fatalf("binding the old receipt to hash_embedder: %v", err)
+	}
+	if err := plugins.BindIngestion(workCtx, &plugins.Pin{Registration: core.ID}); !errors.Is(err, registry.ErrConflict) {
+		t.Fatalf("changing the bound owner: %v, want conflict", err)
+	}
+	if err := plugins.BindIngestion(workCtx, owner); err != nil || bindCalls != 3 {
+		t.Fatalf("reusing the bound owner: %v after %d store calls, want 3", err, bindCalls)
 	}
 	if pinned, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_core", first.Plan); err != nil || pinned != first.Plan {
 		t.Fatalf("pinning core.ingest work to the active plan: %q (%v)", pinned, err)
@@ -546,11 +570,32 @@ func TestPinnedWorkDrainsTheRegistrationItNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pinned, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old", second.ID); err != nil || pinned != first.Plan {
-		t.Fatalf("a retry after the activation is pinned to %q (%v), want its first plan %s", pinned, err, first.Plan)
+	// Both organizations can use the same receipt ID. The old pin survives
+	// activation, while new work follows the database's active plan.
+	// A rollback can already hold a pin's tuple lock while replay reads it.
+	rowHold, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if pinned, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_new", first.Plan); err != nil || pinned != second.ID {
-		t.Fatalf("new work is pinned to %q (%v), want the active plan", pinned, err)
+	defer rowHold.Rollback(ctx)
+	if _, err := rowHold.Exec(ctx, `SELECT 1 FROM pipeline_plan_work
+ WHERE kind='ingestion' AND organization='org_a' AND work_id='receipt_old' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	pinCtx, cancelPin := context.WithTimeout(ctx, 2*time.Second)
+	pinned, err := store.PinWorks(pinCtx, plugins.WorkIngestion,
+		[]string{"org_b", "org_a", "org_a", "org_a"},
+		[]string{"receipt_old", "receipt_old", "receipt_new", "receipt_old"}, first.Plan)
+	cancelPin()
+	wantPins := []plugins.WorkPlan{{Plan: second.ID}, {Plan: first.Plan}, {Plan: second.ID}, {Plan: first.Plan}}
+	if err != nil || !reflect.DeepEqual(pinned, wantPins) {
+		t.Fatalf("pins after activation: %+v (%v), want %+v", pinned, err, wantPins)
+	}
+	if err := rowHold.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.ReleaseWork(ctx, plugins.WorkIngestion, "org_b", "receipt_old"); err != nil {
+		t.Fatal(err)
 	}
 	if err = store.BindIngestionWork(ctx, plugins.WorkIngestion, "org_a", "receipt_new", next.ID); err != nil {
 		t.Fatalf("binding new hash work: %v", err)
@@ -686,10 +731,14 @@ func TestRollbackRestoresThePreviousPlan(t *testing.T) {
 	if r, _ := store.PluginRegistration(ctx, next.ID); r.State != registry.StateDraining || r.PinnedWork != 1 {
 		t.Fatalf("0.2.0 after the rollback: %s with %d pinned, want draining with the work pinned to it", r.State, r.PinnedWork)
 	}
-	for id, want := range map[string]bool{"receipt_on_bad": true, "receipt_on_old": false} {
-		if _, stopped, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", id, back.ID); err != nil || stopped != want {
-			t.Fatalf("%s stopped: %v (%v), want %v", id, stopped, err, want)
-		}
+	ids := []string{"receipt_on_bad", "receipt_on_old", "receipt_after_rollback"}
+	pinned, err := store.PinWorks(ctx, plugins.WorkIngestion, []string{"org_a", "org_a", "org_a"}, ids, back.ID)
+	wantPins := []plugins.WorkPlan{{Plan: bad.ID, Stopped: true}, {Plan: first.Plan}, {Plan: back.ID}}
+	if err != nil || !reflect.DeepEqual(pinned, wantPins) {
+		t.Fatalf("pins after rollback: %+v (%v), want %+v", pinned, err, wantPins)
+	}
+	for i, id := range ids {
+		want := wantPins[i].Stopped
 		if stopped, err := store.WorkStopped(ctx, plugins.WorkIngestion, "org_a", id); err != nil || stopped != want {
 			t.Fatalf("%s read as stopped: %v (%v), want %v", id, stopped, err, want)
 		}
@@ -711,6 +760,33 @@ func TestRollbackRestoresThePreviousPlan(t *testing.T) {
 	history, err := store.PipelinePlans(ctx, 2)
 	if err != nil || len(history) != 2 || history[0].ID != named.ID || history[1].ID != back.ID {
 		t.Fatalf("history %+v (%v), want the two latest plans newest first", history, err)
+	}
+}
+
+func TestPinWorksRefreshesOnlyExpiredConnectorRuns(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pool := postgres.MigratedAdapterPool(t, ctx)
+	store := postgres.PluginStore{Pool: pool}
+	if _, err := pool.Exec(ctx, `
+INSERT INTO pipeline_plans(id) VALUES ('plan_old'), ('plan_new');
+INSERT INTO pipeline_plan_work(kind, organization, work_id, plan_id, pinned_at, stopped_at, unavailable_attempts)
+VALUES ('connector_run', 'org_a', 'fresh', 'plan_old', now(), now(), 2),
+       ('connector_run', 'org_a', 'expired', 'plan_old', now() - interval '31 minutes', now(), 3)`); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := store.PinWorks(ctx, plugins.WorkConnectorRun, []string{"org_a", "org_a", "org_a"},
+		[]string{"expired", "fresh", "new"}, "plan_new")
+	want := []plugins.WorkPlan{{Plan: "plan_new"}, {Plan: "plan_old", Stopped: true}, {Plan: "plan_new"}}
+	if err != nil || !reflect.DeepEqual(pinned, want) {
+		t.Fatalf("connector pins: %+v (%v), want %+v", pinned, err, want)
+	}
+	var refreshed bool
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT pinned_at > now() - interval '1 minute', unavailable_attempts
+ FROM pipeline_plan_work WHERE kind='connector_run' AND organization='org_a' AND work_id='expired'`).Scan(&refreshed, &attempts); err != nil || !refreshed || attempts != 0 {
+		t.Fatalf("expired pin refreshed=%v, attempts=%d, err=%v", refreshed, attempts, err)
 	}
 }
 

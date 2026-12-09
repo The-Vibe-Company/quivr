@@ -3,6 +3,7 @@ package plugins
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
@@ -29,6 +30,12 @@ const CodePinnedPluginUnavailable = "pinned_plugin_unavailable"
 // never moved to another plugin version.
 const CodePinnedPlanStopped = "pinned_plan_stopped"
 
+// WorkPlan is the persistent plan and stop status of a work pin.
+type WorkPlan struct {
+	Plan    string
+	Stopped bool
+}
+
 // Work is a piece of work pinned to the Pipeline Plan it started on (Spec 5):
 // its retries and restarts resolve every plugin in that plan, never in a
 // plan activated since.
@@ -53,6 +60,19 @@ type Work struct {
 	live     *Live
 	attempt  func(context.Context) (int, error)
 	budget   int
+	binding  *ingestionBinding
+}
+
+type ingestionBinding struct {
+	mu           sync.Mutex
+	registration string
+}
+
+// SetIngestionBinder sets the durable owner binder before publishing this Work
+// in a context. Successful binds are remembered for this work attempt.
+func (w *Work) SetIngestionBinder(bind func(context.Context, string) error) {
+	w.BindIngestion = bind
+	w.binding = &ingestionBinding{}
 }
 
 type workKey struct{}
@@ -128,7 +148,19 @@ func (w *Work) stopped(ctx context.Context) bool {
 // BindIngestion records the owner actually selected by the pinned plan.
 func BindIngestion(ctx context.Context, pin *Pin) error {
 	if w, ok := WorkOf(ctx); ok && w.BindIngestion != nil && pin != nil && pin.Registration != "" {
-		return w.BindIngestion(ctx, pin.Registration)
+		if w.binding == nil {
+			return w.BindIngestion(ctx, pin.Registration)
+		}
+		w.binding.mu.Lock()
+		defer w.binding.mu.Unlock()
+		if w.binding.registration == pin.Registration {
+			return ctx.Err()
+		}
+		// A different registration still goes through the durable conflict check.
+		if err := w.BindIngestion(ctx, pin.Registration); err != nil {
+			return err
+		}
+		w.binding.registration = pin.Registration
 	}
 	return nil
 }
