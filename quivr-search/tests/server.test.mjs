@@ -2993,6 +2993,10 @@ test("part content proxy forwards one byte range of an original as 206 and audio
   assert.equal(many.status, 200);
   assert.equal(ranges.at(-1).range, undefined);
   await many.arrayBuffer();
+  const thumbnail = await fetch(original.replace("variant=original", "variant=thumbnail"), { headers: { Range: "bytes=10-19" } });
+  assert.equal(thumbnail.status, 200);
+  assert.deepEqual(ranges.at(-1), { variant: "thumbnail", range: undefined });
+  await thumbnail.arrayBuffer();
 
   // Upload: a WAV whose bytes match its declared type is ingested as audio.
   const wav = Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WAVEfmt "), Buffer.alloc(32)]);
@@ -3016,4 +3020,26 @@ test("part content proxy forwards one byte range of an original as 206 and audio
   assert.equal((await upload("image/png", wav)).status, 415);
   assert.equal((await upload("audio/wav", wav, "&mode=query")).status, 400);
   assert.equal(records.length, 1);
+
+  // Each format by its own signature; look-alikes are refused.
+  const pad = (head) => Buffer.concat([head, Buffer.alloc(64)]);
+  const ebml = (docType) =>
+    pad(Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x80 + docType.length]), Buffer.from(docType)]));
+  const ftyp = (brand) => pad(Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from(`ftyp${brand}`)]));
+  for (const [type, bytes, status] of [
+    ["audio/ogg", pad(Buffer.from("OggS")), 202],
+    ["audio/flac", pad(Buffer.from("fLaC")), 202],
+    ["audio/webm", ebml("webm"), 202],
+    ["audio/mp4", ftyp("M4A "), 202],
+    ["audio/mpeg", pad(Buffer.from([0xff, 0xfb, 0x90, 0x64])), 202],
+    ["audio/webm", ebml("matroska"), 415],
+    ["audio/mp4", ftyp("heic"), 415],
+    ["audio/mpeg", pad(Buffer.from([0xff, 0xfe, 0x41, 0x00])), 415],
+  ]) assert.equal((await upload(type, bytes)).status, status, `${type} ${bytes.subarray(0, 12).toString("hex")}`);
+  assert.equal(records.length, 6);
+
+  // Past 25 MB the upload is refused before it reaches the engine.
+  const large = await upload("audio/wav", Buffer.concat([wav, Buffer.alloc(25 * 1024 * 1024)]));
+  assert.equal(large.status, 413);
+  assert.equal(records.length, 6);
 });

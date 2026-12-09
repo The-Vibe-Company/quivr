@@ -152,7 +152,8 @@ export const speedLabel = (speed: number) => `${String(speed).replace(".", ",")}
 
 // Upload --------------------------------------------------------------------
 
-export const MAX_AUDIO_BYTES = 50 * 1024 * 1024;
+// The facade reads an upload whole within its 70 s request timeout.
+export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 /** The formats the audio-transcribe normalizer accepts, by extension. */
 export const AUDIO_TYPES: Record<string, string> = {
   mp3: "audio/mpeg",
@@ -196,7 +197,7 @@ export function inferAudioType(file: { name: string; type: string }): string {
 export function audioFileProblem(file: { name: string; type: string; size: number }): string {
   if (!inferAudioType(file)) return `Format non pris en charge. Choisissez un fichier ${AUDIO_FORMATS_LABEL}.`;
   if (file.size === 0) return "Ce fichier est vide.";
-  if (file.size > MAX_AUDIO_BYTES) return "Ce fichier dépasse la taille maximale de 50 Mo.";
+  if (file.size > MAX_AUDIO_BYTES) return "Ce fichier dépasse la taille maximale de 25 Mo.";
   return "";
 }
 

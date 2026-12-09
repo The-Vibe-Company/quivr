@@ -90,7 +90,7 @@ test("audio files are typed by declared type, else extension, and bounded in siz
   assert.equal(audioFileProblem({ name: "a.mp3", type: "", size: 1024 }), "");
   assert.match(audioFileProblem({ name: "a.txt", type: "text/plain", size: 10 }), /Format non pris en charge/);
   assert.equal(audioFileProblem({ name: "a.mp3", type: "", size: 0 }), "Ce fichier est vide.");
-  assert.match(audioFileProblem({ name: "a.mp3", type: "", size: 50 * 1024 * 1024 + 1 }), /50 Mo/);
+  assert.match(audioFileProblem({ name: "a.mp3", type: "", size: 25 * 1024 * 1024 + 1 }), /25 Mo/);
 });
 
 test("labels name formats and languages for the cards", () => {

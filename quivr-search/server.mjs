@@ -394,7 +394,11 @@ const UPLOAD_IMAGE_EXT = {
   "image/webp": "webp",
 };
 // Audio the audio-transcribe normalizer reads, sniffed from its first bytes.
-const MAX_AUDIO_UPLOAD_BYTES = 50 * 1024 * 1024;
+// The body is read whole within the server's 70 s request timeout: 25 MB
+// needs about 3 Mbit/s, and covers some 25 minutes of a 128 kbit/s MP3.
+const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
+// ISO base media brands of audio-only files; HEIC, AVIF and QuickTime are not.
+const AUDIO_MP4_BRANDS = new Set(["M4A ", "M4B ", "mp41", "mp42", "isom", "iso2", "iso4", "iso5", "iso6", "dash", "f4a "]);
 const UPLOAD_AUDIO_EXT = {
   "audio/mpeg": "mp3",
   "audio/wav": "wav",
@@ -409,11 +413,14 @@ function audioType(bytes) {
   if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WAVE") return "audio/wav";
   if (ascii(0, 4) === "OggS") return "audio/ogg";
   if (ascii(0, 4) === "fLaC") return "audio/flac";
-  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return "audio/webm";
-  if (ascii(4, 8) === "ftyp") return "audio/mp4";
+  // EBML whose DocType is webm (Matroska in general is not offered inline).
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3)
+    return ascii(4, 64).includes("\x42\x82\x84webm") ? "audio/webm" : "";
+  if (ascii(4, 8) === "ftyp") return AUDIO_MP4_BRANDS.has(ascii(8, 12)) ? "audio/mp4" : "";
   if (ascii(0, 3) === "ID3") return "audio/mpeg";
-  // An MPEG audio frame: 11 sync bits, a known version and layer III, II or I.
-  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x18) !== 0x08 && (bytes[1] & 0x06) !== 0)
+  // An MPEG layer III frame: 11 sync bits, a known version, a valid bitrate and sample rate.
+  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x18) !== 0x08 && (bytes[1] & 0x06) === 0x02 &&
+      bytes[2] >> 4 !== 0x0f && bytes[2] >> 4 !== 0 && ((bytes[2] >> 2) & 0x03) !== 0x03)
     return "audio/mpeg";
   return "";
 }
@@ -448,7 +455,7 @@ const UPLOAD_KINDS = {
     deadlineMs: 60000,
     transferMs: 45000,
     unsupported: "Format audio non pris en charge (MP3, WAV, M4A, OGG, FLAC ou WebM attendu).",
-    tooLarge: "Le fichier audio dépasse la taille maximale de 50 Mo.",
+    tooLarge: "Le fichier audio dépasse la taille maximale de 25 Mo.",
     empty: "Fichier audio vide.",
     mismatch: "Le contenu du fichier ne correspond pas au format audio déclaré.",
     slow: "La vérification du fichier audio a pris trop de temps. Réessayez.",
@@ -780,16 +787,25 @@ function coreRequest(url, { method, headers, body, signal }) {
   });
 }
 
-async function upstreamStream(path, { ifNoneMatch, range, signal } = {}) {
-  const timeout = AbortSignal.timeout(30000);
-  return coreRequest(core + path, {
-    headers: {
-      Authorization: `Bearer ${key}`,
-      ...(ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
-      ...(range ? { Range: range } : {}),
-    },
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
+async function upstreamStream(path, { ifNoneMatch, range, signal, streaming = false } = {}) {
+  const headers = {
+    Authorization: `Bearer ${key}`,
+    ...(ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
+    ...(range ? { Range: range } : {}),
+  };
+  if (!streaming) {
+    const timeout = AbortSignal.timeout(30000);
+    return coreRequest(core + path, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  }
+  // An original streams as long as the player reads it, at its pace: only
+  // the answer's head is bounded; the reader leaving ends the body.
+  const waiting = new AbortController();
+  const timer = setTimeout(() => waiting.abort(new DOMException("The upstream did not answer in time.", "TimeoutError")), 30000);
+  try {
+    return await coreRequest(core + path, { headers, signal: signal ? AbortSignal.any([signal, waiting.signal]) : waiting.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 function authenticated(req) {
   if (!password) return true;
@@ -1376,6 +1392,7 @@ async function handle(req, res) {
           ifNoneMatch: cached?.upstreamTag ?? ifNoneMatch,
           range,
           signal,
+          streaming: variant === "original",
         });
         if (upstreamRes.status === 304) {
           await upstreamRes.body?.cancel();

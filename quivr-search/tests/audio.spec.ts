@@ -224,7 +224,14 @@ test("le lecteur se commande au clavier et à la souris : lecture, sauts, vitess
   const play = player(page).getByRole("button", { name: /^(Lire|Mettre en pause)$/ });
   await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.readyState)).toBeGreaterThanOrEqual(1);
 
-  // Space plays and pauses, from anywhere in the player but its fields.
+  // Opened, the play button has the focus: Space plays or pauses, never closes the player.
+  await expect(play).toBeFocused();
+  const opened = await play.getAttribute("aria-label");
+  await page.keyboard.press("Space");
+  await expect(play).not.toHaveAccessibleName(opened!);
+  await expect(player(page)).toBeVisible();
+
+  // Space plays and pauses from the bar too, and anywhere in the player but its fields.
   await audio.evaluate((a: HTMLAudioElement) => a.pause());
   await expect(play).toHaveAccessibleName("Lire");
   await position(page).focus();
@@ -336,7 +343,7 @@ test("l’import audio refuse un autre format, montre le fichier, l’envoie pui
   await page.goto("/?view=explorer&modality=audio");
   await page.getByRole("button", { name: "Importer un fichier audio" }).first().click();
   const dialog = page.getByRole("dialog", { name: "Importer un fichier audio" });
-  await expect(dialog.getByText("MP3, WAV, M4A, OGG, FLAC ou WebM · 50 Mo maximum")).toBeVisible();
+  await expect(dialog.getByText("MP3, WAV, M4A, OGG, FLAC ou WebM · 25 Mo maximum")).toBeVisible();
   await page.screenshot({ path: `${SCRATCH}/audio-upload.png` });
   const input = dialog.getByLabel("Choisir un fichier audio");
   await input.setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("texte") });

@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -129,8 +130,15 @@ export function AudioPlayer({
     const element = media.current;
     if (!element) return;
     let frame = 0;
+    // Every frame reads the position; the player redraws when it moved 100 ms,
+    // less than a pixel of the bar for most recordings.
+    let drawn = Number.NaN;
     const tick = () => {
-      setNow(element.currentTime * 1000);
+      const at = element.currentTime * 1000;
+      if (!(Math.abs(at - drawn) < 100)) {
+        drawn = at;
+        setNow(at);
+      }
       frame = requestAnimationFrame(tick);
     };
     const readBuffered = () => {
@@ -225,10 +233,13 @@ export function AudioPlayer({
     else element.pause();
   }, [status]);
   const skip = useCallback((delta: number) => seek((media.current?.currentTime ?? now / 1000) * 1000 + delta), [seek, now]);
-  const playFrom = (ms: number) => {
-    seek(ms);
-    media.current?.play().catch(() => setPlaying(false));
-  };
+  const playFrom = useCallback(
+    (ms: number) => {
+      seek(ms);
+      media.current?.play().catch(() => setPlaying(false));
+    },
+    [seek],
+  );
   const retry = () => {
     const element = media.current;
     if (!element) return;
@@ -238,11 +249,12 @@ export function AudioPlayer({
     element.load();
   };
 
+  // A focused button keeps its own Space (the play button, focused on opening, plays and pauses).
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement;
     if (target.closest("input, select, textarea")) return;
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key === " " || event.key === "k") {
+    if ((event.key === " " || event.key === "k") && !target.closest("button")) {
       event.preventDefault();
       toggle();
     } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -259,14 +271,7 @@ export function AudioPlayer({
 
   return (
     <Dialog title="Lecture audio" label={`Lecture audio : ${track.title}`} closeLabel="Fermer le lecteur" onClose={onClose} wide>
-      <div
-        className="audio-player"
-        onKeyDown={keys}
-        // A Space released on a focused button must not click it after the keydown played or paused.
-        onKeyUp={(event) => {
-          if (event.key === " " && !(event.target as HTMLElement).closest("input, select, textarea")) event.preventDefault();
-        }}
-      >
+      <div className="audio-player" onKeyDown={keys}>
         <header className="audio-player-head">
           <span className="audio-badge">
             <Waveform size={14} weight="bold" aria-hidden="true" />
@@ -308,6 +313,7 @@ export function AudioPlayer({
             <button
               type="button"
               className="audio-play"
+              data-autofocus
               aria-label={playing ? "Mettre en pause" : "Lire"}
               title={playing ? "Pause (Espace)" : "Lire (Espace)"}
               disabled={status === "error"}
@@ -492,14 +498,7 @@ function Scrubber({
             buffered.map(([from, to]) => (
               <span key={from} className="audio-track-buffered" style={{ left: pct(from), width: `calc(${pct(to)} - ${pct(from)})` }} />
             ))}
-          {known &&
-            speech?.map((s) => (
-              <span
-                key={`${s.start_ms}-${s.end_ms}`}
-                className="audio-track-speech"
-                style={{ left: pct(s.start_ms), width: `calc(${pct(s.end_ms)} - ${pct(s.start_ms)})` }}
-              />
-            ))}
+          {known && speech && <SpeechMap speech={speech} total={total} />}
           <span className="audio-track-played" style={{ width: known ? pct(shown) : "0%" }} />
           {known && match && (
             <span
@@ -525,6 +524,22 @@ function Scrubber({
   );
 }
 
+/** Where speech is, as the transcript times it: drawn once per transcript, not on every frame. */
+const SpeechMap = memo(function SpeechMap({ speech, total }: { speech: Transcript["segments"]; total: number }) {
+  const pct = (ms: number) => `${Math.max(0, Math.min(100, (ms / total) * 100))}%`;
+  return (
+    <>
+      {speech.map((s) => (
+        <span
+          key={`${s.start_ms}-${s.end_ms}`}
+          className="audio-track-speech"
+          style={{ left: pct(s.start_ms), width: `calc(${pct(s.end_ms)} - ${pct(s.start_ms)})` }}
+        />
+      ))}
+    </>
+  );
+});
+
 /** The transcript, segment by segment: the one playing lit and kept in view, each a seek to its start. */
 function TranscriptPanel({
   transcript,
@@ -549,6 +564,13 @@ function TranscriptPanel({
   const active = activeSegment(segments, now);
   const following = Date.now() >= followAfter;
   const hold = () => setFollowAfter(Date.now() + FOLLOW_PAUSE_MS);
+  const pick = useCallback(
+    (ms: number) => {
+      setFollowAfter(0);
+      onSeek(ms);
+    },
+    [onSeek],
+  );
 
   useEffect(() => {
     const box = list.current;
@@ -592,27 +614,53 @@ function TranscriptPanel({
       ) : (
         <ol className="audio-transcript-list" ref={list} onWheel={hold} onTouchMove={hold}>
           {segments.map((segment, index) => (
-            <li key={`${segment.start_ms}-${index}`}>
-              <button
-                type="button"
-                data-index={index}
-                aria-current={index === active ? "true" : undefined}
-                data-match={(match && overlaps(segment, match)) || undefined}
-                aria-label={`${spokenClock(segment.start_ms)} : ${segment.text}`}
-                onClick={() => {
-                  setFollowAfter(0);
-                  onSeek(segment.start_ms);
-                }}
-              >
-                <span className="audio-transcript-time">{clock(segment.start_ms)}</span>
-                <span className="audio-transcript-text">
-                  <Highlight text={segment.text} terms={terms} />
-                </span>
-              </button>
-            </li>
+            <TranscriptRow
+              key={`${segment.start_ms}-${index}`}
+              segment={segment}
+              index={index}
+              active={index === active}
+              matched={!!match && overlaps(segment, match)}
+              terms={terms}
+              onPick={pick}
+            />
           ))}
         </ol>
       )}
     </section>
   );
 }
+
+/** One segment: redrawn only when it starts or stops playing, not on every frame. */
+const TranscriptRow = memo(function TranscriptRow({
+  segment,
+  index,
+  active,
+  matched,
+  terms,
+  onPick,
+}: {
+  segment: Transcript["segments"][number];
+  index: number;
+  active: boolean;
+  matched: boolean;
+  terms: string[];
+  onPick: (ms: number) => void;
+}) {
+  return (
+    <li>
+      <button
+        type="button"
+        data-index={index}
+        aria-current={active ? "true" : undefined}
+        data-match={matched || undefined}
+        aria-label={`${spokenClock(segment.start_ms)} : ${segment.text}`}
+        onClick={() => onPick(segment.start_ms)}
+      >
+        <span className="audio-transcript-time">{clock(segment.start_ms)}</span>
+        <span className="audio-transcript-text">
+          <Highlight text={segment.text} terms={terms} />
+        </span>
+      </button>
+    </li>
+  );
+});

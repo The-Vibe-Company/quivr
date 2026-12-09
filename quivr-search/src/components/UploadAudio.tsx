@@ -164,7 +164,7 @@ export function UploadAudio({
             </div>
             <h2>Vos enregistrements, cherchables mot à mot.</h2>
             <p className="muted">
-              Importez un fichier {AUDIO_FORMATS_LABEL} (50 Mo max). Il sera vérifié, enregistré puis transcrit : chaque
+              Importez un fichier {AUDIO_FORMATS_LABEL} (25 Mo max). Il sera vérifié, enregistré puis transcrit : chaque
               passage devient cherchable et s’écoute à l’instant exact où il est prononcé.
             </p>
             <form
@@ -203,7 +203,7 @@ export function UploadAudio({
                 >
                   <UploadSimple size={24} aria-hidden="true" />
                   <span className="upload-dropzone-title">Glissez un fichier audio ici ou parcourez vos fichiers</span>
-                  <span className="upload-dropzone-hint">{AUDIO_FORMATS_LABEL} · 50 Mo maximum</span>
+                  <span className="upload-dropzone-hint">{AUDIO_FORMATS_LABEL} · 25 Mo maximum</span>
                   <button
                     type="button"
                     className="button"
