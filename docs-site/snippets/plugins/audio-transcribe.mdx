@@ -18,6 +18,12 @@ export const plugin = {
       "required": false
     },
     {
+      "key": "diarize",
+      "type": "boolean",
+      "required": false,
+      "default": false
+    },
+    {
       "key": "endpoint_url",
       "type": "string",
       "required": true
@@ -44,7 +50,7 @@ export const plugin = {
       "key": "model",
       "type": "string",
       "required": false,
-      "default": "cohere-transcribe-2.0"
+      "default": "CohereLabs/cohere-transcribe-2.0-vllm"
     },
     {
       "key": "request_timeout_ms",

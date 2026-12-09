@@ -55,7 +55,7 @@ def transcription_server(*, long_transcript=False):
                         self.send_error(422, 'unexpected audio upload')
                         return
             required = {
-                'model': b'cohere-transcribe-2.0', 'temperature': b'0',
+                'model': b'CohereLabs/cohere-transcribe-2.0-vllm', 'temperature': b'0',
                 'response_format': b'verbose_json', 'timestamp_granularities[]': b'word',
                 'transcript_mode': b'clean',
             }
@@ -63,9 +63,17 @@ def transcription_server(*, long_transcript=False):
             if 'file' not in fields or not key or any(fields.get(k) != v for k, v in required.items()):
                 self.send_error(422, 'missing or incorrect transcription fields')
                 return
+            # The fixture language selects the upstream response independently of
+            # the field under test. The default stack journey still uses auto.
+            language = fields.get('language')
+            want_diarize = b'true' if language in (b'en', b'fr') else None
+            if fields.get('diarize') != want_diarize:
+                self.send_error(422, 'unexpected diarize field')
+                return
+            case = (key, language)
             with lock:
-                retry = key not in retried
-                retried.add(key)
+                retry = case not in retried
+                retried.add(case)
             if retry:
                 self.send_response(429)
                 self.send_header('Retry-After', '0')
@@ -82,6 +90,11 @@ def transcription_server(*, long_transcript=False):
                     {'word': word, 'start': i / 100, 'end': (i + 1) / 100}
                     for i, word in enumerate(words)
                 ])
+            elif language == b'en':
+                result['segments'] = [
+                    {'text': 'A café', 'start': 0, 'end': 0.03, 'speaker': 'z'},
+                    {'text': 'lantern glows.', 'start': 0.03, 'end': 0.06, 'speaker': 'a'},
+                ]
             body = json.dumps(result).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -236,16 +249,21 @@ def main(directory):
     directory.mkdir(parents=True, exist_ok=True)
     with transcription_server() as configuration:
         fixtures = []
-        formats = {**FORMATS, 'x-wav': 'audio/x-wav'}
-        for name, media_type in formats.items():
-            sample = 'wav' if name == 'x-wav' else name
+        def add_fixture(name, sample, media_type, description, **overrides):
             fixture = directory / f'{name}.json'
             fixture.write_text(json.dumps({
-                'description': f'Synthetic tone in {media_type}',
+                'description': description,
                 'input': {'path': str(PLUGIN / 'fixtures' / f'tone.{sample}'), 'media_type': media_type},
-                'configuration': configuration,
+                'configuration': {**configuration, **overrides},
             }) + '\n')
             fixtures.append(str(fixture))
+
+        for name, media_type in FORMATS.items():
+            add_fixture(name, name, media_type, f'Synthetic tone in {media_type}')
+        add_fixture('x-wav', 'wav', 'audio/x-wav', 'Synthetic tone in audio/x-wav')
+        add_fixture('diarize-false', 'wav', 'audio/wav', 'Diarization explicitly disabled', diarize=False)
+        add_fixture('diarize-true', 'wav', 'audio/wav', 'Diarization with two speakers', diarize=True, language='en')
+        add_fixture('diarize-no-speakers', 'wav', 'audio/wav', 'Provider omits speakers', diarize=True, language='fr')
         print('\n'.join(fixtures), flush=True)
         signal.pause()
 

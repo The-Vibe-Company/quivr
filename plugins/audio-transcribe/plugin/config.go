@@ -12,7 +12,10 @@ import (
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
-const transcriptionPath = "/v1/audio/transcriptions"
+const (
+	transcriptionPath         = "/v1/audio/transcriptions"
+	defaultTranscriptionModel = "CohereLabs/cohere-transcribe-2.0-vllm"
+)
 
 type config struct {
 	EndpointURL      string `json:"endpoint_url"`
@@ -20,6 +23,7 @@ type config struct {
 	Model            string `json:"model"`
 	Language         string `json:"language"`
 	Mode             string `json:"transcript_mode"`
+	Diarize          bool   `json:"diarize"`
 	MaxInputBytes    int64  `json:"max_input_bytes"`
 	MaxDuration      int    `json:"max_duration_s"`
 	RequestTimeoutMS int    `json:"request_timeout_ms"`
@@ -32,7 +36,7 @@ var (
 
 func decodeConfig(raw json.RawMessage) (config, error) {
 	cfg := config{
-		Model: "cohere-transcribe-2.0", Language: "auto", Mode: "clean",
+		Model: defaultTranscriptionModel, Language: "auto", Mode: "clean",
 		MaxInputBytes: 100 << 20, MaxDuration: 1800, RequestTimeoutMS: 90000,
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))

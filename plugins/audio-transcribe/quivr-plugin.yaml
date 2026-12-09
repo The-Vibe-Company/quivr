@@ -30,9 +30,13 @@ configuration:
         pattern: '^[A-Za-z_][A-Za-z0-9_]*$'
         maxLength: 128
         description: Name of the worker environment variable holding the endpoint's bearer token.
-      model: {type: string, minLength: 1, maxLength: 128, default: cohere-transcribe-2.0}
+      model: {type: string, minLength: 1, maxLength: 128, default: CohereLabs/cohere-transcribe-2.0-vllm}
       language: {type: string, pattern: '^(auto|[a-z]{2})$', default: auto}
       transcript_mode: {type: string, enum: [clean, verbatim], default: clean}
+      diarize:
+        type: boolean
+        default: false
+        description: Request speaker labels from a transcription endpoint that supports diarization.
       max_input_bytes: {type: integer, minimum: 1, maximum: 104857600, default: 104857600}
       max_duration_s:
         type: integer
@@ -53,6 +57,12 @@ extensions:
         language: {type: string, minLength: 1, maxLength: 200}
         duration_ms: {type: integer, minimum: 0, maximum: 1800000}
         transcript_mode: {type: string, enum: [clean, verbatim]}
+        speakers:
+          type: array
+          maxItems: 64
+          uniqueItems: true
+          description: Speaker IDs in order of first appearance in the body.
+          items: {type: string, minLength: 1, maxLength: 128}
         segments:
           type: array
           maxItems: 512
@@ -67,5 +77,6 @@ extensions:
               start_ms: {type: integer, minimum: 0}
               end_ms: {type: integer, minimum: 0}
               text: {type: string, minLength: 1, maxLength: 256}
+              speaker: {type: string, minLength: 1, maxLength: 128}
 run:
   command: [go, run, .]
