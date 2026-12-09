@@ -2,11 +2,15 @@
 
 import asyncio
 import contextlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 import runpy
 import sys
+import threading
+import types
 import unittest
 import wave
 from pathlib import Path
@@ -14,9 +18,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
 
-import benchmark_transcribe as benchmark
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
-import transcribe_core as core
+import benchmark_transcribe as benchmark  # noqa: E402
+
+import transcribe_core as core  # noqa: E402
 
 
 def load_deployment(env):
@@ -98,6 +106,341 @@ class ImageTests(unittest.TestCase):
             self.assertEqual(diarizer(b'audio'), (159 / 16000, []))
         diarizer.processor.assert_not_called()
 
+    def test_gpu_memory_utilization_env_and_vllm_flag_follow_config(self):
+        for env, expected in (
+            ({}, '0.80'),
+            ({'TRANSCRIBE_GPU_MEMORY_UTILIZATION': '0.90'}, '0.90'),
+            ({'TRANSCRIBE_GPU_MEMORY_UTILIZATION': '0.875'}, '0.875'),
+        ):
+            with self.subTest(env=env):
+                module, modal = load_deployment(env)
+                cohere_cache = modal.Image.from_registry.return_value.entrypoint.return_value
+                cohere_cache = cohere_cache.add_local_file.return_value.run_function
+                env_call = cohere_cache.return_value.pip_install.return_value.run_function.return_value.env
+                self.assertEqual(env_call.call_args.args[0]['TRANSCRIBE_GPU_MEMORY_UTILIZATION'], expected)
+
+                hub = MagicMock()
+                hub.ModelCard.load.return_value.data.license = 'apache-2.0'
+                transcribe = module['Transcribe']()
+                healthy = MagicMock(return_value=(200, 'text/plain', b''))
+                load_diarizer = MagicMock()
+                with (patch.dict(sys.modules, {'huggingface_hub': hub}),
+                      patch.dict(transcribe.start.__globals__, {'request_vllm': healthy, 'NemotronDiarizer': load_diarizer}),
+                      patch('subprocess.Popen') as launch):
+                    launch.return_value.poll.return_value = None
+                    transcribe.start()
+                command = launch.call_args.args[0]
+                self.assertEqual(command[command.index('--gpu-memory-utilization') + 1], expected)
+
+    def test_diarizer_accumulates_gpu_logits_for_single_cpu_sync(self):
+        module, _ = load_deployment({})
+        diarizer_class = module['NemotronDiarizer']
+        diarizer = diarizer_class.__new__(diarizer_class)
+        diarizer.lock = threading.Lock()
+
+        sync_counts = {'float': 0, 'cpu': 0}
+
+        class FakeTensor:
+            def __init__(self, values, *, device='cuda', dtype='bfloat16'):
+                self.values = list(values)
+                self.device = device
+                self.dtype = dtype
+
+            def float(self):
+                sync_counts['float'] += 1
+                return FakeTensor(self.values, device=self.device, dtype='float32')
+
+            def cpu(self):
+                sync_counts['cpu'] += 1
+                return FakeTensor(self.values, device='cpu', dtype=self.dtype)
+
+        cat_calls = []
+
+        def fake_cat(tensors, dim=0):
+            cat_calls.append((list(tensors), dim))
+            for tensor in tensors:
+                self.assertEqual((tensor.device, tensor.dtype), ('cuda', 'bfloat16'))
+            self.assertEqual(sync_counts, {'float': 0, 'cpu': 0})
+            merged = []
+            for tensor in tensors:
+                merged.extend(tensor.values)
+            return FakeTensor(merged, device='cuda', dtype='bfloat16')
+
+        fake_torch = types.ModuleType('torch')
+        fake_torch.inference_mode = contextlib.nullcontext
+        fake_torch.cat = fake_cat
+
+        fake_cache_module = types.ModuleType(
+            'transformers.models.nemotron3_diarization.modeling_nemotron3_diarization'
+        )
+        fake_cache_module.Nemotron3DiarizationSpeakerCache = MagicMock(return_value='initial-cache')
+
+        class FakeBatch(dict):
+            def to(self, device, dtype=None):
+                return {'chunk': self['chunk'], 'device': device, 'dtype': dtype}
+
+        chunk_outputs = [
+            types.SimpleNamespace(logits=FakeTensor([1.0, 2.0]), speaker_cache='cache-1'),
+            types.SimpleNamespace(logits=FakeTensor([3.0, 4.0]), speaker_cache='cache-2'),
+            types.SimpleNamespace(logits=FakeTensor([5.0]), speaker_cache='cache-3'),
+        ]
+        seen_caches = []
+
+        def fake_network(*, chunk, device, dtype, speaker_cache):
+            self.assertEqual((device, dtype), ('cuda', 'bfloat16'))
+            seen_caches.append(speaker_cache)
+            return chunk_outputs[len(seen_caches) - 1]
+
+        fake_network.device = 'cuda'
+        fake_network.dtype = 'bfloat16'
+        fake_network.config = types.SimpleNamespace(
+            streaming_config='cfg', fifo_length=8, speaker_cache_update_period=4,
+        )
+
+        processor = MagicMock()
+        processor.feature_extractor.hop_length = 160
+        processor.num_samples_first_audio_chunk = 320
+        processor.num_mel_frames_per_step = 2
+        processor.num_samples_per_audio_chunk = 320
+        processor.audio_chunk_start.side_effect = lambda frame: frame * 160
+        processor.side_effect = lambda samples, **kwargs: FakeBatch(chunk=len(samples))
+        extracted_inputs = []
+
+        def fake_extract(tensor):
+            extracted_inputs.append(tensor)
+            return [[{'Start': 0.0, 'End': 0.06, 'Speaker': 0}]]
+
+        processor.extract_speaker_dict.side_effect = fake_extract
+
+        diarizer.processor = processor
+        diarizer.network = fake_network
+
+        fake_modules = {
+            'torch': fake_torch,
+            'transformers': types.ModuleType('transformers'),
+            'transformers.models': types.ModuleType('transformers.models'),
+            'transformers.models.nemotron3_diarization': types.ModuleType(
+                'transformers.models.nemotron3_diarization'
+            ),
+            'transformers.models.nemotron3_diarization.modeling_nemotron3_diarization': fake_cache_module,
+        }
+        with (patch.dict(sys.modules, fake_modules),
+              patch.dict(diarizer_class.__call__.__globals__, {'decode_audio': lambda _: [0.0] * 960})):
+            duration, turns = diarizer(b'audio')
+
+        self.assertEqual(duration, 960 / 16000)
+        self.assertEqual(turns, [(0.0, 0.06, 0)])
+        self.assertEqual(seen_caches, ['initial-cache', 'cache-1', 'cache-2'])
+        self.assertEqual(len(cat_calls), 1)
+        self.assertEqual(cat_calls[0][1], 1)
+        self.assertEqual(len(cat_calls[0][0]), 3)
+        self.assertEqual(sync_counts, {'float': 1, 'cpu': 1})
+        self.assertEqual(len(extracted_inputs), 1)
+        self.assertEqual((extracted_inputs[0].device, extracted_inputs[0].dtype), ('cpu', 'float32'))
+        self.assertEqual(extracted_inputs[0].values, [1.0, 2.0, 3.0, 4.0, 5.0])
+
+
+class RequestVLLMTests(unittest.TestCase):
+    def _start_server(self, handler_cls):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_keep_alive_reuses_socket_updates_timeout_and_is_thread_safe(self):
+        client_ports = []
+        concurrent_barrier = threading.Barrier(2, timeout=5)
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, format, *args):
+                return
+
+            def _respond(self, body, *, close=False):
+                client_ports.append(self.client_address[1])
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain')
+                self.send_header('Content-Length', str(len(body)))
+                if close:
+                    self.send_header('Connection', 'close')
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == '/barrier':
+                    concurrent_barrier.wait()
+                self._respond(f'{self.path}:{self.client_address[1]}'.encode(), close=self.path == '/close')
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                payload = self.rfile.read(length)
+                self._respond(payload)
+
+        server = self._start_server(Handler)
+        module, _ = load_deployment({})
+        self.addCleanup(module['_VLLM_POOL'].close_all)
+        request_vllm = module['request_vllm']
+
+        with patch.dict(request_vllm.__globals__, {'VLLM_PORT': server.server_port}):
+            status1, _, body1 = request_vllm('/health', timeout=1)
+            status2, _, body2 = request_vllm('/v1/audio/transcriptions', 'text/plain', b'hello', timeout=45)
+            self.assertEqual((status1, status2, body2), (200, 200, b'hello'))
+            self.assertEqual(client_ports[0], client_ports[1])
+            self.assertEqual(module['_VLLM_POOL']._idle[-1][1].timeout, 45)
+            self.assertEqual(module['_VLLM_POOL']._idle[-1][1].sock.gettimeout(), 45)
+
+            results = []
+            errors = []
+
+            def worker():
+                try:
+                    results.append(request_vllm('/barrier', timeout=5))
+                except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker), threading.Thread(target=worker)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual({r[0] for r in results}, {200})
+            self.assertEqual(len({r[2] for r in results}), 2)
+
+            # A Connection: close response must not return its socket to the pool.
+            before_close = len(module['_VLLM_POOL']._idle)
+            status3, _, _ = request_vllm('/close', timeout=5)
+            self.assertEqual(status3, 200)
+            self.assertEqual(len(module['_VLLM_POOL']._idle), before_close - 1)
+            self.assertIn(str(client_ports[0]).encode(), body1)
+
+    def test_transparent_reconnect_on_dropped_loopback_socket(self):
+        client_ports = []
+        drop_first = {'armed': True}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                client_ports.append(self.client_address[1])
+                body = b'ok'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                if drop_first['armed']:
+                    drop_first['armed'] = False
+                    # Close server side without signaling Connection: close so client pools a stale socket.
+                    self.close_connection = True
+
+        server = self._start_server(Handler)
+        module, _ = load_deployment({})
+        self.addCleanup(module['_VLLM_POOL'].close_all)
+        request_vllm = module['request_vllm']
+
+        with patch.dict(request_vllm.__globals__, {'VLLM_PORT': server.server_port}):
+            self.assertEqual(request_vllm('/health', timeout=5), (200, 'text/plain', b'ok'))
+            self.assertEqual(len(module['_VLLM_POOL']._idle), 1)
+            self.assertEqual(request_vllm('/health', timeout=5), (200, 'text/plain', b'ok'))
+        self.assertEqual(len(client_ports), 2)
+        self.assertNotEqual(client_ports[0], client_ports[1])
+
+    def test_transparent_reconnect_on_stale_socket_errors(self):
+        cases = (
+            ('request_oserror', 'request', OSError('broken pipe')),
+            ('response_remote_disconnected', 'getresponse', http.client.RemoteDisconnected('closed')),
+            ('response_bad_status_line', 'getresponse', http.client.BadStatusLine('')),
+            ('response_connection_reset', 'getresponse', ConnectionResetError('reset')),
+        )
+        for name, fail_stage, error in cases:
+            with self.subTest(name=name):
+                module, _ = load_deployment({})
+                request_vllm = module['request_vllm']
+
+                first_response = MagicMock(status=200, will_close=False)
+                first_response.getheader.return_value = 'text/plain'
+                first_response.read.return_value = b'first'
+
+                second_response = MagicMock(status=200, will_close=False)
+                second_response.getheader.return_value = 'application/json'
+                second_response.read.return_value = b'{"ok":true}'
+
+                first_conn = MagicMock()
+                first_conn.sock = MagicMock()
+                first_conn.getresponse.return_value = first_response
+
+                second_conn = MagicMock()
+                second_conn.sock = MagicMock()
+                second_conn.getresponse.return_value = second_response
+
+                with patch('http.client.HTTPConnection', side_effect=[first_conn, second_conn]) as ctor:
+                    self.assertEqual(request_vllm('/health', timeout=1), (200, 'text/plain', b'first'))
+                    if fail_stage == 'request':
+                        first_conn.request.side_effect = error
+                    else:
+                        first_conn.getresponse.side_effect = error
+
+                    result = request_vllm('/v1/audio/transcriptions', 'application/octet-stream', b'audio', timeout=30)
+
+                self.assertEqual(result, (200, 'application/json', b'{"ok":true}'))
+                self.assertEqual(ctor.call_count, 2)
+                first_conn.close.assert_called_once()
+                second_conn.close.assert_not_called()
+
+    def test_non_reused_or_timeout_errors_do_not_retry(self):
+        for error in (
+            http.client.RemoteDisconnected('closed'),
+            http.client.BadStatusLine(''),
+            OSError('refused'),
+        ):
+            with self.subTest(fresh_error=type(error).__name__):
+                module, _ = load_deployment({})
+                request_vllm = module['request_vllm']
+                conn = MagicMock()
+                conn.sock = MagicMock()
+                conn.getresponse.side_effect = error
+                with (patch('http.client.HTTPConnection', return_value=conn) as ctor,
+                      self.assertRaises(OSError)):
+                    request_vllm('/health', timeout=1)
+                self.assertEqual(ctor.call_count, 1)
+                conn.close.assert_called_once()
+
+        module, _ = load_deployment({})
+        request_vllm = module['request_vllm']
+        ok_response = MagicMock(status=200, will_close=False)
+        ok_response.getheader.return_value = 'text/plain'
+        ok_response.read.return_value = b'ok'
+        pooled_conn = MagicMock()
+        pooled_conn.sock = MagicMock()
+        pooled_conn.getresponse.return_value = ok_response
+        with patch('http.client.HTTPConnection', return_value=pooled_conn) as ctor:
+            self.assertEqual(request_vllm('/health', timeout=1), (200, 'text/plain', b'ok'))
+            pooled_conn.getresponse.side_effect = TimeoutError('timed out')
+            with self.assertRaises(TimeoutError):
+                request_vllm('/v1/audio/transcriptions', 'text/plain', b'audio', timeout=1)
+        self.assertEqual(ctor.call_count, 1)
+        pooled_conn.close.assert_called_once()
+
+    def test_stop_server_closes_pooled_connections(self):
+        module, _ = load_deployment({})
+        conn = MagicMock()
+        module['_VLLM_POOL'].release(module['VLLM_PORT'], conn)
+        transcribe = module['Transcribe']()
+        transcribe.server = None
+        transcribe._stop_server()
+        conn.close.assert_called_once()
+        self.assertEqual(module['_VLLM_POOL']._idle, [])
+
 
 def upload(*, filename='sample.wav', mime='audio/wav', fields=()):
     boundary = 'sample-boundary'
@@ -144,6 +487,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((config.min_containers, config.max_containers), (0, 1))
         self.assertEqual(config.max_payload_bytes, 104857600)
         self.assertEqual(config.secret_name, 'quivr-inference')
+        self.assertEqual(config.gpu_memory_utilization, 0.80)
         nano = core.config_from_env({
             'TRANSCRIBE_APP_NAME': 'transcribe-experiment',
             'TRANSCRIBE_MODEL': 'CohereLabs/cohere-transcribe-2.0-nano-vllm',
@@ -160,9 +504,29 @@ class ConfigTests(unittest.TestCase):
             ('TRANSCRIBE_MIN_CONTAINERS', '-1'), ('TRANSCRIBE_MIN_CONTAINERS', '2'),
             ('TRANSCRIBE_MODEL', 'example/unknown'), ('TRANSCRIBE_APP_NAME', 'quivr-inference-eu'),
             ('TRANSCRIBE_MAX_PAYLOAD_BYTES', '104857601'), ('TRANSCRIBE_DIARIZE_ENABLED', 'maybe'),
+            ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', '0.10'), ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', '0.09'),
+            ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', '0'), ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', '-0.5'),
+            ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', '0.951'), ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', '1.0'),
+            ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', 'nan'), ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', 'inf'),
+            ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', '-inf'), ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', ''),
+            ('TRANSCRIBE_GPU_MEMORY_UTILIZATION', 'high'),
         ):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 core.config_from_env({key: value})
+
+    def test_gpu_memory_utilization_parsing_and_formatting(self):
+        for raw, expected_float, expected_str in (
+            ('0.1001', 0.1001, '0.1001'),
+            ('0.11', 0.11, '0.11'),
+            ('0.80', 0.80, '0.80'),
+            ('0.875', 0.875, '0.875'),
+            ('0.90', 0.90, '0.90'),
+            ('0.95', 0.95, '0.95'),
+        ):
+            with self.subTest(raw=raw):
+                config = core.config_from_env({'TRANSCRIBE_GPU_MEMORY_UTILIZATION': raw})
+                self.assertEqual(config.gpu_memory_utilization, expected_float)
+                self.assertEqual(core.format_gpu_memory_utilization(config.gpu_memory_utilization), expected_str)
 
     def test_model_license_must_be_apache_2(self):
         core.require_apache_license('apache-2.0')

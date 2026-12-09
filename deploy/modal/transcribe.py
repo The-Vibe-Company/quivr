@@ -104,6 +104,7 @@ image = image.env({
     'TRANSCRIBE_MAX_CONTAINERS': str(CONFIG.max_containers),
     'TRANSCRIBE_MAX_PAYLOAD_BYTES': str(CONFIG.max_payload_bytes),
     'TRANSCRIBE_DIARIZE_ENABLED': str(int(CONFIG.diarize_enabled)),
+    'TRANSCRIBE_GPU_MEMORY_UTILIZATION': core.format_gpu_memory_utilization(CONFIG.gpu_memory_utilization),
     'HF_HUB_OFFLINE': '1',
     'INFERENCE_REGION': 'eu',
     'VLLM_USE_V2_MODEL_RUNNER': '1',
@@ -183,29 +184,112 @@ class NemotronDiarizer:
                     is_first_audio_chunk=frame == 0, is_last_audio_chunk=last, return_tensors='pt',
                 )
                 output = network(**inputs.to(network.device, dtype=network.dtype), speaker_cache=cache)
-                logits.append(output.logits.float().cpu())
+                logits.append(output.logits)
                 cache = output.speaker_cache
                 if last:
                     break
                 frame += processor.num_mel_frames_per_step
                 start = processor.audio_chunk_start(frame)
                 end = start + processor.num_samples_per_audio_chunk
-            rows = processor.extract_speaker_dict(torch.cat(logits, dim=1))[0]
+            rows = processor.extract_speaker_dict(torch.cat(logits, dim=1).float().cpu())[0]
         return duration, [(row['Start'], row['End'], row['Speaker']) for row in rows]
 
 
-def request_vllm(path, content_type=None, body=None, *, timeout=REQUEST_TIMEOUT):
-    connection = http.client.HTTPConnection('127.0.0.1', VLLM_PORT, timeout=timeout)
+def _close_quietly(connection):
     try:
-        method = 'GET' if body is None else 'POST'
-        headers = {} if content_type is None else {'Content-Type': content_type}
-        connection.request(method, path, body=body, headers=headers)
-        response = connection.getresponse()
-        return response.status, response.getheader('Content-Type', 'text/plain'), response.read()
-    except http.client.HTTPException as error:
-        raise OSError('vLLM connection failed') from error
-    finally:
         connection.close()
+    except OSError:
+        pass
+
+
+class _VLLMConnectionPool:
+    def __init__(self, max_size=8):
+        self._max_size = max_size
+        self._lock = threading.Lock()
+        self._idle = []
+
+    def acquire(self, port, timeout):
+        with self._lock:
+            entry = self._idle.pop() if self._idle else None
+        connection = None
+        if entry is not None:
+            pooled_port, candidate = entry
+            if pooled_port != port:
+                _close_quietly(candidate)
+            else:
+                candidate.timeout = timeout
+                if candidate.sock is not None:
+                    try:
+                        candidate.sock.settimeout(timeout)
+                    except OSError:
+                        _close_quietly(candidate)
+                        candidate = None
+                connection = candidate
+        if connection is not None:
+            return connection, True
+        return http.client.HTTPConnection('127.0.0.1', port, timeout=timeout), False
+
+    def release(self, port, connection):
+        with self._lock:
+            if len(self._idle) < self._max_size:
+                self._idle.append((port, connection))
+                return
+        _close_quietly(connection)
+
+    def close_all(self):
+        with self._lock:
+            idle = self._idle
+            self._idle = []
+        for _, connection in idle:
+            _close_quietly(connection)
+
+
+_VLLM_POOL = _VLLMConnectionPool()
+
+
+def request_vllm(path, content_type=None, body=None, *, timeout=REQUEST_TIMEOUT):
+    method = 'GET' if body is None else 'POST'
+    headers = {'Connection': 'keep-alive'}
+    if content_type is not None:
+        headers['Content-Type'] = content_type
+
+    port = VLLM_PORT
+    connection, reused = _VLLM_POOL.acquire(port, timeout)
+    while True:
+        try:
+            try:
+                connection.request(method, path, body=body, headers=headers)
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, OSError) as error:
+                if reused and not isinstance(error, TimeoutError):
+                    _close_quietly(connection)
+                    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+                    reused = False
+                    continue
+                raise
+            try:
+                response = connection.getresponse()
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionError):
+                if reused:
+                    _close_quietly(connection)
+                    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+                    reused = False
+                    continue
+                raise
+            status = response.status
+            mime = response.getheader('Content-Type', 'text/plain')
+            payload = response.read()
+            keep_alive = not response.will_close and connection.sock is not None
+        except http.client.HTTPException as error:
+            _close_quietly(connection)
+            raise OSError('vLLM connection failed') from error
+        except BaseException:
+            _close_quietly(connection)
+            raise
+        if keep_alive:
+            _VLLM_POOL.release(port, connection)
+        else:
+            _close_quietly(connection)
+        return status, mime, payload
 
 
 @app.cls(
@@ -233,7 +317,7 @@ class Transcribe:
         self.server = subprocess.Popen(
             ['vllm', 'serve', MODEL_DIR, '--served-model-name', CONFIG.model,
              '--host', '127.0.0.1', '--port', str(VLLM_PORT), '--trust-remote-code',
-             '--gpu-memory-utilization', '0.80'],
+             '--gpu-memory-utilization', core.format_gpu_memory_utilization(CONFIG.gpu_memory_utilization)],
             env=env,
             start_new_session=True,
         )
@@ -260,6 +344,7 @@ class Transcribe:
         self._stop_server()
 
     def _stop_server(self):
+        _VLLM_POOL.close_all()
         server = getattr(self, 'server', None)
         if server is None:
             return
