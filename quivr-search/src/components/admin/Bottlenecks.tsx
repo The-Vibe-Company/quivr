@@ -15,7 +15,7 @@ import {
   type PluginState,
   type StepRow,
 } from "../../lib/health";
-import { useActivePlugins } from "./Plugins";
+import { useActivePlugins } from "./activePlugins";
 import "../../health.css";
 
 const HINTS: Record<StepKey, string> = {

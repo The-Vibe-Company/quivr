@@ -3,7 +3,7 @@
 // calls per minute, p95 and error rate over the chosen window, an error-rate
 // sparkline and its last error. A row opens on the detail per operation and
 // what the error means; connector plugins list the sources they collect.
-import { useCallback, useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import {
   CaretDown,
   CheckCircle,
@@ -12,16 +12,12 @@ import {
   XCircle,
 } from "@phosphor-icons/react";
 import { AdminSection, WindowPicker, type SectionProps } from "./AdminSection";
+import { useActivePlugins } from "./activePlugins";
 import "../../health.css";
 import { HealthBadge, displayState } from "../connectors/HealthBadge";
-import { groupSources } from "../connectors/SourceList";
-import {
-  useAdminStats,
-  type StatsStatus,
-  type StatsWindow,
-} from "../../lib/adminStats";
+import { groupSources } from "../../lib/connectors";
+import { useAdminStats, type StatsWindow } from "../../lib/adminStats";
 import { duration, short } from "../../lib/admin";
-import { APIError, request } from "../../lib/search";
 import { useConnectorList } from "../../lib/workspace";
 import { longTime } from "../../lib/format";
 import { displayName } from "../../lib/sourceNames";
@@ -32,7 +28,6 @@ import {
   OPERATIONS,
   pluginRows,
   roleLabel,
-  type ActivePlugin,
   type PluginRow,
   type PluginState,
 } from "../../lib/health";
@@ -44,54 +39,6 @@ const STATES: Record<PluginState, { label: string; Icon: typeof CheckCircle }> =
     down: { label: "En panne", Icon: XCircle },
     idle: { label: "Au repos", Icon: MoonStars },
   };
-
-const PLUGINS_MS = 30000;
-
-/** The active plan's plugins through the facade, reread every 30 s. */
-export function useActivePlugins(onUnauthorized: () => void) {
-  const [items, setItems] = useState<ActivePlugin[] | null>(null);
-  const [status, setStatus] = useState<StatsStatus>("loading");
-  const [error, setError] = useState("");
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    const read = () =>
-      request<{ items: ActivePlugin[] }>(
-        "/demo/admin/plugins",
-        undefined,
-        controller.signal,
-      )
-        .then((data) => {
-          setItems(data.items);
-          setStatus("ready");
-        })
-        .catch((e) => {
-          if (controller.signal.aborted) return;
-          if (e instanceof APIError && e.status === 401)
-            return onUnauthorized();
-          setError(e instanceof Error ? e.message : "Liste indisponible.");
-          // A failed poll keeps the list already on show; a refusal does not.
-          setStatus((s) =>
-            e instanceof APIError && e.status === 403
-              ? "unavailable"
-              : s === "ready"
-                ? "ready"
-                : "error",
-          );
-        });
-    setStatus((s) => (s === "ready" ? s : "loading"));
-    void read();
-    const timer = setInterval(() => {
-      if (!document.hidden) void read();
-    }, PLUGINS_MS);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-    };
-  }, [attempt, onUnauthorized]);
-  const reload = useCallback(() => setAttempt((n) => n + 1), []);
-  return { items, status, error, reload };
-}
 
 const percent = (rate: number) =>
   rate === 0
