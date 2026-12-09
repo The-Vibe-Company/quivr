@@ -254,21 +254,26 @@ func frenchLightStem(word string) string {
 // tokenizeContent splits text into folded, lightly-stemmed content tokens
 // preserving order. Stopwords and 1-char tokens (except digits) are filtered out.
 func tokenizeContent(text string) []string {
-	raw := strings.FieldsFunc(text, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
+	raw := strings.FieldsFunc(text, contentSeparator)
 	out := make([]string, 0, len(raw))
 	for _, tok := range raw {
-		folded := foldWord(tok)
-		if folded == "" || stopwords[folded] {
-			continue
+		if token := contentToken(tok); token != "" {
+			out = append(out, token)
 		}
-		if utf8.RuneCountInString(folded) < 2 && !isAllDigits(folded) {
-			continue
-		}
-		out = append(out, frenchLightStem(folded))
 	}
 	return out
+}
+
+func contentSeparator(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+}
+
+func contentToken(word string) string {
+	folded := foldWord(word)
+	if folded == "" || stopwords[folded] || (utf8.RuneCountInString(folded) < 2 && !isAllDigits(folded)) {
+		return ""
+	}
+	return frenchLightStem(folded)
 }
 
 func tokenSetOf(text string) map[string]bool {

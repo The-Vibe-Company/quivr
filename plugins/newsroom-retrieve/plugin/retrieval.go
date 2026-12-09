@@ -895,7 +895,11 @@ func fuseAndScore(
 	var ungrpFloor float64
 	var hasFloor bool
 	seenSeg := make(map[string]bool, len(denseUngrouped))
-	seenOrdinal := map[string]bool{}
+	type passageKey struct {
+		recordID string
+		ordinal  int
+	}
+	seenOrdinal := make(map[passageKey]bool)
 
 	ingestDense := func(c quivrplugin.Candidate) {
 		mod := candidateModality(c, photoScope)
@@ -912,7 +916,7 @@ func fuseAndScore(
 			if mod == "text" {
 				newPassage := true
 				if c.PassageOrdinal != nil {
-					key := fmt.Sprintf("%s#%d", b.RecordID, *c.PassageOrdinal)
+					key := passageKey{b.RecordID, *c.PassageOrdinal}
 					newPassage = !seenOrdinal[key]
 					seenOrdinal[key] = true
 				}
@@ -1091,24 +1095,13 @@ func fuseAndScore(
 
 	// Stage 2: Title + Lead pool-IDF aspect coverage (single-pass tokenization).
 	if cfg.TitleLeadWeight > 0 && len(aspects) > 0 {
-		titleLeadSets := make([]map[string]bool, len(bundles))
-		for i, b := range bundles {
-			t, l := extractTitleAndLead(b, cfg.LeadChars)
-			if t != "" && l != "" {
-				titleLeadSets[i] = tokenSetOf(t + " " + l)
-			} else if t != "" {
-				titleLeadSets[i] = tokenSetOf(t)
-			} else if l != "" {
-				titleLeadSets[i] = tokenSetOf(l)
-			}
-		}
-		idfs := computePoolIDF(aspects, titleLeadSets)
+		coverage := titleLeadCoverage(bundles, aspects, cfg.LeadChars)
 		for i, b := range bundles {
 			bonusScale := 1.0
 			if photoScope && !b.HasDense && candLexScales[i] < 1.0 {
 				bonusScale = candLexScales[i]
 			}
-			b.FinalScore += bonusScale * cfg.TitleLeadWeight * scoreAspectCoverage(aspects, idfs, titleLeadSets[i])
+			b.FinalScore += bonusScale * cfg.TitleLeadWeight * coverage[i]
 		}
 	}
 
@@ -1218,6 +1211,45 @@ func fuseAndScore(
 	}
 	sortBundlesDeterministic(bundles)
 	return bundles, densePrimary
+}
+
+// titleLeadCoverage records only query-aspect membership. A token that occurs
+// in both the title and lead contributes once to document frequency and coverage.
+func titleLeadCoverage(bundles []*recordBundle, aspects []string, leadChars int) []float64 {
+	aspectIndex := make(map[string]int, len(aspects))
+	for i, aspect := range aspects {
+		aspectIndex[aspect] = i
+	}
+	matches := make([]bool, len(bundles)*len(aspects))
+	idfs := make([]float64, len(aspects))
+	for i, b := range bundles {
+		row := matches[i*len(aspects):][:len(aspects)]
+		title, lead := extractTitleAndLead(b, leadChars)
+		for _, text := range [2]string{title, lead} {
+			for word := range strings.FieldsFuncSeq(text, contentSeparator) {
+				if j, ok := aspectIndex[contentToken(word)]; ok && !row[j] {
+					row[j] = true
+					idfs[j]++
+				}
+			}
+		}
+	}
+	total := 0.0
+	for i, df := range idfs {
+		idfs[i] = poolIDF(float64(len(bundles)), df)
+		total += idfs[i]
+	}
+	coverage := make([]float64, len(bundles))
+	for i := range coverage {
+		matched := 0.0
+		for j, hasAspect := range matches[i*len(aspects):][:len(aspects)] {
+			if hasAspect {
+				matched += idfs[j]
+			}
+		}
+		coverage[i] = matched / total
+	}
+	return coverage
 }
 
 type rerankExecMeta struct {
