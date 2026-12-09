@@ -114,14 +114,15 @@ jobs:
         IMAGE: ${{ matrix.image }}@${{ steps.image.outputs.digest }}
         SBOM: sboms/${{ matrix.component && format('quivr-{0}', matrix.component) || matrix.plugin_id && format('quivr-plugin-{0}', matrix.plugin_id) || 'quivr' }}.spdx.json
         SYFT_CHECK_FOR_APP_UPDATE: false
+        # Match Grype's inline Go symbol capture so SBOM scans retain function-level matching.
+        SYFT_GOLANG_CAPTURE_SYMBOLS: all
       run: |
-        mkdir -p sboms
-        syft "registry:$IMAGE" --output "spdx-json=$SBOM"
+        mkdir -p sboms .scratch
+        syft "registry:$IMAGE" --output "spdx-json=$SBOM" --output "syft-json=.scratch/sbom.syft.json"
     - name: Reject critical vulnerabilities with an available fix
       env:
-        IMAGE: ${{ matrix.image }}@${{ steps.image.outputs.digest }}
         GRYPE_CHECK_FOR_APP_UPDATE: false
-      run: bash scripts/scan_image.sh "registry:$IMAGE"
+      run: bash scripts/scan_image.sh "sbom:.scratch/sbom.syft.json"
     - name: Pack bounded scan failure evidence
       if: failure()
       run: python3 scripts/ci_artifacts.py vulnerabilities.json scan-report.txt --output "${{ runner.temp }}/failure.tar.gz"
