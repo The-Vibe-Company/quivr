@@ -123,6 +123,12 @@ func (e Evaluator) Validate(expression, configuration map[string]any) error {
 // Version and distinct evaluations, so a retry of the same batch replays the
 // same logical invocation.
 func (e Evaluator) SubscriptionRequest(b monitoring.Batch) ([]byte, error) {
+	body, _, err := e.subscriptionRequest(b)
+	return body.JSON(), err
+}
+
+func (e Evaluator) subscriptionRequest(b monitoring.Batch) (call.RequestBody, plugins.SubscriptionRequestView, error) {
+	var view plugins.SubscriptionRequestView
 	var encodeErr error
 	raw := func(value any) json.RawMessage {
 		out, err := json.Marshal(value)
@@ -134,6 +140,7 @@ func (e Evaluator) SubscriptionRequest(b monitoring.Batch) ([]byte, error) {
 	parts := make([]plugins.SubscriptionPart, 0, len(b.Article.Parts))
 	for _, p := range b.Article.Parts {
 		parts = append(parts, plugins.SubscriptionPart{Key: p.Key, Role: p.Role, Text: p.Text})
+		view.PartKeys = append(view.PartKeys, p.Key)
 	}
 	meta := b.Article.Metadata
 	origin := meta.Provenance
@@ -189,18 +196,16 @@ func (e Evaluator) SubscriptionRequest(b monitoring.Batch) ([]byte, error) {
 			}
 		}
 		evaluations = append(evaluations, evaluation)
-
+		view.EvaluationIDs = append(view.EvaluationIDs, item.ID)
 	}
 	if encodeErr != nil {
-		return nil, encodeErr
+		return call.RequestBody{}, view, encodeErr
 	}
-	key := plugins.SubscriptionKey(plugins.SubscriptionKeyInput{Generation: e.Pin.Generation(), OrganizationID: b.Organization, VersionID: b.VersionID, Enriched: b.Enriched, Evaluations: evaluations, IncludeVectors: wants != nil, VectorSpaceID: record.VectorSpaceID, VectorsReady: record.VectorsReady})
-	config := e.Pin.Configuration
-	if len(config) == 0 {
-		config = json.RawMessage(`{}`)
-	}
-	return plugins.BuildSubscriptionRequest(plugins.SubscriptionRequest{InvocationID: plugins.InvocationID(), IdempotencyKey: key, Contribution: "subscription",
-		OrganizationID: b.Organization, Record: record, Evaluations: evaluations, Configuration: config})
+	body, err := call.SubscriptionBody(e.Pin, plugins.SubscriptionRequest{
+		InvocationID: plugins.InvocationID(), OrganizationID: b.Organization,
+		Record: record, Evaluations: evaluations, Configuration: e.Pin.Configuration,
+	})
+	return body, view, err
 }
 
 // Evaluate sends one batch. Unavailability (no answer, a timeout, a non-2xx
@@ -210,21 +215,17 @@ func (e Evaluator) SubscriptionRequest(b monitoring.Batch) ([]byte, error) {
 // monitoring.ErrEvaluationInvalid; a request over the 16 MiB bound is
 // monitoring.ErrRequestTooLarge and is never sent. None is a decision.
 func (e Evaluator) Evaluate(ctx context.Context, b monitoring.Batch) ([]monitoring.Outcome, error) {
-	request, err := e.SubscriptionRequest(b)
+	request, view, err := e.subscriptionRequest(b)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", monitoring.ErrEvaluationInvalid, err)
 	}
-	if len(request) > plugins.SubscriptionMaxRequestBytes {
-		return nil, fmt.Errorf("%w: %d bytes", monitoring.ErrRequestTooLarge, len(request))
+	if request.Len() > plugins.SubscriptionMaxRequestBytes {
+		return nil, fmt.Errorf("%w: %d bytes", monitoring.ErrRequestTooLarge, request.Len())
 	}
 	started := time.Now()
-	view, err := plugins.ViewSubscriptionRequest(request)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", monitoring.ErrEvaluationInvalid, err)
-	}
-	result, err := call.Invoke(ctx, e.Pin, call.EvaluateSubscription, call.Bytes(request), func(ctx context.Context, body []byte) []plugins.Issue {
+	result, err := request.Invoke(ctx, func(ctx context.Context, body []byte) []plugins.Issue {
 		return plugins.CheckSubscriptionOutput(body, view, &e.Pin.Manifest)
-	}, nil)
+	})
 	observe(e.Pin, b.Organization, OpEvaluateSubscription, started, result, err)
 	if err != nil {
 		return nil, err

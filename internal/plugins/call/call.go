@@ -4,6 +4,7 @@
 package call
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,9 +85,19 @@ func guard(ctx context.Context, pin *plugins.Pin) error {
 	return nil
 }
 
-// Invoke is the only engine path to a Contribution. It owns stop checks,
-// discovery/digest checks, deadlines, stable keys and result/error classification.
+// Invoke sends a request built from the API served by the peer. It shares
+// discovery, deadlines, signing and result classification with RequestBody.Invoke.
 func Invoke(ctx context.Context, pin *plugins.Pin, operation string, build Build, check Check, secrets []string) (*devhost.Result, error) {
+	return invokeRequest(ctx, pin, operation, func(ctx context.Context, served string) ([]byte, error) {
+		body, err := build(ctx, served)
+		if err != nil {
+			return nil, err
+		}
+		return identify(pin, operation, body)
+	}, check, secrets)
+}
+
+func invokeRequest(ctx context.Context, pin *plugins.Pin, operation string, build Build, check Check, secrets []string) (*devhost.Result, error) {
 	invoke := ctx
 	cancel := func() {}
 	if timeout := Timeout(pin, operation); timeout > 0 {
@@ -99,13 +110,6 @@ func Invoke(ctx context.Context, pin *plugins.Pin, operation string, build Build
 		return nil, invocationFailure(ctx, invoke, operation, err)
 	}
 	body, err := build(invoke, served)
-	if err != nil {
-		if invoke.Err() != nil {
-			return nil, invocationFailure(ctx, invoke, operation, err)
-		}
-		return nil, err
-	}
-	body, err = identify(pin, operation, body)
 	if err != nil {
 		if invoke.Err() != nil {
 			return nil, invocationFailure(ctx, invoke, operation, err)
@@ -312,42 +316,126 @@ func Bytes(body []byte) Build {
 	return func(context.Context, string) ([]byte, error) { return body, nil }
 }
 
-// identify derives logical work identity at the invocation seam. Callers may
-// record that identity as provenance, but cannot send a key for another input.
+// RequestBody binds a canonical wire request to its pin and operation.
+type RequestBody struct {
+	pin       *plugins.Pin
+	operation string
+	body      []byte
+}
+
+func (r RequestBody) Len() int { return len(r.body) }
+
+// JSON returns a copy for callers that need to inspect the wire request.
+func (r RequestBody) JSON() []byte { return bytes.Clone(r.body) }
+
+// Invoke sends the request through the shared invocation policy.
+func (r RequestBody) Invoke(ctx context.Context, check Check) (*devhost.Result, error) {
+	return invokeRequest(ctx, r.pin, r.operation, Bytes(r.body), check, nil)
+}
+
+func normalizerKey(pin *plugins.Pin, org, version, sha256 string) string {
+	return plugins.NormalizerKey(pin.Generation(), "normalizer", org, version, sha256)
+}
+
+// NormalizerBody stamps the canonical key before encoding a typed request.
+func NormalizerBody(pin *plugins.Pin, r plugins.NormalizerRequest) (RequestBody, error) {
+	r.IdempotencyKey = normalizerKey(pin, r.OrganizationID, r.RecordVersionID, r.Input.SHA256)
+	body, err := plugins.BuildNormalizerRequest(r)
+	return RequestBody{pin, Normalize, body}, err
+}
+
+// BuiltNormalizerBody accepts a request already built and schema-checked by
+// normalization.Service. Reuse its wire encoding after checking the identity.
+func BuiltNormalizerBody(pin *plugins.Pin, body []byte) (RequestBody, string, error) {
+	var identity struct {
+		Key     string `json:"idempotency_key"`
+		Org     string `json:"organization_id"`
+		Version string `json:"record_version_id"`
+		Input   struct {
+			SHA256 string `json:"sha256"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(body, &identity); err != nil {
+		return RequestBody{}, identity.Org, err
+	}
+	if identity.Key == normalizerKey(pin, identity.Org, identity.Version, identity.Input.SHA256) {
+		return RequestBody{pin, Normalize, bytes.Clone(body)}, identity.Org, nil
+	}
+	var r plugins.NormalizerRequest
+	if err := json.Unmarshal(body, &r); err != nil {
+		return RequestBody{}, identity.Org, err
+	}
+	request, err := NormalizerBody(pin, r)
+	return request, r.OrganizationID, err
+}
+
+// SegmentAndEmbedBody stamps the canonical key before encoding a typed request.
+func SegmentAndEmbedBody(pin *plugins.Pin, r plugins.SegmentAndEmbedRequest) (RequestBody, error) {
+	return segmentAndEmbedBody(pin, r, nil)
+}
+
+// SegmentAndEmbedPageBody also binds the key to the host's source position.
+func SegmentAndEmbedPageBody(pin *plugins.Pin, r plugins.SegmentAndEmbedRequest, position []byte) (RequestBody, error) {
+	return segmentAndEmbedBody(pin, r, position)
+}
+
+func segmentAndEmbedBody(pin *plugins.Pin, r plugins.SegmentAndEmbedRequest, position []byte) (RequestBody, error) {
+	key := plugins.IngestionKey(pin.Generation(), r.OrganizationID, r.Version.RecordVersionID, r.Spaces)
+	if r.Page != nil {
+		seed := r.IdempotencyKey
+		if position != nil {
+			seed = key + "-" + content.Hash(position)
+		}
+		// The opaque continuation distinguishes identical windows at different
+		// source positions. Bind it to this owner and input.
+		page, err := json.Marshal([]any{seed, r.Parts, r.Page})
+		if err != nil {
+			return RequestBody{}, err
+		}
+		key = content.StableID("ingestion_page", key, content.Hash(page))
+	}
+	r.IdempotencyKey = key
+	body, err := plugins.BuildSegmentAndEmbedRequest(r)
+	return RequestBody{pin, SegmentAndEmbed, body}, err
+}
+
+// SubscriptionBody stamps the canonical key before encoding a typed request.
+func SubscriptionBody(pin *plugins.Pin, r plugins.SubscriptionRequest) (RequestBody, error) {
+	subscription := pin.Manifest.Contributions.Subscription
+	r.IdempotencyKey = plugins.SubscriptionKey(plugins.SubscriptionKeyInput{
+		Generation: pin.Generation(), OrganizationID: r.OrganizationID, VersionID: r.Record.RecordVersionID,
+		Enriched: r.Record.Enriched, Evaluations: r.Evaluations, IncludeVectors: subscription != nil && subscription.Vectors != nil,
+		VectorSpaceID: r.Record.VectorSpaceID, VectorsReady: r.Record.VectorsReady,
+	})
+	body, err := plugins.BuildSubscriptionRequest(r)
+	return RequestBody{pin, EvaluateSubscription, body}, err
+}
+
+// identify keeps canonical keys for callers that still supply wire JSON.
 func identify(pin *plugins.Pin, operation string, body []byte) ([]byte, error) {
+	var request RequestBody
+	var err error
 	switch operation {
 	case Normalize:
 		var r plugins.NormalizerRequest
 		if err := json.Unmarshal(body, &r); err != nil {
 			return nil, err
 		}
-		r.IdempotencyKey = plugins.NormalizerKey(pin.Generation(), "normalizer", r.OrganizationID, r.RecordVersionID, r.Input.SHA256)
-		return plugins.BuildNormalizerRequest(r)
+		request, err = NormalizerBody(pin, r)
 	case SegmentAndEmbed:
 		var r plugins.SegmentAndEmbedRequest
 		if err := json.Unmarshal(body, &r); err != nil {
 			return nil, err
 		}
-		key := plugins.IngestionKey(pin.Generation(), r.OrganizationID, r.Version.RecordVersionID, r.Spaces)
-		if r.Page != nil {
-			// The host's opaque continuation distinguishes identical windows
-			// at different source positions. Bind it to this owner and input.
-			page, err := json.Marshal([]any{r.IdempotencyKey, r.Parts, r.Page})
-			if err != nil {
-				return nil, err
-			}
-			key = content.StableID("ingestion_page", key, content.Hash(page))
-		}
-		r.IdempotencyKey = key
-		return plugins.BuildSegmentAndEmbedRequest(r)
+		request, err = SegmentAndEmbedBody(pin, r)
 	case EvaluateSubscription:
 		var r plugins.SubscriptionRequest
 		if err := json.Unmarshal(body, &r); err != nil {
 			return nil, err
 		}
-		r.IdempotencyKey = plugins.SubscriptionKey(plugins.SubscriptionKeyInput{Generation: pin.Generation(), OrganizationID: r.OrganizationID, VersionID: r.Record.RecordVersionID, Enriched: r.Record.Enriched, Evaluations: r.Evaluations, IncludeVectors: pin.Manifest.Contributions.Subscription.Vectors != nil, VectorSpaceID: r.Record.VectorSpaceID, VectorsReady: r.Record.VectorsReady})
-		return plugins.BuildSubscriptionRequest(r)
+		request, err = SubscriptionBody(pin, r)
 	default:
 		return body, nil
 	}
+	return request.body, err
 }

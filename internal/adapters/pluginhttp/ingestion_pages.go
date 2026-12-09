@@ -76,16 +76,16 @@ func (i Ingestor) SegmentAndEmbedPage(ctx context.Context, org, corpusID string,
 		for {
 			parts := []plugins.IngestionPart{{Key: part.Key, Role: "body", Text: window}}
 			position, _ := json.Marshal(pos)
-			request := plugins.SegmentAndEmbedRequest{InvocationID: plugins.InvocationID(), IdempotencyKey: plugins.IngestionKey(i.Pin.Generation(), org, v.ID, ids) + "-" + content.Hash(position), OrganizationID: org, Configuration: i.Pin.Configuration, Version: plugins.IngestionVersion{CorpusID: corpusID, RecordID: v.RecordID, RecordVersionID: v.ID}, Parts: parts, Spaces: ids, Page: &plugins.IngestionPageRequest{Start: pos.PageStart, MaxSegments: i.pageSegmentBound(ids)}}
-			body, err := plugins.BuildSegmentAndEmbedRequest(request)
+			request := plugins.SegmentAndEmbedRequest{InvocationID: plugins.InvocationID(), OrganizationID: org, Configuration: i.Pin.Configuration, Version: plugins.IngestionVersion{CorpusID: corpusID, RecordID: v.RecordID, RecordVersionID: v.ID}, Parts: parts, Spaces: ids, Page: &plugins.IngestionPageRequest{Start: pos.PageStart, MaxSegments: i.pageSegmentBound(ids)}}
+			body, err := call.SegmentAndEmbedPageBody(i.Pin, request, position)
 			if err != nil {
 				return processing.PluginPage{}, err
 			}
 			view := plugins.IngestionRequestView{Parts: parts, Spaces: ids, Page: request.Page}
 			started := time.Now()
-			result, err := call.Invoke(ctx, i.Pin, call.SegmentAndEmbed, call.Bytes(body), func(_ context.Context, raw []byte) []plugins.Issue {
+			result, err := body.Invoke(ctx, func(_ context.Context, raw []byte) []plugins.Issue {
 				return plugins.CheckSegmentAndEmbedOutput(raw, view, &i.Pin.Manifest)
-			}, nil)
+			})
 			observe(i.Pin, org, OpSegmentAndEmbed, started, result, err)
 			if err == nil {
 				answer, err = plugins.DecodeSegmentAndEmbed(result.Body)
