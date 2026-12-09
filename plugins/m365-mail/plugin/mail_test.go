@@ -12,16 +12,22 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
+	"github.com/The-Vibe-Company/quivr/tests/fakes/process"
 )
 
 var now = time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
@@ -328,5 +334,265 @@ func TestASkippedAttachmentIsRecordedInTheMailHeaders(t *testing.T) {
 	skipped := exts[MailExtension].Data["attachments_skipped"].([]any)
 	if len(skipped) != 1 || skipped[0].(map[string]any)["name"] != "r.pdf" || skipped[0].(map[string]any)["reason"] != "too_large" || skipped[0].(map[string]any)["size"] != int64(4) {
 		t.Fatalf("skipped %v", skipped)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// hydration reports a per-message read (re-read or attachment listing), as
+// opposed to the delta page or token requests.
+func hydration(r *http.Request) (string, bool) {
+	_, rest, ok := strings.Cut(r.URL.Path, "/messages/")
+	if !ok || rest == "delta" {
+		return "", false
+	}
+	id, _, _ := strings.Cut(rest, "/")
+	return id, true
+}
+
+// hydrationPage seeds one full delta page of messages that each need an
+// attachment listing, m01 being the oldest.
+func hydrationPage(g *fakeGraph) {
+	g.control("mailbox", map[string]any{"page_size": pageSize})
+	for n := 1; n <= pageSize; n++ {
+		id := fmt.Sprintf("m%02d", n)
+		g.addMessage(id, fmt.Sprintf("2026-09-28T10:%02d:00Z", n), fileAttachment("a"+id, id+".pdf", "application/pdf", "%PDF "+id, 0))
+	}
+}
+
+// connectorVia returns a connector whose requests go through rt.
+func connectorVia(hydrate int, rt roundTripFunc) *Mail {
+	c := New(&http.Client{Timeout: 5 * time.Second, Transport: rt})
+	c.Sleep = func(context.Context, time.Duration) error { return nil }
+	c.hydrate = hydrate
+	return c
+}
+
+func graphIDs(p *quivrplugin.Page) []string {
+	var ids []string
+	for _, it := range p.Items {
+		ids = append(ids, it.Extensions[MailExtension].Data["graph_id"].(string))
+	}
+	return ids
+}
+
+// Hydration reads run in parallel, bounded, and the page keeps the delta
+// order even when later messages answer first.
+func TestHydrationIsParallelBoundedAndKeepsThePageOrder(t *testing.T) {
+	g := newFakeGraph(t)
+	hydrationPage(g)
+	sequential, err := fetch(t, g, func() *Mail { c := g.connector(); c.hydrate = 1; return c }(), nil)
+	if err != nil || len(sequential.Items) != pageSize {
+		t.Fatalf("sequential page %v err %v", sequential, err)
+	}
+	var inFlight, peak atomic.Int32
+	c := connectorVia(hydrateConcurrency, func(r *http.Request) (*http.Response, error) {
+		if id, ok := hydration(r); ok {
+			n := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+			}
+			// Later messages answer first.
+			var k int
+			_, _ = fmt.Sscanf(id, "m%d", &k)
+			time.Sleep(time.Duration(pageSize-k+1) * 3 * time.Millisecond)
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	parallel, err := fetch(t, g, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := peak.Load(); p < 2 || p > hydrateConcurrency {
+		t.Fatalf("peak hydration reads in flight %d, want 2..%d", p, hydrateConcurrency)
+	}
+	if !reflect.DeepEqual(graphIDs(parallel), graphIDs(sequential)) || !reflect.DeepEqual(parallel.Items, sequential.Items) {
+		t.Fatalf("parallel page %v differs from sequential %v", graphIDs(parallel), graphIDs(sequential))
+	}
+	if !reflect.DeepEqual(checkpointOf(t, parallel), checkpointOf(t, sequential)) || parallel.More != sequential.More {
+		t.Fatalf("checkpoint %s more %v, want %s more %v", checkpointOf(t, parallel), parallel.More, checkpointOf(t, sequential), sequential.More)
+	}
+}
+
+// A message gone between listing and reading is skipped; its neighbours keep
+// their order.
+func TestAGoneMessageIsSkippedWithoutReorderingThePage(t *testing.T) {
+	g := newFakeGraph(t)
+	hydrationPage(g)
+	g.failNext("/messages/m03/attachments", failure{status: 404, code: "ErrorItemNotFound"})
+	g.failNext("/messages/m08/attachments", failure{status: 404, code: "ErrorItemNotFound"})
+	page, err := fetch(t, g, g.connector(), nil)
+	want := []string{"m01", "m02", "m04", "m05", "m06", "m07", "m09", "m10"}
+	if err != nil || !reflect.DeepEqual(graphIDs(page), want) {
+		t.Fatalf("ids %v err %v, want %v", graphIDs(page), err, want)
+	}
+}
+
+// A throttled hydration read ends the page with its Retry-After, as a
+// throttled delta read does.
+func TestAThrottledHydrationEndsThePageWithItsRetryAfter(t *testing.T) {
+	g := newFakeGraph(t)
+	hydrationPage(g)
+	g.failNext("/messages/m05/attachments", failure{status: 429, code: "TooManyRequests", retryAfter: "120"})
+	page, err := fetch(t, g, g.connector(), nil)
+	if e := typed(t, err); page != nil || e.Class != quivrplugin.ClassTransient || e.Code != "throttled" || e.RetryAfter != 120*time.Second {
+		t.Fatalf("page %v err %+v", page, e)
+	}
+}
+
+// The first failing read cancels the reads still in flight; the call returns
+// that error only after every worker has stopped.
+func TestTheFirstHydrationErrorCancelsTheOthersWithoutLeaks(t *testing.T) {
+	g := newFakeGraph(t)
+	hydrationPage(g)
+	g.failNext("/messages/m04/attachments", failure{status: 403, code: "ErrorAccessDenied"})
+	var active, started atomic.Int32
+	c := connectorVia(hydrateConcurrency, func(r *http.Request) (*http.Response, error) {
+		id, ok := hydration(r)
+		if !ok || id == "m04" {
+			return http.DefaultTransport.RoundTrip(r)
+		}
+		active.Add(1)
+		started.Add(1)
+		defer active.Add(-1)
+		<-r.Context().Done() // the other reads hang until cancelled
+		return nil, r.Context().Err()
+	})
+	done := make(chan error, 1)
+	go func() { _, err := fetch(t, g, c, nil); done <- err }()
+	select {
+	case err := <-done:
+		if e := typed(t, err); e.Class != quivrplugin.ClassAccess || e.Code != "mailbox_access_denied" {
+			t.Fatalf("got %+v, want the first error", e)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first error did not cancel the reads in flight")
+	}
+	if a, s := active.Load(), started.Load(); a != 0 || s >= pageSize-1 {
+		t.Fatalf("%d reads still running, %d started after the failure", a, s)
+	}
+}
+
+// A cancelled run stops every read and returns no partial page.
+func TestACancelledRunStopsEveryReadAndReturnsNoPage(t *testing.T) {
+	g := newFakeGraph(t)
+	hydrationPage(g)
+	var active atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := connectorVia(hydrateConcurrency, func(r *http.Request) (*http.Response, error) {
+		if _, ok := hydration(r); !ok {
+			return http.DefaultTransport.RoundTrip(r)
+		}
+		if active.Add(1) == hydrateConcurrency {
+			cancel() // every worker is busy: the caller gives up
+		}
+		defer active.Add(-1)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	var r quivrplugin.FetchRequest
+	request(t, &r, g, cfgJSON, secretJSON, nil, nil)
+	page, err := c.Fetch(ctx, &r)
+	if e := typed(t, err); page != nil || e.Class != quivrplugin.ClassTransient {
+		t.Fatalf("page %v err %+v", page, e)
+	}
+	if a := active.Load(); a != 0 {
+		t.Fatalf("%d reads outlived the call", a)
+	}
+}
+
+// Concurrent reads refused with 401 each renew the shared token, race-free.
+// A renewal is not coalesced across workers (auth.go): a read missing the
+// cache during another's renewal issues its own token, so the count is bounded
+// by the workers rather than exact.
+func TestConcurrentlyRefusedTokensAreRenewed(t *testing.T) {
+	g := newFakeGraph(t)
+	hydrationPage(g)
+	for _, id := range []string{"m02", "m05", "m09"} {
+		g.failNext("/messages/"+id+"/attachments", failure{status: 401, code: "InvalidAuthenticationToken"})
+	}
+	page, err := fetch(t, g, g.connector(), nil)
+	if tokens := g.observations().Tokens; err != nil || len(page.Items) != pageSize || tokens < 2 || tokens > 1+3*hydrateConcurrency {
+		t.Fatalf("items %d err %v tokens %d", len(page.Items), err, tokens)
+	}
+}
+
+// The default client pools connections for parallel hydration without
+// altering the process-wide transport.
+func TestTheDefaultClientPoolsConnectionsPerHost(t *testing.T) {
+	tr, ok := New(nil).client.Transport.(*http.Transport)
+	if !ok || tr == http.DefaultTransport || tr.MaxIdleConnsPerHost != maxIdleConnsPerHost || tr.Proxy == nil {
+		t.Fatalf("transport %#v", tr)
+	}
+	if http.DefaultTransport.(*http.Transport).MaxIdleConnsPerHost == maxIdleConnsPerHost {
+		t.Fatal("the shared default transport was modified")
+	}
+}
+
+// BenchmarkFetchHydration reads one full delta page (10 messages, each with
+// an attachment listing) through a TLS proxy adding a Graph-like round trip.
+// "before" is the sequential read over net/http's default pool; "after" is
+// the bounded parallel read over the pooled transport.
+func BenchmarkFetchHydration(b *testing.B) {
+	const rtt = 5 * time.Millisecond
+	graph := process.Start(b, "graph").URL
+	target, _ := url.Parse(graph)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	front := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/_fake/") {
+			time.Sleep(rtt)
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	b.Cleanup(front.Close)
+	control := func(path string, body map[string]any) {
+		body["mailbox"] = "monitoring@example.org"
+		raw, _ := json.Marshal(body)
+		resp, err := http.Post(graph+"/_fake/"+path, "application/json", strings.NewReader(string(raw)))
+		if err != nil || resp.StatusCode != 200 {
+			b.Fatalf("control %s: %v", path, err)
+		}
+		resp.Body.Close()
+	}
+	control("apps", map[string]any{"client_id": "11111111-1111-1111-1111-111111111111", "secret": "test-secret-not-real"})
+	control("mailbox", map[string]any{"page_size": pageSize})
+	for n := 1; n <= pageSize; n++ {
+		id := fmt.Sprintf("m%02d", n)
+		at := fileAttachment("a"+id, id+".pdf", "application/pdf", "%PDF "+id, 0)
+		control("messages", map[string]any{"message": map[string]any{"id": id, "internetMessageId": "<" + id + "@example.org>", "subject": id,
+			"body": map[string]any{"contentType": "text", "content": id}, "receivedDateTime": fmt.Sprintf("2026-09-28T10:%02d:00Z", n), "hasAttachments": true},
+			"attachments": []any{map[string]any{"meta": at.meta, "data_b64": base64.StdEncoding.EncodeToString([]byte(at.bytes))}}})
+	}
+	raw, _ := json.Marshal(map[string]any{"invocation_id": "inv", "contribution": "connector", "organization_id": "org_a",
+		"configuration": map[string]any{"login_endpoint": front.URL, "graph_endpoint": front.URL + "/v1.0"},
+		"connector":     map[string]any{"instance_id": "connector_1", "kind": Kind, "config": json.RawMessage(cfgJSON)},
+		"credential":    json.RawMessage(secretJSON), "checkpoint": nil, "now": now.Format(time.RFC3339), "page_in_run": 0, "reads_today": 0})
+	var req quivrplugin.FetchRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		b.Fatal(err)
+	}
+	base := front.Client().Transport.(*http.Transport)
+	for _, bc := range []struct {
+		name      string
+		hydrate   int
+		transport *http.Transport
+	}{
+		{"before", 1, base.Clone()},
+		{"after", hydrateConcurrency, pooledTransport(base)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			c := New(&http.Client{Timeout: 30 * time.Second, Transport: bc.transport})
+			c.hydrate = bc.hydrate
+			b.Cleanup(bc.transport.CloseIdleConnections)
+			for b.Loop() {
+				page, err := c.Fetch(context.Background(), &req)
+				if err != nil || len(page.Items) != pageSize {
+					b.Fatalf("page %v err %v", page, err)
+				}
+			}
+		})
 	}
 }

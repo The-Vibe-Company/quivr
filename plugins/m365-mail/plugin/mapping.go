@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -57,6 +58,74 @@ type attachment struct {
 	Size         int64  `json:"size"`
 	IsInline     bool   `json:"isInline"`
 	LastModified string `json:"lastModifiedDateTime"`
+}
+
+// items hydrates a delta page's entries with at most limit entries read
+// concurrently and returns the kept items in page order. The first error
+// cancels the reads still in flight and is returned once every worker has
+// stopped, so no goroutine outlives the call.
+func (s session) items(ctx context.Context, raws []json.RawMessage, limit int) ([]quivrplugin.Item, error) {
+	if limit <= 1 || len(raws) <= 1 {
+		var out []quivrplugin.Item
+		for _, raw := range raws {
+			item, ok, err := s.item(ctx, raw)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				out = append(out, item)
+			}
+		}
+		return out, nil
+	}
+	type slot struct {
+		item quivrplugin.Item
+		ok   bool
+	}
+	slots := make([]slot, len(raws))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg    sync.WaitGroup
+		once  sync.Once
+		first error
+	)
+	sem := make(chan struct{}, min(limit, len(raws)))
+	started := 0
+	for i, raw := range raws {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		started++
+		wg.Go(func() {
+			defer func() { <-sem }()
+			item, ok, err := s.item(ctx, raw)
+			if err != nil {
+				once.Do(func() { first = err; cancel() })
+				return
+			}
+			slots[i] = slot{item: item, ok: ok}
+		})
+	}
+	wg.Wait()
+	if first != nil {
+		return nil, first
+	}
+	if started < len(raws) {
+		// The caller gave up before every entry was read: never a partial page.
+		return nil, transientError("source_unavailable")
+	}
+	var out []quivrplugin.Item
+	for _, sl := range slots {
+		if sl.ok {
+			out = append(out, sl.item)
+		}
+	}
+	return out, nil
 }
 
 // item turns one delta entry into an item. Removed entries (deleted or moved

@@ -33,6 +33,15 @@ const MaxAttachmentBytes int64 = 25 << 20
 // pageSize bounds messages per delta page (and memory per page).
 const pageSize = 10
 
+// hydrateConcurrency bounds the per-message Graph reads (full re-read,
+// attachment listing) in flight while one delta page is hydrated.
+const hydrateConcurrency = 8
+
+// maxIdleConnsPerHost keeps an idle connection for every concurrent
+// hydration plus the delta and token calls, so parallel reads reuse their
+// TCP/TLS sessions instead of churning past net/http's default of 2.
+const maxIdleConnsPerHost = 16
+
 // Mail implements the m365_mail kind. It keeps access tokens in process
 // memory only; everything else comes with each request.
 type Mail struct {
@@ -40,14 +49,31 @@ type Mail struct {
 	tokens *tokenCache
 	// Sleep waits between in-run retries; tests replace it.
 	Sleep func(context.Context, time.Duration) error
+	// hydrate bounds concurrent per-message reads; 1 reads them in sequence.
+	hydrate int
 }
 
-// New returns the connector (a default HTTP client when nil).
+// New returns the connector (a default HTTP client, pooling connections for
+// parallel hydration, when nil).
 func New(client *http.Client) *Mail {
 	if client == nil {
 		client = &http.Client{Timeout: 2 * time.Minute}
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			client.Transport = pooledTransport(base)
+		}
 	}
-	return &Mail{client: client, tokens: newTokenCache(), Sleep: sleep}
+	return &Mail{client: client, tokens: newTokenCache(), Sleep: sleep, hydrate: hydrateConcurrency}
+}
+
+// pooledTransport clones base (proxy, TLS and timeout settings included) with
+// enough idle connections per host for parallel hydration.
+func pooledTransport(base *http.Transport) *http.Transport {
+	t := base.Clone()
+	t.MaxIdleConnsPerHost = maxIdleConnsPerHost
+	if t.MaxIdleConns != 0 && t.MaxIdleConns < maxIdleConnsPerHost {
+		t.MaxIdleConns = maxIdleConnsPerHost
+	}
+	return t
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -195,14 +221,8 @@ func (m *Mail) Fetch(ctx context.Context, r *quivrplugin.FetchRequest) (*quivrpl
 		return nil, sourceError("invalid_delta_response")
 	}
 	out := &quivrplugin.Page{More: page.Next != ""}
-	for _, raw := range page.Value {
-		item, ok, err := s.item(ctx, raw)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			out.Items = append(out.Items, item)
-		}
+	if out.Items, err = s.items(ctx, page.Value, m.hydrate); err != nil {
+		return nil, err
 	}
 	cp.Link = page.Delta
 	if page.Next != "" {
