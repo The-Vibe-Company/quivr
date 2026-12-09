@@ -117,6 +117,7 @@ exit 2
                         build_failed.set()
                         raise subprocess.CalledProcessError(19, command)
                 case ['syft', _, '--output']:
+                    self.assertEqual(kwargs['env']['SYFT_GOLANG_CAPTURE_SYMBOLS'], 'all')
                     scan_commands.append(command)
                     for output in command[3::2]:
                         Path(output.split('=', 1)[1]).write_text('{}')

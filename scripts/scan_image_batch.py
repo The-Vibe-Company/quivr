@@ -65,9 +65,10 @@ def scan(image, slug, tag, revision, release_inputs, evidence):
         if len(digests) != 1:
             raise RuntimeError(f'expected one registry digest for {tag}, found {len(digests)}')
         digest, = digests
+        # Match Grype's inline Go symbol capture so SBOM scans retain function-level matching.
         subprocess.run([
             'syft', f'registry:{digest}', '--output', f'spdx-json={sbom}', '--output', f'syft-json={syft_sbom}',
-        ], check=True)
+        ], env=dict(os.environ, SYFT_GOLANG_CAPTURE_SYMBOLS='all'), check=True)
         subprocess.run(['bash', ROOT / 'scripts/scan_image.sh', f'sbom:{syft_sbom}'], cwd=workdir, check=True)
         subprocess.run(['timeout', '--kill-after=5s', '15s', 'cosign', 'generate-key-pair',
                         '--timeout', '10s', '--output-key-prefix', key], check=True)
