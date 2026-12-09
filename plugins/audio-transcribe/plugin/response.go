@@ -104,9 +104,15 @@ func detectedLanguage(value string) string {
 }
 
 func normalizeText(value string) string {
-	return strings.Join(strings.FieldsFunc(strings.ToValidUTF8(value, "�"), func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}), " ")
+	separator := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }
+	space := true
+	for _, r := range value {
+		if r == utf8.RuneError || r == ' ' && space || r != ' ' && separator(r) {
+			return strings.Join(strings.FieldsFunc(strings.ToValidUTF8(value, "�"), separator), " ")
+		}
+		space = r == ' '
+	}
+	return strings.TrimSuffix(value, " ")
 }
 
 func limitRunes(value string, limit int) string {

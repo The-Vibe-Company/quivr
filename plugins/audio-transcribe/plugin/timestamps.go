@@ -44,6 +44,7 @@ func packTimestamps(parts []bodyPart, timestamps []positionedTimestamp, groupWor
 	var pending timestampSegment
 	var pendingWord bool
 	part, byteOffset, runeOffset, groupStart := 0, 0, 0, 0
+	partKey := bodyKey(part)
 	used := 1 // Array brackets minus the trailing comma counted by flush.
 	flush := func() bool {
 		if pending.Text == "" {
@@ -59,12 +60,16 @@ func packTimestamps(parts []bodyPart, timestamps []positionedTimestamp, groupWor
 	}
 
 	for _, timestamp := range timestamps {
+		previousPart := part
 		for part < len(parts) && timestamp.byteStart >= parts[part].byteStart+len(parts[part].text) {
 			part++
 			byteOffset, runeOffset = 0, 0
 		}
 		if part == len(parts) {
 			break
+		}
+		if part != previousPart {
+			partKey = bodyKey(part)
 		}
 		body := parts[part].text
 		offset := timestamp.byteStart - parts[part].byteStart
@@ -74,7 +79,7 @@ func packTimestamps(parts []bodyPart, timestamps []positionedTimestamp, groupWor
 		}
 
 		segment := timestamp.timestampSegment
-		segment.PartKey = bodyKey(part)
+		segment.PartKey = partKey
 		gap := body[byteOffset:offset]
 		segment.StartRune = runeOffset + utf8.RuneCountInString(gap)
 		segment.EndRune = segment.StartRune + utf8.RuneCountInString(segment.Text)

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -116,11 +117,29 @@ func TestRetriesUnavailableTranscription(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
+			var first struct {
+				sync.Mutex
+				body        []byte
+				contentType string
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
-				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
 					t.Error(err)
 				}
+				if r.ContentLength != int64(len(body)) || len(r.TransferEncoding) != 0 {
+					t.Errorf("multipart upload framing: Content-Length=%d, streamed %d bytes, Transfer-Encoding=%v",
+						r.ContentLength, len(body), r.TransferEncoding)
+				}
+				contentType := r.Header.Get("Content-Type")
+				first.Lock()
+				if first.body == nil {
+					first.body, first.contentType = body, contentType
+				} else if !bytes.Equal(first.body, body) || first.contentType != contentType {
+					t.Error("retry changed the multipart body or its Content-Type")
+				}
+				first.Unlock()
 				if tc.retryAfter != "" {
 					w.Header().Set("Retry-After", tc.retryAfter)
 				}
