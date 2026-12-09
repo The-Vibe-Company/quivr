@@ -692,8 +692,8 @@ class CoreEntrypointTest(unittest.TestCase):
         for pin in pins:
             source = pathlib.PurePosixPath(pin['manifest']).relative_to('/app')
             if (ROOT / source.parent / 'go.mod').exists():
-                # Go connector plugins: the connectors stage builds every plugins/<id> with a go.mod.
-                self.assertIn('COPY plugins ./plugins', dockerfile)
+                # Go connector plugins: the connectors stage copies each plugins/<id> with a go.mod.
+                self.assertIn(f'COPY {source.parent} ./{source.parent}', dockerfile)
             else:
                 self.assertIn(f'COPY {source.parent} /app/{source.parent}', dockerfile)
             ids.add(re.search(r'^id: (\S+)$', (ROOT / source).read_text(), re.M).group(1))

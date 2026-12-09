@@ -17,7 +17,8 @@ ENV GOPROXY=file:///release-go GOSUMDB=off GOTOOLCHAIN=local
 FROM go-${QUIVR_INPUTS} AS build
 WORKDIR /app
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 COPY contracts ./contracts
 COPY migrations ./migrations
 COPY client ./client
@@ -25,7 +26,9 @@ COPY cmd ./cmd
 COPY internal ./internal
 ARG VERSION=dev
 ARG REVISION=unknown
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/The-Vibe-Company/quivr/internal/buildinfo.Version=${VERSION} -X github.com/The-Vibe-Company/quivr/internal/buildinfo.Revision=${REVISION}" -o /quivr ./cmd/quivr
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/The-Vibe-Company/quivr/internal/buildinfo.Version=${VERSION} -X github.com/The-Vibe-Company/quivr/internal/buildinfo.Revision=${REVISION}" -o /quivr ./cmd/quivr
 
 # First-party Go plugins built as a stripped (-s -w) multi-call binary with
 # /usr/local/bin/quivr-<id> symlinks (core-entrypoint.py CONNECTORS). Every
@@ -47,9 +50,22 @@ COPY plugins/object-storage-prefix/go.mod plugins/object-storage-prefix/go.sum .
 COPY plugins/rss/go.mod plugins/rss/go.sum ./plugins/rss/
 COPY plugins/multimodal-embed/go.mod plugins/multimodal-embed/go.sum ./plugins/multimodal-embed/
 COPY plugins/x-list/go.mod plugins/x-list/go.sum ./plugins/x-list/
-RUN cd deploy/plugins && go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd deploy/plugins && go mod download
 COPY sdks/go ./sdks/go
-COPY plugins ./plugins
+COPY plugins/audio-transcribe ./plugins/audio-transcribe
+COPY plugins/core-ingest ./plugins/core-ingest
+COPY plugins/core-retrieve ./plugins/core-retrieve
+COPY plugins/crossmodal-image ./plugins/crossmodal-image
+COPY plugins/http-rerank ./plugins/http-rerank
+COPY plugins/image-metadata ./plugins/image-metadata
+COPY plugins/m365-mail ./plugins/m365-mail
+COPY plugins/multimodal-embed ./plugins/multimodal-embed
+COPY plugins/newsroom-retrieve ./plugins/newsroom-retrieve
+COPY plugins/object-storage-archive ./plugins/object-storage-archive
+COPY plugins/object-storage-prefix ./plugins/object-storage-prefix
+COPY plugins/rss ./plugins/rss
+COPY plugins/x-list ./plugins/x-list
 COPY deploy/plugins ./deploy/plugins
 RUN mkdir -p /out/manifests \
  && for mod in plugins/*/go.mod; do \
@@ -59,7 +75,9 @@ RUN mkdir -p /out/manifests \
     done
 
 FROM connectors AS connectors-core
-RUN mkdir -p /out/bin \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/bin \
  && (cd deploy/plugins && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/bin/quivr-plugins ./cmd/quivr-plugins) \
  && ids="$(/out/bin/quivr-plugins --list)" \
  && for id in $ids; do \
@@ -67,7 +85,9 @@ RUN mkdir -p /out/bin \
     done
 
 FROM connectors AS connectors-api
-RUN mkdir -p /out/bin \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/bin \
  && (cd deploy/plugins && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/bin/quivr-plugins ./cmd/quivr-plugins-api) \
  && ids="$(/out/bin/quivr-plugins --list)" \
  && for id in $ids; do \
@@ -75,7 +95,9 @@ RUN mkdir -p /out/bin \
     done
 
 FROM connectors AS connectors-worker
-RUN mkdir -p /out/bin \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/bin \
  && (cd deploy/plugins && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/bin/quivr-plugins ./cmd/quivr-plugins-worker) \
  && ids="$(/out/bin/quivr-plugins --list)" \
  && for id in $ids; do \
@@ -84,6 +106,7 @@ RUN mkdir -p /out/bin \
 
 # The pinned tokenizer the core.ingest plugin runs (core-entrypoint.py CONNECTORS).
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS tokenizer-online
+ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 
 FROM tokenizer-online AS tokenizer-offline
@@ -97,10 +120,12 @@ COPY plugins/core-ingest/profile.json ./plugins/core-ingest/profile.json
 COPY scripts/prepare_tokenizer.py scripts/ci_fetch.py ./scripts/
 ARG QUIVR_INPUTS
 COPY third_party/query-encoder/model-lock.json ./third_party/query-encoder/model-lock.json
-RUN set -eu; \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eu; \
     offline=''; if [ "$QUIVR_INPUTS" = offline ]; then offline=--offline; fi; \
     python scripts/prepare_tokenizer.py $offline \
- && python scripts/prepare_tokenizer.py --gemma $offline
+ && python scripts/prepare_tokenizer.py --gemma $offline \
+ && .scratch/tokenizer/venv/bin/pip uninstall -y pip setuptools wheel
 COPY third_party/tokenizer/LICENSE.tokenizers third_party/tokenizer/NOTICE.md ./third_party/tokenizer/
 
 # Optional offline text runtime (API only). The default image contains neither
@@ -110,20 +135,23 @@ COPY third_party/tokenizer/LICENSE.tokenizers third_party/tokenizer/NOTICE.md ./
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS query-encoder
 ARG QUIVR_BUILD_LOCAL_QUERY_ENCODER=0
 ARG QUIVR_QUERY_ENCODER_BACKEND=onnx
+ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 COPY third_party/query-encoder/requirements.txt ./third_party/query-encoder/requirements.txt
 COPY third_party/query-encoder/requirements-pytorch.txt ./third_party/query-encoder/requirements-pytorch.txt
-RUN mkdir -p /opt/query-encoder/model /opt/query-encoder/venv \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    mkdir -p /opt/query-encoder/model /opt/query-encoder/venv \
  && case "$QUIVR_BUILD_LOCAL_QUERY_ENCODER" in \
       0) ;; \
       1) python -m venv /opt/query-encoder/venv \
          && case "$QUIVR_QUERY_ENCODER_BACKEND" in \
-              onnx) /opt/query-encoder/venv/bin/pip install --no-cache-dir --disable-pip-version-check \
+              onnx) /opt/query-encoder/venv/bin/pip install --disable-pip-version-check \
                       --only-binary=:all: --no-deps --require-hashes -r third_party/query-encoder/requirements.txt ;; \
-              pytorch) /opt/query-encoder/venv/bin/pip install --no-cache-dir --disable-pip-version-check \
+              pytorch) /opt/query-encoder/venv/bin/pip install --disable-pip-version-check \
                          --require-hashes -r third_party/query-encoder/requirements-pytorch.txt ;; \
               *) echo 'QUIVR_QUERY_ENCODER_BACKEND must be onnx or pytorch' >&2; exit 1 ;; \
-            esac ;; \
+            esac \
+         && /opt/query-encoder/venv/bin/pip uninstall -y pip setuptools wheel ;; \
       *) echo 'QUIVR_BUILD_LOCAL_QUERY_ENCODER must be 0 or 1' >&2; exit 1 ;; \
     esac
 COPY third_party/query-encoder/model-lock.json ./third_party/query-encoder/model-lock.json
@@ -146,60 +174,85 @@ COPY third_party/query-encoder/LICENSE.apache-2.0 third_party/query-encoder/MODE
 # editable mode at the path the final image keeps; unrun roles keep manifests only so
 # api and worker still reconcile identical startup pins.
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS plugins
+ENV PYTHONDONTWRITEBYTECODE=1
 COPY contracts/http/v0/checks/requirements.txt /tmp/constraints.txt
 COPY sdks/python/pyproject.toml /tmp/sdk/pyproject.toml
 COPY plugins/alerts/pyproject.toml /app/plugins/alerts/pyproject.toml
 COPY plugins/pdf-text/pyproject.toml /app/plugins/pdf-text/pyproject.toml
 COPY plugins/newsml-g2/pyproject.toml /app/plugins/newsml-g2/pyproject.toml
 COPY plugins/jev-rerank/pyproject.toml /app/plugins/jev-rerank/pyproject.toml
-RUN python -m venv /opt/quivr-plugins \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m venv /opt/quivr-plugins \
  && python -c "import pathlib, tomllib; deps = [d for p in ('/tmp/sdk', '/app/plugins/alerts', '/app/plugins/pdf-text', '/app/plugins/newsml-g2', '/app/plugins/jev-rerank') for d in tomllib.loads((pathlib.Path(p)/'pyproject.toml').read_text())['project'].get('dependencies', []) if not d.lower().startswith('quivr-plugin-sdk')]; pathlib.Path('/tmp/deps.txt').write_text('\n'.join(deps) + '\n')" \
- && /opt/quivr-plugins/bin/pip install --no-cache-dir --disable-pip-version-check -c /tmp/constraints.txt -r /tmp/deps.txt
+ && /opt/quivr-plugins/bin/pip install --disable-pip-version-check -c /tmp/constraints.txt -r /tmp/deps.txt
 COPY sdks/python /tmp/sdk
 COPY plugins/alerts /app/plugins/alerts
 COPY plugins/pdf-text /app/plugins/pdf-text
 COPY plugins/newsml-g2 /app/plugins/newsml-g2
 COPY plugins/jev-rerank /app/plugins/jev-rerank
-RUN /opt/quivr-plugins/bin/pip install --no-cache-dir --disable-pip-version-check -c /tmp/constraints.txt \
-    /tmp/sdk -e /app/plugins/alerts -e /app/plugins/pdf-text -e /app/plugins/newsml-g2 -e /app/plugins/jev-rerank
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/quivr-plugins/bin/pip install --disable-pip-version-check -c /tmp/constraints.txt \
+    /tmp/sdk -e /app/plugins/alerts -e /app/plugins/pdf-text -e /app/plugins/newsml-g2 -e /app/plugins/jev-rerank \
+ && /opt/quivr-plugins/bin/pip uninstall -y pip setuptools wheel
 
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS plugins-api
+ENV PYTHONDONTWRITEBYTECODE=1
 COPY contracts/http/v0/checks/requirements.txt /tmp/constraints.txt
 COPY sdks/python/pyproject.toml /tmp/sdk/pyproject.toml
 COPY plugins/alerts/pyproject.toml /app/plugins/alerts/pyproject.toml
 COPY plugins/jev-rerank/pyproject.toml /app/plugins/jev-rerank/pyproject.toml
-RUN python -m venv /opt/quivr-plugins \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m venv /opt/quivr-plugins \
  && python -c "import pathlib, tomllib; deps = [d for p in ('/tmp/sdk', '/app/plugins/alerts', '/app/plugins/jev-rerank') for d in tomllib.loads((pathlib.Path(p)/'pyproject.toml').read_text())['project'].get('dependencies', []) if not d.lower().startswith('quivr-plugin-sdk')]; pathlib.Path('/tmp/deps.txt').write_text('\n'.join(deps) + '\n')" \
- && /opt/quivr-plugins/bin/pip install --no-cache-dir --disable-pip-version-check -c /tmp/constraints.txt -r /tmp/deps.txt
+ && /opt/quivr-plugins/bin/pip install --disable-pip-version-check -c /tmp/constraints.txt -r /tmp/deps.txt
 COPY sdks/python /tmp/sdk
 COPY plugins/alerts /app/plugins/alerts
 COPY plugins/jev-rerank /app/plugins/jev-rerank
-RUN /opt/quivr-plugins/bin/pip install --no-cache-dir --disable-pip-version-check -c /tmp/constraints.txt \
-    /tmp/sdk -e /app/plugins/alerts -e /app/plugins/jev-rerank
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/quivr-plugins/bin/pip install --disable-pip-version-check -c /tmp/constraints.txt \
+    /tmp/sdk -e /app/plugins/alerts -e /app/plugins/jev-rerank \
+ && /opt/quivr-plugins/bin/pip uninstall -y pip setuptools wheel
 COPY plugins/pdf-text/quivr-plugin.yaml /app/plugins/pdf-text/quivr-plugin.yaml
 COPY plugins/newsml-g2/quivr-plugin.yaml /app/plugins/newsml-g2/quivr-plugin.yaml
 
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS plugins-worker
+ENV PYTHONDONTWRITEBYTECODE=1
 COPY contracts/http/v0/checks/requirements.txt /tmp/constraints.txt
 COPY sdks/python/pyproject.toml /tmp/sdk/pyproject.toml
 COPY plugins/alerts/pyproject.toml /app/plugins/alerts/pyproject.toml
 COPY plugins/pdf-text/pyproject.toml /app/plugins/pdf-text/pyproject.toml
 COPY plugins/newsml-g2/pyproject.toml /app/plugins/newsml-g2/pyproject.toml
-RUN python -m venv /opt/quivr-plugins \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m venv /opt/quivr-plugins \
  && python -c "import pathlib, tomllib; deps = [d for p in ('/tmp/sdk', '/app/plugins/alerts', '/app/plugins/pdf-text', '/app/plugins/newsml-g2') for d in tomllib.loads((pathlib.Path(p)/'pyproject.toml').read_text())['project'].get('dependencies', []) if not d.lower().startswith('quivr-plugin-sdk')]; pathlib.Path('/tmp/deps.txt').write_text('\n'.join(deps) + '\n')" \
- && /opt/quivr-plugins/bin/pip install --no-cache-dir --disable-pip-version-check -c /tmp/constraints.txt -r /tmp/deps.txt
+ && /opt/quivr-plugins/bin/pip install --disable-pip-version-check -c /tmp/constraints.txt -r /tmp/deps.txt
 COPY sdks/python /tmp/sdk
 COPY plugins/alerts /app/plugins/alerts
 COPY plugins/pdf-text /app/plugins/pdf-text
 COPY plugins/newsml-g2 /app/plugins/newsml-g2
-RUN /opt/quivr-plugins/bin/pip install --no-cache-dir --disable-pip-version-check -c /tmp/constraints.txt \
-    /tmp/sdk -e /app/plugins/alerts -e /app/plugins/pdf-text -e /app/plugins/newsml-g2
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/quivr-plugins/bin/pip install --disable-pip-version-check -c /tmp/constraints.txt \
+    /tmp/sdk -e /app/plugins/alerts -e /app/plugins/pdf-text -e /app/plugins/newsml-g2 \
+ && /opt/quivr-plugins/bin/pip uninstall -y pip setuptools wheel
 COPY plugins/jev-rerank/quivr-plugin.yaml /app/plugins/jev-rerank/quivr-plugin.yaml
 
+# The interpreter is required at runtime; package installers and headers are not.
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS runtime-base
+# Keep /var/lib/dpkg intact so Syft/Grype can still scan OS packages.
+RUN rm -rf /var/lib/apt/lists/* \
+      /usr/local/lib/python3.12/site-packages/pip* \
+      /usr/local/lib/python3.12/site-packages/setuptools* \
+      /usr/local/lib/python3.12/site-packages/pkg_resources* \
+      /usr/local/lib/python3.12/site-packages/wheel* \
+      /usr/local/bin/pip* /usr/local/bin/python*-config \
+      /usr/local/lib/python3.12/ensurepip /usr/local/lib/python3.12/config-* \
+      /usr/local/lib/pkgconfig /usr/local/include /root/.cache \
+      /usr/bin/apt* /usr/bin/dpkg* /usr/sbin/dpkg* /usr/lib/apt
+ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 COPY third_party/french-light /usr/share/quivr/notices/french-light
-COPY --from=tokenizer /app /app
+COPY --from=tokenizer /app/.scratch/tokenizer /app/.scratch/tokenizer
+COPY --from=tokenizer /app/third_party/tokenizer /app/third_party/tokenizer
 COPY --from=connectors /out/manifests/ /app/plugins/
 COPY deploy/railway/core-entrypoint.py /app/core-entrypoint.py
 USER 10001:10001
