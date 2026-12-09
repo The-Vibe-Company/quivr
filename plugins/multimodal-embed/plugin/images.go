@@ -579,6 +579,12 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		}
 	}
 	i.images.beginPreparation(preparing)
+	finished := false
+	defer func() {
+		if !finished {
+			i.images.finishPreparation(preparing)
+		}
+	}()
 	rawBlobs := map[string][]byte{}
 	decodedBlobs := map[string]decodedImage{}
 	warned := map[string]bool{}
@@ -701,6 +707,7 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		}
 	}
 	i.images.finishPreparation(preparing)
+	finished = true
 
 	// Keep every completed request for a retry, then report the first failure.
 	var firstErr error

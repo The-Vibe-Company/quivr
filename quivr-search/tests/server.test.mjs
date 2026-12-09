@@ -3165,6 +3165,76 @@ test("part content proxy forwards one byte range of an original as 206 and audio
   assert.equal(records.length, 6);
 });
 
+test("a preview request starts a fresh engine read while an abandoned read unwinds", () => {
+  execFileSync(process.execPath, ["--input-type=module", "--eval", `
+    import assert from "node:assert/strict";
+    import { EventEmitter, once } from "node:events";
+    import http from "node:http";
+    import { Readable } from "node:stream";
+    import { mock } from "node:test";
+
+    const started = Promise.withResolvers();
+    const aborted = Promise.withResolvers();
+    let abandoned;
+    let previewReads = 0;
+    mock.method(http, "request", (url, { method, signal }, receive) => {
+      const request = new EventEmitter();
+      request.end = () => {
+        const preview = url.pathname.endsWith("/content");
+        if (preview && ++previewReads === 1) {
+          abandoned = request;
+          // Hold the transport's error until after the replacement answers.
+          signal.addEventListener("abort", aborted.resolve, { once: true });
+          started.resolve();
+          return;
+        }
+        const corpus = { corpus_id: "demo", effective_retrieval: { fields: [] } };
+        const data = url.pathname.startsWith("/v0/corpora") ? corpus : { source: { corpus_id: "demo" } };
+        receive(Object.assign(Readable.from([Buffer.from(preview ? "image bytes" : JSON.stringify(data))]), {
+          statusCode: method === "POST" ? 201 : 200,
+          headers: preview ? { "content-type": "image/jpeg", etag: '"photo"' } : { "content-type": "application/json" },
+        }));
+      };
+      return request;
+    });
+    let server;
+    const listen = http.Server.prototype.listen;
+    mock.method(http.Server.prototype, "listen", function (...args) {
+      server = this;
+      return listen.apply(this, args);
+    });
+    await import("./server.mjs");
+    if (!server.listening) await once(server, "listening");
+    try {
+      const url = "http://127.0.0.1:" + server.address().port
+        + "/demo/explore/records/photo/versions/v1/parts/image/content?variant=preview";
+      const leaving = new AbortController();
+      const first = assert.rejects(fetch(url, { signal: leaving.signal }), { name: "AbortError" });
+      await started.promise;
+      leaving.abort();
+      await Promise.all([first, aborted.promise]);
+
+      const replacement = await fetch(url, { signal: AbortSignal.timeout(2000) });
+      assert.equal(replacement.status, 200);
+      assert.equal(await replacement.text(), "image bytes");
+      assert.equal(previewReads, 2);
+    } finally {
+      abandoned?.emit("error", new Error("abandoned preview cancelled"));
+      server.closeAllConnections();
+      server.close();
+    }
+  `], {
+    cwd: new URL("../", import.meta.url),
+    env: {
+      HOST: "127.0.0.1",
+      PORT: "0",
+      QUIVR_API_URL: "http://127.0.0.1:1",
+      QUIVR_API_KEY: "fixture-server-key",
+    },
+    timeout: 5000,
+  });
+});
+
 // Image previews (OpenBoard #33496): concurrent requests share one engine read,
 // the bytes are kept within strict caps, and every use is still revalidated by
 // the engine behind the session and corpus gates.

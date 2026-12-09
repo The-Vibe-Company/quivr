@@ -763,6 +763,64 @@ func TestRollbackRestoresThePreviousPlan(t *testing.T) {
 	}
 }
 
+func TestPinWorksReadsConcurrentFirstPin(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pool := postgres.MigratedAdapterPool(t, ctx)
+	store := postgres.PluginStore{Pool: pool}
+	if _, err := pool.Exec(ctx, `INSERT INTO pipeline_plans(id) VALUES ('plan_first'), ('plan_other')`); err != nil {
+		t.Fatal(err)
+	}
+	winner, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer winner.Rollback(ctx)
+	var winnerPID int32
+	if err := winner.QueryRow(ctx, `INSERT INTO pipeline_plan_work(kind, organization, work_id, plan_id, stopped_at)
+ VALUES ('ingestion', 'org_a', 'shared', 'plan_first', now()) RETURNING pg_backend_pid()`).Scan(&winnerPID); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		plans []plugins.WorkPlan
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		plans, err := store.PinWorks(ctx, plugins.WorkIngestion, []string{"org_a", "org_a", "org_a"},
+			[]string{"shared", "new", "shared"}, "plan_other")
+		done <- result{plans, err}
+	}()
+	// Wait for the conflicting insert to take its snapshot and block on
+	// the uncommitted winner before making that row visible.
+	for {
+		select {
+		case out := <-done:
+			t.Fatalf("contending PinWorks returned before the winner committed: %+v (%v)", out.plans, out.err)
+		default:
+		}
+		var waiting bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+ WHERE datname=current_database() AND wait_event='transactionid' AND $1=ANY(pg_blocking_pids(pid)))`, winnerPID).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+	}
+	if err := winner.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	out := <-done
+	want := []plugins.WorkPlan{{Plan: "plan_first", Stopped: true}, {Plan: "plan_other"}, {Plan: "plan_first", Stopped: true}}
+	if out.err != nil || !reflect.DeepEqual(out.plans, want) {
+		t.Fatalf("contending PinWorks returned %+v (%v), want %+v", out.plans, out.err, want)
+	}
+}
+
 func TestPinWorksRefreshesOnlyExpiredConnectorRuns(t *testing.T) {
 	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
