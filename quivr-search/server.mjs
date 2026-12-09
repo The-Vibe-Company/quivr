@@ -529,7 +529,8 @@ async function uploadBlob(spec, req, url, demoCorpus, signal) {
 
   const chunks = [];
   let size = 0;
-  for await (const chunk of req) {
+  // Keep the socket writable if the streamed upload exceeds the cap.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
     if (size > spec.maxBytes)
       throw fail(413, spec.tooLarge);
@@ -864,6 +865,7 @@ async function send(res, status, data, headers = {}) {
     "Cache-Control": "no-store",
     ...headers,
   };
+  if (status === 413) head.Connection ??= "close";
   const spent = coreTime.getStore();
   // The engine's phases, when it sent any, then the facade's own core time.
   if (spent?.calls)

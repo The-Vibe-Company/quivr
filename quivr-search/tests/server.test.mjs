@@ -2539,6 +2539,49 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
   assert.equal(redirectHit, false, "PUT redirect target must never be requested");
 });
 
+function uploadResponse(base, path, headers, body) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let status;
+    const framing = headers["Content-Length"] ?? headers["Transfer-Encoding"];
+    const request = http.request(new URL(path, base), {
+      method: "POST",
+      headers: { Origin: base, Connection: "close", ...headers },
+    }, (response) => {
+      status = response.statusCode;
+      response.setEncoding("utf8");
+      let data = "";
+      response.on("data", (chunk) => { data += chunk; });
+      response.once("error", (error) => fail("response error", error));
+      response.once("end", () => {
+        if (settled) return;
+        cleanup();
+        resolve({ status, headers: response.headers, data });
+      });
+    });
+    const timer = setTimeout(() => fail("timed out after 10 seconds"), 10_000).unref();
+    function cleanup() {
+      settled = true;
+      clearTimeout(timer);
+      request.destroy();
+    }
+    function fail(reason, cause) {
+      if (settled) return;
+      cleanup();
+      const phase = status === undefined ? "before response headers" : `after HTTP ${status} headers`;
+      const detail = cause ? `: ${cause.message}` : "";
+      reject(new Error(`POST ${path} (${framing}) ${reason} ${phase}${detail}`, { cause }));
+    }
+    request.once("error", (error) => fail("request error", error));
+    request.once("close", () => fail("connection closed before the response ended"));
+    request.flushHeaders();
+    // Declared lengths need no payload. For chunked uploads, send only
+    // enough bytes to cross the limit and wait for rejection before cleanup.
+    if (body === undefined) request.end();
+    else request.write(body);
+  });
+}
+
 test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size cap", async (t) => {
   const corePaths = [];
   const upstream = http.createServer((req, res) => {
@@ -2647,32 +2690,17 @@ test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size
   // Oversized (> 10 MiB) rejected with 413 (via Content-Length and via streamed chunks).
   const oversized = Buffer.alloc(10 * 1024 * 1024 + 1);
   SAMPLE_PNG.copy(oversized, 0);
-  const { port } = new URL(base);
-  const statusFromOversized = (chunked) =>
-    new Promise((resolve, reject) => {
-      const headers = {
-        Origin: base,
-        Cookie: cookie,
-        "Content-Type": "image/png",
-        Connection: "close",
-        ...(chunked ? { "Transfer-Encoding": "chunked" } : { "Content-Length": String(oversized.length) }),
-      };
-      const req = http.request(
-        { host: "127.0.0.1", port, method: "POST", path: "/demo/uploads/image", headers },
-        (res) => {
-          res.once("end", () => resolve(res.statusCode));
-          res.once("error", reject);
-          res.resume();
-        },
-      );
-      req.on("error", (err) => {
-        // Server may close socket right after writing 413 while client still pushes 10 MiB.
-        if (err.code !== "EPIPE" && err.code !== "ECONNRESET") reject(err);
-      });
-      req.end(oversized);
-    });
-  assert.equal(await statusFromOversized(false), 413, "Content-Length > 10 MiB");
-  assert.equal(await statusFromOversized(true), 413, "Streamed > 10 MiB");
+  const imageHeaders = { Cookie: cookie, "Content-Type": "image/png" };
+  const declared = await uploadResponse(base, "/demo/uploads/image", {
+    ...imageHeaders,
+    "Content-Length": String(oversized.length),
+  });
+  assert.equal(declared.status, 413, "Content-Length > 10 MiB");
+  const streamed = await uploadResponse(base, "/demo/uploads/image", {
+    ...imageHeaders,
+    "Transfer-Encoding": "chunked",
+  }, oversized);
+  assert.equal(streamed.status, 413, "Streamed > 10 MiB");
 
   // Zero /v0/uploads or /v0/records calls may have reached core.
   assert.deepEqual(
@@ -2987,6 +3015,7 @@ test("part content proxy forwards one byte range of an original as 206 and audio
   const beyond = await fetch(original, { headers: { Range: "bytes=5000-" } });
   assert.equal(beyond.status, 416);
   assert.equal(beyond.headers.get("content-range"), "bytes */1000");
+  await beyond.arrayBuffer();
 
   // Several ranges, or a range on a derivative, are not forwarded.
   const many = await fetch(original, { headers: { Range: "bytes=0-1,5-6" } });
@@ -3006,6 +3035,11 @@ test("part content proxy forwards one byte range of an original as 206 and audio
       headers: { Origin: base, "Content-Type": type },
       body: bytes,
     });
+  const uploadStatus = async (type, bytes, query) => {
+    const res = await upload(type, bytes, query);
+    await res.arrayBuffer();
+    return res.status;
+  };
   const ok = await upload("audio/wav", wav);
   assert.equal(ok.status, 202);
   assert.equal((await ok.json()).record_id, "rec_new");
@@ -3016,9 +3050,9 @@ test("part content proxy forwards one byte range of an original as 206 and audio
 
   // MP3 bytes declared as WAV, an image type, and a query upload are refused before any engine call.
   const mp3 = Buffer.concat([Buffer.from("ID3"), Buffer.from([3, 0, 0, 0, 0, 0, 0]), Buffer.alloc(16)]);
-  assert.equal((await upload("audio/wav", mp3)).status, 415);
-  assert.equal((await upload("image/png", wav)).status, 415);
-  assert.equal((await upload("audio/wav", wav, "&mode=query")).status, 400);
+  assert.equal(await uploadStatus("audio/wav", mp3), 415);
+  assert.equal(await uploadStatus("image/png", wav), 415);
+  assert.equal(await uploadStatus("audio/wav", wav, "&mode=query"), 400);
   assert.equal(records.length, 1);
 
   // Each format by its own signature; look-alikes are refused.
@@ -3035,28 +3069,23 @@ test("part content proxy forwards one byte range of an original as 206 and audio
     ["audio/webm", ebml("matroska"), 415],
     ["audio/mp4", ftyp("heic"), 415],
     ["audio/mpeg", pad(Buffer.from([0xff, 0xfe, 0x41, 0x00])), 415],
-  ]) assert.equal((await upload(type, bytes)).status, status, `${type} ${bytes.subarray(0, 12).toString("hex")}`);
+  ]) assert.equal(await uploadStatus(type, bytes), status, `${type} ${bytes.subarray(0, 12).toString("hex")}`);
   assert.equal(records.length, 6);
 
-  // Past 25 MB the upload is refused on its declared length, before its body
-  // is read or the engine is asked: only the head is sent here.
-  const refused = await new Promise((resolve, reject) => {
-    const { hostname, port } = new URL(base);
-    const request = http.request({
-      hostname,
-      port,
-      method: "POST",
-      path: "/demo/uploads/audio?idempotency_key=audio-key-0002",
-      headers: { Origin: base, "Content-Type": "audio/wav", "Content-Length": String(25 * 1024 * 1024 + 1) },
-    }, (response) => {
-      response.resume();
-      resolve(response.statusCode);
-      request.destroy();
+  // The facade must close even when the client requests keep-alive.
+  for (const connection of ["close", "keep-alive"]) {
+    const refused = await uploadResponse(base, "/demo/uploads/audio?idempotency_key=audio-key-0002", {
+      Connection: connection,
+      "Content-Type": "audio/wav",
+      "Content-Length": String(25 * 1024 * 1024 + 1),
     });
-    request.on("error", (error) => (error.code === "ECONNRESET" ? undefined : reject(error)));
-    request.setTimeout(10_000, () => request.destroy(new Error("no answer to an oversized upload")));
-    request.write(wav);
-  });
-  assert.equal(refused, 413);
+    assert.equal(refused.status, 413, connection);
+    assert.equal(refused.headers.connection, "close", connection);
+    assert.deepEqual(JSON.parse(refused.data), {
+      code: "demo_request_failed",
+      message: "Le fichier audio dépasse la taille maximale de 25 Mo.",
+      retryable: false,
+    });
+  }
   assert.equal(records.length, 6);
 });
