@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,8 +18,9 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/monitoring"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"net/http"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestEvaluationDispatchAndAtomicMatchCommit proves the evaluation boundaries
@@ -656,6 +660,122 @@ func TestEvaluationFanOutEventBudgetAndPrefixRollback(t *testing.T) {
 				t.Fatalf("call %d checkpoint for %s = %d, want %d", call+1, f.org, got, through)
 			}
 		}
+	}
+}
+
+// dispatchInsertTracer records every statement so a test can count the SQL
+// exchanges of a dispatch step. It keeps only statement text and arguments,
+// both of which are fixture values in this package.
+type dispatchInsertTracer struct {
+	mu    sync.Mutex
+	stmts []pgx.TraceQueryStartData
+}
+
+var _ pgx.QueryTracer = (*dispatchInsertTracer)(nil)
+
+func (t *dispatchInsertTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	t.mu.Lock()
+	t.stmts = append(t.stmts, data)
+	t.mu.Unlock()
+	return ctx
+}
+
+func (t *dispatchInsertTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (t *dispatchInsertTracer) reset() {
+	t.mu.Lock()
+	t.stmts = nil
+	t.mu.Unlock()
+}
+
+// batchedIntentInserts returns the row counts of each set-based intent INSERT,
+// read from the parallel array arguments, so the test can prove one statement
+// covered a whole Subscription page.
+func (t *dispatchInsertTracer) batchedIntentInserts() [][]int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var batches [][]int
+	for _, s := range t.stmts {
+		sql := strings.ToLower(s.SQL)
+		if !strings.Contains(sql, "insert into evaluation_intents") || !strings.Contains(sql, "unnest") {
+			continue
+		}
+		var lengths []int
+		for _, arg := range s.Args {
+			if values, ok := arg.([]string); ok {
+				lengths = append(lengths, len(values))
+			}
+		}
+		batches = append(batches, lengths)
+	}
+	return batches
+}
+
+// TestDispatchStepBatchesIntentInsert proves a multi-Subscription page of an
+// oversized trigger event reaches the journal as one INSERT per page instead of
+// one per Subscription, while keeping the page boundary and total fan-out.
+func TestDispatchStepBatchesIntentInsert(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	tracer := &dispatchInsertTracer{}
+	cfg := postgres.AdapterPoolConfig(t, ctx)
+	cfg.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	f := newCorrectionFixture(t, ctx, pool, "adapter-dispatch-batch-")
+	const page = 4
+	const total = page*2 + 2
+	for i := 0; i < total; i++ {
+		f.subscribe(fmt.Sprint("s", i))
+	}
+	_, version := f.publish("r", "r-1", "Neutral dispatch batch fixture")
+	evaluation := postgres.EvaluationStore{Pool: pool, Page: page}
+	tracer.reset()
+	for i := 0; i < 20; i++ {
+		n, err := evaluation.FanOut(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	batches := tracer.batchedIntentInserts()
+	wantPages := (total + page - 1) / page
+	if len(batches) != wantPages {
+		t.Fatalf("batched intent inserts: got %d for %d Subscriptions at page %d, want %d (%v)", len(batches), total, page, wantPages, batches)
+	}
+	inserted, full := 0, 0
+	for _, lengths := range batches {
+		if len(lengths) != 3 {
+			t.Fatalf("intent batch has %d text arrays, want 3: %v", len(lengths), lengths)
+		}
+		rows := lengths[0]
+		for _, n := range lengths {
+			if n != rows {
+				t.Fatalf("intent batch arrays disagree on row count: %v", lengths)
+			}
+		}
+		if rows > page {
+			t.Fatalf("intent batch covered %d rows, above page %d", rows, page)
+		}
+		if rows == page {
+			full++
+		}
+		inserted += rows
+	}
+	if inserted != total {
+		t.Fatalf("batched inserts covered %d intents, want %d", inserted, total)
+	}
+	if full == 0 {
+		t.Fatalf("no single statement covered a full %d-Subscription page: %v", page, batches)
+	}
+	if got := f.count(`SELECT count(*) FROM evaluation_intents WHERE organization=$1 AND record_version_id=$2`, f.org, version); got != total {
+		t.Fatalf("dispatched %d intents, want %d", got, total)
 	}
 }
 

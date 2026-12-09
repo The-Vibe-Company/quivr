@@ -176,8 +176,19 @@ ORDER BY s.id LIMIT $5`, org, corpusID, sequence, after, s.page(), versionID, ev
 		if err != nil {
 			return false, err
 		}
-		for _, c := range page {
-			if _, err = tx.Exec(ctx, `INSERT INTO evaluation_intents(organization,subscription_version_id,sequence,subscription_id,corpus_id,record_id,record_version_id,kind,trace_context) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`, org, c.version, sequence, c.subscription, corpusID, recordID, c.recordVersion, kind, traceContext); err != nil {
+		if len(page) > 0 {
+			subVersions := make([]string, len(page))
+			subscriptions := make([]string, len(page))
+			recordVersions := make([]string, len(page))
+			for i, c := range page {
+				subVersions[i] = c.version
+				subscriptions[i] = c.subscription
+				recordVersions[i] = c.recordVersion
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO evaluation_intents(organization,subscription_version_id,sequence,subscription_id,corpus_id,record_id,record_version_id,kind,trace_context)
+SELECT $1::text,v.subscription_version_id,$3::bigint,v.subscription_id,$5::text,$6::text,v.record_version_id,$8::text,$9::text
+FROM unnest($2::text[],$4::text[],$7::text[]) WITH ORDINALITY AS v(subscription_version_id,subscription_id,record_version_id,ordinal)
+ORDER BY v.ordinal ON CONFLICT DO NOTHING`, org, subVersions, sequence, subscriptions, corpusID, recordID, recordVersions, kind, traceContext); err != nil {
 				return false, err
 			}
 		}
