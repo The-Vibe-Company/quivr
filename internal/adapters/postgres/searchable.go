@@ -871,7 +871,7 @@ var hydrateHeadSQL = hydrationLookupsSQL(true, false) + `, hits AS MATERIALIZED 
 // then read that Version's Parts and select the preferred media Part. Keep image priority for legacy hits.
 const hydrateMediaPartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height,
  CASE WHEN lower(bp.media_type) LIKE 'audio/%' THEN 'audio' ELSE 'image' END AS modality,
- CASE WHEN c.extensions_blob_id IS NOT NULL AND c.start_offset<c.end_offset THEN
+ CASE WHEN (c.extensions_blob_id IS NOT NULL OR c.transcript IS NOT NULL) AND c.start_offset<c.end_offset THEN
   first_value(CASE WHEN lower(bp.media_type) LIKE 'audio/%' THEN
    jsonb_build_object('PartKey',bp.part_key,'MediaType',bp.media_type,'BlobID',bp.blob_id,'Modality','audio') END)
   OVER (ORDER BY lower(bp.media_type) NOT LIKE 'audio/%',bp.part_key<>c.part_key,bp.part_key)
@@ -884,11 +884,11 @@ const hydrateMediaPartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.widt
   ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES) bp
  WHERE (present.organization,present.version_id)=(c.organization,c.version_id) AND (lower(bp.media_type) LIKE 'image/%' OR lower(bp.media_type) LIKE 'audio/%')
  ORDER BY bp.part_key<>c.part_key,
- (lower(bp.media_type) LIKE 'audio/%')<>(c.modality='audio' OR c.transcript IS NOT NULL),bp.part_key LIMIT 1`
+ (lower(bp.media_type) LIKE 'audio/%')<>(c.modality='audio'),bp.part_key LIMIT 1`
 
 const hydrateMediaFieldsSQL = `coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,''),CASE WHEN bp.modality='audio' THEN 'audio' ELSE '' END`
 
-// A compacted transcript can identify a text passage as belonging to the
+// A transcript can identify a text passage as belonging to the
 // audio Part even when an image is the Version's default media.
 const hydrateTranscriptAudioSQL = `CASE WHEN bp.modality='image' THEN bp.transcript_audio END`
 

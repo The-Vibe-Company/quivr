@@ -181,6 +181,11 @@ func TestProjectedMediaHydration(t *testing.T) {
 			}
 		}
 		wantAnchor := content.TemporalAnchor{Unit: content.TemporalUnit, StartMS: 0, EndMS: 54}
+		if _, err := pool.Exec(t.Context(), `INSERT INTO version_blob_parts
+(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID, content.Hash([]byte{2})); err != nil {
+			t.Fatal(err)
+		}
 		t.Run("inline transcript", func(t *testing.T) { check(t, wantAnchor, "text") })
 
 		t.Run("compacted transcript with cover art", func(t *testing.T) {
@@ -194,11 +199,6 @@ func TestProjectedMediaHydration(t *testing.T) {
 			}
 			if _, err := pool.Exec(t.Context(), `UPDATE record_versions SET extensions='{}',extensions_blob_id='transcript'
  WHERE (organization,id)=($1,$2)`, f.org, c.VersionID); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := pool.Exec(t.Context(), `INSERT INTO version_blob_parts
- (organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
- VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID, content.Hash([]byte{2})); err != nil {
 				t.Fatal(err)
 			}
 			c.DisplayPayload.CommonMetadata = []byte(`{"language":"en"}`)

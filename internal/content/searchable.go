@@ -487,7 +487,7 @@ type Located struct {
 	ExtensionsBlob Blob
 	// Transcript contains the inline audio-transcribe.transcript extension data.
 	Transcript json.RawMessage
-	// TranscriptAudio is available when a compacted extension can match a
+	// TranscriptAudio is available when a transcript extension can match a
 	// text hit to audio on a Version whose default media is an image.
 	TranscriptAudio *HitMedia
 	Sources         []LocatedSource
