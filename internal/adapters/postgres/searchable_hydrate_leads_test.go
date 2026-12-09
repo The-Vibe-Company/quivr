@@ -664,6 +664,7 @@ func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
 	}
 
 	reader := content.Service{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	var want map[int]content.Hydrated
 	for _, run := range []struct {
 		name     string
 		rechecks int64
@@ -676,5 +677,18 @@ func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
 		if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 12 || r != run.rechecks {
 			t.Fatalf("%s hydration sent %d lookups and %d rechecks, want twelve shards and %d", run.name, l, r, run.rechecks)
 		}
+		want = hits
+	}
+
+	// Keep enough canonical candidates to shard, with one verified passage
+	// whose fence must share the canonical shards' exported snapshot.
+	batch[0] = projectedPassages(batch[:1], want)[0]
+	statements.reset()
+	got, err := reader.Hydrate(ctx, f.scope, batch)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("mixed sharded hydration returned %d/%d canonical hits: %v", len(got), len(want), err)
+	}
+	if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 13 || r != 0 {
+		t.Fatalf("mixed warm hydration sent %d lookups and %d rechecks, want one hot lookup, twelve shards and no separate recheck", l, r)
 	}
 }

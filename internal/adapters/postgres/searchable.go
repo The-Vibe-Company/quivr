@@ -862,7 +862,10 @@ const leadSegmentLookupSQL = `JOIN LATERAL (
 // counts and embedding coverage only for hits.
 func hydrateSQL(acl string) string { return hydrateHeadSQL + acl + hydrateTailSQL }
 
-var hydrateHeadSQL = hydrationLookupsSQL(true, false) + `, hits AS MATERIALIZED (
+var hydrateLookupSQL = hydrationLookupsSQL(true, false)
+var hydrateHeadSQL = hydrateLookupSQL + ", hits AS MATERIALIZED (" + hydrateEligibleSQL
+
+var hydrateEligibleSQL = `
  SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
 // With stale statistics, filtering on Version and sorting by Part preference
@@ -911,7 +914,9 @@ const hydrateEmbeddingSQL = `LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256
   ON (cc.organization_id,cc.file_id,cc.generation_id)=(ce.organization_id,ce.file_id,c.generation_id)
  WHERE (k.organization_id,k.segment_id)=(so.id,c.segment_id) AND get_bit(cc.covered,ce.ordinal)=1) e ON true`
 
-var hydrateTailSQL = `
+var hydrateTailSQL = hydrateRowsSQL + ")\n" + hydrateResultSQL
+
+var hydrateRowsSQL = `
 ), storage_orgs AS MATERIALIZED (
  SELECT o.organization,o.id FROM storage_organizations o
  WHERE o.organization IN (SELECT DISTINCT organization FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
@@ -928,8 +933,9 @@ var hydrateTailSQL = `
  SELECT h.n,false AS lead,coalesce(h.derivation->>'modality','') AS modality,h.derivation->'temporal' AS temporal,h.segment_id,h.part_key,h.start_offset,h.end_offset,h.text_sha256,h.derivation,h.embedding_space,` + prefixed("h.", hydrateRowFieldsSQL) + ` FROM hits h
  UNION ALL
  SELECT l.n,true,'',NULL,l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
-)
-SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.namespace,c.record_key,c.accepted_at,
+`
+
+var hydrateResultSQL = `SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.namespace,c.record_key,c.accepted_at,
  c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
  jsonb_build_object('source_ranges',c.derivation->'source_ranges','source_separator',c.derivation->'source_separator','region',c.derivation->'region','temporal',c.derivation->'temporal','modality',c.derivation->'modality','ordinal',coalesce((c.derivation->>'ordinal')::integer,0)),
  ` + hydrateSourcesSQL + `,
@@ -1043,6 +1049,9 @@ func (s ProjectionStore) RecheckHydration(ctx context.Context, scope corpus.Scop
 	return out, rows.Err()
 }
 
+// hydrateShardThreshold is the minimum batch size that amortizes snapshot setup.
+const hydrateShardThreshold = 128
+
 // hydrateShardMin is the fewest candidates one hydration shard looks up.
 // Smaller batches stay one statement on one connection: their few cold seeks
 // do not repay a shared snapshot's extra round-trips. Each backend runs a
@@ -1058,13 +1067,15 @@ const hydrateShardMin = 16
 const hydrateMaxShards = 12
 
 func hydrateShards(candidates int, maxConns int32) int {
+	if candidates < hydrateShardThreshold {
+		return 1
+	}
 	return max(1, min(hydrateMaxShards, int(maxConns/4), candidates/hydrateShardMin))
 }
 
-// HydrateIsAtomic reports that Hydrate reads every batch under one snapshot:
-// a single statement, or shards that share the snapshot of the first one
-// (hydrateSnapshotShards). A warm search whose blobs are all cached therefore
-// needs no recheck, whatever its size.
+// HydrateIsAtomic reports that Hydrate fences the returned batch under one
+// snapshot: a single statement, or shards that share the first one's snapshot.
+// Mixed batches revalidate hot hits in the same snapshot as canonical fallback.
 func (ProjectionStore) HydrateIsAtomic(context.Context, int) bool { return true }
 
 // HydratesLeads reports that Hydrate resolves Candidate.IncludeLead inline.
@@ -1074,7 +1085,7 @@ var _ content.LeadHydrator = ProjectionStore{}
 
 // Hydrate looks a batch of candidates up with response and packed-source
 // fields, and the leads candidates ask for. Batches of at least
-// 2*hydrateShardMin candidates outside a transaction fan out across a bounded
+// hydrateShardThreshold candidates outside a transaction fan out across a bounded
 // slice of pool connections that share one snapshot, so cold random seeks
 // execute concurrently and the result is the one a single statement reads. A
 // candidate outside the caller's Corpora is absent, as if it did not exist.
@@ -1096,17 +1107,17 @@ func (s ProjectionStore) HydrateStreaming(ctx context.Context, scope corpus.Scop
 			return s.hydrateProjected(ctx, scope, cs, ready)
 		}
 	}
-	return s.hydrateCanonical(ctx, scope, cs, ready)
+	return s.hydrateCanonical(ctx, scope, cs, nil, ready)
 }
 
-func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scope, cs []content.Candidate, ready func(map[int]content.Located)) (map[int]content.Located, error) {
+func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scope, cs []content.Candidate, hot []content.Located, ready func(map[int]content.Located)) (map[int]content.Located, error) {
 	db := database(ctx, s.Pool)
 	if s.Pool != nil && db == s.Pool {
-		if shards := hydrateShards(len(cs), s.Pool.Config().MaxConns); shards > 1 {
-			return s.hydrateSnapshotShards(ctx, scope, cs, shards, ready)
+		if shards := hydrateShards(len(cs)-len(hot), s.Pool.Config().MaxConns); shards > 1 {
+			return s.hydrateSnapshotShards(ctx, scope, cs, hot, shards, ready)
 		}
 	}
-	return s.hydrateBatch(ctx, db, scope, cs)
+	return s.hydrateBatch(ctx, db, scope, cs, hot)
 }
 
 // The hot read shares the canonical routing, eligibility and ACL predicates.
@@ -1118,6 +1129,8 @@ var hotHydrateHeadSQL = hydrationLookupsSQL(false, true) + `, hits AS MATERIALIZ
 // supplied. Audio source MIME can stand in for missing playback Part facts.
 const hotHydrateAudioExtensionSQL = `(bp.modality='audio' OR bp.transcript_audio IS NOT NULL
  OR (c.start_offset<c.end_offset AND lower(c.source_media_type) LIKE 'audio/%'))`
+
+const hotHydrateExtensionsSQL = `(c.needs_extensions_blob OR ` + hotHydrateAudioExtensionSQL + `) AND c.extensions_blob_id IS NOT NULL`
 
 var hotHydrateTailSQL = `
 ), image_leads AS MATERIALIZED (
@@ -1139,7 +1152,7 @@ SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.vers
     'Width',coalesce(bp.width,0),'Height',coalesce(bp.height,0),'ThumbnailObjectKey',coalesce(td.object_key,''))
  END,
  ` + hydrateTranscriptAudioSQL + `,
- CASE WHEN ` + hotHydrateAudioExtensionSQL + ` AND c.extensions_blob_id IS NOT NULL THEN
+ CASE WHEN ` + hotHydrateExtensionsSQL + ` THEN
   jsonb_build_object('key',xb.object_key,'sha256',xb.sha256,'size',xb.byte_length)
  END,
  coalesce(e.id,''),coalesce(e.space_id,''),
@@ -1152,7 +1165,7 @@ LEFT JOIN LATERAL (` + hydrateMediaPartSQL + `) bp ON true
 ` + hydrateThumbnailSQL + `
 LEFT JOIN LATERAL (
  SELECT object_key,sha256,byte_length FROM content_blobs xb
- WHERE ` + hotHydrateAudioExtensionSQL + `
+ WHERE ` + hotHydrateExtensionsSQL + `
   AND (xb.organization,xb.blob_id)=(c.organization,c.extensions_blob_id) OFFSET 0
 ) xb ON true
 LEFT JOIN image_leads il ON (il.organization,il.version_id,il.segmentation_id)=(c.organization,c.version_id,c.segmentation_id)
@@ -1175,15 +1188,24 @@ func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scop
 	if err != nil || len(fallback) == 0 {
 		return out, err
 	}
-	legacy := make([]content.Candidate, len(fallback))
-	for j, i := range fallback {
-		legacy[j] = cs[i]
+	// Revalidate hot hits beside the fallback under the same snapshot. The
+	// service can then use its usual recheck after any asynchronous blob reads.
+	indices := append(make([]int, 0, len(fallback)+len(out)), fallback...)
+	batch := make([]content.Candidate, 0, cap(indices))
+	hot := make([]content.Located, 0, len(out))
+	for _, i := range fallback {
+		batch = append(batch, cs[i])
+	}
+	for i, l := range out {
+		indices = append(indices, i)
+		batch = append(batch, cs[i])
+		hot = append(hot, l)
 	}
 	remap := func(in map[int]content.Located) map[int]content.Located {
 		result := make(map[int]content.Located, len(in))
 		for j, l := range in {
-			if c := legacy[j]; c.VersionID == "" || c.VersionID == l.VersionID {
-				result[fallback[j]] = l
+			if c := batch[j]; c.VersionID == "" || c.VersionID == l.VersionID {
+				result[indices[j]] = l
 			}
 		}
 		return result
@@ -1192,38 +1214,11 @@ func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scop
 	if ready != nil {
 		report = func(in map[int]content.Located) { ready(remap(in)) }
 	}
-	located, err := s.hydrateCanonical(ctx, scope, legacy, report)
+	located, err := s.hydrateCanonical(ctx, scope, batch, hot, report)
 	if err != nil {
 		return nil, err
 	}
-	// The canonical lookup already shares one snapshot across its results.
-	if len(out) == 0 {
-		return remap(located), nil
-	}
-	for i, l := range remap(located) {
-		out[i] = l
-	}
-	// The two lookups may have observed different snapshots. Fence every
-	// surviving candidate together after the fallback lookup. Content also
-	// rechecks after any asynchronous Blob reads.
-	check := make([]content.Candidate, 0, len(out))
-	indices := make([]int, 0, len(out))
-	for i, l := range out {
-		c := cs[i]
-		c.VersionID = l.VersionID
-		check = append(check, c)
-		indices = append(indices, i)
-	}
-	still, err := s.RecheckHydration(ctx, scope, check)
-	if err != nil {
-		return nil, err
-	}
-	for j, i := range indices {
-		if !still[j] {
-			delete(out, i)
-		}
-	}
-	return out, nil
+	return remap(located), nil
 }
 
 func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, []int, error) {
@@ -1376,7 +1371,7 @@ var snapshotID = regexp.MustCompile(`^[0-9A-Fa-f]+(-[0-9A-Fa-f]+)+$`)
 // pooler or server that refuses it, the batch is one statement. ready, when
 // set, receives each chunk's lookup, at its candidates' indexes in cs, as
 // soon as the chunk completes.
-func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus.Scope, cs []content.Candidate, shards int, ready func(map[int]content.Located)) (map[int]content.Located, error) {
+func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus.Scope, cs []content.Candidate, hot []content.Located, shards int, ready func(map[int]content.Located)) (map[int]content.Located, error) {
 	leader, err := s.Pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -1387,11 +1382,13 @@ func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		return s.hydrateBatch(ctx, s.Pool, scope, cs)
+		return s.hydrateBatch(ctx, s.Pool, scope, cs, hot)
 	}
 	defer endSnapshot(ctx, leader)
 
 	chunks, offsets := make([][]content.Candidate, shards), make([]int, shards)
+	hotChunks := make([][]content.Located, shards)
+	fallbackCount := len(cs) - len(hot)
 	base, rem := len(cs)/shards, len(cs)%shards
 	offset := 0
 	for i := range shards {
@@ -1400,6 +1397,9 @@ func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus
 			size++
 		}
 		chunks[i], offsets[i] = cs[offset:offset+size], offset
+		if end := offset + size; end > fallbackCount {
+			hotChunks[i] = hot[max(offset-fallbackCount, 0) : end-fallbackCount]
+		}
 		offset += size
 	}
 	results := make([]map[int]content.Located, shards)
@@ -1410,7 +1410,7 @@ func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus
 			if i >= shards {
 				return nil
 			}
-			rows, err := s.hydrateBatch(ctx, db, scope, chunks[i])
+			rows, err := s.hydrateBatch(ctx, db, scope, chunks[i], hotChunks[i])
 			if err != nil {
 				return err
 			}
@@ -1556,20 +1556,63 @@ func runShards(ctx context.Context, n int, run func(context.Context, int) error)
 	return firstErr
 }
 
-func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+// hydrateMixedSQL uses the same admission predicates for hot and fallback hits.
+// Hot rows return only their fence identities. Canonical parts and leads are
+// assembled only for fallback rows.
+func hydrateMixedSQL(acl string, cutoffArg int) string {
+	cutoff := fmt.Sprintf("$%d::bigint", cutoffArg)
+	return hydrateLookupSQL + ", eligible_hits AS MATERIALIZED (" + hydrateEligibleSQL + acl + `
+), hits AS MATERIALIZED (
+ SELECT * FROM eligible_hits WHERE n<=` + cutoff + hydrateRowsSQL + `), hydrated AS (
+` + hydrateResultSQL + `
+), fenced AS (
+ SELECT n,version_id,corpus_id FROM eligible_hits WHERE n>` + cutoff + `
+)
+SELECT h.*,f.n,f.version_id,f.corpus_id FROM hydrated h FULL JOIN fenced f ON h.n=f.n`
+}
+
+// Hot hits, when present, correspond to the final len(hot) candidates.
+func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope corpus.Scope, cs []content.Candidate, hot []content.Located) (map[int]content.Located, error) {
 	out := map[int]content.Located{}
 	if len(cs) == 0 {
 		return out, nil
 	}
 	acl, args := hydrationVisibility(ctx, scope, cs, true, false)
-	rows, err := db.Query(ctx, hydrateSQL(acl), args...)
+	fallbackCount := len(cs) - len(hot)
+	query := hydrateSQL(acl)
+	if len(hot) > 0 {
+		args = append(args, int64(fallbackCount))
+		query = hydrateMixedSQL(acl, len(args))
+	}
+
+	rows, err := db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	type leadKey struct{ segmentation, generation, evaluation string }
 	var leads map[leadKey]*content.Located
+	var fenceTargets []any
+	var fenceN int
+	var fenceVersion, fenceCorpus string
 	for rows.Next() {
+		// The full join pads canonical columns with NULL on fence-only rows.
+		if len(hot) > 0 && rows.RawValues()[0] == nil {
+			if fenceTargets == nil {
+				cols := len(rows.FieldDescriptions())
+				fenceTargets = make([]any, cols)
+				copy(fenceTargets[cols-3:], []any{&fenceN, &fenceVersion, &fenceCorpus})
+			}
+			if err := rows.Scan(fenceTargets...); err != nil {
+				return nil, err
+			}
+			i := fenceN - 1
+			l := hot[i-fallbackCount]
+			if l.VersionID == fenceVersion && scope.Contains(fenceCorpus) {
+				out[i] = l
+			}
+			continue
+		}
 		var n int
 		var lead bool
 		var l content.Located
@@ -1578,10 +1621,14 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		var media content.HitMedia
 		var mediaWidth, mediaHeight int32
 		h := &l.Hydrated
-		if err = rows.Scan(&n, &lead, &h.RecordID, &h.VersionID, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt,
+		targets := []any{&n, &lead, &h.RecordID, &h.VersionID, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt,
 			&h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
 			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &extensionsBlob, &h.TotalPassages, &l.Transcript, &transcriptAudio,
-			&media.PartKey, &media.MediaType, &media.BlobID, &mediaWidth, &mediaHeight, &media.ThumbnailObjectKey, &media.Modality); err != nil {
+			&media.PartKey, &media.MediaType, &media.BlobID, &mediaWidth, &mediaHeight, &media.ThumbnailObjectKey, &media.Modality}
+		if len(hot) > 0 {
+			targets = append(targets, nil, nil, nil)
+		}
+		if err = rows.Scan(targets...); err != nil {
 			return nil, err
 		}
 		if media.PartKey != "" {
@@ -1637,7 +1684,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 	// for its lead shares it. content.Service reports no lead for the lead
 	// itself.
 	for i, l := range out {
-		if c := cs[i]; c.IncludeLead && l.Segment.Derivation.Ordinal > 0 {
+		if c := cs[i]; !l.VerifiedText && c.IncludeLead && l.Segment.Derivation.Ordinal > 0 {
 			if lead := leads[leadKey{l.SegmentationID, c.GenerationID, c.EvaluationPlugin}]; lead != nil {
 				l.Lead = lead
 				out[i] = l
