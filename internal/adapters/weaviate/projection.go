@@ -1040,6 +1040,9 @@ type projectionObject struct {
 	// encoded holds the validated little-endian payload of each named vector,
 	// so the gRPC write and verification reuse it instead of encoding again.
 	encoded map[string][]byte
+	// Legacy item modalities are derived from the canonical segmentation
+	// before applying the audio projection. They are only used on replay.
+	legacyModalities []string
 }
 
 const embeddingRevision = "embeddingRevision"
@@ -1325,6 +1328,12 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				if object.Properties[itemKind] == segmentKind && stored.Properties[itemKind] == "passage" {
 					object.Properties[itemKind] = "passage"
 				}
+				if object.Properties[modalityProperty] == content.ModalityAudio && stored.Properties[modalityProperty] == content.ModalityText {
+					object.Properties[modalityProperty] = content.ModalityText
+				}
+				if len(object.legacyModalities) > 0 && sameMetadata(stored.Properties[modalitiesProperty], object.legacyModalities) {
+					object.Properties[modalitiesProperty] = object.legacyModalities
+				}
 				if sameProperties(stored.Properties, object.Properties) {
 					continue
 				}
@@ -1382,6 +1391,11 @@ func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, co
 	if err := s.ensurePublishSchema(ctx, g, len(v.RecordACL) > 0); err != nil {
 		return err
 	}
+	var legacyModalities []string
+	if g.ModalityProjected && v.HasAudioPart() {
+		legacyModalities = segmentModalities(seg)
+		seg = v.AudioTranscriptProjection(seg)
+	}
 	metadata := projectionMetadata(g, v)
 	var display segmentDisplay
 	if g.ItemKeywordsProjected {
@@ -1409,7 +1423,9 @@ func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, co
 		objects = append(objects, object)
 	}
 	if g.ItemKeywordsProjected {
-		objects = append(objects, itemAnchor(g, org, corpusID, namespace, v, seg, metadata))
+		item := itemAnchor(g, org, corpusID, namespace, v, seg, metadata)
+		item.legacyModalities = legacyModalities
+		objects = append(objects, item)
 	}
 	return flush()
 }
@@ -1488,9 +1504,16 @@ func segmentAnchor(g content.Generation, org, corpusID, namespace string, v cont
 func itemAnchor(g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation, metadata map[string]any) projectionObject {
 	props := map[string]any{"organization": org, "corpusId": corpusID, "generationId": g.ID, "versionId": v.ID, "recordId": v.RecordID, sourceNamespaceProperty: namespace, itemKind: "item"}
 	addRecordACL(props, v.RecordACL)
-	// An empty list reads back absent, so a Version without segments omits it.
-	if modalities := segmentModalities(seg); g.ModalityProjected && len(modalities) > 0 {
-		props[modalitiesProperty] = modalities
+	if g.ModalityProjected {
+		modalities := segmentModalities(seg)
+		if v.HasAudioPart() && !slices.Contains(modalities, content.ModalityAudio) {
+			modalities = append(modalities, content.ModalityAudio)
+			slices.Sort(modalities)
+		}
+		// An empty list reads back absent.
+		if len(modalities) > 0 {
+			props[modalitiesProperty] = modalities
+		}
 	}
 	for k, value := range metadata {
 		props[k] = value

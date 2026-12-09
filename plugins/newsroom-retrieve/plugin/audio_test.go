@@ -36,7 +36,8 @@ func TestSearchAudioModalityAcrossRerankerScoreSpaces(t *testing.T) {
 						req := poolRequest(fake.srv.URL,
 							fmt.Sprintf(`,"rerank_score_space":%q,"rerank_ranking":"zscore","rerank_weight":1,"rerank_top_k":10,"fallback_on_error":false,"visual_query_prefix":"photo of "`, space),
 							strings.Repeat("x", len(tc.modalities)), tc.scope, 10)
-						req.Spaces[0].Indexes = []string{"text", "audio", "image"}
+						// EmbeddingGemma 2 indexes the transcript as text.
+						req.Spaces[0].Indexes = []string{"text", "image"}
 						for i, modality := range tc.modalities {
 							c := &req.Served[0].Candidates[i]
 							c.Modality = modality
@@ -53,7 +54,8 @@ func TestSearchAudioModalityAcrossRerankerScoreSpaces(t *testing.T) {
 						}
 						leg := asked.Requests[0]
 						if slices.Equal(tc.scope, []string{"audio"}) {
-							if leg.Filter == nil || !slices.Equal(leg.Filter.Modalities, tc.scope) || leg.QueryText != req.Query.Text {
+							if leg.Primitive != quivrplugin.PrimitiveNearVector || leg.Space != req.Spaces[0].ID ||
+								leg.Filter == nil || !slices.Equal(leg.Filter.Modalities, tc.scope) || leg.QueryText != req.Query.Text {
 								t.Fatalf("audio must use the audio filter and the original text query, got %+v", leg)
 							}
 						}

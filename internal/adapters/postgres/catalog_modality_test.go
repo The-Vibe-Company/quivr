@@ -399,6 +399,33 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		}
 	})
 
+	t.Run("audio Blob Part adds the catalog bit to a text segmentation", func(t *testing.T) {
+		installModalitySync(t)
+		exec := func(sql string, args ...any) { execSQL(t, sql, args...) }
+		exec(`UPDATE segmentations SET modality_mask=1 WHERE (organization,id)=($1,'v5')`, org)
+		exec(`UPDATE records SET current_modality_mask=1 WHERE (organization,id)=($1,'r5')`, org)
+		exec(`INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+ VALUES($1,'v5','source','audio-blob','source','Audio/X-Wav',64,'sha')`, org)
+		t.Cleanup(func() {
+			exec(`DELETE FROM version_blob_parts WHERE (organization,version_id,part_key)=($1,'v5','source')`, org)
+		})
+		q := content.RecordQuery{CorpusIDs: []string{second}, Modality: "audio", Limit: 10}
+		records, err := store.Records(ctx, org, second, q)
+		if err != nil || len(records) != 1 || records[0].ID != "r5" {
+			t.Fatalf("audio with preexisting text mask: got %v, want r5: %v", records, err)
+		}
+		if n, err := store.CountRecords(ctx, org, second, q); err != nil || n != 1 {
+			t.Fatalf("audio with preexisting text mask: count=%d, want 1: %v", n, err)
+		}
+		exec(`UPDATE records SET current_version_id=NULL WHERE (organization,id)=($1,'r5')`, org)
+		exec(`UPDATE records SET current_version_id='v5' WHERE (organization,id)=($1,'r5')`, org)
+		var mask int16
+		err = pool.QueryRow(ctx, `SELECT current_modality_mask FROM records WHERE (organization,id)=($1,'r5')`, org).Scan(&mask)
+		if err != nil || mask != 5 {
+			t.Fatalf("synced text and audio bits: got %d, want 5: %v", mask, err)
+		}
+	})
+
 	t.Run("coverage writer without database TEMP", func(t *testing.T) {
 		installModalitySync(t)
 		exec := func(sql string, args ...any) { execSQL(t, sql, args...) }
