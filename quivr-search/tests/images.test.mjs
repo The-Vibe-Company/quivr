@@ -49,6 +49,12 @@ const photoVersion = (id, { headline, caption, blobId = `blob_${id}`, width = 16
   },
 });
 
+// A pre-0.23 engine refuses the listing's native modality parameter.
+const refusesNativeList = (path) =>
+  path.startsWith("/v0/records?") && new URL(path, "http://local").searchParams.has("modality")
+    ? { status: 422, data: { code: "invalid_query" } }
+    : null;
+
 const textVersion = (id) => ({
   record_id: id,
   version_id: `ver_${id}`,
@@ -64,6 +70,8 @@ test("GET /demo/images/feed returns recent image items and falls back on metadat
     readable: async () => ["demo", "wires"],
     upstream: async (path) => {
       calls.push(path);
+      const refused = refusesNativeList(path);
+      if (refused) return refused;
       if (path.startsWith("/v0/records?") && path.includes("metadata=")) {
         return { status: 422, data: { code: "metadata_filter_unavailable" } };
       }
@@ -90,7 +98,7 @@ test("GET /demo/images/feed returns recent image items and falls back on metadat
   });
 
   const feed = await images.feed(new URLSearchParams({ limit: "20" }));
-  assert.equal(calls.filter((p) => p.startsWith("/v0/records?")).length, 2);
+  assert.equal(calls.filter((p) => p.startsWith("/v0/records?") && !p.includes("modality=")).length, 2);
   assert.deepEqual(feed.corpora, ["demo", "wires"]);
   assert.equal(feed.total, 2);
   assert.equal(feed.items.length, 2);
@@ -285,10 +293,19 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
   assert.equal(data.items[0].caption, "Mooring lines in morning mist");
   assert.equal(data.timing.phases.encode, 35);
 
+  // A hit without a caption is shown from the hit itself; its Version is
+  // read once in the background, and the next search shows the canonical
+  // caption from that cached Version without another read.
   hasCaption = false;
   const partial = await images.search({ query_blob_id: "blob_seed" });
+  assert.equal(partial.data.items[0].caption, "");
+  assert.equal(partial.data.items[0].headline, "Similar harbor view");
+  assert.equal(partial.data.items[0].media.blob_id, "blob_match");
+  await new Promise((done) => setTimeout(done, 10));
   assert.equal(versionCalls, 1);
-  assert.equal(partial.data.items[0].caption, "Full caption from the immutable version.");
+  const warmed = await images.search({ query_blob_id: "blob_seed" });
+  assert.equal(versionCalls, 1);
+  assert.equal(warmed.data.items[0].caption, "Full caption from the immutable version.");
 });
 
 test("GET /demo/images/feed legacy fallback pages past text-heavy pages and merges excluded corpora newest-first", async () => {
@@ -297,6 +314,8 @@ test("GET /demo/images/feed legacy fallback pages past text-heavy pages and merg
   const legacyImages = createImages({
     readable: async () => ["legacy"],
     upstream: async (path) => {
+      const refused = refusesNativeList(path);
+      if (refused) return refused;
       if (path.startsWith("/v0/records?") && path.includes("metadata=")) {
         return { status: 422, data: { code: "metadata_filter_unavailable" } };
       }
@@ -337,6 +356,8 @@ test("GET /demo/images/feed legacy fallback pages past text-heavy pages and merg
   const mixed = createImages({
     readable: async () => ["modern", "legacy"],
     upstream: async (path) => {
+      const refused = refusesNativeList(path);
+      if (refused) return refused;
       if (path.startsWith("/v0/records?") && path.includes("metadata=")) {
         return {
           status: 200,
@@ -856,6 +877,8 @@ test("GET /demo/images/feed recovers images via bounded page-1 scan when cold im
   const cold = createImages({
     readable: async () => ["text_only", "photos"],
     upstream: async (path) => {
+      const refused = refusesNativeList(path);
+      if (refused) return refused;
       if (path.startsWith("/v0/records?")) {
         const url = new URL(path, "http://local");
         const cids = url.searchParams.get("corpus_ids");
@@ -891,6 +914,8 @@ test("GET /demo/images/feed recovers images via bounded page-1 scan when cold im
   const broadFailed = createImages({
     readable: async () => ["text_only", "photos"],
     upstream: async (path) => {
+      const refused = refusesNativeList(path);
+      if (refused) return refused;
       if (path.startsWith("/v0/records?")) {
         const url = new URL(path, "http://local");
         const cids = url.searchParams.get("corpus_ids");
@@ -913,6 +938,8 @@ test("GET /demo/images/feed recovers images via bounded page-1 scan when cold im
   const transient = createImages({
     readable: async () => ["text_only", "photos"],
     upstream: async (path) => {
+      const refused = refusesNativeList(path);
+      if (refused) return refused;
       if (path.startsWith("/v0/records?")) {
         const url = new URL(path, "http://local");
         const cids = url.searchParams.get("corpus_ids");
@@ -1102,4 +1129,193 @@ test("a corpus drop cancels only image pages that include the dropped corpus", a
   await assert.rejects(droppedPage, { status: 409 });
   assert.deepEqual((await retainedPage).corpora, ["retained"]);
   assert.equal(upstreamCalls, 2, "the dropped listing must not trigger record/version hydration");
+});
+
+const settle = () => new Promise((done) => setTimeout(done, 10));
+
+async function withClock(run) {
+  const realNow = Date.now;
+  let offset = 0;
+  Date.now = () => realNow() + offset;
+  try {
+    await run((ms) => {
+      offset += ms;
+    });
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+test("GET /demo/images/feed lists natively by modality, counts beside hydration and serves totals stale-while-revalidate", async () => {
+  await withClock(async (advance) => {
+    const calls = [];
+    let count = 4200;
+    const images = createImages({
+      readable: async () => ["photos", "wires"],
+      records: createRecordReads(),
+      upstream: async (path, method = "GET", body) => {
+        calls.push(`${method} ${path}`);
+        if (path.startsWith("/v0/records?")) {
+          const url = new URL(path, "http://local");
+          assert.equal(url.searchParams.get("modality"), "image");
+          assert.equal(url.searchParams.has("metadata"), false);
+          assert.equal(url.searchParams.get("corpus_ids"), "photos,wires");
+          return {
+            status: 200,
+            data: { items: [photoRecord("rec_a", "photos"), photoRecord("rec_b", "photos")], next_page_cursor: "c2" },
+          };
+        }
+        if (path === "/v0/facets") {
+          assert.deepEqual(body.corpus_ids, ["photos"]);
+          return { status: 200, data: { items: [{ buckets: [{ value: "photo", count }] }] } };
+        }
+        if (path === "/v0/records/lookup") return { status: 405, data: {} };
+        const [, , , id] = path.split("/");
+        return { status: 200, data: photoVersion(id, { headline: `Photo ${id}` }) };
+      },
+    });
+    const feed = () => images.feed(new URLSearchParams({ limit: "2" }));
+
+    const first = await feed();
+    assert.deepEqual(first.items.map((i) => i.record_id), ["rec_a", "rec_b"]);
+    assert.equal(first.total, 4200);
+    assert.equal(calls.filter((c) => c.startsWith("GET /v0/records?")).length, 1);
+    // The count is asked before hydration reads a single Version.
+    const facetsAt = calls.indexOf("POST /v0/facets");
+    const firstRead = calls.findIndex((c) => c.startsWith("POST /v0/records/lookup") || c.includes("/versions/"));
+    assert.ok(facetsAt >= 0 && facetsAt < firstRead, calls.join("\n"));
+
+    // Fresh: no count at all.
+    calls.length = 0;
+    assert.equal((await feed()).total, 4200);
+    assert.equal(calls.filter((c) => c === "POST /v0/facets").length, 0);
+
+    // Stale: the old total at once, one background count refreshes it.
+    advance(2 * 60_000);
+    count = 5000;
+    calls.length = 0;
+    assert.equal((await feed()).total, 4200);
+    await settle();
+    assert.equal(calls.filter((c) => c === "POST /v0/facets").length, 1);
+    calls.length = 0;
+    assert.equal((await feed()).total, 5000);
+    assert.equal(calls.filter((c) => c === "POST /v0/facets").length, 0);
+
+    // A dropped corpus takes its totals with it.
+    images.dropCorpora(["photos"]);
+    count = 6100;
+    calls.length = 0;
+    assert.equal((await feed()).total, 6100);
+    assert.equal(calls.filter((c) => c === "POST /v0/facets").length, 1);
+
+    // Past the stale window the total is counted again in line.
+    advance(11 * 60_000);
+    count = 7000;
+    assert.equal((await feed()).total, 7000);
+  });
+});
+
+test("GET /demo/images/feed falls back to the metadata predicate when the native image listing is refused", async () => {
+  await withClock(async (advance) => {
+    let refusal = { status: 422, data: { code: "invalid_query" } };
+    const listings = [];
+    const images = createImages({
+      readable: async () => ["photos"],
+      records: createRecordReads(),
+      upstream: async (path) => {
+        if (path.startsWith("/v0/records?")) {
+          const url = new URL(path, "http://local");
+          const native = url.searchParams.has("modality");
+          listings.push(native ? "native" : url.searchParams.has("metadata") ? "metadata" : "plain");
+          if (native && refusal) return refusal;
+          return { status: 200, data: { items: [photoRecord("rec_a", "photos")] } };
+        }
+        if (path === "/v0/records/lookup") return { status: 405, data: {} };
+        return { status: 200, data: photoVersion("rec_a", { headline: "Harbor" }) };
+      },
+    });
+    const feed = () => images.feed(new URLSearchParams({ limit: "5" }));
+
+    // An engine that does not know the parameter is read through the
+    // metadata predicate, and not asked natively again for a while.
+    assert.deepEqual((await feed()).items.map((i) => i.record_id), ["rec_a"]);
+    assert.deepEqual(listings, ["native", "metadata"]);
+    listings.length = 0;
+    await feed();
+    assert.deepEqual(listings, ["metadata"]);
+
+    // After the retry window the native filter is tried again.
+    advance(11 * 60_000);
+    refusal = { status: 422, data: { code: "modality_filter_unavailable" } };
+    listings.length = 0;
+    assert.equal((await feed()).items.length, 1);
+    assert.deepEqual(listings, ["native", "metadata"]);
+    // A corpus-level refusal says nothing of the engine: native again next time.
+    refusal = null;
+    listings.length = 0;
+    await feed();
+    assert.deepEqual(listings, ["native"]);
+  });
+});
+
+test("POST /demo/images/search keeps a stale modality refusal for ten minutes while one background probe re-checks it", async () => {
+  await withClock(async (advance) => {
+    const searches = [];
+    let legacyRebuilt = false;
+    const images = createImages({
+      readable: async () => ["photos", "legacy"],
+      records: createRecordReads(),
+      upstream: async (path, method, body) => {
+        assert.equal(path, "/v0/search");
+        searches.push({ corpora: body.corpus_ids.join(","), limit: body.limit });
+        if (body.corpus_ids.includes("legacy") && !legacyRebuilt)
+          return { status: 422, data: { code: "modality_filter_unavailable" } };
+        return {
+          status: 200,
+          data: {
+            items: body.corpus_ids.map((corpus, i) => ({
+              record_id: `rec_${corpus}`,
+              version_id: `ver_rec_${corpus}`,
+              source: { corpus_id: corpus, namespace: "pool" },
+              title: `Photo ${corpus}`,
+              common_metadata: { caption: `Caption ${corpus}` },
+              rank: i + 1,
+              modality: "image",
+              media: { part_key: "image", media_type: "image/jpeg", blob_id: `blob_${corpus}` },
+            })),
+          },
+        };
+      },
+    });
+    const search = () => images.search({ query: "harbor" });
+
+    await search();
+    assert.deepEqual(searches.map((s) => s.corpora), ["photos,legacy", "photos", "legacy"]);
+
+    // Past the 30 s TTL: the search still leaves legacy out at once, and one
+    // detached probe of legacy alone refreshes the refusal.
+    advance(40_000);
+    searches.length = 0;
+    const stale = await search();
+    assert.deepEqual(stale.data.excluded_corpora, [{ corpus_id: "legacy", fields: ["modality"] }]);
+    await settle();
+    const byCorpus = (a, b) => a.corpora.localeCompare(b.corpora);
+    assert.deepEqual(searches.sort(byCorpus), [
+      { corpora: "legacy", limit: 1 },
+      { corpora: "photos", limit: 48 },
+    ]);
+
+    // Once legacy is rebuilt, the next stale probe clears the refusal and
+    // the following search covers both corpora in one request.
+    advance(40_000);
+    legacyRebuilt = true;
+    searches.length = 0;
+    await search();
+    await settle();
+    assert.deepEqual(searches.map((s) => s.corpora).sort(), ["legacy", "photos"]);
+    searches.length = 0;
+    const both = await search();
+    assert.deepEqual(searches.map((s) => s.corpora), ["photos,legacy"]);
+    assert.deepEqual(both.data.items.map((i) => i.corpus_id).sort(), ["legacy", "photos"]);
+  });
 });
