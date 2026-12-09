@@ -203,6 +203,38 @@ func TestProjectedMediaHydration(t *testing.T) {
 				}
 			})
 		}
+		t.Run("image region fallback with projected metadata", func(t *testing.T) {
+			version := projected[6].VersionID
+			stale := &content.DisplayPayload{Compact: true, VersionID: "old-version", CommonMetadata: []byte(`{"language":"fr"}`)}
+			for _, tc := range []struct {
+				name, version  string
+				display        *content.DisplayPayload
+				gets, rechecks int64
+			}{
+				{"versioned", "", &content.DisplayPayload{Compact: true, VersionID: version, CommonMetadata: want[6].CommonMetadata}, 0, 0},
+				{"stale", "", stale, 1, 1},
+				{"conflicting versions", version, stale, 1, 1},
+				{"empty", "", &content.DisplayPayload{Compact: true, VersionID: version, CommonMetadata: []byte(`{}`)}, 1, 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					c := projected[6]
+					c.VersionID = tc.version
+					c.Text = "unverified projection text"
+					c.DisplayPayload = tc.display
+					m.exchanges.Store(0)
+					m.gets.Store(0)
+					m.rechecks.Store(0)
+					got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
+					if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], want[6]) {
+						t.Fatalf("fallback hydration: got %+v, want %+v, error %v", got, want[6], err)
+					}
+					if pg, gets, checks := m.exchanges.Load(), m.gets.Load(), m.rechecks.Load(); pg != 2+tc.rechecks || gets != tc.gets || checks != tc.rechecks {
+						t.Fatalf("%d SQL exchanges, %d Blob GETs, %d rechecks; want %d, %d, %d",
+							pg, gets, checks, 2+tc.rechecks, tc.gets, tc.rechecks)
+					}
+				})
+			}
+		})
 	})
 	f, reader, projected, want, m := projectedMediaFixture(t, 0)
 	t.Run("audio and transcript timestamps", func(t *testing.T) {
@@ -231,12 +263,15 @@ func TestProjectedMediaHydration(t *testing.T) {
 		reader.BlobCache = content.NewHydrationBlobCache(1 << 20)
 		check := func(t *testing.T, wantAnchor content.TemporalAnchor, modality string) {
 			t.Helper()
+			fallback := c
+			fallback.Text = "unverified projection text"
 			for _, tc := range []struct {
 				name      string
 				candidate content.Candidate
 			}{
 				{"canonical", canonical},
 				{"projected", c},
+				{"projected fallback", fallback},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					m.exchanges.Store(0)
@@ -300,6 +335,16 @@ VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID
  WHERE (organization,id)=($1,$2)`, f.org, c.SegmentID); err != nil {
 				t.Fatal(err)
 			}
+			// A compacted transcript can timestamp a plain text excerpt
+			// even when neither a playable Part nor an audio MIME identifies it.
+			fallback := c
+			fallback.Text = "unverified projection text"
+			got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{fallback})
+			hit := got[0]
+			if err != nil || len(got) != 1 || hit.Segment.ID != c.SegmentID || hit.Media != nil ||
+				hit.Segment.Derivation.Temporal == nil || *hit.Segment.Derivation.Temporal != wantAnchor {
+				t.Fatalf("text fallback with a compacted transcript: %+v, %v", got, err)
+			}
 			changed, err := pool.Exec(t.Context(), `UPDATE accepted_revisions ar SET source_media_type='audio/mpeg'
  FROM record_versions v WHERE (v.organization,v.id)=($1,$2)
  AND (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)`, f.org, c.VersionID)
@@ -307,8 +352,8 @@ VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID
 				t.Fatalf("attach audio source MIME to fixture: %v, %v", changed, err)
 			}
 			m.exchanges.Store(0)
-			got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
-			hit := got[0]
+			got, err = reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
+			hit = got[0]
 			if err != nil || len(got) != 1 || hit.Segment.ID != c.SegmentID || hit.Media != nil ||
 				hit.Segment.Derivation.InferredModality() != "text" ||
 				hit.Segment.Derivation.Temporal == nil || *hit.Segment.Derivation.Temporal != wantAnchor || m.exchanges.Load() != 1 {
