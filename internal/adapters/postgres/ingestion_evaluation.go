@@ -70,7 +70,7 @@ func coverOwnerProjection(ctx context.Context, tx pgx.Tx, org string, g content.
 	if digest != content.SegmentationDigest(seg) {
 		return content.ErrConflict
 	}
-	segments := map[string]bool{}
+	segments := make(map[string]bool, len(seg.Segments))
 	for _, p := range seg.Segments {
 		segments[p.ID] = true
 	}
@@ -78,15 +78,23 @@ func coverOwnerProjection(ctx context.Context, tx pgx.Tx, org string, g content.
 	if owner == "" {
 		return content.ErrInvalid
 	}
+	seenSpaces := make(map[string]struct{})
+	var spaceIDs []string
 	for _, e := range artifacts {
-		if e.Organization != org || e.VersionID != seg.VersionID || e.SegmentationID != seg.ID || !segments[e.SegmentID] || !g.Carries(e.SpaceID) {
+		if e.Organization != org || e.VersionID != seg.VersionID || e.SegmentationID != seg.ID || !segments[e.SegmentID] || e.SpaceID == "" || !g.Carries(e.SpaceID) {
 			return content.ErrInvalid
 		}
-		var owned bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM vector_spaces WHERE id=$1 AND owner_plugin_id=$2)`, e.SpaceID, owner).Scan(&owned); err != nil {
+		if _, seen := seenSpaces[e.SpaceID]; !seen {
+			seenSpaces[e.SpaceID] = struct{}{}
+			spaceIDs = append(spaceIDs, e.SpaceID)
+		}
+	}
+	if len(spaceIDs) > 0 {
+		var ownedCount int
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM vector_spaces WHERE id = ANY($1::text[]) AND owner_plugin_id = $2`, spaceIDs, owner).Scan(&ownedCount); err != nil {
 			return err
 		}
-		if !owned {
+		if ownedCount != len(spaceIDs) {
 			return content.ErrConflict
 		}
 	}
@@ -245,17 +253,35 @@ func queueIngestionEvaluations(ctx context.Context, tx pgx.Tx, org, recordID, ve
 	if err = recordGenerationIngestion(ctx, tx, generationID, planID); err != nil {
 		return err
 	}
-	for _, t := range targets {
-		id := content.StableID("ingestion-evaluation", org, versionID, generationID, t.registration)
-		tag, err := tx.Exec(ctx, `INSERT INTO ingestion_evaluations(organization,id,record_id,version_id,generation_id,plugin_id,registration_id,plan_id,spaces,work_queue) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE(NULLIF($10,''),(SELECT work_queue FROM ingestion_receipts WHERE organization=$1 AND version_id=$4 ORDER BY accepted_at LIMIT 1),'live')) ON CONFLICT DO NOTHING`, org, id, recordID, versionID, generationID, t.plugin, t.registration, planID, t.spaces, selectedQueue(ctx))
+	ids := make([]string, len(targets))
+	pluginIDs := make([]string, len(targets))
+	registrationIDs := make([]string, len(targets))
+	spacesJSON := make([][]byte, len(targets))
+	for i, t := range targets {
+		ids[i] = content.StableID("ingestion-evaluation", org, versionID, generationID, t.registration)
+		pluginIDs[i] = t.plugin
+		registrationIDs[i] = t.registration
+		raw, err := json.Marshal(t.spaces)
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() > 0 {
-			if _, err = tx.Exec(ctx, `INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id,ingestion_registration_id) VALUES('evaluation',$1,$2,$3,$4) ON CONFLICT DO NOTHING`, org, id, planID, t.registration); err != nil {
-				return err
-			}
-		}
+		spacesJSON[i] = raw
+	}
+	if _, err = tx.Exec(ctx, `WITH resolved_queue AS (
+ SELECT COALESCE(NULLIF($6,''),(SELECT work_queue FROM ingestion_receipts WHERE organization=$1 AND version_id=$3 ORDER BY accepted_at LIMIT 1),'live') AS work_queue
+), inserted AS (
+ INSERT INTO ingestion_evaluations(organization,id,record_id,version_id,generation_id,plugin_id,registration_id,plan_id,spaces,work_queue)
+ SELECT $1,u.id,$2,$3,$4,u.plugin_id,u.registration_id,$5,ARRAY(SELECT jsonb_array_elements_text(u.spaces)),rq.work_queue
+ FROM unnest($7::text[],$8::text[],$9::text[],$10::jsonb[]) AS u(id,plugin_id,registration_id,spaces)
+ CROSS JOIN resolved_queue rq
+ ON CONFLICT DO NOTHING
+ RETURNING id,registration_id
+)
+INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id,ingestion_registration_id)
+SELECT 'evaluation',$1,i.id,$5,i.registration_id
+FROM inserted i
+ON CONFLICT DO NOTHING`, org, recordID, versionID, generationID, planID, selectedQueue(ctx), ids, pluginIDs, registrationIDs, spacesJSON); err != nil {
+		return err
 	}
 	return observeQueueRecords(ctx, tx, []string{org}, []string{recordID})
 }
