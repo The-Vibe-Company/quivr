@@ -2,11 +2,16 @@ package plugin
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
@@ -25,17 +30,26 @@ type storage struct {
 	transport *http.Transport
 	client    *s3.Client
 	cfg       archiveConfig
+	// pooled storage shares its transport with later requests; only owned
+	// (unpooled) storage drops idle connections on close.
+	pooled bool
 }
 
-func newStorage(c archiveConfig, credential quivrplugin.Credential) (*storage, error) {
-	var secret struct {
-		AccessKeyID     string `json:"access_key_id"`
-		SecretAccessKey string `json:"secret_access_key"`
-		SessionToken    string `json:"session_token"`
-	}
+type storageSecret struct {
+	AccessKeyID     string `json:"access_key_id"`
+	SecretAccessKey string `json:"secret_access_key"`
+	SessionToken    string `json:"session_token"`
+}
+
+func decodeStorageSecret(credential quivrplugin.Credential) (storageSecret, error) {
+	var secret storageSecret
 	if credential.Decode(&secret) != nil || secret.AccessKeyID == "" || secret.SecretAccessKey == "" {
-		return nil, quivrplugin.AccessError("missing_credential", "deposit object-storage credentials")
+		return storageSecret{}, quivrplugin.AccessError("missing_credential", "deposit object-storage credentials")
 	}
+	return secret, nil
+}
+
+func buildClient(c archiveConfig, secret storageSecret) (*s3.Client, *http.Transport) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 30 * time.Second
 	tr.MaxIdleConnsPerHost = 32
@@ -45,7 +59,107 @@ func newStorage(c archiveConfig, credential quivrplugin.Credential) (*storage, e
 			o.UsePathStyle = true
 		}
 	})
+	return client, tr
+}
+
+// newStorage builds a client per call when pool is nil. With a pool, clients
+// and their keep-alive transports are shared by (endpoint, region, credential).
+func newStorage(pool *clientPool, c archiveConfig, credential quivrplugin.Credential) (*storage, error) {
+	secret, err := decodeStorageSecret(credential)
+	if err != nil {
+		return nil, err
+	}
+	if pool != nil {
+		client, tr := pool.get(c, secret)
+		return &storage{client: client, cfg: c, transport: tr, pooled: true}, nil
+	}
+	client, tr := buildClient(c, secret)
 	return &storage{client: client, cfg: c, transport: tr}, nil
+}
+
+const maxPooledClients = 16
+
+// clientPoolKey is a keyed MAC, never the credential itself: the pool holds
+// no raw secret outside the SDK provider, and keys are not comparable across
+// processes or with an offline dictionary of plain SHA-256 digests.
+type clientPoolKey [sha256.Size]byte
+
+type pooledClient struct {
+	client    *s3.Client
+	transport *http.Transport
+	used      uint64
+}
+
+type clientPool struct {
+	mu      sync.Mutex
+	salt    [32]byte
+	max     int
+	tick    uint64
+	entries map[clientPoolKey]*pooledClient
+}
+
+func newClientPool(limit int) *clientPool {
+	p := &clientPool{max: max(1, limit), entries: map[clientPoolKey]*pooledClient{}}
+	_, _ = rand.Read(p.salt[:])
+	return p
+}
+
+func (p *clientPool) key(c archiveConfig, secret storageSecret) clientPoolKey {
+	mac := hmac.New(sha256.New, p.salt[:])
+	// Length prefixes keep field boundaries unambiguous.
+	for _, field := range []string{c.Endpoint, c.Region, secret.AccessKeyID, secret.SecretAccessKey, secret.SessionToken} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(field)))
+		mac.Write(n[:])
+		mac.Write([]byte(field))
+	}
+	var k clientPoolKey
+	copy(k[:], mac.Sum(nil))
+	return k
+}
+
+func (p *clientPool) get(c archiveConfig, secret storageSecret) (*s3.Client, *http.Transport) {
+	k := p.key(c, secret)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.tick++
+	if e := p.entries[k]; e != nil {
+		e.used = p.tick
+		return e.client, e.transport
+	}
+	// Loop: the bound holds even if max shrank or entries were added elsewhere.
+	for len(p.entries) >= p.max {
+		var oldest clientPoolKey
+		var victim *pooledClient
+		for key, e := range p.entries {
+			if victim == nil || e.used < victim.used {
+				oldest, victim = key, e
+			}
+		}
+		delete(p.entries, oldest)
+		// In-flight requests keep their connections; only idle ones close now.
+		victim.transport.CloseIdleConnections()
+	}
+	client, tr := buildClient(c, secret)
+	p.entries[k] = &pooledClient{client: client, transport: tr, used: p.tick}
+	return client, tr
+}
+
+func (p *clientPool) len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.entries)
+}
+
+// close drops every client (and with it the only references to their
+// credential providers) and closes idle connections.
+func (p *clientPool) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k, e := range p.entries {
+		e.transport.CloseIdleConnections()
+		delete(p.entries, k)
+	}
 }
 
 // Never expose SDK errors: they may include endpoints, signed requests or keys.
@@ -127,4 +241,8 @@ func (s *storage) open(ctx context.Context, obj object, byteRange string) (io.Re
 	return p.Body, nil
 }
 
-func (s *storage) close() { s.transport.CloseIdleConnections() }
+func (s *storage) close() {
+	if !s.pooled {
+		s.transport.CloseIdleConnections()
+	}
+}

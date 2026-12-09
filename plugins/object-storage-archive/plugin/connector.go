@@ -60,10 +60,11 @@ type archiveSession struct {
 type ArchiveConnector struct {
 	mu       sync.Mutex
 	sessions map[string]*archiveSession
+	clients  *clientPool
 }
 
 func NewArchiveConnector() *ArchiveConnector {
-	return &ArchiveConnector{sessions: map[string]*archiveSession{}}
+	return &ArchiveConnector{sessions: map[string]*archiveSession{}, clients: newClientPool(maxPooledClients)}
 }
 func sessionKey(org, id string, raw json.RawMessage, credential quivrplugin.Credential) string {
 	var secret any
@@ -136,6 +137,7 @@ func (a *ArchiveConnector) Close() {
 		s.mu.Unlock()
 		delete(a.sessions, key)
 	}
+	a.clients.close()
 }
 func cpJSON(cp checkpoint) string { b, _ := json.Marshal(cp); return string(b) }
 func decodeCheckpoint(req *quivrplugin.FetchRequest, c archiveConfig) (checkpoint, error) {
@@ -174,7 +176,7 @@ func (a *ArchiveConnector) Fetch(ctx context.Context, req *quivrplugin.FetchRequ
 	if err != nil {
 		return nil, err
 	}
-	store, err := newStorage(c, req.Credential)
+	store, err := newStorage(a.clients, c, req.Credential)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +415,7 @@ func (a *ArchiveConnector) CheckCredential(ctx context.Context, req *quivrplugin
 	if err != nil {
 		return nil, err
 	}
-	s, err := newStorage(c, req.Credential)
+	s, err := newStorage(a.clients, c, req.Credential)
 	if err != nil {
 		return nil, err
 	}
@@ -448,7 +450,7 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 	if data, ok := session.cache[req.Attachment.Ref]; ok {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
-	store, err := newStorage(c, req.Credential)
+	store, err := newStorage(a.clients, c, req.Credential)
 	if err != nil {
 		return nil, err
 	}
@@ -498,13 +500,10 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 			m.close()
 			break
 		}
-		data, err := io.ReadAll(io.LimitReader(m.body, maxMemberBytes+1))
+		data, err := readMember(m.body, m.size)
 		m.close()
 		if err != nil {
 			return nil, archiveError(err)
-		}
-		if int64(len(data)) != m.size {
-			return nil, quivrplugin.SourceError("member_size_mismatch", "member bytes do not match the archive header")
 		}
 		raw, _ := json.Marshal(memberRef{Archive: ref.Archive, ETag: ref.ETag, Offset: i, BatchStart: ref.BatchStart, BatchEnd: ref.BatchEnd})
 		session.cache[string(raw)] = data

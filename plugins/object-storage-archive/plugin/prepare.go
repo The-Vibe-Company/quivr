@@ -162,14 +162,53 @@ func (r *archiveReader) nextMatching(ctx context.Context, c archiveConfig, offse
 			_ = m.close()
 			return nil, offset, quivrplugin.SourceError("member_too_large", "matched members must contain 1 to 25 MiB")
 		}
-		data, err := io.ReadAll(io.LimitReader(m.body, maxMemberBytes+1))
+		data, err := readMember(m.body, m.size)
 		_ = m.close()
 		if err != nil {
 			return nil, offset, err
 		}
-		if int64(len(data)) != m.size {
-			return nil, offset, quivrplugin.SourceError("member_size_mismatch", "member bytes do not match the archive header")
-		}
 		return &bufferedMember{member: m, offset: offset, data: data}, offset, nil
 	}
+}
+
+// eofReader records whether the member body itself ended, so a short member
+// is classified as a size mismatch while decoder errors keep their meaning.
+type eofReader struct {
+	r   io.Reader
+	eof bool
+}
+
+func (r *eofReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err == io.EOF {
+		r.eof = true
+	}
+	return n, err
+}
+
+// readMember allocates exactly the declared size once, instead of letting
+// io.ReadAll grow and copy its buffer, then probes one byte past the end.
+// The probe also drives archive/zip's CRC check, which runs only at EOF.
+func readMember(body io.Reader, size int64) ([]byte, error) {
+	if size < 0 || size > maxMemberBytes {
+		return nil, quivrplugin.SourceError("member_too_large", "matched members must contain 1 to 25 MiB")
+	}
+	mismatch := quivrplugin.SourceError("member_size_mismatch", "member bytes do not match the archive header")
+	r := &eofReader{r: body}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(r, data); err != nil {
+		if r.eof {
+			return nil, mismatch
+		}
+		return nil, err
+	}
+	var probe [1]byte
+	n, err := io.ReadFull(r, probe[:])
+	if n > 0 {
+		return nil, mismatch
+	}
+	if err != io.EOF {
+		return nil, err
+	}
+	return data, nil
 }
