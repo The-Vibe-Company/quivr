@@ -146,3 +146,58 @@ test("mobile sombre : les deux sections tiennent dans l’écran", async ({
     fullPage: true,
   });
 });
+
+test("les onglets se parcourent au clavier : flèches, Début et Fin", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto("/?view=admin");
+  const tabs = page.getByRole("tablist", { name: "Que montrer" });
+  const tab = (name: string) => tabs.getByRole("tab", { name, exact: true });
+  await tab("Flux").focus();
+  await expect(tab("Flux")).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowRight");
+  await expect(tab("Plugins")).toBeFocused();
+  await expect(tab("Plugins")).toHaveAttribute("aria-selected", "true");
+  await expect(plugin(page, "core.ingest")).toBeVisible();
+  await page.keyboard.press("End");
+  await expect(tab("En base")).toBeFocused();
+  await expect(tab("En base")).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowRight");
+  await expect(tab("Flux")).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(tab("En base")).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(tab("Flux")).toBeFocused();
+  await expect(tab("Flux")).toHaveAttribute("aria-selected", "true");
+  await expect(tabs.getByRole("tab", { selected: true })).toHaveCount(1);
+});
+
+test("les plugins ne relisent la dernière heure à part que sur une autre période", async ({
+  page,
+}) => {
+  const windows: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/admin/stats/plugins"))
+      windows.push(url.searchParams.get("window") || "");
+  });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto("/?view=admin");
+  // The pipeline above reads plugin calls of its own; count from the tab on.
+  await expect(necks(page).getByRole("status")).toContainText("Vecteurs");
+  await expect.poll(() => windows.length).toBeGreaterThanOrEqual(2);
+  windows.length = 0;
+  await openTab(page, "Plugins");
+  await expect(plugin(page, "core.ingest")).toBeVisible();
+  // Over 1 h, one read: the window shown is also the one that judges states.
+  expect(windows).toEqual(["1h"]);
+  await page
+    .getByRole("group", { name: "Période des plugins" })
+    .getByRole("button", { name: /24/ })
+    .click();
+  await expect.poll(() => windows.filter((w) => w === "24h").length).toBe(1);
+  await expect.poll(() => windows.filter((w) => w === "1h").length).toBe(2);
+  // The states still read the last hour.
+  await expect(plugin(page, "core.ingest")).toBeVisible();
+});

@@ -4,7 +4,17 @@
 // (one document's timeline opens beside it), with the plugins, the usage and
 // the documents stored per day a click away, and the day at a glance beside. The page holds on one
 // screen; the flow scrolls inside. Read-only.
-import { Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react";
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   CheckCircle,
   Pulse,
@@ -101,33 +111,41 @@ export function AdminView({
   onUnauthorized: () => void;
 }) {
   const admin = useAdminStream(onUnauthorized);
-  const running = admin.rows.some((r) => r.flow.some((c) => c.state === "run"));
-  const now = useNow(running);
   const active = useRecent(admin.lastEvent, ACTIVE_MS);
   const offline = useLater(
     admin.status === "ready" && (!admin.connected || !admin.live),
     BANNER_DELAY_MS,
   );
-  const row = admin.rows.find((r) => r.version_id === selected);
-  const logoOf = logoIds(connectors);
+  const logoOf = useMemo(() => logoIds(connectors), [connectors]);
   // A document opened from elsewhere (its timeline) shows in the flow's tab.
   const [tab, setTab] = useState<Tab>("flow");
   useEffect(() => {
     if (selected) setTab("flow");
   }, [selected]);
 
-  const close = useCallback(() => {
-    const version = selected;
-    onSelect(null);
-    // Back to the row that opened the panel, or to the flow if it left.
-    requestAnimationFrame(() =>
-      (
-        document.querySelector<HTMLElement>(
-          `[data-version="${CSS.escape(version || "")}"]`,
-        ) || document.getElementById("flow-title")
-      )?.focus(),
-    );
-  }, [selected, onSelect]);
+  const showUsage = useCallback(() => setTab("usage"), []);
+
+  // WAI-ARIA tabs: arrows move between tabs (wrapping), Home and End jump to
+  // the first and last; the tab reached opens and takes the focus.
+  const onTabKey = useCallback((event: KeyboardEvent<HTMLButtonElement>) => {
+    const at = TABS.findIndex((x) => x.key === event.currentTarget.dataset.tab);
+    const to =
+      event.key === "ArrowRight"
+        ? (at + 1) % TABS.length
+        : event.key === "ArrowLeft"
+          ? (at + TABS.length - 1) % TABS.length
+          : event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? TABS.length - 1
+              : -1;
+    if (to < 0 || at < 0) return;
+    event.preventDefault();
+    const next = TABS[to];
+    setTab(next.key);
+    preload(next.key);
+    document.getElementById(`admin-tab-${next.key}`)?.focus();
+  }, []);
 
   return (
     <main className="board admin-board" aria-labelledby="admin-title">
@@ -197,20 +215,14 @@ export function AdminView({
                     type="button"
                     role="tab"
                     id={`admin-tab-${t.key}`}
+                    data-tab={t.key}
                     aria-selected={tab === t.key}
                     aria-controls={`admin-panel-${t.key}`}
                     tabIndex={tab === t.key ? 0 : -1}
                     onClick={() => setTab(t.key)}
                     onPointerEnter={() => preload(t.key)}
                     onFocus={() => preload(t.key)}
-                    onKeyDown={(event) => {
-                      if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-                      event.preventDefault();
-                      const at = TABS.findIndex((x) => x.key === tab);
-                      const next = TABS[(at + (event.key === "ArrowRight" ? 1 : TABS.length - 1)) % TABS.length];
-                      setTab(next.key);
-                      document.getElementById(`admin-tab-${next.key}`)?.focus();
-                    }}
+                    onKeyDown={onTabKey}
                   >
                     {t.label}
                   </button>
@@ -225,7 +237,12 @@ export function AdminView({
             >
               {tab === "plugins" && (
                 <SectionLoading id="plugins" title="Plugins">
-                  <Plugins onUnauthorized={onUnauthorized} stats={admin.stats} bare />
+                  <Plugins
+                    onUnauthorized={onUnauthorized}
+                    stats={admin.stats}
+                    connectors={connectors}
+                    bare
+                  />
                 </SectionLoading>
               )}
               {tab === "usage" && (
@@ -244,86 +261,169 @@ export function AdminView({
                 </SectionLoading>
               )}
               {tab === "flow" && (
-                <div className="admin-main" data-open={selected ? "" : undefined}>
-                  <section className="admin-flow" aria-labelledby="flow-title">
-                    <h2 id="flow-title" className="visually-hidden" tabIndex={-1}>
-                      Flux en direct
-                    </h2>
-                    {offline && (
-                      <p className="admin-banner" role="status">
-                        <span className="admin-banner-dot" aria-hidden="true" />
-                        {!admin.connected
-                          ? "Connexion au suivi perdue. Reconnexion automatique…"
-                          : "Le flux des changements est coupé : la liste se met à jour toutes les 5 s en attendant."}
-                      </p>
-                    )}
-                    {admin.busy > 0 && (
-                      <p className="admin-banner" data-tone="busy" role="status">
-                        Débit élevé : {admin.busy} documents en 10 s. La liste garde les 50 plus récents, sans
-                        animation.
-                      </p>
-                    )}
-                    {admin.rows.length === 0 ? (
-                      <EmptyState
-                        className="admin-empty"
-                        icon={<Pulse size={26} aria-hidden="true" />}
-                        title="Aucun document pour l’instant"
-                        actions={
-                          <>
-                            <button type="button" className="button primary" onClick={onAdd}>
-                              Ajouter du texte
-                            </button>
-                            <button type="button" className="button" onClick={onSources}>
-                              Ajouter une source
-                            </button>
-                          </>
-                        }
-                      >
-                        Chaque document apparaît ici dès sa réception, puis avance étape par étape : lu, découpé,
-                        trouvable, vecteurs, alertes. Ajoutez un texte pour le voir passer.
-                      </EmptyState>
-                    ) : (
-                      <div className="flow-table">
-                        <ol className="flow-rows" aria-label="Derniers documents">
-                          {admin.rows.map((r) => (
-                            <FlowRow
-                              key={r.version_id}
-                              row={r}
-                              title={titleOf(r, titles)}
-                              fresh={admin.fresh.has(r.version_id)}
-                              selected={r.version_id === selected}
-                              now={now}
-                              logo={logoOf.get(r.source_namespace)}
-                              onSelect={onSelect}
-                            />
-                          ))}
-                        </ol>
-                      </div>
-                    )}
-                  </section>
-                  {selected && (
-                    <TimelinePanel
-                      key={selected}
-                      version={selected}
-                      row={row}
-                      titles={titles}
-                      now={now}
-                      onClose={close}
-                      onOpen={onOpen}
-                      onUnauthorized={onUnauthorized}
-                    />
-                  )}
-                </div>
+                <FlowSection
+                  rows={admin.rows}
+                  fresh={admin.fresh}
+                  busy={admin.busy}
+                  offline={offline}
+                  connected={admin.connected}
+                  titles={titles}
+                  logoOf={logoOf}
+                  selected={selected}
+                  onSelect={onSelect}
+                  onOpen={onOpen}
+                  onAdd={onAdd}
+                  onSources={onSources}
+                  onUnauthorized={onUnauthorized}
+                />
               )}
             </div>
           </div>
-          <Glance onUnauthorized={onUnauthorized} onDetail={() => setTab("usage")} />
+          <Glance onUnauthorized={onUnauthorized} onDetail={showUsage} />
           </div>
         </>
       )}
     </main>
   );
 }
+
+/**
+ * The flow tab: the latest documents and the timeline of the one opened. It
+ * alone holds the 1 s clock, so the rest of the page does not repaint with it,
+ * and only the rows still under way receive the time.
+ */
+function FlowSection({
+  rows,
+  fresh,
+  busy,
+  offline,
+  connected,
+  titles,
+  logoOf,
+  selected,
+  onSelect,
+  onOpen,
+  onAdd,
+  onSources,
+  onUnauthorized,
+}: {
+  rows: AdminRow[];
+  fresh: Set<string>;
+  busy: number;
+  offline: boolean;
+  connected: boolean;
+  titles: Map<string, string>;
+  logoOf: Map<string, string>;
+  selected: string | null;
+  onSelect: (version: string | null) => void;
+  onOpen: (record: string, version: string) => void;
+  onAdd: () => void;
+  onSources: () => void;
+  onUnauthorized: () => void;
+}) {
+  const running = rows.some(hasRun);
+  const now = useNow(running);
+  const row = rows.find((r) => r.version_id === selected);
+
+  const close = useCallback(() => {
+    const version = selected;
+    onSelect(null);
+    // Back to the row that opened the panel, or to the flow if it left.
+    requestAnimationFrame(() =>
+      (
+        document.querySelector<HTMLElement>(
+          `[data-version="${CSS.escape(version || "")}"]`,
+        ) || document.getElementById("flow-title")
+      )?.focus(),
+    );
+  }, [selected, onSelect]);
+
+  return (
+    <div className="admin-main" data-open={selected ? "" : undefined}>
+      <section className="admin-flow" aria-labelledby="flow-title">
+        <h2 id="flow-title" className="visually-hidden" tabIndex={-1}>
+          Flux en direct
+        </h2>
+        {offline && (
+          <p className="admin-banner" role="status">
+            <span className="admin-banner-dot" aria-hidden="true" />
+            {!connected
+              ? "Connexion au suivi perdue. Reconnexion automatique…"
+              : "Le flux des changements est coupé : la liste se met à jour toutes les 5 s en attendant."}
+          </p>
+        )}
+        {busy > 0 && (
+          <p className="admin-banner" data-tone="busy" role="status">
+            Débit élevé : {busy} documents en 10 s. La liste garde les 50 plus récents, sans
+            animation.
+          </p>
+        )}
+        {rows.length === 0 ? (
+          <EmptyState
+            className="admin-empty"
+            icon={<Pulse size={26} aria-hidden="true" />}
+            title="Aucun document pour l’instant"
+            actions={
+              <>
+                <button type="button" className="button primary" onClick={onAdd}>
+                  Ajouter du texte
+                </button>
+                <button type="button" className="button" onClick={onSources}>
+                  Ajouter une source
+                </button>
+              </>
+            }
+          >
+            Chaque document apparaît ici dès sa réception, puis avance étape par étape : lu, découpé,
+            trouvable, vecteurs, alertes. Ajoutez un texte pour le voir passer.
+          </EmptyState>
+        ) : (
+          <div className="flow-table">
+            <ol className="flow-rows" aria-label="Derniers documents">
+              {rows.map((r) => (
+                <FlowRow
+                  key={r.version_id}
+                  row={r}
+                  title={titleOf(r, titles)}
+                  fresh={fresh.has(r.version_id)}
+                  selected={r.version_id === selected}
+                  now={live(r) ? now : 0}
+                  logo={logoOf.get(r.source_namespace)}
+                  onSelect={onSelect}
+                />
+              ))}
+            </ol>
+          </div>
+        )}
+      </section>
+      {selected && (
+        <TimelinePanel
+          key={selected}
+          version={selected}
+          row={row}
+          titles={titles}
+          now={now}
+          onClose={close}
+          onOpen={onOpen}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
+    </div>
+  );
+}
+
+const hasRun = (row: AdminRow) => row.flow.some((c) => c.state === "run");
+
+/**
+ * Whether a row shows the time passing: a step running, or a document still on
+ * its way (its wait so far). Finished rows get a constant, so the clock's tick
+ * leaves them, memoized, untouched.
+ */
+const live = (row: AdminRow) =>
+  hasRun(row) ||
+  (row.state !== "quarantined" &&
+    row.state !== "withdrawn" &&
+    !row.steps.retrieval_ready_at);
 
 /** The current time, ticking every second while a step is running. */
 function useNow(ticking: boolean) {
@@ -411,7 +511,7 @@ function StatusLine({ stats }: { stats: AdminStats }) {
   );
 }
 
-function FlowRow({
+const FlowRow = memo(function FlowRow({
   row,
   title,
   fresh,
@@ -501,7 +601,7 @@ function FlowRow({
       </button>
     </li>
   );
-}
+});
 
 function StepCell({
   cell,
