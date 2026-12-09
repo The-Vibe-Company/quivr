@@ -226,9 +226,12 @@ test("le lecteur se commande au clavier et à la souris : lecture, sauts, vitess
 
   // Opened, the play button has the focus: Space plays or pauses, never closes the player.
   await expect(play).toBeFocused();
-  const opened = await play.getAttribute("aria-label");
+  // The label settles on the element's state (autoplay may still be starting) before the key.
+  const label = (paused: boolean) => (paused ? "Lire" : "Mettre en pause");
+  await expect.poll(async () => label(await audio.evaluate((a: HTMLAudioElement) => a.paused)) === (await play.getAttribute("aria-label"))).toBe(true);
+  const opened = (await play.getAttribute("aria-label"))!;
   await page.keyboard.press("Space");
-  await expect(play).not.toHaveAccessibleName(opened!);
+  await expect(play).toHaveAccessibleName(opened === "Lire" ? "Mettre en pause" : "Lire");
   await expect(player(page)).toBeVisible();
 
   // Space plays and pauses from the bar too, and anywhere in the player but its fields.

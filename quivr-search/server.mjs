@@ -398,7 +398,9 @@ const UPLOAD_IMAGE_EXT = {
 // needs about 3 Mbit/s, and covers some 25 minutes of a 128 kbit/s MP3.
 const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
 // ISO base media brands of audio-only files; HEIC, AVIF and QuickTime are not.
-const AUDIO_MP4_BRANDS = new Set(["M4A ", "M4B ", "mp41", "mp42", "isom", "iso2", "iso4", "iso5", "iso6", "dash", "f4a "]);
+const AUDIO_MP4_BRANDS = new Set(["M4A ", "M4B ", "mp41", "mp42", "isom", "iso2", "iso4", "iso5", "iso6", "dash", "f4a ", "3gp4", "3gp5", "3gp6"]);
+// How long a streamed original may send nothing before its connection is released.
+const ORIGINAL_IDLE_MS = 60_000;
 const UPLOAD_AUDIO_EXT = {
   "audio/mpeg": "mp3",
   "audio/wav": "wav",
@@ -1509,6 +1511,26 @@ async function handle(req, res) {
               }, bytes, etag, authorized.corpusId);
             }
           }, res);
+        } else if (variant === "original") {
+          // A stream with no byte for a minute (an engine stalled, or a player
+          // paused long enough to stop reading) gives its connection back; the
+          // player asks for the rest again by a Range when it resumes.
+          let idle;
+          const quiet = () => {
+            clearTimeout(idle);
+            idle = setTimeout(() => left.abort(new DOMException("The stream stalled.", "TimeoutError")), ORIGINAL_IDLE_MS);
+          };
+          quiet();
+          try {
+            await pipeline(Readable.fromWeb(upstreamRes.body), async function* (source) {
+              for await (const chunk of source) {
+                quiet();
+                yield chunk;
+              }
+            }, res);
+          } finally {
+            clearTimeout(idle);
+          }
         } else {
           await pipeline(Readable.fromWeb(upstreamRes.body), res);
         }
