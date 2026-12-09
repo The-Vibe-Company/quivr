@@ -55,7 +55,7 @@ def transcription_server(*, long_transcript=False):
                         self.send_error(422, 'unexpected audio upload')
                         return
             required = {
-                'model': b'cohere-transcribe-2.0', 'temperature': b'0',
+                'model': b'CohereLabs/cohere-transcribe-2.0-vllm', 'temperature': b'0',
                 'response_format': b'verbose_json', 'timestamp_granularities[]': b'word',
                 'transcript_mode': b'clean',
             }

@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"path"
@@ -59,7 +58,7 @@ func buildResponse(req *quivrplugin.NormalizerRequest, cfg config, result transc
 		{Key: "source", Role: "source", Content: quivrplugin.NormalizedContent{Kind: "blob", BlobID: req.Input.BlobID, MediaType: req.Input.MediaType}},
 		{Key: "title", Role: "title", ParentKey: "source", Content: quivrplugin.NormalizedContent{Kind: "text", Text: title}},
 	}
-	bodyParts, segments, speakers := transcriptBody(text, cfg.Diarize, result, duration)
+	bodyParts, segments, speakers := transcriptBody(text, cfg, result, duration)
 	data := map[string]any{
 		"version": transcriptVersion, "model": cfg.Model, "language": language, "duration_ms": millis(duration),
 		"transcript_mode": cfg.Mode, "segments": segments,
@@ -122,11 +121,12 @@ func limitRunes(value string, limit int) string {
 
 func bodyKey(index int) string { return fmt.Sprintf("body-%d", index+1) }
 
-func transcriptBody(text string, diarize bool, result transcription, duration float64) ([]bodyPart, []timestampSegment, []string) {
-	if diarize {
-		timing := speakerTiming(text, result, duration)
+func transcriptBody(text string, cfg config, result transcription, duration float64) ([]bodyPart, []timestampSegment, []string) {
+	groupWords := cohereWordTimestamps(cfg.Model)
+	if cfg.Diarize {
+		timing, wordTiming := speakerTiming(text, result, duration, groupWords)
 		if len(timing) != 0 {
-			if parts, segments, speakers := packSpeakerBody(text, timing); len(speakers) != 0 {
+			if parts, segments, speakers := packSpeakerBody(text, timing, wordTiming, groupWords); len(speakers) != 0 {
 				return parts, segments, speakers
 			}
 		}
@@ -136,7 +136,8 @@ func transcriptBody(text string, diarize bool, result transcription, duration fl
 		timing = result.Segments
 	}
 	parts := packBody(text)
-	return parts, timestampSegments(parts, timing, duration), nil
+	timestamps := alignTimestamps(parts, timing, duration, len(result.Words) != 0)
+	return parts, timestampSegments(parts, timestamps, groupWords), nil
 }
 
 type bodyPart struct {
@@ -170,38 +171,29 @@ func packBody(text string) []bodyPart {
 
 func millis(seconds float64) int { return int(math.Round(seconds * 1000)) }
 
-// Align provider words in transcript order and publish exact Part slices.
-// When a word cannot be aligned, omit it without inventing a rune position.
-func timestampSegments(parts []bodyPart, words []timedText, duration float64) []timestampSegment {
-	segments := make([]timestampSegment, 0)
-	part, byteOffset, runeOffset, used := 0, 0, 0, 0
-	for _, word := range words {
-		label := word.label()
-		if label == "" || utf8.RuneCountInString(label) > maxTimestampRunes || !word.validTiming(duration) {
+// Align provider words in transcript order. Skip words that cannot be matched
+// within a Part rather than inventing a position for them.
+func alignTimestamps(parts []bodyPart, timing []timedText, duration float64, words bool) []positionedTimestamp {
+	var timestamps []positionedTimestamp
+	part, byteOffset := 0, 0
+	for _, item := range timing {
+		label := item.label()
+		startMS, endMS, ok := item.timestampRange(duration, words)
+		if label == "" || utf8.RuneCountInString(label) > maxTimestampRunes || !ok {
 			continue
 		}
 		matchedPart, matchedOffset := findTimestamp(parts, part, byteOffset, label)
 		if matchedPart < 0 {
 			continue
 		}
-		if matchedPart != part {
-			part, byteOffset, runeOffset = matchedPart, 0, 0
-		}
-		start := runeOffset + utf8.RuneCountInString(parts[part].text[byteOffset:matchedOffset])
-		end := start + utf8.RuneCountInString(label)
-		segment := timestampSegment{PartKey: bodyKey(part), StartRune: start, EndRune: end, StartMS: millis(*word.Start), EndMS: millis(*word.End), Text: label}
-		encoded, _ := json.Marshal(segment)
-		used += len(encoded) + 1
-		if used > timestampJSONBudget {
-			break
-		}
-		segments = append(segments, segment)
-		if len(segments) == maxTimestampSegments {
-			break
-		}
-		byteOffset, runeOffset = matchedOffset+len(label), end
+		timestamps = append(timestamps, positionedTimestamp{
+			byteStart:        parts[matchedPart].byteStart + matchedOffset,
+			word:             words,
+			timestampSegment: timestampSegment{StartMS: startMS, EndMS: endMS, Text: label},
+		})
+		part, byteOffset = matchedPart, matchedOffset+len(label)
 	}
-	return segments
+	return timestamps
 }
 
 func (word timedText) label() string {
@@ -211,9 +203,20 @@ func (word timedText) label() string {
 	return normalizeText(word.Text)
 }
 
-func (word timedText) validTiming(duration float64) bool {
-	return word.Start != nil && word.End != nil && *word.Start >= 0 && *word.End >= *word.Start &&
-		*word.End <= duration+0.0005 && millis(*word.End) <= millis(duration)
+func (item timedText) timestampRange(duration float64, word bool) (startMS, endMS int, ok bool) {
+	if item.Start == nil || item.End == nil || *item.Start < 0 || *item.End < *item.Start {
+		return 0, 0, false
+	}
+	start, end := *item.Start, *item.End
+	if word {
+		// Provider frame quantization can put the final word past the
+		// reported duration. Keep its text aligned and clamp both times.
+		end = min(end, duration)
+		start = min(start, end)
+	} else if end > duration+0.0005 || millis(end) > millis(duration) {
+		return 0, 0, false
+	}
+	return millis(start), millis(end), true
 }
 
 func findTimestamp(parts []bodyPart, part, offset int, label string) (int, int) {

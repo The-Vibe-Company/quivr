@@ -30,7 +30,7 @@ configuration:
         pattern: '^[A-Za-z_][A-Za-z0-9_]*$'
         maxLength: 128
         description: Name of the worker environment variable holding the endpoint's bearer token.
-      model: {type: string, minLength: 1, maxLength: 128, default: cohere-transcribe-2.0}
+      model: {type: string, minLength: 1, maxLength: 128, default: CohereLabs/cohere-transcribe-2.0-vllm}
       language: {type: string, pattern: '^(auto|[a-z]{2})$', default: auto}
       transcript_mode: {type: string, enum: [clean, verbatim], default: clean}
       diarize:
