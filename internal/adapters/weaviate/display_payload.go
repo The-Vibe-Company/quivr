@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -105,13 +106,22 @@ func (r itemRow) attachDisplay(c *content.Candidate) {
 	}
 }
 
-const displayReadBatch = 128
+const (
+	displayReadBatch       = 128
+	displayReadConcurrency = 4
+)
 
 var errDisplayUnavailable = errors.New("projection display property unavailable")
 
 // Read the display copy in the ranked reply when its window is small.
 func (s *Store) searchRankedPassages(ctx context.Context, collection string, branch searchBranch, where filter, depth int) ([]itemRow, error) {
-	if depth <= displayReadBatch {
+	expectedRows := depth
+	// Grouped replies yield one ranked row per group. The response byte
+	// limit still applies to every object on the wire, including runner-ups.
+	if branch.groupBy != "" && branch.groupCount > 0 {
+		expectedRows = min(depth, branch.groupCount)
+	}
+	if expectedRows <= displayReadBatch {
 		// All callers rank ItemKeywordsProjected passages, whose required
 		// schema includes passageText and versionId. Display fields are additive.
 		fields := s.cachedDisplayFields(collection)
@@ -281,45 +291,94 @@ func displayIDs(candidates []content.Candidate, rows map[displayRowID]itemRow, l
 }
 
 func (s *Store) readDisplayRows(ctx context.Context, collection, org string, ids []displayRowID, fields []string, into map[displayRowID]itemRow) {
-	for start := 0; start < len(ids); start += displayReadBatch {
-		batch := ids[start:min(start+displayReadBatch, len(ids))]
-		segments := make([]string, 0, len(batch))
-		generations := make([]string, 0, len(batch))
-		seenSegments, seenGenerations := map[string]bool{}, map[string]bool{}
-		var unversioned map[candidateID]bool
-		for _, id := range batch {
-			if id.versionID == "" {
-				if unversioned == nil {
-					unversioned = make(map[candidateID]bool)
-				}
-				unversioned[id.candidateID] = true
-			}
-			if !seenSegments[id.id] {
-				segments = append(segments, id.id)
-				seenSegments[id.id] = true
-			}
-			if !seenGenerations[id.generationID] {
-				generations = append(generations, id.generationID)
-				seenGenerations[id.generationID] = true
+	if len(ids) == 0 {
+		return
+	}
+	if len(ids) > 1 {
+		// Candidates can share a lead passage. Deduplicate across batches
+		// and keep the caller's IDs intact for its schema-refresh retry.
+		seen := make(map[displayRowID]struct{}, len(ids))
+		unique := make([]displayRowID, 0, len(ids))
+		for _, id := range ids {
+			if _, exists := seen[id]; !exists {
+				seen[id] = struct{}{}
+				unique = append(unique, id)
 			}
 		}
-		where := and(containsAny("segmentId", segments), equal(itemKind, segmentKind))
-		if tenantFrom(ctx) == "" {
-			where = and(where, equal("organization", org), containsAny("generationId", generations))
+		ids = unique
+	}
+	if len(ids) <= displayReadBatch {
+		mergeDisplayBatch(ids, s.readDisplayBatch(ctx, collection, org, ids, fields), into)
+		return
+	}
+
+	batches := slices.Collect(slices.Chunk(ids, displayReadBatch))
+	results := make([][]itemRow, len(batches))
+	var group errgroup.Group
+	group.SetLimit(displayReadConcurrency)
+	for i, batch := range batches {
+		goRecover(ctx, &group, "read_display_batch", func() error {
+			results[i] = s.readDisplayBatch(ctx, collection, org, batch, fields)
+			return nil
+		})
+	}
+	// Display is best-effort. Merge all successful reads in request order
+	// because different batches can return overlapping rows.
+	_ = group.Wait()
+	for i, batch := range batches {
+		mergeDisplayBatch(batch, results[i], into)
+	}
+}
+
+func (s *Store) readDisplayBatch(ctx context.Context, collection, org string, batch []displayRowID, fields []string) []itemRow {
+	if ctx.Err() != nil {
+		return nil
+	}
+	segments := make([]string, 0, len(batch))
+	generations := make([]string, 0, len(batch))
+	seenSegments, seenGenerations := map[string]bool{}, map[string]bool{}
+	for _, id := range batch {
+		if !seenSegments[id.id] {
+			segments = append(segments, id.id)
+			seenSegments[id.id] = true
 		}
-		rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(batch), true, true, fields...)
-		if err != nil && ctx.Err() == nil && len(fields) == 2 {
-			rows, err = s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(batch), true, true, displayPayload)
+		if !seenGenerations[id.generationID] {
+			generations = append(generations, id.generationID)
+			seenGenerations[id.generationID] = true
 		}
-		if err != nil {
-			continue
-		}
-		for _, r := range rows {
-			key := displayRowKey(r)
-			into[key] = r
-			if unversioned[key.candidateID] {
-				into[displayRowID{candidateID: key.candidateID}] = r
+	}
+	where := and(containsAny("segmentId", segments), equal(itemKind, segmentKind))
+	if tenantFrom(ctx) == "" {
+		where = and(where, equal("organization", org), containsAny("generationId", generations))
+	}
+	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(batch), true, true, fields...)
+	if err != nil && ctx.Err() == nil && len(fields) == 2 {
+		rows, err = s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(batch), true, true, displayPayload)
+	}
+	if err != nil {
+		return nil
+	}
+	return rows
+}
+
+func mergeDisplayBatch(batch []displayRowID, rows []itemRow, into map[displayRowID]itemRow) {
+	if len(rows) == 0 {
+		return
+	}
+	var unversioned map[candidateID]bool
+	for _, id := range batch {
+		if id.versionID == "" {
+			if unversioned == nil {
+				unversioned = make(map[candidateID]bool)
 			}
+			unversioned[id.candidateID] = true
+		}
+	}
+	for _, r := range rows {
+		key := displayRowKey(r)
+		into[key] = r
+		if unversioned[key.candidateID] {
+			into[displayRowID{candidateID: key.candidateID}] = r
 		}
 	}
 }
