@@ -411,13 +411,23 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		extraByName[name] = &extraLeg{Name: name, Weight: weight, Cands: cp}
 	}
 	textOnly := isTextOnlyScope(req.Scope.Modalities)
+	audioOnly := isAudioOnlyScope(req.Scope.Modalities)
 	for _, s := range req.Served {
 		if s.Round != 1 {
 			continue
 		}
 		cands := s.Candidates
-		if textOnly {
+		switch {
+		case audioOnly:
+			cands = slices.DeleteFunc(slices.Clone(cands), func(c quivrplugin.Candidate) bool {
+				return candidateModality(c, false) != "audio"
+			})
+		case textOnly:
 			cands = filterTextScopeCandidates(cands)
+		case isImageOnlyScope(req.Scope.Modalities) || isImageQuery(req):
+			cands = slices.DeleteFunc(slices.Clone(cands), func(c quivrplugin.Candidate) bool {
+				return candidateModality(c, false) == "audio"
+			})
 		}
 		name := ""
 		if s.RequestIndex >= 0 && s.RequestIndex < len(specs) && requestMatchesSpec(s.Request, specs[s.RequestIndex].Req) {
@@ -510,6 +520,9 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 // photo Record (either an image segment/region or a caption text segment whose
 // common metadata identifies the Record as an image or photo).
 func isImageRecordCandidate(c quivrplugin.Candidate) bool {
+	if candidateModality(c, false) == "audio" {
+		return false
+	}
 	if strings.EqualFold(strings.TrimSpace(c.Modality), "image") || c.Region != nil {
 		return true
 	}
@@ -525,28 +538,34 @@ func isImageRecordCandidate(c quivrplugin.Candidate) bool {
 func filterTextScopeCandidates(cands []quivrplugin.Candidate) []quivrplugin.Candidate {
 	out := make([]quivrplugin.Candidate, 0, len(cands))
 	for _, c := range cands {
-		if !isImageRecordCandidate(c) {
+		if candidateModality(c, false) != "audio" && !isImageRecordCandidate(c) {
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
-// textRerankActive allows the cross-encoder to score a text-only result pool.
+// textRerankActive allows the text cross-encoder to score text and audio transcripts.
 func textRerankActive(req *quivrplugin.SearchRequest, cfg configuration, bundles []*recordBundle) bool {
 	if cfg.RerankEndpoint == "" || req.Query.Mode == "lexical" {
 		return false
 	}
 	switch req.Profile {
 	case "deep":
-		if len(req.Scope.Modalities) > 0 && !isTextOnlyScope(req.Scope.Modalities) {
+		if slices.Contains(req.Scope.Modalities, "image") || slices.Contains(req.Scope.Modalities, "video") {
 			return false
 		}
 	default:
 		return false
 	}
 	for _, b := range bundles {
-		if b.effectiveModality() != "text" {
+		switch b.effectiveModality() {
+		case "text":
+		case "audio":
+			if strings.TrimSpace(b.BestSeg.Text) == "" {
+				return false
+			}
+		default:
 			return false
 		}
 	}
@@ -590,6 +609,9 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 	// Path A — Image->Image: query by verified BlobID on image-query spaces,
 	// skipping BM25 and text query expansion.
 	if isImageQuery(req) {
+		if isAudioOnlyScope(req.Scope.Modalities) {
+			return nil, nil
+		}
 		imgSpaces := imageQuerySpaces(req)
 		if len(imgSpaces) == 0 {
 			return nil, quivrplugin.TerminalSearchError("missing_image_space", "image search requires a vector space supporting image queries")
@@ -759,6 +781,11 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 					KeywordMatch: cfg.softAndMatch(viewLex),
 				},
 			})
+		}
+	}
+	if isAudioOnlyScope(req.Scope.Modalities) {
+		for i := range specs {
+			specs[i].Req.Filter = &quivrplugin.CandidateFilter{Modalities: []string{"audio"}}
 		}
 	}
 	return specs, nil

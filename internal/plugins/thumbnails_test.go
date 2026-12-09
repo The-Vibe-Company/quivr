@@ -52,7 +52,7 @@ func TestCheckSearchOutputCandidateThumbnailsGate(t *testing.T) {
 
 // The hand-rolled served transcript encoder stays byte-identical to
 // json.Marshal with and without a thumbnail, and omits the field when unset.
-func TestServedRequestThumbnailEncodingMatchesJSONMarshal(t *testing.T) {
+func TestServedRequestMediaEncodingMatchesJSONMarshal(t *testing.T) {
 	jpeg := append([]byte{0xFF, 0xD8, 0xFF, 0xE0}, bytes.Repeat([]byte{0x42, '<', '"'}, 100)...)
 	served := plugins.ServedRequest{
 		Round:   1,
@@ -60,6 +60,8 @@ func TestServedRequestThumbnailEncodingMatchesJSONMarshal(t *testing.T) {
 		Candidates: []plugins.Candidate{
 			{SegmentID: "s1", RecordID: "r1", VersionID: "v1", PartKey: "image", Modality: "image", Score: 0.5,
 				Thumbnail: &plugins.CandidateThumbnail{MediaType: "image/jpeg", Data: jpeg}},
+			{SegmentID: "s3", RecordID: "r3", VersionID: "v3", PartKey: "source", Modality: "audio", Score: 0.4,
+				Temporal: &plugins.CandidateTemporal{Unit: "milliseconds", StartMS: 0, EndMS: 4321}},
 			{SegmentID: "s2", RecordID: "r2", VersionID: "v2", PartKey: "body", Text: "text", Score: 0.25},
 		},
 	}
@@ -81,13 +83,13 @@ func TestServedRequestThumbnailEncodingMatchesJSONMarshal(t *testing.T) {
 	if back.Candidates[0].Thumbnail == nil || !bytes.Equal(back.Candidates[0].Thumbnail.Data, jpeg) {
 		t.Fatal("thumbnail bytes did not round-trip")
 	}
-	if back.Candidates[1].Thumbnail != nil || bytes.Contains(got[bytes.Index(got, []byte(`"s2"`)):], []byte("thumbnail")) {
+	if back.Candidates[2].Thumbnail != nil || bytes.Contains(got[bytes.Index(got, []byte(`"s2"`)):], []byte("thumbnail")) {
 		t.Fatal("a candidate without a thumbnail must not carry the field")
 	}
 	plain := plugins.ServedRequest{Round: 1, Request: plugins.CandidateRequest{Primitive: plugins.PrimitiveBM25, QueryText: "q", K: 1},
 		Candidates: []plugins.Candidate{{SegmentID: "s", RecordID: "r", VersionID: "v", PartKey: "p", Score: 1}}}
 	raw, _ := plain.MarshalCachedJSON()
-	if bytes.Contains(raw, []byte("thumbnail")) {
+	if bytes.Contains(raw, []byte("thumbnail")) || bytes.Contains(raw, []byte("temporal")) {
 		t.Fatalf("an opted-out transcript changed: %s", raw)
 	}
 }

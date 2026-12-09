@@ -1914,6 +1914,9 @@ func (sv *server) candidate(h content.Hydrated, score float64, explanation strin
 	if sv.api.Speaks(plugins.FeatureMultimodalRetrieval) {
 		c.Modality = h.Segment.Derivation.InferredModality()
 	}
+	if anchor := h.Segment.Derivation.Temporal; sv.api.Speaks(plugins.FeatureCandidateTemporal) && anchor.Valid() {
+		c.Temporal = &plugins.CandidateTemporal{Unit: anchor.Unit, StartMS: anchor.StartMS, EndMS: anchor.EndMS}
+	}
 	if sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) {
 		if title := truncateRunes(h.Title, maxCandidateTitleRunes); title != "" {
 			c.Title = title

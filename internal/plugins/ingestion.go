@@ -332,13 +332,12 @@ func CheckAndDecodeSegmentAndEmbed(raw []byte, request IngestionRequestView, m *
 			issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path + "/region",
 				Message: fmt.Sprintf("region applies only to Blob Parts, not text Part %q", s.PartKey)})
 		}
-		if known && s.Temporal != nil {
-			issues = append(issues, Issue{Code: CodeInvalidTemporal, Path: path + "/temporal",
-				Message: fmt.Sprintf("temporal applies only to Blob Parts, not text Part %q", s.PartKey)})
-		}
-		if known && s.Modality != "" && s.Modality != content.ModalityText {
-			issues = append(issues, Issue{Code: CodeInvalidModality, Path: path + "/modality",
-				Message: fmt.Sprintf("a segment of text Part %q has modality text, not %q", s.PartKey, s.Modality)})
+		if known && !isBlob {
+			issues = append(issues, temporalIssues(path, s.Temporal)...)
+			if s.Modality != "" && s.Modality != content.ModalityText && !(s.Modality == content.ModalityAudio && s.Temporal != nil) {
+				issues = append(issues, Issue{Code: CodeInvalidModality, Path: path + "/modality",
+					Message: fmt.Sprintf("text Part %q requires text modality or an audio temporal anchor", s.PartKey)})
+			}
 		}
 		if s.Region != nil {
 			issues = append(issues, regionIssues(path+"/region", s.Region)...)
@@ -435,14 +434,7 @@ func ingestionPageIssues(answer IngestionAnswer, request IngestionRequestView, m
 // temporal anchor makes a video segment, optionally localized by a region, or
 // an audio segment without one.
 func blobAnchorIssues(path string, s IngestionSegment) []Issue {
-	var issues []Issue
-	if s.Temporal != nil {
-		t := content.TemporalAnchor{Unit: s.Temporal.Unit, StartMS: s.Temporal.StartMS, EndMS: s.Temporal.EndMS, FrameIndex: s.Temporal.FrameIndex, DerivativeVariant: s.Temporal.DerivativeVariant}
-		if !t.Valid() {
-			issues = append(issues, Issue{Code: CodeInvalidTemporal, Path: path + "/temporal",
-				Message: fmt.Sprintf("temporal [%d, %d] must be in milliseconds with 0 <= start_ms <= end_ms, a non-negative frame_index and a lower-case derivative_variant", s.Temporal.StartMS, s.Temporal.EndMS)})
-		}
-	}
+	issues := temporalIssues(path, s.Temporal)
 	switch {
 	case s.Temporal == nil && s.Region != nil && s.Modality != "" && s.Modality != content.ModalityImage:
 		issues = append(issues, Issue{Code: CodeInvalidModality, Path: path + "/modality",
@@ -455,6 +447,14 @@ func blobAnchorIssues(path string, s IngestionSegment) []Issue {
 			Message: "an audio segment carries no region"})
 	}
 	return issues
+}
+
+func temporalIssues(path string, anchor *TemporalAnchor) []Issue {
+	if anchor != nil && !(*content.TemporalAnchor)(anchor).Valid() {
+		return []Issue{{Code: CodeInvalidTemporal, Path: path + "/temporal",
+			Message: fmt.Sprintf("temporal [%d, %d] must be in milliseconds with 0 <= start_ms <= end_ms, a non-negative frame_index and a lower-case derivative_variant", anchor.StartMS, anchor.EndMS)}}
+	}
+	return nil
 }
 
 func regionIssues(path string, r *ImageRegion) []Issue {
@@ -513,7 +513,7 @@ func sourceSegmentIdentity(s IngestionSegment) string {
 			frame = *s.Temporal.FrameIndex
 		}
 		identity := fmt.Sprintf("%s\x00temporal\x00%s\x00%d\x00%d\x00%d\x00%s", s.PartKey, s.Modality, s.Temporal.StartMS, s.Temporal.EndMS, frame, s.Temporal.DerivativeVariant)
-		if s.Region != nil {
+		if s.Region != nil || s.Start != 0 || s.End != 0 || len(s.SourceRanges) > 0 {
 			s.Temporal = nil
 			identity += "\x00" + sourceSegmentIdentity(s)
 		}

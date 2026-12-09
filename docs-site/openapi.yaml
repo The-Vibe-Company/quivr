@@ -1845,12 +1845,17 @@ paths:
         thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn
         or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus
         and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404,
-        so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images
-        are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+        so access never reveals existence. Responses forbid shared caching and content sniffing. Allowlisted raster images
+        and audio types are offered inline. A single byte range may be requested with Range; GET /v0/blobs/{blob_id} stays
+        metadata-only.
       responses:
         '200':
           description: The verified bytes, in the media type recorded for the Blob or derivative.
           headers:
+            Accept-Ranges:
+              description: Always bytes.
+              schema:
+                type: string
             ETag:
               description: The quoted lower-case hex SHA-256 of the bytes.
               schema:
@@ -1860,7 +1865,8 @@ paths:
               schema:
                 type: string
             Content-Disposition:
-              description: inline for JPEG, PNG, WebP and GIF images; attachment otherwise.
+              description: inline for JPEG, PNG, WebP, GIF, MP3, WAV, MP4 audio, Ogg audio, FLAC and WebM audio; attachment
+                otherwise.
               schema:
                 type: string
             X-Content-Type-Options:
@@ -1872,6 +1878,33 @@ paths:
               schema:
                 type: string
                 format: binary
+        '206':
+          description: The verified bytes of a single closed, open-ended or suffix byte range.
+          headers:
+            Accept-Ranges:
+              schema:
+                type: string
+            Content-Range:
+              description: The inclusive byte offsets and total object size.
+              schema:
+                type: string
+            Content-Length:
+              description: The byte count of the partial response.
+              schema:
+                type: integer
+                format: int64
+          content:
+            '*/*':
+              schema:
+                type: string
+                format: binary
+        '416':
+          description: The single byte range is invalid or unsatisfiable. The response has no body.
+          headers:
+            Content-Range:
+              description: The object size, formatted as bytes */size.
+              schema:
+                type: string
         '304':
           description: If-None-Match named the ETag of these bytes; no body.
         4XX:
@@ -10565,6 +10598,8 @@ components:
           $ref: '#/components/schemas/Modality'
         media:
           $ref: '#/components/schemas/SearchHitMedia'
+        temporal:
+          $ref: '#/components/schemas/SearchHitTemporal'
         explanation:
           type: string
           minLength: 1
@@ -10610,6 +10645,27 @@ components:
       - ModalityVideo
       description: What a passage addresses. A passage of an image region is image; one recorded before modalities existed
         is text unless it has a region.
+    SearchHitTemporal:
+      type: object
+      additionalProperties: false
+      description: The passage on the media timeline. The start and end may be equal for an instant.
+      properties:
+        unit:
+          type: string
+          enum:
+          - milliseconds
+        start_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        end_ms:
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+      - unit
+      - start_ms
+      - end_ms
     SearchHitMedia:
       type: object
       additionalProperties: false
@@ -10617,13 +10673,23 @@ components:
         part_key:
           type: string
           minLength: 1
-          description: The image Blob Part of the hit's Version, the hit's own Part when it is one.
+          description: The image or audio Blob Part of the hit's Version.
         media_type:
           type: string
           minLength: 1
         blob_id:
           type: string
           minLength: 1
+        modality:
+          $ref: '#/components/schemas/Modality'
+        content_path:
+          type: string
+          description: Record-scoped path to the original audio content, subject to the Record's access checks.
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Total audio duration in milliseconds, when known.
         width:
           type: integer
           minimum: 1
@@ -10655,8 +10721,8 @@ components:
         not:
           required:
           - thumbnail_expires_at
-      description: The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route
-        under the Record's access checks, or through the opt-in thumbnail_url.
+      description: The image or audio Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content
+        route under the Record's access checks, or through the opt-in thumbnail_url.
     ImageRegion:
       type: object
       additionalProperties: false

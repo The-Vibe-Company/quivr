@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -203,8 +204,13 @@ func searchHitsToTransport(hits []retrieval.Hit) []transport.SearchHit {
 		}
 		modality := transport.Modality(h.Segment.Derivation.InferredModality())
 		hit.Modality = &modality
+		if temporal := h.Segment.Derivation.Temporal; temporal.Valid() {
+			hit.Temporal = &transport.SearchHitTemporal{
+				Unit: transport.SearchHitTemporalUnit(temporal.Unit), StartMs: temporal.StartMS, EndMs: temporal.EndMS,
+			}
+		}
 		if m := h.Media; m != nil {
-			hit.Media = mediaToTransport(*m)
+			hit.Media = mediaToTransport(h.RecordID, h.VersionID, *m)
 		}
 		if len(h.Segment.SourceExcerpts) > 0 {
 			hit.PassageText = optionalString(h.Segment.Text)
@@ -228,8 +234,18 @@ func searchHitsToTransport(hits []retrieval.Hit) []transport.SearchHit {
 
 // mediaToTransport returns a hit's media without its storage locator; the
 // thumbnail URL is present only once retrieval minted it.
-func mediaToTransport(m content.HitMedia) *transport.SearchHitMedia {
+func mediaToTransport(recordID, versionID string, m content.HitMedia) *transport.SearchHitMedia {
 	out := &transport.SearchHitMedia{PartKey: m.PartKey, MediaType: m.MediaType, BlobId: m.BlobID}
+	if m.Modality == content.ModalityAudio {
+		modality := transport.ModalityAudio
+		out.Modality, out.DurationMs = &modality, m.DurationMS
+		// Browsers normalize even percent-escaped dot-only path segments.
+		if m.PartKey != "." && m.PartKey != ".." {
+			path := "/v0/records/" + url.PathEscape(recordID) + "/versions/" + url.PathEscape(versionID) +
+				"/parts/" + url.PathEscape(m.PartKey) + "/content"
+			out.ContentPath = &path
+		}
+	}
 	if m.Width > 0 {
 		w := m.Width
 		out.Width = &w

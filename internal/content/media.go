@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -156,11 +157,13 @@ func blobParts(m Manifest) []BlobPart {
 	return out
 }
 
-// HitMedia is the image Blob Part a search hit's Version carries, as
+// HitMedia is the image or audio Blob Part a search hit's Version carries, as
 // version_blob_parts and version_derivatives record it. Width and Height are
 // zero when unknown.
 type HitMedia struct {
 	PartKey, MediaType, BlobID string
+	Modality                   string
+	DurationMS                 *int64
 	Width, Height              int
 	// ThumbnailObjectKey locates the Part's thumbnail derivative in the
 	// Organization's storage, empty without one. It is never returned.
@@ -171,6 +174,54 @@ type HitMedia struct {
 	// cached nor shared with another search.
 	ThumbnailURL       string
 	ThumbnailExpiresAt time.Time
+}
+
+// transcriptMetadata supplies playback anchors for legacy text segments.
+// The normalizer records half-open rune offsets relative to each text Part.
+type transcriptMetadata struct {
+	DurationMS *int64 `json:"duration_ms"`
+	Segments   []struct {
+		PartKey   string `json:"part_key"`
+		StartRune int    `json:"start_rune"`
+		EndRune   int    `json:"end_rune"`
+		StartMS   *int64 `json:"start_ms"`
+		EndMS     *int64 `json:"end_ms"`
+	} `json:"segments"`
+}
+
+func decodeTranscript(raw json.RawMessage) transcriptMetadata {
+	var transcript transcriptMetadata
+	if len(raw) > 0 && json.Unmarshal(raw, &transcript) != nil {
+		return transcriptMetadata{}
+	}
+	return transcript
+}
+
+func (t transcriptMetadata) anchor(segment Segment) *TemporalAnchor {
+	ranges := segment.Derivation.SourceRanges
+	if len(ranges) == 0 {
+		ranges = []SourceRange{{PartKey: segment.PartKey, Start: segment.Start, End: segment.End}}
+	}
+	var anchor *TemporalAnchor
+	for _, span := range t.Segments {
+		if span.StartRune < 0 || span.EndRune <= span.StartRune ||
+			span.StartMS == nil || span.EndMS == nil || *span.StartMS < 0 || *span.EndMS < *span.StartMS {
+			continue
+		}
+		for _, r := range ranges {
+			if r.PartKey != span.PartKey || r.Start >= r.End || r.Start >= span.EndRune || span.StartRune >= r.End {
+				continue
+			}
+			if anchor == nil {
+				anchor = &TemporalAnchor{Unit: TemporalUnit, StartMS: *span.StartMS, EndMS: *span.EndMS}
+			} else {
+				anchor.StartMS = min(anchor.StartMS, *span.StartMS)
+				anchor.EndMS = max(anchor.EndMS, *span.EndMS)
+			}
+			break
+		}
+	}
+	return anchor
 }
 
 // PartObject locates the verified bytes one Record-scoped content read

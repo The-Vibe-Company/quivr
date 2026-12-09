@@ -15,6 +15,7 @@ import (
 type richBaseline struct {
 	content.BaselineRepository
 	leadCalls int
+	temporal  *content.TemporalAnchor
 }
 
 const (
@@ -64,7 +65,7 @@ func (b *richBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []content.C
 						PartKey:    "body",
 						Start:      200,
 						End:        200 + len([]rune(richDeepText)),
-						Derivation: content.SegmentDerivation{Ordinal: 2},
+						Derivation: content.SegmentDerivation{Ordinal: 2, Temporal: b.temporal},
 					},
 				},
 				Blob: content.Blob{Key: "blob-deep"},
@@ -175,6 +176,66 @@ func (r *richRanker) Round(_ context.Context, q plugins.SearchRequest) ([]byte, 
 		}
 	}
 	return answer(map[string]any{"ranking": map[string]any{"hits": hits}})
+}
+
+func TestCandidateTemporalNegotiation(t *testing.T) {
+	gen := content.Generation{ID: "gen-temporal", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion,
+		SpaceID: "core.ingest.e5-small@1"}
+	projection := &spaceProjection{bySpace: map[string][]content.Candidate{
+		"": {{SegmentID: "seg-deep", GenerationID: gen.ID, Score: 0.9}},
+	}}
+	anchor := &content.TemporalAnchor{Unit: content.TemporalUnit, StartMS: 0, EndMS: 2600}
+	for _, tc := range []struct {
+		version  string
+		apiRange string
+		speaks   bool
+	}{
+		{"0.27", ">=0.27.0 <0.28.0", false},
+		{"0.28", ">=0.28.0 <0.29.0", true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			ranker := &richRanker{id: "example.temporal", apiRange: tc.apiRange}
+			service := retrieval.Service{
+				Routing: spaceRouting{"corpus": gen}, Projection: projection, Ranker: ranker,
+				Content: content.Service{Baseline: &richBaseline{temporal: anchor}, Blobs: richBlobs{}},
+			}
+			result, err := service.Search(t.Context(), searchScope, retrieval.Request{
+				Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5,
+			})
+			if err != nil || len(result.Hits) != 1 || result.Hits[0].Segment.ID != "seg-deep" {
+				t.Fatalf("expected one timestamped hit, got %+v, %v", result.Hits, err)
+			}
+			if got := result.Hits[0].Segment.Derivation.Temporal; got == nil || *got != *anchor {
+				t.Fatalf("final search hit lost timeline: %+v", got)
+			}
+			if issues := plugins.ValidateDocument("retrieval-search-request.schema.json", ranker.rawServed); len(issues) != 0 {
+				t.Fatalf("served round violates plugin schema: %+v", issues)
+			}
+			var wire struct {
+				Served []struct {
+					Candidates []struct {
+						SegmentID string          `json:"segment_id"`
+						Temporal  json.RawMessage `json:"temporal"`
+					} `json:"candidates"`
+				} `json:"served"`
+			}
+			if err := json.Unmarshal(ranker.rawServed, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if len(wire.Served) != 1 || len(wire.Served[0].Candidates) != 1 || wire.Served[0].Candidates[0].SegmentID != "seg-deep" {
+				t.Fatalf("expected one served candidate, got %s", ranker.rawServed)
+			}
+			got := wire.Served[0].Candidates[0].Temporal
+			if tc.speaks {
+				want := `{"unit":"milliseconds","start_ms":0,"end_ms":2600}`
+				if string(got) != want {
+					t.Fatalf("candidate timestamp = %s, want %s", got, want)
+				}
+			} else if len(got) != 0 {
+				t.Fatalf("older plugin received an unknown field: %s", got)
+			}
+		})
+	}
 }
 
 type staticRouter struct {

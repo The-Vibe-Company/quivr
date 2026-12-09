@@ -127,6 +127,118 @@ func BenchmarkHydrateProjectedMedia(b *testing.B) {
 // candidate shape emitted by Weaviate without compactDisplayPayload.
 func TestProjectedMediaHydration(t *testing.T) {
 	f, reader, projected, want, m := projectedMediaFixture(t, 0)
+	t.Run("audio and transcript timestamps", func(t *testing.T) {
+		c := projected[1]
+		pool := reader.Baseline.(postgres.ProjectionStore).Pool
+		if _, err := pool.Exec(t.Context(), `INSERT INTO version_blob_parts
+ (organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+ VALUES($1,$2,'source','audio-blob','source','audio/mpeg',1,$3),
+       ($1,$2,'alternate','companion-blob','companion','audio/ogg',1,$3)`, f.org, c.VersionID, content.Hash([]byte{1})); err != nil {
+			t.Fatal(err)
+		}
+		extension := []byte(`{"audio-transcribe.transcript":{"schema_version":"1","data":{"duration_ms":9000,"segments":[
+  {"part_key":"body","start_rune":0,"end_rune":4,"start_ms":0,"end_ms":12},
+  {"part_key":"body","start_rune":4,"end_rune":10,"start_ms":25,"end_ms":54},
+  {"part_key":"other","start_rune":0,"end_rune":50,"start_ms":0,"end_ms":8000},
+  {"part_key":"body","start_rune":80,"end_rune":100,"start_ms":6000,"end_ms":9000}
+ ]}}}`)
+		if _, err := pool.Exec(t.Context(), `UPDATE record_versions SET extensions=$3::jsonb
+ WHERE (organization,id)=($1,$2)`, f.org, c.VersionID, extension); err != nil {
+			t.Fatal(err)
+		}
+
+		canonical := c
+		canonical.DisplayPayload = nil
+		reader := reader
+		reader.BlobCache = content.NewHydrationBlobCache(1 << 20)
+		check := func(t *testing.T, wantAnchor content.TemporalAnchor, modality string) {
+			t.Helper()
+			for _, tc := range []struct {
+				name      string
+				candidate content.Candidate
+			}{
+				{"canonical", canonical},
+				{"projected", c},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					m.exchanges.Store(0)
+					m.gets.Store(0)
+					got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{tc.candidate})
+					hit := got[0]
+					if err != nil || len(got) != 1 || hit.Segment.ID != c.SegmentID || hit.VersionID != c.VersionID {
+						t.Fatalf("audio hit %s: %+v, %v", c.SegmentID, got, err)
+					}
+					if d := hit.Segment.Derivation; d.Temporal == nil || *d.Temporal != wantAnchor || d.InferredModality() != modality {
+						t.Fatalf("audio derivation: %+v, want %s anchor %+v", d, modality, wantAnchor)
+					}
+					if media := hit.Media; media == nil || media.PartKey != "source" || media.MediaType != "audio/mpeg" ||
+						media.Modality != "audio" || media.DurationMS == nil || *media.DurationMS != 9000 || media.ThumbnailObjectKey != "" {
+						t.Fatalf("audio media: %+v", media)
+					}
+					if tc.name == "projected" && (m.exchanges.Load() != 1 || m.gets.Load() != 0) {
+						t.Fatalf("warm projected audio hydration used %d SQL exchanges and %d blob GETs, want one and zero", m.exchanges.Load(), m.gets.Load())
+					}
+				})
+			}
+		}
+		wantAnchor := content.TemporalAnchor{Unit: content.TemporalUnit, StartMS: 0, EndMS: 54}
+		if _, err := pool.Exec(t.Context(), `INSERT INTO version_blob_parts
+(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID, content.Hash([]byte{2})); err != nil {
+			t.Fatal(err)
+		}
+		t.Run("inline transcript", func(t *testing.T) { check(t, wantAnchor, "text") })
+
+		t.Run("compacted transcript with cover art", func(t *testing.T) {
+			blob, err := f.objects.Put(t.Context(), f.org, extension)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(t.Context(), `INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length)
+ VALUES($1,'transcript',$2,$3,$4)`, f.org, blob.Key, blob.SHA256, blob.Size); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(t.Context(), `UPDATE record_versions SET extensions='{}',extensions_blob_id='transcript'
+ WHERE (organization,id)=($1,$2)`, f.org, c.VersionID); err != nil {
+				t.Fatal(err)
+			}
+			c.DisplayPayload.CommonMetadata = []byte(`{"language":"en"}`)
+			check(t, wantAnchor, "text")
+		})
+		t.Run("explicit audio anchor overrides transcript", func(t *testing.T) {
+			if _, err := pool.Exec(t.Context(), `UPDATE segments SET derivation=derivation||
+ '{"temporal":{"unit":"milliseconds","start_ms":11,"end_ms":17},"modality":"audio"}'::jsonb
+ WHERE (organization,id)=($1,$2)`, f.org, c.SegmentID); err != nil {
+				t.Fatal(err)
+			}
+			check(t, content.TemporalAnchor{Unit: content.TemporalUnit, StartMS: 11, EndMS: 17}, "audio")
+		})
+
+		t.Run("compacted transcript without playable media", func(t *testing.T) {
+			if _, err := pool.Exec(t.Context(), `DELETE FROM version_blob_parts WHERE (organization,version_id)=($1,$2)`, f.org, c.VersionID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(t.Context(), `UPDATE segments SET derivation=derivation-'temporal'-'modality'
+ WHERE (organization,id)=($1,$2)`, f.org, c.SegmentID); err != nil {
+				t.Fatal(err)
+			}
+			changed, err := pool.Exec(t.Context(), `UPDATE accepted_revisions ar SET source_media_type='audio/mpeg'
+ FROM record_versions v WHERE (v.organization,v.id)=($1,$2)
+ AND (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)`, f.org, c.VersionID)
+			if err != nil || changed.RowsAffected() != 1 {
+				t.Fatalf("attach audio source MIME to fixture: %v, %v", changed, err)
+			}
+			m.exchanges.Store(0)
+			got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
+			hit := got[0]
+			if err != nil || len(got) != 1 || hit.Segment.ID != c.SegmentID || hit.Media != nil ||
+				hit.Segment.Derivation.Temporal == nil || *hit.Segment.Derivation.Temporal != wantAnchor || m.exchanges.Load() != 1 {
+				t.Fatalf("projected transcript without audio media: %+v, %d SQL exchanges, %v", got, m.exchanges.Load(), err)
+			}
+		})
+
+	})
+
 	for _, tc := range []struct {
 		name       string
 		partKey    string

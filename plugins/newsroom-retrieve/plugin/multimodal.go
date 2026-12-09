@@ -40,6 +40,10 @@ func spaceQueriesImage(s quivrplugin.SearchSpace) bool {
 	return slices.Contains(s.QueryModalities, "image")
 }
 
+func isAudioOnlyScope(modalities []string) bool {
+	return len(modalities) == 1 && modalities[0] == "audio"
+}
+
 func isTextOnlyScope(modalities []string) bool {
 	return len(modalities) == 1 && modalities[0] == "text"
 }

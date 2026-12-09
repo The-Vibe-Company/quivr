@@ -115,6 +115,10 @@ func PluginSegmentation(org string, v Version, recipe string, provenance json.Ra
 		}
 		d := SegmentDerivation{Ordinal: i, UTF8Start: len(string(runes[:s.Start])), UTF8End: len(string(runes[:s.End])),
 			NormalizedSHA256: Hash([]byte(text)), ModelInputSHA256: empty, LexicalText: s.LexicalText, Provenance: canonical(s.Provenance), Modality: s.Modality}
+		if s.Temporal != nil {
+			temporal := *s.Temporal
+			d.Temporal = &temporal
+		}
 		segment := Segment{PartKey: s.PartKey, Text: string(runes[s.Start:s.End]), Start: s.Start, End: s.End, Title: title, TitleKey: titleKey, Derivation: d}
 		if len(s.SourceRanges) > 0 {
 			ranges, slices, err := sources.resolve(s.SourceRanges)
@@ -200,10 +204,11 @@ func validBlobAnchors(region *ImageRegion, temporal *TemporalAnchor, modality st
 	return modality == ModalityVideo || modality == ModalityAudio && region == nil
 }
 
-// validTextAnchors checks a segment on a text Part: no spatial or temporal
-// anchor, and no modality but text.
+// validTextAnchors allows a timeline on a text Part. An explicit audio
+// modality requires a valid temporal anchor.
 func validTextAnchors(region *ImageRegion, temporal *TemporalAnchor, modality string) bool {
-	return region == nil && temporal == nil && (modality == "" || modality == ModalityText)
+	return region == nil && (temporal == nil || temporal.Valid()) &&
+		(modality == "" || modality == ModalityText || modality == ModalityAudio && temporal != nil)
 }
 
 // canonical re-encodes a JSON value with sorted keys and no spaces, so a

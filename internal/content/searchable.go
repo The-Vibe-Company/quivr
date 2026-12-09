@@ -195,7 +195,7 @@ type SegmentDerivation struct {
 	SourceRanges    []SourceRange `json:"source_ranges,omitempty"`
 	SourceSeparator string        `json:"source_separator,omitempty"`
 	Region          *ImageRegion  `json:"region,omitempty"`
-	// Temporal anchors the segment in time on a video or audio Blob Part,
+	// Temporal anchors the segment in time on a media Part or transcript,
 	// alone or with Region for a localized keyframe (ADR 0010).
 	Temporal *TemporalAnchor `json:"temporal,omitempty"`
 	// Modality is text, image, video or audio; empty on legacy derivations,
@@ -485,7 +485,12 @@ type Located struct {
 	// ExtensionsBlob carries Version extensions whose common metadata is
 	// resolved with the excerpt reads before the final serving fence.
 	ExtensionsBlob Blob
-	Sources        []LocatedSource
+	// Transcript contains the inline audio-transcribe.transcript extension data.
+	Transcript json.RawMessage
+	// TranscriptAudio is available when a transcript extension can match a
+	// text hit to audio on a Version whose default media is an image.
+	TranscriptAudio *HitMedia
+	Sources         []LocatedSource
 	// Lead is the candidate's inline lead segment (see LeadHydrator).
 	Lead *Located
 }
@@ -1292,6 +1297,9 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 			continue
 		}
 		l.Hydrated.Segment.Text = excerpts[i]
+		if len(l.Transcript) > 0 {
+			l.applyTranscript(decodeTranscript(l.Transcript))
+		}
 		if inlineLeads && cs[i].IncludeLead && l.Segment.Derivation.Ordinal > 0 {
 			lead := &Lead{}
 			if l.Lead != nil && l.Lead.Segment.ID != l.Segment.ID {
@@ -1323,6 +1331,25 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 		}
 	}
 	return out, nil
+}
+
+func (l *Located) applyTranscript(transcript transcriptMetadata) {
+	segment := &l.Segment
+	if segment.Derivation.Region == nil {
+		if anchor := transcript.anchor(*segment); anchor != nil {
+			if segment.Derivation.Temporal == nil {
+				segment.Derivation.Temporal = anchor
+			}
+			if l.TranscriptAudio != nil {
+				l.Media = l.TranscriptAudio
+			}
+		}
+	}
+	if l.Media != nil && l.Media.Modality == ModalityAudio && transcript.DurationMS != nil && *transcript.DurationMS > 0 {
+		media := *l.Media
+		media.DurationMS = transcript.DurationMS
+		l.Media = &media
+	}
 }
 
 // HydratesLeads reports whether Hydrate resolves Candidate.IncludeLead inline,
@@ -1485,7 +1512,10 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		order[groups[r.group].end] = j
 		groups[r.group].end++
 	}
-	metadata := make([]json.RawMessage, len(metadataAt))
+	metadata := make([]struct {
+		common     json.RawMessage
+		transcript transcriptMetadata
+	}, len(metadataAt))
 	// cutBlob writes the excerpts of one group's requests into their pieces;
 	// requests of distinct groups write distinct pieces.
 	cutBlob := func(e *blobCacheEntry, g blobGroup) error {
@@ -1500,13 +1530,15 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		indexed := false
 		var parts map[[2]int64]textIndex
 		var commonMetadata json.RawMessage
+		var transcript transcriptMetadata
 		var decodedMetadata bool
 		for _, j := range order[g.start:g.end] {
 			req := &requests[j]
 			if req.metadata {
 				if !decodedMetadata {
 					var extensions struct {
-						Common struct{ Data json.RawMessage } `json:"quivr.metadata"`
+						Common     struct{ Data json.RawMessage } `json:"quivr.metadata"`
+						Transcript struct{ Data json.RawMessage } `json:"audio-transcribe.transcript"`
 					}
 					if err := json.Unmarshal([]byte(blob), &extensions); err != nil {
 						return ErrArtifactCorrupt
@@ -1515,9 +1547,11 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 					if len(raw) > 0 && raw[0] == '{' && string(raw) != "{}" {
 						commonMetadata = raw
 					}
+					transcript = decodeTranscript(extensions.Transcript.Data)
 					decodedMetadata = true
 				}
-				metadata[req.at] = commonMetadata
+				metadata[req.at].common = commonMetadata
+				metadata[req.at].transcript = transcript
 				continue
 			}
 			if len(req.ranges) > 0 {
@@ -1670,7 +1704,8 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	}
 	for at, i := range metadataAt {
 		l := located[i]
-		l.CommonMetadata = metadata[at]
+		l.CommonMetadata = metadata[at].common
+		l.applyTranscript(metadata[at].transcript)
 		located[i] = l
 	}
 	out := make(map[int]string, len(located))
