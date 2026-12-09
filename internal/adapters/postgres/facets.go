@@ -32,14 +32,13 @@ func (s RecordStore) CountFacets(ctx context.Context, org string, q content.Face
 	if ownTransaction {
 		// A transaction of its own carries the planner settings; inside a
 		// caller's transaction they would outlive this read.
-		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{
+			BeginQuery: "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; " + customFacetPlansSQL,
+		})
 		if err != nil {
 			return nil, err
 		}
 		defer tx.Rollback(context.WithoutCancel(ctx))
-		if err = customPlans(ctx, tx); err != nil {
-			return nil, err
-		}
 		db = tx
 	}
 	sql, args, indexed, err := planFacetRows(ctx, db, pool, org, q, "")
@@ -67,14 +66,15 @@ type rawBucket struct {
 func decodeFacets(fields []content.FacetField, counted [][]rawBucket) ([]content.Facet, error) {
 	out := make([]content.Facet, len(fields))
 	for i, f := range fields {
-		out[i] = content.Facet{Field: f.Field, Buckets: []content.FacetBucket{}}
-		for _, raw := range counted[i] {
+		buckets := make([]content.FacetBucket, len(counted[i]))
+		for j, raw := range counted[i] {
 			b := content.FacetBucket{Count: raw.Count}
 			if err := json.Unmarshal(raw.Value, &b.Value); err != nil {
 				return nil, err
 			}
-			out[i].Buckets = append(out[i].Buckets, b)
+			buckets[j] = b
 		}
+		out[i] = content.Facet{Field: f.Field, Buckets: buckets}
 	}
 	return out, nil
 }
@@ -119,15 +119,12 @@ func planFacetRows(ctx context.Context, db querier, pool *pgxpool.Pool, org stri
 	return sql, args, false, nil
 }
 
-// customPlans plans each facet statement for the values it is given. The
+// customFacetPlansSQL plans each facet statement for the values it is given. The
 // connection pool prepares statements, and from its sixth run of one the
 // server may keep a generic plan: it knows neither the Corpus, the field nor
 // how few Records a sample keeps, so it estimates every count as small, and
 // the nested-loop plans it chooses read a field one index probe at a time.
-func customPlans(ctx context.Context, tx querier) error {
-	_, err := tx.Exec(ctx, `SELECT set_config('plan_cache_mode','force_custom_plan',true),set_config('jit','off',true)`)
-	return err
-}
+const customFacetPlansSQL = `SELECT set_config('plan_cache_mode','force_custom_plan',true),set_config('jit','off',true)`
 
 // hashJoinsOnly makes the planner join with hashes for the rest of the
 // transaction. The filter-values index holds one row for each field of each

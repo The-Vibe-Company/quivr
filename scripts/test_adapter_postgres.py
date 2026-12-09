@@ -66,6 +66,24 @@ class AdapterPostgres(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
         self.assertEqual(p.compose.calls[0], ('up', '-d', '--wait', '--wait-timeout', '120', 'postgres'))
 
+    def test_ci_gives_only_the_adapter_database_more_cpu(self):
+        for github_actions in ('true', 'false'):
+            with self.subTest(github_actions=github_actions), \
+                    mock.patch.dict(os.environ, {'GITHUB_ACTIONS': github_actions}), \
+                    mock.patch.object(ap.subprocess, 'run') as compose:
+                project = ap.Project()
+                self.projects.append(project)
+                project.compose('up', 'postgres')
+                files = ['-f', ap.COMPOSE]
+                if github_actions == 'true':
+                    override = project.directory / 'ci-resources.json'
+                    self.assertEqual(json.loads(override.read_text()), {
+                        'services': {'postgres': {'deploy': {'resources': {'limits': {'cpus': '2'}}}}},
+                    })
+                    files.extend(['-f', str(override)])
+                self.assertEqual(compose.call_args.args[0],
+                                 ['docker', 'compose', '-p', project.name, *files, 'up', 'postgres'])
+
     def run_main(self, recorder, tests):
         p = self.project(recorder)
         with mock.patch.object(ap.Project, 'test', tests), mock.patch.object(ap, 'Project', return_value=p):

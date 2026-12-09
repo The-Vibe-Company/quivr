@@ -95,6 +95,11 @@ func (s CorpusStatsStore) recordCount(ctx context.Context, org, id string, q con
 	return out, err
 }
 
+const statsCorpusFromSQL = ` FROM corpora c LEFT JOIN corpus_record_bootstrap b
+ ON (b.organization,b.corpus_id)=(c.organization,c.id)`
+
+const statsCorpusWhereSQL = ` WHERE c.organization=$1 AND c.id=$2`
+
 func statsCorpus(ctx context.Context, tx pgx.Tx, org, id string, rollup, checkCorpus bool) (content.CorpusStats, error) {
 	out := content.CorpusStats{CorpusID: id}
 	var archived bool
@@ -109,7 +114,7 @@ func statsCorpus(ctx context.Context, tx pgx.Tx, org, id string, rollup, checkCo
 		sql += "," + effectiveRetrievalSQL
 		targets = append(targets, &config)
 	}
-	sql += ` FROM corpora c LEFT JOIN corpus_record_bootstrap b ON (b.organization,b.corpus_id)=(c.organization,c.id) WHERE c.organization=$1 AND c.id=$2`
+	sql += statsCorpusFromSQL + statsCorpusWhereSQL
 	if err := tx.QueryRow(ctx, sql, org, id).Scan(targets...); err != nil {
 		return out, notFound(err)
 	}
@@ -199,20 +204,11 @@ func (s CorpusStatsStore) Bootstrap(ctx context.Context, limit int) (bool, error
 	return true, tx.Commit(ctx)
 }
 
-func statsHeader(ctx context.Context, tx pgx.Tx, org, id string) (content.CorpusStats, error) {
-	out, err := statsCorpus(ctx, tx, org, id, false, false)
-	if err != nil {
-		return out, err
-	}
-	out.Approximate = !out.Complete
-	err = tx.QueryRow(ctx, `SELECT coalesce(sum(eligible),0),coalesce(sum(catalog),0),coalesce(sum(undated),0),coalesce(sum(catalog_undated),0),
- (SELECT hour FROM corpus_record_hours WHERE organization=$1 AND corpus_id=$2 ORDER BY hour,shard LIMIT 1),
- (SELECT hour FROM corpus_record_hours WHERE organization=$1 AND corpus_id=$2 ORDER BY hour DESC,shard DESC LIMIT 1)
- FROM corpus_record_totals WHERE organization=$1 AND corpus_id=$2`, org, id).Scan(&out.Total, &out.CatalogTotal, &out.UndatedTotal, &out.CatalogUndatedTotal, &out.FirstCatalogHour, &out.LastCatalogHour)
-	return out, err
-}
-
 func (s CorpusStatsStore) CorpusStats(ctx context.Context, org, id string, q content.CorpusStatsQuery) (content.CorpusStats, error) {
+	if !q.Histogram && !q.Sources {
+		// The header and totals need only one statement snapshot.
+		return statsHeaderForCaller(ctx, s.Pool, org, id)
+	}
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return content.CorpusStats{}, err
@@ -348,23 +344,37 @@ const statsRecordsSQL = ` FROM records r LEFT JOIN record_versions v
  ON (v.organization,v.id)=(r.organization,r.current_version_id)
  WHERE r.organization=$1 AND r.corpus_id=$2`
 
-func statsHeaderForCaller(ctx context.Context, tx pgx.Tx, org, id string) (content.CorpusStats, error) {
+func statsHeaderForCaller(ctx context.Context, db querier, org, id string) (content.CorpusStats, error) {
 	args := []any{org, id}
-	acl := visibilityPredicate(ctx, &args, "r")
-	if acl == "" {
-		return statsHeader(ctx, tx, org, id)
-	}
-	out, err := statsCorpus(ctx, tx, org, id, false, false)
-	if err != nil {
-		return out, err
-	}
-	out.Complete = true
-	err = tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE `+eligibleVersionSQL+`),count(*),
- count(*) FILTER (WHERE r.current_accepted_at IS NULL AND `+eligibleVersionSQL+`),
+	complete := "coalesce(b.complete,false)"
+	// Correlate the aggregates with the header so missing or archived corpora
+	// cannot run the canonical membership scan.
+	totals := `SELECT coalesce(sum(eligible),0),coalesce(sum(catalog),0),coalesce(sum(undated),0),coalesce(sum(catalog_undated),0),
+ (SELECT hour FROM corpus_record_hours WHERE organization=$1 AND corpus_id=$2 ORDER BY hour,shard LIMIT 1),
+ (SELECT hour FROM corpus_record_hours WHERE organization=$1 AND corpus_id=$2 ORDER BY hour DESC,shard DESC LIMIT 1)
+ FROM corpus_record_totals WHERE organization=$1 AND corpus_id=$2 AND NOT c.archived`
+	if acl := visibilityPredicate(ctx, &args, "r"); acl != "" {
+		complete = "true"
+		totals = `SELECT count(*) FILTER (WHERE ` + eligibleVersionSQL + `),count(*),
+ count(*) FILTER (WHERE r.current_accepted_at IS NULL AND ` + eligibleVersionSQL + `),
  count(*) FILTER (WHERE r.current_accepted_at IS NULL),
- date_trunc('hour',min(r.current_accepted_at),'UTC'),date_trunc('hour',max(r.current_accepted_at),'UTC')`+
-		statsRecordsSQL+acl, args...).Scan(&out.Total, &out.CatalogTotal, &out.UndatedTotal, &out.CatalogUndatedTotal, &out.FirstCatalogHour, &out.LastCatalogHour)
-	return out, err
+ date_trunc('hour',min(r.current_accepted_at),'UTC'),date_trunc('hour',max(r.current_accepted_at),'UTC')` +
+			statsRecordsSQL + acl + ` AND NOT c.archived`
+	}
+	sql := "SELECT c.archived," + complete + ",statement_timestamp(),totals.*" +
+		statsCorpusFromSQL + " CROSS JOIN LATERAL (" + totals + ") totals" + statsCorpusWhereSQL
+	out := content.CorpusStats{CorpusID: id}
+	var archived bool
+	err := db.QueryRow(ctx, sql, args...).Scan(&archived, &out.Complete, &out.ObservedAt,
+		&out.Total, &out.CatalogTotal, &out.UndatedTotal, &out.CatalogUndatedTotal, &out.FirstCatalogHour, &out.LastCatalogHour)
+	if err != nil {
+		return content.CorpusStats{}, notFound(err)
+	}
+	if archived {
+		return content.CorpusStats{}, corpus.ErrArchived
+	}
+	out.Approximate = !out.Complete
+	return out, nil
 }
 
 func sharesCatalogPool(corpora corpus.Store, pool *pgxpool.Pool) bool {

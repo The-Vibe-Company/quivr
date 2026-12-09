@@ -445,6 +445,9 @@ func TestFacetPostingParity(t *testing.T) {
 			if tracer.saw("FROM pg_index") {
 				t.Fatal("warm facet count checked pg_index")
 			}
+			if calls := tracer.count(""); calls > 4 {
+				t.Fatalf("exact compact count used %d database calls, want at most 4", calls)
+			}
 
 		})
 	}
@@ -532,7 +535,7 @@ func TestFacetPostingParity(t *testing.T) {
 		if err = hashJoinsOnly(ctx, tx); err != nil {
 			t.Fatal(err)
 		}
-		if err = customPlans(ctx, tx); err != nil {
+		if _, err = tx.Exec(ctx, customFacetPlansSQL); err != nil {
 			t.Fatal(err)
 		}
 		sql, args := filterValuesFacetRowsSQL(ctx, org, q, "")

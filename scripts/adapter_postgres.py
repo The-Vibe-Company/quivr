@@ -27,6 +27,15 @@ class Project:
         self.directory = ROOT / '.scratch' / self.name
         self.directory.mkdir(parents=True, mode=0o700)
         self.directory.chmod(0o700)
+        self.compose_files = ['-f', COMPOSE]
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            # Parallel fixtures share this server. Give the adapter lane more
+            # CPU than the small deployment profile so setup fits test deadlines.
+            resources = self.directory / 'ci-resources.json'
+            resources.write_text(json.dumps({
+                'services': {'postgres': {'deploy': {'resources': {'limits': {'cpus': '2'}}}}},
+            }))
+            self.compose_files.extend(['-f', str(resources)])
 
     def compose(self, *args, **kwargs):
         # Compose interpolates every service of the shared file; only postgres starts,
@@ -35,7 +44,7 @@ class Project:
         env.update(QUIVR_DB_PASSWORD=self.password, QUIVR_LOCAL_ROOT=str(self.directory),
                    QUIVR_MODEL_ROOT=str(self.directory), QUIVR_POSTGRES_MEMORY_MB='1024',
                    QUIVR_POSTGRES_VOLUME_MB='327680')
-        return subprocess.run(['docker', 'compose', '-p', self.name, '-f', COMPOSE, *args], check=True, cwd=ROOT, env=env, **kwargs)
+        return subprocess.run(['docker', 'compose', '-p', self.name, *self.compose_files, *args], check=True, cwd=ROOT, env=env, **kwargs)
 
     def start(self):
         """Start PostgreSQL and write the adapter configuration: this database only."""
