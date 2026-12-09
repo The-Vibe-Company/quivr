@@ -15,8 +15,7 @@ def binary(stack):
 
 
 def pins(stack):
-    stack.state.setdefault('fixture_plugin_port', normalizer_plugin.stack_port())
-    stack.save()
+    stack.ensure_state('fixture_plugin_port', normalizer_plugin.stack_port)
     return [{'manifest': str(MANIFEST), 'endpoint': f"http://127.0.0.1:{stack.state['fixture_plugin_port']}"}]
 
 
@@ -40,14 +39,12 @@ def spawn(stack, executable):
     logfile = stack.directory / 'fixture-plugin.log'
     with logfile.open('a') as log:
         process = subprocess.Popen([str(executable)], cwd=ROOT, env=env, stdout=log, stderr=log, start_new_session=True)
-    stack.state['fixture_plugin_pid'] = process.pid
-    stack.save()
+    stack.set_state('fixture_plugin_pid', process.pid)
     return [(process, lambda: healthy(stack), f'fixture plugin not healthy, inspect {logfile}')]
 
 
 def stop(stack):
-    pid = stack.state.pop('fixture_plugin_pid', None)
-    stack.save()
+    pid = stack.pop_state('fixture_plugin_pid')
     if pid is not None:
         try:
             os.killpg(pid, signal.SIGTERM)

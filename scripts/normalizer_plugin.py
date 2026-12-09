@@ -69,10 +69,11 @@ def select(stack, name):
         if not (path / 'quivr-plugin.yaml').is_file():
             raise ValueError(f'unknown normalizer {name!r}; QUIVR_NORMALIZER is one of: {", ".join(CHOICES)}, or a plugin directory with a quivr-plugin.yaml')
         name = str(path)
-        stack.state['custom_plugin'] = {'port': int(os.environ.get('QUIVR_NORMALIZER_PORT') or 9900),
-                                        'configuration': json.loads(os.environ.get('QUIVR_NORMALIZER_CONFIG') or '{}')}
-    stack.state['normalizer'] = name
-    stack.save()
+        custom_plugin = {'port': int(os.environ.get('QUIVR_NORMALIZER_PORT') or 9900),
+                         'configuration': json.loads(os.environ.get('QUIVR_NORMALIZER_CONFIG') or '{}')}
+        stack.mutate_state(lambda state: state.update(custom_plugin=custom_plugin, normalizer=name))
+        return
+    stack.set_state('normalizer', name)
 
 
 def selected(stack):
@@ -127,7 +128,7 @@ def pin(stack, manifest_path=None, configuration=None):
     if name not in PLUGINS or (manifest_path is None and not manifest(stack).exists()):
         return None
     _, routed_types, default = PLUGINS[name]
-    stack.state.setdefault('plugin_port', stack_port())
+    stack.ensure_state('plugin_port', stack_port)
     return {'manifest': str(manifest_path or manifest(stack)), 'endpoint': f"http://127.0.0.1:{stack.state['plugin_port']}",
             'configuration': configuration if configuration is not None else default,
             'routes': [{'media_type': value, 'mode': 'required'} for value in routed_types]}
@@ -158,9 +159,8 @@ def prepare(stack, quivr_ready=None):
     pdf-text is installed into the SDK virtualenv with its pinned dependencies;
     the template is scaffolded once with the stack's quivr binary.
     """
-    stack.state.setdefault('normalizer', 'pdf-text')
-    stack.state.setdefault('plugin_port', stack_port())
-    stack.save()
+    stack.ensure_state('normalizer', 'pdf-text')
+    stack.ensure_state('plugin_port', stack_port)
     name = selected(stack)
     if name in {'pdf-text', 'newsml-g2'}:
         imports = 'import pdf_text, pypdf, cryptography' if name == 'pdf-text' else 'import newsml_g2, defusedxml'
@@ -206,8 +206,7 @@ def spawn(stack):
     logfile = stack.directory / 'normalizer-plugin.log'
     with logfile.open('a') as log:
         p = subprocess.Popen([str(python()), '-m', PLUGINS[selected(stack)][0]], cwd=directory(stack), env=env, stdout=log, stderr=log, start_new_session=True)
-    stack.state['plugin_pid'] = p.pid
-    stack.save()
+    stack.set_state('plugin_pid', p.pid)
     return [(p, lambda: healthy(stack), f'normalizer plugin not healthy, inspect {logfile}')]
 
 
@@ -230,8 +229,7 @@ def await_sidecars(sidecars):
 
 
 def stop(stack):
-    pid = stack.state.pop('plugin_pid', None)
-    stack.save()
+    pid = stack.pop_state('plugin_pid')
     if pid is None:
         return
     try:

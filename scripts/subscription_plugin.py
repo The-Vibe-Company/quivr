@@ -56,10 +56,8 @@ def described_mode(verification):
 
 
 def select(stack, enabled, described='off', template=True):
-    stack.state['alerts_plugin'] = bool(enabled)
-    stack.state['described'] = described
-    stack.state['subscription_template'] = bool(template)
-    stack.save()
+    stack.mutate_state(lambda state: state.update(alerts_plugin=bool(enabled), described=described,
+                                                  subscription_template=bool(template)))
 
 
 def kinds(stack, described=None):
@@ -93,7 +91,7 @@ def pins(stack, described=None):
     ``described='off'`` pins alerts as an installation without a TypeSafe key would."""
     out = []
     for name, path, _, port in running(stack):
-        stack.state.setdefault(port, normalizer_plugin.stack_port())
+        stack.ensure_state(port, normalizer_plugin.stack_port)
         pin = {'manifest': str(path / 'quivr-plugin.yaml'), 'endpoint': f"http://127.0.0.1:{stack.state[port]}"}
         if name == 'alerts':
             pin['configuration'] = ALERTS_CONFIGURATION
@@ -116,9 +114,8 @@ def describe(stack):
 
 def prepare(stack, quivr_ready=None):
     """Scaffold the template once, install plugins/alerts into the SDK virtualenv, and assign ports."""
-    stack.state.setdefault('subscription_plugin_port', normalizer_plugin.stack_port())
-    stack.state.setdefault('alerts_plugin_port', normalizer_plugin.stack_port())
-    stack.save()
+    stack.ensure_state('subscription_plugin_port', normalizer_plugin.stack_port)
+    stack.ensure_state('alerts_plugin_port', normalizer_plugin.stack_port)
     if stack.state.get('alerts_plugin', True):
         with normalizer_plugin.sdk_install_lock:
             python = normalizer_plugin.python()
@@ -158,13 +155,12 @@ def fake_healthy(stack):
 
 def spawn_fake(stack):
     """The fake System One server described alerts talk to in verification (alerts.fake_system_one)."""
-    stack.state.setdefault('fake_system_one_port', normalizer_plugin.stack_port())
+    stack.ensure_state('fake_system_one_port', normalizer_plugin.stack_port)
     logfile = stack.directory / 'fake-system-one.log'
     with logfile.open('a') as log:
         p = subprocess.Popen([str(normalizer_plugin.python()), '-m', 'alerts.fake_system_one', '--port', str(stack.state['fake_system_one_port']), '--key', FAKE_KEY],
                              cwd=ALERTS, env=plugin_environment.inherited(), stdout=log, stderr=log, start_new_session=True)
-    stack.state['fake_system_one_pid'] = p.pid
-    stack.save()
+    stack.set_state('fake_system_one_pid', p.pid)
     return p, partial(fake_healthy, stack), f'fake System One server not healthy, inspect {logfile}'
 
 
@@ -191,8 +187,7 @@ def spawn(stack):
         logfile = stack.directory / ('subscription-plugin.log' if name == NAME else 'alerts-plugin.log')
         with logfile.open('a') as log:
             p = subprocess.Popen([str(normalizer_plugin.python()), '-m', module], cwd=path, env=env, stdout=log, stderr=log, start_new_session=True)
-        stack.state[f'{port}_pid'] = p.pid
-        stack.save()
+        stack.set_state(f'{port}_pid', p.pid)
         pending.append((p, partial(healthy, stack, port), f'{name} alert-rule plugin not healthy, inspect {logfile}'))
     return pending
 
@@ -200,8 +195,7 @@ def spawn(stack):
 def stop(stack):
     # subscription_plugin_pid is where stacks started before plugins/alerts recorded the template.
     for port, key in (('subscription_plugin_port', 'subscription_plugin_pid'), ('subscription_plugin_port', 'subscription_plugin_port_pid'), ('alerts_plugin_port', 'alerts_plugin_port_pid'), (None, 'fake_system_one_pid')):
-        pid = stack.state.pop(key, None)
-        stack.save()
+        pid = stack.pop_state(key)
         if pid is None:
             continue
         try:
@@ -273,8 +267,7 @@ def upgrade(stack):
     shutil.copytree(directory(stack), copy, ignore=shutil.ignore_patterns('__pycache__'))
     manifest_next = copy / 'quivr-plugin.yaml'
     manifest_next.write_text(manifest_next.read_text().replace(f'version: {VERSION}', 'version: 0.2.0', 1))
-    stack.state.setdefault('subscription_plugin_next_port', normalizer_plugin.stack_port())
-    stack.save()
+    stack.ensure_state('subscription_plugin_next_port', normalizer_plugin.stack_port)
     port = stack.state['subscription_plugin_next_port']
     env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(port), 'QUIVR_PLUGIN_MANIFEST': str(manifest_next)}
     with (stack.directory / 'subscription-plugin-next.log').open('a') as log:
