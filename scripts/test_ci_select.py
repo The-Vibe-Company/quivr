@@ -326,7 +326,7 @@ class ImageBatch(unittest.TestCase):
             def run(command, **kwargs):
                 if command[:3] == ['docker', 'image', 'rm']:
                     removed.append(command[-1])
-                if command[0] == 'bash' and command[1].name == 'scan_image.sh' and '/quivr-web@' in command[2]:
+                if command[0] == 'bash' and command[1].name == 'scan_image.sh' and kwargs['cwd'].name == 'quivr-web':
                     (kwargs['cwd'] / 'scan-report.txt').write_text('Critical fixed findings')
                     raise subprocess.CalledProcessError(1, command)
                 if command[0] == 'timeout' and 'bash' in command:
