@@ -25,7 +25,7 @@ func TestRankedGroupCapAllowsInlineDisplay(t *testing.T) {
 			store.grpc = denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
 				calls++
 				group := req.GetGroupBy()
-				if req.GetLimit() != 200 || group.GetNumberOfGroups() != 100 || group.GetObjectsPerGroup() != 2 {
+				if req.GetLimit() != 400 || group.GetNumberOfGroups() != 200 || group.GetObjectsPerGroup() != 2 {
 					t.Fatalf("unexpected ranking window: %v", req)
 				}
 				fields := req.GetProperties().GetNonRefProperties()
@@ -45,8 +45,8 @@ func TestRankedGroupCapAllowsInlineDisplay(t *testing.T) {
 				}
 				return &pb.SearchReply{GroupByResults: []*pb.GroupByResult{denseSearchGroup("version", row)}}, nil
 			}}
-			branch := searchBranch{mode: "semantic", vector: []float32{1}, groupBy: "versionId", groupCount: 100, groupSize: 2}
-			rows, err := store.searchRankedPassages(t.Context(), collection, branch, equal(itemKind, segmentKind), 200)
+			branch := searchBranch{mode: "semantic", vector: []float32{1}, groupBy: "versionId", groupCount: 200, groupSize: 2}
+			rows, err := store.searchRankedPassages(t.Context(), collection, branch, equal(itemKind, segmentKind), 400)
 			if err != nil || len(rows) != 1 || rows[0].candidate(true).Score != 0.75 {
 				t.Fatalf("unexpected ranked rows %+v: %v", rows, err)
 			}
