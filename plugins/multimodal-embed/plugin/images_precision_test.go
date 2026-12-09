@@ -3,12 +3,15 @@ package plugin
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"image/png"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -331,6 +334,53 @@ func TestImageCropsDecodeWebPAndHonourExifOrientation(t *testing.T) {
 	}
 	if !isRed(tl.At(35, 5)) || !isBlue(bl.At(35, 135)) {
 		t.Fatalf("rotated crops are not upright: top-left crop top %v, bottom-left crop bottom %v", tl.At(35, 5), bl.At(35, 135))
+	}
+}
+
+// Owns encoded byte parity with the pre-pooling path. Check retained crops
+// after more encodes have had a chance to reuse their scratch.
+func TestCropEncodingByteParity(t *testing.T) {
+	pattern := func(w, h int) *image.RGBA {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				img.SetRGBA(x, y, color.RGBA{R: uint8(x*3 + y), G: uint8(x + y*5), B: uint8(x ^ y), A: 255})
+			}
+		}
+		return img
+	}
+	src := pattern(233, 117)
+	var pngSource bytes.Buffer
+	if err := png.Encode(&pngSource, src); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, mediaType string
+		raw             []byte
+		sha256          string
+	}{
+		{"rotated JPEG", "image/jpeg", exifJPEG(t, src, 6, binary.BigEndian), "119fb7b05d47e2fa6f2e49c331fc45ba3e267c4f61734b6feb190bbf6be5776b"},
+		{"PNG", "image/png", pngSource.Bytes(), "df217f36a0802174ef4a59b6794e4719aa492e19109a95a3459ebeb32832089d"},
+		{"WebP", "image/webp", solidWebP(233, 117, color.RGBA{R: 10, G: 200, B: 30, A: 255}), "2e8528fbb098acd06480e99e0e85102bcfd4b17a623e25262eda46d6d7fcf75f"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decoded, format, err := image.Decode(bytes.NewReader(tc.raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			upright := orientImage(decoded, exifOrientation(tc.raw))
+			crops := encodeImageCrops(upright, format, tc.raw, tc.mediaType, quads70Crops)
+			other := pattern(74, 49)
+			encodeImageCrops(other, "png", pngSource.Bytes(), "image/png", quads70Crops)
+			encodeImageCrops(other, "jpeg", tc.raw, "image/jpeg", quads70Crops)
+			digest := sha256.New()
+			for _, crop := range crops {
+				digest.Write(crop.data)
+			}
+			if got := hex.EncodeToString(digest.Sum(nil)); got != tc.sha256 {
+				t.Fatalf("encoded quad SHA-256 = %s, want %s", got, tc.sha256)
+			}
+		})
 	}
 }
 

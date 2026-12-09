@@ -124,10 +124,12 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	reusable := len(images) > 0 && req.Version.RecordVersionID != ""
 	var key [32]byte
 	var plan segmentPlan
+	cachedPlan := false
 	if reusable {
 		key = imagePlanKey(req, images)
 		if !segmentsOnly {
 			plan = i.imagePlans.get(key)
+			cachedPlan = plan.segments != nil
 		}
 	}
 	if plan.segments == nil {
@@ -199,7 +201,10 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	}()
 
 	var imageDone chan imageResult
-	visualSpecs := slices.Clone(plan.visuals)
+	visualSpecs := plan.visuals
+	if cachedPlan {
+		visualSpecs = slices.Clone(visualSpecs)
+	}
 	if len(visualSpecs) > 0 {
 		// Use the current invocation's credentials. A stored plan has no
 		// signed URLs, and a Stage-1 URL may have expired before Stage 2.
