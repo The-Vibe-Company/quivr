@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import modal
+from modal.experimental import stop_fetching_inputs
 
 import transcribe_core as core
 
@@ -99,7 +100,7 @@ class Transcribe:
         env.pop('INFERENCE_API_KEY', None)
         self.server = subprocess.Popen(
             ['vllm', 'serve', MODEL_DIR, '--served-model-name', CONFIG.model,
-             '--host', '127.0.0.1', '--port', str(VLLM_PORT)],
+             '--host', '127.0.0.1', '--port', str(VLLM_PORT), '--trust-remote-code'],
             env=env,
             start_new_session=True,
         )
@@ -144,7 +145,12 @@ class Transcribe:
     @modal.asgi_app()
     def web(self):
         async def upstream(path, content_type, body):
-            status, mime, payload = await asyncio.to_thread(request_vllm, path, content_type, body)
+            try:
+                status, mime, payload = await asyncio.to_thread(request_vllm, path, content_type, body)
+            except OSError:
+                if self.server.poll() is not None:
+                    await stop_fetching_inputs.aio()
+                raise
             if path == '/metrics' and status == 200:
                 used_mib = await asyncio.to_thread(gpu_memory_used_mib)
                 if used_mib is not None:

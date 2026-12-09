@@ -69,6 +69,7 @@ def repeat_wav(speech, seconds):
     buffer = io.BytesIO()
     with wave.open(buffer, 'wb') as output:
         output.setparams(params)
+        output.setnframes(0)
         for _ in range(repeats):
             output.writeframesraw(pcm)
         output.writeframesraw(pcm[:remainder * frame_width])
@@ -142,9 +143,9 @@ def main(argv=None):
         origin = research_origin(args.url)
     except ValueError as error:
         parser.error(str(error))
-    if (args.warm_samples < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds < 300
+    if (args.warm_samples < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds <= 300
             or not math.isfinite(args.timeout) or args.timeout <= 0):
-        parser.error('require positive warm samples and timeout, and at least 300 seconds of idle time')
+        parser.error('require positive warm samples and timeout, and more than 300 seconds of idle time')
     key = os.environ.get('INFERENCE_API_KEY', '')
     if not key.strip():
         parser.error('set INFERENCE_API_KEY')

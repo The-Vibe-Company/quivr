@@ -68,8 +68,8 @@ class ConfigTests(unittest.TestCase):
         })
         self.assertEqual(nano.app_name, 'transcribe-experiment')
         self.assertEqual(nano.secret_name, 'research-key')
-        self.assertRegex(nano.revision, r'^[a-f0-9]{40}$')
-        self.assertNotEqual(nano.revision, config.revision)
+        self.assertEqual(config.revision, 'faabecdb2427a8a7d2ea1715927cb8cf8caf4f25')
+        self.assertEqual(nano.revision, 'afd6933fb4202af436a027b70aa3f8cab490769c')
 
     def test_invalid_deployment_settings(self):
         for key, value in (
@@ -115,6 +115,17 @@ class GatewayTests(unittest.TestCase):
             ('temperature', '0'), ('response_format', 'verbose_json'), ('timestamp_granularities[]', 'word'),
         ):
             self.assertIn(f'name="{name}"\r\n\r\n{value}\r\n'.encode(), forwarded)
+
+    def test_rejects_unusable_bearer_keys(self):
+        for key in ('', 'two words', 'clé', 'key\n'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'visible ASCII'):
+                core.create_app(key, self.config, self.upstream)
+
+    def test_rejects_websocket_with_a_protocol_close(self):
+        send = AsyncMock()
+        asyncio.run(self.app({'type': 'websocket'}, AsyncMock(), send))
+        send.assert_awaited_once_with({'type': 'websocket.close', 'code': 1000})
+        self.upstream.assert_not_awaited()
 
     def test_rejects_wrong_bearer_before_reading_or_dispatch(self):
         for path, method in (('/v1/audio/transcriptions', 'POST'), ('/health', 'GET'), ('/metrics', 'GET')):
@@ -169,16 +180,17 @@ class GatewayTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
-    def test_ci_and_production_refuse_before_benchmark(self):
-        for env, url, message in (
-            ({'CI': 'true'}, 'https://transcribe.example', 'disabled in CI'),
-            ({}, 'https://workspace--quivr-inference-eu-web.modal.run', 'production inference URL'),
+    def test_invalid_live_runs_refuse_before_benchmark(self):
+        for env, args, message in (
+            ({'CI': 'true'}, ['https://transcribe.example'], 'disabled in CI'),
+            ({}, ['https://workspace--quivr-inference-eu-web.modal.run'], 'production inference URL'),
+            ({}, ['https://transcribe.example', '--idle-seconds', '300'], 'more than 300 seconds'),
         ):
-            with (self.subTest(url=url), patch.dict(os.environ, env, clear=True),
+            with (self.subTest(args=args), patch.dict(os.environ, env, clear=True),
                   patch.object(benchmark, 'benchmark') as run,
                   contextlib.redirect_stderr(io.StringIO()) as stderr,
                   self.assertRaises(SystemExit) as error):
-                benchmark.main(['--url', url])
+                benchmark.main(['--url', *args])
             self.assertEqual(error.exception.code, 2)
             self.assertIn(message, stderr.getvalue())
             run.assert_not_called()

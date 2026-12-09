@@ -201,9 +201,9 @@ def normalize_transcription(body, response_format):
 
 def create_app(api_key, config, upstream):
     """Build an ASGI app using a transport that returns (status, content_type, bytes)."""
-    if not api_key or not api_key.strip():
-        raise ValueError('INFERENCE_API_KEY must be nonempty')
-    expected = b'Bearer ' + api_key.encode()
+    if not re.fullmatch(r'[!-~]+', api_key):
+        raise ValueError('INFERENCE_API_KEY must contain only visible ASCII characters')
+    expected = b'Bearer ' + api_key.encode('ascii')
 
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
@@ -214,12 +214,17 @@ def create_app(api_key, config, upstream):
                     return
                 await send({'type': 'lifespan.startup.complete'})
 
+        if scope['type'] == 'websocket':
+            await send({'type': 'websocket.close', 'code': 1000})
+        if scope['type'] != 'http':
+            return
+
         headers = dict(scope['headers'])
         path = scope['path']
-        auth = headers.get(b'authorization', b'')
+        authorization = [value for name, value in scope['headers'] if name == b'authorization']
         extra_headers = []
         try:
-            if not hmac.compare_digest(auth, expected):
+            if len(authorization) != 1 or not hmac.compare_digest(authorization[0], expected):
                 extra_headers.append((b'www-authenticate', b'Bearer'))
                 raise RequestError(401, 'Bearer authentication required')
             methods = {TRANSCRIPTIONS: 'POST', '/health': 'GET', '/metrics': 'GET'}
