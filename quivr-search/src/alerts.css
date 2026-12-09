@@ -919,6 +919,12 @@ button.caught-title:hover {
   font-size: 11.5px;
   line-height: 1.5;
 }
+/* Rows below the fold skip layout and paint until they scroll into view; the
+   reserved block size keeps the scrollbar steady. */
+.caught {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 56px;
+}
 .alerts-empty {
   max-width: 460px;
   margin: 48px auto;
@@ -1438,5 +1444,15 @@ button.caught-title:hover {
   }
   .alert-field .button.primary {
     padding: 10px 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .alerts-table tr[data-highlight] td,
+  .caught[data-fresh] {
+    animation: none;
+  }
+  .score-tip {
+    transition: none;
   }
 }

@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -32,11 +33,10 @@ import {
   type Dated,
 } from "../../lib/alertStats";
 import { HAND_NAMESPACE, type FeedItem } from "../../lib/feed";
-import type { Connector } from "../../lib/connectors";
+import { groupSources, type Connector } from "../../lib/connectors";
 import { longTime, plural } from "../../lib/format";
 import { daily, dayLabel } from "../../lib/moments";
 import { print } from "../../lib/notation";
-import { groupSources } from "../connectors/SourceList";
 import { Reader } from "../feed/Reader";
 import { SourceLogo, logoIds } from "../feed/SourceLogo";
 import {
@@ -60,6 +60,9 @@ type Status = "loading" | "ready" | "unavailable" | "error";
 
 const dayMonth = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short" });
 const decimal = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
+
+/** A stable empty list, so memoized rows keep their props across renders. */
+const NO_DATED: Dated[] = [];
 
 const KINDS: Record<string, string> = { keywords: "Mots précis", described: "Sujet décrit" };
 
@@ -346,7 +349,6 @@ export function AlertsView({
     const timer = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(timer);
   }, []);
-  useEffect(() => setNow(Date.now()), [feedItems]);
 
   // Closing the reader from the keyboard gives the focus back to the article
   // that opened it; closing it with the mouse leaves focus where the click put it.
@@ -361,7 +363,7 @@ export function AlertsView({
       window.removeEventListener("pointerdown", pointer, true);
     };
   }, []);
-  const closeReader = () => {
+  const closeReader = useCallback(() => {
     const record = doc?.record;
     onCloseDoc();
     if (record && keyboard.current)
@@ -370,33 +372,57 @@ export function AlertsView({
           .querySelector<HTMLElement>(`.caught[data-record="${CSS.escape(record)}"] .caught-title`)
           ?.focus(),
       );
-  };
+  }, [doc?.record, onCloseDoc]);
 
   // In the reader, ↑ ↓ open the article above or below in the alert's list
   // and Escape closes it.
-  const shown = detail?.alert_id === currentID ? detail.matches.filter((m) => m.available) : [];
+  const shown = useMemo(
+    () => (detail?.alert_id === currentID ? detail.matches.filter((m) => m.available) : []),
+    [detail, currentID],
+  );
   const at = doc ? shown.findIndex((m) => m.record_id === doc.record) : -1;
-  const step = (delta: 1 | -1) => {
-    const next = shown[at < 0 ? 0 : at + delta];
-    if (next) onOpen(next.record_id, next.version_id);
+  const step = useCallback(
+    (delta: 1 | -1) => {
+      const next = shown[at < 0 ? 0 : at + delta];
+      if (next) onOpen(next.record_id, next.version_id);
+    },
+    [shown, at, onOpen],
+  );
+  // The listener reads the latest handler through a ref, so it is attached
+  // once while an article is open instead of on every render.
+  const onKeydown = useRef<(event: KeyboardEvent) => void>(() => {});
+  onKeydown.current = (event: KeyboardEvent) => {
+    const target = event.target as HTMLElement;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable) return;
+    if (document.querySelector("dialog[open]") || target.closest(".menu:has(.menu-panel)")) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeReader();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      step(event.key === "ArrowDown" ? 1 : -1);
+    }
   };
+  const reading = Boolean(doc);
   useEffect(() => {
-    if (!doc) return;
-    const listener = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement;
-      if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable) return;
-      if (document.querySelector("dialog[open]") || target.closest(".menu:has(.menu-panel)")) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        closeReader();
-      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        step(event.key === "ArrowDown" ? 1 : -1);
-      }
-    };
+    if (!reading) return;
+    const listener = (event: KeyboardEvent) => onKeydown.current(event);
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
-  });
+  }, [reading]);
+
+  const terms = useMemo(() => {
+    const found = shown.find((m) => m.record_id === doc?.record)?.terms || [];
+    return found.flatMap((t) => tokenize(t.term));
+  }, [shown, doc?.record]);
+  const caughtByDoc = useMemo(
+    () => (doc ? alerts.filter((a) => matched[doc.record]?.includes(a.alert_id)) : []),
+    [alerts, matched, doc?.record],
+  );
+  const canStep = useMemo(
+    () => ({ back: at > 0, forward: at >= 0 && at < shown.length - 1 }),
+    [at, shown.length],
+  );
 
   // What an alert can watch: every source of the demo, and texts added by hand.
   const sources = [
@@ -500,7 +526,7 @@ export function AlertsView({
                     <AlertRow
                       key={alert.alert_id}
                       alert={alert}
-                      caught={caught.get(alert.alert_id) || []}
+                      caught={caught.get(alert.alert_id) || NO_DATED}
                       isUnread={isUnread}
                       every={sources}
                       logoOf={logoOf}
@@ -636,13 +662,13 @@ export function AlertsView({
             doc={doc}
             item={byRecord.get(doc.record)}
             corpus={corpus}
-            terms={(shown.find((m) => m.record_id === doc.record)?.terms || []).flatMap((t) => tokenize(t.term))}
-            caught={alerts.filter((a) => matched[doc.record]?.includes(a.alert_id))}
+            terms={terms}
+            caught={caughtByDoc}
             feedById={byRecord}
             logoOf={logoOf}
             onClose={closeReader}
             onStep={step}
-            canStep={{ back: at > 0, forward: at >= 0 && at < shown.length - 1 }}
+            canStep={canStep}
             onOpen={onOpen}
             onSimilar={onSimilar}
           />
@@ -709,7 +735,7 @@ function KindTile({ kind, size = 15 }: { kind: string; size?: number }) {
   );
 }
 
-function AlertRow({
+const AlertRow = memo(function AlertRow({
   alert,
   caught,
   isUnread,
@@ -805,7 +831,7 @@ function AlertRow({
       </td>
     </tr>
   );
-}
+});
 
 /** What the alert looks for: its words as chips, or its description. */
 function Rule({ alert, every, logoOf }: { alert: Alert; every: string[]; logoOf: Map<string, string> }) {
