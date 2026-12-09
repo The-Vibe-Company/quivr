@@ -63,6 +63,25 @@ def ci_dependencies_installed():
     )
 
 
+def chromium_installed():
+    # Ask the installed Playwright version for the platform-specific paths,
+    # including the headless shell used by the demo and its FFmpeg dependency.
+    probe = '''
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const load = require('node:module').createRequire(path.resolve('quivr-search/package.json'));
+        const { registry } = load('playwright-core/lib/coreBundle').registry;
+        for (const name of ['chromium', 'chromium-headless-shell', 'ffmpeg']) {
+            const browser = registry.findExecutable(name);
+            const executable = browser.executablePath();
+            if (!fs.statSync(executable).isFile()) process.exit(1);
+            fs.accessSync(executable, fs.constants.X_OK);
+            fs.accessSync(path.join(browser.directory, 'INSTALLATION_COMPLETE'));
+        }
+    '''
+    return subprocess.run(['node', '-e', probe], cwd=ROOT, stderr=subprocess.DEVNULL).returncode == 0
+
+
 def stop_browser_tests(tests):
     # Playwright needs time to close Chromium, which runs in its own group.
     with suppress(ProcessLookupError):
@@ -118,7 +137,7 @@ def main():
         else:
             ci_dependencies.run_dependency(['npm', 'ci', '--prefix', 'quivr-search'])
         run(['npm', 'run', 'build', '--prefix', 'quivr-search'])
-        if isolated:
+        if isolated and not chromium_installed():
             ci_dependencies.run_dependency(['quivr-search/node_modules/.bin/playwright', 'install', 'chromium'])
         # The Alertes tab needs the alerts plugin, whatever QUIVR_ALERTS says. Described
         # alerts are judged by the fake System One server in verification, by TypeSafe

@@ -4,6 +4,8 @@ import pathlib
 import tempfile
 import unittest
 
+import yaml
+
 import release_images
 
 
@@ -16,6 +18,10 @@ class ReleaseImagesTests(unittest.TestCase):
             'cpu-embeddings': 'ghcr.io/example/quivr-cpu-embeddings',
             'postgres': 'ghcr.io/example/quivr-postgres', 'seaweed': 'ghcr.io/example/quivr-seaweed',
             'tei': 'ghcr.io/example/quivr-tei'})
+        manifest_ids = {p.parent.name: yaml.safe_load(p.read_text())['id']
+                        for p in (release_images.ROOT / 'plugins').glob('*/quivr-plugin.yaml')}
+        self.assertEqual({entry['plugin']: entry['plugin_id'] for entry in result if entry['plugin']},
+                         manifest_ids)
 
     def test_accepts_stable_2x_and_alpha_release_tags(self):
         self.assertEqual(release_images.version('v2.0.0'), '2.0.0')
@@ -31,7 +37,7 @@ class ReleaseImagesTests(unittest.TestCase):
             root = pathlib.Path(tmp)
             plugin = root / 'plugins' / 'feed'
             plugin.mkdir(parents=True)
-            (plugin / 'quivr-plugin.yaml').write_text('id: example.feed\n')
+            (plugin / 'quivr-plugin.yaml').write_text('"id": "example.feed" # release image ID\n')
             with self.assertRaisesRegex(ValueError, 'runtime'):
                 release_images.inventory(root, 'example/quivr')
             (plugin / 'go.mod').write_text('module example.invalid/feed\n')

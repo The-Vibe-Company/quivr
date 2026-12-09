@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -211,7 +212,7 @@ class Selection(unittest.TestCase):
             self.assertEqual(set(ci_select.changed_paths(base, 'HEAD', root)), {'old.txt', 'new.txt', 'deleted.txt'})
             self.assertIsNone(ci_select.changed_paths('missing-base', 'HEAD', root))
 
-    def test_cli_main_label_and_reusable_release_select_full_and_write_outputs(self):
+    def test_stdlib_cli_selects_full_matrix_for_main_label_and_release(self):
         for event in [{'event_name': 'push'}, {'event_name': 'workflow_call'},
                       {'event_name': 'workflow_dispatch'},
                       {'event_name': 'release'},
@@ -220,7 +221,7 @@ class Selection(unittest.TestCase):
                 event_file = Path(folder) / 'event.json'
                 event_file.write_text(json.dumps(event))
                 output = Path(folder) / 'outputs'
-                result = subprocess.run(['python3', str(ci_select.ROOT / 'scripts/ci_select.py')],
+                result = subprocess.run([sys.executable, '-ES', str(ci_select.ROOT / 'scripts/ci_select.py')],
                                         env={**os.environ, 'GITHUB_EVENT_NAME': event['event_name'],
                                              'GITHUB_EVENT_PATH': str(event_file), 'GITHUB_OUTPUT': str(output)},
                                         capture_output=True, text=True)

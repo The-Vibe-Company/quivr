@@ -4,7 +4,7 @@
 Rebuilds a Go binary only when its module sources, local ``go.mod`` replace
 dependencies, Go toolchain binary, or effective ``go env`` build environment
 change. Serializes check/build/publish per binary with an advisory file lock
-and pairs the binary inode/size with its fingerprint in a single atomic stamp.
+and pairs the binary identity and digest with its fingerprint in an atomic stamp.
 """
 from __future__ import annotations
 
@@ -455,12 +455,18 @@ def _stamp_matches(target: pathlib.Path, stamp_path: pathlib.Path, expected: str
         st = target.stat()
     except (OSError, ValueError):
         return False
-    return (
-        isinstance(record, dict)
-        and record.get('fingerprint') == expected
-        and record.get('inode') == st.st_ino
-        and record.get('size') == st.st_size
-    )
+    if not isinstance(record, dict) or record.get('fingerprint') != expected or record.get('size') != st.st_size:
+        return False
+    if record.get('inode') == st.st_ino and record.get('mtime_ns', st.st_mtime_ns) == st.st_mtime_ns:
+        return True
+    # A CI archive restore gives the binary a new inode. Verify its bytes.
+    if not record.get('sha256'):
+        return False
+    try:
+        with target.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest() == record['sha256']
+    except OSError:
+        return False
 
 
 @contextlib.contextmanager
@@ -507,9 +513,12 @@ def _build_uncached(
         ]
         subprocess.run(command, cwd=cwd, env=env, check=True)
         os.chmod(tmp_path, 0o755)
+        with tmp_path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         os.replace(tmp_path, target)
         st = target.stat()
-        _write_stamp_atomic(stamp_path, {'fingerprint': expected, 'inode': st.st_ino, 'size': st.st_size})
+        _write_stamp_atomic(stamp_path, {'fingerprint': expected, 'inode': st.st_ino, 'size': st.st_size,
+                                         'mtime_ns': st.st_mtime_ns, 'sha256': digest})
         return target
     finally:
         tmp_path.unlink(missing_ok=True)
