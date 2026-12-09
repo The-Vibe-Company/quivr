@@ -1303,7 +1303,8 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 			}
 		}
 		if exists[object.ID] || id != object.ID {
-			stored, found, err := s.object(ctx, g.Collection, id)
+			// Only stored properties are compared; never transfer vectors.
+			stored, found, err := s.anchorProperties(ctx, g.Collection, id)
 			if err != nil {
 				return err
 			}
@@ -2085,7 +2086,9 @@ func (s *Store) removeStaleEnriched(ctx context.Context, g content.Generation, o
 			winners[row.SegmentID] = row
 		}
 	}
-	var seeds []string
+	// Superseded enriched objects are retired before seeds, matching the
+	// order of the former per-object deletes, but in the same ID batches.
+	var stale, seeds []string
 	for _, row := range rows {
 		id := row.Additional.ID
 		winner, ok := winners[row.SegmentID]
@@ -2098,46 +2101,49 @@ func (s *Store) removeStaleEnriched(ctx context.Context, g content.Generation, o
 			}
 			continue
 		}
-		// Delete observed identities. A filter excluding the winner's ID could
-		// match a concurrent insert before Weaviate indexes its ID.
-		if status, err := s.call(ctx, "DELETE", tenantPath(ctx, "/v1/objects/"+g.Collection+"/"+id), nil, nil); err != nil && status != http.StatusNotFound {
-			return err
-		}
+		stale = append(stale, id)
 	}
-	return s.removeSegmentSeeds(ctx, g.Collection, seeds)
+	// Delete observed identities only. A filter excluding the winner's ID could
+	// match a concurrent insert before Weaviate indexes its ID. An identity
+	// another publisher already removed simply does not match.
+	return s.removeObserved(ctx, g.Collection, append(stale, seeds...))
 }
 
-// Retire only the seed identities observed alongside a confirmed snapshot.
-func (s *Store) removeSegmentSeeds(ctx context.Context, collection string, ids []string) error {
-	const seedDeleteBatch = 250
+// observedDeleteBatch bounds the IDs named by one batch delete request.
+const observedDeleteBatch = 250
+
+// removeObserved retires exactly the given observed identities (superseded
+// enriched objects and seeds replaced by a confirmed snapshot) through gRPC
+// BatchDelete, falling back to the REST batch endpoint on older servers.
+func (s *Store) removeObserved(ctx context.Context, collection string, ids []string) error {
 	for len(ids) != 0 {
-		batchSize := seedDeleteBatch
-		if limit := s.purgeLimit.Load(); limit > 0 && limit < seedDeleteBatch {
+		batchSize := observedDeleteBatch
+		if limit := s.purgeLimit.Load(); limit > 0 && limit < observedDeleteBatch {
 			batchSize = int(limit)
 		}
 		window := ids[:min(len(ids), batchSize)]
 		remaining := len(window)
 		for {
-			deleted, complete, err := s.deleteSeedWindow(ctx, collection, window)
+			deleted, complete, err := s.deleteObservedWindow(ctx, collection, window)
 			if err != nil {
 				return err
 			}
 			if deleted > remaining || (!complete && deleted == 0) {
-				return errors.New("projection seed deletion made invalid progress")
+				return errors.New("projection stale deletion made invalid progress")
 			}
 			remaining -= deleted
 			if complete {
 				break
 			}
 			// If the provider truncated this request, delete only the same
-			// observed seed IDs again. An absent seed means another call won.
+			// observed IDs again. An absent ID means another call won.
 		}
 		ids = ids[len(window):]
 	}
 	return nil
 }
 
-func (s *Store) deleteSeedWindow(ctx context.Context, collection string, ids []string) (int, bool, error) {
+func (s *Store) deleteObservedWindow(ctx context.Context, collection string, ids []string) (int, bool, error) {
 	if s.grpc != nil {
 		reply, err := s.grpcPurge(ctx, collection, containsAny("id", ids))
 		if err == nil {
@@ -2146,7 +2152,7 @@ func (s *Store) deleteSeedWindow(ctx context.Context, collection string, ids []s
 				s.purgeLimit.Store(limit)
 			}
 			if matches > int64(len(ids)) {
-				return 0, false, errors.New("projection seed deletion exceeded selection")
+				return 0, false, errors.New("projection stale deletion exceeded selection")
 			}
 			result, err := grpcPurgeResult(reply)
 			complete := err == nil && reply.GetSuccessful() == matches && (matches == 0 || (limit > 0 && matches < limit))
