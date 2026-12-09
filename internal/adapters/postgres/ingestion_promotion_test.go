@@ -342,6 +342,18 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 		v   content.Version
 		seg content.Segmentation
 	}{{pendingCtx, pendingV, pendingSeg}, {lateCtx, lateV, lateSeg}} {
+		// Progress uses the same cutover fence as canonical promotion.
+		_, before, _, err := store.VersionStatus(ctx, scope.Organization, old.v.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = store.BaselineProgress(old.ctx, scope.Organization, old.v.ID, "running", "", false); err != nil {
+			t.Fatal(err)
+		}
+		_, after, _, err := store.VersionStatus(ctx, scope.Organization, old.v.ID)
+		if err != nil || before.State == "running" || after.State != before.State {
+			t.Fatalf("progress crossed the owner cutover: before=%+v after=%+v err=%v", before, after, err)
+		}
 		if err = store.Promote(old.ctx, scope.Organization, old.seg, g); err != nil {
 			t.Fatal(err)
 		}

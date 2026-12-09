@@ -357,9 +357,14 @@ func (s Service) PrepareIndex(ctx context.Context, org string, v content.Version
 	if err != nil {
 		return g, err
 	}
+	return g, s.PrepareIndexRouted(ctx, org, v, seg, r, g)
+}
+
+// PrepareIndexRouted uses the canonical Record and generation resolved while
+// selecting the ingestion owner. Canonical publication rechecks the route.
+func (s Service) PrepareIndexRouted(ctx context.Context, org string, v content.Version, seg content.Segmentation, r content.Record, g content.Generation) error {
 	v.RecordACL = r.ACL
-	err = s.Projection.Publish(ctx, g, org, r.Source.CorpusID, r.Source.Namespace, v, seg)
-	return g, err
+	return s.Projection.Publish(ctx, g, org, r.Source.CorpusID, r.Source.Namespace, v, seg)
 }
 
 func (s Service) authorizeAndRoute(ctx context.Context, scope corpus.Scope, q Request) (generations []content.Generation, errs []error, queryBlob content.VerifiedBlob, authorized bool, err error) {

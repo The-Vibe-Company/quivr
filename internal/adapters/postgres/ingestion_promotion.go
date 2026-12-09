@@ -9,6 +9,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/plugins/registry"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -30,9 +31,13 @@ func lockProjectionRouting(ctx context.Context, tx pgx.Tx) error {
 // They never acquire a journal lock after the Version lock.
 func lockProcessingVersion(ctx context.Context, tx pgx.Tx, org, id string) error {
 	batch := &pgx.Batch{}
+	queueProcessingVersionLocks(batch, org, id)
+	return tx.SendBatch(ctx, batch).Close()
+}
+
+func queueProcessingVersionLocks(batch *pgx.Batch, org, id string) {
 	batch.Queue("SELECT pg_advisory_xact_lock_shared($1)", projectionRoutingLock)
 	batch.Queue("SELECT id FROM record_versions WHERE organization=$1 AND id=$2 FOR UPDATE", org, id)
-	return tx.SendBatch(ctx, batch).Close()
 }
 
 // applyIngestionRouting swaps only source types whose serving owner changes.
@@ -194,11 +199,15 @@ func servingSpaceIDs(spaces []content.RegisteredSpace) []string {
 
 // pinnedOwnerServes fences global Version state from work whose source route
 // now belongs to another owner. Such work keeps its original plugin pin.
-var pinnedOwnerServesSQL = `SELECT g.ingestion_routing IS NULL OR COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')=COALESCE(
- (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=$3 AND rr.role='ingestion-route:'||COALESCE(NULLIF(ar.source_media_type,''),'text/plain') LIMIT 1),
- (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=$3 AND rr.role IN ('ingestion','ingestion-default') LIMIT 1),'')
+var pinnedOwnerServesSQL = pinnedOwnerServesQuery("$3")
+
+func pinnedOwnerServesQuery(planParameter string) string {
+	return `SELECT g.ingestion_routing IS NULL OR COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')=COALESCE(
+ (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=` + planParameter + ` AND rr.role='ingestion-route:'||COALESCE(NULLIF(ar.source_media_type,''),'text/plain') LIMIT 1),
+ (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=` + planParameter + ` AND rr.role IN ('ingestion','ingestion-default') LIMIT 1),'')
  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  JOIN ` + effectiveGenerationsSQL + ` g ON g.id=` + routedGenerationSQL("r.organization", "r.corpus_id") + ` WHERE v.organization=$1 AND v.id=$2`
+}
 
 func pinnedOwnerServes(ctx context.Context, tx pgx.Tx, org, versionID string) (bool, error) {
 	w, ok := plugins.WorkOf(ctx)
@@ -210,28 +219,59 @@ func pinnedOwnerServes(ctx context.Context, tx pgx.Tx, org, versionID string) (b
 	return serves, err
 }
 
-func updatePinnedVersion(ctx context.Context, pool *pgxpool.Pool, org, id, sql string, values ...any) error {
-	tx, err := pool.Begin(ctx)
+func updatePinnedVersion(ctx context.Context, pool *pgxpool.Pool, org, id, update string, state, detail any) error {
+	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
-	if err = lockProcessingVersion(ctx, tx, org, id); err != nil {
-		return err
+	// On an error before COMMIT, Release discards a connection still in a
+	// transaction. PostgreSQL then rolls back the write and releases its locks.
+	defer conn.Release()
+
+	// Separate statements inside the batch preserve lock order and take the
+	// owner snapshot after waiting for a cutover or another Version writer.
+	batch := &pgx.Batch{}
+	batch.Queue("begin")
+	queueProcessingVersionLocks(batch, org, id)
+	args := []any{org, id, state, detail}
+	pin, pinned := plugins.WorkOf(ctx)
+	pinned = pinned && pin.Kind == plugins.WorkIngestion
+	if pinned {
+		args = append(args, pin.Plan)
+		update = `WITH owner(serves) AS MATERIALIZED (` + pinnedOwnerServesQuery("$5") + `),
+ updated AS (` + update + ` AND (SELECT serves FROM owner) RETURNING record_id)
+ SELECT updated.record_id FROM owner LEFT JOIN updated ON true`
+	} else {
+		update += " RETURNING record_id"
 	}
-	serves, err := pinnedOwnerServes(ctx, tx, org, id)
-	if err != nil {
-		return err
-	}
-	if serves {
-		if _, err = tx.Exec(ctx, sql, append([]any{org, id}, values...)...); err != nil {
-			return err
+	var record *string
+	batch.Queue(update, args...).QueryRow(func(row pgx.Row) error {
+		err := row.Scan(&record)
+		if !pinned && err == pgx.ErrNoRows {
+			return nil
 		}
-	}
-	if err = observeQueueVersion(ctx, tx, org, id); err != nil {
+		return err
+	})
+	if err := conn.SendBatch(ctx, batch).Close(); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+
+	// Observation statements need to see the updated Version in a fresh
+	// snapshot of the same transaction. No change means no observation work.
+	finish := &pgx.Batch{}
+	if record != nil {
+		if group := journalGroupOf(ctx); group != nil && group.organization != org {
+			return content.ErrInvalid
+		}
+		observeRecordInBatch(ctx, finish, org, *record)
+	}
+	finish.Queue("commit").Exec(func(tag pgconn.CommandTag) error {
+		if tag.String() != "COMMIT" {
+			return pgx.ErrTxCommitRollback
+		}
+		return nil
+	})
+	return conn.SendBatch(ctx, finish).Close()
 }
 
 func planIngestionRouting(ctx context.Context, q querier, plan string) (content.IngestionRouting, error) {

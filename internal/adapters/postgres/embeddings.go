@@ -79,7 +79,7 @@ func (s EmbeddingStore) BlockEnrichment(ctx context.Context, org, id string, rea
 		}
 		return tx.Commit(ctx)
 	}
-	return updatePinnedVersion(ctx, s.Pool, org, id, `UPDATE record_versions SET enrichment_state='blocked',enrichment_error=$3,enrichment_reason=$4 WHERE organization=$1 AND id=$2 AND baseline_ready AND NOT quarantined AND enrichment_state!='idle'`, reason.Code, raw)
+	return updatePinnedVersion(ctx, s.Pool, org, id, `UPDATE record_versions SET enrichment_state='blocked',enrichment_error=$3,enrichment_reason=$4 WHERE organization=$1 AND id=$2 AND baseline_ready AND NOT quarantined AND enrichment_state!='idle' AND (enrichment_state,enrichment_error,enrichment_reason) IS DISTINCT FROM ('blocked',$3,$4)`, reason.Code, raw)
 }
 
 // ReconcileServingEnrichment prevents historical cuts from becoming vectors

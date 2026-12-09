@@ -86,8 +86,10 @@ const (
 
 // route is how a Version's Corpus is served.
 type route struct {
-	corpusID   string
-	generation content.Generation
+	corpusID              string
+	generation            content.Generation
+	record                content.Record
+	publicationGeneration content.Generation
 	// legacy: the routed generation is served by LegacySpace.
 	legacy bool
 	// recipeMismatch permits lexical publication by the same ingestion owner
@@ -105,6 +107,7 @@ func (s Service) route(ctx context.Context, org string, v content.Version) (rout
 	if err != nil {
 		return route{}, err
 	}
+	publicationGeneration := g
 	// Work admitted before a source cutover continues deriving with its own
 	// owner. Publication separately checks the live serving route.
 	if w, ok := plugins.WorkOf(ctx); ok && w.Kind == plugins.WorkIngestion {
@@ -136,7 +139,8 @@ func (s Service) route(ctx context.Context, org string, v content.Version) (rout
 		}
 		mismatch = owner != "" && sameOwner && space != "" && !driver.owns(space)
 	}
-	return route{corpusID: r.Source.CorpusID, generation: g, legacy: s.LegacySpace != "" && g.SpaceID == s.LegacySpace, recipeMismatch: mismatch}, nil
+	return route{corpusID: r.Source.CorpusID, generation: g, record: r, publicationGeneration: publicationGeneration,
+		legacy: s.LegacySpace != "" && g.SpaceID == s.LegacySpace, recipeMismatch: mismatch}, nil
 }
 
 // Observer is told each processing outcome (bounded stage and outcome names,
