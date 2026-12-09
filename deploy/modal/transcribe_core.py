@@ -17,6 +17,9 @@ MODEL_REVISIONS = {
     'CohereLabs/cohere-transcribe-2.0-nano-vllm': 'afd6933fb4202af436a027b70aa3f8cab490769c',
 }
 MAX_PAYLOAD_BYTES = 100 * 1024 * 1024
+DEFAULT_GPU_MEMORY_UTILIZATION = 0.80
+MIN_GPU_MEMORY_UTILIZATION = 0.10
+MAX_GPU_MEMORY_UTILIZATION = 0.95
 TRANSCRIPTIONS = '/v1/audio/transcriptions'
 AUDIO_TYPES = {
     'wav': ('audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave'),
@@ -45,6 +48,13 @@ class Config:
     max_containers: int
     max_payload_bytes: int
     diarize_enabled: bool
+    gpu_memory_utilization: float = DEFAULT_GPU_MEMORY_UTILIZATION
+
+
+def format_gpu_memory_utilization(value):
+    text = str(value)
+    whole, _, frac = text.partition('.')
+    return f'{whole}.{frac.ljust(2, "0")}'
 
 
 def config_from_env(env):
@@ -67,8 +77,21 @@ def config_from_env(env):
     diarize_enabled = env.get('TRANSCRIBE_DIARIZE_ENABLED', '1')
     if diarize_enabled not in ('0', '1'):
         raise ValueError('TRANSCRIBE_DIARIZE_ENABLED must be 0 or 1')
+    raw_gpu_memory_utilization = env.get(
+        'TRANSCRIBE_GPU_MEMORY_UTILIZATION',
+        format_gpu_memory_utilization(DEFAULT_GPU_MEMORY_UTILIZATION),
+    )
+    try:
+        gpu_memory_utilization = float(raw_gpu_memory_utilization)
+    except ValueError:
+        raise ValueError('TRANSCRIBE_GPU_MEMORY_UTILIZATION must be a float in (0.10, 0.95]') from None
+    if not (
+        math.isfinite(gpu_memory_utilization)
+        and MIN_GPU_MEMORY_UTILIZATION < gpu_memory_utilization <= MAX_GPU_MEMORY_UTILIZATION
+    ):
+        raise ValueError('TRANSCRIBE_GPU_MEMORY_UTILIZATION must be a float in (0.10, 0.95]')
     return Config(app_name, model, MODEL_REVISIONS[model], secret, minimum, maximum, limit,
-                  diarize_enabled == '1')
+                  diarize_enabled == '1', gpu_memory_utilization)
 
 
 def require_apache_license(license_id):
