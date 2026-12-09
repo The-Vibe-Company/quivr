@@ -27,6 +27,13 @@ type result struct {
 }
 
 func (r retriever) rerank(ctx context.Context, cfg configuration, query string, docs []string) ([]float64, string, error) {
+	return r.rerankTracked(ctx, cfg, query, docs, nil)
+}
+
+// rerankTracked is rerank that also publishes the request's current phase to
+// stage, so a coalesced waiter whose own deadline expires can report the same
+// timeout phase the shared request had reached. stage may be nil.
+func (r retriever) rerankTracked(ctx context.Context, cfg configuration, query string, docs []string, stage *phaseStage) ([]float64, string, error) {
 	var payload any
 	switch cfg.Protocol {
 	case "tei":
@@ -59,6 +66,7 @@ func (r retriever) rerank(ctx context.Context, cfg configuration, query string, 
 		}
 		request.Header.Set("Authorization", "Bearer "+r.apiKey)
 	}
+	stage.set(timeoutPhaseHTTPRoundTrip)
 	response, err := r.client.Do(request)
 	if err != nil {
 		phase, failure := requestFailure(ctx, timeoutPhaseHTTPRoundTrip, err)
@@ -68,6 +76,7 @@ func (r retriever) rerank(ctx context.Context, cfg configuration, query string, 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, timeoutPhaseNone, fmt.Errorf("reranker returned HTTP %d", response.StatusCode)
 	}
+	stage.set(timeoutPhaseResponseRead)
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
 		phase, failure := requestFailure(ctx, timeoutPhaseResponseRead, err)

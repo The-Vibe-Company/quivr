@@ -130,6 +130,8 @@ type retriever struct {
 	apiKey string
 	stats  *diagnostics
 	cache  *pairCache
+	// flights coalesces concurrent cache misses for the same pair.
+	flights *pairFlights
 }
 
 // Connection pool sizing. Go's default transport keeps only two idle connections per host, so a
@@ -168,9 +170,10 @@ func New() quivrplugin.Retriever {
 			Transport:     newTransport(),
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		apiKey: os.Getenv("RERANKER_API_KEY"),
-		stats:  &diagnostics{},
-		cache:  &pairCache{capacity: 4096},
+		apiKey:  os.Getenv("RERANKER_API_KEY"),
+		stats:   &diagnostics{},
+		cache:   &pairCache{capacity: 4096},
+		flights: &pairFlights{},
 	}
 }
 
@@ -374,6 +377,11 @@ func formatDocument(c quivrplugin.Candidate, cfg configuration) (string, bool) {
 		// the SDK does not label the role of Parts already in that passage.
 		text = c.Text + "\n\n" + text
 		titleFormatted = true
+	}
+	// Every rune is at least one byte, so a text with at most MaxDocChars
+	// bytes has at most MaxDocChars runes and needs no truncation.
+	if len(text) <= cfg.MaxDocChars {
+		return text, titleFormatted
 	}
 	count := 0
 	for offset := range text {
