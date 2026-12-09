@@ -19,7 +19,6 @@ type imageRequest struct {
 	queued     time.Time
 	ctx        context.Context
 	inputs     []imageInput
-	bytes      int64
 	invocation string
 	result     chan imageResult
 }
@@ -50,38 +49,71 @@ type imageBatch struct {
 }
 
 // imageBatcher combines image requests of the same Organization and kind from
-// concurrent SegmentAndEmbed calls, so a Version with one photo no longer
-// makes a one-image provider call. A batch is sent when it holds
-// maxImagesPerRequest images, when the next request would pass
-// maxImageRequestBytes, or when its BatchWaitMS window closes. BatchWaitMS == 0
-// disables it: callers then send their own requests directly. Provider
-// admission and throttling stay shared with text and queries.
+// concurrent SegmentAndEmbed calls, so Versions with one photo
+// can share provider calls. Full batches and single requests with no other
+// compatible work dispatch immediately. A short collection window lets bulk
+// requests that are already preparing or queued share a provider call.
+// Provider admission and throttling stay shared with text and queries.
 type imageBatcher struct {
 	// provider points at the ingester's provider, so both always share the
 	// same client, credentials and admission gate.
-	provider *provider
-	slots    chan struct{}
-	maxItems int
-	maxBytes int64
-	mu       sync.Mutex
-	pending  map[imageBatchKey]*imageBatch
+	provider  *provider
+	slots     chan struct{}
+	maxItems  int
+	maxBytes  int64
+	mu        sync.Mutex
+	pending   map[imageBatchKey]*imageBatch
+	preparing map[imageBatchKey]int
 }
+
+const imageBatchLinger = time.Millisecond
 
 func newImageBatcher(p *provider) *imageBatcher {
 	return &imageBatcher{
 		provider: p,
 		// Each request already holds its image bytes in its caller; the bound
 		// only keeps a burst from queueing without limit.
-		slots:    make(chan struct{}, max(64, 4*p.config.MaxConcurrentRequests)),
-		maxItems: maxImagesPerRequest,
-		maxBytes: maxImageRequestBytes,
-		pending:  map[imageBatchKey]*imageBatch{},
+		slots:     make(chan struct{}, max(64, 4*p.config.MaxConcurrentRequests)),
+		maxItems:  maxImagesPerRequest,
+		maxBytes:  maxImageRequestBytes,
+		pending:   map[imageBatchKey]*imageBatch{},
+		preparing: map[imageBatchKey]int{},
+	}
+}
+
+// beginPreparation tracks compatible Versions before they read and encode
+// images. Only bulk Versions opt in. Each Version registers once per key.
+func (b *imageBatcher) beginPreparation(keys map[imageBatchKey]struct{}) {
+	if len(keys) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for key := range keys {
+		b.preparing[key]++
+	}
+}
+
+func (b *imageBatcher) finishPreparation(keys map[imageBatchKey]struct{}) {
+	if len(keys) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for key := range keys {
+		b.preparing[key]--
+		if b.preparing[key] == 0 {
+			delete(b.preparing, key)
+			if batch := b.pending[key]; batch != nil && len(batch.requests) == 1 {
+				b.dispatchLocked(batch)
+			}
+		}
 	}
 }
 
 // submit queues inputs, which must fit one provider request. Its slot is held
 // until the request is answered, even when the caller cancels first.
-func (b *imageBatcher) submit(ctx context.Context, organization string, joint bool, inputs []imageInput, invocation string) (<-chan imageResult, error) {
+func (b *imageBatcher) submit(ctx context.Context, key imageBatchKey, inputs []imageInput, size int64, invocation string) (<-chan imageResult, error) {
 	timing := embeddingTimingFrom(ctx)
 	start := timing.start()
 	select {
@@ -95,12 +127,7 @@ func (b *imageBatcher) submit(ctx context.Context, organization string, joint bo
 		}
 		return nil, quivrplugin.RetryableIngestError("provider_unavailable", "image admission cancelled")
 	}
-	var size int64
-	for _, in := range inputs {
-		size += int64(len(in.data))
-	}
-	job := imageRequest{queued: timing.start(), ctx: ctx, inputs: inputs, bytes: size, invocation: invocation, result: make(chan imageResult, 1)}
-	key := imageBatchKey{organization: organization, joint: joint, paired: imageOutputWidth(inputs) == 2, lane: documentLane(ctx)}
+	job := imageRequest{queued: timing.start(), ctx: ctx, inputs: inputs, invocation: invocation, result: make(chan imageResult, 1)}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	batch := b.pending[key]
@@ -112,18 +139,23 @@ func (b *imageBatcher) submit(ctx context.Context, organization string, joint bo
 	if batch == nil {
 		batch = &imageBatch{key: key, ctx: context.WithoutCancel(ctx)}
 		b.pending[key] = batch
-		batch.timer = time.AfterFunc(time.Duration(b.provider.config.BatchWaitMS)*time.Millisecond, func() {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			b.dispatchLocked(batch)
-		})
 	}
 	batch.requests = append(batch.requests, job)
 	batch.items += len(inputs)
 	batch.bytes += size
-	if batch.items >= b.maxItems {
+	if batch.items >= b.maxItems || batch.bytes >= b.maxBytes {
 		delete(b.pending, key)
 		b.dispatchLocked(batch)
+	} else if b.preparing[key] <= 1 && len(batch.requests) == 1 {
+		// The submitting Version itself may be the only one preparing.
+		b.dispatchLocked(batch)
+	} else if batch.timer == nil && !batch.dispatched {
+		linger := min(imageBatchLinger, time.Duration(b.provider.config.BatchWaitMS)*time.Millisecond)
+		batch.timer = time.AfterFunc(linger, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.dispatchLocked(batch)
+		})
 	}
 	return job.result, nil
 }
@@ -137,7 +169,9 @@ func (b *imageBatcher) dispatchLocked(batch *imageBatch) {
 	}
 	batch.dispatched = true
 	batch.dispatchedAt = time.Now()
-	batch.timer.Stop()
+	if batch.timer != nil {
+		batch.timer.Stop()
+	}
 	go b.flush(batch)
 }
 
@@ -181,11 +215,19 @@ func (b *imageBatcher) send(ctx context.Context, jobs []imageRequest, admitted b
 		}
 		return
 	}
-	var inputs []imageInput
-	var invocations []string
-	for _, job := range jobs {
-		inputs = append(inputs, job.inputs...)
-		invocations = append(invocations, job.invocation)
+	inputs := jobs[0].inputs
+	invocations := []string{jobs[0].invocation}
+	if len(jobs) > 1 {
+		count := len(inputs)
+		for _, job := range jobs[1:] {
+			count += len(job.inputs)
+		}
+		inputs = make([]imageInput, 0, count)
+		invocations = make([]string, 0, len(jobs))
+		for _, job := range jobs {
+			inputs = append(inputs, job.inputs...)
+			invocations = append(invocations, job.invocation)
+		}
 	}
 	var shared *embeddingTiming
 	for _, job := range jobs {

@@ -392,21 +392,33 @@ type subImager interface {
 	SubImage(r image.Rectangle) image.Image
 }
 
-// jpegCropBuffer satisfies the JPEG encoder's byte writer interface, so it
+// cropBuffer satisfies the JPEG encoder's byte writer interface, so it
 // can append compressed bytes directly instead of copying through bufio.
-type jpegCropBuffer []byte
+type cropBuffer []byte
 
-func (b *jpegCropBuffer) Write(p []byte) (int, error) {
+func (b *cropBuffer) Write(p []byte) (int, error) {
 	*b = append(*b, p...)
 	return len(p), nil
 }
 
-func (b *jpegCropBuffer) WriteByte(v byte) error {
+func (b *cropBuffer) WriteByte(v byte) error {
 	*b = append(*b, v)
 	return nil
 }
 
-func (*jpegCropBuffer) Flush() error { return nil }
+func (*cropBuffer) Flush() error { return nil }
+
+const maxPooledCropBytes = 512 << 10
+
+var cropBuffers = sync.Pool{New: func() any { return new(cropBuffer) }}
+
+func releaseCropBuffer(buf *cropBuffer) {
+	if cap(*buf) > maxPooledCropBytes {
+		*buf = nil
+	}
+	*buf = (*buf)[:0]
+	cropBuffers.Put(buf)
+}
 
 // cropImageBytes extracts a normalized sub-region from a decoded, upright
 // JPEG/PNG/WebP image and re-encodes it (PNG stays PNG, anything else becomes
@@ -441,27 +453,35 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 	if si, ok := decoded.(subImager); ok {
 		cropped = si.SubImage(rect)
 	} else {
-		dst := image.NewRGBA(image.Rect(0, 0, x1-x0, y1-y0))
+		dst := acquireImageScratch(x1-x0, y1-y0)
+		defer releaseImageScratch(dst)
 		draw.Draw(dst, dst.Bounds(), decoded, rect.Min, draw.Src)
 		cropped = dst
 	}
+	buf := cropBuffers.Get().(*cropBuffer)
+	defer releaseCropBuffer(buf)
+	encodedMediaType := "image/jpeg"
+	var err error
 	if mediaType == "image/png" || format == "png" {
-		var buf bytes.Buffer
-		if err := png.Encode(&buf, cropped); err != nil || buf.Len() == 0 || int64(buf.Len()) > maxImageBytes {
-			return raw, mediaType
-		}
-		return buf.Bytes(), "image/png"
+		encodedMediaType = "image/png"
+		err = png.Encode(buf, cropped)
+	} else {
+		// Estimate initial capacity from compressed bytes per pixel.
+		area := int64(rect.Dx()) * int64(rect.Dy())
+		sourceArea := int64(w) * int64(h)
+		capacity := min(256<<10, 1024+int(int64(len(raw))*area/sourceArea))
+		*buf = slices.Grow(*buf, capacity)
+		err = jpeg.Encode(buf, cropped, &jpeg.Options{Quality: 90})
 	}
-	// Estimate initial capacity from the original's compressed bytes per
-	// pixel. Cap the estimate since detail can vary across crops.
-	area := int64(rect.Dx()) * int64(rect.Dy())
-	sourceArea := int64(w) * int64(h)
-	capacity := min(256<<10, 1024+int(int64(len(raw))*area/sourceArea))
-	buf := make(jpegCropBuffer, 0, capacity)
-	if err := jpeg.Encode(&buf, cropped, &jpeg.Options{Quality: 90}); err != nil || len(buf) == 0 || int64(len(buf)) > maxImageBytes {
+	if err != nil || len(*buf) == 0 || int64(len(*buf)) > maxImageBytes {
 		return raw, mediaType
 	}
-	return buf, "image/jpeg"
+	data := []byte(*buf)
+	if cap(data) <= maxPooledCropBytes {
+		// The provider may use the bytes after the next crop reuses scratch.
+		data = bytes.Clone(data)
+	}
+	return data, encodedMediaType
 }
 
 // encodeImageCrops shares read-only decoded pixels across the requested crops.
@@ -531,9 +551,20 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		regions []imageCropSpec
 		inputs  []imageInput
 	}
+	lane := documentLane(ctx)
+	imageKeyFor := func(joint, paired bool) imageBatchKey {
+		return imageBatchKey{organization: req.OrganizationID, joint: joint, paired: paired, lane: lane}
+	}
+	// Record work before the first blob read, so a ready bulk batch can
+	// tell whether other Versions are still preparing compatible images.
+	preparing := make(map[imageBatchKey]struct{})
 	crops := map[cropSource]*cropSet{}
 	for _, idx := range missing {
 		spec := specs[idx]
+		if i.config.BatchWaitMS > 0 && lane == laneBulk && !pairedJoints[idx] {
+			_, paired := partners[idx]
+			preparing[imageKeyFor(spec.text != "" || paired, paired)] = struct{}{}
+		}
 		if spec.crop == nil {
 			continue
 		}
@@ -547,6 +578,7 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 			set.regions = append(set.regions, *spec.crop)
 		}
 	}
+	i.images.beginPreparation(preparing)
 	rawBlobs := map[string][]byte{}
 	decodedBlobs := map[string]decodedImage{}
 	warned := map[string]bool{}
@@ -610,20 +642,16 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		err     error
 	}
 	var calls []*imageCall
-	type imageKind struct {
-		joint  bool
-		paired bool
-	}
-	kinds := []imageKind{{}, {joint: true}, {joint: true, paired: true}}
-	open := map[imageKind]*imageCall{}
+	kinds := []imageBatchKey{imageKeyFor(false, false), imageKeyFor(true, false), imageKeyFor(true, true)}
+	open := map[imageBatchKey]*imageCall{}
 	var readErr error
 	stop := false
-	send := func(kind imageKind) {
+	send := func(kind imageBatchKey) {
 		call := open[kind]
 		delete(open, kind)
 		calls = append(calls, call)
 		if i.config.BatchWaitMS > 0 {
-			call.result, call.err = i.images.submit(ctx, req.OrganizationID, kind.joint, call.inputs, req.InvocationID)
+			call.result, call.err = i.images.submit(ctx, kind, call.inputs, call.bytes, req.InvocationID)
 		} else {
 			// Batching disabled: this Version's requests, one at a time.
 			call.vectors, call.err = i.provider.requestImages(ctx, call.inputs, "document", []string{req.InvocationID}, false)
@@ -644,7 +672,7 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 			item.paired = true
 			item.text = specs[partner].text
 		}
-		kind := imageKind{joint: item.text != "", paired: paired}
+		kind := imageKeyFor(item.text != "", paired)
 		if call := open[kind]; call != nil && call.bytes+int64(len(item.data)) > maxImageRequestBytes {
 			if send(kind); stop {
 				break
@@ -661,7 +689,7 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		}
 		call.inputs = append(call.inputs, item)
 		call.bytes += int64(len(item.data))
-		if len(call.inputs) == maxImagesPerRequest {
+		if len(call.inputs) == maxImagesPerRequest || call.bytes == maxImageRequestBytes {
 			if send(kind); stop {
 				break
 			}
@@ -672,6 +700,7 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 			send(kind)
 		}
 	}
+	i.images.finishPreparation(preparing)
 
 	// Keep every completed request for a retry, then report the first failure.
 	var firstErr error

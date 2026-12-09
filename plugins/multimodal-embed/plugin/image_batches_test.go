@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -105,14 +106,53 @@ func (r *imageRig) version(t *testing.T, org, name string, photos int, caption b
 	return req
 }
 
-func (r *imageRig) embed(reqs ...*quivrplugin.IngestRequest) []error {
+func (r *imageRig) embed(t *testing.T, reqs ...*quivrplugin.IngestRequest) []error {
+	return r.embedOnLanes(t, nil, reqs...)
+}
+
+func (r *imageRig) embedOnLanes(t *testing.T, lanes []string, reqs ...*quivrplugin.IngestRequest) []error {
+	t.Helper()
+	// Hold admission until every Version has submitted. This exercises queued
+	// work deterministically, independent of which Version finishes its read first.
+	gate := r.ing.provider.gate
+	for range gate.maxLimit {
+		if err := gate.acquire(context.Background(), "document"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	errs := make([]error, len(reqs))
 	var wg sync.WaitGroup
 	for n, req := range reqs {
-		wg.Go(func() { _, errs[n] = r.ing.SegmentAndEmbed(context.Background(), req) })
+		ctx := context.Background()
+		if lanes != nil {
+			ctx = withLane(ctx, lanes[n])
+		}
+		wg.Go(func() { _, errs[n] = r.ing.SegmentAndEmbed(ctx, req) })
+	}
+	synctest.Wait()
+	for range gate.maxLimit {
+		gate.release()
 	}
 	wg.Wait()
 	return errs
+}
+
+func TestImageBatcherDispatchesIdleWithoutDelay(t *testing.T) {
+	for _, lane := range []string{laneLive, laneBulk} {
+		t.Run(lane, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rig := newImageRig(t, 25)
+				req := rig.version(t, "org", "photo", 1, false)
+				start := time.Now()
+				if _, err := rig.ing.SegmentAndEmbed(withLane(t.Context(), lane), req); err != nil {
+					t.Fatal(err)
+				}
+				if elapsed := time.Since(start); elapsed != 0 {
+					t.Fatalf("idle image waited %v for dispatch on %s", elapsed, lane)
+				}
+			})
+		})
+	}
 }
 
 // Protects cross-Version image batching: concurrent Versions of one
@@ -156,7 +196,7 @@ func TestImageBatcherCoalescesAcrossVersions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rig := newImageRig(t, tc.waitMS)
-				for _, err := range rig.embed(tc.build(t, rig)...) {
+				for _, err := range rig.embed(t, tc.build(t, rig)...) {
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -183,7 +223,7 @@ func TestImageBatcherIsolatesARefusedVersion(t *testing.T) {
 		rig := newImageRig(t, 25)
 		reqs := []*quivrplugin.IngestRequest{rig.version(t, "org", "a", 1, false), rig.version(t, "org", "deny", 1, false), rig.version(t, "org", "c", 1, false)}
 		rig.refuse = base64.StdEncoding.EncodeToString([]byte("jpeg org deny 0"))
-		errs := rig.embed(reqs...)
+		errs := rig.embed(t, reqs...)
 		var refusal *quivrplugin.IngestError
 		if errs[0] != nil || errs[2] != nil || !errors.As(errs[1], &refusal) || refusal.Retryable {
 			t.Fatalf("errors %v, want only the refused Version to fail terminally", errs)
@@ -201,13 +241,7 @@ func TestImageBatcherSeparatesLanes(t *testing.T) {
 		rig := newImageRig(t, 25)
 		reqs := []*quivrplugin.IngestRequest{rig.version(t, "org", "live", 1, false), rig.version(t, "org", "bulk-a", 1, false), rig.version(t, "org", "bulk-b", 1, false)}
 		lanes := []string{laneLive, laneBulk, laneBulk}
-		errs := make([]error, len(reqs))
-		var wg sync.WaitGroup
-		for n, req := range reqs {
-			wg.Go(func() { _, errs[n] = rig.ing.SegmentAndEmbed(withLane(context.Background(), lanes[n]), req) })
-		}
-		wg.Wait()
-		for _, err := range errs {
+		for _, err := range rig.embedOnLanes(t, lanes, reqs...) {
 			if err != nil {
 				t.Fatal(err)
 			}

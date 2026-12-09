@@ -5,7 +5,35 @@ import (
 	"encoding/binary"
 	"image"
 	"image/draw"
+	"sync"
 )
+
+const maxPooledImagePixels = (8 << 20) / 4
+
+var imageScratch = sync.Pool{New: func() any { return new(image.RGBA) }}
+
+// acquireImageScratch returns pixels that the caller must overwrite before
+// reading. The image never escapes the crop or orientation operation.
+func acquireImageScratch(w, h int) *image.RGBA {
+	rect := image.Rect(0, 0, w, h)
+	if w <= 0 || h <= 0 || w > maxPooledImagePixels/h {
+		return image.NewRGBA(rect)
+	}
+	dst := imageScratch.Get().(*image.RGBA)
+	size := 4 * w * h
+	if cap(dst.Pix) < size {
+		dst.Pix = make([]byte, size)
+	}
+	dst.Pix = dst.Pix[:size]
+	dst.Stride, dst.Rect = 4*w, rect
+	return dst
+}
+
+func releaseImageScratch(img *image.RGBA) {
+	if cap(img.Pix) <= maxPooledImagePixels*4 {
+		imageScratch.Put(img)
+	}
+}
 
 // Bounds of the orientation probe: it only walks the leading segments or
 // chunks of the file, never the pixel data.
@@ -126,35 +154,45 @@ func orientImage(src image.Image, orientation int) image.Image {
 		return src
 	}
 	b := src.Bounds()
-	rgba := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+	rgba, ok := src.(*image.RGBA)
+	if !ok {
+		rgba = acquireImageScratch(b.Dx(), b.Dy())
+		defer releaseImageScratch(rgba)
+		draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+	}
 	w, h := b.Dx(), b.Dy()
 	dw, dh := w, h
 	if orientation >= 5 {
 		dw, dh = h, w
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	// Each orientation is a walk from one corner of the source. For a
+	// subimage, Pix starts at its top left and Stride still spans the parent.
+	stride := rgba.Stride
+	right, bottom := (w-1)*4, (h-1)*stride
+	var start, stepX, stepY int
+	switch orientation {
+	case 2:
+		start, stepX, stepY = right, -4, stride
+	case 3:
+		start, stepX, stepY = bottom+right, -4, -stride
+	case 4:
+		start, stepX, stepY = bottom, 4, -stride
+	case 5:
+		start, stepX, stepY = 0, stride, 4
+	case 6:
+		start, stepX, stepY = bottom, -stride, 4
+	case 7:
+		start, stepX, stepY = bottom+right, -stride, -4
+	case 8:
+		start, stepX, stepY = right, stride, -4
+	}
 	for y := range dh {
-		for x := range dw {
-			var sx, sy int
-			switch orientation {
-			case 2:
-				sx, sy = w-1-x, y
-			case 3:
-				sx, sy = w-1-x, h-1-y
-			case 4:
-				sx, sy = x, h-1-y
-			case 5:
-				sx, sy = y, x
-			case 6:
-				sx, sy = y, h-1-x
-			case 7:
-				sx, sy = w-1-y, h-1-x
-			case 8:
-				sx, sy = w-1-y, x
-			}
-			si, di := rgba.PixOffset(sx, sy), dst.PixOffset(x, y)
+		si, di := start+y*stepY, y*dst.Stride
+		for range dw {
 			copy(dst.Pix[di:di+4], rgba.Pix[si:si+4])
+			si += stepX
+			di += 4
 		}
 	}
 	return dst

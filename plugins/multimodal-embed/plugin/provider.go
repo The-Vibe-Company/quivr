@@ -247,9 +247,34 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 	return p.send(ctx, imageRequestBody(c, images), path, count, mode, invocations, admitted, imageTokenEstimate*count)
 }
 
+// Keep fields in wire order so typed encoding retains the same JSON bytes
+// as the original sorted maps.
+type imageRequestItem struct {
+	Data      []byte `json:"data"`
+	MaxEdge   int    `json:"max_edge"`
+	MediaType string `json:"media_type"`
+	Text      string `json:"text,omitempty"`
+	Type      string `json:"type"`
+}
+
+type imageEmbeddingBody struct {
+	Dimensions     *int               `json:"dimensions,omitempty"`
+	EncodingFormat string             `json:"encoding_format,omitempty"`
+	Input          []imageRequestItem `json:"input"`
+	Model          string             `json:"model"`
+}
+
 // imageRequestBody is the OpenAI /embeddings body for images.
-func imageRequestBody(c configuration, images []imageInput) map[string]any {
-	inputs := make([]map[string]any, len(images))
+func imageRequestBody(c configuration, images []imageInput) imageEmbeddingBody {
+	body := imageEmbeddingBody{
+		EncodingFormat: c.EncodingFormat,
+		Input:          make([]imageRequestItem, len(images)),
+		Model:          c.Model,
+	}
+	if c.SendDimensions {
+		dimensions := c.Dimensions
+		body.Dimensions = &dimensions
+	}
 	for n, image := range images {
 		// encoding/json writes []byte as standard padded base64 directly
 		// into the request, without an intermediate string.
@@ -257,18 +282,13 @@ func imageRequestBody(c configuration, images []imageInput) map[string]any {
 		if data == nil {
 			data = []byte{}
 		}
-		item := map[string]any{"type": "image_base64", "media_type": image.mediaType, "data": data, "max_edge": c.ImageMaxEdge}
-		if image.text != "" {
-			item["text"] = image.text
+		body.Input[n] = imageRequestItem{
+			Data:      data,
+			MaxEdge:   c.ImageMaxEdge,
+			MediaType: image.mediaType,
+			Text:      image.text,
+			Type:      "image_base64",
 		}
-		inputs[n] = item
-	}
-	body := map[string]any{"model": c.Model, "input": inputs}
-	if c.SendDimensions {
-		body["dimensions"] = c.Dimensions
-	}
-	if c.EncodingFormat != "" {
-		body["encoding_format"] = c.EncodingFormat
 	}
 	return body
 }
@@ -292,7 +312,7 @@ func incompleteEmbedding(e *quivrplugin.IngestError, message string) *quivrplugi
 
 // send posts one embedding request with bounded retries and returns count
 // validated vectors. admitted means the caller already holds a gate slot.
-func (p provider) send(ctx context.Context, body map[string]any, path string, count int, mode string, invocations []string, admitted bool, estimate int) ([][]float32, error) {
+func (p provider) send(ctx context.Context, body any, path string, count int, mode string, invocations []string, admitted bool, estimate int) ([][]float32, error) {
 	c := p.config
 	encoded, _ := json.Marshal(body)
 	client := p.client

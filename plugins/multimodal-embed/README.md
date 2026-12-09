@@ -85,11 +85,13 @@ That setting declares a separate text-only space.
   1024px preview, or the thumbnail when there is no preview, or else the original. It sends
   `{"type": "image_base64", "media_type", "data", "max_edge"}` inputs, at most
   32 images and 11 MiB of images per request, to `base_url`; even with the
-  longest joint text, the body stays under the service's 16 MiB limit. Within
-  `batch_wait_ms`, requests of concurrent Versions of one Organization are
-  combined. By default, pure-image and joint image+text inputs use separate
-  requests. With `paired_image_vision_reuse` enabled, an uncached full-frame
-  image and its uncached joint vector share one image input on
+  longest joint text, the body stays under the service's 16 MiB limit. Full
+  batches and idle image requests dispatch immediately. When compatible
+  bulk Versions are preparing or queued, the batcher may collect their images
+  for up to 1 ms. Setting `batch_wait_ms` to zero disables cross-Version image
+  batching. Pure-image and joint image+text inputs use separate requests.
+  With `paired_image_vision_reuse` enabled, an uncached full-frame image and
+  its uncached joint vector share one image input on
   `/embeddings-paired`. This requires `emit_joint_image_vector`. Turning on
   `emit_joint_image_vector` adds a segment and changes the vector space. For
   that setting, choose a new `plugin_version`, regenerate and certify the
@@ -219,7 +221,7 @@ until its pinned work drains; Quivr cannot substitute a different output identit
 | `tokenizer` | absent | Local `python`, `model` path and `sha256` for pinned tokenizers 0.23.2 |
 | `tokenizer_processes` | `0` (auto) | Persistent local tokenizer helpers per plugin process, 0–32; auto uses `min(GOMAXPROCS, 4)` |
 | `batch_size` | `16` | Most document inputs per provider request, across Versions, 1–128 (1–96 for `cohere`) |
-| `batch_wait_ms` | `25` | Document collection window, 0–100 ms and less than `call_budget_ms`; 0 disables cross-Version batching of text and images. While an Organization has a call in flight and more than two full batches of inputs outstanding, a batch keeps collecting until full, a call completes, or `min(call_budget_ms/4, max(4 × window, 150 ms))` |
+| `batch_wait_ms` | `25` | Text collection window, 0–100 ms and less than `call_budget_ms`; 0 disables cross-Version batching of text and images. While an Organization has a call in flight and more than two full batches of inputs outstanding, a batch keeps collecting until full, a call completes, or `min(call_budget_ms/4, max(4 × window, 150 ms))` |
 | `max_batch_tokens` | `8192` | Maximum summed input estimate per request; at least the segment limit |
 | `request_timeout_ms` | `4000` | Per-request timeout, 100–30000 ms |
 | `call_budget_ms` | `30000` | Document invocation budget, 100–90000 ms |
