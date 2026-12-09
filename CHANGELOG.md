@@ -1,5 +1,35 @@
 # Changelog
 
+## [2.24.0](https://github.com/The-Vibe-Company/quivr/compare/v2.23.5...v2.24.0) (2026-12-09)
+
+
+### Features
+
+* **bench:** add speaker diarization autoresearch harness and Modal GPU arms ([#4381](https://github.com/The-Vibe-Company/quivr/issues/4381)) ([3845626](https://github.com/The-Vibe-Company/quivr/commit/38456260ccf5233598874d33cfbcbdc423faa197))
+* **engine:** expose SearchHit.temporal, audio HitMedia, HTTP Range 206 playback, and audio retrieval branch ([#4380](https://github.com/The-Vibe-Company/quivr/issues/4380)) ([a28ace2](https://github.com/The-Vibe-Company/quivr/commit/a28ace28b0b7ac5d95c87972d55a56557a8339f7))
+* **eval:** add ASR and E2E audio retrieval evaluation harness ([#4383](https://github.com/The-Vibe-Company/quivr/issues/4383)) ([fb813c5](https://github.com/The-Vibe-Company/quivr/commit/fb813c54c02c122eef164e75fd5f92116ac99053))
+* **explorer:** add Audio section and optimized seekable timestamp player in quivr-search ([#4384](https://github.com/The-Vibe-Company/quivr/issues/4384)) ([8e97974](https://github.com/The-Vibe-Company/quivr/commit/8e979742fae78d7037887aa4bfc292855dc2a864))
+* **explorer:** display speaker diarization badges and filter in AudioPlayer ([#4387](https://github.com/The-Vibe-Company/quivr/issues/4387)) ([90c97df](https://github.com/The-Vibe-Company/quivr/commit/90c97dfbdec429677591e1d8d54418ff0085d550))
+* **modal:** add scale-to-zero H100 Cohere Transcribe 2 server and offline/benchmark suite ([#4378](https://github.com/The-Vibe-Company/quivr/issues/4378)) ([7e609c8](https://github.com/The-Vibe-Company/quivr/commit/7e609c80b04f3063ea24ed66a0f765060fad9a3c))
+* **modal:** co-locate Nemotron-3-Diarization behind opt-in diarize flag in transcribe server ([#4386](https://github.com/The-Vibe-Company/quivr/issues/4386)) ([844be86](https://github.com/The-Vibe-Company/quivr/commit/844be86f7473115ee3a996c1d0277f3ef655e3c7))
+* **plugins:** add audio-transcribe normalizer plugin and connector MIME routing ([#4379](https://github.com/The-Vibe-Company/quivr/issues/4379)) ([c5bf5d9](https://github.com/The-Vibe-Company/quivr/commit/c5bf5d952fd47dbc15ee588a7a057d53d15eb378))
+* **plugins:** add opt-in diarization and speaker metadata to audio-transcribe ([#4385](https://github.com/The-Vibe-Company/quivr/issues/4385)) ([a8bba0c](https://github.com/The-Vibe-Company/quivr/commit/a8bba0c39c13a77ee07834be676ae26f1f1a5243))
+
+
+### Bug Fixes
+
+* **audio:** align audio modality indexing/search, bound Range-206 reads, and prove E2E audio flow ([#4388](https://github.com/The-Vibe-Company/quivr/issues/4388)) ([b20fd8e](https://github.com/The-Vibe-Company/quivr/commit/b20fd8e03f9b67ee7d2301da91a290b32c2f2322))
+* **catalog:** keep dead Version purges out of record_modality_conflicts ([#4376](https://github.com/The-Vibe-Company/quivr/issues/4376)) ([74f183b](https://github.com/The-Vibe-Company/quivr/commit/74f183b7a79c2df826280ee03280deb565823626))
+* **demo:** prevent 413 audio upload hang in quivr-search server and tests ([#4389](https://github.com/The-Vibe-Company/quivr/issues/4389)) ([616eaaa](https://github.com/The-Vibe-Company/quivr/commit/616eaaa1145b7c977538bafbaa8716c1858af157))
+* **modal:** symlink python3 in vLLM transcribe image for Modal build ([#4382](https://github.com/The-Vibe-Company/quivr/issues/4382)) ([0e2baea](https://github.com/The-Vibe-Company/quivr/commit/0e2baea374e7a7983c47f1ace07ebd85913e2dc5))
+
+
+### Performance Improvements
+
+* **ci:** cache cosign and accelerate compose verification ([#4390](https://github.com/The-Vibe-Company/quivr/issues/4390)) ([49ef228](https://github.com/The-Vibe-Company/quivr/commit/49ef2283d33bdf95991abc9391e9991a685a631e))
+* **ci:** gate verification jobs and trim image caches ([#4392](https://github.com/The-Vibe-Company/quivr/issues/4392)) ([2da9b9a](https://github.com/The-Vibe-Company/quivr/commit/2da9b9ae835953b370404ca647f3baf43db7eba6))
+* **ci:** speed up repository denylist scans ([#4391](https://github.com/The-Vibe-Company/quivr/issues/4391)) ([1b92c04](https://github.com/The-Vibe-Company/quivr/commit/1b92c04d882eeead431a08c7d60dd9cdd8369fd2))
+
 ## [2.23.5](https://github.com/The-Vibe-Company/quivr/compare/v2.23.4...v2.23.5) (2026-12-08)
 
 
