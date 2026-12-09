@@ -134,7 +134,10 @@ func indexedAdapterPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	if adapterDatabases.indexed != "" {
 		return openAdapterDatabase(t, ctx, adapterDatabases.indexed)
 	}
-	pool := indexedAdapterPool(t, ctx)
+	pool := MigratedAdapterPool(t, ctx)
+	if err := EnsureIndexes(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	return pool
 }
 
