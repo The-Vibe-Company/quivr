@@ -491,3 +491,26 @@ func TestLiteralPercentKeysCheckpointValidationChurnAndSessionCap(t *testing.T) 
 		}
 	})
 }
+
+func TestAudioMediaTypesFromObjectKeys(t *testing.T) {
+	for _, tc := range []struct {
+		key, contentType, want string
+	}{
+		{"clips/tone.MP3", "application/octet-stream", "audio/mpeg"},
+		{"clips/tone.wav", "", "audio/wav"},
+		{"clips/tone.m4a", "binary/octet-stream", "audio/mp4"},
+		{"clips/tone.ogg", "", "audio/ogg"},
+		{"clips/tone.opus", "", "audio/ogg"},
+		{"clips/tone.flac", "", "audio/flac"},
+		{"clips/tone.weba", "", "audio/webm"},
+		{"clips/tone.wav", "audio/x-wav; codec=pcm", "audio/x-wav"},
+		{"clips/tone.m4a", "audio/x-m4a", "audio/mp4"},
+		{"clips/tone.flac", "audio/x-flac", "audio/flac"},
+		{"clips/tone.opus", "audio/opus", "audio/ogg"},
+		{"clips/tone.weba", "video/webm", "video/webm"},
+	} {
+		if got := (prefixConfig{}).resolveMediaType(tc.key, tc.contentType); got != tc.want {
+			t.Errorf("%s (%q): got %s, want %s", tc.key, tc.contentType, got, tc.want)
+		}
+	}
+}

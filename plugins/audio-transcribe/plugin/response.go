@@ -1,0 +1,218 @@
+package plugin
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"path"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
+	"golang.org/x/text/language"
+	"golang.org/x/text/language/display"
+)
+
+const (
+	transcriptNamespace  = "audio-transcribe.transcript"
+	transcriptVersion    = "1"
+	maxBodyParts         = 4
+	maxBodyRunes         = 64 << 10
+	maxTimestampSegments = 512
+	// Leave room for shared metadata under the engine's 64 KiB extension cap.
+	timestampJSONBudget = 48 << 10
+)
+
+type timestampSegment struct {
+	PartKey   string `json:"part_key"`
+	StartRune int    `json:"start_rune"`
+	EndRune   int    `json:"end_rune"`
+	StartMS   int    `json:"start_ms"`
+	EndMS     int    `json:"end_ms"`
+	Text      string `json:"text"`
+}
+
+func buildResponse(req *quivrplugin.NormalizerRequest, cfg config, result transcription) (*quivrplugin.NormalizerResponse, error) {
+	duration := *result.Duration
+	if duration > float64(cfg.MaxDuration) {
+		return nil, quivrplugin.TerminalError("audio_too_long", "reported audio duration exceeds max_duration_s")
+	}
+	text := normalizeText(result.Text)
+	if text == "" {
+		return nil, quivrplugin.TerminalError("empty_transcript", "transcription endpoint returned no searchable text")
+	}
+	language := cfg.Language
+	if language == "auto" {
+		language = detectedLanguage(result.Language)
+	}
+	title := path.Base(req.Source.RecordKey)
+	title = limitRunes(normalizeText(strings.TrimSuffix(title, path.Ext(title))), 200)
+	if title == "" || title == "/" {
+		title = "Audio transcript"
+	}
+
+	parts := []quivrplugin.NormalizedPart{
+		{Key: "source", Role: "source", Content: quivrplugin.NormalizedContent{Kind: "blob", BlobID: req.Input.BlobID, MediaType: req.Input.MediaType}},
+		{Key: "title", Role: "title", ParentKey: "source", Content: quivrplugin.NormalizedContent{Kind: "text", Text: title}},
+	}
+	bodyParts := packBody(text)
+	for i, body := range bodyParts {
+		parts = append(parts, quivrplugin.NormalizedPart{
+			Key: bodyKey(i), Role: "body", ParentKey: "source", Content: quivrplugin.NormalizedContent{Kind: "text", Text: body},
+		})
+	}
+	timing := result.Words
+	if len(timing) == 0 {
+		timing = result.Segments
+	}
+	return &quivrplugin.NormalizerResponse{
+		Manifest: quivrplugin.NormalizedManifest{Kind: "manifest", Parts: parts},
+		Language: language,
+		Extensions: map[string]quivrplugin.Extension{
+			quivrplugin.CommonMetadataNamespace: quivrplugin.CommonMetadataExtension(quivrplugin.CommonMetadata{Language: language}),
+			transcriptNamespace: {SchemaVersion: transcriptVersion, Data: map[string]any{
+				"version": transcriptVersion, "model": cfg.Model, "language": language, "duration_ms": millis(duration),
+				"transcript_mode": cfg.Mode, "segments": timestampSegments(bodyParts, timing, duration),
+			}},
+		},
+	}, nil
+}
+
+// Verbose JSON providers can return a BCP 47 tag or the English name.
+var languageByName = func() map[string]string {
+	names := map[string]string{}
+	for _, base := range language.Supported.BaseLanguages() {
+		if name := display.English.Languages().Name(base); name != "" {
+			names[strings.ToLower(name)] = base.String()
+		}
+	}
+	return names
+}()
+
+func detectedLanguage(value string) string {
+	value = strings.ToLower(normalizeText(value))
+	if tag, err := language.Parse(value); err == nil && len(tag.String()) <= 200 {
+		return tag.String()
+	}
+	if tag := languageByName[value]; tag != "" {
+		return tag
+	}
+	return "und"
+}
+
+func normalizeText(value string) string {
+	return strings.Join(strings.FieldsFunc(strings.ToValidUTF8(value, "�"), func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}), " ")
+}
+
+func limitRunes(value string, limit int) string {
+	for index := range value {
+		if limit == 0 {
+			return value[:index]
+		}
+		limit--
+	}
+	return value
+}
+
+func bodyKey(index int) string { return fmt.Sprintf("body-%d", index+1) }
+
+// Bound every part in runes so even the worst case of six JSON bytes per
+// rune across four parts stays below 2 MiB. Prefer a nearby word boundary.
+func packBody(text string) []string {
+	parts := make([]string, 0, maxBodyParts)
+	for len(parts) < maxBodyParts && text != "" {
+		part := limitRunes(text, maxBodyRunes)
+		if len(part) < len(text) && text[len(part)] != ' ' {
+			if space := strings.LastIndexByte(part, ' '); space >= 0 && len(part)-space <= 1024 {
+				part = part[:space]
+			}
+		}
+		parts = append(parts, strings.TrimSpace(part))
+		text = strings.TrimLeft(text[len(part):], " ")
+	}
+	return parts
+}
+
+func millis(seconds float64) int { return int(math.Round(seconds * 1000)) }
+
+// Align provider words in transcript order and publish exact Part slices.
+// When a word cannot be aligned, omit it without inventing a rune position.
+func timestampSegments(parts []string, words []timedText, duration float64) []timestampSegment {
+	segments := make([]timestampSegment, 0)
+	part, byteOffset, runeOffset, used := 0, 0, 0, 0
+	for _, word := range words {
+		label := word.Word
+		if label == "" {
+			label = word.Text
+		}
+		label = normalizeText(label)
+		if label == "" || utf8.RuneCountInString(label) > 256 ||
+			word.Start == nil || word.End == nil || *word.Start < 0 || *word.End < *word.Start ||
+			*word.End > duration+0.0005 || millis(*word.End) > millis(duration) {
+			continue
+		}
+		matchedPart, matchedOffset := findTimestamp(parts, part, byteOffset, label)
+		if matchedPart < 0 {
+			continue
+		}
+		if matchedPart != part {
+			part, byteOffset, runeOffset = matchedPart, 0, 0
+		}
+		start := runeOffset + utf8.RuneCountInString(parts[part][byteOffset:matchedOffset])
+		end := start + utf8.RuneCountInString(label)
+		segment := timestampSegment{bodyKey(part), start, end, millis(*word.Start), millis(*word.End), label}
+		encoded, _ := json.Marshal(segment)
+		used += len(encoded) + 1
+		if used > timestampJSONBudget {
+			break
+		}
+		segments = append(segments, segment)
+		if len(segments) == maxTimestampSegments {
+			break
+		}
+		byteOffset, runeOffset = matchedOffset+len(label), end
+	}
+	return segments
+}
+
+func findTimestamp(parts []string, part, offset int, label string) (int, int) {
+	// Look ahead far enough to skip punctuation or omitted words while
+	// avoiding repeated scans of a large transcript for unmatched timings.
+	remaining := 2048
+	for ; part < len(parts) && remaining > 0; part++ {
+		end := min(len(parts[part]), offset+remaining)
+		if index := matchingOffset(parts[part], offset, end, label); index >= 0 {
+			return part, index
+		}
+		remaining -= end - offset
+		offset = 0
+	}
+	return -1, -1
+}
+
+func matchingOffset(body string, offset, end int, label string) int {
+	first, _ := utf8.DecodeRuneInString(label)
+	last, _ := utf8.DecodeLastRuneInString(label)
+	for offset < end {
+		index := strings.Index(body[offset:end], label)
+		if index < 0 {
+			return -1
+		}
+		start := offset + index
+		before, _ := utf8.DecodeLastRuneInString(body[:start])
+		after, _ := utf8.DecodeRuneInString(body[start+len(label):])
+		if !(wordRune(first) && wordRune(before)) && !(wordRune(last) && wordRune(after)) {
+			return start
+		}
+		offset = start + 1
+	}
+	return -1
+}
+
+// Scripts such as Han can have adjacent words without separators.
+func wordRune(r rune) bool {
+	return unicode.In(r, unicode.Latin, unicode.Greek, unicode.Cyrillic) || unicode.IsDigit(r) || unicode.IsMark(r)
+}
