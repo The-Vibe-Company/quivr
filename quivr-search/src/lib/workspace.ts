@@ -37,6 +37,11 @@ export function useFeedStream(
   holdRef.current = hold;
   const pendingRef = useRef<FeedItem[]>([]);
   const itemsRef = useRef<FeedItem[]>([]);
+  // Live changes to the shown articles not merged into `itemsRef` yet, by
+  // record id (null marks a removal): a burst is sorted once, not per article.
+  const changesRef = useRef(new Map<string, FeedItem | null>());
+  // The ids shown, these changes included.
+  const shownRef = useRef(new Set<string>());
   const scopeRef = useRef(scope);
 
   const flash = useCallback((ids: string[]) => {
@@ -53,9 +58,21 @@ export function useFeedStream(
     );
   }, []);
 
+  /** The shown articles, newest first, with the changes not merged yet. */
+  const settle = useCallback(() => {
+    const changes = changesRef.current;
+    if (!changes.size) return itemsRef.current;
+    const next = itemsRef.current.filter((i) => !changes.has(i.record_id));
+    for (const item of changes.values()) if (item) next.push(item);
+    changes.clear();
+    return (itemsRef.current = next.sort(newestFirst));
+  }, []);
+
   const commit = useCallback(
     (nextItems: FeedItem[], nextPending: FeedItem[]) => {
       itemsRef.current = nextItems;
+      changesRef.current.clear();
+      shownRef.current = new Set(nextItems.map((i) => i.record_id));
       pendingRef.current = nextPending;
       setItems(nextItems);
       setPending(nextPending);
@@ -77,22 +94,19 @@ export function useFeedStream(
     let retry: ReturnType<typeof setTimeout>;
     let loads = 0;
     let initialFailed = false;
-    // The batch of live changes not shown yet: the lists are already in the
-    // refs, the render, the highlight and the announcement wait for the batch.
+    // The batch of live changes not shown yet: the waiting list is already
+    // in its ref, the shown one in `changesRef`; the merge, the render, the
+    // highlight and the announcement wait for the batch.
     let batch: ReturnType<typeof setTimeout> | undefined;
     let arrived: string[] = [];
     // An article joined those waiting during the batch.
     let held = false;
-    const stage = (nextItems: FeedItem[], nextPending: FeedItem[]) => {
-      itemsRef.current = nextItems;
-      pendingRef.current = nextPending;
+    const stage = () => {
       batch ??= setTimeout(() => {
         batch = undefined;
-        commit(itemsRef.current, pendingRef.current);
+        commit(settle(), pendingRef.current);
         // Articles removed before the batch was shown are neither lit nor told.
-        const shown = arrived.filter((id) =>
-          itemsRef.current.some((i) => i.record_id === id),
-        );
+        const shown = arrived.filter((id) => shownRef.current.has(id));
         flash(shown);
         const waiting = pendingRef.current.length;
         if (waiting && held)
@@ -116,26 +130,31 @@ export function useFeedStream(
       list.filter((i) => i.record_id !== id);
 
     const arrive = (item: FeedItem) => {
-      const shown = itemsRef.current;
+      const id = item.record_id;
       const waiting = pendingRef.current;
-      if (shown.some((i) => i.record_id === item.record_id)) {
+      if (shownRef.current.has(id)) {
         // A new Version of a shown article updates it in place.
-        stage(
-          [...without(shown, item.record_id), item].sort(newestFirst),
-          waiting,
-        );
+        changesRef.current.set(id, item);
+        stage();
         return;
       }
       if (waiting.length || holdRef.current()) {
-        stage(shown, [item, ...without(waiting, item.record_id)]);
+        pendingRef.current = [item, ...without(waiting, id)];
         held = true;
+        stage();
         return;
       }
-      stage([item, ...shown].sort(newestFirst), waiting);
-      arrived.push(item.record_id);
+      changesRef.current.set(id, item);
+      shownRef.current.add(id);
+      arrived.push(id);
+      stage();
     };
-    const drop = (id: string) =>
-      stage(without(itemsRef.current, id), without(pendingRef.current, id));
+    const drop = (id: string) => {
+      if (shownRef.current.delete(id)) changesRef.current.set(id, null);
+      if (pendingRef.current.some((i) => i.record_id === id))
+        pendingRef.current = without(pendingRef.current, id);
+      stage();
+    };
 
     const load = () => {
       const ticket = ++loads;
@@ -144,13 +163,13 @@ export function useFeedStream(
         .then((data) => {
           if (controller.signal.aborted || ticket !== loads) return;
           const waiting = new Set(pendingRef.current.map((i) => i.record_id));
-          let list = data.items
-            .filter((i) => !waiting.has(i.record_id))
-            .sort(newestFirst);
-          for (const [id, next] of replay || []) {
-            list = without(list, id);
-            if (next && !waiting.has(id)) list = [...list, next].sort(newestFirst);
-          }
+          const changes = replay || new Map<string, FeedItem | null>();
+          const list = data.items.filter(
+            (i) => !waiting.has(i.record_id) && !changes.has(i.record_id),
+          );
+          for (const [id, next] of changes)
+            if (next && !waiting.has(id)) list.push(next);
+          list.sort(newestFirst);
           replay = null;
           commit(list, pendingRef.current);
           // Liveness comes only from the stream's own ordered status events.
@@ -214,8 +233,10 @@ export function useFeedStream(
       controller.abort();
       clearTimeout(retry);
       clearTimeout(batch);
+      // What the cancelled batch held stays in the lists, as if shown.
+      settle();
     };
-  }, [attempt, onUnauthorized, commit, flash, scope, enabled]);
+  }, [attempt, onUnauthorized, commit, settle, flash, scope, enabled]);
 
   const showPending = useCallback(() => {
     const waiting = pendingRef.current;
@@ -224,12 +245,12 @@ export function useFeedStream(
     commit(
       [
         ...waiting,
-        ...itemsRef.current.filter((i) => !ids.has(i.record_id)),
+        ...settle().filter((i) => !ids.has(i.record_id)),
       ].sort(newestFirst),
       [],
     );
     flash([...ids]);
-  }, [commit, flash]);
+  }, [commit, settle, flash]);
 
   const retry = useCallback(() => {
     setStatus("loading");
