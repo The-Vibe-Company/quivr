@@ -83,10 +83,8 @@ func applyIngestionRouting(ctx context.Context, tx pgx.Tx, previous registry.Pla
 	if err != nil {
 		return false, err
 	}
-	for _, id := range ids {
-		if err = recordGenerationIngestion(ctx, tx, id, previous.ID); err != nil {
-			return false, err
-		}
+	if err = recordGenerationIngestions(ctx, tx, ids, previous.ID); err != nil {
+		return false, err
 	}
 	// Empty generations need the incoming primary too: new admissions use
 	// that route immediately, even when there are no current Versions to count.
@@ -185,6 +183,42 @@ func applyIngestionRouting(ctx context.Context, tx pgx.Tx, previous registry.Pla
 	_, err = tx.Exec(ctx, `UPDATE projection_generations g SET ingestion_routing=$1,space_id=CASE WHEN $4<>'' AND spaces @> jsonb_build_array(jsonb_build_object('id',$4::text)) THEN $4 ELSE space_id END,
  spaces=(SELECT jsonb_agg(CASE WHEN $2::jsonb ? (sp->>'id') THEN sp||jsonb_build_object('role',$2::jsonb->>(sp->>'id')) ELSE sp END ORDER BY n) FROM jsonb_array_elements(g.spaces) WITH ORDINALITY e(sp,n)) WHERE g.id=ANY($3::text[])`, raw, roleJSON, ids, defaultSpace)
 	return true, err
+}
+
+// recordGenerationIngestionsSQL is recordGenerationIngestion for many
+// generations in one statement. Only generations whose effective routing is
+// still missing change: their current overlay folds into the base row, the
+// overlay is dropped, observing routing operations mark them dirty, and the
+// plan's routing is captured from the folded spaces. Routing already recorded
+// is never overwritten. Rows lock in id order.
+const recordGenerationIngestionsSQL = `WITH missing AS MATERIALIZED (
+ SELECT g.id,
+ CASE WHEN o.generation_id IS NULL THEN g.space_id ELSE o.space_id END AS space_id,
+ CASE WHEN o.generation_id IS NULL THEN g.spaces ELSE o.spaces END AS spaces,
+ CASE WHEN o.generation_id IS NULL THEN g.coverage_routed ELSE o.coverage_routed END AS coverage_routed
+ FROM projection_generations g
+ LEFT JOIN (routing_generation_settings o JOIN routing_switch_state st ON st.singleton AND o.epoch=st.epoch) ON o.generation_id=g.id
+ WHERE g.id=ANY($1::text[]) AND COALESCE(o.ingestion_routing,g.ingestion_routing) IS NULL
+ ORDER BY g.id FOR UPDATE OF g),
+ dropped AS (DELETE FROM routing_generation_settings o USING routing_switch_state st,missing m
+ WHERE st.singleton AND o.epoch=st.epoch AND o.generation_id=m.id),
+ marked AS (INSERT INTO routing_dirty_generations(epoch,generation_id)
+ SELECT r.id,m.id FROM routing_operations r CROSS JOIN missing m WHERE r.observing ORDER BY r.id,m.id ON CONFLICT DO NOTHING)
+ UPDATE projection_generations g SET space_id=m.space_id,spaces=m.spaces,coverage_routed=m.coverage_routed,ingestion_routing=jsonb_build_object('default',COALESCE(
+ (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=COALESCE(NULLIF($2,''),(SELECT plan_id FROM active_pipeline_plan)) AND rr.role IN ('ingestion-default','ingestion') AND EXISTS(SELECT 1 FROM jsonb_array_elements(m.spaces) sp WHERE sp->>'owner_plugin_id'=pr.plugin_id AND sp->>'role'='served') LIMIT 1),
+ (SELECT sp->>'owner_plugin_id' FROM jsonb_array_elements(m.spaces) sp WHERE sp->>'id'=m.space_id),''),
+ 'routes',COALESCE((SELECT jsonb_object_agg(substring(rr.role from 17),pr.plugin_id) FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=COALESCE(NULLIF($2,''),(SELECT plan_id FROM active_pipeline_plan)) AND rr.role LIKE 'ingestion-route:%'), '{}'::jsonb))
+ FROM missing m WHERE g.id=m.id`
+
+// recordGenerationIngestions captures the pinned source routing of every
+// generation in ids in one round trip. Callers hold projectionRoutingLock
+// exclusively, so no reader observes a partially recorded cutover.
+func recordGenerationIngestions(ctx context.Context, tx pgx.Tx, ids []string, plan string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, recordGenerationIngestionsSQL, ids, plan)
+	return err
 }
 
 func servingSpaceIDs(spaces []content.RegisteredSpace) []string {
