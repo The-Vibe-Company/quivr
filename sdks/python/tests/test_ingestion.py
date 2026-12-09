@@ -1,16 +1,56 @@
 """Owner tests for the Python ingestion Contribution routes."""
 import json
+import math
 from pathlib import Path
+import statistics
+import struct
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import yaml
 
 from quivr_plugin import Plugin, SegmentAndEmbedRequest, EmbedQueryRequest
+from quivr_plugin.models import SegmentAndEmbedResponse
+from quivr_plugin.schema import _format, _validator
 
 REPO = Path(__file__).resolve().parents[3]
 SEGMENT = "/v0/contributions/ingestion/segment_and_embed"
 QUERY = "/v0/contributions/ingestion/embed_query"
+MAX_FLOAT32 = 3.4028234663852886e38
+
+
+def _legacy_finite_float32(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        return False
+    if not math.isfinite(numeric) or abs(numeric) > MAX_FLOAT32:
+        return False
+    try:
+        struct.pack("!f", numeric)
+    except (OverflowError, struct.error):
+        return False
+    return True
+
+
+def _legacy_response_path(manifest, document):
+    """Pre-optimization output check: full schema traversal, per-float checks, two encodes."""
+    response = SegmentAndEmbedResponse.from_dict(document).to_dict()
+    problems = _format(_validator("ingestion-segment-and-embed-response.schema.json").iter_errors(response))
+    if problems:
+        raise AssertionError(problems)
+    for segment in response["segments"]:
+        for vector in segment["vectors"].values():
+            if not all(_legacy_finite_float32(value) for value in vector):
+                raise AssertionError("invalid vector")
+    payload = json.dumps(response, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    if len(payload) > manifest.ingestion_max_response_bytes:
+        raise AssertionError("too large")
+    return json.dumps(response, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
 class Ingestion(unittest.TestCase):
@@ -183,6 +223,139 @@ class Ingestion(unittest.TestCase):
 
         dup_reply = mm_plugin.handle("POST", SEGMENT, json.dumps(mm_req).encode())
         self.assertEqual((dup_reply.status, dup_reply.body.get("code")), (500, "invalid_response"), dup_reply.body)
+
+    def test_vectors_reject_non_finite_bools_strings_and_wrong_types(self):
+        cases = {
+            "nan": [float("nan"), 0, 0, 0],
+            "positive_inf": [float("inf"), 0, 0, 0],
+            "negative_inf": [float("-inf"), 0, 0, 0],
+            "bool": [True, 0, 0, 0],
+            "string": ["bad", 0, 0, 0],
+            "wrong_type": "not-a-vector",
+        }
+        for label, vector in cases.items():
+            with self.subTest(case=label, route="segment"):
+                @self.plugin.segment_and_embed
+                def segment(_request, vector=vector):
+                    return {"segments": [{
+                        "part_key": "body", "start": 0, "end": 5,
+                        "vectors": {"example.words.small": vector},
+                    }]}
+
+                reply = self.invoke(SEGMENT, self.segment_request)
+                self.assertEqual((reply.status, reply.body.get("code")), (500, "invalid_response"), reply.body)
+
+            with self.subTest(case=label, route="query"):
+                @self.plugin.embed_query
+                def query(_request, vector=vector):
+                    return {"vector": vector}
+
+                reply = self.invoke(QUERY, self.query_request)
+                self.assertEqual((reply.status, reply.body.get("code")), (500, "invalid_response"), reply.body)
+
+    def test_successful_response_is_encoded_once(self):
+        import quivr_plugin.ingestion as ingestion_module
+        import quivr_plugin.server as server_module
+
+        @self.plugin.segment_and_embed
+        def segment(_request):
+            return {"segments": [{
+                "part_key": "body", "start": 0, "end": 5,
+                "vectors": {"example.words.small": [1, 0, 0, 0]},
+            }]}
+
+        encoded = []
+        real_encoded = ingestion_module._encoded
+
+        def counting_encoded(value):
+            encoded.append(value)
+            return real_encoded(value)
+
+        with mock.patch.object(ingestion_module, "_encoded", side_effect=counting_encoded), \
+                mock.patch.object(server_module.json, "dumps", wraps=server_module.json.dumps) as dumps:
+            reply = self.invoke(SEGMENT, self.segment_request)
+
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(len(encoded), 1)
+        self.assertIsNotNone(reply._payload)
+        self.assertEqual(reply.encode(), reply._payload)
+        body_encodes = [call for call in dumps.call_args_list
+                        if call.args and isinstance(call.args[0], dict) and "segments" in call.args[0]]
+        self.assertEqual(len(body_encodes), 1, "ingestion HTTP response must serialize JSON only once")
+
+    def test_vector_elision_preserves_exact_schema_errors(self):
+        from quivr_plugin.schema import protocol_errors
+
+        document = {"segments": [{
+            "part_key": "body", "start": 0, "end": 5,
+            "vectors": {"example.words.small": [0.25] * 768},
+        }]}
+        self.assertEqual(protocol_errors("ingestion-segment-and-embed-response.schema.json", document), [])
+        self.assertEqual(len(document["segments"][0]["vectors"]["example.words.small"]), 768)
+
+        container_bad = {"segments": [{
+            "part_key": "body", "start": 0, "end": 5, "extra": True,
+            "vectors": {"example.words.small": [0.25, 0.75]},
+        }]}
+        problems = protocol_errors("ingestion-segment-and-embed-response.schema.json", container_bad)
+        self.assertTrue(problems)
+        self.assertNotIn("[0.0]", "; ".join(problems))
+
+    def test_paired_benchmark_elides_vectors_and_encodes_once(self):
+        chunks, dimensions = 64, 768
+        manifest = yaml.safe_load((REPO / "contracts/plugins/v0/fixtures/manifests/valid/ingestion.yaml").read_text())
+        manifest["configuration"] = {
+            "schema": {"type": "object", "additionalProperties": False, "properties": {"mode": {"type": "string"}}},
+        }
+        manifest["contributions"]["ingestion"]["spaces"] = {
+            "bench.space": {
+                "version": "1", "model": "bench/model", "dimensions": dimensions,
+                "metric": "dot", "indexes": ["text"], "query_modalities": ["text"],
+            },
+        }
+        manifest["contributions"]["ingestion"]["limits"] = {"max_segments": 1024, "max_response_bytes": 16 << 20}
+        path = Path(self.directory.name) / "bench.yaml"
+        path.write_text(yaml.safe_dump(manifest))
+        plugin = Plugin(path)
+        text = "".join(f"{index:010d}" for index in range(chunks))
+        segments = [{
+            "part_key": "body", "start": index * 10, "end": index * 10 + 10,
+            "vectors": {"bench.space": [0.01 * (index + 1)] * dimensions},
+        } for index in range(chunks)]
+
+        @plugin.segment_and_embed
+        def segment(_request):
+            return {"segments": segments}
+
+        request = {
+            "invocation_id": "bench", "idempotency_key": "bench", "contribution": "ingestion",
+            "organization_id": "org", "configuration": {},
+            "version": {"corpus_id": "corpus", "record_id": "record", "record_version_id": "version"},
+            "parts": [{"key": "body", "role": "body", "text": text}],
+            "spaces": ["bench.space"],
+        }
+        body = json.dumps(request).encode()
+        reply = plugin.handle("POST", SEGMENT, body)
+        self.assertEqual(reply.status, 200, reply.body)
+        document = {"segments": segments}
+        _legacy_response_path(plugin.manifest, document)
+
+        after, before = [], []
+        for _ in range(5):
+            started = time.perf_counter()
+            reply = plugin.handle("POST", SEGMENT, body)
+            after.append(time.perf_counter() - started)
+            self.assertEqual(reply.status, 200, reply.body)
+            started = time.perf_counter()
+            _legacy_response_path(plugin.manifest, document)
+            before.append(time.perf_counter() - started)
+
+        before_ms = statistics.median(before) * 1000
+        after_ms = statistics.median(after) * 1000
+        print(f"64 chunks x 768-d: before {before_ms:.1f} ms/call, after {after_ms:.1f} ms/call, "
+              f"saved {before_ms - after_ms:.1f} ms/call")
+        self.assertGreaterEqual(before_ms - after_ms, 20.0,
+                                f"expected at least 20 ms saved, before {before_ms:.1f} after {after_ms:.1f}")
 
 
 if __name__ == "__main__":

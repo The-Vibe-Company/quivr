@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from quivr_plugin import FileReference, InputBlob, RetryableError, SignedUrlReference, TerminalError, read_input
+from quivr_plugin import blob as blob_module
 
 BODY = b"%PDF-1.7 not really a pdf\n"
 SHA = hashlib.sha256(BODY).hexdigest()
@@ -45,10 +46,20 @@ class FileReferences(unittest.TestCase):
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    connections: set = set()
+    paths: list[str] = []
+    requests = 0
+
     def do_GET(self):  # noqa: N802
+        type(self).connections.add(self.client_address)
+        type(self).paths.append(self.path)
+        type(self).requests += 1
         status = int(self.path.strip("/").split("?")[0] or 200)
         payload = BODY if status == 200 else b"error"
         self.send_response(status)
+        if 300 <= status < 400:
+            self.send_header("Location", "/200")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -66,8 +77,18 @@ class SignedURLs(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        blob_module._close_pool()
         cls.server.shutdown()
         cls.server.server_close()
+
+    def setUp(self):
+        blob_module._close_pool()
+        Handler.connections.clear()
+        Handler.paths.clear()
+        Handler.requests = 0
+
+    def tearDown(self):
+        blob_module._close_pool()
 
     def ref(self, status):
         return SignedUrlReference(url=f"{self.base}/{status}?sig=abc", expires_at="2030-01-01T00:00:00Z")
@@ -76,6 +97,18 @@ class SignedURLs(unittest.TestCase):
         self.assertEqual(read_input(blob(self.ref(200))), BODY)
         with self.assertRaises(TerminalError):
             read_input(blob(self.ref(200), sha="1" * 64))
+
+    def test_reuses_a_pooled_connection(self):
+        self.assertEqual(read_input(blob(self.ref(200))), BODY)
+        self.assertEqual(read_input(blob(self.ref(200))), BODY)
+        self.assertEqual(Handler.requests, 2)
+        self.assertEqual(len(Handler.connections), 1, Handler.connections)
+
+    def test_refuses_redirects_without_following(self):
+        with self.assertRaises(TerminalError) as caught:
+            read_input(blob(self.ref(302)))
+        self.assertEqual(caught.exception.code, "input_not_found")
+        self.assertEqual(Handler.paths, ["/302?sig=abc"])
 
     def test_transient_failures_are_retryable(self):
         for status in (403, 429, 500, 503):

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-import struct
 from collections.abc import Callable
 from typing import Any
 
@@ -19,7 +17,7 @@ from .models import (
     SegmentAndEmbedRequest,
     SegmentAndEmbedResponse,
 )
-from .schema import protocol_errors
+from .schema import _is_valid_vector, protocol_errors
 
 SEGMENT_AND_EMBED_PATH = "/v0/contributions/ingestion/segment_and_embed"
 EMBED_QUERY_PATH = "/v0/contributions/ingestion/embed_query"
@@ -27,7 +25,6 @@ MAX_INGESTION_REQUEST_BYTES = 16 << 20
 MAX_EMBED_QUERY_RESPONSE_BYTES = 1 << 20
 MAX_LEXICAL_TEXT_CODEPOINTS = 16384
 MAX_PROVENANCE_BYTES = 4 << 10
-MAX_FLOAT32 = 3.4028234663852886e38
 MAX_SOURCE_RANGES = 256
 MAX_SOURCE_RANGE_CODEPOINTS = 4096
 MAX_PACKED_TEXT_CODEPOINTS = 16384
@@ -54,22 +51,6 @@ def _contains_nul(value: Any) -> bool:
     if isinstance(value, list):
         return any(_contains_nul(item) for item in value)
     return False
-
-
-def _finite_float32(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        numeric = float(value)
-    except (OverflowError, ValueError):
-        return False
-    if not math.isfinite(numeric) or abs(numeric) > MAX_FLOAT32:
-        return False
-    try:
-        struct.pack("!f", numeric)
-    except (OverflowError, struct.error):
-        return False
-    return True
 
 
 def _version_tuple(value: str) -> tuple[int, int, int]:
@@ -191,16 +172,16 @@ def _response_document(response: Any, model: type) -> dict[str, Any]:
 
 
 def _output_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
-                     document: dict[str, Any]) -> list[str]:
+                     document: dict[str, Any]) -> tuple[list[str], bytes | None]:
     problems = protocol_errors("ingestion-segment-and-embed-response.schema.json", document)
     if problems:
-        return problems
+        return problems, None
     try:
-        if len(_encoded(document)) > manifest.ingestion_max_response_bytes:
-            problems.append("the response exceeds max_response_bytes")
+        payload = _encoded(document)
     except (TypeError, ValueError):
-        problems.append("the response is not JSON-encodable")
-        return problems
+        return ["the response is not JSON-encodable"], None
+    if len(payload) > manifest.ingestion_max_response_bytes:
+        problems.append("the response exceeds max_response_bytes")
     segments = document.get("segments", [])
     if len(segments) > manifest.ingestion_max_segments:
         problems.append("the response exceeds max_segments")
@@ -302,9 +283,9 @@ def _output_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
                 continue
             if len(vector) != declaration.dimensions:
                 problems.append(f"{prefix}/vectors/{space}: expected {declaration.dimensions} dimensions")
-            elif any(not _finite_float32(value) for value in vector):
+            elif not _is_valid_vector(vector, dimensions=declaration.dimensions, float32=True):
                 problems.append(f"{prefix}/vectors/{space}: vector values must be finite 32-bit floats")
-            elif declaration.metric == "cosine" and all(value == 0 for value in vector):
+            elif declaration.metric == "cosine" and not any(vector):
                 problems.append(f"{prefix}/vectors/{space}: cosine vectors cannot be all zero")
 
         lexical = segment.get("lexical_text")
@@ -325,7 +306,7 @@ def _output_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
                 if _contains_nul(provenance):
                     problems.append(f"{prefix}/provenance: provenance contains NUL")
     problems.extend(_page_problems(manifest, request, document))
-    return problems
+    return problems, payload
 
 
 def _page_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
@@ -354,31 +335,31 @@ def _page_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
 
 
 def _query_output_problems(manifest: LoadedManifest, request: EmbedQueryRequest,
-                           document: dict[str, Any]) -> list[str]:
+                           document: dict[str, Any]) -> tuple[list[str], bytes | None]:
     problems = protocol_errors("ingestion-embed-query-response.schema.json", document)
     if problems:
-        return problems
+        return problems, None
     try:
-        if len(_encoded(document)) > MAX_EMBED_QUERY_RESPONSE_BYTES:
-            problems.append("the response exceeds the embed_query response limit")
+        payload = _encoded(document)
     except (TypeError, ValueError):
-        problems.append("the response is not JSON-encodable")
-        return problems
+        return ["the response is not JSON-encodable"], None
+    if len(payload) > MAX_EMBED_QUERY_RESPONSE_BYTES:
+        problems.append("the response exceeds the embed_query response limit")
     ingestion = manifest.model.contributions.ingestion
     declaration = ingestion.spaces.get(request.space)
     vector = document.get("vector", [])
     if declaration is not None:
         if len(vector) != declaration.dimensions:
             problems.append(f"/vector: expected {declaration.dimensions} dimensions")
-        elif any(not _finite_float32(value) for value in vector):
+        elif not _is_valid_vector(vector, dimensions=declaration.dimensions, float32=True):
             problems.append("/vector: vector values must be finite 32-bit floats")
-        elif declaration.metric == "cosine" and all(value == 0 for value in vector):
+        elif declaration.metric == "cosine" and not any(vector):
             problems.append("/vector: cosine vectors cannot be all zero")
-    return problems
+    return problems, payload
 
 
-def _failure(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:
-    return status, {"code": code, "message": message[:1024] or code, "retryable": False}
+def _failure(status: int, code: str, message: str) -> tuple[int, dict[str, Any], None]:
+    return status, {"code": code, "message": message[:1024] or code, "retryable": False}, None
 
 
 def _run_handler(handler: Callable[[Any], Any], request: Any, operation: str) -> Any:
@@ -392,8 +373,12 @@ def _run_handler(handler: Callable[[Any], Any], request: Any, operation: str) ->
 
 
 def invoke_ingestion(manifest: LoadedManifest, handlers: dict[str, Callable[..., Any]],
-                     path: str, body: bytes) -> tuple[int, dict[str, Any]]:
-    """Validate, dispatch and self-check one ingestion invocation."""
+                     path: str, body: bytes) -> tuple[int, dict[str, Any], bytes | None]:
+    """Validate, dispatch and self-check one ingestion invocation.
+
+    A successful response carries its already-encoded JSON payload so the
+    transport does not encode the same document a second time.
+    """
     contribution = manifest.model.contributions.ingestion
     if contribution is None:
         return _failure(501, "not_implemented", "the plugin declares no ingestion Contribution")
@@ -437,16 +422,17 @@ def invoke_ingestion(manifest: LoadedManifest, handlers: dict[str, Callable[...,
         try:
             result = _run_handler(handler, request, operation)
         except PluginError as error:
-            return error.status, error.envelope().to_dict()
+            return error.status, error.envelope().to_dict(), None
         except Exception:
             return _failure(500, "internal_error", f"the {operation} handler raised an unexpected exception; see the plugin logs")
     model = SegmentAndEmbedResponse if segment else EmbedQueryResponse
     try:
         response = _response_document(result, model)
-        problems = _output_problems(manifest, request, response) if segment else _query_output_problems(manifest, request, response)
+        problems, payload = _output_problems(manifest, request, response) if segment else _query_output_problems(manifest, request, response)
     except (TypeError, ValueError, KeyError) as error:
         problems = [f"the {operation} response is invalid: {error}"]
+        payload = None
     if problems:
         log.error("%s response violates the protocol: %s", operation, "; ".join(problems))
         return _failure(500, "invalid_response", "; ".join(problems))
-    return 200, response
+    return 200, response, payload

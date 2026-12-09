@@ -440,13 +440,13 @@ class Plugin:
             status, document = invoke_connector(self.manifest, self._connectors, path, body, self._connector_routes)
             return Reply(status, document)
         if path in (SEGMENT_AND_EMBED_PATH, EMBED_QUERY_PATH):
-            status, document = invoke_ingestion(
+            status, document, payload = invoke_ingestion(
                 self.manifest,
                 {"segment_and_embed": self._segment_and_embed, "embed_query": self._embed_query},
                 path,
                 body,
             )
-            return Reply(status, document)
+            return Reply(status, document, _payload=payload)
         if path == HEALTH_PATH:
             if self._health is None:
                 return Reply(200, Health().to_dict())
