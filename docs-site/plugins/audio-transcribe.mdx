@@ -1,0 +1,44 @@
+---
+title: "Audio transcription"
+description: "Transcribe audio into searchable text with timestamp ranges."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/audio-transcribe.mdx"
+
+<PluginHeader plugin={plugin} />
+
+## What it does
+
+Audio transcription sends audio to an OpenAI-compatible transcription endpoint. Quivr preserves the original audio and makes the transcript available to search.
+
+## Before you start
+
+Have a transcription endpoint that returns verbose JSON with the audio duration and, when available, word timestamps. If the endpoint requires a bearer token, set it in the plugin worker's environment.
+
+## Enable it
+
+Start the standalone plugin or run `quivr-audio-transcribe` from the Railway worker image with the audio-transcribe manifest. Set `QUIVR_PLUGIN_SIGNING_KEYS` on the plugin process and configure the same signing ring under `audio-transcribe` in the engine’s `QUIVR_ENGINE_PLUGIN_KEYS`. [Pin the running plugin](/operate/manage-plugins#pin-a-plugin) and add required routes for the media types you use. Supported types are `audio/mpeg`, `audio/wav`, `audio/x-wav`, `audio/mp4`, `audio/ogg`, `audio/flac`, and `audio/webm`.
+
+## Use it
+
+[Upload an audio file](/guides/add-content#upload-a-file) and submit the resulting Blob with the same media type. Once the receipt reports `availability.searchable: true`, [search the transcript](/guides/search#choose-a-mode) with words that occur in the audio.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+Set `endpoint_url` to the HTTPS base URL or the full `/v1/audio/transcriptions` URL. Set `api_key_env` to the name of the environment variable holding the token. Loopback endpoints can use HTTP.
+
+## What it produces
+
+The Manifest contains the source audio, a title Part, and up to four transcript body Parts. The `audio-transcribe.transcript` extension contains the model, language, duration, mode, and bounded timestamp ranges. Each range identifies a body Part and uses Unicode code-point offsets within that Part.
+
+## Limits and troubleshooting
+
+The default input limit is 100 MiB and the default duration limit is 30 minutes. The plugin checks the audio signature before upload and the duration the endpoint reports afterward. For a missing timestamp, check whether the endpoint returned word timing for that text.
+
+## Related plugins
+
+[Object storage prefix](/plugins/object-storage-prefix) recognizes common audio file extensions. [EmbeddingGemma 2](/plugins/multimodal-embed) can make transcript text searchable by meaning.

@@ -75,6 +75,15 @@ needs = "NewsML-G2 XML"
 enabled_by_default = true
 availability = "Single Machine and Railway"
 
+[audio-transcribe]
+name = "Audio transcription"
+role = "Formats"
+summary = "Transcribe audio into searchable text with timestamp ranges."
+maturity = "stable"
+needs = "An OpenAI-compatible transcription endpoint"
+enabled_by_default = false
+availability = "Standalone Go plugin or manually started Railway worker binary"
+
 [image-metadata]
 name = "Image metadata"
 role = "Formats"

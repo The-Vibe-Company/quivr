@@ -36,6 +36,7 @@ FROM go-${QUIVR_INPUTS} AS connectors
 WORKDIR /src
 COPY sdks/go/go.mod sdks/go/go.sum ./sdks/go/
 COPY deploy/plugins/go.mod deploy/plugins/go.sum ./deploy/plugins/
+COPY plugins/audio-transcribe/go.mod plugins/audio-transcribe/go.sum ./plugins/audio-transcribe/
 COPY plugins/core-ingest/go.mod plugins/core-ingest/go.sum ./plugins/core-ingest/
 COPY plugins/core-retrieve/go.mod plugins/core-retrieve/go.sum ./plugins/core-retrieve/
 COPY plugins/image-metadata/go.mod plugins/image-metadata/go.sum ./plugins/image-metadata/

@@ -1,0 +1,68 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "audio-transcribe",
+  "version": "0.1.0",
+  "apiRange": ">=0.25.0 <0.26.0",
+  "contributions": [
+    "normalizer"
+  ],
+  "role": "Formats",
+  "maturity": "stable",
+  "needs": "An OpenAI-compatible transcription endpoint",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/audio-transcribe",
+  "settings": [
+    {
+      "key": "api_key_env",
+      "type": "string",
+      "required": false
+    },
+    {
+      "key": "endpoint_url",
+      "type": "string",
+      "required": true
+    },
+    {
+      "key": "language",
+      "type": "string",
+      "required": false,
+      "default": "auto"
+    },
+    {
+      "key": "max_duration_s",
+      "type": "integer",
+      "required": false,
+      "default": 1800
+    },
+    {
+      "key": "max_input_bytes",
+      "type": "integer",
+      "required": false,
+      "default": 104857600
+    },
+    {
+      "key": "model",
+      "type": "string",
+      "required": false,
+      "default": "cohere-transcribe-2.0"
+    },
+    {
+      "key": "request_timeout_ms",
+      "type": "integer",
+      "required": false,
+      "default": 90000
+    },
+    {
+      "key": "transcript_mode",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "clean",
+        "verbatim"
+      ],
+      "default": "clean"
+    }
+  ],
+  "sources": [],
+  "secrets": []
+};

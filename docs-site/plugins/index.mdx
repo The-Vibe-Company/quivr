@@ -18,6 +18,7 @@ A source that comes enabled still needs an instance to tell Quivr what to collec
 | [Push source sample](/plugins/push-source-sample) | Sources | local only | Instance token | Yes (Local dev only) |
 | [RSS and Atom feeds](/plugins/rss) | Sources | stable | Feed URL | Yes (Single Machine, Railway and local dev) |
 | [X lists](/plugins/x-list) | Sources | stable | X API bearer token | Yes (Single Machine and Railway) |
+| [Audio transcription](/plugins/audio-transcribe) | Formats | stable | An OpenAI-compatible transcription endpoint | No (Standalone Go plugin or manually started Railway worker binary) |
 | [Image metadata](/plugins/image-metadata) | Formats | stable | JPEG, PNG or WebP | Yes (Single Machine and Railway) |
 | [NewsML-G2](/plugins/newsml-g2) | Formats | stable | NewsML-G2 XML | Yes (Single Machine and Railway) |
 | [PDF text](/plugins/pdf-text) | Formats | stable | PDF with selectable text | Yes (Single Machine and local dev, optional on Railway) |
@@ -56,6 +57,9 @@ A source that comes enabled still needs an instance to tell Quivr what to collec
 ## Formats
 
 <Columns cols={2}>
+  <Card title="Audio transcription" href="/plugins/audio-transcribe">
+    Transcribe audio into searchable text with timestamp ranges.
+  </Card>
   <Card title="Image metadata" href="/plugins/image-metadata">
     Read EXIF, IPTC and XMP metadata from photos and create thumbnails.
   </Card>

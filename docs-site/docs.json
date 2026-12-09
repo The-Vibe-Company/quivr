@@ -99,6 +99,7 @@
           {
             "group": "Formats",
             "pages": [
+              "plugins/audio-transcribe",
               "plugins/image-metadata",
               "plugins/newsml-g2",
               "plugins/pdf-text"
