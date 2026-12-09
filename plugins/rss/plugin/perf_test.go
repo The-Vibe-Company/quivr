@@ -470,7 +470,7 @@ func TestEncodeCheckpointTrim(t *testing.T) {
 				t.Fatalf("byte 0x%02x: jsonStringLen+2=%d, len(json.Marshal)=%d (%s)", b, got, want, raw)
 			}
 		}
-		for _, s := range []string{"", "plain-hex-0123456789abcdef", "a\u2028b\u2029c", "日本語🚀", `"<>&\` + "\x00\x08\x0c\n\r\t\xff"} {
+		for _, s := range []string{"", "plain-hex-0123456789abcdef", "a\u2028b\u2029c", "日本語🚀", "\ufffd", "\xc3\x28\xe2\x82\xed\xa0\x80", `"<>&\` + "\x00\x08\x0c\n\r\t\xff"} {
 			raw, _ := json.Marshal(s)
 			if got, want := jsonStringLen(s)+2, len(raw); got != want {
 				t.Fatalf("string %q: jsonStringLen+2=%d, len(json.Marshal)=%d (%s)", s, got, want, raw)

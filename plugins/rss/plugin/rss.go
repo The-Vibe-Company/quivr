@@ -301,6 +301,15 @@ func encode(cp checkpoint) json.RawMessage {
 	return b
 }
 
+// invalidUTF8Delta is the extra byte length encoding/json adds per invalid
+// UTF-8 byte: 2 when emitting the literal 3-byte U+FFFD (Go 1.27+ / jsonv2)
+// and 5 when emitting the 6-byte \ufffd escape (legacy encoding/json).
+var invalidUTF8Delta = func() int {
+	b, _ := json.Marshal("\x80")
+	// Subtract the 2 surrounding quotes and the 1 original input byte.
+	return len(b) - 3
+}()
+
 // jsonStringLen returns the exact byte length of s as emitted by encoding/json
 // (with default HTML escaping), excluding the surrounding quotes.
 func jsonStringLen(s string) int {
@@ -319,7 +328,7 @@ func jsonStringLen(s string) int {
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
-			n += 5 // 1 invalid byte -> 6-byte \ufffd
+			n += invalidUTF8Delta
 		} else if r == '\u2028' || r == '\u2029' {
 			n += 3 // 3-byte UTF-8 -> 6-byte \u2028 / \u2029
 		}
