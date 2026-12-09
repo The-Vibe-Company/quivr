@@ -10,6 +10,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/monitoring"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -105,19 +106,10 @@ AND i.lease_until<now() ORDER BY i.sequence,i.subscription_version_id LIMIT $5 F
 		return out, err
 	}
 	out.Items = append(out.Items, items...)
-	for index := range out.Items {
-		item := &out.Items[index]
-		if in.DryRun {
-			continue
-		}
-		if _, err = tx.Exec(ctx, `UPDATE evaluation_intents SET state='done',outcome='evaluator_retired',error_code='',lease_until='-infinity' WHERE organization=$1 AND subscription_version_id=$2 AND sequence=$3`, org, item.SubscriptionVersionID, item.Sequence); err != nil {
+	if !in.DryRun && len(out.Items) > 0 {
+		if err = retireIntents(ctx, tx, org, out.ID, out.Items); err != nil {
 			return out, err
 		}
-		event := eventInput{Organization: org, CorpusID: item.CorpusID, Kind: "evaluation.retired", Resource: "evaluation_retirement", ResourceID: out.ID, MutationID: fmt.Sprintf("%s/%s/%d", out.ID, item.SubscriptionVersionID, item.Sequence), VersionID: item.RecordVersionID}
-		if err = appendEvent(ctx, tx, event); err != nil {
-			return out, err
-		}
-		item.EventID = eventID(event)
 	}
 	if err = tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE i.lease_until>=now()) `+unavailableEvaluationsSQL, org, corpora, in.PluginID, in.Version).Scan(&out.Remaining, &out.Leased); err != nil {
 		return out, err
@@ -148,6 +140,33 @@ AND i.lease_until<now() ORDER BY i.sequence,i.subscription_version_id LIMIT $5 F
 		return out, err
 	}
 	return out, tx.Commit(ctx)
+}
+
+// retireIntents closes the selected intents and appends one audit event per
+// item, in item order, in a single round trip. Each event keeps the identity
+// that appendEvent would give it, so replayed results name the same events.
+func retireIntents(ctx context.Context, tx pgx.Tx, org, id string, items []monitoring.RetiredEvaluation) error {
+	n := len(items)
+	versions, sequences := make([]string, n), make([]int64, n)
+	ids, corpora, records := make([]string, n), make([]string, n), make([]string, n)
+	for index := range items {
+		item := &items[index]
+		event := eventInput{Organization: org, CorpusID: item.CorpusID, Kind: "evaluation.retired", Resource: "evaluation_retirement", ResourceID: id, MutationID: fmt.Sprintf("%s/%s/%d", id, item.SubscriptionVersionID, item.Sequence), VersionID: item.RecordVersionID}
+		item.EventID = eventID(event)
+		versions[index], sequences[index] = item.SubscriptionVersionID, item.Sequence
+		ids[index], corpora[index], records[index] = item.EventID, item.CorpusID, item.RecordVersionID
+	}
+	batch := &pgx.Batch{}
+	batch.Queue(`UPDATE evaluation_intents i SET state='done',outcome='evaluator_retired',error_code='',lease_until='-infinity'
+ FROM unnest($2::text[],$3::bigint[]) k(id,sequence) WHERE i.organization=$1 AND i.subscription_version_id=k.id AND i.sequence=k.sequence`, org, versions, sequences)
+	batch.Queue(`WITH inputs AS MATERIALIZED (
+ SELECT * FROM unnest($3::text[],$4::text[],$5::text[]) WITH ORDINALITY e(id,corpus,version,n) ORDER BY e.n),
+ `+batchPositionsSQL("$2")+`
+ INSERT INTO change_events(organization,sequence,event_id,corpus_id,event_type,resource_type,resource_id,record_version_id,trace_context,writer_xid)
+ SELECT $1,CASE WHEN p.parallel THEN nextval('change_event_positions') ELSE p.base+e.n END,
+ e.id,e.corpus,'evaluation.retired','evaluation_retirement',$6,NULLIF(e.version,''),$7,p.xid
+ FROM inputs e CROSS JOIN positions p ORDER BY e.n`, org, n, ids, corpora, records, id, telemetry.Encode(ctx))
+	return tx.SendBatch(ctx, batch).Close()
 }
 
 func (s MonitoringStore) EvaluationRetirement(ctx context.Context, org string, corpora []string, id string) (monitoring.EvaluationRetirement, error) {

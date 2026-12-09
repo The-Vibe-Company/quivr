@@ -33,7 +33,10 @@ func TestObservabilityRollupsMergeAndPrune(t *testing.T) {
 	later, earlier := recent.Add(20*time.Second), recent.Add(10*time.Second)
 	for _, flush := range [][]observability.Row{
 		{row(old, time.Minute, 1, 0, 0, "", time.Time{}), row(old, time.Hour, 1, 0, 0, "", time.Time{}), row(recent, time.Minute, 2, 1, 1, "plugin_unavailable", later)},
-		{row(recent, time.Minute, 3, 1, 12, "invalid_output", earlier)},
+		// A key repeated within one flush adds up too, and an empty flush
+		// writes nothing.
+		{row(recent, time.Minute, 2, 0, 12, "", time.Time{}), row(recent, time.Minute, 1, 1, 12, "invalid_input", earlier), row(recent, time.Minute, 0, 0, 12, "invalid_output", earlier)},
+		{},
 	} {
 		if err := store.UpsertRollups(ctx, flush); err != nil {
 			t.Fatal(err)

@@ -14,6 +14,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/monitoring"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -277,9 +278,32 @@ VALUES($1,$2,107,$3,$4,'new-record','new-version','evaluator_unavailable')`, sco
 	if err != nil || !reflect.DeepEqual(replay, retired) {
 		t.Fatalf("empty receipt replay: %+v, %v", replay, err)
 	}
-	input.Key = "lease-expired"
-	if retired, err = service.RetireEvaluations(ctx, scope, input); err != nil || len(retired.Items) != 1 || retired.Remaining != 0 {
+	for _, sequence := range []int{109, 108} {
+		if _, err = pool.Exec(ctx, `INSERT INTO evaluation_intents(organization,subscription_version_id,sequence,subscription_id,corpus_id,record_id,record_version_id,error_code)
+VALUES($1,$2,$3,$4,$5,'record','version','evaluator_unavailable')`, scope.Organization, old.VersionID, sequence, old.SubscriptionID, collection); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input.Key, input.Limit = "lease-expired", 100
+	if retired, err = service.RetireEvaluations(ctx, scope, input); err != nil || len(retired.Items) != 3 || retired.Remaining != 0 {
 		t.Fatalf("new key after lease expiry: %+v, %v", retired, err)
+	}
+	// One audit event per item, journaled in item order under its own identity.
+	rows, err := pool.Query(ctx, `SELECT event_id FROM change_events WHERE organization=$1 AND event_type='evaluation.retired' AND resource_id=$2 ORDER BY sequence`, scope.Organization, retired.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(events) != 3 {
+		t.Fatalf("batch audit events: %v, %v", events, err)
+	}
+	for i, item := range retired.Items {
+		if i > 0 && item.Sequence <= retired.Items[i-1].Sequence || item.EventID != events[i] {
+			t.Fatalf("item %d = %+v; want sequence order and event %s", i, item, events[i])
+		}
+	}
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM evaluation_intents WHERE organization=$1 AND outcome='evaluator_retired'`, scope.Organization).Scan(&count); err != nil || count != 4 {
+		t.Fatalf("retired intents = %d, %v; want 4", count, err)
 	}
 }
 
