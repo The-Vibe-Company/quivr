@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -19,6 +20,8 @@ type audioFormat struct {
 	mediaType string
 	extension string
 }
+
+var spoolBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
 
 func sniff(header []byte) audioFormat {
 	switch {
@@ -94,7 +97,9 @@ func spoolInput(ctx context.Context, f *os.File, input quivrplugin.NormalizerInp
 	}
 	defer reader.Close()
 	digest := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, digest), io.LimitReader(reader, maxBytes+1))
+	buf := spoolBuffers.Get().(*[32 << 10]byte)
+	n, err := io.CopyBuffer(io.MultiWriter(f, digest), io.LimitReader(reader, maxBytes+1), buf[:])
+	spoolBuffers.Put(buf)
 	if err != nil {
 		return audioFormat{}, quivrplugin.RetryableError("input_unavailable", "cannot spool audio input")
 	}

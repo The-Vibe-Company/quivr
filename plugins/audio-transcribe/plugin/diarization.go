@@ -2,7 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
-	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -46,11 +46,14 @@ func speakerTiming(text string, result transcription, duration float64, groupWor
 	// Segment labels take precedence within their text. Word labels fill
 	// gaps in coverage, and any remaining unlabeled segments retain timing.
 	labeled := mergeSpeakerSpans(segmentSpeakers, wordSpeakers)
+	if len(segmentSpeakers) == len(segments) {
+		return labeled, words
+	}
 	return mergeSpeakerSpans(labeled, segments), words
 }
 
 func alignSpeakerTiming(text string, timing []timedText, duration float64, words bool) []speakerSpan {
-	var spans []speakerSpan
+	spans := make([]speakerSpan, 0, min(len(timing), maxTimestampSegments))
 	offset := 0
 	for _, item := range timing {
 		label := item.label()
@@ -74,7 +77,16 @@ func alignSpeakerTiming(text string, timing []timedText, duration float64, words
 }
 
 func labeledSpans(spans []speakerSpan) []speakerSpan {
-	var labeled []speakerSpan
+	count := 0
+	for _, span := range spans {
+		if span.speaker != "" {
+			count++
+		}
+	}
+	if count == len(spans) {
+		return spans
+	}
+	labeled := make([]speakerSpan, 0, count)
 	for _, span := range spans {
 		if span.speaker != "" {
 			labeled = append(labeled, span)
@@ -104,8 +116,9 @@ func packSpeakerBody(text string, timing, wordTiming []speakerSpan, groupWords b
 		wordTiming = nil
 	}
 	var body strings.Builder
+	body.Grow(len(text))
 	var appearances []speakerAppearance
-	var timestamps []positionedTimestamp
+	timestamps := make([]positionedTimestamp, 0, min(len(timing), maxTimestampSegments))
 	numbers := make(map[string]int)
 	sourceOffset, speakerBytes := 0, 0
 	lastSpeaker := ""
@@ -138,7 +151,9 @@ func packSpeakerBody(text string, timing, wordTiming []speakerSpan, groupWords b
 				body.WriteByte('\n')
 			}
 			if speaker != "" {
-				fmt.Fprintf(&body, "Speaker %d: ", number)
+				body.WriteString("Speaker ")
+				body.WriteString(strconv.Itoa(number))
+				body.WriteString(": ")
 			}
 			lastSpeaker = speaker
 		}
@@ -165,7 +180,7 @@ func packSpeakerBody(text string, timing, wordTiming []speakerSpan, groupWords b
 
 	parts := packBody(body.String())
 	last := parts[len(parts)-1]
-	var speakers []string
+	speakers := make([]string, 0, len(appearances))
 	for _, appearance := range appearances {
 		if appearance.byteStart >= last.byteStart+len(last.text) {
 			break

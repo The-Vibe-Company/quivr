@@ -23,9 +23,14 @@ const (
 	maxTranscriptionBytes = 4 << 20
 )
 
-var transcriptionClient = &http.Client{
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
+var transcriptionClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = 16
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}()
 
 type transcription struct {
 	Text     string      `json:"text"`
@@ -109,6 +114,7 @@ func (n *normalizer) Normalize(ctx context.Context, req *quivrplugin.NormalizerR
 // from disk. The fixed length also works with gateways that refuse chunking.
 func multipartEnvelope(cfg config, format audioFormat) (prefix, suffix []byte, contentType string, err error) {
 	var buf bytes.Buffer
+	buf.Grow(1024 + len(cfg.Model))
 	form := multipart.NewWriter(&buf)
 	fields := [][2]string{
 		{"model", cfg.Model}, {"temperature", "0"}, {"response_format", "verbose_json"},
@@ -131,10 +137,10 @@ func multipartEnvelope(cfg config, format audioFormat) (prefix, suffix []byte, c
 	if _, err = form.CreatePart(header); err != nil {
 		return
 	}
-	prefix = bytes.Clone(buf.Bytes())
-	buf.Reset()
+	fileOffset := buf.Len()
 	err = form.Close()
-	return prefix, buf.Bytes(), form.FormDataContentType(), err
+	envelope := buf.Bytes()
+	return envelope[:fileOffset:fileOffset], envelope[fileOffset:], form.FormDataContentType(), err
 }
 
 func (n *normalizer) transcribe(ctx context.Context, cfg config, idempotencyKey, key string, format audioFormat, f *os.File, size int64) (transcription, error) {
@@ -151,7 +157,11 @@ func (n *normalizer) transcribe(ctx context.Context, cfg config, idempotencyKey,
 				return transcription{}, quivrplugin.RetryableError("transcription_unavailable", "transcription endpoint requested a longer retry delay")
 			}
 		}
-		body := io.MultiReader(bytes.NewReader(prefix), io.NewSectionReader(f, 0, size), bytes.NewReader(suffix))
+		// Each attempt starts at offset zero. Expose Read alone so net/http
+		// uses its own copy buffer instead of MultiReader.WriteTo's buffer.
+		body := struct{ io.Reader }{
+			io.MultiReader(bytes.NewReader(prefix), io.NewSectionReader(f, 0, size), bytes.NewReader(suffix)),
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.EndpointURL, body)
 		if err != nil {
 			return transcription{}, invalidConfig("cannot build transcription request")
