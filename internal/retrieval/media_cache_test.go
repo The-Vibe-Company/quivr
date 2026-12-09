@@ -10,8 +10,62 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 )
+
+type thumbnailRechecker struct{ content.BaselineRepository }
+
+func (thumbnailRechecker) RecheckHydration(_ context.Context, _ corpus.Scope, candidates []content.Candidate) (map[int]bool, error) {
+	allowed := make(map[int]bool)
+	for i, candidate := range candidates {
+		allowed[i] = candidate.SegmentID != "withdrawn"
+	}
+	return allowed, nil
+}
+
+type thumbnailSignFunc func(context.Context, string, time.Duration) (string, time.Time, error)
+
+func (f thumbnailSignFunc) PresignGet(ctx context.Context, key string, ttl time.Duration) (string, time.Time, error) {
+	return f(ctx, key, ttl)
+}
+
+func TestMintThumbnailsReusesSignatureForCurrentHits(t *testing.T) {
+	const key = "images/thumbnail"
+	const signed = "https://blob.example/images/thumbnail?sig=x%2By%3D"
+	expires := time.Unix(1_800_000_000, 0)
+	calls := 0
+	s := Service{
+		Content: content.Service{Baseline: thumbnailRechecker{}},
+		Thumbnails: thumbnailSignFunc(func(_ context.Context, objectKey string, ttl time.Duration) (string, time.Time, error) {
+			calls++
+			if objectKey != key || ttl != 2*time.Minute {
+				t.Fatalf("signer received key %q and TTL %v", objectKey, ttl)
+			}
+			return signed, expires, nil
+		}),
+	}
+	shared := &content.HitMedia{ThumbnailObjectKey: key}
+	first := Hit{Hydrated: content.Hydrated{Segment: content.Segment{ID: "first"}, Media: shared}}
+	withdrawn := Hit{Hydrated: content.Hydrated{Segment: content.Segment{ID: "withdrawn"}, Media: shared}}
+	second := Hit{Hydrated: content.Hydrated{Segment: content.Segment{ID: "second"}, Media: shared}}
+	scope := corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}}
+	res := Result{Hits: []Hit{first, withdrawn, second}}
+	if err := s.mintThumbnails(t.Context(), scope, Request{}, &res, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 2 || res.Hits[0].Segment.ID != "first" || res.Hits[1].Segment.ID != "second" {
+		t.Fatalf("expected the two current hits in order, got %+v", res.Hits)
+	}
+	if calls != 1 {
+		t.Fatalf("PresignGet called %d times, want once for the shared key", calls)
+	}
+	for _, hit := range res.Hits {
+		if hit.Media.ThumbnailURL != signed || hit.Media.ThumbnailExpiresAt != expires || hit.Media == shared {
+			t.Fatalf("hit %s media = %+v, want a copy carrying the signer output", hit.Segment.ID, hit.Media)
+		}
+	}
+}
 
 // addressedThumbnails stores n distinct JPEG thumbnails under content-addressed
 // keys, as Blobs.Put names them, and returns their image hits.

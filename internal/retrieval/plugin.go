@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
@@ -1554,29 +1556,25 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			}
 		}
 	}
-	if sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) {
-		var leadOuts [][]plugins.Candidate
-		var leadHydrated [][]content.Hydrated
-		for i, st := range states {
-			if st != nil && requests[i].IncludeLead && len(st.out) > 0 {
-				leadOuts = append(leadOuts, st.out)
-				leadHydrated = append(leadHydrated, st.hydrated)
-			}
+	withLeads := sv.api.Speaks(plugins.FeatureRichRetrievalCandidates)
+	withThumbnails := sv.s.ThumbnailBytes != nil && sv.api.Speaks(plugins.FeatureCandidateThumbnails)
+	var leadOuts [][]plugins.Candidate
+	var leadHydrated [][]content.Hydrated
+	var thumbnailLegs []thumbnailLeg
+	for i, st := range states {
+		if st == nil || len(st.out) == 0 {
+			continue
 		}
-		if len(leadOuts) > 0 {
-			leadDur, err := sv.attachLeadsBatch(ctx, q, leadOuts, leadHydrated)
-			sv.timing.Hydration += leadDur
-			if err != nil {
-				return err
-			}
+		if withLeads && requests[i].IncludeLead {
+			leadOuts = append(leadOuts, st.out)
+			leadHydrated = append(leadHydrated, st.hydrated)
+		}
+		if withThumbnails && requests[i].Thumbnails > 0 {
+			thumbnailLegs = append(thumbnailLegs, thumbnailLeg{st.out, st.hydrated, requests[i].Thumbnails})
 		}
 	}
-	if sv.s.ThumbnailBytes != nil && sv.api.Speaks(plugins.FeatureCandidateThumbnails) {
-		for i, st := range states {
-			if st != nil && requests[i].Thumbnails > 0 && len(st.out) > 0 {
-				sv.timing.Hydration += sv.s.attachThumbnails(ctx, st.out, st.hydrated, requests[i].Thumbnails)
-			}
-		}
+	if err := sv.attachRoundExtras(ctx, q, leadOuts, leadHydrated, thumbnailLegs); err != nil {
+		return err
 	}
 	for i, st := range states {
 		if st != nil {
@@ -1584,6 +1582,38 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 		}
 	}
 	return nil
+}
+
+func (sv *server) attachRoundExtras(ctx context.Context, q Request, leadOuts [][]plugins.Candidate, leadHydrated [][]content.Hydrated, thumbnailLegs []thumbnailLeg) error {
+	switch {
+	case len(leadOuts) == 0:
+		sv.timing.Hydration += sv.s.attachThumbnailsBatch(ctx, thumbnailLegs)
+		return nil
+	case len(thumbnailLegs) == 0:
+		elapsed, err := sv.attachLeadsBatch(ctx, q, leadOuts, leadHydrated)
+		sv.timing.Hydration += elapsed
+		return err
+	}
+
+	// Both lanes read the hydrated hits and write distinct candidate fields.
+	// Join before exposing candidates to the ranker and charge the overlap once.
+	start := time.Now()
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		return guard(ctx, "candidate.leads", func() error {
+			_, err := sv.attachLeadsBatch(ctx, q, leadOuts, leadHydrated)
+			return err
+		})
+	})
+	group.Go(func() error {
+		return guard(ctx, "candidate.thumbnails", func() error {
+			sv.s.attachThumbnailsBatch(ctx, thumbnailLegs)
+			return nil
+		})
+	})
+	err := group.Wait()
+	sv.timing.Hydration += time.Since(start)
+	return err
 }
 
 // fetch is how many projected objects serving k candidates asks a legacy

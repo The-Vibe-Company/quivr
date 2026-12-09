@@ -519,3 +519,153 @@ func TestSearchBatchRoutingErrorContract(t *testing.T) {
 		})
 	}
 }
+
+type attachmentBenchmarkRepository struct{ richBaseline }
+
+func (r *attachmentBenchmarkRepository) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	hits, err := r.richBaseline.Hydrate(ctx, scope, cs)
+	for i, hit := range hits {
+		if hit.Segment.ID == "seg-deep" {
+			hit.Segment.Derivation.Modality = content.ModalityImage
+			hit.Media = &content.HitMedia{PartKey: "image", MediaType: "image/jpeg", ThumbnailObjectKey: "thumbnail"}
+			hits[i] = hit
+		}
+	}
+	return hits, err
+}
+
+func (r *attachmentBenchmarkRepository) LeadSegments(ctx context.Context, org string, refs []content.LeadSegmentRef) (map[string]string, error) {
+	timer := time.NewTimer(20 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return r.richBaseline.LeadSegments(ctx, org, refs)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type attachmentBenchmarkReader struct{ reads atomic.Int64 }
+
+func (r *attachmentBenchmarkReader) ReadThumbnail(ctx context.Context, _ string, _ int64) ([]byte, error) {
+	r.reads.Add(1)
+	timer := time.NewTimer(15 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return []byte{0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 'J', 'F', 'I', 'F', 0}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type attachmentBenchmarkRanker struct{ richRanker }
+
+func (*attachmentBenchmarkRanker) Round(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
+	if q.Round == 1 {
+		return []byte(`{"requests":[{"primitive":"bm25","query_text":"harbour","k":1,"include_lead":true,"thumbnails":1},{"primitive":"bm25","query_text":"dockers","k":1,"thumbnails":1}]}`), nil
+	}
+	if len(q.Served) != 2 || len(q.Served[0].Candidates) != 1 || len(q.Served[1].Candidates) != 1 {
+		return nil, fmt.Errorf("expected one candidate from each of two legs, got %+v", q.Served)
+	}
+	first, second := q.Served[0].Candidates[0], q.Served[1].Candidates[0]
+	if first.LeadPassage != richLeadText || second.LeadPassage != "" || first.Thumbnail == nil || second.Thumbnail == nil {
+		return nil, fmt.Errorf("expected thumbnails on both legs and a lead only on the first, got %+v and %+v", first, second)
+	}
+	return []byte(`{"ranking":{"hits":[{"segment_id":"seg-deep","score":0.9}]}}`), nil
+}
+
+func attachmentSearch() (retrieval.Service, retrieval.Request, *attachmentBenchmarkReader) {
+	gen := pluginGeneration("gen-attachments", true, "space")
+	reader := &attachmentBenchmarkReader{}
+	s := retrieval.Service{
+		Routing: spaceRouting{"corpus": gen},
+		Projection: &spaceProjection{bySpace: map[string][]content.Candidate{
+			"": {{SegmentID: "seg-deep", GenerationID: gen.ID, Score: 0.9}},
+		}},
+		Ranker:         &attachmentBenchmarkRanker{richRanker{id: "example.attachments", apiRange: ">=0.24.0 <0.25.0"}},
+		Content:        content.Service{Baseline: &attachmentBenchmarkRepository{}, Blobs: richBlobs{}},
+		ThumbnailBytes: reader,
+	}
+	q := retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 1}
+	return s, q, reader
+}
+
+func TestRoundAttachmentOverlap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, q, reader := attachmentSearch()
+		res, err := s.Search(t.Context(), searchScope, q)
+		if err != nil || len(res.Hits) != 1 {
+			t.Fatalf("search returned %d hits, err = %v", len(res.Hits), err)
+		}
+		if got := reader.reads.Load(); got != 1 {
+			t.Fatalf("thumbnail reads = %d, want one for the shared key", got)
+		}
+		if got := res.Usage.Phases.Hydration; got != 20*time.Millisecond {
+			t.Fatalf("hydration = %v, want only the 20 ms lead lookup on the critical path", got)
+		}
+	})
+}
+
+type blockedAttachmentReader struct{ started, done chan struct{} }
+
+func (r blockedAttachmentReader) ReadThumbnail(ctx context.Context, _ string, _ int64) ([]byte, error) {
+	close(r.started)
+	defer close(r.done)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type failingAttachmentLead struct {
+	attachmentBenchmarkRepository
+	thumbnailStarted <-chan struct{}
+}
+
+func (r *failingAttachmentLead) LeadSegments(ctx context.Context, _ string, _ []content.LeadSegmentRef) (map[string]string, error) {
+	select {
+	case <-r.thumbnailStarted:
+		return nil, errors.New("lead lookup failed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestRoundAttachmentJoinsThumbnailOnLeadError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, q, _ := attachmentSearch()
+		reader := blockedAttachmentReader{started: make(chan struct{}), done: make(chan struct{})}
+		s.ThumbnailBytes = reader
+		s.Content.Baseline = &failingAttachmentLead{thumbnailStarted: reader.started}
+		if _, err := s.Search(t.Context(), searchScope, q); !errors.Is(err, retrieval.ErrUnavailable) {
+			t.Fatalf("search error = %v, want unavailable from lead lookup", err)
+		}
+		select {
+		case <-reader.done:
+		default:
+			t.Fatal("search returned before the canceled thumbnail read exited")
+		}
+	})
+}
+
+// BenchmarkRoundAttachmentOverlap models a 20 ms lead lookup and 15 ms
+// object reads when two legs request the same cold thumbnail.
+func BenchmarkRoundAttachmentOverlap(b *testing.B) {
+	s, q, reader := attachmentSearch()
+	if _, err := s.Search(b.Context(), searchScope, q); err != nil {
+		b.Fatal(err)
+	}
+	reader.reads.Store(0)
+	var samples []time.Duration
+	for b.Loop() {
+		start := time.Now()
+		result, err := s.Search(b.Context(), searchScope, q)
+		samples = append(samples, time.Since(start))
+		if err != nil || len(result.Hits) != 1 {
+			b.Fatalf("search returned %d hits, err = %v", len(result.Hits), err)
+		}
+	}
+	slices.Sort(samples)
+	b.ReportMetric(float64(samples[(len(samples)-1)/2])/float64(time.Millisecond), "p50-ms")
+	b.ReportMetric(float64(samples[(95*len(samples)+99)/100-1])/float64(time.Millisecond), "p95-ms")
+	b.ReportMetric(float64(reader.reads.Load())/float64(b.N), "thumbnail-reads/op")
+}
