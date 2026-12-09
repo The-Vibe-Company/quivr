@@ -368,3 +368,25 @@ test("l’import audio refuse un autre format, montre le fichier, l’envoie pui
   await page.screenshot({ path: `${SCRATCH}/audio-upload-ready.png` });
   await expect(dialog.getByRole("button", { name: /Lire le document/ })).toBeVisible();
 });
+
+test("sur mobile, les cartes et le lecteur tiennent dans l’écran, commandes comprises", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?view=explorer&modality=audio");
+  await expect(results(page).locator(".audio-card")).toHaveCount(2);
+  await page.screenshot({ path: `${SCRATCH}/audio-section-mobile.png` });
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("budget");
+  const jump = results(page).getByRole("button", { name: "Aller à 4 minutes 12 secondes et écouter" });
+  await expect(jump).toBeVisible();
+  await page.screenshot({ path: `${SCRATCH}/audio-search-card-mobile.png` });
+  await jump.click();
+  await expect.poll(() => seconds(page)).toBeGreaterThanOrEqual(252);
+  // Nothing of the player overflows the screen sideways.
+  for (const name of ["Reculer de 10 secondes", "Avancer de 10 secondes", "Couper le son"]) {
+    const box = (await player(page).getByRole("button", { name }).boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(390);
+    expect(box.height).toBeGreaterThanOrEqual(44);
+  }
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toContainText("budget");
+  await page.screenshot({ path: `${SCRATCH}/audio-player-mobile.png` });
+});
