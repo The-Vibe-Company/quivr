@@ -1,11 +1,16 @@
-"""Deploy with `modal deploy deploy/modal/transcribe.py`."""
+"""Deploy with `modal deploy deploy/modal/transcribe.py`.
+
+Set TRANSCRIBE_MODEL at deploy time to select the Nano variant. The Modal
+secret named by TRANSCRIBE_SECRET_NAME must provide INFERENCE_API_KEY.
+All three endpoints require this key as a Bearer token. Health and metrics
+requests also start the GPU container when it is scaled to zero.
+"""
 
 import asyncio
 import http.client
 import os
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -40,11 +45,17 @@ image = (
     .add_local_file(Path(__file__).with_name('transcribe_core.py'), '/root/transcribe_core.py', copy=True)
     .run_function(cache_model, args=(CONFIG.model, CONFIG.revision, MODEL_DIR))
     .env({
+        'TRANSCRIBE_APP_NAME': CONFIG.app_name,
+        'TRANSCRIBE_MODEL': CONFIG.model,
+        'TRANSCRIBE_SECRET_NAME': CONFIG.secret_name,
+        'TRANSCRIBE_MIN_CONTAINERS': str(CONFIG.min_containers),
+        'TRANSCRIBE_MAX_CONTAINERS': str(CONFIG.max_containers),
+        'TRANSCRIBE_MAX_PAYLOAD_BYTES': str(CONFIG.max_payload_bytes),
         'HF_HUB_OFFLINE': '1',
         'INFERENCE_REGION': 'eu',
         'VLLM_USE_V2_MODEL_RUNNER': '1',
         'VLLM_MAX_AUDIO_CLIP_FILESIZE_MB': str(core.MAX_PAYLOAD_BYTES // (1024 * 1024)),
-        'VLLM_MAX_AUDIO_DECODE_DURATION_S': '1800',
+        'VLLM_MAX_AUDIO_DECODE_DURATION_S': '1860',
         'VLLM_MAX_AUDIO_DECODE_BYTES': str(256 * 1024 * 1024),
     })
 )
@@ -74,6 +85,7 @@ def request_vllm(path, content_type=None, body=None, *, timeout=REQUEST_TIMEOUT)
     scaledown_window=300,
     timeout=REQUEST_TIMEOUT,
     startup_timeout=STARTUP_TIMEOUT + 30,
+    memory=8192,
     secrets=[modal.Secret.from_name(CONFIG.secret_name, required_keys=['INFERENCE_API_KEY'])],
 )
 @modal.concurrent(max_inputs=2)
@@ -86,8 +98,7 @@ class Transcribe:
         env = os.environ.copy()
         env.pop('INFERENCE_API_KEY', None)
         self.server = subprocess.Popen(
-            [sys.executable, '-m', 'vllm.entrypoints.openai.api_server',
-             '--model', MODEL_DIR, '--served-model-name', CONFIG.model,
+            ['vllm', 'serve', MODEL_DIR, '--served-model-name', CONFIG.model,
              '--host', '127.0.0.1', '--port', str(VLLM_PORT)],
             env=env,
             start_new_session=True,
@@ -105,11 +116,14 @@ class Transcribe:
                 time.sleep(1)
             raise RuntimeError('Timed out waiting for vLLM to become healthy')
         except BaseException:
-            self.stop()
+            self._stop_server()
             raise
 
     @modal.exit()
     def stop(self):
+        self._stop_server()
+
+    def _stop_server(self):
         server = getattr(self, 'server', None)
         if server is None:
             return

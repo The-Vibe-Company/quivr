@@ -1,10 +1,17 @@
 """Offline contracts for the transcription gateway and benchmark."""
 
 import asyncio
+import contextlib
+import io
 import json
 import os
 import unittest
-from unittest.mock import AsyncMock
+import wave
+from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError
+from urllib.request import Request
+
+import benchmark_transcribe as benchmark
 
 import transcribe_core as core
 
@@ -146,6 +153,11 @@ class GatewayTests(unittest.TestCase):
         self.upstream.return_value = (200, 'text/html', b'<html>Unavailable</html>')
         self.assertEqual(request(self.app, **kwargs)[0], 502)
 
+    def test_text_format_unwraps_vllm_json(self):
+        mime, body = upload(fields=(('response_format', 'text'),))
+        status, headers, data = request(self.app, headers={b'content-type': mime}, chunks=(body,))
+        self.assertEqual((status, headers[b'content-type'], data), (200, b'text/plain; charset=utf-8', b'Example'))
+
     def test_health_and_metrics_reflect_upstream(self):
         payload = b'transcribe_gpu_vram_used_bytes 42\n'
         self.upstream.return_value = (200, 'text/plain', payload)
@@ -154,3 +166,53 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(request(self.app, path='/metrics', method='GET'), (200, {b'content-type': b'text/plain'}, payload))
         self.upstream.side_effect = ConnectionRefusedError
         self.assertEqual(request(self.app, path='/health', method='GET')[0], 503)
+
+
+class BenchmarkTests(unittest.TestCase):
+    def test_ci_and_production_refuse_before_benchmark(self):
+        for env, url, message in (
+            ({'CI': 'true'}, 'https://transcribe.example', 'disabled in CI'),
+            ({}, 'https://workspace--quivr-inference-eu-web.modal.run', 'production inference URL'),
+        ):
+            with (self.subTest(url=url), patch.dict(os.environ, env, clear=True),
+                  patch.object(benchmark, 'benchmark') as run,
+                  contextlib.redirect_stderr(io.StringIO()) as stderr,
+                  self.assertRaises(SystemExit) as error):
+                benchmark.main(['--url', url])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(message, stderr.getvalue())
+            run.assert_not_called()
+
+    def test_redirect_restricts_result_polling_to_same_origin_and_path(self):
+        original = 'https://transcribe.example/v1/audio/transcriptions'
+        req = Request(original, data=b'audio', headers={'Authorization': 'Bearer example-key'})
+        redirects = benchmark.ResultRedirects()
+        poll_url = original + '?result=example'
+        poll = redirects.redirect_request(req, None, 303, '', {}, poll_url)
+        self.assertEqual((poll.full_url, poll.get_method()), (poll_url, 'GET'))
+        self.assertEqual(poll.get_header('Authorization'), 'Bearer example-key')
+        for status, target in (
+            (303, 'https://quivr-inference.example/v1/audio/transcriptions?result=example'),
+            (303, 'https://transcribe.example/elsewhere?result=example'),
+            (307, poll_url),
+        ):
+            with self.subTest(target=target, status=status), self.assertRaises(HTTPError):
+                redirects.redirect_request(req, None, status, '', {}, target)
+
+    def test_fixture_wav_has_exact_requested_duration_and_repeats_pcm(self):
+        source = io.BytesIO()
+        with wave.open(source, 'wb') as clip:
+            clip.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+            clip.writeframes(b'\x00\x00\x01\x00\xff\xff')
+        repeated = benchmark.repeat_wav(source.getvalue(), 10)
+        with wave.open(io.BytesIO(repeated)) as clip:
+            self.assertEqual((clip.getframerate(), clip.getnframes()), (16000, 160000))
+            self.assertEqual(clip.readframes(7), b'\x00\x00\x01\x00\xff\xff' * 2 + b'\x00\x00')
+
+    def test_summary_reports_latency_and_audio_throughput(self):
+        summary = benchmark.summarize(10, 20, [2, 1, 1, 1, 5])
+        self.assertEqual(summary['cold_rtfx'], 0.5)
+        self.assertEqual(summary['warm_p50_seconds'], 1)
+        self.assertEqual(summary['warm_p95_seconds'], 5)
+        self.assertEqual(summary['warm_rtfx'], 5)
+        self.assertEqual(summary['warm_requests_per_second'], 0.5)

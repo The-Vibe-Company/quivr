@@ -161,8 +161,10 @@ def parse_upload(content_type, body, model):
         raise RequestError(400, 'Word timestamps require verbose_json')
     if fields.get('transcript_mode', 'verbatim') not in ('clean', 'verbatim'):
         raise RequestError(400, 'transcript_mode must be clean or verbatim')
-    if not re.fullmatch(r'[a-z]{2}', fields.get('language', 'en')):
-        raise RequestError(400, 'language must be a two-letter code')
+    if fields.get('language') == 'auto':
+        del fields['language']
+    elif 'language' in fields and not re.fullmatch(r'[a-z]{2}', fields['language']):
+        raise RequestError(400, 'language must be a two-letter code or auto')
     if not re.fullmatch(r'0(?:\.0+)?', fields.get('temperature', '0')):
         raise RequestError(400, 'temperature must be zero')
     fields['temperature'] = '0'
@@ -186,13 +188,13 @@ def multipart_upload(fields, filename, mime, audio):
 
 def normalize_transcription(body, response_format):
     try:
-        if response_format == 'text':
-            body.decode('utf-8')
-            return 'text/plain; charset=utf-8', body
         result = json.loads(body)
         if isinstance(result, dict) and isinstance(result.get('text'), str):
+            # vLLM returns a JSON object even for response_format=text.
+            if response_format == 'text':
+                return 'text/plain; charset=utf-8', result['text'].encode('utf-8')
             return 'application/json', body
-    except (ValueError, UnicodeError):
+    except ValueError:
         pass
     raise RequestError(502, 'Invalid response from transcription server')
 
