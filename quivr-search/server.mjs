@@ -490,6 +490,7 @@ function joinFlight(flights, key, start, signal) {
     if (signal) signal.removeEventListener("abort", onAbort);
     entry.waiters--;
     if (entry.waiters === 0 && abortReason !== undefined && !entry.done) {
+      if (flights.get(key) === entry) flights.delete(key);
       entry.controller.abort(abortReason);
     }
   };

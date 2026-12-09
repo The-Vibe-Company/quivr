@@ -155,6 +155,68 @@ func TestImageBatcherDispatchesIdleWithoutDelay(t *testing.T) {
 	}
 }
 
+func TestImageBatcherDispatchesQueuedRequestsWhenPreparationFinishes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := newImageRig(t, 25)
+		b := rig.ing.images
+		key := imageBatchKey{organization: "org", lane: laneBulk}
+		keys := map[imageBatchKey]struct{}{key: {}}
+		b.beginPreparation(keys)
+		b.beginPreparation(keys)
+		inputs := []imageInput{{mediaType: "image/jpeg", data: []byte("photo")}}
+		var results []<-chan imageResult
+		for _, invocation := range []string{"first", "second"} {
+			result, err := b.submit(t.Context(), key, inputs, int64(len(inputs[0].data)), invocation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results = append(results, result)
+		}
+		b.finishPreparation(keys)
+		synctest.Wait()
+		if got := rig.callSizes(); len(got) != 0 {
+			t.Fatalf("sent image requests of sizes %v with preparation still in flight", got)
+		}
+		start := time.Now()
+		b.finishPreparation(keys)
+		for _, result := range results {
+			if out := <-result; out.err != nil || len(out.vectors) != 1 {
+				t.Fatalf("queued image got %d vectors (%v), want one vector", len(out.vectors), out.err)
+			}
+		}
+		if got, elapsed := rig.callSizes(), time.Since(start); !slices.Equal(got, []int{2}) || elapsed != 0 {
+			t.Fatalf("sent image requests of sizes %v after %v, want one immediate request of size 2", got, elapsed)
+		}
+	})
+}
+
+type panicOnBlobReadContext struct{ context.Context }
+
+func (panicOnBlobReadContext) Err() error { panic("blob read interrupted") }
+
+func TestImagePreparationRecoversAfterBlobReadPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := newImageRig(t, 25)
+		req := rig.version(t, "org", "photo", 1, false)
+		func() {
+			defer func() {
+				if got := recover(); got != "blob read interrupted" {
+					t.Fatalf("recovered %v, want the blob read panic", got)
+				}
+			}()
+			rig.ing.embedImageSpecs(panicOnBlobReadContext{t.Context()}, req, []imageSegmentSpec{{bp: req.BlobParts[0]}})
+		}()
+
+		start := time.Now()
+		if _, err := rig.ing.SegmentAndEmbed(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("the next bulk image waited %v after a recovered panic, want immediate dispatch", elapsed)
+		}
+	})
+}
+
 // Protects cross-Version image batching: concurrent Versions of one
 // Organization share requests up to maxImagesPerRequest images, Organizations
 // and pure/joint kinds never share one, and BatchWaitMS == 0 sends each

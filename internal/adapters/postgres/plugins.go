@@ -447,16 +447,50 @@ SELECT COALESCE(p.plan_id,w.plan_id),
 	if err != nil {
 		return nil, err
 	}
-	plans, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (plugins.WorkPlan, error) {
-		var plan plugins.WorkPlan
-		err := row.Scan(&plan.Plan, &plan.Stopped)
-		return plan, err
-	})
-	if err != nil {
+	plans := make([]plugins.WorkPlan, 0, len(ids))
+	var missing []int
+	var pinnedPlan *string
+	var stopped bool
+	if _, err := pgx.ForEachRow(rows, []any{&pinnedPlan, &stopped}, func() error {
+		var pin plugins.WorkPlan
+		if pinnedPlan == nil {
+			missing = append(missing, len(plans))
+		} else {
+			pin = plugins.WorkPlan{Plan: *pinnedPlan, Stopped: stopped}
+		}
+		plans = append(plans, pin)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	if err := results.Close(); err != nil {
 		return nil, err
+	}
+	if len(missing) > 0 {
+		// A concurrent first pin can win the INSERT conflict while still
+		// invisible to its statement snapshot. Read those pins in a new
+		// statement while the routing locks are still held.
+		missingOrgs, missingIDs := make([]string, len(missing)), make([]string, len(missing))
+		for n, index := range missing {
+			missingOrgs[n], missingIDs[n] = orgs[index], ids[index]
+		}
+		rows, err := tx.Query(ctx, `SELECT w.plan_id, w.stopped_at IS NOT NULL OR `+routingWorkStoppedSQL+`
+ FROM unnest($2::text[],$3::text[]) WITH ORDINALITY AS r(organization,work_id,ordinality)
+ JOIN pipeline_plan_work w ON w.kind=$1 AND w.organization=r.organization AND w.work_id=r.work_id
+ ORDER BY r.ordinality`, kind, missingOrgs, missingIDs)
+		if err != nil {
+			return nil, err
+		}
+		committed, err := pgx.CollectRows(rows, pgx.RowToStructByPos[plugins.WorkPlan])
+		if err != nil {
+			return nil, err
+		}
+		if len(committed) != len(missing) {
+			return nil, fmt.Errorf("pin works: re-read %d of %d missing pins: %w", len(committed), len(missing), pgx.ErrNoRows)
+		}
+		for n, index := range missing {
+			plans[index] = committed[n]
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err

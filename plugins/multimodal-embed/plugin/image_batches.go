@@ -104,7 +104,7 @@ func (b *imageBatcher) finishPreparation(keys map[imageBatchKey]struct{}) {
 		b.preparing[key]--
 		if b.preparing[key] == 0 {
 			delete(b.preparing, key)
-			if batch := b.pending[key]; batch != nil && len(batch.requests) == 1 {
+			if batch := b.pending[key]; batch != nil && len(batch.requests) > 0 {
 				b.dispatchLocked(batch)
 			}
 		}
