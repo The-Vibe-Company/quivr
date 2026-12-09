@@ -14,12 +14,15 @@ per alert; see ``HTTPClassifier.article_polarity_margins``. Optional title NLI s
 """
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
-import socket
+import ssl
 import urllib.error
 import urllib.request
+import weakref
+from threading import Lock
 from typing import Any
 
 from quivr_plugin import RetryableError, TerminalError
@@ -67,6 +70,20 @@ TITLE_NLI_VARIABLES = ("ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH", "ALERTS_CLASSIFY_
                        "ALERTS_CLASSIFY_TITLE_NLI_LABELS", "ALERTS_CLASSIFY_TITLE_NLI_WEIGHTS")
 
 _RETRYABLE_STATUSES = (408, 429)
+_HTTP_CONNECTIONS = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}
+_MAX_IDLE_CONNECTIONS = 4
+_STALE_CONNECTION = (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError,
+                     ConnectionAbortedError, ssl.SSLEOFError, ssl.SSLZeroReturnError)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _close_connections(connections: list[http.client.HTTPConnection]) -> None:
+    for connection in connections:
+        connection.close()
 
 
 def _clean(text: str) -> str:
@@ -205,6 +222,10 @@ class HTTPClassifier:
         self.article_probe_weights = (float(article_probe_weights[0]), float(article_probe_weights[1]))
         self.title_nli = title_nli
         self.title_nli_weights = (float(title_nli_weights[0]), float(title_nli_weights[1]))
+        self._pool_url = url
+        self._idle: list[http.client.HTTPConnection] = []
+        self._pool_lock = Lock()
+        weakref.finalize(self, _close_connections, self._idle)
 
     @classmethod
     def from_environment(cls, environ: dict[str, str] | None = None) -> "HTTPClassifier | None":
@@ -288,20 +309,66 @@ class HTTPClassifier:
         return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def _classify(self, article: str, alerts: list[str], *, probe: bool = False) -> list[tuple[float, float]]:
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": f"Python-urllib/{urllib.request.__version__}"}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
         request = urllib.request.Request(self.url, data=self._body(article, alerts, probe=probe), headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:  # noqa: S310 (operator-configured URL)
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+            raw = self._post(request)
         except urllib.error.HTTPError as error:
             error.close()
             raise self._status_error(error.code) from None
-        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError) as error:
+        except (OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", error)
             raise RetryableError("classifier_unavailable", f"The classifier is unavailable ({type(reason).__name__}); the core retries.") from None
         return self._parse(raw, len(alerts))
+
+    def _post(self, request: urllib.request.Request) -> bytes:
+        connect = _HTTP_CONNECTIONS.get(request.type)
+        proxies = urllib.request.getproxies()
+        if (connect is None or not request.host or request.full_url != self._pool_url
+                or (proxies.get(request.type) and not urllib.request.proxy_bypass(request.host))):
+            # Keep urllib's proxy authentication, CONNECT and bypass behaviour.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirects())
+            with opener.open(request, timeout=self._timeout) as response:  # noqa: S310 (operator-configured URL)
+                return response.read(MAX_RESPONSE_BYTES + 1)
+
+        with self._pool_lock:
+            connection = self._idle.pop() if self._idle else None
+        headers = {name.title(): value for name, value in request.header_items()}
+        headers["Host"] = request.host
+        while True:
+            reused = connection is not None
+            if connection is None:
+                connection = connect(request.host, timeout=self._timeout)
+            keep = False
+            try:
+                try:
+                    connection.request("POST", request.selector, request.data, headers)
+                    response = connection.getresponse()
+                except _STALE_CONNECTION:
+                    if not reused:
+                        raise
+                    # This POST only scores text. A stale idle socket can be replayed
+                    # once on a fresh connection, before a response has arrived.
+                    continue
+                with response:
+                    if not 200 <= response.status < 300:
+                        raise self._status_error(response.status)
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
+                    reusable = (len(raw) <= MAX_RESPONSE_BYTES and response.isclosed()
+                                and response.length in (0, None) and connection.sock is not None)
+                if reusable:
+                    with self._pool_lock:
+                        if len(self._idle) < _MAX_IDLE_CONNECTIONS:
+                            self._idle.append(connection)
+                            keep = True
+                return raw
+            finally:
+                if not keep:
+                    connection.close()
+                    connection = None
 
     @staticmethod
     def _status_error(status: int) -> Exception:
