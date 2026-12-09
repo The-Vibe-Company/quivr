@@ -6,6 +6,9 @@ Set TRANSCRIBE_MODEL at deploy time to select the Nano variant. The Modal
 secret named by TRANSCRIBE_SECRET_NAME must provide INFERENCE_API_KEY.
 All three endpoints require this key as a Bearer token. Health and metrics
 requests also start the GPU container when it is scaled to zero.
+
+Multipart diarize=true (or 1) requests return verbose JSON with speaker
+annotations. Set TRANSCRIBE_DIARIZE_ENABLED=0 at deploy time to disable it.
 """
 
 import asyncio
@@ -13,6 +16,8 @@ import http.client
 import os
 import signal
 import subprocess
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -23,6 +28,11 @@ import transcribe_core as core
 
 CONFIG = core.config_from_env(os.environ)
 MODEL_DIR = '/models/transcribe'
+DIARIZATION_MODEL = 'nvidia/Nemotron-3-Diarization'
+DIARIZATION_REVISION = '52a432672732425e4c19765b9fec9b5810e6f4ba'
+DIARIZATION_DIR = '/models/diarization'
+SAMPLE_RATE = 16000
+MAX_AUDIO_SECONDS = 1860
 VLLM_PORT = 8000
 STARTUP_TIMEOUT = 600
 REQUEST_TIMEOUT = 300
@@ -41,27 +51,147 @@ def cache_model(model, revision, directory):
                       allow_patterns=['*.json', '*.jinja', '*.safetensors', 'README.md'])
 
 
+def cache_diarization(model, revision, directory):
+    from huggingface_hub import ModelCard, hf_hub_download, snapshot_download
+
+    card = hf_hub_download(model, 'README.md', revision=revision, token=False)
+    core.require_diarization_license(ModelCard.load(card).data.license)
+    snapshot_download(model, revision=revision, local_dir=directory, token=False,
+                      allow_patterns=['*.json', '*.safetensors', 'README.md'])
+
+    # Check the pinned registry image's FFmpeg and Transformers APIs at build time.
+    from transformers import AutoConfig
+    from transformers.models.nemotron3_diarization.modeling_nemotron3_diarization import (
+        Nemotron3DiarizationSpeakerCache,
+    )
+
+    subprocess.run(['ffmpeg', '-version'], check=True, stdout=subprocess.DEVNULL)
+    load_diarization_processor(directory)
+    model_config = AutoConfig.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
+    Nemotron3DiarizationSpeakerCache(
+        model_config.streaming_config,
+        fifo_length=model_config.fifo_length,
+        speaker_cache_update_period=model_config.speaker_cache_update_period,
+    )
+
+
+def load_diarization_processor(directory):
+    from transformers import AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
+    # Match the benchmark's offline-style context while carrying the speaker cache across chunks.
+    processor.streaming_modes['offline'] = (340, 40)
+    processor.set_streaming_mode('offline')
+    return processor
+
+
 app = modal.App(CONFIG.app_name)
 image = (
     modal.Image.from_registry(VLLM_IMAGE, setup_dockerfile_commands=['RUN ln -sf /usr/bin/python3 /usr/local/bin/python'])
     .entrypoint([])
     .add_local_file(Path(__file__).with_name('transcribe_core.py'), '/root/transcribe_core.py', copy=True)
     .run_function(cache_model, args=(CONFIG.model, CONFIG.revision, MODEL_DIR))
-    .env({
-        'TRANSCRIBE_APP_NAME': CONFIG.app_name,
-        'TRANSCRIBE_MODEL': CONFIG.model,
-        'TRANSCRIBE_SECRET_NAME': CONFIG.secret_name,
-        'TRANSCRIBE_MIN_CONTAINERS': str(CONFIG.min_containers),
-        'TRANSCRIBE_MAX_CONTAINERS': str(CONFIG.max_containers),
-        'TRANSCRIBE_MAX_PAYLOAD_BYTES': str(CONFIG.max_payload_bytes),
-        'HF_HUB_OFFLINE': '1',
-        'INFERENCE_REGION': 'eu',
-        'VLLM_USE_V2_MODEL_RUNNER': '1',
-        'VLLM_MAX_AUDIO_CLIP_FILESIZE_MB': str(core.MAX_PAYLOAD_BYTES // (1024 * 1024)),
-        'VLLM_MAX_AUDIO_DECODE_DURATION_S': '1860',
-        'VLLM_MAX_AUDIO_DECODE_BYTES': str(256 * 1024 * 1024),
-    })
 )
+if CONFIG.diarize_enabled:
+    image = image.pip_install('librosa==0.11.0').run_function(
+        cache_diarization, args=(DIARIZATION_MODEL, DIARIZATION_REVISION, DIARIZATION_DIR),
+    )
+image = image.env({
+    'TRANSCRIBE_APP_NAME': CONFIG.app_name,
+    'TRANSCRIBE_MODEL': CONFIG.model,
+    'TRANSCRIBE_SECRET_NAME': CONFIG.secret_name,
+    'TRANSCRIBE_MIN_CONTAINERS': str(CONFIG.min_containers),
+    'TRANSCRIBE_MAX_CONTAINERS': str(CONFIG.max_containers),
+    'TRANSCRIBE_MAX_PAYLOAD_BYTES': str(CONFIG.max_payload_bytes),
+    'TRANSCRIBE_DIARIZE_ENABLED': str(int(CONFIG.diarize_enabled)),
+    'HF_HUB_OFFLINE': '1',
+    'INFERENCE_REGION': 'eu',
+    'VLLM_USE_V2_MODEL_RUNNER': '1',
+    'VLLM_MAX_AUDIO_CLIP_FILESIZE_MB': str(core.MAX_PAYLOAD_BYTES // (1024 * 1024)),
+    'VLLM_MAX_AUDIO_DECODE_DURATION_S': str(MAX_AUDIO_SECONDS),
+    'VLLM_MAX_AUDIO_DECODE_BYTES': str(256 * 1024 * 1024),
+})
+
+
+def decode_audio(upload):
+    import numpy as np
+
+    sample_limit = MAX_AUDIO_SECONDS * SAMPLE_RATE
+    # A seekable input also supports MP4 files with metadata at the end.
+    with tempfile.NamedTemporaryFile() as source:
+        source.write(upload)
+        source.flush()
+        try:
+            pcm = subprocess.check_output(
+                ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist', 'file',
+                 '-format_whitelist', 'wav,mp3,mpeg,mpegts,mov,flac,ogg,matroska,webm',
+                 '-i', source.name, '-map', '0:a:0', '-ac', '1', '-ar', str(SAMPLE_RATE),
+                 '-af', f'aresample={SAMPLE_RATE},atrim=end_sample={sample_limit + 1}',
+                 '-f', 'f32le', 'pipe:1'],
+                stderr=subprocess.DEVNULL, timeout=60,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise core.RequestError(400, 'Audio could not be decoded for speaker diarization') from None
+    audio = np.frombuffer(pcm, dtype='<f4')
+    if not len(audio):
+        raise core.RequestError(400, 'Decoded audio is empty')
+    if len(audio) > sample_limit:
+        raise core.RequestError(413, 'Decoded audio exceeds the duration limit')
+    return audio
+
+
+class NemotronDiarizer:
+    def __init__(self, directory):
+        from huggingface_hub import ModelCard
+
+        core.require_diarization_license(ModelCard.load(Path(directory) / 'README.md').data.license)
+        import torch
+        from transformers import AutoModelForAudioFrameClassification
+
+        self.processor = load_diarization_processor(directory)
+        self.network = AutoModelForAudioFrameClassification.from_pretrained(
+            directory, local_files_only=True, trust_remote_code=False, dtype=torch.bfloat16,
+        ).to('cuda').eval()
+        self.lock = threading.Lock()
+
+    def __call__(self, upload):
+        audio = decode_audio(upload)
+        duration = len(audio) / SAMPLE_RATE
+        processor, network = self.processor, self.network
+        # The feature extractor needs at least one mel frame.
+        if len(audio) < processor.feature_extractor.hop_length:
+            return duration, []
+
+        import torch
+        from transformers.models.nemotron3_diarization.modeling_nemotron3_diarization import (
+            Nemotron3DiarizationSpeakerCache,
+        )
+
+        config = network.config
+        with self.lock, torch.inference_mode():
+            cache = Nemotron3DiarizationSpeakerCache(
+                config.streaming_config,
+                fifo_length=config.fifo_length,
+                speaker_cache_update_period=config.speaker_cache_update_period,
+            )
+            logits = []
+            frame, start, end = 0, 0, processor.num_samples_first_audio_chunk
+            while True:
+                last = end >= len(audio)
+                inputs = processor(
+                    audio[start:end], sampling_rate=SAMPLE_RATE, is_streaming=True,
+                    is_first_audio_chunk=frame == 0, is_last_audio_chunk=last, return_tensors='pt',
+                )
+                output = network(**inputs.to(network.device, dtype=network.dtype), speaker_cache=cache)
+                logits.append(output.logits.float().cpu())
+                cache = output.speaker_cache
+                if last:
+                    break
+                frame += processor.num_mel_frames_per_step
+                start = processor.audio_chunk_start(frame)
+                end = start + processor.num_samples_per_audio_chunk
+            rows = processor.extract_speaker_dict(torch.cat(logits, dim=1))[0]
+        return duration, [(row['Start'], row['End'], row['Speaker']) for row in rows]
 
 
 def request_vllm(path, content_type=None, body=None, *, timeout=REQUEST_TIMEOUT):
@@ -102,7 +232,8 @@ class Transcribe:
         env.pop('INFERENCE_API_KEY', None)
         self.server = subprocess.Popen(
             ['vllm', 'serve', MODEL_DIR, '--served-model-name', CONFIG.model,
-             '--host', '127.0.0.1', '--port', str(VLLM_PORT), '--trust-remote-code'],
+             '--host', '127.0.0.1', '--port', str(VLLM_PORT), '--trust-remote-code',
+             '--gpu-memory-utilization', '0.80'],
             env=env,
             start_new_session=True,
         )
@@ -113,11 +244,13 @@ class Transcribe:
                     raise RuntimeError(f'vLLM exited at startup ({self.server.returncode})')
                 try:
                     if request_vllm('/health', timeout=1)[0] == 200:
-                        return
+                        break
                 except OSError:
                     pass
                 time.sleep(1)
-            raise RuntimeError('Timed out waiting for vLLM to become healthy')
+            else:
+                raise RuntimeError('Timed out waiting for vLLM to become healthy')
+            self.diarizer = NemotronDiarizer(DIARIZATION_DIR) if CONFIG.diarize_enabled else None
         except BaseException:
             self._stop_server()
             raise
@@ -162,7 +295,11 @@ class Transcribe:
                     ).encode()
             return status, mime, payload
 
-        return core.create_app(os.environ['INFERENCE_API_KEY'], CONFIG, upstream)
+        async def diarize_audio(audio):
+            return await asyncio.to_thread(self.diarizer, audio)
+
+        return core.create_app(os.environ['INFERENCE_API_KEY'], CONFIG, upstream,
+                               diarize_audio if self.diarizer is not None else None)
 
 
 def gpu_memory_used_mib():
