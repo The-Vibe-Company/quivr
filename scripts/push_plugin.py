@@ -39,6 +39,10 @@ def healthy(stack):
 
 
 def start(stack):
+    normalizer_plugin.await_sidecars(spawn(stack))
+
+
+def spawn(stack):
     stop(stack)
     # Keep the local signing secret across plugin/api/worker restarts. The
     # stack directory is private and gitignored, like its existing keys.
@@ -52,16 +56,13 @@ def start(stack):
     env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(port(stack)),
            'QUIVR_PLUGIN_SIGNING_KEYS': json.dumps(ring)}
     env.pop('QUIVR_ENGINE_PLUGIN_KEYS', None)
-    with (stack.directory / 'push-source.log').open('a') as log:
+    logfile = stack.directory / 'push-source.log'
+    with logfile.open('a') as log:
         process = subprocess.Popen([str(normalizer_plugin.python()), '-m', 'push_source'],
                                    cwd=directory(stack), env=env, stdout=log, stderr=log, start_new_session=True)
     stack.state['push_source_pid'] = process.pid
     stack.save()
-    deadline = time.monotonic() + 30
-    while not healthy(stack):
-        if process.poll() is not None or time.monotonic() >= deadline:
-            raise RuntimeError('push source not healthy; inspect ' + str(stack.directory / 'push-source.log'))
-        time.sleep(.05)
+    return [(process, lambda: healthy(stack), f'push source not healthy, inspect {logfile}')]
 
 
 def engine_environment(stack):

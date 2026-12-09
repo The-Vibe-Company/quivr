@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import pathlib
+import runpy
 import shutil
 import signal
 import subprocess
@@ -129,6 +130,11 @@ def exercise(args):
     stack = local.Stack('quivr-compat-'+uuid.uuid4().hex[:10])
     stack.verifying = True
     try:
+        if not hasattr(stack, 'pull_dependencies'):
+            # The base harness may predate retryable pulls. Use the candidate
+            # helper without shadowing the base's ci_fetch import.
+            fetch = runpy.run_path(str(ROOT / 'scripts' / 'ci_fetch.py'))
+            fetch['pull_compose'](stack.compose)
         stack.up()
         # Apply candidate expansion while the prior API and worker are live.
         migrate_env = stack.engine_environment('config.json') if hasattr(stack, 'engine_environment') else {**os.environ, 'QUIVR_CONFIG': str(stack.directory / 'config.json')}

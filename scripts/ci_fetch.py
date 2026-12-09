@@ -25,14 +25,17 @@ NETWORK = re.compile(
     r'|(?:Get|Post|Head) "?https?://[^\n]+(?:unexpected EOF|i/o timeout)'
     r'|HTTP(?:Error:\s*|/\S*\s+| error\s+)(?:408|429|500|502|503|504)\b'
     r'|408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway'
-    r'|503 Service Unavailable|504 Gateway Timeout',
+    r'|503 Service Unavailable|504 Gateway Timeout'
+    r'|toomanyrequests|pull rate limit|error pulling image configuration',
     re.I,
 )
 NON_NETWORK = re.compile(
     r'(?:^|\n)(?:#\s+\S+|[^\s:]+\.(?:go|c|h)(?::\d+){1,2}:)'
-    r'|EINTEGRITY|(?:hash(?:es)?|checksum) (?:do not match|mismatch)|SECURITY ERROR'
+    r'|EINTEGRITY|(?:hash(?:es)?|checksum|digest) (?:do(?:es)? not match|mismatch)|SECURITY ERROR'
+    r'|filesystem layer verification failed'
     r'|Failed building wheel|Could not find a version that satisfies|No matching distribution found'
-    r'|401 Unauthorized|403 Forbidden|404 Not Found|410 Gone',
+    r'|401 Unauthorized|403 Forbidden|404 Not Found|410 Gone'
+    r'|\b(?:unauthorized|denied|manifest unknown|name unknown|unsupported (?:media type|schema)|schema\s*1|x509|certificate verify failed)\b',
     re.I,
 )
 HTTP_TRANSIENT = {408, 429, 500, 502, 503, 504}
@@ -40,7 +43,8 @@ TRANSIENT_ERRNOS = {errno.ECONNRESET, errno.ETIMEDOUT, errno.ECONNREFUSED, errno
 MAX_RETRY_DELAY = 60
 PREFIXES = [('npm', 'ci'), ('npm', 'install'), ('pip', 'install'), ('python3', '-m', 'pip', 'install'), ('python', '-m', 'pip', 'install'),
             ('python3', '-m', 'pip', 'download'),
-            ('go', 'mod', 'download'), ('go', 'install'), ('docker', 'pull'), ('playwright', 'install', 'chromium')]
+            ('go', 'mod', 'download'), ('go', 'install'), ('docker', 'pull'), ('docker', 'compose', 'pull'),
+            ('playwright', 'install', 'chromium')]
 
 
 def retry_delay(retry_after):
@@ -79,6 +83,30 @@ def fetch_url(url, limit):
             time.sleep(delay)
 
 
+def _retry_fetch(fetch):
+    for attempt in range(2):
+        result = fetch()
+        print(result.stdout, end='', flush=True)
+        if result.returncode == 0 or attempt or NON_NETWORK.search(result.stdout) or not NETWORK.search(result.stdout):
+            return result
+        header = re.search(r'^Retry-After:\s*([^\r\n]+)', result.stdout, re.I | re.M)
+        delay = retry_delay(header.group(1)) if header else 0
+        if delay > MAX_RETRY_DELAY:
+            return result
+        print(f'Network download failure: retrying once in {delay:.3g}s', flush=True)
+        if delay:
+            time.sleep(delay)
+
+
+def pull_compose(compose, *services):
+    """Fetch images using the stack's Compose project, files, and environment."""
+    result = _retry_fetch(lambda: compose(
+        'pull', '--policy', 'missing', '--include-deps', *services,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300, check=False,
+    ))
+    result.check_returncode()
+
+
 def main(argv=None):
     command = list(sys.argv[1:] if argv is None else argv)
     if command[:1] == ['--']:
@@ -91,23 +119,14 @@ def main(argv=None):
         return 2
     # Disable nested pip/npm retry loops: this wrapper owns the single retry.
     environment = {**os.environ, 'PIP_RETRIES': '0', 'npm_config_fetch_retries': '0'}
-    for attempt in range(2):
-        try:
-            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300, env=environment)
-        except subprocess.TimeoutExpired:
-            print('Dependency fetch exceeded its 300-second deadline', file=sys.stderr)
-            return 1
-        print(result.stdout, end='', flush=True)
-        if result.returncode == 0 or attempt == 1 or NON_NETWORK.search(result.stdout) or not NETWORK.search(result.stdout):
-            return result.returncode
-        header = re.search(r'^Retry-After:\s*([^\r\n]+)', result.stdout, re.I | re.M)
-        delay = retry_delay(header.group(1)) if header else 0
-        if delay > MAX_RETRY_DELAY:
-            return result.returncode
-        print(f'Network download failure: retrying once in {delay:.3g}s', flush=True)
-        if delay:
-            time.sleep(delay)
-    return 1
+    try:
+        result = _retry_fetch(lambda: subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300, env=environment,
+        ))
+    except subprocess.TimeoutExpired:
+        print('Dependency fetch exceeded its 300-second deadline', file=sys.stderr)
+        return 1
+    return result.returncode
 
 
 if __name__ == '__main__':

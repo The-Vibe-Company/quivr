@@ -112,7 +112,7 @@ class Isolation(unittest.TestCase):
         with mock.patch.dict(os.environ, {**engine_secrets, 'PATH': '/fixture/bin'}, clear=True), \
                 mock.patch.object(plugins.ports, 'allocate', return_value=41001), \
                 mock.patch.object(plugins.go_bin_cache, 'ensure_many', return_value={'quivr-object-storage-archive': pathlib.Path('/bin/true')}) as build, \
-                mock.patch.object(plugins.subprocess, 'Popen', return_value=mock.Mock(pid=12345)) as launch, \
+                mock.patch.object(plugins.subprocess, 'Popen', return_value=mock.Mock(pid=12345, **{'poll.return_value': None})) as launch, \
                 mock.patch.object(plugins, 'healthy_port', return_value=True):
             plugins.start_first_party(stack)
 
@@ -266,13 +266,13 @@ while True: signal.pause()
             calls.append(args[0])
             if args[0] == 'up' and calls.count('up') == 1:
                 raise local.subprocess.CalledProcessError(1, 'compose')
-            return mock.Mock(stdout='seaweed\n')
+            return subprocess.CompletedProcess(args, 0, 'seaweed\n' if args[0] == 'ps' else '')
         with mock.patch.object(stack, 'compose', side_effect=compose):
             stack.start_dependencies()
-        self.assertEqual(calls.count('up'), 2)
+        self.assertEqual(calls, ['pull', 'up', 'ps', 'up'])
         recorded = json.loads((stack.directory / 'readiness.json').read_text())
         self.assertEqual(recorded['dependency_start_retries'], [{'attempt': 1, 'exited': ['seaweed']}])
-        with mock.patch.object(stack, 'compose', side_effect=lambda *a, **k: (_ for _ in ()).throw(local.subprocess.CalledProcessError(1, 'c')) if a[0] == 'up' else mock.Mock(stdout='')):
+        with mock.patch.object(stack, 'compose', side_effect=lambda *a, **k: (_ for _ in ()).throw(local.subprocess.CalledProcessError(1, 'c')) if a[0] == 'up' else subprocess.CompletedProcess(a, 0, '')):
             with self.assertRaisesRegex(RuntimeError, r'after 1 bounded attempt\(s\) \(exited: none\)'):
                 stack.start_dependencies()
         self.assertEqual(len(json.loads((stack.directory / 'readiness.json').read_text())['dependency_start_retries']), 2)  # no crash: not retried
@@ -282,13 +282,63 @@ while True: signal.pause()
             targeted.append(args)
             if args[0] == 'up' and sum(1 for item in targeted if item[0] == 'up') == 1:
                 raise local.subprocess.CalledProcessError(1, 'compose')
-            return mock.Mock(stdout='seaweed\n')
+            return subprocess.CompletedProcess(args, 0, 'seaweed\n' if args[0] == 'ps' else '')
         with mock.patch.object(stack, 'compose', side_effect=compose_targeted):
             stack.start_dependencies('seaweed', wait_timeout=90)
-        self.assertEqual([args for args in targeted if args[0] == 'up'], [
-            ('up', '-d', '--wait', '--wait-timeout', '90', 'seaweed'),
-            ('up', '-d', '--wait', '--wait-timeout', '90', 'seaweed'),
+        self.assertEqual(targeted, [
+            ('pull', '--policy', 'missing', '--include-deps', 'seaweed'),
+            ('up', '-d', '--pull', 'never', '--wait', '--wait-timeout', '90', 'seaweed'),
+            ('ps', '--all', '--status', 'exited', '--format', '{{.Service}}', 'seaweed'),
+            ('up', '-d', '--pull', 'never', '--wait', '--wait-timeout', '90', 'seaweed'),
         ])
+
+    def test_failed_image_pull_stops_before_boot_and_health_retries(self):
+        stack = local.Stack(self.names[0])
+        with mock.patch.object(stack, 'compose', return_value=subprocess.CompletedProcess(
+                'compose pull', 1, 'manifest unknown\n')) as compose, mock.patch('sys.stdout'):
+            with self.assertRaises(subprocess.CalledProcessError):
+                stack.start_dependencies()
+        self.assertEqual([call.args[0] for call in compose.call_args_list], ['pull'])
+        self.assertNotIn('dependency_start_retries', stack.readiness)
+
+    def test_up_overlaps_preparation_and_dependency_boot_before_both_migrations(self):
+        stack = local.Stack(self.names[0])
+        stack.verifying = True
+        all_started = threading.Barrier(6, timeout=2)
+        finished = set()
+        executable = pathlib.Path('/bin/true')
+
+        def job(name, result=None):
+            def perform(*args):
+                all_started.wait()
+                finished.add(name)
+                return result
+            return perform
+
+        jobs = {'compose', 'quivr', 'normalizer', 'subscription', 'first-party', 'fixture'}
+        def migrate():
+            self.assertEqual(finished, jobs)
+
+        with mock.patch.object(stack, 'check_disk'), mock.patch.object(stack, 'stop_processes'), \
+                mock.patch.object(local, 'prepare_tokenizer'), mock.patch.object(local, 'prepare_embeddings', return_value={}), \
+                mock.patch.object(stack, 'start_dependencies', side_effect=job('compose')), \
+                mock.patch.object(stack, 'build_quivr', side_effect=job('quivr')), \
+                mock.patch.object(local.normalizer_plugin, 'prepare', side_effect=job('normalizer')), \
+                mock.patch.object(local.subscription_plugin, 'prepare', side_effect=job('subscription')), \
+                mock.patch.object(local.connector_plugin, 'prepare_first_party', side_effect=job('first-party', {'quivr-rss': executable})), \
+                mock.patch.object(local.fixture_plugin, 'prepare', side_effect=job('fixture', executable)), \
+                mock.patch.object(stack, 'migrate', side_effect=migrate) as migration, \
+                mock.patch.object(local.normalizer_plugin, 'spawn', return_value=[]), \
+                mock.patch.object(local.subscription_plugin, 'spawn', return_value=[]), \
+                mock.patch.object(local.push_plugin, 'spawn', return_value=[]), \
+                mock.patch.object(local.connector_plugin, 'spawn_first_party', return_value=[]) as first_party, \
+                mock.patch.object(local.fixture_plugin, 'spawn', return_value=[]) as fixture, \
+                mock.patch.object(stack, 'start_processes'):
+            stack.up()
+
+        self.assertEqual(migration.call_count, 2)
+        first_party.assert_called_once_with(stack, {'quivr-rss': executable})
+        fixture.assert_called_once_with(stack, executable)
 
     def test_migrate_refuses_a_stopped_project_with_guidance(self):
         stack = local.Stack(self.names[0])
@@ -298,6 +348,25 @@ while True: signal.pause()
 
 
 class Readiness(unittest.TestCase):
+    def test_sidecar_poll_checks_later_peers_while_the_first_is_pending(self):
+        health = mock.Mock()
+        health.normalizer.side_effect = [False, True]
+        health.alerts.return_value = True
+        process = mock.Mock(**{'poll.return_value': None})
+        with mock.patch.object(local.normalizer_plugin.time, 'sleep') as wait:
+            local.normalizer_plugin.await_sidecars([
+                (process, health.normalizer, 'normalizer'),
+                (process, health.alerts, 'alerts'),
+            ])
+        self.assertEqual(health.mock_calls, [mock.call.normalizer(), mock.call.alerts(), mock.call.normalizer()])
+        wait.assert_called_once()
+
+    def test_sidecar_poll_reports_exited_process_even_if_its_port_answers(self):
+        process = mock.Mock(**{'poll.return_value': 3})
+        health = mock.Mock(return_value=True)
+        with self.assertRaisesRegex(RuntimeError, r'alerts-plugin.log \(exited with status 3\)'):
+            local.normalizer_plugin.await_sidecars([(process, health, 'inspect alerts-plugin.log')])
+
     def test_timeout_names_the_probe_and_records_it(self):
         name = 'quivr-test-' + uuid.uuid4().hex[:10]
         self.addCleanup(shutil.rmtree, local.ROOT / '.scratch' / name, True)
@@ -597,11 +666,12 @@ class DevProfile(unittest.TestCase):
 
         # start_dependencies stops and removes tei (in case an existing full stack switched to fast)
         # before starting only core services, and scopes exited-service retry checks to CORE_SERVICES.
-        with mock.patch.object(stack, 'compose') as compose:
+        with mock.patch.object(stack, 'compose', return_value=subprocess.CompletedProcess([], 0, '')) as compose:
             stack.start_dependencies()
-        self.assertEqual(compose.call_args_list, [
-            mock.call('rm', '-s', '-f', 'tei'),
-            mock.call('up', '-d', '--wait', '--wait-timeout', '180', *local.CORE_SERVICES),
+        self.assertEqual([call.args for call in compose.call_args_list], [
+            ('rm', '-s', '-f', 'tei'),
+            ('pull', '--policy', 'missing', '--include-deps', *local.CORE_SERVICES),
+            ('up', '-d', '--pull', 'never', '--wait', '--wait-timeout', '180', *local.CORE_SERVICES),
         ])
         ps_calls = []
         def fail_up(*args, **kwargs):
@@ -610,7 +680,7 @@ class DevProfile(unittest.TestCase):
             if args[0] == 'ps':
                 ps_calls.append(args)
                 return mock.Mock(stdout='')
-            return mock.Mock(stdout='')
+            return subprocess.CompletedProcess(args, 0, '')
         with mock.patch.object(stack, 'compose', side_effect=fail_up):
             with self.assertRaisesRegex(RuntimeError, r'after 1 bounded attempt\(s\) \(exited: none\)'):
                 stack.start_dependencies()
@@ -624,15 +694,15 @@ class DevProfile(unittest.TestCase):
                 mock.patch.object(stack, 'build_quivr') as build_quivr, \
                 mock.patch.object(stack, 'start_dependencies') as deps, \
                 mock.patch.object(local.normalizer_plugin, 'prepare'), \
-                mock.patch.object(local.normalizer_plugin, 'start'), \
                 mock.patch.object(local.subscription_plugin, 'prepare'), \
-                mock.patch.object(local.subscription_plugin, 'start'), \
-                mock.patch.object(local.push_plugin, 'start') as push_start, \
+                mock.patch.object(local.push_plugin, 'spawn') as push_start, \
                 mock.patch.object(local.push_plugin, 'stop') as push_stop, \
-                mock.patch.object(local.connector_plugin, 'start_first_party'), \
-                mock.patch.object(local.ingestion_plugin, 'start_fast') as start_fast, \
+                mock.patch.object(local.connector_plugin, 'prepare_first_party', return_value={}), \
+                mock.patch.object(local.connector_plugin, 'spawn_first_party', return_value=[]), \
+                mock.patch.object(local.ingestion_plugin, 'hash_embedder_binary', return_value=pathlib.Path('/bin/true')), \
+                mock.patch.object(local.ingestion_plugin, 'spawn_fast', return_value=[]) as start_fast, \
                 mock.patch.object(local.fixture_plugin, 'prepare') as fix_prep, \
-                mock.patch.object(local.fixture_plugin, 'start') as fix_start, \
+                mock.patch.object(local.fixture_plugin, 'spawn') as fix_start, \
                 mock.patch.object(local.fixture_plugin, 'stop') as fix_stop, \
                 mock.patch.object(stack, 'migrate') as migrate, \
                 mock.patch.object(stack, 'start_processes'):
@@ -648,7 +718,7 @@ class DevProfile(unittest.TestCase):
         fix_prep.assert_not_called()
         fix_start.assert_not_called()
         fix_stop.assert_called_once_with(stack)
-        start_fast.assert_called_once_with(stack)
+        start_fast.assert_called_once_with(stack, pathlib.Path('/bin/true'))
 
     def test_fast_profile_defaults_and_opt_in_overrides(self):
         with mock.patch.dict(os.environ, {}, clear=True):
