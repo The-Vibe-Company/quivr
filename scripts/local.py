@@ -93,6 +93,35 @@ def docker_disk():
     disk=os.statvfs(root)
     return root,round(100*(disk.f_blocks-disk.f_bfree)/disk.f_blocks,1)
 
+def set_state(stack,key,value):
+    """Set one state key, using Stack's locked atomic method when the stack provides it."""
+    if hasattr(stack,'set_state'):return stack.set_state(key,value)
+    stack.state[key]=value
+    stack.save()
+    return value
+
+def ensure_state(stack,key,default):
+    """Set a missing state key, using Stack's locked atomic method when the stack provides it."""
+    if hasattr(stack,'ensure_state'):return stack.ensure_state(key,default)
+    if key not in stack.state:stack.state[key]=default() if callable(default) else default
+    value=stack.state[key]
+    stack.save()
+    return value
+
+def pop_state(stack,key,default=None):
+    """Remove one state key, using Stack's locked atomic method when the stack provides it."""
+    if hasattr(stack,'pop_state'):return stack.pop_state(key,default)
+    value=stack.state.pop(key,default)
+    stack.save()
+    return value
+
+def mutate_state(stack,mutate):
+    """Apply mutate(state), using Stack's locked atomic method when the stack provides it."""
+    if hasattr(stack,'mutate_state'):return stack.mutate_state(mutate)
+    result=mutate(stack.state)
+    stack.save()
+    return result
+
 class Stack:
     def __init__(self, name, source=ROOT):
         self.name=name

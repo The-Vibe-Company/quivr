@@ -10,12 +10,17 @@ GO = os.environ.get('GO', 'go')
 MANIFEST = ROOT / 'internal/plugins/devhost/fakeplugin/scriptedsource/fixture.yaml'
 
 
+def _state(operation, *args):
+    import local
+    return getattr(local, operation)(*args)
+
+
 def binary(stack):
     return go_bin_cache.ensure('fixture-plugin', stack.source, './tests/fakeplugin', go=GO, env=plugin_environment.inherited())
 
 
 def pins(stack):
-    stack.ensure_state('fixture_plugin_port', normalizer_plugin.stack_port)
+    _state('ensure_state', stack, 'fixture_plugin_port', normalizer_plugin.stack_port)
     return [{'manifest': str(MANIFEST), 'endpoint': f"http://127.0.0.1:{stack.state['fixture_plugin_port']}"}]
 
 
@@ -39,12 +44,12 @@ def spawn(stack, executable):
     logfile = stack.directory / 'fixture-plugin.log'
     with logfile.open('a') as log:
         process = subprocess.Popen([str(executable)], cwd=ROOT, env=env, stdout=log, stderr=log, start_new_session=True)
-    stack.set_state('fixture_plugin_pid', process.pid)
+    _state('set_state', stack, 'fixture_plugin_pid', process.pid)
     return [(process, lambda: healthy(stack), f'fixture plugin not healthy, inspect {logfile}')]
 
 
 def stop(stack):
-    pid = stack.pop_state('fixture_plugin_pid')
+    pid = _state('pop_state', stack, 'fixture_plugin_pid')
     if pid is not None:
         try:
             os.killpg(pid, signal.SIGTERM)

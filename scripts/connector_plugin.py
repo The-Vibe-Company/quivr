@@ -43,6 +43,11 @@ TEST_TOKEN = b'fixture-test-secret-collector-plugin'
 GO = os.environ.get('GO', 'go')
 
 
+def _state(operation, *args):
+    import local
+    return getattr(local, operation)(*args)
+
+
 # One row per first-party Go connector plugin: ``id`` is its directory under
 # plugins/, ``configuration(stack)`` the pin configuration of a local stack.
 FIRST_PARTY = [
@@ -119,7 +124,7 @@ def from_environment(fast=False):
 
 
 def select_first_party(stack, ids):
-    stack.set_state('first_party', list(ids))
+    _state('set_state', stack, 'first_party', list(ids))
 
 
 def first_party(stack):
@@ -129,7 +134,7 @@ def first_party(stack):
 
 
 def first_party_port(stack, row):
-    return stack.ensure_state(f"{row['id']}_plugin_port", ports.allocate)
+    return _state('ensure_state', stack, f"{row['id']}_plugin_port", ports.allocate)
 
 
 def first_party_manifest(stack, row):
@@ -191,7 +196,7 @@ def spawn_first_party(stack, binaries, only=None):
             env['QUIVR_PLUGIN_SIGNING_KEYS'] = json.dumps(signing_ring(stack, row))
         with log.open('a') as out:
             p = subprocess.Popen([str(binary)], cwd=directory, env=env, stdout=out, stderr=out, start_new_session=True)
-        stack.set_state(f"{row['id']}_plugin_pid", p.pid)
+        _state('set_state', stack, f"{row['id']}_plugin_pid", p.pid)
         started.append((p, partial(healthy_port, port), f"{row['id']} connector plugin not healthy, inspect {log}"))
     return started
 
@@ -200,7 +205,7 @@ def stop_first_party(stack, only=None):
     for row in FIRST_PARTY:
         if only is not None and row['id'] not in only:
             continue
-        pid = stack.pop_state(f"{row['id']}_plugin_pid")
+        pid = _state('pop_state', stack, f"{row['id']}_plugin_pid")
         if pid is None:
             continue
         try:
@@ -213,14 +218,14 @@ def stop_first_party(stack, only=None):
 
 
 def select(stack, enabled):
-    stack.set_state('connector_plugin', bool(enabled))
+    _state('set_state', stack, 'connector_plugin', bool(enabled))
 
 
 def pins(stack):
     """The `plugins` entry of QUIVR_CONFIG, or none outside verification."""
     if not stack.state.get('connector_plugin'):
         return []
-    stack.ensure_state('connector_plugin_port', ports.allocate)
+    _state('ensure_state', stack, 'connector_plugin_port', ports.allocate)
     return [{'manifest': str(MANIFEST), 'endpoint': f"http://127.0.0.1:{stack.state['connector_plugin_port']}"}]
 
 
@@ -243,7 +248,7 @@ def start(stack):
     env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(stack.state['connector_plugin_port']), 'QUIVR_PLUGIN_MANIFEST': str(MANIFEST)}
     with (stack.directory / 'connector-plugin.log').open('a') as log:
         p = subprocess.Popen([str(executable)], cwd=SAMPLE, env=env, stdout=log, stderr=log, start_new_session=True)
-    stack.set_state('connector_plugin_pid', p.pid)
+    _state('set_state', stack, 'connector_plugin_pid', p.pid)
     deadline = time.monotonic() + 30
     while not healthy(stack):
         if p.poll() is not None or time.monotonic() > deadline:
@@ -252,7 +257,7 @@ def start(stack):
 
 
 def stop(stack):
-    pid = stack.pop_state('connector_plugin_pid')
+    pid = _state('pop_state', stack, 'connector_plugin_pid')
     if pid is None:
         return
     try:
