@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"image"
+	"image/color"
 	"io"
 	"math"
 	"net/http"
@@ -69,14 +70,26 @@ func newEncoderForSpace(cfg pluginConfig, spaceID string) (crossModalEncoder, st
 			model:         httpModelID,
 			regionTimeout: time.Duration(cfg.RequestTimeoutMS) * time.Millisecond,
 			queryTimeout:  time.Duration(cfg.QueryRequestTimeoutMS) * time.Millisecond,
-			client: &http.Client{
-				CheckRedirect: func(*http.Request, []*http.Request) error {
-					return http.ErrUseLastResponse
-				},
-			},
+			client:        sharedHTTPClient,
 		}, httpModelID, nil
 	default:
 		return nil, "", quivrplugin.TerminalIngestError("unknown_space", fmt.Sprintf("unsupported cross-modal space %q", spaceID))
+	}
+}
+
+// sharedHTTPClient is the pooled client every httpEncoder uses, so keep-alive
+// connections to the embedding backend survive across requests, encoders and
+// concurrent grid-region embeddings. Redirects are never followed.
+var sharedHTTPClient = newPooledHTTPClient()
+
+func newPooledHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = 32
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 
@@ -202,6 +215,129 @@ type pixelStats struct {
 	tokens           []string
 }
 
+// pixelAccumulator gathers the sampled-pixel statistics of analyzePixels.
+type pixelAccumulator struct {
+	stats                              pixelStats
+	count, lumSum, lumSqSum, satSum    float64
+	edgeSum                            float64
+	topLum, topCount, botLum, botCount float64
+	prevLum                            float64
+	rowStart                           bool
+}
+
+// add accumulates one sampled pixel given its 16-bit alpha-premultiplied
+// channels (as returned by color.Color.RGBA).
+func (acc *pixelAccumulator) add(r16, g16, b16 uint32, top bool) {
+	r := float64(r16) / 65535.0
+	g := float64(g16) / 65535.0
+	bl := float64(b16) / 65535.0
+	h, s, l := rgbToHSL(r, g, bl)
+
+	acc.count++
+	acc.lumSum += l
+	acc.lumSqSum += l * l
+	acc.satSum += s
+	if top {
+		acc.topLum += l
+		acc.topCount++
+	} else {
+		acc.botLum += l
+		acc.botCount++
+	}
+	if !acc.rowStart {
+		acc.edgeSum += math.Abs(l - acc.prevLum)
+	}
+	acc.prevLum = l
+	acc.rowStart = false
+
+	stats := &acc.stats
+	switch {
+	case l >= 0.85 && s < 0.2:
+		stats.colorWeights[9]++ // white
+	case l <= 0.15:
+		stats.colorWeights[11]++ // black
+	case s < 0.15:
+		stats.colorWeights[10]++ // gray
+	case h < 18 || h >= 340:
+		stats.colorWeights[0]++  // red
+		stats.colorWeights[12]++ // warm
+	case h < 45:
+		if l < 0.45 {
+			stats.colorWeights[8]++ // brown
+		} else {
+			stats.colorWeights[1]++ // orange
+		}
+		stats.colorWeights[12]++ // warm
+	case h < 72:
+		stats.colorWeights[2]++  // yellow
+		stats.colorWeights[12]++ // warm
+	case h < 165:
+		stats.colorWeights[3]++  // green
+		stats.colorWeights[13]++ // cool
+	case h < 200:
+		stats.colorWeights[4]++  // cyan
+		stats.colorWeights[13]++ // cool
+	case h < 255:
+		stats.colorWeights[5]++  // blue
+		stats.colorWeights[13]++ // cool
+	case h < 295:
+		stats.colorWeights[6]++  // purple
+		stats.colorWeights[13]++ // cool
+	default:
+		stats.colorWeights[7]++  // pink
+		stats.colorWeights[12]++ // warm
+	}
+}
+
+// samplePixels walks the sampling grid of area, reading pixels straight from
+// the backing buffers of the common decoded image types. Each fast path
+// builds the same concrete color value img.At would return and calls its
+// RGBA method, so the channels are bit-identical to the generic path while
+// skipping the interface dispatch and per-pixel boxing of img.At.
+func samplePixels(acc *pixelAccumulator, img image.Image, area image.Rectangle, stepX, stepY int) {
+	midY := area.Min.Y + area.Dy()/2
+	switch src := img.(type) {
+	case *image.RGBA:
+		for y := area.Min.Y; y < area.Max.Y; y += stepY {
+			acc.rowStart = true
+			for x := area.Min.X; x < area.Max.X; x += stepX {
+				i := src.PixOffset(x, y)
+				p := src.Pix[i : i+4 : i+4]
+				r, g, b, _ := color.RGBA{R: p[0], G: p[1], B: p[2], A: p[3]}.RGBA()
+				acc.add(r, g, b, y < midY)
+			}
+		}
+	case *image.NRGBA:
+		for y := area.Min.Y; y < area.Max.Y; y += stepY {
+			acc.rowStart = true
+			for x := area.Min.X; x < area.Max.X; x += stepX {
+				i := src.PixOffset(x, y)
+				p := src.Pix[i : i+4 : i+4]
+				r, g, b, _ := color.NRGBA{R: p[0], G: p[1], B: p[2], A: p[3]}.RGBA()
+				acc.add(r, g, b, y < midY)
+			}
+		}
+	case *image.YCbCr:
+		for y := area.Min.Y; y < area.Max.Y; y += stepY {
+			acc.rowStart = true
+			for x := area.Min.X; x < area.Max.X; x += stepX {
+				yi := src.YOffset(x, y)
+				ci := src.COffset(x, y)
+				r, g, b, _ := color.YCbCr{Y: src.Y[yi], Cb: src.Cb[ci], Cr: src.Cr[ci]}.RGBA()
+				acc.add(r, g, b, y < midY)
+			}
+		}
+	default:
+		for y := area.Min.Y; y < area.Max.Y; y += stepY {
+			acc.rowStart = true
+			for x := area.Min.X; x < area.Max.X; x += stepX {
+				r, g, b, _ := img.At(x, y).RGBA()
+				acc.add(r, g, b, y < midY)
+			}
+		}
+	}
+}
+
 func analyzePixels(img image.Image, rect image.Rectangle) pixelStats {
 	b := img.Bounds()
 	area := rect.Add(b.Min).Intersect(b)
@@ -212,76 +348,16 @@ func analyzePixels(img image.Image, rect image.Rectangle) pixelStats {
 	stepX := max(1, dx/32)
 	stepY := max(1, dy/32)
 
-	var stats pixelStats
-	var count, lumSum, lumSqSum, satSum, edgeSum float64
-	var topLum, topCount, botLum, botCount float64
-	midY := area.Min.Y + dy/2
+	var acc pixelAccumulator
+	samplePixels(&acc, img, area, stepX, stepY)
+	return acc.finish()
+}
 
-	var prevLum float64
-	for y := area.Min.Y; y < area.Max.Y; y += stepY {
-		rowStart := true
-		for x := area.Min.X; x < area.Max.X; x += stepX {
-			r16, g16, b16, _ := img.At(x, y).RGBA()
-			r := float64(r16) / 65535.0
-			g := float64(g16) / 65535.0
-			bl := float64(b16) / 65535.0
-			h, s, l := rgbToHSL(r, g, bl)
-
-			count++
-			lumSum += l
-			lumSqSum += l * l
-			satSum += s
-			if y < midY {
-				topLum += l
-				topCount++
-			} else {
-				botLum += l
-				botCount++
-			}
-			if !rowStart {
-				edgeSum += math.Abs(l - prevLum)
-			}
-			prevLum = l
-			rowStart = false
-
-			switch {
-			case l >= 0.85 && s < 0.2:
-				stats.colorWeights[9]++ // white
-			case l <= 0.15:
-				stats.colorWeights[11]++ // black
-			case s < 0.15:
-				stats.colorWeights[10]++ // gray
-			case h < 18 || h >= 340:
-				stats.colorWeights[0]++ // red
-				stats.colorWeights[12]++ // warm
-			case h < 45:
-				if l < 0.45 {
-					stats.colorWeights[8]++ // brown
-				} else {
-					stats.colorWeights[1]++ // orange
-				}
-				stats.colorWeights[12]++ // warm
-			case h < 72:
-				stats.colorWeights[2]++ // yellow
-				stats.colorWeights[12]++ // warm
-			case h < 165:
-				stats.colorWeights[3]++ // green
-				stats.colorWeights[13]++ // cool
-			case h < 200:
-				stats.colorWeights[4]++ // cyan
-				stats.colorWeights[13]++ // cool
-			case h < 255:
-				stats.colorWeights[5]++ // blue
-				stats.colorWeights[13]++ // cool
-			case h < 295:
-				stats.colorWeights[6]++ // purple
-				stats.colorWeights[13]++ // cool
-			default:
-				stats.colorWeights[7]++ // pink
-				stats.colorWeights[12]++ // warm
-			}
-		}
-	}
+func (acc *pixelAccumulator) finish() pixelStats {
+	stats := acc.stats
+	count := acc.count
+	lumSum, lumSqSum, satSum, edgeSum := acc.lumSum, acc.lumSqSum, acc.satSum, acc.edgeSum
+	topLum, topCount, botLum, botCount := acc.topLum, acc.topCount, acc.botLum, acc.botCount
 	if count == 0 {
 		return stats
 	}
@@ -380,7 +456,7 @@ var conceptSynonyms = map[string]string{
 	"uniform": "solid", "flat": "smooth",
 	"horizontal": "landscape", "panoramic": "landscape", "widescreen": "landscape",
 	"vertical": "portrait",
-	"upper": "top", "lower": "bottom", "middle": "center", "closeup": "detail",
+	"upper":    "top", "lower": "bottom", "middle": "center", "closeup": "detail",
 }
 
 func canonicalConcept(tok string) string {
@@ -545,7 +621,9 @@ type httpEncoder struct {
 func (e *httpEncoder) embedRegion(ctx context.Context, decoded decodedImage, rawBytes []byte, pr plannedRegion) ([]float32, error) {
 	payload := rawBytes
 	mediaType := decoded.mediaType
-	if decoded.img != nil {
+	// A full-frame region needs no crop: send the verified original bytes.
+	fullFrame := decoded.img != nil && len(rawBytes) > 0 && pr.rect == decoded.img.Bounds()
+	if decoded.img != nil && !fullFrame {
 		cropped, err := cropToPNG(decoded.img, pr.rect)
 		if err != nil {
 			return nil, quivrplugin.TerminalIngestError("crop_failed", "cannot encode image region crop")

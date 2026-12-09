@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -188,15 +189,12 @@ func (crossModalPlugin) SegmentAndEmbed(ctx context.Context, req *quivrplugin.In
 		if len(segments)+len(regions) > maxSegments {
 			return nil, quivrplugin.TerminalIngestError("too_many_segments", fmt.Sprintf("image regions exceed max_segments (%d)", maxSegments))
 		}
-		for _, pr := range regions {
-			vectors := make(map[string][]float32, len(req.Spaces))
-			for _, space := range req.Spaces {
-				vec, err := encoders[space].embedRegion(ctx, decoded, data, pr)
-				if err != nil {
-					return nil, err
-				}
-				vectors[space] = vec
-			}
+		regionVectors, err := embedRegions(ctx, encoders, req.Spaces, decoded, data, regions, regionEmbedWorkers)
+		if err != nil {
+			return nil, err
+		}
+		for ri, pr := range regions {
+			vectors := regionVectors[ri]
 			region := pr.region
 			segments = append(segments, quivrplugin.Segment{
 				PartKey: bp.Key,
@@ -221,6 +219,97 @@ func (crossModalPlugin) SegmentAndEmbed(ctx context.Context, req *quivrplugin.In
 		return nil, quivrplugin.TerminalIngestError("no_image_part", "no supported image Blob Part was found in the Version")
 	}
 	return segments, nil
+}
+
+// regionEmbedWorkers bounds how many regions of one image embed concurrently.
+const regionEmbedWorkers = 4
+
+// embedRegions embeds every planned region into every requested space with
+// at most workers regions in flight. Results keep the region order, and the
+// returned error is the one the sequential region-by-region loop would have
+// returned: regions are dispatched in order, and a failure stops dispatching
+// and cancels only the in-flight regions after it.
+func embedRegions(ctx context.Context, encoders map[string]crossModalEncoder, spaces []string, decoded decodedImage, data []byte, regions []plannedRegion, workers int) ([]map[string][]float32, error) {
+	embedOne := func(ctx context.Context, pr plannedRegion) (map[string][]float32, error) {
+		vectors := make(map[string][]float32, len(spaces))
+		for _, space := range spaces {
+			vec, err := encoders[space].embedRegion(ctx, decoded, data, pr)
+			if err != nil {
+				return nil, err
+			}
+			vectors[space] = vec
+		}
+		return vectors, nil
+	}
+	out := make([]map[string][]float32, len(regions))
+	workers = min(workers, len(regions))
+	if workers <= 1 {
+		for i, pr := range regions {
+			vectors, err := embedOne(ctx, pr)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = vectors
+		}
+		return out, nil
+	}
+
+	errs := make([]error, len(regions))
+	cancels := make([]context.CancelFunc, len(regions))
+	var mu sync.Mutex
+	next, failed := 0, len(regions) // failed is the lowest failed region index
+	claim := func() (int, context.Context, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if next >= len(regions) || next > failed {
+			return 0, nil, false
+		}
+		i := next
+		next++
+		regionCtx, cancel := context.WithCancel(ctx)
+		cancels[i] = cancel
+		return i, regionCtx, true
+	}
+	fail := func(i int) {
+		mu.Lock()
+		defer mu.Unlock()
+		if i < failed {
+			failed = i
+		}
+		for j := i + 1; j < next; j++ {
+			cancels[j]()
+		}
+	}
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				i, regionCtx, ok := claim()
+				if !ok {
+					return
+				}
+				vectors, err := embedOne(regionCtx, regions[i])
+				if err != nil {
+					errs[i] = err
+					fail(i)
+					continue
+				}
+				out[i] = vectors
+			}
+		})
+	}
+	wg.Wait()
+	for _, cancel := range cancels {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // EmbedQuery encodes a natural-language text query into the Cross-modal Vector Space.

@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // entityAspects returns the query aspects that come from capitalized query
@@ -140,38 +141,102 @@ type tokenForm struct{ folded, stem string }
 // contentTokenForms tokenizes like tokenizeContent but keeps each token's
 // folded surface form beside its stem, in text order.
 func contentTokenForms(text string) []tokenForm {
-	raw := strings.FieldsFunc(text, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	var out []tokenForm
+	forEachContentToken(text, func(folded, stem string) {
+		out = append(out, tokenForm{folded: folded, stem: stem})
 	})
-	out := make([]tokenForm, 0, len(raw))
-	for _, tok := range raw {
-		folded := foldWord(tok)
-		if folded == "" || stopwords[folded] {
-			continue
-		}
-		if len([]rune(folded)) < 2 && !isAllDigits(folded) {
-			continue
-		}
-		out = append(out, tokenForm{folded: folded, stem: frenchLightStem(folded)})
-	}
 	return out
 }
 
-// gateDoc indexes the content tokens of one document's evidence.
-type gateDoc struct {
-	byFolded, byStem map[string][]int
+func isGateSeparator(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }
+
+// forEachContentToken calls fn with the folded form and light stem of every
+// content token of text, in text order. It splits exactly like
+// strings.FieldsFunc(text, isGateSeparator) without materializing the fields.
+func forEachContentToken(text string, fn func(folded, stem string)) {
+	emit := func(tok string) {
+		if folded, ok := contentFold(tok); ok {
+			fn(folded, frenchLightStem(folded))
+		}
+	}
+	start := -1
+	for i, r := range text {
+		if isGateSeparator(r) {
+			if start >= 0 {
+				emit(text[start:i])
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		emit(text[start:])
+	}
 }
 
-func newGateDoc(text string) gateDoc {
-	d := gateDoc{byFolded: map[string][]int{}, byStem: map[string][]int{}}
-	for i, t := range contentTokenForms(text) {
-		d.byFolded[t.folded] = append(d.byFolded[t.folded], i)
-		d.byStem[t.stem] = append(d.byStem[t.stem], i)
+// contentFold folds a raw field and reports whether it is a content token
+// (not empty, not a stopword, and at least two runes unless all digits).
+func contentFold(tok string) (string, bool) {
+	folded := foldWord(tok)
+	if folded == "" || stopwords[folded] {
+		return "", false
 	}
+	if utf8.RuneCountInString(folded) < 2 && !isAllDigits(folded) {
+		return "", false
+	}
+	return folded, true
+}
+
+// gateDoc indexes the positions of the query terms among the content tokens
+// of one document's evidence. Tokens that are not query terms only advance
+// the position counter.
+type gateDoc struct {
+	byFolded, byStem map[string][]int
+	// hasContent records whether the evidence holds any content token at all,
+	// query term or not.
+	hasContent bool
+}
+
+// gateTermSet holds the folded forms and stems positions may look up.
+type gateTermSet struct {
+	folded, stem map[string]struct{}
+}
+
+func newGateTermSet(terms []gateTerm) gateTermSet {
+	s := gateTermSet{folded: make(map[string]struct{}, len(terms)), stem: make(map[string]struct{}, len(terms))}
+	for _, t := range terms {
+		s.folded[t.folded] = struct{}{}
+		if !t.entity {
+			s.stem[t.stem] = struct{}{}
+		}
+	}
+	return s
+}
+
+func newGateDoc(text string, wanted gateTermSet) gateDoc {
+	var d gateDoc
+	i := 0
+	forEachContentToken(text, func(folded, stem string) {
+		d.hasContent = true
+		if _, ok := wanted.folded[folded]; ok {
+			if d.byFolded == nil {
+				d.byFolded = map[string][]int{}
+			}
+			d.byFolded[folded] = append(d.byFolded[folded], i)
+		}
+		if _, ok := wanted.stem[stem]; ok {
+			if d.byStem == nil {
+				d.byStem = map[string][]int{}
+			}
+			d.byStem[stem] = append(d.byStem[stem], i)
+		}
+		i++
+	})
 	return d
 }
 
-func (d gateDoc) empty() bool { return len(d.byFolded) == 0 }
+func (d gateDoc) empty() bool { return !d.hasContent }
 
 // positions returns where t occurs. Named entities match on their exact
 // folded surface form only, so the French light stemmer never conflates a
@@ -187,22 +252,23 @@ func (d gateDoc) positions(t gateTerm) []int {
 	return d.byFolded[t.folded]
 }
 
+// near reports whether some position of a and some distinct position of b
+// lie within window of each other. a and b are strictly increasing, so a
+// two-pointer sweep answers in O(|a|+|b|).
 func near(a, b []int, window int) bool {
+	j := 0
 	for _, x := range a {
-		for _, y := range b {
-			if x != y && abs(x-y) <= window {
+		for j < len(b) && b[j] < x-window {
+			j++
+		}
+		// At most one b equals x, so this loop runs at most twice.
+		for k := j; k < len(b) && b[k] <= x+window; k++ {
+			if b[k] != x {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func abs(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
 }
 
 // queryGateTerms returns the distinct content terms of query in order,
@@ -252,9 +318,10 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 	if len(terms) < 2 {
 		return nil
 	}
+	wanted := newGateTermSet(terms)
 	docs := make([]gateDoc, len(head))
 	for i, b := range head {
-		docs[i] = newGateDoc(bundleEvidenceText(b))
+		docs[i] = newGateDoc(bundleEvidenceText(b), wanted)
 	}
 	has := func(d gateDoc, t gateTerm) bool { return len(d.positions(t)) > 0 }
 	df := make([]int, len(terms))
