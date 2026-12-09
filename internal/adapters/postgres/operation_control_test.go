@@ -24,7 +24,7 @@ type controlFixture struct {
 
 func newControlFixture(t *testing.T, name string) (controlFixture, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	return controlFixture{t: t, ctx: ctx, pool: pool, org: fmt.Sprintf("adapter-%s-%d", name, time.Now().UnixNano()), store: contentStores(pool)}, cancel
 }
 
@@ -79,6 +79,7 @@ func (f controlFixture) transitions(id string) int {
 // lets a partial target activate, and leaves terminal outcomes untouched. An
 // empty Corpus has no coverage gap, so activation would succeed if allowed.
 func TestCancelQueuedRunningAndTerminalOperations(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "cancel")
 	defer cancel()
 	a := f.corpus("a")
@@ -169,6 +170,7 @@ func TestCancelQueuedRunningAndTerminalOperations(t *testing.T) {
 // Completion and cancellation serialize on the Operation row: whichever
 // commits first wins, and a canceled target is never activated.
 func TestCompletionRacingCancellationHasOneWinner(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "race")
 	defer cancel()
 	outcomes := map[string]int{}
@@ -213,6 +215,7 @@ func TestCompletionRacingCancellationHasOneWinner(t *testing.T) {
 // target and dispatch, replays per source + key, and never collides with the
 // rebuild route's own idempotency keys.
 func TestRerunTerminalOperationCreatesLinkedOperation(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "rerun")
 	defer cancel()
 	a := f.corpus("a")

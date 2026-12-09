@@ -72,6 +72,7 @@ func diverseVersions(t *testing.T, ctx context.Context, pool *pgxpool.Pool) cano
 // visibility, in at most three statements whatever the number of Versions. Versions
 // that are absent, not of their named Record, or invisible are omitted.
 func TestVersionsByIDMatchesVersion(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	pool, statements := countedPool(t, ctx)
@@ -158,6 +159,7 @@ func TestVersionsByIDMatchesVersion(t *testing.T) {
 // RecordsByID reads each Record exactly as Record reads it, in one statement,
 // omitting absent and invisible Records.
 func TestRecordsByIDMatchesRecord(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	pool, statements := countedPool(t, ctx)
@@ -194,6 +196,7 @@ func TestRecordsByIDMatchesRecord(t *testing.T) {
 // Lookup over the PostgreSQL stores answers every entry as Record and Version
 // answer it, with a constant number of statements for the whole lookup.
 func TestLookupMatchesSingleReads(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	pool, statements := countedPool(t, ctx)
@@ -300,6 +303,7 @@ func BenchmarkLookup50(b *testing.B) {
 // A Version whose stored JSON does not decode fails alone, with the error
 // Version fails with; the other Versions of the batch are still read.
 func TestVersionsByIDIsolatesUndecodableVersions(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	pool, _ := countedPool(t, ctx)
@@ -331,6 +335,7 @@ func TestVersionsByIDIsolatesUndecodableVersions(t *testing.T) {
 }
 
 func TestAuthorizeAndRouteMatchesSingleReads(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx := t.Context()
 	pool, statements := countedPool(t, ctx)
 	f := seedCanonicalVersions(t, ctx, pool, 1)

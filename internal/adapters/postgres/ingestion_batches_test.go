@@ -13,6 +13,7 @@ import (
 // An identical progress update must preserve the physical tuple, including
 // progress written through the prepared publication adapter.
 func TestIngestionProgressReplayPreservesTuples(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx := t.Context()
 	pool := adapterPool(t, ctx)
 	store := contentStores(pool)

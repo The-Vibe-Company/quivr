@@ -2,40 +2,20 @@ package postgres_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/uploads"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestUploadSessionsReconcileAndScope(t *testing.T) {
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := adapterPool(t, ctx)
 	store := contentStores(pool)
 	org := "adapter-uploads"
 	digest := strings.Repeat("a", 64)

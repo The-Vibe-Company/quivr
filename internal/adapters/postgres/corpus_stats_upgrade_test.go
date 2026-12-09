@@ -12,6 +12,7 @@ import (
 )
 
 func TestCorpusStatsUpgradeWithOmittedBootstrapKey(t *testing.T) {
+	parallelAdapterTest(t)
 	pool := scratchDatabase(t, t.Context())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

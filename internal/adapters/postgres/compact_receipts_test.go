@@ -18,6 +18,7 @@ import (
 // A SQL assertion is necessary: successful replay alone cannot show that the
 // adapter stopped retaining the request. Work/Receipt reads prove it remains usable.
 func TestCompactReceiptDigestAndOptionalAudit(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

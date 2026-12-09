@@ -88,6 +88,7 @@ func (f *pruneFixture) watermark() int64 {
 // idempotent prune of the aged journal prefix, the recorded watermark, exact
 // cursor expiry against it under any retention, and untouched canonical rows.
 func TestPruneDeletesAgedPrefixAndExpiresCursorsBeforeIt(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newPruneFixture(t, ctx, "prefix")
@@ -143,6 +144,7 @@ func TestPruneDeletesAgedPrefixAndExpiresCursorsBeforeIt(t *testing.T) {
 // Organizations. The retention is far longer than any other test data, so
 // only this fixture's backdated events qualify on a shared database.
 func TestPruneWithoutOrganizationListPrunesEveryOrganization(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newPruneFixture(t, ctx, "all")
@@ -160,6 +162,7 @@ func TestPruneWithoutOrganizationListPrunesEveryOrganization(t *testing.T) {
 // behind retention: aged events above the activation boundary, then above the
 // dispatch checkpoint, survive until dispatch passes them.
 func TestPruneWaitsForTheEvaluationCheckpoint(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newPruneFixture(t, ctx, "checkpoint")
@@ -231,6 +234,7 @@ INSERT INTO change_events(organization,sequence,event_id,corpus_id,event_type,re
 // TestPruneNeverWaitsOnTheJournalLock prunes while a writer holds the
 // Organization journal lock, and skips an Organization another prune holds.
 func TestPruneNeverWaitsOnTheJournalLock(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newPruneFixture(t, ctx, "lock")

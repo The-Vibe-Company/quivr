@@ -22,9 +22,10 @@ import (
 // The storage owner proves request-wide atomicity over a single-statement
 // command and a nested-transaction command, not a fake implementing the audit.
 func TestAuditTransactionAndAppendOnlyRetention(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	org := fmt.Sprintf("adapter-audit-%d", time.Now().UnixNano())
 	store := postgres.AuditStore{Pool: pool}
 	corpora := postgres.Store{Pool: pool}
@@ -315,9 +316,10 @@ func boolInt(b bool) int {
 // This plan test proves that both identity forms share an index lookup,
 // even when most rows carry the actor ID being searched as a key ID.
 func TestActorAuditPagesSeekEffectiveActorIndex(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	org := fmt.Sprintf("actor-index-%d", time.Now().UnixNano())
 	const actorID = "38e61a6d8a6f4849aca7b0f7dd7880d6"
 	if err := postgres.EnsureIndexes(ctx, pool); err != nil {

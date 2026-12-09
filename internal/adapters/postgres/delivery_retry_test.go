@@ -17,6 +17,7 @@ var fail503 = monitoring.AttemptOutcome{Outcome: monitoring.AttemptRetryableErro
 // retry is refused, disable/re-enable never extends the window, and the
 // backlog gauges count only admissible scheduled work.
 func TestDeliveryRetryWindowAndDisableAwareAdmission(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

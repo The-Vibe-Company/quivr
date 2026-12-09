@@ -12,15 +12,10 @@ import (
 // have a separate owner; neither elapsed time nor forced planner settings can
 // establish that a small Corpus avoids reading its large neighbour.
 func TestVectorSpaceDescriptionWorkIsBoundedByCorpus(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureIndexes(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := indexedAdapterPool(t, ctx)
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, sql, args...); err != nil {

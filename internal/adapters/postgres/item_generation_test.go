@@ -14,6 +14,7 @@ import (
 // Each projection capability a generation records rotates the default the
 // same way when a pre-upgrade default lacks it.
 func TestProjectionCapabilityUpgradePreservesCorpusRoute(t *testing.T) {
+	parallelAdapterTest(t)
 	for _, c := range []struct {
 		column    string
 		projected func(content.Generation) bool
@@ -22,8 +23,9 @@ func TestProjectionCapabilityUpgradePreservesCorpusRoute(t *testing.T) {
 		{"modality_projected", func(g content.Generation) bool { return g.ModalityProjected }},
 	} {
 		t.Run(c.column, func(t *testing.T) {
+			parallelAdapterTest(t)
 			ctx := t.Context()
-			pool := scratchDatabase(t, ctx)
+			pool := postgres.MigratedAdapterPool(t, ctx)
 			if err := app.BootstrapDatabase(ctx, pool, nil); err != nil {
 				t.Fatal(err)
 			}

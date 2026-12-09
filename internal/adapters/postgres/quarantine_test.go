@@ -195,6 +195,7 @@ func (w *reprocessWorld) read(versionID string) content.Version {
 // ingestion quarantines, one from before structured reasons, one recovers and
 // one is refused again with its new reason, announced once.
 func TestQuarantineReprocess(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	w := newReprocessWorld(t, ctx, "quarantine-reprocess")
@@ -340,6 +341,7 @@ func TestQuarantineReprocess(t *testing.T) {
 // it released is being processed: the Version is quarantined again with its
 // previous reason rather than left waiting for a processing nobody runs.
 func TestCanceledReprocessQuarantinesAgain(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	w := newReprocessWorld(t, ctx, "quarantine-cancel")
@@ -401,6 +403,7 @@ func TestCanceledReprocessQuarantinesAgain(t *testing.T) {
 // released a Version: the next step finishes that Version, even once the
 // reprocess is paused, and the pause holds the next ones until it resumes.
 func TestReprocessResumesAStartedVersionThroughAPause(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	w := newReprocessWorld(t, ctx, "quarantine-resume")
@@ -450,6 +453,7 @@ func TestReprocessResumesAStartedVersionThroughAPause(t *testing.T) {
 // outcome, survives pause/cancel/rerun, and never discards an outcome of content
 // whose Manifest is already used by segmentation.
 func TestNormalizationRestartLifecycle(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	w := newReprocessWorld(t, ctx, "normalization-restart")

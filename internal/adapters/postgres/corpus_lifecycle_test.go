@@ -11,9 +11,10 @@ import (
 )
 
 func TestCorpusArchiveAndRename(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	service := corpus.Service{Store: postgres.Store{Pool: pool}}
 	scope := corpus.Scope{Organization: fmt.Sprintf("adapter-lifecycle-%d", time.Now().UnixNano()), Actions: []string{"corpora:write", "corpora:read", "corpora:archive", "corpora:rename"}, Corpora: []string{"*"}}
 	c, _, err := service.Create(ctx, scope, corpus.CreateInput{Key: "collection", Name: "Collection"})

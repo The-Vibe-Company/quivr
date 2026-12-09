@@ -17,11 +17,13 @@ import (
 // legacy evaluation tests cannot see committed canonical edits above the feed
 // horizon. A real lower transaction deliberately stalls that horizon.
 func TestParallelEvaluationWaitsForEditsAndPublishesNotices(t *testing.T) {
+	// The publication proof reads the cluster-wide transaction horizon.
+	// A writer in another database could pin it between publication turns.
 	for _, page := range []int{1, 32} {
 		t.Run(fmt.Sprintf("page=%d", page), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			f := newCorrectionFixture(t, ctx, "adapter-parallel-evaluation-")
+			f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-parallel-evaluation-")
 			subs := []monitoring.Subscription{f.subscribe("first"), f.subscribe("second")}
 			journal := postgres.JournalStore{Pool: f.pool}
 			if err := journal.SetParallel(ctx, true); err != nil {

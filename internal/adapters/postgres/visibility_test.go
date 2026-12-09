@@ -28,6 +28,7 @@ import (
 // PostgreSQL owns concealment, counts and rechecks. Supply two records that
 // disagree with their source's ACL and a stale search candidate after revocation.
 func TestCanonicalVisibilityAndGrantRevocation(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

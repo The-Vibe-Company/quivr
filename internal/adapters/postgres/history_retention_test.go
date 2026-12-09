@@ -19,9 +19,10 @@ import (
 // while replay identities, feed references and unanswered work remain usable.
 // Tiny batches and fresh adapters exercise durable progress without clock waits.
 func TestHistoryRetentionPreservesReplayAndUnansweredWork(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -236,11 +237,9 @@ func TestHistoryRetentionPreservesReplayAndUnansweredWork(t *testing.T) {
 // that exceeds the statement timeout. Later passes reclaim bounded pages while
 // keeping pending work and legacy or unexpired claim rows.
 func TestHistoryRetentionResumesJournalShadowCleanup(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx := t.Context()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	exec := func(sql string) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, sql); err != nil {

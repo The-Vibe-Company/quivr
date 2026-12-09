@@ -28,6 +28,7 @@ import (
 // This adapter lifecycle owns same-plugin reconfiguration: real derivation and
 // immutable storage must preserve served cuts until the rebuild switches routes.
 func TestRebuildAfterIngestionSettingsChange(t *testing.T) {
+	// Subtests set the process-wide plugin signing keys.
 	for _, scenario := range []struct {
 		name, nextSpace string
 		legacy          bool
@@ -553,12 +554,10 @@ func rebuildArtifacts(data []content.EmbeddingData) []content.Embedding {
 // Real rebuild, registry and page storage prove that an in-place sidecar update
 // can finish the original plan without replaying already committed passages.
 func TestRebuildSurvivesExecutionManifestUpdate(t *testing.T) {
+	// This test sets the process-wide plugin signing keys.
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	raw, err := os.ReadFile("../../../contracts/plugins/v0/fixtures/manifests/valid/ingestion-paged.yaml")
 	if err != nil {
 		t.Fatal(err)

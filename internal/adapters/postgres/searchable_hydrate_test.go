@@ -2,10 +2,8 @@ package postgres
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +21,7 @@ import (
 // reuse the primary part's blob when part_key matches, and preserve ErrConflict
 // on missing source parts.
 func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
+	t.Parallel()
 	hydrateSQL := hydrateSQL("")
 	for _, fragment := range []string{
 		"WHERE $6::boolean OR corpus_id=ANY($7::text[])",
@@ -259,26 +258,10 @@ func (p *stallingProxy) closeAll() {
 // and closes its connection, never holding it or pooling it in an unknown
 // transaction state.
 func TestSnapshotRollbackNeverPoolsAPoisonedConnection(t *testing.T) {
+	// This test replaces the process-wide snapshot rollback timeout.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make adapter-postgres")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	poolCfg := AdapterPoolConfig(t, ctx)
 	proxy := newStallingProxy(t, net.JoinHostPort(poolCfg.ConnConfig.Host, strconv.Itoa(int(poolCfg.ConnConfig.Port))))
 	poolCfg.ConnConfig.Host, poolCfg.ConnConfig.Port = "127.0.0.1", uint16(proxy.listener.Addr().(*net.TCPAddr).Port)
 	poolCfg.ConnConfig.Fallbacks = nil

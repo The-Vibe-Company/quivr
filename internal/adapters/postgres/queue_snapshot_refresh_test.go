@@ -17,12 +17,10 @@ import (
 // The snapshot adapter owns refresh caching. A two-second-old observation
 // reproduces the former one-second refresh loop without a wall-clock wait.
 func TestQueueSnapshotRefreshReusesDefaultInterval(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if _, err := pool.Exec(ctx, `INSERT INTO queue_backlog_snapshots(queue,waiting,in_progress,oldest_waiting_age_seconds,observed_at,published_at,ingestion_waiting,ingestion_observed_at,counters_observed_at)
 	 VALUES('live',123,0,0,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '2 seconds',0,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '2 seconds'),
 	       ('bulk',456,0,0,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '2 seconds',0,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '2 seconds')`); err != nil {

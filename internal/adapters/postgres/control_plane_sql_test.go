@@ -64,12 +64,10 @@ func tracedPool(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tracer pg
 // unprojected generation with ingestion routing and pinned fields, a
 // registered engine space, an unregistered space, and delegated visibility.
 func TestSearchControlPlaneStatementsAndGoldenDescriptions(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, sql, args...); err != nil {
@@ -296,6 +294,7 @@ func (l *sourceLoad) load(ctx context.Context, _ visibilityCorpus) (sourceSnapsh
 // source partition share a single load. synctest's clock expires the entry and
 // synctest.Wait proves every caller is parked before the load completes.
 func TestVisibilitySnapshotLoadsAnExpiredKeyOnce(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var s VisibilityStore
 		key := visibilityCorpus{"example", "corpus"}
@@ -332,6 +331,7 @@ func TestVisibilitySnapshotLoadsAnExpiredKeyOnce(t *testing.T) {
 // Owns the staleness guard: a grant change committed while a load is in
 // flight must not let that load's result reach any caller or the cache.
 func TestVisibilitySnapshotDiscardsLoadsRacingInvalidation(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var s VisibilityStore
 		key := visibilityCorpus{"example", "corpus"}
@@ -358,6 +358,7 @@ func TestVisibilitySnapshotDiscardsLoadsRacingInvalidation(t *testing.T) {
 // Owns bounded eviction: a full cache drops its least recently used entry and
 // keeps hot partitions instead of flushing every Corpus at once.
 func TestVisibilitySnapshotEvictsLeastRecentlyUsed(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var s VisibilityStore
 		load := &sourceLoad{}
@@ -392,6 +393,7 @@ func TestVisibilitySnapshotEvictsLeastRecentlyUsed(t *testing.T) {
 // Owns shared-load cancellation: the caller running a shared load may give
 // up, but callers waiting on it retry instead of inheriting its context error.
 func TestVisibilitySnapshotWaitersOutliveTheLoadingCaller(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var s VisibilityStore
 		key := visibilityCorpus{"example", "corpus"}
@@ -421,6 +423,7 @@ func TestVisibilitySnapshotWaitersOutliveTheLoadingCaller(t *testing.T) {
 // goroutine). The log names the panic type and stack, never the panic value,
 // which may quote private data.
 func TestHydrateShardPanicCancelsSiblings(t *testing.T) {
+	// These subtests replace the process-wide default logger.
 	const private = "organization=private-org query=private-query"
 	for _, tc := range []struct {
 		name, panicType string
@@ -463,6 +466,7 @@ func TestHydrateShardPanicCancelsSiblings(t *testing.T) {
 // errSourceLoadInterrupted for the leading caller and every waiter, caches
 // nothing, and logs only the panic type and stack.
 func TestVisibilitySnapshotLoadPanicFailsTheFlight(t *testing.T) {
+	// These subtests replace the process-wide default logger.
 	for _, tc := range []struct {
 		name, panicType string
 		exit            func()

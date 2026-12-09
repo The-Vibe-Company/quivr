@@ -20,6 +20,7 @@ import (
 // bitmap and catalog traversal tests own their lifecycle semantics. Capture
 // the real adapter queries so a copied, correct query cannot hide a regression.
 func TestCoverageAndCatalogUseBoundedIndexLookups(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	pool := scratchDatabase(t, ctx)

@@ -15,6 +15,7 @@ import (
 
 // Block a publisher at the scope fence and observe retirement waiting for it.
 func TestFacetPublicationFencesLegacyCutoff(t *testing.T) {
+	t.Parallel()
 	for _, cutoff := range []struct {
 		name, sql, retired string
 		legacy             int
@@ -114,6 +115,7 @@ func awaitFacetBlock(t *testing.T, ctx context.Context, conn *pgx.Conn, sql stri
 // A skipped prune must neither delete a concurrent publication's dictionary
 // row nor strand the last value when no writer actually keeps using it.
 func TestFacetPruneRechecksPinnedDictionaryValue(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	pool := facetConcurrencyPool(t, ctx)
@@ -171,6 +173,7 @@ func TestFacetPruneRechecksPinnedDictionaryValue(t *testing.T) {
 }
 
 func TestFacetReplayPreservesIndexedTuples(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	pool := facetConcurrencyPool(t, ctx)
@@ -218,6 +221,7 @@ func TestFacetReplayPreservesIndexedTuples(t *testing.T) {
 }
 
 func TestFacetPublisherRejectsDictionaryFromStaleSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	pool := facetConcurrencyPool(t, ctx)
@@ -249,6 +253,7 @@ func TestFacetPublisherRejectsDictionaryFromStaleSnapshot(t *testing.T) {
 }
 
 func TestFacetPublisherRejectsDictionaryAddedAfterSnapshot(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		skipAllocation bool
@@ -304,6 +309,7 @@ VALUES ('fixture','latest','generation','{"status":"ready"}')`)
 }
 
 func TestFacetIDExhaustionKeepsCanonicalPublication(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, exhaust string
 	}{
@@ -347,13 +353,7 @@ func TestFacetIDExhaustionKeepsCanonicalPublication(t *testing.T) {
 
 func facetConcurrencyPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureIndexes(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := indexedAdapterPool(t, ctx)
 	execFacetConcurrency(t, ctx, pool, `INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval)
 VALUES ('fixture','corpus','fixture','','Fixture','{}');
 INSERT INTO projection_generations(id,collection,profile_version,active) VALUES ('generation','Fixture','fixture',true);

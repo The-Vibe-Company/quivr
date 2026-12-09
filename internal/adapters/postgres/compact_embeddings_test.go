@@ -26,9 +26,10 @@ import (
 )
 
 func TestPackedVectorsReuseCanonicalPartialOutput(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -398,6 +399,7 @@ func (f embeddingGroupFixture) segment(tb testing.TB, ctx context.Context, recip
 // LoadEmbeddingData read it, including the durable file ID, and it sends the
 // two readback statements fewer.
 func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	pool, statements := countedPool(t, ctx)
@@ -481,6 +483,7 @@ func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
 }
 
 func TestSaveEmbeddingGroupRollsBackAfterCallerCancellation(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()
 	pool, _ := countedPool(t, ctx)
@@ -535,9 +538,10 @@ func (s *cancelEmbeddingSetup) TraceBatchEnd(_ context.Context, conn *pgx.Conn, 
 }
 
 func TestSaveEmbeddingGroupReinternsResetDictionaryKeys(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -577,9 +581,10 @@ func TestSaveEmbeddingGroupReinternsResetDictionaryKeys(t *testing.T) {
 }
 
 func TestSaveEmbeddingGroupRejectsIncompleteDictionaries(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 
 // Per-format plan changes must preserve independently pinned corpus owners.
 func TestRoutingPlanDeltaPreservesUnchangedFormats(t *testing.T) {
+	t.Parallel()
 	current := content.IngestionRouting{Default: "historical", Routes: map[string]string{"application/pdf": "historical-pdf"}}
 	previous := content.IngestionRouting{Default: "current", Routes: map[string]string{"text/plain": "text-owner", "application/pdf": "pdf-owner"}}
 	next := content.IngestionRouting{Default: "replacement", Routes: map[string]string{"text/plain": "text-owner", "application/pdf": "new-pdf"}}

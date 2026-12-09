@@ -24,14 +24,10 @@ import (
 )
 
 func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
+	// The public metadata read has a fixed database budget. Keep its
+	// large-corpus case clear of other fixtures' bulk loads.
 	ctx := t.Context()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureIndexes(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := indexedAdapterPool(t, ctx)
 	const org, cid, second = "modality-fixture", "corpus", "second"
 	seedQueueCorpus(t, ctx, pool, org)
 	routes := ProjectionStore{Pool: pool}
@@ -214,7 +210,7 @@ func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
 		exec(`UPDATE records SET record_acl=ARRAY['user:other'] WHERE organization=$1 AND id='denied'`, org)
 		exec(`UPDATE records SET withdrawn=true WHERE organization=$1 AND id='withdrawn'`, org)
 		exec(`INSERT INTO tombstones(organization,record_id) VALUES($1,'gone')`, org)
-		exec(`ANALYZE records`)
+		exec(`ANALYZE records, record_versions, segmentations, projection_coverage, projection_metadata`)
 
 		const token = "fixture-modality-reader"
 		scope := corpus.Scope{Organization: org, Corpora: []string{cid, second}, Actions: []string{"content:read"}, VisibilityMode: visibility.Enforce}

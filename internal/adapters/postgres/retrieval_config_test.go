@@ -59,6 +59,7 @@ func (f controlFixture) activate(id string) (bool, error) {
 // at validated cutover, survives failure, and routing serves the same fields
 // that later ingestion publishes with.
 func TestRetrievalConfigurationActivatesOnlyAtCutover(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "config")
 	defer cancel()
 	a, b := f.corpus("a"), f.corpus("b")
@@ -142,6 +143,7 @@ func TestRetrievalConfigurationActivatesOnlyAtCutover(t *testing.T) {
 // configuration Operations, and no generation pinned to an older configuration
 // can activate over a newer effective one.
 func TestNewerRetrievalConfigurationSupersedesOlder(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "supersede")
 	defer cancel()
 	a := f.corpus("a")
@@ -198,6 +200,7 @@ func TestNewerRetrievalConfigurationSupersedesOlder(t *testing.T) {
 
 // Corpus creation stores the resolved configuration as version 1.
 func TestCorpusCreationResolvesProfile(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "profile")
 	defer cancel()
 	scope := corpus.Scope{Organization: f.org, Actions: []string{"corpora:write"}, Corpora: []string{"*"}}

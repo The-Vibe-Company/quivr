@@ -19,11 +19,12 @@ import (
 // an isolated machine with room for 80M journal rows and their indexes:
 // QUIVR_MEASURE=1 make adapter-postgres args='-v -timeout 2h -run ^TestChangeReadCorpusIsolationMeasurement$'
 func TestChangeReadCorpusIsolationMeasurement(t *testing.T) {
+	parallelAdapterTest(t)
 	if os.Getenv("QUIVR_MEASURE") != "1" {
 		t.Skip("opt-in local 80M-row measurement: set QUIVR_MEASURE=1")
 	}
 	ctx := t.Context()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}

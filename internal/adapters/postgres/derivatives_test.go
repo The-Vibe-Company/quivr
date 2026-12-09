@@ -59,6 +59,7 @@ func syntheticPNG(t *testing.T, width, height int) []byte {
 // Record-scoped content lookup refuses, as absent, every caller or state a
 // Version read would hide plus withdrawn Records and quarantined Versions.
 func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
+	// This test sets the process-wide plugin signing keys.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

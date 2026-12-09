@@ -60,6 +60,7 @@ func (staticSigner) PresignGet(_ context.Context, key string, ttl time.Duration)
 // worker restarted mid-workflow, against the real canonical store: one
 // recorded output, one published Version carrying normalization provenance.
 func TestNormalizationRerunsConvergeOnOnePublishedManifest(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

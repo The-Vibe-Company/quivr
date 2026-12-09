@@ -105,12 +105,10 @@ func (p pausedMetadataPut) Put(ctx context.Context, org string, raw []byte) (con
 }
 
 func TestVersionMetadataCompactionCanBeDisabledDuringUpload(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	const org = "metadata-compaction"
 	seedQueueCorpus(t, ctx, pool, org)
 	seedQueueRecord(t, ctx, pool, org, "record", "version", "slot", "idle", 1, true)
@@ -157,12 +155,10 @@ func TestVersionMetadataCompactionCanBeDisabledDuringUpload(t *testing.T) {
 // restartable backfill, shared references through withdrawal, and S3 integrity
 // as one real PostgreSQL lifecycle.
 func TestVersionMetadataOffload(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	const org = "version-metadata"
 	const shared = 1000
 	scope := corpus.Scope{Organization: org, Actions: []string{"content:write", "content:read", "corpora:write", "search:query"}, Corpora: []string{"*"}}

@@ -25,9 +25,10 @@ import (
 // progress. The rows are read through the real PostgreSQL adapter, so a query
 // that accidentally counts workflows/jobs instead of documents fails here.
 func TestQueueBacklogCountsDistinctDocumentsAndActiveAttempts(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	org := fmt.Sprintf("adapter-queues-%d", time.Now().UnixNano())
 	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read", "monitoring:read", "monitoring:write"}, Corpora: []string{"*"}}
 	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "queues", Name: "Queues"})
@@ -208,9 +209,10 @@ func TestQueueBacklogCountsDistinctDocumentsAndActiveAttempts(t *testing.T) {
 // reach its row still reports the work's own result. The test's row lock is
 // the slow-renewal case seen on a busy database, made deterministic.
 func TestQueueTrackerNeverChangesTrackedWork(t *testing.T) {
+	// This test replaces the process-wide default logger.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	org := fmt.Sprintf("adapter-queue-lease-%d", time.Now().UnixNano())
 	tracker := postgres.QueueTracker{Pool: pool, Lease: 300 * time.Millisecond}
 	renewalFailed, releaseFailed := make(chan struct{}, 1), make(chan struct{}, 1)
@@ -325,9 +327,10 @@ func (h trackingFailureHandler) Handle(ctx context.Context, record slog.Record) 
 }
 
 func TestQueueBacklogOperationStateAndLeaseTransitions(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	org := fmt.Sprintf("adapter-queue-operation-%d", time.Now().UnixNano())
 	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read", "monitoring:read", "monitoring:write"}, Corpora: []string{"*"}}
 	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "operation-queues", Name: "Operation queues"})
@@ -617,9 +620,10 @@ func waitForTrackResult(t *testing.T, ctx context.Context, result <-chan error) 
 // fail after a bounded drain makes progress but leaves recent work outstanding.
 // Fixture timestamps replace waits; all work enters through real acceptance.
 func TestQueueSnapshotsStayAvailableDuringContinuousImports(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -777,9 +781,10 @@ func TestQueueSnapshotsStayAvailableDuringContinuousImports(t *testing.T) {
 }
 
 func TestQueueSnapshotsReadWithoutDocumentScanAndRejectStaleData(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	snapshots := postgres.QueueSnapshots{Pool: pool}
 	if _, err := snapshots.Maintain(ctx); err != nil {
 		t.Fatal(err)

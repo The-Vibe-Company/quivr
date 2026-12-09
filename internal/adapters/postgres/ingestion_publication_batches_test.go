@@ -13,11 +13,9 @@ import (
 )
 
 func TestCommitIngestionOffloadedMetadataIsolatesFailures(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	const org = "metadata-group"
 	seedQueueCorpus(t, ctx, pool, org)
 	exec := func(sql string, args ...any) {

@@ -84,6 +84,7 @@ func (archiveBlobRoutes) Routed(context.Context, string) bool { return true }
 // A regression to per-write database exchanges or repeated acceptance
 // transactions fails this test even on a fast machine.
 func TestArchiveAcquisitionWorkBudget(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -268,6 +269,7 @@ func TestArchiveAcquisitionWorkBudget(t *testing.T) {
 // and paired journal facts for each Record. Neither per-command transactions
 // nor a speculative prefix left behind on replay satisfy this budget.
 func TestTrustedAcceptBatchDurability(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

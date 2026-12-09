@@ -17,15 +17,10 @@ import (
 // content service. Traversal correctness remains with the catalog owners.
 // Real plans catch a corpus scan/sort that tiny correctness fixtures cannot.
 func TestCatalogOrderedPageWork(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureIndexes(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := indexedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	exec := func(sql string, args ...any) {
 		t.Helper()
@@ -114,15 +109,10 @@ func TestCatalogOrderedPageWork(t *testing.T) {
 // Preview owns a different work bound: current records, rather than receipt
 // history, determine the read cost. The existing preview owner covers lifecycle.
 func TestPreviewOrderedPageWork(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureIndexes(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := indexedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	exec := func(sql string) {
 		t.Helper()

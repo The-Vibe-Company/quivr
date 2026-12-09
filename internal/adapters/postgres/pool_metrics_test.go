@@ -13,9 +13,10 @@ import (
 // Owns saturation semantics on a real pool. Empty-pool rendering cannot catch
 // a swapped idle/acquired statistic, a stuck occupancy or a wrong denominator.
 func TestPoolMetricsFollowAcquisitionAndRelease(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	fixture := rebuildAdapterPool(t, ctx)
+	fixture := adapterPool(t, ctx)
 	cfg := fixture.Config()
 	cfg.MaxConns = 2
 	cfg.MinConns = 0

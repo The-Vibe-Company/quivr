@@ -23,6 +23,7 @@ const testWindow = time.Hour
 // acknowledged/failed outcomes, crash recovery as an unknown outcome, feed-only
 // delivery.updated events and append-only attempt history.
 func TestDeliveryAdmissionAndAppendOnlyAttempts(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newDeliveryFixture(t, ctx, adapterPool(t, ctx), "adapter-delivery-", 38)

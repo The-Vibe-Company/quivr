@@ -22,12 +22,10 @@ import (
 // obtained the filter mappings. This catches serial or duplicate routing
 // reads as well as a batch returning a later Corpus's authorization error.
 func TestCatalogRoutesBatchCorpusChecks(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if _, err := pool.Exec(ctx, `
  INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval,archived)
  VALUES ('example','corpus_a','a','','Corpus A','{}',false),

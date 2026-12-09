@@ -10,12 +10,10 @@ import (
 // PostgreSQL leaves both vacuum timestamps NULL until a vacuum runs. A real
 // scrape must still expose tuple statistics and add the age after maintenance.
 func TestTableMaintenanceMetricsVacuumAge(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	metrics := NewTableMaintenanceMetrics(pool)
 	const ratio = "quivr_postgres_dead_live_tuple_ratio{table=\"record_versions\"} 0\n"
 	const age = "quivr_postgres_last_vacuum_age_seconds{table=\"record_versions\"} "

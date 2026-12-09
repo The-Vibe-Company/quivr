@@ -32,6 +32,7 @@ func (acceptAll) Evaluate(context.Context, monitoring.Batch) ([]monitoring.Outco
 // another evaluator or an intent already leased; and it reads the metadata a
 // rule may test.
 func TestClaimRelatedGroupsOneVersionAndEvaluator(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -170,6 +171,7 @@ WHERE organization=$1 AND record_version_id=$2 AND subscription_version_id=$3`, 
 // its Subscriptions are decided in one batch by the winner (ClaimRelated)
 // and never split between workers' plugin calls.
 func TestConcurrentClaimsTakeOneArticleOnce(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -263,6 +265,7 @@ SELECT $1,v.id,1,v.subscription_id,$2,$3,$4,'evaluation' FROM subscription_versi
 // CommitNoMatches completes plain negatives in one transaction while still
 // emitting match.no_longer_matches for corrections with a prior Match.
 func TestEvaluationStoreBatchTargetsAndCompletions(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

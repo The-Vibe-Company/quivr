@@ -20,12 +20,10 @@ import (
 // The queue owns arrival order across records and organizations, independently
 // of receipt hashes or activity completion. Real acceptance supplies the order.
 func TestIngestionBacklogLeavesInArrivalOrder(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := contentStores(pool)
 	expected := acceptDispatchBacklog(t, ctx, store, 512)
 	first, err := store.ClaimIngestionBatches(ctx, 1)
@@ -94,12 +92,10 @@ func acceptDispatchBacklog(t *testing.T, ctx context.Context, store fixtureConte
 // Row locks are skipped immediately, and a second connection cannot take a
 // live lease. Expiring a dead worker's lease makes precisely that work recoverable.
 func TestIngestionClaimsSkipLockedReceiptsAndLiveBatchLeases(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := contentStores(pool)
 	expected := acceptDispatchBacklog(t, ctx, store, 3)
 	tx, err := pool.Begin(ctx)
@@ -151,12 +147,10 @@ func TestIngestionClaimsSkipLockedReceiptsAndLiveBatchLeases(t *testing.T) {
 // Owns the durable API-to-dispatch handoff: a new pool must recover the original
 // W3C parent and caller ID. Temporal tests cannot detect missing persisted data.
 func TestAcceptancePersistsTraceAcrossDispatcherRestart(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx := telemetry.Extract(context.Background(), http.Header{"Traceparent": []string{"00-11111111111111111111111111111111-2222222222222222-01"}})
 	ctx = logging.WithRequestID(ctx, "caller-request-123")
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	expected := acceptDispatchBacklog(t, ctx, contentStores(pool), 1)
 	next, err := pgxpool.NewWithConfig(ctx, pool.Config())
 	if err != nil {
@@ -176,12 +170,10 @@ func TestAcceptancePersistsTraceAcrossDispatcherRestart(t *testing.T) {
 // A live dispatcher can claim later arrivals without scanning or starting an
 // older bulk backlog. Persisted retry batches retain their original class.
 func TestIngestionQueueClaimsIsolateLiveFromBulk(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := contentStores(pool)
 	bulk := acceptDispatchBacklog(t, workqueue.WithClass(ctx, "bulk"), store, 64)
 	// The helper's unique request keys must not replay the older bulk receipts.
