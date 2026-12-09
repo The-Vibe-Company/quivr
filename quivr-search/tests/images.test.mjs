@@ -1319,3 +1319,185 @@ test("POST /demo/images/search keeps a stale modality refusal for ten minutes wh
     assert.deepEqual(both.data.items.map((i) => i.corpus_id).sort(), ["legacy", "photos"]);
   });
 });
+
+async function waitUntil(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
+    await new Promise((done) => setTimeout(done, 1));
+  }
+}
+
+test("a gallery caller's abort does not fail another caller's shared image count", async () => {
+  const facetArrived = Promise.withResolvers();
+  const releaseFacet = Promise.withResolvers();
+  let facetCalls = 0;
+  let listingCalls = 0;
+  const count = 4200;
+  const images = createImages({
+    readable: async () => ["photos"],
+    records: createRecordReads(),
+    upstream: async (path, method = "GET", body, timeout, signal) => {
+      if (path.startsWith("/v0/records?")) {
+        listingCalls++;
+        return {
+          status: 200,
+          data: {
+            items: [photoRecord("rec_a", "photos")],
+            next_page_cursor: "c2",
+          },
+        };
+      }
+      if (path === "/v0/facets") {
+        facetCalls++;
+        facetArrived.resolve();
+        // A real upstream rejects a call whose signal aborts; honour the
+        // signal here so the test would expose a count tied to caller #1.
+        return new Promise((resolve, reject) => {
+          const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+          if (signal?.aborted) return onAbort();
+          signal?.addEventListener("abort", onAbort, { once: true });
+          releaseFacet.promise.then(
+            (value) => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve(value);
+            },
+            (error) => {
+              signal?.removeEventListener("abort", onAbort);
+              reject(error);
+            },
+          );
+        });
+      }
+      if (path === "/v0/records/lookup") return { status: 405, data: {} };
+      return { status: 200, data: photoVersion("rec_a", { headline: "Photo" }) };
+    },
+  });
+
+  const first = new AbortController();
+  const firstFeed = images.feed(new URLSearchParams({ limit: "1" }), first.signal);
+  await facetArrived.promise;
+  const secondFeed = images.feed(new URLSearchParams({ limit: "1" }));
+  // Let the second gallery load join the in-flight count before caller #1
+  // hangs up.
+  await waitUntil(() => listingCalls >= 2);
+  await settle();
+  first.abort();
+  releaseFacet.resolve({
+    status: 200,
+    data: { items: [{ buckets: [{ value: "photo", count }] }] },
+  });
+
+  await assert.rejects(firstFeed, (err) => err.name === "AbortError");
+  assert.equal(facetCalls, 1, "both callers share one count");
+  assert.equal((await secondFeed).total, count);
+});
+
+test("warmCaptions never holds more than 256 Records", async () => {
+  const gate = Promise.withResolvers();
+  const requested = new Set();
+  const hit = (batch, i) => ({
+    record_id: `${batch}_${i}`,
+    version_id: `ver_${batch}_${i}`,
+    source: { corpus_id: "photos", namespace: "pool" },
+    title: `Photo ${batch} ${i}`,
+    modality: "image",
+    rank: i + 1,
+    media: { part_key: "image", media_type: "image/jpeg", blob_id: `blob_${batch}_${i}` },
+  });
+  const images = createImages({
+    readable: async () => ["photos"],
+    records: createRecordReads(),
+    upstream: async (path, method = "GET", body) => {
+      if (path === "/v0/search" && method === "POST") {
+        return {
+          status: 200,
+          data: { items: Array.from({ length: 100 }, (_, i) => hit(body.query, i)) },
+        };
+      }
+      if (path === "/v0/records/lookup" && method === "POST") {
+        for (const entry of body.items) requested.add(entry.record_id);
+        await gate.promise;
+        return {
+          status: 200,
+          data: {
+            items: body.items.map((entry, index) => ({
+              index,
+              error: { code: "not_found", message: "not found", retryable: false },
+            })),
+          },
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  });
+
+  // Three overlapping 100-Record warm batches: only the first 256 Records may
+  // be warming at once.
+  for (const batch of ["a", "b", "c"]) {
+    await images.search({ query: batch, limit: 100 });
+    await settle();
+  }
+  assert.equal(requested.size, 256);
+  gate.resolve();
+  await settle();
+});
+
+test("warmCaptions hydrates leftover Versions with bounded parallelism", async () => {
+  const gate = Promise.withResolvers();
+  const total = 12;
+  let active = 0;
+  let peak = 0;
+  let completed = 0;
+  const images = createImages({
+    readable: async () => ["photos"],
+    records: createRecordReads(),
+    upstream: async (path, method = "GET", body) => {
+      if (path === "/v0/search" && method === "POST") {
+        return {
+          status: 200,
+          data: {
+            items: Array.from({ length: total }, (_, i) => ({
+              record_id: `rec_${i}`,
+              version_id: `ver_${i}`,
+              source: { corpus_id: "photos", namespace: "pool" },
+              title: `Photo ${i}`,
+              modality: "image",
+              rank: i + 1,
+              media: { part_key: "image", media_type: "image/jpeg", blob_id: `blob_${i}` },
+            })),
+          },
+        };
+      }
+      if (path === "/v0/records/lookup" && method === "POST") {
+        return {
+          status: 200,
+          data: {
+            items: body.items.map((entry, index) => ({
+              index,
+              record: photoRecord(entry.record_id, "photos"),
+            })),
+          },
+        };
+      }
+      if (path.includes("/versions/")) {
+        active++;
+        peak = Math.max(peak, active);
+        await gate.promise;
+        active--;
+        completed++;
+        const [, , , id] = path.split("/");
+        return { status: 200, data: photoVersion(id, { headline: `Photo ${id}` }) };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  });
+
+  await images.search({ query: "warm", limit: total });
+  await waitUntil(() => active === 6);
+  assert.equal(peak, 6, "hydrates up to HYDRATE_CONCURRENCY at once");
+  assert.equal(completed, 0, "the first batch waits on the slow reads");
+  gate.resolve();
+  await waitUntil(() => completed === total);
+  assert.equal(completed, total, "every leftover Version is hydrated");
+});

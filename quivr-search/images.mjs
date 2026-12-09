@@ -482,46 +482,114 @@ export function createImages({ upstream, readable, history, records: recordReads
   // The image total of some corpora, stale-while-revalidate. A miss counts
   // once for every concurrent gallery load; a stale total is served at once
   // while one detached count refreshes it. Failed counts are not cached.
-  function cachedImageTotal(call, countIds, signal) {
+  //
+  // The shared count runs against `upstream` with its own AbortController,
+  // scoped only to the corpora (so a corpus mutation cancels it) and aborted
+  // once every active waiter has disconnected. Each caller races its own
+  // request signal locally: caller #1 hanging up neither fails caller #2 nor
+  // drops the count, and no caller's core_ms is charged for a detached count.
+  function cachedImageTotal(countIds, signal) {
     if (!countIds.length) return Promise.resolve(undefined);
     const key = [...countIds].sort().join(",");
     const now = Date.now();
     const entry = imageTotals.get(key);
-    const refresh = (via, refreshSignal) => {
-      const pending = estimateImageTotal(via, countIds, refreshSignal).then((value) => {
-        const current = imageTotals.get(key);
-        if (current?.pending !== pending) return value;
-        if (value === undefined || refreshSignal.aborted) {
-          if (current.value === undefined) imageTotals.delete(key);
-          else current.pending = undefined;
+
+    const startRefresh = () => {
+      const controller = new AbortController();
+      const scope = recordReads.signal(countIds);
+      const cancelWithScope = () => controller.abort(scope.reason);
+      if (scope.aborted) cancelWithScope();
+      else scope.addEventListener("abort", cancelWithScope, { once: true });
+
+      const refreshEntry = {
+        ids: countIds,
+        value: entry?.value,
+        at: entry?.at ?? 0,
+        waiters: 0,
+        controller,
+      };
+      const pending = estimateImageTotal(upstream, countIds, controller.signal)
+        .then((value) => {
+          const current = imageTotals.get(key);
+          if (current !== refreshEntry) return value;
+          if (value === undefined || controller.signal.aborted) {
+            if (refreshEntry.value === undefined) imageTotals.delete(key);
+            else refreshEntry.pending = undefined;
+            return value;
+          }
+          imageTotals.delete(key);
+          imageTotals.set(key, { ids: countIds, value, at: Date.now() });
+          if (imageTotals.size > MAX_IMAGE_TOTALS)
+            imageTotals.delete(imageTotals.keys().next().value);
           return value;
-        }
-        imageTotals.delete(key);
-        imageTotals.set(key, { ids: countIds, value, at: Date.now() });
-        if (imageTotals.size > MAX_IMAGE_TOTALS)
-          imageTotals.delete(imageTotals.keys().next().value);
-        return value;
-      });
-      imageTotals.set(key, { ids: countIds, value: entry?.value, at: entry?.at ?? 0, pending });
-      return pending;
+        })
+        .finally(() => scope.removeEventListener("abort", cancelWithScope));
+      refreshEntry.pending = pending;
+      imageTotals.set(key, refreshEntry);
+      return refreshEntry;
     };
+
+    // Race the shared count against this caller's own signal. A caller that
+    // hangs up leaves the count running for the other waiters; the last one
+    // to leave cancels it too.
+    const wait = (refreshEntry) =>
+      new Promise((resolve, reject) => {
+        refreshEntry.waiters++;
+        let settled = false;
+        const leave = () => {
+          refreshEntry.waiters--;
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          leave();
+          if (refreshEntry.waiters === 0) refreshEntry.controller.abort(signal.reason);
+          reject(signal.reason ?? new Error("The image count was cancelled."));
+        };
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        refreshEntry.pending.then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            leave();
+            resolve(value);
+          },
+          (error) => {
+            if (settled) return;
+            settled = true;
+            leave();
+            reject(error);
+          },
+        );
+      });
+
+    const join = (refreshEntry) =>
+      signal ? wait(refreshEntry) : refreshEntry.pending;
+
     if (entry?.value !== undefined && now - entry.at < IMAGE_TOTAL_FRESH_MS)
       return Promise.resolve(entry.value);
     if (entry?.value !== undefined && now - entry.at < IMAGE_TOTAL_STALE_MS) {
-      if (!entry.pending) refresh(upstream, recordReads.signal(countIds));
+      if (!entry.pending) startRefresh();
       return Promise.resolve(entry.value);
     }
-    if (entry?.pending) return entry.pending;
-    return refresh(call, recordReads.signal(countIds, signal));
+    if (entry?.pending) return join(entry);
+    return join(startRefresh());
   }
 
   // Reads the Versions of search hits shown without a caption, detached from
   // the request, so the next search or gallery load shows their canonical
   // caption from the Version cache without one more read in its own path.
   function warmCaptions(entries, ids) {
-    const wanted = entries.filter(
-      ({ record_id: id }) => !captionWarms.has(id) && captionWarms.size < MAX_CAPTION_WARMS,
-    );
+    const wanted = entries
+      .filter((e) => !captionWarms.has(e.record_id))
+      .slice(0, Math.max(0, MAX_CAPTION_WARMS - captionWarms.size));
     if (!wanted.length) return;
     for (const { record_id: id } of wanted) captionWarms.add(id);
     const scope = recordReads.signal(ids);
@@ -531,10 +599,14 @@ export function createImages({ upstream, readable, history, records: recordReads
         ({ record_id: id, version_id: vid }) =>
           !absent.has(id) && !forbidden.has(id) && !recordReads.getVersion(id, vid),
       );
-      for (const { record_id: id, version_id: vid } of rest) {
-        if (scope.aborted) break;
-        await fetchVersion(upstream, id, vid, scope);
-      }
+      const queue = rest.slice();
+      await Promise.all(
+        Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, async () => {
+          for (let next; !scope.aborted && (next = queue.shift()); ) {
+            await fetchVersion(upstream, next.record_id, next.version_id, scope);
+          }
+        }),
+      );
     })()
       .catch(() => {})
       .finally(() => {
@@ -855,7 +927,7 @@ export function createImages({ upstream, readable, history, records: recordReads
         ? listedCorpora.filter((id) => hasMoreIds.includes(id))
         : hasMoreIds;
       const totalPromise = hasMoreIds.length
-        ? cachedImageTotal(timed.call, countIds.length ? countIds : listedCorpora, signal)
+        ? cachedImageTotal(countIds.length ? countIds : listedCorpora, signal)
         : Promise.resolve(undefined);
       const [primaryItems, estimated] = await Promise.all([
         hydrateRecords(timed.call, records, signal),
