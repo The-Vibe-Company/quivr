@@ -13,23 +13,28 @@ contributions:
     retry:
       max_attempts: 3
     limits:
-      # 64 page Parts and one source Part at most (see README.md, Limits).
+      # Up to 64 text Parts (optional title plus page Parts) and one source Part (see README.md, Limits).
       max_parts: 65
 configuration:
   schema:
     type: object
     additionalProperties: false
     properties:
+      max_input_bytes:
+        type: integer
+        minimum: 1024
+        maximum: 104857600
+        description: Largest PDF read, in bytes (default 33554432, at most 104857600); larger inputs fail with pdf_too_large before parsing.
       max_page_parts:
         type: integer
         minimum: 1
         maximum: 64
-        description: Page Parts beyond this number are merged into the last one. Quivr indexes at most 64 text Parts per Version.
+        description: Page Parts beyond this number are merged into the last one (capped at 63 when a title Part is emitted). Quivr indexes at most 64 text Parts per Version.
       max_text_bytes:
         type: integer
         minimum: 1024
         maximum: 262144
-        description: UTF-8 bytes of page text kept in total (default 131072); later text is dropped. Quivr indexes at most 256 KiB of text and 256 segments per Version.
+        description: UTF-8 bytes of title and page text kept in total (default 131072); extraction stops once reached. Quivr indexes at most 256 KiB of text and 256 segments per Version.
       include_source:
         type: boolean
         description: Add a `source` Blob Part that references the input PDF (default true).
@@ -49,6 +54,6 @@ extensions:
         text_pages:
           type: integer
           minimum: 0
-          description: Pages with extractable text.
+          description: Extracted pages with text before any max_text_bytes stop.
 run:
   command: [python3, -m, pdf_text]
