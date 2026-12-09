@@ -219,7 +219,7 @@ func (v Version) AudioTranscriptProjection(seg Segmentation) Segmentation {
 	transcript := decodeTranscript(raw)
 	cloned := false
 	for i, p := range seg.Segments {
-		anchor := transcript.audioAnchor(p)
+		anchor := transcript.audioAnchor(p, true)
 		if anchor == nil {
 			continue
 		}
@@ -236,7 +236,7 @@ func (v Version) AudioTranscriptProjection(seg Segmentation) Segmentation {
 // audioAnchor recognizes a text passage on an audio timeline. The provider's
 // timestamp payload can end before the transcript does. In that case the
 // remaining playback window starts at the last known timestamp in the Part.
-func (t transcriptMetadata) audioAnchor(p Segment) *TemporalAnchor {
+func (t transcriptMetadata) audioAnchor(p Segment, playable bool) *TemporalAnchor {
 	if p.Start >= p.End || p.Derivation.Region != nil ||
 		(p.Derivation.InferredModality() != ModalityText && p.Derivation.Modality != ModalityAudio) {
 		return nil
@@ -250,7 +250,7 @@ func (t transcriptMetadata) audioAnchor(p Segment) *TemporalAnchor {
 	}
 	var anchor *TemporalAnchor
 	for _, r := range ranges {
-		window := t.rangeAnchor(r)
+		window := t.rangeAnchor(r, playable)
 		if window == nil {
 			continue
 		}
@@ -264,7 +264,7 @@ func (t transcriptMetadata) audioAnchor(p Segment) *TemporalAnchor {
 	return anchor
 }
 
-func (t transcriptMetadata) rangeAnchor(r SourceRange) *TemporalAnchor {
+func (t transcriptMetadata) rangeAnchor(r SourceRange, playable bool) *TemporalAnchor {
 	if r.Start >= r.End {
 		return nil
 	}
@@ -291,7 +291,7 @@ func (t transcriptMetadata) rangeAnchor(r SourceRange) *TemporalAnchor {
 			anchor.EndMS = max(anchor.EndMS, *span.EndMS)
 		}
 	}
-	if !knownDuration {
+	if !playable || !knownDuration {
 		return anchor
 	}
 	if lastRune > 0 && r.End > lastRune {

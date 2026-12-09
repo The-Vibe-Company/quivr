@@ -1333,13 +1333,13 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 
 func (l *Located) applyTranscript(transcript transcriptMetadata) {
 	segment := &l.Segment
-	audio := l.TranscriptAudio
-	if audio == nil && l.Media != nil && l.Media.Modality == ModalityAudio {
-		audio = l.Media
+	audio := l.Media
+	if audio == nil || audio.Modality != ModalityAudio {
+		audio = l.TranscriptAudio
 	}
-	if audio != nil {
-		if anchor := transcript.audioAnchor(*segment); anchor != nil {
-			segment.Derivation.Temporal = anchor
+	if anchor := transcript.audioAnchor(*segment, audio != nil); anchor != nil {
+		segment.Derivation.Temporal = anchor
+		if audio != nil {
 			segment.Derivation.Modality = ModalityAudio
 			l.Media = audio
 		}

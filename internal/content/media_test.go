@@ -183,7 +183,7 @@ func TestAudioPlaybackAcrossLastTimedWord(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			passage := Segment{PartKey: "body-1", Start: tc.start, End: tc.end}
 			want := TemporalAnchor{Unit: TemporalUnit, StartMS: tc.startMS, EndMS: tc.endMS}
-			if got := transcript.audioAnchor(passage); got == nil || *got != want {
+			if got := transcript.audioAnchor(passage, true); got == nil || *got != want {
 				t.Fatalf("playback window for [%d,%d): got %+v, want %+v", tc.start, tc.end, got, want)
 			}
 		})
@@ -192,7 +192,7 @@ func TestAudioPlaybackAcrossLastTimedWord(t *testing.T) {
 		SourceRanges: []SourceRange{{PartKey: "title", Start: 0, End: 4}, {PartKey: "body-1", Start: 5, End: 20}},
 	}}
 	want := TemporalAnchor{Unit: TemporalUnit, StartMS: 200, EndMS: 6200}
-	if got := transcript.audioAnchor(packed); got == nil || *got != want {
+	if got := transcript.audioAnchor(packed, true); got == nil || *got != want {
 		t.Fatalf("playback window for packed title and transcript: got %+v, want %+v", got, want)
 	}
 }
