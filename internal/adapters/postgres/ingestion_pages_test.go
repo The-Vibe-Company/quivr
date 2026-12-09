@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/internal/quarantine"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type pageIngestor struct {
@@ -332,4 +336,108 @@ CREATE TRIGGER refuse_page_cleanup BEFORE DELETE ON ingestion_pages FOR EACH ROW
 		t.Fatalf("dead Version retained pages/completions=%d err=%v", retained, err)
 	}
 
+}
+
+// TestSaveIngestionPageFoldsGuardAndInsert owns the page write shape: one
+// statement guards, inserts and reports whether the caller's page is the
+// answer, so only a losing race reads the winner back.
+func TestSaveIngestionPageFoldsGuardAndInsert(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	recorder := &statementRecorder{}
+	cfg := postgres.AdapterPoolConfig(t, ctx)
+	cfg.ConnConfig.Tracer = recorder
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	org := fmt.Sprintf("adapter-ingestion-pages-%d", time.Now().UnixNano())
+	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
+	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "c", Name: "Pages"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stores := contentStores(pool)
+	contents := content.Service{Submissions: stores, Receipts: stores, RecordStore: stores, Versions: stores, Materialization: stores, Baseline: stores, Embeddings: stores, Blobs: &objectMemory{objects: map[string][]byte{}}}
+	receipt, err := contents.Accept(ctx, scope, content.Command{Key: "one", Source: content.Source{CorpusID: c.ID, Namespace: "docs", RecordKey: "one"}, Content: content.Text{Kind: "text", Text: "abcdef"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = contents.Materialize(ctx, org, receipt.ID); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err = stores.Receipt(ctx, org, receipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := contents.Version(ctx, scope, receipt.RecordID, receipt.VersionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.ProjectionStore{Pool: pool}
+	const recipe, spaces = "plugin:adapter@1", "adapter-space"
+	first := content.IngestionPage{Segments: json.RawMessage(`[{"start":0,"end":2}]`), Next: json.RawMessage(`2`)}
+	other := content.IngestionPage{Segments: json.RawMessage(`[{"start":2,"end":4}]`), Next: json.RawMessage(`4`)}
+	statements := func(needle string) int {
+		t.Helper()
+		n := 0
+		for _, s := range recorder.snapshot() {
+			if strings.Contains(normalizedSQL(s), needle) {
+				n++
+			}
+		}
+		return n
+	}
+	samePage := func(got, want content.IngestionPage) bool {
+		var gotSegments, wantSegments, gotNext, wantNext any
+		if json.Unmarshal(got.Segments, &gotSegments) != nil || json.Unmarshal(want.Segments, &wantSegments) != nil || !reflect.DeepEqual(gotSegments, wantSegments) {
+			return false
+		}
+		if len(got.Next) == 0 || len(want.Next) == 0 {
+			return len(got.Next) == len(want.Next)
+		}
+		return json.Unmarshal(got.Next, &gotNext) == nil && json.Unmarshal(want.Next, &wantNext) == nil && reflect.DeepEqual(gotNext, wantNext)
+	}
+
+	recorder.reset()
+	got, err := store.SaveIngestionPage(ctx, org, v.ID, recipe, spaces, 0, first)
+	if err != nil || !samePage(got, first) {
+		t.Fatalf("first page save: got=%+v err=%v", got, err)
+	}
+	if n := statements("select segments,next_cursor from ingestion_pages"); n != 0 {
+		t.Fatalf("first insert read the winner back %d times, want 0", n)
+	}
+	if n := statements("insert into ingestion_pages"); n != 1 {
+		t.Fatalf("first insert issued %d page statements, want one folded write", n)
+	}
+
+	// A losing caller must read the committed winner instead of its own page.
+	recorder.reset()
+	got, err = store.SaveIngestionPage(ctx, org, v.ID, recipe, spaces, 0, other)
+	if err != nil || !samePage(got, first) {
+		t.Fatalf("conflicting page save: got=%+v err=%v want first page", got, err)
+	}
+	if n := statements("select segments,next_cursor from ingestion_pages"); n != 1 {
+		t.Fatalf("conflicting save read the winner %d times, want 1", n)
+	}
+
+	// A completed namespace answers with the caller's page and never reads the
+	// stored row, even when the two differ.
+	if _, err = pool.Exec(ctx, `INSERT INTO ingestion_page_completions(organization,version_id,recipe,spaces_key) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, org, v.ID, recipe, spaces); err != nil {
+		t.Fatal(err)
+	}
+	recorder.reset()
+	got, err = store.SaveIngestionPage(ctx, org, v.ID, recipe, spaces, 0, other)
+	if err != nil || !samePage(got, other) {
+		t.Fatalf("finished page save returned the stored row: got=%+v err=%v", got, err)
+	}
+	if n := statements("select segments,next_cursor from ingestion_pages"); n != 0 {
+		t.Fatalf("finished save read the winner %d times, want 0", n)
+	}
+	var pages int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM ingestion_pages WHERE organization=$1 AND version_id=$2 AND recipe=$3 AND spaces_key=$4`, org, v.ID, recipe, spaces).Scan(&pages); err != nil || pages != 1 {
+		t.Fatalf("finished save changed stored pages=%d err=%v", pages, err)
+	}
 }
