@@ -21,6 +21,9 @@
 const MATCH_PAGES = 10; // 1,000 Matches per alert at most, counted and shown
 const SHOWN = 30; // newest caught articles returned by an alert's page
 const PARALLEL = 6;
+// Saved Query Versions are immutable, but edits create new ones: keep the
+// most recently used around this many, so the cache cannot grow forever.
+const QUERIES_MAX = 512;
 // Bounds of a described alert's description, as in the plugin's schema.
 const DESCRIPTION = { min: 3, max: 1000 };
 // Source Namespaces a described alert may be limited to, as in the plugin's schema.
@@ -30,13 +33,26 @@ const ACTION = /^\/demo\/alerts\/([\w-]+)(?:\/(pause|resume|edit|delete))?$/;
 // Each article of a described preview is one paid classifier call: fewer of them.
 const PREVIEW = { keywords: 50, described: 20 };
 const PREVIEW_SHOWN = 3; // caught articles a preview shows
+// A core 5xx is answered as one clean structured error, never its raw body.
+const unavailable = () => ({
+  status: 503,
+  data: {
+    code: "demo_unavailable",
+    message: "Le suivi est momentanément indisponible. Réessayez.",
+    retryable: true,
+  },
+});
+const clean = (response) =>
+  response && response.status >= 500 && response.status !== 504
+    ? unavailable()
+    : response;
 
-async function mapLimit(items, limit, fn) {
+async function mapLimit(items, limit, fn, signal) {
   const out = new Array(items.length);
   let next = 0;
   await Promise.all(
     Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (next < items.length) {
+      while (next < items.length && !signal?.aborted) {
         const i = next++;
         out[i] = await fn(items[i]);
       }
@@ -86,6 +102,7 @@ export function alertRoutes({
   owner,
   registry,
   described = false,
+  queriesMax = QUERIES_MAX,
 }) {
   // Without a setting, the alerts plugin version this repository ships: a pin
   // the core does not serve refuses every alert as unsupported_evaluator.
@@ -97,6 +114,13 @@ export function alertRoutes({
   };
   // Saved Query Versions are immutable. Record reads share the facade cache.
   const queries = new Map();
+  function remember(version, data) {
+    // Most recently used last; evict the oldest beyond the cap.
+    queries.delete(version);
+    const cap = Math.max(0, queriesMax);
+    if (cap > 0) queries.set(version, data);
+    while (queries.size > cap) queries.delete(queries.keys().next().value);
+  }
 
   const key = (body) => {
     const value = body?.idempotency_key;
@@ -174,12 +198,16 @@ export function alertRoutes({
   async function queryVersion(sub) {
     const { saved_query_id: id, saved_query_version_id: version } =
       sub.current_version;
-    if (queries.has(version)) return queries.get(version);
+    if (queries.has(version)) {
+      const cached = queries.get(version);
+      remember(version, cached);
+      return cached;
+    }
     const response = await upstream(
       `/v0/saved-queries/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`,
     );
     if (response.status !== 200) return response;
-    queries.set(version, response.data);
+    remember(version, response.data);
     return response.data;
   }
 
@@ -265,8 +293,21 @@ export function alertRoutes({
     }, undefined, signal);
 
     // Older engines and incomplete/oversized replies use the individual reads.
+    // A Record and its Version are independent, so read them together: a
+    // missing Record never waits on a Version read it does not need, and a
+    // present one pays one round instead of two.
     await mapLimit(wanted.filter((entry) => !rows.has(entry)), PARALLEL, async (entry) => {
       const path = `/v0/records/${encodeURIComponent(entry.record_id)}`;
+      const versionRead = upstream(
+        `${path}/versions/${encodeURIComponent(entry.version_id)}`,
+        "GET",
+        undefined,
+        8000,
+        signal,
+      ).then(
+        (response) => ({ response }),
+        (error) => ({ error }),
+      );
       const record = await upstream(path, "GET", undefined, 8000, signal);
       signal.throwIfAborted();
       if (record.status >= 500 || record.status === 401) throw record;
@@ -274,13 +315,15 @@ export function alertRoutes({
         accept(entry);
         return;
       }
-      const version = await upstream(`${path}/versions/${encodeURIComponent(entry.version_id)}`, "GET", undefined, 8000, signal);
+      const version = await versionRead;
+      if (version.error) throw version.error;
       signal.throwIfAborted();
-      if (version.status >= 500 || version.status === 401) throw version;
-      if (version.status === 200) accept(entry, record.data, version.data);
+      const answer = version.response;
+      if (answer.status >= 500 || answer.status === 401) throw answer;
+      if (answer.status === 200) accept(entry, record.data, answer.data);
       else records.dropRecord(entry.record_id);
       if (!rows.has(entry)) rows.set(entry, { source: record.data.source });
-    });
+    }, signal);
     signal.throwIfAborted();
     return shown.map((match, i) => article(match, rows.get(wanted[i])));
   }
@@ -478,6 +521,8 @@ export function alertRoutes({
         "POST",
         { idempotency_key: `demo-alert-delete-query:${idem}` },
       );
+      const version = sub.current_version.saved_query_version_id;
+      if (version) queries.delete(version);
       await registry.remove([id]);
       return { status: 200, data: { alert_id: id, deleted: true } };
     } else {
@@ -611,24 +656,22 @@ export function alertRoutes({
   /** The response for an alerts route, or undefined when the path is not one. */
   async function route(req, path, corpus) {
     if (path !== "/demo/alerts" && !path.startsWith("/demo/alerts/")) return;
+    let response;
     try {
-      if (path === "/demo/alerts")
-        return req.method === "GET"
-          ? await sharedList(corpus)
-          : req.method === "POST"
-            ? await changing(() => create(req, corpus))
-            : undefined;
-      if (path === "/demo/alerts/preview")
-        return req.method === "POST" ? await preview(req, corpus) : undefined;
-      const match = path.match(ACTION);
-      if (!match) return;
-      if (!match[2])
-        return req.method === "GET"
-          ? await detail(match[1], corpus)
-          : undefined;
-      return req.method === "POST"
-        ? await changing(() => act(req, match[1], match[2], corpus))
-        : undefined;
+      if (path === "/demo/alerts") {
+        if (req.method === "GET") response = await sharedList(corpus);
+        else if (req.method === "POST")
+          response = await changing(() => create(req, corpus));
+      } else if (path === "/demo/alerts/preview") {
+        if (req.method === "POST") response = await preview(req, corpus);
+      } else {
+        const match = path.match(ACTION);
+        if (!match) return;
+        if (!match[2]) {
+          if (req.method === "GET") response = await detail(match[1], corpus);
+        } else if (req.method === "POST")
+          response = await changing(() => act(req, match[1], match[2], corpus));
+      }
     } catch (error) {
       if (path === "/demo/alerts/preview" && error?.name === "TimeoutError")
         return {
@@ -639,11 +682,13 @@ export function alertRoutes({
             retryable: true,
           },
         };
-      // A core answer thrown out of a loop is relayed as is.
+      // A core answer thrown out of a loop is relayed as is; a 5xx becomes a
+      // clean structured error.
       if (error && typeof error.status === "number" && "data" in error)
-        return error;
+        return clean(error);
       throw error;
     }
+    return clean(response);
   }
   route.matched = matched;
   return route;

@@ -513,3 +513,54 @@ test("past days are reread less often than today, and history is capped", async 
   const dayReads = failing.calls.filter((c) => c.includes("accepted_after"));
   assert.ok(dayReads.length < 10, `${dayReads.length} day reads after the failure`);
 });
+
+test("a core 5xx on a rollup is a clean structured error, and the next read retries", async () => {
+  let now = 0;
+  let calls = 0;
+  const paths = [];
+  const upstream = async (path) => {
+    calls++;
+    paths.push(path);
+    if (calls === 1)
+      return { status: 500, data: { code: "internal", message: "upstream detail" } };
+    return { status: 200, data: { window: "1h", items: [] } };
+  };
+  const admin = createAdmin({ upstream, corpus: "demo", clock: () => now });
+  const url = new URL("http://demo/demo/admin/stats/plugins?window=1h");
+  await assert.rejects(admin.stats("plugins", url), { status: 503 });
+  now = 1000;
+  const recovered = await admin.stats("plugins", url);
+  assert.equal(recovered.status, 200);
+  assert.equal(calls, 2, "a failed rollup is not kept for the whole stats window");
+  assert.deepEqual(paths, [
+    "/v0/admin/stats/plugins?window=1h",
+    "/v0/admin/stats/plugins?window=1h",
+  ]);
+});
+
+test("closing the admin view releases the change-feed watcher and pending timers", async () => {
+  let watcher;
+  let unfollowed = 0;
+  const upstream = async (path) => {
+    if (path.startsWith("/v0/admin/documents"))
+      return { status: 200, data: { items: [] } };
+    return { status: 200, data: { window: "1h", items: [] } };
+  };
+  const admin = createAdmin({
+    upstream,
+    corpus: "demo",
+    clock: () => Date.parse("2026-09-30T12:00:00Z"),
+    follow: (subscribe) => {
+      watcher = subscribe;
+      return () => {
+        unfollowed++;
+      };
+    },
+  });
+  await admin.snapshot();
+  assert.equal(typeof watcher, "function");
+  watcher("stopped");
+  assert.equal(unfollowed, 1, "the feed watcher is removed when the view closes");
+  watcher("stopped");
+  assert.equal(unfollowed, 1, "closing twice does not remove it twice");
+});
