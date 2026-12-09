@@ -42,7 +42,8 @@ export const CaughtItem = memo(function CaughtItem({
   arrived?: string;
   connectorId?: string;
   now: number;
-  onOpen: () => void;
+  /** Called with the article's record and version; kept stable so the memoized row skips re-rendering. */
+  onOpen: (record: string, version: string) => void;
 }) {
   const tip = useId();
   const title = article.title || (article.available ? "Sans titre" : "Article retiré");
@@ -64,7 +65,7 @@ export const CaughtItem = memo(function CaughtItem({
       <SourceLogo namespace={article.source} connectorId={connectorId} size="small" />
       <div className="caught-body">
         {article.available ? (
-          <button type="button" className="caught-title" title={title} aria-current={open || undefined} onClick={onOpen}>
+          <button type="button" className="caught-title" title={title} aria-current={open || undefined} onClick={() => onOpen(article.record_id, article.version_id)}>
             {title}
           </button>
         ) : (
