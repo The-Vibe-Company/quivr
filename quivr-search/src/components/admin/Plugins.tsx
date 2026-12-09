@@ -3,7 +3,7 @@
 // calls per minute, p95 and error rate over the chosen window, an error-rate
 // sparkline and its last error. A row opens on the detail per operation and
 // what the error means; connector plugins list the sources they collect.
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   CaretDown,
   CheckCircle,
@@ -16,7 +16,7 @@ import { useActivePlugins } from "./activePlugins";
 import "../../health.css";
 import { HealthBadge, displayState } from "../connectors/HealthBadge";
 import { groupSources } from "../../lib/connectors";
-import { useAdminStats, type StatsWindow } from "../../lib/adminStats";
+import { useAdminStats, type StatsKinds, type StatsWindow } from "../../lib/adminStats";
 import { duration, short } from "../../lib/admin";
 import { useConnectorList } from "../../lib/workspace";
 import { longTime } from "../../lib/format";
@@ -53,13 +53,26 @@ const perMinute = (n: number) =>
       ? "< 0,1"
       : n.toLocaleString("fr-FR", { maximumFractionDigits: n < 10 ? 1 : 0 });
 
-export function Plugins({ onUnauthorized, bare }: SectionProps) {
+export function Plugins({
+  onUnauthorized,
+  bare,
+  connectors,
+}: SectionProps & {
+  /** The sources the page already reads; read here only when omitted. */
+  connectors?: Connector[];
+}) {
   const [window, setWindow] = useState<StatsWindow>("1h");
   const [open, setOpen] = useState<string | null>(null);
   const active = useActivePlugins(onUnauthorized);
   const stats = useAdminStats("plugins", window, onUnauthorized);
-  const hour = useAdminStats("plugins", "1h", onUnauthorized);
-  const sources = useConnectorList(onUnauthorized);
+  // The last hour judges each plugin's state; over 1 h it is `stats` itself,
+  // so a second poll of the same numbers runs only for another window.
+  const [hourData, setHourData] = useState<PluginStats | null>(null);
+  useEffect(() => {
+    if (stats.data?.window === "1h") setHourData(stats.data);
+  }, [stats.data]);
+  const own = useConnectorList(onUnauthorized, connectors === undefined);
+  const sourceList = connectors ?? own.connectors;
   const status =
     active.status !== "ready"
       ? active.status
@@ -69,7 +82,7 @@ export function Plugins({ onUnauthorized, bare }: SectionProps) {
   const rows = pluginRows(
     active.items || [],
     stats.data,
-    hour.data || (window === "1h" ? stats.data : null),
+    stats.data?.window === "1h" ? stats.data : hourData,
   ).sort(byConcern);
   const counts = rows.reduce<Record<PluginState, number>>(
     (c, r) => ({ ...c, [r.state]: c[r.state] + 1 }),
@@ -77,71 +90,93 @@ export function Plugins({ onUnauthorized, bare }: SectionProps) {
   );
   const troubled = counts.down + counts.degraded;
   return (
-    <AdminSection
-      id="plugins"
-      title="Plugins"
-      bare={bare}
-      status={status}
-      error={active.status !== "ready" ? active.error : stats.error}
-      onRetry={active.status !== "ready" ? active.reload : stats.reload}
-      aside={
-        <>
-          {rows.length > 0 && (
-            <span
-              className="list-count"
-              data-tone={troubled ? "warn" : "ok"}
-              role="status"
-            >
-              {troubled
-                ? `${troubled} à surveiller sur ${rows.length}`
-                : `${rows.length} plugin${rows.length > 1 ? "s" : ""}, aucun problème`}
-            </span>
-          )}
-          <WindowPicker
-            value={window}
-            onChange={setWindow}
-            label="Période des plugins"
-          />
-        </>
-      }
-    >
-      {rows.length === 0 ? (
-        <p className="plug-empty">
-          Aucun plugin actif : ce déploiement n’en déclare aucun, et aucun appel
-          n’a été compté sur la période.
-        </p>
-      ) : (
-        <>
-          <div className="plug-columns" aria-hidden="true">
-            <span>Plugin</span>
-            <span className="num">Appels / min</span>
-            <span className="num">p95</span>
-            <span className="num">Erreurs</span>
-            <span>Évolution</span>
-            <span>Dernière erreur</span>
-          </div>
-          <ul
-            className="plug-list"
-            aria-label="Plugins"
-            data-refreshing={stats.status === "loading" ? "" : undefined}
-          >
-            {rows.map((row) => (
-              <PluginLine
-                key={row.plugin_id}
-                row={row}
-                window={stats.data?.window ?? window}
-                sources={sourcesOf(row, sources.connectors)}
-                open={open === row.plugin_id}
-                onToggle={() =>
-                  setOpen((o) => (o === row.plugin_id ? null : row.plugin_id))
-                }
-              />
-            ))}
-          </ul>
-        </>
+    <>
+      {window !== "1h" && (
+        <HourStats onUnauthorized={onUnauthorized} onData={setHourData} />
       )}
-    </AdminSection>
+      <AdminSection
+        id="plugins"
+        title="Plugins"
+        bare={bare}
+        status={status}
+        error={active.status !== "ready" ? active.error : stats.error}
+        onRetry={active.status !== "ready" ? active.reload : stats.reload}
+        aside={
+          <>
+            {rows.length > 0 && (
+              <span
+                className="list-count"
+                data-tone={troubled ? "warn" : "ok"}
+                role="status"
+              >
+                {troubled
+                  ? `${troubled} à surveiller sur ${rows.length}`
+                  : `${rows.length} plugin${rows.length > 1 ? "s" : ""}, aucun problème`}
+              </span>
+            )}
+            <WindowPicker
+              value={window}
+              onChange={setWindow}
+              label="Période des plugins"
+            />
+          </>
+        }
+      >
+        {rows.length === 0 ? (
+          <p className="plug-empty">
+            Aucun plugin actif : ce déploiement n’en déclare aucun, et aucun appel
+            n’a été compté sur la période.
+          </p>
+        ) : (
+          <>
+            <div className="plug-columns" aria-hidden="true">
+              <span>Plugin</span>
+              <span className="num">Appels / min</span>
+              <span className="num">p95</span>
+              <span className="num">Erreurs</span>
+              <span>Évolution</span>
+              <span>Dernière erreur</span>
+            </div>
+            <ul
+              className="plug-list"
+              aria-label="Plugins"
+              data-refreshing={stats.status === "loading" ? "" : undefined}
+            >
+              {rows.map((row) => (
+                <PluginLine
+                  key={row.plugin_id}
+                  row={row}
+                  window={stats.data?.window ?? window}
+                  sources={sourcesOf(row, sourceList)}
+                  open={open === row.plugin_id}
+                  onToggle={() =>
+                    setOpen((o) => (o === row.plugin_id ? null : row.plugin_id))
+                  }
+                />
+              ))}
+            </ul>
+          </>
+        )}
+      </AdminSection>
+    </>
   );
+}
+
+type PluginStats = StatsKinds["plugins"];
+
+/** Polls the last hour's plugin numbers while another window is shown. */
+function HourStats({
+  onUnauthorized,
+  onData,
+}: {
+  onUnauthorized: () => void;
+  onData: (data: PluginStats | null) => void;
+}) {
+  const { data } = useAdminStats("plugins", "1h", onUnauthorized);
+  useEffect(() => {
+    if (data) onData(data);
+  }, [data, onData]);
+  return null;
 }
 
 /** The demo corpus's sources a connector plugin collects, by kind. */
