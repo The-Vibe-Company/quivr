@@ -99,34 +99,111 @@ func BenchmarkHydrateProjectedMedia(b *testing.B) {
 	}
 	f, reader, projected, want, m := projectedMediaFixture(b, rtt)
 	b.Run("K10", func(b *testing.B) {
-		if got, err := reader.Hydrate(b.Context(), f.scope, projected); err != nil || !reflect.DeepEqual(want, got) {
-			b.Fatalf("projected hydration diverged from canonical for %d candidates: %v", len(want), err)
-		}
-		samples := make([]time.Duration, b.N)
-		m.exchanges.Store(0)
-		m.gets.Store(0)
-		b.ResetTimer()
-		for i := range samples {
-			start := time.Now()
-			got, err := reader.Hydrate(b.Context(), f.scope, projected)
-			samples[i] = time.Since(start)
-			if err != nil || len(got) != len(want) {
-				b.Fatalf("hydration returned %d/%d hits: %v", len(got), len(want), err)
-			}
-		}
-		b.StopTimer()
-		slices.Sort(samples)
-		b.ReportMetric(float64(samples[(len(samples)+1)/2-1].Nanoseconds())/1000, "p50_us")
-		b.ReportMetric(float64(samples[(95*len(samples)+99)/100-1].Nanoseconds())/1000, "p95_us")
-		b.ReportMetric(float64(m.exchanges.Load())/float64(b.N), "pg_exchange/op")
-		b.ReportMetric(float64(m.gets.Load())/float64(b.N), "blob_get/op")
+		benchmarkProjectedMedia(b, f, reader, projected, want, m)
 	})
+	compactProjectedMetadata(b, f, reader, projected, want)
+	for _, mode := range []string{"K10Compacted", "K10Mixed"} {
+		b.Run(mode, func(b *testing.B) {
+			if mode == "K10Mixed" {
+				projected[2].Text = "unverified projection text"
+			}
+			benchmarkProjectedMedia(b, f, reader, projected, want, m)
+		})
+	}
+}
+
+func benchmarkProjectedMedia(b *testing.B, f leadFixture, reader content.Service, projected []content.Candidate, want map[int]content.Hydrated, m *hydrationReplayTimer) {
+	b.Helper()
+	if got, err := reader.Hydrate(b.Context(), f.scope, projected); err != nil || !reflect.DeepEqual(want, got) {
+		b.Fatalf("projected hydration diverged from canonical for %d candidates: %v", len(want), err)
+	}
+	samples := make([]time.Duration, b.N)
+	m.exchanges.Store(0)
+	m.gets.Store(0)
+	b.ResetTimer()
+	for i := range samples {
+		start := time.Now()
+		got, err := reader.Hydrate(b.Context(), f.scope, projected)
+		samples[i] = time.Since(start)
+		if err != nil || len(got) != len(want) {
+			b.Fatalf("hydration returned %d/%d hits: %v", len(got), len(want), err)
+		}
+	}
+	b.StopTimer()
+	slices.Sort(samples)
+	b.ReportMetric(float64(samples[(len(samples)+1)/2-1].Nanoseconds())/1000, "p50_us")
+	b.ReportMetric(float64(samples[(95*len(samples)+99)/100-1].Nanoseconds())/1000, "p95_us")
+	b.ReportMetric(float64(m.exchanges.Load())/float64(b.N), "pg_exchange/op")
+	b.ReportMetric(float64(m.gets.Load())/float64(b.N), "blob_get/op")
+}
+
+func compactProjectedMetadata(tb testing.TB, f leadFixture, reader content.Service, projected []content.Candidate, want map[int]content.Hydrated) {
+	tb.Helper()
+	ctx := tb.Context()
+	pool := reader.Baseline.(postgres.ProjectionStore).Pool
+	blob, err := f.objects.Put(ctx, f.org, []byte(`{"quivr.metadata":{"data":{"language":"en"}}}`))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length)
+ VALUES($1,'compacted-metadata',$2,$3,$4)`, f.org, blob.Key, blob.SHA256, blob.Size); err != nil {
+		tb.Fatal(err)
+	}
+	for _, i := range []int{0, 6} {
+		updated, err := pool.Exec(ctx, `UPDATE record_versions SET extensions='{}',extensions_blob_id='compacted-metadata'
+ WHERE (organization,id)=($1,$2)`, f.org, projected[i].VersionID)
+		if err != nil || updated.RowsAffected() != 1 {
+			tb.Fatalf("compact metadata for candidate %d: %v, %v", i, updated, err)
+		}
+		h := want[i]
+		h.CommonMetadata = []byte(`{"language":"en"}`)
+		want[i] = h
+	}
 }
 
 // Exercise the bounded PostgreSQL path with cold objects and the same
 // candidate shape emitted by Weaviate without compactDisplayPayload.
 func TestProjectedMediaHydration(t *testing.T) {
 	parallelAdapterTest(t)
+	t.Run("compacted text and image metadata", func(t *testing.T) {
+		f, reader, projected, want, m := projectedMediaFixture(t, 0)
+		compactProjectedMetadata(t, f, reader, projected, want)
+		for _, tc := range []struct {
+			name     string
+			lookups  int64
+			coldGets int64
+			tampered bool
+		}{
+			{name: "verified", lookups: 1, coldGets: 1},
+			{name: "mixed fallback", lookups: 2, coldGets: 2, tampered: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cs := slices.Clone(projected)
+				if tc.tampered {
+					cs[2].Text = "unverified projection text"
+				}
+				reader := reader
+				reader.BlobCache = content.NewHydrationBlobCache(1 << 20)
+				for _, cold := range []bool{true, false} {
+					var gets, rechecks int64
+					if cold {
+						gets, rechecks = tc.coldGets, 1
+					}
+					m.exchanges.Store(0)
+					m.gets.Store(0)
+					m.rechecks.Store(0)
+					got, err := reader.Hydrate(t.Context(), f.scope, cs)
+					if err != nil || !reflect.DeepEqual(got, want) {
+						t.Fatalf("cold=%t: hydrated %d/%d canonical hits: %v", cold, len(got), len(want), err)
+					}
+					if pg, blobs, checks := m.exchanges.Load(), m.gets.Load(), m.rechecks.Load(); pg != tc.lookups+rechecks || blobs != gets || checks != rechecks {
+						t.Fatalf("cold=%t: %d SQL exchanges, %d Blob GETs, %d rechecks; want %d, %d, %d",
+							cold, pg, blobs, checks, tc.lookups+rechecks, gets, rechecks)
+					}
+				}
+			})
+		}
+	})
 	f, reader, projected, want, m := projectedMediaFixture(t, 0)
 	t.Run("audio and transcript timestamps", func(t *testing.T) {
 		c := projected[1]
