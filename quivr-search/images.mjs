@@ -13,6 +13,21 @@ const MAX_CORPORA = 16;
 const QUERY_CHARS = 500;
 const HYDRATE_CONCURRENCY = 6;
 const NO_MODALITY_TTL_MS = 30_000;
+// How long past its TTL a modality rejection still leaves its corpus out of a
+// mixed search while one background probe re-checks it (as explore.mjs does):
+// an expired entry no longer costs a refused search and a per-corpus fan-out.
+const NO_MODALITY_STALE_MS = 10 * 60_000;
+// How long an engine that refused `?modality=image` on listings is read
+// through the metadata predicate instead, before the native filter is retried.
+const NATIVE_LIST_RETRY_MS = 10 * 60_000;
+// Gallery image totals: served fresh for a minute, then served stale for up
+// to ten while one background count refreshes them.
+const IMAGE_TOTAL_FRESH_MS = 60_000;
+const IMAGE_TOTAL_STALE_MS = 10 * 60_000;
+const MAX_IMAGE_TOTALS = 64;
+// Search hits shown without a caption warm their Versions in the background,
+// at most this many Records at once.
+const MAX_CAPTION_WARMS = 256;
 const BLOB_ID_RE = /^[A-Za-z0-9:._-]{1,128}$/;
 const IMAGE_SOURCE_TYPES = ["image", "photo"];
 
@@ -201,12 +216,70 @@ export function createImages({ upstream, readable, history, records: recordReads
   // Short-lived hint of corpora whose active generation rejects modality search
   // (used only to skip failing corpora on multi-corpus "Tous" requests).
   const noModalityUntil = new Map();
+  const modalityProbes = new Set();
+  // Image totals by the corpora counted. Every caller reaches this through
+  // resolveCorpora(), so a key only ever names corpora that caller may read.
+  const imageTotals = new Map();
+  const captionWarms = new Set();
+  let nativeListUnsupportedUntil = 0;
 
   function rememberNoModality(corpusId) {
+    noModalityUntil.delete(corpusId);
     noModalityUntil.set(corpusId, Date.now() + NO_MODALITY_TTL_MS);
     if (noModalityUntil.size > MAX_CORPORA * 4) {
       noModalityUntil.delete(noModalityUntil.keys().next().value);
     }
+  }
+
+  // Splits the corpora of a mixed image search into those to search and those
+  // a cached rejection leaves out. A rejection past its TTL but within
+  // NO_MODALITY_STALE_MS still leaves its corpus out while one background
+  // probe of that corpus alone refreshes or clears it. When stale rejections
+  // alone would leave nothing to search, the corpora are searched in line.
+  function splitModalityCache(ids, probeBody) {
+    const now = Date.now();
+    const candidates = [];
+    const skipped = [];
+    const stale = [];
+    for (const id of ids) {
+      const until = noModalityUntil.get(id);
+      if (until !== undefined && until > now) skipped.push(id);
+      else if (until !== undefined && until + NO_MODALITY_STALE_MS > now) stale.push(id);
+      else {
+        if (until !== undefined) noModalityUntil.delete(id);
+        candidates.push(id);
+      }
+    }
+    if (stale.length && candidates.length) {
+      for (const id of stale) revalidateModality(id, probeBody);
+      skipped.push(...stale);
+    } else {
+      for (const id of stale) {
+        noModalityUntil.delete(id);
+        candidates.push(id);
+      }
+    }
+    return { candidates, skipped };
+  }
+
+  // One probe at a time per corpus, detached from the browser request: the
+  // smallest image search of that corpus alone. A refusal is cached again; an
+  // answer, or a failure that says nothing of the filter, clears the entry.
+  function revalidateModality(id, probeBody) {
+    if (modalityProbes.has(id)) return;
+    modalityProbes.add(id);
+    const scope = recordReads.signal([id]);
+    (async () =>
+      upstream("/v0/search", "POST", { ...probeBody, corpus_ids: [id], limit: 1 }, 10000, scope))()
+      .then(
+        (response) => {
+          if (scope.aborted) return;
+          if (isCorpusCapabilityRejection(response)) rememberNoModality(id);
+          else noModalityUntil.delete(id);
+        },
+        () => noModalityUntil.delete(id),
+      )
+      .finally(() => modalityProbes.delete(id));
   }
 
   async function resolveCorpora(requested) {
@@ -406,6 +479,69 @@ export function createImages({ upstream, readable, history, records: recordReads
     return Number.isInteger(sum) ? sum : undefined;
   }
 
+  // The image total of some corpora, stale-while-revalidate. A miss counts
+  // once for every concurrent gallery load; a stale total is served at once
+  // while one detached count refreshes it. Failed counts are not cached.
+  function cachedImageTotal(call, countIds, signal) {
+    if (!countIds.length) return Promise.resolve(undefined);
+    const key = [...countIds].sort().join(",");
+    const now = Date.now();
+    const entry = imageTotals.get(key);
+    const refresh = (via, refreshSignal) => {
+      const pending = estimateImageTotal(via, countIds, refreshSignal).then((value) => {
+        const current = imageTotals.get(key);
+        if (current?.pending !== pending) return value;
+        if (value === undefined || refreshSignal.aborted) {
+          if (current.value === undefined) imageTotals.delete(key);
+          else current.pending = undefined;
+          return value;
+        }
+        imageTotals.delete(key);
+        imageTotals.set(key, { ids: countIds, value, at: Date.now() });
+        if (imageTotals.size > MAX_IMAGE_TOTALS)
+          imageTotals.delete(imageTotals.keys().next().value);
+        return value;
+      });
+      imageTotals.set(key, { ids: countIds, value: entry?.value, at: entry?.at ?? 0, pending });
+      return pending;
+    };
+    if (entry?.value !== undefined && now - entry.at < IMAGE_TOTAL_FRESH_MS)
+      return Promise.resolve(entry.value);
+    if (entry?.value !== undefined && now - entry.at < IMAGE_TOTAL_STALE_MS) {
+      if (!entry.pending) refresh(upstream, recordReads.signal(countIds));
+      return Promise.resolve(entry.value);
+    }
+    if (entry?.pending) return entry.pending;
+    return refresh(call, recordReads.signal(countIds, signal));
+  }
+
+  // Reads the Versions of search hits shown without a caption, detached from
+  // the request, so the next search or gallery load shows their canonical
+  // caption from the Version cache without one more read in its own path.
+  function warmCaptions(entries, ids) {
+    const wanted = entries.filter(
+      ({ record_id: id }) => !captionWarms.has(id) && captionWarms.size < MAX_CAPTION_WARMS,
+    );
+    if (!wanted.length) return;
+    for (const { record_id: id } of wanted) captionWarms.add(id);
+    const scope = recordReads.signal(ids);
+    (async () => {
+      const { absent, forbidden } = await prefetch(upstream, wanted, scope);
+      const rest = wanted.filter(
+        ({ record_id: id, version_id: vid }) =>
+          !absent.has(id) && !forbidden.has(id) && !recordReads.getVersion(id, vid),
+      );
+      for (const { record_id: id, version_id: vid } of rest) {
+        if (scope.aborted) break;
+        await fetchVersion(upstream, id, vid, scope);
+      }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        for (const { record_id: id } of wanted) captionWarms.delete(id);
+      });
+  }
+
   async function scanUnfilteredImages(
     call,
     corpusIds,
@@ -519,7 +655,11 @@ export function createImages({ upstream, readable, history, records: recordReads
 
   return {
     dropCorpora(ids) {
-      for (const id of ids) noModalityUntil.delete(id);
+      const dropped = new Set(ids);
+      for (const id of dropped) noModalityUntil.delete(id);
+      for (const [key, entry] of imageTotals) {
+        if (entry.ids.some((id) => dropped.has(id))) imageTotals.delete(key);
+      }
     },
     /** GET /demo/images/feed?corpora=...&limit=60 */
     async feed(params, signal) {
@@ -556,7 +696,33 @@ export function createImages({ upstream, readable, history, records: recordReads
         return `/v0/records?${filteredQuery}`;
       };
 
-      const response = await timed.call(
+      // The native image filter (as explore.mjs lists) reads the passage
+      // index, so one huge text corpus no longer turns the gallery into a
+      // filter_too_broad fan-out. Any refusal falls back to the metadata
+      // predicate below; an engine that does not know the parameter at all
+      // (422 invalid_query, pre-0.23) is read that way for a while.
+      let response;
+      if (Date.now() >= nativeListUnsupportedUntil) {
+        const nativeQuery = new URLSearchParams({
+          corpus_ids: ids.join(","),
+          order: "accepted_at_desc",
+          limit: String(limit),
+          modality: "image",
+        });
+        const native = await timed
+          .call(`/v0/records?${nativeQuery}`, "GET", undefined, 8000, signal)
+          .catch((err) => {
+            if (signal?.aborted) throw err;
+            return null;
+          });
+        if (native?.status === 200) response = native;
+        else if (
+          native?.status === 422 &&
+          String(native.data?.code || "").toLowerCase() === "invalid_query"
+        )
+          nativeListUnsupportedUntil = Date.now() + NATIVE_LIST_RETRY_MS;
+      }
+      response ||= await timed.call(
         makeFilteredPath(ids),
         "GET",
         undefined,
@@ -675,7 +841,26 @@ export function createImages({ upstream, readable, history, records: recordReads
         throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
       }
 
-      const primaryItems = await hydrateRecords(timed.call, records, signal);
+      // Count only corpora the image listing actually returned so huge
+      // text-only corpora never trigger a 3s facets timeout on every gallery
+      // load. The count runs beside hydration instead of after it.
+      const listedCorpora = [
+        ...new Set(
+          records
+            .map((r) => r?.source?.corpus_id)
+            .filter((id) => typeof id === "string" && ids.includes(id)),
+        ),
+      ];
+      const countIds = listedCorpora.length
+        ? listedCorpora.filter((id) => hasMoreIds.includes(id))
+        : hasMoreIds;
+      const totalPromise = hasMoreIds.length
+        ? cachedImageTotal(timed.call, countIds.length ? countIds : listedCorpora, signal)
+        : Promise.resolve(undefined);
+      const [primaryItems, estimated] = await Promise.all([
+        hydrateRecords(timed.call, records, signal),
+        totalPromise,
+      ]);
       const excludedItems = excluded.length
         ? await scanUnfilteredImages(timed.call, excluded, limit, signal, {
             maxPages: primaryItems.length >= limit ? 2 : MAX_FALLBACK_PAGES,
@@ -719,24 +904,9 @@ export function createImages({ upstream, readable, history, records: recordReads
 
       const items = merged.slice(0, limit);
       let total = merged.length;
-      if (hasMoreIds.length) {
-        // Count only corpora that actually returned images so huge text-only corpora
-        // never trigger a 3s facets timeout on every gallery load.
-        const matchedCorpora = [
-          ...new Set(primaryItems.map((i) => i.corpus_id).filter(Boolean)),
-        ];
-        const countIds = matchedCorpora.length
-          ? matchedCorpora.filter((id) => hasMoreIds.includes(id))
-          : hasMoreIds;
-        const estimated = await estimateImageTotal(
-          timed.call,
-          countIds.length ? countIds : matchedCorpora,
-          signal,
-        );
-        if (estimated !== undefined) {
-          const combined = estimated + excludedItems.length;
-          if (combined >= total) total = combined;
-        }
+      if (estimated !== undefined) {
+        const combined = estimated + excludedItems.length;
+        if (combined >= total) total = combined;
       }
 
       return {
@@ -823,9 +993,7 @@ export function createImages({ upstream, readable, history, records: recordReads
       // corpora still return visual hits without failing on pre-0.23 corpora.
       async function runPrimarySearch() {
         if (ids.length > 1) {
-          const now = Date.now();
-          const candidates = ids.filter((id) => (noModalityUntil.get(id) ?? 0) <= now);
-          const skipped = ids.filter((id) => (noModalityUntil.get(id) ?? 0) > now);
+          const { candidates, skipped } = splitModalityCache(ids, buildPrimaryBody([]));
           if (candidates.length > 0 && skipped.length > 0) {
             const fast = await timed.call(
               "/v0/search",
@@ -1043,6 +1211,7 @@ export function createImages({ upstream, readable, history, records: recordReads
 
       const enriched = new Array(hits.length);
       const pending = [];
+      const uncaptioned = [];
       for (let index = 0; index < hits.length; index++) {
         const hit = hits[index];
         const hitMedia = normalizeMedia(hit.media);
@@ -1061,15 +1230,24 @@ export function createImages({ upstream, readable, history, records: recordReads
         const rank = finiteNumber(hit.rank) ?? index + 1;
         const explanation = nonEmpty(hit.explanation);
 
-        // A match excerpt can come from any Part. Use an explicit caption
-        // here, or read the full Version to find the canonical caption.
-        if (hitMedia && hitHeadline && hitCorpus && hitCaption && hitCaption !== hitHeadline) {
+        // A match excerpt can come from any Part, so only an explicit caption
+        // is shown from the hit. A hit without one is still shown at once when
+        // it carries its media, headline and corpus: its canonical caption is
+        // read from a Version already cached, or else warmed in the background
+        // for the next search instead of costing this one a Version read.
+        const hasCaption = Boolean(hitCaption) && hitCaption !== hitHeadline;
+        const cachedVersion = hit.version_id
+          ? recordReads.getVersion(hit.record_id, hit.version_id)
+          : undefined;
+        if (hitMedia && hitHeadline && hitCorpus && (hasCaption || !cachedVersion)) {
+          if (!hasCaption && hit.version_id)
+            uncaptioned.push({ record_id: hit.record_id, version_id: hit.version_id, hasSource: true });
           enriched[index] = {
             record_id: hit.record_id,
             version_id: hit.version_id,
             corpus_id: hitCorpus,
             headline: hitHeadline,
-            caption: hitCaption,
+            caption: hasCaption ? hitCaption : "",
             source: sourceName,
             created_at: createdAt,
             media: hitMedia,
@@ -1237,6 +1415,7 @@ export function createImages({ upstream, readable, history, records: recordReads
         }
       }
       signal?.throwIfAborted();
+      if (uncaptioned.length) warmCaptions(uncaptioned, ids);
 
       const items = enriched.filter((item) => item && ids.includes(item.corpus_id)).slice(0, limit);
       const phases = parseServerTiming(response.serverTiming);
