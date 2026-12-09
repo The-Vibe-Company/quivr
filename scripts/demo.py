@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Run the browser demo against an isolated, real local core."""
 import argparse
+from contextlib import suppress
 import hashlib
 import json
 import os
+import platform
 import secrets
 import signal
 import subprocess
@@ -19,6 +21,74 @@ import gotest
 import subscription_plugin
 import verify_report
 from local import ROOT, Stack, port, run
+
+
+BROWSER_TEST_TIMEOUT = 420
+
+
+def ci_dependencies_installed():
+    # The Ubuntu x64 demo job runs npm ci in this checkout before verify.
+    # Local installs may have different npm options or hand-edited packages.
+    if not ci_dependencies.in_github_actions():
+        return False
+    if (platform.system(), platform.machine(), platform.libc_ver()[0]) != ('Linux', 'x86_64', 'glibc'):
+        return False
+    search = ROOT / 'quivr-search'
+    lock = search / 'package-lock.json'
+    installed_lock = search / 'node_modules/.package-lock.json'
+    try:
+        newest_input = max(path.stat().st_mtime_ns for path in (lock, search / 'package.json'))
+        if installed_lock.stat().st_mtime_ns < newest_input:
+            return False
+        expected = json.loads(lock.read_text())['packages']
+        installed = json.loads(installed_lock.read_text())['packages']
+    except (OSError, ValueError, KeyError):
+        return False
+
+    # npm omits other platforms' bindings from its hidden lockfile. Check the
+    # native bindings for this runner even though npm marks them as optional.
+    runner = {'os': 'linux', 'cpu': 'x64', 'libc': 'glibc'}
+    required = {
+        path for path, package in expected.items()
+        if path and (not package.get('optional')
+                     or all(value in package.get(field, [value]) for field, value in runner.items()))
+    }
+    fields = ('version', 'resolved', 'integrity')
+    return (
+        (search / 'node_modules/.bin/playwright').is_file()
+        and required <= installed.keys()
+        and all(path in expected and (search / path).is_dir()
+                and all(package.get(field) == expected[path].get(field) for field in fields)
+                for path, package in installed.items())
+    )
+
+
+def stop_browser_tests(tests):
+    # Playwright needs time to close Chromium, which runs in its own group.
+    with suppress(ProcessLookupError):
+        os.killpg(tests.pid, signal.SIGTERM)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                tests.poll()
+                os.killpg(tests.pid, 0)
+                time.sleep(.1)
+        finally:
+            os.killpg(tests.pid, signal.SIGKILL)
+
+
+def run_browser_tests(env, log):
+    command = ['npm', 'test', '--prefix', 'quivr-search', '--', '--reporter=list,json']
+    # Terminate npm and Playwright's workers together on timeout or interruption.
+    with subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=log,
+                          start_new_session=True) as tests:
+        try:
+            code = tests.wait(timeout=BROWSER_TEST_TIMEOUT)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            stop_browser_tests(tests)
+            raise
+        if code:
+            raise subprocess.CalledProcessError(code, command)
 
 
 def main():
@@ -43,7 +113,10 @@ def main():
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        ci_dependencies.run_dependency(['npm', 'ci', '--prefix', 'quivr-search'])
+        if ci_dependencies_installed():
+            print('Reusing quivr-search dependencies installed by CI', flush=True)
+        else:
+            ci_dependencies.run_dependency(['npm', 'ci', '--prefix', 'quivr-search'])
         run(['npm', 'run', 'build', '--prefix', 'quivr-search'])
         if isolated:
             ci_dependencies.run_dependency(['quivr-search/node_modules/.bin/playwright', 'install', 'chromium'])
@@ -93,15 +166,28 @@ def main():
                         'QUIVR_DEMO_ARTIFACTS': str(stack.directory / 'browser')}
             # The JSON report names each failed spec and times every spec (THE-755); list stays in browser.log.
             test_env['PLAYWRIGHT_JSON_OUTPUT_NAME'] = str(browser_report)
-            with (stack.directory / 'browser.log').open('w') as log:
-                try:
-                    run(['npm', 'test', '--prefix', 'quivr-search', '--', '--reporter=list,json'], env=test_env, stdout=log, stderr=log)
-                except subprocess.CalledProcessError:
-                    failures = verify_report.browser_results(browser_report)[1] or [
-                        {'test': 'npm test', 'seconds': None, 'excerpt': gotest.excerpt((stack.directory / 'browser.log').read_text(errors='replace').splitlines())}]
-                    for failure in failures:
-                        failure['log'] = str(stack.directory / 'browser.log')
-                    raise
+            browser_log = stack.directory / 'browser.log'
+            try:
+                with browser_log.open('w') as log:
+                    run_browser_tests(test_env, log)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                if isinstance(error, subprocess.TimeoutExpired):
+                    test = f'npm test timed out after {error.timeout}s'
+                else:
+                    test = 'npm test'
+                    failures = verify_report.browser_results(browser_report)[1]
+                if not failures:
+                    with browser_log.open('rb') as log:
+                        size = log.seek(0, os.SEEK_END)
+                        log.seek(max(0, size - 16_384))
+                        excerpt = gotest.excerpt(log.read().decode(errors='replace').splitlines())
+                    failures = [{'test': test, 'seconds': None, 'excerpt': excerpt}]
+                for failure in failures:
+                    failure['log'] = str(browser_log)
+                    indented = '\n'.join('    ' + line for line in failure['excerpt'].splitlines())
+                    with suppress(BrokenPipeError):
+                        print(f"\n--- FAIL: {failure['test']} (log {browser_log})\n{indented}", flush=True)
+                raise
         elif args.command == 'perf':
             demo_perf.run(base, demo_password, feeds_url, stack.directory, ROOT)
         elif args.command == 'journeys':
@@ -132,8 +218,6 @@ def main():
                 'scope': 'Real core + production demo facade + Chromium browser and HTTP tests',
                 'tests': verify_report.browser_results(browser_report)[0], 'failures': failures,
             }, indent=2))
-        for failure in failures:
-            print(f"\n--- FAIL: {failure['test']} (log {failure['log']})\n" + '\n'.join('    ' + line for line in failure['excerpt'].splitlines()), flush=True)
         print('Demo artifacts:', stack.directory)
 
 

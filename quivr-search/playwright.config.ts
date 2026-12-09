@@ -1,8 +1,34 @@
 import { defineConfig } from "@playwright/test";
+
+// These specs use browser-local mocks, private fixture servers, or no browser.
+// The rest share the live demo corpus and can observe each other's writes.
+const isolatedSpecs = [
+  "admin-health",
+  "admin-history",
+  "admin-search-phases",
+  "alertStats",
+  "audio",
+  "dashboard",
+  "deep-search",
+  "demo-tester-army",
+  "explorer-performance",
+  "explorer",
+  "facet-counts",
+  "health",
+  "images",
+  "notation",
+  "queryBuilder",
+  "usage",
+].map((name) => `**/${name}.spec.ts`);
+
 export default defineConfig({
   testDir: "./tests",
   testMatch: "**/*.spec.ts",
-  workers: 1,
+  workers: process.env.CI ? 3 : undefined,
+  projects: [
+    { name: "live", testIgnore: isolatedSpecs, workers: 1 },
+    { name: "isolated", testMatch: isolatedSpecs, fullyParallel: true },
+  ],
   timeout: 15000,
   expect: { timeout: 10000 },
   use: {
