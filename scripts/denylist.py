@@ -14,6 +14,7 @@ guess of short words.
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 import hashlib
 from itertools import chain
 import os
@@ -146,6 +147,11 @@ def files(root):
     return [pathlib.Path(name) for name in out.decode().split('\0') if name]
 
 
+@lru_cache(maxsize=32768)
+def _case_parts(word):
+    return tuple(map(str.lower, _CASE_WORD.findall(word)))
+
+
 def _collect_candidates(batch):
     root, paths = batch
     snapshots = []
@@ -154,8 +160,12 @@ def _collect_candidates(batch):
     def collect(text):
         # Every in-line or adjacent-line pair also occurs in the flattened
         # stream. Extra pairs across empty lines are checked during reporting.
-        whole = _raw_words(text)
-        case_split = _raw_tokens(text)
+        raw = _WORD.findall(text)
+        whole = list(map(str.lower, raw))
+        visible = _opaque(text)
+        if visible != text:
+            raw = _WORD.findall(visible)
+        case_split = list(chain.from_iterable(map(_case_parts, raw)))
         candidates.update(whole)
         candidates.update(_bigrams(whole))
         if case_split != whole:
@@ -165,7 +175,13 @@ def _collect_candidates(batch):
     def collect_variants(text):
         collect(text)
         if not text.isascii():
-            collect('\n'.join(map(_fold, text.splitlines())))
+            lines = text.splitlines()
+            folded_lines = list(map(_fold, lines))
+            for i, (line, folded) in enumerate(zip(lines, folded_lines)):
+                if line != folded:
+                    # Only a changed line can introduce folded candidates.
+                    # Include both neighbors for adjacent-line bigrams.
+                    collect('\n'.join(folded_lines[max(0, i - 1):i + 2]))
 
     for rel in paths:
         collect_variants(str(rel))

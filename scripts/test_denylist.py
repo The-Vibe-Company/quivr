@@ -101,7 +101,7 @@ class Repository(unittest.TestCase):
             (root / '.gitignore').write_text('ignored.txt\n')
             (root / 'tracked.md').write_text('clean\nzorblax\n')
             subprocess.run(['git', '-C', tmp, 'add', '.'], check=True)
-            (root / 'untracked.md').write_text('Acme Widgets\nzorblax\n')
+            (root / 'untracked.md').write_text('Acme\nWídgets\nAcmé\nWidgets\nzorblax\n')
             (root / 'ignored.txt').write_text('zorblax\n')
             (root / 'image.bin').write_bytes(b'\x00zorblax')
             (root / 'Zörblax-notes.md').write_text('Acme\n\nWidgets\n')
@@ -109,7 +109,8 @@ class Repository(unittest.TestCase):
         self.assertEqual(
             sorted((str(path), line, term) for path, line, term in found),
             [('Zörblax-notes.md', 0, 'zorblax'), ('tracked.md', 2, 'zorblax'),
-             ('untracked.md', 1, 'acme widgets'), ('untracked.md', 2, 'zorblax')],
+             ('untracked.md', 2, 'acme widgets'), ('untracked.md', 4, 'acme widgets'),
+             ('untracked.md', 5, 'zorblax')],
         )
 
     def test_denylist_file_ignores_comments(self):
