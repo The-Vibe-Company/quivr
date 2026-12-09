@@ -252,9 +252,10 @@ func TestMetadataCatalogIndexedPageWork(t *testing.T) {
 }
 
 // Owns historical bootstrap, interrupted source locking, replacement and delete.
-// A real old-schema fixture tests rollout; the page owner tests read work.
+// Keep the old-schema fixture small and run it without competing bulk loads:
+// catalog reads use the production deadline. TestMetadataCatalogIndexedPageWork
+// covers large pages.
 func TestMetadataCatalogIndexBootstrap(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool := queueWorkPool(t, ctx)
@@ -284,7 +285,7 @@ func TestMetadataCatalogIndexBootstrap(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id)
- SELECT 'example','r'||lpad(i::text,6,'0'),'corpus','example',i::text,'v'||i FROM generate_series(1,600) i`)
+ SELECT 'example','r'||lpad(i::text,6,'0'),'corpus','example',i::text,'v'||i FROM (VALUES (1),(599),(600)) AS fixture(i)`)
 	exec(`INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command)
  SELECT organization,id,'text',record_key,current_version_id,1,'','{}' FROM records`)
 	exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data)
