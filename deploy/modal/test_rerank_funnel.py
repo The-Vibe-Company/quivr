@@ -77,6 +77,99 @@ class FunnelConfigTest(unittest.TestCase):
             )
 
 
+class FunnelPresetTest(unittest.TestCase):
+    def test_qwen3_06b_m20_preset_expands_to_validated_triple(self):
+        self.assertEqual(funnel.FUNNEL_PRESETS['qwen3-0.6b-m20'], 'Qwen/Qwen3-Reranker-0.6B:20:0')
+        explicit = funnel.parse_funnel_config(
+            'Qwen/Qwen3-Reranker-0.6B:20:0', primary_model='Qwen/Qwen3-Reranker-4B', allowed_models=RERANKERS)
+        for raw in ('qwen3-0.6b-m20', '  qwen3-0.6b-m20 ', 'QWEN3-0.6B-M20'):
+            with self.subTest(raw=raw):
+                cfg = funnel.parse_funnel_config(
+                    raw, primary_model='Qwen/Qwen3-Reranker-4B', allowed_models=RERANKERS)
+                self.assertEqual(cfg, explicit)
+                self.assertEqual((cfg.model, cfg.keep, cfg.protect, cfg.max_tokens),
+                                 ('Qwen/Qwen3-Reranker-0.6B', 20, 0, 4096))
+                self.assertEqual(cfg.revision, 'e61197ed45024b0ed8a2d74b80b4d909f1255473')
+
+    def test_preset_still_enforces_validation_and_unknown_names_fail(self):
+        # The preset's 0.6B small model must still differ from the primary model.
+        with self.assertRaises(ValueError):
+            funnel.parse_funnel_config(
+                'qwen3-0.6b-m20', primary_model='Qwen/Qwen3-Reranker-0.6B', allowed_models=RERANKERS)
+        for raw in ('qwen3-0.6b-m21', 'qwen3-4b-m20', 'm20'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                funnel.parse_funnel_config(raw, primary_model='Qwen/Qwen3-Reranker-4B', allowed_models=RERANKERS)
+        # Default stays off.
+        self.assertIsNone(funnel.parse_funnel_config(
+            '', primary_model='Qwen/Qwen3-Reranker-4B', allowed_models=RERANKERS))
+
+
+class FakeFastTokenizer:
+    """Tokenizer stand-in exposing the attributes `tokenizer_fingerprint` reads."""
+
+    def __init__(self, vocab=None, *, added=None, specials=None, pad_token_id=0, padding_side='left',
+                 backend_json='{"model": "bpe"}'):
+        self._vocab = dict(vocab or {'no': 1, 'yes': 2, 'a': 3, 'b': 4})
+        self._added = dict(added or {'<|im_end|>': 99})
+        self.special_tokens_map = dict(specials or {'eos_token': '<|im_end|>', 'pad_token': '<|endoftext|>'})
+        self.pad_token_id = pad_token_id
+        self.padding_side = padding_side
+        if backend_json is not None:
+            self.backend_tokenizer = types.SimpleNamespace(to_str=lambda: backend_json)
+
+    def get_vocab(self):
+        return dict(self._vocab)
+
+    def get_added_vocab(self):
+        return dict(self._added)
+
+
+class TokenizerFingerprintTest(unittest.TestCase):
+    IDS = ([7, 8], [9], [1, 2])
+
+    def test_identical_tokenizers_are_shareable(self):
+        a, b = FakeFastTokenizer(), FakeFastTokenizer()
+        self.assertIsNotNone(funnel.tokenizer_fingerprint(a, prefix=[7, 8], suffix=[9], label_ids=[1, 2]))
+        self.assertTrue(funnel.tokenizers_shareable(a, b, primary_ids=self.IDS, candidate_ids=self.IDS))
+        self.assertTrue(funnel.tokenizers_shareable(a, a, primary_ids=self.IDS, candidate_ids=self.IDS))
+        # No fast backend JSON on either side: still shareable on vocab/specials/ids alone.
+        self.assertTrue(funnel.tokenizers_shareable(
+            FakeFastTokenizer(backend_json=None), FakeFastTokenizer(backend_json=None),
+            primary_ids=self.IDS, candidate_ids=self.IDS))
+
+    def test_any_difference_prevents_sharing(self):
+        base = FakeFastTokenizer()
+        variants = {
+            'vocab': FakeFastTokenizer({'no': 1, 'yes': 2, 'a': 3, 'c': 4}),
+            'vocab_id': FakeFastTokenizer({'no': 1, 'yes': 2, 'a': 3, 'b': 5}),
+            'added': FakeFastTokenizer(added={'<|im_end|>': 100}),
+            'specials': FakeFastTokenizer(specials={'eos_token': '</s>', 'pad_token': '<|endoftext|>'}),
+            'pad_id': FakeFastTokenizer(pad_token_id=5),
+            'padding_side': FakeFastTokenizer(padding_side='right'),
+            'json': FakeFastTokenizer(backend_json='{"model": "unigram"}'),
+            'json_missing': FakeFastTokenizer(backend_json=None),
+        }
+        for name, other in variants.items():
+            with self.subTest(name=name):
+                self.assertFalse(funnel.tokenizers_shareable(
+                    base, other, primary_ids=self.IDS, candidate_ids=self.IDS))
+        for name, ids in {'prefix': ([7], [9], [1, 2]), 'suffix': ([7, 8], [10], [1, 2]),
+                          'labels': ([7, 8], [9], [2, 1])}.items():
+            with self.subTest(name=name):
+                self.assertFalse(funnel.tokenizers_shareable(
+                    base, FakeFastTokenizer(), primary_ids=self.IDS, candidate_ids=ids))
+
+    def test_tokenizer_without_vocab_is_never_shared(self):
+        opaque = types.SimpleNamespace(pad_token_id=0, padding_side='left')
+        self.assertIsNone(funnel.tokenizer_fingerprint(opaque, prefix=[1], suffix=[2], label_ids=[3, 4]))
+        self.assertFalse(funnel.tokenizers_shareable(
+            opaque, types.SimpleNamespace(pad_token_id=0, padding_side='left'),
+            primary_ids=self.IDS, candidate_ids=self.IDS))
+        empty = FakeFastTokenizer()
+        empty._vocab = {}
+        self.assertIsNone(funnel.tokenizer_fingerprint(empty, prefix=[1], suffix=[2], label_ids=[3, 4]))
+
+
 class FunnelSelectionAndMergePropertyTest(unittest.TestCase):
     def test_n_le_keep_keeps_everything_and_drops_nothing(self):
         for n, keep, protect in ((1, 24, 8), (10, 24, 8), (24, 24, 8), (5, 5, 0)):

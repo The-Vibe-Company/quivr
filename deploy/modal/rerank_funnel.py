@@ -5,12 +5,19 @@ and parity metric can be verified in CPU-only CI while `inference_h100.py` wires
 to live H100 models.
 """
 import dataclasses
+import hashlib
 import math
 import threading
 
 import reranker_api as rr
 
 ALLOWED_FUNNEL_MODELS = ('Qwen/Qwen3-Reranker-0.6B',)
+# Validated shorthand presets for `RERANKER_FUNNEL` (still opt-in: the default stays '' = off).
+# `qwen3-0.6b-m20`: 0.6B Stage-1 keeps the top M=20 for 4B Stage-2 with no head protection
+# (measured on 1x H100: 1.62-1.85x rerank speedup at Recall@10=1.0000, NDCG@10=1.000000).
+FUNNEL_PRESETS = {
+    'qwen3-0.6b-m20': 'Qwen/Qwen3-Reranker-0.6B:20:0',
+}
 DEFAULT_COMPILE_MAX_RECOMPILES = 8
 RERANKER_WARMUP_BUCKETS = (256, 512, 1024, 2048)
 FP8_PARITY_MIN_SPEARMAN = 0.995
@@ -37,6 +44,9 @@ def _parse_nonneg_int(raw, field):
 def parse_funnel_config(raw, *, primary_model, allowed_models):
     """Parse `RERANKER_FUNNEL=<small_model>:<keep>:<protect>`; unset/empty returns None (off).
 
+    A shorthand preset name from `FUNNEL_PRESETS` (e.g. `qwen3-0.6b-m20`) expands to its validated
+    `<small_model>:<keep>:<protect>` triple before the usual strict validation.
+
     `allowed_models` maps model id -> `(revision, license_id, max_tokens)`. Only compact
     permissive models in `ALLOWED_FUNNEL_MODELS` (e.g. `Qwen/Qwen3-Reranker-0.6B`, ~1.2 GB bf16)
     are accepted so co-loading stays well within the single-H100 VRAM budget.
@@ -48,6 +58,7 @@ def parse_funnel_config(raw, *, primary_model, allowed_models):
     value = raw.strip()
     if not value:
         return None
+    value = FUNNEL_PRESETS.get(value.lower(), value)
     parts = value.rsplit(':', 2)
     if len(parts) != 3:
         raise ValueError('RERANKER_FUNNEL must have format <small_model>:<keep>:<protect>')
@@ -72,6 +83,69 @@ def parse_funnel_config(raw, *, primary_model, allowed_models):
         keep=keep,
         protect=protect,
     )
+
+
+def tokenizer_fingerprint(tokenizer, *, prefix, suffix, label_ids):
+    """Hashable identity of everything the reranker prompt path reads from `tokenizer`, or None.
+
+    Covers the full vocab, added/special tokens, pad id/side, the encoded Qwen prompt prefix and
+    suffix, the yes/no label ids, and (when the fast backend exposes it) a SHA-256 of the
+    serialized `tokenizer.json`. Two tokenizers with equal fingerprints produce identical
+    `input_ids` for every reranker prompt, so a funnel can reuse the primary tokenization. Returns
+    None (never share) when the tokenizer cannot expose its vocab.
+    """
+    get_vocab = getattr(tokenizer, 'get_vocab', None)
+    if not callable(get_vocab):
+        return None
+    try:
+        vocab = get_vocab()
+        vocab_digest = hashlib.sha256(
+            repr(sorted(vocab.items())).encode('utf-8')).hexdigest() if vocab else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if vocab_digest is None:
+        return None
+
+    def _sorted_items(name):
+        value = getattr(tokenizer, name, None)
+        value = value() if callable(value) else value
+        if isinstance(value, dict):
+            return tuple(sorted((str(k), repr(v)) for k, v in value.items()))
+        return None if value is None else repr(value)
+
+    json_digest = None
+    backend = getattr(tokenizer, 'backend_tokenizer', None)
+    to_str = getattr(backend, 'to_str', None)
+    if callable(to_str):
+        try:
+            json_digest = hashlib.sha256(to_str().encode('utf-8')).hexdigest()
+        except (TypeError, ValueError, AttributeError, RuntimeError):
+            json_digest = None
+    return (
+        vocab_digest,
+        _sorted_items('get_added_vocab'),
+        _sorted_items('special_tokens_map'),
+        getattr(tokenizer, 'pad_token_id', None),
+        getattr(tokenizer, 'padding_side', None),
+        tuple(prefix),
+        tuple(suffix),
+        tuple(label_ids),
+        json_digest,
+    )
+
+
+def tokenizers_shareable(primary, candidate, *, primary_ids, candidate_ids):
+    """True when `candidate` may be replaced by `primary` (identical fingerprints, none missing).
+
+    `primary_ids` / `candidate_ids` are `(prefix, suffix, label_ids)` encoded by each tokenizer.
+    """
+    if primary is candidate:
+        return True
+    left = tokenizer_fingerprint(primary, prefix=primary_ids[0], suffix=primary_ids[1],
+                                 label_ids=primary_ids[2])
+    right = tokenizer_fingerprint(candidate, prefix=candidate_ids[0], suffix=candidate_ids[1],
+                                  label_ids=candidate_ids[2])
+    return left is not None and left == right
 
 
 def _validate_finite_margins(margins, name):
