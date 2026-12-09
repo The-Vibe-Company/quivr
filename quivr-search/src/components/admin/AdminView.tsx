@@ -4,7 +4,7 @@
 // (one document's timeline opens beside it), with the plugins, the usage and
 // the documents stored per day a click away, and the day at a glance beside. The page holds on one
 // screen; the flow scrolls inside. Read-only.
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   CheckCircle,
   Pulse,
@@ -32,10 +32,29 @@ import { Glance } from "./Glance";
 import { SourceLogo, logoIds } from "../feed/SourceLogo";
 import type { Connector } from "../../lib/connectors";
 import { Bottlenecks } from "./Bottlenecks";
-import { Plugins } from "./Plugins";
-import { SearchPhases } from "./SearchPhases";
-import { Usage } from "./Usage";
-import { History } from "./History";
+import { AdminSection } from "./AdminSection";
+
+// The sections behind a tab load only when their tab opens (or is pointed at):
+// opening Admin downloads the flow, not every panel up front.
+const SECTION_LOADERS = {
+  plugins: () => import("./Plugins").then((m) => ({ default: m.Plugins })),
+  usage: () => import("./Usage").then((m) => ({ default: m.Usage })),
+  search: () => import("./SearchPhases").then((m) => ({ default: m.SearchPhases })),
+  history: () => import("./History").then((m) => ({ default: m.History })),
+};
+const Plugins = lazy(SECTION_LOADERS.plugins);
+const Usage = lazy(SECTION_LOADERS.usage);
+const SearchPhases = lazy(SECTION_LOADERS.search);
+const History = lazy(SECTION_LOADERS.history);
+const preload = (key: string) =>
+  void SECTION_LOADERS[key as keyof typeof SECTION_LOADERS]?.().catch(() => {});
+
+/** While a tab's code loads: the section's own loading frame, so nothing jumps. */
+function SectionLoading({ id, title, children }: { id: string; title: string; children: ReactNode }) {
+  return (
+    <Suspense fallback={<AdminSection id={id} title={title} bare status="loading" />}>{children}</Suspense>
+  );
+}
 
 // The tabs of the panel under the pipeline. Plugins, usage and the documents
 // stored are sections
@@ -182,6 +201,8 @@ export function AdminView({
                     aria-controls={`admin-panel-${t.key}`}
                     tabIndex={tab === t.key ? 0 : -1}
                     onClick={() => setTab(t.key)}
+                    onPointerEnter={() => preload(t.key)}
+                    onFocus={() => preload(t.key)}
                     onKeyDown={(event) => {
                       if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
                       event.preventDefault();
@@ -202,10 +223,26 @@ export function AdminView({
               id={`admin-panel-${tab}`}
               aria-labelledby={`admin-tab-${tab}`}
             >
-              {tab === "plugins" && <Plugins onUnauthorized={onUnauthorized} stats={admin.stats} bare />}
-              {tab === "usage" && <Usage onUnauthorized={onUnauthorized} stats={admin.stats} bare />}
-              {tab === "search" && <SearchPhases onUnauthorized={onUnauthorized} bare />}
-              {tab === "history" && <History onUnauthorized={onUnauthorized} bare />}
+              {tab === "plugins" && (
+                <SectionLoading id="plugins" title="Plugins">
+                  <Plugins onUnauthorized={onUnauthorized} stats={admin.stats} bare />
+                </SectionLoading>
+              )}
+              {tab === "usage" && (
+                <SectionLoading id="usage" title="Utilisation">
+                  <Usage onUnauthorized={onUnauthorized} stats={admin.stats} bare />
+                </SectionLoading>
+              )}
+              {tab === "search" && (
+                <SectionLoading id="search-phases" title="Phases d’une recherche">
+                  <SearchPhases onUnauthorized={onUnauthorized} bare />
+                </SectionLoading>
+              )}
+              {tab === "history" && (
+                <SectionLoading id="history" title="Documents en base">
+                  <History onUnauthorized={onUnauthorized} bare />
+                </SectionLoading>
+              )}
               {tab === "flow" && (
                 <div className="admin-main" data-open={selected ? "" : undefined}>
                   <section className="admin-flow" aria-labelledby="flow-title">
