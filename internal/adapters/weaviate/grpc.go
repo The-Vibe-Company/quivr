@@ -1,6 +1,7 @@
 package weaviate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -78,26 +79,67 @@ func vectorMessage(name string, vector []float32) (*pb.Vectors, error) {
 }
 
 func batchObject(object projectionObject) (*pb.BatchObject, error) {
+	packed := new(struct {
+		object     pb.BatchObject
+		properties pb.BatchObject_Properties
+		scalars    structpb.Struct
+	})
 	fields := make(map[string]*structpb.Value, len(object.Properties))
-	out := &pb.BatchObject{Collection: object.Class, Tenant: object.Tenant, Uuid: object.ID,
-		Properties: &pb.BatchObject_Properties{NonRefProperties: &structpb.Struct{Fields: fields}}}
+	packed.scalars.Fields = fields
+	packed.properties.NonRefProperties = &packed.scalars
+	out := &packed.object
+	out.Collection, out.Tenant, out.Uuid = object.Class, object.Tenant, object.ID
+	out.Properties = &packed.properties
+	// Keep text values and their oneof wrappers together. Text accounts for
+	// most projected properties and otherwise takes two allocations per key.
+	textCount := 0
+	for _, value := range object.Properties {
+		if _, ok := value.(string); ok {
+			textCount++
+		}
+	}
+	text := make([]struct {
+		value structpb.Value
+		kind  structpb.Value_StringValue
+	}, textCount)
+	nextText := 0
 	for name, value := range object.Properties {
 		if !utf8.ValidString(name) {
 			return nil, errors.New("invalid projection property name")
 		}
-		if values, ok := value.([]string); ok {
-			if len(values) == 0 {
+		switch value := value.(type) {
+		case string:
+			if !utf8.ValidString(value) {
+				return nil, errors.New("invalid UTF-8 in projection property")
+			}
+			entry := &text[nextText]
+			nextText++
+			entry.kind.StringValue = value
+			entry.value.Kind = &entry.kind
+			fields[name] = &entry.value
+		case []string:
+			if len(value) == 0 {
 				out.Properties.EmptyListProps = append(out.Properties.EmptyListProps, name)
 			} else {
-				out.Properties.TextArrayProperties = append(out.Properties.TextArrayProperties, &pb.TextArrayProperties{PropName: name, Values: values})
+				out.Properties.TextArrayProperties = append(out.Properties.TextArrayProperties, &pb.TextArrayProperties{PropName: name, Values: value})
 			}
-			continue
+		case bool:
+			fields[name] = structpb.NewBoolValue(value)
+		case int64:
+			fields[name] = structpb.NewNumberValue(float64(value))
+		case int:
+			fields[name] = structpb.NewNumberValue(float64(value))
+		case float64:
+			fields[name] = structpb.NewNumberValue(value)
+		default:
+			// Preserve the protobuf library's representation for other
+			// values copied from existing objects, off the scalar path.
+			encoded, err := structpb.NewValue(value)
+			if err != nil {
+				return nil, err
+			}
+			fields[name] = encoded
 		}
-		encoded, err := structpb.NewValue(value)
-		if err != nil {
-			return nil, err
-		}
-		fields[name] = encoded
 	}
 	if len(object.Vectors) > 0 {
 		out.Vectors = make([]*pb.Vectors, 0, len(object.Vectors))
@@ -625,17 +667,108 @@ func (s *Store) grpcAnchorProperties(ctx context.Context, collection string, ids
 	}()
 	out = make(map[string]map[string]any, len(results))
 	for _, result := range results {
-		m := result.GetMetadata()
-		id := m.GetId()
-		if raw := m.GetIdAsBytes(); len(raw) == 16 {
-			id = fmt.Sprintf("%x-%x-%x-%x-%x", raw[:4], raw[4:6], raw[6:8], raw[8:10], raw[10:])
-		}
+		id := grpcObjectID(result.GetMetadata())
 		if id == "" {
 			return nil, errors.New("projection identity missing")
 		}
 		out[id] = protoProperties(result.GetProperties().GetNonRefProps())
 	}
 	return out, nil
+}
+
+func grpcObjectID(m *pb.MetadataResult) string {
+	if raw := m.GetIdAsBytes(); len(raw) == 16 {
+		return fmt.Sprintf("%x-%x-%x-%x-%x", raw[:4], raw[4:6], raw[6:8], raw[8:10], raw[10:])
+	}
+	return m.GetId()
+}
+
+// grpcVerifyDocumentReplay verifies a single collection and tenant window.
+// Select all schema-known properties so a property missing from a legacy
+// schema does not make the entire query invalid.
+func (s *Store) grpcVerifyDocumentReplay(ctx context.Context, objects []projectionObject) error {
+	ids := make([]string, 0, len(objects))
+	pending := make(map[string]*projectionObject, len(objects))
+	var vectors []string
+	for i := range objects {
+		object := &objects[i]
+		ids = append(ids, object.ID)
+		pending[object.ID] = object
+		for name := range object.Vectors {
+			if !slices.Contains(vectors, name) {
+				vectors = append(vectors, name)
+			}
+		}
+	}
+	request := &pb.SearchRequest{
+		Collection: objects[0].Class, Limit: uint32(len(ids)),
+		Filters: containsAny("id", ids).proto(), Uses_127Api: true,
+		Properties: &pb.PropertiesRequest{ReturnAllNonrefProperties: true},
+		Metadata:   &pb.MetadataRequest{Uuid: true, Vectors: vectors},
+	}
+	results, err := s.grpcSearch(ctx, request, telemetry.OpRead, grpcAnchorBatchLimit, false)
+	if err != nil {
+		return err
+	}
+	if len(results) != len(ids) {
+		return errDocumentReplayMismatch
+	}
+	for _, result := range results {
+		metadata := result.GetMetadata()
+		id := grpcObjectID(metadata)
+		want := pending[id]
+		if want == nil || !sameReplayProperties(result.GetProperties().GetNonRefProps(), want.Properties) ||
+			!sameReplayVectors(metadata.GetVectors(), want) {
+			return errDocumentReplayMismatch
+		}
+		delete(pending, id)
+	}
+	return nil
+}
+
+func sameReplayProperties(properties *pb.Properties, want map[string]any) bool {
+	stored := make(map[string]any, len(want))
+	for name := range want {
+		if value := properties.GetFields()[name]; value != nil {
+			if _, null := value.GetKind().(*pb.Value_NullValue); null {
+				continue
+			}
+			converted, ok := protoValue(value)
+			if !ok {
+				return false
+			}
+			stored[name] = converted
+		}
+	}
+	return sameProperties(stored, replayDisplayProperties(stored, want))
+}
+
+func sameReplayVectors(stored []*pb.Vectors, want *projectionObject) bool {
+	for name, vector := range want.Vectors {
+		expected, ok := want.encoded[name]
+		if !ok {
+			var err error
+			expected, err = content.VectorBytes(vector)
+			if err != nil {
+				return false
+			}
+		}
+		matched := false
+		for _, v := range stored {
+			if v.GetName() != name {
+				continue
+			}
+			if matched || (v.GetType() != pb.Vectors_VECTOR_TYPE_SINGLE_FP32 && v.GetType() != pb.Vectors_VECTOR_TYPE_UNSPECIFIED) ||
+				len(expected) == 0 || !bytes.Equal(v.GetVectorBytes(), expected) {
+				return false
+			}
+			matched = true
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 func protoProperties(props *pb.Properties) map[string]any {

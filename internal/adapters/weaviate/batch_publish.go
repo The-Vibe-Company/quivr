@@ -138,10 +138,32 @@ func (s *Store) publishDocumentsDirect(ctx context.Context, g content.Generation
 	return nil
 }
 
+var errDocumentReplayMismatch = errors.New("document replay verification mismatch")
+
 // A replay may find an immutable object created before display copies were
 // projected. Preserve its identity and still verify every existing property
-// and vector the batch would write.
+// and vector the batch would write. PublishDocuments supplies a single
+// collection and tenant.
 func (s *Store) verifyDocumentReplay(ctx context.Context, objects []projectionObject) error {
+	if s.grpc == nil {
+		return s.verifyDocumentReplayREST(ctx, objects)
+	}
+	for window := range slices.Chunk(objects, grpcClassifyBatch) {
+		if err := s.grpcVerifyDocumentReplay(ctx, window); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Search can omit an unindexed object or exceed its response
+			// cap. Keep the identity reads authoritative on any uncertainty.
+			if err := s.verifyDocumentReplayREST(ctx, window); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) verifyDocumentReplayREST(ctx context.Context, objects []projectionObject) error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(verifyConcurrency)
 	for _, object := range objects {
@@ -151,7 +173,7 @@ func (s *Store) verifyDocumentReplay(ctx context.Context, objects []projectionOb
 				return err
 			}
 			if !found || !sameProperties(stored.Properties, replayDisplayProperties(stored.Properties, object.Properties)) || !sameVectors(stored.Vectors, object) {
-				return errors.New("document replay verification mismatch")
+				return errDocumentReplayMismatch
 			}
 			return nil
 		})

@@ -515,6 +515,7 @@ func TestPublishDocumentsReplayReconciles(t *testing.T) {
 	docs := batchDocuments(t, g, 6, 2, 4, 1)
 
 	t.Run("exact replay", func(t *testing.T) {
+		docs := batchDocuments(t, g, 84, 2, 4, 1)
 		for name, first := range map[string]func(*Store) error{
 			"batched":      func(s *Store) error { return s.PublishDocuments(ctx, g, batchOrg, "corpus", docs) },
 			"per-document": func(s *Store) error { return publishEach(ctx, s, g, docs) },
@@ -526,13 +527,61 @@ func TestPublishDocumentsReplayReconciles(t *testing.T) {
 			}
 			before := f.snapshot(t)
 			f.reset()
+			s.grpc = replayBenchmarkTransport{fakeWeaviate: f}
 			if err := s.PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
 				t.Fatal(err)
 			}
-			if f.searches != 1 || f.batches != 0 || f.rest["get"] != 18 || len(f.rest) != 1 {
-				t.Fatalf("%s replay: searches=%d batches=%d rest=%v, want one lookup and one verification read per object", name, f.searches, f.batches, f.rest)
+			if f.searches != 3 || f.batches != 0 || f.restCalls() != 0 {
+				t.Fatalf("%s replay of 252 objects: searches=%d batches=%d rest=%v, want one lookup, two verification searches and no writes or REST reads", name, f.searches, f.batches, f.rest)
 			}
 			sameSnapshots(t, f.snapshot(t), before)
+		}
+	})
+
+	t.Run("verification fallback", func(t *testing.T) {
+		for _, test := range []struct {
+			name  string
+			alter func(*fakeWeaviate, *fakeObject)
+			want  string
+		}{
+			{"unavailable search", func(f *fakeWeaviate, _ *fakeObject) {
+				f.beforeSearch = func(n int) error {
+					if n == 2 {
+						return status.Error(codes.Unavailable, "verification unavailable")
+					}
+					return nil
+				}
+			}, ""},
+			{"changed ACL", func(_ *fakeWeaviate, object *fakeObject) {
+				object.props[recordACLProperty] = textList([]string{"different-principal"})
+			}, "unified segment projection mismatch"},
+			{"changed vector", func(_ *fakeWeaviate, object *fakeObject) {
+				object.message.GetVectors()[0].GetVectorBytes()[0] ^= 1
+			}, "embedding projection verification failed"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				f := newFakeWeaviate()
+				s := f.store()
+				if err := s.PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
+					t.Fatal(err)
+				}
+				segment := docs[0].Segmentation.Segments[0].ID
+				for _, object := range f.objects {
+					if object.props["segmentId"].GetTextValue() == segment {
+						test.alter(f, object)
+						break
+					}
+				}
+				f.reset()
+				s.grpc = replayBenchmarkTransport{fakeWeaviate: f}
+				err := s.PublishDocuments(ctx, g, batchOrg, "corpus", docs)
+				if (test.want == "" && err != nil) || (test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want))) {
+					t.Fatalf("replay error = %v, want %q", err, test.want)
+				}
+				if f.rest["get"] == 0 || f.batches != 0 {
+					t.Fatalf("REST requests=%v, writes=%d, want identity reads and no writes", f.rest, f.batches)
+				}
+			})
 		}
 	})
 
