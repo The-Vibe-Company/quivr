@@ -70,82 +70,247 @@ func scanServingRecipe(row pgx.Row, g content.Generation) (string, error) {
 	return "", nil
 }
 
+const servingProjectionBatch = 512
+
+type servingProjectionTarget struct {
+	org          string
+	versionID    string
+	supersededID string
+}
+
 // queueServingProjection is called only after canonical Parts exist. The
 // target gets a separate durable plan pin; the original work is never rebound.
 func queueServingProjection(ctx context.Context, tx pgx.Tx, org, versionID string, supersededID ...string) error {
-	var job content.IngestionEvaluation
-	var registration registry.Registration
-	var settings, generationSpaces, provenance []byte
-	var recipe string
-	var modelSelection string
-	err := tx.QueryRow(ctx, `SELECT v.record_id,g.id,pr.plugin_id,pr.id,a.plan_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings,COALESCE(rr.ingestion_recipe,''),rr.ingestion_provenance,g.spaces,COALESCE((SELECT promoted_at::text FROM vector_space_promotions WHERE owner_plugin_id=pr.plugin_id),'')
- FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
- JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
- JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("r.organization", "r.corpus_id")+`
- JOIN active_pipeline_plan a ON true JOIN plugin_registrations pr ON pr.plugin_id=COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')
+	superseded := ""
+	if len(supersededID) > 0 {
+		superseded = supersededID[0]
+	}
+	return queueServingProjections(ctx, tx, []servingProjectionTarget{{
+		org:          org,
+		versionID:    versionID,
+		supersededID: superseded,
+	}})
+}
+
+// queueServingProjections admits serving-projection jobs for a batch of target
+// Versions using set-based UNNEST queries and one batched queue observation.
+func queueServingProjections(ctx context.Context, tx pgx.Tx, targets []servingProjectionTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	for start := 0; start < len(targets); start += servingProjectionBatch {
+		end := min(start+servingProjectionBatch, len(targets))
+		if err := queueServingProjectionChunk(ctx, tx, targets[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func queueServingProjectionChunk(ctx context.Context, tx pgx.Tx, targets []servingProjectionTarget) error {
+	idxs := make([]int32, len(targets))
+	orgs := make([]string, len(targets))
+	versionIDs := make([]string, len(targets))
+	for i, t := range targets {
+		idxs[i] = int32(i)
+		orgs[i] = t.org
+		versionIDs[i] = t.versionID
+	}
+
+	type candidateRow struct {
+		idx              int32
+		recordID         string
+		generationID     string
+		pluginID         string
+		registrationID   string
+		planID           string
+		regVersion       string
+		endpoint         string
+		manifestDigest   string
+		manifest         []byte
+		settings         []byte
+		generationSpaces []byte
+		modelSelection   string
+	}
+
+	rows, err := tx.Query(ctx, `WITH keys AS (
+ SELECT idx,organization,version_id FROM unnest($1::int[],$2::text[],$3::text[]) k(idx,organization,version_id)
+),
+active_epoch AS MATERIALIZED (
+ SELECT epoch FROM routing_switch_state WHERE singleton
+)
+SELECT k.idx,vr.record_id,g.id,pr.plugin_id,pr.id,a.plan_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings,g.spaces,COALESCE(vsp.promoted_at::text,'')
+ FROM keys k
+ JOIN LATERAL (
+  SELECT v.record_id,v.slot,v.baseline_ready,v.enrichment_error,`+routedGenerationSQL("r.organization", "r.corpus_id")+` AS generation_id
+  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+  WHERE v.organization=k.organization AND v.id=k.version_id
+    AND (r.desired_version_id=v.id OR r.current_version_id=v.id)
+    AND NOT v.quarantined AND NOT r.withdrawn
+    AND NOT COALESCE((SELECT true FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id),false)
+  OFFSET 0
+ ) vr ON true
+ JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(k.organization,vr.record_id,vr.slot)
+ JOIN `+effectiveGenerationsSQL+` g ON g.id=vr.generation_id
+ JOIN active_pipeline_plan a ON true
+ JOIN plugin_registrations pr ON pr.plugin_id=COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')
  JOIN pipeline_plan_roles rr ON rr.plan_id=a.plan_id AND rr.registration_id=pr.id AND rr.role='ingestion:'||pr.plugin_id
- WHERE v.organization=$1 AND v.id=$2 AND (r.desired_version_id=v.id OR r.current_version_id=v.id) AND (NOT v.baseline_ready OR v.enrichment_error=$3 OR EXISTS(SELECT FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND gap.epoch=st.epoch WHERE gap.organization=r.organization AND gap.record_id=r.id AND gap.version_id=v.id)) AND NOT v.quarantined AND NOT r.withdrawn AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id)`, org, versionID, content.CodeRebuildRequired).Scan(&job.RecordID, &job.GenerationID, &job.PluginID, &job.RegistrationID, &job.PlanID, &registration.Version, &registration.Endpoint, &registration.ManifestDigest, &registration.Manifest, &settings, &recipe, &provenance, &generationSpaces, &modelSelection)
-	if errors.Is(err, pgx.ErrNoRows) {
+ LEFT JOIN vector_space_promotions vsp ON vsp.owner_plugin_id=pr.plugin_id
+ WHERE NOT vr.baseline_ready OR vr.enrichment_error=$4
+    OR EXISTS(SELECT FROM routing_coverage_gaps gap,active_epoch st WHERE gap.epoch=st.epoch AND gap.organization=k.organization AND gap.record_id=vr.record_id AND gap.version_id=k.version_id)
+ ORDER BY k.idx`, idxs, orgs, versionIDs, content.CodeRebuildRequired)
+	if err != nil {
+		return err
+	}
+	candidates, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (candidateRow, error) {
+		var c candidateRow
+		err := r.Scan(&c.idx, &c.recordID, &c.generationID, &c.pluginID, &c.registrationID, &c.planID, &c.regVersion, &c.endpoint, &c.manifestDigest, &c.manifest, &c.settings, &c.generationSpaces, &c.modelSelection)
+		return c, err
+	})
+	if err != nil {
+		return err
+	}
+	if len(candidates) == 0 {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	registration.ID, registration.PluginID = job.RegistrationID, job.PluginID
-	if err = json.Unmarshal(settings, &registration.Settings); err != nil {
-		return err
-	}
-	pin, err := registration.Pin()
-	if err != nil {
-		return err
-	}
-	if recipe != "" {
-		pin.IngestionDerivation = &plugins.IngestionDerivation{Recipe: recipe, Provenance: provenance}
-	}
-	var spaces []string
-	// The accepted registration's primary keys survive later model upgrades.
-	for _, space := range pin.EnabledSpaces() {
-		if space.Role == plugins.SpaceServed {
-			spaces = append(spaces, space.Key)
+
+	type jobKey struct{ org, id string }
+	enabledByReg := make(map[string][]plugins.EnabledSpace, 4)
+	carriedByGen := make(map[string][]content.GenerationSpace, 4)
+	seenJobs := make(map[jobKey]struct{}, len(candidates))
+
+	var (
+		jOrgs       = make([]string, 0, len(candidates))
+		jIDs        = make([]string, 0, len(candidates))
+		jRecordIDs  = make([]string, 0, len(candidates))
+		jVersionIDs = make([]string, 0, len(candidates))
+		jGenIDs     = make([]string, 0, len(candidates))
+		jPluginIDs  = make([]string, 0, len(candidates))
+		jRegIDs     = make([]string, 0, len(candidates))
+		jPlanIDs    = make([]string, 0, len(candidates))
+		jSpacesJSON = make([]string, 0, len(candidates))
+	)
+
+	for _, c := range candidates {
+		target := targets[c.idx]
+		enabled, ok := enabledByReg[c.registrationID]
+		if !ok {
+			registration := registry.Registration{
+				ID:             c.registrationID,
+				PluginID:       c.pluginID,
+				Version:        c.regVersion,
+				Endpoint:       c.endpoint,
+				ManifestDigest: c.manifestDigest,
+				Manifest:       c.manifest,
+			}
+			if err = json.Unmarshal(c.settings, &registration.Settings); err != nil {
+				return err
+			}
+			pin, err := registration.Pin()
+			if err != nil {
+				return err
+			}
+			enabled = pin.EnabledSpaces()
+			enabledByReg[c.registrationID] = enabled
 		}
-	}
-	// A model promotion may select another enabled space of this same
-	// immutable registration. Snapshot that generation's effective primary.
-	carried, err := scanSpaces(generationSpaces)
-	if err != nil {
-		return err
-	}
-	primary := (content.Generation{Spaces: carried}).ServedFor(job.PluginID)
-	for _, space := range pin.EnabledSpaces() {
-		if space.Key == primary {
-			spaces = []string{primary}
-			break
+		var spaces []string
+		// The accepted registration's primary keys survive later model upgrades.
+		for _, space := range enabled {
+			if space.Role == plugins.SpaceServed {
+				spaces = append(spaces, space.Key)
+			}
 		}
+		// A model promotion may select another enabled space of this same
+		// immutable registration. Snapshot that generation's effective primary.
+		carried, ok := carriedByGen[c.generationID]
+		if !ok {
+			carried, err = scanSpaces(c.generationSpaces)
+			if err != nil {
+				return err
+			}
+			carriedByGen[c.generationID] = carried
+		}
+		primary := (content.Generation{Spaces: carried}).ServedFor(c.pluginID)
+		for _, space := range enabled {
+			if space.Key == primary {
+				spaces = []string{primary}
+				break
+			}
+		}
+		if len(spaces) == 0 {
+			return content.ErrInvalid
+		}
+		if primary == "" || !slices.Contains(spaces, primary) {
+			continue
+		}
+		jobID := content.StableID("serving-projection", target.org, target.versionID, c.generationID, c.planID, strings.Join(spaces, ","), c.modelSelection)
+		// A retry with the same effective target waits for generation compatibility.
+		// A later model selection gets its own identity, even when a model returns.
+		if target.supersededID != "" && jobID == target.supersededID {
+			return ErrGenerationChanged
+		}
+		key := jobKey{org: target.org, id: jobID}
+		if _, dup := seenJobs[key]; dup {
+			continue
+		}
+		seenJobs[key] = struct{}{}
+		rawSpaces, err := json.Marshal(spaces)
+		if err != nil {
+			return err
+		}
+		jOrgs = append(jOrgs, target.org)
+		jIDs = append(jIDs, jobID)
+		jRecordIDs = append(jRecordIDs, c.recordID)
+		jVersionIDs = append(jVersionIDs, target.versionID)
+		jGenIDs = append(jGenIDs, c.generationID)
+		jPluginIDs = append(jPluginIDs, c.pluginID)
+		jRegIDs = append(jRegIDs, c.registrationID)
+		jPlanIDs = append(jPlanIDs, c.planID)
+		jSpacesJSON = append(jSpacesJSON, string(rawSpaces))
 	}
-	if len(spaces) == 0 {
-		return content.ErrInvalid
-	}
-	if primary == "" || !slices.Contains(spaces, primary) {
+	if len(jIDs) == 0 {
 		return nil
 	}
-	job.ID = content.StableID("serving-projection", org, versionID, job.GenerationID, job.PlanID, strings.Join(spaces, ","), modelSelection)
-	// A retry with the same effective target waits for generation compatibility.
-	// A later model selection gets its own identity, even when a model returns.
-	if len(supersededID) > 0 && job.ID == supersededID[0] {
-		return ErrGenerationChanged
-	}
-	tag, err := tx.Exec(ctx, `INSERT INTO serving_projections(organization,id,record_id,version_id,generation_id,plugin_id,registration_id,plan_id,spaces,work_queue) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE(NULLIF($10,''),(SELECT work_queue FROM ingestion_receipts WHERE organization=$1 AND version_id=$4 ORDER BY accepted_at LIMIT 1),'live')) ON CONFLICT DO NOTHING`, org, job.ID, job.RecordID, versionID, job.GenerationID, job.PluginID, job.RegistrationID, job.PlanID, spaces, selectedQueue(ctx))
+
+	insRows, err := tx.Query(ctx, `WITH input AS (
+ SELECT t.organization,t.id,t.record_id,t.version_id,t.generation_id,t.plugin_id,t.registration_id,t.plan_id,
+  ARRAY(SELECT jsonb_array_elements_text(t.spaces_json)) AS spaces,
+  COALESCE(NULLIF($10,''),(SELECT rc.work_queue FROM ingestion_receipts rc WHERE rc.organization=t.organization AND rc.record_id=t.record_id AND rc.version_id=t.version_id ORDER BY rc.accepted_at LIMIT 1),'live') AS work_queue
+ FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::jsonb[])
+      AS t(organization,id,record_id,version_id,generation_id,plugin_id,registration_id,plan_id,spaces_json)
+),
+inserted AS (
+ INSERT INTO serving_projections(organization,id,record_id,version_id,generation_id,plugin_id,registration_id,plan_id,spaces,work_queue)
+ SELECT organization,id,record_id,version_id,generation_id,plugin_id,registration_id,plan_id,spaces,work_queue FROM input
+ ON CONFLICT DO NOTHING
+ RETURNING organization,id,record_id,plan_id,registration_id
+),
+pinned AS (
+ INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id,ingestion_registration_id)
+ SELECT 'serving_projection',organization,id,plan_id,registration_id FROM inserted
+)
+SELECT organization,record_id FROM inserted`,
+		jOrgs, jIDs, jRecordIDs, jVersionIDs, jGenIDs, jPluginIDs, jRegIDs, jPlanIDs, jSpacesJSON, selectedQueue(ctx))
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return nil
+	var obsOrgs, obsRecords []string
+	for insRows.Next() {
+		var org, recID string
+		if err = insRows.Scan(&org, &recID); err != nil {
+			insRows.Close()
+			return err
+		}
+		obsOrgs = append(obsOrgs, org)
+		obsRecords = append(obsRecords, recID)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id,ingestion_registration_id) VALUES('serving_projection',$1,$2,$3,$4)`, org, job.ID, job.PlanID, job.RegistrationID)
-	if err != nil {
+	if err = insRows.Err(); err != nil {
 		return err
 	}
-	return observeQueueRecords(ctx, tx, []string{org}, []string{job.RecordID})
+	if len(obsOrgs) == 0 {
+		return nil
+	}
+	return observeQueueRecords(ctx, tx, obsOrgs, obsRecords)
 }
 
 func queuePendingServingProjections(ctx context.Context, tx pgx.Tx, previous registry.Plan, next registry.Activation) error {
@@ -164,15 +329,14 @@ func queuePendingServingProjections(ctx context.Context, tx pgx.Tx, previous reg
 	if err != nil {
 		return err
 	}
+	targets := make([]servingProjectionTarget, 0, len(versions))
 	for _, v := range versions {
 		if old.For(v.mediaType) == routing.For(v.mediaType) {
 			continue
 		}
-		if err = queueServingProjection(ctx, tx, v.org, v.id); err != nil {
-			return err
-		}
+		targets = append(targets, servingProjectionTarget{org: v.org, versionID: v.id})
 	}
-	return nil
+	return queueServingProjections(ctx, tx, targets)
 }
 
 func (s ServingProjectionStore) ClaimServingProjections(ctx context.Context, limit int) ([]content.IngestionEvaluation, error) {

@@ -34,18 +34,18 @@ func (s RoutingStore) recoverRouting(ctx context.Context, tx pgx.Tx, w *routingW
 	if err != nil {
 		return false, err
 	}
+	targets := make([]servingProjectionTarget, 0, len(batch))
 	for _, r := range batch {
 		if r.current != nil {
-			if err = queueServingProjection(ctx, tx, r.org, *r.current); err != nil {
-				return false, err
-			}
+			targets = append(targets, servingProjectionTarget{org: r.org, versionID: *r.current})
 		}
 		if r.desired != nil && (r.current == nil || *r.desired != *r.current) {
-			if err = queueServingProjection(ctx, tx, r.org, *r.desired); err != nil {
-				return false, err
-			}
+			targets = append(targets, servingProjectionTarget{org: r.org, versionID: *r.desired})
 		}
 		w.cursorOrg, w.cursorRecord = r.org, r.id
+	}
+	if err = queueServingProjections(ctx, tx, targets); err != nil {
+		return false, err
 	}
 	done := len(batch) < routingBatch
 	phase := "recovery"
