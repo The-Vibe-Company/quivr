@@ -292,6 +292,8 @@ function describeAudio(version, fromHit, temporal, excerpt) {
   if (duration) audio.duration_ms = duration;
   if (language) audio.language = language;
   if (segments.length) audio.segments = Math.min(segments.length, 512);
+  const speakers = speakerCount(transcript, segments);
+  if (speakers) audio.speakers = speakers;
   if (temporal) {
     const spoken = segments
       .filter((s) => nonNegativeMs(s?.start_ms) !== undefined && nonNegativeMs(s?.end_ms) !== undefined &&
@@ -303,6 +305,21 @@ function describeAudio(version, fromHit, temporal, excerpt) {
     audio.match = { ...temporal, ...(text ? { text } : {}) };
   }
   return audio;
+}
+
+/**
+ * How many speakers a diarized transcript tells apart: its declared
+ * `speakers` and those its segments name; 0 when it names none.
+ */
+function speakerCount(transcript, segments) {
+  const names = new Set();
+  const add = (value) => {
+    const name = collapseText(value).slice(0, 64);
+    if (name) names.add(name);
+  };
+  if (Array.isArray(transcript?.speakers)) transcript.speakers.forEach(add);
+  for (const s of segments.slice(0, 512)) if (s && typeof s === "object") add(s.speaker);
+  return names.size;
 }
 
 const collapseText = (text) => (typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "");

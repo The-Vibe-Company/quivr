@@ -8,6 +8,10 @@ import {
   inferAudioType,
   languageLabel,
   overlaps,
+  SPEAKER_TONES,
+  speakerCountLabel,
+  speakerLabel,
+  speakerTone,
   spokenClock,
   transcriptOf,
 } from "../src/lib/audio.ts";
@@ -43,6 +47,45 @@ test("transcriptOf keeps well-formed segments in time order and leaves out the r
   // At most the schema's 512 segments.
   const many = Array.from({ length: 600 }, (_, i) => segment(i * 1000, i * 1000 + 900, `S${i}`));
   assert.equal(transcriptOf(extension(many)).segments.length, 512);
+});
+
+test("transcriptOf keeps who speaks, declared speakers first, and stays undiarized without them", () => {
+  const said = (start_ms, speaker, text) => ({ ...segment(start_ms, start_ms + 900, text), ...(speaker === undefined ? {} : { speaker }) });
+  const transcript = transcriptOf(extension(
+    [
+      said(3000, "speaker_2", "Troisième."),
+      said(0, " speaker_0 ", "Ouverture."),
+      said(1000, "Marie  Dupont", "Une question."),
+      said(2000, "", "Sans nom."),
+      said(4000, 7, "Pas un nom."),
+    ],
+    { speakers: ["speaker_0", "speaker_1", "speaker_0", 3, "  "] },
+  ));
+  assert.deepEqual(transcript.speakers, ["speaker_0", "speaker_1", "Marie Dupont", "speaker_2"]);
+  assert.deepEqual(
+    transcript.segments.map((s) => [s.start_ms, s.speaker]),
+    [[0, "speaker_0"], [1000, "Marie Dupont"], [2000, undefined], [3000, "speaker_2"], [4000, undefined]],
+  );
+  assert.equal("speaker" in transcript.segments[2], false);
+  // Not diarized: no speakers key, segments exactly as before.
+  const plain = transcriptOf(extension([segment(0, 900, "Bonjour.")]));
+  assert.deepEqual(plain, { language: "fr", duration_ms: 296000, segments: [{ start_ms: 0, end_ms: 900, text: "Bonjour." }] });
+  assert.equal(transcriptOf(extension([segment(0, 900, "Bonjour.")], { speakers: [] })).speakers, undefined);
+});
+
+test("speakers read as people: raw IDs counted from one, names kept, colours stable and cycling past eight", () => {
+  assert.equal(speakerLabel("speaker_0"), "Intervenant 1");
+  assert.equal(speakerLabel("SPEAKER_01"), "Intervenant 2");
+  assert.equal(speakerLabel("spk-9"), "Intervenant 10");
+  assert.equal(speakerLabel("Speaker 3"), "Intervenant 4");
+  assert.equal(speakerLabel("Marie Dupont"), "Marie Dupont");
+  assert.equal(speakerLabel("speaker_one"), "speaker_one");
+  assert.equal(speakerCountLabel(1), "1 intervenant");
+  assert.equal(speakerCountLabel(2), "2 intervenants");
+  const speakers = Array.from({ length: 10 }, (_, i) => `speaker_${i}`);
+  assert.equal(SPEAKER_TONES, 8);
+  assert.deepEqual(speakers.map((s) => speakerTone(speakers, s)), [0, 1, 2, 3, 4, 5, 6, 7, 0, 1]);
+  assert.equal(speakerTone(speakers, "inconnu"), 0);
 });
 
 test("activeSegment lights the last segment started, through a pause, and none before the first", () => {

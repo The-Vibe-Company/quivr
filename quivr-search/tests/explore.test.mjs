@@ -2501,3 +2501,64 @@ test("Explorer modality=audio searches audio passages and describes the recordin
   });
   assert.equal(item.modality, "audio");
 });
+
+// Diarization: the card counts the speakers the transcript tells apart.
+test("Explorer describes a diarized recording with its speaker count, and an undiarized one without", async () => {
+  const transcriptVersion = (id, data) => ({
+    version_id: `ver_${id}`,
+    accepted_at: "2026-10-05T08:00:00Z",
+    manifest: { parts: [{ key: "audio", role: "source", content: { kind: "blob", blob_id: `blob_${id}`, media_type: "audio/wav" } }] },
+    extensions: { "audio-transcribe.transcript": { schema_version: "1", data: { version: "1", ...data } } },
+  });
+  const versions = {
+    rec_duo: transcriptVersion("rec_duo", {
+      speakers: ["speaker_0", "speaker_1"],
+      segments: [
+        { start_ms: 0, end_ms: 1000, text: "Bonjour.", speaker: "speaker_0" },
+        { start_ms: 1000, end_ms: 2000, text: "Bonjour à vous.", speaker: "speaker_1" },
+        { start_ms: 2000, end_ms: 3000, text: "Commençons.", speaker: " speaker_0 " },
+        { start_ms: 3000, end_ms: 4000, text: "Une question.", speaker: "Marie Dupont" },
+      ],
+    }),
+    rec_solo: transcriptVersion("rec_solo", { segments: [{ start_ms: 0, end_ms: 1000, text: "Note." }] }),
+  };
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      if (path === "/v0/search")
+        return {
+          status: 200,
+          data: {
+            items: Object.keys(versions).map((id, i) => ({
+              record_id: id,
+              version_id: `ver_${id}`,
+              rank: i + 1,
+              modality: "audio",
+              media: { part_key: "audio", media_type: "audio/wav", modality: "audio" },
+            })),
+          },
+        };
+      const record = path.match(/^\/v0\/records\/(rec_\w+)$/)?.[1];
+      if (record)
+        return {
+          status: 200,
+          data: {
+            record_id: record,
+            source: { corpus_id: "talks", namespace: "web-demo", record_key: `audio/${record}.wav` },
+            withdrawn: false,
+            current_version_id: `ver_${record}`,
+          },
+        };
+      const version = path.match(/^\/v0\/records\/(rec_\w+)\/versions\//)?.[1];
+      if (version) return { status: 200, data: versions[version] };
+      return { status: 200, data: { name: "Talks", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["talks"],
+    demo: () => "talks",
+    history: { note() {}, of: () => [] },
+  });
+
+  const page = await explorer.page(new URLSearchParams({ q: "bonjour", modality: "audio" }));
+  const byId = Object.fromEntries(page.items.map((item) => [item.record_id, item.audio]));
+  assert.deepEqual(byId.rec_duo, { part_key: "audio", media_type: "audio/wav", segments: 4, speakers: 3 });
+  assert.deepEqual(byId.rec_solo, { part_key: "audio", media_type: "audio/wav", segments: 1 });
+});

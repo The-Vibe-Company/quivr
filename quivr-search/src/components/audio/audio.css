@@ -78,6 +78,17 @@
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
+.audio-card-speakers {
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: var(--subtle);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
 .audio-card-facts {
   min-width: 0;
   overflow: hidden;
@@ -249,6 +260,9 @@
   bottom: 2px !important;
   border-radius: 2px;
   background: color-mix(in srgb, var(--ink-faint) 28%, transparent);
+}
+.audio-track-speech[data-tone] {
+  background: var(--tone);
 }
 .audio-track-played {
   left: 0;
@@ -559,6 +573,108 @@
   width: 62%;
 }
 
+/* Speakers, when the transcript is diarized: one colour each, every
+   colour at least 4.5:1 on its pill in both themes; a ninth speaker reuses
+   the first colour and keeps its own label. */
+.audio-player {
+  --speaker-0: #1f5fbf;
+  --speaker-1: #a3307a;
+  --speaker-2: #9a4a00;
+  --speaker-3: #6941c6;
+  --speaker-4: #00737a;
+  --speaker-5: #b42318;
+  --speaker-6: #5c6b00;
+  --speaker-7: #475467;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .audio-player {
+    --speaker-0: #84adff;
+    --speaker-1: #f38bc8;
+    --speaker-2: #f7a65a;
+    --speaker-3: #b8a4ff;
+    --speaker-4: #5cd0d6;
+    --speaker-5: #ff9c8f;
+    --speaker-6: #c5d156;
+    --speaker-7: #b8c2d1;
+  }
+}
+:root[data-theme="dark"] .audio-player {
+  --speaker-0: #84adff;
+  --speaker-1: #f38bc8;
+  --speaker-2: #f7a65a;
+  --speaker-3: #b8a4ff;
+  --speaker-4: #5cd0d6;
+  --speaker-5: #ff9c8f;
+  --speaker-6: #c5d156;
+  --speaker-7: #b8c2d1;
+}
+.audio-player [data-tone="0"] { --tone: var(--speaker-0); }
+.audio-player [data-tone="1"] { --tone: var(--speaker-1); }
+.audio-player [data-tone="2"] { --tone: var(--speaker-2); }
+.audio-player [data-tone="3"] { --tone: var(--speaker-3); }
+.audio-player [data-tone="4"] { --tone: var(--speaker-4); }
+.audio-player [data-tone="5"] { --tone: var(--speaker-5); }
+.audio-player [data-tone="6"] { --tone: var(--speaker-6); }
+.audio-player [data-tone="7"] { --tone: var(--speaker-7); }
+.audio-speaker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  margin-inline-end: 8px;
+  padding: 0 8px 0 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--tone) 12%, var(--panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 38%, transparent);
+  color: var(--tone);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 20px;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.audio-speaker-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tone, var(--ink-faint));
+}
+.audio-speakers {
+  display: flex;
+  gap: 6px;
+  margin: 0 -2px;
+  padding: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.audio-speakers button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--panel);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.audio-speakers button:hover {
+  border-color: color-mix(in srgb, var(--tone, var(--accent)) 50%, var(--line));
+  color: var(--ink);
+}
+.audio-speakers button[aria-pressed="true"] {
+  border-color: var(--tone, var(--accent));
+  background: color-mix(in srgb, var(--tone, var(--accent)) 12%, var(--panel));
+  color: var(--tone, var(--accent));
+}
+
 /* Import -------------------------------------------------------------------- */
 .upload-audio-icon {
   display: grid;
@@ -631,5 +747,8 @@
   .audio-card-play {
     width: 40px;
     height: 40px;
+  }
+  .audio-speakers button {
+    min-height: 44px;
   }
 }
