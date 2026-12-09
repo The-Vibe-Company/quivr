@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1062,4 +1063,60 @@ func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
 			t.Fatalf("eval batch progress = %+v err=%v", doneOp.Counters, err)
 		}
 	})
+}
+
+// Owns CoveredEmbeddingsBatch: one statement returns, per segmentation, exactly
+// what CoveredEmbeddings returns for it, including spaces of both roles,
+// segmentations without coverage, an empty one and a repeated one.
+func TestCoveredEmbeddingsBatchMatchesPerSegmentationReads(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	basePool := adapterPool(t, ctx)
+	tracer := &backfillQueryCounter{}
+	cfg := basePool.Config()
+	cfg.ConnConfig.Tracer = tracer
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(traced.Close)
+
+	f := newBackfillFixtureWithPool(t, ctx, basePool, 3, 1, "example.fill")
+	// One Version also holds a target vector, so a segment has two spaces.
+	first := f.versions[0]
+	f.cover(t, ctx, first, f.segments[first].Segments[0].ID, f.target)
+	segs := []content.Segmentation{f.segments[f.versions[2]], f.segments[first], f.segments[f.unenriched[0]], {}, f.segments[f.versions[1]], f.segments[first]}
+
+	store := postgres.BackfillStore{Pool: traced}
+	tracer.take()
+	got, err := store.CoveredEmbeddingsBatch(ctx, f.org, f.generation.ID, segs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queries := tracer.take(); len(queries) != 1 {
+		t.Fatalf("CoveredEmbeddingsBatch ran %d statements, want 1: %v", len(queries), queries)
+	}
+	if len(got) != len(segs) {
+		t.Fatalf("got %d segmentations, want %d", len(got), len(segs))
+	}
+	covered := 0
+	for i, seg := range segs {
+		want, err := f.store.CoveredEmbeddings(ctx, f.org, f.generation.ID, seg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got[i], want) {
+			t.Fatalf("segmentation %d (%s): batch %+v, single %+v", i, seg.ID, got[i], want)
+		}
+		covered += len(want)
+	}
+	// Two segments per Version: 3 served Versions, the first one twice, and
+	// its extra target vector twice.
+	if covered != 2*4+2 {
+		t.Fatalf("covered %d artifacts across the batch, want 10", covered)
+	}
+	if got, err := store.CoveredEmbeddingsBatch(ctx, f.org, "generation-absent", segs[:2]); err != nil || len(got) != 2 || len(got[0]) != 0 || len(got[1]) != 0 {
+		t.Fatalf("another generation: %+v %v, want two empty lists", got, err)
+	}
 }

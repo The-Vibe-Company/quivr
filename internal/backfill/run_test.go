@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -341,13 +342,17 @@ func TestStepBoundsConcurrentVersionsAndJoinsFailures(t *testing.T) {
 			default:
 			}
 			close(plugin.release)
+			// Version 1 derives while Version 0 still holds its slot.
 			select {
-			case id := <-projection.publishedIDs:
+			case id := <-plugin.exited:
 				if id != "1" {
-					t.Fatalf("prepared %s before releasing the first Version", id)
+					t.Fatalf("derived %s before releasing the first Version", id)
 				}
 			case <-ctx.Done():
-				t.Fatal("second Version did not prepare")
+				t.Fatal("second Version did not derive")
+			}
+			if len(projection.publishedIDs) != 0 {
+				t.Fatal("published a lexical anchor before the batch joined")
 			}
 			store.mu.Lock()
 			committed := len(store.events) != 1
@@ -365,7 +370,7 @@ func TestStepBoundsConcurrentVersionsAndJoinsFailures(t *testing.T) {
 			if !errors.Is(err, failure) {
 				t.Fatalf("step error %v, want %v", err, failure)
 			}
-			if len(plugin.entered) != len(plugin.exited)-2 {
+			if len(plugin.entered) != len(plugin.exited)-1 {
 				t.Fatalf("returned with in-flight work: entered after first two %d, exited %d", len(plugin.entered), len(plugin.exited))
 			}
 			want := []string{"candidates"}
@@ -651,4 +656,223 @@ func TestStepBatchesPrefetchPublishAndCoverWithErrorIsolation(t *testing.T) {
 			t.Fatalf("leaked BulkLimiter accounting after publish saturation: %+v", st)
 		}
 	})
+}
+
+// rttCounter counts the round trips one backfill step makes to PostgreSQL and
+// to the search projection, each optionally held for a simulated latency.
+type rttCounter struct {
+	pg, projection atomic.Int64
+	latency        time.Duration
+}
+
+func (c *rttCounter) trip(n *atomic.Int64) {
+	n.Add(1)
+	if c.latency > 0 {
+		time.Sleep(c.latency)
+	}
+}
+
+// rttStore is a RunStore and BatchRunStore that answers every read in one
+// round trip; covered vectors exist in the served space only.
+type rttStore struct {
+	runStore
+	c       *rttCounter
+	mu      sync.Mutex
+	commits [][]backfill.BatchCoverItem
+}
+
+func (s *rttStore) BeginBackfill(ctx context.Context, org, id, plan string) (backfill.Target, error) {
+	s.c.trip(&s.c.pg)
+	return s.runStore.BeginBackfill(ctx, org, id, plan)
+}
+func (s *rttStore) CarryBackfillSpaces(ctx context.Context, org, id string) (content.Generation, error) {
+	s.c.trip(&s.c.pg)
+	return s.runStore.CarryBackfillSpaces(ctx, org, id)
+}
+func (s *rttStore) BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]backfill.Candidate, error) {
+	s.c.trip(&s.c.pg)
+	return s.candidates[:min(limit, len(s.candidates))], nil
+}
+func (s *rttStore) CoveredEmbeddings(_ context.Context, org, _ string, seg content.Segmentation) ([]content.Embedding, error) {
+	s.c.trip(&s.c.pg)
+	return rttCovered(org, seg), nil
+}
+func (s *rttStore) CoverBackfillBatch(_ context.Context, _, _ string, _ content.Generation, items []backfill.BatchCoverItem) error {
+	s.c.trip(&s.c.pg)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commits = append(s.commits, append([]backfill.BatchCoverItem(nil), items...))
+	return nil
+}
+
+func rttCovered(org string, seg content.Segmentation) []content.Embedding {
+	out := make([]content.Embedding, len(seg.Segments))
+	for i, p := range seg.Segments {
+		out[i] = content.Embedding{Organization: org, VersionID: seg.VersionID, SegmentID: p.ID, SpaceID: served}
+	}
+	return out
+}
+
+// rttBatchStore adds the batched covered-vector read.
+type rttBatchStore struct{ *rttStore }
+
+func (s rttBatchStore) CoveredEmbeddingsBatch(_ context.Context, org, _ string, segs []content.Segmentation) ([][]content.Embedding, error) {
+	s.c.trip(&s.c.pg)
+	out := make([][]content.Embedding, len(segs))
+	for i, seg := range segs {
+		out[i] = rttCovered(org, seg)
+	}
+	return out, nil
+}
+
+type rttPrefetched struct{}
+
+// rttContent reads Versions in one batch and a stored segmentation in one
+// round trip, unless a derivation prefetch snapshot already holds it.
+type rttContent struct {
+	runContent
+	c *rttCounter
+}
+
+func (r rttContent) TrustedVersionsContent(_ context.Context, _, _ string, ids []string) (map[string]content.Version, error) {
+	r.c.trip(&r.c.pg)
+	out := make(map[string]content.Version, len(ids))
+	for _, id := range ids {
+		out[id] = content.Version{RecordID: "r_" + id, ID: id}
+	}
+	return out, nil
+}
+func (r rttContent) PluginSegmentationOf(ctx context.Context, org string, v content.Version, recipe string) (content.Segmentation, error) {
+	if ctx.Value(rttPrefetched{}) == nil {
+		r.c.trip(&r.c.pg)
+	}
+	return r.runContent.PluginSegmentationOf(ctx, org, v, recipe)
+}
+
+// rttPrefetchPlugin loads the batch's stored derivations in one round trip.
+type rttPrefetchPlugin struct {
+	runPlugin
+	c *rttCounter
+}
+
+func (p rttPrefetchPlugin) PrefetchDerivation(context.Context, string, []content.Version, content.Generation) func(context.Context) context.Context {
+	p.c.trip(&p.c.pg)
+	return func(ctx context.Context) context.Context { return context.WithValue(ctx, rttPrefetched{}, true) }
+}
+
+type rttProjection struct {
+	c       *rttCounter
+	mu      sync.Mutex
+	anchors []string
+}
+
+func (p *rttProjection) Publish(_ context.Context, _ content.Generation, _, _, _ string, v content.Version, _ content.Segmentation) error {
+	p.c.trip(&p.c.projection)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.anchors = append(p.anchors, v.ID)
+	return nil
+}
+func (p *rttProjection) PublishEmbeddings(context.Context, content.Generation, string, []content.EmbeddingData) error {
+	p.c.trip(&p.c.projection)
+	return nil
+}
+func (p *rttProjection) PublishEmbeddingsBatch(_ context.Context, _ content.Generation, _ string, docs [][]content.EmbeddingData) []error {
+	p.c.trip(&p.c.projection)
+	return make([]error, len(docs))
+}
+
+// rttBatchProjection adds the batched lexical publication.
+type rttBatchProjection struct{ *rttProjection }
+
+func (p rttBatchProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, docs []content.DocumentProjection) error {
+	p.c.trip(&p.c.projection)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, d := range docs {
+		p.anchors = append(p.anchors, d.Version.ID)
+	}
+	return nil
+}
+
+// rttStep runs one full step of 200 candidates, every other one an
+// independent owner, with or without the batch capabilities.
+func rttStep(ctx context.Context, latency time.Duration, batched bool) (*rttCounter, *rttStore, *rttProjection, error) {
+	c := &rttCounter{latency: latency}
+	var candidates []backfill.Candidate
+	for i := 0; i < 200; i++ {
+		id := fmt.Sprintf("v%03d", i)
+		candidates = append(candidates, backfill.Candidate{RecordID: "r_" + id, VersionID: id, Namespace: "docs", Recipe: "plugin:p@1", Independent: i%2 == 1})
+	}
+	store := &rttStore{runStore: runStore{state: operations.StateRunning, registered: "reg", candidates: candidates}, c: c}
+	projection := &rttProjection{c: c}
+	b := backfill.Backfiller{Cancellation: store, Content: rttContent{c: c}, Pinned: pinnedPlan{"reg"}, Settings: backfill.Settings{Rate: 200, Concurrency: 8}}
+	if batched {
+		b.Store, b.Plugin, b.Projection = rttBatchStore{store}, rttPrefetchPlugin{c: c}, rttBatchProjection{projection}
+	} else {
+		b.Store, b.Plugin, b.Projection = store, runPlugin{}, projection
+	}
+	_, err := b.Step(ctx, "org", "op")
+	return c, store, projection, err
+}
+
+// One step derives its batch with one derivation prefetch, one covered-vector
+// read and one lexical publication instead of one of each per Version, and
+// commits exactly what the per-Version path commits.
+func TestStepBatchesDerivationReadsAndLexicalPublication(t *testing.T) {
+	type result struct {
+		pg, projection int64
+		commits        [][]backfill.BatchCoverItem
+		anchors        []string
+	}
+	run := func(batched bool) result {
+		c, store, projection, err := rttStep(context.Background(), 0, batched)
+		if err != nil {
+			t.Fatalf("batched=%v: %v", batched, err)
+		}
+		sort.Strings(projection.anchors)
+		return result{c.pg.Load(), c.projection.Load(), store.commits, projection.anchors}
+	}
+	perVersion, batch := run(false), run(true)
+	// Fixed: begin, carry, candidates, version read, commit. Per Version: a
+	// covered read each, a segmentation read per standard owner, a lexical
+	// publication per independent owner; plus one embeddings batch.
+	if perVersion.pg != 5+200+100 || perVersion.projection != 100+1 {
+		t.Fatalf("per-Version path: %d PostgreSQL and %d projection round trips, want 305 and 101", perVersion.pg, perVersion.projection)
+	}
+	if batch.pg != 5+1+1 || batch.projection != 1+1 {
+		t.Fatalf("batched path: %d PostgreSQL and %d projection round trips, want 7 and 2", batch.pg, batch.projection)
+	}
+	if len(perVersion.commits) != 1 || len(batch.commits) != 1 || len(batch.commits[0]) != 200 {
+		t.Fatalf("commits: per-Version %d, batched %d, want one batch of 200 each", len(perVersion.commits), len(batch.commits))
+	}
+	for i, want := range perVersion.commits[0] {
+		got := batch.commits[0][i]
+		if got.VersionID != want.VersionID || got.Independent != want.Independent || got.SkipCode != want.SkipCode || spacesOf(got.Artifacts) != spacesOf(want.Artifacts) || got.Segmentation.ID != want.Segmentation.ID {
+			t.Fatalf("item %d: batched %+v, per-Version %+v", i, got, want)
+		}
+	}
+	if !equal(batch.anchors, perVersion.anchors) || len(batch.anchors) != 100 {
+		t.Fatalf("lexical anchors: batched %v, per-Version %v", batch.anchors, perVersion.anchors)
+	}
+}
+
+// BenchmarkStepRoundTrips measures one 200-Version step at a simulated 1 ms
+// round trip, per the performance guide. It reports PostgreSQL and projection
+// round trips per step; compare -bench output with and without the change.
+func BenchmarkStepRoundTrips(b *testing.B) {
+	for _, batched := range []bool{false, true} {
+		b.Run(fmt.Sprintf("batched=%v", batched), func(b *testing.B) {
+			var pg, projection int64
+			for i := 0; i < b.N; i++ {
+				c, _, _, err := rttStep(context.Background(), time.Millisecond, batched)
+				if err != nil {
+					b.Fatal(err)
+				}
+				pg, projection = c.pg.Load(), c.projection.Load()
+			}
+			b.ReportMetric(float64(pg), "pg_rtt/op")
+			b.ReportMetric(float64(projection), "projection_rtt/op")
+		})
+	}
 }
