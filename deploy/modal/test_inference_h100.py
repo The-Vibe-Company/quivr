@@ -75,7 +75,7 @@ class ModalInvalidError(Exception):
 
 def load_entrypoint(env=None, *, supports_routing=True):
     """Import inference_h100.py with an in-memory Modal recorder; never launches compute."""
-    recorded = {'cls': [], 'function': [], 'concurrent': [], 'method': []}
+    recorded = {'cls': [], 'function': [], 'concurrent': [], 'method': [], 'volume': []}
 
     class FakeImage:
         def __init__(self):
@@ -134,6 +134,13 @@ def load_entrypoint(env=None, *, supports_routing=True):
     fake_modal.method = method
     fake_modal.concurrent = lambda **kwargs: (recorded['concurrent'].append(kwargs) or (lambda fn: fn))
     fake_modal.asgi_app = lambda **kwargs: (lambda fn: fn)
+
+    def volume_from_name(name, **kwargs):
+        volume = types.SimpleNamespace(name=name, options=kwargs, commits=0)
+        recorded['volume'].append(volume)
+        return volume
+
+    fake_modal.Volume = types.SimpleNamespace(from_name=volume_from_name)
     spec = importlib.util.spec_from_file_location('inference_h100_under_test', HERE / 'inference_h100.py')
     module = importlib.util.module_from_spec(spec)
     with patch.dict(os.environ, env or {}, clear=False), patch.dict(sys.modules, {'modal': fake_modal}):
@@ -3201,6 +3208,292 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             txt_req = core.ScoreRequest((('harbour', 'doc a'), ('harbour', 'doc b longer')), 'judge', False, 'right')
             finish_score(worker._score(txt_req))
             self.assertTrue(any(call[3] for call in worker.reranker.calls))
+
+
+
+class EmbedderCompileTest(unittest.TestCase):
+    """EMBEDDER_COMPILE: opt-in torch.compile for EmbeddingGemma 2 plus a persistent Inductor cache."""
+
+    @classmethod
+    def setUpClass(cls):
+        with patch.dict(os.environ, clear=True):
+            cls.mod, cls.recorded = load_entrypoint()
+
+    @staticmethod
+    def fake_compile_torch(events):
+        fake_torch = types.ModuleType('torch')
+        fake_torch._dynamo = types.SimpleNamespace(
+            config=types.SimpleNamespace(cache_size_limit=64, recompile_limit=64))
+
+        def compile_fn(target, **kwargs):
+            events.append(('torch.compile', target, kwargs))
+            return ('compiled', target)
+
+        fake_torch.compile = compile_fn
+        return fake_torch
+
+    def test_mode_parsing_accepts_aliases_and_falls_back_to_off(self):
+        parse = self.mod._embedder_compile_mode
+        for raw, expected in (
+            ('0', 'off'), ('off', 'off'), (' OFF ', 'off'), ('', 'off'), (None, 'off'),
+            ('regional', 'regional'), ('Regional', 'regional'),
+            ('1', 'full'), ('full', 'full'), ('FULL', 'full'),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(parse(raw), expected)
+        for raw in ('2', 'max-autotune', 'layers', 'yes please'):
+            with self.subTest(raw=raw), patch('sys.stderr'):
+                self.assertEqual(parse(raw), 'off')
+        with patch.dict(os.environ, clear=True), patch('sys.stderr'):
+            invalid, recorded = load_entrypoint({'EMBEDDER_COMPILE': 'bogus'})
+        self.assertEqual(invalid.EMBEDDER_COMPILE, 'off')
+        self.assertFalse(invalid.EMBEDDER_COMPILE_ENABLED)
+        self.assertEqual(recorded['volume'], [])
+
+    def test_default_off_leaves_the_deployment_unchanged(self):
+        mod, recorded = self.mod, self.recorded
+        self.assertEqual(mod.EMBEDDER_COMPILE, 'off')
+        self.assertFalse(mod.EMBEDDER_COMPILE_ENABLED)
+        self.assertIsNone(mod.EMBEDDER_COMPILE_CACHE_VOLUME)
+        self.assertIsNone(mod.inductor_cache_volume)
+        self.assertEqual(mod.EMBEDDER, ('google/embeddinggemma-2', '914f7f89142e33e77833254d9c9b90c3cef7303b',
+                                        'apache-2.0'))
+        self.assertEqual(mod.RERANKER_COMPILE, '0')
+        self.assertEqual(recorded['volume'], [])
+        self.assertNotIn('EMBEDDER_COMPILE', mod.DEPLOY_ENV)
+        self.assertNotIn('EMBEDDER_COMPILE_CACHE_VOLUME', mod.DEPLOY_ENV)
+        (gpu_cls,) = recorded['cls']
+        self.assertNotIn('volumes', gpu_cls)
+        self.assertNotIn('startup_timeout', gpu_cls)
+        self.assertEqual(gpu_cls['timeout'], 90)
+        self.assertFalse(any(key.startswith(('TORCHINDUCTOR_', 'TRITON_')) for key in gpu_cls['image'].env_vars))
+        # The cache volume setting alone never mounts anything while compile is off.
+        with patch.dict(os.environ, clear=True):
+            mod_vol, rec_vol = load_entrypoint({'EMBEDDER_COMPILE_CACHE_VOLUME': 'custom-cache'})
+        self.assertIsNone(mod_vol.EMBEDDER_COMPILE_CACHE_VOLUME)
+        self.assertEqual(rec_vol['volume'], [])
+        self.assertNotIn('volumes', rec_vol['cls'][0])
+
+        # The enter hook never compiles or warms up the embedder by default.
+        worker = object.__new__(mod.Inference)
+        with patch.object(mod, 'compile_embedder', side_effect=AssertionError('compiled by default')), \
+                patch.object(mod.Inference, '_warmup_embedder', side_effect=AssertionError('warmed by default')):
+            self._run_load(mod, worker)
+
+    def _run_load(self, mod, worker):
+        class FakeTok:
+            padding_side = 'right'
+            pad_token_id = 0
+
+            def encode(self, _text, add_special_tokens=False):
+                return [1, 2]
+
+            def convert_tokens_to_ids(self, label):
+                return 1 if label == 'no' else 2
+
+        class FakeModel:
+            def to(self, *_args, **_kwargs):
+                return self
+
+            def eval(self):
+                return self
+
+        embedder = FakeModel()
+        embedder.tokenizer = None
+        fake_torch = fake_torch_module()
+        fake_torch.set_float32_matmul_precision = lambda precision: None
+        licences = {'/models/embedder/README.md': mod.EMBEDDER[2],
+                    '/models/reranker/README.md': mod.RERANKER_LICENSE}
+        card = types.SimpleNamespace(
+            load=lambda path: types.SimpleNamespace(data=types.SimpleNamespace(license=licences[path])))
+        fakes = {
+            'torch': fake_torch,
+            'huggingface_hub': types.SimpleNamespace(ModelCard=card),
+            'sentence_transformers': types.SimpleNamespace(SentenceTransformer=lambda *a, **kw: embedder),
+            'transformers': types.SimpleNamespace(
+                AutoModelForCausalLM=types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeModel()),
+                AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTok())),
+        }
+        with patch.dict(sys.modules, fakes):
+            mod.Inference.load(worker)
+        for name in ('gpu_thread', 'cpu_thread', 'score_cpu_thread', 'classify_cpu_thread', 'mm_cpu_thread'):
+            pool = getattr(worker, name, None)
+            if pool is not None:
+                self.addCleanup(pool.shutdown, wait=True)
+        return embedder
+
+    def test_opt_in_load_compiles_then_warms_up_after_workers_exist(self):
+        with patch.dict(os.environ, clear=True):
+            mod, _ = load_entrypoint({'EMBEDDER_COMPILE': 'regional', 'EMBEDDER_COMPILE_CACHE_VOLUME': 'off'})
+        events = []
+        worker = object.__new__(mod.Inference)
+
+        def warmup(inner_self):
+            self.assertTrue(hasattr(inner_self, 'gpu_thread'))
+            self.assertTrue(hasattr(inner_self, 'preprocess_lock'))
+            events.append('warmup')
+
+        with patch.object(mod, 'compile_embedder', side_effect=lambda emb, mode: events.append(('compile', mode))), \
+                patch.object(mod.Inference, '_warmup_embedder', warmup):
+            embedder = self._run_load(mod, worker)
+        self.assertIs(worker.embedder, embedder)
+        self.assertEqual(events, [('compile', 'regional'), 'warmup'])
+
+    def test_regional_helper_compiles_only_language_model_blocks(self):
+        events = []
+
+        class Block:
+            def __init__(self, name):
+                self.name = name
+
+            def compile(self, **kwargs):
+                events.append((self.name, kwargs))
+
+        text_layers = [Block('text0'), Block('text1'), Block('text2')]
+        vision_layers = [Block('vision0'), Block('vision1'), Block('vision2'), Block('vision3')]
+        embedder = types.SimpleNamespace(named_modules=lambda: iter([
+            ('', object()),
+            ('0.auto_model.model.vision_tower.encoder.layers', vision_layers),
+            ('0.auto_model.model.language_model.layers', text_layers),
+            ('0.auto_model.model.language_model.layers.0', text_layers[0]),
+        ]))
+        fake_torch = self.fake_compile_torch(events)
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            self.assertEqual(self.mod.compile_embedder_regional(embedder), 3)
+        self.assertEqual(events, [(f'text{i}', {'mode': 'default', 'dynamic': True}) for i in range(3)])
+        self.assertEqual(fake_torch._dynamo.config.recompile_limit, 8)
+
+        # Without a language_model, the largest non-vision/audio `layers` list is used; blocks without
+        # an in-place `compile` are replaced by torch.compile(...).
+        events.clear()
+        plain = [object(), object()]
+        fallback = types.SimpleNamespace(named_modules=lambda: iter([
+            ('0.auto_model.audio_tower.layers', [object()] * 5),
+            ('0.auto_model.layers', plain),
+        ]))
+        with patch.dict(sys.modules, {'torch': self.fake_compile_torch(events)}):
+            self.assertEqual(self.mod.compile_embedder_regional(fallback), 2)
+        self.assertTrue(all(item[0] == 'compiled' for item in plain))
+        self.assertEqual([kwargs for _, _, kwargs in events], [{'mode': 'default', 'dynamic': True}] * 2)
+
+        # Nothing to compile is a no-op, never an error.
+        self.assertEqual(self.mod.compile_embedder_regional(object()), 0)
+        self.assertEqual(self.mod.compile_embedder_regional(types.SimpleNamespace(named_modules=lambda: iter([]))), 0)
+
+    def test_full_helper_compiles_forward_in_place(self):
+        calls = []
+        embedder = types.SimpleNamespace(compile=lambda **kwargs: calls.append(kwargs))
+        self.assertIs(self.mod.compile_embedder_full(embedder), embedder)
+        self.assertEqual(calls, [{'mode': 'default', 'dynamic': True}])
+
+        events = []
+
+        def forward(features):
+            return features
+
+        legacy = types.SimpleNamespace(forward=forward)
+        with patch.dict(sys.modules, {'torch': self.fake_compile_torch(events)}):
+            self.mod.compile_embedder_full(legacy)
+        self.assertEqual(legacy.forward, ('compiled', forward))
+        self.assertEqual(events, [('torch.compile', forward, {'mode': 'default', 'dynamic': True})])
+
+        with patch.object(self.mod, 'compile_embedder_full') as full, \
+                patch.object(self.mod, 'compile_embedder_regional', return_value=4) as regional:
+            self.assertEqual(self.mod.compile_embedder(embedder, 'off'), 0)
+            self.assertEqual(self.mod.compile_embedder(embedder, 'regional'), 4)
+            self.assertEqual(self.mod.compile_embedder(embedder, 'full'), 1)
+        regional.assert_called_once_with(embedder)
+        full.assert_called_once_with(embedder)
+
+    def test_inductor_cache_environment_and_volume_name(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            environ = {'UNRELATED': 'kept'}
+            settings = self.mod._configure_inductor_cache(environ, tmp)
+            self.assertEqual(settings, {
+                'TORCHINDUCTOR_CACHE_DIR': tmp,
+                'TORCHINDUCTOR_FX_GRAPH_CACHE': '1',
+                'TORCHINDUCTOR_AUTOGRAD_CACHE': '1',
+                'TRITON_CACHE_DIR': f'{tmp}/triton',
+            })
+            self.assertEqual(environ, {'UNRELATED': 'kept', **settings})
+            self.assertTrue(pathlib.Path(tmp, 'triton').is_dir())
+        environ = {}
+        self.assertEqual(self.mod._configure_inductor_cache(environ, ''), {})
+        self.assertEqual(environ, {})
+
+        name = self.mod._inductor_cache_volume_name
+        self.assertIsNone(name(None, 'off'))
+        self.assertIsNone(name('my-cache', 'off'))
+        self.assertEqual(name(None, 'regional'), 'quivr-inference-inductor-cache')
+        self.assertEqual(name(' my-cache ', 'full'), 'my-cache')
+        for disabled in ('', 'off', '0', 'OFF'):
+            self.assertIsNone(name(disabled, 'full'))
+        with self.assertRaises(ValueError):
+            name('bad/name', 'full')
+
+    def test_opt_in_mounts_cache_volume_and_raises_startup_timeout(self):
+        for mode, expected in (('regional', 'regional'), ('1', 'full'), ('full', 'full')):
+            with self.subTest(mode=mode), patch.dict(os.environ, clear=True):
+                mod, recorded = load_entrypoint({'EMBEDDER_COMPILE': mode})
+                self.assertEqual(mod.EMBEDDER_COMPILE, expected)
+                (volume,) = recorded['volume']
+                self.assertEqual((volume.name, volume.options),
+                                 ('quivr-inference-inductor-cache', {'create_if_missing': True}))
+                self.assertIs(mod.inductor_cache_volume, volume)
+                (gpu_cls,) = recorded['cls']
+                self.assertEqual(gpu_cls['volumes'], {'/cache/inductor': volume})
+                self.assertEqual(gpu_cls['startup_timeout'], 600)
+                self.assertEqual(gpu_cls['timeout'], 90)
+                self.assertEqual((gpu_cls['gpu'], gpu_cls['max_containers']), ('H100', 1))
+                env = gpu_cls['image'].env_vars
+                self.assertEqual(env['TORCHINDUCTOR_CACHE_DIR'], '/cache/inductor')
+                self.assertEqual(env['TORCHINDUCTOR_FX_GRAPH_CACHE'], '1')
+                self.assertEqual(env['TORCHINDUCTOR_AUTOGRAD_CACHE'], '1')
+                self.assertEqual(env['EMBEDDER_COMPILE'], expected)
+                self.assertEqual(mod.EMBEDDER[0], 'google/embeddinggemma-2')
+                self.assertEqual(mod.RERANKER_COMPILE, '0')
+        with patch.dict(os.environ, clear=True):
+            mod, recorded = load_entrypoint({'EMBEDDER_COMPILE': 'regional', 'EMBEDDER_COMPILE_CACHE_VOLUME': 'off'})
+        self.assertEqual(recorded['volume'], [])
+        self.assertNotIn('volumes', recorded['cls'][0])
+        self.assertEqual(recorded['cls'][0]['startup_timeout'], 600)
+        self.assertEqual(mod.DEPLOY_ENV['EMBEDDER_COMPILE_CACHE_VOLUME'], 'off')
+
+    def test_warmup_runs_q1_and_b8_through_the_live_path_and_commits_the_cache(self):
+        mod = self.mod
+        calls = []
+        worker = object.__new__(mod.Inference)
+        worker._run_slice = lambda kind, key, payloads: calls.append((kind, key, len(payloads))) or [b''] * len(payloads)
+        volume = types.SimpleNamespace(commits=0)
+
+        def commit():
+            volume.commits += 1
+
+        volume.commit = commit
+        fake_torch = types.ModuleType('torch')
+        with patch.dict(sys.modules, {'torch': fake_torch}), patch.object(mod, 'inductor_cache_volume', volume), \
+                patch('sys.stderr'):
+            worker._warmup_embedder()
+        self.assertEqual(calls, [('embed', ('text',), 1), ('embed', ('text',), 8)])
+        self.assertEqual(volume.commits, 1)
+
+        # A failed commit is logged, never fatal; no volume means no commit.
+        def broken():
+            raise OSError('volume unavailable')
+
+        volume.commit = broken
+        with patch.dict(sys.modules, {'torch': fake_torch}), patch.object(mod, 'inductor_cache_volume', volume), \
+                patch('sys.stderr'):
+            worker._warmup_embedder()
+        with patch.dict(sys.modules, {'torch': fake_torch}), patch.object(mod, 'inductor_cache_volume', None), \
+                patch('sys.stderr'):
+            worker._warmup_embedder()
+
+        worker._run_slice = lambda kind, key, payloads: []
+        with patch.dict(sys.modules, {'torch': fake_torch}), self.assertRaises(RuntimeError), patch('sys.stderr'):
+            worker._warmup_embedder()
 
 
 if __name__ == '__main__':
