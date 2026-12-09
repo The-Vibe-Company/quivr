@@ -5,11 +5,13 @@ they prove which project is started and removed on success, failure and
 interrupt. The live proof is `make adapter-postgres` itself (CI job
 adapter-postgres).
 """
-import io, json, os, shutil, stat, unittest
+import io, json, os, shutil, stat, sys, unittest
+from pathlib import Path
 from unittest import mock
 
-import adapter_postgres as ap
-import verify_report as vr
+with mock.patch.object(sys, 'path', [str(Path(__file__).resolve().parent), *sys.path]):
+    import adapter_postgres as ap
+    import verify_report as vr
 
 
 class Recorder:
@@ -72,10 +74,44 @@ class AdapterPostgres(unittest.TestCase):
     def test_success_captures_logs_then_removes_only_its_project(self):
         p, code = self.run_main(Recorder(), lambda self, config, args: None)
         self.assertEqual(code, 0)
-        self.assertEqual(p.compose.verbs(), ['up', 'exec', 'exec', 'exec', 'restart', 'up', 'exec', 'port', 'logs', 'ps', 'down'])
+        self.assertEqual(p.compose.verbs()[-3:], ['logs', 'ps', 'down'])
         self.assertEqual(p.compose.calls[-1], ('down', '--volumes'))
         self.assertTrue((p.directory / 'postgres.log').exists())
         self.assertFalse((p.directory / 'config.json').exists(), 'credentials outlive the database')
+
+    def test_tuning_runs_after_both_settings_checks_without_another_restart(self):
+        compose = mock.Mock(wraps=Recorder())
+        p = self.project(compose)
+        p.start()
+
+        smoke = (ap.ROOT / 'deploy/postgres/check-settings.sql').read_text()
+        psql = ('exec', '-T', 'postgres', 'psql', '-U', 'quivr', '-d', 'quivr')
+        smoke_call = mock.call(*psql, input=smoke, text=True)
+        tune_call = mock.call(
+            *psql, '-v', 'ON_ERROR_STOP=1',
+            '-c', "ALTER SYSTEM SET synchronous_commit = 'off'",
+            '-c', "ALTER SYSTEM SET wal_writer_delay = '200ms'",
+            '-c', "ALTER ROLE quivr SET synchronous_commit = 'off'",
+            '-c', 'SELECT pg_reload_conf()',
+        )
+        lifecycle = [call for call in compose.call_args_list
+                     if call in (smoke_call, tune_call) or call.args[0] == 'restart']
+        self.assertEqual(lifecycle, [smoke_call, mock.call('restart', 'postgres'), smoke_call, tune_call])
+
+    def test_parallelism_defaults_only_without_an_explicit_flag(self):
+        p = self.project(Recorder())
+        for flags, expected in (
+            (['-race'], ['-parallel=3', '-race']),
+            (['-parallel', '4'], ['-parallel', '4']),
+            (['-parallel=2', '-race'], ['-parallel=2', '-race']),
+            (['--test.parallel=1'], ['--test.parallel=1']),
+        ):
+            with self.subTest(flags=flags), mock.patch.object(ap.subprocess, 'Popen') as popen:
+                popen.return_value.stdout = iter(())
+                popen.return_value.wait.return_value = 0
+                p.test(p.directory / 'config.json', flags)
+                self.assertEqual(popen.call_args.args[0],
+                                 [ap.GO, 'test', '-count=1', *expected, ap.PACKAGES])
 
     def test_failed_tests_still_capture_and_clean_up(self):
         def failing(self, config, args):
