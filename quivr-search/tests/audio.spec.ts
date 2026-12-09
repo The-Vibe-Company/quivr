@@ -311,10 +311,10 @@ test("le lecteur se commande au clavier et à la souris : lecture, sauts, vitess
   await page.keyboard.press("Space");
   await expect(play).toHaveAccessibleName("Lire");
 
-  // → and ← skip 10 s.
+  // → and ← step 5 s; the buttons skip 10 s.
   const before = await audio.evaluate((a: HTMLAudioElement) => a.currentTime);
   await page.keyboard.press("ArrowRight");
-  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(before + 10, 0);
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(before + 5, 0);
   await page.keyboard.press("ArrowLeft");
   await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(before, 0);
   await player(page).getByRole("button", { name: "Avancer de 10 secondes" }).click();

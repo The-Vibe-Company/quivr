@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -25,10 +25,73 @@ import {
 } from "../../lib/images";
 import { loadRecord, loadVersion, peekVersion } from "../../lib/recordCache";
 import { APIError } from "../../lib/search";
+import { createPrewarmer, neighborIndices, saveData } from "./prewarm";
 import "../../images.css";
+
+// Arrow keys held down skip through many images: the neighbors are warmed once the viewer rests.
+const PREWARM_DELAY_MS = 120;
 
 const imageUrl = (item: ImageItem, variant: "preview" | "thumbnail" | "original") =>
   partContentUrl(item.record_id, item.version_id, item.media.part_key, variant);
+
+/** The facts beside the image: its EXIF/IPTC rows, then dimensions, format and common metadata, deduplicated by label. */
+function factRowsOf(
+  item: ImageItem,
+  meta: ReturnType<typeof imageMetadataOf>,
+  commonMeta: ReturnType<typeof commonMetadataOf>,
+): [string, string][] {
+  const factRows: [string, string][] = [];
+  const factIndex = new Map<string, number>();
+  const addFact = (label: string, value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const existingAt = factIndex.get(label);
+    if (existingAt === undefined) {
+      factIndex.set(label, factRows.length);
+      factRows.push([label, trimmed]);
+      return;
+    }
+    const existing = factRows[existingAt][1];
+    if (existing.toLowerCase() === trimmed.toLowerCase()) return;
+    const seen = new Set(
+      existing
+        .split(",")
+        .map((part) => part.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const extras = trimmed
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part && !seen.has(part.toLowerCase()));
+    if (extras.length) {
+      factRows[existingAt] = [label, `${existing}, ${extras.join(", ")}`];
+    }
+  };
+  if (meta) {
+    for (const [label, value] of imageFactRows(meta, { includeKeywords: true })) {
+      addFact(label, value);
+    }
+  }
+  if (!factIndex.has("Dimensions") && item.media.width && item.media.height) {
+    addFact(
+      "Dimensions",
+      `${countLabel(item.media.width)} × ${countLabel(item.media.height)} px`,
+    );
+  }
+  if (!factIndex.has("Format") && item.media.media_type) {
+    addFact(
+      "Format",
+      item.media.media_type.replace(/^image\//i, "").toUpperCase(),
+    );
+  }
+  if (commonMeta) {
+    for (const [label, value] of commonMetadataFactRows(commonMeta)) {
+      addFact(label, value);
+    }
+  }
+
+  return factRows;
+}
 
 async function loadImageVersion(recordId: string, versionId: string) {
   const cached = peekVersion(recordId, versionId);
@@ -127,6 +190,10 @@ export function ImageLightbox({
   // Keyboard navigation: Escape closes, ArrowLeft/ArrowRight moves prev/next.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // Alt+← is the browser's Back, and a field keeps its own arrows.
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target as Element | null;
+      if (event.key !== "Escape" && target?.closest?.('input, select, textarea, [contenteditable]:not([contenteditable="false"])')) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
@@ -156,34 +223,49 @@ export function ImageLightbox({
     return () => { active = false; };
   }, [recordId, versionId, detailKey, onUnauthorized]);
 
-  const previous = items[index - 1];
-  const next = items[index + 1];
+  // The previews either side, warmed once the viewer rests on an image: bounded to
+  // the two neighbors, and cancelled when the viewer moves on or closes.
+  const [prewarmer] = useState(() => createPrewarmer());
+  useEffect(() => () => prewarmer.dispose(), [prewarmer]);
+  const neighbors = useMemo(
+    () => neighborIndices(index, items.length).map((at) => items[at]),
+    [items, index],
+  );
+  const shownPreview = item ? imageUrl(item, "preview") : "";
   useEffect(() => {
+    if (!neighbors.length || saveData()) return;
     let active = true;
-    const preloads = [previous, next].flatMap((neighbor) => {
-      if (!neighbor) return [];
-      const image = new Image();
-      image.fetchPriority = "low";
-      image.src = imageUrl(neighbor, "preview");
-      void loadImageVersion(neighbor.record_id, neighbor.version_id).catch((error) => {
-        if (active && error instanceof APIError && error.status === 401) onUnauthorized();
-      });
-      return [image];
-    });
+    const timer = setTimeout(() => {
+      prewarmer.sync(neighbors.map((neighbor) => imageUrl(neighbor, "preview")), [shownPreview]);
+      for (const neighbor of neighbors) {
+        void loadImageVersion(neighbor.record_id, neighbor.version_id).catch((error) => {
+          if (active && error instanceof APIError && error.status === 401) onUnauthorized();
+        });
+      }
+    }, PREWARM_DELAY_MS);
     return () => {
       active = false;
-      for (const image of preloads) image.removeAttribute("src");
+      clearTimeout(timer);
     };
-  }, [previous, next, onUnauthorized]);
+  }, [neighbors, shownPreview, prewarmer, onUnauthorized]);
+
+  const version = item
+    ? detail?.key === detailKey
+      ? detail.version
+      : peekVersion(item.record_id, item.version_id)
+    : undefined;
+  const meta = useMemo(() => imageMetadataOf(version), [version]);
+  const commonMeta = useMemo(() => commonMetadataOf(version), [version]);
+  const contents = useMemo(() => (version ? textsOf(version) : null), [version]);
+  const factRows = useMemo(
+    () => (item ? factRowsOf(item, meta, commonMeta) : []),
+    [item, meta, commonMeta],
+  );
 
   if (!item) return null;
 
   const originalUrl = imageUrl(item, "original");
-  const version = detail?.key === detailKey ? detail.version : peekVersion(item.record_id, item.version_id);
   const loadingDetail = !version && detail?.key !== detailKey;
-  const contents = version ? textsOf(version) : null;
-  const meta = imageMetadataOf(version);
-  const commonMeta = commonMetadataOf(version);
   const fullCaption =
     contents?.captions
       .map((part) => part.text.trim())
@@ -196,56 +278,6 @@ export function ImageLightbox({
   const caption = fullCaption && fullCaption !== headline ? fullCaption : "";
   const sourceText =
     meta?.credit || meta?.source || commonMeta?.source || item.source;
-
-  const factRows: [string, string][] = [];
-  const factIndex = new Map<string, number>();
-  const addFact = (label: string, value: string) => {
-    const trimmed = value.trim();
-    if (!trimmed) return;
-    const existingAt = factIndex.get(label);
-    if (existingAt === undefined) {
-      factIndex.set(label, factRows.length);
-      factRows.push([label, trimmed]);
-      return;
-    }
-    const existing = factRows[existingAt][1];
-    if (existing.toLowerCase() === trimmed.toLowerCase()) return;
-    const seen = new Set(
-      existing
-        .split(",")
-        .map((part) => part.trim().toLowerCase())
-        .filter(Boolean),
-    );
-    const extras = trimmed
-      .split(",")
-      .map((part) => part.trim())
-      .filter((part) => part && !seen.has(part.toLowerCase()));
-    if (extras.length) {
-      factRows[existingAt] = [label, `${existing}, ${extras.join(", ")}`];
-    }
-  };
-  if (meta) {
-    for (const [label, value] of imageFactRows(meta, { includeKeywords: true })) {
-      addFact(label, value);
-    }
-  }
-  if (!factIndex.has("Dimensions") && item.media.width && item.media.height) {
-    addFact(
-      "Dimensions",
-      `${countLabel(item.media.width)} × ${countLabel(item.media.height)} px`,
-    );
-  }
-  if (!factIndex.has("Format") && item.media.media_type) {
-    addFact(
-      "Format",
-      item.media.media_type.replace(/^image\//i, "").toUpperCase(),
-    );
-  }
-  if (commonMeta) {
-    for (const [label, value] of commonMetadataFactRows(commonMeta)) {
-      addFact(label, value);
-    }
-  }
 
   const resolvedBlobId =
     item.media.blob_id || imagePartOf(version)?.content.blob_id || "";
@@ -273,8 +305,11 @@ export function ImageLightbox({
       <div className="img-lightbox-frame">
         <header className="img-lightbox-head">
           <div className="img-lightbox-counter">
-            <span>
+            <span aria-hidden="true">
               {index + 1} / {items.length}
+            </span>
+            <span className="visually-hidden" aria-live="polite" aria-atomic="true">
+              Image {index + 1} sur {items.length}
             </span>
             {item.corpus_id && (
               <span className="img-pill">{corpusName(item.corpus_id)}</span>
@@ -288,6 +323,7 @@ export function ImageLightbox({
             className="icon-button"
             onClick={onClose}
             aria-label="Fermer la visionneuse"
+            aria-keyshortcuts="Escape"
           >
             <X size={20} aria-hidden="true" />
           </button>
@@ -301,6 +337,8 @@ export function ImageLightbox({
               onClick={() => onIndex(index - 1)}
               disabled={!hasPrev}
               aria-label="Image précédente"
+              aria-keyshortcuts="ArrowLeft"
+              title="Image précédente (←)"
             >
               <ArrowLeft size={20} aria-hidden="true" />
             </button>
@@ -313,6 +351,8 @@ export function ImageLightbox({
               onClick={() => onIndex(index + 1)}
               disabled={!hasNext}
               aria-label="Image suivante"
+              aria-keyshortcuts="ArrowRight"
+              title="Image suivante (→)"
             >
               <ArrowRight size={20} aria-hidden="true" />
             </button>
