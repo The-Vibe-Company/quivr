@@ -138,7 +138,10 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 		writeError(w, err, publicerr.SearchUnavailable)
 		return
 	}
-	response := transport.SearchResponse{ExcludedCorpora: exclusionsToTransport(result.ExcludedCorpora), RetrievalProfile: transport.SearchProfile{Name: result.Profile, Version: result.ProfileVersion}}
+	response := searchResponse{SearchResponse: transport.SearchResponse{
+		ExcludedCorpora:  exclusionsToTransport(result.ExcludedCorpora),
+		RetrievalProfile: transport.SearchProfile{Name: result.Profile, Version: result.ProfileVersion},
+	}}
 	if len(result.Degraded) > 0 {
 		degraded := make([]transport.SearchDegradation, 0, len(result.Degraded))
 		reasons := make([]string, 0, len(result.Degraded))
@@ -160,8 +163,20 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 	send(w, 200, response)
 }
 
-func searchHitsToTransport(hits []retrieval.Hit) []transport.SearchHit {
-	items := make([]transport.SearchHit, len(hits))
+// Override the generated JSON fields at the response boundary so common
+// metadata can be encoded directly while the other fields follow the API types.
+type searchResponse struct {
+	transport.SearchResponse
+	Items []searchResponseHit `json:"items"`
+}
+
+type searchResponseHit struct {
+	transport.SearchHit
+	CommonMetadata json.RawMessage `json:"common_metadata,omitempty"`
+}
+
+func searchHitsToTransport(hits []retrieval.Hit) []searchResponseHit {
+	items := make([]searchResponseHit, len(hits))
 	for i, h := range hits {
 		hit := transport.SearchHit{EmbeddingArtifactId: optionalString(h.EmbeddingID), VectorSpaceId: optionalString(h.SpaceID), RecordId: h.RecordID, VersionId: h.VersionID, PartKey: h.Segment.PartKey, SegmentId: h.Segment.ID, SegmentationId: h.SegmentationID, ProjectionGenerationId: h.GenerationID, Rank: i + 1, Excerpt: transport.SearchExcerpt{Text: h.Segment.AnchorText(), Start: h.Segment.Start, End: h.Segment.End, CoordinateSystem: "unicode_codepoint"}, Availability: availabilityToTransport(h.Availability), Explanation: optionalString(h.Explanation)}
 		if h.CorpusID != "" {
@@ -173,15 +188,6 @@ func searchHitsToTransport(hits []retrieval.Hit) []transport.SearchHit {
 			hit.AcceptedAt = &acceptedAt
 		}
 		hit.Title = optionalString(h.Title)
-		if len(h.CommonMetadata) > 0 {
-			var metadata map[string]any
-			decoder := json.NewDecoder(bytes.NewReader(h.CommonMetadata))
-			decoder.UseNumber()
-			if err := decoder.Decode(&metadata); err == nil && len(metadata) > 0 &&
-				len(bytes.TrimSpace(h.CommonMetadata[decoder.InputOffset():])) == 0 {
-				hit.CommonMetadata = &metadata
-			}
-		}
 		if h.Segment.Derivation.Region != nil {
 			r := h.Segment.Derivation.Region
 			region := transport.ImageRegion{
@@ -227,9 +233,38 @@ func searchHitsToTransport(hits []retrieval.Hit) []transport.SearchHit {
 			}
 			hit.SourceExcerpts = &excerpts
 		}
-		items[i] = hit
+		items[i] = searchResponseHit{SearchHit: hit, CommonMetadata: searchCommonMetadata(h.CommonMetadata)}
 	}
 	return items
+}
+
+func searchCommonMetadata(raw json.RawMessage) json.RawMessage {
+	raw = bytes.TrimLeft(raw, " \t\r\n")
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	// The former decoder allowed Unicode whitespace after the object.
+	raw = bytes.TrimSpace(raw)
+	if len(raw) <= 2 || !json.Valid(raw) || len(bytes.TrimSpace(raw[1:len(raw)-1])) == 0 {
+		return nil
+	}
+	if utf8.Valid(raw) && !bytes.Contains(raw, []byte(`\ud`)) && !bytes.Contains(raw, []byte(`\uD`)) {
+		return raw
+	}
+
+	// Preserve the decoder's replacement of malformed UTF-8 and unpaired
+	// UTF-16 surrogate escapes before writing the object to the response.
+	var metadata map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&metadata); err != nil {
+		return nil
+	}
+	normalized, err := json.Marshal(metadata)
+	if err != nil {
+		return nil
+	}
+	return normalized
 }
 
 // mediaToTransport returns a hit's media without its storage locator; the

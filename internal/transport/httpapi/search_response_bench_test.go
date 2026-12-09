@@ -9,7 +9,6 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
-	transport "github.com/The-Vibe-Company/quivr/internal/transport/generated"
 )
 
 // Search responses have a public limit of 50. This benchmark also exercises
@@ -31,10 +30,45 @@ func BenchmarkSearchResponse(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				response := transport.SearchResponse{Items: searchHitsToTransport(hits)}
+				response := searchResponse{Items: searchHitsToTransport(hits)}
 				if err := json.NewEncoder(io.Discard).Encode(response); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func TestSearchResponseCommonMetadataObject(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, want string
+	}{
+		{name: "missing"},
+		{name: "empty object", raw: "{ \n }"},
+		{name: "null", raw: "null"},
+		{name: "array", raw: "[1]"},
+		{name: "malformed", raw: `{"x":}`},
+		{name: "trailing token", raw: `{"x":1} null`},
+		{name: "leading non-JSON space", raw: "\u00a0" + `{"x":1}`},
+		{name: "large integer", raw: "\t" + `{"x":9223372036854775807}` + "\u00a0", want: `{"x":9223372036854775807}`},
+		{name: "nested metadata", raw: `{"x":[{"y":"<tag>"},null]}`, want: `{"x":[{"y":"\u003ctag\u003e"},null]}`},
+		{name: "invalid UTF-8", raw: "{\"x\":\"\xff\"}", want: `{"x":"�"}`},
+		{name: "unpaired surrogate", raw: `{"x":"\ud800"}`, want: `{"x":"�"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hits := []retrieval.Hit{{Hydrated: content.Hydrated{CommonMetadata: json.RawMessage(tc.raw)}}}
+			encoded, err := json.Marshal(searchHitsToTransport(hits))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var items []struct {
+				CommonMetadata json.RawMessage `json:"common_metadata"`
+			}
+			if err := json.Unmarshal(encoded, &items); err != nil {
+				t.Fatal(err)
+			}
+			if len(items) != 1 || string(items[0].CommonMetadata) != tc.want {
+				t.Fatalf("hits JSON = %s, want common_metadata %q", encoded, tc.want)
 			}
 		})
 	}

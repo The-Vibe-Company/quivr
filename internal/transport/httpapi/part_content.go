@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
@@ -30,6 +31,8 @@ var inlineMediaTypes = map[string]bool{
 
 // Keep the last bytes of a range until the whole Blob passes verification.
 const partRangeTailBytes = 64 << 10
+
+var partContentBuffers = sync.Pool{New: func() any { return new([partRangeTailBytes]byte) }}
 
 // handlePartContent serves the verified bytes of a Blob Part or derivative.
 // Authorization and every content fence run before storage is read; the
@@ -69,11 +72,17 @@ func (a *API) handlePartContent(w http.ResponseWriter, r *http.Request, scope co
 		return
 	}
 	defer body.Close()
+	buffer := partContentBuffers.Get().(*[partRangeTailBytes]byte)
+	defer func() {
+		clear(buffer[:])
+		partContentBuffers.Put(buffer)
+	}()
 	var buffered []byte
 	if partial && !bounded {
 		if _, err = io.CopyN(io.Discard, body, start); err == nil && length <= partRangeTailBytes {
 			// Small ranges can be verified before writing any response bytes.
-			buffered, err = verifiedRangeTail(body, length)
+			buffered = buffer[:length]
+			err = verifyRangeTail(body, buffered)
 		}
 		if err != nil {
 			slog.WarnContext(r.Context(), "part content range unavailable", "record_id", recordID, "version_id", versionID, "error", err)
@@ -99,18 +108,18 @@ func (a *API) handlePartContent(w http.ResponseWriter, r *http.Request, scope co
 	w.WriteHeader(status)
 	switch {
 	case !partial:
-		_, err = io.Copy(w, body)
+		_, err = io.CopyBuffer(w, body, buffer[:])
 	case bounded:
-		_, err = io.CopyN(w, body, length)
+		err = copyPartContentN(w, body, length, buffer[:])
 	case buffered != nil:
 		_, err = w.Write(buffered)
 	default:
 		// As for a full response, an unverified stream ends before its
 		// declared length. Buffer only the tail, including when seeking
 		// to the start of a large object.
-		if _, err = io.CopyN(w, body, length-partRangeTailBytes); err == nil {
-			if buffered, err = verifiedRangeTail(body, partRangeTailBytes); err == nil {
-				_, err = w.Write(buffered)
+		if err = copyPartContentN(w, body, length-partRangeTailBytes, buffer[:]); err == nil {
+			if err = verifyRangeTail(body, buffer[:]); err == nil {
+				_, err = w.Write(buffer[:])
 			}
 		}
 	}
@@ -170,16 +179,24 @@ func byteRangeNumber(s string) (uint64, bool) {
 	return n, err == nil || errors.Is(err, strconv.ErrRange)
 }
 
-func verifiedRangeTail(body io.Reader, length int64) ([]byte, error) {
-	tail := make([]byte, length)
+func copyPartContentN(w io.Writer, body io.Reader, length int64, buffer []byte) error {
+	n, err := io.CopyBuffer(w, io.LimitReader(body, length), buffer)
+	if n == length {
+		return nil
+	}
+	if err == nil {
+		return io.EOF
+	}
+	return err
+}
+
+func verifyRangeTail(body io.Reader, tail []byte) error {
 	if _, err := io.ReadFull(body, tail); err != nil {
-		return nil, err
+		return err
 	}
 	// A partial range can end before the verified reader checks the digest.
-	if _, err := io.Copy(io.Discard, body); err != nil {
-		return nil, err
-	}
-	return tail, nil
+	_, err := io.Copy(io.Discard, body)
+	return err
 }
 
 // protectContent sets the headers of every content answer: the strong ETag,
