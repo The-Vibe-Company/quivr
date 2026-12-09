@@ -355,3 +355,31 @@ func newProbabilityTEI(t *testing.T, score func(string) float64) *tei {
 	t.Helper()
 	return newTEIWithScoreSpace(t, func(doc string, _ int) float64 { return score(doc) }, true)
 }
+
+func TestJointProgressiveShardsAndPreservesRanking(t *testing.T) {
+	run := func(parallel int) ([]quivrplugin.RankedHit, *tei) {
+		t.Helper()
+		f := newTEI(t, func(doc string, _ int) float64 {
+			id := docIDPattern.FindString(doc)
+			return float64(id[len(id)-1]-'0') + 3 // Equal scores also exercise the tie break.
+		})
+		req := poolRequest(f.srv.URL, `,"rerank_depth_policy":"joint_15_20","rerank_band_end":0`, strings.Repeat("T", 50), []string{"text"}, 20)
+		req.Configuration = json.RawMessage(strings.Replace(string(req.Configuration), `"rerank_parallel_requests":1`, fmt.Sprintf(`"rerank_parallel_requests":%d`, parallel), 1))
+		ans, err := (retriever{client: f.srv.Client()}).Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ans.Ranking, f
+	}
+	serial, serialTEI := run(1)
+	sharded, shardedTEI := run(2)
+	if serialTEI.count() != 1 || shardedTEI.count() != 2 {
+		t.Fatalf("joint policy requests (serial, sharded) = (%d, %d), want (1, 2)", serialTEI.count(), shardedTEI.count())
+	}
+	if docs := sortedCopy(slices.Concat(shardedTEI.ids(0), shardedTEI.ids(1))); !slices.Equal(docs, serialTEI.ids(0)) {
+		t.Fatalf("sharded documents = %v, want %v", docs, serialTEI.ids(0))
+	}
+	if !slices.Equal(sharded, serial) {
+		t.Fatalf("sharded ranking = %v, want %v", sharded, serial)
+	}
+}

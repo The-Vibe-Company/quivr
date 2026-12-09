@@ -138,7 +138,7 @@ func textSurrogateZones(b *recordBundle, maxChars int, lead bool) (title string,
 func (o surrogateOpts) assemble(b *recordBundle, maxChars int, title string, titleCap int, zones []surrogateZone) string {
 	const sep = "\n\n"
 	sepRunes := utf8.RuneCountInString(sep)
-	var head []string
+	head := make([]string, 0, 2)
 	if title != "" {
 		head = append(head, "[TITLE]: "+truncateRunes(title, titleCap))
 	}
@@ -147,7 +147,7 @@ func (o surrogateOpts) assemble(b *recordBundle, maxChars int, title string, tit
 			head = append(head, h)
 		}
 	}
-	var live []surrogateZone
+	live := make([]surrogateZone, 0, 2)
 	for _, z := range zones {
 		if strings.TrimSpace(z.text) != "" {
 			live = append(live, z)
@@ -171,8 +171,8 @@ func (o surrogateOpts) assemble(b *recordBundle, maxChars int, title string, tit
 		return truncateRunes(strings.Join(append(head, zoneTexts(live)...), sep), maxChars)
 	}
 
-	lengths := make([]int, len(live))
-	alloc := make([]int, len(live))
+	// A surrogate has at most two body zones.
+	var lengths, alloc [2]int
 	primary := -1
 	spent := 0
 	for i, z := range live {
@@ -208,7 +208,14 @@ func (o surrogateOpts) assemble(b *recordBundle, maxChars int, title string, tit
 		}
 	}
 
-	parts := append([]string(nil), head...)
+	// Keep labels and texts separate so Join allocates the document once.
+	parts := make([]string, 0, 9)
+	for _, h := range head {
+		if len(parts) > 0 {
+			parts = append(parts, sep)
+		}
+		parts = append(parts, h)
+	}
 	for i, z := range live {
 		if alloc[i] <= 0 {
 			continue
@@ -221,9 +228,12 @@ func (o surrogateOpts) assemble(b *recordBundle, maxChars int, title string, tit
 				text = truncateRunes(text, alloc[i])
 			}
 		}
-		parts = append(parts, z.label+text)
+		if len(parts) > 0 {
+			parts = append(parts, sep)
+		}
+		parts = append(parts, z.label, text)
 	}
-	return truncateRunes(strings.Join(parts, sep), maxChars)
+	return truncateRunes(strings.Join(parts, ""), maxChars)
 }
 
 func zoneTexts(zones []surrogateZone) []string {

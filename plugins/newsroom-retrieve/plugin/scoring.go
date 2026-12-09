@@ -415,9 +415,13 @@ func computePoolIDF(aspects []string, docSets []map[string]bool) []float64 {
 				df++
 			}
 		}
-		idfs[i] = math.Log((n+1.0)/(df+0.5)) + 0.5
+		idfs[i] = poolIDF(n, df)
 	}
 	return idfs
+}
+
+func poolIDF(n, df float64) float64 {
+	return math.Log((n+1.0)/(df+0.5)) + 0.5
 }
 
 func scoreAspectCoverage(aspects []string, idfs []float64, docSet map[string]bool) float64 {

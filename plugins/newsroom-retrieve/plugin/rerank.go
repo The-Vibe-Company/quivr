@@ -189,6 +189,8 @@ func shardedRequests(parallel, n int) int {
 	return 1
 }
 
+var rerankResponseBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
 func (r retriever) callRerankerScores(ctx context.Context, cfg configuration, query string, docs []string) (rerankScores, error) {
 	var payload any
 	switch cfg.RerankProtocol {
@@ -234,7 +236,15 @@ func (r retriever) callRerankerScores(ctx context.Context, cfg configuration, qu
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return rerankScores{}, fmt.Errorf("reranker returned HTTP %d", resp.StatusCode)
 	}
-	var response bytes.Buffer
+	// The response buffer is local to this call and decoding retains no
+	// references to its bytes. Keep oversized responses out of the pool.
+	response := rerankResponseBuffers.Get().(*bytes.Buffer)
+	defer func() {
+		if response.Cap() <= 64<<10 {
+			response.Reset()
+			rerankResponseBuffers.Put(response)
+		}
+	}()
 	// Reserve room for the usual index, probability and raw margin per hit.
 	// The limit still applies to unusually large responses.
 	const responseBytesPerDoc = 96
@@ -297,7 +307,7 @@ func decodeRerankScoresFull(raw []byte, protocol string, count int) (rerankScore
 }
 
 // The map policies score a probe of up to 10 documents and at most one
-// extension. joint_15_20 scores up to 15 text candidates in one request by
+// extension. joint_15_20 scores up to 15 text candidates in one batch by
 // default, extending the full-tier prefix to cover the adaptive cascade's
 // medium tier when enabled.
 const (
@@ -353,9 +363,9 @@ func (r retriever) scoreProgressive(
 
 	var res progressiveResult
 	score := func(docs []string) ([]float64, error) {
-		rs, sent, err := r.scoreDocuments(ctx, cfg, req.OrganizationID, req.Query.Text, docs, 1)
+		rs, sent, err := r.scoreDocuments(ctx, cfg, req.OrganizationID, req.Query.Text, docs, cfg.RerankParallelRequests)
 		res.docsSent += sent
-		res.requests += shardedRequests(1, sent)
+		res.requests += shardedRequests(cfg.RerankParallelRequests, sent)
 		return cfg.scoresOf(rs), err
 	}
 	headDocs := make([]string, depth)
