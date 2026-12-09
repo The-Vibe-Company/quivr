@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,24 @@ func (s stubBlobSource) VerifiedBlob(_ context.Context, _, blobID string) (conte
 		return content.VerifiedBlob{}, content.ErrUnverifiedBlob
 	}
 	return b, nil
+}
+
+type stubBatchBlobSource struct {
+	stubBlobSource
+	org              string
+	ids              []string
+	batches, singles int
+}
+
+func (s *stubBatchBlobSource) VerifiedBlob(ctx context.Context, org, id string) (content.VerifiedBlob, error) {
+	s.singles++
+	return s.stubBlobSource.VerifiedBlob(ctx, org, id)
+}
+
+func (s *stubBatchBlobSource) VerifiedBlobs(_ context.Context, org string, ids []string) (map[string]content.VerifiedBlob, error) {
+	s.batches++
+	s.org, s.ids = org, slices.Clone(ids)
+	return s.blobs, s.err
 }
 
 type stubSigner struct {
@@ -114,17 +133,14 @@ func TestMultimodalIngestionSignsBlobPartsAndMapsRegions(t *testing.T) {
 	}
 	sha := strings.Repeat("a", 64)
 	signer := &stubSigner{}
-	ingestor := pluginhttp.Ingestor{
-		Pin: pin,
-		BlobSource: stubBlobSource{blobs: map[string]content.VerifiedBlob{
-			"blob-img-1": {
-				ID:        "blob-img-1",
-				MediaType: "image/png",
-				Blob:      content.Blob{Key: "orgs/o1/blobs/blob-img-1", SHA256: sha, Size: 512},
-			},
-		}},
-		Signer: signer,
-	}
+	source := &stubBatchBlobSource{stubBlobSource: stubBlobSource{blobs: map[string]content.VerifiedBlob{
+		"blob-img-1": {
+			ID:        "blob-img-1",
+			MediaType: "image/png",
+			Blob:      content.Blob{Key: "orgs/o1/blobs/blob-img-1", SHA256: sha, Size: 512},
+		},
+	}}}
+	ingestor := pluginhttp.Ingestor{Pin: pin, BlobSource: source, Signer: signer}
 	v := content.Version{
 		ID:       "ver-img-1",
 		RecordID: "rec-img-1",
@@ -176,6 +192,21 @@ func TestMultimodalIngestionSignsBlobPartsAndMapsRegions(t *testing.T) {
 	_, err = (pluginhttp.Ingestor{Pin: textPin, BlobSource: ingestor.BlobSource, Signer: signer}).SegmentAndEmbed(context.Background(), "org-1", "corpus-1", v, []string{"acme.embedder.small@1"})
 	if !errors.Is(err, content.ErrIngestionRefused) {
 		t.Fatalf("text-only plugin on blob-only version: got %v, want ErrIngestionRefused", err)
+	}
+
+	if source.batches != 1 || source.singles != 0 || source.org != "org-1" || !slices.Equal(source.ids, []string{"blob-img-1"}) {
+		t.Fatalf("multimodal lookup used %d batches and %d singles for %s %v", source.batches, source.singles, source.org, source.ids)
+	}
+	missing := v.Manifest.Parts[0]
+	missing.Key, missing.Content.BlobID = "missing", "blob-missing"
+	v.Manifest.Parts = append(v.Manifest.Parts, missing)
+	_, err = ingestor.SegmentAndEmbed(context.Background(), "org-1", "corpus-1", v, []string{"example.vision.image@1"})
+	var refusal *content.Refusal
+	if !errors.As(err, &refusal) || refusal.Reason.Message != `Blob Part "missing" (blob-missing) is not a verified Blob: unverified_blob` {
+		t.Fatalf("missing Blob diagnostic: %v", err)
+	}
+	if source.batches != 2 || source.singles != 0 || !slices.Equal(source.ids, []string{"blob-img-1", "blob-missing"}) {
+		t.Fatalf("multimodal lookup used %d batches and %d singles for %v", source.batches, source.singles, source.ids)
 	}
 
 	// Unverified Blob refuses ingestion; transient BlobSource errors remain retryable ErrUnavailable.

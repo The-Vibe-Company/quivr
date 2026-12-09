@@ -83,6 +83,18 @@ func TestUploadSessionsReconcileAndScope(t *testing.T) {
 		if _, err := store.VerifiedBlob(ctx, "other-org", direct.ID); !errors.Is(err, content.ErrUnverifiedBlob) {
 			t.Fatalf("direct object crossed Organization: %v", err)
 		}
+
+		ids := []string{direct.ID, "blob_1", direct.ID, "missing"}
+		batch, err := store.VerifiedBlobs(ctx, org, ids)
+		original, ok := batch["blob_1"]
+		if err != nil || len(batch) != 2 || batch[direct.ID] != direct || !ok ||
+			original.Blob != (content.Blob{Key: blob.ObjectKey, SHA256: digest, Size: 12}) || original.ID != "blob_1" || original.MediaType != "text/plain" {
+			t.Fatalf("batch did not resolve exactly the published Blobs: %+v %v", batch, err)
+		}
+		batch, err = store.VerifiedBlobs(ctx, "other-org", ids)
+		if err != nil || len(batch) != 0 {
+			t.Fatalf("batch crossed Organization: %+v %v", batch, err)
+		}
 	})
 
 	req.Key = "conflicting-identity"

@@ -21,6 +21,13 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
+// BatchBlobSource optionally resolves verified Blobs in one lookup. A missing
+// entry means that the requested Blob does not belong to the Organization or
+// has not been verified.
+type BatchBlobSource interface {
+	VerifiedBlobs(ctx context.Context, org string, ids []string) (map[string]content.VerifiedBlob, error)
+}
+
 // Ingestor is the pinned plugin's ingestion Contribution as the engine calls
 // it: segment_and_embed for the worker, embed_query for search. Every answer
 // is judged with the Contract Runner's checks before anything is stored.
@@ -183,6 +190,20 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 	if signTTL < 2*time.Minute {
 		signTTL = 2 * time.Minute
 	}
+	batchSource, batch := i.BlobSource.(BatchBlobSource)
+	var verified map[string]content.VerifiedBlob
+	var batchErr error
+	if multimodal && batch && i.Signer != nil {
+		var blobIDs []string
+		for _, p := range v.Manifest.Parts {
+			if p.Content.Kind == "blob" {
+				blobIDs = append(blobIDs, p.Content.BlobID)
+			}
+		}
+		if len(blobIDs) > 0 {
+			verified, batchErr = batchSource.VerifiedBlobs(ctx, org, blobIDs)
+		}
+	}
 	for _, p := range v.Manifest.Parts {
 		switch p.Content.Kind {
 		case "text":
@@ -194,7 +215,18 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 			if i.BlobSource == nil || i.Signer == nil {
 				return nil, fmt.Errorf("%w: blob storage signer is not configured for multimodal ingestion", ErrUnavailable)
 			}
-			blob, err := i.BlobSource.VerifiedBlob(ctx, org, p.Content.BlobID)
+			var blob content.VerifiedBlob
+			var err error
+			if batch {
+				var ok bool
+				blob, ok = verified[p.Content.BlobID]
+				err = batchErr
+				if err == nil && !ok {
+					err = content.ErrUnverifiedBlob
+				}
+			} else {
+				blob, err = i.BlobSource.VerifiedBlob(ctx, org, p.Content.BlobID)
+			}
 			if err != nil {
 				if errors.Is(err, content.ErrUnverifiedBlob) {
 					return nil, i.refused("Blob Part %q (%s) is not a verified Blob: %v", p.Key, p.Content.BlobID, err)
@@ -249,20 +281,20 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 		return nil, i.refused("the Version has %d Blob Parts; segment_and_embed takes at most 256", len(blobParts))
 	}
 
-	request := plugins.SegmentAndEmbedRequest{InvocationID: plugins.InvocationID(), IdempotencyKey: plugins.IngestionKey(i.Pin.Generation(), org, v.ID, ids), Contribution: "ingestion",
+	request := plugins.SegmentAndEmbedRequest{InvocationID: plugins.InvocationID(), Contribution: "ingestion",
 		OrganizationID: org, Configuration: i.Pin.Configuration, Version: plugins.IngestionVersion{CorpusID: corpusID, RecordID: v.RecordID, RecordVersionID: v.ID}, Parts: parts, BlobParts: blobParts, Spaces: ids}
-	body, err := plugins.BuildSegmentAndEmbedRequest(request)
+	body, err := call.SegmentAndEmbedBody(i.Pin, request)
 	if err != nil {
 		return nil, err
 	}
 	view := plugins.IngestionRequestView{Parts: parts, BlobParts: blobParts, Spaces: ids}
 	var answer plugins.IngestionAnswer
 	started := time.Now()
-	result, err := call.Invoke(ctx, i.Pin, call.SegmentAndEmbed, call.Bytes(body), func(_ context.Context, b []byte) []plugins.Issue {
+	result, err := body.Invoke(ctx, func(_ context.Context, b []byte) []plugins.Issue {
 		var issues []plugins.Issue
 		answer, issues = plugins.CheckAndDecodeSegmentAndEmbed(b, view, &i.Pin.Manifest)
 		return issues
-	}, nil)
+	})
 	observe(i.Pin, org, OpSegmentAndEmbed, started, result, err)
 	if err != nil {
 		if i.Descriptor().Paged && wholeResponseTooLarge(result) {

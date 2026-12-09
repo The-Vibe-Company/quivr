@@ -46,10 +46,22 @@ func (c Client) Discover(ctx context.Context) (string, error) {
 // carries the invocation deadline.
 func (c Client) Normalize(ctx context.Context, request []byte, oc plugins.OutputContext) (Response, error) {
 	started := time.Now()
-	result, err := call.Invoke(ctx, c.Pin, call.Normalize, call.Bytes(request), func(ctx context.Context, body []byte) []plugins.Issue {
+	var wire plugins.NormalizerRequest
+	if err := json.Unmarshal(request, &wire); err != nil {
+		return Response{}, err
+	}
+	body, err := call.NormalizerBody(c.Pin, wire)
+	if err != nil {
+		return Response{}, err
+	}
+	return c.normalize(ctx, body, wire.OrganizationID, oc, started)
+}
+
+func (c Client) normalize(ctx context.Context, request call.RequestBody, org string, oc plugins.OutputContext, started time.Time) (Response, error) {
+	result, err := request.Invoke(ctx, func(ctx context.Context, body []byte) []plugins.Issue {
 		return plugins.CheckNormalizerOutput(ctx, body, oc)
-	}, nil)
-	observe(c.Pin, requestOrganization(request), OpNormalize, started, result, err)
+	})
+	observe(c.Pin, org, OpNormalize, started, result, err)
 	if err != nil {
 		return Response{}, err
 	}
@@ -60,16 +72,6 @@ func (c Client) Normalize(ctx context.Context, request []byte, oc plugins.Output
 	return response, nil
 }
 
-// requestOrganization reads the organization_id of a request body built by
-// the caller; empty when it has none.
-func requestOrganization(request []byte) string {
-	var r struct {
-		OrganizationID string `json:"organization_id"`
-	}
-	_ = json.Unmarshal(request, &r)
-	return r.OrganizationID
-}
-
 // Normalizer implements the normalization invocation port for resolved pins.
 type Normalizer struct{}
 
@@ -77,5 +79,10 @@ func (Normalizer) CheckDiscovery(ctx context.Context, pin *plugins.Pin) error {
 	return (Client{Pin: pin}).CheckDiscovery(ctx)
 }
 func (Normalizer) Normalize(ctx context.Context, pin *plugins.Pin, request []byte, oc plugins.OutputContext) (plugins.NormalizerResponse, error) {
-	return (Client{Pin: pin}).Normalize(ctx, request, oc)
+	started := time.Now()
+	body, org, err := call.BuiltNormalizerBody(pin, request)
+	if err != nil {
+		return Response{}, err
+	}
+	return (Client{Pin: pin}).normalize(ctx, body, org, oc, started)
 }

@@ -321,13 +321,21 @@ func TestInvocationAttachesStableKey(t *testing.T) {
 	})
 	defer server.Close()
 	pin.Endpoint = server.URL
-	for _, id := range []string{"attempt-1", "attempt-2"} {
-		body, err := plugins.BuildSegmentAndEmbedRequest(plugins.SegmentAndEmbedRequest{InvocationID: id, IdempotencyKey: "stale", OrganizationID: "org", Version: plugins.IngestionVersion{RecordVersionID: "version"}, Spaces: []string{"z", "a"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = call.Invoke(context.Background(), pin, call.SegmentAndEmbed, call.Bytes(body), nil, nil)
+	wire := plugins.SegmentAndEmbedRequest{
+		InvocationID: "attempt-1", IdempotencyKey: "stale", OrganizationID: "org",
+		Version: plugins.IngestionVersion{RecordVersionID: "version"}, Spaces: []string{"z", "a"},
 	}
+	raw, err := plugins.BuildSegmentAndEmbedRequest(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = call.Invoke(context.Background(), pin, call.SegmentAndEmbed, call.Bytes(raw), nil, nil)
+	wire.InvocationID = "attempt-2"
+	body, err := call.SegmentAndEmbedBody(pin, wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = body.Invoke(context.Background(), nil)
 	const want = "ingestion_2cc460cd25884d0b0c45c20882e1b8b7829a87798d8824ebe22262cff4be6bc6"
 	if len(keys) != 2 || keys[0] != want || keys[1] != want || ids[0] == ids[1] {
 		t.Fatalf("keys %v, ids %v; want same immutable key %s and distinct attempts", keys, ids, want)

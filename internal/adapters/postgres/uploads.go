@@ -133,5 +133,31 @@ func (s UploadStore) VerifiedBlob(ctx context.Context, org, id string) (content.
 	return b, err
 }
 
+// VerifiedBlobs resolves verified Blobs in one Organization-scoped query.
+// Missing IDs are omitted so callers can report the original reference.
+func (s UploadStore) VerifiedBlobs(ctx context.Context, org string, ids []string) (map[string]content.VerifiedBlob, error) {
+	blobs := make(map[string]content.VerifiedBlob, len(ids))
+	if len(ids) == 0 {
+		return blobs, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT blob_id,object_key,sha256,byte_length,media_type
+		FROM verified_blobs WHERE organization=$1 AND blob_id = ANY($2::text[])`, org, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var b content.VerifiedBlob
+		if err := rows.Scan(&b.ID, &b.Blob.Key, &b.Blob.SHA256, &b.Blob.Size, &b.MediaType); err != nil {
+			return nil, err
+		}
+		blobs[b.ID] = b
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return blobs, nil
+}
+
 // UploadStore persists uploads state.
 type UploadStore struct{ Pool *pgxpool.Pool }
