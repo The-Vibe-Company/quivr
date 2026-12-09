@@ -1,3 +1,1057 @@
+/* Alertes: the table, sheet and form of the Alertes page, loaded after
+   feed.css with AlertsView and FeedPage (see App.tsx). */
+.alert-form textarea {
+  height: auto;
+  min-height: 84px;
+  padding: 10px 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.alert-form .described-note {
+  margin-top: 10px;
+}
+.af-title .kind-tile {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: var(--accent);
+}
+.af-title-text {
+  flex: 1;
+  min-width: 0;
+}
+.af-title h2:focus {
+  outline: none;
+}
+.af-name {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.5px;
+}
+.af-name::placeholder {
+  color: var(--ink);
+  opacity: 0.55;
+}
+.af-name:focus-visible {
+  box-shadow: 0 2px 0 var(--accent);
+}
+.af-kinds {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.af-kind {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 11px 14px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--ink);
+  text-align: left;
+}
+.af-kind b {
+  display: block;
+  font-size: 14px;
+  font-weight: 650;
+}
+.af-kind-hint {
+  display: block;
+  margin-top: 1px;
+  color: var(--ink-faint);
+  font-size: 12.5px;
+}
+.af-kind[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--tint) 45%, var(--panel));
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.af-kind[aria-pressed="true"] .kind-tile {
+  background: var(--tint);
+  color: var(--accent);
+}
+.af-kind:disabled {
+  opacity: 0.45;
+}
+.af-sentence {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.af-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 0;
+  color: var(--ink-2);
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: -0.3px;
+}
+.alert-form .af-describe {
+  min-height: 64px;
+  border-radius: 12px;
+  font-size: 15px;
+}
+.af-sources .menu-button {
+  height: 36px;
+  font-size: 14px;
+}
+.alert-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--well);
+}
+.alert-preview > .button {
+  align-self: flex-start;
+}
+.alert-preview-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.alert-preview-title {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 500;
+}
+.alert-preview-title b {
+  color: var(--ink);
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.4px;
+}
+.alert-preview-title[data-state="error"] {
+  color: var(--error);
+}
+.alert-preview-rate {
+  margin-left: auto;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.alert-preview-list {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.alert-preview-list li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 6px 0;
+}
+.alert-preview-body {
+  min-width: 0;
+}
+.alert-preview-article {
+  display: block;
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.alert-preview-source {
+  display: block;
+  margin-top: 1px;
+  color: var(--ink-faint);
+  font-size: 12px;
+}
+.alert-panel .af-actions {
+  position: sticky;
+  bottom: -28px;
+  z-index: 2;
+  margin: 0 -28px -28px;
+  padding: 14px 28px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--panel);
+}
+.af-actions .button.primary svg {
+  color: var(--rail-accent);
+}
+.af-actions .button.primary[data-ready]:not(:disabled):hover {
+  background: var(--rail-hover);
+}
+.af-actions .button.primary:not([data-ready]) svg {
+  color: inherit;
+}
+
+/* Alertes: every alert in a table, and under it the selected one, its
+   analytics on the left and what it caught on the right. Writing or editing
+   an alert happens in the panel (.peek) over the right of the page. */
+.alerts-page {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 2px 0 24px;
+}
+.alerts-table-wrap,
+.alert-sheet,
+.alert-caught {
+  border: 0;
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: var(--raise);
+}
+.alerts-table-wrap {
+  flex: none;
+  overflow-x: auto;
+}
+.alerts-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13.5px;
+}
+.alerts-table th {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--panel) 70%, var(--page));
+  color: var(--ink-faint);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-align: left;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.alerts-table td {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.alerts-table tr:last-child td {
+  border-bottom: 0;
+}
+.alerts-table tbody tr {
+  cursor: pointer;
+}
+.alerts-table tbody tr:hover td {
+  background: var(--hover);
+}
+.alerts-table tr[data-selected] td {
+  background: var(--selected);
+}
+.alerts-table tr[data-highlight] td {
+  animation: source-arrive 2.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* The name takes the room the other columns leave, cut only when it must. */
+.alerts-table .name-cell {
+  width: 45%;
+  max-width: 0;
+}
+.alert-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.alert-open {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.15px;
+  text-align: left;
+}
+tr[data-enabled="false"] .alert-open {
+  color: var(--ink-faint);
+}
+.source-logos {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+.source-logos .logo {
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.source-logos .logo + .logo,
+.source-logos .source-more {
+  margin-left: -4px;
+}
+.source-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  box-shadow: 0 0 0 2px var(--panel);
+  color: var(--ink-soft);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+tr[data-selected] .source-logos .logo,
+tr[data-selected] .source-more {
+  box-shadow: 0 0 0 2px var(--selected);
+}
+.cell-clip {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.alerts-table .spark {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  width: 64px;
+  height: 22px;
+}
+.cell-count b {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.cell-count b[data-zero] {
+  color: var(--ink-faint);
+}
+.unread-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  margin-left: 6px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--strong-button-text);
+  font-size: 11px;
+  font-weight: 700;
+}
+.alert-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.alert-state i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.alert-state[data-enabled="false"] {
+  color: var(--ink-faint);
+}
+.alert-state[data-enabled="false"] i {
+  background: var(--idle-dot);
+}
+.alerts-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 600px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+/* The sheet. */
+.alert-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px 14px;
+  overflow: visible;
+}
+.sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.sheet-head .kind-tile {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+.sheet-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.sheet-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px 0 4px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sheet-switch[aria-checked="false"] {
+  color: var(--ink-faint);
+}
+.sheet-switch[aria-checked="true"] .switch-track {
+  background: var(--accent);
+}
+.sheet-switch[aria-checked="true"] .switch-knob {
+  left: 12px;
+}
+.sheet-actions .icon-button {
+  min-width: 32px;
+  min-height: 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--ink-2);
+}
+.sheet-actions .icon-button:hover,
+.sheet-actions .icon-button[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--ink);
+}
+.sheet-actions [data-tip] {
+  position: relative;
+}
+.sheet-actions [data-tip]::after {
+  content: attr(data-tip);
+  content: attr(data-tip) / "";
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 8px);
+  left: 50%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--rail);
+  box-shadow: 0 10px 28px rgb(16 18 24 / 0.22);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, -3px);
+  transition:
+    opacity 120ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+.sheet-actions [data-tip]:hover::after,
+.sheet-actions [data-tip]:focus-visible::after {
+  opacity: 1;
+  transform: translate(-50%, 0);
+  transition-delay: 60ms;
+}
+.sheet-more [data-tip]::after {
+  left: auto;
+  right: 0;
+  transform: translateY(-3px);
+}
+.sheet-more [data-tip]:hover::after,
+.sheet-more [data-tip]:focus-visible::after {
+  transform: none;
+}
+.sheet-more [aria-expanded="true"]::after {
+  display: none;
+}
+@media (hover: none) {
+  .sheet-actions [data-tip]::after {
+    display: none;
+  }
+}
+.sheet-rule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: -4px 0 0;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+.sheet-rule .kw {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--chip-bg);
+  color: var(--ink);
+  font-weight: 600;
+}
+.sheet-rule .kw[data-not] {
+  background: color-mix(in srgb, var(--error) 10%, var(--panel));
+  color: var(--error);
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+.rule-op {
+  color: var(--ink-faint);
+}
+.rule-quote {
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 500;
+}
+.rule-sources,
+.rule-created {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.rule-created {
+  color: var(--ink-faint);
+}
+.rule-sources::before,
+.rule-created::before {
+  content: "";
+  width: 3px;
+  height: 3px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: var(--idle-dot);
+}
+.sheet-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--error) 7%, var(--panel));
+}
+.sheet-confirm p {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 13px;
+}
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+.kpi {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--well);
+}
+.kpi dd {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.6px;
+  font-variant-numeric: tabular-nums;
+}
+.kpi dd small {
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+.kpi dd small[data-tone="up"] {
+  color: var(--accent);
+}
+.kpi dd small[data-tone="down"] {
+  color: var(--error);
+}
+.kpi dt {
+  margin-top: 1px;
+  color: var(--ink-faint);
+  font-size: 11.5px;
+}
+.sheet-label {
+  color: var(--ink-faint);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+}
+.trend .sheet-label {
+  display: block;
+  margin-bottom: 6px;
+}
+.trend-plot span[data-recent] {
+  background: var(--accent);
+}
+.trend-plot span[data-zero] {
+  height: 2px;
+  opacity: 0.35;
+}
+.trend-plot svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.trend-plot polyline {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.trend-axis {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  color: var(--ink-faint);
+  font-size: 11px;
+}
+.insight {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: color-mix(in srgb, var(--accent) 78%, var(--ink));
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.45;
+}
+.insight svg {
+  flex: none;
+  color: var(--accent);
+}
+.insight[data-tone="down"] {
+  background: color-mix(in srgb, var(--hot) 9%, var(--panel));
+  color: color-mix(in srgb, var(--hot-text) 85%, var(--ink));
+}
+.insight[data-tone="down"] svg {
+  color: var(--hot);
+}
+.insight[data-tone="flat"] {
+  background: var(--well);
+  color: var(--ink-2);
+}
+.insight[data-tone="flat"] svg {
+  color: var(--ink-soft);
+}
+.sheet-two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.source-stack {
+  display: flex;
+  gap: 2px;
+  height: 10px;
+  margin: 8px 0;
+  overflow: hidden;
+  border-radius: 5px;
+}
+.source-stack i,
+.source-legend li::before {
+  background: var(--accent);
+}
+.source-stack i {
+  display: block;
+  height: 100%;
+}
+.source-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+}
+.source-legend li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.source-legend li::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.source-legend .logo {
+  width: 18px;
+  height: 18px;
+  font-size: 9px;
+}
+.source-legend b {
+  margin-left: auto;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* What the alert caught, beside the sheet and as tall as it. */
+.alert-caught {
+  display: flex;
+  flex-direction: column;
+  height: 0;
+  min-height: 100%;
+  overflow: hidden;
+  padding-bottom: 6px;
+}
+.caught-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px 6px;
+}
+.caught-head h3:focus {
+  outline: none;
+}
+.caught-head h3 {
+  margin: 0;
+  color: var(--ink-faint);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+}
+.caught-head .mark-read {
+  height: 26px;
+  margin: -4px -6px -4px auto;
+}
+.caught-head .mark-read + .caught-count {
+  margin-left: 4px;
+}
+.caught-count {
+  color: var(--ink-faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.alert-caught > .notice,
+.alert-caught > .loading,
+.caught-empty {
+  margin: 8px 18px;
+}
+.caught-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0 8px;
+  overflow-y: auto;
+  list-style: none;
+}
+.caught-unread {
+  position: absolute;
+  top: 18px;
+  left: 12px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.caught-body {
+  min-width: 0;
+}
+.caught-title {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 14.5px;
+  font-weight: 500;
+  letter-spacing: -0.15px;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.caught[data-unread] .caught-title {
+  color: var(--ink);
+  font-weight: 620;
+}
+.caught-title[data-unavailable] {
+  color: var(--ink-faint);
+}
+button.caught-title:hover {
+  color: var(--accent);
+}
+.caught-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin-top: 3px;
+  color: var(--ink-faint);
+  font-size: 12px;
+}
+.caught-meta > :not(:first-child)::before {
+  content: "";
+  display: inline-block;
+  width: 3px;
+  height: 3px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--idle-dot);
+  vertical-align: middle;
+}
+.new-badge {
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 650;
+}
+.caught-source {
+  color: var(--ink-soft);
+  font-weight: 550;
+}
+/* A described alert's score, in a column of its own so they line up, and
+   what it means in a bubble on hover or focus. */
+.score-wrap {
+  position: relative;
+  align-self: center;
+  display: flex;
+}
+.score-tip {
+  position: absolute;
+  z-index: 30;
+  top: 50%;
+  right: calc(100% + 10px);
+  width: 260px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--rail);
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.08),
+    0 12px 30px rgb(16 18 24 / 0.24);
+  color: rgb(255 255 255 / 0.82);
+  font-size: 12.5px;
+  line-height: 1.45;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(4px, -50%);
+  transition:
+    opacity 120ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+.score-tip b {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--rail-accent);
+  font-size: 13px;
+  font-weight: 650;
+}
+.score-tip-note {
+  display: block;
+  margin-top: 4px;
+  color: rgb(255 255 255 / 0.55);
+  font-size: 11.5px;
+}
+.score-wrap:hover .score-tip,
+.caught-score:focus-visible + .score-tip {
+  opacity: 1;
+  transform: translate(0, -50%);
+  transition-delay: 80ms;
+}
+.caught-score {
+  cursor: help;
+  min-width: 44px;
+  margin-left: 12px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.caught-why {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.caught-why .keyword {
+  padding: 0 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.alerts-empty {
+  max-width: 460px;
+  margin: 48px auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 36px 32px;
+  border: 1.5px dashed var(--line);
+  border-radius: 16px;
+  text-align: center;
+}
+.alerts-empty .kind-tile {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+}
+.alerts-empty h3 {
+  margin: 4px 0 0;
+  font-size: 17px;
+  font-weight: 650;
+}
+.alerts-empty p {
+  margin: 0 0 8px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+.alert-panel .reader-scroll {
+  padding: 22px 28px 28px;
+}
+@media (min-width: 1101px) {
+  .alerts-page {
+    overflow: hidden;
+    padding-bottom: 0;
+  }
+  /* Five alerts in view (a 35 px header, 43 px rows); the rest scroll. */
+  .alerts-table-wrap {
+    max-height: 250px;
+    overflow-y: auto;
+  }
+  .alerts-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+  .alerts-detail {
+    flex: 1;
+    min-height: 0;
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .alert-sheet {
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .alert-caught {
+    height: auto;
+    min-height: 0;
+  }
+}
+@media (max-width: 1240px) {
+  .alerts-table [data-col="sources"],
+  .alerts-table [data-col="created"] {
+    display: none;
+  }
+}
+@media (max-width: 1100px) {
+  .alerts-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .alert-caught {
+    height: auto;
+    min-height: 0;
+  }
+}
+@media (max-width: 760px) {
+  .alerts-table [data-col] {
+    display: none;
+  }
+  .alerts-table th,
+  .alerts-table td {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  /* The dot says it; the word stays for screen readers. */
+  .alert-state-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .alert-sheet {
+    padding: 14px 14px 12px;
+  }
+  .sheet-head {
+    flex-wrap: wrap;
+  }
+  .sheet-actions {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+  .sheet-more {
+    margin-left: auto;
+  }
+  .kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sheet-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .af-kind {
+    padding: 10px 12px;
+  }
+  .af-kind-hint {
+    display: none;
+  }
+  .af-line {
+    font-size: 16px;
+  }
+  .af-name {
+    font-size: 19px;
+  }
+  .alert-preview-head {
+    flex-wrap: wrap;
+  }
+}
+@media (forced-colors: active) {
+  .alerts-table tr[data-selected] td:first-child {
+    border-left: 3px solid Highlight;
+  }
+}
 /* Alertes (THE-734). Builds on the Sources page's field, list head and badges. */
 .alert-composer {
   margin: 4px 0 8px;

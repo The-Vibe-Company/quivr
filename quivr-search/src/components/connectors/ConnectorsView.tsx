@@ -30,6 +30,7 @@ import { needsCheck } from "../../lib/format";
 import { displayState } from "./HealthBadge";
 import { useNumbers } from "../../lib/numbers";
 import { fetchSourceStats, weekBounds } from "../../lib/stats";
+import "../../sources.css";
 
 const LIVE_INTERVAL = 5000;
 // How often a retried source is read until its check is recorded.
