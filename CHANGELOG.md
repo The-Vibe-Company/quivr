@@ -1,5 +1,40 @@
 # Changelog
 
+## [2.25.1](https://github.com/The-Vibe-Company/quivr/compare/v2.25.0...v2.25.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **alerts:** unclip score tooltip on hover/focus and stabilize memoized row callbacks ([#4484](https://github.com/The-Vibe-Company/quivr/issues/4484)) ([191755c](https://github.com/The-Vibe-Company/quivr/commit/191755c64c884a458f3186a726cd2e2df48ae491))
+* **ci:** serialize concurrent stack state mutations and write state.json atomically ([#4457](https://github.com/The-Vibe-Company/quivr/issues/4457)) ([7dfeb3c](https://github.com/The-Vibe-Company/quivr/commit/7dfeb3c0d6fc4a796553d45a8cf4479cb5a4dd3e))
+
+
+### Performance Improvements
+
+* **admin:** isolate flow clock, dedupe plugin polling, and add tablist keys ([#4469](https://github.com/The-Vibe-Company/quivr/issues/4469)) ([74e234b](https://github.com/The-Vibe-Company/quivr/commit/74e234bfba25a754f4db44ba484eacda851e308e))
+* **alerts:** stabilize keydown listener, memoize rows, and add reduced-motion CSS ([#4471](https://github.com/The-Vibe-Company/quivr/issues/4471)) ([e5c123f](https://github.com/The-Vibe-Company/quivr/commit/e5c123f554e7929bec481142f0394680059defc6))
+* **bff:** fuse feedStats into one pass and linearize topics folding ([#4467](https://github.com/The-Vibe-Company/quivr/issues/4467)) ([9c5ac47](https://github.com/The-Vibe-Company/quivr/commit/9c5ac479944af210d37668ffaedcb5d2407ff991))
+* **connectors:** share refcounted pollGate, abort on page-stop, and batch receipt checks ([#4456](https://github.com/The-Vibe-Company/quivr/issues/4456)) ([347cfaa](https://github.com/The-Vibe-Company/quivr/commit/347cfaac484e8eba03accd98afaf749bf38e6037))
+* **docker:** add BuildKit caches and strip bloat in embeddings and release Dockerfiles ([#4480](https://github.com/The-Vibe-Company/quivr/issues/4480)) ([a98364b](https://github.com/The-Vibe-Company/quivr/commit/a98364b57035a2f77f5ec93fb77b1b63ae119841))
+* **docker:** add BuildKit caches, strip runtime bloat, and isolate Go copies in core.Dockerfile ([#4461](https://github.com/The-Vibe-Company/quivr/issues/4461)) ([9d7e49b](https://github.com/The-Vibe-Company/quivr/commit/9d7e49b75578042016872bfa8c88b1a29ff95839))
+* **docker:** strip npm, corepack, and headers from web runtime with npm cache mount ([#4460](https://github.com/The-Vibe-Company/quivr/issues/4460)) ([a7833ea](https://github.com/The-Vibe-Company/quivr/commit/a7833ea4c623e4009a79381b412ebf3e14931de2))
+* **explorer:** reset stale preview state, map corpora O(1), and lazy-split PhotoGrid ([#4470](https://github.com/The-Vibe-Company/quivr/issues/4470)) ([e108665](https://github.com/The-Vibe-Company/quivr/commit/e10866574418fce8f75cf004a5997664401de1b2))
+* **modal:** share Qwen3 funnel tokenizer, optimize Stage-2 planning, and add M=20 preset ([#4458](https://github.com/The-Vibe-Company/quivr/issues/4458)) ([5fcd880](https://github.com/The-Vibe-Company/quivr/commit/5fcd880b49734dd302728c691a008c3e29c2ae3b))
+* **modal:** tune vLLM memory utilization, pool localhost HTTP, and batch diarization sync ([#4459](https://github.com/The-Vibe-Company/quivr/issues/4459)) ([599dfaf](https://github.com/The-Vibe-Company/quivr/commit/599dfaf35800e5d9a27de34f7dd648bb44ad0d47))
+* **plugins:** batch cache locks, coalesce reranks, and fast-path truncation in http-rerank ([#4468](https://github.com/The-Vibe-Company/quivr/issues/4468)) ([c6feca8](https://github.com/The-Vibe-Company/quivr/commit/c6feca83a7a4bcca078f7e06b1b7d469020d1220))
+* **plugins:** guard PDF size, early-stop extraction, and improve title and line-break quality ([#4455](https://github.com/The-Vibe-Company/quivr/issues/4455)) ([2752c76](https://github.com/The-Vibe-Company/quivr/commit/2752c76f213e50055e309e675f7339dff48256a4))
+* **plugins:** linearize newsml-g2 budgeting and vectorize alerts ([cb91afb](https://github.com/The-Vibe-Company/quivr/commit/cb91afb1c7357d192daea1038fced96e8c6f0818))
+* **plugins:** linearize newsml-g2 budgeting and vectorize alerts normalization with math.sumprod ([#4478](https://github.com/The-Vibe-Company/quivr/issues/4478)) ([cb91afb](https://github.com/The-Vibe-Company/quivr/commit/cb91afb1c7357d192daea1038fced96e8c6f0818))
+* **plugins:** optimize crossmodal-image ingestion and newsroom-retrieve entity gate ([#4479](https://github.com/The-Vibe-Company/quivr/issues/4479)) ([d3ef2da](https://github.com/The-Vibe-Company/quivr/commit/d3ef2dadeca37e8f0df39a54a62b7e0ed97f340e))
+* **postgres:** batch evaluation retirement, ingestion promotion, and observability rollups ([#4477](https://github.com/The-Vibe-Company/quivr/issues/4477)) ([d379d28](https://github.com/The-Vibe-Company/quivr/commit/d379d28f98f65c7b948c2cd638a90fbeb3624273))
+* **postgres:** cache planIngestionRouting and UNNEST routing_generation_settings ([#4473](https://github.com/The-Vibe-Company/quivr/issues/4473)) ([220d871](https://github.com/The-Vibe-Company/quivr/commit/220d871d9bcbbbc6540d156e822e7bc0c2057b73))
+* **postgres:** fold SaveIngestionPage CTE and UNNEST connector push and replay ([#4476](https://github.com/The-Vibe-Company/quivr/issues/4476)) ([b0d5052](https://github.com/The-Vibe-Company/quivr/commit/b0d5052ed1b2078cbd54ab5bb9e8e89eaf9f30b2)), closes [#34176](https://github.com/The-Vibe-Company/quivr/issues/34176)
+* **postgres:** skip redundant SELECT and blob read on first-write SaveNormalized ([#4462](https://github.com/The-Vibe-Company/quivr/issues/4462)) ([e8e8680](https://github.com/The-Vibe-Company/quivr/commit/e8e86805e8e3c5ff1c89131ad0072f886e203181))
+* **postgres:** UNNEST evaluation intent fan-out in dispatchStep ([#4464](https://github.com/The-Vibe-Company/quivr/issues/4464)) ([f734be3](https://github.com/The-Vibe-Company/quivr/commit/f734be3c7f7899346fe212fda45cdc29559b929a))
+* **sources:** lazy-split connector dialogs, abort retry polls, and memoize SourceCard ([#4472](https://github.com/The-Vibe-Company/quivr/issues/4472)) ([6ebaabf](https://github.com/The-Vibe-Company/quivr/commit/6ebaabf5ce4320c2a5c424271a564fc22fa08679))
+* **web:** coalesce SSE arrival sorts and accelerate diffWords with Myers diff ([#4475](https://github.com/The-Vibe-Company/quivr/issues/4475)) ([35f543b](https://github.com/The-Vibe-Company/quivr/commit/35f543bc5c26d336b1021fd3a4d14786d940a49d))
+* **web:** inline shell icons, scope ChartTip observer, and cache Highlight RegExp ([#4474](https://github.com/The-Vibe-Company/quivr/issues/4474)) ([2d2e825](https://github.com/The-Vibe-Company/quivr/commit/2d2e825505147b4f5fbb6e749563f954b79418fd))
+
 ## [2.25.0](https://github.com/The-Vibe-Company/quivr/compare/v2.24.2...v2.25.0) (2026-12-09)
 
 
