@@ -17,10 +17,12 @@ RUN mkdir -p /out/runtime/tmp /src/tests/fakes \
 ARG PLUGIN
 COPY sdks/go/go.mod sdks/go/go.sum ./sdks/go/
 COPY plugins/${PLUGIN}/go.mod plugins/${PLUGIN}/go.sum ./plugins/${PLUGIN}/
-RUN cd "plugins/${PLUGIN}" && go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd "plugins/${PLUGIN}" && go mod download
 COPY sdks/go ./sdks/go
 COPY plugins/${PLUGIN} ./plugins/${PLUGIN}
-RUN --mount=type=cache,target=/root/.cache/go-build \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
     cd "plugins/${PLUGIN}" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/plugin . \
  && cp -p quivr-plugin.yaml /out/quivr-plugin.yaml
 
@@ -46,7 +48,8 @@ FROM python:3.12.16-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21e
 WORKDIR /src
 COPY contracts/http/v0/checks/requirements.txt /tmp/constraints.txt
 COPY scripts/ci-constraints.txt /tmp/ci-constraints.txt
-ENV PIP_CONSTRAINT=/tmp/ci-constraints.txt
+ENV PIP_CONSTRAINT=/tmp/ci-constraints.txt \
+    PYTHONDONTWRITEBYTECODE=1
 ARG PLUGIN
 COPY sdks/python/pyproject.toml ./sdks/python/pyproject.toml
 COPY plugins/${PLUGIN}/pyproject.toml ./plugins/${PLUGIN}/pyproject.toml
@@ -76,6 +79,7 @@ WORKDIR /app
 COPY --from=release-inputs /tokenizers/tokenizer.json .scratch/tokenizer/tokenizer.json
 
 FROM tokenizer-${QUIVR_INPUTS} AS tokenizer
+ENV PYTHONDONTWRITEBYTECODE=1
 COPY third_party/tokenizer/requirements-linux-x86_64.txt ./third_party/tokenizer/requirements-linux-x86_64.txt
 COPY plugins/core-ingest/profile.json ./plugins/core-ingest/profile.json
 COPY scripts/prepare_tokenizer.py scripts/ci_fetch.py ./scripts/
@@ -88,6 +92,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Hosted models supply their own tokenizer.json through a read-only mount.
 FROM tokenizer-wheel-${QUIVR_INPUTS} AS hosted-tokenizer
+ENV PYTHONDONTWRITEBYTECODE=1
 COPY third_party/tokenizer/requirements-linux-x86_64.txt /tmp/tokenizer-requirements.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m venv /opt/tokenizer \
