@@ -19,6 +19,7 @@ var adapterDatabases struct {
 	admin     *pgxpool.Pool
 	config    *pgxpool.Config
 	migrated  string
+	indexed   string
 	bootstrap string
 }
 
@@ -52,6 +53,14 @@ func PrepareAdapterDatabases(ctx context.Context, url string, isolate, benchmark
 	if err := prepareAdapterTemplate(ctx, migrated, Migrate); err != nil {
 		return fmt.Errorf("migrate template: %w", err)
 	}
+	indexed, err := createAdapterDatabase(ctx, adapterDatabases.migrated)
+	if err != nil {
+		return err
+	}
+	adapterDatabases.indexed = indexed.ConnConfig.Database
+	if err := prepareAdapterTemplate(ctx, indexed, EnsureIndexes); err != nil {
+		return fmt.Errorf("index template: %w", err)
+	}
 	prepared, err := createAdapterDatabase(ctx, adapterDatabases.migrated)
 	if err != nil {
 		return err
@@ -75,7 +84,7 @@ func CloseAdapterDatabases() error {
 	}
 	defer adapterDatabases.admin.Close()
 	var errs []error
-	for _, name := range []string{adapterDatabases.bootstrap, adapterDatabases.migrated} {
+	for _, name := range []string{adapterDatabases.bootstrap, adapterDatabases.indexed, adapterDatabases.migrated} {
 		if name != "" {
 			errs = append(errs, dropAdapterDatabase(name))
 		}
@@ -115,6 +124,17 @@ func MigratedAdapterPool(t testing.TB, ctx context.Context) *pgxpool.Pool {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
+	return pool
+}
+
+// indexedAdapterPool clones the schema and optional indexes together for
+// tests that would otherwise install every index before loading any data.
+func indexedAdapterPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
+	t.Helper()
+	if adapterDatabases.indexed != "" {
+		return openAdapterDatabase(t, ctx, adapterDatabases.indexed)
+	}
+	pool := indexedAdapterPool(t, ctx)
 	return pool
 }
 

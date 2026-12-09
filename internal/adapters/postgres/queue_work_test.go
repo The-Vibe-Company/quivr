@@ -24,10 +24,7 @@ func TestQueueBacklogWorkDoesNotGrowWithWaitingDocumentsAndHistory(t *testing.T)
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := MigratedAdapterPool(t, ctx)
-	if err := EnsureIndexes(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := indexedAdapterPool(t, ctx)
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, query, args...); err != nil {
@@ -176,10 +173,7 @@ func TestVersionPurgeWorkDoesNotGrowWithLiveHistory(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := MigratedAdapterPool(t, ctx)
-	if err := EnsureIndexes(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := indexedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -242,10 +236,7 @@ func TestManagedLookupIndexesAndAcceptedRevisionReplacement(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	p := MigratedAdapterPool(t, ctx)
-	if err := EnsureIndexes(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	p := indexedAdapterPool(t, ctx)
 	want := map[string]string{
 		"projection_metadata_by_generation":        "CREATE INDEX projection_metadata_by_generation ON public.projection_metadata USING btree (organization, generation_id, version_id)",
 		"projection_coverage_by_generation_plugin": "CREATE INDEX projection_coverage_by_generation_plugin ON public.projection_coverage USING btree (organization, generation_id, plugin_id, version_id) WHERE (generation_id <> ''::text)",
@@ -449,10 +440,7 @@ func TestGenerationMetadataPurgeWorkDoesNotGrowWithOtherGenerations(t *testing.T
 	defer cancel()
 	var first int
 	for _, size := range []int{1000, 10000} {
-		pool := MigratedAdapterPool(t, ctx)
-		if err := EnsureIndexes(ctx, pool); err != nil {
-			t.Fatal(err)
-		}
+		pool := indexedAdapterPool(t, ctx)
 		if _, err := pool.Exec(ctx, `INSERT INTO projection_purges(organization,kind,corpus_id,generation_id,version_id)
 VALUES('metadata-work','generation','target','target-generation','')`); err != nil {
 			t.Fatal(err)

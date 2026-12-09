@@ -353,10 +353,7 @@ func TestFacetIDExhaustionKeepsCanonicalPublication(t *testing.T) {
 
 func facetConcurrencyPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	pool := MigratedAdapterPool(t, ctx)
-	if err := EnsureIndexes(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := indexedAdapterPool(t, ctx)
 	execFacetConcurrency(t, ctx, pool, `INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval)
 VALUES ('fixture','corpus','fixture','','Fixture','{}');
 INSERT INTO projection_generations(id,collection,profile_version,active) VALUES ('generation','Fixture','fixture',true);

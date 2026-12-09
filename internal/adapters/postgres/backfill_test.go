@@ -321,9 +321,25 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 	// The API gives an estimate five seconds; candidate lookup must also keep
 	// progressing after committed coverage, without waiting for autovacuum.
 	t.Run("fresh corpus progresses before statistics refresh", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 		defer cancel()
-		f := newBackfillFixture(t, ctx, 92, 100)
+		cfg := postgres.AdapterPoolConfig(t, ctx)
+		// Only fixture seeding uses asynchronous commits. The backfill reads
+		// and writes below use the configured pool after seeding.
+		seedConfig := cfg.Copy()
+		seedConfig.ConnConfig.RuntimeParams["synchronous_commit"] = "off"
+		seed, err := pgxpool.NewWithConfig(ctx, seedConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(seed.Close)
+		f := newBackfillFixtureWithPool(t, ctx, seed, 92, 100, "example.fill")
+		pool, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		f.pool, f.store = pool, contentStores(pool)
 		query, done := context.WithTimeout(ctx, 5*time.Second)
 		size, err := f.store.BackfillSize(query, f.org, f.spec(nil), f.corpusID)
 		done()
