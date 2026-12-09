@@ -65,7 +65,9 @@ type NormalizerInput struct {
 func (r *NormalizerRequest) Logger() *slog.Logger { return r.logger }
 
 // ReadInput reads at most the declared size plus one byte, then verifies size
-// and SHA-256. HTTP reads honor ctx; input URLs never appear in error messages.
+// and SHA-256. HTTP reads honor ctx, share the pooled Blob client and refuse
+// redirects (a 3xx answer is a refused read); input URLs never appear in error
+// messages.
 func (r *NormalizerRequest) ReadInput(ctx context.Context) ([]byte, error) {
 	var reader io.ReadCloser
 	if r.Input.Reference.Kind == "file" {
@@ -84,7 +86,7 @@ func (r *NormalizerRequest) ReadInput(ctx context.Context) ([]byte, error) {
 			return nil, TerminalError("invalid_input", "invalid input reference")
 		}
 		InjectTrace(ctx, req.Header)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := blobReadClient.Do(req)
 		if err != nil {
 			return nil, RetryableError("input_unavailable", "cannot read input")
 		}

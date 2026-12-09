@@ -77,6 +77,10 @@ type Plugin struct {
 	// the identical configuration sent with every call is validated once.
 	configMu    sync.Mutex
 	configValid map[[32]byte]struct{}
+	// subscriptionSchemas holds the subscription's declared expression and
+	// configuration schemas, compiled on first use instead of per evaluation.
+	subscriptionOnce    sync.Once
+	subscriptionSchemas [2]declaredSchema
 }
 
 type kind struct {
