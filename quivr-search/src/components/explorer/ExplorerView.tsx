@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { Camera, ChartBar, Image as ImageIcon, MagnifyingGlass, UploadSimple, Waveform, X } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import {
@@ -39,13 +39,15 @@ import {
   type ImagesSearchResponse,
 } from "../../lib/images";
 import { EmptyState, Notice } from "../ui";
-import { PhotoGrid as ImageGrid, PhotoSkeleton } from "../images/PhotoGrid";
 import { IMAGE_ACCEPT, useVisualQuery, type VisualQuery } from "../images/useVisualQuery";
 import { FacetColumn, FIRST } from "./Facets";
 import { Preview } from "./Preview";
 import { useFacetCounts, useNow } from "./useFacetCounts";
 import { byDate, dateOf, WireList, WireSkeleton } from "./WireList";
 import "../../explorer.css";
+// The gallery's styles come with the page, so its skeleton keeps the exact
+// shape of the tiles while the grid's own code is still on its way.
+import "../../images.css";
 
 // Loaded when first shown: the full page of a document, the timeline once
 // opened, the image viewer and the import form.
@@ -65,7 +67,38 @@ const UploadAudio = lazy(() => import("../UploadAudio").then((m) => ({ default: 
 // Below this width the page is one column and a row opens its document.
 const NARROW = "(max-width: 1099px)";
 const SEARCH_DELAY_MS = 180;
-const PhotoGrid = memo(ImageGrid);
+// The gallery's code loads with its first images: a text-only Explorer
+// never fetches it.
+const ImageGrid = lazy(() => import("../images/PhotoGrid").then((m) => ({ default: m.PhotoGrid })));
+const PhotoGrid = memo(function PhotoGrid(props: ComponentProps<typeof ImageGrid> & { skeleton?: number }) {
+  const { skeleton, ...rest } = props;
+  return (
+    <Suspense fallback={<PhotoSkeleton count={skeleton} />}>
+      <ImageGrid {...rest} />
+    </Suspense>
+  );
+});
+
+/** The gallery's shape while its images load: the same tiles as PhotoGrid's own skeleton, without its code. */
+function PhotoSkeleton({ count = 10 }: { count?: number }) {
+  return (
+    <div className="photo-grid" aria-busy="true">
+      <p role="status" className="visually-hidden">
+        Chargement des images…
+      </p>
+      {Array.from({ length: count }, (_, i) => (
+        <div
+          key={i}
+          className="photo-card photo-skeleton"
+          aria-hidden="true"
+          style={{ "--shape": [1.5, 0.75, 1.33, 1, 1.78, 0.8][i % 6] } as CSSProperties}
+        >
+          <span className="photo-open" />
+        </div>
+      ))}
+    </div>
+  );
+}
 
 // The modes of the switcher: texts and images together, images alone in the
 // gallery, texts alone, recordings with their transcripts.
@@ -564,7 +597,9 @@ export function ExplorerView({
     else setState((s) => s.selected === id ? s : { ...s, selected: id });
   }, [narrow, openRecord]);
 
-  const nameOf = useCallback((id?: string) => corpora.find((c) => c.corpus_id === id)?.name || id || "", [corpora]);
+  // Each row names its corpus: one lookup, not a scan of every corpus.
+  const corpusById = useMemo(() => new Map(corpora.map((c) => [c.corpus_id, c])), [corpora]);
+  const nameOf = useCallback((id?: string) => (id && corpusById.get(id)?.name) || id || "", [corpusById]);
   const corpusOf = useCallback((item: ExploreItem) => picked.length > 1 ? nameOf(item.corpus_id) : "", [picked.length, nameOf]);
   const all = allPicked || (corpora.length > 0 && corpora.every((c) => picked.includes(c.corpus_id)));
   // How many documents the corpora picked hold, once each is counted.
@@ -576,8 +611,14 @@ export function ExplorerView({
   // The timeline's counts, and its total, for the filters shown.
   const timelineCount = counts.get(TIMELINE_FIELD);
   const fresh = timelineCount?.current ? timelineCount : undefined;
-  // Ages shown here and in the column are read again together.
-  const now = useNow(!!fresh?.as_of);
+  // Whether the count says how old it is: the only age shown outside the timeline.
+  const ageShown =
+    !visual && !gallery && modality === "all" && !state.q &&
+    !(!predicates.length && documents !== undefined) &&
+    fresh?.total !== undefined && !!fresh.as_of;
+  // Ages shown here and in the timeline are read again together, and only
+  // while one of them is on screen.
+  const now = useNow(!!fresh?.as_of && ((timelineOpen && !visual) || ageShown));
   // Only filters the requests carry show as active: a field of unknown type is not.
   const picks = Object.entries(state.selection)
     .filter(([field]) => types.has(field))
@@ -1115,7 +1156,7 @@ export function ExplorerView({
               )}
             </header>
             {stripLoading ? <PhotoSkeleton count={6} /> : (
-              <PhotoGrid items={photos} label="Miniatures" corpusName={nameOf} onOpen={setViewer} onSimilar={image.similar} onUnauthorized={onUnauthorized} />
+              <PhotoGrid skeleton={6} items={photos} label="Miniatures" corpusName={nameOf} onOpen={setViewer} onSimilar={image.similar} onUnauthorized={onUnauthorized} />
             )}
           </section>
         )}

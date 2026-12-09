@@ -146,6 +146,15 @@ export function Reader({
   >([]);
   const heading = useRef<HTMLHeadingElement>(null);
 
+  // Another article starts from what the cache holds for it, never from the
+  // last one's text: one read a moment ago shows at once, without a flicker.
+  const docKey = `${doc.record}:${doc.version}`;
+  const [shownFor, setShownFor] = useState(docKey);
+  if (shownFor !== docKey) {
+    setShownFor(docKey);
+    setDetail(peekVersion(doc.record, doc.version) ?? null);
+  }
+
   // A click outside the panel closes it, unless it opens another article.
   useEffect(() => {
     const outside = (event: MouseEvent) => {
@@ -162,6 +171,7 @@ export function Reader({
   // gone ignores it.
   useEffect(() => {
     let current = true;
+    setDetail(peekVersion(doc.record, doc.version) ?? null);
     setError("");
     loadVersion(doc.record, doc.version)
       .then((value) => {
@@ -194,7 +204,11 @@ export function Reader({
   // What each alert found in this article (its words, or its score).
   const caughtIds = caught.map((a) => a.alert_id).join(",");
   useEffect(() => {
-    if (!caughtIds) return;
+    // Caught by no alert: no earlier article's words stay highlighted.
+    if (!caughtIds) {
+      setMatches((m) => (m.size ? new Map() : m));
+      return;
+    }
     const controller = new AbortController();
     Promise.all(
       caughtIds.split(",").map((id) =>
@@ -244,11 +258,16 @@ export function Reader({
   // every render of the feed behind the reader.
   const corpusKey = [corpus].flat().join(",");
   useEffect(() => {
-    if (!seed) return;
+    // No text yet: no earlier article's neighbours stay listed.
+    if (!seed) {
+      setNeighbours((n) => (n.length ? [] : n));
+      return;
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => {
       search(seed, "semantic", corpusKey ? corpusKey.split(",") : [], controller.signal, 12)
         .then((data) => {
+          if (controller.signal.aborted) return;
           const seen = new Set([doc.record]);
           const found = [];
           for (const r of data.items) {
@@ -270,7 +289,10 @@ export function Reader({
           setNeighbours(found);
         })
         // Semantic search may still be preparing: the section stays hidden.
-        .catch(() => setNeighbours([]));
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setNeighbours([]);
+        });
     }, NEIGHBOURS_DEBOUNCE_MS);
     return () => {
       clearTimeout(timer);

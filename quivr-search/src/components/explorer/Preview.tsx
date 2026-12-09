@@ -48,6 +48,15 @@ export const Preview = memo(function Preview({
   const [attempt, setAttempt] = useState(0);
   const [source, setSource] = useState(false);
 
+  // Another document starts from what the cache holds for it, never from the
+  // last one's: a document read a moment ago shows at once, without a flicker.
+  const [shownFor, setShownFor] = useState({ id, expectedVersion });
+  if (shownFor.id !== id || shownFor.expectedVersion !== expectedVersion) {
+    setShownFor({ id, expectedVersion });
+    setDetail(peekRecord(id, expectedVersion));
+    setSource(false);
+  }
+
   useEffect(() => {
     let active = true;
     setError("");
@@ -67,6 +76,16 @@ export const Preview = memo(function Preview({
   const contents = useMemo(() => version && textsOf(version), [version]);
   const imageMeta = useMemo(() => imageMetadataOf(version), [version]);
   const words = useMemo(() => version ? wordCount(version) : 0, [version]);
+  // The corpus's fields by name, indexed once per document rather than
+  // scanned for every value read.
+  const corpus = detail?.corpus;
+  const fields = useMemo(() => {
+    const byName = new Map<string, NonNullable<typeof corpus>["common"][number]>();
+    if (!corpus) return byName;
+    // The first field of a name wins, the common ones before the corpus's own.
+    for (const f of [...corpus.common, ...corpus.own]) if (!byName.has(f.name)) byName.set(f.name, f);
+    return byName;
+  }, [corpus]);
 
   if (error)
     return (
@@ -77,13 +96,12 @@ export const Preview = memo(function Preview({
   if (!detail)
     return item ? <InitialPreview item={item} onOpen={onOpen} /> : <PreviewSkeleton />;
 
-  const { record, corpus, blobs } = detail;
+  const { record, blobs } = detail;
   if (!version || !contents)
     return <p className="facets-note">Ce document n’a plus de version lisible.</p>;
   const versions = detail.versions.slice(0, MAX_VERSIONS);
-  const field = (name: string) => [...corpus.common, ...corpus.own].find((f) => f.name === name);
   const values = (name: string) => {
-    const f = field(name);
+    const f = fields.get(name);
     return f ? fieldValues(version, f) : [];
   };
   const { title, texts, captions, metadata } = contents;
@@ -118,12 +136,6 @@ export const Preview = memo(function Preview({
   ].filter(([, v]) => v);
   const exifRows = imageMeta ? imageFactRows(imageMeta) : [];
   const xml = blobs.some((b) => /xml/i.test(b.media_type));
-  const sourceParts = version.manifest.parts.filter((p) => p.role === "source_html" || p.content.kind === "blob");
-  const raw = {
-    extensions: version.extensions || {},
-    provenance: version.provenance || {},
-    ...(sourceParts.length ? { source_parts: sourceParts } : {}),
-  };
   // A Version's time, with its day when it is not the document's.
   const when = (iso: string) => (
     <>
@@ -239,12 +251,26 @@ export const Preview = memo(function Preview({
       {source && (
         <section id="preview-source" className="preview-source" aria-label={xml ? "Source XML" : "Source brute"}>
           <p className="facets-note">Ce que Quivr garde de la source : ses extensions, sa provenance et ses parties d’origine.</p>
-          <pre>{JSON.stringify(raw, null, 2)}</pre>
+          <pre>{rawSource(version)}</pre>
         </section>
       )}
     </article>
   );
 });
+
+/** What Quivr keeps of a Version's source, as JSON: built only once it is asked for. */
+function rawSource(version: VersionDetail) {
+  const sourceParts = version.manifest.parts.filter((p) => p.role === "source_html" || p.content.kind === "blob");
+  return JSON.stringify(
+    {
+      extensions: version.extensions || {},
+      provenance: version.provenance || {},
+      ...(sourceParts.length ? { source_parts: sourceParts } : {}),
+    },
+    null,
+    2,
+  );
+}
 
 function InitialPreview({ item, onOpen }: { item: ExploreItem; onOpen: (id: string) => void }) {
   const at = dateOf(item);
