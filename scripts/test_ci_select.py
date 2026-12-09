@@ -19,7 +19,7 @@ class Selection(unittest.TestCase):
         cases = [
             (['CHANGELOG.md', 'version.txt', '.release-please-manifest.json'], ['guards'], []),
             (['deploy/modal/test_embeddinggemma.py'], ['guards', 'python'], []),
-            (['scripts/prepare_record_modality_masks.sql'], ['guards', 'python'], []),
+            (['scripts/backfill_record_modality_masks.sql'], ['guards', 'python'], []),
             (['scripts/plugin_x_list_fixtures.py'], ['guards', 'python', 'sdk-go'], ['connectors']),
             (['scripts/plugin_audio_transcribe_fixtures.py'], ['guards', 'python', 'sdk-go'], ['plugins']),
         ]
@@ -43,6 +43,8 @@ class Selection(unittest.TestCase):
             ('deploy/compose/compose.yaml', True, True, False, []),
             ('deploy/postgres/init.sql', True, False, True, ['postgres']),
             ('scripts/fixtures/external-postgres.sql', True, False, False, []),
+            ('scripts/prepare_record_modality_masks.sql', True, False, False, []),
+            ('scripts/record_catalog_modality_sync.sql', True, False, False, []),
             ('scripts/image_context.py', False, False, True, []),
             ('internal/retrieval/retrieval.go', True, False, True, ['', 'core']),
             ('internal/adapters/azureblob/storage_test.go', True, False, True, []),

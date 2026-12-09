@@ -65,6 +65,7 @@ def select(paths, full=False):
             'go.mod', 'go.sum', 'Makefile', '.github/workflows/verify.yml',
             'deploy/railway/postgres.Dockerfile', 'deploy/single-machine/compose.yaml',
             'scripts/adapter_postgres.py', 'scripts/fixtures/external-postgres.sql',
+            'scripts/prepare_record_modality_masks.sql', 'scripts/record_catalog_modality_sync.sql',
         })
         single_machine |= dockerfile or compose or path.startswith((
             'deploy/single-machine/', 'deploy/railway/', 'scripts/single_machine_',
