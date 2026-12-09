@@ -352,6 +352,11 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/julia*
         fi
         df -h /
+    - name: Fetch pinned Weaviate image
+      if: matrix.part == 'core'
+      run: |
+        image=$(python3 -c 'import json; print(json.load(open("deploy/infrastructure.json"))["services"]["weaviate"]["image"])')
+        python3 scripts/ci_fetch.py -- docker pull "$image"
     - run: make verify part=${{ matrix.part }}
       env:
         QUIVR_VERIFY_BASE: ${{ needs.paths-filter.outputs.full != 'true' && needs.paths-filter.outputs.base || '' }}
