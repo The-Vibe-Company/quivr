@@ -28,6 +28,7 @@ them. The Railway image pins the same plugins (deploy/railway/core-entrypoint.py
 """
 import local_secrets
 import plugin_environment
+from functools import partial
 import base64, hashlib, hmac, json, os, pathlib, signal, subprocess, time, urllib.request
 
 import go_bin_cache
@@ -163,19 +164,29 @@ def healthy_port(port):
         return False
 
 
-def start_first_party(stack, only=None):
-    """Build (cached in .scratch/bin) each pinned first-party plugin, run it and wait for its health."""
-    stop_first_party(stack, only)
-    rows = [row for row in first_party(stack) if only is None or row['id'] in only]
-    if not rows:
-        return
+def prepare_first_party(stack, only=None):
+    """Build the selected first-party plugins ahead of launch."""
     inherited = plugin_environment.inherited()
-    binaries = go_bin_cache.ensure_many([
+    return go_bin_cache.ensure_many([
         {'name': f"quivr-{row['id']}", 'cwd': stack.source / 'plugins' / row['id'], 'package': '.', 'go': GO, 'env': inherited}
-        for row in rows
+        for row in first_party(stack) if only is None or row['id'] in only
     ])
+
+
+def start_first_party(stack, only=None):
+    """Build, launch and wait for the selected first-party plugins."""
+    from normalizer_plugin import await_sidecars
+
+    await_sidecars(spawn_first_party(stack, prepare_first_party(stack, only), only))
+
+
+def spawn_first_party(stack, binaries, only=None):
+    stop_first_party(stack, only)
+    inherited = plugin_environment.inherited()
     started = []
-    for row in rows:
+    for row in first_party(stack):
+        if only is not None and row['id'] not in only:
+            continue
         directory = stack.source / 'plugins' / row['id']
         binary = binaries[f"quivr-{row['id']}"]
         log = stack.directory / f"{row['id']}-plugin.log"
@@ -187,20 +198,8 @@ def start_first_party(stack, only=None):
             p = subprocess.Popen([str(binary)], cwd=directory, env=env, stdout=out, stderr=out, start_new_session=True)
         stack.state[f"{row['id']}_plugin_pid"] = p.pid
         stack.save()
-        started.append((row['id'], p, port, log))
-    deadline = time.monotonic() + 30
-    pending = list(started)
-    while pending:
-        still = []
-        for plugin_id, p, port, log in pending:
-            if healthy_port(port):
-                continue
-            if p.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(f"{plugin_id} connector plugin not healthy; inspect {log}")
-            still.append((plugin_id, p, port, log))
-        pending = still
-        if pending:
-            time.sleep(.05)
+        started.append((p, partial(healthy_port, port), f"{row['id']} connector plugin not healthy, inspect {log}"))
+    return started
 
 
 def stop_first_party(stack, only=None):

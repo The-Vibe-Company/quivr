@@ -21,6 +21,7 @@ oracle is a public HTTP read or a webhook.
 """
 import ci_dependencies
 import plugin_environment
+from functools import partial
 import json, os, pathlib, shutil, signal, subprocess, time, urllib.request
 
 import normalizer_plugin
@@ -113,23 +114,26 @@ def describe(stack):
     return line
 
 
-def prepare(stack):
+def prepare(stack, quivr_ready=None):
     """Scaffold the template once, install plugins/alerts into the SDK virtualenv, and assign ports."""
     stack.state.setdefault('subscription_plugin_port', normalizer_plugin.stack_port())
     stack.state.setdefault('alerts_plugin_port', normalizer_plugin.stack_port())
     stack.save()
+    if stack.state.get('alerts_plugin', True):
+        with normalizer_plugin.sdk_install_lock:
+            python = normalizer_plugin.python()
+            if subprocess.run([str(python), '-c', 'import alerts.rule'], cwd=normalizer_plugin.SDK, capture_output=True).returncode:
+                if ci_dependencies.in_github_actions():
+                    ci_dependencies.install_editable(python, ALERTS)
+                else:
+                    subprocess.run([str(python), '-m', 'pip', 'install', '-q', '--disable-pip-version-check',
+                                    '-c', 'contracts/http/v0/checks/requirements.txt', '-e', str(ALERTS)], cwd=normalizer_plugin.ROOT, check=True)
     if stack.state.get('subscription_template', True) and not manifest(stack).exists():
+        if quivr_ready is not None:
+            quivr_ready()
         with (stack.directory / 'subscription-plugin-init.log').open('w') as log:
             subprocess.run([str(stack.directory / 'quivr'), 'plugin', 'init', NAME, '--kind', 'subscription', '--dir', str(directory(stack))],
                            cwd=normalizer_plugin.ROOT, check=True, stdout=log, stderr=log)
-    if stack.state.get('alerts_plugin', True):
-        python = normalizer_plugin.python()
-        if subprocess.run([str(python), '-c', 'import alerts.rule'], cwd=normalizer_plugin.SDK, capture_output=True).returncode:
-            if ci_dependencies.in_github_actions():
-                ci_dependencies.install_editable(python, ALERTS)
-            else:
-                subprocess.run([str(python), '-m', 'pip', 'install', '-q', '--disable-pip-version-check',
-                                '-c', 'contracts/http/v0/checks/requirements.txt', '-e', str(ALERTS)], cwd=normalizer_plugin.ROOT, check=True)
 
 
 def healthy(stack, port='subscription_plugin_port'):
@@ -152,19 +156,16 @@ def fake_healthy(stack):
         return False
 
 
-def start_fake(stack):
+def spawn_fake(stack):
     """The fake System One server described alerts talk to in verification (alerts.fake_system_one)."""
     stack.state.setdefault('fake_system_one_port', normalizer_plugin.stack_port())
-    with (stack.directory / 'fake-system-one.log').open('a') as log:
+    logfile = stack.directory / 'fake-system-one.log'
+    with logfile.open('a') as log:
         p = subprocess.Popen([str(normalizer_plugin.python()), '-m', 'alerts.fake_system_one', '--port', str(stack.state['fake_system_one_port']), '--key', FAKE_KEY],
                              cwd=ALERTS, env=plugin_environment.inherited(), stdout=log, stderr=log, start_new_session=True)
     stack.state['fake_system_one_pid'] = p.pid
     stack.save()
-    deadline = time.monotonic() + 30
-    while not fake_healthy(stack):
-        if p.poll() is not None or time.monotonic() > deadline:
-            raise RuntimeError('fake System One server not healthy; inspect ' + str(stack.directory / 'fake-system-one.log'))
-        time.sleep(.05)
+    return p, partial(fake_healthy, stack), f'fake System One server not healthy, inspect {logfile}'
 
 
 def classifier_environment(stack):
@@ -177,11 +178,12 @@ def classifier_environment(stack):
     return {'TYPESAFE_API_KEY': ''}
 
 
-def start(stack):
-    """Run each plugin like `quivr plugin dev` does, then wait for its health."""
+def spawn(stack):
+    """Start the subscription sidecars and return their readiness probes."""
     stop(stack)
+    pending = []
     if stack.state.get('alerts_plugin', True) and stack.state.get('described') == 'fake':
-        start_fake(stack)
+        pending.append(spawn_fake(stack))
     for name, path, module, port in running(stack):
         env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(stack.state[port]), 'QUIVR_PLUGIN_MANIFEST': str(path / 'quivr-plugin.yaml')}
         if name == 'alerts':
@@ -191,11 +193,8 @@ def start(stack):
             p = subprocess.Popen([str(normalizer_plugin.python()), '-m', module], cwd=path, env=env, stdout=log, stderr=log, start_new_session=True)
         stack.state[f'{port}_pid'] = p.pid
         stack.save()
-        deadline = time.monotonic() + 30
-        while not healthy(stack, port):
-            if p.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(f'{name} alert-rule plugin not healthy; inspect {logfile}')
-            time.sleep(.1)
+        pending.append((p, partial(healthy, stack, port), f'{name} alert-rule plugin not healthy, inspect {logfile}'))
+    return pending
 
 
 def stop(stack):
@@ -300,5 +299,5 @@ def outage(stack):
     """With the rule plugins stopped, evaluation waits and the platform stays healthy; it completes after the restart."""
     stop(stack)
     stack.tests('^TestAlertPluginOutageDelays$', environment())
-    start(stack)
+    normalizer_plugin.await_sidecars(spawn(stack))
     stack.tests('^TestAlertPluginOutageRecovers$', environment())

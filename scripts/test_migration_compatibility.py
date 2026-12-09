@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import signal
+import subprocess
 import sys
 import tempfile
 import types
@@ -15,7 +16,7 @@ import migration_compatibility as mc
 
 
 class MigrationCompatibilityTests(unittest.TestCase):
-    def _run_exercise(self, *, inline_keys: bool, fail_down_timeout: bool = False):
+    def _run_exercise(self, *, inline_keys: bool, fail_down_timeout: bool = False, base_pulls: bool = False):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             prev_source = root / 'previous'
@@ -85,10 +86,20 @@ class MigrationCompatibilityTests(unittest.TestCase):
                     if fail_down_timeout:
                         raise RuntimeError('process shutdown timed out; tracked children still alive')
 
-                def compose(self, *args):
+                def compose(self, *args, **kwargs):
                     events.append(('compose', *args))
+                    if args[0] == 'pull':
+                        return subprocess.CompletedProcess(args, 0, '')
 
-            fake_local = types.SimpleNamespace(Stack=FakeStack)
+            class PullingStack(FakeStack):
+                def pull_dependencies(self):
+                    self.compose('pull', '--base-pull')
+
+                def up(self):
+                    self.pull_dependencies()
+                    super().up()
+
+            fake_local = types.SimpleNamespace(Stack=PullingStack if base_pulls else FakeStack)
             args = types.SimpleNamespace(previous_source=prev_source, candidate=candidate, output=output)
 
             original_path = list(sys.path)
@@ -129,6 +140,17 @@ class MigrationCompatibilityTests(unittest.TestCase):
     def test_inline_keys_fallback(self):
         _, _, orgs = self._run_exercise(inline_keys=True)
         self.assertEqual(orgs, {'config.json': 'org_a_rollback', 'worker.json': 'org_a_rollback'})
+
+    def test_legacy_base_uses_candidate_prepull_before_startup(self):
+        events, _, _ = self._run_exercise(inline_keys=False)
+        self.assertEqual(events[:2], [
+            ('compose', 'pull', '--policy', 'missing', '--include-deps'),
+            ('up',),
+        ])
+
+    def test_base_with_native_prepull_starts_without_candidate_prepull(self):
+        events, _, _ = self._run_exercise(inline_keys=False, base_pulls=True)
+        self.assertEqual(events[:2], [('compose', 'pull', '--base-pull'), ('up',)])
 
     def test_teardown_preserves_logs_and_runs_compose_down_when_stop_processes_times_out(self):
         events, copied_logs, _ = self._run_exercise(inline_keys=False, fail_down_timeout=True)

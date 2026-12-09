@@ -87,19 +87,18 @@ def _owns_fast_process(stack, pid, binary_path):
         return False
 
 
-def start_fast(stack):
-    """Build (cached in .scratch/bin) and run hash-embedder for the fast dev profile."""
+def spawn_fast(stack, executable):
+    """Run the prepared hash-embedder for the fast dev profile."""
     stop_fast(stack)
-    if not stack.uses_fast_ingestion():
-        return
-    executable = hash_embedder_binary(stack.source)
+    if executable is None:
+        return []
     port = fast_port(stack)
     log = stack.directory / 'hash-embedder-plugin.log'
     plugin = start_plugin(stack.directory, executable, port, fast_manifest(stack), log.name)
     stack.state['fast_ingestion_pid'] = plugin.pid
     stack.state['fast_ingestion_binary'] = str(executable)
     stack.save()
-    await_healthy(plugin, port, log)
+    return [(plugin, lambda: healthy(port), f'ingestion plugin not healthy, inspect {log}')]
 
 
 def _pid_exists(pid):

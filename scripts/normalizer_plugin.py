@@ -24,7 +24,7 @@ import ci_dependencies
 import connector_plugin
 import go_bin_cache
 import plugin_environment
-import json, os, pathlib, signal, subprocess, sys, time, urllib.error, urllib.request
+import json, os, pathlib, signal, subprocess, sys, threading, time, urllib.error, urllib.request
 import ports
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -148,7 +148,11 @@ def python():
     return py
 
 
-def prepare(stack):
+# The normalizer and alerts prepare into the same SDK virtualenv.
+sdk_install_lock = threading.Lock()
+
+
+def prepare(stack, quivr_ready=None):
     """Prepare the selected plugin (pdf-text by default) and assign its port.
 
     pdf-text is installed into the SDK virtualenv with its pinned dependencies;
@@ -160,13 +164,16 @@ def prepare(stack):
     name = selected(stack)
     if name in {'pdf-text', 'newsml-g2'}:
         imports = 'import pdf_text, pypdf, cryptography' if name == 'pdf-text' else 'import newsml_g2, defusedxml'
-        if subprocess.run([str(python()), '-c', imports], cwd=SDK, capture_output=True).returncode:
-            if ci_dependencies.in_github_actions():
-                ci_dependencies.install_editable(python(), directory(stack))
-            else:
-                subprocess.run([str(SDK / 'venv' / 'bin' / 'pip'), 'install', '-q', '--disable-pip-version-check',
-                                '-c', 'contracts/http/v0/checks/requirements.txt', '-e', str(directory(stack))], cwd=ROOT, check=True)
+        with sdk_install_lock:
+            if subprocess.run([str(python()), '-c', imports], cwd=SDK, capture_output=True).returncode:
+                if ci_dependencies.in_github_actions():
+                    ci_dependencies.install_editable(python(), directory(stack))
+                else:
+                    subprocess.run([str(SDK / 'venv' / 'bin' / 'pip'), 'install', '-q', '--disable-pip-version-check',
+                                    '-c', 'contracts/http/v0/checks/requirements.txt', '-e', str(directory(stack))], cwd=ROOT, check=True)
     elif name == 'template' and not manifest(stack).exists():
+        if quivr_ready is not None:
+            quivr_ready()
         with (stack.directory / 'normalizer-plugin-init.log').open('w') as log:
             subprocess.run([str(stack.directory / 'quivr'), 'plugin', 'init', NAME, '--dir', str(directory(stack))], cwd=ROOT, check=True, stdout=log, stderr=log)
 
@@ -186,21 +193,40 @@ def healthy(stack):
 
 def start(stack):
     """Run the selected plugin like `quivr plugin dev` does, then wait for its health."""
+    await_sidecars(spawn(stack))
+
+
+def spawn(stack):
     stop(stack)
     if selected(stack) not in PLUGINS:
-        return
+        return []
     env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(stack.state['plugin_port']), 'QUIVR_PLUGIN_MANIFEST': str(manifest(stack))}
     if (ring := signing_ring(stack)) is not None:
         env['QUIVR_PLUGIN_SIGNING_KEYS'] = json.dumps(ring)
-    with (stack.directory / 'normalizer-plugin.log').open('a') as log:
+    logfile = stack.directory / 'normalizer-plugin.log'
+    with logfile.open('a') as log:
         p = subprocess.Popen([str(python()), '-m', PLUGINS[selected(stack)][0]], cwd=directory(stack), env=env, stdout=log, stderr=log, start_new_session=True)
     stack.state['plugin_pid'] = p.pid
     stack.save()
+    return [(p, lambda: healthy(stack), f'normalizer plugin not healthy, inspect {logfile}')]
+
+
+def await_sidecars(sidecars):
+    """Poll all pending child processes against one startup deadline."""
     deadline = time.monotonic() + 30
-    while not healthy(stack):
-        if p.poll() is not None or time.monotonic() > deadline:
-            raise RuntimeError('normalizer plugin not healthy; inspect ' + str(stack.directory / 'normalizer-plugin.log'))
-        time.sleep(.1)
+    pending = list(sidecars)
+    while pending:
+        still_pending = []
+        for process, probe, failure in pending:
+            if (code := process.poll()) is not None:
+                raise RuntimeError(f'{failure} (exited with status {code})')
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'{failure} (30s startup deadline)')
+            if not probe():
+                still_pending.append((process, probe, failure))
+        pending = still_pending
+        if pending:
+            time.sleep(.05)
 
 
 def stop(stack):

@@ -1,5 +1,6 @@
 """Only a failed download may be attempted once more; tests never enter this wrapper."""
 import os
+import io
 from pathlib import Path
 import ssl
 import subprocess
@@ -52,6 +53,31 @@ class Fetch(unittest.TestCase):
                                     env={**os.environ, 'PATH':str(root)+os.pathsep+os.environ['PATH'], 'COUNT':str(count), 'ERROR':'ECONNRESET'}, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(count.exists())
+
+    def test_compose_pull_retries_only_registry_failures(self):
+        command = ['docker', 'compose', 'pull', 'postgres']
+        for error, retries in (
+            ('toomanyrequests: You have reached your pull rate limit', True),
+            ('You have reached your pull rate limit', True),
+            ('error pulling image configuration: download failed after attempts=6', True),
+            ('Get "https://example.invalid/v2/": TLS handshake timeout', True),
+            ('error pulling image configuration: checksum mismatch', False),
+            ('error pulling image configuration: unsupported schema version', False),
+            ('error pulling image configuration: x509: certificate signed by unknown authority', False),
+            ('no matching manifest for linux/amd64', False),
+        ):
+            with self.subTest(error=error), mock.patch('sys.stdout', new_callable=io.StringIO) as output, \
+                    mock.patch.object(ci_fetch.subprocess, 'run', side_effect=[
+                        subprocess.CompletedProcess(command, 1, error + '\n'),
+                        subprocess.CompletedProcess(command, 0, 'Pulled\n'),
+                    ]) as fetch:
+                self.assertEqual(ci_fetch.main(command), 0 if retries else 1)
+                self.assertEqual(fetch.call_count, 2 if retries else 1)
+                self.assertEqual('retrying once' in output.getvalue(), retries)
+
+        with mock.patch('sys.stderr', new_callable=io.StringIO), mock.patch.object(ci_fetch.subprocess, 'run') as launch:
+            self.assertEqual(ci_fetch.main(['docker', 'compose', 'up', '--wait']), 2)
+            launch.assert_not_called()
 
 
 if __name__ == '__main__':

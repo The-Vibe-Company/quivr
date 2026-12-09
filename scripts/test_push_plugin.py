@@ -20,7 +20,7 @@ class LocalSigningKeys(unittest.TestCase):
             with mock.patch.object(push_plugin, 'stop'), \
                  mock.patch.object(push_plugin, 'healthy', return_value=True), \
                  mock.patch.object(push_plugin.normalizer_plugin, 'python', return_value=sys.executable), \
-                 mock.patch.object(push_plugin.subprocess, 'Popen', return_value=SimpleNamespace(pid=12345)):
+                 mock.patch.object(push_plugin.subprocess, 'Popen', return_value=SimpleNamespace(pid=12345, poll=lambda: None)):
                 push_plugin.start(stack)
                 keys = stack.directory / 'push-source-signing.json'
                 first = keys.read_bytes()

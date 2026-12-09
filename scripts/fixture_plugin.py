@@ -30,23 +30,19 @@ def healthy(stack):
 
 def prepare(stack):
     pins(stack)
-    binary(stack)
+    return binary(stack)
 
 
-def start(stack):
+def spawn(stack, executable):
     stop(stack)
-    executable = binary(stack)
     env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(stack.state['fixture_plugin_port']),
            'QUIVR_PLUGIN_MANIFEST': str(MANIFEST), 'QUIVR_FAKE_PLUGIN_MODE': 'fixture'}
-    with (stack.directory / 'fixture-plugin.log').open('a') as log:
+    logfile = stack.directory / 'fixture-plugin.log'
+    with logfile.open('a') as log:
         process = subprocess.Popen([str(executable)], cwd=ROOT, env=env, stdout=log, stderr=log, start_new_session=True)
     stack.state['fixture_plugin_pid'] = process.pid
     stack.save()
-    deadline = time.monotonic() + 30
-    while not healthy(stack):
-        if process.poll() is not None or time.monotonic() > deadline:
-            raise RuntimeError('fixture plugin not healthy; inspect ' + str(stack.directory / 'fixture-plugin.log'))
-        time.sleep(.05)
+    return [(process, lambda: healthy(stack), f'fixture plugin not healthy, inspect {logfile}')]
 
 
 def stop(stack):

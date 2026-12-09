@@ -6,6 +6,7 @@ sys.path.insert(0,str(ROOT))
 from prepare_tokenizer import prepare as prepare_tokenizer, requirements
 from prepare_embeddings import prepare as prepare_embeddings, MODEL
 import verify_report
+import ci_fetch
 import go_bin_cache
 import local_secrets
 import gotest
@@ -21,7 +22,8 @@ import core_ingest_plugin
 import queue_workers
 import ingestion_plugin
 import retrieval_plugin
-import argparse, base64, json, math, os, pathlib, re, secrets, signal, subprocess, sys, time, urllib.request, uuid
+import argparse, base64, json, math, os, pathlib, re, secrets, signal, subprocess, sys, threading, time, urllib.request, uuid
+from concurrent.futures import ThreadPoolExecutor
 from deploy import infrastructure as infrastructure_settings
 GO=os.environ.get('GO','go')
 
@@ -103,6 +105,7 @@ class Stack:
         self.directory.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.directory.chmod(0o700)
         self.statefile=self.directory/'state.json'
+        self.statefile_lock=threading.Lock()
         self.readiness={}
         # The latest process this command launched behind each probe port, in memory only: a readiness
         # wait stops as soon as it exits instead of polling a port nothing will open (THE-1138).
@@ -122,7 +125,8 @@ class Stack:
         # The enclosing 0700 directory keeps these credentials private on the host.
         s3file=self.directory/'s3.json';s3file.write_text(json.dumps(identities));s3file.chmod(0o644)
     def save(self):
-        self.statefile.write_text(json.dumps(self.state));self.statefile.chmod(0o600)
+        with self.statefile_lock:
+            self.statefile.write_text(json.dumps(self.state));self.statefile.chmod(0o600)
     @property
     def dev_profile(self):
         return 'full' if self.verifying else self.state.get('dev_profile','full')
@@ -403,26 +407,40 @@ class Stack:
         if self.uses_tei():
             prepare_tokenizer()
             (self.directory/'embedding-provenance.json').write_text(json.dumps(prepare_embeddings(),indent=2))
-        self.build_quivr()
-        self.start_dependencies()
-        normalizer_plugin.prepare(self);subscription_plugin.prepare(self)
-        if self.use_fixture_plugin():
-            fixture_plugin.prepare(self)
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            dependencies = pool.submit(self.start_dependencies)
+            quivr = pool.submit(self.build_quivr)
+            normalizer = pool.submit(normalizer_plugin.prepare, self, quivr.result)
+            subscription = pool.submit(subscription_plugin.prepare, self, quivr.result)
+            first_party = pool.submit(connector_plugin.prepare_first_party, self)
+            fixture = pool.submit(fixture_plugin.prepare, self) if self.use_fixture_plugin() else None
+            fast = pool.submit(ingestion_plugin.hash_embedder_binary, self.source) if self.uses_fast_ingestion() else None
+            for build in (quivr, normalizer, subscription, dependencies):
+                build.result()
+            first_party_binaries = first_party.result()
+            fixture_binary = fixture.result() if fixture is not None else None
+            fast_binary = fast.result() if fast is not None else None
         self.migrate()
         if self.verifying:
             self.migrate()
-        normalizer_plugin.start(self);subscription_plugin.start(self)
+        # Each spawn persists its PID before the next launch. The children boot
+        # concurrently while the parent owns state and polls a single deadline.
+        sidecars = normalizer_plugin.spawn(self)
+        sidecars.extend(subscription_plugin.spawn(self))
         if self.use_push_plugin():
-            push_plugin.start(self)
+            sidecars.extend(push_plugin.spawn(self))
         else:
             push_plugin.stop(self)
-        connector_plugin.start_first_party(self)
-        ingestion_plugin.start_fast(self)
-        if self.use_fixture_plugin():
-            fixture_plugin.start(self)
+        sidecars.extend(connector_plugin.spawn_first_party(self, first_party_binaries))
+        sidecars.extend(ingestion_plugin.spawn_fast(self, fast_binary))
+        if fixture_binary is not None:
+            sidecars.extend(fixture_plugin.spawn(self, fixture_binary))
         else:
             fixture_plugin.stop(self)
+        normalizer_plugin.await_sidecars(sidecars)
         self.start_processes()
+    def pull_dependencies(self,*services):
+        ci_fetch.pull_compose(self.compose,*services)
     def start_dependencies(self,*services,attempts=2,wait_timeout=180):
         """Start the pinned dependencies with bounded readiness. A dependency that crashes while
         starting (SeaweedFS 4.45 can hit a raft map race when restarting on existing data) gets one
@@ -432,9 +450,10 @@ class Stack:
             # neither consumes resources nor shows up as exited during retry checks.
             self.compose('rm','-s','-f','tei')
             services=CORE_SERVICES
+        self.pull_dependencies(*services)
         for attempt in range(1,attempts+1):
             try:
-                self.compose('up','-d','--wait','--wait-timeout',str(wait_timeout),*services);return
+                self.compose('up','-d','--pull','never','--wait','--wait-timeout',str(wait_timeout),*services);return
             except subprocess.CalledProcessError as error:
                 crashed=self.compose('ps','--all','--status','exited','--format','{{.Service}}',*services,capture_output=True,text=True).stdout.split()
                 self.readiness.setdefault('dependency_start_retries',[]).append({'attempt':attempt,'exited':crashed})
