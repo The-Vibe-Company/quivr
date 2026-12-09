@@ -77,8 +77,10 @@ configuration, which can fall back to padded scoring. With raw_score=true the sc
 unsaturated yes-no-margin. Otherwise the score is sigmoid-yes-no-margin.
 RERANKER_FUNNEL (unset/empty default = off; strictly opt-in since compiled 4B K=20 at 70.6 ms
 beats 0.6B(80)->4B(20) at 219.9 ms on H100; "<small_model>:<keep>:<protect>" such as
-"Qwen/Qwen3-Reranker-0.6B:24:8" co-loads 0.6B (~1.2 GB bf16) with top-keep union first-protect
-head protection, affine tail margins, and reranker_funnel_* /metrics),
+"Qwen/Qwen3-Reranker-0.6B:24:8", or the validated preset "qwen3-0.6b-m20" =
+"Qwen/Qwen3-Reranker-0.6B:20:0", co-loads 0.6B (~1.2 GB bf16) with top-keep union first-protect
+head protection, affine tail margins, and reranker_funnel_* /metrics; an identical 0.6B/4B
+tokenizer is shared so each request is tokenized once),
 MM_RERANKER_MODEL ("off" default, or Qwen/Qwen3-VL-Reranker-2B: Apache-2.0, +4.26 GB BF16 weights
 co-located in the same container and CUDA context; ~16-19 GB of 80 GB in total),
 MM_PREFIX_CACHE ("0"/"off" default or "1"/"on": opt-in VLM shared text-prefix KV cache; off by
@@ -792,6 +794,25 @@ def _compute_mm_position_ids(model, suffix_features, prefix_len, full_mask):
     return torch.cat([text_positions.unsqueeze(0), vision_positions], dim=0)
 
 
+def _pinned_left_pad(batch_inputs, pad_token_id):
+    """Left-pad `input_ids` rows into pinned `input_ids`/`attention_mask` tensors without a tokenizer.
+
+    Byte-identical to `tokenizer.pad(..., padding=True, return_tensors='pt')` for a left-padding
+    tokenizer, but needs no tokenizer lock, so the GPU thread can build Stage-2 batches without
+    contending with the CPU prefetch threads.
+    """
+    import torch
+
+    rows = [list(pair['input_ids']) for pair in batch_inputs]
+    width = max(len(row) for row in rows)
+    input_ids = [[pad_token_id] * (width - len(row)) + row for row in rows]
+    attention_mask = [[0] * (width - len(row)) + [1] * len(row) for row in rows]
+    return {
+        'input_ids': _pin_memory(torch.tensor(input_ids, dtype=torch.long)),
+        'attention_mask': _pin_memory(torch.tensor(attention_mask, dtype=torch.long)),
+    }
+
+
 def _pack_score_inputs(batch_inputs):
     """Build pinned 1-row FlashAttention varlen tensors (`cu_seqlens` + `position_ids` resets)."""
     import torch
@@ -974,12 +995,13 @@ class Inference:
         directory = '/models/funnel_reranker'
         if ModelCard.load(f'{directory}/README.md').data.license != RERANKER_FUNNEL.license_id:
             raise ValueError('baked model card licence does not match the expected licence')
-        self.funnel_tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True,
-                                                              trust_remote_code=False)
-        self.funnel_tokenizer.padding_side = 'left'
-        self.funnel_prefix = self.funnel_tokenizer.encode(QWEN_PREFIX, add_special_tokens=False)
-        self.funnel_suffix = self.funnel_tokenizer.encode(QWEN_SUFFIX, add_special_tokens=False)
-        self.funnel_label_ids = [self.funnel_tokenizer.convert_tokens_to_ids(label) for label in ('no', 'yes')]
+        funnel_tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True,
+                                                         trust_remote_code=False)
+        funnel_tokenizer.padding_side = 'left'
+        funnel_prefix = funnel_tokenizer.encode(QWEN_PREFIX, add_special_tokens=False)
+        funnel_suffix = funnel_tokenizer.encode(QWEN_SUFFIX, add_special_tokens=False)
+        funnel_label_ids = [funnel_tokenizer.convert_tokens_to_ids(label) for label in ('no', 'yes')]
+        self._bind_funnel_tokenizer(funnel_tokenizer, funnel_prefix, funnel_suffix, funnel_label_ids)
         # Stage-1 funnel model stays BF16 (~1.2 GB) so candidate selection has zero quantization drift.
         model_kwargs = {
             'local_files_only': True,
@@ -997,6 +1019,28 @@ class Inference:
             _warmup_reranker(self.funnel_reranker, attn_mode=RERANKER_ATTN, max_tokens=RERANKER_FUNNEL.max_tokens,
                              pad_token_id=0 if pad_id is None else pad_id)
         self._funnel_metrics = funnel.FunnelMetrics()
+
+    def _bind_funnel_tokenizer(self, tokenizer, prefix, suffix, label_ids):
+        """Bind the Stage-1 tokenizer, reusing `self.tokenizer` when both are provably identical.
+
+        Qwen3-Reranker-0.6B and -4B ship the same tokenizer (vocab, specials, prompt prefix/suffix,
+        yes/no label ids, `tokenizer.json`), so sharing the instance lets `_prepare_score_request`
+        tokenize each funnel request once instead of twice. Any difference keeps them separate.
+        """
+        primary = getattr(self, 'tokenizer', None)
+        shared = primary is not None and funnel.tokenizers_shareable(
+            primary, tokenizer,
+            primary_ids=(self.prefix, self.suffix, self.label_ids),
+            candidate_ids=(prefix, suffix, label_ids))
+        if shared:
+            self.funnel_tokenizer = primary
+            self.funnel_prefix, self.funnel_suffix = self.prefix, self.suffix
+            self.funnel_label_ids = list(self.label_ids)
+        else:
+            self.funnel_tokenizer = tokenizer
+            self.funnel_prefix, self.funnel_suffix, self.funnel_label_ids = prefix, suffix, label_ids
+        self.funnel_tokenizer_shared = shared
+        return shared
 
     def _load_mm_reranker(self):
         """Load the opt-in VL reranker next to the embedder and text reranker (same CUDA context)."""
@@ -1205,21 +1249,45 @@ class Inference:
         cache[key] = ids
         return ids
 
-    def _build_score_plan(self, inputs, *, static_ids, pad_fn, attn_mode=None):
-        """Build pinned batch tensors (packed varlen for fa2/fa3 or Wave-1 prefix-KV/standard)."""
+    @staticmethod
+    def _score_prefix_len(inputs, static_ids):
+        """Shared prefix-KV length for `inputs` (common token prefix, else the static prompt prefix)."""
+        from reranker_api import shared_token_prefix_len
+
+        prefix_len = shared_token_prefix_len([pair['input_ids'] for pair in inputs], min_suffix_len=1)
+        if (prefix_len <= 0 and static_ids and len(inputs[0]['input_ids']) > len(static_ids)
+                and inputs[0]['input_ids'][:len(static_ids)] == static_ids):
+            prefix_len = len(static_ids)
+        return prefix_len
+
+    def _stage2_pad_fn(self):
+        """Lock-free pinned pad for Stage-2 (falls back to the locked tokenizer pad when unsafe)."""
+        tokenizer = getattr(self, 'tokenizer', None)
+        pad_token_id = getattr(tokenizer, 'pad_token_id', None)
+        if type(pad_token_id) is int and getattr(tokenizer, 'padding_side', None) == 'left':
+            return lambda batch: _pinned_left_pad(batch, pad_token_id)
+        return self._pad_score_inputs
+
+    def _build_score_plan(self, inputs, *, static_ids, pad_fn, attn_mode=None, prefix_len=None, suffixes=None):
+        """Build pinned batch tensors (packed varlen for fa2/fa3 or Wave-1 prefix-KV/standard).
+
+        `prefix_len` / `suffixes` are optional precomputed hints (Stage-2 funnel plans): a prefix
+        length shared by every row of `inputs` and the matching per-row `input_ids[prefix_len:]`
+        slices, so the GPU thread neither re-scans prefixes nor re-slices rows.
+        """
         from reranker_api import (
             plan_dynamic_batches,
             plan_packed_batches,
-            shared_token_prefix_len,
             should_use_prefix_kv_with_varlen,
         )
 
         attn_mode = RERANKER_ATTN if attn_mode is None else attn_mode
         lengths = [len(pair['input_ids']) for pair in inputs]
-        prefix_len = shared_token_prefix_len([pair['input_ids'] for pair in inputs], min_suffix_len=1)
-        if (prefix_len <= 0 and static_ids and len(inputs[0]['input_ids']) > len(static_ids)
-                and inputs[0]['input_ids'][:len(static_ids)] == static_ids):
-            prefix_len = len(static_ids)
+        if prefix_len is None:
+            prefix_len = self._score_prefix_len(inputs, static_ids)
+            suffixes = None
+        if suffixes is not None and len(suffixes) != len(inputs):
+            suffixes = None
         prefix_ids = inputs[0]['input_ids'][:prefix_len] if prefix_len > 0 else []
 
         # `flash_attn_varlen_func` packed rows cannot share a single (1, H, P, D) past_key_values
@@ -1254,7 +1322,10 @@ class Inference:
             suffix_batch = None
             standard_batch = None
             if prefix_len > 0:
-                suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
+                if suffixes is not None:
+                    suffix_inputs = [{'input_ids': suffixes[i]} for i in indices]
+                else:
+                    suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
                 suffix_batch = pad_fn(suffix_inputs)
             else:
                 standard_batch = pad_fn(batch_inputs)
@@ -1301,7 +1372,9 @@ class Inference:
                 funnel_suffix = getattr(self, 'funnel_suffix', None)
                 if funnel_suffix is None:
                     funnel_suffix = self.suffix
-                if funnel_tok is self.tokenizer and funnel_prefix == self.prefix and funnel_suffix == self.suffix:
+                if (funnel_tok is self.tokenizer and funnel_prefix == self.prefix
+                        and funnel_suffix == self.suffix and RERANKER_FUNNEL.max_tokens >= RERANKER_MAX_TOKENS):
+                    # Shared tokenizer (Qwen3 0.6B + 4B): tokenize once for both stages.
                     stage1_inputs = inputs
                     stage1_static_ids = static_ids
                 else:
@@ -1317,11 +1390,17 @@ class Inference:
                 pad_stage1 = lambda batch: _pin_memory(dict(funnel_tok.pad(batch, padding=True,  # noqa: E731
                                                                            return_tensors='pt')))
                 stage1_plan = self._build_score_plan(stage1_inputs, static_ids=stage1_static_ids, pad_fn=pad_stage1)
+                # Pre-split the Stage-2 static prefix here (CPU thread): any kept subset shares it, so
+                # the GPU thread only gathers precomputed suffixes and pads them into pinned tensors.
+                stage2_prefix_len = self._score_prefix_len(inputs, static_ids)
                 prepared = {
                     'funnel': True,
                     'inputs': inputs,
                     'static_ids': static_ids,
                     'stage1': stage1_plan,
+                    'stage2_prefix_len': stage2_prefix_len,
+                    'stage2_suffixes': ([pair['input_ids'][stage2_prefix_len:] for pair in inputs]
+                                        if stage2_prefix_len > 0 else None),
                 }
             else:
                 prepared = self._build_score_plan(inputs, static_ids=static_ids, pad_fn=pad_primary)
@@ -1844,11 +1923,15 @@ class Inference:
             kept_indices, dropped_indices = funnel.select_funnel_candidates(
                 stage1_margins, RERANKER_FUNNEL.keep, RERANKER_FUNNEL.protect)
             kept_inputs = [prepared['inputs'][idx] for idx in kept_indices]
+            stage2_suffixes = prepared.get('stage2_suffixes')
+            pad_stage2 = self._stage2_pad_fn()
             stage2_plan = self._build_score_plan(
-                kept_inputs, static_ids=prepared['static_ids'], pad_fn=self._pad_score_inputs)
+                kept_inputs, static_ids=prepared['static_ids'], pad_fn=pad_stage2,
+                prefix_len=prepared.get('stage2_prefix_len'),
+                suffixes=None if stage2_suffixes is None else [stage2_suffixes[idx] for idx in kept_indices])
             kept_margins = yield from self._score_prepared(
                 stage2_plan, model=self.reranker, cache_store=cache_store,
-                label_ids=self.label_ids, pad_fn=self._pad_score_inputs)
+                label_ids=self.label_ids, pad_fn=pad_stage2)
             merged = funnel.merge_funnel_margins(stage1_margins, kept_indices, kept_margins, dropped_indices)
             if funnel_metrics is not None:
                 funnel_metrics.record_funnel(len(kept_indices), len(dropped_indices))

@@ -12,6 +12,7 @@ import re
 import shlex
 import struct
 import sys
+import threading
 import types
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -2470,6 +2471,198 @@ class QwenPreparationParityTest(unittest.TestCase):
                         got = worker._prepare(request, max_tokens=max_tokens)
                         self.assertEqual([row['input_ids'] for row in got],
                                          [worker.prefix + ids + worker.suffix for ids in reference])
+
+
+class _FingerprintCharTokenizer(_SimpleCharTokenizer):
+    """Char tokenizer with a fingerprintable vocab that counts tokenize and pad calls."""
+
+    def __init__(self, vocab_extra=None, *, pad_token_id=0):
+        super().__init__()
+        self.pad_token_id = pad_token_id
+        self._vocab = {'no': 1, 'yes': 2, **(vocab_extra or {})}
+        self.special_tokens_map = {'pad_token': '<pad>'}
+        self.backend_tokenizer = types.SimpleNamespace(to_str=lambda: '{"model": "char"}')
+        self.tokenize_calls = 0
+        self.pad_calls = 0
+
+    def get_vocab(self):
+        return dict(self._vocab)
+
+    def get_added_vocab(self):
+        return {}
+
+    def __call__(self, texts, **kwargs):
+        self.tokenize_calls += 1
+        return super().__call__(texts, **kwargs)
+
+    def pad(self, items, padding=True, return_tensors='pt'):
+        self.pad_calls += 1
+        out = super().pad(items, padding=padding, return_tensors=return_tensors)
+        out['input_ids'] = MiniTensor([[self.pad_token_id if m == 0 else t for t, m in zip(ids, mask)]
+                                       for ids, mask in zip(out['input_ids'].data, out['attention_mask'].data)])
+        return out
+
+
+class FunnelSharedTokenizerAndStage2PlanTest(unittest.TestCase):
+    def _worker(self, mod, tokenizer):
+        worker = object.__new__(mod.Inference)
+        worker.tokenizer = tokenizer
+        worker.prefix = [11, 12, 13]
+        worker.suffix = [14, 15]
+        worker.label_ids = [1, 2]
+        return worker
+
+    def test_preset_env_parses_and_default_stays_off(self):
+        mod, rec = load_entrypoint({'RERANKER_FUNNEL': 'qwen3-0.6b-m20'})
+        self.assertEqual((mod.RERANKER_FUNNEL.model, mod.RERANKER_FUNNEL.keep, mod.RERANKER_FUNNEL.protect),
+                         ('Qwen/Qwen3-Reranker-0.6B', 20, 0))
+        self.assertEqual(mod.EMBEDDER[0], 'google/embeddinggemma-2')
+        (gpu_cls,) = rec['cls']
+        self.assertEqual(gpu_cls['image'].env_vars['RERANKER_FUNNEL'], 'qwen3-0.6b-m20')
+        with patch.dict(os.environ, clear=True):
+            default_mod, _ = load_entrypoint()
+        self.assertEqual(default_mod.RERANKER_FUNNEL_RAW, '')
+        self.assertIsNone(default_mod.RERANKER_FUNNEL)
+
+    def test_identical_funnel_tokenizer_binds_primary_instance(self):
+        mod, _ = load_entrypoint({'RERANKER_FUNNEL': 'qwen3-0.6b-m20'})
+        primary = _FingerprintCharTokenizer()
+        worker = self._worker(mod, primary)
+        candidate = _FingerprintCharTokenizer()
+        self.assertTrue(worker._bind_funnel_tokenizer(candidate, [11, 12, 13], [14, 15], [1, 2]))
+        self.assertIs(worker.funnel_tokenizer, primary)
+        self.assertTrue(worker.funnel_tokenizer_shared)
+        self.assertEqual((worker.funnel_prefix, worker.funnel_suffix, worker.funnel_label_ids),
+                         ([11, 12, 13], [14, 15], [1, 2]))
+
+    def test_differing_funnel_tokenizer_is_kept_separate(self):
+        mod, _ = load_entrypoint({'RERANKER_FUNNEL': 'qwen3-0.6b-m20'})
+        cases = {
+            'vocab': (_FingerprintCharTokenizer({'extra': 3}), [11, 12, 13], [14, 15], [1, 2]),
+            'pad_id': (_FingerprintCharTokenizer(pad_token_id=7), [11, 12, 13], [14, 15], [1, 2]),
+            'prefix': (_FingerprintCharTokenizer(), [11, 12], [14, 15], [1, 2]),
+            'suffix': (_FingerprintCharTokenizer(), [11, 12, 13], [16], [1, 2]),
+            'labels': (_FingerprintCharTokenizer(), [11, 12, 13], [14, 15], [2, 1]),
+            'no_vocab': (_SimpleCharTokenizer(), [11, 12, 13], [14, 15], [1, 2]),
+        }
+        for name, (candidate, prefix, suffix, labels) in cases.items():
+            with self.subTest(name=name):
+                worker = self._worker(mod, _FingerprintCharTokenizer())
+                self.assertFalse(worker._bind_funnel_tokenizer(candidate, prefix, suffix, labels))
+                self.assertIs(worker.funnel_tokenizer, candidate)
+                self.assertFalse(worker.funnel_tokenizer_shared)
+                self.assertEqual((worker.funnel_prefix, worker.funnel_suffix, worker.funnel_label_ids),
+                                 (prefix, suffix, labels))
+
+    def _funnel_worker(self, mod, *, share):
+        import rerank_funnel as funnel
+
+        worker = self._worker(mod, _FingerprintCharTokenizer())
+        worker.reranker = _CausalVarlenAttentionModel(bias_scale=1.5)
+        worker.funnel_reranker = _CausalVarlenAttentionModel(bias_scale=0.8)
+        candidate = _FingerprintCharTokenizer() if share else _FingerprintCharTokenizer({'extra': 3})
+        worker._bind_funnel_tokenizer(candidate, [11, 12, 13], [14, 15], [1, 2])
+        worker._funnel_metrics = funnel.FunnelMetrics()
+        return worker
+
+    def test_shared_tokenizer_tokenizes_funnel_request_once(self):
+        mod, _ = load_entrypoint({'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:3:1'})
+        docs = [f'doc {i} ' + 'tidal station reading ' * (i % 3 + 1) for i in range(8)]
+        req = core.ScoreRequest(tuple(('harbour', d) for d in docs), 'judge', False, 'right')
+        results = {}
+        with patch.dict(sys.modules, {'torch': fake_torch_module()}):
+            for share in (True, False):
+                worker = self._funnel_worker(mod, share=share)
+                prepared = worker._prepare_score_request(req)
+                self.assertEqual(worker.funnel_tokenizer is worker.tokenizer, share)
+                calls = worker.tokenizer.tokenize_calls + (
+                    0 if worker.funnel_tokenizer is worker.tokenizer else worker.funnel_tokenizer.tokenize_calls)
+                self.assertEqual(calls, 1 if share else 2, msg=share)
+                self.assertTrue(prepared.prepared['funnel'])
+                results[share] = finish_score(worker._score(prepared))
+        self.assertEqual(len(results[True]), 8)
+        for a, b in zip(results[True], results[False]):
+            self.assertAlmostEqual(a, b, places=10)
+
+    def test_stage2_plan_uses_precomputed_prefix_and_lock_free_pinned_pad(self):
+        mod, _ = load_entrypoint({'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:3:1'})
+        import rerank_funnel as funnel
+
+        docs = [f'doc {i} ' + 'tidal station reading ' * (i % 3 + 1) for i in range(8)]
+        req = core.ScoreRequest(tuple(('harbour', d) for d in docs), 'judge', False, 'right')
+        with patch.dict(sys.modules, {'torch': fake_torch_module()}):
+            worker = self._funnel_worker(mod, share=True)
+            class ArmableLock:
+                armed = False
+
+                def __enter__(self):
+                    if self.armed:
+                        raise AssertionError('Stage-2 must not take the CPU tokenizer lock on the GPU thread')
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            worker.score_preprocess_lock = ArmableLock()
+            prepared = worker._prepare_score_request(req)
+            plan = prepared.prepared
+            prefix_len = plan['stage2_prefix_len']
+            self.assertGreater(prefix_len, len(worker.prefix))
+            self.assertEqual(plan['stage2_suffixes'],
+                             [row['input_ids'][prefix_len:] for row in plan['inputs']])
+
+            pads_before = worker.tokenizer.pad_calls
+            seen = []
+            real_to_cuda = mod._to_cuda_bf16
+
+            def spy_to_cuda(value):
+                if isinstance(value, dict) and 'attention_mask' in value:
+                    seen.append(all(t.is_pinned() for t in value.values()))
+                return real_to_cuda(value)
+
+            def no_rescan(*args, **kwargs):
+                raise AssertionError('Stage-2 must reuse the precomputed prefix offset')
+
+            stage1_margins = finish_score(worker._score_prepared(
+                plan['stage1'], model=_CausalVarlenAttentionModel(bias_scale=0.8), cache_store={},
+                label_ids=[1, 2], pad_fn=worker._pad_score_inputs))
+            stage2_model = worker.reranker
+            worker.score_preprocess_lock.armed = True
+            with patch.object(mod, '_to_cuda_bf16', spy_to_cuda), \
+                    patch.object(mod.Inference, '_score_prefix_len', staticmethod(no_rescan)):
+                worker.funnel_reranker = _CausalVarlenAttentionModel(bias_scale=0.8)
+                worker.funnel_tokenizer = types.SimpleNamespace(pad=lambda *a, **k: (_ for _ in ()).throw(
+                    AssertionError('stage-1 plan is pre-padded')))
+                merged = finish_score(worker._score(prepared))
+            self.assertEqual(worker.tokenizer.pad_calls, pads_before)
+            self.assertTrue(seen and all(seen))
+            self.assertTrue(any(call[3] for call in stage2_model.calls))  # prefix-KV path used
+
+            kept, dropped = funnel.select_funnel_candidates(stage1_margins, 3, 1)
+            ref = self._worker(mod, _FingerprintCharTokenizer())
+            ref.reranker = _CausalVarlenAttentionModel(bias_scale=1.5)
+            ref_kept = finish_score(ref._score(
+                core.ScoreRequest(tuple(('harbour', docs[i]) for i in kept), 'judge', False, 'right')))
+            for idx, expected in zip(kept, ref_kept):
+                self.assertAlmostEqual(merged[idx], expected, places=10)
+
+            # Pinned pad helper matches tokenizer.pad byte-for-byte (non-zero pad id).
+            tok = _FingerprintCharTokenizer(pad_token_id=5)
+            batch = [{'input_ids': [3, 4, 6]}, {'input_ids': [7]}]
+            ours = mod._pinned_left_pad(batch, 5)
+            theirs = tok.pad(batch)
+            self.assertEqual(ours['input_ids'].tolist(), theirs['input_ids'].tolist())
+            self.assertEqual(ours['attention_mask'].tolist(), theirs['attention_mask'].tolist())
+            self.assertTrue(ours['input_ids'].is_pinned() and ours['attention_mask'].is_pinned())
+
+    def test_stage2_pad_falls_back_when_tokenizer_is_not_left_padding(self):
+        mod, _ = load_entrypoint()
+        worker = self._worker(mod, _FingerprintCharTokenizer())
+        worker.tokenizer.padding_side = 'right'
+        self.assertEqual(worker._stage2_pad_fn(), worker._pad_score_inputs)
+        worker.tokenizer.padding_side = 'left'
+        worker.tokenizer.pad_token_id = None
+        self.assertEqual(worker._stage2_pad_fn(), worker._pad_score_inputs)
 
 
 class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
