@@ -26,18 +26,27 @@ func (s ProjectionStore) SaveIngestionPage(ctx context.Context, org, version, re
 	if err = lockProcessingVersion(ctx, tx, org, version); err != nil {
 		return content.IngestionPage{}, err
 	}
-	var finished bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM ingestion_page_completions WHERE organization=$1 AND version_id=$2 AND recipe=$3 AND spaces_key=$4)
- OR NOT EXISTS(SELECT 1 FROM record_versions v JOIN records r ON(r.organization,r.id)=(v.organization,v.record_id) WHERE v.organization=$1 AND v.id=$2 AND NOT `+deadVersionSQL+`)`, org, version, recipe, spaces).Scan(&finished); err != nil {
+	// One statement decides the finished guard and writes the page. A row that
+	// is already complete or that this caller inserted needs no readback: the
+	// caller's own page is the answer. Only an existing page from a racing
+	// caller requires the winner SELECT below.
+	var finished, inserted bool
+	if err = tx.QueryRow(ctx, `WITH finished AS MATERIALIZED (
+ SELECT (EXISTS(SELECT 1 FROM ingestion_page_completions WHERE organization=$1 AND version_id=$2 AND recipe=$3 AND spaces_key=$4)
+ OR NOT EXISTS(SELECT 1 FROM record_versions v JOIN records r ON(r.organization,r.id)=(v.organization,v.record_id) WHERE v.organization=$1 AND v.id=$2 AND NOT `+deadVersionSQL+`)) AS done
+), inserted AS (
+ INSERT INTO ingestion_pages(organization,version_id,recipe,spaces_key,page_number,segments,next_cursor)
+ SELECT $1,$2,$3,$4,$5,$6::jsonb,$7::jsonb FROM finished WHERE NOT done
+ ON CONFLICT DO NOTHING
+ RETURNING true
+)
+SELECT finished.done,EXISTS(SELECT 1 FROM inserted) FROM finished`, org, version, recipe, spaces, number, page.Segments, page.Next).Scan(&finished, &inserted); err != nil {
 		return content.IngestionPage{}, err
 	}
 	// The in-flight caller still needs its provider result. Canonical artifacts
 	// arbitrate its eventual publication, but this response needs no new page.
-	if finished {
+	if finished || inserted {
 		return page, tx.Commit(ctx)
-	}
-	if _, err = tx.Exec(ctx, `INSERT INTO ingestion_pages(organization,version_id,recipe,spaces_key,page_number,segments,next_cursor) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, org, version, recipe, spaces, number, page.Segments, page.Next); err != nil {
-		return content.IngestionPage{}, err
 	}
 	var winner content.IngestionPage
 	if err = tx.QueryRow(ctx, `SELECT segments,next_cursor FROM ingestion_pages WHERE organization=$1 AND version_id=$2 AND recipe=$3 AND spaces_key=$4 AND page_number=$5`, org, version, recipe, spaces, number).Scan(&winner.Segments, &winner.Next); err != nil {

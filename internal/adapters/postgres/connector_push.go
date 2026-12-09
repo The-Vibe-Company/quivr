@@ -207,17 +207,22 @@ func (s ConnectorStore) recordPushAttempt(ctx context.Context, id string, receiv
 	if err = appendEvent(ctx, tx, eventInput{Organization: org, CorpusID: corpusID, Kind: "connector.push." + outcome, Resource: "connector", ResourceID: id, MutationID: hex.EncodeToString(nonce[:])}); err != nil {
 		return err
 	}
-	var now time.Time
-	if err = tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
-		return err
+	// One statement reads the clock and upserts every resolution. date_bin at
+	// the Unix epoch matches time.UTC().Truncate because all tiers divide a
+	// UTC day, so a bucket keeps exactly the same boundary as before.
+	resolutions := make([]int32, len(observability.Tiers))
+	for i, tier := range observability.Tiers {
+		resolutions[i] = int32(tier.Resolution / time.Second)
 	}
 	buckets := make([]int64, observability.Buckets)
 	buckets[0] = 1
-	for _, tier := range observability.Tiers {
-		_, err = tx.Exec(ctx, `INSERT INTO observability_rollups AS r (organization,series,resolution_s,bucket_start,key,count,buckets) VALUES($1,$2,$3,$4,$5,1,$6) ON CONFLICT (organization,series,resolution_s,bucket_start,key) DO UPDATE SET count=r.count+1,buckets=ARRAY(SELECT coalesce(a,0)+coalesce(b,0) FROM unnest(r.buckets,excluded.buckets) WITH ORDINALITY AS t(a,b,i) ORDER BY i)`, org, observability.SeriesConnectorPush, int(tier.Resolution/time.Second), now.UTC().Truncate(tier.Resolution), observability.Key(id, outcome), buckets)
-		if err != nil {
-			return err
-		}
+	if _, err = tx.Exec(ctx, `WITH now AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+INSERT INTO observability_rollups AS r (organization,series,resolution_s,bucket_start,key,count,buckets)
+SELECT $1,$2,t.resolution_s,date_bin(make_interval(secs => t.resolution_s),now.ts,'epoch'::timestamptz),$4,1,$5::bigint[]
+FROM now CROSS JOIN unnest($3::int[]) WITH ORDINALITY AS t(resolution_s,ordinal)
+ORDER BY t.ordinal
+ON CONFLICT (organization,series,resolution_s,bucket_start,key) DO UPDATE SET count=r.count+1,buckets=ARRAY(SELECT coalesce(a,0)+coalesce(b,0) FROM unnest(r.buckets,excluded.buckets) WITH ORDINALITY AS u(a,b,j) ORDER BY j)`, org, observability.SeriesConnectorPush, resolutions, observability.Key(id, outcome), buckets); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
