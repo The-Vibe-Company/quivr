@@ -2502,7 +2502,7 @@ test("Explorer modality=audio searches audio passages and describes the recordin
   assert.equal(item.modality, "audio");
 });
 
-// Diarization: the card counts the speakers the transcript tells apart.
+// Diarization: the card counts the speakers who take a turn, as the player's filter lists them.
 test("Explorer describes a diarized recording with its speaker count, and an undiarized one without", async () => {
   const transcriptVersion = (id, data) => ({
     version_id: `ver_${id}`,
@@ -2512,12 +2512,15 @@ test("Explorer describes a diarized recording with its speaker count, and an und
   });
   const versions = {
     rec_duo: transcriptVersion("rec_duo", {
-      speakers: ["speaker_0", "speaker_1"],
+      speakers: ["speaker_0", "speaker_1", "speaker_9"],
       segments: [
         { start_ms: 0, end_ms: 1000, text: "Bonjour.", speaker: "speaker_0" },
         { start_ms: 1000, end_ms: 2000, text: "Bonjour à vous.", speaker: "speaker_1" },
         { start_ms: 2000, end_ms: 3000, text: "Commençons.", speaker: " speaker_0 " },
         { start_ms: 3000, end_ms: 4000, text: "Une question.", speaker: "Marie Dupont" },
+        // Segments the player leaves out name no speaker it could show.
+        { start_ms: 5000, end_ms: 4000, text: "À rebours.", speaker: "speaker_7" },
+        { start_ms: 6000, end_ms: 7000, text: "   ", speaker: "speaker_8" },
       ],
     }),
     rec_solo: transcriptVersion("rec_solo", { segments: [{ start_ms: 0, end_ms: 1000, text: "Note." }] }),
@@ -2559,6 +2562,6 @@ test("Explorer describes a diarized recording with its speaker count, and an und
 
   const page = await explorer.page(new URLSearchParams({ q: "bonjour", modality: "audio" }));
   const byId = Object.fromEntries(page.items.map((item) => [item.record_id, item.audio]));
-  assert.deepEqual(byId.rec_duo, { part_key: "audio", media_type: "audio/wav", segments: 4, speakers: 3 });
+  assert.deepEqual(byId.rec_duo, { part_key: "audio", media_type: "audio/wav", segments: 6, speakers: 3 });
   assert.deepEqual(byId.rec_solo, { part_key: "audio", media_type: "audio/wav", segments: 1 });
 });

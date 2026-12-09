@@ -30,6 +30,7 @@ import {
   overlaps,
   SPEEDS,
   speedLabel,
+  SPEAKER_TONES,
   speakerLabel,
   speakerTone,
   spokenClock,
@@ -594,15 +595,17 @@ function TranscriptPanel({
   const [followAfter, setFollowAfter] = useState(0);
   const segments = transcript?.segments ?? [];
   const active = activeSegment(segments, now);
-  const speakers = transcript?.speakers ?? [];
   // The speakers who take a turn, in the transcript's order: a filter for each once there are two.
-  const voices = useMemo(
-    () => speakers.filter((speaker) => segments.some((segment) => segment.speaker === speaker)),
-    [speakers, segments],
-  );
+  const speakers = transcript?.speakers ?? [];
   const shown = only === null ? segments.length : segments.filter((segment) => segment.speaker === only).length;
+  // Whether the segment playing is listed: a speaker filter may hide it while playback goes on.
+  const activeShown = active >= 0 && (only === null || segments[active].speaker === only);
   const following = Date.now() >= followAfter;
   const hold = () => setFollowAfter(Date.now() + FOLLOW_PAUSE_MS);
+  const filter = (speaker: string | null) => {
+    onOnly(speaker);
+    setFollowAfter(0);
+  };
   const pick = useCallback(
     (ms: number) => {
       setFollowAfter(0);
@@ -621,7 +624,13 @@ function TranscriptPanel({
       const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       box.scrollTo({ top: Math.max(0, top - box.clientHeight / 3), behavior: reduce ? "auto" : "smooth" });
     }
-  }, [active, followAfter]);
+  }, [active, followAfter, only]);
+
+  // A new filter shows the segment playing if it lists it (above), else the first turn listed.
+  useEffect(() => {
+    if (!activeShown) list.current?.scrollTo({ top: 0 });
+    // Only when the filter changes, not as playback moves on.
+  }, [only]);
 
   return (
     <section className="audio-transcript" aria-label="Transcription">
@@ -633,31 +642,28 @@ function TranscriptPanel({
             {segments.length} segment{segments.length > 1 ? "s" : ""}
           </span>
         )}
-        {!following && active >= 0 && (
+        {!following && activeShown && (
           <button type="button" className="link-button" onClick={() => setFollowAfter(0)}>
             Suivre la lecture
           </button>
         )}
       </header>
-      {!error && voices.length >= 2 && (
+      {!error && speakers.length >= 2 && (
         <div className="audio-speakers" role="group" aria-label="Filtrer par intervenant">
-          <button type="button" aria-pressed={only === null} onClick={() => onOnly(null)}>
+          <button type="button" aria-pressed={only === null} onClick={() => filter(null)}>
             Tous les intervenants
           </button>
-          {voices.map((speaker) => (
+          {speakers.map((speaker, tone) => (
             <button
               key={speaker}
               type="button"
-              data-tone={speakerTone(speakers, speaker)}
+              data-tone={tone % SPEAKER_TONES}
               aria-pressed={only === speaker}
-              onClick={() => {
-                onOnly(only === speaker ? null : speaker);
-                setFollowAfter(0);
-                list.current?.scrollTo({ top: 0 });
-              }}
+              title={speakerLabel(speaker)}
+              onClick={() => filter(only === speaker ? null : speaker)}
             >
               <span className="audio-speaker-dot" aria-hidden="true" />
-              {speakerLabel(speaker)}
+              <span className="audio-speaker-name">{speakerLabel(speaker)}</span>
             </button>
           ))}
         </div>
@@ -732,9 +738,9 @@ const TranscriptRow = memo(function TranscriptRow({
         <span className="audio-transcript-time">{clock(segment.start_ms)}</span>
         <span className="audio-transcript-text">
           {turn && segment.speaker && (
-            <span className="audio-speaker" data-tone={tone}>
+            <span className="audio-speaker" data-tone={tone} title={speakerLabel(segment.speaker)}>
               <span className="audio-speaker-dot" aria-hidden="true" />
-              {speakerLabel(segment.speaker)}
+              <span className="audio-speaker-name">{speakerLabel(segment.speaker)}</span>
             </span>
           )}
           <Highlight text={segment.text} terms={terms} />

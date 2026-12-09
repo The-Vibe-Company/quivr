@@ -38,7 +38,7 @@ export interface Transcript {
   language?: string;
   duration_ms?: number;
   segments: TranscriptSegment[];
-  /** The speakers told apart, declared ones first, then in order of first turn; absent when not diarized. */
+  /** The speakers who take a turn: in the declared order, then in order of first turn; absent when not diarized. */
   speakers?: string[];
 }
 
@@ -73,8 +73,10 @@ export function transcriptOf(extensions: Record<string, { data?: unknown }> | un
     if (clean) segments.push({ start_ms, end_ms, text: clean, ...(who ? { speaker: who } : {}) });
   }
   segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
-  const speakers = new Set((Array.isArray(raw.speakers) ? raw.speakers : []).map(speakerOf).filter(Boolean));
-  for (const s of segments) if (s.speaker) speakers.add(s.speaker);
+  // A speaker declared but never heard has no turn to show, filter or count.
+  const heard = new Set(segments.flatMap((s) => (s.speaker ? [s.speaker] : [])));
+  const declared = (Array.isArray(raw.speakers) ? raw.speakers.slice(0, MAX_SEGMENTS) : []).map(speakerOf);
+  const speakers = new Set([...declared.filter((s) => heard.has(s)), ...heard]);
   return {
     segments,
     ...(speakers.size ? { speakers: [...speakers] } : {}),
@@ -109,10 +111,11 @@ export const overlaps = (segment: TranscriptSegment, match: { start_ms: number; 
 
 /**
  * A speaker for display: a diarizer's raw ID ("speaker_0", "SPEAKER_01",
- * "spk-2") reads "Intervenant 1" (counted from one); a name is kept as given.
+ * "spk-2") reads "Intervenant 1" (counted from one); a name, "Speaker 1"
+ * included, is kept as given.
  */
 export function speakerLabel(speaker: string): string {
-  const id = speaker.trim().match(/^(?:speaker|spk)[\s_-]*(\d{1,4})$/i);
+  const id = speaker.trim().match(/^(?:speaker|spk)[_-]?(\d{1,4})$/i);
   return id ? `Intervenant ${Number(id[1]) + 1}` : speaker.trim();
 }
 

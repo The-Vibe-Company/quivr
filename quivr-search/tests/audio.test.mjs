@@ -49,7 +49,7 @@ test("transcriptOf keeps well-formed segments in time order and leaves out the r
   assert.equal(transcriptOf(extension(many)).segments.length, 512);
 });
 
-test("transcriptOf keeps who speaks, declared speakers first, and stays undiarized without them", () => {
+test("transcriptOf keeps who speaks, in the declared order, leaves out speakers never heard, and stays undiarized without them", () => {
   const said = (start_ms, speaker, text) => ({ ...segment(start_ms, start_ms + 900, text), ...(speaker === undefined ? {} : { speaker }) });
   const transcript = transcriptOf(extension(
     [
@@ -61,7 +61,8 @@ test("transcriptOf keeps who speaks, declared speakers first, and stays undiariz
     ],
     { speakers: ["speaker_0", "speaker_1", "speaker_0", 3, "  "] },
   ));
-  assert.deepEqual(transcript.speakers, ["speaker_0", "speaker_1", "Marie Dupont", "speaker_2"]);
+  // speaker_1 is declared but takes no turn: nothing to show, filter or count.
+  assert.deepEqual(transcript.speakers, ["speaker_0", "Marie Dupont", "speaker_2"]);
   assert.deepEqual(
     transcript.segments.map((s) => [s.start_ms, s.speaker]),
     [[0, "speaker_0"], [1000, "Marie Dupont"], [2000, undefined], [3000, "speaker_2"], [4000, undefined]],
@@ -77,7 +78,9 @@ test("speakers read as people: raw IDs counted from one, names kept, colours sta
   assert.equal(speakerLabel("speaker_0"), "Intervenant 1");
   assert.equal(speakerLabel("SPEAKER_01"), "Intervenant 2");
   assert.equal(speakerLabel("spk-9"), "Intervenant 10");
-  assert.equal(speakerLabel("Speaker 3"), "Intervenant 4");
+  assert.equal(speakerLabel("speaker3"), "Intervenant 4");
+  // Already readable, kept as given.
+  assert.equal(speakerLabel("Speaker 3"), "Speaker 3");
   assert.equal(speakerLabel("Marie Dupont"), "Marie Dupont");
   assert.equal(speakerLabel("speaker_one"), "speaker_one");
   assert.equal(speakerCountLabel(1), "1 intervenant");

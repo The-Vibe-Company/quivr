@@ -633,6 +633,13 @@
   vertical-align: 1px;
   white-space: nowrap;
 }
+/* A long name ends in an ellipsis; its pill and chip carry it whole as a title. */
+.audio-speaker-name {
+  min-width: 0;
+  max-width: 16em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .audio-speaker-dot {
   flex: none;
   width: 7px;
@@ -643,14 +650,16 @@
 .audio-speakers {
   display: flex;
   gap: 6px;
-  margin: 0 -2px;
-  padding: 2px;
+  /* Room for the focus ring, which the sideways scroll would clip. */
+  margin: -8px -8px 0;
+  padding: 8px;
   overflow-x: auto;
-  scrollbar-width: none;
+  scrollbar-width: thin;
 }
 .audio-speakers button {
   display: inline-flex;
   flex: none;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
   min-height: 30px;

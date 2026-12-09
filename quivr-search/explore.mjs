@@ -292,7 +292,7 @@ function describeAudio(version, fromHit, temporal, excerpt) {
   if (duration) audio.duration_ms = duration;
   if (language) audio.language = language;
   if (segments.length) audio.segments = Math.min(segments.length, 512);
-  const speakers = speakerCount(transcript, segments);
+  const speakers = speakerCount(segments);
   if (speakers) audio.speakers = speakers;
   if (temporal) {
     const spoken = segments
@@ -308,17 +308,20 @@ function describeAudio(version, fromHit, temporal, excerpt) {
 }
 
 /**
- * How many speakers a diarized transcript tells apart: its declared
- * `speakers` and those its segments name; 0 when it names none.
+ * How many speakers take a turn in a diarized transcript: the distinct
+ * `speaker` of the segments the player shows (timed, with words), as its
+ * speaker filter lists them; 0 when none is named.
  */
-function speakerCount(transcript, segments) {
+function speakerCount(segments) {
   const names = new Set();
-  const add = (value) => {
-    const name = collapseText(value).slice(0, 64);
+  for (const s of segments.slice(0, 512)) {
+    if (!s || typeof s !== "object" || !collapseText(s.text)) continue;
+    const start = nonNegativeMs(s.start_ms);
+    const end = nonNegativeMs(s.end_ms);
+    if (start === undefined || end === undefined || end < start) continue;
+    const name = collapseText(s.speaker).slice(0, 64);
     if (name) names.add(name);
-  };
-  if (Array.isArray(transcript?.speakers)) transcript.speakers.forEach(add);
-  for (const s of segments.slice(0, 512)) if (s && typeof s === "object") add(s.speaker);
+  }
   return names.size;
 }
 

@@ -365,9 +365,19 @@ test("une transcription diarisée nomme les intervenants en couleur et se filtre
   await expect(rows).toHaveCount(6);
   await filter.getByRole("button", { name: "Marie Dupont" }).click();
   await expect(rows).toHaveText([/budget du dragage/]);
+  // Playback goes on in a turn the filter hides: no row lit, nothing to follow.
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toHaveCount(0);
+  await expect(player(page).getByRole("button", { name: "Suivre la lecture" })).toHaveCount(0);
   await filter.getByRole("button", { name: "Tous les intervenants" }).click();
   await expect(rows).toHaveCount(6);
   await expect(player(page).locator(".audio-track-speech[data-tone]")).toHaveCount(0);
+  // A filter picked lasts as long as the recording stays open.
+  await filter.getByRole("button", { name: "Intervenant 1" }).click();
+  await expect(rows).toHaveCount(3);
+  await page.keyboard.press("Escape");
+  await card.getByRole("button", { name: "Écouter « Débat sur l’avenir du port »" }).click();
+  await expect(rows).toHaveCount(6);
+  await expect(filter.getByRole("button", { name: "Tous les intervenants" })).toHaveAttribute("aria-pressed", "true");
 });
 
 test("le lecteur dit quand l’audio ne se lit pas, et quand il n’y a pas de transcription", async ({ page }) => {
