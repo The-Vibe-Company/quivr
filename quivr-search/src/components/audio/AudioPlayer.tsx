@@ -30,6 +30,9 @@ import {
   overlaps,
   SPEEDS,
   speedLabel,
+  SPEAKER_TONES,
+  speakerLabel,
+  speakerTone,
   spokenClock,
   transcriptOf,
   type AudioInfo,
@@ -98,6 +101,8 @@ export function AudioPlayer({
   const [transcript, setTranscript] = useState<Transcript | null | undefined>(undefined);
   const [transcriptError, setTranscriptError] = useState("");
   const [transcriptAttempt, setTranscriptAttempt] = useState(0);
+  // The speaker whose turns the transcript shows alone, if one was picked.
+  const [only, setOnly] = useState<string | null>(null);
   // Where playback resumes after the source is reloaded.
   const resumeAt = useRef(startMs);
   const src = partContentUrl(record_id, version_id, audio.part_key, "original");
@@ -110,6 +115,7 @@ export function AudioPlayer({
     let live = true;
     setTranscript(undefined);
     setTranscriptError("");
+    setOnly(null);
     loadVersion(record_id, version_id)
       .then((version) => {
         if (live) setTranscript(transcriptOf(version.extensions));
@@ -294,6 +300,8 @@ export function AudioPlayer({
           buffered={buffered}
           match={match}
           speech={transcript?.segments}
+          speakers={transcript?.speakers}
+          only={only}
           disabled={status === "error"}
           onSeek={seek}
         />
@@ -408,6 +416,8 @@ export function AudioPlayer({
           now={now}
           match={match}
           terms={terms}
+          only={only}
+          onOnly={setOnly}
           onSeek={playFrom}
         />
       </div>
@@ -426,6 +436,8 @@ function Scrubber({
   buffered,
   match,
   speech,
+  speakers,
+  only,
   disabled,
   onSeek,
 }: {
@@ -434,6 +446,8 @@ function Scrubber({
   buffered: Array<[number, number]>;
   match?: { start_ms: number; end_ms: number };
   speech?: Transcript["segments"];
+  speakers?: string[];
+  only: string | null;
   disabled: boolean;
   onSeek: (ms: number) => void;
 }) {
@@ -498,7 +512,7 @@ function Scrubber({
             buffered.map(([from, to]) => (
               <span key={from} className="audio-track-buffered" style={{ left: pct(from), width: `calc(${pct(to)} - ${pct(from)})` }} />
             ))}
-          {known && speech && <SpeechMap speech={speech} total={total} />}
+          {known && speech && <SpeechMap speech={speech} total={total} speakers={speakers} only={only} />}
           <span className="audio-track-played" style={{ width: known ? pct(shown) : "0%" }} />
           {known && match && (
             <span
@@ -524,8 +538,21 @@ function Scrubber({
   );
 }
 
-/** Where speech is, as the transcript times it: drawn once per transcript, not on every frame. */
-const SpeechMap = memo(function SpeechMap({ speech, total }: { speech: Transcript["segments"]; total: number }) {
+/**
+ * Where speech is, as the transcript times it: drawn once per transcript, not
+ * on every frame. With one speaker picked, their turns take their colour.
+ */
+const SpeechMap = memo(function SpeechMap({
+  speech,
+  total,
+  speakers = [],
+  only,
+}: {
+  speech: Transcript["segments"];
+  total: number;
+  speakers?: string[];
+  only: string | null;
+}) {
   const pct = (ms: number) => `${Math.max(0, Math.min(100, (ms / total) * 100))}%`;
   return (
     <>
@@ -533,6 +560,7 @@ const SpeechMap = memo(function SpeechMap({ speech, total }: { speech: Transcrip
         <span
           key={`${s.start_ms}-${s.end_ms}`}
           className="audio-track-speech"
+          data-tone={only !== null && s.speaker === only ? speakerTone(speakers, only) : undefined}
           style={{ left: pct(s.start_ms), width: `calc(${pct(s.end_ms)} - ${pct(s.start_ms)})` }}
         />
       ))}
@@ -548,6 +576,8 @@ function TranscriptPanel({
   now,
   match,
   terms,
+  only,
+  onOnly,
   onSeek,
 }: {
   transcript: Transcript | null | undefined;
@@ -556,14 +586,26 @@ function TranscriptPanel({
   now: number;
   match?: { start_ms: number; end_ms: number };
   terms: string[];
+  /** The speaker whose turns are shown alone, or every turn. */
+  only: string | null;
+  onOnly: (speaker: string | null) => void;
   onSeek: (ms: number) => void;
 }) {
   const list = useRef<HTMLOListElement>(null);
   const [followAfter, setFollowAfter] = useState(0);
   const segments = transcript?.segments ?? [];
   const active = activeSegment(segments, now);
+  // The speakers who take a turn, in the transcript's order: a filter for each once there are two.
+  const speakers = transcript?.speakers ?? [];
+  const shown = only === null ? segments.length : segments.filter((segment) => segment.speaker === only).length;
+  // Whether the segment playing is listed: a speaker filter may hide it while playback goes on.
+  const activeShown = active >= 0 && (only === null || segments[active].speaker === only);
   const following = Date.now() >= followAfter;
   const hold = () => setFollowAfter(Date.now() + FOLLOW_PAUSE_MS);
+  const filter = (speaker: string | null) => {
+    onOnly(speaker);
+    setFollowAfter(0);
+  };
   const pick = useCallback(
     (ms: number) => {
       setFollowAfter(0);
@@ -582,7 +624,13 @@ function TranscriptPanel({
       const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       box.scrollTo({ top: Math.max(0, top - box.clientHeight / 3), behavior: reduce ? "auto" : "smooth" });
     }
-  }, [active, followAfter]);
+  }, [active, followAfter, only]);
+
+  // A new filter shows the segment playing if it lists it (above), else the first turn listed.
+  useEffect(() => {
+    if (!activeShown) list.current?.scrollTo({ top: 0 });
+    // Only when the filter changes, not as playback moves on.
+  }, [only]);
 
   return (
     <section className="audio-transcript" aria-label="Transcription">
@@ -590,15 +638,36 @@ function TranscriptPanel({
         <h3>Transcription</h3>
         {segments.length > 0 && (
           <span className="audio-transcript-count">
+            {only === null ? "" : `${shown} sur `}
             {segments.length} segment{segments.length > 1 ? "s" : ""}
           </span>
         )}
-        {!following && active >= 0 && (
+        {!following && activeShown && (
           <button type="button" className="link-button" onClick={() => setFollowAfter(0)}>
             Suivre la lecture
           </button>
         )}
       </header>
+      {!error && speakers.length >= 2 && (
+        <div className="audio-speakers" role="group" aria-label="Filtrer par intervenant">
+          <button type="button" aria-pressed={only === null} onClick={() => filter(null)}>
+            Tous les intervenants
+          </button>
+          {speakers.map((speaker, tone) => (
+            <button
+              key={speaker}
+              type="button"
+              data-tone={tone % SPEAKER_TONES}
+              aria-pressed={only === speaker}
+              title={speakerLabel(speaker)}
+              onClick={() => filter(only === speaker ? null : speaker)}
+            >
+              <span className="audio-speaker-dot" aria-hidden="true" />
+              <span className="audio-speaker-name">{speakerLabel(speaker)}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {error ? (
         <Notice title="La transcription ne s’affiche pas." onRetry={onRetry}>
           {error}
@@ -613,17 +682,21 @@ function TranscriptPanel({
         <p className="audio-transcript-empty">Aucune transcription horodatée pour cet enregistrement.</p>
       ) : (
         <ol className="audio-transcript-list" ref={list} onWheel={hold} onTouchMove={hold}>
-          {segments.map((segment, index) => (
+          {segments.map((segment, index) =>
+            only !== null && segment.speaker !== only ? null : (
             <TranscriptRow
               key={`${segment.start_ms}-${index}`}
               segment={segment}
               index={index}
+              tone={segment.speaker ? speakerTone(speakers, segment.speaker) : 0}
+              turn={!!segment.speaker && segment.speaker !== segments[index - 1]?.speaker}
               active={index === active}
               matched={!!match && overlaps(segment, match)}
               terms={terms}
               onPick={pick}
             />
-          ))}
+            ),
+          )}
         </ol>
       )}
     </section>
@@ -634,6 +707,8 @@ function TranscriptPanel({
 const TranscriptRow = memo(function TranscriptRow({
   segment,
   index,
+  tone,
+  turn,
   active,
   matched,
   terms,
@@ -641,6 +716,10 @@ const TranscriptRow = memo(function TranscriptRow({
 }: {
   segment: Transcript["segments"][number];
   index: number;
+  /** The speaker's colour, when the transcript names who speaks. */
+  tone: number;
+  /** Whether a new speaker takes the floor here: their pill opens the turn. */
+  turn: boolean;
   active: boolean;
   matched: boolean;
   terms: string[];
@@ -653,11 +732,17 @@ const TranscriptRow = memo(function TranscriptRow({
         data-index={index}
         aria-current={active ? "true" : undefined}
         data-match={matched || undefined}
-        aria-label={`${spokenClock(segment.start_ms)} : ${segment.text}`}
+        aria-label={`${spokenClock(segment.start_ms)} : ${segment.speaker ? `${speakerLabel(segment.speaker)}, ` : ""}${segment.text}`}
         onClick={() => onPick(segment.start_ms)}
       >
         <span className="audio-transcript-time">{clock(segment.start_ms)}</span>
         <span className="audio-transcript-text">
+          {turn && segment.speaker && (
+            <span className="audio-speaker" data-tone={tone} title={speakerLabel(segment.speaker)}>
+              <span className="audio-speaker-dot" aria-hidden="true" />
+              <span className="audio-speaker-name">{speakerLabel(segment.speaker)}</span>
+            </span>
+          )}
           <Highlight text={segment.text} terms={terms} />
         </span>
       </button>

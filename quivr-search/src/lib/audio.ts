@@ -20,6 +20,8 @@ export interface AudioInfo {
   language?: string;
   /** How many timed segments its transcript holds; read in full when the player opens. */
   segments?: number;
+  /** How many speakers its transcript tells apart, when diarized. */
+  speakers?: number;
   match?: AudioMatch;
 }
 
@@ -28,16 +30,25 @@ export interface TranscriptSegment {
   start_ms: number;
   end_ms: number;
   text: string;
+  /** Who speaks, when the transcript is diarized: an ID such as "speaker_0", or a name. */
+  speaker?: string;
 }
 
 export interface Transcript {
   language?: string;
   duration_ms?: number;
   segments: TranscriptSegment[];
+  /** The speakers who take a turn: in the declared order, then in order of first turn; absent when not diarized. */
+  speakers?: string[];
 }
 
 export const TRANSCRIPT_EXTENSION = "audio-transcribe.transcript";
 const MAX_SEGMENTS = 512;
+const MAX_SPEAKER_CHARS = 64;
+
+/** A speaker as the transcript names it, whitespace collapsed; "" when none. */
+const speakerOf = (value: unknown) =>
+  typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, MAX_SPEAKER_CHARS) : "";
 
 const wholeMs = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -50,19 +61,25 @@ const wholeMs = (value: unknown): value is number =>
 export function transcriptOf(extensions: Record<string, { data?: unknown }> | undefined): Transcript | null {
   const data = extensions?.[TRANSCRIPT_EXTENSION]?.data;
   if (!data || typeof data !== "object") return null;
-  const raw = data as { segments?: unknown; language?: unknown; duration_ms?: unknown };
+  const raw = data as { segments?: unknown; language?: unknown; duration_ms?: unknown; speakers?: unknown };
   if (!Array.isArray(raw.segments)) return null;
   const segments: TranscriptSegment[] = [];
   for (const entry of raw.segments.slice(0, MAX_SEGMENTS)) {
     if (!entry || typeof entry !== "object") continue;
-    const { start_ms, end_ms, text } = entry as Record<string, unknown>;
+    const { start_ms, end_ms, text, speaker } = entry as Record<string, unknown>;
     if (!wholeMs(start_ms) || !wholeMs(end_ms) || end_ms < start_ms || typeof text !== "string") continue;
     const clean = text.replace(/\s+/g, " ").trim();
-    if (clean) segments.push({ start_ms, end_ms, text: clean });
+    const who = speakerOf(speaker);
+    if (clean) segments.push({ start_ms, end_ms, text: clean, ...(who ? { speaker: who } : {}) });
   }
   segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  // A speaker declared but never heard has no turn to show, filter or count.
+  const heard = new Set(segments.flatMap((s) => (s.speaker ? [s.speaker] : [])));
+  const declared = (Array.isArray(raw.speakers) ? raw.speakers.slice(0, MAX_SEGMENTS) : []).map(speakerOf);
+  const speakers = new Set([...declared.filter((s) => heard.has(s)), ...heard]);
   return {
     segments,
+    ...(speakers.size ? { speakers: [...speakers] } : {}),
     ...(typeof raw.language === "string" && raw.language.trim() ? { language: raw.language.trim() } : {}),
     ...(wholeMs(raw.duration_ms) && raw.duration_ms > 0 ? { duration_ms: raw.duration_ms } : {}),
   };
@@ -91,6 +108,26 @@ export function activeSegment(segments: TranscriptSegment[], ms: number): number
 /** Whether a segment overlaps a matched range; an instant matches the segment holding it. */
 export const overlaps = (segment: TranscriptSegment, match: { start_ms: number; end_ms: number }) =>
   segment.start_ms < Math.max(match.end_ms, match.start_ms + 1) && segment.end_ms > match.start_ms;
+
+/**
+ * A speaker for display: a diarizer's raw ID ("speaker_0", "SPEAKER_01",
+ * "spk-2") reads "Intervenant 1" (counted from one); a name, "Speaker 1"
+ * included, is kept as given.
+ */
+export function speakerLabel(speaker: string): string {
+  const id = speaker.trim().match(/^(?:speaker|spk)[_-]?(\d{1,4})$/i);
+  return id ? `Intervenant ${Number(id[1]) + 1}` : speaker.trim();
+}
+
+/** "2 intervenants", for a recording's card. */
+export const speakerCountLabel = (count: number) => `${count} intervenant${count > 1 ? "s" : ""}`;
+
+/** How many colours the speaker pills cycle through; a ninth speaker reuses the first, with its own label. */
+export const SPEAKER_TONES = 8;
+
+/** A speaker's colour: its place among the transcript's speakers, so the same speaker keeps it everywhere. */
+export const speakerTone = (speakers: readonly string[], speaker: string) =>
+  Math.max(0, speakers.indexOf(speaker)) % SPEAKER_TONES;
 
 /** "04:12", or "1:02:09" past an hour; never negative, rounded down to the second. */
 export function clock(ms: number): string {

@@ -253,7 +253,9 @@ func (s Service) BrowseRecordsAcross(ctx context.Context, scope corpus.Scope, id
 	}
 	read := s.Catalog.Records
 	if catalog, ok := s.Catalog.(RoutedCatalog); ok && (len(q.Metadata) > 0 || q.Modality != "") && len(q.FilterRoutes) > 0 {
-		if modal, ok := catalog.RecordCatalog.(modalityRecordCatalog); ok && len(q.Metadata) == 0 {
+		// Canonical audio membership also sees Blob Parts behind item
+		// anchors projected before audio was included in their modalities.
+		if modal, ok := catalog.RecordCatalog.(modalityRecordCatalog); ok && (len(q.Metadata) == 0 || q.Modality == ModalityAudio) {
 			read = modal.RecordsByModality
 		} else {
 			records, next, fallback, err := catalog.browse(ctx, scope, q)

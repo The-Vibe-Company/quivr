@@ -187,7 +187,7 @@ func TestProjectedMediaHydration(t *testing.T) {
 VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID, content.Hash([]byte{2})); err != nil {
 			t.Fatal(err)
 		}
-		t.Run("inline transcript", func(t *testing.T) { check(t, wantAnchor, "text") })
+		t.Run("inline transcript", func(t *testing.T) { check(t, wantAnchor, "audio") })
 
 		t.Run("compacted transcript with cover art", func(t *testing.T) {
 			blob, err := f.objects.Put(t.Context(), f.org, extension)
@@ -203,7 +203,7 @@ VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID
 				t.Fatal(err)
 			}
 			c.DisplayPayload.CommonMetadata = []byte(`{"language":"en"}`)
-			check(t, wantAnchor, "text")
+			check(t, wantAnchor, "audio")
 		})
 		t.Run("explicit audio anchor overrides transcript", func(t *testing.T) {
 			if _, err := pool.Exec(t.Context(), `UPDATE segments SET derivation=derivation||
@@ -232,6 +232,7 @@ VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID
 			got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
 			hit := got[0]
 			if err != nil || len(got) != 1 || hit.Segment.ID != c.SegmentID || hit.Media != nil ||
+				hit.Segment.Derivation.InferredModality() != "text" ||
 				hit.Segment.Derivation.Temporal == nil || *hit.Segment.Derivation.Temporal != wantAnchor || m.exchanges.Load() != 1 {
 				t.Fatalf("projected transcript without audio media: %+v, %d SQL exchanges, %v", got, m.exchanges.Load(), err)
 			}

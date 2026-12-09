@@ -19,6 +19,10 @@ func catalogModality(modality string, versionJoined bool) string {
 	if bit == 0 {
 		return ""
 	}
+	if bit == catalogModalityBit(content.ModalityAudio) {
+		// Older populated masks can predate Blob Part membership.
+		return catalogServedModality(versionJoined, catalogModalityMembership(bit, true))
+	}
 	return " AND (" + recordModalityBitSQL(bit) + " OR records.current_modality_mask IS NULL OR " + catalogModalityConflictSQL + ")" +
 		catalogServedModality(versionJoined, catalogModalityMembership(bit, true))
 }
@@ -54,8 +58,18 @@ func catalogModalityMembership(bit int, useRecordMask bool) string {
 		cached := fmt.Sprintf("CASE WHEN NOT %s THEN (records.current_modality_mask & %d) <> 0 END", catalogModalityConflictSQL, bit)
 		match = "COALESCE(" + cached + "," + match + ")"
 	}
+	if bit == catalogModalityBit(content.ModalityAudio) {
+		match = "(" + match + " OR " + coverageAudioPartSQL + ")"
+	}
 	return " AND " + match
 }
+
+// The audio source belongs to the Version and applies to every serving route.
+const coverageAudioPartSQL = `EXISTS (SELECT 1 FROM version_blob_parts bp
+ WHERE (bp.organization,bp.version_id)=(pc.organization,pc.version_id) AND lower(bp.media_type) LIKE 'audio/%')`
+
+const recordAudioPartSQL = `EXISTS (SELECT 1 FROM version_blob_parts bp
+ WHERE (bp.organization,bp.version_id)=(records.organization,records.current_version_id) AND lower(bp.media_type) LIKE 'audio/%')`
 
 func catalogServedModality(versionJoined bool, membership string) string {
 	join, eligible := "", ""

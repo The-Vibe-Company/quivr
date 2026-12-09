@@ -50,7 +50,8 @@ func isTextOnlyScope(modalities []string) bool {
 
 // servedQuerySpace prefers a served space that accepts text queries and
 // indexes the requested modality. An unconstrained search prefers the
-// text index, falling back to any served text-query space.
+// text index, falling back to any served text-query space. Audio transcripts
+// can use a text index when no served space advertises audio indexing.
 func servedQuerySpace(req *quivrplugin.SearchRequest) *quivrplugin.SearchSpace {
 	var fallback *quivrplugin.SearchSpace
 	for i := range req.Spaces {
@@ -74,6 +75,9 @@ func servedQuerySpace(req *quivrplugin.SearchRequest) *quivrplugin.SearchSpace {
 			if slices.Contains(s.Indexes, modality) {
 				return s
 			}
+		}
+		if fallback == nil && isAudioOnlyScope(req.Scope.Modalities) && slices.Contains(s.Indexes, "text") {
+			fallback = s
 		}
 	}
 	return fallback

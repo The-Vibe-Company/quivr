@@ -292,6 +292,8 @@ function describeAudio(version, fromHit, temporal, excerpt) {
   if (duration) audio.duration_ms = duration;
   if (language) audio.language = language;
   if (segments.length) audio.segments = Math.min(segments.length, 512);
+  const speakers = speakerCount(segments);
+  if (speakers) audio.speakers = speakers;
   if (temporal) {
     const spoken = segments
       .filter((s) => nonNegativeMs(s?.start_ms) !== undefined && nonNegativeMs(s?.end_ms) !== undefined &&
@@ -303,6 +305,24 @@ function describeAudio(version, fromHit, temporal, excerpt) {
     audio.match = { ...temporal, ...(text ? { text } : {}) };
   }
   return audio;
+}
+
+/**
+ * How many speakers take a turn in a diarized transcript: the distinct
+ * `speaker` of the segments the player shows (timed, with words), as its
+ * speaker filter lists them; 0 when none is named.
+ */
+function speakerCount(segments) {
+  const names = new Set();
+  for (const s of segments.slice(0, 512)) {
+    if (!s || typeof s !== "object" || !collapseText(s.text)) continue;
+    const start = nonNegativeMs(s.start_ms);
+    const end = nonNegativeMs(s.end_ms);
+    if (start === undefined || end === undefined || end < start) continue;
+    const name = collapseText(s.speaker).slice(0, 64);
+    if (name) names.add(name);
+  }
+  return names.size;
 }
 
 const collapseText = (text) => (typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "");
