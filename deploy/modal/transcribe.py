@@ -1,4 +1,6 @@
-"""Deploy with `modal deploy deploy/modal/transcribe.py`.
+"""Deploy with `uvx --from modal==1.6.1 modal deploy deploy/modal/transcribe.py`.
+
+The `routing_region='eu-west'` setting requires Modal 1.4.3 or newer.
 
 Set TRANSCRIBE_MODEL at deploy time to select the Nano variant. The Modal
 secret named by TRANSCRIBE_SECRET_NAME must provide INFERENCE_API_KEY.
@@ -41,7 +43,7 @@ def cache_model(model, revision, directory):
 
 app = modal.App(CONFIG.app_name)
 image = (
-    modal.Image.from_registry(VLLM_IMAGE)
+    modal.Image.from_registry(VLLM_IMAGE, setup_dockerfile_commands=['RUN ln -sf /usr/bin/python3 /usr/local/bin/python'])
     .entrypoint([])
     .add_local_file(Path(__file__).with_name('transcribe_core.py'), '/root/transcribe_core.py', copy=True)
     .run_function(cache_model, args=(CONFIG.model, CONFIG.revision, MODEL_DIR))
