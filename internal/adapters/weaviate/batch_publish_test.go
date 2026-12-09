@@ -50,6 +50,8 @@ type fakeWeaviate struct {
 	searches     int
 	batches      int
 	rest         map[string]int
+	// vectorGets counts object reads that asked for vector payloads.
+	vectorGets int
 }
 
 type fakeObject struct {
@@ -71,7 +73,7 @@ func (f *fakeWeaviate) store() *Store {
 func (f *fakeWeaviate) reset() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.searches, f.batches, f.deleteCalls = 0, 0, 0
+	f.searches, f.batches, f.deleteCalls, f.vectorGets = 0, 0, 0, 0
 	clear(f.rest)
 }
 
@@ -290,6 +292,10 @@ func (f *fakeWeaviate) RoundTrip(r *http.Request) (*http.Response, error) {
 	switch {
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/objects/"):
 		f.rest["get"]++
+		withVectors := strings.Contains(r.URL.Query().Get("include"), "vector")
+		if withVectors {
+			f.vectorGets++
+		}
 		id := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
 		object, ok := f.objects[fakeKey(tenant, id)]
 		if !ok {
@@ -298,6 +304,10 @@ func (f *fakeWeaviate) RoundTrip(r *http.Request) (*http.Response, error) {
 		props := map[string]any{}
 		for name, value := range object.props {
 			props[name] = jsonValue(value)
+		}
+		if !withVectors {
+			// Weaviate returns vectors only when include=vector is requested.
+			return reply(http.StatusOK, map[string]any{"properties": props})
 		}
 		vectors := map[string][]float32{}
 		for _, vector := range object.message.GetVectors() {
@@ -1218,7 +1228,7 @@ func TestNativeSeedCleanupRespectsCapAndTenant(t *testing.T) {
 			var workers sync.WaitGroup
 			results := make(chan error, tc.workers)
 			for range tc.workers {
-				workers.Go(func() { results <- store.removeSegmentSeeds(ctx, collection, ids) })
+				workers.Go(func() { results <- store.removeObserved(ctx, collection, ids) })
 			}
 			workers.Wait()
 			close(results)
