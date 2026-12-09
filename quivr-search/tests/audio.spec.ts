@@ -360,14 +360,33 @@ test("une transcription diarisée nomme les intervenants en couleur et se filtre
   const audio = player(page).locator("audio");
   await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(21, 0);
   await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toContainText("deux ans");
+  // Paused in that turn, so what follows does not race the playback into the next one.
+  await audio.evaluate((a: HTMLAudioElement) => a.pause());
   // A second press on the same speaker, or « Tous les intervenants », shows every turn again.
   await filter.getByRole("button", { name: "Intervenant 2" }).click();
   await expect(rows).toHaveCount(6);
+  // A reader scrolling the transcript stops it following the playback…
+  await player(page).locator(".audio-transcript-list").hover();
+  await page.mouse.wheel(0, 40);
+  await expect(player(page).getByRole("button", { name: "Suivre la lecture" })).toBeVisible();
   await filter.getByRole("button", { name: "Marie Dupont" }).click();
   await expect(rows).toHaveText([/budget du dragage/]);
-  // Playback goes on in a turn the filter hides: no row lit, nothing to follow.
+  // …and playback goes on in a turn the filter hides: no row lit, nothing to follow, the list at its first turn.
   await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toHaveCount(0);
   await expect(player(page).getByRole("button", { name: "Suivre la lecture" })).toHaveCount(0);
+  await expect.poll(() => player(page).locator(".audio-transcript-list").evaluate((el) => el.scrollTop)).toBe(0);
+  // Scrolling the filtered list offers no « Suivre la lecture » to a row it does not show.
+  await player(page).locator(".audio-transcript-list").hover();
+  await page.mouse.wheel(0, 40);
+  await expect(rows).toHaveCount(1);
+  // Once the scroll has been drawn (two frames), the button stays absent.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await expect(player(page).getByRole("button", { name: "Suivre la lecture" })).toHaveCount(0);
+  // Back to every turn, the list follows the segment playing again.
+  await filter.getByRole("button", { name: "Tous les intervenants" }).click();
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toContainText("deux ans");
+  await filter.getByRole("button", { name: "Marie Dupont" }).click();
+  await expect(rows).toHaveText([/budget du dragage/]);
   await filter.getByRole("button", { name: "Tous les intervenants" }).click();
   await expect(rows).toHaveCount(6);
   await expect(player(page).locator(".audio-track-speech[data-tone]")).toHaveCount(0);
