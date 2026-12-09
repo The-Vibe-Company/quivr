@@ -767,6 +767,9 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
             if deadline <= time.monotonic():
                 raise RequestFailure(504, 'deadline_exceeded')
             try:
+                # Mixed-length cross-request batches on the pinned INT8 graph
+                # reached a minimum cosine of 0.999940 against singleton output,
+                # below the 0.999999 parity floor. Keep request boundaries here.
                 vectors = encode_batch(self.server.model, texts)
             except Exception:
                 self._error(503, 'encoding_failed', deadline=deadline)
