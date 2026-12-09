@@ -57,6 +57,16 @@ Standard padded scoring and fallback keep the 32-sequence and 12288-token limits
 RERANKER_COMPILE ("0" default or "1": regionally compiles decoder blocks with mode="default",
 dynamic=True, bounded recompiles, and load-time bucket warmup; live H100 BF16 K=20: 70.6 ms,
 -36.5% vs eager, 0 NaNs, Spearman 0.9998),
+EMBEDDER_COMPILE ("0"/"off" default, "regional", or "1"/"full"; anything else falls back to off):
+torch.compile for EmbeddingGemma 2 with dynamic=True. "regional" compiles each block of
+language_model.layers; "full" compiles the whole embedder forward. Live H100 BF16: full q1
+23.79 -> 7.86 ms, b64 37.93 -> 17.77 ms (cos >= 0.99991) after a 230.8 s cold compile;
+regional q1 29.17 -> 16.60 ms, b64 41.37 -> 27.36 ms (cos >= 0.9999) after 24.0 s. The enter
+hook warms q1 and b8 text slices, so compilation never runs inside a request, and the startup
+timeout rises to 600 s. Only text slices are warmed: the first image slice can still compile.
+EMBEDDER_COMPILE_CACHE_VOLUME (used only when compiling; default
+"quivr-inference-inductor-cache", "off" to disable) mounts a Modal Volume at /cache/inductor as
+TORCHINDUCTOR_CACHE_DIR with the FX graph and AOTAutograd caches on, committed after warmup.
 RERANKER_QUANT ("bf16" default or "fp8": torchao PerTensor W8A8 excluding lm_head — NEVER PerRow,
 which produces NaNs on torchao==0.13.0 under torch.compile and VLM; live H100 PerTensor + compile
 K=20: 63.7 ms total / 56.8 ms GPU, 0 NaNs, Spearman 0.9944; validate parity with the 200-pair
@@ -90,6 +100,7 @@ import re
 import shlex
 import sys
 import time
+import types
 
 import modal
 
@@ -155,6 +166,110 @@ RERANKER_COMPILE = os.environ.get('RERANKER_COMPILE', '0')
 if RERANKER_COMPILE not in ('0', '1'):
     raise ValueError('RERANKER_COMPILE must be 0 or 1')
 RERANKER_COMPILE_ENABLED = RERANKER_COMPILE == '1'
+EMBEDDER_COMPILE_MODES = {
+    '0': 'off', 'off': 'off', 'false': 'off', 'no': 'off', '': 'off',
+    'regional': 'regional',
+    '1': 'full', 'full': 'full', 'on': 'full', 'true': 'full',
+}
+EMBEDDER_COMPILE_DEFAULT_CACHE_VOLUME = 'quivr-inference-inductor-cache'
+INDUCTOR_CACHE_MOUNT = '/cache/inductor'
+EMBEDDER_COMPILE_STARTUP_TIMEOUT = 600  # cold full compile measured 230.8 s on H100; regional 24.0 s
+EMBEDDER_WARMUP_TEXTS = (
+    'warmup',
+    'Quivr embedder warmup passage with a few more tokens than the single query.',
+)
+
+
+def _embedder_compile_mode(raw):
+    """Normalize EMBEDDER_COMPILE to 'off', 'regional' or 'full'; unknown values fall back to 'off'."""
+    value = (raw or '').strip().lower()
+    mode = EMBEDDER_COMPILE_MODES.get(value)
+    if mode is None:
+        print(f'EMBEDDER_COMPILE={raw!r} is not one of 0/off, regional, 1/full; falling back to off',
+              file=sys.stderr)
+        return 'off'
+    return mode
+
+
+def _inductor_cache_volume_name(raw, compile_mode):
+    """Volume name holding the Inductor cache, or None. Only consulted when the embedder compiles."""
+    if compile_mode == 'off':
+        return None
+    value = (raw if raw is not None else EMBEDDER_COMPILE_DEFAULT_CACHE_VOLUME).strip()
+    if value.lower() in ('', '0', 'off', 'false', 'no'):
+        return None
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', value):
+        raise ValueError('EMBEDDER_COMPILE_CACHE_VOLUME must be a Modal volume name or off')
+    return value
+
+
+def _inductor_cache_env(cache_dir):
+    """Environment that points Inductor's FX graph, AOTAutograd and Triton caches at `cache_dir`."""
+    return {
+        'TORCHINDUCTOR_CACHE_DIR': cache_dir,
+        'TORCHINDUCTOR_FX_GRAPH_CACHE': '1',
+        'TORCHINDUCTOR_AUTOGRAD_CACHE': '1',
+        'TRITON_CACHE_DIR': f'{cache_dir}/triton',
+    }
+
+
+def _configure_inductor_cache(environ, cache_dir):
+    """Apply the cache environment (before torch compiles anything) and create the directories."""
+    if not cache_dir:
+        return {}
+    settings = _inductor_cache_env(cache_dir)
+    environ.update(settings)
+    pathlib.Path(settings['TRITON_CACHE_DIR']).mkdir(parents=True, exist_ok=True)
+    return settings
+
+
+def _find_embedder_layers(embedder):
+    """The transformer block list of the embedder's text tower (language_model.layers first)."""
+    named_modules = getattr(embedder, 'named_modules', None)
+    if not callable(named_modules):
+        return None
+    candidates = [(name, module) for name, module in named_modules()
+                  if (name == 'layers' or name.endswith('.layers')) and hasattr(module, '__len__') and len(module)]
+    for name, module in candidates:
+        if name == 'language_model.layers' or name.endswith('.language_model.layers'):
+            return module
+    text_candidates = [module for name, module in candidates
+                       if not any(part in name for part in ('vision', 'audio'))]
+    return max(text_candidates, key=len) if text_candidates else None
+
+
+def compile_embedder_regional(embedder, *, mode='default', dynamic=True):
+    """Compile each embedder transformer block in place; returns the number of compiled blocks."""
+    layers = _find_embedder_layers(embedder)
+    if not layers:
+        return 0
+    return funnel.compile_decoder_layers(types.SimpleNamespace(layers=layers), mode=mode, dynamic=dynamic)
+
+
+def compile_embedder_full(embedder, *, mode='default', dynamic=True):
+    """Compile the whole embedder forward in place, keeping `encode`, `tokenize` and attributes."""
+    compile_method = getattr(embedder, 'compile', None)
+    if callable(compile_method):
+        compile_method(mode=mode, dynamic=dynamic)
+    else:
+        import torch
+        embedder.forward = torch.compile(embedder.forward, mode=mode, dynamic=dynamic)
+    return embedder
+
+
+def compile_embedder(embedder, compile_mode):
+    if compile_mode == 'regional':
+        return compile_embedder_regional(embedder)
+    if compile_mode == 'full':
+        compile_embedder_full(embedder)
+        return 1
+    return 0
+
+
+EMBEDDER_COMPILE = _embedder_compile_mode(os.environ.get('EMBEDDER_COMPILE', '0'))
+EMBEDDER_COMPILE_ENABLED = EMBEDDER_COMPILE != 'off'
+EMBEDDER_COMPILE_CACHE_VOLUME = _inductor_cache_volume_name(
+    os.environ.get('EMBEDDER_COMPILE_CACHE_VOLUME'), EMBEDDER_COMPILE)
 RERANKER_FUNNEL_RAW = os.environ.get('RERANKER_FUNNEL', '')
 RERANKER_FUNNEL = funnel.parse_funnel_config(
     RERANKER_FUNNEL_RAW, primary_model=RERANKER_MODEL, allowed_models=RERANKERS)
@@ -247,6 +362,10 @@ DEPLOY_ENV = {
         'MM_WEAK_CAPTION_IMAGE_ONLY',
     ) if key in os.environ},
 }
+if EMBEDDER_COMPILE_ENABLED:
+    # Opt-in only: the default image environment (and so the default deployment) stays byte-identical.
+    DEPLOY_ENV['EMBEDDER_COMPILE'] = EMBEDDER_COMPILE
+    DEPLOY_ENV['EMBEDDER_COMPILE_CACHE_VOLUME'] = EMBEDDER_COMPILE_CACHE_VOLUME or 'off'
 SCHEDULER_CONFIG = core.scheduler_config_from_env(DEPLOY_ENV)
 core.mm_aspect_config_from_env(DEPLOY_ENV)
 core.mm_weak_caption_image_only_from_env(DEPLOY_ENV)
@@ -339,6 +458,18 @@ gpu_image = gpu_image.env({
     'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'TOKENIZERS_PARALLELISM': 'true',
     **DEPLOY_ENV,
 })
+# Persistent Inductor cache, mounted only when EMBEDDER_COMPILE is on and a volume is configured.
+INFERENCE_VOLUMES = {}
+EMBEDDER_COMPILE_OPTIONS = {}
+inductor_cache_volume = None
+if EMBEDDER_COMPILE_ENABLED:
+    # Cold compile runs inside the enter hook; give it room beyond the 90 s request timeout.
+    EMBEDDER_COMPILE_OPTIONS['startup_timeout'] = EMBEDDER_COMPILE_STARTUP_TIMEOUT
+if EMBEDDER_COMPILE_CACHE_VOLUME is not None:
+    inductor_cache_volume = modal.Volume.from_name(EMBEDDER_COMPILE_CACHE_VOLUME, create_if_missing=True)
+    INFERENCE_VOLUMES[INDUCTOR_CACHE_MOUNT] = inductor_cache_volume
+    EMBEDDER_COMPILE_OPTIONS['volumes'] = INFERENCE_VOLUMES
+    gpu_image = gpu_image.env(_inductor_cache_env(INDUCTOR_CACHE_MOUNT))
 
 
 def _cache_seq_length(cache):
@@ -728,13 +859,16 @@ def _warmup_reranker(model, *, attn_mode='sdpa', max_tokens=RERANKER_MAX_TOKENS,
 @app.cls(image=gpu_image, gpu=GPU, cpu=8, memory=32768, timeout=90,
          min_containers=0 if WARM_WINDOW else MIN_CONTAINERS, max_containers=MAX_CONTAINERS,
          scaledown_window=300,
-         **PLACEMENT)
+         **EMBEDDER_COMPILE_OPTIONS, **PLACEMENT)
 @modal.concurrent(max_inputs=256)
 class Inference:
     @modal.enter()
     def load(self):
         self._gpu_worker_start_time = time.time()
         self._gpu_worker_started = time.monotonic()
+        if EMBEDDER_COMPILE_CACHE_VOLUME is not None:
+            # Before torch is imported, so Inductor reads the persistent cache location.
+            _configure_inductor_cache(os.environ, INDUCTOR_CACHE_MOUNT)
         import concurrent.futures
 
         import torch
@@ -755,6 +889,9 @@ class Inference:
                                             processor_kwargs={'backend': 'torchvision'})
         self.embedder.to(dtype=torch.bfloat16)
         torch.set_float32_matmul_precision('high')
+        if EMBEDDER_COMPILE_ENABLED:
+            # Opt-in, BF16 only, dynamic=True; warmed up at the end of this hook (see _warmup_embedder).
+            compile_embedder(self.embedder, EMBEDDER_COMPILE)
         self.tokenizer = AutoTokenizer.from_pretrained('/models/reranker', local_files_only=True,
                                                        trust_remote_code=False)
         self.tokenizer.padding_side = 'left'
@@ -800,6 +937,32 @@ class Inference:
         self.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
         self._init_preprocess_worker()
         self.frontend = None
+        if EMBEDDER_COMPILE_ENABLED:
+            self._warmup_embedder()
+
+    def _warmup_embedder(self):
+        """Compile the embedder at load (q1, then b8) so no request ever pays the cold compile.
+
+        Runs through `_run_slice`, the exact live path (inference_mode, preprocessing, H2D), so the
+        dynamo guards match live traffic. Then persists the Inductor cache when a volume is mounted.
+        """
+        import torch
+
+        started = time.monotonic()
+        for count in (1, 8):
+            texts = [EMBEDDER_WARMUP_TEXTS[index % len(EMBEDDER_WARMUP_TEXTS)] for index in range(count)]
+            rows = self._run_slice('embed', ('text',), texts)
+            if len(rows) != count:
+                raise RuntimeError('embedder warmup returned an unexpected number of rows')
+        cuda = getattr(torch, 'cuda', None)
+        if cuda is not None and callable(getattr(cuda, 'is_available', None)) and cuda.is_available():
+            cuda.synchronize()
+        print(f'embedder compile={EMBEDDER_COMPILE} warmup {time.monotonic() - started:.1f}s', file=sys.stderr)
+        if inductor_cache_volume is not None:
+            try:
+                inductor_cache_volume.commit()
+            except Exception as error:  # a cache we cannot persist must never stop serving
+                print(f'inductor cache commit failed: {error!r}', file=sys.stderr)
 
     def _load_funnel_reranker(self):
         """Co-load the compact Stage-1 funnel reranker (e.g. Qwen3-Reranker-0.6B, ~1.2 GB bf16)."""
