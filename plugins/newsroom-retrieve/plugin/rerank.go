@@ -136,23 +136,19 @@ func (r retriever) callRerankerSharded(ctx context.Context, cfg configuration, q
 	if n <= 1 || len(docs) < 2*n {
 		return r.callRerankerScores(ctx, cfg, query, docs)
 	}
-	shards := make([][]int, n)
-	for i := range docs {
-		shards[i%n] = append(shards[i%n], i)
-	}
 	shardCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	results := make([]rerankScores, n)
 	var firstErr error
 	var errOnce sync.Once
 	var wg sync.WaitGroup
-	for s := range shards {
+	for s := range n {
 		wg.Add(1)
 		go func(s int) {
 			defer wg.Done()
-			part := make([]string, len(shards[s]))
-			for j, idx := range shards[s] {
-				part[j] = docs[idx]
+			part := make([]string, 1+(len(docs)-1-s)/n)
+			for j := range part {
+				part[j] = docs[s+j*n]
 			}
 			res, err := r.callRerankerScores(shardCtx, cfg, query, part)
 			if err != nil {
@@ -168,8 +164,9 @@ func (r retriever) callRerankerSharded(ctx context.Context, cfg configuration, q
 		return rerankScores{}, firstErr
 	}
 	out := rerankScores{Prob: make([]float64, len(docs)), Raw: make([]float64, len(docs))}
-	for s := range shards {
-		for j, idx := range shards[s] {
+	for s := range n {
+		for j := range results[s].Prob {
+			idx := s + j*n
 			out.Prob[idx] = results[s].Prob[j]
 			out.Raw[idx] = results[s].rawAt(j)
 		}
@@ -192,27 +189,7 @@ func shardedRequests(parallel, n int) int {
 var rerankResponseBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
 func (r retriever) callRerankerScores(ctx context.Context, cfg configuration, query string, docs []string) (rerankScores, error) {
-	var payload any
-	switch cfg.RerankProtocol {
-	case "cohere":
-		payload = struct {
-			Model     string   `json:"model"`
-			Query     string   `json:"query"`
-			Documents []string `json:"documents"`
-			TopN      int      `json:"top_n"`
-		}{cfg.RerankModel, query, docs, len(docs)}
-	default:
-		payload = struct {
-			Query       string   `json:"query"`
-			Texts       []string `json:"texts"`
-			Truncate    bool     `json:"truncate"`
-			Instruction string   `json:"instruction,omitempty"`
-		}{query, docs, true, cfg.RerankInstruction}
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return rerankScores{}, errors.New("could not encode reranker request")
-	}
+	body := marshalRerankRequest(cfg, query, docs)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.RerankEndpoint, bytes.NewReader(body))
 	if err != nil {
 		return rerankScores{}, errors.New("could not construct reranker request")
