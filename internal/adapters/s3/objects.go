@@ -3,9 +3,9 @@ package s3
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -23,8 +23,15 @@ func (s *Store) ReadRange(ctx context.Context, key string, offset, count int64) 
 	ctx, cancel := context.WithTimeout(ctx, transferTimeout(count))
 	s.recordCall(telemetry.OpGetObject)
 	end := offset + count - 1
+	const rangePrefix = "bytes="
+	var buf [len(rangePrefix) + 19 + 1 + 19 + 1]byte
+	header := append(buf[:0], rangePrefix...)
+	header = strconv.AppendInt(header, offset, 10)
+	header = append(header, '-')
+	header = strconv.AppendInt(header, end, 10)
+	rangeHeader := string(header)
 	obj, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{
-		Bucket: aws.String(s.bucket), Key: &key, Range: aws.String(fmt.Sprintf("bytes=%d-%d", offset, end)),
+		Bucket: aws.String(s.bucket), Key: &key, Range: &rangeHeader,
 	})
 	if err != nil {
 		cancel()
@@ -35,8 +42,10 @@ func (s *Store) ReadRange(ctx context.Context, key string, offset, count int64) 
 		return nil, errors.New("S3 object range unavailable")
 	}
 	body := cancelOnClose{obj.Body, cancel}
+	header[len(rangePrefix)-1] = ' '
+	header = append(header, '/')
 	if aws.ToInt64(obj.ContentLength) != count ||
-		!strings.HasPrefix(aws.ToString(obj.ContentRange), fmt.Sprintf("bytes %d-%d/", offset, end)) {
+		!strings.HasPrefix(aws.ToString(obj.ContentRange), string(header)) {
 		body.Close()
 		return nil, errors.New("S3 returned an unexpected byte range")
 	}

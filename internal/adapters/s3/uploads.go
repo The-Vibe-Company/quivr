@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -32,8 +33,7 @@ func (s *Store) PresignPut(ctx context.Context, objectKey string, size int64, sh
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
 	}
-	presigner := awss3.NewPresignClient(s.client)
-	request, err := presigner.PresignPutObject(ctx, &awss3.PutObjectInput{
+	request, err := s.presigner.PresignPutObject(ctx, &awss3.PutObjectInput{
 		Bucket:         aws.String(s.bucket),
 		Key:            aws.String(objectKey),
 		ContentLength:  aws.Int64(size),
@@ -112,7 +112,7 @@ func (s *Store) PresignGet(ctx context.Context, objectKey string, ttl time.Durat
 		return "", time.Time{}, errors.New("invalid signed reference request")
 	}
 	expires := time.Now().Add(ttl)
-	request, err := awss3.NewPresignClient(s.client).PresignGetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(objectKey)}, awss3.WithPresignExpires(ttl))
+	request, err := s.presigner.PresignGetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(objectKey)}, awss3.WithPresignExpires(ttl))
 	if err != nil {
 		return "", time.Time{}, errors.New("signed reference unavailable")
 	}
@@ -135,15 +135,38 @@ func (s *Store) ReadThumbnail(ctx context.Context, objectKey string, maxBytes in
 		return nil, errors.New("thumbnail object unavailable")
 	}
 	defer object.Body.Close()
-	if n := aws.ToInt64(object.ContentLength); n > maxBytes {
+	data, err := readThumbnailBody(object.Body, object.ContentLength, maxBytes)
+	if errors.Is(err, errOversized) {
 		return nil, errors.New("thumbnail object exceeds size limit")
 	}
-	data, err := io.ReadAll(io.LimitReader(object.Body, maxBytes+1))
 	if err != nil {
 		return nil, errors.New("thumbnail read failed")
 	}
+	return data, nil
+}
+
+func readThumbnailBody(body io.Reader, contentLength *int64, maxBytes int64) ([]byte, error) {
+	if aws.ToInt64(contentLength) > maxBytes {
+		return nil, errOversized
+	}
+	if contentLength != nil && *contentLength >= 0 {
+		data := make([]byte, *contentLength)
+		if _, err := io.ReadFull(body, data); err != nil {
+			return nil, err
+		}
+		if err := checkBodyEOF(body); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	// Leave room for the overflow byte without wrapping a MaxInt64 limit.
+	limit := maxBytes + min(1, math.MaxInt64-maxBytes)
+	data, err := io.ReadAll(io.LimitReader(body, limit))
+	if err != nil {
+		return nil, err
+	}
 	if int64(len(data)) > maxBytes {
-		return nil, errors.New("thumbnail object exceeds size limit")
+		return nil, errOversized
 	}
 	return data, nil
 }

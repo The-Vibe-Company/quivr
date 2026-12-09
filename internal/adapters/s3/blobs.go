@@ -29,7 +29,8 @@ type Config struct {
 	Bucket    string `json:"bucket"`
 }
 type Store struct {
-	client *awss3.Client
+	client    *awss3.Client
+	presigner *awss3.PresignClient
 	// blobClient has no client-wide timeout: each blob transfer carries a
 	// deadline sized by transferTimeout.
 	blobClient *awss3.Client
@@ -65,7 +66,7 @@ func newWithTransport(cfg Config, transport *http.Transport) *Store {
 		httpClient.Timeout = 0
 		o.HTTPClient = &httpClient
 	})
-	return &Store{client: client, blobClient: blobClient, bucket: cfg.Bucket}
+	return &Store{client: client, presigner: awss3.NewPresignClient(client), blobClient: blobClient, bucket: cfg.Bucket}
 }
 
 // A fixed bound times out large blobs on a slow link; no bound lets a stalled
@@ -231,17 +232,20 @@ func readBounded(body io.Reader, size int64, declared bool) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if err := checkBodyEOF(body); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func checkBodyEOF(body io.Reader) error {
 	var extra [1]byte
-	for {
-		n, err := body.Read(extra[:])
-		if n > 0 {
-			return nil, errOversized
-		}
-		if err == io.EOF {
-			return data, nil
-		}
-		if err != nil {
-			return nil, err
-		}
+	switch _, err := io.ReadFull(body, extra[:]); err {
+	case nil:
+		return errOversized
+	case io.EOF:
+		return nil
+	default:
+		return err
 	}
 }
