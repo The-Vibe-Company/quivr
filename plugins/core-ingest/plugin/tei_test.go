@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -194,5 +195,60 @@ func TestRefusedInputIsTerminal(t *testing.T) {
 	var ie *quivrplugin.IngestError
 	if !errors.As(err, &ie) || ie.Retryable || ie.Code != "inference_refused" {
 		t.Fatalf("got %#v, want the terminal error inference_refused", err)
+	}
+}
+
+// The profile check is cached for a minute and a burst of cold callers shares
+// one GET /info; tests can invalidate it when an endpoint starts serving a new
+// profile.
+func TestProfileCheckIsCachedAndSingleFlight(t *testing.T) {
+	resetProfileCache()
+	t.Cleanup(resetProfileCache)
+	var requests atomic.Int64
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		_, _ = w.Write([]byte(`{"version":"1.9.3","sha":"06670157fb6c1523482219bdb2d1660277d38088","model_dtype":"float32","max_input_length":512,"auto_truncate":false,"model_type":{"embedding":{"pooling":"mean"}}}`))
+	}))
+	defer server.Close()
+	encoder := Encoder{Endpoint: server.URL}
+	ctx := context.Background()
+
+	first := make(chan error, 1)
+	go func() { first <- encoder.verifyProfile(ctx) }()
+	<-entered
+	const callers = 8
+	results := make(chan error, callers)
+	for range callers {
+		go func() { results <- encoder.verifyProfile(ctx) }()
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	for range callers {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("%d /info requests, want one shared flight", got)
+	}
+	if err := encoder.verifyProfile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("%d /info requests, want the cached answer", got)
+	}
+	resetProfileCache()
+	if err := encoder.verifyProfile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("%d /info requests after invalidation, want two", got)
 	}
 }

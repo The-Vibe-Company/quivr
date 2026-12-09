@@ -102,14 +102,11 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	}
 	segments := make([]quivrplugin.Segment, len(windows))
 	for n, w := range windows {
-		var provenance map[string]any
-		raw, _ := json.Marshal(w.Derivation)
-		_ = json.Unmarshal(raw, &provenance)
 		spaces := map[string][]float32{}
 		for _, space := range req.Spaces {
 			spaces[space] = vectors[n]
 		}
-		segments[n] = quivrplugin.Segment{PartKey: w.PartKey, Start: w.Start, End: w.End, Vectors: spaces, Provenance: provenance}
+		segments[n] = quivrplugin.Segment{PartKey: w.PartKey, Start: w.Start, End: w.End, Vectors: spaces, Provenance: w.Derivation.Provenance()}
 	}
 	return segments, nil
 }

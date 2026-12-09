@@ -224,13 +224,14 @@ func (p TokenWindows) Process(ctx context.Context, parts []Part) ([]Window, erro
 		return out, err
 	}
 	for i, e := range enc {
-		if !validOffsets([]rune(inputs[i].Text), e) {
+		if !validOffsets(utf8.RuneCountInString(inputs[i].Text), e) {
 			return out, errOffsets
 		}
 	}
 	title, titleUsed := "", ""
 	titleTokens := 0
 	truncated := false
+	titleFullSHA, titleUsedSHA := "", ""
 	if titleSlot >= 0 {
 		part := sources[titleSlot].part
 		title = part.Text
@@ -249,6 +250,8 @@ func (p TokenWindows) Process(ctx context.Context, parts []Part) ([]Window, erro
 			titleTokens = cut
 			truncated = true
 		}
+		titleFullSHA = hash([]byte(title))
+		titleUsedSHA = hash([]byte(titleUsed))
 	}
 	for i, s := range sources {
 		if s.part.Role == "title" {
@@ -264,22 +267,26 @@ func (p TokenWindows) Process(ctx context.Context, parts []Part) ([]Window, erro
 		if len(spans) == 0 && title != "" {
 			spans = []span{{}}
 		}
+		// The normalized digest and the rune-to-byte offsets depend only on the
+		// Part, not on a window, so compute each once instead of per window.
+		normalizedSHA := hash([]byte(part.Text))
+		byteOffsets := runeByteOffsets(runes)
 		for _, w := range spans {
-			raw := string(runes[w.start:w.end])
-			if n := utf8.RuneCountInString(raw); n > Parameters.MaxExcerptCodepoints {
+			if n := w.end - w.start; n > Parameters.MaxExcerptCodepoints {
 				return out, excerptLimit(n)
 			}
-			modelInput := "passage: " + strings.TrimSpace(raw)
+			trimmed := strings.TrimSpace(string(runes[w.start:w.end]))
+			modelInput := "passage: " + trimmed
 			if titleUsed != "" {
 				modelInput = "passage: " + titleUsed
-				if strings.TrimSpace(raw) != "" {
-					modelInput += "\n\n" + strings.TrimSpace(raw)
+				if trimmed != "" {
+					modelInput += "\n\n" + trimmed
 				}
 			}
-			d := Derivation{Ordinal: len(out), UTF8Start: len(string(runes[:w.start])), UTF8End: len(string(runes[:w.end])), TokenStart: w.first, TokenEnd: w.last, Overlap: w.overlap, HardStart: w.hardStart, HardEnd: w.hardEnd, NormalizedSHA256: hash([]byte(part.Text)), ModelInput: modelInput, ModelInputSHA256: hash([]byte(modelInput)), TitleTokens: titleTokens, TitleTruncated: truncated}
+			d := Derivation{Ordinal: len(out), UTF8Start: byteOffsets[w.start], UTF8End: byteOffsets[w.end], TokenStart: w.first, TokenEnd: w.last, Overlap: w.overlap, HardStart: w.hardStart, HardEnd: w.hardEnd, NormalizedSHA256: normalizedSHA, ModelInput: modelInput, ModelInputSHA256: hash([]byte(modelInput)), TitleTokens: titleTokens, TitleTruncated: truncated}
 			if title != "" {
-				d.TitleFullSHA256 = hash([]byte(title))
-				d.TitleUsedSHA256 = hash([]byte(titleUsed))
+				d.TitleFullSHA256 = titleFullSHA
+				d.TitleUsedSHA256 = titleUsedSHA
 			}
 			out = append(out, Window{PartKey: part.Key, Start: w.start, End: w.end, Derivation: d})
 			if len(out) > Parameters.MaxSegments {
@@ -299,7 +306,7 @@ func (p TokenWindows) Process(ctx context.Context, parts []Part) ([]Window, erro
 		}
 		modelInput := "passage: " + titleUsed
 		d := Derivation{UTF8End: len(part.Text), TokenEnd: enc[titleSlot].Tokens, NormalizedSHA256: hash([]byte(part.Text)), ModelInput: modelInput, ModelInputSHA256: hash([]byte(modelInput)),
-			TitleFullSHA256: hash([]byte(title)), TitleUsedSHA256: hash([]byte(titleUsed)), TitleTokens: titleTokens, TitleTruncated: truncated}
+			TitleFullSHA256: titleFullSHA, TitleUsedSHA256: titleUsedSHA, TitleTokens: titleTokens, TitleTruncated: truncated}
 		out = append(out, Window{PartKey: part.Key, End: len(runes), Derivation: d})
 	}
 	if len(out) == 0 {
@@ -338,18 +345,59 @@ func (p TokenWindows) Process(ctx context.Context, parts []Part) ([]Window, erro
 	}
 	return out, nil
 }
-func validOffsets(text []rune, e Encoding) bool {
+func validOffsets(textLen int, e Encoding) bool {
 	if e.Tokens != len(e.Offsets) {
 		return false
 	}
 	previous := 0
 	for _, o := range e.Offsets {
-		if o[0] < previous || o[1] < o[0] || o[1] > len(text) {
+		if o[0] < previous || o[1] < o[0] || o[1] > textLen {
 			return false
 		}
 		previous = o[0]
 	}
 	return true
+}
+
+// runeByteOffsets maps every code point boundary of runes to its byte offset in
+// the UTF-8 source, so a window's UTF-8 offsets are a lookup instead of a
+// prefix-to-string conversion per window.
+func runeByteOffsets(runes []rune) []int {
+	offsets := make([]int, len(runes)+1)
+	b := 0
+	for i, r := range runes {
+		offsets[i] = b
+		b += utf8.RuneLen(r)
+	}
+	offsets[len(runes)] = b
+	return offsets
+}
+
+// Provenance returns the Derivation's JSON object without a marshal/unmarshal
+// round trip. It matches the struct's json names and omitempty rules exactly.
+func (d Derivation) Provenance() map[string]any {
+	p := map[string]any{
+		"ordinal":                   d.Ordinal,
+		"utf8_start":                d.UTF8Start,
+		"utf8_end":                  d.UTF8End,
+		"token_start":               d.TokenStart,
+		"token_end":                 d.TokenEnd,
+		"overlap_tokens":            d.Overlap,
+		"hard_start":                d.HardStart,
+		"hard_end":                  d.HardEnd,
+		"normalized_content_sha256": d.NormalizedSHA256,
+		"title_tokens":              d.TitleTokens,
+		"title_truncated":           d.TitleTruncated,
+		"model_input_sha256":        d.ModelInputSHA256,
+		"model_tokens":              d.ModelTokens,
+	}
+	if d.TitleFullSHA256 != "" {
+		p["full_title_sha256"] = d.TitleFullSHA256
+	}
+	if d.TitleUsedSHA256 != "" {
+		p["title_used_sha256"] = d.TitleUsedSHA256
+	}
+	return p
 }
 
 type span struct {
@@ -372,12 +420,24 @@ func category(text []rune, end int) int {
 	for i > 0 && unicode.IsSpace(text[i-1]) {
 		i--
 	}
-	gap := string(text[i:end])
-	gap = strings.ReplaceAll(strings.ReplaceAll(gap, "\r\n", "\n"), "\r", "\n")
-	if strings.Count(gap, "\n") >= 2 {
+	// Count newlines in the whitespace gap as if CRLF and CR were normalized to
+	// LF, without building the gap string.
+	newlines := 0
+	for j := i; j < end; j++ {
+		switch text[j] {
+		case '\r':
+			newlines++
+			if j+1 < end && text[j+1] == '\n' {
+				j++
+			}
+		case '\n':
+			newlines++
+		}
+	}
+	if newlines >= 2 {
 		return 0
 	}
-	if strings.Contains(gap, "\n") {
+	if newlines == 1 {
 		return 1
 	}
 	last := i - 1
@@ -395,11 +455,25 @@ func category(text []rune, end int) int {
 func safeStart(text []rune, pos int) bool {
 	return pos == 0 || unicode.IsSpace(text[pos-1]) || strings.ContainsRune("([{\"'“‘«", text[pos-1])
 }
+
+// boundaryAt caches boundary() per token: one part is searched many times while
+// its windows overlap, and each token boundary depends only on the part.
+func boundaryAt(text []rune, e Encoding, cache []int, token int) int {
+	if cache[token] < 0 {
+		cache[token] = boundary(text, e, token)
+	}
+	return cache[token]
+}
+
 func windows(text []rune, e Encoding) ([]span, error) {
 	// A body with no token, such as blank text, has nothing to cut: like an
 	// empty body, it gives no window of its own.
 	if len(text) == 0 || e.Tokens == 0 {
 		return nil, nil
+	}
+	boundaries := make([]int, e.Tokens+1)
+	for i := range boundaries {
+		boundaries[i] = -1
 	}
 	spans := []span{}
 	first := 0
@@ -408,12 +482,13 @@ func windows(text []rune, e Encoding) ([]span, error) {
 	for first < e.Tokens {
 		last := e.Tokens
 		hardEnd := false
+		firstBoundary := boundaryAt(text, e, boundaries, first)
 		if e.Tokens-first > Parameters.BodyTokens {
 			best := -1
 			bestCategory := 5
 			for cut := first + Parameters.MinimumBoundaryTokens; cut <= first+Parameters.BodyTokens; cut++ {
-				end := boundary(text, e, cut)
-				if end < e.Offsets[cut-1][1] || end <= boundary(text, e, first) {
+				end := boundaryAt(text, e, boundaries, cut)
+				if end < e.Offsets[cut-1][1] || end <= firstBoundary {
 					continue
 				}
 				rank := category(text, end)
@@ -428,11 +503,11 @@ func windows(text []rune, e Encoding) ([]span, error) {
 			last = best
 			hardEnd = bestCategory == 4
 		}
-		start := boundary(text, e, first)
+		start := firstBoundary
 		if first == 0 {
 			start = 0
 		}
-		end := boundary(text, e, last)
+		end := boundaryAt(text, e, boundaries, last)
 		if end <= start || len(spans) > 0 && end <= spans[len(spans)-1].end {
 			return nil, errCut
 		}
@@ -445,13 +520,13 @@ func windows(text []rune, e Encoding) ([]span, error) {
 		}
 		next := last - Parameters.OverlapTokens
 		minimum := next - Parameters.OverlapBacktrack
-		for next > minimum && !safeStart(text, boundary(text, e, next)) {
+		for next > minimum && !safeStart(text, boundaryAt(text, e, boundaries, next)) {
 			next--
 		}
 		if next-first < Parameters.MinimumBoundaryTokens-Parameters.OverlapTokens-Parameters.OverlapBacktrack {
 			return nil, errCut
 		}
-		hardStart = !safeStart(text, boundary(text, e, next))
+		hardStart = !safeStart(text, boundaryAt(text, e, boundaries, next))
 		overlap = last - next
 		first = next
 	}

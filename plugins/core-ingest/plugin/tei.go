@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -29,6 +30,32 @@ type Encoder struct {
 // most 512 tokens stay within TEI's default max_client_batch_size (32) and
 // max_batch_tokens (16384).
 const MaxBatch = 32
+
+// One pooled transport and client serve every TEI request, so keep-alive
+// connections are reused across calls and versions. Per-request deadlines come
+// from each request's context, not a per-call client.
+var teiTransport = &http.Transport{
+	Proxy: http.ProxyFromEnvironment,
+	DialContext: (&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          100,
+	MaxIdleConnsPerHost:   32,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   5 * time.Second,
+	ExpectContinueTimeout: time.Second,
+}
+
+var teiClient = &http.Client{Transport: teiTransport}
+
+// drainAndClose reads the body to EOF so the connection can return to the
+// transport's idle pool, then closes it.
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, body)
+	_ = body.Close()
+}
 
 // Incomplete reports a call that used its time budget with windows left to
 // embed. What it embedded is kept, so the next call resumes.
@@ -65,18 +92,20 @@ func (e Encoder) embed(ctx context.Context, inputs []string) ([][]float32, error
 		}
 	}
 	body, _ := json.Marshal(map[string]any{"inputs": inputs, "normalize": true, "truncate": false})
+	// Four seconds for one input, as before, and two more for each other one.
+	timeout := time.Duration(2+2*len(inputs)) * time.Second
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(e.Endpoint, "/")+"/embed", bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("inference configuration invalid")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	// Four seconds for one input, as before, and two more for each other one.
-	timeout := time.Duration(2+2*len(inputs)) * time.Second
-	res, err := (&http.Client{Timeout: timeout}).Do(req)
+	res, err := teiClient.Do(req)
 	if err != nil {
 		return nil, errors.New("inference unavailable")
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	switch res.StatusCode {
 	case http.StatusOK:
 	case http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
@@ -116,18 +145,103 @@ func checkUnit(vector []float32) error {
 	return nil
 }
 
+// profileTTL is how long a verified /info answer is reused. The serving profile
+// changes only with a redeploy of TEI, so one check a minute is enough, where a
+// check per ingest call added a round trip to every call.
+const profileTTL = 60 * time.Second
+
+type profileFlight struct {
+	done chan struct{}
+	err  error
+}
+
+type profileEntry struct {
+	mu       sync.Mutex
+	loaded   bool
+	err      error
+	at       time.Time
+	inflight *profileFlight
+}
+
+var profileCache = struct {
+	sync.Mutex
+	entries map[string]*profileEntry
+}{entries: map[string]*profileEntry{}}
+
+func profileEntryFor(endpoint string) *profileEntry {
+	profileCache.Lock()
+	defer profileCache.Unlock()
+	e := profileCache.entries[endpoint]
+	if e == nil {
+		e = &profileEntry{}
+		profileCache.entries[endpoint] = e
+	}
+	return e
+}
+
+// resetProfileCache drops every cached profile so tests can change what a TEI
+// endpoint serves within one process.
+func resetProfileCache() {
+	profileCache.Lock()
+	profileCache.entries = map[string]*profileEntry{}
+	profileCache.Unlock()
+}
+
 // TEI cannot attest weight hashes over HTTP. Preparation verifies every mounted
-// file, and this check rejects incompatible serving parameters at query time.
+// file, and this check rejects incompatible serving parameters. Successful
+// answers are cached for profileTTL; concurrent misses share one request.
 func (e Encoder) verifyProfile(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(e.Endpoint, "/")+"/info", nil)
+	endpoint := strings.TrimRight(e.Endpoint, "/")
+	entry := profileEntryFor(endpoint)
+	entry.mu.Lock()
+	if entry.loaded && time.Since(entry.at) < profileTTL {
+		err := entry.err
+		entry.mu.Unlock()
+		return err
+	}
+	if flight := entry.inflight; flight != nil {
+		entry.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.err
+		case <-ctx.Done():
+			return errors.New("inference profile unavailable")
+		}
+	}
+	flight := &profileFlight{done: make(chan struct{})}
+	entry.inflight = flight
+	entry.mu.Unlock()
+
+	err := fetchProfile(ctx, endpoint)
+
+	entry.mu.Lock()
+	if err == nil {
+		entry.loaded = true
+		entry.err = nil
+		entry.at = time.Now()
+	} else {
+		// A transient outage is retried by the next call rather than cached.
+		entry.loaded = false
+	}
+	entry.inflight = nil
+	flight.err = err
+	close(flight.done)
+	entry.mu.Unlock()
+	return err
+}
+
+func fetchProfile(ctx context.Context, endpoint string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint+"/info", nil)
 	if err != nil {
 		return errors.New("inference configuration invalid")
 	}
-	res, err := (&http.Client{Timeout: time.Second}).Do(req)
+	res, err := teiClient.Do(req)
 	if err != nil {
 		return errors.New("inference profile unavailable")
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	var info struct {
 		Version      string `json:"version"`
 		SHA          string `json:"sha"`
