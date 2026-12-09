@@ -56,20 +56,71 @@ package keywords
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
 
 // frenchLight folds text, removes French stopwords and lightly stems each word.
 func frenchLight(text string) string {
-	words := fold(text, norm.NFD)
-	out := words[:0]
-	for _, word := range words {
-		if !frenchStopwords[word] {
-			out = append(out, frenchLightStem(word))
+	var b strings.Builder
+	b.Grow(len(text))
+	var scratch [32]rune
+	first := true
+	emit := func(s []rune) {
+		if !first {
+			b.WriteByte(' ')
+		}
+		first = false
+		for _, r := range frenchLightStem(s) {
+			if r < utf8.RuneSelf {
+				b.WriteByte(byte(r))
+			} else {
+				b.WriteRune(r)
+			}
 		}
 	}
-	return strings.Join(out, " ")
+	if isASCII(text) {
+		// ASCII needs no ligature expansion, decomposition or mark removal:
+		// lowercase each letter and digit run in place of fold.
+		var lower [32]byte
+		for i := 0; i < len(text); {
+			for i < len(text) && !isASCIIAlnum(text[i]) {
+				i++
+			}
+			start := i
+			for i < len(text) && isASCIIAlnum(text[i]) {
+				i++
+			}
+			if start == i {
+				break
+			}
+			word := lower[:0]
+			for j := start; j < i; j++ {
+				word = append(word, toLowerASCII(text[j]))
+			}
+			if frenchStopwords[string(word)] {
+				continue
+			}
+			s := scratch[:0]
+			for _, c := range word {
+				s = append(s, rune(c))
+			}
+			emit(s)
+		}
+		return b.String()
+	}
+	for _, word := range fold(text, norm.NFD) {
+		if frenchStopwords[word] {
+			continue
+		}
+		s := scratch[:0]
+		for _, r := range word {
+			s = append(s, r)
+		}
+		emit(s)
+	}
+	return b.String()
 }
 
 // Stopwords apply only to the analyzed copy, never to the field's own text.
@@ -81,10 +132,27 @@ var frenchStopwords = func() map[string]bool {
 	return out
 }()
 
-func frenchLightStem(word string) string {
-	s := []rune(word)
+// hasASCIISuffix reports whether s[:n] ends with the ASCII suffix. Comparing
+// runes matches comparing UTF-8 bytes because ASCII bytes never occur inside a
+// multi-byte encoding.
+func hasASCIISuffix(s []rune, n int, suffix string) bool {
+	if n < len(suffix) {
+		return false
+	}
+	s = s[n-len(suffix) : n]
+	for i := range len(suffix) {
+		if s[i] != rune(suffix[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// frenchLightStem stems the folded word s in place and returns the stem, a
+// prefix of s.
+func frenchLightStem(s []rune) []rune {
 	n := len(s)
-	ends := func(suffix string) bool { return strings.HasSuffix(string(s[:n]), suffix) }
+	ends := func(suffix string) bool { return hasASCIISuffix(s, n, suffix) }
 	if n > 5 && s[n-1] == 'x' {
 		if s[n-3] == 'a' && s[n-2] == 'u' && s[n-4] != 'e' {
 			s[n-2] = 'l'
@@ -192,7 +260,7 @@ func frenchLightStem(word string) string {
 		}
 		s = out
 	}
-	if len(s) > 4 && strings.HasSuffix(string(s), "ie") {
+	if len(s) > 4 && hasASCIISuffix(s, len(s), "ie") {
 		s = s[:len(s)-2]
 	}
 	if len(s) > 4 {
@@ -209,5 +277,5 @@ func frenchLightStem(word string) string {
 			s = s[:len(s)-1]
 		}
 	}
-	return string(s)
+	return s
 }
