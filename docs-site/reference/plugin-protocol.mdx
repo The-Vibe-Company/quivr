@@ -9,7 +9,7 @@ The HTTP routes a plugin serves, with every field of their JSON bodies, the erro
 
 ## Plugin API versions
 
-Latest Plugin API: `0.27.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3.1`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.11.0`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`, `0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, `0.24.0`, `0.25.0`, `0.26.0`, `0.27.0`.
+Latest Plugin API: `0.28.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3.1`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.11.0`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`, `0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, `0.24.0`, `0.25.0`, `0.26.0`, `0.27.0`, `0.28.0`.
 
 | Feature | Since |
 | --- | --- |
@@ -49,6 +49,7 @@ Latest Plugin API: `0.27.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3
 | Common metadata persons: the people shown in the media, on plugin output and retrieval candidates | `0.25.0` |
 | Companion attachments beside a connector's source attachment, published as Blob Parts of the normalized Version | `0.26.0` |
 | Select unlabeled segments in retrieval candidate region filters | `0.27.0` |
+| Optional timestamps on retrieval candidates | `0.28.0` |
 
 ## Trace context
 
@@ -657,6 +658,10 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `served[].candidates[].source_separator` | string | no | Optional Unicode separator used between source_ranges; missing and empty are equivalent. At most 16 characters. |
 | `served[].candidates[].region` | `ImageRegion` (plugin-manifest.schema.json) | no | Since Plugin API 0.20. Optional image region provenance when the candidate comes from a Blob Part (0 &lt;= x, y &lt;= 1, 0 &lt; width, height &lt;= 1, x + width &lt;= 1 and y + height &lt;= 1). |
 | `served[].candidates[].modality` | `SegmentModality` (plugin-manifest.schema.json) | no | Since Plugin API 0.23. The modality of the candidate's segment. |
+| `served[].candidates[].temporal` | object | no | Since Plugin API 0.28. The candidate's timeline anchor, in integer milliseconds, with start_ms &lt;= end_ms. |
+| `served[].candidates[].temporal.unit` | `"milliseconds"` | yes | — |
+| `served[].candidates[].temporal.start_ms` | integer | yes | — |
+| `served[].candidates[].temporal.end_ms` | integer | yes | — |
 | `served[].candidates[].explanation` | string | no | The inner profile explanation, when profile candidates supply one. 1 to 1024 characters. |
 | `served[].candidates[].title` | string | no | Since Plugin API 0.21. Optional Record title when available. 1 to 1024 characters. |
 | `served[].candidates[].common_metadata` | any | no | Since Plugin API 0.21. Optional common source metadata (quivr.metadata) for this Record Version. |

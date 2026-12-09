@@ -132,7 +132,8 @@ func TestProjectedMediaHydration(t *testing.T) {
 		pool := reader.Baseline.(postgres.ProjectionStore).Pool
 		if _, err := pool.Exec(t.Context(), `INSERT INTO version_blob_parts
  (organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
- VALUES($1,$2,'source','audio-blob','source','audio/mpeg',1,$3)`, f.org, c.VersionID, content.Hash([]byte{1})); err != nil {
+ VALUES($1,$2,'source','audio-blob','source','audio/mpeg',1,$3),
+       ($1,$2,'alternate','companion-blob','companion','audio/ogg',1,$3)`, f.org, c.VersionID, content.Hash([]byte{1})); err != nil {
 			t.Fatal(err)
 		}
 		extension := []byte(`{"audio-transcribe.transcript":{"schema_version":"1","data":{"duration_ms":9000,"segments":[
@@ -211,6 +212,29 @@ VALUES($1,$2,'cover','cover-blob','image','image/png',1,$3)`, f.org, c.VersionID
 				t.Fatal(err)
 			}
 			check(t, content.TemporalAnchor{Unit: content.TemporalUnit, StartMS: 11, EndMS: 17}, "audio")
+		})
+
+		t.Run("compacted transcript without playable media", func(t *testing.T) {
+			if _, err := pool.Exec(t.Context(), `DELETE FROM version_blob_parts WHERE (organization,version_id)=($1,$2)`, f.org, c.VersionID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(t.Context(), `UPDATE segments SET derivation=derivation-'temporal'-'modality'
+ WHERE (organization,id)=($1,$2)`, f.org, c.SegmentID); err != nil {
+				t.Fatal(err)
+			}
+			changed, err := pool.Exec(t.Context(), `UPDATE accepted_revisions ar SET source_media_type='audio/mpeg'
+ FROM record_versions v WHERE (v.organization,v.id)=($1,$2)
+ AND (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)`, f.org, c.VersionID)
+			if err != nil || changed.RowsAffected() != 1 {
+				t.Fatalf("attach audio source MIME to fixture: %v, %v", changed, err)
+			}
+			m.exchanges.Store(0)
+			got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
+			hit := got[0]
+			if err != nil || len(got) != 1 || hit.Segment.ID != c.SegmentID || hit.Media != nil ||
+				hit.Segment.Derivation.Temporal == nil || *hit.Segment.Derivation.Temporal != wantAnchor || m.exchanges.Load() != 1 {
+				t.Fatalf("projected transcript without audio media: %+v, %d SQL exchanges, %v", got, m.exchanges.Load(), err)
+			}
 		})
 
 	})

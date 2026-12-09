@@ -1059,6 +1059,21 @@ func (e SearchHitSourceExcerptsCoordinateSystem) Valid() bool {
 	}
 }
 
+// Defines values for SearchHitTemporalUnit.
+const (
+	Milliseconds SearchHitTemporalUnit = "milliseconds"
+)
+
+// Valid indicates whether the value is a known member of the SearchHitTemporalUnit enum.
+func (e SearchHitTemporalUnit) Valid() bool {
+	switch e {
+	case Milliseconds:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SearchProfileDescriptionProviderKind.
 const (
 	SearchProfileDescriptionProviderKindEngine SearchProfileDescriptionProviderKind = "engine"
@@ -3360,7 +3375,7 @@ type SearchHit struct {
 	// Explanation Why the retrieval plugin ranked this hit here, when it says so.
 	Explanation *string `json:"explanation,omitempty"`
 
-	// Media The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+	// Media The image or audio Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
 	Media *SearchHitMedia `json:"media,omitempty"`
 
 	// Modality What a passage addresses. A passage of an image region is image; one recorded before modalities existed is text unless it has a region.
@@ -3386,6 +3401,9 @@ type SearchHit struct {
 		Text             string                                  `json:"text"`
 	} `json:"source_excerpts,omitempty"`
 
+	// Temporal The passage on the media timeline. The start and end may be equal for an instant.
+	Temporal *SearchHitTemporal `json:"temporal,omitempty"`
+
 	// Title The title of the hit's Version, when available.
 	Title         *string `json:"title,omitempty"`
 	VectorSpaceId *string `json:"vector_space_id,omitempty"`
@@ -3395,15 +3413,24 @@ type SearchHit struct {
 // SearchHitSourceExcerptsCoordinateSystem defines model for SearchHit.SourceExcerpts.CoordinateSystem.
 type SearchHitSourceExcerptsCoordinateSystem string
 
-// SearchHitMedia The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+// SearchHitMedia The image or audio Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
 type SearchHitMedia struct {
 	BlobId string `json:"blob_id"`
+
+	// ContentPath Record-scoped path to the original audio content, subject to the Record's access checks.
+	ContentPath *string `json:"content_path,omitempty"`
+
+	// DurationMs Total audio duration in milliseconds, when known.
+	DurationMs *int64 `json:"duration_ms,omitempty"`
 
 	// Height Pixel height the normalizer reported, when known.
 	Height    *int   `json:"height,omitempty"`
 	MediaType string `json:"media_type"`
 
-	// PartKey The image Blob Part of the hit's Version, the hit's own Part when it is one.
+	// Modality What a passage addresses. A passage of an image region is image; one recorded before modalities existed is text unless it has a region.
+	Modality *Modality `json:"modality,omitempty"`
+
+	// PartKey The image or audio Blob Part of the hit's Version.
 	PartKey string `json:"part_key"`
 
 	// ThumbnailExpiresAt When thumbnail_url stops working. Present exactly when thumbnail_url is.
@@ -3415,6 +3442,16 @@ type SearchHitMedia struct {
 	// Width Pixel width the normalizer reported, when known.
 	Width *int `json:"width,omitempty"`
 }
+
+// SearchHitTemporal The passage on the media timeline. The start and end may be equal for an instant.
+type SearchHitTemporal struct {
+	EndMs   int64                 `json:"end_ms"`
+	StartMs int64                 `json:"start_ms"`
+	Unit    SearchHitTemporalUnit `json:"unit"`
+}
+
+// SearchHitTemporalUnit defines model for SearchHitTemporal.Unit.
+type SearchHitTemporalUnit string
 
 // SearchPhases Milliseconds a search spent in each phase. routing_ms authorizes the request and routes it to projection generations; coverage_ms reads the vector spaces and their coverage; plugin_rounds_ms waits for the retrieval plugin's rounds; query_encoding_ms encodes the query with the plugin that owns each vector space, 0 when no candidate request needs a vector; index_query_ms queries the index; hydration_ms rechecks and reads candidates from canonical storage. The phases do not add up to elapsed_ms, which also counts the engine's own work between them.
 type SearchPhases struct {
@@ -5552,7 +5589,7 @@ type ClientInterface interface {
 
 	// GetVersionPartContent performs a GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content (the `GetVersionPartContent` operationId) request.
 	//
-	// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+	// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses forbid shared caching and content sniffing. Allowlisted raster images and audio types are offered inline. A single byte range may be requested with Range; GET /v0/blobs/{blob_id} stays metadata-only.
 	GetVersionPartContent(ctx context.Context, recordId string, versionId string, partKey string, params *GetVersionPartContentParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// CreateSavedQueryWithBody performs a POST /v0/saved-queries (the `CreateSavedQuery` operationId) request,
@@ -7519,7 +7556,7 @@ func (c *Client) GetVersion(ctx context.Context, recordId string, versionId stri
 
 // GetVersionPartContent performs a GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content (the `GetVersionPartContent` operationId) request.
 //
-// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses forbid shared caching and content sniffing. Allowlisted raster images and audio types are offered inline. A single byte range may be requested with Range; GET /v0/blobs/{blob_id} stays metadata-only.
 func (c *Client) GetVersionPartContent(ctx context.Context, recordId string, versionId string, partKey string, params *GetVersionPartContentParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetVersionPartContentRequest(c.Server, recordId, versionId, partKey, params)
 	if err != nil {
@@ -14269,7 +14306,7 @@ type ClientWithResponsesInterface interface {
 
 	// GetVersionPartContentWithResponse performs a GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content (the `GetVersionPartContent` operationId) request.
 	//
-	// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+	// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses forbid shared caching and content sniffing. Allowlisted raster images and audio types are offered inline. A single byte range may be requested with Range; GET /v0/blobs/{blob_id} stays metadata-only.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	GetVersionPartContentWithResponse(ctx context.Context, recordId string, versionId string, partKey string, params *GetVersionPartContentParams, reqEditors ...RequestEditorFn) (*GetVersionPartContentResponse, error)
@@ -18530,10 +18567,23 @@ func (r GetVersionResponse) ContentType() string {
 
 // GetVersionPartContentResponse200Headers the declared response headers of an HTTP 200 response for GetVersionPartContent
 type GetVersionPartContentResponse200Headers struct {
+	AcceptRanges        *string
 	CacheControl        *string
 	ContentDisposition  *string
 	ETag                *string
 	XContentTypeOptions *string
+}
+
+// GetVersionPartContentResponse206Headers the declared response headers of an HTTP 206 response for GetVersionPartContent
+type GetVersionPartContentResponse206Headers struct {
+	AcceptRanges  *string
+	ContentLength *int64
+	ContentRange  *string
+}
+
+// GetVersionPartContentResponse416Headers the declared response headers of an HTTP 416 response for GetVersionPartContent
+type GetVersionPartContentResponse416Headers struct {
+	ContentRange *string
 }
 
 type GetVersionPartContentResponse struct {
@@ -18545,6 +18595,10 @@ type GetVersionPartContentResponse struct {
 	JSON5XX *Error
 	// Headers200 the parsed response headers for an HTTP 200 response
 	Headers200 *GetVersionPartContentResponse200Headers
+	// Headers206 the parsed response headers for an HTTP 206 response
+	Headers206 *GetVersionPartContentResponse206Headers
+	// Headers416 the parsed response headers for an HTTP 416 response
+	Headers416 *GetVersionPartContentResponse416Headers
 }
 
 // GetJSON4XX returns the response for an HTTP 4XX `application/json` response
@@ -21134,7 +21188,7 @@ func (c *ClientWithResponses) GetVersionWithResponse(ctx context.Context, record
 
 // GetVersionPartContentWithResponse performs a GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content (the `GetVersionPartContent` operationId) request.
 //
-// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses forbid shared caching and content sniffing. Allowlisted raster images and audio types are offered inline. A single byte range may be requested with Range; GET /v0/blobs/{blob_id} stays metadata-only.
 //
 // Returns a wrapper object for the known response body format(s).
 func (c *ClientWithResponses) GetVersionPartContentWithResponse(ctx context.Context, recordId string, versionId string, partKey string, params *GetVersionPartContentParams, reqEditors ...RequestEditorFn) (*GetVersionPartContentResponse, error) {
@@ -24482,6 +24536,9 @@ func ParseGetVersionPartContentResponse(rsp *http.Response) (*GetVersionPartCont
 	case rsp.StatusCode == 304:
 		break // No content-type
 
+	case rsp.StatusCode == 416:
+		break // No content-type
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode/100 == 4:
 		var dest Error
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -24501,6 +24558,13 @@ func ParseGetVersionPartContentResponse(rsp *http.Response) (*GetVersionPartCont
 	switch {
 	case rsp.StatusCode == 200:
 		var headers GetVersionPartContentResponse200Headers
+		if values := rsp.Header.Values("Accept-Ranges"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Accept-Ranges", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.AcceptRanges = &value
+		}
 		if values := rsp.Header.Values("Cache-Control"); len(values) > 0 {
 			var value string
 			if err := runtime.BindStyledParameterWithOptions("simple", "Cache-Control", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
@@ -24530,6 +24594,40 @@ func ParseGetVersionPartContentResponse(rsp *http.Response) (*GetVersionPartCont
 			headers.XContentTypeOptions = &value
 		}
 		response.Headers200 = &headers
+	case rsp.StatusCode == 206:
+		var headers GetVersionPartContentResponse206Headers
+		if values := rsp.Header.Values("Accept-Ranges"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Accept-Ranges", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.AcceptRanges = &value
+		}
+		if values := rsp.Header.Values("Content-Length"); len(values) > 0 {
+			var value int64
+			if err := runtime.BindStyledParameterWithOptions("simple", "Content-Length", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: "int64"}); err != nil {
+				return nil, err
+			}
+			headers.ContentLength = &value
+		}
+		if values := rsp.Header.Values("Content-Range"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Content-Range", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ContentRange = &value
+		}
+		response.Headers206 = &headers
+	case rsp.StatusCode == 416:
+		var headers GetVersionPartContentResponse416Headers
+		if values := rsp.Header.Values("Content-Range"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Content-Range", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ContentRange = &value
+		}
+		response.Headers416 = &headers
 	}
 
 	return response, nil

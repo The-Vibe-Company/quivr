@@ -773,6 +773,17 @@
         }
       ]
     },
+    "CandidateTemporal": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Since Plugin API 0.28. The candidate's timeline anchor, in integer milliseconds, with start_ms <= end_ms.",
+      "required": ["unit", "start_ms", "end_ms"],
+      "properties": {
+        "unit": {"const": "milliseconds"},
+        "start_ms": {"type": "integer", "minimum": 0},
+        "end_ms": {"type": "integer", "minimum": 0}
+      }
+    },
     "Candidate": {
       "type": "object",
       "additionalProperties": false,
@@ -852,6 +863,9 @@
         "modality": {
           "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality",
           "description": "Since Plugin API 0.23. The modality of the candidate's segment."
+        },
+        "temporal": {
+          "$ref": "#/$defs/CandidateTemporal"
         },
         "explanation": {
           "type": "string",

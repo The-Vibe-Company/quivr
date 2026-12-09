@@ -297,7 +297,7 @@ Authorized immutable source Manifest plus separate live availability and relatio
 
 Operation `getVersionPartContent`. Requires `content:read`.
 
-Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses forbid shared caching and content sniffing. Allowlisted raster images and audio types are offered inline. A single byte range may be requested with Range; GET /v0/blobs/{blob_id} stays metadata-only.
 
 **Parameters**
 
@@ -313,7 +313,9 @@ Verified bytes of one Blob Part of a Record Version, or of an engine-owned deriv
 
 | Status | Body | Description |
 | --- | --- | --- |
-| `200` | `*/*` string (binary)<br><br>Header `ETag`: string. The quoted lower-case hex SHA-256 of the bytes.<br><br>Header `Cache-Control`: string. Always private, no-store.<br><br>Header `Content-Disposition`: string. inline for JPEG, PNG, WebP and GIF images; attachment otherwise.<br><br>Header `X-Content-Type-Options`: string. Always nosniff. | The verified bytes, in the media type recorded for the Blob or derivative. |
+| `200` | `*/*` string (binary)<br><br>Header `Accept-Ranges`: string. Always bytes.<br><br>Header `ETag`: string. The quoted lower-case hex SHA-256 of the bytes.<br><br>Header `Cache-Control`: string. Always private, no-store.<br><br>Header `Content-Disposition`: string. inline for JPEG, PNG, WebP, GIF, MP3, WAV, MP4 audio, Ogg audio, FLAC and WebM audio; attachment otherwise.<br><br>Header `X-Content-Type-Options`: string. Always nosniff. | The verified bytes, in the media type recorded for the Blob or derivative. |
+| `206` | `*/*` string (binary)<br><br>Header `Accept-Ranges`: string.<br><br>Header `Content-Range`: string. The inclusive byte offsets and total object size.<br><br>Header `Content-Length`: integer (int64). The byte count of the partial response. | The verified bytes of a single closed, open-ended or suffix byte range. |
+| `416` | Header `Content-Range`: string. The object size, formatted as bytes */size. | The single byte range is invalid or unsatisfiable. The response has no body. |
 | `304` |  | If-None-Match named the ETag of these bytes; no body. |
 | `4XX` | `application/json` [`Error`](#error) | Structured error. 400 malformed; 401 unauthenticated; 403 forbidden action; 404 absent or inaccessible; 429 throttled. A JSON 200 body is a Blob Part's own bytes, never an Error, so errors are declared by status class rather than as the default response. |
 | `5XX` | `application/json` [`Error`](#error) | Structured error. 503 temporary failure. |
@@ -11515,6 +11517,7 @@ One authorized segment hit. Rehydrate from canonical storage and recheck Organiz
 | `region` | [`ImageRegion`](#imageregion) |  |  |
 | `modality` | [`Modality`](#modality) |  |  |
 | `media` | [`SearchHitMedia`](#searchhitmedia) |  |  |
+| `temporal` | [`SearchHitTemporal`](#searchhittemporal) |  |  |
 | `explanation` | string |  | Why the retrieval plugin ranked this hit here, when it says so. Minimum length `1`. Maximum length `1024`. |
 
 Further rules (conditional requirements or combinations) are in the full schema below.
@@ -11609,6 +11612,8 @@ properties:
     $ref: '#/components/schemas/Modality'
   media:
     $ref: '#/components/schemas/SearchHitMedia'
+  temporal:
+    $ref: '#/components/schemas/SearchHitTemporal'
   explanation:
     type: string
     minLength: 1
@@ -11665,15 +11670,56 @@ description: What a passage addresses. A passage of an image region is image; on
 
 </details>
 
-### `SearchHitMedia`
+### `SearchHitTemporal`
 
-The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+The passage on the media timeline. The start and end may be equal for an instant.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `part_key` | string | yes | The image Blob Part of the hit's Version, the hit's own Part when it is one. Minimum length `1`. |
+| `unit` | string | yes | One of `milliseconds`. |
+| `start_ms` | integer (int64) | yes | Minimum `0`. |
+| `end_ms` | integer (int64) | yes | Minimum `0`. |
+
+<details>
+<summary>Full schema</summary>
+
+```yaml
+type: object
+additionalProperties: false
+description: The passage on the media timeline. The start and end may be equal for an instant.
+properties:
+  unit:
+    type: string
+    enum:
+      - milliseconds
+  start_ms:
+    type: integer
+    format: int64
+    minimum: 0
+  end_ms:
+    type: integer
+    format: int64
+    minimum: 0
+required:
+  - unit
+  - start_ms
+  - end_ms
+```
+
+</details>
+
+### `SearchHitMedia`
+
+The image or audio Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `part_key` | string | yes | The image or audio Blob Part of the hit's Version. Minimum length `1`. |
 | `media_type` | string | yes | Minimum length `1`. |
 | `blob_id` | string | yes | Minimum length `1`. |
+| `modality` | [`Modality`](#modality) |  |  |
+| `content_path` | string |  | Record-scoped path to the original audio content, subject to the Record's access checks. |
+| `duration_ms` | integer (int64) |  | Total audio duration in milliseconds, when known. Minimum `1`. |
 | `width` | integer |  | Pixel width the normalizer reported, when known. Minimum `1`. |
 | `height` | integer |  | Pixel height the normalizer reported, when known. Minimum `1`. |
 | `thumbnail_url` | string (uri) |  | Short-lived signed GET of the Part's thumbnail. Present only when the search set include_media and the Version has a thumbnail; minted after the hit's final access recheck. |
@@ -11691,13 +11737,23 @@ properties:
   part_key:
     type: string
     minLength: 1
-    description: The image Blob Part of the hit's Version, the hit's own Part when it is one.
+    description: The image or audio Blob Part of the hit's Version.
   media_type:
     type: string
     minLength: 1
   blob_id:
     type: string
     minLength: 1
+  modality:
+    $ref: '#/components/schemas/Modality'
+  content_path:
+    type: string
+    description: Record-scoped path to the original audio content, subject to the Record's access checks.
+  duration_ms:
+    type: integer
+    format: int64
+    minimum: 1
+    description: Total audio duration in milliseconds, when known.
   width:
     type: integer
     minimum: 1
@@ -11728,7 +11784,7 @@ else:
   not:
     required:
       - thumbnail_expires_at
-description: The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+description: The image or audio Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
 ```
 
 </details>

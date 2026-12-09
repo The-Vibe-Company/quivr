@@ -1272,6 +1272,15 @@ class SourceRange(Model):
 
 
 @dataclass(kw_only=True)
+class CandidateTemporal(Model):
+    "Since Plugin API 0.28. The candidate's timeline anchor, in integer milliseconds, with start_ms <= end_ms."
+
+    unit: Literal["milliseconds"] = "milliseconds"
+    start_ms: int
+    end_ms: int
+
+
+@dataclass(kw_only=True)
 class CommonMetadata(Model):
     "Optional source metadata available to every connector and normalizer."
 
@@ -1312,6 +1321,7 @@ class Candidate(Model):
     source_separator: str | None = None
     region: ImageRegion | None = None
     modality: Literal["text", "image", "video", "audio"] | None = None
+    temporal: CandidateTemporal | None = None
     explanation: str | None = None
     title: str | None = None
     common_metadata: CommonMetadata | None = None
@@ -1447,6 +1457,7 @@ __all__ = [
     "CandidateRequestFilter",
     "CandidateRequestKeywordMatch",
     "CandidateRequestProfile",
+    "CandidateTemporal",
     "CandidateThumbnail",
     "CommonMetadata",
     "ConnectorAPI",

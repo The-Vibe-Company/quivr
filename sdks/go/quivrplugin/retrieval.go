@@ -104,27 +104,35 @@ type KeywordMatch struct {
 	MinimumOrTokensMatch int    `json:"minimum_or_tokens_match,omitempty"`
 }
 
+// CandidateTemporal locates a candidate on the media timeline (Plugin API 0.28).
+type CandidateTemporal struct {
+	Unit    string `json:"unit"`
+	StartMS int64  `json:"start_ms"`
+	EndMS   int64  `json:"end_ms"`
+}
+
 // Candidate is a segment the core served: authorized, current, hydrated.
 type Candidate struct {
-	SegmentID       string          `json:"segment_id"`
-	RecordID        string          `json:"record_id"`
-	VersionID       string          `json:"version_id"`
-	PartKey         string          `json:"part_key"`
-	Text            string          `json:"text"`
-	Start           int             `json:"start"`
-	End             int             `json:"end"`
-	PassageText     string          `json:"passage_text,omitempty"`
-	SourceRanges    []SourceRange   `json:"source_ranges,omitempty"`
-	SourceSeparator string          `json:"source_separator,omitempty"`
-	Region          *ImageRegion    `json:"region,omitempty"`
-	Modality        string          `json:"modality,omitempty"`
-	Score           float64         `json:"score"`
-	Explanation     string          `json:"explanation,omitempty"`
-	Title           string          `json:"title,omitempty"`
-	CommonMetadata  *CommonMetadata `json:"common_metadata,omitempty"`
-	PassageOrdinal  *int            `json:"passage_ordinal,omitempty"`
-	TotalPassages   int             `json:"total_passages,omitempty"`
-	LeadPassage     string          `json:"lead_passage,omitempty"`
+	SegmentID       string             `json:"segment_id"`
+	RecordID        string             `json:"record_id"`
+	VersionID       string             `json:"version_id"`
+	PartKey         string             `json:"part_key"`
+	Text            string             `json:"text"`
+	Start           int                `json:"start"`
+	End             int                `json:"end"`
+	PassageText     string             `json:"passage_text,omitempty"`
+	SourceRanges    []SourceRange      `json:"source_ranges,omitempty"`
+	SourceSeparator string             `json:"source_separator,omitempty"`
+	Region          *ImageRegion       `json:"region,omitempty"`
+	Modality        string             `json:"modality,omitempty"`
+	Temporal        *CandidateTemporal `json:"temporal,omitempty"`
+	Score           float64            `json:"score"`
+	Explanation     string             `json:"explanation,omitempty"`
+	Title           string             `json:"title,omitempty"`
+	CommonMetadata  *CommonMetadata    `json:"common_metadata,omitempty"`
+	PassageOrdinal  *int               `json:"passage_ordinal,omitempty"`
+	TotalPassages   int                `json:"total_passages,omitempty"`
+	LeadPassage     string             `json:"lead_passage,omitempty"`
 	// Thumbnail is set only on an image candidate of a request that asked
 	// for thumbnails (Plugin API 0.24).
 	Thumbnail *CandidateThumbnail `json:"thumbnail,omitempty"`

@@ -1059,6 +1059,21 @@ func (e SearchHitSourceExcerptsCoordinateSystem) Valid() bool {
 	}
 }
 
+// Defines values for SearchHitTemporalUnit.
+const (
+	Milliseconds SearchHitTemporalUnit = "milliseconds"
+)
+
+// Valid indicates whether the value is a known member of the SearchHitTemporalUnit enum.
+func (e SearchHitTemporalUnit) Valid() bool {
+	switch e {
+	case Milliseconds:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SearchProfileDescriptionProviderKind.
 const (
 	SearchProfileDescriptionProviderKindEngine SearchProfileDescriptionProviderKind = "engine"
@@ -3360,7 +3375,7 @@ type SearchHit struct {
 	// Explanation Why the retrieval plugin ranked this hit here, when it says so.
 	Explanation *string `json:"explanation,omitempty"`
 
-	// Media The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+	// Media The image or audio Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
 	Media *SearchHitMedia `json:"media,omitempty"`
 
 	// Modality What a passage addresses. A passage of an image region is image; one recorded before modalities existed is text unless it has a region.
@@ -3386,6 +3401,9 @@ type SearchHit struct {
 		Text             string                                  `json:"text"`
 	} `json:"source_excerpts,omitempty"`
 
+	// Temporal The passage on the media timeline. The start and end may be equal for an instant.
+	Temporal *SearchHitTemporal `json:"temporal,omitempty"`
+
 	// Title The title of the hit's Version, when available.
 	Title         *string `json:"title,omitempty"`
 	VectorSpaceId *string `json:"vector_space_id,omitempty"`
@@ -3395,15 +3413,24 @@ type SearchHit struct {
 // SearchHitSourceExcerptsCoordinateSystem defines model for SearchHit.SourceExcerpts.CoordinateSystem.
 type SearchHitSourceExcerptsCoordinateSystem string
 
-// SearchHitMedia The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+// SearchHitMedia The image or audio Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
 type SearchHitMedia struct {
 	BlobId string `json:"blob_id"`
+
+	// ContentPath Record-scoped path to the original audio content, subject to the Record's access checks.
+	ContentPath *string `json:"content_path,omitempty"`
+
+	// DurationMs Total audio duration in milliseconds, when known.
+	DurationMs *int64 `json:"duration_ms,omitempty"`
 
 	// Height Pixel height the normalizer reported, when known.
 	Height    *int   `json:"height,omitempty"`
 	MediaType string `json:"media_type"`
 
-	// PartKey The image Blob Part of the hit's Version, the hit's own Part when it is one.
+	// Modality What a passage addresses. A passage of an image region is image; one recorded before modalities existed is text unless it has a region.
+	Modality *Modality `json:"modality,omitempty"`
+
+	// PartKey The image or audio Blob Part of the hit's Version.
 	PartKey string `json:"part_key"`
 
 	// ThumbnailExpiresAt When thumbnail_url stops working. Present exactly when thumbnail_url is.
@@ -3415,6 +3442,16 @@ type SearchHitMedia struct {
 	// Width Pixel width the normalizer reported, when known.
 	Width *int `json:"width,omitempty"`
 }
+
+// SearchHitTemporal The passage on the media timeline. The start and end may be equal for an instant.
+type SearchHitTemporal struct {
+	EndMs   int64                 `json:"end_ms"`
+	StartMs int64                 `json:"start_ms"`
+	Unit    SearchHitTemporalUnit `json:"unit"`
+}
+
+// SearchHitTemporalUnit defines model for SearchHitTemporal.Unit.
+type SearchHitTemporalUnit string
 
 // SearchPhases Milliseconds a search spent in each phase. routing_ms authorizes the request and routes it to projection generations; coverage_ms reads the vector spaces and their coverage; plugin_rounds_ms waits for the retrieval plugin's rounds; query_encoding_ms encodes the query with the plugin that owns each vector space, 0 when no candidate request needs a vector; index_query_ms queries the index; hydration_ms rechecks and reads candidates from canonical storage. The phases do not add up to elapsed_ms, which also counts the engine's own work between them.
 type SearchPhases struct {
@@ -10842,6 +10879,7 @@ func (response GetVersionPartContentResponseFunc) VisitGetVersionPartContentResp
 }
 
 type GetVersionPartContent200ResponseHeaders struct {
+	AcceptRanges        *string
 	CacheControl        *string
 	ContentDisposition  *string
 	ETag                *string
@@ -10860,6 +10898,9 @@ func (response GetVersionPartContent200AsteriskResponse) VisitGetVersionPartCont
 	w.Header().Set("Content-Type", response.ContentType)
 	if response.ContentLength != 0 {
 		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	if response.Headers.AcceptRanges != nil {
+		w.Header().Set("Accept-Ranges", fmt.Sprint(*response.Headers.AcceptRanges))
 	}
 	if response.Headers.CacheControl != nil {
 		w.Header().Set("Cache-Control", fmt.Sprint(*response.Headers.CacheControl))
@@ -10882,11 +10923,64 @@ func (response GetVersionPartContent200AsteriskResponse) VisitGetVersionPartCont
 	return err
 }
 
+type GetVersionPartContent206ResponseHeaders struct {
+	AcceptRanges  *string
+	ContentLength *int64
+	ContentRange  *string
+}
+
+type GetVersionPartContent206AsteriskResponse struct {
+	Body          io.Reader
+	Headers       GetVersionPartContent206ResponseHeaders
+	ContentType   string
+	ContentLength int64
+}
+
+func (response GetVersionPartContent206AsteriskResponse) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", response.ContentType)
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	if response.Headers.AcceptRanges != nil {
+		w.Header().Set("Accept-Ranges", fmt.Sprint(*response.Headers.AcceptRanges))
+	}
+	if response.Headers.ContentLength != nil {
+		w.Header().Set("Content-Length", fmt.Sprint(*response.Headers.ContentLength))
+	}
+	if response.Headers.ContentRange != nil {
+		w.Header().Set("Content-Range", fmt.Sprint(*response.Headers.ContentRange))
+	}
+	w.WriteHeader(206)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	_, err := io.Copy(w, response.Body)
+	return err
+}
+
 type GetVersionPartContent304Response struct {
 }
 
 func (response GetVersionPartContent304Response) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
 	w.WriteHeader(304)
+	return nil
+}
+
+type GetVersionPartContent416ResponseHeaders struct {
+	ContentRange *string
+}
+
+type GetVersionPartContent416Response struct {
+	Headers GetVersionPartContent416ResponseHeaders
+}
+
+func (response GetVersionPartContent416Response) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+	if response.Headers.ContentRange != nil {
+		w.Header().Set("Content-Range", fmt.Sprint(*response.Headers.ContentRange))
+	}
+	w.WriteHeader(416)
 	return nil
 }
 

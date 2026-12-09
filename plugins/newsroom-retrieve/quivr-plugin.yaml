@@ -3,7 +3,7 @@ version: 0.5.0
 description: Editorial hybrid retrieval for text, text-to-image search using visual vectors and caption BM25, image-to-image similarity, and optional text cross-encoder reranking.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
-  plugin_api: ">=0.27.0 <0.28.0"
+  plugin_api: ">=0.28.0 <0.29.0"
 contributions:
   retrieval:
     profiles:

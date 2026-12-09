@@ -204,8 +204,8 @@ func validBlobAnchors(region *ImageRegion, temporal *TemporalAnchor, modality st
 	return modality == ModalityVideo || modality == ModalityAudio && region == nil
 }
 
-// validTextAnchors checks a segment on a text Part: no spatial or temporal
-// anchor, and no modality but text.
+// validTextAnchors allows a timeline on a text Part. An explicit audio
+// modality requires a valid temporal anchor.
 func validTextAnchors(region *ImageRegion, temporal *TemporalAnchor, modality string) bool {
 	return region == nil && (temporal == nil || temporal.Valid()) &&
 		(modality == "" || modality == ModalityText || modality == ModalityAudio && temporal != nil)

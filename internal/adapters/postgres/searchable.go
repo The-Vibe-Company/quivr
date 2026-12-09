@@ -874,17 +874,18 @@ const hydrateMediaPartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.widt
  CASE WHEN (c.extensions_blob_id IS NOT NULL OR c.transcript IS NOT NULL) AND c.start_offset<c.end_offset THEN
   first_value(CASE WHEN lower(bp.media_type) LIKE 'audio/%' THEN
    jsonb_build_object('PartKey',bp.part_key,'MediaType',bp.media_type,'BlobID',bp.blob_id,'Modality','audio') END)
-  OVER (ORDER BY lower(bp.media_type) NOT LIKE 'audio/%',bp.part_key<>c.part_key,bp.part_key)
+  OVER (ORDER BY lower(bp.media_type) NOT LIKE 'audio/%',bp.part_key<>c.part_key,bp.role<>'source',bp.part_key)
  END AS transcript_audio
  FROM (SELECT bp.organization,bp.version_id FROM version_blob_parts bp
   WHERE NOT c.lead AND (bp.organization,bp.version_id)>=(c.organization,c.version_id)
   ORDER BY bp.organization,bp.version_id LIMIT 1) present
- CROSS JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
+ CROSS JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height,bp.role FROM version_blob_parts bp
   WHERE (bp.organization,bp.version_id)>=(present.organization,present.version_id)
   ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES) bp
  WHERE (present.organization,present.version_id)=(c.organization,c.version_id) AND (lower(bp.media_type) LIKE 'image/%' OR lower(bp.media_type) LIKE 'audio/%')
  ORDER BY bp.part_key<>c.part_key,
- (lower(bp.media_type) LIKE 'audio/%')<>(c.modality='audio'),bp.part_key LIMIT 1`
+ (lower(bp.media_type) LIKE 'audio/%')<>(c.modality='audio'),
+ lower(bp.media_type) LIKE 'audio/%' AND bp.role<>'source',bp.part_key LIMIT 1`
 
 const hydrateMediaFieldsSQL = `coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,''),CASE WHEN bp.modality='audio' THEN 'audio' ELSE '' END`
 
@@ -1113,6 +1114,11 @@ func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scop
 var hotHydrateHeadSQL = hydrationLookupsSQL(false, true) + `, hits AS MATERIALIZED (
  SELECT c.*,false AS lead,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
+// Read compacted extensions on an audio hit even if display metadata was
+// supplied. Audio source MIME can stand in for missing playback Part facts.
+const hotHydrateAudioExtensionSQL = `(bp.modality='audio' OR bp.transcript_audio IS NOT NULL
+ OR (c.start_offset<c.end_offset AND lower(c.source_media_type) LIKE 'audio/%'))`
+
 var hotHydrateTailSQL = `
 ), image_leads AS MATERIALIZED (
  SELECT req.organization,req.version_id,req.segmentation_id,NOT EXISTS (
@@ -1133,7 +1139,7 @@ SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.vers
     'Width',coalesce(bp.width,0),'Height',coalesce(bp.height,0),'ThumbnailObjectKey',coalesce(td.object_key,''))
  END,
  ` + hydrateTranscriptAudioSQL + `,
- CASE WHEN (bp.modality='audio' OR bp.transcript_audio IS NOT NULL) AND c.extensions_blob_id IS NOT NULL THEN
+ CASE WHEN ` + hotHydrateAudioExtensionSQL + ` AND c.extensions_blob_id IS NOT NULL THEN
   jsonb_build_object('key',xb.object_key,'sha256',xb.sha256,'size',xb.byte_length)
  END,
  coalesce(e.id,''),coalesce(e.space_id,''),
@@ -1146,7 +1152,7 @@ LEFT JOIN LATERAL (` + hydrateMediaPartSQL + `) bp ON true
 ` + hydrateThumbnailSQL + `
 LEFT JOIN LATERAL (
  SELECT object_key,sha256,byte_length FROM content_blobs xb
- WHERE (bp.modality='audio' OR bp.transcript_audio IS NOT NULL)
+ WHERE ` + hotHydrateAudioExtensionSQL + `
   AND (xb.organization,xb.blob_id)=(c.organization,c.extensions_blob_id) OFFSET 0
 ) xb ON true
 LEFT JOIN image_leads il ON (il.organization,il.version_id,il.segmentation_id)=(c.organization,c.version_id,c.segmentation_id)

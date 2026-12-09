@@ -98,6 +98,14 @@ func (b *imageSearchBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []co
 			Segment: content.Segment{ID: c.SegmentID, PartKey: "photo", Derivation: content.SegmentDerivation{
 				Modality: content.ModalityImage, Region: &content.ImageRegion{CoordinateSystem: "normalized_bbox", Width: 1, Height: 1}}},
 		}}
+		if b.display.Media != nil {
+			located := out[i]
+			located.Media = b.display.Media
+			located.Segment = b.display.Segment
+			located.Segment.ID = c.SegmentID
+			located.VerifiedText = true
+			out[i] = located
+		}
 	}
 	return out, nil
 }
@@ -199,6 +207,29 @@ func TestSearchImageQueryWireContract(t *testing.T) {
 	media = hit["media"].(map[string]any)
 	if _, signed := media["thumbnail_url"]; signed || media["blob_id"] != "blob-photo" {
 		t.Fatalf("media without include_media = %v", media)
+	}
+
+	// A text query can find a timestamped transcript. The media handle
+	// addresses the audio Part, independently of the transcript's Part key.
+	duration := int64(9000)
+	baseline.display = content.Hydrated{
+		Media: &content.HitMedia{PartKey: "audio take", MediaType: "audio/mpeg", BlobID: "blob-audio", Modality: "audio", DurationMS: &duration},
+		Segment: content.Segment{PartKey: "body", Derivation: content.SegmentDerivation{
+			Temporal: &content.TemporalAnchor{Unit: "milliseconds", StartMS: 0, EndMS: 450}}},
+	}
+	status, body = post(`{"query":"harbour","corpus_ids":["corpus_a"],"filter":{"modalities":["audio"]}}`)
+	if status != 200 || !reflect.DeepEqual(s.query.Modalities, []string{"audio"}) {
+		t.Fatalf("audio search: HTTP %d, filter %v, response %v", status, s.query.Modalities, body)
+	}
+	hit = body["items"].([]any)[0].(map[string]any)
+	if got, want := hit["temporal"], (map[string]any{"unit": "milliseconds", "start_ms": float64(0), "end_ms": float64(450)}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("audio temporal = %v, want %v", got, want)
+	}
+	if got, want := hit["media"], (map[string]any{
+		"blob_id": "blob-audio", "part_key": "audio take", "media_type": "audio/mpeg", "modality": "audio", "duration_ms": float64(9000),
+		"content_path": "/v0/records/record-image/versions/version-image/parts/audio%20take/content",
+	}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("audio media = %v, want %v", got, want)
 	}
 
 	for _, tc := range []struct{ body, code string }{
