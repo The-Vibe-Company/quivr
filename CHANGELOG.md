@@ -1,5 +1,43 @@
 # Changelog
 
+## [2.25.0](https://github.com/The-Vibe-Company/quivr/compare/v2.24.2...v2.25.0) (2026-12-09)
+
+
+### Features
+
+* **audio:** break transcript paragraphs on speaker turns and pause gaps ([#4443](https://github.com/The-Vibe-Company/quivr/issues/4443)) ([df19f8e](https://github.com/The-Vibe-Company/quivr/commit/df19f8eb1f48c0a9ac22df83352faf9532b8f92c))
+
+
+### Bug Fixes
+
+* **bff:** decouple cachedImageTotal abort and parallelize capped warmCaptions ([#4440](https://github.com/The-Vibe-Company/quivr/issues/4440)) ([5222fcb](https://github.com/The-Vibe-Company/quivr/commit/5222fcbad0f8e55e74fc04669463251848f17a22))
+* **bff:** harden admin and alerts handlers and eliminate sequential fan-out ([#4452](https://github.com/The-Vibe-Company/quivr/issues/4452)) ([384a444](https://github.com/The-Vibe-Company/quivr/commit/384a444c6201b57c5002b16d575dc8193b4aacbc))
+
+
+### Performance Improvements
+
+* **backfill:** batch derivation prefetch, covered embeddings, and lexical publish ([#4447](https://github.com/The-Vibe-Company/quivr/issues/4447)) ([cea6bbb](https://github.com/The-Vibe-Company/quivr/commit/cea6bbbf3380e5573c2ee8339ca94bdcc2dc2a9f))
+* **bff:** batch catalog title reads, list sparse days once, O(N) feed eviction ([#4432](https://github.com/The-Vibe-Company/quivr/issues/4432)) ([48b910d](https://github.com/The-Vibe-Company/quivr/commit/48b910de01afbcdeec953709c61bfd0a91821743))
+* **bff:** batch listApart merge reads in one lookup and cache the ?modality= fallback ([#4430](https://github.com/The-Vibe-Company/quivr/issues/4430)) ([ee08d52](https://github.com/The-Vibe-Company/quivr/commit/ee08d52c351c193c3faa323ce77752417b2caf62))
+* **bff:** deduplicate thumbnails, cache connector kinds, and share catalog reads ([#4450](https://github.com/The-Vibe-Company/quivr/issues/4450)) ([fae351f](https://github.com/The-Vibe-Company/quivr/commit/fae351fa4d0f3907511a10f06f991e9e75a24768))
+* **ci:** catalog each image once and overlap batch scans ([#4429](https://github.com/The-Vibe-Company/quivr/issues/4429)) ([16e4198](https://github.com/The-Vibe-Company/quivr/commit/16e41980842ded29811c090072c0f0ca7a0b67a0))
+* **ci:** overlap stack startup and retry Compose pulls ([#4433](https://github.com/The-Vibe-Company/quivr/issues/4433)) ([0465552](https://github.com/The-Vibe-Company/quivr/commit/0465552c66c040b8d40eca81ec01a1f7170ea8d0))
+* **ci:** shorten verification setup and parallelize Go scans ([#4431](https://github.com/The-Vibe-Company/quivr/issues/4431)) ([64d10a7](https://github.com/The-Vibe-Company/quivr/commit/64d10a79d62cd905c9a40f2c4cb4dc82b53a763f))
+* **ingestion:** batch first-revision acceptance ([#4439](https://github.com/The-Vibe-Company/quivr/issues/4439)) ([9622265](https://github.com/The-Vibe-Company/quivr/commit/962226533eb2798de50321533cd352999059230f))
+* **modal:** add opt-in torch.compile and Inductor cache for EmbeddingGemma-2 ([#4441](https://github.com/The-Vibe-Company/quivr/issues/4441)) ([334fd42](https://github.com/The-Vibe-Company/quivr/commit/334fd42c285ecf82ceedd632d7bdabd8bb2c9ef5))
+* **plugins:** cache engine signing key rings ([#4437](https://github.com/The-Vibe-Company/quivr/issues/4437)) ([7d3040e](https://github.com/The-Vibe-Company/quivr/commit/7d3040e889ecefa3c4cd3538b4041b68c7d741c6))
+* **plugins:** encode requests once and batch blob lookups ([#4438](https://github.com/The-Vibe-Company/quivr/issues/4438)) ([e250aac](https://github.com/The-Vibe-Company/quivr/commit/e250aace65e5f92f3e90b5b5db377baf0c26fb9a))
+* **plugins:** parallelize S3 GetObject and reuse storage client in object-storage-prefix ([#4451](https://github.com/The-Vibe-Company/quivr/issues/4451)) ([0c801dd](https://github.com/The-Vibe-Company/quivr/commit/0c801dd4abf93e99ff5916fc64422098d68d02e3))
+* **plugins:** parallelize striped Catmull-Rom downscaling in image-metadata ([#4448](https://github.com/The-Vibe-Company/quivr/issues/4448)) ([5312ae1](https://github.com/The-Vibe-Company/quivr/commit/5312ae1a27b001d3719837abd73a093366eafdfd))
+* **plugins:** pool HTTP client, cache info, and linearize core-ingest windowing ([#4442](https://github.com/The-Vibe-Company/quivr/issues/4442)) ([828d0fa](https://github.com/The-Vibe-Company/quivr/commit/828d0fab5807a5f40b2c00369cd5f2cc95f946a3))
+* **postgres:** batch routing scan, recovery, and serving projection queries ([#4449](https://github.com/The-Vibe-Company/quivr/issues/4449)) ([273a4de](https://github.com/The-Vibe-Company/quivr/commit/273a4de84c84763c7a917bf9c8838fd4413648b1))
+* **sdk-go:** cache schemas and signing rings, decode once, and pool blob reads ([#4453](https://github.com/The-Vibe-Company/quivr/issues/4453)) ([72c7e17](https://github.com/The-Vibe-Company/quivr/commit/72c7e17fc480b0a8344aba8d27f92e40ad878b32))
+* **sdk-python:** elide vector schema traversal, encode once, and pool blob client ([#4446](https://github.com/The-Vibe-Company/quivr/issues/4446)) ([ea1de37](https://github.com/The-Vibe-Company/quivr/commit/ea1de37aaf86c75b5879df4d60c230d376b8f653))
+* **telemetry:** aggregate counters atomically and linearize scrapes ([#4435](https://github.com/The-Vibe-Company/quivr/issues/4435)) ([215e264](https://github.com/The-Vibe-Company/quivr/commit/215e26470e6903995d1166b407bdd01df44a2a69))
+* **weaviate:** batch stale enriched deletes and narrow anchor reads ([#4445](https://github.com/The-Vibe-Company/quivr/issues/4445)) ([1fd8e0a](https://github.com/The-Vibe-Company/quivr/commit/1fd8e0af42ba89f72d976d07cc7d98c60c83918f))
+* **web:** memoize feed pipelines, attach keydown once, cache reader versions ([#4436](https://github.com/The-Vibe-Company/quivr/issues/4436)) ([baa1699](https://github.com/The-Vibe-Company/quivr/commit/baa169937d9a7d8a0950c234fb62ead2d9e5d2e6))
+* **web:** optimize AudioPlayer controls, PhotoGrid renders, and ImageLightbox pre-warming ([#4454](https://github.com/The-Vibe-Company/quivr/issues/4454)) ([3f3406a](https://github.com/The-Vibe-Company/quivr/commit/3f3406a35b81608e2c540c59592dd311af3618a9))
+
 ## [2.24.2](https://github.com/The-Vibe-Company/quivr/compare/v2.24.1...v2.24.2) (2026-12-09)
 
 
