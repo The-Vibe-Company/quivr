@@ -62,6 +62,9 @@ const corpora = demoCorpora({
     for (const [key, entry] of thumbnails) {
       if (dropped.has(entry.corpusId)) evictThumbnail(key);
     }
+    for (const [key, entry] of previews) {
+      if (dropped.has(entry.corpusId)) evictPreview(key, entry);
+    }
     explorer.dropCorpora(dropped);
     images.dropCorpora(dropped);
     for (const id of ids) {
@@ -414,6 +417,200 @@ function rememberThumbnail(key, head, bytes, upstreamTag, corpusId) {
   while (thumbnailBytes > MAX_THUMBNAIL_CACHE_BYTES || thumbnails.size > MAX_THUMBNAILS) {
     evictThumbnail(thumbnails.keys().next().value);
   }
+}
+// Image previews: the photo viewer and the cards ask for the same immutable
+// (record, version, part) many times at once. A strict byte LRU keeps the
+// bytes; every use is still revalidated by the engine (withdrawal, quarantine,
+// finer authorization) and concurrent uses share one engine request. Entries
+// are scoped by the facade's engine principal and the record's corpus, which
+// the corpus gate rechecks before each use; dropped corpora are evicted.
+const MAX_PREVIEW_CACHE_BYTES = 32 << 20;
+const MAX_PREVIEW_BYTES = 256 << 10;
+const MAX_PREVIEWS = 1024;
+// Tests only may shorten the five minutes a preview is kept, never lengthen them.
+const PREVIEW_TTL_MS = Math.min(Number(process.env.DEMO_PREVIEW_TTL_MS) || Infinity, 5 * 60_000);
+const PREVIEW_PRINCIPAL = createHash("sha256").update(`quivr-demo-preview:${key}`).digest("base64url").slice(0, 16);
+const previews = new Map();
+const previewFlights = new Map();
+let previewBytes = 0;
+
+function evictPreview(key, entry) {
+  const current = previews.get(key);
+  if (!current || (entry && current !== entry)) return;
+  previewBytes -= current.bytes.length;
+  previews.delete(key);
+}
+
+function cachedPreview(key) {
+  const entry = previews.get(key);
+  if (entry && Date.now() >= entry.until) {
+    evictPreview(key, entry);
+    return undefined;
+  }
+  return entry;
+}
+
+function rememberPreview(key, entry) {
+  evictPreview(key);
+  if (entry.bytes.length > MAX_PREVIEW_BYTES) return;
+  previews.set(key, entry);
+  previewBytes += entry.bytes.length;
+  while (previewBytes > MAX_PREVIEW_CACHE_BYTES || previews.size > MAX_PREVIEWS) {
+    evictPreview(previews.keys().next().value);
+  }
+}
+
+// Share one in-flight `start(signal)` among concurrent callers of `key`. A
+// caller leaving rejects only its own wait; the shared work is aborted once
+// every caller has left before it settled.
+function joinFlight(flights, key, start, signal) {
+  signal?.throwIfAborted();
+  let entry = flights.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    entry = { controller, waiters: 0, done: false, promise: null };
+    flights.set(key, entry);
+    const current = entry;
+    entry.promise = (async () => {
+      try {
+        return await start(controller.signal);
+      } finally {
+        current.done = true;
+        if (flights.get(key) === current) flights.delete(key);
+      }
+    })();
+    entry.promise.catch(() => {});
+  }
+  entry.waiters++;
+  let settled = false;
+  let rejectWaiter;
+  const release = (abortReason) => {
+    if (settled) return;
+    settled = true;
+    if (signal) signal.removeEventListener("abort", onAbort);
+    entry.waiters--;
+    if (entry.waiters === 0 && abortReason !== undefined && !entry.done) {
+      entry.controller.abort(abortReason);
+    }
+  };
+  const onAbort = () => {
+    const reason = signal.reason;
+    release(reason);
+    rejectWaiter(reason);
+  };
+  return new Promise((resolve, reject) => {
+    rejectWaiter = reject;
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    entry.promise.then(
+      (value) => {
+        if (settled) return;
+        release();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        release();
+        reject(error);
+      },
+    );
+  });
+}
+
+// The safe headers of part content the engine answered.
+function partContentHead(upstreamRes) {
+  const rawType = (upstreamRes.headers.get("content-type") || "").trim();
+  const mediaType = rawType.split(";", 1)[0].trim().toLowerCase();
+  const contentType = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mediaType)
+    ? mediaType
+    : "application/octet-stream";
+  const head = {
+    "Content-Type": contentType,
+    "Content-Disposition": SAFE_INLINE_IMAGES.has(contentType) || SAFE_INLINE_AUDIO.has(contentType)
+      ? "inline"
+      : "attachment",
+    "Cache-Control": PART_CONTENT_CACHE_CONTROL,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": CONTENT_CSP,
+  };
+  const etag = upstreamRes.headers.get("etag");
+  if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
+  const rawLength = upstreamRes.headers.get("content-length");
+  const length = rawLength && /^\d+$/.test(rawLength) && !upstreamRes.headers.get("content-encoding")
+    ? rawLength
+    : undefined;
+  if (length) head["Content-Length"] = length;
+  if (/^bytes$/i.test((upstreamRes.headers.get("accept-ranges") || "").trim()))
+    head["Accept-Ranges"] = "bytes";
+  return { head, contentType, etag, length };
+}
+
+// One engine read of an image preview, shared by the requests waiting on it.
+// It settles to `{ entry }` (bytes the engine has just confirmed, cached when
+// within the caps) or `{ response }`: an engine answer that is not a cacheable
+// image (its body, if any, streams to the first request that claims it; any
+// other request reads the engine again on its own).
+async function readPreview(cacheKey, upstreamPath, corpusId, signal) {
+  const cached = cachedPreview(cacheKey);
+  const upstreamRes = await upstreamStream(upstreamPath, { ifNoneMatch: cached?.upstreamTag, signal });
+  if (upstreamRes.status === 304 && cached) {
+    await upstreamRes.body?.cancel();
+    if (previews.get(cacheKey) === cached) {
+      previews.delete(cacheKey);
+      previews.set(cacheKey, cached);
+    }
+    return { entry: cached };
+  }
+  if (upstreamRes.status !== 200 || !upstreamRes.body) {
+    await upstreamRes.body?.cancel();
+    if (upstreamRes.status === 404 || upstreamRes.status === 403) evictPreview(cacheKey);
+    return { response: { status: upstreamRes.status, headers: upstreamRes.headers, body: null } };
+  }
+  const { head, contentType, etag, length } = partContentHead(upstreamRes);
+  const passthrough = (body) => {
+    const result = { response: { status: 200, headers: upstreamRes.headers, body }, claimable: true };
+    // Nobody left to stream it: give the engine's connection back.
+    setImmediate(() => {
+      if (result.claimable) body.cancel().catch(() => {});
+    });
+    return result;
+  };
+  if (!etag || !SAFE_INLINE_IMAGES.has(contentType) || (length && Number(length) > MAX_PREVIEW_BYTES))
+    return passthrough(upstreamRes.body);
+  const reader = upstreamRes.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.byteLength;
+    if (size > MAX_PREVIEW_BYTES) {
+      // Larger than its length said, or than the cap: stream it as read.
+      return passthrough(new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+        },
+        async pull(controller) {
+          const next = await reader.read();
+          if (next.done) controller.close();
+          else controller.enqueue(next.value);
+        },
+        cancel(reason) {
+          return reader.cancel(reason);
+        },
+      }));
+    }
+  }
+  const bytes = Buffer.concat(chunks, size);
+  const entry = {
+    head: { ...head, "Content-Length": String(bytes.length) },
+    bytes,
+    upstreamTag: etag,
+    corpusId,
+    until: Date.now() + PREVIEW_TTL_MS,
+  };
+  if (!signal.aborted) rememberPreview(cacheKey, entry);
+  return { entry };
 }
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
 const UPLOAD_IMAGE_TYPES = new Set([
@@ -1016,62 +1213,14 @@ async function seedRecordCorpora(items, signal) {
   }
 }
 
-async function fetchRecordCorpus(id, signal) {
-  signal?.throwIfAborted();
-  let entry = recordAuthInFlight.get(id);
-  if (!entry) {
-    const controller = new AbortController();
-    entry = { controller, waiters: 0, done: false, promise: null };
-    recordAuthInFlight.set(id, entry);
-    entry.promise = (async () => {
-      try {
-        return await upstream(
-          `/v0/records/${encodeURIComponent(id)}`,
-          "GET",
-          undefined,
-          8000,
-          controller.signal,
-        );
-      } finally {
-        entry.done = true;
-        if (recordAuthInFlight.get(id) === entry) recordAuthInFlight.delete(id);
-      }
-    })();
-    entry.promise.catch(() => {});
-  }
-  entry.waiters++;
-  let settled = false;
-  let rejectWaiter;
-  const release = (abortReason) => {
-    if (settled) return;
-    settled = true;
-    if (signal) signal.removeEventListener("abort", onAbort);
-    entry.waiters--;
-    if (entry.waiters === 0 && abortReason !== undefined && !entry.done) {
-      entry.controller.abort(abortReason);
-    }
-  };
-  const onAbort = () => {
-    const reason = signal.reason;
-    release(reason);
-    rejectWaiter(reason);
-  };
-  return new Promise((resolve, reject) => {
-    rejectWaiter = reject;
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
-    entry.promise.then(
-      (value) => {
-        if (settled) return;
-        release();
-        resolve(value);
-      },
-      (error) => {
-        if (settled) return;
-        release();
-        reject(error);
-      },
-    );
-  });
+function fetchRecordCorpus(id, signal) {
+  return joinFlight(recordAuthInFlight, id, (shared) => upstream(
+    `/v0/records/${encodeURIComponent(id)}`,
+    "GET",
+    undefined,
+    8000,
+    shared,
+  ), signal);
 }
 
 async function authorizeRecordCorpus(id, signal) {
@@ -1473,7 +1622,42 @@ async function handle(req, res) {
         const range = variant === "original" && SINGLE_BYTE_RANGE.test(rawRange) ? rawRange : undefined;
         // The bytes are immutable, but the engine still checks withdrawal,
         // version quarantine and finer-grained authorization before its 304.
-        const upstreamRes = await upstreamStream(upstreamPath, {
+        let upstreamRes;
+        // A preview without Range is read once for every request waiting on
+        // it, and its bytes come from the preview cache once the engine
+        // confirms them. Ranges, originals and thumbnails read on their own.
+        if (variant === "preview" && req.headers.range === undefined) {
+          const previewKey = JSON.stringify([PREVIEW_PRINCIPAL, authorized.corpusId, recordId, versionId, partKey, variant]);
+          const shared = await joinFlight(
+            previewFlights,
+            previewKey,
+            (flight) => readPreview(previewKey, upstreamPath, authorized.corpusId, AbortSignal.any([flight, scope])),
+            signal,
+          );
+          if (shared.entry) {
+            if (scope.aborted) throw fail(404, "Document introuvable.");
+            const { head } = shared.entry;
+            if (ifNoneMatch?.trim() === "*" || fresh(req, head.ETag)) {
+              res.writeHead(304, {
+                "Cache-Control": PART_CONTENT_CACHE_CONTROL,
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": CONTENT_CSP,
+                ETag: head.ETag,
+              });
+              res.end();
+              return;
+            }
+            res.writeHead(200, head);
+            res.end(shared.entry.bytes);
+            return;
+          }
+          if (!("claimable" in shared)) upstreamRes = shared.response;
+          else if (shared.claimable) {
+            shared.claimable = false;
+            upstreamRes = shared.response;
+          }
+        }
+        upstreamRes ??= await upstreamStream(upstreamPath, {
           ifNoneMatch: cached?.upstreamTag ?? ifNoneMatch,
           range,
           signal,
@@ -1542,33 +1726,7 @@ async function handle(req, res) {
           await upstreamRes.body?.cancel();
           throw fail(404, "Document introuvable.");
         }
-        const rawType = (upstreamRes.headers.get("content-type") || "").trim();
-        const mediaType = rawType.split(";", 1)[0].trim().toLowerCase();
-        const contentType = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(
-          mediaType,
-        )
-          ? mediaType
-          : "application/octet-stream";
-        const head = {
-          "Content-Type": contentType,
-          "Content-Disposition": SAFE_INLINE_IMAGES.has(contentType) || SAFE_INLINE_AUDIO.has(contentType)
-            ? "inline"
-            : "attachment",
-          "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-          "X-Content-Type-Options": "nosniff",
-          "Content-Security-Policy": CONTENT_CSP,
-        };
-        const etag = upstreamRes.headers.get("etag");
-        if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
-        const length = upstreamRes.headers.get("content-length");
-        if (
-          length &&
-          /^\d+$/.test(length) &&
-          !upstreamRes.headers.get("content-encoding")
-        )
-          head["Content-Length"] = length;
-        if (/^bytes$/i.test((upstreamRes.headers.get("accept-ranges") || "").trim()))
-          head["Accept-Ranges"] = "bytes";
+        const { head, contentType, etag, length } = partContentHead(upstreamRes);
         if (partial) head["Content-Range"] = contentRange;
         res.writeHead(partial ? 206 : 200, head);
         if (!upstreamRes.body) {
