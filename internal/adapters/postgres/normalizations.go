@@ -77,10 +77,12 @@ func (s NormalizationStore) SaveNormalized(ctx context.Context, org, versionID s
 	}
 	candidate := n
 	var blob content.Blob
+	var raw []byte
 	compact := s.Blobs != nil && !s.RetainImportAuditDetail
 	if compact {
 		candidate = compactNormalization(n)
-		raw, err := json.Marshal(candidate)
+		var err error
+		raw, err = json.Marshal(candidate)
 		if err != nil {
 			return content.Normalized{}, err
 		}
@@ -89,8 +91,12 @@ func (s NormalizationStore) SaveNormalized(ctx context.Context, org, versionID s
 			return content.Normalized{}, err
 		}
 	}
-	if err := s.saveNormalized(ctx, org, versionID, candidate, blob, compact); err != nil {
+	inserted, err := s.saveNormalized(ctx, org, versionID, candidate, blob, compact)
+	if err != nil {
 		return content.Normalized{}, err
+	}
+	if inserted {
+		return insertedNormalization(n.Media, candidate, compact, raw)
 	}
 	stored, found, err := s.Normalized(ctx, org, versionID)
 	if err == nil && !found {
@@ -99,14 +105,58 @@ func (s NormalizationStore) SaveNormalized(ctx context.Context, org, versionID s
 	return stored, err
 }
 
-func (s NormalizationStore) saveNormalized(ctx context.Context, org, versionID string, n content.Normalized, blob content.Blob, compact bool) error {
+// insertedNormalization reconstructs the outcome a later read of the just
+// inserted row would return, so the first write never needs a second SELECT or
+// an outcome Blob GET. It mirrors scanNormalization's normalization of the
+// scanned columns.
+func insertedNormalization(media *content.NormalizedMedia, candidate content.Normalized, compact bool, raw []byte) (content.Normalized, error) {
+	var n content.Normalized
+	if compact {
+		if err := json.Unmarshal(raw, &n); err != nil {
+			return n, content.ErrArtifactCorrupt
+		}
+	} else {
+		n.Outcome = candidate.Outcome
+		n.Provenance = candidate.Provenance
+		n.InputBlobID = candidate.InputBlobID
+		if candidate.Outcome != content.OutcomeFailed {
+			n.Manifest = candidate.Manifest
+		}
+		extensions := candidate.Extensions
+		if extensions == nil {
+			extensions = content.Extensions{}
+		}
+		encoded, err := json.Marshal(extensions)
+		if err != nil {
+			return n, err
+		}
+		if err = json.Unmarshal(encoded, &n.Extensions); err != nil {
+			return n, err
+		}
+		if candidate.Failure != nil && candidate.Failure.Code != "" {
+			failure := *candidate.Failure
+			n.Failure = &failure
+		}
+	}
+	if n.Outcome == content.OutcomeFallback && n.Failure != nil {
+		n.Provenance.Fallback = &content.NormalizationFallback{Code: n.Failure.Code, Message: n.Failure.Message}
+	}
+	encodedMedia, err := mediaJSON(media)
+	if err != nil {
+		return n, err
+	}
+	n.Media, err = scanMedia(encodedMedia)
+	return n, err
+}
+
+func (s NormalizationStore) saveNormalized(ctx context.Context, org, versionID string, n content.Normalized, blob content.Blob, compact bool) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx)
 	if err = lockProcessingVersion(ctx, tx, org, versionID); err != nil {
-		return err
+		return false, err
 	}
 
 	p := n.Provenance
@@ -129,18 +179,21 @@ func (s NormalizationStore) saveNormalized(ctx context.Context, org, versionID s
 	}
 	extensionsJSON, err := json.Marshal(extensions)
 	if err != nil {
-		return err
+		return false, err
 	}
 	media, err := mediaJSON(n.Media)
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO normalizations(organization,version_id,outcome,idempotency_key,invocation_id,plugin_id,plugin_version,plugin_api,contribution,input_sha256,input_blob_id,manifest_key,manifest_sha256,manifest_size,failure_code,failure_message,failure_retryable,extensions,failure_plan,outcome_key,outcome_sha256,outcome_size,media) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NULLIF($19,''),NULLIF($20,''),NULLIF($21,''),NULLIF($22,0),$23) ON CONFLICT DO NOTHING`,
+	tag, err := tx.Exec(ctx, `INSERT INTO normalizations(organization,version_id,outcome,idempotency_key,invocation_id,plugin_id,plugin_version,plugin_api,contribution,input_sha256,input_blob_id,manifest_key,manifest_sha256,manifest_size,failure_code,failure_message,failure_retryable,extensions,failure_plan,outcome_key,outcome_sha256,outcome_size,media) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NULLIF($19,''),NULLIF($20,''),NULLIF($21,''),NULLIF($22,0),$23) ON CONFLICT DO NOTHING`,
 		org, versionID, outcome, p.IdempotencyKey, p.InvocationID, p.PluginID, p.PluginVersion, p.PluginAPI, p.Contribution, p.InputSHA256, n.InputBlobID, key, sha, size, failure.Code, failure.Message, failure.Retryable, extensionsJSON, failure.Plan, blob.Key, blob.SHA256, blob.Size, media)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // RecordConflict records the first divergent output of a recorded
