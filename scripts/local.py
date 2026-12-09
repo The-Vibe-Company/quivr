@@ -669,6 +669,7 @@ def parts():
     (.github/workflows/verify.yml); `make verify` runs them one after another. To add a step, add one
     line to the part whose state it needs: acceptance('name','^TestPattern') or step('name',fn)."""
     from multimodal_embed_plugin import verify as verify_hosted_embed, verify_redeploy as verify_hosted_redeploy
+    from plugin_audio_transcribe_fixtures import verify as verify_audio_transcribe
     from embedding_outage import verify as verify_embedding_outage
     from first_search import verify as verify_first_search
     from tracing import verify as verify_tracing
@@ -755,6 +756,7 @@ def parts():
             step('alert_plugin_upgrade',subscription_plugin.upgrade),
             # Runnable guide blocks, each page in its own Organization (scripts/guides.py).
             step('hosted_embedding_plugin',verify_hosted_embed),
+            step('audio_transcribe',verify_audio_transcribe),
             step('runnable_guides',guides.verify),
             # The keyless worker would fail credentialed instances of earlier scenarios.
             step('keyless_core',Stack.verify_keyless),

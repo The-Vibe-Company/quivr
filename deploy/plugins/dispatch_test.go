@@ -76,7 +76,7 @@ func TestRoleBinariesListExpectedPluginsAndConfigureMultimodalEmbed(t *testing.T
 	}{
 		{pkg: "./cmd/quivr-plugins", want: []string{"core-ingest", "core-retrieve", "image-metadata", "m365-mail", "multimodal-embed", "newsroom-retrieve", "object-storage-archive", "object-storage-prefix", "rss", "x-list"}},
 		{pkg: "./cmd/quivr-plugins-api", want: []string{"core-ingest", "core-retrieve", "multimodal-embed", "newsroom-retrieve", "x-list"}},
-		{pkg: "./cmd/quivr-plugins-worker", want: []string{"core-ingest", "image-metadata", "m365-mail", "multimodal-embed", "object-storage-archive", "object-storage-prefix", "rss", "x-list"}},
+		{pkg: "./cmd/quivr-plugins-worker", want: []string{"audio-transcribe", "core-ingest", "image-metadata", "m365-mail", "multimodal-embed", "object-storage-archive", "object-storage-prefix", "rss", "x-list"}},
 	}
 
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")

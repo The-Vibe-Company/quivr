@@ -117,11 +117,16 @@ for mod in "$root"/plugins/*/go.mod; do
   env_prefix=()
   if [ "$id" = crossmodal-image ]; then
     env_prefix=(CROSSMODAL_API_KEY=crossmodal-certify-secret)
+  elif [ "$id" = audio-transcribe ]; then
+    env_prefix=(AUDIO_TRANSCRIBE_API_KEY=audio-certify-key)
   fi
   env ${env_prefix[@]+"${env_prefix[@]}"} "$quivr" plugin test --startup-timeout 120s --report "$work/$id-contract-report.json" ${fixtures[@]+"${fixtures[@]}"} . > "$work/$id-contract.log" 2>&1 || { cat "$work/$id-contract.log"; exit 1; }
   grep -q "^CERTIFIED" "$work/$id-contract.log" || { cat "$work/$id-contract.log"; exit 1; }
   if [ "$id" = crossmodal-image ]; then
     grep -q "PASS  embed_query .*crossmodal.image.external" "$work/$id-contract.log" || { cat "$work/$id-contract.log"; exit 1; }
+  fi
+  if [ "$id" = audio-transcribe ]; then
+    grep -q "PASS  replay .*normalizer" "$work/$id-contract.log" || { cat "$work/$id-contract.log"; exit 1; }
   fi
   # A retrieval plugin (core-retrieve) declares no secret: its searches must replay instead.
   if grep -q "^  retrieval:" quivr-plugin.yaml; then

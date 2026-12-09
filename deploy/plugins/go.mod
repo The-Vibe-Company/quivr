@@ -3,15 +3,16 @@ module github.com/The-Vibe-Company/quivr/deploy/plugins
 go 1.27.4
 
 require (
+	github.com/The-Vibe-Company/quivr/plugins/audio-transcribe v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/core-ingest v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/core-retrieve v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/image-metadata v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/m365-mail v0.0.0
+	github.com/The-Vibe-Company/quivr/plugins/multimodal-embed v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/newsroom-retrieve v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-archive v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-prefix v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/rss v0.0.0
-	github.com/The-Vibe-Company/quivr/plugins/multimodal-embed v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/x-list v0.0.0
 )
 
@@ -47,15 +48,16 @@ require (
 )
 
 replace (
+	github.com/The-Vibe-Company/quivr/plugins/audio-transcribe => ../../plugins/audio-transcribe
 	github.com/The-Vibe-Company/quivr/plugins/core-ingest => ../../plugins/core-ingest
 	github.com/The-Vibe-Company/quivr/plugins/core-retrieve => ../../plugins/core-retrieve
 	github.com/The-Vibe-Company/quivr/plugins/image-metadata => ../../plugins/image-metadata
 	github.com/The-Vibe-Company/quivr/plugins/m365-mail => ../../plugins/m365-mail
+	github.com/The-Vibe-Company/quivr/plugins/multimodal-embed => ../../plugins/multimodal-embed
 	github.com/The-Vibe-Company/quivr/plugins/newsroom-retrieve => ../../plugins/newsroom-retrieve
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-archive => ../../plugins/object-storage-archive
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-prefix => ../../plugins/object-storage-prefix
 	github.com/The-Vibe-Company/quivr/plugins/rss => ../../plugins/rss
-	github.com/The-Vibe-Company/quivr/plugins/multimodal-embed => ../../plugins/multimodal-embed
 	github.com/The-Vibe-Company/quivr/plugins/x-list => ../../plugins/x-list
 	github.com/The-Vibe-Company/quivr/sdks/go => ../../sdks/go
 	github.com/The-Vibe-Company/quivr/tests/fakes => ../../tests/fakes

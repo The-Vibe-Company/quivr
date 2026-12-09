@@ -1,0 +1,71 @@
+id: audio-transcribe
+version: 0.1.0
+description: Preserves source audio and makes its transcript searchable using an OpenAI-compatible transcription endpoint.
+compatibility:
+  engine: ">=0.1.0 <0.3.0"
+  plugin_api: ">=0.25.0 <0.26.0"
+contributions:
+  normalizer:
+    media_types: [audio/mpeg, audio/wav, audio/x-wav, audio/mp4, audio/ogg, audio/flac, audio/webm]
+    timeout_ms: 110000
+    retry:
+      max_attempts: 2
+    limits:
+      max_response_bytes: 2097152
+      max_parts: 6
+configuration:
+  schema:
+    type: object
+    additionalProperties: false
+    required: [endpoint_url]
+    properties:
+      endpoint_url:
+        type: string
+        minLength: 1
+        maxLength: 2048
+        pattern: '^https?://'
+        description: HTTPS endpoint base or full transcription URL. HTTP is permitted for loopback.
+      api_key_env:
+        type: string
+        pattern: '^[A-Za-z_][A-Za-z0-9_]*$'
+        maxLength: 128
+        description: Name of the worker environment variable holding the endpoint's bearer token.
+      model: {type: string, minLength: 1, maxLength: 128, default: cohere-transcribe-2.0}
+      language: {type: string, pattern: '^(auto|[a-z]{2})$', default: auto}
+      transcript_mode: {type: string, enum: [clean, verbatim], default: clean}
+      max_input_bytes: {type: integer, minimum: 1, maximum: 104857600, default: 104857600}
+      max_duration_s:
+        type: integer
+        minimum: 1
+        maximum: 1800
+        default: 1800
+        description: Maximum duration in seconds as reported by the transcription endpoint.
+      request_timeout_ms: {type: integer, minimum: 1, maximum: 105000, default: 90000}
+extensions:
+  audio-transcribe.transcript:
+    "1":
+      type: object
+      additionalProperties: false
+      required: [version, model, language, duration_ms, transcript_mode, segments]
+      properties:
+        version: {const: "1"}
+        model: {type: string, minLength: 1, maxLength: 128}
+        language: {type: string, minLength: 1, maxLength: 200}
+        duration_ms: {type: integer, minimum: 0, maximum: 1800000}
+        transcript_mode: {type: string, enum: [clean, verbatim]}
+        segments:
+          type: array
+          maxItems: 512
+          items:
+            type: object
+            additionalProperties: false
+            required: [part_key, start_rune, end_rune, start_ms, end_ms, text]
+            properties:
+              part_key: {type: string, enum: [body-1, body-2, body-3, body-4]}
+              start_rune: {type: integer, minimum: 0}
+              end_rune: {type: integer, minimum: 1}
+              start_ms: {type: integer, minimum: 0}
+              end_ms: {type: integer, minimum: 0}
+              text: {type: string, minLength: 1, maxLength: 256}
+run:
+  command: [go, run, .]

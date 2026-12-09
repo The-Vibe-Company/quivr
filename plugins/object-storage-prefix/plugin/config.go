@@ -76,6 +76,25 @@ var builtinMediaTypes = map[string]string{
 	".tiff":     "image/tiff",
 	".bmp":      "image/bmp",
 	".svg":      "image/svg+xml",
+	".mp3":      "audio/mpeg",
+	".wav":      "audio/wav",
+	".m4a":      "audio/mp4",
+	".ogg":      "audio/ogg",
+	".opus":     "audio/ogg",
+	".flac":     "audio/flac",
+	".weba":     "audio/webm",
+}
+
+// Some object stores preserve noncanonical MIME labels from upload clients.
+var audioMediaAliases = map[string]string{
+	"audio/mp3":      "audio/mpeg",
+	"audio/x-mp3":    "audio/mpeg",
+	"audio/wave":     "audio/wav",
+	"audio/x-pn-wav": "audio/wav",
+	"audio/m4a":      "audio/mp4",
+	"audio/x-m4a":    "audio/mp4",
+	"audio/opus":     "audio/ogg",
+	"audio/x-flac":   "audio/flac",
 }
 
 // glob compiles a slash-aware glob where ** spans directories.
@@ -226,6 +245,9 @@ func (c prefixConfig) resolveMediaType(key, contentType string) string {
 	if parsed, _, err := mime.ParseMediaType(contentType); err == nil {
 		parsed = strings.ToLower(parsed)
 		if parsed != "" && parsed != "application/octet-stream" && parsed != "binary/octet-stream" && mediaType.MatchString(parsed) {
+			if canonical, ok := audioMediaAliases[parsed]; ok && canonical == builtinMediaTypes[ext] {
+				return canonical
+			}
 			return parsed
 		}
 	}

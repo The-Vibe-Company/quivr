@@ -4,6 +4,7 @@ package main
 
 import (
 	multicall "github.com/The-Vibe-Company/quivr/deploy/plugins"
+	audiotranscribe "github.com/The-Vibe-Company/quivr/plugins/audio-transcribe/plugin"
 	coreingest "github.com/The-Vibe-Company/quivr/plugins/core-ingest/plugin"
 	imagemetadata "github.com/The-Vibe-Company/quivr/plugins/image-metadata/plugin"
 	m365mail "github.com/The-Vibe-Company/quivr/plugins/m365-mail/plugin"
@@ -15,6 +16,7 @@ import (
 
 func main() {
 	multicall.Run(map[string]multicall.Entry{
+		"audio-transcribe":       multicall.MainFunc(audiotranscribe.Main),
 		"core-ingest":            multicall.MainFunc(coreingest.Main),
 		"image-metadata":         multicall.MainFunc(imagemetadata.Main),
 		"m365-mail":              multicall.MainFunc(m365mail.Main),
