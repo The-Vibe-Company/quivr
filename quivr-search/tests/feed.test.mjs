@@ -51,3 +51,63 @@ test("a cold feed page batches versions and uses single reads on an older engine
     assert.deepEqual(calls, ["/v0/records", "/v0/records/lookup", ...fallback[lookup]]);
   }
 });
+
+// /demo/feed/days: counts a minute old answer at once and are counted again
+// behind, once; much older ones, or a corpus left, wait for a recount.
+test("day counts are served stale while one recount runs, and dropped when the corpus is left", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-03-10T12:00:00Z") });
+  let generation = 1;
+  let hold = null;
+  const asked = [];
+  const feed = createFeed({
+    corpus: "demo",
+    upstream: async (path) => {
+      assert.match(path, /^\/v0\/records\/count\?/);
+      asked.push(path);
+      if (hold) await hold;
+      return { status: 200, data: { count: generation } };
+    },
+  });
+  // Two days: the total, two days and what is older.
+  const params = new URLSearchParams({
+    bounds: ["2026-03-11T00:00:00Z", "2026-03-10T00:00:00Z", "2026-03-09T00:00:00Z"].join(","),
+  });
+  const counted = (n) => ({ total: n, days: [n, n], older: n });
+  const days = async () => {
+    const { as_of, ...rest } = await feed.days(params);
+    return rest;
+  };
+
+  assert.deepEqual(await days(), counted(1));
+  assert.equal(asked.length, 4);
+  // Within the minute: the same counts, nothing asked.
+  generation = 2;
+  t.mock.timers.tick(59_000);
+  assert.deepEqual(await days(), counted(1));
+  assert.equal(asked.length, 4);
+
+  // Past it: answered at once while the engine is held, counted again once.
+  let release;
+  hold = new Promise((resolve) => (release = resolve));
+  t.mock.timers.tick(2_000);
+  assert.deepEqual(await days(), counted(1));
+  assert.deepEqual(await days(), counted(1));
+  assert.equal(asked.length, 8);
+  release();
+  hold = null;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await days(), counted(2));
+  assert.equal(asked.length, 8);
+
+  // Ten minutes on, they are too old to show: the request waits for the recount.
+  generation = 3;
+  t.mock.timers.tick(10 * 60_000);
+  assert.deepEqual(await days(), counted(3));
+  assert.equal(asked.length, 12);
+
+  // A corpus no longer read keeps nothing.
+  generation = 4;
+  feed.stop();
+  assert.deepEqual(await days(), counted(4));
+  assert.equal(asked.length, 16);
+});

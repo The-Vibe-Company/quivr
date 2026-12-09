@@ -304,3 +304,119 @@ test("an Explorer session reads the filters column once, whatever is filtered", 
   expect(asked.filter((a) => a.accuracy !== "fast")).toEqual([]);
   await expect(column).not.toContainText(/\d|estimation|Nombres comptés/);
 });
+
+test("a held filter batch leaves room for the corpus's own field and the timeline", async ({ page }) => {
+  // The three common fields share one request; the engine holds it.
+  const batch = gate();
+  engine.explorer.hold = new Map([["metadata.language:fast", batch.pending]]);
+  const facetPath = (r: { url: () => string }) => pathname(r.url()) === "/demo/explore/facets";
+  const sent: string[][] = [];
+  let open = 0;
+  let most = 0;
+  page.on("request", (r) => {
+    if (!facetPath(r)) return;
+    const params = new URL(r.url()).searchParams;
+    sent.push((params.get("fields") || params.get("field") || "").split(","));
+    most = Math.max(most, ++open);
+  });
+  const settled = (r: { url: () => string }) => facetPath(r) && open--;
+  page.on("requestfinished", settled);
+  page.on("requestfailed", settled);
+  const answered = page.waitForResponse((r) => facetPath(r.request()) && new URL(r.url()).searchParams.has("fields"));
+  try {
+    const own = page.waitForRequest((r) => facetPath(r) && new URL(r.url()).searchParams.get("field") === "desk");
+    await page.goto("/?view=explorer&corpora=wires");
+    // One request in flight, not three fields: the corpus's own field is read beside the batch.
+    await own;
+    const timeline = page.waitForRequest((r) => facetPath(r) && new URL(r.url()).searchParams.get("field") === "metadata.published_at");
+    await page.getByRole("button", { name: "Chronologie" }).click();
+    await timeline;
+    expect(sent).toEqual([
+      ["metadata.language", "metadata.subjects", "metadata.country"],
+      ["desk"],
+      ["metadata.published_at"],
+    ]);
+  } finally {
+    batch.release();
+  }
+  await answered;
+  // The view never runs more than its three requests at once.
+  expect(most).toBeLessThanOrEqual(3);
+});
+
+test("a cold Explorer on Tous lists and counts while the corpora are still read", async ({ page }) => {
+  const corpora = gate();
+  await page.route("**/demo/corpora", async (route) => {
+    await corpora.pending;
+    await route.fallback();
+  });
+  try {
+    const list = listing(page);
+    const counts = page.waitForRequest((r) => pathname(r.url()) === "/demo/explore/facets");
+    await page.goto("/?view=explorer");
+    // Neither waits for the corpora: "Tous" names every corpus the facade reads.
+    expect(new URL((await list).url()).searchParams.get("corpora")).toBe("*");
+    expect(new URL((await counts).url()).searchParams.get("corpora")).toBe("*");
+  } finally {
+    corpora.release();
+  }
+  // The corpora arriving ask for neither again.
+  const asked: string[] = [];
+  page.on("request", (r) => {
+    if (["/demo/explore", "/demo/explore/facets"].includes(pathname(r.url()))) asked.push(pathname(r.url()));
+  });
+  const group = page.getByRole("group", { name: "Corpus", exact: true });
+  await expect(group.getByRole("button", { name: /^Dépêches d’agence/ })).toBeVisible();
+  await expect(group.getByRole("button", { name: /^Tous/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("listbox", { name: "Documents" }).getByRole("option")).toHaveCount(2);
+  expect(asked).toEqual([]);
+});
+
+test("the feed's 30 s clock redraws only the rows whose age it changes", async ({ page }) => {
+  // A stand-in DevTools hook: counts, per commit, the rows that rendered.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __rowRenders: number; __counting: boolean; __REACT_DEVTOOLS_GLOBAL_HOOK__: unknown };
+    type Fiber = { flags: number; type?: { name?: string } | string | null; child: Fiber | null; sibling: Fiber | null };
+    let previous = new Set<object>();
+    w.__rowRenders = 0;
+    w.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+      supportsFiber: true,
+      renderers: new Map(),
+      inject: () => 1,
+      checkDCE: () => {},
+      onScheduleFiberRoot: () => {},
+      onCommitFiberUnmount: () => {},
+      onPostCommitFiberRoot: () => {},
+      onCommitFiberRoot: (_id: number, root: { current: Fiber }) => {
+        const seen = new Set<object>();
+        const stack: Fiber[] = [root.current];
+        while (stack.length) {
+          const fiber = stack.pop()!;
+          seen.add(fiber);
+          const type = fiber.type;
+          // PerformedWork (1) on a fiber cloned this commit: the row ran.
+          if (w.__counting && typeof type === "function" && type.name === "FeedRowView" && fiber.flags & 1 && !previous.has(fiber))
+            w.__rowRenders++;
+          if (fiber.child) stack.push(fiber.child);
+          if (fiber.sibling) stack.push(fiber.sibling);
+        }
+        previous = seen;
+      },
+    };
+  });
+  await page.clock.install();
+  await page.goto("/");
+  const times = page.locator(".feed-rows .row .row-when");
+  await expect(times.first()).toBeVisible();
+  const before = await times.allTextContents();
+  await page.evaluate(() => Object.assign(window, { __counting: true }));
+  // Two ticks: a row under an hour old reads one more minute, once; older rows keep their time.
+  await page.clock.runFor(60_000);
+  await expect.poll(() => times.first().textContent()).not.toBe(before[0]);
+  const after = await times.allTextContents();
+  const changed = after.filter((text, i) => text !== before[i]).length;
+  const renders = await page.evaluate(() => (window as unknown as { __rowRenders: number }).__rowRenders);
+  expect(changed).toBeGreaterThan(0);
+  expect(changed).toBeLessThan(before.length);
+  expect(renders).toBe(changed);
+});

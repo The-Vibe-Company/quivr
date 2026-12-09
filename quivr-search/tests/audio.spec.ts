@@ -688,3 +688,29 @@ test("sur une transcription de 400 segments, la lecture ne redessine pas la tran
   // Still follows the playback and seeks where clicked.
   await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toHaveCount(1);
 });
+
+test("tabber à travers les cartes ne lit pas d’avance les enregistrements quittés", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/?view=explorer&modality=audio");
+  const cards = results(page).locator(".audio-card");
+  await expect(cards).toHaveCount(2);
+  const play = (n: number) => cards.nth(n).getByRole("button", { name: /^Écouter/ });
+  // Each card is left within the 80 ms it waits before reading.
+  await play(0).focus();
+  await page.clock.runFor(30);
+  await play(1).focus();
+  await page.clock.runFor(30);
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).focus();
+  await page.clock.runFor(1000);
+  // Moving inside a card keeps it; resting on it reads its Version.
+  await play(1).focus();
+  await page.clock.runFor(30);
+  await cards.nth(1).getByRole("button", { name: "Note vocale du chantier", exact: true }).focus();
+  await page.clock.runFor(1000);
+  await expect.poll(() => versionReads.length).toBeGreaterThan(0);
+  // The cards tabbed through read nothing: the only read is the one rested on.
+  await play(0).focus();
+  await page.clock.runFor(1000);
+  await expect.poll(() => versionReads).toContain("rec_talk");
+  expect(versionReads).toEqual(["rec_memo", "rec_talk"]);
+});

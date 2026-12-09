@@ -55,6 +55,8 @@ const ImageLightbox = lazy(() =>
   import("../images/ImageLightbox").then((m) => ({ default: m.ImageLightbox })),
 );
 const UploadImage = lazy(() => import("../UploadImage").then((m) => ({ default: m.UploadImage })));
+// "Tous", as the facade reads it: every corpus the demo reads (explore.mjs).
+const EVERY_CORPUS = ["*"];
 // Audio, loaded once its mode is picked: the recordings, the player, the import.
 const AudioResults = lazy(() => import("../audio/AudioResults").then((m) => ({ default: m.AudioResults })));
 const AudioPlayer = lazy(() => import("../audio/AudioPlayer").then((m) => ({ default: m.AudioPlayer })));
@@ -198,6 +200,10 @@ export function ExplorerView({
       s.q ? { ...s, q: "", selected: null, sort: rankedMode(s.modality) ? "relevance" : "recent" } : s,
     );
   }, []);
+  // What each read names: "Tous" asks the facade for every corpus it reads
+  // (?corpora=*), so a cold Explorer lists and counts at once instead of
+  // waiting for the corpora, and their arrival asks for nothing again.
+  const reading = useMemo(() => (allPicked ? EVERY_CORPUS : picked), [allPicked, picked]);
   const single = picked.length === 1 ? corpora.find((c) => c.corpus_id === picked[0]) : undefined;
   const image = useVisualQuery({
     corpus: single?.corpus_id || corpus,
@@ -218,12 +224,12 @@ export function ExplorerView({
   }, [profiles, profileModes, state.profile]);
   useEffect(() => onState(writeState(state, defaultMode).toString()), [state, defaultMode, onState]);
   // Another corpus picked starts the list again, with nothing selected.
-  const corporaShown = useRef(picked.join(","));
+  const corporaShown = useRef(reading.join(","));
   useEffect(() => {
-    if (corporaShown.current === picked.join(",")) return;
-    corporaShown.current = picked.join(",");
+    if (corporaShown.current === reading.join(",")) return;
+    corporaShown.current = reading.join(",");
     setState((s) => (s.selected ? { ...s, selected: null } : s));
-  }, [picked]);
+  }, [reading]);
   const clearVisual = image.clear;
   const commitQuery = useCallback((q: string) => {
     if (q) clearVisual();
@@ -278,7 +284,7 @@ export function ExplorerView({
     corpus.corpus_id === id && corpus.has_images === false &&
     (corpus.has_images_until === undefined || Date.now() < corpus.has_images_until),
   ));
-  const listKey = JSON.stringify([picked, predicates, state.q, modality, profile]);
+  const listKey = JSON.stringify([reading, predicates, state.q, modality, profile]);
   // The list's current reads: a filter or corpus change aborts the page of
   // "more" still on its way, which belongs to the list it leaves.
   const reads = useRef<AbortController | null>(null);
@@ -311,8 +317,8 @@ export function ExplorerView({
     old.focused?.focus({ preventScroll: true });
   }, [record]);
   // Filters restored from the address wait for the fields' types, unless
-  // the corpora could not be read; "Tous" waits for the corpora.
-  const typed = (corporaRead || !Object.keys(state.selection).length) && picked.length > 0;
+  // the corpora could not be read.
+  const typed = (corporaRead || !Object.keys(state.selection).length) && reading.length > 0;
   // The fields counted, each on its own and fast first, never holding the
   // list back: the timeline once opened; for texts, the first common
   // fields, a corpus's own when it is picked alone, the others once opened
@@ -326,7 +332,7 @@ export function ExplorerView({
       : [...FIRST, ...own, ...(moreOpen || REST.some((name) => state.selection[name]?.length) ? REST : [])]),
   ];
   const { counts, retry: retryCounts } = useFacetCounts({
-    corpora: picked,
+    corpora: reading,
     predicates,
     window: state.window,
     modality,
@@ -409,7 +415,7 @@ export function ExplorerView({
         return;
       }
       if (!parallel) {
-        const data = await fetchExplore(picked, predicates, { q: state.q, modality, profile }, signal);
+        const data = await fetchExplore(reading, predicates, { q: state.q, modality, profile }, signal);
         if (signal.aborted) return;
         const first = leadOf(data);
         recentExplore.set(listKey, { page: data, lead: first });
@@ -421,7 +427,7 @@ export function ExplorerView({
       const modes = textOnly ? PARALLEL_MODALITIES.slice(0, 1) : PARALLEL_MODALITIES;
       const settled = await Promise.allSettled(modes.map(async (mode) => {
         try {
-          const data = await fetchExplore(picked, predicates, {
+          const data = await fetchExplore(reading, predicates, {
             q: state.q, modality: mode,
             ...(mode === "image" ? { limit: IMAGE_STRIP_LIMIT, profile: profileModes?.targets.fast } : { profile }),
           }, signal);
@@ -459,7 +465,7 @@ export function ExplorerView({
     if (!pageCurrent || !page || !nextCursor || more === "loading" || !controller || moreReading.current === controller) return;
     moreReading.current = controller;
     setMore("loading");
-    fetchExplore(picked, predicates, { cursor: nextCursor, modality }, controller.signal)
+    fetchExplore(reading, predicates, { cursor: nextCursor, modality }, controller.signal)
       .then((next) => {
         if (controller.signal.aborted) return;
         const shown = new Set(page.items.map((item) => item.record_id));

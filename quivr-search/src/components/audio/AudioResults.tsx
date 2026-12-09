@@ -14,7 +14,7 @@ import "./audio.css";
  * and where they are spoken. The play button and the timestamp chip open the
  * player at the matched passage; the title opens the document. Resting on a
  * card, or focusing it, reads its Version ahead, so the player opens on the
- * whole transcript.
+ * whole transcript; leaving it within 80 ms, by pointer or by Tab, reads nothing.
  */
 export const AudioResults = memo(function AudioResults({
   items,
@@ -102,6 +102,10 @@ function AudioCard({
       onPointerEnter={warm}
       onPointerLeave={cancelWarm}
       onFocus={warm}
+      // Tabbing past a card stops its read; moving between its own buttons keeps it.
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) cancelWarm();
+      }}
     >
       <button
         type="button"

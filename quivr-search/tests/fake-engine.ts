@@ -526,8 +526,12 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       availability: { state: "retrieval_ready", searchable: true, is_current: !isPrev },
     };
   };
-  // The corpora a facade request picks (?corpora=), the demo corpus by default.
-  const pickedOf = (url: URL) => (url.searchParams.get("corpora") || "demo").split(",");
+  // The corpora a facade request picks (?corpora=), the demo corpus by
+  // default; "*" ("Tous") is every corpus, as the facade resolves it.
+  const pickedOf = (url: URL) => {
+    const asked = url.searchParams.get("corpora");
+    return asked === "*" ? ws.corpora.map((c) => c.corpus_id) : (asked || "demo").split(",");
+  };
   const inCorpora = (corpora: string[]) => [
     ...(corpora.includes("demo") ? ws.articles : []),
     ...(corpora.includes("wires") ? ws.wires : []),

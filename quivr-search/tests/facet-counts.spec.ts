@@ -36,7 +36,7 @@ test("text filters recover from a proxy error, list values without counts and ne
     await expect(localized).toHaveCount(3);
     // The values are the corpora's: the mode shown is not asked.
     expect(requests).toEqual([{
-      corpora: "demo,archive,photos", modality: null, accuracy: "fast", fields: ["metadata.language", "metadata.subjects", "metadata.country"],
+      corpora: "*", modality: null, accuracy: "fast", fields: ["metadata.language", "metadata.subjects", "metadata.country"],
     }]);
     await page.getByRole("button", { name: "Réessayer Langue" }).click();
     await expect(values.filter({ hasText: /^archive$/ })).toHaveCount(3);
