@@ -10,7 +10,6 @@ import {
   useSyncExternalStore,
   type CSSProperties,
   type KeyboardEvent,
-  type PointerEvent,
 } from "react";
 import {
   ArrowClockwise,
@@ -29,7 +28,6 @@ import {
   clock,
   formatLabel,
   languageLabel,
-  overlaps,
   SPEEDS,
   speedLabel,
   SPEAKER_TONES,
@@ -46,8 +44,19 @@ import { APIError, tokenize } from "../../lib/search";
 import { Dialog } from "../Dialog";
 import { Highlight } from "../Highlight";
 import { Notice } from "../ui";
+import {
+  clampSeek,
+  KEY_SKIP_MS,
+  keyTarget,
+  PAGE_SKIP_MS,
+  playerKeyAction,
+  scrubPosition,
+  transcriptRows,
+  visibleRows,
+} from "./playerControls";
 import "./audio.css";
 
+// The buttons skip 10 s; the arrow keys step 5 s (KEY_SKIP_MS).
 const SKIP_MS = 10_000;
 // A reader scrolling the transcript keeps their place this long before it follows the playback again.
 const FOLLOW_PAUSE_MS = 5_000;
@@ -99,8 +108,10 @@ export interface AudioTrack {
  * is (the transcript's segments) and the passage the search matched; the
  * transcript beside it follows the playback and seeks where clicked.
  *
- * Keys, anywhere in the player but its fields: Space plays or pauses, ← and
- * → skip 10 s back and forward; on the scrub bar, Home and End go to either end.
+ * Keys, anywhere in the player but its fields: Space (or K) plays or pauses,
+ * ← and → step 5 s back and forward; on the scrub bar, ↓ and ↑ step 5 s too,
+ * Page Down and Page Up a minute, Home and End go to either end. The buttons
+ * skip 10 s.
  */
 export function AudioPlayer({
   track,
@@ -264,8 +275,7 @@ export function AudioPlayer({
     (ms: number) => {
       const element = media.current;
       if (!element) return;
-      const end = duration ?? Number.POSITIVE_INFINITY;
-      const to = Math.max(0, Math.min(ms, Math.max(0, end - 50)));
+      const to = clampSeek(ms, duration);
       resumeAt.current = to;
       playback.set(to);
       // Before the metadata the start point waits for loadedmetadata.
@@ -279,9 +289,15 @@ export function AudioPlayer({
     if (element.paused) element.play().catch(() => setPlaying(false));
     else element.pause();
   }, [status]);
+  // Before the metadata, currentTime stays 0: repeated skips add up on the start point instead.
   const skip = useCallback(
-    (delta: number) => seek((media.current ? media.current.currentTime * 1000 : playback.get()) + delta),
-    [seek, playback],
+    (delta: number) => {
+      const element = media.current;
+      const from =
+        element && element.readyState >= HTMLMediaElement.HAVE_METADATA ? element.currentTime * 1000 : resumeAt.current;
+      seek(from + delta);
+    },
+    [seek],
   );
   const playFrom = useCallback(
     (ms: number) => {
@@ -301,28 +317,34 @@ export function AudioPlayer({
   const retryTranscript = useCallback(() => setTranscriptAttempt((n) => n + 1), []);
 
   // A focused button keeps its own Space (the play button, focused on opening, plays and pauses).
-  const keys = (event: KeyboardEvent<HTMLDivElement>) => {
-    const target = event.target as HTMLElement;
-    if (target.closest("input, select, textarea")) return;
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if ((event.key === " " || event.key === "k") && !target.closest("button")) {
+  // Text fields, selects and editable content keep their own keys.
+  const keys = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.defaultPrevented) return;
+      const action = playerKeyAction({
+        key: event.key,
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        ...keyTarget(event.target),
+      });
+      if (!action) return;
       event.preventDefault();
-      toggle();
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      event.preventDefault();
-      skip(event.key === "ArrowLeft" ? -SKIP_MS : SKIP_MS);
-    }
-  };
+      if (action.kind === "toggle") toggle();
+      else skip(action.deltaMs);
+    },
+    [toggle, skip],
+  );
 
-  const meta = [
-    formatLabel(audio.media_type),
-    duration ? clock(duration) : "",
-    languageLabel(transcript?.language || audio.language),
-  ].filter(Boolean);
+  const language = transcript?.language || audio.language;
+  const meta = useMemo(
+    () => [formatLabel(audio.media_type), duration ? clock(duration) : "", languageLabel(language)].filter(Boolean),
+    [audio.media_type, duration, language],
+  );
 
   return (
     <Dialog title="Lecture audio" label={`Lecture audio : ${track.title}`} closeLabel="Fermer le lecteur" onClose={onClose} wide>
-      <div className="audio-player" onKeyDown={keys}>
+      <div className="audio-player" onKeyDown={keys} aria-keyshortcuts="Space K ArrowLeft ArrowRight">
         <header className="audio-player-head">
           <span className="audio-badge">
             <Waveform size={14} weight="bold" aria-hidden="true" />
@@ -356,7 +378,7 @@ export function AudioPlayer({
               type="button"
               className="audio-skip"
               aria-label="Reculer de 10 secondes"
-              title="Reculer de 10 s (←)"
+              title="Reculer de 10 s (← : 5 s)"
               disabled={status === "error"}
               onClick={() => skip(-SKIP_MS)}
             >
@@ -369,6 +391,7 @@ export function AudioPlayer({
               data-autofocus
               aria-label={playing ? "Mettre en pause" : "Lire"}
               title={playing ? "Pause (Espace)" : "Lire (Espace)"}
+              aria-keyshortcuts="Space K"
               disabled={status === "error"}
               data-busy={status === "loading" || status === "buffering" || undefined}
               onClick={toggle}
@@ -380,7 +403,7 @@ export function AudioPlayer({
               type="button"
               className="audio-skip"
               aria-label="Avancer de 10 secondes"
-              title="Avancer de 10 s (→)"
+              title="Avancer de 10 s (→ : 5 s)"
               disabled={status === "error"}
               onClick={() => skip(SKIP_MS)}
             >
@@ -470,16 +493,17 @@ export function AudioPlayer({
   );
 }
 
-/**
- * The scrub bar: a slider over the whole duration. A press seeks at once;
- * a drag previews where it will land and seeks on release, so dragging does
- * not send a Range request per pixel.
- */
 /** The time played, redrawn with the clock: a leaf, so the clock redraws nothing else. */
 function PlaybackTime({ playback }: { playback: PlaybackClock }) {
   return <span>{clock(usePlaybackTime(playback))}</span>;
 }
 
+/**
+ * The scrub bar: a slider over the whole duration. A press seeks at once;
+ * a drag previews where it will land and seeks on release, so dragging does
+ * not send a Range request per pixel. Pointer moves are drawn at most once a
+ * frame, against the bar's box read when the pointer comes in.
+ */
 function Scrubber({
   playback,
   duration,
@@ -508,14 +532,42 @@ function Scrubber({
   const known = !!duration && duration > 0;
   const total = known ? duration : 1;
   const pct = (ms: number) => `${Math.max(0, Math.min(100, (ms / total) * 100))}%`;
-  const at = (event: PointerEvent<HTMLDivElement>) => {
-    const box = bar.current!.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)) * total;
+  // The bar's box, read once per gesture rather than on every move (a layout read each time).
+  const box = useRef<DOMRect | null>(null);
+  const measure = () => (box.current = bar.current!.getBoundingClientRect());
+  const at = (clientX: number) => scrubPosition(clientX, box.current ?? measure(), total);
+  // The pointer's last position, drawn on the next frame: one redraw per frame, however fast it moves.
+  const pending = useRef<{ x: number; dragging: boolean } | null>(null);
+  const frame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
+  const flush = () => {
+    frame.current = 0;
+    const move = pending.current;
+    pending.current = null;
+    if (!move) return;
+    const ms = at(move.x);
+    setHover(ms);
+    if (move.dragging) setDrag(ms);
+  };
+  const lastSeek = useRef<number | null>(null);
+  const seekTo = (ms: number) => {
+    if (lastSeek.current === ms) return;
+    lastSeek.current = ms;
+    onSeek(ms);
   };
   const shown = drag ?? now;
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
     if (!known) return;
-    const step = event.key === "PageUp" ? 60_000 : event.key === "PageDown" ? -60_000 : 0;
+    const step =
+      event.key === "PageUp"
+        ? PAGE_SKIP_MS
+        : event.key === "PageDown"
+          ? -PAGE_SKIP_MS
+          : event.key === "ArrowUp"
+            ? KEY_SKIP_MS
+            : event.key === "ArrowDown"
+              ? -KEY_SKIP_MS
+              : 0;
     if (event.key === "Home") onSeek(0);
     else if (event.key === "End") onSeek(total);
     else if (step) onSeek(now + step);
@@ -537,26 +589,42 @@ function Scrubber({
         aria-disabled={disabled || !known || undefined}
         data-dragging={drag !== null || undefined}
         onKeyDown={keys}
+        onPointerEnter={() => {
+          box.current = null;
+        }}
         onPointerDown={(event) => {
           if (disabled || !known || event.button !== 0) return;
           event.currentTarget.setPointerCapture(event.pointerId);
-          const ms = at(event);
+          measure();
+          lastSeek.current = null;
+          const ms = at(event.clientX);
           setDrag(ms);
-          onSeek(ms);
+          seekTo(ms);
         }}
         onPointerMove={(event) => {
           if (!known) return;
-          const ms = at(event);
-          setHover(ms);
-          if (drag !== null) setDrag(ms);
+          pending.current = { x: event.clientX, dragging: drag !== null };
+          if (!frame.current) frame.current = requestAnimationFrame(flush);
         }}
         onPointerUp={(event) => {
           if (drag === null) return;
-          onSeek(at(event));
+          cancelAnimationFrame(frame.current);
+          frame.current = 0;
+          pending.current = null;
+          seekTo(at(event.clientX));
           setDrag(null);
         }}
-        onPointerCancel={() => setDrag(null)}
-        onPointerLeave={() => setHover(null)}
+        onPointerCancel={() => {
+          pending.current = null;
+          setDrag(null);
+        }}
+        onPointerLeave={() => {
+          cancelAnimationFrame(frame.current);
+          frame.current = 0;
+          pending.current = null;
+          box.current = null;
+          setHover(null);
+        }}
       >
         <span className="audio-track-rail" aria-hidden="true">
           {known &&
@@ -653,10 +721,10 @@ const TranscriptPanel = memo(function TranscriptPanel({
   const active = useSyncExternalStore(playback.subscribe, activeAt, activeAt);
   // The speakers who take a turn, in the transcript's order: a filter for each once there are two.
   const speakers = transcript?.speakers ?? NO_SPEAKERS;
-  const shown = useMemo(
-    () => (only === null ? segments.length : segments.filter((segment) => segment.speaker === only).length),
-    [segments, only],
-  );
+  // Each row's tone, turn and match, once per transcript; the filter, once per speaker picked.
+  const rows = useMemo(() => transcriptRows(segments, speakers, match), [segments, speakers, match]);
+  const listed = useMemo(() => visibleRows(rows, segments, only), [rows, segments, only]);
+  const shown = listed.length;
   // Whether the segment playing is listed: a speaker filter may hide it while playback goes on.
   const activeShown = active >= 0 && (only === null || segments[active].speaker === only);
   const following = Date.now() >= followAfter;
@@ -749,21 +817,19 @@ const TranscriptPanel = memo(function TranscriptPanel({
         <p className="audio-transcript-empty">Aucune transcription horodatée pour cet enregistrement.</p>
       ) : (
         <ol className="audio-transcript-list" ref={list} onWheel={hold} onTouchMove={hold}>
-          {segments.map((segment, index) =>
-            only !== null && segment.speaker !== only ? null : (
+          {listed.map((row) => (
             <TranscriptRow
-              key={`${segment.start_ms}-${index}`}
-              segment={segment}
-              index={index}
-              tone={segment.speaker ? speakerTone(speakers, segment.speaker) : 0}
-              turn={!!segment.speaker && segment.speaker !== segments[index - 1]?.speaker}
-              active={index === active}
-              matched={!!match && overlaps(segment, match)}
+              key={`${segments[row.index].start_ms}-${row.index}`}
+              segment={segments[row.index]}
+              index={row.index}
+              tone={row.tone}
+              turn={row.turn}
+              active={row.index === active}
+              matched={row.matched}
               terms={terms}
               onPick={pick}
             />
-            ),
-          )}
+          ))}
         </ol>
       )}
     </section>
