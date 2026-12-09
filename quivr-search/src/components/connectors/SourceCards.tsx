@@ -1,7 +1,7 @@
 // The Sources tab's cards: one per Source Namespace, renamed, paused, resumed
 // or removed in place. The helpers they share with the detail page live in
 // SourceList.tsx.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowClockwise } from "@phosphor-icons/react";
 import {
   displayState,
@@ -167,7 +167,7 @@ function RenameField({
   );
 }
 
-function SourceCard({
+const SourceCard = memo(function SourceCard({
   connector: c,
   kind,
   stats,
@@ -476,7 +476,7 @@ function SourceCard({
       )}
     </li>
   );
-}
+});
 
 function Time({ value }: { value: string }) {
   return (

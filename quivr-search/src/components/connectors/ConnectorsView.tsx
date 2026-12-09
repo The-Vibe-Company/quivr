@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Key } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import {
@@ -18,10 +18,7 @@ import {
   type KindCatalog,
 } from "../../lib/connectors";
 import { healthLabel } from "./HealthBadge";
-import { CreateConnector } from "./CreateConnector";
-import { ConnectorDetail } from "./ConnectorDetail";
 import { Dialog } from "../Dialog";
-import { AddSource } from "./AddSource";
 import { NO_ARTICLES, groupSources, nameOf, type SourceStats } from "./SourceList";
 import { SourceList } from "./SourceCards";
 import { PlusIcon } from "../RailIcons";
@@ -40,6 +37,34 @@ const RETRY_POLL = 2000;
 const UploadImage = lazy(() =>
   import("../UploadImage").then((m) => ({ default: m.UploadImage })),
 );
+// The source dialogs are read only when opened, so the list's chunk stays small.
+const AddSource = lazy(() =>
+  import("./AddSource").then((m) => ({ default: m.AddSource })),
+);
+const CreateConnector = lazy(() =>
+  import("./CreateConnector").then((m) => ({ default: m.CreateConnector })),
+);
+const ConnectorDetail = lazy(() =>
+  import("./ConnectorDetail").then((m) => ({ default: m.ConnectorDetail })),
+);
+
+// A retried source is read every RETRY_POLL until its check is recorded; the
+// wait ends early when the view (or a newer retry) aborts it.
+function sleep(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const done = () => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 type Status = "loading" | "ready" | "unavailable" | "error";
 
@@ -95,10 +120,13 @@ export function ConnectorsView({
   const [highlight, setHighlight] = useState<string | null>(null);
   // Adding a source happens in a dialog, from the header's button or the "+" card.
   const [adding, setAdding] = useState(false);
-  const openAdd = () => setAdding(true);
+  const openAdd = useCallback(() => setAdding(true), []);
   const states = useRef(new Map<string, string>());
   const sourcesPage = useRef<HTMLElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
+  // The retry poll in flight, aborted when the page goes or a newer retry starts.
+  const retryController = useRef<AbortController | null>(null);
+  useEffect(() => () => retryController.current?.abort(), []);
   // The card is gone: keyboard focus lands on the list (or on "Ajouter une
   // source" without one), once the settings it was removed from have closed
   // and handed the focus back.
@@ -269,115 +297,171 @@ export function ConnectorsView({
     };
   }, [status, reload, upsert, drop, onUnauthorized]);
 
-  const kindOf = (name: string) => catalog?.items.find((k) => k.kind === name);
-  const current = connectors.find((c) => c.connector_id === selected);
-  const sources = groupSources(connectors);
+  const kindOf = useCallback(
+    (name: string) => catalog?.items.find((k) => k.kind === name),
+    [catalog],
+  );
+  const current = useMemo(
+    () => connectors.find((c) => c.connector_id === selected),
+    [connectors, selected],
+  );
+  const sources = useMemo(() => groupSources(connectors), [connectors]);
 
   // Row actions report failures in plain words; a lost session logs out.
-  const guarded = async (action: () => Promise<void>) => {
-    try {
-      await action();
-    } catch (e) {
-      if (e instanceof APIError && e.status === 401) onUnauthorized();
-      throw new Error(connectorMessage(e, catalog?.min_interval_seconds));
-    }
-  };
-  const onPause = (c: Connector) =>
-    guarded(async () => {
-      upsert(await disableConnector(c.connector_id, `pause:${c.connector_id}`));
-      notify(`« ${nameOf(c)} » en pause : plus de nouveaux articles jusqu’à la reprise.`);
-      onChanged();
-    });
+  const guarded = useCallback(
+    async (action: () => Promise<void>) => {
+      try {
+        await action();
+      } catch (e) {
+        if (e instanceof APIError && e.status === 401) onUnauthorized();
+        throw new Error(connectorMessage(e, catalog?.min_interval_seconds));
+      }
+    },
+    [onUnauthorized, catalog?.min_interval_seconds],
+  );
+  const onPause = useCallback(
+    (c: Connector) =>
+      guarded(async () => {
+        upsert(await disableConnector(c.connector_id, `pause:${c.connector_id}`));
+        notify(`« ${nameOf(c)} » en pause : plus de nouveaux articles jusqu’à la reprise.`);
+        onChanged();
+      }),
+    [guarded, upsert, notify, onChanged],
+  );
   // Asks the core to check the source now, then follows the instance until
   // that check is recorded (its health is evaluated again), a minute past
-  // the moment the core scheduled it at most.
-  const onRetry = (c: Connector) =>
-    guarded(async () => {
-      const id = c.connector_id;
-      const { run_at } = await requestRun(id, `retry:${id}:${Date.now()}`);
-      notify(`Nouvelle vérification de « ${nameOf(c)} » demandée.`);
-      const deadline = Math.max(Date.parse(run_at), Date.now()) + 60_000;
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, RETRY_POLL));
-        const fresh = await fetchConnector(id);
-        if (fresh.health.evaluated_at === c.health.evaluated_at) continue;
-        upsert(fresh);
-        notify(
-          displayState(fresh) === "active"
-            ? `« ${nameOf(c)} » répond de nouveau.`
-            : `« ${nameOf(c)} » ne répond toujours pas.`,
-        );
-        return;
-      }
-    });
+  // the moment the core scheduled it at most. Leaving the page, or retrying
+  // again, aborts the wait so no answer lands on an unmounted view.
+  const onRetry = useCallback(
+    (c: Connector) =>
+      guarded(async () => {
+        const id = c.connector_id;
+        retryController.current?.abort();
+        const controller = new AbortController();
+        retryController.current = controller;
+        const { run_at } = await requestRun(id, `retry:${id}:${Date.now()}`);
+        notify(`Nouvelle vérification de « ${nameOf(c)} » demandée.`);
+        const deadline = Math.max(Date.parse(run_at), Date.now()) + 60_000;
+        try {
+          while (Date.now() < deadline) {
+            await sleep(RETRY_POLL, controller.signal);
+            const fresh = await fetchConnector(id, controller.signal);
+            if (fresh.health.evaluated_at === c.health.evaluated_at) continue;
+            upsert(fresh);
+            notify(
+              displayState(fresh) === "active"
+                ? `« ${nameOf(c)} » répond de nouveau.`
+                : `« ${nameOf(c)} » ne répond toujours pas.`,
+            );
+            return;
+          }
+        } catch (e) {
+          if (controller.signal.aborted) return;
+          throw e;
+        } finally {
+          if (retryController.current === controller) retryController.current = null;
+        }
+      }),
+    [guarded, notify, upsert],
+  );
   // The core cannot re-enable an instance: resuming creates a new one on the
   // same Source Namespace, so collected Records keep their identity.
-  const onResume = (c: Connector) =>
-    guarded(async () => {
-      const next = await createConnector({
-        idempotency_key: `resume:${c.connector_id}`,
-        corpus_id: corpus,
-        source_namespace: c.source_namespace,
-        kind: c.kind,
-        config: c.config,
-        schedule: c.schedule,
-      });
-      upsert({ ...next, display_name: next.display_name ?? c.display_name });
-      notify(`La collecte de « ${nameOf(c)} » reprend.`);
-      onChanged();
-    });
-  const onRemove = (c: Connector) =>
-    guarded(async () => {
-      const { removed } = await removeSource(c.connector_id);
-      drop([...removed, c.connector_id]);
-      notify(`« ${nameOf(c)} » retirée. Les articles déjà reçus restent dans le fil.`);
-      onChanged();
-      setRemovals((n) => n + 1);
-    });
+  const onResume = useCallback(
+    (c: Connector) =>
+      guarded(async () => {
+        const next = await createConnector({
+          idempotency_key: `resume:${c.connector_id}`,
+          corpus_id: corpus,
+          source_namespace: c.source_namespace,
+          kind: c.kind,
+          config: c.config,
+          schedule: c.schedule,
+        });
+        upsert({ ...next, display_name: next.display_name ?? c.display_name });
+        notify(`La collecte de « ${nameOf(c)} » reprend.`);
+        onChanged();
+      }),
+    [guarded, corpus, upsert, notify, onChanged],
+  );
+  const onRemove = useCallback(
+    (c: Connector) =>
+      guarded(async () => {
+        const { removed } = await removeSource(c.connector_id);
+        drop([...removed, c.connector_id]);
+        notify(`« ${nameOf(c)} » retirée. Les articles déjà reçus restent dans le fil.`);
+        onChanged();
+        setRemovals((n) => n + 1);
+      }),
+    [guarded, drop, notify, onChanged],
+  );
 
   // The name is the facade's, for every instance of the source.
-  const onRename = (c: Connector, name: string) =>
-    guarded(async () => {
-      const { display_name } = await renameSource(c.connector_id, name);
-      setConnectors((list) =>
-        list.map((x) => (x.source_namespace === c.source_namespace ? { ...x, display_name } : x)),
-      );
-      notify(
-        display_name
-          ? `« ${nameOf(c)} » s’appelle maintenant « ${display_name} ».`
-          : `« ${nameOf(c)} » reprend son nom d’origine, « ${c.source_namespace} ».`,
-      );
-      onChanged();
-    });
+  const onRename = useCallback(
+    (c: Connector, name: string) =>
+      guarded(async () => {
+        const { display_name } = await renameSource(c.connector_id, name);
+        setConnectors((list) =>
+          list.map((x) => (x.source_namespace === c.source_namespace ? { ...x, display_name } : x)),
+        );
+        notify(
+          display_name
+            ? `« ${nameOf(c)} » s’appelle maintenant « ${display_name} ».`
+            : `« ${nameOf(c)} » reprend son nom d’origine, « ${c.source_namespace} ».`,
+        );
+        onChanged();
+      }),
+    [guarded, notify, onChanged],
+  );
 
   // Each source's numbers, counted by the facade over every article.
-  const week = weekBounds(now);
+  const week = useMemo(() => weekBounds(now), [now]);
+  const weekKey = week.join(",");
   const counted = useNumbers(
-    week.join(","),
+    weekKey,
     (signal) => fetchSourceStats(week, signal),
     onUnauthorized,
     feedItems,
     undefined,
     seen?.numbers,
   );
+  const countedCurrent = counted?.current ?? false;
+  const countedValue = counted?.value ?? null;
   // Remembered for the next visit, with the numbers of this week.
   useEffect(() => {
     if (status !== "ready" || !catalog) return;
-    const numbers = counted?.current ? { key: week.join(","), value: counted.value } : seen?.numbers;
+    const numbers =
+      countedCurrent && countedValue ? { key: weekKey, value: countedValue } : seen?.numbers;
     visited = { corpus, catalog, connectors, suggestions, numbers };
-  });
+  }, [
+    status,
+    catalog,
+    corpus,
+    connectors,
+    suggestions,
+    seen,
+    countedCurrent,
+    countedValue,
+    weekKey,
+  ]);
   // Only numbers for this week; while the facade still indexes, a source it
   // has not reached yet stays uncounted rather than zero.
-  const stats = counted?.current
-    ? new Map<string, SourceStats>(
-        Object.entries(counted.value.sources).map(([namespace, s]) => [
-          namespace,
-          { all: s.all, caught: s.caught, week: [...s.days].reverse(), first: s.first },
-        ]),
-      )
-    : null;
-  const whole = !!counted?.current && !counted.value.building;
-  const toCheck = sources.filter((c) => needsCheck(displayState(c))).length;
+  const stats = useMemo(
+    () =>
+      countedCurrent && countedValue
+        ? new Map<string, SourceStats>(
+            Object.entries(countedValue.sources).map(([namespace, s]) => [
+              namespace,
+              { all: s.all, caught: s.caught, week: [...s.days].reverse(), first: s.first },
+            ]),
+          )
+        : null,
+    [countedCurrent, countedValue],
+  );
+  const whole = countedCurrent && !!countedValue && !countedValue.building;
+  const toCheck = useMemo(
+    () => sources.filter((c) => needsCheck(displayState(c))).length,
+    [sources],
+  );
 
   return (
     <main
@@ -505,88 +589,112 @@ export function ConnectorsView({
         </section>
       )}
       {adding && catalog && (
-        <Dialog title="Ajouter une source" closeLabel="Fermer l’ajout de source" onClose={() => setAdding(false)}>
-          <div className="add-modal">
-            {catalog.items.some((k) => k.kind === "rss") ? (
-              <AddSource
-                catalog={catalog}
-                corpus={corpus}
-                suggestions={suggestions}
-                existing={connectors}
-                onCreated={(c, message) => {
-                  upsert(c);
-                  // Added: the dialog closes on the new card.
-                  setAdding(false);
-                  setHighlight(c.connector_id);
-                  notify(message);
-                  onChanged();
-                }}
-              />
-            ) : (
-              <p className="form-note">Les fils d’actualités ne sont pas disponibles sur ce déploiement.</p>
-            )}
-            <div className="form-aside">
-              <p>
-                Vous pouvez aussi{" "}
-                <button
-                  type="button"
-                  className="link-button"
-                  onClick={() => {
+        <Suspense
+          fallback={
+            <Dialog
+              title="Ajouter une source"
+              closeLabel="Fermer l’ajout de source"
+              onClose={() => setAdding(false)}
+            >
+              <LoadingState label="Chargement de l’ajout de source…" rows={2} />
+            </Dialog>
+          }
+        >
+          <Dialog title="Ajouter une source" closeLabel="Fermer l’ajout de source" onClose={() => setAdding(false)}>
+            <div className="add-modal">
+              {catalog.items.some((k) => k.kind === "rss") ? (
+                <AddSource
+                  catalog={catalog}
+                  corpus={corpus}
+                  suggestions={suggestions}
+                  existing={connectors}
+                  onCreated={(c, message) => {
+                    upsert(c);
+                    // Added: the dialog closes on the new card.
                     setAdding(false);
-                    onAdd();
+                    setHighlight(c.connector_id);
+                    notify(message);
+                    onChanged();
                   }}
-                >
-                  ajouter un texte à la main
-                </button>
-                {" "}ou{" "}
-                <button
-                  type="button"
-                  className="link-button"
-                  onClick={() => {
-                    setAdding(false);
-                    setUploadingImage(true);
-                  }}
-                >
-                  importer une image
-                </button>
-                , par exemple une note, un communiqué ou une photo : il apparaîtra dans le fil sous « Ajouté à la main ».
-              </p>
-              {catalog.items.length > 0 && (
+                />
+              ) : (
+                <p className="form-note">Les fils d’actualités ne sont pas disponibles sur ce déploiement.</p>
+              )}
+              <div className="form-aside">
                 <p>
+                  Vous pouvez aussi{" "}
                   <button
                     type="button"
                     className="link-button"
                     onClick={() => {
                       setAdding(false);
-                      setCreating(true);
+                      onAdd();
                     }}
                   >
-                    Ajouter un connecteur d’un autre type
+                    ajouter un texte à la main
                   </button>
+                  {" "}ou{" "}
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={() => {
+                      setAdding(false);
+                      setUploadingImage(true);
+                    }}
+                  >
+                    importer une image
+                  </button>
+                  , par exemple une note, un communiqué ou une photo : il apparaîtra dans le fil sous « Ajouté à la main ».
                 </p>
-              )}
-              {catalog.credential_deposits === "unavailable" && (
-                <p className="inline-note">
-                  <Key size={16} aria-hidden="true" /> Le dépôt d’identifiants est désactivé sur ce déploiement :
-                  seules les sources sans identifiant peuvent être ajoutées.
-                </p>
-              )}
+                {catalog.items.length > 0 && (
+                  <p>
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => {
+                        setAdding(false);
+                        setCreating(true);
+                      }}
+                    >
+                      Ajouter un connecteur d’un autre type
+                    </button>
+                  </p>
+                )}
+                {catalog.credential_deposits === "unavailable" && (
+                  <p className="inline-note">
+                    <Key size={16} aria-hidden="true" /> Le dépôt d’identifiants est désactivé sur ce déploiement :
+                    seules les sources sans identifiant peuvent être ajoutées.
+                  </p>
+                )}
+              </div>
             </div>
-          </div>
-        </Dialog>
+          </Dialog>
+        </Suspense>
       )}
       {creating && catalog && (
-        <CreateConnector
-          catalog={catalog}
-          corpus={corpus}
-          onClose={() => setCreating(false)}
-          onCreated={(c) => {
-            upsert(c);
-            setCreating(false);
-            setSelected(c.connector_id);
-            onChanged();
-          }}
-        />
+        <Suspense
+          fallback={
+            <Dialog
+              title="Ajouter un connecteur"
+              closeLabel="Fermer l’ajout de connecteur"
+              onClose={() => setCreating(false)}
+            >
+              <LoadingState label="Chargement de l’ajout de connecteur…" rows={3} />
+            </Dialog>
+          }
+        >
+          <CreateConnector
+            catalog={catalog}
+            corpus={corpus}
+            onClose={() => setCreating(false)}
+            onCreated={(c) => {
+              upsert(c);
+              setCreating(false);
+              setSelected(c.connector_id);
+              onChanged();
+            }}
+          />
+        </Suspense>
       )}
       {uploadingImage && (
         <Suspense
@@ -613,20 +721,34 @@ export function ConnectorsView({
         </Suspense>
       )}
       {current && catalog && (
-        <ConnectorDetail
-          connector={current}
-          kind={kindOf(current.kind)}
-          catalog={catalog}
-          stats={stats && (stats.get(current.source_namespace) || (whole ? NO_ARTICLES : null))}
-          now={now}
-          onClose={() => setSelected(null)}
-          onChanged={(c) => {
-            upsert(c);
-            onChanged();
-          }}
-          onRename={onRename}
-          onRemove={onRemove}
-        />
+        <Suspense
+          fallback={
+            <Dialog
+              title="Réglages"
+              label={`Réglages de ${nameOf(current)}`}
+              closeLabel="Fermer les réglages"
+              onClose={() => setSelected(null)}
+              wide
+            >
+              <LoadingState label="Chargement des réglages…" rows={3} />
+            </Dialog>
+          }
+        >
+          <ConnectorDetail
+            connector={current}
+            kind={kindOf(current.kind)}
+            catalog={catalog}
+            stats={stats && (stats.get(current.source_namespace) || (whole ? NO_ARTICLES : null))}
+            now={now}
+            onClose={() => setSelected(null)}
+            onChanged={(c) => {
+              upsert(c);
+              onChanged();
+            }}
+            onRename={onRename}
+            onRemove={onRemove}
+          />
+        </Suspense>
       )}
     </main>
   );
