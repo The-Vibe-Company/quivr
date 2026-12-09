@@ -111,3 +111,64 @@ test("day counts are served stale while one recount runs, and dropped when the c
   assert.deepEqual(await days(), counted(4));
   assert.equal(asked.length, 16);
 });
+
+// A full feed drops its oldest item, ties broken as newestFirst sorts them:
+// at the same time, the greatest Record id is the oldest.
+test("a full feed drops its oldest item for a live arrival", async (t) => {
+  const at = "2026-01-01T12:00:00Z";
+  const id = (n) => `r${String(n).padStart(4, "0")}`;
+  const listed = Array.from({ length: 1000 }, (_, n) => ({
+    record_id: id(n), current_version_id: `v-${id(n)}`, withdrawn: false, source: { corpus_id: "demo", namespace: "archive" },
+  }));
+  const record = (rid) => listed.find((r) => r.record_id === rid) ||
+    { record_id: rid, current_version_id: `v-${rid}`, withdrawn: false, source: { corpus_id: "demo", namespace: "archive" } };
+  const encoder = new TextEncoder();
+  // The live arrivals: a tie that sorts after every item, then one that sorts before most.
+  const arrivals = ["r9999", "r0000a"];
+  // The reconnection after the stream ends waits on a timer that never fires.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    start(controller) {
+      for (const rid of arrivals)
+        controller.enqueue(encoder.encode(
+          `id: c-${rid}\nevent: change\ndata: ${JSON.stringify({ resource: { kind: "record", id: rid }, occurred_at: at })}\n\n`,
+        ));
+      controller.close();
+    },
+  })));
+  const feed = createFeed({
+    core: "http://core",
+    key: "key",
+    corpus: "demo",
+    upstream: async (path) => {
+      const url = new URL(path, "http://core");
+      if (url.pathname === "/v0/changes") return { status: 200, data: { next_cursor: "c0" } };
+      if (url.pathname === "/v0/records") {
+        const from = Number(url.searchParams.get("page_cursor") || 0);
+        return { status: 200, data: { items: listed.slice(from, from + 100), next_page_cursor: from + 100 < 1000 ? String(from + 100) : undefined } };
+      }
+      if (url.pathname === "/v0/records/lookup") return { status: 405, data: {} };
+      const [, , , rid, versions] = url.pathname.split("/");
+      if (!versions) return { status: 200, data: record(rid) };
+      return { status: 200, data: {
+        version_id: `v-${rid}`, accepted_at: at,
+        manifest: { parts: [{ role: "title", content: { kind: "text", text: `Article ${rid}` } }] },
+      } };
+    },
+  });
+  const shown = [];
+  let ended;
+  const consumed = new Promise((resolve) => (ended = resolve));
+  feed.listen((event, data) => {
+    // The stream went quiet once every arrival was read.
+    if (event === "status" && !data.live) ended();
+    if (event === "item" && arrivals.includes(data.record_id)) shown.push(data.record_id);
+  });
+  feed.start();
+  await consumed;
+  feed.stop();
+  // r9999 was the oldest once added, so it left at once; r0000a pushed r0999 out.
+  assert.deepEqual(shown, ["r0000a"]);
+  const { items } = await feed.snapshot();
+  assert.deepEqual(items.slice(0, 2).map((item) => item.record_id), ["r0000", "r0000a"]);
+});

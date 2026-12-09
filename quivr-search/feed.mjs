@@ -258,7 +258,10 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
     index?.note(item);
     items.set(item.record_id, item);
     if (items.size > MAX_ITEMS) {
-      const oldest = [...items.values()].sort(newestFirst).at(-1);
+      // The last item newestFirst would sort, in one pass.
+      let oldest;
+      for (const candidate of items.values())
+        if (!oldest || newestFirst(candidate, oldest) > 0) oldest = candidate;
       items.delete(oldest.record_id);
       if (oldest.record_id === item.record_id) return;
     }
