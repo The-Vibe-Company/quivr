@@ -179,6 +179,9 @@ const catalogFor = (corpus) => {
         corpus,
         caught: () => (corpus === corpora.demo() ? alerts.matched(corpus) : {}),
         ready: () => feedFor(corpus).ready(),
+        // Reuse the records and versions the feed, Explorer and Images readers
+        // already cached instead of reading each Version again for the index.
+        records: recordReads,
       }),
     );
   return catalogs.get(corpus);
@@ -403,6 +406,10 @@ const MAX_THUMBNAIL_CACHE_BYTES = 64 << 20;
 const MAX_THUMBNAIL_BYTES = 2 << 20;
 const MAX_THUMBNAILS = 4096;
 const thumbnails = new Map();
+// Concurrent requests for one immutable thumbnail share one engine read; the
+// flight is deleted as soon as it settles, so this map only holds in-flight
+// keys.
+const thumbnailFlights = new Map();
 let thumbnailBytes = 0;
 
 function evictThumbnail(key) {
@@ -611,6 +618,86 @@ async function readPreview(cacheKey, upstreamPath, corpusId, signal) {
     until: Date.now() + PREVIEW_TTL_MS,
   };
   if (!signal.aborted) rememberPreview(cacheKey, entry);
+  return { entry };
+}
+
+// One engine read of a thumbnail, shared by the requests waiting on it. It
+// settles to `{ entry }` (bytes the engine has just confirmed, kept in the
+// thumbnail cache) or `{ response }`: an engine answer that is not a cacheable
+// image (its body, if any, streams to the first request that claims it; any
+// other request reads the engine again on its own). The caller's own
+// If-None-Match is answered from the shared entry, so it never narrows the
+// shared read of the other waiters.
+async function readThumbnail(cacheKey, upstreamPath, corpusId, signal) {
+  const cached = thumbnails.get(cacheKey);
+  const upstreamRes = await upstreamStream(upstreamPath, {
+    ifNoneMatch: cached?.upstreamTag,
+    signal,
+  });
+  if (upstreamRes.status === 304) {
+    await upstreamRes.body?.cancel();
+    if (cached) {
+      if (thumbnails.get(cacheKey) === cached) {
+        thumbnails.delete(cacheKey);
+        thumbnails.set(cacheKey, cached);
+      }
+      return { entry: cached };
+    }
+    return { notModified: true, etag: upstreamRes.headers.get("etag") };
+  }
+  if (upstreamRes.status !== 200) {
+    await upstreamRes.body?.cancel();
+    if (upstreamRes.status === 404 || upstreamRes.status === 403) {
+      if (cached && thumbnails.get(cacheKey) === cached) evictThumbnail(cacheKey);
+    }
+    return { status: upstreamRes.status };
+  }
+  if (!upstreamRes.body)
+    return { response: { status: 200, headers: upstreamRes.headers, body: null }, claimable: true };
+  const { head, contentType, etag, length } = partContentHead(upstreamRes);
+  const passthrough = (body) => {
+    const result = { response: { status: 200, headers: upstreamRes.headers, body }, claimable: true };
+    // Nobody left to stream it: give the engine's connection back.
+    setImmediate(() => {
+      if (result.claimable) body.cancel().catch(() => {});
+    });
+    return result;
+  };
+  if (!etag || !SAFE_INLINE_IMAGES.has(contentType) || (length && Number(length) > MAX_THUMBNAIL_BYTES))
+    return passthrough(upstreamRes.body);
+  const reader = upstreamRes.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.byteLength;
+    if (size > MAX_THUMBNAIL_BYTES) {
+      // Larger than its length said, or than the cap: stream it as read.
+      return passthrough(new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+        },
+        async pull(controller) {
+          const next = await reader.read();
+          if (next.done) controller.close();
+          else controller.enqueue(next.value);
+        },
+        cancel(reason) {
+          return reader.cancel(reason);
+        },
+      }));
+    }
+  }
+  const bytes = Buffer.concat(chunks, size);
+  const entry = {
+    head: { ...head, "Content-Length": String(bytes.length) },
+    bytes,
+    upstreamTag: etag,
+    corpusId,
+  };
+  if (!signal.aborted) rememberThumbnail(cacheKey, entry.head, entry.bytes, etag, corpusId);
   return { entry };
 }
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -1272,12 +1359,44 @@ async function authorizeRecord(id, signal) {
   rememberRecordCorpus(id, corpusId);
   return record;
 }
+// The kinds of connector the sources page offers change only when an admin
+// changes the engine's plugins or a connector mutation runs. A short
+// stale-while-revalidate cache keeps repeated UI loads off the core, serving
+// the last list while one revalidation runs in the background; a mutation
+// drops it so the next load reads the engine.
+const CONNECTOR_KINDS_FRESH_MS =
+  Number(process.env.DEMO_CONNECTOR_KINDS_MS) || 60_000;
+const CONNECTOR_KINDS_STALE_MS = CONNECTOR_KINDS_FRESH_MS * 5;
+let connectorKinds;
+function invalidateConnectorKinds() {
+  connectorKinds = undefined;
+}
+function connectorKindsSWR(path) {
+  const entry = (connectorKinds ??= {});
+  const age = Date.now() - entry.readAt;
+  if (age < CONNECTOR_KINDS_FRESH_MS) return entry.response;
+  entry.pending ??= upstream(path).then((response) => {
+    // Server-Timing describes the current request, not the cached core read.
+    if (response.status === 200) {
+      entry.response = { status: 200, data: response.data };
+      entry.readAt = Date.now();
+    }
+    return response;
+  }).finally(() => {
+    entry.pending = undefined;
+  });
+  if (age < CONNECTOR_KINDS_STALE_MS && entry.response) {
+    void entry.pending.catch(() => {});
+    return entry.response;
+  }
+  return entry.pending;
+}
 // Connector routes are fenced to the demo corpus: an instance of any other
 // corpus is reported missing before a read or a mutation is relayed. Secrets
 // in request bodies are relayed once and never logged or kept.
 async function connectorRoute(req, path, url, corpus) {
   if (path === "/v0/connector-kinds" && req.method === "GET")
-    return upstream(path);
+    return connectorKindsSWR(path);
   if (path === "/v0/connectors" && req.method === "GET") {
     const query = new URLSearchParams({ corpus_id: corpus });
     for (const name of ["page_cursor", "limit"]) {
@@ -1317,6 +1436,7 @@ async function connectorRoute(req, path, url, corpus) {
 async function mutateConnector(path, method, body, id) {
   logoOwners.delete(id);
   logoOwnershipRevision++;
+  invalidateConnectorKinds();
   try {
     const response = await upstream(path, method, body);
     if (method === "POST" && path === "/v0/connectors") logoOwners.delete(response.data?.connector_id);
@@ -1421,6 +1541,7 @@ async function removeSource(req, corpus) {
     logoOwners.delete(id);
   }
   logoOwnershipRevision++;
+  invalidateConnectorKinds();
   await saveState();
   return { status: 200, data: { removed: siblings.map((c) => c.connector_id) } };
 }
@@ -1626,7 +1747,8 @@ async function handle(req, res) {
         let upstreamRes;
         // A preview without Range is read once for every request waiting on
         // it, and its bytes come from the preview cache once the engine
-        // confirms them. Ranges, originals and thumbnails read on their own.
+        // confirms them. Ranges and originals read on their own; thumbnails
+        // share one engine read below.
         if (variant === "preview" && req.headers.range === undefined) {
           const previewKey = JSON.stringify([PREVIEW_PRINCIPAL, authorized.corpusId, recordId, versionId, partKey, variant]);
           const shared = await joinFlight(
@@ -1654,6 +1776,64 @@ async function handle(req, res) {
           }
           if (!("claimable" in shared)) upstreamRes = shared.response;
           else if (shared.claimable) {
+            shared.claimable = false;
+            upstreamRes = shared.response;
+          }
+        }
+        // Thumbnails of one (record, version, part) are immutable and often
+        // requested together: one engine read answers every waiter, and a
+        // caller that leaves only stops its own wait. The shared read is
+        // bounded, cleaned when it settles leaving no rejected promise, and
+        // keeps the exact head the engine's answer produced.
+        if (cacheKey) {
+          const shared = await joinFlight(
+            thumbnailFlights,
+            cacheKey,
+            (flight) => readThumbnail(cacheKey, upstreamPath, authorized.corpusId, AbortSignal.any([flight, scope])),
+            signal,
+          );
+          if (shared.entry) {
+            if (scope.aborted) throw fail(404, "Document introuvable.");
+            const { head } = shared.entry;
+            if (ifNoneMatch?.trim() === "*" || fresh(req, head.ETag)) {
+              res.writeHead(304, {
+                "Cache-Control": PART_CONTENT_CACHE_CONTROL,
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": CONTENT_CSP,
+                ETag: head.ETag,
+              });
+              res.end();
+              return;
+            }
+            res.writeHead(200, head);
+            res.end(shared.entry.bytes);
+            return;
+          }
+          if (shared.notModified) {
+            if (scope.aborted) throw fail(404, "Document introuvable.");
+            const head = {
+              "Cache-Control": PART_CONTENT_CACHE_CONTROL,
+              "X-Content-Type-Options": "nosniff",
+              "Content-Security-Policy": CONTENT_CSP,
+            };
+            if (shared.etag) head.ETag = `W/${shared.etag.replace(/^W\//, "")}`;
+            res.writeHead(304, head);
+            res.end();
+            return;
+          }
+          if (shared.status !== undefined) {
+            if (scope.aborted) throw fail(404, "Document introuvable.");
+            if (shared.status === 404 || shared.status === 403)
+              throw fail(404, "Contenu introuvable.");
+            if (shared.status === 400 || shared.status === 422)
+              throw fail(shared.status, "Requête de contenu invalide.");
+            if (shared.status === 429)
+              throw fail(429, "Trop de requêtes. Réessayez.");
+            throw fail(503, "Ce contenu est momentanément indisponible. Réessayez.");
+          }
+          if (shared.response && shared.claimable) {
+            // The first waiter streams the engine's answer; the others ask
+            // again on their own, as they would without a shared read.
             shared.claimable = false;
             upstreamRes = shared.response;
           }
