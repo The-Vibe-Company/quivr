@@ -704,17 +704,21 @@ func hydrationLookupsSQL(response, hot bool) string {
 	if response {
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation"
 		innerSegmentFields = segmentFields
-		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.extensions_blob_id,v.transcript"
-		innerVersionFields = ",v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata,v.extensions_blob_id,v.extensions->'audio-transcribe.transcript'->'data' AS transcript"
+		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript"
+		innerVersionFields = `,v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata,
+		    (c.display_metadata_missing OR c.display_version_id<>v.id) AS needs_extensions_blob,
+		    v.extensions_blob_id,v.extensions->'audio-transcribe.transcript'->'data' AS transcript`
 		generationFields = ",g.spaces,g.space_id," + servedSpacesSQL + " AS served_spaces"
 	}
 	if response || hot {
-		leadArg, leadField = ",$8::boolean[]", ",include_lead"
+		leadArg, leadField = ",$8::boolean[],$9::boolean[]", ",include_lead,display_metadata_missing"
 		recordKey = ",r.record_key"
 	}
+	if response {
+		leadArg += ",$10::text[]"
+		leadField += ",display_version_id"
+	}
 	if hot {
-		leadArg += ",$9::boolean[]"
-		leadField += ",display_metadata_missing"
 		outerVersionFields = ",v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript"
 		innerVersionFields = `,CASE WHEN c.display_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
 		    c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob,
@@ -774,23 +778,33 @@ CROSS JOIN LATERAL (SELECT pc.organization,pc.version_id,pc.plugin_id FROM proje
 
 // hydrationVisibility applies the canonical access predicate to the Record
 // fields from the lookup in located, avoiding a second seek for the same row.
-// leads binds the per-candidate requests ($8) that only hydrateSQL reads.
-func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.Candidate, leads, hot bool) (string, []any) {
+// Only response lookups bind the per-candidate lead and display requests.
+func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.Candidate, response, hot bool) (string, []any) {
 	args := hydrationArgs(scope, cs)
-	if leads {
+	if response || hot {
 		include := make([]bool, len(cs))
+		missing := make([]bool, len(cs))
+		var versions []string
+		if response {
+			versions = make([]string, len(cs))
+		}
 		for i, c := range cs {
 			include[i] = c.IncludeLead
-		}
-		args = append(args, include)
-	}
-	if hot {
-		missing := make([]bool, len(cs))
-		for i, c := range cs {
 			d := c.DisplayPayload
-			missing[i] = d != nil && (d.Compact || d.Region != nil) && len(d.CommonMetadata) == 0
+			if hot {
+				missing[i] = d != nil && (d.Compact || d.Region != nil) && len(d.CommonMetadata) == 0
+			} else {
+				missing[i] = d == nil || len(commonMetadataObject(d.CommonMetadata)) == 0 ||
+					(c.VersionID != "" && d.VersionID != "" && c.VersionID != d.VersionID)
+				if !missing[i] {
+					versions[i] = cmp.Or(c.VersionID, d.VersionID)
+				}
+			}
 		}
-		args = append(args, missing)
+		args = append(args, include, missing)
+		if response {
+			args = append(args, versions)
+		}
 	}
 	acl := visibilityPredicate(ctx, &args, "c")
 	return acl, args
@@ -827,7 +841,7 @@ var hydrateSourcesSQL = `CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='
 ) END`
 
 // hydrateRowFieldsSQL lists the columns of a hit or lead row of hydrateSQL.
-const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,extensions_blob_id,title,transcript`
+const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,needs_extensions_blob,extensions_blob_id,source_media_type,title,transcript`
 
 // For pre-expansion writes, sort only the requested segmentation's segments
 // to retain the lowest-ordinal, then lowest-ID ordering of the old lead index.
@@ -935,19 +949,23 @@ var hydrateRowsSQL = `
  SELECT l.n,true,'',NULL,l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
 `
 
+// Text ranges may have transcript timestamps even without an audio MIME
+// type or a playable Part. Compaction leaves no inline transcript marker.
+const hydrateExtensionsSQL = `NOT c.lead AND c.extensions_blob_id IS NOT NULL AND
+ (c.needs_extensions_blob OR ` + hotHydrateAudioExtensionSQL + ` OR
+  (c.start_offset<c.end_offset AND c.derivation->>'region' IS NULL AND c.modality IN ('','text','audio')))`
+
 var hydrateResultSQL = `SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.namespace,c.record_key,c.accepted_at,
  c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
  jsonb_build_object('source_ranges',c.derivation->'source_ranges','source_separator',c.derivation->'source_separator','region',c.derivation->'region','temporal',c.derivation->'temporal','modality',c.derivation->'modality','ordinal',coalesce((c.derivation->>'ordinal')::integer,0)),
  ` + hydrateSourcesSQL + `,
  coalesce(c.title,''),c.common_metadata,
- CASE WHEN NOT c.lead AND c.extensions_blob_id IS NOT NULL THEN
+ NOT c.lead AND c.extensions_blob_id IS NOT NULL,
+ CASE WHEN ` + hydrateExtensionsSQL + ` THEN
  jsonb_build_object('key',xb.object_key,'sha256',xb.sha256,'size',xb.byte_length) END,
  coalesce(s.segment_count,0),c.transcript,` + hydrateTranscriptAudioSQL + `,
  ` + hydrateMediaFieldsSQL + `
 FROM rows c
-LEFT JOIN LATERAL (SELECT xb.organization,xb.blob_id,xb.object_key,xb.sha256,xb.byte_length FROM content_blobs xb
- WHERE NOT c.lead AND c.extensions_blob_id IS NOT NULL AND (xb.organization,xb.blob_id)>=(c.organization,c.extensions_blob_id)
- ORDER BY xb.organization,xb.blob_id LIMIT 1) xb ON (xb.organization,xb.blob_id)=(c.organization,c.extensions_blob_id)
 LEFT JOIN storage_orgs so ON NOT c.lead AND so.organization=c.organization
 LEFT JOIN storage_space_ids sp ON NOT c.lead AND sp.space_id=c.embedding_space
 LEFT JOIN LATERAL (SELECT s.organization,s.id,s.segment_count FROM segmentations s
@@ -964,6 +982,9 @@ LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_
  ORDER BY b.organization,b.blob_id LIMIT 1) b ON (b.organization,b.blob_id)=(c.organization,p.blob_id)
 ` + hydrateEmbeddingSQL + `
 LEFT JOIN LATERAL (` + hydrateMediaPartSQL + `) bp ON true
+LEFT JOIN LATERAL (SELECT xb.organization,xb.blob_id,xb.object_key,xb.sha256,xb.byte_length FROM content_blobs xb
+ WHERE ` + hydrateExtensionsSQL + ` AND (xb.organization,xb.blob_id)>=(c.organization,c.extensions_blob_id)
+ ORDER BY xb.organization,xb.blob_id LIMIT 1) xb ON (xb.organization,xb.blob_id)=(c.organization,c.extensions_blob_id)
 ` + hydrateThumbnailSQL
 
 // prefixed qualifies each column of a comma-separated list with prefix.
@@ -1222,7 +1243,7 @@ func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scop
 }
 
 func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, []int, error) {
-	acl, args := hydrationVisibility(ctx, scope, cs, true, true)
+	acl, args := hydrationVisibility(ctx, scope, cs, false, true)
 	rows, err := database(ctx, s.Pool).Query(ctx, hotHydrateHeadSQL+acl+hotHydrateTailSQL, args...)
 	if err != nil {
 		return nil, nil, err
@@ -1614,7 +1635,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 			continue
 		}
 		var n int
-		var lead bool
+		var lead, compactedMetadata bool
 		var l content.Located
 		var acceptedAt *time.Time
 		var derivation, sourcesRaw, commonMetadata, extensionsBlob, transcriptAudio []byte
@@ -1623,7 +1644,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		h := &l.Hydrated
 		targets := []any{&n, &lead, &h.RecordID, &h.VersionID, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt,
 			&h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
-			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &extensionsBlob, &h.TotalPassages, &l.Transcript, &transcriptAudio,
+			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &compactedMetadata, &extensionsBlob, &h.TotalPassages, &l.Transcript, &transcriptAudio,
 			&media.PartKey, &media.MediaType, &media.BlobID, &mediaWidth, &mediaHeight, &media.ThumbnailObjectKey, &media.Modality}
 		if len(hot) > 0 {
 			targets = append(targets, nil, nil, nil)
@@ -1647,6 +1668,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		if !scope.Contains(h.CorpusID) {
 			continue
 		}
+		c := cs[n-1]
 		metadataBlob, err := versionJSONBlob(extensionsBlob)
 		if err != nil {
 			return nil, err
@@ -1656,13 +1678,16 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 				return nil, content.ErrArtifactMissing
 			}
 			l.ExtensionsBlob = *metadataBlob
+		} else if compactedMetadata {
+			// The SQL only omitted the reference when the display metadata
+			// matched this Version and no transcript facts were needed.
+			h.CommonMetadata = c.DisplayPayload.CommonMetadata
 		}
 		if l.ManifestBlob.Key == "" {
 			if l.Sources, err = decodeHydratedSources(len(h.Segment.Derivation.SourceRanges), sourcesRaw); err != nil {
 				return nil, err
 			}
 		}
-		c := cs[n-1]
 		h.GenerationID = c.GenerationID
 		if acceptedAt != nil {
 			h.AcceptedAt = *acceptedAt
