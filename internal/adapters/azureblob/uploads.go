@@ -68,20 +68,26 @@ func (s *Store) sign(ctx context.Context, key string, ttl time.Duration, permiss
 	if err != nil {
 		return "", time.Time{}, errors.New("Azure Blob signed reference unavailable")
 	}
-	target, err := url.Parse(s.container.NewBlobClient(key).URL())
-	if err != nil {
-		return "", time.Time{}, errors.New("invalid Azure Blob signed reference")
-	}
-	target.RawQuery = query.Encode()
-	return target.String(), expires, nil
+	// The SDK escapes the whole blob name as one path segment, including slashes.
+	return s.baseBlobURL + url.PathEscape(key) + "?" + query.Encode(), expires, nil
+}
+
+type delegationKey struct {
+	credential *service.UserDelegationCredential
+	expiry     time.Time
 }
 
 func (s *Store) signingCredential(ctx context.Context, expires time.Time) (*service.UserDelegationCredential, error) {
+	const skew = 5 * time.Minute
+	minExpiry := expires.Add(skew)
+	if cached := s.delegation.Load(); cached != nil && cached.expiry.After(minExpiry) {
+		return cached.credential, nil
+	}
 	s.delegationMu.Lock()
 	defer s.delegationMu.Unlock()
-	const skew = 5 * time.Minute
-	if s.delegation != nil && s.keyExpiry.After(expires.Add(skew)) {
-		return s.delegation, nil
+	// Another signer may have refreshed the key while we waited for the lock.
+	if cached := s.delegation.Load(); cached != nil && cached.expiry.After(minExpiry) {
+		return cached.credential, nil
 	}
 	now := time.Now().UTC()
 	keyExpiry := now.Add(time.Hour)
@@ -97,7 +103,7 @@ func (s *Store) signingCredential(ctx context.Context, expires time.Time) (*serv
 	if err != nil {
 		return nil, errors.New("Azure Blob user delegation key unavailable")
 	}
-	s.delegation, s.keyExpiry = credential, keyExpiry
+	s.delegation.Store(&delegationKey{credential: credential, expiry: keyExpiry})
 	return credential, nil
 }
 
