@@ -1,11 +1,15 @@
 """Checks for the hashed term denylist guard."""
+import hashlib
 import io
 import pathlib
 import subprocess
 import tempfile
 import unittest
 
-import denylist as d
+if __package__:
+    from . import denylist as d
+else:
+    import denylist as d
 
 # Dummy terms used only by these tests.
 TERMS = {d.digest('zorblax'), d.digest('acme widgets')}
@@ -44,10 +48,25 @@ class Findings(unittest.TestCase):
         self.assertTrue(d._is_opaque_blob(unpadded))
 
     def test_legacy_pre_nfkd_hash_still_matches(self):
-        import hashlib
         # Legacy pre-NFKD hash of "Zörblax" dropped "ö" and stored "z rblax".
         legacy_hash = hashlib.sha256((d.SALT + 'z rblax').encode()).hexdigest()
         self.assertEqual([(line, term) for line, term in d.find_in_text('Zörblax', {legacy_hash})], [(1, 'z rblax')])
+
+    def test_folded_and_raw_bigrams_preserve_order_on_the_next_line(self):
+        legacy_hash = hashlib.sha256((d.SALT + 'acm widgets').encode()).hexdigest()
+        self.assertEqual(
+            list(d.find_in_text('Acmé\nWidgets', TERMS | {legacy_hash})),
+            [(2, 'acme widgets'), (2, 'acm widgets')],
+        )
+
+    def test_matches_repeat_on_every_line_in_stream_order(self):
+        self.assertEqual(
+            self.matches('Acme-Widgets Zörblax Zorblax\nAcme-Widgets Zörblax Zorblax\n'
+                         'Ａｃｍｅ.Wi\u0301dgets ｚｏｒｂｌａｘ'),
+            [(1, 'zorblax'), (1, 'acme widgets'),
+             (2, 'zorblax'), (2, 'acme widgets'),
+             (3, 'zorblax'), (3, 'acme widgets')],
+        )
 
     def test_versioned_identifiers_and_paths_still_match(self):
         for text in ('internal/ZorblaxPlugin/v2', 'ZorblaxPluginV2Handler', 'github.com/org/ZorblaxDocs/tree/v2',
@@ -82,14 +101,16 @@ class Repository(unittest.TestCase):
             (root / '.gitignore').write_text('ignored.txt\n')
             (root / 'tracked.md').write_text('clean\nzorblax\n')
             subprocess.run(['git', '-C', tmp, 'add', '.'], check=True)
-            (root / 'untracked.md').write_text('Acme Widgets\n')
+            (root / 'untracked.md').write_text('Acme\nWídgets\nAcmé\nWidgets\nzorblax\n')
             (root / 'ignored.txt').write_text('zorblax\n')
             (root / 'image.bin').write_bytes(b'\x00zorblax')
-            (root / 'zorblax-notes.md').write_text('clean\n')
+            (root / 'Zörblax-notes.md').write_text('Acme\n\nWidgets\n')
             found = d.scan(root, TERMS)
         self.assertEqual(
             sorted((str(path), line, term) for path, line, term in found),
-            [('tracked.md', 2, 'zorblax'), ('untracked.md', 1, 'acme widgets'), ('zorblax-notes.md', 0, 'zorblax')],
+            [('Zörblax-notes.md', 0, 'zorblax'), ('tracked.md', 2, 'zorblax'),
+             ('untracked.md', 2, 'acme widgets'), ('untracked.md', 4, 'acme widgets'),
+             ('untracked.md', 5, 'zorblax')],
         )
 
     def test_denylist_file_ignores_comments(self):
@@ -107,9 +128,19 @@ class Command(unittest.TestCase):
             out = io.StringIO()
             code = d.main(['--denylist', str(path), '--stdin'], stdin=io.StringIO('a\nZorblax\n'), stdout=out)
             self.assertEqual(code, 1)
-            self.assertIn('<stdin>:2', out.getvalue())
+            self.assertEqual(
+                out.getvalue(),
+                '<stdin>:2: denylisted term "zorblax"\n'
+                '1 denylisted occurrence(s); see scripts/denylist.py\n',
+            )
             clean = d.main(['--denylist', str(path), '--stdin'], stdin=io.StringIO('fine'), stdout=io.StringIO())
             self.assertEqual(clean, 0)
+
+    def test_hash_mode_prints_the_salted_normalized_digest(self):
+        out = io.StringIO()
+        code = d.main(['--hash', 'Ａｃｍｅ-Wídgets'], stdout=out)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), hashlib.sha256(b'quivr-denylist:acme widgets').hexdigest() + '\n')
 
 
 if __name__ == '__main__':

@@ -11,7 +11,22 @@ outputs:
 runs:
   using: composite
   steps:
+  - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+    id: cosign-cache
+    continue-on-error: true
+    with:
+      path: ${{ runner.temp }}/image-security/tools/cosign
+      key: cosign-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/cosign/go.mod', 'tools/cosign/go.sum', 'scripts/install_cosign.sh') }}
+  - name: Check the cached Cosign binary
+    id: cached-cosign
+    if: steps.cosign-cache.outputs.cache-hit == 'true'
+    shell: bash
+    run: |
+      if timeout --kill-after=5s 15s bash scripts/install_cosign.sh "$RUNNER_TEMP/image-security/tools" --check-cache; then
+        echo "ready=true" >> "$GITHUB_OUTPUT"
+      fi
   - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+    if: steps.cached-cosign.outputs.ready != 'true'
     with:
       go-version-file: tools/cosign/go.mod
       cache-dependency-path: tools/cosign/go.sum
@@ -35,6 +50,7 @@ runs:
   - name: Verify Cosign and prepare the current Grype database
     shell: bash
     env:
+      COSIGN_CACHE_READY: ${{ steps.cached-cosign.outputs.ready }}
       GRYPE_DB_CACHE_DIR: ${{ runner.temp }}/image-security/grype-db
       GRYPE_DB_VALIDATE_AGE: 'true'
       GRYPE_DB_VALIDATE_BY_HASH_ON_START: 'true'
@@ -52,12 +68,20 @@ runs:
       # A cold update downloads and unpacks a multi-gigabyte database.
       timeout --kill-after=5s 6m "$tools_dir/grype" db update &
       database_update=$!
-      timeout --kill-after=5s 10m bash scripts/install_cosign.sh "$tools_dir"
+      if [ "$COSIGN_CACHE_READY" != 'true' ]; then
+        timeout --kill-after=5s 10m bash scripts/install_cosign.sh "$tools_dir"
+      fi
       if ! wait "$database_update"; then
         echo "::error::Failed to update the Grype vulnerability database"
         exit 1
       fi
       "$tools_dir/grype" db status
+  - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+    if: steps.cosign-cache.outputs.cache-hit != 'true'
+    continue-on-error: true
+    with:
+      path: ${{ runner.temp }}/image-security/tools/cosign
+      key: ${{ steps.cosign-cache.outputs.cache-primary-key }}
   - name: Pack the checked inputs with executable modes
     shell: bash
     run: tar --zstd -cf "$RUNNER_TEMP/image-security.tar.zst" -C "$RUNNER_TEMP/image-security" tools grype-db
