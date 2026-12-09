@@ -106,7 +106,13 @@ test("modality round-trips in URL state (omitted for all/invalid) and adds no pr
   assert.equal(textState.modality, "text");
   assert.equal(writeState(textState).toString(), "modality=text");
 
-  for (const raw of ["all", "audio", ""]) {
+  // Audio ranks by relevance by default, as images do.
+  const audioState = readState(new URLSearchParams("modality=audio&q=budget"));
+  assert.equal(audioState.modality, "audio");
+  assert.equal(audioState.sort, "relevance");
+  assert.equal(writeState(audioState).toString(), "q=budget&modality=audio");
+
+  for (const raw of ["all", "video", ""]) {
     const state = readState(new URLSearchParams(raw ? { modality: raw } : {}));
     assert.equal("modality" in state, false);
     assert.equal(writeState({ ...state, modality: "all" }).has("modality"), false);

@@ -20,7 +20,7 @@
   min-width: 0;
   min-height: 0;
 }
-.explorer > :not(.explorer-columns, .explorer-gallery) {
+.explorer > :not(.explorer-columns, .explorer-gallery, .explorer-audio) {
   flex-shrink: 0;
 }
 
@@ -309,6 +309,18 @@
   padding: 2px 2px 8px;
 }
 .explorer-gallery .empty {
+  padding: 48px 24px;
+}
+/* Audio: one column of recordings, scrolling itself like the gallery. */
+.explorer-audio {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 2px 2px 8px;
+}
+.explorer-audio .empty {
   padding: 48px 24px;
 }
 .explorer-image-strip {
@@ -1711,7 +1723,8 @@
     overflow: visible;
   }
   /* The gallery grows with its photos: the page scrolls, not the gallery. */
-  .explorer-gallery {
+  .explorer-gallery,
+  .explorer-audio {
     flex: none;
     overflow: visible;
   }

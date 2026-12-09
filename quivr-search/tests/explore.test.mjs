@@ -399,7 +399,7 @@ test("facets send native modality alongside explicit predicates and retry on old
   legacy = true;
   await ask({ accuracy: "exact", modality: "text", metadata: JSON.stringify([desk]) });
   assert.deepEqual(sent.slice(-2), [["text", [desk]], [undefined, [desk, texts]]]);
-  await assert.rejects(ask({ modality: "audio" }), (error) => error.status === 422);
+  await assert.rejects(ask({ modality: "video" }), (error) => error.status === 422);
 });
 
 test("Explorer page forwards abort signal and stops follow-up hydration when client leaves", async () => {
@@ -902,7 +902,7 @@ test("Explorer modality=all search omits include_media, preserves hit media/scor
 
   // Invalid modality parameter is rejected with 422.
   await assert.rejects(
-    explorer.page(new URLSearchParams({ modality: "audio" })),
+    explorer.page(new URLSearchParams({ modality: "video" })),
     (err) => err.status === 422,
   );
 });
@@ -2405,4 +2405,99 @@ test("a dropped corpus cannot seed counts after its pending description settles"
   explorer.dropCorpora(new Set(["archive"]));
   description.resolve({ status: 200, data: { name: "Archive" } });
   assert.deepEqual((await pending).items, []);
+});
+
+// Audio (THE-32683): the audio-transcribe plugin's transcript and the
+// engine's SearchHit.temporal reach the list as one audio descriptor.
+test("Explorer modality=audio searches audio passages and describes the recording apart from image media", async () => {
+  const sent = [];
+  const audioVersion = {
+    version_id: "ver_rec_talk",
+    accepted_at: "2026-10-05T08:00:00Z",
+    manifest: {
+      parts: [
+        { key: "audio", role: "source", content: { kind: "blob", blob_id: "blob_talk", media_type: "audio/mpeg" } },
+        { key: "body-1", role: "body", parent_key: "audio", content: { kind: "text", text: "Bonjour à tous. Le budget du port est voté. Merci." } },
+      ],
+    },
+    extensions: {
+      "audio-transcribe.transcript": {
+        schema_version: "1",
+        data: {
+          version: "1",
+          model: "fixture-model",
+          language: "fr",
+          duration_ms: 296000,
+          transcript_mode: "clean",
+          segments: [
+            { part_key: "body-1", start_rune: 0, end_rune: 15, start_ms: 0, end_ms: 4000, text: "Bonjour à tous." },
+            { part_key: "body-1", start_rune: 16, end_rune: 42, start_ms: 252000, end_ms: 256500, text: "Le budget du port est voté." },
+            { part_key: "body-1", start_rune: 43, end_rune: 49, start_ms: 256500, end_ms: 258000, text: "Merci." },
+          ],
+        },
+      },
+    },
+  };
+  const explorer = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path === "/v0/search") {
+        sent.push(body);
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_talk",
+                version_id: "ver_rec_talk",
+                rank: 1,
+                modality: "audio",
+                excerpt: { text: "Le budget du port est voté.", start: 16, end: 42, coordinate_system: "unicode_codepoint" },
+                media: {
+                  part_key: "audio",
+                  media_type: "audio/mpeg",
+                  blob_id: "blob_talk",
+                  modality: "audio",
+                  content_path: "/v0/records/rec_talk/versions/ver_rec_talk/parts/audio/content",
+                  duration_ms: 296000,
+                },
+                temporal: { unit: "milliseconds", start_ms: 252000, end_ms: 256500 },
+              },
+            ],
+          },
+        };
+      }
+      if (path === "/v0/records/rec_talk")
+        return {
+          status: 200,
+          data: {
+            record_id: "rec_talk",
+            source: { corpus_id: "talks", namespace: "web-demo", record_key: "audio/n/talk.mp3" },
+            withdrawn: false,
+            current_version_id: "ver_rec_talk",
+          },
+        };
+      if (path === "/v0/records/rec_talk/versions/ver_rec_talk") return { status: 200, data: audioVersion };
+      return { status: 200, data: { name: "Talks", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["talks"],
+    demo: () => "talks",
+    history: { note() {}, of: () => [] },
+  });
+
+  const page = await explorer.page(new URLSearchParams({ q: "budget", modality: "audio" }));
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].filter, { modalities: ["audio"] });
+  assert.equal(page.items.length, 1);
+  const [item] = page.items;
+  // Audio never stands in for an image: the gallery and the lightbox read media.
+  assert.equal(item.media, undefined);
+  assert.deepEqual(item.audio, {
+    part_key: "audio",
+    media_type: "audio/mpeg",
+    duration_ms: 296000,
+    language: "fr",
+    segments: 3,
+    match: { start_ms: 252000, end_ms: 256500, text: "Le budget du port est voté." },
+  });
+  assert.equal(item.modality, "audio");
 });

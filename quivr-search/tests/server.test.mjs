@@ -2889,3 +2889,174 @@ test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no
   assert.equal(restoredReads.length, 1);
   assert.equal(restoredReads[0].validator, undefined, "the dropped corpus's cached bytes were evicted");
 });
+
+// Audio (THE-32683): the player seeks by byte ranges the facade forwards, and
+// an audio file goes through the same verified upload session as an image.
+test("part content proxy forwards one byte range of an original as 206 and audio uploads are sniffed and ingested", async (t) => {
+  const audio = Buffer.alloc(1000);
+  for (let i = 0; i < audio.length; i++) audio[i] = i % 251;
+  const ranges = [];
+  const records = [];
+  const core = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const json = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    const url = new URL(req.url, "http://x");
+    if (url.pathname === "/v0/records/rec_talk")
+      return json(200, { record_id: "rec_talk", source: { corpus_id: "demo", namespace: "web-demo", record_key: "audio/talk.mp3" } });
+    if (url.pathname === "/v0/records/rec_talk/versions/v_1/parts/audio/content") {
+      ranges.push({ variant: url.searchParams.get("variant"), range: req.headers.range });
+      const range = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+      if (range && Number(range[1]) >= audio.length) {
+        res.writeHead(416, { "Content-Range": `bytes */${audio.length}` });
+        return res.end();
+      }
+      if (range) {
+        const start = Number(range[1]);
+        const end = range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1;
+        res.writeHead(206, {
+          "Content-Type": "audio/mpeg",
+          "Content-Length": String(end - start + 1),
+          "Content-Range": `bytes ${start}-${end}/${audio.length}`,
+          "Accept-Ranges": "bytes",
+          ETag: '"audio-sha256"',
+        });
+        return res.end(audio.subarray(start, end + 1));
+      }
+      res.writeHead(200, {
+        "Content-Type": "audio/mpeg",
+        "Content-Length": String(audio.length),
+        "Accept-Ranges": "bytes",
+        ETag: '"audio-sha256"',
+      });
+      return res.end(audio);
+    }
+    if (req.method === "POST" && url.pathname === "/v0/uploads") {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      return json(201, { upload_id: "upl_1", state: "verified", blob_id: `blob_${body.media_type.replace("/", "_")}` });
+    }
+    if (req.method === "POST" && url.pathname === "/v0/records") {
+      records.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      return json(202, {
+        receipt_id: "rcpt_1",
+        state: "pending",
+        record_id: "rec_new",
+        processing: { state: "running" },
+        diagnostics: [],
+      });
+    }
+    json(404, { code: "not_found", message: "missing" });
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+  const base = await startDemo(t, core.address().port);
+  const original = `${base}/demo/explore/records/rec_talk/versions/v_1/parts/audio/content?variant=original`;
+
+  // A seek: one closed range, answered 206 with only those bytes.
+  const seek = await fetch(original, { headers: { Range: "bytes=100-199" } });
+  assert.equal(seek.status, 206);
+  assert.equal(seek.headers.get("content-range"), "bytes 100-199/1000");
+  assert.equal(seek.headers.get("accept-ranges"), "bytes");
+  assert.equal(seek.headers.get("content-type"), "audio/mpeg");
+  assert.equal(seek.headers.get("content-disposition"), "inline");
+  assert.equal(seek.headers.get("x-content-type-options"), "nosniff");
+  assert.deepEqual(Buffer.from(await seek.arrayBuffer()), audio.subarray(100, 200));
+  assert.deepEqual(ranges.at(-1), { variant: "original", range: "bytes=100-199" });
+
+  // The player's first read is open-ended.
+  const head = await fetch(original, { headers: { Range: "bytes=0-" } });
+  assert.equal(head.status, 206);
+  assert.equal(head.headers.get("content-range"), "bytes 0-999/1000");
+  assert.equal((await head.arrayBuffer()).byteLength, 1000);
+
+  // No range: the whole file, still saying ranges are accepted.
+  const whole = await fetch(original);
+  assert.equal(whole.status, 200);
+  assert.equal(whole.headers.get("accept-ranges"), "bytes");
+  assert.equal(ranges.at(-1).range, undefined);
+  await whole.arrayBuffer();
+
+  // Past the end: 416 with the size, no body.
+  const beyond = await fetch(original, { headers: { Range: "bytes=5000-" } });
+  assert.equal(beyond.status, 416);
+  assert.equal(beyond.headers.get("content-range"), "bytes */1000");
+
+  // Several ranges, or a range on a derivative, are not forwarded.
+  const many = await fetch(original, { headers: { Range: "bytes=0-1,5-6" } });
+  assert.equal(many.status, 200);
+  assert.equal(ranges.at(-1).range, undefined);
+  await many.arrayBuffer();
+  const thumbnail = await fetch(original.replace("variant=original", "variant=thumbnail"), { headers: { Range: "bytes=10-19" } });
+  assert.equal(thumbnail.status, 200);
+  assert.deepEqual(ranges.at(-1), { variant: "thumbnail", range: undefined });
+  await thumbnail.arrayBuffer();
+
+  // Upload: a WAV whose bytes match its declared type is ingested as audio.
+  const wav = Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WAVEfmt "), Buffer.alloc(32)]);
+  const upload = (type, bytes, query = "") =>
+    fetch(`${base}/demo/uploads/audio?filename=Conseil%20du%20port.wav&idempotency_key=audio-key-0001${query}`, {
+      method: "POST",
+      headers: { Origin: base, "Content-Type": type },
+      body: bytes,
+    });
+  const ok = await upload("audio/wav", wav);
+  assert.equal(ok.status, 202);
+  assert.equal((await ok.json()).record_id, "rec_new");
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0].content, { kind: "blob", blob_id: "blob_audio_wav", media_type: "audio/wav" });
+  assert.equal(records[0].source.record_key, "audio/audio-key-0001/Conseil-du-port.wav");
+  assert.equal(records[0].idempotency_key, "upload-audio:audio-key-0001");
+
+  // MP3 bytes declared as WAV, an image type, and a query upload are refused before any engine call.
+  const mp3 = Buffer.concat([Buffer.from("ID3"), Buffer.from([3, 0, 0, 0, 0, 0, 0]), Buffer.alloc(16)]);
+  assert.equal((await upload("audio/wav", mp3)).status, 415);
+  assert.equal((await upload("image/png", wav)).status, 415);
+  assert.equal((await upload("audio/wav", wav, "&mode=query")).status, 400);
+  assert.equal(records.length, 1);
+
+  // Each format by its own signature; look-alikes are refused.
+  const pad = (head) => Buffer.concat([head, Buffer.alloc(64)]);
+  const ebml = (docType) =>
+    pad(Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x80 + docType.length]), Buffer.from(docType)]));
+  const ftyp = (brand) => pad(Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from(`ftyp${brand}`)]));
+  for (const [type, bytes, status] of [
+    ["audio/ogg", pad(Buffer.from("OggS")), 202],
+    ["audio/flac", pad(Buffer.from("fLaC")), 202],
+    ["audio/webm", ebml("webm"), 202],
+    ["audio/mp4", ftyp("M4A "), 202],
+    ["audio/mpeg", pad(Buffer.from([0xff, 0xfb, 0x90, 0x64])), 202],
+    ["audio/webm", ebml("matroska"), 415],
+    ["audio/mp4", ftyp("heic"), 415],
+    ["audio/mpeg", pad(Buffer.from([0xff, 0xfe, 0x41, 0x00])), 415],
+  ]) assert.equal((await upload(type, bytes)).status, status, `${type} ${bytes.subarray(0, 12).toString("hex")}`);
+  assert.equal(records.length, 6);
+
+  // Past 25 MB the upload is refused on its declared length, before its body
+  // is read or the engine is asked: only the head is sent here.
+  const refused = await new Promise((resolve, reject) => {
+    const { hostname, port } = new URL(base);
+    const request = http.request({
+      hostname,
+      port,
+      method: "POST",
+      path: "/demo/uploads/audio?idempotency_key=audio-key-0002",
+      headers: { Origin: base, "Content-Type": "audio/wav", "Content-Length": String(25 * 1024 * 1024 + 1) },
+    }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+      request.destroy();
+    });
+    request.on("error", (error) => (error.code === "ECONNRESET" ? undefined : reject(error)));
+    request.setTimeout(10_000, () => request.destroy(new Error("no answer to an oversized upload")));
+    request.write(wav);
+  });
+  assert.equal(refused, 413);
+  assert.equal(records.length, 6);
+});
