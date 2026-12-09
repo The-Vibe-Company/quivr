@@ -8,7 +8,9 @@ one batched classifier call (Jev, or an open ``/v1/classify`` endpoint), selecte
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from threading import Lock
 from typing import Callable
 
 from quivr_plugin import Decision, Evaluation, Plugin, SubscriptionInvocation, TerminalError, match, no_match, not_ready
@@ -28,10 +30,22 @@ WAITS_BY_DEFAULT = {"keywords": False, "described": True, "meaning": True, "keyw
 # Meaning checks that send text to a classifier; "classifier" is the vendor-neutral name of "jev".
 CLASSIFIER_CHECKS = ("jev", "classifier")
 
+_http_classifier_lock = Lock()
+_http_classifier_config: dict[str, str] = {}
+_http_classifier: HTTPClassifier | None = None
+
 
 def default_classifier() -> described.Classifier | None:
     """The open /v1/classify backend when ALERTS_CLASSIFY_URL is set, else Jev when TYPESAFE_API_KEY is set, else None."""
-    return HTTPClassifier.from_environment() or Jev.from_environment()
+    global _http_classifier_config, _http_classifier
+    with _http_classifier_lock:
+        config = {name: value for name, value in os.environ.copy().items()
+                  if name.startswith("ALERTS_CLASSIFY_") or name in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+        if config != _http_classifier_config:
+            _http_classifier = HTTPClassifier.from_environment(config)
+            _http_classifier_config = config
+        judge = _http_classifier
+    return judge or Jev.from_environment()
 
 
 # The classifier of described alerts. Another classifier (described.Classifier) can be installed here.

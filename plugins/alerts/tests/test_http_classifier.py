@@ -19,7 +19,7 @@ from unittest.mock import patch
 from quivr_plugin import RetryableError, TerminalError
 
 from alerts import rule
-from alerts.http_classifier import HTTPClassifier
+from alerts.http_classifier import HTTPClassifier, MAX_RESPONSE_BYTES
 from alerts.jev import Jev
 from alerts.title_nli import ONNXTitleNLIScorer
 from support import handler_decisions, reply
@@ -66,15 +66,24 @@ class Endpoint(unittest.TestCase):
         test = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+            wbufsize = -1
+
             def log_message(self, *args):
                 pass
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                test.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
+                test.requests.append({"path": self.path, "headers": dict(self.headers), "body": body,
+                                      "peer": self.client_address})
                 status = test.status_for(body) if test.status_for else test.status
                 if status == "hang":
                     test.release.wait(10)
+                    self.close_connection = True
+                    return
+                if status == "drop":
+                    self.close_connection = True
                     return
                 if status != 200:
                     payload = b'{"error":{"code":"nope"}}'
@@ -88,6 +97,8 @@ class Endpoint(unittest.TestCase):
                         "data": [{"object": "classification", "index": i, "score": sigmoid(a * m + b), "raw_margin": m}
                                  for i, m in enumerate(margins)]}).encode()
                     self.send_response(200)
+                if status == 302:
+                    self.send_header("Location", "/redirected")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
@@ -185,7 +196,7 @@ class Wire(Endpoint):
 
 
 class Errors(Endpoint):
-    def fail(self, **server):
+    def classify_error(self, **server):
         for name, value in server.items():
             setattr(self, name, value)
         with self.assertRaises((TerminalError, RetryableError)) as caught:
@@ -198,7 +209,37 @@ class Errors(Endpoint):
                              (503, ("RetryableError", "classifier_unavailable")), (400, ("TerminalError", "classifier_refused_request")),
                              (404, ("TerminalError", "classifier_refused_request")), (422, ("TerminalError", "classifier_refused_request"))]:
             with self.subTest(status=status):
-                self.assertEqual(self.fail(status=status), want)
+                self.assertEqual(self.classify_error(status=status), want)
+
+    def test_a_post_redirect_is_refused(self):
+        self.assertEqual(self.classify_error(status=302), ("TerminalError", "classifier_refused_request"))
+        self.assertEqual([request["path"] for request in self.requests], ["/v1/classify"])
+
+    def test_an_oversized_body_is_terminal_and_the_connection_is_discarded(self):
+        client = self.client()
+        self.raw = b'{"data":[{"index":0,"score":0.5,"raw_margin":0}]}' + b" " * MAX_RESPONSE_BYTES
+        with self.assertRaises(TerminalError) as caught:
+            client.judge(STATE, [STRIKE])
+        self.assertEqual(caught.exception.code, "classifier_invalid_answer")
+        self.raw = None
+        self.assertEqual(client.judge(STATE, [STRIKE]), {STRIKE: sigmoid(3)})
+        self.assertNotEqual(self.requests[0]["peer"], self.requests[1]["peer"])
+
+    def test_a_stale_keep_alive_is_replayed_once_and_a_fresh_failure_is_retryable(self):
+        client = self.client()
+        self.assertEqual(client.judge(STATE, [STRIKE]), {STRIKE: sigmoid(3)})
+        self.status_for = lambda body: "drop" if len(self.requests) == 2 else 200
+        self.assertEqual(client.judge(STATE, [STRIKE]), {STRIKE: sigmoid(3)})
+        self.assertEqual(self.requests[0]["peer"], self.requests[1]["peer"])
+        self.assertNotEqual(self.requests[1]["peer"], self.requests[2]["peer"])
+
+        self.status_for = lambda body: "drop"
+        with self.assertRaises(RetryableError) as caught:
+            client.judge(STATE, [STRIKE])
+        self.assertEqual(caught.exception.code, "classifier_unavailable")
+        self.assertEqual(len(self.requests), 5)
+        self.assertEqual(self.requests[2]["peer"], self.requests[3]["peer"])
+        self.assertNotEqual(self.requests[3]["peer"], self.requests[4]["peer"])
 
     def test_a_timeout_and_an_unreachable_endpoint_are_retryable(self):
         self.status = "hang"
@@ -218,7 +259,7 @@ class Errors(Endpoint):
                json.dumps({"data": [entry, entry]}).encode()]
         for raw in bad:
             with self.subTest(raw=raw):
-                self.assertEqual(self.fail(raw=raw), ("TerminalError", "classifier_invalid_answer"))
+                self.assertEqual(self.classify_error(raw=raw), ("TerminalError", "classifier_invalid_answer"))
 
 
 class Environment(Endpoint):
@@ -235,6 +276,18 @@ class Environment(Endpoint):
         with self.configured(TYPESAFE_API_KEY="k", ALERTS_CLASSIFY_URL=self.url):
             self.assertIsInstance(rule.default_classifier(), HTTPClassifier)
         self.assertIs(rule.classifier, rule.default_classifier)
+
+    def test_described_evaluations_reuse_the_connection_until_configuration_changes(self):
+        evaluations = [({"kind": "described", "description": STRIKE, "meaning_check": "classifier"}, {})]
+        for key in ("first", "first", "second"):
+            with self.configured(ALERTS_CLASSIFY_URL=self.url, ALERTS_CLASSIFY_API_KEY=key):
+                answer = reply(evaluations, parts=PARTS)
+            self.assertEqual(answer.status, 200, answer.body)
+        first, second, changed = self.requests
+        self.assertEqual(first["peer"], second["peer"])
+        self.assertNotEqual(second["peer"], changed["peer"])
+        self.assertEqual([request["headers"]["Authorization"] for request in self.requests],
+                         ["Bearer first", "Bearer first", "Bearer second"])
 
     def test_meaning_check_classifier_and_jev_are_decided_by_the_same_backend(self):
         evaluations = [({"kind": "described", "description": STRIKE, "meaning_check": check}, {}) for check in ("classifier", "jev")]
