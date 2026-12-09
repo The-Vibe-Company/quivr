@@ -8,40 +8,43 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strconv"
 	"sync"
 	"time"
 )
 
 // Counter counts events by declared, bounded label tuples.
-type Counter struct {
-	family *Family
-	series [][]string
-}
+type Counter struct{ family *Family }
 
 func NewCounter(name, help string, labels []string, series ...[]string) *Counter {
-	c := &Counter{family: NewFamily(name, help, labels, nil, len(series)), series: series}
+	f := NewFamily(name, help, labels, nil, len(series))
 	for _, values := range series {
-		c.family.Add(0, values...)
+		f.Add(0, values...)
 	}
-	return c
+	return &Counter{family: f}
 }
 func (c *Counter) Add(n int, values ...string) {
-	if c == nil || n <= 0 {
+	if c == nil || c.family == nil || n <= 0 {
 		return
 	}
-	for _, s := range c.series {
-		if slices.Equal(s, values) {
-			c.family.Add(int64(n), values...)
-			return
-		}
+	f := c.family
+	if len(values) != len(f.labels) {
+		return
+	}
+	var s *metricSeries
+	if len(values) <= 3 {
+		s = f.short[shortSeriesKey(values)]
+	} else {
+		s = f.wide[wideSeriesKey(values)]
+	}
+	if s != nil {
+		f.add(s, int64(n))
 	}
 }
 func (c *Counter) Inc(values ...string) { c.Add(1, values...) }
 func (c *Counter) Write(w io.Writer) {
-	if c != nil {
-		c.family.Write(w)
+	if c != nil && c.family != nil {
+		c.family.writeCounter(w, c.family.ordered)
 	}
 }
 
