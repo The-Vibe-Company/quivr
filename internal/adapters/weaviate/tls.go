@@ -178,6 +178,8 @@ func newGRPCConnPool(target string, config *tls.Config) (*grpcConnPool, error) {
 		conn, dialErr := grpc.NewClient(
 			target,
 			grpc.WithTransportCredentials(transport),
+			grpc.WithChainUnaryInterceptor(integrationUnary),
+			grpc.WithChainStreamInterceptor(integrationStream),
 			grpc.WithInitialWindowSize(grpcInitialWindowSize),
 			grpc.WithInitialConnWindowSize(grpcInitialConnWindowSize),
 			grpc.WithConnectParams(grpc.ConnectParams{

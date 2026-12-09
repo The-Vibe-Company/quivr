@@ -449,7 +449,7 @@ func newStore(endpoint string, transport http.RoundTripper, apiKey []string) *St
 	store := &Store{Endpoint: strings.TrimRight(endpoint, "/"), vectors: &sync.Map{}, vectorSchema: semaphore.NewWeighted(1), bulkWrites: semaphore.NewWeighted(bulkWriteConcurrency)}
 	store.publishes = newPublishCoalescer(store, publishCoalesceDocs, publishCoalesceWait)
 	store.embeddings = newEmbeddingCoalescer(store, publishCoalesceDocs, publishCoalesceWait)
-	store.Client = &http.Client{Timeout: 4 * time.Second, Transport: telemetry.Transport(store.countRequests(store.authenticate(transport, apiKey)), "weaviate.request")}
+	store.Client = &http.Client{Timeout: 4 * time.Second, Transport: telemetry.Transport(store.countRequests(integrationTransport{base: store.authenticate(transport, apiKey)}), "weaviate.request")}
 	if store.apiKey != "" {
 		store.Client.CheckRedirect = outbound.CheckRedirect
 	}
