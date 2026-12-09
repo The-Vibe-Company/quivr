@@ -3475,3 +3475,298 @@ test("previews share one engine read, stay revalidated, bounded and scoped, and 
   await (await get(url("rec_lru_0", "budget"))).arrayBuffer();
   assert.equal(reads("rec_lru_0", "budget").at(-1).validator, undefined, "the oldest was evicted by the byte budget");
 });
+
+// Thumbnails (OpenBoard #34017): concurrent requests for one immutable
+// thumbnail share a single engine read, the shared flight keeps the exact
+// head the engine answered, and a caller that leaves only stops its own wait.
+test("concurrent thumbnails share one engine read and a caller leaving keeps the others whole", async (t) => {
+  const thumbBytes = SAMPLE_JPEG;
+  let contentReads = 0;
+  let hold;
+  const validators = [];
+  const core = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const json = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (req.method === "GET" && url.pathname === "/v0/corpora")
+      return json(200, { items: [{ corpus_id: "demo", name: "Espace démo" }] });
+    if (req.method === "GET" && url.pathname === "/v0/corpora/demo")
+      return json(200, { corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } });
+    if (req.method === "GET" && url.pathname === "/v0/records/rec_thumb")
+      return json(200, { record_id: "rec_thumb", source: { corpus_id: "demo", namespace: "photos" }, current_version_id: "v_1" });
+    const content = url.pathname.match(
+      /^\/v0\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/,
+    );
+    if (req.method === "GET" && content) {
+      contentReads += 1;
+      validators.push(req.headers["if-none-match"]);
+      if (hold) await hold;
+      const etag = '"thumb-shared"';
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, { ETag: etag });
+        return res.end();
+      }
+      res.writeHead(200, {
+        "Content-Type": "image/jpeg",
+        "Content-Length": String(thumbBytes.length),
+        ETag: etag,
+      });
+      return res.end(thumbBytes);
+    }
+    json(404, { code: "not_found" });
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+  const base = await startDemo(t, core.address().port);
+  const thumbURL = `${base}/demo/explore/records/rec_thumb/versions/v_1/parts/image/content?variant=thumbnail`;
+  const expectedCsp =
+    "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+  // Before: 20 cold requests would read the engine 20 times. After: they
+  // share one read and every answer carries the engine's exact head.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const cold = Array.from({ length: 20 }, () => fetch(thumbURL));
+  while (contentReads < 1) await delay(5);
+  await delay(80);
+  assert.equal(contentReads, 1, "one in-flight read answers every waiter");
+  release();
+  hold = undefined;
+  for (const answer of await Promise.all(cold)) {
+    assert.equal(answer.status, 200);
+    assert.equal(answer.headers.get("content-type"), "image/jpeg");
+    assert.equal(answer.headers.get("content-disposition"), "inline");
+    assert.equal(answer.headers.get("cache-control"), "private, no-cache");
+    assert.equal(answer.headers.get("etag"), 'W/"thumb-shared"');
+    assert.equal(answer.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(answer.headers.get("content-security-policy"), expectedCsp);
+    assert.equal(answer.headers.get("content-length"), String(thumbBytes.length));
+    assert.deepEqual(Buffer.from(await answer.arrayBuffer()), thumbBytes);
+  }
+  assert.equal(contentReads, 1, "20 concurrent cold fetches -> 1 upstream call");
+  assert.deepEqual(validators, [undefined], "the cold read forwards no browser validator");
+
+  // A warm grid shares one revalidation too, and the engine still rechecks it.
+  const warmBefore = contentReads;
+  hold = new Promise((resolve) => { release = resolve; });
+  const warm = Array.from({ length: 20 }, () => fetch(thumbURL));
+  while (contentReads < warmBefore + 1) await delay(5);
+  await delay(80);
+  release();
+  hold = undefined;
+  for (const answer of await Promise.all(warm)) {
+    assert.equal(answer.status, 200);
+    assert.deepEqual(Buffer.from(await answer.arrayBuffer()), thumbBytes);
+  }
+  assert.equal(contentReads, warmBefore + 1, "20 concurrent warm fetches -> 1 upstream revalidation");
+  assert.equal(validators.at(-1), '"thumb-shared"', "the shared revalidation uses the kept validator");
+
+  // Caller 1 leaving must not fail caller 2 or start a second engine read.
+  const abortBefore = contentReads;
+  hold = new Promise((resolve) => { release = resolve; });
+  const staying = fetch(thumbURL);
+  while (contentReads < abortBefore + 1) await delay(5);
+  const leaving = new AbortController();
+  const left = fetch(thumbURL, { signal: leaving.signal }).catch((error) => error);
+  await delay(80);
+  leaving.abort();
+  assert.equal((await left).name, "AbortError", "the leaving caller is the only one rejected");
+  release();
+  hold = undefined;
+  const stayed = await staying;
+  assert.equal(stayed.status, 200);
+  assert.deepEqual(Buffer.from(await stayed.arrayBuffer()), thumbBytes);
+  assert.equal(contentReads, abortBefore + 1, "the leaving caller did not abort or duplicate the shared read");
+});
+
+// Connector kinds (OpenBoard #34017): a short stale-while-revalidate cache
+// keeps repeated UI loads off the core, and a connector mutation invalidates it.
+test("connector kinds are cached stale-while-revalidate and invalidated by mutations", async (t) => {
+  let revision = "v1";
+  let kindReads = 0;
+  const core = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const url = new URL(req.url, "http://127.0.0.1");
+    const json = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (req.method === "GET" && url.pathname === "/v0/corpora")
+      return json(200, { items: [{ corpus_id: "demo", name: "Espace démo" }] });
+    if (req.method === "GET" && url.pathname === "/v0/corpora/demo")
+      return json(200, { corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } });
+    if (req.method === "GET" && url.pathname === "/v0/connector-kinds") {
+      kindReads += 1;
+      return json(200, { items: [{ kind: "rss" }, { kind: "web" }], revision });
+    }
+    if (req.method === "POST" && url.pathname === "/v0/connectors")
+      return json(200, {
+        connector_id: "connector_x",
+        corpus_id: "demo",
+        source_namespace: "wire-demo",
+        kind: "web",
+      });
+    json(404, { code: "not_found" });
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+  const base = await startDemo(t, core.address().port, { DEMO_CONNECTOR_KINDS_MS: "200" });
+  const kinds = async () => {
+    const response = await fetch(`${base}/v0/connector-kinds`);
+    return { status: response.status, data: await response.json() };
+  };
+
+  // Repeated loads within the fresh window read the core once.
+  const first = await Promise.all(Array.from({ length: 4 }, kinds));
+  for (const answer of first) {
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.data, { items: [{ kind: "rss" }, { kind: "web" }], revision: "v1" });
+  }
+  assert.equal(kindReads, 1, "a cold burst of connector-kind loads reads the core once");
+
+  // Within the fresh window the kept list is served, even after the engine changed.
+  revision = "v2";
+  assert.equal((await kinds()).data.revision, "v1");
+  assert.equal(kindReads, 1, "a fresh hit does not reach the core");
+
+  // Past the fresh window the stale list is served while one revalidation runs,
+  // then the new list is kept.
+  await delay(300);
+  assert.equal((await kinds()).data.revision, "v1", "a stale hit answers immediately");
+  let refreshed;
+  const deadline = Date.now() + 2000;
+  do {
+    refreshed = await kinds();
+    if (refreshed.data.revision === "v2") break;
+    await delay(20);
+  } while (Date.now() < deadline);
+  assert.equal(refreshed.data.revision, "v2");
+  assert.equal(kindReads, 2, "one background revalidation refreshes the kept list");
+
+  // A connector mutation drops the list so the next load reads the core.
+  revision = "v3";
+  const created = await fetch(`${base}/v0/connectors`, {
+    method: "POST",
+    headers: { Origin: base, "Content-Type": "application/json" },
+    body: JSON.stringify({ corpus_id: "demo", source_namespace: "wire-demo", kind: "web" }),
+  });
+  assert.equal(created.status, 200);
+  await created.arrayBuffer();
+  assert.equal((await kinds()).data.revision, "v3");
+  assert.equal(kindReads, 3, "the connector mutation invalidated the cache");
+});
+
+// Catalog reads (OpenBoard #34017, Audit #1 P2 #8): the index is built with
+// the facade's shared record/version cache, so versions the Explorer already
+// read are not read again from the engine for the build.
+test("the catalog reuses the shared record and version cache", async (t) => {
+  const acceptedAt = new Date().toISOString();
+  const record = {
+    record_id: "rec_shared",
+    source: { corpus_id: "demo", namespace: "wire", record_key: "rec_shared" },
+    withdrawn: false,
+    current_version_id: "v_shared",
+  };
+  const version = {
+    record_id: "rec_shared",
+    version_id: "v_shared",
+    accepted_at: acceptedAt,
+    manifest: {
+      parts: [{ key: "title", role: "title", content: { kind: "text", text: "Shared title" } }],
+    },
+  };
+  let lookups = 0;
+  let versionReads = 0;
+  const within = (after, before) =>
+    Date.parse(acceptedAt) >= after && Date.parse(acceptedAt) < before;
+  const core = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const url = new URL(req.url, "http://127.0.0.1");
+    const json = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (req.method === "GET" && url.pathname === "/v0/corpora")
+      return json(200, { items: [{ corpus_id: "demo", name: "Espace démo" }] });
+    if (req.method === "GET" && url.pathname === "/v0/corpora/demo")
+      return json(200, { corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } });
+    if (req.method === "GET" && url.pathname === "/v0/changes")
+      return json(200, { items: [], next_cursor: "c0" });
+    if (req.method === "GET" && url.pathname === "/v0/changes/stream")
+      return json(404, { code: "not_found" });
+    if (req.method === "GET" && url.pathname === "/v0/subscriptions")
+      return json(404, { code: "not_found" });
+    if (req.method === "GET" && url.pathname === "/v0/records/count") {
+      const after = Date.parse(url.searchParams.get("accepted_after") || "") || -Infinity;
+      const before = Date.parse(url.searchParams.get("accepted_before") || "") || Infinity;
+      return json(200, { count: within(after, before) ? 1 : 0 });
+    }
+    if (req.method === "GET" && url.pathname === "/v0/records") {
+      const after = Date.parse(url.searchParams.get("accepted_after") || "") || -Infinity;
+      const before = Date.parse(url.searchParams.get("accepted_before") || "") || Infinity;
+      return json(200, { items: within(after, before) ? [record] : [] });
+    }
+    if (req.method === "POST" && url.pathname === "/v0/records/lookup") {
+      lookups += 1;
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      return json(200, {
+        items: (body.items || []).map((entry, index) => ({
+          index,
+          record: { ...record, record_id: entry.record_id },
+          version: { ...version, version_id: entry.version_id },
+        })),
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/v0/records/rec_shared")
+      return json(200, record);
+    if (req.method === "GET" && url.pathname === "/v0/records/rec_shared/versions/v_shared") {
+      versionReads += 1;
+      return json(200, version);
+    }
+    json(404, { code: "not_found" });
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+  const base = await startDemo(t, core.address().port);
+
+  // The Explorer reads the Record and its Version into the shared cache.
+  const primed = await fetch(`${base}/demo/explore/records/rec_shared`);
+  assert.equal(primed.status, 200);
+  assert.equal((await primed.json()).version.version_id, "v_shared");
+  assert.equal(versionReads, 1);
+  assert.equal(lookups, 0);
+
+  // The catalog build finds that Version in the shared cache instead of
+  // reading it again, by lookup or by a single Version read.
+  const built = async () => {
+    const response = await fetch(`${base}/demo/sources/stats`);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const deadline = Date.now() + 5000;
+  let stats;
+  do {
+    stats = await built();
+    if (!stats.building) break;
+    await delay(25);
+  } while (Date.now() < deadline);
+  assert.equal(stats.building, false, "the catalog build finished");
+  assert.equal(versionReads, 1, "the catalog did not read the cached Version again");
+  assert.equal(lookups, 0, "the catalog did not look up a Version already cached");
+});
