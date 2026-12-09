@@ -1,0 +1,360 @@
+import { expect, test, type Page, type Route } from "@playwright/test";
+import { fakeEngine, type Engine } from "./fake-engine";
+
+// The Explorer's Audio mode (THE-32683): recordings found by their
+// transcript, opened in a player that streams the original audio by byte
+// ranges and follows its transcript. The facade's audio descriptor and its
+// Range forwarding are tested in explore.test.mjs and server.test.mjs; these
+// specs check what the page asks and shows. The audio is a real WAV, served
+// with 206 answers, so Chromium's own media stack does the seeking.
+
+const SCRATCH = process.env.QUIVR_DEMO_ARTIFACTS || "../.scratch/demo-browser";
+const RATE = 8000;
+const SECONDS = 300;
+const HEADER = 44;
+const BYTES_PER_SECOND = RATE * 2;
+const CHUNK = 256 * 1024;
+
+/** A quiet 440 Hz tone, mono 16-bit PCM: 5 minutes, about 4.8 MB. */
+function wav() {
+  const data = RATE * SECONDS * 2;
+  const out = Buffer.alloc(HEADER + data);
+  out.write("RIFF", 0, "latin1");
+  out.writeUInt32LE(36 + data, 4);
+  out.write("WAVEfmt ", 8, "latin1");
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(1, 22);
+  out.writeUInt32LE(RATE, 24);
+  out.writeUInt32LE(BYTES_PER_SECOND, 28);
+  out.writeUInt16LE(2, 32);
+  out.writeUInt16LE(16, 34);
+  out.write("data", 36, "latin1");
+  out.writeUInt32LE(data, 40);
+  for (let i = 0; i < RATE * SECONDS; i++) out.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / RATE) * 900), HEADER + i * 2);
+  return out;
+}
+const AUDIO = wav();
+
+const SEGMENTS = [
+  { start_ms: 0, end_ms: 4000, text: "Bonjour à tous, la séance est ouverte." },
+  { start_ms: 4000, end_ms: 9000, text: "Premier point : l’entretien des quais." },
+  { start_ms: 150000, end_ms: 156000, text: "Les travaux de dragage reprendront au printemps." },
+  { start_ms: 252000, end_ms: 256500, text: "Le budget du port est voté à l’unanimité." },
+  { start_ms: 256500, end_ms: 262000, text: "Merci à toutes et à tous." },
+];
+const transcript = {
+  "audio-transcribe.transcript": {
+    schema_version: "1",
+    data: {
+      version: "1",
+      model: "fixture-model",
+      language: "fr",
+      duration_ms: SECONDS * 1000,
+      transcript_mode: "clean",
+      segments: SEGMENTS.map((s, i) => ({ part_key: "body-1", start_rune: i * 10, end_rune: i * 10 + 9, ...s })),
+    },
+  },
+};
+
+const recording = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
+  record_id: id,
+  version_id: `ver_${id}`,
+  corpus_id: "demo",
+  namespace: "web-demo",
+  title,
+  excerpt: "Bonjour à tous, la séance est ouverte. Premier point : l’entretien des quais.",
+  received_at: "2026-10-05T09:00:00.000Z",
+  metadata: { "metadata.language": ["fr"] },
+  version: 1,
+  modality: "audio",
+  audio: { part_key: "audio", media_type: "audio/wav", duration_ms: SECONDS * 1000, language: "fr", segments: SEGMENTS.length },
+  ...extra,
+});
+const TALK = recording("rec_talk", "Conseil portuaire, séance d’octobre");
+const MEMO = recording("rec_memo", "Note vocale du chantier", {
+  received_at: "2026-10-04T09:00:00.000Z",
+  excerpt: "Point d’étape sur le chantier.",
+  audio: { part_key: "audio", media_type: "audio/wav", duration_ms: 95_000 },
+});
+const BROKEN = recording("rec_broken", "Enregistrement indisponible", { audio: { part_key: "audio", media_type: "audio/wav" } });
+const FOUND = {
+  ...TALK,
+  audio: { ...TALK.audio, match: { start_ms: 252000, end_ms: 256500, text: "Le budget du port est voté à l’unanimité." } },
+};
+
+let engine: Engine;
+let listed: unknown[];
+let ranges: string[];
+
+const lastStart = () => Number((ranges.at(-1) || "bytes=0-").match(/^bytes=(\d+)-/)?.[1] || 0);
+
+test.beforeEach(async ({ page }) => {
+  engine = await fakeEngine(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  listed = [TALK, MEMO];
+  ranges = [];
+  // Registered after the fake engine, these answer first; anything else falls back to it.
+  await page.route(
+    (url) => url.pathname === "/demo/explore",
+    (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("modality") !== "audio") return route.fallback();
+      const q = url.searchParams.get("q");
+      return route.fulfill({ json: { items: q ? (q.includes("budget") ? [FOUND] : []) : listed } });
+    },
+  );
+  await page.route(/\/v0\/records\/rec_\w+\/versions\/ver_rec_\w+$/, (route) => {
+    const id = new URL(route.request().url()).pathname.split("/")[3];
+    return route.fulfill({
+      json: {
+        record_id: id,
+        version_id: `ver_${id}`,
+        manifest: { parts: [{ key: "audio", role: "source", content: { kind: "blob", media_type: "audio/wav" } }] },
+        extensions: id === "rec_talk" ? transcript : {},
+        availability: { state: "searchable", searchable: true, is_current: true },
+      },
+    });
+  });
+  await page.route(/\/demo\/explore\/records\/rec_\w+\/versions\/ver_rec_\w+\/parts\/audio\/content/, (route: Route) =>
+    serveAudio(route),
+  );
+});
+
+test.afterEach(async () => {
+  await engine.close();
+});
+
+/** The original audio, one byte range at a time, as the engine and facade answer it. */
+function serveAudio(route: Route) {
+  const request = route.request();
+  if (request.url().includes("rec_broken")) return route.fulfill({ status: 404, json: { message: "Contenu introuvable." } });
+  const range = request.headers()["range"];
+  if (range) ranges.push(range);
+  const match = range?.match(/^bytes=(\d+)-(\d*)$/);
+  if (!match)
+    return route.fulfill({ status: 200, body: AUDIO, headers: { "Content-Type": "audio/wav", "Accept-Ranges": "bytes" } });
+  const start = Number(match[1]);
+  // A server may answer less than an open-ended range asks: 256 KB at a time,
+  // so the browser reads on by further ranges, and a seek reads from its target.
+  const end = Math.min(match[2] ? Number(match[2]) : Number.POSITIVE_INFINITY, start + CHUNK - 1, AUDIO.length - 1);
+  return route.fulfill({
+    status: 206,
+    body: AUDIO.subarray(start, end + 1),
+    headers: {
+      "Content-Type": "audio/wav",
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes ${start}-${end}/${AUDIO.length}`,
+    },
+  });
+}
+
+const modality = (page: Page) => page.getByRole("group", { name: "Type de contenu" });
+const results = (page: Page) => page.getByRole("region", { name: "Enregistrements trouvés" });
+const player = (page: Page) => page.getByRole("dialog", { name: /^Lecture audio/ });
+const position = (page: Page) => player(page).getByRole("slider", { name: "Position de lecture" });
+const seconds = async (page: Page) => Number(await position(page).getAttribute("aria-valuenow"));
+const explorerRequest = (page: Page) =>
+  page
+    .waitForRequest((r) => new URL(r.url()).pathname === "/demo/explore")
+    .then((r) => new URL(r.url()).searchParams);
+
+test("l’adresse ?view=audio ouvre l’Explorer en mode Audio, et ses enregistrements en cartes", async ({ page }) => {
+  const asked = explorerRequest(page);
+  await page.goto("/?view=audio");
+  expect((await asked).get("modality")).toBe("audio");
+  await expect(modality(page).getByRole("button")).toHaveText(["Tout", "Images", "Textes", "Audio"]);
+  await expect(modality(page).getByRole("button", { name: "Audio" })).toHaveAttribute("aria-pressed", "true");
+  const cards = results(page).locator(".audio-card");
+  await expect(cards).toHaveCount(2);
+  const talk = cards.first();
+  await expect(talk.locator(".audio-badge")).toHaveText("Audio");
+  await expect(talk.locator(".audio-card-duration")).toHaveText("05:00");
+  await expect(talk.locator(".audio-card-facts")).toContainText("WAV · Français");
+  await expect(cards.nth(1).locator(".audio-card-duration")).toHaveText("01:35");
+  // No search, no passage: no timestamp chip, the play button starts at the beginning.
+  await expect(talk.getByRole("button", { name: /^Aller à/ })).toHaveCount(0);
+  await expect(talk.getByRole("button", { name: "Écouter « Conseil portuaire, séance d’octobre »" })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "2 enregistrements" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Importer un fichier audio" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Masquer les filtres" })).toHaveCount(0);
+  await page.screenshot({ path: `${SCRATCH}/audio-section.png` });
+});
+
+test("une recherche surligne le passage trouvé et « Aller à » ouvre le lecteur à l’instant, par requêtes Range", async ({ page }) => {
+  await page.goto("/?view=explorer&modality=audio");
+  await expect(results(page).locator(".audio-card")).toHaveCount(2);
+  const asked = explorerRequest(page);
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("budget");
+  const params = await asked;
+  expect(params.get("q")).toBe("budget");
+  expect(params.get("modality")).toBe("audio");
+  const card = results(page).locator(".audio-card");
+  await expect(card).toHaveCount(1);
+  await expect(card.locator(".audio-card-excerpt mark")).toHaveText("budget");
+  const jump = card.getByRole("button", { name: "Aller à 4 minutes 12 secondes et écouter" });
+  await expect(jump).toHaveText("Aller à 04:12");
+  await page.screenshot({ path: `${SCRATCH}/audio-search-card.png` });
+
+  await jump.click();
+  await expect(player(page)).toBeVisible();
+  await expect(player(page).getByRole("heading", { name: "Conseil portuaire, séance d’octobre" })).toBeVisible();
+  // The browser reads the header, then the bytes at 04:12 by a Range request: never the whole file to seek.
+  await expect.poll(lastStart).toBeGreaterThanOrEqual(HEADER + 250 * BYTES_PER_SECOND);
+  expect(ranges.length).toBeGreaterThan(0);
+  expect(ranges.every((r) => /^bytes=\d+-\d*$/.test(r))).toBe(true);
+  await expect.poll(() => seconds(page)).toBeGreaterThanOrEqual(252);
+  await expect(position(page)).toHaveAttribute("aria-valuemax", "300");
+  await expect(player(page).locator(".audio-track-match")).toBeVisible();
+  await expect(player(page).locator(".audio-scrub-legend")).toContainText("Passage trouvé · 04:12 – 04:16");
+  // The transcript lights the passage playing, marks the one found and highlights the search.
+  const lit = player(page).locator('.audio-transcript-list button[aria-current="true"]');
+  await expect(lit).toContainText("Le budget du port est voté");
+  await expect(lit).toHaveAttribute("data-match", "true");
+  await expect(lit.locator("mark")).toHaveText("budget");
+  await expect(player(page).locator(".audio-time")).toContainText(/04:1\d\s*\/\s*05:00/);
+  await page.screenshot({ path: `${SCRATCH}/audio-player.png` });
+});
+
+test("le lecteur se commande au clavier et à la souris : lecture, sauts, vitesse, volume, barre et transcription", async ({ page }) => {
+  await page.goto("/?view=explorer&modality=audio");
+  await results(page).getByRole("button", { name: "Écouter « Conseil portuaire, séance d’octobre »" }).click();
+  await expect(player(page)).toBeVisible();
+  const audio = player(page).locator("audio");
+  const play = player(page).getByRole("button", { name: /^(Lire|Mettre en pause)$/ });
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.readyState)).toBeGreaterThanOrEqual(1);
+
+  // Space plays and pauses, from anywhere in the player but its fields.
+  await audio.evaluate((a: HTMLAudioElement) => a.pause());
+  await expect(play).toHaveAccessibleName("Lire");
+  await position(page).focus();
+  await page.keyboard.press("Space");
+  await expect(play).toHaveAccessibleName("Mettre en pause");
+  await page.keyboard.press("Space");
+  await expect(play).toHaveAccessibleName("Lire");
+
+  // → and ← skip 10 s.
+  const before = await audio.evaluate((a: HTMLAudioElement) => a.currentTime);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(before + 10, 0);
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(before, 0);
+  await player(page).getByRole("button", { name: "Avancer de 10 secondes" }).click();
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(before + 10, 0);
+
+  // A click on the bar seeks there at once: the middle is 02:30.
+  const box = (await position(page).boundingBox())!;
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(150, -1);
+  await expect.poll(lastStart).toBeGreaterThanOrEqual(HEADER + 140 * BYTES_PER_SECOND);
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toContainText("dragage");
+
+  // Speed and volume.
+  await player(page).getByRole("combobox", { name: "Vitesse de lecture" }).selectOption("1.5");
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.playbackRate)).toBe(1.5);
+  await expect(player(page).getByRole("combobox", { name: "Vitesse de lecture" }).locator("option")).toHaveText([
+    "0,75×",
+    "1×",
+    "1,25×",
+    "1,5×",
+    "2×",
+  ]);
+  await player(page).getByRole("button", { name: "Couper le son" }).click();
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.muted)).toBe(true);
+  await expect(player(page).getByRole("button", { name: "Réactiver le son" })).toHaveAttribute("aria-pressed", "true");
+  await player(page).getByRole("slider", { name: "Volume" }).fill("0.4");
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => [a.volume, a.muted])).toEqual([0.4, false]);
+
+  // A transcript segment seeks to its start.
+  await player(page).getByRole("button", { name: /^4 secondes : Premier point/ }).click();
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(4, 0);
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toContainText("Premier point");
+
+  // Escape closes it; the card that opened it was marked while it played.
+  await expect(results(page).locator(".audio-card[data-active]")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(player(page)).toHaveCount(0);
+});
+
+test("le lecteur dit quand l’audio ne se lit pas, et quand il n’y a pas de transcription", async ({ page }) => {
+  listed = [MEMO, BROKEN];
+  await page.goto("/?view=explorer&modality=audio");
+  await results(page).getByRole("button", { name: "Écouter « Note vocale du chantier »" }).click();
+  await expect(player(page).getByText("Aucune transcription horodatée pour cet enregistrement.")).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await results(page).getByRole("button", { name: "Écouter « Enregistrement indisponible »" }).click();
+  await expect(player(page).getByRole("alert").filter({ hasText: "Lecture impossible." })).toBeVisible();
+  await expect(player(page).getByRole("button", { name: "Lire" })).toBeDisabled();
+  await expect(player(page).getByRole("button", { name: "Réessayer" }).first()).toBeVisible();
+  await page.screenshot({ path: `${SCRATCH}/audio-player-error.png` });
+});
+
+test("sans enregistrement, le mode Audio invite à importer ; une recherche vide le dit", async ({ page }) => {
+  listed = [];
+  await page.goto("/?view=explorer&modality=audio");
+  await expect(results(page).getByText("Aucun enregistrement pour l’instant.")).toBeVisible();
+  await expect(results(page).getByRole("button", { name: "Importer un fichier audio" })).toBeVisible();
+  await page.screenshot({ path: `${SCRATCH}/audio-empty.png` });
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("introuvable");
+  await expect(results(page).getByText("Aucun passage pour ces critères.")).toBeVisible();
+});
+
+test("l’import audio refuse un autre format, montre le fichier, l’envoie puis suit sa transcription", async ({ page }) => {
+  let polls = 0;
+  const uploads: { type: string; size: number; query: URLSearchParams }[] = [];
+  await page.route("**/demo/uploads/audio?*", async (route) => {
+    const request = route.request();
+    uploads.push({
+      type: request.headers()["content-type"],
+      size: request.postDataBuffer()?.length || 0,
+      query: new URL(request.url()).searchParams,
+    });
+    await route.fulfill({
+      status: 202,
+      json: {
+        blob_id: "blob_audio",
+        record_id: "rec_new",
+        receipt: { receipt_id: "rcpt_audio", state: "pending", record_id: "rec_new", processing: { state: "running" }, diagnostics: [] },
+      },
+    });
+  });
+  await page.route("**/v0/ingestion-receipts/rcpt_audio", (route) => {
+    polls++;
+    const done = polls > 1;
+    return route.fulfill({
+      json: {
+        receipt_id: "rcpt_audio",
+        state: done ? "resolved" : "pending",
+        record_id: "rec_new",
+        availability: { state: done ? "searchable" : "pending", searchable: done, is_current: true },
+        processing: { state: done ? "idle" : "running" },
+        diagnostics: [],
+      },
+    });
+  });
+  await page.goto("/?view=explorer&modality=audio");
+  await page.getByRole("button", { name: "Importer un fichier audio" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Importer un fichier audio" });
+  await expect(dialog.getByText("MP3, WAV, M4A, OGG, FLAC ou WebM · 50 Mo maximum")).toBeVisible();
+  await page.screenshot({ path: `${SCRATCH}/audio-upload.png` });
+  const input = dialog.getByLabel("Choisir un fichier audio");
+  await input.setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("texte") });
+  await expect(dialog.getByRole("alert")).toHaveText(
+    "Format non pris en charge. Choisissez un fichier MP3, WAV, M4A, OGG, FLAC ou WebM.",
+  );
+  await input.setInputFiles({ name: "conseil.wav", mimeType: "audio/wav", buffer: AUDIO.subarray(0, HEADER + 2 * BYTES_PER_SECOND) });
+  await expect(dialog.locator(".upload-preview-name")).toHaveText("conseil.wav");
+  await expect(dialog.locator(".upload-preview-info")).toHaveText("WAV · 32 Ko");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Importer dans la démo" }).click();
+  await expect(dialog.getByRole("heading", { name: "Votre enregistrement est prêt." })).toBeVisible();
+  await expect(dialog.getByText("Transcrit et disponible pour la recherche")).toBeVisible();
+  expect(uploads).toHaveLength(1);
+  expect(uploads[0].type).toBe("audio/wav");
+  expect(uploads[0].size).toBe(HEADER + 2 * BYTES_PER_SECOND);
+  expect(uploads[0].query.get("mode")).toBe("ingest");
+  expect(uploads[0].query.get("filename")).toBe("conseil.wav");
+  await page.screenshot({ path: `${SCRATCH}/audio-upload-ready.png` });
+  await expect(dialog.getByRole("button", { name: /Lire le document/ })).toBeVisible();
+});

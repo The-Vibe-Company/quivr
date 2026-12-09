@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -122,8 +123,9 @@ export function AudioPlayer({
     };
   }, [record_id, version_id, transcriptAttempt, onUnauthorized]);
 
-  // The media element's events drive the player's state.
-  useEffect(() => {
+  // The media element's events drive the player's state. Attached before the
+  // browser runs another task, so no event of a fast load is missed.
+  useLayoutEffect(() => {
     const element = media.current;
     if (!element) return;
     let frame = 0;
@@ -195,6 +197,8 @@ export function AudioPlayer({
       },
     };
     for (const [name, handler] of Object.entries(handlers)) element.addEventListener(name, handler);
+    if (element.error) handlers.error();
+    else if (element.readyState >= HTMLMediaElement.HAVE_METADATA) handlers.loadedmetadata();
     return () => {
       cancelAnimationFrame(frame);
       for (const [name, handler] of Object.entries(handlers)) element.removeEventListener(name, handler);
