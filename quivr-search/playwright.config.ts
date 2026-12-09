@@ -24,7 +24,8 @@ const isolatedSpecs = [
 export default defineConfig({
   testDir: "./tests",
   testMatch: "**/*.spec.ts",
-  workers: process.env.CI ? 3 : undefined,
+  // Leave CPU capacity for the live demo stack on four-vCPU runners.
+  workers: process.env.CI ? 2 : undefined,
   projects: [
     { name: "live", testIgnore: isolatedSpecs, workers: 1 },
     { name: "isolated", testMatch: isolatedSpecs, fullyParallel: true },

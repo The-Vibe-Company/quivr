@@ -884,15 +884,13 @@ test("une relecture qui échoue garde Alertes et Sources à l’écran et le dit
   await expect(sourcesShown).toBeVisible();
 });
 
-test("le tableau de bord tient sur un téléphone, en clair et en sombre", async ({
-  page,
-}, info) => {
-  for (const [name, size] of [
-    ["desktop", { width: 1440, height: 900 }],
-    // Just above the phone layout: the tightest top bar.
-    ["tablet", { width: 770, height: 900 }],
-    ["mobile", { width: 390, height: 844 }],
-  ] as const) {
+for (const [name, size] of [
+  ["desktop", { width: 1440, height: 900 }],
+  // Just above the phone layout: the tightest top bar.
+  ["tablet", { width: 770, height: 900 }],
+  ["mobile", { width: 390, height: 844 }],
+] as const) {
+  test(`le tableau de bord tient en clair et en sombre (${name})`, async ({ page }, info) => {
     await page.setViewportSize(size);
     await page.goto("/");
     await expect(rows(page)).toHaveCount(8);
@@ -931,5 +929,5 @@ test("le tableau de bord tient sur un téléphone, en clair et en sombre", async
       await page.screenshot({ path: info.outputPath(`${name}-new-alert.png`), fullPage: name === "mobile" });
       await page.getByRole("button", { name: "Fermer", exact: true }).click();
     }
-  }
-});
+  });
+}
