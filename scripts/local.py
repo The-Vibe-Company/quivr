@@ -93,6 +93,35 @@ def docker_disk():
     disk=os.statvfs(root)
     return root,round(100*(disk.f_blocks-disk.f_bfree)/disk.f_blocks,1)
 
+def set_state(stack,key,value):
+    """Set one state key, using Stack's locked atomic method when the stack provides it."""
+    if hasattr(stack,'set_state'):return stack.set_state(key,value)
+    stack.state[key]=value
+    stack.save()
+    return value
+
+def ensure_state(stack,key,default):
+    """Set a missing state key, using Stack's locked atomic method when the stack provides it."""
+    if hasattr(stack,'ensure_state'):return stack.ensure_state(key,default)
+    if key not in stack.state:stack.state[key]=default() if callable(default) else default
+    value=stack.state[key]
+    stack.save()
+    return value
+
+def pop_state(stack,key,default=None):
+    """Remove one state key, using Stack's locked atomic method when the stack provides it."""
+    if hasattr(stack,'pop_state'):return stack.pop_state(key,default)
+    value=stack.state.pop(key,default)
+    stack.save()
+    return value
+
+def mutate_state(stack,mutate):
+    """Apply mutate(state), using Stack's locked atomic method when the stack provides it."""
+    if hasattr(stack,'mutate_state'):return stack.mutate_state(mutate)
+    result=mutate(stack.state)
+    stack.save()
+    return result
+
 class Stack:
     def __init__(self, name, source=ROOT):
         self.name=name
@@ -124,9 +153,49 @@ class Stack:
         # The read-only bind mount must be readable by Seaweed's container UID.
         # The enclosing 0700 directory keeps these credentials private on the host.
         s3file=self.directory/'s3.json';s3file.write_text(json.dumps(identities));s3file.chmod(0o644)
+    def _persist(self):
+        """Write state.json through a private temporary file replaced in one step.
+
+        The caller holds statefile_lock. A fixed temporary name is safe because the lock
+        serializes writers, and os.replace makes readers see either the old or the new
+        file: never a truncated one, and never a briefly world-readable mode.
+        """
+        temporary=self.statefile.with_name(self.statefile.name+'.tmp')
+        fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+        try:
+            with os.fdopen(fd,'w') as out:json.dump(self.state,out)
+            os.replace(temporary,self.statefile)
+        except BaseException:
+            try:os.unlink(temporary)
+            except FileNotFoundError:pass
+            raise
     def save(self):
+        with self.statefile_lock:self._persist()
+    def set_state(self,key,value):
+        """Set one key and persist it while holding the state lock."""
         with self.statefile_lock:
-            self.statefile.write_text(json.dumps(self.state));self.statefile.chmod(0o600)
+            self.state[key]=value
+            self._persist()
+        return value
+    def ensure_state(self,key,default):
+        """Set key to default() (or default) when absent, persist, and return the value."""
+        with self.statefile_lock:
+            if key not in self.state:self.state[key]=default() if callable(default) else default
+            value=self.state[key]
+            self._persist()
+        return value
+    def pop_state(self,key,default=None):
+        """Remove one key, persist, and return its previous value (or default)."""
+        with self.statefile_lock:
+            value=self.state.pop(key,default)
+            self._persist()
+        return value
+    def mutate_state(self,mutate):
+        """Apply mutate(state) and persist the result in one locked step."""
+        with self.statefile_lock:
+            result=mutate(self.state)
+            self._persist()
+        return result
     @property
     def dev_profile(self):
         return 'full' if self.verifying else self.state.get('dev_profile','full')
@@ -167,10 +236,10 @@ class Stack:
                 tei=run(['docker','inspect',tei_container,'--format','{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'],capture_output=True,text=True).stdout.strip()+':80'
             # The core.ingest pin (scripts/connector_plugin.py FIRST_PARTY) embeds through this TEI.
             tei_url='http://'+tei
-            s['tei_url']=tei_url;self.save()
+            self.set_state('tei_url',tei_url)
         else:
             tei_url=''
-            s.pop('tei_url',None);self.save()
+            self.pop_state('tei_url')
         cfg=dict(tei_url=tei_url,weaviate_url='http://'+weaviate,weaviate_grpc_address=weaviate_grpc,temporal_address=temporal,s3=dict(endpoint='http://'+seaweed,access_key=s['s3_access'],secret_key=s['s3_secret'],bucket='quivr-content'),log_directory=str(self.directory),database_url=f"postgres://quivr:{s['password']}@{address}/quivr?sslmode=disable",listen=f"127.0.0.1:{s['api_port']}",probe_listen=f"127.0.0.1:{s['probe_port']}",cursor_key=s['cursor_key'],credential_key=s['credential_key'],connector_min_interval='1s',
             # api and worker follow a plugin activation within this delay (THE-781).
             plugin_plan_poll='200ms',
@@ -282,12 +351,13 @@ class Stack:
         grace=self.shutdown_grace(config)
         with (self.directory/(command+'-startup.log')).open('a') as log:
             p=subprocess.Popen([str(self.directory/'quivr'),command],cwd=ROOT,env=self.engine_environment(config),stdout=log,stderr=log,start_new_session=True)
-        self.state['pids'].append(p.pid)
-        self.state.setdefault('shutdown_graces',{})[str(p.pid)]=grace
-        if command in ('api','worker'):self.state[command+'_pid']=p.pid
+        def record(state):
+            state['pids'].append(p.pid)
+            state.setdefault('shutdown_graces',{})[str(p.pid)]=grace
+            if command in ('api','worker'):state[command+'_pid']=p.pid
+        self.mutate_state(record)
         listen=json.loads((self.directory/config).read_text()).get('probe_listen')
         if isinstance(listen,str):self.launched[int(listen.rsplit(':',1)[1])]=p
-        self.save()
     def await_ready(self,key,timeout=20):
         """Bounded readiness wait; a timeout names the probe, its last answer and the logs to read. A process
         launched behind the probe that exits first fails the wait at once with its status and last log lines."""
@@ -352,10 +422,10 @@ class Stack:
         except ProcessLookupError:pass
     def stop_worker(self):
         """Stop only the worker; the API keeps accepting durable commands."""
-        pid=self.state.pop('worker_pid',None)
+        pid=self.pop_state('worker_pid')
         if pid is None:raise RuntimeError('worker not tracked')
         self.signal_owned(pid,signal.SIGKILL)
-        self.state['pids']=[p for p in self.state['pids'] if p!=pid];self.save()
+        self.mutate_state(lambda state: state.update(pids=[p for p in state['pids'] if p!=pid]))
         # The harness spawned the worker and never reaps it, so once killed it stays a zombie: stopped, holding
         # no port or lease. Waiting for /proc/<pid> to vanish would always run the whole deadline (THE-755).
         deadline=time.monotonic()+10
@@ -364,10 +434,10 @@ class Stack:
         self.spawn('worker','worker.json');self.await_ready('worker_probe_port')
     def stop_api(self):
         """Stop only the api, as a rolling deploy does: the worker keeps processing."""
-        pid=self.state.pop('api_pid',None)
+        pid=self.pop_state('api_pid')
         if pid is None:raise RuntimeError('api not tracked')
         self.signal_owned(pid,signal.SIGTERM)
-        self.state['pids']=[p for p in self.state['pids'] if p!=pid];self.save()
+        self.mutate_state(lambda state: state.update(pids=[p for p in state['pids'] if p!=pid]))
         deadline=time.monotonic()+10
         while alive(pid) and time.monotonic()<deadline:time.sleep(.05)
     def start_api(self):
@@ -380,7 +450,11 @@ class Stack:
         grace=self.shutdown_grace('short-retention.json')
         with (self.directory/'short-api-startup.log').open('w') as log:
             p=subprocess.Popen([str(self.directory/'quivr'),'api'],cwd=ROOT,env=self.engine_environment('short-retention.json'),stdout=log,stderr=log,start_new_session=True)
-        self.state['pids'].append(p.pid);self.state.setdefault('shutdown_graces',{})[str(p.pid)]=grace;self.launched[s['short_probe_port']]=p;self.save()
+        def record(state):
+            state['pids'].append(p.pid)
+            state.setdefault('shutdown_graces',{})[str(p.pid)]=grace
+        self.mutate_state(record)
+        self.launched[s['short_probe_port']]=p
         self.await_ready('short_probe_port')
     def stop_processes(self):
         for pid in self.state['pids']:self.signal_owned(pid,signal.SIGTERM)
@@ -391,7 +465,12 @@ class Stack:
         while any(self.owns_process(pid) and alive(pid) for pid in self.state['pids']):
             if time.monotonic()>=deadline:raise RuntimeError('process shutdown timed out; tracked children still alive')
             time.sleep(.05)
-        self.state['pids']=[];self.state.pop('worker_pid',None);self.state.pop('api_pid',None);self.state.pop('shutdown_graces',None);self.save()
+        def clear(state):
+            state['pids']=[]
+            state.pop('worker_pid',None)
+            state.pop('api_pid',None)
+            state.pop('shutdown_graces',None)
+        self.mutate_state(clear)
     def check_disk(self):
         disk=docker_disk()
         if disk is None:return
@@ -499,7 +578,7 @@ class Stack:
             for pid in s['pids']:
                 try: os.kill(pid,signal.SIGKILL)
                 except ProcessLookupError: pass
-            s['pids']=[];self.save()
+            self.set_state('pids',[])
             self.start_dependencies(dependency, wait_timeout=90)
             self.config()
             self.start_processes()
@@ -546,7 +625,7 @@ class Stack:
         for pid in s['pids']:
             try:os.kill(pid,signal.SIGKILL)
             except ProcessLookupError:pass
-        s['pids']=[];self.save();self.compose('start','weaviate');self.config();self.start_processes()
+        self.set_state('pids',[]);self.compose('start','weaviate');self.config();self.start_processes()
         assert call('POST','/v0/records',command)['receipt_id']==rid
         ready=await_ready(rid);assert ready['version_id']==receipt['version_id'],ready
         results=call('POST','/v0/search',query)['items']
@@ -588,8 +667,7 @@ class Stack:
         if hasattr(self,"fake_graph"): self.fake_graph.close()
         normalizer_plugin.stop(self);subscription_plugin.stop(self);push_plugin.stop(self);connector_plugin.stop(self);connector_plugin.stop_first_party(self);ingestion_plugin.stop_fast(self);fixture_plugin.stop(self);self.stop_processes();self.compose('down',*(['--volumes'] if reset else []))
         if reset:
-            for key in ['scoped_id','worker_pid','api_pid']:self.state.pop(key,None)
-            self.save()
+            self.mutate_state(lambda state: [state.pop(key,None) for key in ['scoped_id','worker_pid','api_pid']])
 
 
 def api_call(stack,path,expected=200):
@@ -610,8 +688,8 @@ def persistence(stack):
     stack.stop_processes();stack.compose('restart','postgres');stack.compose('up','-d','--wait','--wait-timeout','180');stack.migrate();stack.start_processes()
     assert api_call(stack,'/v0/corpora/'+original_id)['corpus_id']==original_id
     stack.tests('TestCorpusPersistsAndReplays')
-    stack.state['scoped_id']=api_call(stack,'/v0/corpora')['items'][0]['corpus_id']
-    stack.save();stack.stop_processes();stack.config();stack.start_processes()
+    stack.set_state('scoped_id',api_call(stack,'/v0/corpora')['items'][0]['corpus_id'])
+    stack.stop_processes();stack.config();stack.start_processes()
 
 def adapters(stack):
     stack.stop_processes()
@@ -875,10 +953,7 @@ def run_stack(command,part=None,profile=None):
         if command in ['dev','verify']:
             dev_profile='full' if verification else dev_profile_from_environment(profile)
             fast=dev_profile=='fast'
-            stack.state['dev_profile']=dev_profile
-            stack.state['push_plugin']=not fast
-            stack.state['fixture_plugin']=not fast
-            stack.save()
+            stack.mutate_state(lambda state: state.update(dev_profile=dev_profile,push_plugin=not fast,fixture_plugin=not fast))
             # Verification starts on the template's text/markdown pin, then switches to pdf-text.
             normalizer_plugin.select(stack,'template' if verification else normalizer_plugin.from_environment(default='none' if fast else 'pdf-text'))
             alerts_enabled=True if verification else subscription_plugin.from_environment(default='off' if fast else 'on')

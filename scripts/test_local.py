@@ -347,6 +347,63 @@ while True: signal.pause()
                 stack.migrate()
 
 
+class StateConcurrency(unittest.TestCase):
+    """Concurrent state mutations stay serialized and state.json is replaced atomically (audit #1 P2 #1)."""
+
+    def setUp(self):
+        self.name = 'quivr-test-' + uuid.uuid4().hex[:10]
+
+    def tearDown(self):
+        shutil.rmtree(local.ROOT / '.scratch' / self.name, ignore_errors=True)
+
+    def test_concurrent_mutations_are_serialized_and_state_is_never_truncated_or_public(self):
+        stack = local.Stack(self.name)
+        self.assertEqual(stat.S_IMODE(stack.statefile.stat().st_mode), 0o600)
+        threads, iterations = 16, 25
+        barrier = threading.Barrier(threads)
+        stop = threading.Event()
+        errors = []
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    self.assertEqual(stat.S_IMODE(stack.statefile.stat().st_mode), 0o600)
+                    json.loads(stack.statefile.read_text())
+                except BaseException as error:
+                    errors.append(error)
+                    return
+
+        def writer(index):
+            try:
+                barrier.wait()
+                for iteration in range(iterations):
+                    key = f'worker_{index}_{iteration}'
+                    stack.set_state(key, {'index': index, 'iteration': iteration})
+                    self.assertEqual(stack.ensure_state(key, lambda: None)['index'], index)
+                    self.assertIsNone(stack.pop_state(f'obsolete_{index}_{iteration}'))
+            except BaseException as error:
+                errors.append(error)
+
+        reading = threading.Thread(target=reader)
+        reading.start()
+        workers = [threading.Thread(target=writer, args=(index,)) for index in range(threads)]
+        try:
+            for worker in workers: worker.start()
+            for worker in workers: worker.join()
+        finally:
+            stop.set()
+            reading.join()
+        self.assertEqual(errors, [])
+
+        reloaded = local.Stack(self.name)
+        self.assertEqual(stat.S_IMODE(reloaded.statefile.stat().st_mode), 0o600)
+        json.loads(reloaded.statefile.read_text())
+        for index in range(threads):
+            for iteration in range(iterations):
+                self.assertEqual(reloaded.state[f'worker_{index}_{iteration}'], {'index': index, 'iteration': iteration})
+                self.assertNotIn(f'obsolete_{index}_{iteration}', reloaded.state)
+
+
 class Readiness(unittest.TestCase):
     def test_sidecar_poll_checks_later_peers_while_the_first_is_pending(self):
         health = mock.Mock()
