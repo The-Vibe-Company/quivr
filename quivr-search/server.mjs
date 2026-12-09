@@ -54,6 +54,11 @@ const corpora = demoCorpora({
   onDropped: (ids) => {
     const dropped = new Set(ids);
     recordReads.dropCorpora(dropped);
+    searchProfiles = undefined;
+    logoOwnershipRevision++;
+    for (const [id, owner] of logoOwners) {
+      if (dropped.has(owner.corpusId)) logoOwners.delete(id);
+    }
     for (const [key, entry] of thumbnails) {
       if (dropped.has(entry.corpusId)) evictThumbnail(key);
     }
@@ -87,6 +92,9 @@ const LOGO_MISS_TTL = 3600000;
 const MAX_LOGOS = 200;
 const MAX_LOGO_CACHE_BYTES = 16 << 20;
 const logos = new Map();
+const logoOwners = new Map();
+const LOGO_OWNER_TTL = 60_000;
+let logoOwnershipRevision = 0;
 const cachedBytes = () =>
   [...logos.values()].reduce((sum, entry) => sum + (entry.logo?.bytes.length || 0), 0);
 function logoFor(feedURL) {
@@ -225,6 +233,7 @@ const adminFor = (corpus) =>
     }),
   }).view;
 const alerts = alertRoutes({
+  records: recordReads,
   upstream: (...args) => upstream(...args),
   jsonBody: (req) => jsonBody(req),
   fail: (status, message) => fail(status, message),
@@ -338,6 +347,30 @@ async function upstreamCall(path, method, body, timeout, signal) {
     data,
     serverTiming: response.headers.get("server-timing"),
   };
+}
+// A single revalidation owns the profile snapshot for this engine key.
+const PROFILE_FRESH_MS = 60_000;
+const PROFILE_STALE_MS = 5 * 60_000;
+let searchProfiles;
+function profiles(path) {
+  const entry = searchProfiles ??= {};
+  const age = Date.now() - entry.readAt;
+  if (age < PROFILE_FRESH_MS) return entry.response;
+  entry.pending ??= upstream(path).then((response) => {
+    if (response.status === 200) {
+      // Server-Timing describes the current request, not the cached core read.
+      entry.response = { status: 200, data: response.data };
+      entry.readAt = Date.now();
+    }
+    return response;
+  }).finally(() => {
+    entry.pending = undefined;
+  });
+  if (age < PROFILE_STALE_MS) {
+    void entry.pending.catch(() => {});
+    return entry.response;
+  }
+  return entry.pending;
 }
 const CONTENT_VARIANTS = new Set(["original", "thumbnail", "preview"]);
 const SAFE_INLINE_IMAGES = new Set([
@@ -763,6 +796,11 @@ function coreRequest(url, { method, headers, body, signal }) {
       agent: transport === https ? httpsAgent : httpAgent,
     }, (response) => {
       const status = response.statusCode;
+      if (status === 401) {
+        searchProfiles = undefined;
+        logoOwners.clear();
+        logoOwnershipRevision++;
+      }
       if (status >= 300 && status < 400 && status !== 304) {
         response.destroy();
         reject(new Error("Unexpected upstream redirect"));
@@ -965,12 +1003,15 @@ function rememberRecordCorpus(recordId, corpusId) {
   }
 }
 
-async function seedRecordCorpora(items) {
+async function seedRecordCorpora(items, signal) {
   if (!Array.isArray(items) || !items.length) return;
   const allowed = new Set(await readable());
+  signal?.throwIfAborted();
   for (const item of items) {
-    if (item?.record_id && item?.corpus_id && allowed.has(item.corpus_id)) {
-      rememberRecordCorpus(item.record_id, item.corpus_id);
+    const source = item?.source;
+    const corpusId = source?.corpus_id ?? item?.corpus_id;
+    if (item?.record_id && allowed.has(corpusId)) {
+      rememberRecordCorpus(item.record_id, corpusId);
     }
   }
 }
@@ -1035,6 +1076,7 @@ async function fetchRecordCorpus(id, signal) {
 
 async function authorizeRecordCorpus(id, signal) {
   const allowed = await readable();
+  signal?.throwIfAborted();
   const cached = recordCorpora.get(id);
   if (cached) {
     if (Date.now() < cached.until) {
@@ -1057,6 +1099,7 @@ async function authorizeRecordCorpus(id, signal) {
     recordCorpora.delete(id);
     throw fail(404, "Document introuvable.");
   }
+  signal?.throwIfAborted();
   rememberRecordCorpus(id, corpusId);
   return { ...record, corpusId, scope: recordReads.signal([corpusId]) };
 }
@@ -1091,11 +1134,14 @@ async function connectorRoute(req, path, url, corpus) {
       const value = url.searchParams.get(name);
       if (value) query.set(name, value);
     }
+    const revision = logoOwnershipRevision;
     const page = await upstream(`${path}?${query}`);
-    if (page.status === 200 && Array.isArray(page.data.items))
-      page.data.items = page.data.items
-        .filter((item) => !removed.has(item.connector_id))
-        .map(named);
+    if (page.status === 200 && Array.isArray(page.data.items)) {
+      page.data.items = page.data.items.filter((item) => !removed.has(item.connector_id)).map(named);
+      if (revision === logoOwnershipRevision && corpora.demo() === corpus) {
+        for (const item of page.data.items) rememberLogoOwner(item, corpus);
+      }
+    }
     return page;
   }
   if (path === "/v0/connectors" && req.method === "POST") {
@@ -1104,7 +1150,7 @@ async function connectorRoute(req, path, url, corpus) {
     if (body.source_namespace === "web-demo")
       throw fail(422, "Cet espace de noms est réservé aux textes ajoutés.");
     if (body.kind === "rss") await feeds.check(body.config?.url);
-    return withName(await written(await upstream(path, "POST", body)));
+    return withName(await written(await mutateConnector(path, "POST", body)));
   }
   const match = path.match(
     /^\/v0\/connectors\/([\w-]+)(?:\/(disable|credential|schedule|runs))?$/,
@@ -1116,7 +1162,19 @@ async function connectorRoute(req, path, url, corpus) {
   const body = method ? await jsonBody(req) : undefined;
   const current = await ownConnector(match[1], corpus);
   if (current.status >= 500) return current;
-  return withName(method ? await upstream(path, method, body) : current);
+  return withName(method ? await mutateConnector(path, method, body, match[1]) : current);
+}
+async function mutateConnector(path, method, body, id) {
+  logoOwners.delete(id);
+  logoOwnershipRevision++;
+  try {
+    const response = await upstream(path, method, body);
+    if (method === "POST" && path === "/v0/connectors") logoOwners.delete(response.data?.connector_id);
+    return response;
+  } finally {
+    logoOwners.delete(id);
+    logoOwnershipRevision++;
+  }
 }
 // A connector as the browser sees it: with the name given to its source.
 const named = (connector) =>
@@ -1158,6 +1216,25 @@ async function ownConnector(id, corpus) {
     throw fail(404, "Connecteur introuvable.");
   return current;
 }
+function rememberLogoOwner(connector, corpus) {
+  const { connector_id: id, corpus_id: corpusId } = connector;
+  const feedURL = connector.kind === "rss" && connector.config?.url;
+  if (!id || corpusId !== corpus || removed.has(id) || typeof feedURL !== "string") return;
+  logoOwners.delete(id);
+  logoOwners.set(id, { corpusId, feedURL, until: Date.now() + LOGO_OWNER_TTL });
+  if (logoOwners.size > MAX_LOGOS) logoOwners.delete(logoOwners.keys().next().value);
+}
+async function connectorFeedURL(id, corpus) {
+  const cached = logoOwners.get(id);
+  if (cached?.corpusId === corpus && Date.now() < cached.until && !removed.has(id))
+    return cached.feedURL;
+  const revision = logoOwnershipRevision;
+  const current = await ownConnector(id, corpus);
+  if (current.status >= 500) return;
+  if (revision === logoOwnershipRevision && corpora.demo() === corpus)
+    rememberLogoOwner(current.data, corpus);
+  return current.data.kind === "rss" ? current.data.config?.url : undefined;
+}
 // Removing a source disables every instance of its Source Namespace (a
 // resumed source has several) and hides them. The core keeps the Records.
 async function removeSource(req, corpus) {
@@ -1181,15 +1258,19 @@ async function removeSource(req, corpus) {
     if (!cursor) break;
   }
   for (const c of siblings.filter((c) => c.enabled)) {
-    const done = await upstream(
+    const done = await mutateConnector(
       `/v0/connectors/${encodeURIComponent(c.connector_id)}/disable`,
       "POST",
       { idempotency_key: `demo-remove:${c.connector_id}` },
+      c.connector_id,
     );
     if (done.status !== 200) return done;
   }
-  for (const c of siblings) removed.add(c.connector_id);
-  removed.add(current.data.connector_id);
+  for (const { connector_id: id } of [...siblings, current.data]) {
+    removed.add(id);
+    logoOwners.delete(id);
+  }
+  logoOwnershipRevision++;
   await saveState();
   return { status: 200, data: { removed: siblings.map((c) => c.connector_id) } };
 }
@@ -1572,9 +1653,12 @@ async function handle(req, res) {
       }
       const logo = path.match(/^\/demo\/sources\/logo\/([\w-]+)$/);
       if (logo && req.method === "GET") {
-        const current = await ownConnector(logo[1], id);
-        const feedURL = current.data?.kind === "rss" && current.data.config?.url;
+        const scope = recordReads.signal([id]);
+        const feedURL = await connectorFeedURL(logo[1], id);
+        scope.throwIfAborted();
         const image = typeof feedURL === "string" && (await logoFor(feedURL));
+        scope.throwIfAborted();
+        if (removed.has(logo[1])) throw fail(404, "Connecteur introuvable.");
         // A source without a logo is not asked again for an hour, like the
         // server's own cache of misses.
         if (!image) {
@@ -1662,11 +1746,22 @@ async function handle(req, res) {
           throw fail(403, "Corpus non autorisé.");
         // The body goes through unchanged, profile included. A deep search
         // may take up to the engine's 25 s hard cap before it answers.
-        response = await upstream(path, "POST", body, 27000);
-        if (response.status === 200) searchPhases.record(response.serverTiming);
+        const left = new AbortController();
+        res.once("close", () => {
+          if (!res.writableEnded) left.abort();
+        });
+        if (res.destroyed) left.abort();
+        const signal = recordReads.signal(body.corpus_ids, left.signal);
+        response = await upstream(path, "POST", body, 27000, signal);
+        if (response.status === 200) {
+          await seedRecordCorpora(response.data?.items, signal);
+          searchPhases.record(response.serverTiming);
+        }
       } else if (path === "/v0/search/profiles" && req.method === "GET") {
         // The profiles the engine answers: the page offers deep only when listed.
-        response = await upstream(path);
+        const scope = recordReads.signal([id]);
+        response = await profiles(path);
+        scope.throwIfAborted();
       } else if (path === "/v0/records" && req.method === "POST") {
         const body = await jsonBody(req);
         if (body.source?.namespace !== "web-demo")
@@ -1690,8 +1785,11 @@ async function handle(req, res) {
             ? await authorizeRecordCorpus(record[1])
             : await authorizeRecord(record[1]);
           if (record[2] && response.status === 200) {
-            response = await upstream(path, "GET", undefined, 8000, response.scope);
-            // A Version read here joins the Record's history in the Explorer.
+            const { scope } = response;
+            scope.throwIfAborted();
+            // Core rechecks record ACLs, version state and relation visibility.
+            response = await upstream(path, "GET", undefined, 8000, scope);
+            scope.throwIfAborted();
             if (response.status === 200)
               history.note(record[1], response.data.version_id, response.data.accepted_at);
           }
