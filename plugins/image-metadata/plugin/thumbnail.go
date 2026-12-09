@@ -162,7 +162,7 @@ func flattenRendition(img image.Image, w, h int, isOpaque, allowBox bool) *image
 	if b.Dx() == w && b.Dy() == h {
 		xdraw.Draw(dst, dst.Bounds(), img, b.Min, op)
 	} else if !allowBox || !scaleOpaqueBoxes(dst, img) {
-		scaleRendition(dst, img, op)
+		scaleCatmullRom(dst, img, op, isOpaque)
 	}
 	return dst
 }
