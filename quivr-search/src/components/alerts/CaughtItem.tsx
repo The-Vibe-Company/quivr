@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { memo, useId } from "react";
 import {
   score,
   sourceLabel,
@@ -23,7 +23,7 @@ const verdict = (value: number) =>
  * source's logo, the title, then the source, when it arrived and why it
  * matched (words, or a score).
  */
-export function CaughtItem({
+export const CaughtItem = memo(function CaughtItem({
   article,
   fresh,
   unread,
@@ -113,4 +113,4 @@ export function CaughtItem({
       )}
     </li>
   );
-}
+});
