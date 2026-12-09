@@ -81,6 +81,32 @@ const debate = {
   },
 };
 
+// A long diarized meeting: 400 three-second turns across three speakers, the
+// transcript a 30-minute recording gives; the player's frame budget is measured on it.
+const LONG_SEGMENTS = Array.from({ length: 400 }, (_, i) => ({
+  part_key: "body-1",
+  start_rune: i * 10,
+  end_rune: i * 10 + 9,
+  start_ms: i * 3000,
+  end_ms: (i + 1) * 3000,
+  speaker: ["speaker_0", "speaker_1", "speaker_2"][Math.floor(i / 4) % 3],
+  text: `Segment ${i + 1} : point ${i % 7 === 0 ? "budget" : "quais"} de la séance, avec quelques mots de plus pour la ligne.`,
+}));
+const long = {
+  "audio-transcribe.transcript": {
+    schema_version: "1",
+    data: {
+      version: "1",
+      model: "fixture-model",
+      language: "fr",
+      duration_ms: SECONDS * 1000,
+      transcript_mode: "clean",
+      speakers: ["speaker_0", "speaker_1", "speaker_2"],
+      segments: LONG_SEGMENTS,
+    },
+  },
+};
+
 const recording = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
   record_id: id,
   version_id: `ver_${id}`,
@@ -105,6 +131,9 @@ const DEBATE = recording("rec_debate", "Débat sur l’avenir du port", {
   received_at: "2026-10-03T09:00:00.000Z",
   audio: { part_key: "audio", media_type: "audio/wav", duration_ms: SECONDS * 1000, language: "fr", segments: TURNS.length, speakers: 3 },
 });
+const LONG = recording("rec_long", "Assemblée générale, trente minutes", {
+  audio: { part_key: "audio", media_type: "audio/wav", duration_ms: SECONDS * 1000, language: "fr", segments: 400, speakers: 3 },
+});
 const BROKEN = recording("rec_broken", "Enregistrement indisponible", { audio: { part_key: "audio", media_type: "audio/wav" } });
 const FOUND = {
   ...TALK,
@@ -114,6 +143,7 @@ const FOUND = {
 let engine: Engine;
 let listed: unknown[];
 let ranges: string[];
+let versionReads: string[];
 
 const lastStart = () => Number((ranges.at(-1) || "bytes=0-").match(/^bytes=(\d+)-/)?.[1] || 0);
 
@@ -122,6 +152,7 @@ test.beforeEach(async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   listed = [TALK, MEMO];
   ranges = [];
+  versionReads = [];
   // Registered after the fake engine, these answer first; anything else falls back to it.
   await page.route(
     (url) => url.pathname === "/demo/explore",
@@ -132,14 +163,17 @@ test.beforeEach(async ({ page }) => {
       return route.fulfill({ json: { items: q ? (q.includes("budget") ? [FOUND] : []) : listed } });
     },
   );
-  await page.route(/\/v0\/records\/rec_\w+\/versions\/ver_rec_\w+$/, (route) => {
+  await page.route(/\/v0\/records\/rec_\w+\/versions\/ver_rec_\w+$/, async (route) => {
     const id = new URL(route.request().url()).pathname.split("/")[3];
+    versionReads.push(id);
+    // The long transcript comes over a slow link: 400 ms, as a 400-segment Version does on a busy engine.
+    if (id === "rec_long") await new Promise((resolve) => setTimeout(resolve, 400));
     return route.fulfill({
       json: {
         record_id: id,
         version_id: `ver_${id}`,
         manifest: { parts: [{ key: "audio", role: "source", content: { kind: "blob", media_type: "audio/wav" } }] },
-        extensions: id === "rec_talk" ? transcript : id === "rec_debate" ? debate : {},
+        extensions: id === "rec_talk" ? transcript : id === "rec_debate" ? debate : id === "rec_long" ? long : {},
         availability: { state: "searchable", searchable: true, is_current: true },
       },
     });
@@ -525,4 +559,132 @@ test("sur mobile, les intervenants et leur filtre tiennent dans l’écran et se
   const row = (await player(page).locator(".audio-transcript-list button").boundingBox())!;
   expect(row.x + row.width).toBeLessThanOrEqual(390);
   await page.screenshot({ path: `${SCRATCH}/audio-player-speakers-mobile.png` });
+});
+
+// Counts, per React commit, the components that rendered (not bailed out): a
+// stand-in DevTools hook that walks the committed tree while `__counting` is on.
+function countRenders() {
+  const w = window as unknown as Record<string, unknown>;
+  const counts: Record<string, number> = {};
+  let previous = new Set<object>();
+  type Fiber = { flags: number; type?: { name?: string; displayName?: string } | string | null; child: Fiber | null; sibling: Fiber | null };
+  w.__renders = counts;
+  w.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    supportsFiber: true,
+    renderers: new Map(),
+    inject: () => 1,
+    checkDCE: () => {},
+    onScheduleFiberRoot: () => {},
+    onCommitFiberUnmount: () => {},
+    onPostCommitFiberRoot: () => {},
+    onCommitFiberRoot: (_id: number, root: { current: Fiber }) => {
+      // "warm" only records the tree, so the first counted commit knows which fibers are new.
+      if (!w.__counting) {
+        previous = new Set();
+        return;
+      }
+      const counting = w.__counting === "on";
+      if (counting) counts.commits = (counts.commits || 0) + 1;
+      const seen = new Set<object>();
+      const stack: Fiber[] = [root.current];
+      while (stack.length) {
+        const fiber = stack.pop()!;
+        seen.add(fiber);
+        const type = fiber.type;
+        const name = typeof type === "function" || typeof type === "object" ? type?.displayName || type?.name : undefined;
+        // PerformedWork (1) on a fiber cloned this commit: the component ran.
+        if (counting && name && fiber.flags & 1 && !previous.has(fiber)) counts[name] = (counts[name] || 0) + 1;
+        if (fiber.child) stack.push(fiber.child);
+        if (fiber.sibling) stack.push(fiber.sibling);
+      }
+      previous = seen;
+    },
+  };
+}
+
+test("sur une transcription de 400 segments, la lecture ne redessine pas la transcription et un clic y saute vite", async ({ page }) => {
+  test.setTimeout(60_000);
+  listed = [LONG];
+  await page.addInitScript(countRenders);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  // A mid-range laptop: four times slower than the runner.
+  await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+  await page.goto("/?view=explorer&modality=audio");
+  const play = results(page).getByRole("button", { name: "Écouter « Assemblée générale, trente minutes »" });
+  await expect(play).toBeVisible();
+
+  // Open: a reader rests on the card (300 ms) then clicks; how long until the 400 turns are listed.
+  await page.evaluate(() => {
+    const w = window as unknown as Record<string, number>;
+    document.addEventListener("click", () => (w.__clicked ??= performance.now()), { capture: true });
+    new MutationObserver((_, observer) => {
+      if (document.querySelectorAll(".audio-transcript-list li").length === 400) {
+        w.__listed = performance.now();
+        observer.disconnect();
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  await play.hover();
+  await page.waitForTimeout(300);
+  const readsBeforeClick = versionReads.filter((id) => id === "rec_long").length;
+  await play.click();
+  await expect(player(page).locator(".audio-transcript-list li")).toHaveCount(400);
+  const openMs = await page.evaluate(() => {
+    const w = window as unknown as Record<string, number>;
+    return Math.round(w.__listed - w.__clicked);
+  });
+
+  // Playback: 3 s of it, the work it costs the main thread, then what React redrew.
+  const audio = player(page).locator("audio");
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => !a.paused && a.currentTime > 0)).toBe(true);
+  const script = async () =>
+    Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map((m) => [m.name, m.value]))
+      .ScriptDuration as number;
+  const scriptBefore = await script();
+  await page.waitForTimeout(3000);
+  const scriptMs = (await script()) - scriptBefore;
+  await page.evaluate(() => ((window as unknown as Record<string, unknown>).__counting = "warm"));
+  await page.waitForTimeout(500);
+  await page.evaluate(() => ((window as unknown as Record<string, unknown>).__counting = "on"));
+  await page.waitForTimeout(3000);
+  await page.evaluate(() => ((window as unknown as Record<string, unknown>).__counting = false));
+  const renders = await page.evaluate(() => ({ ...((window as unknown as Record<string, Record<string, number>>).__renders) }));
+
+  // Seek: a click on a turn until the next frame is drawn, median of 15.
+  const seeks = await page.evaluate(async () => {
+    const rows = [...document.querySelectorAll<HTMLButtonElement>(".audio-transcript-list button")];
+    const times: number[] = [];
+    for (let i = 0; i < 15; i++) {
+      const row = rows[(i * 7) % 90];
+      const start = performance.now();
+      row.click();
+      await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)));
+      times.push(performance.now() - start);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return times.sort((a, b) => a - b);
+  });
+  const seekMedian = Math.round(seeks[7] * 10) / 10;
+  const report = {
+    openMs,
+    prefetchedBeforeClick: readsBeforeClick,
+    versionReads: versionReads.filter((id) => id === "rec_long").length,
+    scriptMsPer3sPlayback: Math.round(scriptMs * 1000),
+    rendersPer3sPlayback: renders,
+    seekMedianMs: seekMedian,
+    seekMaxMs: Math.round(seeks.at(-1)! * 10) / 10,
+  };
+  console.log(`AUDIO_PERF ${JSON.stringify(report)}`);
+  await test.info().attach("audio-perf.json", { body: JSON.stringify(report, null, 2), contentType: "application/json" });
+
+  // The 10 Hz clock redraws the bar and the time, never the 400-turn transcript.
+  expect(renders.TranscriptPanel ?? 0).toBeLessThanOrEqual(3);
+  expect(renders.TranscriptRow ?? 0).toBeLessThanOrEqual(6);
+  expect(renders.AudioPlayer ?? 0).toBeLessThanOrEqual(3);
+  // The card's hover read the Version once; the player reused it.
+  expect(readsBeforeClick).toBe(1);
+  expect(versionReads.filter((id) => id === "rec_long")).toHaveLength(1);
+  // Still follows the playback and seeks where clicked.
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toHaveCount(1);
 });

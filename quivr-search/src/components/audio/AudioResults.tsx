@@ -1,7 +1,8 @@
-import { memo, useMemo } from "react";
+import { memo, useEffect, useMemo, useRef } from "react";
 import { Play, Waveform } from "@phosphor-icons/react";
 import { clock, formatLabel, languageLabel, speakerCountLabel, spokenClock } from "../../lib/audio";
 import type { ExploreItem } from "../../lib/explore";
+import { loadVersion } from "../../lib/recordCache";
 import { tokenize } from "../../lib/search";
 import { Highlight } from "../Highlight";
 import { dateOf, dayLabel } from "../explorer/WireList";
@@ -11,7 +12,9 @@ import "./audio.css";
  * The Explorer's audio results: one card per recording with its format,
  * duration, language and speaker count, the transcript words a search matched, highlighted,
  * and where they are spoken. The play button and the timestamp chip open the
- * player at the matched passage; the title opens the document.
+ * player at the matched passage; the title opens the document. Resting on a
+ * card, or focusing it, reads its Version ahead, so the player opens on the
+ * whole transcript.
  */
 export const AudioResults = memo(function AudioResults({
   items,
@@ -76,11 +79,30 @@ function AudioCard({
     date ? dayLabel(date) : "",
     corpus,
   ].filter(Boolean);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelWarm = () => clearTimeout(timer.current);
+  const warm = () => {
+    cancelWarm();
+    if (!audio || !item.version_id) return;
+    if ((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData) return;
+    // Shared with the player: one read, cached, whichever asks first.
+    timer.current = setTimeout(() => {
+      void loadVersion(item.record_id, item.version_id).catch(() => {});
+    }, 80);
+  };
+  useEffect(() => () => clearTimeout(timer.current), [item]);
   const position = match && duration ? Math.min(100, (match.start_ms / duration) * 100) : undefined;
   const span = match && duration ? Math.min(100 - (position ?? 0), ((match.end_ms - match.start_ms) / duration) * 100) : 0;
 
   return (
-    <article className="audio-card" data-active={active || undefined} aria-labelledby={`audio-${item.record_id}`}>
+    <article
+      className="audio-card"
+      data-active={active || undefined}
+      aria-labelledby={`audio-${item.record_id}`}
+      onPointerEnter={warm}
+      onPointerLeave={cancelWarm}
+      onFocus={warm}
+    >
       <button
         type="button"
         className="audio-card-play"
