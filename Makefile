@@ -120,7 +120,7 @@ plugin-boundary:
 	python3 scripts/plugin_boundary.py
 # Fails when either core image build stage misses a Go package the binary imports.
 image-context:
-	GO=$(GO) python3 scripts/image_context.py
+	$(if $(filter 0,$(QUIVR_CHECK_IMAGE_CONTEXT)),@echo "Image context check skipped by CI path selection",GO=$(GO) python3 scripts/image_context.py)
 # Fails when a migration added here sorts before main's latest; see scripts/migrations.py.
 migrations:
 	python3 scripts/migrations.py check

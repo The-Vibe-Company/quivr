@@ -1,4 +1,5 @@
 """Owner of changed-path routing and selected-job completion contracts."""
+import io
 import json
 import os
 import re
@@ -6,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -13,6 +15,48 @@ import ci_select
 
 
 class Selection(unittest.TestCase):
+    def test_release_modal_fixture_and_operator_sql_changes_stay_in_their_lanes(self):
+        cases = [
+            (['CHANGELOG.md', 'version.txt', '.release-please-manifest.json'], ['guards'], []),
+            (['deploy/modal/test_embeddinggemma.py'], ['guards', 'python'], []),
+            (['scripts/prepare_record_modality_masks.sql'], ['guards', 'python'], []),
+            (['scripts/plugin_x_list_fixtures.py'], ['guards', 'python', 'sdk-go'], ['connectors']),
+            (['scripts/plugin_audio_transcribe_fixtures.py'], ['guards', 'python', 'sdk-go'], ['plugins']),
+        ]
+        for paths, groups, parts in cases:
+            with self.subTest(paths=paths):
+                selected = ci_select.select(paths)
+                self.assertEqual(selected['groups'], groups)
+                self.assertEqual(selected['parts'], parts)
+                self.assertEqual(selected['images'], [])
+                for flag in ci_select.SELECTION_FLAGS:
+                    self.assertFalse(selected[flag], flag)
+
+    def test_heavy_checks_and_image_scans_follow_their_inputs(self):
+        for path, adapter, single, context, images in [
+            ('quivr-search/src/App.tsx', False, False, False, ['web']),
+            ('quivr-search/server.mjs', False, False, True, ['web']),
+            ('quivr-search/tests/server.test.mjs', False, False, False, []),
+            ('deploy/modal/embedding_api.py', False, False, False, ['core', 'cpu-embeddings']),
+            ('deploy/railway/postgres.Dockerfile', True, True, True, ['postgres']),
+            ('deploy/single-machine/compose.yaml', True, True, False, []),
+            ('deploy/compose/compose.yaml', True, True, False, []),
+            ('deploy/postgres/init.sql', True, False, True, ['postgres']),
+            ('scripts/fixtures/external-postgres.sql', True, False, False, []),
+            ('scripts/image_context.py', False, False, True, []),
+            ('internal/retrieval/retrieval.go', True, False, True, ['', 'core']),
+            ('internal/adapters/azureblob/storage_test.go', True, False, True, []),
+        ]:
+            with self.subTest(path=path):
+                selected = ci_select.select([path])
+                self.assertEqual(selected['run_adapter_postgres'], adapter)
+                self.assertEqual(selected['run_single_machine'], single)
+                self.assertEqual(selected['run_image_context'], context)
+                self.assertEqual([i.get('component', i['plugin']) for i in selected['images']], images)
+        self.assertTrue(ci_select.select(['.github/workflows/verify.yml'])['run_adapter_postgres'])
+        self.assertFalse(ci_select.select(['.github/workflows/verify.yml'])['run_single_machine'])
+        self.assertTrue(ci_select.select(['Makefile'])['run_adapter_postgres'])
+
     def test_docs_front_eval_and_plugin_select_only_affected_expensive_lanes(self):
         cases = [
             (['docs-site/guides/search.mdx'], [], [], True),
@@ -167,8 +211,7 @@ class Selection(unittest.TestCase):
     def test_cli_main_label_and_reusable_release_select_full_and_write_outputs(self):
         for event in [{'event_name': 'push'}, {'event_name': 'workflow_call'},
                       {'event_name': 'workflow_dispatch'},
-                      {'event_name': 'pull_request', 'attempt': '2',
-                       'pull_request': {'base': {'sha': 'HEAD'}, 'head': {'sha': 'HEAD'}}},
+                      {'event_name': 'release'},
                       {'event_name': 'pull_request', 'pull_request': {'labels': [{'name': 'ci-full'}]}}]:
             with self.subTest(event=event), tempfile.TemporaryDirectory() as folder:
                 event_file = Path(folder) / 'event.json'
@@ -176,18 +219,29 @@ class Selection(unittest.TestCase):
                 output = Path(folder) / 'outputs'
                 result = subprocess.run(['python3', str(ci_select.ROOT / 'scripts/ci_select.py')],
                                         env={**os.environ, 'GITHUB_EVENT_NAME': event['event_name'],
-                                             'GITHUB_EVENT_PATH': str(event_file), 'GITHUB_OUTPUT': str(output),
-                                             'GITHUB_RUN_ATTEMPT': event.get('attempt', '1')},
+                                             'GITHUB_EVENT_PATH': str(event_file), 'GITHUB_OUTPUT': str(output)},
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 values = dict(line.split('=', 1) for line in output.read_text().splitlines())
                 self.assertEqual(json.loads(values['parts'])['part'], ['core', 'monitoring', 'plugins', 'connectors', 'demo'])
-                self.assertEqual(values['site'], 'true')
-                self.assertEqual(values['full'], 'true')
-                self.assertEqual(values['vulnerabilities'], 'true')
-                self.assertEqual(values['migration-compatibility'], 'true')
+                for flag in ci_select.SELECTION_FLAGS:
+                    self.assertEqual(values[flag], 'true', flag)
                 images = json.loads(values['images'])['include']
-                self.assertTrue({'postgres', 'web', 'tei'} <= {i.get('component') for i in images})
+                self.assertEqual(images, ci_select.catalog()[2])
+
+    def test_single_machine_gets_release_inputs_without_scans(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'outputs'
+            env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_OUTPUT': str(output)}
+            env.pop('GITHUB_EVENT_PATH', None)
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(ci_select, 'changed_paths', return_value=['deploy/compose/compose.yaml']), \
+                    mock.patch('sys.argv', ['ci_select.py']), mock.patch('sys.stdout'):
+                self.assertEqual(ci_select.main(), 0)
+            values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+            self.assertEqual(values['run_single_machine'], 'true')
+            self.assertEqual(values['has-release-inputs'], 'true')
+            self.assertEqual(values['has-images'], 'false')
 
 
 class Aggregation(unittest.TestCase):
@@ -200,10 +254,10 @@ class Aggregation(unittest.TestCase):
                 results = {'paths-filter': 'success', 'part': 'skipped', 'site': 'success', job: result}
                 self.assertFalse(ci_select.complete(selection, results))
         self.assertFalse(ci_select.complete(selection, {'paths-filter': 'success', 'part': 'skipped'}))
-        flags = ['has-parts', 'has-images', 'has-release-inputs', 'site', 'migration-compatibility', 'vulnerabilities', 'full']
+        flags = ['has-parts', 'has-images', 'has-release-inputs', *ci_select.SELECTION_FLAGS]
         needs = {'paths-filter': {'result': 'success', 'outputs': {key: 'false' for key in flags}},
-                 'check': {'result': 'success'}, 'adapter-postgres': {'result': 'success'},
-                 **{key: {'result': 'skipped'} for key in ['part', 'site', 'migration-compatibility',
+                 'check': {'result': 'success'},
+                 **{key: {'result': 'skipped'} for key in ['adapter-postgres', 'part', 'site', 'migration-compatibility',
                                                          'vulnerabilities', 'image-inventory', 'image-vulnerabilities', 'release-inputs', 'single-machine']}}
         for value, expected in [('false', 0), ('true', 1), ('invalid', 1), (None, 1)]:
             with self.subTest(output=value):
@@ -212,7 +266,8 @@ class Aggregation(unittest.TestCase):
                                         env={**os.environ, 'CI_NEEDS': json.dumps(needs)}, capture_output=True)
                 self.assertEqual(result.returncode, expected)
         needs['paths-filter']['outputs']['has-images'] = 'false'
-        for flag, job in [('full', 'single-machine'), ('has-release-inputs', 'release-inputs')]:
+        for flag, job in [('run_single_machine', 'single-machine'), ('run_adapter_postgres', 'adapter-postgres'),
+                          ('has-release-inputs', 'release-inputs')]:
             needs['paths-filter']['outputs'][flag] = 'true'
             for state, expected in [('skipped', 1), ('failure', 1), ('success', 0)]:
                 with self.subTest(selected=job, state=state):
@@ -267,7 +322,8 @@ class Workflow(unittest.TestCase):
                         current = current.get(key, '') if isinstance(current, dict) else ''
                     return repr(current)
                 source = re.sub(r'\b(?:github|inputs|needs|matrix)\.[\w.-]+', reference, match.group(1))
-                return eval(source.replace('&&', ' and ').replace('||', ' or '), {'__builtins__': {}, 'format': lambda template, *args: template.format(*args)})
+                return eval('(' + source.replace('&&', ' and ').replace('||', ' or ') + ')',
+                            {'__builtins__': {}, 'format': lambda template, *args: template.format(*args)})
             if condition and not value.strip().startswith('${{'):
                 value = '${{ ' + value + ' }}'
             if value.strip().startswith('${{') and value.strip().endswith('}}'):
@@ -288,12 +344,12 @@ class Workflow(unittest.TestCase):
         for event, inputs, pr_number, expected, cancel in [
             ('pull_request', {}, 42, 'verify-42', True),
             ('pull_request', {}, 43, 'verify-43', True),
-            ('workflow_dispatch', {}, '', 'verify-refs/heads/main', False),
-            ('push', {}, '', 'verify-refs/heads/main', False),
+            ('workflow_dispatch', {}, '', 'verify-12', False),
+            ('push', {}, '', 'verify-refs/heads/main', True),
             ('release', {'ref': 'release-ref'}, '', 'verify-release-ref', False),
         ]:
             with self.subTest(event=event, inputs=inputs):
-                context = {'github': {'event_name': event, 'ref': 'refs/heads/main',
+                context = {'github': {'event_name': event, 'ref': 'refs/heads/main', 'run_id': 12,
                                      'event': {'pull_request': {'number': pr_number}}}, 'inputs': inputs}
                 self.assertEqual(evaluate(workflow['concurrency']['group'], context), expected)
                 self.assertEqual(evaluate(workflow['concurrency']['cancel-in-progress'], context), cancel)
@@ -318,11 +374,13 @@ class Workflow(unittest.TestCase):
             ('release', 'refs/tags/v2.0.0', False),
             ('workflow_dispatch', 'refs/heads/main', False),
         ]:
-            with self.subTest(cache_event=event, ref=ref):
-                context = {'github': {'event_name': event, 'ref': ref}, 'matrix': {'component': 'core'}}
-                self.assertEqual(evaluate(build['cache-from'], context), 'type=gha,scope=scan-core')
-                self.assertEqual(evaluate(build['cache-to'], context),
-                                 'type=gha,mode=max,scope=scan-core' if exports else '')
+            for matrix, scope in [({'plugin': ''}, 'engine'), ({'plugin': '', 'component': 'core'}, 'core'),
+                                  ({'plugin': 'rss'}, ''), ({'plugin': '', 'component': 'web'}, '')]:
+                with self.subTest(cache_event=event, ref=ref, matrix=matrix):
+                    context = {'github': {'event_name': event, 'ref': ref}, 'matrix': matrix}
+                    self.assertEqual(evaluate(build['cache-from'], context), f'type=gha,scope=scan-{scope}' if scope else '')
+                    self.assertEqual(evaluate(build['cache-to'], context),
+                                     f'type=gha,mode=min,scope=scan-{scope}' if exports and scope else '')
 
         migration_command = next(step['run'] for step in workflow['jobs']['migration-compatibility']['steps']
                                  if step.get('run', '').startswith('make migration-compatibility'))
@@ -406,8 +464,8 @@ class Workflow(unittest.TestCase):
             git('add', 'base.txt')
             git('commit', '-qm', 'fixture base')
             git('switch', '-qc', 'feature')
-            (root / 'head.txt').write_text('head\n')
-            git('add', 'head.txt')
+            (root / 'CHANGELOG.md').write_text('release notes\n')
+            git('add', 'CHANGELOG.md')
             git('commit', '-qm', 'fixture head')
             head = git('rev-parse', 'HEAD')
             git('switch', '-q', 'base')
@@ -428,7 +486,31 @@ class Workflow(unittest.TestCase):
                                                  'RUN_ATTEMPT': '2', 'GITHUB_OUTPUT': str(output)}, capture_output=True)
                     self.assertEqual(result.returncode, expected)
                     self.assertEqual(output.read_text(), f'base={base}\nref={merge}\n' if expected == 0 else '')
-            self.assertIn('paths-filter', workflow['jobs']['adapter-postgres']['needs'])
+            event = Path(folder) / 'event.json'
+            env = {'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_RUN_ATTEMPT': '2',
+                   'GITHUB_EVENT_PATH': str(event), 'CI_DIFF_BASE': base}
+            diff = ci_select.changed_paths
+            for original, current, full in [([], '', False), ([], 'true', True),
+                                            ([{'name': 'ci-full'}], 'false', False)]:
+                with self.subTest(original=original, current=current):
+                    event.write_text(json.dumps({'pull_request': {'base': {'sha': 'stale-base'},
+                                                                  'head': {'sha': head}, 'labels': original}}))
+                    with mock.patch.dict(os.environ, {**env, 'CI_FULL_LABEL': current}, clear=True), \
+                            mock.patch('sys.argv', ['ci_select.py']), mock.patch('sys.stdout', new_callable=io.StringIO) as stdout, \
+                            mock.patch.object(ci_select, 'changed_paths', side_effect=lambda base, head: diff(base, head, checkout)):
+                        self.assertEqual(ci_select.main(), 0)
+                    selected = json.loads(stdout.getvalue())
+                    self.assertEqual(selected['full'], full)
+                    groups, _, images = ci_select.catalog()
+                    self.assertEqual(selected['groups'], groups if full else ['guards'])
+                    self.assertEqual(selected['images'], images if full else [])
+            filter_job = workflow['jobs']['paths-filter']
+            select_step = next(step for step in filter_job['steps'] if step.get('id') == 'select')
+            self.assertEqual(select_step['env']['CI_DIFF_BASE'], '${{ steps.resolve.outputs.base }}')
+            self.assertEqual(select_step['env']['CI_FULL_LABEL'], '${{ steps.labels.outputs.full }}')
+            for job, flag in [('adapter-postgres', 'run_adapter_postgres'), ('single-machine', 'run_single_machine')]:
+                self.assertIn('paths-filter', workflow['jobs'][job]['needs'])
+                self.assertEqual(workflow['jobs'][job]['if'], f"needs.paths-filter.outputs.{flag} == 'true'")
             for name, job in workflow['jobs'].items():
                 if name == 'paths-filter':
                     continue

@@ -21,14 +21,17 @@ name: Text foundation
         description: Immutable prefetch bundle from the verified revision
         value: ${{ jobs.release-inputs.outputs.artifact-id }}
 concurrency:
-  group: verify-${{ github.event.pull_request.number || inputs.ref || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: verify-${{ github.event.pull_request.number || inputs.ref || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 permissions:
   contents: read
 jobs:
   paths-filter:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       ref: ${{ steps.resolve.outputs.ref }}
       base: ${{ steps.resolve.outputs.base }}
@@ -42,6 +45,9 @@ jobs:
       full: ${{ steps.select.outputs.full }}
       migration-compatibility: ${{ steps.select.outputs.migration-compatibility }}
       vulnerabilities: ${{ steps.select.outputs.vulnerabilities }}
+      run_adapter_postgres: ${{ steps.select.outputs.run_adapter_postgres }}
+      run_single_machine: ${{ steps.select.outputs.run_single_machine }}
+      run_image_context: ${{ steps.select.outputs.run_image_context }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -63,6 +69,17 @@ jobs:
           echo "base=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
         fi
         echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    - name: Refresh the full-suite override on PR retries
+      id: labels
+      if: github.event_name == 'pull_request' && github.run_attempt > 1
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        # Metadata reruns keep the original event payload, including its labels.
+        full=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[.labels[].name] | any(. == "ci-full")')
+        test "$full" = true || test "$full" = false
+        echo "full=$full" >> "$GITHUB_OUTPUT"
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.12.16
@@ -73,6 +90,9 @@ jobs:
     - run: python3 scripts/ci_fetch.py -- python3 -m pip install --require-hashes -r scripts/ci-requirements-base.txt
     - id: select
       run: python3 scripts/ci_select.py
+      env:
+        CI_DIFF_BASE: ${{ steps.resolve.outputs.base }}
+        CI_FULL_LABEL: ${{ steps.labels.outputs.full }}
   check-group:
     name: check ${{ matrix.group }}
     runs-on: ubuntu-24.04
@@ -96,6 +116,7 @@ jobs:
       EVAL_CONTROL_TEST_DSN: ${{ startsWith(matrix.group, 'eval-') && 'postgresql://evaluation@localhost:55433/evaluation_tests' || '' }}
       OPENBLAS_NUM_THREADS: 1
       AGE_SHA256: bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377
+      AZURITE_VERSION: 3.38.0
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -103,10 +124,12 @@ jobs:
         ref: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
         persist-credentials: false
     - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      if: matrix.group != 'python' && (matrix.group != 'guards' || needs.paths-filter.outputs.run_image_context == 'true')
       with:
         go-version-file: go.mod
         cache-dependency-path: '**/go.sum'
     - name: Fetch pinned Go modules
+      if: matrix.group != 'python' && (matrix.group != 'guards' || needs.paths-filter.outputs.run_image_context == 'true')
       run: python3 scripts/ci_fetch.py -- go mod download
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       id: python
@@ -156,13 +179,34 @@ jobs:
       with:
         node-version: 24.21.0
     - run: make check check-group=${{ matrix.group }}
+      env:
+        QUIVR_CHECK_IMAGE_CONTEXT: ${{ needs.paths-filter.outputs.run_image_context == 'true' && '1' || '0' }}
+        # Python tests build small, standalone Go fixtures with the runner's Go.
+        GOTOOLCHAIN: ${{ matrix.group == 'python' && 'local' || 'auto' }}
+    - name: Restore Azurite
+      if: matrix.group == 'go'
+      id: azurite-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/azurite/node_modules
+        key: azurite-${{ runner.os }}-${{ runner.arch }}-${{ env.AZURITE_VERSION }}
+    - name: Install Azurite
+      if: matrix.group == 'go' && steps.azurite-cache.outputs.cache-hit != 'true'
+      run: python3 scripts/ci_fetch.py -- npm install --prefix "$RUNNER_TEMP/azurite" --ignore-scripts --no-audit --no-fund "azurite@$AZURITE_VERSION"
     - name: Verify object storage against Azurite
       if: matrix.group == 'go'
       env:
         QUIVR_AZURITE: '1'
       run: |
-        python3 scripts/ci_fetch.py -- npm install --prefix "$RUNNER_TEMP/azurite" --ignore-scripts --no-audit --no-fund azurite@3.38.0
         PATH="$RUNNER_TEMP/azurite/node_modules/.bin:$PATH" go test -race -count=1 -run '^TestAzuriteObjectStorage$' ./internal/adapters/azureblob
+    - name: Cache Azurite on main
+      if: matrix.group == 'go' && steps.azurite-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/azurite/node_modules
+        key: ${{ steps.azurite-cache.outputs.cache-primary-key }}
     - if: always()
       run: python3 scripts/check.py --summary
     - name: Pack bounded failure evidence
@@ -198,6 +242,7 @@ jobs:
   adapter-postgres:
     needs:
     - paths-filter
+    if: needs.paths-filter.outputs.run_adapter_postgres == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:
@@ -233,7 +278,7 @@ jobs:
         QUIVR_EXTERNAL_POSTGRES: '1'
         QUIVR_ADAPTER_POSTGRES_ONLY: '1'
         QUIVR_ADAPTER_CONFIG: ${{ runner.temp }}/external-postgres.json
-        EXTERNAL_POSTGRES_PORT: ${{ job.services['external-postgres'].ports[5432] }}
+        EXTERNAL_POSTGRES_PORT: ${{ job.services['external-postgres'].ports['5432'] }}
         EXTERNAL_POSTGRES_CONTAINER: ${{ job.services['external-postgres'].id }}
       run: |
         docker exec -i "$EXTERNAL_POSTGRES_CONTAINER" psql -X -U postgres -d quivr -v ON_ERROR_STOP=1 < scripts/fixtures/external-postgres.sql
@@ -300,8 +345,13 @@ jobs:
         key: playwright-${{ runner.os }}-${{ hashFiles('quivr-search/package-lock.json') }}
     - if: matrix.part == 'demo'
       run: python3 scripts/ci_fetch.py -- npm ci --prefix quivr-search
-    - run: sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/julia*
-        && df -h /
+    - name: Reserve disk for the verification stack if needed
+      run: |
+        free_gb=$(df -BG --output=avail / | tail -n 1)
+        if [ "${free_gb%G}" -lt 22 ]; then
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/julia*
+        fi
+        df -h /
     - run: make verify part=${{ matrix.part }}
       env:
         QUIVR_VERIFY_BASE: ${{ needs.paths-filter.outputs.full != 'true' && needs.paths-filter.outputs.base || '' }}
@@ -554,9 +604,12 @@ jobs:
         labels: |
           org.opencontainers.image.version=dev
           org.opencontainers.image.revision=${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
-        cache-from: type=gha,scope=scan-${{ matrix.component || matrix.plugin || 'engine' }}
-        # PRs read the default branch's layers without exporting their own.
-        cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=scan-{0}', matrix.component || matrix.plugin || 'engine') || '' }}
+        # Keep cache space for the engine and hosted core; only main exports their final layers.
+        cache-from: ${{ matrix.plugin == '' && (matrix.component == '' || matrix.component == 'core')
+          && format('type=gha,scope=scan-{0}', matrix.component || 'engine') || '' }}
+        cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && matrix.plugin == '' && (matrix.component == '' || matrix.component == 'core')
+          && format('type=gha,mode=min,scope=scan-{0}', matrix.component || 'engine') || '' }}
     - name: Check hosted image token packing offline
       if: matrix.plugin == 'multimodal-embed'
       env:
@@ -599,7 +652,7 @@ jobs:
       && (needs.release-inputs.result == 'success' || needs.paths-filter.outputs.has-release-inputs == 'false')
   single-machine:
     needs: [paths-filter, release-inputs]
-    if: needs.paths-filter.outputs.full == 'true'
+    if: needs.paths-filter.outputs.run_single_machine == 'true'
     uses: ./.github/workflows/verify-single-machine.yml
     with:
       ref: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
