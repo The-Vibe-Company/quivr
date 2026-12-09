@@ -35,8 +35,6 @@ function words(title) {
 
 const capital = (word) => /^\p{Lu}/u.test(word);
 const acronym = (word) => /^\p{Lu}{2,5}$/u.test(word);
-const kept = (word) =>
-  !STOPWORDS.has(fold(word)) && (word.length >= 4 || acronym(word));
 
 /**
  * The topics of a set of titles, most frequent first: names of two or three
@@ -45,8 +43,7 @@ const kept = (word) =>
  */
 export function topics(titles, limit = 8, least = 2) {
   const counts = new Map();
-  const add = (label, seen) => {
-    const key = fold(label);
+  const add = (label, key, seen) => {
     if (seen.has(key)) return;
     seen.add(key);
     const known = counts.get(key);
@@ -59,27 +56,48 @@ export function topics(titles, limit = 8, least = 2) {
   };
   for (const title of titles) {
     const seen = new Set();
-    const list = words(title);
+    const list = words(title).map((word) => ({
+      word,
+      key: fold(word),
+      capital: capital(word),
+      acronym: acronym(word),
+    }));
     for (let i = 0; i < list.length; i++) {
+      const token = list[i];
       // A name: capitalised words in a row ("Christa Pike"), not starting
       // with a word such as "En" or "Le".
-      if (capital(list[i]) && !acronym(list[i]) && !STOPWORDS.has(fold(list[i]))) {
+      if (token.capital && !token.acronym && !STOPWORDS.has(token.key)) {
         let j = i;
-        while (j + 1 < list.length && j - i < 2 && capital(list[j + 1]) && !acronym(list[j + 1])) j++;
-        if (j > i) add(list.slice(i, j + 1).join(" "), seen);
+        while (j + 1 < list.length && j - i < 2 && list[j + 1].capital && !list[j + 1].acronym)
+          j++;
+        if (j > i)
+          add(
+            list.slice(i, j + 1).map((part) => part.word).join(" "),
+            list.slice(i, j + 1).map((part) => part.key).join(" "),
+            seen,
+          );
       }
-      if (kept(list[i])) add(list[i], seen);
+      if (!STOPWORDS.has(token.key) && (token.word.length >= 4 || token.acronym))
+        add(token.word, token.key, seen);
     }
   }
-  const names = [...counts.values()].filter((t) => t.label.includes(" ") && t.count >= least);
-  return [...counts.values()]
-    .filter(
-      (t) =>
-        t.count >= least &&
-        (t.label.includes(" ") ||
-          // A word met mostly inside a name is left to the name.
-          !names.some((n) => fold(n.label).split(" ").includes(fold(t.label)) && n.count * 2 > t.count)),
-    )
+  const entries = [...counts.entries()];
+  const maxNameCount = new Map();
+  for (const [key, topic] of entries) {
+    if (!key.includes(" ") || topic.count < least) continue;
+    for (const word of key.split(" ")) {
+      const known = maxNameCount.get(word);
+      if (known === undefined || topic.count > known) maxNameCount.set(word, topic.count);
+    }
+  }
+  return entries
+    .filter(([key, topic]) => {
+      if (topic.count < least) return false;
+      if (key.includes(" ")) return true;
+      // A word met mostly inside a name is left to the name.
+      return !(maxNameCount.get(key) * 2 > topic.count);
+    })
+    .map(([, topic]) => topic)
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "fr"))
     .slice(0, limit);
 }
