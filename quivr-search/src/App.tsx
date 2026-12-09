@@ -156,9 +156,9 @@ function urlState() {
   const p = new URLSearchParams(location.search);
   const raw = p.get("view") || "";
   // The Fil is the home page (also ?view=feed, and ?view=veille of old);
-  // the former Images tab's address opens the Explorer.
+  // the former Images tab's address, and ?view=audio, open the Explorer.
   const view: View =
-    raw === "explorer" || raw === "images"
+    raw === "explorer" || raw === "images" || raw === "audio"
       ? "explorer"
       : raw === "alerts" || raw === "admin"
         ? raw
@@ -171,6 +171,7 @@ function urlState() {
   if (view === "explorer") {
     for (const [key, value] of p) if (EXPLORER_KEYS.includes(key)) explorer.append(key, value);
     if (raw === "images" && !explorer.has("modality")) explorer.set("modality", "image");
+    if (raw === "audio" && !explorer.has("modality")) explorer.set("modality", "audio");
   }
   return {
     view,

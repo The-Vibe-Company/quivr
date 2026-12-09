@@ -93,7 +93,10 @@ const TEXT_SOURCE_TYPES = [
   "article",
   "web",
 ];
-const VALID_MODALITIES = new Set(["all", "image", "text"]);
+const AUDIO_SOURCE_TYPES = ["audio", "podcast"];
+const VALID_MODALITIES = new Set(["all", "image", "text", "audio"]);
+// The audio-transcribe plugin's Version extension: timed transcript segments.
+const TRANSCRIPT_EXTENSION = "audio-transcribe.transcript";
 // A listing cursor of the facade's own, for corpora listed one by one.
 const SPLIT_CURSOR = "split1.";
 // Rows of one engine page a split cursor may say were shown, at most.
@@ -198,7 +201,7 @@ export function windowOf(raw) {
   return { gte, lte };
 }
 
-/** The modality filter a browser sends (?modality=all|image|text), default "all". */
+/** The modality filter a browser sends (?modality=all|image|text|audio), default "all". */
 export function modalityOf(raw) {
   if (!raw) return "all";
   if (!VALID_MODALITIES.has(raw)) throw failure(422, "Ce type de contenu n’est pas valide.");
@@ -237,13 +240,85 @@ function isImageItem(item) {
 function withModalityPredicates(predicates, modality) {
   if (modality === "image") return withSourceType(predicates, IMAGE_SOURCE_TYPES);
   if (modality === "text") return withSourceType(predicates, TEXT_SOURCE_TYPES);
+  if (modality === "audio") return withSourceType(predicates, AUDIO_SOURCE_TYPES);
   return predicates;
+}
+
+const isAudioType = (value) => typeof value === "string" && value.trim().toLowerCase().startsWith("audio/");
+const nonNegativeMs = (value) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+/** A hit's audio Blob Part, as SearchHitMedia names it; never an image's media. */
+function hitAudio(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const partKey = nonEmpty(raw.part_key);
+  if (!partKey || !(raw.modality === "audio" || isAudioType(raw.media_type))) return null;
+  const audio = { part_key: partKey, media_type: nonEmpty(raw.media_type).toLowerCase() };
+  const duration = nonNegativeMs(raw.duration_ms);
+  if (duration) audio.duration_ms = duration;
+  return audio;
+}
+
+/** A hit's place on the media timeline (SearchHitTemporal), when it is well formed. */
+function hitTemporal(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const start = nonNegativeMs(raw.start_ms);
+  const end = nonNegativeMs(raw.end_ms);
+  if (start === undefined || end === undefined || end < start) return null;
+  return { start_ms: start, end_ms: end };
+}
+
+/**
+ * The audio a Version carries, for the list: its Blob Part, duration and
+ * language from the audio-transcribe transcript, and the passage a search
+ * matched with the transcript words spoken then. The whole transcript stays
+ * on the Record read, which the player loads when opened.
+ */
+function describeAudio(version, fromHit, temporal, excerpt) {
+  const part = (version?.manifest?.parts || []).find(
+    (p) => p?.key && p.content?.kind === "blob" && isAudioType(p.content.media_type),
+  );
+  const base = part
+    ? { part_key: part.key, media_type: part.content.media_type.trim().toLowerCase() }
+    : fromHit
+      ? { part_key: fromHit.part_key, media_type: fromHit.media_type }
+      : null;
+  if (!base) return undefined;
+  const transcript = version?.extensions?.[TRANSCRIPT_EXTENSION]?.data;
+  const segments = Array.isArray(transcript?.segments) ? transcript.segments : [];
+  const duration = nonNegativeMs(transcript?.duration_ms) || fromHit?.duration_ms;
+  const language = nonEmpty(transcript?.language);
+  const audio = { ...base };
+  if (duration) audio.duration_ms = duration;
+  if (language) audio.language = language;
+  if (segments.length) audio.segments = Math.min(segments.length, 512);
+  if (temporal) {
+    const spoken = segments
+      .filter((s) => nonNegativeMs(s?.start_ms) !== undefined && nonNegativeMs(s?.end_ms) !== undefined &&
+        s.end_ms > temporal.start_ms && s.start_ms < Math.max(temporal.end_ms, temporal.start_ms + 1))
+      .map((s) => collapseText(s.text))
+      .filter(Boolean)
+      .join(" ");
+    const text = clipText(spoken || collapseText(excerpt), 320);
+    audio.match = { ...temporal, ...(text ? { text } : {}) };
+  }
+  return audio;
+}
+
+const collapseText = (text) => (typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "");
+function clipText(text, size) {
+  if (text.length <= size) return text;
+  const cut = text.slice(0, size);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > size * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
 function normalizeMedia(raw) {
   if (!raw || typeof raw !== "object") return null;
   const partKey = nonEmpty(raw.part_key);
   if (!partKey) return null;
+  // Audio is described apart (hitAudio): the list and gallery read media as an image.
+  if (raw.modality === "audio" || isAudioType(raw.media_type)) return null;
   const media = { part_key: partKey, media_type: nonEmpty(raw.media_type) };
   const blobId = nonEmpty(raw.blob_id);
   if (blobId) media.blob_id = blobId;
@@ -1455,18 +1530,19 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         }
         response = fb;
       }
-    } else if (modality === "text") {
+    } else if (modality === "text" || modality === "audio") {
+      // Audio searches its transcripts' timed passages (filter.modalities audio).
       let body = {
         ...request,
         filter: {
-          modalities: ["text"],
+          modalities: [modality],
           ...(predicates.length ? { metadata: predicates } : {}),
         },
       };
       response = await searchOnce(ids, body, signal, budget);
       if (response.status === 422 && rejectionCode(response) === "modality_filter_unavailable") {
         fallback = "source_type_metadata";
-        const metadata = searchSourceTypes(predicates, TEXT_SOURCE_TYPES);
+        const metadata = searchSourceTypes(predicates, modality === "audio" ? AUDIO_SOURCE_TYPES : TEXT_SOURCE_TYPES);
         if (!metadata) return { rows: [] };
         body = { ...request, filter: { metadata } };
         response = await searchOnce(ids, body, signal, budget);
@@ -1521,6 +1597,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     );
     const toSearchRow = (hit, source, versionData) => {
       const hitMedia = normalizeMedia(hit.media);
+      const audio = hitAudio(hit.media);
+      const temporal = hitTemporal(hit.temporal);
       const score = finiteNumber(hit.score);
       const hitModality = nonEmpty(hit.modality);
       return {
@@ -1530,6 +1608,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
           withdrawn: false,
           current_version_id: hit.version_id,
           ...(hitMedia ? { _hitMedia: hitMedia } : {}),
+          ...(audio ? { _audio: audio } : {}),
+          ...(temporal ? { _temporal: temporal, _excerpt: nonEmpty(hit.excerpt?.text) } : {}),
           ...(score !== undefined ? { _score: score } : {}),
           ...(hitModality ? { _modality: hitModality } : {}),
         },
@@ -1792,6 +1872,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const item = describe(record, data, data.accepted_at);
     const media = mergeMedia(item.media, record._hitMedia);
     if (media) item.media = media;
+    const audio = describeAudio(data, record._audio, record._temporal, record._excerpt);
+    if (audio) item.audio = audio;
     const metadata = {};
     for (const field of [...info.common, ...info.own]) {
       const values = fieldValues(data, field);
@@ -1889,7 +1971,9 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       signal.throwIfAborted();
       const mapped = rows.map((r) => row(r, infos.get(r.record.source?.corpus_id) || { common: COMMON_FIELDS, own: [] }));
       const page = {
-        items: modality === "text" ? mapped.filter((item) => !isImageItem(item)) : mapped,
+        items: modality === "text"
+          ? mapped.filter((item) => !isImageItem(item))
+          : modality === "audio" ? mapped.filter((item) => item.audio) : mapped,
       };
       if (data.next_page_cursor) page.next_cursor = data.next_page_cursor;
       if (data.excluded_corpora?.length) page.excluded_corpora = data.excluded_corpora;

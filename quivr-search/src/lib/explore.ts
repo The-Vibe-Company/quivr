@@ -4,6 +4,7 @@
 // with all it holds. The view's state lives in the address (THE-1204).
 import { request, resolveSearchProfile } from "./search.ts";
 import { diffWords } from "./diff.ts";
+import type { AudioInfo } from "./audio.ts";
 import type { FeedItem } from "./feed";
 import type { Corpus, Exclusion, Field } from "./corpora";
 import type { Availability, SearchProfile, SearchResponse } from "../types";
@@ -19,6 +20,8 @@ export interface ExploreItem extends FeedItem {
   score?: number;
   /** Winning hit modality ("text" | "image" | …) when returned by search. */
   modality?: string;
+  /** The audio the Version carries, and the passage a search matched in it. */
+  audio?: AudioInfo;
 }
 
 export interface ExplorePage {
@@ -176,7 +179,10 @@ export const partContentUrl = (
 ) =>
   `/demo/explore/records/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}/parts/${encodeURIComponent(partKey)}/content?variant=${variant}`;
 
-export type Modality = "all" | "text" | "image";
+export type Modality = "all" | "text" | "image" | "audio";
+
+/** Modes ranked by relevance unless the reader asks for the most recent. */
+const ranked = (modality?: Modality) => modality === "image" || modality === "audio";
 
 /**
  * The engine's predicates for what is picked: a value list per field, one
@@ -234,7 +240,7 @@ export interface ExplorerState {
   sort: Sort;
   /** The document in the preview. */
   selected: string | null;
-  /** Optional modality filter (`"image"` | `"text"`; omitted when `"all"`). */
+  /** Optional modality filter (`"image"` | `"text"` | `"audio"`; omitted when `"all"`). */
   modality?: Modality;
   profile?: ExplorerProfile;
 }
@@ -271,8 +277,8 @@ export function readState(params: URLSearchParams): ExplorerState {
   }
   const rawModality = params.get("modality");
   const modality: Modality | undefined =
-    rawModality === "image" || rawModality === "text" ? rawModality : undefined;
-  const defaultSort: Sort = modality === "image" ? "relevance" : "recent";
+    rawModality === "image" || rawModality === "text" || rawModality === "audio" ? rawModality : undefined;
+  const defaultSort: Sort = ranked(modality) ? "relevance" : "recent";
   const rawSort = params.get("sort");
   const sort: Sort = rawSort === "relevance" || rawSort === "recent" ? rawSort : defaultSort;
   const profile = params.get("profile");
@@ -296,10 +302,11 @@ export function writeState(state: ExplorerState, defaultMode?: ExplorerProfile) 
     for (const value of values) p.append("f", `${field}:${value}`);
   if (state.range) p.set("range", `${state.range.from}..${state.range.to}`);
   if (state.window) p.set("window", `${state.window.from}..${state.window.to}`);
-  const defaultSort: Sort = state.modality === "image" ? "relevance" : "recent";
+  const defaultSort: Sort = ranked(state.modality) ? "relevance" : "recent";
   if (state.sort !== defaultSort) p.set("sort", state.sort);
   if (state.selected) p.set("selected", state.selected);
-  if (state.modality === "image" || state.modality === "text") p.set("modality", state.modality);
+  if (state.modality === "image" || state.modality === "text" || state.modality === "audio")
+    p.set("modality", state.modality);
   if (state.profile && state.profile !== defaultMode) p.set("profile", state.profile);
   return p;
 }
@@ -328,7 +335,7 @@ export const fetchExplore = (
     `/demo/explore?${query(corpora, predicates, {
       ...(cursor ? { cursor } : {}),
       ...(q ? { q, ...(profile ? { profile } : {}), ...(limit !== undefined ? { limit: String(limit) } : {}) } : {}),
-      ...(modality === "image" || modality === "text" ? { modality } : {}),
+      ...(modality === "image" || modality === "text" || modality === "audio" ? { modality } : {}),
     })}`,
     undefined,
     signal,
@@ -353,8 +360,8 @@ export const fetchFacets = (
       ...(field === undefined ? { fields: fields.join(",") } : { field }),
       accuracy,
       ...(bounds ? { window: `${bounds.gte},${bounds.lte}` } : {}),
-      // Textes counts texts only; the gallery counts no text field.
-      ...(modality === "text" ? { modality } : {}),
+      // Textes and Audio count their own documents; the gallery counts no text field.
+      ...(modality === "text" || modality === "audio" ? { modality } : {}),
     })}`,
     undefined,
     signal,

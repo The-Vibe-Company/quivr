@@ -1,0 +1,614 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
+import {
+  ArrowClockwise,
+  ArrowCounterClockwise,
+  ArrowSquareOut,
+  CircleNotch,
+  Pause,
+  Play,
+  SpeakerHigh,
+  SpeakerLow,
+  SpeakerX,
+  Waveform,
+} from "@phosphor-icons/react";
+import {
+  activeSegment,
+  clock,
+  formatLabel,
+  languageLabel,
+  overlaps,
+  SPEEDS,
+  speedLabel,
+  spokenClock,
+  transcriptOf,
+  type AudioInfo,
+  type Transcript,
+} from "../../lib/audio";
+import { partContentUrl } from "../../lib/explore";
+import { loadVersion } from "../../lib/recordCache";
+import { APIError, tokenize } from "../../lib/search";
+import { Dialog } from "../Dialog";
+import { Highlight } from "../Highlight";
+import { Notice } from "../ui";
+import "./audio.css";
+
+const SKIP_MS = 10_000;
+// A reader scrolling the transcript keeps their place this long before it follows the playback again.
+const FOLLOW_PAUSE_MS = 5_000;
+
+type Status = "loading" | "ready" | "buffering" | "error";
+
+export interface AudioTrack {
+  record_id: string;
+  version_id: string;
+  title: string;
+  audio: AudioInfo;
+}
+
+/**
+ * The seekable audio player (THE-32683): the original audio streams from the
+ * facade's part content route, which forwards each `Range` the browser asks
+ * for and answers 206, so a seek reads the bytes from there on, never the
+ * whole file. A scrub bar shows what is played and buffered, where speech
+ * is (the transcript's segments) and the passage the search matched; the
+ * transcript beside it follows the playback and seeks where clicked.
+ *
+ * Keys, anywhere in the player but its fields: Space plays or pauses, ← and
+ * → skip 10 s back and forward; on the scrub bar, Home and End go to either end.
+ */
+export function AudioPlayer({
+  track,
+  startMs = 0,
+  query = "",
+  onClose,
+  onOpenRecord,
+  onUnauthorized,
+}: {
+  track: AudioTrack;
+  /** Where to start: a matched passage's start, else the beginning. */
+  startMs?: number;
+  /** The search, for highlighting the transcript. */
+  query?: string;
+  onClose: () => void;
+  onOpenRecord?: (id: string) => void;
+  onUnauthorized: () => void;
+}) {
+  const { record_id, version_id, audio } = track;
+  const media = useRef<HTMLAudioElement>(null);
+  const [status, setStatus] = useState<Status>("loading");
+  const [errorText, setErrorText] = useState("");
+  const [playing, setPlaying] = useState(false);
+  const [now, setNow] = useState(startMs);
+  const [mediaDuration, setMediaDuration] = useState<number | undefined>(undefined);
+  const [buffered, setBuffered] = useState<Array<[number, number]>>([]);
+  const [rate, setRate] = useState(1);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [transcript, setTranscript] = useState<Transcript | null | undefined>(undefined);
+  const [transcriptError, setTranscriptError] = useState("");
+  const [transcriptAttempt, setTranscriptAttempt] = useState(0);
+  // Where playback resumes after the source is reloaded.
+  const resumeAt = useRef(startMs);
+  const src = partContentUrl(record_id, version_id, audio.part_key, "original");
+  const terms = useMemo(() => tokenize(query), [query]);
+  const match = audio.match;
+  const duration = mediaDuration ?? transcript?.duration_ms ?? audio.duration_ms;
+
+  // The transcript, from the Version's audio-transcribe extension.
+  useEffect(() => {
+    let live = true;
+    setTranscript(undefined);
+    setTranscriptError("");
+    loadVersion(record_id, version_id)
+      .then((version) => {
+        if (live) setTranscript(transcriptOf(version.extensions));
+      })
+      .catch((error: unknown) => {
+        if (!live) return;
+        if (error instanceof APIError && error.status === 401) return onUnauthorized();
+        setTranscriptError(error instanceof APIError ? error.message : "La transcription ne s’affiche pas.");
+      });
+    return () => {
+      live = false;
+    };
+  }, [record_id, version_id, transcriptAttempt, onUnauthorized]);
+
+  // The media element's events drive the player's state.
+  useEffect(() => {
+    const element = media.current;
+    if (!element) return;
+    let frame = 0;
+    const tick = () => {
+      setNow(element.currentTime * 1000);
+      frame = requestAnimationFrame(tick);
+    };
+    const readBuffered = () => {
+      const ranges: Array<[number, number]> = [];
+      for (let i = 0; i < element.buffered.length; i++)
+        ranges.push([element.buffered.start(i) * 1000, element.buffered.end(i) * 1000]);
+      setBuffered(ranges);
+    };
+    const readDuration = () => {
+      if (Number.isFinite(element.duration) && element.duration > 0) setMediaDuration(element.duration * 1000);
+    };
+    const handlers: Record<string, () => void> = {
+      loadedmetadata: () => {
+        readDuration();
+        // The browser reads the bytes at the start point by a Range request.
+        if (resumeAt.current > 0) element.currentTime = resumeAt.current / 1000;
+        setStatus("ready");
+        element.play().catch(() => setPlaying(false));
+      },
+      durationchange: readDuration,
+      canplay: () => setStatus((s) => (s === "error" ? s : "ready")),
+      playing: () => {
+        setStatus("ready");
+        setPlaying(true);
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(tick);
+      },
+      pause: () => {
+        setPlaying(false);
+        cancelAnimationFrame(frame);
+        setNow(element.currentTime * 1000);
+      },
+      ended: () => {
+        setPlaying(false);
+        cancelAnimationFrame(frame);
+      },
+      waiting: () => setStatus((s) => (s === "error" ? s : "buffering")),
+      seeking: () => setStatus((s) => (s === "error" ? s : "buffering")),
+      seeked: () => {
+        setNow(element.currentTime * 1000);
+        setStatus((s) => (s === "error" ? s : "ready"));
+      },
+      timeupdate: () => {
+        if (element.paused) setNow(element.currentTime * 1000);
+      },
+      progress: readBuffered,
+      ratechange: () => setRate(element.playbackRate),
+      volumechange: () => {
+        setVolume(element.volume);
+        setMuted(element.muted);
+      },
+      error: () => {
+        cancelAnimationFrame(frame);
+        setPlaying(false);
+        setStatus("error");
+        const code = element.error?.code;
+        setErrorText(
+          code === 4
+            ? "Ce fichier audio ne peut pas être lu : format non pris en charge par ce navigateur, ou contenu indisponible."
+            : code === 3
+              ? "Ce fichier audio n’a pas pu être décodé."
+              : "La lecture a été interrompue. Vérifiez la connexion et réessayez.",
+        );
+      },
+    };
+    for (const [name, handler] of Object.entries(handlers)) element.addEventListener(name, handler);
+    return () => {
+      cancelAnimationFrame(frame);
+      for (const [name, handler] of Object.entries(handlers)) element.removeEventListener(name, handler);
+    };
+  }, []);
+
+  const seek = useCallback(
+    (ms: number) => {
+      const element = media.current;
+      if (!element) return;
+      const end = duration ?? Number.POSITIVE_INFINITY;
+      const to = Math.max(0, Math.min(ms, Math.max(0, end - 50)));
+      resumeAt.current = to;
+      setNow(to);
+      // Before the metadata the start point waits for loadedmetadata.
+      if (element.readyState >= HTMLMediaElement.HAVE_METADATA) element.currentTime = to / 1000;
+    },
+    [duration],
+  );
+  const toggle = useCallback(() => {
+    const element = media.current;
+    if (!element || status === "error") return;
+    if (element.paused) element.play().catch(() => setPlaying(false));
+    else element.pause();
+  }, [status]);
+  const skip = useCallback((delta: number) => seek((media.current?.currentTime ?? now / 1000) * 1000 + delta), [seek, now]);
+  const playFrom = (ms: number) => {
+    seek(ms);
+    media.current?.play().catch(() => setPlaying(false));
+  };
+  const retry = () => {
+    const element = media.current;
+    if (!element) return;
+    resumeAt.current = now;
+    setStatus("loading");
+    setErrorText("");
+    element.load();
+  };
+
+  const keys = (event: KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement;
+    if (target.closest("input, select, textarea")) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === " " || event.key === "k") {
+      event.preventDefault();
+      toggle();
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      skip(event.key === "ArrowLeft" ? -SKIP_MS : SKIP_MS);
+    }
+  };
+
+  const meta = [
+    formatLabel(audio.media_type),
+    duration ? clock(duration) : "",
+    languageLabel(transcript?.language || audio.language),
+  ].filter(Boolean);
+
+  return (
+    <Dialog title="Lecture audio" label={`Lecture audio : ${track.title}`} closeLabel="Fermer le lecteur" onClose={onClose} wide>
+      <div
+        className="audio-player"
+        onKeyDown={keys}
+        // A Space released on a focused button must not click it after the keydown played or paused.
+        onKeyUp={(event) => {
+          if (event.key === " " && !(event.target as HTMLElement).closest("input, select, textarea")) event.preventDefault();
+        }}
+      >
+        <header className="audio-player-head">
+          <span className="audio-badge">
+            <Waveform size={14} weight="bold" aria-hidden="true" />
+            Audio
+          </span>
+          <span className="audio-meta">{meta.join(" · ")}</span>
+          {onOpenRecord && (
+            <button type="button" className="link-button audio-open" onClick={() => onOpenRecord(record_id)}>
+              Ouvrir le document
+              <ArrowSquareOut size={14} aria-hidden="true" />
+            </button>
+          )}
+        </header>
+        <h2 className="audio-player-title">{track.title}</h2>
+        {/* preload="metadata": the browser reads the header, then only the ranges played or sought. */}
+        <audio ref={media} src={src} preload="metadata" />
+        <Scrubber
+          now={now}
+          duration={duration}
+          buffered={buffered}
+          match={match}
+          speech={transcript?.segments}
+          disabled={status === "error"}
+          onSeek={seek}
+        />
+        <div className="audio-controls">
+          <div className="audio-transport">
+            <button
+              type="button"
+              className="audio-skip"
+              aria-label="Reculer de 10 secondes"
+              title="Reculer de 10 s (←)"
+              disabled={status === "error"}
+              onClick={() => skip(-SKIP_MS)}
+            >
+              <ArrowCounterClockwise size={18} aria-hidden="true" />
+              <span aria-hidden="true">10</span>
+            </button>
+            <button
+              type="button"
+              className="audio-play"
+              aria-label={playing ? "Mettre en pause" : "Lire"}
+              title={playing ? "Pause (Espace)" : "Lire (Espace)"}
+              disabled={status === "error"}
+              data-busy={status === "loading" || status === "buffering" || undefined}
+              onClick={toggle}
+            >
+              {playing ? <Pause size={22} weight="fill" aria-hidden="true" /> : <Play size={22} weight="fill" aria-hidden="true" />}
+              <CircleNotch size={46} className="audio-play-ring" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="audio-skip"
+              aria-label="Avancer de 10 secondes"
+              title="Avancer de 10 s (→)"
+              disabled={status === "error"}
+              onClick={() => skip(SKIP_MS)}
+            >
+              <ArrowClockwise size={18} aria-hidden="true" />
+              <span aria-hidden="true">10</span>
+            </button>
+          </div>
+          <p className="audio-time" aria-hidden="true">
+            <span>{clock(now)}</span>
+            <span className="audio-time-sep">/</span>
+            <span>{duration ? clock(duration) : "--:--"}</span>
+          </p>
+          <div className="audio-settings">
+            <label className="audio-speed">
+              <span className="visually-hidden">Vitesse de lecture</span>
+              <select
+                value={rate}
+                onChange={(event) => {
+                  const next = Number(event.target.value);
+                  if (media.current) media.current.playbackRate = next;
+                  setRate(next);
+                }}
+              >
+                {SPEEDS.map((speed) => (
+                  <option key={speed} value={speed}>
+                    {speedLabel(speed)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="audio-mute"
+              aria-label={muted || volume === 0 ? "Réactiver le son" : "Couper le son"}
+              aria-pressed={muted}
+              onClick={() => {
+                if (media.current) media.current.muted = !media.current.muted;
+              }}
+            >
+              {muted || volume === 0 ? (
+                <SpeakerX size={18} aria-hidden="true" />
+              ) : volume < 0.5 ? (
+                <SpeakerLow size={18} aria-hidden="true" />
+              ) : (
+                <SpeakerHigh size={18} aria-hidden="true" />
+              )}
+            </button>
+            <input
+              type="range"
+              className="audio-volume"
+              aria-label="Volume"
+              min={0}
+              max={1}
+              step={0.05}
+              value={muted ? 0 : volume}
+              style={{ "--fill": `${(muted ? 0 : volume) * 100}%` } as CSSProperties}
+              onChange={(event) => {
+                const element = media.current;
+                if (!element) return;
+                element.volume = Number(event.target.value);
+                element.muted = element.volume === 0;
+              }}
+            />
+          </div>
+        </div>
+        <p className="audio-status" role="status" aria-live="polite">
+          {status === "loading" ? "Chargement de l’audio…" : status === "buffering" ? "Mise en mémoire tampon…" : ""}
+        </p>
+        {status === "error" && (
+          <Notice title="Lecture impossible." onRetry={retry}>
+            {errorText}
+          </Notice>
+        )}
+        <TranscriptPanel
+          transcript={transcript}
+          error={transcriptError}
+          onRetry={() => setTranscriptAttempt((n) => n + 1)}
+          now={now}
+          match={match}
+          terms={terms}
+          onSeek={playFrom}
+        />
+      </div>
+    </Dialog>
+  );
+}
+
+/**
+ * The scrub bar: a slider over the whole duration. A press seeks at once;
+ * a drag previews where it will land and seeks on release, so dragging does
+ * not send a Range request per pixel.
+ */
+function Scrubber({
+  now,
+  duration,
+  buffered,
+  match,
+  speech,
+  disabled,
+  onSeek,
+}: {
+  now: number;
+  duration?: number;
+  buffered: Array<[number, number]>;
+  match?: { start_ms: number; end_ms: number };
+  speech?: Transcript["segments"];
+  disabled: boolean;
+  onSeek: (ms: number) => void;
+}) {
+  const bar = useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = useState<number | null>(null);
+  const [hover, setHover] = useState<number | null>(null);
+  const known = !!duration && duration > 0;
+  const total = known ? duration : 1;
+  const pct = (ms: number) => `${Math.max(0, Math.min(100, (ms / total) * 100))}%`;
+  const at = (event: PointerEvent<HTMLDivElement>) => {
+    const box = bar.current!.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)) * total;
+  };
+  const shown = drag ?? now;
+  const keys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!known) return;
+    const step = event.key === "PageUp" ? 60_000 : event.key === "PageDown" ? -60_000 : 0;
+    if (event.key === "Home") onSeek(0);
+    else if (event.key === "End") onSeek(total);
+    else if (step) onSeek(now + step);
+    else return;
+    event.preventDefault();
+  };
+  return (
+    <div className="audio-scrub">
+      <div
+        ref={bar}
+        className="audio-track"
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        aria-label="Position de lecture"
+        aria-valuemin={0}
+        aria-valuemax={known ? Math.round(total / 1000) : undefined}
+        aria-valuenow={Math.round(shown / 1000)}
+        aria-valuetext={known ? `${spokenClock(shown)} sur ${spokenClock(total)}` : spokenClock(shown)}
+        aria-disabled={disabled || !known || undefined}
+        data-dragging={drag !== null || undefined}
+        onKeyDown={keys}
+        onPointerDown={(event) => {
+          if (disabled || !known || event.button !== 0) return;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          const ms = at(event);
+          setDrag(ms);
+          onSeek(ms);
+        }}
+        onPointerMove={(event) => {
+          if (!known) return;
+          const ms = at(event);
+          setHover(ms);
+          if (drag !== null) setDrag(ms);
+        }}
+        onPointerUp={(event) => {
+          if (drag === null) return;
+          onSeek(at(event));
+          setDrag(null);
+        }}
+        onPointerCancel={() => setDrag(null)}
+        onPointerLeave={() => setHover(null)}
+      >
+        <span className="audio-track-rail" aria-hidden="true">
+          {known &&
+            buffered.map(([from, to]) => (
+              <span key={from} className="audio-track-buffered" style={{ left: pct(from), width: `calc(${pct(to)} - ${pct(from)})` }} />
+            ))}
+          {known &&
+            speech?.map((s) => (
+              <span
+                key={`${s.start_ms}-${s.end_ms}`}
+                className="audio-track-speech"
+                style={{ left: pct(s.start_ms), width: `calc(${pct(s.end_ms)} - ${pct(s.start_ms)})` }}
+              />
+            ))}
+          <span className="audio-track-played" style={{ width: known ? pct(shown) : "0%" }} />
+          {known && match && (
+            <span
+              className="audio-track-match"
+              title={`Passage trouvé : ${clock(match.start_ms)} – ${clock(match.end_ms)}`}
+              style={{ left: pct(match.start_ms), width: `max(4px, calc(${pct(match.end_ms)} - ${pct(match.start_ms)}))` }}
+            />
+          )}
+        </span>
+        {known && <span className="audio-track-thumb" aria-hidden="true" style={{ left: pct(shown) }} />}
+        {known && hover !== null && (
+          <span className="audio-track-hover" aria-hidden="true" style={{ left: pct(drag ?? hover) }}>
+            {clock(drag ?? hover)}
+          </span>
+        )}
+      </div>
+      {known && match && (
+        <p className="audio-scrub-legend" aria-hidden="true">
+          <span className="audio-legend-swatch" /> Passage trouvé · {clock(match.start_ms)} – {clock(match.end_ms)}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** The transcript, segment by segment: the one playing lit and kept in view, each a seek to its start. */
+function TranscriptPanel({
+  transcript,
+  error,
+  onRetry,
+  now,
+  match,
+  terms,
+  onSeek,
+}: {
+  transcript: Transcript | null | undefined;
+  error: string;
+  onRetry: () => void;
+  now: number;
+  match?: { start_ms: number; end_ms: number };
+  terms: string[];
+  onSeek: (ms: number) => void;
+}) {
+  const list = useRef<HTMLOListElement>(null);
+  const [followAfter, setFollowAfter] = useState(0);
+  const segments = transcript?.segments ?? [];
+  const active = activeSegment(segments, now);
+  const following = Date.now() >= followAfter;
+  const hold = () => setFollowAfter(Date.now() + FOLLOW_PAUSE_MS);
+
+  useEffect(() => {
+    const box = list.current;
+    if (!box || active < 0 || Date.now() < followAfter) return;
+    const row = box.querySelector<HTMLElement>(`[data-index="${active}"]`);
+    if (!row) return;
+    const top = row.offsetTop - box.offsetTop;
+    if (top < box.scrollTop + 8 || top + row.offsetHeight > box.scrollTop + box.clientHeight - 8) {
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      box.scrollTo({ top: Math.max(0, top - box.clientHeight / 3), behavior: reduce ? "auto" : "smooth" });
+    }
+  }, [active, followAfter]);
+
+  return (
+    <section className="audio-transcript" aria-label="Transcription">
+      <header className="audio-transcript-head">
+        <h3>Transcription</h3>
+        {segments.length > 0 && (
+          <span className="audio-transcript-count">
+            {segments.length} segment{segments.length > 1 ? "s" : ""}
+          </span>
+        )}
+        {!following && active >= 0 && (
+          <button type="button" className="link-button" onClick={() => setFollowAfter(0)}>
+            Suivre la lecture
+          </button>
+        )}
+      </header>
+      {error ? (
+        <Notice title="La transcription ne s’affiche pas." onRetry={onRetry}>
+          {error}
+        </Notice>
+      ) : transcript === undefined ? (
+        <div className="audio-transcript-skeleton" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </div>
+      ) : segments.length === 0 ? (
+        <p className="audio-transcript-empty">Aucune transcription horodatée pour cet enregistrement.</p>
+      ) : (
+        <ol className="audio-transcript-list" ref={list} onWheel={hold} onTouchMove={hold}>
+          {segments.map((segment, index) => (
+            <li key={`${segment.start_ms}-${index}`}>
+              <button
+                type="button"
+                data-index={index}
+                aria-current={index === active ? "true" : undefined}
+                data-match={(match && overlaps(segment, match)) || undefined}
+                aria-label={`${spokenClock(segment.start_ms)} : ${segment.text}`}
+                onClick={() => {
+                  setFollowAfter(0);
+                  onSeek(segment.start_ms);
+                }}
+              >
+                <span className="audio-transcript-time">{clock(segment.start_ms)}</span>
+                <span className="audio-transcript-text">
+                  <Highlight text={segment.text} terms={terms} />
+                </span>
+              </button>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}

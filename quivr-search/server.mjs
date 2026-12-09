@@ -346,6 +346,19 @@ const SAFE_INLINE_IMAGES = new Set([
   "image/webp",
   "image/gif",
 ]);
+// Audio the engine offers inline; the player streams it by byte ranges.
+const SAFE_INLINE_AUDIO = new Set([
+  "audio/mpeg",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/mp4",
+  "audio/ogg",
+  "audio/flac",
+  "audio/webm",
+]);
+// One closed, open-ended or suffix byte range: what the engine serves as 206.
+const SINGLE_BYTE_RANGE = /^bytes=(\d+-\d*|-\d+)$/;
+const CONTENT_RANGE = /^bytes \d+-\d+\/\d+$/;
 const CONTENT_CSP =
   "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 // Revalidate part content through the session and corpus gates.
@@ -380,6 +393,69 @@ const UPLOAD_IMAGE_EXT = {
   "image/png": "png",
   "image/webp": "webp",
 };
+// Audio the audio-transcribe normalizer reads, sniffed from its first bytes.
+const MAX_AUDIO_UPLOAD_BYTES = 50 * 1024 * 1024;
+const UPLOAD_AUDIO_EXT = {
+  "audio/mpeg": "mp3",
+  "audio/wav": "wav",
+  "audio/mp4": "m4a",
+  "audio/ogg": "ogg",
+  "audio/flac": "flac",
+  "audio/webm": "webm",
+};
+function audioType(bytes) {
+  if (!bytes || bytes.length < 12) return "";
+  const ascii = (from, to) => bytes.subarray(from, to).toString("latin1");
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WAVE") return "audio/wav";
+  if (ascii(0, 4) === "OggS") return "audio/ogg";
+  if (ascii(0, 4) === "fLaC") return "audio/flac";
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return "audio/webm";
+  if (ascii(4, 8) === "ftyp") return "audio/mp4";
+  if (ascii(0, 3) === "ID3") return "audio/mpeg";
+  // An MPEG audio frame: 11 sync bits, a known version and layer III, II or I.
+  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x18) !== 0x08 && (bytes[1] & 0x06) !== 0)
+    return "audio/mpeg";
+  return "";
+}
+// What each upload route accepts and how it names what it ingests.
+const UPLOAD_KINDS = {
+  image: {
+    types: UPLOAD_IMAGE_TYPES,
+    ext: UPLOAD_IMAGE_EXT,
+    maxBytes: MAX_IMAGE_UPLOAD_BYTES,
+    detect: imageType,
+    modes: new Set(["ingest", "query"]),
+    prefix: "img",
+    idempotency: "upload-image",
+    deadlineMs: 12000,
+    transferMs: 8000,
+    unsupported: "Format d’image non pris en charge (JPEG, PNG ou WebP attendu).",
+    tooLarge: "L’image dépasse la taille maximale de 10 Mo.",
+    empty: "Fichier image vide.",
+    mismatch: "Le contenu du fichier ne correspond pas au format d’image déclaré.",
+    slow: "La vérification de l’image a pris trop de temps. Réessayez.",
+    transferFailed: "Le transfert de l’image a échoué.",
+    rejected: "L’image a été refusée lors de la vérification.",
+  },
+  audio: {
+    types: new Set(Object.keys(UPLOAD_AUDIO_EXT)),
+    ext: UPLOAD_AUDIO_EXT,
+    maxBytes: MAX_AUDIO_UPLOAD_BYTES,
+    detect: audioType,
+    modes: new Set(["ingest"]),
+    prefix: "audio",
+    idempotency: "upload-audio",
+    deadlineMs: 60000,
+    transferMs: 45000,
+    unsupported: "Format audio non pris en charge (MP3, WAV, M4A, OGG, FLAC ou WebM attendu).",
+    tooLarge: "Le fichier audio dépasse la taille maximale de 50 Mo.",
+    empty: "Fichier audio vide.",
+    mismatch: "Le contenu du fichier ne correspond pas au format audio déclaré.",
+    slow: "La vérification du fichier audio a pris trop de temps. Réessayez.",
+    transferFailed: "Le transfert du fichier audio a échoué.",
+    rejected: "Le fichier audio a été refusé lors de la vérification.",
+  },
+};
 const UPLOAD_POLL_MAX = 25;
 const UPLOAD_POLL_DEADLINE_MS = 8500;
 function sanitizeFilename(raw) {
@@ -403,10 +479,10 @@ function sanitizeFilename(raw) {
   }
   return cleaned.slice(0, 120);
 }
-async function uploadImage(req, url, demoCorpus, signal) {
+async function uploadBlob(spec, req, url, demoCorpus, signal) {
   const rawMode = url.searchParams.get("mode");
   const mode = rawMode === null || rawMode === "" ? "ingest" : rawMode;
-  if (mode !== "ingest" && mode !== "query")
+  if (!spec.modes.has(mode))
     throw fail(400, "Mode d’envoi invalide.");
 
   const rawKey = url.searchParams.get("idempotency_key");
@@ -432,46 +508,36 @@ async function uploadImage(req, url, demoCorpus, signal) {
     .split(";", 1)[0]
     .trim()
     .toLowerCase();
-  if (!UPLOAD_IMAGE_TYPES.has(declaredType))
-    throw fail(
-      415,
-      "Format d’image non pris en charge (JPEG, PNG ou WebP attendu).",
-    );
+  if (!spec.types.has(declaredType))
+    throw fail(415, spec.unsupported);
 
   const declaredLength = req.headers["content-length"];
   if (declaredLength !== undefined) {
     const parsedLength = Number(declaredLength);
-    if (Number.isFinite(parsedLength) && parsedLength > MAX_IMAGE_UPLOAD_BYTES)
-      throw fail(413, "L’image dépasse la taille maximale de 10 Mo.");
+    if (Number.isFinite(parsedLength) && parsedLength > spec.maxBytes)
+      throw fail(413, spec.tooLarge);
   }
 
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_IMAGE_UPLOAD_BYTES)
-      throw fail(413, "L’image dépasse la taille maximale de 10 Mo.");
+    if (size > spec.maxBytes)
+      throw fail(413, spec.tooLarge);
     chunks.push(chunk);
   }
   const bytes = Buffer.concat(chunks, size);
-  if (!bytes.length) throw fail(400, "Fichier image vide.");
+  if (!bytes.length) throw fail(400, spec.empty);
 
-  const detected = imageType(bytes);
-  if (!detected || !UPLOAD_IMAGE_TYPES.has(detected) || detected !== declaredType)
-    throw fail(
-      415,
-      "Le contenu du fichier ne correspond pas au format d’image déclaré.",
-    );
+  const detected = spec.detect(bytes);
+  if (!detected || !spec.types.has(detected) || detected !== declaredType)
+    throw fail(415, spec.mismatch);
 
   const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const deadline = Date.now() + 12000;
+  const deadline = Date.now() + spec.deadlineMs;
   const remainingMs = (cap = 8000) => {
     const left = deadline - Date.now();
-    if (left <= 0)
-      throw fail(
-        503,
-        "La vérification de l’image a pris trop de temps. Réessayez.",
-      );
+    if (left <= 0) throw fail(503, spec.slow);
     return Math.min(cap, left);
   };
 
@@ -523,19 +589,19 @@ async function uploadImage(req, url, demoCorpus, signal) {
         body: bytes,
         redirect: "error",
         signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(remainingMs(8000))])
-          : AbortSignal.timeout(remainingMs(8000)),
+          ? AbortSignal.any([signal, AbortSignal.timeout(remainingMs(spec.transferMs))])
+          : AbortSignal.timeout(remainingMs(spec.transferMs)),
       });
     } catch (error) {
       if (signal?.aborted) throw error;
       if (error?.status) throw error;
-      throw fail(502, "Le transfert de l’image a échoué.");
+      throw fail(502, spec.transferFailed);
     }
     await putRes.body?.cancel();
     if (!putRes.ok) {
       if (putRes.status === 429 || putRes.status === 503)
         throw fail(503, "Le stockage est momentanément indisponible. Réessayez.");
-      throw fail(502, "Le transfert de l’image a échoué.");
+      throw fail(502, spec.transferFailed);
     }
 
     // 3. Trigger checksum/size verification.
@@ -559,11 +625,7 @@ async function uploadImage(req, url, demoCorpus, signal) {
   let attempt = 0;
   while (session.state !== "verified") {
     if (session.state === "rejected")
-      throw fail(
-        422,
-        session.error?.message ||
-          "L’image a été refusée lors de la vérification.",
-      );
+      throw fail(422, session.error?.message || spec.rejected);
     if (session.state === "expired")
       throw fail(503, "La session d’envoi a expiré. Réessayez.");
     const remaining = Math.min(
@@ -571,10 +633,7 @@ async function uploadImage(req, url, demoCorpus, signal) {
       deadline - Date.now(),
     );
     if (attempt >= UPLOAD_POLL_MAX || remaining <= 0)
-      throw fail(
-        503,
-        "La vérification de l’image a pris trop de temps. Réessayez.",
-      );
+      throw fail(503, spec.slow);
     const waitMs = Math.min(50 * Math.pow(1.5, attempt), 500, remaining);
     await delay(Math.max(10, Math.round(waitMs)), undefined, { signal });
     attempt++;
@@ -619,14 +678,14 @@ async function uploadImage(req, url, demoCorpus, signal) {
   const nonce = uploadKey || randomUUID();
   const suffix = sanitizeFilename(url.searchParams.get("filename") || "");
   const recordKey = suffix
-    ? `img/${nonce}/${suffix}`
-    : `img/${nonce}.${UPLOAD_IMAGE_EXT[detected]}`;
+    ? `${spec.prefix}/${nonce}/${suffix}`
+    : `${spec.prefix}/${nonce}.${spec.ext[detected]}`;
   const ingest = await written(
     await upstream(
       "/v0/records",
       "POST",
       {
-        idempotency_key: `upload-image:${nonce}`,
+        idempotency_key: `${spec.idempotency}:${nonce}`,
         source: {
           corpus_id: targetCorpus,
           namespace: "web-demo",
@@ -721,12 +780,13 @@ function coreRequest(url, { method, headers, body, signal }) {
   });
 }
 
-async function upstreamStream(path, { ifNoneMatch, signal } = {}) {
+async function upstreamStream(path, { ifNoneMatch, range, signal } = {}) {
   const timeout = AbortSignal.timeout(30000);
   return coreRequest(core + path, {
     headers: {
       Authorization: `Bearer ${key}`,
       ...(ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
+      ...(range ? { Range: range } : {}),
     },
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
@@ -1166,6 +1226,7 @@ async function handle(req, res) {
       path === "/demo/sources/rename" ||
       path.startsWith("/demo/sources/logo/") ||
       path === "/demo/uploads/image" ||
+      path === "/demo/uploads/audio" ||
       path === "/demo/feed" ||
       path === "/demo/feed/stream" ||
       path === "/demo/feed/page" ||
@@ -1305,10 +1366,15 @@ async function handle(req, res) {
         const scope = authorized.scope;
         const signal = AbortSignal.any([left.signal, scope]);
         const cached = cacheKey && thumbnails.get(cacheKey);
+        // A seek in the audio player reads one byte range of the original;
+        // the engine answers 206, and the bytes stream through untouched.
+        const rawRange = typeof req.headers.range === "string" ? req.headers.range.replace(/\s+/g, "") : "";
+        const range = variant === "original" && SINGLE_BYTE_RANGE.test(rawRange) ? rawRange : undefined;
         // The bytes are immutable, but the engine still checks withdrawal,
         // version quarantine and finer-grained authorization before its 304.
         const upstreamRes = await upstreamStream(upstreamPath, {
           ifNoneMatch: cached?.upstreamTag ?? ifNoneMatch,
+          range,
           signal,
         });
         if (upstreamRes.status === 304) {
@@ -1336,7 +1402,26 @@ async function handle(req, res) {
           res.end();
           return;
         }
-        if (upstreamRes.status !== 200) {
+        if (upstreamRes.status === 416 && range) {
+          await upstreamRes.body?.cancel();
+          if (scope.aborted) throw fail(404, "Document introuvable.");
+          const unsatisfied = upstreamRes.headers.get("content-range") || "";
+          res.writeHead(416, {
+            "Cache-Control": PART_CONTENT_CACHE_CONTROL,
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": CONTENT_CSP,
+            ...(/^bytes \*\/\d+$/.test(unsatisfied) ? { "Content-Range": unsatisfied } : {}),
+          });
+          res.end();
+          return;
+        }
+        const partial = upstreamRes.status === 206 && !!range;
+        const contentRange = partial ? upstreamRes.headers.get("content-range") || "" : "";
+        if (partial && !CONTENT_RANGE.test(contentRange)) {
+          await upstreamRes.body?.cancel();
+          throw fail(503, "Ce contenu est momentanément indisponible. Réessayez.");
+        }
+        if (upstreamRes.status !== 200 && !partial) {
           await upstreamRes.body?.cancel();
           if (upstreamRes.status === 404 || upstreamRes.status === 403) {
             if (cached && thumbnails.get(cacheKey) === cached) evictThumbnail(cacheKey);
@@ -1364,7 +1449,7 @@ async function handle(req, res) {
           : "application/octet-stream";
         const head = {
           "Content-Type": contentType,
-          "Content-Disposition": SAFE_INLINE_IMAGES.has(contentType)
+          "Content-Disposition": SAFE_INLINE_IMAGES.has(contentType) || SAFE_INLINE_AUDIO.has(contentType)
             ? "inline"
             : "attachment",
           "Cache-Control": PART_CONTENT_CACHE_CONTROL,
@@ -1380,12 +1465,15 @@ async function handle(req, res) {
           !upstreamRes.headers.get("content-encoding")
         )
           head["Content-Length"] = length;
-        res.writeHead(200, head);
+        if (/^bytes$/i.test((upstreamRes.headers.get("accept-ranges") || "").trim()))
+          head["Accept-Ranges"] = "bytes";
+        if (partial) head["Content-Range"] = contentRange;
+        res.writeHead(partial ? 206 : 200, head);
         if (!upstreamRes.body) {
           res.end();
           return;
         }
-        if (cacheKey && etag && SAFE_INLINE_IMAGES.has(contentType) &&
+        if (!partial && cacheKey && etag && SAFE_INLINE_IMAGES.has(contentType) &&
             (!length || Number(length) <= MAX_THUMBNAIL_BYTES)) {
           let size = 0;
           const chunks = [];
@@ -1512,13 +1600,14 @@ async function handle(req, res) {
         response = await removeSource(req, id);
       else if (path === "/demo/sources/rename" && req.method === "POST")
         response = await renameSource(req, id);
-      else if (path === "/demo/uploads/image" && req.method === "POST") {
+      else if ((path === "/demo/uploads/image" || path === "/demo/uploads/audio") && req.method === "POST") {
         const left = new AbortController();
         res.on("close", () => {
           if (!res.writableEnded) left.abort();
         });
         if (res.destroyed) left.abort();
-        response = await uploadImage(req, url, id, left.signal);
+        const spec = path === "/demo/uploads/audio" ? UPLOAD_KINDS.audio : UPLOAD_KINDS.image;
+        response = await uploadBlob(spec, req, url, id, left.signal);
       } else if (path === "/v0/search" && req.method === "POST") {
         const body = await jsonBody(req);
         const allowed = await readable();

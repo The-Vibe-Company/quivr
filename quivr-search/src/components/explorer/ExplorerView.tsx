@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Camera, ChartBar, Image as ImageIcon, MagnifyingGlass, UploadSimple, X } from "@phosphor-icons/react";
+import { Camera, ChartBar, Image as ImageIcon, MagnifyingGlass, UploadSimple, Waveform, X } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import {
   COMMON_TYPES,
@@ -55,6 +55,10 @@ const ImageLightbox = lazy(() =>
   import("../images/ImageLightbox").then((m) => ({ default: m.ImageLightbox })),
 );
 const UploadImage = lazy(() => import("../UploadImage").then((m) => ({ default: m.UploadImage })));
+// Audio, loaded once its mode is picked: the recordings, the player, the import.
+const AudioResults = lazy(() => import("../audio/AudioResults").then((m) => ({ default: m.AudioResults })));
+const AudioPlayer = lazy(() => import("../audio/AudioPlayer").then((m) => ({ default: m.AudioPlayer })));
+const UploadAudio = lazy(() => import("../UploadAudio").then((m) => ({ default: m.UploadAudio })));
 
 // Below this width the page is one column and a row opens its document.
 const NARROW = "(max-width: 1099px)";
@@ -62,12 +66,15 @@ const SEARCH_DELAY_MS = 180;
 const PhotoGrid = memo(ImageGrid);
 
 // The modes of the switcher: texts and images together, images alone in the
-// gallery, texts alone.
+// gallery, texts alone, recordings with their transcripts.
 const MODALITIES = [
   ["all", "Tout", "Textes et images en parallèle"],
   ["image", "Images", "Images seules, en galerie"],
   ["text", "Textes", "Textes seuls"],
+  ["audio", "Audio", "Enregistrements, cherchables dans leur transcription"],
 ] as const;
+/** Modes ranked by relevance by default: images and recordings. */
+const rankedMode = (modality?: Modality) => modality === "image" || modality === "audio";
 const SEARCH_PROFILES = [
   ["fast", "Rapide", "Recherche hybride sans reclassement"],
   ["deep", "Approfondie", "Recherche avec reclassement des résultats"],
@@ -170,6 +177,9 @@ export function ExplorerView({
   const [facetsOpen, setFacetsOpen] = useState(true);
   const [viewer, setViewer] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
+  const [importingAudio, setImportingAudio] = useState(false);
+  // The recording open in the player, and where it starts.
+  const [listening, setListening] = useState<{ item: ExploreItem; startMs: number } | null>(null);
   const narrow = useSyncExternalStore(subscribeNarrow, () => narrowQuery().matches);
   const [listOpened, setListOpened] = useState(!record);
   const listActive = listOpened || !record;
@@ -183,7 +193,7 @@ export function ExplorerView({
   const dropText = useCallback(() => {
     setSearchReset((n) => n + 1);
     setState((s) =>
-      s.q ? { ...s, q: "", selected: null, sort: s.modality === "image" ? "relevance" : "recent" } : s,
+      s.q ? { ...s, q: "", selected: null, sort: rankedMode(s.modality) ? "relevance" : "recent" } : s,
     );
   }, []);
   const single = picked.length === 1 ? corpora.find((c) => c.corpus_id === picked[0]) : undefined;
@@ -218,7 +228,7 @@ export function ExplorerView({
     setState((s) =>
       s.q === q
         ? s
-        : { ...s, q, selected: null, sort: q ? s.sort : s.modality === "image" ? "relevance" : "recent" },
+        : { ...s, q, selected: null, sort: q ? s.sort : rankedMode(s.modality) ? "relevance" : "recent" },
     );
   }, [clearVisual]);
 
@@ -251,13 +261,16 @@ export function ExplorerView({
       return { ...s, selection };
     });
   }, [corpora, types, state.selection]);
-  const modality: Modality = state.modality === "image" || state.modality === "text" ? state.modality : "all";
+  const modality: Modality =
+    state.modality === "image" || state.modality === "text" || state.modality === "audio" ? state.modality : "all";
   const predicates = useMemo(
     () => predicatesOf(state.selection, types, state.range),
     [state.selection, state.range, types],
   );
   // Images, or any search by image, show as a gallery.
   const gallery = modality === "image" || !!visual;
+  // Recordings show as cards that open the player; a search by image leaves them.
+  const audioMode = modality === "audio" && !visual;
   const parallel = modality === "all" && !!state.q && !visual;
   const textOnly = picked.length > 0 && picked.every((id) => corpora.some((corpus) =>
     corpus.corpus_id === id && corpus.has_images === false &&
@@ -282,6 +295,7 @@ export function ExplorerView({
     onRecord(id);
   }, [onRecord]);
   const closeRecord = useCallback(() => onRecord(null), [onRecord]);
+  const playAudio = useCallback((item: ExploreItem, startMs: number) => setListening({ item, startMs }), []);
   useLayoutEffect(() => {
     if (record) {
       window.scrollTo(0, 0);
@@ -305,7 +319,7 @@ export function ExplorerView({
   const own = (single?.own || []).map((f) => f.name);
   const countedFields = [
     ...(timelineOpen ? [TIMELINE_FIELD] : []),
-    ...(gallery
+    ...(gallery || audioMode
       ? []
       : [...FIRST, ...own, ...(moreOpen || rest.some((name) => state.selection[name]?.length) ? rest : [])]),
   ];
@@ -366,7 +380,7 @@ export function ExplorerView({
       setLead({ key: listKey, ...first });
       setStatus("ready");
       // A different result list starts at the top.
-      (gallery ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
+      (gallery || audioMode ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
       if (listBox.current && listBox.current.getBoundingClientRect().top < 0)
         listBox.current.scrollIntoView({ block: "start" });
     };
@@ -498,11 +512,11 @@ export function ExplorerView({
         near.current = now;
       },
       // On a narrow screen the page scrolls; on desktop the list or gallery scrolls itself.
-      { root: narrow ? null : gallery ? listBox.current : scroller.current, rootMargin: "0px 0px 600px 0px" },
+      { root: narrow ? null : gallery || audioMode ? listBox.current : scroller.current, rootMargin: "0px 0px 600px 0px" },
     );
     observer.observe(target);
     return () => observer.disconnect();
-  }, [hasMore, narrow, gallery, page]);
+  }, [hasMore, narrow, gallery, audioMode, page]);
 
   // A filter change starts the list again, with nothing selected.
   const filter = useCallback((change: (s: ExplorerState) => Partial<ExplorerState>) => {
@@ -530,7 +544,7 @@ export function ExplorerView({
     if (visual) image.clear();
     filter(() => ({
       modality: next === "all" ? undefined : next,
-      sort: next === "image" ? "relevance" : "recent",
+      sort: rankedMode(next) ? "relevance" : "recent",
     }));
   };
   const clearAll = () => filter(() => ({ selection: {}, range: undefined, window: undefined }));
@@ -612,6 +626,7 @@ export function ExplorerView({
     : timingMs !== undefined ? formatTimingDetail(page?.timing) : "";
   const noun = (n: number, word: string) => `${word}${n > 1 ? "s" : ""}`;
   const shown = gallery ? photos.length : items.length;
+  const unit = gallery ? "image" : audioMode ? "enregistrement" : "document";
   const count = visual
     ? visualReady
       ? `${countLabel(found!.total)} ${noun(found!.total, "image")} ${noun(found!.total, "similaire")}`
@@ -629,7 +644,7 @@ export function ExplorerView({
             `${estimateLabel(fresh.total, fresh.approximate)} ${noun(fresh.total, "document")}${state.range ? "" : fresh.total > 1 ? " datés" : " daté"}${fresh.as_of && ageLabel(fresh.as_of, now) ? `, comptés ${ageLabel(fresh.as_of, now)}` : ""}`
           : status === "ready" && page
             ? // What is loaded, and more to come.
-              `${countLabel(shown)}${nextCursor ? "+" : ""} ${noun(shown, gallery ? "image" : "document")}`
+              `${countLabel(shown)}${nextCursor ? "+" : ""} ${noun(shown, unit)}`
             : "";
   // Corpora the gallery leaves out, said quietly: a corpus of texts alone has no image to show.
   // Both explore.mjs (fields: [], reason: "modality_filter_unavailable") and images.mjs (fields: ["modality"])
@@ -704,7 +719,13 @@ export function ExplorerView({
           </>
         ) : (
           <button type="button" className="link-button" disabled={more === "loading"} onClick={loadMore}>
-            {more === "loading" ? "Chargement…" : gallery ? "Afficher plus d’images" : "Afficher plus de documents"}
+            {more === "loading"
+              ? "Chargement…"
+              : gallery
+                ? "Afficher plus d’images"
+                : audioMode
+                  ? "Afficher plus d’enregistrements"
+                  : "Afficher plus de documents"}
           </button>
         )}
       </div>
@@ -714,10 +735,16 @@ export function ExplorerView({
   const empty = (
     <EmptyState
       className="empty-state"
-      icon={gallery ? <ImageIcon size={26} aria-hidden="true" /> : undefined}
+      icon={
+        gallery ? <ImageIcon size={26} aria-hidden="true" /> : audioMode ? <Waveform size={26} aria-hidden="true" /> : undefined
+      }
       title={
         visual
           ? "Aucune image similaire."
+          : audioMode
+            ? state.q || active
+              ? "Aucun passage pour ces critères."
+              : "Aucun enregistrement pour l’instant."
           : gallery
             ? state.q || active
               ? "Aucune image pour ces critères."
@@ -761,11 +788,21 @@ export function ExplorerView({
               Importer une image
             </button>
           )}
+          {audioMode && !state.q && !active && (
+            <button type="button" className="button" onClick={() => setImportingAudio(true)}>
+              <UploadSimple size={16} aria-hidden="true" />
+              Importer un fichier audio
+            </button>
+          )}
         </>
       }
     >
       {visual
         ? "Essayez une autre image de référence, ou élargissez aux autres corpus."
+        : audioMode
+          ? state.q || active
+            ? "Essayez d’autres mots, élargissez la période ou retirez un filtre."
+            : "Importez un fichier MP3, WAV, M4A, OGG, FLAC ou WebM : sa transcription le rend cherchable, passage par passage."
         : parallel && photos.length > 0
           ? "Les images trouvées sont disponibles ci-dessus."
         : state.q || active
@@ -829,6 +866,37 @@ export function ExplorerView({
       </div>
     );
 
+  // The recordings: cards that open the player at the passage found.
+  const audioBody =
+    status === "error" ? (
+      <Notice title="Les enregistrements ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>
+        {error}
+      </Notice>
+    ) : !pageCurrent || (status === "loading" && !page) ? (
+      <WireSkeleton />
+    ) : items.length === 0 && !nextCursor ? (
+      empty
+    ) : (
+      <div data-pending={status === "loading" || undefined} className="explorer-rows">
+        <Suspense fallback={<WireSkeleton />}>
+          <AudioResults
+            items={items}
+            query={state.q}
+            playing={listening?.item.record_id ?? null}
+            corpusOf={corpusOf}
+            onPlay={playAudio}
+            onOpen={openRecord}
+          />
+        </Suspense>
+        {moreButton ||
+          (items.length > 0 && (
+            <p className="explorer-end">
+              Fin de la liste · {countLabel(items.length)} enregistrement{items.length > 1 ? "s" : ""}
+            </p>
+          ))}
+      </div>
+    );
+
   const documentPage = record && (
     <main className="board explorer-board" data-record>
       <h1 className="visually-hidden">Explorer</h1>
@@ -866,14 +934,22 @@ export function ExplorerView({
               visual={visual}
               uploading={image.uploading}
               gallery={gallery}
+              audio={audioMode}
               documents={documents}
               clearImage={clearVisual}
               searchFile={image.searchFile}
             />
-            <button type="button" className="button explorer-import" onClick={() => setImporting(true)}>
-              <UploadSimple size={16} aria-hidden="true" />
-              <span>Importer une image</span>
-            </button>
+            {audioMode ? (
+              <button type="button" className="button explorer-import" onClick={() => setImportingAudio(true)}>
+                <UploadSimple size={16} aria-hidden="true" />
+                <span>Importer un fichier audio</span>
+              </button>
+            ) : (
+              <button type="button" className="button explorer-import" onClick={() => setImporting(true)}>
+                <UploadSimple size={16} aria-hidden="true" />
+                <span>Importer une image</span>
+              </button>
+            )}
           </div>
           {image.error && (
             <p className="explorer-note" data-tone="error" role="alert">
@@ -982,7 +1058,7 @@ export function ExplorerView({
               </button>
             )}
           </div>
-          {gallery && !visual && state.q && (
+          {(gallery || audioMode) && !visual && state.q && (
             <label className="explorer-sort">
               <span className="visually-hidden">Trier</span>
               <select
@@ -996,7 +1072,7 @@ export function ExplorerView({
               </select>
             </label>
           )}
-          {!gallery && !narrow && (
+          {!gallery && !audioMode && !narrow && (
             <button
               type="button"
               className="link-button explorer-facets-toggle"
@@ -1035,6 +1111,10 @@ export function ExplorerView({
         {gallery ? (
           <section className="explorer-gallery" aria-label="Images trouvées" ref={listBox}>
             {galleryBody}
+          </section>
+        ) : audioMode ? (
+          <section className="explorer-audio" aria-label="Enregistrements trouvés" ref={listBox}>
+            {audioBody}
           </section>
         ) : (
           <div className="explorer-columns" data-facets={narrow || facetsOpen ? undefined : "closed"}>
@@ -1136,6 +1216,51 @@ export function ExplorerView({
           />
         </Suspense>
       )}
+      {listening && listening.item.audio && (
+        <Suspense fallback={null}>
+          <AudioPlayer
+            key={`${listening.item.record_id}:${listening.startMs}`}
+            track={{
+              record_id: listening.item.record_id,
+              version_id: listening.item.version_id,
+              title: listening.item.title || "Enregistrement sans titre",
+              audio: listening.item.audio,
+            }}
+            startMs={listening.startMs}
+            query={state.q}
+            onClose={() => setListening(null)}
+            onOpenRecord={(id) => {
+              setListening(null);
+              openRecord(id);
+            }}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
+      )}
+      {importingAudio && (
+        <Suspense
+          fallback={
+            <div className="toast-region" role="status">
+              <p className="toast">Chargement…</p>
+            </div>
+          }
+        >
+          <UploadAudio
+            corpus={corpus}
+            onClose={() => setImportingAudio(false)}
+            onAdded={() => {
+              recentExplore.clear();
+              notify("Fichier audio importé. Il apparaît dans l’Explorer dès qu’il est transcrit.");
+              setAttempt((n) => n + 1);
+            }}
+            onOpen={(id) => {
+              setImportingAudio(false);
+              openRecord(id);
+            }}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
+      )}
       {importing && (
         <Suspense
           fallback={
@@ -1172,6 +1297,7 @@ const ExplorerSearchBar = memo(function ExplorerSearchBar({
   visual,
   uploading,
   gallery,
+  audio,
   documents,
   clearImage,
   searchFile,
@@ -1181,6 +1307,8 @@ const ExplorerSearchBar = memo(function ExplorerSearchBar({
   visual: VisualQuery | null;
   uploading: boolean;
   gallery: boolean;
+  /** Searching recordings: the words are looked for in their transcripts. */
+  audio: boolean;
   documents?: number;
   clearImage: () => void;
   searchFile: (file?: File) => Promise<void>;
@@ -1251,6 +1379,8 @@ const ExplorerSearchBar = memo(function ExplorerSearchBar({
             ? "Ou tapez des mots pour chercher par texte"
             : gallery
               ? "Décrire l’image cherchée : un lieu, un objet, une scène…"
+              : audio
+                ? "Chercher un passage dans les enregistrements"
               : documents !== undefined
                 ? `Chercher dans ${countLabel(documents)} document${documents > 1 ? "s" : ""}`
                 : "Chercher dans les documents"

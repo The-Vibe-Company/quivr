@@ -1,0 +1,298 @@
+// Audio in the Explorer: what the facade says of a Version's audio, the
+// audio-transcribe plugin's timed transcript, the player's clock, and the
+// upload of an audio file through the facade's verified upload session.
+// Pure helpers first; the upload is the only part that touches the network.
+import type { Receipt } from "../types";
+
+/** A matched passage on the audio timeline (SearchHit.temporal), with the words spoken then. */
+export interface AudioMatch {
+  start_ms: number;
+  end_ms: number;
+  text?: string;
+}
+
+/** The audio a Version carries, as the facade describes it on a list item. */
+export interface AudioInfo {
+  part_key: string;
+  media_type: string;
+  duration_ms?: number;
+  /** The transcript's language, as the transcription endpoint named it. */
+  language?: string;
+  /** How many timed segments its transcript holds; read in full when the player opens. */
+  segments?: number;
+  match?: AudioMatch;
+}
+
+/** One timed segment of an audio-transcribe.transcript (schema version 1). */
+export interface TranscriptSegment {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface Transcript {
+  language?: string;
+  duration_ms?: number;
+  segments: TranscriptSegment[];
+}
+
+export const TRANSCRIPT_EXTENSION = "audio-transcribe.transcript";
+const MAX_SEGMENTS = 512;
+
+const wholeMs = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * The transcript of a Version's extensions, segments in time order. Malformed
+ * segments are left out rather than failing the whole transcript; none at all
+ * is `null`, so the player says there is no transcript.
+ */
+export function transcriptOf(extensions: Record<string, { data?: unknown }> | undefined): Transcript | null {
+  const data = extensions?.[TRANSCRIPT_EXTENSION]?.data;
+  if (!data || typeof data !== "object") return null;
+  const raw = data as { segments?: unknown; language?: unknown; duration_ms?: unknown };
+  if (!Array.isArray(raw.segments)) return null;
+  const segments: TranscriptSegment[] = [];
+  for (const entry of raw.segments.slice(0, MAX_SEGMENTS)) {
+    if (!entry || typeof entry !== "object") continue;
+    const { start_ms, end_ms, text } = entry as Record<string, unknown>;
+    if (!wholeMs(start_ms) || !wholeMs(end_ms) || end_ms < start_ms || typeof text !== "string") continue;
+    const clean = text.replace(/\s+/g, " ").trim();
+    if (clean) segments.push({ start_ms, end_ms, text: clean });
+  }
+  segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  return {
+    segments,
+    ...(typeof raw.language === "string" && raw.language.trim() ? { language: raw.language.trim() } : {}),
+    ...(wholeMs(raw.duration_ms) && raw.duration_ms > 0 ? { duration_ms: raw.duration_ms } : {}),
+  };
+}
+
+/**
+ * The segment playing at `ms`: the last one started at or before it, while
+ * it lasts or until the next starts (a pause between two keeps the earlier
+ * one lit). Binary search: a transcript holds up to 512 segments and the
+ * player asks on every frame.
+ */
+export function activeSegment(segments: TranscriptSegment[], ms: number): number {
+  let lo = 0;
+  let hi = segments.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (segments[mid].start_ms <= ms) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return found;
+}
+
+/** Whether a segment overlaps a matched range; an instant matches the segment holding it. */
+export const overlaps = (segment: TranscriptSegment, match: { start_ms: number; end_ms: number }) =>
+  segment.start_ms < Math.max(match.end_ms, match.start_ms + 1) && segment.end_ms > match.start_ms;
+
+/** "04:12", or "1:02:09" past an hour; never negative, rounded down to the second. */
+export function clock(ms: number): string {
+  const total = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+/** "4 minutes 12 secondes", for screen readers. */
+export function spokenClock(ms: number): string {
+  const total = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const part = (n: number, word: string) => (n ? [`${n} ${word}${n > 1 ? "s" : ""}`] : []);
+  const words = [...part(h, "heure"), ...part(m, "minute"), ...part(s, "seconde")];
+  return words.length ? words.join(" ") : "0 seconde";
+}
+
+const languageNames = (() => {
+  try {
+    return new Intl.DisplayNames(["fr"], { type: "language" });
+  } catch {
+    return null;
+  }
+})();
+
+/** "Français" for "fr"; a name the endpoint spelled out is kept, "auto" is no language. */
+export function languageLabel(language?: string): string {
+  const raw = (language || "").trim();
+  if (!raw || raw.toLowerCase() === "auto") return "";
+  if (/^[a-z]{2,3}(-[a-z0-9]{2,8})*$/i.test(raw)) {
+    const name = languageNames?.of(raw);
+    if (name && name.toLowerCase() !== raw.toLowerCase()) return name.charAt(0).toUpperCase() + name.slice(1);
+  }
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+const FORMAT_NAMES: Record<string, string> = {
+  "audio/mpeg": "MP3",
+  "audio/wav": "WAV",
+  "audio/x-wav": "WAV",
+  "audio/mp4": "M4A",
+  "audio/ogg": "OGG",
+  "audio/flac": "FLAC",
+  "audio/webm": "WebM",
+};
+
+/** "MP3" for audio/mpeg; an unknown audio type shows its subtype. */
+export const formatLabel = (mediaType: string) =>
+  FORMAT_NAMES[mediaType.toLowerCase()] || mediaType.replace(/^audio\//i, "").toUpperCase();
+
+/** The playback speeds the player offers. */
+export const SPEEDS = [0.75, 1, 1.25, 1.5, 2] as const;
+export const speedLabel = (speed: number) => `${String(speed).replace(".", ",")}×`;
+
+// Upload --------------------------------------------------------------------
+
+export const MAX_AUDIO_BYTES = 50 * 1024 * 1024;
+/** The formats the audio-transcribe normalizer accepts, by extension. */
+export const AUDIO_TYPES: Record<string, string> = {
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  flac: "audio/flac",
+  webm: "audio/webm",
+};
+const TYPE_ALIASES: Record<string, string> = {
+  "audio/mpeg": "audio/mpeg",
+  "audio/mp3": "audio/mpeg",
+  "audio/wav": "audio/wav",
+  "audio/x-wav": "audio/wav",
+  "audio/wave": "audio/wav",
+  "audio/vnd.wave": "audio/wav",
+  "audio/mp4": "audio/mp4",
+  "audio/x-m4a": "audio/mp4",
+  "audio/m4a": "audio/mp4",
+  "audio/ogg": "audio/ogg",
+  "audio/flac": "audio/flac",
+  "audio/x-flac": "audio/flac",
+  "audio/webm": "audio/webm",
+};
+export const AUDIO_ACCEPT = [
+  ...Object.keys(AUDIO_TYPES).map((ext) => `.${ext}`),
+  ...new Set(Object.values(AUDIO_TYPES)),
+].join(",");
+export const AUDIO_FORMATS_LABEL = "MP3, WAV, M4A, OGG, FLAC ou WebM";
+
+/** The canonical media type of an audio file, from its declared type, else its extension; "" if refused. */
+export function inferAudioType(file: { name: string; type: string }): string {
+  const declared = TYPE_ALIASES[(file.type || "").split(";", 1)[0].trim().toLowerCase()];
+  if (declared) return declared;
+  const ext = file.name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] || "";
+  return AUDIO_TYPES[ext] || "";
+}
+
+/** Why a file cannot be imported, or "" when it can. */
+export function audioFileProblem(file: { name: string; type: string; size: number }): string {
+  if (!inferAudioType(file)) return `Format non pris en charge. Choisissez un fichier ${AUDIO_FORMATS_LABEL}.`;
+  if (file.size === 0) return "Ce fichier est vide.";
+  if (file.size > MAX_AUDIO_BYTES) return "Ce fichier dépasse la taille maximale de 50 Mo.";
+  return "";
+}
+
+export interface AudioUploadResult {
+  blob_id: string;
+  receipt: Receipt;
+  record_id: string | null;
+}
+
+export class AudioUploadError extends Error {
+  readonly status: number;
+  readonly retryable: boolean;
+  constructor(message: string, status: number, retryable: boolean) {
+    super(message);
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+
+/**
+ * Sends an audio file to the facade, which runs the engine's upload session
+ * (create, transfer, confirm, verify) and ingests the verified Blob. An XHR,
+ * not fetch, so the bytes sent report their progress.
+ */
+export function uploadAudio(
+  file: File,
+  {
+    corpusId,
+    idempotencyKey,
+    signal,
+    onProgress,
+  }: {
+    corpusId: string;
+    idempotencyKey: string;
+    signal?: AbortSignal;
+    /** The share of the file sent, 0 to 1. */
+    onProgress?: (sent: number) => void;
+  },
+): Promise<AudioUploadResult> {
+  const problem = audioFileProblem(file);
+  if (problem) return Promise.reject(new AudioUploadError(problem, 415, false));
+  const params = new URLSearchParams({ mode: "ingest", corpus_id: corpusId, idempotency_key: idempotencyKey });
+  if (file.name) params.set("filename", file.name);
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/demo/uploads/audio?${params}`);
+    xhr.setRequestHeader("Content-Type", inferAudioType(file));
+    xhr.responseType = "text";
+    xhr.timeout = 180_000;
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) onProgress?.(Math.min(1, event.loaded / event.total));
+    };
+    const abort = () => xhr.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const settle = () => signal?.removeEventListener("abort", abort);
+    xhr.onabort = () => {
+      settle();
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    xhr.onerror = () => {
+      settle();
+      reject(new AudioUploadError("Connexion interrompue. Réessayez dans un instant.", 503, true));
+    };
+    xhr.ontimeout = () => {
+      settle();
+      reject(new AudioUploadError("L’envoi a pris trop de temps. Réessayez.", 503, true));
+    };
+    xhr.onload = () => {
+      settle();
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(xhr.responseText || "{}") as Record<string, unknown>;
+      } catch {
+        data = {};
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        if (data.code === "demo_corpus_changed") location.reload();
+        reject(
+          new AudioUploadError(
+            typeof data.message === "string" && data.message ? data.message : "L’envoi du fichier audio a échoué.",
+            xhr.status,
+            data.retryable === true,
+          ),
+        );
+        return;
+      }
+      if (!data.receipt || typeof data.receipt !== "object") {
+        reject(new AudioUploadError("Réponse du serveur incomplète.", 502, false));
+        return;
+      }
+      resolve(data as unknown as AudioUploadResult);
+    };
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+    xhr.send(file);
+  });
+}
