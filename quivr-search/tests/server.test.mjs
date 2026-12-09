@@ -3164,3 +3164,244 @@ test("part content proxy forwards one byte range of an original as 206 and audio
   }
   assert.equal(records.length, 6);
 });
+
+// Image previews (OpenBoard #33496): concurrent requests share one engine read,
+// the bytes are kept within strict caps, and every use is still revalidated by
+// the engine behind the session and corpus gates.
+test("previews share one engine read, stay revalidated, bounded and scoped, and never cache ranges, errors or audio", async (t) => {
+  const preview = Buffer.concat([SAMPLE_JPEG, Buffer.alloc(2048, 3)]);
+  const big = Buffer.alloc(300 * 1024, 5);
+  const budget = Buffer.alloc(256 * 1024, 9);
+  const audio = Buffer.alloc(1024, 1);
+  const seen = [];
+  const quarantined = new Set();
+  let hold;
+  let failing = false;
+  const core = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const json = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (url.pathname === "/v0/corpora" && req.method === "GET")
+      return json(200, { items: [{ corpus_id: "demo", name: "Espace démo" }] });
+    if (url.pathname === "/v0/corpora/demo")
+      return json(200, { corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } });
+    const record = url.pathname.match(/^\/v0\/records\/([^/]+)$/);
+    if (record) {
+      const corpus = record[1] === "rec_private" ? "private-corpus" : "demo";
+      return json(200, { record_id: record[1], source: { corpus_id: corpus, namespace: "photos" } });
+    }
+    const content = url.pathname.match(/^\/v0\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/);
+    if (!content) return json(404, { code: "not_found" });
+    const [, recordId, , partKey] = content.map(decodeURIComponent);
+    seen.push({
+      recordId,
+      partKey,
+      variant: url.searchParams.get("variant"),
+      validator: req.headers["if-none-match"],
+      range: req.headers.range,
+    });
+    if (hold) await hold;
+    if (failing) return json(503, { code: "dependency_unavailable", retryable: true });
+    if (quarantined.has(recordId)) return json(404, { code: "not_found" });
+    const etag = `"${recordId}-${partKey}"`;
+    if (req.headers["if-none-match"] === etag) {
+      res.writeHead(304, { ETag: etag });
+      return res.end();
+    }
+    if (partKey === "image") {
+      res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": String(preview.length), ETag: etag });
+      return res.end(preview);
+    }
+    if (partKey === "big") {
+      res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": String(big.length), ETag: etag });
+      return res.end(big);
+    }
+    if (partKey === "chunked") {
+      // No length: the facade learns it is over the cap while reading.
+      res.writeHead(200, { "Content-Type": "image/jpeg", ETag: etag });
+      for (let at = 0; at < big.length; at += 64 * 1024) res.write(big.subarray(at, at + 64 * 1024));
+      return res.end();
+    }
+    if (partKey === "budget") {
+      res.writeHead(200, { "Content-Type": "image/webp", "Content-Length": String(budget.length), ETag: etag });
+      return res.end(budget);
+    }
+    if (partKey === "audio") {
+      res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": String(audio.length), ETag: etag });
+      return res.end(audio);
+    }
+    if (partKey === "untagged") {
+      res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": String(preview.length) });
+      return res.end(preview);
+    }
+    json(404, { code: "not_found" });
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+  const base = await startDemo(t, core.address().port, { DEMO_PASSWORD: "secret", DEMO_PREVIEW_TTL_MS: "400" });
+  const login = await fetch(`${base}/demo/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: "secret" }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const url = (recordId, partKey = "image", variant = "preview") =>
+    `${base}/demo/explore/records/${recordId}/versions/v_1/parts/${partKey}/content?variant=${variant}`;
+  const get = (target, headers = {}, init = {}) => fetch(target, { ...init, headers: { Cookie: cookie, ...headers } });
+  const reads = (recordId, partKey = "image") => seen.filter((c) => c.recordId === recordId && c.partKey === partKey);
+  const expectedCsp =
+    "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+  // A cold grid: 24 identical previews in flight read the engine once.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const fanout = Array.from({ length: 24 }, () => get(url("rec_a")));
+  while (reads("rec_a").length < 1) await delay(5);
+  await delay(100);
+  release();
+  hold = undefined;
+  const answers = await Promise.all(fanout);
+  for (const answer of answers) {
+    assert.equal(answer.status, 200);
+    assert.equal(answer.headers.get("content-type"), "image/jpeg");
+    assert.equal(answer.headers.get("content-disposition"), "inline");
+    assert.equal(answer.headers.get("cache-control"), "private, no-cache");
+    assert.equal(answer.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(answer.headers.get("content-security-policy"), expectedCsp);
+    assert.equal(answer.headers.get("etag"), 'W/"rec_a-image"');
+    assert.equal(answer.headers.get("content-length"), String(preview.length));
+    assert.deepEqual(Buffer.from(await answer.arrayBuffer()), preview);
+  }
+  assert.deepEqual(reads("rec_a"), [
+    { recordId: "rec_a", partKey: "image", variant: "preview", validator: undefined, range: undefined },
+  ]);
+
+  // A warm preview is still revalidated by the engine with the kept validator,
+  // and a concurrent warm grid shares that one revalidation.
+  hold = new Promise((resolve) => { release = resolve; });
+  const warmFanout = Array.from({ length: 24 }, () => get(url("rec_a")));
+  while (reads("rec_a").length < 2) await delay(5);
+  await delay(100);
+  release();
+  hold = undefined;
+  for (const answer of await Promise.all(warmFanout)) {
+    assert.equal(answer.status, 200);
+    assert.deepEqual(Buffer.from(await answer.arrayBuffer()), preview);
+  }
+  assert.equal(reads("rec_a").length, 2);
+  assert.equal(reads("rec_a")[1].validator, '"rec_a-image"');
+
+  // A browser holding the bytes gets a 304 once the engine confirms them.
+  const notModified = await get(url("rec_a"), { "If-None-Match": 'W/"rec_a-image"' });
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.headers.get("etag"), 'W/"rec_a-image"');
+  assert.equal(notModified.headers.get("cache-control"), "private, no-cache");
+  assert.equal(notModified.headers.get("content-security-policy"), expectedCsp);
+  assert.equal((await notModified.arrayBuffer()).byteLength, 0);
+  assert.equal(reads("rec_a").length, 3);
+  assert.equal(reads("rec_a")[2].validator, '"rec_a-image"');
+
+  // Kept bytes still need a session, and never reach a record of another corpus.
+  const beforeGates = seen.length;
+  const anonymous = await fetch(url("rec_a"));
+  assert.equal(anonymous.status, 401);
+  assert.equal(anonymous.headers.get("cache-control"), "no-store");
+  const outside = await get(url("rec_private"));
+  assert.equal(outside.status, 404);
+  assert.equal(seen.length, beforeGates, "gates answer before any part content read");
+
+  // A Range request reads the engine on its own, without the kept validator.
+  const ranged = await get(url("rec_a"), { Range: "bytes=0-9" });
+  assert.equal(ranged.status, 200);
+  assert.deepEqual(Buffer.from(await ranged.arrayBuffer()), preview);
+  assert.deepEqual(reads("rec_a").at(-1), {
+    recordId: "rec_a", partKey: "image", variant: "preview", validator: undefined, range: undefined,
+  });
+
+  // The engine quarantining a version hides the kept bytes and forgets them.
+  quarantined.add("rec_a");
+  const hidden = await get(url("rec_a"));
+  assert.equal(hidden.status, 404);
+  assert.equal(hidden.headers.get("cache-control"), "no-store");
+  quarantined.delete("rec_a");
+  const refetched = await get(url("rec_a"));
+  assert.equal(refetched.status, 200);
+  assert.deepEqual(Buffer.from(await refetched.arrayBuffer()), preview);
+  assert.equal(reads("rec_a").at(-1).validator, undefined, "a quarantined preview was evicted");
+
+  // Engine errors are shared by the waiting requests but never kept.
+  failing = true;
+  const failed = await Promise.all([get(url("rec_err")), get(url("rec_err"))]);
+  assert.deepEqual(failed.map((r) => r.status), [503, 503]);
+  assert.ok(failed.every((r) => r.headers.get("cache-control") === "no-store"));
+  assert.equal(reads("rec_err").length, 1);
+  failing = false;
+  const recovered = await get(url("rec_err"));
+  assert.equal(recovered.status, 200);
+  await recovered.arrayBuffer();
+  assert.equal(reads("rec_err").at(-1).validator, undefined);
+
+  // Over the per-preview cap (declared or discovered while reading), audio and
+  // untagged answers stream through every request and are never kept.
+  for (const [partKey, bytes, type] of [
+    ["big", big, "image/jpeg"],
+    ["chunked", big, "image/jpeg"],
+    ["audio", audio, "audio/mpeg"],
+    ["untagged", preview, "image/jpeg"],
+  ]) {
+    const together = await Promise.all([get(url("rec_b", partKey)), get(url("rec_b", partKey))]);
+    for (const answer of together) {
+      assert.equal(answer.status, 200, partKey);
+      assert.equal(answer.headers.get("content-type"), type, partKey);
+      assert.deepEqual(Buffer.from(await answer.arrayBuffer()), bytes, partKey);
+    }
+    const again = await get(url("rec_b", partKey));
+    assert.deepEqual(Buffer.from(await again.arrayBuffer()), bytes, partKey);
+    assert.ok(reads("rec_b", partKey).every((c) => c.validator === undefined), `${partKey} is never kept`);
+  }
+
+  // Thumbnails and originals keep their own paths; originals are never kept.
+  const original = await get(url("rec_c", "image", "original"));
+  await original.arrayBuffer();
+  await (await get(url("rec_c", "image", "original"))).arrayBuffer();
+  assert.ok(reads("rec_c").every((c) => c.validator === undefined && c.variant === "original"));
+
+  // A request leaving does not cancel the read the others wait on.
+  hold = new Promise((resolve) => { release = resolve; });
+  const leaving = new AbortController();
+  const left = get(url("rec_d"), {}, { signal: leaving.signal }).catch((error) => error);
+  const staying = get(url("rec_d"));
+  while (reads("rec_d").length < 1) await delay(5);
+  await delay(30);
+  leaving.abort();
+  assert.equal((await left).name, "AbortError");
+  release();
+  hold = undefined;
+  const stayed = await staying;
+  assert.equal(stayed.status, 200);
+  assert.deepEqual(Buffer.from(await stayed.arrayBuffer()), preview);
+  assert.equal(reads("rec_d").length, 1);
+
+  // Kept previews expire after their TTL and are read in full again.
+  await delay(450);
+  await (await get(url("rec_d"))).arrayBuffer();
+  assert.equal(reads("rec_d").at(-1).validator, undefined, "an expired preview is read again in full");
+
+  // The byte budget (32 MiB of previews up to 256 KiB) evicts the least recently used.
+  for (let i = 0; i < 130; i++) {
+    const answer = await get(url(`rec_lru_${i}`, "budget"));
+    assert.equal(answer.status, 200);
+    assert.equal((await answer.arrayBuffer()).byteLength, budget.length);
+  }
+  await (await get(url("rec_lru_129", "budget"))).arrayBuffer();
+  assert.equal(reads("rec_lru_129", "budget").at(-1).validator, '"rec_lru_129-budget"', "the newest is kept");
+  await (await get(url("rec_lru_0", "budget"))).arrayBuffer();
+  assert.equal(reads("rec_lru_0", "budget").at(-1).validator, undefined, "the oldest was evicted by the byte budget");
+});
