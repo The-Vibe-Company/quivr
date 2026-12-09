@@ -40,6 +40,8 @@ type timedText struct {
 	Text  string   `json:"text"`
 	Start *float64 `json:"start"`
 	End   *float64 `json:"end"`
+	// The provider may omit this field or return a value we cannot use.
+	Speaker json.RawMessage `json:"speaker"`
 }
 
 type normalizer struct {
@@ -114,6 +116,9 @@ func multipartEnvelope(cfg config, format audioFormat) (prefix, suffix []byte, c
 	}
 	if cfg.Language != "auto" {
 		fields = append(fields, [2]string{"language", cfg.Language})
+	}
+	if cfg.Diarize {
+		fields = append(fields, [2]string{"diarize", "true"})
 	}
 	for _, field := range fields {
 		if err = form.WriteField(field[0], field[1]); err != nil {

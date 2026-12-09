@@ -20,6 +20,7 @@ type config struct {
 	Model            string `json:"model"`
 	Language         string `json:"language"`
 	Mode             string `json:"transcript_mode"`
+	Diarize          bool   `json:"diarize"`
 	MaxInputBytes    int64  `json:"max_input_bytes"`
 	MaxDuration      int    `json:"max_duration_s"`
 	RequestTimeoutMS int    `json:"request_timeout_ms"`

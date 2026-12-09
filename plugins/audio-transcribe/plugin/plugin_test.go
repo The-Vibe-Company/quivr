@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -31,7 +33,7 @@ func TestConfiguration(t *testing.T) {
 	cfg, err := decodeConfig(json.RawMessage(`{"endpoint_url":"https://example.test/proxy/v1/"}`))
 	if err != nil || cfg.EndpointURL != "https://example.test/proxy/v1/audio/transcriptions" ||
 		cfg.Model != "cohere-transcribe-2.0" || cfg.Language != "auto" || cfg.Mode != "clean" ||
-		cfg.MaxInputBytes != 104857600 || cfg.MaxDuration != 1800 || cfg.requestTimeout() != 90*time.Second {
+		cfg.Diarize || cfg.MaxInputBytes != 104857600 || cfg.MaxDuration != 1800 || cfg.requestTimeout() != 90*time.Second {
 		t.Fatalf("default configuration: %+v, %v", cfg, err)
 	}
 	for _, raw := range []string{
@@ -39,6 +41,7 @@ func TestConfiguration(t *testing.T) {
 		`{"endpoint_url":"https://user:password@example.test"}`,
 		`{"endpoint_url":"https://example.test","api_key":"secret"}`,
 		`{"endpoint_url":"https://example.test","request_timeout_ms":110000}`,
+		`{"endpoint_url":"https://example.test","diarize":"true"}`,
 	} {
 		_, err := decodeConfig(json.RawMessage(raw))
 		checkFailure(t, err, "invalid_configuration", false)
@@ -200,13 +203,149 @@ func TestTimestampOffsetsAndOutputBudget(t *testing.T) {
 	}
 	data := small.Extensions[transcriptNamespace].Data
 	segments := data["segments"].([]timestampSegment)
-	if len(segments) != 3 || segments[0] != (timestampSegment{"body-1", 4, 8, 100, 500, "café"}) ||
-		segments[1] != (timestampSegment{"body-1", 9, 13, 500, 500, "café"}) ||
-		segments[2] != (timestampSegment{"body-1", 21, 23, 500, 2000, "he"}) {
+	if len(segments) != 3 || segments[0] != (timestampSegment{"body-1", 4, 8, 100, 500, "café", ""}) ||
+		segments[1] != (timestampSegment{"body-1", 9, 13, 500, 500, "café", ""}) ||
+		segments[2] != (timestampSegment{"body-1", 21, 23, 500, 2000, "he", ""}) {
 		t.Fatalf("timestamp segments = %+v", segments)
 	}
 
 	excessive := 2.01
 	_, err = buildResponse(req, cfg, transcription{Text: "A café.", Duration: &excessive})
 	checkFailure(t, err, "audio_too_long", false)
+}
+
+func TestDiarization(t *testing.T) {
+	const legacy = `{"text":" 🌱 Café. Encore. Oui. Café. ","language":"english","duration":2,
+		"words":[{"word":"Café","start":0,"end":0.5}]`
+	const labeledSegments = legacy + `,"segments":[
+		{"text":"🌱 Café.","start":0,"end":0.5,"speaker":"zed"},
+		{"text":"Encore.","start":0.5,"end":1,"speaker":"zed"},
+		{"text":"Oui.","start":1,"end":1.5,"speaker":"alpha"},
+		{"text":"Café.","start":1.5,"end":2,"speaker":"zed"}]}`
+	const legacyBody = "🌱 Café. Encore. Oui. Café."
+	legacySegments := []timestampSegment{{PartKey: "body-1", StartRune: 2, EndRune: 6, StartMS: 0, EndMS: 500, Text: "Café"}}
+	var legacyWire []byte
+	for _, tc := range []struct {
+		name, configField, provider, body string
+		formValues                        []string
+		speakers                          []string
+		segments                          []timestampSegment
+	}{
+		{name: "omitted", provider: labeledSegments, body: legacyBody, segments: legacySegments},
+		{name: "false", configField: `,"diarize":false`, provider: labeledSegments, body: legacyBody, segments: legacySegments},
+		{
+			name: "segments", configField: `,"diarize":true`, provider: labeledSegments, formValues: []string{"true"},
+			body:     "Speaker 1: 🌱 Café. Encore.\nSpeaker 2: Oui.\nSpeaker 1: Café.",
+			speakers: []string{"zed", "alpha"},
+			segments: []timestampSegment{
+				{"body-1", 11, 18, 0, 500, "🌱 Café.", "zed"},
+				{"body-1", 19, 26, 500, 1000, "Encore.", "zed"},
+				{"body-1", 38, 42, 1000, 1500, "Oui.", "alpha"},
+				{"body-1", 54, 59, 1500, 2000, "Café.", "zed"},
+			},
+		},
+		{
+			name: "words", configField: `,"diarize":true`, formValues: []string{"true"},
+			provider: `{"text":"Café café.","language":"english","duration":2,
+				"segments":[{"text":"Café café.","start":0,"end":2}],
+				"words":[{"word":"Café","start":0,"end":1,"speaker":"b"},
+				         {"word":"café","start":1,"end":2,"speaker":"a"}]}`,
+			body: "Speaker 1: Café\nSpeaker 2: café.", speakers: []string{"b", "a"},
+			segments: []timestampSegment{
+				{"body-1", 11, 15, 0, 1000, "Café", "b"},
+				{"body-1", 27, 31, 1000, 2000, "café", "a"},
+			},
+		},
+		{
+			name: "segments with word fallback", configField: `,"diarize":true`, formValues: []string{"true"},
+			provider: `{"text":"Café. Ici.","language":"english","duration":2,
+				"segments":[{"text":"Café.","start":0,"end":1,"speaker":"b"},
+				            {"text":"Ici.","start":1,"end":2}],
+				"words":[{"word":"Café","start":0,"end":1,"speaker":"ignored"},
+				         {"word":"Ici","start":1,"end":2,"speaker":"a"}]}`,
+			body: "Speaker 1: Café.\nSpeaker 2: Ici.", speakers: []string{"b", "a"},
+			segments: []timestampSegment{
+				{"body-1", 11, 16, 0, 1000, "Café.", "b"},
+				{"body-1", 28, 31, 1000, 2000, "Ici", "a"},
+			},
+		},
+		{
+			name: "provider omits speakers", configField: `,"diarize":true`, formValues: []string{"true"},
+			provider: legacy + "}", body: legacyBody, segments: legacySegments,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" || r.URL.Path != transcriptionPath {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer r.MultipartForm.RemoveAll()
+				if got := r.MultipartForm.Value["diarize"]; !reflect.DeepEqual(got, tc.formValues) {
+					t.Errorf("diarize form values = %q, want %q", got, tc.formValues)
+				}
+				_, _ = io.WriteString(w, tc.provider)
+			}))
+			defer server.Close()
+
+			req := audioRequest(t, wavFixture(t))
+			req.Configuration = json.RawMessage(`{"endpoint_url":"` + server.URL + `"` + tc.configField + "}")
+			resp, err := (&normalizer{}).Normalize(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.Manifest.Parts[2].Content.Text; got != tc.body {
+				t.Errorf("body = %q, want %q", got, tc.body)
+			}
+			data := resp.Extensions[transcriptNamespace].Data
+			speakers, hasSpeakers := data["speakers"]
+			if hasSpeakers != (tc.speakers != nil) || hasSpeakers && !reflect.DeepEqual(speakers, tc.speakers) {
+				t.Errorf("speakers = %v (present: %v), want %v", speakers, hasSpeakers, tc.speakers)
+			}
+			if got := data["segments"]; !reflect.DeepEqual(got, tc.segments) {
+				t.Errorf("segments = %+v, want %+v", got, tc.segments)
+			}
+			if tc.speakers == nil {
+				wire, err := json.Marshal(resp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "omitted" {
+					legacyWire = wire
+				} else if !bytes.Equal(wire, legacyWire) {
+					t.Errorf("response differs from omitted-key response:\n got %s\nwant %s", wire, legacyWire)
+				}
+			}
+		})
+	}
+}
+
+func TestDiarizationOffsetsAfterPartSplit(t *testing.T) {
+	longTurn := strings.Repeat("🌱", maxBodyRunes-19)
+	start, middle, end := 0.0, 1.0, 2.0
+	req := audioRequest(t, wavFixture(t))
+	cfg := config{Language: "auto", Model: "fixture-model", Mode: "clean", MaxDuration: 2, Diarize: true}
+	resp, err := buildResponse(req, cfg, transcription{
+		Text: longTurn + " Café.", Language: "english", Duration: &end,
+		Segments: []timedText{
+			{Text: longTurn, Start: &start, End: &middle, Speaker: json.RawMessage(`"a"`)},
+			{Text: "Café.", Start: &middle, End: &end, Speaker: json.RawMessage(`"b"`)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := resp.Manifest.Parts
+	if len(parts) != 4 || parts[2].Content.Text != "Speaker 1: "+longTurn || parts[3].Content.Text != "Speaker 2: Café." {
+		t.Fatalf("expected two intact turns in separate body Parts (got %d Parts)", len(parts))
+	}
+	data := resp.Extensions[transcriptNamespace].Data
+	want := []timestampSegment{{"body-2", 11, 16, 1000, 2000, "Café.", "b"}}
+	if got := data["segments"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("segments = %+v, want %+v", got, want)
+	}
 }

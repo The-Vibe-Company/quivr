@@ -20,6 +20,8 @@ const (
 	maxBodyParts         = 4
 	maxBodyRunes         = 64 << 10
 	maxTimestampSegments = 512
+	maxTimestampRunes    = 256
+	timestampLookahead   = 2048
 	// Leave room for shared metadata under the engine's 64 KiB extension cap.
 	timestampJSONBudget = 48 << 10
 )
@@ -31,6 +33,7 @@ type timestampSegment struct {
 	StartMS   int    `json:"start_ms"`
 	EndMS     int    `json:"end_ms"`
 	Text      string `json:"text"`
+	Speaker   string `json:"speaker,omitempty"`
 }
 
 func buildResponse(req *quivrplugin.NormalizerRequest, cfg config, result transcription) (*quivrplugin.NormalizerResponse, error) {
@@ -56,25 +59,25 @@ func buildResponse(req *quivrplugin.NormalizerRequest, cfg config, result transc
 		{Key: "source", Role: "source", Content: quivrplugin.NormalizedContent{Kind: "blob", BlobID: req.Input.BlobID, MediaType: req.Input.MediaType}},
 		{Key: "title", Role: "title", ParentKey: "source", Content: quivrplugin.NormalizedContent{Kind: "text", Text: title}},
 	}
-	bodyParts := packBody(text)
+	bodyParts, segments, speakers := transcriptBody(text, cfg.Diarize, result, duration)
+	data := map[string]any{
+		"version": transcriptVersion, "model": cfg.Model, "language": language, "duration_ms": millis(duration),
+		"transcript_mode": cfg.Mode, "segments": segments,
+	}
+	if len(speakers) != 0 {
+		data["speakers"] = speakers
+	}
 	for i, body := range bodyParts {
 		parts = append(parts, quivrplugin.NormalizedPart{
-			Key: bodyKey(i), Role: "body", ParentKey: "source", Content: quivrplugin.NormalizedContent{Kind: "text", Text: body},
+			Key: bodyKey(i), Role: "body", ParentKey: "source", Content: quivrplugin.NormalizedContent{Kind: "text", Text: body.text},
 		})
-	}
-	timing := result.Words
-	if len(timing) == 0 {
-		timing = result.Segments
 	}
 	return &quivrplugin.NormalizerResponse{
 		Manifest: quivrplugin.NormalizedManifest{Kind: "manifest", Parts: parts},
 		Language: language,
 		Extensions: map[string]quivrplugin.Extension{
 			quivrplugin.CommonMetadataNamespace: quivrplugin.CommonMetadataExtension(quivrplugin.CommonMetadata{Language: language}),
-			transcriptNamespace: {SchemaVersion: transcriptVersion, Data: map[string]any{
-				"version": transcriptVersion, "model": cfg.Model, "language": language, "duration_ms": millis(duration),
-				"transcript_mode": cfg.Mode, "segments": timestampSegments(bodyParts, timing, duration),
-			}},
+			transcriptNamespace:                 {SchemaVersion: transcriptVersion, Data: data},
 		},
 	}, nil
 }
@@ -119,19 +122,48 @@ func limitRunes(value string, limit int) string {
 
 func bodyKey(index int) string { return fmt.Sprintf("body-%d", index+1) }
 
-// Bound every part in runes so even the worst case of six JSON bytes per
-// rune across four parts stays below 2 MiB. Prefer a nearby word boundary.
-func packBody(text string) []string {
-	parts := make([]string, 0, maxBodyParts)
-	for len(parts) < maxBodyParts && text != "" {
-		part := limitRunes(text, maxBodyRunes)
-		if len(part) < len(text) && text[len(part)] != ' ' {
-			if space := strings.LastIndexByte(part, ' '); space >= 0 && len(part)-space <= 1024 {
-				part = part[:space]
+func transcriptBody(text string, diarize bool, result transcription, duration float64) ([]bodyPart, []timestampSegment, []string) {
+	if diarize {
+		timing := speakerTiming(text, result, duration)
+		if len(timing) != 0 {
+			if parts, segments, speakers := packSpeakerBody(text, timing); len(speakers) != 0 {
+				return parts, segments, speakers
 			}
 		}
-		parts = append(parts, strings.TrimSpace(part))
-		text = strings.TrimLeft(text[len(part):], " ")
+	}
+	timing := result.Words
+	if len(timing) == 0 {
+		timing = result.Segments
+	}
+	parts := packBody(text)
+	return parts, timestampSegments(parts, timing, duration), nil
+}
+
+type bodyPart struct {
+	text      string
+	byteStart int
+}
+
+// Bound every part in runes so even the worst case of six JSON bytes per
+// rune across four parts stays below 2 MiB. Prefer a nearby word boundary.
+func packBody(text string) []bodyPart {
+	parts := make([]bodyPart, 0, maxBodyParts)
+	byteStart := 0
+	for len(parts) < maxBodyParts && text != "" {
+		part := limitRunes(text, maxBodyRunes)
+		if len(part) < len(text) && text[len(part)] != '\n' {
+			if line := strings.LastIndexByte(part, '\n'); line > 0 && len(part)-line <= 1024 {
+				part = part[:line]
+			} else if text[len(part)] != ' ' {
+				if space := strings.LastIndexByte(part, ' '); space > 0 && len(part)-space <= 1024 {
+					part = part[:space]
+				}
+			}
+		}
+		parts = append(parts, bodyPart{text: strings.TrimSpace(part), byteStart: byteStart})
+		remaining := strings.TrimLeft(text[len(part):], " \n")
+		byteStart += len(text) - len(remaining)
+		text = remaining
 	}
 	return parts
 }
@@ -140,18 +172,12 @@ func millis(seconds float64) int { return int(math.Round(seconds * 1000)) }
 
 // Align provider words in transcript order and publish exact Part slices.
 // When a word cannot be aligned, omit it without inventing a rune position.
-func timestampSegments(parts []string, words []timedText, duration float64) []timestampSegment {
+func timestampSegments(parts []bodyPart, words []timedText, duration float64) []timestampSegment {
 	segments := make([]timestampSegment, 0)
 	part, byteOffset, runeOffset, used := 0, 0, 0, 0
 	for _, word := range words {
-		label := word.Word
-		if label == "" {
-			label = word.Text
-		}
-		label = normalizeText(label)
-		if label == "" || utf8.RuneCountInString(label) > 256 ||
-			word.Start == nil || word.End == nil || *word.Start < 0 || *word.End < *word.Start ||
-			*word.End > duration+0.0005 || millis(*word.End) > millis(duration) {
+		label := word.label()
+		if label == "" || utf8.RuneCountInString(label) > maxTimestampRunes || !word.validTiming(duration) {
 			continue
 		}
 		matchedPart, matchedOffset := findTimestamp(parts, part, byteOffset, label)
@@ -161,9 +187,9 @@ func timestampSegments(parts []string, words []timedText, duration float64) []ti
 		if matchedPart != part {
 			part, byteOffset, runeOffset = matchedPart, 0, 0
 		}
-		start := runeOffset + utf8.RuneCountInString(parts[part][byteOffset:matchedOffset])
+		start := runeOffset + utf8.RuneCountInString(parts[part].text[byteOffset:matchedOffset])
 		end := start + utf8.RuneCountInString(label)
-		segment := timestampSegment{bodyKey(part), start, end, millis(*word.Start), millis(*word.End), label}
+		segment := timestampSegment{PartKey: bodyKey(part), StartRune: start, EndRune: end, StartMS: millis(*word.Start), EndMS: millis(*word.End), Text: label}
 		encoded, _ := json.Marshal(segment)
 		used += len(encoded) + 1
 		if used > timestampJSONBudget {
@@ -178,13 +204,25 @@ func timestampSegments(parts []string, words []timedText, duration float64) []ti
 	return segments
 }
 
-func findTimestamp(parts []string, part, offset int, label string) (int, int) {
+func (word timedText) label() string {
+	if word.Word != "" {
+		return normalizeText(word.Word)
+	}
+	return normalizeText(word.Text)
+}
+
+func (word timedText) validTiming(duration float64) bool {
+	return word.Start != nil && word.End != nil && *word.Start >= 0 && *word.End >= *word.Start &&
+		*word.End <= duration+0.0005 && millis(*word.End) <= millis(duration)
+}
+
+func findTimestamp(parts []bodyPart, part, offset int, label string) (int, int) {
 	// Look ahead far enough to skip punctuation or omitted words while
 	// avoiding repeated scans of a large transcript for unmatched timings.
-	remaining := 2048
+	remaining := timestampLookahead
 	for ; part < len(parts) && remaining > 0; part++ {
-		end := min(len(parts[part]), offset+remaining)
-		if index := matchingOffset(parts[part], offset, end, label); index >= 0 {
+		end := min(len(parts[part].text), offset+remaining)
+		if index := matchingOffset(parts[part].text, offset, end, label); index >= 0 {
 			return part, index
 		}
 		remaining -= end - offset
