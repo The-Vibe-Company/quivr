@@ -425,13 +425,17 @@ export function AlertsView({
   );
 
   // What an alert can watch: every source of the demo, and texts added by hand.
-  const sources = [
-    ...new Set([
-      ...groupSources(connectors).map((c) => c.source_namespace),
-      ...feedItems.map((i) => i.namespace).filter(Boolean),
-      HAND_NAMESPACE,
-    ]),
-  ];
+  // Kept stable so the memoized rows that receive it skip re-rendering.
+  const sources = useMemo(
+    () => [
+      ...new Set([
+        ...groupSources(connectors).map((c) => c.source_namespace),
+        ...feedItems.map((i) => i.namespace).filter(Boolean),
+        HAND_NAMESPACE,
+      ]),
+    ],
+    [connectors, feedItems],
+  );
 
   if (status !== "ready")
     return (
@@ -533,7 +537,7 @@ export function AlertsView({
                       now={now}
                       selected={alert.alert_id === currentID}
                       highlight={grown.has(alert.alert_id)}
-                      onSelect={() => onSelect(alert.alert_id)}
+                      onSelect={onSelect}
                     />
                   ))}
                 </tbody>
@@ -618,7 +622,7 @@ export function AlertsView({
                           arrived={item && arrivedAt(item)}
                           connectorId={logoOf.get(article.source)}
                           now={now}
-                          onOpen={() => onOpen(article.record_id, article.version_id)}
+                          onOpen={onOpen}
                         />
                       );
                     })}
@@ -755,7 +759,8 @@ const AlertRow = memo(function AlertRow({
   now: number;
   selected: boolean;
   highlight: boolean;
-  onSelect: () => void;
+  /** Called with the row's alert ID; kept stable so the memoized row skips re-rendering. */
+  onSelect: (id: string) => void;
 }) {
   const n = alert.match_count;
   const unread = caught.filter(isUnread).length;
@@ -768,7 +773,7 @@ const AlertRow = memo(function AlertRow({
       data-enabled={alert.enabled}
       data-highlight={highlight || undefined}
       onClick={(event) => {
-        if (!(event.target as Element).closest("button")) onSelect();
+        if (!(event.target as Element).closest("button")) onSelect(alert.alert_id);
       }}
     >
       <td className="name-cell">
@@ -779,7 +784,7 @@ const AlertRow = memo(function AlertRow({
             className="alert-open"
             title={alert.name}
             aria-current={selected || undefined}
-            onClick={onSelect}
+            onClick={() => onSelect(alert.alert_id)}
           >
             {alert.name}
           </button>

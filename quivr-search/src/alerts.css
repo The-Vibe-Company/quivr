@@ -920,10 +920,15 @@ button.caught-title:hover {
   line-height: 1.5;
 }
 /* Rows below the fold skip layout and paint until they scroll into view; the
-   reserved block size keeps the scrollbar steady. */
+   reserved block size keeps the scrollbar steady. The row under the pointer or
+   the focus is not contained, so its score's tooltip shows whole. */
 .caught {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 56px;
+}
+.caught:hover,
+.caught:focus-within {
+  content-visibility: visible;
 }
 .alerts-empty {
   max-width: 460px;
