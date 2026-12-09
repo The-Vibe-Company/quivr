@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ API_KEY = 'audio-certify-key'
 
 
 @contextmanager
-def transcription_server():
+def transcription_server(*, long_transcript=False):
     samples = {ext: (PLUGIN / 'fixtures' / f'tone.{ext}').read_bytes() for ext in FORMATS}
     retried = set()
     lock = threading.Lock()
@@ -70,11 +71,18 @@ def transcription_server():
                 self.send_header('Retry-After', '0')
                 self.end_headers()
                 return
-            body = json.dumps({
+            result = {
                 'text': '  A café   lantern glows. ', 'language': 'english', 'duration': 0.06,
                 'words': [{'word': 'café', 'start': 0.01, 'end': 0.03},
                           {'word': 'lantern', 'start': 0.03, 'end': 0.05}],
-            }).encode()
+            }
+            if long_transcript:
+                words = ['tide'] * 619 + ['lantern']
+                result.update(text=' '.join(words), duration=6.2, words=[
+                    {'word': word, 'start': i / 100, 'end': (i + 1) / 100}
+                    for i, word in enumerate(words)
+                ])
+            body = json.dumps(result).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
@@ -90,6 +98,56 @@ def transcription_server():
             server.shutdown()
             thread.join()
 
+
+
+@contextmanager
+def observe_storage(upstream, capture):
+    """Forward the signed API requests to real S3 and record the GET windows."""
+    capture.write_text('')
+    lock = threading.Lock()
+
+    class StorageProxy(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *_):
+            pass
+
+        def forward(self):
+            connection = HTTPConnection(upstream, timeout=5)
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                body = self.rfile.read(length) if length else None
+                connection.request(self.command, self.path, body, dict(self.headers))
+                response = connection.getresponse()
+                data = response.read()
+                if self.command == 'GET':
+                    with lock, capture.open('a') as file:
+                        print(json.dumps({
+                            'range': self.headers.get('Range'), 'status': response.status,
+                            'bytes': len(data),
+                        }), file=file)
+                self.send_response_only(response.status)
+                for name, value in response.getheaders():
+                    if name.lower() not in ('connection', 'transfer-encoding'):
+                        self.send_header(name, value)
+                if response.getheader('Content-Length') is None:
+                    self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                if self.command != 'HEAD':
+                    self.wfile.write(data)
+            finally:
+                connection.close()
+
+        do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = forward
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), StorageProxy) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def verify(stack):
@@ -126,7 +184,7 @@ def verify(stack):
             keys = json.loads(os.environ['QUIVR_ENGINE_PLUGIN_KEYS'])
             keys['audio-transcribe'] = json.loads(ring)
             os.environ['QUIVR_ENGINE_PLUGIN_KEYS'] = json.dumps(keys)
-            audio_config = resources.enter_context(transcription_server())
+            audio_config = resources.enter_context(transcription_server(long_transcript=True))
             audio_manifest = PLUGIN / 'quivr-plugin.yaml'
             audio_endpoint = start(audio, audio_manifest, {'AUDIO_TRANSCRIBE_API_KEY': API_KEY}, resources)
 
@@ -144,19 +202,25 @@ def verify(stack):
             embed_endpoint = start(embed, embed_manifest, {'EMBED_API_KEY': 'fake-key'}, resources)
 
             stack.stop_processes()
+            storage_capture = directory / 'storage-reads.jsonl'
+            upstream = json.loads(configs[stack.directory / 'config.json'])['s3']['endpoint'].removeprefix('http://')
+            storage_endpoint = resources.enter_context(observe_storage(upstream, storage_capture))
             resources.callback(stack.stop_processes)
             for path, original in configs.items():
                 cfg = json.loads(original)
+                if path.name == 'config.json':
+                    cfg['s3']['endpoint'] = storage_endpoint
                 cfg['ingestion'] = {'default': 'multimodal.embed'}
                 cfg['plugins'].extend([
                     {'manifest': str(audio_manifest), 'endpoint': audio_endpoint, 'configuration': audio_config,
-                     'routes': [{'media_type': 'audio/wav', 'mode': 'required'}]},
+                     'routes': [{'media_type': media, 'mode': 'required'} for media in ('audio/x-wav', 'audio/mpeg')]},
                     {'manifest': str(embed_manifest), 'endpoint': embed_endpoint, 'configuration': embed_config,
                      'spaces': {space: 'served'}},
                 ])
                 path.write_text(json.dumps(cfg))
             stack.start_processes()
             stack.tests('^TestAudioTranscriptSearchAndWithdrawal$', {
+                'QUIVR_TEST_AUDIO_STORAGE_CAPTURE': str(storage_capture),
                 'QUIVR_TEST_AUDIO_TRANSCRIBE': f'{space}@{version}',
                 'GOFLAGS': f"{os.environ.get('GOFLAGS', '')} -timeout=10s".strip(),
             })

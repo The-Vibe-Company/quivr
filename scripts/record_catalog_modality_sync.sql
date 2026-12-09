@@ -14,7 +14,10 @@ RETURNS smallint LANGUAGE sql AS $$
         THEN 'image' ELSE 'text' END)
    WHEN 'text' THEN 1 WHEN 'image' THEN 2 WHEN 'audio' THEN 4 WHEN 'video' THEN 8 ELSE 0 END)::smallint),0)
   FROM segments sg WHERE (sg.organization,sg.segmentation_id)=(header.organization,header.id)
- ))
+ )) | (CASE WHEN EXISTS (
+  SELECT 1 FROM version_blob_parts bp
+  WHERE (bp.organization,bp.version_id)=(org,version) AND lower(bp.media_type) LIKE 'audio/%'
+ ) THEN 4 ELSE 0 END)::smallint
  FROM (
   SELECT min(segmentation_id) AS id FROM (
    SELECT DISTINCT pc.segmentation_id FROM projection_coverage pc

@@ -49,6 +49,13 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS records_catalog_modality_pending_accepte
  (organization,corpus_id,(coalesce(current_accepted_at,'-infinity'::timestamptz)) DESC,id COLLATE "C" DESC)
  WHERE current_modality_mask IS NULL;
 
+SELECT format('DROP INDEX CONCURRENTLY %s', i.indexrelid::regclass)
+FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+WHERE i.indrelid='version_blob_parts'::regclass AND NOT i.indisvalid AND c.relname='version_blob_parts_catalog_audio'
+\gexec
+CREATE INDEX CONCURRENTLY IF NOT EXISTS version_blob_parts_catalog_audio ON version_blob_parts
+ (organization,version_id) WHERE lower(media_type) LIKE 'audio/%';
+
 -- Reclaim historical conflict entries belonging to dead, uncovered Versions
 -- in bounded keyset batches after trigger installation has committed so a
 -- large conflict table never holds long locks or aborts the trigger update.

@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -197,31 +200,117 @@ func decodeTranscript(raw json.RawMessage) transcriptMetadata {
 	return transcript
 }
 
-func (t transcriptMetadata) anchor(segment Segment) *TemporalAnchor {
-	ranges := segment.Derivation.SourceRanges
-	if len(ranges) == 0 {
-		ranges = []SourceRange{{PartKey: segment.PartKey, Start: segment.Start, End: segment.End}}
+const audioTranscriptExtension = "audio-transcribe.transcript"
+
+// HasAudioPart reports whether a Version preserves an audio Blob Part.
+func (v Version) HasAudioPart() bool {
+	return slices.ContainsFunc(v.Manifest.Parts, func(p Part) bool {
+		return p.Content.Kind == "blob" && strings.HasPrefix(strings.ToLower(p.Content.MediaType), "audio/")
+	})
+}
+
+// AudioTranscriptProjection classifies text passages with playback anchors
+// without changing the stored segmentation or its text embedding identities.
+func (v Version) AudioTranscriptProjection(seg Segmentation) Segmentation {
+	if !v.HasAudioPart() {
+		return seg
 	}
-	var anchor *TemporalAnchor
-	for _, span := range t.Segments {
-		if span.StartRune < 0 || span.EndRune <= span.StartRune ||
-			span.StartMS == nil || span.EndMS == nil || *span.StartMS < 0 || *span.EndMS < *span.StartMS {
+	raw, _ := json.Marshal(v.Extensions[audioTranscriptExtension].Data)
+	transcript := decodeTranscript(raw)
+	cloned := false
+	for i, p := range seg.Segments {
+		anchor := transcript.audioAnchor(p)
+		if anchor == nil {
 			continue
 		}
-		for _, r := range ranges {
-			if r.PartKey != span.PartKey || r.Start >= r.End || r.Start >= span.EndRune || span.StartRune >= r.End {
-				continue
-			}
-			if anchor == nil {
-				anchor = &TemporalAnchor{Unit: TemporalUnit, StartMS: *span.StartMS, EndMS: *span.EndMS}
-			} else {
-				anchor.StartMS = min(anchor.StartMS, *span.StartMS)
-				anchor.EndMS = max(anchor.EndMS, *span.EndMS)
-			}
-			break
+		if !cloned {
+			seg.Segments = slices.Clone(seg.Segments)
+			cloned = true
+		}
+		seg.Segments[i].Derivation.Modality = ModalityAudio
+		seg.Segments[i].Derivation.Temporal = anchor
+	}
+	return seg
+}
+
+// audioAnchor recognizes a text passage on an audio timeline. The provider's
+// timestamp payload can end before the transcript does. In that case the
+// remaining playback window starts at the last known timestamp in the Part.
+func (t transcriptMetadata) audioAnchor(p Segment) *TemporalAnchor {
+	if p.Start >= p.End || p.Derivation.Region != nil ||
+		(p.Derivation.InferredModality() != ModalityText && p.Derivation.Modality != ModalityAudio) {
+		return nil
+	}
+	if p.Derivation.Temporal.Valid() {
+		return p.Derivation.Temporal
+	}
+	ranges := p.Derivation.SourceRanges
+	if len(ranges) == 0 {
+		ranges = []SourceRange{{PartKey: p.PartKey, Start: p.Start, End: p.End}}
+	}
+	var anchor *TemporalAnchor
+	for _, r := range ranges {
+		window := t.rangeAnchor(r)
+		if window == nil {
+			continue
+		}
+		if anchor == nil {
+			anchor = window
+		} else {
+			anchor.StartMS = min(anchor.StartMS, window.StartMS)
+			anchor.EndMS = max(anchor.EndMS, window.EndMS)
 		}
 	}
 	return anchor
+}
+
+func (t transcriptMetadata) rangeAnchor(r SourceRange) *TemporalAnchor {
+	if r.Start >= r.End {
+		return nil
+	}
+	knownDuration := t.DurationMS != nil && *t.DurationMS >= 0
+	var anchor *TemporalAnchor
+	var lastRune int
+	var lastMS int64
+	for _, span := range t.Segments {
+		if span.PartKey != r.PartKey || span.StartRune < 0 || span.EndRune <= span.StartRune ||
+			span.StartMS == nil || span.EndMS == nil || *span.StartMS < 0 || *span.EndMS < *span.StartMS ||
+			knownDuration && *span.EndMS > *t.DurationMS {
+			continue
+		}
+		if span.EndRune > lastRune {
+			lastRune, lastMS = span.EndRune, *span.EndMS
+		}
+		if r.Start >= span.EndRune || span.StartRune >= r.End {
+			continue
+		}
+		if anchor == nil {
+			anchor = &TemporalAnchor{Unit: TemporalUnit, StartMS: *span.StartMS, EndMS: *span.EndMS}
+		} else {
+			anchor.StartMS = min(anchor.StartMS, *span.StartMS)
+			anchor.EndMS = max(anchor.EndMS, *span.EndMS)
+		}
+	}
+	if !knownDuration {
+		return anchor
+	}
+	if lastRune > 0 && r.End > lastRune {
+		if anchor == nil {
+			return &TemporalAnchor{Unit: TemporalUnit, StartMS: lastMS, EndMS: *t.DurationMS}
+		}
+		anchor.EndMS = *t.DurationMS
+	}
+	if anchor != nil {
+		return anchor
+	}
+	// The audio-transcribe extension identifies its normalized body Parts
+	// even when the provider omitted their timestamps. Use the known clip
+	// bounds as a playback window in the absence of a closer anchor.
+	number, found := strings.CutPrefix(r.PartKey, "body-")
+	if n, err := strconv.Atoi(number); found && err == nil && n > 0 {
+		return &TemporalAnchor{Unit: TemporalUnit, EndMS: *t.DurationMS}
+	}
+	return nil
 }
 
 // PartObject locates the verified bytes one Record-scoped content read
@@ -260,6 +349,11 @@ type IngestionMediaReader interface {
 // silently, when the bytes are not those of b.
 type ObjectStreamer interface {
 	OpenVerified(ctx context.Context, b Blob) (io.ReadCloser, error)
+}
+
+// ObjectRangeStreamer reads a byte window of an immutable object.
+type ObjectRangeStreamer interface {
+	ReadRange(ctx context.Context, key string, offset, count int64) (io.ReadCloser, error)
 }
 
 // VerifiedReader streams body as the bytes of b. The Read that completes b's
@@ -346,4 +440,16 @@ func (s Service) PartContent(ctx context.Context, scope corpus.Scope, recordID, 
 // OpenPartContent streams an object PartContent located.
 func (s Service) OpenPartContent(ctx context.Context, object PartObject) (io.ReadCloser, error) {
 	return s.Streams.OpenVerified(ctx, object.Blob)
+}
+
+// OpenPartContentRange reads a bounded window of the immutable, verified
+// object located by PartContent. Without range support, the caller receives
+// a full verifying stream and must seek and verify it.
+func (s Service) OpenPartContentRange(ctx context.Context, object PartObject, start, length int64) (io.ReadCloser, bool, error) {
+	if streamer, ok := s.Streams.(ObjectRangeStreamer); ok {
+		body, err := streamer.ReadRange(ctx, object.Blob.Key, start, length)
+		return body, true, err
+	}
+	body, err := s.OpenPartContent(ctx, object)
+	return body, false, err
 }

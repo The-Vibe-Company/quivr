@@ -871,7 +871,7 @@ var hydrateHeadSQL = hydrationLookupsSQL(true, false) + `, hits AS MATERIALIZED 
 // then read that Version's Parts and select the preferred media Part. Keep image priority for legacy hits.
 const hydrateMediaPartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height,
  CASE WHEN lower(bp.media_type) LIKE 'audio/%' THEN 'audio' ELSE 'image' END AS modality,
- CASE WHEN (c.extensions_blob_id IS NOT NULL OR c.transcript IS NOT NULL) AND c.start_offset<c.end_offset THEN
+ CASE WHEN (c.extensions_blob_id IS NOT NULL OR c.transcript IS NOT NULL OR c.temporal IS NOT NULL) AND c.start_offset<c.end_offset THEN
   first_value(CASE WHEN lower(bp.media_type) LIKE 'audio/%' THEN
    jsonb_build_object('PartKey',bp.part_key,'MediaType',bp.media_type,'BlobID',bp.blob_id,'Modality','audio') END)
   OVER (ORDER BY lower(bp.media_type) NOT LIKE 'audio/%',bp.part_key<>c.part_key,bp.role<>'source',bp.part_key)
@@ -925,9 +925,9 @@ var hydrateTailSQL = `
   ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) req
  ` + leadSegmentLookupSQL + `
 ), rows AS (
- SELECT h.n,false AS lead,coalesce(h.derivation->>'modality','') AS modality,h.segment_id,h.part_key,h.start_offset,h.end_offset,h.text_sha256,h.derivation,h.embedding_space,` + prefixed("h.", hydrateRowFieldsSQL) + ` FROM hits h
+ SELECT h.n,false AS lead,coalesce(h.derivation->>'modality','') AS modality,h.derivation->'temporal' AS temporal,h.segment_id,h.part_key,h.start_offset,h.end_offset,h.text_sha256,h.derivation,h.embedding_space,` + prefixed("h.", hydrateRowFieldsSQL) + ` FROM hits h
  UNION ALL
- SELECT l.n,true,'',l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
+ SELECT l.n,true,'',NULL,l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
 )
 SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.namespace,c.record_key,c.accepted_at,
  c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),

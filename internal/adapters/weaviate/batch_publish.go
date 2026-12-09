@@ -168,6 +168,9 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 		return documentPlan{}, err
 	}
 	v, seg := d.Version, d.Segmentation
+	if g.ModalityProjected {
+		seg = v.AudioTranscriptProjection(seg)
+	}
 	plan := documentPlan{objects: make([]projectionObject, 0, len(seg.Segments)+1), segments: make([]string, 0, len(seg.Segments))}
 	if g.Collection == InitialCollection && slices.ContainsFunc(d.Embeddings, func(e content.EmbeddingData) bool { return e.Artifact.CorpusID != corpusID }) {
 		// PublishEmbeddings routes these by their own Corpus.
@@ -466,6 +469,9 @@ func (s *Store) publishLegacyDocuments(ctx, tctx context.Context, g content.Gene
 	data := make([][]content.EmbeddingData, len(docs))
 	for i, d := range docs {
 		data[i] = d.Embeddings
+		if g.ModalityProjected {
+			d.Segmentation = d.Version.AudioTranscriptProjection(d.Segmentation)
+		}
 		metadata := projectionMetadata(g, d.Version)
 		texts, _ := content.ProjectionText(d.Version, d.Segmentation, g.Fields)
 		for j := range d.Segmentation.Segments {

@@ -24,7 +24,7 @@ func (a *API) GetVersionPartContent(ctx context.Context, in transport.GetVersion
 // inlineMediaTypes identifies passive media that browsers may render in place.
 var inlineMediaTypes = map[string]bool{
 	"image/jpeg": true, "image/png": true, "image/webp": true, "image/gif": true,
-	"audio/mpeg": true, "audio/wav": true, "audio/mp4": true,
+	"audio/mpeg": true, "audio/wav": true, "audio/x-wav": true, "audio/mp4": true,
 	"audio/ogg": true, "audio/flac": true, "audio/webm": true,
 }
 
@@ -57,14 +57,20 @@ func (a *API) handlePartContent(w http.ResponseWriter, r *http.Request, scope co
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-	body, err := a.Content.OpenPartContent(r.Context(), object)
+	var body io.ReadCloser
+	var bounded bool
+	if partial {
+		body, bounded, err = a.Content.OpenPartContentRange(r.Context(), object, start, length)
+	} else {
+		body, err = a.Content.OpenPartContent(r.Context(), object)
+	}
 	if err != nil {
 		writeError(w, err, publicerr.ContentUnavailable)
 		return
 	}
 	defer body.Close()
 	var buffered []byte
-	if partial {
+	if partial && !bounded {
 		if _, err = io.CopyN(io.Discard, body, start); err == nil && length <= partRangeTailBytes {
 			// Small ranges can be verified before writing any response bytes.
 			buffered, err = verifiedRangeTail(body, length)
@@ -94,6 +100,8 @@ func (a *API) handlePartContent(w http.ResponseWriter, r *http.Request, scope co
 	switch {
 	case !partial:
 		_, err = io.Copy(w, body)
+	case bounded:
+		_, err = io.CopyN(w, body, length)
 	case buffered != nil:
 		_, err = w.Write(buffered)
 	default:

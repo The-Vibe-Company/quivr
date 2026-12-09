@@ -228,11 +228,25 @@ func catalogWindowParts(columns, where, order, limit, modality string) (cte, pag
 	const conflictProbeLimit = "129"
 	const conflictKeys = `SELECT version_id FROM record_modality_conflicts WHERE organization=$1 ORDER BY version_id LIMIT ` + conflictProbeLimit
 	const dense = "(SELECT count(*)=" + conflictProbeLimit + " FROM conflict_keys)"
-	sparse := "SELECT * FROM ((" + populated + ordered + ") UNION ALL (" + pending + ordered + ") UNION ALL (" + conflicted + ")) AS sparse"
+	sparseArms := "(" + populated + ordered + ") UNION ALL (" + pending + ordered + ") UNION ALL (" + conflicted + ")"
+	populatedMatch := recordModalityBitSQL(bit) + catalogServedModality(false, "")
+	if modality == content.ModalityAudio {
+		// Find stale populated masks by starting from their audio Blob Parts.
+		// The other branches handle NULL, conflicted and audio masks.
+		blob := `SELECT * FROM (SELECT candidate.* FROM (
+ SELECT DISTINCT version_id FROM version_blob_parts WHERE organization=$1 AND lower(media_type) LIKE 'audio/%'
+ ) audio JOIN record_versions av ON (av.organization,av.id)=($1,audio.version_id)
+ CROSS JOIN LATERAL (` + selectRows + ` AND records.id=av.record_id AND records.current_version_id=av.id
+ AND records.current_modality_mask IS NOT NULL AND NOT ` + recordModalityBitSQL(bit) + " AND NOT " + sparseConflict +
+			catalogServedModality(false, "") + " OFFSET 0) candidate) stale_audio" + ordered
+		sparseArms += " UNION ALL (" + blob + ")"
+		populatedMatch = "(" + recordModalityBitSQL(bit) + " OR " + recordAudioPartSQL + ")" + catalogServedModality(false, "")
+	}
+	sparse := "SELECT * FROM (" + sparseArms + ") AS sparse"
 	conflictPoint := `COALESCE((SELECT true FROM record_modality_conflicts conflict
  WHERE (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id)),false)`
 	densePage := selectRows + " AND " + dense + " AND (CASE WHEN records.current_modality_mask IS NULL OR " +
-		conflictPoint + " THEN true" + fallback + " ELSE " + recordModalityBitSQL(bit) + catalogServedModality(false, "") + " END)" + ordered
+		conflictPoint + " THEN true" + fallback + " ELSE " + populatedMatch + " END)" + ordered
 	return "WITH conflict_keys AS MATERIALIZED (" + conflictKeys + ") ", "SELECT * FROM ((" + sparse + " WHERE NOT " + dense + ordered +
 		") UNION ALL (" + densePage + ")) AS modality_page" + ordered
 }

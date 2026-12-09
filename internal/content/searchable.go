@@ -1297,9 +1297,7 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 			continue
 		}
 		l.Hydrated.Segment.Text = excerpts[i]
-		if len(l.Transcript) > 0 {
-			l.applyTranscript(decodeTranscript(l.Transcript))
-		}
+		l.applyTranscript(decodeTranscript(l.Transcript))
 		if inlineLeads && cs[i].IncludeLead && l.Segment.Derivation.Ordinal > 0 {
 			lead := &Lead{}
 			if l.Lead != nil && l.Lead.Segment.ID != l.Segment.ID {
@@ -1335,14 +1333,15 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 
 func (l *Located) applyTranscript(transcript transcriptMetadata) {
 	segment := &l.Segment
-	if segment.Derivation.Region == nil {
-		if anchor := transcript.anchor(*segment); anchor != nil {
-			if segment.Derivation.Temporal == nil {
-				segment.Derivation.Temporal = anchor
-			}
-			if l.TranscriptAudio != nil {
-				l.Media = l.TranscriptAudio
-			}
+	audio := l.TranscriptAudio
+	if audio == nil && l.Media != nil && l.Media.Modality == ModalityAudio {
+		audio = l.Media
+	}
+	if audio != nil {
+		if anchor := transcript.audioAnchor(*segment); anchor != nil {
+			segment.Derivation.Temporal = anchor
+			segment.Derivation.Modality = ModalityAudio
+			l.Media = audio
 		}
 	}
 	if l.Media != nil && l.Media.Modality == ModalityAudio && transcript.DurationMS != nil && *transcript.DurationMS > 0 {

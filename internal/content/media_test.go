@@ -162,3 +162,37 @@ func TestVerifiedReaderWithholdsCorruptEnds(t *testing.T) {
 type failingReader struct{ err error }
 
 func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+
+func TestAudioPlaybackAcrossLastTimedWord(t *testing.T) {
+	transcript := decodeTranscript([]byte(`{
+		"duration_ms": 6200,
+		"segments": [
+			{"part_key":"body-1","start_rune":0,"end_rune":4,"start_ms":100,"end_ms":200},
+			{"part_key":"body-1","start_rune":5,"end_rune":9,"start_ms":200,"end_ms":300}
+		]
+	}`))
+	for _, tc := range []struct {
+		name           string
+		start, end     int
+		startMS, endMS int64
+	}{
+		{"timed excerpt", 0, 4, 100, 200},
+		{"crosses timing cutoff", 5, 20, 200, 6200},
+		{"after timing cutoff", 10, 20, 300, 6200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			passage := Segment{PartKey: "body-1", Start: tc.start, End: tc.end}
+			want := TemporalAnchor{Unit: TemporalUnit, StartMS: tc.startMS, EndMS: tc.endMS}
+			if got := transcript.audioAnchor(passage); got == nil || *got != want {
+				t.Fatalf("playback window for [%d,%d): got %+v, want %+v", tc.start, tc.end, got, want)
+			}
+		})
+	}
+	packed := Segment{PartKey: "title", Start: 0, End: 4, Derivation: SegmentDerivation{
+		SourceRanges: []SourceRange{{PartKey: "title", Start: 0, End: 4}, {PartKey: "body-1", Start: 5, End: 20}},
+	}}
+	want := TemporalAnchor{Unit: TemporalUnit, StartMS: 200, EndMS: 6200}
+	if got := transcript.audioAnchor(packed); got == nil || *got != want {
+		t.Fatalf("playback window for packed title and transcript: got %+v, want %+v", got, want)
+	}
+}
