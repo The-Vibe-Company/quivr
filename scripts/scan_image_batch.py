@@ -1,0 +1,116 @@
+"""Build and verify the selected release images on one runner."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from time import monotonic
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def build_command(image, builder, tag, revision, release_inputs, export_cache):
+    plugin = image['plugin']
+    command = [
+        'docker', 'buildx', 'build', '--builder', builder, '--file', image['file'],
+        '--platform', 'linux/amd64', '--load', '--tag', tag,
+        '--build-arg', 'VERSION=dev', '--build-arg', f'REVISION={revision}', '--build-arg', f'PLUGIN={plugin}',
+        '--label', 'org.opencontainers.image.version=dev',
+        '--label', f'org.opencontainers.image.revision={revision}',
+    ]
+    if image['target']:
+        command += ['--target', image['target']]
+    if image['target'] in {'go-plugin', 'core-ingest', 'multimodal-embed'} or image['file'] == 'deploy/images/quivr.Dockerfile':
+        command += ['--network', 'none']
+    if image['cached_inputs']:
+        command += ['--build-arg', 'QUIVR_INPUTS=offline', '--build-context', f'release-inputs={release_inputs}',
+                    '--add-host', 'proxy.golang.org:127.0.0.1', '--add-host', 'sum.golang.org:127.0.0.1',
+                    '--add-host', 'huggingface.co:127.0.0.1']
+    else:
+        command += ['--build-arg', 'QUIVR_INPUTS=online']
+    # Only engine and hosted core use the shared cache. Only main pushes export final layers.
+    component = image.get('component', '')
+    if not plugin and component in {'', 'core'}:
+        scope = 'scan-' + (component or 'engine')
+        command += ['--cache-from', f'type=gha,scope={scope}']
+        if export_cache:
+            command += ['--cache-to', f'type=gha,mode=min,scope={scope}']
+    return command + ['.']
+
+
+def scan(image, builder, revision, release_inputs, export_cache, evidence):
+    slug = image['image'].rsplit('/', 1)[-1]
+    workdir = evidence / slug
+    workdir.mkdir()
+    repository = f'localhost:5000/{slug}'
+    tag = f'{repository}:local'
+    sbom = workdir / 'sbom.spdx.json'
+    key = workdir / 'image-check'
+    try:
+        subprocess.run(build_command(image, builder, tag, revision, release_inputs, export_cache), cwd=ROOT, check=True)
+        if image['plugin'] == 'multimodal-embed':
+            subprocess.run([
+                sys.executable, ROOT / 'scripts/image_smoke.py', tag, '--plugin', image['plugin'],
+                '--plugin-id', image['plugin_id'], '--version', 'dev', '--revision', revision,
+                '--tokenizer', release_inputs / 'tokenizers/tokenizer.json',
+            ], check=True)
+        subprocess.run(['docker', 'push', tag], check=True)
+        repo_digests = json.loads(subprocess.check_output(
+            ['docker', 'image', 'inspect', '--format', '{{json .RepoDigests}}', tag]))
+        digests = [digest for digest in (repo_digests or []) if digest.startswith(repository + '@sha256:')]
+        if len(digests) != 1:
+            raise RuntimeError(f'expected one registry digest for {tag}, found {len(digests)}')
+        digest, = digests
+        subprocess.run(['syft', f'registry:{digest}', '--output', f'spdx-json={sbom}'], check=True)
+        subprocess.run(['bash', ROOT / 'scripts/scan_image.sh', f'registry:{digest}'], cwd=workdir, check=True)
+        subprocess.run(['timeout', '--kill-after=5s', '15s', 'cosign', 'generate-key-pair',
+                        '--timeout', '10s', '--output-key-prefix', key], check=True)
+        subprocess.run(['timeout', '--kill-after=5s', '280s', 'bash', ROOT / 'scripts/sign_image.sh',
+                        digest, sbom, key.with_suffix('.key'), key.with_suffix('.pub')], check=True)
+    finally:
+        subprocess.run(['docker', 'image', 'rm', tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sbom.unlink(missing_ok=True)
+        key.with_suffix('.key').unlink(missing_ok=True)
+        key.with_suffix('.pub').unlink(missing_ok=True)
+        # Keep shared layers for later builds unless the runner is short on space.
+        if shutil.disk_usage(evidence).free < 12 * 1024 ** 3:
+            subprocess.run(['docker', 'buildx', 'prune', '--builder', builder, '--force', '--min-free-space', '15gb'])
+
+
+def main():
+    images = json.loads(os.environ['SCAN_IMAGES'])
+    if not images:
+        raise ValueError('image scan batch is empty')
+    builder = os.environ['BUILDX_BUILDER']
+    revision = os.environ['REVISION']
+    release_inputs = Path(os.environ['RUNNER_TEMP']) / 'release-inputs'
+    export_cache = os.environ['EXPORT_SCAN_CACHE'] == 'true'
+    evidence = ROOT / '.scratch/image-scans'
+    evidence.mkdir(parents=True, exist_ok=True)
+    failed = []
+    summary = []
+    for image in images:
+        name = image.get('component') or image['plugin'] or 'engine'
+        started = monotonic()
+        status = 'Passed'
+        print(f'::group::Scan {name}', flush=True)
+        try:
+            scan(image, builder, revision, release_inputs, export_cache, evidence)
+        except (subprocess.CalledProcessError, OSError, RuntimeError, ValueError) as error:
+            failed.append(name)
+            status = 'Failed'
+            print(f'::error title=Scan failed for {name}::{error}', flush=True)
+        finally:
+            print('::endgroup::', flush=True)
+        summary.append(f'| {name} | {status} | {monotonic() - started:.1f}s |')
+    with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+        output.write('## Image scans\n\n| Image | Result | Duration |\n| --- | --- | ---: |\n')
+        output.write('\n'.join(summary) + '\n')
+    if failed:
+        print(f'Failed image scans: {", ".join(failed)}', file=sys.stderr)
+    return int(bool(failed))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
