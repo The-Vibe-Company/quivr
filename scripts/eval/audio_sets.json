@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "sets": {
+    "fleurs-fr_fr": {
+      "format": "fleurs",
+      "language": "fr",
+      "split": "test",
+      "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+      "license": "CC-BY-4.0",
+      "attribution": "Google Research, FLEURS",
+      "source": "https://huggingface.co/datasets/google/fleurs/blob/70bb2e84b976b7e960aa89f1c648e09c59f894dd/README.md",
+      "manifest": {
+        "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/fr_fr/test.tsv",
+        "sha256": "5d06d338b242e00786fcf12c4c92008b9f399d5a5c872c91dca90572e7869c0d"
+      },
+      "audio": {
+        "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/fr_fr/audio/test.tar.gz",
+        "sha256": "d23690e102f373554d1b544cd2ff1e76e4fedeb04953c0b72751a1b7c518cfdd"
+      }
+    },
+    "fleurs-en_us": {
+      "format": "fleurs",
+      "language": "en",
+      "split": "test",
+      "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+      "license": "CC-BY-4.0",
+      "attribution": "Google Research, FLEURS",
+      "source": "https://huggingface.co/datasets/google/fleurs/blob/70bb2e84b976b7e960aa89f1c648e09c59f894dd/README.md",
+      "manifest": {
+        "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/en_us/test.tsv",
+        "sha256": "74c046239374deeb60fa63f258f907388093a32bcaa3140965f70ef05c79f7ca"
+      },
+      "audio": {
+        "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/en_us/audio/test.tar.gz",
+        "sha256": "d9c2e37b41aacd41bc283554a0a82b5476b36887049774ecb2819dcaaa55a356"
+      }
+    },
+    "librispeech-test-clean": {
+      "format": "librispeech",
+      "language": "en",
+      "split": "test-clean",
+      "revision": "OpenSLR-12",
+      "license": "CC-BY-4.0",
+      "attribution": "Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur, LibriSpeech",
+      "source": "https://www.openslr.org/12/",
+      "manifest": "LibriSpeech/test-clean/**/*.trans.txt (inside the pinned audio archive)",
+      "audio": {
+        "url": "https://www.openslr.org/resources/12/test-clean.tar.gz",
+        "sha256": "39fde525e59672dc6d1551919b1478f724438a95aa55f874b576be21967e6c23"
+      }
+    },
+    "librispeech-test-other": {
+      "format": "librispeech",
+      "language": "en",
+      "split": "test-other",
+      "revision": "OpenSLR-12",
+      "license": "CC-BY-4.0",
+      "attribution": "Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur, LibriSpeech",
+      "source": "https://www.openslr.org/12/",
+      "manifest": "LibriSpeech/test-other/**/*.trans.txt (inside the pinned audio archive)",
+      "audio": {
+        "url": "https://www.openslr.org/resources/12/test-other.tar.gz",
+        "sha256": "d09c181bba5cf717b3dee7d4d592af11a3ee3a09e08ae025c5506f6ebe961c29"
+      }
+    }
+  }
+}
