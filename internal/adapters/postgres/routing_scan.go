@@ -15,6 +15,19 @@ type routingRecord struct {
 	revision int64
 }
 
+type routingGapRow struct {
+	org           string
+	recordID      string
+	corpus        string
+	version       string
+	owner         string
+	space         string
+	missing       int64
+	fallbackOwner string
+	fallbackSpace string
+	required      bool
+}
+
 func (s RoutingStore) scanRoutingRecords(ctx context.Context, tx pgx.Tx, w *routingWork) error {
 	rows, err := tx.Query(ctx, `SELECT organization,id FROM records WHERE (organization,id)>($1,$2) ORDER BY organization,id LIMIT $3`, w.cursorOrg, w.cursorRecord, routingBatch)
 	if err != nil {
@@ -28,11 +41,12 @@ func (s RoutingStore) scanRoutingRecords(ctx context.Context, tx pgx.Tx, w *rout
 	if err != nil {
 		return err
 	}
-	for _, r := range batch {
-		if err = s.countRoutingRecord(ctx, tx, w, r); err != nil {
+	if len(batch) > 0 {
+		if err = s.countRoutingRecords(ctx, tx, w, batch, false); err != nil {
 			return err
 		}
-		w.cursorOrg, w.cursorRecord = r.org, r.id
+		last := batch[len(batch)-1]
+		w.cursorOrg, w.cursorRecord = last.org, last.id
 	}
 	phase := "scan"
 	if len(batch) < routingBatch {
@@ -46,147 +60,340 @@ func (s RoutingStore) scanRoutingRecords(ctx context.Context, tx pgx.Tx, w *rout
 	return err
 }
 
-func (s RoutingStore) countRoutingRecord(ctx context.Context, tx pgx.Tx, w *routingWork, r routingRecord) error {
-	var corpus, version, generation, media, primary string
-	var oldRoute, nextRoute, spaces []byte
-	err := tx.QueryRow(ctx, `SELECT r.corpus_id,v.id,g.id,COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing,o.ingestion_routing,o.spaces,o.space_id
- FROM records r JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)
- JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
- JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("r.organization", "r.corpus_id")+`
- JOIN routing_generation_settings o ON (o.epoch,o.generation_id)=($3,g.id)
- WHERE r.organization=$1 AND r.id=$2 AND `+eligibleVersionPointSQL, r.org, r.id, w.id).Scan(&corpus, &version, &generation, &media, &oldRoute, &nextRoute, &spaces, &primary)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return s.replaceRoutingGap(ctx, tx, w, r, "", "", "", "", 0, "", "")
+// countRoutingRecords evaluates routing coverage gaps for a batch of records
+// using set-based UNNEST queries rather than per-record SQL round trips.
+func (s RoutingStore) countRoutingRecords(ctx context.Context, tx pgx.Tx, w *routingWork, batch []routingRecord, deleteDirty bool) error {
+	if len(batch) == 0 {
+		return nil
 	}
+	idxs := make([]int32, len(batch))
+	orgs := make([]string, len(batch))
+	recIDs := make([]string, len(batch))
+	for i, r := range batch {
+		idxs[i] = int32(i)
+		orgs[i] = r.org
+		recIDs[i] = r.id
+	}
+
+	type recordMeta struct {
+		idx               int32
+		corpus            string
+		version           string
+		generation        string
+		media             string
+		oldRoute          []byte
+		oldSpaces         []byte
+		oldPrimary        string
+		nextRoute         []byte
+		spaces            []byte
+		primary           string
+		hasPrevGap        bool
+		prevOwner         string
+		prevSpace         string
+		prevMissing       int64
+		prevFallbackOwner string
+		prevFallbackSpace string
+	}
+
+	rows, err := tx.Query(ctx, `SELECT k.idx,rv.corpus_id,rv.version_id,g.id,COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),
+ g.ingestion_routing,g.spaces,g.space_id,o.ingestion_routing,o.spaces,o.space_id,
+ prev_gap.owner_plugin_id IS NOT NULL,COALESCE(prev_gap.owner_plugin_id,''),COALESCE(prev_gap.space_id,''),
+ COALESCE(prev_gap.missing_segments,0),COALESCE(prev_gap.fallback_owner,''),COALESCE(prev_gap.fallback_space,'')
+ FROM unnest($1::int[],$2::text[],$3::text[]) k(idx,organization,record_id)
+ JOIN LATERAL (
+  SELECT r.corpus_id,v.id AS version_id,v.slot,`+routedGenerationSQL("r.organization", "r.corpus_id")+` AS generation_id
+  FROM records r JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)
+  WHERE r.organization=k.organization AND r.id=k.record_id AND `+eligibleVersionPointSQL+`
+  OFFSET 0
+ ) rv ON true
+ JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(k.organization,k.record_id,rv.slot)
+ JOIN `+effectiveGenerationsSQL+` g ON g.id=rv.generation_id
+ JOIN routing_generation_settings o ON (o.epoch,o.generation_id)=($4,g.id)
+ LEFT JOIN LATERAL (
+  SELECT pg.owner_plugin_id,pg.space_id,pg.missing_segments,pg.fallback_owner,pg.fallback_space
+  FROM routing_coverage_gaps pg
+  WHERE pg.epoch=$5 AND pg.organization=k.organization AND pg.record_id=k.record_id AND pg.version_id=rv.version_id
+  OFFSET 0
+ ) prev_gap ON true
+ ORDER BY k.idx`, idxs, orgs, recIDs, w.id, w.previousEpoch)
 	if err != nil {
 		return err
 	}
-	var previous content.IngestionRouting
-	if len(oldRoute) > 0 {
-		if err = json.Unmarshal(oldRoute, &previous); err != nil {
-			return err
-		}
-	} else if w.previousPlan != "" {
-		previous, err = planIngestionRouting(ctx, tx, w.previousPlan)
-		if err != nil {
-			return err
-		}
+	metas, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (recordMeta, error) {
+		var m recordMeta
+		err := r.Scan(
+			&m.idx, &m.corpus, &m.version, &m.generation, &m.media,
+			&m.oldRoute, &m.oldSpaces, &m.oldPrimary,
+			&m.nextRoute, &m.spaces, &m.primary,
+			&m.hasPrevGap, &m.prevOwner, &m.prevSpace, &m.prevMissing, &m.prevFallbackOwner, &m.prevFallbackSpace,
+		)
+		return m, err
+	})
+	if err != nil {
+		return err
 	}
-	owner, space := w.settings.Owner, w.command.Target
-	if w.command.Kind == routing.KindPromotion && previous.For(media) != "" && previous.For(media) != owner {
-		return s.preserveRoutingGap(ctx, tx, w, r, corpus, version)
+
+	var (
+		planPrevious       content.IngestionRouting
+		planPreviousLoaded bool
+	)
+	type coverageCandidate struct {
+		meta     recordMeta
+		rec      routingRecord
+		previous content.IngestionRouting
+		owner    string
+		space    string
+		carries  bool
 	}
-	if w.command.Kind != routing.KindPromotion {
-		var next content.IngestionRouting
-		if len(nextRoute) > 0 {
-			if err = json.Unmarshal(nextRoute, &next); err != nil {
+	var (
+		gaps       []routingGapRow
+		candidates []coverageCandidate
+	)
+
+	// Unchanged formats carry their exact rollback fallback into the next epoch.
+	// Those gaps remain visible for recovery but do not gate an unrelated switch.
+	preserveGap := func(r routingRecord, m recordMeta) {
+		if !m.hasPrevGap || m.prevMissing <= 0 {
+			return
+		}
+		gaps = append(gaps, routingGapRow{
+			org:           r.org,
+			recordID:      r.id,
+			corpus:        m.corpus,
+			version:       m.version,
+			owner:         m.prevOwner,
+			space:         m.prevSpace,
+			missing:       m.prevMissing,
+			fallbackOwner: m.prevFallbackOwner,
+			fallbackSpace: m.prevFallbackSpace,
+			required:      false,
+		})
+	}
+
+	for _, m := range metas {
+		r := batch[m.idx]
+		var previous content.IngestionRouting
+		if len(m.oldRoute) > 0 {
+			if err = json.Unmarshal(m.oldRoute, &previous); err != nil {
 				return err
 			}
+		} else if w.previousPlan != "" {
+			if !planPreviousLoaded {
+				planPrevious, err = planIngestionRouting(ctx, tx, w.previousPlan)
+				if err != nil {
+					return err
+				}
+				planPreviousLoaded = true
+			}
+			previous = planPrevious
 		}
-		if w.settings.NoRoutingChange || w.settings.Routing == nil || previous.For(media) == next.For(media) {
-			return s.preserveRoutingGap(ctx, tx, w, r, corpus, version)
+		owner, space := w.settings.Owner, w.command.Target
+		if w.command.Kind == routing.KindPromotion && previous.For(m.media) != "" && previous.For(m.media) != owner {
+			preserveGap(r, m)
+			continue
 		}
-		owner = next.For(media)
-		space = ""
-		for _, sp := range w.settings.Spaces {
-			if sp.OwnerPluginID == owner && sp.Role == content.SpaceServed {
-				space = sp.ID
-				break
+		if w.command.Kind != routing.KindPromotion {
+			var next content.IngestionRouting
+			if len(m.nextRoute) > 0 {
+				if err = json.Unmarshal(m.nextRoute, &next); err != nil {
+					return err
+				}
+			}
+			if w.settings.NoRoutingChange || w.settings.Routing == nil || previous.For(m.media) == next.For(m.media) {
+				preserveGap(r, m)
+				continue
+			}
+			owner = next.For(m.media)
+			space = ""
+			for _, sp := range w.settings.Spaces {
+				if sp.OwnerPluginID == owner && sp.Role == content.SpaceServed {
+					space = sp.ID
+					break
+				}
 			}
 		}
-	}
-	carried, err := scanSpaces(spaces)
-	if err != nil {
-		return err
-	}
-	carries := (content.Generation{SpaceID: primary, Spaces: carried, SpacesProjected: true}).Carries(space)
-	var segmentation string
-	err = tx.QueryRow(ctx, `SELECT segmentation_id FROM projection_coverage WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND plugin_id=$4`, r.org, version, generation, owner).Scan(&segmentation)
-	var missing int64
-	if errors.Is(err, pgx.ErrNoRows) && w.command.Kind == routing.KindPromotion {
-		return s.preserveRoutingGap(ctx, tx, w, r, corpus, version)
-	}
-	if errors.Is(err, pgx.ErrNoRows) || space == "" {
-		missing = 1
-	} else if err != nil {
-		return err
-	} else {
-		err = tx.QueryRow(ctx, `SELECT count(*) FROM segments sg WHERE sg.organization=$1 AND sg.segmentation_id=$2 AND sg.version_id=$6 AND
- ($5 OR NOT EXISTS(SELECT FROM `+embeddingCoverageForSegmentSQL("sg.organization", "sg.id")+` ec WHERE ec.organization=sg.organization AND ec.segment_id=sg.id AND ec.generation_id=$3 AND ec.space_id=$4))`, r.org, segmentation, generation, space, !carries, version).Scan(&missing)
+		carried, err := scanSpaces(m.spaces)
 		if err != nil {
 			return err
 		}
+		carries := (content.Generation{SpaceID: m.primary, Spaces: carried, SpacesProjected: true}).Carries(space)
+		candidates = append(candidates, coverageCandidate{
+			meta:     m,
+			rec:      r,
+			previous: previous,
+			owner:    owner,
+			space:    space,
+			carries:  carries,
+		})
 	}
-	if missing == 0 {
-		return s.replaceRoutingGap(ctx, tx, w, r, "", "", "", "", 0, "", "")
-	}
-	fallbackOwner, fallbackSpace := "", ""
-	if w.command.Kind == routing.KindRollback {
-		fallbackOwner = previous.For(media)
-		var inheritedOwner, inheritedSpace string
-		err = tx.QueryRow(ctx, `SELECT fallback_owner,fallback_space FROM routing_coverage_gaps WHERE epoch=$1 AND organization=$2 AND record_id=$3 AND version_id=$4`, w.previousEpoch, r.org, r.id, version).Scan(&inheritedOwner, &inheritedSpace)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
+
+	if len(candidates) > 0 {
+		cIdxs := make([]int32, len(candidates))
+		cOrgs := make([]string, len(candidates))
+		cVersions := make([]string, len(candidates))
+		cGens := make([]string, len(candidates))
+		cOwners := make([]string, len(candidates))
+		cSpaces := make([]string, len(candidates))
+		cCountAll := make([]bool, len(candidates))
+		for i, c := range candidates {
+			cIdxs[i] = int32(i)
+			cOrgs[i] = c.rec.org
+			cVersions[i] = c.meta.version
+			cGens[i] = c.meta.generation
+			cOwners[i] = c.owner
+			cSpaces[i] = c.space
+			cCountAll[i] = !c.carries
 		}
-		if inheritedOwner != "" {
-			return s.replaceRoutingGap(ctx, tx, w, r, corpus, version, owner, space, missing, inheritedOwner, inheritedSpace)
-		}
-		oldG, err := routedGeneration(ctx, tx, r.org, corpus)
+		covRows, err := tx.Query(ctx, `SELECT k.idx,pc.segmentation_id IS NOT NULL,COALESCE(seg.missing,0)::bigint
+ FROM unnest($1::int[],$2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::boolean[])
+      k(idx,organization,version_id,generation_id,plugin_id,space_id,count_all)
+ LEFT JOIN LATERAL (
+  SELECT pc.segmentation_id FROM projection_coverage pc
+  WHERE pc.organization=k.organization AND pc.version_id=k.version_id AND pc.generation_id=k.generation_id AND pc.plugin_id=k.plugin_id
+  OFFSET 0
+ ) pc ON true
+ LEFT JOIN LATERAL (
+  SELECT count(*)::bigint AS missing FROM segments sg
+  WHERE pc.segmentation_id IS NOT NULL AND k.space_id<>''
+    AND sg.organization=k.organization AND sg.version_id=k.version_id AND sg.segmentation_id=pc.segmentation_id
+    AND (k.count_all OR NOT EXISTS(SELECT FROM `+embeddingCoverageForSegmentSQL("sg.organization", "sg.id")+` ec
+         WHERE ec.organization=sg.organization AND ec.segment_id=sg.id AND ec.generation_id=k.generation_id AND ec.space_id=k.space_id))
+  OFFSET 0
+ ) seg ON true
+ ORDER BY k.idx`, cIdxs, cOrgs, cVersions, cGens, cOwners, cSpaces, cCountAll)
 		if err != nil {
 			return err
 		}
-		fallbackSpace = oldG.ServedFor(fallbackOwner)
-	}
-	return s.replaceRoutingGap(ctx, tx, w, r, corpus, version, owner, space, missing, fallbackOwner, fallbackSpace)
-}
-
-// Unchanged formats carry their exact rollback fallback into the next epoch.
-// Those gaps remain visible for recovery but do not gate an unrelated switch.
-func (s RoutingStore) preserveRoutingGap(ctx context.Context, tx pgx.Tx, w *routingWork, r routingRecord, corpus, version string) error {
-	var fallbackOwner, fallbackSpace, targetOwner, targetSpace string
-	var missing int64
-	err := tx.QueryRow(ctx, `SELECT owner_plugin_id,space_id,missing_segments,fallback_owner,fallback_space FROM routing_coverage_gaps WHERE epoch=$1 AND organization=$2 AND record_id=$3 AND version_id=$4`, w.previousEpoch, r.org, r.id, version).Scan(&targetOwner, &targetSpace, &missing, &fallbackOwner, &fallbackSpace)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return s.replaceRoutingGap(ctx, tx, w, r, "", "", "", "", 0, "", "")
-	}
-	if err != nil {
-		return err
-	}
-	return s.replaceRoutingGapRequired(ctx, tx, w, r, corpus, version, targetOwner, targetSpace, missing, fallbackOwner, fallbackSpace, false)
-}
-
-func (s RoutingStore) replaceRoutingGap(ctx context.Context, tx pgx.Tx, w *routingWork, r routingRecord, corpus, version, owner, space string, missing int64, fallbackOwner, fallbackSpace string) error {
-	return s.replaceRoutingGapRequired(ctx, tx, w, r, corpus, version, owner, space, missing, fallbackOwner, fallbackSpace, true)
-}
-
-func (s RoutingStore) replaceRoutingGapRequired(ctx context.Context, tx pgx.Tx, w *routingWork, r routingRecord, corpus, version, owner, space string, missing int64, fallbackOwner, fallbackSpace string, required bool) error {
-	var previous int64
-	var previousRequired bool
-	err := tx.QueryRow(ctx, `DELETE FROM routing_coverage_gaps WHERE epoch=$1 AND organization=$2 AND record_id=$3 RETURNING missing_segments,cutover_required`, w.id, r.org, r.id).Scan(&previous, &previousRequired)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
-	if missing > 0 {
-		_, err = tx.Exec(ctx, `INSERT INTO routing_coverage_gaps(epoch,organization,record_id,corpus_id,version_id,owner_plugin_id,space_id,missing_segments,fallback_owner,fallback_space,cutover_required) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, w.id, r.org, r.id, corpus, version, owner, space, missing, fallbackOwner, fallbackSpace, required)
+		type coverageResult struct {
+			idx         int32
+			hasCoverage bool
+			missing     int64
+		}
+		results, err := pgx.CollectRows(covRows, func(r pgx.CollectableRow) (coverageResult, error) {
+			var res coverageResult
+			err := r.Scan(&res.idx, &res.hasCoverage, &res.missing)
+			return res, err
+		})
 		if err != nil {
 			return err
 		}
+		for _, res := range results {
+			c := candidates[res.idx]
+			if !res.hasCoverage && w.command.Kind == routing.KindPromotion {
+				preserveGap(c.rec, c.meta)
+				continue
+			}
+			missing := res.missing
+			if !res.hasCoverage || c.space == "" {
+				missing = 1
+			}
+			if missing == 0 {
+				continue
+			}
+			fallbackOwner, fallbackSpace := "", ""
+			if w.command.Kind == routing.KindRollback {
+				if c.meta.hasPrevGap && c.meta.prevFallbackOwner != "" {
+					fallbackOwner, fallbackSpace = c.meta.prevFallbackOwner, c.meta.prevFallbackSpace
+				} else {
+					fallbackOwner = c.previous.For(c.meta.media)
+					oldSpaces, err := scanSpaces(c.meta.oldSpaces)
+					if err != nil {
+						return err
+					}
+					fallbackSpace = (content.Generation{SpaceID: c.meta.oldPrimary, Spaces: oldSpaces}).ServedFor(fallbackOwner)
+				}
+			}
+			gaps = append(gaps, routingGapRow{
+				org:           c.rec.org,
+				recordID:      c.rec.id,
+				corpus:        c.meta.corpus,
+				version:       c.meta.version,
+				owner:         c.owner,
+				space:         c.space,
+				missing:       missing,
+				fallbackOwner: fallbackOwner,
+				fallbackSpace: fallbackSpace,
+				required:      true,
+			})
+		}
 	}
-	versions := int64(0)
-	if missing > 0 {
-		versions++
+
+	return s.replaceRoutingGaps(ctx, tx, w, batch, orgs, recIDs, gaps, deleteDirty)
+}
+
+func (s RoutingStore) replaceRoutingGaps(ctx context.Context, tx pgx.Tx, w *routingWork, batch []routingRecord, allOrgs, allRecIDs []string, gaps []routingGapRow, deleteDirty bool) error {
+	pgBatch := &pgx.Batch{}
+	var prevVersions, prevSegments, prevRequired int64
+	pgBatch.Queue(`WITH deleted AS (
+ DELETE FROM routing_coverage_gaps g
+ USING unnest($2::text[],$3::text[]) k(organization,record_id)
+ WHERE g.epoch=$1 AND g.organization=k.organization AND g.record_id=k.record_id
+ RETURNING g.missing_segments,g.cutover_required
+)
+SELECT COALESCE(count(*) FILTER (WHERE missing_segments>0),0),
+       COALESCE(sum(missing_segments),0),
+       COALESCE(count(*) FILTER (WHERE missing_segments>0 AND cutover_required),0)
+FROM deleted`, w.id, allOrgs, allRecIDs).QueryRow(func(row pgx.Row) error {
+		return row.Scan(&prevVersions, &prevSegments, &prevRequired)
+	})
+
+	var newVersions, newSegments, newRequired int64
+	if len(gaps) > 0 {
+		gOrgs := make([]string, len(gaps))
+		gRecs := make([]string, len(gaps))
+		gCorpora := make([]string, len(gaps))
+		gVersions := make([]string, len(gaps))
+		gOwners := make([]string, len(gaps))
+		gSpaces := make([]string, len(gaps))
+		gMissing := make([]int64, len(gaps))
+		gFallbackOwners := make([]string, len(gaps))
+		gFallbackSpaces := make([]string, len(gaps))
+		gRequired := make([]bool, len(gaps))
+		for i, g := range gaps {
+			gOrgs[i] = g.org
+			gRecs[i] = g.recordID
+			gCorpora[i] = g.corpus
+			gVersions[i] = g.version
+			gOwners[i] = g.owner
+			gSpaces[i] = g.space
+			gMissing[i] = g.missing
+			gFallbackOwners[i] = g.fallbackOwner
+			gFallbackSpaces[i] = g.fallbackSpace
+			gRequired[i] = g.required
+			if g.missing > 0 {
+				newVersions++
+				newSegments += g.missing
+				if g.required {
+					newRequired++
+				}
+			}
+		}
+		pgBatch.Queue(`INSERT INTO routing_coverage_gaps(epoch,organization,record_id,corpus_id,version_id,owner_plugin_id,space_id,missing_segments,fallback_owner,fallback_space,cutover_required)
+ SELECT $1,organization,record_id,corpus_id,version_id,owner_plugin_id,space_id,missing_segments,fallback_owner,fallback_space,cutover_required
+ FROM unnest($2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::bigint[],$9::text[],$10::text[],$11::boolean[])
+      AS t(organization,record_id,corpus_id,version_id,owner_plugin_id,space_id,missing_segments,fallback_owner,fallback_space,cutover_required)`,
+			w.id, gOrgs, gRecs, gCorpora, gVersions, gOwners, gSpaces, gMissing, gFallbackOwners, gFallbackSpaces, gRequired)
 	}
-	if previous > 0 {
-		versions--
+
+	if deleteDirty {
+		revs := make([]int64, len(batch))
+		for i, r := range batch {
+			revs[i] = r.revision
+		}
+		// Compare the revision we observed; a concurrent writer's newer dirty
+		// entry survives this step and is reconciled again.
+		pgBatch.Queue(`DELETE FROM routing_dirty_records d
+ USING unnest($2::text[],$3::text[],$4::bigint[]) k(organization,record_id,revision)
+ WHERE d.epoch=$1 AND (d.organization,d.record_id,d.revision)=(k.organization,k.record_id,k.revision)`,
+			w.id, allOrgs, allRecIDs, revs)
 	}
-	if missing > 0 && required {
-		w.requiredDelta++
+
+	if err := tx.SendBatch(ctx, pgBatch).Close(); err != nil {
+		return err
 	}
-	if previous > 0 && previousRequired {
-		w.requiredDelta--
-	}
-	w.missingDelta += versions
-	w.segmentsDelta += missing - previous
+	w.missingDelta += newVersions - prevVersions
+	w.segmentsDelta += newSegments - prevSegments
+	w.requiredDelta += newRequired - prevRequired
 	return nil
 }
 
@@ -253,18 +460,12 @@ func (s RoutingStore) reconcileRouting(ctx context.Context, tx pgx.Tx, w *routin
 	if err != nil {
 		return err
 	}
-	for _, r := range batch {
-		if err = s.countRoutingRecord(ctx, tx, w, r); err != nil {
+	if len(batch) > 0 {
+		if err = s.countRoutingRecords(ctx, tx, w, batch, true); err != nil {
 			return err
 		}
-		// Compare the revision we observed; a concurrent writer's newer dirty
-		// entry survives this step and is reconciled again.
-		if _, err = tx.Exec(ctx, `DELETE FROM routing_dirty_records WHERE epoch=$1 AND organization=$2 AND record_id=$3 AND revision=$4`, w.id, r.org, r.id, r.revision); err != nil {
-			return err
-		}
+		return nil
 	}
-	if len(batch) == 0 {
-		_, err = tx.Exec(ctx, `UPDATE routing_operations SET phase='cutover' WHERE organization=$1 AND id=$2`, w.org, w.id)
-	}
+	_, err = tx.Exec(ctx, `UPDATE routing_operations SET phase='cutover' WHERE organization=$1 AND id=$2`, w.org, w.id)
 	return err
 }
