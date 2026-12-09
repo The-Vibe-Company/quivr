@@ -36,70 +36,127 @@ type ThumbnailReader interface {
 	ReadThumbnail(ctx context.Context, objectKey string, maxBytes int64) ([]byte, error)
 }
 
-// thumbnailReadConcurrency bounds the parallel object reads of one request:
-// every thumbnail a request may attach is read in a single wave.
+// thumbnailReadConcurrency bounds parallel object reads across a round.
 const thumbnailReadConcurrency = plugins.MaxCandidateThumbnails
 
-// attachThumbnails sets the thumbnail of at most limit image candidates of
-// out, best first, from the thumbnail derivatives their hydration located.
-// Only candidates the core already served (authorized, current) are read.
-// The reads run in parallel under thumbnailReadConcurrency, each bounded to
-// plugins.MaxCandidateThumbnailBytes, and are best effort: a missing,
-// oversized or unreadable thumbnail is skipped, never failing the search.
-// Thumbnails are immutable and content addressed: they are read through the
-// hydration BlobCache, which admits only bytes matching their key's digest,
-// so a repeated search reads no thumbnail object again. It returns the time
-// spent.
+type thumbnailLeg struct {
+	out      []plugins.Candidate
+	hydrated []content.Hydrated
+	limit    int
+}
+
 func (s Service) attachThumbnails(ctx context.Context, out []plugins.Candidate, hydrated []content.Hydrated, limit int) time.Duration {
-	if s.ThumbnailBytes == nil || len(out) != len(hydrated) {
+	return s.attachThumbnailsBatch(ctx, []thumbnailLeg{{out, hydrated, limit}})
+}
+
+// attachThumbnailsBatch selects the best image candidates up to each leg's
+// limit, then reads each selected derivative once across all legs. Each read
+// is best effort and goes through the digest-verifying hydration BlobCache.
+// Only authorized, current candidates already selected for serving are used.
+func (s Service) attachThumbnailsBatch(ctx context.Context, legs []thumbnailLeg) time.Duration {
+	if s.ThumbnailBytes == nil || len(legs) == 0 {
 		return 0
 	}
-	limit = min(limit, plugins.MaxCandidateThumbnails)
-	var at []int
-	for i, h := range hydrated {
-		if len(at) >= limit {
-			break
+	type target struct {
+		leg, candidate int
+	}
+	type read struct {
+		key    string
+		target target
+		thumb  *plugins.CandidateThumbnail
+	}
+	type duplicate struct {
+		index  int
+		target target
+	}
+	var reads []read
+	var duplicates []duplicate
+	var byKey map[string]int
+	for legIndex, leg := range legs {
+		if len(leg.out) != len(leg.hydrated) {
+			continue
 		}
-		if h.Media != nil && h.Media.ThumbnailObjectKey != "" && h.Segment.Derivation.InferredModality() == "image" {
-			at = append(at, i)
+		remaining := min(leg.limit, plugins.MaxCandidateThumbnails)
+		for i, h := range leg.hydrated {
+			if remaining <= 0 {
+				break
+			}
+			if h.Media == nil || h.Media.ThumbnailObjectKey == "" || h.Segment.Derivation.InferredModality() != "image" {
+				continue
+			}
+			// A failed or shared read still counts toward this leg's limit.
+			remaining--
+			key := h.Media.ThumbnailObjectKey
+			at := target{legIndex, i}
+			if index, ok := byKey[key]; ok {
+				duplicates = append(duplicates, duplicate{index, at})
+			} else {
+				if reads == nil {
+					initial := min(remaining+1, len(leg.hydrated)-i)
+					reads = make([]read, 0, initial)
+					byKey = make(map[string]int, initial)
+				}
+				byKey[key] = len(reads)
+				reads = append(reads, read{key: key, target: at})
+			}
 		}
 	}
-	if len(at) == 0 {
+	if len(reads) == 0 {
 		return 0
 	}
 	start := time.Now()
-	thumbs := make([]*plugins.CandidateThumbnail, len(at))
-	sem := make(chan struct{}, thumbnailReadConcurrency)
-	var wg sync.WaitGroup
-	for j, i := range at {
-		wg.Add(1)
-		go func(j int, key string) {
-			defer wg.Done()
+	reader, cache := s.ThumbnailBytes, s.Content.BlobCache
+	if len(reads) == 1 {
+		reads[0].thumb = readThumbnail(ctx, reader, cache, reads[0].key)
+	} else {
+		var wg sync.WaitGroup
+		slots := make(chan struct{}, thumbnailReadConcurrency)
+	readLoop:
+		for i := range reads {
 			select {
-			case sem <- struct{}{}:
+			case slots <- struct{}{}:
 			case <-ctx.Done():
-				return
+				break readLoop
 			}
-			defer func() { <-sem }()
-			defer func() { _ = recover() }() // a faulty reader must never fail the search
-			data, err := s.Content.BlobCache.ReadDerivative(ctx, key, func(ctx context.Context) ([]byte, error) {
-				return s.ThumbnailBytes.ReadThumbnail(ctx, key, plugins.MaxCandidateThumbnailBytes)
+			wg.Go(func() {
+				defer func() { <-slots }()
+				reads[i].thumb = readThumbnail(ctx, reader, cache, reads[i].key)
 			})
-			if err != nil || len(data) == 0 || len(data) > plugins.MaxCandidateThumbnailBytes {
-				return
-			}
-			if mediaType := thumbnailMediaType(data); mediaType != "" {
-				thumbs[j] = &plugins.CandidateThumbnail{MediaType: mediaType, Data: data}
-			}
-		}(j, hydrated[i].Media.ThumbnailObjectKey)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
-	for j, i := range at {
-		if thumbs[j] != nil {
-			out[i].Thumbnail = thumbs[j]
+	for _, r := range reads {
+		if r.thumb != nil {
+			legs[r.target.leg].out[r.target.candidate].Thumbnail = r.thumb
+		}
+	}
+	for _, d := range duplicates {
+		if thumb := reads[d.index].thumb; thumb != nil {
+			// Each candidate owns its thumbnail bytes.
+			legs[d.target.leg].out[d.target.candidate].Thumbnail = &plugins.CandidateThumbnail{
+				MediaType: thumb.MediaType,
+				Data:      bytes.Clone(thumb.Data),
+			}
 		}
 	}
 	return time.Since(start)
+}
+
+func readThumbnail(ctx context.Context, reader ThumbnailReader, cache *content.HydrationBlobCache, key string) *plugins.CandidateThumbnail {
+	defer func() { _ = recover() }() // a faulty reader must never fail the search
+	if ctx.Err() != nil {
+		return nil
+	}
+	data, err := cache.ReadDerivative(ctx, key, func(ctx context.Context) ([]byte, error) {
+		return reader.ReadThumbnail(ctx, key, plugins.MaxCandidateThumbnailBytes)
+	})
+	if err != nil || len(data) == 0 || len(data) > plugins.MaxCandidateThumbnailBytes {
+		return nil
+	}
+	if mediaType := thumbnailMediaType(data); mediaType != "" {
+		return &plugins.CandidateThumbnail{MediaType: mediaType, Data: data}
+	}
+	return nil
 }
 
 // thumbnailMediaType is the sniffed media type of thumbnail bytes when it is
@@ -190,6 +247,13 @@ func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Reque
 			return err
 		}
 	}
+	// Reuse a signature only within this result and only after checking
+	// each hit's currentness. The signer owns the URL format and expiration.
+	type signature struct {
+		url     string
+		expires time.Time
+	}
+	signed := make(map[string]signature)
 	revoked := map[int]bool{}
 	for j, i := range at {
 		if !allChecked && !allowed[j] {
@@ -197,11 +261,16 @@ func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Reque
 			continue
 		}
 		media := *result.Hits[i].Media
-		url, expires, err := s.Thumbnails.PresignGet(ctx, media.ThumbnailObjectKey, ThumbnailURLTTL)
-		if err != nil {
-			return err
+		sig, ok := signed[media.ThumbnailObjectKey]
+		if !ok {
+			url, expires, err := s.Thumbnails.PresignGet(ctx, media.ThumbnailObjectKey, ThumbnailURLTTL)
+			if err != nil {
+				return err
+			}
+			sig = signature{url, expires}
+			signed[media.ThumbnailObjectKey] = sig
 		}
-		media.ThumbnailURL, media.ThumbnailExpiresAt = url, expires
+		media.ThumbnailURL, media.ThumbnailExpiresAt = sig.url, sig.expires
 		result.Hits[i].Media = &media
 	}
 	if len(revoked) > 0 {
