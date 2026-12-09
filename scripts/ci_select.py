@@ -229,6 +229,17 @@ def select(paths, full=False):
             'run_image_context': image_context, 'full': full, 'reason': reason}
 
 
+def image_batches(images):
+    """Share setup for a small PR and keep the full matrix evenly sized."""
+    count = min(4, (len(images) + 1) // 2)
+    batches = []
+    for index in range(count):
+        members = images[index::count]
+        batches.append({'batch': index + 1, 'images': members,
+                        'cached_inputs': any(image['cached_inputs'] for image in members)})
+    return {'include': batches or [{'batch': 'unused', 'images': [], 'cached_inputs': False}]}
+
+
 def complete(selected, results):
     """Every selected dependency must succeed; only explicitly irrelevant skips pass."""
     return results.get('paths-filter') == 'success' and all(
@@ -277,7 +288,7 @@ def main():
     values = {'groups': json.dumps({'group': selection['groups']}),
               # Nonempty placeholders avoid matrix expansion errors on intentionally skipped jobs.
               'parts': json.dumps({'part': selection['parts'] or ['unused']}),
-              'images': json.dumps({'include': selection['images'] or [{'plugin': 'unused', 'file': '', 'target': ''}]}),
+              'image-batches': json.dumps(image_batches(selection['images'])),
               'has-parts': str(bool(selection['parts'])).lower(), 'has-images': str(bool(selection['images'])).lower(),
               'has-release-inputs': str(selection['run_single_machine']
                                         or any(image['cached_inputs'] for image in selection['images'])).lower()}
