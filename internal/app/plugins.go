@@ -105,6 +105,10 @@ func (p workPins) Pin(ctx context.Context, kind, org, id string) (context.Contex
 	if err != nil {
 		return ctx, err
 	}
+	return p.pinPlan(ctx, kind, org, id, plugins.WorkPlan{Plan: plan, Stopped: stopped})
+}
+
+func (p workPins) pinPlan(ctx context.Context, kind, org, id string, plan plugins.WorkPlan) (context.Context, error) {
 	attempt := func(ctx context.Context) (int, error) { return p.store.CountUnavailable(ctx, kind, org, id) }
 	// A read that fails keeps the work going: stop is best effort within an
 	// attempt, and the next attempt reads the mark again when it is pinned.
@@ -112,21 +116,52 @@ func (p workPins) Pin(ctx context.Context, kind, org, id string) (context.Contex
 		s, err := p.store.WorkStopped(ctx, kind, org, id)
 		return err == nil && s
 	}
-	var bind func(context.Context, string) error
-	var pluginAttempt func(context.Context, string) (int, error)
+	work := plugins.Work{Kind: kind, Organization: org, ID: id, Plan: plan.Plan, Stopped: plan.Stopped, StopMarked: marked}
 	if store, ok := p.store.(pluginWorkStore); ok {
-		bind = func(ctx context.Context, registration string) error {
+		work.SetIngestionBinder(func(ctx context.Context, registration string) error {
 			return store.BindIngestionWork(ctx, kind, org, id, registration)
-		}
-		pluginAttempt = func(ctx context.Context, registration string) (int, error) {
+		})
+		work.PluginAttempt = func(ctx context.Context, registration string) (int, error) {
 			return store.CountPluginUnavailable(ctx, kind, org, id, registration)
 		}
 	}
-	pinned, err := p.live.Pin(ctx, plugins.Work{BindIngestion: bind, PluginAttempt: pluginAttempt, Kind: kind, Organization: org, ID: id, Plan: plan, Stopped: stopped, StopMarked: marked}, attempt, p.budget)
+	pinned, err := p.live.Pin(ctx, work, attempt, p.budget)
 	if err != nil {
-		slog.Error("the plan this work is pinned to cannot be resolved; it retries", "kind", kind, "work_id", id, "plan", plan, "error", err)
+		slog.Error("the plan this work is pinned to cannot be resolved; it retries", "kind", kind, "work_id", id, "plan", plan.Plan, "error", err)
 	}
 	return pinned, err
+}
+
+type batchPinStore interface {
+	PinWorks(ctx context.Context, kind string, orgs, ids []string, plan string) ([]plugins.WorkPlan, error)
+}
+
+// PinAll records the batch's pins together and resolves each plan under the
+// individual receipt's context when its processing starts.
+func (p workPins) PinAll(ctx context.Context, kind string, work []orchestration.WorkRef) ([]orchestration.WorkPin, error) {
+	store, ok := p.store.(batchPinStore)
+	current := p.live.Plan()
+	if !ok || current == "" || len(work) == 0 {
+		return nil, nil
+	}
+	orgs, ids := make([]string, len(work)), make([]string, len(work))
+	for i, w := range work {
+		orgs[i], ids[i] = w.Organization, w.ID
+	}
+	plans, err := store.PinWorks(ctx, kind, orgs, ids, current)
+	if err != nil {
+		return nil, err
+	}
+	if len(plans) != len(work) {
+		return nil, fmt.Errorf("pin works: got %d plans for %d work items", len(plans), len(work))
+	}
+	pins := make([]orchestration.WorkPin, len(work))
+	for i, ref := range work {
+		pins[i] = func(ctx context.Context) (context.Context, error) {
+			return p.pinPlan(ctx, kind, ref.Organization, ref.ID, plans[i])
+		}
+	}
+	return pins, nil
 }
 
 func (p workPins) Release(ctx context.Context, kind, org, id string) error {

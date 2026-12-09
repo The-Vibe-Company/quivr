@@ -125,6 +125,25 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 				}
 			}
 		}()
+		var pendingPins []WorkPin
+		if batch, ok := pins.(BatchPinner); ok && ctx.Err() == nil {
+			work := make([]WorkRef, 0, len(done))
+			for i, receipt := range in.Receipts {
+				if !done[i] {
+					work = append(work, WorkRef{Organization: receipt.Organization, ID: receipt.ReceiptID})
+				}
+			}
+			if len(work) > 0 {
+				var err error
+				pendingPins, err = batch.PinAll(ctx, workIngestion, work)
+				if err != nil {
+					return ingestionBatchResult{}, err
+				}
+				if pendingPins != nil && len(pendingPins) != len(work) {
+					return ingestionBatchResult{}, errors.New("batch pinner returned the wrong number of pins")
+				}
+			}
+		}
 		var stage1, enrich chan struct{}
 		if !isBulk {
 			stage1 = make(chan struct{}, ingestionReceiptConcurrency)
@@ -164,6 +183,10 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 					break admit
 				}
 			}
+			var pin WorkPin
+			if len(pendingPins) > 0 {
+				pin, pendingPins = pendingPins[0], pendingPins[1:]
+			}
 			wg.Go(func() {
 				var lanes receiptLanes
 				if !isBulk {
@@ -172,7 +195,7 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 				}
 				var err, limiterErr error
 				if err = ctx.Err(); err == nil {
-					err = processBatchedReceipt(ctx, steps, pins, in.Receipts[i], lanes)
+					err = processBatchedReceipt(ctx, steps, pins, in.Receipts[i], lanes, pin)
 					limiterErr = err
 				} else {
 					limiterErr = context.Canceled
@@ -214,6 +237,15 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 
 // WorkRef names one piece of pinned work of a known kind.
 type WorkRef struct{ Organization, ID string }
+
+// WorkPin attaches a persisted work pin to the receipt's processing context.
+type WorkPin func(context.Context) (context.Context, error)
+
+// BatchPinner optionally persists pins in one transaction. It returns one pin
+// per work item in input order, or nil to use the per-receipt Pinner.
+type BatchPinner interface {
+	PinAll(ctx context.Context, kind string, work []WorkRef) ([]WorkPin, error)
+}
 
 // BatchReleaser is an optional Pinner extension that releases many pieces of
 // work of one kind in one round trip.
@@ -264,20 +296,27 @@ type receiptLanes struct {
 	enrich         chan struct{} // bounds concurrent Stage-2 enrichment
 }
 
-func processBatchedReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Dispatch, lanes receiptLanes) error {
-	return workqueue.Track(ctx, in.Organization, "ingestion", in.ReceiptID, in.ReceiptID, func(ctx context.Context) error { return processReceipt(ctx, steps, pins, in, lanes) })
+func processBatchedReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Dispatch, lanes receiptLanes, pin WorkPin) error {
+	return workqueue.Track(ctx, in.Organization, "ingestion", in.ReceiptID, in.ReceiptID, func(ctx context.Context) error {
+		return processReceipt(ctx, steps, pins, in, lanes, pin)
+	})
 }
 
 // processReceipt runs both stages under one trace, pin and lease. A cancelled
 // batch stops after the current step instead of starting another one.
-func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Dispatch, lanes receiptLanes) error {
+func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Dispatch, lanes receiptLanes, pin WorkPin) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	parent := trace.SpanContextFromContext(ctx)
 	ctx, span := telemetry.Start(telemetry.Restore(ctx, in.TraceContext), "ingestion.receipt", trace.WithLinks(trace.Link{SpanContext: parent}))
 	defer span.End()
-	pinned, err := pins.Pin(ctx, workIngestion, in.Organization, in.ReceiptID)
+	if pin == nil {
+		pin = func(ctx context.Context) (context.Context, error) {
+			return pins.Pin(ctx, workIngestion, in.Organization, in.ReceiptID)
+		}
+	}
+	pinned, err := pin(ctx)
 	if err != nil {
 		return err
 	}

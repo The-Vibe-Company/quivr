@@ -148,7 +148,7 @@ func TestBatchNormalizationRoundCapIsNonRetryable(t *testing.T) {
 	close(release)
 	steps := &batchSteps{release: release, runs: map[string]int{}, parents: map[string]string{}, poison: true}
 	pins := &batchPins{steps: steps, held: map[string]bool{}}
-	err := processReceipt(t.Context(), steps, pins, content.Dispatch{Organization: "org", ReceiptID: "0"}, receiptLanes{})
+	err := processReceipt(t.Context(), steps, pins, content.Dispatch{Organization: "org", ReceiptID: "0"}, receiptLanes{}, nil)
 	var appErr *sdktemporal.ApplicationError
 	if !errors.As(err, &appErr) || appErr.Type() != "NormalizationRoundsExceeded" || !appErr.NonRetryable() {
 		t.Fatalf("round cap returned %v, want a non-retryable NormalizationRoundsExceeded", err)
@@ -156,6 +156,89 @@ func TestBatchNormalizationRoundCapIsNonRetryable(t *testing.T) {
 	if got := steps.runs["0"]; got != maxNormalizationRounds+1 {
 		t.Fatalf("ran %d materialization attempts, want %d", got, maxNormalizationRounds+1)
 	}
+}
+
+func TestIngestionBatchPinsOnlyPendingReceiptsAfterHeartbeat(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestActivityEnvironment()
+	env.SetHeartbeatDetails([]int{0, 2})
+	pins := &checkpointBatchPins{}
+	steps := &checkpointBatchSteps{}
+	registerIngestionBatches(activityOnlyRegistry{activities: env}, steps, pins)
+	in := content.DispatchBatch{ID: "batch", Receipts: []content.Dispatch{
+		{Organization: "org_a", ReceiptID: "done_1"},
+		{Organization: "org_a", ReceiptID: "pending_1"},
+		{Organization: "org_b", ReceiptID: "done_2"},
+		{Organization: "org_b", ReceiptID: "pending_2"},
+	}}
+	result, err := env.ExecuteActivity(ingestionBatchActivity, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outcome ingestionBatchResult
+	if err := result.Get(&outcome); err != nil || len(outcome.Remaining) > 0 {
+		t.Fatalf("batch result %+v, err %v", outcome, err)
+	}
+	want := []WorkRef{{Organization: "org_a", ID: "pending_1"}, {Organization: "org_b", ID: "pending_2"}}
+	if pins.calls != 1 || !slices.Equal(pins.work, want) || steps.enriched.Load() != int32(len(want)) {
+		t.Fatalf("pin calls=%d work=%v, enriched=%d, want 1 call for %v and 2 enrichments", pins.calls, pins.work, steps.enriched.Load(), want)
+	}
+}
+
+type activityOnlyRegistry struct {
+	worker.Registry
+	activities interface {
+		RegisterActivityWithOptions(interface{}, activity.RegisterOptions)
+	}
+}
+
+func (r activityOnlyRegistry) RegisterActivityWithOptions(fn interface{}, opts activity.RegisterOptions) {
+	r.activities.RegisterActivityWithOptions(fn, opts)
+}
+
+func (activityOnlyRegistry) RegisterWorkflowWithOptions(interface{}, workflow.RegisterOptions) {}
+
+type checkpointBatchPins struct {
+	unpinned
+	calls int
+	work  []WorkRef
+}
+
+type checkpointBatchPinKey struct{}
+
+func (*checkpointBatchPins) Pin(ctx context.Context, _, _, id string) (context.Context, error) {
+	return ctx, fmt.Errorf("unexpected single pin for %s", id)
+}
+
+func (p *checkpointBatchPins) PinAll(_ context.Context, kind string, work []WorkRef) ([]WorkPin, error) {
+	if kind != workIngestion {
+		return nil, fmt.Errorf("unexpected batch pin kind %s", kind)
+	}
+	p.calls++
+	p.work = work
+	pins := make([]WorkPin, len(work))
+	for i, ref := range work {
+		pins[i] = func(ctx context.Context) (context.Context, error) {
+			return context.WithValue(ctx, checkpointBatchPinKey{}, ref), nil
+		}
+	}
+	return pins, nil
+}
+
+type checkpointBatchSteps struct {
+	enriched atomic.Int32
+}
+
+func (*checkpointBatchSteps) Run(context.Context, string, string) error { return nil }
+
+func (*checkpointBatchSteps) Normalize(context.Context, string, string) error { return nil }
+
+func (s *checkpointBatchSteps) Enrich(ctx context.Context, org, id string) error {
+	if got, _ := ctx.Value(checkpointBatchPinKey{}).(WorkRef); got != (WorkRef{Organization: org, ID: id}) {
+		return fmt.Errorf("receipt %s/%s got pin %v", org, id, got)
+	}
+	s.enriched.Add(1)
+	return nil
 }
 
 type batchSteps struct {
