@@ -159,6 +159,9 @@ func TestCorpusStatsBoundedReads(t *testing.T) {
 	if err != nil || got.Total != 20000 || len(got.Sources.Items) != 10 || got.Sources.Next == nil {
 		t.Fatalf("source page: %+v %v", got, err)
 	}
+	if calls := len(trace.Queries); calls > 2 {
+		t.Fatalf("summary with sources used %d reads, want at most 2", calls)
+	}
 	service := content.Service{Stats: store, Corpora: Store{Pool: traced}}
 	scope := corpus.Scope{Organization: "example", Corpora: []string{"*"}, Actions: []string{"content:read"}}
 	before := len(trace.Queries)
@@ -400,11 +403,11 @@ func TestCorpusStatsResumableBootstrap(t *testing.T) {
 	// Another adapter/process continues, rather than recounting from the start.
 	resumed := CorpusStatsStore{Pool: pool}
 
-	// Complete initialization between the header and rollup reads. A response
+	// Complete initialization between the summary and histogram reads. A response
 	// must keep its earlier snapshot, including partial flags and all series.
 	trace := &statsReadTrace{}
 	trace.OnStart = func(sql string) {
-		if !strings.Contains(sql, "FROM corpus_record_totals") {
+		if !strings.Contains(sql, "FROM corpus_record_hours WHERE") || !strings.Contains(sql, "GROUP BY 1") {
 			return
 		}
 		trace.OnStart = nil
