@@ -122,6 +122,8 @@ func packSpeakerBody(text string, timing, wordTiming []speakerSpan, groupWords b
 	numbers := make(map[string]int)
 	sourceOffset, speakerBytes := 0, 0
 	lastSpeaker := ""
+	havePrevious := false
+	previousEndMS := 0
 	for _, span := range timing {
 		label := text[span.start:span.end]
 		speaker := span.speaker
@@ -139,17 +141,21 @@ func packSpeakerBody(text string, timing, wordTiming []speakerSpan, groupWords b
 		}
 
 		gap := text[sourceOffset:span.start]
-		if speaker != lastSpeaker {
+		turn := speaker != lastSpeaker
+		pause := havePrevious && span.startMS >= previousEndMS &&
+			span.startMS-previousEndMS >= pauseParagraphMS
+		paragraph := turn || pause
+		if paragraph {
 			gap = strings.TrimRight(gap, " ")
 		}
 		var words []speakerSpan
 		words, wordTiming = takeContainedWords(wordTiming, sourceOffset, sourceOffset+len(gap))
 		timestamps = appendWordTimes(timestamps, words, text, "", body.Len()-sourceOffset)
 		body.WriteString(gap)
-		if speaker != lastSpeaker {
-			if body.Len() > 0 {
-				body.WriteByte('\n')
-			}
+		if paragraph && body.Len() > 0 {
+			body.WriteString("\n\n")
+		}
+		if turn {
 			if speaker != "" {
 				body.WriteString("Speaker ")
 				body.WriteString(strconv.Itoa(number))
@@ -157,6 +163,8 @@ func packSpeakerBody(text string, timing, wordTiming []speakerSpan, groupWords b
 			}
 			lastSpeaker = speaker
 		}
+		havePrevious = true
+		previousEndMS = span.endMS
 		if newSpeaker {
 			appearances = append(appearances, speakerAppearance{id: speaker, byteStart: body.Len()})
 		}

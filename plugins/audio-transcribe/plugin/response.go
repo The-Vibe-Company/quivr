@@ -138,11 +138,15 @@ func transcriptBody(text string, cfg config, result transcription, duration floa
 		}
 	}
 	timing := result.Words
+	words := len(result.Words) != 0
 	if len(timing) == 0 {
 		timing = result.Segments
 	}
+	if len(timing) != 0 {
+		text = paragraphText(text, timing, duration, words)
+	}
 	parts := packBody(text)
-	timestamps := alignTimestamps(parts, timing, duration, len(result.Words) != 0)
+	timestamps := alignTimestamps(parts, timing, duration, words)
 	return parts, timestampSegments(parts, timestamps, groupWords), nil
 }
 

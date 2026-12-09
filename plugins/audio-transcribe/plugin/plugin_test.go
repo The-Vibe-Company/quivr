@@ -254,13 +254,13 @@ func TestDiarization(t *testing.T) {
 		{name: "false", configField: `,"diarize":false`, provider: labeledSegments, body: legacyBody, segments: legacySegments},
 		{
 			name: "segments", configField: `,"diarize":true`, provider: labeledSegments, formValues: []string{"true"},
-			body:     "Speaker 1: 🌱 Café. Encore.\nSpeaker 2: Oui.\nSpeaker 1: Café.",
+			body:     "Speaker 1: 🌱 Café. Encore.\n\nSpeaker 2: Oui.\n\nSpeaker 1: Café.",
 			speakers: []string{"zed", "alpha"},
 			segments: []timestampSegment{
 				{"body-1", 11, 18, 0, 500, "🌱 Café.", "zed"},
 				{"body-1", 19, 26, 500, 1000, "Encore.", "zed"},
-				{"body-1", 38, 42, 1000, 1500, "Oui.", "alpha"},
-				{"body-1", 54, 59, 1500, 2000, "Café.", "zed"},
+				{"body-1", 39, 43, 1000, 1500, "Oui.", "alpha"},
+				{"body-1", 56, 61, 1500, 2000, "Café.", "zed"},
 			},
 		},
 		{
@@ -271,10 +271,10 @@ func TestDiarization(t *testing.T) {
 				         {"word":"ici","start":0.5,"end":1,"speaker":"b"},
 				         {"word":"Oui","start":1,"end":1.5,"speaker":"a"},
 				         {"word":"là","start":1.5,"end":2,"speaker":"a"}]}`,
-			body: "Speaker 1: Café ici.\nSpeaker 2: Oui là.", speakers: []string{"b", "a"},
+			body: "Speaker 1: Café ici.\n\nSpeaker 2: Oui là.", speakers: []string{"b", "a"},
 			segments: []timestampSegment{
 				{"body-1", 11, 19, 0, 1000, "Café ici", "b"},
-				{"body-1", 32, 38, 1000, 2000, "Oui là", "a"},
+				{"body-1", 33, 39, 1000, 2000, "Oui là", "a"},
 			},
 		},
 		{
@@ -284,10 +284,10 @@ func TestDiarization(t *testing.T) {
 				            {"text":"Ici.","start":1,"end":2}],
 				"words":[{"word":"Café","start":0,"end":1,"speaker":"ignored"},
 				         {"word":"Ici","start":1,"end":2,"speaker":"a"}]}`,
-			body: "Speaker 1: Café.\nSpeaker 2: Ici.", speakers: []string{"b", "a"},
+			body: "Speaker 1: Café.\n\nSpeaker 2: Ici.", speakers: []string{"b", "a"},
 			segments: []timestampSegment{
 				{"body-1", 11, 16, 0, 1000, "Café.", "b"},
-				{"body-1", 28, 31, 1000, 2000, "Ici", "a"},
+				{"body-1", 29, 32, 1000, 2000, "Ici", "a"},
 			},
 		},
 		{
@@ -474,7 +474,7 @@ func TestClampsQuantizedFinalWord(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := resp.Extensions[transcriptNamespace].Data["segments"].([]timestampSegment)
-			want := timestampSegment{"body-1", 9, 13, tc.wantStartMS, 18000, "café", ""}
+			want := timestampSegment{"body-1", 10, 14, tc.wantStartMS, 18000, "café", ""}
 			if len(got) != 2 || got[1] != want {
 				t.Fatalf("segments = %+v, want final %+v", got, want)
 			}
