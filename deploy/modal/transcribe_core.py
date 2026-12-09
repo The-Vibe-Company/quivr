@@ -2,10 +2,12 @@
 
 import hmac
 import json
+import math
 import re
 from dataclasses import dataclass
 from email.parser import BytesHeaderParser
 from email.policy import default
+from itertools import groupby
 from uuid import uuid4
 
 DEFAULT_APP_NAME = 'quivr-transcribe-research'
@@ -29,7 +31,7 @@ AUDIO_TYPES = {
 }
 FORM_FIELDS = {
     'model', 'response_format', 'timestamp_granularities[]', 'language',
-    'transcript_mode', 'temperature',
+    'transcript_mode', 'temperature', 'diarize',
 }
 
 
@@ -42,6 +44,7 @@ class Config:
     min_containers: int
     max_containers: int
     max_payload_bytes: int
+    diarize_enabled: bool
 
 
 def config_from_env(env):
@@ -61,12 +64,21 @@ def config_from_env(env):
     secret = env.get('TRANSCRIBE_SECRET_NAME', 'quivr-inference')
     if not secret.strip():
         raise ValueError('TRANSCRIBE_SECRET_NAME must be nonempty')
-    return Config(app_name, model, MODEL_REVISIONS[model], secret, minimum, maximum, limit)
+    diarize_enabled = env.get('TRANSCRIBE_DIARIZE_ENABLED', '1')
+    if diarize_enabled not in ('0', '1'):
+        raise ValueError('TRANSCRIBE_DIARIZE_ENABLED must be 0 or 1')
+    return Config(app_name, model, MODEL_REVISIONS[model], secret, minimum, maximum, limit,
+                  diarize_enabled == '1')
 
 
 def require_apache_license(license_id):
     if license_id != 'apache-2.0':
         raise ValueError('pinned model card must declare apache-2.0')
+
+
+def require_diarization_license(license_id):
+    if license_id != 'openmdw-1.1':
+        raise ValueError('pinned diarization model card must declare openmdw-1.1')
 
 
 class RequestError(ValueError):
@@ -155,6 +167,12 @@ def parse_upload(content_type, body, model):
     response_format = fields.setdefault('response_format', 'json')
     if response_format not in ('json', 'verbose_json', 'text'):
         raise RequestError(400, 'Unsupported response_format')
+    diarize_flag = fields.get('diarize', 'false')
+    if diarize_flag not in ('false', '0', 'true', '1'):
+        raise RequestError(400, 'diarize must be true, false, 1, or 0')
+    if diarize_flag in ('true', '1'):
+        fields['response_format'] = response_format = 'verbose_json'
+        fields.setdefault('timestamp_granularities[]', 'word')
     if 'timestamp_granularities[]' in fields and (
         fields['timestamp_granularities[]'] != 'word' or response_format != 'verbose_json'
     ):
@@ -186,20 +204,78 @@ def multipart_upload(fields, filename, mime, audio):
     return f'multipart/form-data; boundary={boundary}', b''.join(parts)
 
 
-def normalize_transcription(body, response_format):
+def parse_transcription(body):
     try:
         result = json.loads(body)
         if isinstance(result, dict) and isinstance(result.get('text'), str):
-            # vLLM returns a JSON object even for response_format=text.
-            if response_format == 'text':
-                return 'text/plain; charset=utf-8', result['text'].encode('utf-8')
-            return 'application/json', body
+            return result
     except ValueError:
         pass
     raise RequestError(502, 'Invalid response from transcription server')
 
 
-def create_app(api_key, config, upstream):
+def normalize_transcription(body, response_format):
+    result = parse_transcription(body)
+    # vLLM returns a JSON object even for response_format=text.
+    if response_format == 'text':
+        try:
+            return 'text/plain; charset=utf-8', result['text'].encode('utf-8')
+        except UnicodeEncodeError:
+            raise RequestError(502, 'Invalid response from transcription server') from None
+    return 'application/json', body
+
+
+def annotate_transcription(result, duration, turns):
+    words = result.get('words')
+    if words is None and not result['text'].strip():
+        words = []
+    if not isinstance(words, list) or (not words and result['text'].strip()):
+        raise RequestError(502, 'Transcription server did not return word timestamps')
+
+    annotated = []
+    for word in words:
+        try:
+            start, end = word['start'], word['end']
+            if not isinstance(word['word'], str) or not 0 <= start <= end or not math.isfinite(end):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise RequestError(502, 'Invalid word timestamps from transcription server') from None
+        end = min(end, duration)
+        annotated.append(dict(word, start=min(start, end), end=end, speaker=None))
+
+    pending = iter(sorted(turns))
+    following = next(pending, None)
+    active = []
+    for word in sorted(annotated, key=lambda word: word['start'] + word['end']):
+        start, end = word['start'], word['end']
+        midpoint = (start + end) / 2
+        # Include a turn ending at the clip boundary for a word clamped to that point.
+        active = [turn for turn in active if turn[1] > midpoint or turn[1] == midpoint == duration]
+        while following is not None and following[0] <= midpoint:
+            if following[1] > midpoint or following[1] == midpoint == duration:
+                active.append(following)
+            following = next(pending, None)
+        if active:
+            _, _, speaker = min(active, key=lambda turn: (
+                -(min(end, turn[1]) - max(start, turn[0])), turn[2],
+            ))
+            word['speaker'] = f'speaker_{speaker}'
+
+    speakers = list(dict.fromkeys(word['speaker'] for word in annotated if word['speaker'] is not None))
+    segments = []
+    for speaker, group in groupby(annotated, key=lambda word: word['speaker']):
+        group = list(group)
+        segments.append({
+            'id': len(segments),
+            'start': group[0]['start'],
+            'end': max(word['end'] for word in group),
+            'text': ' '.join(word['word'].strip() for word in group),
+            'speaker': speaker,
+        })
+    return dict(result, words=annotated, speakers=speakers, segments=segments)
+
+
+def create_app(api_key, config, upstream, diarize_audio=None):
     """Build an ASGI app using a transport that returns (status, content_type, bytes)."""
     if not re.fullmatch(r'[!-~]+', api_key):
         raise ValueError('INFERENCE_API_KEY must contain only visible ASCII characters')
@@ -239,12 +315,23 @@ def create_app(api_key, config, upstream):
                 if body is None:
                     return
                 fields, audio = parse_upload(headers.get(b'content-type', b''), body, config.model)
+                diarize = fields.pop('diarize', 'false') in ('true', '1')
+                if diarize and (not config.diarize_enabled or diarize_audio is None):
+                    raise RequestError(503, 'Speaker diarization is unavailable')
                 content_type, upload = multipart_upload(fields, *audio)
+                audio_bytes = audio[2] if diarize else None
                 del body, audio
                 status, _, response = await upstream(path, content_type, upload)
+                del upload
                 if status != 200:
                     raise RequestError(status if 400 <= status < 500 else 502, 'Transcription server rejected the request')
-                content_type, response = normalize_transcription(response, fields['response_format'])
+                if diarize:
+                    result = parse_transcription(response)
+                    duration, turns = await diarize_audio(audio_bytes)
+                    content_type = 'application/json'
+                    response = json.dumps(annotate_transcription(result, duration, turns)).encode()
+                else:
+                    content_type, response = normalize_transcription(response, fields['response_format'])
             else:
                 status, content_type, response = await upstream(path, None, None)
                 if status != 200:
