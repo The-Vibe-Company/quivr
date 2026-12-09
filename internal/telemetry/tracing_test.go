@@ -105,8 +105,8 @@ func TestOTLPConfigurationExportsAndFlushes(t *testing.T) {
 				t.Fatal("unsampled parent ignored")
 			}
 			unsampled.End()
-			counter := NewCounter("quivr_test_requests_total", "Test requests.", nil, nil)
-			counter.Add(7)
+			counter := NewCounter("quivr_test_requests_total", "Test requests.", []string{"result"}, []string{"success"}, []string{"failure"})
+			counter.Add(7, "success")
 			load := NewLoadMetrics()
 			load.RegisterRoutes("/items/{id}")
 			load.Begin("/items/{id}", "GET")(503, 2*time.Second)
@@ -149,7 +149,7 @@ func TestOTLPConfigurationExportsAndFlushes(t *testing.T) {
 			if count != 1 {
 				t.Fatalf("exported %d spans, want sampled child only", count)
 			}
-			metricFound, gaugeFound := false, false
+			metricFound, zeroCounterFound, gaugeFound := false, false, false
 			loadCount, loadDuration, activeGauge, admissionGauge, refusalCount := false, false, false, false, false
 			for _, request := range collector.metrics {
 				for _, resource := range request.ResourceMetrics {
@@ -184,7 +184,15 @@ func TestOTLPConfigurationExportsAndFlushes(t *testing.T) {
 							}
 							if m.Name == "quivr_test_requests_total" {
 								for _, p := range m.GetSum().DataPoints {
-									metricFound = metricFound || p.GetAsInt() == 7
+									attrs := p.GetAttributes()
+									if len(attrs) == 1 && attrs[0].Key == "result" {
+										switch attrs[0].Value.GetStringValue() {
+										case "success":
+											metricFound = metricFound || p.GetAsInt() == 7
+										case "failure":
+											zeroCounterFound = zeroCounterFound || p.GetAsInt() == 0
+										}
+									}
 								}
 							}
 						}
@@ -197,8 +205,8 @@ func TestOTLPConfigurationExportsAndFlushes(t *testing.T) {
 			if !gaugeFound {
 				t.Fatal("OTLP omitted gauge without Prometheus scrape")
 			}
-			if !metricFound {
-				t.Fatal("OTLP shutdown omitted meter observation")
+			if !metricFound || !zeroCounterFound {
+				t.Fatalf("OTLP counter missed expected series: observed=%t declared_zero=%t", metricFound, zeroCounterFound)
 			}
 		})
 	}

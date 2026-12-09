@@ -3,6 +3,7 @@ package telemetry_test
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,19 +25,42 @@ func TestCountersKeepOnlyDeclaredLabelValues(t *testing.T) {
 	var zero telemetry.Commands
 	zero.Accepted(telemetry.CommandRecord, 1) // the zero value ignores observations
 	text := render(func(b *strings.Builder) { c.Write(b) })
-	for _, want := range []string{
-		"# TYPE quivr_commands_accepted_total counter",
-		`quivr_commands_accepted_total{command="record"} 1`,
-		`quivr_commands_accepted_total{command="batch_entry"} 3`,
-		`quivr_commands_accepted_total{command="withdrawal"} 0`,
-		`quivr_commands_accepted_total{command="upload_confirm"} 0`,
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("missing %q in\n%s", want, text)
-		}
+	const want = `# HELP quivr_commands_accepted_total Durable commands the API accepted (202, or accepted batch entries), replays included.
+# TYPE quivr_commands_accepted_total counter
+quivr_commands_accepted_total{command="batch_entry"} 3
+quivr_commands_accepted_total{command="record"} 1
+quivr_commands_accepted_total{command="upload_confirm"} 0
+quivr_commands_accepted_total{command="withdrawal"} 0
+`
+	if text != want {
+		t.Fatalf("counter exposition:\n%s\nwant:\n%s", text, want)
 	}
-	if strings.Contains(text, "receipt_") {
-		t.Fatal("unbounded label value exposed", text)
+}
+
+func TestFamilyCountsConcurrentAddsWithinSeriesLimit(t *testing.T) {
+	f := telemetry.NewFamily("quivr_test_results_total", "Test results.", []string{"result"}, nil, 2)
+	f.Add(0, "skipped")
+
+	var work sync.WaitGroup
+	for range 8 {
+		work.Go(func() {
+			for range 100 {
+				f.Add(2, "accepted")
+			}
+		})
+	}
+	f.Write(&strings.Builder{})
+	work.Wait()
+
+	f.Add(1, "accepted", "") // wrong arity must never match a padded key
+	f.Add(1, "overflow")
+	const want = `# HELP quivr_test_results_total Test results.
+# TYPE quivr_test_results_total counter
+quivr_test_results_total{result="accepted"} 1600
+quivr_test_results_total{result="skipped"} 0
+`
+	if text := render(func(b *strings.Builder) { f.Write(b) }); text != want {
+		t.Fatalf("bounded counter exposition:\n%s\nwant:\n%s", text, want)
 	}
 }
 
@@ -106,5 +130,8 @@ func TestLoadMetricsRetainRegisteredRoutesBeyondSDKDefaultLimit(t *testing.T) {
 	text := render(func(b *strings.Builder) { m.Write(b) })
 	if !strings.Contains(text, `quivr_http_requests_total{route="/example/404",method="GET",status_class="5xx"} 1`) {
 		t.Fatal("registered route lost beyond 2,000 SDK points")
+	}
+	if !strings.Contains(text, `quivr_http_request_duration_seconds_count{route="/example/404",method="GET"} 5`) {
+		t.Fatal("registered route histogram lost its observations")
 	}
 }
