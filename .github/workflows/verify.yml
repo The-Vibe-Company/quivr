@@ -37,7 +37,7 @@ jobs:
       base: ${{ steps.resolve.outputs.base }}
       groups: ${{ steps.select.outputs.groups }}
       parts: ${{ steps.select.outputs.parts }}
-      images: ${{ steps.select.outputs.images }}
+      image-batches: ${{ steps.select.outputs.image-batches }}
       has-parts: ${{ steps.select.outputs.has-parts }}
       has-images: ${{ steps.select.outputs.has-images }}
       has-release-inputs: ${{ steps.select.outputs.has-release-inputs }}
@@ -560,11 +560,12 @@ jobs:
     - image-inventory
     - release-inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       GRYPE_DB_AUTO_UPDATE: false
       GRYPE_DB_VALIDATE_AGE: true
       COSIGN_PASSWORD: ''
+      SYFT_CHECK_FOR_APP_UPDATE: false
     services:
       registry:
         image: registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
@@ -572,7 +573,7 @@ jobs:
         - 5000:5000
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.paths-filter.outputs.images) }}
+      matrix: ${{ fromJSON(needs.paths-filter.outputs.image-batches) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -583,64 +584,27 @@ jobs:
       with:
         artifact-id: ${{ needs.release-inputs.outputs.artifact-id }}
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-    - name: Build the release runtime without publishing
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-      with:
-        context: .
-        file: ${{ matrix.file }}
-        target: ${{ matrix.target }}
-        platforms: linux/amd64
-        # The engine and Go plugin images prove the bundled modules and tokenizers work without build networking.
-        network: ${{ (matrix.target == 'go-plugin' || matrix.target == 'core-ingest' || matrix.target == 'multimodal-embed' || matrix.file == 'deploy/images/quivr.Dockerfile') && 'none' || '' }}
-        add-hosts: ${{ matrix.cached_inputs && 'proxy.golang.org:127.0.0.1,sum.golang.org:127.0.0.1,huggingface.co:127.0.0.1' || '' }}
-        build-contexts: ${{ matrix.cached_inputs && format('release-inputs={0}/release-inputs', runner.temp) || '' }}
-        load: true
-        tags: quivr-scan:local
-        build-args: |
-          VERSION=dev
-          REVISION=${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
-          PLUGIN=${{ matrix.plugin }}
-          QUIVR_INPUTS=${{ matrix.cached_inputs && 'offline' || 'online' }}
-        labels: |
-          org.opencontainers.image.version=dev
-          org.opencontainers.image.revision=${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
-        # Keep cache space for the engine and hosted core; only main exports their final layers.
-        cache-from: ${{ matrix.plugin == '' && (matrix.component == '' || matrix.component == 'core')
-          && format('type=gha,scope=scan-{0}', matrix.component || 'engine') || '' }}
-        cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
-          && matrix.plugin == '' && (matrix.component == '' || matrix.component == 'core')
-          && format('type=gha,mode=min,scope=scan-{0}', matrix.component || 'engine') || '' }}
-    - name: Check hosted image token packing offline
-      if: matrix.plugin == 'multimodal-embed'
-      env:
-        REVISION: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
-      run: python3 scripts/image_smoke.py quivr-scan:local --plugin multimodal-embed --plugin-id multimodal.embed --version dev --revision "$REVISION" --tokenizer "$RUNNER_TEMP/release-inputs/tokenizers/tokenizer.json"
+      id: buildx
     - uses: ./.github/actions/grype-database-restore
       with:
         artifact-id: ${{ needs.image-inventory.outputs.artifact-id }}
-    - name: Inventory the image in the local registry
+    - name: Build, scan and attest each image
+      # JavaScript actions inherit the runtime credentials needed by the Buildx gha cache.
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
       env:
-        SYFT_CHECK_FOR_APP_UPDATE: false
-      run: |
-        docker tag quivr-scan:local localhost:5000/quivr-check:local
-        docker push localhost:5000/quivr-check:local
-        image=$(docker inspect --format '{{json .RepoDigests}}' localhost:5000/quivr-check:local | jq -r '.[] | select(startswith("localhost:5000/quivr-check@sha256:"))')
-        echo "IMAGE=$image" >> "$GITHUB_ENV"
-        syft "registry:$image" --output spdx-json=sbom.spdx.json
-    - name: Reject critical vulnerabilities with an available fix
-      run: bash scripts/scan_image.sh "registry:$IMAGE"
-    - name: Sign, attest and verify without publishing packages
-      timeout-minutes: 5
-      run: |
-        timeout --kill-after=5s 15s cosign generate-key-pair --timeout 10s --output-key-prefix "$RUNNER_TEMP/image-check"
-        bash scripts/sign_image.sh "$IMAGE" sbom.spdx.json "$RUNNER_TEMP/image-check.key" "$RUNNER_TEMP/image-check.pub"
+        SCAN_IMAGES: ${{ toJSON(matrix.images) }}
+        BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+        REVISION: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
+        EXPORT_SCAN_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      with:
+        script: await exec.exec('python3', ['-u', 'scripts/scan_image_batch.py'])
     - name: Pack bounded failure evidence
       if: failure()
-      run: python3 scripts/ci_artifacts.py .scratch vulnerabilities.json scan-report.txt --output "${{ runner.temp }}/failure.tar.gz"
+      run: python3 scripts/ci_artifacts.py .scratch/image-scans --output "${{ runner.temp }}/failure.tar.gz"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       if: failure()
       with:
-        name: failure-image-${{ matrix.component || matrix.plugin || 'engine' }}
+        name: failure-image-batch-${{ matrix.batch }}
         path: ${{ runner.temp }}/failure.tar.gz
         if-no-files-found: ignore
         retention-days: 3

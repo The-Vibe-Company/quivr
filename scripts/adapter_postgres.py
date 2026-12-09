@@ -53,6 +53,14 @@ class Project:
                 self.compose('up', '-d', '--wait', '--wait-timeout', '120', 'postgres')
             self.compose('exec', '-T', 'postgres', 'psql', '-U', 'quivr', '-d', 'quivr',
                          input=smoke, text=True)
+        # The deployment pins synchronous_commit on the command line. The
+        # disposable login's default overrides it, including in cloned databases.
+        self.compose('exec', '-T', 'postgres', 'psql', '-U', 'quivr', '-d', 'quivr',
+                     '-v', 'ON_ERROR_STOP=1',
+                     '-c', "ALTER SYSTEM SET synchronous_commit = 'off'",
+                     '-c', "ALTER SYSTEM SET wal_writer_delay = '200ms'",
+                     '-c', "ALTER ROLE quivr SET synchronous_commit = 'off'",
+                     '-c', 'SELECT pg_reload_conf()')
         address = self.compose('port', 'postgres', '5432', capture_output=True, text=True).stdout.strip()
         config = self.directory / 'config.json'
         config.write_text(json.dumps({'database_url': f'postgres://quivr:{self.password}@{address}/quivr?sslmode=disable'}))
@@ -61,6 +69,10 @@ class Project:
 
     def test(self, config, args):
         """Run the suite, streaming its output to the terminal and adapter-postgres.log."""
+        parallel_flags = {'-parallel', '--parallel', '-test.parallel', '--test.parallel'}
+        if not any(arg.partition('=')[0] in parallel_flags for arg in args):
+            # Leave CPU and I/O capacity for PostgreSQL on shared CI runners.
+            args = ['-parallel=3', *args]
         # QUIVR_ADAPTER_POSTGRES_ONLY lets the tests that also need the tokenizer, TEI or S3 skip.
         env = {**os.environ, 'QUIVR_ADAPTER_CONFIG': str(config), 'QUIVR_ADAPTER_POSTGRES_ONLY': '1'}
         with (self.directory / 'adapter-postgres.log').open('w') as log:

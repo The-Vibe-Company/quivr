@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.24.1](https://github.com/The-Vibe-Company/quivr/compare/v2.24.0...v2.24.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ci:** grant pull-requests read permission to release-images verification ([#4396](https://github.com/The-Vibe-Company/quivr/issues/4396)) ([c4fd56d](https://github.com/The-Vibe-Company/quivr/commit/c4fd56d77c0c7ec2b27714cdd5866c53b3d04b73))
+
+
+### Performance Improvements
+
+* **postgres:** parallelize adapter tests with database templates ([#4394](https://github.com/The-Vibe-Company/quivr/issues/4394)) ([39f1aa0](https://github.com/The-Vibe-Company/quivr/commit/39f1aa0bf89804e1874fa28860f84016a80611b3))
+
 ## [2.24.0](https://github.com/The-Vibe-Company/quivr/compare/v2.23.5...v2.24.0) (2026-12-09)
 
 

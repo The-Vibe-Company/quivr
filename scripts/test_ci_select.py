@@ -12,6 +12,7 @@ from unittest import mock
 import yaml
 
 import ci_select
+import scan_image_batch
 
 
 class Selection(unittest.TestCase):
@@ -228,8 +229,31 @@ class Selection(unittest.TestCase):
                 self.assertEqual(json.loads(values['parts'])['part'], ['core', 'monitoring', 'plugins', 'connectors', 'demo'])
                 for flag in ci_select.SELECTION_FLAGS:
                     self.assertEqual(values[flag], 'true', flag)
-                images = json.loads(values['images'])['include']
-                self.assertEqual(images, ci_select.catalog()[2])
+                batches = json.loads(values['image-batches'])['include']
+                sizes = [len(batch['images']) for batch in batches]
+                self.assertEqual(sorted(sizes), [6, 6, 6, 7])
+                self.assertCountEqual([image for batch in batches for image in batch['images']], ci_select.catalog()[2])
+                for batch in batches:
+                    self.assertEqual(batch['cached_inputs'], any(image['cached_inputs'] for image in batch['images']))
+
+    def test_scoped_pr_puts_one_or_two_images_in_one_batch(self):
+        for path, expected, cached in [
+            ('quivr-search/src/App.tsx', ['web'], False),
+            ('plugins/rss/connector.go', ['rss', 'core'], True),
+        ]:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / 'outputs'
+                env = {'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_OUTPUT': str(output)}
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(ci_select, 'changed_paths', return_value=[path]), \
+                        mock.patch('sys.argv', ['ci_select.py']), mock.patch('sys.stdout'):
+                    self.assertEqual(ci_select.main(), 0)
+                values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+                self.assertEqual(values['has-images'], 'true')
+                self.assertEqual(values['has-release-inputs'], str(cached).lower())
+                batch, = json.loads(values['image-batches'])['include']
+                self.assertCountEqual([image.get('component', image['plugin']) for image in batch['images']], expected)
+                self.assertEqual(batch['cached_inputs'], cached)
 
     def test_single_machine_gets_release_inputs_without_scans(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -269,9 +293,12 @@ class Aggregation(unittest.TestCase):
                 self.assertEqual(result.returncode, expected)
         needs['paths-filter']['outputs']['has-images'] = 'false'
         for flag, job in [('run_single_machine', 'single-machine'), ('run_adapter_postgres', 'adapter-postgres'),
-                          ('has-release-inputs', 'release-inputs')]:
+                          ('has-release-inputs', 'release-inputs'), ('vulnerabilities', 'vulnerabilities'),
+                          ('has-images', 'image-vulnerabilities')]:
             needs['paths-filter']['outputs'][flag] = 'true'
-            for state, expected in [('skipped', 1), ('failure', 1), ('success', 0)]:
+            if flag == 'has-images':
+                needs['image-inventory']['result'] = 'success'
+            for state, expected in [('skipped', 1), ('failure', 1), ('cancelled', 1), ('success', 0)]:
                 with self.subTest(selected=job, state=state):
                     needs[job]['result'] = state
                     result = subprocess.run(['python3', str(ci_select.ROOT / 'scripts/ci_select.py'),
@@ -280,6 +307,42 @@ class Aggregation(unittest.TestCase):
                     self.assertEqual(result.returncode, expected)
             needs['paths-filter']['outputs'][flag] = 'false'
             needs[job]['result'] = 'skipped'
+
+
+class ImageBatch(unittest.TestCase):
+    def test_grype_failure_keeps_image_evidence_and_checks_later_images(self):
+        images = [image for image in ci_select.catalog()[2] if image.get('component') in {'web', 'postgres'}]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            summary = root / 'summary'
+            env = {'SCAN_IMAGES': json.dumps(images), 'BUILDX_BUILDER': 'builder', 'REVISION': 'sha',
+                   'RUNNER_TEMP': folder, 'EXPORT_SCAN_CACHE': 'false', 'GITHUB_STEP_SUMMARY': str(summary)}
+            attestations = []
+            removed = []
+
+            def docker_inspect(command):
+                return json.dumps([command[-1].removesuffix(':local') + '@sha256:' + 'a' * 64]).encode()
+
+            def run(command, **kwargs):
+                if command[:3] == ['docker', 'image', 'rm']:
+                    removed.append(command[-1])
+                if command[0] == 'bash' and command[1].name == 'scan_image.sh' and '/quivr-web@' in command[2]:
+                    (kwargs['cwd'] / 'scan-report.txt').write_text('Critical fixed findings')
+                    raise subprocess.CalledProcessError(1, command)
+                if command[0] == 'timeout' and 'bash' in command:
+                    attestations.append(command[5])
+
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(scan_image_batch, 'ROOT', root), \
+                    mock.patch.object(subprocess, 'run', side_effect=run), \
+                    mock.patch.object(subprocess, 'check_output', side_effect=docker_inspect), \
+                    mock.patch('sys.stdout', new_callable=io.StringIO) as log, mock.patch('sys.stderr'):
+                self.assertEqual(scan_image_batch.main(), 1)
+            self.assertIn('Scan failed for web', log.getvalue())
+            self.assertIn('| web | Failed |', summary.read_text())
+            self.assertIn('| postgres | Passed |', summary.read_text())
+            self.assertTrue((root / '.scratch/image-scans/quivr-web/scan-report.txt').is_file())
+            self.assertEqual(attestations, ['localhost:5000/quivr-postgres@sha256:' + 'a' * 64])
+            self.assertEqual(removed, ['localhost:5000/quivr-web:local', 'localhost:5000/quivr-postgres:local'])
 
 
 class Workflow(unittest.TestCase):
@@ -367,8 +430,9 @@ class Workflow(unittest.TestCase):
                                      'event': {'pull_request': {'number': 42}}}, 'inputs': inputs}
                 self.assertEqual(evaluate(checkout_ref, context), expected)
 
-        build = next(step['with'] for step in workflow['jobs']['image-vulnerabilities']['steps']
-                     if step.get('uses', '').startswith('docker/build-push-action@'))
+        scan = next(step for step in workflow['jobs']['image-vulnerabilities']['steps']
+                    if step.get('name') == 'Build, scan and attest each image')
+        images = {image.get('component', image['plugin']): image for image in ci_select.catalog()[2]}
         for event, ref, exports in [
             ('push', 'refs/heads/main', True),
             ('push', 'refs/heads/topic', False),
@@ -376,13 +440,20 @@ class Workflow(unittest.TestCase):
             ('release', 'refs/tags/v2.0.0', False),
             ('workflow_dispatch', 'refs/heads/main', False),
         ]:
-            for matrix, scope in [({'plugin': ''}, 'engine'), ({'plugin': '', 'component': 'core'}, 'core'),
-                                  ({'plugin': 'rss'}, ''), ({'plugin': '', 'component': 'web'}, '')]:
-                with self.subTest(cache_event=event, ref=ref, matrix=matrix):
-                    context = {'github': {'event_name': event, 'ref': ref}, 'matrix': matrix}
-                    self.assertEqual(evaluate(build['cache-from'], context), f'type=gha,scope=scan-{scope}' if scope else '')
-                    self.assertEqual(evaluate(build['cache-to'], context),
-                                     f'type=gha,mode=min,scope=scan-{scope}' if exports and scope else '')
+            context = {'github': {'event_name': event, 'ref': ref}}
+            export_cache = evaluate(scan['env']['EXPORT_SCAN_CACHE'], context)
+            self.assertEqual(export_cache, exports)
+            for name, image in images.items():
+                with self.subTest(cache_event=event, ref=ref, image=name):
+                    command = scan_image_batch.build_command(image, 'builder', 'local', 'sha', '/inputs', export_cache)
+                    scope = {'': 'engine', 'core': 'core'}.get(name)
+                    for flag, expected in [
+                        ('--cache-from', f'type=gha,scope=scan-{scope}' if scope else None),
+                        ('--cache-to', f'type=gha,mode=min,scope=scan-{scope}' if exports and scope else None),
+                    ]:
+                        self.assertEqual(command.count(flag), int(expected is not None))
+                        if expected is not None:
+                            self.assertEqual(command[command.index(flag) + 1], expected)
 
         migration_command = next(step['run'] for step in workflow['jobs']['migration-compatibility']['steps']
                                  if step.get('run', '').startswith('make migration-compatibility'))
@@ -566,11 +637,8 @@ class Workflow(unittest.TestCase):
 
         # image-vulnerabilities uses the resolved checkout ref for REVISION build-arg, OCI label, and smoke check.
         scan_steps = verify['jobs']['image-vulnerabilities']['steps']
-        build = next(s for s in scan_steps if s.get('uses', '').startswith('docker/build-push-action@'))
-        self.assertIn(f'REVISION={expected_ref}', build['with']['build-args'])
-        self.assertIn(f'org.opencontainers.image.revision={expected_ref}', build['with']['labels'])
-        smoke = next(s for s in scan_steps if s.get('name') == 'Check hosted image token packing offline')
-        self.assertEqual(smoke['env']['REVISION'], expected_ref)
+        scan = next(s for s in scan_steps if s.get('name') == 'Build, scan and attest each image')
+        self.assertEqual(scan['env']['REVISION'], expected_ref)
 
         # Publish advances the rolling `stable` branch only for the newest stable release, fast-forward only.
         publish_steps = release['jobs']['publish']['steps']
