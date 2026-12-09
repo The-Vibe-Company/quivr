@@ -3038,8 +3038,25 @@ test("part content proxy forwards one byte range of an original as 206 and audio
   ]) assert.equal((await upload(type, bytes)).status, status, `${type} ${bytes.subarray(0, 12).toString("hex")}`);
   assert.equal(records.length, 6);
 
-  // Past 25 MB the upload is refused before it reaches the engine.
-  const large = await upload("audio/wav", Buffer.concat([wav, Buffer.alloc(25 * 1024 * 1024)]));
-  assert.equal(large.status, 413);
+  // Past 25 MB the upload is refused on its declared length, before its body
+  // is read or the engine is asked: only the head is sent here.
+  const refused = await new Promise((resolve, reject) => {
+    const { hostname, port } = new URL(base);
+    const request = http.request({
+      hostname,
+      port,
+      method: "POST",
+      path: "/demo/uploads/audio?idempotency_key=audio-key-0002",
+      headers: { Origin: base, "Content-Type": "audio/wav", "Content-Length": String(25 * 1024 * 1024 + 1) },
+    }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+      request.destroy();
+    });
+    request.on("error", (error) => (error.code === "ECONNRESET" ? undefined : reject(error)));
+    request.setTimeout(10_000, () => request.destroy(new Error("no answer to an oversized upload")));
+    request.write(wav);
+  });
+  assert.equal(refused, 413);
   assert.equal(records.length, 6);
 });
