@@ -107,6 +107,7 @@ func (r itemRow) attachDisplay(c *content.Candidate) {
 }
 
 const (
+	inlineDisplayRowLimit  = 200
 	displayReadBatch       = 128
 	displayReadConcurrency = 4
 )
@@ -121,7 +122,7 @@ func (s *Store) searchRankedPassages(ctx context.Context, collection string, bra
 	if branch.groupBy != "" && branch.groupCount > 0 {
 		expectedRows = min(depth, branch.groupCount)
 	}
-	if expectedRows <= displayReadBatch {
+	if expectedRows <= inlineDisplayRowLimit {
 		// All callers rank ItemKeywordsProjected passages, whose required
 		// schema includes passageText and versionId. Display fields are additive.
 		fields := s.cachedDisplayFields(collection)
