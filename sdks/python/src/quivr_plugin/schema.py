@@ -14,26 +14,89 @@ from referencing.jsonschema import DRAFT202012
 _BASE = "https://quivr.invalid/contracts/"
 _VECTOR_ELEMENT_TYPES = frozenset((float, int))
 _VECTOR_SENTINEL = [0.0]
+_MAX_VECTOR_LENGTH = 4096
+_MAX_FLOAT32 = 3.4028234663852886e38
+_INGESTION_RESPONSE_SCHEMAS = frozenset((
+    "ingestion-segment-and-embed-response.schema.json",
+    "ingestion-embed-query-response.schema.json",
+))
 
 
-def _is_valid_vector(vector: Any) -> bool:
-    """Fast-path check for JSON Schema vector arrays (1..4096 finite numbers, no bools)."""
+def _is_valid_vector(vector: Any, *, dimensions: int | None = None, float32: bool = False) -> bool:
+    """Fast-path check for JSON Schema vector arrays of finite numbers, never bools.
+
+    Passing ``dimensions`` requires that exact length instead of the schema's
+    1..4096 default. ``float32`` also enforces the Plugin Protocol's finite
+    32-bit range. The C-level sum/map passes keep 768-float checks native.
+    """
     if type(vector) is not list:
         return False
     length = len(vector)
-    if length < 1 or length > 4096:
+    if dimensions is None:
+        if length < 1 or length > _MAX_VECTOR_LENGTH:
+            return False
+    elif length != dimensions:
         return False
     if not set(map(type, vector)).issubset(_VECTOR_ELEMENT_TYPES):
         return False
     try:
-        if math.isfinite(sum(vector)):
-            return True
+        finite = math.isfinite(sum(vector))
     except (TypeError, OverflowError):
-        pass
-    try:
-        return all(map(math.isfinite, vector))
-    except (TypeError, OverflowError):
-        return False
+        finite = False
+    if not finite:
+        # A finite sum can overflow if large finite values add up, so fall
+        # back to checking each element before rejecting the vector.
+        try:
+            if not all(map(math.isfinite, vector)):
+                return False
+        except (TypeError, OverflowError):
+            return False
+    if float32:
+        try:
+            return max(map(abs, vector)) <= _MAX_FLOAT32
+        except (TypeError, OverflowError, ValueError):
+            return False
+    return True
+
+
+def _elide_valid_ingestion_vectors(document: Any) -> Any:
+    """Return a shallow view of an ingestion response with valid numeric vectors replaced by [0.0].
+
+    Invalid vectors are left untouched so jsonschema reports the exact schema error and pointer.
+    """
+    if not isinstance(document, dict):
+        return document
+    out: dict[str, Any] | None = None
+
+    segments = document.get("segments")
+    if isinstance(segments, list):
+        new_segments: list[Any] | None = None
+        for i, segment in enumerate(segments):
+            if not isinstance(segment, dict):
+                continue
+            vectors = segment.get("vectors")
+            if not isinstance(vectors, dict):
+                continue
+            new_vectors: dict[str, Any] | None = None
+            for space, vector in vectors.items():
+                if type(vector) is list and len(vector) > 1 and _is_valid_vector(vector):
+                    if new_vectors is None:
+                        new_vectors = dict(vectors)
+                    new_vectors[space] = _VECTOR_SENTINEL
+            if new_vectors is not None:
+                if new_segments is None:
+                    new_segments = list(segments)
+                new_segments[i] = {**segment, "vectors": new_vectors}
+        if new_segments is not None:
+            out = {**document, "segments": new_segments}
+
+    vector = document.get("vector")
+    if type(vector) is list and len(vector) > 1 and _is_valid_vector(vector):
+        if out is None:
+            out = dict(document)
+        out["vector"] = _VECTOR_SENTINEL
+
+    return document if out is None else out
 
 
 def _elide_valid_subscription_vectors(document: Any) -> Any:
@@ -151,8 +214,13 @@ def protocol_errors(schema_file: str, value: Any) -> list[str]:
     such as "normalizer-request.schema.json"."""
     validator = _validator(schema_file)
     if schema_file == "subscription-request.schema.json":
-        if next(validator.iter_errors(_elide_valid_subscription_vectors(value)), None) is None:
-            return []
+        candidate = _elide_valid_subscription_vectors(value)
+    elif schema_file in _INGESTION_RESPONSE_SCHEMAS:
+        candidate = _elide_valid_ingestion_vectors(value)
+    else:
+        candidate = value
+    if candidate is not value and next(validator.iter_errors(candidate), None) is None:
+        return []
     return _format(validator.iter_errors(value))
 
 
