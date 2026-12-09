@@ -56,3 +56,34 @@ test("the active plugins relay keeps ids, versions and roles, and caches", async
   now = 40000;
   assert.deepEqual(await read(), { status: 200, data: { items: [] } });
 });
+
+test("a core 5xx becomes one clean retryable error and is not replayed from the cache", async () => {
+  let now = 0;
+  let calls = 0;
+  let answer = {
+    status: 500,
+    data: { code: "internal", message: "upstream detail that must not leak" },
+  };
+  const read = activePlugins({
+    upstream: async () => {
+      calls++;
+      return answer;
+    },
+    clock: () => now,
+  });
+  const failed = await read();
+  assert.equal(failed.status, 503);
+  assert.equal(failed.data.code, "demo_unavailable");
+  assert.equal(failed.data.retryable, true);
+  assert.ok(!JSON.stringify(failed).includes("upstream detail"));
+  // Still inside the 10 s window: a failed read is asked again, not replayed.
+  now = 1000;
+  assert.equal((await read()).status, 503);
+  assert.equal(calls, 2, "a transient failure is never cached");
+  // The core recovers, and a 200 with no body still reads as no plugins.
+  answer = { status: 200 };
+  now = 2000;
+  const recovered = await read();
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(recovered.data.items, []);
+});

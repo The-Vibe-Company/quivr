@@ -496,14 +496,24 @@ export function createAdmin({
 
   async function rollup(kind, window, limit) {
     const path = `/v0/admin/stats/${kind}?window=${window}${limit ? `&limit=${limit}` : ""}`;
+    const now = clock();
+    // Drop what has expired so the cache keeps one entry per path in use, not
+    // every path ever read.
+    for (const [key, entry] of rollups)
+      if (now - entry.at >= statsMs) rollups.delete(key);
     const cached = rollups.get(path);
-    if (cached && clock() - cached.at < statsMs) return cached.response;
+    if (cached && now - cached.at < statsMs) return cached.response;
     const pending = upstream(path);
-    rollups.set(path, { at: clock(), response: pending });
+    rollups.set(path, { at: now, response: pending });
     try {
-      return await pending;
+      const response = await pending;
+      // A transient core failure is never replayed from the cache; the next
+      // read asks again.
+      if (response.status >= 500 && rollups.get(path)?.response === pending)
+        rollups.delete(path);
+      return response;
     } catch (error) {
-      rollups.delete(path);
+      if (rollups.get(path)?.response === pending) rollups.delete(path);
       throw error;
     }
   }
@@ -585,9 +595,29 @@ export function createAdmin({
     return back;
   }
 
+  function drop(res) {
+    clients.delete(res);
+    watching();
+  }
+  // A destroyed stream is dropped instead of written to, so a browser that
+  // left without a close event cannot stay in the set forever.
+  function write(res, frame) {
+    if (res.destroyed || res.writableEnded) {
+      drop(res);
+      return false;
+    }
+    try {
+      res.write(frame);
+      return true;
+    } catch {
+      drop(res);
+      return false;
+    }
+  }
   function broadcast(event, data) {
+    if (!clients.size) return;
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of clients) res.write(frame);
+    for (const res of [...clients]) write(res, frame);
   }
   async function page(cursor) {
     const query = new URLSearchParams({ limit: String(PAGE) });
@@ -687,6 +717,7 @@ export function createAdmin({
         ),
       );
     }, DEBOUNCE_MS);
+    debounce.unref?.();
   }
   function setLive(value) {
     if (live === value) return;
@@ -709,17 +740,28 @@ export function createAdmin({
     return started;
   }
   // The corpus is no longer read: its browsers reconnect to the view of the
-  // corpus read now.
+  // corpus read now. Release the feed watcher and timers so a replaced view
+  // leaves nothing behind.
   function close() {
-    for (const res of clients) res.end();
+    for (const res of [...clients]) res.end();
     clients.clear();
+    if (debounce) {
+      clearTimeout(debounce);
+      debounce = undefined;
+    }
+    if (tick) {
+      clearInterval(tick);
+      tick = undefined;
+    }
+    unfollow?.();
+    unfollow = undefined;
     watching();
   }
   function watching() {
     if (clients.size && !tick) {
       tick = setInterval(() => {
         schedule();
-        for (const res of clients) res.write(": keepalive\n\n");
+        for (const res of [...clients]) write(res, ": keepalive\n\n");
       }, SAFETY_MS);
       tick.unref?.();
     } else if (!clients.size && tick) {
@@ -752,10 +794,10 @@ export function createAdmin({
       );
       clients.add(res);
       watching();
-      req.on("close", () => {
-        clients.delete(res);
-        watching();
-      });
+      const leave = () => drop(res);
+      req.on("close", leave);
+      res.on("error", leave);
+      res.on("close", leave);
     },
     // Verify the deployment key holds observability:read (reuses the cached rollup read).
     async authorize() {
@@ -785,6 +827,8 @@ export function createAdmin({
           : undefined,
       );
       if (response.status === 403) throw unavailable(403);
+      // A core failure is a clean structured error, not its raw 5xx body.
+      if (response.status >= 500) throw unavailable(response.status);
       return response;
     },
     // The documents stored, in all and per local day of the browser's time
@@ -870,7 +914,8 @@ export function createAdmin({
         `/v0/admin/documents/${encodeURIComponent(versionID)}/timeline`,
       );
       if (response.status === 403) throw unavailable(403);
-      if (response.status >= 500) return response;
+      // A core failure is a clean structured error, not its raw 5xx body.
+      if (response.status >= 500) throw unavailable(response.status);
       if (
         response.status !== 200 ||
         response.data.document?.corpus_id !== corpus

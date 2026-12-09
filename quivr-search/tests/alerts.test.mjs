@@ -712,3 +712,246 @@ test("the list is read once while the demo corpus has not changed, and again onc
   assert.equal(after.data.items[0].match_count, 1);
   assert.deepEqual(after.data.matched, { r1: [id] });
 });
+
+test("the saved-query version cache is bounded and rereads an evicted version", async () => {
+  const reads = [];
+  const subs = new Map();
+  const queries = new Map();
+  for (let i = 0; i < 3; i++) {
+    queries.set(`sqv${i}`, {
+      saved_query_id: `sq${i}`,
+      version_id: `sqv${i}`,
+      definition: {
+        corpus_ids: ["demo"],
+        expression: { kind: "keywords", match: { term: `t${i}` } },
+      },
+    });
+    subs.set(`sub${i}`, {
+      subscription_id: `sub${i}`,
+      name: `Alert ${i}`,
+      enabled: true,
+      deleted: false,
+      owner: "owner",
+      current_version: {
+        saved_query_id: `sq${i}`,
+        saved_query_version_id: `sqv${i}`,
+      },
+    });
+  }
+  const upstream = async (path) => {
+    const url = new URL(path, "http://core");
+    const version = url.pathname.match(
+      /^\/v0\/saved-queries\/\w+\/versions\/(\w+)$/,
+    );
+    if (version) {
+      reads.push(version[1]);
+      return queries.has(version[1])
+        ? { status: 200, data: queries.get(version[1]) }
+        : { status: 404, data: { code: "not_found" } };
+    }
+    const sub = url.pathname.match(/^\/v0\/subscriptions\/(\w+)$/);
+    if (sub) return { status: 200, data: subs.get(sub[1]) };
+    if (url.pathname === "/v0/matches")
+      return { status: 200, data: { items: [] } };
+    return { status: 404, data: { code: "not_found" } };
+  };
+  const route = alertRoutes({
+    upstream,
+    records: createRecordReads(),
+    jsonBody: async () => ({}),
+    fail: (status, message) => Object.assign(new Error(message), { status }),
+    evaluator: "alerts@0.4.0",
+    owner: "owner",
+    registry: {
+      ids: () => [...subs.keys()],
+      add: async () => {},
+      remove: async () => {},
+      created: () => undefined,
+    },
+    queriesMax: 2,
+  });
+  for (const id of ["sub0", "sub1", "sub2", "sub0", "sub1"]) {
+    assert.equal(
+      (await route({ method: "GET" }, `/demo/alerts/${id}`, "demo")).status,
+      200,
+      id,
+    );
+  }
+  const count = (id) => reads.filter((read) => read === id).length;
+  assert.deepEqual(
+    { sqv0: count("sqv0"), sqv1: count("sqv1"), sqv2: count("sqv2") },
+    { sqv0: 2, sqv1: 2, sqv2: 1 },
+    "a cache of two keeps the newest versions and rereads the ones it evicted",
+  );
+});
+
+// A round gate: every core read queued before the next tick resolves together.
+// A sequential pair of reads needs two rounds; a paired read needs one.
+function roundGate() {
+  let queue = [];
+  let scheduled = false;
+  let rounds = 0;
+  return {
+    get rounds() {
+      return rounds;
+    },
+    wait() {
+      return new Promise((resolve) => {
+        queue.push(resolve);
+        if (scheduled) return;
+        scheduled = true;
+        setImmediate(() => {
+          scheduled = false;
+          const batch = queue;
+          queue = [];
+          if (!batch.length) return;
+          rounds++;
+          for (const done of batch) done();
+        });
+      });
+    },
+  };
+}
+
+test("a Record and its Version fall back read together, halving the sequential rounds", async () => {
+  const TOTAL = 8;
+  const PARALLEL = 6;
+  const matches = Array.from({ length: TOTAL }, (_, i) => ({
+    match_id: `m${i}`,
+    subscription_id: "sub0",
+    record_id: `r${i}`,
+    record_version_id: `r${i}v`,
+    evidence: { details: { terms: [] } },
+  }));
+  const gate = roundGate();
+  let active = 0;
+  let peak = 0;
+  const read = async (answer) => {
+    active++;
+    peak = Math.max(peak, active);
+    await gate.wait();
+    active--;
+    return answer;
+  };
+  const upstream = async (path) => {
+    const url = new URL(path, "http://core");
+    if (url.pathname === "/v0/records/lookup")
+      return { status: 405, data: { code: "unsupported" } };
+    if (url.pathname === "/v0/subscriptions/sub0")
+      return {
+        status: 200,
+        data: {
+          subscription_id: "sub0",
+          name: "Alert",
+          enabled: true,
+          deleted: false,
+          owner: "owner",
+          current_version: {
+            saved_query_id: "sq0",
+            saved_query_version_id: "sqv0",
+          },
+        },
+      };
+    if (url.pathname === "/v0/saved-queries/sq0/versions/sqv0")
+      return {
+        status: 200,
+        data: {
+          saved_query_id: "sq0",
+          version_id: "sqv0",
+          definition: {
+            corpus_ids: ["demo"],
+            expression: { kind: "keywords", match: { term: "x" } },
+          },
+        },
+      };
+    if (url.pathname === "/v0/matches")
+      return { status: 200, data: { items: matches } };
+    const version = url.pathname.match(
+      /^\/v0\/records\/(\w+)\/versions\/(\w+)$/,
+    );
+    if (version)
+      return read({
+        status: 200,
+        data: {
+          record_id: version[1],
+          version_id: version[2],
+          manifest: { parts: [] },
+        },
+      });
+    const record = url.pathname.match(/^\/v0\/records\/(\w+)$/);
+    if (record)
+      return read({
+        status: 200,
+        data: {
+          record_id: record[1],
+          source: { corpus_id: "demo", namespace: "wire" },
+          withdrawn: false,
+        },
+      });
+    return { status: 404, data: { code: "not_found" } };
+  };
+  const route = alertRoutes({
+    upstream,
+    records: createRecordReads(),
+    jsonBody: async () => ({}),
+    fail: (status, message) => Object.assign(new Error(message), { status }),
+    evaluator: "alerts@0.4.0",
+    owner: "owner",
+    registry: {
+      ids: () => [],
+      add: async () => {},
+      remove: async () => {},
+      created: () => undefined,
+    },
+  });
+  const result = await route(
+    { method: "GET" },
+    "/demo/alerts/sub0",
+    "demo",
+  );
+  assert.equal(result.status, 200);
+  assert.equal(result.data.matches.length, TOTAL);
+  assert.ok(peak >= 2, `record and version read together (peak ${peak})`);
+  assert.ok(
+    peak <= 2 * PARALLEL,
+    `at most two reads per worker (peak ${peak})`,
+  );
+  // The fallback never read a Record then waited for its Version: the same
+  // work needed two rounds per batch, so the paired read halves the rounds.
+  const sequential = 2 * Math.ceil(TOTAL / PARALLEL);
+  assert.equal(
+    gate.rounds,
+    Math.ceil(TOTAL / PARALLEL),
+    `paired reads need ${Math.ceil(TOTAL / PARALLEL)} rounds, not ${sequential}`,
+  );
+});
+
+test("a core 5xx on an alerts read is one clean structured error", async () => {
+  const route = alertRoutes({
+    records: createRecordReads(),
+    upstream: async (path) =>
+      path.startsWith("/v0/subscriptions")
+        ? {
+            status: 500,
+            data: { code: "internal", message: "upstream detail" },
+          }
+        : { status: 404, data: { code: "not_found" } },
+    jsonBody: async () => ({}),
+    fail: (status, message) => Object.assign(new Error(message), { status }),
+    evaluator: "alerts@0.4.0",
+    owner: "owner",
+    registry: {
+      ids: () => [],
+      add: async () => {},
+      remove: async () => {},
+      created: () => undefined,
+    },
+  });
+  for (const path of ["/demo/alerts/sub0", "/demo/alerts"]) {
+    const result = await route({ method: "GET" }, path, "demo");
+    assert.equal(result.status, 503, path);
+    assert.equal(result.data.code, "demo_unavailable", path);
+    assert.equal(result.data.retryable, true, path);
+    assert.ok(!JSON.stringify(result).includes("upstream detail"), path);
+  }
+});
