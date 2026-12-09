@@ -1,5 +1,45 @@
 # Changelog
 
+## [2.24.2](https://github.com/The-Vibe-Company/quivr/compare/v2.24.1...v2.24.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ci:** extend Azurite startup timeout ([#4412](https://github.com/The-Vibe-Company/quivr/issues/4412)) ([4c46c7f](https://github.com/The-Vibe-Company/quivr/commit/4c46c7f244923c111096869f591f826e7e1a571a))
+* **perf:** harden preview, work pin, and image batching ([#4428](https://github.com/The-Vibe-Company/quivr/issues/4428)) ([0a8ed47](https://github.com/The-Vibe-Company/quivr/commit/0a8ed474e8c8a27b9773aed6447e03c49487781b))
+
+
+### Performance Improvements
+
+* **alerts:** pool classifier HTTP connections ([#4424](https://github.com/The-Vibe-Company/quivr/issues/4424)) ([3a6ec8e](https://github.com/The-Vibe-Company/quivr/commit/3a6ec8ef59299d6e1441b822e8e55b42d33d79af))
+* **audio-transcribe:** reduce multipart and transcript allocations ([#4423](https://github.com/The-Vibe-Company/quivr/issues/4423)) ([8b4f003](https://github.com/The-Vibe-Company/quivr/commit/8b4f0037d693917e7957c2b6b29ec48c9374f7f8))
+* **audio:** isolate 10 Hz playback clock from TranscriptPanel, prefetch transcript on hover ([#4406](https://github.com/The-Vibe-Company/quivr/issues/4406)) ([5001354](https://github.com/The-Vibe-Company/quivr/commit/5001354a51be4a635a97384e984f3cfbe47e2be3))
+* **azureblob:** streamline SAS signing and object reads ([#4421](https://github.com/The-Vibe-Company/quivr/issues/4421)) ([bb79993](https://github.com/The-Vibe-Company/quivr/commit/bb79993ec5946456597c5d0bf38eec872e0f8c85))
+* **bff:** coalesce and cache image previews behind engine revalidation ([#4413](https://github.com/The-Vibe-Company/quivr/issues/4413)) ([b7c7a00](https://github.com/The-Vibe-Company/quivr/commit/b7c7a006faaeb1ec611e9febea0cb94df20ea7f9))
+* **ci:** batch image vulnerability scans ([#4395](https://github.com/The-Vibe-Company/quivr/issues/4395)) ([339f652](https://github.com/The-Vibe-Company/quivr/commit/339f65225fde76b6818f902bea88eb20c647f0dc))
+* **ci:** tune ephemeral postgres and bound parallelism in adapter-postgres ([#4400](https://github.com/The-Vibe-Company/quivr/issues/4400)) ([e741c5c](https://github.com/The-Vibe-Company/quivr/commit/e741c5c406a91e4285d98db047219432ce827bf6))
+* **demo:** batch alert reads and cache search profiles and logo ownership ([#4403](https://github.com/The-Vibe-Company/quivr/issues/4403)) ([7b591f9](https://github.com/The-Vibe-Company/quivr/commit/7b591f9d03cb4e6d4efe0635823f7dd975f76d6f))
+* **demo:** parallelize Playwright verification ([#4398](https://github.com/The-Vibe-Company/quivr/issues/4398)) ([9bcb9e0](https://github.com/The-Vibe-Company/quivr/commit/9bcb9e0aee1a17e2fc31ef97849621751b361638))
+* **explorer:** drop live facet counts and refinement storms from the sidebar ([#4404](https://github.com/The-Vibe-Company/quivr/issues/4404)) ([e693de2](https://github.com/The-Vibe-Company/quivr/commit/e693de2d3ab4c853c3802f12e34aff310d076016))
+* **httpapi:** reduce search and part content allocations ([#4407](https://github.com/The-Vibe-Company/quivr/issues/4407)) ([bf849ab](https://github.com/The-Vibe-Company/quivr/commit/bf849abdff9ad605e4ea307d1bcd9fb73d2048ae))
+* **ingestion:** batch pinned progress and reuse publication routes ([#4425](https://github.com/The-Vibe-Company/quivr/issues/4425)) ([4e029b6](https://github.com/The-Vibe-Company/quivr/commit/4e029b6f4bc7ef470a943f4e0aecd700adf8e053))
+* **ingestion:** batch work pins and reuse owner bindings ([#4422](https://github.com/The-Vibe-Company/quivr/issues/4422)) ([6be8835](https://github.com/The-Vibe-Company/quivr/commit/6be883525121b1761ae8ee5932e07da79a45a4ff))
+* **multimodal-embed:** batch queued images and reuse crop scratch ([#4416](https://github.com/The-Vibe-Company/quivr/issues/4416)) ([5ad9d20](https://github.com/The-Vibe-Company/quivr/commit/5ad9d20f4d3fb95b9685ab8f607e02602eabae93))
+* **newsroom-retrieve:** reduce surrogate and rerank request allocations ([#4418](https://github.com/The-Vibe-Company/quivr/issues/4418)) ([333b131](https://github.com/The-Vibe-Company/quivr/commit/333b13161c0ed27a52fb8fec4bcc7792477ec39b))
+* **postgres:** reduce facet and corpus summary round trips ([#4414](https://github.com/The-Vibe-Company/quivr/issues/4414)) ([a939172](https://github.com/The-Vibe-Company/quivr/commit/a9391727c9e0381f98827b819e0331d9d62e6baa))
+* **postgres:** reduce hydration round trips ([#4405](https://github.com/The-Vibe-Company/quivr/issues/4405)) ([bb023fe](https://github.com/The-Vibe-Company/quivr/commit/bb023feac886df1a5984816ce14993e67720ba41))
+* **postgres:** skip compacted metadata reads in fallback hydration ([#4426](https://github.com/The-Vibe-Company/quivr/issues/4426)) ([e008a24](https://github.com/The-Vibe-Company/quivr/commit/e008a241c65038d31f9c1622f1aefc74fea424c1))
+* **retrieval:** overlap lead and thumbnail attachment ([#4409](https://github.com/The-Vibe-Company/quivr/issues/4409)) ([06a3454](https://github.com/The-Vibe-Company/quivr/commit/06a3454f16a44d6c7b2d52e74a6e98a30552e53d))
+* **retrieval:** shard progressive reranks and reduce fusion allocations ([#4401](https://github.com/The-Vibe-Company/quivr/issues/4401)) ([2c066c8](https://github.com/The-Vibe-Company/quivr/commit/2c066c8faa3086e5d752bb728101a48ff42a4d5c))
+* **s3:** trim storage hot path allocations ([#4420](https://github.com/The-Vibe-Company/quivr/issues/4420)) ([8648b3f](https://github.com/The-Vibe-Company/quivr/commit/8648b3f9f31d513579bca2d14ddedfef19dfc895))
+* **weaviate:** batch document replay verification ([#4410](https://github.com/The-Vibe-Company/quivr/issues/4410)) ([998b47a](https://github.com/The-Vibe-Company/quivr/commit/998b47aada24fb1f7ae22a733075af0fbbfe1cf7))
+* **weaviate:** inline bounded grouped display reads ([#4402](https://github.com/The-Vibe-Company/quivr/issues/4402)) ([4b90aff](https://github.com/The-Vibe-Company/quivr/commit/4b90aff4a4fd0896bc7c43f19cff7eb64572f556))
+* **weaviate:** inline display for 200 ranked rows ([#4415](https://github.com/The-Vibe-Company/quivr/issues/4415)) ([b9c927b](https://github.com/The-Vibe-Company/quivr/commit/b9c927b298d3095b3b71fc954af26fa1243754b5))
+* **web:** decouple SourceLogo from SourceList and lazy-split AdminView sub-tabs (-32.5% Admin JS gzip) ([#4417](https://github.com/The-Vibe-Company/quivr/issues/4417)) ([9b9de24](https://github.com/The-Vibe-Company/quivr/commit/9b9de24ea458e21e6fcb95ab86095cd496f51cf3))
+* **web:** native image listing, parallel SWR totals and compact photo search in images.mjs ([#4427](https://github.com/The-Vibe-Company/quivr/issues/4427)) ([1657366](https://github.com/The-Vibe-Company/quivr/commit/1657366ec0e4adab2285bb8ad5814347b7c29a23))
+* **web:** split dashboard.css into per-tab lazy stylesheets (-41% initial CSS gzip) ([#4411](https://github.com/The-Vibe-Company/quivr/issues/4411)) ([ce47602](https://github.com/The-Vibe-Company/quivr/commit/ce47602f62d52a6ffe3d10bec154eade11743297))
+* **web:** unblock facet concurrency, cold Explorer waterfall and feed clock ([#4419](https://github.com/The-Vibe-Company/quivr/issues/4419)) ([62ea179](https://github.com/The-Vibe-Company/quivr/commit/62ea179b169a4442c23904cfb5a47b8e36242d26))
+
 ## [2.24.1](https://github.com/The-Vibe-Company/quivr/compare/v2.24.0...v2.24.1) (2026-12-09)
 
 
