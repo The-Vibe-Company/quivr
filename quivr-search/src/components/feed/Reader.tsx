@@ -7,12 +7,13 @@ import {
   SearchIcon,
 } from "../RailIcons";
 import { SourceLogo } from "./SourceLogo";
-import { fetchDocument, search, tokenize } from "../../lib/search";
+import { search, tokenize } from "../../lib/search";
+import { loadVersion, peekVersion } from "../../lib/recordCache";
+import type { Part, VersionDetail } from "../../lib/explore";
 import { fetchAlert, type Alert, type CaughtArticle } from "../../lib/alerts";
 import { diffWords, summarize, type Change } from "../../lib/diff";
 import { HAND_NAMESPACE, type FeedItem } from "../../lib/feed";
 import { hhmm, longTime } from "../../lib/format";
-import type { DocumentDetail } from "../../types";
 import type { Doc } from "../../App";
 import { Highlight } from "../Highlight";
 import { LoadingState, Notice } from "../ui";
@@ -20,6 +21,9 @@ import { displayName } from "../../lib/sourceNames";
 
 const NEIGHBOURS = 3;
 const SEED_CHARS = 400;
+// "Sur le même sujet" waits for the reader to rest on an article: ↑ ↓
+// browsing through the feed sends no search for the articles passed by.
+const NEIGHBOURS_DEBOUNCE_MS = 250;
 
 const sourceLabel = (namespace?: string) =>
   !namespace
@@ -38,9 +42,10 @@ function host(link: string) {
 }
 
 /** The title and text parts of a Version, as the reader shows them. */
-function readable(detail: DocumentDetail | null, fallback?: string) {
+type TextPart = Part & { content: { kind: "text"; text: string } };
+function readable(detail: VersionDetail | null, fallback?: string) {
   const parts = (detail?.manifest.parts || []).filter(
-    (part) => part.content.kind === "text" && part.role !== "source_html",
+    (part): part is TextPart => part.content.kind === "text" && part.role !== "source_html",
   );
   const titlePart = parts.find((part) => part.role === "title");
   const texts = parts.filter((part) => part !== titlePart);
@@ -118,8 +123,16 @@ export function Reader({
   onOpen: (record: string, version: string) => void;
   onSimilar: (text: string) => void;
 }) {
-  const [detail, setDetail] = useState<DocumentDetail | null>(null);
-  const [previous, setPrevious] = useState<DocumentDetail | null>(null);
+  // A Version read in the last minute, here or in the Explorer, shows at
+  // once, without a loading state; a Version never changes.
+  const [detail, setDetail] = useState<VersionDetail | null>(
+    () => peekVersion(doc.record, doc.version) ?? null,
+  );
+  // A corrected article: the Version it replaced, to show what changed.
+  const previousId = item?.previous_version_id;
+  const [previous, setPrevious] = useState<VersionDetail | null>(() =>
+    previousId ? (peekVersion(doc.record, previousId) ?? null) : null,
+  );
   const [view, setView] = useState<"current" | "changes" | "previous">(
     "current",
   );
@@ -143,29 +156,39 @@ export function Reader({
     return () => document.removeEventListener("mousedown", outside);
   }, [onClose]);
 
+  // Through the shared cache: an article read again, or one the Explorer
+  // already loaded, costs no request. The cache keeps one request per
+  // Version in flight and keeps its answer for the next reader; a reader
+  // gone ignores it.
   useEffect(() => {
-    const controller = new AbortController();
+    let current = true;
     setError("");
-    fetchDocument(doc.record, doc.version, controller.signal)
-      .then(setDetail)
+    loadVersion(doc.record, doc.version)
+      .then((value) => {
+        if (current) setDetail(value);
+      })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(e.message);
+        if (current) setError(e.message);
       });
-    return () => controller.abort();
+    return () => {
+      current = false;
+    };
   }, [doc.record, doc.version, attempt]);
 
-  // A corrected article: the Version it replaced, to show what changed.
-  const previousId = item?.previous_version_id;
   useEffect(() => {
-    setPrevious(null);
+    setPrevious(previousId ? (peekVersion(doc.record, previousId) ?? null) : null);
     setView("current");
     if (!previousId) return;
-    const controller = new AbortController();
-    fetchDocument(doc.record, previousId, controller.signal)
-      .then(setPrevious)
+    let current = true;
+    loadVersion(doc.record, previousId)
+      .then((value) => {
+        if (current) setPrevious(value);
+      })
       // Without the earlier text, the notice only says when it changed.
       .catch(() => {});
-    return () => controller.abort();
+    return () => {
+      current = false;
+    };
   }, [doc.record, previousId]);
 
   // What each alert found in this article (its words, or its score).
@@ -217,36 +240,44 @@ export function Reader({
         SEED_CHARS,
       )
     : "";
+  // By value: the debounce restarts only when the corpora change, not with
+  // every render of the feed behind the reader.
+  const corpusKey = [corpus].flat().join(",");
   useEffect(() => {
     if (!seed) return;
     const controller = new AbortController();
-    search(seed, "semantic", corpus, controller.signal, 12)
-      .then((data) => {
-        const seen = new Set([doc.record]);
-        const found = [];
-        for (const r of data.items) {
-          if (seen.has(r.record_id)) continue;
-          seen.add(r.record_id);
-          const known = feedById.get(r.record_id);
-          const at = known?.received_at || known?.published_at;
-          found.push({
-            record_id: r.record_id,
-            version_id: known?.version_id || r.version_id,
-            namespace: known?.namespace,
-            title: known?.title || r.excerpt.text.slice(0, 110),
-            meta: [sourceLabel(known?.namespace), at && longTime(at)]
-              .filter(Boolean)
-              .join(" · "),
-          });
-          if (found.length >= NEIGHBOURS) break;
-        }
-        setNeighbours(found);
-      })
-      // Semantic search may still be preparing: the section stays hidden.
-      .catch(() => setNeighbours([]));
-    return () => controller.abort();
+    const timer = setTimeout(() => {
+      search(seed, "semantic", corpusKey ? corpusKey.split(",") : [], controller.signal, 12)
+        .then((data) => {
+          const seen = new Set([doc.record]);
+          const found = [];
+          for (const r of data.items) {
+            if (seen.has(r.record_id)) continue;
+            seen.add(r.record_id);
+            const known = feedById.get(r.record_id);
+            const at = known?.received_at || known?.published_at;
+            found.push({
+              record_id: r.record_id,
+              version_id: known?.version_id || r.version_id,
+              namespace: known?.namespace,
+              title: known?.title || r.excerpt.text.slice(0, 110),
+              meta: [sourceLabel(known?.namespace), at && longTime(at)]
+                .filter(Boolean)
+                .join(" · "),
+            });
+            if (found.length >= NEIGHBOURS) break;
+          }
+          setNeighbours(found);
+        })
+        // Semantic search may still be preparing: the section stays hidden.
+        .catch(() => setNeighbours([]));
+    }, NEIGHBOURS_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
     // feedById changes with every arrival; the neighbours need not follow.
-  }, [seed, corpus, doc.record]);
+  }, [seed, corpusKey, doc.record]);
 
   // Focused in the next frame's work rather than in the click's, which would
   // lay the page out twice (THE-1056).
