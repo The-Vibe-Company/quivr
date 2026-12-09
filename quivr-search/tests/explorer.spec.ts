@@ -136,13 +136,13 @@ test("l’Explorer a son onglet après le Fil, s’ouvre sur Tous, passe d’un 
   await expect(nav.getByRole("link", { name: "Images" })).toHaveCount(0);
   await expect(page.getByRole("list", { name: "Derniers éléments" }).locator(".row")).toHaveCount(8);
 
-  // Opened, the Explorer reads every corpus, the search ready, the
+  // Opened, the Explorer reads every corpus ("*"), the search ready, the
   // timeline folded and not counted.
   const asked = askedFacets(page);
   answer(engine.ws.articles.map((a) => a.record_id), { fields: [] });
   let next = listed(page);
   await nav.getByRole("link", { name: "Explorer" }).click();
-  expect((await next).get("corpora")).toBe("demo,wires");
+  expect((await next).get("corpora")).toBe("*");
   await expect(nav.getByRole("link", { name: "Explorer" })).toHaveAttribute("aria-current", "page");
   expect(new URL(page.url()).search).toBe("?view=explorer");
   await expect(headlines(page).first()).toHaveText("Orages : la grêle frappe les vergers de la vallée");
@@ -207,7 +207,7 @@ test("l’Explorer a son onglet après le Fil, s’ouvre sur Tous, passe d’un 
   answer(["rec_wcup"], { ...WIRE_FACETS, total: 1 }, [{ corpus_id: "demo", fields: ["desk"] }]);
   next = listed(page);
   await corpus(page, "Tous").click();
-  expect((await next).get("corpora")).toBe("demo,wires");
+  expect((await next).get("corpora")).toBe("*");
   await expect(page).not.toHaveURL(/corpora=/);
   await expect(page).toHaveURL(/view=explorer/);
   await expect(page.getByRole("note")).toHaveText("Le corpus « Espace démo » est exclu : il n’a pas le champ « Desk ».");

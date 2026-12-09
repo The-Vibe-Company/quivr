@@ -92,6 +92,10 @@ const when = (item: FeedItem) => item.received_at || item.published_at || "";
 /** "il y a 12 min" within the hour, then "13:42" today and "12 sept." before. */
 const rowTime = (value: string, now: number) =>
   now - Date.parse(value) < 3600000 ? longTime(value, now) : shortTime(value, now);
+const rowTimeOf = (item: FeedItem, now: number) => {
+  const at = item.received_at || item.published_at;
+  return at ? rowTime(at, now) : "";
+};
 
 export function FeedPage({
   corpus,
@@ -673,7 +677,7 @@ export function FeedPage({
       item={item}
       hit={hit}
       terms={terms}
-      now={now}
+      time={rowTimeOf(item, now)}
       logo={logoOf.get(item.namespace)}
       source={item.namespace && sourceName(item.namespace)}
       corpusName={
@@ -1203,7 +1207,8 @@ type RowProps = {
   item: FeedItem;
   hit?: Hit;
   terms: string[];
-  now: number;
+  /** Its age as shown: the 30 s clock redraws only the rows whose age it changes. */
+  time: string;
   logo?: string;
   /** The source's name as shown, so a renamed source renders again. */
   source: string;
@@ -1236,7 +1241,7 @@ function FeedRowView({
   item,
   hit,
   terms,
-  now,
+  time,
   logo,
   source,
   corpusName,
@@ -1310,7 +1315,7 @@ function FeedRowView({
                 formatAbsolute(at)
               }
             >
-              {rowTime(at, now)}
+              {time}
             </time>
           ) : (
             <span className="row-when" title="Déjà présent avant l’ouverture du fil">

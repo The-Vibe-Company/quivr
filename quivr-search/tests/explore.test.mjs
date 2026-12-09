@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createExplorer, createHistory, READ_TIMEOUT_MS, SEARCH_TIMEOUT_MS } from "../explore.mjs";
+import { corporaPicker } from "../views.mjs";
 
 // How the Explorer counts a date (THE-1184): the step of its histogram and
 // the filters each count keeps, against a fake engine that answers each
@@ -2564,4 +2565,28 @@ test("Explorer describes a diarized recording with its speaker count, and an und
   const byId = Object.fromEntries(page.items.map((item) => [item.record_id, item.audio]));
   assert.deepEqual(byId.rec_duo, { part_key: "audio", media_type: "audio/wav", segments: 6, speakers: 3 });
   assert.deepEqual(byId.rec_solo, { part_key: "audio", media_type: "audio/wav", segments: 1 });
+});
+
+// "Tous" (?corpora=*) lets a cold Explorer list and count before the browser
+// has read the corpora: the facade names every corpus it reads, and those
+// ids pass the picker's own checks.
+test("Explorer resolves ?corpora=* to every readable corpus through the picker", async () => {
+  let readable = ["corpus_a", "corpus_b"];
+  const described = [];
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      const id = path.match(/^\/v0\/corpora\/([^/?]+)$/)?.[1];
+      if (id) described.push(id);
+      return { status: 200, data: { items: [], name: id || "Example corpus", buckets: [] } };
+    },
+    readable: async () => readable,
+    picked: corporaPicker({ readable: async () => readable, demo: () => "corpus_a" }),
+    demo: () => "corpus_a",
+  });
+  await explorer.page(new URLSearchParams({ corpora: "*" }));
+  assert.deepEqual(described.sort(), ["corpus_a", "corpus_b"]);
+  // More corpora than a request may name are refused as when named one by one.
+  readable = Array.from({ length: 17 }, (_, i) => `corpus_${i}`);
+  await assert.rejects(explorer.page(new URLSearchParams({ corpora: "*" })), (error) => error.status === 403);
+  await assert.rejects(explorer.page(new URLSearchParams({ corpora: "*,corpus_a" })), (error) => error.status === 403);
 });

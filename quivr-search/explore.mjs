@@ -695,7 +695,19 @@ function coalesce(inFlight, key, signal, timeout, run) {
   return awaitWaiter(entry, signal, timeout);
 }
 
-export function createExplorer({ upstream, readable, picked, demo, history, facetAccuracy, records: recordReads = createRecordReads() }) {
+/** ?corpora=* asks for "Tous": every corpus the demo reads. */
+export const ALL_CORPORA = "*";
+
+export function createExplorer({ upstream, readable, picked: pickedOf, demo, history, facetAccuracy, records: recordReads = createRecordReads() }) {
+  // "Tous" is resolved here, from the corpora the demo reads, so a cold
+  // Explorer lists and counts at once instead of reading the corpora first.
+  // The ids it resolves to pass the same checks as ids a browser names.
+  async function picked(params) {
+    if (params.get("corpora") !== ALL_CORPORA) return pickedOf(params);
+    const every = new URLSearchParams(params);
+    every.set("corpora", (await readable()).join(","));
+    return pickedOf(every);
+  }
   // What a facet request without ?accuracy= asks for. Exact unless the
   // deployment opts into fast counts (QUIVR_DEMO_FACET_ACCURACY).
   const defaultAccuracy = facetAccuracy === "fast" ? "fast" : "exact";

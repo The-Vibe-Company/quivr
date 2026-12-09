@@ -26,6 +26,9 @@ const DAY_PAGE = 40;
 const MAX_BOUNDS = 15;
 const COUNT_CONCURRENCY = 4;
 const COUNT_TTL_MS = 60000;
+// Past the minute, the counts last read still answer at once, while they are
+// counted again behind, for this long; then a request waits for a recount.
+const COUNT_STALE_MS = 10 * 60000;
 const MAX_COUNTS = 100;
 // What the engine accepts as a bound: RFC 3339 with an offset.
 const RFC3339 =
@@ -493,6 +496,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
   }
   async function resync() {
     index?.invalidate();
+    counts.clear();
     await sync();
     broadcast("reset", {});
     notify("reset");
@@ -594,6 +598,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
      */
     stop() {
       stopped = true;
+      counts.clear();
       following?.abort();
       setLive(false);
       broadcast("stopped");
@@ -670,15 +675,38 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
       const key = bounds.join(",");
       const now = Date.now();
       for (const [cached, entry] of counts)
-        if (now - entry.at >= COUNT_TTL_MS) counts.delete(cached);
+        if (now - entry.at >= COUNT_STALE_MS) counts.delete(cached);
+      const recount = () => {
+        const entry = { at: Date.now(), answer: countRanges(bounds) };
+        entry.answer.then(
+          () => (entry.settled = true),
+          () => {},
+        );
+        return entry;
+      };
       let entry = counts.get(key);
       if (!entry) {
-        entry = { at: now, answer: countRanges(bounds) };
+        entry = recount();
         counts.set(key, entry);
         if (counts.size > MAX_COUNTS) counts.delete(counts.keys().next().value);
-        entry.answer.catch(() => {
-          if (counts.get(key) === entry) counts.delete(key);
+        const first = entry;
+        first.answer.catch(() => {
+          if (counts.get(key) === first) counts.delete(key);
         });
+      } else if (entry.settled && !entry.next && now - entry.at >= COUNT_TTL_MS) {
+        // Stale: answered as last counted, and counted again once, behind.
+        // A recount the engine refuses drops them, so they are not served again.
+        const stale = entry;
+        const next = recount();
+        stale.next = next;
+        next.answer.then(
+          () => {
+            if (counts.get(key) === stale) counts.set(key, next);
+          },
+          () => {
+            if (counts.get(key) === stale) counts.delete(key);
+          },
+        );
       }
       return entry.answer;
     },

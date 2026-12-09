@@ -96,7 +96,7 @@ test("sur Tous, la galerie dit sans alerte quels corpus n’ont pas d’images",
   engine.explorer.excluded = [{ corpus_id: "demo", fields: [], reason: "modality_filter_unavailable" }];
   const next = listed(page);
   await page.goto("/?view=explorer&modality=image");
-  expect((await next).get("corpora")).toBe("demo,wires");
+  expect((await next).get("corpora")).toBe("*");
   await expect(cards(page)).toHaveCount(3);
   await expect(page.getByRole("note")).toHaveText("Sans image ici : « Espace démo ».");
   await expect(page.getByRole("alert")).toHaveCount(0);

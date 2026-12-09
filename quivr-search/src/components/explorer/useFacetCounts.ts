@@ -111,8 +111,11 @@ export function useFacetCounts({
 }) {
   const cache = useRef(new Map<string, Cached>());
   const errors = useRef(new Map<string, string>());
-  // Requests under way, by scope key, and the reads waiting for a slot.
+  // Requests under way, by scope key, and the reads waiting for a slot. A
+  // batch maps each of its fields to its one controller: `running` holds the
+  // requests themselves, so a batch of three fields takes one slot, not three.
   const inflight = useRef(new Map<string, AbortController>());
+  const running = useRef(new Set<AbortController>());
   const queue = useRef<Scope[]>([]);
   // The last values shown per field, for the corpora shown, while new ones load.
   const shown = useRef(new Map<string, FieldCount>());
@@ -142,7 +145,7 @@ export function useFacetCounts({
   };
 
   const pump = useCallback(() => {
-    while (inflight.current.size < AT_ONCE && queue.current.length) {
+    while (running.current.size < AT_ONCE && queue.current.length) {
       const first = queue.current.shift()!;
       const batch = [first];
       if (first.shared) {
@@ -154,6 +157,7 @@ export function useFacetCounts({
         }
       }
       const controller = new AbortController();
+      running.current.add(controller);
       for (const s of batch) inflight.current.set(s.key, controller);
       const read =
         batch.length === 1
@@ -178,8 +182,9 @@ export function useFacetCounts({
           if (controller.signal.aborted) return;
           if (e instanceof APIError && e.status === 401) {
             // Signed out: every read stops and nothing read stays.
-            for (const c of inflight.current.values()) c.abort();
+            for (const c of running.current) c.abort();
             inflight.current.clear();
+            running.current.clear();
             queue.current = [];
             cache.current.clear();
             errors.current.clear();
@@ -192,6 +197,7 @@ export function useFacetCounts({
           for (const s of batch) errors.current.set(s.key, message);
         })
         .finally(() => {
+          running.current.delete(controller);
           for (const s of batch) if (inflight.current.get(s.key) === controller) inflight.current.delete(s.key);
           if (!controller.signal.aborted) {
             bump();
@@ -211,7 +217,10 @@ export function useFacetCounts({
       if (wanted.has(key)) continue;
       // A batch still serving a wanted field keeps going.
       const shared = [...inflight.current].some(([k, c]) => c === controller && wanted.has(k));
-      if (!shared) controller.abort();
+      if (!shared) {
+        controller.abort();
+        running.current.delete(controller);
+      }
       inflight.current.delete(key);
     }
     for (const s of scopes) {
@@ -226,10 +235,12 @@ export function useFacetCounts({
   // Leaving the view, or disabled: reads under way stop, stored values stay.
   useEffect(() => {
     if (!enabled) return;
-    const running = inflight.current;
+    const keys = inflight.current;
+    const requests = running.current;
     return () => {
-      for (const c of running.values()) c.abort();
-      running.clear();
+      for (const c of requests) c.abort();
+      keys.clear();
+      requests.clear();
       queue.current = [];
     };
   }, [enabled]);
