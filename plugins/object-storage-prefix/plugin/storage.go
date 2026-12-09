@@ -35,15 +35,30 @@ type storage struct {
 	cfg       prefixConfig
 }
 
-func newStorage(c prefixConfig, credential quivrplugin.Credential) (*storage, error) {
-	var secret struct {
-		AccessKeyID     string `json:"access_key_id"`
-		SecretAccessKey string `json:"secret_access_key"`
-		SessionToken    string `json:"session_token"`
-	}
+type storageSecret struct {
+	AccessKeyID     string `json:"access_key_id"`
+	SecretAccessKey string `json:"secret_access_key"`
+	SessionToken    string `json:"session_token"`
+}
+
+func decodeStorageSecret(credential quivrplugin.Credential) (storageSecret, error) {
+	var secret storageSecret
 	if credential.Decode(&secret) != nil || secret.AccessKeyID == "" || secret.SecretAccessKey == "" {
-		return nil, quivrplugin.AccessError("missing_credential", "deposit object-storage credentials")
+		return secret, quivrplugin.AccessError("missing_credential", "deposit object-storage credentials")
 	}
+	return secret, nil
+}
+
+func newStorage(c prefixConfig, credential quivrplugin.Credential) (*storage, error) {
+	secret, err := decodeStorageSecret(credential)
+	if err != nil {
+		return nil, err
+	}
+	tr, client := newStorageClients(c, secret)
+	return &storage{client: client, cfg: c, transport: tr}, nil
+}
+
+func newStorageClients(c prefixConfig, secret storageSecret) (*http.Transport, *s3.Client) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 30 * time.Second
 	tr.MaxIdleConnsPerHost = 32
@@ -60,7 +75,7 @@ func newStorage(c prefixConfig, credential quivrplugin.Credential) (*storage, er
 			o.UsePathStyle = true
 		}
 	})
-	return &storage{client: client, cfg: c, transport: tr}, nil
+	return tr, client
 }
 
 // Never expose SDK errors: they may include endpoints, signed requests or keys.
@@ -249,14 +264,51 @@ func (s *storage) read(ctx context.Context, key, etag string, maxBytes int64) ([
 	if etag != "" {
 		gotETag = etag
 	}
-	data, err := io.ReadAll(io.LimitReader(p.Body, maxBytes+1))
+	data, err := readBody(p.Body, maxBytes, aws.ToInt64(p.ContentLength))
 	if err != nil {
+		if errors.Is(err, errObjectTooLarge) {
+			return nil, "", "", errObjectTooLarge
+		}
 		return nil, "", "", quivrplugin.TransientError("storage_unavailable", "object download did not complete")
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, "", "", errObjectTooLarge
-	}
 	return data, aws.ToString(p.ContentType), gotETag, nil
+}
+
+// readBody reads at most maxBytes plus one, using the response length to
+// size small bodies in one allocation instead of growing a buffer.
+func readBody(body io.Reader, maxBytes, length int64) ([]byte, error) {
+	const preallocLimit = int64(1 << 20)
+	if length > 0 && length <= maxBytes && length <= preallocLimit {
+		data := make([]byte, int(length)+1)
+		n, err := io.ReadFull(body, data)
+		switch {
+		case err == io.EOF || err == io.ErrUnexpectedEOF:
+			return data[:n], nil
+		case err != nil:
+			return nil, err
+		default:
+			if length == maxBytes {
+				return nil, errObjectTooLarge
+			}
+			rest, err := io.ReadAll(io.LimitReader(body, maxBytes+1-int64(n)))
+			if err != nil {
+				return nil, err
+			}
+			data = append(data[:n], rest...)
+			if int64(len(data)) > maxBytes {
+				return nil, errObjectTooLarge
+			}
+			return data, nil
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errObjectTooLarge
+	}
+	return data, nil
 }
 
 func (s *storage) close() { s.transport.CloseIdleConnections() }

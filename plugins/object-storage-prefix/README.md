@@ -26,7 +26,7 @@ See the [prefix plugin page](https://docs.quivr.thevibecompany.co/plugins/object
 | `record_key_pattern` | No | Go regexp with one capture group on the object key. Defaults to the key relative to `prefix`. |
 | `source_position_pattern` | No | Go regexp with one capture group of decimal digits for revision ordering. |
 | `batch_size` | No | Objects per page (`1..1000`, default `100`). |
-| `concurrency` | No | Concurrent item submissions (`1..32`, default `1`). |
+| `concurrency` | No | Concurrent item submissions and parallel object reads (`1..32`, default `1`). The connector prefetches listed objects up to this bound while still emitting items in listing order. |
 | `max_object_bytes` | No | Maximum object size in bytes (`1..26214400`, default `26214400`). |
 | `skip_oversized` | No | Skip empty or oversized objects instead of failing (default `true`). |
 | `sidecars` | No | Pair metadata documents with the media files they name (see below). Needs Plugin API 0.26. |

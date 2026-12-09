@@ -58,10 +58,11 @@ type prefixSession struct {
 type PrefixConnector struct {
 	mu       sync.Mutex
 	sessions map[string]*prefixSession
+	clients  *clientPool
 }
 
 func NewPrefixConnector() *PrefixConnector {
-	return &PrefixConnector{sessions: map[string]*prefixSession{}}
+	return &PrefixConnector{sessions: map[string]*prefixSession{}, clients: newClientPool()}
 }
 
 func sessionKey(org, id string, raw json.RawMessage, credential quivrplugin.Credential) string {
@@ -170,6 +171,7 @@ func (p *PrefixConnector) Close() {
 		s.reset()
 		s.mu.Unlock()
 	}
+	p.clients.close()
 }
 
 func decodeCheckpoint(req *quivrplugin.FetchRequest, c prefixConfig) (checkpoint, time.Time, error) {
@@ -224,11 +226,10 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 	if err != nil {
 		return nil, err
 	}
-	store, err := newStorage(c, req.Credential)
+	store, err := p.clients.storage(c, req.Credential)
 	if err != nil {
 		return nil, err
 	}
-	defer store.close()
 	cp, afterTime, err := decodeCheckpoint(req, c)
 	if err != nil {
 		return nil, err
@@ -270,6 +271,12 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	var prefetch *prefetcher
+	if len(candidates) > 0 {
+		prefetch = newPrefetcher(ctx, store, candidates, c.MaxObjectBytes, c.Concurrency)
+		defer prefetch.stop()
 	}
 
 	// Build the page cache locally so session.mu is never held across network
@@ -333,7 +340,7 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 			// This page consumes the listing; a cut page would not.
 			pairs.forget(obj.Key)
 		}
-		data, contentType, err := store.get(ctx, obj.Key, obj.ETag, c.MaxObjectBytes)
+		data, contentType, err := prefetch.result(i)
 		if err != nil {
 			if errors.Is(err, errObjectMissing) {
 				// Benign churn: object deleted between ListObjectsV2 and GetObject.
@@ -499,11 +506,10 @@ func (p *PrefixConnector) CheckCredential(ctx context.Context, req *quivrplugin.
 	if err != nil {
 		return nil, err
 	}
-	s, err := newStorage(c, req.Credential)
+	s, err := p.clients.storage(c, req.Credential)
 	if err != nil {
 		return nil, err
 	}
-	defer s.close()
 	_, err = s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket:  aws.String(c.Bucket),
 		Prefix:  aws.String(c.Prefix),
@@ -534,11 +540,10 @@ func (p *PrefixConnector) OpenAttachment(ctx context.Context, req *quivrplugin.A
 		}
 	}
 
-	store, err := newStorage(c, req.Credential)
+	store, err := p.clients.storage(c, req.Credential)
 	if err != nil {
 		return nil, err
 	}
-	defer store.close()
 	data, _, err := store.get(ctx, ref.Key, ref.ETag, c.MaxObjectBytes)
 	if err != nil {
 		if errors.Is(err, errObjectMissing) {
