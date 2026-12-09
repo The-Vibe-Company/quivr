@@ -185,6 +185,15 @@ func (s RoutingStore) stageRoutingGenerations(ctx context.Context, tx pgx.Tx, w 
 	if err != nil {
 		return err
 	}
+	var (
+		cachedPlanRouting       content.IngestionRouting
+		cachedPlanRoutingLoaded bool
+	)
+	genIDs := make([]string, 0, len(batch))
+	spaceIDs := make([]string, 0, len(batch))
+	spacesJSON := make([][]byte, 0, len(batch))
+	routesJSON := make([][]byte, 0, len(batch))
+	coverageRouted := make([]bool, 0, len(batch))
 	for _, g := range batch {
 		if w.command.Kind == routing.KindPromotion {
 			carries, swaps := false, false
@@ -209,11 +218,18 @@ func (s RoutingStore) stageRoutingGenerations(ctx context.Context, tx pgx.Tx, w 
 			}
 		} else if g.routed && w.settings.Routing != nil && !w.settings.NoRoutingChange {
 			if g.route == nil {
-				old, err := planIngestionRouting(ctx, tx, w.previousPlan)
-				if err != nil {
-					return err
+				if !cachedPlanRoutingLoaded {
+					cachedPlanRouting, err = planIngestionRouting(ctx, tx, w.previousPlan)
+					if err != nil {
+						return err
+					}
+					cachedPlanRoutingLoaded = true
 				}
-				g.route = &old
+				cloned := content.IngestionRouting{
+					Default: cachedPlanRouting.Default,
+					Routes:  maps.Clone(cachedPlanRouting.Routes),
+				}
+				g.route = &cloned
 			}
 			next := changedIngestionRouting(*g.route, *w.settings.PreviousRouting, *w.settings.Routing)
 			nextRoute := &next
@@ -279,16 +295,33 @@ func (s RoutingStore) stageRoutingGenerations(ctx context.Context, tx pgx.Tx, w 
 		})
 		// A complete cumulative snapshot preserves earlier overrides even when
 		// this command changes only a different owner or generation.
-		spaces, _ := json.Marshal(g.spaces)
-		var route []byte
-		if g.route != nil {
-			route, _ = json.Marshal(g.route)
-		}
-		if _, err = tx.Exec(ctx, `INSERT INTO routing_generation_settings(epoch,generation_id,space_id,spaces,ingestion_routing,coverage_routed) VALUES($1,$2,$3,$4,$5,$6)
- ON CONFLICT(epoch,generation_id) DO UPDATE SET space_id=EXCLUDED.space_id,spaces=EXCLUDED.spaces,ingestion_routing=EXCLUDED.ingestion_routing,coverage_routed=EXCLUDED.coverage_routed`, w.id, g.id, g.primary, spaces, route, g.coverageRouted); err != nil {
+		spaces, err := json.Marshal(g.spaces)
+		if err != nil {
 			return err
 		}
-		w.cursorGeneration = g.id
+		var route []byte
+		if g.route != nil {
+			route, err = json.Marshal(g.route)
+			if err != nil {
+				return err
+			}
+		}
+		genIDs = append(genIDs, g.id)
+		spaceIDs = append(spaceIDs, g.primary)
+		spacesJSON = append(spacesJSON, spaces)
+		routesJSON = append(routesJSON, route)
+		coverageRouted = append(coverageRouted, g.coverageRouted)
+	}
+	if len(genIDs) > 0 {
+		if _, err = tx.Exec(ctx, `INSERT INTO routing_generation_settings(epoch,generation_id,space_id,spaces,ingestion_routing,coverage_routed)
+ SELECT $1,u.generation_id,u.space_id,u.spaces,u.ingestion_routing,u.coverage_routed
+ FROM unnest($2::text[],$3::text[],$4::jsonb[],$5::jsonb[],$6::boolean[])
+  AS u(generation_id,space_id,spaces,ingestion_routing,coverage_routed)
+ ON CONFLICT(epoch,generation_id) DO UPDATE SET space_id=EXCLUDED.space_id,spaces=EXCLUDED.spaces,ingestion_routing=EXCLUDED.ingestion_routing,coverage_routed=EXCLUDED.coverage_routed`,
+			w.id, genIDs, spaceIDs, spacesJSON, routesJSON, coverageRouted); err != nil {
+			return err
+		}
+		w.cursorGeneration = genIDs[len(genIDs)-1]
 	}
 	phase := "generations"
 	if len(batch) < routingBatch {
