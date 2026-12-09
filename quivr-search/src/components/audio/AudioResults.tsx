@@ -1,6 +1,6 @@
 import { memo, useMemo } from "react";
 import { Play, Waveform } from "@phosphor-icons/react";
-import { clock, formatLabel, languageLabel, spokenClock } from "../../lib/audio";
+import { clock, formatLabel, languageLabel, speakerCountLabel, spokenClock } from "../../lib/audio";
 import type { ExploreItem } from "../../lib/explore";
 import { tokenize } from "../../lib/search";
 import { Highlight } from "../Highlight";
@@ -9,7 +9,7 @@ import "./audio.css";
 
 /**
  * The Explorer's audio results: one card per recording with its format,
- * duration and language, the transcript words a search matched, highlighted,
+ * duration, language and speaker count, the transcript words a search matched, highlighted,
  * and where they are spoken. The play button and the timestamp chip open the
  * player at the matched passage; the title opens the document.
  */
@@ -100,6 +100,7 @@ function AudioCard({
               {clock(duration)}
             </span>
           ) : null}
+          {audio?.speakers ? <span className="audio-card-speakers">{speakerCountLabel(audio.speakers)}</span> : null}
           {meta.length > 0 && <span className="audio-card-facts">{meta.join(" · ")}</span>}
         </p>
         <h3 className="audio-card-title" id={`audio-${item.record_id}`}>

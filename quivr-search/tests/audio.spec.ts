@@ -57,6 +57,30 @@ const transcript = {
   },
 };
 
+// A diarized debate: raw speaker IDs and one name, turns of several segments.
+const TURNS = [
+  { start_ms: 0, end_ms: 5000, speaker: "speaker_0", text: "Bienvenue à ce débat sur le port." },
+  { start_ms: 5000, end_ms: 9000, speaker: "speaker_0", text: "Première question sur les quais." },
+  { start_ms: 9000, end_ms: 15000, speaker: "speaker_1", text: "Les quais seront rénovés cette année." },
+  { start_ms: 15000, end_ms: 21000, speaker: "Marie Dupont", text: "Et le budget du dragage ?" },
+  { start_ms: 21000, end_ms: 27000, speaker: "speaker_1", text: "Il est voté pour deux ans." },
+  { start_ms: 27000, end_ms: 31000, speaker: "speaker_0", text: "Merci à vous deux." },
+];
+const debate = {
+  "audio-transcribe.transcript": {
+    schema_version: "1",
+    data: {
+      version: "1",
+      model: "fixture-model",
+      language: "fr",
+      duration_ms: SECONDS * 1000,
+      transcript_mode: "clean",
+      speakers: ["speaker_0", "speaker_1", "Marie Dupont"],
+      segments: TURNS.map((s, i) => ({ part_key: "body-1", start_rune: i * 10, end_rune: i * 10 + 9, ...s })),
+    },
+  },
+};
+
 const recording = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
   record_id: id,
   version_id: `ver_${id}`,
@@ -76,6 +100,10 @@ const MEMO = recording("rec_memo", "Note vocale du chantier", {
   received_at: "2026-10-04T09:00:00.000Z",
   excerpt: "Point d’étape sur le chantier.",
   audio: { part_key: "audio", media_type: "audio/wav", duration_ms: 95_000 },
+});
+const DEBATE = recording("rec_debate", "Débat sur l’avenir du port", {
+  received_at: "2026-10-03T09:00:00.000Z",
+  audio: { part_key: "audio", media_type: "audio/wav", duration_ms: SECONDS * 1000, language: "fr", segments: TURNS.length, speakers: 3 },
 });
 const BROKEN = recording("rec_broken", "Enregistrement indisponible", { audio: { part_key: "audio", media_type: "audio/wav" } });
 const FOUND = {
@@ -111,7 +139,7 @@ test.beforeEach(async ({ page }) => {
         record_id: id,
         version_id: `ver_${id}`,
         manifest: { parts: [{ key: "audio", role: "source", content: { kind: "blob", media_type: "audio/wav" } }] },
-        extensions: id === "rec_talk" ? transcript : {},
+        extensions: id === "rec_talk" ? transcript : id === "rec_debate" ? debate : {},
         availability: { state: "searchable", searchable: true, is_current: true },
       },
     });
@@ -172,6 +200,8 @@ test("l’adresse ?view=audio ouvre l’Explorer en mode Audio, et ses enregistr
   await expect(talk.locator(".audio-card-duration")).toHaveText("05:00");
   await expect(talk.locator(".audio-card-facts")).toContainText("WAV · Français");
   await expect(cards.nth(1).locator(".audio-card-duration")).toHaveText("01:35");
+  // Not diarized: no speaker count.
+  await expect(results(page).locator(".audio-card-speakers")).toHaveCount(0);
   // No search, no passage: no timestamp chip, the play button starts at the beginning.
   await expect(talk.getByRole("button", { name: /^Aller à/ })).toHaveCount(0);
   await expect(talk.getByRole("button", { name: "Écouter « Conseil portuaire, séance d’octobre »" })).toBeVisible();
@@ -213,6 +243,10 @@ test("une recherche surligne le passage trouvé et « Aller à » ouvre le lecte
   await expect(lit).toHaveAttribute("data-match", "true");
   await expect(lit.locator("mark")).toHaveText("budget");
   await expect(player(page).locator(".audio-time")).toContainText(/04:1\d\s*\/\s*05:00/);
+  // Not diarized: no speaker pill, no speaker filter, every segment listed.
+  await expect(player(page).locator(".audio-speaker")).toHaveCount(0);
+  await expect(player(page).getByRole("group", { name: "Filtrer par intervenant" })).toHaveCount(0);
+  await expect(player(page).locator(".audio-transcript-count")).toHaveText("5 segments");
   await page.screenshot({ path: `${SCRATCH}/audio-player.png` });
 });
 
@@ -284,6 +318,85 @@ test("le lecteur se commande au clavier et à la souris : lecture, sauts, vitess
   await expect(results(page).locator(".audio-card[data-active]")).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(player(page)).toHaveCount(0);
+});
+
+test("une transcription diarisée nomme les intervenants en couleur et se filtre par intervenant", async ({ page }) => {
+  listed = [DEBATE, MEMO];
+  await page.goto("/?view=explorer&modality=audio");
+  const cards = results(page).locator(".audio-card");
+  const card = cards.filter({ hasText: "Débat sur l’avenir du port" });
+  await expect(card.locator(".audio-card-speakers")).toHaveText("3 intervenants");
+  await expect(cards.filter({ hasText: "Note vocale du chantier" })).toBeVisible();
+  await expect(results(page).locator(".audio-card-speakers")).toHaveCount(1);
+  await page.screenshot({ path: `${SCRATCH}/audio-section-speakers.png` });
+  await card.getByRole("button", { name: "Écouter « Débat sur l’avenir du port »" }).click();
+  await expect(player(page)).toBeVisible();
+  const rows = player(page).locator(".audio-transcript-list button");
+  await expect(rows).toHaveCount(6);
+  // A pill opens each turn: raw IDs read from one, a name as given, a colour per speaker.
+  const pills = player(page).locator(".audio-transcript-list .audio-speaker");
+  await expect(pills).toHaveText(["Intervenant 1", "Intervenant 2", "Marie Dupont", "Intervenant 2", "Intervenant 1"]);
+  await expect(rows.nth(1).locator(".audio-speaker")).toHaveCount(0);
+  const colours = await pills.evaluateAll((all) => all.map((el) => getComputedStyle(el).color));
+  expect(colours[0]).toBe(colours[4]);
+  expect(colours[1]).toBe(colours[3]);
+  expect(new Set(colours.slice(0, 3)).size).toBe(3);
+  // Each row still says who speaks to a screen reader, and seeks where clicked.
+  await expect(rows.nth(1)).toHaveAccessibleName("5 secondes : Intervenant 1, Première question sur les quais.");
+
+  const filter = player(page).getByRole("group", { name: "Filtrer par intervenant" });
+  await expect(filter.getByRole("button")).toHaveText(["Tous les intervenants", "Intervenant 1", "Intervenant 2", "Marie Dupont"]);
+  await expect(filter.getByRole("button", { name: "Tous les intervenants" })).toHaveAttribute("aria-pressed", "true");
+  await filter.getByRole("button", { name: "Intervenant 2" }).click();
+  await expect(filter.getByRole("button", { name: "Intervenant 2" })).toHaveAttribute("aria-pressed", "true");
+  await expect(rows).toHaveText([/Les quais seront rénovés/, /Il est voté pour deux ans/]);
+  await expect(player(page).locator(".audio-transcript-count")).toHaveText("2 sur 6 segments");
+  // The scrub bar colours that speaker's turns.
+  await expect(player(page).locator(".audio-track-speech[data-tone]")).toHaveCount(2);
+  await page.screenshot({ path: `${SCRATCH}/audio-player-speakers.png` });
+  // Jump straight to one of their turns, by keyboard.
+  await rows.nth(1).focus();
+  await page.keyboard.press("Enter");
+  const audio = player(page).locator("audio");
+  await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeCloseTo(21, 0);
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toContainText("deux ans");
+  // Paused in that turn, so what follows does not race the playback into the next one.
+  await audio.evaluate((a: HTMLAudioElement) => a.pause());
+  // A second press on the same speaker, or « Tous les intervenants », shows every turn again.
+  await filter.getByRole("button", { name: "Intervenant 2" }).click();
+  await expect(rows).toHaveCount(6);
+  // A reader scrolling the transcript stops it following the playback…
+  await player(page).locator(".audio-transcript-list").hover();
+  await page.mouse.wheel(0, 40);
+  await expect(player(page).getByRole("button", { name: "Suivre la lecture" })).toBeVisible();
+  await filter.getByRole("button", { name: "Marie Dupont" }).click();
+  await expect(rows).toHaveText([/budget du dragage/]);
+  // …and playback goes on in a turn the filter hides: no row lit, nothing to follow, the list at its first turn.
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toHaveCount(0);
+  await expect(player(page).getByRole("button", { name: "Suivre la lecture" })).toHaveCount(0);
+  await expect.poll(() => player(page).locator(".audio-transcript-list").evaluate((el) => el.scrollTop)).toBe(0);
+  // Scrolling the filtered list offers no « Suivre la lecture » to a row it does not show.
+  await player(page).locator(".audio-transcript-list").hover();
+  await page.mouse.wheel(0, 40);
+  await expect(rows).toHaveCount(1);
+  // Once the scroll has been drawn (two frames), the button stays absent.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await expect(player(page).getByRole("button", { name: "Suivre la lecture" })).toHaveCount(0);
+  // Back to every turn, the list follows the segment playing again.
+  await filter.getByRole("button", { name: "Tous les intervenants" }).click();
+  await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toContainText("deux ans");
+  await filter.getByRole("button", { name: "Marie Dupont" }).click();
+  await expect(rows).toHaveText([/budget du dragage/]);
+  await filter.getByRole("button", { name: "Tous les intervenants" }).click();
+  await expect(rows).toHaveCount(6);
+  await expect(player(page).locator(".audio-track-speech[data-tone]")).toHaveCount(0);
+  // A filter picked lasts as long as the recording stays open.
+  await filter.getByRole("button", { name: "Intervenant 1" }).click();
+  await expect(rows).toHaveCount(3);
+  await page.keyboard.press("Escape");
+  await card.getByRole("button", { name: "Écouter « Débat sur l’avenir du port »" }).click();
+  await expect(rows).toHaveCount(6);
+  await expect(filter.getByRole("button", { name: "Tous les intervenants" })).toHaveAttribute("aria-pressed", "true");
 });
 
 test("le lecteur dit quand l’audio ne se lit pas, et quand il n’y a pas de transcription", async ({ page }) => {
@@ -389,4 +502,27 @@ test("sur mobile, les cartes et le lecteur tiennent dans l’écran, commandes c
   }
   await expect(player(page).locator('.audio-transcript-list button[aria-current="true"]')).toContainText("budget");
   await page.screenshot({ path: `${SCRATCH}/audio-player-mobile.png` });
+});
+
+test("sur mobile, les intervenants et leur filtre tiennent dans l’écran et se touchent du doigt", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  listed = [DEBATE];
+  await page.goto("/?view=explorer&modality=audio");
+  const card = results(page).locator(".audio-card");
+  await expect(card.locator(".audio-card-speakers")).toHaveText("3 intervenants");
+  const pill = (await card.locator(".audio-card-speakers").boundingBox())!;
+  expect(pill.x + pill.width).toBeLessThanOrEqual(390);
+  await card.getByRole("button", { name: "Écouter « Débat sur l’avenir du port »" }).click();
+  const filter = player(page).getByRole("group", { name: "Filtrer par intervenant" });
+  await expect(filter).toBeVisible();
+  // The bar stays within the screen (scrolling sideways if it must); each chip is a 44 px target.
+  const bar = (await filter.boundingBox())!;
+  expect(bar.x).toBeGreaterThanOrEqual(0);
+  expect(bar.x + bar.width).toBeLessThanOrEqual(390);
+  for (const chip of await filter.getByRole("button").all()) expect((await chip.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await filter.getByRole("button", { name: "Marie Dupont" }).click();
+  await expect(player(page).locator(".audio-transcript-list button")).toHaveText([/budget du dragage/]);
+  const row = (await player(page).locator(".audio-transcript-list button").boundingBox())!;
+  expect(row.x + row.width).toBeLessThanOrEqual(390);
+  await page.screenshot({ path: `${SCRATCH}/audio-player-speakers-mobile.png` });
 });
