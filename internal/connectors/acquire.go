@@ -9,13 +9,13 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/uploads"
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
+	"golang.org/x/sync/errgroup"
 )
 
 // KeyPrefix reserves an idempotency-key family for connector-originated
@@ -63,6 +63,13 @@ type BlobGrants interface {
 // Receipt, so an unchanged item revision is skipped before any download.
 type ReceiptChecker interface {
 	HasReceipt(ctx context.Context, org, key string) (bool, error)
+}
+
+// BatchReceiptChecker optionally checks a batch of ingestion idempotency keys
+// in one lookup so unchanged revisions are skipped without per-item round
+// trips. Keys mapped to true in the returned map already have a Receipt.
+type BatchReceiptChecker interface {
+	HasReceipts(ctx context.Context, org string, keys []string) (map[string]bool, error)
 }
 
 // Target is everything one acquisition run needs, loaded at run start.
@@ -144,7 +151,10 @@ type PollingStore interface {
 	BeginPoll(context.Context, string, string, int64) (release func(), active bool, err error)
 }
 
-func (a Acquirer) beginPoll(ctx context.Context, org, id string, run int64) (func(), bool, error) {
+func (a Acquirer) beginPoll(ctx context.Context, poll *pollGate, org, id string, run int64) (func(), bool, error) {
+	if poll != nil {
+		return poll.acquire(ctx)
+	}
 	if store, ok := a.Store.(PollingStore); ok {
 		return store.BeginPoll(ctx, org, id, run)
 	}
@@ -231,12 +241,17 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 		}
 		credential = plaintext
 	}
+	var poll *pollGate
+	if store, ok := a.Store.(PollingStore); ok {
+		poll = newPollGate(store, org, id, run, a.now)
+		defer poll.close()
+	}
 	descriptor := connector.Descriptor()
 	if checker := descriptor.Credentials; checker != nil && credential != nil && target.Credential != nil &&
 		(target.Health.LastSuccessAt == nil || target.Credential.DepositedAt.After(*target.Health.LastSuccessAt)) {
 		// A new or rotated credential, or one that has not worked since its
 		// deposit: ask the source before fetching.
-		release, active, err := a.beginPoll(ctx, org, id, run)
+		release, active, err := a.beginPoll(ctx, poll, org, id, run)
 		if err != nil {
 			return err
 		}
@@ -272,7 +287,7 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 		soft = DefaultSoftRunLimit
 	}
 	started := a.now()
-	rc := runContext{descriptor: descriptor, target: target, credential: credential}
+	rc := runContext{descriptor: descriptor, target: target, credential: credential, poll: poll}
 	var stored int64
 	var rejected string
 	var notice string
@@ -299,7 +314,7 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 			break
 		}
 		pageStarted := a.now()
-		release, active, err := a.beginPoll(ctx, org, id, run)
+		release, active, err := a.beginPoll(ctx, poll, org, id, run)
 		if err != nil {
 			return err
 		}
@@ -334,6 +349,20 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 		// Only an item that reserves a new Version counts as source activity;
 		// a replayed Receipt (re-fetched unchanged item) does not.
 		fresh := false
+		rc.receipts, err = a.precheckReceipts(ctx, org, rc, page.Items)
+		if err != nil {
+			var typed *Error
+			switch {
+			case errors.Is(err, corpus.ErrArchived):
+				return nil
+			case errors.As(err, &typed):
+				return deferred(typed)
+			case errors.Is(err, corpus.ErrNotFound), errors.Is(err, corpus.ErrForbidden):
+				return failure(ClassAccess, "corpus_unavailable")
+			default:
+				return failure(ClassTransient, "ingestion_unavailable")
+			}
+		}
 		concurrent := a.submitConcurrentPage(ctx, org, rc, page)
 		for index, item := range page.Items {
 			var size int64
@@ -512,43 +541,74 @@ func (a Acquirer) submitConcurrentPage(ctx context.Context, org string, rc runCo
 		chains[chain] = append(chains[chain], index)
 	}
 	results := make([]submissionResult, len(page.Items))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	next, stopped := 0, false
-	for range min(workers, len(chains)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				mu.Lock()
-				if stopped || next == len(chains) {
-					mu.Unlock()
-					return
-				}
-				chain := chains[next]
-				next++
-				mu.Unlock()
-				for _, index := range chain {
-					mu.Lock()
-					stop := stopped
-					mu.Unlock()
-					if stop {
-						return
-					}
-					size, receipt, err := a.submit(ctx, org, rc, page.Items[index])
-					results[index] = submissionResult{size: size, receipt: receipt, err: err}
-					if submissionStopsPage(err) {
-						mu.Lock()
-						stopped = true
-						mu.Unlock()
-						return
-					}
-				}
+	group, pageCtx := errgroup.WithContext(ctx)
+	group.SetLimit(min(workers, len(chains)))
+	for _, chain := range chains {
+		if pageCtx.Err() != nil {
+			skipErr := errSkipped
+			if err := ctx.Err(); err != nil {
+				skipErr = err
 			}
-		}()
+			for _, index := range chain {
+				results[index].err = skipErr
+			}
+			continue
+		}
+		group.Go(func() error {
+			for pos, index := range chain {
+				if pageCtx.Err() != nil {
+					if err := ctx.Err(); err != nil {
+						for _, rem := range chain[pos:] {
+							results[rem].err = err
+						}
+						return err
+					}
+					for _, rem := range chain[pos:] {
+						results[rem].err = errSkipped
+					}
+					return nil
+				}
+				size, receipt, err := a.submitConcurrentItem(ctx, pageCtx, org, rc, page.Items[index])
+				if submissionStopsPage(err) {
+					if errors.Is(err, context.Canceled) && ctx.Err() == nil && pageCtx.Err() != nil {
+						for _, rem := range chain[pos:] {
+							results[rem].err = errSkipped
+						}
+						return nil
+					}
+					results[index] = submissionResult{size: size, receipt: receipt, err: err}
+					return err
+				}
+				results[index] = submissionResult{size: size, receipt: receipt, err: err}
+			}
+			return nil
+		})
 	}
-	wg.Wait()
+	_ = group.Wait()
 	return results
+}
+
+func (a Acquirer) submitConcurrentItem(acceptCtx, prepCtx context.Context, org string, rc runContext, item Item) (int64, content.Receipt, error) {
+	inst := rc.target.Instance
+	source := content.Source{CorpusID: inst.CorpusID, Namespace: inst.Namespace, RecordKey: item.RecordKey}
+	if item.Withdraw {
+		done := a.measure(rc.timing, stageAccept)
+		defer done()
+		receipt, err := a.Ingest.TrustedWithdraw(acceptCtx, org, inst.CorpusID, content.Withdrawal{Key: KeyPrefix + content.StableID("withdraw", inst.ID, item.RecordKey, itemRevision(item)), Source: source, Reason: "source_withdrawn"})
+		receipt.NewRevision = false
+		return 0, receipt, err
+	}
+	size, command, err := a.prepareSubmission(prepCtx, org, rc, item)
+	if err != nil {
+		return 0, content.Receipt{}, err
+	}
+	if err := prepCtx.Err(); err != nil {
+		return 0, content.Receipt{}, err
+	}
+	done := a.measure(rc.timing, stageAccept)
+	defer done()
+	receipt, err := a.Ingest.TrustedAccept(acceptCtx, org, inst.CorpusID, command)
+	return size, receipt, err
 }
 
 func submissionStopsPage(err error) bool {
@@ -571,6 +631,53 @@ type runContext struct {
 	target     Target
 	credential json.RawMessage
 	timing     *pageTimings
+	poll       *pollGate
+	receipts   map[string]bool
+}
+
+func itemReceiptKey(instanceID, recordKey, revision string) string {
+	return KeyPrefix + content.StableID("item", instanceID, recordKey, revision)
+}
+
+func (a Acquirer) precheckReceipts(ctx context.Context, org string, rc runContext, items []Item) (map[string]bool, error) {
+	if a.Receipts == nil || len(items) == 0 {
+		return nil, nil
+	}
+	batch, ok := a.Receipts.(BatchReceiptChecker)
+	if !ok {
+		return nil, nil
+	}
+	instID := rc.target.Instance.ID
+	counts := make(map[string]int, len(items))
+	keys := make([]string, 0, len(items))
+	for _, item := range items {
+		if item.Withdraw || len(item.Attachments) == 0 {
+			continue
+		}
+		key := itemReceiptKey(instID, item.RecordKey, itemRevision(item))
+		if counts[key] == 0 {
+			keys = append(keys, key)
+		}
+		counts[key]++
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	done := a.measure(rc.timing, stageReceipt)
+	known, err := batch.HasReceipts(ctx, org, keys)
+	done()
+	if err != nil {
+		return nil, err
+	}
+	prechecked := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		if known[key] {
+			prechecked[key] = true
+		} else if counts[key] == 1 {
+			prechecked[key] = false
+		}
+	}
+	return prechecked, nil
 }
 
 // submit sends one item through the ingestion command path. It returns the
@@ -646,7 +753,7 @@ func (a Acquirer) prepareSubmission(ctx context.Context, org string, rc runConte
 		}
 		item.Manifest = &m
 	}
-	key := KeyPrefix + content.StableID("item", inst.ID, item.RecordKey, revision)
+	key := itemReceiptKey(inst.ID, item.RecordKey, revision)
 	manifest := item.Manifest
 	var companions []content.Part
 	var stored int64
@@ -654,14 +761,20 @@ func (a Acquirer) prepareSubmission(ctx context.Context, org string, rc runConte
 		// The key embeds the revision, so only this exact revision is skipped;
 		// a changed item still becomes a correction.
 		if a.Receipts != nil {
-			done := a.measure(rc.timing, stageReceipt)
-			known, err := a.Receipts.HasReceipt(ctx, org, key)
-			done()
-			if err != nil {
-				return 0, content.Command{}, err
-			}
-			if known {
-				return 0, content.Command{}, errSkipped
+			if known, prechecked := rc.receipts[key]; prechecked {
+				if known {
+					return 0, content.Command{}, errSkipped
+				}
+			} else {
+				done := a.measure(rc.timing, stageReceipt)
+				known, err := a.Receipts.HasReceipt(ctx, org, key)
+				done()
+				if err != nil {
+					return 0, content.Command{}, err
+				}
+				if known {
+					return 0, content.Command{}, errSkipped
+				}
 			}
 		}
 		exchanger := rc.descriptor.Attachments
@@ -676,7 +789,7 @@ func (a Acquirer) prepareSubmission(ctx context.Context, org string, rc runConte
 		for _, at := range item.Attachments {
 			req := AttachmentRequest{Organization: org, InstanceID: inst.ID, Config: inst.Config, Credential: rc.credential, Now: a.now(),
 				RecordKey: item.RecordKey, Revision: revision, Extensions: item.Extensions, Attachment: at}
-			blobID, size, skip, err := a.transfer(ctx, rc.descriptor, rc.target.RunSequence, key, req, rc.timing)
+			blobID, size, skip, err := a.transfer(ctx, rc, key, req)
 			if err != nil {
 				return 0, content.Command{}, err
 			}
@@ -719,7 +832,8 @@ var errAttachmentInvalid = fmt.Errorf("%w: attachment cannot be stored", content
 // storage holds. Bytes that changed between describe and upload are
 // described again once. It returns the Blob and its size, or the skip the
 // source asked for.
-func (a Acquirer) transfer(ctx context.Context, descriptor Descriptor, run int64, itemKey string, req AttachmentRequest, timing *pageTimings) (string, int64, *AttachmentDescription, error) {
+func (a Acquirer) transfer(ctx context.Context, rc runContext, itemKey string, req AttachmentRequest) (string, int64, *AttachmentDescription, error) {
+	descriptor, run, timing := rc.descriptor, rc.target.RunSequence, rc.timing
 	at := req.Attachment
 	limit := MaxAttachmentBytes
 	if own := descriptor.MaxAttachmentBytes; own > 0 && own < limit {
@@ -731,7 +845,7 @@ func (a Acquirer) transfer(ctx context.Context, descriptor Descriptor, run int64
 		if attempt == 0 && at.SHA256 != "" && at.SizeBytes != nil {
 			d = AttachmentDescription{SizeBytes: *at.SizeBytes, SHA256: at.SHA256}
 		} else {
-			release, active, err := a.beginPoll(ctx, req.Organization, req.InstanceID, run)
+			release, active, err := a.beginPoll(ctx, rc.poll, req.Organization, req.InstanceID, run)
 			if err != nil {
 				return "", 0, nil, err
 			}
@@ -760,7 +874,7 @@ func (a Acquirer) transfer(ctx context.Context, descriptor Descriptor, run int64
 		}
 		if attempt == 0 && at.SizeBytes != nil && at.SHA256 != "" && d.SizeBytes <= uploads.SmallAttachmentLimit &&
 			a.DirectBlobs != nil && descriptor.ReadSmallAttachment != nil {
-			blobID, err := a.writeSmallAttachment(ctx, run, req, expectation, descriptor.ReadSmallAttachment, timing)
+			blobID, err := a.writeSmallAttachment(ctx, rc, req, expectation, descriptor.ReadSmallAttachment)
 			switch {
 			case err == nil:
 				return blobID, d.SizeBytes, nil, nil
@@ -791,7 +905,7 @@ func (a Acquirer) transfer(ctx context.Context, descriptor Descriptor, run int64
 		// already holds them: confirm it again instead of uploading.
 		var uploadErr error
 		if session.State == "awaiting_upload" {
-			release, active, err := a.beginPoll(ctx, req.Organization, req.InstanceID, run)
+			release, active, err := a.beginPoll(ctx, rc.poll, req.Organization, req.InstanceID, run)
 			if err != nil {
 				return "", 0, nil, err
 			}
@@ -841,11 +955,11 @@ func (a Acquirer) transfer(ctx context.Context, descriptor Descriptor, run int64
 
 // Keep source I/O and the immutable write fenced by the active corpus/run,
 // just as for the upload callback. A dedup hit acquires no poll lock.
-func (a Acquirer) writeSmallAttachment(ctx context.Context, run int64, req AttachmentRequest, expectation uploads.Request, read func(context.Context, AttachmentRequest) ([]byte, error), timing *pageTimings) (string, error) {
-	done := a.measure(timing, stageDirectWrite)
+func (a Acquirer) writeSmallAttachment(ctx context.Context, rc runContext, req AttachmentRequest, expectation uploads.Request, read func(context.Context, AttachmentRequest) ([]byte, error)) (string, error) {
+	done := a.measure(rc.timing, stageDirectWrite)
 	defer done()
 	blobID, err := a.DirectBlobs.WriteSmall(ctx, req.Organization, expectation, func(ctx context.Context, write func([]byte) error) error {
-		release, active, err := a.beginPoll(ctx, req.Organization, req.InstanceID, run)
+		release, active, err := a.beginPoll(ctx, rc.poll, req.Organization, req.InstanceID, rc.target.RunSequence)
 		if err != nil {
 			return err
 		}

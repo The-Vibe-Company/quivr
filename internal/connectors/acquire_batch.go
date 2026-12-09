@@ -2,6 +2,7 @@ package connectors
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -39,15 +40,42 @@ func (a Acquirer) submitBatchedPage(ctx context.Context, org string, rc runConte
 
 func (a Acquirer) submitBatch(ctx context.Context, org string, rc runContext, items []Item, workers int, batch batchIngestor, results []submissionResult) {
 	prepared := make([]content.Command, len(items))
-	var group errgroup.Group
+	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(workers)
 	for i, item := range items {
+		if groupCtx.Err() != nil {
+			if err := ctx.Err(); err != nil {
+				results[i].err = err
+			} else {
+				results[i].err = errSkipped
+			}
+			continue
+		}
 		group.Go(func() error {
-			results[i].size, prepared[i], results[i].err = a.prepareSubmission(ctx, org, rc, item)
+			if groupCtx.Err() != nil {
+				if err := ctx.Err(); err != nil {
+					results[i].err = err
+					return err
+				}
+				results[i].err = errSkipped
+				return nil
+			}
+			size, command, err := a.prepareSubmission(groupCtx, org, rc, item)
+			if submissionStopsPage(err) {
+				if errors.Is(err, context.Canceled) && ctx.Err() == nil && groupCtx.Err() != nil {
+					results[i].err = errSkipped
+					return nil
+				}
+				results[i] = submissionResult{size: size, err: err}
+				return err
+			}
+			results[i].size, prepared[i], results[i].err = size, command, err
 			return nil
 		})
 	}
-	_ = group.Wait()
+	if err := group.Wait(); err != nil {
+		return
+	}
 
 	commands := make([]content.Command, 0, len(prepared))
 	indices := make([]int, 0, len(prepared))
