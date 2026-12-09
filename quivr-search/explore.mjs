@@ -78,6 +78,11 @@ const MODALITY_ONLY_REJECTION_CODES = new Set([
 const MAX_CORPORA = 16;
 const MAX_FALLBACK_PAGES = 5;
 const NO_MODALITY_TTL_MS = 30_000;
+// How long an engine that refused ?modality= on a listing is read without it.
+const NATIVE_LIST_RETRY_MS = 10 * 60_000;
+// Merge candidates of a split listing read in one lookup, at most (the
+// engine's lookup bound): the rest, if the merge needs them, one by one.
+const MERGE_PREFETCH = 100;
 // How long past its TTL a rejection still leaves its corpus out of a mixed
 // search while one background probe re-checks it: an expired entry no longer
 // costs the user a refused search, a per-corpus fan-out and a re-search.
@@ -868,12 +873,20 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
 
   // Older engines reject unknown query parameters before decoding the cursor.
   // Repeat the legacy predicates when that engine issues the next cursor.
+  // Such an engine is read the legacy way for a while (as images.mjs does),
+  // so each lane of a split listing does not pay the refused read again.
+  let nativeListUnsupportedUntil = 0;
   async function browseOnce(ids, predicates, limit, cursor, modality, budget, signal) {
     const read = (filters, mode) =>
       upstream(recordsPath(ids, filters, limit, cursor, mode), "GET", undefined, budget(READ_TIMEOUT_MS), signal);
+    const legacy = () => read(withModalityPredicates(predicates, modality), "all");
+    if (modality !== "all" && Date.now() < nativeListUnsupportedUntil) return legacy();
     const response = await read(predicates, modality);
     if (modality !== "all" && response.status === 422 && rejectionCode(response) === "invalid_query") {
-      return read(withModalityPredicates(predicates, modality), "all");
+      const fallback = await legacy();
+      // Only an engine that answers the legacy read is taken to lack the parameter.
+      if (fallback.status === 200) nativeListUnsupportedUntil = Date.now() + NATIVE_LIST_RETRY_MS;
+      return fallback;
     }
     return response;
   }
@@ -1299,6 +1312,28 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     const heads = ok.map((r) => ({ ...r, taken: 0 }));
     let budgetExhausted = false;
     if (ok.length > 1) {
+      // The rows the merge may compare, read in one lookup into the cache
+      // version() reads, lanes interleaved so each lane's next rows come
+      // first: the merge below then costs no round trip per emitted row.
+      const candidates = [];
+      for (let at = 0; at < limit && candidates.length < MERGE_PREFETCH; at++)
+        for (const h of heads) {
+          const r = h.items[at];
+          if (r?.current_version_id && !r.withdrawn && candidates.length < MERGE_PREFETCH) candidates.push(r);
+        }
+      const timeout = budget(READ_TIMEOUT_MS);
+      if (candidates.length && timeout > 0) {
+        const { absent } = await prefetch(
+          candidates.map((r) => ({ record_id: r.record_id, version_id: r.current_version_id, source: r.source })),
+          signal,
+          timeout,
+        ).catch((error) => {
+          if (signal?.aborted) throw error;
+          return { absent: new Set() };
+        });
+        // A Record the engine answered absent sorts as one whose Version is unreadable.
+        for (const id of absent) accepted.set(id, -Infinity);
+      }
       // Hydrate only the current head of each surviving lane, then lazily read
       // the next row of whichever lane emits — bounding reads to at most
       // ok.length + items.length instead of every fetched row in every lane.
@@ -2094,6 +2129,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         corpusStats.delete(id);
         noModalityUntil.delete(id);
       }
+      nativeListUnsupportedUntil = 0;
       for (const [key, cached] of facetCache) {
         if (cached.ids.some((id) => ids.has(id))) facetCache.delete(key);
       }

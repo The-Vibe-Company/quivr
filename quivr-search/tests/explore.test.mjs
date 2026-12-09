@@ -2590,3 +2590,71 @@ test("Explorer resolves ?corpora=* to every readable corpus through the picker",
   await assert.rejects(explorer.page(new URLSearchParams({ corpora: "*" })), (error) => error.status === 403);
   await assert.rejects(explorer.page(new URLSearchParams({ corpora: "*,corpus_a" })), (error) => error.status === 403);
 });
+
+// OpenBoard #33824: the rows a split listing merges are read in one lookup,
+// so the merge costs no Version read per emitted row, in the same order.
+test("Explorer split listing reads its merge candidates in one lookup", async () => {
+  const corpora = { big: rows("txt", 40, 20), img_a: rows("img", 33, 15), img_b: rows("pic", 31, 14) };
+  const calls = [];
+  const lookups = [];
+  const base = engine({ corpora, tooBroad: new Set(["big"]), calls });
+  const acceptedAt = new Map(Object.values(corpora).flat().map((r) => [r.record_id, r.accepted_at]));
+  const explorer = createExplorer({
+    upstream: async (path, method, body, timeout, signal) => {
+      if (path !== "/v0/records/lookup") return base(path, method, body, timeout, signal);
+      lookups.push(body.items);
+      return {
+        status: 200,
+        data: {
+          items: body.items.map((entry, index) =>
+            ({ index, version: { version_id: entry.version_id, accepted_at: acceptedAt.get(entry.record_id), manifest: { parts: [] } } })),
+        },
+      };
+    },
+    picked: async () => ["big", "img_a", "img_b"],
+    demo: () => "big",
+    history: { note() {}, of: () => [] },
+  });
+  const page = await explorer.page(new URLSearchParams({ metadata: imageOnly }));
+  assert.deepEqual(page.excluded_corpora, [{ corpus_id: "big", fields: [], reason: "filter_too_broad" }]);
+  // One lookup within the engine's bound, covering every row the page shows.
+  assert.equal(lookups.length, 1);
+  assert.ok(lookups[0].length <= 100);
+  const asked = new Set(lookups[0].map((e) => e.record_id));
+  assert.ok(page.items.every((i) => asked.has(i.record_id)));
+  assert.deepEqual(calls.filter((c) => c.path.includes("/versions/")), []);
+  // Newest first across both lanes, as the Version-by-Version merge orders.
+  const expected = [...corpora.img_a, ...corpora.img_b]
+    .sort((a, b) => b.accepted_at.localeCompare(a.accepted_at) || (a.record_id < b.record_id ? 1 : -1))
+    .map((r) => r.record_id);
+  assert.deepEqual(idsOf(page), expected.slice(0, 25));
+});
+
+// An engine refusing ?modality= on listings is read the legacy way for a
+// while, until the readable corpora change.
+test("Explorer remembers an engine without the listing modality parameter", async () => {
+  const listings = [];
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?")) {
+        const url = new URL(path, "http://local");
+        listings.push(url.searchParams.get("modality"));
+        if (url.searchParams.has("modality")) return { status: 422, data: { code: "invalid_query" } };
+        return { status: 200, data: { items: [] } };
+      }
+      return { status: 200, data: { name: "Legacy", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["legacy"],
+    demo: () => "legacy",
+    history: { note() {}, of: () => [] },
+  });
+  await explorer.page(new URLSearchParams({ modality: "image" }));
+  assert.deepEqual(listings, ["image", null]);
+  listings.length = 0;
+  await explorer.page(new URLSearchParams({ modality: "text" }));
+  assert.deepEqual(listings, [null]);
+  explorer.dropCorpora(new Set(["legacy"]));
+  listings.length = 0;
+  await explorer.page(new URLSearchParams({ modality: "image" }));
+  assert.deepEqual(listings, ["image", null]);
+});
