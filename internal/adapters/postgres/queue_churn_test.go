@@ -15,6 +15,7 @@ import (
 // Owns the hot-table upgrade contract against real PostgreSQL. Existing lease
 // fencing tests remain the owner of stale-worker exclusion.
 func TestHotSmallTablesUpgrade(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := queueWorkPool(t, ctx)
@@ -67,12 +68,10 @@ EXISTS(SELECT FROM queue_document_attempts WHERE organization='upgrade' AND toke
 // Owns bounded cleanup, including a concurrent writer's locked expired row.
 // A smaller batch or a removed lease predicate/limit fails at this boundary.
 func TestQueueAttemptCleanupPreservesLiveAndLockedRows(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if _, err := pool.Exec(ctx, `INSERT INTO queue_document_attempts
 SELECT 'cleanup','test',i::text,'document',nextval('queue_document_attempt_tokens'),'-infinity'::timestamptz
 FROM generate_series(1,1002) s(i);
@@ -113,12 +112,10 @@ FROM queue_document_attempts`).Scan(&remaining, &live); err != nil || remaining 
 // Owns the storage cost of lease renewal: concurrent writers must mostly use
 // HOT updates, rather than churn an index on each new expiry timestamp.
 func TestConcurrentQueueAttemptsUseHOTRenewals(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	const writers, renewals, cycles = 32, 50, 40
 	start := make(chan struct{})
 	errors := make(chan error, writers)

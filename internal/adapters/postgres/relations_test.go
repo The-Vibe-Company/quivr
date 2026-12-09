@@ -2,41 +2,21 @@ package postgres_test
 
 import (
 	"context"
-	"encoding/json"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Relation resolution must reuse the canonical eligibility guards; a missing,
 // unready, quarantined, withdrawn or unauthorized target is indistinguishable.
 func TestRelationResolutionEligibilityGuards(t *testing.T) {
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := adapterPool(t, ctx)
 	scope := corpus.Scope{Organization: "adapter-relations", Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
 	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "relations", Name: "Relations"})
 	if err != nil {

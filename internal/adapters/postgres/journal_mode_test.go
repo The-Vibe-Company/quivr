@@ -15,6 +15,7 @@ import (
 // feed cursors. Reinitializing a sequence beside live writers, or handing back
 // an old legacy head, would reuse positions or lose the original traversal.
 func TestJournalModeCutoverKeepsHistoricalPositionsAndReplay(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

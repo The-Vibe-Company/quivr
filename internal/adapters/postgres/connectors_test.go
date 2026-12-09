@@ -23,6 +23,7 @@ import (
 // the real store: idempotent create, namespace ownership, sealed credentials,
 // leased claims, stale-run fencing and transactional health events.
 func TestConnectorInstancesPersistSecretsSealedAndScheduleOneRunAtATime(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -240,7 +241,7 @@ func TestConnectorInstancesPersistSecretsSealedAndScheduleOneRunAtATime(t *testi
 	// start: a real archive must wait behind the admitted source attempt.
 	for {
 		var waiting bool
-		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity a, unnest(pg_blocking_pids(a.pid)) blocker(pid) JOIN pg_locks l ON l.pid=blocker.pid WHERE l.relation='corpora'::regclass AND l.mode='RowShareLock')`).Scan(&waiting); err != nil {
+		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity a, unnest(pg_blocking_pids(a.pid)) blocker(pid) JOIN pg_locks l ON l.pid=blocker.pid WHERE a.datname=current_database() AND l.relation='corpora'::regclass AND l.mode='RowShareLock')`).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		if waiting {
@@ -484,6 +485,7 @@ func TestConnectorInstancesPersistSecretsSealedAndScheduleOneRunAtATime(t *testi
 // TestReceiptProbeRecognisesOnlyTheAcceptedIdempotencyKey backs the connector
 // pre-download skip: a key is known only once its command was accepted.
 func TestReceiptProbeRecognisesOnlyTheAcceptedIdempotencyKey(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -515,6 +517,7 @@ func TestReceiptProbeRecognisesOnlyTheAcceptedIdempotencyKey(t *testing.T) {
 // TestScheduleChangesCommitOnlyActualChangesAndPullShorterRunsIn drives the
 // schedule command against the real store.
 func TestScheduleChangesCommitOnlyActualChangesAndPullShorterRunsIn(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -593,6 +596,7 @@ func TestScheduleChangesCommitOnlyActualChangesAndPullShorterRunsIn(t *testing.T
 // before the interval floor after the last run nor before the source's
 // Retry-After, repeats harmlessly and is refused once disabled.
 func TestRunRequestsPullTheNextRunInWithinTheFloorAndRetryAfter(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -681,6 +685,7 @@ func (s *drainingSource) Fetch(_ context.Context, req connectors.FetchRequest) (
 	return page, nil
 }
 func TestAcquisitionDrainsConsecutiveRunsThenWaitsForItsInterval(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -761,6 +766,7 @@ func TestAcquisitionDrainsConsecutiveRunsThenWaitsForItsInterval(t *testing.T) {
 // A bulk deferral finishes the lease with a bounded delay and exposes the
 // reason through connector health, including after a committed checkpoint.
 func TestConnectorBulkDeferralScheduleAndDiagnostics(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

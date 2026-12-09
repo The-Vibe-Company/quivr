@@ -15,12 +15,10 @@ import (
 // A bounded resumable pass must repair those omissions, retain availability
 // after initialization, and remove cached work whose canonical row was deleted.
 func TestQueueReconciliationRepairsPreviousWriterChanges(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	for i := 1; i <= 3; i++ {
 		seedQueueRecord(t, ctx, pool, "example", fmt.Sprintf("record-%d", i), fmt.Sprintf("version-%d", i), "text", "idle", 1, true)
@@ -200,12 +198,10 @@ func TestQueueReconciliationRepairsPreviousWriterChanges(t *testing.T) {
 // A scope transition must commit without reading every item. The scope's
 // source table is deliberately unavailable; paged repair happens afterward.
 func TestQueueOperationTransitionDoesNotReadWholeScope(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	if _, err := pool.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version) VALUES('target','target','example'); INSERT INTO operations(organization,id,kind,corpus_id,request_key,canonical_request,target_generation_id) VALUES('example','scope','quarantine_reprocess','corpus','scope','','target')`); err != nil {
 		t.Fatal(err)

@@ -19,6 +19,7 @@ import (
 // they follow. Every other writer waits while the Organization journal is
 // locked, so an observation-only round trip delays the whole Organization.
 func TestJournalEventsCarryQueueObservationsInTheirRoundTrip(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

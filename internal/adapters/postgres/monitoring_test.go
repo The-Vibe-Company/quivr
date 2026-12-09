@@ -2,10 +2,8 @@ package postgres_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -21,6 +19,7 @@ import (
 )
 
 func TestSavedQueryVectorsAreFrozenAndReplayDoesNotEncode(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -78,21 +77,7 @@ func TestSavedQueryVectorsAreFrozenAndReplayDoesNotEncode(t *testing.T) {
 
 func adapterPool(t testing.TB, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	pool, err := pgxpool.NewWithConfig(ctx, postgres.AdapterPoolConfig(t, ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +90,7 @@ func adapterPool(t testing.TB, ctx context.Context) *pgxpool.Pool {
 // public event per pinned Corpus, idempotent replay and disable, and that
 // replaying creation never reenables a disabled Subscription.
 func TestSubscriptionActivationBoundaryAndDisable(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -243,6 +229,7 @@ func TestSubscriptionActivationBoundaryAndDisable(t *testing.T) {
 // same idempotency key: every caller observes one resource and the journal
 // records each fact once.
 func TestConcurrentMonitoringReplaysConverge(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

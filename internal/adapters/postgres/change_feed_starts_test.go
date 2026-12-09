@@ -19,6 +19,7 @@ import (
 // lower writer is still open at that snapshot. A safe-head-only reader would
 // replay the old row, while a max-visible reader would skip the lower writer.
 func TestChangeFeedStartExcludesVisibleBacklogAndKeepsInFlightRows(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

@@ -27,12 +27,10 @@ var hashSpaces = map[string]string{"example.hash_embedder.small": plugins.SpaceS
 // Persisted plans, not registrations, own recipe lineage through adoption,
 // delayed activation, reload and rollback. The rebuild lifecycle owns serving.
 func TestIngestionTuningPlanLineage(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := postgres.PluginStore{Pool: pool}
 	raw, err := os.ReadFile(hashEmbedder)
 	if err != nil {
@@ -289,6 +287,7 @@ func roles(p registry.Plan) map[string]string {
 // api and worker start together, the earlier plan staying readable; the same
 // configuration again changes nothing.
 func TestPluginConfigurationReconcilesAnEarlierPlan(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := scratchDatabase(t, ctx)
@@ -357,12 +356,10 @@ func TestPluginConfigurationReconcilesAnEarlierPlan(t *testing.T) {
 // registers in one transaction, so a space the registry refuses leaves the
 // active plan as it was.
 func TestPluginActivationCommitsWithTheSpaceRegistry(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := postgres.PluginStore{Pool: pool}
 	service := registry.Service{Store: store, Spaces: app.Config{}.DeploymentSpaces, Reach: func(context.Context, registry.Registration) error { return nil }}
 	applied, err := store.ApplyConfiguration(ctx, configured(t, plugins.PinConfig{Manifest: hashEmbedder, Endpoint: "http://127.0.0.1:9960", Spaces: hashSpaces}))
@@ -488,12 +485,10 @@ var operatorScope = corpus.Scope{Organization: "org_ops", Actions: []string{regi
 // registration, and unavailable attempts have independent registration
 // budgets.
 func TestPinnedWorkDrainsTheRegistrationItNames(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := postgres.PluginStore{Pool: pool}
 	seed := configuredIngestion(t, plugins.IngestionRouting{Default: "example.hash_embedder"},
 		plugins.PinConfig{Manifest: hashEmbedder, Endpoint: "http://127.0.0.1:9960", Spaces: hashSpaces},
@@ -617,12 +612,10 @@ func TestPinnedWorkDrainsTheRegistrationItNames(t *testing.T) {
 // request; a plugin that does not answer leaves the plan as it was; and the
 // history lists the plans newest first.
 func TestRollbackRestoresThePreviousPlan(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := postgres.PluginStore{Pool: pool}
 	var unreachable error
 	service := registry.Service{Store: store, Spaces: app.Config{}.DeploymentSpaces, Reach: func(context.Context, registry.Registration) error { return unreachable }}
@@ -725,12 +718,10 @@ func TestRollbackRestoresThePreviousPlan(t *testing.T) {
 // old provider, rollback restores it, and releasing its pinned work makes it
 // inactive while the other provider stays active.
 func TestRetrievalProvidersPersistIndependentLifecycles(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := postgres.PluginStore{Pool: pool}
 	seed := configured(t,
 		plugins.PinConfig{Manifest: "../../../plugins/core-retrieve/quivr-plugin.yaml", Endpoint: "http://127.0.0.1:9970"},
@@ -788,12 +779,10 @@ func TestRetrievalProvidersPersistIndependentLifecycles(t *testing.T) {
 // A plan recorded before per-provider roles stays immutable and remains a
 // rollback target after startup reconciliation and an operator upgrade.
 func TestLegacyRetrievalPlanCanReconcileAndRollback(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	store := postgres.PluginStore{Pool: pool}
 	seed := configured(t, plugins.PinConfig{Manifest: "../../../plugins/core-retrieve/quivr-plugin.yaml", Endpoint: "http://127.0.0.1:9970"})
 	legacy := seed

@@ -17,6 +17,7 @@ import (
 // the reason naming the plan and the plugin version; its Receipt shows the
 // code and message. A later stop with a code only never shows the old reason.
 func TestStoppedEnrichmentNamesItsPlanAndPlugin(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

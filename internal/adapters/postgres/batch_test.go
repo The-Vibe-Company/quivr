@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
@@ -16,34 +15,16 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/transport/httpapi"
 	"github.com/The-Vibe-Company/quivr/internal/uploads"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Each batch entry is its own acceptance transaction: an entry interrupted at
 // its last write leaves no Receipt, outbox row, Record or journal event, while
 // the peers around it stay committed, and replaying the batch converges.
 func TestBatchEntryFailureLeavesNoTraceAndKeepsPeers(t *testing.T) {
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := adapterPool(t, ctx)
 	scope := corpus.Scope{Organization: "adapter-batch", Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
 	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "adapter-batch", Name: "Adapter batch"})
 	if err != nil {

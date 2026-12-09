@@ -2,50 +2,24 @@ package postgres_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/operations"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-func rebuildAdapterPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
-	t.Helper()
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
-}
 
 // Acceptance identity is Organization + Corpus + rebuild route + key; the
 // changed-request conflict is only reachable here because the public
 // ActionRequest carries nothing but the key.
 func TestRebuildAcceptanceReplayConflictAndJournal(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	org := fmt.Sprintf("adapter-operations-%d", time.Now().UnixNano())
 	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write"}, Corpora: []string{"*"}}
 	corpora := corpus.Service{Store: postgres.Store{Pool: pool}}

@@ -22,6 +22,7 @@ import (
 // owns the batch atomicity and commit-order contract; single-writer owners
 // cannot catch a loop which commits each member separately.
 func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -90,7 +91,7 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 	go func() { done <- commitPrepared(ctx, postgres.MaterializationStore{Pool: blocked}, entries[:2]) }()
 	for {
 		var waiting bool
-		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock')`, org).Scan(&waiting); err != nil {
+		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock')`, org).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		if waiting {
@@ -214,7 +215,7 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 		go func() { done <- (postgres.MaterializationStore{Pool: blocked}).CommitIngestion(ctx, commits) }()
 		for {
 			var waiting bool
-			if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock')`, org+"/cancel").Scan(&waiting); err != nil {
+			if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock')`, org+"/cancel").Scan(&waiting); err != nil {
 				t.Fatal(err)
 			}
 			if waiting {
@@ -431,6 +432,7 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 // SQL group's feed contract above: a provider outage still materializes the
 // accepted receipt, and a healthy provider publishes keywords before vectors.
 func TestBulkPreparedPublicationKeepsMaterializationFallback(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

@@ -15,6 +15,7 @@ import (
 // wins whatever order the flushes arrive in. Pruning one resolution leaves
 // the others and every recent row.
 func TestObservabilityRollupsMergeAndPrune(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	store := postgres.ObservabilityStore{Pool: adapterPool(t, ctx)}
@@ -75,6 +76,7 @@ func TestObservabilityRollupsMergeAndPrune(t *testing.T) {
 // counted admin reads (documents per source, top queries) rely on both to
 // stay bounded however many keys clients created.
 func TestObservabilityRankingTotalsEveryKey(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	store := postgres.ObservabilityStore{Pool: adapterPool(t, ctx)}

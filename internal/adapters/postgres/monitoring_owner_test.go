@@ -41,6 +41,7 @@ func (f ownerFixture) mustCreate(key, owner string) monitoring.Subscription {
 // by owner and of global Subscriptions (active, visible, paged by ID), and a
 // Match with its notice and change feed event. Global ones carry none.
 func TestSubscriptionOwnerReadsAndListing(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx := context.Background()
 	f := newOwnerFixture(t, ctx)
 	owned := f.mustCreate("owned", "user-123")

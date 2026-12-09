@@ -56,9 +56,10 @@ func routingPlanKind(node map[string]any) string {
 }
 
 func TestRoutingPromotionCountsWithoutExclusiveLock(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, nil); err != nil {
 		t.Fatal(err)
 	}

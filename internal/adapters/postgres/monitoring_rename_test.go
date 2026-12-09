@@ -14,6 +14,7 @@ import (
 // new Version, keeps the Matches it produced, commits one renamed event per
 // real change, replays per key, and is refused once the resource is deleted.
 func TestRenameChangesOnlyTheName(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newEditFixture(t, ctx, "adapter-rename-")

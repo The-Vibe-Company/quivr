@@ -27,6 +27,7 @@ type parallelQueueReconciliationResult struct {
 // its aggregate lock, which would block the correction and transfer the old
 // counter wait into the producer transaction.
 func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -361,7 +362,7 @@ func waitForParallelQueueLock(t *testing.T, ctx context.Context, pool *pgxpool.P
 		var waiting bool
 		if err := pool.QueryRow(ctx, `SELECT EXISTS(
 			SELECT FROM pg_stat_activity
-			WHERE application_name=$1 AND wait_event_type='Lock'
+			WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock'
 			  AND query ~ 'queue_(backlog|metric)_totals'
 		)`, application).Scan(&waiting); err != nil {
 			t.Fatal(err)
@@ -385,7 +386,7 @@ func parallelQueueReconcilerStillWaiting(t *testing.T, ctx context.Context, pool
 	var waiting bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS(
 		SELECT FROM pg_stat_activity
-		WHERE application_name=$1 AND wait_event_type='Lock'
+		WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock'
 		  AND query ~ 'queue_(backlog|metric)_totals'
 	)`, application).Scan(&waiting); err != nil {
 		t.Fatal(err)

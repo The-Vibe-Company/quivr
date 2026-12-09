@@ -30,6 +30,7 @@ func (f controlFixture) superseded(id string) {
 // reverse acceptance order: the earlier one can no longer activate over the
 // later one, ends failed with operation_superseded and leaves the route alone.
 func TestEarlierRebuildCannotActivateOverLaterOne(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "order-reverse")
 	defer cancel()
 	a := f.corpus("a")
@@ -63,6 +64,7 @@ func TestEarlierRebuildCannotActivateOverLaterOne(t *testing.T) {
 // Finishing in acceptance order still activates both, and a newer retrieval
 // configuration outranks a later-accepted rebuild pinned to the older one.
 func TestActivationOrderKeepsInOrderFinishAndConfigurationPrecedence(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "order-forward")
 	defer cancel()
 	a, b := f.corpus("a"), f.corpus("b")
@@ -93,6 +95,7 @@ func TestActivationOrderKeepsInOrderFinishAndConfigurationPrecedence(t *testing.
 // A queued Operation already outranked by an activated later one fails at
 // its first step instead of building a generation that can never serve.
 func TestOutrankedRebuildFailsBeforeBuilding(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "order-early")
 	defer cancel()
 	a := f.corpus("a")
@@ -112,6 +115,7 @@ func TestOutrankedRebuildFailsBeforeBuilding(t *testing.T) {
 
 // Concurrent activations of two ready rebuilds always leave the later one routed.
 func TestConcurrentActivationsConvergeOnLaterAcceptance(t *testing.T) {
+	parallelAdapterTest(t)
 	f, cancel := newControlFixture(t, "order-race")
 	defer cancel()
 	a := f.corpus("a")

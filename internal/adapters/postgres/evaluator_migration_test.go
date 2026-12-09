@@ -57,9 +57,10 @@ func alertsVersion(t *testing.T, version string) registry.Registration {
 // and refuses a Version that is no longer current. Both versions stay listed
 // as evaluators Subscription Versions may pin, the earlier plan's first.
 func TestAlertRuleVersionDrainsUntilItsSubscriptionsMove(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}

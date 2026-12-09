@@ -15,9 +15,10 @@ import (
 // Enrichment only serves search for a Record's current, eligible Version; any
 // other Version's enrichment must end instead of retrying.
 func TestEnrichmentEligibilityFollowsCurrentEligibleVersion(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	org := "adapter-eligibility-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
 	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "eligibility", Name: "Eligibility"})

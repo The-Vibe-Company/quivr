@@ -14,9 +14,10 @@ import (
 // independent fences and Organization scoping through a real adapter caller;
 // withdrawal's transaction and retrieval currentness have separate owners.
 func TestRecordGoneFence(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	defer pool.Close()
 	org := fmt.Sprintf("adapter-gone-%d", time.Now().UnixNano())
 	for _, organization := range []string{org, org + "-other"} {

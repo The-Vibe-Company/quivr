@@ -48,6 +48,7 @@ func assertAllPlaceholdersBound(t *testing.T, label, sql string, args []any) {
 // Owns placeholder parity between SQL text and bound arguments for both facet
 // SQL builders, catching orphaned parameters (SQLSTATE 42P18) without a database.
 func TestFacetSQLPlaceholderBindings(t *testing.T) {
+	t.Parallel()
 	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	before := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
 	singleFieldTypes := []content.FacetField{
@@ -182,12 +183,10 @@ func (t *facetSQLTracer) count(substr string) int {
 // including tie-breaking, duplicate/empty/null arrays, eligibility fences, ACLs,
 // metadata AnyOf filters, sampling (below), and fallback when filter_indexed=false.
 func TestFacetPostingParity(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if err := EnsureIndexes(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

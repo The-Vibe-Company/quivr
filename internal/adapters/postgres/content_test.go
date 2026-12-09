@@ -2,9 +2,7 @@ package postgres_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
 	"testing"
 	"time"
 
@@ -20,27 +18,10 @@ func publication(text, manifest content.Blob) content.Publication {
 }
 
 func TestPublicationRollbackAndCommitOrderedJournal(t *testing.T) {
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("real PostgreSQL suite runs inside make verify")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := adapterPool(t, ctx)
 	scope := corpus.Scope{Organization: "adapter-transactions", Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
 	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "adapter", Name: "Adapter"})
 	if err != nil {
@@ -228,7 +209,7 @@ func TestPublicationRollbackAndCommitOrderedJournal(t *testing.T) {
 		}
 		var blocked bool
 		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity
- WHERE application_name='adapter-journal-contender' AND wait_event_type='Lock')`).Scan(&blocked); err != nil {
+ WHERE datname=current_database() AND application_name='adapter-journal-contender' AND wait_event_type='Lock')`).Scan(&blocked); err != nil {
 			t.Fatal(err)
 		}
 		if blocked {

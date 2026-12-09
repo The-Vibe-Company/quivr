@@ -22,6 +22,7 @@ import (
 )
 
 func TestAsyncRoutingRollbackKeepsReadableGapAndRecoversBothVersions(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	f := newIngestionOwnerFixture(t, ctx)

@@ -20,11 +20,9 @@ import (
 // Exercise the deployed modality trigger through a fresh grouped commit,
 // then check that a no-op baseline replay preserves both canonical tuples.
 func TestCommitIngestionKeepsModalityAndReplayTuples(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	const org = "pipeline-modality"
 	seedQueueCorpus(t, ctx, pool, org)
 	trigger, err := os.ReadFile("../../../scripts/record_catalog_modality_sync.sql")

@@ -32,10 +32,7 @@ func (a *attemptStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQ
 // that counts attempt statements.
 func trackerTestPool(t testing.TB, ctx context.Context) (*pgxpool.Pool, *attemptStatements) {
 	t.Helper()
-	base := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, base); err != nil {
-		t.Fatal(err)
-	}
+	base := MigratedAdapterPool(t, ctx)
 	config := base.Config().Copy()
 	config.MaxConns = 16
 	counter := &attemptStatements{}
@@ -53,6 +50,7 @@ func trackerTestPool(t testing.TB, ctx context.Context) (*pgxpool.Pool, *attempt
 // item's result, a repeated item never shares a statement (one upsert cannot
 // affect a row twice), and a request withdrawn while queued is never sent.
 func TestAttemptLaneCoalescesDistinctItemsAndWithdrawsCanceled(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	entered, hold := make(chan struct{}), make(chan struct{})
@@ -132,6 +130,7 @@ func TestAttemptLaneCoalescesDistinctItemsAndWithdrawsCanceled(t *testing.T) {
 // statement extends every held lease and drops only the one another attempt
 // took over, and the shared releases delete exactly the rows still owned.
 func TestQueueTrackerCoalescedAttemptsKeepTheirOwnRows(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool, counter := trackerTestPool(t, ctx)

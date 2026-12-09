@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,27 +21,10 @@ import (
 
 // Fault injection here targets the PostgreSQL atomic boundary; public journeys own end-to-end publication.
 func TestBaselinePromotionRollbackAndHydrationFences(t *testing.T) {
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		t.Skip("make verify real adapters")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := adapterPool(t, ctx)
 	scope := corpus.Scope{Organization: "adapter-promotion", Actions: []string{"corpora:write", "content:write", "content:read", "search:query"}, Corpora: []string{"*"}}
 	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "promotion", Name: "Promotion"})
 	if err != nil {
@@ -333,6 +315,7 @@ func (p hydrationPlan) relationPages(relation string) int {
 // on a new deployment or while a backfill grows it. PostgreSQL reports the
 // pages each lookup reads through auto_explain on the store's own connection.
 func TestHydrationCostFollowsTheBatch(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

@@ -47,7 +47,7 @@ type ingestionOwnerFixture struct {
 
 func newIngestionOwnerFixture(t *testing.T, ctx context.Context) ingestionOwnerFixture {
 	t.Helper()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	manifest := "../../../tests/plugin-contract/ingestion-valid/quivr-plugin.yaml"
 	aEndpoint := startIngestionFixture(t, ctx, hashEmbedder, "ingestion-valid")
 	bEndpoint := startIngestionFixture(t, ctx, manifest, "ingestion-split")
@@ -103,6 +103,7 @@ func newIngestionOwnerFixture(t *testing.T, ctx context.Context) ingestionOwnerF
 }
 
 func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	f := newIngestionOwnerFixture(t, ctx)
@@ -647,7 +648,7 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 			break
 		}
 		var waiting bool
-		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name='promotion-race' AND wait_event_type='Lock')`).Scan(&waiting); err != nil {
+		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='promotion-race' AND wait_event_type='Lock')`).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		if waiting {

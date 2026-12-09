@@ -17,6 +17,7 @@ import (
 // Real PostgreSQL owns reservation concurrency, multi-key rollback, instance
 // isolation, expiry, and token-scoped release. Explicit times avoid waits.
 func TestConnectorReplayReservationsAreAtomicAndExpire(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

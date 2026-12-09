@@ -216,6 +216,7 @@ func (f textPackFixture) publishStandalone(t testing.TB, ctx context.Context, re
 }
 
 func TestVersionTextPackMaterializationAndHydration(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	f := newTextPackFixture(t, ctx)

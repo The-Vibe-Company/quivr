@@ -10,6 +10,7 @@ import (
 )
 
 func TestSaveSegmentationPurgeFailureRollsBackProgress(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tracer := &segmentWriteTracer{}
 	pool := segmentWritePool(t, ctx, 1, tracer)

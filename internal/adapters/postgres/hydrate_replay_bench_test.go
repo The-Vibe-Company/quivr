@@ -379,6 +379,7 @@ func BenchmarkHybridLeanHydration(b *testing.B) {
 // stale projection payload after changing each authority, then forces a
 // grant revocation while a mixed batch is waiting on canonical object bytes.
 func TestHotFenceHydration(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx := visibility.WithPrincipals(t.Context(), []string{"reader"})
 	pool := adapterPool(t, ctx)
 	f := newLeadFixture(t, ctx, pool, 1)

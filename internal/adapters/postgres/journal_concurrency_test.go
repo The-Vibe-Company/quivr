@@ -16,6 +16,7 @@ import (
 // The storage owner observes commit order through the feed, using a database
 // barrier rather than goroutine completion order or a timing threshold.
 func TestConcurrentPublicationsKeepCommittedCursorWindows(t *testing.T) {
+	parallelAdapterTest(t)
 	for _, withdraw := range []bool{false, true} {
 		t.Run(fmt.Sprintf("withdraw=%v", withdraw), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -71,7 +72,7 @@ func TestConcurrentPublicationsKeepCommittedCursorWindows(t *testing.T) {
 			}()
 			for {
 				var blocked bool
-				if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock')`, scope.Organization).Scan(&blocked); err != nil {
+				if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock')`, scope.Organization).Scan(&blocked); err != nil {
 					t.Fatal(err)
 				}
 				if blocked {

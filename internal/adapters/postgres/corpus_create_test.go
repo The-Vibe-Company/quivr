@@ -19,6 +19,7 @@ import (
 // index entries of its competitor. Identical requests must converge on one
 // Corpus and a changed payload must stay an idempotency conflict.
 func TestConcurrentCorpusCreationConverges(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -70,7 +71,7 @@ func TestConcurrentCorpusCreationConverges(t *testing.T) {
 	// Observe every competitor blocked on the open row, not elapsed time.
 	for {
 		var waiting int
-		if err = pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock'`, org).Scan(&waiting); err != nil {
+		if err = pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock'`, org).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		if waiting == cap(identical)+1 {

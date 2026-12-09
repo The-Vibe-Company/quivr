@@ -10,6 +10,7 @@ import (
 // admin cutover. Relation locks synchronize the actual SQL count, without a
 // production hook or a wall-clock delay.
 func TestBackfillCountReleasesRouting(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	f := newBackfillFixture(t, ctx, 1, 0)

@@ -20,6 +20,7 @@ import (
 // instance's interval, missed deliveries cleared only by a delivery with
 // items, and access refusals shown as Connector Health.
 func TestPushHealthComesFromPullReportsAndDeliveriesAndRelaxesPull(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

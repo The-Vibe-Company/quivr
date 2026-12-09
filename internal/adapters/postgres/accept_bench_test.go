@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,24 +75,7 @@ var (
 
 func acceptTracedPool(tb testing.TB, ctx context.Context, tracer *acceptMetricsTracer) *pgxpool.Pool {
 	tb.Helper()
-	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if path == "" {
-		tb.Skip("real PostgreSQL suite runs inside make adapter-postgres")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	var cfg struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		tb.Fatal(err)
-	}
-	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
-	if err != nil {
-		tb.Fatal(err)
-	}
+	poolCfg := AdapterPoolConfig(tb, ctx)
 	if tracer != nil {
 		poolCfg.ConnConfig.Tracer = tracer
 	}
@@ -201,6 +183,7 @@ func BenchmarkAccept(b *testing.B) {
 // TestAcceptRoundTripsAndConnectionBudget guards the accept-path round-trip
 // and single-connection budgets against real PostgreSQL.
 func TestAcceptRoundTripsAndConnectionBudget(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	tracer := &acceptMetricsTracer{}
@@ -369,6 +352,7 @@ func TestAcceptRoundTripsAndConnectionBudget(t *testing.T) {
 // replays return byte-identical receipts, and parallel claim locking produces
 // zero dead-tuple rewrites (n_tup_upd == 0) on journal_request_claims.
 func TestAcceptConcurrentReplaysConverge(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	pool := acceptTracedPool(t, ctx, nil)
@@ -502,6 +486,7 @@ func TestAcceptConcurrentReplaysConverge(t *testing.T) {
 // ingestion_receipts INSERT and proves SubmissionStore.Accept recovers cleanly
 // without double-committing.
 func TestAcceptDeadlockRetryRealPostgres(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	pool := acceptTracedPool(t, ctx, nil)
@@ -556,6 +541,7 @@ func TestAcceptDeadlockRetryRealPostgres(t *testing.T) {
 // TestJournalRetryDeadlockBackoffAndCancellation exercises 40P01 retry bounds,
 // bounded exponential backoff, and ctx.Done() cancellation without Docker.
 func TestJournalRetryDeadlockBackoffAndCancellation(t *testing.T) {
+	t.Parallel()
 	deadlockErr := func() error {
 		return &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}
 	}
@@ -690,6 +676,7 @@ func TestJournalRetryDeadlockBackoffAndCancellation(t *testing.T) {
 // for journal_request_claims lock acquisition never issues no-op DO UPDATE
 // tuple rewrites.
 func TestJournalClaimSQLUsesDoNothingAndSelectForUpdate(t *testing.T) {
+	t.Parallel()
 	if strings.Contains(strings.ToUpper(journalClaimInsertSQL), "DO UPDATE") {
 		t.Fatalf("journalClaimInsertSQL still performs DO UPDATE: %s", journalClaimInsertSQL)
 	}
@@ -728,6 +715,7 @@ func TestJournalClaimSQLUsesDoNothingAndSelectForUpdate(t *testing.T) {
 // matching, digest slot resolution, visibility predicate construction, and
 // inline Receipt hydration without requiring Docker.
 func TestAcceptLookupAndHydrationContracts(t *testing.T) {
+	t.Parallel()
 	t.Run("metrics-tracer", func(t *testing.T) {
 		tracer := &acceptMetricsTracer{}
 		ctx := t.Context()

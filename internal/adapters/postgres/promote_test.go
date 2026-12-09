@@ -47,10 +47,14 @@ func restoreRegistry(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 // former space back restores it; and registering the deployment's spaces
 // keeps the operator's choice while the plugin enables both spaces.
 func TestPromoteSpace(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	f := newBackfillFixture(t, ctx, 2, 0)
-	other := newBackfillFixtureForPlugin(t, ctx, 1, 0, "example.other_fill")
+	other := newBackfillFixtureWithPool(t, ctx, f.pool, 1, 0, "example.other_fill")
+	// Keep a same-owner Corpus uncovered so a normal promotion still refuses
+	// once f is covered. The other owner's Corpus exercises owner isolation.
+	newBackfillFixtureWithPool(t, ctx, f.pool, 1, 0, "example.fill")
 	store := f.store
 	restoreRegistry(t, ctx, f.pool)
 	if _, err := f.pool.Exec(ctx, `UPDATE vector_spaces SET role=CASE WHEN id=$1 OR id=$2 THEN 'served' ELSE 'evaluation' END WHERE id=$1 OR id=$2 OR role='served'`, f.served, other.served); err != nil {
@@ -84,7 +88,7 @@ func TestPromoteSpace(t *testing.T) {
 	// reads how covering this Corpus's last segments changes the measure.
 	_, err := store.PromoteSpace(ctx, f.target, false)
 	var incomplete *backfill.IncompleteError
-	if !errors.As(err, &incomplete) || incomplete.Promotion.SegmentsMissing < 2 {
+	if !errors.As(err, &incomplete) || incomplete.Promotion.CorporaIncomplete < 2 || incomplete.Promotion.SegmentsMissing < 4 {
 		t.Fatalf("an incomplete space: %v", err)
 	}
 	before := incomplete.Promotion
@@ -95,10 +99,7 @@ func TestPromoteSpace(t *testing.T) {
 		f.cover(t, ctx, f.versions[1], p.ID, f.target)
 	}
 	_, err = store.PromoteSpace(ctx, f.target, false)
-	switch {
-	case err == nil && before.CorporaIncomplete != 1:
-		t.Fatalf("promoted with %d other incomplete Corpora", before.CorporaIncomplete-1)
-	case err != nil && (!errors.As(err, &incomplete) || incomplete.Promotion.CorporaIncomplete != before.CorporaIncomplete-1 || incomplete.Promotion.SegmentsMissing != before.SegmentsMissing-2):
+	if !errors.As(err, &incomplete) || incomplete.Promotion.CorporaIncomplete != before.CorporaIncomplete-1 || incomplete.Promotion.SegmentsMissing != before.SegmentsMissing-2 {
 		t.Fatalf("the measure after covering this Corpus: %v, before %+v", err, before)
 	}
 

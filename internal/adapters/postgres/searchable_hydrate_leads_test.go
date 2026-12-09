@@ -242,6 +242,7 @@ func legacyLeads(ctx context.Context, reader content.Service, scope corpus.Scope
 // and Corpus fence on hits and leads alike. A cold read keeps its post-read
 // recheck.
 func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -503,6 +504,7 @@ func (*snapshotProbe) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEn
 // leader's exported snapshot. Hydration that starts after the withdrawal
 // fences it.
 func TestHydrationShardsShareOneSnapshot(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -621,6 +623,7 @@ func BenchmarkHydrateWarmLeads(b *testing.B) {
 // their batch indexes exactly as the result holds them, and Service.Hydrate
 // still rechecks after cold prefetched reads but not when every blob is warm.
 func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)

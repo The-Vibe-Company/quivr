@@ -24,11 +24,9 @@ import (
 )
 
 func TestCatalogModalityAndFacetsByServingCoverage(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if err := EnsureIndexes(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

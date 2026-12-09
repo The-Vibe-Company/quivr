@@ -20,6 +20,7 @@ import (
 )
 
 func TestDurableEmbeddingConflictAndAtomicEnrichment(t *testing.T) {
+	parallelAdapterTest(t)
 	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
 	if path == "" {
 		t.Skip("make verify real adapters")
@@ -143,9 +144,10 @@ func TestDurableEmbeddingConflictAndAtomicEnrichment(t *testing.T) {
 // which require them, kept them. The index and ranker are stubs; routing,
 // coverage, hydration and the candidate routing between them are real.
 func TestEnrichedHitKeepsItsArtifactInEverySearchMode(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	store := contentStores(pool)
 	org := "adapter-hit-artifact-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read", "search:query"}, Corpora: []string{"*"}}
@@ -248,6 +250,7 @@ func (e unitQueryEmbedder) Space() content.VectorSpace { return e.space }
 // A late embedding commit settles withdrawn work without attaching vectors
 // or claiming that enrichment became available.
 func TestWithdrawnEnrichmentCompletionSettlesProgress(t *testing.T) {
+	parallelAdapterTest(t)
 	for _, completion := range []string{"commit", "discard", "discard after cutover", "reconcile historical cuts"} {
 		t.Run(completion, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -384,9 +387,10 @@ SELECT $1,collection,profile_version,space_id,source_namespace_projected,spaces,
 // Enrichment deadlines are counted per Version and survive the worker, so
 // the bound on them holds across retries and restarts.
 func TestEnrichmentTimeoutsCountPerVersion(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	store := contentStores(rebuildAdapterPool(t, ctx))
+	store := contentStores(adapterPool(t, ctx))
 	org := "adapter-timeouts-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	var got []int
 	for _, version := range []string{"version_a", "version_a", "version_b", "version_a"} {

@@ -26,6 +26,7 @@ import (
 // Delivery/notice/event/outbox, and rechecks that stop disabled Subscriptions
 // and withdrawn Records from committing.
 func TestEvaluationDispatchAndAtomicMatchCommit(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	ctx = telemetry.Extract(ctx, http.Header{"Traceparent": {"00-11111111111111111111111111111111-2222222222222222-01"}})
@@ -576,10 +577,11 @@ INSERT INTO change_events(organization,sequence,event_id,corpus_id,event_type,re
 // budget and atomic multi-event dispatch boundary; pagination eligibility is
 // covered by TestEvaluationDispatchAndAtomicMatchCommit.
 func TestEvaluationFanOutEventBudgetAndPrefixRollback(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	first := newCorrectionFixture(t, ctx, "adapter-dispatch-a-")
-	second := newCorrectionFixture(t, ctx, "adapter-dispatch-b-")
+	first := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-dispatch-a-")
+	second := newCorrectionFixture(t, ctx, first.pool, "adapter-dispatch-b-")
 	fixtures := []*correctionFixture{first, second}
 	for _, f := range fixtures {
 		f.subscribe("s")

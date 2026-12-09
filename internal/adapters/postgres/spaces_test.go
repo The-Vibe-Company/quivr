@@ -33,9 +33,10 @@ func pluginSpace(owner, name string, dimensions int, role string) content.Regist
 // a plugin segmentation reads back identical after PostgreSQL stores it;
 // coverage counts the current segments holding a vector in each space.
 func TestVectorSpaceRegistryAndNamedSpaceCoverage(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	store := contentStores(pool)
 	served, evaluation := pluginSpace("example.words", "example.words.small", 4, content.SpaceServed), pluginSpace("example.words", "example.words.large", 6, content.SpaceEvaluation)
 	// The registry is the deployment's (the verify stack pins core.ingest):
@@ -214,7 +215,7 @@ type evaluationCoverage struct {
 
 func newEvaluationCoverage(t *testing.T, ctx context.Context) evaluationCoverage {
 	t.Helper()
-	pool := rebuildAdapterPool(t, ctx)
+	pool := adapterPool(t, ctx)
 	store := contentStores(pool)
 	org := fmt.Sprintf("adapter-evaluation-%d", time.Now().UnixNano())
 	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read", "search:query"}, Corpora: []string{"*"}}
@@ -293,6 +294,7 @@ func newEvaluationCoverage(t *testing.T, ctx context.Context) evaluationCoverage
 // Independent evaluation cuts must coexist with the serving segmentation;
 // canonical hydration keeps them out of normal searches and fences withdrawal.
 func TestIndependentEvaluationProjectionCoverage(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx := t.Context()
 	f := newEvaluationCoverage(t, ctx)
 	_, coverage, _, err := f.store.VectorSpaces(ctx, f.org, f.corpusID)
@@ -377,6 +379,7 @@ func TestIndependentEvaluationProjectionCoverage(t *testing.T) {
 // filtered after an Organization-wide scan read about 110 (THE-1137). The
 // clone is never analyzed, though autovacuum may analyze it.
 func TestVectorSpaceCoverageCountingIsBoundedBySegments(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx := t.Context()
 	f := newEvaluationCoverage(t, ctx)
 	// Statistics taken now count this Organization as one Record. Only this
@@ -401,6 +404,7 @@ func TestVectorSpaceCoverageCountingIsBoundedBySegments(t *testing.T) {
 // A measurement run on the owner's machine, never on a pull request:
 // QUIVR_MEASURE=1 make adapter-postgres args='-v -timeout 30m -run ^TestVectorSpaceCoverageSearchMeasurement$'
 func TestVectorSpaceCoverageSearchMeasurement(t *testing.T) {
+	parallelAdapterTest(t)
 	if os.Getenv("QUIVR_MEASURE") != "1" {
 		t.Skip("measurement: set QUIVR_MEASURE=1")
 	}
@@ -498,7 +502,9 @@ func (f evaluationCoverage) clone(t *testing.T, ctx context.Context, cuts, copie
 			t.Fatal(table.name, err)
 		}
 	}
-	// Clone the packed tuples and their per-file coverage alongside the content.
+	// Clone the packed tuples and per-file coverage. Expand only the original
+	// rows and resolve each cloned ID by its unique key. This keeps fixture
+	// setup bounded even when planner statistics predate the bulk load.
 	for i, query := range []string{
 		`INSERT INTO storage_segments(organization_id,segment_id)
  SELECT k.organization_id,k.segment_id||'-'||n FROM storage_segments k
@@ -508,20 +514,40 @@ func (f evaluationCoverage) clone(t *testing.T, ctx context.Context, cuts, copie
  SELECT f.organization_id,f.version_id||'-'||n,f.segmentation_id||'-'||n,f.space_id,f.corpus_id,f.recipe,f.producer,f.object_key,f.sha256,f.byte_length,f.dimensions,f.row_count,f.presence
  FROM embedding_files f JOIN storage_organizations o ON o.id=f.organization_id CROSS JOIN generate_series(1,$3::int) n
  WHERE o.organization=$1 AND f.version_id=$2`,
-		`INSERT INTO compact_embeddings(organization_id,segment_id,space_id,file_id,ordinal,vector_sha256,artifact_sha256)
- SELECT e.organization_id,cloned.id,e.space_id,cf.id,e.ordinal,e.vector_sha256,e.artifact_sha256
+		`WITH source AS MATERIALIZED (
+ SELECT e.*,k.segment_id AS segment_key,f.segmentation_id
  FROM compact_embeddings e JOIN storage_organizations o ON o.id=e.organization_id
  JOIN storage_segments k ON (k.organization_id,k.id)=(e.organization_id,e.segment_id)
- JOIN embedding_files f ON f.id=e.file_id CROSS JOIN generate_series(1,$3::int) n
- JOIN storage_segments cloned ON cloned.organization_id=k.organization_id AND cloned.segment_id=k.segment_id||'-'||n
- JOIN embedding_files cf ON (cf.organization_id,cf.segmentation_id,cf.space_id)=(f.organization_id,f.segmentation_id||'-'||n,f.space_id)
- WHERE o.organization=$1 AND f.version_id=$2`,
-		`INSERT INTO compact_embedding_coverage(organization_id,file_id,generation_id,covered)
- SELECT cc.organization_id,cf.id,cc.generation_id,cc.covered
+ JOIN embedding_files f ON f.id=e.file_id
+ WHERE o.organization=$1 AND f.version_id=$2
+ )
+ INSERT INTO compact_embeddings(organization_id,segment_id,space_id,file_id,ordinal,vector_sha256,artifact_sha256)
+ SELECT e.organization_id,cloned.id,e.space_id,cf.id,e.ordinal,e.vector_sha256,e.artifact_sha256
+ FROM source e CROSS JOIN generate_series(1,$3::int) n
+ CROSS JOIN LATERAL (
+  SELECT id FROM storage_segments
+  WHERE (organization_id,segment_id)=(e.organization_id,e.segment_key||'-'||n)
+  LIMIT 1
+ ) cloned
+ CROSS JOIN LATERAL (
+  SELECT id FROM embedding_files
+  WHERE (organization_id,segmentation_id,space_id)=(e.organization_id,e.segmentation_id||'-'||n,e.space_id)
+  LIMIT 1
+ ) cf`,
+		`WITH source AS MATERIALIZED (
+ SELECT cc.*,f.segmentation_id,f.space_id
  FROM compact_embedding_coverage cc JOIN storage_organizations o ON o.id=cc.organization_id
- JOIN embedding_files f ON f.id=cc.file_id CROSS JOIN generate_series(1,$3::int) n
- JOIN embedding_files cf ON (cf.organization_id,cf.segmentation_id,cf.space_id)=(f.organization_id,f.segmentation_id||'-'||n,f.space_id)
- WHERE o.organization=$1 AND f.version_id=$2`,
+ JOIN embedding_files f ON f.id=cc.file_id
+ WHERE o.organization=$1 AND f.version_id=$2
+ )
+ INSERT INTO compact_embedding_coverage(organization_id,file_id,generation_id,covered)
+ SELECT cc.organization_id,cf.id,cc.generation_id,cc.covered
+ FROM source cc CROSS JOIN generate_series(1,$3::int) n
+ CROSS JOIN LATERAL (
+  SELECT id FROM embedding_files
+  WHERE (organization_id,segmentation_id,space_id)=(cc.organization_id,cc.segmentation_id||'-'||n,cc.space_id)
+  LIMIT 1
+ ) cf`,
 	} {
 		var source any = f.version.ID
 		if i == 0 {

@@ -28,9 +28,10 @@ import (
 // promotions and enrichment landing on the old generation mid-build, atomic
 // idempotent activation, stale work after cutover and neighbour Corpus routing.
 func TestRebuildCoverageReconciliationAndAtomicCutover(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -300,9 +301,10 @@ func rebuildSegmentation(t *testing.T, ctx context.Context, store fixtureContent
 // Progress survives a new store instance; changes behind it wait for the final
 // reconciliation pass rather than slowing every forward candidate lookup.
 func TestRebuildCursorResumesAndSweepsNewVersions(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -428,9 +430,10 @@ func TestRebuildCursorResumesAndSweepsNewVersions(t *testing.T) {
 // Completion has its own durable cursor: an already-running, fully covered
 // Operation must resume after deployment and catch new work behind that cursor.
 func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -666,9 +669,10 @@ func (s *rebuildStatements) take(fragments ...string) []int {
 // CoverRebuild's per-item results, and catalog metadata of a batch is written
 // in one upsert behind one writability fence.
 func TestRebuildBookkeepingUsesOneStatementPerBatch(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -817,9 +821,10 @@ func TestRebuildBookkeepingUsesOneStatementPerBatch(t *testing.T) {
 // rows of the calling Operation (never inserting unscanned rows for itself),
 // and still marks other running rebuild Operations on the same Corpus.
 func TestRebuildCoverBatchAvoidsSelfPoisoningAndBatchesCompactCoverage(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -964,9 +969,10 @@ func TestRebuildCoverBatchAvoidsSelfPoisoningAndBatchesCompactCoverage(t *testin
 // stale checked-row self-healing, bounded exclusive fence acquisition under
 // concurrent shared routing lock holders, and lock-free idle/batch cleanup.
 func TestRebuildValidationSkipsCleanWritesAndActivatesUnderSharedLoad(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	pool := scratchDatabase(t, ctx)
+	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}

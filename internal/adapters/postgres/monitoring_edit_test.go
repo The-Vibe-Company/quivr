@@ -22,7 +22,7 @@ type editFixture struct {
 }
 
 func newEditFixture(t *testing.T, ctx context.Context, prefix string) editFixture {
-	f := newCorrectionFixture(t, ctx, prefix)
+	f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), prefix)
 	return editFixture{f, postgres.EvaluationStore{Pool: f.store.Pool}, postgres.DeliveryStore{Pool: f.store.Pool, Organization: f.org}}
 }
 
@@ -91,6 +91,7 @@ func (f editFixture) events(kind, id string) int {
 // Versions that produced them, every Version stays readable, and replays
 // return the same Version without another event.
 func TestSubscriptionEditAppliesFromItsCommit(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newEditFixture(t, ctx, "adapter-edit-")
@@ -218,6 +219,7 @@ func TestSubscriptionEditAppliesFromItsCommit(t *testing.T) {
 // Subscription, its Versions, Matches and Deliveries stay readable. The Saved
 // Query can be deleted once no Subscription that is not deleted uses it.
 func TestSubscriptionDeleteStopsEvaluationAndDeliveries(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newEditFixture(t, ctx, "adapter-delete-")
@@ -346,6 +348,7 @@ func TestSubscriptionDeleteStopsEvaluationAndDeliveries(t *testing.T) {
 // The edit is announced in both Corpora, and a key must grant every Corpus
 // any Version pinned to see the Subscription and its Match history.
 func TestSubscriptionEditChangesScope(t *testing.T) {
+	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	f := newEditFixture(t, ctx, "adapter-edit-scope-")

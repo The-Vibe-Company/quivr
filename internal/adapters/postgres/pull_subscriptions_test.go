@@ -24,6 +24,7 @@ import (
 // alone and in a batch containing a webhook subscription. No network attempts
 // or wall-clock waits are needed to prove that a pull-only alert sends nothing.
 func TestSubscriptionsWithoutDestination(t *testing.T) {
+	parallelAdapterTest(t)
 	for _, batch := range []bool{false, true} {
 		name := "single"
 		if batch {

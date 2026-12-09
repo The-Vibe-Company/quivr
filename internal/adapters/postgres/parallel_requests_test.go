@@ -19,6 +19,8 @@ import (
 // sequential correction owners cannot expose a second identity inserted while
 // the same request's first transaction is still invisible.
 func TestParallelRequestClaimsKeepRecordOrderAndCorrectionLineage(t *testing.T) {
+	// The publication proof reads the cluster-wide transaction horizon.
+	// A writer in another database could pin it between publication turns.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
@@ -95,7 +97,7 @@ func TestParallelRequestClaimsKeepRecordOrderAndCorrectionLineage(t *testing.T) 
 	// Observe all competitors waiting on real database locks, not elapsed time.
 	for {
 		var waiting int
-		if err = pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock'`, org).Scan(&waiting); err != nil {
+		if err = pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock'`, org).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		if waiting == 3 {

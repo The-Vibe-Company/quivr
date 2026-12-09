@@ -10,12 +10,10 @@ import (
 // recounting source tables must not be required, even when those tables are busy.
 // The transition owners verify each metric's units and admissibility separately.
 func TestQueueMetricReadsUseMaintainedBacklog(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if _, err := (QueueSnapshots{Pool: pool}).Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}

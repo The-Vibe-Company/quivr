@@ -2,12 +2,9 @@ package postgres
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -24,12 +21,10 @@ import (
 // scope on every observation. Unlike the count owner, this test observes database work,
 // without a timing assertion or a forced planner setting.
 func TestQueueBacklogWorkDoesNotGrowWithWaitingDocumentsAndHistory(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if err := EnsureIndexes(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -178,12 +173,10 @@ func queueWorkBlocks(t *testing.T, raw []byte) int {
 // This owner guards a distinct cost contract: one live candidate costs bounded
 // storage work even as unrelated live Versions and segmentations accumulate.
 func TestVersionPurgeWorkDoesNotGrowWithLiveHistory(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	if err := EnsureIndexes(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -246,12 +239,10 @@ SELECT 'example','segmentation-'||i,'current-'||i,'text',i::text FROM generate_s
 // cleanup owners. The plan owners below are the production backlog query, the
 // VersionActivity query, and the work-queue fallback subquery.
 func TestManagedLookupIndexesAndAcceptedRevisionReplacement(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	p := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	p := MigratedAdapterPool(t, ctx)
 	if err := EnsureIndexes(ctx, p); err != nil {
 		t.Fatal(err)
 	}
@@ -453,14 +444,12 @@ func planContainsRelation(t *testing.T, raw []byte, name string) bool {
 // rollback transaction, so the assertion cannot drift to a hand-maintained
 // copy of the production statement.
 func TestGenerationMetadataPurgeWorkDoesNotGrowWithOtherGenerations(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	var first int
 	for _, size := range []int{1000, 10000} {
-		pool := queueWorkPool(t, ctx)
-		if err := Migrate(ctx, pool); err != nil {
-			t.Fatal(err)
-		}
+		pool := MigratedAdapterPool(t, ctx)
 		if err := EnsureIndexes(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
@@ -550,59 +539,7 @@ func (*purgeQueryTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQuery
 // touching the adapter database.
 func queueWorkPool(t testing.TB, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	configPath := os.Getenv("QUIVR_ADAPTER_CONFIG")
-	if configPath == "" {
-		t.Skip("real PostgreSQL suite runs inside make adapter-postgres")
-	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var config struct {
-		DatabaseURL string `json:"database_url"`
-	}
-	if err := json.Unmarshal(data, &config); err != nil {
-		t.Fatal(err)
-	}
-	admin, err := pgxpool.New(ctx, config.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	suffix := make([]byte, 6)
-	if _, err := rand.Read(suffix); err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	name := "queue_work_" + hex.EncodeToString(suffix)
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-
-	connection, err := pgxpool.ParseConfig(config.DatabaseURL)
-	if err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	connection.ConnConfig.Database = name
-	// Match the smallest default pool on CI, independent of host CPU count.
-	connection.MaxConns = 4
-	pool, err := pgxpool.NewWithConfig(ctx, connection)
-	if err != nil {
-		_, _ = admin.Exec(context.Background(), "DROP DATABASE "+name+" WITH (FORCE)")
-		admin.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(cleanupCtx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
-			t.Errorf("drop %s: %v", name, err)
-		}
-		admin.Close()
-	})
-	return pool
+	return EmptyAdapterPool(t, ctx)
 }
 
 func seedQueueCorpus(t testing.TB, ctx context.Context, pool *pgxpool.Pool, organization string) {
@@ -679,14 +616,13 @@ func waitForPostgresBlock(ctx context.Context, observer *pgxpool.Conn, waitingPI
 // Owns the one-time bootstrap: it recomputes state committed by a concurrent
 // observation writer, then never scans records again.
 func TestQueueBootstrapRecomputesAfterObservationWriterCommits(t *testing.T) {
+	t.Parallel()
 	for _, ledger := range []string{"enrichment", "backlog"} {
 		t.Run(ledger, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			pool := queueWorkPool(t, ctx)
-			if err := Migrate(ctx, pool); err != nil {
-				t.Fatal(err)
-			}
+			pool := MigratedAdapterPool(t, ctx)
 			seedQueueCorpus(t, ctx, pool, "race")
 			seedQueueRecord(t, ctx, pool, "race", "record", "version", "text", "queued", 1, true)
 			bootstrapTable := "queue_enrichment_bootstrap"
@@ -838,12 +774,10 @@ func TestQueueBootstrapRecomputesAfterObservationWriterCommits(t *testing.T) {
 }
 
 func TestProjectionPurgeCandidateUpsertSurvivesConcurrentNotice(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "purge-race")
 	seedQueueRecord(t, ctx, pool, "purge-race", "record", "version-one", "text", "idle", 1, true)
 	seedQueueVersion(t, ctx, pool, "purge-race", "record", "version-two", "text-correction", "idle", 2, false)

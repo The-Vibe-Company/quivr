@@ -13,12 +13,10 @@ import (
 // Unlike the stage-count owner, this contract permits approximate overlap and
 // remains available without enumerating the original documents again.
 func TestQueueOperationBacklogUsesScopeAndProgressCounters(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool := queueWorkPool(t, ctx)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := MigratedAdapterPool(t, ctx)
 	seedQueueCorpus(t, ctx, pool, "example")
 	exec := func(query string) {
 		t.Helper()

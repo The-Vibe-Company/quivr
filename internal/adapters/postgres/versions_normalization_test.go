@@ -24,6 +24,7 @@ func (r *normalizationRows) RawValues() [][]byte                          { retu
 func (r *normalizationRows) Err() error                                   { return nil }
 
 func TestVersionNormalizationDecodeErrorsStayWithTheirVersion(t *testing.T) {
+	t.Parallel()
 	fields := make([]pgconn.FieldDescription, 11)
 	for i := range fields {
 		fields[i].DataTypeOID = pgtype.TextOID

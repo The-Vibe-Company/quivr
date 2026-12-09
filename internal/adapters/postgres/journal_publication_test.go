@@ -15,6 +15,8 @@ import (
 // rows, aborted gaps and XID/sequence inversion; visible maxima cannot prove a
 // prefix. The two low events also test atomic multi-event publication.
 func TestParallelJournalDoesNotPublishPastAnOpenLowerPosition(t *testing.T) {
+	// The publication proof reads the cluster-wide transaction horizon.
+	// A writer in another database could pin it between publication turns.
 	for _, scenario := range []struct {
 		name                string
 		rollback, olderHigh bool
