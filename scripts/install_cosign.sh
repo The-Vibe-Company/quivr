@@ -4,7 +4,17 @@
 # their dependency graph are pinned in tools/cosign/go.mod and go.sum.
 set -euo pipefail
 started=$SECONDS
-destination=${1:?usage: install_cosign.sh destination}
+destination=${1:?usage: install_cosign.sh destination [--check-cache]}
+
+if [[ ${2:-} == --check-cache ]]; then
+  if [[ -x "$destination/cosign" ]] && "$destination/cosign" version; then
+    echo "Verified cached Cosign in $((SECONDS - started))s"
+    exit 0
+  fi
+  echo "Cached Cosign is unavailable or unusable. Rebuilding from source." >&2
+  exit 1
+fi
+
 mkdir -p "$destination"
 destination=$(cd "$destination" && pwd)
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

@@ -48,38 +48,97 @@ jobs:
           artifact-id: ${{ inputs.release-inputs-id }}
       - name: Reserve disk for the six image builds
         if: inputs.mode == 'candidate'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/julia*
-      - name: Build immutable release candidates into the isolated registry
+        run: |
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          free_kib=$(df -Pk "$docker_root" | awk 'NR == 2 {print $4}')
+          if (( free_kib < 24 * 1024 * 1024 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/julia*
+          fi
+          df -h "$docker_root"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        if: inputs.mode == 'candidate'
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+            [registry."localhost:5000"]
+              http = true
+      - name: Configure candidate builds from the release inventory
         if: inputs.mode == 'candidate'
         env:
           RELEASE_INPUTS_ID: ${{ inputs.release-inputs-id }}
+          SAVE_BUILD_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           python3 - <<'PY'
-          import os, pathlib, subprocess, sys
+          import json, os, pathlib, subprocess, sys
           sys.path.insert(0, 'scripts')
           import release_images
+
           version = pathlib.Path('version.txt').read_text().strip()
-          revision = subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
-          output = pathlib.Path('.scratch/compose-images')
-          output.mkdir(parents=True, exist_ok=True)
+          revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          targets = {}
           for entry in release_images.inventory(pathlib.Path('.'), 'example/quivr')['include']:
               component = entry.get('component')
               if not component:
                   continue
-              image = 'localhost:5000/quivr-' + component
-              inputs = []
+              scope = f'type=gha,scope=compose-{component}'
+              target = {
+                  'context': '.',
+                  'dockerfile': entry['file'],
+                  'tags': [f'localhost:5000/quivr-{component}:candidate'],
+                  'args': {'VERSION': version, 'REVISION': revision},
+                  'labels': {
+                      'org.opencontainers.image.version': version,
+                      'org.opencontainers.image.revision': revision,
+                  },
+                  'cache-from': [scope, f'type=gha,scope=scan-{component}'],
+              }
+              if os.environ['SAVE_BUILD_CACHE'] == 'true':
+                  # Each component has its own scope so parallel exports cannot overwrite one another.
+                  target['cache-to'] = [f'{scope},mode=min,ignore-error=true']
               if entry['cached_inputs'] and os.environ['RELEASE_INPUTS_ID']:
-                  cache = pathlib.Path(os.environ['RUNNER_TEMP']) / 'release-inputs'
-                  inputs = ['--build-context', f'release-inputs={cache}', '--build-arg', 'QUIVR_INPUTS=offline']
-              subprocess.run(['docker','build','--file',entry['file'],'--tag',image + ':candidate',
-                  *inputs, '--build-arg','VERSION=' + version,'--build-arg','REVISION=' + revision,
-                  '--label','org.opencontainers.image.version=' + version,
-                  '--label','org.opencontainers.image.revision=' + revision,'.'],check=True)
-              subprocess.run(['docker','push',image + ':candidate'],check=True)
-              digest = subprocess.check_output(['docker','inspect','--format','{{index .RepoDigests 0}}',image + ':candidate'],text=True).strip()
-              (output / ('quivr-' + component + '.txt')).write_text(digest + '\n')
-              subprocess.run(['python3','scripts/image_smoke.py',digest,'--component',component,
-                  '--version',version,'--revision',revision],check=True)
+                  target['contexts'] = {'release-inputs': os.environ['RUNNER_TEMP'] + '/release-inputs'}
+                  target['args']['QUIVR_INPUTS'] = 'offline'
+              targets[component] = target
+
+          pathlib.Path('.scratch').mkdir(exist_ok=True)
+          pathlib.Path('.scratch/compose-bake.json').write_text(json.dumps({
+              'group': {'default': {'targets': list(targets)}},
+              'target': targets,
+          }))
+          PY
+      - name: Build immutable release candidates into the isolated registry
+        id: candidates
+        if: inputs.mode == 'candidate'
+        uses: docker/bake-action@82490499d2e5613fcead7e128237ef0b0ea210f7
+        env:
+          # Keep the digest metadata small enough to pass to the next step.
+          BUILDX_METADATA_PROVENANCE: disabled
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          source: .
+          files: .scratch/compose-bake.json
+          allow: ${{ inputs.release-inputs-id != '' && format('fs.read={0}/release-inputs', runner.temp) || '' }}
+          push: true
+          provenance: false
+      - name: Verify candidate identities and record registry digests
+        if: inputs.mode == 'candidate'
+        env:
+          BUILD_METADATA: ${{ steps.candidates.outputs.metadata }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+
+          version = pathlib.Path('version.txt').read_text().strip()
+          revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          output = pathlib.Path('.scratch/compose-images')
+          output.mkdir(parents=True, exist_ok=True)
+          for component, metadata in json.loads(os.environ['BUILD_METADATA']).items():
+              image = f"localhost:5000/quivr-{component}@{metadata['containerimage.digest']}"
+              subprocess.run(['python3', 'scripts/image_smoke.py', image, '--component', component,
+                              '--version', version, '--revision', revision], check=True)
+              (output / f'quivr-{component}.txt').write_text(image + '\n')
           PY
       - name: Prepare the identical operator bundle and prove both model selections
         env:
@@ -89,15 +148,29 @@ jobs:
           test "$MODE" = candidate || test "$MODE" = published
           version="${RELEASE_VERSION:-$(cat version.txt)}"
           revision=$(git rev-parse HEAD)
-          python3 scripts/single_machine_bundle.py --images .scratch/compose-images --output .scratch/gemma-bundle --version "$version" --revision "$revision"
-          python3 scripts/single_machine_bundle.py --images .scratch/compose-images --output .scratch/e5-bundle --version "$version" --revision "$revision"
-          python3 scripts/single_machine_smoke.py --directory .scratch/gemma-bundle --model gemma
-          python3 scripts/single_machine_smoke.py --directory .scratch/e5-bundle --model e5
+          for model in gemma e5; do
+            python3 scripts/single_machine_bundle.py --images .scratch/compose-images --output ".scratch/$model/bundle" --version "$version" --revision "$revision"
+          done
+          smoke() {
+            local model=$1
+            local TIMEFORMAT="$model compose smoke: %3Rs"
+            time python3 scripts/single_machine_smoke.py --directory ".scratch/$model/bundle" --model "$model"
+          }
+          smoke gemma &
+          gemma=$!
+          smoke e5 &
+          e5=$!
+          status=0
+          wait "$gemma" || status=1
+          wait "$e5" || status=1
+          exit "$status"
       - name: Clean only isolated test projects after failures
         if: always()
         run: |
-          for directory in .scratch/gemma-bundle .scratch/e5-bundle; do
+          status=0
+          for directory in .scratch/{gemma,e5}/bundle; do
             if test -f "$directory/.env"; then
-              docker compose --project-directory "$directory" --profile demo down -v --remove-orphans
+              docker compose --project-directory "$directory" --profile demo down -v --remove-orphans || status=1
             fi
           done
+          exit "$status"
