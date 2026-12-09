@@ -1,19 +1,34 @@
-"""Offline contracts for the transcription gateway and benchmark."""
+"""Offline contracts for the transcription deployment, gateway, and benchmark."""
 
 import asyncio
 import contextlib
 import io
 import json
 import os
+import runpy
+import sys
 import unittest
 import wave
-from unittest.mock import AsyncMock, patch
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
 
 import benchmark_transcribe as benchmark
 
 import transcribe_core as core
+
+
+class ImageTests(unittest.TestCase):
+    def test_registry_image_exposes_python_for_modal_build(self):
+        modal = MagicMock()
+        with patch.dict(sys.modules, {'modal': modal, 'modal.experimental': modal.experimental}):
+            with patch.dict(os.environ, {}, clear=True):
+                runpy.run_path(str(Path(__file__).with_name('transcribe.py')))
+
+        modal.Image.from_registry.assert_called_once()
+        commands = modal.Image.from_registry.call_args.kwargs.get('setup_dockerfile_commands', [])
+        self.assertIn('RUN ln -sf /usr/bin/python3 /usr/local/bin/python', commands)
 
 
 def upload(*, filename='sample.wav', mime='audio/wav', fields=()):
