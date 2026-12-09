@@ -14,7 +14,15 @@
 //
 // Topics need titles, which only Versions hold: each is read once, kept by
 // Version id (Versions are immutable), and only for the periods asked.
+// Versions are read a hundred at a time (POST /v0/records/lookup), and one
+// by one on an engine without it.
+//
+// A day with at most a page of articles is listed in one call; its new
+// articles are then dated exactly by one lookup of their Versions, which
+// also gives their titles. A fuller day, or one the lookup cannot date, is
+// listed one hour at a time.
 import { describe, instant } from "./feed.mjs";
+import { createRecordReads } from "./record-reads.mjs";
 import { feedStats, filterOf, sourceStats } from "./stats.mjs";
 import { topics } from "./topics.mjs";
 
@@ -39,6 +47,9 @@ const TOPICS_TTL_MS = 60000;
 // While titles are still being read, topics are counted again this often.
 const TOPICS_PARTIAL_MS = 2000;
 const MAX_CACHED = 100;
+// Entries in one Record lookup, and in one listing page.
+const LOOKUP = 100;
+const PAGE = 100;
 
 async function pool(items, limit, fn) {
   const queue = [...items];
@@ -144,14 +155,19 @@ export function topicsQuery(params) {
   };
 }
 
-export function createCatalog({ upstream: read, corpus, caught, ready = async () => {} }) {
+export function createCatalog({ upstream: read, corpus, caught, ready = async () => {}, records }) {
   // The build and the title reader share the same few calls to the core.
   const slot = limiter(CONCURRENCY);
-  const upstream = (path) => slot(() => read(path));
+  const upstream = (...args) => slot(() => read(...args));
+  // Versions read are shared with the other readers only when given their
+  // cache; the catalog itself keeps titles alone.
+  const reads = records || createRecordReads();
   // record id → { record_id, version_id, namespace, at, exact, seen }
   const entries = new Map();
   const titles = new Map();
   const wanted = new Map();
+  // Versions whose title is being read: not asked for again meanwhile.
+  const reading = new Set();
   const unreadable = new Map();
   // Records the stream withdrew, by when: a listing read before must not bring them back.
   const dropped = new Map();
@@ -180,52 +196,137 @@ export function createCatalog({ upstream: read, corpus, caught, ready = async ()
     return response.data.count;
   }
 
+  // A listed Record the index must date, or nothing when it is left out
+  // or already known. `apply` is false to only look.
+  function admit(record, asked, round, apply = true) {
+    if (record.source?.corpus_id !== corpus) return;
+    // The stream told of a newer state while this page was on its way.
+    if ((dropped.get(record.record_id) ?? 0) >= asked) return;
+    if (record.withdrawn || !record.current_version_id) {
+      if (apply && entries.delete(record.record_id)) generation += 1;
+      return;
+    }
+    const known = entries.get(record.record_id);
+    const same = known?.version_id === record.current_version_id || known?.noted >= asked;
+    if (!apply) return same ? undefined : record;
+    if (round.listed >= MAX_RECORDS) {
+      round.skipped += 1;
+      return;
+    }
+    round.listed += 1;
+    if (same) {
+      known.seen = round.at;
+      return;
+    }
+    return record;
+  }
+  function place(record, at, exact, round) {
+    entries.set(record.record_id, {
+      record_id: record.record_id,
+      version_id: record.current_version_id,
+      namespace: record.source?.namespace || "",
+      at,
+      exact,
+      seen: round.at,
+    });
+    generation += 1;
+  }
+
+  async function list(after, before, cursor) {
+    const extra = {
+      order: "accepted_at_desc",
+      accepted_after: iso(after),
+      accepted_before: iso(before),
+      limit: String(PAGE),
+    };
+    if (cursor) extra.page_cursor = cursor;
+    const response = await upstream(`/v0/records?${query(extra)}`);
+    if (response.status !== 200) throw new Error(`list: HTTP ${response.status}`);
+    return response.data;
+  }
+
   // Every Record accepted in one hour, dated by that hour unless the index
   // already knows its exact time for the same Version.
   async function listHour(start, round) {
-    const at = round.at;
     let cursor;
     do {
-      const extra = {
-        order: "accepted_at_desc",
-        accepted_after: iso(start),
-        accepted_before: iso(start + HOUR),
-        limit: "100",
-      };
-      if (cursor) extra.page_cursor = cursor;
       const asked = Date.now();
-      const response = await upstream(`/v0/records?${query(extra)}`);
-      if (response.status !== 200) throw new Error(`list: HTTP ${response.status}`);
-      for (const record of response.data.items) {
-        if (record.source?.corpus_id !== corpus) continue;
-        // The stream told of a newer state while this page was on its way.
-        if ((dropped.get(record.record_id) ?? 0) >= asked) continue;
-        if (record.withdrawn || !record.current_version_id) {
-          if (entries.delete(record.record_id)) generation += 1;
-          continue;
-        }
-        const known = entries.get(record.record_id);
-        if (round.listed >= MAX_RECORDS) {
-          round.skipped += 1;
-          continue;
-        }
-        round.listed += 1;
-        if (known?.version_id === record.current_version_id || known?.noted >= asked) {
-          known.seen = at;
-          continue;
-        }
-        entries.set(record.record_id, {
-          record_id: record.record_id,
-          version_id: record.current_version_id,
-          namespace: record.source?.namespace || "",
-          at: start,
-          exact: false,
-          seen: at,
-        });
-        generation += 1;
+      const page = await list(start, start + HOUR, cursor);
+      for (const record of page.items) {
+        const listed = admit(record, asked, round);
+        if (listed) place(listed, start, false, round);
       }
-      cursor = response.data.next_page_cursor;
+      cursor = page.next_page_cursor;
     } while (cursor);
+  }
+
+  // A day of at most a page in one listing, its new Records dated exactly
+  // by their Versions; false when the day must be listed by the hour.
+  async function listDay(day, round) {
+    const asked = Date.now();
+    const page = await list(day, day + DAY);
+    if (page.next_page_cursor || page.items.length > PAGE) return false;
+    const fresh = page.items.filter((record) => admit(record, asked, round, false));
+    const dated = new Map();
+    for (const { entry, version } of await versions(
+      fresh.map((record) => ({ record_id: record.record_id, version_id: record.current_version_id })),
+    )) {
+      const at = Date.parse(version?.accepted_at);
+      if (Number.isNaN(at)) continue;
+      dated.set(entry.record_id, at);
+      try {
+        // Titles are kept for the newest articles, not pushed out by older ones.
+        if (titles.size < MAX_TITLES)
+          remember(entry.version_id, describe({ record_id: entry.record_id }, version).title);
+      } catch {
+        // An undescribable Version still dates its Record.
+      }
+    }
+    if (dated.size < fresh.length) return false;
+    for (const record of page.items) {
+      const listed = admit(record, asked, round);
+      if (!listed) continue;
+      // Known when looked at, and trimmed since by a live arrival: dated by its day.
+      const at = dated.get(listed.record_id);
+      place(listed, at ?? day, at !== undefined, round);
+    }
+    return true;
+  }
+
+  // The Versions of entries ({record_id, version_id}) that could be read,
+  // as {entry, version}; `error` is set when the engine answered that the
+  // entry cannot be read, and `version` is missing when it did not answer.
+  async function versions(list) {
+    const out = [];
+    const pending = [];
+    for (const entry of list) {
+      const cached = reads.getVersion(entry.record_id, entry.version_id);
+      if (cached) out.push({ entry, version: cached });
+      else pending.push(entry);
+    }
+    const chunks = [];
+    for (let at = 0; at < pending.length; at += LOOKUP) chunks.push(pending.slice(at, at + LOOKUP));
+    await pool(chunks, CONCURRENCY, async (chunk) => {
+      const answered = new Set();
+      await reads.lookup(upstream, chunk, (entry, item) => {
+        if (answered.has(entry)) return;
+        answered.add(entry);
+        const record = item?.record;
+        if (
+          record && !record.withdrawn &&
+          record.source?.corpus_id === corpus &&
+          item.version?.version_id === entry.version_id
+        ) {
+          if (records) {
+            reads.sources.set(entry.record_id, record.source);
+            reads.setVersion(entry.record_id, entry.version_id, item.version);
+          }
+          out.push({ entry, version: item.version });
+        } else out.push({ entry, error: true });
+      });
+      for (const entry of chunk) if (!answered.has(entry)) out.push({ entry });
+    });
+    return out;
   }
 
   // Newest day first: a day's hours are listed once Quivr counts articles
@@ -246,7 +347,8 @@ export function createCatalog({ upstream: read, corpus, caught, ready = async ()
         else counts.set(day, await count(day, day + DAY));
       });
       for (const day of days) {
-        if (counts.get(day)) {
+        const n = counts.get(day);
+        if (n && (n > PAGE || !(await listDay(day, round)))) {
           const hours = Array.from({ length: 24 }, (_, i) => day + (23 - i) * HOUR).filter(
             (hour) => hour <= round.at,
           );
@@ -305,44 +407,65 @@ export function createCatalog({ upstream: read, corpus, caught, ready = async ()
   });
 
   // Titles of the Versions asked for and not known yet, read in the
-  // background a few at a time.
+  // background a few lookups at a time.
   async function pump() {
     if (pumping) return;
     pumping = true;
     try {
       while (wanted.size) {
-        const batch = [...wanted.values()].slice(0, CONCURRENCY * 4);
-        await pool(batch, CONCURRENCY, async (entry) => {
+        const batch = [...wanted.values()].slice(0, CONCURRENCY * LOOKUP);
+        for (const entry of batch) {
           wanted.delete(entry.version_id);
-          const response = await upstream(
-            `/v0/records/${encodeURIComponent(entry.record_id)}/versions/${encodeURIComponent(entry.version_id)}`,
-          ).catch(() => ({ status: 503 }));
-          let title;
-          try {
-            if (response.status === 200)
-              title = describe({ record_id: entry.record_id }, response.data).title;
-          } catch {
-            // A Version that cannot be described counts as unreadable too.
+          reading.add(entry.version_id);
+        }
+        try {
+          const single = [];
+          const read = await versions(
+            batch.map(({ record_id, version_id }) => ({ record_id, version_id })),
+          );
+          for (const { entry, version, error } of read) {
+            if (version) learn(entry, version);
+            else if (error) unread(entry);
+            else single.push(entry);
           }
-          if (title === undefined) {
-            unreadable.delete(entry.version_id);
-            unreadable.set(entry.version_id, Date.now());
-            if (unreadable.size > MAX_TITLES) unreadable.delete(unreadable.keys().next().value);
-            return;
-          }
-          remember(entry.version_id, title);
-          const exact = Date.parse(response.data.accepted_at);
-          const known = entries.get(entry.record_id);
-          if (known?.version_id === entry.version_id && !Number.isNaN(exact)) {
-            known.at = exact;
-            known.exact = true;
-          }
-        });
+          // What no lookup answered (an older engine) is read alone.
+          await pool(single, CONCURRENCY, async (entry) => {
+            const response = await upstream(
+              `/v0/records/${encodeURIComponent(entry.record_id)}/versions/${encodeURIComponent(entry.version_id)}`,
+            ).catch(() => ({ status: 503 }));
+            if (response.status === 200) learn(entry, response.data);
+            else unread(entry);
+          });
+        } finally {
+          for (const entry of batch) reading.delete(entry.version_id);
+        }
         generation += 1;
       }
     } finally {
       pumping = false;
     }
+  }
+  // A Version read: its title, and its Record's exact time.
+  function learn(entry, version) {
+    let title;
+    try {
+      title = describe({ record_id: entry.record_id }, version).title;
+    } catch {
+      // A Version that cannot be described counts as unreadable too.
+    }
+    if (title === undefined) return unread(entry);
+    remember(entry.version_id, title);
+    const exact = Date.parse(version.accepted_at);
+    const known = entries.get(entry.record_id);
+    if (known?.version_id === entry.version_id && !Number.isNaN(exact)) {
+      known.at = exact;
+      known.exact = true;
+    }
+  }
+  function unread(entry) {
+    unreadable.delete(entry.version_id);
+    unreadable.set(entry.version_id, Date.now());
+    if (unreadable.size > MAX_TITLES) unreadable.delete(unreadable.keys().next().value);
   }
   function remember(version, title) {
     titles.delete(version);
@@ -379,7 +502,8 @@ export function createCatalog({ upstream: read, corpus, caught, ready = async ()
       if (title !== undefined) known.push({ title, at: entry.at });
       else {
         missing += 1;
-        if (wanted.size < MAX_TITLES) wanted.set(entry.version_id, entry);
+        if (wanted.size < MAX_TITLES && !reading.has(entry.version_id))
+          wanted.set(entry.version_id, entry);
       }
     }
     if (missing)
