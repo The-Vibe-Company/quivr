@@ -512,6 +512,11 @@
   scrollbar-width: thin;
   list-style: none;
 }
+/* A turn drawn only when near the view keeps a 400-turn transcript smooth; Ctrl+F still finds it. */
+.audio-transcript-list li {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 56px;
+}
 .audio-transcript-list button {
   display: grid;
   grid-template-columns: 52px minmax(0, 1fr);

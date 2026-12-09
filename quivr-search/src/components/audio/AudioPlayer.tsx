@@ -4,8 +4,10 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
@@ -39,7 +41,7 @@ import {
   type Transcript,
 } from "../../lib/audio";
 import { partContentUrl } from "../../lib/explore";
-import { loadVersion } from "../../lib/recordCache";
+import { loadVersion, peekVersion } from "../../lib/recordCache";
 import { APIError, tokenize } from "../../lib/search";
 import { Dialog } from "../Dialog";
 import { Highlight } from "../Highlight";
@@ -51,6 +53,36 @@ const SKIP_MS = 10_000;
 const FOLLOW_PAUSE_MS = 5_000;
 
 type Status = "loading" | "ready" | "buffering" | "error";
+
+/**
+ * The playback position, outside React state: it moves ten times a second, so
+ * only the leaves that draw it (the bar, the time) subscribe to every move;
+ * the transcript subscribes to the segment playing, which changes every few seconds.
+ */
+interface PlaybackClock {
+  get: () => number;
+  set: (ms: number) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+function playbackClock(startMs: number): PlaybackClock {
+  let now = startMs;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => now,
+    set: (ms) => {
+      if (ms === now) return;
+      now = ms;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+const usePlaybackTime = (playback: PlaybackClock) => useSyncExternalStore(playback.subscribe, playback.get, playback.get);
 
 export interface AudioTrack {
   record_id: string;
@@ -92,13 +124,18 @@ export function AudioPlayer({
   const [status, setStatus] = useState<Status>("loading");
   const [errorText, setErrorText] = useState("");
   const [playing, setPlaying] = useState(false);
-  const [now, setNow] = useState(startMs);
+  const [playback] = useState(() => playbackClock(startMs));
   const [mediaDuration, setMediaDuration] = useState<number | undefined>(undefined);
   const [buffered, setBuffered] = useState<Array<[number, number]>>([]);
   const [rate, setRate] = useState(1);
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
-  const [transcript, setTranscript] = useState<Transcript | null | undefined>(undefined);
+  // A Version the results card read on hover is drawn at once, with no skeleton.
+  const [transcript, setTranscript] = useState<Transcript | null | undefined>(() => {
+    const cached = peekVersion(record_id, version_id);
+    return cached ? transcriptOf(cached.extensions) : undefined;
+  });
+  const seeded = useRef(transcript !== undefined);
   const [transcriptError, setTranscriptError] = useState("");
   const [transcriptAttempt, setTranscriptAttempt] = useState(0);
   // The speaker whose turns the transcript shows alone, if one was picked.
@@ -112,6 +149,10 @@ export function AudioPlayer({
 
   // The transcript, from the Version's audio-transcribe extension.
   useEffect(() => {
+    if (seeded.current) {
+      seeded.current = false;
+      return;
+    }
     let live = true;
     setTranscript(undefined);
     setTranscriptError("");
@@ -143,7 +184,7 @@ export function AudioPlayer({
       const at = element.currentTime * 1000;
       if (!(Math.abs(at - drawn) < 100)) {
         drawn = at;
-        setNow(at);
+        playback.set(at);
       }
       frame = requestAnimationFrame(tick);
     };
@@ -175,7 +216,7 @@ export function AudioPlayer({
       pause: () => {
         setPlaying(false);
         cancelAnimationFrame(frame);
-        setNow(element.currentTime * 1000);
+        playback.set(element.currentTime * 1000);
       },
       ended: () => {
         setPlaying(false);
@@ -184,11 +225,11 @@ export function AudioPlayer({
       waiting: () => setStatus((s) => (s === "error" ? s : "buffering")),
       seeking: () => setStatus((s) => (s === "error" ? s : "buffering")),
       seeked: () => {
-        setNow(element.currentTime * 1000);
+        playback.set(element.currentTime * 1000);
         setStatus((s) => (s === "error" ? s : "ready"));
       },
       timeupdate: () => {
-        if (element.paused) setNow(element.currentTime * 1000);
+        if (element.paused) playback.set(element.currentTime * 1000);
       },
       progress: readBuffered,
       ratechange: () => setRate(element.playbackRate),
@@ -217,7 +258,7 @@ export function AudioPlayer({
       cancelAnimationFrame(frame);
       for (const [name, handler] of Object.entries(handlers)) element.removeEventListener(name, handler);
     };
-  }, []);
+  }, [playback]);
 
   const seek = useCallback(
     (ms: number) => {
@@ -226,11 +267,11 @@ export function AudioPlayer({
       const end = duration ?? Number.POSITIVE_INFINITY;
       const to = Math.max(0, Math.min(ms, Math.max(0, end - 50)));
       resumeAt.current = to;
-      setNow(to);
+      playback.set(to);
       // Before the metadata the start point waits for loadedmetadata.
       if (element.readyState >= HTMLMediaElement.HAVE_METADATA) element.currentTime = to / 1000;
     },
-    [duration],
+    [duration, playback],
   );
   const toggle = useCallback(() => {
     const element = media.current;
@@ -238,7 +279,10 @@ export function AudioPlayer({
     if (element.paused) element.play().catch(() => setPlaying(false));
     else element.pause();
   }, [status]);
-  const skip = useCallback((delta: number) => seek((media.current?.currentTime ?? now / 1000) * 1000 + delta), [seek, now]);
+  const skip = useCallback(
+    (delta: number) => seek((media.current ? media.current.currentTime * 1000 : playback.get()) + delta),
+    [seek, playback],
+  );
   const playFrom = useCallback(
     (ms: number) => {
       seek(ms);
@@ -249,11 +293,12 @@ export function AudioPlayer({
   const retry = () => {
     const element = media.current;
     if (!element) return;
-    resumeAt.current = now;
+    resumeAt.current = playback.get();
     setStatus("loading");
     setErrorText("");
     element.load();
   };
+  const retryTranscript = useCallback(() => setTranscriptAttempt((n) => n + 1), []);
 
   // A focused button keeps its own Space (the play button, focused on opening, plays and pauses).
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -295,7 +340,7 @@ export function AudioPlayer({
         {/* preload="metadata": the browser reads the header, then only the ranges played or sought. */}
         <audio ref={media} src={src} preload="metadata" />
         <Scrubber
-          now={now}
+          playback={playback}
           duration={duration}
           buffered={buffered}
           match={match}
@@ -344,7 +389,7 @@ export function AudioPlayer({
             </button>
           </div>
           <p className="audio-time" aria-hidden="true">
-            <span>{clock(now)}</span>
+            <PlaybackTime playback={playback} />
             <span className="audio-time-sep">/</span>
             <span>{duration ? clock(duration) : "--:--"}</span>
           </p>
@@ -412,8 +457,8 @@ export function AudioPlayer({
         <TranscriptPanel
           transcript={transcript}
           error={transcriptError}
-          onRetry={() => setTranscriptAttempt((n) => n + 1)}
-          now={now}
+          onRetry={retryTranscript}
+          playback={playback}
           match={match}
           terms={terms}
           only={only}
@@ -430,8 +475,13 @@ export function AudioPlayer({
  * a drag previews where it will land and seeks on release, so dragging does
  * not send a Range request per pixel.
  */
+/** The time played, redrawn with the clock: a leaf, so the clock redraws nothing else. */
+function PlaybackTime({ playback }: { playback: PlaybackClock }) {
+  return <span>{clock(usePlaybackTime(playback))}</span>;
+}
+
 function Scrubber({
-  now,
+  playback,
   duration,
   buffered,
   match,
@@ -441,7 +491,7 @@ function Scrubber({
   disabled,
   onSeek,
 }: {
-  now: number;
+  playback: PlaybackClock;
   duration?: number;
   buffered: Array<[number, number]>;
   match?: { start_ms: number; end_ms: number };
@@ -451,6 +501,7 @@ function Scrubber({
   disabled: boolean;
   onSeek: (ms: number) => void;
 }) {
+  const now = usePlaybackTime(playback);
   const bar = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<number | null>(null);
   const [hover, setHover] = useState<number | null>(null);
@@ -568,12 +619,16 @@ const SpeechMap = memo(function SpeechMap({
   );
 });
 
-/** The transcript, segment by segment: the one playing lit and kept in view, each a seek to its start. */
-function TranscriptPanel({
+/**
+ * The transcript, segment by segment: the one playing lit and kept in view,
+ * each a seek to its start. Redrawn when the segment playing changes, not
+ * with every move of the clock.
+ */
+const TranscriptPanel = memo(function TranscriptPanel({
   transcript,
   error,
   onRetry,
-  now,
+  playback,
   match,
   terms,
   only,
@@ -583,7 +638,7 @@ function TranscriptPanel({
   transcript: Transcript | null | undefined;
   error: string;
   onRetry: () => void;
-  now: number;
+  playback: PlaybackClock;
   match?: { start_ms: number; end_ms: number };
   terms: string[];
   /** The speaker whose turns are shown alone, or every turn. */
@@ -593,14 +648,26 @@ function TranscriptPanel({
 }) {
   const list = useRef<HTMLOListElement>(null);
   const [followAfter, setFollowAfter] = useState(0);
-  const segments = transcript?.segments ?? [];
-  const active = activeSegment(segments, now);
+  const segments = transcript?.segments ?? NO_SEGMENTS;
+  const activeAt = useCallback(() => activeSegment(segments, playback.get()), [segments, playback]);
+  const active = useSyncExternalStore(playback.subscribe, activeAt, activeAt);
   // The speakers who take a turn, in the transcript's order: a filter for each once there are two.
-  const speakers = transcript?.speakers ?? [];
-  const shown = only === null ? segments.length : segments.filter((segment) => segment.speaker === only).length;
+  const speakers = transcript?.speakers ?? NO_SPEAKERS;
+  const shown = useMemo(
+    () => (only === null ? segments.length : segments.filter((segment) => segment.speaker === only).length),
+    [segments, only],
+  );
   // Whether the segment playing is listed: a speaker filter may hide it while playback goes on.
   const activeShown = active >= 0 && (only === null || segments[active].speaker === only);
   const following = Date.now() >= followAfter;
+  // The panel no longer redraws with the clock: it wakes itself when the pause ends, to offer to follow no more.
+  const [, wake] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    const left = followAfter - Date.now();
+    if (left <= 0) return;
+    const timer = setTimeout(wake, left + 1);
+    return () => clearTimeout(timer);
+  }, [followAfter]);
   const hold = () => setFollowAfter(Date.now() + FOLLOW_PAUSE_MS);
   const filter = (speaker: string | null) => {
     onOnly(speaker);
@@ -701,7 +768,10 @@ function TranscriptPanel({
       )}
     </section>
   );
-}
+});
+
+const NO_SEGMENTS: Transcript["segments"] = [];
+const NO_SPEAKERS: string[] = [];
 
 /** One segment: redrawn only when it starts or stops playing, not on every frame. */
 const TranscriptRow = memo(function TranscriptRow({
