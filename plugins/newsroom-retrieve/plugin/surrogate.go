@@ -137,95 +137,96 @@ func textSurrogateZones(b *recordBundle, maxChars int, lead bool) (title string,
 // matched passage out of the document.
 func (o surrogateOpts) assemble(b *recordBundle, maxChars int, title string, titleCap int, zones []surrogateZone) string {
 	const sep = "\n\n"
-	sepRunes := utf8.RuneCountInString(sep)
-	head := make([]string, 0, 2)
+	var partStorage [12]string
+	parts := partStorage[:0]
 	if title != "" {
-		head = append(head, "[TITLE]: "+truncateRunes(title, titleCap))
+		parts = append(parts, "[TITLE]: ", truncateRunes(title, titleCap))
 	}
 	if o.metaHeader {
 		if h := metadataHeader(b, max(48, maxChars/5)); h != "" {
-			head = append(head, h)
-		}
-	}
-	live := make([]surrogateZone, 0, 2)
-	for _, z := range zones {
-		if strings.TrimSpace(z.text) != "" {
-			live = append(live, z)
+			if len(parts) > 0 {
+				parts = append(parts, sep)
+			}
+			parts = append(parts, h)
 		}
 	}
 	used := 0
-	for i, h := range head {
-		if i > 0 {
-			used += sepRunes
-		}
-		used += utf8.RuneCountInString(h)
+	for _, part := range parts {
+		used += utf8.RuneCountInString(part)
 	}
-	for _, z := range live {
+
+	type bodyZone struct {
+		surrogateZone
+		length, limit, alloc int
+	}
+	var zoneStorage [2]bodyZone
+	live := zoneStorage[:0]
+	for _, z := range zones {
+		if strings.TrimSpace(z.text) == "" {
+			continue
+		}
 		if used > 0 {
-			used += sepRunes
+			used += len(sep)
 		}
 		used += utf8.RuneCountInString(z.label)
+		live = append(live, bodyZone{surrogateZone: z})
 	}
 	avail := maxChars - used
 	if avail <= 0 || len(live) == 0 {
-		return truncateRunes(strings.Join(append(head, zoneTexts(live)...), sep), maxChars)
+		for _, z := range live {
+			if len(parts) > 0 {
+				parts = append(parts, sep)
+			}
+			parts = append(parts, z.label, z.text)
+		}
+		return truncateRunes(strings.Join(parts, ""), maxChars)
 	}
 
-	// A surrogate has at most two body zones.
-	var lengths, alloc [2]int
 	primary := -1
 	spent := 0
-	for i, z := range live {
-		lengths[i] = utf8.RuneCountInString(z.text)
+	for i := range live {
+		z := &live[i]
+		z.length = utf8.RuneCountInString(z.text)
+		z.limit = z.length
 		if z.capRunes == 0 && primary < 0 {
 			primary = i
 			continue
 		}
-		limit := lengths[i]
 		if z.capRunes > 0 {
-			limit = min(limit, z.capRunes)
+			z.limit = min(z.limit, z.capRunes)
 		}
-		alloc[i] = min(limit, avail/2)
-		spent += alloc[i]
+		z.alloc = min(z.limit, avail/2, avail-spent)
+		spent += z.alloc
 	}
 	if primary >= 0 {
-		alloc[primary] = min(lengths[primary], max(0, avail-spent))
-		spent += alloc[primary]
+		z := &live[primary]
+		z.alloc = min(z.length, avail-spent)
+		spent += z.alloc
 	}
 	// Return unneeded budget to the secondary zones, up to their caps.
-	for i, z := range live {
-		if i == primary || spent >= avail {
+	for i := range live {
+		if spent >= avail {
+			break
+		}
+		if i == primary {
 			continue
 		}
-		limit := lengths[i]
-		if z.capRunes > 0 {
-			limit = min(limit, z.capRunes)
-		}
-		grow := min(limit-alloc[i], avail-spent)
-		if grow > 0 {
-			alloc[i] += grow
-			spent += grow
-		}
+		z := &live[i]
+		grow := min(z.limit-z.alloc, avail-spent)
+		z.alloc += grow
+		spent += grow
 	}
 
-	// Keep labels and texts separate so Join allocates the document once.
-	parts := make([]string, 0, 9)
-	for _, h := range head {
-		if len(parts) > 0 {
-			parts = append(parts, sep)
-		}
-		parts = append(parts, h)
-	}
-	for i, z := range live {
-		if alloc[i] <= 0 {
+	for _, z := range live {
+		if z.alloc <= 0 {
 			continue
 		}
 		text := z.text
-		if lengths[i] > alloc[i] {
+		if z.length > z.alloc {
 			if o.snippets {
-				text = focusSnippet(text, alloc[i], o.aspects)
+				text = focusSnippet(text, z.alloc, o.aspects)
 			} else {
-				text = truncateRunes(text, alloc[i])
+				text = truncateRunes(text, z.alloc)
 			}
 		}
 		if len(parts) > 0 {
@@ -234,14 +235,6 @@ func (o surrogateOpts) assemble(b *recordBundle, maxChars int, title string, tit
 		parts = append(parts, z.label, text)
 	}
 	return truncateRunes(strings.Join(parts, ""), maxChars)
-}
-
-func zoneTexts(zones []surrogateZone) []string {
-	out := make([]string, len(zones))
-	for i, z := range zones {
-		out[i] = z.label + z.text
-	}
-	return out
 }
 
 // metadataHeader formats the CommonMetadata of a text Record as one compact
@@ -282,15 +275,15 @@ const snippetGap = " … "
 // the earliest). It cuts the text's end like truncateRunes when no window
 // after the opening holds a query aspect, or the budget is too small to split.
 func focusSnippet(text string, budget int, aspects []string) string {
-	runes := []rune(text)
-	if len(runes) <= budget {
+	prefix := truncateRunes(text, budget)
+	if len(prefix) == len(text) {
 		return text
 	}
 	gap := utf8.RuneCountInString(snippetGap)
 	leadLen := budget * 2 / 5
 	window := budget - leadLen - gap
 	if len(aspects) == 0 || leadLen < 40 || window < 80 {
-		return string(runes[:budget])
+		return validSnippetText(prefix)
 	}
 	aspectIdx := make(map[string]int, len(aspects))
 	for i, a := range aspects {
@@ -367,17 +360,32 @@ func focusSnippet(text string, budget int, aspects []string) string {
 		}
 	}
 	if bestStart < 0 {
-		return string(runes[:budget])
+		return validSnippetText(prefix)
 	}
 	// Keep up to window/8 runes of left context, from the slack after the
 	// window's last hit, starting on a word.
 	start := max(leadLen, bestStart-min(window/8, bestStart+window-bestEnd))
-	for start < bestStart && !unicode.IsSpace(runes[start-1]) {
+	before := truncateRunes(text, start)
+	tail := text[len(before):]
+	previous, _ := utf8.DecodeLastRuneInString(before)
+	for start < bestStart && !unicode.IsSpace(previous) {
+		var width int
+		previous, width = utf8.DecodeRuneInString(tail)
+		tail = tail[width:]
 		start++
 	}
 	if start <= leadLen {
-		return string(runes[:budget])
+		return validSnippetText(prefix)
 	}
-	end := min(len(runes), start+window)
-	return strings.TrimRightFunc(string(runes[:leadLen]), unicode.IsSpace) + snippetGap + string(runes[start:end])
+	lead := strings.TrimRightFunc(validSnippetText(truncateRunes(text, leadLen)), unicode.IsSpace)
+	return lead + snippetGap + validSnippetText(truncateRunes(tail, window))
+}
+
+// Preserve the replacement of each invalid byte that a []rune round trip
+// performed on clipped snippets, while slicing well-formed text in place.
+func validSnippetText(text string) string {
+	if utf8.ValidString(text) {
+		return text
+	}
+	return string([]rune(text))
 }
