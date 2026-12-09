@@ -83,6 +83,8 @@ const SEARCH_PROFILES = [
 const VISUAL_LIMIT = 48;
 const PARALLEL_MODALITIES = ["text", "image"] as const;
 const IMAGE_STRIP_LIMIT = 16;
+// The common fields after the first ones, offered under "Autres champs".
+const REST = COMMON_TYPES.map(([name]) => name).filter((name) => name !== TIMELINE_FIELD && !FIRST.includes(name));
 
 /** A document with an image, as the gallery and its viewer show it. */
 const asImage = (item: ExploreItem): ImageItem | null =>
@@ -315,15 +317,15 @@ export function ExplorerView({
   // list back: the timeline once opened; for texts, the first common
   // fields, a corpus's own when it is picked alone, the others once opened
   // or filtered on. The gallery counts no text field.
-  const rest = COMMON_TYPES.map(([name]) => name).filter((name) => name !== TIMELINE_FIELD && !FIRST.includes(name));
-  const own = (single?.own || []).map((f) => f.name);
+  const ownSchema = single?.own;
+  const own = useMemo(() => (ownSchema || []).map((f) => f.name), [ownSchema]);
   const countedFields = [
     ...(timelineOpen ? [TIMELINE_FIELD] : []),
     ...(gallery || audioMode
       ? []
-      : [...FIRST, ...own, ...(moreOpen || rest.some((name) => state.selection[name]?.length) ? rest : [])]),
+      : [...FIRST, ...own, ...(moreOpen || REST.some((name) => state.selection[name]?.length) ? REST : [])]),
   ];
-  const { counts, key: facetsKey, retry: retryCounts } = useFacetCounts({
+  const { counts, retry: retryCounts } = useFacetCounts({
     corpora: picked,
     predicates,
     window: state.window,
@@ -522,21 +524,23 @@ export function ExplorerView({
   const filter = useCallback((change: (s: ExplorerState) => Partial<ExplorerState>) => {
     setState((s) => ({ ...s, ...change(s), selected: null }));
   }, []);
-  const toggle = (field: string, value: string) =>
+  // Stable, so selecting a document does not draw the filters column again.
+  const toggle = useCallback((field: string, value: string) =>
     filter((s) => {
       const values = s.selection[field] || [];
       const next = values.includes(value) ? values.filter((v) => v !== value) : [...values, value];
       const selection = { ...s.selection, [field]: next };
       if (!next.length) delete selection[field];
       return { selection };
-    });
+    }), [filter]);
   // A corpus's own date picks one period, or none.
-  const pickPeriod = (field: string, period: string | undefined) =>
+  const pickPeriod = useCallback((field: string, period: string | undefined) =>
     filter((s) => {
       const selection = { ...s.selection, [field]: period ? [period] : [] };
       if (!period) delete selection[field];
       return { selection };
-    });
+    }), [filter]);
+  const openMore = useCallback(() => setMoreOpen(true), []);
   const setRange = useCallback((range: Range | undefined) => filter(() => ({ range })), [filter]);
   const setWindow = useCallback((window: Range | undefined) => setState((s) => ({ ...s, window })), []);
   const setModality = (next: Modality) => {
@@ -565,7 +569,7 @@ export function ExplorerView({
       : undefined;
   // The timeline's counts, and its total, for the filters shown.
   const timelineCount = counts.get(TIMELINE_FIELD);
-  const fresh = timelineCount?.key === facetsKey ? timelineCount : undefined;
+  const fresh = timelineCount?.current ? timelineCount : undefined;
   // Ages shown here and in the column are read again together.
   const now = useNow(!!fresh?.as_of);
   // Only filters the requests carry show as active: a field of unknown type is not.
@@ -576,12 +580,13 @@ export function ExplorerView({
   const active = picks.length + (state.range ? 1 : 0);
   // The corpora left out, as the list and the common fields' counts of the
   // same filters report them.
-  const excluded = mergeExclusions([
-    ...(status === "ready" && pageCurrent ? page?.excluded_corpora || [] : []),
+  const listExcluded = status === "ready" && pageCurrent ? page?.excluded_corpora : undefined;
+  const excluded = useMemo(() => mergeExclusions([
+    ...(listExcluded || []),
     ...[...counts]
-      .filter(([field, count]) => field.startsWith("metadata.") && count.key === facetsKey)
+      .filter(([field, count]) => field.startsWith("metadata.") && count.current)
       .flatMap(([, count]) => count.excluded_corpora || []),
-  ]);
+  ]), [listExcluded, counts]);
   const timeline = timelineCount?.fields?.[0];
   // A search keeps its rank on request; otherwise rows go by date.
   const byDay = !state.q || state.sort !== "relevance";
@@ -661,10 +666,10 @@ export function ExplorerView({
   const facetColumn = (
     <FacetColumn
       counts={counts}
-      current={facetsKey}
-      fields={{ own, rest }}
-      more={countedFields.includes(rest[0])}
-      onMore={() => setMoreOpen(true)}
+      own={own}
+      rest={REST}
+      more={countedFields.includes(REST[0])}
+      onMore={openMore}
       onRetry={retryCounts}
       single={single}
       excluded={excluded}
@@ -1015,7 +1020,7 @@ export function ExplorerView({
                 stale={!fresh}
                 approximate={timelineCount?.approximate}
                 asOf={fresh?.as_of}
-                error={timelineCount?.error || (fresh ? fresh.refineError : undefined)}
+                error={timelineCount?.error}
                 now={now}
                 onRetry={retryCounts}
                 range={state.range}
