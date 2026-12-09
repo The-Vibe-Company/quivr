@@ -13,6 +13,10 @@ type preparedIndexer interface {
 	PrepareIndex(context.Context, string, content.Version, content.Segmentation) (content.Generation, error)
 }
 
+type routedPreparedIndexer interface {
+	PrepareIndexRouted(context.Context, string, content.Version, content.Segmentation, content.Record, content.Generation) error
+}
+
 func (s Service) BeginIngestionBatch(ctx context.Context) (context.Context, func()) {
 	return s.Content.BeginIngestionBatch(ctx)
 }
@@ -54,7 +58,12 @@ func (s Service) runPrepared(ctx context.Context, org, receiptID string) (bool, 
 	if err != nil || !supported {
 		return false, nil
 	}
-	g, err := index.PrepareIndex(prepare, org, v, seg)
+	g := rt.publicationGeneration
+	if routed, ok := index.(routedPreparedIndexer); ok {
+		err = routed.PrepareIndexRouted(prepare, org, v, seg, rt.record, g)
+	} else {
+		g, err = index.PrepareIndex(prepare, org, v, seg)
+	}
 	if err != nil {
 		return false, nil
 	}

@@ -161,6 +161,25 @@ func (b *ingestionBatch) run() {
 	}
 }
 
+type publicationWorkLoader interface {
+	PublicationWork(ctx context.Context, org, id string, supersession Supersession) (work Work, done, obsolete, handled bool, err error)
+}
+
+func (s Service) publicationWork(ctx context.Context, org, id string) (w Work, done, obsolete, handled bool, err error) {
+	store := s.Materialization
+	if guarded, ok := store.(guardedReceiptProgress); ok {
+		store = guarded.MaterializationStore
+	}
+	if loader, ok := store.(publicationWorkLoader); ok && s.Supersession != nil {
+		w, done, obsolete, handled, err = loader.PublicationWork(ctx, org, id, s.Supersession)
+		if handled || err != nil {
+			return
+		}
+	}
+	w, done, err = store.Work(ctx, org, id)
+	return w, done, false, false, err
+}
+
 // PreparePublication writes external immutable objects and constructs the
 // Version from accepted work. Already published and routed-Blob receipts use
 // Materialize, including normalization and quarantine handling. prepares,
@@ -168,14 +187,14 @@ func (b *ingestionBatch) run() {
 // prepare segments before publication; a receipt it refuses is ineligible
 // before any object is written, so the ordinary path writes them only once.
 func (s Service) PreparePublication(ctx context.Context, org, receiptID string, prepares func(sourceMediaType string) bool) (PublicationCommit, Version, bool, error) {
-	w, done, err := s.Materialization.Work(ctx, org, receiptID)
-	if err != nil || done || w.Command.Content.Kind == "blob" {
+	w, done, obsolete, combined, err := s.publicationWork(ctx, org, receiptID)
+	if err != nil || done || obsolete || w.Command.Content.Kind == "blob" {
 		return PublicationCommit{}, Version{}, false, err
 	}
 	if prepares != nil && !prepares(w.Command.SourceMediaType) {
 		return PublicationCommit{}, Version{}, false, nil
 	}
-	if s.Supersession != nil {
+	if !combined && s.Supersession != nil {
 		withdrawn, superseded, err := s.Supersession.Superseded(ctx, org, w.RecordID, w.VersionID)
 		if err != nil || withdrawn || superseded {
 			return PublicationCommit{}, Version{}, false, err

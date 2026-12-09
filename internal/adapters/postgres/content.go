@@ -167,26 +167,52 @@ func notFound(err error) error {
 }
 
 func (s MaterializationStore) Work(ctx context.Context, org, id string) (content.Work, bool, error) {
+	w, done, _, err := s.work(ctx, org, id, false)
+	return w, done, err
+}
+
+// PublicationWork joins supersession only when both reads use this database.
+// The canonical publication transaction still verifies the reservation.
+func (s MaterializationStore) PublicationWork(ctx context.Context, org, id string, supersession content.Supersession) (w content.Work, done, obsolete, handled bool, err error) {
+	store, ok := supersession.(NormalizationStore)
+	if !ok || store.Pool != s.Pool {
+		return w, false, false, false, nil
+	}
+	w, done, obsolete, err = s.work(ctx, org, id, true)
+	return w, done, obsolete, true, err
+}
+
+func (s MaterializationStore) work(ctx context.Context, org, id string, checkSupersession bool) (content.Work, bool, bool, error) {
 	w := content.Work{Organization: org, ReceiptID: id}
 	var command []byte
 	var state string
+	var obsolete bool
 	// Use the receipt that reserved the Version, as the canonical Version and
 	// Record reads do. Another receipt can reference the same accepted slot.
-	err := s.Pool.QueryRow(ctx, `SELECT r.record_id,a.command,r.state,r.slot,r.digest,a.version_id,
+	const fields = `SELECT rc.record_id,a.command,rc.state,rc.slot,rc.digest,a.version_id,
  a.acceptance_order,a.source_position,coalesce(a.predecessor_id,''),a.source_media_type,
- CASE WHEN r.acceptance_order=a.acceptance_order THEN r.accepted_at ELSE (
+ CASE WHEN rc.acceptance_order=a.acceptance_order THEN rc.accepted_at ELSE (
   SELECT accepted_at FROM ingestion_receipts original
   WHERE (original.organization,original.record_id,original.acceptance_order)=(a.organization,a.record_id,a.acceptance_order)
- ) END
- FROM ingestion_receipts r JOIN accepted_revisions a ON (a.organization,a.record_id,a.slot)=(r.organization,r.record_id,r.slot)
- WHERE r.organization=$1 AND r.id=$2`, org, id).Scan(&w.RecordID, &command, &state, &w.Slot, &w.Digest,
-		&w.VersionID, &w.Order, &w.Position, &w.PredecessorID, &w.Command.SourceMediaType, &w.AcceptedAt)
-	if err != nil {
-		return w, false, err
+ ) END`
+	const accepted = ` FROM ingestion_receipts rc
+ JOIN accepted_revisions a ON (a.organization,a.record_id,a.slot)=(rc.organization,rc.record_id,rc.slot)`
+	const receipt = ` WHERE rc.organization=$1 AND rc.id=$2`
+	query := fields + accepted + receipt
+	dest := []any{&w.RecordID, &command, &state, &w.Slot, &w.Digest,
+		&w.VersionID, &w.Order, &w.Position, &w.PredecessorID, &w.Command.SourceMediaType, &w.AcceptedAt}
+	if checkSupersession {
+		query = fields + `, r.id IS NULL OR ` + recordGoneSQL + ` OR coalesce(nullif(r.desired_version_id,'')<>a.version_id,false)` +
+			accepted + ` LEFT JOIN records r ON (r.organization,r.id)=(a.organization,a.record_id)` + receipt
+		dest = append(dest, &obsolete)
 	}
-	err = json.Unmarshal(command, &w.Command)
-	return w, state == "resolved", err
+	if err := s.Pool.QueryRow(ctx, query, org, id).Scan(dest...); err != nil {
+		return w, false, false, err
+	}
+	err := json.Unmarshal(command, &w.Command)
+	return w, state == "resolved", obsolete, err
 }
+
 func (s MaterializationStore) Progress(ctx context.Context, org, id, state, code string) error {
 	_, err := s.Pool.Exec(ctx, "UPDATE ingestion_receipts SET processing=$3,error_code=$4 WHERE organization=$1 AND id=$2 AND state='pending'", org, id, state, code)
 	return err
