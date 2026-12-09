@@ -67,6 +67,9 @@ _IPTC_TOP_LEVEL_TOPICS = {
     '16': 'conflict, war and peace',
     '17': 'weather',
 }
+_IPTC_CODE_RE = re.compile(r'(0[1-9]|1[0-7])(?:\d{6})?')
+_HYPHEN_RE = re.compile(r'-+')
+_PATH_TOKEN_RE = re.compile(r'(?:\{[^{}]+\})?[A-Za-z_][A-Za-z0-9_.-]*')
 plugin = Plugin(
     Path(__file__).resolve().parent.parent / 'quivr-plugin.yaml',
     engine_checks_normalizer_parts=True,
@@ -250,6 +253,7 @@ def _select_captions(item, contexts, existing_keys=()):
 def _editorial_notes(item):
     notes = []
     seen = set()
+    byte_length = 2  # The enclosing JSON array brackets.
     for node in item.findall('contentMeta/description', {'': NAR}):
         if not _is_quarantined_description(node):
             continue
@@ -260,10 +264,12 @@ def _editorial_notes(item):
         key = ' '.join(bounded_text.split())
         if key in seen:
             continue
-        if _json_bytes(notes + [bounded_text]) > MAX_EDITORIAL_NOTES_BYTES:
+        element_bytes = _json_bytes(bounded_text)
+        if byte_length + element_bytes + (1 if notes else 0) > MAX_EDITORIAL_NOTES_BYTES:
             break
         seen.add(key)
         notes.append(bounded_text)
+        byte_length += element_bytes + (1 if len(notes) > 1 else 0)
         if len(notes) >= MAX_EDITORIAL_NOTES:
             break
     return notes
@@ -281,20 +287,20 @@ def _iptc_topic_label(concept):
     if qcode:
         prefix, sep, code = qcode.partition(':')
         if sep and prefix.lower() in {'medtop', 'subj'}:
-            match = re.fullmatch(r'(0[1-9]|1[0-7])(?:\d{6})?', code)
+            match = _IPTC_CODE_RE.fullmatch(code)
             if match:
                 return _IPTC_TOP_LEVEL_TOPICS[match.group(1)]
     uri = concept.get('uri', '').strip().lower()
     if uri and ('/mediatopic/' in uri or '/subjectcode/' in uri):
         code = _local_name(uri)
-        match = re.fullmatch(r'(0[1-9]|1[0-7])(?:\d{6})?', code)
+        match = _IPTC_CODE_RE.fullmatch(code)
         if match:
             return _IPTC_TOP_LEVEL_TOPICS[match.group(1)]
     return ''
 
 
 def _dehyphenate_slug(value):
-    return ' '.join(re.sub(r'-+', ' ', value).split())
+    return ' '.join(_HYPHEN_RE.sub(' ', value).split())
 
 
 def _photo_orientation(remote_content):
@@ -537,7 +543,7 @@ def _selected_headers(root, paths):
     result = {}
     for path in paths:
         # Tokenize expanded names without splitting slashes inside namespace URIs.
-        names = re.findall(r'(?:\{[^{}]+\})?[A-Za-z_][A-Za-z0-9_.-]*', path)
+        names = _PATH_TOKEN_RE.findall(path)
         nodes = [root]
         for name in names:
             tag = name if name.startswith('{') else _tag(name)
@@ -558,17 +564,30 @@ def _json_bytes(value):
             + 3 * (encoded.count(b'\xe2\x80\xa8') + encoded.count(b'\xe2\x80\xa9')))
 
 
+def _member_bytes(key, value):
+    return _json_bytes(key) + 1 + _json_bytes(value)
+
+
 def _bound_fields(data, budget, *, marker=False):
     """Keep a deterministic prefix of fields; source_type is required metadata."""
-    if _json_bytes(data) <= budget:
-        return False
     keys = list(data)
+    sizes = {key: _member_bytes(key, value) for key, value in data.items()}
+    total = 2 + sum(sizes.values()) + max(len(data) - 1, 0)  # Braces and commas.
+    if total <= budget:
+        return False
     if marker:
+        marker_bytes = _member_bytes('truncated', True)
+        if 'truncated' in data:
+            total += marker_bytes - sizes['truncated']
+        else:
+            total += marker_bytes + (1 if data else 0)
+        sizes['truncated'] = marker_bytes
         data['truncated'] = True
     for key in reversed(keys):
-        if _json_bytes(data) <= budget:
+        if total <= budget:
             break
         if key != 'source_type':
+            total -= sizes[key] + (1 if len(data) > 1 else 0)
             del data[key]
     return True
 
@@ -591,11 +610,13 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
     # xml:lang and dir inherit through all ancestors, including the message.
     contexts = {}
     def visit(node, inherited):
-        context = dict(inherited)
-        if XML_LANG in node.attrib:
-            context['language'] = node.attrib[XML_LANG]
-        if 'dir' in node.attrib:
-            context['dir'] = node.attrib['dir']
+        context = inherited
+        if XML_LANG in node.attrib or 'dir' in node.attrib:
+            context = dict(inherited)
+            if XML_LANG in node.attrib:
+                context['language'] = node.attrib[XML_LANG]
+            if 'dir' in node.attrib:
+                context['dir'] = node.attrib['dir']
         contexts[node] = context
         for child in node:
             visit(child, context)
@@ -647,8 +668,10 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
             language = next((context.get('language') for _, _, _, context in item_candidates
                              if context.get('language')), None)
         if language:
-            for _, _, _, context in item_candidates:
-                context.setdefault('language', language)
+            item_candidates = [
+                (key, role, text, context if 'language' in context else {**context, 'language': language})
+                for key, role, text, context in item_candidates
+            ]
         if is_picture:
             item_document = _metadata(item, language)
             item_common = _common_metadata(item, item_document)
@@ -687,8 +710,12 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
     if sum(len(text.encode('utf-8')) for _, _, text, _ in candidates) > invocation.configuration.get('max_text_bytes', 262144):
         raise TerminalError('text_too_large', 'Text exceeds max_text_bytes; submit a smaller item')
     context_truncated = False
-    for _, _, _, context in candidates:
-        context_truncated = _bound_fields(context, MAX_CONTEXT_BYTES, marker=True) or context_truncated
+    for index, (key, role, text, context) in enumerate(candidates):
+        if _json_bytes(context) > MAX_CONTEXT_BYTES:
+            # _bound_fields edits the context; inherited dicts are shared.
+            context = dict(context)
+            context_truncated = _bound_fields(context, MAX_CONTEXT_BYTES, marker=True) or context_truncated
+            candidates[index] = (key, role, text, context)
     parts = [Part(key=key, role=role, content=TextContent(text=text),
                   extensions={'newsml-g2.text': _extension(context)} if context else None)
              for key, role, text, context in candidates]
