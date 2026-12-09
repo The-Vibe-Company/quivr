@@ -113,6 +113,8 @@ jobs:
         if: inputs.mode == 'candidate'
         uses: docker/bake-action@82490499d2e5613fcead7e128237ef0b0ea210f7
         env:
+          # Keep the digest metadata small enough to pass to the next step.
+          BUILDX_METADATA_PROVENANCE: disabled
           DOCKER_BUILD_RECORD_UPLOAD: 'false'
         with:
           source: .
