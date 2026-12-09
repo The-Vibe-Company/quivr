@@ -7,7 +7,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// MaxTrustedAcceptBatch bounds canonical writes and lock hold time per transaction.
+// MaxTrustedAcceptBatch bounds canonical writes and lock hold time per transaction
+// for both public and trusted first-revision batches.
 const MaxTrustedAcceptBatch = 25
 
 type AcceptanceResult struct {
@@ -16,7 +17,9 @@ type AcceptanceResult struct {
 }
 
 type firstRevisionStore interface {
-	// A nil slice with no error asks the caller to use normal acceptance.
+	// Returns one receipt per command in order on commit. A nil slice with no
+	// error asks the caller to use normal acceptance. Uncommitted attempts leave
+	// no canonical writes.
 	AcceptFirstRevisions(context.Context, corpus.Scope, []Command) ([]Receipt, error)
 }
 
