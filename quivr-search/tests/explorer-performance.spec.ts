@@ -376,7 +376,14 @@ test("the feed's 30 s clock redraws only the rows whose age it changes", async (
   // A stand-in DevTools hook: counts, per commit, the rows that rendered.
   await page.addInitScript(() => {
     const w = window as unknown as { __rowRenders: number; __counting: boolean; __REACT_DEVTOOLS_GLOBAL_HOOK__: unknown };
-    type Fiber = { flags: number; type?: { name?: string } | string | null; child: Fiber | null; sibling: Fiber | null };
+    type Fiber = {
+      flags: number;
+      type?: unknown;
+      stateNode?: unknown;
+      return: Fiber | null;
+      child: Fiber | null;
+      sibling: Fiber | null;
+    };
     let previous = new Set<object>();
     w.__rowRenders = 0;
     w.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
@@ -393,9 +400,15 @@ test("the feed's 30 s clock redraws only the rows whose age it changes", async (
         while (stack.length) {
           const fiber = stack.pop()!;
           seen.add(fiber);
-          const type = fiber.type;
+          // A row is the component whose output is the feed's <li class="row">:
+          // found by what it renders, as the production bundle renames components.
           // PerformedWork (1) on a fiber cloned this commit: the row ran.
-          if (w.__counting && typeof type === "function" && type.name === "FeedRowView" && fiber.flags & 1 && !previous.has(fiber))
+          const row = fiber.return;
+          if (
+            w.__counting && fiber.type === "li" && fiber.stateNode instanceof HTMLElement &&
+            fiber.stateNode.classList.contains("row") && row && typeof row.type === "function" &&
+            row.flags & 1 && !previous.has(row)
+          )
             w.__rowRenders++;
           if (fiber.child) stack.push(fiber.child);
           if (fiber.sibling) stack.push(fiber.sibling);
