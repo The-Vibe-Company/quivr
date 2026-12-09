@@ -26,7 +26,7 @@ const signedDiscoveryTarget = "/v0/discovery?source=engine"
 // engineToken builds the wire token independently of the SDK signer. Keeping
 // this helper in the HTTP-boundary tests prevents a shared signer from making
 // both sides of the contract agree on the same mistake.
-func engineToken(t *testing.T, secret []byte, kid, audience, pluginID, method, target string, body []byte, issued, expiry int64) string {
+func engineToken(t testing.TB, secret []byte, kid, audience, pluginID, method, target string, body []byte, issued, expiry int64) string {
 	t.Helper()
 	header := map[string]any{"alg": "HS256", "typ": "quivr-engine+jwt", "kid": kid}
 	digest := sha256.Sum256(body)
@@ -73,7 +73,7 @@ func signingKey(id string, secret []byte, notBefore, notAfter *int64) map[string
 	return key
 }
 
-func signingRing(t *testing.T, active string, keys ...map[string]any) string {
+func signingRing(t testing.TB, active string, keys ...map[string]any) string {
 	t.Helper()
 	raw, err := json.Marshal(map[string]any{"active": active, "keys": keys})
 	if err != nil {

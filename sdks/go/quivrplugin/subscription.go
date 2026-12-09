@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // Subscriber decides one Record Version against distinct saved query evaluations.
@@ -126,25 +129,22 @@ func (p *Plugin) serveSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ids := map[string]bool{}
+	schemas := p.subscriptionDeclaredSchemas()
 	for _, e := range req.Evaluations {
 		if ids[e.ID] {
 			refuse(w, 400, "invalid_request", "duplicate evaluation id", Credential{})
 			return
 		}
 		ids[e.ID] = true
-		for _, schema := range []struct {
-			raw, value json.RawMessage
-			code       string
-		}{
-			{s.ExpressionSchema, e.Expression, "invalid_expression"}, {s.ConfigurationSchema, e.Configuration, "invalid_subscription_configuration"},
-		} {
-			if len(schema.raw) > 0 {
-				compiled, err := compileDeclared(schema.raw)
+		for i, value := range []json.RawMessage{e.Expression, e.Configuration} {
+			declared := &schemas[i]
+			if len(declared.raw) > 0 {
+				err := declared.err
 				if err == nil {
-					err = validateWith(compiled, schema.value)
+					err = validateWith(declared.schema, value)
 				}
 				if err != nil {
-					refuse(w, 400, schema.code, err.Error(), Credential{})
+					refuse(w, 400, declared.code, err.Error(), Credential{})
 					return
 				}
 			}
@@ -164,6 +164,33 @@ func (p *Plugin) serveSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.contributionResponse(w, out, "subscription-response.schema.json", s.Limits.MaxResponseBytes)
+}
+
+// declaredSchema is a manifest-declared schema with its compile result. A
+// compile error is kept and reported where the schema is first needed.
+type declaredSchema struct {
+	raw    json.RawMessage
+	code   string
+	schema *jsonschema.Schema
+	err    error
+}
+
+// subscriptionDeclaredSchemas compiles the expression and configuration
+// schemas once; compiled schemas are safe for concurrent validation.
+func (p *Plugin) subscriptionDeclaredSchemas() *[2]declaredSchema {
+	p.subscriptionOnce.Do(func() {
+		s := p.m.Subscription
+		p.subscriptionSchemas = [2]declaredSchema{
+			{raw: s.ExpressionSchema, code: "invalid_expression"},
+			{raw: s.ConfigurationSchema, code: "invalid_subscription_configuration"},
+		}
+		for i := range p.subscriptionSchemas {
+			if d := &p.subscriptionSchemas[i]; len(d.raw) > 0 {
+				d.schema, d.err = compileDeclared(d.raw)
+			}
+		}
+	})
+	return &p.subscriptionSchemas
 }
 
 func subscriptionProblem(req *SubscriptionRequest, out *SubscriptionResponse) string {
@@ -195,8 +222,10 @@ func subscriptionProblem(req *SubscriptionRequest, out *SubscriptionResponse) st
 			if problem := jsonValueProblem(e.Details, 16<<10); problem != "" {
 				return "evidence details: " + problem
 			}
-			if problem := jsonValueProblem(e, 0); problem != "" {
-				return "evidence: " + problem
+			// Details passed the round trip above; the remaining fields are
+			// plain strings, which always encode, so only NUL can fail them.
+			if containsNUL(e.Explanation) || slices.ContainsFunc(e.PartKeys, func(key string) bool { return containsNUL(key) }) {
+				return "evidence: JSON contains NUL"
 			}
 		}
 	}

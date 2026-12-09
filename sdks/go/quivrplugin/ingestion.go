@@ -337,19 +337,45 @@ func (p *Plugin) readIngestion(w http.ResponseWriter, r *http.Request, schema st
 		refuse(w, 400, "invalid_request", err.Error(), Credential{})
 		return false
 	}
-	var c struct {
-		Configuration json.RawMessage `json:"configuration"`
+	// The typed decode also yields the configuration, so a valid body is
+	// decoded once after validation. Configuration errors still take
+	// precedence over decode errors; on a decode error the configuration is
+	// read in a separate pass, exactly as the refusal order requires.
+	decodeErr := json.Unmarshal(body, into)
+	configuration, ok := requestConfiguration(into)
+	if decodeErr != nil || !ok {
+		var c struct {
+			Configuration json.RawMessage `json:"configuration"`
+		}
+		_ = json.Unmarshal(body, &c)
+		configuration = c.Configuration
 	}
-	_ = json.Unmarshal(body, &c)
-	if err := p.validateConfiguration(c.Configuration); err != nil {
+	if err := p.validateConfiguration(configuration); err != nil {
 		refuse(w, 400, "invalid_configuration", "configuration "+err.Error(), Credential{})
 		return false
 	}
-	if err := json.Unmarshal(body, into); err != nil {
-		refuse(w, 400, "invalid_request", err.Error(), Credential{})
+	if decodeErr != nil {
+		refuse(w, 400, "invalid_request", decodeErr.Error(), Credential{})
 		return false
 	}
 	return true
+}
+
+// requestConfiguration returns the configuration a typed request decoded.
+func requestConfiguration(into any) (json.RawMessage, bool) {
+	switch r := into.(type) {
+	case *IngestRequest:
+		return r.Configuration, true
+	case *QueryRequest:
+		return r.Configuration, true
+	case *SearchRequest:
+		return r.Configuration, true
+	case *NormalizerRequest:
+		return r.Configuration, true
+	case *SubscriptionRequest:
+		return r.Configuration, true
+	}
+	return nil, false
 }
 
 func (p *Plugin) undeclared(w http.ResponseWriter, spaces ...string) bool {

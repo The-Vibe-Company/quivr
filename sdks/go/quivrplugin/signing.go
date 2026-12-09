@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -83,6 +84,75 @@ func jsonObject(raw []byte, target any) bool {
 	return json.Unmarshal(raw, target) == nil
 }
 
+// parsedRing is a verification ring that passed every structural check;
+// only key selection depends on the token and the clock.
+type parsedRing struct {
+	keys []ringKey
+}
+
+type ringKey struct {
+	id                  string
+	secret              []byte
+	notBefore, notAfter int64
+}
+
+// cachedRing pairs the exact environment value with its parse result. A nil
+// ring records a value that fails closed.
+type cachedRing struct {
+	raw  string
+	ring *parsedRing
+}
+
+var signingRingCache atomic.Pointer[cachedRing]
+
+// currentSigningRing returns the parsed ring for the current value of
+// EnvSigningKeys. The value is read on every call and compared byte for byte
+// with the cached one, so a changed or removed ring takes effect on the next
+// request; only the parse is reused.
+func currentSigningRing() *parsedRing {
+	raw := os.Getenv(EnvSigningKeys)
+	if cached := signingRingCache.Load(); cached != nil && cached.raw == raw {
+		return cached.ring
+	}
+	ring := parseSigningRing(raw)
+	signingRingCache.Store(&cachedRing{raw: raw, ring: ring})
+	return ring
+}
+
+// parseSigningRing applies every token-independent check of the ring and
+// returns nil when any of them fails.
+func parseSigningRing(raw string) *parsedRing {
+	var ring struct {
+		Active string            `json:"active"`
+		Keys   []json.RawMessage `json:"keys"`
+	}
+	if !jsonObject([]byte(raw), &ring) || len(ring.Keys) == 0 || len(ring.Keys) > 16 {
+		return nil
+	}
+	seen := map[string]bool{}
+	parsed := &parsedRing{keys: make([]ringKey, 0, len(ring.Keys))}
+	for _, rawKey := range ring.Keys {
+		var key verificationKey
+		var fields map[string]json.RawMessage
+		if !jsonObject(rawKey, &fields) || bytes.Equal(bytes.TrimSpace(fields["not_before"]), []byte("null")) || bytes.Equal(bytes.TrimSpace(fields["not_after"]), []byte("null")) {
+			return nil
+		}
+		if !jsonObject(rawKey, &key) {
+			return nil
+		}
+		secret, err := decodeTokenPart(key.Secret)
+		if err != nil || len(secret) < 32 || key.ID == "" || seen[key.ID] || key.NotBefore < 0 || key.NotAfter < 0 || key.NotAfter != 0 && key.NotAfter <= key.NotBefore {
+			return nil
+		}
+		seen[key.ID] = true
+		parsed.keys = append(parsed.keys, ringKey{id: key.ID, secret: secret, notBefore: key.NotBefore, notAfter: key.NotAfter})
+	}
+	if !seen[ring.Active] {
+		return nil
+	}
+	return parsed
+}
+
 func verifyEngineToken(authorization, audience, method, target string, body []byte, now int64) bool {
 	if !strings.HasPrefix(authorization, "Bearer ") || len(authorization) > 8192 {
 		return false
@@ -100,34 +170,17 @@ func verifyEngineToken(authorization, audience, method, target string, body []by
 	if !jsonObject(raw, &header) || len(header) != 3 || header["alg"] != "HS256" || header["typ"] != "quivr-engine+jwt" || header["kid"] == "" {
 		return false
 	}
-	var ring struct {
-		Active string            `json:"active"`
-		Keys   []json.RawMessage `json:"keys"`
-	}
-	if !jsonObject([]byte(os.Getenv(EnvSigningKeys)), &ring) || len(ring.Keys) == 0 || len(ring.Keys) > 16 {
+	ring := currentSigningRing()
+	if ring == nil {
 		return false
 	}
-	seen := map[string]bool{}
 	var selected []byte
-	for _, rawKey := range ring.Keys {
-		var key verificationKey
-		var fields map[string]json.RawMessage
-		if !jsonObject(rawKey, &fields) || bytes.Equal(bytes.TrimSpace(fields["not_before"]), []byte("null")) || bytes.Equal(bytes.TrimSpace(fields["not_after"]), []byte("null")) {
-			return false
-		}
-		if !jsonObject(rawKey, &key) {
-			return false
-		}
-		secret, err := decode(key.Secret)
-		if err != nil || len(secret) < 32 || key.ID == "" || seen[key.ID] || key.NotBefore < 0 || key.NotAfter < 0 || key.NotAfter != 0 && key.NotAfter <= key.NotBefore {
-			return false
-		}
-		seen[key.ID] = true
-		if key.ID == header["kid"] && now >= key.NotBefore && (key.NotAfter == 0 || now < key.NotAfter) {
-			selected = secret
+	for _, key := range ring.keys {
+		if key.id == header["kid"] && now >= key.notBefore && (key.notAfter == 0 || now < key.notAfter) {
+			selected = key.secret
 		}
 	}
-	if selected == nil || !seen[ring.Active] {
+	if selected == nil {
 		return false
 	}
 	signature, err := decode(parts[2])
