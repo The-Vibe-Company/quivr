@@ -578,6 +578,87 @@ WHERE ec.organization=$1 AND ec.generation_id=$2 AND ec.segment_id=ANY($3) ORDER
 	return out, rows.Err()
 }
 
+// coveredEmbeddingsBatchSQL reads, in one statement, the covered artifacts of
+// every requested segment. It scans compact_embeddings once per segment and
+// builds the artifact metadata from the same row: (organization, segment,
+// space) is that table's key, so the separate artifact relation
+// CoveredEmbeddings joins back to names exactly this row.
+const coveredEmbeddingsBatchSQL = `SELECT k.segment_id,jsonb_build_object(
+ 'embedding_artifact_id',encode(e.artifact_sha256,'hex'),
+ 'organization_id',o.organization,'corpus_id',f.corpus_id,'version_id',f.version_id,'segment_id',k.segment_id,
+ 'part_key',sg.part_key,'segmentation_id',f.segmentation_id,'segmentation_recipe',f.recipe,
+ 'normalized_content_sha256',sg.derivation->>'normalized_content_sha256','slice_sha256',sg.text_sha256,
+ 'input_sha256',sg.derivation->>'model_input_sha256','input_bytes',octet_length(coalesce(sg.derivation->>'model_input','')),
+ 'vector_space_id',sp.space_id,'producer',f.producer,
+ 'payload',jsonb_build_object('key',encode(sha256(convert_to(o.organization,'UTF8')),'hex')||'/sha256/'||encode(e.vector_sha256,'hex'),'sha256',encode(e.vector_sha256,'hex'),'size',f.dimensions*4),
+ 'vector_ordinal',e.ordinal,
+ 'vector_file',jsonb_build_object('id',f.id,'organization',o.organization,'corpus',f.corpus_id,'version',f.version_id,'segmentation',f.segmentation_id,'recipe',f.recipe,'space',sp.space_id,'producer',f.producer,'dimensions',f.dimensions,'rows',f.row_count,'presence',encode(f.presence,'base64'),'blob',jsonb_build_object('key',f.object_key,'sha256',encode(f.sha256,'hex'),'size',f.byte_length))
+ ) AS metadata
+FROM storage_organizations o
+CROSS JOIN LATERAL (SELECT DISTINCT unnest($3::text[]) AS segment_id) requested
+CROSS JOIN LATERAL (SELECT k.organization_id,k.id,k.segment_id FROM storage_segments k
+ WHERE k.organization_id=o.id AND k.segment_id=requested.segment_id OFFSET 0) k
+CROSS JOIN LATERAL (SELECT e.* FROM compact_embeddings e
+ WHERE (e.organization_id,e.segment_id)=(k.organization_id,k.id) OFFSET 0) e
+JOIN compact_embedding_coverage cc ON (cc.organization_id,cc.file_id,cc.generation_id)=(e.organization_id,e.file_id,$2)
+JOIN storage_spaces sp ON sp.id=e.space_id
+JOIN embedding_files f ON f.id=e.file_id
+JOIN segments sg ON (sg.organization,sg.id)=(o.organization,k.segment_id)
+WHERE o.organization=$1 AND get_bit(cc.covered,e.ordinal)=1
+ORDER BY k.segment_id,sp.space_id`
+
+// CoveredEmbeddingsBatch is CoveredEmbeddings for several segmentations in
+// one round trip: out[i] lists, in the same order CoveredEmbeddings would,
+// the artifacts the generation holds for the segments of segs[i].
+func (s BackfillStore) CoveredEmbeddingsBatch(ctx context.Context, org, generationID string, segs []content.Segmentation) ([][]content.Embedding, error) {
+	out := make([][]content.Embedding, len(segs))
+	for i := range out {
+		out[i] = []content.Embedding{}
+	}
+	// owners maps a segment to the segmentations requesting it, once each.
+	owners := map[string][]int{}
+	var ids []string
+	for i, seg := range segs {
+		for _, p := range seg.Segments {
+			list, known := owners[p.ID]
+			if !known {
+				ids = append(ids, p.ID)
+			}
+			if len(list) == 0 || list[len(list)-1] != i {
+				owners[p.ID] = append(list, i)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := database(ctx, s.Pool).Query(ctx, coveredEmbeddingsBatchSQL, org, generationID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	// Rows arrive ordered by segment then space, the order CoveredEmbeddings
+	// returns for each segmentation.
+	for rows.Next() {
+		var segmentID string
+		var raw []byte
+		if err = rows.Scan(&segmentID, &raw); err != nil {
+			return nil, err
+		}
+		e, err := decodeEmbedding(raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, i := range owners[segmentID] {
+			out[i] = append(out[i], e)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // runningBackfill locks a backfill Operation for an effect: shared, so a
 // pause or a cancellation, which lock it exclusively, waits for the effect
 // and every later effect sees it. It is operations.ErrNotRunning otherwise.
