@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
@@ -138,6 +139,106 @@ func TestFacetSnapshotMergeExactness(t *testing.T) {
 		b := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("y", 2), mergeBucket("z", 1)}}
 		got, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, a), mergeSnap(name, b), mergeSnap(name, empty)}, field, dayRange{})
 		want := []rawBucket{mergeBucket("y", 4), mergeBucket("x", 3), mergeBucket("z", 1)}
+		if !ok || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ok=%v got %v, want %v", ok, got, want)
+		}
+	})
+}
+
+// Owns the day-bucket-to-period mapping used when merging stored snapshots:
+// canonical day text stays verbatim, other instants re-encode through the
+// same fixed formatter the live aggregation uses, month and year truncate,
+// windows drop whole days outside them, and malformed values refuse the merge.
+func TestFacetSnapshotMergeDatePeriods(t *testing.T) {
+	t.Parallel()
+	const name = "metadata.published_at"
+
+	t.Run("canonical day text is kept verbatim", func(t *testing.T) {
+		for _, day := range []string{
+			`"2026-01-01T00:00:00Z"`,
+			`"2026-02-01T12:34:56Z"`,
+			`"2024-02-29T00:00:00Z"`,
+			`"0001-01-01T00:00:00Z"`,
+			`"9999-12-31T23:59:59Z"`,
+		} {
+			if got, ok := period(json.RawMessage(day), "day", dayRange{}); !ok || got != day {
+				t.Fatalf("day %s: got %q ok=%v, want verbatim", day, got, ok)
+			}
+		}
+	})
+
+	t.Run("non-canonical instants re-encode through the fixed formatter", func(t *testing.T) {
+		for raw, want := range map[string]string{
+			`"2026-02-01T01:00:00+02:00"`: `"2026-02-01T01:00:00Z"`,
+			`"2026-02-01T00:00:00.123Z"`:  `"2026-02-01T00:00:00Z"`,
+			`"2026-02-01T00:00:00\u005A"`: `"2026-02-01T00:00:00Z"`,
+		} {
+			if got, ok := period(json.RawMessage(raw), "day", dayRange{}); !ok || got != want {
+				t.Fatalf("raw %s: got %q ok=%v, want %q", raw, got, ok, want)
+			}
+		}
+	})
+
+	t.Run("month and year truncate", func(t *testing.T) {
+		for _, tc := range []struct{ interval, want string }{
+			{"month", `"2026-02-01T00:00:00Z"`},
+			{"year", `"2026-01-01T00:00:00Z"`},
+		} {
+			if got, ok := period(json.RawMessage(`"2026-02-15T13:45:00Z"`), tc.interval, dayRange{}); !ok || got != tc.want {
+				t.Fatalf("%s: got %q ok=%v, want %q", tc.interval, got, ok, tc.want)
+			}
+		}
+	})
+
+	t.Run("window drops whole days outside it", func(t *testing.T) {
+		days := dayRange{
+			from: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC),
+			to:   time.Date(2026, 2, 28, 0, 0, 0, 0, time.UTC),
+		}
+		for raw, want := range map[string]string{
+			`"2026-01-31T00:00:00Z"`: "",
+			`"2026-02-01T00:00:00Z"`: `"2026-02-01T00:00:00Z"`,
+			`"2026-02-28T00:00:00Z"`: `"2026-02-28T00:00:00Z"`,
+			`"2026-03-01T00:00:00Z"`: "",
+		} {
+			if got, ok := period(json.RawMessage(raw), "day", days); !ok || got != want {
+				t.Fatalf("%s: got %q ok=%v, want %q", raw, got, ok, want)
+			}
+		}
+	})
+
+	t.Run("malformed values refuse the merge", func(t *testing.T) {
+		for _, raw := range []string{
+			`"not-a-date"`,
+			`123`,
+			`null`,
+			`"2026-02-30T00:00:00Z"`,
+			`"2025-02-29T00:00:00Z"`,
+			`"2026-01-01"T00:00:00Z"`,
+			`"2026-01-01","2026-01-02"`,
+		} {
+			if got, ok := period(json.RawMessage(raw), "day", dayRange{}); ok {
+				t.Fatalf("raw %s: got %q ok=true, want refusal", raw, got)
+			}
+		}
+	})
+
+	t.Run("day merge keeps text and sums corpora chronologically", func(t *testing.T) {
+		field := content.FacetField{Field: name, Type: "datetime", Interval: "day", Limit: 10}
+		a := snapshotField{Type: "datetime", Complete: true, Buckets: []rawBucket{
+			mergeBucket("2026-01-02T00:00:00Z", 2),
+			mergeBucket("2026-01-01T00:00:00Z", 5),
+		}}
+		b := snapshotField{Type: "datetime", Complete: true, Buckets: []rawBucket{
+			mergeBucket("2026-01-01T00:00:00Z", 1),
+			mergeBucket("2026-01-03T00:00:00Z", 4),
+		}}
+		got, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, a), mergeSnap(name, b)}, field, dayRange{})
+		want := []rawBucket{
+			mergeBucket("2026-01-01T00:00:00Z", 6),
+			mergeBucket("2026-01-02T00:00:00Z", 2),
+			mergeBucket("2026-01-03T00:00:00Z", 4),
+		}
 		if !ok || !reflect.DeepEqual(got, want) {
 			t.Fatalf("ok=%v got %v, want %v", ok, got, want)
 		}
