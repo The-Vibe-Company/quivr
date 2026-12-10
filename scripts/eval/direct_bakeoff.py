@@ -106,6 +106,10 @@ class OpenAI:
                 if [item['index'] for item in ordered] != list(range(len(chunk))):
                     raise ValueError('indices')
                 received = [item['embedding'] for item in ordered]
+                if any(isinstance(value, bool)
+                       for vector in received if isinstance(vector, (list, tuple))
+                       for value in vector):
+                    raise ValueError('vectors')
                 try:
                     matrix = np.asarray(received)
                 except (TypeError, ValueError):
@@ -220,24 +224,29 @@ class _KeepAliveMixin:
         host = req.host
         if not host:
             raise urllib.error.URLError('no host given')
-        key = (host, req.timeout)
-        cached = getattr(self._local, 'connection', None)
-        connection = cached[1] if cached and cached[0] == key and cached[2] else None
-        if connection is not None and connection.sock is None:
-            connection = None
-        if connection is None:
-            connection = http_class(host, timeout=req.timeout, **http_conn_args)
-        connection.set_debuglevel(self._debuglevel)
         headers = dict(req.unredirected_hdrs)
         headers.update({name: value for name, value in req.headers.items() if name not in headers})
         headers = {name.title(): value for name, value in headers.items()}
         headers.setdefault('Connection', 'keep-alive')
+        tunnel_headers = {}
         if req._tunnel_host:
-            tunnel_headers = {}
             if 'Proxy-Authorization' in headers:
                 tunnel_headers['Proxy-Authorization'] = headers.pop('Proxy-Authorization')
-            connection.set_tunnel(req._tunnel_host, headers=tunnel_headers)
+        key = (host, req.timeout, req._tunnel_host, tuple(sorted(tunnel_headers.items())))
+        cached = getattr(self._local, 'connection', None)
+        self._local.connection = None
+        connection = None
+        if cached is not None:
+            if cached[0] == key and cached[2] and cached[1].sock is not None:
+                connection = cached[1]
+            else:
+                cached[1].close()
+        if connection is None:
+            connection = http_class(host, timeout=req.timeout, **http_conn_args)
+        connection.set_debuglevel(self._debuglevel)
         try:
+            if req._tunnel_host and connection.sock is None:
+                connection.set_tunnel(req._tunnel_host, headers=tunnel_headers)
             try:
                 connection.request(req.get_method(), req.selector, req.data, headers,
                                    encode_chunked=req.has_header('Transfer-encoding'))
