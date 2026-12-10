@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.29.0](https://github.com/The-Vibe-Company/quivr/compare/v2.28.0...v2.29.0) (2026-12-10)
+
+
+### Features
+
+* **plugins:** fold near-duplicates on fast text retrieval ([#4723](https://github.com/The-Vibe-Company/quivr/issues/4723)) ([59db107](https://github.com/The-Vibe-Company/quivr/commit/59db1072c14e573c750360f41c6bbd144b7f3f16))
+
+
+### Bug Fixes
+
+* **ci:** make concurrent release scan test order-independent ([#4727](https://github.com/The-Vibe-Company/quivr/issues/4727)) ([20ece42](https://github.com/The-Vibe-Company/quivr/commit/20ece42fedd18a2b0efe29fb863e1020c26dd165))
+
+
+### Performance Improvements
+
+* **plugins:** cut http-rerank score decoding allocations and drain error bodies ([#4714](https://github.com/The-Vibe-Company/quivr/issues/4714)) ([d74733d](https://github.com/The-Vibe-Company/quivr/commit/d74733dd212d52f376563eb82fc8352d2572d70a))
+* **postgres:** bound BackfillCandidates with keyset-windowed index scans for 130M-record scale ([#4721](https://github.com/The-Vibe-Company/quivr/issues/4721)) ([9d7c52c](https://github.com/The-Vibe-Company/quivr/commit/9d7c52cc606e77f86c1f15890b05af6a8f32a975))
+* **postgres:** partition facet snapshot refresh across record-id slices with exponential failure backoff ([#4722](https://github.com/The-Vibe-Company/quivr/issues/4722)) ([a529124](https://github.com/The-Vibe-Company/quivr/commit/a529124e955a3f4ac2cfadb0c42adabab66ca043))
+* **postgres:** pipeline bulk ingestion group commits, compact coverage, and flat UNNEST publication writes ([#4716](https://github.com/The-Vibe-Company/quivr/issues/4716)) ([8c7767e](https://github.com/The-Vibe-Company/quivr/commit/8c7767ec62b261987d2f1c760c1d23f7c7a9cb67))
+* **postgres:** serve multi-corpus facet snapshots per-field with Fagin/top-K merge and field-scoped JSONB reads ([#4724](https://github.com/The-Vibe-Company/quivr/issues/4724)) ([e4a78ef](https://github.com/The-Vibe-Company/quivr/commit/e4a78efcf8c71a32c79fbbd5121f7e34fefad7a1))
+* **weaviate:** skip inline passage text and display payloads during multi-shard fanout ranking ([#4719](https://github.com/The-Vibe-Company/quivr/issues/4719)) ([738138c](https://github.com/The-Vibe-Company/quivr/commit/738138cf3d856afac613c4766c30a23df95e5a63))
+
 ## [2.28.0](https://github.com/The-Vibe-Company/quivr/compare/v2.27.0...v2.28.0) (2026-12-10)
 
 
