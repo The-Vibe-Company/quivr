@@ -70,6 +70,10 @@ const (
 	MaxVectorIndexFlatCutoff     = 100_000_000
 )
 
+// MaxShardCount bounds the virtual sub-tenants one generation may split into.
+// Zero and one keep a generation in a single tenant.
+const MaxShardCount = 64
+
 // These defaults match the HNSW query settings in Weaviate.
 const (
 	DefaultDynamicEFMin    = 100
@@ -110,6 +114,11 @@ type VectorIndex struct {
 	// deployment changes quantization. Older generations use RescoreLimit
 	// for that fallback and for their historical named-vector identity.
 	InitialRescoreLimit int `json:"initial_rescore_limit,omitempty"`
+	// ShardCount splits each tenant-backed generation built with this setting
+	// into that many virtual sub-tenants, from 2 to MaxShardCount. Zero and
+	// one keep the single tenant and are omitted, so an unsharded generation
+	// records the same JSON as before. A generation keeps its count for life.
+	ShardCount int `json:"shard_count,omitempty"`
 }
 
 // DefaultVectorIndex compresses vectors to 8 bits and enables automatic
@@ -155,6 +164,9 @@ func (x VectorIndex) Validate() error {
 	}
 	if x.VectorCacheMaxObjects < 0 {
 		return errors.New("vector_cache_max_objects must be 0 (default) or positive")
+	}
+	if x.ShardCount < 0 || x.ShardCount > MaxShardCount {
+		return fmt.Errorf("shard_count must be 0 or 1 (one tenant), or between 2 and %d", MaxShardCount)
 	}
 	minEF, maxEF := x.DynamicEFMin, x.DynamicEFMax
 	if minEF == 0 {

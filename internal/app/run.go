@@ -692,6 +692,7 @@ func Run(command string, args ...string) error {
 	projection.DefaultIndex = &defaultVectorIndex
 	projection.RuntimeIndex = cfg.VectorIndex.forKey
 	projection.LockVectorSchema = vectorSchemaLock(pool)
+	projection.GenerationShards = baseline.GenerationShardCount
 	if command != "migrate" && modalityCentering.Mode != weaviate.ModalityCenteringOff {
 		stopModalityCentering := projection.SetModalityCentering(modalityCentering)
 		prevClose := closeProjection

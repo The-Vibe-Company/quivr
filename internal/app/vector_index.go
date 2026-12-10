@@ -31,6 +31,12 @@ type VectorIndexSetting struct {
 	EFConstruction        *int `json:"ef_construction,omitempty"`
 	FlatSearchCutoff      *int `json:"flat_search_cutoff,omitempty"`
 	VectorCacheMaxObjects *int `json:"vector_cache_max_objects,omitempty"`
+
+	// ShardCount splits each tenant-backed generation built from now on into
+	// that many virtual sub-tenants (2 to content.MaxShardCount); 0 or 1 keeps
+	// one tenant. It is deployment-wide: a generation's spaces share their
+	// objects, so a space override cannot set it.
+	ShardCount *int `json:"shard_count,omitempty"`
 }
 
 // VectorIndexConfig is the deployment's vector index setting, rq-8 when
@@ -45,6 +51,11 @@ type VectorIndexConfig struct {
 // For is the index setting of a space, by its registry key or declared id.
 func (c VectorIndexConfig) For(key, id string) content.VectorIndex {
 	out := content.DefaultVectorIndex
+	// One shard is one tenant: record nothing, as for a generation built
+	// before shard counts. Invalid counts stay for Validate to refuse.
+	if c.ShardCount != nil && *c.ShardCount != 1 {
+		out.ShardCount = *c.ShardCount
+	}
 	override := c.override(key, id)
 	var rescore *int
 	for _, setting := range []VectorIndexSetting{c.VectorIndexSetting, override} {
@@ -163,6 +174,9 @@ func (c VectorIndexConfig) Validate() error {
 	}
 	sort.Strings(spaces)
 	for _, space := range spaces {
+		if c.Spaces[space].ShardCount != nil {
+			return fmt.Errorf("space %s: shard_count is deployment-wide; set vector_index.shard_count", space)
+		}
 		if err := c.For(space, space).Validate(); err != nil {
 			return fmt.Errorf("space %s: %w", space, err)
 		}

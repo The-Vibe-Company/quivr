@@ -113,6 +113,9 @@ func (s *Store) UpdateLexicalText(ctx context.Context, g content.Generation, org
 		order = append(order, u.SegmentID)
 	}
 	budget := make(lexicalBudget, lexicalPatchConcurrency)
+	if n := generationShardCount(g); n > 1 {
+		return s.updateShardedLexical(ctx, budget, g, org, corpusID, order, target, n)
+	}
 	if len(order) <= lexicalProjectionBatch {
 		return s.updateLexicalBatch(ctx, budget, g, org, order, target)
 	}
@@ -132,7 +135,56 @@ func (s *Store) UpdateLexicalText(ctx context.Context, g content.Generation, org
 	return ctx.Err()
 }
 
+// updateShardedLexical updates segments of a sharded generation. An update
+// names a segment, not its Version, so each wave reads every sub-tenant and
+// patches the objects where they live; a segment is missing only when no
+// sub-tenant holds it.
+func (s *Store) updateShardedLexical(ctx context.Context, budget lexicalBudget, g content.Generation, org, corpusID string, order []string, target map[string]string, shardCount int) error {
+	waves := slices.Collect(slices.Chunk(order, lexicalProjectionBatch))
+	present := make([][][]bool, len(waves))
+	group, gctx := errgroup.WithContext(ctx)
+	group.SetLimit(lexicalWaveConcurrency)
+	for w, segments := range waves {
+		present[w] = make([][]bool, shardCount)
+		for shard := range shardCount {
+			if gctx.Err() != nil {
+				break
+			}
+			found := make([]bool, len(segments))
+			present[w][shard] = found
+			goRecover(gctx, group, "update_lexical_shard", func() error {
+				sctx, err := shardContext(gctx, g.Collection, org, corpusID, g.ID, shardCount, shard)
+				if err != nil {
+					return err
+				}
+				return s.updateLexicalIn(sctx, budget, g, org, segments, target, found)
+			})
+		}
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for w, segments := range waves {
+		for i := range segments {
+			if !slices.ContainsFunc(present[w], func(found []bool) bool { return len(found) > i && found[i] }) {
+				return retrieval.ErrProjectionMissing
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Store) updateLexicalBatch(ctx context.Context, budget lexicalBudget, g content.Generation, org string, segments []string, target map[string]string) error {
+	return s.updateLexicalIn(ctx, budget, g, org, segments, target, nil)
+}
+
+// updateLexicalIn patches segments in ctx's tenant. With a nil present, a
+// segment the tenant does not hold fails the batch; otherwise present[i]
+// reports whether it holds segments[i] and absent segments are skipped.
+func (s *Store) updateLexicalIn(ctx context.Context, budget lexicalBudget, g content.Generation, org string, segments []string, target map[string]string, present []bool) error {
 	scope := generationFilter(ctx, org, g.ID)
 	fields := []string{"segmentId", lexicalProperty}
 	var rows []projectionRow
@@ -179,7 +231,13 @@ func (s *Store) updateLexicalBatch(ctx context.Context, budget lexicalBudget, g 
 				return errLexicalInventoryTruncated
 			}
 			if !found[i] {
-				return retrieval.ErrProjectionMissing
+				if present == nil {
+					return retrieval.ErrProjectionMissing
+				}
+				continue
+			}
+			if present != nil {
+				present[i] = true
 			}
 			patches = append(patches, perSegment[i]...)
 		}
@@ -188,10 +246,16 @@ func (s *Store) updateLexicalBatch(ctx context.Context, budget lexicalBudget, g 
 		for _, row := range rows {
 			rowsBySegment[row.SegmentID] = append(rowsBySegment[row.SegmentID], row)
 		}
-		for _, segmentID := range segments {
+		for i, segmentID := range segments {
 			segRows := rowsBySegment[segmentID]
 			if len(segRows) == 0 {
-				return retrieval.ErrProjectionMissing
+				if present == nil {
+					return retrieval.ErrProjectionMissing
+				}
+				continue
+			}
+			if present != nil {
+				present[i] = true
 			}
 			patches = appendLexicalPatches(patches, segRows, target[segmentID])
 		}

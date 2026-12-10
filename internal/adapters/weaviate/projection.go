@@ -63,6 +63,13 @@ type Store struct {
 	RuntimeIndex func(space string) content.VectorIndex
 	// LockVectorSchema serializes class schema updates across processes.
 	LockVectorSchema func(context.Context, string) (func(), error)
+	// GenerationShards resolves the virtual sub-tenant count a tenant-backed
+	// generation records (content.Generation.ShardCount) for lifecycle calls
+	// that name a generation only by id: provisioning, activity, purges. Nil
+	// keeps every such generation in its single legacy tenant. Calls that
+	// receive the generation read its count directly.
+	GenerationShards func(ctx context.Context, generationID string) (int, error)
+	shardMemo        generationShardMemo
 	// vectors remembers the named vectors known to exist, by collection.
 	vectors               *sync.Map
 	vectorSchema          *semaphore.Weighted
@@ -1508,7 +1515,7 @@ func (s *Store) Close() {
 
 // publishDirect is Publish for one Version, without a window.
 func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation) error {
-	ctx, err := tenantContext(ctx, g.Collection, org, corpusID, g.ID)
+	ctx, err := versionContext(ctx, g, org, corpusID, v.ID)
 	if err != nil {
 		return err
 	}
@@ -1940,12 +1947,46 @@ func (s *Store) publishEmbeddingsDirect(ctx context.Context, g content.Generatio
 				return errors.New("embedding projection spans tenants")
 			}
 		}
+		if n := generationShardCount(g); n > 1 {
+			return s.publishShardedEmbeddings(ctx, g, org, corpusID, data, n)
+		}
 		var err error
 		ctx, err = tenantContext(ctx, g.Collection, org, corpusID, g.ID)
 		if err != nil {
 			return err
 		}
 	}
+	return s.publishTenantEmbeddings(ctx, g, org, order, bySegment)
+}
+
+// publishShardedEmbeddings writes each Version's vectors to its sub-tenant,
+// in shard order.
+func (s *Store) publishShardedEmbeddings(ctx context.Context, g content.Generation, org, corpusID string, data []content.EmbeddingData, shardCount int) error {
+	if slices.ContainsFunc(data, func(d content.EmbeddingData) bool { return d.Artifact.VersionID == "" }) {
+		return errors.New("sharded projection write without a version")
+	}
+	for shard, group := range partitionByShard(data, shardCount, func(d content.EmbeddingData) string { return d.Artifact.VersionID }) {
+		if len(group) == 0 {
+			continue
+		}
+		sctx, err := shardContext(ctx, g.Collection, org, corpusID, g.ID, shardCount, shard)
+		if err != nil {
+			return err
+		}
+		order, bySegment, err := embeddingsBySegment(g, org, group)
+		if err != nil {
+			return err
+		}
+		if err := s.publishTenantEmbeddings(sctx, g, org, order, bySegment); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// publishTenantEmbeddings writes vectors whose objects all live in ctx's
+// tenant.
+func (s *Store) publishTenantEmbeddings(ctx context.Context, g content.Generation, org string, order []string, bySegment map[string][]encodedEmbedding) error {
 	if !g.ItemKeywordsProjected {
 		if err := s.ensureProperties(ctx, g.Collection, []map[string]any{embeddingRevisionProperty()}); err != nil {
 			return err
@@ -2359,15 +2400,20 @@ func equalText(path, value string) map[string]any {
 	return map[string]any{"path": []string{path}, "operator": "Equal", "valueText": value}
 }
 
-// PurgeGeneration deletes a native tenant or drains the matching objects of
-// a legacy (Organization, Corpus, generation) route.
+// PurgeGeneration deletes a native tenant, with every sub-tenant of a
+// sharded generation, or drains the matching objects of a legacy
+// (Organization, Corpus, generation) route.
 func (s *Store) PurgeGeneration(ctx context.Context, collection, org, corpusID, generationID string) (retrieval.PurgeResult, error) {
 	if org == "" || corpusID == "" || generationID == "" {
 		return retrieval.PurgeResult{}, errors.New("incomplete generation purge filter")
 	}
 	if collection == InitialCollection {
+		names, err := s.generationTenants(ctx, collection, org, corpusID, generationID, s.shardsByID)
+		if err != nil {
+			return retrieval.PurgeResult{}, err
+		}
 		client := Store{Endpoint: s.Endpoint, Client: s.purgeClient(), apiKey: s.apiKey}
-		status, err := client.call(ctx, "DELETE", tenantsPath(collection), []string{tenantName(org, corpusID, generationID)}, nil)
+		status, err := client.call(ctx, "DELETE", tenantsPath(collection), names, nil)
 		if status == http.StatusNotFound {
 			return retrieval.PurgeResult{Complete: true}, nil
 		}
@@ -2401,7 +2447,15 @@ func (s *Store) PurgeVersionInGeneration(ctx context.Context, collection, org, c
 	if collection != InitialCollection || versionID == "" {
 		return retrieval.PurgeResult{}, errors.New("invalid tenant version purge")
 	}
-	ctx, err := tenantContext(ctx, collection, org, corpusID, generationID)
+	if _, err := tenantContext(ctx, collection, org, corpusID, generationID); err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	// The Version lives in one sub-tenant of a sharded generation.
+	shards, err := s.shardsByID(ctx, collection, generationID)
+	if err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	ctx, err = shardContext(ctx, collection, org, corpusID, generationID, shards, versionShard(versionID, shards))
 	if err != nil {
 		return retrieval.PurgeResult{}, err
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // maxTenantSearches bounds the tenant queries one search has in flight. It
@@ -141,6 +142,11 @@ func (s *Store) searchRouted(ctx context.Context, routes []retrieval.Route, scop
 	if !q.RankAcrossRoutes && !s.UsesRouteRankFusion(routes) && !centered {
 		return s.searchCollection(ctx, routes, scope, q)
 	}
+	if slices.ContainsFunc(routes, func(r retrieval.Route) bool { return generationShardCount(r.Generation) > 1 }) {
+		// Sub-tenant queries of every route share one budget, so a search
+		// keeps at most maxTenantSearches of them in flight.
+		ctx = context.WithValue(ctx, shardSlotsKey{}, semaphore.NewWeighted(maxTenantSearches))
+	}
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(maxTenantSearches)
 	results := make([][]content.Candidate, len(routes))
@@ -230,11 +236,150 @@ func mergeRouteScores(results [][]content.Candidate, limit int) []content.Candid
 }
 
 func (s *Store) searchRoute(ctx context.Context, route retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
+	if n := generationShardCount(route.Generation); n > 1 {
+		return s.searchShards(ctx, route, scope, q, n)
+	}
 	ctx, err := tenantContext(ctx, route.Generation.Collection, scope.Organization, route.CorpusID, route.Generation.ID)
 	if err != nil {
 		return nil, err
 	}
 	return s.searchCollection(ctx, []retrieval.Route{route}, scope, q)
+}
+
+type shardSlotsKey struct{}
+
+// acquireShardSlot takes a slot of the search's shared sub-tenant budget, if
+// it has one, and returns its release.
+func acquireShardSlot(ctx context.Context) (func(), error) {
+	slots, _ := ctx.Value(shardSlotsKey{}).(*semaphore.Weighted)
+	if slots == nil {
+		return func() {}, nil
+	}
+	if err := slots.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { slots.Release(1) }, nil
+}
+
+// shardRanking is one sub-tenant's ranked candidates and the rows that can
+// carry their display payloads.
+type shardRanking struct {
+	rows        []content.Candidate
+	displayRows map[displayRowID]itemRow
+}
+
+// searchShards ranks every sub-tenant of a sharded generation in parallel and
+// merges them as one tenant would rank them. Each sub-tenant returns its own
+// full top K, so the merged top K is exact; ties keep sub-tenant order.
+// Filters, visibility and grouping apply inside each sub-tenant unchanged: a
+// Version never spans two. Display is loaded only for the merged window.
+// Semantic scores are comparable across sub-tenants as they are; BM25 and
+// hybrid scores use each sub-tenant's statistics, which uniform placement
+// keeps close at the sizes sharding is for.
+func (s *Store) searchShards(ctx context.Context, route retrieval.Route, scope corpus.Scope, q retrieval.Request, shardCount int) ([]content.Candidate, error) {
+	g := route.Generation
+	shards := make([]shardRanking, shardCount)
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(maxTenantSearches)
+	for i := range shards {
+		if work.Err() != nil {
+			break
+		}
+		goRecover(work, group, "search_shard", func() error {
+			release, err := acquireShardSlot(work)
+			if err != nil {
+				return err
+			}
+			defer release()
+			if err := work.Err(); err != nil {
+				return err
+			}
+			sctx, err := shardContext(work, g.Collection, scope.Organization, route.CorpusID, g.ID, shardCount, i)
+			if err != nil {
+				return err
+			}
+			rows, displayRows, err := s.rankCollection(sctx, []retrieval.Route{route}, scope, q)
+			shards[i] = shardRanking{rows: rows, displayRows: displayRows}
+			return err
+		})
+	}
+	err := group.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	merged, owners := mergeShardRankings(shards, cmp.Or(q.K, retrieval.CandidateLimit))
+	if len(merged) == 0 || !g.ItemKeywordsProjected {
+		return merged, nil
+	}
+	return merged, s.attachShardDisplay(ctx, route, scope, q, shardCount, shards, merged, owners)
+}
+
+// mergeShardRankings stably orders the sub-tenant lists, concatenated in
+// shard order, by the order one tenant ranks with, and keeps the top k.
+// owners[i] is the sub-tenant of merged[i].
+func mergeShardRankings(shards []shardRanking, k int) ([]content.Candidate, []int) {
+	type owned struct {
+		c     content.Candidate
+		shard int
+	}
+	total := 0
+	for _, sh := range shards {
+		total += len(sh.rows)
+	}
+	all := make([]owned, 0, total)
+	for i, sh := range shards {
+		for _, c := range sh.rows {
+			all = append(all, owned{c: c, shard: i})
+		}
+	}
+	slices.SortStableFunc(all, func(a, b owned) int { return compareRanked(a.c, b.c) })
+	if k > 0 && len(all) > k {
+		all = all[:k]
+	}
+	merged := make([]content.Candidate, len(all))
+	owners := make([]int, len(all))
+	for i, o := range all {
+		merged[i], owners[i] = o.c, o.shard
+	}
+	return merged, owners
+}
+
+// attachShardDisplay loads display payloads for the merged window, each
+// candidate from the sub-tenant that ranked it, in parallel. Like the
+// single-tenant path it is best effort: only a recovered panic fails it.
+func (s *Store) attachShardDisplay(ctx context.Context, route retrieval.Route, scope corpus.Scope, q retrieval.Request, shardCount int, shards []shardRanking, merged []content.Candidate, owners []int) error {
+	g := route.Generation
+	positions := make([][]int, shardCount)
+	for i, shard := range owners {
+		positions[shard] = append(positions[shard], i)
+	}
+	var group errgroup.Group
+	group.SetLimit(maxTenantSearches)
+	for shard, at := range positions {
+		if len(at) == 0 {
+			continue
+		}
+		sctx, err := shardContext(ctx, g.Collection, scope.Organization, route.CorpusID, g.ID, shardCount, shard)
+		if err != nil {
+			return err
+		}
+		goRecover(ctx, &group, "search_shard_display", func() error {
+			window := make([]content.Candidate, len(at))
+			for j, i := range at {
+				window[j] = merged[i]
+			}
+			s.attachCollectionDisplay(sctx, []retrieval.Route{route}, scope, q, window, shards[shard].displayRows)
+			// Each goroutine writes only its own positions.
+			for j, i := range at {
+				merged[i] = window[j]
+			}
+			return nil
+		})
+	}
+	return group.Wait()
 }
 
 func fuseRouteRanks(results [][]content.Candidate, limit int) []content.Candidate {

@@ -108,11 +108,17 @@ func catalogRouteBase(ctx context.Context, org string, route retrieval.Route) (c
 	if err != nil {
 		return nil, filter{}, err
 	}
+	return tctx, catalogBase(tctx, org, route), nil
+}
+
+// catalogBase selects a route's items in tctx's tenant, the same filter in
+// every sub-tenant of a generation.
+func catalogBase(tctx context.Context, org string, route retrieval.Route) filter {
 	base := and(equal(itemKind, "item"), generationFilter(tctx, org, route.Generation.ID))
 	if tenantFrom(tctx) == "" {
 		base = and(base, equal("corpusId", route.CorpusID))
 	}
-	return tctx, base, nil
+	return base
 }
 
 // A managed tenant's readiness probe intersects the whole tenant bitmap
@@ -222,20 +228,20 @@ func (s *Store) catalogLegacyFree(ctx context.Context, org string, route retriev
 	})
 }
 
+// catalogLegacyProbe reads every tenant of the route: a legacy item in any
+// sub-tenant keeps the route unavailable.
 func (s *Store) catalogLegacyProbe(ctx context.Context, org string, route retrieval.Route) error {
-	tctx, base, err := catalogRouteBase(ctx, org, route)
-	if err != nil {
-		return err
-	}
 	legacy := filter{operator: pb.Filters_OPERATOR_NOT_EQUAL, field: catalogIndexed, jsonKey: "valueBoolean", value: true}
-	found, err := s.projectionRows(tctx, route.Generation.Collection, and(base, legacy), 1, searchOrder{}, nil, false)
-	if err != nil {
-		return err
-	}
-	if len(found) != 0 {
-		return errCatalogBrowseUnavailable
-	}
-	return nil
+	return forEachRouteShard(ctx, org, route, func(tctx context.Context) error {
+		found, err := s.projectionRows(tctx, route.Generation.Collection, and(catalogBase(tctx, org, route), legacy), 1, searchOrder{}, nil, false)
+		if err != nil {
+			return err
+		}
+		if len(found) != 0 {
+			return errCatalogBrowseUnavailable
+		}
+		return nil
+	})
 }
 
 type catalogRoute struct {
@@ -420,12 +426,26 @@ func catalogIDSeek(after content.CatalogPosition, descending bool) filter {
 }
 
 func (s *Store) seekCatalog(ctx context.Context, org string, routes []catalogRoute, q content.RecordQuery, after content.CatalogPosition, limit int) ([]content.CatalogCandidate, error) {
-	pages := make([][]content.CatalogCandidate, len(routes))
+	// A sharded route reads a page from each sub-tenant; the merge below
+	// orders them like the pages of separate routes.
+	type catalogJob struct {
+		route         catalogRoute
+		shards, shard int
+	}
+	jobs := make([]catalogJob, 0, len(routes))
+	for _, route := range routes {
+		n := generationShardCount(route.Generation)
+		for shard := range n {
+			jobs = append(jobs, catalogJob{route: route, shards: n, shard: shard})
+		}
+	}
+	pages := make([][]content.CatalogCandidate, len(jobs))
 	group, gctx := errgroup.WithContext(ctx)
 	group.SetLimit(maxVisibilityConcurrency)
-	for i, route := range routes {
+	for i, job := range jobs {
+		route := job.route
 		group.Go(func() error {
-			tctx, err := tenantContext(gctx, route.Generation.Collection, org, route.CorpusID, route.Generation.ID)
+			tctx, err := shardContext(gctx, route.Generation.Collection, org, route.CorpusID, route.Generation.ID, job.shards, job.shard)
 			if err != nil {
 				return err
 			}

@@ -551,10 +551,34 @@ func (s *Store) sampleRouteCentroids(ctx context.Context, key centroidKey, route
 
 	acc := newCentroidAccumulator()
 	maxScanned := max(sample*4, DefaultModalityCenteringSample)
-	after := ""
-	for scanned := 0; acc.total < sample && scanned < maxScanned; {
-		if err := tctx.Err(); err != nil {
+	scanned := 0
+	// A sharded generation places Versions uniformly, so reading its
+	// sub-tenants in turn within one budget samples the whole generation.
+	shards := generationShardCount(route.Generation)
+	for shard := range shards {
+		if acc.total >= sample || scanned >= maxScanned {
+			break
+		}
+		if shards > 1 {
+			if tctx, err = shardContext(ctx, key.collection, key.organization, key.corpusID, key.generationID, shards, shard); err != nil {
+				return nil, err
+			}
+		}
+		if scanned, err = s.sampleTenantCentroids(tctx, key, route, sample, maxScanned, scanned, where, shared, vectorField, acc); err != nil {
 			return nil, err
+		}
+	}
+	return acc.build(), nil
+}
+
+// sampleTenantCentroids pages vectors of tctx's tenant into acc until the
+// sample or the scan budget is reached, and returns the objects scanned so
+// far, counting the scanned objects it started with.
+func (s *Store) sampleTenantCentroids(tctx context.Context, key centroidKey, route retrieval.Route, sample, maxScanned, scanned int, where filter, shared bool, vectorField string, acc *centroidAccumulator) (int, error) {
+	after := ""
+	for scanned < maxScanned && acc.total < sample {
+		if err := tctx.Err(); err != nil {
+			return scanned, err
 		}
 		remaining := sample - acc.total
 		pageFilter := where
@@ -569,6 +593,7 @@ func (s *Store) sampleRouteCentroids(ctx context.Context, key centroidKey, route
 		}
 		limit := min(centroidPageSize, remaining, maxScanned-scanned)
 		var page []sampledObject
+		var err error
 		switch {
 		case s.grpc != nil:
 			page, err = s.grpcSamplePage(tctx, key, pageFilter, route.Generation.ModalityProjected, after, limit)
@@ -578,13 +603,13 @@ func (s *Store) sampleRouteCentroids(ctx context.Context, key centroidKey, route
 			page, err = s.restSamplePage(tctx, key, route.Generation.ModalityProjected, after, limit)
 		}
 		if err != nil {
-			return nil, err
+			return scanned, err
 		}
 		scanned += len(page)
 		for _, obj := range page {
 			if shared {
 				if obj.organization != key.organization || obj.corpusID != key.corpusID || obj.generationID != key.generationID || obj.id == "" {
-					return nil, errors.New("projection sample outside route")
+					return scanned, errors.New("projection sample outside route")
 				}
 				if obj.id == after {
 					continue
@@ -603,7 +628,7 @@ func (s *Store) sampleRouteCentroids(ctx context.Context, key centroidKey, route
 		}
 		after = lastID
 	}
-	return acc.build(), nil
+	return scanned, nil
 }
 
 func (s *Store) grpcSamplePage(ctx context.Context, key centroidKey, where filter, modalityProjected bool, after string, limit int) ([]sampledObject, error) {

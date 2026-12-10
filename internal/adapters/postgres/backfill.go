@@ -500,8 +500,10 @@ func carrySpaces(ctx context.Context, tx pgx.Tx, g content.Generation, spaces []
 	if err = materializeRoutingGeneration(ctx, tx, g.ID); err != nil {
 		return g, err
 	}
-	err = tx.QueryRow(ctx, `UPDATE projection_generations SET spaces=spaces||(SELECT jsonb_agg(`+spaceEntrySQL+` ORDER BY vs.id) FROM vector_spaces vs WHERE vs.id=ANY($2))
-WHERE id=$1 RETURNING spaces`, g.ID, missing).Scan(&raw)
+	// A generation keeps the shard count it was built with: carried entries
+	// record it in place of the registry's current one.
+	err = tx.QueryRow(ctx, `UPDATE projection_generations SET spaces=spaces||`+carriedSpacesSQL+`
+WHERE id=$1 RETURNING spaces`, g.ID, missing, g.ShardCount()).Scan(&raw)
 	if err != nil {
 		return g, err
 	}

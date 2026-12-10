@@ -193,6 +193,15 @@ const deploymentSpacesSQL = `(SELECT jsonb_agg(` + spaceEntrySQL + ` ORDER BY vs
 // index setting when it has one.
 const spaceEntrySQL = `(jsonb_build_object('id',vs.id,'metric',vs.metric,'role',vs.role,'owner_plugin_id',vs.owner_plugin_id)||CASE WHEN vs.vector_index IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('index',vs.vector_index) END)`
 
+// carriedSpacesSQL aggregates the registry entries of spaces $2 carried into
+// an existing generation whose shard count is $3. Each entry records that
+// count in place of the registry's, and none when $3 keeps one tenant, so a
+// later deployment shard_count never re-shards a built generation.
+const carriedSpacesSQL = `(SELECT jsonb_agg(CASE WHEN NOT c.e ? 'index' THEN c.e
+ WHEN $3::int>1 THEN jsonb_set(c.e,'{index,shard_count}',to_jsonb($3::int))
+ ELSE c.e #- '{index,shard_count}' END ORDER BY vs.id)
+ FROM vector_spaces vs CROSS JOIN LATERAL (SELECT ` + spaceEntrySQL + ` AS e) c WHERE vs.id=ANY($2))`
+
 // servedSpaceSQL is the registry's served space; NULL when none is registered.
 const servedSpaceSQL = `(SELECT vs.id FROM vector_spaces vs WHERE vs.role='served' ORDER BY vs.owner_plugin_id IS DISTINCT FROM (SELECT pr.plugin_id FROM active_pipeline_plan ap JOIN pipeline_plan_roles r ON r.plan_id=ap.plan_id AND r.role IN('ingestion','ingestion-default') JOIN plugin_registrations pr ON pr.id=r.registration_id),vs.id LIMIT 1)`
 

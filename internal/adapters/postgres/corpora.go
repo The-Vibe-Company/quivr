@@ -59,7 +59,9 @@ func (s Store) Create(ctx context.Context, org string, input corpus.CreateInput)
 		if err := pinCorpusGeneration(ctx, tx, s.TenantCollection, org, id, gen); err != nil {
 			return c, false, err
 		}
-		if err := s.Projection.EnsureGeneration(ctx, s.TenantCollection, org, id, gen); err != nil {
+		// The generation row is not committed yet: the projection reads its
+		// shard count through tx.
+		if err := s.Projection.EnsureGeneration(withProjectionTx(ctx, s.Pool, tx), s.TenantCollection, org, id, gen); err != nil {
 			return c, false, err
 		}
 	}

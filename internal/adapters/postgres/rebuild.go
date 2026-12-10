@@ -752,7 +752,7 @@ func (s RebuildStore) activateRebuildAttempt(ctx context.Context, org, id string
 		if err != nil {
 			return false, err
 		}
-		if err := s.Projection.SetGenerationActive(ctx, collection, org, op.CorpusID, op.TargetGenerationID, !archived); err != nil {
+		if err := s.Projection.SetGenerationActive(withProjectionTx(ctx, s.Pool, tx), collection, org, op.CorpusID, op.TargetGenerationID, !archived); err != nil {
 			return false, err
 		}
 	}
