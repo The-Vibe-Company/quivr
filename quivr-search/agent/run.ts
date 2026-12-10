@@ -18,12 +18,13 @@ import {
 } from "ai";
 import { codePointLength } from "./codepoints.ts";
 import type { AgentConfig } from "./config.ts";
-import { ABSTENTION_TEXT, type AgentUsage } from "./contract.ts";
+import { ABSTENTION_TEXT, FILTERED_TEXT, type AgentUsage } from "./contract.ts";
 import { AnswerGate } from "./gate.ts";
 import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
 import { connectMcp, type McpGateway } from "./mcp.ts";
 import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
 import { modelFor } from "./provider.ts";
+import { providerRefusal } from "./refusal.ts";
 import type { ParsedRequest } from "./request.ts";
 import { buildTools, searchQuestion } from "./tools.ts";
 import { MAX_SCOPE_REFUSALS, Turn, type Chunk } from "./turn.ts";
@@ -37,7 +38,8 @@ export interface TurnLog {
   event: "agent_turn";
   model: string;
   mode: string;
-  outcome: "ok" | "aborted" | "error";
+  /** `filtered`: the provider's safety filter refused the request (see refusal.ts); a decision, not a failure. */
+  outcome: "ok" | "aborted" | "error" | "filtered";
   steps: number;
   tool_calls: number;
   total_tokens: number;
@@ -48,6 +50,8 @@ export interface TurnLog {
   /** The provider's own `error.code` and `error.param`, only when each is a plain identifier (see {@link providerField}). */
   error_code?: string;
   error_param?: string;
+  /** `filtered` only: the allowlisted names present in the provider's refusal (a fixed list; present is not "fired"). */
+  error_markers?: string[];
   /** Where the failure was: the research loop (with its step, from 0, and whether the request offered tools) or the synthesis. */
   error_stage?: "research" | "synthesis";
   error_step?: number;
@@ -169,6 +173,14 @@ const errorStatus = (error: unknown): number | undefined => {
   return typeof status === "number" ? status : undefined;
 };
 
+/** What a failure adds to the log: a refusal by the provider's filter as fixed fields, any other failure as its sanitised code and parameter. */
+function failureFields(error: unknown): Pick<TurnLog, "error_code" | "error_param" | "error_markers"> {
+  const refusal = providerRefusal(error);
+  if (refusal) return { error_code: "content_filter", ...(refusal.markers.length ? { error_markers: refusal.markers } : {}) };
+  const [code, param] = [providerField(error, "code"), providerField(error, "param")];
+  return { ...(code ? { error_code: code } : {}), ...(param ? { error_param: param } : {}) };
+}
+
 export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSignal): ReadableStream<Chunk> {
   const now = deps.now ?? (() => performance.now());
   const startedAt = now();
@@ -185,7 +197,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
       event: "agent_turn", model: request.model, mode: request.mode, outcome, steps: usage.steps, tool_calls: usage.tool_calls,
       total_tokens: usage.total_tokens, duration_ms: Math.round(now() - startedAt),
       ...(error instanceof Error ? { error_class: error.name } : {}), ...(errorStatus(error) !== undefined ? { error_status: errorStatus(error) } : {}),
-      ...(error !== undefined ? { ...(providerField(error, "code") ? { error_code: providerField(error, "code") } : {}), ...(providerField(error, "param") ? { error_param: providerField(error, "param") } : {}), ...where } : {}),
+      ...(error !== undefined ? { ...failureFields(error), ...where } : {}),
     });
   };
 
@@ -205,6 +217,23 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         const reachable = await reachableCorpora(mcp, signal);
         const scope = reachable ? request.corpora.filter((c) => reachable.has(c)) : request.corpora;
         const turn = new Turn({ scope, predicates: request.predicates, modalities: request.modalities, mode: request.mode, nonce, mcp, lookup: deps.lookup, signal, write, now });
+        // The provider's safety filter refused the request. That is final: the turn ends in fixed words, and nothing is
+        // retried, rerouted to another model, rephrased or stripped of context to get past it. `wrote`: text of the
+        // answer is already out, so only the caveat follows.
+        const finishFiltered = (error: unknown, steps: { usage: LanguageModelUsage }[], wrote: boolean): void => {
+          if (!wrote) {
+            const id = `t_${randomUUID()}`;
+            write({ type: "text-start", id });
+            write({ type: "text-delta", id, delta: FILTERED_TEXT });
+            write({ type: "text-end", id });
+          }
+          turn.caveat("provider_filtered");
+          turn.finishPhase();
+          usage = usageOf(steps, turn.toolCalls);
+          write({ type: "message-metadata", messageMetadata: { ...metadata, usage } });
+          write({ type: "finish", finishReason: "content-filter" });
+          log("filtered", error);
+        };
         const unreachable = request.corpora.filter((c) => !scope.includes(c));
         if (unreachable.length) turn.caveat("excluded_corpora", { corpora: unreachable });
         if (!scope.length) {
@@ -262,7 +291,11 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         });
         await research.consumeStream({ onError: (error) => void (failure ??= error) });
         signal.throwIfAborted();
-        if (failure) throw failure;
+        if (failure) {
+          if (!providerRefusal(failure)) throw failure;
+          finishFiltered(failure, [], false);
+          return;
+        }
         where = {};
         const steps = (await research.steps).map((s) => ({ usage: s.usage }));
 
@@ -305,8 +338,10 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         const textId = `t_${randomUUID()}`;
         let synthesisSteps: { usage: LanguageModelUsage }[] = [];
         let textOpen = false;
+        let wrote = false;
         const emit = (text: string): void => {
           if (!text) return;
+          wrote = true;
           if (!textOpen) {
             write({ type: "text-start", id: textId });
             textOpen = true;
@@ -377,7 +412,9 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
               turn.caveat("unsupported_removed", { count: turn.unsupported });
             }
             publish();
-            throw error;
+            if (signal.aborted || !providerRefusal(error)) throw error;
+            finishFiltered(error, steps, wrote);
+            return;
           }
           // No cited claim, or the model said so: the refusal is the server's, written in place of an answer.
           if (!gate.anyCited) emit(ABSTENTION_TEXT);

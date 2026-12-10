@@ -380,6 +380,32 @@ test("names the corpora it may not read, and refuses in the server's words", asy
   await expect(turn.getByRole("region", { name: "Sources citées" })).toHaveCount(0);
 });
 
+test("a provider's safety refusal is its own caveat, in the server's words, and not the interrupted-search error", async ({ page }) => {
+  await serve(page);
+  await page.route("**/demo/agent/stream", (route) =>
+    route.fulfill({
+      status: 200,
+      headers: SSE_HEADERS,
+      body: sse([
+        { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "fast" } },
+        { type: "data-caveat", id: "provider_filtered", data: { id: "provider_filtered", kind: "provider_filtered", message: "Le filtre de sécurité du fournisseur a refusé la demande." } },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: "Le fournisseur du modèle a refusé de traiter cette demande au titre de ses filtres de sécurité. Aucune réponse n’a été produite." },
+        { type: "text-end", id: "t1" },
+        { type: "finish", finishReason: "content-filter" },
+      ]),
+    }),
+  );
+  await page.goto("/?view=agent");
+  await prompt(page).fill("Qui a gagné le match ?");
+  await prompt(page).press("Enter");
+  const turn = answer(page);
+  await expect(turn.getByRole("note").filter({ hasText: "Demande refusée par le fournisseur" })).toContainText("Le filtre de sécurité du fournisseur");
+  // Said once, as the caveat; and it is not the transient failure, so there is no alert.
+  await expect(turn).not.toContainText("Aucune réponse n’a été produite");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
 // A recording with a transcript Part, as the engine stores it.
 const RATE = 8000;
 function wav(seconds: number) {

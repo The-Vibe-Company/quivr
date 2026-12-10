@@ -31,6 +31,13 @@ export type AgentModality = (typeof AGENT_MODALITIES)[number];
  */
 export const ABSTENTION_TEXT = "Je n’ai trouvé aucune source qui permette de répondre à cette question.";
 
+/**
+ * The server's fixed outcome when the model provider's safety filter refused the request, sent with a `provider_filtered`
+ * caveat. It says what happened and no more: not which part of the request the filter objected to, and never the provider's
+ * words. It is not the abstention (sources were not judged) and not a transient failure (asking again is the reader's choice).
+ */
+export const FILTERED_TEXT = "Le fournisseur du modèle a refusé de traiter cette demande au titre de ses filtres de sécurité. Aucune réponse n’a été produite.";
+
 /** Limits the server enforces on a request; a breach answers HTTP 400/413 `{ error }`. */
 export const AGENT_REQUEST_LIMITS = {
   maxMessages: 24,
@@ -205,6 +212,7 @@ export const CAVEAT_KINDS = [
   "unsupported_removed",
   "media_withheld",
   "budget_exhausted",
+  "provider_filtered",
 ] as const;
 export type CaveatKind = (typeof CAVEAT_KINDS)[number];
 

@@ -17,6 +17,7 @@ const CAVEAT_TITLES: Record<CaveatData["kind"], string> = {
   unverified_dropped: "Citations écartées",
   media_withheld: "Images non transmises",
   budget_exhausted: "Recherche écourtée",
+  provider_filtered: "Demande refusée par le fournisseur",
 };
 
 /**
@@ -68,7 +69,7 @@ export const AgentTurn = memo(function AgentTurn({
       </li>
     );
   }
-  const refused = view.caveats.some((c) => c.kind === "abstention") && !view.citations.size;
+  const refused = view.caveats.some((c) => c.kind === "abstention" || c.kind === "provider_filtered") && !view.citations.size;
   const model = message.metadata?.model ? modelLabel(message.metadata.model) : fallbackModel;
   const sources = [...view.citations.values()].sort((a, b) => a.handle - b.handle);
   const answering = streaming && !!view.text;

@@ -96,7 +96,7 @@ export function defaultScript({ body }) {
 
 /**
  * @param {{ key?: string, script?: typeof defaultScript, onRequest?: (request: { body: any, headers: http.IncomingHttpHeaders, url: string, closed: Promise<void> }) => void }} [options]
- * A script may return `{ reasoning?, text?, toolCalls?, usage?, hold?, fail? }` (`fail: { status, message, code?, param? }` refuses the request); `usage: null` omits usage,
+ * A script may return `{ reasoning?, text?, toolCalls?, usage?, hold?, fail? }` (`fail: { status, message, code?, param? }` refuses the request; `fail: { status, raw, contentType? }` refuses it with a body that is not JSON); `usage: null` omits usage,
  * and `hold` is a promise the reply waits for (a test uses it to keep a call open).
  */
 export function createStubModel(options = {}) {
@@ -133,6 +133,11 @@ export function createStubModel(options = {}) {
         for (const delta of reply.cutAfter) send({ content: delta });
       }
       setTimeout(() => res.destroy(), 20);
+      return;
+    }
+    if (reply.fail?.raw !== undefined) {
+      // A refusal whose body is not JSON, as a gateway or a safety filter writes it: `raw` is sent as is.
+      res.writeHead(reply.fail.status, { "Content-Type": reply.fail.contentType ?? "text/plain; charset=utf-8" }).end(reply.fail.raw);
       return;
     }
     if (reply.fail) {
