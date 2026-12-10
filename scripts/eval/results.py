@@ -432,23 +432,30 @@ class Results:
             keep = set()
             if len(selected) == 1:
                 for items in grouped.values():
-                    best = max(values[0] for values, _ in items)
-                    keep.update(index for values, index in items if values[0] == best)
+                    nan = {index for values, index in items if any(math.isnan(value) for value in values)}
+                    keep.update(nan)
+                    finite = [(values, index) for values, index in items if index not in nan]
+                    if finite:
+                        best = max(values[0] for values, _ in finite)
+                        keep.update(index for values, index in finite if values[0] == best)
             elif len(selected) == 2:
                 for items in grouped.values():
-                    order = sorted(range(len(items)), key=lambda i: (-items[i][0][0], -items[i][0][1]))
+                    nan = {index for values, index in items if any(math.isnan(value) for value in values)}
+                    keep.update(nan)
+                    finite = [(values, index) for values, index in items if index not in nan]
+                    order = sorted(range(len(finite)), key=lambda i: (-finite[i][0][0], -finite[i][0][1]))
                     best_previous = None
                     start = 0
                     while start < len(order):
-                        x = items[order[start]][0][0]
+                        x = finite[order[start]][0][0]
                         end = start
-                        while end < len(order) and items[order[end]][0][0] == x:
+                        while end < len(order) and finite[order[end]][0][0] == x:
                             end += 1
-                        max_same = items[order[start]][0][1]
+                        max_same = finite[order[start]][0][1]
                         for position in range(start, end):
-                            y = items[order[position]][0][1]
+                            y = finite[order[position]][0][1]
                             if (best_previous is None or best_previous < y) and y >= max_same:
-                                keep.add(items[order[position]][1])
+                                keep.add(finite[order[position]][1])
                         if best_previous is None or max_same > best_previous:
                             best_previous = max_same
                         start = end
