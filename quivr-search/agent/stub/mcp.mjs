@@ -209,11 +209,13 @@ const TOOLS = ["list_corpora", "list_search_profiles", "search", "facets", "list
 
 /**
  * @param {{ key?: string, authorized?: string[], onCall?: (call: {name: string, args: any, key: string, correlation: string|undefined}) => void,
- *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean, omitSource?: boolean, transcript?: 'ok'|'absent'|'stale', failList?: boolean, holdRpc?: (method: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, diverge?: { record_id: string, from: number } }} [options]
+ *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean, omitSource?: boolean, transcript?: 'ok'|'absent'|'stale', failList?: boolean, holdRpc?: (method: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, diverge?: { record_id: string, from: number }, replay?: { corpus_id: string, search: object, reads: { request: object, response: object }[] } }} [options]
  * `leakImages` makes the stub ignore the modality filter, as a faulty engine might.
  * `transcript` shapes the audio transcript extension: 'absent' omits it, 'stale' makes its text disagree with the Part.
  * `holdRpc` keeps `initialize` or `tools/list` open until the client leaves; `diverge` makes a windowed read's text differ from `from` on.
  * `omitSource` leaves the `source` object out of search hits, which the engine's schema allows.
+ * `replay` serves what the Go engine really answered (tests/fixtures/mcp-wire.json) instead of the stub's own Records: its search
+ * result as is, and a read_record only for a request recorded with the same arguments; any other read is refused.
  * `authorized` are the corpus ids the key may read (default crp_a, crp_b).
  * `hold` lets a test keep a call open until the client goes away.
  */
@@ -253,6 +255,14 @@ export function createStubMcp(options = {}) {
     if (res.destroyed) return;
     if (name === "list_corpora" && options.failList) return reply({ isError: true, content: [{ type: "text", text: "unavailable" }] });
     if (name === "list_corpora") return reply({ content: [{ type: "text", text: JSON.stringify({ items: [...allowed].map((corpus_id) => ({ corpus_id, name: corpus_id })) }) }] });
+    if (options.replay && (name === "search" || name === "read_record")) {
+      const replay = options.replay;
+      const bad = (args.corpus_ids ?? []).filter((c) => !allowed.has(c));
+      if (bad.length) return reply({ isError: true, content: [{ type: "text", text: `corpus not authorized: ${bad[0]}` }] });
+      const canonical = (value) => JSON.stringify(value, (_k, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
+      const answer = name === "search" ? replay.search : replay.reads.find((r) => canonical(r.request) === canonical(args))?.response;
+      return reply(answer ? { content: [{ type: "text", text: JSON.stringify(answer) }] } : { isError: true, content: [{ type: "text", text: "unrecorded read" }] });
+    }
     const out = name === "search" ? search(args, allowed, options.leakImages, options.omitSource) : name === "read_record" ? readRecord(args, allowed, options.transcript, options.diverge) : name === "facets" ? facets(args, allowed) : { items: [] };
     if (out.error) return reply({ isError: true, content: [{ type: "text", text: out.error }] });
     reply({ content: [{ type: "text", text: JSON.stringify(out) }] });

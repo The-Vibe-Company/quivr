@@ -9,6 +9,7 @@ import {
   BRIDGE_TEXT,
   callTool,
   handleOf,
+  readOf,
   parts,
   post,
   REASONING_CANARY,
@@ -38,11 +39,11 @@ test("a search then a read streams phases, steps and verified citations the SDK 
         const neighbour = handleOf(body, "Les riverains");
         return say(`Le pont a ouvert le 3 mars 2025 [${opening}]. Les riverains ont salué l’ouverture [${neighbour}].`);
       }
-      return [
-        callTool("search", { query: "pont à haubans ouverture" }),
-        callTool("read_record", { record_id: "rec_bridge", around_offset: 24 }),
-        say("Recherche terminée."),
-      ][toolResults(body)];
+      const step = toolResults(body);
+      if (step === 0) return callTool("search", { query: "pont à haubans ouverture" });
+      // What the model was shown of the hit, not an id it could not know.
+      if (step === 1) return callTool("read_record", readOf(body, "Le pont à haubans a ouvert"));
+      return say("Recherche terminée.");
     },
   });
   const { message, raw } = await ask(url, "Quand le pont a-t-il ouvert ?");
