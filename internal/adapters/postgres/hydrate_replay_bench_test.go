@@ -514,7 +514,14 @@ func TestHotFenceHydration(t *testing.T) {
 	check(forgedCompactLead, top, 1)
 	forgedCompactLead[0].DisplayPayload.LeadSegmentID = r.segments[2].ID
 	check(forgedCompactLead, top, 1)
-	check(projected, want, 1) // the legacy multipart path reads its canonical Manifest
+	check(projected, want, 0) // the multi-range passage verifies inline, without its Manifest
+	if trace.n.Load() != 1 {
+		t.Fatalf("hot multi-range hydration used %d PG queries, want 1", trace.n.Load())
+	}
+	// An unverified multi-range passage still reads its canonical Manifest.
+	mixed := slices.Clone(projected)
+	mixed[1].Text = "unverified multipart projection"
+	check(mixed, want, 1)
 
 	setGrant("restricted")
 	check(projected[:1], map[int]content.Hydrated{}, 0)
@@ -535,7 +542,7 @@ func TestHotFenceHydration(t *testing.T) {
 		})
 	}
 	onGet.Store(&revokeOnGet)
-	if got, err := hydrate(projected); err != nil || len(got) != 0 || metrics.gets.Load() == 0 {
+	if got, err := hydrate(mixed); err != nil || len(got) != 0 || metrics.gets.Load() == 0 {
 		t.Fatalf("mixed batch after mid-flight source revocation returned %d hits, did %d GETs: %v", len(got), metrics.gets.Load(), err)
 	}
 	onGet.Store(nil)
@@ -550,7 +557,7 @@ func TestHotFenceHydration(t *testing.T) {
 		})
 	}
 	onGet.Store(&revokeRecordOnGet)
-	check(projected, map[int]content.Hydrated{1: want[1]}, 1)
+	check(mixed, map[int]content.Hydrated{1: want[1]}, 1)
 	onGet.Store(nil)
 	exec(`UPDATE records SET record_acl=NULL WHERE organization=$1 AND id=$2`, f.org, r.id)
 	check(projected[:1], top, 0)
@@ -601,5 +608,257 @@ func TestHotFenceHydration(t *testing.T) {
 	check(projected[:1], withImage, 0)
 	if trace.n.Load() != 1 {
 		t.Fatalf("text hit with a republished image used %d PG queries, want 1", trace.n.Load())
+	}
+}
+
+// multiRangeFixture adds, to the lead fixture's two-range packed Record, a
+// Record whose lead joins three multibyte ranges, and returns IncludeLead
+// candidates for both leads, both later passages and a plain text passage.
+func multiRangeFixture(tb testing.TB, ctx context.Context, pool *pgxpool.Pool, f leadFixture) []content.Candidate {
+	tb.Helper()
+	parts := []string{"Ωmega ✓ opening of the triple", "第三 middle ⁂ part", "closing 🎧 range", "an ordinary later passage"}
+	manifest := content.Manifest{Kind: "manifest"}
+	for k, text := range parts {
+		manifest.Parts = append(manifest.Parts, content.Part{Key: "q" + strconv.Itoa(k+1), Role: "body", Content: content.Text{Kind: "text", Text: text}})
+	}
+	runes := func(k int) int { return len([]rune(parts[k])) }
+	triple := f.publish("triple-record", manifest, []content.SegmentInput{
+		{PartKey: "q1", Start: 6, End: runes(0), SourceRanges: []content.SourceRange{
+			{PartKey: "q1", Start: 6, End: runes(0)}, {PartKey: "q2", Start: 0, End: runes(1)}, {PartKey: "q3", Start: 8, End: runes(2)},
+		}, SourceSeparator: " ⁂ "},
+		{PartKey: "q4", End: runes(3)},
+	})
+	packed := f.records[1]
+	var cs []content.Candidate
+	for _, id := range []string{packed.segments[0].ID, triple.segments[0].ID, packed.segments[1].ID, triple.segments[1].ID, f.records[0].segments[1].ID} {
+		cs = append(cs, content.Candidate{SegmentID: id, GenerationID: f.generation, IncludeLead: true})
+	}
+	if _, err := pool.Exec(ctx, `UPDATE records SET record_acl=ARRAY['reader'] WHERE organization=$1`, f.org); err != nil {
+		tb.Fatal(err)
+	}
+	return cs
+}
+
+// Multi-range passages verify inline against their fenced digest, and a
+// verified passage whose projected lead is missing or forged keeps its text:
+// only the canonical lead is hydrated, under the same fences and recheck.
+func TestHotHydrateMultiRangeAndDecoupledLeads(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx := visibility.WithPrincipals(t.Context(), []string{"reader"})
+	pool := adapterPool(t, ctx)
+	f := newLeadFixture(t, ctx, pool, 1)
+	canonical := multiRangeFixture(t, ctx, pool, f)
+	observed, trace := leadCountedPool(t, ctx, pool)
+	metrics := &hydrationReplayTimer{}
+	passageOnly := []byte("a later passage of the packed record") // packed.segments[1]'s own Part
+	var hide, corrupt atomic.Bool
+	var onGet atomic.Pointer[func()]
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if hook := onGet.Load(); hook != nil {
+			(*hook)()
+		}
+		b, err := f.objects.Read(req.Context(), content.Blob{Key: strings.TrimPrefix(req.URL.Path, "/")})
+		if err != nil || hide.Load() && string(b) == string(passageOnly) {
+			http.NotFound(w, req)
+			return
+		}
+		if corrupt.Load() {
+			b = slices.Clone(b)
+			b[0] ^= 1
+		}
+		_, _ = w.Write(b)
+	}))
+	defer server.Close()
+	reader := content.Service{Baseline: postgres.ProjectionStore{Pool: observed},
+		Blobs: hydrationReplayBlobs{f.objects, server.URL, server.Client(), metrics}}
+	want, err := reader.Hydrate(ctx, f.scope, canonical)
+	if err != nil || len(want) != len(canonical) {
+		t.Fatalf("canonical fixture hydrated %d/%d: %v", len(want), len(canonical), err)
+	}
+	for at, ranges := range map[int]int{0: 2, 1: 3} {
+		p := want[at].Segment
+		if len(p.Derivation.SourceRanges) != ranges || len(p.SourceExcerpts) != ranges || p.AnchorText() != p.SourceExcerpts[0].Text ||
+			!strings.HasPrefix(p.Text, p.AnchorText()) || want[at+2].Lead == nil || want[at+2].Lead.Text != p.Text {
+			t.Fatalf("canonical %d-range passage %+v, lead of next passage %+v", ranges, p, want[at+2].Lead)
+		}
+	}
+	projected := projectedPassages(canonical, want)
+	type cost struct{ queries, lookups, rechecks, gets int64 }
+	hydrate := func(t *testing.T, cs []content.Candidate) (map[int]content.Hydrated, cost, error) {
+		t.Helper()
+		trace.reset()
+		metrics.gets.Store(0)
+		got, err := reader.Hydrate(ctx, f.scope, cs)
+		return got, cost{trace.n.Load(), trace.lookups.Load(), trace.rechecks.Load(), metrics.gets.Load()}, err
+	}
+	check := func(t *testing.T, cs []content.Candidate, expected map[int]content.Hydrated, want cost) {
+		t.Helper()
+		got, c, err := hydrate(t, cs)
+		if err != nil || !reflect.DeepEqual(got, expected) {
+			t.Fatalf("hydrated %d/%d hits without exact parity: %v", len(got), len(expected), err)
+		}
+		if c != want {
+			t.Fatalf("hydration cost %+v, want %+v", c, want)
+		}
+	}
+	t.Run("multi-range passages verify inline", func(t *testing.T) {
+		check(t, projected, want, cost{1, 1, 0, 0})
+	})
+	t.Run("tampered multi-range text falls back", func(t *testing.T) {
+		for at := range 2 {
+			tampered := slices.Clone(projected)
+			tampered[at].Text = strings.Replace(tampered[at].Text, " ", "  ", 1)
+			// The canonical Manifest is read once for the tampered passage.
+			check(t, tampered, want, cost{3, 2, 1, 1})
+		}
+	})
+	forge := func(cs []content.Candidate, at int, id, text string) []content.Candidate {
+		out := slices.Clone(cs)
+		d := *out[at].DisplayPayload
+		d.LeadSegmentID, d.LeadText = id, text
+		out[at].DisplayPayload = &d
+		return out
+	}
+	lead := projected[2].DisplayPayload
+	for _, tc := range []struct {
+		name     string
+		id, text string
+	}{
+		{"forged lead text", lead.LeadSegmentID, "unverified projection lead"},
+		{"missing lead", "", ""},
+		{"foreign lead", f.records[0].segments[0].ID, lead.LeadText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := forge(projected, 2, tc.id, tc.text)
+			// One lead lookup and one Manifest read for the lead alone. The
+			// passage's own Part is never read, even when it is unavailable.
+			hide.Store(true)
+			defer hide.Store(false)
+			check(t, cs, want, cost{3, 2, 1, 1})
+		})
+	}
+	t.Run("lead fences and verification", func(t *testing.T) {
+		cs := forge(projected, 2, "", "")
+		corrupt.Store(true)
+		if got, _, err := hydrate(t, cs); !errors.Is(err, content.ErrArtifactCorrupt) || len(got) != 0 {
+			t.Fatalf("corrupt canonical lead returned %d hits, error=%v", len(got), err)
+		}
+		corrupt.Store(false)
+		packed := f.records[1].id
+		setACL := func(acl string) {
+			t.Helper()
+			if _, err := pool.Exec(ctx, `UPDATE records SET record_acl=`+acl+` WHERE organization=$1 AND id=$2`, f.org, packed); err != nil {
+				t.Fatal(err)
+			}
+		}
+		without := map[int]content.Hydrated{1: want[1], 3: want[3], 4: want[4]}
+		setACL("ARRAY['other']")
+		check(t, cs, without, cost{1, 1, 0, 0})
+		setACL("ARRAY['reader']")
+		var once sync.Once
+		revoke := func() { once.Do(func() { setACL("ARRAY['other']") }) }
+		onGet.Store(&revoke)
+		defer onGet.Store(nil)
+		check(t, cs, without, cost{3, 2, 1, 1})
+		onGet.Store(nil)
+		setACL("ARRAY['reader']")
+		check(t, cs, want, cost{3, 2, 1, 1})
+	})
+	// A text-only Version skips its media seek. Audio evidence on the same
+	// no-image Version (an audio-only publication also stores
+	// has_image_parts=false) keeps the seek, so its audio Part still serves.
+	t.Run("media seek gate", func(t *testing.T) {
+		exec := func(sql string, args ...any) {
+			t.Helper()
+			if _, err := pool.Exec(ctx, sql, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		at := 4
+		versionID := want[at].VersionID
+		var hint bool
+		if err := pool.QueryRow(ctx, `SELECT has_image_parts IS FALSE AND image_parts_materialized_at=materialized_at
+ FROM record_versions WHERE organization=$1 AND id=$2`, f.org, versionID).Scan(&hint); err != nil || !hint {
+			t.Fatalf("text-only Version %s needs a current no-image hint: %t, %v", versionID, hint, err)
+		}
+		check(t, projected[at:at+1], map[int]content.Hydrated{0: want[at]}, cost{1, 1, 0, 0})
+		exec(`INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+ VALUES($1,$2,'source','audio-blob','source','audio/mpeg',1,$3)`, f.org, versionID, content.Hash([]byte{1}))
+		defer exec(`DELETE FROM version_blob_parts WHERE organization=$1 AND version_id=$2`, f.org, versionID)
+		sourceMIME := func(mime string) {
+			t.Helper()
+			exec(`UPDATE accepted_revisions ar SET source_media_type=$3 FROM record_versions v
+ WHERE (v.organization,v.id)=($1,$2) AND (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)`, f.org, versionID, mime)
+		}
+		defer sourceMIME("text/plain")
+		for _, tc := range []struct{ name, mime, extensions string }{
+			{"audio source", "audio/mpeg", `{}`},
+			{"video source", "video/mp4", `{}`},
+			{"inline transcript", "text/plain", `{"audio-transcribe.transcript":{"schema_version":"1","data":{"duration_ms":9000,"segments":[]}}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sourceMIME(tc.mime)
+				exec(`UPDATE record_versions SET extensions=$3::jsonb WHERE organization=$1 AND id=$2`, f.org, versionID, tc.extensions)
+				defer exec(`UPDATE record_versions SET extensions='{}' WHERE organization=$1 AND id=$2`, f.org, versionID)
+				for _, cs := range [][]content.Candidate{canonical[at : at+1], projected[at : at+1]} {
+					got, _, err := hydrate(t, cs)
+					if media := got[0].Media; err != nil || media == nil || media.PartKey != "source" || media.Modality != content.ModalityAudio {
+						t.Fatalf("audio Part on a no-image Version: %+v, %v", got[0], err)
+					}
+				}
+			})
+		}
+	})
+}
+
+// BenchmarkHotHydrateMultiRangeLead measures the paths this change moved off
+// canonical hydration: multi-range passages and a verified passage whose
+// projected lead is missing. Blob GETs go to a loopback object server
+// without a Quivr blob cache.
+func BenchmarkHotHydrateMultiRangeLead(b *testing.B) {
+	ctx := visibility.WithPrincipals(b.Context(), []string{"reader"})
+	pool := adapterPool(b, ctx)
+	f := newLeadFixture(b, ctx, pool, 1)
+	canonical := multiRangeFixture(b, ctx, pool, f)
+	observed, trace := leadCountedPool(b, ctx, pool)
+	metrics := &hydrationReplayTimer{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := f.objects.Read(r.Context(), content.Blob{Key: strings.TrimPrefix(r.URL.Path, "/")})
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	reader := content.Service{Baseline: postgres.ProjectionStore{Pool: observed},
+		Blobs: hydrationReplayBlobs{f.objects, server.URL, server.Client(), metrics}}
+	want, err := reader.Hydrate(ctx, f.scope, canonical)
+	if err != nil || len(want) != len(canonical) {
+		b.Fatalf("canonical fixture hydrated %d/%d: %v", len(want), len(canonical), err)
+	}
+	projected := projectedPassages(canonical, want)
+	missingLead := slices.Clone(projected)
+	d := *missingLead[2].DisplayPayload
+	d.LeadSegmentID, d.LeadText = "", ""
+	missingLead[2].DisplayPayload = &d
+	for _, op := range []struct {
+		name string
+		cs   []content.Candidate
+	}{{"multi_range", projected[:2]}, {"missing_lead", missingLead[2:3]}, {"page", missingLead}} {
+		b.Run(op.name, func(b *testing.B) {
+			trace.reset()
+			metrics.gets.Store(0)
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := reader.Hydrate(ctx, f.scope, op.cs)
+				if err != nil || len(got) != len(op.cs) {
+					b.Fatalf("hydrated %d/%d: %v", len(got), len(op.cs), err)
+				}
+			}
+			b.ReportMetric(float64(trace.n.Load())/float64(b.N), "queries/op")
+			b.ReportMetric(float64(trace.rechecks.Load())/float64(b.N), "rechecks/op")
+			b.ReportMetric(float64(metrics.gets.Load())/float64(b.N), "blob_gets/op")
+		})
 	}
 }

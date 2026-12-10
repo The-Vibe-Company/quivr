@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -687,6 +688,18 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 	return tx.SendBatch(ctx, writes).Close()
 }
 
+// Compaction replaces the inline extensions with '{}' when it records
+// extensions_blob_id, so only an uncompacted, non-empty value is de-TOASTed.
+const inlineExtensionsSQL = `v.extensions_blob_id IS NULL AND v.extensions<>'{}'::jsonb`
+
+const inlineTranscriptSQL = `CASE WHEN ` + inlineExtensionsSQL + ` THEN v.extensions->'audio-transcribe.transcript'->'data' END`
+
+// A publication without Blob Parts stamps has_image_parts=false with
+// image_parts_materialized_at=materialized_at. Republishing media advances
+// materialized_at, which invalidates the flag. An audio-only publication also
+// stores false, so the flag alone never rules out an audio Part.
+const noImagePartsSQL = `coalesce(v.has_image_parts IS FALSE AND v.image_parts_materialized_at=v.materialized_at,false)`
+
 // Hydration reaches each requested segment, Version and Record by a bounded
 // composite-key seek. Empty statistics otherwise let the planner choose an
 // Organization-only prefix of an unrelated index and filter every row for
@@ -704,10 +717,10 @@ func hydrationLookupsSQL(response, hot bool) string {
 	if response {
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation"
 		innerSegmentFields = segmentFields
-		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript"
-		innerVersionFields = `,v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata,
+		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript,v.no_image_parts"
+		innerVersionFields = `,v.manifest_blob_id,CASE WHEN ` + inlineExtensionsSQL + ` THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
 		    (c.display_metadata_missing OR c.display_version_id<>v.id) AS needs_extensions_blob,
-		    v.extensions_blob_id,v.extensions->'audio-transcribe.transcript'->'data' AS transcript`
+		    v.extensions_blob_id,` + inlineTranscriptSQL + ` AS transcript,` + noImagePartsSQL + ` AS no_image_parts`
 		generationFields = ",g.spaces,g.space_id," + servedSpacesSQL + " AS served_spaces"
 	}
 	if response || hot {
@@ -719,14 +732,15 @@ func hydrationLookupsSQL(response, hot bool) string {
 		leadField += ",display_version_id"
 	}
 	if hot {
-		outerVersionFields = ",v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript"
-		innerVersionFields = `,CASE WHEN c.display_metadata_missing AND v.extensions_blob_id IS NULL THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
+		outerVersionFields = ",v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript,v.no_image_parts"
+		innerVersionFields = `,CASE WHEN c.display_metadata_missing AND ` + inlineExtensionsSQL + ` THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
 		    c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob,
-		    v.extensions_blob_id,v.extensions->'audio-transcribe.transcript'->'data' AS transcript`
-		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_separator,sg.simple_text,sg.image_region,sg.temporal,sg.modality"
+		    v.extensions_blob_id,` + inlineTranscriptSQL + ` AS transcript,` + noImagePartsSQL + ` AS no_image_parts`
+		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_ranges_json,sg.source_separator,sg.simple_text,sg.image_region,sg.temporal,sg.modality"
 		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
 		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
 		    CASE WHEN jsonb_typeof(sg.derivation->'source_ranges')='array' THEN jsonb_array_length(sg.derivation->'source_ranges') ELSE 0 END AS source_ranges,
+		    CASE WHEN jsonb_typeof(sg.derivation->'source_ranges')='array' AND jsonb_array_length(sg.derivation->'source_ranges')>1 THEN sg.derivation->'source_ranges' END AS source_ranges_json,
 		    coalesce(sg.derivation->>'source_separator','') AS source_separator,
 		    sg.end_offset>sg.start_offset AND sg.derivation->'region' IS NULL AS simple_text,
 		    CASE WHEN sg.start_offset=0 AND sg.end_offset=0 AND sg.derivation->'temporal' IS NULL THEN sg.derivation->'region' END AS image_region,
@@ -841,7 +855,7 @@ var hydrateSourcesSQL = `CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='
 ) END`
 
 // hydrateRowFieldsSQL lists the columns of a hit or lead row of hydrateSQL.
-const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,needs_extensions_blob,extensions_blob_id,source_media_type,title,transcript`
+const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,needs_extensions_blob,extensions_blob_id,source_media_type,title,transcript,no_image_parts`
 
 // For pre-expansion writes, sort only the requested segmentation's segments
 // to retain the lowest-ordinal, then lowest-ID ordering of the old lead index.
@@ -882,6 +896,15 @@ var hydrateHeadSQL = hydrateLookupSQL + ", hits AS MATERIALIZED (" + hydrateElig
 var hydrateEligibleSQL = `
  SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
+// hydrateNoMediaSQL skips the version_blob_parts seek for a hit whose Version
+// has a current no-image flag and no audio evidence: no inline or compacted
+// transcript, no temporal or audio anchor, and no audio or video source MIME
+// type. A transcript or audio anchor can name an audio Part on a text
+// passage, so any of them keeps the seek.
+const hydrateNoMediaSQL = `c.no_image_parts AND c.transcript IS NULL AND c.extensions_blob_id IS NULL
+ AND c.temporal IS NULL AND c.modality<>'audio' AND lower(coalesce(c.source_media_type,'')) NOT LIKE 'audio/%'
+ AND lower(coalesce(c.source_media_type,'')) NOT LIKE 'video/%'`
+
 // With stale statistics, filtering on Version and sorting by Part preference
 // in the same query lets PostgreSQL scan the Organization's blob-ID index for
 // each hit. Seek the Version prefix first, rejecting the next key on a miss,
@@ -894,7 +917,7 @@ const hydrateMediaPartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.widt
   OVER (ORDER BY lower(bp.media_type) NOT LIKE 'audio/%',bp.part_key<>c.part_key,bp.role<>'source',bp.part_key)
  END AS transcript_audio
  FROM (SELECT bp.organization,bp.version_id FROM version_blob_parts bp
-  WHERE NOT c.lead AND (bp.organization,bp.version_id)>=(c.organization,c.version_id)
+  WHERE NOT c.lead AND NOT (` + hydrateNoMediaSQL + `) AND (bp.organization,bp.version_id)>=(c.organization,c.version_id)
   ORDER BY bp.organization,bp.version_id LIMIT 1) present
  CROSS JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height,bp.role FROM version_blob_parts bp
   WHERE (bp.organization,bp.version_id)>=(present.organization,present.version_id)
@@ -928,9 +951,11 @@ const hydrateEmbeddingSQL = `LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256
   ON (cc.organization_id,cc.file_id,cc.generation_id)=(ce.organization_id,ce.file_id,c.generation_id)
  WHERE (k.organization_id,k.segment_id)=(so.id,c.segment_id) AND get_bit(cc.covered,ce.ordinal)=1) e ON true`
 
-var hydrateTailSQL = hydrateRowsSQL + ")\n" + hydrateResultSQL
+var hydrateTailSQL = hydrateRowsSQL("hits") + ")\n" + hydrateResultSQL
 
-var hydrateRowsSQL = `
+// hydrateRowsSQL reads hit rows from hits and lead requests from leadHits.
+func hydrateRowsSQL(leadHits string) string {
+	return `
 ), storage_orgs AS MATERIALIZED (
  SELECT o.organization,o.id FROM storage_organizations o
  WHERE o.organization IN (SELECT DISTINCT organization FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
@@ -940,7 +965,7 @@ var hydrateRowsSQL = `
 ), leads AS MATERIALIZED (
  SELECT req.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("req.", hydrateRowFieldsSQL) + `
  FROM (SELECT DISTINCT ON (h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin) h.n,` + prefixed("h.", hydrateRowFieldsSQL) + `
-  FROM hits h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0
+  FROM ` + leadHits + ` h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0
   ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) req
  ` + leadSegmentLookupSQL + `
 ), rows AS (
@@ -948,6 +973,7 @@ var hydrateRowsSQL = `
  UNION ALL
  SELECT l.n,true,'',NULL,l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
 `
+}
 
 // Text ranges may have transcript timestamps even without an audio MIME
 // type or a playable Part. Compaction leaves no inline transcript marker.
@@ -1131,7 +1157,7 @@ func (s ProjectionStore) HydrateStreaming(ctx context.Context, scope corpus.Scop
 	return s.hydrateCanonical(ctx, scope, cs, nil, ready)
 }
 
-func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scope, cs []content.Candidate, hot []content.Located, ready func(map[int]content.Located)) (map[int]content.Located, error) {
+func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scope, cs []content.Candidate, hot []hotHit, ready func(map[int]content.Located)) (map[int]content.Located, error) {
 	db := database(ctx, s.Pool)
 	if s.Pool != nil && db == s.Pool {
 		if shards := hydrateShards(len(cs)-len(hot), s.Pool.Config().MaxConns); shards > 1 {
@@ -1166,7 +1192,7 @@ var hotHydrateTailSQL = `
 )
 SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
  c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,c.needs_extensions_blob,coalesce(seg.segment_count,0),
- c.ordinal,c.source_ranges,c.source_separator,
+ c.ordinal,c.source_ranges,c.source_ranges_json,c.source_separator,
  c.simple_text,c.image_region,c.temporal,c.modality,c.transcript,
  CASE WHEN bp.part_key IS NOT NULL THEN
   jsonb_build_object('PartKey',bp.part_key,'MediaType',bp.media_type,'BlobID',bp.blob_id,'Modality',CASE WHEN bp.modality='audio' THEN 'audio' ELSE '' END,
@@ -1205,22 +1231,34 @@ LEFT JOIN LATERAL (
 ) ls ON true`
 
 func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scope, cs []content.Candidate, ready func(map[int]content.Located)) (map[int]content.Located, error) {
-	out, fallback, err := s.hotHydrate(ctx, scope, cs)
-	if err != nil || len(fallback) == 0 {
+	out, fallback, leads, err := s.hotHydrate(ctx, scope, cs)
+	if err != nil || len(fallback)+len(leads) == 0 {
 		return out, err
 	}
 	// Revalidate hot hits beside the fallback under the same snapshot. The
 	// service can then use its usual recheck after any asynchronous blob reads.
+	// A verified hit missing only its lead keeps its passage: the canonical
+	// statement fences it like any hot hit and adds just its lead row.
 	indices := append(make([]int, 0, len(fallback)+len(out)), fallback...)
 	batch := make([]content.Candidate, 0, cap(indices))
-	hot := make([]content.Located, 0, len(out))
+	hot := make([]hotHit, 0, len(out))
 	for _, i := range fallback {
 		batch = append(batch, cs[i])
 	}
-	for i, l := range out {
+	needsLead := make(map[int]bool, len(leads))
+	for _, i := range leads {
+		needsLead[i] = true
 		indices = append(indices, i)
 		batch = append(batch, cs[i])
-		hot = append(hot, l)
+		hot = append(hot, hotHit{Located: out[i], lead: true})
+	}
+	for i, l := range out {
+		if needsLead[i] {
+			continue
+		}
+		indices = append(indices, i)
+		batch = append(batch, cs[i])
+		hot = append(hot, hotHit{Located: l})
 	}
 	remap := func(in map[int]content.Located) map[int]content.Located {
 		result := make(map[int]content.Located, len(in))
@@ -1242,28 +1280,38 @@ func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scop
 	return remap(located), nil
 }
 
-func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, []int, error) {
+// hotHit is a hit verified by hotHydrate that a canonical statement only
+// fences. lead asks that statement for the hit's canonical lead as well.
+type hotHit struct {
+	content.Located
+	lead bool
+}
+
+// hotHydrate returns the verified hits, the candidates that need canonical
+// hydration, and the verified hits (in the first result) whose requested
+// lead the projection could not supply.
+func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, []int, []int, error) {
 	acl, args := hydrationVisibility(ctx, scope, cs, false, true)
 	rows, err := database(ctx, s.Pool).Query(ctx, hotHydrateHeadSQL+acl+hotHydrateTailSQL, args...)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
 	out := make(map[int]content.Located, len(cs))
-	var fallback []int
+	var fallback, leads []int
 	for rows.Next() {
 		var n, sourceRanges int
 		var leadID, leadDigest string
 		var acceptedAt *time.Time
 		var simpleText, needsExtensionsBlob, imageWithoutLead bool
-		var commonMetadata, region, temporal, media, transcriptAudio, extensionsBlob []byte
+		var commonMetadata, rangesJSON, region, temporal, media, transcriptAudio, extensionsBlob []byte
 		var l content.Located
 		h := &l.Hydrated
 		p := &h.Segment
 		if err := rows.Scan(&n, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
-			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &p.Derivation.SourceSeparator, &simpleText, &region, &temporal, &p.Derivation.Modality, &l.Transcript, &media, &transcriptAudio, &extensionsBlob,
+			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &rangesJSON, &p.Derivation.SourceSeparator, &simpleText, &region, &temporal, &p.Derivation.Modality, &l.Transcript, &media, &transcriptAudio, &extensionsBlob,
 			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest, &imageWithoutLead); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		i := n - 1
 		c := cs[i]
@@ -1271,32 +1319,32 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			continue
 		}
 		d := c.DisplayPayload
-		if d == nil || needsExtensionsBlob && len(extensionsBlob) == 0 || sourceRanges > 1 {
+		if d == nil || needsExtensionsBlob && len(extensionsBlob) == 0 || sourceRanges > 1 && len(rangesJSON) == 0 {
 			fallback = append(fallback, i)
 			continue
 		}
 		if len(media) > 0 {
 			if err := json.Unmarshal(media, &h.Media); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		if len(transcriptAudio) > 0 {
 			if err := json.Unmarshal(transcriptAudio, &l.TranscriptAudio); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		if len(temporal) > 0 {
 			if err := json.Unmarshal(temporal, &p.Derivation.Temporal); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		if len(extensionsBlob) > 0 {
 			blob, err := versionJSONBlob(extensionsBlob)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if blob == nil || blob.Key == "" {
-				return nil, nil, content.ErrArtifactMissing
+				return nil, nil, nil, content.ErrArtifactMissing
 			}
 			l.ExtensionsBlob = *blob
 		}
@@ -1316,14 +1364,32 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			fallback = append(fallback, i)
 			continue
 		}
-		if c.IncludeLead && p.Derivation.Ordinal > 0 && leadID != c.SegmentID && (simpleText || !imageWithoutLead) {
-			if leadID == "" || d.LeadSegmentID != leadID || !content.VerifiesPassage(d.LeadText, leadDigest) {
+		var excerpts []content.SourceExcerpt
+		if sourceRanges > 1 {
+			// The digest verified the joined text; the fenced ranges and
+			// separator determine where each excerpt starts and ends.
+			var ranges []content.SourceRange
+			if json.Unmarshal(rangesJSON, &ranges) != nil || len(ranges) != sourceRanges {
 				fallback = append(fallback, i)
 				continue
 			}
-			l.Lead = &content.Located{VerifiedText: true, Hydrated: content.Hydrated{
-				Segment: content.Segment{ID: leadID, Text: d.LeadText},
-			}}
+			var ok bool
+			if excerpts, ok = splitSourceExcerpts(c.Text, p.Derivation.SourceSeparator, p.PartKey, p.Start, p.End, ranges); !ok {
+				fallback = append(fallback, i)
+				continue
+			}
+			p.Derivation.SourceRanges = ranges
+		}
+		lead := false
+		if c.IncludeLead && p.Derivation.Ordinal > 0 && leadID != c.SegmentID && (simpleText || !imageWithoutLead) {
+			if leadID != "" && d.LeadSegmentID == leadID && content.VerifiesPassage(d.LeadText, leadDigest) {
+				l.Lead = &content.Located{VerifiedText: true, Hydrated: content.Hydrated{
+					Segment: content.Segment{ID: leadID, Text: d.LeadText},
+				}}
+			} else {
+				// The passage is verified. Hydrate only its canonical lead.
+				lead = true
+			}
 		}
 		h.GenerationID = c.GenerationID
 		if acceptedAt != nil {
@@ -1338,15 +1404,64 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			h.CommonMetadata = commonMetadataObject(commonMetadata)
 		}
 		p.ID, p.Text = c.SegmentID, c.Text
-		if sourceRanges == 1 {
+		switch {
+		case sourceRanges == 1:
 			r := content.SourceRange{PartKey: p.PartKey, Start: p.Start, End: p.End}
 			p.Derivation.SourceRanges = []content.SourceRange{r}
 			p.SourceExcerpts = []content.SourceExcerpt{{SourceRange: r, Text: c.Text}}
+		case sourceRanges > 1:
+			p.SourceExcerpts = excerpts
 		}
 		l.VerifiedText = true
 		out[i] = l
+		if lead {
+			leads = append(leads, i)
+		}
 	}
-	return out, fallback, rows.Err()
+	return out, fallback, leads, rows.Err()
+}
+
+// splitSourceExcerpts cuts text, already verified against the Segment digest,
+// into the excerpts of its source ranges joined by separator. Each range
+// spans exactly End-Start code points and every separator must match byte for
+// byte, so the cut is the canonical one or reported as not ok. The first range
+// is the Segment's own span, as segmentation validates.
+func splitSourceExcerpts(text, separator, partKey string, start, end int, ranges []content.SourceRange) ([]content.SourceExcerpt, bool) {
+	if len(ranges) < 2 || !utf8.ValidString(text) || !utf8.ValidString(separator) ||
+		ranges[0].PartKey != partKey || ranges[0].Start != start || ranges[0].End != end {
+		return nil, false
+	}
+	total := utf8.RuneCountInString(separator) * (len(ranges) - 1)
+	for _, r := range ranges {
+		if r.Start < 0 || r.End <= r.Start || r.End-r.Start > len(text) {
+			return nil, false
+		}
+		total += r.End - r.Start
+	}
+	if total != utf8.RuneCountInString(text) {
+		return nil, false
+	}
+	out := make([]content.SourceExcerpt, len(ranges))
+	rest := text
+	for k, r := range ranges {
+		if k > 0 {
+			if !strings.HasPrefix(rest, separator) {
+				return nil, false
+			}
+			rest = rest[len(separator):]
+		}
+		at := 0
+		for range r.End - r.Start {
+			if at == len(rest) {
+				return nil, false
+			}
+			_, size := utf8.DecodeRuneInString(rest[at:])
+			at += size
+		}
+		out[k] = content.SourceExcerpt{SourceRange: r, Text: rest[:at]}
+		rest = rest[at:]
+	}
+	return out, rest == ""
 }
 
 func matchesDisplay(c content.Candidate, h *content.Hydrated) bool {
@@ -1392,7 +1507,7 @@ var snapshotID = regexp.MustCompile(`^[0-9A-Fa-f]+(-[0-9A-Fa-f]+)+$`)
 // pooler or server that refuses it, the batch is one statement. ready, when
 // set, receives each chunk's lookup, at its candidates' indexes in cs, as
 // soon as the chunk completes.
-func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus.Scope, cs []content.Candidate, hot []content.Located, shards int, ready func(map[int]content.Located)) (map[int]content.Located, error) {
+func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus.Scope, cs []content.Candidate, hot []hotHit, shards int, ready func(map[int]content.Located)) (map[int]content.Located, error) {
 	leader, err := s.Pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -1408,7 +1523,7 @@ func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus
 	defer endSnapshot(ctx, leader)
 
 	chunks, offsets := make([][]content.Candidate, shards), make([]int, shards)
-	hotChunks := make([][]content.Located, shards)
+	hotChunks := make([][]hotHit, shards)
 	fallbackCount := len(cs) - len(hot)
 	base, rem := len(cs)/shards, len(cs)%shards
 	offset := 0
@@ -1578,22 +1693,24 @@ func runShards(ctx context.Context, n int, run func(context.Context, int) error)
 }
 
 // hydrateMixedSQL uses the same admission predicates for hot and fallback hits.
-// Hot rows return only their fence identities. Canonical parts and leads are
-// assembled only for fallback rows.
+// Hot rows return only their fence identities. Canonical parts are assembled
+// only for fallback rows; leads for fallback rows and for hot rows whose
+// include_lead the caller kept (hydrateBatch). A hot row's lead row carries
+// its n but never pairs with its fence row.
 func hydrateMixedSQL(acl string, cutoffArg int) string {
 	cutoff := fmt.Sprintf("$%d::bigint", cutoffArg)
 	return hydrateLookupSQL + ", eligible_hits AS MATERIALIZED (" + hydrateEligibleSQL + acl + `
 ), hits AS MATERIALIZED (
- SELECT * FROM eligible_hits WHERE n<=` + cutoff + hydrateRowsSQL + `), hydrated AS (
+ SELECT * FROM eligible_hits WHERE n<=` + cutoff + hydrateRowsSQL("eligible_hits") + `), hydrated AS (
 ` + hydrateResultSQL + `
 ), fenced AS (
- SELECT n,version_id,corpus_id FROM eligible_hits WHERE n>` + cutoff + `
+ SELECT n,version_id,corpus_id,false AS lead FROM eligible_hits WHERE n>` + cutoff + `
 )
-SELECT h.*,f.n,f.version_id,f.corpus_id FROM hydrated h FULL JOIN fenced f ON h.n=f.n`
+SELECT h.*,f.n,f.version_id,f.corpus_id FROM hydrated h FULL JOIN fenced f ON (h.n,h.lead)=(f.n,f.lead)`
 }
 
 // Hot hits, when present, correspond to the final len(hot) candidates.
-func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope corpus.Scope, cs []content.Candidate, hot []content.Located) (map[int]content.Located, error) {
+func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope corpus.Scope, cs []content.Candidate, hot []hotHit) (map[int]content.Located, error) {
 	out := map[int]content.Located{}
 	if len(cs) == 0 {
 		return out, nil
@@ -1602,6 +1719,12 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 	fallbackCount := len(cs) - len(hot)
 	query := hydrateSQL(acl)
 	if len(hot) > 0 {
+		// A hot hit's verified passage is only fenced. It asks for its lead
+		// only when the projection could not supply a verified one.
+		include := args[7].([]bool)
+		for j, h := range hot {
+			include[fallbackCount+j] = h.lead
+		}
 		args = append(args, int64(fallbackCount))
 		query = hydrateMixedSQL(acl, len(args))
 	}
@@ -1628,7 +1751,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 				return nil, err
 			}
 			i := fenceN - 1
-			l := hot[i-fallbackCount]
+			l := hot[i-fallbackCount].Located
 			if l.VersionID == fenceVersion && scope.Contains(fenceCorpus) {
 				out[i] = l
 			}
@@ -1709,7 +1832,8 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 	// for its lead shares it. content.Service reports no lead for the lead
 	// itself.
 	for i, l := range out {
-		if c := cs[i]; !l.VerifiedText && c.IncludeLead && l.Segment.Derivation.Ordinal > 0 {
+		wantsLead := !l.VerifiedText || (i >= fallbackCount && hot[i-fallbackCount].lead)
+		if c := cs[i]; wantsLead && c.IncludeLead && l.Segment.Derivation.Ordinal > 0 {
 			if lead := leads[leadKey{l.SegmentationID, c.GenerationID, c.EvaluationPlugin}]; lead != nil {
 				l.Lead = lead
 				out[i] = l

@@ -91,6 +91,8 @@ type leadFixture struct {
 	generation string
 	objects    content.Blobs
 	records    []leadRecord
+	// publish adds a Record with the given Parts and segment inputs.
+	publish func(key string, manifest content.Manifest, in []content.SegmentInput) leadRecord
 }
 
 // newLeadFixture publishes records Records of four text segments each on a
@@ -123,7 +125,7 @@ func newLeadFixture(tb testing.TB, ctx context.Context, pool *pgxpool.Pool, reco
 	}
 	g.ID = generationID
 	f := leadFixture{org: org, scope: scope, generation: generationID, objects: store.objects}
-	publish := func(key string, manifest content.Manifest, in []content.SegmentInput) {
+	publish := func(key string, manifest content.Manifest, in []content.SegmentInput) leadRecord {
 		cmd := content.Command{Key: key, Source: content.Source{CorpusID: c.ID, Namespace: "adapter", RecordKey: key}, Content: content.Text{Kind: "manifest"}, Manifest: &manifest}
 		r, err := service.Accept(ctx, scope, cmd)
 		if err != nil {
@@ -163,8 +165,11 @@ func newLeadFixture(tb testing.TB, ctx context.Context, pool *pgxpool.Pool, reco
 		if err = service.Promote(ctx, org, seg, g); err != nil {
 			tb.Fatal(err)
 		}
-		f.records = append(f.records, leadRecord{id: work.RecordID, segmentationID: seg.ID, segments: seg.Segments})
+		published := leadRecord{id: work.RecordID, segmentationID: seg.ID, segments: seg.Segments}
+		f.records = append(f.records, published)
+		return published
 	}
+	f.publish = publish
 	for i := range records {
 		var b strings.Builder
 		var in []content.SegmentInput
