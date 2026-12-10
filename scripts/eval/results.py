@@ -422,12 +422,10 @@ class Results:
                 raise ValueError('Pareto objectives: quality,cost,latency') from None
             rows = [r for r in rows if all(r['metrics'].get(m) is not None for m, _ in selected)]
             grouped = {}
-            keyed = []
             for index, row in enumerate(rows):
                 group = encode([row['dataset'], row['tier'],
                                 None if row['dataset']['fingerprint'] else row.get('provenance', {}).get('sha256', row['result_key'])])
                 values = tuple(row['metrics'][m] * sign for m, sign in selected)
-                keyed.append((group, values, index))
                 grouped.setdefault(group, []).append((values, index))
             keep = set()
             if len(selected) == 1:
