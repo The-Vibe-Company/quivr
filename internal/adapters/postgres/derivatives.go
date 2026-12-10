@@ -61,6 +61,104 @@ func versionMediaArgs(org, versionID string, p content.Publication) []any {
 		dKeys, kinds, variants, objects, types, sizes, sums, dWidths, dHeights, producers}
 }
 
+// insertPublicationVersionMediaSQL records the Blob Parts and derivatives for
+// every media-bearing Version in a bulk publication group in one statement,
+// preserving exact per-Version verified_blobs filtering, derivative FK scoping,
+// and has_image_parts updates in deterministic PK lock order.
+const insertPublicationVersionMediaSQL = `WITH blob_parts AS (
+ INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256,width,height,exif_orientation,orientation_normalized,parent_key)
+ SELECT $1,p.version_id,p.part_key,p.blob_id,p.role,b.media_type,b.byte_length,b.sha256,nullif(p.width,0),nullif(p.height,0),nullif(p.orientation,0)::smallint,p.normalized,nullif(p.parent_key,'')
+ FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::int[],$9::int[],$10::int[],$11::bool[]) p(version_id,part_key,blob_id,role,parent_key,width,height,orientation,normalized)
+ JOIN verified_blobs b ON b.organization=$1 AND b.blob_id=p.blob_id
+ ORDER BY p.version_id,p.part_key
+ ON CONFLICT DO NOTHING
+ RETURNING version_id,part_key,media_type
+), derivatives AS (
+ INSERT INTO version_derivatives(organization,version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
+ SELECT $1,d.version_id,d.part_key,d.kind,d.variant,d.object_key,d.media_type,d.byte_length,d.sha256,d.width,d.height,d.producer
+ FROM unnest($12::text[],$13::text[],$14::text[],$15::text[],$16::text[],$17::text[],$18::bigint[],$19::text[],$20::int[],$21::int[],$22::text[]) d(version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
+ JOIN blob_parts p ON (p.version_id,p.part_key)=(d.version_id,d.part_key)
+ ORDER BY d.version_id,d.part_key,d.kind,d.variant
+ ON CONFLICT DO NOTHING
+) UPDATE record_versions v SET has_image_parts=EXISTS (
+ SELECT 1 FROM blob_parts bp WHERE bp.version_id=v.id AND lower(bp.media_type) LIKE 'image/%'
+) WHERE v.organization=$1 AND v.id=ANY($2::text[])`
+
+func publicationVersionMediaArgs(org string, publications []content.PublicationCommit) ([]any, bool) {
+	var totalVersions, totalParts, totalDerivatives int
+	for _, e := range publications {
+		if len(e.Publication.BlobParts) == 0 {
+			continue
+		}
+		totalVersions++
+		totalParts += len(e.Publication.BlobParts)
+		totalDerivatives += len(e.Publication.Derivatives)
+	}
+	if totalVersions == 0 {
+		return nil, false
+	}
+	versionIDs := make([]string, 0, totalVersions)
+	bpVersions := make([]string, 0, totalParts)
+	bpKeys := make([]string, 0, totalParts)
+	bpBlobs := make([]string, 0, totalParts)
+	bpRoles := make([]string, 0, totalParts)
+	bpParents := make([]string, 0, totalParts)
+	bpWidths := make([]int32, 0, totalParts)
+	bpHeights := make([]int32, 0, totalParts)
+	bpOrientations := make([]int32, 0, totalParts)
+	bpNormalized := make([]bool, 0, totalParts)
+
+	dVersions := make([]string, 0, totalDerivatives)
+	dKeys := make([]string, 0, totalDerivatives)
+	dKinds := make([]string, 0, totalDerivatives)
+	dVariants := make([]string, 0, totalDerivatives)
+	dObjects := make([]string, 0, totalDerivatives)
+	dTypes := make([]string, 0, totalDerivatives)
+	dSizes := make([]int64, 0, totalDerivatives)
+	dSums := make([]string, 0, totalDerivatives)
+	dWidths := make([]int32, 0, totalDerivatives)
+	dHeights := make([]int32, 0, totalDerivatives)
+	dProducers := make([]string, 0, totalDerivatives)
+
+	for _, e := range publications {
+		p := e.Publication
+		if len(p.BlobParts) == 0 {
+			continue
+		}
+		vid := e.Work.VersionID
+		versionIDs = append(versionIDs, vid)
+		for _, b := range p.BlobParts {
+			bpVersions = append(bpVersions, vid)
+			bpKeys = append(bpKeys, b.Key)
+			bpBlobs = append(bpBlobs, b.BlobID)
+			bpRoles = append(bpRoles, b.Role)
+			bpParents = append(bpParents, b.ParentKey)
+			bpWidths = append(bpWidths, int32(b.Facts.Width))
+			bpHeights = append(bpHeights, int32(b.Facts.Height))
+			bpOrientations = append(bpOrientations, int32(b.Facts.ExifOrientation))
+			bpNormalized = append(bpNormalized, b.Facts.OrientationNormalized)
+		}
+		for _, d := range p.Derivatives {
+			dVersions = append(dVersions, vid)
+			dKeys = append(dKeys, d.PartKey)
+			dKinds = append(dKinds, d.Kind)
+			dVariants = append(dVariants, d.Variant)
+			dObjects = append(dObjects, d.Blob.Key)
+			dTypes = append(dTypes, d.MediaType)
+			dSizes = append(dSizes, d.Blob.Size)
+			dSums = append(dSums, d.Blob.SHA256)
+			dWidths = append(dWidths, int32(d.Width))
+			dHeights = append(dHeights, int32(d.Height))
+			dProducers = append(dProducers, d.Producer)
+		}
+	}
+	return []any{
+		org, versionIDs,
+		bpVersions, bpKeys, bpBlobs, bpRoles, bpParents, bpWidths, bpHeights, bpOrientations, bpNormalized,
+		dVersions, dKeys, dKinds, dVariants, dObjects, dTypes, dSizes, dSums, dWidths, dHeights, dProducers,
+	}, true
+}
+
 // replaceVersionMedia is insertVersionMedia for a quarantined Version that is
 // published again from a new normalization: its previous facts go first.
 func replaceVersionMedia(ctx context.Context, tx pgx.Tx, org, versionID string, p content.Publication) error {
