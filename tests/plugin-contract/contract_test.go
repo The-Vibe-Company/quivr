@@ -35,9 +35,10 @@ type expectation struct {
 }
 
 type report struct {
-	Certified bool                  `json:"certified"`
-	Target    struct{ Mode string } `json:"target"`
-	Checks    []struct {
+	Certified     bool                        `json:"certified"`
+	Compatibility plugins.CompatibilityReport `json:"compatibility"`
+	Target        struct{ Mode string }       `json:"target"`
+	Checks        []struct {
 		ID           string          `json:"id"`
 		Contribution string          `json:"contribution"`
 		Status       string          `json:"status"`
@@ -184,6 +185,15 @@ func TestContractRunnerJudgesConnectors(t *testing.T) {
 			t.Errorf("no passing %s check:\n%s", want, out)
 		}
 	}
+	t.Run("legacy API certification", func(t *testing.T) {
+		code, out, r := runTest(t, legacyConnectorEndpoint(t)...)
+		if code != cli.ExitOK || !r.Certified || r.Target.Mode != "endpoint" {
+			t.Fatalf("want certified legacy endpoint, exit %d mode %q:\n%s", code, r.Target.Mode, out)
+		}
+		if api := r.Compatibility.PluginAPI; api == nil || api.Version != "0.5.0" {
+			t.Fatalf("want negotiated Plugin API 0.5.0, got %+v", api)
+		}
+	})
 	for mode, want := range map[string]expectation{
 		"connector-credential-leak":         {Check: "credentials", Code: "credential_leak"},
 		"connector-stalled-checkpoint":      {Check: "invoke", Code: "stalled_checkpoint"},
@@ -221,8 +231,8 @@ func TestContractRunnerJudgesConnectors(t *testing.T) {
 	}
 }
 
-// The old API must reject submission_concurrency. Run it as an endpoint with
-// an inherited listener because its manifest predates run.inherit_listener.
+// Run the old connector API as an endpoint with an inherited listener
+// because its manifest predates run.inherit_listener.
 func legacyConnectorEndpoint(t *testing.T) []string {
 	t.Helper()
 	dir := t.TempDir()

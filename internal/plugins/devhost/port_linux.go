@@ -14,29 +14,37 @@ import (
 // listener with SO_REUSEADDR (Go's net.Listen, Python's http.server and most
 // servers on Unix) can still bind it. This only reduces collisions for legacy
 // plugins. If the handshake fails, the port is unreserved.
-func reserve(l net.Listener) {
-	// Bounds a loopback handshake, never a wait for anything else.
+func reserve(l *net.TCPListener) {
+	// Bound the loopback handshake.
 	deadline := time.Now().Add(time.Second)
-	if tl, ok := l.(*net.TCPListener); ok {
-		_ = tl.SetDeadline(deadline)
-	}
-	client, err := net.DialTimeout("tcp", l.Addr().String(), time.Second)
+	_ = l.SetDeadline(deadline)
+	conn, err := net.DialTimeout("tcp", l.Addr().String(), time.Second)
 	if err != nil {
 		return
 	}
+	client := conn.(*net.TCPConn)
 	defer client.Close()
 	_ = client.SetDeadline(deadline)
-	server, err := l.Accept()
+	server, err := l.AcceptTCP()
 	if err != nil {
 		return
 	}
-	_ = server.Close()
-	// Another process may have connected first; its connection says nothing
-	// about ours.
+	defer server.Close()
+	// A connection from another process cannot reserve this port for us.
 	if server.RemoteAddr().String() != client.LocalAddr().String() {
 		return
 	}
-	// EOF means the accepted side has sent its FIN, so it is the side that
-	// enters TIME_WAIT once client closes.
-	_, _ = io.Copy(io.Discard, client)
+	_ = server.SetDeadline(deadline)
+	// The server sends the first FIN so its port enters TIME_WAIT. Read EOF
+	// on both ends to observe the handshake before dropping the listener.
+	if server.CloseWrite() != nil {
+		return
+	}
+	if _, err := io.Copy(io.Discard, client); err != nil {
+		return
+	}
+	if client.CloseWrite() != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, server)
 }

@@ -79,3 +79,34 @@ func TestAssignedPortStaysReservedForThePlugin(t *testing.T) {
 		t.Fatalf("plugin on port %d did not become healthy: %v", p.Port, err)
 	}
 }
+
+// Legacy plugins rebind the port with SO_REUSEADDR. A plain bind must be
+// refused while the kernel keeps the reservation.
+func TestFreePortReservesPortForLegacyPlugin(t *testing.T) {
+	port, err := devhost.FreePort("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	plain := net.ListenConfig{Control: func(_, _ string, conn syscall.RawConn) error {
+		var sockErr error
+		if err := conn.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 0)
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}}
+	other, err := plain.Listen(t.Context(), "tcp4", addr)
+	if other != nil {
+		_ = other.Close()
+	}
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("plain bind to %s: got %v, want EADDRINUSE", addr, err)
+	}
+	plugin, err := net.Listen("tcp4", addr)
+	if err != nil {
+		t.Fatalf("plugin bind to %s with SO_REUSEADDR: %v", addr, err)
+	}
+	defer plugin.Close()
+}

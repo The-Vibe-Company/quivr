@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -83,7 +85,11 @@ func newPluginWorld(t *testing.T, ctx context.Context, name string) *pluginWorld
 	w.port = listener.Addr().(*net.TCPAddr).Port
 	if devhost.SupportsListenerHandoff {
 		w.listener = listener
-		t.Cleanup(func() { _ = listener.Close() })
+		t.Cleanup(func() {
+			if w.listener != nil {
+				_ = w.listener.Close()
+			}
+		})
 	} else {
 		_ = listener.Close()
 	}
@@ -223,14 +229,34 @@ func TestPluginKilledMidInvocationConvergesOnOneManifest(t *testing.T) {
 	if n := w.count("SELECT count(*) FROM normalizations WHERE organization=$1"); n != 0 {
 		t.Fatalf("the lost invocation recorded %d outcomes", n)
 	}
-	// While the plugin is down, retries stay unavailability and never count.
-	if err := w.service.Normalize(ctx, w.org, receipt.ID); err == nil {
-		t.Fatal("normalized without a plugin")
+	// Release the parent copy so the down step sees a dead endpoint.
+	if w.listener != nil {
+		if err := w.listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		w.listener = nil
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(w.port))
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("dialing the stopped plugin on %s: got %v, want connection refused", addr, err)
+	}
+	if err := w.service.Normalize(ctx, w.org, receipt.ID); err == nil || !strings.Contains(err.Error(), "plugin_unavailable") {
+		t.Fatalf("normalizing with a stopped plugin: got %v, want plugin_unavailable", err)
 	}
 	if n := w.count("SELECT count(*) FROM normalization_attempts WHERE organization=$1"); n != 0 {
 		t.Fatalf("unavailability counted %d attempts", n)
 	}
 
+	if devhost.SupportsListenerHandoff {
+		w.listener, err = devhost.Listen("127.0.0.1", w.port)
+		if err != nil {
+			t.Fatalf("rebind plugin port %d: %v", w.port, err)
+		}
+	}
 	w.start("ok")
 	for i := 0; i < 3; i++ {
 		if err := w.service.Normalize(ctx, w.org, receipt.ID); err != nil {
