@@ -24,9 +24,9 @@ func TestHydrationBlobCacheConfiguration(t *testing.T) {
 		{`{}`, content.DefaultHydrationBlobCacheBytes, true},
 		{`{"retrieval":{"hydration_blob_cache_bytes":0}}`, 0, true},
 		{`{"retrieval":{"hydration_blob_cache_bytes":1048576}}`, 1048576, true},
-		{`{"retrieval":{"hydration_blob_cache_bytes":1073741824}}`, content.MaxHydrationBlobCacheBytes, true},
+		{`{"retrieval":{"hydration_blob_cache_bytes":17179869184}}`, content.MaxHydrationBlobCacheBytes, true},
 		{`{"retrieval":{"hydration_blob_cache_bytes":-1}}`, 0, false},
-		{`{"retrieval":{"hydration_blob_cache_bytes":1073741825}}`, 0, false},
+		{`{"retrieval":{"hydration_blob_cache_bytes":17179869185}}`, 0, false},
 	} {
 		var cfg Config
 		if err := json.Unmarshal([]byte(tc.input), &cfg); err != nil {

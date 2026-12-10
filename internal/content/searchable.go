@@ -619,8 +619,21 @@ func (s Service) Promote(ctx context.Context, org string, seg Segmentation, g Ge
 const DefaultHydrationBlobCacheBytes int64 = 64 << 20
 
 // MaxHydrationBlobCacheBytes bounds operator-configured hydration blob cache
-// budgets (1 GiB).
-const MaxHydrationBlobCacheBytes int64 = 1 << 30
+// budgets (16 GiB).
+const MaxHydrationBlobCacheBytes int64 = 16 << 30
+
+// DefaultHydrationBlobCacheDerivativeShare is the inverse of the largest
+// share of a hydration blob cache derivative objects may hold by default.
+const DefaultHydrationBlobCacheDerivativeShare = 8
+
+// hydrationBlobCacheShardTarget is the preferred number of independently
+// locked cache shards. Small budgets fall back to fewer shards so every shard
+// keeps a useful LRU.
+const hydrationBlobCacheShardTarget = 32
+
+// minHydrationBlobCacheShardBytes is the smallest per-shard budget worth a
+// separate lock and LRU.
+const minHydrationBlobCacheShardBytes int64 = 64 << 10
 
 // blobCacheEntryOverhead approximates the per-entry map bucket, doubly-linked
 // list node, and string header footprint so tiny blobs cannot bypass maxBytes.
@@ -678,12 +691,11 @@ type HydrationBlobCacheStats struct {
 	Entries  int
 }
 
-// HydrationBlobCache is a concurrency-safe, memory-budgeted LRU cache of
-// immutable canonical text blobs keyed by (organization, blob_key, sha256, size).
-// It stores verified immutable bytes only; Postgres authorization,
-// current-version, quarantine, ACL, and Tombstone checks always run per request.
-type HydrationBlobCache struct {
-	maxBytes  int64
+// blobCacheShard is one independently locked slice of a HydrationBlobCache.
+// Its LRU, byte accounting, and derivative sub-list stay within its own
+// budget, so concurrent reads of blobs in different shards never contend on
+// one lock.
+type blobCacheShard struct {
 	mu        sync.Mutex
 	entries   map[blobCacheKey]*blobCacheEntry
 	head      *blobCacheEntry
@@ -691,10 +703,28 @@ type HydrationBlobCache struct {
 	usedBytes int64
 
 	// derivativeBytes is the share of usedBytes derivative entries hold,
-	// bounded by maxBytes/derivativeShare; dhead and dtail order the
+	// bounded by budget/derivativeShare; dhead and dtail order the
 	// derivative entries alone, most recently used first.
 	derivativeBytes int64
 	dhead, dtail    *blobCacheEntry
+
+	budget          int64
+	derivativeShare int
+}
+
+// HydrationBlobCache is a concurrency-safe, memory-budgeted LRU cache of
+// immutable canonical text blobs keyed by (organization, blob_key, sha256, size).
+// Its entries are spread over independently locked shards, each with a bounded
+// LRU budget of maxBytes/shards. It stores verified immutable bytes only;
+// Postgres authorization, current-version, quarantine, ACL, and Tombstone
+// checks always run per request.
+type HydrationBlobCache struct {
+	// blobCacheShard holds shard zero, so a single-shard cache keeps the exact
+	// global LRU and accounting it had before sharding.
+	blobCacheShard
+
+	maxBytes int64
+	shards   []*blobCacheShard
 
 	lookups   *telemetry.Counter
 	evictions *telemetry.Counter
@@ -740,17 +770,93 @@ func registerHydrationBlobCacheGauges(c *HydrationBlobCache) {
 // canonical text blobs and binds its Prometheus/OTel metrics. A non-positive
 // maxBytes disables caching and returns nil.
 func NewHydrationBlobCache(maxBytes int64) *HydrationBlobCache {
+	return newHydrationBlobCache(maxBytes, DefaultHydrationBlobCacheDerivativeShare, 0)
+}
+
+// NewHydrationBlobCacheWithDerivativeShare is NewHydrationBlobCache with a
+// configured derivative share: derivative objects may hold at most
+// 1/share of the byte budget, so image-heavy deployments can reserve a larger
+// share for thumbnails. A non-positive share selects the default.
+func NewHydrationBlobCacheWithDerivativeShare(maxBytes int64, share int) *HydrationBlobCache {
+	return newHydrationBlobCache(maxBytes, share, 0)
+}
+
+func newHydrationBlobCache(maxBytes int64, share, shards int) *HydrationBlobCache {
 	if maxBytes <= 0 {
 		return nil
 	}
+	if share <= 0 {
+		share = DefaultHydrationBlobCacheDerivativeShare
+	}
+	if shards <= 0 {
+		shards = hydrationBlobCacheShardTarget
+		for shards > 1 && maxBytes/int64(shards) < minHydrationBlobCacheShardBytes {
+			shards >>= 1
+		}
+	} else {
+		// Keep an explicitly requested shard count a power of two and large
+		// enough that every shard gets at least one byte of budget.
+		for shards > 1 && (shards&(shards-1) != 0 || maxBytes/int64(shards) < 1) {
+			shards--
+		}
+	}
+	budget := maxBytes / int64(shards)
 	c := &HydrationBlobCache{
 		maxBytes:  maxBytes,
-		entries:   map[blobCacheKey]*blobCacheEntry{},
+		shards:    make([]*blobCacheShard, shards),
 		lookups:   telemetry.NewCounter("quivr_hydration_blob_cache_lookups_total", "Hydration immutable text blob cache lookups by result.", []string{"result"}, []string{"hit"}, []string{"miss"}),
 		evictions: telemetry.NewCounter("quivr_hydration_blob_cache_evictions_total", "Hydration immutable text blob cache entries evicted to enforce the memory budget.", nil, nil),
 	}
+	c.blobCacheShard = blobCacheShard{
+		entries:         map[blobCacheKey]*blobCacheEntry{},
+		budget:          budget,
+		derivativeShare: share,
+	}
+	c.shards[0] = &c.blobCacheShard
+	for i := 1; i < shards; i++ {
+		c.shards[i] = &blobCacheShard{
+			entries:         map[blobCacheKey]*blobCacheEntry{},
+			budget:          budget,
+			derivativeShare: share,
+		}
+	}
 	registerHydrationBlobCacheGauges(c)
 	return c
+}
+
+// blobCacheShardIndex hashes (organization, key, sha256, size, derivative)
+// with FNV-1a and masks it to the power-of-two shard count.
+func blobCacheShardIndex(key blobCacheKey, shards int) int {
+	if shards <= 1 {
+		return 0
+	}
+	const (
+		offset64 = uint64(14695981039346656037)
+		prime64  = uint64(1099511628211)
+	)
+	h := offset64
+	mix := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	mix(key.organization)
+	mix(key.key)
+	mix(key.sha256)
+	h ^= uint64(key.size)
+	h *= prime64
+	if key.derivative {
+		h ^= 1
+		h *= prime64
+	}
+	return int(h & uint64(shards-1))
+}
+
+func (c *HydrationBlobCache) shardFor(key blobCacheKey) *blobCacheShard {
+	return c.shards[blobCacheShardIndex(key, len(c.shards))]
 }
 
 // Stats returns the current estimated byte usage, configured cap, and entry count.
@@ -758,13 +864,14 @@ func (c *HydrationBlobCache) Stats() HydrationBlobCacheStats {
 	if c == nil {
 		return HydrationBlobCacheStats{}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return HydrationBlobCacheStats{
-		Bytes:    c.usedBytes,
-		MaxBytes: c.maxBytes,
-		Entries:  len(c.entries),
+	stats := HydrationBlobCacheStats{MaxBytes: c.maxBytes}
+	for _, shard := range c.shards {
+		shard.mu.Lock()
+		stats.Bytes += shard.usedBytes
+		stats.Entries += len(shard.entries)
+		shard.mu.Unlock()
 	}
+	return stats
 }
 
 func (c *HydrationBlobCache) gaugeValues() []float64 {
@@ -809,20 +916,22 @@ func (c *HydrationBlobCache) getBatch(groups []blobGroup) int {
 		return 0
 	}
 	hitCount, missCount := 0, 0
-	c.mu.Lock()
 	for i := range groups {
-		if !groups[i].key.cacheable() {
+		key := groups[i].key
+		if !key.cacheable() {
 			continue
 		}
-		if e, ok := c.entries[groups[i].key]; ok {
-			c.moveToFront(e)
+		shard := c.shardFor(key)
+		shard.mu.Lock()
+		if e, ok := shard.entries[key]; ok {
+			shard.moveToFront(e)
 			groups[i].entry = e
 			hitCount++
 		} else {
 			missCount++
 		}
+		shard.mu.Unlock()
 	}
-	c.mu.Unlock()
 	if hitCount > 0 {
 		c.lookups.Add(hitCount, "hit")
 	}
@@ -837,11 +946,12 @@ func (c *HydrationBlobCache) resident(key blobCacheKey) *blobCacheEntry {
 	if c == nil || !key.cacheable() {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e := c.entries[key]
+	shard := c.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	e := shard.entries[key]
 	if e != nil {
-		c.moveToFront(e)
+		shard.moveToFront(e)
 	}
 	return e
 }
@@ -885,11 +995,11 @@ func derivativeDigest(objectKey string) (string, bool) {
 	return digest, true
 }
 
-// derivativeShare is the inverse of the largest share of the cache's byte
-// budget derivative objects may hold together, so image searches never
+// derivativeShare is the default inverse of the largest share of the cache's
+// byte budget derivative objects may hold together, so image searches never
 // flush more than that share of the canonical text hydration reads. A
 // derivative admitted over the share evicts the least recently used ones.
-const derivativeShare = 8
+const derivativeShare = DefaultHydrationBlobCacheDerivativeShare
 
 // ReadDerivative returns the bytes of the immutable derivative object
 // objectKey names, such as a thumbnail, calling read on a miss. A
@@ -898,9 +1008,10 @@ const derivativeShare = 8
 // that digest: other bytes are returned uncached, and any other key is read
 // every time. The key's prefix binds it to one Organization, so a cached
 // object answers only callers that hydrated that exact key. Derivatives hold
-// at most 1/derivativeShare of the cache's byte budget, never share entries
-// with canonical text, and are not counted as hydration lookups. The caller
-// owns the returned bytes. A nil cache always calls read.
+// at most 1/derivativeShare of the cache's byte budget (configurable through
+// NewHydrationBlobCacheWithDerivativeShare), never share entries with
+// canonical text, and are not counted as hydration lookups. The caller owns
+// the returned bytes. A nil cache always calls read.
 func (c *HydrationBlobCache) ReadDerivative(ctx context.Context, objectKey string, read func(context.Context) ([]byte, error)) ([]byte, error) {
 	digest, ok := derivativeDigest(objectKey)
 	if c == nil || !ok {
@@ -938,35 +1049,40 @@ func (c *HydrationBlobCache) put(e *blobCacheEntry) *blobCacheEntry {
 		return e
 	}
 	e.bytes = blobEntryCost(e.key, e.text, e.index.Load())
-	if e.bytes > c.maxBytes {
+	shard := c.shardFor(e.key)
+	if e.bytes > shard.budget {
 		return e
 	}
-	c.mu.Lock()
-	if existing, ok := c.entries[e.key]; ok {
-		c.moveToFront(existing)
-		c.mu.Unlock()
+	shard.mu.Lock()
+	if existing, ok := shard.entries[e.key]; ok {
+		shard.moveToFront(existing)
+		shard.mu.Unlock()
 		return existing
 	}
 	evicted := 0
 	if e.key.derivative {
-		if e.bytes > c.maxBytes/derivativeShare {
-			c.mu.Unlock()
+		if e.bytes > shard.derivativeBudget() {
+			shard.mu.Unlock()
 			return e
 		}
-		evicted = c.evictDerivativesLocked(e.bytes)
+		evicted = shard.evictDerivativesLocked(e.bytes)
 	}
-	evicted += c.evictLocked(e.bytes)
-	c.entries[e.key] = e
-	c.pushFront(e)
-	c.usedBytes += e.bytes
+	evicted += shard.evictLocked(e.bytes)
+	shard.entries[e.key] = e
+	shard.pushFront(e)
+	shard.usedBytes += e.bytes
 	if e.key.derivative {
-		c.derivativeBytes += e.bytes
+		shard.derivativeBytes += e.bytes
 	}
-	c.mu.Unlock()
+	shard.mu.Unlock()
 	if evicted > 0 {
 		c.evictions.Add(evicted)
 	}
 	return e
+}
+
+func (s *blobCacheShard) derivativeBudget() int64 {
+	return s.budget / int64(s.derivativeShare)
 }
 
 // runeIndex returns the code point index of e's valid text, building it on
@@ -986,18 +1102,19 @@ func (c *HydrationBlobCache) runeIndex(e *blobCacheEntry) textIndex {
 	if c == nil {
 		return *ix
 	}
+	shard := c.shardFor(e.key)
 	evicted := 0
-	c.mu.Lock()
-	if c.entries[e.key] == e {
+	shard.mu.Lock()
+	if shard.entries[e.key] == e {
 		cost := blobEntryCost(e.key, e.text, ix)
-		c.usedBytes += cost - e.bytes
+		shard.usedBytes += cost - e.bytes
 		if e.key.derivative {
-			c.derivativeBytes += cost - e.bytes
+			shard.derivativeBytes += cost - e.bytes
 		}
 		e.bytes = cost
-		evicted = c.evictLocked(0)
+		evicted = shard.evictLocked(0)
 	}
-	c.mu.Unlock()
+	shard.mu.Unlock()
 	if evicted > 0 {
 		c.evictions.Add(evicted)
 	}
@@ -1005,11 +1122,11 @@ func (c *HydrationBlobCache) runeIndex(e *blobCacheEntry) textIndex {
 }
 
 // evictLocked evicts least recently used entries until incoming more bytes
-// fit the budget, and returns how many it evicted.
-func (c *HydrationBlobCache) evictLocked(incoming int64) int {
+// fit the shard's budget, and returns how many it evicted.
+func (s *blobCacheShard) evictLocked(incoming int64) int {
 	evicted := 0
-	for c.usedBytes+incoming > c.maxBytes && c.tail != nil {
-		c.removeLocked(c.tail)
+	for s.usedBytes+incoming > s.budget && s.tail != nil {
+		s.removeLocked(s.tail)
 		evicted++
 	}
 	return evicted
@@ -1018,64 +1135,64 @@ func (c *HydrationBlobCache) evictLocked(incoming int64) int {
 // evictDerivativesLocked evicts least recently used derivative entries until
 // incoming more derivative bytes fit their share, and returns how many it
 // evicted.
-func (c *HydrationBlobCache) evictDerivativesLocked(incoming int64) int {
+func (s *blobCacheShard) evictDerivativesLocked(incoming int64) int {
 	evicted := 0
-	for c.derivativeBytes+incoming > c.maxBytes/derivativeShare && c.dtail != nil {
-		c.removeLocked(c.dtail)
+	for s.derivativeBytes+incoming > s.derivativeBudget() && s.dtail != nil {
+		s.removeLocked(s.dtail)
 		evicted++
 	}
 	return evicted
 }
 
 // removeLocked drops a resident entry and releases its bytes.
-func (c *HydrationBlobCache) removeLocked(victim *blobCacheEntry) {
-	c.unlink(victim)
-	delete(c.entries, victim.key)
-	c.usedBytes -= victim.bytes
+func (s *blobCacheShard) removeLocked(victim *blobCacheEntry) {
+	s.unlink(victim)
+	delete(s.entries, victim.key)
+	s.usedBytes -= victim.bytes
 	if victim.key.derivative {
-		c.derivativeBytes -= victim.bytes
+		s.derivativeBytes -= victim.bytes
 	}
 }
 
-func (c *HydrationBlobCache) moveToFront(e *blobCacheEntry) {
-	if c.head == e {
+func (s *blobCacheShard) moveToFront(e *blobCacheEntry) {
+	if s.head == e {
 		return
 	}
-	c.unlink(e)
-	c.pushFront(e)
+	s.unlink(e)
+	s.pushFront(e)
 }
 
-func (c *HydrationBlobCache) pushFront(e *blobCacheEntry) {
+func (s *blobCacheShard) pushFront(e *blobCacheEntry) {
 	e.prev = nil
-	e.next = c.head
-	if c.head != nil {
-		c.head.prev = e
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
 	} else {
-		c.tail = e
+		s.tail = e
 	}
-	c.head = e
+	s.head = e
 	if e.key.derivative {
 		e.dprev = nil
-		e.dnext = c.dhead
-		if c.dhead != nil {
-			c.dhead.dprev = e
+		e.dnext = s.dhead
+		if s.dhead != nil {
+			s.dhead.dprev = e
 		} else {
-			c.dtail = e
+			s.dtail = e
 		}
-		c.dhead = e
+		s.dhead = e
 	}
 }
 
-func (c *HydrationBlobCache) unlink(e *blobCacheEntry) {
+func (s *blobCacheShard) unlink(e *blobCacheEntry) {
 	if e.prev != nil {
 		e.prev.next = e.next
 	} else {
-		c.head = e.next
+		s.head = e.next
 	}
 	if e.next != nil {
 		e.next.prev = e.prev
 	} else {
-		c.tail = e.prev
+		s.tail = e.prev
 	}
 	e.prev = nil
 	e.next = nil
@@ -1083,12 +1200,12 @@ func (c *HydrationBlobCache) unlink(e *blobCacheEntry) {
 		if e.dprev != nil {
 			e.dprev.dnext = e.dnext
 		} else {
-			c.dhead = e.dnext
+			s.dhead = e.dnext
 		}
 		if e.dnext != nil {
 			e.dnext.dprev = e.dprev
 		} else {
-			c.dtail = e.dprev
+			s.dtail = e.dprev
 		}
 		e.dprev = nil
 		e.dnext = nil
