@@ -2234,7 +2234,7 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 	if len(top) > 0 && !allDense {
 		topWhere := and(passageWhere, versionFilter(top))
 		topRows, inline = s.smallSparsePassageWindow(ctx, collection, topWhere, len(top), topLimit)
-		if !inline && s.grpc != nil && topLimit <= maxTopKPassageScan && slices.Equal(q.Modalities, []string{"image"}) &&
+		if !inline && len(top) > maxInlineSparseVersions && s.grpc != nil && topLimit <= maxTopKPassageScan && slices.Equal(q.Modalities, []string{"image"}) &&
 			!slices.Contains(s.cachedDisplayFields(collection), compactDisplayProperty) {
 			topRows, inline = s.photoSparsePassageWindow(ctx, collection, topWhere, topLimit)
 		}
@@ -2396,10 +2396,11 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 	return selected, exhausted, nil
 }
 
-// Read text with the ordered image window when the collection cannot use the
-// compact display read. Image modality alone cannot prove that existing
-// passages have identical text, so run the same scorer. A full window or duplicate
-// segment IDs require the existing metadata scan and pinned text read.
+// Read text with the ordered image window when the version count exceeds
+// smallSparsePassageWindow and the collection cannot use the compact display
+// read. Image modality alone cannot prove that existing passages have identical
+// text, so run the same scorer. A full window or duplicate segment IDs require
+// the existing metadata scan and pinned text read.
 func (s *Store) photoSparsePassageWindow(ctx context.Context, collection string, where filter, limit int) ([]itemRow, bool) {
 	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, passageOrder, limit, true, true)
 	if err != nil || len(rows) >= limit {
