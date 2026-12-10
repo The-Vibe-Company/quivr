@@ -1,5 +1,40 @@
 # Changelog
 
+## [2.25.5](https://github.com/The-Vibe-Company/quivr/compare/v2.25.4...v2.25.5) (2026-12-10)
+
+
+### Bug Fixes
+
+* **web:** export rememberVersion from recordCache and drop globalThis.fetch patch in RecordPage ([#4603](https://github.com/The-Vibe-Company/quivr/issues/4603)) ([25c0ee2](https://github.com/The-Vibe-Company/quivr/commit/25c0ee22654d0ce6a65a923824ca20d2473a45b7))
+* **web:** guard NaN in usage binAt, restore UsageChart table accessibility, and track bars in History highlight effect ([#4577](https://github.com/The-Vibe-Company/quivr/issues/4577)) ([97a40ae](https://github.com/The-Vibe-Company/quivr/commit/97a40aee641b9ad8b0d98e74163173f9c7197e55))
+
+
+### Performance Improvements
+
+* **bff:** eliminate duplicate admin scans, overlap rollups, and cache day bounds ([#4568](https://github.com/The-Vibe-Company/quivr/issues/4568)) ([e779ddd](https://github.com/The-Vibe-Company/quivr/commit/e779ddda6f3a0d76b12a3b35729544434c461ecd))
+* **ci:** hash query encoder assets once and download missing files in parallel ([#4573](https://github.com/The-Vibe-Company/quivr/issues/4573)) ([70d2e1f](https://github.com/The-Vibe-Company/quivr/commit/70d2e1f2b0886cd5dcda5e4187abf3f3f6a23bc5))
+* **ci:** share Go module digests across parallel binary ensures ([#4565](https://github.com/The-Vibe-Company/quivr/issues/4565)) ([bb6b552](https://github.com/The-Vibe-Company/quivr/commit/bb6b552ba60d406126f08a96af89bcf23ee7caa9))
+* **httpapi:** defer crypto/rand request ID generation until caller headers are absent and hoist method resolution in logRequest ([#4587](https://github.com/The-Vibe-Company/quivr/issues/4587)) ([9a80d07](https://github.com/The-Vibe-Company/quivr/commit/9a80d07d2647159e382e203692802e0f416fde61))
+* **modal:** skip nearby scan on full L2 slices, compact JSON, cached /health ([#4572](https://github.com/The-Vibe-Company/quivr/issues/4572)) ([7a7b6a8](https://github.com/The-Vibe-Company/quivr/commit/7a7b6a8c0da776819e9cf3fad68b2e22033eab1f))
+* **newsroom-retrieve:** add Jaccard cardinality bounds, early-exit intersection, and zero-concat tokenization in foldNearDuplicates ([#4590](https://github.com/The-Vibe-Company/quivr/issues/4590)) ([10a6e71](https://github.com/The-Vibe-Company/quivr/commit/10a6e71619d51ac400b7c7ca11bb4ca8f10a5ac4))
+* **pagetoken:** cache derived AES-GCM AEAD per key and skip redundant expiry JSON unmarshal in Decode/Encode ([#4581](https://github.com/The-Vibe-Company/quivr/issues/4581)) ([3638608](https://github.com/The-Vibe-Company/quivr/commit/363860868076960b7ffb4317f5c61d2b7050fe8e))
+* **plugins:** eliminate per-phrase json.Marshal sizing in packTimestamps and fast-path speakerID in audio-transcribe ([#4588](https://github.com/The-Vibe-Company/quivr/issues/4588)) ([5757a85](https://github.com/The-Vibe-Company/quivr/commit/5757a85467e06b5fdbf13cab00ccfd7f1b0605c8))
+* **plugins:** fast-path editorial text regexes and stream extractLeadSentence without rune copies in multimodal-embed ([#4570](https://github.com/The-Vibe-Company/quivr/issues/4570)) ([132714a](https://github.com/The-Vibe-Company/quivr/commit/132714a7323feeddb050b50d2866b77d390298d5))
+* **plugins:** parallelize pending sidecar media and document reads in object-storage-prefix ([#4571](https://github.com/The-Vibe-Company/quivr/issues/4571)) ([3c71317](https://github.com/The-Vibe-Company/quivr/commit/3c7131753c03da97deb0dd94f9abb7f4b7a5307c))
+* **plugins:** specialize 4:2:0/4:2:2 YCbCr chroma-shared decimation and hoist orientation switch in image-metadata ([#4567](https://github.com/The-Vibe-Company/quivr/issues/4567)) ([fff8d50](https://github.com/The-Vibe-Company/quivr/commit/fff8d506fa90f9c7d1982683943a22e1719c185b))
+* **postgres:** batch vector_spaces lookup and upserts in registerSpaces to cut 3N+2 RTTs to 2 ([#4586](https://github.com/The-Vibe-Company/quivr/issues/4586)) ([c09991e](https://github.com/The-Vibe-Company/quivr/commit/c09991e537d2a0cfde075825b2622b423dea9439))
+* **postgres:** collapse bounded() session setup into BeginQuery and pipeline hashJoinsOnly in facets ([#4564](https://github.com/The-Vibe-Company/quivr/issues/4564)) ([0ae8ad0](https://github.com/The-Vibe-Company/quivr/commit/0ae8ad007a08da4042df4c477984d243c787046e))
+* **postgres:** eliminate exclusive mutex serialization on VisibilityStore cache hits and pre-size source partitions ([#4580](https://github.com/The-Vibe-Company/quivr/issues/4580)) ([ea26d53](https://github.com/The-Vibe-Company/quivr/commit/ea26d538827d4b407ad91e4a4d7103d005e83542))
+* **postgres:** pipeline evaluation resource locks, publication guard, and match candidate read into one pgx.Batch ([#4578](https://github.com/The-Vibe-Company/quivr/issues/4578)) ([dd217b3](https://github.com/The-Vibe-Company/quivr/commit/dd217b3b0320278b68d8dbb155c2642b15959cec))
+* **postgres:** pipeline requirePublishedDeliveries inside deliveryGuardRows in delivery_batch ([#4576](https://github.com/The-Vibe-Company/quivr/issues/4576)) ([46257fa](https://github.com/The-Vibe-Company/quivr/commit/46257fa93954e23c4628e9a87b30739cc5f85cf4))
+* **postgres:** skip redundant RELEASE SAVEPOINT on accepted audits ([#4584](https://github.com/The-Vibe-Company/quivr/issues/4584)) ([c065c52](https://github.com/The-Vibe-Company/quivr/commit/c065c52520a1e410bb14aecd3b8c149620ef9c2b))
+* **sdk-python:** precompile model field specs and codec fast paths ([#4574](https://github.com/The-Vibe-Company/quivr/issues/4574)) ([52f1245](https://github.com/The-Vibe-Company/quivr/commit/52f1245ff43e596872610bda323140aa544d4ed1))
+* **web:** deduplicate concurrent logo Image loads and canvas rounding per connectorId and memoize SourceLogo ([#4579](https://github.com/The-Vibe-Company/quivr/issues/4579)) ([3e10654](https://github.com/The-Vibe-Company/quivr/commit/3e10654f6c7f245adc62a9ec002ca09735bcc8ad))
+* **web:** defer closed Source brute JSON.stringify, memoize derived version data, and populate recordCache in RecordPage.tsx ([#4589](https://github.com/The-Vibe-Company/quivr/issues/4589)) ([20ebda2](https://github.com/The-Vibe-Company/quivr/commit/20ebda27e5782d1fb1e5b45826328d434b7241a8))
+* **web:** fuse mergePoints into one O(N) pass, pre-index plugin maps, and hoist NumberFormat in health.ts ([#4582](https://github.com/The-Vibe-Company/quivr/issues/4582)) ([8a92cfa](https://github.com/The-Vibe-Company/quivr/commit/8a92cfa9239bbc3121cc366894487c6c2440c3aa))
+* **web:** hoist single hover-prefetch timer, O(1) index map, and pre-formatted row dates in WireList.tsx ([#4583](https://github.com/The-Vibe-Company/quivr/issues/4583)) ([7866bc0](https://github.com/The-Vibe-Company/quivr/commit/7866bc02da0b5d2d2b4f135cfb7db3141cea477d))
+* **web:** isolate Usage blocks and pause hidden clock ([#4585](https://github.com/The-Vibe-Company/quivr/issues/4585)) ([6938b64](https://github.com/The-Vibe-Company/quivr/commit/6938b64cd04e2d3048dfd02e1e1bc7a9687fd0cd))
+
 ## [2.25.4](https://github.com/The-Vibe-Company/quivr/compare/v2.25.3...v2.25.4) (2026-12-10)
 
 
