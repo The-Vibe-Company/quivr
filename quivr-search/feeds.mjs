@@ -246,8 +246,9 @@ export function feedGuard({ privateOrigins = [], resolve = dnsLookup } = {}) {
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(() => {
-        activeResponse?.destroy();
         request.destroy(new Error("timeout"));
+        activeResponse?.destroy();
+        done(reject, feedError("unreachable"));
       }, Math.max(1, Math.min(TIMEOUT, budget)));
       request.on("close", () => {
         if (timer) clearTimeout(timer);
