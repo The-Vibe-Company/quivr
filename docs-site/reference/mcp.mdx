@@ -7,6 +7,8 @@ description: "Every MCP profile and tool an AI agent can use, with its arguments
 
 `quivr mcp --profile <profile>` serves the tools of one profile to an AI agent over MCP (Model Context Protocol) on stdin and stdout. It needs a running server and an API key, like every online command. How to start it, cite a source and who can see what: [Connect an AI agent](/guides/ai-agents). The command itself: [`quivr mcp`](/reference/cli#quivr-mcp).
 
+`quivr api` also serves the `read` profile over Streamable HTTP at `POST /mcp`, for an MCP client that connects to a URL. The endpoint is stateless and answers JSON: send `Content-Type: application/json` and `Accept: application/json, text/event-stream`; `GET` and `DELETE` answer 405. Each request is authorized by its own `Authorization: Bearer` key, as `/v0` requests are: a missing or unknown key answers 401 `invalid_api_key`. A delegated key (visibility `enforce`) must also send exactly one valid `X-Quivr-Actor` and one `X-Quivr-Principals` header, or the request answers 403 `forbidden`; the tools then see only what those principals may. Tools never change data, and `ingest_text` and `read_receipt` are not offered. A refused tool call is a tool error with the public error code. `X-Correlation-Id` is kept on the API calls a tool makes.
+
 ## Profiles {#profiles}
 
 `--profile` picks one profile. A profile only narrows which tools the agent sees; the API key decides, on the server, what every call may reach.

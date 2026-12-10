@@ -30,6 +30,9 @@ func (a *API) serveAccess(w http.ResponseWriter, r *http.Request) {
 		scope, keyID = a.auditKey(r)
 	}
 	r.Pattern = a.router.Pattern(r)
+	if a.mcp != nil && r.URL.Path == mcpPath {
+		r.Pattern = mcpPath
+	}
 	logRequest(w, r, keyID, a.pushClientIP(r).String(), a.loadMetrics, func(w *responseWriter, r *http.Request) {
 		if a.draining != nil && a.draining() {
 			writeError(w, publicerr.ContentUnavailable, nil)

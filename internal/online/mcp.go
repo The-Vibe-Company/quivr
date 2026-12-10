@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -98,7 +99,7 @@ func serveMCP(ctx context.Context, env Env, args []string) int {
 	if err != nil {
 		return report(env, err)
 	}
-	server, err := newMCPServer(profile, cl, base)
+	server, err := newMCPServer(profile, func(*mcp.CallToolRequest) (*client.ClientWithResponses, string, error) { return cl, base, nil })
 	if err != nil {
 		return report(env, err)
 	}
@@ -113,8 +114,35 @@ func serveMCP(ctx context.Context, env Env, args []string) int {
 	return ExitOK
 }
 
+// mcpBinding names the API connection one tool call runs through. The stdio
+// server binds every call to the one connection its flags describe; a hosted
+// endpoint binds each call to the caller of the HTTP request that carried it.
+type mcpBinding func(*mcp.CallToolRequest) (*client.ClientWithResponses, string, error)
+
+// MCPCallerBinding returns the API connection of one HTTP caller from the
+// headers of its request. It must fail closed: an error refuses the call.
+type MCPCallerBinding func(http.Header) (*client.ClientWithResponses, string, error)
+
+// NewReadMCPServer returns the server of the read profile for a hosted
+// endpoint. It carries the tools `quivr mcp --profile read` serves, and no
+// other: ingestion is never reachable through it. Each tool call runs through
+// the connection bind returns for the headers of the HTTP request that carried
+// it, so one server holds no credential and serves any number of callers.
+func NewReadMCPServer(bind MCPCallerBinding) (*mcp.Server, error) {
+	profile, ok := LookupMCPProfile("read")
+	if !ok {
+		return nil, errors.New("mcp read profile is not declared")
+	}
+	return newMCPServer(profile, func(req *mcp.CallToolRequest) (*client.ClientWithResponses, string, error) {
+		if req == nil || req.Extra == nil || req.Extra.Header == nil {
+			return nil, "", &Failure{Exit: ExitInvalid, Code: "invalid_api_key", Message: "the call carries no HTTP request headers"}
+		}
+		return bind(req.Extra.Header)
+	})
+}
+
 // newMCPServer registers the profile's catalogue tools on an MCP server.
-func newMCPServer(profile MCPProfile, cl *client.ClientWithResponses, base string) (*mcp.Server, error) {
+func newMCPServer(profile MCPProfile, bind mcpBinding) (*mcp.Server, error) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "quivr", Title: "Quivr", Version: buildVersion()}, &mcp.ServerOptions{Instructions: profile.Instructions})
 	for _, tool := range MCPToolsFor(profile.Name) {
 		call, ok := mcpHandlers[tool.Name]
@@ -139,7 +167,11 @@ func newMCPServer(profile MCPProfile, cl *client.ClientWithResponses, base strin
 				OpenWorldHint:   &closedWorld,
 			},
 		}
-		mcp.AddTool(server, t, func(ctx context.Context, _ *mcp.CallToolRequest, args json.RawMessage) (*mcp.CallToolResult, any, error) {
+		mcp.AddTool(server, t, func(ctx context.Context, req *mcp.CallToolRequest, args json.RawMessage) (*mcp.CallToolResult, any, error) {
+			cl, base, err := bind(req)
+			if err != nil {
+				return toolFailure(err), nil, nil
+			}
 			// The SDK has validated args against the catalogue schema. The result
 			// is the public API JSON unchanged, as structured and text content.
 			out, err := call(ctx, cl, base, args)
