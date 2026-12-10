@@ -417,7 +417,26 @@ test("the feed's 30 s clock redraws only the rows whose age it changes", async (
       },
     };
   });
-  await page.clock.install();
+  // Pin the clock to midday UTC and move the fixtures with it: a +60 s tick
+  // used to cross midnight near 23:59:40Z, flipping every older row's day
+  // label at once so `changed === before.length` and the nightly run flaked.
+  const noon = Date.UTC(2026, 5, 15, 12, 0, 0);
+  const shift = noon - Date.now();
+  const moved = (value?: string) =>
+    value === undefined ? value : new Date(Date.parse(value) + shift).toISOString();
+  for (const article of [
+    ...engine.ws.articles,
+    ...engine.ws.incoming,
+    ...engine.ws.archive,
+    ...engine.ws.wires,
+    ...engine.ws.wireIncoming,
+    ...engine.ws.photos,
+  ]) {
+    article.received_at = moved(article.received_at);
+    article.published_at = moved(article.published_at);
+    article.updated_at = moved(article.updated_at);
+  }
+  await page.clock.install({ time: noon });
   await page.goto("/");
   const times = page.locator(".feed-rows .row .row-when");
   await expect(times.first()).toBeVisible();

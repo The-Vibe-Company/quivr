@@ -2,7 +2,7 @@
 // card per step in order, with its p50 and p95 on a scale shared by every
 // step, the documents waiting at it, and one sentence naming the step that
 // slows things down now, judged against that step's own usual time.
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { CheckCircle, Hourglass, Moon, TrendUp } from "@phosphor-icons/react";
 import { AdminSection, WindowPicker, type SectionProps } from "./AdminSection";
 import { useAdminStats, type StatsWindow } from "../../lib/adminStats";
@@ -94,11 +94,27 @@ export function Bottlenecks({
         ? "loading"
         : steps.status;
   // The alerts row reads plugin calls: only over the same window as the rest.
-  const calls =
-    pluginCalls.data?.window === steps.data?.window ? pluginCalls.data : null;
-  const rows = stepRows(steps.data, calls, stats?.waiting_by_step);
-  const hour = useAdminStats("plugins", "1h", onUnauthorized);
-  const plugins = pluginRows(active.items || [], pluginCalls.data, hour.data);
+  const calls = useMemo(
+    () =>
+      pluginCalls.data?.window === steps.data?.window ? pluginCalls.data : null,
+    [pluginCalls.data, steps.data],
+  );
+  // Plugin states are judged on the last hour. Over 1 h the poll above already
+  // carries those numbers, so this read seeds the first paint and only polls
+  // again for another window.
+  const hour = useAdminStats("plugins", "1h", onUnauthorized, undefined, {
+    poll: window !== "1h",
+  });
+  const hourData =
+    window === "1h" ? (pluginCalls.data ?? hour.data) : hour.data;
+  const rows = useMemo(
+    () => stepRows(steps.data, calls, stats?.waiting_by_step),
+    [steps.data, calls, stats?.waiting_by_step],
+  );
+  const plugins = useMemo(
+    () => pluginRows(active.items || [], pluginCalls.data, hourData),
+    [active.items, pluginCalls.data, hourData],
+  );
   const now = Date.now();
   const verdict = bottleneck(rows, steps.data?.window ?? window, now);
   const scale = scaleOf(rows);
