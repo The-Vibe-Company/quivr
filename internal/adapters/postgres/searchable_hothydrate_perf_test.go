@@ -468,7 +468,7 @@ func TestHotHydrateScalePerfCanonicalParity(t *testing.T) {
 	leadBodyFull := leadBody0 + "\n\n" + leadBody1
 	leadBody1Start := utf8.RuneCountInString(leadBody0 + "\n\n")
 	leadBody1End := utf8.RuneCountInString(leadBodyFull)
-	_, leadVerID, _, leadSegs := hotHydrateScalePerfPublishedRecord(
+	leadRecID, leadVerID, _, leadSegs := hotHydrateScalePerfPublishedRecord(
 		t, ctx, writeService, matStore, blobs, scope, c.ID, baseGen,
 		"packed-lead-doc", inlineExt,
 		content.Manifest{Kind: "manifest", Parts: []content.Part{
@@ -582,7 +582,10 @@ func TestHotHydrateScalePerfCanonicalParity(t *testing.T) {
 	// B2. The deep path: a verified passage whose display copy has no lead
 	// reads its lead's projected copy instead of the canonical Blob. Only a
 	// copy with the fenced lead digest is used; any other copy, a missing
-	// one or a failed read leaves the canonical read, with exact parity.
+	// one or a failed read leaves the canonical read, with exact parity. The
+	// copies are read after the lookup's fence, so a narrow recheck still
+	// precedes serving them (ADR 0014): 2 statements, no Blob read and no
+	// canonical statement.
 	t.Run("projected lead copy replaces the canonical lead read", func(t *testing.T) {
 		cs := []content.Candidate{
 			{SegmentID: leadSegs[1].ID, VersionID: leadVerID, GenerationID: genID, Text: leadSegs[1].Text, IncludeLead: true},
@@ -626,14 +629,44 @@ func TestHotHydrateScalePerfCanonicalParity(t *testing.T) {
 					t.Fatalf("lead reader called %d times, want 1", calls.Load())
 				}
 				queries, gets := tracer.queries.Load(), blobs.gets.Load()
-				if !tc.canonical && (queries != 1 || gets != 0) {
-					t.Fatalf("used %d PG queries and %d blob GETs, want 1 and 0", queries, gets)
+				if !tc.canonical && (queries != 2 || gets != 0) {
+					t.Fatalf("used %d PG queries and %d blob GETs, want the lookup and its recheck, and 0", queries, gets)
 				}
 				if tc.canonical && (queries < 2 || gets == 0) {
 					t.Fatalf("used %d PG queries and %d blob GETs, want the canonical lead read", queries, gets)
 				}
 			})
 		}
+		// Access lost while the copies are read is observed before serving.
+		for _, revoke := range []struct{ name, apply, restore string }{
+			{"withdrawn while reading", `UPDATE records SET withdrawn=true WHERE (organization,id)=($1,$2)`,
+				`UPDATE records SET withdrawn=false WHERE (organization,id)=($1,$2)`},
+			{"ACL revoked while reading", `UPDATE records SET record_acl=ARRAY['other'] WHERE (organization,id)=($1,$2)`,
+				`UPDATE records SET record_acl=ARRAY['reader'] WHERE (organization,id)=($1,$2)`},
+		} {
+			t.Run(revoke.name, func(t *testing.T) {
+				defer func() {
+					if _, err := pool.Exec(ctx, revoke.restore, org, leadRecID); err != nil {
+						t.Fatal(err)
+					}
+				}()
+				leadCtx := content.WithLeadPassages(readerCtx, func(context.Context, []content.LeadPassage) (map[int]string, error) {
+					if _, err := pool.Exec(ctx, revoke.apply, org, leadRecID); err != nil {
+						return nil, err
+					}
+					return map[int]string{0: leadSegs[0].Text}, nil
+				})
+				blobs.gets.Store(0)
+				got, err := readService.Hydrate(leadCtx, scope, cs)
+				if err != nil || len(got) != 0 {
+					t.Fatalf("hydrated %+v, err=%v; want the revoked candidate dropped", got, err)
+				}
+				if blobs.gets.Load() != 0 {
+					t.Fatalf("revoked candidate read %d blobs, want 0", blobs.gets.Load())
+				}
+			})
+		}
+
 		// The opening passage is its own lead: nothing to read.
 		t.Run("opening passage", func(t *testing.T) {
 			leadCtx := content.WithLeadPassages(readerCtx, func(context.Context, []content.LeadPassage) (map[int]string, error) {

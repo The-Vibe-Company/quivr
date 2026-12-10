@@ -1404,6 +1404,8 @@ type HydrationAtomicityChecker interface {
 // Baseline.Hydrate already enforces every visibility and currentness fence.
 // A LeadHydrator's inline leads are cut in the same excerpt pass as their
 // candidates and share their candidates' fences and recheck.
+// Projected lead copies (WithLeadPassages) read after the lookup's fence
+// are rechecked like blobs.
 // The result holds, at each candidate's index, its hydration, or nothing when
 // the caller may not read it or it is no longer current.
 func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]Hydrated, error) {
@@ -1412,6 +1414,17 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 	}
 	if len(cs) == 0 {
 		return map[int]Hydrated{}, nil
+	}
+	// Projected lead copies are read after the lookup's fence, like blobs:
+	// a lookup that asked for any must recheck before returning them.
+	var readLeadCopies atomic.Bool
+	if read := LeadPassagesFrom(ctx); read != nil {
+		ctx = WithLeadPassages(ctx, func(ctx context.Context, requests []LeadPassage) (map[int]string, error) {
+			if len(requests) > 0 {
+				readLeadCopies.Store(true)
+			}
+			return read(ctx, requests)
+		})
 	}
 	// A StreamingHydrator's completed parts start their blob reads while
 	// its other parts are still looked up.
@@ -1477,7 +1490,7 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 	if checker, ok := s.Baseline.(HydrationAtomicityChecker); ok {
 		atomicLookup = checker.HydrateIsAtomic(ctx, len(cs))
 	}
-	if len(found) == 0 || (!readBlobs && atomicLookup) {
+	if len(found) == 0 || (!readBlobs && !readLeadCopies.Load() && atomicLookup) {
 		return out, nil
 	}
 	recheck := make([]Candidate, len(found))
