@@ -3,6 +3,7 @@ import { defineConfig } from "@playwright/test";
 // These specs use browser-local mocks, private fixture servers, or no browser.
 // The rest share the live demo corpus and can observe each other's writes.
 const isolatedSpecs = [
+  "access",
   "admin-health",
   "admin-history",
   "admin-search-phases",
@@ -17,6 +18,7 @@ const isolatedSpecs = [
   "health",
   "images",
   "notation",
+  "pages",
   "queryBuilder",
   "usage",
 ].map((name) => `**/${name}.spec.ts`);
