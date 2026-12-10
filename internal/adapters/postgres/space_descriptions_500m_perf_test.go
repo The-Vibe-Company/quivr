@@ -348,8 +348,8 @@ func TestSpaceDesc500mPerfDescribeVectorSpacesBatchParityAndSingleExchange(t *te
 	}
 	corpora := []string{"batch-a", "batch-b", "batch-empty", "batch-mixed"}
 	exec(`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval)
-SELECT 'example',id,id,'',id,'{}' FROM unnest($1::text[]) id;
-INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length)
+SELECT 'example',id,id,'',id,'{}' FROM unnest($1::text[]) id`, corpora)
+	exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length)
 VALUES('example','blob','fixture','fixture',1);
 INSERT INTO vector_spaces(id,manifest,owner_plugin_id,role)
 VALUES('served','{"kind":"served"}','example.owner','served'),('img','{"kind":"img"}','example.image','served');
@@ -365,14 +365,14 @@ INSERT INTO visibility_grants(organization,corpus_id,source_namespace,visibility
 VALUES
  ('example','batch-a','docs','public','{}'),
  ('example','batch-b','docs','restricted',ARRAY['role:reader']),
- ('example','batch-mixed','docs','public','{}')`, corpora)
+ ('example','batch-mixed','docs','public','{}')`)
 
 	for _, cid := range []string{"batch-a", "batch-b", "batch-mixed"} {
 		exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id)
-VALUES('example',$1||'-r1',$1,'docs','k1',$1||'-v1');
-INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,text_blob_id,manifest_blob_id,provenance,baseline_ready)
-VALUES('example',$1||'-v1',$1||'-r1','current','d1',1,'','blob','blob','{}',true);
-INSERT INTO segmentations(organization,id,version_id,recipe,digest)
+VALUES('example',$1||'-r1',$1,'docs','k1',$1||'-v1')`, cid)
+		exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,text_blob_id,manifest_blob_id,provenance,baseline_ready)
+VALUES('example',$1||'-v1',$1||'-r1','current','d1',1,'','blob','blob','{}',true)`, cid)
+		exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest)
 VALUES('example',$1||'-s1',$1||'-v1','plugin:example.owner@1.0.0','d1')`, cid)
 	}
 	exec(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,plugin_id,role)
