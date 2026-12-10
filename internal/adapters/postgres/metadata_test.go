@@ -2,10 +2,12 @@ package postgres_test
 
 import (
 	"context"
+	"fmt"
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"testing"
 	"time"
 )
@@ -160,5 +162,140 @@ func TestMetadataCatalogFiltersBeforePagination(t *testing.T) {
 	}
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM projection_metadata WHERE organization=$1`, scope.Organization).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("replayed Version purge removed new metadata: %d %v", count, err)
+	}
+}
+
+// Owns the SaveProjectionMetadataBatch exchange budget and its contracts: the
+// writability fence and the upsert travel with the journal fence in one
+// exchange, unwritable Versions are skipped without error, a repeated Version
+// keeps its last values, and a failing upsert rolls the whole batch back.
+func TestMetadataBatchFencesAndUpsertsInOneExchange(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	stores := contentStores(pool)
+	svc := content.Service{Submissions: stores, Receipts: stores, Materialization: stores, Catalog: stores}
+	scope := corpus.Scope{Organization: fmt.Sprintf("adapter-metadata-batch-%d", time.Now().UnixNano()), Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
+	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "batch", Name: "Metadata batch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := (postgres.ProjectionStore{Pool: pool}).Generation(ctx, scope.Organization, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Accepted revisions reserve the desired Version, which is writable.
+	accept := func(key string) string {
+		t.Helper()
+		receipt, err := svc.Accept(ctx, scope, content.Command{Key: key, Source: content.Source{CorpusID: c.ID, Namespace: "source", RecordKey: key}, Content: content.Text{Kind: "text", Text: key}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		work, _, err := stores.Work(ctx, scope.Organization, receipt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return work.VersionID
+	}
+	first, second := accept("first"), accept("second")
+	stored := func() map[string]string {
+		t.Helper()
+		rows, err := pool.Query(ctx, `SELECT version_id,generation_id,data->>'metadata.language' FROM projection_metadata WHERE organization=$1`, scope.Organization)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[string]string{}
+		for rows.Next() {
+			var version, generation, language string
+			if err := rows.Scan(&version, &generation, &language); err != nil {
+				t.Fatal(err)
+			}
+			if generation != g.ID {
+				t.Fatalf("metadata for unexpected generation %q", generation)
+			}
+			out[version] = language
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	probe := &acquisitionTrace{}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = probe
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer traced.Close()
+	if err := traced.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.RecordStore{Pool: traced}
+	language := func(v string) map[string]any { return map[string]any{"metadata.language": v} }
+
+	// BEGIN, one journal-fenced upsert exchange, COMMIT. The separate
+	// writability read used to add a fourth exchange inside the journal lock.
+	probe.reset()
+	err = store.SaveProjectionMetadataBatch(ctx, scope.Organization, g.ID, []retrieval.VersionMetadata{
+		{VersionID: first, Values: language("de")}, {VersionID: "missing-version", Values: language("xx")},
+		{VersionID: second, Values: language("fr")}, {VersionID: first, Values: language("en")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if work := probe.snapshot(); work.Exchanges != 3 || work.Statements != 6 || work.Begins != 1 || work.Commits != 1 || work.Rollbacks != 0 {
+		t.Fatalf("metadata batch work: %+v", work)
+	}
+	got := stored()
+	if len(got) != 2 || got[first] != "en" || got[second] != "fr" {
+		t.Fatalf("metadata after batch: %v", got)
+	}
+
+	// A generation that is neither routed nor targeted is not writable: the
+	// batch succeeds without recording anything, in the same budget.
+	probe.reset()
+	if err = store.SaveProjectionMetadataBatch(ctx, scope.Organization, "unrouted-generation", []retrieval.VersionMetadata{{VersionID: first, Values: language("es")}}); err != nil {
+		t.Fatal(err)
+	}
+	if work := probe.snapshot(); work.Exchanges != 3 || work.Commits != 1 || work.Rollbacks != 0 {
+		t.Fatalf("unwritable metadata work: %+v", work)
+	}
+	if after := stored(); len(after) != 2 || after[first] != "en" {
+		t.Fatalf("unrouted generation wrote metadata: %v", after)
+	}
+
+	// Unencodable values fail before any database exchange.
+	probe.reset()
+	if err = store.SaveProjectionMetadataBatch(ctx, scope.Organization, g.ID, []retrieval.VersionMetadata{{VersionID: first, Values: map[string]any{"bad": make(chan int)}}}); err == nil {
+		t.Fatal("unencodable metadata accepted")
+	}
+	if work := probe.snapshot(); work.Exchanges != 0 {
+		t.Fatalf("unencodable metadata reached the database: %+v", work)
+	}
+
+	// jsonb rejects NUL. The failing upsert returns its error and rolls back
+	// the whole batch, including the writable Version listed before it.
+	probe.reset()
+	err = store.SaveProjectionMetadataBatch(ctx, scope.Organization, g.ID, []retrieval.VersionMetadata{
+		{VersionID: first, Values: language("it")}, {VersionID: second, Values: language("nul\x00")},
+	})
+	if err == nil {
+		t.Fatal("jsonb-invalid metadata accepted")
+	}
+	if work := probe.snapshot(); work.Commits != 0 || work.Rollbacks != 1 {
+		t.Fatalf("failed metadata batch work: %+v", work)
+	}
+	if after := stored(); len(after) != 2 || after[first] != "en" || after[second] != "fr" {
+		t.Fatalf("failed batch was not atomic: %v", after)
+	}
+	// The rollback released the journal lock: the next batch commits.
+	if err = store.SaveProjectionMetadataBatch(ctx, scope.Organization, g.ID, []retrieval.VersionMetadata{{VersionID: second, Values: language("pt")}}); err != nil {
+		t.Fatal(err)
+	}
+	if after := stored(); after[second] != "pt" {
+		t.Fatalf("metadata after recovery: %v", after)
 	}
 }

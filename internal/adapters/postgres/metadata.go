@@ -8,74 +8,88 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/jackc/pgx/v5"
 )
 
 func (s RecordStore) SaveProjectionMetadata(ctx context.Context, org, versionID, generationID string, values map[string]any) error {
 	return s.SaveProjectionMetadataBatch(ctx, org, generationID, []retrieval.VersionMetadata{{VersionID: versionID, Values: values}})
 }
 
-// projectionMetadataWritableSQL keeps, of Versions $2, those whose metadata
-// generation $3 may still record, in input order.
-var projectionMetadataWritableSQL = `SELECT COALESCE(array_agg(k.version_id ORDER BY k.ord),'{}') FROM unnest($2::text[]) WITH ORDINALITY k(version_id,ord)
+// projectionMetadataUpsertSQL records, of Versions $2 with values $4, those
+// whose metadata generation $3 may still record. The writability fence and the
+// upsert are one statement: it runs after the journal fence in the same
+// exchange and reads a snapshot taken after that lock was granted.
+// Cancellation, version retirement and route cutover share this fence. A
+// publish delayed in the external projection cannot revive SQL metadata for an
+// abandoned generation after its purge has become terminal. Prepared ingestion
+// publishes before materialization, so its accepted revision, rather than
+// record_versions, supplies the reserved identity.
+// Each generation pins immutable mappings and Version input. Repeating a
+// publish repeats exactly these values, including when a plugin adds vectors.
+var projectionMetadataUpsertSQL = `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+ SELECT $1,k.version_id,$3,($4::text[])[k.ord]::jsonb FROM unnest($2::text[]) WITH ORDINALITY k(version_id,ord)
  WHERE EXISTS(
  SELECT 1 FROM accepted_revisions a JOIN records r ON(r.organization,r.id)=(a.organization,a.record_id)
  WHERE a.organization=$1 AND a.version_id=k.version_id AND NOT ` + recordGoneSQL + `
  AND (a.version_id=r.current_version_id OR a.version_id=r.desired_version_id)
  AND ($3=` + routedGenerationSQL("r.organization", "r.corpus_id") + ` OR EXISTS(
   SELECT 1 FROM operations o WHERE o.organization=r.organization AND o.corpus_id=r.corpus_id
-   AND o.target_generation_id=$3 AND o.state NOT IN ('succeeded','failed','canceled'))))`
+   AND o.target_generation_id=$3 AND o.state NOT IN ('succeeded','failed','canceled'))))
+ ORDER BY k.version_id
+ ON CONFLICT(organization,version_id,generation_id) DO UPDATE SET data=EXCLUDED.data
+ WHERE projection_metadata.data IS DISTINCT FROM EXCLUDED.data OR NOT projection_metadata.compact_indexed
+    OR (EXCLUDED.filter_indexed AND NOT projection_metadata.filter_indexed)`
 
 // SaveProjectionMetadataBatch records the catalog metadata of several
-// Versions of one generation with one fenced writability read and one upsert.
-// A Version repeated in the batch keeps its last values, as sequential saves do.
+// Versions of one generation with one fenced, writability-guarded upsert sent
+// in the journal fence's exchange. Versions that are no longer writable are
+// skipped without error. A Version repeated in the batch keeps its last values,
+// as sequential saves do.
 func (s RecordStore) SaveProjectionMetadataBatch(ctx context.Context, org, generationID string, items []retrieval.VersionMetadata) error {
 	if len(items) == 0 {
 		return nil
 	}
 	ids := make([]string, 0, len(items))
-	data := map[string]string{}
+	position := map[string]int{}
+	values := make([]string, 0, len(items))
 	for _, item := range items {
 		raw, err := json.Marshal(item.Values)
 		if err != nil {
 			return err
 		}
-		if _, seen := data[item.VersionID]; !seen {
-			ids = append(ids, item.VersionID)
+		if i, seen := position[item.VersionID]; seen {
+			values[i] = string(raw)
+			continue
 		}
-		data[item.VersionID] = string(raw)
+		position[item.VersionID] = len(ids)
+		ids = append(ids, item.VersionID)
+		values = append(values, string(raw))
 	}
 	tx, err := database(ctx, s.Pool).Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	// Cancellation, version retirement and route cutover share this fence.
-	// A publish delayed in the external projection cannot revive SQL metadata
-	// for an abandoned generation after its purge has become terminal.
-	// Prepared ingestion publishes before materialization, so its accepted
-	// revision, rather than record_versions, supplies the reserved identity.
-	var writable []string
-	if err = readJournal(ctx, tx, org, projectionMetadataWritableSQL, []any{org, ids, generationID}, &writable); err != nil {
-		return err
-	}
-	if len(writable) == 0 {
-		return tx.Commit(ctx)
-	}
-	values := make([]string, len(writable))
-	for i, id := range writable {
-		values[i] = data[id]
-	}
-	// Each generation pins immutable mappings and Version input. Repeating a
-	// publish repeats exactly these values, including when a plugin adds vectors.
-	_, err = tx.Exec(ctx, `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
- SELECT $1,k.version_id,$2,k.data::jsonb FROM unnest($3::text[],$4::text[]) k(version_id,data) ORDER BY k.version_id
- ON CONFLICT(organization,version_id,generation_id) DO UPDATE SET data=EXCLUDED.data
- WHERE projection_metadata.data IS DISTINCT FROM EXCLUDED.data OR NOT projection_metadata.compact_indexed
-    OR (EXCLUDED.filter_indexed AND NOT projection_metadata.filter_indexed)`, org, generationID, writable, values)
-	if err != nil {
+	if err = execJournal(ctx, tx, org, projectionMetadataUpsertSQL, org, ids, generationID, values); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// execJournal sends the journal fence and one guarded write together, as
+// readJournal does for a read. The write is a separate statement, so it gets a
+// fresh snapshot after the lock has been acquired under READ COMMITTED.
+func execJournal(ctx context.Context, tx pgx.Tx, org, query string, args ...any) error {
+	if group := journalGroupOf(ctx); group != nil {
+		if !group.locked || group.organization != org {
+			return content.ErrInvalid
+		}
+		_, err := tx.Exec(ctx, query, args...)
+		return err
+	}
+	batch := journalBatch(org)
+	batch.Queue(query, args...)
+	return tx.SendBatch(ctx, batch).Close()
 }
 
 var _ retrieval.BatchMetadataWriter = RecordStore{}
