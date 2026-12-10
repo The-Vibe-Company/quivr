@@ -1,5 +1,6 @@
 """Standard-library ASGI gateway for the research transcription service."""
 
+import asyncio
 import hmac
 import json
 import math
@@ -299,6 +300,19 @@ def annotate_transcription(result, duration, turns):
     return dict(result, words=annotated, speakers=speakers, segments=segments)
 
 
+def _consume_outcome(task):
+    if not task.cancelled():
+        task.exception()
+
+
+async def cancel_task(task):
+    """Cancel a task and wait for it without raising its outcome."""
+    # Retrieve a late failure even if this coroutine is itself cancelled while waiting.
+    task.add_done_callback(_consume_outcome)
+    task.cancel()
+    await asyncio.wait((task,))
+
+
 def create_app(api_key, config, upstream, diarize_audio=None):
     """Build an ASGI app using a transport that returns (status, content_type, bytes)."""
     if not re.fullmatch(r'[!-~]+', api_key):
@@ -343,15 +357,22 @@ def create_app(api_key, config, upstream, diarize_audio=None):
                 if diarize and (not config.diarize_enabled or diarize_audio is None):
                     raise RequestError(503, 'Speaker diarization is unavailable')
                 content_type, upload = multipart_upload(fields, *audio)
-                audio_bytes = audio[2] if diarize else None
+                # Diarize on the GPU while vLLM transcribes; transcription errors still take precedence.
+                diarize_task = asyncio.create_task(diarize_audio(audio[2])) if diarize else None
                 del body, audio
-                status, _, response = await upstream(path, content_type, upload)
-                del upload
-                if status != 200:
-                    raise RequestError(status if 400 <= status < 500 else 502, 'Transcription server rejected the request')
+                try:
+                    status, _, response = await upstream(path, content_type, upload)
+                    del upload
+                    if status != 200:
+                        raise RequestError(status if 400 <= status < 500 else 502,
+                                           'Transcription server rejected the request')
+                    result = parse_transcription(response) if diarize else None
+                except BaseException:
+                    if diarize_task is not None:
+                        await cancel_task(diarize_task)
+                    raise
                 if diarize:
-                    result = parse_transcription(response)
-                    duration, turns = await diarize_audio(audio_bytes)
+                    duration, turns = await diarize_task
                     content_type = 'application/json'
                     response = json.dumps(annotate_transcription(result, duration, turns)).encode()
                 else:

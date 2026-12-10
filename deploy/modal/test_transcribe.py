@@ -175,9 +175,21 @@ class ImageTests(unittest.TestCase):
         )
         fake_cache_module.Nemotron3DiarizationSpeakerCache = MagicMock(return_value='initial-cache')
 
-        class FakeBatch(dict):
-            def to(self, device, dtype=None):
-                return {'chunk': self['chunk'], 'device': device, 'dtype': dtype}
+        transfers = []
+
+        class FakeInput:
+            def __init__(self, value, floating, pinned=False):
+                self.value, self.floating, self.pinned = value, floating, pinned
+
+            def pin_memory(self):
+                return FakeInput(self.value, self.floating, pinned=True)
+
+            def is_floating_point(self):
+                return self.floating
+
+            def to(self, device, dtype=None, non_blocking=False):
+                transfers.append((self.floating, self.pinned, device, dtype, non_blocking))
+                return self.value
 
         chunk_outputs = [
             types.SimpleNamespace(logits=FakeTensor([1.0, 2.0]), speaker_cache='cache-1'),
@@ -186,8 +198,9 @@ class ImageTests(unittest.TestCase):
         ]
         seen_caches = []
 
-        def fake_network(*, chunk, device, dtype, speaker_cache):
-            self.assertEqual((device, dtype), ('cuda', 'bfloat16'))
+        def fake_network(*, chunk, lengths, note, speaker_cache):
+            self.assertTrue(diarizer.lock.locked())
+            self.assertEqual(lengths, chunk)
             seen_caches.append(speaker_cache)
             return chunk_outputs[len(seen_caches) - 1]
 
@@ -203,7 +216,15 @@ class ImageTests(unittest.TestCase):
         processor.num_mel_frames_per_step = 2
         processor.num_samples_per_audio_chunk = 320
         processor.audio_chunk_start.side_effect = lambda frame: frame * 160
-        processor.side_effect = lambda samples, **kwargs: FakeBatch(chunk=len(samples))
+        extracted_chunks = []
+
+        def fake_features(samples, **kwargs):
+            self.assertFalse(diarizer.lock.locked())
+            extracted_chunks.append((len(samples), kwargs['is_first_audio_chunk'], kwargs['is_last_audio_chunk']))
+            return {'chunk': FakeInput(len(samples), True), 'lengths': FakeInput(len(samples), False),
+                    'note': 'not-a-tensor'}
+
+        processor.side_effect = fake_features
         extracted_inputs = []
 
         def fake_extract(tensor):
@@ -238,6 +259,116 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(len(extracted_inputs), 1)
         self.assertEqual((extracted_inputs[0].device, extracted_inputs[0].dtype), ('cpu', 'float32'))
         self.assertEqual(extracted_inputs[0].values, [1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertEqual(extracted_chunks, [(320, True, False), (320, False, False), (320, False, True)])
+        self.assertEqual(transfers, [
+            (True, True, 'cuda', 'bfloat16', True), (False, True, 'cuda', None, True),
+        ] * 3)
+        self.assertFalse(diarizer.lock.locked())
+
+    def test_diarizer_stops_between_chunks_once_cancelled(self):
+        module, _ = load_deployment({})
+        diarizer_class = module['NemotronDiarizer']
+        diarizer = diarizer_class.__new__(diarizer_class)
+        diarizer.lock = threading.Lock()
+        cancelled = threading.Event()
+        calls = []
+
+        def fake_network(**kwargs):
+            calls.append(kwargs)
+            cancelled.set()
+            return types.SimpleNamespace(logits='logits', speaker_cache='cache')
+
+        fake_network.device = 'cuda'
+        fake_network.dtype = 'bfloat16'
+        fake_network.config = types.SimpleNamespace(streaming_config='cfg', fifo_length=8,
+                                                    speaker_cache_update_period=4)
+        processor = MagicMock()
+        processor.feature_extractor.hop_length = 160
+        processor.num_samples_first_audio_chunk = 320
+        processor.num_mel_frames_per_step = 2
+        processor.num_samples_per_audio_chunk = 320
+        processor.audio_chunk_start.side_effect = lambda frame: frame * 160
+        processor.side_effect = lambda samples, **kwargs: {}
+        diarizer.processor = processor
+        diarizer.network = fake_network
+
+        fake_torch = types.ModuleType('torch')
+        fake_torch.inference_mode = contextlib.nullcontext
+        fake_torch.cat = MagicMock()
+        name = 'transformers.models.nemotron3_diarization.modeling_nemotron3_diarization'
+        fake_cache_module = types.ModuleType(name)
+        fake_cache_module.Nemotron3DiarizationSpeakerCache = MagicMock()
+        with (patch.dict(sys.modules, {
+                  'torch': fake_torch, 'transformers': types.ModuleType('transformers'),
+                  'transformers.models': types.ModuleType('transformers.models'),
+                  'transformers.models.nemotron3_diarization': types.ModuleType(
+                      'transformers.models.nemotron3_diarization'),
+                  name: fake_cache_module}),
+              patch.dict(diarizer_class.__call__.__globals__, {'decode_audio': lambda _: [0.0] * 960}),
+              self.assertRaises(module['DiarizationCancelled'])):
+            diarizer(b'audio', cancelled)
+        self.assertEqual(len(calls), 1)
+        fake_torch.cat.assert_not_called()
+        processor.extract_speaker_dict.assert_not_called()
+        self.assertFalse(diarizer.lock.locked())
+
+    def test_transfer_inputs_pins_only_for_cuda(self):
+        module, _ = load_deployment({})
+        calls = []
+
+        class FakeTensor:
+            def __init__(self, pinned=False):
+                self.pinned = pinned
+
+            def pin_memory(self):
+                return FakeTensor(pinned=True)
+
+            def is_floating_point(self):
+                return True
+
+            def to(self, device, dtype=None, non_blocking=False):
+                calls.append((self.pinned, device, dtype, non_blocking))
+                return 'moved'
+
+        for device, pinned in (('cpu', False), (types.SimpleNamespace(type='cuda'), True)):
+            with self.subTest(device=device):
+                calls.clear()
+                moved = module['transfer_inputs']({'x': FakeTensor(), 'y': [1]}, device, 'bf16')
+                self.assertEqual(moved, {'x': 'moved', 'y': [1]})
+                self.assertEqual(calls, [(pinned, device, 'bf16', True)])
+
+    def test_diarize_audio_signals_worker_thread_on_cancellation(self):
+        module, _ = load_deployment({})
+        transcribe = module['Transcribe']()
+        started, release = threading.Event(), threading.Event()
+        seen = []
+
+        def diarizer(audio, cancelled):
+            seen.append(cancelled)
+            started.set()
+            release.wait(5)
+            return cancelled.is_set()
+
+        transcribe.diarizer = diarizer
+        transcribe.server = MagicMock()
+        captured = {}
+
+        def fake_create_app(api_key, config, upstream, diarize_audio):
+            captured['diarize'] = diarize_audio
+
+        async def scenario():
+            task = asyncio.create_task(captured['diarize'](b'audio'))
+            await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(seen[0].is_set())
+            release.set()
+
+        with (patch.dict(os.environ, {'INFERENCE_API_KEY': 'example-key'}),
+              patch.object(transcribe.web.__globals__['core'], 'create_app', fake_create_app)):
+            transcribe.web()
+        asyncio.run(scenario())
 
 
 class RequestVLLMTests(unittest.TestCase):
@@ -678,6 +809,98 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(sent, {'model': self.config.model, 'response_format': 'verbose_json',
                                 'timestamp_granularities[]': 'word', 'temperature': '0', 'language': 'en'})
         self.diarize.assert_awaited_once_with(audio)
+
+    def test_diarize_overlaps_transcription(self):
+        mime, body = upload(fields=(('diarize', 'true'),))
+        diarizing = asyncio.Event()
+        order = []
+
+        async def upstream(path, content_type, upload_body):
+            order.append('transcribe')
+            # Deadlocks (and times out) unless diarization started before transcription returned.
+            await asyncio.wait_for(diarizing.wait(), 5)
+            order.append('transcribed')
+            return 200, 'application/json', b'{"text":"Hi","words":[{"word":"Hi","start":0.0,"end":0.5}]}'
+
+        async def diarize(audio):
+            order.append('diarize')
+            diarizing.set()
+            return 1.0, [(0.0, 1.0, 2)]
+
+        app = core.create_app('example-key', self.config, upstream, diarize)
+        status, _, data = request(app, headers={b'content-type': mime}, chunks=(body,))
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)['speakers'], ['speaker_2'])
+        self.assertEqual(order, ['transcribe', 'diarize', 'transcribed'])
+
+    def test_transcription_errors_cancel_diarization_and_keep_precedence(self):
+        mime, body = upload(fields=(('diarize', 'true'),))
+        failures = (
+            ('status-4xx', lambda: (422, 'application/json', b'{}'), 422),
+            ('status-5xx', lambda: (500, 'application/json', b'{}'), 502),
+            ('os-error', ConnectionResetError, 502),
+            ('invalid-json', lambda: (200, 'text/html', b'<html>'), 502),
+        )
+        for diarize_mode in ('pending', 'failed'):
+            for name, outcome, expected in failures:
+                with self.subTest(diarize=diarize_mode, failure=name):
+                    state = {}
+
+                    async def diarize(audio):
+                        state['started'] = True
+                        if diarize_mode == 'failed':
+                            raise core.RequestError(400, 'Audio could not be decoded for speaker diarization')
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            state['cancelled'] = True
+                            raise
+
+                    async def upstream(path, content_type, upload_body):
+                        await asyncio.sleep(0)
+                        if isinstance(outcome, type):
+                            raise outcome
+                        return outcome()
+
+                    async def run():
+                        output = []
+                        messages = [{'type': 'http.request', 'body': body, 'more_body': False}]
+
+                        async def receive():
+                            return messages.pop(0)
+
+                        async def send(message):
+                            output.append(message)
+
+                        app = core.create_app('example-key', self.config, upstream, diarize)
+                        await app({'type': 'http', 'path': core.TRANSCRIPTIONS, 'method': 'POST', 'headers': [
+                            (b'authorization', b'Bearer example-key'), (b'content-type', mime),
+                        ]}, receive, send)
+                        leaked = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+                        return output, leaked
+
+                    loop = asyncio.new_event_loop()
+                    unhandled = []
+                    loop.set_exception_handler(lambda _, context: unhandled.append(context))
+                    try:
+                        output, leaked = loop.run_until_complete(run())
+                    finally:
+                        loop.close()
+                    self.assertEqual(leaked, [])
+                    self.assertEqual(unhandled, [])
+                    self.assertTrue(state['started'])
+                    self.assertEqual(state.get('cancelled', False), diarize_mode == 'pending')
+                    self.assertEqual(output[0]['status'], expected)
+                    message = json.loads(output[1]['body'])['error']['message']
+                    self.assertNotIn('diarization', message)
+
+    def test_diarization_error_surfaces_after_successful_transcription(self):
+        mime, body = upload(fields=(('diarize', 'true'),))
+        self.upstream.return_value = (200, 'application/json', b'{"text":""}')
+        self.diarize.side_effect = core.RequestError(413, 'Decoded audio exceeds the duration limit')
+        status, _, data = request(self.app, headers={b'content-type': mime}, chunks=(body,))
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(data)['error']['message'], 'Decoded audio exceeds the duration limit')
 
     def test_diarize_shorthand_returns_empty_lists_on_silence(self):
         mime, body = upload(fields=(('diarize', '1'),))

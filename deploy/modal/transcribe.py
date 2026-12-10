@@ -155,7 +155,7 @@ class NemotronDiarizer:
         ).to('cuda').eval()
         self.lock = threading.Lock()
 
-    def __call__(self, upload):
+    def __call__(self, upload, cancelled=None):
         audio = decode_audio(upload)
         duration = len(audio) / SAMPLE_RATE
         processor, network = self.processor, self.network
@@ -169,30 +169,66 @@ class NemotronDiarizer:
         )
 
         config = network.config
-        with self.lock, torch.inference_mode():
+        device, dtype = network.device, network.dtype
+        logits = []
+        with torch.inference_mode():
             cache = Nemotron3DiarizationSpeakerCache(
                 config.streaming_config,
                 fifo_length=config.fifo_length,
                 speaker_cache_update_period=config.speaker_cache_update_period,
             )
-            logits = []
-            frame, start, end = 0, 0, processor.num_samples_first_audio_chunk
-            while True:
-                last = end >= len(audio)
-                inputs = processor(
-                    audio[start:end], sampling_rate=SAMPLE_RATE, is_streaming=True,
-                    is_first_audio_chunk=frame == 0, is_last_audio_chunk=last, return_tensors='pt',
-                )
-                output = network(**inputs.to(network.device, dtype=network.dtype), speaker_cache=cache)
+            # Mel extraction and host-to-device copies run outside the lock, overlapping
+            # queued GPU work and the other concurrent input's forward passes.
+            for features in diarization_chunks(processor, audio):
+                if cancelled is not None and cancelled.is_set():
+                    raise DiarizationCancelled
+                inputs = transfer_inputs(features, device, dtype)
+                with self.lock:
+                    output = network(**inputs, speaker_cache=cache)
+                    cache = output.speaker_cache
                 logits.append(output.logits)
-                cache = output.speaker_cache
-                if last:
-                    break
-                frame += processor.num_mel_frames_per_step
-                start = processor.audio_chunk_start(frame)
-                end = start + processor.num_samples_per_audio_chunk
-            rows = processor.extract_speaker_dict(torch.cat(logits, dim=1).float().cpu())[0]
+            # One device-to-host sync for the whole clip.
+            merged = torch.cat(logits, dim=1).float().cpu()
+        rows = processor.extract_speaker_dict(merged)[0]
         return duration, [(row['Start'], row['End'], row['Speaker']) for row in rows]
+
+
+class DiarizationCancelled(Exception):
+    """Raised in the diarizer thread after the request stopped waiting for it."""
+
+
+def diarization_chunks(processor, audio):
+    """Yield CPU mel features for each streaming chunk of the clip."""
+    frame, start, end = 0, 0, processor.num_samples_first_audio_chunk
+    while True:
+        last = end >= len(audio)
+        yield processor(
+            audio[start:end], sampling_rate=SAMPLE_RATE, is_streaming=True,
+            is_first_audio_chunk=frame == 0, is_last_audio_chunk=last, return_tensors='pt',
+        )
+        if last:
+            return
+        frame += processor.num_mel_frames_per_step
+        start = processor.audio_chunk_start(frame)
+        end = start + processor.num_samples_per_audio_chunk
+
+
+def transfer_inputs(features, device, dtype):
+    """Copy tensor features to the device, casting floating ones to the model dtype.
+
+    CUDA copies come from pinned host memory so they can run asynchronously.
+    """
+    pin = getattr(device, 'type', device) == 'cuda'
+    inputs = {}
+    for name, value in features.items():
+        if callable(getattr(value, 'to', None)):
+            if pin and callable(getattr(value, 'pin_memory', None)):
+                value = value.pin_memory()
+            floating = getattr(value, 'is_floating_point', None)
+            cast = dtype if callable(floating) and floating() else None
+            value = value.to(device, dtype=cast, non_blocking=True)
+        inputs[name] = value
+    return inputs
 
 
 def _close_quietly(connection):
@@ -381,7 +417,13 @@ class Transcribe:
             return status, mime, payload
 
         async def diarize_audio(audio):
-            return await asyncio.to_thread(self.diarizer, audio)
+            # A cancelled await cannot stop the worker thread, so signal it to stop between chunks.
+            cancelled = threading.Event()
+            try:
+                return await asyncio.to_thread(self.diarizer, audio, cancelled)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
 
         return core.create_app(os.environ['INFERENCE_API_KEY'], CONFIG, upstream,
                                diarize_audio if self.diarizer is not None else None)
