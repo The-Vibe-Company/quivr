@@ -163,12 +163,24 @@ func (r retriever) callRerankerSharded(ctx context.Context, cfg configuration, q
 	if firstErr != nil {
 		return rerankScores{}, firstErr
 	}
-	out := rerankScores{Prob: make([]float64, len(docs)), Raw: make([]float64, len(docs))}
+	hasRaw := false
+	for s := range n {
+		if results[s].Raw != nil {
+			hasRaw = true
+			break
+		}
+	}
+	out := rerankScores{Prob: make([]float64, len(docs))}
+	if hasRaw {
+		out.Raw = make([]float64, len(docs))
+	}
 	for s := range n {
 		for j := range results[s].Prob {
 			idx := s + j*n
 			out.Prob[idx] = results[s].Prob[j]
-			out.Raw[idx] = results[s].rawAt(j)
+			if hasRaw {
+				out.Raw[idx] = results[s].rawAt(j)
+			}
 		}
 	}
 	return out, nil
@@ -345,13 +357,13 @@ func (r retriever) scoreProgressive(
 		res.requests += shardedRequests(cfg.RerankParallelRequests, sent)
 		return cfg.scoresOf(rs), err
 	}
-	headDocs := make([]string, depth)
-	for i, b := range bundles[:depth] {
-		headDocs[i] = opts.rerankDoc(b, maxDocChars, false)
-	}
 	if probeN > 0 {
+		probeDocs := make([]string, probeN)
+		for i, b := range bundles[:probeN] {
+			probeDocs[i] = opts.rerankDoc(b, maxDocChars, false)
+		}
 		var err error
-		res.scores, err = score(headDocs[:probeN])
+		res.scores, err = score(probeDocs)
 		if err != nil {
 			return res, err
 		}
@@ -359,12 +371,16 @@ func (r retriever) scoreProgressive(
 
 	res.head, res.tail = bundles[:depth], bundles[depth:]
 	res.bs, res.tailOffset, res.bandN, res.bandGated = recallBandWindow(cascadeTierFull, cfg, req.Limit, depth, bandTailLen(res.tail))
-	extension := headDocs[probeN:]
+	extHeadN := depth - probeN
+	if extHeadN+res.bandN == 0 {
+		return res, nil
+	}
+	extension := make([]string, 0, extHeadN+res.bandN)
+	for _, b := range bundles[probeN:depth] {
+		extension = append(extension, opts.rerankDoc(b, maxDocChars, false))
+	}
 	for _, b := range res.tail[res.tailOffset : res.tailOffset+res.bandN] {
 		extension = append(extension, opts.rerankDoc(b, cfg.RerankBandMaxChars, true))
-	}
-	if len(extension) == 0 {
-		return res, nil
 	}
 	scores, err := score(extension)
 	if err == nil {

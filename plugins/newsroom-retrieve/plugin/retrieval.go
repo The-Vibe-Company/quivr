@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -142,6 +143,11 @@ type configuration struct {
 
 	// Pre-rerank near-duplicate folding (opt-in: 0 disables it).
 	NearDupJaccard float64 `json:"near_dup_jaccard"`
+
+	// Track explicit caller overrides so default-profile K scaling never
+	// shrinks an operator-specified dense_k or lexical_k.
+	denseKExplicit   bool
+	lexicalKExplicit bool
 }
 
 // fusionSpec returns the Stage-1 normalization parameters for a leg whose
@@ -298,6 +304,16 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", err.Error())
+		}
+		if bytes.Contains(raw, []byte("dense_k")) || bytes.Contains(raw, []byte("lexical_k")) || bytes.Contains(raw, []byte(`\u`)) {
+			var explicit struct {
+				DenseK   *int `json:"dense_k"`
+				LexicalK *int `json:"lexical_k"`
+			}
+			if err := json.Unmarshal(raw, &explicit); err == nil {
+				cfg.denseKExplicit = explicit.DenseK != nil
+				cfg.lexicalKExplicit = explicit.LexicalK != nil
+			}
 		}
 	}
 	if cfg.CacheMaxEntries < 1 || cfg.CacheMaxEntries > maxCacheMaxEntries ||
@@ -644,11 +660,11 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 	if mode == "" {
 		mode = "hybrid"
 	}
-	// Fast text-query depths already account for the page limit.
+	// Fast text-query depths already account for the page limit; non-reranked
+	// default queries scale un-overridden depths proportionally with req.Limit.
 	lexK, denseK := cfg.LexicalK, cfg.DenseK
 	if req.Profile != "fast" {
-		lexK = clampK(lexK, req.Limit)
-		denseK = clampK(denseK, req.Limit)
+		denseK, lexK = scaleDefaultRound1K(req, cfg)
 	}
 	includeLead := cfg.includeLead()
 
@@ -801,6 +817,42 @@ func buildRound1Requests(req *quivrplugin.SearchRequest, cfg configuration) ([]q
 		reqs[i] = s.Req
 	}
 	return reqs, nil
+}
+
+const (
+	defaultProfileDenseMultiplier   = 3
+	defaultProfileDenseFloor        = 40
+	defaultProfileLexicalMultiplier = 2
+	defaultProfileLexicalFloor      = 30
+)
+
+// scaleDefaultRound1K returns Round-1 dense and lexical candidate counts for
+// non-fast profiles. For the non-reranked default profile with a positive page
+// limit, un-overridden dense_k/lexical_k scale proportionally with req.Limit
+// (floored at 40/30 and bounded by clampK) to avoid over-fetching 160-320
+// hydrated candidates for small pages. Deep/reranked queries, unbounded limits,
+// large pages, and explicit dense_k/lexical_k overrides preserve full depth.
+func scaleDefaultRound1K(req *quivrplugin.SearchRequest, cfg configuration) (denseK, lexK int) {
+	limit := 0
+	if req != nil {
+		limit = req.Limit
+	}
+	denseK = clampK(cfg.DenseK, limit)
+	lexK = clampK(cfg.LexicalK, limit)
+	if req == nil || limit <= 0 || (req.Profile != "" && req.Profile != "default") {
+		return denseK, lexK
+	}
+	if !cfg.denseKExplicit {
+		if scaled := max(defaultProfileDenseFloor, defaultProfileDenseMultiplier*limit); scaled < denseK {
+			denseK = scaled
+		}
+	}
+	if !cfg.lexicalKExplicit {
+		if scaled := max(defaultProfileLexicalFloor, defaultProfileLexicalMultiplier*limit); scaled < lexK {
+			lexK = scaled
+		}
+	}
+	return denseK, lexK
 }
 
 func clampK(configured, limit int) int {
@@ -1396,9 +1448,13 @@ func (r retriever) applyTextRerank(
 	callCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
-	preRerank := make(map[*recordBundle]float64, len(bundles))
-	for _, b := range bundles {
-		preRerank[b] = b.FinalScore
+	var preRerank map[*recordBundle]float64
+	if bandN > 0 || (tier == cascadeTierFull && cfg.RerankDepthPolicy != depthPolicyFixed &&
+		cfg.RerankBandEnd > 0 && (req.Limit <= 0 || cfg.RerankBandStart <= 0 || req.Limit > cfg.RerankBandStart)) {
+		preRerank = make(map[*recordBundle]float64, len(bundles))
+		for _, b := range bundles {
+			preRerank[b] = b.FinalScore
+		}
 	}
 
 	opts := newSurrogateOpts(cfg, req.Query.Text)
