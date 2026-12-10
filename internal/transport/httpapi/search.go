@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -122,7 +123,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 		(err != nil && !overload) ||
 		(err == nil && (result.Usage == nil || result.Usage.Rounds == 0))
 	var targetLatency time.Duration
-	if result.Usage != nil && result.Usage.Objective > 0 && !result.Usage.DefaultProfile {
+	if result.Usage != nil && result.Usage.Objective > 0 {
 		targetLatency = result.Usage.Objective
 	}
 	lease.ReleaseWithTarget(overload, skipObserve, targetLatency)
@@ -163,31 +164,107 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 	send(w, 200, response)
 }
 
-// Override the generated JSON fields at the response boundary so common
-// metadata can be encoded directly while the other fields follow the API types.
+type searchResponseExcerpt struct {
+	CoordinateSystem transport.SearchHitSourceExcerptsCoordinateSystem `json:"coordinate_system"`
+	End              int                                               `json:"end"`
+	PartKey          string                                            `json:"part_key"`
+	Start            int                                               `json:"start"`
+	Text             string                                            `json:"text"`
+}
+
+// Override the generated hit struct at the response boundary so common
+// metadata is emitted directly as json.RawMessage and optional scalar/slice
+// fields avoid per-hit heap pointer allocations and embedded-field duplication
+// while preserving byte-identical JSON keys and semantics.
 type searchResponse struct {
 	transport.SearchResponse
 	Items []searchResponseHit `json:"items"`
 }
 
 type searchResponseHit struct {
-	transport.SearchHit
-	CommonMetadata json.RawMessage `json:"common_metadata,omitempty"`
+	AcceptedAt             *time.Time                   `json:"accepted_at,omitempty"`
+	Availability           transport.Availability       `json:"availability"`
+	CommonMetadata         json.RawMessage              `json:"common_metadata,omitempty"`
+	EmbeddingArtifactId    string                       `json:"embedding_artifact_id,omitempty"`
+	Excerpt                transport.SearchExcerpt      `json:"excerpt"`
+	Explanation            string                       `json:"explanation,omitempty"`
+	Media                  *transport.SearchHitMedia    `json:"media,omitempty"`
+	Modality               transport.Modality           `json:"modality,omitempty"`
+	PartKey                string                       `json:"part_key"`
+	PassageText            string                       `json:"passage_text,omitempty"`
+	ProjectionGenerationId string                       `json:"projection_generation_id"`
+	Rank                   int                          `json:"rank"`
+	RecordId               string                       `json:"record_id"`
+	Region                 *transport.ImageRegion       `json:"region,omitempty"`
+	SegmentId              string                       `json:"segment_id"`
+	SegmentationId         string                       `json:"segmentation_id"`
+	Source                 *transport.SourceIdentity    `json:"source,omitempty"`
+	SourceExcerpts         []searchResponseExcerpt      `json:"source_excerpts,omitempty"`
+	Temporal               *transport.SearchHitTemporal `json:"temporal,omitempty"`
+	Title                  string                       `json:"title,omitempty"`
+	VectorSpaceId          string                       `json:"vector_space_id,omitempty"`
+	VersionId              string                       `json:"version_id"`
 }
 
 func searchHitsToTransport(hits []retrieval.Hit) []searchResponseHit {
 	items := make([]searchResponseHit, len(hits))
-	for i, h := range hits {
-		hit := transport.SearchHit{EmbeddingArtifactId: optionalString(h.EmbeddingID), VectorSpaceId: optionalString(h.SpaceID), RecordId: h.RecordID, VersionId: h.VersionID, PartKey: h.Segment.PartKey, SegmentId: h.Segment.ID, SegmentationId: h.SegmentationID, ProjectionGenerationId: h.GenerationID, Rank: i + 1, Excerpt: transport.SearchExcerpt{Text: h.Segment.AnchorText(), Start: h.Segment.Start, End: h.Segment.End, CoordinateSystem: "unicode_codepoint"}, Availability: availabilityToTransport(h.Availability), Explanation: optionalString(h.Explanation)}
+	var sourceCount, acceptedCount, excerptCount int
+	for i := range hits {
+		h := &hits[i]
 		if h.CorpusID != "" {
-			source := sourceToTransport(content.Source{CorpusID: h.CorpusID, Namespace: h.Namespace, RecordKey: h.RecordKey})
-			hit.Source = &source
+			sourceCount++
 		}
 		if !h.AcceptedAt.IsZero() {
-			acceptedAt := h.AcceptedAt.UTC()
-			hit.AcceptedAt = &acceptedAt
+			acceptedCount++
 		}
-		hit.Title = optionalString(h.Title)
+		excerptCount += len(h.Segment.SourceExcerpts)
+	}
+	var sources []transport.SourceIdentity
+	if sourceCount > 0 {
+		sources = make([]transport.SourceIdentity, sourceCount)
+	}
+	var accepted []time.Time
+	if acceptedCount > 0 {
+		accepted = make([]time.Time, acceptedCount)
+	}
+	var excerpts []searchResponseExcerpt
+	if excerptCount > 0 {
+		excerpts = make([]searchResponseExcerpt, excerptCount)
+	}
+	var si, ai, ei int
+	for i := range hits {
+		h := &hits[i]
+		item := &items[i]
+		item.RecordId = h.RecordID
+		item.VersionId = h.VersionID
+		item.PartKey = h.Segment.PartKey
+		item.SegmentId = h.Segment.ID
+		item.SegmentationId = h.SegmentationID
+		item.ProjectionGenerationId = h.GenerationID
+		item.Rank = i + 1
+		item.Excerpt = transport.SearchExcerpt{
+			Text:             h.Segment.AnchorText(),
+			Start:            h.Segment.Start,
+			End:              h.Segment.End,
+			CoordinateSystem: "unicode_codepoint",
+		}
+		item.Availability = availabilityToTransport(h.Availability)
+		item.EmbeddingArtifactId = h.EmbeddingID
+		item.VectorSpaceId = h.SpaceID
+		item.Explanation = h.Explanation
+		item.Title = h.Title
+		item.Modality = transport.Modality(h.Segment.Derivation.InferredModality())
+		item.CommonMetadata = searchCommonMetadata(h.CommonMetadata)
+		if h.CorpusID != "" {
+			sources[si] = sourceToTransport(content.Source{CorpusID: h.CorpusID, Namespace: h.Namespace, RecordKey: h.RecordKey})
+			item.Source = &sources[si]
+			si++
+		}
+		if !h.AcceptedAt.IsZero() {
+			accepted[ai] = h.AcceptedAt.UTC()
+			item.AcceptedAt = &accepted[ai]
+			ai++
+		}
 		if h.Segment.Derivation.Region != nil {
 			r := h.Segment.Derivation.Region
 			region := transport.ImageRegion{
@@ -206,49 +283,87 @@ func searchHitsToTransport(hits []retrieval.Hit) []searchResponseHit {
 				ht := r.ImageHeight
 				region.ImageHeight = &ht
 			}
-			hit.Region = &region
+			item.Region = &region
 		}
-		modality := transport.Modality(h.Segment.Derivation.InferredModality())
-		hit.Modality = &modality
 		if temporal := h.Segment.Derivation.Temporal; temporal.Valid() {
-			hit.Temporal = &transport.SearchHitTemporal{
+			item.Temporal = &transport.SearchHitTemporal{
 				Unit: transport.SearchHitTemporalUnit(temporal.Unit), StartMs: temporal.StartMS, EndMs: temporal.EndMS,
 			}
 		}
 		if m := h.Media; m != nil {
-			hit.Media = mediaToTransport(h.RecordID, h.VersionID, *m)
+			item.Media = mediaToTransport(h.RecordID, h.VersionID, *m)
 		}
-		if len(h.Segment.SourceExcerpts) > 0 {
-			hit.PassageText = optionalString(h.Segment.Text)
-			type excerpt = struct {
-				CoordinateSystem transport.SearchHitSourceExcerptsCoordinateSystem `json:"coordinate_system"`
-				End              int                                               `json:"end"`
-				PartKey          string                                            `json:"part_key"`
-				Start            int                                               `json:"start"`
-				Text             string                                            `json:"text"`
+		if n := len(h.Segment.SourceExcerpts); n > 0 {
+			item.PassageText = h.Segment.Text
+			start := ei
+			for _, source := range h.Segment.SourceExcerpts {
+				excerpts[ei] = searchResponseExcerpt{
+					CoordinateSystem: "unicode_codepoint",
+					End:              source.End,
+					PartKey:          source.PartKey,
+					Start:            source.Start,
+					Text:             source.Text,
+				}
+				ei++
 			}
-			excerpts := make([]excerpt, len(h.Segment.SourceExcerpts))
-			for j, source := range h.Segment.SourceExcerpts {
-				excerpts[j] = excerpt{"unicode_codepoint", source.End, source.PartKey, source.Start, source.Text}
-			}
-			hit.SourceExcerpts = &excerpts
+			item.SourceExcerpts = excerpts[start:ei]
 		}
-		items[i] = searchResponseHit{SearchHit: hit, CommonMetadata: searchCommonMetadata(h.CommonMetadata)}
 	}
 	return items
 }
 
 func searchCommonMetadata(raw json.RawMessage) json.RawMessage {
-	raw = bytes.TrimLeft(raw, " \t\r\n")
-	if len(raw) == 0 || raw[0] != '{' {
+	// Trim leading RFC 8259 JSON whitespace only; leading non-JSON Unicode
+	// whitespace was rejected by json.NewDecoder and must remain rejected.
+	start := 0
+	for start < len(raw) {
+		switch raw[start] {
+		case ' ', '\t', '\r', '\n':
+			start++
+		default:
+			goto trimmedLeft
+		}
+	}
+	return nil
+trimmedLeft:
+	raw = raw[start:]
+	if len(raw) <= 2 || raw[0] != '{' {
 		return nil
 	}
-	// The former decoder allowed Unicode whitespace after the object.
-	raw = bytes.TrimSpace(raw)
-	if len(raw) <= 2 || !json.Valid(raw) || len(bytes.TrimSpace(raw[1:len(raw)-1])) == 0 {
+	// Trim trailing RFC 8259 whitespace on the ASCII fast path, and only check
+	// trailing Unicode whitespace when non-ASCII bytes follow the closing brace
+	// (matching the former decoder's trailing-space tolerance).
+	end := len(raw)
+	for end > 0 {
+		switch raw[end-1] {
+		case ' ', '\t', '\r', '\n':
+			end--
+		default:
+			goto trimmedRight
+		}
+	}
+	return nil
+trimmedRight:
+	raw = raw[:end]
+	if len(raw) <= 2 {
 		return nil
 	}
-	if utf8.Valid(raw) && !bytes.Contains(raw, []byte(`\ud`)) && !bytes.Contains(raw, []byte(`\uD`)) {
+	if raw[len(raw)-1] != '}' {
+		if raw[len(raw)-1] < utf8.RuneSelf {
+			return nil
+		}
+		raw = bytes.TrimRightFunc(raw, unicode.IsSpace)
+		if len(raw) <= 2 || raw[len(raw)-1] != '}' {
+			return nil
+		}
+	}
+
+	s := commonMetadataScanner{data: raw}
+	nonEmpty, ok := s.scanRootObject()
+	if !ok || !nonEmpty || s.pos != len(raw) {
+		return nil
+	}
+	if !s.needsNormalize {
 		return raw
 	}
 
@@ -265,6 +380,280 @@ func searchCommonMetadata(raw json.RawMessage) json.RawMessage {
 		return nil
 	}
 	return normalized
+}
+
+type commonMetadataScanner struct {
+	data           []byte
+	pos            int
+	depth          int
+	needsNormalize bool
+}
+
+func (s *commonMetadataScanner) skipWS() {
+	d := s.data
+	i := s.pos
+	for i < len(d) {
+		switch d[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			s.pos = i
+			return
+		}
+	}
+	s.pos = i
+}
+
+// scanRootObject validates a root RFC 8259 JSON object in one pass, returning
+// whether it has at least one member and is syntactically valid. While scanning
+// strings it checks UTF-8 validity and UTF-16 surrogate escapes (\ud / \uD) so
+// pre-validated metadata avoids extra passes and intermediate map allocations.
+func (s *commonMetadataScanner) scanRootObject() (nonEmpty bool, ok bool) {
+	d := s.data
+	if s.pos >= len(d) || d[s.pos] != '{' {
+		return false, false
+	}
+	s.pos++
+	s.depth = 1
+	s.skipWS()
+	if s.pos >= len(d) {
+		return false, false
+	}
+	if d[s.pos] == '}' {
+		s.pos++
+		s.depth = 0
+		return false, true
+	}
+	for {
+		if !s.scanString() {
+			return false, false
+		}
+		s.skipWS()
+		if s.pos >= len(d) || d[s.pos] != ':' {
+			return false, false
+		}
+		s.pos++
+		s.skipWS()
+		if !s.scanValue() {
+			return false, false
+		}
+		s.skipWS()
+		if s.pos >= len(d) {
+			return false, false
+		}
+		switch d[s.pos] {
+		case ',':
+			s.pos++
+			s.skipWS()
+		case '}':
+			s.pos++
+			s.depth = 0
+			return true, true
+		default:
+			return false, false
+		}
+	}
+}
+
+func (s *commonMetadataScanner) scanString() bool {
+	d := s.data
+	i := s.pos
+	if i >= len(d) || d[i] != '"' {
+		return false
+	}
+	i++
+	for i < len(d) {
+		c := d[i]
+		if c == '"' {
+			s.pos = i + 1
+			return true
+		}
+		if c == '\\' {
+			i++
+			if i >= len(d) {
+				return false
+			}
+			switch d[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= len(d) {
+					return false
+				}
+				if d[i+1] == 'd' || d[i+1] == 'D' {
+					s.needsNormalize = true
+				}
+				if !isHexDigit(d[i+1]) || !isHexDigit(d[i+2]) || !isHexDigit(d[i+3]) || !isHexDigit(d[i+4]) {
+					return false
+				}
+				i += 5
+			default:
+				return false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return false
+		}
+		if c < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(d[i:])
+		if r == utf8.RuneError && size == 1 {
+			s.needsNormalize = true
+		}
+		i += size
+	}
+	return false
+}
+
+func (s *commonMetadataScanner) scanValue() bool {
+	d := s.data
+	if s.pos >= len(d) {
+		return false
+	}
+	switch d[s.pos] {
+	case '"':
+		return s.scanString()
+	case '{':
+		s.depth++
+		if s.depth > maxJSONNestingDepth {
+			return false
+		}
+		s.pos++
+		s.skipWS()
+		if s.pos < len(d) && d[s.pos] == '}' {
+			s.pos++
+			s.depth--
+			return true
+		}
+		for {
+			if !s.scanString() {
+				return false
+			}
+			s.skipWS()
+			if s.pos >= len(d) || d[s.pos] != ':' {
+				return false
+			}
+			s.pos++
+			s.skipWS()
+			if !s.scanValue() {
+				return false
+			}
+			s.skipWS()
+			if s.pos >= len(d) {
+				return false
+			}
+			switch d[s.pos] {
+			case ',':
+				s.pos++
+				s.skipWS()
+			case '}':
+				s.pos++
+				s.depth--
+				return true
+			default:
+				return false
+			}
+		}
+	case '[':
+		s.depth++
+		if s.depth > maxJSONNestingDepth {
+			return false
+		}
+		s.pos++
+		s.skipWS()
+		if s.pos < len(d) && d[s.pos] == ']' {
+			s.pos++
+			s.depth--
+			return true
+		}
+		for {
+			if !s.scanValue() {
+				return false
+			}
+			s.skipWS()
+			if s.pos >= len(d) {
+				return false
+			}
+			switch d[s.pos] {
+			case ',':
+				s.pos++
+				s.skipWS()
+			case ']':
+				s.pos++
+				s.depth--
+				return true
+			default:
+				return false
+			}
+		}
+	case 't':
+		if s.pos+4 <= len(d) && d[s.pos+1] == 'r' && d[s.pos+2] == 'u' && d[s.pos+3] == 'e' {
+			s.pos += 4
+			return true
+		}
+		return false
+	case 'f':
+		if s.pos+5 <= len(d) && d[s.pos+1] == 'a' && d[s.pos+2] == 'l' && d[s.pos+3] == 's' && d[s.pos+4] == 'e' {
+			s.pos += 5
+			return true
+		}
+		return false
+	case 'n':
+		if s.pos+4 <= len(d) && d[s.pos+1] == 'u' && d[s.pos+2] == 'l' && d[s.pos+3] == 'l' {
+			s.pos += 4
+			return true
+		}
+		return false
+	default:
+		return s.scanNumber()
+	}
+}
+
+func (s *commonMetadataScanner) scanNumber() bool {
+	d := s.data
+	i := s.pos
+	if i < len(d) && d[i] == '-' {
+		i++
+	}
+	if i >= len(d) {
+		return false
+	}
+	if d[i] == '0' {
+		i++
+	} else if d[i] >= '1' && d[i] <= '9' {
+		i++
+		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < len(d) && d[i] == '.' {
+		i++
+		if i >= len(d) || d[i] < '0' || d[i] > '9' {
+			return false
+		}
+		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(d) && (d[i] == 'e' || d[i] == 'E') {
+		i++
+		if i < len(d) && (d[i] == '+' || d[i] == '-') {
+			i++
+		}
+		if i >= len(d) || d[i] < '0' || d[i] > '9' {
+			return false
+		}
+		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
+			i++
+		}
+	}
+	s.pos = i
+	return true
 }
 
 // mediaToTransport returns a hit's media without its storage locator; the
