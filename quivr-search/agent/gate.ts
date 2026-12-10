@@ -2,7 +2,7 @@
 // whose address carries data out (`![x](https://host/?d=…)`), or raw HTML. The answer
 // is plain Markdown for the demo's renderer: images and raw tags are removed here, as
 // the answer streams, whatever the renderer later does. Partial tokens are held back.
-import { ClaimGrounder } from "./grounding.ts";
+import { CitedClaims } from "./claims.ts";
 
 const IMAGE_FULL = /^!\[[^\]\n]{0,300}\]\([^)\n]{0,1000}\)/u;
 const IMAGE_PREFIX = /^!(?:\[[^\]\n]{0,300}(?:\](?:\([^)\n]{0,1000})?)?)?$/u;
@@ -92,15 +92,15 @@ export class AbstentionGate {
 /**
  * Everything the answer passes through on its way to the browser, in this order: the abstention
  * sentinel, then Markdown images and HTML are removed (so that only what a reader sees can carry a
- * marker), then only grounded claims are kept (see grounding.ts).
+ * marker), then only claims that carry a verified citation are kept (see claims.ts: provenance, not entailment).
  */
 export class AnswerGate {
   readonly abstention = new AbstentionGate();
   readonly markdown = new MarkdownGuard();
-  readonly claims: ClaimGrounder;
+  readonly claims: CitedClaims;
 
   constructor(allowed: ReadonlySet<number>) {
-    this.claims = new ClaimGrounder(allowed);
+    this.claims = new CitedClaims(allowed);
   }
 
   /** The answer was the sentinel: the caller writes the fixed refusal in its place. */
@@ -113,13 +113,13 @@ export class AnswerGate {
     return this.claims.handles;
   }
 
-  /** Claims left out because no verified passage backs them. */
+  /** Claims left out because none of them carries a verified citation. */
   get removed(): number {
     return this.claims.removed;
   }
 
-  /** Whether any grounded claim has been published. */
-  get grounded(): boolean {
+  /** Whether any cited claim has been published. */
+  get anyCited(): boolean {
     return this.claims.published;
   }
 

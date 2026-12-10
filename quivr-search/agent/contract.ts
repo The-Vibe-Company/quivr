@@ -187,7 +187,12 @@ export interface CitationData {
    */
   start_ms?: number;
   end_ms?: number;
-  /** Always true on the wire; a citation that fails verification is dropped and reported as a caveat. */
+  /**
+   * Always true on the wire. It states provenance, not entailment: the passage exists, is the current
+   * Version, is not withdrawn, and its text at `[start, end)` is exactly `quote`. It does not say that the
+   * claim carrying the marker follows from the passage; that is for an evaluation to judge. A citation that
+   * fails verification is dropped and reported as a caveat.
+   */
   verified: true;
 }
 
@@ -220,7 +225,12 @@ export interface CaveatData {
    * were left out because the agent's read key does not reach them. `degraded`: the engine's reasons.
    */
   fields?: string[];
-  /** `unverified_dropped`, `unsupported_removed`, `media_withheld`: how many were left out (passages, claims, results). */
+  /**
+   * How many were left out. `unverified_dropped`: passages that failed verification. `media_withheld`: results.
+   * `unsupported_removed`: claims, where a claim is one sentence or one list item of the model's answer that
+   * carried no verified citation of its own: two uncited sentences are 2, a stretch of three sentences under
+   * one marker is 2 (the sentence the marker ends is kept), and a bare marker with no claim counts nothing.
+   */
   count?: number;
 }
 

@@ -44,7 +44,7 @@ const CAVEAT_MESSAGES: Record<CaveatKind, string> = {
   degraded: "Certains corpus ont été interrogés avec une méthode moins précise.",
   excluded_corpora: "Des corpus n’ont pas été interrogés : le champ demandé leur manque, ou l’agent n’y a pas accès.",
   unverified_dropped: "Des sources n’ont pas pu être vérifiées (retirées, remplacées ou illisibles) et ont été écartées.",
-  unsupported_removed: "Des affirmations sans source vérifiée ont été retirées de la réponse.",
+  unsupported_removed: "Des affirmations sans citation vérifiée ont été retirées de la réponse.",
   media_withheld: "Des photos et leurs légendes n’ont pas été transmises au modèle.",
   budget_exhausted: "La recherche a atteint son budget : la réponse peut être incomplète.",
 };
@@ -91,7 +91,7 @@ export class Turn {
   withheld = 0;
   /** Passages dropped for failing verification. */
   unverified = 0;
-  /** Claims left out of the answer because no verified passage backs them. */
+  /** Claims left out of the answer because none of them carries a verified citation. */
   unsupported = 0;
   lowConfidence = false;
   budgetExhausted = false;

@@ -121,6 +121,55 @@ for (const { name, model, path } of ADAPTERS) {
     assert.ok(!caveats(message).includes("abstention"));
   });
 
+  // A marker backs only the sentence it ends: an uncited sentence is never published under the next one's citation.
+  const claims = (a, b) => ({
+    between: `Le pont a ouvert le 3 mars [${a}]. Les travaux ont coûté 40 millions. Les riverains ont salué l’ouverture [${b}].`,
+    around: `Il fait très beau. Le pont a ouvert le 3 mars [${a}]. Les travaux ont coûté 40 millions. Les riverains ont salué l’ouverture [${b}]. Merci de votre attention.`,
+  });
+  const GROUNDED = "Le pont a ouvert le 3 mars [1]. Les riverains ont salué l’ouverture [2]";
+
+  test(`${name}: a complete answer loses every uncited sentence, before, between and after the cited ones`, async (t) => {
+    for (const [where, count, shape] of [["between", 1, "between"], ["before, between and after", 3, "around"]]) {
+      const { url } = await startAgent(t, { env: ENV, script: answering((a, b) => say(claims(a, b)[shape])) });
+      const { message, raw } = await ask(url, "Que sait-on du pont ?", { model, modalities: ["text"] });
+      assert.equal(visible(message), `${GROUNDED}.`, where);
+      for (const lost of ["40 millions", "très beau", "Merci"]) assert.ok(!raw.includes(lost), `${where}: ${lost}`);
+      assert.deepEqual(parts(message, "data-citation").map((p) => p.data.handle).sort(), markersOf(visible(message)), where);
+      assert.equal(parts(message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, count, `${where}: one per claim removed`);
+    }
+  });
+
+  test(`${name}: an interrupted answer keeps the cited claims and none of the uncited ones, and says what was left out`, async (t) => {
+    // Cut right after the later marker (held back), and after more text (settled, tail dropped).
+    for (const [where, rest] of [["right after the later marker", []], ["after more text", [" Puis les travaux ont coûté 40 millions."]]]) {
+      const { url } = await startAgent(t, { env: ENV, script: answering((a, b) => ({ cutAfter: [claims(a, b).between.slice(0, -1), ...rest] })) });
+      const { message, chunks, raw } = await ask(url, "Que sait-on du pont ?", { model, modalities: ["text"] });
+      assert.equal(visible(message), GROUNDED, where);
+      assert.ok(!raw.includes("40 millions"), where);
+      assert.deepEqual(parts(message, "data-citation").map((p) => p.data.handle).sort(), [1, 2], where);
+      const at = (type) => chunks.findIndex((c) => c.type === type);
+      assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), `${where}: ${chunks.map((c) => c.type).join()}`);
+      // The sentence that was left out is reported on this path too (plus the tail, when there is one).
+      assert.equal(parts(message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, 1 + rest.length, where);
+    }
+  });
+
+  test(`${name}: an answer that is only markers backs nothing and is the fixed refusal, complete or interrupted`, async (t) => {
+    for (const reply of ["[1]", "[1][2]", "[1]. [2]"]) {
+      const { url } = await startAgent(t, { env: ENV, script: answering((a, b) => say(reply.replace("[1]", `[${a}]`).replace("[2]", `[${b}]`))) });
+      const { message } = await ask(url, "Que sait-on du pont ?", { model, modalities: ["text"] });
+      assert.equal(visible(message), ABSTENTION_TEXT, reply);
+      assert.equal(parts(message, "data-citation").length, 0, reply);
+      assert.deepEqual(caveats(message), ["abstention"], "no claim was removed, so no claim count is reported");
+    }
+    // Interrupted after a bare marker: nothing was published, so no text and no citation, only the failure.
+    const { url } = await startAgent(t, { env: ENV, script: answering((a) => ({ cutAfter: [`[${a}]`] })) });
+    const { message, chunks } = await ask(url, "Que sait-on du pont ?", { model, modalities: ["text"] });
+    assert.equal(visible(message), "");
+    assert.equal(parts(message, "data-citation").length, 0);
+    assert.ok(chunks.some((c) => c.type === "error") && !chunks.some((c) => c.type === "text-start"));
+  });
+
   test(`${name}: an answer none of whose claims is backed is the fixed refusal, never the claim`, async (t) => {
     for (const reply of ["Le pont a ouvert en juillet [9].", "Le pont a ouvert en juillet."]) {
       const { url } = await startAgent(t, { env: ENV, script: answering(() => say(reply)) });

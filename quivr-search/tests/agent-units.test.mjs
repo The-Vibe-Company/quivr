@@ -46,23 +46,23 @@ test("an answer is published only as claims a verified passage backs, whatever t
   const run = (allowed, deltas) => {
     const gate = new AnswerGate(new Set(allowed));
     const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
-    return { out, cited: [...gate.cited], removed: gate.removed, grounded: gate.grounded };
+    return { out, cited: [...gate.cited], removed: gate.removed, anyCited: gate.anyCited };
   };
   // A claim ends at its marker. The unsupported one goes, and the supported ones keep their punctuation.
-  assert.deepEqual(run([1, 2], ["Oui [1] et [", "2", "] mais [9]."]), { out: "Oui [1] et [2].", cited: [1, 2], removed: 1, grounded: true });
-  assert.deepEqual(run([1, 2], ["Le pont a ouvert le 3 mars [1]. Il a coûté 40 millions [9]. Salué [2]."]), { out: "Le pont a ouvert le 3 mars [1]. Salué [2].", cited: [1, 2], removed: 1, grounded: true });
+  assert.deepEqual(run([1, 2], ["Oui [1] et [", "2", "] mais [9]."]), { out: "Oui [1] et [2].", cited: [1, 2], removed: 1, anyCited: true });
+  assert.deepEqual(run([1, 2], ["Le pont a ouvert le 3 mars [1]. Il a coûté 40 millions [9]. Salué [2]."]), { out: "Le pont a ouvert le 3 mars [1]. Salué [2].", cited: [1, 2], removed: 1, anyCited: true });
   // A closing remark that says something and has no marker is not backed; the stop of the claim before it stays.
-  assert.deepEqual(run([1], ["Le conseil a voté [1]. En conclusion, tout va bien."]), { out: "Le conseil a voté [1].", cited: [1], removed: 1, grounded: true });
-  // Nothing grounded publishes nothing: an unavailable handle, no marker at all, or only a held fragment.
-  assert.deepEqual(run([1], ["Le pont a ouvert en juillet [9]."]), { out: "", cited: [], removed: 1, grounded: false });
-  assert.deepEqual(run([1], ["Le pont a ouvert en juillet."]), { out: "", cited: [], removed: 1, grounded: false });
-  assert.deepEqual(run([1], ["Oui [1", "2"]), { out: "", cited: [], removed: 1, grounded: false });
+  assert.deepEqual(run([1], ["Le conseil a voté [1]. En conclusion, tout va bien."]), { out: "Le conseil a voté [1].", cited: [1], removed: 1, anyCited: true });
+  // Nothing cited publishes nothing: an unavailable handle, no marker at all, or only a held fragment.
+  assert.deepEqual(run([1], ["Le pont a ouvert en juillet [9]."]), { out: "", cited: [], removed: 1, anyCited: false });
+  assert.deepEqual(run([1], ["Le pont a ouvert en juillet."]), { out: "", cited: [], removed: 1, anyCited: false });
+  assert.deepEqual(run([1], ["Oui [1", "2"]), { out: "", cited: [], removed: 1, anyCited: false });
   // Adjacent markers support one claim together: one verified is enough, and only verified ones stay.
-  assert.deepEqual(run([1, 3], ["Vu [1, 2, 3]."]), { out: "Vu [1][3].", cited: [1, 3], removed: 0, grounded: true });
-  assert.deepEqual(run([1], ["Ok [9][1].", ""]), { out: "Ok [1].", cited: [1], removed: 0, grounded: true });
-  assert.deepEqual(run([1], ["Ok [9] ", "[", "1]."]), { out: "Ok [1].", cited: [1], removed: 0, grounded: true });
+  assert.deepEqual(run([1, 3], ["Vu [1, 2, 3]."]), { out: "Vu [1][3].", cited: [1, 3], removed: 0, anyCited: true });
+  assert.deepEqual(run([1], ["Ok [9][1].", ""]), { out: "Ok [1].", cited: [1], removed: 0, anyCited: true });
+  assert.deepEqual(run([1], ["Ok [9] ", "[", "1]."]), { out: "Ok [1].", cited: [1], removed: 0, anyCited: true });
   // Brackets that are not markers are text of the claim.
-  assert.deepEqual(run([1], ["Voir [note] puis [1]."]), { out: "Voir [note] puis [1].", cited: [1], removed: 0, grounded: true });
+  assert.deepEqual(run([1], ["Voir [note] puis [1]."]), { out: "Voir [note] puis [1].", cited: [1], removed: 0, anyCited: true });
   // The same answer, split anywhere, publishes the same text.
   // The closing ", fin." says something and has no marker, so it goes, and it takes its comma.
   const answer = "Le pont a ouvert [1]. Cher [9]. Salué [2], fin.";
@@ -96,7 +96,7 @@ test("an answer that is only the sentinel is a refusal, and delays no other answ
   assert.deepEqual(run(["Abst"]), { out: "Abst", abstained: false });
   const gate = new AnswerGate(new Set([1]));
   assert.equal(gate.push("ABSTENTION") + gate.flush(), "");
-  assert.deepEqual([gate.abstained, gate.grounded], [true, false]);
+  assert.deepEqual([gate.abstained, gate.anyCited], [true, false]);
 });
 
 test("a request is read from text parts only, from verified roles, within limits", () => {
@@ -411,4 +411,34 @@ test("a manifest narrowed to some Parts names the parents it lacks, and what sta
   assert.deepEqual(missingParents(deep), ["source"]);
   assert.equal(classifyParts([...deep, blob("source", "image/png")]).get("body-1"), "media");
   assert.deepEqual(missingParents([text("a"), text("b", "a")]), []);
+});
+
+test("a marker backs only the claim it ends: an uncited sentence is never published under the next sentence's citation", () => {
+  const run = (allowed, deltas) => {
+    const gate = new AnswerGate(new Set(allowed));
+    const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
+    return { out, cited: [...gate.cited], removed: gate.removed, anyCited: gate.anyCited };
+  };
+  const cited = (out, removed, handles = [1, 2]) => ({ out, cited: handles, removed, anyCited: true });
+  // Before, between and after cited sentences: each uncited sentence is one removed claim.
+  assert.deepEqual(run([1, 2], ["Le pont a ouvert le 3 mars [1]. Les travaux ont coûté 40 millions. Les riverains ont salué l’ouverture [2]."]), cited("Le pont a ouvert le 3 mars [1]. Les riverains ont salué l’ouverture [2].", 1));
+  assert.deepEqual(run([1, 2], ["Il fait beau. Le pont a ouvert [1]. Cher. Très cher. Salué [2]."]), cited("Le pont a ouvert [1]. Salué [2].", 3));
+  assert.deepEqual(run([1], ["Les travaux ont coûté 40 millions. Le pont a ouvert le 3 mars [1]."]), cited("Le pont a ouvert le 3 mars [1].", 1, [1]));
+  assert.deepEqual(run([1], ["Le pont a ouvert le 3 mars [1]. En conclusion, tout va bien. Merci."]), cited("Le pont a ouvert le 3 mars [1].", 2, [1]));
+  // A sentence whose own marker names nothing verified goes, and so does the uncited one before it.
+  assert.deepEqual(run([1], ["Les travaux ont coûté 40 millions. Le pont a ouvert en juillet [9]."]), { out: "", cited: [], removed: 2, anyCited: false });
+  // The count is of claims, not stretches: two uncited sentences are two.
+  assert.deepEqual(run([1], ["Le pont mesure neuf cents mètres. Il a coûté deux milliards."]), { out: "", cited: [], removed: 2, anyCited: false });
+  // An answer made of markers backs nothing and publishes nothing, and no claim was removed.
+  for (const bare of ["[1]", "[1][2]", "[1]. [2]", " [1] ", "\n[2]\n"]) assert.deepEqual(run([1, 2], [bare]), { out: "", cited: [], removed: 0, anyCited: false }, JSON.stringify(bare));
+  // A marker written after the full stop still backs the sentence it follows.
+  assert.deepEqual(run([1, 2], ["Le pont a ouvert le 3 mars. [1] Salué par les riverains. [2]"]), cited("Le pont a ouvert le 3 mars. [1] Salué par les riverains. [2]", 0));
+  // An abbreviation's full stop is not a boundary; a list item is a claim of its own.
+  assert.deepEqual(run([1], ["M. Dupont a ouvert le pont [1]."]), cited("M. Dupont a ouvert le pont [1].", 0, [1]));
+  assert.deepEqual(run([1, 2], ["- coût 40 millions\n- ouvert le 3 mars [1]\n- salué [2]"]), cited("- ouvert le 3 mars [1]\n- salué [2]", 1));
+  // The same answer, split anywhere, publishes the same text and the same count.
+  const answer = "Il fait beau. Le pont a ouvert [1]. Cher. Très cher. Salué [2], enfin. Merci.";
+  const whole = run([1, 2], [answer]);
+  assert.deepEqual([whole.out, whole.removed], ["Le pont a ouvert [1]. Salué [2]", 5]);
+  for (let cut = 1; cut < answer.length; cut++) assert.deepEqual(run([1, 2], [answer.slice(0, cut), answer.slice(cut)]), whole, `cut at ${cut}`);
 });

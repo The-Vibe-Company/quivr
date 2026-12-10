@@ -340,14 +340,19 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             emit(gate.flush());
             synthesisSteps = (await result.steps).map((s) => ({ usage: s.usage }));
           } catch (error) {
-            // What was published is grounded, and a claim still held back that is complete and verified is
+            // What was published carries verified citations, and a claim still held back that is complete and verified is
             // too; an unfinished one is dropped. Their citations go out with them, then the failure is reported.
             emit(gate.flush());
+            // The claims left out of what was published are reported on this path as on the other.
+            if (gate.removed) {
+              turn.unsupported = gate.removed;
+              turn.caveat("unsupported_removed", { count: turn.unsupported });
+            }
             publish();
             throw error;
           }
-          // No grounded claim, or the model said so: the refusal is the server's, written in place of an answer.
-          if (!gate.grounded) emit(ABSTENTION_TEXT);
+          // No cited claim, or the model said so: the refusal is the server's, written in place of an answer.
+          if (!gate.anyCited) emit(ABSTENTION_TEXT);
         }
         if (gate.removed) {
           turn.unsupported = gate.removed;
