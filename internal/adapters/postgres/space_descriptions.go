@@ -4,11 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5"
 )
+
+type batchSender interface {
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+}
+
+type scannedVectorSpaceDescription struct {
+	row       generationRow
+	eligible  *bool
+	routed    bool
+	described map[string]describedSpace
+}
 
 // DescribeVectorSpaces reads only registry metadata and projection presence.
 // Coverage counting belongs to a background refresh, never this request.
@@ -22,39 +34,136 @@ func (s SpaceStore) DescribeVectorSpaces(ctx context.Context, org, corpusID stri
 	if err != nil {
 		return content.Generation{}, nil, err
 	}
-	var row generationRow
-	var eligible *bool
-	routed := false
-	described := map[string]describedSpace{}
+	scanned, err := scanVectorSpaceDescription(rows)
+	if err != nil {
+		return content.Generation{}, nil, err
+	}
+	return s.finalizeVectorSpaceDescription(ctx, org, corpusID, scanned)
+}
+
+// DescribeVectorSpacesBatch describes multiple Corpora's vector spaces in one
+// pipelined database round trip via pgx.Batch, preserving exact parity with
+// DescribeVectorSpaces (including mixed-case generation JSON and eligibility
+// fallbacks, which run only after the batch connection is released).
+func (s SpaceStore) DescribeVectorSpacesBatch(ctx context.Context, org string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, error) {
+	gens := make(map[string]content.Generation, len(corpusIDs))
+	spaces := make(map[string][]content.SpaceCoverage, len(corpusIDs))
+	if len(corpusIDs) == 0 {
+		return gens, spaces, nil
+	}
+	unique := make([]string, 0, len(corpusIDs))
+	seen := make(map[string]struct{}, len(corpusIDs))
+	for _, corpusID := range corpusIDs {
+		if _, ok := seen[corpusID]; ok {
+			continue
+		}
+		seen[corpusID] = struct{}{}
+		unique = append(unique, corpusID)
+	}
+	if len(unique) == 1 {
+		g, cov, err := s.DescribeVectorSpaces(ctx, org, unique[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		gens[unique[0]] = g
+		spaces[unique[0]] = cov
+		return gens, spaces, nil
+	}
+	db := database(ctx, s.Pool)
+	sender, ok := db.(batchSender)
+	if !ok {
+		for _, corpusID := range unique {
+			g, cov, err := s.DescribeVectorSpaces(ctx, org, corpusID)
+			if err != nil {
+				return nil, nil, err
+			}
+			gens[corpusID] = g
+			spaces[corpusID] = cov
+		}
+		return gens, spaces, nil
+	}
+	baseArgs := []any{org, ""}
+	sql := describeVectorSpacesSQL(ctx, &baseArgs)
+	batch := &pgx.Batch{}
+	for _, corpusID := range unique {
+		qArgs := slices.Clone(baseArgs)
+		qArgs[1] = corpusID
+		batch.Queue(sql, qArgs...)
+	}
+	results := sender.SendBatch(ctx, batch)
+	scanned := make([]scannedVectorSpaceDescription, len(unique))
+	var firstErr error
+	for i := range unique {
+		rows, err := results.Query()
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		sc, err := scanVectorSpaceDescription(rows)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		scanned[i] = sc
+	}
+	closeErr := results.Close()
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	if closeErr != nil {
+		return nil, nil, closeErr
+	}
+	for i, corpusID := range unique {
+		g, cov, err := s.finalizeVectorSpaceDescription(ctx, org, corpusID, scanned[i])
+		if err != nil {
+			return nil, nil, err
+		}
+		gens[corpusID] = g
+		spaces[corpusID] = cov
+	}
+	return gens, spaces, nil
+}
+
+func scanVectorSpaceDescription(rows pgx.Rows) (scannedVectorSpaceDescription, error) {
+	sc := scannedVectorSpaceDescription{described: map[string]describedSpace{}}
 	for rows.Next() {
 		var d describedSpace
 		var id *string
-		targets := append(row.targets(), &id)
+		targets := append(sc.row.targets(), &id)
 		targets = append(targets, spaceMetadataTargets(&d.coverage)...)
-		if err = rows.Scan(append(targets, &d.present, &eligible)...); err != nil {
+		if err := rows.Scan(append(targets, &d.present, &sc.eligible)...); err != nil {
 			rows.Close()
-			return content.Generation{}, nil, err
+			return sc, err
 		}
-		routed = true
+		sc.routed = true
 		if id != nil {
 			d.coverage.ID = *id
-			described[*id] = d
+			sc.described[*id] = d
 		}
 	}
 	rows.Close()
-	if err = rows.Err(); err != nil {
-		return content.Generation{}, nil, err
+	if err := rows.Err(); err != nil {
+		return sc, err
 	}
-	if !routed {
+	return sc, nil
+}
+
+func (s SpaceStore) finalizeVectorSpaceDescription(ctx context.Context, org, corpusID string, sc scannedVectorSpaceDescription) (content.Generation, []content.SpaceCoverage, error) {
+	if !sc.routed {
 		return content.Generation{}, nil, notFound(pgx.ErrNoRows)
 	}
-	g, err := row.decode()
+	g, err := sc.row.decode()
 	if err != nil {
 		return g, nil, notFound(err)
 	}
+	eligible := sc.eligible
 	out := []content.SpaceCoverage{}
 	for _, id := range g.VectorSpaces() {
-		d, ok := described[id]
+		d, ok := sc.described[id]
 		if !ok {
 			// PostgreSQL lists the spaces from canonical JSON keys; a
 			// generation whose stored keys only Go's decoder matches is
@@ -192,68 +301,79 @@ func spaceMetadataTargets(c *content.SpaceCoverage) []any {
 // spaceOwnerPresence reports whether the owner's served projection in the
 // generation selects the space for a current eligible Record of Corpus $2;
 // generations is the relation the generation's routing settings come from.
-// Short-circuit before scanning records when the generation neither selects
-// the space for that owner nor holds a rollback gap targeting it, or when the
-// generation has no coverage rows at all for that owner plugin (e.g. a
-// text-only Corpus whose generation also declares a served image space).
-// A Corpus-owned generation can cheaply check its first covered Versions
-// before walking the catalog, which may contain many uncovered Records.
-// The catalog walk still decides a miss and keeps shared generations scoped
-// to this Corpus.
+// Short-circuit before touching records when the generation neither selects
+// the space for that owner nor holds a Corpus rollback gap targeting it, or
+// when the generation has no coverage rows at all for that owner plugin.
+// Otherwise, intersect projection_coverage_by_generation_plugin and
+// records_by_current_version lazily via a recursive B-tree zig-zag skip scan:
+// each step seeks strictly past the smaller version_id on the opposite index,
+// bounding work to O(min(|corpus records|, |owner coverage|)) instead of
+// scanning all records of a large Corpus in a shared generation, and stopping
+// at the first eligible served match.
 func spaceOwnerPresence(generations, generation, owner, space string) string {
-	return `SELECT EXISTS(
- SELECT 1 FROM (
-  SELECT r.* FROM (
-   SELECT pc.version_id FROM projection_coverage pc
-   WHERE pc.organization=$1 AND pc.generation_id=` + generation + ` AND pc.plugin_id=` + owner + `
-   AND pc.generation_id<>''
-   AND EXISTS(SELECT FROM projection_generations g WHERE g.id=` + generation + ` AND g.organization=$1 AND g.corpus_id=$2)
-   ORDER BY pc.version_id LIMIT 32
-  ) covered
-  JOIN LATERAL (
-   SELECT record_id FROM record_versions v WHERE (v.organization,v.id)=($1,covered.version_id) OFFSET 0
-  ) v ON true
-  JOIN LATERAL (
-   SELECT r.* FROM records r WHERE (r.organization,r.id)=($1,v.record_id)
-    AND r.corpus_id=$2 AND r.current_version_id=covered.version_id OFFSET 0
-  ) r ON true
-  UNION ALL
-  SELECT r.* FROM records r WHERE r.organization=$1 AND r.corpus_id=$2
- ) r
- JOIN LATERAL (
-  SELECT v.* FROM record_versions v
-  WHERE (v.organization,v.id)=(r.organization,r.current_version_id) OFFSET 0
- ) v ON v.record_id=r.id
- JOIN LATERAL (
-  SELECT 1 FROM projection_coverage pc
-  JOIN ` + generations + ` selected_g ON selected_g.id=pc.generation_id
-  WHERE (pc.organization,pc.version_id,pc.generation_id,pc.plugin_id)=(v.organization,v.id,` + generation + `,` + owner + `)
-  AND ` + effectiveServingSQL("pc", "selected_g") + `
-  AND ` + space + `=` + selectedVectorSpaceSQL("pc", "selected_g") + ` OFFSET 0
- ) pc ON true
- WHERE EXISTS(
-  SELECT 1 FROM ` + generations + ` gate_g
-  WHERE gate_g.id=` + generation + `
-  AND (
-   COALESCE(
-    (SELECT sp->>'id' FROM jsonb_array_elements(CASE WHEN jsonb_typeof(gate_g.spaces)='array' THEN gate_g.spaces ELSE '[]'::jsonb END) sp
-     WHERE sp->>'owner_plugin_id'=` + owner + ` AND sp->>'role'='served' LIMIT 1),
-    gate_g.space_id
-   )=` + space + `
-   OR EXISTS(
-    SELECT 1 FROM routing_coverage_gaps gap
-    JOIN routing_switch_state st ON st.singleton AND st.epoch=gap.epoch
-    WHERE gap.organization=$1 AND gap.fallback_owner=` + owner + ` AND NULLIF(gap.fallback_space,'')=` + space + `
+	return `SELECT EXISTS(WITH RECURSIVE zz(p_ver,r_ver) AS (
+ SELECT p0.version_id,r0.current_version_id FROM (
+  SELECT pc.version_id FROM projection_coverage pc
+  WHERE EXISTS(
+   SELECT 1 FROM ` + generations + ` gate_g
+   WHERE gate_g.id=` + generation + `
+   AND (
+    COALESCE(
+     (SELECT sp->>'id' FROM jsonb_array_elements(CASE WHEN jsonb_typeof(gate_g.spaces)='array' THEN gate_g.spaces ELSE '[]'::jsonb END) sp
+      WHERE sp->>'owner_plugin_id'=` + owner + ` AND sp->>'role'='served' LIMIT 1),
+     gate_g.space_id
+    )=` + space + `
+    OR EXISTS(
+     SELECT 1 FROM routing_coverage_gaps gap
+     JOIN routing_switch_state st ON st.singleton AND st.epoch=gap.epoch
+     WHERE gap.organization=$1 AND gap.corpus_id=$2 AND gap.fallback_owner=` + owner + ` AND NULLIF(gap.fallback_space,'')=` + space + `
+    )
    )
   )
- )
- AND (
-  SELECT any_pc.version_id FROM projection_coverage any_pc
-  WHERE any_pc.organization=$1 AND any_pc.generation_id=` + generation + ` AND any_pc.plugin_id=` + owner + `
-  AND any_pc.generation_id<>''
-  ORDER BY any_pc.version_id LIMIT 1
- ) IS NOT NULL
- AND ` + eligibleVersionPointSQL + `)`
+  AND pc.organization=$1 AND pc.generation_id=` + generation + ` AND pc.plugin_id=` + owner + `
+  AND pc.generation_id<>''
+  ORDER BY pc.version_id LIMIT 1
+ ) p0
+ JOIN LATERAL (
+  SELECT r.current_version_id FROM records r
+  WHERE r.organization=$1 AND r.corpus_id=$2 AND r.current_version_id>=p0.version_id
+  ORDER BY r.current_version_id LIMIT 1
+ ) r0 ON true
+ UNION ALL
+ SELECT next_p.version_id,CASE WHEN next_p.version_id=zz.r_ver THEN zz.r_ver ELSE next_r.current_version_id END
+ FROM zz
+ JOIN LATERAL (
+  SELECT pc.version_id FROM projection_coverage pc
+  WHERE pc.organization=$1 AND pc.generation_id=` + generation + ` AND pc.plugin_id=` + owner + `
+  AND pc.generation_id<>''
+  AND pc.version_id>=zz.r_ver AND pc.version_id>zz.p_ver
+  ORDER BY pc.version_id LIMIT 1
+ ) next_p ON true
+ LEFT JOIN LATERAL (
+  SELECT r.current_version_id FROM records r
+  WHERE next_p.version_id>zz.r_ver
+  AND r.organization=$1 AND r.corpus_id=$2 AND r.current_version_id>=next_p.version_id
+  ORDER BY r.current_version_id LIMIT 1
+ ) next_r ON true
+ WHERE next_p.version_id=zz.r_ver OR next_r.current_version_id IS NOT NULL
+)
+SELECT 1 FROM zz
+JOIN LATERAL (
+ SELECT r.* FROM records r
+ WHERE r.organization=$1 AND r.corpus_id=$2 AND r.current_version_id=zz.p_ver OFFSET 0
+) r ON true
+JOIN LATERAL (
+ SELECT v.* FROM record_versions v
+ WHERE (v.organization,v.id)=(r.organization,r.current_version_id) OFFSET 0
+) v ON v.record_id=r.id
+JOIN LATERAL (
+ SELECT 1 FROM projection_coverage pc
+ JOIN ` + generations + ` selected_g ON selected_g.id=pc.generation_id
+ WHERE (pc.organization,pc.version_id,pc.generation_id,pc.plugin_id)=(v.organization,v.id,` + generation + `,` + owner + `)
+ AND ` + effectiveServingSQL("pc", "selected_g") + `
+ AND ` + space + `=` + selectedVectorSpaceSQL("pc", "selected_g") + ` OFFSET 0
+) pc ON true
+WHERE zz.p_ver=zz.r_ver AND ` + eligibleVersionPointSQL + `)`
 }
 
 var spaceOwnerPresenceSQL = spaceOwnerPresence(effectiveGenerationsSQL, "$3", "$4", "$5")
