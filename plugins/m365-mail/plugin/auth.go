@@ -42,9 +42,14 @@ func parseCredential(raw quivrplugin.Credential) (credential, error) {
 // tokenCache keeps app-only access tokens in process memory only, keyed by a
 // digest of the endpoint, tenant and credential: rotating the credential
 // changes the key, so the next run uses the new secret.
+//
+// Renewals are coalesced per key: concurrent callers missing the cache (an
+// expired token, or a token refused with 401 and forgotten) share one token
+// request instead of each posting the credential to the identity platform.
 type tokenCache struct {
 	mu      sync.Mutex
 	entries map[string]cachedToken
+	flights map[string]*tokenFlight
 }
 
 type cachedToken struct {
@@ -52,7 +57,20 @@ type cachedToken struct {
 	expires time.Time
 }
 
-func newTokenCache() *tokenCache { return &tokenCache{entries: map[string]cachedToken{}} }
+// tokenFlight is one token request shared by every caller waiting on its key.
+// It runs detached from any single caller's context and is cancelled once its
+// last waiter gives up. value and err are written before done is closed.
+type tokenFlight struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	value   string
+	err     error
+}
+
+func newTokenCache() *tokenCache {
+	return &tokenCache{entries: map[string]cachedToken{}, flights: map[string]*tokenFlight{}}
+}
 
 // tokenMargin renews a token this long before it expires.
 const tokenMargin = 5 * time.Minute
@@ -66,21 +84,76 @@ func (s session) cacheKey() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (s session) forgetToken() {
-	s.m.tokens.mu.Lock()
-	delete(s.m.tokens.entries, s.cacheKey())
-	s.m.tokens.mu.Unlock()
+// forgetToken drops the cached token only while it is still the refused one:
+// a worker reporting a stale 401 must not evict a token another worker has
+// just renewed.
+func (s session) forgetToken(stale string) {
+	key := s.cacheKey()
+	c := s.m.tokens
+	c.mu.Lock()
+	if cached, ok := c.entries[key]; ok && cached.value == stale {
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
 }
 
-// token returns a cached or newly issued access token.
+// token returns a cached or newly issued access token. Callers missing the
+// cache join the key's renewal in flight, or start it; each stops waiting when
+// its own context ends.
 func (s session) token(ctx context.Context) (string, error) {
 	key := s.cacheKey()
-	s.m.tokens.mu.Lock()
-	cached, ok := s.m.tokens.entries[key]
-	s.m.tokens.mu.Unlock()
-	if ok && time.Now().Before(cached.expires) {
+	c := s.m.tokens
+	c.mu.Lock()
+	if cached, ok := c.entries[key]; ok && time.Now().Before(cached.expires) {
+		c.mu.Unlock()
 		return cached.value, nil
 	}
+	f := c.flights[key]
+	if f == nil {
+		fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		f = &tokenFlight{done: make(chan struct{}), cancel: cancel}
+		c.flights[key] = f
+		go s.renew(fctx, key, f)
+	}
+	f.waiters++
+	c.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.value, f.err
+	case <-ctx.Done():
+		c.mu.Lock()
+		f.waiters--
+		if f.waiters == 0 && c.flights[key] == f {
+			// Nobody waits any more: abandon the request so the next caller
+			// starts afresh rather than joining a cancelled one.
+			delete(c.flights, key)
+			f.cancel()
+		}
+		c.mu.Unlock()
+		return "", transientError("token_unavailable")
+	}
+}
+
+// renew performs the flight's token request, caches a success and releases
+// the waiters. A failure is shared with the current waiters but not cached.
+func (s session) renew(ctx context.Context, key string, f *tokenFlight) {
+	defer f.cancel()
+	value, expires, err := s.requestToken(ctx)
+	c := s.m.tokens
+	c.mu.Lock()
+	if c.flights[key] == f {
+		delete(c.flights, key)
+		if err == nil {
+			c.entries[key] = cachedToken{value: value, expires: expires}
+		}
+	}
+	f.value, f.err = value, err
+	c.mu.Unlock()
+	close(f.done)
+}
+
+// requestToken asks the identity platform for an app-only access token.
+func (s session) requestToken(ctx context.Context) (string, time.Time, error) {
 	tokenURL := s.end.Login + "/" + url.PathEscape(s.cfg.TenantID) + "/oauth2/v2.0/token"
 	form := url.Values{"client_id": {s.cred.ClientID}, "scope": {"https://graph.microsoft.com/.default"}, "grant_type": {"client_credentials"}}
 	if s.cred.ClientSecret != "" {
@@ -88,40 +161,36 @@ func (s session) token(ctx context.Context) (string, error) {
 	} else {
 		assertion, err := clientAssertion(s.cred, tokenURL, time.Now())
 		if err != nil {
-			return "", accessError("invalid_certificate")
+			return "", time.Time{}, accessError("invalid_certificate")
 		}
 		form.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
 		form.Set("client_assertion", assertion)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", sourceError("invalid_config")
+		return "", time.Time{}, sourceError("invalid_config")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := s.m.client.Do(req)
 	if err != nil {
-		return "", transientError("token_unavailable")
+		return "", time.Time{}, transientError("token_unavailable")
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return "", transientError("token_unavailable").WithRetryAfter(retryAfter(resp.Header.Get("Retry-After")))
+		return "", time.Time{}, transientError("token_unavailable").WithRetryAfter(retryAfter(resp.Header.Get("Retry-After")))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", tokenError(body)
+		return "", time.Time{}, tokenError(body)
 	}
 	var issued struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if json.Unmarshal(body, &issued) != nil || issued.AccessToken == "" {
-		return "", transientError("token_unavailable")
+		return "", time.Time{}, transientError("token_unavailable")
 	}
-	expires := time.Now().Add(time.Duration(issued.ExpiresIn)*time.Second - tokenMargin)
-	s.m.tokens.mu.Lock()
-	s.m.tokens.entries[key] = cachedToken{value: issued.AccessToken, expires: expires}
-	s.m.tokens.mu.Unlock()
-	return issued.AccessToken, nil
+	return issued.AccessToken, time.Now().Add(time.Duration(issued.ExpiresIn)*time.Second - tokenMargin), nil
 }
 
 // tokenError maps Microsoft identity platform (AADSTS) codes to stable health
