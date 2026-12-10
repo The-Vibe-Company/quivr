@@ -53,14 +53,23 @@ class CoreCandidateCorrespondence(unittest.TestCase):
             binary = str(Path(tmp) / 'core-retrieve')
             subprocess.run([os.environ.get('GO', 'go'), 'build', '-o', binary, '.'],
                            cwd=ROOT / 'plugins/core-retrieve', check=True, capture_output=True)
-            with socket.socket() as available:
-                available.bind(('127.0.0.1', 0))
-                port = available.getsockname()[1]
-            env = {'PATH': os.environ['PATH'], 'QUIVR_PLUGIN_HOST': '127.0.0.1',
-                   'QUIVR_PLUGIN_PORT': str(port),
-                   'QUIVR_PLUGIN_MANIFEST': str(ROOT / 'plugins/core-retrieve/quivr-plugin.yaml'),
-                   'QUIVR_PLUGIN_SIGNING_KEYS': signing_ring()}
-            with subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+            with socket.socket() as listener:
+                listener.bind(('127.0.0.1', 0))
+                port = listener.getsockname()[1]
+                env = {'PATH': os.environ['PATH'], 'QUIVR_PLUGIN_HOST': '127.0.0.1',
+                       'QUIVR_PLUGIN_PORT': str(port),
+                       'QUIVR_PLUGIN_MANIFEST': str(ROOT / 'plugins/core-retrieve/quivr-plugin.yaml'),
+                       'QUIVR_PLUGIN_SIGNING_KEYS': signing_ring()}
+                pass_fds = ()
+                if os.name == 'posix':
+                    listener.listen()
+                    pass_fds = (listener.fileno(),)
+                    env['QUIVR_PLUGIN_LISTEN_FD'] = str(listener.fileno())
+                else:
+                    listener.close()
+                process = subprocess.Popen([binary], env=env, pass_fds=pass_fds,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with process:
                 try:
                     deadline = time.monotonic() + 5
                     while True:

@@ -10665,8 +10665,8 @@ properties:
 | --- | --- | --- | --- |
 | `items` | array of [`Facet`](#facet) | yes | At most `16` items. |
 | `excluded_corpora` | array of [`CorpusExclusion`](#corpusexclusion) |  | At most `16` items. |
-| `as_of` | string (date-time) |  | Fast requests only. Counts come from stored per-Corpus snapshots, each exact when it was taken; this is the oldest snapshot's time. Changes since a Corpus's snapshot are missing from its counts, and newer snapshots of other Corpora include their later changes. |
-| `approximate` | boolean |  | Fast requests only; present and true when counts are estimates scaled from a uniform sample of Records. |
+| `as_of` | string (date-time) |  | Fast requests only. Counts come from stored per-Corpus snapshots, each exact when it was taken unless approximate is true; this is the oldest snapshot's time. Changes since a Corpus's snapshot are missing from its counts, and newer snapshots of other Corpora include their later changes. |
+| `approximate` | boolean |  | Fast requests only; present and true when counts are estimates: scaled from a uniform sample of Records, or taken from stored snapshots that kept only the most frequent values of a field (as_of is then present, and sample_fraction absent). |
 | `sample_fraction` | number (double) |  | Share of the Corpora's Records counted when approximate. Greater than `0`. Less than `1`. |
 
 Example `typed_metadata_facets`:
@@ -10752,10 +10752,11 @@ properties:
     type: string
     format: date-time
     description: >-
-      Fast requests only. Counts come from stored per-Corpus snapshots, each exact when it was taken; this is the oldest snapshot's time. Changes since a Corpus's snapshot are missing from its counts, and newer snapshots of other Corpora include their later changes.
+      Fast requests only. Counts come from stored per-Corpus snapshots, each exact when it was taken unless approximate is true; this is the oldest snapshot's time. Changes since a Corpus's snapshot are missing from its counts, and newer snapshots of other Corpora include their later changes.
   approximate:
     type: boolean
-    description: Fast requests only; present and true when counts are estimates scaled from a uniform sample of Records.
+    description: >-
+      Fast requests only; present and true when counts are estimates: scaled from a uniform sample of Records, or taken from stored snapshots that kept only the most frequent values of a field (as_of is then present, and sample_fraction absent).
   sample_fraction:
     type: number
     format: double

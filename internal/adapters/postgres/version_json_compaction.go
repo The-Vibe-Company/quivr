@@ -1,9 +1,7 @@
 package postgres
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -20,10 +18,8 @@ var ErrVersionMetadataCompactionDisabled = errors.New("version metadata compacti
 // VersionMetadataCompactor visits the Version primary key in bounded pages.
 // Each successful page commits its references and resume position together.
 // It also gives a Version compacted before inline stubs existed (extensions
-// '{}' with an extensions_blob_id) its versionMetadataStub, read from the
-// object it already references. That repair is best effort: an object it
-// cannot read or a Version that changed leaves the Version as it was, and
-// search keeps reading the object for it.
+// '{}' with an extensions_blob_id) its stub or an unstubbable marker.
+// Transient read errors leave the Version eligible for repair on a later pass.
 type VersionMetadataCompactor struct {
 	Pool  *pgxpool.Pool
 	Blobs content.Blobs
@@ -47,8 +43,8 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 		return 0, err
 	}
 	// A row is either uncompacted (extensions_blob_id IS NULL) or, with an empty
-	// inline object, a stub repair candidate: the two never overlap, and a row
-	// that already carries a stub matches neither.
+	// inline object, a stub repair candidate. A row with a stub or marker
+	// matches neither.
 	rows, err := s.Pool.Query(ctx, `SELECT v.organization,v.id,
  CASE WHEN v.provenance_blob_id IS NULL AND octet_length(v.provenance::text) BETWEEN $3 AND $4 THEN v.provenance::text END,
  CASE WHEN v.extensions_blob_id IS NULL AND octet_length(v.extensions::text) BETWEEN $3 AND $4 THEN v.extensions::text END,
@@ -62,11 +58,11 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 	if err != nil {
 		return 0, err
 	}
-	// stubRead is the object of a compacted Version that has no stub. stub
-	// stays nil unless the object is readable and yields one.
+	// stubRead shares the repair result across Versions with the same object.
+	// inline stays nil on a transient read error.
 	type stubRead struct {
-		blob content.Blob
-		stub []byte
+		blob   content.Blob
+		inline []byte
 	}
 	type candidate struct {
 		org, id  string
@@ -76,8 +72,8 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 		repairID string
 		repairAt content.Blob
 		repair   *stubRead
-		// stub replaces '{}' when this pass offloads the extensions.
-		stub []byte
+		// extensionsInline is the stub or marker for a new offload.
+		extensionsInline []byte
 	}
 	candidates, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (candidate, error) {
 		var c candidate
@@ -117,13 +113,12 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 					if err := uploadCtx.Err(); err != nil {
 						return err
 					}
-					// Best effort: an unreadable or malformed object leaves
-					// its Versions as they are, and search keeps reading it.
-					if raw, err := s.Blobs.Read(uploadCtx, read.blob); err == nil {
-						var canonical bytes.Buffer
-						if json.Compact(&canonical, raw) == nil {
-							read.stub = versionMetadataStub(canonical.Bytes())
-						}
+					raw, err := s.Blobs.Read(uploadCtx, read.blob)
+					switch {
+					case err == nil:
+						read.inline = compactedVersionExtensions(raw)
+					case errors.Is(err, content.ErrArtifactMissing), errors.Is(err, content.ErrArtifactCorrupt):
+						read.inline = []byte(unstubbableVersionExtensions)
 					}
 					return nil
 				})
@@ -142,7 +137,7 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 				continue
 			}
 			if j == 1 {
-				c.stub = versionMetadataStub(raw)
+				c.extensionsInline = compactedVersionExtensions(raw)
 			}
 			sha := content.Hash(raw)
 			id := content.StableID("blob", org, sha)
@@ -212,21 +207,17 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
 	writes := &pgx.Batch{}
 	for _, c := range candidates {
 		organization, after = c.org, c.id
-		if c.repair != nil && c.repair.stub != nil {
+		if c.repair != nil && c.repair.inline != nil {
 			// The object is immutable and the guard names it, so only a Version
-			// still pointing at it with no stub gains one. Losing the race to
-			// a republish or an earlier repair is not a conflict.
+			// still pointing at it with empty extensions is repaired. Losing
+			// the race to a republish or an earlier repair is not a conflict.
 			writes.Queue(`UPDATE record_versions SET extensions=$4::jsonb
  WHERE organization=$1 AND id=$2 AND extensions_blob_id=$3 AND extensions='{}'::jsonb`,
-				c.org, c.id, c.repairID, c.repair.stub)
+				c.org, c.id, c.repairID, c.repair.inline)
 		}
 		provenanceID, extensionsID := c.metadata.provenance.blobID(c.org), c.metadata.extensions.blobID(c.org)
 		if provenanceID == nil && extensionsID == nil {
 			continue
-		}
-		stub := c.stub
-		if stub == nil {
-			stub = []byte("{}")
 		}
 		writes.Queue(`UPDATE record_versions SET
  provenance=CASE WHEN $3::text IS NOT NULL THEN '{}'::jsonb ELSE provenance END,
@@ -236,7 +227,7 @@ func (s VersionMetadataCompactor) CompactBatch(parent context.Context, limit int
  WHERE organization=$1 AND id=$2
  AND ($3::text IS NULL OR (provenance_blob_id IS NULL AND provenance=$5::jsonb))
  AND ($4::text IS NULL OR (extensions_blob_id IS NULL AND extensions=$6::jsonb))`,
-			c.org, c.id, provenanceID, extensionsID, c.metadata.provenance.inline, c.metadata.extensions.inline, stub).Exec(func(tag pgconn.CommandTag) error {
+			c.org, c.id, provenanceID, extensionsID, c.metadata.provenance.inline, c.metadata.extensions.inline, c.extensionsInline).Exec(func(tag pgconn.CommandTag) error {
 			if tag.RowsAffected() != 1 {
 				// Retry a concurrent republish from the last committed cursor.
 				return fmt.Errorf("version metadata changed during compaction: %w", content.ErrConflict)

@@ -47,17 +47,20 @@ const (
 	EnvHost     = "QUIVR_PLUGIN_HOST"
 	EnvPort     = "QUIVR_PLUGIN_PORT"
 	EnvManifest = "QUIVR_PLUGIN_MANIFEST"
+	EnvListenFD = "QUIVR_PLUGIN_LISTEN_FD"
 )
 
 // Options describe how to launch a plugin process.
 type Options struct {
-	Dir      string    // working directory, normally the plugin directory
-	Command  []string  // argv, normally the manifest's run.command
-	Manifest string    // manifest path passed as QUIVR_PLUGIN_MANIFEST
-	Host     string    // defaults to 127.0.0.1
-	Port     int       // 0 picks a free port
-	Env      []string  // extra environment entries
-	Output   io.Writer // receives the plugin's stdout and stderr; nil discards
+	Dir             string           // working directory, normally the plugin directory
+	Command         []string         // argv, normally the manifest's run.command
+	Manifest        string           // manifest path passed as QUIVR_PLUGIN_MANIFEST
+	Host            string           // defaults to 127.0.0.1
+	Port            int              // 0 picks a free port
+	InheritListener bool             // pass a bound listener on Unix
+	Listener        *net.TCPListener // optional caller-owned listener bound on Host when inheriting
+	Env             []string         // extra environment entries
+	Output          io.Writer        // receives the plugin's stdout and stderr; nil discards
 }
 
 // Process is a running plugin.
@@ -72,11 +75,19 @@ type Process struct {
 	output *tail
 }
 
-// FreePort returns a TCP port that was free on host a moment ago. On Linux
-// the port stays reserved for the plugin for a minute (see reserve), so
-// another process cannot take it before the plugin binds it.
+// Listen binds a TCP listener for a plugin. Port zero lets the kernel choose.
+func Listen(host string, port int) (*net.TCPListener, error) {
+	listener, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return nil, err
+	}
+	return listener.(*net.TCPListener), nil
+}
+
+// FreePort probes for a port for plugins that bind their own listener. The
+// Linux TIME_WAIT reservation is best effort and allows SO_REUSEADDR binds.
 func FreePort(host string) (int, error) {
-	l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	l, err := Listen(host, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -121,6 +132,7 @@ func (t *tail) String() string {
 
 // Start launches the plugin command with the local run convention
 // environment: QUIVR_PLUGIN_HOST, QUIVR_PLUGIN_PORT and QUIVR_PLUGIN_MANIFEST.
+// It also sets QUIVR_PLUGIN_LISTEN_FD when passing a bound listener.
 func Start(opts Options) (*Process, error) {
 	if len(opts.Command) == 0 {
 		return nil, errors.New("the manifest declares no run.command")
@@ -130,7 +142,27 @@ func Start(opts Options) (*Process, error) {
 		host = "127.0.0.1"
 	}
 	port := opts.Port
-	if port == 0 {
+	listenFD := ""
+	cmd := exec.Command(opts.Command[0], opts.Command[1:]...)
+	if opts.InheritListener && SupportsListenerHandoff {
+		listener := opts.Listener
+		if listener == nil {
+			var err error
+			listener, err = Listen(host, port)
+			if err != nil {
+				return nil, fmt.Errorf("listen for plugin: %w", err)
+			}
+			defer listener.Close()
+		}
+		file, err := listener.File()
+		if err != nil {
+			return nil, fmt.Errorf("duplicate plugin listener: %w", err)
+		}
+		defer file.Close()
+		port = listener.Addr().(*net.TCPAddr).Port
+		listenFD = "3"
+		cmd.ExtraFiles = []*os.File{file}
+	} else if port == 0 {
 		var err error
 		if port, err = FreePort(host); err != nil {
 			return nil, fmt.Errorf("assign a port: %w", err)
@@ -142,7 +174,6 @@ func Start(opts Options) (*Process, error) {
 			manifest = abs
 		}
 	}
-	cmd := exec.Command(opts.Command[0], opts.Command[1:]...)
 	cmd.Dir = opts.Dir
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
@@ -155,7 +186,7 @@ func Start(opts Options) (*Process, error) {
 		}
 	}
 	cmd.Env = append(cmd.Env, opts.Env...)
-	cmd.Env = append(cmd.Env, EnvHost+"="+host, EnvPort+"="+strconv.Itoa(port), EnvManifest+"="+manifest)
+	cmd.Env = append(cmd.Env, EnvHost+"="+host, EnvPort+"="+strconv.Itoa(port), EnvManifest+"="+manifest, EnvListenFD+"="+listenFD)
 	out := opts.Output
 	if out == nil {
 		out = io.Discard

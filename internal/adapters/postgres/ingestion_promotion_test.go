@@ -48,7 +48,7 @@ type ingestionOwnerFixture struct {
 func newIngestionOwnerFixture(t *testing.T, ctx context.Context) ingestionOwnerFixture {
 	t.Helper()
 	pool := postgres.MigratedAdapterPool(t, ctx)
-	manifest := "../../../tests/plugin-contract/ingestion-valid/quivr-plugin.yaml"
+	manifest := legacyIngestionManifest(t)
 	aEndpoint := startIngestionFixture(t, ctx, hashEmbedder, "ingestion-valid")
 	bEndpoint := startIngestionFixture(t, ctx, manifest, "ingestion-split")
 	pins, err := plugins.LoadPins([]plugins.PinConfig{

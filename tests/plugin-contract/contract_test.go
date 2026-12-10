@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -36,9 +35,10 @@ type expectation struct {
 }
 
 type report struct {
-	Certified bool                  `json:"certified"`
-	Target    struct{ Mode string } `json:"target"`
-	Checks    []struct {
+	Certified     bool                        `json:"certified"`
+	Compatibility plugins.CompatibilityReport `json:"compatibility"`
+	Target        struct{ Mode string }       `json:"target"`
+	Checks        []struct {
 		ID           string          `json:"id"`
 		Contribution string          `json:"contribution"`
 		Status       string          `json:"status"`
@@ -185,6 +185,15 @@ func TestContractRunnerJudgesConnectors(t *testing.T) {
 			t.Errorf("no passing %s check:\n%s", want, out)
 		}
 	}
+	t.Run("legacy API certification", func(t *testing.T) {
+		code, out, r := runTest(t, legacyConnectorEndpoint(t)...)
+		if code != cli.ExitOK || !r.Certified || r.Target.Mode != "endpoint" {
+			t.Fatalf("want certified legacy endpoint, exit %d mode %q:\n%s", code, r.Target.Mode, out)
+		}
+		if api := r.Compatibility.PluginAPI; api == nil || api.Version != "0.5.0" {
+			t.Fatalf("want negotiated Plugin API 0.5.0, got %+v", api)
+		}
+	})
 	for mode, want := range map[string]expectation{
 		"connector-credential-leak":         {Check: "credentials", Code: "credential_leak"},
 		"connector-stalled-checkpoint":      {Check: "invoke", Code: "stalled_checkpoint"},
@@ -200,7 +209,11 @@ func TestContractRunnerJudgesConnectors(t *testing.T) {
 	} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv(fakeplugin.EnvMode, mode)
-			code, out, r := runTest(t, "connector-valid")
+			args := []string{"connector-valid"}
+			if mode == "connector-unsupported-concurrency" {
+				args = legacyConnectorEndpoint(t)
+			}
+			code, out, r := runTest(t, args...)
 			if code != cli.ExitInvalid || r.Certified {
 				t.Fatalf("want not certified, exit %d:\n%s", code, out)
 			}
@@ -216,6 +229,34 @@ func TestContractRunnerJudgesConnectors(t *testing.T) {
 			t.Fatalf("no failed connector %s check with issue %s:\n%s", want.Check, want.Code, out)
 		})
 	}
+}
+
+// Run the old connector API as an endpoint with an inherited listener
+// because its manifest predates run.inherit_listener.
+func legacyConnectorEndpoint(t *testing.T) []string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS("connector-valid")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, plugins.ManifestFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Replace(string(raw), `">=0.29.0 <0.30.0"`, `">=0.3.0 <0.6.0"`, 1)
+	legacy = strings.Replace(legacy, "  inherit_listener: true\n", "", 1)
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proc, err := devhost.Start(devhost.Options{
+		Dir: dir, Command: fakeplugin.Command(), Manifest: path, InheritListener: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proc.Stop(5 * time.Second) })
+	return []string{"--endpoint", proc.BaseURL, dir}
 }
 
 // TestContractRunnerJudgesIngestion owns the ingestion rules of the Contract
@@ -292,7 +333,28 @@ func TestContractRunnerReportsABrokenSubscriptionFixture(t *testing.T) {
 func TestContractRunnerTargetsARunningEndpoint(t *testing.T) {
 	fakeOnPath(t)
 	dir := "valid"
-	proc, err := devhost.Start(devhost.Options{Dir: dir, Command: []string{"quivr-fake-plugin", "ok"}, Manifest: filepath.Join(dir, plugins.ManifestFile)})
+	manifest := plugins.Inspect(dir).Manifest
+	if manifest == nil {
+		t.Fatal("could not read the endpoint fixture manifest")
+	}
+	ring, err := plugins.NewSigningKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineKeys, err := json.Marshal(map[string]plugins.SigningKeys{manifest.ID: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pluginKeys, err := json.Marshal(ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(plugins.EnvSigningKeys, string(engineKeys))
+	t.Setenv(plugins.EnvSigningKeys+"_FILE", "")
+	proc, err := devhost.Start(devhost.Options{
+		Dir: dir, Command: []string{"quivr-fake-plugin", "ok"}, Manifest: filepath.Join(dir, plugins.ManifestFile),
+		InheritListener: true, Env: []string{plugins.EnvPluginSigningKeys + "=" + string(pluginKeys)},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,14 +363,15 @@ func TestContractRunnerTargetsARunningEndpoint(t *testing.T) {
 	if code != cli.ExitOK || !r.Certified || r.Target.Mode != "endpoint" {
 		t.Fatalf("exit %d mode %q:\n%s", code, r.Target.Mode, out)
 	}
-	// A dead endpoint is reported, not certified.
-	port, err := devhost.FreePort("127.0.0.1")
+	// Keep the port bound without serving HTTP so the endpoint cannot become healthy.
+	unserved, err := devhost.Listen("127.0.0.1", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ = runTest(t, "--startup-timeout", "300ms", "--endpoint", "http://127.0.0.1:"+strconv.Itoa(port), dir)
+	defer unserved.Close()
+	code, out, _ = runTest(t, "--startup-timeout", "300ms", "--endpoint", "http://"+unserved.Addr().String(), dir)
 	if code != cli.ExitInvalid || !strings.Contains(out, "unhealthy") {
-		t.Fatalf("dead endpoint: exit %d:\n%s", code, out)
+		t.Fatalf("unserved endpoint: exit %d:\n%s", code, out)
 	}
 }
 

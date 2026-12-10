@@ -61,6 +61,29 @@ func TestFacetSnapshotMergeExactness(t *testing.T) {
 		}
 	})
 
+	t.Run("a snapshot that dropped values is never certified exact", func(t *testing.T) {
+		// The same kept buckets as the exact cases above, from a field the
+		// refresh could not hold in full: alone, beside empty Corpora, and
+		// beside a complete Corpus that would otherwise certify them.
+		dropped := incomplete
+		dropped.Approximate = true
+		small := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("v0000", 50), mergeBucket("rare", 5)}}
+		want := append([]rawBucket(nil), full[:field.Limit]...)
+		for name, tc := range map[string]struct {
+			snaps []facetSnapshot
+			want  []rawBucket
+		}{
+			"alone":        {[]facetSnapshot{mergeSnap(name, dropped)}, want},
+			"beside empty": {[]facetSnapshot{mergeSnap(name, empty), mergeSnap(name, dropped)}, want},
+			"beside exact": {[]facetSnapshot{mergeSnap(name, dropped), mergeSnap(name, small)}, append([]rawBucket{{Value: want[0].Value, Count: want[0].Count + 50}}, want[1:]...)},
+		} {
+			got, ok, approx := mergeSnapshots(tc.snaps, field, dayRange{})
+			if !ok || !approx || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("%s: ok=%v approx=%v got %v, want approximate %v", name, ok, approx, got, tc.want)
+			}
+		}
+	})
+
 	t.Run("the full kept depth merges exactly", func(t *testing.T) {
 		at := field
 		at.Limit = facetSnapshotValues

@@ -16,11 +16,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost"
 )
 
 // Environment variables understood by the fake plugin.
@@ -329,11 +331,19 @@ func serve() error {
 	if report.Manifest.Contributions.Retrieval != nil {
 		retrievalRoutes(mux, mode, report.Manifest, write)
 	}
-	listener, err := net.Listen("tcp", net.JoinHostPort(os.Getenv("QUIVR_PLUGIN_HOST"), os.Getenv("QUIVR_PLUGIN_PORT")))
+	var handler http.Handler = mux
+	if keys := os.Getenv(plugins.EnvPluginSigningKeys); keys != "" && plugins.ResolveAPI(pluginAPI).Speaks(plugins.FeatureSignedCalls) {
+		ring, err := plugins.ParseSigningKeys([]byte(keys))
+		if err != nil {
+			return err
+		}
+		handler = authenticate(mux, report.Manifest.ID, ring)
+	}
+	listener, err := listen()
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Handler: mux}
+	server := &http.Server{Handler: handler}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -344,4 +354,17 @@ func serve() error {
 		return err
 	}
 	return nil
+}
+
+func listen() (net.Listener, error) {
+	if value := os.Getenv(devhost.EnvListenFD); value != "" {
+		fd, err := strconv.Atoi(value)
+		if err != nil || fd < 3 {
+			return nil, fmt.Errorf("invalid %s: %q", devhost.EnvListenFD, value)
+		}
+		file := os.NewFile(uintptr(fd), "plugin listener")
+		defer file.Close()
+		return net.FileListener(file)
+	}
+	return net.Listen("tcp", net.JoinHostPort(os.Getenv(devhost.EnvHost), os.Getenv(devhost.EnvPort)))
 }

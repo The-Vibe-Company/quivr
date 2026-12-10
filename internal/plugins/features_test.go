@@ -1,6 +1,8 @@
 package plugins_test
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
@@ -109,5 +111,41 @@ func TestManifestFeatureGatesOnlyForStrictNewRanges(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestInheritedListenerManifestRequiresNewAPI(t *testing.T) {
+	for _, tc := range []struct {
+		name, apiRange, field string
+		wantValid             bool
+	}{
+		{"legacy omission", ">=0.1.0 <0.2.0", "", true},
+		{"old range", ">=0.28.0 <0.29.0", "  inherit_listener: true", false},
+		{"old range with explicit false", ">=0.28.0 <0.29.0", "  inherit_listener: false", false},
+		{"wide range", ">=0.28.0 <0.30.0", "  inherit_listener: true", false},
+		{"new range", ">=0.29.0 <0.30.0", "  inherit_listener: true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := plugins.Validate([]byte(fmt.Sprintf(`id: test.listener
+version: 1.0.0
+compatibility:
+  engine: ">=0.1.0 <0.3.0"
+  plugin_api: %q
+contributions:
+  normalizer:
+    media_types: [text/markdown]
+run:
+  command: [plugin]
+%s
+`, tc.apiRange, tc.field)))
+			if report.Valid != tc.wantValid {
+				t.Fatalf("manifest valid = %v, want %v: %+v", report.Valid, tc.wantValid, report.Errors)
+			}
+			if !tc.wantValid && !slices.ContainsFunc(report.Errors, func(issue plugins.Issue) bool {
+				return issue.Code == plugins.CodeIncompatiblePluginAPI && issue.Path == "/run/inherit_listener"
+			}) {
+				t.Fatalf("expected incompatible_plugin_api at /run/inherit_listener, got %+v", report.Errors)
+			}
+		})
 	}
 }

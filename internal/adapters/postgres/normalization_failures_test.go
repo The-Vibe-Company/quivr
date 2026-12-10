@@ -2,12 +2,15 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -48,6 +51,7 @@ type pluginWorld struct {
 	corpusID string
 	manifest string
 	port     int
+	listener *net.TCPListener
 	proc     *devhost.Process
 	output   io.Writer
 	pin      *plugins.Pin
@@ -74,8 +78,20 @@ func newPluginWorld(t *testing.T, ctx context.Context, name string) *pluginWorld
 	if err := os.WriteFile(w.manifest, []byte(faultyManifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if w.port, err = devhost.FreePort("127.0.0.1"); err != nil {
+	listener, err := devhost.Listen("127.0.0.1", 0)
+	if err != nil {
 		t.Fatal(err)
+	}
+	w.port = listener.Addr().(*net.TCPAddr).Port
+	if devhost.SupportsListenerHandoff {
+		w.listener = listener
+		t.Cleanup(func() {
+			if w.listener != nil {
+				_ = w.listener.Close()
+			}
+		})
+	} else {
+		_ = listener.Close()
 	}
 	w.pin, err = plugins.LoadPin(plugins.PinConfig{Manifest: w.manifest, Endpoint: "http://127.0.0.1:" + strconv.Itoa(w.port), Routes: []plugins.RouteConfig{{MediaType: "text/markdown"}, {MediaType: "text/x-optional", Mode: plugins.RouteOptional}}})
 	if err != nil {
@@ -111,16 +127,19 @@ func liveOf(t *testing.T, pin *plugins.Pin) *plugins.Live {
 // start runs the fake plugin in mode on the world's fixed port.
 func (w *pluginWorld) start(mode string) {
 	w.t.Helper()
-	proc, err := devhost.Start(devhost.Options{Command: fakeplugin.Command(), Manifest: w.manifest, Port: w.port, Output: w.output, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + mode}})
+	proc, err := devhost.Start(devhost.Options{
+		Command: fakeplugin.Command(), Manifest: w.manifest, Port: w.port, Output: w.output,
+		InheritListener: true, Listener: w.listener, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + mode},
+	})
 	if err != nil {
 		w.t.Fatal(err)
 	}
+	w.proc = proc
 	ctx, cancel := context.WithTimeout(w.ctx, 15*time.Second)
 	defer cancel()
 	if err := proc.WaitHealthy(ctx); err != nil {
 		w.t.Fatal(err)
 	}
-	w.proc = proc
 }
 
 // accept accepts a routed Blob of mediaType under recordKey.
@@ -210,14 +229,34 @@ func TestPluginKilledMidInvocationConvergesOnOneManifest(t *testing.T) {
 	if n := w.count("SELECT count(*) FROM normalizations WHERE organization=$1"); n != 0 {
 		t.Fatalf("the lost invocation recorded %d outcomes", n)
 	}
-	// While the plugin is down, retries stay unavailability and never count.
-	if err := w.service.Normalize(ctx, w.org, receipt.ID); err == nil {
-		t.Fatal("normalized without a plugin")
+	// Release the parent copy so the down step sees a dead endpoint.
+	if w.listener != nil {
+		if err := w.listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		w.listener = nil
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(w.port))
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("dialing the stopped plugin on %s: got %v, want connection refused", addr, err)
+	}
+	if err := w.service.Normalize(ctx, w.org, receipt.ID); err == nil || !strings.Contains(err.Error(), "plugin_unavailable") {
+		t.Fatalf("normalizing with a stopped plugin: got %v, want plugin_unavailable", err)
 	}
 	if n := w.count("SELECT count(*) FROM normalization_attempts WHERE organization=$1"); n != 0 {
 		t.Fatalf("unavailability counted %d attempts", n)
 	}
 
+	if devhost.SupportsListenerHandoff {
+		w.listener, err = devhost.Listen("127.0.0.1", w.port)
+		if err != nil {
+			t.Fatalf("rebind plugin port %d: %v", w.port, err)
+		}
+	}
 	w.start("ok")
 	for i := 0; i < 3; i++ {
 		if err := w.service.Normalize(ctx, w.org, receipt.ID); err != nil {
