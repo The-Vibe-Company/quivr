@@ -177,7 +177,7 @@ type RetrievalConfig struct {
 	// set below 5s.
 	CoverageRefresh string `json:"coverage_refresh"`
 	// HydrationBlobCacheBytes bounds the API's in-memory content-addressed text
-	// blob LRU cache in bytes (default 64 MiB; 0 disables; at most 1 GiB).
+	// blob LRU cache in bytes (default 64 MiB; 0 disables; at most 16 GiB).
 	HydrationBlobCacheBytes *int64 `json:"hydration_blob_cache_bytes,omitempty"`
 	// ModalityCentering configures opt-in GR-CLIP first-order modality-gap
 	// centering for multi-corpus semantic search sharing one vector space.
