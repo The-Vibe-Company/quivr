@@ -171,9 +171,41 @@ export function describe(record, version, receivedAt) {
 }
 
 const sortKey = (item) => item.received_at || item.published_at || "";
-export const newestFirst = (a, b) =>
-  sortKey(b).localeCompare(sortKey(a)) ||
-  a.record_id.localeCompare(b.record_id);
+export const newestFirst = (a, b) => {
+  const ka = sortKey(a);
+  const kb = sortKey(b);
+  if (kb !== ka) return kb < ka ? -1 : 1;
+  const ia = a.record_id;
+  const ib = b.record_id;
+  return ia < ib ? -1 : ia > ib ? 1 : 0;
+};
+
+// Drains a pre-built array in FIFO order with bounded concurrency using an
+// O(1) index-head cursor rather than O(N) Array.prototype.shift().
+async function drainQueue(queue, concurrency, work, shouldStop) {
+  const length = queue.length;
+  if (!length) return;
+  let head = 0;
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, length) }, async () => {
+      while (!failed && head < length) {
+        if (shouldStop?.()) return;
+        const index = head;
+        head += 1;
+        const entry = queue[index];
+        queue[index] = undefined;
+        try {
+          const pending = work(entry, index);
+          if (pending !== undefined) await pending;
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
+    }),
+  );
+}
 
 /** Parses a text/event-stream body into {id, event, data} messages. */
 export async function* serverEvents(body, onChunk = () => {}) {
@@ -227,6 +259,8 @@ export const unlisted = (status) =>
 
 export function createFeed({ core, key, corpus, upstream, index, onVersion, records = createRecordReads() }) {
   const items = new Map();
+  // Cached sorted top-SNAPSHOT_ITEMS slice; invalidated on any items mutation.
+  let snapshotCache = null;
   // The streams of browsers following this corpus (views.mjs), told of each
   // item, removal, reset and liveness.
   const listeners = new Set();
@@ -265,12 +299,16 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
       items.delete(oldest.record_id);
       if (oldest.record_id === item.record_id) return;
     }
+    snapshotCache = null;
     broadcast("item", item);
   }
   function remove(id) {
     records.dropRecord(id);
     index?.drop(id);
-    if (items.delete(id)) broadcast("remove", { record_id: id });
+    if (items.delete(id)) {
+      snapshotCache = null;
+      broadcast("remove", { record_id: id });
+    }
   }
 
   const versionOf = (record) => records.getVersion(record.record_id, record.current_version_id);
@@ -386,14 +424,15 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
     if (stopped) return;
     const { absent, denied } = await prefetchVersions(listed);
     const queue = listed.filter((record) => !absent.has(record.record_id) && !denied.has(record.record_id));
-    await Promise.all(
-      Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
+    await drainQueue(
+      queue,
+      HYDRATE_CONCURRENCY,
+      async (record) => {
         // One unreadable Record must not keep the others out of the feed.
-        for (let record; !stopped && (record = queue.shift());) {
-          const read = record.source?.corpus_id ? hydrateListed(record) : hydrate(record.record_id);
-          await read.catch(() => {});
-        }
-      }),
+        const read = record.source?.corpus_id ? hydrateListed(record) : hydrate(record.record_id);
+        await read.catch(() => {});
+      },
+      () => stopped,
     );
     if (!page?.next_page_cursor) {
       const present = new Set(listed.filter((record) => !absent.has(record.record_id)).map((record) => record.record_id));
@@ -500,6 +539,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
   async function resync() {
     index?.invalidate();
     counts.clear();
+    snapshotCache = null;
     await sync();
     broadcast("reset", {});
     notify("reset");
@@ -509,35 +549,39 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
   // same Version. A Version that is gone is left out; any other failure fails
   // the page, so the browser retries it rather than skip the Record.
   async function describeListed(records) {
-    const out = [];
-    const queue = records
-      .filter(
-        (record) =>
-          !record.withdrawn &&
-          record.current_version_id &&
-          record.source?.corpus_id === corpus,
-      )
-      .map((record, index) => ({ record, index }));
+    const queue = records.filter(
+      (record) =>
+        !record.withdrawn &&
+        record.current_version_id &&
+        record.source?.corpus_id === corpus,
+    );
     if (stopped) throw unlisted(409);
-    const { absent, denied } = await prefetchVersions(queue.map(({ record }) => record));
-    await Promise.all(
-      Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
-        for (let next; (next = queue.shift()); ) {
-          const { record, index } = next;
-          const known = items.get(record.record_id);
-          if (known?.version_id === record.current_version_id) {
-            out[index] = known;
-            continue;
-          }
-          if (denied.has(record.record_id)) throw unlisted(503);
-          if (absent.has(record.record_id)) continue;
-          const version = await readVersion(record).catch(() => { throw unlisted(503); });
-          if (!version) continue;
-          const acceptedAt = date(version.accepted_at);
-          onVersion?.(record.record_id, version.version_id, acceptedAt);
-          out[index] = describe(record, version, acceptedAt);
+    const { absent, denied } = await prefetchVersions(queue);
+    const out = new Array(queue.length);
+    await drainQueue(
+      queue,
+      HYDRATE_CONCURRENCY,
+      (record, index) => {
+        const known = items.get(record.record_id);
+        if (known?.version_id === record.current_version_id) {
+          out[index] = known;
+          return;
         }
-      }),
+        if (denied.has(record.record_id)) throw unlisted(503);
+        if (absent.has(record.record_id)) return;
+        return readVersion(record).then(
+          (version) => {
+            if (!version) return;
+            const acceptedAt = date(version.accepted_at);
+            onVersion?.(record.record_id, version.version_id, acceptedAt);
+            out[index] = describe(record, version, acceptedAt);
+          },
+          () => {
+            throw unlisted(503);
+          },
+        );
+      },
+      () => stopped,
     );
     if (stopped) throw unlisted(409);
     return out.filter(Boolean);
@@ -562,13 +606,9 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
       { accepted_before: bounds.at(-1) },
     ];
     const results = new Array(ranges.length);
-    const queue = ranges.map((range, index) => ({ range, index }));
-    await Promise.all(
-      Array.from({ length: COUNT_CONCURRENCY }, async () => {
-        for (let next; (next = queue.shift()); )
-          results[next.index] = await count(next.range);
-      }),
-    );
+    await drainQueue(ranges, COUNT_CONCURRENCY, async (range, index) => {
+      results[index] = await count(range);
+    });
     return {
       total: results[0],
       days: results.slice(1, -1),
@@ -602,6 +642,7 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
     stop() {
       stopped = true;
       counts.clear();
+      snapshotCache = null;
       following?.abort();
       setLive(false);
       broadcast("stopped");
@@ -624,8 +665,13 @@ export function createFeed({ core, key, corpus, upstream, index, onVersion, reco
     },
     async snapshot() {
       await start();
+      if (!snapshotCache) {
+        snapshotCache = Object.freeze(
+          [...items.values()].sort(newestFirst).slice(0, SNAPSHOT_ITEMS),
+        );
+      }
       return {
-        items: [...items.values()].sort(newestFirst).slice(0, SNAPSHOT_ITEMS),
+        items: snapshotCache.slice(),
         live,
       };
     },
