@@ -374,3 +374,63 @@ func execFacetConcurrency(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 		t.Fatalf("fixture statement failed: %v", err)
 	}
 }
+
+// Rows written inside a PL/pgSQL exception block carry the subtransaction's
+// XID, so comparing xmin with the top-level XID shows which path allocated
+// them. Far from every ID bound, new dictionary keys must not enter one.
+func TestFacetDictionaryAllocationAvoidsSubtransactionFarFromExhaustion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, setup    string
+		subtransaction bool
+	}{
+		{"far from bounds", "", false},
+		{"value IDs near bound", "SELECT setval('facet_value_ids',-2147483648+1024,true)", true},
+		{"field IDs near bound", "SELECT setval('facet_field_ids',-2147483648+1024,true)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			pool := facetConcurrencyPool(t, ctx)
+			if tc.setup != "" {
+				execFacetConcurrency(t, ctx, pool, tc.setup)
+				pool.Reset() // No backend may reuse dictionary IDs cached before setval.
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if _, err := tx.Exec(ctx, `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+VALUES ('fixture','newer','generation','{"published_at":"2026-01-02T03:04:05.678Z","category":"fresh"}')`); err != nil {
+				t.Fatal(err)
+			}
+			var top string
+			var values, inTop, mapped, unavailable int
+			if err := tx.QueryRow(ctx, `SELECT pg_current_xact_id()::xid::text,
+ (SELECT count(*) FROM facet_values),
+ (SELECT count(*) FROM facet_values WHERE xmin::text=pg_current_xact_id()::xid::text),
+ (SELECT count(*) FROM facet_versions),
+ (SELECT count(*) FROM facet_scopes WHERE compact_unavailable)`).Scan(&top, &values, &inTop, &mapped, &unavailable); err != nil {
+				t.Fatal(err)
+			}
+			if values != 2 || mapped != 1 || unavailable != 0 {
+				t.Fatalf("compact values/mappings/unavailable scopes=%d/%d/%d, want 2/1/0", values, mapped, unavailable)
+			}
+			if got := inTop != values; got != tc.subtransaction {
+				t.Fatalf("dictionary allocated in a subtransaction=%t (%d of %d values outside top-level XID %s), want %t",
+					got, values-inTop, values, top, tc.subtransaction)
+			}
+			// Exact instants stay distinct dictionary keys: range filters read
+			// date_epoch_ms at millisecond precision.
+			var epoch int64
+			if err := tx.QueryRow(ctx, `SELECT d.date_epoch_ms FROM facet_values d JOIN facet_fields f USING (scope_id,field_id)
+ WHERE f.field='published_at'`).Scan(&epoch); err != nil {
+				t.Fatal(err)
+			}
+			if want := int64(1767323045678); epoch != want {
+				t.Fatalf("published_at date_epoch_ms=%d, want %d", epoch, want)
+			}
+		})
+	}
+}
