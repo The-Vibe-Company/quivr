@@ -1673,3 +1673,69 @@ func TestQueryTokenBoundLatinAndCompatibility(t *testing.T) {
 		t.Fatalf("bound %d must trigger an exact token count for expanding compatibility ligatures", got)
 	}
 }
+
+// Owns the vector LRU cache contract: 4096-entry and 32 MiB byte eviction caps,
+// caller slice mutation isolation, and race-free concurrent reuse.
+func TestVectorCacheLRUEvictionAndIsolation(t *testing.T) {
+	makeKey := func(n int) [32]byte {
+		var k [32]byte
+		k[0], k[1], k[2] = byte(n), byte(n>>8), byte(n>>16)
+		return k
+	}
+
+	c := testConfig("openai", "http://127.0.0.1:9")
+	ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+	for n := range 4096 {
+		ing.put(makeKey(n), []float32{float32(n + 1), 1, 2, 3})
+	}
+	got0 := ing.get(makeKey(0))
+	if len(got0) != 4 || got0[0] != 1 {
+		t.Fatalf("key 0 = %v, want [1 1 2 3]", got0)
+	}
+	got0[0] = -999
+	if check := ing.get(makeKey(0)); check[0] != 1 {
+		t.Fatalf("caller mutation leaked into cache: got %v", check)
+	}
+	ing.put(makeKey(4096), []float32{4097, 1, 2, 3})
+	if len(ing.cache) != 4096 || ing.get(makeKey(1)) != nil || ing.get(makeKey(0)) == nil || ing.get(makeKey(4096)) == nil {
+		t.Fatalf("count-cap LRU mismatch: len=%d key1=%v key0=%v key4096=%v", len(ing.cache), ing.get(makeKey(1)), ing.get(makeKey(0)), ing.get(makeKey(4096)))
+	}
+
+	// 32 MiB byte cap: 2048 * 4096 float32s (16 KiB each) fills 32 MiB before 4096 entries.
+	byteIng := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+	big := make([]float32, 4096)
+	for n := range 2050 {
+		big[0] = float32(n + 1)
+		byteIng.put(makeKey(n), big)
+	}
+	if byteIng.bytes > 32<<20 || len(byteIng.cache) != 2048 {
+		t.Fatalf("byte-cap eviction mismatch: bytes=%d len=%d", byteIng.bytes, len(byteIng.cache))
+	}
+	if byteIng.get(makeKey(0)) != nil || byteIng.get(makeKey(1)) != nil {
+		t.Fatal("expected oldest entries to be evicted under 32 MiB cap")
+	}
+	if got := byteIng.get(makeKey(2049)); len(got) != 4096 || got[0] != 2050 {
+		t.Fatalf("newest entry mismatch under 32 MiB cap: len=%d first=%v", len(got), got[0])
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			v := make([]float32, 768)
+			for n := range 150 {
+				id := 5000 + g*1000 + n
+				for j := range v {
+					v[j] = float32(id) + float32(j)*0.01
+				}
+				k := makeKey(id)
+				ing.put(k, v)
+				if got := ing.get(k); got != nil {
+					if len(got) != 768 || got[0] != float32(id) || got[767] != float32(id)+767*0.01 {
+						t.Errorf("cached vector corrupted for id=%d: len=%d first=%v last=%v", id, len(got), got[0], got[len(got)-1])
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+}

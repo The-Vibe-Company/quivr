@@ -1,14 +1,19 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -337,7 +342,191 @@ func TestLocalQueryClientPoolsLoopbackConnectionsWithoutCompression(t *testing.T
 	}
 
 	// Remote providers keep default compression: only the loopback path opts out.
-	if remote, ok := newProviderHTTPClient(time.Second, 4).Transport.(*http.Transport); !ok || remote.DisableCompression {
-		t.Fatalf("remote provider transport must keep compression: %T", remote)
+	if remote, ok := newProviderHTTPClient(time.Second, 4).Transport.(*http.Transport); !ok || remote.DisableCompression || remote.ReadBufferSize != 64<<10 || remote.WriteBufferSize != 64<<10 {
+		t.Fatalf("remote provider transport mismatch: %T", remote)
 	}
+}
+
+// Owns response buffer pooling, cap bounds, slab 3-index isolation, and
+// concurrent reuse safety under -race.
+func TestResponseBufferPoolAndSlabDecode(t *testing.T) {
+	t.Run("cap bounds and pool retention", func(t *testing.T) {
+		pool := make(chan *[]byte, 2)
+		// Chunked (ContentLength == -1) within maxPooledResponseBytes is pooled.
+		chunkedPayload := bytes.Repeat([]byte("a"), 64<<10)
+		bp := acquireResponseBuf(pool, -1, initialResponseBufCap)
+		got, err := readResponseBody(bytes.NewReader(chunkedPayload), bp, maxResponseBodyBytes+1)
+		if err != nil || len(got) != len(chunkedPayload) {
+			t.Fatalf("chunked read: len=%d err=%v", len(got), err)
+		}
+		releaseResponseBuf(pool, bp)
+		if len(pool) != 1 {
+			t.Fatalf("expected chunked buffer <= 2 MiB to be pooled, pool len=%d", len(pool))
+		}
+
+		// Oversized buffer (> maxPooledResponseBytes) must not be retained in pool.
+		oversized := make([]byte, maxPooledResponseBytes+1024)
+		bigBP := acquireResponseBuf(pool, int64(len(oversized)), initialResponseBufCap)
+		if gotBig, err := readResponseBody(bytes.NewReader(oversized), bigBP, maxResponseBodyBytes+1); err != nil || len(gotBig) != len(oversized) {
+			t.Fatalf("oversized read: len=%d err=%v", len(gotBig), err)
+		}
+		releaseResponseBuf(pool, bigBP)
+		if len(pool) != 0 {
+			t.Fatalf("expected > 2 MiB buffer to be dropped, pool len=%d", len(pool))
+		}
+
+		// Exact maxResponseBodyBytes accepted; +1 exceeds limit and triggers invalid_provider_response.
+		for _, tc := range []struct {
+			name    string
+			size    int
+			wantErr bool
+		}{
+			{"exact_16MiB", maxResponseBodyBytes, false},
+			{"over_16MiB", maxResponseBodyBytes + 1, true},
+		} {
+			prefix := `{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}],"pad":"`
+			suffix := `"}`
+			pad := tc.size - len(prefix) - len(suffix)
+			body := make([]byte, 0, tc.size)
+			body = append(body, prefix...)
+			body = append(body, bytes.Repeat([]byte("x"), pad)...)
+			body = append(body, suffix...)
+			c := testConfig("openai", "http://fake.local")
+			c.MaxRetries = 0
+			ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+			ing.provider.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: int64(len(body)),
+					Header:        make(http.Header),
+					Body:          io.NopCloser(bytes.NewReader(body)),
+				}, nil
+			})}
+			cost := 8
+			vecs, err := ing.provider.requestWithCost(t.Context(), []string{"x"}, "document", []string{"inv"}, false, &cost)
+			if tc.wantErr {
+				var ie *quivrplugin.IngestError
+				if !errors.As(err, &ie) || ie.Code != "invalid_provider_response" {
+					t.Fatalf("%s: err=%v, want invalid_provider_response", tc.name, err)
+				}
+			} else if err != nil || len(vecs) != 1 || len(vecs[0]) != 8 {
+				t.Fatalf("%s: vecs=%d err=%v, want 1 vector", tc.name, len(vecs), err)
+			}
+		}
+	})
+
+	t.Run("concurrent reuse and slab isolation", func(t *testing.T) {
+		const dims = 64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Input) != 2 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			id, err := strconv.Atoi(req.Input[0])
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if id%5 == 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"code":"context_length_exceeded"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if id%2 == 1 {
+				// Base64 response with known Content-Length.
+				v0, v1 := make([]float32, dims), make([]float32, dims)
+				for j := range dims {
+					v0[j] = float32(id) + float32(j)*0.01
+					v1[j] = float32(id+1000) + float32(j)*0.01
+				}
+				_, _ = fmt.Fprintf(w, `{"data":[{"index":1,"embedding":"%s"},{"index":0,"embedding":"%s"}],"usage":{"prompt_tokens":%d}}`, base64Vector(v1), base64Vector(v0), id)
+				return
+			}
+			// Chunked float JSON response (ContentLength == -1 via Flush).
+			flusher, _ := w.(http.Flusher)
+			var b bytes.Buffer
+			b.WriteString(`{"data":[`)
+			for item := range 2 {
+				if item > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, `{"index":%d,"embedding":[`, item)
+				base := float32(id + item*1000)
+				for j := range dims {
+					if j > 0 {
+						b.WriteByte(',')
+					}
+					b.WriteString(strconv.FormatFloat(float64(base+float32(j)*0.01), 'g', -1, 32))
+				}
+				b.WriteString(`]}`)
+			}
+			fmt.Fprintf(&b, `],"usage":{"prompt_tokens":%d}}`, id)
+			raw := b.Bytes()
+			mid := len(raw) / 2
+			_, _ = w.Write(raw[:mid])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = w.Write(raw[mid:])
+		}))
+		defer srv.Close()
+
+		c := testConfig("openai", srv.URL)
+		c.Dimensions = dims
+		c.EncodingFormat = "base64"
+		c.MaxRetries = 0
+		ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+
+		var wg sync.WaitGroup
+		for g := range 16 {
+			wg.Go(func() {
+				for n := range 15 {
+					id := g*100 + n + 1
+					cost := 16
+					vecs, err := ing.provider.requestWithCost(t.Context(), []string{strconv.Itoa(id), "second"}, "document", []string{"inv"}, false, &cost)
+					if id%5 == 0 {
+						var refusal *inputRefusal
+						if !errors.As(err, &refusal) {
+							t.Errorf("id=%d: err=%v, want *inputRefusal", id, err)
+						}
+						continue
+					}
+					if err != nil {
+						t.Errorf("id=%d: unexpected error: %v", id, err)
+						return
+					}
+					if len(vecs) != 2 || len(vecs[0]) != dims || len(vecs[1]) != dims {
+						t.Errorf("id=%d: unexpected shape %d", id, len(vecs))
+						return
+					}
+					if cap(vecs[0]) != dims || cap(vecs[1]) != dims {
+						t.Errorf("id=%d: slab slices must cap at dims (%d, %d)", id, cap(vecs[0]), cap(vecs[1]))
+						return
+					}
+					for item := range 2 {
+						base := float32(id + item*1000)
+						for j := range dims {
+							want := base + float32(j)*0.01
+							if vecs[item][j] != want {
+								t.Errorf("id=%d vec[%d][%d] = %v, want %v", id, item, j, vecs[item][j], want)
+								return
+							}
+						}
+					}
+					// Appending to vecs[0] must not overwrite vecs[1] in the shared slab.
+					orig := vecs[1][0]
+					_ = append(vecs[0], -1)
+					if vecs[1][0] != orig {
+						t.Errorf("id=%d: append to vecs[0] mutated vecs[1][0]", id)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+	})
 }

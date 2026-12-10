@@ -156,6 +156,25 @@ type inputRefusal struct {
 
 func (e *inputRefusal) Unwrap() error { return e.IngestError }
 
+// Keep fields in wire order so typed encoding retains the same JSON bytes
+// as the original sorted maps.
+type openaiTextBody struct {
+	Dimensions     *int     `json:"dimensions,omitempty"`
+	EncodingFormat string   `json:"encoding_format,omitempty"`
+	Input          []string `json:"input"`
+	Model          string   `json:"model"`
+}
+
+type cohereTextBody struct {
+	EmbeddingTypes  []string `json:"embedding_types"`
+	InputType       string   `json:"input_type"`
+	Model           string   `json:"model"`
+	OutputDimension *int     `json:"output_dimension,omitempty"`
+	Texts           []string `json:"texts"`
+}
+
+var cohereFloatTypes = []string{"float"}
+
 // requestWithCost sends one embedding request using a precomputed token cost
 // when available, avoiding redundant tokenizer exchanges.
 func (p provider) requestWithCost(ctx context.Context, inputs []string, mode string, invocations []string, admitted bool, knownCost *int) ([][]float32, error) {
@@ -169,9 +188,38 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 		}
 		return nil, quivrplugin.TerminalIngestError("provider_credentials", "EMBED_API_KEY is required")
 	}
-	path := "/embeddings"
-	if c.Format != "openai" {
+	var (
+		body any
+		path = "/embeddings"
+	)
+	if c.Format == "openai" {
+		reqBody := openaiTextBody{
+			EncodingFormat: c.EncodingFormat,
+			Input:          inputs,
+			Model:          c.Model,
+		}
+		if c.SendDimensions {
+			dimensions := c.Dimensions
+			reqBody.Dimensions = &dimensions
+		}
+		body = reqBody
+	} else {
 		path = "/embed"
+		inputType := "search_document"
+		if mode == "query" {
+			inputType = "search_query"
+		}
+		reqBody := cohereTextBody{
+			EmbeddingTypes: cohereFloatTypes,
+			InputType:      inputType,
+			Model:          c.Model,
+			Texts:          inputs,
+		}
+		if c.SendDimensions {
+			dimensions := c.Dimensions
+			reqBody.OutputDimension = &dimensions
+		}
+		body = reqBody
 	}
 	estimate := 0
 	if knownCost != nil {
@@ -186,7 +234,7 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 			return nil, err
 		}
 	}
-	return p.sendEncoded(ctx, marshalTextRequestBody(c, inputs, mode), path, len(inputs), mode, invocations, admitted, estimate)
+	return p.send(ctx, body, path, len(inputs), mode, invocations, admitted, estimate)
 }
 
 // imageInput is one image the model embeds, sent inline as base64 with an
@@ -231,7 +279,7 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 		path = "/embeddings-paired"
 	}
 	count := len(images) * width
-	return p.sendEncoded(ctx, marshalImageRequestBody(c, images), path, count, mode, invocations, admitted, imageTokenEstimate*count)
+	return p.send(ctx, imageRequestBody(c, images), path, count, mode, invocations, admitted, imageTokenEstimate*count)
 }
 
 // Keep fields in wire order so typed encoding retains the same JSON bytes
@@ -297,12 +345,11 @@ func incompleteEmbedding(e *quivrplugin.IngestError, message string) *quivrplugi
 	}
 }
 
-// sendEncoded posts one pre-marshaled embedding request with bounded retries and
-// returns count validated vectors. encoded must be a fresh, unpooled slice safe
-// for net/http's async request body writes across retries. admitted means the
-// caller already holds a gate slot.
-func (p provider) sendEncoded(ctx context.Context, encoded []byte, path string, count int, mode string, invocations []string, admitted bool, estimate int) ([][]float32, error) {
+// send posts one embedding request with bounded retries and returns count
+// validated vectors. admitted means the caller already holds a gate slot.
+func (p provider) send(ctx context.Context, body any, path string, count int, mode string, invocations []string, admitted bool, estimate int) ([][]float32, error) {
 	c := p.config
+	encoded, _ := json.Marshal(body)
 	client := p.client
 	if client == nil {
 		client = newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, c.MaxConcurrentRequests)
@@ -590,15 +637,6 @@ func retryAfter(value string, now time.Time) (time.Duration, bool) {
 	return 0, false
 }
 func decodeVectors(raw []byte, c configuration, count int) ([][]float32, int, bool, error) {
-	if c.Format != "cohere" {
-		if vectors, tokens, known, ok := decodeOpenAIVectorsFast(raw, c.Dimensions, c.Metric, count); ok {
-			return vectors, tokens, known, nil
-		}
-	}
-	return decodeVectorsStandard(raw, c, count)
-}
-
-func decodeVectorsStandard(raw []byte, c configuration, count int) ([][]float32, int, bool, error) {
 	var response struct {
 		Data []struct {
 			Index     *int            `json:"index"`
@@ -629,15 +667,20 @@ func decodeVectorsStandard(raw []byte, c configuration, count int) ([][]float32,
 		if len(response.Data) != count {
 			return nil, 0, false, bad
 		}
+		var slab []float32
+		if count > 0 && c.Dimensions > 0 {
+			slab = make([]float32, count*c.Dimensions)
+		}
 		for _, item := range response.Data {
 			if item.Index == nil || *item.Index < 0 || *item.Index >= count || vectors[*item.Index] != nil {
 				return nil, 0, false, bad
 			}
-			vector, ok := decodeEmbedding(item.Embedding, c.Dimensions)
-			if !ok {
+			idx := *item.Index
+			dst := slab[idx*c.Dimensions : (idx+1)*c.Dimensions : (idx+1)*c.Dimensions]
+			if !decodeEmbeddingInto(item.Embedding, dst) {
 				return nil, 0, false, bad
 			}
-			vectors[*item.Index] = vector
+			vectors[idx] = dst
 		}
 	}
 	known := tokens != nil && *tokens >= 0
@@ -666,22 +709,14 @@ func decodeVectorsStandard(raw []byte, c configuration, count int) ([][]float32,
 	return vectors, n, known, nil
 }
 
-// decodeEmbedding reads one OpenAI embedding: a JSON array of numbers, or the
-// base64 string of its little-endian float32 values that encoding_format
-// "base64" asks for. Either form is accepted whatever was requested, since
-// compatible servers differ. A null, malformed or wrong-length value is
-// refused; the length is checked before anything is allocated.
-func decodeEmbedding(raw json.RawMessage, dimensions int) ([]float32, bool) {
+// decodeEmbeddingInto reads one OpenAI embedding (JSON number array or base64
+// little-endian float32 string) directly into dst. Either form is accepted
+// whatever was requested, since compatible servers differ.
+func decodeEmbeddingInto(raw json.RawMessage, dst []float32) bool {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || raw[0] != '"' {
-		if len(raw) > 0 && raw[0] == '[' && dimensions > 0 {
-			vector := make([]float32, dimensions)
-			if end, ok := decodeFloatArrayInto(raw, 0, vector, false); ok && skipJSONSpace(raw, end) == len(raw) {
-				return vector, true
-			}
-		}
-		var vector []float32
-		return vector, json.Unmarshal(raw, &vector) == nil && vector != nil
+		v := dst[:0:len(dst)]
+		return json.Unmarshal(raw, &v) == nil && v != nil && len(v) == len(dst)
 	}
 	// Base64 never needs JSON escapes, so an unescaped string is decoded in
 	// place; only a string with escapes (such as "\/") is unquoted first.
@@ -689,17 +724,15 @@ func decodeEmbedding(raw json.RawMessage, dimensions int) ([]float32, bool) {
 	if len(text) == 0 || text[len(text)-1] != '"' || bytes.IndexByte(text[:len(text)-1], '\\') >= 0 {
 		var unquoted string
 		if json.Unmarshal(raw, &unquoted) != nil {
-			return nil, false
+			return false
 		}
 		text = []byte(unquoted + `"`)
 	}
 	text = text[:len(text)-1]
-	if len(text) != base64.StdEncoding.EncodedLen(4*dimensions) {
-		return nil, false
+	if len(text) != base64.StdEncoding.EncodedLen(4*len(dst)) {
+		return false
 	}
-	// Decode aligned chunks through a fixed buffer straight into the vector:
-	// one allocation per embedding instead of three.
-	vector := make([]float32, dimensions)
+	// Decode aligned chunks through a fixed buffer straight into dst.
 	var chunk [3 * 256]byte
 	at := 0
 	for len(text) > 0 {
@@ -707,16 +740,26 @@ func decodeEmbedding(raw json.RawMessage, dimensions int) ([]float32, bool) {
 		got, err := base64.StdEncoding.Decode(chunk[:], text[:n])
 		// A full chunk is 768 bytes, whole floats; padding anywhere but the
 		// end leaves a partial float or too few of them.
-		if err != nil || got%4 != 0 || at+got/4 > dimensions {
-			return nil, false
+		if err != nil || got%4 != 0 || at+got/4 > len(dst) {
+			return false
 		}
 		for k := 0; k+4 <= got; k += 4 {
-			vector[at] = math.Float32frombits(binary.LittleEndian.Uint32(chunk[k:]))
+			dst[at] = math.Float32frombits(binary.LittleEndian.Uint32(chunk[k:]))
 			at++
 		}
 		text = text[n:]
 	}
-	if at != dimensions {
+	return at == len(dst)
+}
+
+// decodeEmbedding reads one OpenAI embedding into a newly allocated slice of
+// length dimensions.
+func decodeEmbedding(raw json.RawMessage, dimensions int) ([]float32, bool) {
+	if dimensions <= 0 {
+		return nil, false
+	}
+	vector := make([]float32, dimensions)
+	if !decodeEmbeddingInto(raw, vector) {
 		return nil, false
 	}
 	return vector, true
