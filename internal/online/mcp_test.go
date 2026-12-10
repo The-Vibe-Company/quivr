@@ -127,7 +127,7 @@ func TestMCPReadToolsReachThePublicAPI(t *testing.T) {
 		[2]any{"list_search_profiles", map[string]any{}},
 		[2]any{"search", searchArgs},
 		[2]any{"facets", map[string]any{"corpus_ids": []string{"cor_1"}, "fields": []any{map[string]any{"field": "metadata.published_at", "interval": "month"}}, "accepted_after": "2026-01-01T00:00:00Z"}},
-		[2]any{"list_records", map[string]any{"corpus_ids": []string{"cor_1", "cor_2"}, "order": "accepted_at_desc", "modality": "text", "metadata": []any{map[string]any{"field": "metadata.language", "any_of": []string{"fr"}}}}},
+		[2]any{"list_records", map[string]any{"corpus_ids": []string{"cor_1", "cor_2"}, "order": "accepted_at_desc", "modality": "text", "metadata": []any{map[string]any{"field": "metadata.published_at", "gte": "2026-12-01T00:00:00.000Z", "lte": "2026-12-31T23:59:59.999Z"}}}},
 		[2]any{"count_records", map[string]any{"corpus_id": "cor_1", "accepted_before": "2026-02-01T00:00:00Z"}},
 		[2]any{"read_record", map[string]any{"record_id": "rec_1"}},
 		[2]any{"read_record", map[string]any{"record_id": "rec_1", "part_keys": []string{"body"}, "offset": 5, "max_chars": 4}},
@@ -173,7 +173,7 @@ func TestMCPReadToolsReachThePublicAPI(t *testing.T) {
 	if q := seen("/v0/facets"); !strings.Contains(q, `"interval":"month"`) || !strings.Contains(q, `"accepted_after":"2026-01-01T00:00:00Z"`) {
 		t.Errorf("facets request %s", q)
 	}
-	if q := seen("/v0/records"); !strings.Contains(q, "corpus_ids=cor_1,cor_2") || !strings.Contains(q, "order=accepted_at_desc") || !strings.Contains(q, "metadata=%5B%7B") {
+	if q := seen("/v0/records"); !strings.Contains(q, "corpus_ids=cor_1,cor_2") || !strings.Contains(q, "order=accepted_at_desc") || !strings.Contains(q, "metadata=%5B%7B") || !strings.Contains(q, "2026-12-31T23%3A59%3A59.999Z") {
 		t.Errorf("list_records query %s", q)
 	}
 	if q := seen("/v0/records/count"); !strings.Contains(q, "corpus_id=cor_1") || !strings.Contains(q, "accepted_before=2026-02-01T00%3A00%3A00Z") || got(4)["count"] != float64(42) {

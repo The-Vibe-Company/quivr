@@ -332,10 +332,10 @@ func TestMultiCorpusRoutingReadsOverlap(t *testing.T) {
 // (rebuild required) instead of counting or listing a partial set, also when
 // mixed with a rebuilt Corpus, while other fields and rebuilt Corpora work.
 func TestPersonsCatalogRoutesRequireRebuiltGeneration(t *testing.T) {
-	routing := &facetRouting{generations: map[string]content.Generation{
+	routing := &personsFacetRouting{facetRouting: &facetRouting{generations: map[string]content.Generation{
 		"corpus_a": {ID: "g_a", MetadataProjected: true, PersonsProjected: true},
 		"corpus_b": {ID: "g_b", MetadataProjected: true},
-	}}
+	}}, incomplete: map[string]bool{}}
 	storage := &facetStorage{}
 	keys := map[string]corpus.Scope{catalogReader: {Organization: "org_a", Actions: []string{"content:read"}, Corpora: []string{"*"}}}
 	catalog := content.RoutedCatalog{RecordCatalog: &memoryCatalog{}, Index: &catalogCursorFixture{}, Fence: &catalogCursorFixture{}}
@@ -371,4 +371,23 @@ func TestPersonsCatalogRoutesRequireRebuiltGeneration(t *testing.T) {
 	browse("corpus_ids=corpus_a,corpus_b", "metadata.persons", 422)
 	browse("corpus_id=corpus_a", "metadata.persons", 200)
 	browse("corpus_id=corpus_b", "metadata.language", 200)
+
+	// A generation that records the capability but holds a Version a previous
+	// writer published without persons is refused like an older generation.
+	routing.incomplete["g_a"] = true
+	facets(`"corpus_a"`, "metadata.persons", "", 422)
+	facets(`"corpus_a"`, "metadata.language", personsFilter, 422)
+	facets(`"corpus_a"`, "metadata.language", "", 200)
+	browse("corpus_id=corpus_a", "metadata.persons", 422)
+	browse("corpus_id=corpus_a", "metadata.language", 200)
+}
+
+// personsFacetRouting answers which generations a previous writer published into.
+type personsFacetRouting struct {
+	*facetRouting
+	incomplete map[string]bool
+}
+
+func (r *personsFacetRouting) PersonsComplete(_ context.Context, _, generationID string) (bool, error) {
+	return !r.incomplete[generationID], nil
 }

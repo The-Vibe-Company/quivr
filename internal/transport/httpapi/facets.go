@@ -1046,6 +1046,23 @@ func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.S
 	}{counts.Items, exclusionsToTransport(excluded), counts.AsOf, counts.Approximate || counts.SampleFraction > 0, counts.SampleFraction})
 }
 
+// requireProjectedFilter refuses a filter, facet or browse on fields that the
+// routed generation cannot answer completely (rebuild required), and reports a
+// failed coverage read as unavailable content.
+func (a *API) requireProjectedFilter(ctx context.Context, org string, g content.Generation, fields []string) error {
+	projects := g.MetadataProjected
+	if projects {
+		var err error
+		if projects, err = a.Retrieval.ProjectsFilter(ctx, org, g, fields); err != nil {
+			return publicerr.ContentUnavailable
+		}
+	}
+	if !projects {
+		return publicerr.MetadataFilterUnavailable
+	}
+	return nil
+}
+
 // facetFieldNames lists the fields a facet request counts or filters on.
 func facetFieldNames(q content.FacetQuery) []string {
 	names := corpus.FieldNames(q.Records.Metadata)
@@ -1099,8 +1116,8 @@ func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.Fac
 			excluded = append(excluded, corpus.CorpusExclusion{CorpusID: id, Fields: fields})
 			continue
 		}
-		if !g.MetadataProjected || !g.ProjectsFilter(facetFieldNames(q)...) {
-			return q, nil, publicerr.MetadataFilterUnavailable
+		if err := a.requireProjectedFilter(ctx, scope.Organization, g, facetFieldNames(q)); err != nil {
+			return q, nil, err
 		}
 		for i, f := range q.Fields {
 			typ := declared[f.Field].Type

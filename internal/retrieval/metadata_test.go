@@ -75,3 +75,46 @@ func TestPersonsFilterRequiresPersonsProjectedGenerations(t *testing.T) {
 		t.Errorf("unfiltered search on an upgraded generation: %v", err)
 	}
 }
+
+// personsRouting adds the stored-row answer a previous binary's publications
+// change: which generations hold only Versions published with persons.
+type personsRouting struct {
+	spaceRouting
+	complete map[string]bool
+	err      error
+}
+
+func (r *personsRouting) PersonsComplete(_ context.Context, _, generationID string) (bool, error) {
+	return r.complete[generationID], r.err
+}
+
+// Owns the search-side reaction to the stored-row answer: a generation that
+// records the capability but holds a Version a previous writer published
+// without persons is refused like an older generation, only for persons; a
+// failed read is unavailable, not an empty or unfiltered result.
+func TestPersonsFilterRequiresEveryStoredVersionToBeProjected(t *testing.T) {
+	p := &fakeProjection{}
+	s := service(p, &fakeEmbeddings{})
+	g := content.Generation{ID: "gen", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", MetadataProjected: true, ItemKeywordsProjected: true, PersonsProjected: true}
+	routing := &personsRouting{spaceRouting: spaceRouting{"a": g}, complete: map[string]bool{"gen": true}}
+	s.Routing = routing
+	search := func(field string) error {
+		_, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"a"},
+			Metadata: []corpus.MetadataFilter{{Field: field, AnyOf: []any{"x"}}}})
+		return err
+	}
+	if err := search("metadata.persons"); err != nil {
+		t.Fatalf("complete generation: %v", err)
+	}
+	routing.complete["gen"] = false
+	if err := search("metadata.persons"); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+		t.Fatalf("generation holding a Version without persons: %v, want metadata_filter_unavailable", err)
+	}
+	if err := search("metadata.language"); err != nil {
+		t.Fatalf("another field on the same generation: %v", err)
+	}
+	routing.err = errors.New("offline")
+	if err := search("metadata.persons"); err == nil || errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+		t.Fatalf("failed coverage read: %v, want an unavailable error", err)
+	}
+}
