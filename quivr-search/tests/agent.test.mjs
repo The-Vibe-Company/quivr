@@ -386,3 +386,25 @@ test("a hit that names no corpus is placed by the corpus searched or by the engi
     }
   });
 });
+
+test("an instance at its concurrency limit answers 429 with Retry-After, and frees the slot when the turn ends", async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const { url, modelRequests, agent } = await startAgent(t, {
+    env: { DEMO_AGENT_MAX_CONCURRENCY: "1" },
+    script: (call) => (modelRequests.length === 1 ? { ...say("Fin."), hold: held } : say("Fin.")),
+  });
+  const body = { messages: [{ role: "user", parts: [{ type: "text", text: "Quoi ?" }] }] };
+  const first = fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  await until(() => agent.active === 1, "the first turn to start");
+
+  const second = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  assert.deepEqual([second.status, second.headers.get("retry-after"), (await second.json()).error], [429, "2", "L’agent est occupé. Réessayez dans un instant."]);
+
+  release();
+  await (await first).text();
+  await until(() => agent.active === 0, "the slot to be freed");
+  const third = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  assert.equal(third.status, 200);
+  await third.text();
+});
