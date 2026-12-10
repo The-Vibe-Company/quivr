@@ -703,16 +703,16 @@ func CheckManifest(m *Manifest, part func(i int) error) error {
 	if len(m.Parts) > maxManifestParts {
 		return violation(ErrUnsupported, "%d Parts exceed the limit of %d", len(m.Parts), maxManifestParts)
 	}
-	byKey := make(map[string]Part, len(m.Parts))
+	byKey := make(map[string]int, len(m.Parts))
 	for i := range m.Parts {
-		p := m.Parts[i]
+		p := &m.Parts[i]
 		if p.Key == "" || p.Role == "" {
 			return violation(ErrInvalid, "Part %d needs a key and a role", i)
 		}
 		if _, exists := byKey[p.Key]; exists {
 			return violation(ErrInvalid, "duplicate Part key %q", p.Key)
 		}
-		byKey[p.Key] = p
+		byKey[p.Key] = i
 		switch p.Content.Kind {
 		case "text":
 			if p.Content.Text == "" || !ValidText(p.Content.Text) {
@@ -728,29 +728,52 @@ func CheckManifest(m *Manifest, part func(i int) error) error {
 			}
 		}
 	}
-	for _, p := range m.Parts {
+	return checkManifestTail(m, byKey)
+}
+
+// Parent-walk visit states for checkManifestTail.
+const (
+	walkUnvisited uint8 = iota
+	walkOnPath          // on the ancestor chain currently being walked
+	walkRooted          // ancestor chain verified to end at a root
+)
+
+// checkManifestTail validates the parent hierarchy, Relations and structure
+// budget. Each Part's ancestor chain is walked at most once overall: a chain
+// that reaches a root marks every node on it rooted, so later walks stop
+// there, and revisiting a node of the current walk is the cycle the per-Part
+// walk would report first.
+func checkManifestTail(m *Manifest, byKey map[string]int) error {
+	var state [maxManifestParts]uint8 // CheckManifest bounds len(m.Parts).
+	for i := range m.Parts {
+		p := &m.Parts[i]
 		if p.ParentKey == "" {
 			continue
 		}
 		if p.ParentKey == p.Key {
 			return violation(ErrInvalid, "Part %q is its own parent", p.Key)
 		}
-		parent, ok := byKey[p.ParentKey]
+		first, ok := byKey[p.ParentKey]
 		if !ok {
 			return violation(ErrInvalid, "Part %q names unknown parent %q", p.Key, p.ParentKey)
 		}
-		seen := map[string]bool{}
-		for {
-			if seen[parent.Key] {
-				return violation(ErrInvalid, "parent cycle through Part %q", parent.Key)
+		for cur := first; state[cur] != walkRooted; {
+			if state[cur] == walkOnPath {
+				return violation(ErrInvalid, "parent cycle through Part %q", m.Parts[cur].Key)
 			}
-			seen[parent.Key] = true
-			if parent.ParentKey == "" {
+			state[cur] = walkOnPath
+			next := m.Parts[cur].ParentKey
+			if next == "" {
 				break
 			}
-			parent, ok = byKey[parent.ParentKey]
-			if !ok {
+			if cur, ok = byKey[next]; !ok {
 				return violation(ErrInvalid, "Part %q names unknown parent %q", p.Key, p.ParentKey)
+			}
+		}
+		for cur := first; state[cur] == walkOnPath; {
+			state[cur] = walkRooted
+			if next := m.Parts[cur].ParentKey; next != "" {
+				cur = byKey[next]
 			}
 		}
 	}
@@ -877,14 +900,28 @@ func (s Service) validateExtensions(ctx context.Context, exts Extensions) error 
 
 // boundedJSON keeps source-declared generic JSON within an explicit budget.
 func boundedJSON(v any) bool {
-	b, err := json.Marshal(v)
-	return err == nil && len(b) <= maxGenericJSONBytes
+	w := budgetWriter{limit: maxGenericJSONBytes + 1} // Encode appends '\n'.
+	return json.NewEncoder(&w).Encode(v) == nil && w.n <= w.limit
+}
+
+var errJSONBudget = errors.New("content: JSON budget exceeded")
+
+// budgetWriter counts encoded bytes and aborts once they exceed limit, so a
+// budget check never retains a copy of the encoding.
+type budgetWriter struct{ n, limit int }
+
+func (w *budgetWriter) Write(p []byte) (int, error) {
+	w.n += len(p)
+	if w.n > w.limit {
+		return 0, errJSONBudget
+	}
+	return len(p), nil
 }
 
 // ValidText reports whether s is canonical UTF-8 text that may be stored: valid
 // encoding and no NUL. It is the single text predicate shared by acceptance,
 // validation and processing.
-func ValidText(s string) bool { return utf8.ValidString(s) && !strings.ContainsRune(s, 0) }
+func ValidText(s string) bool { return utf8.ValidString(s) && strings.IndexByte(s, 0) < 0 }
 
 func (s Service) Receipt(ctx context.Context, scope corpus.Scope, id string) (Receipt, error) {
 	if err := scope.Require(corpus.ActionContentReceipt); err != nil {
@@ -1673,17 +1710,177 @@ func Digest(c Command) string {
 	return Hash(b)
 }
 func Hash(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
+
+// StableID returns prefix + "_" + hex(SHA-256(json.Marshal(values))). The JSON
+// array is encoded directly (byte-for-byte identical to encoding/json, which
+// the parity tests pin) into a stack buffer and the identifier is formatted in
+// a single allocation.
 func StableID(prefix string, values ...string) string {
-	b, _ := json.Marshal(values)
-	return prefix + "_" + Hash(b)
+	var stack [512]byte
+	sum := sha256.Sum256(appendStableJSON(stack[:0], values))
+	var b strings.Builder
+	b.Grow(len(prefix) + 1 + 2*sha256.Size)
+	b.WriteString(prefix)
+	b.WriteByte('_')
+	var digest [2 * sha256.Size]byte
+	hex.Encode(digest[:], sum[:])
+	b.Write(digest[:])
+	return b.String()
 }
+
+// appendStableJSON appends json.Marshal(values) for a []string: null for nil,
+// otherwise an array of strings escaped exactly as encoding/json does with
+// HTML escaping enabled.
+func appendStableJSON(dst []byte, values []string) []byte {
+	if values == nil {
+		return append(dst, "null"...)
+	}
+	dst = append(dst, '[')
+	for i, v := range values {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendJSONString(dst, v)
+	}
+	return append(dst, ']')
+}
+
+const lowerHex = "0123456789abcdef"
+
+// jsonInvalidUTF8 is what encoding/json writes for each invalid UTF-8 byte: a
+// raw U+FFFD under the jsonv2-backed encoder (the Go 1.27 default) or the
+// escape \ufffd under the legacy v1 encoder. Probing once keeps StableID
+// byte-identical to json.Marshal under either GOEXPERIMENT setting.
+var jsonInvalidUTF8 = func() string {
+	b, err := json.Marshal("\xff")
+	if err != nil || len(b) < 2 {
+		return "\ufffd"
+	}
+	return string(b[1 : len(b)-1])
+}()
+
+// appendJSONString mirrors encoding/json's string encoder (escapeHTML=true):
+// ", \\ and \b \f \n \r \t use short escapes, other control bytes and <>&
+// use \u00XX, invalid UTF-8 bytes become U+FFFD (see jsonInvalidUTF8), and
+// U+2028/U+2029 are escaped.
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+				i++
+				continue
+			}
+			dst = append(dst, s[start:i]...)
+			switch c {
+			case '\\', '"':
+				dst = append(dst, '\\', c)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', lowerHex[c>>4], lowerHex[c&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, jsonInvalidUTF8...)
+			i++
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, '\\', 'u', '2', '0', '2', lowerHex[r&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"')
+}
+
+// NewerPosition reports whether incoming >= existing as base-10 integers of
+// arbitrary precision; an empty position always loses to nothing. Well-formed
+// positions ([+-]?[0-9]+) are compared directly on their digits without
+// allocating; anything else keeps the historical math/big behavior exactly.
 func NewerPosition(incoming, existing string) bool {
 	if incoming == "" || existing == "" {
 		return true
 	}
+	aNeg, aMag, aOK := decimalPosition(incoming)
+	bNeg, bMag, bOK := decimalPosition(existing)
+	if !aOK || !bOK {
+		return newerPositionBig(incoming, existing)
+	}
+	return compareDecimal(aNeg, aMag, bNeg, bMag) >= 0
+}
+
+func newerPositionBig(incoming, existing string) bool {
 	a, _ := new(big.Int).SetString(incoming, 10)
 	b, _ := new(big.Int).SetString(existing, 10)
 	return a.Cmp(b) >= 0
+}
+
+// decimalPosition splits a signed base-10 integer into its sign and magnitude
+// without leading zeros (zero has an empty magnitude and is never negative).
+func decimalPosition(s string) (neg bool, mag string, ok bool) {
+	switch s[0] {
+	case '-':
+		neg, s = true, s[1:]
+	case '+':
+		s = s[1:]
+	}
+	if s == "" {
+		return false, "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false, "", false
+		}
+	}
+	for len(s) > 0 && s[0] == '0' {
+		s = s[1:]
+	}
+	return neg && s != "", s, true
+}
+
+// compareDecimal compares two sign/magnitude decimals like big.Int.Cmp.
+func compareDecimal(aNeg bool, a string, bNeg bool, b string) int {
+	if aNeg != bNeg {
+		if aNeg {
+			return -1
+		}
+		return 1
+	}
+	r := 0
+	switch {
+	case len(a) != len(b):
+		r = 1
+		if len(a) < len(b) {
+			r = -1
+		}
+	default:
+		r = strings.Compare(a, b)
+	}
+	if aNeg {
+		r = -r
+	}
+	return r
 }
 
 // Stage1Normalization holds the materialization inputs and durable outcome
