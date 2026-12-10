@@ -273,11 +273,17 @@ func TestVersionMetadataOffload(t *testing.T) {
 	if result := get(small); !bytes.Contains(result, []byte(`"producer":"editor"`)) || !bytes.Contains(result, []byte(`"language":"en"`)) {
 		t.Fatalf("small payload lost: %s", result)
 	}
+	// Only the common metadata stays inline beside the offloaded object. A
+	// Version read still returns the other extensions from that object.
+	const inlineStub = `{"quivr.metadata":{"schema_version":"1","data":{"language":"en"}}}`
 	var provenanceID, extensionsID string
 	err = pool.QueryRow(ctx, `SELECT provenance_blob_id,extensions_blob_id FROM record_versions
- WHERE organization=$1 AND id=$2 AND provenance='{}' AND extensions='{}'`, org, fresh.VersionID).Scan(&provenanceID, &extensionsID)
+ WHERE organization=$1 AND id=$2 AND provenance='{}' AND extensions=$3::jsonb`, org, fresh.VersionID, inlineStub).Scan(&provenanceID, &extensionsID)
 	if err != nil || provenanceID == extensionsID {
 		t.Fatalf("new Version did not offload both payloads: %s, %s, %v", provenanceID, extensionsID, err)
+	}
+	if result := get(fresh); !bytes.Contains(result, []byte(`"headline":"Harbor report"`)) || !bytes.Contains(result, []byte(`"language":"en"`)) {
+		t.Fatalf("offloaded Version lost its extensions beside the inline stub: %s", result)
 	}
 	var smallInline bool
 	err = pool.QueryRow(ctx, `SELECT extensions_blob_id IS NULL AND provenance_blob_id IS NULL AND extensions<>'{}' AND provenance<>'{}'
@@ -337,7 +343,7 @@ func TestVersionMetadataOffload(t *testing.T) {
  JOIN content_blobs x ON (x.organization,x.blob_id)=(v.organization,v.extensions_blob_id)
  JOIN content_blobs p ON (p.organization,p.blob_id)=(v.organization,v.provenance_blob_id)
  WHERE v.organization=$1 AND v.provenance_blob_id=$2 AND v.extensions_blob_id=$3
- AND v.extensions='{}' AND v.provenance='{}'`, org, provenanceID, extensionsID).Scan(&owners, &extensionsKey)
+ AND v.extensions=$4::jsonb AND v.provenance='{}'`, org, provenanceID, extensionsID, inlineStub).Scan(&owners, &extensionsKey)
 	if err != nil || owners != shared {
 		t.Fatalf("Versions sharing one blob per payload: got %d, want %d, err=%v", owners, shared, err)
 	}

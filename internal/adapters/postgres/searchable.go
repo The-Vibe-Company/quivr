@@ -1198,7 +1198,7 @@ var hotHydrateTailSQL = `
  WHERE seg.lead_segment_id IS NULL
 )
 SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.version_id,c.segmentation_id,c.text_sha256,
- c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,c.needs_extensions_blob,coalesce(seg.segment_count,0),
+ c.part_key,c.start_offset,c.end_offset,coalesce(c.title,''),c.common_metadata,c.needs_extensions_blob,c.extensions_stub,coalesce(seg.segment_count,0),
  c.ordinal,c.source_ranges,c.source_ranges_json,c.source_separator,
  c.simple_text,c.image_region,c.temporal,c.modality,c.transcript,
  CASE WHEN bp.part_key IS NOT NULL THEN
@@ -1370,13 +1370,13 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		var n, sourceRanges int
 		var leadID, leadDigest string
 		var acceptedAt *time.Time
-		var simpleText, needsExtensionsBlob, imageWithoutLead bool
+		var simpleText, needsExtensionsBlob, extensionsStub, imageWithoutLead bool
 		var commonMetadata, rangesJSON, region, temporal, media, transcriptAudio, extensionsBlob []byte
 		var l content.Located
 		h := &l.Hydrated
 		p := &h.Segment
 		if err := rows.Scan(&n, &h.CorpusID, &h.Namespace, &h.RecordKey, &acceptedAt, &h.RecordID, &h.VersionID, &h.SegmentationID, &h.TextSHA256,
-			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &rangesJSON, &p.Derivation.SourceSeparator, &simpleText, &region, &temporal, &p.Derivation.Modality, &l.Transcript, &media, &transcriptAudio, &extensionsBlob,
+			&p.PartKey, &p.Start, &p.End, &h.Title, &commonMetadata, &needsExtensionsBlob, &extensionsStub, &h.TotalPassages, &p.Derivation.Ordinal, &sourceRanges, &rangesJSON, &p.Derivation.SourceSeparator, &simpleText, &region, &temporal, &p.Derivation.Modality, &l.Transcript, &media, &transcriptAudio, &extensionsBlob,
 			&h.EmbeddingID, &h.SpaceID, &leadID, &leadDigest, &imageWithoutLead); err != nil {
 			return nil, nil, nil, err
 		}
@@ -1469,6 +1469,9 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			h.CommonMetadata = d.CommonMetadata
 		} else {
 			h.CommonMetadata = commonMetadataObject(commonMetadata)
+			if extensionsStub {
+				h.CommonMetadata = compactCommonMetadata(h.CommonMetadata)
+			}
 		}
 		p.ID, p.Text = c.SegmentID, c.Text
 		switch {
@@ -1548,6 +1551,17 @@ func matchesDisplay(c content.Candidate, h *content.Hydrated) bool {
 		d.VersionID == h.VersionID && d.RecordID == h.RecordID && d.SegmentationID == h.SegmentationID &&
 		d.PartKey == p.PartKey && d.Start == p.Start && d.End == p.End && d.Ordinal == p.Derivation.Ordinal &&
 		d.TotalPassages == h.TotalPassages && sameRegion && content.VerifiesPassage(c.Text, h.TextSHA256)
+}
+
+// compactCommonMetadata spells common metadata read from an inline stub the
+// way the extensions blob stores it, so a hit hydrated from the stub carries
+// the same bytes as one hydrated from the blob.
+func compactCommonMetadata(object json.RawMessage) json.RawMessage {
+	var compact bytes.Buffer
+	if object == nil || json.Compact(&compact, object) != nil {
+		return object
+	}
+	return compact.Bytes()
 }
 
 func commonMetadataObject(data []byte) json.RawMessage {

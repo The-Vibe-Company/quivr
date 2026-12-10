@@ -271,8 +271,8 @@ func TestHotHydrateScalePerfPassageTextWithoutDisplayPayload(t *testing.T) {
 	for _, fragment := range []string{
 		"sg.derivation->'source_ranges'",
 		"sg.derivation->>'source_separator'",
-		"v.extensions->'quivr.metadata'->'data' END AS common_metadata",
-		"c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob",
+		"c.display_metadata_missing AND v.extensions ? 'quivr.metadata' THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata",
+		"c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AND NOT (v.extensions ? 'quivr.metadata') AS needs_extensions_blob",
 		"v.baseline_ready",
 		"v.quarantined",
 		"v.has_image_parts IS FALSE AND v.image_parts_materialized_at=v.materialized_at",

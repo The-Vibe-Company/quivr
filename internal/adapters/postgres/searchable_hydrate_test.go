@@ -340,7 +340,8 @@ func TestSnapshotRollbackNeverPoolsAPoisonedConnection(t *testing.T) {
 }
 
 // Compacted or empty extensions are never de-TOASTed. The media seek is
-// skipped only for a current no-image Version with no audio evidence.
+// skipped only for a current no-image Version with no audio evidence, and a
+// compacted Version counts as having none only when it carries its stub.
 func TestHydrateSQLSkipsCompactedExtensionsAndAbsentMedia(t *testing.T) {
 	t.Parallel()
 	hot := hotHydrateHeadSQL + hotHydrateTailSQL
@@ -348,7 +349,7 @@ func TestHydrateSQLSkipsCompactedExtensionsAndAbsentMedia(t *testing.T) {
 		for _, fragment := range []string{
 			"CASE WHEN v.extensions_blob_id IS NULL AND v.extensions<>'{}'::jsonb THEN v.extensions->'audio-transcribe.transcript'->'data' END AS transcript",
 			"coalesce(v.has_image_parts IS FALSE AND v.image_parts_materialized_at=v.materialized_at,false) AS no_image_parts",
-			"WHERE NOT c.lead AND NOT (c.no_image_parts AND c.transcript IS NULL AND c.extensions_blob_id IS NULL",
+			"WHERE NOT c.lead AND NOT (c.no_image_parts AND c.transcript IS NULL AND (c.extensions_blob_id IS NULL OR c.extensions_stub)",
 			"AND c.temporal IS NULL AND c.modality<>'audio' AND lower(coalesce(c.source_media_type,'')) NOT LIKE 'audio/%'",
 			"AND lower(coalesce(c.source_media_type,'')) NOT LIKE 'video/%')",
 		} {
@@ -356,8 +357,10 @@ func TestHydrateSQLSkipsCompactedExtensionsAndAbsentMedia(t *testing.T) {
 				t.Fatalf("%s hydration SQL missing %q", name, fragment)
 			}
 		}
-		// Every inline extension read sits behind the compaction gate.
-		if n, gated := strings.Count(query, "v.extensions->"), strings.Count(query, "v.extensions<>'{}'::jsonb THEN v.extensions->"); n != gated || n != 2 {
+		// Every inline extension read sits behind a gate that skips '{}'.
+		n := strings.Count(query, "v.extensions->")
+		gated := strings.Count(query, "v.extensions<>'{}'::jsonb THEN v.extensions->") + strings.Count(query, "v.extensions ? 'quivr.metadata' THEN v.extensions->")
+		if n != gated || n != 2 {
 			t.Fatalf("%s hydration SQL reads inline extensions %d times, %d gated; want 2 gated", name, n, gated)
 		}
 	}
