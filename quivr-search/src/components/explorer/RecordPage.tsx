@@ -3,6 +3,7 @@ import { ArrowLeft } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import { fieldLabel } from "../../lib/corpora";
 import {
+  fetchVersion,
   fieldValues,
   filenameFrom,
   imageFactRows,
@@ -15,7 +16,7 @@ import {
 } from "../../lib/explore";
 import { diffWords, summarize } from "../../lib/diff";
 import { formatAbsolute } from "../../lib/connectors";
-import { loadRecord, loadVersion, peekRecord } from "../../lib/recordCache";
+import { loadRecord, peekRecord, peekVersion } from "../../lib/recordCache";
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
@@ -51,12 +52,15 @@ export function RecordPage({
   );
   // Versions that could not be read, until asked again.
   const [failed, setFailed] = useState<Set<string>>(new Set());
-  const retryVersion = (id: string) =>
+  const [versionAttempt, setVersionAttempt] = useState(0);
+  const retryVersion = (versionId: string) => {
     setFailed((known) => {
       const next = new Set(known);
-      next.delete(id);
+      next.delete(versionId);
       return next;
     });
+    setVersionAttempt((n) => n + 1);
+  };
   const heading = useRef<HTMLHeadingElement>(null);
   // Focus moves to the document's title once it shows, for keyboard and screen readers.
   const loaded = !!detail;
@@ -91,21 +95,51 @@ export function RecordPage({
   const versions = detail?.versions || [];
   const at = versions.findIndex((v) => v.version_id === shown);
   const before = at >= 0 ? versions[at + 1] : undefined;
+  const wanted = useMemo(() => {
+    const ids = new Set<string>();
+    if (shown) ids.add(shown);
+    if (before?.version_id) ids.add(before.version_id);
+    return ids;
+  }, [shown, before?.version_id]);
+  const requests = useRef(new Map<string, AbortController>());
+  const versionState = useEffectEvent(() => ({ read, failed }));
   useEffect(() => {
-    let active = true;
-    for (const wanted of [shown, before?.version_id])
-      if (wanted && !read.has(wanted) && !failed.has(wanted))
-        loadVersion(id, wanted)
-          .then((v) => {
-            if (active) setRead((known) => new Map(known).set(v.version_id, v));
-          })
-          .catch((e) => {
-            if (!active) return;
-            if (e instanceof APIError && e.status === 401) return onUnauthorized();
-            setFailed((known) => new Set(known).add(wanted));
-          });
-    return () => { active = false; };
-  }, [id, shown, before?.version_id, read, failed, onUnauthorized]);
+    for (const [versionId, controller] of requests.current)
+      if (!wanted.has(versionId)) {
+        controller.abort();
+        requests.current.delete(versionId);
+      }
+  }, [wanted]);
+  useEffect(() => () => {
+    for (const controller of requests.current.values()) controller.abort();
+    requests.current.clear();
+  }, [id]);
+  useEffect(() => {
+    const { read, failed } = versionState();
+    for (const versionId of wanted) {
+      if (read.has(versionId) || failed.has(versionId) || requests.current.has(versionId)) continue;
+      const known = peekVersion(id, versionId);
+      if (known) {
+        setRead((current) => (current.has(known.version_id) ? current : new Map(current).set(known.version_id, known)));
+        continue;
+      }
+      const controller = new AbortController();
+      requests.current.set(versionId, controller);
+      fetchVersion(id, versionId, controller.signal)
+        .then((v) => {
+          if (controller.signal.aborted) return;
+          setRead((known) => new Map(known).set(v.version_id, v));
+        })
+        .catch((e) => {
+          if (controller.signal.aborted) return;
+          if (e instanceof APIError && e.status === 401) return onUnauthorized();
+          setFailed((known) => new Set(known).add(versionId));
+        })
+        .finally(() => {
+          if (requests.current.get(versionId) === controller) requests.current.delete(versionId);
+        });
+    }
+  }, [id, wanted, versionAttempt, onUnauthorized]);
 
   const version = shown ? read.get(shown) : undefined;
   const previous = before ? read.get(before.version_id) : undefined;
