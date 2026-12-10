@@ -9,6 +9,8 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 	"net/http"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -494,4 +496,307 @@ func BenchmarkDispatchBacklogDrain(b *testing.B) {
 	}
 	b.ReportMetric(float64(32*ingestionDispatchBatch)*float64(b.N)/b.Elapsed().Seconds(), "starts/s")
 	b.ReportMetric(float64(32*ingestionDispatchBatch)/(32*0.2), "ticker-paced-starts/s")
+}
+
+// laneJobs fakes one claim of jobs for the connector, evaluation and
+// serving-projection sources; with repeat unset, later claims are empty.
+// Settlement is recorded concurrently, as parallel starts settle it.
+type laneJobs struct {
+	jobs                  int
+	repeat                bool
+	claimed               atomic.Bool
+	acks                  chan string
+	mu                    sync.Mutex
+	released              []int64
+	refusedRelease, ackOK atomic.Int32
+}
+
+func (l *laneJobs) claim() int {
+	if l.claimed.Swap(true) && !l.repeat {
+		return 0
+	}
+	return l.jobs
+}
+
+func (l *laneJobs) ack(id string) error {
+	l.ackOK.Add(1)
+	if l.acks != nil {
+		l.acks <- id
+	}
+	return nil
+}
+
+func (l *laneJobs) evaluations() []content.IngestionEvaluation {
+	out := make([]content.IngestionEvaluation, l.claim())
+	for i := range out {
+		out[i] = content.IngestionEvaluation{Organization: "org_a", ID: fmt.Sprint("job_", i), WorkQueue: workqueue.Live}
+	}
+	return out
+}
+
+type laneScheduler struct{ *laneJobs }
+
+func (s laneScheduler) ClaimConnectorRuns(context.Context, time.Duration, int) ([]connectors.ConnectorRun, error) {
+	out := make([]connectors.ConnectorRun, s.claim())
+	for i := range out {
+		out[i] = connectors.ConnectorRun{Organization: "org_a", ConnectorID: "connector_1", Run: int64(i + 1), WorkQueue: workqueue.Live}
+	}
+	return out, nil
+}
+
+// ReleaseConnectorRun refuses an expired context, as PostgreSQL would.
+func (s laneScheduler) ReleaseConnectorRun(ctx context.Context, r connectors.ConnectorRun) error {
+	if ctx.Err() != nil {
+		s.refusedRelease.Add(1)
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.released = append(s.released, r.Run)
+	return nil
+}
+
+type laneEvaluations struct {
+	processing.EvaluationStore
+	*laneJobs
+}
+
+func (s laneEvaluations) ClaimIngestionEvaluations(context.Context, int) ([]content.IngestionEvaluation, error) {
+	return s.evaluations(), nil
+}
+func (s laneEvaluations) IngestionEvaluationDispatched(_ context.Context, j content.IngestionEvaluation) error {
+	return s.ack(j.ID)
+}
+
+type laneServing struct {
+	processing.ServingProjectionStore
+	*laneJobs
+}
+
+func (s laneServing) ClaimServingProjections(context.Context, int) ([]content.IngestionEvaluation, error) {
+	return s.evaluations(), nil
+}
+func (s laneServing) ServingProjectionDispatched(_ context.Context, j content.IngestionEvaluation) error {
+	return s.ack(j.ID)
+}
+
+// laneStartClient runs start for every workflow start and records each
+// accepted workflow ID once.
+type laneStartClient struct {
+	client.Client
+	start   func(context.Context, client.StartWorkflowOptions) error
+	mu      sync.Mutex
+	started map[string]int
+}
+
+func (c *laneStartClient) ExecuteWorkflow(ctx context.Context, o client.StartWorkflowOptions, _ interface{}, _ ...interface{}) (client.WorkflowRun, error) {
+	c.mu.Lock()
+	if c.started == nil {
+		c.started = map[string]int{}
+	}
+	c.started[o.ID]++
+	c.mu.Unlock()
+	return nil, c.start(ctx, o)
+}
+
+type backgroundLane struct {
+	name   string
+	jobs   int
+	wire   func(*Runtime, *laneJobs)
+	source func(*Runtime) IntentSource
+	ids    func(int) string
+}
+
+var backgroundLanes = []backgroundLane{
+	{"connector", 20,
+		func(r *Runtime, l *laneJobs) { r.Connectors = &Connectors{Scheduler: laneScheduler{l}} },
+		func(r *Runtime) IntentSource { return r.connectorIntents(workqueue.Live) },
+		func(i int) string { return fmt.Sprintf("connector:org_a:connector_1:%d", i+1) }},
+	{"evaluation", 32,
+		func(r *Runtime, l *laneJobs) {
+			r.Evaluation = &processing.Evaluator{Store: laneEvaluations{laneJobs: l}}
+		},
+		func(r *Runtime) IntentSource { return r.ingestionEvaluationIntents(workqueue.Live) },
+		func(i int) string {
+			return content.StableID("ingestion-evaluation-workflow", "org_a", fmt.Sprint("job_", i))
+		}},
+	{"serving_projection", 32,
+		func(r *Runtime, l *laneJobs) {
+			r.Evaluation = &processing.Evaluator{Store: laneEvaluations{laneJobs: &laneJobs{}}, Serving: laneServing{laneJobs: l}}
+		},
+		func(r *Runtime) IntentSource { return r.servingProjectionIntents(workqueue.Live) },
+		func(i int) string {
+			return content.StableID("serving-projection-workflow", "org_a", fmt.Sprint("job_", i))
+		}},
+}
+
+// Each background lane, as wired by the dispatcher, fills exactly its start
+// slots while starts are blocked, then starts every claimed job once under its
+// stable workflow ID and settles it. Channels gate progress, not the clock.
+func TestBackgroundLanesStartABoundedBurst(t *testing.T) {
+	for _, lane := range backgroundLanes {
+		t.Run(lane.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			starts := make(chan struct{}, lane.jobs)
+			release := make(chan struct{})
+			var active, peak atomic.Int32
+			tc := &laneStartClient{start: func(ctx context.Context, _ client.StartWorkflowOptions) error {
+				n := active.Add(1)
+				defer active.Add(-1)
+				for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+				}
+				starts <- struct{}{}
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}}
+			jobs := &laneJobs{jobs: lane.jobs, acks: make(chan string, lane.jobs)}
+			r := Runtime{Queues: workqueue.Config{Queues: []string{workqueue.Live}}, Client: tc, Store: &dispatchStore{}}
+			lane.wire(&r, jobs)
+			done := make(chan struct{})
+			go func() { r.dispatch(ctx); close(done) }()
+			defer func() { cancel(); <-done }()
+			for i := 0; i < backgroundStartConcurrency; i++ {
+				select {
+				case <-starts:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("only %d starts ran while peers were blocked; want %d", i, backgroundStartConcurrency)
+				}
+			}
+			select {
+			case <-starts:
+				t.Fatalf("lane exceeded %d in-flight starts", backgroundStartConcurrency)
+			default:
+			}
+			close(release)
+			for i := backgroundStartConcurrency; i < lane.jobs; i++ {
+				select {
+				case <-starts:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("started %d/%d jobs", i, lane.jobs)
+				}
+			}
+			if lane.name != "connector" { // Run completion settles connector runs.
+				for i := 0; i < lane.jobs; i++ {
+					select {
+					case <-jobs.acks:
+					case <-time.After(5 * time.Second):
+						t.Fatalf("acknowledged %d/%d jobs", i, lane.jobs)
+					}
+				}
+			}
+			cancel()
+			<-done
+			if n := peak.Load(); n != backgroundStartConcurrency {
+				t.Fatalf("peak starts %d, want bounded capacity %d", n, backgroundStartConcurrency)
+			}
+			if len(tc.started) != lane.jobs {
+				t.Fatalf("started %d workflow IDs, want %d", len(tc.started), lane.jobs)
+			}
+			for i := 0; i < lane.jobs; i++ {
+				if n := tc.started[lane.ids(i)]; n != 1 {
+					t.Fatalf("workflow %s started %d times, want once under its stable ID", lane.ids(i), n)
+				}
+			}
+			if len(jobs.released) != 0 {
+				t.Fatalf("released accepted runs %v", jobs.released)
+			}
+		})
+	}
+}
+
+// Parallel starts settle each run by its own outcome: only failed starts are
+// released for retry, accepted and duplicate starts are not, and an expired
+// attempt stops new starts, releases the in-flight ones on a live context and
+// leaves every unstarted run leased for recovery.
+func TestConnectorParallelDispatchSettlesEachRunByItsOutcome(t *testing.T) {
+	t.Run("mixed_outcomes", func(t *testing.T) {
+		jobs := &laneJobs{jobs: 20}
+		tc := &laneStartClient{start: func(_ context.Context, o client.StartWorkflowOptions) error {
+			var run int
+			fmt.Sscanf(o.ID, "connector:org_a:connector_1:%d", &run)
+			switch run % 3 {
+			case 0:
+				return errors.New("start unavailable")
+			case 1:
+				return &serviceerror.WorkflowExecutionAlreadyStarted{Message: "active or completed"}
+			}
+			return nil
+		}}
+		r := Runtime{Client: tc, Connectors: &Connectors{Scheduler: laneScheduler{jobs}}}
+		if r.dispatchBatch(context.Background(), r.connectorIntents(), backgroundStartConcurrency) {
+			t.Fatal("unlimited source reported a full batch")
+		}
+		var want []int64
+		for run := int64(1); run <= 20; run++ {
+			if run%3 == 0 {
+				want = append(want, run)
+			}
+		}
+		slices.Sort(jobs.released)
+		if !slices.Equal(jobs.released, want) {
+			t.Fatalf("released %v, want exactly the failed starts %v", jobs.released, want)
+		}
+		if len(tc.started) != 20 {
+			t.Fatalf("started %d runs, want 20", len(tc.started))
+		}
+	})
+	t.Run("attempt_expired", func(t *testing.T) {
+		jobs := &laneJobs{jobs: 20}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		inFlight := make(chan struct{}, 20)
+		tc := &laneStartClient{start: func(ctx context.Context, _ client.StartWorkflowOptions) error {
+			inFlight <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		r := Runtime{Client: tc, Connectors: &Connectors{Scheduler: laneScheduler{jobs}}}
+		go func() {
+			for range backgroundStartConcurrency {
+				<-inFlight
+			}
+			cancel()
+		}()
+		if r.dispatchBatch(ctx, r.connectorIntents(), backgroundStartConcurrency) {
+			t.Fatal("expired attempt reported a full batch")
+		}
+		if len(tc.started) != backgroundStartConcurrency {
+			t.Fatalf("started %d runs after expiry, want only the %d in flight", len(tc.started), backgroundStartConcurrency)
+		}
+		if len(jobs.released) != backgroundStartConcurrency || jobs.refusedRelease.Load() != 0 {
+			t.Fatalf("released %v (refused %d), want each in-flight run released on a live context", jobs.released, jobs.refusedRelease.Load())
+		}
+	})
+}
+
+// One claim per background lane against a start that costs a Temporal RPC
+// round trip. before is the former one-start-at-a-time lane; after is the
+// bounded-parallel lane.
+func BenchmarkBackgroundLaneDispatch(b *testing.B) {
+	const startRPC = time.Millisecond
+	for _, lane := range backgroundLanes {
+		for _, mode := range []struct {
+			name   string
+			starts int
+		}{{"before", 1}, {"after", backgroundStartConcurrency}} {
+			b.Run(lane.name+"/"+mode.name, func(b *testing.B) {
+				jobs := &laneJobs{jobs: lane.jobs, repeat: true}
+				r := Runtime{Client: &laneStartClient{start: func(context.Context, client.StartWorkflowOptions) error {
+					time.Sleep(startRPC)
+					return nil
+				}}}
+				lane.wire(&r, jobs)
+				source := lane.source(&r)
+				for b.Loop() {
+					r.dispatchBatch(context.Background(), source, mode.starts)
+				}
+				b.ReportMetric(float64(lane.jobs)*float64(b.N)/b.Elapsed().Seconds(), "starts/s")
+			})
+		}
+	}
 }
