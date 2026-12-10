@@ -50,6 +50,59 @@ class Results(Offline):
             self.assertEqual(again.get(receipt['result_key'], queries=True)['per_query']['ndcg_at_10']['q2'], .9)
             self.assertEqual(next(pathlib.Path(temp).rglob('*.json')).stat().st_mode & 0o777, 0o600)
 
+    def test_list_and_direct_lookup_read_each_file_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = results.Results(directory=temp)
+            first = measurement()
+            second = measurement('rented', .8)
+            second['config']['model'] = 'second'
+            store.log(first)
+            store.log(second)
+            reads = {}
+            original = pathlib.Path.read_text
+            def counted(path, *args, **kwargs):
+                reads[path] = reads.get(path, 0) + 1
+                return original(path, *args, **kwargs)
+            with mock.patch.object(pathlib.Path, 'read_text', counted):
+                self.assertEqual(len(store.list('public/demo')), 2)
+            self.assertEqual(sorted(reads.values()), [1, 1])
+
+            key = store.log(first)['result_key']
+            with mock.patch.object(store, 'list', side_effect=AssertionError('full scan')):
+                self.assertEqual(store.get(key)['result_key'], key)
+                self.assertEqual(store.get(key, queries=True)['per_query']['ndcg_at_10']['q2'], .9)
+
+    def test_compare_resolves_both_keys_from_one_listing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = results.Results(directory=temp)
+            candidate = measurement('rented', .8)
+            candidate['config']['model'] = 'candidate'
+            baseline = measurement()
+            candidate_key = store.log(candidate)['result_key']
+            baseline_key = store.log(baseline)['result_key']
+            with mock.patch.object(store, 'list', wraps=store.list) as listing, \
+                    mock.patch.object(store, 'get', side_effect=AssertionError('repeated lookup')), \
+                    mock.patch.object(results, 'paired_comparison', return_value={'ok': True}):
+                self.assertEqual(store.compare(candidate_key, baseline_key), {'ok': True})
+            self.assertEqual(listing.call_count, 1)
+
+    def test_pareto_sweeps_match_group_aware_frontiers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = results.Results(directory=temp)
+            cases = [('a', 'g1', .8, .5), ('b', 'g1', .9, .7), ('c', 'g1', .7, .3),
+                     ('d', 'g1', .8, .5), ('e', 'g1', .8, .6), ('f', 'g2', .1, .1)]
+            for label, group, quality, cost in cases:
+                value = measurement(label, quality)
+                value['config']['model'] = label
+                value['dataset']['fingerprint'] = group
+                value['metrics']['cost_per_search_usd'] = cost
+                store.log(value)
+            def labels(pareto):
+                return {row['config']['model'] for row in store.leaderboard('public/demo', pareto)}
+            self.assertEqual(labels('quality'), {'b', 'f'})
+            self.assertEqual(labels('cost'), {'c', 'f'})
+            self.assertEqual(labels('quality,cost'), {'a', 'b', 'c', 'd', 'f'})
+
     @unittest.skipUnless(importlib.util.find_spec('scipy'), 'paired comparison needs scipy')
     def test_comparison_pairs_exact_queries_and_pareto_keeps_real_tradeoffs(self):
         with tempfile.TemporaryDirectory() as temp:

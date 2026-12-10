@@ -197,13 +197,29 @@ class Tracking:
         fields = summary(value)
         # MLflow truncates oversized params. Artifacts own the complete record;
         # scalar params are a bounded convenience for the compare UI and search.
-        searchable = {k: v for k, v in fields.items() if k != 'metrics' and len(encode(v)) <= 6000}
-        searchable['quivr.record_artifact_only'] = any(len(encode(v)) > 6000 for k, v in fields.items() if k != 'metrics')
-        searchable.update({'dataset.' + k: v for k, v in value['dataset'].items()})
-        searchable.update({'config.' + k: v for k, v in value['config'].items()
-                           if not isinstance(v, (dict, list))})
-        params = [{'key': k, 'value': encode(v)} for k, v in searchable.items()
-                  if len(k) <= 250 and len(encode(v)) <= 6000]
+        encoded = {}
+        searchable = {}
+        for key, item in fields.items():
+            if key == 'metrics':
+                continue
+            encoded[key] = encode(item)
+            if len(encoded[key]) <= 6000:
+                searchable[key] = item
+        artifact_only = any(len(text) > 6000 for text in encoded.values())
+        searchable['quivr.record_artifact_only'] = artifact_only
+        encoded['quivr.record_artifact_only'] = encode(artifact_only)
+        for key, item in value['dataset'].items():
+            name = 'dataset.' + key
+            encoded[name] = encode(item)
+            searchable[name] = item
+        for key, item in value['config'].items():
+            if isinstance(item, (dict, list)):
+                continue
+            name = 'config.' + key
+            encoded[name] = encode(item)
+            searchable[name] = item
+        params = [{'key': key, 'value': encoded[key]} for key in searchable
+                  if len(key) <= 250 and len(encoded[key]) <= 6000]
         metrics = dict(value['metrics'])
         # Numeric settings stay queryable despite MLflow params being strings.
         def numbers(prefix, values):
@@ -308,8 +324,10 @@ class Results:
     def list(self, experiment=None):
         if experiment and experiment.startswith('private/'):
             raise PermissionError('use the private reader for per-query scores')
-        cached = {json.loads(p.read_text())['result_key']: json.loads(p.read_text())
-                  for p in list(self.directory.glob('*.json')) + list((self.directory / 'cache').glob('*.json'))}
+        cached = {}
+        for path in list(self.directory.glob('*.json')) + list((self.directory / 'cache').glob('*.json')):
+            value = json.loads(path.read_text())
+            cached[value['result_key']] = value
         cached = list(cached.values())
         local = [dict(summary(v), source='local') for v in cached if experiment is None or v['experiment'] == experiment]
         if not self.tracking:
@@ -336,14 +354,18 @@ class Results:
         except Unavailable:
             return local
 
-    def get(self, key, queries=False):
-        # A full content key or MLflow run id is accepted.
-        matches = [r for r in self.list() if key in (r['result_key'], r.get('run_id'))]
-        if len(matches) != 1:
-            raise ValueError('result not found or ambiguous')
-        value = matches[0]
-        if not queries:
-            return value
+    def _direct(self, key):
+        # Read only the two possible local files for a content key. Cache wins to
+        # match the last-wins merge in list().
+        value = None
+        for path in (self.directory / (key + '.json'), self.directory / 'cache' / (key + '.json')):
+            if path.exists():
+                candidate = json.loads(path.read_text())
+                if candidate.get('result_key') == key:
+                    value = candidate
+        return value
+
+    def _queries(self, value):
         private = value['dataset']['private']
         if private and not self.private_tracking:
             raise PermissionError('private per-query scores require a separate private reader')
@@ -364,11 +386,29 @@ class Results:
         value['per_query'] = json.loads(path.read_text()).get('per_query', {}) if path.exists() else {}
         return value
 
+    def get(self, key, queries=False):
+        # A full content key or MLflow run id is accepted.
+        if not self.tracking and re.fullmatch(r'[0-9a-f]{64}', key):
+            cached = self._direct(key)
+            if cached is not None:
+                value = dict(summary(cached), source='local')
+                return self._queries(value) if queries else value
+        matches = [r for r in self.list() if key in (r['result_key'], r.get('run_id'))]
+        if len(matches) != 1:
+            raise ValueError('result not found or ambiguous')
+        return self._queries(matches[0]) if queries else matches[0]
+
     def compare(self, candidate, baseline):
-        a, b = self.get(candidate), self.get(baseline)
+        rows = self.list()
+        def resolve(key):
+            matches = [r for r in rows if key in (r['result_key'], r.get('run_id'))]
+            if len(matches) != 1:
+                raise ValueError('result not found or ambiguous')
+            return matches[0]
+        a, b = resolve(candidate), resolve(baseline)
         permitted = not a['dataset']['private'] or bool(self.private_tracking)
         if permitted and a['dataset']['fingerprint']:
-            a, b = self.get(candidate, queries=True), self.get(baseline, queries=True)
+            a, b = self._queries(a), self._queries(b)
         return paired_comparison(a, b, private_reader=bool(self.private_tracking))
 
     def leaderboard(self, experiment, pareto=None):
@@ -381,14 +421,46 @@ class Results:
             except KeyError:
                 raise ValueError('Pareto objectives: quality,cost,latency') from None
             rows = [r for r in rows if all(r['metrics'].get(m) is not None for m, _ in selected)]
-            def group(r):
-                return encode([r['dataset'], r['tier'],
-                               None if r['dataset']['fingerprint'] else r.get('provenance', {}).get('sha256', r['result_key'])])
-            def dominates(a, b):
-                av = [a['metrics'][m] * sign for m, sign in selected]
-                bv = [b['metrics'][m] * sign for m, sign in selected]
-                return group(a) == group(b) and all(x >= y for x, y in zip(av, bv)) and any(x > y for x, y in zip(av, bv))
-            rows = [r for r in rows if not any(dominates(a, r) for a in rows)]
+            grouped = {}
+            keyed = []
+            for index, row in enumerate(rows):
+                group = encode([row['dataset'], row['tier'],
+                                None if row['dataset']['fingerprint'] else row.get('provenance', {}).get('sha256', row['result_key'])])
+                values = tuple(row['metrics'][m] * sign for m, sign in selected)
+                keyed.append((group, values, index))
+                grouped.setdefault(group, []).append((values, index))
+            keep = set()
+            if len(selected) == 1:
+                for items in grouped.values():
+                    best = max(values[0] for values, _ in items)
+                    keep.update(index for values, index in items if values[0] == best)
+            elif len(selected) == 2:
+                for items in grouped.values():
+                    order = sorted(range(len(items)), key=lambda i: (-items[i][0][0], -items[i][0][1]))
+                    best_previous = None
+                    start = 0
+                    while start < len(order):
+                        x = items[order[start]][0][0]
+                        end = start
+                        while end < len(order) and items[order[end]][0][0] == x:
+                            end += 1
+                        max_same = items[order[start]][0][1]
+                        for position in range(start, end):
+                            y = items[order[position]][0][1]
+                            if (best_previous is None or best_previous < y) and y >= max_same:
+                                keep.add(items[order[position]][1])
+                        if best_previous is None or max_same > best_previous:
+                            best_previous = max_same
+                        start = end
+            else:
+                for items in grouped.values():
+                    for values, index in items:
+                        if any(all(a >= b for a, b in zip(other, values))
+                               and any(a > b for a, b in zip(other, values))
+                               for other, other_index in items if other_index != index):
+                            continue
+                        keep.add(index)
+            rows = [row for index, row in enumerate(rows) if index in keep]
         return sorted(rows, key=lambda r: (-(r['metrics'].get('ndcg_at_10') if r['metrics'].get('ndcg_at_10') is not None else -1), r['result_key']))
 
 
