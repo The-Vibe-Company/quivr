@@ -27,7 +27,7 @@ test("a sample turn folds into the message a browser renders", async () => {
   const message = await fold(sampleTurnSse());
   assert.deepEqual(
     [...new Set(message.parts.map((p) => p.type))].sort(),
-    ["data-caveat", "data-citation", "data-phase", "data-step", "source-document", "step-start", "text"],
+    ["data-caveat", "data-citation", "data-phase", "data-step", "source-document", "text"],
   );
   // Data parts that share an id reconcile: one step, one part per phase.
   const steps = message.parts.filter((p) => p.type === "data-step");

@@ -1,0 +1,331 @@
+// One turn of the research agent, as a UIMessageStream.
+//
+//   research  a tool loop (search / read_record / facets) the model drives, within a budget;
+//   verify    the evidence is checked: not withdrawn, the current Version;
+//   synthesize the answer is written from the verified evidence only, with no tools,
+//              and only verified `[n]` handles reach the browser.
+//
+// Nothing the browser receives comes from the model except answer text. Reasoning,
+// tool arguments and tool results are consumed here and never written.
+import { randomBytes, randomUUID } from "node:crypto";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import {
+  createUIMessageStream,
+  generateText,
+  pruneMessages,
+  stepCountIs,
+  streamText,
+  type LanguageModelUsage,
+  type ModelMessage,
+} from "ai";
+import { codePointLength } from "./codepoints.ts";
+import type { AgentConfig } from "./config.ts";
+import type { AgentUsage } from "./contract.ts";
+import { CitationGate } from "./gate.ts";
+import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
+import { connectMcp, type McpGateway } from "./mcp.ts";
+import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
+import type { ParsedRequest } from "./request.ts";
+import { buildTools } from "./tools.ts";
+import { Turn, type Chunk } from "./turn.ts";
+import { rereadMatches, verifyCurrent, type Lookup } from "./verify.ts";
+
+/** The only text a browser gets about a failure. Never provider, engine or exception text. */
+export const FAILURE_TEXT = "L’agent n’a pas pu terminer la recherche. Réessayez dans un instant.";
+const ABSTENTION_TEXT = "Je n’ai trouvé aucune source qui permette de répondre à cette question.";
+const MAX_OUTPUT_TOKENS = 4096;
+
+export interface TurnLog {
+  event: "agent_turn";
+  model: string;
+  mode: string;
+  outcome: "ok" | "aborted" | "error";
+  steps: number;
+  tool_calls: number;
+  total_tokens: number;
+  duration_ms: number;
+  /** An error's class and HTTP status, never its message: a message may echo prompts or results. */
+  error_class?: string;
+  error_status?: number;
+}
+
+export interface RunDeps {
+  config: AgentConfig;
+  lookup: Lookup;
+  /** Makes the cited Records openable by this browser session. */
+  seed?: (items: { record_id: string; corpus_id: string }[]) => void;
+  log?: (entry: TurnLog) => void;
+  fetch?: typeof fetch;
+  now?: () => number;
+  today?: () => string;
+  connect?: typeof connectMcp;
+}
+
+const sum = (n: number | undefined): number => (typeof n === "number" && Number.isFinite(n) ? n : 0);
+
+/** The usage of generation steps, as the contract reports it. */
+export function usageOf(steps: { usage: LanguageModelUsage }[], toolCalls: number): AgentUsage {
+  let input = 0;
+  let output = 0;
+  let total = 0;
+  let reported = true;
+  for (const { usage } of steps) {
+    const stepTotal = usage.totalTokens ?? (usage.inputTokens !== undefined || usage.outputTokens !== undefined ? sum(usage.inputTokens) + sum(usage.outputTokens) : undefined);
+    if (stepTotal === undefined) reported = false;
+    input += sum(usage.inputTokens);
+    output += sum(usage.outputTokens);
+    total += sum(stepTotal);
+  }
+  return { steps: steps.length, total_tokens: total, input_tokens: input, output_tokens: output, usage_reported: reported && steps.length > 0, tool_calls: toolCalls };
+}
+
+const TOOL_RESULT_HEAD = /^\[\d+\] .*$/gmu;
+
+/**
+ * Compaction of the research loop's memory: tool results older than the last
+ * `keep` are replaced by the list of passage headings they recorded. The ledger
+ * still holds the passages, and the final answer is written from it.
+ */
+export function compactMessages(messages: ModelMessage[], keep = 2): ModelMessage[] {
+  const toolIndexes = messages.flatMap((m, i) => (m.role === "tool" ? [i] : []));
+  const old = new Set(toolIndexes.slice(0, Math.max(0, toolIndexes.length - keep)));
+  return messages.map((m, i) => {
+    if (m.role !== "tool" || !old.has(i)) return m;
+    return {
+      ...m,
+      content: m.content.map((part) => {
+        if (part.type !== "tool-result" || part.output.type !== "text") return part;
+        const heads = part.output.value.match(TOOL_RESULT_HEAD);
+        return heads ? { ...part, output: { type: "text" as const, value: `(déjà consigné) ${heads.join(" ; ")}` } } : part;
+      }),
+    };
+  });
+}
+
+/** The last stage before the wire: only the parts of the contract pass, stripped of provider metadata. */
+export function allowlist(): TransformStream<Chunk, Chunk> {
+  return new TransformStream<Chunk, Chunk>({
+    transform(chunk, controller) {
+      switch (chunk.type) {
+        case "start":
+          controller.enqueue({ type: "start", ...(chunk.messageId ? { messageId: chunk.messageId } : {}), messageMetadata: chunk.messageMetadata });
+          return;
+        case "finish":
+          controller.enqueue({ type: "finish", ...(chunk.finishReason ? { finishReason: chunk.finishReason } : {}) });
+          return;
+        case "message-metadata":
+          controller.enqueue({ type: "message-metadata", messageMetadata: chunk.messageMetadata });
+          return;
+        case "start-step":
+        case "finish-step":
+          controller.enqueue({ type: chunk.type });
+          return;
+        case "text-start":
+        case "text-end":
+          controller.enqueue({ type: chunk.type, id: chunk.id });
+          return;
+        case "text-delta":
+          controller.enqueue({ type: "text-delta", id: chunk.id, delta: chunk.delta });
+          return;
+        case "source-document":
+          controller.enqueue({ type: "source-document", sourceId: chunk.sourceId, mediaType: chunk.mediaType, title: chunk.title });
+          return;
+        case "error":
+          controller.enqueue({ type: "error", errorText: FAILURE_TEXT });
+          return;
+        case "abort":
+          controller.enqueue({ type: "abort" });
+          return;
+        case "data-phase":
+        case "data-step":
+        case "data-citation":
+        case "data-caveat":
+          controller.enqueue({ type: chunk.type, id: chunk.id, data: chunk.data } as Chunk);
+          return;
+        default:
+          // reasoning-*, tool-*, file, source-url, any other data-*: never leaves the server.
+          return;
+      }
+    },
+  });
+}
+
+const errorStatus = (error: unknown): number | undefined => {
+  const status = (error as { statusCode?: unknown; status?: unknown } | null)?.statusCode ?? (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" ? status : undefined;
+};
+
+export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSignal): ReadableStream<Chunk> {
+  const now = deps.now ?? (() => performance.now());
+  const startedAt = now();
+  const messageId = `msg_${randomUUID()}`;
+  const metadata = { model: request.model, mode: request.mode } as const;
+  let logged = false;
+  let usage: AgentUsage = { steps: 0, total_tokens: 0, input_tokens: 0, output_tokens: 0, usage_reported: false, tool_calls: 0 };
+  const log = (outcome: TurnLog["outcome"], error?: unknown): void => {
+    if (logged) return;
+    logged = true;
+    deps.log?.({
+      event: "agent_turn", model: request.model, mode: request.mode, outcome, steps: usage.steps, tool_calls: usage.tool_calls,
+      total_tokens: usage.total_tokens, duration_ms: Math.round(now() - startedAt),
+      ...(error instanceof Error ? { error_class: error.name } : {}), ...(errorStatus(error) !== undefined ? { error_status: errorStatus(error) } : {}),
+    });
+  };
+
+  const stream = createUIMessageStream<never>({
+    onError: (error) => {
+      log(signal.aborted ? "aborted" : "error", error);
+      return FAILURE_TEXT;
+    },
+    execute: async ({ writer }) => {
+      const write = (chunk: Chunk): void => writer.write(chunk as never);
+      const { config } = deps;
+      write({ type: "start", messageId, messageMetadata: metadata });
+      const nonce = randomBytes(12).toString("hex");
+      const mcp: McpGateway = await (deps.connect ?? connectMcp)({ url: config.mcpUrl, key: config.mcpKey, correlationId: messageId });
+      try {
+        const turn = new Turn({ scope: request.corpora, predicates: request.predicates, mode: request.mode, nonce, mcp, signal, write, now });
+        const provider = createOpenAICompatible({
+          name: "azure-foundry",
+          baseURL: config.endpoint,
+          headers: { "api-key": config.apiKey },
+          includeUsage: true,
+          ...(deps.fetch ? { fetch: deps.fetch } : {}),
+        });
+        const model = provider.chatModel(request.model);
+        const providerOptions = { "azure-foundry": { max_completion_tokens: MAX_OUTPUT_TOKENS } };
+        const today = (deps.today ?? (() => new Date().toISOString().slice(0, 10)))();
+        const conversation: ModelMessage[] = request.history.map((m) => ({ role: m.role, content: m.text }));
+        const question = request.history.at(-1)?.text ?? "";
+
+        // 1. Research.
+        const tools = buildTools(turn);
+        const research = await generateText({
+          model,
+          system: researchSystem({ mode: request.mode, nonce, today, corpora: request.corpora.length }),
+          messages: conversation,
+          tools,
+          stopWhen: stepCountIs(turn.budget.steps),
+          providerOptions,
+          abortSignal: signal,
+          prepareStep: ({ stepNumber, messages }) => {
+            const compact = compactMessages(pruneMessages({ messages, reasoning: "all" }));
+            const spent =
+              turn.counts.search >= turn.budget.search && turn.counts.read >= turn.budget.read && turn.counts.facets >= turn.budget.facets;
+            if (stepNumber >= turn.budget.steps - 1 || spent) {
+              // The last step carries no tools: whatever the model writes ends the loop.
+              if (stepNumber >= turn.budget.steps - 1 && stepNumber > 0) turn.budgetExhausted = true;
+              return { activeTools: [], messages: compact };
+            }
+            return { messages: compact };
+          },
+        });
+        const steps = research.steps.map((s) => ({ usage: s.usage }));
+
+        // 2. Verify.
+        turn.phase("verify");
+        const verifyId = turn.stepId();
+        turn.step(verifyId, { kind: "lookup", status: "running" });
+        const { ok, dropped } = await verifyCurrent(turn.ledger.all(), deps.lookup, signal);
+        turn.ledger.remove(dropped.map((e) => e.handle));
+        if (dropped.length) {
+          turn.unverified += dropped.length;
+          turn.caveat("unverified_dropped", { count: turn.unverified });
+        }
+        // The evidence offered to the answer, within its budget.
+        const offered: Evidence[] = [];
+        let spentCodePoints = 0;
+        for (const e of ok) {
+          const cost = codePointLength(e.quote) + 80;
+          if (spentCodePoints + cost > turn.budget.packetCodePoints) break;
+          spentCodePoints += cost;
+          offered.push(e);
+        }
+        turn.step(verifyId, { kind: "lookup", status: "done", hits: offered.length });
+
+        // 3. Synthesize.
+        turn.phase("synthesize");
+        const gate = new CitationGate(new Set(offered.map((e) => e.handle)));
+        const textId = `t_${randomUUID()}`;
+        let synthesisSteps: { usage: LanguageModelUsage }[] = [];
+        if (!offered.length && turn.counts.search > 0) {
+          // Searched, found nothing citable: the answer is an abstention, without asking a model.
+          write({ type: "text-start", id: textId });
+          write({ type: "text-delta", id: textId, delta: ABSTENTION_TEXT });
+          write({ type: "text-end", id: textId });
+        } else {
+          const notes: string[] = [];
+          if (turn.lowConfidence) notes.push("le moteur a signalé low_confidence : rien de convaincant n’a été trouvé.");
+          if (turn.budgetExhausted) notes.push("la recherche a atteint son budget : la réponse peut être incomplète.");
+          const result = streamText({
+            model,
+            system: synthesisSystem({ nonce, today }),
+            messages: [
+              ...conversation.slice(0, -1),
+              { role: "user", content: synthesisPrompt({ question, evidence: offered.map((e) => frameEvidence(e, nonce)).join("\n\n"), notes }) },
+            ],
+            providerOptions,
+            abortSignal: signal,
+          });
+          const ui = result.toUIMessageStream<never>({ sendStart: false, sendFinish: false, sendReasoning: false, sendSources: false, onError: () => FAILURE_TEXT });
+          let open = false;
+          for await (const raw of ui as unknown as AsyncIterable<Chunk>) {
+            if (raw.type === "text-start") {
+              open = true;
+              write({ type: "text-start", id: textId });
+            } else if (raw.type === "text-delta") {
+              const shown = gate.push(raw.delta);
+              if (shown) write({ type: "text-delta", id: textId, delta: shown });
+            } else if (raw.type === "text-end") {
+              const rest = gate.flush();
+              if (rest) write({ type: "text-delta", id: textId, delta: rest });
+              write({ type: "text-end", id: textId });
+              open = false;
+            } else if (raw.type === "error") {
+              throw new Error("synthesis failed");
+            }
+          }
+          if (open) write({ type: "text-end", id: textId });
+          synthesisSteps = (await result.steps).map((s) => ({ usage: s.usage }));
+        }
+        if (gate.removed) {
+          turn.unverified += gate.removed;
+          turn.caveat("unverified_dropped", { count: turn.unverified });
+        }
+
+        // 4. Re-read each cited passage from the engine's text and send what still matches.
+        const rereadId = turn.stepId();
+        const cited = offered.filter((e) => gate.cited.has(e.handle));
+        if (cited.length) turn.step(rereadId, { kind: "lookup", status: "running" });
+        const checks = await Promise.all(cited.map((e) => rereadMatches(e, mcp, signal)));
+        const verified = cited.filter((_, i) => checks[i]);
+        if (verified.length < cited.length) {
+          turn.unverified += cited.length - verified.length;
+          turn.caveat("unverified_dropped", { count: turn.unverified });
+        }
+        if (cited.length) turn.step(rereadId, { kind: "lookup", status: "done", hits: verified.length });
+        const sources = new Set<string>();
+        for (const e of verified) {
+          write({ type: "data-citation", id: `c${e.handle}`, data: citationOf(e) });
+          const sourceId = `${e.record_id}@${e.version_id}`;
+          if (!sources.has(sourceId)) {
+            sources.add(sourceId);
+            write({ type: "source-document", sourceId, mediaType: "text/plain", title: e.title });
+          }
+        }
+        deps.seed?.(verified.map((e) => ({ record_id: e.record_id, corpus_id: e.corpus_id })));
+        if (!verified.length) turn.caveat("abstention");
+        if (turn.budgetExhausted) turn.caveat("budget_exhausted");
+        turn.finishPhase();
+
+        usage = usageOf([...steps, ...synthesisSteps], turn.toolCalls);
+        write({ type: "message-metadata", messageMetadata: { ...metadata, usage } });
+        write({ type: "finish", finishReason: "stop" });
+        log("ok");
+      } finally {
+        await mcp.close();
+      }
+    },
+  });
+  return stream.pipeThrough(allowlist()) as ReadableStream<Chunk>;
+}

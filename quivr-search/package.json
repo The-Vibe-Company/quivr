@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && node perf/bundle-budget.mjs",
+    "build": "tsc -b && vite build && node perf/bundle-budget.mjs && node agent/build.mjs",
+    "build:agent": "node agent/build.mjs",
+    "agent:stub": "node agent/stub/serve.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "start": "node server.mjs",

@@ -20,7 +20,6 @@ const metadata: AgentMessageMetadata = { model: "model-a", mode: "fast" };
 
 export const SAMPLE_TURN_CHUNKS: SampleChunk[] = [
   { type: "start", messageId: "msg_1", messageMetadata: metadata },
-  { type: "start-step" },
   { type: "data-phase", id: "search", data: { phase: "search", status: "active" } },
   {
     type: "data-step",
@@ -87,7 +86,6 @@ export const SAMPLE_TURN_CHUNKS: SampleChunk[] = [
     },
   },
   { type: "data-phase", id: "synthesize", data: { phase: "synthesize", status: "done" } },
-  { type: "finish-step" },
   {
     type: "message-metadata",
     messageMetadata: {

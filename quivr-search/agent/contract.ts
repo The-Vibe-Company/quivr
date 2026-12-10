@@ -208,8 +208,8 @@ export interface ResearchDataParts {
  * The message `useChat<ResearchUIMessage>()` holds. Parts a browser sees:
  * `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat` and
  * `source-document` (one per cited Record version, `sourceId` =
- * `<record_id>@<version_id>`; `data-citation` is authoritative). The SDK also
- * adds content-free `step-start` markers, one per model step. Nothing else.
+ * `<record_id>@<version_id>`; `data-citation` is authoritative). Nothing else:
+ * the server writes no `start-step`/`finish-step`, so no `step-start` part either.
  */
 export type ResearchUIMessage = UIMessage<AgentMessageMetadata, ResearchDataParts, Record<string, never>>;
 
