@@ -287,9 +287,8 @@ test("an Explorer session reads the filters column once, whatever is filtered", 
   next = listed();
   await modality.getByRole("button", { name: "Textes" }).click();
   await next;
-  next = listed();
+  // Tout was read with this filter already: it comes back from the cache.
   await modality.getByRole("button", { name: "Tout" }).click();
-  await next;
   await expect(language.getByRole("button", { name: "anglais" })).toHaveAttribute("aria-pressed", "true");
 
   // A date span: the timeline opened is read, the column is not.

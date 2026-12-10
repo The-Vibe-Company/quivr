@@ -110,6 +110,7 @@ export function FeedPage({
   deepOffered,
   deep,
   onDeep,
+  submit,
   onQuery,
   filter,
   onFilter,
@@ -143,6 +144,8 @@ export function FeedPage({
   deepOffered: boolean;
   deep: boolean;
   onDeep: (deep: boolean) => void;
+  /** A submit from the search bar: run the pending search now, no debounce. */
+  submit: number;
   onQuery: (query: string) => void;
   filter: Filter;
   onFilter: (filter: Filter) => void;
@@ -184,6 +187,7 @@ export function FeedPage({
   // The moments of the timeline folded away, by key.
   const [folded, setFolded] = useState<Set<string>>(() => new Set());
   const [now, setNow] = useState(() => Date.now());
+  const openedSubmit = useRef(submit);
   const opener = useRef<string | null>(null);
   const terms = useMemo(() => tokenize(query), [query]);
   // The feed holds the latest articles; every day's count, and the articles
@@ -250,6 +254,7 @@ export function FeedPage({
   useEffect(() => {
     setDegraded(false);
     if (!query) {
+      openedSubmit.current = submit;
       setHits(null);
       setSearching("idle");
       return;
@@ -257,7 +262,7 @@ export function FeedPage({
     const controller = new AbortController();
     setSearching("loading");
     setSearchError("");
-    const timer = setTimeout(() => {
+    const start = () => {
       const mode = meaning ? "hybrid" : "lexical";
       const sources = sourcesKey ? sourcesKey.split("\n") : [];
       const run = (within: string[]) =>
@@ -314,12 +319,17 @@ export function FeedPage({
           );
           setSearching("error");
         });
-    }, deepOn ? DEEP_DEBOUNCE_MS : DEBOUNCE_MS);
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const immediate = submit !== openedSubmit.current;
+    openedSubmit.current = submit;
+    if (immediate) start();
+    else timer = setTimeout(start, deepOn ? DEEP_DEBOUNCE_MS : DEBOUNCE_MS);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, near, meaning, deepOn, corporaKey, sourcesKey, attempt, onUnauthorized]);
+  }, [query, near, meaning, deepOn, corporaKey, sourcesKey, submit, attempt, onUnauthorized]);
 
   const byId = useMemo(() => {
     const map = new Map<string, FeedItem>();
@@ -1060,7 +1070,7 @@ export function FeedPage({
               Re-classement des passages en cours… quelques secondes.
             </p>
           )}
-          {query && searching === "loading" && (
+          {query && searching === "loading" && rows.length === 0 && (
             <LoadingState
               label={
                 deepOn
@@ -1143,8 +1153,8 @@ export function FeedPage({
               {empty.text && <p>{empty.text}</p>}
             </div>
           )}
-          {rows.length > 0 && (!query || searching === "ready") && (
-            <ol className="feed-rows" aria-label="Derniers éléments" data-pending={stale || undefined}>
+          {rows.length > 0 && (!query || searching !== "error") && (
+            <ol className="feed-rows" aria-label="Derniers éléments" data-pending={stale || (!!query && searching === "loading") || undefined}>
               {query
                 ? take(rows).map(row)
                 : timeline.map((moment) => (

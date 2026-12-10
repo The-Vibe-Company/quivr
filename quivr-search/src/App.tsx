@@ -358,6 +358,7 @@ function Dashboard({
     [barMeta, barActions, barSearch],
   );
   const [input, setInput] = useState(initial.query);
+  const [searchSubmit, setSearchSubmit] = useState(0);
   const [near, setNear] = useState(initial.near);
   // "Recherche approfondie": offered when the engine serves it, off at every
   // visit, and never written to the address or to storage.
@@ -729,6 +730,7 @@ function Dashboard({
           onSubmit={(event) => {
             event.preventDefault();
             setView("feed");
+            setSearchSubmit((n) => n + 1);
           }}
         >
           <span className="bar-search-icon" aria-hidden="true">
@@ -794,6 +796,7 @@ function Dashboard({
               deepOffered={offersDeep(profiles || [])}
               deep={deep}
               onDeep={setDeep}
+              submit={searchSubmit}
               filter={filter}
               onFilter={setFilter}
               doc={doc}
