@@ -17,10 +17,10 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// perfManifest declares schemas that exercise number handling (integer,
+// outputPerfManifest declares schemas that exercise number handling (integer,
 // minimum, multipleOf, const, enum, uniqueItems), nested objects and arrays,
 // a version that does not compile, and namespaces needing pointer escapes.
-func perfManifest(pluginAPI string) *Manifest {
+func outputPerfManifest(pluginAPI string) *Manifest {
 	return &Manifest{
 		ID:            "acme.perf",
 		Version:       "1.0.0",
@@ -260,7 +260,7 @@ func TestDeclaredExtensionsValidateParity(t *testing.T) {
 		{"persons as []string", one(content.CommonMetadataNamespace, "1", map[string]any{"persons": []string{"Jane"}})},
 	}
 	for _, api := range []string{">=0.1.0 <0.2.0", ">=0.25.0 <0.26.0", ">=0.24.0 <0.26.0"} {
-		d := compileDeclaredExtensions(perfManifest(api))
+		d := compileDeclaredExtensions(outputPerfManifest(api))
 		run := func(name string, exts content.Extensions) {
 			t.Run(api+"/"+name, func(t *testing.T) {
 				want := legacyValidate(d, exts)
@@ -287,7 +287,7 @@ func TestDeclaredExtensionsValidateParity(t *testing.T) {
 
 // Some outcomes are pinned outright, not only relative to the old path.
 func TestDeclaredExtensionsValidatePinned(t *testing.T) {
-	d := compileDeclaredExtensions(perfManifest(">=0.1.0 <0.2.0"))
+	d := compileDeclaredExtensions(outputPerfManifest(">=0.1.0 <0.2.0"))
 	for _, tc := range []struct {
 		name, raw, code, path, detail string
 	}{
@@ -338,9 +338,9 @@ func TestJSONSafeObjectDoesNotAllocate(t *testing.T) {
 // The cache key changes with everything a compiled validator depends on and
 // with nothing else.
 func TestExtensionsKey(t *testing.T) {
-	base := perfManifest(">=0.1.0 <0.2.0")
+	base := outputPerfManifest(">=0.1.0 <0.2.0")
 	key := extensionsKey(base)
-	if key != extensionsKey(perfManifest(">=0.1.0 <0.2.0")) {
+	if key != extensionsKey(outputPerfManifest(">=0.1.0 <0.2.0")) {
 		t.Fatal("equal manifests must share a key")
 	}
 	if extensionsKey(nil) == extensionsKey(&Manifest{}) {
@@ -360,7 +360,7 @@ func TestExtensionsKey(t *testing.T) {
 	}
 	seen := map[[sha256.Size]byte]string{key: "base"}
 	for name, mutate := range variants {
-		m := perfManifest(">=0.1.0 <0.2.0")
+		m := outputPerfManifest(">=0.1.0 <0.2.0")
 		mutate(m)
 		k := extensionsKey(m)
 		if prev, dup := seen[k]; dup {
@@ -369,7 +369,7 @@ func TestExtensionsKey(t *testing.T) {
 		seen[k] = name
 	}
 	// A cache hit returns the same compiled validator.
-	if newDeclaredExtensions(base) != newDeclaredExtensions(perfManifest(">=0.1.0 <0.2.0")) {
+	if newDeclaredExtensions(base) != newDeclaredExtensions(outputPerfManifest(">=0.1.0 <0.2.0")) {
 		t.Fatal("equal manifests must share a compiled validator")
 	}
 }
@@ -382,7 +382,7 @@ func TestNewDeclaredExtensionsConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			m := perfManifest(fmt.Sprintf(">=0.%d.0 <0.99.0", i%4+1))
+			m := outputPerfManifest(fmt.Sprintf(">=0.%d.0 <0.99.0", i%4+1))
 			for range 50 {
 				if err := newDeclaredExtensions(m).Validate(context.Background(), exts); err != nil {
 					t.Error(err)
@@ -402,7 +402,7 @@ const benchExtensions = `{
 // BenchmarkDeclaredExtensionsValidate pairs the marshal/decode round trip
 // (legacy) with direct validation of decoded data (direct).
 func BenchmarkDeclaredExtensionsValidate(b *testing.B) {
-	d := compileDeclaredExtensions(perfManifest(">=0.25.0 <0.26.0"))
+	d := compileDeclaredExtensions(outputPerfManifest(">=0.25.0 <0.26.0"))
 	cases := map[string]content.Extensions{
 		"three": decodedExtensions(b, benchExtensions),
 		"one":   decodedExtensions(b, `{"acme.notes":{"schema_version":"1","data":{"title":"A note","refs":[{"id":"x1","score":0.5}]}}}`),
@@ -431,7 +431,7 @@ func BenchmarkDeclaredExtensionsValidate(b *testing.B) {
 // BenchmarkNewDeclaredExtensions pairs the cached lookup before (Mutex,
 // json.Marshal of every declared schema) and after (RWMutex, raw bytes).
 func BenchmarkNewDeclaredExtensions(b *testing.B) {
-	m := perfManifest(">=0.25.0 <0.26.0")
+	m := outputPerfManifest(">=0.25.0 <0.26.0")
 	b.Run("legacy", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {

@@ -214,7 +214,7 @@ func legacySourceRangeIssues(path string, segment IngestionSegment, parts map[st
 
 // --- fixtures ---
 
-func perfManifest(dims int, metric string) *Manifest {
+func ingestionPerfManifest(dims int, metric string) *Manifest {
 	return &Manifest{
 		ID:            "acme.embedder",
 		Version:       "1.0.0",
@@ -239,7 +239,7 @@ func embedQueryBody(dims int) []byte {
 	return []byte(b.String())
 }
 
-func sameIssues(t *testing.T, label string, got, want []Issue) {
+func sameIngestionIssues(t *testing.T, label string, got, want []Issue) {
 	t.Helper()
 	if len(got) == 0 && len(want) == 0 {
 		return
@@ -297,16 +297,16 @@ func TestEmbedQuerySinglePassParity(t *testing.T) {
 	oversize := append([]byte(`{"vector":[1`), make([]byte, EmbedQueryMaxResponseBytes)...)
 	cases = append(cases, string(oversize))
 	manifests := map[string]*Manifest{
-		"cosine4": perfManifest(4, "cosine"),
-		"dot4":    perfManifest(4, "dot"),
-		"big":     perfManifest(4096, "cosine"),
+		"cosine4": ingestionPerfManifest(4, "cosine"),
+		"dot4":    ingestionPerfManifest(4, "dot"),
+		"big":     ingestionPerfManifest(4096, "cosine"),
 		"nil":     nil,
 	}
 	for name, m := range manifests {
 		for _, space := range []string{"acme.small", "acme.dot", "acme.unknown"} {
 			for i, raw := range cases {
 				label := fmt.Sprintf("%s/%s/case%d", name, space, i)
-				sameIssues(t, label, CheckEmbedQueryOutput([]byte(raw), space, m), legacyCheckEmbedQueryOutput([]byte(raw), space, m))
+				sameIngestionIssues(t, label, CheckEmbedQueryOutput([]byte(raw), space, m), legacyCheckEmbedQueryOutput([]byte(raw), space, m))
 			}
 		}
 	}
@@ -318,7 +318,7 @@ func TestEmbedQuerySinglePassParity(t *testing.T) {
 
 func TestEmbedQueryRandomParity(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
-	m := perfManifest(8, "cosine")
+	m := ingestionPerfManifest(8, "cosine")
 	for i := range 2000 {
 		var b strings.Builder
 		b.WriteString(`{"vector":[`)
@@ -343,7 +343,7 @@ func TestEmbedQueryRandomParity(t *testing.T) {
 		}
 		b.WriteString(`]}`)
 		raw := []byte(b.String())
-		sameIssues(t, fmt.Sprintf("random%d %s", i, raw), CheckEmbedQueryOutput(raw, "acme.small", m), legacyCheckEmbedQueryOutput(raw, "acme.small", m))
+		sameIngestionIssues(t, fmt.Sprintf("random%d %s", i, raw), CheckEmbedQueryOutput(raw, "acme.small", m), legacyCheckEmbedQueryOutput(raw, "acme.small", m))
 	}
 }
 
@@ -587,7 +587,7 @@ func TestSourceRangeIssuesParity(t *testing.T) {
 			seg.Start++
 		}
 		path := "/segments/" + strconv.Itoa(i) + "/source_ranges"
-		sameIssues(t, fmt.Sprintf("ranges %d", i), sourceRangeIssues(path, seg, parts, partOrder), legacySourceRangeIssues(path, seg, parts, partOrder))
+		sameIngestionIssues(t, fmt.Sprintf("ranges %d", i), sourceRangeIssues(path, seg, parts, partOrder), legacySourceRangeIssues(path, seg, parts, partOrder))
 		if got, want := sourceSegmentIdentity(seg), legacySourceSegmentIdentity(seg); got != want {
 			t.Fatalf("identity %d: %q != %q", i, got, want)
 		}
@@ -599,7 +599,7 @@ func TestSourceRangeIssuesParity(t *testing.T) {
 }
 
 func TestVectorIssuesParity(t *testing.T) {
-	m := perfManifest(3, "cosine")
+	m := ingestionPerfManifest(3, "cosine")
 	inf := float32(math.Inf(1))
 	nan := float32(math.NaN())
 	vectorSets := []map[string][]float32{
@@ -623,8 +623,8 @@ func TestVectorIssuesParity(t *testing.T) {
 				label := fmt.Sprintf("vectors%d/request%d/nil=%v", vi, ri, mm == nil)
 				i := vi*10 + ri
 				want := legacyVectorIssues("/segments/"+strconv.Itoa(i)+"/vectors", vectors, requested, mm)
-				sameIssues(t, label+"/segment", segmentVectorIssues(i, vectors, requested, mm), want)
-				sameIssues(t, label+"/plain", vectorIssues("/segments/"+strconv.Itoa(i)+"/vectors", vectors, requested, mm), want)
+				sameIngestionIssues(t, label+"/segment", segmentVectorIssues(i, vectors, requested, mm), want)
+				sameIngestionIssues(t, label+"/plain", vectorIssues("/segments/"+strconv.Itoa(i)+"/vectors", vectors, requested, mm), want)
 			}
 		}
 	}
@@ -633,7 +633,7 @@ func TestVectorIssuesParity(t *testing.T) {
 // End to end: a segment_and_embed answer carrying every optimized check keeps
 // its exact issues, paths and messages.
 func TestSegmentAndEmbedOptimizedIssuePaths(t *testing.T) {
-	m := perfManifest(2, "cosine")
+	m := ingestionPerfManifest(2, "cosine")
 	view := IngestionRequestView{
 		Parts:  []IngestionPart{{Key: "title", Role: "title", Text: "T"}, {Key: "body", Role: "body", Text: strings.Repeat("b", 40)}},
 		Spaces: []string{"acme.small"},
@@ -659,13 +659,13 @@ func TestSegmentAndEmbedOptimizedIssuePaths(t *testing.T) {
 		{Code: CodeDuplicateSegment, Path: "/segments/5", Message: `segment [0, 5) of Part "body" repeats /segments/0; return each segment once`},
 		{Code: CodeDimensionMismatch, Path: "/segments/5/vectors/acme.small", Message: `3 numbers; space "acme.small" declares 2 dimensions`},
 	}
-	sameIssues(t, "end to end", issues, want)
+	sameIngestionIssues(t, "end to end", issues, want)
 }
 
 // --- paired benchmarks: legacy (pre-optimization copy) vs current ---
 
 func BenchmarkEmbedQueryOutputPaired(b *testing.B) {
-	m := perfManifest(768, "cosine")
+	m := ingestionPerfManifest(768, "cosine")
 	raw := embedQueryBody(768)
 	if issues := CheckEmbedQueryOutput(raw, "acme.small", m); len(issues) != 0 {
 		b.Fatal(issues)
@@ -747,7 +747,7 @@ func BenchmarkSourceRangeIssuesPaired(b *testing.B) {
 }
 
 func BenchmarkVectorIssuesPaired(b *testing.B) {
-	m := perfManifest(768, "cosine")
+	m := ingestionPerfManifest(768, "cosine")
 	vec := make([]float32, 768)
 	for i := range vec {
 		vec[i] = float32(math.Sin(float64(i + 1)))

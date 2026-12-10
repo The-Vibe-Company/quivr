@@ -210,13 +210,13 @@ func legacyServed(served []ServedRequest, segmentID string) (Candidate, bool) {
 // properties an object may not hold.
 var additionalProperties = regexp.MustCompile(`^additional properties (.*) not allowed$`)
 
-// sameIssues compares issues byte for byte, in order. The one exception is a
+// sameRetrievalIssues compares issues byte for byte, in order. The one exception is a
 // list made only of schema violations, which ValidateDocument reports: the
 // schema library walks objects in map order, so the reference implementation
 // itself returns those leaves (and the names inside an "additional
 // properties" message) in a different order from one call to the next. Such
 // lists are compared as sorted multisets of byte-identical issues instead.
-func sameIssues(got, want []Issue) bool {
+func sameRetrievalIssues(got, want []Issue) bool {
 	if reflect.DeepEqual(got, want) {
 		return true
 	}
@@ -250,7 +250,7 @@ func canonicalSchemaIssues(issues []Issue) []Issue {
 	return out
 }
 
-func perfManifest(apiRange string, maxCand, maxResponse int) *Manifest {
+func retrievalPerfManifest(apiRange string, maxCand, maxResponse int) *Manifest {
 	return &Manifest{
 		ID:            "example.retriever",
 		Version:       "1.0.0",
@@ -267,13 +267,13 @@ func perfManifest(apiRange string, maxCand, maxResponse int) *Manifest {
 
 func perfManifests() map[string]*Manifest {
 	return map[string]*Manifest{
-		"0.20":     perfManifest(">=0.20.0 <0.21.0", 300, 1<<20),
-		"0.21":     perfManifest(">=0.21.0 <0.22.0", 300, 1<<20),
-		"0.24":     perfManifest(">=0.24.0 <0.25.0", 300, 1<<20),
-		"0.26":     perfManifest(">=0.26.0 <0.27.0", 50, 1<<20),
-		"0.27":     perfManifest(">=0.27.0 <0.28.0", 400, 1<<20),
-		"wide":     perfManifest(">=0.7.0 <0.28.0", 50, 1<<20),
-		"tiny-max": perfManifest(">=0.27.0 <0.28.0", 50, 256),
+		"0.20":     retrievalPerfManifest(">=0.20.0 <0.21.0", 300, 1<<20),
+		"0.21":     retrievalPerfManifest(">=0.21.0 <0.22.0", 300, 1<<20),
+		"0.24":     retrievalPerfManifest(">=0.24.0 <0.25.0", 300, 1<<20),
+		"0.26":     retrievalPerfManifest(">=0.26.0 <0.27.0", 50, 1<<20),
+		"0.27":     retrievalPerfManifest(">=0.27.0 <0.28.0", 400, 1<<20),
+		"wide":     retrievalPerfManifest(">=0.7.0 <0.28.0", 50, 1<<20),
+		"tiny-max": retrievalPerfManifest(">=0.27.0 <0.28.0", 50, 256),
 	}
 }
 
@@ -446,13 +446,13 @@ func TestCheckSearchOutputParity(t *testing.T) {
 				raw := []byte(body)
 				want := legacyCheckSearchOutput(raw, request, m)
 				got := CheckSearchOutput(raw, request, m)
-				if !sameIssues(got, want) {
+				if !sameRetrievalIssues(got, want) {
 					t.Fatalf("%s/request %d/body %d %q:\n got %#v\nwant %#v", name, ri, bi, body, got, want)
 				}
 				wantAnswer, wantIssues := legacyJudge(raw, request, m)
 				session := &RetrievalSession{m: m, request: request}
 				gotAnswer, gotIssues := session.Judge(raw)
-				if !sameIssues(gotIssues, wantIssues) || !reflect.DeepEqual(gotAnswer, wantAnswer) {
+				if !sameRetrievalIssues(gotIssues, wantIssues) || !reflect.DeepEqual(gotAnswer, wantAnswer) {
 					t.Fatalf("%s/request %d/body %d %q Judge:\n got %#v %#v\nwant %#v %#v", name, ri, bi, body, gotAnswer, gotIssues, wantAnswer, wantIssues)
 				}
 				if _, ok := decodeStrictRanking(raw); ok {
@@ -518,13 +518,13 @@ func FuzzDecodeStrictRanking(f *testing.F) {
 	for _, body := range searchAnswerCorpus() {
 		f.Add([]byte(body))
 	}
-	m := perfManifest(">=0.27.0 <0.28.0", 400, 1<<20)
+	m := retrievalPerfManifest(">=0.27.0 <0.28.0", 400, 1<<20)
 	request := perfRequest(perfServed(1, 2, 5))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		if answer, ok := decodeStrictRanking(raw); ok {
 			assertStrictMatchesReference(t, raw, answer)
 		}
-		if got, want := CheckSearchOutput(raw, request, m), legacyCheckSearchOutput(raw, request, m); !sameIssues(got, want) {
+		if got, want := CheckSearchOutput(raw, request, m), legacyCheckSearchOutput(raw, request, m); !sameRetrievalIssues(got, want) {
 			t.Fatalf("%q:\n got %#v\nwant %#v", raw, got, want)
 		}
 	})
@@ -535,7 +535,7 @@ func FuzzDecodeStrictRanking(f *testing.F) {
 // with pre-seeded served candidates, and stays consistent with ranking
 // checks across rounds.
 func TestRetrievalSessionServedIndex(t *testing.T) {
-	m := perfManifest(">=0.27.0 <0.28.0", 400, 1<<20)
+	m := retrievalPerfManifest(">=0.27.0 <0.28.0", 400, 1<<20)
 	first := perfRequest(perfServed(2, 2, 3))
 	s := NewRetrievalSession(m, first)
 	probe := func(stage string) {
@@ -580,7 +580,7 @@ func TestRetrievalSessionServedIndex(t *testing.T) {
 // TestRetrievalSessionJudgeUsageAndBudget: usage accumulates and the budget
 // issue is unchanged on the fast path.
 func TestRetrievalSessionJudgeUsageAndBudget(t *testing.T) {
-	m := perfManifest(">=0.27.0 <0.28.0", 400, 1<<20)
+	m := retrievalPerfManifest(">=0.27.0 <0.28.0", 400, 1<<20)
 	first := perfRequest(perfServed(1, 1, 3))
 	first.Round = 1
 	s := NewRetrievalSession(m, first)
@@ -611,7 +611,7 @@ func TestRetrievalSessionJudgeUsageAndBudget(t *testing.T) {
 func TestRankingIssuesMessages(t *testing.T) {
 	request := perfRequest(perfServed(1, 1, 3))
 	request.Limit = 2
-	got := CheckSearchOutput([]byte(rankingBody("seg-0-1", "nope", "seg-0-1")), request, perfManifest(">=0.27.0 <0.28.0", 400, 1<<20))
+	got := CheckSearchOutput([]byte(rankingBody("seg-0-1", "nope", "seg-0-1")), request, retrievalPerfManifest(">=0.27.0 <0.28.0", 400, 1<<20))
 	want := []Issue{
 		{Code: CodeTooManyHits, Path: "/ranking/hits", Message: "3 hits; the search asks for at most 2 (limit)"},
 		{Code: CodeUnservedCandidate, Path: "/ranking/hits/1/segment_id", Message: `segment "nope" was never served in this search; a ranking holds only candidates the core served, which it has authorized`},
@@ -643,7 +643,7 @@ type perfBench struct {
 func rankingBench() perfBench {
 	request := perfRequest(perfServed(2, 4, 50))
 	request.Limit = 50
-	return perfBench{m: perfManifest(">=0.27.0 <0.28.0", 400, 1<<20), request: request, raw: []byte(rankingBody(manyIDs(50)...))}
+	return perfBench{m: retrievalPerfManifest(">=0.27.0 <0.28.0", 400, 1<<20), request: request, raw: []byte(rankingBody(manyIDs(50)...))}
 }
 
 func BenchmarkRetrievalJudgeRanking(b *testing.B) {
