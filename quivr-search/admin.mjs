@@ -119,9 +119,24 @@ const time = (value) => {
   const at = typeof value === "string" ? Date.parse(value) : NaN;
   return Number.isNaN(at) ? undefined : at;
 };
-const accepted = (doc) => time(doc.steps?.accepted_at) ?? 0;
-const newestFirst = (a, b) =>
-  accepted(b) - accepted(a) || b.version_id.localeCompare(a.version_id);
+// An accepted time does not change for a Version; parse it once per document
+// object instead of once per sort comparison and scan pass.
+const acceptedAt = new WeakMap();
+const accepted = (doc) => {
+  let at = acceptedAt.get(doc);
+  if (at === undefined) {
+    at = time(doc.steps?.accepted_at) ?? 0;
+    acceptedAt.set(doc, at);
+  }
+  return at;
+};
+const newestFirst = (a, b) => {
+  const diff = accepted(b) - accepted(a);
+  if (diff) return diff;
+  const va = a.version_id;
+  const vb = b.version_id;
+  return va < vb ? 1 : va > vb ? -1 : 0;
+};
 
 /**
  * Whether a newer Version of its Record took a Version's place. The core
@@ -409,11 +424,17 @@ const offset = (ms, tz) =>
   Math.round((wall(ms, tz).utc - Math.floor(ms / 1000) * 1000) / MINUTE);
 const plusDays = (day, n) =>
   new Date(Date.parse(`${day}T00:00:00Z`) + n * DAY).toISOString().slice(0, 10);
+// Local day starts are stable for a zone and a day; history() asks for the
+// same boundaries while walking its days and binary-searching its first one.
+const midnights = new Map();
 /**
  * The start of a local day as RFC 3339 with that moment's own offset, so a
  * day when the clocks change lasts 23 or 25 hours.
  */
 function midnight(day, tz) {
+  const key = `${tz}\u0000${day}`;
+  const cached = midnights.get(key);
+  if (cached !== undefined) return cached;
   const local = Date.parse(`${day}T00:00:00Z`);
   // With the offsets before and after any change around midnight, the
   // earliest instant still on that day; a midnight the clocks skip starts
@@ -426,7 +447,10 @@ function midnight(day, tz) {
   const minutes = offset(at, tz);
   const abs = Math.abs(minutes);
   const pad = (n) => String(n).padStart(2, "0");
-  return `${new Date(at + minutes * MINUTE).toISOString().slice(0, 19)}${minutes < 0 ? "-" : "+"}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  const value = `${new Date(at + minutes * MINUTE).toISOString().slice(0, 19)}${minutes < 0 ? "-" : "+"}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  if (midnights.size >= 4096) midnights.clear();
+  midnights.set(key, value);
+  return value;
 }
 
 const failure = (status, message) =>
@@ -480,16 +504,21 @@ export function createAdmin({
   const zoneTotals = new Map();
   let inFlight = 0;
   const queued = [];
+  let queueHead = 0;
+
+  // The day's documents newest first, sorted once per change.
+  let order = null;
+  const dayValues = () => (order ??= [...day.values()].sort(newestFirst));
 
   const view = (doc, now) => ({
     ...doc,
     replaced: replaced(doc),
     flow: flow(doc, limit, now),
   });
-  const shown = () => [...day.values()].sort(newestFirst).slice(0, LIVE);
+  const shown = () => dayValues().slice(0, LIVE);
   const stats = (now) =>
     withRollups(
-      summarize([...day.values()], now, limit, countedFrom),
+      summarize(dayValues(), now, limit, countedFrom),
       // Rollups that could not be reread for a minute stop standing in.
       now - overlayAt > 6 * STATS_MS ? null : overlay,
     );
@@ -554,10 +583,20 @@ export function createAdmin({
           ? failure(403, "La clé du moteur de la démo ne peut pas lire les documents.")
           : failure(503, "Le compte des documents est momentanément indisponible. Réessayez.");
       } finally {
-        // The slot passes to the next count waiting, if any.
-        const next = queued.shift();
-        if (next) next();
-        else inFlight--;
+        // The slot passes to the longest-waiting count, if any, through an
+        // index-head cursor rather than shifting the whole queue.
+        const next = queued[queueHead];
+        if (next) {
+          queued[queueHead++] = undefined;
+          if (queueHead === queued.length) {
+            queued.length = 0;
+            queueHead = 0;
+          } else if (queueHead >= 1024 && queueHead * 2 >= queued.length) {
+            queued.splice(0, queueHead);
+            queueHead = 0;
+          }
+          next();
+        } else inFlight--;
       }
     })();
     counts.set(path, { at: clock(), ttl, count: pending });
@@ -627,14 +666,33 @@ export function createAdmin({
     return response.data;
   }
   function keep(items) {
+    let changed = false;
     for (const doc of items)
-      if (doc.corpus_id === corpus) day.set(doc.version_id, doc);
+      if (doc.corpus_id === corpus) {
+        day.set(doc.version_id, doc);
+        changed = true;
+      }
+    if (changed) order = null;
   }
   function prune(now) {
-    for (const [id, doc] of day) if (now - accepted(doc) > DAY) day.delete(id);
-    if (day.size > DAY_MAX)
-      for (const doc of [...day.values()].sort(newestFirst).slice(DAY_MAX))
-        day.delete(doc.version_id);
+    let changed = false;
+    for (const [id, doc] of day)
+      if (now - accepted(doc) > DAY) {
+        day.delete(id);
+        changed = true;
+      }
+    if (changed) order = null;
+    if (day.size > DAY_MAX) {
+      for (const doc of dayValues().slice(DAY_MAX)) day.delete(doc.version_id);
+      order = null;
+    }
+  }
+  // The slow limits and the replacement label over the documents kept.
+  function recompute(now) {
+    prune(now);
+    const docs = dayValues();
+    limit = limits(docs);
+    replaced = replacement(docs);
   }
 
   // Pages back 24 hours, at most DAY_PAGES pages.
@@ -660,9 +718,7 @@ export function createAdmin({
     } while (cursor && now - oldest < DAY && pages < DAY_PAGES);
     countedFrom = cursor && now - oldest < DAY ? oldest : undefined;
     scannedAt = readAt = now;
-    prune(now);
-    limit = limits([...day.values()]);
-    replaced = replacement([...day.values()]);
+    recompute(now);
   }
 
   // Rereads the latest page and sends browsers what changed.
@@ -675,13 +731,16 @@ export function createAdmin({
       do {
         again = false;
         const now = clock();
-        if (now - scannedAt > SCAN_MS) await scanDay();
-        else keep((await page()).items);
+        const scan = now - scannedAt > SCAN_MS;
+        // The rollups do not depend on the scan; read them alongside it. A
+        // scan already recomputes the limits and labels, so only a plain page
+        // read does it here.
+        await Promise.all([
+          scan ? scanDay() : page().then((data) => keep(data.items)),
+          readRollups(now),
+        ]);
         readAt = now;
-        await readRollups(now);
-        prune(now);
-        limit = limits([...day.values()]);
-        replaced = replacement([...day.values()]);
+        if (!scan) recompute(now);
         publish(now);
       } while (again);
     })().finally(() => {
@@ -690,6 +749,9 @@ export function createAdmin({
     return running;
   }
   function publish(now) {
+    // No stream to feed: snapshots read the day directly, so skip building
+    // and serializing rows nobody would receive.
+    if (!clients.size) return;
     const items = [];
     const current = shown();
     const ids = new Set(current.map((doc) => doc.version_id));

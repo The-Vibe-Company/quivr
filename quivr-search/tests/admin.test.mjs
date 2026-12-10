@@ -311,6 +311,65 @@ test("the header prefers the rollups, but not over a document they do not count 
   assert.equal(withRollups(own, null).hours_of, "received");
 });
 
+test("a refresh reads the day's page and its rollups side by side", async () => {
+  let documents = 0;
+  let steps = 0;
+  let overlap = false;
+  let most = 0;
+  const upstream = async (path) => {
+    const isDocuments = path.startsWith("/v0/admin/documents");
+    const isSteps = path.startsWith("/v0/admin/stats/steps");
+    if (!isDocuments && !isSteps) return { status: 404, data: {} };
+    if (isDocuments) documents++;
+    else steps++;
+    most = Math.max(most, documents + steps);
+    if (documents && steps) overlap = true;
+    await new Promise((resolve) => setImmediate(resolve));
+    if (isDocuments) {
+      documents--;
+      return { status: 200, data: { items: [] } };
+    }
+    steps--;
+    return { status: 200, data: { window: "24h", items: [] } };
+  };
+  let now = Date.parse("2026-09-30T12:30:00Z");
+  const admin = createAdmin({ upstream, corpus: "demo", clock: () => now, statsMs: 0 });
+  await admin.snapshot();
+  now += 2000;
+  await admin.snapshot();
+  assert.equal(overlap, true, "the page does not wait for the rollups");
+  assert.ok(most >= 3, `${most} reads in flight`);
+});
+
+test("a snapshot stays fresh when no stream is watching", async () => {
+  let now = Date.parse("2026-09-30T12:30:00Z");
+  const version = (id, ago) => ({
+    version_id: id,
+    corpus_id: "demo",
+    state: "retrieval_ready",
+    steps: { accepted_at: new Date(now - ago).toISOString() },
+  });
+  const old = version("v_old", 60_000);
+  const fresh = version("v_fresh", 0);
+  let items = [old];
+  const upstream = async (path) =>
+    path.startsWith("/v0/admin/documents")
+      ? { status: 200, data: { items } }
+      : { status: 200, data: { window: "1h", items: [] } };
+  const admin = createAdmin({ upstream, corpus: "demo", clock: () => now });
+  assert.deepEqual(
+    (await admin.snapshot()).documents.map((doc) => doc.version_id),
+    ["v_old"],
+  );
+  now += 2000;
+  items = [old, fresh];
+  assert.deepEqual(
+    (await admin.snapshot()).documents.map((doc) => doc.version_id),
+    ["v_fresh", "v_old"],
+    "the newest accepted version leads, without a subscriber to publish to",
+  );
+});
+
 test("a version is replaced once a newer one took its place, not while it is still building", async () => {
   const version = (version_id, record_id, ago, state, is_current) => ({
     version_id,
@@ -465,6 +524,24 @@ test("documents are counted per local day since the first one, empty days at zer
   );
 });
 
+test("a spring-forward local day keeps its 23 hours with each bound's own offset", async () => {
+  const { upstream, calls } = counting(["2026-03-29T12:00:00+02:00"]);
+  const clock = () => Date.parse("2026-03-29T18:00:00Z");
+  const admin = createAdmin({ upstream, corpus: "demo", clock });
+  const first = await history(admin, "Europe/Paris");
+  assert.deepEqual(first.days, [{ day: "2026-03-29", count: 1 }]);
+  assert.ok(
+    calls.includes(
+      "/v0/records/count?corpus_id=demo&accepted_after=2026-03-29T00%3A00%3A00%2B01%3A00&accepted_before=2026-03-30T00%3A00%3A00%2B02%3A00",
+    ),
+    "midnight before and after the change carry +01:00 and +02:00",
+  );
+  // The cached boundaries answer the same call without new reads.
+  calls.length = 0;
+  assert.deepEqual(await history(admin, "Europe/Paris"), first);
+  assert.deepEqual(calls, []);
+});
+
 test("past days are reread less often than today, and history is capped", async () => {
   let now = Date.parse("2026-10-27T12:00:00Z");
   const { upstream, calls, flight } = counting([
@@ -495,6 +572,12 @@ test("past days are reread less often than today, and history is capped", async 
   assert.equal(capped.truncated, true);
   assert.equal(capped.days.length, 366);
   assert.equal(capped.days.at(-1).day, "2026-10-27");
+  assert.equal(
+    capped.days.reduce((sum, day) => sum + day.count, 0),
+    1,
+    "every day still waiting for a slot was counted",
+  );
+  assert.ok(old.flight.max <= 4, `${old.flight.max} counts in flight; at most four`);
   assert.ok(old.calls.length < 400, `${old.calls.length} calls`);
 
   // A day the core fails to count stops the days still waiting.
