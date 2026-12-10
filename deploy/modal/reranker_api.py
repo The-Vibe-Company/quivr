@@ -48,7 +48,10 @@ def unique_members(pairs):
 
 def checked_text(text, limit, param):
     try:
-        if isinstance(text, str) and text.strip() and '\x00' not in text and len(text.encode()) <= limit:
+        if isinstance(text, str) and text.strip() and '\x00' not in text and (
+            # ASCII strings encode one byte per character: O(1) after the cached isascii() flag check.
+            len(text) if text.isascii() else len(text.encode())
+        ) <= limit:
             return text
     except UnicodeError:
         pass
@@ -101,7 +104,7 @@ def estimate_token_length(item):
     if isinstance(item, dict) and 'input_ids' in item:
         return len(item['input_ids'])
     if isinstance(item, str):
-        return max(1, len(item.encode('utf-8')))
+        return max(1, len(item) if item.isascii() else len(item.encode('utf-8')))
     return len(item)
 
 
@@ -176,11 +179,13 @@ def shared_token_prefix_len(sequences, *, min_suffix_len=1):
     if limit <= 0:
         return 0
     first = sequences[0]
+    others = sequences[1:]
     prefix_len = 0
     while prefix_len < limit:
         token = first[prefix_len]
-        if any(seq[prefix_len] != token for seq in sequences[1:]):
-            break
+        for seq in others:
+            if seq[prefix_len] != token:
+                return prefix_len
         prefix_len += 1
     return prefix_len
 
@@ -328,6 +333,9 @@ def create_app(token, score, *, model, revision):
     if not token or any(not '!' <= c <= '~' for c in token):
         raise ValueError('RERANKER_API_KEY must be a nonempty printable ASCII bearer token without spaces')
     expected = ('Bearer ' + token).encode()
+    # /health depends only on create_app arguments, so it is encoded once on first use (lazily, so an
+    # unserializable model/revision still fails at request time exactly as before).
+    health = []
 
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
@@ -341,24 +349,39 @@ def create_app(token, score, *, model, revision):
         if scope['type'] != 'http':
             return
 
+        async def send_raw(status, raw, headers):
+            await send({'type': 'http.response.start', 'status': status, 'headers': headers})
+            await send({'type': 'http.response.body', 'body': raw})
+
         async def reply(status, body):
-            raw = json.dumps(body, allow_nan=False).encode()
+            raw = json.dumps(body, allow_nan=False, separators=(',', ':')).encode()
             headers = [(b'content-type', b'application/json'), (b'content-length', str(len(raw)).encode())]
             if status == 401:
                 headers.append((b'www-authenticate', b'Bearer'))
-            await send({'type': 'http.response.start', 'status': status, 'headers': headers})
-            await send({'type': 'http.response.body', 'body': raw})
+            await send_raw(status, raw, headers)
 
         async def error(status, code, param=None):
             await reply(status, {'error': {'code': code, 'param': param}})
 
-        authorization = [value for name, value in scope.get('headers', []) if name.lower() == b'authorization']
-        if len(authorization) != 1 or not hmac.compare_digest(authorization[0], expected):
+        authorization = None
+        authorization_count = 0
+        for name, value in scope.get('headers', ()):
+            if name.lower() == b'authorization':
+                authorization = value
+                authorization_count += 1
+        if authorization_count != 1 or not hmac.compare_digest(authorization, expected):
             await error(401, 'unauthorized')
             return
         path, method = scope['path'], scope['method']
         if path == '/health' and method == 'GET':
-            await reply(200, {'status': 'ok', 'model': model, 'revision': revision})
+            if not health:
+                raw = json.dumps({'status': 'ok', 'model': model, 'revision': revision},
+                                 allow_nan=False, separators=(',', ':')).encode()
+                health.append((raw, ((b'content-type', b'application/json'),
+                                     (b'content-length', str(len(raw)).encode()))))
+            raw, headers = health[0]
+            # A fresh list per response: ASGI servers and middleware may mutate the headers list.
+            await send_raw(200, raw, list(headers))
             return
         if path not in ('/health', '/rerank'):
             await error(404, 'not_found')
@@ -367,16 +390,25 @@ def create_app(token, score, *, model, revision):
             await error(405, 'method_not_allowed')
             return
         try:
-            raw = bytearray()
+            raw = None
             while True:
                 message = await receive()
                 if message['type'] == 'http.disconnect':
                     return
                 chunk = message.get('body', b'')
+                more_body = message.get('more_body', False)
+                if raw is None and not more_body and type(chunk) is bytes:
+                    # Single-chunk body (the common case): parse the bytes without a bytearray copy.
+                    if len(chunk) > MAX_BODY:
+                        raise InvalidRequest()
+                    raw = chunk
+                    break
+                if raw is None:
+                    raw = bytearray()
                 if len(raw) + len(chunk) > MAX_BODY:
                     raise InvalidRequest()
                 raw.extend(chunk)
-                if not message.get('more_body', False):
+                if not more_body:
                     break
             request = parse_request(json.loads(raw, object_pairs_hook=unique_members))
         except (ValueError, RecursionError) as exc:
