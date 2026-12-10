@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createExplorer, createHistory, READ_TIMEOUT_MS, SEARCH_TIMEOUT_MS } from "../explore.mjs";
+import { createExplorer, createHistory, MAX_BLOB_METADATA, READ_TIMEOUT_MS, SEARCH_TIMEOUT_MS } from "../explore.mjs";
 import { corporaPicker } from "../views.mjs";
 
 // How the Explorer counts a date (THE-1184): the step of its histogram and
@@ -2657,4 +2657,232 @@ test("Explorer remembers an engine without the listing modality parameter", asyn
   listings.length = 0;
   await explorer.page(new URLSearchParams({ modality: "image" }));
   assert.deepEqual(listings, ["image", null]);
+});
+
+// A document opened twice at once shares its Record read; a failed read is
+// shared by its waiters too, then forgotten so the next open reads it again.
+test("Explorer record() coalesces concurrent reads and never caches a failure", async () => {
+  let records = 0;
+  let fail = false;
+  let gate;
+  let release;
+  const resetGate = () => {
+    gate = new Promise((resolve) => (release = resolve));
+  };
+  resetGate();
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      if (path === "/v0/records/rec_join") {
+        records++;
+        await gate;
+        if (fail) throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
+        return {
+          status: 200,
+          data: { record_id: "rec_join", source: { corpus_id: "c1" }, withdrawn: false, current_version_id: "ver_join" },
+        };
+      }
+      if (path === "/v0/records/rec_join/versions/ver_join")
+        return {
+          status: 200,
+          data: {
+            version_id: "ver_join",
+            accepted_at: "2026-11-29T08:00:00Z",
+            manifest: { parts: [] },
+            provenance: { source_blob_ids: [] },
+          },
+        };
+      if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+      return { status: 404, data: {} };
+    },
+    picked: async () => ["c1"],
+    readable: async () => ["c1"],
+    demo: () => "c1",
+    history: createHistory(),
+  });
+
+  const both = Promise.all([explorer.record("rec_join"), explorer.record("rec_join")]);
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  const [first, second] = await both;
+  assert.equal(records, 1, "concurrent record reads share one upstream call");
+  assert.deepEqual(first, second);
+
+  // A failed read is shared by its waiters, then its in-flight entry is cleaned
+  // up so the next open reads upstream again instead of serving the failure.
+  fail = true;
+  records = 0;
+  resetGate();
+  const failing = Promise.allSettled([explorer.record("rec_join"), explorer.record("rec_join")]);
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  const settled = await failing;
+  assert.equal(records, 1, "failed concurrent reads still coalesce");
+  assert.ok(settled.every((result) => result.status === "rejected" && result.reason.name === "TimeoutError"));
+
+  fail = false;
+  records = 0;
+  resetGate();
+  const retried = explorer.record("rec_join");
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  assert.equal((await retried).record.record_id, "rec_join");
+  assert.equal(records, 1, "a failed read is not cached");
+});
+
+// Blob metadata is content-addressed, so a successful read is kept within a
+// bounded cache; a failed read is retried, and the oldest entry is evicted.
+function blobExplorer() {
+  const blobReads = new Map();
+  let flakyFails = 0;
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      const blob = path.match(/^\/v0\/blobs\/([^/]+)$/)?.[1];
+      if (blob) {
+        const id = decodeURIComponent(blob);
+        blobReads.set(id, (blobReads.get(id) || 0) + 1);
+        if (id === "blob_flaky" && flakyFails++ === 0) throw Object.assign(new Error("boom"), { name: "TimeoutError" });
+        return { status: 200, data: { blob_id: id, media_type: "text/plain" } };
+      }
+      const version = path.match(/^\/v0\/records\/(rec_[^/]+)\/versions\/(ver_rec_[^/]+)$/);
+      if (version) {
+        const id = version[1];
+        const blob = id === "rec_shared" ? "blob_keep" : id === "rec_flaky" ? "blob_flaky" : `blob_${id.slice(4)}`;
+        return {
+          status: 200,
+          data: {
+            version_id: version[2],
+            accepted_at: "2026-11-29T08:00:00Z",
+            manifest: { parts: [] },
+            provenance: { source_blob_ids: [blob] },
+          },
+        };
+      }
+      const record = path.match(/^\/v0\/records\/(rec_[^/]+)$/)?.[1];
+      if (record)
+        return {
+          status: 200,
+          data: { record_id: record, source: { corpus_id: "c1" }, withdrawn: false, current_version_id: `ver_${record}` },
+        };
+      if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+      return { status: 404, data: {} };
+    },
+    picked: async () => ["c1"],
+    readable: async () => ["c1"],
+    demo: () => "c1",
+    history: createHistory(),
+  });
+  return { explorer, blobReads };
+}
+
+test("Explorer caches immutable blob metadata in a bounded LRU and retries failed reads", async () => {
+  const cached = blobExplorer();
+  const first = await cached.explorer.record("rec_shared");
+  const second = await cached.explorer.record("rec_shared");
+  assert.equal(cached.blobReads.get("blob_keep"), 1, "an immutable blob is read once");
+  assert.deepEqual(second.blobs, first.blobs);
+
+  const failed = await cached.explorer.record("rec_flaky");
+  assert.deepEqual(failed.blobs, [], "a failed blob read is left out");
+  const retried = await cached.explorer.record("rec_flaky");
+  assert.deepEqual(retried.blobs.map((blob) => blob.blob_id), ["blob_flaky"], "a failed blob read is retried");
+  assert.equal(cached.blobReads.get("blob_flaky"), 2, "a failed blob read is never cached");
+
+  // More distinct blobs than the bound evict the oldest, while the newest stay.
+  const bounded = blobExplorer();
+  for (let i = 0; i <= MAX_BLOB_METADATA; i++) await bounded.explorer.record(`rec_${i}`);
+  assert.equal(bounded.blobReads.get("blob_0"), 1);
+  await bounded.explorer.record("rec_0");
+  assert.equal(bounded.blobReads.get("blob_0"), 2, "the oldest blob is evicted once the cache is full");
+  const newest = `blob_${MAX_BLOB_METADATA}`;
+  await bounded.explorer.record(`rec_${MAX_BLOB_METADATA}`);
+  assert.equal(bounded.blobReads.get(newest), 1, "the newest blob stays cached");
+});
+
+// The hydration workers take queued rows in order through one shared cursor,
+// whatever order their reads settle in, for both a search and a browse page.
+test("Explorer hydration queues start rows in order and keep the page order", async () => {
+  const run = async ({ ids, page: open, makeUpstream }) => {
+    const gates = new Map(ids.map((id) => [id, Promise.withResolvers()]));
+    const started = [];
+    const allStarted = Promise.withResolvers();
+    const explorer = createExplorer({
+      upstream: makeUpstream({ gates, started, allStarted, ids }),
+      picked: async () => ["c1"],
+      readable: async () => ["c1"],
+      demo: () => "c1",
+      history: createHistory(),
+    });
+    const pending = open(explorer);
+    await allStarted.promise;
+    assert.deepEqual(started, ids, "queued rows start reads in order");
+    for (const id of [...ids].reverse()) gates.get(id).resolve();
+    const page = await pending;
+    assert.deepEqual(page.items.map((item) => item.record_id), ids, "page order follows the queue");
+  };
+
+  const searchIds = Array.from({ length: 6 }, (_, i) => `rec_s${i}`);
+  await run({
+    ids: searchIds,
+    page: (explorer) => explorer.page(new URLSearchParams({ q: "order" })),
+    makeUpstream: ({ gates, started, allStarted, ids }) => async (path) => {
+      if (path === "/v0/search")
+        return {
+          status: 200,
+          data: {
+            items: ids.map((id, i) => ({
+              record_id: id,
+              version_id: `ver_${id}`,
+              rank: i + 1,
+              source: { corpus_id: "c1" },
+            })),
+          },
+        };
+      if (path === "/v0/records/lookup") return { status: 405, data: { code: "method_not_allowed" } };
+      if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+      const version = path.match(/^\/v0\/records\/(rec_s\d+)\/versions\/(ver_rec_s\d+)$/);
+      if (version) {
+        started.push(version[1]);
+        if (started.length === ids.length) allStarted.resolve();
+        await gates.get(version[1]).promise;
+        return {
+          status: 200,
+          data: { version_id: version[2], accepted_at: "2026-11-29T08:00:00Z", manifest: { parts: [] } },
+        };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+
+  const browseIds = Array.from({ length: 6 }, (_, i) => `rec_b${i}`);
+  await run({
+    ids: browseIds,
+    page: (explorer) => explorer.page(new URLSearchParams()),
+    makeUpstream: ({ gates, started, allStarted, ids }) => async (path) => {
+      if (path.startsWith("/v0/records?"))
+        return {
+          status: 200,
+          data: {
+            items: ids.map((id) => ({
+              record_id: id,
+              source: { corpus_id: "c1" },
+              withdrawn: false,
+              current_version_id: `ver_${id}`,
+            })),
+          },
+        };
+      if (path === "/v0/records/lookup") return { status: 405, data: { code: "method_not_allowed" } };
+      if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+      const version = path.match(/^\/v0\/records\/(rec_b\d+)\/versions\/(ver_rec_b\d+)$/);
+      if (version) {
+        started.push(version[1]);
+        if (started.length === ids.length) allStarted.resolve();
+        await gates.get(version[1]).promise;
+        return {
+          status: 200,
+          data: { version_id: version[2], accepted_at: "2026-11-29T08:00:00Z", manifest: { parts: [] } },
+        };
+      }
+      return { status: 404, data: {} };
+    },
+  });
 });
