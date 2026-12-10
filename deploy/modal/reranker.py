@@ -41,24 +41,104 @@ def cache_model(model, revision, license_id):
 def _cache_seq_length(cache):
     if hasattr(cache, 'get_seq_length'):
         return cache.get_seq_length()
-    if isinstance(cache, tuple) and cache and isinstance(cache[0], tuple) and cache[0]:
+    layers = getattr(cache, 'layers', None)
+    if layers and getattr(layers[0], 'keys', None) is not None:
+        return layers[0].keys.shape[-2]
+    key_cache = getattr(cache, 'key_cache', None)
+    if key_cache and key_cache[0] is not None:
+        return key_cache[0].shape[-2]
+    if isinstance(cache, tuple) and cache and isinstance(cache[0], tuple) and cache[0] and cache[0][0] is not None:
         return cache[0][0].shape[-2]
     return None
 
 
 def _expand_prefix_cache(base_cache, batch_size):
-    if base_cache is None:
+    """Build a zero-deepcopy batch view of `base_cache` (batch=1 -> batch=`batch_size`).
+
+    `DynamicCache` layers append suffix keys/values via `torch.cat`, which reads stride-0
+    `.expand(...)` views directly into the output buffer without mutating `base_cache`.
+    """
+    if base_cache is None or batch_size < 1:
         return None
-    if hasattr(base_cache, 'batch_repeat_interleave'):
-        cache = copy.deepcopy(base_cache)
-        cache.batch_repeat_interleave(batch_size)
+    layers = getattr(base_cache, 'layers', None)
+    if layers is not None:
+        if not layers:
+            return None
+        expanded_layers = []
+        for layer in layers:
+            if getattr(layer, 'is_sliding', False) or getattr(layer, 'max_cache_len', None) is not None:
+                return None
+            keys = getattr(layer, 'keys', None)
+            values = getattr(layer, 'values', None)
+            if keys is None or values is None or keys.shape[0] != 1 or values.shape[0] != 1:
+                return None
+            new_layer = copy.copy(layer)
+            if batch_size > 1:
+                new_layer.keys = keys.expand(batch_size, *keys.shape[1:])
+                new_layer.values = values.expand(batch_size, *values.shape[1:])
+            expanded_layers.append(new_layer)
+        cache = copy.copy(base_cache)
+        cache.layers = expanded_layers
+        return cache
+    key_cache = getattr(base_cache, 'key_cache', None)
+    value_cache = getattr(base_cache, 'value_cache', None)
+    if key_cache is not None and value_cache is not None:
+        if getattr(base_cache, 'is_sliding', False) or getattr(base_cache, 'max_cache_len', None) is not None:
+            return None
+        if not key_cache or len(key_cache) != len(value_cache):
+            return None
+        if any(k is None or v is None or k.shape[0] != 1 or v.shape[0] != 1
+               for k, v in zip(key_cache, value_cache)):
+            return None
+        cache = copy.copy(base_cache)
+        cache.key_cache = [k.expand(batch_size, *k.shape[1:]) for k in key_cache]
+        cache.value_cache = [v.expand(batch_size, *v.shape[1:]) for v in value_cache]
         return cache
     if isinstance(base_cache, tuple):
-        return tuple(
-            tuple(tensor.expand(batch_size, *tensor.shape[1:]).contiguous() for tensor in layer)
-            for layer in base_cache
-        )
+        if not base_cache or any(
+                not isinstance(layer, tuple) or not layer
+                or any(t is None or t.shape[0] != 1 for t in layer)
+                for layer in base_cache):
+            return None
+        return tuple(tuple(t.expand(batch_size, *t.shape[1:]) for t in layer) for layer in base_cache)
     return None
+
+
+def _cuda_is_active():
+    import torch
+
+    cuda = getattr(torch, 'cuda', None)
+    is_available = getattr(cuda, 'is_available', None)
+    return bool(callable(is_available) and is_available())
+
+
+def _pin_and_to_cuda(value, *, cuda_active=None):
+    """Pin CPU tensors and transfer asynchronously to CUDA when CUDA is active."""
+    import collections.abc
+    import torch
+
+    if cuda_active is None:
+        cuda_active = _cuda_is_active()
+    if isinstance(value, torch.Tensor):
+        if not cuda_active:
+            return value
+        device = getattr(value, 'device', None)
+        if device is None or getattr(device, 'type', 'cpu') == 'cpu':
+            pin = getattr(value, 'pin_memory', None)
+            is_pinned = getattr(value, 'is_pinned', None)
+            if callable(pin) and not (callable(is_pinned) and is_pinned()):
+                try:
+                    value = pin()
+                except RuntimeError:
+                    pass
+        return value.to('cuda', non_blocking=True)
+    if isinstance(value, collections.abc.Mapping):
+        return {key: _pin_and_to_cuda(item, cuda_active=cuda_active) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_pin_and_to_cuda(item, cuda_active=cuda_active) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_pin_and_to_cuda(item, cuda_active=cuda_active) for item in value)
+    return value
 
 
 app = modal.App('quivr-reranker')
@@ -127,7 +207,8 @@ class Reranker:
         if prefix_len <= 0:
             return 0, None
         try:
-            prefix_ids = torch.tensor([inputs[0]['input_ids'][:prefix_len]], dtype=torch.long, device='cuda')
+            device = 'cuda' if _cuda_is_active() else 'cpu'
+            prefix_ids = torch.tensor([inputs[0]['input_ids'][:prefix_len]], dtype=torch.long, device=device)
             prefix_out = self.model(input_ids=prefix_ids, use_cache=True, logits_to_keep=1)
             base_cache = getattr(prefix_out, 'past_key_values', None)
             if base_cache is None or _cache_seq_length(base_cache) != prefix_len:
@@ -139,13 +220,14 @@ class Reranker:
     def _score_qwen_with_prefix(self, batch_inputs, prefix_len, base_cache):
         import torch
 
-        suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
-        suffix_batch = self.tokenizer.pad(suffix_inputs, padding=True, return_tensors='pt').to('cuda')
-        batch_size = suffix_batch['input_ids'].shape[0]
+        batch_size = len(batch_inputs)
         cache = _expand_prefix_cache(base_cache, batch_size)
         if cache is None or _cache_seq_length(cache) != prefix_len:
             return None
-        prefix_mask = torch.ones((batch_size, prefix_len), dtype=suffix_batch['attention_mask'].dtype, device='cuda')
+        suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
+        suffix_batch = _pin_and_to_cuda(self.tokenizer.pad(suffix_inputs, padding=True, return_tensors='pt'))
+        prefix_mask = torch.ones((batch_size, prefix_len), dtype=suffix_batch['attention_mask'].dtype,
+                                 device=suffix_batch['attention_mask'].device)
         full_mask = torch.cat([prefix_mask, suffix_batch['attention_mask']], dim=1)
         position_ids = full_mask.long().cumsum(-1) - 1
         position_ids.masked_fill_(full_mask == 0, 1)
@@ -163,7 +245,7 @@ class Reranker:
         return logits
 
     def _score_qwen_standard(self, batch_inputs):
-        batch = self.tokenizer.pad(batch_inputs, padding=True, return_tensors='pt').to('cuda')
+        batch = _pin_and_to_cuda(self.tokenizer.pad(batch_inputs, padding=True, return_tensors='pt'))
         return self.model(**batch, use_cache=False, logits_to_keep=1).logits[:, -1, self.label_ids]
 
     @modal.method()
@@ -191,7 +273,7 @@ class Reranker:
                     if logits is None:
                         logits = self._score_qwen_standard(batch_inputs)
                 else:
-                    batch = self.tokenizer.pad(batch_inputs, padding=True, return_tensors='pt').to('cuda')
+                    batch = _pin_and_to_cuda(self.tokenizer.pad(batch_inputs, padding=True, return_tensors='pt'))
                     logits = self.model(**batch).logits
                 return [logit_margin(row) for row in logits.float().tolist()]
 
