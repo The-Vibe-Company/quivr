@@ -496,6 +496,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		return rankTopBundles(fuseFastPhoto(bundles, fullFrame, jointFrame, lexicalFull), req.Limit), nil
 	}
 	if len(bundles) == 0 || !textRerankActive(req, cfg, bundles) {
+		bundles = foldUnrerankedTextNearDuplicates(req, cfg, bundles)
 		return rankTopBundles(bundles, req.Limit), nil
 	}
 
@@ -517,6 +518,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 	var meta rerankExecMeta
 	if decision.Tier == cascadeTierSkip {
+		bundles = foldUnrerankedTextNearDuplicates(req, cfg, bundles)
 		annotateBundleExplanations(bundles, decision.Tier, "")
 	} else {
 		reranked, rmeta, rerr := r.applyTextRerank(ctx, req, cfg, started, bundles, decision.Tier)

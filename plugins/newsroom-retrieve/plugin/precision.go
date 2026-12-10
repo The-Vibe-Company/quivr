@@ -136,6 +136,17 @@ func foldNearDuplicates(bundles []*recordBundle, window, horizon int, tau float6
 	return append(out, rest[split:]...)
 }
 
+// foldUnrerankedTextNearDuplicates folds near-duplicates on a text path that
+// never runs applyTextRerank (fast mode or a cascade skip), parking them just
+// past the returned page. Image-only scopes stay untouched, matching the
+// reranked path, and a zero near_dup_jaccard leaves the bundles unchanged.
+func foldUnrerankedTextNearDuplicates(req *quivrplugin.SearchRequest, cfg configuration, bundles []*recordBundle) []*recordBundle {
+	if !(cfg.NearDupJaccard > 0) || req.Limit <= 0 || len(bundles) < 2 || isImageOnlyScope(req.Scope.Modalities) {
+		return bundles
+	}
+	return foldNearDuplicates(bundles, req.Limit, req.Limit, cfg.NearDupJaccard, cfg.LeadChars)
+}
+
 // bandTailLen is the part of tail the Recall Band may reach: near-duplicates
 // folded to the end of a pool shorter than the band are never band-scored.
 func bandTailLen(tail []*recordBundle) int {
