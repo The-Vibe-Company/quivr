@@ -608,7 +608,31 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 	if _, enforced := visibility.Principals(ctx); enforced {
 		chain.visibleCandidates = make(map[content.Candidate]struct{})
 	}
+	persons := corpus.FiltersPersons(q.Metadata)
+	if persons {
+		if err := s.checkPersonsObjects(ctx, scope.Organization, routes); err != nil {
+			return out, err
+		}
+	}
 	out, err := s.rank(ctx, parentCtx, scope, q, routes, out, started, chain)
+	if err == nil && persons {
+		// A previous writer may have committed catalog metadata while the
+		// external index was ranking. Refuse results if coverage changed.
+		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
+		defer stop()
+		for _, route := range routes {
+			complete, coverageErr := s.ProjectsFilter(check, scope.Organization, route.Generation, []string{corpus.PersonsField})
+			if coverageErr != nil {
+				return Result{}, unavailable(coverageErr)
+			}
+			if !complete {
+				return Result{}, publicerr.MetadataFilterUnavailable
+			}
+		}
+		if err := s.checkPersonsObjects(check, scope.Organization, routes); err != nil {
+			return Result{}, err
+		}
+	}
 	var checked checkedCandidates
 	if err == nil && len(out.Hits) > 0 && len(chain.visibleCandidates) > 0 {
 		// A saved fallback may finish at the profile deadline. Keep this

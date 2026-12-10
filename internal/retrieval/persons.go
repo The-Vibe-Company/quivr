@@ -34,3 +34,25 @@ func (s Service) ProjectsFilter(ctx context.Context, org string, g content.Gener
 	}
 	return coverage.PersonsComplete(ctx, org, g.ID)
 }
+
+// PersonsObjectCoverage checks the externally stored search objects. An old
+// enrichment worker can replace a segment without updating catalog coverage.
+type PersonsObjectCoverage interface {
+	CheckPersonsObjects(context.Context, string, []Route) error
+}
+
+func (s Service) checkPersonsObjects(ctx context.Context, org string, routes []Route) error {
+	if coverage, ok := s.Projection.(PersonsObjectCoverage); ok {
+		if err := coverage.CheckPersonsObjects(ctx, org, routes); err != nil {
+			return unavailable(err)
+		}
+	}
+	return nil
+}
+
+func (p MetadataProjection) CheckPersonsObjects(ctx context.Context, org string, routes []Route) error {
+	if coverage, ok := p.Projection.(PersonsObjectCoverage); ok {
+		return coverage.CheckPersonsObjects(ctx, org, routes)
+	}
+	return nil
+}

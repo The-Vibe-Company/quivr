@@ -2,6 +2,7 @@ package weaviate
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -126,6 +127,76 @@ func TestPersistedPersonsReplayAndRebuild(t *testing.T) {
 	all := []string{"previous-direct", "previous-batch", "current-direct", "current-batch"}
 	checkSearch(g, nil, all...)
 	checkSearch(rebuilt, []corpus.MetadataFilter{{Field: corpus.PersonsField, AnyOf: []any{person}}}, all...)
+
+	t.Run("native-tenant-mixed-enrichment", func(t *testing.T) {
+		native := g
+		native.Collection, native.ID = InitialCollection, f.gen.Collection+"-native"
+		if err := f.store.Bootstrap(f.ctx, native.Collection); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.EnsureGeneration(f.ctx, native.Collection, f.org, f.corpusID, native.ID); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := f.store.PurgeGeneration(f.ctx, native.Collection, f.org, f.corpusID, native.ID); err != nil {
+				t.Errorf("delete fixture tenant: %v", err)
+			}
+		})
+		seg := f.segmentation("native-person", "harbour report")
+		v := content.Version{ID: seg.VersionID, RecordID: "record-native-person", Manifest: content.Manifest{Parts: []content.Part{{
+			Key: "body", Role: "body", Content: content.Text{Kind: "text", Text: seg.Segments[0].Text},
+		}}}, Extensions: content.Extensions{"quivr.metadata": {
+			SchemaVersion: "1", Data: map[string]any{"persons": []any{person}},
+		}}}
+		for _, document := range []struct {
+			v   content.Version
+			seg content.Segmentation
+		}{
+			{v, seg},
+			{content.Version{ID: "version-nobody", RecordID: "record-nobody"}, f.segmentation("nobody", "aside")},
+		} {
+			if err := publisher.Publish(f.ctx, native, f.org, f.corpusID, "source", document.v, document.seg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		filters := []corpus.MetadataFilter{{Field: corpus.PersonsField, AnyOf: []any{person}}}
+		checkSearch(native, filters, "native-person")
+		if f.store.grpc == nil {
+			// REST enrichment reads the full anchor and preserves added properties.
+			return
+		}
+		previous := native
+		previous.PersonsProjected = false
+		vector := metadataUnitVector(1)
+		embedding := f.embedding(native, seg.Segments[0].ID, vector)
+		embedding.Artifact.CorpusID, embedding.Artifact.VersionID = f.corpusID, v.ID
+		if err := f.store.PublishEmbeddings(f.ctx, previous, f.org, []content.EmbeddingData{embedding}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, err := versionContext(f.ctx, native, f.org, f.corpusID, v.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := f.store.projectionRows(ctx, native.Collection, and(equal(itemKind, segmentKind), equal("segmentId", seg.Segments[0].ID)), 2, searchOrder{}, nil, false)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("replacement segments = %v, %v", rows, err)
+		}
+		replacement, found, err := f.store.object(ctx, native.Collection, rows[0].Additional.ID)
+		if err != nil || !found || len(replacement.Vectors) == 0 || replacement.Properties[personsCoverageProperty] != nil {
+			t.Fatalf("previous gRPC enrichment did not replace the seed with a vector lacking the proof: found=%v, err=%v", found, err)
+		}
+		if catalog[native.ID+"/"+v.ID][content.CatalogMarkerKey] == nil {
+			t.Fatal("catalog proof unexpectedly disappeared with the Weaviate replacement")
+		}
+		routes := []retrieval.Route{{CorpusID: f.corpusID, Generation: native}}
+		scope := corpus.Scope{Organization: f.org, Corpora: []string{"*"}}
+		q := retrieval.Request{Query: "harbour", Mode: "semantic", Vector: vector, Metadata: filters}
+		if hits, err := f.store.Search(f.ctx, routes, scope, q); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) || len(hits) != 0 {
+			t.Fatalf("person search over incomplete Weaviate objects = %v, %v", hits, err)
+		}
+		checkSearch(native, nil, "native-person")
+	})
+
 }
 
 type recordedPersonsMetadata map[string]map[string]any

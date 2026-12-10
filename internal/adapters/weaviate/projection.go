@@ -1067,7 +1067,10 @@ func (s *Store) anchorPropertyNames(g content.Generation) []string {
 	}
 	fields = append(fields, s.cachedDisplayFields(g.Collection)...)
 	if g.MetadataProjected {
-		for _, field := range corpus.FilterFields(g.Fields) {
+		if g.PersonsProjected {
+			fields = append(fields, personsCoverageProperty)
+		}
+		for _, field := range projectedMetadataFields(g) {
 			fields = append(fields, metadataPropertyFor(g, field))
 		}
 	}
@@ -1476,18 +1479,23 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				return err
 			}
 			if found {
-				if want, ok := object.Properties[personsProperty]; ok {
-					storedPersons := stored.Properties[personsProperty]
-					switch {
-					case storedPersons == nil:
-						// Older writers never wrote this property. Preserve the
-						// anchor and let the catalog record incomplete coverage.
-						delete(object.Properties, personsProperty)
-						if report := retrieval.IncompletePersonsReporter(ctx); report != nil {
-							report(object.Properties["versionId"].(string))
+				if object.Properties[personsCoverageProperty] == true {
+					for _, key := range []string{personsCoverageProperty, personsProperty} {
+						want, expected := object.Properties[key]
+						if !expected {
+							continue
 						}
-					case !sameMetadata(storedPersons, want):
-						return errors.New("immutable persons projection mismatch")
+						value := stored.Properties[key]
+						if value == nil {
+							// Preserve anchors published by an older writer and
+							// report the missing proof even for a Version with no persons.
+							delete(object.Properties, key)
+							if report := retrieval.IncompletePersonsReporter(ctx); report != nil {
+								report(object.Properties["versionId"].(string))
+							}
+						} else if !sameMetadata(value, want) {
+							return errors.New("immutable persons projection mismatch")
+						}
 					}
 				}
 				item := object.Properties[itemKind] == "item"
@@ -1637,11 +1645,11 @@ func (s *Store) ensurePublishSchema(ctx context.Context, g content.Generation, a
 func projectionMetadata(g content.Generation, v content.Version) map[string]any {
 	metadata := map[string]any{}
 	if g.MetadataProjected {
+		if g.PersonsProjected {
+			metadata[personsCoverageProperty] = true
+		}
 		values := content.ProjectionMetadata(v, g.Fields)
-		for _, f := range corpus.FilterFields(g.Fields) {
-			if f.Name == corpus.PersonsField && !g.PersonsProjected {
-				continue
-			}
+		for _, f := range projectedMetadataFields(g) {
 			if value, ok := values[f.Name]; ok {
 				metadata[metadataPropertyFor(g, f)] = metadataValue(value, f.Type)
 			}

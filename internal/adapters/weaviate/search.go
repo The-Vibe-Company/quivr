@@ -13,6 +13,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
+	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -64,6 +65,62 @@ func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corp
 	if len(routes) == 0 || len(routes) > maxTenantSearches {
 		return nil, errors.New("invalid projection route count")
 	}
+	if !corpus.FiltersPersons(q.Metadata) {
+		return s.searchWithVisibility(ctx, routes, scope, q)
+	}
+	if err := s.CheckPersonsObjects(ctx, scope.Organization, routes); err != nil {
+		return nil, err
+	}
+	rows, err := s.searchWithVisibility(ctx, routes, scope, q)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.CheckPersonsObjects(ctx, scope.Organization, routes); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// CheckPersonsObjects verifies coverage directly in the search index. A
+// previous gRPC writer can replace a current segment while enriching it
+// and omit properties its field list does not know. Such writes do not touch
+// catalog metadata. Verify the search objects themselves on persons queries.
+func (s *Store) CheckPersonsObjects(ctx context.Context, org string, routes []retrieval.Route) error {
+	legacy := filter{operator: pb.Filters_OPERATOR_NOT_EQUAL, field: personsCoverageProperty, jsonKey: "valueBoolean", value: true}
+	ctx = withShardSlots(ctx)
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(maxTenantSearches)
+	for _, route := range routes {
+		goRecover(work, group, "persons_coverage", func() error {
+			g := route.Generation
+			if !g.PersonsProjected || !g.MetadataProjected {
+				return retrieval.ErrMetadataFilterUnavailable
+			}
+			return forEachRouteShard(work, org, route, func(tctx context.Context) error {
+				release, err := acquireShardSlot(tctx)
+				if err != nil {
+					return err
+				}
+				defer release()
+				if err := s.ensureMetadata(tctx, g); err != nil {
+					return err
+				}
+				where := and(generationFilter(tctx, org, g.ID), legacy)
+				if tenantFrom(tctx) == "" {
+					where = and(where, equal("corpusId", route.CorpusID))
+				}
+				rows, err := s.projectionRows(tctx, g.Collection, where, 1, searchOrder{}, nil, false)
+				if err == nil && len(rows) != 0 {
+					return retrieval.ErrMetadataFilterUnavailable
+				}
+				return err
+			})
+		})
+	}
+	return group.Wait()
+}
+
+func (s *Store) searchWithVisibility(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
 	principals, enforced := visibility.Principals(ctx)
 	if !enforced {
 		return s.searchUnrestricted(ctx, routes, scope, q)

@@ -75,6 +75,16 @@ func FieldNames(filters []MetadataFilter) []string {
 	return names
 }
 
+// FiltersPersons reports whether a request needs metadata.persons coverage.
+func FiltersPersons(filters []MetadataFilter) bool {
+	for _, f := range filters {
+		if f.Field == PersonsField {
+			return true
+		}
+	}
+	return false
+}
+
 func FilterFields(fields []Field) []Field {
 	out := CommonFilterFields()
 	for _, f := range fields {

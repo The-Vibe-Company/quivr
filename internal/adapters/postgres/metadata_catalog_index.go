@@ -74,6 +74,11 @@ func (s RecordStore) metadataRecords(parent context.Context, org, corpusID strin
 	if _, err = tx.Exec(ctx, metadataTimeoutSQL, timeout); err != nil {
 		return nil, err
 	}
+	if corpus.FiltersPersons(q.Metadata) {
+		if err = requireCatalogPersons(ctx, tx, org, q.FilterRoutes); err != nil {
+			return nil, err
+		}
+	}
 	if q.Modality != "" && len(q.CorpusIDs) > 1 {
 		// Skip empty modality corpora in the same snapshot and read budget.
 		q.CorpusIDs, err = metadataModalCorpora(ctx, tx, org, q)

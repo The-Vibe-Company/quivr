@@ -45,8 +45,12 @@ func TestPersonsCatalogCoverageAcrossRebuild(t *testing.T) {
 	}
 	store := contentStores(pool)
 	records := postgres.RecordStore{Pool: pool}
-	search := retrieval.Service{Routing: projection}
-	api, err := httpapi.New(corpora, content.Service{Catalog: records, Facets: records}, search, uploads.Service{},
+	routing := &personsCatalogRouting{ProjectionStore: projection}
+	search := retrieval.Service{Routing: routing}
+	// A persons browse must use the scoped SQL snapshot and cannot use the
+	// optional external accelerator (which is intentionally absent here).
+	catalog := content.RoutedCatalog{RecordCatalog: records}
+	api, err := httpapi.New(corpora, content.Service{Catalog: catalog, Facets: records}, search, uploads.Service{},
 		map[string]corpus.Scope{key: scope}, []byte("persons-fixture-cursor-0123456789abcdef"))
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +73,7 @@ func TestPersonsCatalogCoverageAcrossRebuild(t *testing.T) {
 	base := "/v0/records?corpus_id=" + url.QueryEscape(c.ID)
 	filtered := base + "&metadata=" + url.QueryEscape(`[{"field":"metadata.persons","any_of":["Ada Lovelace"]}]`)
 	facets := fmt.Sprintf(`{"corpus_ids":[%q],"fields":[{"field":"metadata.persons"}]}`, c.ID)
+	fastFacets := strings.TrimSuffix(facets, "}") + `,"accuracy":"fast"}`
 	language := fmt.Sprintf(`{"corpus_ids":[%q],"fields":[{"field":"metadata.language"}]}`, c.ID)
 	seg := rebuildSegmentation(t, ctx, store, scope, c.ID, "record")
 	v := content.Version{ID: seg.VersionID, Extensions: content.Extensions{"quivr.metadata": {
@@ -124,7 +129,22 @@ func TestPersonsCatalogCoverageAcrossRebuild(t *testing.T) {
 	mustList(filtered)
 	mustFacet(facets, corpus.PersonsField, "Ada Lovelace")
 
-	save(g, false) // An older writer committed catalog metadata on the new route.
+	// Force the previous writer to commit after the HTTP coverage probe but
+	// before the catalog data read. The SQL snapshot must still refuse.
+	for _, request := range []struct {
+		method, url, body string
+	}{
+		{http.MethodGet, filtered, ""},
+		{http.MethodPost, "/v0/facets", facets},
+		{http.MethodPost, "/v0/facets", fastFacets},
+	} {
+		save(g, true)
+		routing.afterCheck = func() { save(g, false) }
+		got := call(request.method, request.url, request.body, 422)
+		if got["code"] != "metadata_filter_unavailable" || routing.afterCheck != nil {
+			t.Fatalf("previous writer between routing and data read: %v", got)
+		}
+	}
 	mustRefuse()
 	mustList(base)
 	mustFacet(language, "metadata.language", "en")
@@ -147,4 +167,19 @@ func TestPersonsCatalogCoverageAcrossRebuild(t *testing.T) {
 	}
 	mustList(filtered)
 	mustFacet(facets, corpus.PersonsField, "Ada Lovelace")
+	mustFacet(fastFacets, corpus.PersonsField, "Ada Lovelace")
+}
+
+type personsCatalogRouting struct {
+	postgres.ProjectionStore
+	afterCheck func()
+}
+
+func (r *personsCatalogRouting) PersonsComplete(ctx context.Context, org, generation string) (bool, error) {
+	complete, err := r.ProjectionStore.PersonsComplete(ctx, org, generation)
+	if f := r.afterCheck; f != nil {
+		r.afterCheck = nil
+		f()
+	}
+	return complete, err
 }

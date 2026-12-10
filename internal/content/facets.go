@@ -53,6 +53,19 @@ func (q *FacetQuery) ResolveModality() error {
 
 // FacetCounts are counted fields and how they were counted. All markers
 // are zero for an exact live count.
+// UsesPersons reports whether the count or a predicate needs person metadata.
+func (q FacetQuery) UsesPersons() bool {
+	if corpus.FiltersPersons(q.Records.Metadata) {
+		return true
+	}
+	for _, f := range q.Fields {
+		if f.Field == corpus.PersonsField {
+			return true
+		}
+	}
+	return false
+}
+
 type FacetCounts struct {
 	Items []Facet
 	// AsOf is when the stored snapshot that answered was taken (the oldest,

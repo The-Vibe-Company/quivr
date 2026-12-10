@@ -252,7 +252,9 @@ func (s Service) BrowseRecordsAcross(ctx context.Context, scope corpus.Scope, id
 		return nil, nil, ErrInvalid
 	}
 	read := s.Catalog.Records
-	if catalog, ok := s.Catalog.(RoutedCatalog); ok && (len(q.Metadata) > 0 || q.Modality != "") && len(q.FilterRoutes) > 0 {
+	// Person predicates use the canonical read, which checks coverage in the
+	// same PostgreSQL snapshot as the page.
+	if catalog, ok := s.Catalog.(RoutedCatalog); ok && (len(q.Metadata) > 0 || q.Modality != "") && len(q.FilterRoutes) > 0 && !corpus.FiltersPersons(q.Metadata) {
 		// Canonical audio membership also sees Blob Parts behind item
 		// anchors projected before audio was included in their modalities.
 		if modal, ok := catalog.RecordCatalog.(modalityRecordCatalog); ok && (len(q.Metadata) == 0 || q.Modality == ModalityAudio) {
