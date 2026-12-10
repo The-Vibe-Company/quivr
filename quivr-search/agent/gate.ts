@@ -62,3 +62,77 @@ export class CitationGate {
     return kept.map((n) => `[${n}]`).join("");
   }
 }
+
+// A model that obeys instructions hidden in a document could write a Markdown image
+// whose address carries data out (`![x](https://host/?d=…)`), or raw HTML. The answer
+// is plain Markdown for the demo's renderer: images and raw tags are removed here, as
+// the answer streams, whatever the renderer later does. Partial tokens are held back.
+const IMAGE_FULL = /^!\[[^\]\n]{0,300}\]\([^)\n]{0,1000}\)/u;
+const IMAGE_PREFIX = /^!(?:\[[^\]\n]{0,300}(?:\](?:\([^)\n]{0,1000})?)?)?$/u;
+const TAG_FULL = /^<\/?[A-Za-z][^<>]{0,300}>/u;
+const TAG_PREFIX = /^<\/?(?:[A-Za-z][^<>]{0,300})?$/u;
+
+export class MarkdownGuard {
+  /** Images and tags removed from the answer. */
+  removed = 0;
+  #buffer = "";
+
+  push(delta: string): string {
+    this.#buffer += delta;
+    let out = "";
+    for (;;) {
+      const at = this.#buffer.search(/[!<]/u);
+      if (at < 0) {
+        out += this.#buffer;
+        this.#buffer = "";
+        return out;
+      }
+      out += this.#buffer.slice(0, at);
+      const rest = this.#buffer.slice(at);
+      const match = IMAGE_FULL.exec(rest) ?? TAG_FULL.exec(rest);
+      if (match) {
+        this.removed++;
+        this.#buffer = rest.slice(match[0].length);
+        continue;
+      }
+      if (IMAGE_PREFIX.test(rest) || TAG_PREFIX.test(rest)) {
+        this.#buffer = rest;
+        return out;
+      }
+      out += rest[0];
+      this.#buffer = rest.slice(1);
+    }
+  }
+
+  flush(): string {
+    const rest = this.#buffer;
+    this.#buffer = "";
+    return rest;
+  }
+}
+
+/** Everything the answer passes through on its way to the browser. */
+export class AnswerGate {
+  readonly citations: CitationGate;
+  readonly markdown = new MarkdownGuard();
+
+  constructor(allowed: ReadonlySet<number>) {
+    this.citations = new CitationGate(allowed);
+  }
+
+  get cited(): ReadonlySet<number> {
+    return this.citations.cited;
+  }
+
+  get removed(): number {
+    return this.citations.removed;
+  }
+
+  push(delta: string): string {
+    return this.markdown.push(this.citations.push(delta));
+  }
+
+  flush(): string {
+    return this.markdown.push(this.citations.flush()) + this.markdown.flush();
+  }
+}

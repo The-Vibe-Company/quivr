@@ -21,7 +21,7 @@ import {
 import { codePointLength } from "./codepoints.ts";
 import type { AgentConfig } from "./config.ts";
 import type { AgentUsage } from "./contract.ts";
-import { CitationGate } from "./gate.ts";
+import { AnswerGate } from "./gate.ts";
 import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
 import { connectMcp, type McpGateway } from "./mcp.ts";
 import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
@@ -245,7 +245,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
 
         // 3. Synthesize.
         turn.phase("synthesize");
-        const gate = new CitationGate(new Set(offered.map((e) => e.handle)));
+        const gate = new AnswerGate(new Set(offered.map((e) => e.handle)));
         const textId = `t_${randomUUID()}`;
         let synthesisSteps: { usage: LanguageModelUsage }[] = [];
         if (!offered.length && turn.counts.search > 0) {
