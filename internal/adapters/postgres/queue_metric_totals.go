@@ -74,22 +74,85 @@ ORDER BY organization,work_id,sequence LIMIT $4`
 	}
 }
 
-func collectQueueMetricBootstrapPage(ctx context.Context, tx pgx.Tx, source, org, id string, sequence int64, limit int) ([]queueMetricKey, error) {
-	rows, err := tx.Query(ctx, queueMetricBootstrapPageSQL(source), org, id, sequence, limit)
-	if err != nil {
-		return nil, err
+// collectQueueMetricBootstrapPages sends every due source's bounded page in one
+// exchange. Each queued statement keeps its own snapshot and row order; only
+// the per-source round trips are removed.
+func collectQueueMetricBootstrapPages(ctx context.Context, tx pgx.Tx, states []queueMetricBootstrapState, limit int) error {
+	if len(states) == 0 {
+		return nil
 	}
-	defer rows.Close()
-	keys := make([]queueMetricKey, 0, limit)
-	for rows.Next() {
-		var key queueMetricKey
-		key.source = source
-		if err := rows.Scan(&key.org, &key.id, &key.sequence); err != nil {
-			return nil, err
+	batch := &pgx.Batch{}
+	for i := range states {
+		state := &states[i]
+		batch.Queue(queueMetricBootstrapPageSQL(state.source), state.org, state.id, state.sequence, limit)
+	}
+	results := tx.SendBatch(ctx, batch)
+	for i := range states {
+		state := &states[i]
+		rows, err := results.Query()
+		if err != nil {
+			_ = results.Close()
+			return err
 		}
-		keys = append(keys, key)
+		keys := make([]queueMetricKey, 0, limit)
+		for rows.Next() {
+			key := queueMetricKey{source: state.source}
+			if err := rows.Scan(&key.org, &key.id, &key.sequence); err != nil {
+				rows.Close()
+				_ = results.Close()
+				return err
+			}
+			keys = append(keys, key)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			_ = results.Close()
+			return err
+		}
+		state.keys = keys
 	}
-	return keys, rows.Err()
+	return results.Close()
+}
+
+// advanceQueueMetricBootstrapCursors writes every source cursor in one
+// set-based statement. The source primary key makes the update idempotent and
+// keeps the same commit, initialization and repair-delay semantics.
+const advanceQueueMetricBootstrapCursorsSQL = `UPDATE queue_metric_bootstrap b
+ SET organization=u.organization,work_id=u.work_id,sequence=u.sequence,
+     initialized=b.initialized OR u.complete,
+     next_run=CASE WHEN u.delay=0 THEN '-infinity'::timestamptz
+      ELSE statement_timestamp()+make_interval(secs=>u.delay) END
+ FROM unnest($1::text[],$2::text[],$3::text[],$4::bigint[],$5::boolean[],$6::double precision[])
+   AS u(source,organization,work_id,sequence,complete,delay)
+ WHERE b.source=u.source`
+
+func advanceQueueMetricBootstrapCursors(ctx context.Context, tx pgx.Tx, states []queueMetricBootstrapState, limit int) (bool, error) {
+	var more bool
+	if len(states) == 0 {
+		return more, nil
+	}
+	sources := make([]string, len(states))
+	orgs := make([]string, len(states))
+	ids := make([]string, len(states))
+	sequences := make([]int64, len(states))
+	complete := make([]bool, len(states))
+	delays := make([]float64, len(states))
+	for i := range states {
+		state := &states[i]
+		done := len(state.keys) < limit
+		org, id, sequence := "", "", int64(0)
+		if !done {
+			last := state.keys[len(state.keys)-1]
+			org, id, sequence = last.org, last.id, last.sequence
+		}
+		sources[i], orgs[i], ids[i], sequences[i] = state.source, org, id, sequence
+		complete[i] = done
+		delays[i] = queueRepairDelay(done, state.fast, state.dirtyRepair).Seconds()
+		more = more || (state.fast && !done)
+	}
+	_, err := tx.Exec(ctx, advanceQueueMetricBootstrapCursorsSQL, sources, orgs, ids, sequences, complete, delays)
+	return more, err
 }
 
 func ensureQueueMetricState(ctx context.Context, tx pgx.Tx) error {
@@ -142,14 +205,12 @@ func advanceQueueMetricBootstrap(ctx context.Context, tx pgx.Tx, limit int) (mor
 	if err != nil {
 		return false, err
 	}
-	var observed []queueMetricKey
+	if err = collectQueueMetricBootstrapPages(ctx, tx, states, limit); err != nil {
+		return false, err
+	}
+	observed := make([]queueMetricKey, 0, len(states)*limit)
 	for i := range states {
-		state := &states[i]
-		state.keys, err = collectQueueMetricBootstrapPage(ctx, tx, state.source, state.org, state.id, state.sequence, limit)
-		if err != nil {
-			return false, err
-		}
-		observed = append(observed, state.keys...)
+		observed = append(observed, states[i].keys...)
 	}
 
 	if len(observed) > 0 {
@@ -158,20 +219,5 @@ func advanceQueueMetricBootstrap(ctx context.Context, tx pgx.Tx, limit int) (mor
 		}
 	}
 
-	for _, state := range states {
-		complete := len(state.keys) < limit
-		org, id, sequence := "", "", int64(0)
-		if !complete {
-			last := state.keys[len(state.keys)-1]
-			org, id, sequence = last.org, last.id, last.sequence
-		}
-		if _, err = tx.Exec(ctx, `UPDATE queue_metric_bootstrap
- SET organization=$2,work_id=$3,sequence=$4,initialized=initialized OR $5,
-     next_run=CASE WHEN $6=0 THEN '-infinity'::timestamptz ELSE statement_timestamp()+make_interval(secs=>$6) END
- WHERE source=$1`, state.source, org, id, sequence, complete, queueRepairDelay(complete, state.fast, state.dirtyRepair).Seconds()); err != nil {
-			return false, err
-		}
-		more = more || (state.fast && !complete)
-	}
-	return more, nil
+	return advanceQueueMetricBootstrapCursors(ctx, tx, states, limit)
 }
