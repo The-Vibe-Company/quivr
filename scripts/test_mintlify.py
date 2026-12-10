@@ -1,6 +1,10 @@
 """Checks for the documentation site (docs-site/): generated pages, navigation, links and the configuration reference."""
+import contextlib
+import io
 import json
+import pathlib
 import unittest
+from unittest import mock
 
 import mintlify_site as site
 from test_docs import Repo, tmpdir
@@ -97,6 +101,21 @@ class Site(unittest.TestCase):
             repo.write('docs/reference/mcp.md', '# MCP reference\n\nMore tools.\n')
             self.assertEqual(repo.rules(), [('stale-docs-site', 'docs-site/reference/mcp.mdx')])
 
+    def test_main_renders_the_site_once_for_both_write_and_check(self):
+        with tmpdir() as tmp:
+            repo = SiteRepo(tmp)
+            render = site.render
+            calls = []
+
+            def counting_render(*args, **kwargs):
+                calls.append(args)
+                return render(*args, **kwargs)
+
+            with mock.patch.object(site, 'render', side_effect=counting_render), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(site.main(['--root', tmp]), 0)
+            self.assertEqual(len(calls), 1)
+
     def test_navigation_links_and_configuration_keys_must_agree_with_the_pages(self):
         with tmpdir() as tmp:
             repo = SiteRepo(tmp)
@@ -134,6 +153,48 @@ class Site(unittest.TestCase):
         self.assertIn('title: Quivr HTTP API\n', spec)
         self.assertIn('summary: List saved queries\n', spec)
         self.assertIn('tags:\n      - Saved queries\n', spec)
+
+
+class Caching(unittest.TestCase):
+    def test_plugin_protocol_reads_each_schema_once(self):
+        with tmpdir() as tmp:
+            repo = SiteRepo(tmp)
+            load = site._load
+            reads = []
+
+            def counting_load(root, name):
+                reads.append(name)
+                return load(root, name)
+
+            with mock.patch.object(site, '_load', side_effect=counting_load):
+                site.plugin_protocol(repo.root)
+            self.assertEqual(len(reads), len(set(reads)))
+
+    def test_configuration_keys_reads_each_source_once(self):
+        with tmpdir() as tmp:
+            repo = SiteRepo(tmp)
+            repo.write('internal/plugins/pin.go', """package plugins
+
+type PinConfig struct {
+	Mode string `json:"mode"`
+}
+
+type RouteConfig struct {
+	Path string `json:"path"`
+}
+""")
+            read_text = pathlib.Path.read_text
+            reads = []
+
+            def counting_read(path, *args, **kwargs):
+                reads.append(path)
+                return read_text(path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, 'read_text', new=counting_read):
+                keys = site.configuration_keys(repo.root)
+            self.assertEqual([path.name for path in reads].count('pin.go'), 1)
+            self.assertIn(('internal/plugins/pin.go', 'PinConfig', 'mode'), keys)
+            self.assertIn(('internal/plugins/pin.go', 'RouteConfig', 'path'), keys)
 
 
 class Conversion(unittest.TestCase):
