@@ -221,9 +221,8 @@ test("l’Explorer a son onglet après le Fil, s’ouvre sur Tous, passe d’un 
   expect(JSON.parse((await next).get("metadata")!)).toEqual([{ field: "metadata.language", any_of: ["en"] }]);
   await expect(page.getByRole("note")).toHaveCount(0);
   answer([...engine.ws.articles, ...engine.ws.wires].map((a) => a.record_id));
-  next = listed(page);
   await pills(page).getByRole("button", { name: "Tout effacer" }).click();
-  expect((await next).has("metadata")).toBe(false);
+  await expect(page).not.toHaveURL(/metadata=/);
   await expect(pills(page).getByRole("button")).toHaveCount(0);
   await expect(headlines(page).first()).toHaveText("Orages : la grêle frappe les vergers de la vallée");
 });
@@ -398,14 +397,13 @@ test("les filtres listent leurs valeurs sans nombres et ne se relisent qu’au c
   await modality.getByRole("button", { name: "Textes" }).click();
   expect((await next).get("modality")).toBe("text");
   await expect(counts(page, "Langue")).toHaveText(["anglais", "français"]);
-  next = listed(page);
+  // Both lists were read already: the client serves them without asking again.
   await modality.getByRole("button", { name: "Tout" }).click();
-  expect((await next).has("modality")).toBe(false);
-  // Cleared, the list is the corpus's again.
+  await expect(page).not.toHaveURL(/modality=/);
+  // Cleared, the list is the corpus's again, still from the client cache.
   answer(WIRES);
-  next = listed(page);
   await facets(page, "Desk").getByRole("button", { name: "Effacer Desk" }).click();
-  expect((await next).has("metadata")).toBe(false);
+  await expect(page).not.toHaveURL(/metadata=/);
   await expect(rows(page)).toHaveCount(4);
   expect(asked).toEqual(loaded);
   expect(asked.some((a) => a.endsWith(":exact"))).toBe(false);
@@ -505,9 +503,9 @@ test("la recherche cherche dans le corpus choisi, et une liste vide propose d’
   await next;
   await expect(page.locator(".empty-state").getByRole("heading", { name: "Aucun document pour ces critères." })).toBeVisible();
   answer(WIRES);
-  next = listed(page);
+  // The browse list was read before the search: it comes back from the cache.
   await page.getByRole("button", { name: "Effacer la recherche" }).click();
-  expect((await next).has("q")).toBe(false);
+  await expect(page).not.toHaveURL(/q=/);
   await expect(rows(page)).toHaveCount(4);
 });
 
@@ -845,7 +843,9 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
     expect(imageRequest?.get("profile")).toBe("default");
     expect(imageRequest?.get("limit")).toBe("16");
     await expect(strip.locator("[aria-busy=true]")).toBeVisible();
-    await expect(headlines(page).filter({ hasText: "Harbor at dawn" })).toHaveCount(0);
+    // The previous list stays on screen, dimmed, until the new one answers.
+    await expect(workspace.locator(".explorer-rows[data-pending]")).toBeVisible();
+    await expect(headlines(page).filter({ hasText: "Harbor at dawn" })).toBeVisible();
     releaseText();
     await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
     await expect(workspace.locator("[data-media='true']")).toHaveCount(0);
@@ -894,13 +894,15 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
   await nextImage.getByRole("button", { name: "Fermer la visionneuse" }).click();
   expect(requests.map((params) => params.get("modality")).sort()).toEqual(["image", "text"]);
 
+  const beforeImages = requests.length;
   await strip.getByRole("button", { name: "Voir toutes les images" }).click();
   await expect(page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Images" }))
     .toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveCount(17);
+  // The strip's answer is already cached under the Images mode: no new read.
+  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveCount(16);
   await expect(strip).toHaveCount(0);
   expect(Object.fromEntries(new URL(page.url()).searchParams)).toMatchObject({ q: "harbor", corpora: "wires", modality: "image" });
-  expect(Object.fromEntries(requests.at(-1)!)).toEqual({ q: "harbor", corpora: "wires", modality: "image" });
+  expect(requests.length).toBe(beforeImages);
 
   await page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Tout" }).click();
   await thumbnail.click();
@@ -957,4 +959,59 @@ test("Tout skips the image strip when all selected corpora are text-only", async
   await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
   await expect(page.locator(".explorer-image-strip")).toHaveCount(0);
   expect(modalities).toEqual(["text"]);
+});
+
+test("une recherche et ses modes réutilisent le cache client sans nouvelle lecture", async ({ page }) => {
+  answer(["rec_wport", "rec_wgrain", "rec_photo"]);
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/demo/explore" && url.searchParams.has("q"))
+      reads.push(url.searchParams.get("modality") || "all");
+  });
+
+  await page.goto("/?view=explorer&corpora=wires&q=port");
+  await expect(rows(page)).toHaveCount(2);
+  await expect.poll(() => reads.length).toBe(2);
+  const cached = reads.length;
+  const modality = page.getByRole("group", { name: "Type de contenu" });
+
+  // Tout filled the text entry at once: Textes needs no other read.
+  await modality.getByRole("button", { name: "Textes" }).click();
+  await expect(rows(page)).toHaveCount(2);
+  expect(reads.length).toBe(cached);
+
+  // The strip filled the image entry too: Images needs no other read.
+  await modality.getByRole("button", { name: "Images" }).click();
+  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveCount(1);
+  expect(reads.length).toBe(cached);
+
+  // Coming back to Tout reuses its own entry, not a fresh pair of searches.
+  await modality.getByRole("button", { name: "Tout" }).click();
+  await expect(rows(page)).toHaveCount(2);
+  expect(reads.length).toBe(cached);
+});
+
+test("Tout garde le rail d’images sur le profil rapide quand Approfondie est choisie", async ({ page }) => {
+  engine.options.profiles = [
+    { name: "default", provider: { kind: "engine" } },
+    { name: "deep", aliases: ["deep"], provider: { kind: "plugin" } },
+    { name: "fast", aliases: ["fast"], provider: { kind: "engine" } },
+  ];
+  const profiles = page.waitForRequest("**/v0/search/profiles");
+  await page.goto("/?view=explorer&corpora=wires");
+  await profiles;
+
+  const searches: URLSearchParams[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/demo/explore" && url.searchParams.has("q")) searches.push(url.searchParams);
+  });
+  const modes = page.getByRole("group", { name: "Mode de recherche" });
+  await modes.getByRole("button", { name: "Approfondie" }).click();
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("port");
+
+  await expect.poll(() => searches.length).toBe(2);
+  expect(searches.find((params) => params.get("modality") === "text")?.get("profile")).toBe("deep");
+  expect(searches.find((params) => params.get("modality") === "image")?.get("profile")).toBe("fast");
 });

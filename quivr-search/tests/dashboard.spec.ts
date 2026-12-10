@@ -931,3 +931,50 @@ for (const [name, size] of [
     }
   });
 }
+
+test("Entrée lance la recherche du fil sans attendre le délai de frappe", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/");
+  await expect(rows(page).first()).toBeVisible();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+
+  const box = page.getByRole("searchbox", { name: "Rechercher dans le fil" });
+  const searched = page.waitForRequest((request) => new URL(request.url()).pathname === "/v0/search");
+  try {
+    await box.fill("grêle");
+    await box.press("Enter");
+    expect((await searched).postDataJSON().query).toBe("grêle");
+  } finally {
+    await page.clock.resume();
+  }
+});
+
+test("la recherche du fil garde les résultats précédents pendant le chargement", async ({ page }) => {
+  await page.goto("/?q=gr%C3%AAle");
+  await expect(page.getByRole("heading", { name: /3 articles sur « grêle »/ })).toBeVisible();
+
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let arrived!: () => void;
+  const asking = new Promise<void>((resolve) => (arrived = resolve));
+  await page.route("**/v0/search", async (route) => {
+    if (route.request().postDataJSON().query === "orage") {
+      arrived();
+      await held;
+    }
+    await route.fallback();
+  });
+
+  const box = page.getByRole("searchbox", { name: "Rechercher dans le fil" });
+  await box.fill("orage");
+  await asking;
+  try {
+    const list = page.getByRole("list", { name: "Derniers éléments" });
+    await expect(list).toHaveAttribute("data-pending", "true");
+    await expect(rows(page).first()).toBeVisible();
+    await expect(page.locator(".loading-state")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(page.getByRole("heading", { name: /articles sur « orage »/ })).toBeVisible();
+});

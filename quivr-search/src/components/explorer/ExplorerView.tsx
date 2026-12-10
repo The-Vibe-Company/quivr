@@ -231,6 +231,12 @@ export function ExplorerView({
     setState((s) => (s.selected ? { ...s, selected: null } : s));
   }, [reading]);
   const clearVisual = image.clear;
+  const showedVisual = useRef(!!visual);
+  useEffect(() => {
+    if (showedVisual.current === !!visual) return;
+    showedVisual.current = !!visual;
+    recentExplore.clear();
+  }, [visual]);
   const commitQuery = useCallback((q: string) => {
     if (q) clearVisual();
     setState((s) =>
@@ -288,7 +294,6 @@ export function ExplorerView({
   // The list's current reads: a filter or corpus change aborts the page of
   // "more" still on its way, which belongs to the list it leaves.
   const reads = useRef<AbortController | null>(null);
-  const openedList = useRef(false);
   const moreReading = useRef<AbortController | null>(null);
   // The list's own scroll, on a desktop.
   const scroller = useRef<HTMLDivElement>(null);
@@ -405,10 +410,11 @@ export function ExplorerView({
       setError(e instanceof APIError ? e.message : "Les documents ne s’affichent pas.");
       setStatus("error");
     };
+    const keyFor = (mode: Modality) =>
+      JSON.stringify([reading, predicates, state.q, mode, profile]);
     Promise.resolve().then(async () => {
       signal.throwIfAborted();
-      const cached = !openedList.current && !attempt ? recentExplore.get(listKey) : undefined;
-      openedList.current = true;
+      const cached = !attempt ? recentExplore.get(listKey) : undefined;
       if (cached) {
         show(cached.page, cached.lead);
         if (cached.parallel) setImageStrip({ key: listKey, ...cached.parallel });
@@ -449,7 +455,12 @@ export function ExplorerView({
       const strip = { page: images?.status === "fulfilled" ? images.value : undefined, elapsedMs };
       setImageStrip({ key: listKey, ...strip });
       if (text?.status === "fulfilled" && (!images || images.status === "fulfilled")) {
-        recentExplore.set(listKey, { page: text.value, lead: leadOf(text.value), parallel: strip });
+        const textPage = text.value;
+        const textLead = leadOf(textPage);
+        recentExplore.set(listKey, { page: textPage, lead: textLead, parallel: strip });
+        recentExplore.set(keyFor("text"), { page: textPage, lead: textLead });
+        if (images?.status === "fulfilled")
+          recentExplore.set(keyFor("image"), { page: images.value, lead: leadOf(images.value) });
       }
     }).catch(showError);
     return () => controller.abort();
@@ -604,7 +615,7 @@ export function ExplorerView({
   const timeline = timelineCount?.fields?.[0];
   // A search keeps its rank on request; otherwise rows go by date.
   const byDay = !state.q || state.sort !== "relevance";
-  const workspacePage = parallel && !pageCurrent ? null : page;
+  const workspacePage = page;
   const items = useMemo(() => (byDay ? byDate(workspacePage?.items || []) : workspacePage?.items || []), [workspacePage, byDay]);
   const first = lead?.key === listKey ? (byDay ? lead.byDate : lead.byRank) : undefined;
   const previewed = parallel && !items.some((item) => item.record_id === state.selected)
@@ -849,7 +860,7 @@ export function ExplorerView({
       >
         {visual ? foundError : error}
       </Notice>
-    ) : (visual ? galleryStatus === "loading" && !visualReady : !pageCurrent) ? (
+    ) : photos.length === 0 && (galleryStatus === "loading" || (!visual && !pageCurrent)) ? (
       <PhotoSkeleton />
     ) : photos.length === 0 ? (
       !visual && nextCursor ? (
@@ -891,7 +902,7 @@ export function ExplorerView({
       <Notice title="Les enregistrements ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>
         {error}
       </Notice>
-    ) : !pageCurrent || (status === "loading" && !page) ? (
+    ) : items.length === 0 && (status === "loading" || !pageCurrent) ? (
       <WireSkeleton />
     ) : items.length === 0 && !nextCursor ? (
       empty
@@ -1165,7 +1176,7 @@ export function ExplorerView({
                 {state.q && status === "ready" && workspacePage?.retrieval_profile?.degraded?.some((d) => d.reason === "vectors_unavailable") && (
                   <Notice tone="info" title="Recherche par sens indisponible pendant la reconstruction, résultats par mots-clés pour les corpus concernés" />
                 )}
-                {(parallel && !pageCurrent && status !== "error") || (status === "loading" && !workspacePage) ? (
+                {items.length === 0 && status !== "error" && (status === "loading" || !pageCurrent) ? (
                   <WireSkeleton />
                 ) : status === "error" ? (
                   <Notice title="Les documents ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>

@@ -252,6 +252,8 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
   await expect(lightbox).toHaveCount(0);
   await expect(visualPill(page)).toContainText("Images similaires à Harbor at dawn");
   expect(engine.imageSearches.at(-1)?.query_blob_id).toBe("blob_rec_photo");
+  // The previous gallery stays dimmed until the new results arrive.
+  await expect(cards(page).first()).toContainText("Harbor at dawn");
   await cards(page).first().getByRole("button", { name: /^Ouvrir l’image/ }).click();
   const recordLink = lightbox.getByRole("link", { name: "Ouvrir la fiche" });
   await expect(recordLink).toHaveAttribute("href", /^\/\?view=explorer&.*record=rec_photo$/);
