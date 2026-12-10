@@ -53,11 +53,18 @@ const PAGE = 100;
 
 async function pool(items, limit, fn) {
   const queue = [...items];
-  await Promise.all(
-    Array.from({ length: Math.min(limit, queue.length) }, async () => {
-      for (let item; (item = queue.shift()) !== undefined; ) await fn(item);
-    }),
-  );
+  let head = 0;
+  const worker = async () => {
+    while (head < queue.length) {
+      const item = queue[head];
+      head += 1;
+      if (item === undefined) return;
+      await fn(item);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, worker));
+  queue.length = 0;
+  head = 0;
 }
 
 const utcDay = (t) => t - (t % DAY);
@@ -66,10 +73,20 @@ const utcDay = (t) => t - (t % DAY);
 function limiter(limit) {
   let active = 0;
   const queue = [];
+  let head = 0;
   const next = () => {
-    if (active >= limit || !queue.length) return;
+    if (head >= queue.length) {
+      if (head) {
+        queue.length = 0;
+        head = 0;
+      }
+      return;
+    }
+    if (active >= limit) return;
     active += 1;
-    const { task, resolve, reject } = queue.shift();
+    const { task, resolve, reject } = queue[head];
+    queue[head] = undefined;
+    head += 1;
     task()
       .then(resolve, reject)
       .finally(() => {
@@ -516,6 +533,8 @@ export function createCatalog({ upstream: read, corpus, caught, ready = async ()
   }
 
   const topicsCache = new Map();
+  // Topic reads on their way, so concurrent misses share one run.
+  const topicsInFlight = new Map();
   async function topicsOf(q, key) {
     const now = Date.now();
     const hit = topicsCache.get(key);
@@ -527,18 +546,28 @@ export function createCatalog({ upstream: read, corpus, caught, ready = async ()
         : age < TOPICS_FRESH_MS || (age < TOPICS_TTL_MS && hit.generation === generation))
     )
       return hit.value;
-    const { known, building, partial } = await periodTitles(q);
-    const value = {
-      items: topics(known.map((k) => k.title), TOPICS),
-      ...status(),
-      building,
-      partial,
-      as_of: iso(now),
-    };
-    topicsCache.delete(key);
-    topicsCache.set(key, { at: now, generation, value });
-    if (topicsCache.size > MAX_CACHED) topicsCache.delete(topicsCache.keys().next().value);
-    return value;
+    const pending = topicsInFlight.get(key);
+    if (pending) return pending;
+    const work = (async () => {
+      try {
+        const { known, building, partial } = await periodTitles(q);
+        const value = {
+          items: topics(known.map((k) => k.title), TOPICS),
+          ...status(),
+          building,
+          partial,
+          as_of: iso(now),
+        };
+        topicsCache.delete(key);
+        topicsCache.set(key, { at: now, generation, value });
+        if (topicsCache.size > MAX_CACHED) topicsCache.delete(topicsCache.keys().next().value);
+        return value;
+      } finally {
+        topicsInFlight.delete(key);
+      }
+    })();
+    topicsInFlight.set(key, work);
+    return work;
   }
 
   return {
@@ -611,17 +640,45 @@ export function createCatalog({ upstream: read, corpus, caught, ready = async ()
         }
         records[id] = [entry.version_id, index.get(entry.namespace), Math.round(entry.at / 1000)];
       }
+      // Alert starts in the order asked; a missing or unusable date counts
+      // from the oldest article, as the index does.
+      const starts = list.items.map((alert) => Date.parse(alert.created_at || ""));
+      // Only finite starts become buckets, ascending and unique. An article
+      // counts toward every bucket up to its insertion point, so one binary
+      // search per article and a suffix sum over the buckets replace the
+      // per-article scan of every alert.
+      const sortedStarts = [...new Set(starts.filter(Number.isFinite))].sort((a, b) => a - b);
+      const counted = new Array(sortedStarts.length + 1).fill(0);
       let oldest = Infinity;
-      for (const entry of entries.values()) if (entry.at < oldest) oldest = entry.at;
-      const starts = list.items.map((alert) => {
-        const created = Date.parse(alert.created_at || "");
-        return Number.isNaN(created) ? oldest : created;
+      for (const entry of entries.values()) {
+        if (entry.at < oldest) oldest = entry.at;
+        if (!sortedStarts.length || entry.at < sortedStarts[0]) continue;
+        let lo = 0;
+        let hi = sortedStarts.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (sortedStarts[mid] <= entry.at) lo = mid + 1;
+          else hi = mid;
+        }
+        counted[lo] += 1;
+      }
+      // arrivedAt[j] counts articles at or after sortedStarts[j].
+      const arrivedAt = new Array(sortedStarts.length);
+      for (let j = sortedStarts.length - 1; j >= 0; j -= 1) {
+        arrivedAt[j] = counted[j + 1];
+        counted[j] += counted[j + 1];
+      }
+      const arrived = starts.map((start) => {
+        if (!Number.isFinite(start)) return entries.size;
+        let lo = 0;
+        let hi = sortedStarts.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (sortedStarts[mid] < start) lo = mid + 1;
+          else hi = mid;
+        }
+        return arrivedAt[lo];
       });
-      const arrived = starts.map(() => 0);
-      for (const entry of entries.values())
-        starts.forEach((start, i) => {
-          if (entry.at >= start) arrived[i] += 1;
-        });
       return {
         ...list,
         items: list.items.map((alert, i) => ({ ...alert, arrived: arrived[i] })),

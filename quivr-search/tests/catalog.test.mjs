@@ -134,3 +134,91 @@ test("titles are read a hundred Versions per lookup, once each, and alone on an 
     }
   }
 });
+
+test("each alert counts the articles at or after its start, unsorted and undated alike", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
+  const articles = [
+    { id: "a", at: "2026-03-09T01:00:00.000Z" },
+    { id: "b", at: "2026-03-09T05:00:00.000Z" },
+    { id: "c", at: "2026-03-09T22:30:00.000Z" },
+  ];
+  const { upstream } = engine(articles);
+  const catalog = createCatalog({ upstream, corpus: "demo", caught: async () => ({}) });
+  await built(catalog);
+  // Out of order, duplicated, before, between, at and after the articles;
+  // a missing, empty or unusable date counts from the oldest article.
+  const items = [
+    { alert_id: "before", created_at: "2026-03-09T00:00:00.000Z" },
+    { alert_id: "at", created_at: "2026-03-09T05:00:00.000Z" },
+    { alert_id: "between", created_at: "2026-03-09T06:00:00.000Z" },
+    { alert_id: "after", created_at: "2026-03-09T23:00:00.000Z" },
+    { alert_id: "missing" },
+    { alert_id: "empty", created_at: "" },
+    { alert_id: "unparseable", created_at: "not a date" },
+    { alert_id: "duplicate", created_at: "2026-03-09T05:00:00.000Z" },
+    { alert_id: "reversed", created_at: "2026-03-09T22:30:00.000Z" },
+  ];
+  const { items: out, dated } = catalog.alerts({ items, matched: {} });
+  assert.deepEqual(
+    out.map((alert) => [alert.alert_id, alert.arrived]),
+    [
+      ["before", 3],
+      ["at", 2],
+      ["between", 1],
+      ["after", 0],
+      ["missing", 3],
+      ["empty", 3],
+      ["unparseable", 3],
+      ["duplicate", 2],
+      ["reversed", 1],
+    ],
+  );
+  assert.equal(dated.oldest, "2026-03-09T01:00:00.000Z");
+});
+
+test("arrival counts on an empty index are zero, undated alerts included", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
+  const { upstream } = engine([]);
+  const catalog = createCatalog({ upstream, corpus: "demo", caught: async () => ({}) });
+  await built(catalog);
+  const { items, dated } = catalog.alerts({
+    items: [{ alert_id: "dated", created_at: "2026-03-09T00:00:00.000Z" }, { alert_id: "undated" }],
+    matched: {},
+  });
+  assert.deepEqual(items.map((alert) => alert.arrived), [0, 0]);
+  assert.equal(dated.oldest, null);
+});
+
+test("concurrent topic misses share one run and return the same value", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
+  const articles = [
+    { id: "a", at: "2026-03-09T01:00:00.000Z" },
+    { id: "b", at: "2026-03-09T02:00:00.000Z" },
+  ];
+  const { upstream } = engine(articles);
+  let catches = 0;
+  const catalog = createCatalog({
+    upstream,
+    corpus: "demo",
+    caught: async () => {
+      catches += 1;
+      return {};
+    },
+  });
+  await built(catalog);
+  // Only the misses after the build count here.
+  catches = 0;
+  const q = topicsQuery(
+    new URLSearchParams({
+      after: "2026-03-09T00:00:00Z",
+      before: "2026-03-10T00:00:00Z",
+      alert: "a1",
+    }),
+  );
+  const first = catalog.topics(q);
+  const second = catalog.topics(q);
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(catches, 1);
+  assert.equal(a, b);
+  assert.deepEqual(a.items, b.items);
+});
