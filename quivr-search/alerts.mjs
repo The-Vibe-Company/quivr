@@ -61,13 +61,17 @@ async function mapLimit(items, limit, fn, signal) {
   return out;
 }
 
-const fold = (text) =>
-  text
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .replace(/œ/g, "oe")
-    .replace(/æ/g, "ae")
-    .toLowerCase();
+const NON_ASCII = /[^\x00-\x7F]/;
+const fold = (text) => {
+  // Pure ASCII needs neither decomposition nor ligature expansion.
+  if (NON_ASCII.test(text))
+    text = text
+      .normalize("NFKD")
+      .replace(/\p{M}/gu, "")
+      .replace(/œ/g, "oe")
+      .replace(/æ/g, "ae");
+  return text.toLowerCase();
+};
 
 /**
  * About 240 characters of the article around the first matched term, cut on
@@ -76,16 +80,34 @@ const fold = (text) =>
  */
 export function excerpt(text, terms) {
   const words = [...text.matchAll(/[\p{L}\p{N}]+/gu)];
-  const wanted = terms
-    .map((term) => [...fold(term).matchAll(/[\p{L}\p{N}]+/gu)].map((m) => m[0]))
-    .filter((w) => w.length);
+  // Index each phrase by its first folded word, then fold every text word at
+  // most once, lazily, in a sparse array.
+  const wanted = new Map();
+  for (const term of terms) {
+    const phrase = [...fold(term).matchAll(/[\p{L}\p{N}]+/gu)].map((m) => m[0]);
+    if (!phrase.length) continue;
+    const bucket = wanted.get(phrase[0]);
+    if (bucket) bucket.push(phrase);
+    else wanted.set(phrase[0], [phrase]);
+  }
+  const folded = [];
+  const foldedAt = (i) => {
+    const word = words[i];
+    if (!word) return undefined;
+    let value = folded[i];
+    if (value === undefined) value = folded[i] = fold(word[0]);
+    return value;
+  };
   let at = -1;
-  for (let i = 0; i < words.length && at < 0; i++)
-    for (const phrase of wanted)
-      if (phrase.every((w, j) => words[i + j] && fold(words[i + j][0]) === w)) {
+  for (let i = 0; i < words.length && at < 0; i++) {
+    const phrases = wanted.get(foldedAt(i));
+    if (!phrases) continue;
+    for (const phrase of phrases)
+      if (phrase.every((w, j) => foldedAt(i + j) === w)) {
         at = words[i].index;
         break;
       }
+  }
   const start = at < 80 ? 0 : text.lastIndexOf(" ", at - 80) + 1;
   const end = Math.min(text.length, start + 240);
   const cut = end < text.length ? text.lastIndexOf(" ", end) : end;
@@ -112,8 +134,10 @@ export function alertRoutes({
     version: pluginVersion,
     configuration: {},
   };
-  // Saved Query Versions are immutable. Record reads share the facade cache.
+  // Saved Query Versions are immutable. Record reads share the facade cache,
+  // and concurrent misses share one upstream read.
   const queries = new Map();
+  const loading = new Map();
   function remember(version, data) {
     // Most recently used last; evict the oldest beyond the cap.
     queries.delete(version);
@@ -203,12 +227,22 @@ export function alertRoutes({
       remember(version, cached);
       return cached;
     }
-    const response = await upstream(
-      `/v0/saved-queries/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`,
-    );
-    if (response.status !== 200) return response;
-    remember(version, response.data);
-    return response.data;
+    const inFlight = loading.get(version);
+    if (inFlight) return inFlight;
+    const pending = Promise.resolve().then(async () => {
+      try {
+        const response = await upstream(
+          `/v0/saved-queries/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`,
+        );
+        if (response.status !== 200) return response;
+        remember(version, response.data);
+        return response.data;
+      } finally {
+        loading.delete(version);
+      }
+    });
+    loading.set(version, pending);
+    return pending;
   }
 
   // The Subscription and its pinned query when it is one of the demo's alerts;
@@ -331,12 +365,18 @@ export function alertRoutes({
   function article(match, { source, version: doc }) {
     const { record_id: record, record_version_id: version } = match;
     const parts = doc?.manifest?.parts || [];
-    const text = (role) =>
-      parts.find((p) => p.role === role && p.content?.kind === "text")?.content
-        .text || "";
+    const partsByKey = new Map();
+    let titlePart;
+    let bodyPart;
+    for (const part of parts) {
+      if (!partsByKey.has(part.key)) partsByKey.set(part.key, part);
+      if (part.content?.kind !== "text") continue;
+      if (titlePart === undefined && part.role === "title") titlePart = part;
+      if (bodyPart === undefined && part.role === "body") bodyPart = part;
+    }
     const details = match.evidence?.details || {};
     const roles = (keys) =>
-      (keys || []).map((key) => parts.find((p) => p.key === key)?.role || key);
+      (keys || []).map((key) => partsByKey.get(key)?.role || key);
     // A described alert's evidence carries the classifier's score instead of terms.
     const score = typeof details.score === "number" ? details.score : null;
     const threshold =
@@ -344,12 +384,12 @@ export function alertRoutes({
     const terms = Array.isArray(details.terms)
       ? details.terms.map((t) => ({ term: t.term, parts: roles(t.part_keys) }))
       : [];
-    const body = text("body");
+    const body = bodyPart?.content.text || "";
     // A text added by hand has no title: its opening words stand for one, and
     // the excerpt shows only when the text goes on beyond them.
     const cut = body.lastIndexOf(" ", 90);
     const title =
-      text("title") ||
+      titlePart?.content.text ||
       (body.length > 90 ? body.slice(0, cut > 40 ? cut : 90) + " …" : body);
     return {
       match_id: match.match_id,
