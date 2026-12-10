@@ -403,8 +403,30 @@ def load_separate_runs(
     return records
 
 
+class _FenwickTree:
+    """Integer prefix-sum tree used by Knight's O(N log N) Kendall tau-b."""
+
+    __slots__ = ('_size', '_tree')
+
+    def __init__(self, size: int) -> None:
+        self._size = size
+        self._tree = [0] * (size + 1)
+
+    def add(self, index: int, delta: int = 1) -> None:
+        while index <= self._size:
+            self._tree[index] += delta
+            index += index & -index
+
+    def prefix_sum(self, index: int) -> int:
+        total = 0
+        while index > 0:
+            total += self._tree[index]
+            index -= index & -index
+        return total
+
+
 def kendall_tau_b(xs: Sequence[float], ys: Sequence[float]) -> dict[str, Any]:
-    """Exact Kendall tau-b with tie-adjusted asymptotic two-sided p-value (stdlib only)."""
+    """Exact Kendall tau-b via Knight's O(N log N) Fenwick algorithm (stdlib only)."""
     if len(xs) != len(ys):
         raise ValueError('xs and ys must have equal length')
     if not all(_is_finite_number(v) for v in xs) or not all(_is_finite_number(v) for v in ys):
@@ -422,26 +444,50 @@ def kendall_tau_b(xs: Sequence[float], ys: Sequence[float]) -> dict[str, Any]:
             'ties_xy': 0,
         }
 
+    y_ranks = {value: rank for rank, value in enumerate(sorted(set(ys)))}
+    order = sorted(range(n), key=lambda i: (xs[i], ys[i]))
+    bit = _FenwickTree(len(y_ranks))
+
     concordant = 0
     discordant = 0
     ties_x = 0
     ties_y = 0
     ties_xy = 0
-    for i in range(n):
-        xi, yi = xs[i], ys[i]
-        for j in range(i + 1, n):
-            dx = xi - xs[j]
-            dy = yi - ys[j]
-            if dx == 0.0 and dy == 0.0:
-                ties_xy += 1
-            elif dx == 0.0:
-                ties_x += 1
-            elif dy == 0.0:
-                ties_y += 1
-            elif (dx > 0.0 and dy > 0.0) or (dx < 0.0 and dy < 0.0):
-                concordant += 1
-            else:
-                discordant += 1
+    seen = 0
+    start = 0
+    while start < n:
+        end = start + 1
+        x_value = xs[order[start]]
+        while end < n and xs[order[end]] == x_value:
+            end += 1
+
+        group_ties_xy = 0
+        cursor = start
+        while cursor < end:
+            run_end = cursor + 1
+            y_value = ys[order[cursor]]
+            while run_end < end and ys[order[run_end]] == y_value:
+                run_end += 1
+            run_length = run_end - cursor
+            group_ties_xy += run_length * (run_length - 1) // 2
+            cursor = run_end
+
+        group_size = end - start
+        ties_xy += group_ties_xy
+        ties_x += group_size * (group_size - 1) // 2 - group_ties_xy
+
+        for pos in range(start, end):
+            rank = y_ranks[ys[order[pos]]] + 1
+            less = bit.prefix_sum(rank - 1)
+            less_or_equal = bit.prefix_sum(rank)
+            concordant += less
+            ties_y += less_or_equal - less
+            discordant += seen - less_or_equal
+
+        for pos in range(start, end):
+            bit.add(y_ranks[ys[order[pos]]] + 1)
+        seen += group_size
+        start = end
 
     denom_sq = (concordant + discordant + ties_x) * (concordant + discordant + ties_y)
     if denom_sq <= 0:
@@ -501,23 +547,31 @@ def kendall_tau_b(xs: Sequence[float], ys: Sequence[float]) -> dict[str, Any]:
 
 
 def auroc_score(scores: Sequence[float], labels: Sequence[bool]) -> float | None:
-    """Exact Mann-Whitney U AUROC with 0.5 tie handling (stdlib only)."""
+    """Exact Mann-Whitney U AUROC via sorted average ranks with 0.5 tie handling."""
     if len(scores) != len(labels):
         raise ValueError('scores and labels must have equal length')
     if not all(_is_finite_number(s) for s in scores):
         raise ValueError('auroc_score requires finite numeric scores')
-    pos = [float(s) for s, y in zip(scores, labels) if y]
-    neg = [float(s) for s, y in zip(scores, labels) if not y]
-    if not pos or not neg:
+    n = len(scores)
+    positives = sum(1 for y in labels if y)
+    negatives = n - positives
+    if not positives or not negatives:
         return None
-    wins = 0.0
-    for ps in pos:
-        for ns in neg:
-            if ps > ns:
-                wins += 1.0
-            elif ps == ns:
-                wins += 0.5
-    return wins / (len(pos) * len(neg))
+
+    order = sorted(range(n), key=lambda i: scores[i])
+    positive_rank_twice = 0
+    start = 0
+    while start < n:
+        end = start + 1
+        score = scores[order[start]]
+        while end < n and scores[order[end]] == score:
+            end += 1
+        group_positives = sum(1 for i in order[start:end] if labels[i])
+        positive_rank_twice += group_positives * (start + end + 1)
+        start = end
+
+    wins_twice = positive_rank_twice - positives * (positives + 1)
+    return (wins_twice / 2.0) / (positives * negatives)
 
 
 def _percentile(values: Sequence[float], pct: float) -> float | None:
@@ -605,22 +659,42 @@ def compute_random_baseline_curve(
         return []
     rng = random.Random(seed)
     base_order = sorted(records, key=lambda r: r.query_id)
-    full_ndcg = sum(r.reranked_ndcg10 for r in base_order) / n
-    full_depth = sum(r.rerank_depth for r in base_order) / n
+    values = [
+        (float(r.stage1_ndcg10), float(r.reranked_ndcg10), float(r.rerank_depth))
+        for r in base_order
+    ]
+    full_ndcg = sum(reranked for _, reranked, _ in values) / n
+    full_depth = sum(depth for _, _, depth in values) / n
 
+    skip_points = [
+        (float(rate), min(n, max(0, int(round(float(rate) * n)))))
+        for rate in skip_rates
+    ]
     accum = {float(r): {'ndcg': 0.0, 'depth': 0.0} for r in skip_rates}
     for _ in range(trials):
-        perm = list(base_order)
+        perm = list(values)
         rng.shuffle(perm)
-        for rate in skip_rates:
-            n_skip = min(n, max(0, int(round(float(rate) * n))))
+        prefix_stage1 = [0.0] * (n + 1)
+        prefix_reranked = [0.0] * (n + 1)
+        prefix_depth = [0.0] * (n + 1)
+        stage1_sum = 0.0
+        reranked_sum = 0.0
+        depth_sum = 0.0
+        for idx in range(n):
+            stage1_sum += perm[idx][0]
+            reranked_sum += perm[idx][1]
+            depth_sum += perm[idx][2]
+            prefix_stage1[idx + 1] = stage1_sum
+            prefix_reranked[idx + 1] = reranked_sum
+            prefix_depth[idx + 1] = depth_sum
+        for rate, n_skip in skip_points:
             ndcg = (
-                sum(r.stage1_ndcg10 for r in perm[:n_skip])
-                + sum(r.reranked_ndcg10 for r in perm[n_skip:])
+                prefix_stage1[n_skip]
+                + (reranked_sum - prefix_reranked[n_skip])
             ) / n
-            depth = sum(r.rerank_depth for r in perm[n_skip:]) / n
-            accum[float(rate)]['ndcg'] += ndcg
-            accum[float(rate)]['depth'] += depth
+            depth = (depth_sum - prefix_depth[n_skip]) / n
+            accum[rate]['ndcg'] += ndcg
+            accum[rate]['depth'] += depth
 
     curve: list[dict[str, Any]] = []
     for rate in skip_rates:

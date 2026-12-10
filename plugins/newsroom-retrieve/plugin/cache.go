@@ -4,8 +4,10 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"hash"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -32,6 +34,16 @@ type pairEntry struct {
 	expiresAt  time.Time
 	globalNode *list.Element
 	tenantNode *list.Element
+	// tenant is the organization's LRU list holding tenantNode, so hits and
+	// removals skip a tenants map lookup. It is never shared across tenants.
+	tenant *list.List
+}
+
+// digestString hashes s without copying it to a byte slice. sha256.Sum256
+// only reads its input and does not retain it, so the aliased view never
+// outlives this call and is never written.
+func digestString(s string) [sha256.Size]byte {
+	return sha256.Sum256(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
 // pairCache stores successful scores. Each organization has its own LRU
@@ -57,7 +69,7 @@ func (c *pairCache) getLocked(key pairKey, now time.Time, ttl time.Duration) (pa
 		return pairScore{}, false
 	}
 	c.recent.MoveToFront(entry.globalNode)
-	c.tenants[key.organizationID].MoveToFront(entry.tenantNode)
+	entry.tenant.MoveToFront(entry.tenantNode)
 	return entry.score, true
 }
 
@@ -73,7 +85,7 @@ func (c *pairCache) putLocked(key pairKey, score pairScore, now time.Time, ttl t
 	}
 	entry := c.entries[key]
 	if entry == nil {
-		entry = &pairEntry{key: key}
+		entry = &pairEntry{key: key, tenant: tenant}
 		entry.globalNode = c.recent.PushFront(entry)
 		entry.tenantNode = tenant.PushFront(entry)
 		c.entries[key] = entry
@@ -93,11 +105,9 @@ func (c *pairCache) putLocked(key pairKey, score pairScore, now time.Time, ttl t
 func (c *pairCache) remove(entry *pairEntry) {
 	delete(c.entries, entry.key)
 	c.recent.Remove(entry.globalNode)
-	org := entry.key.organizationID
-	tenant := c.tenants[org]
-	tenant.Remove(entry.tenantNode)
-	if tenant.Len() == 0 {
-		delete(c.tenants, org)
+	entry.tenant.Remove(entry.tenantNode)
+	if entry.tenant.Len() == 0 {
+		delete(c.tenants, entry.key.organizationID)
 	}
 }
 
@@ -113,34 +123,26 @@ func (r retriever) scoreDocuments(ctx context.Context, cfg configuration, organi
 		organizationID: organizationID,
 		endpoint:       cfg.RerankEndpoint, protocol: cfg.RerankProtocol, model: cfg.RerankModel,
 		instruction: cfg.RerankInstruction, scoreSpace: cfg.RerankScoreSpace,
-		query: sha256.Sum256([]byte(query)),
+		query: digestString(query),
 	}
 	flight := rerankFlightKey{pairKey: key, parallel: parallel, timeoutMS: cfg.RerankTimeoutMS}
-	batch := sha256.New()
 	sent := 0
 	if !cfg.CacheScores {
+		batch := sha256.New()
 		// Fixed-length document digests frame the batch without copying passages.
 		var digest [sha256.Size]byte
 		for _, doc := range docs {
-			digest = sha256.Sum256([]byte(doc))
+			digest = digestString(doc)
 			batch.Write(digest[:])
 		}
 		batch.Sum(flight.doc[:0])
-		scores, started, err := r.cache.flights.score(ctx, flight, func(workCtx context.Context) (rerankScores, error) {
-			return r.callRerankerSharded(workCtx, cfg, query, docs, parallel)
-		})
-		if started {
-			sent = len(docs)
-		}
-		return scores, sent, err
+		return r.scoreUncachedFlight(ctx, cfg, flight, query, docs, parallel)
 	}
 
-	type miss struct {
-		index int
-		doc   [sha256.Size]byte
-	}
-	var misses []miss
+	var misses []pairMiss
 	var missingDocs []string
+	// The batch digest only names a flight, so warm hits never allocate it.
+	var batch hash.Hash
 	scores := rerankScores{Prob: make([]float64, len(docs)), Raw: make([]float64, len(docs))}
 	ttl := time.Duration(cfg.CacheTTLSeconds) * time.Second
 	var smallDigests [64][sha256.Size]byte
@@ -149,7 +151,7 @@ func (r retriever) scoreDocuments(ctx context.Context, cfg configuration, organi
 		digests = make([][sha256.Size]byte, len(docs))
 	}
 	for i, doc := range docs {
-		digests[i] = sha256.Sum256([]byte(doc))
+		digests[i] = digestString(doc)
 	}
 	// Scan and admit a flight under the cache lock. A completing flight
 	// publishes its entire result before it leaves the active flights map.
@@ -161,10 +163,11 @@ func (r retriever) scoreDocuments(ctx context.Context, cfg configuration, organi
 			scores.Prob[i], scores.Raw[i] = score.prob, score.raw
 		} else {
 			if misses == nil {
-				misses = make([]miss, 0, len(docs)-i)
+				misses = make([]pairMiss, 0, len(docs)-i)
 				missingDocs = make([]string, 0, len(docs)-i)
+				batch = sha256.New()
 			}
-			misses = append(misses, miss{index: i, doc: key.doc})
+			misses = append(misses, pairMiss{index: i, doc: key.doc})
 			missingDocs = append(missingDocs, doc)
 			batch.Write(key.doc[:])
 		}
@@ -180,7 +183,45 @@ func (r retriever) scoreDocuments(ctx context.Context, cfg configuration, organi
 
 	batch.Sum(flight.doc[:0])
 	flight.cacheTTL, flight.cacheEntries = ttl, cfg.CacheMaxEntries
-	call, started := r.cache.flights.join(ctx, flight, func(workCtx context.Context) (rerankScores, error) {
+	call, started := r.joinMissFlight(ctx, cfg, flight, query, misses, missingDocs, parallel)
+	r.cache.mu.Unlock()
+	fresh, err := r.cache.flights.wait(ctx, flight, call)
+	if started {
+		sent = len(misses)
+	}
+	if err != nil {
+		return rerankScores{}, sent, err
+	}
+	for i, miss := range misses {
+		scores.Prob[miss.index], scores.Raw[miss.index] = fresh.Prob[i], fresh.rawAt(i)
+	}
+	return scores, sent, nil
+}
+
+type pairMiss struct {
+	index int
+	doc   [sha256.Size]byte
+}
+
+// scoreUncachedFlight coalesces identical uncached batches. It is separate
+// from scoreDocuments so the closure's captures do not move the caller's
+// configuration and flight key to the heap on warm cache hits.
+func (r retriever) scoreUncachedFlight(ctx context.Context, cfg configuration, flight rerankFlightKey, query string, docs []string, parallel int) (rerankScores, int, error) {
+	scores, started, err := r.cache.flights.score(ctx, flight, func(workCtx context.Context) (rerankScores, error) {
+		return r.callRerankerSharded(workCtx, cfg, query, docs, parallel)
+	})
+	sent := 0
+	if started {
+		sent = len(docs)
+	}
+	return scores, sent, err
+}
+
+// joinMissFlight joins or starts the flight that scores and publishes the
+// misses. The caller holds r.cache.mu, as in scoreDocuments.
+func (r retriever) joinMissFlight(ctx context.Context, cfg configuration, flight rerankFlightKey, query string, misses []pairMiss, missingDocs []string, parallel int) (*rerankFlight, bool) {
+	ttl := flight.cacheTTL
+	return r.cache.flights.join(ctx, flight, func(workCtx context.Context) (rerankScores, error) {
 		fresh, err := r.callRerankerSharded(workCtx, cfg, query, missingDocs, parallel)
 		if err != nil {
 			return rerankScores{}, err
@@ -201,16 +242,4 @@ func (r retriever) scoreDocuments(ctx context.Context, cfg configuration, organi
 		}
 		return fresh, nil
 	})
-	r.cache.mu.Unlock()
-	fresh, err := r.cache.flights.wait(ctx, flight, call)
-	if started {
-		sent = len(misses)
-	}
-	if err != nil {
-		return rerankScores{}, sent, err
-	}
-	for i, miss := range misses {
-		scores.Prob[miss.index], scores.Raw[miss.index] = fresh.Prob[i], fresh.rawAt(i)
-	}
-	return scores, sent, nil
 }
