@@ -121,7 +121,7 @@ func TestMCPReadToolsReachThePublicAPI(t *testing.T) {
 		"source_namespaces": []string{"feed"}, "modalities": []string{"text"}, "record_ids": []string{"rec_1"}, "version_ids": []string{"ver_1"},
 		"metadata": []any{
 			map[string]any{"field": "metadata.published_at", "gte": "2026-12-01T00:00:00.000Z", "lte": "2026-12-31T23:59:59.999Z"},
-			map[string]any{"field": "metadata.persons", "any_of": []string{"Ada"}},
+			map[string]any{"field": "metadata.tags", "any_of": []string{"ferry"}},
 		}}}
 	tools, texts, failed := mcpSession(t, s.URL, "read",
 		[2]any{"list_search_profiles", map[string]any{}},

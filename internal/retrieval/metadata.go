@@ -21,7 +21,7 @@ func (p MetadataProjection) Publish(ctx context.Context, g content.Generation, o
 	if !g.MetadataProjected {
 		return nil
 	}
-	return p.Metadata.SaveProjectionMetadata(ctx, org, v.ID, g.ID, content.CatalogMetadata(v, g.Fields))
+	return p.Metadata.SaveProjectionMetadata(ctx, org, v.ID, g.ID, content.ProjectionMetadata(v, g.Fields))
 }
 
 // VersionMetadata is the catalog metadata of one Version in a generation.
@@ -46,12 +46,12 @@ func (p MetadataProjection) saveMetadata(ctx context.Context, g content.Generati
 	if batch, ok := p.Metadata.(BatchMetadataWriter); ok {
 		items := make([]VersionMetadata, len(docs))
 		for i, d := range docs {
-			items[i] = VersionMetadata{VersionID: d.Version.ID, Values: content.CatalogMetadata(d.Version, g.Fields)}
+			items[i] = VersionMetadata{VersionID: d.Version.ID, Values: content.ProjectionMetadata(d.Version, g.Fields)}
 		}
 		return batch.SaveProjectionMetadataBatch(ctx, org, g.ID, items)
 	}
 	for _, d := range docs {
-		if err := p.Metadata.SaveProjectionMetadata(ctx, org, d.Version.ID, g.ID, content.CatalogMetadata(d.Version, g.Fields)); err != nil {
+		if err := p.Metadata.SaveProjectionMetadata(ctx, org, d.Version.ID, g.ID, content.ProjectionMetadata(d.Version, g.Fields)); err != nil {
 			return err
 		}
 	}

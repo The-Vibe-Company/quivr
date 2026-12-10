@@ -28,29 +28,6 @@ func ProjectionMetadata(v Version, fields []corpus.Field) map[string]any {
 	return out
 }
 
-// CatalogMarkerKey names the entry of a Version's catalog metadata row that
-// records which projection capabilities the writer had. It is not a filter
-// field: its value is an object, which the filter value index ignores, and the
-// name cannot be declared as a field.
-const CatalogMarkerKey = "_projection"
-
-// CatalogMetadata is what a publication stores in the catalog row of a Version:
-// its filter values plus a marker that this writer projected metadata.persons.
-// A previous binary does not know the field, so its publication of the same
-// Version stores no marker, and the row then shows that its persons, if any,
-// were not projected. The marker is stored with the values it vouches for, so
-// whichever writer publishes last decides it, whatever the route or the
-// generation flag said when the Corpus was created.
-func CatalogMetadata(v Version, fields []corpus.Field) map[string]any {
-	out := ProjectionMetadata(v, fields)
-	out[CatalogMarkerKey] = map[string]any{"persons": true}
-	return out
-}
-
-// PersonsMarkerJSON is the containment document that a catalog row carries
-// when a persons-capable writer published it.
-const PersonsMarkerJSON = `{"` + CatalogMarkerKey + `":{"persons":true}}`
-
 // pointerValue walks RFC 6901 tokens from node and returns the addressed value
 // exactly as the canonical JSON source view holds it. Containers already in
 // their JSON-decoded form are walked in place; anything else (typed Go values,

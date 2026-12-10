@@ -71,8 +71,8 @@ func (s Store) Create(ctx context.Context, org string, input corpus.CreateInput)
 // Pin only the Corpora created by the tenant-aware API. The shared default
 // remains readable by previous binaries while the upgrade is rolling.
 func pinCorpusGeneration(ctx context.Context, tx pgx.Tx, collection, org, id, generation string) error {
-	tag, err := tx.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version,active,space_id,organization,corpus_id,source_namespace_projected,spaces,spaces_projected,metadata_projected,item_keywords_projected,modality_projected,persons_projected,ingestion_routing,coverage_routed)
- SELECT $1,$2,d.profile_version,false,d.space_id,$3,$4,true,d.spaces,d.spaces_projected,true,true,true,true,d.ingestion_routing,d.coverage_routed
+	tag, err := tx.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version,active,space_id,organization,corpus_id,source_namespace_projected,spaces,spaces_projected,metadata_projected,item_keywords_projected,modality_projected,ingestion_routing,coverage_routed)
+ SELECT $1,$2,d.profile_version,false,d.space_id,$3,$4,true,d.spaces,d.spaces_projected,true,true,true,d.ingestion_routing,d.coverage_routed
  FROM `+effectiveGenerationsSQL+` d WHERE d.active`, generation, collection, org, id)
 	if err != nil {
 		return err

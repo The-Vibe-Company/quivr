@@ -155,9 +155,9 @@ Description the agent receives:
 
 ```text
 Search one or more Corpora for passages that answer a question. Use it to find evidence before answering or citing.
-Returns {"items": [...], "retrieval_profile": {"name", "version"}, "low_confidence", "degraded", "excluded_corpora"}. Each item is a ranked hit: rank, record_id, version_id (the Record Version the passage comes from), part_key (the Part of that Version), and excerpt {text, start, end}, where text is the exact slice [start,end) of that Part's text, counted in Unicode code points. An item may carry an explanation of why it ranks there, and common_metadata (language, published_at, persons, ...). Cite a hit with record_id, version_id, part_key and the offsets. An empty items list means nothing matched; an unauthorized corpus_id is an error, never silently dropped.
+Returns {"items": [...], "retrieval_profile": {"name", "version"}, "low_confidence", "degraded", "excluded_corpora"}. Each item is a ranked hit: rank, record_id, version_id (the Record Version the passage comes from), part_key (the Part of that Version), and excerpt {text, start, end}, where text is the exact slice [start,end) of that Part's text, counted in Unicode code points. An item may carry an explanation of why it ranks there, and common_metadata (language, published_at, ...). Cite a hit with record_id, version_id, part_key and the offsets. An empty items list means nothing matched; an unauthorized corpus_id is an error, never silently dropped.
 Three signals are always present and are not errors. low_confidence: true means the retrieval plugin abstained (it found nothing it judged relevant) and the hits are only its best guesses, each also carrying low_confidence: true; say that nothing convincing was found instead of presenting them as evidence. degraded lists {"reason", "corpus_ids"} for Corpora served by a weaker method, such as vectors_unavailable (keyword results only) or reranker_unavailable; results are usable but may rank worse. excluded_corpora lists {"corpus_id", "fields"} for Corpora left out because they do not declare a filter.metadata field you asked for; the rest were searched.
-Narrow the search with filter: filter.metadata (for example published_at gte/lte, language or persons any_of), source_namespaces, modalities, record_ids or version_ids; all conditions must hold. Call facets first to learn which metadata values exist.
+Narrow the search with filter: filter.metadata (for example published_at gte/lte, language or tags any_of), source_namespaces, modalities, record_ids or version_ids; all conditions must hold. Call facets first to learn which metadata values exist.
 ```
 
 | Argument | Type | Required | Description |
@@ -256,7 +256,7 @@ Narrow the search with filter: filter.metadata (for example published_at gte/lte
               "field": {
                 "type": "string",
                 "pattern": "^(metadata\\.)?[a-z][a-z0-9_]{0,63}$",
-                "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons; metadata.persons needs a Corpus built after that field was projected, else the call fails with metadata_filter_unavailable until the Corpus is rebuilt) or a field the Corpus mapping declares filterable; facets lists the values that exist"
+                "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place) or a field the Corpus mapping declares filterable; facets lists the values that exist"
               },
               "any_of": {
                 "type": "array",
@@ -277,7 +277,7 @@ Narrow the search with filter: filter.metadata (for example published_at gte/lte
                     }
                   ]
                 },
-                "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.persons matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
+                "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.tags matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
               },
               "gte": {
                 "type": "string",
@@ -353,11 +353,10 @@ Description the agent receives:
 Count the current documents of Corpora by the values of metadata fields, or by date, to see what a Corpus holds before filtering a search. No question is needed.
 Returns {"items": [{"field", "buckets": [{"value", "count"}]}], "excluded_corpora", "as_of", "approximate"}. Each field gives its most frequent values, at most limit (default 20). A datetime field such as metadata.published_at needs interval day, month or year; its bucket values are UTC bucket starts, oldest first, such as 2026-12-01T00:00:00Z for December 2026. An array field counts each element.
 To search or browse the documents of a bucket, turn it into a metadata predicate. The predicate goes in a different place per tool: search and facets take it in filter.metadata, list_records takes it in its top-level metadata, and the predicate itself is the same.
-A value bucket (a language, a tag, a person) is an any_of predicate: {"field": "metadata.language", "any_of": ["fr"]}.
+A value bucket (a language, a tag, an author) is an any_of predicate: {"field": "metadata.language", "any_of": ["fr"]}.
 A date bucket must never be an any_of predicate, which means exact equality and would match only documents published at the very instant of the bucket start. Use gte and lte, which are inclusive and compared in UTC milliseconds: gte is the bucket value and lte is one millisecond before the next UTC bucket starts. A day bucket 2026-02-28T00:00:00Z ends at 2026-02-28T23:59:59.999Z, a month bucket 2026-12-01T00:00:00Z at 2026-12-31T23:59:59.999Z and a year bucket 2026-01-01T00:00:00Z at 2026-12-31T23:59:59.999Z. For the December 2026 bucket:
 search arguments: {"query": "ferry", "corpus_ids": ["<corpus_id>"], "filter": {"metadata": [{"field": "metadata.published_at", "gte": "2026-12-01T00:00:00.000Z", "lte": "2026-12-31T23:59:59.999Z"}]}}
 list_records arguments: {"corpus_id": "<corpus_id>", "metadata": [{"field": "metadata.published_at", "gte": "2026-12-01T00:00:00.000Z", "lte": "2026-12-31T23:59:59.999Z"}]}
-Filtering on metadata.persons, or counting it, is refused with metadata_filter_unavailable for a Corpus whose stored Versions were not all projected with the field, until the Corpus is rebuilt; other fields still work.
 Corpora lacking a requested field are named in excluded_corpora. accuracy fast may answer from snapshots or a sample, marked by as_of or approximate; the default is exact.
 ```
 
@@ -408,7 +407,7 @@ Corpora lacking a requested field are named in excluded_corpora. accuracy fast m
           "field": {
             "type": "string",
             "pattern": "^(metadata\\.)?[a-z][a-z0-9_]{0,63}$",
-            "description": "for example metadata.language, metadata.published_at, metadata.persons"
+            "description": "for example metadata.language, metadata.published_at, metadata.tags"
           },
           "interval": {
             "type": "string",
@@ -461,7 +460,7 @@ Corpora lacking a requested field are named in excluded_corpora. accuracy fast m
               "field": {
                 "type": "string",
                 "pattern": "^(metadata\\.)?[a-z][a-z0-9_]{0,63}$",
-                "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons; metadata.persons needs a Corpus built after that field was projected, else the call fails with metadata_filter_unavailable until the Corpus is rebuilt) or a field the Corpus mapping declares filterable; facets lists the values that exist"
+                "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place) or a field the Corpus mapping declares filterable; facets lists the values that exist"
               },
               "any_of": {
                 "type": "array",
@@ -482,7 +481,7 @@ Corpora lacking a requested field are named in excluded_corpora. accuracy fast m
                     }
                   ]
                 },
-                "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.persons matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
+                "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.tags matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
               },
               "gte": {
                 "type": "string",
@@ -598,7 +597,7 @@ Returns {"items": [{"record_id", "source", "current_version_id", "withdrawn"}], 
           "field": {
             "type": "string",
             "pattern": "^(metadata\\.)?[a-z][a-z0-9_]{0,63}$",
-            "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons; metadata.persons needs a Corpus built after that field was projected, else the call fails with metadata_filter_unavailable until the Corpus is rebuilt) or a field the Corpus mapping declares filterable; facets lists the values that exist"
+            "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place) or a field the Corpus mapping declares filterable; facets lists the values that exist"
           },
           "any_of": {
             "type": "array",
@@ -619,7 +618,7 @@ Returns {"items": [{"record_id", "source", "current_version_id", "withdrawn"}], 
                 }
               ]
             },
-            "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.persons matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
+            "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.tags matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
           },
           "gte": {
             "type": "string",

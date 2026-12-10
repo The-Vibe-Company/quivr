@@ -1560,7 +1560,7 @@ func (s *Store) itemWhereParts(ctx context.Context, routes []retrieval.Route, sc
 		if len(missing) > 0 {
 			continue
 		}
-		if len(typed) > 0 && (!r.Generation.MetadataProjected || !r.Generation.ProjectsFilter(corpus.FieldNames(q.Metadata)...)) {
+		if len(typed) > 0 && !r.Generation.MetadataProjected {
 			return itemWhereParts{}, false, retrieval.ErrMetadataFilterUnavailable
 		}
 		if len(typed) > 0 {

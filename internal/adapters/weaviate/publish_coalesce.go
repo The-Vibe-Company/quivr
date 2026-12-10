@@ -273,7 +273,6 @@ func sameGeneration(a, b *content.Generation) bool {
 		a.MetadataProjected == b.MetadataProjected &&
 		a.ItemKeywordsProjected == b.ItemKeywordsProjected &&
 		a.ModalityProjected == b.ModalityProjected &&
-		a.PersonsProjected == b.PersonsProjected &&
 		a.SpacesProjected == b.SpacesProjected &&
 		sameFields(a.Fields, b.Fields) &&
 		sameSpaces(a.Spaces, b.Spaces) &&

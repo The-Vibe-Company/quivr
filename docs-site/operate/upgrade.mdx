@@ -39,10 +39,6 @@ Use this sequence for a deployment that can run overlapping instances. A rolling
 2. Start the new workers. Wait for readiness. If the release notes identify work the new workers cannot resume, let the previous workers finish it. Then send SIGTERM to the previous workers and wait for them to drain and exit.
 3. Start the new API instances. Send traffic to each once its private `/readyz` returns HTTP 204, then drain the previous instances. A 204 can arrive while performance indexes are still building. If you need those indexes at handover, wait for `X-Quivr-Index-Setup: ready` before routing traffic.
 
-### Person filters during the overlap
-
-Filtering, browsing or counting by `metadata.persons` needs every stored Version of a Corpus to have been published by a worker that projects the field. A Corpus built before the upgrade, or one that a previous worker published into during the overlap, answers `422 metadata_filter_unavailable` for that field only, and every other field and unfiltered read keep working. Rebuild the Corpus with `rebuildCorpusProjection` once only new workers run to restore it.
-
 ### Drain legacy ingestion before retiring workers
 
 If the installation still has legacy Temporal work, keep a compatible worker serving both the `live` and `bulk` queues. This worker also polls `quivr-content-v0`. Keep it running until every active history on that legacy queue finishes. Before retiring the last compatible worker, also confirm that PostgreSQL has no rows with `legacy_workflow = true` in `ingestion_outbox` or `ingestion_batches`. Check the queue and tables on the old deployment before applying the contract migration that drops those columns. For supported starting versions, see [Versions and compatibility](/reference/compatibility#upgrading).

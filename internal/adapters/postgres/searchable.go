@@ -38,8 +38,8 @@ func (s ProjectionStore) BootstrapGeneration(ctx context.Context, collection, sp
 	if err = lockProjectionRouting(ctx, tx); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version,active,space_id,source_namespace_projected,spaces,spaces_projected,metadata_projected,item_keywords_projected,modality_projected,persons_projected)
-SELECT $1,$2,$3,true,COALESCE(`+servedSpaceSQL+`,$4),true,COALESCE(`+deploymentSpacesSQL+`,jsonb_build_array(jsonb_build_object('id',$4::text,'metric','cosine'))),true,true,true,true,true
+	tag, err := tx.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version,active,space_id,source_namespace_projected,spaces,spaces_projected,metadata_projected,item_keywords_projected,modality_projected)
+SELECT $1,$2,$3,true,COALESCE(`+servedSpaceSQL+`,$4),true,COALESCE(`+deploymentSpacesSQL+`,jsonb_build_array(jsonb_build_object('id',$4::text,'metric','cosine'))),true,true,true,true
 WHERE NOT EXISTS(SELECT 1 FROM `+effectiveGenerationsSQL+` WHERE active) ON CONFLICT DO NOTHING`, content.StableID("generation", collection, retrieval.ProfileVersion), collection, retrieval.ProfileVersion, spaceID)
 	if err != nil {
 		return err
@@ -97,7 +97,7 @@ func (s ProjectionStore) AlignDefaultGeneration(ctx context.Context) (DefaultMov
 	// change requires a new space key at registration and is detected by the
 	// space list comparison.
 	var matches bool
-	err = tx.QueryRow(ctx, `SELECT d.id,d.metadata_projected AND d.item_keywords_projected AND d.modality_projected AND d.persons_projected AND (`+servedSpaceSQL+` IS NULL OR (d.space_id=`+servedSpaceSQL+` AND
+	err = tx.QueryRow(ctx, `SELECT d.id,d.metadata_projected AND d.item_keywords_projected AND d.modality_projected AND (`+servedSpaceSQL+` IS NULL OR (d.space_id=`+servedSpaceSQL+` AND
  (SELECT array_agg(e->>'id' ORDER BY e->>'id') FROM jsonb_array_elements(CASE WHEN d.spaces_projected THEN d.spaces ELSE jsonb_build_array(jsonb_build_object('id',d.space_id)) END) e)
  =(SELECT array_agg(vs.id ORDER BY vs.id) FROM vector_spaces vs WHERE vs.role IN ('served','evaluation')) AND (NOT d.spaces_projected OR NOT EXISTS
  (SELECT 1 FROM vector_spaces vs
@@ -132,8 +132,8 @@ SELECT c.organization,c.id,$1 FROM corpora c WHERE NOT EXISTS(SELECT 1 FROM corp
 		return move, err
 	}
 	move.Current = content.StableID("generation", collection, profile, move.Previous)
-	if _, err = tx.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version,active,space_id,source_namespace_projected,spaces,spaces_projected,metadata_projected,item_keywords_projected,modality_projected,persons_projected)
-SELECT $1,$2,$3,true,COALESCE(`+servedSpaceSQL+`,d.space_id),true,COALESCE(`+deploymentSpacesSQL+`,CASE WHEN d.spaces_projected THEN d.spaces ELSE jsonb_build_array(jsonb_build_object('id',d.space_id,'metric','cosine')) END),true,true,true,true,true FROM `+effectiveGenerationsSQL+` d WHERE d.id=$4`, move.Current, collection, profile, move.Previous); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO projection_generations(id,collection,profile_version,active,space_id,source_namespace_projected,spaces,spaces_projected,metadata_projected,item_keywords_projected,modality_projected)
+SELECT $1,$2,$3,true,COALESCE(`+servedSpaceSQL+`,d.space_id),true,COALESCE(`+deploymentSpacesSQL+`,CASE WHEN d.spaces_projected THEN d.spaces ELSE jsonb_build_array(jsonb_build_object('id',d.space_id,'metric','cosine')) END),true,true,true,true FROM `+effectiveGenerationsSQL+` d WHERE d.id=$4`, move.Current, collection, profile, move.Previous); err != nil {
 		return move, err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO routing_dirty_generations(epoch,generation_id) SELECT o.id,g FROM routing_operations o CROSS JOIN unnest($1::text[]) g WHERE o.observing ON CONFLICT DO NOTHING`, []string{move.Previous, move.Current}); err != nil {
@@ -154,8 +154,8 @@ func (s ProjectionStore) Generation(ctx context.Context, org, corpusID string) (
 
 // generationColumnsSQL lists, for generation g of Corpus c, the columns
 // generationRow scans; routedColumnsSQL lists them from a CTE named routed.
-const generationColumnsSQL = `g.id,g.collection,g.profile_version,g.space_id,g.source_namespace_projected,g.spaces,g.spaces_projected,g.metadata_projected,g.item_keywords_projected,COALESCE(g.retrieval,c.retrieval) AS retrieval,g.ingestion_routing,g.modality_projected,g.persons_projected`
-const routedColumnsSQL = `routed.id,routed.collection,routed.profile_version,routed.space_id,routed.source_namespace_projected,routed.spaces,routed.spaces_projected,routed.metadata_projected,routed.item_keywords_projected,routed.retrieval,routed.ingestion_routing,routed.modality_projected,routed.persons_projected`
+const generationColumnsSQL = `g.id,g.collection,g.profile_version,g.space_id,g.source_namespace_projected,g.spaces,g.spaces_projected,g.metadata_projected,g.item_keywords_projected,COALESCE(g.retrieval,c.retrieval) AS retrieval,g.ingestion_routing,g.modality_projected`
+const routedColumnsSQL = `routed.id,routed.collection,routed.profile_version,routed.space_id,routed.source_namespace_projected,routed.spaces,routed.spaces_projected,routed.metadata_projected,routed.item_keywords_projected,routed.retrieval,routed.ingestion_routing,routed.modality_projected`
 
 // routedGenerationQuerySQL reads the generation routed for Corpus $2 of
 // Organization $1.
@@ -169,7 +169,7 @@ type generationRow struct {
 
 func (r *generationRow) targets() []any {
 	g := &r.g
-	return []any{&g.ID, &g.Collection, &g.ProfileVersion, &g.SpaceID, &g.SourceNamespaceProjected, &r.spaces, &g.SpacesProjected, &g.MetadataProjected, &g.ItemKeywordsProjected, &r.cfg, &r.routing, &g.ModalityProjected, &g.PersonsProjected}
+	return []any{&g.ID, &g.Collection, &g.ProfileVersion, &g.SpaceID, &g.SourceNamespaceProjected, &r.spaces, &g.SpacesProjected, &g.MetadataProjected, &g.ItemKeywordsProjected, &r.cfg, &r.routing, &g.ModalityProjected}
 }
 
 func (r *generationRow) decode() (content.Generation, error) {
@@ -217,7 +217,7 @@ func (s ProjectionStore) AuthorizeAndRoute(ctx context.Context, scope corpus.Sco
  COALESCE(g.id,''),COALESCE(g.collection,''),COALESCE(g.profile_version,''),COALESCE(g.space_id,''),
  COALESCE(g.source_namespace_projected,false),g.spaces,COALESCE(g.spaces_projected,false),
  COALESCE(g.metadata_projected,false),COALESCE(g.item_keywords_projected,false),
- COALESCE(g.retrieval,c.retrieval),g.ingestion_routing,COALESCE(g.modality_projected,false),COALESCE(g.persons_projected,false)
+ COALESCE(g.retrieval,c.retrieval),g.ingestion_routing,COALESCE(g.modality_projected,false)
  FROM corpora c LEFT JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("c.organization", "c.id")+
 		` WHERE c.organization=$1 AND c.id=ANY($2::text[])`, scope.Organization, ids)
 	if err != nil {

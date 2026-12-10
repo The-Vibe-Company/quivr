@@ -21,7 +21,6 @@ func TestProjectionCapabilityUpgradePreservesCorpusRoute(t *testing.T) {
 	}{
 		{"item_keywords_projected", func(g content.Generation) bool { return g.ItemKeywordsProjected }},
 		{"modality_projected", func(g content.Generation) bool { return g.ModalityProjected }},
-		{"persons_projected", func(g content.Generation) bool { return g.PersonsProjected }},
 	} {
 		t.Run(c.column, func(t *testing.T) {
 			parallelAdapterTest(t)
