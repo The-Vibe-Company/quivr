@@ -24,6 +24,43 @@ import { dateOf, dayLabel, timeLabel } from "./WireList";
 // The history shows this many Versions, the newest.
 const MAX_VERSIONS = 10;
 
+export const PREVIEW_DETAIL_DELAY_MS = 150;
+
+type ScheduleDetail = (run: () => void, delay: number) => () => void;
+
+const scheduleTimeout: ScheduleDetail = (run, delay) => {
+  const timer = setTimeout(run, delay);
+  return () => clearTimeout(timer);
+};
+
+export function schedulePreviewDetail(
+  start: () => void,
+  {
+    hasItem,
+    cached,
+    delayMs = PREVIEW_DETAIL_DELAY_MS,
+    schedule = scheduleTimeout,
+  }: {
+    hasItem: boolean;
+    cached: boolean;
+    delayMs?: number;
+    schedule?: ScheduleDetail;
+  },
+) {
+  if (!hasItem || cached || delayMs <= 0) {
+    start();
+    return () => {};
+  }
+  let cancelled = false;
+  const cancelTimer = schedule(() => {
+    if (!cancelled) start();
+  }, delayMs);
+  return () => {
+    cancelled = true;
+    cancelTimer();
+  };
+}
+
 /**
  * The preview panel (THE-1204, THE-1211): the selected document read
  * without leaving the list. Its language, date and whether it was
@@ -57,20 +94,31 @@ export const Preview = memo(function Preview({
     setSource(false);
   }
 
+  const hasInlineItem = item !== undefined;
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     setError("");
-    loadRecord(id, expectedVersion)
-      .then((data) => {
-        if (active) setDetail(data);
-      })
-      .catch((e) => {
-        if (!active) return;
-        if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setError(e instanceof APIError ? e.message : "Ce document ne s’affiche pas.");
-      });
-    return () => { active = false; };
-  }, [id, expectedVersion, attempt, onUnauthorized]);
+    const cancel = schedulePreviewDetail(
+      () => {
+        loadRecord(id, expectedVersion, controller.signal)
+          .then((data) => {
+            if (active) setDetail(data);
+          })
+          .catch((e) => {
+            if (!active || controller.signal.aborted) return;
+            if (e instanceof APIError && e.status === 401) return onUnauthorized();
+            setError(e instanceof APIError ? e.message : "Ce document ne s’affiche pas.");
+          });
+      },
+      { hasItem: hasInlineItem, cached: peekRecord(id, expectedVersion) !== undefined },
+    );
+    return () => {
+      active = false;
+      cancel();
+      controller.abort();
+    };
+  }, [id, expectedVersion, attempt, onUnauthorized, hasInlineItem]);
 
   const version = detail?.version;
   const contents = useMemo(() => version && textsOf(version), [version]);

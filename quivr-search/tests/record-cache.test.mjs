@@ -105,3 +105,106 @@ test("aborting a page's own Version read never aborts or poisons the shared one"
   assert.deepEqual(await shared, { version_id: "v1" });
   assert.deepEqual(peekVersion("r", "v1"), { version_id: "v1" });
 });
+
+test("one reader cancelling keeps a shared record read alive for the others", async (t) => {
+  t.after(clearExplorerCache);
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (_path, init) => {
+    const response = Promise.withResolvers();
+    calls.push({ signal: init.signal, response });
+    init.signal.addEventListener("abort", () => response.reject(init.signal.reason), { once: true });
+    return response.promise;
+  });
+  const first = new AbortController();
+  const second = new AbortController();
+  const leaving = loadRecord("shared", undefined, first.signal);
+  const staying = loadRecord("shared", undefined, second.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+
+  first.abort();
+  await assert.rejects(leaving, { name: "AbortError" });
+  assert.equal(calls[0].signal.aborted, false, "the second reader still waits on the read");
+
+  calls[0].response.resolve(Response.json({ record: { record_id: "shared" }, version: { version_id: "v1" } }));
+  assert.equal((await staying).record.record_id, "shared");
+  assert.equal(calls.length, 1);
+  assert.ok(peekRecord("shared"));
+});
+
+test("the last reader leaving aborts the orphaned read and the next reader starts fresh", async (t) => {
+  t.after(clearExplorerCache);
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (_path, init) => {
+    const response = Promise.withResolvers();
+    calls.push({ signal: init.signal, response });
+    init.signal.addEventListener("abort", () => response.reject(init.signal.reason), { once: true });
+    return response.promise;
+  });
+  const only = new AbortController();
+  const orphan = loadRecord("orphan", undefined, only.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  only.abort();
+  await assert.rejects(orphan, { name: "AbortError" });
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(peekRecord("orphan"), undefined);
+
+  const retry = loadRecord("orphan");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.notStrictEqual(retry, orphan);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].signal.aborted, false);
+  calls[1].response.resolve(Response.json({ record: { record_id: "orphan" }, version: { version_id: "v1" } }));
+  assert.equal((await retry).record.record_id, "orphan");
+  assert.ok(peekRecord("orphan"));
+});
+
+test("a StrictMode unmount and remount does not poison the remounted read", async (t) => {
+  t.after(clearExplorerCache);
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (_path, init) => {
+    const response = Promise.withResolvers();
+    calls.push({ signal: init.signal, response });
+    init.signal.addEventListener("abort", () => response.reject(init.signal.reason), { once: true });
+    return response.promise;
+  });
+  const first = new AbortController();
+  const strict = loadRecord("strict", "v1", first.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  first.abort();
+  await assert.rejects(strict, { name: "AbortError" });
+
+  const remount = loadRecord("strict", "v1");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].signal.aborted, false);
+  calls[1].response.resolve(Response.json({ record: { record_id: "strict" }, version: { version_id: "v1" } }));
+  assert.equal((await remount).version.version_id, "v1");
+  assert.equal(peekRecord("strict", "v1")?.version.version_id, "v1");
+});
+
+test("Version reads use the same ref-counted cancellation as records", async (t) => {
+  t.after(clearExplorerCache);
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (_path, init) => {
+    const response = Promise.withResolvers();
+    calls.push({ signal: init.signal, response });
+    init.signal.addEventListener("abort", () => response.reject(init.signal.reason), { once: true });
+    return response.promise;
+  });
+  const first = new AbortController();
+  const second = new AbortController();
+  const leaving = loadVersion("r", "v1", first.signal);
+  const staying = loadVersion("r", "v1", second.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+
+  first.abort();
+  await assert.rejects(leaving, { name: "AbortError" });
+  assert.equal(calls[0].signal.aborted, false);
+
+  calls[0].response.resolve(Response.json({ version_id: "v1" }));
+  assert.deepEqual(await staying, { version_id: "v1" });
+  assert.deepEqual(peekVersion("r", "v1"), { version_id: "v1" });
+  assert.equal(calls.length, 1);
+});
