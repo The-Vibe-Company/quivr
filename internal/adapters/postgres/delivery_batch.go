@@ -66,12 +66,29 @@ func deliveryGroup(orgs, ids []string) bool {
 // deliveryGuardRows sends the journal fence and guarded bulk read together,
 // using a separate statement snapshot after the journal lock is acquired.
 func deliveryGuardRows[T any](ctx context.Context, tx pgx.Tx, org, query string, args []any, collect func(pgx.CollectableRow) (T, error)) ([]T, error) {
+	return pipelineDeliveryGuardRows(ctx, tx, org, query, args, false, collect)
+}
+
+// publishedDeliveryGuardRows also proves the deliveries' journal boundaries in
+// the same round trip. The proof is the last statement, so it runs after every
+// journal, Record, Subscription, outbox and delivery lock is held, exactly as
+// a separate requirePublishedDeliveries call did.
+func publishedDeliveryGuardRows[T any](ctx context.Context, tx pgx.Tx, org, query string, args []any, collect func(pgx.CollectableRow) (T, error)) ([]T, error) {
+	return pipelineDeliveryGuardRows(ctx, tx, org, query, args, true, collect)
+}
+
+func pipelineDeliveryGuardRows[T any](ctx context.Context, tx pgx.Tx, org, query string, args []any, published bool, collect func(pgx.CollectableRow) (T, error)) ([]T, error) {
+	deliveries := args[1].([]string)
 	batch := journalBatch(org)
-	queueDeliveryResourceLocks(batch, org, args[1].([]string))
+	queueDeliveryResourceLocks(batch, org, deliveries)
+	locks := batch.Len()
 	batch.Queue(query, args...)
+	if published {
+		batch.Queue(deliveryPublicationPendingSQL, org, deliveries)
+	}
 	results := tx.SendBatch(ctx, batch)
 	defer results.Close()
-	for range batch.Len() - 1 {
+	for range locks {
 		if _, err := results.Exec(); err != nil {
 			return nil, err
 		}
@@ -84,8 +101,36 @@ func deliveryGuardRows[T any](ctx context.Context, tx pgx.Tx, org, query string,
 	if err != nil {
 		return nil, err
 	}
-	return guards, results.Close()
+	if !published {
+		return guards, results.Close()
+	}
+	var pending bool
+	if err = results.QueryRow().Scan(&pending); err != nil {
+		return nil, err
+	}
+	if err = results.Close(); err != nil {
+		return nil, err
+	}
+	if pending {
+		return nil, ErrJournalUnpublished
+	}
+	return guards, nil
 }
+
+// deliveryPublicationPendingSQL is the predicate of requirePublishedDeliveries
+// as one queueable statement ($1 organization, $2 delivery IDs): a parallel
+// journal has not yet published the notice, the Subscription boundary, a later
+// notice for the same Record and Subscription, or a later Record event.
+var deliveryPublicationPendingSQL = `SELECT ` + parallelJournalSQL + ` AND EXISTS(
+ SELECT FROM deliveries d JOIN matches m ON (m.organization,m.id)=(d.organization,d.match_id)
+ JOIN subscriptions s ON (s.organization,s.id)=(m.organization,m.subscription_id)
+ JOIN monitoring_notices n ON (n.organization,n.event_id)=(d.organization,d.event_id)
+ WHERE d.organization=$1 AND d.id=ANY($2) AND (
+ n.position>` + journalHeadSQL("$1") + ` OR ` + subscriptionBoundarySQL("s") + `>` + journalHeadSQL("$1") + `
+ OR EXISTS(SELECT FROM monitoring_notices later WHERE later.organization=$1 AND later.record_id=m.record_id
+ AND later.subscription_id=s.id AND later.position>` + journalHeadSQL("$1") + `)
+ OR EXISTS(SELECT FROM change_events e WHERE e.organization=$1 AND e.resource_type='record'
+ AND e.resource_id=m.record_id AND e.sequence>` + journalHeadSQL("$1") + `)))`
 
 type deliveryAdmissionGuard struct {
 	ordinal                                     int
@@ -164,15 +209,12 @@ func (s DeliveryStore) admitDeliveryGroupAttempt(ctx context.Context, works []mo
 		return false, nil, err
 	}
 	defer tx.Rollback(ctx)
-	guards, err := deliveryGuardRows(ctx, tx, org, deliveryAdmissionBatchSQL, []any{org, ids, leases, window.Seconds()}, func(row pgx.CollectableRow) (deliveryAdmissionGuard, error) {
+	guards, err := publishedDeliveryGuardRows(ctx, tx, org, deliveryAdmissionBatchSQL, []any{org, ids, leases, window.Seconds()}, func(row pgx.CollectableRow) (deliveryAdmissionGuard, error) {
 		var g deliveryAdmissionGuard
 		err := row.Scan(&g.ordinal, &g.held, &g.state, &g.count, &g.destination, &g.eventID, &g.body, &g.corpusID, &g.kind, &g.enabled, &g.deleted, &g.withdrawn, &g.later.Corrected, &g.later.NoLongerMatches, &g.elapsed)
 		return g, err
 	})
 	if err != nil {
-		return false, nil, err
-	}
-	if err = requirePublishedDeliveries(ctx, tx, org, ids); err != nil {
 		return false, nil, err
 	}
 	if len(guards) != len(works) {
