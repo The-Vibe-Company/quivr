@@ -67,15 +67,15 @@ class Credential(Mapping[str, Any]):
     def redact_value(self, value: Any) -> Any:
         if isinstance(value, Credential):
             return REDACTED
-        if not self._secrets:
-            return value
         if isinstance(value, str):
-            return self.redact(value)
+            return self.redact(value) if self._redactor is not None else value
         if isinstance(value, Mapping):
+            redactor = self._redactor
             redacted = {}
             changed = type(value) is not dict
             for key, item in value.items():
-                safe_key = self.redact(str(key))
+                key_str = key if type(key) is str else str(key)
+                safe_key = self.redact(key_str) if redactor is not None else key_str
                 safe_item = self.redact_value(item)
                 if safe_key is not key or safe_item is not item:
                     changed = True
@@ -94,7 +94,8 @@ class Credential(Mapping[str, Any]):
             return redacted
         if value is None or isinstance(value, (bool, int, float)):
             return value
-        return self.redact(str(value))
+        text = str(value)
+        return self.redact(text) if self._redactor is not None else text
 
 
 class CredentialLogger(logging.Logger):
@@ -109,10 +110,6 @@ class CredentialLogger(logging.Logger):
     def handle(self, record: logging.LogRecord) -> None:
         credential = self._credential
         safe = copy.copy(record)
-        if not credential._secrets:
-            safe.invocation_id = self._invocation_id
-            self._destination.handle(safe)
-            return
         safe.msg = credential.redact(record.getMessage())
         safe.args = ()
         if record.exc_info:

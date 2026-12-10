@@ -2,6 +2,7 @@
 import logging
 import random
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -113,10 +114,38 @@ class RedactValueTest(unittest.TestCase):
                 self.assertIs(credential.redact_value(value), value)
 
     def test_keyless_values_are_returned_untouched(self):
-        for credential in (Credential(None), Credential({})):
+        for credential in (Credential(None), Credential({}), Credential({"pin": "123"})):
             for value in ("text", ["text"], ("text",), {"text": ("text",)}, 3, True, None):
                 with self.subTest(credential=credential._secrets, value=value):
                     self.assertIs(credential.redact_value(value), value)
+
+    def test_empty_secret_redactors_redact_nested_and_top_level_credentials(self):
+        secret_cred = Credential({"token": "secret-token"})
+        for credential in (Credential(None), Credential({}), Credential({"pin": "123"})):
+            with self.subTest(credential=credential._value):
+                self.assertEqual(credential.redact_value(secret_cred), REDACTED)
+
+                mapping = {"cred": secret_cred, "safe": "ok"}
+                self.assertEqual(credential.redact_value(mapping), {"cred": REDACTED, "safe": "ok"})
+                self.assertIs(mapping["cred"], secret_cred)
+
+                items = [secret_cred, 1]
+                self.assertEqual(credential.redact_value(items), [REDACTED, 1])
+                self.assertIs(items[0], secret_cred)
+
+                pair = (secret_cred, 2)
+                redacted_pair = credential.redact_value(pair)
+                self.assertEqual(redacted_pair, [REDACTED, 2])
+                self.assertIsInstance(redacted_pair, list)
+
+                deep = {"a": [{"b": (secret_cred, "ok")}]}
+                self.assertEqual(credential.redact_value(deep), {"a": [{"b": [REDACTED, "ok"]}]})
+
+                proxy = types.MappingProxyType({"cred": secret_cred})
+                self.assertEqual(credential.redact_value(proxy), {"cred": REDACTED})
+
+                self.assertEqual(credential.redact_value({1: "a"}), {"1": "a"})
+                self.assertEqual(credential.redact_value(b"raw"), "b'raw'")
 
     def test_scalar_and_non_json_values_match_the_old_contract(self):
         credential = Credential({"token": "secret-token"})
@@ -183,17 +212,61 @@ class CredentialLoggerTest(unittest.TestCase):
         self.assertEqual(record.args, original_args)
         self.assertEqual(record.nested, original_nested)
 
-    def test_keyless_handle_passes_formatted_fields_through(self):
+    def test_keyless_handle_normalizes_message_and_keeps_clean_fields(self):
         logger, destination = self.make_logger(Credential(None), "run-1")
         nested = ("safe", 1)
         record = self.record("count %s", (5,), {"nested": nested, "count": 3})
         logger.handle(record)
         safe = destination.records[0]
-        self.assertEqual(safe.msg, "count %s")
-        self.assertEqual(safe.args, (5,))
+        self.assertEqual(safe.msg, "count 5")
+        self.assertEqual(safe.args, ())
         self.assertIs(safe.nested, nested)
         self.assertEqual(safe.count, 3)
         self.assertEqual(safe.invocation_id, "run-1")
+        self.assertEqual(record.msg, "count %s")
+        self.assertEqual(record.args, (5,))
+
+    def test_empty_secret_logger_redacts_credentials_and_normalizes_record(self):
+        secret_cred = Credential({"token": "secret-token"})
+        for credential in (Credential(None), Credential({}), Credential({"pin": "123"})):
+            with self.subTest(credential=credential._value):
+                logger, destination = self.make_logger(credential, "run-1")
+                clean_tuple = ("safe", 3)
+                try:
+                    raise RuntimeError("boom")
+                except RuntimeError:
+                    record = self.record(
+                        "cred=%s count=%d",
+                        (secret_cred, 2),
+                        {
+                            "credential": secret_cred,
+                            "nested_dict": {"cred": secret_cred, "ok": "x"},
+                            "nested_list": [secret_cred, 1],
+                            "nested_tuple": (secret_cred, 2),
+                            "clean_tuple": clean_tuple,
+                            "count": 4,
+                        },
+                        exc_info=sys.exc_info(),
+                    )
+                original_msg, original_args, original_exc_info = record.msg, record.args, record.exc_info
+                logger.handle(record)
+                safe = destination.records[0]
+                self.assertEqual(safe.msg, f"cred={REDACTED} count=2")
+                self.assertEqual(safe.args, ())
+                self.assertIsNone(safe.exc_info)
+                self.assertIsNotNone(safe.exc_text)
+                self.assertIn("RuntimeError: boom", safe.exc_text)
+                self.assertEqual(safe.credential, REDACTED)
+                self.assertEqual(safe.nested_dict, {"cred": REDACTED, "ok": "x"})
+                self.assertEqual(safe.nested_list, [REDACTED, 1])
+                self.assertEqual(safe.nested_tuple, [REDACTED, 2])
+                self.assertIs(safe.clean_tuple, clean_tuple)
+                self.assertEqual(safe.count, 4)
+                self.assertEqual(safe.invocation_id, "run-1")
+                self.assertEqual(record.msg, original_msg)
+                self.assertEqual(record.args, original_args)
+                self.assertIs(record.exc_info, original_exc_info)
+                self.assertIs(record.credential, secret_cred)
 
     def test_keyed_clean_record_keeps_non_string_fields_untouched(self):
         logger, destination = self.make_logger(Credential({"token": "secret-token"}), "run-1")
