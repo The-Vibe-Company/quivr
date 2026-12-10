@@ -6,6 +6,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -69,6 +70,143 @@ class QueryEncoderAssetsTest(unittest.TestCase):
             asset = root / 'model' / 'config.json'
             self.assertEqual(asset.stat().st_mode & 0o777, 0o644)
             self.assertEqual(asset.read_bytes(), payload)
+
+    def test_cached_asset_is_hashed_exactly_once(self):
+        payload = b'cached config\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            asset = root / 'model' / 'config.json'
+            asset.parent.mkdir()
+            asset.write_bytes(payload)
+            asset.chmod(0o644)
+            lock = self.lock(root, {'config.json': {
+                'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload)}})
+            original = prepare_query_encoder._digest
+            hashed = []
+
+            def count(path):
+                hashed.append(path)
+                return original(path)
+
+            with patch.object(prepare_query_encoder, '_digest', side_effect=count), \
+                    patch.object(prepare_query_encoder.urllib.request, 'urlopen',
+                                 side_effect=AssertionError('cache hit downloaded')):
+                prepare_query_encoder.prepare(root / 'model', lock_path=lock)
+            self.assertEqual(hashed, [asset])
+
+    def test_downloaded_asset_is_not_rehashed_after_streaming(self):
+        payload = b'downloaded config\n'
+
+        class Response:
+            def __init__(self):
+                self.remaining = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read1(self, size):
+                chunk, self.remaining = self.remaining[:size], self.remaining[size:]
+                return chunk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            lock = self.lock(root, {'config.json': {
+                'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload)}})
+            with patch.object(prepare_query_encoder, '_digest',
+                              side_effect=AssertionError('downloaded asset rehashed')), \
+                    patch.object(prepare_query_encoder.urllib.request, 'urlopen',
+                                 return_value=Response()):
+                prepare_query_encoder.prepare(root / 'model', lock_path=lock)
+            self.assertEqual((root / 'model' / 'config.json').read_bytes(), payload)
+
+    def test_size_mismatch_rejects_before_hashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'config.json'
+            path.write_bytes(b'too long')
+            with patch.object(prepare_query_encoder, '_digest',
+                              side_effect=AssertionError('wrong-sized asset was hashed')):
+                with self.assertRaisesRegex(RuntimeError, 'size mismatch.*config.json'):
+                    prepare_query_encoder._verify_asset(
+                        path, {'sha256': 'a' * 64, 'size': 1}, 'config.json')
+
+    def test_missing_assets_download_concurrently(self):
+        payload = b'parallel payload\n'
+        names = ['a.bin', 'b.bin', 'c.bin']
+        barrier = threading.Barrier(len(names))
+
+        class Response:
+            def __init__(self):
+                self.remaining = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read1(self, size):
+                chunk, self.remaining = self.remaining[:size], self.remaining[size:]
+                return chunk
+
+        def urlopen(_url, timeout=None):
+            barrier.wait(timeout=3)
+            return Response()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            files = {name: {'sha256': hashlib.sha256(payload).hexdigest(),
+                            'size': len(payload)} for name in names}
+            lock = self.lock(root, files)
+            with patch.object(prepare_query_encoder.urllib.request, 'urlopen',
+                              side_effect=urlopen) as download:
+                prepare_query_encoder.prepare(root / 'model', lock_path=lock)
+            self.assertEqual(download.call_count, len(names))
+            for name in names:
+                self.assertEqual((root / 'model' / name).read_bytes(), payload)
+
+    def test_checksum_failure_propagates_without_leaving_partial_asset(self):
+        expected = b'expected config\n'
+        corrupted = b'X' * len(expected)
+
+        class Response:
+            def __init__(self, body):
+                self.remaining = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read1(self, size):
+                chunk, self.remaining = self.remaining[:size], self.remaining[size:]
+                return chunk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            lock = self.lock(root, {'config.json': {
+                'sha256': hashlib.sha256(expected).hexdigest(), 'size': len(expected)}})
+            with patch.object(prepare_query_encoder.urllib.request, 'urlopen',
+                              return_value=Response(corrupted)):
+                with self.assertRaisesRegex(RuntimeError, 'checksum mismatch.*config.json'):
+                    prepare_query_encoder.prepare(root / 'model', lock_path=lock)
+            asset = root / 'model' / 'config.json'
+            self.assertFalse(asset.exists())
+            self.assertEqual(list(asset.parent.glob('.config.json.*.partial')), [])
+
+    def test_file_digest_falls_back_when_hashlib_lacks_it(self):
+        payload = b'fallback payload'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'asset.bin'
+            path.write_bytes(payload)
+            with patch.object(prepare_query_encoder.hashlib, 'file_digest',
+                              side_effect=AttributeError):
+                actual, size = prepare_query_encoder._digest(path)
+            self.assertEqual(actual, hashlib.sha256(payload).hexdigest())
+            self.assertEqual(size, len(payload))
 
     def test_mirror_uses_original_revision_relative_model_path(self):
         payload = b'mirrored config\n'
