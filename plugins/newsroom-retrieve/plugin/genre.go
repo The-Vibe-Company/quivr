@@ -12,7 +12,16 @@ const (
 	genreShortLeadWordLimit = 40
 	maxGenrePhrases         = 200
 	maxGenrePhraseBytes     = 128
+	// genreTokenBufBytes and genreTokenBufWords size the stack scratch used to
+	// fold a title or lead head; longer inputs spill to the heap.
+	genreTokenBufBytes = 256
+	genreTokenBufWords = 32
 )
+
+// genrePhraseIndex maps the first folded token of every configured genre
+// phrase to the phrases (full token sequences) that start with it, so phrase
+// matching probes one map entry per word instead of scanning every phrase.
+type genrePhraseIndex map[string][][]string
 
 // genreFeatures holds the language-neutral structural listiness signals of a
 // text document, ported from the structural side of internal/signals/noise.go.
@@ -27,25 +36,45 @@ type genreFeatures struct {
 // extractGenreFeatures computes the structural features of (title, lead) plus
 // optional operator-configured phrase matches. It has no hardcoded phrases and
 // no language-specific branches.
-func extractGenreFeatures(title, lead string, phrases [][]string) genreFeatures {
+func extractGenreFeatures(title, lead string, phrases genrePhraseIndex) genreFeatures {
 	var f genreFeatures
-	seps := strings.Count(title, "|") + strings.Count(title, ";") + strings.Count(title, "•")
-	f.TitleSeparators = float64(min(seps, 3)) / 3.0
+	f.TitleSeparators = float64(genreTitleSeparators(title)) / 3.0
 	f.TimestampDensity = float64(min(genreClockMarkers(lead), 5)) / 5.0
 	f.BulletDensity = genreBulletDensity(lead)
 	if words := genreWordCount(lead); words > 0 && words < genreShortLeadWordLimit {
 		f.ShortLead = 1.0
 	}
 	if len(phrases) > 0 {
-		titleScore := genrePhraseScore(genreFoldTokens(title), phrases)
-		headTokens := genreFoldTokens(genreLeadHead(lead))
-		if len(headTokens) > genreLeadHeadMaxTokens {
-			headTokens = headTokens[:genreLeadHeadMaxTokens]
+		var bufArr [genreTokenBufBytes]byte
+		var endArr [genreTokenBufWords]int
+		buf, ends := genreAppendFoldTokens(bufArr[:0], endArr[:0], title, -1)
+		titleScore := genrePhraseScore(buf, ends, phrases)
+		leadScore := 0.0
+		if titleScore < 1 {
+			buf, ends = genreAppendFoldTokens(buf[:0], ends[:0], genreLeadHead(lead), genreLeadHeadMaxTokens)
+			leadScore = genrePhraseScore(buf, ends, phrases)
 		}
-		leadScore := genrePhraseScore(headTokens, phrases)
 		f.PhraseMatch = max(titleScore, leadScore)
 	}
 	return f
+}
+
+// genreTitleSeparators counts '|', ';' and '•' in title in a single pass,
+// capped at 3 (the feature saturates there).
+func genreTitleSeparators(title string) int {
+	n := 0
+	for i := 0; i < len(title) && n < 3; i++ {
+		switch title[i] {
+		case '|', ';':
+			n++
+		case 0xE2: // '•' is U+2022, encoded E2 80 A2.
+			if i+2 < len(title) && title[i+1] == 0x80 && title[i+2] == 0xA2 {
+				n++
+				i += 2
+			}
+		}
+	}
+	return n
 }
 
 // listinessScore combines structural features into a single listiness score in
@@ -60,16 +89,21 @@ func (f genreFeatures) listinessScore() float64 {
 }
 
 // compileGenrePhrases folds operator-supplied genre_phrases into token
-// sequences once per query.
-func compileGenrePhrases(raw []string) [][]string {
+// sequences once per query and indexes them by first token.
+func compileGenrePhrases(raw []string) genrePhraseIndex {
 	if len(raw) == 0 {
 		return nil
 	}
-	out := make([][]string, 0, len(raw))
+	var out genrePhraseIndex
 	for _, p := range raw {
-		if toks := genreFoldTokens(p); len(toks) > 0 {
-			out = append(out, toks)
+		toks := genreFoldTokens(p)
+		if len(toks) == 0 {
+			continue
 		}
+		if out == nil {
+			out = make(genrePhraseIndex, len(raw))
+		}
+		out[toks[0]] = append(out[toks[0]], toks)
 	}
 	return out
 }
@@ -108,7 +142,7 @@ func extractGenreTitleAndLead(b *recordBundle) (title, lead string) {
 
 // documentListiness returns the structural listiness in [0, 1] of b. Photos
 // always score 0 because the genre prior applies to text documents only.
-func documentListiness(b *recordBundle, phrases [][]string) float64 {
+func documentListiness(b *recordBundle, phrases genrePhraseIndex) float64 {
 	if b == nil || isPhotoBundle(b) {
 		return 0
 	}
@@ -192,23 +226,104 @@ func genreLeadHead(lead string) string {
 // genreFoldTokens splits s on non-alphanumeric separators and folds each token
 // with foldWord without removing stopwords or applying language-specific stems.
 func genreFoldTokens(s string) []string {
-	raw := strings.FieldsFunc(s, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
-	out := make([]string, 0, len(raw))
-	for _, tok := range raw {
-		if f := foldWord(tok); f != "" {
-			out = append(out, f)
-		}
+	buf, ends := genreAppendFoldTokens(nil, nil, s, -1)
+	if len(ends) == 0 {
+		return []string{}
+	}
+	all := string(buf)
+	out := make([]string, len(ends))
+	start := 0
+	for i, end := range ends {
+		out[i] = all[start:end]
+		start = end
 	}
 	return out
 }
 
+// genreAppendFoldTokens splits s on non-letter, non-digit runes, folds each
+// token with foldWord and appends the non-empty results to buf, recording
+// each token's end offset in ends (a token starts where the previous one
+// ends). Pure-ASCII tokens are lowercased in place without allocating. When
+// maxTokens >= 0 it stops after that many tokens.
+func genreAppendFoldTokens(buf []byte, ends []int, s string, maxTokens int) ([]byte, []int) {
+	for i := 0; i < len(s); {
+		if maxTokens >= 0 && len(ends) >= maxTokens {
+			break
+		}
+		// Skip separators.
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if !genreIsASCIIAlnum(c) {
+				i++
+				continue
+			}
+		} else if r, size := utf8.DecodeRuneInString(s[i:]); !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			i += size
+			continue
+		}
+		// Scan the token.
+		start, ascii := i, true
+		for i < len(s) {
+			c := s[i]
+			if c < utf8.RuneSelf {
+				if !genreIsASCIIAlnum(c) {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+				break
+			}
+			ascii = false
+			i += size
+		}
+		if ascii {
+			for j := start; j < i; j++ {
+				c := s[j]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				buf = append(buf, c)
+			}
+		} else {
+			f := foldWord(s[start:i])
+			if f == "" {
+				continue
+			}
+			buf = append(buf, f...)
+		}
+		ends = append(ends, len(buf))
+	}
+	return buf, ends
+}
+
+// genreASCIIAlnum marks the ASCII letters and digits, the only ASCII bytes
+// that unicode.IsLetter or unicode.IsDigit accept.
+var genreASCIIAlnum = func() (t [utf8.RuneSelf]bool) {
+	for c := range t {
+		t[c] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+	return t
+}()
+
+func genreIsASCIIAlnum(c byte) bool { return genreASCIIAlnum[c&0x7f] }
+
 func genreWordCount(s string) int {
 	n := 0
 	inWord := false
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+	for i := 0; i < len(s); {
+		var isWord bool
+		if c := s[i]; c < utf8.RuneSelf {
+			isWord = genreIsASCIIAlnum(c)
+			i++
+		} else {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			isWord = unicode.IsLetter(r) || unicode.IsDigit(r)
+			i += size
+		}
+		if isWord {
 			if !inWord {
 				n++
 				inWord = true
@@ -221,33 +336,37 @@ func genreWordCount(s string) int {
 }
 
 // genrePhraseScore returns 1 when a phrase starts within the first two words,
-// 0.5 when one starts later, and 0 when none matches.
-func genrePhraseScore(words []string, list [][]string) float64 {
-	first := -1
-	for _, p := range list {
-		if len(p) == 0 {
+// 0.5 when one starts later, and 0 when none matches. The words are the
+// folded tokens laid out in buf with end offsets ends (see
+// genreAppendFoldTokens).
+func genrePhraseScore(buf []byte, ends []int, idx genrePhraseIndex) float64 {
+	start := 0
+	for i, end := range ends {
+		cands, ok := idx[string(buf[start:end])]
+		start = end
+		if !ok {
 			continue
 		}
-		for i := 0; i+len(p) <= len(words) && (first < 0 || i < first); i++ {
-			if genreEqualWords(words[i:i+len(p)], p) {
-				first = i
-				break
+		for _, p := range cands {
+			if genrePhraseAt(buf, ends, i, p) {
+				if i <= 1 {
+					return 1
+				}
+				return 0.5
 			}
 		}
 	}
-	switch {
-	case first < 0:
-		return 0
-	case first <= 1:
-		return 1
-	default:
-		return 0.5
-	}
+	return 0
 }
 
-func genreEqualWords(a, b []string) bool {
-	for i := range a {
-		if a[i] != b[i] {
+// genrePhraseAt reports whether the tokens after word i match p[1:]; p[0]
+// already matched word i through the index.
+func genrePhraseAt(buf []byte, ends []int, i int, p []string) bool {
+	if i+len(p) > len(ends) {
+		return false
+	}
+	for j := 1; j < len(p); j++ {
+		if string(buf[ends[i+j-1]:ends[i+j]]) != p[j] {
 			return false
 		}
 	}
