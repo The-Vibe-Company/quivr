@@ -97,14 +97,15 @@ const CLOSING = [
 
 let engine: Engine;
 let asked: Array<Record<string, unknown>>;
-async function serve(page: Page, session: object = SERVED) {
+async function serve(page: Page, session: object = SERVED, text = ANSWER) {
   engine = await fakeEngine(page);
   asked = [];
   await page.route("**/demo/session", (route) => route.fulfill({ json: { corpus_id: "demo", name: "Espace démo", ...session } }));
   await page.route("**/demo/agent/stream", async (route) => {
     const body = route.request().postDataJSON();
     asked.push(body);
-    await route.fulfill({ status: 200, headers: SSE_HEADERS, body: sse([...OPENING(body.model, body.mode), ...CLOSING]) });
+    const closing = CLOSING.map((chunk) => (chunk.type === "text-delta" ? { ...chunk, delta: text } : chunk));
+    await route.fulfill({ status: 200, headers: SSE_HEADERS, body: sse([...OPENING(body.model, body.mode), ...closing]) });
   });
 }
 test.beforeEach(async ({ page }) => {
@@ -208,6 +209,23 @@ test("draws the observed research, the answer and only verified citations, witho
   await turn.getByRole("button", { name: /^Source 1 :/ }).first().hover();
   await expect(page.getByRole("tooltip")).toContainText(STORM_QUOTE);
   expect(remote).toEqual([]);
+});
+
+// What the harness publishes when item 2 of this answer loses its uncited first sentence
+// (agent/claims.ts): still item 2, on its own line, with its own citation.
+test("draws each cited list item as its own item with its own citation pill", async ({ page }) => {
+  await serve(page, SERVED, "1. Des grêlons ont frappé les vergers de la vallée [1]\n2. Le match du soir a été reporté [2]");
+  await page.goto("/?view=agent");
+  await ask(page, "Que s’est-il passé avec la grêle ?");
+  const items = answer(page).locator(".agent-markdown ol > li");
+  await expect(items).toHaveCount(2);
+  await expect(items.nth(0)).toContainText("Des grêlons ont frappé les vergers de la vallée");
+  await expect(items.nth(1)).toContainText("Le match du soir a été reporté");
+  // One pill in each, and the right one: the item's citation is not carried by its neighbour.
+  await expect(items.nth(0).getByRole("button", { name: /^Source \d :/ })).toHaveCount(1);
+  await expect(items.nth(0).getByRole("button", { name: /^Source 1 :/ })).toHaveCount(1);
+  await expect(items.nth(1).getByRole("button", { name: /^Source \d :/ })).toHaveCount(1);
+  await expect(items.nth(1).getByRole("button", { name: /^Source 2 :/ })).toHaveCount(1);
 });
 
 test("streams the research live and stops it on request", async ({ page }) => {

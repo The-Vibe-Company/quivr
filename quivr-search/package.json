@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && node perf/bundle-budget.mjs",
+    "build": "tsc -b && vite build && node perf/bundle-budget.mjs && node agent/build.mjs",
+    "build:agent": "node agent/build.mjs",
+    "agent:stub": "node agent/stub/serve.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "start": "node server.mjs",
@@ -17,6 +19,7 @@
   },
   "dependencies": {
     "@ai-sdk/mcp": "^1.0.110",
+    "@ai-sdk/openai": "^3.0.148",
     "@ai-sdk/openai-compatible": "^2.0.96",
     "@ai-sdk/react": "^3.0.348",
     "@phosphor-icons/react": "^2.1.10",

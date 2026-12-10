@@ -1,7 +1,8 @@
 """Check that the Railway images copy every file their programs need.
 
 Core: the build stage must copy every Go package ./cmd/quivr imports.
-Web: the runtime stage must copy every module quivr-search/server.mjs imports.
+Web: the runtime stage must copy every module quivr-search/server.mjs imports, and the
+server bundle it loads (dist-server/) must be built from sources the build stage copies.
 TEI: the stage that copies scripts/prepare_embeddings.py must copy every
 repository module the script imports.
 
@@ -34,6 +35,9 @@ DOCKERFILE = ROOT / 'deploy' / 'railway' / 'core.Dockerfile'
 ENGINE_DOCKERFILE = ROOT / 'deploy' / 'images' / 'quivr.Dockerfile'
 WEB_DOCKERFILE = ROOT / 'deploy' / 'railway' / 'web.Dockerfile'
 WEB_ENTRY = 'quivr-search/server.mjs'
+BUNDLE_DIR = 'dist-server'
+BUNDLE_ENTRY = 'agent/index.ts'
+BUNDLE_SCRIPT = 'agent/build.mjs'
 TEI_DOCKERFILE = ROOT / 'deploy' / 'railway' / 'tei.Dockerfile'
 TEI_ENTRY = 'scripts/prepare_embeddings.py'
 IMPORT = re.compile(r"""(?:from\s+|import\s*\(\s*|import\s+)['"](\.{1,2}/[^'"]+)['"]""")
@@ -288,9 +292,8 @@ def copied(path, sources):
     return any(fnmatch.fnmatch(path, s) or path.startswith(s.rstrip('/') + '/') for s in sources)
 
 
-def check_web(root, dockerfile, entry=WEB_ENTRY):
-    """Return the failure text when a module the web server imports is not copied, or None."""
-    sources = runtime_stage_sources(dockerfile.read_text())
+def missing_imports(root, entry, sources):
+    """Return the files reachable from entry through relative imports that no COPY source brings in."""
     seen, todo, missing = set(), [entry], []
     while todo:
         path = todo.pop()
@@ -304,10 +307,59 @@ def check_web(root, dockerfile, entry=WEB_ENTRY):
             target = os.path.normpath(target)
             if (root / target).is_file():
                 todo.append(target)
+    return missing
+
+
+def runtime_stage_copies_from(text, stage):
+    """Return the sources the last stage copies with ``--from=<stage>``."""
+    sources = []
+    for words in instructions(text):
+        if words[0].upper() == 'FROM':
+            sources = []
+        elif words[0].upper() == 'COPY' and f'--from={stage}' in words[1:]:
+            sources += [w for w in words[1:] if not w.startswith('--')][:-1]
+    return sources
+
+
+def check_web_bundle(root, dockerfile, entry=WEB_ENTRY):
+    """Return the failure text when the server bundle the web server imports cannot be built or shipped, or None.
+
+    The research agent is bundled during ``npm run build`` into dist-server/agent.mjs, and server.mjs
+    imports that file. The build stage must copy every file the bundle is built from, and the runtime
+    stage must copy the result: the runtime image has no node_modules to fall back on.
+    """
+    web = pathlib.PurePosixPath(entry).parent
+    bundled = [spec for spec in IMPORT.findall((root / entry).read_text())
+               if os.path.normpath(spec).split(os.sep)[0] == BUNDLE_DIR]
+    if not bundled:
+        return None
+    text = dockerfile.read_text()
+    build_sources = [source for source, _ in (stage_copies(text, 'build') or [])]
+    bundle_entry = (web / BUNDLE_ENTRY).as_posix()
+    missing = missing_imports(root, bundle_entry, build_sources)
+    build_script = (web / BUNDLE_SCRIPT).as_posix()
+    if not copied(build_script, build_sources):
+        missing.append(build_script)
+    if missing:
+        return (f'{dockerfile.name}: the build stage does not copy {", ".join(sorted(missing))}, '
+                f'which the server bundle ({bundle_entry}) is built from.\n'
+                f'Fix: COPY {web / "agent"} into the build stage.')
+    shipped = runtime_stage_copies_from(text, 'build')
+    if not any(source.rstrip('/').split('/')[-1] == BUNDLE_DIR for source in shipped):
+        return (f'{dockerfile.name}: the runtime stage does not copy the server bundle {BUNDLE_DIR}/, '
+                f'which {entry} imports.\n'
+                f'Fix: COPY --from=build /app/{BUNDLE_DIR} ./{BUNDLE_DIR} in the runtime stage.')
+    return None
+
+
+def check_web(root, dockerfile, entry=WEB_ENTRY):
+    """Return the failure text when a module the web server imports is not copied, or None."""
+    sources = runtime_stage_sources(dockerfile.read_text())
+    missing = missing_imports(root, entry, sources)
     if missing:
         return (f'{dockerfile.name}: the runtime stage does not copy {", ".join(sorted(missing))}, '
                 f'which {entry} imports.\nFix: COPY every server module into the runtime stage.')
-    return None
+    return check_web_bundle(root, dockerfile, entry)
 
 
 def python_imports(root, path):
