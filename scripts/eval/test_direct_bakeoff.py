@@ -59,7 +59,67 @@ class Retrieval(unittest.TestCase):
         self.assertEqual(ranking, {'q': doc_ids[:3]})
 
 
+class _FakeKeepAliveResponse:
+    def __init__(self):
+        self.will_close = False
+        self.fp = None
+        self.status = 200
+        self.reason = 'OK'
+
+    def read(self, *args):
+        return b'{}'
+
+    def close(self):
+        pass
+
+
+class _FakeKeepAliveConnection:
+    def __init__(self, host, timeout=None, **kwargs):
+        self.host = host
+        self.timeout = timeout
+        self.sock = None
+        self.closed = False
+        self.tunnel_calls = []
+        self.requests = 0
+
+    def set_debuglevel(self, level):
+        pass
+
+    def set_tunnel(self, host, headers=None):
+        if self.sock is not None:
+            raise RuntimeError("Can't set up tunnel for established connection")
+        self.tunnel_calls.append((host, dict(headers or {})))
+
+    def request(self, method, selector, data, headers, encode_chunked=False):
+        self.requests += 1
+        self.sock = object()
+
+    def getresponse(self):
+        return _FakeKeepAliveResponse()
+
+    def close(self):
+        self.closed = True
+        self.sock = None
+
+
 class Providers(unittest.TestCase):
+    @staticmethod
+    def _tunnel_request(tunnel=None, authorization=None):
+        request = urllib.request.Request('http://origin.example/embeddings', data=b'{}', method='POST')
+        request.timeout = 2
+        request._tunnel_host = tunnel
+        if authorization is not None:
+            request.add_unredirected_header('Proxy-Authorization', authorization)
+        return request
+
+    @staticmethod
+    def _connection_factory(connections):
+        def factory(*args, **kwargs):
+            connection = _FakeKeepAliveConnection(*args, **kwargs)
+            connections.append(connection)
+            return connection
+        return factory
+
     def test_concurrent_reads_count_only_their_own_http_time(self):
         # Own the HTTP timing boundary: overlapping reads must not subtract
         # another request's duration from excluded admission time.
@@ -121,6 +181,94 @@ class Providers(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_keep_alive_tunnel_connection_is_reused_without_resetting_tunnel(self):
+        handler = bakeoff._KeepAliveHTTP()
+        connections = []
+        factory = self._connection_factory(connections)
+        for _ in range(3):
+            response = handler.do_open(factory, self._tunnel_request('proxy.example:8080', 'Bearer token'))
+            self.assertEqual(response.read(), b'{}')
+            response.close()
+        self.assertEqual(len(connections), 1)
+        self.assertEqual(connections[0].requests, 3)
+        self.assertEqual(connections[0].tunnel_calls,
+                         [('proxy.example:8080', {'Proxy-Authorization': 'Bearer token'})])
+        self.assertIs(handler._local.connection[1], connections[0])
+
+    def test_keep_alive_tunnel_key_includes_host_and_proxy_authorization(self):
+        handler = bakeoff._KeepAliveHTTP()
+        connections = []
+        factory = self._connection_factory(connections)
+        cases = [('proxy-a.example:8080', 'Bearer alpha'),
+                 ('proxy-b.example:8080', 'Bearer alpha'),
+                 ('proxy-b.example:8080', 'Bearer beta')]
+        for tunnel, authorization in cases:
+            response = handler.do_open(factory, self._tunnel_request(tunnel, authorization))
+            response.read()
+            response.close()
+        self.assertEqual(len(connections), 3)
+        self.assertTrue(connections[0].closed)
+        self.assertTrue(connections[1].closed)
+        self.assertFalse(connections[2].closed)
+        self.assertEqual([connection.tunnel_calls for connection in connections], [
+            [('proxy-a.example:8080', {'Proxy-Authorization': 'Bearer alpha'})],
+            [('proxy-b.example:8080', {'Proxy-Authorization': 'Bearer alpha'})],
+            [('proxy-b.example:8080', {'Proxy-Authorization': 'Bearer beta'})],
+        ])
+        self.assertIs(handler._local.connection[1], connections[2])
+
+    def test_request_error_detaches_and_closes_connection(self):
+        handler = bakeoff._KeepAliveHTTP()
+        request = self._tunnel_request('proxy.example:8080', 'Bearer token')
+
+        connections = []
+        class FailingConnection(_FakeKeepAliveConnection):
+            def request(self, *args, **kwargs):
+                raise OSError('transport failed')
+
+        def failing_factory(*args, **kwargs):
+            connection = FailingConnection(*args, **kwargs)
+            connections.append(connection)
+            return connection
+
+        with self.assertRaises(urllib.error.URLError):
+            handler.do_open(failing_factory, request)
+        self.assertIsNone(handler._local.connection)
+        self.assertTrue(connections[0].closed)
+
+        connections.clear()
+        factory = self._connection_factory(connections)
+        response = handler.do_open(factory, request)
+        response.read()
+        response.close()
+        cached = connections[0]
+        self.assertIs(handler._local.connection[1], cached)
+
+        def fail_getresponse():
+            raise ConnectionResetError('reset')
+
+        cached.getresponse = fail_getresponse
+        with self.assertRaises(ConnectionResetError):
+            handler.do_open(factory, request)
+        self.assertIsNone(handler._local.connection)
+        self.assertTrue(cached.closed)
+
+    def test_configured_openai_rejects_boolean_embedding_elements(self):
+        config = {'format': 'openai', 'auth': 'none', 'base_url': 'http://127.0.0.1:8080/v1',
+                  'model': 'example/model', 'dimensions': 2, 'send_dimensions': False}
+        client = bakeoff.OpenAI(config, embeddings.Budget(1000, 1), 'scifact', 'candidate')
+        for embedding in ([True, 1.0], [1.0, False], [0, True]):
+            with self.subTest(embedding=embedding):
+                response = {'data': [{'index': 0, 'embedding': embedding}],
+                            'usage': {'prompt_tokens': 1}}
+                with mock.patch.object(client.opener, 'open',
+                                       return_value=io.BytesIO(json.dumps(response).encode())):
+                    with self.assertRaisesRegex(RuntimeError, 'invalid self-hosted embeddings response'):
+                        client.embed(['a'], 'document')
+        valid = {'data': [{'index': 0, 'embedding': [1, 2]}], 'usage': {'prompt_tokens': 1}}
+        with mock.patch.object(client.opener, 'open', return_value=io.BytesIO(json.dumps(valid).encode())):
+            self.assertEqual(client.embed(['a'], 'document'), [[1, 2]])
 
     def test_post_serializes_request_once_across_retries(self):
         client = bakeoff.Hosted('https://example.com', 'fixture-key', embeddings.Budget(1000, 1), 'tiny')
