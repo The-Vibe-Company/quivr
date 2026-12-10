@@ -39,6 +39,8 @@ export const COMMON_FIELDS = [
   source_pointer: `/extensions/quivr.metadata/data/${name}`,
 }));
 
+const commonFieldsByName = new Map(COMMON_FIELDS.map((field) => [field.name, field]));
+
 const PAGE = 25;
 // A search shows its best documents, this many hits at most.
 const SEARCH_LIMIT = 50;
@@ -54,8 +56,10 @@ const FACET_CONCURRENCY = 3;
 // The engine counts at most this many fields per request.
 const FACET_FIELDS = 16;
 const MAX_FACET_CACHE = 128;
-const FACET_FRESH_MS = 20_000;
-const FACET_STALE_MS = FACET_FRESH_MS + 120_000;
+const FACET_FRESH_MS = 60_000;
+const FACET_APPROX_FRESH_MS = 20_000;
+const FACET_STALE_MS = 15 * 60_000;
+const DEFAULT_FACET_FIELDS = ["metadata.language", "metadata.subjects", "metadata.country"];
 // Short-lived search result cache (bounded LRU) for repeated queries.
 export const MAX_SEARCH_CACHE = 64;
 export const SEARCH_CACHE_TTL_MS = 15_000;
@@ -2418,6 +2422,84 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     return `event: ${event}\ndata: ${JSON.stringify(page)}\n\n`;
   }
 
+  /**
+   * GET /demo/explore/facets: fields and their bucket counts. Fast reads
+   * may use engine snapshots or samples, and share a bounded SWR cache.
+   */
+  async function facets(params, signal, { waitForRefresh = false } = {}) {
+    signal?.throwIfAborted();
+    const ids = await raceAbort(picked(params), signal);
+    signal?.throwIfAborted();
+    const predicates = predicatesOf(params.get("metadata"));
+    const modality = modalityOf(params.get("modality"));
+    const accuracy = params.get("accuracy") || defaultAccuracy;
+    if (!["exact", "fast"].includes(accuracy)) throw failure(422, "Cette précision de comptage n’est pas valide.");
+    const field = params.get("field");
+    const multiple = params.get("fields");
+    const names = multiple === null ? (field ? [field] : []) : multiple.split(",");
+    if ((multiple !== null && (params.has("field") || params.getAll("fields").length > 1)) ||
+        names.length > FACET_FIELDS || new Set(names).size !== names.length ||
+        names.some((name) => !FIELD.test(name)))
+      throw failure(422, "Ce filtre n’est pas valide.");
+    const timeline = !names.length || names.includes(TIMELINE_FIELD)
+      ? { field: TIMELINE_FIELD, window: windowOf(params.get("window")) }
+      : undefined;
+    const read = async (sharedSignal) => {
+      let fields = names.map((name) => commonFieldsByName.get(name));
+      // A single corpus can override the type of a common field. The corpus
+      // lookup uses its cached schema when available.
+      if (ids.length === 1 || !names.length || fields.some((spec) => !spec)) {
+        const infos = await Promise.all(ids.map((id) => corpus(id, sharedSignal)));
+        fields = [...COMMON_FIELDS, ...(ids.length === 1 ? infos[0].own : [])];
+        if (names.length) {
+          const byName = new Map(fields.map((spec) => [spec.name, spec]));
+          fields = names.map((name) => byName.get(name));
+          if (fields.some((spec) => !spec)) throw failure(422, "Ce filtre n’est pas valide.");
+        }
+      }
+      return countFacets({
+        count: (body) => count(body, sharedSignal, modality),
+        ids,
+        fields,
+        predicates,
+        accuracy,
+        timeline,
+      });
+    };
+    if (accuracy === "exact") return read(signal);
+
+    // The same set of fields shares a count, even when callers display it
+    // in a different order.
+    const ordered = (value) => {
+      if (!names.length || value.fields.every((field, i) => field.field === names[i])) return value;
+      const byName = new Map(value.fields.map((field) => [field.field, field]));
+      return { ...value, fields: names.map((name) => byName.get(name)) };
+    };
+    const key = JSON.stringify([ids.toSorted(), modality, names.toSorted(), predicates, timeline]);
+    const cached = facetCache.get(key);
+    const age = cached ? Date.now() - cached.at : Infinity;
+    const usable = age < FACET_STALE_MS;
+    if (usable) {
+      facetCache.delete(key);
+      facetCache.set(key, cached);
+      const freshMs = cached.value.approximate ? FACET_APPROX_FRESH_MS : FACET_FRESH_MS;
+      if (age < freshMs) return ordered(cached.value);
+    }
+    const refresh = (waiter) => coalesce(facetsInFlight, key, waiter, FACET_TIMEOUT_MS, async (sharedSignal) => {
+      const value = await read(sharedSignal);
+      sharedSignal.throwIfAborted();
+      facetCache.delete(key);
+      facetCache.set(key, { at: Date.now(), value, ids });
+      if (facetCache.size > MAX_FACET_CACHE) facetCache.delete(facetCache.keys().next().value);
+      return value;
+    }, FACET_TIMEOUT_MS);
+    if (usable && !waitForRefresh) {
+      if (!facetsInFlight.has(key)) refresh().catch(() => {});
+      return ordered(cached.value);
+    }
+    return ordered(await refresh(signal));
+  }
+
   return {
     /** GET /demo/corpora: the corpora the demo reads and their fields. */
     async corpora({ fresh = false, waitForCounts = false } = {}) {
@@ -2682,73 +2764,13 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         if (corporaController && !corporaSettled) corporaController.abort();
       }
     },
-    /**
-     * GET /demo/explore/facets: each field's values and how many documents
-     * have them, or one field's (?field=). ?accuracy=fast lets the engine
-     * answer from its stored counts or a sample; without it the counts are
-     * exact, unless the deployment sets its default to fast. ?modality=
-     * scopes the counts like the list of that mode (Textes counts texts only).
-     */
-    async facets(params, signal) {
-      const ids = await picked(params);
-      const predicates = predicatesOf(params.get("metadata"));
-      const modality = modalityOf(params.get("modality"));
-      const accuracy = params.get("accuracy") || defaultAccuracy;
-      if (!["exact", "fast"].includes(accuracy)) throw failure(422, "Cette précision de comptage n’est pas valide.");
-      const field = params.get("field");
-      const multiple = params.get("fields");
-      const names = multiple === null ? (field ? [field] : []) : multiple.split(",");
-      if ((multiple !== null && (params.has("field") || params.getAll("fields").length > 1)) ||
-          names.length > FACET_FIELDS || new Set(names).size !== names.length ||
-          names.some((name) => !FIELD.test(name)))
-        throw failure(422, "Ce filtre n’est pas valide.");
-      const timeline = !names.length || names.includes(TIMELINE_FIELD)
-        ? { field: TIMELINE_FIELD, window: windowOf(params.get("window")) }
-        : undefined;
-      const read = async (sharedSignal) => {
-        const infos = await Promise.all(ids.map((id) => corpus(id, sharedSignal)));
-        let fields = [...COMMON_FIELDS, ...(ids.length === 1 ? infos[0].own : [])];
-        if (names.length) {
-          const byName = new Map(fields.map((spec) => [spec.name, spec]));
-          fields = names.map((name) => byName.get(name));
-          if (fields.some((spec) => !spec)) throw failure(422, "Ce filtre n’est pas valide.");
-        }
-        return countFacets({
-          count: (body) => count(body, sharedSignal, modality),
-          ids,
-          fields,
-          predicates,
-          accuracy,
-          timeline,
-        });
-      };
-      if (accuracy === "exact") return read(signal);
-      signal?.throwIfAborted();
-      const key = JSON.stringify([ids, modality, names, predicates, timeline]);
-      const cached = facetCache.get(key);
-      const age = cached ? Date.now() - cached.at : Infinity;
-      if (cached && age < FACET_STALE_MS) {
-        facetCache.delete(key);
-        facetCache.set(key, cached);
-        if (age < FACET_FRESH_MS) return cached.value;
-      }
-      const refresh = (waiter) => coalesce(facetsInFlight, key, waiter, FACET_TIMEOUT_MS, async (sharedSignal) => {
-        const value = await read(sharedSignal);
-        // An unfiltered sample is provisional while the engine builds its
-        // snapshot. Let the browser's follow-up check see it as soon as it lands.
-        sharedSignal.throwIfAborted();
-        if (!(value.approximate && !predicates.length && !timeline?.window)) {
-          facetCache.delete(key);
-          facetCache.set(key, { at: Date.now(), value, ids });
-          if (facetCache.size > MAX_FACET_CACHE) facetCache.delete(facetCache.keys().next().value);
-        }
-        return value;
-      }, FACET_TIMEOUT_MS);
-      if (cached && age < FACET_STALE_MS) {
-        if (!facetsInFlight.has(key)) refresh().catch(() => {});
-        return cached.value;
-      }
-      return refresh(signal);
+    facets,
+    warmDefaultFacets(signal) {
+      return facets(new URLSearchParams({
+        corpora: ALL_CORPORA,
+        fields: DEFAULT_FACET_FIELDS.join(","),
+        accuracy: "fast",
+      }), signal, { waitForRefresh: true });
     },
     /** Invalidate scope-dependent Explorer caches. */
     dropCorpora(ids) {

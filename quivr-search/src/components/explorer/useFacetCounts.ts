@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { browserFacetCache, clearFacetCache, type CachedFacet } from "../../lib/facetCache.ts";
 import { APIError } from "../../lib/search.ts";
 import { fetchFacets, TIMELINE_FIELD, type Facets, type MetadataFilter, type Modality, type Range } from "../../lib/explore.ts";
 
@@ -8,7 +9,8 @@ const FAST_BATCH_SIZE = 3;
 // Filter values per corpus set change slowly: keep them for the session's
 // working time, bounded. The timeline's counts follow every filter and expire sooner.
 const CACHE_KEYS = 200;
-const OPTIONS_FRESH_MS = 30 * 60_000;
+// Leave room for the BFF's 15-minute stale window within a 32-minute budget.
+const OPTIONS_FRESH_MS = 17 * 60_000;
 const TIMELINE_FRESH_MS = 20_000;
 // How often the age of the timeline's stored counts is read again.
 const AGE_TICK_MS = 30000;
@@ -81,11 +83,6 @@ export function scopeOf(
   };
 }
 
-interface Cached {
-  at: number;
-  data: Facets;
-}
-
 /** Where the engine's reads go; a test supplies its own deterministic reader. */
 export type FetchFacets = typeof fetchFacets;
 
@@ -114,7 +111,7 @@ export interface FacetCountsEngineOptions {
  * engine, and resumes the queue when the search settles.
  */
 export class FacetCountsEngine {
-  cache = new Map<string, Cached>();
+  cache: Map<string, CachedFacet>;
   errors = new Map<string, string>();
   // Requests under way, by scope key, and the reads waiting for a slot. A
   // batch maps each of its fields to its one controller: `running` holds the
@@ -138,6 +135,7 @@ export class FacetCountsEngine {
 
   constructor(options: FacetCountsEngineOptions = {}) {
     this.read = options.read || fetchFacets;
+    this.cache = this.read === fetchFacets ? browserFacetCache : new Map();
     this.now = options.now || Date.now;
     this.onChange = options.onChange || (() => {});
     this.onUnauthorized = options.onUnauthorized || (() => {});
@@ -246,7 +244,8 @@ export class FacetCountsEngine {
 
   pump() {
     this.cancelSettle();
-    if (this.disposed || !this.enabled || this.paused) return;
+    if (this.disposed || !this.enabled || this.paused ||
+        (this.read === fetchFacets && this.cache !== browserFacetCache)) return;
     while (this.running.size < AT_ONCE && this.queue.length) {
       const first = this.queue.shift()!;
       const batch = [first];
@@ -267,7 +266,8 @@ export class FacetCountsEngine {
           : this.read(first.corpora, [], undefined, { fields: batch.map((s) => s.field), accuracy: "fast" }, controller.signal);
       read
         .then((data) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted ||
+              (this.read === fetchFacets && this.cache !== browserFacetCache)) return;
           for (const s of batch) {
             const value = batch.length === 1 ? data : { ...data, fields: data.fields.filter((f) => f.field === s.field) };
             this.cache.delete(s.key);
@@ -281,19 +281,17 @@ export class FacetCountsEngine {
           }
         })
         .catch((e) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted ||
+              (this.read === fetchFacets && this.cache !== browserFacetCache)) return;
           if (e instanceof APIError && e.status === 401) {
             // Signed out: every read stops and nothing read stays.
-            for (const c of this.running) c.abort();
-            this.inflight.clear();
-            this.running.clear();
-            this.queue = [];
-            this.cache.clear();
+            this.stop();
+            if (this.read === fetchFacets) clearFacetCache();
+            else this.cache.clear();
             this.errors.clear();
             this.shown.clear();
-            this.cancelSettle();
-            this.onChange();
             this.onUnauthorized();
+            this.onChange();
             return;
           }
           const message = e instanceof APIError ? e.message : "Les filtres ne s’affichent pas.";
@@ -329,12 +327,12 @@ export class FacetCountsEngine {
     return out;
   }
 
-  /** Stops every read and timer the view owns; stored values go with it. */
+  /** Stops every read and timer, and releases values owned by this engine. */
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
     this.stop();
-    this.cache.clear();
+    if (this.read !== fetchFacets) this.cache.clear();
     this.errors.clear();
     this.shown.clear();
   }
@@ -391,15 +389,10 @@ export function useFacetCounts({
     [corporaKey, fieldsKey, timelineKey, ownPeriods],
   );
 
-  const engine = useRef<FacetCountsEngine | null>(null);
-  if (!engine.current) {
-    engine.current = new FacetCountsEngine({
-      onChange: bump,
-      onUnauthorized: () => unauthorized.current(),
-      settleMs,
-    });
-  }
-  const store = engine.current;
+  const store = useMemo(() => new FacetCountsEngine({
+    onChange: bump,
+    onUnauthorized: () => unauthorized.current(),
+  }), [bump, browserFacetCache]);
 
   useEffect(() => {
     store.setSettleMs(settleMs);

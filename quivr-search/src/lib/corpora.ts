@@ -42,8 +42,15 @@ export const COMMON_TYPES: [string, FieldType][] = [
   ["metadata.place", "string_array"],
 ];
 
-export const fetchCorpora = (signal?: AbortSignal, waitForCounts = false) =>
-  request<{ items: Corpus[]; counts_refreshing?: boolean }>(waitForCounts ? "/demo/corpora?counts=wait" : "/demo/corpora", undefined, signal, "GET", waitForCounts ? 40_000 : 20_000);
+export const fetchCorpora = (signal?: AbortSignal, { fresh = false, waitForCounts = false } = {}) => {
+  const params = new URLSearchParams();
+  if (fresh) params.set("fresh", "1");
+  if (waitForCounts) params.set("counts", "wait");
+  const path = params.size ? `/demo/corpora?${params}` : "/demo/corpora";
+  return request<{ items: Corpus[]; counts_refreshing?: boolean }>(
+    path, undefined, signal, "GET", waitForCounts ? 40_000 : 20_000,
+  );
+};
 
 const COMMON_LABELS: Record<string, string> = {
   "metadata.language": "Langue",

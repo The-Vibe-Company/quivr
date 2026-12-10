@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { once } from "node:events";
 import { createMixedFakeCore, startDemoServer } from "./demo-tester-army-fixture.mjs";
 
-test("text filters recover from a proxy error, list values without counts and never recount", async ({ page }) => {
+test("text categories survive tab switches and clear after corpus removal or sign-out", async ({ page }) => {
   const core = createMixedFakeCore();
   let demo: Awaited<ReturnType<typeof startDemoServer>> | undefined;
   try {
@@ -12,6 +12,8 @@ test("text filters recover from a proxy error, list values without counts and ne
     if (!address || typeof address === "string") throw new Error("Expected TCP port");
     demo = await startDemoServer(address.port, "");
     const requests: { corpora: string | null; modality: string | null; accuracy: string | null; fields: string[] }[] = [];
+    let signedOut = false;
+    let signedBackIn = false;
     await page.clock.install();
     await page.route("**/demo/explore/facets?*", async (route) => {
       const params = new URL(route.request().url()).searchParams;
@@ -21,8 +23,14 @@ test("text filters recover from a proxy error, list values without counts and ne
         await route.fulfill({ status: 502, contentType: "text/html", body: "<p>Bad gateway</p>" });
         return;
       }
-      // Estimated values once read the old way queued exact recounts; they must not now.
-      const value = params.get("corpora") === "archive" ? "presse" : "archive";
+      if (signedOut) {
+        await route.fulfill({ status: 401, json: { message: "Session terminée." } });
+        return;
+      }
+      // Estimated sidebar values stay available for the session.
+      const value = signedBackIn ? "revue"
+        : core.state.archivedCorpus ? "bulletin"
+        : params.get("corpora") === "archive" ? "presse" : "archive";
       await route.fulfill({ json: {
         approximate: true,
         as_of: new Date(Date.now() - 3 * 60000).toISOString(),
@@ -59,6 +67,36 @@ test("text filters recover from a proxy error, list values without counts and ne
     await corpora.getByRole("button", { name: /^Tous/ }).click();
     await expect(values.filter({ hasText: /^archive$/ })).toHaveCount(3);
     expect(requests).toHaveLength(settled + 1);
+
+    const tabs = page.getByRole("navigation", { name: "Sections" });
+    await tabs.getByRole("link", { name: "Sources" }).click();
+    await expect(column).toHaveCount(0);
+    await tabs.getByRole("link", { name: "Explorer" }).click();
+    await expect(values.filter({ hasText: /^archive$/ })).toHaveCount(3);
+    await expect(column.locator(".facet[aria-busy=true]")).toHaveCount(0);
+    expect(requests).toHaveLength(settled + 1);
+
+    await tabs.getByRole("link", { name: "Sources" }).click();
+    await expect(column).toHaveCount(0);
+    core.state.archivedCorpus = "archive";
+    await tabs.getByRole("link", { name: "Explorer" }).click();
+    await expect(corpora.getByRole("button", { name: /^Archive presse/ })).toHaveCount(0);
+    await expect(values.filter({ hasText: /^bulletin$/ })).toHaveCount(3);
+    expect(requests).toHaveLength(settled + 2);
+
+    signedOut = true;
+    await column.getByText("Autres champs", { exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Votre espace de démo." })).toBeVisible();
+    const beforeLogin = requests.length;
+
+    signedOut = false;
+    signedBackIn = true;
+    await page.getByLabel("Mot de passe").fill("fixture-password");
+    await page.getByRole("button", { name: "Ouvrir la démo" }).click();
+    await expect(values.filter({ hasText: /^revue$/ })).toHaveCount(3);
+    expect(requests.slice(beforeLogin)).toEqual([{
+      corpora: "*", modality: null, accuracy: "fast", fields: ["metadata.language", "metadata.subjects", "metadata.country"],
+    }]);
   } finally {
     try {
       await demo?.close();

@@ -272,6 +272,7 @@ async function start(t, env = {}) {
       ...process.env,
       HOST: "127.0.0.1",
       PORT: "0",
+      QUIVR_DEMO_WARM_FACETS: "false",
       DEMO_PASSWORD: "",
       QUIVR_API_URL: `http://127.0.0.1:${core.server.address().port}`,
       QUIVR_API_KEY: KEY,

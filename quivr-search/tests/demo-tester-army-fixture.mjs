@@ -49,6 +49,7 @@ export function createMixedFakeCore() {
   const iso = (msAgo) => new Date(now - msAgo).toISOString();
   const state = {
     failConnectors: false,
+    archivedCorpus: "",
     failExploreImages: false,
   };
 
@@ -259,7 +260,7 @@ export function createMixedFakeCore() {
       return json(res, 201, corpora[0]);
     }
     if (path === "/v0/corpora" && req.method === "GET") {
-      return json(res, 200, { items: corpora });
+      return json(res, 200, { items: corpora.filter((corpus) => corpus.corpus_id !== state.archivedCorpus) });
     }
     const corpusMatch = path.match(/^\/v0\/corpora\/([\w-]+)$/);
     if (corpusMatch && req.method === "GET") {
@@ -536,6 +537,7 @@ export async function startDemoServer(corePort, password) {
       QUIVR_API_URL: `http://127.0.0.1:${corePort}`,
       QUIVR_API_KEY: "test-core-key",
       QUIVR_DEMO_CORPORA: "archive,photos",
+      QUIVR_DEMO_WARM_FACETS: "false",
       DEMO_PASSWORD: password,
     },
     stdio: ["ignore", "pipe", "pipe"],
