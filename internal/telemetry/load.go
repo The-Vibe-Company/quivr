@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sort"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,10 +18,33 @@ import (
 
 var httpMethods = [...]string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "OTHER"}
 
+var statusClasses = [6]string{
+	1: "1xx",
+	2: "2xx",
+	3: "3xx",
+	4: "4xx",
+	5: "5xx",
+}
+
+func noopFinish(int, time.Duration) {}
+
+type durationTarget struct {
+	opts []metric.RecordOption
+}
+
 type requestSeries struct {
+	parent        *LoadMetrics
 	route, method string
 	active        atomic.Int64
-	attrs         attribute.Set
+	opt           metric.MeasurementOption
+	finishFn      func(int, time.Duration)
+	reqSeries     [6]atomic.Pointer[metricSeries]
+	durSeries     atomic.Pointer[durationTarget]
+}
+
+type routeEntry struct {
+	route   string
+	methods [len(httpMethods)]atomic.Pointer[requestSeries]
 }
 
 // SearchAdmissionStats is a point-in-time snapshot of process-local search
@@ -40,21 +63,27 @@ type LoadMetrics struct {
 	requests, durations *Family
 	refusals            *Family
 	degradations        *Family
-	mu                  sync.RWMutex
-	routes              map[string]struct{}
-	series              map[[2]string]*requestSeries
-	searchStats         func() SearchAdmissionStats
+	mu                  sync.Mutex
+	routes              atomic.Pointer[map[string]*routeEntry]
+	unmatched           *routeEntry
+	sorted              atomic.Pointer[[]*requestSeries]
+	searchStats         atomic.Pointer[func() SearchAdmissionStats]
 }
 
 func NewLoadMetrics() *LoadMetrics {
+	unmatched := &routeEntry{route: "unmatched"}
 	m := &LoadMetrics{
 		requests:     newFamily("quivr_http_requests_total", "Completed HTTP requests by registered route, method and status class.", []string{"route", "method", "status_class"}, nil, 0, "{request}"),
 		durations:    newFamily("quivr_http_request_duration_seconds", "HTTP request lifetime, including streaming responses.", []string{"route", "method"}, []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}, 0, "s"),
 		refusals:     newFamily("quivr_search_admission_refused_total", "Searches shed because search admission was saturated.", nil, nil, 1, "{request}"),
 		degradations: newFamily("quivr_search_degradations_total", "Completed searches that returned degraded results, by fixed reason.", []string{"reason"}, nil, 8, "{request}"),
-		routes:       map[string]struct{}{}, series: map[[2]string]*requestSeries{},
+		unmatched:    unmatched,
 	}
-	m.RegisterRoutes("unmatched")
+	initialRoutes := map[string]*routeEntry{"unmatched": unmatched}
+	m.routes.Store(&initialRoutes)
+	var empty []*requestSeries
+	m.sorted.Store(&empty)
+	m.updateLimits(len(initialRoutes))
 	gauge, err := otel.Meter("quivr").Int64ObservableGauge("quivr_http_requests_in_flight", metric.WithDescription("HTTP requests still executing, including streams."), metric.WithUnit("{request}"))
 	if err != nil {
 		otel.Handle(err)
@@ -62,7 +91,7 @@ func NewLoadMetrics() *LoadMetrics {
 	}
 	_, err = otel.Meter("quivr").RegisterCallback(func(_ context.Context, observer metric.Observer) error {
 		for _, s := range m.snapshot() {
-			observer.ObserveInt64(gauge, s.active.Load(), metric.WithAttributeSet(s.attrs))
+			observer.ObserveInt64(gauge, s.active.Load(), s.opt)
 		}
 		return nil
 	}, gauge)
@@ -72,85 +101,179 @@ func NewLoadMetrics() *LoadMetrics {
 	return m
 }
 
+func (m *LoadMetrics) updateLimits(routeCount int) {
+	// Include every fixed method/status combination, independent of the SDK's
+	// default cardinality cap. Series are created only when actually observed.
+	m.requests.mu.Lock()
+	m.requests.limit = routeCount * len(httpMethods) * 5
+	m.requests.mu.Unlock()
+	m.durations.mu.Lock()
+	m.durations.limit = routeCount * len(httpMethods)
+	m.durations.mu.Unlock()
+}
+
 // RegisterRoutes permits templates from a router's startup registrations.
 // Request paths, tenant identifiers and arbitrary plugin names never belong here.
 func (m *LoadMetrics) RegisterRoutes(routes ...string) {
-	if m == nil {
+	if m == nil || len(routes) == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	cur := *m.routes.Load()
+	added := false
 	for _, route := range routes {
-		m.routes[route] = struct{}{}
+		if _, ok := cur[route]; !ok {
+			added = true
+			break
+		}
 	}
-	// Include every fixed method/status combination, independent of the SDK's
-	// default cardinality cap. Series are created only when actually observed.
-	m.requests.mu.Lock()
-	m.requests.limit = len(m.routes) * len(httpMethods) * 5
-	m.requests.mu.Unlock()
-	m.durations.mu.Lock()
-	m.durations.limit = len(m.routes) * len(httpMethods)
-	m.durations.mu.Unlock()
+	if !added {
+		return
+	}
+	next := maps.Clone(cur)
+	for _, route := range routes {
+		if _, ok := next[route]; !ok {
+			next[route] = &routeEntry{route: route}
+		}
+	}
+	m.updateLimits(len(next))
+	m.routes.Store(&next)
+}
+
+func (m *LoadMetrics) beginSlow(entry *routeEntry, methodIdx int) *requestSeries {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := entry.methods[methodIdx].Load(); s != nil {
+		s.active.Add(1)
+		return s
+	}
+	method := httpMethods[methodIdx]
+	attrs := attribute.NewSet(attribute.String("route", entry.route), attribute.String("method", method))
+	s := &requestSeries{
+		parent: m,
+		route:  entry.route,
+		method: method,
+		opt:    metric.WithAttributeSet(attrs),
+	}
+	s.finishFn = s.finish
+	s.active.Store(1)
+
+	cur := *m.sorted.Load()
+	idx := sort.Search(len(cur), func(i int) bool {
+		if cur[i].route != s.route {
+			return cur[i].route > s.route
+		}
+		return cur[i].method >= s.method
+	})
+	next := make([]*requestSeries, len(cur)+1)
+	copy(next, cur[:idx])
+	next[idx] = s
+	copy(next[idx+1:], cur[idx:])
+	m.sorted.Store(&next)
+	entry.methods[methodIdx].Store(s)
+	return s
+}
+
+func (s *requestSeries) finish(status int, duration time.Duration) {
+	s.active.Add(-1)
+	class := status / 100
+	if class < 1 || class > 5 {
+		class = 5
+	}
+	m := s.parent
+	rs := s.reqSeries[class].Load()
+	if rs == nil {
+		rs = m.requests.getOrRegister([]string{s.route, s.method, statusClasses[class]})
+		if rs != nil {
+			s.reqSeries[class].Store(rs)
+		}
+	}
+	if rs != nil {
+		m.requests.add(rs, 1)
+	}
+	if duration >= 0 {
+		dt := s.durSeries.Load()
+		if dt == nil {
+			if ds := m.durations.getOrRegister([]string{s.route, s.method}); ds != nil {
+				dt = &durationTarget{opts: []metric.RecordOption{ds.opt}}
+				s.durSeries.Store(dt)
+			}
+		}
+		if dt != nil {
+			ctx := context.Background()
+			secs := duration.Seconds()
+			m.durations.histogram.Record(ctx, secs, dt.opts...)
+			m.durations.exportHistogram.Record(ctx, secs, dt.opts...)
+		}
+	}
 }
 
 // Begin returns a completion function that records the final response status
 // and releases the active request, including on cancellation/panic unwind.
 func (m *LoadMetrics) Begin(route, method string) func(int, time.Duration) {
 	if m == nil {
-		return func(int, time.Duration) {}
+		return noopFinish
 	}
-	method = HTTPMethod(method)
-	m.mu.Lock()
-	if _, ok := m.routes[route]; !ok {
-		route = "unmatched"
+	methodIdx := httpMethodIndex(method)
+	routes := *m.routes.Load()
+	entry := routes[route]
+	if entry == nil {
+		entry = m.unmatched
 	}
-	key := [2]string{route, method}
-	s := m.series[key]
-	if s == nil {
-		s = &requestSeries{route: route, method: method, attrs: attribute.NewSet(attribute.String("route", route), attribute.String("method", method))}
-		m.series[key] = s
+	s := entry.methods[methodIdx].Load()
+	if s != nil {
+		s.active.Add(1)
+	} else {
+		s = m.beginSlow(entry, methodIdx)
 	}
-	s.active.Add(1)
-	m.mu.Unlock()
-	return func(status int, duration time.Duration) {
-		s.active.Add(-1)
-		class := status / 100
-		if class < 1 || class > 5 {
-			class = 5
-		}
-		m.requests.Add(1, route, method, strconv.Itoa(class)+"xx")
-		m.durations.Observe(duration.Seconds(), route, method)
-	}
+	return s.finishFn
 }
 
 // HTTPMethods returns the standard methods that can have distinct labels.
 // OTHER is reserved for normalization, rather than route matching.
 func HTTPMethods() []string { return slices.Clone(httpMethods[:len(httpMethods)-1]) }
 
+func httpMethodIndex(method string) int {
+	switch method {
+	case "GET":
+		return 0
+	case "HEAD":
+		return 1
+	case "POST":
+		return 2
+	case "PUT":
+		return 3
+	case "PATCH":
+		return 4
+	case "DELETE":
+		return 5
+	case "OPTIONS":
+		return 6
+	case "CONNECT":
+		return 7
+	case "TRACE":
+		return 8
+	default:
+		return 9
+	}
+}
+
 // HTTPMethod normalizes arbitrary request methods to the shared label set.
 func HTTPMethod(method string) string {
-	for _, known := range httpMethods {
-		if method == known {
-			return method
-		}
+	switch method {
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE":
+		return method
+	default:
+		return "OTHER"
 	}
-	return "OTHER"
 }
 
 func (m *LoadMetrics) snapshot() []*requestSeries {
-	m.mu.RLock()
-	series := make([]*requestSeries, 0, len(m.series))
-	for _, s := range m.series {
-		series = append(series, s)
+	if p := m.sorted.Load(); p != nil {
+		return *p
 	}
-	m.mu.RUnlock()
-	sort.Slice(series, func(i, j int) bool {
-		if series[i].route != series[j].route {
-			return series[i].route < series[j].route
-		}
-		return series[i].method < series[j].method
-	})
-	return series
+	return nil
 }
 
 // BindSearch observes a fixed-capacity admission channel directly so gauges
@@ -171,9 +294,7 @@ func (m *LoadMetrics) BindSearchAdmission(sample func() SearchAdmissionStats) {
 	if m == nil || sample == nil {
 		return
 	}
-	m.mu.Lock()
-	m.searchStats = sample
-	m.mu.Unlock()
+	m.searchStats.Store(&sample)
 	RegisterGauges(searchGauges, func(context.Context) ([]float64, error) { return m.searchValues(), nil })
 }
 
@@ -185,13 +306,11 @@ var searchGauges = []GaugeDefinition{
 }
 
 func (m *LoadMetrics) searchValues() []float64 {
-	m.mu.RLock()
-	sample := m.searchStats
-	m.mu.RUnlock()
-	if sample == nil {
+	p := m.searchStats.Load()
+	if p == nil {
 		return []float64{0, 0, 0, 0}
 	}
-	s := sample()
+	s := (*p)()
 	return []float64{float64(s.Limit), float64(s.InUse), float64(s.Available), float64(s.Queued)}
 }
 
@@ -225,10 +344,7 @@ func (m *LoadMetrics) Write(w io.Writer) {
 	for _, s := range m.snapshot() {
 		fmt.Fprintf(w, "quivr_http_requests_in_flight{route=%q,method=%q} %d\n", s.route, s.method, s.active.Load())
 	}
-	m.mu.RLock()
-	bound := m.searchStats != nil
-	m.mu.RUnlock()
-	if bound {
+	if m.searchStats.Load() != nil {
 		values := m.searchValues()
 		for i, g := range searchGauges {
 			Gauge(w, g.Name, g.Help, values[i])
