@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Camera, ChartBar, Image as ImageIcon, MagnifyingGlass, UploadSimple, Waveform, X } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import {
@@ -39,15 +39,13 @@ import {
   type ImagesSearchResponse,
 } from "../../lib/images";
 import { EmptyState, Notice } from "../ui";
+import { PhotoGrid as ImageGrid, PhotoSkeleton } from "../images/PhotoGrid";
 import { IMAGE_ACCEPT, useVisualQuery, type VisualQuery } from "../images/useVisualQuery";
 import { FacetColumn, FIRST } from "./Facets";
 import { Preview } from "./Preview";
 import { useFacetCounts, useNow } from "./useFacetCounts";
 import { byDate, dateOf, WireList, WireSkeleton } from "./WireList";
 import "../../explorer.css";
-// The gallery's styles come with the page, so its skeleton keeps the exact
-// shape of the tiles while the grid's own code is still on its way.
-import "../../images.css";
 
 // Loaded when first shown: the full page of a document, the timeline once
 // opened, the image viewer and the import form.
@@ -67,38 +65,7 @@ const UploadAudio = lazy(() => import("../UploadAudio").then((m) => ({ default: 
 // Below this width the page is one column and a row opens its document.
 const NARROW = "(max-width: 1099px)";
 const SEARCH_DELAY_MS = 180;
-// The gallery's code loads with its first images: a text-only Explorer
-// never fetches it.
-const ImageGrid = lazy(() => import("../images/PhotoGrid").then((m) => ({ default: m.PhotoGrid })));
-const PhotoGrid = memo(function PhotoGrid(props: ComponentProps<typeof ImageGrid> & { skeleton?: number }) {
-  const { skeleton, ...rest } = props;
-  return (
-    <Suspense fallback={<PhotoSkeleton count={skeleton} />}>
-      <ImageGrid {...rest} />
-    </Suspense>
-  );
-});
-
-/** The gallery's shape while its images load: the same tiles as PhotoGrid's own skeleton, without its code. */
-function PhotoSkeleton({ count = 10 }: { count?: number }) {
-  return (
-    <div className="photo-grid" aria-busy="true">
-      <p role="status" className="visually-hidden">
-        Chargement des images…
-      </p>
-      {Array.from({ length: count }, (_, i) => (
-        <div
-          key={i}
-          className="photo-card photo-skeleton"
-          aria-hidden="true"
-          style={{ "--shape": [1.5, 0.75, 1.33, 1, 1.78, 0.8][i % 6] } as CSSProperties}
-        >
-          <span className="photo-open" />
-        </div>
-      ))}
-    </div>
-  );
-}
+const PhotoGrid = memo(ImageGrid);
 
 // The modes of the switcher: texts and images together, images alone in the
 // gallery, texts alone, recordings with their transcripts.
@@ -1156,7 +1123,7 @@ export function ExplorerView({
               )}
             </header>
             {stripLoading ? <PhotoSkeleton count={6} /> : (
-              <PhotoGrid skeleton={6} items={photos} label="Miniatures" corpusName={nameOf} onOpen={setViewer} onSimilar={image.similar} onUnauthorized={onUnauthorized} />
+              <PhotoGrid items={photos} label="Miniatures" corpusName={nameOf} onOpen={setViewer} onSimilar={image.similar} onUnauthorized={onUnauthorized} />
             )}
           </section>
         )}
