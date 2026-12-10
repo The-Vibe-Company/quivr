@@ -58,6 +58,10 @@ func (m *Manifest) StrictAPI() API {
 	if err != nil {
 		return API{}
 	}
+	return strictAPI(r)
+}
+
+func strictAPI(r Range) API {
 	for _, version := range SupportedPluginAPIVersions {
 		v, _ := ParseVersion(version)
 		if r.Contains(v) {

@@ -3,7 +3,6 @@ package postgres_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -253,11 +252,10 @@ func TestIngestionEvaluationRunsAfterServedCommit(t *testing.T) {
 // SQL setup never substitutes for its protocol responses.
 func startIngestionFixture(t *testing.T, ctx context.Context, manifest, mode string) string {
 	t.Helper()
-	port, err := devhost.FreePort("127.0.0.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	proc, err := devhost.Start(devhost.Options{Command: fakeplugin.Command(), Manifest: manifest, Port: port, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + mode}})
+	proc, err := devhost.Start(devhost.Options{
+		Command: fakeplugin.Command(), Manifest: manifest, InheritListener: true,
+		Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + mode},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,5 +263,5 @@ func startIngestionFixture(t *testing.T, ctx context.Context, manifest, mode str
 	if err = proc.WaitHealthy(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d", port)
+	return proc.BaseURL
 }

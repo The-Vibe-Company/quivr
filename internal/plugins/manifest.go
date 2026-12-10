@@ -728,6 +728,13 @@ func contributionVersionIssues(root map[string]any, r Range) []Issue {
 				continue
 			}
 		}
+		if row.Feature == FeatureInheritedListener {
+			if !strictAPI(r).Speaks(row.Feature) {
+				issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: row.Field,
+					Message: fmt.Sprintf(`%s requires a plugin_api range admitting only Plugin API %s or later`, row.Field, row.Since)})
+			}
+			continue
+		}
 		if minimum, admitted := admitsFeature(r, row.Feature); !admitted {
 			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: row.Field,
 				Message: fmt.Sprintf(`%s exists since Plugin API %s, which the declared plugin_api range %q excludes; widen it, for example to ">=%s <%d.%d.0"`, row.Field, row.Since, r.String(), row.Since, minimum.Major, minimum.Minor+1)})

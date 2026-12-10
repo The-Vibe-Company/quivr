@@ -814,27 +814,31 @@ class Plugin:
         idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
         shutdown_timeout: float | None = DEFAULT_SHUTDOWN_TIMEOUT,
     ) -> None:
-        """Serve until interrupted using QUIVR_PLUGIN_LISTEN_FD when supplied.
-        For a new listener, host and port default to QUIVR_PLUGIN_HOST / QUIVR_PLUGIN_PORT,
-        then 127.0.0.1:8080."""
+        """Serve until interrupted. QUIVR_PLUGIN_LISTEN_FD supplies the bound address
+        and overrides explicit host and port arguments. For a new listener, host
+        and port default to QUIVR_PLUGIN_HOST / QUIVR_PLUGIN_PORT, then 127.0.0.1:8080."""
         drain_timeout = _validate_positive_timeout("shutdown_timeout", shutdown_timeout)
         configure_logging(log_level)
-        host = host or os.environ.get("QUIVR_PLUGIN_HOST") or "127.0.0.1"
-        port = port if port is not None else int(os.environ.get("QUIVR_PLUGIN_PORT") or 8080)
         inherited_fd = os.environ.pop("QUIVR_PLUGIN_LISTEN_FD", "")
         if inherited_fd:
-            fd = int(inherited_fd)
+            try:
+                fd = int(inherited_fd)
+            except ValueError:
+                raise ValueError("QUIVR_PLUGIN_LISTEN_FD must be a descriptor number >= 3") from None
             if fd < 3:
                 raise ValueError("QUIVR_PLUGIN_LISTEN_FD must be a descriptor number >= 3")
             listener = socket.socket(fileno=fd)
             try:
                 listener.set_inheritable(False)
                 listener.setblocking(True)
+                host, port = listener.getsockname()[:2]
                 server = self.make_server(host, port, idle_timeout=idle_timeout, listener=listener)
             except BaseException:
                 listener.close()
                 raise
         else:
+            host = host or os.environ.get("QUIVR_PLUGIN_HOST") or "127.0.0.1"
+            port = port if port is not None else int(os.environ.get("QUIVR_PLUGIN_PORT") or 8080)
             server = self.make_server(host, port, idle_timeout=idle_timeout)
         m = self.manifest.model
         log.info("plugin listening", extra={"plugin": m.id, "version": m.version, "address": f"http://{host}:{server.server_port}",

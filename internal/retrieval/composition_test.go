@@ -52,7 +52,7 @@ contributions:
 			t.Fatal(err)
 		}
 		var logs strings.Builder
-		p, err := devhost.Start(devhost.Options{Dir: dir, Manifest: manifest, Command: fakeplugin.Command(), Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + mode}, Output: &logs})
+		p, err := devhost.Start(devhost.Options{Dir: dir, Manifest: manifest, Command: fakeplugin.Command(), InheritListener: true, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + mode}, Output: &logs})
 		if err != nil {
 			t.Fatal(err)
 		}

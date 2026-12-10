@@ -582,11 +582,11 @@ func listenFromEnv() (net.Listener, error) {
 	if value == "" {
 		return net.Listen("tcp", listenAddr())
 	}
+	_ = os.Unsetenv(EnvListenFD)
 	fd, err := strconv.Atoi(value)
 	if err != nil || fd < 3 {
 		return nil, fmt.Errorf("invalid %s: %q", EnvListenFD, value)
 	}
-	_ = os.Unsetenv(EnvListenFD)
 	file := os.NewFile(uintptr(fd), "plugin listener")
 	defer file.Close()
 	return net.FileListener(file)

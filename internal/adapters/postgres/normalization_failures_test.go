@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"context"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -48,6 +49,7 @@ type pluginWorld struct {
 	corpusID string
 	manifest string
 	port     int
+	listener *net.TCPListener
 	proc     *devhost.Process
 	output   io.Writer
 	pin      *plugins.Pin
@@ -74,8 +76,16 @@ func newPluginWorld(t *testing.T, ctx context.Context, name string) *pluginWorld
 	if err := os.WriteFile(w.manifest, []byte(faultyManifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if w.port, err = devhost.FreePort("127.0.0.1"); err != nil {
+	listener, err := devhost.Listen("127.0.0.1", 0)
+	if err != nil {
 		t.Fatal(err)
+	}
+	w.port = listener.Addr().(*net.TCPAddr).Port
+	if devhost.SupportsListenerHandoff {
+		w.listener = listener
+		t.Cleanup(func() { _ = listener.Close() })
+	} else {
+		_ = listener.Close()
 	}
 	w.pin, err = plugins.LoadPin(plugins.PinConfig{Manifest: w.manifest, Endpoint: "http://127.0.0.1:" + strconv.Itoa(w.port), Routes: []plugins.RouteConfig{{MediaType: "text/markdown"}, {MediaType: "text/x-optional", Mode: plugins.RouteOptional}}})
 	if err != nil {
@@ -111,16 +121,19 @@ func liveOf(t *testing.T, pin *plugins.Pin) *plugins.Live {
 // start runs the fake plugin in mode on the world's fixed port.
 func (w *pluginWorld) start(mode string) {
 	w.t.Helper()
-	proc, err := devhost.Start(devhost.Options{Command: fakeplugin.Command(), Manifest: w.manifest, Port: w.port, Output: w.output, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + mode}})
+	proc, err := devhost.Start(devhost.Options{
+		Command: fakeplugin.Command(), Manifest: w.manifest, Port: w.port, Output: w.output,
+		InheritListener: true, Listener: w.listener, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + mode},
+	})
 	if err != nil {
 		w.t.Fatal(err)
 	}
+	w.proc = proc
 	ctx, cancel := context.WithTimeout(w.ctx, 15*time.Second)
 	defer cancel()
 	if err := proc.WaitHealthy(ctx); err != nil {
 		w.t.Fatal(err)
 	}
-	w.proc = proc
 }
 
 // accept accepts a routed Blob of mediaType under recordKey.

@@ -40,7 +40,7 @@ def certify(language: str, quivr: str, executable: str) -> None:
         attachment_fixture.write_text(json.dumps({"connector": {"kind": "files", "config": {}}, "expect": {"pages": [{"record_keys": ["file-1"], "more": False}]}}))
         fixtures = [FIXTURES / "connectors/push.json", attachment_fixture]
     manifest["run"]["inherit_listener"] = True
-    manifest["compatibility"]["plugin_api"] = ">=0.14.0 <0.15.0"
+    manifest["compatibility"]["plugin_api"] = ">=0.29.0 <0.30.0"
     path = work / "quivr-plugin.yaml"
     path.write_text(yaml.safe_dump(manifest, sort_keys=False))
     report = work / "contract-report.json"

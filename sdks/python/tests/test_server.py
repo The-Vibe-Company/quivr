@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import queue
 import signal
 import socket
 import struct
@@ -14,6 +15,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -641,6 +643,39 @@ class HTTPTransport(Base):
 
         # Reply equality remains based on status and body only.
         self.assertEqual(Reply(200, {"ok": True}, _payload=b'{"ok":true}'), Reply(200, {"ok": True}))
+
+    def test_serve_consumes_inherited_descriptor(self):
+        key = "QUIVR_PLUGIN_LISTEN_FD"
+        for value in ("not-a-descriptor", "-1", "2"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {key: value}):
+                with self.assertRaisesRegex(ValueError, key):
+                    self.plugin.serve()
+                self.assertNotIn(key, os.environ)
+
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            host, port = listener.getsockname()
+            fd = listener.dup().detach()
+            started = queue.Queue()
+            make_server = self.plugin.make_server
+
+            def capture_server(*args, **kwargs):
+                server = make_server(*args, **kwargs)
+                started.put(server)
+                return server
+
+            with (mock.patch.dict(os.environ, {key: str(fd)}),
+                  mock.patch.object(self.plugin, "make_server", side_effect=capture_server),
+                  ThreadPoolExecutor(max_workers=1) as executor):
+                serving = executor.submit(self.plugin.serve, "192.0.2.1", 1)
+                server = started.get(timeout=5)
+                try:
+                    self.assertNotIn(key, os.environ)
+                    self.assertEqual(server.server_address, (host, port))
+                    with urllib.request.urlopen(f"http://{host}:{port}/v0/health", timeout=5) as response:
+                        self.assertEqual(json.load(response), {"status": "ok"})
+                finally:
+                    server.shutdown()
+                serving.result(timeout=5)
 
     def test_serve_handles_sigterm_and_sigint_gracefully(self):
         for sig in (signal.SIGTERM, signal.SIGINT):

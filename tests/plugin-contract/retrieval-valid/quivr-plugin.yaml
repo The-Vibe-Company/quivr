@@ -6,7 +6,7 @@ id: certified.retrieval-valid
 version: 0.1.0
 compatibility:
   engine: ">=0.1.0 <0.3.0"
-  plugin_api: ">=0.7.0 <0.8.0"
+  plugin_api: ">=0.29.0 <0.30.0"
 contributions:
   retrieval:
     profiles:
@@ -27,4 +27,5 @@ secrets:
     description: Key of the re-ranking backend.
     required: false
 run:
+  inherit_listener: true
   command: [quivr-fake-plugin]

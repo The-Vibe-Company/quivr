@@ -331,11 +331,19 @@ func serve() error {
 	if report.Manifest.Contributions.Retrieval != nil {
 		retrievalRoutes(mux, mode, report.Manifest, write)
 	}
+	var handler http.Handler = mux
+	if keys := os.Getenv(plugins.EnvPluginSigningKeys); keys != "" && plugins.ResolveAPI(pluginAPI).Speaks(plugins.FeatureSignedCalls) {
+		ring, err := plugins.ParseSigningKeys([]byte(keys))
+		if err != nil {
+			return err
+		}
+		handler = authenticate(mux, report.Manifest.ID, ring)
+	}
 	listener, err := listen()
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Handler: mux}
+	server := &http.Server{Handler: handler}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	go func() {
