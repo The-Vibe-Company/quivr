@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / '.scratch' / 'bin'
@@ -301,6 +302,52 @@ def _walk_module_files(module_root: pathlib.Path, *, include_tests: bool) -> lis
     return files
 
 
+def _module_payload(module_root: pathlib.Path, *, include_tests: bool) -> bytes:
+    """Return the exact bytes ``fingerprint`` feeds into the hasher for one module."""
+    payload = bytearray()
+    for path in _walk_module_files(module_root, include_tests=include_tests):
+        try:
+            with path.open('rb') as stream:
+                payload += path.relative_to(module_root).as_posix().encode()
+                payload.append(0)
+                while chunk := stream.read(65536):
+                    payload += chunk
+                payload.append(0)
+        except OSError:
+            continue
+    return bytes(payload)
+
+
+class _ModuleDigestCache:
+    """Thread-safe, per-operation cache of module tree payloads.
+
+    A fresh instance must be created for each top-level ``ensure``/``ensure_many``
+    call so edits made between calls are always re-hashed. Within one call, every
+    fingerprint shares the bytes read for each module root instead of walking the
+    same tree for the pre-check, shared-lock check, and exclusive-lock check.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._key_locks: dict[tuple[pathlib.Path, bool], threading.Lock] = {}
+        self._payloads: dict[tuple[pathlib.Path, bool], bytes] = {}
+
+    def payload(self, module_root: pathlib.Path, *, include_tests: bool) -> bytes:
+        key = (module_root, include_tests)
+        with self._lock:
+            if key in self._payloads:
+                return self._payloads[key]
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._lock:
+                if key in self._payloads:
+                    return self._payloads[key]
+            payload = _module_payload(module_root, include_tests=include_tests)
+            with self._lock:
+                self._payloads[key] = payload
+            return payload
+
+
 def _toolchain_identity(go: str, env: dict[str, str]) -> str:
     if os.sep in go or (os.altsep and os.altsep in go):
         candidate = pathlib.Path(go)
@@ -372,9 +419,11 @@ def fingerprint(
     mode: str = 'build',
     extra_args: tuple[str, ...] = (),
     env: dict[str, str] | None = None,
+    _digest_cache: _ModuleDigestCache | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for a Go build invocation."""
     effective_env = dict(os.environ if env is None else env)
+    digest_cache = _digest_cache if _digest_cache is not None else _ModuleDigestCache()
     go_cmd = go or effective_env.get('GO', 'go')
     cwd_path = pathlib.Path(cwd).resolve()
     module_root = _find_module_root(cwd_path)
@@ -406,17 +455,7 @@ def fingerprint(
 
     for root in _collect_module_roots(module_root, gowork=gowork):
         hasher.update(f'MODULE:{root}\0'.encode())
-        for path in _walk_module_files(root, include_tests=include_tests):
-            try:
-                with path.open('rb') as stream:
-                    rel = path.relative_to(root).as_posix()
-                    hasher.update(rel.encode())
-                    hasher.update(b'\0')
-                    while chunk := stream.read(65536):
-                        hasher.update(chunk)
-                    hasher.update(b'\0')
-            except OSError:
-                continue
+        hasher.update(digest_cache.payload(root, include_tests=include_tests))
     return hasher.hexdigest()
 
 
@@ -534,18 +573,22 @@ def _ensure_locked(
     cache_dir: pathlib.Path | str | None,
     extra_args: tuple[str, ...],
     env: dict[str, str] | None,
+    digest_cache: _ModuleDigestCache | None = None,
 ) -> pathlib.Path:
     if mode not in ('build', 'test'):
         raise ValueError(f'unsupported build mode: {mode!r}')
     directory, cached_name, target, stamp_path = _paths(name, cwd, cache_dir)
-    expected = fingerprint(cwd, package, go=go, mode=mode, extra_args=extra_args, env=env)
+    expected = fingerprint(cwd, package, go=go, mode=mode, extra_args=extra_args, env=env,
+                           _digest_cache=digest_cache)
     with _binary_lock(directory, cached_name, exclusive=False):
         if _stamp_matches(target, stamp_path, expected):
             return target
     with _binary_lock(directory, cached_name, exclusive=True):
         # Recompute inside the exclusive lock so concurrent builds never pair a
-        # binary from one source revision with a stamp from another.
-        expected = fingerprint(cwd, package, go=go, mode=mode, extra_args=extra_args, env=env)
+        # binary from one source revision with a stamp from another. The digest
+        # cache is recreated by each public call, so later calls still re-hash.
+        expected = fingerprint(cwd, package, go=go, mode=mode, extra_args=extra_args, env=env,
+                               _digest_cache=digest_cache)
         if _stamp_matches(target, stamp_path, expected):
             return target
         return _build_uncached(
@@ -571,6 +614,7 @@ def ensure(
     return _ensure_locked(
         name, cwd_path, package,
         go=go_cmd, mode=mode, cache_dir=cache_dir, extra_args=extra_args, env=env,
+        digest_cache=_ModuleDigestCache(),
     )
 
 
@@ -578,6 +622,7 @@ def ensure_many(specs: list[dict], *, max_workers: int | None = None) -> dict[st
     """Ensure multiple Go binaries, running only cache misses in parallel."""
     results: dict[str, pathlib.Path] = {}
     pending: list[tuple[str, pathlib.Path, str, str, str, pathlib.Path | str | None, tuple[str, ...], dict[str, str] | None]] = []
+    digest_cache = _ModuleDigestCache()
     for spec in specs:
         name = spec['name']
         cwd_path = pathlib.Path(spec['cwd']).resolve()
@@ -590,7 +635,8 @@ def ensure_many(specs: list[dict], *, max_workers: int | None = None) -> dict[st
         cache_dir = spec.get('cache_dir')
         extra_args = tuple(spec.get('extra_args', ()))
         directory, cached_name, target, stamp_path = _paths(name, cwd_path, cache_dir)
-        expected = fingerprint(cwd_path, package, go=go_cmd, mode=mode, extra_args=extra_args, env=env)
+        expected = fingerprint(cwd_path, package, go=go_cmd, mode=mode, extra_args=extra_args, env=env,
+                               _digest_cache=digest_cache)
         with _binary_lock(directory, cached_name, exclusive=False):
             if _stamp_matches(target, stamp_path, expected):
                 results[name] = target
@@ -602,6 +648,7 @@ def ensure_many(specs: list[dict], *, max_workers: int | None = None) -> dict[st
         results[name] = _ensure_locked(
             name, cwd_path, package,
             go=go_cmd, mode=mode, cache_dir=cache_dir, extra_args=extra_args, env=env,
+            digest_cache=digest_cache,
         )
     elif len(pending) > 1:
         workers = max_workers or min(len(pending), os.cpu_count() or 4, 4)
@@ -611,6 +658,7 @@ def ensure_many(specs: list[dict], *, max_workers: int | None = None) -> dict[st
                     _ensure_locked,
                     item[0], item[1], item[2],
                     go=item[3], mode=item[4], cache_dir=item[5], extra_args=item[6], env=item[7],
+                    digest_cache=digest_cache,
                 )
                 for item in pending
             }
