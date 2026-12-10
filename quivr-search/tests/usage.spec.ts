@@ -140,7 +140,7 @@ const QUERIES = [
   "conseil municipal",
   "rentrée scolaire",
 ];
-function topQueries(window: Window, recording: boolean) {
+function topQueries(window: Window, recording: boolean, withSpan = false) {
   if (!recording)
     return { window, resolution_seconds: 3600, recording: false, items: [] };
   const hourly = (i: number) => {
@@ -168,9 +168,20 @@ function topQueries(window: Window, recording: boolean) {
     }
     return points;
   };
+  // The engine may label the counts with their own span; the section then
+  // never needs the browser's minute to place the columns.
+  const span = withSpan
+    ? {
+        from: new Date(
+          Math.floor((NOW - SPAN[window] * 1000) / 3600000) * 3600000,
+        ).toISOString(),
+        to: new Date(NOW).toISOString(),
+      }
+    : {};
   return {
     window,
     resolution_seconds: 3600,
+    ...span,
     recording: true,
     items: QUERIES.map((query, i) => ({ query, points: hourly(i) }))
       .map((q) => ({ ...q, count: sum(q.points) }))
@@ -183,6 +194,8 @@ interface Options {
   /** Kinds answered with an engine failure, until healed. */
   failing?: Set<string>;
   empty?: Set<string>;
+  /** Top queries carry their own from and to, as the engine may. */
+  querySpan?: boolean;
   /** 7-day reads wait for this before they are answered. */
   week?: Promise<void>;
 }
@@ -230,7 +243,11 @@ async function usageEngine(page: Page, options: Options = {}) {
           : kind === "matches"
             ? matches(window)
             : kind === "top-queries"
-              ? topQueries(window, options.recording ?? true)
+              ? topQueries(
+                  window,
+                  options.recording ?? true,
+                  options.querySpan ?? false,
+                )
               : { window, resolution_seconds: 60, from: "", to: "", items: [] };
     if (options.empty?.has(kind))
       return json(route, { ...data, items: [], total: 0, sources: 0 });
@@ -244,6 +261,16 @@ test.afterEach(async () => {
 const usage = (page: Page) => page.getByRole("region", { name: "Utilisation" });
 const block = (page: Page, name: string) =>
   usage(page).getByRole("region", { name });
+// The hour ranges a top query's trend reads under the pointer.
+const queryTips = (page: Page) =>
+  block(page, "Requêtes fréquentes")
+    .locator(".usage-trend")
+    .first()
+    .evaluate((trend) =>
+      Array.from(trend.querySelectorAll("[data-tip]"), (tip) =>
+        tip.getAttribute("data-tip"),
+      ),
+    );
 
 test("l’utilisation montre les documents par source, les recherches, les alertes et les requêtes, sur 24 h puis 7 jours", async ({
   page,
@@ -426,4 +453,64 @@ test("un bloc vide ou en échec ne cache pas les autres, et se relit sur Réessa
   failing.clear();
   await alerts.getByRole("button", { name: "Réessayer" }).click();
   await expect(alerts).toContainText("articles attrapés");
+});
+
+test("l’horloge des colonnes s’arrête onglet caché et rattrape quand il revient", async ({
+  page,
+}) => {
+  await usageEngine(page);
+  await page.clock.install({ time: NOW });
+  await page.setViewportSize({ width: 1440, height: 1600 });
+  await page.goto("/?view=admin");
+  await page.getByRole("tab", { name: "Utilisation" }).click();
+  await expect(
+    block(page, "Requêtes fréquentes").getByRole("listitem"),
+  ).toHaveCount(QUERIES.length);
+  const shown = await queryTips(page);
+  expect(shown.length).toBeGreaterThan(0);
+
+  // A visible hour moves the columns on.
+  await page.clock.fastForward(3600000);
+  await expect.poll(() => queryTips(page)).not.toEqual(shown);
+  const moved = await queryTips(page);
+
+  // A hidden hour holds them where they were.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => true,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.fastForward(3600000);
+  expect(await queryTips(page)).toEqual(moved);
+
+  // Showing the page catches up at once.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => false,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(() => queryTips(page)).not.toEqual(moved);
+});
+
+test("des blocs qui portent leurs bornes ne font pas avancer les colonnes", async ({
+  page,
+}) => {
+  await usageEngine(page, { querySpan: true });
+  await page.clock.install({ time: NOW });
+  await page.setViewportSize({ width: 1440, height: 1600 });
+  await page.goto("/?view=admin");
+  await page.getByRole("tab", { name: "Utilisation" }).click();
+  await expect(
+    block(page, "Requêtes fréquentes").getByRole("listitem"),
+  ).toHaveCount(QUERIES.length);
+  const shown = await queryTips(page);
+  expect(shown.length).toBeGreaterThan(0);
+
+  // Every block has from, to and resolution_seconds: no minute is needed.
+  await page.clock.fastForward(3600000);
+  expect(await queryTips(page)).toEqual(shown);
 });
