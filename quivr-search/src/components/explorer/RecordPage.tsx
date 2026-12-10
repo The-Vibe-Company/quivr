@@ -3,6 +3,7 @@ import { ArrowLeft } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import { fieldLabel } from "../../lib/corpora";
 import {
+  fetchVersion,
   fieldValues,
   filenameFrom,
   imageFactRows,
@@ -15,7 +16,7 @@ import {
 } from "../../lib/explore";
 import { diffWords, summarize } from "../../lib/diff";
 import { formatAbsolute } from "../../lib/connectors";
-import { loadRecord, loadVersion, peekRecord, peekVersion } from "../../lib/recordCache";
+import { loadRecord, peekRecord, peekVersion, rememberVersion } from "../../lib/recordCache";
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
@@ -24,43 +25,6 @@ const fullText = (version: VersionDetail) => {
   const { title, captions, texts } = textsOf(version);
   return [title, ...captions.map((c) => c.text), ...texts.map((t) => t.text)].filter(Boolean).join("\n\n");
 };
-
-const versionPath = (id: string, version: string) =>
-  `/v0/records/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`;
-
-const withAbort = (signal: AbortSignal, timeout?: AbortSignal) => {
-  if (!timeout) return signal;
-  if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeout]);
-  if (signal.aborted || timeout.aborted) {
-    const aborted = new AbortController();
-    aborted.abort();
-    return aborted.signal;
-  }
-  const combined = new AbortController();
-  const abort = () => combined.abort();
-  signal.addEventListener("abort", abort, { once: true });
-  timeout.addEventListener("abort", abort, { once: true });
-  return combined.signal;
-};
-
-// recordCache owns the shared Version cache, but its loader cannot carry an
-// AbortSignal. Watch the one fetch it starts for this Version so leaving the
-// page still aborts the read; the cache stores only completed reads.
-function loadCachedVersion(id: string, version: string, signal: AbortSignal) {
-  const target = versionPath(id, version);
-  const original = globalThis.fetch;
-  const watched: typeof fetch = (input, init) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (url !== target) return original(input, init);
-    return original(input, { ...init, signal: withAbort(signal, init?.signal ?? undefined) });
-  };
-  globalThis.fetch = watched;
-  try {
-    return loadVersion(id, version);
-  } finally {
-    globalThis.fetch = original;
-  }
-}
 
 /**
  * One document of the Explorer: its text, every metadata field, the
@@ -167,9 +131,14 @@ export function RecordPage({
       }
       const controller = new AbortController();
       requests.current.set(versionId, controller);
-      loadCachedVersion(id, versionId, controller.signal)
+      // This page reads its Version with its own signal rather than through the
+      // shared in-flight read, so leaving the page never aborts a fetch that a
+      // Preview, Reader or player is also waiting on.
+      fetchVersion(id, versionId, controller.signal)
         .then((v) => {
+          // A page left (or a session dropped) meanwhile keeps nothing.
           if (controller.signal.aborted) return;
+          rememberVersion(id, v);
           setRead((known) => new Map(known).set(v.version_id, v));
         })
         .catch((e) => {
