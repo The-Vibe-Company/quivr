@@ -185,20 +185,33 @@ class ReleaseScanBatchTest(unittest.TestCase):
     def test_scan_images_uses_isolated_directories_and_registry_sources(self):
         images = self.targets('quivr', 'quivr-core')
         calls = []
+        core_invoked = Event()
+        scan_image = release_scan.scan_image
+
+        def scan(image, output_dir):
+            # Force subprocess invocation to differ from inventory order.
+            if image['name'] == 'quivr':
+                self.assertTrue(core_invoked.wait(timeout=5), 'quivr-core did not invoke its scan')
+            return scan_image(image, output_dir)
 
         def run(command, **kwargs):
             calls.append((command, kwargs))
             (Path(kwargs['cwd']) / 'vulnerabilities.json').write_text('{}')
+            core_invoked.set()
             return subprocess.CompletedProcess(command, 0)
 
-        with TemporaryDirectory() as temp, patch.object(release_scan.subprocess, 'run', side_effect=run):
+        with (TemporaryDirectory() as temp,
+              patch.object(release_scan, 'scan_image', side_effect=scan),
+              patch.object(release_scan.subprocess, 'run', side_effect=run)):
             evidence = Path(temp) / 'evidence'
             self.assertEqual(scan_images(images, evidence), [])
             self.assertTrue((evidence / 'quivr' / 'vulnerabilities.json').is_file())
             self.assertTrue((evidence / 'quivr-core' / 'vulnerabilities.json').is_file())
 
-        self.assertEqual([command[0][2] for command in calls], [f'registry:{image["image"]}' for image in images])
-        self.assertEqual([kwargs['cwd'] for _, kwargs in calls], [evidence / 'quivr', evidence / 'quivr-core'])
+        self.assertCountEqual(
+            [(command[2], kwargs['cwd']) for command, kwargs in calls],
+            [(f'registry:{image["image"]}', evidence / image['name']) for image in images],
+        )
         self.assertTrue(all(kwargs['check'] for _, kwargs in calls))
 
     def test_scan_images_reports_every_failure_in_inventory_order_without_stopping(self):
