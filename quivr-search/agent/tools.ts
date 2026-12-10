@@ -150,6 +150,31 @@ async function ancestorsOf(turn: Turn, record_id: string, version_id: string, pa
   return found;
 }
 
+const QUOTED = /«([^»]{3,200})»|“([^”]{3,200})”|„([^“”]{3,200})[“”]|‹([^›]{3,200})›|"([^"]{3,200})"/gu;
+const MAX_NAMED = 2;
+
+/** A title or a span compared as the engine's own title text is: width, case, punctuation and spacing aside. */
+export const titleKey = (text: string): string => text.normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+/**
+ * The spans a question puts in quotation marks: the only places it can name a document by its title without a
+ * word list in any language. A span is a candidate, nothing more. It counts as a title when the engine returns a
+ * document whose title it is (see `runSearch`), so speech, a quoted search term or a title that is only close
+ * is never taken for one.
+ */
+export function quotedSpans(question: string): string[] {
+  const seen = new Set<string>();
+  const spans: string[] = [];
+  for (const match of question.matchAll(QUOTED)) {
+    const span = (match.slice(1).find((g) => g !== undefined) ?? "").trim();
+    const key = titleKey(span);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    spans.push(span);
+  }
+  return spans.slice(0, MAX_NAMED);
+}
+
 /** The arguments of a search, as the tool takes them and as the turn itself makes them. */
 export interface SearchInput {
   query: string;
@@ -165,8 +190,13 @@ export interface SearchInput {
  * One search of the turn, whoever asks for it: the model through the `search` tool, or the turn itself for the
  * question as the user wrote it. The scope fence, the search budget, the steps, the egress fence and the ledger are
  * the same for both: there is one way to put evidence in front of the model.
+ *
+ * `named` are quoted spans of the question that may be a document's title. Each is searched on its own, with exactly
+ * the same scope, modalities and predicates, inside this one search: it is one search of the budget and one step. Only
+ * a hit whose title is the span is kept, and those come first, so a document the question names is not cut by the
+ * limit that the question's other words fill. A span that fails to search or matches no title adds nothing.
  */
-export async function runSearch(turn: Turn, input: SearchInput): Promise<ModelText> {
+export async function runSearch(turn: Turn, input: SearchInput, named: readonly string[] = []): Promise<ModelText> {
   const { scope } = turn.options;
   const scopeSet = new Set(scope);
   const id = turn.stepId();
@@ -194,18 +224,28 @@ export async function runSearch(turn: Turn, input: SearchInput): Promise<ModelTe
   turn.step(id, { ...base, status: "running" });
   const started = turn.options.now();
   let result: Json;
+  const titled: Json[] = [];
   try {
-    result = await turn.options.mcp.call(
-      "search",
-      {
-        query: input.query,
-        corpus_ids: corpora,
-        mode: base.mode,
-        limit: Math.min(input.limit ?? turn.budget.searchLimit, turn.budget.searchLimit),
-        filter: { modalities: [...turn.options.modalities], ...(predicates.length ? { metadata: predicates } : {}) },
-      },
-      turn.options.signal,
-    );
+    const engineArguments = {
+      query: input.query,
+      corpus_ids: corpora,
+      mode: base.mode,
+      limit: Math.min(input.limit ?? turn.budget.searchLimit, turn.budget.searchLimit),
+      filter: { modalities: [...turn.options.modalities], ...(predicates.length ? { metadata: predicates } : {}) },
+    };
+    result = await turn.options.mcp.call("search", engineArguments, turn.options.signal);
+    for (const span of named) {
+      try {
+        const found = await turn.options.mcp.call("search", { ...engineArguments, query: span }, turn.options.signal);
+        for (const raw of asArray(found.items)) {
+          const hit = asObject(raw);
+          if (hit && titleKey(asString(hit.title) ?? "") === titleKey(span)) titled.push(hit);
+        }
+      } catch (error) {
+        // The question's own search stands; a lookup of a possible title that fails is only left out.
+        if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
+      }
+    }
   } catch (error) {
     if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
     turn.step(id, { ...base, status: "error", message: STEP_ERRORS.failed });
@@ -230,18 +270,18 @@ export async function runSearch(turn: Turn, input: SearchInput): Promise<ModelTe
     const source = meta.source ?? asString(asObject(hit.source)?.namespace);
     turn.seen.set(record_id, { corpus_id, title, modality, ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}) });
     for (const p of passagesOf(text, start, PASSAGE_CODE_POINTS)) {
-      kept.push(
-        turn.ledger.add({
-          record_id, version_id, corpus_id, part_key, start: p.start, end: p.end, quote: p.text, title, modality,
-          ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}),
-    // No timing yet: a passage cut from a hit is timed from the canonical transcript when it is cited.
-          ...(hit.low_confidence === true ? { low_confidence: true } : {}),
-        }),
-      );
+      const entry = turn.ledger.add({
+        record_id, version_id, corpus_id, part_key, start: p.start, end: p.end, quote: p.text, title, modality,
+        ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}),
+        // No timing yet: a passage cut from a hit is timed from the canonical transcript when it is cited.
+        ...(hit.low_confidence === true ? { low_confidence: true } : {}),
+      });
+      // The same passage found by the title and by the question is shown once.
+      if (!kept.includes(entry)) kept.push(entry);
     }
   };
   const unplaced: Json[] = [];
-  for (const raw of asArray(result.items)) {
+  for (const raw of [...titled, ...asArray(result.items)]) {
     const hit = asObject(raw);
     if (!hit) continue;
     // The egress fence first (photos and what comes from them), then the turn's own scope:
@@ -281,6 +321,9 @@ export async function runSearch(turn: Turn, input: SearchInput): Promise<ModelTe
   }
   if (turn.unverified) turn.caveat("unverified_dropped", { count: turn.unverified });
   const notes = signals(turn, result);
+  const namedRecords = new Set(titled.map((h) => h.record_id));
+  const namedHits = kept.filter((e) => namedRecords.has(e.record_id));
+  if (namedHits.length) notes.unshift(`titre cité : ${namedHits.map((e) => `[${e.handle}]`).join(" ")} vient du document dont le titre est cité dans la question ; lis-le avec read_record si l’extrait ne suffit pas.`);
   turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
   return framed(turn, kept, notes, "Aucun passage trouvé.");
 }
@@ -301,7 +344,7 @@ const QUERY_CODE_POINTS = 500;
 export async function searchQuestion(turn: Turn, question: string): Promise<ModelMessage[]> {
   if (turn.budget.search < 1 || !question) return [];
   const query = Array.from(question).slice(0, QUERY_CODE_POINTS).join("");
-  const { text } = await runSearch(turn, { query, mode: "hybrid" });
+  const { text } = await runSearch(turn, { query, mode: "hybrid" }, quotedSpans(question));
   const toolCallId = "initial_search";
   return [
     { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "search", input: { query } }] },
