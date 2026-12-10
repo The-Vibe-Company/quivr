@@ -40,18 +40,22 @@ const STATES: Record<PluginState, { label: string; Icon: typeof CheckCircle }> =
     idle: { label: "Au repos", Icon: MoonStars },
   };
 
+const integer = new Intl.NumberFormat("fr-FR");
+const decimal1 = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
+const decimal0 = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 0 });
+
 const percent = (rate: number) =>
   rate === 0
     ? "0 %"
     : rate < 0.001
       ? "< 0,1 %"
-      : `${(rate * 100).toLocaleString("fr-FR", { maximumFractionDigits: rate < 0.1 ? 1 : 0 })} %`;
+      : `${(rate < 0.1 ? decimal1 : decimal0).format(rate * 100)} %`;
 const perMinute = (n: number) =>
   n === 0
     ? "0"
     : n < 0.1
       ? "< 0,1"
-      : n.toLocaleString("fr-FR", { maximumFractionDigits: n < 10 ? 1 : 0 });
+      : (n < 10 ? decimal1 : decimal0).format(n);
 
 export function Plugins({
   onUnauthorized,
@@ -251,7 +255,7 @@ function PluginLine({
                 {lastSuccess &&
                   ` · dernier relevé réussi ${longTime(lastSuccess)}`}
                 {reads &&
-                  ` · ${readToday.toLocaleString("fr-FR")} lus aujourd’hui`}
+                  ` · ${integer.format(readToday)} lus aujourd’hui`}
                 {failing > 0 && (
                   <span className="plug-failing">
                     {" · "}
@@ -335,8 +339,8 @@ function PluginLine({
                       <span className="plug-version">{op.version}</span>
                     )}
                   </th>
-                  <td className="num">{op.count.toLocaleString("fr-FR")}</td>
-                  <td className="num">{op.errors.toLocaleString("fr-FR")}</td>
+                  <td className="num">{integer.format(op.count)}</td>
+                  <td className="num">{integer.format(op.errors)}</td>
                   <td className="num">
                     {op.p50 !== undefined ? duration(op.p50) : "—"}
                   </td>
@@ -383,7 +387,7 @@ function PluginLine({
                   </span>
                   {c.health.usage && (
                     <span className="plug-when">
-                      {c.health.usage.items_read.toLocaleString("fr-FR")} lus
+                      {integer.format(c.health.usage.items_read)} lus
                       aujourd’hui
                     </span>
                   )}
