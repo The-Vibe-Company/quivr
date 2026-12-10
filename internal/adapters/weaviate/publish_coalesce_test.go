@@ -407,7 +407,7 @@ func richGeneration() content.Generation {
 				Analyzer: "standard", PartRole: "body", PartKeyPrefix: "p.", ValuePointer: "/value"},
 			{Name: "tags", Type: "string", Roles: []string{"filter"}},
 		},
-		SourceNamespaceProjected: true, MetadataProjected: true, ItemKeywordsProjected: true, ModalityProjected: true,
+		SourceNamespaceProjected: true, MetadataProjected: true, ItemKeywordsProjected: true, ModalityProjected: true, PersonsProjected: true,
 		Spaces: []content.GenerationSpace{
 			{ID: "text", Metric: "cosine", Role: content.SpaceServed, OwnerPluginID: "plugin",
 				Index: &content.VectorIndex{Quantization: "rq8", RescoreLimit: -1, EF: 64, DynamicEFMin: 8,

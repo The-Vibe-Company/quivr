@@ -1,0 +1,12 @@
+-- persons_projected
+-- Expand only: keep the previous binary compatible. See docs/agents/migrations.md.
+--
+-- Common metadata filters gain metadata.persons. A Version published before
+-- this release carries persons in its Part extensions but not in the search
+-- and catalog projections, so a filter on it would silently miss those
+-- Versions. Generations created from now on project it; existing generations
+-- default to false and refuse a persons filter, facet or browse with
+-- metadata_filter_unavailable until the Corpus is rebuilt
+-- (rebuildCorpusProjection). Previous binaries omit the column and create
+-- generations that are not persons projected.
+ALTER TABLE projection_generations ADD COLUMN IF NOT EXISTS persons_projected boolean NOT NULL DEFAULT false;

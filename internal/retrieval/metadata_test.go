@@ -38,3 +38,40 @@ func TestMetadataFiltersExcludeRoutesAndSurvivePluginRounds(t *testing.T) {
 		t.Fatalf("all routes excluded: %+v %v, projection calls %d", got, err, len(p.searched))
 	}
 }
+
+// Owns the upgrade boundary of a field added to the common filters: a
+// generation built before metadata.persons was projected lacks it on its
+// existing Versions, so a persons filter must be refused with the rebuild-required
+// error instead of returning partial results, alone or mixed with a rebuilt
+// Corpus, while every other filter and a rebuilt generation keep working.
+func TestPersonsFilterRequiresPersonsProjectedGenerations(t *testing.T) {
+	p := &fakeProjection{}
+	s := service(p, &fakeEmbeddings{})
+	rebuilt := content.Generation{ID: "new", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", MetadataProjected: true, ItemKeywordsProjected: true, PersonsProjected: true}
+	upgraded := rebuilt
+	upgraded.ID, upgraded.PersonsProjected = "old", false
+	s.Routing = spaceRouting{"new": rebuilt, "old": upgraded}
+	persons := []corpus.MetadataFilter{{Field: "metadata.persons", AnyOf: []any{"Ada Lovelace"}}}
+	search := func(ids []string, filters []corpus.MetadataFilter) error {
+		_, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "lexical", CorpusIDs: ids, Metadata: filters})
+		return err
+	}
+	for _, ids := range [][]string{{"old"}, {"new", "old"}} {
+		if err := search(ids, persons); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+			t.Errorf("persons filter on %v: error %v, want metadata_filter_unavailable", ids, err)
+		}
+	}
+	if len(p.searched) != 0 {
+		t.Fatalf("an unprojected generation was searched: %+v", p.searched)
+	}
+	language := []corpus.MetadataFilter{{Field: "metadata.language", AnyOf: []any{"fr"}}}
+	if err := search([]string{"new"}, persons); err != nil {
+		t.Errorf("persons filter on a rebuilt generation: %v", err)
+	}
+	if err := search([]string{"new", "old"}, language); err != nil {
+		t.Errorf("language filter on mixed generations: %v", err)
+	}
+	if err := search([]string{"old"}, nil); err != nil {
+		t.Errorf("unfiltered search on an upgraded generation: %v", err)
+	}
+}

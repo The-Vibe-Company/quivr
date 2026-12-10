@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -245,6 +246,12 @@ type Generation struct {
 	// modalities, so search can filter on them. Generations built before
 	// multimodal segments leave it false until they are rebuilt.
 	ModalityProjected bool
+	// PersonsProjected reports that every Version of the generation has its
+	// quivr.metadata persons in the search and catalog projections, so
+	// metadata.persons can filter, browse and count. A generation built before
+	// the field was common leaves it false until it is rebuilt: its older
+	// Versions carry persons only in their Part extensions.
+	PersonsProjected bool
 	// Spaces are the vector spaces whose named vectors the generation's
 	// objects carry, the served one first. SpacesProjected is false for a
 	// generation built before named spaces: it serves SpaceID only and
@@ -280,6 +287,14 @@ type GenerationSpace struct {
 	Role          string       `json:"role,omitempty"`
 	OwnerPluginID string       `json:"owner_plugin_id,omitempty"`
 	Index         *VectorIndex `json:"index,omitempty"`
+}
+
+// ProjectsFilter reports whether the generation's projections hold every field
+// the filters name. False means a filter, browse or facet on it would silently
+// miss the Versions published before the field was projected: refuse it and
+// ask for a rebuild instead.
+func (g Generation) ProjectsFilter(fields ...string) bool {
+	return g.PersonsProjected || !slices.Contains(fields, corpus.PersonsField)
 }
 
 // ServedFor returns the served space owned by a plugin in this generation.

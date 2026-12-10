@@ -112,13 +112,15 @@ func mcpSession(t *testing.T, url, profile string, calls ...[2]any) (tools []str
 // Owns the read tools of the MCP catalogue at the stdio seam: the schema takes
 // the full search filter and profile name and each tool reaches its public
 // route with the arguments the agent gave; search promotes the low-confidence,
-// degraded and excluded signals; read_record cuts text by Unicode code points.
+// degraded and excluded signals; read_record cuts text by Unicode code points;
+// a December date bucket drills down as gte its start and lte one millisecond
+// before the next, reaching the server with its millisecond bound intact.
 func TestMCPReadToolsReachThePublicAPI(t *testing.T) {
 	s, seen := mcpAPI(t)
 	searchArgs := map[string]any{"query": "météo", "corpus_ids": []string{"cor_1"}, "profile": "core.retrieve/default", "include_media": true, "filter": map[string]any{
 		"source_namespaces": []string{"feed"}, "modalities": []string{"text"}, "record_ids": []string{"rec_1"}, "version_ids": []string{"ver_1"},
 		"metadata": []any{
-			map[string]any{"field": "metadata.published_at", "gte": "2026-01-01T00:00:00Z", "lte": "2026-01-31T23:59:59Z"},
+			map[string]any{"field": "metadata.published_at", "gte": "2026-12-01T00:00:00.000Z", "lte": "2026-12-31T23:59:59.999Z"},
 			map[string]any{"field": "metadata.persons", "any_of": []string{"Ada"}},
 		}}}
 	tools, texts, failed := mcpSession(t, s.URL, "read",
@@ -155,7 +157,7 @@ func TestMCPReadToolsReachThePublicAPI(t *testing.T) {
 	_ = json.Unmarshal([]byte(seen("/v0/search")), &sent)
 	filter := sent["filter"].(map[string]any)
 	if sent["profile"] != "core.retrieve/default" || sent["include_media"] != true || len(filter) != 5 || len(filter["metadata"].([]any)) != 2 ||
-		filter["metadata"].([]any)[0].(map[string]any)["gte"] != "2026-01-01T00:00:00Z" {
+		filter["metadata"].([]any)[0].(map[string]any)["gte"] != "2026-12-01T00:00:00Z" || filter["metadata"].([]any)[0].(map[string]any)["lte"] != "2026-12-31T23:59:59.999Z" {
 		t.Errorf("search request %v", sent)
 	}
 	found := got(1)

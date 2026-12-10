@@ -510,7 +510,7 @@ func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.Reco
 			excluded = append(excluded, corpus.CorpusExclusion{CorpusID: id, Fields: missing})
 			continue
 		}
-		if len(filters) > 0 && !g.MetadataProjected {
+		if len(filters) > 0 && (!g.MetadataProjected || !g.ProjectsFilter(corpus.FieldNames(q.Metadata)...)) {
 			return q, nil, publicerr.MetadataFilterUnavailable
 		}
 		q.FilterRoutes = append(q.FilterRoutes, content.CatalogFilterRoute{CorpusID: id, GenerationID: g.ID, Generation: g, Filters: filters})

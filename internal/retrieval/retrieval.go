@@ -558,7 +558,7 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 				out.ExcludedCorpora = append(out.ExcludedCorpora, corpus.CorpusExclusion{CorpusID: id, Fields: missing})
 				continue
 			}
-			if !g.MetadataProjected {
+			if !g.MetadataProjected || !g.ProjectsFilter(corpus.FieldNames(q.Metadata)...) {
 				return out, publicerr.MetadataFilterUnavailable
 			}
 		}

@@ -325,3 +325,50 @@ func TestMultiCorpusRoutingReadsOverlap(t *testing.T) {
 		}
 	}
 }
+
+// Owns the public refusal at the upgrade boundary of metadata.persons for the
+// catalog routes: a Corpus on a generation built before the field was projected
+// lacks it on its existing Versions, so facets and filtered browsing refuse it
+// (rebuild required) instead of counting or listing a partial set, also when
+// mixed with a rebuilt Corpus, while other fields and rebuilt Corpora work.
+func TestPersonsCatalogRoutesRequireRebuiltGeneration(t *testing.T) {
+	routing := &facetRouting{generations: map[string]content.Generation{
+		"corpus_a": {ID: "g_a", MetadataProjected: true, PersonsProjected: true},
+		"corpus_b": {ID: "g_b", MetadataProjected: true},
+	}}
+	storage := &facetStorage{}
+	keys := map[string]corpus.Scope{catalogReader: {Organization: "org_a", Actions: []string{"content:read"}, Corpora: []string{"*"}}}
+	catalog := content.RoutedCatalog{RecordCatalog: &memoryCatalog{}, Index: &catalogCursorFixture{}, Fence: &catalogCursorFixture{}}
+	handler, err := httpapi.New(knownCorpora{}, content.Service{Facets: storage, Catalog: catalog}, retrieval.Service{Routing: routing}, uploads.Service{}, keys, catalogCursorKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(checkedAPI(t, handler))
+	defer server.Close()
+	facets := func(ids, field, filter string, status int) {
+		t.Helper()
+		body := `{"corpus_ids":[` + ids + `],"fields":[{"field":"` + field + `"}]` + filter + `}`
+		response, e := operationCall(t, server, "POST", "/v0/facets", catalogReader, "application/json", body)
+		if response.StatusCode != status || (status == 422 && e["code"] != "metadata_filter_unavailable") {
+			t.Fatalf("%s: status %d (%v), want %d", body, response.StatusCode, e, status)
+		}
+	}
+	const personsFilter = `,"filter":{"metadata":[{"field":"metadata.persons","any_of":["Ada Lovelace"]}]}`
+	facets(`"corpus_b"`, "metadata.persons", "", 422)
+	facets(`"corpus_b"`, "metadata.language", personsFilter, 422)
+	facets(`"corpus_a","corpus_b"`, "metadata.persons", "", 422)
+	facets(`"corpus_a"`, "metadata.persons", personsFilter, 200)
+	facets(`"corpus_b"`, "metadata.language", "", 200)
+
+	browse := func(corpora, field string, status int) {
+		t.Helper()
+		path := "/v0/records?" + corpora + "&metadata=" + url.QueryEscape(`[{"field":"`+field+`","any_of":["x"]}]`)
+		if got := getJSON(t, server, path, catalogReader, status); status == 422 && got["code"] != "metadata_filter_unavailable" {
+			t.Fatalf("%s: %v", path, got)
+		}
+	}
+	browse("corpus_id=corpus_b", "metadata.persons", 422)
+	browse("corpus_ids=corpus_a,corpus_b", "metadata.persons", 422)
+	browse("corpus_id=corpus_a", "metadata.persons", 200)
+	browse("corpus_id=corpus_b", "metadata.language", 200)
+}

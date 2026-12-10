@@ -258,7 +258,7 @@ Narrow the search with filter: filter.metadata (for example published_at gte/lte
               "field": {
                 "type": "string",
                 "pattern": "^(metadata\\.)?[a-z][a-z0-9_]{0,63}$",
-                "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons) or a field the Corpus mapping declares filterable; facets lists the values that exist"
+                "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons; metadata.persons needs a Corpus built after that field was projected, else the call fails with metadata_filter_unavailable until the Corpus is rebuilt) or a field the Corpus mapping declares filterable; facets lists the values that exist"
               },
               "any_of": {
                 "type": "array",
@@ -279,17 +279,17 @@ Narrow the search with filter: filter.metadata (for example published_at gte/lte
                     }
                   ]
                 },
-                "description": "exact equality with one value, or any of several; an array field such as metadata.persons matches when any element equals a value"
+                "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.persons matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
               },
               "gte": {
                 "type": "string",
                 "minLength": 1,
-                "description": "inclusive lower bound for a datetime field such as metadata.published_at, an RFC 3339 timestamp with an offset, for example 2026-01-01T00:00:00Z; the server normalizes it to UTC"
+                "description": "inclusive lower bound for a datetime field such as metadata.published_at, an RFC 3339 timestamp with an offset, for example 2026-01-01T00:00:00Z; the server normalizes it to UTC milliseconds, truncating finer digits. For a date facet bucket, the bucket value"
               },
               "lte": {
                 "type": "string",
                 "minLength": 1,
-                "description": "inclusive upper bound for a datetime field, an RFC 3339 timestamp with an offset"
+                "description": "inclusive upper bound for a datetime field, an RFC 3339 timestamp with an offset. For a date facet bucket, one millisecond before the next UTC bucket starts, such as 2026-12-31T23:59:59.999Z for a December bucket"
               }
             }
           },
@@ -353,7 +353,9 @@ Description the agent receives:
 
 ```text
 Count the current documents of Corpora by the values of metadata fields, or by date, to see what a Corpus holds before filtering a search. No question is needed.
-Returns {"items": [{"field", "buckets": [{"value", "count"}]}], "excluded_corpora", "as_of", "approximate"}. Each field gives its most frequent values, at most limit (default 20). A datetime field such as metadata.published_at needs interval day, month or year and returns UTC bucket starts, oldest first; an array field counts each element. Pass a bucket value back as an any_of value of a search filter.metadata predicate. Corpora lacking a requested field are named in excluded_corpora. accuracy fast may answer from snapshots or a sample, marked by as_of or approximate; the default is exact.
+Returns {"items": [{"field", "buckets": [{"value", "count"}]}], "excluded_corpora", "as_of", "approximate"}. Each field gives its most frequent values, at most limit (default 20). A datetime field such as metadata.published_at needs interval day, month or year; its bucket values are UTC bucket starts, oldest first, such as 2026-12-01T00:00:00Z for December 2026. An array field counts each element.
+To search or list the documents of a value bucket (a language, a tag, a person), pass its value as an any_of value of a filter.metadata predicate. Never use any_of for a date bucket: it means exact equality and would match only documents published at the very instant of the bucket start. Use gte and lte, which are inclusive and compared in UTC milliseconds: gte is the bucket value and lte is one millisecond before the next UTC bucket starts. A day bucket 2026-02-28T00:00:00Z is gte 2026-02-28T00:00:00.000Z and lte 2026-02-28T23:59:59.999Z, a month bucket 2026-12-01T00:00:00Z is lte 2026-12-31T23:59:59.999Z and a year bucket 2026-01-01T00:00:00Z is lte 2026-12-31T23:59:59.999Z. Filtering on metadata.persons, or counting it, is refused with metadata_filter_unavailable for a Corpus built before the field was projected, until the Corpus is rebuilt; other fields still work.
+Corpora lacking a requested field are named in excluded_corpora. accuracy fast may answer from snapshots or a sample, marked by as_of or approximate; the default is exact.
 ```
 
 | Argument | Type | Required | Description |
@@ -457,7 +459,7 @@ Returns {"items": [{"field", "buckets": [{"value", "count"}]}], "excluded_corpor
               "field": {
                 "type": "string",
                 "pattern": "^(metadata\\.)?[a-z][a-z0-9_]{0,63}$",
-                "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons) or a field the Corpus mapping declares filterable; facets lists the values that exist"
+                "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons; metadata.persons needs a Corpus built after that field was projected, else the call fails with metadata_filter_unavailable until the Corpus is rebuilt) or a field the Corpus mapping declares filterable; facets lists the values that exist"
               },
               "any_of": {
                 "type": "array",
@@ -478,17 +480,17 @@ Returns {"items": [{"field", "buckets": [{"value", "count"}]}], "excluded_corpor
                     }
                   ]
                 },
-                "description": "exact equality with one value, or any of several; an array field such as metadata.persons matches when any element equals a value"
+                "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.persons matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
               },
               "gte": {
                 "type": "string",
                 "minLength": 1,
-                "description": "inclusive lower bound for a datetime field such as metadata.published_at, an RFC 3339 timestamp with an offset, for example 2026-01-01T00:00:00Z; the server normalizes it to UTC"
+                "description": "inclusive lower bound for a datetime field such as metadata.published_at, an RFC 3339 timestamp with an offset, for example 2026-01-01T00:00:00Z; the server normalizes it to UTC milliseconds, truncating finer digits. For a date facet bucket, the bucket value"
               },
               "lte": {
                 "type": "string",
                 "minLength": 1,
-                "description": "inclusive upper bound for a datetime field, an RFC 3339 timestamp with an offset"
+                "description": "inclusive upper bound for a datetime field, an RFC 3339 timestamp with an offset. For a date facet bucket, one millisecond before the next UTC bucket starts, such as 2026-12-31T23:59:59.999Z for a December bucket"
               }
             }
           },
@@ -595,7 +597,7 @@ Returns {"items": [{"record_id", "source", "current_version_id", "withdrawn"}], 
           "field": {
             "type": "string",
             "pattern": "^(metadata\\.)?[a-z][a-z0-9_]{0,63}$",
-            "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons) or a field the Corpus mapping declares filterable; facets lists the values that exist"
+            "description": "a common field (metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country, metadata.place, metadata.persons; metadata.persons needs a Corpus built after that field was projected, else the call fails with metadata_filter_unavailable until the Corpus is rebuilt) or a field the Corpus mapping declares filterable; facets lists the values that exist"
           },
           "any_of": {
             "type": "array",
@@ -616,17 +618,17 @@ Returns {"items": [{"record_id", "source", "current_version_id", "withdrawn"}], 
                 }
               ]
             },
-            "description": "exact equality with one value, or any of several; an array field such as metadata.persons matches when any element equals a value"
+            "description": "exact equality with one value, or any of several, for value fields such as metadata.language or metadata.tags; an array field such as metadata.persons matches when any element equals a value. Not for a date range or a date facet bucket: use gte and lte"
           },
           "gte": {
             "type": "string",
             "minLength": 1,
-            "description": "inclusive lower bound for a datetime field such as metadata.published_at, an RFC 3339 timestamp with an offset, for example 2026-01-01T00:00:00Z; the server normalizes it to UTC"
+            "description": "inclusive lower bound for a datetime field such as metadata.published_at, an RFC 3339 timestamp with an offset, for example 2026-01-01T00:00:00Z; the server normalizes it to UTC milliseconds, truncating finer digits. For a date facet bucket, the bucket value"
           },
           "lte": {
             "type": "string",
             "minLength": 1,
-            "description": "inclusive upper bound for a datetime field, an RFC 3339 timestamp with an offset"
+            "description": "inclusive upper bound for a datetime field, an RFC 3339 timestamp with an offset. For a date facet bucket, one millisecond before the next UTC bucket starts, such as 2026-12-31T23:59:59.999Z for a December bucket"
           }
         }
       },

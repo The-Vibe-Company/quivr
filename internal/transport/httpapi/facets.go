@@ -1046,6 +1046,15 @@ func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.S
 	}{counts.Items, exclusionsToTransport(excluded), counts.AsOf, counts.Approximate || counts.SampleFraction > 0, counts.SampleFraction})
 }
 
+// facetFieldNames lists the fields a facet request counts or filters on.
+func facetFieldNames(q content.FacetQuery) []string {
+	names := corpus.FieldNames(q.Records.Metadata)
+	for _, f := range q.Fields {
+		names = append(names, f.Field)
+	}
+	return names
+}
+
 func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.FacetQuery, routes map[string]content.CatalogCorpus) (content.FacetQuery, []corpus.CorpusExclusion, error) {
 	if a.Retrieval.Routing == nil {
 		return q, nil, publicerr.ContentUnavailable
@@ -1090,7 +1099,7 @@ func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.Fac
 			excluded = append(excluded, corpus.CorpusExclusion{CorpusID: id, Fields: fields})
 			continue
 		}
-		if !g.MetadataProjected {
+		if !g.MetadataProjected || !g.ProjectsFilter(facetFieldNames(q)...) {
 			return q, nil, publicerr.MetadataFilterUnavailable
 		}
 		for i, f := range q.Fields {

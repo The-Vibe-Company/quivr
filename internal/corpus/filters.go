@@ -44,6 +44,11 @@ type CorpusExclusion struct {
 	Fields   []string `json:"fields"`
 }
 
+// PersonsField is the common field whose projection older generations lack:
+// Versions published before it was filterable never wrote it. A generation
+// answers it only when it is persons projected (content.Generation).
+const PersonsField = "metadata.persons"
+
 // CommonFilterFields use a distinct logical prefix so existing Corpus mappings
 // named language or tags retain their meaning.
 func CommonFilterFields() []Field {
@@ -60,6 +65,16 @@ func CommonFilterFields() []Field {
 	}
 	return out
 }
+
+// FieldNames lists the fields the filters name, in order.
+func FieldNames(filters []MetadataFilter) []string {
+	names := make([]string, len(filters))
+	for i, f := range filters {
+		names[i] = f.Field
+	}
+	return names
+}
+
 func FilterFields(fields []Field) []Field {
 	out := CommonFilterFields()
 	for _, f := range fields {
