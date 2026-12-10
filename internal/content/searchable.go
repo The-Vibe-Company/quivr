@@ -1718,6 +1718,9 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 			if b0 < 0 || b1 > int64(len(text)) {
 				return ErrArtifactCorrupt
 			}
+			if !runeBoundary(text, int(b0)) || !runeBoundary(text, int(b1)) {
+				return ErrArtifactCorrupt
+			}
 			cut, valid := ix.cut(int(b0), int(b1), req.source.Start, req.source.End)
 			if !valid || !hashMatches(cut, req.digest) {
 				return ErrArtifactCorrupt
@@ -1957,8 +1960,9 @@ func (p *blobPrefetch) start(located map[int]Located) {
 }
 
 // startBlobs starts the reads of the blobs the excerpt pass cuts l from.
-// Packed sub-ranges of large blobs are left to the excerpt pass, which reads
-// only their spanned bytes, when range reads are available. The caller holds p.mu.
+// Single-source packed sub-ranges of large blobs with a recorded excerpt
+// digest are left to the excerpt pass, which reads only their spanned bytes,
+// when range reads are available. The caller holds p.mu.
 func (p *blobPrefetch) startBlobs(l Located) {
 	p.startRead(l.ExtensionsBlob)
 	_, rangeReads := p.s.Blobs.(RangeBlobReader)
@@ -1967,13 +1971,10 @@ func (p *blobPrefetch) startBlobs(l Located) {
 		p.startRead(l.ManifestBlob)
 	case len(l.Sources) > 0:
 		for _, source := range l.Sources {
-			if rangeReads && source.Pack.smallRange(source.Blob.Size) {
-				continue
-			}
 			p.startRead(source.Blob)
 		}
 	default:
-		if rangeReads && l.Pack.smallRange(l.Blob.Size) {
+		if rangeReads && l.TextSHA256 != "" && l.Pack.smallRange(l.Blob.Size) {
 			return
 		}
 		p.startRead(l.Blob)
