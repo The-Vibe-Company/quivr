@@ -125,10 +125,11 @@ func mergeShardRows(results [][]itemRow, branch searchBranch, order searchOrder,
 // fuses within one tenant, so each sub-tenant would rescale its own best
 // match to the top. Instead the keyword and vector legs are read as merged
 // top-limit windows over all sub-tenants and fused once with the request's
-// alpha and fusion, as item search fuses its legs.
+// alpha and fusion, as item search fuses its legs. A crop-tier read fuses the
+// same way, its vector leg ranking both graphs.
 func (s *Store) searchFusedHybrid(ctx context.Context, collection string, branch searchBranch, where filter, limit int) ([]itemRow, error) {
 	lexical := branch
-	lexical.mode, lexical.vector, lexical.target = "lexical", nil, ""
+	lexical.mode, lexical.vector, lexical.target, lexical.crop = "lexical", nil, "", nil
 	semantic := branch
 	semantic.mode, semantic.query, semantic.properties, semantic.match = "semantic", "", nil, nil
 	var sparseRows, denseRows []itemRow

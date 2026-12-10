@@ -37,6 +37,12 @@ type VectorIndexSetting struct {
 	// one tenant. It is deployment-wide: a generation's spaces share their
 	// objects, so a space override cannot set it.
 	ShardCount *int `json:"shard_count,omitempty"`
+
+	// Crop stores the vectors of segments with an image region label
+	// (visual crops) of generations built from now on under a second graph
+	// with these settings, rq-8 when its quantization is omitted. A space
+	// override's crop replaces the deployment's. Omitted keeps one graph.
+	Crop *VectorIndexSetting `json:"crop,omitempty"`
 }
 
 // VectorIndexConfig is the deployment's vector index setting, rq-8 when
@@ -98,6 +104,16 @@ func (c VectorIndexConfig) For(key, id string) content.VectorIndex {
 	} else if out.Quantization != content.QuantizationRQ8 && out.Quantization != content.QuantizationRQ4 {
 		out.RescoreLimit = 0
 	}
+	crop := c.Crop
+	if override.Crop != nil {
+		crop = override.Crop
+	}
+	if crop != nil {
+		// A crop setting resolves alone: it inherits nothing from the
+		// primary graph's. Invalid nested settings stay for Validate.
+		index := VectorIndexConfig{VectorIndexSetting: *crop}.For("", "")
+		out.Crop = &index
+	}
 	return out
 }
 
@@ -122,6 +138,14 @@ func (cfg Config) projectionSpaces(pins *plugins.PinSet) []content.RegisteredSpa
 		index.DynamicEFMin = 0
 		index.DynamicEFMax = 0
 		index.DynamicEFFactor = 0
+		if crop := index.Crop; crop != nil {
+			crop.InitialRescoreLimit = crop.RescoreLimit
+			crop.RescoreLimit = 0
+			crop.EF = 0
+			crop.DynamicEFMin = 0
+			crop.DynamicEFMax = 0
+			crop.DynamicEFFactor = 0
+		}
 	}
 	return spaces
 }

@@ -234,6 +234,9 @@ type searchBranch struct {
 	groupBy    string
 	groupCount int
 	groupSize  int
+	// crop, on a semantic branch of a crop-tier generation, also ranks its
+	// crop vector; the read then merges both graphs (see searchCropTierRows).
+	crop *cropLeg
 }
 
 // errKeywordMatch rejects a keyword match Weaviate cannot apply as asked.

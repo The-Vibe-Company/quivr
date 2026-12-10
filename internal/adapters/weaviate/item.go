@@ -399,6 +399,9 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 // searchRowFields is searchRows with extra short filter properties (object
 // kind, modality) that do not imply a passage text read.
 func (s *Store) searchRowFields(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, extra, display []string) ([]itemRow, error) {
+	if branch.crop != nil {
+		return s.searchCropTierRows(ctx, collection, branch, where, order, limit, item, text, extra, display)
+	}
 	if fan := shardFanoutFrom(ctx); fan != nil {
 		return s.searchShardRows(ctx, fan, collection, branch, where, order, limit, item, text, extra, display)
 	}
@@ -2624,11 +2627,11 @@ func itemBM25(p *itemPartition, query string, match *retrieval.KeywordMatch) []s
 }
 
 func (s *Store) itemDense(ctx context.Context, collection string, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, limit int, grouped bool, displayRows map[displayRowID]itemRow) (map[candidateID]content.Candidate, error) {
-	where, matched, err := s.itemWhereMatched(ctx, routes, scope, q, "vector")
+	parts, matched, err := s.itemWhereParts(ctx, routes, scope, q, "vector")
 	if err != nil || !matched {
 		return nil, err
 	}
-	target := ""
+	target, crop := "", ""
 	for _, r := range routes {
 		space := q.Space
 		if space == "" {
@@ -2638,7 +2641,8 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		if target != "" && target != name {
 			return nil, errors.New("routes store different vectors")
 		}
-		target = name
+		// The primary name determines the crop vector's.
+		target, crop = name, cropVectorName(r.Generation, space)
 		if err := s.ensureVectors(ctx, r.Generation); err != nil {
 			return nil, err
 		}
@@ -2647,7 +2651,13 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	if err != nil {
 		return nil, err
 	}
-	branch := searchBranch{mode: "semantic", vector: vector, target: target}
+	where := parts.exact()
+	unlabelled := where
+	if crop != "" {
+		parts.region = filter{}
+		unlabelled = parts.exact()
+	}
+	branch, where := cropTierBranch(searchBranch{mode: "semantic", vector: vector, target: target}, crop, q.RegionLabels, where, unlabelled)
 	dense := make(map[candidateID]content.Candidate, limit)
 	maxDepth := limit
 	startDepth := limit

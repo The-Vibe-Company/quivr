@@ -633,6 +633,7 @@ func (s *Store) grpcProjectionRows(ctx context.Context, collection string, where
 		row := projectionRow{
 			SegmentID: fields["segmentId"].GetTextValue(), Revision: fields[embeddingRevision].GetIntValue(),
 			Kind: fields[itemKind].GetTextValue(), LexicalText: fields[lexicalProperty].GetTextValue(),
+			RegionLabel: fields[regionLabelProperty].GetTextValue(),
 		}
 		m := result.GetMetadata()
 		row.Additional.ID = m.GetId()
