@@ -299,6 +299,12 @@ test("the Explorer relays search phases without hashing a dynamic search answer"
       { phase: "encode", p50_ms: 7, p95_ms: 7 },
     ],
   });
+  // A repeat search served from the BFF searchCache must not re-record stale Server-Timing.
+  const cached = await fetch(base + "/demo/explore?corpora=demo&q=harbor");
+  assert.equal(cached.status, 200);
+  assert.deepEqual((await cached.json()).items.map((item) => item.record_id), ["rec_1"]);
+  const phasesAfterCache = await fetch(base + "/demo/admin/search-phases");
+  assert.equal((await phasesAfterCache.json()).searches, 1);
   // The search reached the engine once, unchanged apart from the Explorer's limits.
   const searches = seen.filter((call) => call.method === "POST" && new URL(call.url, "http://core").pathname === "/v0/search");
   assert.equal(searches.length, 1);
@@ -4319,6 +4325,16 @@ test("GET /demo/explore/stream streams fast before deep with X-Accel-Buffering: 
   assert.equal(thirdFrame.event, "done");
   assert.deepEqual(thirdFrame.data, { stage: "deep" });
   assert.equal(await readNextFrame(), null);
+
+  // Repeating the same streamed query hits the warm deep cache and does not re-record Server-Timing.
+  const phasesBeforeCachedStream = await (await fetch(`${base}/demo/admin/search-phases`)).json();
+  const cachedStreamRes = await fetch(`${base}/demo/explore/stream?q=port&modality=text`);
+  assert.equal(cachedStreamRes.status, 200);
+  const cachedStreamBody = await cachedStreamRes.text();
+  assert.match(cachedStreamBody, /event: deep/);
+  assert.doesNotMatch(cachedStreamBody, /event: fast/);
+  const phasesAfterCachedStream = await (await fetch(`${base}/demo/admin/search-phases`)).json();
+  assert.equal(phasesAfterCachedStream.searches, phasesBeforeCachedStream.searches);
 
   // 3. Non-streaming GET /demo/explore remains 100% intact with JSON + Server-Timing.
   const jsonRes = await fetch(`${base}/demo/explore?q=json-check&modality=text`);

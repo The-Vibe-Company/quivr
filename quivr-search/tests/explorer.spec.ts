@@ -896,15 +896,13 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
   await nextImage.getByRole("button", { name: "Fermer la visionneuse" }).click();
   expect(requests.map((params) => params.get("modality")).sort()).toEqual(["image", "text"]);
 
-  const beforeImages = requests.length;
   await strip.getByRole("button", { name: "Voir toutes les images" }).click();
   await expect(page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Images" }))
     .toHaveAttribute("aria-pressed", "true");
-  // The strip's answer is already cached under the Images mode: no new read.
-  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveCount(16);
+  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveCount(17);
   await expect(strip).toHaveCount(0);
   expect(Object.fromEntries(new URL(page.url()).searchParams)).toMatchObject({ q: "harbor", corpora: "wires", modality: "image" });
-  expect(requests.length).toBe(beforeImages);
+  expect(Object.fromEntries(requests.at(-1)!)).toEqual({ q: "harbor", corpora: "wires", modality: "image" });
 
   await page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Tout" }).click();
   await thumbnail.click();
@@ -992,6 +990,24 @@ test("une recherche et ses modes réutilisent le cache client sans nouvelle lect
   await modality.getByRole("button", { name: "Tout" }).click();
   await expect(rows(page)).toHaveCount(2);
   expect(reads.length).toBe(cached);
+
+  // Retrying after a failed search refreshes cleanly without permanently disabling recentExplore.
+  let failOnce = true;
+  await page.route((url) => url.pathname === "/demo/explore" && url.searchParams.get("q") === "retry-cache", (route) => {
+    if (failOnce && route.request().url().includes("modality=text")) {
+      failOnce = false;
+      return route.fulfill({ status: 503, json: { message: "Erreur temporaire." } });
+    }
+    return route.fallback();
+  });
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("retry-cache");
+  await expect(page.getByRole("button", { name: "Réessayer" })).toBeVisible();
+  await page.getByRole("button", { name: "Réessayer" }).click();
+  await expect(rows(page)).toHaveCount(2);
+  const afterRetry = reads.length;
+  await modality.getByRole("button", { name: "Textes" }).click();
+  await expect(rows(page)).toHaveCount(2);
+  expect(reads.length).toBe(afterRetry);
 });
 
 test("Tout garde le rail d’images sur le profil rapide quand Approfondie est choisie", async ({ page }) => {

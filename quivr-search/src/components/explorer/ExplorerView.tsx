@@ -351,6 +351,7 @@ export function ExplorerView({
     modality,
     fields: countedFields,
     enabled: listActive && typed && !visual,
+    paused: Boolean(state.q && status === "loading"),
     onUnauthorized,
   });
 
@@ -463,7 +464,7 @@ export function ExplorerView({
     };
     Promise.resolve().then(async () => {
       signal.throwIfAborted();
-      const cached = !attempt ? recentExplore.get(listKey) : undefined;
+      const cached = recentExplore.get(listKey);
       if (cached) {
         show(cached.page, cached.lead);
         if (cached.parallel) setImageStrip({ key: listKey, ...cached.parallel });
@@ -511,7 +512,11 @@ export function ExplorerView({
           recentExplore.set(listKey, { page: textPage, lead: textLead, parallel: strip });
           recentExplore.set(keyFor("text"), { page: textPage, lead: textLead });
         }
-        if (images?.status === "fulfilled")
+        if (
+          images?.status === "fulfilled" &&
+          !images.value.page.bounded &&
+          images.value.page.items.length < IMAGE_STRIP_LIMIT
+        )
           recentExplore.set(keyFor("image"), { page: images.value.page, lead: leadOf(images.value.page) });
       }
     }).catch(showError);
@@ -899,13 +904,18 @@ export function ExplorerView({
     </EmptyState>
   );
 
+  const retryList = useCallback(() => {
+    recentExplore.clear();
+    setAttempt((n) => n + 1);
+  }, []);
+
   // The gallery: the search by image's results, or the documents with an image.
   const galleryStatus = visual ? (blobId ? foundStatus : "loading") : status;
   const galleryBody =
     galleryStatus === "error" ? (
       <Notice
         title="Les images ne s’affichent pas."
-        onRetry={() => setAttempt((n) => n + 1)}
+        onRetry={retryList}
         actions={
           visual ? (
             <button type="button" className="button" onClick={image.clear}>
@@ -955,7 +965,7 @@ export function ExplorerView({
   // The recordings: cards that open the player at the passage found.
   const audioBody =
     status === "error" ? (
-      <Notice title="Les enregistrements ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>
+      <Notice title="Les enregistrements ne s’affichent pas." onRetry={retryList}>
         {error}
       </Notice>
     ) : items.length === 0 && (status === "loading" || !pageCurrent) ? (
@@ -1241,7 +1251,7 @@ export function ExplorerView({
                 {items.length === 0 && status !== "error" && (status === "loading" || !pageCurrent) ? (
                   <WireSkeleton />
                 ) : status === "error" ? (
-                  <Notice title="Les documents ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>
+                  <Notice title="Les documents ne s’affichent pas." onRetry={retryList}>
                     {error}
                   </Notice>
                 ) : workspacePage && items.length === 0 && !nextCursor ? (

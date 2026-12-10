@@ -59,6 +59,8 @@ const FACET_STALE_MS = FACET_FRESH_MS + 120_000;
 // Short-lived search result cache (bounded LRU) for repeated queries.
 export const MAX_SEARCH_CACHE = 64;
 export const SEARCH_CACHE_TTL_MS = 15_000;
+// Marks pages served from the BFF searchCache so server.mjs does not re-record stale Server-Timing.
+export const FROM_SEARCH_CACHE = Symbol("quivr.explore.fromSearchCache");
 // A search's upstream bound, its keyword retry's too: as long as the browser
 // waits (src/lib/search.ts), above the engine's own hard search deadline.
 export const SEARCH_TIMEOUT_MS = 35_000;
@@ -1706,7 +1708,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
           }
         }
       }
-      return cached;
+      return { ...cached, [FROM_SEARCH_CACHE]: true };
     }
     return coalesce(
       searchInFlight,
@@ -1715,7 +1717,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       SEARCH_TIMEOUT_MS,
       async (sharedSignal) => {
         const fresh = getCachedSearch(key);
-        if (fresh) return fresh;
+        if (fresh) return { ...fresh, [FROM_SEARCH_CACHE]: true };
         const generation = searchCacheGeneration;
         const value = await runSearch(ids, predicates, query, modality, profile, limit, sharedSignal, sharedSources);
         sharedSignal.throwIfAborted();
@@ -2333,6 +2335,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     if (data.low_confidence) page.low_confidence = true;
     if (data.fallback) page.fallback = data.fallback;
     if (data.timing) page.timing = data.timing;
+    if (data?.[FROM_SEARCH_CACHE]) page[FROM_SEARCH_CACHE] = true;
     return page;
   }
 
@@ -2471,7 +2474,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
           try {
             const infos = await resolveCorpora();
             corporaSettled = true;
-            const deepPage = await buildPage(cachedDeep, infos, modality, signal);
+            const deepPage = await buildPage({ ...cachedDeep, [FROM_SEARCH_CACHE]: true }, infos, modality, signal);
             if (signal.aborted) return;
             await onEvent?.("deep", deepPage);
             if (!signal.aborted) await onEvent?.("done", { stage: "deep" });

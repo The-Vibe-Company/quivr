@@ -20,7 +20,7 @@ import { createPhaseWindow } from "./phases.mjs";
 import { activePlugins } from "./admin-plugins.mjs";
 import { corporaPicker, createViews } from "./views.mjs";
 import { demoCorpora } from "./corpora.mjs";
-import { createExplorer, createHistory } from "./explore.mjs";
+import { createExplorer, createHistory, FROM_SEARCH_CACHE } from "./explore.mjs";
 import { createImages } from "./images.mjs";
 import { createRecordReads } from "./record-reads.mjs";
 
@@ -1835,10 +1835,12 @@ async function handle(req, res) {
               if (left.signal.aborted || res.destroyed || res.writableEnded) return;
               if (event === "fast" || event === "deep") {
                 seedRecordCorpora(data.items, left.signal);
-                const timing = data.timing && Object.keys(data.timing).length
-                  ? Object.entries(data.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
-                  : "";
-                if (timing) searchPhases.record(timing);
+                if (!data[FROM_SEARCH_CACHE]) {
+                  const timing = data.timing && Object.keys(data.timing).length
+                    ? Object.entries(data.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
+                    : "";
+                  if (timing) searchPhases.record(timing);
+                }
               }
               writeEvent(event, data);
             },
@@ -1884,8 +1886,9 @@ async function handle(req, res) {
         const page = await explorer.page(url.searchParams, left.signal);
         await seedRecordCorpora(page.items);
         // Relay the engine's phases as the direct search route does, and keep
-        // them for the Admin tab's per-phase numbers.
-        const timing = page.timing && Object.keys(page.timing).length
+        // them for the Admin tab's per-phase numbers. Skip recording stale
+        // Server-Timing on BFF searchCache hits.
+        const timing = !page[FROM_SEARCH_CACHE] && page.timing && Object.keys(page.timing).length
           ? Object.entries(page.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
           : "";
         if (timing) searchPhases.record(timing);
