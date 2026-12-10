@@ -88,6 +88,9 @@ type kind struct {
 	config       *jsonschema.Schema
 	credential   *jsonschema.Schema
 	routeSchemas map[string]*jsonschema.Schema
+	// routeIndex is the immutable first-wins index of the declared API
+	// routes, nil when the kind declares none.
+	routeIndex routeIndex
 	// optional: the manifest sets credential_required: false.
 	optional bool
 }
@@ -159,6 +162,7 @@ func New(path string, opts ...Option) (*Plugin, error) {
 			}
 		}
 		if declared.API != nil {
+			k.routeIndex = newRouteIndex(declared.API)
 			for _, route := range declared.API.Routes {
 				if len(route.RequestSchema) == 0 || string(route.RequestSchema) == "null" {
 					continue

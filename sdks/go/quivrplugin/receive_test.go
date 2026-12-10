@@ -271,6 +271,93 @@ func TestRouteOnlyPushKindRefusesLegacyReceive(t *testing.T) {
 	}
 }
 
+func TestRouteIndexIsFirstWinsAndImmutable(t *testing.T) {
+	api := &ConnectorAPI{Routes: []ConnectorAPIRoute{
+		{Name: "event", Method: "POST", Path: "events/{category}"},
+		{Name: "challenge", Method: "GET", Path: "challenge"},
+		{Name: "event", Method: "PUT", Path: "other"},
+	}}
+	index := newRouteIndex(api)
+	for name, lookup := range map[string]func(string) *ConnectorAPIRoute{
+		"index":  func(n string) *ConnectorAPIRoute { return index[n] },
+		"linear": func(n string) *ConnectorAPIRoute { return declaredRoute(api, n) },
+	} {
+		if got := lookup("event"); got == nil || got.Method != "POST" || got.Path != "events/{category}" {
+			t.Fatalf("%s: duplicate route name resolved to %+v, want the first declaration", name, got)
+		}
+		if got := lookup("missing"); got != nil {
+			t.Fatalf("%s: undeclared route resolved to %+v", name, got)
+		}
+	}
+	if newRouteIndex(nil) != nil || declaredRoute(nil, "event") != nil {
+		t.Fatal("a kind without an API declaration has routes")
+	}
+	api.Routes[0].Method = "DELETE"
+	api.Routes = append(api.Routes[:0:0], ConnectorAPIRoute{Name: "replaced", Method: "GET", Path: "x"})
+	if got := index["event"]; got == nil || got.Method != "POST" || got.Path != "events/{category}" {
+		t.Fatalf("index followed a mutation of ConnectorAPI.Routes: %+v", got)
+	}
+	if index["replaced"] != nil {
+		t.Fatal("index picked up a route added after it was built")
+	}
+}
+
+func TestDeclaredRoutesIgnoreManifestMutationAfterNew(t *testing.T) {
+	p, err := New("testdata/routes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.MustConnector("events", fake{}).MustConnector("alerts", fake{})
+	calls := 0
+	for _, r := range [][2]string{{"events", "event"}, {"events", "challenge"}, {"alerts", "event"}} {
+		if err := p.Route(r[0], r[1], func(context.Context, *ReceiveRequest) (*Delivery, error) {
+			calls++
+			return Accept(), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := p.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := p.Manifest().Connector.Kinds["events"].API
+	api.Routes[0].Method, api.Routes[0].Path = "PUT", "elsewhere"
+	api.Routes = append(api.Routes, ConnectorAPIRoute{Name: "late", Method: "POST", Path: "late", Auth: "quivr_key"})
+	status, out, raw := call(h, receiveRoute, routeReceiveBody("events", "event", "POST", "events/news", map[string]any{"text": "hello"}))
+	if status != 200 || out["verdict"] != "accepted" || calls != 1 {
+		t.Fatalf("declared route after manifest mutation: status %d calls %d: %s", status, calls, raw)
+	}
+	status, out, raw = call(h, receiveRoute, routeReceiveBody("events", "late", "POST", "late", map[string]any{}))
+	if status != 400 || out["code"] != "unknown_route" || calls != 1 {
+		t.Fatalf("route added after New: status %d calls %d: %s", status, calls, raw)
+	}
+}
+
+func TestReceiveEmptyBodyIsNonNil(t *testing.T) {
+	want, err := base64.StdEncoding.DecodeString("")
+	if err != nil || want == nil {
+		t.Fatalf("DecodeString(\"\") = %v, %v", want, err)
+	}
+	var got []byte
+	gotSet := false
+	p := newPushPlugin(t, nil, func(r *ReceiveRequest) (*Delivery, error) {
+		got, gotSet = r.Request.Body(), true
+		return Respond(200, "text/plain", "ok"), nil
+	})
+	h, err := p.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, raw := call(h, receiveRoute, receiveBody("GET", "", map[string][]string{}, nil))
+	if status != 200 || !gotSet {
+		t.Fatalf("status %d: %s", status, raw)
+	}
+	if got == nil || len(got) != 0 {
+		t.Fatalf("Body() = %#v, want a non-nil empty slice like DecodeString(\"\")", got)
+	}
+}
+
 func TestFetchReportsACoherentPushStatus(t *testing.T) {
 	for name, c := range map[string]struct {
 		push *PushStatus
@@ -548,24 +635,17 @@ func BenchmarkDeclaredRouteLookup(b *testing.B) {
 	}
 	api := &ConnectorAPI{Routes: routes}
 	target := routes[len(routes)-1].Name
-	_ = declaredRoute(api, target)
+	index := newRouteIndex(api)
 	b.Run("linear", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			var got *ConnectorAPIRoute
-			for i := range api.Routes {
-				if api.Routes[i].Name == target {
-					got = &api.Routes[i]
-					break
-				}
-			}
-			benchmarkRoute = got
+			benchmarkRoute = declaredRoute(api, target)
 		}
 	})
 	b.Run("indexed", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			benchmarkRoute = declaredRoute(api, target)
+			benchmarkRoute = index[target]
 		}
 	})
 }
