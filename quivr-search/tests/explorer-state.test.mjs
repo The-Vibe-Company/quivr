@@ -272,3 +272,14 @@ test("imageMetadataOf, imagePartOf, imageFactRows, textsOf, and searchTimingMs h
   assert.equal(searchTimingMs(undefined), undefined);
   assert.match(formatTimingDetail({ routing: 1.5, encode: 4.2 }), /routing : 1,5 ms · encode : 4,2 ms/);
 });
+
+test("fetchExplore gives browsing the 35-second client guideline and searches their own headroom", async (t) => {
+  const deadline = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ items: [] }));
+
+  await fetchExplore(["c1"], [], { cursor: "cur_1" });
+  assert.equal(deadline.mock.calls.at(-1).arguments[0], 35_000);
+
+  await fetchExplore(["c1"], [], { q: "harbor" });
+  assert.equal(deadline.mock.calls.at(-1).arguments[0], 40_000);
+});

@@ -44,27 +44,79 @@ export const recentExplore = new Recent<{
   lead: { byDate?: string; byRank?: string };
   parallel?: { page?: ExplorePage; elapsedMs: number };
 }>(10, 15_000);
-const pendingRecords = new Map<string, Promise<RecordDetail>>();
-const pendingVersions = new Map<string, Promise<VersionDetail>>();
+interface SharedRead<T> {
+  promise: Promise<T>;
+  controller: AbortController;
+  readers: number;
+}
+
+const pendingRecords = new Map<string, SharedRead<RecordDetail>>();
+const pendingVersions = new Map<string, SharedRead<VersionDetail>>();
 
 function readShared<T>(
   key: string,
-  pending: Map<string, Promise<T>>,
-  load: () => Promise<T>,
+  pending: Map<string, SharedRead<T>>,
+  load: (signal: AbortSignal) => Promise<T>,
   store: (value: T) => void,
+  signal?: AbortSignal,
 ) {
-  const existing = pending.get(key);
-  if (existing) return existing;
-  // A hover, preview and record page can use the same pending response.
-  // Each mounted reader decides for itself when to stop using the result.
-  const read = load().then((value) => {
-    if (pending.get(key) === read) store(value);
-    return value;
-  }).finally(() => {
-    if (pending.get(key) === read) pending.delete(key);
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  let shared = pending.get(key);
+  if (!shared) {
+    // A hover, preview and record page can use the same pending response.
+    // The shared read owns its own signal: a caller's unmount never cancels
+    // the upstream request while another reader still waits on it.
+    const controller = new AbortController();
+    const created: SharedRead<T> = {
+      controller,
+      readers: 0,
+      promise: load(controller.signal).then((value) => {
+        if (pending.get(key) === created) store(value);
+        return value;
+      }).finally(() => {
+        if (pending.get(key) === created) pending.delete(key);
+      }),
+    };
+    shared = created;
+    pending.set(key, shared);
+  }
+  shared.readers += 1;
+  if (!signal) return shared.promise;
+
+  const current = shared;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const detach = () => {
+      settled = true;
+      signal.removeEventListener("abort", abort);
+    };
+    const abort = () => {
+      if (settled) return;
+      detach();
+      current.readers -= 1;
+      // Only the last active reader removes and cancels the upstream read.
+      // Deleting it first guarantees a reader joining right after starts a
+      // fresh fetch instead of inheriting the aborted promise.
+      if (current.readers === 0) {
+        if (pending.get(key) === current) pending.delete(key);
+        current.controller.abort();
+      }
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    current.promise.then(
+      (value) => {
+        if (settled) return;
+        detach();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        detach();
+        reject(error);
+      },
+    );
   });
-  pending.set(key, read);
-  return read;
 }
 
 export function peekRecord(id: string, version?: string) {
@@ -72,14 +124,14 @@ export function peekRecord(id: string, version?: string) {
   if (!version || detail?.version?.version_id === version) return detail;
 }
 
-export function loadRecord(id: string, version?: string) {
+export function loadRecord(id: string, version?: string, signal?: AbortSignal) {
   const cached = peekRecord(id, version);
   if (cached) return Promise.resolve(cached);
-  return readShared(id, pendingRecords, () => fetchRecordDetail(id), (detail) => {
+  return readShared(id, pendingRecords, (read) => fetchRecordDetail(id, read), (detail) => {
     records.set(id, detail);
     if (detail.version)
       versions.set(versionKey(id, detail.version.version_id), detail.version);
-  });
+  }, signal);
 }
 
 const versionKey = (id: string, version: string) => JSON.stringify([id, version]);
@@ -93,12 +145,12 @@ export function rememberVersion(id: string, value: VersionDetail) {
   versions.set(versionKey(id, value.version_id), value);
 }
 
-export function loadVersion(id: string, version: string) {
+export function loadVersion(id: string, version: string, signal?: AbortSignal) {
   const key = versionKey(id, version);
   const cached = versions.get(key);
   return cached
     ? Promise.resolve(cached)
-    : readShared(key, pendingVersions, () => fetchVersion(id, version), (value) => versions.set(key, value));
+    : readShared(key, pendingVersions, (read) => fetchVersion(id, version, read), (value) => versions.set(key, value), signal);
 }
 
 export function clearExplorerCache() {

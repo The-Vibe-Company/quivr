@@ -340,7 +340,7 @@ export const fetchExplore = (
     undefined,
     signal,
     "GET",
-    q ? 40_000 : 25_000,
+    q ? 40_000 : 35_000,
   );
 
 // An exact count may take the engine 25 s, and the
