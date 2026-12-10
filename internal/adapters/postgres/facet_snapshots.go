@@ -34,9 +34,17 @@ import (
 const (
 	facetExactAttempt   = time.Second
 	facetSampleDeadline = 5 * time.Minute
-	// About this many Records are counted in a sample.
+	// About this many Records are counted in a sample. A 24-bit hex prefix span
+	// keeps sampled scans tightly bounded (~15k rows) across 1M–800M+ Records
+	// without clamping at 1/65536.
 	facetSampleRecords = 15000
-	facetSampleSpan    = 1 << 16
+	facetSampleSpan    = 1 << 24
+	// Adaptive ACL probe window cutoffs (catalog records in corpus_record_totals):
+	//   <= 4M  -> 1/256   ("01",   <= ~15.6k raw rows)
+	//   <= 64M -> 1/4096  ("001",  ~1k–15.6k raw rows)
+	//   > 64M  -> 1/65536 ("0001", ~2k rows at 130M, ~12.2k rows at 800M)
+	facetProbeMediumCutoff = 4_000_000
+	facetProbeLargeCutoff  = 64_000_000
 	// A snapshot keeps this many values of a field, and days of a date field.
 	facetSnapshotValues = 1000
 	facetSnapshotDays   = 100000
@@ -543,6 +551,40 @@ func snapshotFields(fields []content.FacetField, counted [][]rawBucket) map[stri
 	return out
 }
 
+const (
+	// facetSampleStatusFromSQL checks whether every active requested Corpus has
+	// completed corpus_record_totals bootstrap. OFFSET 0 isolates the check so
+	// PostgreSQL only executes the selected CASE branch at runtime.
+	facetSampleStatusFromSQL = ` FROM (SELECT coalesce(bool_and(coalesce(b.complete,false)),true) AS ready
+ FROM unnest($2::text[]) req(corpus_id)
+ LEFT JOIN corpora c ON (c.organization,c.id)=($1,req.corpus_id)
+ LEFT JOIN corpus_record_bootstrap b ON (b.organization,b.corpus_id)=($1,req.corpus_id)
+ WHERE NOT coalesce(c.archived,false) OFFSET 0) status`
+
+	// facetSampleUnrestrictedSQL reads the striped corpus_record_totals (at most
+	// 16 rows per Corpus) in one round trip when bootstrap is complete, scaled to
+	// the same 1/256 probe unit as the fallback prefix scan on records so
+	// PostgreSQL skips scanning records entirely while preserving single-RTT
+	// fallback when uninitialized.
+	facetSampleUnrestrictedSQL = `SELECT CASE WHEN status.ready THEN (
+ SELECT (GREATEST(coalesce(sum(t.catalog),0)::bigint,0) / 256)
+ FROM corpus_record_totals t
+ JOIN corpora c ON (c.organization,c.id)=(t.organization,t.corpus_id)
+ WHERE t.organization=$1 AND t.corpus_id=ANY($2::text[]) AND NOT c.archived
+) ELSE (
+ SELECT count(*) FROM records WHERE organization=$1 AND corpus_id=ANY($2::text[]) AND id COLLATE "C">=$3 AND id COLLATE "C"<$4
+) END` + facetSampleStatusFromSQL
+
+	// facetSampleTotalsSQL reads the bootstrapped catalog total so ACL-restricted
+	// requests can adaptively narrow their records prefix probe window.
+	facetSampleTotalsSQL = `SELECT status.ready, CASE WHEN status.ready THEN (
+ SELECT GREATEST(coalesce(sum(t.catalog),0)::bigint,0)
+ FROM corpus_record_totals t
+ JOIN corpora c ON (c.organization,c.id)=(t.organization,t.corpus_id)
+ WHERE t.organization=$1 AND t.corpus_id=ANY($2::text[]) AND NOT c.archived
+) ELSE 0::bigint END` + facetSampleStatusFromSQL
+)
+
 // sampleFacets counts the Records whose ID falls in a range sized for about
 // facetSampleRecords of them, and scales the counts up.
 func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.FacetQuery) (content.FacetCounts, error) {
@@ -554,21 +596,90 @@ func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.Fac
 }
 
 func (s RecordStore) facetSampleBound(ctx context.Context, org string, q content.FacetQuery) (int, error) {
-	ids := []string{}
+	ids := make([]string, 0, len(q.Records.FilterRoutes))
 	for _, r := range q.Records.FilterRoutes {
 		ids = append(ids, r.CorpusID)
 	}
-	// 1/256 of the IDs tells the Corpora's size.
-	var probe int64
-	args := []any{org, ids, recordIDPrefix, recordIDPrefix + "01"}
-	acl := visibilityPredicate(ctx, &args, "records")
-	if err := database(ctx, s.Pool).QueryRow(ctx, `SELECT count(*) FROM records WHERE organization=$1 AND corpus_id=ANY($2::text[]) AND id COLLATE "C">=$3 AND id COLLATE "C"<$4`+acl, args...).Scan(&probe); err != nil {
-		return 0, err
-	}
-	if probe == 0 {
+	if len(ids) == 0 {
 		return facetSampleSpan, nil
 	}
-	return int(math.Ceil(float64(facetSampleRecords) * facetSampleSpan / 256 / float64(probe))), nil
+	if _, enforced := visibility.Principals(ctx); !enforced {
+		var probe int64
+		if err := database(ctx, s.Pool).QueryRow(ctx, facetSampleUnrestrictedSQL, org, ids, recordIDPrefix, recordIDPrefix+"01").Scan(&probe); err != nil {
+			return 0, err
+		}
+		return facetSampleBoundForProbe(probe, 256), nil
+	}
+	var ready bool
+	var corpusTotal int64
+	if err := database(ctx, s.Pool).QueryRow(ctx, facetSampleTotalsSQL, org, ids).Scan(&ready, &corpusTotal); err != nil {
+		return 0, err
+	}
+	if ready && corpusTotal == 0 {
+		return facetSampleSpan, nil
+	}
+	upper, divisor := facetSampleProbeWindow(corpusTotal, ready)
+	probe, err := s.probeFacetSampleRecords(ctx, org, ids, upper)
+	if err != nil {
+		return 0, err
+	}
+	// A 1/65536 probe can miss sparse ACL grants (~15k–100k visible records out
+	// of >64M); widen one step to 1/4096 (~3.7+ expected hits at 15k visible)
+	// without falling all the way back to a 1/256 scan.
+	if probe == 0 && divisor > 4096 {
+		upper, divisor = recordIDPrefix+"001", 4096
+		probe, err = s.probeFacetSampleRecords(ctx, org, ids, upper)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return facetSampleBoundForProbe(probe, divisor), nil
+}
+
+func (s RecordStore) probeFacetSampleRecords(ctx context.Context, org string, ids []string, upper string) (int64, error) {
+	var probe int64
+	args := []any{org, ids, recordIDPrefix, upper}
+	acl := visibilityPredicate(ctx, &args, "records")
+	err := database(ctx, s.Pool).QueryRow(ctx, `SELECT count(*) FROM records WHERE organization=$1 AND corpus_id=ANY($2::text[]) AND id COLLATE "C">=$3 AND id COLLATE "C"<$4`+acl, args...).Scan(&probe)
+	return probe, err
+}
+
+func facetSampleProbeWindow(corpusTotal int64, ready bool) (upper string, divisor int64) {
+	if ready {
+		switch {
+		case corpusTotal > facetProbeLargeCutoff:
+			return recordIDPrefix + "0001", 65536
+		case corpusTotal > facetProbeMediumCutoff:
+			return recordIDPrefix + "001", 4096
+		}
+	}
+	return recordIDPrefix + "01", 256
+}
+
+func facetSampleBoundForProbe(probe, divisor int64) int {
+	if probe <= 0 || divisor <= 0 {
+		return facetSampleSpan
+	}
+	total := float64(probe) * float64(divisor)
+	if total <= facetSampleRecords {
+		return facetSampleSpan
+	}
+	bound := int(math.Ceil(float64(facetSampleRecords) * float64(facetSampleSpan) / total))
+	return min(max(bound, 1), facetSampleSpan)
+}
+
+func facetSamplePrefix(bound int) string {
+	if bound <= 0 || bound >= facetSampleSpan {
+		return ""
+	}
+	return recordIDPrefix + fmt.Sprintf("%06x", bound)
+}
+
+func facetSampleFraction(bound int) float64 {
+	if bound <= 0 || bound >= facetSampleSpan {
+		return 1
+	}
+	return float64(bound) / float64(facetSampleSpan)
 }
 
 func (s RecordStore) countFacetSample(ctx context.Context, org string, q content.FacetQuery, bound int) (content.FacetCounts, error) {
@@ -577,10 +688,7 @@ func (s RecordStore) countFacetSample(ctx context.Context, org string, q content
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = time.Until(deadline)
 	}
-	below := ""
-	if bound < facetSampleSpan {
-		below = recordIDPrefix + fmt.Sprintf("%04x", bound)
-	}
+	below := facetSamplePrefix(bound)
 	counted, err := s.boundedFacetRows(ctx, org, q, below, limit, "")
 	if err != nil {
 		return content.FacetCounts{}, err
@@ -589,7 +697,7 @@ func (s RecordStore) countFacetSample(ctx context.Context, org string, q content
 		items, err := decodeFacets(q.Fields, counted)
 		return content.FacetCounts{Items: items}, err
 	}
-	fraction := float64(bound) / facetSampleSpan
+	fraction := facetSampleFraction(bound)
 	for _, buckets := range counted {
 		for i := range buckets {
 			buckets[i].Count = int64(math.Round(float64(buckets[i].Count) / fraction))
