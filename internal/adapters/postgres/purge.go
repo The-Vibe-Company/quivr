@@ -275,6 +275,10 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
     WHERE (cc.organization_id,cc.file_id,cc.generation_id)=(c.organization_id,c.file_id,c.generation_id)
    ) SELECT count(*),COALESCE((SELECT jsonb_build_array(file_id,generation_id) FROM candidates ORDER BY file_id DESC,generation_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
 		} else if stage == 0 {
+			// compact_embedding_coverage has no generation-leading index, and
+			// ownership must follow embedding_files.corpus_id (also unindexed).
+			// Keep its primary-key keyset; Stage 1 below seeks the managed
+			// generation index instead of walking the organization.
 			args = []any{it.Organization, it.CorpusID, it.GenerationID, limit, cursor}
 			query = `WITH candidates AS MATERIALIZED (
     SELECT cc.organization_id,cc.file_id,cc.generation_id FROM compact_embedding_coverage cc
@@ -317,10 +321,37 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
        ) owner LIMIT 1)
    ) SELECT count(*),COALESCE((SELECT jsonb_build_array(version_id,generation_id) FROM candidates ORDER BY version_id DESC,generation_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
 			}
-			if query == "" {
-				versionScope := ""
+			if query == "" && stage == 1 && it.Kind == retrieval.PurgeGeneration {
+				args = []any{it.Organization, it.CorpusID, it.GenerationID, limit, cursor}
+				// projection_coverage_by_generation_plugin is ordered
+				// (organization,generation_id,plugin_id,version_id) and is partial
+				// on generation_id <> ''. Constrain both the generation and the
+				// non-empty predicate so PostgreSQL matches the partial index on
+				// custom and generic plans; under a generic plan the bound $3 is
+				// opaque, so generation_id=$3 alone cannot imply the predicate.
+				// Seek (plugin_id,version_id) in index order so each batch is a
+				// bounded index scan with no Sort, at any generation ratio. The
+				// object cursor is distinguishable from the legacy three-element
+				// array: an old binary reads absent keys as empty strings and
+				// restarts this idempotent stage, while this binary restarts when
+				// it sees a legacy array instead of misreading its elements.
+				query = `WITH candidates AS MATERIALIZED (
+    SELECT pc.organization,pc.generation_id,pc.plugin_id,pc.version_id FROM projection_coverage pc
+    WHERE pc.organization=$1 AND pc.generation_id=$3 AND pc.generation_id<>''
+      AND (pc.plugin_id,pc.version_id)>(
+       CASE WHEN jsonb_typeof($5::jsonb)='object' THEN COALESCE($5::jsonb->>'plugin','') ELSE '' END,
+       CASE WHEN jsonb_typeof($5::jsonb)='object' THEN COALESCE($5::jsonb->>'version','') ELSE '' END)
+    ORDER BY pc.plugin_id,pc.version_id LIMIT $4
+   ), removed AS (
+    DELETE FROM projection_coverage pc USING candidates c
+    WHERE (pc.organization,pc.generation_id,pc.plugin_id,pc.version_id)=(c.organization,c.generation_id,c.plugin_id,c.version_id)
+     AND EXISTS(SELECT 1 FROM record_versions v JOIN records r ON(r.organization,r.id)=(v.organization,v.record_id)
+      WHERE v.organization=c.organization AND v.id=c.version_id AND r.corpus_id=$2 LIMIT 1)
+   ) SELECT count(*),COALESCE((SELECT jsonb_build_object('plugin',plugin_id,'version',version_id) FROM candidates ORDER BY plugin_id DESC,version_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
+			} else if query == "" {
+				candidateScope := ""
 				if it.Kind == retrieval.PurgeVersion {
-					versionScope = " AND pc.version_id=$5"
+					candidateScope = " AND pc.version_id=$5"
 				}
 				keys := "pc.version_id,pc.generation_id" + pluginKey
 				desc := "version_id DESC,generation_id DESC"
@@ -334,7 +365,7 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
 					jsonKeys += ",plugin_id"
 				}
 				query = `WITH candidates AS MATERIALIZED (
-    SELECT pc.organization,` + keys + ` FROM ` + table + ` pc WHERE pc.organization=$1` + versionScope + ` AND (` + keys + `)>(` + cursorKeys + `)
+    SELECT pc.organization,` + keys + ` FROM ` + table + ` pc WHERE pc.organization=$1` + candidateScope + ` AND (` + keys + `)>(` + cursorKeys + `)
     ORDER BY ` + keys + ` LIMIT $6
    ), removed AS (
     DELETE FROM ` + table + ` pc USING candidates c WHERE pc.organization=c.organization AND (` + keys + `)=(` + candidateKeys + `)
