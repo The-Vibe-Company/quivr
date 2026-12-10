@@ -76,12 +76,7 @@ func (s CorpusStatsStore) recordCount(ctx context.Context, org, id string, q con
 		sql = `SELECT count(*) FROM (SELECT 1 FROM records WHERE ` + where + fmt.Sprintf(" LIMIT %d) capped", recordCountProbeLimit+1)
 	}
 
-	// Apply the size budget only to the count statement, on the server. A
-	// shorter lock budget produces 55P03 instead of disguising infrastructure
-	// contention as a large window. Connection/network waits retain caller ctx.
-	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout','2s',true),set_config('lock_timeout','500ms',true)`); err != nil {
-		return out, err
-	}
+	// statsCorpus already applied the count budget after the header.
 	if err = tx.QueryRow(ctx, sql, args...).Scan(&out.Count); err != nil {
 		return out, recordCountQueryError(ctx, err)
 	}
@@ -100,6 +95,17 @@ const statsCorpusFromSQL = ` FROM corpora c LEFT JOIN corpus_record_bootstrap b
 
 const statsCorpusWhereSQL = ` WHERE c.organization=$1 AND c.id=$2`
 
+// recordCountBudgetSQL applies the size budget only to the count statement, on
+// the server. A shorter lock budget produces 55P03 instead of disguising
+// infrastructure contention as a large window. Connection/network waits retain
+// the caller's ctx.
+const recordCountBudgetSQL = `SELECT set_config('statement_timeout','2s',true),set_config('lock_timeout','500ms',true)`
+
+// statsCorpus reads the count header and, in the same round trip, sets the
+// count budget after the header has run, so the header keeps the session's
+// limits. The budget must not share a batch with the count itself: on a cold
+// connection pgx parses every queued statement before executing any, and
+// PostgreSQL takes the count's table locks at parse time, before lock_timeout.
 func statsCorpus(ctx context.Context, tx pgx.Tx, org, id string, rollup, checkCorpus bool) (content.CorpusStats, error) {
 	out := content.CorpusStats{CorpusID: id}
 	var archived bool
@@ -115,7 +121,12 @@ func statsCorpus(ctx context.Context, tx pgx.Tx, org, id string, rollup, checkCo
 		targets = append(targets, &config)
 	}
 	sql += statsCorpusFromSQL + statsCorpusWhereSQL
-	if err := tx.QueryRow(ctx, sql, org, id).Scan(targets...); err != nil {
+	batch := &pgx.Batch{}
+	batch.Queue(sql, org, id)
+	batch.Queue(recordCountBudgetSQL)
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	if err := results.QueryRow().Scan(targets...); err != nil {
 		return out, notFound(err)
 	}
 	if checkCorpus {
@@ -127,7 +138,10 @@ func statsCorpus(ctx context.Context, tx pgx.Tx, org, id string, rollup, checkCo
 	if archived {
 		return out, corpus.ErrArchived
 	}
-	return out, nil
+	if _, err := results.Exec(); err != nil {
+		return out, err
+	}
+	return out, results.Close()
 }
 
 // Classify only the count statement's own server execution timeout. Pool,
@@ -218,87 +232,142 @@ func (s CorpusStatsStore) CorpusStats(ctx context.Context, org, id string, q con
 	if err != nil {
 		return out, err
 	}
+	var histSQL, sourceSQL string
+	var histArgs, sourceArgs []any
+	var h *content.StatsHistogram
 	if q.Histogram {
-		resolution := 24 * time.Hour
-		unit := "day"
-		if q.Hourly {
-			resolution = time.Hour
-			unit = "hour"
-		}
-		from, to := out.ObservedAt.UTC().Truncate(resolution), out.ObservedAt.UTC().Truncate(resolution)
-		if out.FirstCatalogHour != nil {
-			from = out.FirstCatalogHour.UTC().Truncate(resolution)
-		}
-		if out.LastCatalogHour != nil {
-			to = out.LastCatalogHour.UTC().Truncate(resolution).Add(resolution)
-		}
-		if q.From != nil {
-			from = q.From.UTC()
-		}
-		if q.To != nil {
-			to = q.To.UTC()
-		}
-		if q.HistoryAfter != nil {
-			from = q.HistoryAfter.UTC()
-		}
-		// A page covers at most 10,000 consecutive buckets, even when sparse.
-		// Grouping never reads outside that interval; the rollup has <=16 rows/hour.
-		end := to
-		if from.Add(10000 * resolution).Before(end) {
-			end = from.Add(10000 * resolution).Truncate(resolution)
-		}
-		if end.Before(from) {
-			end = from
-		}
-		h := &content.StatsHistogram{From: from, To: end, ResolutionSeconds: int(resolution / time.Second), Items: []content.StatsBucket{}}
-		if end.Before(to) {
-			next := end
-			h.Next = &next
-		}
-		args := []any{org, id, unit, from, end}
-		sql := `SELECT date_trunc($3,hour,'UTC'),sum(eligible),sum(catalog) FROM corpus_record_hours WHERE organization=$1 AND corpus_id=$2 AND hour >= $4 AND hour < $5 GROUP BY 1 ORDER BY 1`
-		if acl := visibilityPredicate(ctx, &args, "r"); acl != "" {
-			sql = `SELECT date_trunc($3,r.current_accepted_at,'UTC'),count(*) FILTER (WHERE ` + eligibleVersionSQL + `),count(*)` +
-				statsRecordsSQL + ` AND r.current_accepted_at >= $4 AND r.current_accepted_at < $5` + acl + ` GROUP BY 1 ORDER BY 1`
-		}
-		rows, err := tx.Query(ctx, sql, args...)
+		histSQL, histArgs, h = statsHistogramQuery(ctx, org, id, out, q)
+	}
+	limit, limitErr := statsSourceLimit(q)
+	if q.Sources && limitErr == nil {
+		sourceSQL, sourceArgs = statsSourcesQuery(ctx, org, id, q, limit)
+	}
+	read := func(sql string, args []any) (pgx.Rows, error) { return tx.Query(ctx, sql, args...) }
+	var results pgx.BatchResults
+	if q.Histogram && q.Sources && limitErr == nil {
+		// Both pages depend only on the header, so they share one round trip in
+		// the same snapshot. Results are read in queue order, histogram first.
+		batch := &pgx.Batch{}
+		batch.Queue(histSQL, histArgs...)
+		batch.Queue(sourceSQL, sourceArgs...)
+		results = tx.SendBatch(ctx, batch)
+		// Deferred after Rollback, so it runs first and frees the connection.
+		defer results.Close()
+		read = func(string, []any) (pgx.Rows, error) { return results.Query() }
+	}
+	if q.Histogram {
+		rows, err := read(histSQL, histArgs)
 		if err != nil {
 			return out, err
 		}
-		for rows.Next() {
-			var b content.StatsBucket
-			if err = rows.Scan(&b.Start, &b.Count, &b.CatalogCount); err != nil {
-				rows.Close()
-				return out, err
-			}
-			h.Items = append(h.Items, b)
-		}
-		rows.Close()
-		if err = rows.Err(); err != nil {
+		if err = scanStatsHistogram(rows, h); err != nil {
 			return out, err
 		}
 		out.Histogram = h
 	}
 	if q.Sources {
-		limit := q.SourceLimit
-		if limit == 0 {
-			limit = 100
+		if limitErr != nil {
+			return out, limitErr
 		}
-		if limit < 1 || limit > 1000 {
-			return out, content.ErrInvalid
+		rows, err := read(sourceSQL, sourceArgs)
+		if err != nil {
+			return out, err
 		}
-		after := content.SourceStatsKey{}
-		if q.SourceAfter != nil {
-			after = *q.SourceAfter
+		if out.Sources, err = scanStatsSources(rows, limit); err != nil {
+			return out, err
 		}
-		// Select a bounded set of source keys before summing its stripes. OFFSET 0
-		// fences the keyset selection from an unbounded hash aggregate plan.
-		args := []any{org, id, after.Namespace, after.ConnectorID, limit + 1}
-		sql := `SELECT k.namespace,k.connector_id,c.eligible,c.catalog FROM (
+	}
+	if results != nil {
+		if err = results.Close(); err != nil {
+			return out, err
+		}
+	}
+	return out, tx.Commit(ctx)
+}
+
+func statsHistogramQuery(ctx context.Context, org, id string, out content.CorpusStats, q content.CorpusStatsQuery) (string, []any, *content.StatsHistogram) {
+	resolution := 24 * time.Hour
+	unit := "day"
+	if q.Hourly {
+		resolution = time.Hour
+		unit = "hour"
+	}
+	from, to := out.ObservedAt.UTC().Truncate(resolution), out.ObservedAt.UTC().Truncate(resolution)
+	if out.FirstCatalogHour != nil {
+		from = out.FirstCatalogHour.UTC().Truncate(resolution)
+	}
+	if out.LastCatalogHour != nil {
+		to = out.LastCatalogHour.UTC().Truncate(resolution).Add(resolution)
+	}
+	if q.From != nil {
+		from = q.From.UTC()
+	}
+	if q.To != nil {
+		to = q.To.UTC()
+	}
+	if q.HistoryAfter != nil {
+		from = q.HistoryAfter.UTC()
+	}
+	// A page covers at most 10,000 consecutive buckets, even when sparse.
+	// Grouping never reads outside that interval; the rollup has <=16 rows/hour.
+	end := to
+	if from.Add(10000 * resolution).Before(end) {
+		end = from.Add(10000 * resolution).Truncate(resolution)
+	}
+	if end.Before(from) {
+		end = from
+	}
+	h := &content.StatsHistogram{From: from, To: end, ResolutionSeconds: int(resolution / time.Second), Items: []content.StatsBucket{}}
+	if end.Before(to) {
+		next := end
+		h.Next = &next
+	}
+	args := []any{org, id, unit, from, end}
+	sql := `SELECT date_trunc($3,hour,'UTC'),sum(eligible),sum(catalog) FROM corpus_record_hours WHERE organization=$1 AND corpus_id=$2 AND hour >= $4 AND hour < $5 GROUP BY 1 ORDER BY 1`
+	if acl := visibilityPredicate(ctx, &args, "r"); acl != "" {
+		sql = `SELECT date_trunc($3,r.current_accepted_at,'UTC'),count(*) FILTER (WHERE ` + eligibleVersionSQL + `),count(*)` +
+			statsRecordsSQL + ` AND r.current_accepted_at >= $4 AND r.current_accepted_at < $5` + acl + ` GROUP BY 1 ORDER BY 1`
+	}
+	return sql, args, h
+}
+
+func scanStatsHistogram(rows pgx.Rows, h *content.StatsHistogram) error {
+	defer rows.Close()
+	for rows.Next() {
+		var b content.StatsBucket
+		if err := rows.Scan(&b.Start, &b.Count, &b.CatalogCount); err != nil {
+			return err
+		}
+		h.Items = append(h.Items, b)
+	}
+	rows.Close()
+	return rows.Err()
+}
+
+func statsSourceLimit(q content.CorpusStatsQuery) (int, error) {
+	limit := q.SourceLimit
+	if limit == 0 {
+		limit = 100
+	}
+	if limit < 1 || limit > 1000 {
+		return limit, content.ErrInvalid
+	}
+	return limit, nil
+}
+
+func statsSourcesQuery(ctx context.Context, org, id string, q content.CorpusStatsQuery, limit int) (string, []any) {
+	after := content.SourceStatsKey{}
+	if q.SourceAfter != nil {
+		after = *q.SourceAfter
+	}
+	// Select a bounded set of source keys before summing its stripes. OFFSET 0
+	// fences the keyset selection from an unbounded hash aggregate plan.
+	args := []any{org, id, after.Namespace, after.ConnectorID, limit + 1}
+	sql := `SELECT k.namespace,k.connector_id,c.eligible,c.catalog FROM (
    SELECT DISTINCT namespace,connector_id FROM corpus_record_sources WHERE organization=$1 AND corpus_id=$2 AND (namespace,connector_id)>($3 COLLATE "C",$4 COLLATE "C") ORDER BY namespace,connector_id LIMIT $5 OFFSET 0
   ) k CROSS JOIN LATERAL (SELECT sum(eligible) AS eligible,sum(catalog) AS catalog FROM corpus_record_sources s WHERE organization=$1 AND corpus_id=$2 AND s.namespace=k.namespace AND s.connector_id=k.connector_id OFFSET 0) c ORDER BY k.namespace,k.connector_id`
-		if acl := visibilityPredicate(ctx, &args, "r"); acl != "" {
-			sql = `WITH visible AS (
+	if acl := visibilityPredicate(ctx, &args, "r"); acl != "" {
+		sql = `WITH visible AS (
  SELECT r.namespace,coalesce(a.connector_instance_id,p.connector_instance_id,'unknown') AS connector_id,
   ` + eligibleVersionSQL + ` AS eligible
  FROM records r
@@ -310,32 +379,27 @@ func (s CorpusStatsStore) CorpusStats(ctx context.Context, org, id string, q con
 SELECT namespace,connector_id,count(*) FILTER (WHERE eligible),count(*) FROM visible
 WHERE (namespace COLLATE "C",connector_id COLLATE "C")>($3,$4)
 GROUP BY namespace,connector_id ORDER BY namespace COLLATE "C",connector_id COLLATE "C" LIMIT $5`
-		}
-		rows, err := tx.Query(ctx, sql, args...)
-		if err != nil {
-			return out, err
-		}
-		sources := &content.StatsSources{Items: []content.StatsSource{}}
-		for rows.Next() {
-			var v content.StatsSource
-			if err = rows.Scan(&v.Namespace, &v.ConnectorID, &v.Count, &v.CatalogCount); err != nil {
-				rows.Close()
-				return out, err
-			}
-			if len(sources.Items) == limit {
-				last := sources.Items[limit-1]
-				sources.Next = &content.SourceStatsKey{Namespace: last.Namespace, ConnectorID: last.ConnectorID}
-				break
-			}
-			sources.Items = append(sources.Items, v)
-		}
-		rows.Close()
-		if err = rows.Err(); err != nil {
-			return out, err
-		}
-		out.Sources = sources
 	}
-	return out, tx.Commit(ctx)
+	return sql, args
+}
+
+func scanStatsSources(rows pgx.Rows, limit int) (*content.StatsSources, error) {
+	defer rows.Close()
+	sources := &content.StatsSources{Items: []content.StatsSource{}}
+	for rows.Next() {
+		var v content.StatsSource
+		if err := rows.Scan(&v.Namespace, &v.ConnectorID, &v.Count, &v.CatalogCount); err != nil {
+			return nil, err
+		}
+		if len(sources.Items) == limit {
+			last := sources.Items[limit-1]
+			sources.Next = &content.SourceStatsKey{Namespace: last.Namespace, ConnectorID: last.ConnectorID}
+			break
+		}
+		sources.Items = append(sources.Items, v)
+	}
+	rows.Close()
+	return sources, rows.Err()
 }
 
 // Enforced aggregates use canonical eligibility and visibility in the same

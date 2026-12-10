@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,6 +128,24 @@ func (s *statsReadTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx
 }
 func (*statsReadTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// Pipelined reads bypass TraceQueryStart; record them so plan checks see them.
+// OnStart sees queued reads before the pipeline is sent, as it would before
+// each unbatched read.
+func (s *statsReadTrace) TraceBatchStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
+	for _, q := range d.Batch.QueuedQueries {
+		if s.OnStart != nil {
+			s.OnStart(q.SQL)
+		}
+	}
+	return ctx
+}
+func (s *statsReadTrace) TraceBatchQuery(_ context.Context, _ *pgx.Conn, d pgx.TraceBatchQueryData) {
+	if strings.HasPrefix(d.SQL, "SELECT") {
+		s.Queries = append(s.Queries, statsReadQuery{d.SQL, d.Args})
+	}
+}
+func (*statsReadTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
 // Owns request work bounds, rather than machine-dependent timing. Plans from
 // real adapter calls must not visit the ledger or enumerate every source.
 func TestCorpusStatsBoundedReads(t *testing.T) {
@@ -169,8 +189,8 @@ func TestCorpusStatsBoundedReads(t *testing.T) {
 	if err != nil || result.Count != 20000 || !result.Approximate || !result.Complete {
 		t.Fatalf("unbounded count: %+v %v", result, err)
 	}
-	if queries := trace.Queries[before:]; len(queries) != 1 || strings.Contains(queries[0].SQL, "corpus_record_hours") {
-		t.Fatalf("large complete count must issue only its total header, got %v", queries)
+	if queries := trace.Queries[before:]; len(queries) != 2 || strings.Contains(queries[0].SQL, "corpus_record_hours") || queries[1].SQL != recordCountBudgetSQL {
+		t.Fatalf("large complete count must issue only its total header and pipelined budget, got %v", queries)
 	}
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	to := from.Add(365 * 24 * time.Hour)
@@ -292,6 +312,181 @@ func TestCorpusStatsBoundedReads(t *testing.T) {
 		t.Fatalf("caller cancellation changed: %v", err)
 	}
 
+}
+
+type statsWireConn struct {
+	net.Conn
+	writes *atomic.Int64
+}
+
+// pgconn flushes each request, pipeline or not, with one write.
+func (c statsWireConn) Write(b []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(b)
+}
+
+// Owns the pipelined stats reads: batching changes neither results nor the
+// count budget's scope, and saves one round trip per call on a warm
+// connection. Round trips are counted on the wire, not timed.
+func TestCorpusStatsPipelinedReads(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := MigratedAdapterPool(t, ctx)
+	seedQueueCorpus(t, ctx, pool, "example")
+	if _, err := pool.Exec(ctx, `INSERT INTO records(organization,id,corpus_id,namespace,record_key)
+ SELECT 'example','r'||i,'corpus','source-'||(i%3),i::text FROM generate_series(1,30)i;
+ UPDATE records SET current_accepted_at='2025-01-01'::timestamptz+record_key::int*interval '1 hour';
+ UPDATE records SET record_acl=ARRAY['user:reader'] WHERE id IN ('r1','r2');
+ INSERT INTO corpus_record_totals(organization,corpus_id,shard,eligible,catalog) VALUES('example','corpus',0,30,30);
+ INSERT INTO corpus_record_sources(organization,corpus_id,namespace,connector_id,shard,eligible,catalog)
+ SELECT 'example','corpus','source-'||i,'unknown',s,1,2 FROM generate_series(0,2)i,generate_series(0,1)s;
+ INSERT INTO corpus_record_hours(organization,corpus_id,hour,shard,eligible,catalog)
+ SELECT 'example','corpus','2025-01-01'::timestamptz+i*interval '1 hour',0,1,1 FROM generate_series(1,30)i;
+ INSERT INTO corpus_record_bootstrap(organization,corpus_id,complete) VALUES('example','corpus',true)`); err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int64
+	trace := &statsReadTrace{}
+	cfg := pool.Config()
+	cfg.MaxConns = 1
+	cfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	cfg.ConnConfig.Tracer = trace
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return statsWireConn{conn, &writes}, nil
+	}
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer traced.Close()
+	store := CorpusStatsStore{Pool: traced}
+	// The first call prepares statements; the second shows the warm cost.
+	roundTrips := func(name string, read func() error) int64 {
+		t.Helper()
+		if err := read(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		before := writes.Load()
+		if err := read(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return writes.Load() - before
+	}
+	encode := func(v any) string {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	to := from.Add(48 * time.Hour)
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{{"rollup", ctx}, {"delegated", visibility.WithPrincipals(ctx, []string{"user:reader"})}} {
+		histogram := content.CorpusStatsQuery{Histogram: true, Hourly: true, From: &from, To: &to}
+		sources := content.CorpusStatsQuery{Sources: true, SourceLimit: 2}
+		both := histogram
+		both.Sources, both.SourceLimit = true, 2
+		var got, wantHistogram, wantSources content.CorpusStats
+		pipelined := roundTrips(tc.name+" both", func() (err error) {
+			got, err = store.CorpusStats(tc.ctx, "example", "corpus", both)
+			return err
+		})
+		separate := roundTrips(tc.name+" histogram", func() (err error) {
+			wantHistogram, err = store.CorpusStats(tc.ctx, "example", "corpus", histogram)
+			return err
+		})
+		if wantSources, err = store.CorpusStats(tc.ctx, "example", "corpus", sources); err != nil {
+			t.Fatal(err)
+		}
+		if encode(got.Histogram) != encode(wantHistogram.Histogram) || encode(got.Sources) != encode(wantSources.Sources) {
+			t.Fatalf("%s pipelined pages differ:\n%s %s\nwant %s %s", tc.name,
+				encode(got.Histogram), encode(got.Sources), encode(wantHistogram.Histogram), encode(wantSources.Sources))
+		}
+		got.ObservedAt, got.Histogram, got.Sources = wantHistogram.ObservedAt, nil, nil
+		wantHistogram.Histogram = nil
+		if encode(got) != encode(wantHistogram) {
+			t.Fatalf("%s header differs: %s, want %s", tc.name, encode(got), encode(wantHistogram))
+		}
+		// BEGIN, header, both pages, COMMIT: the second page adds no round trip.
+		if pipelined != 4 || separate != 4 {
+			t.Fatalf("%s round trips: both pages %d, histogram only %d; want 4 and 4", tc.name, pipelined, separate)
+		}
+	}
+	if got, err := store.CorpusStats(ctx, "example", "corpus", content.CorpusStatsQuery{Histogram: true, Hourly: true, From: &from, To: &to, Sources: true, SourceLimit: 2}); err != nil ||
+		len(got.Histogram.Items) != 30 || len(got.Sources.Items) != 2 || got.Sources.Next == nil {
+		t.Fatalf("pipelined pages: %+v %v", got, err)
+	}
+	// An invalid source page still reports after the histogram read, unbatched.
+	if _, err = store.CorpusStats(ctx, "example", "corpus", content.CorpusStatsQuery{Histogram: true, Sources: true, SourceLimit: 1001}); !errors.Is(err, content.ErrInvalid) {
+		t.Fatalf("invalid source limit: %v", err)
+	}
+	if _, err = store.CorpusStats(ctx, "example", "missing", content.CorpusStatsQuery{Histogram: true, Sources: true}); !errors.Is(err, corpus.ErrNotFound) {
+		t.Fatalf("missing corpus: %v", err)
+	}
+
+	// BEGIN, header with budget, count, COMMIT.
+	bounded := content.RecordQuery{AcceptedAfter: &from, AcceptedBefore: &to}
+	var count content.RecordCountResult
+	if trips := roundTrips("count", func() (err error) {
+		count, err = store.RecordCount(ctx, "example", "corpus", bounded)
+		return err
+	}); trips != 4 || count.Count != 30 || count.Approximate || !count.Complete {
+		t.Fatalf("bounded count: %+v in %d round trips, want 30 in 4", count, trips)
+	}
+
+	// The budget runs after the header in the same pipeline and stays in force
+	// for the count statement that follows.
+	tx, err := traced.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	before := len(trace.Queries)
+	if _, err = statsCorpus(ctx, tx, "example", "corpus", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if queries := trace.Queries[before:]; len(queries) != 2 || !strings.Contains(queries[0].SQL, "corpus_record_totals") || queries[1].SQL != recordCountBudgetSQL {
+		t.Fatalf("header pipeline: %v", queries)
+	}
+	var statement, lock string
+	if err = tx.QueryRow(ctx, `SELECT current_setting('statement_timeout'),current_setting('lock_timeout')`).Scan(&statement, &lock); err != nil || statement != "2s" || lock != "500ms" {
+		t.Fatalf("count budget: %q %q %v", statement, lock, err)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// A cold connection parses the count after the budget is set, so a held
+	// table lock still yields 55P03 instead of waiting for the caller.
+	cold := pool.Config()
+	cold.MaxConns = 1
+	fresh, err := pgxpool.NewWithConfig(ctx, cold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	locker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Rollback(context.WithoutCancel(ctx))
+	if _, err = locker.Exec(ctx, "LOCK TABLE records IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = CorpusStatsStore{Pool: fresh}.RecordCount(ctx, "example", "corpus", bounded)
+	var storage *pgconn.PgError
+	if !errors.As(err, &storage) || storage.Code != "55P03" || errors.Is(err, content.ErrCountTooBroad) {
+		t.Fatalf("cold lock timeout: %v", err)
+	}
 }
 
 // A bootstrap observer waiting behind a writer must reread canonical state
