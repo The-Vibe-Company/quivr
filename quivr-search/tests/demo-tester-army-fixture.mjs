@@ -536,6 +536,7 @@ export async function startDemoServer(corePort, password) {
       QUIVR_API_URL: `http://127.0.0.1:${corePort}`,
       QUIVR_API_KEY: "test-core-key",
       QUIVR_DEMO_CORPORA: "archive,photos",
+      QUIVR_DEMO_WARM_FACETS: "false",
       DEMO_PASSWORD: password,
     },
     stdio: ["ignore", "pipe", "pipe"],

@@ -467,7 +467,7 @@ test("Explorer facets propagates abort signal across multiple corpora without pa
     picked: async () => ["c1", "c2"],
     demo: () => "c1",
   });
-  await explorer.facets(new URLSearchParams({ field: "metadata.language" }), controller.signal);
+  await explorer.facets(new URLSearchParams(), controller.signal);
   const corpusCalls = seenSignals.filter((s) => s.path.startsWith("/v0/corpora/"));
   assert.equal(corpusCalls.length, 2);
   assert.ok(corpusCalls.every((c) => c.signal instanceof AbortSignal));
@@ -490,7 +490,7 @@ test("Explorer facets propagates abort signal across multiple corpora without pa
     picked: async () => ["c1", "c2"],
     demo: () => "c1",
   });
-  const pendingFacets = abortExplorer.facets(new URLSearchParams({ field: "metadata.language" }), abortController.signal);
+  const pendingFacets = abortExplorer.facets(new URLSearchParams(), abortController.signal);
   await new Promise((resolve) => setImmediate(resolve));
   abortController.abort();
   await assert.rejects(pendingFacets, (err) => err.name === "AbortError");
@@ -1582,8 +1582,8 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
     demo: () => "c_cold",
   });
   const pendingCorpora = Promise.all([
-    corpusCoalesceExplorer.facets(new URLSearchParams({ field: "metadata.language" })),
-    corpusCoalesceExplorer.facets(new URLSearchParams({ field: "metadata.language" })),
+    corpusCoalesceExplorer.facets(new URLSearchParams()),
+    corpusCoalesceExplorer.facets(new URLSearchParams()),
   ]);
   await new Promise((resolve) => setImmediate(resolve));
   releaseCorpus();
@@ -2204,42 +2204,51 @@ test("inline hits render without lookup even with custom corpus fields, omitted 
   );
 });
 
-test("fast facets batch common fields, coalesce waiters and serve stale during refresh", async (t) => {
+test("fast common facets share a warmed sample across orderings and refresh it without blocking", async (t) => {
   let now = 100_000;
   t.mock.method(Date, "now", () => now);
+  const paths = [];
   const posts = [];
   let engine = Promise.withResolvers();
   let started = Promise.withResolvers();
   const explorer = createExplorer({
     upstream: async (path, _method, body) => {
+      paths.push(path);
       if (path !== "/v0/facets") return { status: 200, data: { name: "Example corpus" } };
       posts.push(body);
       started.resolve();
-      const n = await engine.promise;
-      return { status: 200, data: { items: body.fields.map(({ field }) => ({ field, buckets: [at("value", n)] })) } };
+      const { count, approximate } = await engine.promise;
+      return { status: 200, data: {
+        approximate,
+        items: body.fields.map(({ field }) => ({ field, buckets: [at("value", count)] })),
+      } };
     },
-    picked: async () => ["c1"],
+    readable: async () => ["c1", "c2"],
+    picked: async (params) => params.get("corpora").split(","),
     demo: () => "c1",
   });
-  const params = new URLSearchParams("fields=metadata.language,metadata.subjects,metadata.country&accuracy=fast&modality=text");
+  const params = new URLSearchParams("corpora=c2,c1&fields=metadata.country,metadata.language,metadata.subjects&accuracy=fast");
   const controller = new AbortController();
-  const first = explorer.facets(params, controller.signal);
-  const second = explorer.facets(params);
+  const first = explorer.warmDefaultFacets(controller.signal);
   await started.promise;
+  const second = explorer.facets(params);
+  await new Promise(setImmediate);
   controller.abort();
   await assert.rejects(first, { name: "AbortError" });
-  engine.resolve(42);
+  engine.resolve({ count: 42, approximate: true });
   const cold = await second;
+  assert.deepEqual(paths, ["/v0/facets"], "common fields must skip corpus descriptions");
   assert.deepEqual(posts, [{
-    corpus_ids: ["c1"], accuracy: "fast", modality: "text",
+    corpus_ids: ["c1", "c2"], accuracy: "fast",
     fields: [
       { field: "metadata.language", limit: 100 },
       { field: "metadata.subjects", limit: 100 },
       { field: "metadata.country", limit: 100 },
     ],
   }]);
+  assert.equal(cold.approximate, true);
   assert.deepEqual(cold.fields.map(({ field, values }) => [field, values[0].count]), [
-    ["metadata.language", 42], ["metadata.subjects", 42], ["metadata.country", 42],
+    ["metadata.country", 42], ["metadata.language", 42], ["metadata.subjects", 42],
   ]);
   assert.deepEqual(await explorer.facets(params), cold);
   assert.equal(posts.length, 1);
@@ -2252,15 +2261,23 @@ test("fast facets batch common fields, coalesce waiters and serve stale during r
   assert.deepEqual(stale, cold);
   assert.deepEqual(await explorer.facets(params), cold);
   assert.equal(posts.length, 2);
-  engine.resolve(43);
-  // Drain the promise continuations that publish the completed refresh.
+  engine.resolve({ count: 43, approximate: false });
+  // Drain the completed refresh before reading the replacement snapshot.
   await new Promise(setImmediate);
-  assert.deepEqual((await explorer.facets(params)).fields.map((f) => f.values[0].count), [43, 43, 43]);
+  now += 59_000;
+  const snapshot = await explorer.facets(params);
+  assert.equal(snapshot.approximate, undefined);
+  assert.deepEqual(snapshot.fields.map((f) => f.values[0].count), [43, 43, 43]);
   assert.equal(posts.length, 2);
 
-  const invalid = new URLSearchParams("fields=metadata.language,metadata.unknown&accuracy=fast");
+  const invalid = new URLSearchParams("corpora=c1&fields=metadata.language,metadata.unknown&accuracy=fast");
   await assert.rejects(explorer.facets(invalid), { status: 422 });
   assert.equal(posts.length, 2);
+
+  explorer.dropCorpora(new Set(["c2"]));
+  engine = Promise.withResolvers();
+  engine.resolve({ count: 44, approximate: false });
+  assert.deepEqual((await explorer.facets(params)).fields.map((f) => f.values[0].count), [44, 44, 44]);
 });
 
 test("Explorer modality=text excludes captioned image/photo records while preserving pure text articles", async () => {

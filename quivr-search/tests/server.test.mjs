@@ -1138,8 +1138,12 @@ test("the Veille feed and Admin routes need the demo session", async (t) => {
     "/demo/admin/history",
     "/demo/sources/logo/connector_any",
     "/demo/explore/records/rec_1/versions/ver_1/parts/image/content",
-  ])
-    assert.equal((await fetch(base + route)).status, 401, route);
+    "/demo/explore/facets?corpora=*&field=metadata.language&accuracy=fast",
+  ]) {
+    const response = await fetch(base + route);
+    assert.equal(response.status, 401, route);
+    assert.equal(response.headers.get("cache-control"), "no-store", route);
+  }
   assert.deepEqual(seen, [], "nothing reaches the core without a session");
 });
 
@@ -1594,6 +1598,7 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
       const desk = body.filter?.metadata?.some((p) => p.field === "desk");
       return json(200, {
         items: body.fields.map(({ field }) => ({ field, buckets: field === "desk" ? [{ value: "economy", count: 1 }] : [] })),
+        ...(body.accuracy === "fast" ? { approximate: true } : {}),
         ...(desk && body.corpus_ids.includes("demo") ? { excluded_corpora: [{ corpus_id: "demo", fields: ["desk"] }] } : {}),
       });
     }
@@ -1745,9 +1750,11 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
   const countsBeforeBatch = counts.length;
   const batch = await fetch(base + batchPath);
   assert.equal(batch.status, 200);
-  assert.equal(batch.headers.get("cache-control"), "private, no-cache");
+  assert.equal(batch.headers.get("cache-control"), "private, max-age=30, stale-while-revalidate=300");
   assert.equal(batch.headers.get("vary"), "Accept-Encoding, Cookie");
-  assert.deepEqual((await batch.json()).fields.map((f) => f.field), batchFields);
+  const sample = await batch.json();
+  assert.equal(sample.approximate, true);
+  assert.deepEqual(sample.fields.map((f) => f.field), batchFields);
   const countsAfterBatch = counts.length;
   assert.equal(countsAfterBatch - countsBeforeBatch, 1);
   assert.deepEqual(counts[countsBeforeBatch].fields.map((f) => f.field), batchFields);
@@ -1757,6 +1764,11 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
   assert.equal(revalidated.status, 304);
   assert.equal(revalidated.headers.get("vary"), "Accept-Encoding, Cookie");
   assert.equal(counts.length, countsAfterBatch);
+  for (const path of [batchPath.replace("accuracy=fast", "accuracy=exact"), `${batchPath}&${filtered}`]) {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
   for (const path of [
     "/demo/explore?corpora=private",
     "/demo/explore/facets?corpora=wires,private",

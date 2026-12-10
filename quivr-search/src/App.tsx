@@ -37,6 +37,7 @@ import { needsCheck } from "./lib/format";
 import { currentTheme, onSystemTheme, saveTheme, type Theme } from "./lib/theme";
 import { ChartTip } from "./components/ChartTip";
 import { fetchCorpora, scopeOf, type Corpus } from "./lib/corpora";
+import { clearFacetCache } from "./lib/facetCache";
 import type { SearchProfile } from "./types";
 
 // Share the opening preload with React.lazy, including its styles.
@@ -263,6 +264,7 @@ export default function App() {
     };
   }, []);
   const onUnauthorized = useCallback(() => {
+    clearFacetCache();
     void import("./lib/recordCache").then((cache) => cache.clearExplorerCache()).catch(() => {});
     void import("./lib/history").then((cache) => cache.clearHistoryCache()).catch(() => {});
     setAuth("login");
@@ -441,10 +443,14 @@ function Dashboard({
   }, [backgroundReady]);
   useEffect(() => {
     const controller = new AbortController();
+    let readableScope: string | undefined;
     const applyCorpora = (items: Corpus[]) => {
+      const known = new Set(items.map((c) => c.corpus_id));
+      const nextScope = JSON.stringify([...known].sort());
+      if (readableScope !== undefined && readableScope !== nextScope) clearFacetCache();
+      readableScope = nextScope;
       setAllCorpora(items);
       // A corpus the address names that the demo no longer reads is dropped.
-      const known = new Set(items.map((c) => c.corpus_id));
       setFeedCorpora((ids) => {
         const kept = ids.filter((id) => known.has(id));
         return kept.length === ids.length ? ids : kept.length ? kept : [corpus];
