@@ -1,6 +1,5 @@
 """Owner test for rejecting schema-invalid Python fake API responses."""
 import re
-import time
 import unittest
 from unittest import mock
 
@@ -74,22 +73,50 @@ class RouteResolution(unittest.TestCase):
 
     def test_cached_resolution_skips_per_response_pattern_compilation(self):
         paths = list(_contract()['paths'])
-        probe = '/v0/connectors/connector_example/api/events/news/2026/01'
-        _resolve_route(probe)
+        probes = (
+            '/v0/connectors/connector_example/api/events/news/2026/01',
+            '/v0/corpora/corpus_example',
+            '/v0/search',
+        )
+        expected = {probe: _legacy_resolve(probe, paths) for probe in probes}
 
-        iterations = 200
-        started = time.perf_counter()
-        for _ in range(iterations):
-            _legacy_resolve(probe, paths)
-        recompiled_seconds = time.perf_counter() - started
+        self.addCleanup(api_contract._resolve_route.cache_clear)
+        self.addCleanup(api_contract._route_matchers.cache_clear)
+        api_contract._route_matchers.cache_clear()
+        api_contract._resolve_route.cache_clear()
 
-        started = time.perf_counter()
-        for _ in range(iterations):
-            _resolve_route(probe)
-        cached_seconds = time.perf_counter() - started
+        with mock.patch.object(
+            api_contract, '_compile_route', wraps=api_contract._compile_route
+        ) as compile_route:
+            for index, probe in enumerate(probes, start=1):
+                route, matches = _resolve_route(probe)
+                expected_route, expected_matches = expected[probe]
+                self.assertEqual(route, expected_route, probe)
+                self.assertEqual(list(matches), expected_matches, probe)
+                info = _resolve_route.cache_info()
+                self.assertEqual(info.misses, index, probe)
+                self.assertEqual(info.hits, 0, probe)
 
-        self.assertLess(cached_seconds * 4, recompiled_seconds,
-                        f'cached {cached_seconds:.6f}s vs recompiled {recompiled_seconds:.6f}s')
+            self.assertEqual(compile_route.call_count, len(paths))
+            self.assertEqual([call.args[0] for call in compile_route.call_args_list], paths)
+            matcher_info = api_contract._route_matchers.cache_info()
+            self.assertEqual(matcher_info.misses, 1)
+            self.assertEqual(matcher_info.hits, 1)
+
+            compile_route.reset_mock()
+            repeats = 20
+            for _ in range(repeats):
+                for probe in probes:
+                    route, matches = _resolve_route(probe)
+                    expected_route, expected_matches = expected[probe]
+                    self.assertEqual(route, expected_route, probe)
+                    self.assertEqual(list(matches), expected_matches, probe)
+
+            self.assertEqual(compile_route.call_count, 0)
+            info = _resolve_route.cache_info()
+            self.assertEqual(info.misses, len(probes))
+            self.assertEqual(info.hits, repeats * len(probes))
+            self.assertEqual(api_contract._route_matchers.cache_info(), matcher_info)
 
 
 class ResponseContract(unittest.TestCase):
