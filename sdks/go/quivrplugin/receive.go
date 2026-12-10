@@ -10,11 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 )
-
-var declaredRouteIndexes sync.Map
 
 // Receiver is implemented by the connector of a kind that declares the push
 // mode (Plugin API 0.5). The core owns the public webhook route of each
@@ -193,19 +190,42 @@ func matchRoutePath(pattern, path string) bool {
 	}
 }
 
+// routeIndex is the immutable, first-wins index of one kind's declared
+// routes, built once when the Plugin loads its manifest. It holds private
+// copies of the declarations, so later mutation of the exported
+// ConnectorAPI.Routes cannot leave it pointing at stale or reallocated
+// elements, and it lives and dies with its Plugin.
+type routeIndex map[string]*ConnectorAPIRoute
+
+// newRouteIndex indexes api's routes by name. When names repeat, the first
+// declaration wins, as the linear lookup it replaces did.
+func newRouteIndex(api *ConnectorAPI) routeIndex {
+	if api == nil {
+		return nil
+	}
+	index := make(routeIndex, len(api.Routes))
+	for i := range api.Routes {
+		if _, seen := index[api.Routes[i].Name]; seen {
+			continue
+		}
+		route := api.Routes[i]
+		index[route.Name] = &route
+	}
+	return index
+}
+
+// declaredRoute finds a route by name with a first-wins linear scan; it is the
+// fallback for a kind that has no prebuilt routeIndex.
 func declaredRoute(api *ConnectorAPI, name string) *ConnectorAPIRoute {
 	if api == nil {
 		return nil
 	}
-	if cached, ok := declaredRouteIndexes.Load(api); ok {
-		return cached.(map[string]*ConnectorAPIRoute)[name]
-	}
-	index := make(map[string]*ConnectorAPIRoute, len(api.Routes))
 	for i := range api.Routes {
-		index[api.Routes[i].Name] = &api.Routes[i]
+		if api.Routes[i].Name == name {
+			return &api.Routes[i]
+		}
 	}
-	cached, _ := declaredRouteIndexes.LoadOrStore(api, index)
-	return cached.(map[string]*ConnectorAPIRoute)[name]
+	return nil
 }
 
 func (p *Plugin) validateDeclaredRoute(k *kind, req *ReceiveRequest) (*ConnectorAPIRoute, string, string) {
@@ -218,7 +238,12 @@ func (p *Plugin) validateDeclaredRouteAPI(k *kind, api *ConnectorAPI, req *Recei
 		// that path unchanged when the manifest has no secure API declaration.
 		return nil, "", ""
 	}
-	route := declaredRoute(api, req.Route)
+	var route *ConnectorAPIRoute
+	if k != nil && k.routeIndex != nil {
+		route = k.routeIndex[req.Route]
+	} else {
+		route = declaredRoute(api, req.Route)
+	}
 	if route == nil {
 		return nil, "unknown_route", fmt.Sprintf("route %q is not declared for kind %q", req.Route, req.Connector.Kind)
 	}
@@ -258,6 +283,9 @@ func (p *Plugin) serveReceive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.Request.body = body
+	} else {
+		// Match base64.StdEncoding.DecodeString(""): a non-nil empty body.
+		req.Request.body = []byte{}
 	}
 	var receive func(context.Context, *ReceiveRequest) (*Delivery, error)
 	if req.Route != "" && declared.API != nil {
