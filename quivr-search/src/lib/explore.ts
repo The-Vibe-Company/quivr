@@ -181,9 +181,6 @@ export const partContentUrl = (
 
 export type Modality = "all" | "text" | "image" | "audio";
 
-/** Modes ranked by relevance unless the reader asks for the most recent. */
-const ranked = (modality?: Modality) => modality === "image" || modality === "audio";
-
 /**
  * The engine's predicates for what is picked: a value list per field, one
  * period for another date field, and the timeline's range. The mode is not
@@ -278,9 +275,8 @@ export function readState(params: URLSearchParams): ExplorerState {
   const rawModality = params.get("modality");
   const modality: Modality | undefined =
     rawModality === "image" || rawModality === "text" || rawModality === "audio" ? rawModality : undefined;
-  const defaultSort: Sort = ranked(modality) ? "relevance" : "recent";
   const rawSort = params.get("sort");
-  const sort: Sort = rawSort === "relevance" || rawSort === "recent" ? rawSort : defaultSort;
+  const sort: Sort = rawSort === "recent" ? "recent" : "relevance";
   const profile = params.get("profile");
   return {
     q: params.get("q") || "",
@@ -302,8 +298,7 @@ export function writeState(state: ExplorerState, defaultMode?: ExplorerProfile) 
     for (const value of values) p.append("f", `${field}:${value}`);
   if (state.range) p.set("range", `${state.range.from}..${state.range.to}`);
   if (state.window) p.set("window", `${state.window.from}..${state.window.to}`);
-  const defaultSort: Sort = ranked(state.modality) ? "relevance" : "recent";
-  if (state.sort !== defaultSort) p.set("sort", state.sort);
+  if (state.sort !== "relevance") p.set("sort", state.sort);
   if (state.selected) p.set("selected", state.selected);
   if (state.modality === "image" || state.modality === "text" || state.modality === "audio")
     p.set("modality", state.modality);

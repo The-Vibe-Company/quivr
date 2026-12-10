@@ -1091,7 +1091,7 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     });
 
     const profilesReq = page.waitForRequest("**/v0/search/profiles");
-    await page.goto("/?view=explorer&corpora=wires&modality=text&sort=relevance");
+    await page.goto("/?view=explorer&corpora=wires&modality=text");
     await profilesReq;
 
     // 1. Trigger a deep text search: fast results appear immediately with "Affinage…" and NO skeleton!
@@ -1265,10 +1265,10 @@ test("la transition SSE fast -> deep préserve les nœuds DOM/images, l’aperç
       return route.continue({ url: `http://127.0.0.1:${port}${target.pathname}${target.search}` });
     });
 
-    // 1. Prepending a newer day in default date-grouped mode keeps existing day-group, row & img DOM nodes intact
+    // 1. Prepending a newer day in date-grouped (sort=recent) mode keeps existing day-group, row & img DOM nodes intact
     //    AND keeps the already-previewed lead anchored without jumping.
     const profilesReq = page.waitForRequest("**/v0/search/profiles");
-    await page.goto("/?view=explorer&corpora=wires&modality=text");
+    await page.goto("/?view=explorer&corpora=wires&modality=text&sort=recent");
     await profilesReq;
     const search = page.getByRole("searchbox", { name: "Chercher dans les documents" });
     await search.fill("jour");
@@ -1346,4 +1346,75 @@ test("la transition SSE fast -> deep préserve les nœuds DOM/images, l’aperç
     streamServer.closeAllConnections();
     await new Promise((resolve) => streamServer.close(resolve));
   }
+});
+
+test("la recherche texte en mode Tout et Textes trie par pertinence par défaut et permet de basculer vers Plus récentes", async ({ page }) => {
+  // Engine rank order intentionally differs from chronological order (day 2, day 0, day 1).
+  answer(["rec_wvote", "rec_wport", "rec_wgrain"]);
+  const byRelevance = [
+    "Le conseil vote le budget",
+    "Port reopens after three-day closure",
+    "Récolte de blé : les prix reculent",
+  ];
+  const byChronology = [
+    "Port reopens after three-day closure",
+    "Récolte de blé : les prix reculent",
+    "Le conseil vote le budget",
+  ];
+
+  const list = page.getByRole("listbox", { name: "Documents" });
+  const sortSelect = page.getByLabel("Trier");
+  const fixedSort = page.locator(".explorer-sort-fixed");
+  const search = page.getByRole("searchbox", { name: "Chercher dans les documents" });
+  const modality = page.getByRole("group", { name: "Type de contenu" });
+
+  // 1. Browsing starts newest-first with the fixed "Plus récentes" label.
+  await page.goto("/?view=explorer&corpora=wires");
+  await expect(fixedSort).toHaveText("Plus récentes");
+  await expect(sortSelect).toHaveCount(0);
+  await expect(list).toHaveAttribute("data-by-day", "true");
+  await expect(headlines(page)).toHaveText(byChronology);
+
+  // 2. Searching in Tout defaults to Pertinence (rank order, single group, URL omits sort=relevance).
+  await search.fill("budget");
+  await expect(headlines(page)).toHaveText(byRelevance);
+  await expect(sortSelect).toHaveValue("relevance");
+  await expect(sortSelect.locator("option")).toHaveText(["Pertinence", "Plus récentes"]);
+  await expect(list).not.toHaveAttribute("data-by-day", "true");
+  await expect(list.locator(".wire-day")).toHaveText(["Les plus pertinents d’abord"]);
+  await expect(page).toHaveURL(/q=budget/);
+  await expect(page).not.toHaveURL(/sort=/);
+
+  // 3. Switching to Textes also defaults to Pertinence in rank order without sort= in URL.
+  await modality.getByRole("button", { name: "Textes" }).click();
+  await expect(headlines(page)).toHaveText(byRelevance);
+  await expect(sortSelect).toHaveValue("relevance");
+  await expect(list).not.toHaveAttribute("data-by-day", "true");
+  await expect(list.locator(".wire-day")).toHaveText(["Les plus pertinents d’abord"]);
+  await expect(page).toHaveURL(/modality=text/);
+  await expect(page).not.toHaveURL(/sort=/);
+
+  // 4. Switching dropdown to Plus récentes sorts chronologically grouped by day and persists sort=recent.
+  await sortSelect.selectOption("recent");
+  await expect(page).toHaveURL(/sort=recent/);
+  await expect(list).toHaveAttribute("data-by-day", "true");
+  await expect(list.locator(".wire-day")).toHaveCount(3);
+  await expect(headlines(page)).toHaveText(byChronology);
+
+  // 5. Clearing the query returns to newest-first browsing with the fixed label and drops sort=recent.
+  await search.fill("");
+  await expect(fixedSort).toHaveText("Plus récentes");
+  await expect(sortSelect).toHaveCount(0);
+  await expect(page).not.toHaveURL(/q=/);
+  await expect(page).not.toHaveURL(/sort=/);
+  await expect(list).toHaveAttribute("data-by-day", "true");
+  await expect(headlines(page)).toHaveText(byChronology);
+
+  // 6. Loading a shared URL with ?q=...&sort=recent honors Plus récentes.
+  await page.goto("/?view=explorer&corpora=wires&q=budget&sort=recent");
+  await expect(sortSelect).toHaveValue("recent");
+  await expect(list).toHaveAttribute("data-by-day", "true");
+  await expect(list.locator(".wire-day")).toHaveCount(3);
+  await expect(headlines(page)).toHaveText(byChronology);
+  await expect(page).toHaveURL(/sort=recent/);
 });
