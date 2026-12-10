@@ -331,3 +331,460 @@ test("a source's logo comes from its site's icons, an SVG only when served as on
   // Without the exemption, the local site is refused like any private address.
   await assert.rejects(feedGuard().logo(`${base}/rss`), { code: "private_address" });
 });
+
+test("logo probing runs in bounded parallel waves, preserves priority, aborts losers, and skips lower waves", async (t) => {
+  let privateHits = 0;
+  const privateServer = http.createServer((req, res) => {
+    privateHits += 1;
+    res.writeHead(200, { "Content-Type": "image/png" });
+    res.end(png(128, 128));
+  });
+  privateServer.listen(0, "127.0.0.1");
+  await once(privateServer, "listening");
+  const privatePort = privateServer.address().port;
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const requested = [];
+  const aborted = new Set();
+  const pendingResponses = new Set();
+
+  // Deterministic gates for Scenario 1 (Wave 1 priority + abort + Wave 2 skip):
+  // /w1-p1.png waits until all 4 Wave 1 probes are simultaneously in flight;
+  // /w1-p0.png then waits until /w1-p1.png finishes AND /w1-p2.png & /w1-p3.png are aborted.
+  let wave1Arrived = 0;
+  let releaseP1 = null;
+  let p1Sent = false;
+  let releaseP0 = null;
+  const maybeReleaseP1 = () => {
+    if (releaseP1 && wave1Arrived === 4) {
+      const fn = releaseP1;
+      releaseP1 = null;
+      fn();
+    }
+  };
+  const maybeReleaseP0 = () => {
+    if (releaseP0 && p1Sent && aborted.has("/w1-p2.png") && aborted.has("/w1-p3.png")) {
+      const fn = releaseP0;
+      releaseP0 = null;
+      fn();
+    }
+  };
+
+  // Deterministic gates for Scenario 2 (Wave 1 all fail -> Wave 2 redirect + priority):
+  // /ok-faster.png waits until /final-64.png and both trailing Wave 2 probes are in flight.
+  let wave2Arrived = 0;
+  let releaseW2Faster = null;
+  let w2FasterSent = false;
+  let releaseW2Redirect = null;
+  const maybeReleaseW2Faster = () => {
+    if (releaseW2Faster && wave2Arrived === 4) {
+      const fn = releaseW2Faster;
+      releaseW2Faster = null;
+      fn();
+    }
+  };
+  const maybeReleaseW2Redirect = () => {
+    if (
+      releaseW2Redirect &&
+      w2FasterSent &&
+      aborted.has("/apple-touch-icon.png") &&
+      aborted.has("/favicon.ico")
+    ) {
+      const fn = releaseW2Redirect;
+      releaseW2Redirect = null;
+      fn();
+    }
+  };
+
+  const oversizedPng = Buffer.alloc((512 << 10) + 64, 0xaa);
+  png(128, 128).copy(oversizedPng);
+
+  const server = http.createServer((req, res) => {
+    const send = (status, type, body, headers = {}) => {
+      res.writeHead(status, { "Content-Type": type, ...headers });
+      res.end(body);
+    };
+    const host = `http://${req.headers.host}`;
+    if (req.url.startsWith("/w1-") || req.url.startsWith("/w2-") || req.url.startsWith("/fail-") || req.url.startsWith("/ok-") || req.url === "/apple-touch-icon.png" || req.url === "/favicon.ico") {
+      requested.push(req.url);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      let countedDown = false;
+      const done = () => {
+        if (countedDown) return;
+        countedDown = true;
+        inFlight -= 1;
+        pendingResponses.delete(res);
+      };
+      pendingResponses.add(res);
+      res.on("finish", done);
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          aborted.add(req.url);
+          maybeReleaseP0();
+          maybeReleaseW2Redirect();
+        }
+        done();
+      });
+    }
+
+    if (req.url === "/wave1-feed") {
+      send(200, "application/rss+xml", `<rss><channel><link>${host}/wave1-home</link><item/></channel></rss>`);
+    } else if (req.url === "/wave1-home") {
+      send(
+        200,
+        "text/html",
+        [
+          '<link rel="apple-touch-icon" sizes="180x180" href="/w1-p0.png">',
+          '<link rel="apple-touch-icon" sizes="152x152" href="/w1-p1.png">',
+          '<link rel="apple-touch-icon" sizes="120x120" href="/w1-p2.png">',
+          '<link rel="icon" sizes="96x96" href="/w1-p3.png">',
+          '<link rel="icon" sizes="64x64" href="/w2-p4.png">',
+          '<link rel="icon" sizes="48x48" href="/w2-p5.png">',
+        ].join(""),
+      );
+    } else if (req.url === "/w1-p0.png") {
+      wave1Arrived += 1;
+      releaseP0 = () => send(200, "image/png", png(180, 180));
+      maybeReleaseP1();
+      maybeReleaseP0();
+    } else if (req.url === "/w1-p1.png") {
+      wave1Arrived += 1;
+      releaseP1 = () => {
+        send(200, "image/png", png(152, 152));
+        p1Sent = true;
+        maybeReleaseP0();
+      };
+      maybeReleaseP1();
+    } else if (req.url === "/w1-p2.png" || req.url === "/w1-p3.png") {
+      wave1Arrived += 1;
+      // Hold open until the client aborts lower-priority probes.
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.flushHeaders();
+      maybeReleaseP1();
+    } else if (req.url === "/w2-p4.png" || req.url === "/w2-p5.png") {
+      send(200, "image/png", png(64, 64));
+    } else if (req.url === "/wave2-feed") {
+      send(200, "application/rss+xml", `<rss><channel><link>${host}/wave2-home</link><item/></channel></rss>`);
+    } else if (req.url === "/wave2-home") {
+      send(
+        200,
+        "text/html",
+        [
+          '<link rel="apple-touch-icon" sizes="180x180" href="/fail-ssrf.png">',
+          '<link rel="apple-touch-icon" sizes="152x152" href="/fail-large.png">',
+          '<link rel="apple-touch-icon" sizes="120x120" href="/fail-tiny.png">',
+          '<link rel="icon" type="image/svg+xml" href="/fail-svg.svg">',
+          '<link rel="icon" sizes="96x96" href="/ok-redirect.png">',
+          '<link rel="icon" sizes="64x64" href="/ok-faster.png">',
+        ].join(""),
+      );
+    } else if (req.url === "/fail-ssrf.png") {
+      send(302, "text/plain", "", { Location: `http://127.0.0.1:${privatePort}/secret.png` });
+    } else if (req.url === "/fail-large.png") {
+      send(200, "image/png", oversizedPng);
+    } else if (req.url === "/fail-tiny.png") {
+      send(200, "image/png", png(16, 16));
+    } else if (req.url === "/fail-svg.svg") {
+      send(200, "image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" onload="x()"/>');
+    } else if (req.url === "/ok-redirect.png") {
+      send(302, "text/plain", "", { Location: "/final-64.png" });
+    } else if (req.url === "/final-64.png") {
+      wave2Arrived += 1;
+      releaseW2Redirect = () => send(200, "image/png", png(64, 64));
+      maybeReleaseW2Faster();
+      maybeReleaseW2Redirect();
+    } else if (req.url === "/ok-faster.png") {
+      wave2Arrived += 1;
+      releaseW2Faster = () => {
+        send(200, "image/png", png(48, 48));
+        w2FasterSent = true;
+        maybeReleaseW2Redirect();
+      };
+      maybeReleaseW2Faster();
+    } else if (req.url === "/apple-touch-icon.png" || req.url === "/favicon.ico") {
+      wave2Arrived += 1;
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.flushHeaders();
+      maybeReleaseW2Faster();
+    } else {
+      send(404, "text/plain", "missing");
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    for (const res of pendingResponses) res.destroy();
+    server.close();
+    privateServer.close();
+  });
+
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const guard = feedGuard({ privateOrigins: [base] });
+
+  // Scenario 1: Candidate 1 replies first and aborts candidates 2 & 3, yet slower candidate 0 still wins;
+  // Wave 2 candidates are never requested.
+  const first = await guard.logo(`${base}/wave1-feed`);
+  assert.equal(first.type, "image/png");
+  assert.deepEqual(first.bytes, png(180, 180));
+  assert.equal(maxInFlight, 4);
+  assert.ok(aborted.has("/w1-p2.png"), "lower-priority probe 2 should be aborted");
+  assert.ok(aborted.has("/w1-p3.png"), "lower-priority probe 3 should be aborted");
+  for (const skipped of ["/w2-p4.png", "/w2-p5.png", "/apple-touch-icon.png", "/favicon.ico"])
+    assert.ok(!requested.includes(skipped), `Wave 2 candidate ${skipped} should be skipped`);
+
+  // Scenario 2: All 4 Wave 1 candidates fail (SSRF redirect, >512 KiB, <32 px, unsafe SVG);
+  // Wave 2 runs in parallel, follows valid redirect, preserves priority, and aborts trailing probes.
+  requested.length = 0;
+  aborted.clear();
+  maxInFlight = 0;
+  const second = await guard.logo(`${base}/wave2-feed`);
+  assert.equal(second.type, "image/png");
+  assert.deepEqual(second.bytes, png(64, 64));
+  assert.equal(privateHits, 0, "SSRF redirect to non-exempt private server must never connect");
+  assert.ok(maxInFlight <= 4, `wave concurrency must stay bounded (saw ${maxInFlight})`);
+  assert.ok(aborted.has("/apple-touch-icon.png"), "trailing Wave 2 probe should be aborted");
+  assert.ok(aborted.has("/favicon.ico"), "trailing Wave 2 probe should be aborted");
+});
+
+test("binary image responses skip UTF-8 decoding while preserving SVG and raster validation", async (t) => {
+  // 256 KiB binary PNG with non-UTF-8 bytes after the IHDR header.
+  const bigPng = Buffer.alloc(256 << 10);
+  for (let i = 24; i < bigPng.length; i++) bigPng[i] = 0x80 + (i % 127);
+  png(128, 128).copy(bigPng);
+
+  const bigValidSvg = Buffer.from(
+    `<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="96" height="96">${"<rect width='1' height='1'/>".repeat(3000)}</svg>`,
+  );
+  const bigUnsafeSvg = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg">${"<rect width='1' height='1'/>".repeat(3000)}<script>alert(1)</script></svg>`,
+  );
+
+  const server = http.createServer((req, res) => {
+    const send = (status, type, body) => {
+      res.writeHead(status, { "Content-Type": type });
+      res.end(body);
+    };
+    const host = `http://${req.headers.host}`;
+    if (req.url === "/png-feed")
+      send(200, "application/rss+xml", `<rss><channel><link>${host}/png-home</link><item/></channel></rss>`);
+    else if (req.url === "/png-home")
+      send(200, "text/html", '<link rel="apple-touch-icon" href="/big.png">');
+    else if (req.url === "/big.png") send(200, "image/png", bigPng);
+    else if (req.url === "/octet-feed")
+      send(200, "application/rss+xml", `<rss><channel><link>${host}/octet-home</link><item/></channel></rss>`);
+    else if (req.url === "/octet-home")
+      send(200, "text/html", '<link rel="apple-touch-icon" href="/big.bin">');
+    else if (req.url === "/big.bin") send(200, "application/octet-stream", bigPng);
+    else if (req.url === "/svg-feed")
+      send(200, "application/rss+xml", `<rss><channel><link>${host}/svg-home</link><item/></channel></rss>`);
+    else if (req.url === "/svg-home")
+      send(200, "text/html", '<link rel="icon" type="image/svg+xml" href="/big.svg">');
+    else if (req.url === "/big.svg") send(200, "image/svg+xml", bigValidSvg);
+    else if (req.url === "/unsafe-svg-feed")
+      send(200, "application/rss+xml", `<rss><channel><link>${host}/unsafe-svg-home</link><item/></channel></rss>`);
+    else if (req.url === "/unsafe-svg-home")
+      send(200, "text/html", '<link rel="icon" type="image/svg+xml" href="/unsafe.svg">');
+    else if (req.url === "/unsafe.svg") send(200, "image/svg+xml", bigUnsafeSvg);
+    else send(404, "text/plain", "missing");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const guard = feedGuard({ privateOrigins: [base] });
+
+  const originalToString = Buffer.prototype.toString;
+  let largeUtf8Decodes = 0;
+  Buffer.prototype.toString = function patchedToString(encoding, start, end) {
+    const enc = (encoding || "utf8").toLowerCase();
+    if ((enc === "utf8" || enc === "utf-8") && this.length >= 64 << 10) largeUtf8Decodes += 1;
+    return originalToString.call(this, encoding, start, end);
+  };
+  try {
+    // 1. Binary PNG served with image/png skips UTF-8 decode.
+    largeUtf8Decodes = 0;
+    const pngLogo = await guard.logo(`${base}/png-feed`);
+    assert.equal(pngLogo.type, "image/png");
+    assert.equal(pngLogo.bytes.length, bigPng.length);
+    assert.equal(largeUtf8Decodes, 0, "image/png response must not be UTF-8 decoded");
+
+    // 2. Binary PNG served as application/octet-stream is sniffed from bytes without UTF-8 decode.
+    largeUtf8Decodes = 0;
+    const octetLogo = await guard.logo(`${base}/octet-feed`);
+    assert.equal(octetLogo.type, "image/png");
+    assert.equal(octetLogo.bytes.length, bigPng.length);
+    assert.equal(largeUtf8Decodes, 0, "octet-stream raster response must not be UTF-8 decoded");
+
+    // 3. discover() pointing directly at a binary image skips UTF-8 decode and still reports no_feed.
+    largeUtf8Decodes = 0;
+    await assert.rejects(guard.discover(`${base}/big.png`), { code: "no_feed" });
+    await assert.rejects(guard.discover(`${base}/big.bin`), { code: "no_feed" });
+    assert.equal(largeUtf8Decodes, 0, "discover() on binary images must skip UTF-8 decode");
+
+    // 4. Binary PNG disguised as image/svg+xml is rejected without UTF-8 decode.
+    largeUtf8Decodes = 0;
+    assert.equal(imageType(bigPng, "image/svg+xml"), null);
+    assert.equal(largeUtf8Decodes, 0, "raster bytes declared as SVG must not be UTF-8 decoded");
+
+    // 5. Valid SVG logo is decoded exactly once (in imageType) rather than twice (get + imageType).
+    largeUtf8Decodes = 0;
+    const svgLogo = await guard.logo(`${base}/svg-feed`);
+    assert.equal(svgLogo.type, "image/svg+xml");
+    assert.deepEqual(svgLogo.bytes, bigValidSvg);
+    assert.equal(largeUtf8Decodes, 1, "valid SVG logo should be UTF-8 decoded once");
+
+    // 6. Unsafe SVG with <script> near the end is still rejected.
+    assert.equal(await guard.logo(`${base}/unsafe-svg-feed`), null);
+  } finally {
+    Buffer.prototype.toString = originalToString;
+  }
+});
+
+const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+const percentile = (values, p) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)];
+};
+
+test("paired before/after timing: parallel logo waves and skipping binary UTF-8 decode", async (t) => {
+  const PER_PROBE_MS = 12;
+  const bigPng = Buffer.alloc(384 << 10);
+  for (let i = 24; i < bigPng.length; i++) bigPng[i] = 0x80 + (i % 127);
+  png(128, 128).copy(bigPng);
+
+  const server = http.createServer((req, res) => {
+    const send = (status, type, body) => {
+      res.writeHead(status, { "Content-Type": type });
+      res.end(body);
+    };
+    const host = `http://${req.headers.host}`;
+    if (req.url === "/bench-feed") {
+      send(200, "application/rss+xml", `<rss><channel><link>${host}/bench-home</link><item/></channel></rss>`);
+    } else if (req.url === "/bench-home") {
+      send(
+        200,
+        "text/html",
+        [
+          '<link rel="apple-touch-icon" sizes="180x180" href="/c0.png">',
+          '<link rel="apple-touch-icon" sizes="152x152" href="/c1.png">',
+          '<link rel="apple-touch-icon" sizes="120x120" href="/c2.png">',
+          '<link rel="icon" sizes="96x96" href="/c3.png">',
+          '<link rel="icon" sizes="64x64" href="/c4.png">',
+          '<link rel="icon" sizes="48x48" href="/c5.png">',
+        ].join(""),
+      );
+    } else {
+      // Simulated per-candidate network hop; only the 8th candidate (/favicon.ico) succeeds.
+      setTimeout(() => {
+        if (req.url === "/favicon.ico") send(200, "image/png", bigPng);
+        else send(404, "text/plain", "missing");
+      }, PER_PROBE_MS);
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const guard = feedGuard({ privateOrigins: [base] });
+
+  // Reference sequential logo probe (the pre-change behaviour: 1-by-1 candidates + UTF-8 decode on every response).
+  const fetchRaw = (url) =>
+    new Promise((resolve, reject) => {
+      http
+        .get(url, { agent: false }, (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            const bytes = Buffer.concat(chunks);
+            resolve({
+              status: res.statusCode || 0,
+              type: String(res.headers["content-type"] || "").toLowerCase(),
+              bytes,
+              body: bytes.toString("utf8"),
+            });
+          });
+        })
+        .on("error", reject);
+    });
+  async function sequentialLogo() {
+    await fetchRaw(`${base}/bench-feed`);
+    const home = await fetchRaw(`${base}/bench-home`);
+    const candidates = [
+      ...pageIcons(home.body, new URL(`${base}/bench-home`)),
+      new URL("/apple-touch-icon.png", base),
+      new URL("/favicon.ico", base),
+    ];
+    for (const url of candidates.slice(0, 8)) {
+      const image = await fetchRaw(url.href);
+      const type = image.status < 300 && imageType(image.bytes, image.type);
+      const size = type && rasterSize(image.bytes, type);
+      if (type && !(size && Math.min(size.width, size.height) < 32)) return { type, bytes: image.bytes };
+    }
+    return null;
+  }
+
+  // Warmup once, then 5 paired runs.
+  await sequentialLogo();
+  await guard.logo(`${base}/bench-feed`);
+  const waveBefore = [];
+  const waveAfter = [];
+  for (let i = 0; i < 5; i++) {
+    let started = performance.now();
+    const a = await sequentialLogo();
+    waveBefore.push(performance.now() - started);
+    started = performance.now();
+    const b = await guard.logo(`${base}/bench-feed`);
+    waveAfter.push(performance.now() - started);
+    assert.deepEqual(b, a);
+  }
+
+  // Paired binary decode benchmark: 384 KiB PNG x 40 iterations, 7 paired runs.
+  const decodeBefore = [];
+  const decodeAfter = [];
+  for (let run = 0; run < 8; run++) {
+    let started = performance.now();
+    for (let i = 0; i < 40; i++) {
+      bigPng.toString("utf8");
+      const type = imageType(bigPng, "image/png");
+      rasterSize(bigPng, type);
+    }
+    const oldMs = performance.now() - started;
+    started = performance.now();
+    for (let i = 0; i < 40; i++) {
+      const type = imageType(bigPng, "image/png");
+      rasterSize(bigPng, type);
+    }
+    const newMs = performance.now() - started;
+    if (run > 0) {
+      decodeBefore.push(oldMs);
+      decodeAfter.push(newMs);
+    }
+  }
+
+  const waveP50Before = median(waveBefore);
+  const waveP50After = median(waveAfter);
+  const decodeP50Before = median(decodeBefore);
+  const decodeP50After = median(decodeAfter);
+  t.diagnostic(
+    `logo 8-candidate probe (${PER_PROBE_MS}ms/hop): before p50 ${waveP50Before.toFixed(2)} ms ` +
+      `(p95 ${percentile(waveBefore, 95).toFixed(2)} ms), after p50 ${waveP50After.toFixed(2)} ms ` +
+      `(p95 ${percentile(waveAfter, 95).toFixed(2)} ms) (${(waveP50Before / waveP50After).toFixed(2)}x)`,
+  );
+  t.diagnostic(
+    `binary PNG inspect (384 KiB x 40): before p50 ${decodeP50Before.toFixed(2)} ms, ` +
+      `after p50 ${decodeP50After.toFixed(3)} ms (${(decodeP50Before / Math.max(decodeP50After, 0.001)).toFixed(1)}x)`,
+  );
+
+  assert.ok(
+    waveP50After < waveP50Before * 0.6,
+    `parallel wave logo probe should beat sequential (before ${waveP50Before.toFixed(2)} ms, after ${waveP50After.toFixed(2)} ms)`,
+  );
+  assert.ok(
+    decodeP50After < decodeP50Before * 0.5,
+    `skipping UTF-8 decode on binary PNG should beat decoding (before ${decodeP50Before.toFixed(2)} ms, after ${decodeP50After.toFixed(3)} ms)`,
+  );
+});

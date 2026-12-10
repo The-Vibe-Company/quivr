@@ -15,6 +15,7 @@ const MAX_FEEDS = 10;
 const MAX_SUGGESTIONS = 12;
 const MAX_LOGO_BYTES = 512 << 10;
 const MAX_LOGO_TRIES = 8;
+const LOGO_WAVE_SIZE = 4;
 const MAX_MANIFEST_BYTES = 64 << 10;
 // A smaller raster icon blurs once enlarged to a logo tile: the next
 // candidate is tried, and without one the page shows the source's initial.
@@ -174,9 +175,21 @@ export function feedGuard({ privateOrigins = [], resolve = dnsLookup } = {}) {
     return url;
   }
 
-  function get(url, budget, accept = FEED_ACCEPT, max = MAX_BYTES) {
+  function get(url, budget, { accept = FEED_ACCEPT, max = MAX_BYTES, decodeBody = true, signal } = {}) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(feedError("unreachable"));
       const client = url.protocol === "https:" ? https : http;
+      let settled = false;
+      let activeResponse = null;
+      let timer = null;
+      let onAbort = null;
+      const done = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+        fn(value);
+      };
       const request = client.get(
         url,
         {
@@ -185,45 +198,64 @@ export function feedGuard({ privateOrigins = [], resolve = dnsLookup } = {}) {
           headers: { "User-Agent": "Quivr-Demo/1.0 (feed discovery)", Accept: accept },
         },
         (response) => {
+          if (settled) {
+            response.destroy();
+            return;
+          }
+          activeResponse = response;
           const status = response.statusCode || 0;
           if (status >= 300 && status < 400) {
             response.resume();
             // A redirect without a target is a broken site, not a page.
-            if (!response.headers.location) return reject(feedError("unreachable"));
-            return resolve({ status, location: response.headers.location });
+            if (!response.headers.location) return done(reject, feedError("unreachable"));
+            return done(resolve, { status, location: response.headers.location });
           }
           if (status >= 400) {
             response.resume();
-            return resolve({ status });
+            return done(resolve, { status });
           }
           const chunks = [];
           let size = 0;
           response.on("data", (chunk) => {
+            if (settled) return;
             size += chunk.length;
             if (size > max) {
+              response.destroy();
               request.destroy();
-              reject(feedError("too_large"));
+              done(reject, feedError("too_large"));
             } else chunks.push(chunk);
           });
           response.on("end", () => {
-            const bytes = Buffer.concat(chunks);
-            resolve({
+            if (settled) return;
+            const bytes = Buffer.concat(chunks, size);
+            const type = String(response.headers["content-type"] || "").toLowerCase();
+            done(resolve, {
               status,
-              type: String(response.headers["content-type"] || "").toLowerCase(),
+              type,
               bytes,
-              body: bytes.toString("utf8"),
+              body: decodeBody && !isBinaryImage(bytes, type) ? bytes.toString("utf8") : "",
             });
           });
-          response.on("error", () => reject(feedError("unreachable")));
+          response.on("error", () => done(reject, feedError("unreachable")));
         },
       );
-      const timer = setTimeout(
-        () => request.destroy(new Error("timeout")),
-        Math.max(1, Math.min(TIMEOUT, budget)),
-      );
-      request.on("close", () => clearTimeout(timer));
+      onAbort = () => {
+        activeResponse?.destroy();
+        request.destroy();
+        done(reject, feedError("unreachable"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        activeResponse?.destroy();
+        request.destroy(new Error("timeout"));
+      }, Math.max(1, Math.min(TIMEOUT, budget)));
+      request.on("close", () => {
+        if (timer) clearTimeout(timer);
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+      });
       request.on("error", (error) =>
-        reject(
+        done(
+          reject,
           error instanceof FeedError
             ? error
             : error.code === "EPRIVATE" || error.cause?.code === "EPRIVATE"
@@ -236,13 +268,14 @@ export function feedGuard({ privateOrigins = [], resolve = dnsLookup } = {}) {
 
   // Fetches an address, following redirects, each hop checked again, until
   // the deadline that started at `started`.
-  async function follow(raw, started, accept, max) {
+  async function follow(raw, started, options = {}) {
     let url = parse(raw);
     for (let hop = 0; ; hop++) {
+      if (options.signal?.aborted) throw feedError("unreachable");
       const left = DEADLINE - (Date.now() - started);
       if (left <= 0) throw feedError("unreachable");
       checkLiteral(url);
-      const response = await get(url, left, accept, max);
+      const response = await get(url, left, options);
       if (!response.location) return { ...response, url };
       if (hop >= MAX_REDIRECTS) throw feedError("unreachable");
       try {
@@ -265,6 +298,66 @@ export function feedGuard({ privateOrigins = [], resolve = dnsLookup } = {}) {
     const feeds = advertisedFeeds(response.body, url);
     if (!feeds.length) throw feedError("no_feed");
     return { feeds };
+  }
+
+  async function probeLogoCandidate(url, started, signal) {
+    try {
+      const image = await follow(url.href, started, {
+        accept: IMAGE_ACCEPT,
+        max: MAX_LOGO_BYTES,
+        decodeBody: false,
+        signal,
+      });
+      const type = image.status < 300 && imageType(image.bytes, image.type);
+      const size = type && rasterSize(image.bytes, type);
+      if (type && !(size && Math.min(size.width, size.height) < MIN_LOGO_PIXELS))
+        return { type, bytes: image.bytes };
+    } catch {
+      // Too large, refused or unreachable: try the next one.
+    }
+    return null;
+  }
+
+  // Probes one wave in parallel while preserving candidate priority order:
+  // a valid lower-priority icon aborts any probes behind it immediately, and
+  // the wave resolves as soon as every higher-priority probe has failed.
+  function probeLogoWave(wave, started) {
+    if (!wave.length) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const controllers = wave.map(() => new AbortController());
+      const settled = new Array(wave.length).fill(false);
+      const results = new Array(wave.length).fill(null);
+      let abortedFrom = controllers.length;
+      let resolved = false;
+
+      const abortFrom = (start) => {
+        for (let i = start; i < abortedFrom; i++) controllers[i].abort();
+        if (start < abortedFrom) abortedFrom = start;
+      };
+
+      const check = () => {
+        if (resolved) return;
+        for (let i = 0; i < wave.length; i++) {
+          if (!settled[i]) return;
+          if (results[i]) {
+            resolved = true;
+            abortFrom(i + 1);
+            return resolve(results[i]);
+          }
+        }
+        resolved = true;
+        resolve(null);
+      };
+
+      for (let i = 0; i < wave.length; i++) {
+        probeLogoCandidate(wave[i], started, controllers[i].signal).then((result) => {
+          settled[i] = true;
+          results[i] = result;
+          if (result && !resolved) abortFrom(i + 1);
+          check();
+        });
+      }
+    });
   }
 
   /**
@@ -297,20 +390,18 @@ export function feedGuard({ privateOrigins = [], resolve = dnsLookup } = {}) {
     ];
     for (const origin of new Set([home.origin, feed.url.origin]))
       candidates.push(new URL("/apple-touch-icon.png", origin), new URL("/favicon.ico", origin));
-    const tried = new Set();
+    const seen = new Set();
+    const queue = [];
     for (const url of candidates) {
-      if (tried.has(url.href)) continue;
-      if (tried.size >= MAX_LOGO_TRIES || Date.now() - started >= DEADLINE) break;
-      tried.add(url.href);
-      try {
-        const image = await follow(url.href, started, IMAGE_ACCEPT, MAX_LOGO_BYTES);
-        const type = image.status < 300 && imageType(image.bytes, image.type);
-        const size = type && rasterSize(image.bytes, type);
-        if (type && !(size && Math.min(size.width, size.height) < MIN_LOGO_PIXELS))
-          return { type, bytes: image.bytes };
-      } catch {
-        // Too large, refused or unreachable: try the next one.
-      }
+      if (seen.has(url.href)) continue;
+      seen.add(url.href);
+      queue.push(url);
+      if (queue.length >= MAX_LOGO_TRIES) break;
+    }
+    for (let offset = 0; offset < queue.length; offset += LOGO_WAVE_SIZE) {
+      if (Date.now() - started >= DEADLINE) break;
+      const found = await probeLogoWave(queue.slice(offset, offset + LOGO_WAVE_SIZE), started);
+      if (found) return found;
     }
     return null;
   }
@@ -323,7 +414,10 @@ export function feedGuard({ privateOrigins = [], resolve = dnsLookup } = {}) {
    */
   async function manifestIcons(url, started) {
     try {
-      const response = await follow(url.href, started, "application/manifest+json, application/json;q=0.9", MAX_MANIFEST_BYTES);
+      const response = await follow(url.href, started, {
+        accept: "application/manifest+json, application/json;q=0.9",
+        max: MAX_MANIFEST_BYTES,
+      });
       if (response.status >= 400) return [];
       const icons = JSON.parse(response.body).icons;
       if (!Array.isArray(icons)) return [];
@@ -567,6 +661,32 @@ export function pageManifest(page, base) {
   return null;
 }
 
+function rasterMagicType(bytes) {
+  if (!bytes || bytes.length < 12) return null;
+  if (
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  )
+    return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38)
+    return "image/gif";
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  )
+    return "image/webp";
+  if (bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00 && bytes[4] + bytes[5] > 0)
+    return "image/x-icon";
+  return null;
+}
+
+function isBinaryImage(bytes, declared = "") {
+  const media = String(declared || "").toLowerCase().split(";", 1)[0].trim();
+  if (media.startsWith("image/") && !media.includes("svg")) return true;
+  return rasterMagicType(bytes) !== null;
+}
+
 /**
  * The type of an image, or null. A raster image is read from its first
  * bytes. An SVG counts only when served as one (`declared`, its
@@ -577,7 +697,9 @@ export function pageManifest(page, base) {
  */
 export function imageType(bytes, declared = "") {
   if (!bytes || bytes.length < 12) return null;
+  const raster = rasterMagicType(bytes);
   if (declared.includes("image/svg+xml")) {
+    if (raster) return null;
     const text = bytes.toString("utf8");
     // Character references and blanks could hide a tag or a scheme: read past them.
     const plain = text.replace(/&#(?:x([0-9a-f]+)|(\d+));?/gi, (_, hex, decimal) => {
@@ -592,13 +714,7 @@ export function imageType(bytes, declared = "") {
       /<!ENTITY\b[^>"']*(?:"[^"]*&|'[^']*&)/i.test(text.slice(0, 4096));
     return svgRoot(text.slice(0, 4096)) && !active ? "image/svg+xml" : null;
   }
-  const at = (offset, ...values) => values.every((v, i) => bytes[offset + i] === v);
-  if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
-  if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
-  if (at(0, 0x47, 0x49, 0x46, 0x38)) return "image/gif";
-  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return "image/webp";
-  if (at(0, 0x00, 0x00, 0x01, 0x00) && bytes[4] + bytes[5] > 0) return "image/x-icon";
-  return null;
+  return raster;
 }
 
 /**
