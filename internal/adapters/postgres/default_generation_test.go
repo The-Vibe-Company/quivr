@@ -304,3 +304,61 @@ func (p *recordedCorpusProjection) SetGenerationActive(_ context.Context, collec
 	}
 	return nil
 }
+
+// Enabling, requantizing or clearing a space's crop tier records a new
+// default generation, since it names the space's graphs; Corpora created
+// before keep the generation they were built with. Tuning the crop graph's
+// mutable query settings keeps the default.
+func TestCropTierChangesRotateTheDefaultGeneration(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool := postgres.MigratedAdapterPool(t, ctx)
+	store := contentStores(pool)
+	f := controlFixture{t: t, ctx: ctx, pool: pool, org: fmt.Sprintf("adapter-crop-%d", time.Now().UnixNano()), store: store}
+	served := pluginSpace("example.images", "example.images.small", 4, content.SpaceServed)
+	register := func(crop *content.VectorIndex) content.Generation {
+		t.Helper()
+		served.Index = &content.VectorIndex{Quantization: content.QuantizationRQ4, MaxConnections: 24, Crop: crop}
+		if err := app.BootstrapDatabase(ctx, pool, []content.RegisteredSpace{served}); err != nil {
+			t.Fatal(err)
+		}
+		g, err := store.Generation(ctx, f.org, f.corpus(fmt.Sprintf("corpus-%d", time.Now().UnixNano())))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	single := register(nil)
+	before := f.corpus("before")
+	if got := f.routed(before); got != single.ID {
+		t.Fatalf("a Corpus routes to %s, want the default %s", got, single.ID)
+	}
+
+	cropped := register(&content.VectorIndex{Quantization: content.QuantizationRQ1, MaxConnections: 16})
+	if cropped.ID == single.ID || len(cropped.Spaces) != 1 || cropped.Spaces[0].Index == nil ||
+		cropped.Spaces[0].Index.Crop == nil || cropped.Spaces[0].Index.Crop.Quantization != content.QuantizationRQ1 {
+		t.Fatalf("enabling a crop tier kept or mis-recorded the default: %s %+v, previous %s", cropped.ID, cropped.Spaces, single.ID)
+	}
+	if got := f.routed(before); got != single.ID {
+		t.Fatalf("a Corpus created before the crop tier moved to %s, want %s", got, single.ID)
+	}
+
+	tuned := register(&content.VectorIndex{Quantization: content.QuantizationRQ1, RescoreLimit: 200, EF: 128, MaxConnections: 16})
+	if tuned.ID != cropped.ID {
+		t.Fatalf("tuning crop query settings moved the default from %s to %s", cropped.ID, tuned.ID)
+	}
+
+	requantized := register(&content.VectorIndex{Quantization: content.QuantizationRQ8, MaxConnections: 16})
+	if requantized.ID == cropped.ID || requantized.Spaces[0].Index.Crop == nil || requantized.Spaces[0].Index.Crop.Quantization != content.QuantizationRQ8 {
+		t.Fatalf("a crop quantization change kept default %s: %+v", cropped.ID, requantized.Spaces)
+	}
+
+	cleared := register(nil)
+	if cleared.ID == requantized.ID || cleared.Spaces[0].Index == nil || cleared.Spaces[0].Index.Crop != nil {
+		t.Fatalf("clearing the crop tier kept default %s: %+v", requantized.ID, cleared.Spaces)
+	}
+	if got := f.routed(before); got != single.ID {
+		t.Fatalf("a Corpus created before the crop tier moved to %s, want %s", got, single.ID)
+	}
+}

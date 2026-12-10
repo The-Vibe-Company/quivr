@@ -316,3 +316,134 @@ func TestCropTierSearchSelectsAndMergesGraphs(t *testing.T) {
 		}
 	}
 }
+
+// cropTierHybridSearch publishes the subtenant wire hybrid corpus to g, with
+// the second passage of every document a labelled crop, and searches it.
+// The ranker refuses Weaviate's native hybrid query, so every answer here is
+// fused by the store.
+func cropTierHybridSearch(t *testing.T, g content.Generation, q retrieval.Request) []content.Candidate {
+	t.Helper()
+	ctx := context.Background()
+	ranker, docs := subtenantWireHybridCorpus(t, g, 6, 35)
+	for i := range docs {
+		docs[i].Segmentation.Segments[1].Derivation.Region = &content.ImageRegion{Width: 0.5, Height: 0.5, Label: cropTierLabel}
+	}
+	s, _ := subtenantWireRecordingStore(ranker.fakeWeaviate)
+	if err := s.PublishDocuments(ctx, g, subtenantWireOrg, subtenantWireCorpus, docs); err != nil {
+		t.Fatal(err)
+	}
+	s.grpc = ranker
+	got, err := s.Search(ctx, []retrieval.Route{subtenantWireRoute(g)}, subtenantWireScope(), q)
+	if err != nil {
+		t.Fatalf("%d shards: %v", g.ShardCount(), err)
+	}
+	return got
+}
+
+// Item hybrid search over a crop tier reads the keyword leg once and the
+// vector leg across both graphs, and fuses them once: the answer, scores
+// and passages included, is the one graph's answer for either fusion,
+// grouped by record or not, sharded or not.
+func TestCropTierItemHybridFusesOnceAcrossGraphs(t *testing.T) {
+	crops := 0
+	for _, fusion := range []string{retrieval.FusionRelativeScore, retrieval.FusionRanked} {
+		for _, groupBy := range []string{"", "record"} {
+			for _, k := range []int{3, 6, 10} {
+				name := fmt.Sprintf("%s/group=%q/K=%d", fusion, groupBy, k)
+				q := retrieval.Request{Query: "beacon", Mode: "hybrid", K: k, GroupBy: groupBy, Vector: []float32{1, 0, 0},
+					Hybrid: &retrieval.HybridOptions{Alpha: 0.6, Fusion: fusion}}
+				want := cropTierHybridSearch(t, cropTierGeneration(0, nil), q)
+				if len(want) != k {
+					t.Fatalf("%s: one graph returned %d", name, len(want))
+				}
+				for _, c := range want {
+					if strings.HasSuffix(c.SegmentID, "-passage-1") {
+						crops++
+					}
+				}
+				for _, shardCount := range []int{0, 4} {
+					if got := cropTierHybridSearch(t, cropTierGeneration(shardCount, cropTierIndex()), q); !reflect.DeepEqual(got, want) {
+						t.Fatalf("%s shards=%d:\n got %v\nwant %v", name, shardCount, subtenantWireBrief(got), subtenantWireBrief(want))
+					}
+				}
+			}
+		}
+	}
+	if crops == 0 {
+		t.Fatal("no answer ranked a crop, so the crop graph was never needed")
+	}
+}
+
+// A hybrid search on the passage path over both graphs of a crop tier never
+// sends Weaviate's own hybrid query, which would fuse within one graph: it
+// fuses the keyword leg with the merged vector leg once, as the same corpus
+// in one sharded graph does.
+func TestCropTierLegacyHybridFusesOnceAcrossGraphs(t *testing.T) {
+	legacy := func(shardCount int, crop *content.VectorIndex) content.Generation {
+		g := cropTierGeneration(shardCount, crop)
+		g.ItemKeywordsProjected = false
+		return g
+	}
+	for _, fusion := range []string{retrieval.FusionRelativeScore, retrieval.FusionRanked} {
+		for _, k := range []int{3, 10} {
+			q := retrieval.Request{Query: "beacon", Mode: "hybrid", K: k, Vector: []float32{1, 0, 0},
+				Hybrid: &retrieval.HybridOptions{Alpha: 0.6, Fusion: fusion}}
+			// A sharded single graph fuses once, as one tenant would.
+			want := cropTierHybridSearch(t, legacy(2, nil), q)
+			if len(want) != k {
+				t.Fatalf("%s K=%d: one graph returned %d", fusion, k, len(want))
+			}
+			for _, shardCount := range []int{0, 4} {
+				if got := cropTierHybridSearch(t, legacy(shardCount, cropTierIndex()), q); !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s K=%d shards=%d:\n got %v\nwant %v", fusion, k, shardCount, subtenantWireBrief(got), subtenantWireBrief(want))
+				}
+			}
+		}
+	}
+}
+
+// The crop vector takes its query controls and rescore limit from the
+// deployment's crop setting, and its build settings and initial rescore
+// limit from the generation. Once the deployment records no crop setting or
+// another crop quantization, the graph keeps its live rescore limit.
+func TestCropTierRuntimeSettings(t *testing.T) {
+	ctx := context.Background()
+	g := cropTierGeneration(0, &content.VectorIndex{Quantization: content.QuantizationRQ1, InitialRescoreLimit: 64, MaxConnections: 16})
+	crop := cropVectorName(g, subtenantWireSpace)
+	f := newFakeWeaviate()
+	s, _, rest := ztAttachStore(f)
+	var runtime *content.VectorIndex
+	s.RuntimeIndex = func(string) content.VectorIndex {
+		return content.VectorIndex{Quantization: content.QuantizationRQ4, Crop: runtime}
+	}
+	read := func() map[string]any {
+		t.Helper()
+		s.vectors = &sync.Map{} // as a new process
+		if err := s.ensureVectors(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		var schema struct {
+			VectorConfig map[string]struct {
+				VectorIndexConfig map[string]any `json:"vectorIndexConfig"`
+			} `json:"vectorConfig"`
+		}
+		if err := json.Unmarshal(rest.schema.classes[g.Collection], &schema); err != nil {
+			t.Fatal(err)
+		}
+		return schema.VectorConfig[crop].VectorIndexConfig
+	}
+	check := func(step string, config map[string]any, rescore float64, ef any) {
+		t.Helper()
+		rq, _ := config["rq"].(map[string]any)
+		if config["maxConnections"] != float64(16) || rq["bits"] != float64(1) || rq["rescoreLimit"] != rescore || config["ef"] != ef {
+			t.Fatalf("%s: crop vector config %v, want M=16, RQ-1, rescore %v and ef %v", step, config, rescore, ef)
+		}
+	}
+	check("created without a deployment crop setting", read(), 64, nil)
+	runtime = &content.VectorIndex{Quantization: content.QuantizationRQ1, RescoreLimit: 300, EF: 128}
+	check("tuned", read(), 300, float64(128))
+	runtime = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 20, EF: 96}
+	check("deployment requantized", read(), 300, float64(96))
+	runtime = nil
+	check("deployment crop removed", read(), 300, nil)
+}

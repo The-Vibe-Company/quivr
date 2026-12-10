@@ -177,6 +177,10 @@ func (s *Store) searchCropTierRows(ctx context.Context, collection string, branc
 		return err
 	})
 	if err := legs.Wait(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Legs cut off by the caller report transport errors.
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 	return mergeShardRows(results, branch, order, limit), nil

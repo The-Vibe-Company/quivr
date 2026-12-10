@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -189,6 +190,9 @@ func (c VectorIndexConfig) override(key, id string) VectorIndexSetting {
 // Validate refuses a deployment setting or override that resolves to an
 // invalid index.
 func (c VectorIndexConfig) Validate() error {
+	if c.Crop != nil && c.Crop.ShardCount != nil {
+		return errors.New("crop.shard_count is not supported; a crop tier shares its generation's sub-tenants")
+	}
 	if err := c.For("", "").Validate(); err != nil {
 		return err
 	}
@@ -200,6 +204,9 @@ func (c VectorIndexConfig) Validate() error {
 	for _, space := range spaces {
 		if c.Spaces[space].ShardCount != nil {
 			return fmt.Errorf("space %s: shard_count is deployment-wide; set vector_index.shard_count", space)
+		}
+		if crop := c.Spaces[space].Crop; crop != nil && crop.ShardCount != nil {
+			return fmt.Errorf("space %s: crop.shard_count is not supported; a crop tier shares its generation's sub-tenants", space)
 		}
 		if err := c.For(space, space).Validate(); err != nil {
 			return fmt.Errorf("space %s: %w", space, err)

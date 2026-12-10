@@ -68,6 +68,8 @@ func TestVectorIndexConfiguration(t *testing.T) {
 		{`{"vector_index":{"crop":{"quantization":"rq-1"},"spaces":{"quivr.e5_small":{"crop":{"ef_construction":64}}}}}`, content.VectorIndex{Quantization: "rq-8", RescoreLimit: -1, Crop: &content.VectorIndex{Quantization: "rq-8", RescoreLimit: -1, EFConstruction: 64}}, true},
 		{`{"vector_index":{"crop":{"quantization":"rq-2"}}}`, content.VectorIndex{}, false},
 		{`{"vector_index":{"crop":{"shard_count":4}}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"crop":{"shard_count":1}}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"spaces":{"another.space":{"crop":{"shard_count":0}}}}}`, content.VectorIndex{}, false},
 		{`{"vector_index":{"spaces":{"another.space":{"crop":{"crop":{}}}}}}`, content.VectorIndex{}, false},
 	} {
 		var cfg Config
