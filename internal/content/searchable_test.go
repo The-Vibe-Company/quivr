@@ -1546,3 +1546,334 @@ func TestHydratePackedRangeCoalesces(t *testing.T) {
 		}
 	})
 }
+
+type streamingLocatedLookup struct {
+	content.BaselineRepository
+	parts  []map[int]content.Located
+	onPart func(ctx context.Context, part int) error
+	checks atomic.Int64
+}
+
+func (l *streamingLocatedLookup) HydrateStreaming(ctx context.Context, _ corpus.Scope, _ []content.Candidate, ready func(map[int]content.Located)) (map[int]content.Located, error) {
+	out := map[int]content.Located{}
+	for part, located := range l.parts {
+		if l.onPart != nil {
+			if err := l.onPart(ctx, part); err != nil {
+				return nil, err
+			}
+		}
+		if ready != nil && len(located) > 0 {
+			ready(located)
+		}
+		maps.Copy(out, located)
+	}
+	if l.onPart != nil {
+		if err := l.onPart(ctx, len(l.parts)); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (l *streamingLocatedLookup) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	return l.HydrateStreaming(ctx, scope, cs, nil)
+}
+
+func (l *streamingLocatedLookup) HydrateIsAtomic(context.Context, int) bool { return true }
+
+func (l *streamingLocatedLookup) RecheckHydration(_ context.Context, _ corpus.Scope, cs []content.Candidate) (map[int]bool, error) {
+	l.checks.Add(1)
+	out := make(map[int]bool, len(cs))
+	for i := range cs {
+		out[i] = true
+	}
+	return out, nil
+}
+
+type observedRangeBlobStore struct {
+	*rangeFixtureBlobStore
+	onRead func(key string)
+}
+
+func (s *observedRangeBlobStore) Read(ctx context.Context, b content.Blob) ([]byte, error) {
+	if s.onRead != nil {
+		s.onRead(b.Key)
+	}
+	return s.rangeFixtureBlobStore.Read(ctx, b)
+}
+
+// Streaming prefetch starts full reads for multi-source packed blobs and for
+// single-source packed blobs without a recorded digest (neither of which can
+// use packed range reads), while still deferring single-source packed blobs
+// that have a digest to the excerpt pass's range reader.
+func TestHydratePrefetchesMultiSourcePackedBlobsDuringStreamingLookup(t *testing.T) {
+	packWindow := func(body string, startRune, endRune int) (content.PackRange, string) {
+		runes := []rune(body)
+		offset := int64(len(string(runes[:startRune])))
+		length := int64(len(string(runes[startRune:endRune])))
+		return content.PackRange{Offset: &offset, Length: &length}, string(runes[startRune:endRune])
+	}
+
+	t.Run("multi-source prefetches while single-source with digest defers to range read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			bodyA := bigBlobText(11, 128<<10, true)
+			bodyB := bigBlobText(12, 128<<10, true)
+			bodySS := bigBlobText(13, 128<<10, true)
+			packA, wantA := packWindow(bodyA, 1000, 1100)
+			packB, wantB := packWindow(bodyB, 2000, 2100)
+			packSS, wantSS := packWindow(bodySS, 3000, 3100)
+
+			blobA := content.Blob{Key: "org/sha256/ms-a", SHA256: content.Hash([]byte(bodyA)), Size: int64(len(bodyA))}
+			blobB := content.Blob{Key: "org/sha256/ms-b", SHA256: content.Hash([]byte(bodyB)), Size: int64(len(bodyB))}
+			blobSS := content.Blob{Key: "org/sha256/ss", SHA256: content.Hash([]byte(bodySS)), Size: int64(len(bodySS))}
+
+			wantJoined := wantA + "\n\n" + wantB
+			baseStore := &rangeFixtureBlobStore{fixtureBlobStore: &fixtureBlobStore{data: map[string][]byte{
+				blobA.Key:  []byte(bodyA),
+				blobB.Key:  []byte(bodyB),
+				blobSS.Key: []byte(bodySS),
+			}}}
+			var mu sync.Mutex
+			prefetched := map[string]bool{}
+			store := &observedRangeBlobStore{
+				rangeFixtureBlobStore: baseStore,
+				onRead: func(key string) {
+					mu.Lock()
+					prefetched[key] = true
+					mu.Unlock()
+				},
+			}
+
+			part0 := map[int]content.Located{
+				0: {
+					Hydrated: content.Hydrated{
+						RecordID:   "r-ms",
+						VersionID:  "v-ms",
+						TextSHA256: content.Hash([]byte(wantJoined)),
+						Segment: content.Segment{
+							ID:      "ms",
+							PartKey: "p1",
+							End:     100,
+							Derivation: content.SegmentDerivation{
+								SourceSeparator: "\n\n",
+								SourceRanges: []content.SourceRange{
+									{PartKey: "p1", Start: 0, End: 100},
+									{PartKey: "p2", Start: 0, End: 100},
+								},
+							},
+						},
+					},
+					Sources: []content.LocatedSource{
+						{Range: content.SourceRange{PartKey: "p1", Start: 0, End: 100}, Blob: blobA, Pack: packA},
+						{Range: content.SourceRange{PartKey: "p2", Start: 0, End: 100}, Blob: blobB, Pack: packB},
+					},
+				},
+				1: {
+					Hydrated: content.Hydrated{
+						RecordID:   "r-ss",
+						VersionID:  "v-ss",
+						TextSHA256: content.Hash([]byte(wantSS)),
+						Segment:    content.Segment{ID: "ss", PartKey: "body", Start: 0, End: 100},
+					},
+					Blob: blobSS,
+					Pack: packSS,
+				},
+			}
+
+			var sawDuringLookup map[string]bool
+			var rangeReadsDuringLookup int64
+			lookup := &streamingLocatedLookup{
+				parts: []map[int]content.Located{part0, {}},
+				onPart: func(_ context.Context, part int) error {
+					if part == 1 {
+						synctest.Wait()
+						mu.Lock()
+						sawDuringLookup = maps.Clone(prefetched)
+						mu.Unlock()
+						rangeReadsDuringLookup = baseStore.rangeReads.Load()
+					}
+					return nil
+				},
+			}
+
+			svc := content.Service{Baseline: lookup, Blobs: store, BlobCache: content.NewHydrationBlobCache(1 << 20)}
+			got, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "ms"}, {SegmentID: "ss"}})
+			if err != nil {
+				t.Fatalf("Hydrate failed: %v", err)
+			}
+			if !sawDuringLookup[blobA.Key] || !sawDuringLookup[blobB.Key] {
+				t.Fatalf("multi-source packed blobs were not prefetched during lookup: saw %v", sawDuringLookup)
+			}
+			if sawDuringLookup[blobSS.Key] {
+				t.Fatalf("single-source packed blob with digest was full-read during lookup: saw %v", sawDuringLookup)
+			}
+			if rangeReadsDuringLookup != 0 {
+				t.Fatalf("range reads during lookup = %d, want 0", rangeReadsDuringLookup)
+			}
+			if got[0].Segment.Text != wantJoined || len(got[0].Segment.SourceExcerpts) != 2 {
+				t.Fatalf("multi-source candidate = %+v; want joined text and 2 source excerpts", got[0])
+			}
+			if got[1].Segment.Text != wantSS {
+				t.Fatalf("single-source candidate text = %q; want %q", got[1].Segment.Text, wantSS)
+			}
+			if baseStore.reads.Load() != 2 || baseStore.rangeReads.Load() != 1 {
+				t.Fatalf("reads = %d full, %d range; want 2 full (multi-source) and 1 range (single-source)", baseStore.reads.Load(), baseStore.rangeReads.Load())
+			}
+		})
+	})
+
+	t.Run("single-source without digest prefetches instead of deferring", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			body := bigBlobText(14, 128<<10, true)
+			pack, _ := packWindow(body, 1000, 1100)
+			blob := content.Blob{Key: "org/sha256/nodigest", SHA256: content.Hash([]byte(body)), Size: int64(len(body))}
+
+			baseStore := &rangeFixtureBlobStore{fixtureBlobStore: &fixtureBlobStore{data: map[string][]byte{blob.Key: []byte(body)}}}
+			var prefetchedDuringLookup bool
+			lookup := &streamingLocatedLookup{
+				parts: []map[int]content.Located{{
+					0: {
+						Hydrated: content.Hydrated{
+							RecordID:  "r-nd",
+							VersionID: "v-nd",
+							Segment:   content.Segment{ID: "nd", PartKey: "body", Start: 0, End: 100},
+						},
+						Blob: blob,
+						Pack: pack,
+					},
+				}, {}},
+				onPart: func(_ context.Context, part int) error {
+					if part == 1 {
+						synctest.Wait()
+						prefetchedDuringLookup = baseStore.reads.Load() == 1
+					}
+					return nil
+				},
+			}
+
+			svc := content.Service{Baseline: lookup, Blobs: baseStore, BlobCache: content.NewHydrationBlobCache(1 << 20)}
+			_, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "nd"}})
+			if !errors.Is(err, content.ErrArtifactCorrupt) {
+				t.Fatalf("Hydrate err = %v; want ErrArtifactCorrupt for missing digest", err)
+			}
+			if !prefetchedDuringLookup {
+				t.Fatal("single-source packed blob without digest was not prefetched during streaming lookup")
+			}
+			if baseStore.reads.Load() != 1 || baseStore.rangeReads.Load() != 0 {
+				t.Fatalf("reads = %d full, %d range; want 1 full and 0 range", baseStore.reads.Load(), baseStore.rangeReads.Load())
+			}
+		})
+	})
+}
+
+// Misaligned mid-rune packed byte offsets in a fetched range window are
+// rejected before slicing and fall back to a verified full-blob read.
+func TestHydratePackedRangeRejectsMidRuneOffsets(t *testing.T) {
+	prefix := strings.Repeat("a", 32<<10)
+	suffix := strings.Repeat("z", 64<<10)
+	baseOffset := int64(len(prefix))
+	packOf := func(offset, length int64) content.PackRange {
+		return content.PackRange{Offset: &offset, Length: &length}
+	}
+
+	t.Run("mid-rune start falls back and fails closed", func(t *testing.T) {
+		middle := "€abcd" // '€' occupies bytes [0,3); offset+1 is mid-rune.
+		body := prefix + middle + suffix
+		blob := content.Blob{Key: "org/sha256/mid-start", SHA256: content.Hash([]byte(body)), Size: int64(len(body))}
+		store := &rangeFixtureBlobStore{fixtureBlobStore: &fixtureBlobStore{data: map[string][]byte{blob.Key: []byte(body)}}}
+		repo := &fixtureHydrationRepo{
+			located: map[string]content.Located{
+				"s1": {
+					Hydrated: content.Hydrated{RecordID: "r", VersionID: "v", TextSHA256: content.Hash([]byte("€abcd")),
+						Segment: content.Segment{ID: "s1", PartKey: "body", Start: 0, End: 5}},
+					Blob: blob,
+					Pack: packOf(baseOffset, int64(len(middle))),
+				},
+				"s2": {
+					Hydrated: content.Hydrated{RecordID: "r", VersionID: "v", TextSHA256: content.Hash([]byte("abcd")),
+						Segment: content.Segment{ID: "s2", PartKey: "body", Start: 0, End: 4}},
+					Blob: blob,
+					Pack: packOf(baseOffset+1, int64(len(middle)-1)),
+				},
+			},
+			withdrawn: map[string]bool{},
+			deniedOrg: map[string]bool{},
+		}
+		svc := content.Service{Baseline: repo, Blobs: store}
+		if _, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s1"}, {SegmentID: "s2"}}); !errors.Is(err, content.ErrArtifactCorrupt) {
+			t.Fatalf("mid-rune start err = %v; want ErrArtifactCorrupt", err)
+		}
+		if store.rangeReads.Load() != 1 || store.reads.Load() != 1 {
+			t.Fatalf("reads = %d range, %d full; want 1 range followed by 1 full fallback", store.rangeReads.Load(), store.reads.Load())
+		}
+	})
+
+	t.Run("mid-rune end falls back and fails closed", func(t *testing.T) {
+		middle := "abcd€" // '€' occupies bytes [4,7); length 5 ends mid-rune.
+		body := prefix + middle + suffix
+		blob := content.Blob{Key: "org/sha256/mid-end", SHA256: content.Hash([]byte(body)), Size: int64(len(body))}
+		store := &rangeFixtureBlobStore{fixtureBlobStore: &fixtureBlobStore{data: map[string][]byte{blob.Key: []byte(body)}}}
+		repo := &fixtureHydrationRepo{
+			located: map[string]content.Located{
+				"s1": {
+					Hydrated: content.Hydrated{RecordID: "r", VersionID: "v", TextSHA256: content.Hash([]byte("abcd€")),
+						Segment: content.Segment{ID: "s1", PartKey: "body", Start: 0, End: 5}},
+					Blob: blob,
+					Pack: packOf(baseOffset, int64(len(middle))),
+				},
+				"s2": {
+					Hydrated: content.Hydrated{RecordID: "r", VersionID: "v", TextSHA256: content.Hash([]byte("abcd")),
+						Segment: content.Segment{ID: "s2", PartKey: "body", Start: 0, End: 4}},
+					Blob: blob,
+					Pack: packOf(baseOffset, 5),
+				},
+			},
+			withdrawn: map[string]bool{},
+			deniedOrg: map[string]bool{},
+		}
+		svc := content.Service{Baseline: repo, Blobs: store}
+		if _, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s1"}, {SegmentID: "s2"}}); !errors.Is(err, content.ErrArtifactCorrupt) {
+			t.Fatalf("mid-rune end err = %v; want ErrArtifactCorrupt", err)
+		}
+		if store.rangeReads.Load() != 1 || store.reads.Load() != 1 {
+			t.Fatalf("reads = %d range, %d full; want 1 range followed by 1 full fallback", store.rangeReads.Load(), store.reads.Load())
+		}
+	})
+
+	t.Run("tampered range mid-rune boundary falls back to verified full read", func(t *testing.T) {
+		middle := "abcdXYZ" // All ASCII in the verified full blob: offset+5 is a valid rune boundary.
+		body := prefix + middle + suffix
+		blob := content.Blob{Key: "org/sha256/tampered-mid", SHA256: content.Hash([]byte(body)), Size: int64(len(body))}
+		store := &rangeFixtureBlobStore{fixtureBlobStore: &fixtureBlobStore{data: map[string][]byte{blob.Key: []byte(body)}}}
+		store.rangeFn = func(_ string, _, _ int64) ([]byte, error) {
+			// Same 7-byte length and valid UTF-8, but byte 5 falls inside '€'.
+			return []byte("abcd€"), nil
+		}
+		repo := &fixtureHydrationRepo{
+			located: map[string]content.Located{
+				"s1": {
+					Hydrated: content.Hydrated{RecordID: "r", VersionID: "v", TextSHA256: content.Hash([]byte("abcd")),
+						Segment: content.Segment{ID: "s1", PartKey: "body", Start: 0, End: 4}},
+					Blob: blob,
+					Pack: packOf(baseOffset, int64(len(middle))),
+				},
+				"s2": {
+					Hydrated: content.Hydrated{RecordID: "r", VersionID: "v", TextSHA256: content.Hash([]byte("abcd")),
+						Segment: content.Segment{ID: "s2", PartKey: "body", Start: 0, End: 4}},
+					Blob: blob,
+					Pack: packOf(baseOffset, 5),
+				},
+			},
+			withdrawn: map[string]bool{},
+			deniedOrg: map[string]bool{},
+		}
+		svc := content.Service{Baseline: repo, Blobs: store}
+		got, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s1"}, {SegmentID: "s2"}})
+		if err != nil || len(got) != 2 || got[0].Segment.Text != "abcd" || got[1].Segment.Text != "abcd" {
+			t.Fatalf("tampered mid-rune hydration = %+v, %v; want both excerpts via verified full fallback", got, err)
+		}
+		if store.rangeReads.Load() != 1 || store.reads.Load() != 1 {
+			t.Fatalf("reads = %d range, %d full; want 1 range followed by 1 full fallback", store.rangeReads.Load(), store.reads.Load())
+		}
+	})
+}
