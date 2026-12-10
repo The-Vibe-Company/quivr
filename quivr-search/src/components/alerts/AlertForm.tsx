@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { APIError } from "../../lib/search";
 import { randomKey } from "../../lib/key";
 import {
@@ -101,21 +101,25 @@ export function AlertForm({
     setError("");
     if (!editing) idempotency.current = randomKey();
   };
-  const built = build({ ...fields, sources: watched });
+  const built = useMemo(() => build({ ...fields, sources: watched }), [fields, watched]);
   const builtQuery = built ? (print(built.match) ?? "") : "";
   const isDescribed = kind === "described";
-  const expression: AlertExpression | null = isDescribed
-    ? description.trim().length >= DESCRIPTION.min
-      ? { kind: "described", description: description.trim(), ...(watched.length ? { sources: watched } : {}) }
-      : null
-    : advanced
-      ? parsed.state === "valid"
-        ? parsed.expression
-        : null
-      : built;
+  const expression: AlertExpression | null = useMemo(() => {
+    if (isDescribed) {
+      return description.trim().length >= DESCRIPTION.min
+        ? { kind: "described", description: description.trim(), ...(watched.length ? { sources: watched } : {}) }
+        : null;
+    }
+    if (advanced) return parsed.state === "valid" ? parsed.expression : null;
+    return built;
+  }, [isDescribed, description, watched, advanced, parsed, built]);
   // The raw query goes back to the form only when the form shows it as it is.
   const fitting = advanced && parsed.state === "valid" ? unbuild(parsed.expression.match) : null;
-  const terms = expression?.kind === "keywords" ? positiveTerms(expression.match) : [];
+  const terms = useMemo(
+    () => (expression?.kind === "keywords" ? positiveTerms(expression.match) : []),
+    [expression],
+  );
+  const allSources = useMemo(() => [...new Set([...sources, ...watched])], [sources, watched]);
   const fallbackName = (isDescribed ? description : advanced ? query : terms.join(", ")).trim().slice(0, 80);
 
   async function submit() {
@@ -171,7 +175,7 @@ export function AlertForm({
       >
         Toutes les sources
       </MenuOption>
-      {[...new Set([...sources, ...watched])].map((ns) => (
+      {allSources.map((ns) => (
         <MenuOption
           key={ns}
           pressed={watched.includes(ns)}

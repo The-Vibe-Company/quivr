@@ -1,6 +1,7 @@
 package content
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -182,6 +184,28 @@ type HitMedia struct {
 // transcriptMetadata supplies playback anchors for legacy text segments.
 // The normalizer records half-open rune offsets relative to each text Part.
 type transcriptMetadata struct {
+	DurationMS *int64
+	singleKey  string
+	singlePart transcriptPartIndex
+	parts      map[string]transcriptPartIndex
+}
+
+type transcriptSpan struct {
+	startRune int
+	endRune   int
+	subMaxEnd int // subtree max endRune when !monotonic
+	startMS   int64
+	endMS     int64
+}
+
+type transcriptPartIndex struct {
+	spans     []transcriptSpan
+	lastRune  int
+	lastMS    int64
+	monotonic bool // startRune, endRune, startMS, endMS all non-decreasing
+}
+
+type rawTranscriptMetadata struct {
 	DurationMS *int64 `json:"duration_ms"`
 	Segments   []struct {
 		PartKey   string `json:"part_key"`
@@ -193,11 +217,479 @@ type transcriptMetadata struct {
 }
 
 func decodeTranscript(raw json.RawMessage) transcriptMetadata {
-	var transcript transcriptMetadata
-	if len(raw) > 0 && json.Unmarshal(raw, &transcript) != nil {
+	if len(raw) == 0 {
 		return transcriptMetadata{}
 	}
-	return transcript
+	var parsed rawTranscriptMetadata
+	if json.Unmarshal(raw, &parsed) != nil {
+		return transcriptMetadata{}
+	}
+	b := newTranscriptIndexBuilder(parsed.DurationMS)
+	hint := len(parsed.Segments)
+	for _, span := range parsed.Segments {
+		if span.StartMS == nil || span.EndMS == nil {
+			continue
+		}
+		b.add(span.PartKey, span.StartRune, span.EndRune, *span.StartMS, *span.EndMS, hint)
+	}
+	return b.build()
+}
+
+// decodeTranscriptData reads duration_ms and segments directly from a decoded
+// extension Data map, falling back to JSON only for unexpected Go types or
+// case-folded keys.
+func decodeTranscriptData(data map[string]any) transcriptMetadata {
+	if len(data) == 0 {
+		return transcriptMetadata{}
+	}
+	if transcript, ok := decodeTranscriptMapDirect(data); ok {
+		return transcript
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return transcriptMetadata{}
+	}
+	return decodeTranscript(raw)
+}
+
+func decodeTranscriptMapDirect(data map[string]any) (transcriptMetadata, bool) {
+	var durVal, segVal any
+	var hasDur, hasSeg bool
+	for k, val := range data {
+		switch k {
+		case "duration_ms":
+			durVal = val
+			hasDur = true
+		case "segments":
+			segVal = val
+			hasSeg = true
+		default:
+			if (len(k) == len("duration_ms") && strings.EqualFold(k, "duration_ms")) ||
+				(len(k) == len("segments") && strings.EqualFold(k, "segments")) {
+				return transcriptMetadata{}, false
+			}
+		}
+	}
+	var durationMS *int64
+	if hasDur && durVal != nil {
+		n, ok := parseTranscriptInt64(durVal)
+		if !ok {
+			return transcriptMetadata{}, false
+		}
+		durationMS = &n
+	}
+	b := newTranscriptIndexBuilder(durationMS)
+	if !hasSeg || segVal == nil {
+		return b.build(), true
+	}
+	switch segs := segVal.(type) {
+	case []any:
+		hint := len(segs)
+		for _, elem := range segs {
+			if elem == nil {
+				continue
+			}
+			m, ok := elem.(map[string]any)
+			if !ok {
+				return transcriptMetadata{}, false
+			}
+			if !parseTranscriptSegmentMap(&b, m, hint) {
+				return transcriptMetadata{}, false
+			}
+		}
+	case []map[string]any:
+		hint := len(segs)
+		for _, m := range segs {
+			if m == nil {
+				continue
+			}
+			if !parseTranscriptSegmentMap(&b, m, hint) {
+				return transcriptMetadata{}, false
+			}
+		}
+	default:
+		return transcriptMetadata{}, false
+	}
+	return b.build(), true
+}
+
+func parseTranscriptSegmentMap(b *transcriptIndexBuilder, m map[string]any, hint int) bool {
+	var partKey string
+	var startRune, endRune int
+	var startMS, endMS int64
+	var hasStartMS, hasEndMS bool
+	for k, val := range m {
+		switch k {
+		case "part_key":
+			if val == nil {
+				continue
+			}
+			s, ok := val.(string)
+			if !ok {
+				return false
+			}
+			partKey = s
+		case "start_rune":
+			if val == nil {
+				continue
+			}
+			n, ok := parseTranscriptInt(val)
+			if !ok {
+				return false
+			}
+			startRune = n
+		case "end_rune":
+			if val == nil {
+				continue
+			}
+			n, ok := parseTranscriptInt(val)
+			if !ok {
+				return false
+			}
+			endRune = n
+		case "start_ms":
+			if val == nil {
+				continue
+			}
+			n, ok := parseTranscriptInt64(val)
+			if !ok {
+				return false
+			}
+			startMS = n
+			hasStartMS = true
+		case "end_ms":
+			if val == nil {
+				continue
+			}
+			n, ok := parseTranscriptInt64(val)
+			if !ok {
+				return false
+			}
+			endMS = n
+			hasEndMS = true
+		default:
+			if isTranscriptSegmentKeyFold(k) {
+				return false
+			}
+		}
+	}
+	if hasStartMS && hasEndMS {
+		b.add(partKey, startRune, endRune, startMS, endMS, hint)
+	}
+	return true
+}
+
+func isTranscriptSegmentKeyFold(k string) bool {
+	switch len(k) {
+	case len("end_ms"):
+		return strings.EqualFold(k, "end_ms")
+	case len("part_key"): // also len("end_rune") and len("start_ms")
+		return strings.EqualFold(k, "part_key") || strings.EqualFold(k, "end_rune") || strings.EqualFold(k, "start_ms")
+	case len("start_rune"):
+		return strings.EqualFold(k, "start_rune")
+	default:
+		return false
+	}
+}
+
+const maxExactFloat64Int = 1 << 53
+
+func parseTranscriptInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n >= -maxExactFloat64Int && n <= maxExactFloat64Int && math.Trunc(n) == n {
+			return int64(n), true
+		}
+		return 0, false
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	case int16:
+		return int64(n), true
+	case int8:
+		return int64(n), true
+	case uint:
+		if uint64(n) <= math.MaxInt64 {
+			return int64(n), true
+		}
+		return 0, false
+	case uint64:
+		if n <= math.MaxInt64 {
+			return int64(n), true
+		}
+		return 0, false
+	case uint32:
+		return int64(n), true
+	case uint16:
+		return int64(n), true
+	case uint8:
+		return int64(n), true
+	case json.Number:
+		s := string(n)
+		if !validJSONInt(s) {
+			return 0, false
+		}
+		i, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return i, true
+	default:
+		return 0, false
+	}
+}
+
+func parseTranscriptInt(v any) (int, bool) {
+	n, ok := parseTranscriptInt64(v)
+	if !ok || n < math.MinInt || n > math.MaxInt {
+		return 0, false
+	}
+	return int(n), true
+}
+
+func validJSONInt(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if s[0] == '-' {
+		s = s[1:]
+		if len(s) == 0 {
+			return false
+		}
+	}
+	if s[0] == '0' {
+		return len(s) == 1
+	}
+	if s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+type transcriptIndexBuilder struct {
+	durationMS    *int64
+	knownDuration bool
+	maxDurationMS int64
+	hasSingle     bool
+	singleKey     string
+	singlePart    transcriptPartIndex
+	parts         map[string]transcriptPartIndex
+}
+
+func newTranscriptIndexBuilder(durationMS *int64) transcriptIndexBuilder {
+	b := transcriptIndexBuilder{durationMS: durationMS}
+	if durationMS != nil && *durationMS >= 0 {
+		b.knownDuration = true
+		b.maxDurationMS = *durationMS
+	}
+	return b
+}
+
+func (b *transcriptIndexBuilder) add(partKey string, startRune, endRune int, startMS, endMS int64, hint int) {
+	if startRune < 0 || endRune <= startRune || startMS < 0 || endMS < startMS ||
+		(b.knownDuration && endMS > b.maxDurationMS) {
+		return
+	}
+	span := transcriptSpan{
+		startRune: startRune,
+		endRune:   endRune,
+		startMS:   startMS,
+		endMS:     endMS,
+	}
+	if b.parts == nil {
+		if !b.hasSingle {
+			b.hasSingle = true
+			b.singleKey = partKey
+			if hint > 0 {
+				b.singlePart.spans = make([]transcriptSpan, 0, hint)
+			}
+			b.singlePart.spans = append(b.singlePart.spans, span)
+			b.singlePart.lastRune = endRune
+			b.singlePart.lastMS = endMS
+			return
+		}
+		if partKey == b.singleKey {
+			b.singlePart.spans = append(b.singlePart.spans, span)
+			if endRune > b.singlePart.lastRune {
+				b.singlePart.lastRune = endRune
+				b.singlePart.lastMS = endMS
+			}
+			return
+		}
+		b.parts = make(map[string]transcriptPartIndex, 4)
+		b.parts[b.singleKey] = b.singlePart
+		b.singleKey = ""
+		b.singlePart = transcriptPartIndex{}
+	}
+	part := b.parts[partKey]
+	part.spans = append(part.spans, span)
+	if endRune > part.lastRune {
+		part.lastRune = endRune
+		part.lastMS = endMS
+	}
+	b.parts[partKey] = part
+}
+
+func (b *transcriptIndexBuilder) build() transcriptMetadata {
+	if b.parts != nil {
+		for k, part := range b.parts {
+			finalizePartIndex(&part)
+			b.parts[k] = part
+		}
+		return transcriptMetadata{
+			DurationMS: b.durationMS,
+			parts:      b.parts,
+		}
+	}
+	if b.hasSingle {
+		finalizePartIndex(&b.singlePart)
+		return transcriptMetadata{
+			DurationMS: b.durationMS,
+			singleKey:  b.singleKey,
+			singlePart: b.singlePart,
+		}
+	}
+	return transcriptMetadata{DurationMS: b.durationMS}
+}
+
+func finalizePartIndex(part *transcriptPartIndex) {
+	spans := part.spans
+	if len(spans) <= 1 {
+		part.monotonic = true
+		return
+	}
+	sorted := true
+	monotonic := true
+	for i := 1; i < len(spans); i++ {
+		prev, cur := spans[i-1], spans[i]
+		if cur.startRune < prev.startRune {
+			sorted = false
+			monotonic = false
+			break
+		}
+		if cur.endRune < prev.endRune || cur.startMS < prev.startMS || cur.endMS < prev.endMS {
+			monotonic = false
+		}
+	}
+	if !sorted {
+		slices.SortFunc(spans, func(a, b transcriptSpan) int {
+			if a.startRune != b.startRune {
+				return cmp.Compare(a.startRune, b.startRune)
+			}
+			if a.endRune != b.endRune {
+				return cmp.Compare(a.endRune, b.endRune)
+			}
+			if a.startMS != b.startMS {
+				return cmp.Compare(a.startMS, b.startMS)
+			}
+			return cmp.Compare(a.endMS, b.endMS)
+		})
+		monotonic = true
+		for i := 1; i < len(spans); i++ {
+			prev, cur := spans[i-1], spans[i]
+			if cur.endRune < prev.endRune || cur.startMS < prev.startMS || cur.endMS < prev.endMS {
+				monotonic = false
+				break
+			}
+		}
+	}
+	part.monotonic = monotonic
+	if !monotonic {
+		buildSubMaxEnd(spans, 0, len(spans))
+	}
+}
+
+func buildSubMaxEnd(spans []transcriptSpan, l, r int) int {
+	if l >= r {
+		return 0
+	}
+	mid := int(uint(l+r) >> 1)
+	m := spans[mid].endRune
+	if lm := buildSubMaxEnd(spans, l, mid); lm > m {
+		m = lm
+	}
+	if rm := buildSubMaxEnd(spans, mid+1, r); rm > m {
+		m = rm
+	}
+	spans[mid].subMaxEnd = m
+	return m
+}
+
+func (p transcriptPartIndex) query(start, end int) (startMS, endMS int64, ok bool) {
+	spans := p.spans
+	n := len(spans)
+	if n == 0 {
+		return 0, 0, false
+	}
+	if p.monotonic {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if spans[mid].startRune < end {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if hi == 0 || spans[hi-1].endRune <= start {
+			return 0, 0, false
+		}
+		first, right := 0, hi
+		for first < right {
+			mid := int(uint(first+right) >> 1)
+			if spans[mid].endRune <= start {
+				first = mid + 1
+			} else {
+				right = mid
+			}
+		}
+		if first >= hi {
+			return 0, 0, false
+		}
+		return spans[first].startMS, spans[hi-1].endMS, true
+	}
+	return queryTranscriptTree(spans, 0, n, start, end, 0, 0, false)
+}
+
+func queryTranscriptTree(spans []transcriptSpan, l, r, start, end int, startMS, endMS int64, found bool) (int64, int64, bool) {
+	if l >= r {
+		return startMS, endMS, found
+	}
+	mid := int(uint(l+r) >> 1)
+	s := &spans[mid]
+	if s.subMaxEnd <= start {
+		return startMS, endMS, found
+	}
+	if l < mid {
+		startMS, endMS, found = queryTranscriptTree(spans, l, mid, start, end, startMS, endMS, found)
+	}
+	if s.startRune < end {
+		if s.endRune > start {
+			if !found {
+				startMS, endMS = s.startMS, s.endMS
+				found = true
+			} else {
+				if s.startMS < startMS {
+					startMS = s.startMS
+				}
+				if s.endMS > endMS {
+					endMS = s.endMS
+				}
+			}
+		}
+		if mid+1 < r {
+			startMS, endMS, found = queryTranscriptTree(spans, mid+1, r, start, end, startMS, endMS, found)
+		}
+	}
+	return startMS, endMS, found
 }
 
 const audioTranscriptExtension = "audio-transcribe.transcript"
@@ -205,18 +697,18 @@ const audioTranscriptExtension = "audio-transcribe.transcript"
 // HasAudioPart reports whether a Version preserves an audio Blob Part.
 func (v Version) HasAudioPart() bool {
 	return slices.ContainsFunc(v.Manifest.Parts, func(p Part) bool {
-		return p.Content.Kind == "blob" && strings.HasPrefix(strings.ToLower(p.Content.MediaType), "audio/")
+		return p.Content.Kind == "blob" && len(p.Content.MediaType) >= len("audio/") &&
+			strings.EqualFold(p.Content.MediaType[:len("audio/")], "audio/")
 	})
 }
 
 // AudioTranscriptProjection classifies text passages with playback anchors
 // without changing the stored segmentation or its text embedding identities.
 func (v Version) AudioTranscriptProjection(seg Segmentation) Segmentation {
-	if !v.HasAudioPart() {
+	if len(seg.Segments) == 0 || !v.HasAudioPart() {
 		return seg
 	}
-	raw, _ := json.Marshal(v.Extensions[audioTranscriptExtension].Data)
-	transcript := decodeTranscript(raw)
+	transcript := decodeTranscriptData(v.Extensions[audioTranscriptExtension].Data)
 	cloned := false
 	for i, p := range seg.Segments {
 		anchor := transcript.audioAnchor(p, true)
@@ -244,73 +736,76 @@ func (t transcriptMetadata) audioAnchor(p Segment, playable bool) *TemporalAncho
 	if p.Derivation.Temporal.Valid() {
 		return p.Derivation.Temporal
 	}
-	ranges := p.Derivation.SourceRanges
-	if len(ranges) == 0 {
-		ranges = []SourceRange{{PartKey: p.PartKey, Start: p.Start, End: p.End}}
+	if len(p.Derivation.SourceRanges) == 0 {
+		return t.rangeAnchor(SourceRange{PartKey: p.PartKey, Start: p.Start, End: p.End}, playable)
 	}
-	var anchor *TemporalAnchor
-	for _, r := range ranges {
-		window := t.rangeAnchor(r, playable)
-		if window == nil {
+	var startMS, endMS int64
+	matched := false
+	for _, r := range p.Derivation.SourceRanges {
+		s, e, ok := t.rangeAnchorBounds(r, playable)
+		if !ok {
 			continue
 		}
-		if anchor == nil {
-			anchor = window
+		if !matched {
+			startMS, endMS = s, e
+			matched = true
 		} else {
-			anchor.StartMS = min(anchor.StartMS, window.StartMS)
-			anchor.EndMS = max(anchor.EndMS, window.EndMS)
+			startMS = min(startMS, s)
+			endMS = max(endMS, e)
 		}
 	}
-	return anchor
+	if !matched {
+		return nil
+	}
+	return &TemporalAnchor{Unit: TemporalUnit, StartMS: startMS, EndMS: endMS}
 }
 
 func (t transcriptMetadata) rangeAnchor(r SourceRange, playable bool) *TemporalAnchor {
-	if r.Start >= r.End {
+	startMS, endMS, ok := t.rangeAnchorBounds(r, playable)
+	if !ok {
 		return nil
 	}
+	return &TemporalAnchor{Unit: TemporalUnit, StartMS: startMS, EndMS: endMS}
+}
+
+func (t transcriptMetadata) rangeAnchorBounds(r SourceRange, playable bool) (startMS, endMS int64, ok bool) {
+	if r.Start >= r.End {
+		return 0, 0, false
+	}
 	knownDuration := t.DurationMS != nil && *t.DurationMS >= 0
-	var anchor *TemporalAnchor
+	var part transcriptPartIndex
+	hasPart := false
+	if t.parts != nil {
+		part, hasPart = t.parts[r.PartKey]
+	} else if len(t.singlePart.spans) > 0 && r.PartKey == t.singleKey {
+		part, hasPart = t.singlePart, true
+	}
 	var lastRune int
 	var lastMS int64
-	for _, span := range t.Segments {
-		if span.PartKey != r.PartKey || span.StartRune < 0 || span.EndRune <= span.StartRune ||
-			span.StartMS == nil || span.EndMS == nil || *span.StartMS < 0 || *span.EndMS < *span.StartMS ||
-			knownDuration && *span.EndMS > *t.DurationMS {
-			continue
-		}
-		if span.EndRune > lastRune {
-			lastRune, lastMS = span.EndRune, *span.EndMS
-		}
-		if r.Start >= span.EndRune || span.StartRune >= r.End {
-			continue
-		}
-		if anchor == nil {
-			anchor = &TemporalAnchor{Unit: TemporalUnit, StartMS: *span.StartMS, EndMS: *span.EndMS}
-		} else {
-			anchor.StartMS = min(anchor.StartMS, *span.StartMS)
-			anchor.EndMS = max(anchor.EndMS, *span.EndMS)
-		}
+	if hasPart {
+		lastRune, lastMS = part.lastRune, part.lastMS
+		startMS, endMS, ok = part.query(r.Start, r.End)
 	}
 	if !playable || !knownDuration {
-		return anchor
+		return startMS, endMS, ok
 	}
 	if lastRune > 0 && r.End > lastRune {
-		if anchor == nil {
-			return &TemporalAnchor{Unit: TemporalUnit, StartMS: lastMS, EndMS: *t.DurationMS}
+		if !ok {
+			return lastMS, *t.DurationMS, true
 		}
-		anchor.EndMS = *t.DurationMS
+		endMS = *t.DurationMS
 	}
-	if anchor != nil {
-		return anchor
+	if ok {
+		return startMS, endMS, true
 	}
 	// The audio-transcribe extension identifies its normalized body Parts
 	// even when the provider omitted their timestamps. Use the known clip
 	// bounds as a playback window in the absence of a closer anchor.
 	number, found := strings.CutPrefix(r.PartKey, "body-")
 	if n, err := strconv.Atoi(number); found && err == nil && n > 0 {
-		return &TemporalAnchor{Unit: TemporalUnit, EndMS: *t.DurationMS}
+		return 0, *t.DurationMS, true
 	}
-	return nil
+	return 0, 0, false
 }
 
 // PartObject locates the verified bytes one Record-scoped content read
@@ -370,6 +865,8 @@ type verifiedReader struct {
 	remaining int64
 	hash      hash.Hash
 	err       error
+	sum       [sha256.Size]byte
+	extra     [1]byte
 }
 
 func (v *verifiedReader) Read(p []byte) (int, error) {
@@ -391,10 +888,9 @@ func (v *verifiedReader) Read(p []byte) (int, error) {
 	}
 	// The end must be proven, not assumed: a failed probe withholds the
 	// final bytes and keeps its own error.
-	var extra [1]byte
-	m, probe := io.ReadFull(v.body, extra[:])
+	m, probe := io.ReadFull(v.body, v.extra[:])
 	switch {
-	case m > 0 || hex.EncodeToString(v.hash.Sum(nil)) != v.want:
+	case m > 0 || !v.digestMatches():
 		v.err = fmt.Errorf("object differs from its identity: %w", ErrArtifactCorrupt)
 		return 0, v.err
 	case probe != nil && !errors.Is(probe, io.EOF):
@@ -403,6 +899,15 @@ func (v *verifiedReader) Read(p []byte) (int, error) {
 	}
 	v.err = io.EOF
 	return n, nil
+}
+
+func (v *verifiedReader) digestMatches() bool {
+	if len(v.want) != sha256.Size*2 {
+		return false
+	}
+	var got [sha256.Size * 2]byte
+	hex.Encode(got[:], v.hash.Sum(v.sum[:0]))
+	return string(got[:]) == v.want
 }
 
 func (v *verifiedReader) Close() error { return v.body.Close() }

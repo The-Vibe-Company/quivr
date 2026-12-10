@@ -11,6 +11,8 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Series of the rollup table.
@@ -174,15 +176,43 @@ func (r *Row) merge(o Row) {
 
 // keySeparator joins the parts of a key. Parts come from deployment
 // configuration and fixed sets; a separator inside a part is replaced.
-const keySeparator = "|"
+const (
+	keySeparator     = "|"
+	keySeparatorByte = '|'
+)
 
 // Key joins key parts.
 func Key(parts ...string) string {
-	clean := make([]string, len(parts))
-	for i, p := range parts {
-		clean[i] = strings.ReplaceAll(p, keySeparator, "_")
+	switch len(parts) {
+	case 0:
+		return ""
+	case 1:
+		if strings.IndexByte(parts[0], keySeparatorByte) < 0 {
+			return parts[0]
+		}
 	}
-	return strings.Join(clean, keySeparator)
+	n := len(parts) - 1
+	for _, p := range parts {
+		n += len(p)
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for i, p := range parts {
+		if i > 0 {
+			b.WriteByte(keySeparatorByte)
+		}
+		for {
+			j := strings.IndexByte(p, keySeparatorByte)
+			if j < 0 {
+				b.WriteString(p)
+				break
+			}
+			b.WriteString(p[:j])
+			b.WriteByte('_')
+			p = p[j+1:]
+		}
+	}
+	return b.String()
 }
 
 // KeyParts splits a key into n parts; missing parts are empty.
@@ -197,14 +227,171 @@ func KeyParts(key string, n int) []string {
 // maxQueryRunes bounds a recorded query.
 const maxQueryRunes = 200
 
+func isASCIISpace(c byte) bool {
+	return c == ' ' || (c >= '\t' && c <= '\r')
+}
+
 // NormalizeQuery is the recorded form of a query: lowercased, with runs of
 // white space collapsed, trimmed and cut to 200 code points.
 func NormalizeQuery(q string) string {
-	q = strings.Join(strings.Fields(strings.ToLower(q)), " ")
-	if r := []rune(q); len(r) > maxQueryRunes {
-		q = strings.TrimSpace(string(r[:maxQueryRunes]))
+	i := 0
+	for i < len(q) && isASCIISpace(q[i]) {
+		i++
 	}
-	return q
+	if i == len(q) {
+		return ""
+	}
+
+	// Fast path: scan while q[start:end] is already normalized (lowercased,
+	// valid UTF-8, single ASCII spaces between words, at most maxQueryRunes).
+	// Clean queries return a substring of q with zero allocations.
+	start := i
+	end := start
+	runes := 0
+	prevSpace := false
+	dirtySpace := false
+	needBuild := false
+	hasNonASCII := false
+	for i < len(q) {
+		c := q[i]
+		if c < utf8.RuneSelf {
+			if isASCIISpace(c) {
+				if runes == 0 {
+					i++
+					start = i
+					end = i
+					continue
+				}
+				if prevSpace || c != ' ' {
+					dirtySpace = true
+				}
+				prevSpace = true
+				i++
+				continue
+			}
+			if prevSpace && runes+1 >= maxQueryRunes {
+				return q[start:end]
+			}
+			if dirtySpace || ('A' <= c && c <= 'Z') {
+				needBuild = true
+				break
+			}
+			if prevSpace {
+				runes++
+				prevSpace = false
+			}
+			runes++
+			i++
+			end = i
+			if runes == maxQueryRunes {
+				return q[start:end]
+			}
+			continue
+		}
+
+		hasNonASCII = true
+		r, width := utf8.DecodeRuneInString(q[i:])
+		if r == utf8.RuneError && width == 1 {
+			if prevSpace && runes+1 >= maxQueryRunes {
+				return q[start:end]
+			}
+			needBuild = true
+			break
+		}
+		if unicode.IsSpace(r) {
+			if runes == 0 {
+				i += width
+				start = i
+				end = i
+				continue
+			}
+			dirtySpace = true
+			prevSpace = true
+			i += width
+			continue
+		}
+		if prevSpace && runes+1 >= maxQueryRunes {
+			return q[start:end]
+		}
+		if dirtySpace || unicode.ToLower(r) != r {
+			needBuild = true
+			break
+		}
+		if prevSpace {
+			runes++
+			prevSpace = false
+		}
+		runes++
+		i += width
+		end = i
+		if runes == maxQueryRunes {
+			return q[start:end]
+		}
+	}
+	if !needBuild {
+		return q[start:end]
+	}
+
+	var b strings.Builder
+	capHint := maxQueryRunes
+	if hasNonASCII {
+		capHint = maxQueryRunes * utf8.UTFMax
+	}
+	b.Grow(min(len(q)-start, capHint))
+	b.WriteString(q[start:end])
+	needSpace := prevSpace && runes > 0
+	for i < len(q) {
+		c := q[i]
+		if c < utf8.RuneSelf {
+			if isASCIISpace(c) {
+				if runes > 0 {
+					needSpace = true
+				}
+				i++
+				continue
+			}
+			if needSpace {
+				if runes+1 >= maxQueryRunes {
+					break
+				}
+				b.WriteByte(' ')
+				runes++
+				needSpace = false
+			}
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			b.WriteByte(c)
+			runes++
+			i++
+			if runes == maxQueryRunes {
+				break
+			}
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(q[i:])
+		i += width
+		if unicode.IsSpace(r) {
+			if runes > 0 {
+				needSpace = true
+			}
+			continue
+		}
+		if needSpace {
+			if runes+1 >= maxQueryRunes {
+				break
+			}
+			b.WriteByte(' ')
+			runes++
+			needSpace = false
+		}
+		b.WriteRune(unicode.ToLower(r))
+		runes++
+		if runes == maxQueryRunes {
+			break
+		}
+	}
+	return b.String()
 }
 
 // durationMS converts d to milliseconds, never negative.

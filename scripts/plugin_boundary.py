@@ -15,6 +15,7 @@ Usage: python3 scripts/plugin_boundary.py [<repository root>]
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -29,6 +30,14 @@ _GO_TOKEN = re.compile(
 )
 _MOD_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|`[^`]*`|\S+')
 _COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+_DECLARATIONS = ("const", "func", "type", "var")
+
+
+def _go_tokens(source: str):
+    for match in _GO_TOKEN.finditer(source):
+        token = match.group(0)
+        if not token.startswith(("//", "/*")):
+            yield token
 
 
 def _unquote(token: str) -> str:
@@ -61,36 +70,34 @@ def _find_unquoted(line: str, target: str) -> int:
 
 def imports(source: str) -> list[str]:
     """The import paths of a Go file (lexed so comments and string literals never match)."""
-    tokens = [
-        match.group(0)
-        for match in _GO_TOKEN.finditer(source)
-        if not match.group(0).startswith(("//", "/*"))
-    ]
+    tokens = _go_tokens(source)
     found: list[str] = []
-    i = 0
-    n = len(tokens)
-    while i < n:
-        if tokens[i] != "import":
-            i += 1
+    seen_package = False
+    for token in tokens:
+        if token == "package":
+            seen_package = True
             continue
-        i += 1
-        if i >= n:
+        if seen_package and token in _DECLARATIONS:
             break
-        if tokens[i] == "(":
-            i += 1
-            while i < n and tokens[i] != ")":
-                tok = tokens[i]
+        if token != "import":
+            continue
+        nxt = next(tokens, None)
+        if nxt is None:
+            break
+        if nxt == "(":
+            for tok in tokens:
+                if tok == ")":
+                    break
                 if tok[0] in ('"', "`"):
                     found.append(_unquote(tok))
-                i += 1
-            if i < n and tokens[i] == ")":
-                i += 1
-        elif tokens[i][0] in ('"', "`"):
-            found.append(_unquote(tokens[i]))
-            i += 1
-        elif i + 1 < n and tokens[i + 1][0] in ('"', "`"):
-            found.append(_unquote(tokens[i + 1]))
-            i += 2
+        elif nxt[0] in ('"', "`"):
+            found.append(_unquote(nxt))
+        else:
+            alias = next(tokens, None)
+            if alias is None:
+                break
+            if alias[0] in ('"', "`"):
+                found.append(_unquote(alias))
     return found
 
 
@@ -171,26 +178,47 @@ def engine_dependency(gomod: str, *, base_dir: Path | None = None, is_work: bool
     return False
 
 
-def files(root: Path, pattern: str):
+def files(root: Path) -> tuple[list[Path], list[Path], list[Path]]:
+    go_files: list[Path] = []
+    gomods: list[Path] = []
+    goworks: list[Path] = []
     for tree in TREES:
         base = root / tree
         if not base.is_dir():
             continue
-        for path in sorted(base.rglob(pattern)):
-            if not SKIP.intersection(path.relative_to(root).parts):
-                yield path
+        tree_go: list[Path] = []
+        tree_mod: list[Path] = []
+        tree_work: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP)
+            for name in filenames:
+                path = Path(dirpath) / name
+                if name == "go.mod":
+                    tree_mod.append(path)
+                elif name == "go.work":
+                    tree_work.append(path)
+                elif name.endswith(".go"):
+                    tree_go.append(path)
+        go_files.extend(sorted(tree_go))
+        gomods.extend(sorted(tree_mod))
+        goworks.extend(sorted(tree_work))
+    return go_files, gomods, goworks
 
 
 def violations(root: Path) -> list[str]:
+    go_files, gomods, goworks = files(root)
     found = []
-    for path in files(root, "*.go"):
-        for imported in imports(path.read_text(encoding="utf-8", errors="replace")):
+    for path in go_files:
+        source = path.read_text(encoding="utf-8", errors="replace")
+        if ENGINE + "/internal" not in source:
+            continue
+        for imported in imports(source):
             if imported == ENGINE + "/internal" or imported.startswith(ENGINE + "/internal/"):
                 found.append(f"{path.relative_to(root)}: imports {imported}; plugins and SDKs use only public packages")
-    for path in files(root, "go.mod"):
+    for path in gomods:
         if engine_dependency(path.read_text(encoding="utf-8", errors="replace"), base_dir=path.parent):
             found.append(f"{path.relative_to(root)}: requires or replaces the engine module {ENGINE}; depend on {ENGINE}/sdks/go instead")
-    for path in files(root, "go.work"):
+    for path in goworks:
         if engine_dependency(path.read_text(encoding="utf-8", errors="replace"), base_dir=path.parent, is_work=True):
             found.append(f"{path.relative_to(root)}: uses or replaces the engine module {ENGINE}; depend on {ENGINE}/sdks/go instead")
     return found
