@@ -50,31 +50,95 @@ var stopwords = func() map[string]bool {
 	return out
 }()
 
-// foldWord normalizes a single word: expands ligatures, strips diacritics and
-// non-alphanumeric punctuation, and lowercases. Uses a zero-NFD ASCII fast path.
-func foldWord(s string) string {
-	allASCII := true
-	for i := 0; i < len(s); i++ {
-		if s[i] >= utf8.RuneSelf {
-			allASCII = false
-			break
-		}
-	}
-	if allASCII {
-		var b strings.Builder
-		b.Grow(len(s))
-		for i := 0; i < len(s); i++ {
-			c := s[i]
-			switch {
-			case c >= 'A' && c <= 'Z':
-				b.WriteByte(c + ('a' - 'A'))
-			case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
-				b.WriteByte(c)
-			}
-		}
-		return b.String()
-	}
+// foldTableLo and foldTableHi bound the precomputed fold table: Latin-1
+// Supplement letters plus Latin Extended-A, which covers every accented French
+// letter and the œ/æ/Œ/Æ ligatures.
+const (
+	foldTableLo = 0x00C0
+	foldTableHi = 0x017F
+)
 
+// foldTable maps each rune in [foldTableLo, foldTableHi] to its folded form as
+// produced by foldWordUnicode, so the table cannot drift from the reference.
+var foldTable = func() (t [foldTableHi - foldTableLo + 1]string) {
+	for r := rune(foldTableLo); r <= foldTableHi; r++ {
+		t[r-foldTableLo] = foldWordUnicode(string(r))
+	}
+	return t
+}()
+
+// foldWord normalizes a single word: expands ligatures, strips diacritics and
+// non-alphanumeric punctuation, and lowercases.
+//
+// ASCII input that is already folded is returned as-is. Other ASCII input and
+// input made only of ASCII and table runes are folded in one pass into a
+// single builder. Any other rune (combining marks, other scripts, invalid
+// UTF-8) sends the whole word to foldWordUnicode, the NFD path. Decomposing
+// one rune at a time gives the same result as decomposing the whole word here
+// because every table rune and every ASCII rune is a starter, so canonical
+// reordering never moves marks across rune boundaries.
+func foldWord(s string) string {
+	clean := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return foldLatin(s)
+		}
+		if !isFoldedASCII(c) {
+			clean = false
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		writeFoldedASCII(&b, s[i])
+	}
+	return b.String()
+}
+
+func isFoldedASCII(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func writeFoldedASCII(b *strings.Builder, c byte) {
+	switch {
+	case c >= 'A' && c <= 'Z':
+		b.WriteByte(c + ('a' - 'A'))
+	case isFoldedASCII(c):
+		b.WriteByte(c)
+	}
+}
+
+// foldLatin folds a word mixing ASCII and table runes in a single pass. On
+// the first other rune it gives up and returns foldWordUnicode(s); that rare
+// path pays for one discarded builder buffer.
+func foldLatin(s string) string {
+	var b strings.Builder
+	// Every table rune is two UTF-8 bytes and folds to at most two bytes.
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			writeFoldedASCII(&b, c)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r < foldTableLo || r > foldTableHi {
+			return foldWordUnicode(s)
+		}
+		b.WriteString(foldTable[r-foldTableLo])
+		i += size
+	}
+	return b.String()
+}
+
+// foldWordUnicode is the general fold: lowercase, expand ligatures, NFD
+// decompose, drop nonspacing marks, and keep only letters and digits.
+func foldWordUnicode(s string) string {
 	s = ligatures.Replace(strings.ToLower(s))
 	var b strings.Builder
 	b.Grow(len(s))
@@ -89,40 +153,87 @@ func foldWord(s string) string {
 	return b.String()
 }
 
+// stemUnit is the element type the stemmer works on: bytes for pure-ASCII
+// words, runes otherwise.
+type stemUnit interface{ ~byte | ~rune }
+
 // hasASCIISuffix compares the tail of s[:n] against an ASCII suffix with zero allocations.
-func hasASCIISuffix(s []rune, n int, suffix string) bool {
+func hasASCIISuffix[T stemUnit](s []T, n int, suffix string) bool {
 	m := len(suffix)
 	if n < m {
 		return false
 	}
 	base := n - m
 	for i := 0; i < m; i++ {
-		if s[base+i] != rune(suffix[i]) {
+		if s[base+i] != T(suffix[i]) {
 			return false
 		}
 	}
 	return true
 }
 
+// stemBufLen is the stack buffer size for frenchLightStem. Longer words still
+// work: the ASCII path falls through to the rune path, and the rune path's
+// append moves to the heap.
+const stemBufLen = 32
+
 // frenchLightStem applies the Apache Lucene UniNE French light stemmer
 // (Jacques Savoy, 2005) to a folded lowercase word.
+//
+// Pure-ASCII words up to stemBufLen bytes are stemmed in a stack byte buffer.
+// When the stem is an unchanged prefix of word, which is the usual case, the
+// result is a substring of word and nothing is allocated. Other words use a
+// stack-backed rune slice.
 func frenchLightStem(word string) string {
-	s := []rune(word)
-	n := len(s)
-	if n <= 3 {
-		return word
-	}
-	// Preserve purely numeric tokens untouched.
-	allDigits := true
-	for _, r := range s {
-		if !unicode.IsDigit(r) {
-			allDigits = false
-			break
+	if len(word) <= stemBufLen {
+		ascii := true
+		for i := 0; i < len(word); i++ {
+			if word[i] >= utf8.RuneSelf {
+				ascii = false
+				break
+			}
+		}
+		if ascii {
+			if len(word) <= 3 {
+				return word
+			}
+			var buf [stemBufLen]byte
+			s := buf[:copy(buf[:], word)]
+			if allDigitUnits(s) {
+				return word
+			}
+			s = stemUnits(s)
+			if string(s) == word[:len(s)] {
+				return word[:len(s)]
+			}
+			return string(s)
 		}
 	}
-	if allDigits {
+	var buf [stemBufLen]rune
+	s := buf[:0]
+	for _, r := range word {
+		s = append(s, r)
+	}
+	if len(s) <= 3 || allDigitUnits(s) {
 		return word
 	}
+	return string(stemUnits(s))
+}
+
+func allDigitUnits[T stemUnit](s []T) bool {
+	for _, r := range s {
+		if !unicode.IsDigit(rune(r)) {
+			return false
+		}
+	}
+	return true
+}
+
+// stemUnits runs the stemmer rules on s, which must hold more than three
+// units and not be all digits. It rewrites s in place and returns the stem,
+// which is a prefix of s.
+func stemUnits[T stemUnit](s []T) []T {
+	n := len(s)
 	ends := func(suffix string) bool { return hasASCIISuffix(s, n, suffix) }
 	if n > 5 && s[n-1] == 'x' {
 		if s[n-3] == 'a' && s[n-2] == 'u' && s[n-4] != 'e' {
@@ -222,14 +333,17 @@ func frenchLightStem(word string) string {
 		}
 	}
 	s = s[:n]
-	if len(s) > 4 {
-		out := s[:1]
-		for _, r := range s[1:] {
-			if r != out[len(out)-1] || !unicode.IsLetter(r) {
-				out = append(out, r)
+	if n > 4 {
+		// Collapse runs of the same letter in place; out never passes i.
+		out := 1
+		for i := 1; i < n; i++ {
+			r := s[i]
+			if r != s[out-1] || !unicode.IsLetter(rune(r)) {
+				s[out] = r
+				out++
 			}
 		}
-		s = out
+		s = s[:out]
 	}
 	if len(s) > 4 && hasASCIISuffix(s, len(s), "ie") {
 		s = s[:len(s)-2]
@@ -244,11 +358,11 @@ func frenchLightStem(word string) string {
 		if s[len(s)-1] == 'e' {
 			s = s[:len(s)-1]
 		}
-		if s[len(s)-1] == s[len(s)-2] && unicode.IsLetter(s[len(s)-1]) {
+		if s[len(s)-1] == s[len(s)-2] && unicode.IsLetter(rune(s[len(s)-1])) {
 			s = s[:len(s)-1]
 		}
 	}
-	return string(s)
+	return s
 }
 
 // tokenizeContent splits text into folded, lightly-stemmed content tokens
