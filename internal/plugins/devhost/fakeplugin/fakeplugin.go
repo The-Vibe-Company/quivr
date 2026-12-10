@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost"
 )
 
 // Environment variables understood by the fake plugin.
@@ -329,7 +330,7 @@ func serve() error {
 	if report.Manifest.Contributions.Retrieval != nil {
 		retrievalRoutes(mux, mode, report.Manifest, write)
 	}
-	listener, err := net.Listen("tcp", net.JoinHostPort(os.Getenv("QUIVR_PLUGIN_HOST"), os.Getenv("QUIVR_PLUGIN_PORT")))
+	listener, err := listen()
 	if err != nil {
 		return err
 	}
@@ -344,4 +345,13 @@ func serve() error {
 		return err
 	}
 	return nil
+}
+
+func listen() (net.Listener, error) {
+	if os.Getenv(devhost.EnvListenFD) == "3" {
+		file := os.NewFile(3, "plugin listener")
+		defer file.Close()
+		return net.FileListener(file)
+	}
+	return net.Listen("tcp", net.JoinHostPort(os.Getenv(devhost.EnvHost), os.Getenv(devhost.EnvPort)))
 }

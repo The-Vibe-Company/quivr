@@ -12,9 +12,8 @@ import (
 // to itself, and the accepted side closes first. Until then the kernel hands
 // the port to no other listen on port 0 and no outgoing connection, while a
 // listener with SO_REUSEADDR (Go's net.Listen, Python's http.server and most
-// servers on Unix) can still bind it. That closes the race between choosing
-// the plugin's port and the plugin binding it. On failure the port is only
-// unreserved, as on other systems.
+// servers on Unix) can still bind it. This only reduces collisions for legacy
+// plugins. If the handshake fails, the port is unreserved.
 func reserve(l net.Listener) {
 	// Bounds a loopback handshake, never a wait for anything else.
 	deadline := time.Now().Add(time.Second)
