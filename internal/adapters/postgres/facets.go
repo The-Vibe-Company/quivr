@@ -45,12 +45,7 @@ func (s RecordStore) CountFacets(ctx context.Context, org string, q content.Face
 	if err != nil {
 		return nil, err
 	}
-	if indexed && ownTransaction {
-		if err = hashJoinsOnly(ctx, db); err != nil {
-			return nil, err
-		}
-	}
-	counted, err := scanFacetRows(ctx, db, len(q.Fields), sql, args)
+	counted, err := scanFacetRowsWithHashJoins(ctx, db, len(q.Fields), sql, args, indexed && ownTransaction)
 	if err != nil {
 		return nil, err
 	}
@@ -126,37 +121,93 @@ func planFacetRows(ctx context.Context, db querier, pool *pgxpool.Pool, org stri
 // the nested-loop plans it chooses read a field one index probe at a time.
 const customFacetPlansSQL = `SELECT set_config('plan_cache_mode','force_custom_plan',true),set_config('jit','off',true)`
 
-// hashJoinsOnly makes the planner join with hashes for the rest of the
+// hashJoinsOnlySQL makes the planner join with hashes for the rest of the
 // transaction. The filter-values index holds one row for each field of each
 // Record, and the planner takes a field's rows for a handful: it estimates
 // the dates index at about a hundredth of its rows, then joins every one of a
 // million rows to its Record and Version by index probes. Such a count reads
 // every current Record, so hashing the Records once is always the cheaper way.
+const hashJoinsOnlySQL = `SELECT set_config('enable_nestloop','off',true)`
+
 func hashJoinsOnly(ctx context.Context, tx querier) error {
-	_, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop','off',true)`)
+	_, err := tx.Exec(ctx, hashJoinsOnlySQL)
 	return err
 }
 
-func scanFacetRows(ctx context.Context, db querier, fields int, sql string, args []any) ([][]rawBucket, error) {
-	out := make([][]rawBucket, fields)
+type batchQuerier interface {
+	querier
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+}
+
+// scanFacetRowsWithHashJoins pipelines hashJoinsOnly with the facet count in
+// one pgx.Batch when hashJoins is requested on a batch-capable transaction.
+// Transaction-level timeouts (statement_timeout and any session lock_timeout)
+// are already in force before this batch, so both cold-connection parse-time
+// lock acquisition and warm execution preserve 55P03 and 57014 classification.
+func scanFacetRowsWithHashJoins(ctx context.Context, db querier, fields int, sql string, args []any, hashJoins bool) ([][]rawBucket, error) {
 	if sql == "" {
-		return out, nil
+		return make([][]rawBucket, fields), nil
+	}
+	if !hashJoins {
+		return scanFacetRows(ctx, db, fields, sql, args)
+	}
+	if batcher, ok := db.(batchQuerier); ok {
+		return scanFacetRowsBatched(ctx, batcher, fields, sql, args)
+	}
+	if err := hashJoinsOnly(ctx, db); err != nil {
+		return nil, err
+	}
+	return scanFacetRows(ctx, db, fields, sql, args)
+}
+
+func scanFacetRowsBatched(ctx context.Context, db batchQuerier, fields int, sql string, args []any) ([][]rawBucket, error) {
+	batch := &pgx.Batch{}
+	batch.Queue(hashJoinsOnlySQL)
+	batch.Queue(sql, args...)
+	results := db.SendBatch(ctx, batch)
+	defer results.Close()
+	if _, err := results.Exec(); err != nil {
+		return nil, err
+	}
+	rows, err := results.Query()
+	if err != nil {
+		return nil, err
+	}
+	out, err := readFacetRows(rows, fields)
+	if err != nil {
+		return nil, err
+	}
+	if err = results.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func scanFacetRows(ctx context.Context, db querier, fields int, sql string, args []any) ([][]rawBucket, error) {
+	if sql == "" {
+		return make([][]rawBucket, fields), nil
 	}
 	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
+	return readFacetRows(rows, fields)
+}
+
+func readFacetRows(rows pgx.Rows, fields int) ([][]rawBucket, error) {
 	defer rows.Close()
+	out := make([][]rawBucket, fields)
 	for rows.Next() {
 		var i int
 		var raw []byte
 		b := rawBucket{}
-		if err = rows.Scan(&i, &raw, &b.Count); err != nil {
+		if err := rows.Scan(&i, &raw, &b.Count); err != nil {
 			return nil, err
 		}
 		b.Value = raw
 		out[i] = append(out[i], b)
 	}
+	rows.Close()
 	return out, rows.Err()
 }
 

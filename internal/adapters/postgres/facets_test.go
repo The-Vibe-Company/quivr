@@ -2,16 +2,21 @@ package postgres_test
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
@@ -421,10 +426,10 @@ func TestFastFacets(t *testing.T) {
 		}
 	}
 
-	// A snapshot refresh raises PostgreSQL 17's session transaction_timeout
-	// before BEGIN (then resets it before releasing the connection) and grants
-	// extra work_mem, so a tighter pool default cannot interrupt a
-	// refresh before its own budget expires.
+	// A snapshot refresh disarms and re-arms PostgreSQL 17's transaction_timeout
+	// locally inside BeginQuery (restored automatically on rollback) and grants
+	// extra work_mem, so a tighter pool default cannot interrupt a refresh
+	// before its own budget expires.
 	tracer := &facetConfigTracer{}
 	tightCfg := pool.Config().Copy()
 	tightCfg.MaxConns = 1
@@ -438,9 +443,9 @@ func TestFastFacets(t *testing.T) {
 	if err = (postgres.RecordStore{Pool: tightPool}).RefreshFacetSnapshot(ctx, scope.Organization, sampled, g.ID, declared); err != nil {
 		t.Fatalf("refresh with tight connection transaction_timeout: %v", err)
 	}
-	if !tracer.sawTx || !tracer.sawStmt || tracer.stmtTimeout != "120000" || tracer.txTimeout != "125000" || tracer.workMem != "64MB" {
-		t.Fatalf("snapshot refresh config = (tx=%t stmt=%t stmtTimeout=%q txTimeout=%q work_mem=%q), want stmt=120000 tx=125000 work_mem=64MB",
-			tracer.sawTx, tracer.sawStmt, tracer.stmtTimeout, tracer.txTimeout, tracer.workMem)
+	if !tracer.sawTx || !tracer.sawTxResetZero || tracer.sawResetTx || !tracer.sawStmt || tracer.stmtTimeout != "120000" || tracer.txTimeout != "125000" || tracer.workMem != "64MB" {
+		t.Fatalf("snapshot refresh config = (tx=%t zero=%t reset=%t stmt=%t stmtTimeout=%q txTimeout=%q work_mem=%q), want stmt=120000 tx=125000 work_mem=64MB with local disarm and no RESET",
+			tracer.sawTx, tracer.sawTxResetZero, tracer.sawResetTx, tracer.sawStmt, tracer.stmtTimeout, tracer.txTimeout, tracer.workMem)
 	}
 	var restoredTimeout string
 	if err = tightPool.QueryRow(ctx, `SHOW transaction_timeout`).Scan(&restoredTimeout); err != nil || restoredTimeout != "50ms" {
@@ -619,22 +624,331 @@ func TestFacetsSingleField(t *testing.T) {
 	}
 }
 
+// Owns the collapsed bounded() BeginQuery setup and pipelined hashJoinsOnly
+// batching on real PostgreSQL 17: wire round trips drop without changing
+// results, isolation, or 55P03/57014 error classification on cold and warm
+// connections.
+func TestFacetsPipelinedAndBounded(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	if err := postgres.EnsureIndexes(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	stores := contentStores(pool)
+	svc := content.Service{Submissions: stores, Receipts: stores, Materialization: stores, Facets: postgres.RecordStore{Pool: pool}}
+	cs := corpus.Service{Store: postgres.Store{Pool: pool}}
+	scope := corpus.Scope{Organization: fmt.Sprintf("adapter-facets-rtt-%d", time.Now().UnixNano()), Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
+	c, _, err := cs.Create(ctx, scope, corpus.CreateInput{Key: "rtt", Name: "Facet RTT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := (postgres.ProjectionStore{Pool: pool}).Generation(ctx, scope.Organization, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enRecord := publishFaceted(t, ctx, pool, svc, scope, g.ID, c.ID, "one", map[string]any{"metadata.language": "en", "metadata.tags": []string{"sea"}})
+	publishFaceted(t, ctx, pool, svc, scope, g.ID, c.ID, "two", map[string]any{"metadata.language": "fr", "metadata.tags": []string{"wind"}})
+	var enVersion string
+	if err = pool.QueryRow(ctx, `SELECT current_version_id FROM records WHERE organization=$1 AND id=$2`, scope.Organization, enRecord).Scan(&enVersion); err != nil {
+		t.Fatal(err)
+	}
+	// Seed 80 synthetic records in the 1/256 probe prefix so SampleFacets
+	// selects a bounded ID range (below != "") and reads projection_metadata
+	// without touching projection_metadata_filter_values.
+	seedTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seedTx.Rollback(ctx)
+	if _, err = seedTx.Exec(ctx, `SET LOCAL session_replication_role=replica`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = seedTx.Exec(ctx, `INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id,current_accepted_at)
+ SELECT $1,'record_00'||lpad(i::text,62,'0'),$2,'source','probe-'||i,$3,'2026-10-01T00:00:00Z'
+ FROM generate_series(1,80) i`, scope.Organization, c.ID, enVersion); err != nil {
+		t.Fatal(err)
+	}
+	if err = seedTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	filteredQ := content.FacetQuery{
+		Records: content.RecordQuery{
+			CorpusIDs: []string{c.ID},
+			FilterRoutes: []content.CatalogFilterRoute{{
+				CorpusID:     c.ID,
+				GenerationID: g.ID,
+				Filters: []corpus.TypedFilter{{
+					MetadataFilter: corpus.MetadataFilter{Field: "metadata.language", AnyOf: []any{"en"}},
+					Type:           "string",
+				}},
+			}},
+		},
+		Fields: []content.FacetField{{Field: "metadata.language", Type: "string", Limit: 10}},
+	}
+	unfilteredQ := content.FacetQuery{
+		Records: content.RecordQuery{
+			CorpusIDs:    []string{c.ID},
+			FilterRoutes: []content.CatalogFilterRoute{{CorpusID: c.ID, GenerationID: g.ID}},
+		},
+		Fields: []content.FacetField{{Field: "metadata.language", Type: "string", Limit: 10}},
+	}
+
+	var writes atomic.Int64
+	tracer := &facetConfigTracer{}
+	tracedCfg := pool.Config().Copy()
+	tracedCfg.MaxConns = 1
+	tracedCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	tracedCfg.ConnConfig.Tracer = tracer
+	tracedCfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return facetWireConn{conn, &writes}, nil
+	}
+	tracedPool, err := pgxpool.NewWithConfig(ctx, tracedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracedPool.Close()
+	tracedStore := postgres.RecordStore{Pool: tracedPool}
+
+	// Two warmup calls ensure both readiness cache and cached-readiness
+	// prepared statements are warm before counting wire round trips.
+	roundTrips := func(name string, fn func() error) int64 {
+		t.Helper()
+		for i := range 2 {
+			if err := fn(); err != nil {
+				t.Fatalf("%s warmup %d: %v", name, i+1, err)
+			}
+		}
+		tracer.reset()
+		before := writes.Load()
+		if err := fn(); err != nil {
+			t.Fatalf("%s measured: %v", name, err)
+		}
+		return writes.Load() - before
+	}
+
+	// Compact postings path: BeginQuery collapses bounded() setup/teardown.
+	var wantExact []content.Facet
+	if trips := roundTrips("compact CountFacets", func() (err error) {
+		wantExact, err = tracedStore.CountFacets(ctx, scope.Organization, filteredQ)
+		return err
+	}); trips != 4 {
+		t.Fatalf("compact CountFacets round trips = %d, want 4", trips)
+	}
+	var gotFast content.FacetCounts
+	if trips := roundTrips("compact CountFacetsFast", func() (err error) {
+		gotFast, err = tracedStore.CountFacetsFast(ctx, scope.Organization, filteredQ)
+		return err
+	}); trips != 5 || !reflect.DeepEqual(gotFast.Items, wantExact) {
+		t.Fatalf("compact CountFacetsFast = %#v in %d round trips, want %#v in 5", gotFast.Items, trips, wantExact)
+	}
+	if !tracer.sawRepeatableReadRO || tracer.sawResetTx || !tracer.sawTxResetZero {
+		t.Fatalf("bounded BeginQuery flags = (rr_ro=%t reset=%t zero=%t), want (true, false, true)",
+			tracer.sawRepeatableReadRO, tracer.sawResetTx, tracer.sawTxResetZero)
+	}
+	// SampleFacets: facetSampleBound + BeginQuery + facetRowsSQL + ROLLBACK = 4 RTTs.
+	var gotSample content.FacetCounts
+	if trips := roundTrips("SampleFacets", func() (err error) {
+		gotSample, err = tracedStore.SampleFacets(ctx, scope.Organization, unfilteredQ)
+		return err
+	}); trips != 4 || gotSample.SampleFraction <= 0 || gotSample.SampleFraction >= 1 {
+		t.Fatalf("SampleFacets = %#v in %d round trips, want sampled in 4", gotSample, trips)
+	}
+
+	// Switch the generation to the legacy filter-values path (indexed=true) to
+	// exercise pipelined hashJoinsOnly + scanFacetRows in one pgx.Batch.
+	if _, err = pool.Exec(ctx, `UPDATE projection_metadata SET compact_indexed=false WHERE organization=$1`, scope.Organization); err != nil {
+		t.Fatal(err)
+	}
+	var gotLegacyExact []content.Facet
+	if trips := roundTrips("legacy CountFacets", func() (err error) {
+		gotLegacyExact, err = tracedStore.CountFacets(ctx, scope.Organization, filteredQ)
+		return err
+	}); trips != 5 || !reflect.DeepEqual(gotLegacyExact, wantExact) {
+		t.Fatalf("legacy CountFacets = %#v in %d round trips, want %#v in 5", gotLegacyExact, trips, wantExact)
+	}
+	if !tracer.sawHashJoinBatch() {
+		t.Fatalf("legacy CountFacets did not pipeline hashJoinsOnly with facet query: batches=%v", tracer.batches)
+	}
+
+	var gotLegacyFast content.FacetCounts
+	if trips := roundTrips("legacy CountFacetsFast", func() (err error) {
+		gotLegacyFast, err = tracedStore.CountFacetsFast(ctx, scope.Organization, filteredQ)
+		return err
+	}); trips != 6 || !reflect.DeepEqual(gotLegacyFast.Items, wantExact) {
+		t.Fatalf("legacy CountFacetsFast = %#v in %d round trips, want %#v in 6", gotLegacyFast.Items, trips, wantExact)
+	}
+	if !tracer.sawHashJoinBatch() || !tracer.sawRepeatableReadRO || tracer.sawResetTx {
+		t.Fatalf("legacy CountFacetsFast trace = (batch=%t rr_ro=%t reset=%t batches=%v)",
+			tracer.sawHashJoinBatch(), tracer.sawRepeatableReadRO, tracer.sawResetTx, tracer.batches)
+	}
+
+	lockFilterValues := func() func() {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, `LOCK TABLE projection_metadata_filter_values IN ACCESS EXCLUSIVE MODE`); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		return func() {
+			if err := tx.Rollback(context.WithoutCancel(ctx)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Preserve 55P03 (lock_timeout) on both cold and warm connections, without
+	// CountFacetsFast misclassifying it as 57014 and falling back to sampling.
+	lockCfg := pool.Config().Copy()
+	lockCfg.MaxConns = 1
+	lockCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	lockCfg.ConnConfig.RuntimeParams["lock_timeout"] = "100"
+	lockPool, err := pgxpool.NewWithConfig(ctx, lockCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockPool.Close()
+	lockStore := postgres.RecordStore{Pool: lockPool}
+
+	assertPGCode := func(label string, err error, wantCode string) {
+		t.Helper()
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != wantCode {
+			t.Fatalf("%s error = %v, want PostgreSQL %s", label, err, wantCode)
+		}
+	}
+
+	unlock := lockFilterValues()
+	_, err = lockStore.CountFacets(ctx, scope.Organization, filteredQ)
+	assertPGCode("cold CountFacets lock_timeout", err, "55P03")
+	_, err = lockStore.CountFacetsFast(ctx, scope.Organization, filteredQ)
+	assertPGCode("cold CountFacetsFast lock_timeout", err, "55P03")
+	unlock()
+
+	// After the lock clears, the single pooled connection recovers cleanly and
+	// warms its statement cache.
+	if got, err := lockStore.CountFacets(ctx, scope.Organization, filteredQ); err != nil || !reflect.DeepEqual(got, wantExact) {
+		t.Fatalf("post-lock CountFacets = %#v (%v), want %#v", got, err, wantExact)
+	}
+	if got, err := lockStore.CountFacetsFast(ctx, scope.Organization, filteredQ); err != nil || !reflect.DeepEqual(got.Items, wantExact) {
+		t.Fatalf("post-lock CountFacetsFast = %#v (%v), want %#v", got.Items, err, wantExact)
+	}
+
+	unlock = lockFilterValues()
+	_, err = lockStore.CountFacets(ctx, scope.Organization, filteredQ)
+	assertPGCode("warm CountFacets lock_timeout", err, "55P03")
+	_, err = lockStore.CountFacetsFast(ctx, scope.Organization, filteredQ)
+	assertPGCode("warm CountFacetsFast lock_timeout", err, "55P03")
+	unlock()
+
+	if got, err := lockStore.CountFacets(ctx, scope.Organization, filteredQ); err != nil || !reflect.DeepEqual(got, wantExact) {
+		t.Fatalf("post-warm-lock CountFacets = %#v (%v), want %#v", got, err, wantExact)
+	}
+
+	// Preserve 57014 (statement_timeout) on both cold and warm connections for
+	// pipelined CountFacets.
+	stmtCfg := pool.Config().Copy()
+	stmtCfg.MaxConns = 1
+	stmtCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	stmtCfg.ConnConfig.RuntimeParams["lock_timeout"] = "0"
+	stmtCfg.ConnConfig.RuntimeParams["statement_timeout"] = "100"
+	stmtPool, err := pgxpool.NewWithConfig(ctx, stmtCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmtPool.Close()
+	stmtStore := postgres.RecordStore{Pool: stmtPool}
+
+	unlock = lockFilterValues()
+	_, err = stmtStore.CountFacets(ctx, scope.Organization, filteredQ)
+	assertPGCode("cold CountFacets statement_timeout", err, "57014")
+	unlock()
+
+	if got, err := stmtStore.CountFacets(ctx, scope.Organization, filteredQ); err != nil || !reflect.DeepEqual(got, wantExact) {
+		t.Fatalf("post-stmt-timeout CountFacets = %#v (%v), want %#v", got, err, wantExact)
+	}
+
+	unlock = lockFilterValues()
+	_, err = stmtStore.CountFacets(ctx, scope.Organization, filteredQ)
+	assertPGCode("warm CountFacets statement_timeout", err, "57014")
+	unlock()
+
+	if got, err := stmtStore.CountFacets(ctx, scope.Organization, filteredQ); err != nil || !reflect.DeepEqual(got, wantExact) {
+		t.Fatalf("post-warm-stmt-timeout CountFacets = %#v (%v), want %#v", got, err, wantExact)
+	}
+
+	// Preserve bounded()'s 1s statement_timeout (57014) -> sample fallback on
+	// both cold and warm connections even when the pool default is 30s.
+	fastCfg := pool.Config().Copy()
+	fastCfg.MaxConns = 1
+	fastCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	fastCfg.ConnConfig.RuntimeParams["lock_timeout"] = "0"
+	fastCfg.ConnConfig.RuntimeParams["statement_timeout"] = "30000"
+	fastPool, err := pgxpool.NewWithConfig(ctx, fastCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fastPool.Close()
+	fastStore := postgres.RecordStore{Pool: fastPool}
+
+	unlock = lockFilterValues()
+	coldFallback, err := fastStore.CountFacetsFast(ctx, scope.Organization, filteredQ)
+	unlock()
+	if err != nil || coldFallback.SampleFraction <= 0 || coldFallback.SampleFraction >= 1 {
+		t.Fatalf("cold CountFacetsFast 57014 fallback = %#v (%v), want sampled fallback", coldFallback, err)
+	}
+	// Warm up the connection cleanly while unlocked.
+	if got, err := fastStore.CountFacetsFast(ctx, scope.Organization, filteredQ); err != nil || got.SampleFraction != 0 || !reflect.DeepEqual(got.Items, wantExact) {
+		t.Fatalf("warm exact CountFacetsFast = %#v (%v), want exact %#v", got, err, wantExact)
+	}
+	unlock = lockFilterValues()
+	warmFallback, err := fastStore.CountFacetsFast(ctx, scope.Organization, filteredQ)
+	unlock()
+	if err != nil || warmFallback.SampleFraction <= 0 || warmFallback.SampleFraction >= 1 {
+		t.Fatalf("warm CountFacetsFast 57014 fallback = %#v (%v), want sampled fallback", warmFallback, err)
+	}
+}
+
+type facetWireConn struct {
+	net.Conn
+	writes *atomic.Int64
+}
+
+func (c facetWireConn) Write(b []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(b)
+}
+
 type facetConfigTracer struct {
-	mu           sync.Mutex
-	sawTx        bool
-	sawStmt      bool
-	stmtTimeout  string
-	stmtTimeouts []string
-	txTimeout    string
-	workMem      string
+	mu                  sync.Mutex
+	sawTx               bool
+	sawTxResetZero      bool
+	sawResetTx          bool
+	sawRepeatableReadRO bool
+	sawStmt             bool
+	stmtTimeout         string
+	stmtTimeouts        []string
+	txTimeout           string
+	workMem             string
+	batches             [][]string
 }
 
 func (t *facetConfigTracer) reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.sawTx, t.sawStmt = false, false
+	t.sawTx, t.sawTxResetZero, t.sawResetTx, t.sawRepeatableReadRO, t.sawStmt = false, false, false, false, false
 	t.stmtTimeout, t.txTimeout, t.workMem = "", "", ""
 	t.stmtTimeouts = nil
+	t.batches = nil
 }
 
 func (t *facetConfigTracer) sawStmtTimeout(ms string) bool {
@@ -648,20 +962,563 @@ func (t *facetConfigTracer) sawStmtTimeout(ms string) bool {
 	return false
 }
 
+func (t *facetConfigTracer) sawHashJoinBatch() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, batch := range t.batches {
+		if len(batch) == 2 &&
+			strings.Contains(batch[0], "enable_nestloop") &&
+			strings.Contains(batch[1], "FROM projection_metadata_filter_values fv") {
+			return true
+		}
+	}
+	return false
+}
+
+func lastSetLocal(sql, key string) (string, bool) {
+	prefix := "SET LOCAL " + key + "='"
+	idx := strings.LastIndex(sql, prefix)
+	if idx < 0 {
+		return "", false
+	}
+	rest := sql[idx+len(prefix):]
+	end := strings.IndexByte(rest, '\'')
+	if end < 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
+
 func (t *facetConfigTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if strings.Contains(d.SQL, "set_config('transaction_timeout'") && len(d.Args) == 1 {
-		t.sawTx = true
-		t.txTimeout = fmt.Sprint(d.Args[0])
+	if strings.Contains(d.SQL, "RESET transaction_timeout") {
+		t.sawResetTx = true
 	}
-	if strings.Contains(d.SQL, "set_config('statement_timeout'") && len(d.Args) == 2 {
+	if strings.Contains(d.SQL, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY") {
+		t.sawRepeatableReadRO = true
+	}
+	if strings.Contains(d.SQL, "SET LOCAL transaction_timeout='0'") {
+		t.sawTxResetZero = true
+	}
+	if v, ok := lastSetLocal(d.SQL, "transaction_timeout"); ok {
+		t.sawTx = true
+		t.txTimeout = v
+	}
+	if v, ok := lastSetLocal(d.SQL, "statement_timeout"); ok {
 		t.sawStmt = true
-		t.stmtTimeout = fmt.Sprint(d.Args[0])
-		t.stmtTimeouts = append(t.stmtTimeouts, t.stmtTimeout)
-		t.workMem = fmt.Sprint(d.Args[1])
+		t.stmtTimeout = v
+		t.stmtTimeouts = append(t.stmtTimeouts, v)
+		if wm, ok := lastSetLocal(d.SQL, "work_mem"); ok {
+			t.workMem = wm
+		} else {
+			t.workMem = ""
+		}
 	}
 	return ctx
 }
 
 func (*facetConfigTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (t *facetConfigTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if d.Batch == nil {
+		return ctx
+	}
+	sqls := make([]string, 0, len(d.Batch.QueuedQueries))
+	for _, q := range d.Batch.QueuedQueries {
+		sqls = append(sqls, q.SQL)
+	}
+	t.batches = append(t.batches, sqls)
+	return ctx
+}
+
+func (*facetConfigTracer) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (*facetConfigTracer) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+// Unit test for facetConfigTracer parsing of collapsed BeginQuery setup and
+// pipelined hashJoinsOnly batch traces without requiring a live database.
+func TestFacetConfigTracer(t *testing.T) {
+	t.Parallel()
+	tracer := &facetConfigTracer{}
+	refreshSQL := "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL transaction_timeout='0'; SET LOCAL transaction_timeout='125000'; SET LOCAL statement_timeout='120000'; SET LOCAL plan_cache_mode='force_custom_plan'; SET LOCAL jit='off'; SET LOCAL work_mem='64MB'"
+	tracer.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{SQL: refreshSQL})
+	if !tracer.sawTx || !tracer.sawTxResetZero || tracer.sawResetTx || !tracer.sawStmt || tracer.txTimeout != "125000" || tracer.stmtTimeout != "120000" || tracer.workMem != "64MB" {
+		t.Fatalf("refresh parse = (tx=%t zero=%t reset=%t stmt=%t txTimeout=%q stmtTimeout=%q workMem=%q)",
+			tracer.sawTx, tracer.sawTxResetZero, tracer.sawResetTx, tracer.sawStmt, tracer.txTimeout, tracer.stmtTimeout, tracer.workMem)
+	}
+
+	sampleSQL := "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL transaction_timeout='0'; SET LOCAL transaction_timeout='6000'; SET LOCAL statement_timeout='1000'; SET LOCAL plan_cache_mode='force_custom_plan'; SET LOCAL jit='off'"
+	tracer.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{SQL: sampleSQL})
+	if !tracer.sawRepeatableReadRO || !tracer.sawStmtTimeout("1000") || tracer.workMem != "" || tracer.txTimeout != "6000" {
+		t.Fatalf("sample parse = (rr_ro=%t stmt1000=%t workMem=%q txTimeout=%q)",
+			tracer.sawRepeatableReadRO, tracer.sawStmtTimeout("1000"), tracer.workMem, tracer.txTimeout)
+	}
+
+	b := &pgx.Batch{}
+	b.Queue(`SELECT set_config('enable_nestloop','off',true)`)
+	b.Queue(`SELECT 0::int AS idx,fv.value AS value,count(*)::bigint AS count FROM projection_metadata_filter_values fv`)
+	tracer.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{Batch: b})
+	if !tracer.sawHashJoinBatch() {
+		t.Fatalf("expected hashJoinBatch match, got %v", tracer.batches)
+	}
+}
+
+// Exercises bounded() BeginQuery setup, pipelined hashJoinsOnly batching, wire
+// RTT counts, and cold/warm 55P03 & 57014 error classification through real
+// pgxpool and pgx/v5 wire protocol without requiring an external PostgreSQL.
+func TestFacetsBoundedAndBatchWire(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	const (
+		oidBool      = 16
+		oidInt8      = 20
+		oidInt4      = 23
+		oidText      = 25
+		oidTextArray = 1009
+		oidJSONB     = 3802
+	)
+
+	type injectedErr struct {
+		code, msg string
+	}
+	var (
+		mu            sync.Mutex
+		parseErr      *injectedErr
+		execErr       *injectedErr
+		simpleQueries []string
+		writes        atomic.Int64
+	)
+	setFaults := func(pErr, eErr *injectedErr) {
+		mu.Lock()
+		parseErr, execErr = pErr, eErr
+		mu.Unlock()
+	}
+
+	paramOIDsFor := func(sql string) []uint32 {
+		switch {
+		case strings.Contains(sql, "set_config('enable_nestloop'"):
+			return nil
+		case strings.Contains(sql, "SUM(s.duration_ms)"):
+			return []uint32{oidText, oidTextArray}
+		case strings.Contains(sql, "facet_legacy_retirement"):
+			return []uint32{oidText, oidTextArray, oidTextArray}
+		case strings.Contains(sql, "FROM pg_index"), strings.Contains(sql, "NOT filter_indexed"):
+			return []uint32{oidText, oidTextArray}
+		case strings.Contains(sql, "SELECT count(*) FROM records"):
+			return []uint32{oidText, oidTextArray, oidText, oidText}
+		case strings.Contains(sql, "FROM projection_metadata_filter_values fv"):
+			// $1 org, $2 corpora, $3 corpus, $4 gen, $5 filter field, $6 filter vals, $7 facet field, $8 idx(0), $9 limit
+			return []uint32{oidText, oidTextArray, oidText, oidText, oidText, oidTextArray, oidText, oidInt4, oidInt4}
+		case strings.Contains(sql, "JOIN projection_metadata pm"):
+			// Sample fallback single string field with one AnyOf filter:
+			// $1 org, $2 corpora, $3 belowMin, $4 belowMax, $5 corpus, $6 gen, $7 filterJSONB, $8 facetField, $9 idx(0), $10 limit, $11 dateFields
+			return []uint32{oidText, oidTextArray, oidText, oidText, oidText, oidText, oidJSONB, oidText, oidInt4, oidInt4, 1007}
+		default:
+			return nil
+		}
+	}
+
+	encodeCell := func(oid uint32, text []byte, format int16) []byte {
+		if format == 0 {
+			return text
+		}
+		switch oid {
+		case oidBool:
+			if string(text) == "t" {
+				return []byte{1}
+			}
+			return []byte{0}
+		case oidInt4:
+			v, _ := strconv.ParseInt(string(text), 10, 32)
+			var buf [4]byte
+			binary.BigEndian.PutUint32(buf[:], uint32(int32(v)))
+			return buf[:]
+		case oidInt8:
+			v, _ := strconv.ParseInt(string(text), 10, 64)
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], uint64(v))
+			return buf[:]
+		case oidJSONB:
+			return append([]byte{1}, text...)
+		default:
+			return text
+		}
+	}
+
+	fieldsFor := func(sql string) []pgproto3.FieldDescription {
+		col := func(name string, oid uint32) pgproto3.FieldDescription {
+			return pgproto3.FieldDescription{Name: []byte(name), DataTypeOID: oid, Format: 0}
+		}
+		switch {
+		case strings.Contains(sql, "set_config('enable_nestloop'"):
+			return []pgproto3.FieldDescription{col("set_config", oidText)}
+		case strings.Contains(sql, "SUM(s.duration_ms)"):
+			return []pgproto3.FieldDescription{col("duration", oidInt8)}
+		case strings.Contains(sql, "facet_legacy_retirement"):
+			return []pgproto3.FieldDescription{col("ready", oidBool), col("retired", oidBool)}
+		case strings.Contains(sql, "FROM pg_index"):
+			return []pgproto3.FieldDescription{col("valid", oidBool), col("no_pending", oidBool)}
+		case strings.Contains(sql, "NOT filter_indexed"):
+			return []pgproto3.FieldDescription{col("no_pending", oidBool)}
+		case strings.Contains(sql, "SELECT count(*) FROM records"):
+			return []pgproto3.FieldDescription{col("count", oidInt8)}
+		default:
+			return []pgproto3.FieldDescription{col("idx", oidInt4), col("value", oidJSONB), col("count", oidInt8)}
+		}
+	}
+
+	rowsFor := func(sql string) [][][]byte {
+		switch {
+		case strings.Contains(sql, "set_config('enable_nestloop'"):
+			return [][][]byte{{[]byte("off")}}
+		case strings.Contains(sql, "SUM(s.duration_ms)"):
+			return [][][]byte{{[]byte("0")}}
+		case strings.Contains(sql, "facet_legacy_retirement"):
+			// compact ready=false, legacy retired=false -> routes to legacyPostings (indexed=true).
+			return [][][]byte{{[]byte("f"), []byte("f")}}
+		case strings.Contains(sql, "FROM pg_index"):
+			return [][][]byte{{[]byte("t"), []byte("t")}}
+		case strings.Contains(sql, "NOT filter_indexed"):
+			return [][][]byte{{[]byte("t")}}
+		case strings.Contains(sql, "SELECT count(*) FROM records"):
+			// probe=80 -> bound=48000 < 65536 (below != "").
+			return [][][]byte{{[]byte("80")}}
+		default:
+			return [][][]byte{{[]byte("0"), []byte(`"en"`), []byte("2")}}
+		}
+	}
+
+	serveConn := func(server net.Conn) {
+		defer server.Close()
+		b := pgproto3.NewBackend(server, server)
+		startup, err := b.ReceiveStartupMessage()
+		if err != nil {
+			return
+		}
+		if _, ok := startup.(*pgproto3.SSLRequest); ok {
+			if _, err = server.Write([]byte{'N'}); err != nil {
+				return
+			}
+			if _, err = b.ReceiveStartupMessage(); err != nil {
+				return
+			}
+		}
+		for _, m := range []pgproto3.BackendMessage{
+			&pgproto3.AuthenticationOk{},
+			&pgproto3.ParameterStatus{Name: "server_version", Value: "17.12"},
+			&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"},
+			&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"},
+			&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		} {
+			b.Send(m)
+		}
+		if err = b.Flush(); err != nil {
+			return
+		}
+
+		stmts := map[string]string{}
+		var boundSQL string
+		var boundResultFormats []int16
+		txStatus := byte('I')
+		inPipelineErr := false
+		for {
+			msg, err := b.Receive()
+			if err != nil {
+				return
+			}
+			switch m := msg.(type) {
+			case *pgproto3.Terminate:
+				return
+			case *pgproto3.Query:
+				mu.Lock()
+				simpleQueries = append(simpleQueries, m.String)
+				mu.Unlock()
+				parts := strings.Split(m.String, ";")
+				for _, part := range parts {
+					stmt := strings.TrimSpace(part)
+					if stmt == "" {
+						continue
+					}
+					upper := strings.ToUpper(stmt)
+					switch {
+					case strings.HasPrefix(upper, "BEGIN"):
+						txStatus = 'T'
+						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+					case strings.HasPrefix(upper, "ROLLBACK"):
+						txStatus = 'I'
+						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")})
+					case strings.HasPrefix(upper, "SET "):
+						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SET")})
+					case strings.HasPrefix(upper, "SELECT "):
+						b.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("v"), DataTypeOID: oidText}}})
+						b.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("ok")}})
+						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+					default:
+						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("OK")})
+					}
+				}
+				b.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+				if err = b.Flush(); err != nil {
+					return
+				}
+			case *pgproto3.Parse:
+				if inPipelineErr {
+					continue
+				}
+				stmts[m.Name] = m.Query
+				mu.Lock()
+				fault := parseErr
+				mu.Unlock()
+				if fault != nil && strings.Contains(m.Query, "FROM projection_metadata_filter_values fv") {
+					inPipelineErr = true
+					if txStatus == 'T' {
+						txStatus = 'E'
+					}
+					b.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: fault.code, Message: fault.msg})
+					continue
+				}
+				b.Send(&pgproto3.ParseComplete{})
+			case *pgproto3.Describe:
+				if inPipelineErr {
+					continue
+				}
+				sql := stmts[m.Name]
+				b.Send(&pgproto3.ParameterDescription{ParameterOIDs: paramOIDsFor(sql)})
+				b.Send(&pgproto3.RowDescription{Fields: fieldsFor(sql)})
+			case *pgproto3.Bind:
+				if inPipelineErr {
+					continue
+				}
+				boundSQL = stmts[m.PreparedStatement]
+				boundResultFormats = m.ResultFormatCodes
+				b.Send(&pgproto3.BindComplete{})
+			case *pgproto3.Execute:
+				if inPipelineErr {
+					continue
+				}
+				mu.Lock()
+				fault := execErr
+				mu.Unlock()
+				if fault != nil && strings.Contains(boundSQL, "FROM projection_metadata_filter_values fv") {
+					inPipelineErr = true
+					if txStatus == 'T' {
+						txStatus = 'E'
+					}
+					b.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: fault.code, Message: fault.msg})
+					continue
+				}
+				cols := fieldsFor(boundSQL)
+				for _, row := range rowsFor(boundSQL) {
+					encoded := make([][]byte, len(row))
+					for i, cell := range row {
+						var fmtCode int16
+						if len(boundResultFormats) == 1 {
+							fmtCode = boundResultFormats[0]
+						} else if i < len(boundResultFormats) {
+							fmtCode = boundResultFormats[i]
+						}
+						encoded[i] = encodeCell(cols[i].DataTypeOID, cell, fmtCode)
+					}
+					b.Send(&pgproto3.DataRow{Values: encoded})
+				}
+				b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+			case *pgproto3.Close:
+				if inPipelineErr {
+					continue
+				}
+				b.Send(&pgproto3.CloseComplete{})
+			case *pgproto3.Sync:
+				inPipelineErr = false
+				b.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+				if err = b.Flush(); err != nil {
+					return
+				}
+			}
+		}
+	}
+
+	newMockPool := func(tracer *facetConfigTracer) (*pgxpool.Pool, *atomic.Int64) {
+		t.Helper()
+		cfg, err := pgxpool.ParseConfig("postgres://user@127.0.0.1:5432/test?sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var opens atomic.Int64
+		cfg.MaxConns = 1
+		cfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+		cfg.ConnConfig.Tracer = tracer
+		cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			opens.Add(1)
+			client, server := net.Pipe()
+			go serveConn(server)
+			return facetWireConn{client, &writes}, nil
+		}
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Close)
+		return p, &opens
+	}
+
+	q := content.FacetQuery{
+		Records: content.RecordQuery{
+			CorpusIDs: []string{"corpus-1"},
+			FilterRoutes: []content.CatalogFilterRoute{{
+				CorpusID:     "corpus-1",
+				GenerationID: "gen-1",
+				Filters: []corpus.TypedFilter{{
+					MetadataFilter: corpus.MetadataFilter{Field: "metadata.language", AnyOf: []any{"en"}},
+					Type:           "string",
+				}},
+			}},
+		},
+		Fields: []content.FacetField{{Field: "metadata.language", Type: "string", Limit: 10}},
+	}
+	wantBuckets := []content.Facet{{Field: "metadata.language", Buckets: []content.FacetBucket{{Value: "en", Count: 2}}}}
+
+	tracer := &facetConfigTracer{}
+	pool, poolOpens := newMockPool(tracer)
+	store := postgres.RecordStore{Pool: pool}
+
+	// Warm wire RTTs for legacy CountFacets: BeginQuery + facetPostingStatus +
+	// noPendingFilterValues + SendBatch([hashJoinsOnly, filterValuesSQL]) + ROLLBACK = 5.
+	for range 2 {
+		got, err := store.CountFacets(ctx, "org-wire", q)
+		if err != nil || !reflect.DeepEqual(got, wantBuckets) {
+			t.Fatalf("warmup CountFacets = %#v (%v), want %#v", got, err, wantBuckets)
+		}
+	}
+	tracer.reset()
+	before := writes.Load()
+	gotExact, err := store.CountFacets(ctx, "org-wire", q)
+	exactTrips := writes.Load() - before
+	if err != nil || !reflect.DeepEqual(gotExact, wantBuckets) || exactTrips != 5 {
+		t.Fatalf("warm legacy CountFacets = %#v in %d RTTs (%v), want %#v in 5", gotExact, exactTrips, err, wantBuckets)
+	}
+	if !tracer.sawHashJoinBatch() {
+		t.Fatalf("CountFacets did not batch hashJoinsOnly with facet query: %v", tracer.batches)
+	}
+
+	// Warm wire RTTs for legacy CountFacetsFast: facetSnapshotDuration +
+	// bounded BeginQuery + facetPostingStatus + noPendingFilterValues +
+	// SendBatch([hashJoinsOnly, filterValuesSQL]) + ROLLBACK = 6.
+	for range 2 {
+		if _, err := store.CountFacetsFast(ctx, "org-wire", q); err != nil {
+			t.Fatalf("warmup CountFacetsFast: %v", err)
+		}
+	}
+	tracer.reset()
+	mu.Lock()
+	simpleQueries = nil
+	mu.Unlock()
+	before = writes.Load()
+	gotFast, err := store.CountFacetsFast(ctx, "org-wire", q)
+	fastTrips := writes.Load() - before
+	if err != nil || !reflect.DeepEqual(gotFast.Items, wantBuckets) || fastTrips != 6 {
+		t.Fatalf("warm legacy CountFacetsFast = %#v in %d RTTs (%v), want %#v in 6", gotFast, fastTrips, err, wantBuckets)
+	}
+	if !tracer.sawHashJoinBatch() || !tracer.sawRepeatableReadRO || !tracer.sawTxResetZero || tracer.sawResetTx || tracer.txTimeout != "6000" || tracer.stmtTimeout != "1000" || tracer.workMem != "" {
+		t.Fatalf("bounded BeginQuery trace = (batch=%t rr_ro=%t zero=%t reset=%t tx=%q stmt=%q wm=%q)",
+			tracer.sawHashJoinBatch(), tracer.sawRepeatableReadRO, tracer.sawTxResetZero, tracer.sawResetTx, tracer.txTimeout, tracer.stmtTimeout, tracer.workMem)
+	}
+	mu.Lock()
+	gotSimple := append([]string(nil), simpleQueries...)
+	mu.Unlock()
+	if len(gotSimple) != 2 || !strings.HasPrefix(gotSimple[0], "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL transaction_timeout='0'; SET LOCAL transaction_timeout='6000'; SET LOCAL statement_timeout='1000';") || strings.ToLower(gotSimple[1]) != "rollback" {
+		t.Fatalf("bounded simple queries = %q, want [BeginQuery, rollback] with no RESET", gotSimple)
+	}
+
+	// Warm wire RTTs for SampleFacets: facetSampleBound + bounded BeginQuery +
+	// facetRowsSQL + ROLLBACK = 4.
+	for range 2 {
+		if _, err := store.SampleFacets(ctx, "org-wire", q); err != nil {
+			t.Fatalf("warmup SampleFacets: %v", err)
+		}
+	}
+	before = writes.Load()
+	gotSample, err := store.SampleFacets(ctx, "org-wire", q)
+	sampleTrips := writes.Load() - before
+	if err != nil || gotSample.SampleFraction <= 0 || gotSample.SampleFraction >= 1 || sampleTrips != 4 {
+		t.Fatalf("warm SampleFacets = %#v in %d RTTs (%v), want sampled in 4", gotSample, sampleTrips, err)
+	}
+	if poolOpens.Load() != 1 {
+		t.Fatalf("warm pool opened %d connections, want 1", poolOpens.Load())
+	}
+
+	assertPGCode := func(label string, err error, wantCode string) {
+		t.Helper()
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != wantCode {
+			t.Fatalf("%s error = %v, want PostgreSQL %s", label, err, wantCode)
+		}
+	}
+
+	// Cold-connection 55P03 during batch Parse: preserved on both CountFacets
+	// and CountFacetsFast (never misclassified as 57014/sampled), and pool recovers.
+	coldPool, coldOpens := newMockPool(&facetConfigTracer{})
+	coldStore := postgres.RecordStore{Pool: coldPool}
+	setFaults(&injectedErr{code: "55P03", msg: "canceling statement due to lock timeout"}, nil)
+	_, err = coldStore.CountFacets(ctx, "org-wire-cold-lock", q)
+	assertPGCode("cold CountFacets 55P03", err, "55P03")
+	_, err = coldStore.CountFacetsFast(ctx, "org-wire-cold-lock", q)
+	assertPGCode("cold CountFacetsFast 55P03", err, "55P03")
+
+	// Clear fault -> same 1-conn pool recovers and warms statement cache.
+	setFaults(nil, nil)
+	if got, err := coldStore.CountFacetsFast(ctx, "org-wire-cold-lock", q); err != nil || !reflect.DeepEqual(got.Items, wantBuckets) {
+		t.Fatalf("post-cold-55P03 recovery = %#v (%v)", got, err)
+	}
+
+	// Warm-connection 55P03 during batch Execute: preserved and recovers cleanly.
+	setFaults(nil, &injectedErr{code: "55P03", msg: "canceling statement due to lock timeout"})
+	_, err = coldStore.CountFacets(ctx, "org-wire-cold-lock", q)
+	assertPGCode("warm CountFacets 55P03", err, "55P03")
+	_, err = coldStore.CountFacetsFast(ctx, "org-wire-cold-lock", q)
+	assertPGCode("warm CountFacetsFast 55P03", err, "55P03")
+	setFaults(nil, nil)
+	if got, err := coldStore.CountFacets(ctx, "org-wire-cold-lock", q); err != nil || !reflect.DeepEqual(got, wantBuckets) {
+		t.Fatalf("post-warm-55P03 recovery = %#v (%v)", got, err)
+	}
+	if coldOpens.Load() != 1 {
+		t.Fatalf("lock-timeout pool opened %d connections across error recovery, want 1", coldOpens.Load())
+	}
+
+	// Cold-connection 57014 during batch Parse: CountFacets returns 57014 and
+	// CountFacetsFast classifies it as queryCanceled and falls back to sampling.
+	coldStmtPool, stmtOpens := newMockPool(&facetConfigTracer{})
+	coldStmtStore := postgres.RecordStore{Pool: coldStmtPool}
+	setFaults(&injectedErr{code: "57014", msg: "canceling statement due to statement timeout"}, nil)
+	_, err = coldStmtStore.CountFacets(ctx, "org-wire-cold-stmt", q)
+	assertPGCode("cold CountFacets 57014", err, "57014")
+	gotFallback, err := coldStmtStore.CountFacetsFast(ctx, "org-wire-cold-stmt", q)
+	if err != nil || gotFallback.SampleFraction <= 0 || gotFallback.SampleFraction >= 1 {
+		t.Fatalf("cold CountFacetsFast 57014 fallback = %#v (%v), want sampled", gotFallback, err)
+	}
+
+	// Warm up, then inject warm-connection 57014 during batch Execute.
+	setFaults(nil, nil)
+	if got, err := coldStmtStore.CountFacetsFast(ctx, "org-wire-cold-stmt", q); err != nil || got.SampleFraction != 0 {
+		t.Fatalf("warm exact after 57014 = %#v (%v)", got, err)
+	}
+	setFaults(nil, &injectedErr{code: "57014", msg: "canceling statement due to statement timeout"})
+	_, err = coldStmtStore.CountFacets(ctx, "org-wire-cold-stmt", q)
+	assertPGCode("warm CountFacets 57014", err, "57014")
+	gotWarmFallback, err := coldStmtStore.CountFacetsFast(ctx, "org-wire-cold-stmt", q)
+	if err != nil || gotWarmFallback.SampleFraction <= 0 || gotWarmFallback.SampleFraction >= 1 {
+		t.Fatalf("warm CountFacetsFast 57014 fallback = %#v (%v), want sampled", gotWarmFallback, err)
+	}
+	setFaults(nil, nil)
+	if got, err := coldStmtStore.CountFacets(ctx, "org-wire-cold-stmt", q); err != nil || !reflect.DeepEqual(got, wantBuckets) {
+		t.Fatalf("post-warm-57014 recovery = %#v (%v)", got, err)
+	}
+	if stmtOpens.Load() != 1 {
+		t.Fatalf("statement-timeout pool opened %d connections across error recovery, want 1", stmtOpens.Load())
+	}
+}
