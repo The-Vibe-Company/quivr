@@ -1,0 +1,225 @@
+// The wire contract of the documentary research agent: the shapes the browser
+// and the evaluator read from `GET /demo/session` and `POST /demo/agent/stream`.
+//
+// Types and constants only, no runtime code: the browser imports it with
+// `import type`, so it adds nothing to a bundle.
+//
+// What never crosses this contract, in any payload, persistence or log line:
+//   - the model's private reasoning (no `reasoning-*` chunk is ever written);
+//   - raw tool arguments or results (no `tool-*` chunk is ever written; a
+//     search or a read is reported as a sanitized `data-step` summary);
+//   - evidence from photos or their captions (see `media_withheld`);
+//   - API keys, the model endpoint or provider error text.
+import type { UIMessage } from "ai";
+
+export const AGENT_MODES = ["fast", "deep"] as const;
+export type AgentMode = (typeof AGENT_MODES)[number];
+
+/** Ordered phases of one turn. `scope` and `verify` may be skipped in `fast` mode. */
+export const AGENT_PHASES = ["scope", "search", "read", "verify", "synthesize"] as const;
+export type AgentPhase = (typeof AGENT_PHASES)[number];
+
+/** Limits the server enforces on a request; a breach answers HTTP 400/413 `{ error }`. */
+export const AGENT_REQUEST_LIMITS = {
+  maxMessages: 24,
+  maxTextChars: 8000,
+  maxCorpora: 16,
+  maxPredicates: 16,
+} as const;
+
+// ── GET /demo/session ────────────────────────────────────────────────────────
+
+/**
+ * The session fields the agent adds. Always present: with the agent off they
+ * are `false`, `[]` and `""`, so a client needs no optional chaining.
+ * `agent_default_model` is always a member of `agent_models` when enabled.
+ */
+export interface AgentSessionFields {
+  agent_enabled: boolean;
+  agent_models: string[];
+  agent_default_model: string;
+}
+export interface AgentSession extends AgentSessionFields {
+  corpus_id: string;
+  name: string;
+}
+
+// ── POST /demo/agent/stream: request ─────────────────────────────────────────
+
+/** A metadata predicate, exactly as `?metadata=` takes it on `/demo/explore`
+ * and as the engine's `filter.metadata` takes it. At least one of `any_of`,
+ * `gte`, `lte`; at most one predicate per field; dates are RFC 3339 with an offset. */
+export interface MetadataFilter {
+  field: string;
+  any_of?: (string | number | boolean)[];
+  gte?: string;
+  lte?: string;
+}
+
+/**
+ * The JSON body `DefaultChatTransport` posts. `messages` is the whole
+ * conversation. Only the `text` parts of `user` and `assistant` messages are
+ * read: every other part (`data-*`, `reasoning`, `tool-*`, `source-*`, `file`)
+ * is ignored, and `[n]` citation handles in earlier assistant text are
+ * dropped because a handle only means something inside its own turn. The last
+ * message must be from the user.
+ */
+export interface AgentRequestBody {
+  id?: string;
+  messages: ResearchUIMessage[];
+  trigger?: "submit-message" | "regenerate-message";
+  messageId?: string;
+  /** Must be a member of `agent_models`; omitted means `agent_default_model`. Unlisted: 400. */
+  model?: string;
+  /** Default `fast`. */
+  mode?: AgentMode;
+  /** Corpus ids to search. Intersected with the corpora the demo may read; omitted means all of them. */
+  corpora?: string[];
+  /** Filters every search of the turn must satisfy; the model cannot remove them. */
+  predicates?: MetadataFilter[];
+}
+
+// ── POST /demo/agent/stream: response (AI SDK v6 UIMessageStream over SSE) ───
+
+/** Aggregate counters of one turn: public numbers, never content. */
+export interface AgentUsage {
+  /** Completed model generation steps (one per call to the model). */
+  steps: number;
+  /** Input + output tokens summed over the completed steps the provider reported. */
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  /** False when a provider omitted usage for at least one step; the sums are then lower bounds. */
+  usage_reported: boolean;
+  /** Calls to the engine's read tools, all steps. */
+  tool_calls: number;
+}
+
+/**
+ * `start` carries `{ model, mode }`; the last `message-metadata` chunk before
+ * `finish` adds `usage`.
+ */
+export interface AgentMessageMetadata {
+  model: string;
+  mode: AgentMode;
+  usage?: AgentUsage;
+}
+
+/** `data-phase`, id = the phase, so a later chunk of the same id replaces it. */
+export interface PhaseData {
+  phase: AgentPhase;
+  status: "active" | "done";
+}
+
+/**
+ * `data-step`, id = the step id, so `running` is replaced by `done`/`error`.
+ * A sanitized summary of one read-tool call: what was asked, how much came
+ * back, never what came back.
+ */
+export interface StepData {
+  kind: "facets" | "search" | "read" | "lookup";
+  status: "running" | "done" | "error";
+  /** `search` only: the query the model chose. */
+  query?: string;
+  mode?: "lexical" | "semantic" | "hybrid";
+  /** Corpus ids the call was fenced to. */
+  corpora?: string[];
+  /** Human-readable filter labels, French, e.g. `published_at ≥ 2026-01-01`. */
+  filters?: string[];
+  /** `search`: passages kept for the model. `facets`: fields counted. */
+  hits?: number;
+  latency_ms?: number;
+  /** `read` and `lookup`. */
+  record_id?: string;
+  title?: string;
+  /** `status: "error"` only: a fixed French sentence, never provider or engine text. */
+  message?: string;
+}
+
+/**
+ * `data-citation`, id = `c<handle>`. Only verified citations are sent: the
+ * quote was re-read from the Part's canonical text and the Record version
+ * was current and not withdrawn when the answer was checked. The model never
+ * supplies offsets or quotes; they come from the observed evidence.
+ */
+export interface CitationData {
+  /** 1-based, unique within the message. The answer cites it as `[handle]`. */
+  handle: number;
+  record_id: string;
+  version_id: string;
+  corpus_id: string;
+  part_key: string;
+  /** Half-open `[start, end)` range of Unicode code points in the Part's text. */
+  start: number;
+  end: number;
+  /** Exactly the code points `[start, end)` of the Part's text. */
+  quote: string;
+  title: string;
+  published_at?: string;
+  accepted_at?: string;
+  source?: string;
+  /** Photos and their captions are never sent to the model, so there is no image citation. */
+  modality: "text" | "audio";
+  /** `audio`: the passage on the media timeline, in milliseconds. */
+  start_ms?: number;
+  end_ms?: number;
+  /** Always true on the wire; a citation that fails verification is dropped and reported as a caveat. */
+  verified: true;
+}
+
+export const CAVEAT_KINDS = [
+  "abstention",
+  "low_confidence",
+  "degraded",
+  "excluded_corpora",
+  "unverified_dropped",
+  "media_withheld",
+  "budget_exhausted",
+] as const;
+export type CaveatKind = (typeof CAVEAT_KINDS)[number];
+
+/**
+ * `data-caveat`, id = the caveat id. Facts the reader needs next to the
+ * answer. `id` is `<kind>` or `<kind>:<discriminator>` and is stable for the
+ * same cause, so repeated causes reconcile into one part.
+ */
+export interface CaveatData {
+  id: string;
+  kind: CaveatKind;
+  /** A fixed French sentence. */
+  message: string;
+  /** `excluded_corpora`, `degraded`: the corpus ids concerned, sorted. */
+  corpora?: string[];
+  /** `excluded_corpora`: the metadata fields those corpora lack. `degraded`: the engine's reasons. */
+  fields?: string[];
+  /** `unverified_dropped`, `media_withheld`: how many were left out. */
+  count?: number;
+}
+
+export interface ResearchDataParts {
+  phase: PhaseData;
+  step: StepData;
+  citation: CitationData;
+  caveat: CaveatData;
+  [key: string]: unknown;
+}
+
+/**
+ * The message `useChat<ResearchUIMessage>()` holds. Parts a browser sees:
+ * `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat` and
+ * `source-document` (one per cited Record version, `sourceId` =
+ * `<record_id>@<version_id>`; `data-citation` is authoritative). The SDK also
+ * adds content-free `step-start` markers, one per model step. Nothing else.
+ */
+export type ResearchUIMessage = UIMessage<AgentMessageMetadata, ResearchDataParts, Record<string, never>>;
+
+/** Pre-stream failures: JSON `{ error: string }` with these statuses. */
+export const AGENT_HTTP_ERRORS = {
+  400: "bad request, or a model that is not in agent_models",
+  401: "not signed in",
+  403: "cross-origin request",
+  413: "body too large",
+  415: "body is not JSON",
+  429: "the per-instance concurrency limit is reached; Retry-After is set",
+  503: "the agent is disabled or the server is draining",
+} as const;
