@@ -112,34 +112,9 @@ func (s EvaluationStore) commitMatchesAttempt(ctx context.Context, matches []mon
 		return nil, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if err = lockEvaluationResources(ctx, tx, first.Organization, records, ids); err != nil {
-		return nil, err
-	}
-	if err = requirePublishedResources(ctx, tx, first.Organization, records, ids, sequences); err != nil {
-		return nil, err
-	}
-	guards := journalBatch(first.Organization)
-	guards.Queue(matchCandidatesSQL, first.Organization, records, recordVersions, ids, versions, sequences, matchIDs)
-	results := tx.SendBatch(ctx, guards)
-	defer results.Close()
-	for range 3 {
-		if _, err = results.Exec(); err != nil {
-			return nil, err
-		}
-	}
-	rows, err := results.Query()
+	guards := matchGuardBatch(first.Organization, records, recordVersions, ids, versions, sequences, matchIDs)
+	candidates, err := readMatchGuards(tx.SendBatch(ctx, guards))
 	if err != nil {
-		return nil, err
-	}
-	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (matchCandidate, error) {
-		var c matchCandidate
-		err := row.Scan(&c.ordinal, &c.pinned.queryID, &c.pinned.queryVersionID, &c.pinned.destination, &c.corpusID, &c.owner, &c.refused, &c.duplicate, &c.prior, &c.now)
-		return c, err
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err = results.Close(); err != nil {
 		return nil, err
 	}
 	if err = matchGroupError(ctx, matches); err != nil {
@@ -206,6 +181,56 @@ func (s EvaluationStore) commitMatchesAttempt(ctx context.Context, matches []mon
 		return nil, err
 	}
 	return outcomes, nil
+}
+
+// matchGuardBatch pipelines every pre-decision fence and guarded read in one
+// round trip. Lock order is unchanged: routing and journal mode, Record claims,
+// Records, Subscriptions, the publication guard, the Organization journal and
+// finally the evaluation intents. Each statement is separate, so under READ
+// COMMITTED it reads a fresh snapshot taken after the preceding locks.
+func matchGuardBatch(org string, records, recordVersions, ids, versions []string, sequences []int64, matchIDs []string) *pgx.Batch {
+	batch := &pgx.Batch{}
+	queueEvaluationResourceLocks(batch, org, records, ids)
+	queuePublishedResources(batch, org, records, ids, sequences)
+	batch.QueuedQueries = append(batch.QueuedQueries, journalBatch(org).QueuedQueries...)
+	batch.Queue(matchCandidatesSQL, org, records, recordVersions, ids, versions, sequences, matchIDs)
+	return batch
+}
+
+// matchJournalStatements is the number of statements queued by journalBatch.
+const matchJournalStatements = 3
+
+// readMatchGuards drains the matchGuardBatch results and always closes them.
+// A pending publication returns ErrJournalUnpublished; the remaining queued
+// statements only hold locks until the caller rolls back.
+func readMatchGuards(results pgx.BatchResults) (candidates []matchCandidate, err error) {
+	defer func() {
+		if closeErr := results.Close(); err == nil && closeErr != nil {
+			candidates, err = nil, closeErr
+		}
+	}()
+	for range evaluationResourceLockStatements {
+		if _, err = results.Exec(); err != nil {
+			return nil, err
+		}
+	}
+	if err = publishedResourcesResult(results.QueryRow()); err != nil {
+		return nil, err
+	}
+	for range matchJournalStatements {
+		if _, err = results.Exec(); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := results.Query()
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (matchCandidate, error) {
+		var c matchCandidate
+		err := row.Scan(&c.ordinal, &c.pinned.queryID, &c.pinned.queryVersionID, &c.pinned.destination, &c.corpusID, &c.owner, &c.refused, &c.duplicate, &c.prior, &c.now)
+		return c, err
+	})
 }
 
 func matchGroupError(ctx context.Context, matches []monitoring.MatchCommit) error {
