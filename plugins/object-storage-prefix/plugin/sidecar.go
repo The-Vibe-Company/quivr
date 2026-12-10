@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -41,6 +42,9 @@ const (
 	// the paired band starts above all of them and stays within the
 	// protocol's 256 characters.
 	maxLonePositionDigits = 255
+	// maxPendingConcurrency caps worker pool size for pending sidecar reads,
+	// matching the configured concurrency limit and idle connection pool.
+	maxPendingConcurrency = 32
 )
 
 // pairBand lifts the Source Position of an item carrying a metadata document
@@ -437,45 +441,316 @@ func (p *pairing) document(ctx context.Context, doc object) (bool, error) {
 	return true, p.emit(doc, refs[0], nil)
 }
 
+type pendingResult struct {
+	doc      object
+	mediaKey string
+	media    *object
+	waiting  bool
+	skipped  bool
+	err      error
+}
+
+func (r *pendingResult) bytes() int64 {
+	n := int64(len(r.doc.data))
+	if r.media != nil {
+		n += int64(len(r.media.data))
+	}
+	return n
+}
+
+type pendingSlot struct {
+	res   pendingResult
+	size  int64
+	ready chan struct{}
+}
+
+// pendingPrefetcher resolves pending sidecar media and document reads with
+// bounded concurrency and a bounded lookahead window while the caller consumes
+// results strictly in pending checkpoint order.
+type pendingPrefetcher struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	p         *pairing
+	pending   []pendingPair
+	lookahead int
+	spare     chan struct{}
+	results   []pendingSlot
+
+	mu       sync.Mutex
+	next     int
+	cursor   int
+	buffered int64
+	wake     chan struct{}
+
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+}
+
+func newPendingPrefetcher(ctx context.Context, p *pairing, pending []pendingPair) *pendingPrefetcher {
+	concurrency := min(max(p.c.Concurrency, 1), maxPendingConcurrency)
+	workers := min(concurrency, len(pending))
+	lookahead := min(concurrency*prefetchLookaheadFactor, len(pending))
+	pctx, cancel := context.WithCancel(ctx)
+	pf := &pendingPrefetcher{
+		ctx:       pctx,
+		cancel:    cancel,
+		p:         p,
+		pending:   pending,
+		lookahead: lookahead,
+		results:   make([]pendingSlot, len(pending)),
+		wake:      make(chan struct{}),
+	}
+	if concurrency > workers {
+		pf.spare = make(chan struct{}, concurrency-workers)
+	}
+	for i := range pf.results {
+		pf.results[i].ready = make(chan struct{})
+	}
+	pf.wg.Add(workers)
+	for range workers {
+		go pf.worker()
+	}
+	return pf
+}
+
+func (pf *pendingPrefetcher) claim() (int, bool) {
+	for {
+		pf.mu.Lock()
+		if pf.ctx.Err() != nil || pf.next >= len(pf.pending) {
+			pf.mu.Unlock()
+			return 0, false
+		}
+		if pf.next < pf.cursor+pf.lookahead &&
+			(pf.next == pf.cursor || pf.buffered < prefetchLookaheadBytes) {
+			idx := pf.next
+			pf.next++
+			pf.mu.Unlock()
+			return idx, true
+		}
+		wake := pf.wake
+		pf.mu.Unlock()
+		select {
+		case <-wake:
+		case <-pf.ctx.Done():
+			return 0, false
+		}
+	}
+}
+
+func (pf *pendingPrefetcher) worker() {
+	defer pf.wg.Done()
+	for {
+		idx, ok := pf.claim()
+		if !ok {
+			return
+		}
+		res := pf.p.resolvePendingEntry(pf.ctx, pf.pending[idx], pf.spare)
+		size := res.bytes()
+		pf.mu.Lock()
+		pf.buffered += size
+		pf.mu.Unlock()
+		pf.results[idx].res = res
+		pf.results[idx].size = size
+		close(pf.results[idx].ready)
+	}
+}
+
+func (pf *pendingPrefetcher) result(i int) (pendingResult, int64, error) {
+	slot := &pf.results[i]
+	select {
+	case <-slot.ready:
+		return pf.finish(slot)
+	default:
+	}
+	select {
+	case <-slot.ready:
+		return pf.finish(slot)
+	case <-pf.ctx.Done():
+		return pendingResult{}, 0, prefixCancelled()
+	}
+}
+
+func (pf *pendingPrefetcher) finish(slot *pendingSlot) (pendingResult, int64, error) {
+	res := slot.res
+	size := slot.size
+	slot.res = pendingResult{}
+	if res.err != nil && pf.ctx.Err() != nil {
+		return pendingResult{}, size, prefixCancelled()
+	}
+	return res, size, res.err
+}
+
+func (pf *pendingPrefetcher) advance(freed int64) {
+	pf.mu.Lock()
+	pf.cursor++
+	pf.buffered -= freed
+	close(pf.wake)
+	pf.wake = make(chan struct{})
+	pf.mu.Unlock()
+}
+
+func (pf *pendingPrefetcher) stop() {
+	pf.stopOnce.Do(pf.cancel)
+	pf.wg.Wait()
+}
+
+// resolvePendingEntry reads the media and, when ready or expired, the
+// metadata document for one waiting pair. When spare is non-nil and the wait
+// has expired, it overlaps the document read with the media read using a
+// spare concurrency slot while preserving media-first error precedence.
+func (p *pairing) resolvePendingEntry(ctx context.Context, w pendingPair, spare chan struct{}) pendingResult {
+	since, _ := time.Parse(time.RFC3339Nano, w.Since)
+	expired := !p.now.Before(since.Add(time.Duration(p.c.Sidecars.WaitSeconds) * time.Second))
+
+	var (
+		mediaKey string
+		media    *object
+		mediaErr error
+		docData  []byte
+		docCT    string
+		docErr   error
+		docRead  bool
+	)
+
+	if expired && spare != nil {
+		select {
+		case spare <- struct{}{}:
+			docRead = true
+			entryCtx, entryCancel := context.WithCancel(ctx)
+			docDone := make(chan struct{})
+			go func() {
+				defer func() {
+					<-spare
+					close(docDone)
+				}()
+				docData, docCT, docErr = p.store.get(entryCtx, w.Document, w.ETag, p.c.MaxObjectBytes)
+			}()
+			mediaKey, media, mediaErr = p.readMedia(entryCtx, w.Media)
+			if mediaErr != nil {
+				entryCancel()
+			}
+			<-docDone
+			entryCancel()
+		default:
+		}
+	}
+
+	if !docRead {
+		mediaKey, media, mediaErr = p.readMedia(ctx, w.Media)
+	}
+	if mediaErr != nil {
+		return pendingResult{err: mediaErr}
+	}
+	if media == nil && !expired {
+		return pendingResult{waiting: true}
+	}
+	if !docRead {
+		docData, docCT, docErr = p.store.get(ctx, w.Document, w.ETag, p.c.MaxObjectBytes)
+	}
+	if errors.Is(docErr, errObjectMissing) || errors.Is(docErr, errObjectChanged) || errors.Is(docErr, errObjectTooLarge) {
+		return pendingResult{skipped: true}
+	}
+	if docErr != nil {
+		return pendingResult{err: docErr}
+	}
+	doc := object{key: w.Document, etag: w.ETag, mediaType: p.c.resolveMediaType(w.Document, docCT), data: docData}
+	if media == nil {
+		mediaKey = w.Media[0]
+	}
+	return pendingResult{doc: doc, mediaKey: mediaKey, media: media}
+}
+
 // resolvePending emits the waiting documents whose media file is now
 // readable, or whose wait is over, within the page's batch size and byte
 // bound, and keeps the others waiting. A document that changed or
 // disappeared since is dropped: a changed one is listed again in timestamp
 // mode.
 func (p *pairing) resolvePending(ctx context.Context) error {
+	if len(p.cp.Pending) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return prefixCancelled()
+	}
+	if p.c.Concurrency <= 1 {
+		return p.resolvePendingSequential(ctx)
+	}
+	return p.resolvePendingParallel(ctx)
+}
+
+func (p *pairing) resolvePendingSequential(ctx context.Context) error {
 	var keep []pendingPair
 	for i, w := range p.cp.Pending {
+		if err := ctx.Err(); err != nil {
+			return prefixCancelled()
+		}
 		// A pair may cache two objects of up to max_object_bytes each.
 		if len(p.page.Items) >= p.c.BatchSize || len(p.page.Items) > 0 && *p.cached+2*p.c.MaxObjectBytes > maxPageBytes {
 			keep = append(keep, p.cp.Pending[i:]...)
 			p.deferred = true
 			break
 		}
-		key, media, err := p.readMedia(ctx, w.Media)
-		if err != nil {
-			return err
+		res := p.resolvePendingEntry(ctx, w, nil)
+		if res.err != nil {
+			if ctx.Err() != nil {
+				return prefixCancelled()
+			}
+			return res.err
 		}
-		since, _ := time.Parse(time.RFC3339Nano, w.Since)
-		if media == nil && p.now.Before(since.Add(time.Duration(p.c.Sidecars.WaitSeconds)*time.Second)) {
+		if res.waiting {
 			keep = append(keep, w)
 			continue
 		}
-		data, contentType, err := p.store.get(ctx, w.Document, w.ETag, p.c.MaxObjectBytes)
-		if errors.Is(err, errObjectMissing) || errors.Is(err, errObjectChanged) || errors.Is(err, errObjectTooLarge) {
+		if res.skipped {
 			p.cp.ObjectsSkipped++
 			continue
 		}
-		if err != nil {
-			return err
-		}
-		doc := object{key: w.Document, etag: w.ETag, mediaType: p.c.resolveMediaType(w.Document, contentType), data: data}
-		if media == nil {
-			key = w.Media[0]
-		}
-		if err := p.emit(doc, key, media); err != nil {
+		if err := p.emit(res.doc, res.mediaKey, res.media); err != nil {
 			return err
 		}
 	}
+	p.cp.Pending = keep
+	return nil
+}
+
+func (p *pairing) resolvePendingParallel(ctx context.Context) error {
+	if len(p.page.Items) >= p.c.BatchSize || len(p.page.Items) > 0 && *p.cached+2*p.c.MaxObjectBytes > maxPageBytes {
+		p.deferred = true
+		return nil
+	}
+	pending := p.cp.Pending
+	pf := newPendingPrefetcher(ctx, p, pending)
+	defer pf.stop()
+
+	var keep []pendingPair
+	for i, w := range pending {
+		if err := ctx.Err(); err != nil {
+			return prefixCancelled()
+		}
+		// A pair may cache two objects of up to max_object_bytes each.
+		if len(p.page.Items) >= p.c.BatchSize || len(p.page.Items) > 0 && *p.cached+2*p.c.MaxObjectBytes > maxPageBytes {
+			keep = append(keep, pending[i:]...)
+			p.deferred = true
+			break
+		}
+		res, size, err := pf.result(i)
+		if err != nil {
+			return err
+		}
+		pf.advance(size)
+		if res.waiting {
+			keep = append(keep, w)
+			continue
+		}
+		if res.skipped {
+			p.cp.ObjectsSkipped++
+			continue
+		}
+		if err := p.emit(res.doc, res.mediaKey, res.media); err != nil {
+			return err
+		}
+	}
+	pf.stop()
 	p.cp.Pending = keep
 	return nil
 }
