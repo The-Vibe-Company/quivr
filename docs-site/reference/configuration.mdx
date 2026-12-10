@@ -66,9 +66,9 @@ Required fields can come from a secret binding where listed above. Existing inli
 | `destinations` | no | Webhook destinations for alerts. See [Webhook destinations](#webhook-destinations). |
 | `delivery` | no | Webhook retry policy, worker only. See [Delivery](#delivery). |
 | `credential_key` | no | A secret of at least 32 bytes that encrypts connector credentials at rest. Without it, credentials are refused with `503 credentials_unavailable`. Keep it identical on api and worker, and stable. |
-| `public_url` | no | The address where sources reach this API, such as `https://quivr.example.com`. Connector kinds that receive webhooks need it. |
+| `public_url` | no | The address where sources reach this API, such as `https://quivr.example.com`. Connector kinds that receive webhooks need it. It also names the `Host` a same-host proxy may forward to [`/mcp`](#the-mcp-endpoint-behind-a-gateway). |
 | `connector_min_interval` | no | Shortest polling interval an instance may ask for, a Go duration. Default `30s`. |
-| `connector_push` | no | Declared source API protection: `rate_per_second` (default `10`, range `0.001`–`100000`), `burst` (default `100`, maximum `100000`), `idempotency_ttl` (Go duration, default `24h`, range `1ms`–`168h`) and `trusted_proxy_cidrs` (default empty). Instance `push_policy` can override rate/burst and set `allowed_cidrs`. |
+| `connector_push` | no | Declared source API protection: `rate_per_second` (default `10`, range `0.001`–`100000`), `burst` (default `100`, maximum `100000`), `idempotency_ttl` (Go duration, default `24h`, range `1ms`–`168h`) and `trusted_proxy_cidrs` (default empty; also the proxy networks allowed to forward the public `Host` to [`/mcp`](#the-mcp-endpoint-behind-a-gateway)). Instance `push_policy` can override rate/burst and set `allowed_cidrs`. |
 | `retain_import_audit_detail` | no | Retain full canonical import requests and successful plugin invocation ledger detail. Default `false`. Required work input, request digest, normalization outcomes, extensions and failure/conflict diagnostics remain durable. |
 | `audit_read_access` | no | Audit HTTP reads and searches. Default `false`. Restart the API after changing it. See [Audit trail](#audit-trail). |
 | `audit_retention_months` | no | Calendar months to retain audit entries. Default `12`, range `1`–`1200`; `0` selects the default. The worker prunes them on the change-pruning schedule. See [Audit trail](#audit-trail). |
@@ -266,6 +266,18 @@ Manage a source at `/v0/corpora/{corpus_id}/visibility-grants?source_namespace=f
 An ingestion command can set `record_acl` on a new Record. A nonempty ACL takes precedence over the source grant and admits callers who have at least one listed principal. Versions inherit that ACL. Later submissions may omit it or repeat the same nonempty set. Upgrade API and worker binaries before submitting record ACLs so every projection writer includes the ACL. A source grant change requires no re-indexing. Search uses up to 10,000 canonical Version IDs per Corpus when the index cannot distinguish namespaces with different visibility. Requests that exceed that fallback limit fail closed. Search refreshes its source partition if a grant changes or a new source arrives while the index is ranking.
 
 Search, catalog pages, counts, facets, Version Parts and change events use the caller's visibility. Concealed Records return the same `404` as missing Records. Delegated change cursors bind the principal set, and each stream rechecks authorization before sending an event. Use separate keys for upload session and raw Blob metadata, Operation status, and administrative aggregates and audit exports. These resources have no caller-specific record scope. Vector space coverage remains unknown on delegated reads.
+
+### The MCP endpoint behind a gateway
+
+`POST /mcp` serves the read tools to MCP clients with the same keys and delegated headers as `/v0`. A request carries one JSON-RPC message and gets one JSON answer. Any other method answers `405`. A batch (a JSON array) and `subscriptions/listen` answer `400`. The 25 second deadline starts when Quivr receives the request and covers reading the body as well as the tool call. A request that outlives it answers a retryable `503` `content_unavailable`, and the tool calls it started stop.
+
+Quivr checks where the request comes from before it runs a tool:
+
+- A request on a loopback connection must name a loopback `Host`; any other `Host` answers `403`. This stops a web page from reaching a local Quivr through a rebound name.
+- A request with `Sec-Fetch-Site: same-site` or `cross-site` answers `403`. A request with an `Origin` header must carry exactly one, equal in scheme, host and effective port to the origin Quivr serves, with no path; anything else, including `null`, answers `403`. That origin is `http://` and the request `Host` for a direct connection, and the origin of `public_url` for a verified proxy (below). A request with neither header, as a native client or a server sends, is served. A browser page behind a TLS proxy that is not in `connector_push.trusted_proxy_cidrs` therefore has an `https` origin that Quivr does not accept; call `/mcp` from a server instead.
+- A reverse proxy on the same host that forwards the public `Host` is served only when it connects from a network in `connector_push.trusted_proxy_cidrs`, `public_url` is set, and the forwarded `Host` is the host of `public_url`. Otherwise it answers `403`. The same list sets which peers may supply forwarded client addresses for source pushes, so list only networks you control.
+
+A gateway that adds a key or the delegated headers for a caller must do its own checks first. Accept only your public `Host`. Refuse any browser request whose `Origin` is not one of your pages, and do not attach a key to it. Delete every `Authorization`, `X-Quivr-Actor` and `X-Quivr-Principals` the client sent, then set your own, exactly one of each. Forward `Host` and `Origin` unchanged so that Quivr repeats the check.
 
 ## Object storage
 

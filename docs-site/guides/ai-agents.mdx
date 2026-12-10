@@ -117,6 +117,20 @@ Check the receipt until the text is searchable or you can report why it failed.
 
 Retrying a call with the same text and key normally returns the same receipt. For an intentional correction, keep the collection, source label and Record Key, and use a fresh `idempotency_key` for the new text. See the [MCP reference](/reference/mcp) for exact replay rules.
 
+## Connect over HTTP
+
+A client that connects to a URL instead of starting a command can use the `read` tools at `POST /mcp` on your Quivr address. Each request carries its own API key, so one client or gateway can serve several people, each with their own key. Check it with `curl`:
+
+```bash
+curl -s "$QUIVR_API_URL/mcp" \
+  -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}' | jq -r '.result.tools[].name'
+```
+
+A missing or unknown key answers 401. A key that serves several people through delegated visibility also needs one `X-Quivr-Actor` and one `X-Quivr-Principals` header on every request, or it answers 403. The endpoint has no sessions and never offers `ingest_text`: use `quivr mcp --profile ingest` to add text. Call it from a server, not from a web page: a request from another origin answers `403`. If a gateway or proxy sits in front of Quivr, read [the MCP endpoint behind a gateway](/reference/configuration#the-mcp-endpoint-behind-a-gateway) first.
+
 ## Disconnect the agent
 
 Remove the entry from the client and reload its servers. The documents it added stay in Quivr. To remove one from search, [withdraw it](/guides/add-content#withdraw-an-article).

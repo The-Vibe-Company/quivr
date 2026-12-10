@@ -37,7 +37,7 @@ func readsData(r *http.Request) bool {
 		return true
 	case http.MethodPost:
 		switch r.Pattern {
-		case "/v0/search", "/v0/facets", "/v0/subscription-previews", "/v0/records/lookup",
+		case mcpPath, "/v0/search", "/v0/facets", "/v0/subscription-previews", "/v0/records/lookup",
 			"/v0/admin/backfills", "/v0/admin/quarantine/reprocess", evaluatorMigrationsPath, evaluationRetirementsPath:
 			return true
 		}
