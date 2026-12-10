@@ -1116,6 +1116,8 @@ export function ExplorerView({
                   onAskAgent({
                     query: state.q,
                     corpora: allPicked ? [] : picked,
+                    // Kept as is, a photo scope included: the Agent says what it cannot search.
+                    modality: modality === "all" ? undefined : modality,
                     predicates,
                     explorerParams: writeState(state, defaultMode).toString(),
                     labels: predicates.map((p) => {

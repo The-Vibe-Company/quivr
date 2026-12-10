@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { modelLabel, type AgentMode, type AgentScope } from "../../lib/agent";
+import { modelLabel, unsupportedScope, type AgentMode, type AgentScope } from "../../lib/agent";
+
+const TYPE_LABELS = { text: "Textes", audio: "Audio", image: "Photos" } as const;
 
 const MODES: Array<[AgentMode, string, string]> = [
   ["fast", "Rapide", "Quelques recherches, une réponse en quelques secondes"],
@@ -63,6 +65,16 @@ export function AgentComposer({
       kind: "Corpus",
       remove: () => onScope({ ...scope, corpora: scope.corpora.filter((c) => c !== id) }),
     })),
+    ...(scope.modality
+      ? [
+          {
+            key: "modality",
+            label: TYPE_LABELS[scope.modality],
+            kind: "Type",
+            remove: () => onScope({ ...scope, modality: undefined }),
+          },
+        ]
+      : []),
     ...scope.predicates.map((p, i) => ({
       key: `filter:${i}:${p.filter.field}`,
       label: p.label,
@@ -70,7 +82,8 @@ export function AgentComposer({
       remove: () => onScope({ ...scope, predicates: scope.predicates.filter((_, j) => j !== i) }),
     })),
   ];
-  const ready = !!value.trim() && !!model;
+  const unsupported = unsupportedScope(scope);
+  const ready = !!value.trim() && !!model && !unsupported;
 
   return (
     <form
@@ -85,7 +98,7 @@ export function AgentComposer({
       {chips.length > 0 && (
         <div className="agent-scope" role="group" aria-label="Périmètre de la recherche">
           {chips.map((chip) => (
-            <span key={chip.key} className="agent-chip">
+            <span key={chip.key} className="agent-chip" data-unsupported={(chip.key === "modality" && !!unsupported) || undefined}>
               <span className="agent-chip-kind">{chip.kind}</span>
               <span className="agent-chip-label">{chip.label}</span>
               <button
@@ -107,6 +120,11 @@ export function AgentComposer({
           )}
         </div>
       )}
+      {unsupported && (
+        <p className="agent-unsupported" role="alert" id="agent-unsupported">
+          {unsupported}
+        </p>
+      )}
       <label className="visually-hidden" htmlFor="agent-prompt">
         Votre question
       </label>
@@ -121,6 +139,7 @@ export function AgentComposer({
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={keys}
         aria-keyshortcuts="Enter"
+        aria-describedby={unsupported ? "agent-unsupported" : undefined}
       />
       <div className="agent-composer-bar">
         <ModelMenu models={models} model={model} onModel={onModel} />

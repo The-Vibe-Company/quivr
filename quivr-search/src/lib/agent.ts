@@ -69,11 +69,13 @@ export interface CitationData {
   source?: string;
   /** Photos and their captions never reach the model: no image citation. */
   modality: "text" | "audio";
-  /** Audio: the passage on the media timeline. */
+  /**
+   * Audio: the passage on the media timeline, present only when the server
+   * derived it from the transcript's timed segments. Absent means unknown,
+   * never zero: the transcript opens at the passage, with no seek.
+   */
   start_ms?: number;
   end_ms?: number;
-  /** Audio: the recording's Part, when sent; the player opens on it. */
-  audio?: { part_key: string; media_type: string; duration_ms?: number };
   verified: true;
 }
 
@@ -89,9 +91,16 @@ export interface CaveatData {
     | "budget_exhausted";
   message: string;
   corpora?: string[];
+  /** `excluded_corpora`: the fields those corpora lack; none means the agent may not read them. */
   fields?: string[];
   count?: number;
 }
+
+/** The modalities the agent reads; photos and video never reach a hosted model. */
+export type AgentModality = "text" | "audio";
+
+/** The server's fixed refusal, sent with an `abstention` caveat and no citation. */
+export const ABSTENTION_TEXT = "Je n’ai trouvé aucune source qui permette de répondre à cette question.";
 
 export interface AgentMetadata {
   model?: string;
@@ -117,6 +126,8 @@ export interface AgentHandoff {
   query: string;
   /** The corpora picked; none for every corpus. */
   corpora: string[];
+  /** The Explorer's type of content; none for every type. */
+  modality?: "text" | "audio" | "image";
   predicates: MetadataFilter[];
   /** The Explorer's own address, to go back to it as it was. */
   explorerParams: string;
@@ -127,6 +138,8 @@ export interface AgentHandoff {
 /** The scope the agent searches within, as chips the reader may remove. */
 export interface AgentScope {
   corpora: string[];
+  /** A photo scope is kept, shown as unsupported, and never sent or dropped. */
+  modality?: "text" | "audio" | "image";
   predicates: Array<{ filter: MetadataFilter; label: string }>;
   explorerParams?: string;
 }
@@ -137,6 +150,9 @@ export function requestBody(model: string, mode: AgentMode, scope: AgentScope) {
     model,
     mode,
     ...(scope.corpora.length ? { corpora: scope.corpora } : {}),
+    // Only narrows: the server refuses anything but text or audio (a photo
+    // scope is stopped before sending, see unsupportedScope).
+    ...(scope.modality === "text" || scope.modality === "audio" ? { modalities: [scope.modality] } : {}),
     ...(scope.predicates.length ? { predicates: scope.predicates.map((p) => p.filter) } : {}),
   };
 }
@@ -144,9 +160,20 @@ export function requestBody(model: string, mode: AgentMode, scope: AgentScope) {
 export function scopeOfHandoff(handoff: AgentHandoff): AgentScope {
   return {
     corpora: handoff.corpora,
+    modality: handoff.modality,
     predicates: handoff.predicates.map((filter, i) => ({ filter, label: handoff.labels[i] || filter.field })),
     explorerParams: handoff.explorerParams,
   };
+}
+
+/**
+ * Why the agent cannot search this scope, or nothing: photos never reach a
+ * hosted model, and the scope is not widened behind the reader's back.
+ */
+export function unsupportedScope(scope: Pick<AgentScope, "modality">) {
+  return scope.modality === "image"
+    ? "L’agent ne lit pas les photos. Retirez ce type de contenu pour interroger les textes et l’audio."
+    : "";
 }
 
 const MODEL_KEY = "quivr.agent.model";

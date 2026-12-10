@@ -1,6 +1,7 @@
 import { lazy, memo, Suspense, useMemo } from "react";
 import type { CaveatData, CitationData, PhaseData, ResearchUIMessage, StepData } from "../../lib/agent";
 import { modelLabel } from "../../lib/agent";
+import { fieldLabel } from "../../lib/corpora";
 import { ResearchTimeline } from "./ResearchTimeline";
 import { loadMarkdown } from "./loadMarkdown";
 import { SourceCard } from "./CitationPill";
@@ -29,6 +30,7 @@ export const AgentTurn = memo(function AgentTurn({
   streaming,
   last,
   fallbackModel,
+  corpusName,
   onInspect,
   onRegenerate,
 }: {
@@ -36,6 +38,7 @@ export const AgentTurn = memo(function AgentTurn({
   streaming: boolean;
   last: boolean;
   fallbackModel: string;
+  corpusName: (id: string) => string;
   onInspect: (citation: CitationData, from: HTMLElement | null) => void;
   onRegenerate?: () => void;
 }) {
@@ -65,6 +68,7 @@ export const AgentTurn = memo(function AgentTurn({
       </li>
     );
   }
+  const refused = view.caveats.some((c) => c.kind === "abstention") && !view.citations.size;
   const model = message.metadata?.model ? modelLabel(message.metadata.model) : fallbackModel;
   const sources = [...view.citations.values()].sort((a, b) => a.handle - b.handle);
   const answering = streaming && !!view.text;
@@ -89,12 +93,10 @@ export const AgentTurn = memo(function AgentTurn({
         />
       )}
       {view.caveats.map((caveat) => (
-        <div key={caveat.id} className="agent-caveat" data-kind={caveat.kind} role="note">
-          <strong>{CAVEAT_TITLES[caveat.kind] || "À noter"}</strong>
-          <span>{caveat.message}</span>
-        </div>
+        <Caveat key={caveat.id} caveat={caveat} corpusName={corpusName} />
       ))}
-      {view.text && (
+      {/* A refusal is the server's caveat, not the model's words: shown once, as the caveat. */}
+      {view.text && !refused && (
         <Suspense
           fallback={
             <p className="agent-markdown agent-plain" dir="auto">
@@ -138,3 +140,26 @@ export const AgentTurn = memo(function AgentTurn({
     </li>
   );
 });
+
+/**
+ * A caveat beside the answer. Corpora left out are named: for access when no
+ * field is given (the agent may not read them), else for the fields they lack.
+ */
+function Caveat({ caveat, corpusName }: { caveat: CaveatData; corpusName: (id: string) => string }) {
+  const excluded = caveat.kind === "excluded_corpora" && !!caveat.corpora?.length;
+  const access = excluded && !caveat.fields?.length;
+  const title = access ? "Corpus inaccessibles" : CAVEAT_TITLES[caveat.kind] || "À noter";
+  return (
+    <div className="agent-caveat" data-kind={caveat.kind} data-access={access || undefined} role="note">
+      <strong>{title}</strong>
+      <span>{caveat.message}</span>
+      {excluded && (
+        <span className="agent-caveat-detail">
+          {access ? "Non interrogés, faute d’accès : " : "Non interrogés : "}
+          {caveat.corpora!.map(corpusName).join(", ")}
+          {!access && ` (sans ${caveat.fields!.map(fieldLabel).join(", ")})`}
+        </span>
+      )}
+    </div>
+  );
+}

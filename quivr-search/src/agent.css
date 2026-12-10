@@ -1098,3 +1098,41 @@
 .agent-turn {
   align-content: start;
 }
+
+/* A scope the agent cannot search (photos): said, never silently widened. */
+.agent-chip[data-unsupported] {
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+}
+.agent-chip[data-unsupported] .agent-chip-label {
+  color: var(--warning);
+}
+.agent-unsupported {
+  margin: 0 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--warning) 9%, var(--surface));
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+.agent-caveat-detail {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.agent-caveat[data-access] {
+  border-color: color-mix(in srgb, var(--error) 30%, var(--border));
+  background: color-mix(in srgb, var(--error) 6%, var(--surface));
+}
+.agent-caveat[data-access] strong {
+  color: var(--error);
+}
+.agent-drawer-note {
+  margin: 0 0 var(--space-3);
+  padding: 8px 12px;
+  border-radius: var(--radius-lg);
+  background: var(--subtle);
+  border: 1px solid var(--agent-hairline);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}

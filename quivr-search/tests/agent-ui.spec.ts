@@ -88,7 +88,7 @@ const CLOSING = [
   {
     type: "data-caveat",
     id: "excluded_corpora",
-    data: { id: "excluded_corpora", kind: "excluded_corpora", message: "Un corpus n’a pas de date de publication et n’a pas été interrogé.", corpora: ["wires"] },
+    data: { id: "excluded_corpora", kind: "excluded_corpora", message: "Un corpus n’a pas de date de publication et n’a pas été interrogé.", corpora: ["wires"], fields: ["metadata.published_at"] },
   },
   phase("synthesize", "done"),
   { type: "finish-step" },
@@ -200,7 +200,8 @@ test("draws the observed research, the answer and only verified citations, witho
   await expect(turn.locator(".agent-markdown")).toContainText("[9]");
   await expect(turn.getByRole("note").filter({ hasText: "Image externe bloquée" })).toBeVisible();
   await expect(turn.locator(".agent-markdown img")).toHaveCount(0);
-  await expect(turn.getByRole("note").filter({ hasText: "Corpus écartés" })).toBeVisible();
+  // With fields: left out for a missing field, not for access.
+  await expect(turn.getByRole("note").filter({ hasText: "Corpus écartés" })).toContainText("Non interrogés : Dépêches d’agence (sans ");
   await expect(turn).not.toContainText("RAISONNEMENT PRIVÉ");
   await expect(turn.getByRole("region", { name: "Sources citées" }).getByRole("listitem")).toHaveCount(2);
 
@@ -285,7 +286,7 @@ test("opens a citation as a sheet on a narrow screen", async ({ page }) => {
 test("takes the Explorer's search and filters as removable scope", async ({ page }) => {
   await serve(page);
   Object.assign(engine.explorer, { listed: ["rec_wport"] });
-  await page.goto("/?view=explorer&corpora=wires&q=port&f=desk:economy");
+  await page.goto("/?view=explorer&corpora=wires&q=port&f=desk:economy&modality=text");
   await expect(page.locator("#explorer-search")).toHaveValue("port");
   await page.getByRole("button", { name: "Demander à l’agent" }).click();
 
@@ -294,13 +295,162 @@ test("takes the Explorer's search and filters as removable scope", async ({ page
   const scope = page.getByRole("group", { name: "Périmètre de la recherche" });
   await expect(scope).toContainText("Dépêches d’agence");
   await expect(scope).toContainText("Desk : economy");
+  await expect(scope).toContainText("Textes");
   await scope.getByRole("button", { name: "Retirer filtre Desk : economy" }).click();
   await expect(scope).not.toContainText("Desk : economy");
   await prompt(page).press("Enter");
   await expect.poll(() => asked.length).toBe(1);
-  expect(asked[0]).toMatchObject({ corpora: ["wires"] });
+  // The Explorer's text scope narrows the turn; it is never dropped.
+  expect(asked[0]).toMatchObject({ corpora: ["wires"], modalities: ["text"] });
   expect(asked[0]).not.toHaveProperty("predicates");
 
   await scope.getByRole("button", { name: "Revenir à l’Explorer" }).click();
   await expect(page.locator("#explorer-search")).toHaveValue("port");
+});
+
+test("says it cannot search an Explorer photo scope, and sends nothing until it is removed", async ({ page }) => {
+  await serve(page);
+  await page.goto("/?view=explorer&modality=image");
+  await page.getByRole("button", { name: "Demander à l’agent" }).click();
+  const scope = page.getByRole("group", { name: "Périmètre de la recherche" });
+  await expect(scope).toContainText("Photos");
+  await expect(page.getByRole("alert")).toContainText("L’agent ne lit pas les photos");
+  await prompt(page).fill("Que montrent les photos du port ?");
+  await expect(page.getByRole("button", { name: "Envoyer la question" })).toBeDisabled();
+  await prompt(page).press("Enter");
+  await scope.getByRole("button", { name: "Retirer type Photos" }).click();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await prompt(page).press("Enter");
+  await expect.poll(() => asked.length).toBe(1);
+  // Removed by the reader, not widened by the page: the first Enter sent nothing.
+  expect(asked[0]).not.toHaveProperty("modalities");
+  expect(asked[0].messages).toHaveLength(1);
+});
+
+test("names the corpora it may not read, and refuses in the server's words", async ({ page }) => {
+  await serve(page);
+  await page.route("**/demo/agent/stream", (route) =>
+    route.fulfill({
+      status: 200,
+      headers: SSE_HEADERS,
+      body: sse([
+        { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "fast" } },
+        phase("search", "done"),
+        // No fields: left out because the agent's key does not reach the corpus.
+        { type: "data-caveat", id: "excluded_corpora", data: { id: "excluded_corpora", kind: "excluded_corpora", message: "Certains corpus n’ont pas été interrogés.", corpora: ["wires"] } },
+        { type: "data-caveat", id: "abstention", data: { id: "abstention", kind: "abstention", message: "Aucune source vérifiée ne permet de répondre à cette question." } },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: "Je n’ai trouvé aucune source qui permette de répondre à cette question." },
+        { type: "text-end", id: "t1" },
+        { type: "finish", finishReason: "stop" },
+      ]),
+    }),
+  );
+  await page.goto("/?view=agent");
+  await prompt(page).fill("Qui a gagné le match ?");
+  await prompt(page).press("Enter");
+  const turn = answer(page);
+  const access = turn.getByRole("note").filter({ hasText: "Corpus inaccessibles" });
+  await expect(access).toContainText("Non interrogés, faute d’accès : Dépêches d’agence");
+  await expect(turn.getByRole("note").filter({ hasText: "Pas de réponse sûre" })).toBeVisible();
+  // The refusal is the caveat; its sentence is not drawn again as an answer.
+  await expect(turn).not.toContainText("Je n’ai trouvé aucune source");
+  await expect(turn.getByRole("region", { name: "Sources citées" })).toHaveCount(0);
+});
+
+// A recording with a transcript Part, as the engine stores it.
+const RATE = 8000;
+function wav(seconds: number) {
+  const data = RATE * seconds * 2;
+  const out = Buffer.alloc(44 + data);
+  out.write("RIFF", 0, "latin1");
+  out.writeUInt32LE(36 + data, 4);
+  out.write("WAVEfmt ", 8, "latin1");
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(1, 22);
+  out.writeUInt32LE(RATE, 24);
+  out.writeUInt32LE(RATE * 2, 28);
+  out.writeUInt16LE(2, 32);
+  out.writeUInt16LE(16, 34);
+  out.write("data", 36, "latin1");
+  out.writeUInt32LE(data, 40);
+  return out;
+}
+const TRANSCRIPT = "Intervenant 1 : Bienvenue à tous.\n\nIntervenant 2 : Le pont rouvre lundi, la date est confirmée.";
+const SPOKEN = "Le pont rouvre lundi, la date est confirmée.";
+async function recording(page: Page, timed: boolean) {
+  const at = Array.from(TRANSCRIPT.slice(0, TRANSCRIPT.indexOf(SPOKEN))).length;
+  const version = {
+    record_id: "rec_talk",
+    version_id: "ver_talk",
+    accepted_at: new Date().toISOString(),
+    manifest: {
+      parts: [
+        { key: "audio", role: "source", content: { kind: "blob", blob_id: "blob_talk", media_type: "audio/wav" } },
+        { key: "title", role: "title", content: { kind: "text", text: "Journal du matin" } },
+        { key: "transcript", role: "transcript", content: { kind: "text", text: TRANSCRIPT } },
+      ],
+    },
+    extensions: {},
+    availability: { state: "retrieval_ready", searchable: true, is_current: true },
+  };
+  await page.route("**/v0/records/rec_talk/versions/ver_talk", (route) => route.fulfill({ json: version }));
+  await page.route("**/demo/explore/records/rec_talk", (route) =>
+    route.fulfill({
+      json: {
+        record: { record_id: "rec_talk", source: { corpus_id: "demo", namespace: "radio", record_key: "key-rec_talk" }, withdrawn: false, current_version_id: "ver_talk" },
+        version,
+        versions: [{ version_id: "ver_talk", accepted_at: version.accepted_at }],
+        corpus: { corpus_id: "demo", name: "Espace démo", demo: true, common: [], own: [] },
+        blobs: [],
+      },
+    }),
+  );
+  await page.route("**/demo/explore/records/rec_talk/versions/ver_talk/parts/audio/content", (route) =>
+    route.fulfill({ status: 200, body: wav(30), headers: { "Content-Type": "audio/wav", "Accept-Ranges": "bytes" } }),
+  );
+  const citation = {
+    handle: 1, record_id: "rec_talk", version_id: "ver_talk", corpus_id: "demo", part_key: "transcript",
+    start: at, end: at + Array.from(SPOKEN).length, quote: SPOKEN, title: "Journal du matin", source: "radio",
+    modality: "audio", verified: true, ...(timed ? { start_ms: 12000, end_ms: 15500 } : {}),
+  };
+  await page.route("**/demo/agent/stream", (route) =>
+    route.fulfill({
+      status: 200,
+      headers: SSE_HEADERS,
+      body: sse([
+        { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "fast" } },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: "Le pont rouvre lundi [1]." },
+        { type: "text-end", id: "t1" },
+        { type: "data-citation", id: "c1", data: citation },
+        { type: "finish", finishReason: "stop" },
+      ]),
+    }),
+  );
+}
+
+test("plays a timed audio citation from its start, and opens an untimed one in its transcript", async ({ page }) => {
+  await serve(page);
+  await recording(page, true);
+  await page.goto("/?view=agent");
+  await ask(page, "Quand le pont rouvre-t-il ?");
+  const pill = answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ });
+  await expect(answer(page).getByRole("region", { name: "Sources citées" })).toContainText("Audio · 0:12");
+  await pill.click();
+  const player = page.getByRole("dialog", { name: /^Lecture audio/ });
+  await expect(player.getByRole("slider", { name: "Position de lecture" })).toHaveAttribute("aria-valuenow", "12");
+  await page.keyboard.press("Escape");
+  await expect(player).toHaveCount(0);
+  await expect(pill).toBeFocused();
+
+  // Without a timing the server could check, no seek: the transcript opens at the passage.
+  await recording(page, false);
+  await ask(page, "Et la date ?");
+  await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+  const drawer = page.getByRole("dialog", { name: "Source 1" });
+  await expect(drawer.getByRole("note")).toContainText("Minutage indisponible");
+  await expect(drawer.locator("mark[data-citation]")).toHaveText(SPOKEN);
+  await expect(page.getByRole("dialog", { name: /^Lecture audio/ })).toHaveCount(0);
 });

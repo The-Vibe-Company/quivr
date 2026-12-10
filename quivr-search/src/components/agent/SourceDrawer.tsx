@@ -1,5 +1,8 @@
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { CitationData } from "../../lib/agent";
+import type { AudioInfo } from "../../lib/audio";
+import type { VersionDetail } from "../../lib/explore";
+import { APIError, request } from "../../lib/search";
 import { LoadingState } from "../ui";
 import { VerifiedBadge } from "./CitationPill";
 
@@ -26,37 +29,99 @@ export function SourceDrawer({
   onExplorer: (record: string) => void;
   onUnauthorized: () => void;
 }) {
-  if (citation.modality === "audio" && citation.audio)
-    return (
-      <Suspense fallback={null}>
-        <AudioPlayer
-          track={{
-            record_id: citation.record_id,
-            version_id: citation.version_id,
-            title: citation.title,
-            audio: citation.audio,
-          }}
-          startMs={citation.start_ms || 0}
-          query={citation.quote}
-          onClose={onClose}
-          onOpenRecord={(id) => {
-            onClose();
-            onExplorer(id);
-          }}
-          onUnauthorized={onUnauthorized}
-        />
-      </Suspense>
-    );
-  return <TextDrawer citation={citation} onClose={onClose} onExplorer={onExplorer} onUnauthorized={onUnauthorized} />;
+  if (citation.modality === "audio" && citation.start_ms !== undefined)
+    return <TimedAudio citation={citation} onClose={onClose} onExplorer={onExplorer} onUnauthorized={onUnauthorized} />;
+  return (
+    <TextDrawer
+      citation={citation}
+      note={citation.modality === "audio" ? "Minutage indisponible : la transcription s’ouvre au passage cité." : undefined}
+      onClose={onClose}
+      onExplorer={onExplorer}
+      onUnauthorized={onUnauthorized}
+    />
+  );
 }
 
-function TextDrawer({
+/**
+ * A timed audio citation: the recording's own Part, read from the cited
+ * Version, plays from the passage. A Version with no audio Part opens the
+ * transcript at the passage instead.
+ */
+function TimedAudio({
   citation,
   onClose,
   onExplorer,
   onUnauthorized,
 }: {
   citation: CitationData;
+  onClose: () => void;
+  onExplorer: (record: string) => void;
+  onUnauthorized: () => void;
+}) {
+  const [audio, setAudio] = useState<AudioInfo | null | undefined>(undefined);
+  useEffect(() => {
+    const controller = new AbortController();
+    request<VersionDetail>(
+      `/v0/records/${encodeURIComponent(citation.record_id)}/versions/${encodeURIComponent(citation.version_id)}`,
+      undefined,
+      controller.signal,
+    )
+      .then((version) => {
+        const part = version.manifest.parts.find(
+          (p) => p.content.kind === "blob" && p.content.media_type.startsWith("audio/"),
+        );
+        setAudio(part && part.content.kind === "blob" ? { part_key: part.key, media_type: part.content.media_type } : null);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof APIError && error.status === 401) return onUnauthorized();
+        setAudio(null);
+      });
+    return () => controller.abort();
+  }, [citation.record_id, citation.version_id, onUnauthorized]);
+  if (audio === undefined)
+    return (
+      <div className="toast-region" role="status">
+        <p className="toast">Ouverture de l’enregistrement…</p>
+      </div>
+    );
+  if (!audio)
+    return (
+      <TextDrawer
+        citation={citation}
+        note="Enregistrement indisponible : la transcription s’ouvre au passage cité."
+        onClose={onClose}
+        onExplorer={onExplorer}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  return (
+    <Suspense fallback={null}>
+      <AudioPlayer
+        track={{ record_id: citation.record_id, version_id: citation.version_id, title: citation.title, audio }}
+        startMs={citation.start_ms}
+        query={citation.quote}
+        onClose={onClose}
+        onOpenRecord={(id) => {
+          onClose();
+          onExplorer(id);
+        }}
+        onUnauthorized={onUnauthorized}
+      />
+    </Suspense>
+  );
+}
+
+function TextDrawer({
+  citation,
+  note,
+  onClose,
+  onExplorer,
+  onUnauthorized,
+}: {
+  citation: CitationData;
+  /** Why an audio citation opens here rather than in the player. */
+  note?: string;
   onClose: () => void;
   onExplorer: (record: string) => void;
   onUnauthorized: () => void;
@@ -123,6 +188,11 @@ function TextDrawer({
           </button>
         </header>
         <div className="agent-drawer-body">
+          {note && (
+            <p className="agent-drawer-note" role="note">
+              {note}
+            </p>
+          )}
           <Suspense fallback={<LoadingState label="Chargement du document…" rows={3} />}>
             <RecordPage
               id={citation.record_id}

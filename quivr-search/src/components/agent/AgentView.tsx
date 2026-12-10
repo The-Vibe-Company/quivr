@@ -6,6 +6,7 @@ import {
   modelLabel,
   requestBody,
   saveModel,
+  unsupportedScope,
   scopeOfHandoff,
   type AgentHandoff,
   type AgentMode,
@@ -124,6 +125,10 @@ export function AgentView({
   });
   const busy = status === "submitted" || status === "streaming";
 
+  const retry = useCallback(() => {
+    if (!unsupportedScope(latest.current.scope)) void regenerate();
+  }, [regenerate]);
+
   // The answer renderer loads while the first question is typed.
   const typing = !!input;
   useEffect(() => {
@@ -137,7 +142,8 @@ export function AgentView({
   const send = useCallback(
     (text: string) => {
       const prompt = text.trim();
-      if (!prompt || busy || !model) return;
+      // A scope the agent cannot search is never sent, nor quietly widened.
+      if (!prompt || busy || !model || unsupportedScope(latest.current.scope)) return;
       clearError();
       void sendMessage({ text: prompt });
       setInput("");
@@ -163,6 +169,7 @@ export function AgentView({
   }, [messages]);
 
   const names = useMemo(() => new Map(corpora.map((c) => [c.corpus_id, c.name])), [corpora]);
+  const corpusName = useCallback((id: string) => names.get(id) || id, [names]);
   const composer = (
     <AgentComposer
       value={input}
@@ -177,7 +184,7 @@ export function AgentView({
       onMode={setMode}
       scope={scope}
       onScope={setScope}
-      corpusName={(id) => names.get(id) || id}
+      corpusName={corpusName}
       onExplorer={scope.explorerParams !== undefined ? () => onExplorer(scope.explorerParams || "") : undefined}
     />
   );
@@ -228,8 +235,9 @@ export function AgentView({
                 streaming={busy && i === messages.length - 1}
                 last={i === lastAssistant}
                 fallbackModel={modelLabel(model)}
+                corpusName={corpusName}
                 onInspect={inspect}
-                onRegenerate={i === lastAssistant && !busy ? () => void regenerate() : undefined}
+                onRegenerate={i === lastAssistant && !busy ? retry : undefined}
               />
             ))}
             {status === "submitted" && messages.at(-1)?.role === "user" && (
@@ -246,7 +254,7 @@ export function AgentView({
               <p>
                 <strong>La recherche s’est interrompue.</strong> {error.message}
               </p>
-              <button type="button" className="button small" onClick={() => void regenerate()}>
+              <button type="button" className="button small" onClick={retry}>
                 Réessayer
               </button>
             </div>
