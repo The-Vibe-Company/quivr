@@ -2,9 +2,11 @@ package postgres
 
 import (
 	"context"
+	"math/bits"
+	"slices"
+
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5"
-	"slices"
 )
 
 func compactCoverageValidationSQL(unnestClause, orgJoin, fileJoin string) string {
@@ -56,7 +58,13 @@ const upsertCompactCoverageBatchSQL = `INSERT INTO compact_embedding_coverage(or
 SELECT x.organization_id,x.file_id,$3,x.covered
 FROM unnest($1::bigint[],$2::bigint[],$4::bytea[]) AS x(organization_id,file_id,covered)
 ORDER BY x.organization_id,x.file_id
-ON CONFLICT(organization_id,file_id,generation_id) DO UPDATE SET covered=EXCLUDED.covered`
+ON CONFLICT(organization_id,file_id,generation_id) DO UPDATE SET covered=EXCLUDED.covered
+WHERE compact_embedding_coverage.covered IS DISTINCT FROM EXCLUDED.covered`
+
+const upsertCompactCoverageSingleSQL = `INSERT INTO compact_embedding_coverage(organization_id,file_id,generation_id,covered)
+ SELECT organization_id,id,$2,$3 FROM embedding_files WHERE id=$1
+ ON CONFLICT(organization_id,file_id,generation_id) DO UPDATE SET covered=EXCLUDED.covered
+ WHERE compact_embedding_coverage.covered IS DISTINCT FROM EXCLUDED.covered`
 
 type compactCoverageBatch struct {
 	FileIDs         []int64
@@ -201,9 +209,10 @@ func mergeSingleFileCompactCoverage(ctx context.Context, tx pgx.Tx, fileID int64
 	if err != nil {
 		return 0, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO compact_embedding_coverage(organization_id,file_id,generation_id,covered)
- SELECT organization_id,id,$2,$3 FROM embedding_files WHERE id=$1
- ON CONFLICT(organization_id,file_id,generation_id) DO UPDATE SET covered=EXCLUDED.covered`, fileID, generationID, merged)
+	if inserted == 0 && len(previous) > 0 {
+		return 0, nil
+	}
+	_, err = tx.Exec(ctx, upsertCompactCoverageSingleSQL, fileID, generationID, merged)
 	if err != nil {
 		return 0, err
 	}
@@ -269,16 +278,27 @@ func mergeMultiFileCompactCoverage(ctx context.Context, tx pgx.Tx, fileIDs []int
 	covRows.Close()
 
 	var inserted int64
-	mergedMasks := make([][]byte, len(fileIDs))
+	upsertOrgIDs := make([]int64, 0, len(fileIDs))
+	upsertFileIDs := make([]int64, 0, len(fileIDs))
+	mergedMasks := make([][]byte, 0, len(fileIDs))
 	for i, fileID := range fileIDs {
-		merged, delta, err := mergeCoverageBitmap(byFile[fileID], prevByFile[fileID], rowCounts[i])
+		prev := prevByFile[fileID]
+		merged, delta, err := mergeCoverageBitmap(byFile[fileID], prev, rowCounts[i])
 		if err != nil {
 			return 0, err
 		}
-		mergedMasks[i] = merged
 		inserted += delta
+		if delta == 0 && len(prev) > 0 {
+			continue
+		}
+		upsertOrgIDs = append(upsertOrgIDs, orgIDs[i])
+		upsertFileIDs = append(upsertFileIDs, fileID)
+		mergedMasks = append(mergedMasks, merged)
 	}
-	if _, err = tx.Exec(ctx, upsertCompactCoverageBatchSQL, orgIDs, fileIDs, generationID, mergedMasks); err != nil {
+	if len(upsertFileIDs) == 0 {
+		return inserted, nil
+	}
+	if _, err = tx.Exec(ctx, upsertCompactCoverageBatchSQL, upsertOrgIDs, upsertFileIDs, generationID, mergedMasks); err != nil {
 		return 0, err
 	}
 	return inserted, nil
@@ -289,16 +309,43 @@ func mergeCoverageBitmap(mask, previous []byte, rows int) ([]byte, int64, error)
 		return nil, 0, content.ErrConflict
 	}
 	merged := make([]byte, len(mask))
-	for i := range merged {
-		merged[i] = mask[i]
-		if len(previous) > 0 {
-			merged[i] |= previous[i]
+	var inserted int64
+	limit := len(mask)
+	fullBytes := 0
+	var tailMask byte
+	if rows > 0 {
+		fullBytes = min(rows/8, limit)
+		if rem := rows % 8; rem != 0 && fullBytes < limit {
+			tailMask = byte((1 << uint(rem)) - 1)
 		}
 	}
-	var inserted int64
-	for i := 0; i < rows; i++ {
-		if content.Present(mask, i) && !content.Present(previous, i) {
-			inserted++
+	if len(previous) == 0 {
+		copy(merged, mask)
+		for _, m := range mask[:fullBytes] {
+			inserted += int64(bits.OnesCount8(m))
+		}
+		if tailMask != 0 {
+			inserted += int64(bits.OnesCount8(mask[fullBytes] & tailMask))
+		}
+		return merged, inserted, nil
+	}
+	prevHead := previous[:fullBytes]
+	mergedHead := merged[:fullBytes]
+	for i, m := range mask[:fullBytes] {
+		prev := prevHead[i]
+		mergedHead[i] = m | prev
+		inserted += int64(bits.OnesCount8(m &^ prev))
+	}
+	if tailMask != 0 {
+		m, prev := mask[fullBytes], previous[fullBytes]
+		merged[fullBytes] = m | prev
+		inserted += int64(bits.OnesCount8((m &^ prev) & tailMask))
+		for i := fullBytes + 1; i < limit; i++ {
+			merged[i] = mask[i] | previous[i]
+		}
+	} else {
+		for i := fullBytes; i < limit; i++ {
+			merged[i] = mask[i] | previous[i]
 		}
 	}
 	return merged, inserted, nil
