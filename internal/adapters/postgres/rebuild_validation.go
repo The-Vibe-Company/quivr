@@ -3,7 +3,6 @@ package postgres
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -179,57 +178,113 @@ func (s RebuildStore) advanceRebuildValidation(ctx context.Context, org, id stri
 	return nil
 }
 
+const rebuildValidationAcquireLockSQL = `SELECT set_config('quivr.rebuild_validation_lock', CASE WHEN pg_try_advisory_xact_lock_shared($1) THEN '1' ELSE '0' END, true) = '1'`
+
+const rebuildValidationLockRowSQL = `SELECT s.fingerprint,s.scan_cursor,s.scanned,s.corpus_id,o.target_generation_id
+ FROM projection_rebuild_validation s
+ JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id)
+ WHERE current_setting('quivr.rebuild_validation_lock',true)='1'
+  AND s.organization=$1 AND s.operation_id=$2 AND o.state='running'
+ FOR UPDATE OF s`
+
+var rebuildValidationPreambleStateSQL = `WITH active_plan AS MATERIALIZED (
+ SELECT COALESCE((SELECT plan_id FROM active_pipeline_plan),'') AS plan_id
+ WHERE current_setting('quivr.rebuild_validation_lock',true)='1'
+),
+expected_routing AS MATERIALIZED (
+ SELECT jsonb_build_object(
+  'default',COALESCE((SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=ap.plan_id AND rr.role IN ('ingestion','ingestion-default') LIMIT 1),''),
+  'routes',COALESCE((SELECT jsonb_object_agg(substring(rr.role from 17),pr.plugin_id) FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=ap.plan_id AND rr.role LIKE 'ingestion-route:%'),'{}'::jsonb)
+ ) AS routing
+ FROM active_plan ap
+)
+SELECT jsonb_build_object(
+  'epoch',COALESCE((SELECT epoch FROM routing_switch_state WHERE singleton),''),
+  'plan',ap.plan_id,
+  'routed',to_jsonb(rg),
+  'target',to_jsonb(tg)
+ ),
+ exp.routing,
+ tg.ingestion_routing IS NOT NULL AND (
+  exp.routing->>'default'='' OR (
+   COALESCE(tg.ingestion_routing->>'default','')=COALESCE(exp.routing->>'default','')
+   AND COALESCE(tg.ingestion_routing->'routes','{}'::jsonb)=COALESCE(exp.routing->'routes','{}'::jsonb)
+  )
+ )
+FROM operations o
+JOIN active_plan ap ON true
+JOIN expected_routing exp ON true
+JOIN ` + effectiveGenerationsSQL + ` tg ON tg.id=o.target_generation_id
+JOIN ` + effectiveGenerationsSQL + ` rg ON rg.id=` + routedGenerationSQL("o.organization", "o.corpus_id") + `
+WHERE current_setting('quivr.rebuild_validation_lock',true)='1'
+ AND o.organization=$1 AND o.id=$2`
+
+type rebuildValidationPreamble struct {
+	shared      bool
+	previous    []byte
+	cursor      string
+	scanned     bool
+	corpusID    string
+	target      string
+	fingerprint []byte
+	expected    []byte
+	compatible  bool
+}
+
+// loadRebuildValidationPreamble pipelines the per-page routing fence, validation
+// row lock, and combined fingerprint/routing/compatibility read in one round
+// trip. Each queued statement executes sequentially on the server, so the row
+// lock and state read take fresh READ COMMITTED snapshots after the fence and
+// row lock are acquired, and the transaction-local setting gates subsequent
+// statements to zero rows without locking when the shared fence is contended.
+func loadRebuildValidationPreamble(ctx context.Context, tx pgx.Tx, org, id string) (rebuildValidationPreamble, error) {
+	var out rebuildValidationPreamble
+	batch := &pgx.Batch{}
+	batch.Queue(rebuildValidationAcquireLockSQL, projectionRoutingLock)
+	batch.Queue(rebuildValidationLockRowSQL, org, id)
+	batch.Queue(rebuildValidationPreambleStateSQL, org, id)
+	results := tx.SendBatch(ctx, batch)
+	if err := results.QueryRow().Scan(&out.shared); err != nil {
+		_ = results.Close()
+		return out, err
+	}
+	if !out.shared {
+		return out, results.Close()
+	}
+	err := results.QueryRow().Scan(&out.previous, &out.cursor, &out.scanned, &out.corpusID, &out.target)
+	if errors.Is(err, pgx.ErrNoRows) {
+		_ = results.Close()
+		return out, operations.ErrNotRunning
+	}
+	if err != nil {
+		_ = results.Close()
+		return out, err
+	}
+	if err = results.QueryRow().Scan(&out.fingerprint, &out.expected, &out.compatible); err != nil {
+		_ = results.Close()
+		return out, err
+	}
+	return out, results.Close()
+}
+
 func (s RebuildStore) advanceRebuildValidationPage(ctx context.Context, org, id string, recheckStale bool) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	var shared bool
-	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock_shared($1)`, projectionRoutingLock).Scan(&shared); err != nil || !shared {
+	p, err := loadRebuildValidationPreamble(ctx, tx, org, id)
+	if err != nil || !p.shared {
 		return false, err
 	}
-	var previous []byte
-	var cursor, corpusID, target string
-	var scanned bool
-	err = tx.QueryRow(ctx, `SELECT s.fingerprint,s.scan_cursor,s.scanned,s.corpus_id,o.target_generation_id FROM projection_rebuild_validation s
- JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id)
- WHERE s.organization=$1 AND s.operation_id=$2 AND o.state='running' FOR UPDATE OF s`, org, id).Scan(&previous, &cursor, &scanned, &corpusID, &target)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, operations.ErrNotRunning
-	}
-	if err != nil {
-		return false, err
-	}
-	fingerprint, err := rebuildFingerprint(ctx, tx, org, id)
-	if err != nil {
-		return false, err
-	}
+	cursor, scanned, corpusID, target := p.cursor, p.scanned, p.corpusID, p.target
+	fingerprint, expected := p.fingerprint, p.expected
+	fingerprintChanged := !bytes.Equal(p.previous, fingerprint)
 	startedFromZero := cursor == ""
-	if !bytes.Equal(previous, fingerprint) {
+	if fingerprintChanged {
 		cursor, scanned, startedFromZero = "", false, true
-		if _, err = tx.Exec(ctx, `UPDATE projection_rebuild_validation SET owner_gap=false WHERE organization=$1 AND operation_id=$2`, org, id); err != nil {
-			return false, err
-		}
 	}
-	var activePlan string
-	if err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT plan_id FROM active_pipeline_plan),'')`).Scan(&activePlan); err != nil {
-		return false, err
-	}
-	routing, err := planIngestionRouting(ctx, tx, activePlan)
-	if err != nil {
-		return false, err
-	}
-	expected, err := json.Marshal(routing)
-	if err != nil {
-		return false, err
-	}
-	var compatible bool
-	err = tx.QueryRow(ctx, `SELECT t.ingestion_routing IS NOT NULL AND ($2::jsonb->>'default'='' OR (COALESCE(t.ingestion_routing->>'default','')=COALESCE($2::jsonb->>'default','') AND COALESCE(t.ingestion_routing->'routes','{}'::jsonb)=COALESCE($2::jsonb->'routes','{}'::jsonb))) FROM `+effectiveGenerationsSQL+` t WHERE t.id=$1`, target, expected).Scan(&compatible)
-	if err != nil {
-		return false, err
-	}
-	if !compatible {
+	if !p.compatible {
 		if _, err = tx.Exec(ctx, `UPDATE projection_rebuild_validation SET owner_gap=true,fingerprint=$3 WHERE organization=$1 AND operation_id=$2`, org, id, fingerprint); err != nil {
 			return false, err
 		}
@@ -340,7 +395,7 @@ FOR UPDATE OF d`, org, corpusID, target, expected, id, rebuildValidationBatch)
 			}
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE projection_rebuild_validation SET fingerprint=$3,scan_cursor=$4,scanned=$5 WHERE organization=$1 AND operation_id=$2`, org, id, fingerprint, cursor, scanned)
+	_, err = tx.Exec(ctx, `UPDATE projection_rebuild_validation SET fingerprint=$3,scan_cursor=$4,scanned=$5,owner_gap=CASE WHEN $6 THEN false ELSE owner_gap END WHERE organization=$1 AND operation_id=$2`, org, id, fingerprint, cursor, scanned, fingerprintChanged)
 	if err != nil {
 		return false, err
 	}
