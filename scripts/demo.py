@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the browser demo against an isolated, real local core."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
 import hashlib
 import json
@@ -110,6 +111,38 @@ def run_browser_tests(env, log):
             raise subprocess.CalledProcessError(code, command)
 
 
+def prepare_frontend(isolated):
+    if ci_dependencies_installed():
+        print('Reusing quivr-search dependencies installed by CI', flush=True)
+    else:
+        ci_dependencies.run_dependency(['npm', 'ci', '--prefix', 'quivr-search'])
+    run(['npm', 'run', 'build', '--prefix', 'quivr-search'])
+    if isolated and not chromium_installed():
+        ci_dependencies.run_dependency(['quivr-search/node_modules/.bin/playwright', 'install', 'chromium'])
+
+
+def start_stack(stack, verify, described):
+    # The Alertes tab needs the alerts plugin, whatever QUIVR_ALERTS says. Described
+    # alerts are judged by the fake System One server in verification, by TypeSafe
+    # in `make demo` when TYPESAFE_API_KEY is set, and are not offered otherwise.
+    subscription_plugin.select(stack, True, described)
+    # The demo's feeds need the first-party connector plugins, whatever QUIVR_<ID> says.
+    connector_plugin.select_first_party(stack, [row['id'] for row in connector_plugin.FIRST_PARTY])
+    stack.up()
+
+
+def prepare_and_start(isolated, stack, verify, described):
+    # The frontend build and Playwright install never touch the local stack, so run
+    # them alongside stack.up(). Wait for both before propagating an error so the
+    # caller's finally block always tears the stack down deterministically.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        frontend = pool.submit(prepare_frontend, isolated)
+        stack_up = pool.submit(start_stack, stack, verify, described)
+        wait([frontend, stack_up])
+        for future in (frontend, stack_up):
+            future.result()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('command', choices=['dev', 'verify', 'perf', 'journeys', 'reset'])
@@ -132,21 +165,8 @@ def main():
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        if ci_dependencies_installed():
-            print('Reusing quivr-search dependencies installed by CI', flush=True)
-        else:
-            ci_dependencies.run_dependency(['npm', 'ci', '--prefix', 'quivr-search'])
-        run(['npm', 'run', 'build', '--prefix', 'quivr-search'])
-        if isolated and not chromium_installed():
-            ci_dependencies.run_dependency(['quivr-search/node_modules/.bin/playwright', 'install', 'chromium'])
-        # The Alertes tab needs the alerts plugin, whatever QUIVR_ALERTS says. Described
-        # alerts are judged by the fake System One server in verification, by TypeSafe
-        # in `make demo` when TYPESAFE_API_KEY is set, and are not offered otherwise.
         described = subscription_plugin.described_mode(verify)
-        subscription_plugin.select(stack, True, described)
-        # The demo's feeds need the first-party connector plugins, whatever QUIVR_<ID> says.
-        connector_plugin.select_first_party(stack, [row['id'] for row in connector_plugin.FIRST_PARTY])
-        stack.up()
+        prepare_and_start(isolated, stack, verify, described)
         demo_port = port() if isolated else int(os.environ.get('DEMO_PORT', '5183'))
         demo_password = secrets.token_hex(24) if isolated else os.environ.get('DEMO_PASSWORD', '')
         env = {**os.environ, 'HOST': '127.0.0.1', 'PORT': str(demo_port),
