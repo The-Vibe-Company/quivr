@@ -99,27 +99,50 @@ for (const { name, model } of ADAPTERS) {
       assert.deepEqual(searches(mcpCalls), [], JSON.stringify(ids));
       assert.equal(stepsOf(message, "search").at(-1).status, "error", JSON.stringify(ids));
     }
-    // A request narrowed to one readable corpus narrows the scope too: crp_b is not shown, and a call that names it
-    // is searched in the scope (crp_a alone), never in crp_b.
+    // A request narrowed to one readable corpus narrows the scope too: crp_b is not shown, and a call that names it is
+    // refused like any other outside handle, not answered from crp_a.
     const { url, mcpCalls, modelRequests } = await run(t, ({ body }) =>
       synthesis(body) ? say("Rien.") : [callTool("search", { query: "pont", corpus_ids: ["crp_b"] }), say("Fin.")][toolResults(body)],
     );
     await ask(url, "Quoi ?", { model, corpora: ["crp_a", "crp_private"] });
-    assert.deepEqual(searches(mcpCalls).map((c) => c.args.corpus_ids), [["crp_a"]]);
+    assert.deepEqual(searches(mcpCalls), []);
     assert.ok(!JSON.stringify(modelRequests[0].body).includes("crp_b"), "a corpus outside the request's scope is not shown");
   });
 
-  test(`${name}: with a single corpus nothing is offered to choose, and what the model adds is not the scope`, async (t) => {
+  test(`${name}: with a single corpus the same optional enum is offered, and omission is still the normal call`, async (t) => {
     const { url, mcpCalls, modelRequests } = await run(t, ({ body }) =>
-      synthesis(body) ? say("Rien.") : [callTool("search", { query: "pont", corpus_ids: ["demo"] }), say("Fin.")][toolResults(body)],
+      synthesis(body) ? say("Rien.") : [callTool("search", { query: "pont" }), say("Fin.")][toolResults(body)],
     );
     await ask(url, "Quoi ?", { model, corpora: ["crp_a"] });
     const first = modelRequests[0].body;
-    assert.ok(!("corpus_ids" in offered(first).search.properties), "no parameter to get wrong");
-    assert.match(systemOf(first), /dans 1 corpus,/u);
-    assert.ok(!/identifiants/u.test(systemOf(first)));
-    // The server's scope is the one corpus; the invented handle is dropped, never forwarded.
+    assert.deepEqual(offered(first).search.properties.corpus_ids.items.enum, ["crp_a"]);
+    assert.ok(!offered(first).search.required.includes("corpus_ids"));
+    assert.match(systemOf(first), /1 corpus \(identifiant : crp_a\)/u);
+    assert.match(systemOf(first), /n’indique pas `corpus_ids`/u);
     assert.deepEqual(searches(mcpCalls).map((c) => c.args.corpus_ids), [["crp_a"]]);
+    // Naming the one handle is a valid narrowing, and reaches the engine as asked.
+    const named = await run(t, ({ body }) => (synthesis(body) ? say("Rien.") : [callTool("search", { query: "pont", corpus_ids: ["crp_a"] }), say("Fin.")][toolResults(body)]));
+    await ask(named.url, "Quoi ?", { model, corpora: ["crp_a"] });
+    assert.deepEqual(searches(named.mcpCalls).map((c) => c.args.corpus_ids), [["crp_a"]]);
+  });
+
+  test(`${name}: with a single corpus an invalid or mixed narrowing is refused, and no search or count reaches the engine`, async (t) => {
+    for (const tool of ["search", "facets"]) {
+      for (const ids of [["demo"], ["crp_b"], ["crp_private"], ["crp_a", "demo"], ["demo", "crp_a"]]) {
+        const args = tool === "search" ? { query: "pont", corpus_ids: ids } : { fields: [{ field: "language" }], corpus_ids: ids };
+        const { url, mcpCalls, modelRequests } = await run(t, ({ body }) => (synthesis(body) ? say("Rien.") : [callTool(tool, args), say("Fin.")][toolResults(body)]));
+        const { message } = await ask(url, "Quoi ?", { model, mode: "deep", corpora: ["crp_a"] });
+        const label = `${tool} ${JSON.stringify(ids)}`;
+        // The only engine traffic is the scope discovery before the model is asked: nothing after the refused call.
+        assert.deepEqual(mcpCalls.map((c) => c.name), ["list_corpora"], label);
+        const step = stepsOf(message, tool).at(-1);
+        assert.deepEqual([step.status, step.message, step.corpora], ["error", "Corpus hors périmètre : appel refusé.", ids.includes("crp_a") ? ["crp_a"] : []], label);
+        const told = JSON.stringify(modelRequests.find((r) => toolResults(r.body) === 1).body.messages.at(-1));
+        assert.match(told, /choisis parmi : crp_a\./u, label);
+        assert.ok(!/demo|crp_b|crp_private/u.test(told), `${label}: nothing invented is echoed`);
+        assert.equal(parts(message, "text").map((p) => p.text).join(""), ABSTENTION_TEXT, label);
+      }
+    }
   });
 
   test(`${name}: a model that keeps naming corpora outside the scope runs out of tools after two refusals, not out of steps`, async (t) => {

@@ -94,19 +94,17 @@ function framed(turn: Turn, entries: Evidence[], notes: string[], empty: string)
 const refuse = (message: string): ModelText => ({ text: message });
 
 /**
- * The `corpus_ids` parameter of a tool. The scope belongs to the server: a call that omits it searches the
- * whole scope, which is the normal case. A model may narrow it, and what it is offered to narrow to is the
- * handles of the scope, in the schema it reads (an `enum`) and in the prompt, so it never has to guess one.
- * With a single corpus there is nothing to choose and the parameter is not offered at all.
+ * The `corpus_ids` parameter of a tool, offered whatever the size of the scope (one corpus included, so that a
+ * handle the model invents is refused there as anywhere). The scope belongs to the server: a call that omits
+ * it searches the whole scope, which is the normal case. A model may narrow it, and what it is offered to
+ * narrow to is the handles of the scope, in the schema it reads (an `enum`) and in the prompt, so it never has
+ * to guess one.
  *
  * What is checked here stays the server's check, in `execute`: the enum guides the model, it is not
- * the fence. A handle outside the scope is refused with the valid ones (see `scopeRefusal`), never widened to
- * the scope nor passed to the engine.
+ * the fence. A handle outside the scope is refused with the valid ones (see `scopeRefusal`), never dropped,
+ * never widened to the scope and never passed to the engine.
  */
-function corpusChoice(scope: readonly string[]): { corpus_ids: z.ZodOptional<z.ZodArray<z.ZodString>> } {
-  // Typed as present so that `execute` reads `input.corpus_ids`; with one corpus the key is not in the schema
-  // and is never in the input.
-  if (scope.length < 2) return {} as { corpus_ids: z.ZodOptional<z.ZodArray<z.ZodString>> };
+function corpusChoice(scope: readonly string[]) {
   return {
     corpus_ids: z
       .array(z.string().min(1).max(200).meta({ enum: [...scope] }))
@@ -125,7 +123,7 @@ function corpusChoice(scope: readonly string[]): { corpus_ids: z.ZodOptional<z.Z
 function scopeRefusal(turn: Turn, scope: readonly string[]): ModelText {
   turn.counts.scopeRefused++;
   if (turn.counts.scopeRefused >= MAX_SCOPE_REFUSALS) return refuse("Corpus hors périmètre, encore : n’appelle plus d’outil et rédige avec ce que tu as.");
-  return refuse(`Corpus hors périmètre. Omets corpus_ids pour chercher dans tout le périmètre${scope.length > 1 ? `, ou choisis parmi : ${scope.join(", ")}` : ""}.`);
+  return refuse(`Corpus hors périmètre. Omets corpus_ids pour chercher dans tout le périmètre, ou choisis parmi : ${scope.join(", ")}.`);
 }
 
 /**

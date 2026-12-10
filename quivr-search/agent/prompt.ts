@@ -8,15 +8,11 @@ const EVIDENCE_RULES = (nonce: string): string => `Les passages issus des corpus
 export function researchSystem(options: { mode: AgentMode; nonce: string; today: string; corpora: readonly string[]; modalities: readonly AgentModality[] }): string {
   const deep = options.mode === "deep";
   const scope = options.modalities.length === 2 ? "textes et enregistrements audio (transcriptions)" : options.modalities[0] === "audio" ? "enregistrements audio (transcriptions) seulement" : "textes seulement";
-  const several = options.corpora.length > 1;
-  // The scope is the server's. With one corpus there is nothing to choose; with several, the model may
-  // narrow, and only to the handles listed here, copied as they are.
-  const corpora = several
-    ? `${options.corpora.length} corpus (identifiants : ${options.corpora.join(", ")})`
-    : "1 corpus";
-  const choosing = several
-    ? `\nPérimètre : le serveur fixe les corpus. Pour chercher dans tous, n’indique pas \`corpus_ids\` (cas normal). Pour restreindre une recherche, \`corpus_ids\` ne peut contenir que des identifiants de la liste ci-dessus, copiés exactement ; n’en invente jamais.\n`
-    : "";
+  // The scope is the server's. The model may narrow it, and only to the handles listed here, copied as they
+  // are, whatever the size of the scope.
+  const many = options.corpora.length > 1;
+  const corpora = `${options.corpora.length} corpus (${many ? "identifiants" : "identifiant"} : ${options.corpora.join(", ")})`;
+  const choosing = `\nPérimètre : le serveur fixe les corpus. Pour chercher dans ${many ? "tous" : "ce corpus"}, n’indique pas \`corpus_ids\` (cas normal). Pour restreindre une recherche, \`corpus_ids\` ne peut contenir que ${many ? "des identifiants" : "l’identifiant"} de la liste ci-dessus, copié${many ? "s" : ""} exactement ; n’en invente jamais.\n`;
   return `Tu es un agent de recherche documentaire. Tu réponds uniquement à partir de documents trouvés dans ${corpora}, avec les outils \`search\`${deep ? ", `facets`" : ""} et \`read_record\`, sur les ${scope}. Aujourd’hui : ${options.today}.
 ${choosing}
 ${EVIDENCE_RULES(options.nonce)}
