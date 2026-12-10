@@ -10,7 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/The-Vibe-Company/quivr/internal/backfill"
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/operations"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -195,14 +198,35 @@ FROM inserted_files f`, org, prefix, corpusID, "plugin:"+pluginID+"@0.1.0", spac
 	}
 }
 
-// Owns the bounded keyset-window contract of BackfillCandidates:
-//  1. Advances across consecutive 100%-covered or ineligible windows (covered,
-//     withdrawn, tombstoned, unenriched, outside accepted_after, NULL current
-//     version) without stalling, skipping, or looping forever.
-//  2. When a window holds more eligible candidates than limit, returns the exact
-//     first limit in ascending version_id order and resumes from the last
-//     returned version_id with zero skips and zero duplicates until exhausted.
-//  3. Respects empty/all-covered corpora, zero limit, and context cancellation.
+type windowBackfillPlugin struct {
+	backfill.Deriver
+}
+
+func (windowBackfillPlugin) Owns(context.Context, string) bool { return true }
+
+func (windowBackfillPlugin) Ingestion(context.Context, string) (string, string, error) {
+	return "plan-window-fill", "reg-window-fill", nil
+}
+
+type unavailableBackfillContent struct {
+	backfill.Content
+	versions []string
+	failOnce string
+}
+
+var errTemporaryBackfillRead = errors.New("temporary canonical read failure")
+
+func (c *unavailableBackfillContent) TrustedVersion(_ context.Context, _, _, _, versionID string) (content.Version, error) {
+	if versionID == c.failOnce {
+		c.failOnce = ""
+		return content.Version{}, errTemporaryBackfillRead
+	}
+	c.versions = append(c.versions, versionID)
+	return content.Version{}, corpus.ErrNotFound
+}
+
+// Owns the per-step window budget and durable paging through the real worker
+// and database. Candidate outcomes use the worker's unavailable-Version path.
 func TestBackfillCandidatesKeysetWindowAdvancementAndPaging(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -220,6 +244,12 @@ func TestBackfillCandidatesKeysetWindowAdvancementAndPaging(t *testing.T) {
 	const org = "example-window"
 	const corpusID = "multi"
 	opID, g := seedBackfillWindowCorpus(t, ctx, basePool, org, corpusID)
+	// Start with the one-time scope count already recorded. The scope and
+	// control test owns that count; this fixture exercises candidate paging.
+	if _, err := basePool.Exec(ctx, `UPDATE operations SET counters='{"versions_in_scope":100}'
+WHERE organization=$1 AND id=$2`, org, opID); err != nil {
+		t.Fatalf("record initial scope count: %v", err)
+	}
 	after := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	before := after.Add(-24 * time.Hour)
 	if _, err := basePool.Exec(ctx, `UPDATE backfills SET accepted_after=$3 WHERE organization=$1 AND operation_id=$2`, org, opID, after); err != nil {
@@ -254,6 +284,9 @@ SELECT $1,$2||'r-'||lpad(i::text,8,'0') FROM generate_series(1201,1500) i`, org,
 	seedBackfillVersions(t, ctx, basePool, org, corpusID, 4061, 4070, true, true, false, after)  // 10 withdrawn gap
 	seedBackfillVersions(t, ctx, basePool, org, corpusID, 4071, 4120, false, true, false, after) // 50 eligible
 
+	// The last short page has an ineligible suffix after its final candidate.
+	seedBackfillVersions(t, ctx, basePool, org, corpusID, 4121, 4121, true, false, false, after)
+
 	var wantIDs []string
 	for i := 4001; i <= 4050; i++ {
 		wantIDs = append(wantIDs, fmt.Sprintf("%s-v-%08d", corpusID, i))
@@ -263,51 +296,60 @@ SELECT $1,$2||'r-'||lpad(i::text,8,'0') FROM generate_series(1201,1500) i`, org,
 	}
 
 	store := BackfillStore{Pool: tracedPool}
-
-	// Page 1 (limit=30): must cross 2 full empty-candidate windows and return
-	// the exact first 30 eligible candidates from Window 3.
-	capture.takeWindowQueries()
-	page1, err := store.BackfillCandidates(ctx, org, opID, g, 30)
-	if err != nil {
-		t.Fatalf("page 1 BackfillCandidates: %v", err)
+	canonical := &unavailableBackfillContent{failOnce: "multi-v-00004117"}
+	worker := backfill.Backfiller{
+		Store: store, Content: canonical, Plugin: windowBackfillPlugin{}, Pinned: windowBackfillPlugin{},
+		Settings: backfill.Settings{Rate: 30, Concurrency: 1},
 	}
-	windowQueries := capture.takeWindowQueries()
-	if len(windowQueries) != 3 {
-		t.Fatalf("page 1 ran %d window queries, want 3 (2 skipped windows + 1 matching window)", len(windowQueries))
-	}
-	if len(page1) != 30 {
-		t.Fatalf("page 1 len=%d, want 30", len(page1))
-	}
-
-	// Page through all remaining candidates by advancing backfills.checkpoint
-	// to the last returned version_id, verifying zero skips, zero duplicates,
-	// strict ascending version_id order, and clean termination.
-	collected := make([]string, 0, len(wantIDs))
-	for _, c := range page1 {
-		collected = append(collected, c.VersionID)
-	}
-	for {
-		checkpoint := collected[len(collected)-1]
-		if _, err := basePool.Exec(ctx, `UPDATE backfills SET checkpoint=$3 WHERE organization=$1 AND operation_id=$2`, org, opID, checkpoint); err != nil {
-			t.Fatal(err)
+	ops := OperationStore{Pool: basePool}
+	versionID := func(i int) string { return fmt.Sprintf("%s-v-%08d", corpusID, i) }
+	var checkpoint string
+	for i, step := range []struct {
+		next    int
+		windows int
+		skipped int
+		done    bool
+		err     error
+	}{
+		{next: 4000, windows: 2}, // Scan-only: the next window contains candidates.
+		{next: 4030, windows: 1, skipped: 30},
+		{next: 4080, windows: 1, skipped: 60},
+		{next: 4110, windows: 1, skipped: 90},
+		{next: 4116, windows: 1, skipped: 96, err: errTemporaryBackfillRead},
+		{next: 4121, windows: 1, skipped: 100}, // Includes the ineligible suffix.
+		{next: 4121, windows: 1, skipped: 100, done: true},
+	} {
+		progress, err := worker.Step(ctx, org, opID)
+		if !errors.Is(err, step.err) {
+			t.Fatalf("step %d after %q: got error %v, want %v", i+1, checkpoint, err, step.err)
 		}
-		page, err := store.BackfillCandidates(ctx, org, opID, g, 30)
+		queries := capture.takeWindowQueries()
+		if len(queries) != step.windows {
+			t.Fatalf("step %d ran %d window queries, want %d", i+1, len(queries), step.windows)
+		}
+		if cursor := queries[0].args[10]; cursor != checkpoint {
+			t.Fatalf("step %d began scanning after %q, want %q", i+1, cursor, checkpoint)
+		}
+		if i == 0 && queries[1].args[10] != versionID(2000) {
+			t.Fatalf("second window began after %q, want %q", queries[1].args[10], versionID(2000))
+		}
+		op, err := ops.Operation(ctx, org, opID)
 		if err != nil {
-			t.Fatalf("subsequent BackfillCandidates after %s: %v", checkpoint, err)
+			t.Fatalf("step %d reading progress: %v", i+1, err)
 		}
-		if len(page) == 0 {
-			break
+		checkpoint = versionID(step.next)
+		wantState := operations.StateRunning
+		if step.done {
+			wantState = operations.StateSucceeded
 		}
-		if len(page) > 30 {
-			t.Fatalf("page exceeded limit 30: got %d", len(page))
-		}
-		for _, c := range page {
-			if c.VersionID <= checkpoint {
-				t.Fatalf("candidate %s did not advance past checkpoint %s", c.VersionID, checkpoint)
-			}
-			collected = append(collected, c.VersionID)
+		if op.Backfill.Checkpoint != checkpoint || op.Counters["versions_skipped"] != step.skipped ||
+			progress.Done != step.done || op.State != wantState {
+			t.Fatalf("step %d checkpoint=%q skipped=%d done=%v state=%s, want %q %d %v %s",
+				i+1, op.Backfill.Checkpoint, op.Counters["versions_skipped"], progress.Done, op.State,
+				checkpoint, step.skipped, step.done, wantState)
 		}
 	}
+	collected := canonical.versions
 	if len(collected) != len(wantIDs) {
 		t.Fatalf("collected %d candidates, want %d", len(collected), len(wantIDs))
 	}
@@ -319,9 +361,9 @@ SELECT $1,$2||'r-'||lpad(i::text,8,'0') FROM generate_series(1201,1500) i`, org,
 
 	// Zero limit returns an empty slice without querying windows.
 	capture.takeWindowQueries()
-	zero, err := store.BackfillCandidates(ctx, org, opID, g, 0)
-	if err != nil || len(zero) != 0 {
-		t.Fatalf("limit=0 got (%d, %v), want (0, nil)", len(zero), err)
+	zero, resume, err := store.BackfillCandidates(ctx, org, opID, g, 0)
+	if err != nil || len(zero) != 0 || resume != "" {
+		t.Fatalf("limit=0 got (%d, %q, %v), want (0, empty resume, nil)", len(zero), resume, err)
 	}
 	if qs := capture.takeWindowQueries(); len(qs) != 0 {
 		t.Fatalf("limit=0 executed %d window queries, want 0", len(qs))
@@ -330,16 +372,16 @@ SELECT $1,$2||'r-'||lpad(i::text,8,'0') FROM generate_series(1201,1500) i`, org,
 	// Canceled context fails cleanly before looping.
 	canceledCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()
-	if _, err := store.BackfillCandidates(canceledCtx, org, opID, g, 10); !errors.Is(err, context.Canceled) {
+	if _, _, err := store.BackfillCandidates(canceledCtx, org, opID, g, 10); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled BackfillCandidates err = %v, want context.Canceled", err)
 	}
 
 	// Empty corpus terminates cleanly in one window query.
 	emptyOpID, emptyG := seedBackfillWindowCorpus(t, ctx, basePool, org, "empty-corpus")
 	capture.takeWindowQueries()
-	empty, err := store.BackfillCandidates(ctx, org, emptyOpID, emptyG, 50)
-	if err != nil || len(empty) != 0 {
-		t.Fatalf("empty corpus got (%d, %v), want (0, nil)", len(empty), err)
+	empty, resume, err := store.BackfillCandidates(ctx, org, emptyOpID, emptyG, 50)
+	if err != nil || len(empty) != 0 || resume != "" {
+		t.Fatalf("empty corpus got (%d, %q, %v), want (0, empty resume, nil)", len(empty), resume, err)
 	}
 	if qs := capture.takeWindowQueries(); len(qs) != 1 {
 		t.Fatalf("empty corpus ran %d window queries, want 1", len(qs))
@@ -349,9 +391,9 @@ SELECT $1,$2||'r-'||lpad(i::text,8,'0') FROM generate_series(1201,1500) i`, org,
 	coveredOpID, coveredG := seedBackfillWindowCorpus(t, ctx, basePool, org, "covered-corpus")
 	seedBackfillVersions(t, ctx, basePool, org, "covered-corpus", 1, 2300, false, true, true, after)
 	capture.takeWindowQueries()
-	covered, err := store.BackfillCandidates(ctx, org, coveredOpID, coveredG, 50)
-	if err != nil || len(covered) != 0 {
-		t.Fatalf("all-covered corpus got (%d, %v), want (0, nil)", len(covered), err)
+	covered, resume, err := store.BackfillCandidates(ctx, org, coveredOpID, coveredG, 50)
+	if err != nil || len(covered) != 0 || resume != "" {
+		t.Fatalf("all-covered corpus got (%d, %q, %v), want (0, empty resume, nil)", len(covered), resume, err)
 	}
 	if qs := capture.takeWindowQueries(); len(qs) != 2 {
 		t.Fatalf("all-covered 2300-row corpus ran %d window queries, want 2", len(qs))
@@ -414,7 +456,7 @@ SELECT $1,'other-r-'||lpad(i::text,8,'0') FROM generate_series(1,2000) i`, org);
 			}
 			t.Run(fmt.Sprintf("rows=%d/%s", size, stats), func(t *testing.T) {
 				capture.takeWindowQueries()
-				candidates, err := store.BackfillCandidates(ctx, org, opID, g, pageLimit)
+				candidates, _, err := store.BackfillCandidates(ctx, org, opID, g, pageLimit)
 				if err != nil {
 					t.Fatalf("BackfillCandidates: %v", err)
 				}

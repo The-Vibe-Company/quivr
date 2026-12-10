@@ -165,7 +165,7 @@ type Backfill struct {
 	AcceptedBefore *time.Time `json:"accepted_before,omitempty"`
 	// PlanID is the Pipeline Plan its first step was pinned to.
 	PlanID string `json:"plan_id,omitempty"`
-	// Checkpoint is the last Version id it finished, in Version id order.
+	// Checkpoint is the Version ID after which the backfill resumes scanning.
 	Checkpoint string `json:"checkpoint,omitempty"`
 	// Estimate is the dry run it was accepted after.
 	Estimate BackfillEstimate `json:"estimate"`

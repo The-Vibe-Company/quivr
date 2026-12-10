@@ -2739,7 +2739,7 @@ type OperationBackfill struct {
 	AcceptedAfter  *time.Time `json:"accepted_after,omitempty"`
 	AcceptedBefore *time.Time `json:"accepted_before,omitempty"`
 
-	// Checkpoint The last Version id it finished; it resumes after it, in Version id order.
+	// Checkpoint The Version ID after which the backfill resumes scanning, in Version ID order.
 	Checkpoint *string          `json:"checkpoint,omitempty"`
 	Estimate   BackfillEstimate `json:"estimate"`
 
