@@ -2477,10 +2477,10 @@ type FacetRequestAccuracy string
 
 // FacetResponse defines model for FacetResponse.
 type FacetResponse struct {
-	// Approximate Fast requests only; present and true when counts are estimates scaled from a uniform sample of Records.
+	// Approximate Fast requests only; present and true when counts are estimates: scaled from a uniform sample of Records, or taken from stored snapshots that kept only the most frequent values of a field (as_of is then present, and sample_fraction absent).
 	Approximate *bool `json:"approximate,omitempty"`
 
-	// AsOf Fast requests only. Counts come from stored per-Corpus snapshots, each exact when it was taken; this is the oldest snapshot's time. Changes since a Corpus's snapshot are missing from its counts, and newer snapshots of other Corpora include their later changes.
+	// AsOf Fast requests only. Counts come from stored per-Corpus snapshots, each exact when it was taken unless approximate is true; this is the oldest snapshot's time. Changes since a Corpus's snapshot are missing from its counts, and newer snapshots of other Corpora include their later changes.
 	AsOf            *time.Time         `json:"as_of,omitempty"`
 	ExcludedCorpora *[]CorpusExclusion `json:"excluded_corpora,omitempty"`
 	Items           []Facet            `json:"items"`

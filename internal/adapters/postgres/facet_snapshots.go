@@ -180,8 +180,13 @@ type snapshotModality struct {
 type snapshotField struct {
 	Type string `json:"type"`
 	// Complete when the field has fewer values than the snapshot keeps.
-	Complete bool        `json:"complete"`
-	Buckets  []rawBucket `json:"buckets"`
+	Complete bool `json:"complete"`
+	// Approximate when the refresh could not hold every value of the field
+	// and dropped its least frequent ones as it counted: the counts kept are
+	// then lower bounds, and the values kept may omit some that rank higher.
+	// A Corpus's other fields stay exact.
+	Approximate bool        `json:"approximate,omitempty"`
+	Buckets     []rawBucket `json:"buckets"`
 }
 
 // dayRange is the whole UTC days a timeline request keeps; zero is unbounded.
@@ -553,22 +558,24 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 // then in time order.
 //
 // The second return value reports whether the snapshots can answer the field;
-// the third reports whether the merged top-K is approximate (true only when
-// multiple non-empty snapshots include at least one bounded top-K snapshot and
+// the third reports whether the merged top-K is approximate: when a snapshot
+// counted the field from a bounded number of values, or when multiple
+// non-empty snapshots include at least one bounded top-K snapshot and
 // Fagin/threshold bounds cannot mathematically certify exact top-K membership
-// and counts).
+// and counts.
 func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRange) ([]rawBucket, bool, bool) {
 	// Days summed into periods or kept by a window are exact only when every
 	// day was kept. An incomplete non-datetime snapshot kept its most frequent
 	// values in descending (count, value) order; across multiple Corpora it
 	// must have kept at least f.Limit values (and at least one) to provide a
 	// valid tail floor.
-	incomplete, valued := false, 0
+	incomplete, approximate, valued := false, false, 0
 	for _, snap := range snapshots {
 		field, ok := snap.Fields[f.Field]
 		if !ok || field.Type != f.Type {
 			return nil, false, false
 		}
+		approximate = approximate || field.Approximate
 		if !field.Complete {
 			if f.Type == "datetime" || (len(snapshots) > 1 && (len(field.Buckets) < f.Limit || len(field.Buckets) == 0)) {
 				return nil, false, false
@@ -580,7 +587,8 @@ func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRan
 		}
 	}
 	if incomplete && valued > 1 {
-		return mergeSnapshotsBounded(snapshots, f)
+		buckets, ok, approx := mergeSnapshotsBounded(snapshots, f)
+		return buckets, ok, approx || approximate
 	}
 	counts := map[string]int64{}
 	for _, snap := range snapshots {
@@ -616,7 +624,7 @@ func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRan
 	if f.Type == "datetime" {
 		sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].Value, out[j].Value) < 0 })
 	}
-	return out, true, false
+	return out, true, approximate
 }
 
 // mergeSnapshotsBounded merges a non-datetime field across multiple non-empty

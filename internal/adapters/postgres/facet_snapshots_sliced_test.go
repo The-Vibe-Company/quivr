@@ -200,9 +200,7 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 		acc := newFacetSnapshotAccumulator(fields)
 		mustAdd := func(mask, field int, val string, count int64) {
 			t.Helper()
-			if err := acc.addValue(mask, field, []byte(val), count); err != nil {
-				t.Fatalf("addValue(%d, %d, %s): %v", mask, field, val, err)
-			}
+			acc.addValue(mask, field, []byte(val), count)
 		}
 		// Slice 0: mixed modalities (text=1, image=2, text|image=3, uncovered=0).
 		acc.addMembership(0, 2)
@@ -275,38 +273,76 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 		}
 	})
 
-	t.Run("accumulator_cardinality_and_byte_budget", func(t *testing.T) {
+	t.Run("accumulator_budget_drops_least_frequent_values_of_one_field", func(t *testing.T) {
 		fields := []content.FacetField{
-			{Field: "metadata.author", Type: "string", Limit: 10},
-			{Field: "metadata.url", Type: "string", Limit: 10},
+			{Field: "metadata.author", Type: "string", Limit: 2},
+			{Field: "metadata.url", Type: "string", Limit: 3},
 		}
-		// Entry cap trips on distinct values, while repeated hits on existing
-		// values across slices do not consume additional budget.
-		entryCap := newFacetSnapshotAccumulatorWithBudget(fields, 3, 1<<20)
-		for _, v := range []string{`"a"`, `"b"`, `"c"`} {
-			if err := entryCap.addValue(1, 0, []byte(v), 1); err != nil {
-				t.Fatalf("within entry cap %s: %v", v, err)
-			}
+		bucket := func(value string, count int64) rawBucket {
+			return rawBucket{Value: json.RawMessage(value), Count: count}
 		}
-		for range 10 {
-			if err := entryCap.addValue(2, 0, []byte(`"a"`), 5); err != nil {
-				t.Fatalf("repeated key hit should not trip entry cap: %v", err)
-			}
+		// A budget of 16 entries over 2 fields lets each hold 8 values. The
+		// ninth distinct value of a field drops its least frequent half to
+		// make room, while repeated hits on a held value drop nothing.
+		acc := newFacetSnapshotAccumulatorWithBudget(fields, 16, 1<<20)
+		for i := range 8 {
+			acc.addValue(1, 0, []byte(fmt.Sprintf(`"v%d"`, i+1)), int64(8-i))
 		}
-		if err := entryCap.addValue(1, 1, []byte(`"d"`), 1); !errors.Is(err, errSnapshotCardinalityExceeded) {
-			t.Fatalf("4th distinct entry err = %v, want errSnapshotCardinalityExceeded", err)
+		acc.addValue(2, 0, []byte(`"v1"`), 10)
+		acc.addValue(1, 1, []byte(`"u1"`), 2)
+		acc.addValue(1, 1, []byte(`"u2"`), 1)
+		if acc.approximate[0] || acc.approximate[1] {
+			t.Fatal("fields within their budget are marked approximate")
+		}
+		acc.addValue(1, 0, []byte(`"e"`), 1) // drops v5..v8
+		if want := 4 + 1; len(acc.buckets[0]) != want {
+			t.Fatalf("author holds %d values after the drop, want the 4 most frequent and the new one", len(acc.buckets[0]))
+		}
+		got := acc.build()
+		wantAuthor := snapshotField{Type: "string", Approximate: true, Buckets: []rawBucket{bucket(`"v1"`, 18), bucket(`"v2"`, 7)}}
+		if !reflect.DeepEqual(got.Fields["metadata.author"], wantAuthor) {
+			t.Fatalf("author = %#v, want %#v", got.Fields["metadata.author"], wantAuthor)
+		}
+		if wantURL := (snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{bucket(`"u1"`, 2), bucket(`"u2"`, 1)}}); !reflect.DeepEqual(got.Fields["metadata.url"], wantURL) {
+			t.Fatalf("url = %#v, want exact %#v", got.Fields["metadata.url"], wantURL)
+		}
+		if text := got.Modalities[content.ModalityText].Fields["metadata.author"]; !text.Approximate || text.Complete {
+			t.Fatalf("text modality author = %#v, want approximate and incomplete", text)
 		}
 
-		// Byte cap trips even when total entry count is small.
-		byteCap := newFacetSnapshotAccumulatorWithBudget(fields, 1000, 16)
-		if err := byteCap.addValue(1, 0, []byte(`"1234567890"`), 1); err != nil { // 12 bytes
-			t.Fatalf("within byte cap: %v", err)
+		// Memory stays bounded however many distinct values arrive.
+		for i := range 1000 {
+			acc.addValue(1, 0, []byte(fmt.Sprintf(`"w%04d"`, i)), 1)
 		}
-		if err := byteCap.addValue(1, 0, []byte(`"1234567890"`), 4); err != nil { // existing key
-			t.Fatalf("repeated key hit should not trip byte cap: %v", err)
+		if len(acc.entryCounts) > 16 {
+			t.Fatalf("accumulator allocated %d entries for a budget of 16", len(acc.entryCounts))
 		}
-		if err := byteCap.addValue(1, 1, []byte(`"abcdef"`), 1); !errors.Is(err, errSnapshotCardinalityExceeded) { // +8 = 20 > 16
-			t.Fatalf("over byte cap err = %v, want errSnapshotCardinalityExceeded", err)
+
+		// A field always holds twice what its snapshot keeps before it drops
+		// a value, so a date field with a long range of days stays exact
+		// whatever share of the budget is left for it.
+		days := newFacetSnapshotAccumulatorWithBudget([]content.FacetField{
+			{Field: "metadata.published_at", Type: "datetime", Interval: "day", Limit: 100},
+			{Field: "metadata.author", Type: "string", Limit: 10},
+		}, 8, 1<<20)
+		for i := range 200 {
+			days.addValue(1, 0, []byte(fmt.Sprintf(`"2026-%03d"`, i)), 1)
+		}
+		if days.approximate[0] || len(days.buckets[0]) != 200 {
+			t.Fatalf("date field holding its 200 days: approximate=%v held=%d, want exact and all 200", days.approximate[0], len(days.buckets[0]))
+		}
+
+		// The byte budget drops values the same way, with room for two fields
+		// of 16 bytes each.
+		byteCap := newFacetSnapshotAccumulatorWithBudget(fields, 1000, 32)
+		byteCap.addValue(1, 0, []byte(`"1234567890"`), 1) // 12 bytes
+		byteCap.addValue(1, 0, []byte(`"1234567890"`), 4) // held already
+		if byteCap.approximate[0] {
+			t.Fatal("a repeated value within the byte budget is marked approximate")
+		}
+		byteCap.addValue(1, 0, []byte(`"abcdef"`), 1) // 12+8 > 16
+		if wantAuthor := (snapshotField{Type: "string", Approximate: true, Buckets: []rawBucket{bucket(`"abcdef"`, 1)}}); !reflect.DeepEqual(byteCap.build().Fields["metadata.author"], wantAuthor) {
+			t.Fatalf("byte-budget author = %#v, want %#v", byteCap.build().Fields["metadata.author"], wantAuthor)
 		}
 	})
 
