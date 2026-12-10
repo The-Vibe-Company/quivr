@@ -58,6 +58,8 @@
 .agent-composer {
   --pad: 6px;
   position: relative;
+  /* Above the starters and the answer, so its model menu is too. */
+  z-index: 2;
   display: grid;
   gap: var(--space-2);
   padding: var(--pad);
@@ -98,13 +100,14 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  flex-wrap: wrap;
+  min-width: 0;
 }
 .agent-composer-spacer {
   flex: 1;
 }
 .agent-model-wrap {
   position: relative;
+  min-width: 0;
 }
 .agent-model {
   display: inline-flex;
@@ -119,6 +122,12 @@
   font-size: var(--text-sm);
   font-weight: 550;
   font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  white-space: nowrap;
+}
+.agent-model > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .agent-model[data-static] {
   color: var(--muted);
@@ -188,6 +197,7 @@
   opacity: 1;
 }
 .agent-modes {
+  flex: none;
   display: inline-flex;
   padding: 3px;
   gap: 2px;
@@ -214,6 +224,7 @@
   box-shadow: var(--shadow-sm);
 }
 .agent-send {
+  flex: none;
   display: inline-grid;
   place-items: center;
   width: 36px;
@@ -907,7 +918,6 @@
   bottom: 0;
   z-index: 10;
   padding: var(--space-3) 0 var(--space-4);
-  background: linear-gradient(to bottom, transparent, var(--bg) 30%);
 }
 
 /* Citation drawer: a side panel on wide screens, a sheet on narrow ones. */
@@ -991,9 +1001,17 @@
   animation: agent-mark 1.4s var(--ease-out) both;
 }
 
-@media (max-width: 720px) {
+/* Phones: the rail is a bar at the bottom (dashboard.css), the question
+   box docks above it. */
+@media (max-width: 760px) {
   .agent-board {
     padding-top: var(--space-4);
+  }
+  .agent-dock {
+    bottom: 82px;
+  }
+  .agent-mode {
+    padding: 0 8px;
   }
   .agent-starters {
     grid-template-columns: minmax(0, 1fr);
@@ -1071,4 +1089,12 @@
     animation-iteration-count: 1 !important;
     transition-duration: 1ms !important;
   }
+}
+
+/* Spare page height stays below the content instead of stretching rows. */
+.agent-welcome,
+.agent-thread,
+.agent-turns,
+.agent-turn {
+  align-content: start;
 }
