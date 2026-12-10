@@ -362,6 +362,8 @@ class OnnxTextEncoder:
         self._single_mask = single_mask
         self._empty_features = np_module.zeros((0, MULTIMODAL_FEATURE_DIM), dtype=np_module.float32)
         self._empty_features.flags.writeable = False
+        self._has_single_encode = callable(getattr(tokenizer, 'encode', None))
+        self._supports_newaxis = hasattr(self._empty_features, '__getitem__')
 
     def encode(self, texts, *, prompt='', batch_size=32, show_progress_bar=False,
                convert_to_numpy=True, normalize_embeddings=True):
@@ -374,8 +376,16 @@ class OnnxTextEncoder:
         if not texts:
             return np.zeros((0, DIMENSIONS), dtype=np.float32)
         if len(texts) == 1:
-            ids = self._tokenizer.encode_batch(texts)[0].ids
-            input_ids = np.asarray([ids], dtype=np.int64)
+            ids = (
+                self._tokenizer.encode(texts[0]).ids
+                if self._has_single_encode
+                else self._tokenizer.encode_batch(texts)[0].ids
+            )
+            input_ids = (
+                np.asarray(ids, dtype=np.int64)[None, :]
+                if self._supports_newaxis
+                else np.asarray([ids], dtype=np.int64)
+            )
             attention_mask = self._single_mask(len(ids))
             result = self._embed(input_ids, attention_mask, normalize_embeddings)
             return result if convert_to_numpy else result.tolist()
@@ -639,8 +649,7 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
         status = code if 400 <= code <= 599 else 400
         self._error(status, 'invalid_request')
 
-    def _reply(self, status, body, *, deadline=None, keep_alive=False):
-        raw = json.dumps(body, allow_nan=False, separators=(',', ':')).encode('utf-8')
+    def _reply_bytes(self, status, raw, *, deadline=None, keep_alive=False):
         should_keep_alive = keep_alive and not self.close_connection and status < 400
         try:
             if deadline is not None:
@@ -666,6 +675,10 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
             # A disconnected caller cannot receive a useful response. The
             # inference thread still reaches its finally block before ending.
             self.close_connection = True
+
+    def _reply(self, status, body, *, deadline=None, keep_alive=False):
+        raw = json.dumps(body, allow_nan=False, separators=(',', ':')).encode('utf-8')
+        self._reply_bytes(status, raw, deadline=deadline, keep_alive=keep_alive)
 
     def _error(self, status, code, param=None, *, deadline=None):
         self._reply(status, {
@@ -736,7 +749,7 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/health':
-            self._reply(200, self.server.metadata, keep_alive=True)
+            self._reply_bytes(200, self.server.health_body, keep_alive=True)
         else:
             self._error(404, 'not_found')
 
@@ -766,8 +779,12 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
             running = True
             if deadline <= time.monotonic():
                 raise RequestFailure(504, 'deadline_exceeded')
+            packed = encoding_format == 'base64'
             try:
-                vectors = encode_batch(self.server.model, texts)
+                try:
+                    vectors = encode_batch(self.server.model, texts, packed=packed)
+                except (AttributeError, ImportError) if packed else ():
+                    vectors = encode_batch(self.server.model, texts)
             except Exception:
                 self._error(503, 'encoding_failed', deadline=deadline)
                 return
@@ -835,6 +852,9 @@ class BoundedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._handler_slots = threading.BoundedSemaphore(max_handlers)
         self.model = model
         self.metadata = metadata
+        self.health_body = json.dumps(
+            metadata, allow_nan=False, separators=(',', ':'),
+        ).encode('utf-8')
         self.admission = threading.BoundedSemaphore(resolved_running + max_waiting)
         self.running = threading.Semaphore(resolved_running)
         super().__init__(server_address, handler_cls)
