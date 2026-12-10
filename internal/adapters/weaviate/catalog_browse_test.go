@@ -20,6 +20,49 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
+func TestCatalogReadinessPanicReleasesFlight(t *testing.T) {
+	key := catalogReadinessKey{
+		store: New("https://weaviate.test"), org: "panic-org",
+		corpusID: "panic-corpus", generationID: "panic-generation",
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	panicked := make(chan any, 1)
+	go func() {
+		defer func() { panicked <- recover() }()
+		_ = catalogReadinessReady(context.Background(), key, func() error {
+			close(started)
+			<-release
+			panic("catalog readiness probe panic")
+		})
+	}()
+	<-started
+	catalogReadiness.Lock()
+	flight := catalogReadiness.flights[key]
+	catalogReadiness.Unlock()
+	if flight == nil {
+		t.Fatal("readiness flight was not registered")
+	}
+	close(release)
+	if got := <-panicked; got == nil {
+		t.Fatal("probe panic did not propagate")
+	}
+	select {
+	case <-flight.done:
+	default:
+		t.Fatal("readiness flight was not closed after panic")
+	}
+	if !errors.Is(flight.err, retrieval.ErrUnavailable) {
+		t.Fatalf("flight err = %v, want ErrUnavailable", flight.err)
+	}
+	catalogReadiness.Lock()
+	_, exists := catalogReadiness.flights[key]
+	catalogReadiness.Unlock()
+	if exists {
+		t.Fatal("readiness flight map entry survived panic")
+	}
+}
+
 func TestCatalogBrowseKeyset(t *testing.T) {
 	rest, grpc := realTenantStores(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

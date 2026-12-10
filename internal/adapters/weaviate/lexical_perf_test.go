@@ -346,6 +346,97 @@ func TestUpdateLexicalTextCancellation(t *testing.T) {
 	}
 }
 
+// lexicalAliasRegressionTransport lets the first PATCH body finish reading
+// only after a second UpdateLexicalText call has built its own PATCH body.
+type lexicalAliasRegressionTransport struct {
+	collection   string
+	cancel       context.CancelFunc
+	firstDone    chan []byte
+	releaseFirst chan struct{}
+	releaseOnce  sync.Once
+	mu           sync.Mutex
+	patches      int
+}
+
+func (h *lexicalAliasRegressionTransport) release() {
+	h.releaseOnce.Do(func() { close(h.releaseFirst) })
+}
+
+func (h *lexicalAliasRegressionTransport) reply(status int, value any) (*http.Response, error) {
+	raw, _ := json.Marshal(value)
+	return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(raw)), Header: make(http.Header)}, nil
+}
+
+func (h *lexicalAliasRegressionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	switch {
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/schema/"):
+		return h.reply(http.StatusOK, map[string]any{"properties": []any{map[string]any{"name": lexicalProperty}}})
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/graphql":
+		rows := []any{map[string]any{"segmentId": "seg-1", lexicalProperty: "old", "_additional": map[string]any{"id": "obj-1"}}}
+		return h.reply(http.StatusOK, map[string]any{"data": map[string]any{"Get": map[string]any{h.collection: rows}}})
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/objects/"):
+		h.mu.Lock()
+		h.patches++
+		patch := h.patches
+		h.mu.Unlock()
+		if patch == 1 {
+			body := r.Body
+			started := make(chan struct{})
+			go func() {
+				first := make([]byte, 0, 1)
+				one := make([]byte, 1)
+				n, _ := body.Read(one)
+				first = append(first, one[:n]...)
+				close(started)
+				<-h.releaseFirst
+				rest, _ := io.ReadAll(body)
+				h.firstDone <- append(first, rest...)
+			}()
+			<-started
+			h.cancel()
+			return nil, r.Context().Err()
+		}
+		h.release()
+		return h.reply(http.StatusNoContent, nil)
+	default:
+		return h.reply(http.StatusNotFound, nil)
+	}
+}
+
+// A canceled PATCH may still be reading req.Body after UpdateLexicalText
+// returns. A subsequent request must not be able to overwrite those bytes.
+func TestUpdateLexicalTextCanceledPatchBodyStaysOwned(t *testing.T) {
+	const collection = InitialCollection
+	h := &lexicalAliasRegressionTransport{
+		collection: collection, firstDone: make(chan []byte, 1), releaseFirst: make(chan struct{}),
+	}
+	t.Cleanup(h.release)
+	store := New("https://weaviate.test")
+	store.Client.Transport = h
+	g := content.Generation{ID: "gen-1", Collection: collection, SpaceID: "space@1", SpacesProjected: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
+	first := []content.SegmentLexicalUpdate{{SegmentID: "seg-1", LexicalText: "first lexical payload"}}
+	if err := store.UpdateLexicalText(ctx, g, "org-1", "corpus-1", first); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled update err = %v, want context.Canceled", err)
+	}
+	second := []content.SegmentLexicalUpdate{{SegmentID: "seg-1", LexicalText: "second lexical payload with different bytes"}}
+	if err := store.UpdateLexicalText(context.Background(), g, "org-1", "corpus-1", second); err != nil {
+		t.Fatalf("second update: %v", err)
+	}
+	got := <-h.firstDone
+	want := appendLexicalPatchBody(nil, collection, "obj-1", first[0].LexicalText, tenantName("org-1", "corpus-1", g.ID))
+	if !bytes.Equal(got, want) {
+		t.Fatalf("in-flight PATCH body mutated:\n got %s\nwant %s", got, want)
+	}
+	h.mu.Lock()
+	patches := h.patches
+	h.mu.Unlock()
+	if patches != 2 {
+		t.Fatalf("PATCH calls = %d, want 2", patches)
+	}
+}
+
 // A panic inside a concurrent per-segment probe is recovered and surfaces as
 // ErrUnavailable instead of crashing the process.
 func TestUpdateLexicalTextProbePanicRecovered(t *testing.T) {
@@ -417,16 +508,15 @@ func BenchmarkLexical500mPerfPatchBody(b *testing.B) {
 			}
 		}
 	})
-	b.Run("pooled_preencoded", func(b *testing.B) {
+	b.Run("owned_preencoded", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			buf := lexicalPatchBodyPool.Get().(*bytes.Buffer)
-			buf.Grow(len(class) + len(objectID) + len(lexicalText) + len(tenant) + 96)
-			body := appendLexicalPatchBody(buf.AvailableBuffer(), class, objectID, lexicalText, tenant)
+			body := appendLexicalPatchBody(make([]byte, 0,
+				estimateLexicalPatchBodyLen(class, objectID, lexicalText, tenant)),
+				class, objectID, lexicalText, tenant)
 			if len(body) == 0 {
 				b.Fatal("empty body")
 			}
-			releaseLexicalPatchBody(buf)
 		}
 	})
 }
