@@ -77,29 +77,79 @@ type delegationKey struct {
 	expiry     time.Time
 }
 
+const (
+	delegationSkew            = 5 * time.Minute
+	delegationRefreshWindow   = 15 * time.Minute
+	delegationLifetime        = time.Hour
+	delegationFailureCooldown = 30 * time.Second
+)
+
 func (s *Store) signingCredential(ctx context.Context, expires time.Time) (*service.UserDelegationCredential, error) {
-	const skew = 5 * time.Minute
-	minExpiry := expires.Add(skew)
+	minExpiry := expires.Add(delegationSkew)
 	if cached := s.delegation.Load(); cached != nil && cached.expiry.After(minExpiry) {
+		if cached.expiry.Sub(s.now()) < delegationRefreshWindow {
+			s.refreshDelegationAsync()
+		}
 		return cached.credential, nil
 	}
+	return s.renewDelegation(ctx, expires, minExpiry)
+}
+
+func (s *Store) renewDelegation(ctx context.Context, expires, minExpiry time.Time) (*service.UserDelegationCredential, error) {
 	s.delegationMu.Lock()
 	defer s.delegationMu.Unlock()
 	// Another signer may have refreshed the key while we waited for the lock.
 	if cached := s.delegation.Load(); cached != nil && cached.expiry.After(minExpiry) {
 		return cached.credential, nil
 	}
-	now := time.Now().UTC()
-	keyExpiry := now.Add(time.Hour)
-	if later := expires.Add(2 * skew); later.After(keyExpiry) {
+	return s.fetchDelegationLocked(ctx, expires)
+}
+
+// refreshDelegationAsync serves the cached key immediately and renews it in
+// the background. Only one refresh may run at a time, failures cool down, and
+// Close waits for any refresh to exit.
+func (s *Store) refreshDelegationAsync() {
+	if s.now().UnixNano() < s.nextRefreshAfter.Load() {
+		return
+	}
+	if !s.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	s.refreshMu.Lock()
+	if s.closed {
+		s.refreshMu.Unlock()
+		s.refreshing.Store(false)
+		return
+	}
+	s.refreshWG.Add(1)
+	s.refreshMu.Unlock()
+	go func() {
+		defer s.refreshWG.Done()
+		defer s.refreshing.Store(false)
+		ctx, cancel := context.WithTimeout(s.lifecycle, requestTimeout)
+		defer cancel()
+		now := s.now()
+		if _, err := s.renewDelegation(ctx, now, now.Add(delegationRefreshWindow)); err != nil {
+			s.nextRefreshAfter.Store(s.now().Add(delegationFailureCooldown).UnixNano())
+		}
+	}()
+}
+
+func (s *Store) fetchDelegationLocked(ctx context.Context, expires time.Time) (*service.UserDelegationCredential, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := s.now().UTC()
+	keyExpiry := now.Add(delegationLifetime)
+	if later := expires.Add(2 * delegationSkew); later.After(keyExpiry) {
 		keyExpiry = later
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	s.recordCall(telemetry.OpDelegationKey)
-	credential, err := s.service.GetUserDelegationCredential(ctx, service.KeyInfo{
-		Start: ptr(now.Add(-skew).Format(sas.TimeFormat)), Expiry: ptr(keyExpiry.Format(sas.TimeFormat)),
-	}, nil)
+	credential, err := s.fetchDelegation(ctx, service.KeyInfo{
+		Start: ptr(now.Add(-delegationSkew).Format(sas.TimeFormat)), Expiry: ptr(keyExpiry.Format(sas.TimeFormat)),
+	})
 	if err != nil {
 		return nil, errors.New("Azure Blob user delegation key unavailable")
 	}
