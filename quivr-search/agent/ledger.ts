@@ -1,6 +1,7 @@
 // The Evidence Ledger: every passage the model may cite, with a handle the
 // server assigned. Handles, offsets and quotes come from what the engine
 // returned, never from the model: the model only names a handle.
+import { sliceCodePoints } from "./codepoints.ts";
 import type { CitationData } from "./contract.ts";
 
 export interface Evidence {
@@ -112,6 +113,6 @@ export function frameEvidence(e: Evidence, nonce: string, options: { locator?: b
     .join(", ");
   const guess = e.low_confidence ? " (supposition du moteur, pas une preuve)" : "";
   const locator = options.locator ? readLocator(e) : undefined;
-  const head = `[${e.handle}] ${defang(e.title).replace(/\s+/gu, " ").slice(0, 160)}${meta ? ` (${defang(meta)})` : ""}${guess}${locator ? ` · lecture : ${defang(locator)}` : ""}`;
+  const head = `[${e.handle}] ${sliceCodePoints(defang(e.title).replace(/\s+/gu, " "), 0, 160)}${meta ? ` (${defang(meta)})` : ""}${guess}${locator ? ` · lecture : ${defang(locator)}` : ""}`;
   return `${head}\n<quivr_evidence nonce="${nonce}">${defang(e.quote)}</quivr_evidence>`;
 }

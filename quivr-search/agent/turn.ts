@@ -55,6 +55,7 @@ const CAVEAT_MESSAGES: Record<CaveatKind, string> = {
   unsupported_removed: "Des affirmations sans citation vérifiée ont été retirées de la réponse.",
   media_withheld: "Des photos et leurs légendes n’ont pas été transmises au modèle.",
   budget_exhausted: "La recherche a atteint son budget : la réponse peut être incomplète.",
+  provider_filtered: "Le filtre de sécurité du fournisseur a refusé la demande. Ce n’est pas une panne passagère : elle n’a pas été relancée et aucun autre modèle n’a été sollicité.",
 };
 
 export const STEP_ERRORS = {

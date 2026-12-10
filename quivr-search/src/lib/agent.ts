@@ -88,7 +88,8 @@ export interface CaveatData {
     | "excluded_corpora"
     | "unverified_dropped"
     | "media_withheld"
-    | "budget_exhausted";
+    | "budget_exhausted"
+    | "provider_filtered";
   message: string;
   corpora?: string[];
   /** `excluded_corpora`: the fields those corpora lack; none means the agent may not read them. */

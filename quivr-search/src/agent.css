@@ -621,11 +621,13 @@
   color: var(--warning);
   font-weight: 600;
 }
-.agent-caveat[data-kind="abstention"] {
+.agent-caveat[data-kind="abstention"],
+.agent-caveat[data-kind="provider_filtered"] {
   border-color: color-mix(in srgb, var(--info) 35%, var(--border));
   background: color-mix(in srgb, var(--info) 8%, var(--surface));
 }
-.agent-caveat[data-kind="abstention"] strong {
+.agent-caveat[data-kind="abstention"] strong,
+.agent-caveat[data-kind="provider_filtered"] strong {
   color: var(--info);
 }
 
