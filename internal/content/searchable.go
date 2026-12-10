@@ -446,6 +446,33 @@ type LeadHydrator interface {
 	HydratesLeads() bool
 }
 
+// LeadPassage names the lead Segment of a hit that a LeadHydrator fenced:
+// the hit's Corpus, Generation and Version route a read of its projected copy.
+type LeadPassage struct {
+	CorpusID, GenerationID, VersionID, SegmentID string
+}
+
+// LeadPassageReader reads projected copies of lead passages and returns, at
+// each request's index, the text it found. A copy grants nothing: a
+// LeadHydrator uses it only when it has the lead's fenced canonical digest
+// (VerifiesPassage), and reads the canonical lead for any copy that is
+// absent, does not match, or when the reader fails.
+type LeadPassageReader func(context.Context, []LeadPassage) (map[int]string, error)
+
+type leadPassagesKey struct{}
+
+// WithLeadPassages lets a LeadHydrator called with ctx try read before it
+// reads leads from canonical storage.
+func WithLeadPassages(ctx context.Context, read LeadPassageReader) context.Context {
+	return context.WithValue(ctx, leadPassagesKey{}, read)
+}
+
+// LeadPassagesFrom returns the reader WithLeadPassages set, or nil.
+func LeadPassagesFrom(ctx context.Context) LeadPassageReader {
+	read, _ := ctx.Value(leadPassagesKey{}).(LeadPassageReader)
+	return read
+}
+
 // StreamingHydrator is a BaselineRepository that looks a batch up in parts
 // and reports each part as soon as it completes, so Service.Hydrate starts
 // reading the part's uncached blobs while the other parts are still looked

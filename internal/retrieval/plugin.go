@@ -1758,6 +1758,16 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	if len(batch) == 0 {
 		return out, nil
 	}
+	if inlineLeads && slices.ContainsFunc(batch, func(f content.Candidate) bool { return f.IncludeLead }) {
+		if leads, ok := sv.s.Projection.(LeadPassageProjection); ok {
+			// Lead copies are read only within this search's routes and
+			// used only when they match their canonical digests.
+			routes, org := sv.routes, sv.scope.Organization
+			ctx = content.WithLeadPassages(ctx, func(ctx context.Context, requests []content.LeadPassage) (map[int]string, error) {
+				return leads.ReadLeadPassages(ctx, routes, org, requests)
+			})
+		}
+	}
 	var hydrated map[int]content.Hydrated
 	err := guard(ctx, "content.hydrate", func() (err error) {
 		hydrated, err = sv.s.Content.Hydrate(ctx, sv.scope, batch)

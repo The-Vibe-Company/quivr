@@ -2,6 +2,7 @@ package retrieval_test
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -191,5 +192,74 @@ func TestInlineLeadReuseAcrossRounds(t *testing.T) {
 				t.Fatalf("inline lead requests %d, locator calls %d, want %d and 0", got, base.leadCalls, 2*tc.wantLeadRequests)
 			}
 		})
+	}
+}
+
+// leadCopyProjection is a LeadPassageProjection recording what it was asked.
+type leadCopyProjection struct {
+	*spaceProjection
+	routes []retrieval.Route
+	org    string
+	leads  []content.LeadPassage
+}
+
+func (p *leadCopyProjection) ReadLeadPassages(_ context.Context, routes []retrieval.Route, org string, leads []content.LeadPassage) (map[int]string, error) {
+	p.routes, p.org, p.leads = routes, org, leads
+	return map[int]string{0: richLeadText}, nil
+}
+
+// leadCopyBaseline asks the lead copy reader its lookup receives, if any.
+type leadCopyBaseline struct {
+	*inlineLeadBaseline
+	readers int
+	copies  map[int]string
+}
+
+func (b *leadCopyBaseline) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	if read := content.LeadPassagesFrom(ctx); read != nil {
+		b.readers++
+		var err error
+		if b.copies, err = read(ctx, []content.LeadPassage{{CorpusID: "corpus", GenerationID: "gen-rich", VersionID: "v", SegmentID: "seg-lead"}}); err != nil {
+			return nil, err
+		}
+	}
+	return b.inlineLeadBaseline.Hydrate(ctx, scope, cs)
+}
+
+// A search asking for leads lets its LeadHydrator read projected lead
+// copies, only within the search's own routes and Organization.
+func TestInlineLeadsReadProjectedCopiesWithinRoutes(t *testing.T) {
+	gen := content.Generation{ID: "gen-rich", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "core.ingest.e5-small@1"}
+	for _, includeLead := range []bool{true, false} {
+		proj := &leadCopyProjection{spaceProjection: &spaceProjection{bySpace: map[string][]content.Candidate{"": {
+			{SegmentID: "seg-deep", GenerationID: gen.ID, Score: 0.9},
+		}}}}
+		base := &leadCopyBaseline{inlineLeadBaseline: &inlineLeadBaseline{richBaseline: &richBaseline{}}}
+		ranker := &richRanker{id: "example.rich", apiRange: ">=0.21.0 <0.22.0", includeLead: includeLead}
+		svc := retrieval.Service{Routing: spaceRouting{"corpus": gen}, Projection: retrieval.MetadataProjection{Projection: proj}, Ranker: ranker,
+			Content: content.Service{Baseline: base, Blobs: richBlobs{}}}
+		if _, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5}); err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		if !includeLead {
+			if base.readers != 0 || proj.leads != nil {
+				t.Fatalf("lead copies read without include_lead: %d readers, %+v", base.readers, proj.leads)
+			}
+			continue
+		}
+		wantRoutes := []retrieval.Route{{CorpusID: "corpus", Generation: gen}}
+		if base.readers == 0 || proj.org != searchScope.Organization || !reflect.DeepEqual(proj.routes, wantRoutes) ||
+			len(proj.leads) != 1 || proj.leads[0].SegmentID != "seg-lead" || base.copies[0] != richLeadText {
+			t.Fatalf("readers %d, org %q, routes %+v, leads %+v, copies %v", base.readers, proj.org, proj.routes, proj.leads, base.copies)
+		}
+	}
+}
+
+// A projection without lead copies leaves every lead to canonical storage.
+func TestMetadataProjectionWithoutLeadCopies(t *testing.T) {
+	got, err := retrieval.MetadataProjection{Projection: &spaceProjection{}}.ReadLeadPassages(context.Background(), nil, "org",
+		[]content.LeadPassage{{SegmentID: "seg-lead"}})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("lead copies = %v, %v; want none", got, err)
 	}
 }

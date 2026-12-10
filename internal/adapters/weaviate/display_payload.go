@@ -7,9 +7,11 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -575,6 +577,62 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 		}
 		copyDisplayLeads(candidates, rows)
 	}
+}
+
+var _ retrieval.LeadPassageProjection = (*Store)(nil)
+
+// ReadLeadPassages reads the passage copies of leads with one batched display
+// read per route. Each lead names its Version, so a sharded generation reads
+// only the sub-tenants holding those Versions. A lead outside routes, or whose
+// read fails, is simply absent: hydration then reads the canonical lead.
+func (s *Store) ReadLeadPassages(ctx context.Context, routes []retrieval.Route, org string, leads []content.LeadPassage) (map[int]string, error) {
+	byRoute := make(map[int][]int)
+	for i, l := range leads {
+		if l.SegmentID == "" || l.VersionID == "" || l.GenerationID == "" {
+			continue
+		}
+		if at := slices.IndexFunc(routes, func(r retrieval.Route) bool {
+			return r.CorpusID == l.CorpusID && r.Generation.ID == l.GenerationID
+		}); at >= 0 {
+			byRoute[at] = append(byRoute[at], i)
+		}
+	}
+	out := make(map[int]string, len(leads))
+	if len(byRoute) == 0 {
+		return out, nil
+	}
+	if slices.ContainsFunc(routes, func(r retrieval.Route) bool { return generationShardCount(r.Generation) > 1 }) {
+		ctx = withShardSlots(ctx)
+	}
+	var mu sync.Mutex
+	var group errgroup.Group
+	group.SetLimit(maxTenantSearches)
+	for at, members := range byRoute {
+		route := routes[at]
+		goRecover(ctx, &group, "read_lead_passages", func() error {
+			rctx, err := withShardFanout(ctx, route.Generation, org, route.CorpusID)
+			if err != nil {
+				return err
+			}
+			ids := make([]displayRowID, len(members))
+			for j, i := range members {
+				ids[j] = displayRowID{candidateID{route.Generation.ID, leads[i].SegmentID}, leads[i].VersionID}
+			}
+			rows := make(map[displayRowID]itemRow, len(ids))
+			s.readDisplayRows(rctx, route.Generation.Collection, org, ids, nil, rows)
+			mu.Lock()
+			defer mu.Unlock()
+			for j, i := range members {
+				if text := rows[ids[j]].Text; text != "" {
+					out[i] = text
+				}
+			}
+			return nil
+		})
+	}
+	// Copies are best-effort: a failed route only leaves its leads absent.
+	_ = group.Wait()
+	return out, nil
 }
 
 const maxInlineSparseVersions = 64

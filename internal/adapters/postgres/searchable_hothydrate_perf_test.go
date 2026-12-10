@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -576,6 +577,81 @@ func TestHotHydrateScalePerfCanonicalParity(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("IncludeLead parity mismatch:\ngot:  %+v\nwant: %+v", got, want)
 		}
+	})
+
+	// B2. The deep path: a verified passage whose display copy has no lead
+	// reads its lead's projected copy instead of the canonical Blob. Only a
+	// copy with the fenced lead digest is used; any other copy, a missing
+	// one or a failed read leaves the canonical read, with exact parity.
+	t.Run("projected lead copy replaces the canonical lead read", func(t *testing.T) {
+		cs := []content.Candidate{
+			{SegmentID: leadSegs[1].ID, VersionID: leadVerID, GenerationID: genID, Text: leadSegs[1].Text, IncludeLead: true},
+		}
+		want := map[int]content.Hydrated{0: canonicalWant[3]}
+		if want[0].Lead == nil || want[0].Lead.SegmentID != leadSegs[0].ID || want[0].Lead.Text != leadSegs[0].Text {
+			t.Fatalf("canonical lead = %+v, want the packed lead segment", want[0].Lead)
+		}
+		wantRequest := []content.LeadPassage{{CorpusID: c.ID, GenerationID: genID, VersionID: leadVerID, SegmentID: leadSegs[0].ID}}
+		for _, tc := range []struct {
+			name      string
+			texts     map[int]string
+			err       error
+			canonical bool
+		}{
+			{name: "matching copy", texts: map[int]string{0: leadSegs[0].Text}},
+			{name: "tampered copy", texts: map[int]string{0: leadSegs[0].Text + " forged"}, canonical: true},
+			{name: "truncated copy", texts: map[int]string{0: string([]rune(leadSegs[0].Text)[:utf8.RuneCountInString(leadSegs[0].Text)-1])}, canonical: true},
+			{name: "missing copy", texts: map[int]string{}, canonical: true},
+			{name: "failed read", texts: map[int]string{0: leadSegs[0].Text}, err: errors.New("projection unavailable"), canonical: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				leadCtx := content.WithLeadPassages(readerCtx, func(_ context.Context, requests []content.LeadPassage) (map[int]string, error) {
+					calls.Add(1)
+					if !reflect.DeepEqual(requests, wantRequest) {
+						t.Errorf("lead requests = %+v, want %+v", requests, wantRequest)
+					}
+					return tc.texts, tc.err
+				})
+				tracer.reset()
+				blobs.gets.Store(0)
+				got, err := readService.Hydrate(leadCtx, scope, cs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("lead parity mismatch:\ngot:  %+v\nwant: %+v", got, want)
+				}
+				if calls.Load() != 1 {
+					t.Fatalf("lead reader called %d times, want 1", calls.Load())
+				}
+				queries, gets := tracer.queries.Load(), blobs.gets.Load()
+				if !tc.canonical && (queries != 1 || gets != 0) {
+					t.Fatalf("used %d PG queries and %d blob GETs, want 1 and 0", queries, gets)
+				}
+				if tc.canonical && (queries < 2 || gets == 0) {
+					t.Fatalf("used %d PG queries and %d blob GETs, want the canonical lead read", queries, gets)
+				}
+			})
+		}
+		// The opening passage is its own lead: nothing to read.
+		t.Run("opening passage", func(t *testing.T) {
+			leadCtx := content.WithLeadPassages(readerCtx, func(context.Context, []content.LeadPassage) (map[int]string, error) {
+				t.Error("lead reader called for the opening passage")
+				return nil, nil
+			})
+			tracer.reset()
+			blobs.gets.Store(0)
+			got, err := readService.Hydrate(leadCtx, scope, []content.Candidate{
+				{SegmentID: leadSegs[0].ID, VersionID: leadVerID, GenerationID: genID, Text: leadSegs[0].Text, IncludeLead: true},
+			})
+			if err != nil || !reflect.DeepEqual(got, map[int]content.Hydrated{0: canonicalWant[1]}) {
+				t.Fatalf("opening passage = %+v, %v; want %+v", got, err, canonicalWant[1])
+			}
+			if tracer.queries.Load() != 1 || blobs.gets.Load() != 0 {
+				t.Fatalf("used %d PG queries and %d blob GETs, want 1 and 0", tracer.queries.Load(), blobs.gets.Load())
+			}
+		})
 	})
 
 	// C. Tampered c.Text without DisplayPayload must fail SHA-256 and fall back cleanly to canonical.
