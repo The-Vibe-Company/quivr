@@ -5,6 +5,7 @@
 //
 // The engine already searches only text and audio (`filter.modalities`), so this
 // is the second fence: it drops what a hit or a Part still shows as media.
+import { sliceCodePoints } from "./codepoints.ts";
 import { asArray, asObject, asString, type Json } from "./util.ts";
 
 /** The modalities every search of the agent is fenced to, whatever the model asks. */
@@ -107,7 +108,7 @@ export function modelMetadata(meta: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   for (const key of MODEL_METADATA) {
     const value = source[key];
-    if (typeof value === "string" && value) out[key] = value.slice(0, 200);
+    if (typeof value === "string" && value) out[key] = sliceCodePoints(value, 0, 200);
   }
   return out;
 }
