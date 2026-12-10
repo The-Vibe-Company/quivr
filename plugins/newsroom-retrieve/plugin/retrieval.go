@@ -1165,8 +1165,8 @@ func fuseAndScore(
 		coverage := titleLeadCoverage(bundles, aspects, cfg.LeadChars)
 		for i, b := range bundles {
 			bonusScale := 1.0
-			if photoScope && !b.HasDense && lexicalScaleAt(candLexScales, i) < 1.0 {
-				bonusScale = lexicalScaleAt(candLexScales, i)
+			if candLexScales != nil && !b.HasDense && candLexScales[i] < 1.0 {
+				bonusScale = candLexScales[i]
 			}
 			b.FinalScore += bonusScale * cfg.TitleLeadWeight * coverage[i]
 		}
@@ -1229,8 +1229,8 @@ func fuseAndScore(
 			for i, b := range bundles {
 				if len(metaSets[i]) > 0 {
 					bonusScale := 1.0
-					if photoScope && !b.HasDense && lexicalScaleAt(candLexScales, i) < 1.0 {
-						bonusScale = lexicalScaleAt(candLexScales, i)
+					if candLexScales != nil && !b.HasDense && candLexScales[i] < 1.0 {
+						bonusScale = candLexScales[i]
 					}
 					b.FinalScore += bonusScale * cfg.MetadataOverlapWeight * scoreAspectCoverage(aspects, idfs, metaSets[i])
 				}

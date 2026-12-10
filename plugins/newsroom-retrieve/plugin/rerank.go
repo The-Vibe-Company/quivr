@@ -200,40 +200,12 @@ func shardedRequests(parallel, n int) int {
 
 var rerankResponseBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
-// rerankRequestBody streams a request payload that the caller owns. The bytes
-// are never returned to a pool: net/http may read the body asynchronously and
-// replay it, so a pooled buffer could be reused before the transport is done.
-// Implementing io.ReadCloser also avoids net/http wrapping the reader.
-type rerankRequestBody struct {
-	remaining []byte
-}
-
-func newRerankRequestBody(body []byte) *rerankRequestBody {
-	return &rerankRequestBody{remaining: body}
-}
-
-func (b *rerankRequestBody) Read(p []byte) (int, error) {
-	if len(b.remaining) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, b.remaining)
-	b.remaining = b.remaining[n:]
-	return n, nil
-}
-
-func (b *rerankRequestBody) Close() error { return nil }
-
 func (r retriever) callRerankerScores(ctx context.Context, cfg configuration, query string, docs []string) (rerankScores, error) {
 	body := marshalRerankRequest(cfg, query, docs)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.RerankEndpoint, newRerankRequestBody(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.RerankEndpoint, bytes.NewReader(body))
 	if err != nil {
 		return rerankScores{}, errors.New("could not construct reranker request")
 	}
-	// An owned body is not one of net/http's zero-copy types, so set the exact
-	// length and a replay callback explicitly. A known length keeps the
-	// keep-alive connection out of chunked transfer mode.
-	req.ContentLength = int64(len(body))
-	req.GetBody = func() (io.ReadCloser, error) { return newRerankRequestBody(body), nil }
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if r.apiKey != "" {
