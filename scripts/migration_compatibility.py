@@ -5,6 +5,7 @@ The previous checkout supplies its own harness/configuration/plugins. The
 candidate supplies only the migrate binary. No release/image workflow is used.
 """
 import argparse
+from functools import partial
 import json
 import os
 import pathlib
@@ -130,11 +131,14 @@ def exercise(args):
     stack = local.Stack('quivr-compat-'+uuid.uuid4().hex[:10])
     stack.verifying = True
     try:
-        if not hasattr(stack, 'pull_dependencies'):
-            # The base harness may predate retryable pulls. Use the candidate
-            # helper without shadowing the base's ci_fetch import.
-            fetch = runpy.run_path(str(ROOT / 'scripts' / 'ci_fetch.py'))
-            fetch['pull_compose'](stack.compose)
+        # Use the candidate's pull policy even when the base has its own
+        # ci_fetch module. Keep the base's service selection and startup.
+        fetch = runpy.run_path(str(ROOT / 'scripts' / 'ci_fetch.py'))
+        pull_dependencies = partial(fetch['pull_compose'], stack.compose)
+        if hasattr(stack, 'pull_dependencies'):
+            stack.pull_dependencies = pull_dependencies
+        else:
+            pull_dependencies()
         stack.up()
         # Apply candidate expansion while the prior API and worker are live.
         migrate_env = stack.engine_environment('config.json') if hasattr(stack, 'engine_environment') else {**os.environ, 'QUIVR_CONFIG': str(stack.directory / 'config.json')}

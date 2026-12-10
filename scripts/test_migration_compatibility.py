@@ -92,11 +92,11 @@ class MigrationCompatibilityTests(unittest.TestCase):
                         return subprocess.CompletedProcess(args, 0, '')
 
             class PullingStack(FakeStack):
-                def pull_dependencies(self):
-                    self.compose('pull', '--base-pull')
+                def pull_dependencies(self, *services):
+                    self.compose('pull', *services)
 
                 def up(self):
-                    self.pull_dependencies()
+                    self.pull_dependencies('seaweed')
                     super().up()
 
             fake_local = types.SimpleNamespace(Stack=PullingStack if base_pulls else FakeStack)
@@ -148,9 +148,12 @@ class MigrationCompatibilityTests(unittest.TestCase):
             ('up',),
         ])
 
-    def test_base_with_native_prepull_starts_without_candidate_prepull(self):
+    def test_native_prepull_uses_candidate_policy_and_base_service_selection(self):
         events, _, _ = self._run_exercise(inline_keys=False, base_pulls=True)
-        self.assertEqual(events[:2], [('compose', 'pull', '--base-pull'), ('up',)])
+        self.assertEqual(events[:2], [
+            ('compose', 'pull', '--policy', 'missing', '--include-deps', 'seaweed'),
+            ('up',),
+        ])
 
     def test_teardown_preserves_logs_and_runs_compose_down_when_stop_processes_times_out(self):
         events, copied_logs, _ = self._run_exercise(inline_keys=False, fail_down_timeout=True)

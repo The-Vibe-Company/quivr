@@ -23,6 +23,7 @@ NETWORK = re.compile(
     r'ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|connection (?:reset|timed out|refused)'
     r'|temporary failure in name resolution|TLS handshake timeout'
     r'|(?:Get|Post|Head) "?https?://[^\n]+(?:unexpected EOF|i/o timeout)'
+    r'|unable to decode token response: context deadline exceeded\b'
     r'|HTTP(?:Error:\s*|/\S*\s+| error\s+)(?:408|429|500|502|503|504)\b'
     r'|408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway'
     r'|503 Service Unavailable|504 Gateway Timeout'

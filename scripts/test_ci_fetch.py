@@ -61,6 +61,11 @@ class Fetch(unittest.TestCase):
             ('You have reached your pull rate limit', True),
             ('error pulling image configuration: download failed after attempts=6', True),
             ('Get "https://example.invalid/v2/": TLS handshake timeout', True),
+            ('Error response from daemon: Get "https://registry-1.docker.io/v2/chrislusf/seaweedfs/manifests/'
+             'sha256:fc9f76fa993ad69966ffeb2f65d0318fcae39c6f8e20cf68ef7b3a5cb97769e5": '
+             'unable to decode token response: context deadline exceeded '
+             '(Client.Timeout or context cancellation while reading body)', True),
+            ('unable to decode token response: invalid character in JSON', False),
             ('error pulling image configuration: checksum mismatch', False),
             ('error pulling image configuration: unsupported schema version', False),
             ('error pulling image configuration: x509: certificate signed by unknown authority', False),
