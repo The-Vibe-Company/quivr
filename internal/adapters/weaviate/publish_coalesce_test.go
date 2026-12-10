@@ -411,7 +411,8 @@ func richGeneration() content.Generation {
 		Spaces: []content.GenerationSpace{
 			{ID: "text", Metric: "cosine", Role: content.SpaceServed, OwnerPluginID: "plugin",
 				Index: &content.VectorIndex{Quantization: "rq8", RescoreLimit: -1, EF: 64, DynamicEFMin: 8,
-					DynamicEFMax: 128, DynamicEFFactor: 4, InitialRescoreLimit: 10}},
+					DynamicEFMax: 128, DynamicEFFactor: 4, InitialRescoreLimit: 10,
+					MaxConnections: 16, EFConstruction: 96, FlatSearchCutoff: 20000, VectorCacheMaxObjects: 1 << 20}},
 			{ID: "image", Metric: "dot"},
 		},
 		SpacesProjected:  true,

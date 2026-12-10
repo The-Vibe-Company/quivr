@@ -146,7 +146,7 @@ func BenchmarkRQ4PathSeer(b *testing.B) {
 			}
 		})
 		index := &content.VectorIndex{Quantization: quantization, RescoreLimit: 20, EF: 100}
-		vector := vectorConfig("cosine", index, filterAcorn)
+		vector := vectorConfig("cosine", index, filterAcorn, false)
 		vector["vectorIndexConfig"].(map[string]any)["flatSearchCutoff"] = 0 // Force HNSW at every selectivity.
 		call(http.MethodPost, "/v1/schema", map[string]any{
 			"class":        collection,

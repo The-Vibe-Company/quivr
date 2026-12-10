@@ -49,8 +49,8 @@ func TestFuseRouteRanksAddsRanksAndIgnoresScoreScales(t *testing.T) {
 }
 
 func TestTenantFanoutCancelsInFlightQueries(t *testing.T) {
-	started := make(chan struct{}, 16)
-	finished := make(chan struct{}, 16)
+	started := make(chan struct{}, maxTenantSearches)
+	finished := make(chan struct{}, maxTenantSearches)
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -70,7 +70,7 @@ func TestTenantFanoutCancelsInFlightQueries(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	routes := make([]retrieval.Route, 16)
+	routes := make([]retrieval.Route, maxTenantSearches)
 	for i := range routes {
 		routes[i] = retrieval.Route{CorpusID: fmt.Sprint(i), Generation: content.Generation{ID: "default", Collection: InitialCollection}}
 	}

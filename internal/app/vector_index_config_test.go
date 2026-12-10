@@ -46,6 +46,15 @@ func TestVectorIndexConfiguration(t *testing.T) {
 		{`{"vector_index":{"ef":-2}}`, content.VectorIndex{}, false},
 		{`{"vector_index":{"ef":4097}}`, content.VectorIndex{}, false},
 		{`{"vector_index":{"spaces":{"another.space":{"ef":5000}}}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"quantization":"rq-1","max_connections":16,"ef_construction":96,"flat_search_cutoff":15000,"vector_cache_max_objects":3000000000}}`, content.VectorIndex{Quantization: "rq-1", MaxConnections: 16, EFConstruction: 96, FlatSearchCutoff: 15000, VectorCacheMaxObjects: 3_000_000_000}, true},
+		{`{"vector_index":{"max_connections":16,"spaces":{"quivr.e5_small":{"max_connections":0,"ef_construction":64}}}}`, content.VectorIndex{Quantization: "rq-8", RescoreLimit: -1, EFConstruction: 64}, true},
+		{`{"vector_index":{"max_connections":3}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"max_connections":257}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"ef_construction":3}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"ef_construction":4097}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"flat_search_cutoff":-1}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"flat_search_cutoff":100000001}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"spaces":{"another.space":{"vector_cache_max_objects":-1}}}}`, content.VectorIndex{}, false},
 	} {
 		var cfg Config
 		if err := json.Unmarshal([]byte(tc.input), &cfg); err != nil {
@@ -67,21 +76,21 @@ func TestVectorIndexConfiguration(t *testing.T) {
 
 func TestVectorIndexRuntimeAndProjectionSettings(t *testing.T) {
 	var cfg Config
-	const settings = `{"vector_index":{"rescore_limit":0,"spaces":{"example.space":{"rescore_limit":128},"example.space@2":{"rescore_limit":64,"dynamic_ef_factor":6},"quivr.e5_small":{"rescore_limit":256,"dynamic_ef_max":300}}}}`
+	const settings = `{"vector_index":{"rescore_limit":0,"spaces":{"example.space":{"rescore_limit":128},"example.space@2":{"rescore_limit":64,"dynamic_ef_factor":6},"quivr.e5_small":{"rescore_limit":256,"dynamic_ef_max":300,"max_connections":24,"vector_cache_max_objects":1000000}}}}`
 	if err := json.Unmarshal([]byte(settings), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]content.VectorIndex{
 		"example.space@1": {Quantization: "rq-8", RescoreLimit: 128},
 		"example.space@2": {Quantization: "rq-8", RescoreLimit: 64, DynamicEFFactor: 6},
-		BuiltinSpace().ID: {Quantization: "rq-8", RescoreLimit: 256, DynamicEFMax: 300},
+		BuiltinSpace().ID: {Quantization: "rq-8", RescoreLimit: 256, DynamicEFMax: 300, MaxConnections: 24, VectorCacheMaxObjects: 1_000_000},
 	} {
 		if got := cfg.VectorIndex.forKey(key); got != want {
 			t.Errorf("runtime index for %q = %+v, want %+v", key, got, want)
 		}
 	}
 	registered := cfg.projectionSpaces(nil)
-	want := content.VectorIndex{Quantization: "rq-8", InitialRescoreLimit: 256}
+	want := content.VectorIndex{Quantization: "rq-8", InitialRescoreLimit: 256, MaxConnections: 24, VectorCacheMaxObjects: 1_000_000}
 	if len(registered) != 1 || registered[0].Index == nil || *registered[0].Index != want {
 		t.Fatalf("registered %+v, want recorded index %+v", registered, want)
 	}

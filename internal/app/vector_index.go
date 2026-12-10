@@ -17,6 +17,8 @@ import (
 // "none" has nothing to rescore. A limit of -1 rescores the whole shortlist.
 // Zero disables RQ-8 and RQ-4 rescoring or uses the RQ-1 default. EF of -1 selects
 // dynamic ef. Zero uses Weaviate's default for EF and the dynamic ef settings.
+// MaxConnections, EFConstruction, FlatSearchCutoff, and VectorCacheMaxObjects
+// shape newly created graphs only; zero or omitted keeps the index default.
 type VectorIndexSetting struct {
 	Quantization    string `json:"quantization,omitempty"`
 	RescoreLimit    *int   `json:"rescore_limit,omitempty"`
@@ -24,6 +26,11 @@ type VectorIndexSetting struct {
 	DynamicEFMin    *int   `json:"dynamic_ef_min,omitempty"`
 	DynamicEFMax    *int   `json:"dynamic_ef_max,omitempty"`
 	DynamicEFFactor *int   `json:"dynamic_ef_factor,omitempty"`
+
+	MaxConnections        *int `json:"max_connections,omitempty"`
+	EFConstruction        *int `json:"ef_construction,omitempty"`
+	FlatSearchCutoff      *int `json:"flat_search_cutoff,omitempty"`
+	VectorCacheMaxObjects *int `json:"vector_cache_max_objects,omitempty"`
 }
 
 // VectorIndexConfig is the deployment's vector index setting, rq-8 when
@@ -59,6 +66,18 @@ func (c VectorIndexConfig) For(key, id string) content.VectorIndex {
 		if setting.DynamicEFFactor != nil {
 			out.DynamicEFFactor = *setting.DynamicEFFactor
 		}
+		if setting.MaxConnections != nil {
+			out.MaxConnections = *setting.MaxConnections
+		}
+		if setting.EFConstruction != nil {
+			out.EFConstruction = *setting.EFConstruction
+		}
+		if setting.FlatSearchCutoff != nil {
+			out.FlatSearchCutoff = *setting.FlatSearchCutoff
+		}
+		if setting.VectorCacheMaxObjects != nil {
+			out.VectorCacheMaxObjects = *setting.VectorCacheMaxObjects
+		}
 	}
 	if override.Quantization == content.QuantizationNone && override.RescoreLimit == nil {
 		rescore = nil
@@ -79,8 +98,9 @@ func (c VectorIndexConfig) forKey(key string) content.VectorIndex {
 	return c.For(key, id)
 }
 
-// projectionSpaces records a new graph's index format and fallback rescore
-// limit. The deployment separately supplies query controls to Weaviate.
+// projectionSpaces records a new graph's index format, HNSW build settings,
+// and fallback rescore limit. The deployment separately supplies query
+// controls to Weaviate.
 func (cfg Config) projectionSpaces(pins *plugins.PinSet) []content.RegisteredSpace {
 	spaces := cfg.DeploymentSpaces(pins)
 	for i := range spaces {

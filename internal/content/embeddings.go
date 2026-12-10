@@ -60,6 +60,16 @@ const (
 // MaxVectorIndexEF bounds HNSW query-time ef and its dynamic settings.
 const MaxVectorIndexEF = 4096
 
+// Bounds of the HNSW build settings a deployment may record. Zero keeps the
+// index default for each.
+const (
+	MinVectorIndexMaxConnections = 4
+	MaxVectorIndexMaxConnections = 256
+	MinVectorIndexEFConstruction = 4
+	MaxVectorIndexEFConstruction = MaxVectorIndexEF
+	MaxVectorIndexFlatCutoff     = 100_000_000
+)
+
 // These defaults match the HNSW query settings in Weaviate.
 const (
 	DefaultDynamicEFMin    = 100
@@ -75,6 +85,11 @@ const (
 // the index default and -1 selects dynamic ef. DynamicEFMin, DynamicEFMax,
 // and DynamicEFFactor configure how Weaviate derives ef from the query limit.
 // Zero uses the index default for each dynamic setting.
+//
+// MaxConnections, EFConstruction, FlatSearchCutoff, and VectorCacheMaxObjects
+// shape a graph when it is created: they are recorded with a generation and
+// leave existing graphs and their named-vector identity unchanged. Zero keeps
+// the index default for each.
 type VectorIndex struct {
 	Quantization    string `json:"quantization"`
 	RescoreLimit    int    `json:"rescore_limit,omitempty"`
@@ -82,6 +97,15 @@ type VectorIndex struct {
 	DynamicEFMin    int    `json:"dynamic_ef_min,omitempty"`
 	DynamicEFMax    int    `json:"dynamic_ef_max,omitempty"`
 	DynamicEFFactor int    `json:"dynamic_ef_factor,omitempty"`
+	// MaxConnections is the HNSW graph degree, the main memory knob.
+	MaxConnections int `json:"max_connections,omitempty"`
+	// EFConstruction is the candidate list size while building the graph.
+	EFConstruction int `json:"ef_construction,omitempty"`
+	// FlatSearchCutoff is the filtered match count below which a query
+	// scans the matches instead of walking the graph.
+	FlatSearchCutoff int `json:"flat_search_cutoff,omitempty"`
+	// VectorCacheMaxObjects bounds the vectors the index caches in memory.
+	VectorCacheMaxObjects int `json:"vector_cache_max_objects,omitempty"`
 	// InitialRescoreLimit is the fallback for creating a graph after its
 	// deployment changes quantization. Older generations use RescoreLimit
 	// for that fallback and for their historical named-vector identity.
@@ -92,7 +116,7 @@ type VectorIndex struct {
 // full-precision rescoring.
 var DefaultVectorIndex = VectorIndex{Quantization: QuantizationRQ8, RescoreLimit: -1}
 
-// Validate checks quantization, rescoring, and HNSW query settings.
+// Validate checks quantization, rescoring, and HNSW query and build settings.
 func (x VectorIndex) Validate() error {
 	switch x.Quantization {
 	case QuantizationRQ8, QuantizationRQ4, QuantizationRQ1, QuantizationNone:
@@ -119,6 +143,18 @@ func (x VectorIndex) Validate() error {
 		if setting.value < 0 || setting.value > MaxVectorIndexEF {
 			return fmt.Errorf("%s must be 0 (default) or between 1 and %d", setting.key, MaxVectorIndexEF)
 		}
+	}
+	if x.MaxConnections != 0 && (x.MaxConnections < MinVectorIndexMaxConnections || x.MaxConnections > MaxVectorIndexMaxConnections) {
+		return fmt.Errorf("max_connections must be 0 (default) or between %d and %d", MinVectorIndexMaxConnections, MaxVectorIndexMaxConnections)
+	}
+	if x.EFConstruction != 0 && (x.EFConstruction < MinVectorIndexEFConstruction || x.EFConstruction > MaxVectorIndexEFConstruction) {
+		return fmt.Errorf("ef_construction must be 0 (default) or between %d and %d", MinVectorIndexEFConstruction, MaxVectorIndexEFConstruction)
+	}
+	if x.FlatSearchCutoff < 0 || x.FlatSearchCutoff > MaxVectorIndexFlatCutoff {
+		return fmt.Errorf("flat_search_cutoff must be 0 (default) or between 1 and %d", MaxVectorIndexFlatCutoff)
+	}
+	if x.VectorCacheMaxObjects < 0 {
+		return errors.New("vector_cache_max_objects must be 0 (default) or positive")
 	}
 	minEF, maxEF := x.DynamicEFMin, x.DynamicEFMax
 	if minEF == 0 {

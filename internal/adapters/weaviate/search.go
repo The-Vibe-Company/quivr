@@ -18,8 +18,8 @@ import (
 
 // maxTenantSearches bounds the tenant queries one search has in flight. It
 // matches the route cap of Search, so a multi-corpus search waits for its
-// slowest tenant instead of for rounds of them.
-const maxTenantSearches = 16
+// slowest tenant instead of for rounds of them. Callers may cap routes lower.
+const maxTenantSearches = 64
 
 // logRecoveredPanic records the panic type and stack without logging raw panic
 // values, which could contain tenant text, queries, or credentials.
