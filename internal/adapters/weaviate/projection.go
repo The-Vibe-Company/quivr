@@ -1067,7 +1067,10 @@ func (s *Store) anchorPropertyNames(g content.Generation) []string {
 	}
 	fields = append(fields, s.cachedDisplayFields(g.Collection)...)
 	if g.MetadataProjected {
-		for _, field := range corpus.FilterFields(g.Fields) {
+		if g.PersonsProjected {
+			fields = append(fields, personsCoverageProperty)
+		}
+		for _, field := range projectedMetadataFields(g) {
 			fields = append(fields, metadataPropertyFor(g, field))
 		}
 	}
@@ -1476,6 +1479,25 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				return err
 			}
 			if found {
+				if object.Properties[personsCoverageProperty] == true {
+					for _, key := range []string{personsCoverageProperty, personsProperty} {
+						want, expected := object.Properties[key]
+						if !expected {
+							continue
+						}
+						value := stored.Properties[key]
+						if value == nil {
+							// Preserve anchors published by an older writer and
+							// report the missing proof even for a Version with no persons.
+							delete(object.Properties, key)
+							if report := retrieval.IncompletePersonsReporter(ctx); report != nil {
+								report(object.Properties["versionId"].(string))
+							}
+						} else if !sameMetadata(value, want) {
+							return errors.New("immutable persons projection mismatch")
+						}
+					}
+				}
 				item := object.Properties[itemKind] == "item"
 				// Objects a previous binary wrote may lack properties added
 				// since; their immutable bytes stay as written.
@@ -1534,7 +1556,7 @@ func (s *Store) Publish(ctx context.Context, g content.Generation, org, corpusID
 	if s.publishes.coalesces(ctx) {
 		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection, shard: coalesceShard(g, v.ID)}
 		doc := retrieval.DocumentProjection{Namespace: namespace, Version: v, Segmentation: seg}
-		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: doc})
+		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: doc, incompletePersons: retrieval.IncompletePersonsReporter(ctx)})
 	}
 	return s.publishDirect(ctx, g, org, corpusID, namespace, v, seg)
 }
@@ -1623,8 +1645,11 @@ func (s *Store) ensurePublishSchema(ctx context.Context, g content.Generation, a
 func projectionMetadata(g content.Generation, v content.Version) map[string]any {
 	metadata := map[string]any{}
 	if g.MetadataProjected {
+		if g.PersonsProjected {
+			metadata[personsCoverageProperty] = true
+		}
 		values := content.ProjectionMetadata(v, g.Fields)
-		for _, f := range corpus.FilterFields(g.Fields) {
+		for _, f := range projectedMetadataFields(g) {
 			if value, ok := values[f.Name]; ok {
 				metadata[metadataPropertyFor(g, f)] = metadataValue(value, f.Type)
 			}
@@ -1838,7 +1863,7 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 		if len(missing) > 0 {
 			continue
 		}
-		if len(typed) > 0 && !r.Generation.MetadataProjected {
+		if len(typed) > 0 && (!r.Generation.MetadataProjected || !r.Generation.ProjectsFilter(corpus.FieldNames(q.Metadata)...)) {
 			return nil, retrieval.ErrMetadataFilterUnavailable
 		}
 		// An empty generation may be routed before its first publication.

@@ -133,31 +133,42 @@ func queueServingProjectionChunk(ctx context.Context, tx pgx.Tx, targets []servi
 		modelSelection   string
 	}
 
+	// Seek in primary-key order, then check exact identity and eligibility.
+	// With stale statistics, plain equality joins can scan an Organization's
+	// rows for each input or pair all its accepted revisions with each input.
 	rows, err := tx.Query(ctx, `WITH keys AS (
  SELECT idx,organization,version_id FROM unnest($1::int[],$2::text[],$3::text[]) k(idx,organization,version_id)
 ),
 active_epoch AS MATERIALIZED (
  SELECT epoch FROM routing_switch_state WHERE singleton
 )
-SELECT k.idx,vr.record_id,g.id,pr.plugin_id,pr.id,a.plan_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings,g.spaces,COALESCE(vsp.promoted_at::text,'')
+SELECT k.idx,v.record_id,g.id,pr.plugin_id,pr.id,a.plan_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings,g.spaces,COALESCE(vsp.promoted_at::text,'')
  FROM keys k
  JOIN LATERAL (
-  SELECT v.record_id,v.slot,v.baseline_ready,v.enrichment_error,`+routedGenerationSQL("r.organization", "r.corpus_id")+` AS generation_id
-  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
-  WHERE v.organization=k.organization AND v.id=k.version_id
+  SELECT v.organization,v.id,v.record_id,v.slot,v.baseline_ready,v.enrichment_error,v.quarantined
+  FROM record_versions v WHERE (v.organization,v.id)>=(k.organization,k.version_id)
+  ORDER BY v.organization,v.id LIMIT 1
+ ) v ON (v.organization,v.id)=(k.organization,k.version_id) AND NOT v.quarantined
+ JOIN LATERAL (
+  SELECT r.organization,r.id,r.corpus_id,r.desired_version_id,r.current_version_id,r.withdrawn
+  FROM records r WHERE (r.organization,r.id)>=(v.organization,v.record_id)
+  ORDER BY r.organization,r.id LIMIT 1
+ ) r ON (r.organization,r.id)=(v.organization,v.record_id)
     AND (r.desired_version_id=v.id OR r.current_version_id=v.id)
-    AND NOT v.quarantined AND NOT r.withdrawn
+    AND NOT r.withdrawn
     AND NOT COALESCE((SELECT true FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id),false)
-  OFFSET 0
- ) vr ON true
- JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(k.organization,vr.record_id,vr.slot)
- JOIN `+effectiveGenerationsSQL+` g ON g.id=vr.generation_id
+ JOIN LATERAL (
+  SELECT ar.organization,ar.record_id,ar.slot,ar.source_media_type FROM accepted_revisions ar
+  WHERE (ar.organization,ar.record_id,ar.slot)>=(v.organization,v.record_id,v.slot)
+  ORDER BY ar.organization,ar.record_id,ar.slot LIMIT 1
+ ) ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
+ JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("r.organization", "r.corpus_id")+`
  JOIN active_pipeline_plan a ON true
  JOIN plugin_registrations pr ON pr.plugin_id=COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')
  JOIN pipeline_plan_roles rr ON rr.plan_id=a.plan_id AND rr.registration_id=pr.id AND rr.role='ingestion:'||pr.plugin_id
  LEFT JOIN vector_space_promotions vsp ON vsp.owner_plugin_id=pr.plugin_id
- WHERE NOT vr.baseline_ready OR vr.enrichment_error=$4
-    OR EXISTS(SELECT FROM routing_coverage_gaps gap,active_epoch st WHERE gap.epoch=st.epoch AND gap.organization=k.organization AND gap.record_id=vr.record_id AND gap.version_id=k.version_id)
+ WHERE NOT v.baseline_ready OR v.enrichment_error=$4
+    OR EXISTS(SELECT FROM routing_coverage_gaps gap,active_epoch st WHERE gap.epoch=st.epoch AND gap.organization=v.organization AND gap.record_id=v.record_id AND gap.version_id=v.id)
  ORDER BY k.idx`, idxs, orgs, versionIDs, content.CodeRebuildRequired)
 	if err != nil {
 		return err

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
@@ -310,6 +312,11 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 	// Readiness and the count must share a snapshot: a concurrent publication
 	// can commit a row left unindexed while the managed indexes were building.
 	err := s.bounded(ctx, limit, limit, workMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
+		if q.UsesPersons() {
+			if err := requireCatalogPersons(ctx, tx, org, q.Records.FilterRoutes); err != nil {
+				return err
+			}
+		}
 		sql, args, indexed, err := planFacetRows(ctx, tx, s.Pool, org, q, below)
 		if err != nil {
 			return err
@@ -363,7 +370,9 @@ func boundedBeginQuery(txMS, stmtMS int64, workMem string, isolation pgx.TxIsoLe
 // predicate, or only whole UTC days of the single date field it counts.
 func snapshotScope(q content.FacetQuery) (dayRange, bool) {
 	var days dayRange
-	if len(q.SourceNamespaces) > 0 || q.Records.AcceptedAfter != nil || q.Records.AcceptedBefore != nil {
+	// A shared snapshot may have been built while a previous writer
+	// left a Version without person metadata.
+	if q.UsesPersons() || len(q.SourceNamespaces) > 0 || q.Records.AcceptedAfter != nil || q.Records.AcceptedBefore != nil {
 		return days, false
 	}
 	for i, route := range q.Records.FilterRoutes {
@@ -978,7 +987,9 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 		_, err := s.Pool.Exec(cleanup, `UPDATE facet_snapshots SET refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$3`, org, corpusID, leaseUntil)
 		return err
 	}
-	fields := append([]content.FacetField(nil), declared...)
+	fields := slices.DeleteFunc(slices.Clone(declared), func(f content.FacetField) bool {
+		return f.Field == corpus.PersonsField
+	})
 	for i := range fields {
 		fields[i].Limit, fields[i].Interval = facetSnapshotValues, ""
 		if fields[i].Type == "datetime" {

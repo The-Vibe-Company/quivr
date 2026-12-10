@@ -20,6 +20,15 @@ import { loadRecord, peekRecord, peekVersion, rememberVersion } from "../../lib/
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
+import { highlightRange } from "../../lib/agent";
+
+/** A passage to mark in a Part's text, by Unicode code points, else by its words. */
+export interface RecordHighlight {
+  partKey?: string;
+  start?: number;
+  end?: number;
+  quote?: string;
+}
 
 const fullText = (version: VersionDetail) => {
   const { title, captions, texts } = textsOf(version);
@@ -36,17 +45,26 @@ export function RecordPage({
   expectedVersion,
   onBack,
   onUnauthorized,
+  version: cited,
+  highlight,
 }: {
   id: string;
   expectedVersion?: string;
   onBack: () => void;
   onUnauthorized: () => void;
+  /**
+   * The Version to show first, read by its own id: a citation's, which a
+   * newer Version of the document must not replace.
+   */
+  version?: string;
+  /** A cited passage in that Version, marked and scrolled to once its text shows. */
+  highlight?: RecordHighlight;
 }) {
   const [detail, setDetail] = useState(() => peekRecord(id, expectedVersion));
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   // The Version shown, and the ones read to compare, by id.
-  const [shown, setShown] = useState<string | null>(detail?.version?.version_id || null);
+  const [shown, setShown] = useState<string | null>(cited || detail?.version?.version_id || null);
   const [read, setRead] = useState(() =>
     new Map<string, VersionDetail>(detail?.version ? [[detail.version.version_id, detail.version]] : []),
   );
@@ -66,9 +84,11 @@ export function RecordPage({
   const heading = useRef<HTMLHeadingElement>(null);
   // Focus moves to the document's title once it shows, for keyboard and screen readers.
   const loaded = !!detail;
+  // A cited passage takes the scroll instead of the title.
+  const marking = !!highlight;
   useEffect(() => {
-    if (loaded) heading.current?.focus();
-  }, [loaded]);
+    if (loaded) heading.current?.focus(marking ? { preventScroll: true } : undefined);
+  }, [loaded, marking]);
   // Another document starts with its source folded again.
   useEffect(() => {
     setRawOpen(false);
@@ -86,8 +106,10 @@ export function RecordPage({
       .then((data) => {
         if (!active) return;
         setDetail(data);
-        setShown(data.version?.version_id || null);
-        setRead(new Map(data.version ? [[data.version.version_id, data.version]] : []));
+        setShown(cited || data.version?.version_id || null);
+        // Added to what was read meanwhile: a cited Version may have arrived first.
+        const latest = data.version;
+        if (latest) setRead((known) => (known.has(latest.version_id) ? known : new Map(known).set(latest.version_id, latest)));
       })
       .catch((e) => {
         if (!active) return;
@@ -95,7 +117,7 @@ export function RecordPage({
         setError(e instanceof APIError ? e.message : "Ce document ne s’affiche pas.");
       });
     return () => { active = false; };
-  }, [id, expectedVersion, attempt, onUnauthorized]);
+  }, [id, expectedVersion, cited, attempt, onUnauthorized]);
 
   // The Version shown and the one before it, read when not known yet.
   const versions = detail?.versions || [];
@@ -159,6 +181,47 @@ export function RecordPage({
     [version, previous],
   );
   const shownText = useMemo(() => (version ? textsOf(version) : null), [version]);
+  // The cited passage is marked in the cited Version only, in the Part it
+  // names, where its code points must still read as its quote.
+  const citing = !!highlight && (!cited || shown === cited);
+  // The title Part the heading draws (textsOf's own choice: a whitespace-only
+  // title Part before it is skipped): a citation may point into it too.
+  const titlePart = useMemo(
+    () =>
+      version?.manifest.parts.find(
+        (p): p is typeof p & { content: { kind: "text"; text: string } } =>
+          p.key === shownText?.titleKey && p.content.kind === "text",
+      ),
+    [version, shownText],
+  );
+  const markedKey = useMemo(() => {
+    if (!citing || !highlight || !shownText) return undefined;
+    const named = [
+      ...(titlePart ? [{ key: titlePart.key, text: titlePart.content.text }] : []),
+      ...shownText.texts,
+      ...shownText.metadata,
+    ].find((t) => t.key === highlight.partKey);
+    return named && highlightRange(named.text, highlight) ? named.key : undefined;
+  }, [citing, highlight, shownText, titlePart]);
+  // Drawn where the named Part is shown, in the heading or the text.
+  const marked = (key: string, text: string) => {
+    const range = key === markedKey && highlight ? highlightRange(text, highlight) : null;
+    return range ? (
+      <>
+        {range[0]}
+        <mark data-citation="">{range[1]}</mark>
+        {range[2]}
+      </>
+    ) : (
+      text.trim()
+    );
+  };
+  const passageMissing = citing && !!shownText && !markedKey;
+  const article = useRef<HTMLElement>(null);
+  // Once both the passage and the page are there, whichever came first.
+  useEffect(() => {
+    if (markedKey && loaded) article.current?.querySelector("mark[data-citation]")?.scrollIntoView({ block: "center" });
+  }, [markedKey, loaded]);
   const imageMeta = useMemo(() => (version ? imageMetadataOf(version) : null), [version]);
   const imagePart = useMemo(() => (version ? imagePartOf(version) : undefined), [version]);
   const exifRows = useMemo(
@@ -238,7 +301,7 @@ export function RecordPage({
     !!bodyMetadata.length;
 
   return (
-    <article className="record-page" aria-labelledby="record-title">
+    <article ref={article} className="record-page" aria-labelledby="record-title">
       {back}
       <header className="record-head">
         <p className="row-meta">
@@ -252,11 +315,13 @@ export function RecordPage({
           {record.withdrawn && <span className="record-withdrawn">Retiré</span>}
         </p>
         <h2 id="record-title" ref={heading} tabIndex={-1}>
-          {title}
+          {titlePart && title === shownText?.title ? marked(titlePart.key, titlePart.content.text) : title}
         </h2>
         {version && current && version.version_id !== current.version_id && (
           <p className="record-older" role="note">
-            Vous lisez une version antérieure.{" "}
+            {cited && version.version_id === cited
+              ? "Vous lisez la version citée ; une version plus récente existe."
+              : "Vous lisez une version antérieure."}{" "}
             <button type="button" className="link-button" onClick={() => setShown(current.version_id)}>
               Revenir à la version actuelle
             </button>
@@ -268,13 +333,21 @@ export function RecordPage({
           {!shown ? (
             <p className="muted">Ce document n’a plus de version lisible.</p>
           ) : failed.has(shown) ? (
-            <Notice title="Cette version ne s’affiche pas." onRetry={() => retryVersion(shown)}>
+            <Notice
+              title={shown === cited ? "La version citée ne s’affiche pas." : "Cette version ne s’affiche pas."}
+              onRetry={() => retryVersion(shown)}
+            >
               Le moteur n’a pas pu la lire. Réessayez dans un instant.
             </Notice>
           ) : !version ? (
             <LoadingState label="Chargement du texte…" rows={3} />
           ) : hasReadableContent ? (
             <>
+              {passageMissing && (
+                <p className="record-older record-citation-missing" role="alert">
+                  Le passage cité ne se retrouve pas dans cette version : rien n’y est surligné.
+                </p>
+              )}
               {imagePart && (
                 <ImagePreview
                   key={`${record.record_id}:${version.version_id}:${imagePart.key}`}
@@ -294,12 +367,12 @@ export function RecordPage({
               ))}
               {shownText?.texts.map((t) => (
                 <p key={t.key} className="reader-text" dir="auto">
-                  {t.text.trim()}
+                  {marked(t.key, t.text)}
                 </p>
               ))}
               {bodyMetadata.map((m) => (
                 <p key={m.key} className="reader-text" dir="auto">
-                  {m.text.trim()}
+                  {marked(m.key, m.text)}
                 </p>
               ))}
             </>
