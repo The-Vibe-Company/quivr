@@ -3,6 +3,7 @@ package quivrplugin
 import (
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 )
 
 // CommonMetadataNamespace is the reserved extension namespace available to
@@ -80,11 +81,17 @@ func boundedMetadataString(value string) string {
 
 func boundedString(value string, maxRunes int) string {
 	value = strings.TrimSpace(value)
-	runes := []rune(value)
-	if len(runes) > maxRunes {
-		runes = runes[:maxRunes]
+	if len(value) <= maxRunes {
+		return value
 	}
-	return string(runes)
+	runes := 0
+	for i := range value {
+		if runes == maxRunes {
+			return value[:i]
+		}
+		runes++
+	}
+	return value
 }
 
 func boundedMetadataList(values []string) []string {
@@ -117,33 +124,165 @@ const commonMetadataJSONBudget = 8 << 10
 var commonMetadataListKeys = [...]string{"author", "subjects", "tags", "country", "place", "persons"}
 
 func boundCommonMetadataJSON(data map[string]any) {
-	for commonMetadataJSONSize(data) > commonMetadataJSONBudget {
-		removed := false
-		for _, key := range commonMetadataListKeys {
-			values, ok := data[key].([]string)
-			if !ok || len(values) == 0 {
-				continue
-			}
-			if len(values) == 1 {
-				delete(data, key)
-			} else {
-				data[key] = values[:len(values)-1]
-			}
-			removed = true
-			break
+	size := commonMetadataJSONSize(data)
+	for _, key := range commonMetadataListKeys {
+		values, ok := data[key].([]string)
+		if !ok || len(values) == 0 {
+			continue
 		}
-		if !removed {
-			return
+		valueSize := jsonStringArraySize(values)
+		originalLen := len(values)
+		for size > commonMetadataJSONBudget {
+			if len(values) == 1 {
+				entrySize := jsonStringSize(key) + 1 + valueSize
+				if len(data) > 1 {
+					entrySize++
+				}
+				delete(data, key)
+				size -= entrySize
+				values = nil
+				break
+			}
+			last := len(values) - 1
+			trimmedSize := valueSize - jsonStringSize(values[last]) - 1
+			size -= valueSize - trimmedSize
+			valueSize = trimmedSize
+			values = values[:last]
+		}
+		if values != nil && len(values) < originalLen {
+			data[key] = values
 		}
 	}
 }
 
 func commonMetadataJSONSize(data map[string]any) int {
-	b, err := json.Marshal(map[string]Extension{
-		CommonMetadataNamespace: {SchemaVersion: CommonMetadataVersion, Data: data},
-	})
-	if err != nil {
-		return int(^uint(0) >> 1)
+	dataSize, ok := jsonMapSize(data)
+	if !ok {
+		b, err := json.Marshal(map[string]Extension{
+			CommonMetadataNamespace: {SchemaVersion: CommonMetadataVersion, Data: data},
+		})
+		if err != nil {
+			return int(^uint(0) >> 1)
+		}
+		return len(b)
 	}
-	return len(b)
+	size := 1 +
+		jsonStringSize(CommonMetadataNamespace) + 1 +
+		1 +
+		jsonStringSize("schema_version") + 1 + jsonStringSize(CommonMetadataVersion) + 1 +
+		jsonStringSize("data") + 1 +
+		dataSize +
+		1 + 1
+	return size
+}
+
+func jsonMapSize(data map[string]any) (int, bool) {
+	if data == nil {
+		return len("null"), true
+	}
+	size := 2
+	entries := 0
+	for key, value := range data {
+		valueSize, ok := jsonValueSize(value)
+		if !ok {
+			return 0, false
+		}
+		if entries > 0 {
+			size++
+		}
+		size += jsonStringSize(key) + 1 + valueSize
+		entries++
+	}
+	return size, true
+}
+
+func jsonValueSize(value any) (int, bool) {
+	switch value := value.(type) {
+	case nil:
+		return len("null"), true
+	case string:
+		return jsonStringSize(value), true
+	case []string:
+		if value == nil {
+			return len("null"), true
+		}
+		return jsonStringArraySize(value), true
+	case []any:
+		if value == nil {
+			return len("null"), true
+		}
+		size := 2
+		for i, item := range value {
+			itemSize, ok := jsonValueSize(item)
+			if !ok {
+				return 0, false
+			}
+			if i > 0 {
+				size++
+			}
+			size += itemSize
+		}
+		return size, true
+	case map[string]any:
+		return jsonMapSize(value)
+	default:
+		return 0, false
+	}
+}
+
+func jsonStringArraySize(values []string) int {
+	if values == nil {
+		return len("null")
+	}
+	size := 2
+	for i, value := range values {
+		if i > 0 {
+			size++
+		}
+		size += jsonStringSize(value)
+	}
+	return size
+}
+
+var jsonInvalidByteSize = func() int {
+	encoded, err := json.Marshal("\xff")
+	if err != nil || len(encoded) < 3 {
+		return 6
+	}
+	return len(encoded) - 2
+}()
+
+func jsonStringSize(value string) int {
+	size := 2
+	for i := 0; i < len(value); {
+		if b := value[i]; b < utf8.RuneSelf {
+			switch b {
+			case '\\', '"', '\b', '\f', '\n', '\r', '\t':
+				size += 2
+			case '<', '>', '&':
+				size += 6
+			default:
+				if b < 0x20 {
+					size += 6
+				} else {
+					size++
+				}
+			}
+			i++
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && width == 1 {
+			size += jsonInvalidByteSize
+			i++
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			size += 6
+		} else {
+			size += width
+		}
+		i += width
+	}
+	return size
 }
