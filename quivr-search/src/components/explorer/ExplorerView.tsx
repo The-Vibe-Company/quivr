@@ -21,11 +21,13 @@ import {
   rangeLabel,
   readState,
   searchTimingMs,
+  streamExplore,
   TIMELINE_FIELD,
   valueLabel,
   writeState,
   type ExploreItem,
   type ExplorePage,
+  type ExploreStage,
   type ExplorerState,
   type Modality,
   type Range,
@@ -165,6 +167,7 @@ export function ExplorerView({
   const [pageKey, setPageKey] = useState("");
   const [imageStrip, setImageStrip] = useState<{ key: string; page?: ExplorePage; elapsedMs?: number } | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [refining, setRefining] = useState(false);
   const [error, setError] = useState("");
   const [more, setMore] = useState<"idle" | "loading" | "error">("idle");
   // With nothing selected, the preview shows the list's first row as first
@@ -286,11 +289,16 @@ export function ExplorerView({
   // Recordings show as cards that open the player; a search by image leaves them.
   const audioMode = modality === "audio" && !visual;
   const parallel = modality === "all" && !!state.q && !visual;
+  const progressive = Boolean(
+    state.q && profileModes && selectedMode === "deep" && !visual && (modality === "text" || parallel),
+  );
   const textOnly = picked.length > 0 && picked.every((id) => corpora.some((corpus) =>
     corpus.corpus_id === id && corpus.has_images === false &&
     (corpus.has_images_until === undefined || Date.now() < corpus.has_images_until),
   ));
   const listKey = JSON.stringify([reading, predicates, state.q, modality, profile]);
+  // Track rows explicitly clicked during the current list so deep rerank keeps the user's pick.
+  const pickedRow = useRef<{ key: string; id: string } | null>(null);
   // The list's current reads: a filter or corpus change aborts the page of
   // "more" still on its way, which belongs to the list it leaves.
   const reads = useRef<AbortController | null>(null);
@@ -343,6 +351,7 @@ export function ExplorerView({
     modality,
     fields: countedFields,
     enabled: listActive && typed && !visual,
+    paused: Boolean(state.q && status === "loading"),
     onUnauthorized,
   });
 
@@ -383,15 +392,21 @@ export function ExplorerView({
     reads.current = controller;
     near.current = false;
     setStatus("loading");
+    setRefining(false);
     setMore("idle");
     setViewer(null);
     setImageStrip(null);
     const signal = controller.signal;
-    const show = (data: ExplorePage, first: { byDate?: string; byRank?: string }) => {
+    const show = (
+      data: ExplorePage,
+      first: { byDate?: string; byRank?: string },
+      { resetScroll = true } = {},
+    ) => {
       setPage(data);
       setPageKey(listKey);
       setLead({ key: listKey, ...first });
       setStatus("ready");
+      if (!resetScroll) return;
       // A different result list starts at the top.
       (gallery || audioMode ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
       if (listBox.current && listBox.current.getBoundingClientRect().top < 0)
@@ -403,6 +418,7 @@ export function ExplorerView({
     });
     const showError = (e: unknown) => {
       if (signal.aborted) return;
+      setRefining(false);
       if (e instanceof APIError && e.status === 401) {
         controller.abort();
         return onUnauthorized();
@@ -412,20 +428,53 @@ export function ExplorerView({
     };
     const keyFor = (mode: Modality) =>
       JSON.stringify([reading, predicates, state.q, mode, profile]);
+    const loadText = async (textModality: Modality): Promise<{ page: ExplorePage; cacheable: boolean }> => {
+      if (!progressive) {
+        const data = await fetchExplore(reading, predicates, { q: state.q, modality: textModality, profile }, signal);
+        signal.throwIfAborted();
+        show(data, leadOf(data));
+        return { page: data, cacheable: true };
+      }
+      let painted = false;
+      let lastStage: ExploreStage | null = null;
+      try {
+        const data = await streamExplore(
+          reading,
+          predicates,
+          { q: state.q, modality: textModality, profile },
+          {
+            onStage(stage, stagePage) {
+              if (signal.aborted) return;
+              const firstPaint = !painted;
+              painted = true;
+              lastStage = stage;
+              show(stagePage, leadOf(stagePage), { resetScroll: firstPaint });
+              setRefining(stage === "fast");
+            },
+          },
+          signal,
+        );
+        signal.throwIfAborted();
+        if (!painted) show(data, leadOf(data));
+        // Only cache final deep (or non-SSE fallback) results under the deep key; never pin degraded fast.
+        return { page: data, cacheable: lastStage !== "fast" };
+      } finally {
+        if (!signal.aborted) setRefining(false);
+      }
+    };
     Promise.resolve().then(async () => {
       signal.throwIfAborted();
-      const cached = !attempt ? recentExplore.get(listKey) : undefined;
+      const cached = recentExplore.get(listKey);
       if (cached) {
         show(cached.page, cached.lead);
         if (cached.parallel) setImageStrip({ key: listKey, ...cached.parallel });
         return;
       }
       if (!parallel) {
-        const data = await fetchExplore(reading, predicates, { q: state.q, modality, profile }, signal);
+        const { page: data, cacheable } = await loadText(modality);
         if (signal.aborted) return;
         const first = leadOf(data);
-        recentExplore.set(listKey, { page: data, lead: first });
-        show(data, first);
+        if (cacheable) recentExplore.set(listKey, { page: data, lead: first });
         return;
       }
       const started = performance.now();
@@ -433,14 +482,16 @@ export function ExplorerView({
       const modes = textOnly ? PARALLEL_MODALITIES.slice(0, 1) : PARALLEL_MODALITIES;
       const settled = await Promise.allSettled(modes.map(async (mode) => {
         try {
+          if (mode === "text") return await loadText("text");
           const data = await fetchExplore(reading, predicates, {
-            q: state.q, modality: mode,
-            ...(mode === "image" ? { limit: IMAGE_STRIP_LIMIT, profile: profileModes?.targets.fast } : { profile }),
+            q: state.q,
+            modality: "image",
+            limit: IMAGE_STRIP_LIMIT,
+            profile: profileModes?.targets.fast,
           }, signal);
           signal.throwIfAborted();
-          if (mode === "text") show(data, leadOf(data));
-          if (mode === "image") setImageStrip({ key: listKey, page: data });
-          return data;
+          setImageStrip({ key: listKey, page: data });
+          return { page: data, cacheable: true };
         } catch (e) {
           if (mode === "text" || (e instanceof APIError && e.status === 401)) showError(e);
           if (mode === "image" && !signal.aborted) setImageStrip({ key: listKey });
@@ -452,15 +503,21 @@ export function ExplorerView({
       const text = results.get("text");
       const images = results.get("image");
       const elapsedMs = Math.round(performance.now() - started);
-      const strip = { page: images?.status === "fulfilled" ? images.value : undefined, elapsedMs };
+      const strip = { page: images?.status === "fulfilled" ? images.value.page : undefined, elapsedMs };
       setImageStrip({ key: listKey, ...strip });
       if (text?.status === "fulfilled" && (!images || images.status === "fulfilled")) {
-        const textPage = text.value;
+        const textPage = text.value.page;
         const textLead = leadOf(textPage);
-        recentExplore.set(listKey, { page: textPage, lead: textLead, parallel: strip });
-        recentExplore.set(keyFor("text"), { page: textPage, lead: textLead });
-        if (images?.status === "fulfilled")
-          recentExplore.set(keyFor("image"), { page: images.value, lead: leadOf(images.value) });
+        if (text.value.cacheable) {
+          recentExplore.set(listKey, { page: textPage, lead: textLead, parallel: strip });
+          recentExplore.set(keyFor("text"), { page: textPage, lead: textLead });
+        }
+        if (
+          images?.status === "fulfilled" &&
+          !images.value.page.bounded &&
+          images.value.page.items.length < IMAGE_STRIP_LIMIT
+        )
+          recentExplore.set(keyFor("image"), { page: images.value.page, lead: leadOf(images.value.page) });
       }
     }).catch(showError);
     return () => controller.abort();
@@ -572,8 +629,11 @@ export function ExplorerView({
   // On a narrow screen there is no preview: a click opens the document.
   const select = useCallback((id: string, by: "click" | "key") => {
     if (narrow && by === "click") openRecord(id);
-    else setState((s) => s.selected === id ? s : { ...s, selected: id });
-  }, [narrow, openRecord]);
+    else {
+      pickedRow.current = { key: listKey, id };
+      setState((s) => s.selected === id ? s : { ...s, selected: id });
+    }
+  }, [narrow, openRecord, listKey]);
 
   // Each row names its corpus: one lookup, not a scan of every corpus.
   const corpusById = useMemo(() => new Map(corpora.map((c) => [c.corpus_id, c])), [corpora]);
@@ -618,7 +678,8 @@ export function ExplorerView({
   const workspacePage = page;
   const items = useMemo(() => (byDay ? byDate(workspacePage?.items || []) : workspacePage?.items || []), [workspacePage, byDay]);
   const first = lead?.key === listKey ? (byDay ? lead.byDate : lead.byRank) : undefined;
-  const previewed = parallel && !items.some((item) => item.record_id === state.selected)
+  const userPickedHere = !!state.selected && pickedRow.current?.key === listKey && pickedRow.current.id === state.selected;
+  const previewed = parallel && !userPickedHere && !items.some((item) => item.record_id === state.selected)
     ? first || null
     : state.selected || first || items[0]?.record_id || null;
   const previewItem = items.find((item) => item.record_id === previewed);
@@ -843,13 +904,18 @@ export function ExplorerView({
     </EmptyState>
   );
 
+  const retryList = useCallback(() => {
+    recentExplore.clear();
+    setAttempt((n) => n + 1);
+  }, []);
+
   // The gallery: the search by image's results, or the documents with an image.
   const galleryStatus = visual ? (blobId ? foundStatus : "loading") : status;
   const galleryBody =
     galleryStatus === "error" ? (
       <Notice
         title="Les images ne s’affichent pas."
-        onRetry={() => setAttempt((n) => n + 1)}
+        onRetry={retryList}
         actions={
           visual ? (
             <button type="button" className="button" onClick={image.clear}>
@@ -899,7 +965,7 @@ export function ExplorerView({
   // The recordings: cards that open the player at the passage found.
   const audioBody =
     status === "error" ? (
-      <Notice title="Les enregistrements ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>
+      <Notice title="Les enregistrements ne s’affichent pas." onRetry={retryList}>
         {error}
       </Notice>
     ) : items.length === 0 && (status === "loading" || !pageCurrent) ? (
@@ -1067,6 +1133,12 @@ export function ExplorerView({
                 {timingText}
               </span>
             )}
+            {refining && (
+              <span className="explorer-refining" aria-live="polite">
+                <span className="explorer-refining-dot" aria-hidden="true" />
+                Affinage…
+              </span>
+            )}
             {!visual && state.range && (
               <button type="button" className="pick-chip" onClick={() => filter(() => ({ range: undefined }))}>
                 <span className="pick-field">Période</span> {rangeLabel(state.range)}
@@ -1179,7 +1251,7 @@ export function ExplorerView({
                 {items.length === 0 && status !== "error" && (status === "loading" || !pageCurrent) ? (
                   <WireSkeleton />
                 ) : status === "error" ? (
-                  <Notice title="Les documents ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>
+                  <Notice title="Les documents ne s’affichent pas." onRetry={retryList}>
                     {error}
                   </Notice>
                 ) : workspacePage && items.length === 0 && !nextCursor ? (

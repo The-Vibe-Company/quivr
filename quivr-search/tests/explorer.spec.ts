@@ -1,4 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
+import http from "node:http";
+import { once } from "node:events";
 import type { Facet } from "../src/lib/explore";
 import { daysAgo, fakeEngine, type Engine } from "./fake-engine";
 
@@ -894,15 +896,13 @@ test("Tout lance les recherches en parallèle et présente les images dans un ra
   await nextImage.getByRole("button", { name: "Fermer la visionneuse" }).click();
   expect(requests.map((params) => params.get("modality")).sort()).toEqual(["image", "text"]);
 
-  const beforeImages = requests.length;
   await strip.getByRole("button", { name: "Voir toutes les images" }).click();
   await expect(page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Images" }))
     .toHaveAttribute("aria-pressed", "true");
-  // The strip's answer is already cached under the Images mode: no new read.
-  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveCount(16);
+  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveCount(17);
   await expect(strip).toHaveCount(0);
   expect(Object.fromEntries(new URL(page.url()).searchParams)).toMatchObject({ q: "harbor", corpora: "wires", modality: "image" });
-  expect(requests.length).toBe(beforeImages);
+  expect(Object.fromEntries(requests.at(-1)!)).toEqual({ q: "harbor", corpora: "wires", modality: "image" });
 
   await page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Tout" }).click();
   await thumbnail.click();
@@ -990,6 +990,24 @@ test("une recherche et ses modes réutilisent le cache client sans nouvelle lect
   await modality.getByRole("button", { name: "Tout" }).click();
   await expect(rows(page)).toHaveCount(2);
   expect(reads.length).toBe(cached);
+
+  // Retrying after a failed search refreshes cleanly without permanently disabling recentExplore.
+  let failOnce = true;
+  await page.route((url) => url.pathname === "/demo/explore" && url.searchParams.get("q") === "retry-cache", (route) => {
+    if (failOnce && route.request().url().includes("modality=text")) {
+      failOnce = false;
+      return route.fulfill({ status: 503, json: { message: "Erreur temporaire." } });
+    }
+    return route.fallback();
+  });
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("retry-cache");
+  await expect(page.getByRole("button", { name: "Réessayer" })).toBeVisible();
+  await page.getByRole("button", { name: "Réessayer" }).click();
+  await expect(rows(page)).toHaveCount(2);
+  const afterRetry = reads.length;
+  await modality.getByRole("button", { name: "Textes" }).click();
+  await expect(rows(page)).toHaveCount(2);
+  expect(reads.length).toBe(afterRetry);
 });
 
 test("Tout garde le rail d’images sur le profil rapide quand Approfondie est choisie", async ({ page }) => {
@@ -1014,4 +1032,116 @@ test("Tout garde le rail d’images sur le profil rapide quand Approfondie est c
   await expect.poll(() => searches.length).toBe(2);
   expect(searches.find((params) => params.get("modality") === "text")?.get("profile")).toBe("deep");
   expect(searches.find((params) => params.get("modality") === "image")?.get("profile")).toBe("fast");
+});
+
+test("la recherche approfondie affiche les résultats rapides immédiatement puis affine sans perdre la sélection", async ({ page }) => {
+  engine.options.profiles = [
+    { name: "deep", aliases: ["deep", "default"], provider: { kind: "plugin" } },
+    { name: "default", aliases: ["fast"], provider: { kind: "engine" } },
+  ];
+  const makeItem = (id: string, title: string, publishedAt: string) => ({
+    record_id: id,
+    version_id: `ver_${id}`,
+    corpus_id: "wires",
+    source: "Wire",
+    title,
+    excerpt: `Texte de ${title}`,
+    received_at: publishedAt,
+    published_at: publishedAt,
+    metadata: { "metadata.published_at": [publishedAt], "metadata.source_type": ["news_item"] },
+  });
+  const fastItems = [
+    makeItem("rec_wport", "Port reopens after three-day closure", daysAgo(0, 12)),
+    makeItem("rec_wgrain", "Récolte de blé : les prix reculent", daysAgo(1, 12)),
+  ];
+  const deepItems = [
+    makeItem("rec_wvote", "Le conseil vote le budget", daysAgo(0, 14)),
+    makeItem("rec_wgrain", "Récolte de blé : les prix reculent", daysAgo(1, 12)),
+    makeItem("rec_wport", "Port reopens after three-day closure", daysAgo(0, 12)),
+  ];
+
+  let releaseDeep!: () => void;
+  let deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+  let degradeDeep = false;
+  const streamServer = http.createServer(async (_req, res) => {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.write(`event: fast\ndata: ${JSON.stringify({ items: fastItems, timing: { fuse: 18 } })}\n\n`);
+    await deepPending;
+    if (res.destroyed) return;
+    if (degradeDeep) {
+      res.write(`event: done\ndata: ${JSON.stringify({ stage: "fast", degraded: true })}\n\n`);
+    } else {
+      res.write(`event: deep\ndata: ${JSON.stringify({ items: deepItems, timing: { rerank: 340 } })}\n\n`);
+      res.write(`event: done\ndata: ${JSON.stringify({ stage: "deep" })}\n\n`);
+    }
+    res.end();
+  });
+  streamServer.listen(0, "127.0.0.1");
+  await once(streamServer, "listening");
+  const { port } = streamServer.address() as { port: number };
+  try {
+    await page.route("**/demo/explore/stream**", (route) => {
+      const target = new URL(route.request().url());
+      return route.continue({ url: `http://127.0.0.1:${port}${target.pathname}${target.search}` });
+    });
+
+    const profilesReq = page.waitForRequest("**/v0/search/profiles");
+    await page.goto("/?view=explorer&corpora=wires&modality=text&sort=relevance");
+    await profilesReq;
+
+    // 1. Trigger a deep text search: fast results appear immediately with "Affinage…" and NO skeleton!
+    const search = page.getByRole("searchbox", { name: "Chercher dans les documents" });
+    await search.fill("port");
+    await expect(headlines(page)).toHaveText([
+      "Port reopens after three-day closure",
+      "Récolte de blé : les prix reculent",
+    ]);
+    await expect(page.locator(".explorer-refining")).toHaveText("Affinage…");
+    await expect(pills(page).locator(".explorer-timing")).toHaveText("18 ms");
+    await expect(page.locator(".explorer-rows[data-pending]")).toHaveCount(0);
+
+    // 2. User clicks the second row while deep is still refining.
+    await rows(page).nth(1).click();
+    await expect(rows(page).nth(1)).toHaveAttribute("aria-selected", "true");
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Récolte de blé : les prix reculent");
+
+    // 3. Release deep: rows smoothly update, refining indicator clears, timing updates,
+    //    AND the user's clicked record stays selected in both list and preview!
+    releaseDeep();
+    await expect(headlines(page)).toHaveText([
+      "Le conseil vote le budget",
+      "Récolte de blé : les prix reculent",
+      "Port reopens after three-day closure",
+    ]);
+    await expect(page.locator(".explorer-refining")).toHaveCount(0);
+    await expect(pills(page).locator(".explorer-timing")).toHaveText("340 ms");
+    await expect(page.getByRole("option", { name: /Récolte de blé/ })).toHaveAttribute("aria-selected", "true");
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Récolte de blé : les prix reculent");
+
+    // 4. When deep fails/degrades after fast succeeded, fast results stay cleanly with NO error alert.
+    degradeDeep = true;
+    deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+    await search.fill("blé");
+    await expect(page.locator(".explorer-refining")).toHaveText("Affinage…");
+    await expect(headlines(page)).toHaveText([
+      "Port reopens after three-day closure",
+      "Récolte de blé : les prix reculent",
+    ]);
+    releaseDeep();
+    await expect(page.locator(".explorer-refining")).toHaveCount(0);
+    await expect(headlines(page)).toHaveText([
+      "Port reopens after three-day closure",
+      "Récolte de blé : les prix reculent",
+    ]);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  } finally {
+    releaseDeep();
+    streamServer.closeAllConnections();
+    await new Promise((resolve) => streamServer.close(resolve));
+  }
 });

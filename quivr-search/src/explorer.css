@@ -647,6 +647,36 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.explorer-refining {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--tint);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, var(--ex-line));
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.explorer-refining-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: explorer-pulse 1.2s ease-in-out infinite;
+}
+@keyframes explorer-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .explorer-refining-dot {
+    animation: none;
+  }
+}
 .explorer-count {
   margin-right: 6px;
   font-size: 13px;

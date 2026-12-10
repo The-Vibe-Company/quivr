@@ -20,7 +20,7 @@ import { createPhaseWindow } from "./phases.mjs";
 import { activePlugins } from "./admin-plugins.mjs";
 import { corporaPicker, createViews } from "./views.mjs";
 import { demoCorpora } from "./corpora.mjs";
-import { createExplorer, createHistory } from "./explore.mjs";
+import { createExplorer, createHistory, FROM_SEARCH_CACHE } from "./explore.mjs";
 import { createImages } from "./images.mjs";
 import { createRecordReads } from "./record-reads.mjs";
 
@@ -222,6 +222,7 @@ const explorer = createExplorer({
   demo: corpora.demo,
   history,
   records: recordReads,
+  profiles: () => profiles("/v0/search/profiles"),
   facetAccuracy: process.env.QUIVR_DEMO_FACET_ACCURACY,
 });
 const images = createImages({
@@ -1799,6 +1800,81 @@ async function handle(req, res) {
         });
         return;
       }
+      if (path === "/demo/explore/stream" && req.method === "GET") {
+        // Progressive two-stage SSE search: abort both upstream stages immediately if the client leaves.
+        const left = new AbortController();
+        const onClose = () => {
+          if (!res.writableEnded) left.abort();
+        };
+        res.on("close", onClose);
+        if (res.destroyed || req.socket?.destroyed) left.abort();
+        const writeEvent = (event, data) => {
+          if (left.signal.aborted || res.destroyed || res.writableEnded) return;
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+        let keepalive;
+        try {
+          await explorer.stream(url.searchParams, {
+            signal: left.signal,
+            onStart() {
+              if (left.signal.aborted || res.destroyed || res.writableEnded) return;
+              res.writeHead(200, {
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+              });
+              res.flushHeaders?.();
+              keepalive = setInterval(() => {
+                if (!left.signal.aborted && !res.destroyed && !res.writableEnded) {
+                  res.write(": keepalive\n\n");
+                }
+              }, 15_000);
+              keepalive.unref?.();
+            },
+            onEvent(event, data) {
+              if (left.signal.aborted || res.destroyed || res.writableEnded) return;
+              if (event === "fast" || event === "deep") {
+                seedRecordCorpora(data.items, left.signal);
+                if (!data[FROM_SEARCH_CACHE]) {
+                  const timing = data.timing && Object.keys(data.timing).length
+                    ? Object.entries(data.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
+                    : "";
+                  if (timing) searchPhases.record(timing);
+                }
+              }
+              writeEvent(event, data);
+            },
+          });
+          if (res.headersSent && !res.writableEnded && !res.destroyed) res.end();
+        } catch (error) {
+          if (left.signal.aborted || res.destroyed) return;
+          if (res.headersSent) {
+            if (!res.writableEnded) {
+              const status = error.status || 503;
+              writeEvent("error", {
+                status,
+                code:
+                  error.status && error.code
+                    ? error.code
+                    : status === 503
+                      ? "demo_unavailable"
+                      : "demo_request_failed",
+                message: error.status
+                  ? error.message
+                  : "Le moteur est momentanément indisponible. Réessayez.",
+                retryable: status === 503,
+              });
+              res.end();
+            }
+            return;
+          }
+          throw error;
+        } finally {
+          if (keepalive) clearInterval(keepalive);
+          res.off("close", onClose);
+        }
+        return;
+      }
       if (path === "/demo/explore" && req.method === "GET") {
         // A browser that leaves stops the search and its document reads.
         const left = new AbortController();
@@ -1810,8 +1886,9 @@ async function handle(req, res) {
         const page = await explorer.page(url.searchParams, left.signal);
         await seedRecordCorpora(page.items);
         // Relay the engine's phases as the direct search route does, and keep
-        // them for the Admin tab's per-phase numbers.
-        const timing = page.timing && Object.keys(page.timing).length
+        // them for the Admin tab's per-phase numbers. Skip recording stale
+        // Server-Timing on BFF searchCache hits.
+        const timing = !page[FROM_SEARCH_CACHE] && page.timing && Object.keys(page.timing).length
           ? Object.entries(page.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
           : "";
         if (timing) searchPhases.record(timing);

@@ -2,7 +2,7 @@
 // corpora picked, newest first or as a search ranks them, narrowed by
 // metadata; the values each field offers and the timeline; and one document
 // with all it holds. The view's state lives in the address (THE-1204).
-import { request, resolveSearchProfile } from "./search.ts";
+import { APIError, readJSON, request, resolveSearchProfile } from "./search.ts";
 import { diffWords } from "./diff.ts";
 import type { AudioInfo } from "./audio.ts";
 import type { FeedItem } from "./feed";
@@ -342,6 +342,212 @@ export const fetchExplore = (
     "GET",
     q ? 40_000 : 35_000,
   );
+
+export type ExploreStage = "fast" | "deep";
+
+export interface StreamExploreCallbacks {
+  onStage?: (stage: ExploreStage, page: ExplorePage) => void;
+}
+
+const STREAM_SEARCH_TIMEOUT_MS = 40_000;
+
+function streamApiError(
+  status: number,
+  data?: { code?: string; message?: string; retryable?: boolean; field?: string },
+) {
+  if (data?.code === "demo_corpus_changed" && typeof location !== "undefined") location.reload();
+  return new APIError(
+    status,
+    data?.code === "query_too_long"
+      ? "Cette requête est trop longue. Raccourcissez-la."
+      : data?.code === "unsupported_search"
+        ? "La recherche par sens est indisponible. Réessayez par mots-clés."
+        : typeof data?.message === "string" && data.message
+          ? data.message
+          : "La demande a échoué.",
+    data?.retryable === true,
+    typeof data?.code === "string" ? data.code : "",
+    typeof data?.field === "string" ? data.field : "",
+  );
+}
+
+function parseSSEBlock(block: string): { event: string; data: string } | null {
+  let event = "message";
+  const dataLines: string[] = [];
+  for (const rawLine of block.split("\n")) {
+    if (!rawLine || rawLine.startsWith(":")) continue;
+    const colon = rawLine.indexOf(":");
+    const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
+    let value = colon === -1 ? "" : rawLine.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "event") event = value;
+    else if (field === "data") dataLines.push(value);
+  }
+  if (!dataLines.length) return null;
+  return { event, data: dataLines.join("\n") };
+}
+
+/**
+ * Progressive two-stage SSE search over `GET /demo/explore/stream`.
+ * Emits `fast` results as soon as they arrive and `deep` once reranked,
+ * falling back seamlessly to `fetchExplore` JSON when SSE is unavailable.
+ */
+export async function streamExplore(
+  corpora: string[],
+  predicates: MetadataFilter[],
+  opts: { q: string; modality?: Modality; profile?: SearchTarget; limit?: number },
+  callbacks: StreamExploreCallbacks = {},
+  signal?: AbortSignal,
+): Promise<ExplorePage> {
+  if (signal) {
+    // Match request(): give effect cleanup a microtask to cancel a discarded read.
+    await Promise.resolve();
+    signal.throwIfAborted();
+  }
+  const path = `/demo/explore/stream?${query(corpora, predicates, {
+    q: opts.q,
+    ...(opts.profile ? { profile: opts.profile } : {}),
+    ...(opts.limit !== undefined ? { limit: String(opts.limit) } : {}),
+    ...(opts.modality === "image" || opts.modality === "text" || opts.modality === "audio"
+      ? { modality: opts.modality }
+      : {}),
+  })}`;
+  let detach = () => {};
+  const deadline = AbortSignal.timeout(STREAM_SEARCH_TIMEOUT_MS);
+  let combined: AbortSignal = deadline;
+  if (signal && typeof AbortSignal.any === "function") {
+    combined = AbortSignal.any([signal, deadline]);
+  } else if (signal) {
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    const expire = () => controller.abort(deadline.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    deadline.addEventListener("abort", expire, { once: true });
+    detach = () => {
+      signal.removeEventListener("abort", abort);
+      deadline.removeEventListener("abort", expire);
+    };
+    combined = controller.signal;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+      signal: combined,
+    });
+  } catch (error) {
+    detach();
+    if (signal?.aborted) throw error;
+    throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
+  }
+
+  // Seamless fallback to JSON when the endpoint is absent or mocked without SSE.
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
+    detach();
+    void response.body?.cancel().catch(() => {});
+    return fetchExplore(corpora, predicates, opts, signal);
+  }
+
+  if (!response.ok) {
+    let data: { code?: string; message?: string; retryable?: boolean; field?: string } | undefined;
+    try {
+      data = await readJSON(response);
+    } catch {
+      // Non-JSON error body: preserve HTTP status below.
+    } finally {
+      detach();
+    }
+    if (signal?.aborted) signal.throwIfAborted();
+    if (data) throw streamApiError(response.status, data);
+    const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+    throw new APIError(
+      response.status,
+      retryable ? "Connexion interrompue. Réessayez dans un instant." : "La demande a échoué.",
+      retryable,
+    );
+  }
+
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (contentType !== "text/event-stream" || !response.body) {
+    detach();
+    void response.body?.cancel().catch(() => {});
+    return fetchExplore(corpora, predicates, opts, signal);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let latest: ExplorePage | undefined;
+  let sawDeep = false;
+  let done = false;
+  let streamError: APIError | undefined;
+
+  const handleFrame = (event: string, rawData: string) => {
+    if (signal?.aborted) return;
+    if (event === "fast" || event === "deep") {
+      const page = JSON.parse(rawData) as ExplorePage;
+      if (event === "fast" && sawDeep) return;
+      if (event === "deep") sawDeep = true;
+      latest = page;
+      callbacks.onStage?.(event, page);
+    } else if (event === "done") {
+      done = true;
+    } else if (event === "error") {
+      const payload = JSON.parse(rawData) as {
+        status?: number;
+        code?: string;
+        message?: string;
+        retryable?: boolean;
+        field?: string;
+      };
+      streamError = streamApiError(payload.status ?? 503, payload);
+    }
+  };
+
+  const drainBuffer = (flush: boolean) => {
+    const normalized = buffer.replace(/\r\n/g, "\n");
+    const blocks = normalized.split("\n\n");
+    buffer = flush ? "" : (blocks.pop() ?? "");
+    for (const block of blocks) {
+      if (!block.trim()) continue;
+      const frame = parseSSEBlock(block);
+      if (frame) handleFrame(frame.event, frame.data);
+      if (done || streamError) break;
+    }
+  };
+
+  try {
+    while (!done && !streamError) {
+      const { value, done: eof } = await reader.read();
+      if (signal?.aborted) signal.throwIfAborted();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+        drainBuffer(false);
+      }
+      if (eof) {
+        buffer += decoder.decode();
+        drainBuffer(true);
+        break;
+      }
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // If fast results were already painted, keep them cleanly instead of wiping the view.
+    if (latest) return latest;
+    throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
+  } finally {
+    detach();
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+
+  if (signal?.aborted) signal.throwIfAborted();
+  if (streamError && !latest) throw streamError;
+  if (latest) return latest;
+  throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
+}
 
 // An exact count may take the engine 25 s, and the
 // facade chains a few; a fast one answers within seconds.

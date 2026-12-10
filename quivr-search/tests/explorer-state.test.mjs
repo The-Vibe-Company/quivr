@@ -12,10 +12,12 @@ import {
   rangeLabel,
   readState,
   searchTimingMs,
+  streamExplore,
   textsOf,
   wordCount,
   writeState,
 } from "../src/lib/explore.ts";
+import { APIError } from "../src/lib/search.ts";
 
 test("Explorer links keep explicit profiles and omit default or invalid values", () => {
   for (const profile of ["fast", "deep"]) {
@@ -282,4 +284,133 @@ test("fetchExplore gives browsing the 35-second client guideline and searches th
 
   await fetchExplore(["c1"], [], { q: "harbor" });
   assert.equal(deadline.mock.calls.at(-1).arguments[0], 40_000);
+});
+
+test("streamExplore parses chunked SSE stages, falls back to fetchExplore when unsupported, and handles degraded/error/abort cleanly", async (t) => {
+  const encoder = new TextEncoder();
+  const streamFrom = (chunks) =>
+    new ReadableStream({
+      async start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
+          await Promise.resolve();
+        }
+        controller.close();
+      },
+    });
+
+  // 1. Multi-chunk SSE with split UTF-8, CRLF, keepalive comments, fast -> deep -> done.
+  const fastPayload = JSON.stringify({ items: [{ record_id: "r1", title: "Café rapide" }], timing: { fuse: 12 } });
+  const deepPayload = JSON.stringify({ items: [{ record_id: "r2", title: "Résultat affiné" }], timing: { rerank: 210 } });
+  const fastBytes = encoder.encode(`: keepalive\r\nevent: fast\r\ndata: ${fastPayload}\r\n\r\n`);
+  const splitAt = fastBytes.indexOf(0xc3) + 1; // Split right in the middle of the 2-byte UTF-8 "é".
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url: String(url), accept: init?.headers?.Accept });
+    return new Response(
+      streamFrom([
+        fastBytes.subarray(0, splitAt),
+        fastBytes.subarray(splitAt),
+        `event: deep\ndata: ${deepPayload}\n\nevent: done\ndata: {"stage":"deep"}\n\n`,
+      ]),
+      { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } },
+    );
+  });
+
+  const stages = [];
+  const final = await streamExplore(
+    ["c1"],
+    [],
+    { q: "café", modality: "text", profile: "deep" },
+    { onStage: (stage, page) => stages.push({ stage, ids: page.items.map((i) => i.record_id), title: page.items[0]?.title }) },
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(new URL(calls[0].url, "http://local").pathname, "/demo/explore/stream");
+  assert.equal(calls[0].accept, "text/event-stream");
+  assert.deepEqual(stages, [
+    { stage: "fast", ids: ["r1"], title: "Café rapide" },
+    { stage: "deep", ids: ["r2"], title: "Résultat affiné" },
+  ]);
+  assert.deepEqual(final.items.map((i) => i.record_id), ["r2"]);
+
+  // 2. Seamless fallback to fetchExplore JSON on 404 or non-SSE content-type.
+  const fallbackUrls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const u = String(url);
+    fallbackUrls.push(new URL(u, "http://local").pathname);
+    if (u.startsWith("/demo/explore/stream")) {
+      return new Response(JSON.stringify({ message: "Not mocked" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ items: [{ record_id: "r_json" }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+  const fromFallback = await streamExplore(["c1"], [], { q: "port", modality: "text", profile: "deep" });
+  assert.deepEqual(fallbackUrls, ["/demo/explore/stream", "/demo/explore"]);
+  assert.deepEqual(fromFallback.items.map((i) => i.record_id), ["r_json"]);
+
+  // 3. HTTP 401/422 does NOT fall back to fetchExplore; throws APIError directly.
+  const authUrls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    authUrls.push(new URL(String(url), "http://local").pathname);
+    return new Response(JSON.stringify({ message: "Ouvrez la démo pour continuer." }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+  await assert.rejects(
+    streamExplore(["c1"], [], { q: "port" }),
+    (err) => err instanceof APIError && err.status === 401,
+  );
+  assert.deepEqual(authUrls, ["/demo/explore/stream"]);
+
+  // 4. Stream ending with done (or dropping) after fast succeeded keeps fast results cleanly.
+  let pullCount = 0;
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response(
+      new ReadableStream({
+        pull(controller) {
+          if (pullCount++ === 0) controller.enqueue(encoder.encode(`event: fast\ndata: ${fastPayload}\n\n`));
+          else controller.error(new Error("connection reset"));
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    ),
+  );
+  const keptFast = await streamExplore(["c1"], [], { q: "port" });
+  assert.deepEqual(keptFast.items.map((i) => i.record_id), ["r1"]);
+
+  // 5. event: error with no prior stage rejects with APIError.
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response(
+      streamFrom([`event: error\ndata: ${JSON.stringify({ status: 503, code: "demo_unavailable", message: "Indisponible", retryable: true })}\n\n`]),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    ),
+  );
+  await assert.rejects(
+    streamExplore(["c1"], [], { q: "port" }),
+    (err) => err instanceof APIError && err.status === 503 && err.retryable === true,
+  );
+
+  // 6. Client abort cancels stream and rejects with AbortError.
+  const controller = new AbortController();
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const readSignal = init.signal;
+    return new Response(
+      new ReadableStream({
+        start(streamCtrl) {
+          readSignal.addEventListener("abort", () => streamCtrl.error(readSignal.reason), { once: true });
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+  });
+  const pending = streamExplore(["c1"], [], { q: "port" }, {}, controller.signal);
+  await Promise.resolve();
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
 });
