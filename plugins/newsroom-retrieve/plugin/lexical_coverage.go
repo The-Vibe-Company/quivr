@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"math"
-	"strings"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -32,29 +31,108 @@ func (c configuration) lexicalCoverageScale(query string, lexical []quivrplugin.
 	return math.Pow(lexicalPoolCoverage(aspects, lexical), c.LexicalCoveragePower)
 }
 
+// aspectCoverage streams content tokens against the query aspects and records
+// which aspects matched. It walks the candidate text in place, so it never
+// builds an evidence string or a full token set for a candidate.
+type aspectCoverage struct {
+	aspects  map[string]struct{}
+	covered  map[string]struct{}
+	sawToken bool
+}
+
+func newAspectCoverage(aspects []string) aspectCoverage {
+	distinct := make(map[string]struct{}, len(aspects))
+	for _, aspect := range aspects {
+		distinct[aspect] = struct{}{}
+	}
+	return aspectCoverage{
+		aspects: distinct,
+		covered: make(map[string]struct{}, len(distinct)),
+	}
+}
+
+// addText scans one evidence field and reports whether more aspects remain
+// uncovered, letting callers stop as soon as the coverage is complete.
+func (c *aspectCoverage) addText(text string) bool {
+	if len(c.covered) == len(c.aspects) {
+		return false
+	}
+	forEachCoverageToken(text, func(token string) bool {
+		c.sawToken = true
+		if _, ok := c.aspects[token]; ok {
+			c.covered[token] = struct{}{}
+		}
+		return len(c.covered) < len(c.aspects)
+	})
+	return len(c.covered) < len(c.aspects)
+}
+
+func (c *aspectCoverage) addMetadata(m *quivrplugin.CommonMetadata) bool {
+	if m == nil {
+		return true
+	}
+	if !c.addText(m.Source) {
+		return false
+	}
+	lists := [...][]string{m.Author, m.Subjects, m.Tags, m.Country, m.Place, m.Persons}
+	for _, values := range lists {
+		for _, value := range values {
+			if !c.addText(value) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// forEachCoverageToken walks the folded, lightly-stemmed content tokens of
+// text without building an intermediate token slice. It stops when visit
+// returns false.
+func forEachCoverageToken(text string, visit func(string) bool) bool {
+	start := -1
+	for i, r := range text {
+		if !contentSeparator(r) {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 {
+			if token := contentToken(text[start:i]); token != "" && !visit(token) {
+				return false
+			}
+			start = -1
+		}
+	}
+	if start >= 0 {
+		if token := contentToken(text[start:]); token != "" && !visit(token) {
+			return false
+		}
+	}
+	return true
+}
+
 // lexicalPoolCoverage is the share of aspects that occur in the text or
 // metadata of at least one candidate, with the tokenization of the aspects.
 func lexicalPoolCoverage(aspects []string, lexical []quivrplugin.Candidate) float64 {
-	pool := make(map[string]bool, 256)
-	for _, cand := range lexical {
-		for t := range tokenSetOf(lexicalEvidence(cand)) {
-			pool[t] = true
+	coverage := newAspectCoverage(aspects)
+	for i := range lexical {
+		cand := &lexical[i]
+		if !coverage.addText(cand.Title) ||
+			!coverage.addText(cand.Text) ||
+			!coverage.addText(cand.PassageText) ||
+			!coverage.addText(cand.LeadPassage) ||
+			!coverage.addMetadata(cand.CommonMetadata) {
+			break
 		}
 	}
 	covered := 0
-	for _, a := range aspects {
-		if pool[a] {
+	for _, aspect := range aspects {
+		if _, ok := coverage.covered[aspect]; ok {
 			covered++
 		}
 	}
 	return float64(covered) / float64(len(aspects))
-}
-
-// lexicalEvidence is the text a BM25 hit can have matched on: title, body,
-// lead and the CommonMetadata fields the source text carries.
-func lexicalEvidence(c quivrplugin.Candidate) string {
-	parts := []string{c.Title, c.Text, c.PassageText, c.LeadPassage}
-	return strings.Join(appendEvidenceMetadata(parts, c.CommonMetadata), " ")
 }
 
 // candidateLexicalCoverageScale returns a per-candidate dampening factor in
@@ -69,21 +147,56 @@ func candidateLexicalCoverageScale(aspects []string, b *recordBundle) float64 {
 	if len(aspects) < 2 || b == nil {
 		return 1
 	}
-	parts := []string{b.Title, b.LeadPassage, b.BestSeg.Title, b.BestSeg.Text, b.BestSeg.PassageText, b.BestSeg.LeadPassage}
-	if b.LexSeg != nil {
-		parts = append(parts, b.LexSeg.Title, b.LexSeg.Text, b.LexSeg.PassageText, b.LexSeg.LeadPassage)
+	coverage := newAspectCoverage(aspects)
+	open := coverage.addText(b.Title)
+	if open {
+		open = coverage.addText(b.LeadPassage)
 	}
-	if b.LeadSeg != nil {
-		parts = append(parts, b.LeadSeg.Title, b.LeadSeg.Text, b.LeadSeg.PassageText, b.LeadSeg.LeadPassage)
+	if open {
+		open = coverage.addText(b.BestSeg.Title)
 	}
-	evidence := strings.Join(appendEvidenceMetadata(parts, b.CommonMetadata), " ")
-	tokens := tokenSetOf(evidence)
-	if len(tokens) == 0 {
+	if open {
+		open = coverage.addText(b.BestSeg.Text)
+	}
+	if open {
+		open = coverage.addText(b.BestSeg.PassageText)
+	}
+	if open {
+		open = coverage.addText(b.BestSeg.LeadPassage)
+	}
+	if open && b.LexSeg != nil {
+		open = coverage.addText(b.LexSeg.Title)
+		if open {
+			open = coverage.addText(b.LexSeg.Text)
+		}
+		if open {
+			open = coverage.addText(b.LexSeg.PassageText)
+		}
+		if open {
+			open = coverage.addText(b.LexSeg.LeadPassage)
+		}
+	}
+	if open && b.LeadSeg != nil {
+		open = coverage.addText(b.LeadSeg.Title)
+		if open {
+			open = coverage.addText(b.LeadSeg.Text)
+		}
+		if open {
+			open = coverage.addText(b.LeadSeg.PassageText)
+		}
+		if open {
+			open = coverage.addText(b.LeadSeg.LeadPassage)
+		}
+	}
+	if open {
+		coverage.addMetadata(b.CommonMetadata)
+	}
+	if !coverage.sawToken {
 		return 1
 	}
 	covered := 0
-	for _, a := range aspects {
-		if tokens[a] {
+	for _, aspect := range aspects {
+		if _, ok := coverage.covered[aspect]; ok {
 			covered++
 		}
 	}
