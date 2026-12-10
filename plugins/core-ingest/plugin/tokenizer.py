@@ -13,6 +13,7 @@ TOKENIZER_SHA256 = '0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_ITEMS = 512
 MAX_TEXT_BYTES = 2 * 1024 * 1024
+STDIO_BUFFER = 1 << 20
 
 
 def load(path):
@@ -23,28 +24,53 @@ def load(path):
     return tokenizer
 
 
+# Compact separators: the Go side only parses the JSON, so the default ", "/": " padding is wasted bytes.
+encode_json = json.JSONEncoder(ensure_ascii=True, separators=(',', ':')).encode
+
+
+def utf8_len(text):
+    # ASCII strings are their own UTF-8 encoding; anything else is encoded, which still rejects lone surrogates.
+    return len(text) if text.isascii() else len(text.encode('utf-8'))
+
+
 def encode(tokenizer, request):
-    if len(request) > MAX_ITEMS or sum(len(x['text'].encode('utf-8')) for x in request) > MAX_TEXT_BYTES: raise ValueError('tokenizer batch limit')
-    result = []
-    for item in request:
-        encoded = tokenizer.encode(item['text'], add_special_tokens=item['special'])
-        result.append(dict(tokens=len(encoded.ids), offsets=encoded.offsets))
+    if len(request) > MAX_ITEMS or sum(utf8_len(x['text']) for x in request) > MAX_TEXT_BYTES: raise ValueError('tokenizer batch limit')
+    # Rust encode_batch takes one add_special_tokens flag per call: group the items by flag, encode each group in
+    # one call (a lone item keeps the single encode) and put the results back in request order.
+    plain, special = [], []
+    for index, item in enumerate(request):
+        flag = item['special']
+        if flag is True: special.append(index)
+        elif flag is False: plain.append(index)
+        else: raise TypeError('tokenizer special flag')
+    result = [None] * len(request)
+    for indexes, flag in ((plain, False), (special, True)):
+        if len(indexes) == 1:
+            encodings = (tokenizer.encode(request[indexes[0]]['text'], add_special_tokens=flag),)
+        elif indexes:
+            encodings = tokenizer.encode_batch([request[i]['text'] for i in indexes], add_special_tokens=flag)
+        else:
+            continue
+        for i, encoded in zip(indexes, encodings):
+            result[i] = {'tokens': len(encoded), 'offsets': encoded.offsets}
     return result
 
 
 def serve():
     tokenizer = load(sys.argv[1])
-    stdin, stdout = sys.stdin.buffer, sys.stdout
-    stdout.write('ready\n'); stdout.flush()
+    # Nothing has been read or written yet: reopen stdio as 1 MiB binary buffers (one syscall per typical response).
+    stdin = open(sys.stdin.fileno(), 'rb', buffering=STDIO_BUFFER, closefd=False)
+    stdout = open(sys.stdout.fileno(), 'wb', buffering=STDIO_BUFFER, closefd=False)
+    stdout.write(b'ready\n'); stdout.flush()
     while True:
         line = stdin.readline(MAX_REQUEST_BYTES + 2)
         if not line: return
         if not line.endswith(b'\n'): raise ValueError('tokenizer request framing')
         try:
-            response = json.dumps(encode(tokenizer, json.loads(line)), ensure_ascii=True)
+            response = encode_json(encode(tokenizer, json.loads(line))).encode('ascii')
         except Exception:
-            response = 'null'
-        stdout.write(response + '\n'); stdout.flush()
+            response = b'null'
+        stdout.write(response); stdout.write(b'\n'); stdout.flush()
 
 
 try: serve()
