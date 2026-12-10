@@ -525,3 +525,83 @@ test("says when the cited Version or passage cannot be shown, and marks nothing 
   await expect(drawer.locator("mark[data-citation]")).toHaveCount(0);
   await expect(drawer).not.toContainText("ont cessé le travail ce matin");
 });
+
+const FILLER = Array.from({ length: 30 }, (_, i) => `Paragraphe ${i + 1} : rappel du contexte, sans le passage cité.`).join("\n\n");
+const LONG_BODY = `${FILLER}\n\nLes conducteurs du réseau de tramway menacent de cesser le travail demain. Les lignes restent ouvertes.`;
+const LONG_START = Array.from(LONG_BODY.slice(0, LONG_BODY.indexOf("menacent"))).length;
+const LONG_OLDER = {
+  record_id: "rec_tram",
+  version_id: "ver_tram_0",
+  manifest: {
+    parts: [
+      { key: "title", role: "title", content: { kind: "text", text: "Les conducteurs de tramway menacent de cesser le travail" } },
+      { key: "body", role: "body", content: { kind: "text", text: LONG_BODY } },
+    ],
+  },
+  extensions: {},
+  availability: { state: "retrieval_ready", searchable: true, is_current: false },
+};
+
+// Holds every request a pattern matches until released, then lets the fake engine answer.
+async function hold(page: Page, pattern: string, json?: object) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let seen!: () => void;
+  const requested = new Promise<void>((resolve) => (seen = resolve));
+  await page.route(pattern, async (route) => {
+    seen();
+    await released;
+    await (json ? route.fulfill({ json }) : route.fallback());
+  });
+  return { requested, release };
+}
+
+for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
+  for (const first of ["cited Version", "record detail"] as const)
+    test(`keeps the cited oldest Version whichever answer comes first: ${first} (${size.width} px)`, async ({ page }) => {
+      await page.setViewportSize(size);
+      await serve(page);
+      await citing(page, { ...OLDER, start: LONG_START, end: LONG_START + 36 });
+      await page.goto("/?view=agent");
+      await ask(page, "Que disaient les conducteurs ?");
+      // A cold open: the document's detail (latest Version) and the cited Version, both in flight.
+      const detail = await hold(page, "**/demo/explore/records/rec_tram");
+      // The cited oldest Version is long: its passage is far below the fold, so only a
+      // scroll after the page mounts brings it into view.
+      const cited = await hold(page, "**/v0/records/rec_tram/versions/ver_tram_0", LONG_OLDER);
+      await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+      await Promise.all([detail.requested, cited.requested]);
+      const [early, late] = first === "cited Version" ? [cited, detail] : [detail, cited];
+      const earlyUrl = first === "cited Version" ? /versions\/ver_tram_0$/ : /explore\/records\/rec_tram$/;
+      const answered = page.waitForResponse(earlyUrl);
+      early.release();
+      await answered;
+      late.release();
+
+      const drawer = page.getByRole("dialog", { name: "Source 1" });
+      const mark = drawer.locator("mark[data-citation]");
+      await expect(mark).toHaveText("menacent de cesser le travail demain");
+      await expect(mark).toBeInViewport();
+      await expect(drawer.getByRole("heading", { level: 2 })).toBeFocused();
+      await expect(drawer).not.toContainText("Chargement du texte");
+      await expect(drawer).not.toContainText("ont cessé le travail ce matin");
+    });
+
+test("marks a citation into the title Part, in the drawer and in the Explorer", async ({ page }) => {
+  await serve(page);
+  await citing(page, { ...OLDER, part_key: "title", start: 0, end: 26, quote: "Les conducteurs de tramway" });
+  await page.goto("/?view=agent");
+  await ask(page, "Que disaient les conducteurs ?");
+  await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+  const drawer = page.getByRole("dialog", { name: "Source 1" });
+  const heading = drawer.getByRole("heading", { level: 2 });
+  await expect(heading.locator("mark[data-citation]")).toHaveText("Les conducteurs de tramway");
+  // The older Version's title, not the newer one's.
+  await expect(heading).toHaveText("Les conducteurs de tramway menacent de cesser le travail");
+  await expect(drawer.getByRole("alert")).toHaveCount(0);
+
+  await drawer.getByRole("button", { name: "Ouvrir dans l’Explorer" }).click();
+  const explored = page.getByRole("article").getByRole("heading", { level: 2 });
+  await expect(explored.locator("mark[data-citation]")).toHaveText("Les conducteurs de tramway");
+  await expect(page.getByRole("article").getByRole("alert")).toHaveCount(0);
+});
