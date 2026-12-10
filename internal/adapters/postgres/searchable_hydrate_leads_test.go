@@ -624,7 +624,7 @@ func BenchmarkHydrateWarmLeads(b *testing.B) {
 }
 
 // TestHydrationStreamsShardsAsTheyComplete owns HydrateStreaming: a search
-// page on a pool of 64 shards twelve ways, each shard reports its hits at
+// page on a pool of 64 shards six ways, each shard reports its hits at
 // their batch indexes exactly as the result holds them, and Service.Hydrate
 // still rechecks after cold prefetched reads but not when every blob is warm.
 func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
@@ -661,8 +661,8 @@ func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l := statements.lookups.Load(); l != 12 || parts != 12 {
-		t.Fatalf("%d lookups streamed in %d parts, want twelve shards", l, parts)
+	if l := statements.lookups.Load(); l != 6 || parts != 6 {
+		t.Fatalf("%d lookups streamed in %d parts, want six shards", l, parts)
 	}
 	if len(found) != len(batch) || !reflect.DeepEqual(streamed, found) {
 		t.Fatalf("streamed %d candidates, hydrated %d of %d; want every candidate streamed as hydrated", len(streamed), len(found), len(batch))
@@ -679,8 +679,8 @@ func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
 		if err != nil || len(hits) != len(batch) {
 			t.Fatalf("%s: hydrated %d of %d: %v", run.name, len(hits), len(batch), err)
 		}
-		if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 12 || r != run.rechecks {
-			t.Fatalf("%s hydration sent %d lookups and %d rechecks, want twelve shards and %d", run.name, l, r, run.rechecks)
+		if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 6 || r != run.rechecks {
+			t.Fatalf("%s hydration sent %d lookups and %d rechecks, want six shards and %d", run.name, l, r, run.rechecks)
 		}
 		want = hits
 	}
@@ -693,7 +693,7 @@ func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("mixed sharded hydration returned %d/%d canonical hits: %v", len(got), len(want), err)
 	}
-	if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 13 || r != 0 {
-		t.Fatalf("mixed warm hydration sent %d lookups and %d rechecks, want one hot lookup, twelve shards and no separate recheck", l, r)
+	if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 7 || r != 0 {
+		t.Fatalf("mixed warm hydration sent %d lookups and %d rechecks, want one hot lookup, six shards and no separate recheck", l, r)
 	}
 }

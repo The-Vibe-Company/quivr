@@ -806,7 +806,7 @@ func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.C
 			include[i] = c.IncludeLead
 			d := c.DisplayPayload
 			if hot {
-				missing[i] = d != nil && (d.Compact || d.Region != nil) && len(d.CommonMetadata) == 0
+				missing[i] = (d == nil && c.Text != "") || (d != nil && (d.Compact || d.Region != nil) && len(d.CommonMetadata) == 0)
 			} else {
 				missing[i] = d == nil || len(commonMetadataObject(d.CommonMetadata)) == 0 ||
 					(c.VersionID != "" && d.VersionID != "" && c.VersionID != d.VersionID)
@@ -1101,17 +1101,13 @@ const hydrateShardThreshold = 128
 
 // hydrateShardMin is the fewest candidates one hydration shard looks up.
 // Smaller batches stay one statement on one connection: their few cold seeks
-// do not repay a shared snapshot's extra round-trips. Each backend runs a
-// shard's index seeks one synchronous page read at a time, so a search page
-// (about 200 candidates plus their leads) shards twelve ways to keep twelve
-// cold random page reads in flight instead of one.
+// do not repay a shared snapshot's extra round-trips.
 const hydrateShardMin = 16
 
-// hydrateMaxShards caps per-search connection fan-out; pool sizing further
-// bounds it to at most a quarter of MaxConns so concurrent searches do not
-// starve the pool. Shards overlap cold random page reads across storage I/O
-// queues.
-const hydrateMaxShards = 12
+// hydrateMaxShards caps per-search connection fan-out for batches at or above
+// hydrateShardThreshold; pool sizing further bounds it to at most a quarter of
+// MaxConns so concurrent searches do not starve the pool.
+const hydrateMaxShards = 6
 
 func hydrateShards(candidates int, maxConns int32) int {
 	if candidates < hydrateShardThreshold {
@@ -1150,7 +1146,7 @@ func (s ProjectionStore) HydrateStreaming(ctx context.Context, scope corpus.Scop
 		return map[int]content.Located{}, nil
 	}
 	for _, c := range cs {
-		if c.DisplayPayload != nil {
+		if c.DisplayPayload != nil || c.Text != "" {
 			return s.hydrateProjected(ctx, scope, cs, ready)
 		}
 	}
@@ -1319,7 +1315,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			continue
 		}
 		d := c.DisplayPayload
-		if d == nil || needsExtensionsBlob && len(extensionsBlob) == 0 || sourceRanges > 1 && len(rangesJSON) == 0 {
+		if (d == nil && c.Text == "") || needsExtensionsBlob && len(extensionsBlob) == 0 || sourceRanges > 1 && len(rangesJSON) == 0 {
 			fallback = append(fallback, i)
 			continue
 		}
@@ -1382,7 +1378,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		}
 		lead := false
 		if c.IncludeLead && p.Derivation.Ordinal > 0 && leadID != c.SegmentID && (simpleText || !imageWithoutLead) {
-			if leadID != "" && d.LeadSegmentID == leadID && content.VerifiesPassage(d.LeadText, leadDigest) {
+			if d != nil && leadID != "" && d.LeadSegmentID == leadID && content.VerifiesPassage(d.LeadText, leadDigest) {
 				l.Lead = &content.Located{VerifiedText: true, Hydrated: content.Hydrated{
 					Segment: content.Segment{ID: leadID, Text: d.LeadText},
 				}}
@@ -1398,7 +1394,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		h.Availability = content.Availability{State: "retrieval_ready", Current: true, Searchable: true}
 		// The fenced identities bind this display metadata to the immutable
 		// Version. Only canonical records and coverage authorize serving.
-		if len(d.CommonMetadata) > 0 {
+		if d != nil && len(d.CommonMetadata) > 0 {
 			h.CommonMetadata = d.CommonMetadata
 		} else {
 			h.CommonMetadata = commonMetadataObject(commonMetadata)
@@ -1433,7 +1429,7 @@ func splitSourceExcerpts(text, separator, partKey string, start, end int, ranges
 	}
 	total := utf8.RuneCountInString(separator) * (len(ranges) - 1)
 	for _, r := range ranges {
-		if r.Start < 0 || r.End <= r.Start || r.End-r.Start > len(text) {
+		if r.PartKey == "" || r.Start < 0 || r.End <= r.Start || r.End-r.Start > len(text) {
 			return nil, false
 		}
 		total += r.End - r.Start
@@ -1467,6 +1463,9 @@ func splitSourceExcerpts(text, separator, partKey string, start, end int, ranges
 func matchesDisplay(c content.Candidate, h *content.Hydrated) bool {
 	d := c.DisplayPayload
 	p := &h.Segment
+	if d == nil {
+		return c.Text != "" && (c.VersionID == "" || c.VersionID == h.VersionID) && content.VerifiesPassage(c.Text, h.TextSHA256)
+	}
 	if d.Compact {
 		// Legacy lexical legs do not return a Version ID during ranking.
 		// The later display read carries it from the same row as the text.
