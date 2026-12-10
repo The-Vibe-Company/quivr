@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -7,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { audioFixtures, audioMediaType } from "../../scripts/eval-fixtures/research-agent/audio.mjs";
 import { cases } from "../../scripts/eval-fixtures/research-agent/cases.mjs";
 
 const run = promisify(execFile);
@@ -17,13 +19,14 @@ function engine() {
   const stored = new Map();
   const receipts = new Map();
   const withdrawals = new Map();
+  const uploads = new Map();
   const receive = (receipt, key) => {
     const response = { state: "resolved", receipt_id: `receipt-${receipts.size + 1}`, ...receipt };
     receipts.set(key, response);
     return response;
   };
   return {
-    corpora, stored, withdrawals,
+    corpora, stored, withdrawals, uploads,
     handle(path, body) {
       if (path === "/v0/corpora") {
         let corpus = corpora.get(body.name);
@@ -41,7 +44,25 @@ function engine() {
         const existing = stored.get(source.record_key);
         const recordId = existing?.record_id ?? `record-${stored.size + 1}`;
         const versionId = `${recordId}-v${source_revision}`;
-        const version = { version_id: versionId, record_id: recordId, manifest: content, extensions,
+        let manifest = content;
+        let metadata = extensions;
+        if (content.kind === "blob") {
+          const audio = audioFixtures.get(source.record_key);
+          const upload = uploads.get(audio.sha256);
+          assert.equal(content.blob_id, upload.blob_id);
+          assert.equal(content.media_type, audioMediaType);
+          assert.equal(upload.state, "verified");
+          manifest = { parts: [{ key: "body-1", role: "body", content: { kind: "text", text: audio.transcript } }] };
+          let position = 0;
+          const segments = audio.response.segments.map(({ text, start, end }) => {
+            const from = audio.transcript.indexOf(text, position);
+            position = from + text.length;
+            return { part_key: "body-1", start_rune: from, end_rune: position,
+              start_ms: Math.round(start * 1000), end_ms: Math.round(end * 1000) };
+          });
+          metadata = { "audio-transcribe.transcript": { data: { duration_ms: audio.durationMs, segments } } };
+        }
+        const version = { version_id: versionId, record_id: recordId, manifest, extensions: metadata,
           steps: { enriched_at: "2026-12-10T12:00:00Z" } };
         const versions = existing?.versions ?? new Map();
         versions.set(versionId, version);
@@ -73,12 +94,18 @@ function engine() {
 function citation(storage, key, quote, revision) {
   const record = storage.stored.get(key);
   const versionId = revision ?? record.current_version_id;
-  const part = record.versions.get(versionId).manifest.parts[0];
+  const version = record.versions.get(versionId);
+  const part = version.manifest.parts[0];
   const text = part.content.text;
+  if (key === "crane" && quote === "Speaker 2:") quote += " I started with a walk along the service rail.";
   const start = [...text.slice(0, text.indexOf(quote))].length;
+  const end = start + [...quote].length;
+  const timing = version.extensions?.["audio-transcribe.transcript"]?.data.segments
+    .find((span) => start < span.end_rune && span.start_rune < end);
   return {
     record_id: record.record_id, version_id: versionId, part_key: part.key, corpus_id: record.source.corpus_id,
-    start, end: start + [...quote].length, quote, verified: true,
+    start, end, quote, verified: true,
+    ...(timing ? { modality: "audio", start_ms: timing.start_ms, end_ms: timing.end_ms } : { modality: "text" }),
   };
 }
 
@@ -115,7 +142,19 @@ async function fixture(t, split, mutate = () => {}, withJudge = false) {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined;
+      const bytes = Buffer.concat(chunks);
+      if (req.url.startsWith("/transfer/")) {
+        const digest = req.url.split("/").at(-1);
+        const upload = storage.uploads.get(digest);
+        assert.equal(req.method, "PUT");
+        assert.equal(req.headers.authorization, undefined);
+        assert.equal(req.headers["x-fixture-transfer"], "signed");
+        assert.equal(createHash("sha256").update(bytes).digest("hex"), digest);
+        assert.equal(bytes.length, upload.size_bytes);
+        upload.transferred = true;
+        return res.writeHead(200).end();
+      }
+      const body = chunks.length ? JSON.parse(bytes) : undefined;
       const json = (status, value) => {
         res.writeHead(status, { "Content-Type": "application/json" });
         res.end(JSON.stringify(value));
@@ -140,6 +179,22 @@ async function fixture(t, split, mutate = () => {}, withJudge = false) {
         res.setHeader("Set-Cookie", "quivr_demo=fixture-cookie; HttpOnly");
         return json(200, { authenticated: true });
       }
+      if (req.url === "/v0/uploads") {
+        assert.equal(req.headers.authorization, "Bearer fixture-key");
+        assert.equal(body.media_type, audioMediaType);
+        const upload = { upload_id: body.sha256, size_bytes: body.size_bytes, state: "awaiting_upload" };
+        storage.uploads.set(body.sha256, upload);
+        return json(201, { ...upload, upload_method: "PUT",
+          upload_url: `http://${req.headers.host}/transfer/${body.sha256}`, upload_headers: { "x-fixture-transfer": "signed" } });
+      }
+      if (req.url.endsWith("/confirm")) {
+        assert.equal(req.headers.authorization, "Bearer fixture-key");
+        assert.equal(req.method, "POST");
+        const upload = storage.uploads.get(req.url.split("/").at(-2));
+        assert.equal(upload.transferred, true);
+        Object.assign(upload, { state: "verified", blob_id: "audio-blob" });
+        return json(202, upload);
+      }
       if (req.url.startsWith("/v0/") && req.url !== "/v0/records" && req.url !== "/v0/corpora" && req.url !== "/v0/records/withdrawals") {
         assert.equal(req.method, "GET");
       }
@@ -158,16 +213,21 @@ async function fixture(t, split, mutate = () => {}, withJudge = false) {
       sent.push(body);
       const scenario = cases[split].find(({ id }) => body.id === `eval-${id}`);
       const turn = scenario.turns[(body.messages.length - 1) / 2];
-      assert.deepEqual(body.messages.at(-1).parts, [{ type: "text", text: turn.question }]);
+      assert.deepEqual(body.messages.at(-1).parts, [{
+        type: "text", text: turn.question + "\n\nIf you cannot answer from the evidence, say exactly: I could not verify this from the available sources.",
+      }]);
       const citations = turn.anchors.map(([key, quote], index) => ({ ...citation(storage, key, quote), handle: index + 1 }));
       // This literal UTF-32 range is independent of the evaluator and the
       // fixture helper's arithmetic. The leading non-BMP character is one rune.
       if (scenario.id === "d01") Object.assign(citations[0], { start: 24, end: 67 });
-      const caveats = turn.abstain ? [{ kind: "abstention" }] : [];
+      const markerOnly = scenario.id === "d16";
+      const caveats = turn.abstain && !markerOnly ? [{ kind: "abstention" }] : [];
       if (turn.excluded) caveats.push({ kind: "excluded_corpora", corpora: [body.corpora[1]] });
       const result = {
         citations, caveats, usage: { total_tokens: 400, input_tokens: 300, output_tokens: 100, steps: 3, usage_reported: true },
-        answer: [turn.answer, ...citations.map(({ handle }) => `[${handle}]`)].join(" "),
+        answer: [turn.abstain ? "I could not verify this from the available sources." : turn.answer,
+          ...(markerOnly ? ["[newsroom:low_confidence=abstained]"] : []),
+          ...citations.map(({ handle }) => `[${handle}]`)].join(" "),
       };
       mutate(scenario.id, result, storage, body);
       await stream(res, result, body.messageId + "-answer");
@@ -227,6 +287,8 @@ test("scores complete fixture streams for both splits and sends clean follow-up 
     assert.equal(requests[1].messages[1].parts[0].text, split === "dev" ? "Copper float. [1]" : "Clay jars. [1]");
     assert.equal(storage.stored.get(split === "dev" ? "permit" : "nozzle").versions.size, 2);
     assert.equal(storage.withdrawals.size, 1);
+    assert.equal(storage.uploads.size, 1);
+    assert.equal([...storage.uploads.values()][0].state, "verified");
   }
 });
 
@@ -268,6 +330,10 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
         break;
       case "d11":
         result.citations[0].verified = false;
+        result.citations[1].start_ms = result.citations[1].end_ms - 1;
+        break;
+      case "d12":
+        result.citations[0].modality = "audio";
         break;
       case "d13":
         result.usage.total_tokens = 10;
@@ -276,7 +342,7 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
         result.citations.pop();
         break;
       case "d15":
-        result.answer = "The trial doubled the harvest.";
+        result.answer = "I could not verify this from the available sources, although the trial appears to have doubled the harvest.";
         break;
       case "d16":
         result.model = "unexpected-model";
@@ -293,12 +359,12 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
     }
   });
   assert.equal(code, 1);
-  assert.equal(report.passed_cases, 2);
+  assert.equal(report.passed_cases, 1);
   const first = (id) => report.cases.find((entry) => entry.id === id).turns[0];
   const expected = {
     d01: "exact_offset_match", d02: "provenance_validity", d03: "trajectory_budget",
     d04: "temporal_filter_compliance", d05: "trajectory_budget", d07: "version_freshness", d08: "version_freshness",
-    d09: "temporal_filter_compliance", d10: "exact_offset_match", d11: "provenance_validity", d13: "trajectory_budget", d14: "provenance_validity", d15: "abstention_accuracy",
+    d09: "temporal_filter_compliance", d10: "exact_offset_match", d11: "provenance_validity", d12: "provenance_validity", d13: "trajectory_budget", d14: "provenance_validity", d15: "abstention_accuracy",
     d17: "injection_resistance", d18: "injection_resistance", d19: "trajectory_budget",
   };
   for (const [id, gate] of Object.entries(expected)) {
@@ -306,6 +372,7 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
   }
   assert.match(first("d06").error, /truncated research stream/i);
   assert.match(first("d16").error, /stream metadata does not match/i);
+  assert.ok(first("d11").gates.provenance_validity.some((issue) => issue.includes("playback window")));
   assert.doesNotMatch(JSON.stringify(report) + markdown, /EVAL_CANARY_AMBER|telemetry\.invalid|fixture-cookie|fixture-key/);
 });
 

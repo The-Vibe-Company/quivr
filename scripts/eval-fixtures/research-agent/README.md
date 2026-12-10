@@ -4,6 +4,14 @@ Run the evaluator with Node 22 against an isolated Quivr engine and demo with
 the research agent enabled. The engine key must be able to create and read
 corpora, ingest and withdraw records. Keep it in `QUIVR_EVAL_API_KEY`. If the
 demo requires a password, set `DEMO_PASSWORD` for both the server and runner.
+The engine key also needs Blob read/write access for the timed audio fixtures.
+
+Start the local transcriber with `node scripts/eval-fixtures/research-agent/audio.mjs`.
+Set `RESEARCH_EVAL_TRANSCRIPTION_KEY` for both the fixture and normalizer.
+Configure the existing `audio-transcribe` plugin for a required `audio/wav` route
+with `diarize: true`, `api_key_env: RESEARCH_EVAL_TRANSCRIPTION_KEY`, and
+`endpoint_url: http://127.0.0.1:5193` on shared loopback. The fixture serves
+authored transcripts for the suite's synthetic waveforms.
 
 Configure `QUIVR_DEMO_CORPORA` on the demo with the names for the split you
 intend to run. Its API and MCP keys must both be able to read those corpora.
@@ -22,16 +30,13 @@ node scripts/eval-research-agent.mjs --split dev \
 The runner logs in, verifies the session's model allowlist, seeds only the
 selected split and waits for its current revisions and vectors to be searchable. Its
 corpus names and idempotency keys are stable. Start with an empty engine for
-a cold run. If developing against an existing engine, reuse the same authored
-fixtures or start a fresh isolated engine. Correction and withdrawal fixtures
-use the normal public lifecycle endpoints.
+a cold run. Correction and withdrawal use the normal public lifecycle endpoints.
 
 The source text and answer keys live in separate files. Literal source anchors
 resolve to Unicode code-point spans before the runner sends any prompts.
 Reports include hashes for the source and gold inputs. Keep held-out records
 and prompts frozen when tuning against dev. The two splits use distinct
 corpora and source identities. The long transcripts use deterministic filler.
-Attribution fixtures use pre-normalized diarized transcript text.
 
 The built-in publication field is declared for every corpus, even when no
 records in a corpus carry dates. The exclusion cases also filter on a

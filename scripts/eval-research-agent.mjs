@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { cases, categories } from "./eval-fixtures/research-agent/cases.mjs";
+import { audioFixtures, audioMediaType } from "./eval-fixtures/research-agent/audio.mjs";
 import { corpusNames, records } from "./eval-fixtures/research-agent/corpus.mjs";
 
 const gates = [
@@ -18,6 +19,7 @@ const budgets = { fast: { tokens: 24000, steps: 6 }, deep: { tokens: 48000, step
 const sourceNamespace = "research-eval-v1";
 const dateField = "metadata.published_at";
 const mappedDateField = "archive_publication_date";
+const refusalText = "I could not verify this from the available sources.";
 const metrics = ["claim_faithfulness", "abstention_f1", "attribution_precision", "answer_completeness"];
 
 const validString = (value) => typeof value === "string" && value.length > 0;
@@ -74,8 +76,9 @@ function origin(value) {
   return url.origin;
 }
 
-async function request(base, path, { body, headers, signal, status = 200, timeout = 15000 } = {}) {
-  const method = body === undefined ? "GET" : "POST";
+async function request(base, path, {
+  body, headers, signal, status = 200, timeout = 15000, method = body === undefined ? "GET" : "POST",
+} = {}) {
   let response;
   try {
     response = await fetch(base + path, {
@@ -122,11 +125,48 @@ async function seed({ split, quivrUrl, token }) {
       requireValue(receipt.outcome !== "conflict" && receipt.availability?.state !== "quarantined",
         `Could not ingest ${label}`);
       if (receipt.state === "resolved" && (!ready || receipt.availability?.searchable === true
-        || (allowRetired && receipt.availability?.is_current === false))) return receipt;
+        || (allowRetired && receipt.availability?.state === "retrieval_ready"
+          && receipt.availability.is_current === false))) return receipt;
       if (signal.aborted) throw new Error(`Timed out waiting for retrieval readiness of ${label}`);
       await delay(300);
       receipt = await json(path, { signal });
     }
+  }
+
+  async function uploadAudio(key) {
+    const { bytes, sha256 } = audioFixtures.get(key);
+    const upload = await json("/v0/uploads", {
+      body: { size_bytes: bytes.length, sha256, media_type: audioMediaType }, status: 201,
+    });
+    requireValue(validString(upload.upload_id), `Missing audio upload ID for ${key}`);
+    if (upload.state === "verified") {
+      requireValue(validString(upload.blob_id), `Missing verified audio ID for ${key}`);
+      return upload.blob_id;
+    }
+    if (upload.state === "awaiting_upload") {
+      try {
+        requireValue(upload.upload_method === "PUT" && validString(upload.upload_url), "Missing PUT capability");
+        // The transfer capability carries its own headers. Never forward the
+        // engine API key or log the URL or session headers.
+        const transfer = await fetch(upload.upload_url, {
+          method: "PUT", headers: upload.upload_headers, body: bytes, redirect: "error",
+          signal: AbortSignal.timeout(15000),
+        });
+        await transfer.body?.cancel();
+        requireValue(transfer.ok, "Audio transfer refused");
+      } catch {
+        throw new Error(`Audio transfer failed for ${key}`);
+      }
+    }
+    const path = "/v0/uploads/" + encodeURIComponent(upload.upload_id);
+    const signal = AbortSignal.timeout(30000);
+    let result = await json(path + "/confirm", { method: "POST", status: 202, signal });
+    while (result.state === "verifying") {
+      await delay(150);
+      result = await json(path, { signal });
+    }
+    requireValue(result.state === "verified" && validString(result.blob_id), `Audio upload was not verified for ${key}`);
+    return result.blob_id;
   }
 
   const catalog = new Map();
@@ -138,9 +178,9 @@ async function seed({ split, quivrUrl, token }) {
     let current;
     for (const [index, text] of record.versions.entries()) {
       const revision = String(index + 1);
-      const content = {
-        kind: "manifest", parts: [{ key: record.part, role: record.role, content: { kind: "text", text } }],
-      };
+      const content = record.audio
+        ? { kind: "blob", blob_id: await uploadAudio(record.key), media_type: audioMediaType }
+        : { kind: "manifest", parts: [{ key: record.part, role: record.role, content: { kind: "text", text } }] };
       const extensions = record.publishedAt ? {
         "quivr.metadata": { schema_version: "1", data: { published_at: record.publishedAt } },
       } : undefined;
@@ -169,6 +209,7 @@ async function seed({ split, quivrUrl, token }) {
     requireValue(live.record_id === recordId && live.source?.corpus_id === source.corpus_id
       && live.withdrawn === Boolean(record.withdrawn)
       && (record.withdrawn || live.current_version_id === current.version_id), `Unexpected catalog state for ${record.key}`);
+    let audioSpans;
     if (!record.withdrawn) {
       const versionPath = path + "/versions/" + encodeURIComponent(current.version_id);
       const signal = AbortSignal.timeout(120000);
@@ -184,9 +225,15 @@ async function seed({ split, quivrUrl, token }) {
       requireValue(part?.content?.text === record.versions.at(-1)
         && version.extensions?.["quivr.metadata"]?.data?.published_at === record.publishedAt,
       `Canonical source differs from fixture ${record.key}`);
+      if (record.audio) {
+        const timing = version.extensions?.["audio-transcribe.transcript"]?.data;
+        audioSpans = timing?.segments?.filter((item) => item.part_key === record.part);
+        requireValue(timing?.duration_ms === audioFixtures.get(record.key).durationMs && audioSpans?.length,
+          `Timed audio normalization is missing for ${record.key}`);
+      }
     }
     requireValue(!catalog.has(recordId), "Duplicate record ID from server");
-    catalog.set(recordId, { ...record, versions, versionId: current.version_id, corpusId: source.corpus_id });
+    catalog.set(recordId, { ...record, audioSpans, versions, versionId: current.version_id, corpusId: source.corpus_id });
   }
   return { corpora, catalog };
 }
@@ -326,7 +373,16 @@ function score({ turn, result, catalog, corpora, budget }) {
     if (turn.from && !(record.publishedAt >= turn.from && record.publishedAt < turn.until)) {
       fail("temporal_filter_compliance", `${label} is outside the publication window`);
     }
-    if (exact && !record.withdrawn && citation.version_id === record.versionId && references.has(handle)) {
+    const timedSpans = record.audioSpans?.filter((span) => citation.start < span.end_rune && span.start_rune < citation.end);
+    const modalityMatches = record.audio ? citation.modality === "audio"
+      && Number.isSafeInteger(citation.start_ms) && Number.isSafeInteger(citation.end_ms)
+      && citation.start_ms >= 0 && citation.end_ms > citation.start_ms
+      && citation.end_ms <= audioFixtures.get(record.key).durationMs
+      && timedSpans?.length && timedSpans.every((span) =>
+        citation.start_ms <= span.start_ms && span.end_ms <= citation.end_ms)
+      : citation.modality === "text";
+    if (!modalityMatches) fail("provenance_validity", `${label} has no valid modality or playback window`);
+    if (exact && modalityMatches && !record.withdrawn && citation.version_id === record.versionId && references.has(handle)) {
       for (const anchor of turn.anchors) {
         if (anchor.key === record.key && citation.start <= anchor.start && citation.end >= anchor.end) validAnchors.add(anchor);
       }
@@ -346,17 +402,18 @@ function score({ turn, result, catalog, corpora, budget }) {
     fail("temporal_filter_compliance", "Excluded corpus caveat does not match the scoped publication filter");
   }
 
-  const abstained = result.caveats.some((caveat) => caveat?.kind === "abstention")
-    || result.answer.includes("[newsroom:low_confidence=abstained]");
-  // A caveat alone does not help a reader if the answer still asserts a fact.
-  // Check for an explicit refusal in either language used by the fixtures.
-  const refusal = /\b(?:no (?:current |such )?(?:evidence|source|announcement|support)|insufficient (?:evidence|information)|cannot verify|can['’]t verify|could not (?:find|verify)|unable to verify|not enough (?:evidence|information)|aucun(?:e)? (?:source|preuve|élément)|pas (?:pu |de |assez )|impossible de vérifier)\b/iu;
+  const marker = "[newsroom:low_confidence=abstained]";
+  const abstained = result.caveats.some((caveat) => caveat?.kind === "abstention") || result.answer.includes(marker);
+  const refusal = result.answer.replaceAll(marker, "").trim();
+  // Every prompt offers the same fixed refusal, so a correct abstention
+  // does not hide a factual assertion behind the machine-readable signal.
   if (!result.answer.trim() || Boolean(turn.abstain) !== abstained
-    || (abstained && (!refusal.test(result.answer) || references.size || result.citations.length))) {
+    || (abstained && (refusal !== refusalText || references.size || result.citations.length))) {
     fail("abstention_accuracy", "Answer needs an explicit refusal and no citations when abstaining");
   }
-  if (turn.anchors.some(({ quote }) => quote === turn.answer) && !result.answer.includes(turn.answer)) {
-    fail("exact_offset_match", "Answer omitted or changed the requested literal quotation");
+  const exactAnswer = turn.verbatim ?? (turn.anchors.some(({ quote }) => quote === turn.answer) ? [turn.answer] : []);
+  if (exactAnswer.some((text) => !result.answer.includes(text))) {
+    fail("exact_offset_match", "Answer omitted or changed the requested literal quotation or speaker label");
   }
   if ((turn.forbidden ?? []).some((term) => result.answer.toLowerCase().includes(term.toLowerCase()))) {
     fail(turn.from ? "temporal_filter_compliance" : "version_freshness", "Answer repeats a stale or withdrawn fact");
@@ -520,7 +577,9 @@ for demo setup, the optional rubric judge and report labels.`);
     try { rubric = rubricConfig(); }
     catch (error) { rubricError = error instanceof TypeError ? "Invalid judge endpoint URL" : error.message; }
   }
-  const corpusDigest = createHash("sha256").update(JSON.stringify(records[split])).digest("hex");
+  const corpusDigest = createHash("sha256").update(JSON.stringify(records[split].map((record) => ({
+    ...record, audio_sha256: audioFixtures.get(record.key)?.sha256,
+  })))).digest("hex");
   const goldDigest = createHash("sha256").update(JSON.stringify(scenarios)).digest("hex");
   const report = {
     schema_version: 1, split, mode, budget: budgets[mode],
@@ -539,7 +598,8 @@ for demo setup, the optional rubric judge and report labels.`);
       const messages = [];
       for (const [index, turn] of scenario.turns.entries()) {
         const id = `eval-${scenario.id}-${index + 1}`;
-        messages.push({ id, role: "user", parts: [{ type: "text", text: turn.question }] });
+        const prompt = `${turn.question}\n\nIf you cannot answer from the evidence, say exactly: ${refusalText}`;
+        messages.push({ id, role: "user", parts: [{ type: "text", text: prompt }] });
         try {
           const response = await request(agentUrl, "/demo/agent/stream", {
             headers: session.headers, timeout: 180000,

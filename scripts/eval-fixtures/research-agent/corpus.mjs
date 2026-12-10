@@ -1,8 +1,12 @@
 // Authored evidence. Nothing in this module depends on an agent response.
+import { audioFixtures } from "./audio.mjs";
 const article = (key, text, options = {}) => ({
   key, corpus: "dated", part: "body", role: "body", versions: [text], ...options,
 });
 const transcript = (key, text) => article(key, text, { part: "transcript", role: "transcript" });
+const diarized = (key) => article(key, audioFixtures.get(key).transcript, {
+  part: "body-1", audio: true,
+});
 const date = (year) => ({ publishedAt: year + "-06-15T12:00:00Z" });
 
 export const corpusNames = {
@@ -32,11 +36,7 @@ export const records = {
     }),
     article("withdrawn-drill", "The mica tunnel drill moved to Birch Court.", { withdrawn: true }),
     article("drill-update", "The mica tunnel drill will take place in Cedar Yard."),
-    transcript("crane",
-      "Speaker 1: The ivory crane was parked before dawn.\n" +
-      "Speaker 2: The standard checklist for this part of the shift includes a review of the rail, the service passage and the storage rack. " +
-      "A written checklist was filed next to the maintenance log. ".repeat(18) +
-      "\nSpeaker 2: I locked the western brake, then lowered the hook onto the cradle."),
+    diarized("crane"),
     article("correspondent", "The correspondent reported that operators had lowered the hook before noon."),
     article("ridge", "The ridge tram suspended overnight service after ice accumulated on the cable."),
     article("relay", "The turquoise relay was transferred to the Pebble Annex."),
@@ -63,7 +63,7 @@ export const records = {
       versions: ["The copper sprayer needs the nine-millimeter nozzle.", "The copper sprayer needs the six-millimeter nozzle."],
     }),
     article("shutters", "The orchard shutters open at five.", { withdrawn: true }),
-    transcript("gate", "Speaker 1: I checked the flint gate after lunch.\nSpeaker 2: I left the latch loose so the cart could pass."),
+    diarized("gate"),
     article("listener", "The recorder's assistant reported that a cart had passed the gate."),
     article("market", "The hill market relocated to the barn because the square was flooded."),
     article("cabinet", "The lilac calibrator was stored in the Slate Cabinet."),
