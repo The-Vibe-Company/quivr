@@ -161,12 +161,38 @@ def request_inputs(body, *, max_items=MAX_TEXT_ITEMS):
     return items
 
 
-def encode_batch(model, texts):
+def pack_float32_rows(vectors, count):
+    """Cast rows to float32, L2 re-normalize, check finiteness, and pack as `<f4` bytes.
+
+    Returns 3,072-byte little-endian IEEE-754 float32 buffers for NumPy-compatible arrays so
+    Modal IPC skips per-float Python boxing and `response_vectors` takes its fast packed path.
+    Falls back to `list[list[float]]` only when given a minimal test shim without `tobytes`.
+    """
+    if vectors.shape != (count, DIMENSIONS):
+        raise RuntimeError('unexpected embedding shape')
+    import numpy as np
+    # Cast to float32 and L2 re-normalize row-wise to remove bfloat16 norm jitter.
+    vectors = vectors.astype(np.float32)
+    vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+    if hasattr(vectors, 'tobytes') and hasattr(np, 'ascontiguousarray') and hasattr(np, 'isfinite'):
+        if not np.isfinite(vectors).all():
+            raise RuntimeError('non-finite embeddings')
+        packed = np.ascontiguousarray(vectors, dtype='<f4')
+        return [row.tobytes() for row in packed]
+    rows = vectors.tolist()
+    if any(not math.isfinite(value) for row in rows for value in row):
+        raise RuntimeError('non-finite embeddings')
+    return rows
+
+
+def encode_batch(model, texts, *, packed=False):
     """The client supplies prompt bytes; suppress SentenceTransformer defaults."""
     vectors = model.encode(texts, prompt='', batch_size=32, show_progress_bar=False,
                            convert_to_numpy=True, normalize_embeddings=True)
     if vectors.shape != (len(texts), DIMENSIONS):
         raise RuntimeError('unexpected embedding shape')
+    if packed:
+        return pack_float32_rows(vectors, len(texts))
     return vectors.tolist()
 
 
@@ -239,7 +265,7 @@ def create_app(token, embed, *, embed_multimodal=None):
             return
 
         async def reply(status, body):
-            raw = json.dumps(body, allow_nan=False).encode()
+            raw = json.dumps(body, allow_nan=False, separators=(',', ':')).encode()
             headers = [(b'content-type', b'application/json'), (b'content-length', str(len(raw)).encode())]
             if status == 401:
                 headers.append((b'www-authenticate', b'Bearer'))
