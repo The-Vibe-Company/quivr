@@ -123,6 +123,9 @@ const DAYS_UP_TO_MONTHS = 2;
 const YEARS_FROM_MONTHS = 36;
 const CORPUS_TTL_MS = 60000;
 const MAX_BLOBS = 5;
+// Blob metadata is content-addressed and immutable: the most recent answers
+// stay cached, bounded so a long-lived process never grows without limit.
+export const MAX_BLOB_METADATA = 128;
 const HYDRATE_CONCURRENCY = 12;
 const MAX_HISTORY_RECORDS = 20000;
 const MAX_HISTORY_VERSIONS = 50;
@@ -721,6 +724,11 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   // Corpora as the engine describes them, read again after a minute.
   const corpora = new Map();
   const corporaInFlight = new Map();
+  // A Record's detail read is shared by concurrent callers while it runs; no
+  // answer, failed or not, is kept once it has settled.
+  const recordsInFlight = new Map();
+  // Successful blob metadata, content-addressed so immutable, most recent last.
+  const blobMetadata = new Map();
   async function corpus(id, signal) {
     signal?.throwIfAborted();
     const known = corpora.get(id);
@@ -1747,9 +1755,10 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       queue.push([index, hit]);
     }
     if (queue.length > 0) {
+      let queueHead = 0;
       await Promise.all(
         Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, async () => {
-          for (let next; !signal?.aborted && (next = queue.shift()); ) {
+          for (let next; !signal?.aborted && queueHead < queue.length && (next = queue[queueHead++]); ) {
             const [index, hit] = next;
             const remaining = SEARCH_TIMEOUT_MS - (Date.now() - startedAt);
             if (remaining <= 0) {
@@ -1848,6 +1857,49 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     };
   }
 
+  // A Record detail read shared by its concurrent callers. The entry lives
+  // only as long as the read: a failure is never cached, and every path clears
+  // the in-flight entry in `finally`.
+  function readRecord(id) {
+    const existing = recordsInFlight.get(id);
+    if (existing) return existing.promise;
+    const entry = { promise: null };
+    recordsInFlight.set(id, entry);
+    entry.promise = (async () => {
+      try {
+        return await upstream(`/v0/records/${encodeURIComponent(id)}`);
+      } finally {
+        if (recordsInFlight.get(id) === entry) recordsInFlight.delete(id);
+      }
+    })();
+    entry.promise.catch(() => {});
+    return entry.promise;
+  }
+
+  // Blob metadata is content-addressed, so a successful read never changes.
+  // Keep the most recent answers; a failed read is left out to be read again.
+  function readBlob(blob) {
+    const cached = blobMetadata.get(blob);
+    if (cached !== undefined) {
+      blobMetadata.delete(blob);
+      blobMetadata.set(blob, cached);
+      return Promise.resolve({ status: 200, data: cached });
+    }
+    return Promise.resolve()
+      .then(() => upstream(`/v0/blobs/${encodeURIComponent(blob)}`))
+      .then(
+        (response) => {
+          if (response?.status === 200 && response.data !== undefined) {
+            blobMetadata.delete(blob);
+            blobMetadata.set(blob, response.data);
+            if (blobMetadata.size > MAX_BLOB_METADATA) blobMetadata.delete(blobMetadata.keys().next().value);
+          }
+          return response;
+        },
+        () => null,
+      );
+  }
+
   // A Record's source identity, which never changes: read once, the latest kept.
   const sourcesInFlight = new Map();
   function rememberSource(recordId, source) {
@@ -1921,9 +1973,10 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       queue.push({ record, index });
     }
     if (queue.length > 0) {
+      let queueHead = 0;
       await Promise.all(
         Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, async () => {
-          for (let next; !signal?.aborted && (next = queue.shift()); ) {
+          for (let next; !signal?.aborted && queueHead < queue.length && (next = queue[queueHead++]); ) {
             const data = await version(next.record.record_id, next.record.current_version_id, signal);
             if (data) out[next.index] = { record: next.record, version: data };
           }
@@ -2147,7 +2200,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
      * descriptions (the engine serves no file's bytes).
      */
     async record(id) {
-      const response = await upstream(`/v0/records/${encodeURIComponent(id)}`);
+      const response = await readRecord(id);
       if (response.status >= 500) throw failure(503, "Ce document est momentanément indisponible. Réessayez.");
       const record = response.data;
       if ([403, 404].includes(response.status) || record?.withdrawn) recordReads.dropRecord(id);
@@ -2158,9 +2211,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       const readVersion = async () => {
         const current = record.current_version_id ? await version(id, record.current_version_id, signal) : null;
         const reads = await Promise.all(
-          (current?.provenance?.source_blob_ids || []).slice(0, MAX_BLOBS).map((blob) =>
-            upstream(`/v0/blobs/${encodeURIComponent(blob)}`).catch(() => null),
-          ),
+          (current?.provenance?.source_blob_ids || []).slice(0, MAX_BLOBS).map((blob) => readBlob(blob)),
         );
         return { current, blobs: reads.filter((read) => read?.status === 200).map((read) => read.data) };
       };
