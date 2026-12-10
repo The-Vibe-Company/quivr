@@ -14,10 +14,18 @@ const later = readdirSync(new URL("assets/", dist))
   .map((name) => "/assets/" + name)
   .filter((name) => name.endsWith(".js") && !initialJS.includes(name));
 const sum = (names) => names.reduce((total, name) => total + kb(name), 0);
+// The Agent tab's libraries (vite.config.ts manualChunks) have their own
+// budget, and must never load with a first visit.
+const agentChunk = /^\/assets\/agent-(sdk|markdown)-[^/]+\.js$/;
 const checks = [
   ["JavaScript of a first visit", sum(initialJS), bundle.initial_js_kb],
   ["CSS of a first visit", sum(initialCSS), bundle.initial_css_kb],
-  ...later.map((name) => [`chunk ${name}`, kb(name), bundle.chunk_js_kb]),
+  ...initialJS.filter((name) => agentChunk.test(name)).map((name) => [`agent chunk ${name} in a first visit`, kb(name), 0]),
+  ...later.map((name) =>
+    agentChunk.test(name)
+      ? [`agent chunk ${name}`, kb(name), bundle.agent_chunk_js_kb]
+      : [`chunk ${name}`, kb(name), bundle.chunk_js_kb],
+  ),
 ];
 let over = 0;
 for (const [what, size, budget] of checks) {

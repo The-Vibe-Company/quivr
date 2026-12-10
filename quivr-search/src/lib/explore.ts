@@ -1180,6 +1180,8 @@ export function textsOf(version: VersionDetail) {
   const rest = parts.filter((p) => p !== title).map((p) => ({ key: p.key, role: p.role, text: p.content.text }));
   return {
     title: title?.content.text.trim() || "",
+    /** The Part the title is drawn from: the first title Part with visible text. */
+    titleKey: title?.key,
     texts: rest.filter((p) => p.role !== "caption" && p.role !== "metadata"),
     captions: rest.filter((p) => p.role === "caption"),
     metadata: rest.filter((p) => p.role === "metadata"),
