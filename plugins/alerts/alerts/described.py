@@ -61,18 +61,64 @@ def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+# UTF-8 bytes each ASCII character takes inside a JSON string serialized with
+# ensure_ascii=False: the two-byte escapes and six-byte \u00XX control escapes.
+_CHAR_WIDTHS = [1] * 0x80
+for _code in range(0x20):
+    _CHAR_WIDTHS[_code] = 6
+for _code in (0x08, 0x09, 0x0A, 0x0C, 0x0D, 0x22, 0x5C):
+    _CHAR_WIDTHS[_code] = 2
+
+# The same widths as replacement text, so one translate+encode measures a
+# whole slice in C without materializing its JSON form.
+_ESCAPE_WIDTH = {_code: "x" * 6 for _code in range(0x20)}
+for _code in (0x08, 0x09, 0x0A, 0x0C, 0x0D, 0x22, 0x5C):
+    _ESCAPE_WIDTH[_code] = "xx"
+
+# Chunks bound the Python loop to the one chunk where the budget runs out.
+_CUT_CHUNK = 512
+
+
+def _char_bytes(char: str) -> int:
+    code = ord(char)
+    if code < 0x80:
+        return _CHAR_WIDTHS[code]
+    return len(char.encode("utf-8"))
+
+
+def _escaped_bytes(text: str) -> int:
+    """The UTF-8 bytes of text as a JSON string body, matching ``json.dumps(..., ensure_ascii=False)``."""
+    return len(text.translate(_ESCAPE_WIDTH).encode("utf-8"))
+
+
+def _string_size(text: str) -> int:
+    """The JSON string size of text with its quotes, matching ``_size(text)``."""
+    return 2 + _escaped_bytes(text)
+
+
 def _cut(text: str, budget: int) -> str:
     """The longest prefix of text, ending on a word boundary, whose JSON string takes at most budget bytes."""
-    if _size(text) <= budget:
+    remaining = budget - 2
+    used = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        end = min(index + _CUT_CHUNK, length)
+        chunk_size = _escaped_bytes(text[index:end])
+        if used + chunk_size <= remaining:
+            used += chunk_size
+            index = end
+            continue
+        while index < end:
+            width = _char_bytes(text[index])
+            if used + width > remaining:
+                break
+            used += width
+            index += 1
+        break
+    if index == length:
         return text
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _size(text[:mid]) <= budget:
-            lo = mid
-        else:
-            hi = mid - 1
-    prefix = text[:lo]
+    prefix = text[:index]
     boundary = prefix.rstrip().rfind(" ")
     return prefix[:boundary].rstrip() if boundary > 0 else prefix
 
@@ -111,13 +157,17 @@ def article_state(record: dict[str, Any], configuration: dict[str, Any]) -> Stat
     keys = [p["key"] for p in titles]
     truncated = False
     text = ""
+    text_size = 0
     budget = MAX_STATE_BYTES - _size({**value, "text": ""})
     for part in bodies:
-        joined = (text + "\n\n" + part["text"]) if text else part["text"]
-        if _size(joined) <= budget:
-            text = joined
+        part_size = _string_size(part["text"])
+        joined_size = part_size if not text else text_size + part_size + 2
+        if joined_size <= budget:
+            text = (text + "\n\n" + part["text"]) if text else part["text"]
+            text_size = joined_size
             keys.append(part["key"])
             continue
+        joined = (text + "\n\n" + part["text"]) if text else part["text"]
         kept = _cut(joined, budget)
         if len(kept) > len(text) + 2:
             keys.append(part["key"])
@@ -193,7 +243,6 @@ def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration:
     ``sigmoid(cal_a * raw_margin + nli_term + cal_b)`` with the classifier's own calibration. An article without a
     title skips it. A probe or NLI failure propagates like any classifier failure.
     """
-    state = article_state(record, configuration)
     who = f"{classifier.name} ({classifier.model})"
     cosines: dict[str, float] = {}
     pruned: dict[str, Decision] = {}
@@ -210,13 +259,17 @@ def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration:
         if cosine < gate:
             pruned[evaluation.id] = no_match(evaluation, f"Best vector similarity {cosine:.4f} is below the stage 1 gate {gate:.4f}; {classifier.name} was not asked.")
     asked = [e for e in evaluations if e.id not in pruned]
+    if not asked:
+        # Every evaluation was ruled out by the Stage-1 vector gate: the article state is never built.
+        return [pruned[evaluation.id] for evaluation in evaluations]
+    state = article_state(record, configuration)
     descriptions = sorted({description_of(e) for e in asked})
     margins: dict[str, tuple[float, float]] = {}
     scores: dict[str, float] = {}
     probe_term: float | None = None
     nli_terms: dict[str, float] = {}
     title_nli = getattr(classifier, "title_nli", None) is not None
-    if asked and hasattr(classifier, "judge_with_margins") and (
+    if hasattr(classifier, "judge_with_margins") and (
             title_nli or any(joint_calibration(e, configuration) for e in asked)):
         margins = classifier.judge_with_margins(state.value, descriptions)  # type: ignore[attr-defined]
         scores = {description: score for description, (score, _) in margins.items()}
@@ -227,7 +280,7 @@ def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration:
         if title_nli:
             # Jointly scored and standalone descriptions alike: one scorer call for the whole batch.
             nli_terms = classifier.title_nli_terms(state.value, descriptions)  # type: ignore[attr-defined]
-    elif asked:
+    else:
         scores = classifier.judge(state.value, descriptions)
     decisions = []
     for evaluation in evaluations:
