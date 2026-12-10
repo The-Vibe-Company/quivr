@@ -25,13 +25,15 @@ import (
 )
 
 type provider struct {
-	config  configuration
-	key     string
-	log     *slog.Logger
-	gate    *providerGate
-	client  *http.Client
-	local   bool
-	counter tokenCounter
+	config   configuration
+	spaceID  string
+	key      string
+	log      *slog.Logger
+	gate     *providerGate
+	client   *http.Client
+	respBufs chan *[]byte
+	local    bool
+	counter  tokenCounter
 }
 
 func newProviderHTTPClient(timeout time.Duration, maxConcurrent int) *http.Client {
@@ -52,6 +54,8 @@ func newHTTPClient(timeout time.Duration, maxConcurrent int, loopback bool) *htt
 		cloned.MaxIdleConns = max(128, maxConcurrent*2)
 		cloned.MaxIdleConnsPerHost = max(32, maxConcurrent*2)
 		cloned.IdleConnTimeout = 90 * time.Second
+		cloned.WriteBufferSize = 64 << 10
+		cloned.ReadBufferSize = 64 << 10
 		cloned.DisableCompression = loopback
 		if loopback {
 			// Far above the provider gate, so it bounds stray sockets without ever queueing a query.
@@ -119,12 +123,14 @@ func (i *ingester) localQueries(ctx context.Context, endpoint string) error {
 		counter = local.queryCounter()
 	}
 	i.queries = &provider{
-		config:  c,
-		log:     i.provider.log,
-		local:   true,
-		counter: counter,
-		gate:    newProviderGate(4),
-		client:  newLoopbackHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, 4),
+		config:   c,
+		spaceID:  i.spaceID,
+		log:      i.provider.log,
+		local:    true,
+		counter:  counter,
+		gate:     newProviderGate(4),
+		client:   newLoopbackHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, 4),
+		respBufs: make(chan *[]byte, 4),
 	}
 	return nil
 }
@@ -163,28 +169,9 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 		}
 		return nil, quivrplugin.TerminalIngestError("provider_credentials", "EMBED_API_KEY is required")
 	}
-	body := map[string]any{"model": c.Model}
 	path := "/embeddings"
-	if c.Format == "openai" {
-		body["input"] = inputs
-		if c.SendDimensions {
-			body["dimensions"] = c.Dimensions
-		}
-		if c.EncodingFormat != "" {
-			body["encoding_format"] = c.EncodingFormat
-		}
-	} else {
+	if c.Format != "openai" {
 		path = "/embed"
-		body["texts"] = inputs
-		if c.SendDimensions {
-			body["output_dimension"] = c.Dimensions
-		}
-		body["embedding_types"] = []string{"float"}
-		if mode == "query" {
-			body["input_type"] = "search_query"
-		} else {
-			body["input_type"] = "search_document"
-		}
 	}
 	estimate := 0
 	if knownCost != nil {
@@ -199,7 +186,7 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 			return nil, err
 		}
 	}
-	return p.send(ctx, body, path, len(inputs), mode, invocations, admitted, estimate)
+	return p.sendEncoded(ctx, marshalTextRequestBody(c, inputs, mode), path, len(inputs), mode, invocations, admitted, estimate)
 }
 
 // imageInput is one image the model embeds, sent inline as base64 with an
@@ -244,7 +231,7 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 		path = "/embeddings-paired"
 	}
 	count := len(images) * width
-	return p.send(ctx, imageRequestBody(c, images), path, count, mode, invocations, admitted, imageTokenEstimate*count)
+	return p.sendEncoded(ctx, marshalImageRequestBody(c, images), path, count, mode, invocations, admitted, imageTokenEstimate*count)
 }
 
 // Keep fields in wire order so typed encoding retains the same JSON bytes
@@ -310,11 +297,12 @@ func incompleteEmbedding(e *quivrplugin.IngestError, message string) *quivrplugi
 	}
 }
 
-// send posts one embedding request with bounded retries and returns count
-// validated vectors. admitted means the caller already holds a gate slot.
-func (p provider) send(ctx context.Context, body any, path string, count int, mode string, invocations []string, admitted bool, estimate int) ([][]float32, error) {
+// sendEncoded posts one pre-marshaled embedding request with bounded retries and
+// returns count validated vectors. encoded must be a fresh, unpooled slice safe
+// for net/http's async request body writes across retries. admitted means the
+// caller already holds a gate slot.
+func (p provider) sendEncoded(ctx context.Context, encoded []byte, path string, count int, mode string, invocations []string, admitted bool, estimate int) ([][]float32, error) {
 	c := p.config
-	encoded, _ := json.Marshal(body)
 	client := p.client
 	if client == nil {
 		client = newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, c.MaxConcurrentRequests)
@@ -395,7 +383,8 @@ func (p provider) send(ctx context.Context, body any, path string, count int, mo
 			}
 			return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider request failed")
 		}
-		data, readErr := io.ReadAll(io.LimitReader(res.Body, 16<<20+1))
+		respBuf := acquireResponseBuf(p.respBufs, res.ContentLength, expectedResponseBytes(c, count))
+		data, readErr := readResponseBody(res.Body, respBuf, maxResponseBodyBytes+1)
 		_ = res.Body.Close()
 		if timing != nil {
 			timing.add(embeddingSample{httpTime: time.Since(start), batchSize: count})
@@ -413,8 +402,9 @@ func (p provider) send(ctx context.Context, body any, path string, count int, mo
 			p.gate.onBackoff()
 		}
 		p.gate.release()
-		if res.StatusCode == 200 && readErr == nil && len(data) <= 16<<20 {
+		if res.StatusCode == 200 && readErr == nil && len(data) <= maxResponseBodyBytes {
 			vectors, tokens, known, err := decodeVectors(data, c, count)
+			releaseResponseBuf(p.respBufs, respBuf)
 			if err == nil {
 				p.gate.onSuccess()
 			}
@@ -426,6 +416,7 @@ func (p provider) send(ctx context.Context, body any, path string, count int, mo
 		}
 		p.usage(invocations, count, mode, attempt, res.StatusCode, estimate, true)
 		if res.StatusCode == 200 {
+			releaseResponseBuf(p.respBufs, respBuf)
 			if readErr != nil && attempt < c.MaxRetries && ctx.Err() == nil && isRetryableTransportError(readErr) {
 				retryDelay := jitteredBackoff(attempt)
 				if deadline, ok := ctx.Deadline(); !ok || retryDelay < time.Until(deadline) {
@@ -447,7 +438,9 @@ func (p provider) send(ctx context.Context, body any, path string, count int, mo
 		retry := res.StatusCode == 429 || (res.StatusCode >= 500 && res.StatusCode <= 599)
 		if !retry {
 			refusal := quivrplugin.TerminalIngestError("inference_refused", "provider refused the request (HTTP "+strconv.Itoa(res.StatusCode)+")")
-			if mode == "document" && isInputRefusal(res.StatusCode, data) {
+			inputRefused := mode == "document" && isInputRefusal(res.StatusCode, data)
+			releaseResponseBuf(p.respBufs, respBuf)
+			if inputRefused {
 				return nil, &inputRefusal{refusal}
 			}
 			if mode == "document" {
@@ -455,6 +448,7 @@ func (p provider) send(ctx context.Context, body any, path string, count int, mo
 			}
 			return nil, refusal
 		}
+		releaseResponseBuf(p.respBufs, respBuf)
 		// Never retry earlier than Retry-After. An excessive wait returns control
 		// to the engine rather than holding its invocation indefinitely.
 		deadline, limited := ctx.Deadline()
@@ -549,16 +543,42 @@ func providerDetailMessage(raw json.RawMessage) string {
 }
 
 func (p provider) usage(invocations []string, items int, mode string, attempt, status, tokens int, estimated bool) {
-	attrs := []any{"event", "hosted_embedding_usage", "space", p.config.spaceID(), "mode", mode, "attempt", attempt + 1, "status", status, "input_tokens", tokens, "input_count", items, "estimated", estimated}
+	if p.log == nil || !p.log.Enabled(context.Background(), slog.LevelInfo) {
+		return
+	}
+	space := p.spaceID
+	if space == "" {
+		space = p.config.spaceID()
+	}
+	var attrs [10]slog.Attr
+	n := 0
+	attrs[n] = slog.String("event", "hosted_embedding_usage")
+	n++
+	attrs[n] = slog.String("space", space)
+	n++
+	attrs[n] = slog.String("mode", mode)
+	n++
+	attrs[n] = slog.Int("attempt", attempt+1)
+	n++
+	attrs[n] = slog.Int("status", status)
+	n++
+	attrs[n] = slog.Int("input_tokens", tokens)
+	n++
+	attrs[n] = slog.Int("input_count", items)
+	n++
+	attrs[n] = slog.Bool("estimated", estimated)
+	n++
 	if p.local {
-		attrs = append(attrs, "backend", "local_cpu")
+		attrs[n] = slog.String("backend", "local_cpu")
+		n++
 	}
 	if len(invocations) == 1 {
-		attrs = append(attrs, "invocation_id", invocations[0])
+		attrs[n] = slog.String("invocation_id", invocations[0])
 	} else {
-		attrs = append(attrs, "invocation_ids", invocations)
+		attrs[n] = slog.Any("invocation_ids", invocations)
 	}
-	p.log.Info("embedding_usage", attrs...)
+	n++
+	p.log.LogAttrs(context.Background(), slog.LevelInfo, "embedding_usage", attrs[:n]...)
 }
 func retryAfter(value string, now time.Time) (time.Duration, bool) {
 	if seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32); err == nil {
@@ -570,6 +590,15 @@ func retryAfter(value string, now time.Time) (time.Duration, bool) {
 	return 0, false
 }
 func decodeVectors(raw []byte, c configuration, count int) ([][]float32, int, bool, error) {
+	if c.Format != "cohere" {
+		if vectors, tokens, known, ok := decodeOpenAIVectorsFast(raw, c.Dimensions, c.Metric, count); ok {
+			return vectors, tokens, known, nil
+		}
+	}
+	return decodeVectorsStandard(raw, c, count)
+}
+
+func decodeVectorsStandard(raw []byte, c configuration, count int) ([][]float32, int, bool, error) {
 	var response struct {
 		Data []struct {
 			Index     *int            `json:"index"`
@@ -645,6 +674,12 @@ func decodeVectors(raw []byte, c configuration, count int) ([][]float32, int, bo
 func decodeEmbedding(raw json.RawMessage, dimensions int) ([]float32, bool) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || raw[0] != '"' {
+		if len(raw) > 0 && raw[0] == '[' && dimensions > 0 {
+			vector := make([]float32, dimensions)
+			if end, ok := decodeFloatArrayInto(raw, 0, vector, false); ok && skipJSONSpace(raw, end) == len(raw) {
+				return vector, true
+			}
+		}
 		var vector []float32
 		return vector, json.Unmarshal(raw, &vector) == nil && vector != nil
 	}

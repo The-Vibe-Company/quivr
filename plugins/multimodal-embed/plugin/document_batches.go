@@ -330,12 +330,21 @@ func (b *documentBatcher) send(ctx context.Context, jobs []documentRequest, admi
 		}
 		return
 	}
-	var inputs, invocations []string
-	totalTokens := 0
-	for _, job := range jobs {
-		inputs = append(inputs, job.inputs...)
-		invocations = append(invocations, job.invocation)
-		totalTokens += job.tokens
+	inputs := jobs[0].inputs
+	invocations := []string{jobs[0].invocation}
+	totalTokens := jobs[0].tokens
+	if len(jobs) > 1 {
+		count := len(inputs)
+		for _, job := range jobs[1:] {
+			count += len(job.inputs)
+			totalTokens += job.tokens
+		}
+		inputs = make([]string, 0, count)
+		invocations = make([]string, 0, len(jobs))
+		for _, job := range jobs {
+			inputs = append(inputs, job.inputs...)
+			invocations = append(invocations, job.invocation)
+		}
 	}
 	var shared *embeddingTiming
 	for _, job := range jobs {
