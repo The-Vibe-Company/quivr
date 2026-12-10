@@ -3,6 +3,7 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -35,7 +36,10 @@ type Store struct {
 	// deadline sized by transferTimeout.
 	blobClient *awss3.Client
 	bucket     string
-	metrics    atomic.Pointer[telemetry.DependencyMetrics]
+	// bucketPtr is the immutable bucket name pointer shared by every request
+	// input, avoiding an allocation per operation.
+	bucketPtr *string
+	metrics   atomic.Pointer[telemetry.DependencyMetrics]
 }
 
 // SetMetrics attaches process-local dependency call counters to this store.
@@ -66,7 +70,8 @@ func newWithTransport(cfg Config, transport *http.Transport) *Store {
 		httpClient.Timeout = 0
 		o.HTTPClient = &httpClient
 	})
-	return &Store{client: client, presigner: awss3.NewPresignClient(client), blobClient: blobClient, bucket: cfg.Bucket}
+	bucket := cfg.Bucket
+	return &Store{client: client, presigner: awss3.NewPresignClient(client), blobClient: blobClient, bucket: bucket, bucketPtr: &bucket}
 }
 
 // A fixed bound times out large blobs on a slow link; no bound lets a stalled
@@ -78,6 +83,10 @@ const (
 	transferFloorRate = 512 << 10 // bytes per second
 )
 
+// ifNoneMatch is shared by every create-only write; request inputs read it but
+// never mutate it.
+var ifNoneMatch = "*"
+
 func transferTimeout(size int64) time.Duration {
 	seconds := size / transferFloorRate
 	if seconds >= int64((time.Duration(math.MaxInt64)-requestTimeout)/time.Second) {
@@ -88,18 +97,18 @@ func transferTimeout(size int64) time.Duration {
 }
 func (s *Store) Bootstrap(ctx context.Context) error {
 	s.recordCall(telemetry.OpBucket)
-	if _, err := s.client.HeadBucket(ctx, &awss3.HeadBucketInput{Bucket: aws.String(s.bucket)}); err == nil {
+	if _, err := s.client.HeadBucket(ctx, &awss3.HeadBucketInput{Bucket: s.bucketPtr}); err == nil {
 		return nil
 	}
 	s.recordCall(telemetry.OpBucket)
-	if _, err := s.client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String(s.bucket)}); err != nil {
+	if _, err := s.client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: s.bucketPtr}); err != nil {
 		return errors.New("S3 bucket bootstrap unavailable")
 	}
 	return nil
 }
 func (s *Store) Ready(ctx context.Context) error {
 	s.recordCall(telemetry.OpBucket)
-	_, err := s.client.HeadBucket(ctx, &awss3.HeadBucketInput{Bucket: aws.String(s.bucket)})
+	_, err := s.client.HeadBucket(ctx, &awss3.HeadBucketInput{Bucket: s.bucketPtr})
 	return err
 }
 func (s *Store) Put(ctx context.Context, org string, data []byte) (content.Blob, error) {
@@ -127,11 +136,15 @@ func (s *Store) PutVerifiedAttachment(ctx context.Context, b content.VerifiedBlo
 }
 
 func (s *Store) putImmutable(ctx context.Context, b content.Blob, data []byte, mediaType, verifyType string) error {
-	sum, _ := hex.DecodeString(b.SHA256)
-	checksum := base64.StdEncoding.EncodeToString(sum)
+	checksum, ok := checksumBase64(b.SHA256)
+	if !ok {
+		// Preserve the legacy partial decode for a malformed digest.
+		sum, _ := hex.DecodeString(b.SHA256)
+		checksum = base64.StdEncoding.EncodeToString(sum)
+	}
 	s.recordCall(telemetry.OpPutObject)
 	putCtx, cancel := context.WithTimeout(ctx, transferTimeout(b.Size))
-	written, err := s.blobClient.PutObject(putCtx, &awss3.PutObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(b.Key), Body: bytes.NewReader(data), ContentLength: aws.Int64(b.Size), ContentType: aws.String(mediaType), ChecksumSHA256: aws.String(checksum), IfNoneMatch: aws.String("*"), Metadata: map[string]string{"sha256": b.SHA256}})
+	written, err := s.blobClient.PutObject(putCtx, &awss3.PutObjectInput{Bucket: s.bucketPtr, Key: &b.Key, Body: bytes.NewReader(data), ContentLength: &b.Size, ContentType: &mediaType, ChecksumSHA256: &checksum, IfNoneMatch: &ifNoneMatch, Metadata: map[string]string{"sha256": b.SHA256}})
 	cancel()
 	// S3 refuses a body that does not match the supplied SHA-256 and echoes the
 	// checksum it validated. A created object acknowledged with that checksum
@@ -175,7 +188,7 @@ func (s *Store) readObject(ctx context.Context, b content.Blob, mediaType string
 	ctx, cancel := context.WithTimeout(ctx, transferTimeout(b.Size))
 	defer cancel()
 	s.recordCall(telemetry.OpGetObject)
-	object, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(b.Key)})
+	object, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{Bucket: s.bucketPtr, Key: &b.Key})
 	var missing *types.NoSuchKey
 	if errors.As(err, &missing) {
 		return nil, fmt.Errorf("canonical S3 object absent: %w", content.ErrArtifactMissing)
@@ -194,10 +207,67 @@ func (s *Store) readObject(ctx context.Context, b content.Blob, mediaType string
 	if err != nil {
 		return nil, errors.New("canonical S3 read failed")
 	}
-	if int64(len(data)) != b.Size || content.Hash(data) != b.SHA256 {
+	if int64(len(data)) != b.Size || !digestMatchesHex(data, b.SHA256) {
 		return nil, fmt.Errorf("canonical S3 checksum mismatch: %w", content.ErrArtifactCorrupt)
 	}
 	return data, nil
+}
+
+// sha256Base64Len is the encoded length of a SHA-256 digest.
+const sha256Base64Len = 4 * ((sha256.Size + 2) / 3)
+
+// checksumBase64 converts a hex SHA-256 into the base64 PutObject checksum on
+// the stack, avoiding the decoded slice and encoder allocation of the legacy
+// hex.DecodeString plus EncodeToString path.
+func checksumBase64(digest string) (string, bool) {
+	if len(digest) != 2*sha256.Size {
+		return "", false
+	}
+	var raw [sha256.Size]byte
+	for i := range raw {
+		hi, ok := hexNibble(digest[2*i])
+		if !ok {
+			return "", false
+		}
+		lo, ok := hexNibble(digest[2*i+1])
+		if !ok {
+			return "", false
+		}
+		raw[i] = hi<<4 | lo
+	}
+	var encoded [sha256Base64Len]byte
+	base64.StdEncoding.Encode(encoded[:], raw[:])
+	return string(encoded[:]), true
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// digestMatchesHex reports whether data hashes to the expected lower-case hex
+// SHA-256 without allocating an intermediate digest string. The canonical and
+// vector hydration paths call it for every read.
+func digestMatchesHex(data []byte, want string) bool {
+	if len(want) != 2*sha256.Size {
+		return false
+	}
+	sum := sha256.Sum256(data)
+	var got [2 * sha256.Size]byte
+	hex.Encode(got[:], sum[:])
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // unknownLengthChunk is the first buffer for a body whose declared length does

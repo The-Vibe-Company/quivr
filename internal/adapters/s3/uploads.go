@@ -26,19 +26,19 @@ func (s *Store) PresignPut(ctx context.Context, objectKey string, size int64, sh
 	if size < 1 || size > uploads.MaxUploadBytes || mediaType == "" {
 		return "", nil, errors.New("invalid transfer expectation")
 	}
-	checksum, err := hex.DecodeString(sha256hex)
-	if err != nil || len(checksum) != 32 {
+	checksum, ok := checksumBase64(sha256hex)
+	if !ok {
 		return "", nil, errors.New("invalid transfer checksum")
 	}
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
 	}
 	request, err := s.presigner.PresignPutObject(ctx, &awss3.PutObjectInput{
-		Bucket:         aws.String(s.bucket),
-		Key:            aws.String(objectKey),
-		ContentLength:  aws.Int64(size),
-		ContentType:    aws.String(mediaType),
-		ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(checksum)),
+		Bucket:         s.bucketPtr,
+		Key:            &objectKey,
+		ContentLength:  &size,
+		ContentType:    &mediaType,
+		ChecksumSHA256: &checksum,
 	}, awss3.WithPresignExpires(ttl))
 	if err != nil {
 		return "", nil, errors.New("presigned transfer unavailable")
@@ -63,7 +63,7 @@ func (s *Store) Verify(ctx context.Context, objectKey string, size int64, sha256
 	}
 	s.recordCall(telemetry.OpHeadObject)
 	head, err := s.client.HeadObject(ctx, &awss3.HeadObjectInput{
-		Bucket: aws.String(s.bucket), Key: aws.String(objectKey), ChecksumMode: types.ChecksumModeEnabled,
+		Bucket: s.bucketPtr, Key: &objectKey, ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
 		// Some compatible stores reject checksum mode or do not implement HEAD.
@@ -87,7 +87,7 @@ func (s *Store) Verify(ctx context.Context, objectKey string, size int64, sha256
 		}
 	}
 	s.recordCall(telemetry.OpGetObject)
-	object, err := s.client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(objectKey)})
+	object, err := s.client.GetObject(ctx, &awss3.GetObjectInput{Bucket: s.bucketPtr, Key: &objectKey})
 	if err != nil {
 		return errors.New("transferred object unavailable")
 	}
@@ -112,7 +112,7 @@ func (s *Store) PresignGet(ctx context.Context, objectKey string, ttl time.Durat
 		return "", time.Time{}, errors.New("invalid signed reference request")
 	}
 	expires := time.Now().Add(ttl)
-	request, err := s.presigner.PresignGetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(objectKey)}, awss3.WithPresignExpires(ttl))
+	request, err := s.presigner.PresignGetObject(ctx, &awss3.GetObjectInput{Bucket: s.bucketPtr, Key: &objectKey}, awss3.WithPresignExpires(ttl))
 	if err != nil {
 		return "", time.Time{}, errors.New("signed reference unavailable")
 	}
@@ -130,7 +130,7 @@ func (s *Store) ReadThumbnail(ctx context.Context, objectKey string, maxBytes in
 	ctx, cancel := context.WithTimeout(ctx, transferTimeout(maxBytes))
 	defer cancel()
 	s.recordCall(telemetry.OpGetObject)
-	object, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(objectKey)})
+	object, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{Bucket: s.bucketPtr, Key: &objectKey})
 	if err != nil {
 		return nil, errors.New("thumbnail object unavailable")
 	}

@@ -8,7 +8,6 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
-	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
@@ -22,7 +21,7 @@ func (s *Store) OpenVerified(ctx context.Context, b content.Blob) (io.ReadCloser
 	}
 	ctx, cancel := context.WithTimeout(ctx, transferTimeout(b.Size))
 	s.recordCall(telemetry.OpGetObject)
-	object, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(b.Key)})
+	object, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{Bucket: s.bucketPtr, Key: &b.Key})
 	var missing *types.NoSuchKey
 	switch {
 	case errors.As(err, &missing):

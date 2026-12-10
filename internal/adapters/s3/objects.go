@@ -31,7 +31,7 @@ func (s *Store) ReadRange(ctx context.Context, key string, offset, count int64) 
 	header = strconv.AppendInt(header, end, 10)
 	rangeHeader := string(header)
 	obj, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{
-		Bucket: aws.String(s.bucket), Key: &key, Range: &rangeHeader,
+		Bucket: s.bucketPtr, Key: &key, Range: &rangeHeader,
 	})
 	if err != nil {
 		cancel()
@@ -58,7 +58,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 		return errors.New("object key is required")
 	}
 	s.recordCall(telemetry.OpDelete)
-	_, err := s.client.DeleteObject(ctx, &awss3.DeleteObjectInput{Bucket: aws.String(s.bucket), Key: &key})
+	_, err := s.client.DeleteObject(ctx, &awss3.DeleteObjectInput{Bucket: s.bucketPtr, Key: &key})
 	if err != nil {
 		return errors.New("S3 object delete failed")
 	}
@@ -67,7 +67,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 
 // ListPrefix returns live keys matching prefix, including all pages.
 func (s *Store) ListPrefix(ctx context.Context, prefix string) ([]string, error) {
-	pager := awss3.NewListObjectsV2Paginator(s.client, &awss3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: &prefix})
+	pager := awss3.NewListObjectsV2Paginator(s.client, &awss3.ListObjectsV2Input{Bucket: s.bucketPtr, Prefix: &prefix})
 	var keys []string
 	for pager.HasMorePages() {
 		s.recordCall(telemetry.OpListObjects)

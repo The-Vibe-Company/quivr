@@ -168,7 +168,7 @@ func (s *Store) putImmutable(ctx context.Context, b content.Blob, data []byte, m
 		HTTPHeaders:             &blob.HTTPHeaders{BlobContentType: &mediaType},
 		Metadata:                map[string]*string{"sha256": &b.SHA256},
 		TransactionalValidation: blob.TransferValidationTypeMD5(checksum[:]),
-		AccessConditions:        createOnly(),
+		AccessConditions:        createOnlyConditions,
 	})
 	cancel()
 	if err == nil && bytes.Equal(result.ContentMD5, checksum[:]) {
@@ -278,8 +278,10 @@ func (c cancelOnClose) Close() error {
 	return c.ReadCloser.Close()
 }
 
-func createOnly() *blob.AccessConditions {
-	return &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: ptr(azcore.ETagAny)}}
+// createOnlyConditions is shared by every create-only write; the SDK reads it
+// but never mutates it.
+var createOnlyConditions = &blob.AccessConditions{
+	ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: ptr(azcore.ETagAny)},
 }
 
 func ptr[T any](value T) *T { return &value }

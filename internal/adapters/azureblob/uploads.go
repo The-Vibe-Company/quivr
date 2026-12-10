@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-	"encoding/hex"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"log/slog"
@@ -27,11 +27,26 @@ import (
 // The client never receives write permission for the verified object.
 const stagingPrefix = "upload-staging/"
 
+// validSHA256Hex validates a lower- or upper-case hex SHA-256 without decoding
+// it into a throwaway slice.
+func validSHA256Hex(digest string) bool {
+	if len(digest) != 2*sha256.Size {
+		return false
+	}
+	for i := 0; i < len(digest); i++ {
+		c := digest[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) PresignPut(ctx context.Context, key string, size int64, digest, mediaType string, ttl time.Duration) (string, map[string]string, error) {
 	if key == "" || size < 1 || size > uploads.MaxUploadBytes || mediaType == "" {
 		return "", nil, errors.New("invalid transfer expectation")
 	}
-	if sum, err := hex.DecodeString(digest); err != nil || len(sum) != 32 {
+	if !validSHA256Hex(digest) {
 		return "", nil, errors.New("invalid transfer checksum")
 	}
 	signed, _, err := s.sign(ctx, stagingPrefix+key, ttl, sas.BlobPermissions{Create: true})
@@ -205,7 +220,7 @@ func (s *Store) promote(ctx context.Context, staged content.Blob, key, mediaType
 			HTTPHeaders:             headers,
 			Metadata:                metadata,
 			TransactionalValidation: blob.TransferValidationTypeMD5(checksum[:]),
-			AccessConditions:        createOnly(),
+			AccessConditions:        createOnlyConditions,
 		})
 		if err == nil && !bytes.Equal(result.ContentMD5, checksum[:]) {
 			err = errors.New("Azure Blob PUT returned an unexpected checksum")
@@ -234,7 +249,7 @@ func (s *Store) promote(ctx context.Context, staged content.Blob, key, mediaType
 	_, err = target.UploadBlobFromURL(writeCtx, signed, &blockblob.UploadBlobFromURLOptions{
 		HTTPHeaders:                    headers,
 		Metadata:                       metadata,
-		AccessConditions:               createOnly(),
+		AccessConditions:               createOnlyConditions,
 		CopySourceBlobProperties:       ptr(false),
 		SourceModifiedAccessConditions: &blob.SourceModifiedAccessConditions{SourceIfMatch: etag},
 	})
