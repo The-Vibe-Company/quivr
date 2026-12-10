@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/monitoring"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -300,5 +304,403 @@ func TestConcurrentMonitoringReplaysConverge(t *testing.T) {
 	}
 	if counts["saved_query.created"] != 1 || counts["subscription.created"] != 1 || counts["subscription.disabled"] != 1 {
 		t.Fatalf("concurrent replays duplicated journal facts: %v", counts)
+	}
+}
+
+// TestSavedQueryReadIsLockFreeAndMutatorsLock verifies that read-only
+// SavedQuery takes no FOR UPDATE lock (so it works in read-only sessions and
+// does not block behind row writers) while all mutators keep FOR UPDATE OF q.
+func TestSavedQueryReadIsLockFreeAndMutatorsLock(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	org := fmt.Sprintf("adapter-saved-query-lock-%d", time.Now().UnixNano())
+	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write"}, Corpora: []string{"*"}}
+	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "c1", Name: "C1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := monitoring.Definition{CorpusIDs: []string{c.ID}, Expression: map[string]any{"text": "neutral"}, RetrievalProfile: "default", TemporalPolicy: "from_activation"}
+	store := contentStores(pool)
+	created, err := store.CreateSavedQuery(ctx, org, monitoring.SavedQueryInput{Key: "q1", Name: "Initial", Definition: def})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Read-only PostgreSQL session must succeed (SELECT ... FOR UPDATE fails with 25006).
+	roCfg := pool.Config()
+	roCfg.MaxConns = 2
+	roCfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	roPool, err := pgxpool.NewWithConfig(ctx, roCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roPool.Close()
+	gotRO, err := (postgres.MonitoringStore{Pool: roPool}).SavedQuery(ctx, org, created.ID)
+	if err != nil {
+		t.Fatalf("SavedQuery failed in read-only session: %v", err)
+	}
+	if gotRO.ID != created.ID || gotRO.Current.VersionID != created.Current.VersionID || gotRO.Name != "Initial" {
+		t.Fatalf("read-only SavedQuery mismatch: got %+v, want %+v", gotRO, created)
+	}
+
+	// 2. Concurrent FOR UPDATE row lock held by another transaction must not block SavedQuery.
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(ctx)
+	var lockedID string
+	if err := holder.QueryRow(ctx, `SELECT id FROM saved_queries WHERE organization=$1 AND id=$2 FOR UPDATE`, org, created.ID).Scan(&lockedID); err != nil {
+		t.Fatal(err)
+	}
+	readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer readCancel()
+	gotUnlocked, err := (postgres.MonitoringStore{Pool: roPool}).SavedQuery(readCtx, org, created.ID)
+	if err != nil {
+		t.Fatalf("SavedQuery blocked behind concurrent FOR UPDATE lock: %v", err)
+	}
+	if gotUnlocked.ID != created.ID {
+		t.Fatalf("SavedQuery while locked returned %+v", gotUnlocked)
+	}
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Verify SQL locking clauses: SavedQuery has no FOR UPDATE, while every mutator keeps FOR UPDATE OF q.
+	tracer := &monitoringSQLTracer{}
+	trCfg := pool.Config()
+	trCfg.MaxConns = 2
+	trCfg.ConnConfig.Tracer = tracer
+	trPool, err := pgxpool.NewWithConfig(ctx, trCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trPool.Close()
+	trStore := postgres.MonitoringStore{Pool: trPool}
+
+	hasSavedQueryForUpdate := func() bool {
+		tracer.mu.Lock()
+		defer tracer.mu.Unlock()
+		for _, sql := range tracer.queries {
+			if strings.Contains(sql, "FROM saved_queries q") && strings.Contains(sql, "FOR UPDATE OF q") {
+				return true
+			}
+		}
+		return false
+	}
+
+	tracer.reset()
+	if _, err := trStore.SavedQuery(ctx, org, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if hasSavedQueryForUpdate() {
+		t.Fatal("read-only SavedQuery must not execute FOR UPDATE OF q")
+	}
+
+	tracer.reset()
+	if _, err := trStore.CreateSavedQueryVersion(ctx, org, created.ID, monitoring.SavedQueryVersionInput{Key: "v2", Definition: def}); err != nil {
+		t.Fatal(err)
+	}
+	if !hasSavedQueryForUpdate() {
+		t.Fatal("CreateSavedQueryVersion lost explicit FOR UPDATE OF q")
+	}
+
+	tracer.reset()
+	if _, err := trStore.RenameSavedQuery(ctx, org, "rename-1", created.ID, "Renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if !hasSavedQueryForUpdate() {
+		t.Fatal("RenameSavedQuery lost explicit FOR UPDATE OF q")
+	}
+
+	tracer.reset()
+	if _, err := trStore.DeleteSavedQuery(ctx, org, "delete-1", created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !hasSavedQueryForUpdate() {
+		t.Fatal("DeleteSavedQuery lost explicit FOR UPDATE OF q")
+	}
+}
+
+// TestAppendScopedEventsBatchesOrderAndErrors verifies that multi-corpus event
+// appends collapse N->1 pgx.Batch round trips, preserve exact ascending
+// sequence order and boundary return value, and roll back atomically on mid-batch errors.
+func TestAppendScopedEventsBatchesOrderAndErrors(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	org := fmt.Sprintf("adapter-scoped-batch-%d", time.Now().UnixNano())
+	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write"}, Corpora: []string{"*"}}
+	corporaSvc := corpus.Service{Store: postgres.Store{Pool: pool}}
+	const corpusCount = 6
+	corpusIDs := make([]string, corpusCount)
+	for i := range corpusCount {
+		c, _, err := corporaSvc.Create(ctx, scope, corpus.CreateInput{Key: fmt.Sprintf("c-%d", i), Name: fmt.Sprintf("Corpus %d", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		corpusIDs[i] = c.ID
+	}
+
+	tracer := &monitoringSQLTracer{}
+	trCfg := pool.Config()
+	trCfg.MaxConns = 2
+	trCfg.ConnConfig.Tracer = tracer
+	trPool, err := pgxpool.NewWithConfig(ctx, trCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trPool.Close()
+	store := contentStores(trPool)
+	def := monitoring.Definition{CorpusIDs: corpusIDs, Expression: map[string]any{"text": "neutral"}, RetrievalProfile: "default", TemporalPolicy: "from_activation"}
+
+	tracer.reset()
+	query, err := store.CreateSavedQuery(ctx, org, monitoring.SavedQueryInput{Key: "q-multi", Name: "Multi", Definition: def})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tracer.eventBatches.Load(); got != 1 {
+		t.Fatalf("CreateSavedQuery across %d corpora used %d event batches, want 1", corpusCount, got)
+	}
+	tracer.mu.Lock()
+	eventBatchSizes := append([]int(nil), tracer.eventBatchSizes...)
+	tracer.mu.Unlock()
+	if len(eventBatchSizes) != 1 || eventBatchSizes[0] != corpusCount {
+		t.Fatalf("CreateSavedQuery event batch sizes = %v, want [%d]", eventBatchSizes, corpusCount)
+	}
+
+	tracer.reset()
+	sub, err := store.CreateSubscription(ctx, org, monitoring.SubscriptionInput{
+		Key:                 "sub-multi",
+		Name:                "Sub Multi",
+		SavedQueryID:        query.ID,
+		SavedQueryVersionID: query.Current.VersionID,
+		Evaluator:           monitoring.Evaluator{PluginID: fakeplugin.FixtureEvaluator, Version: fakeplugin.FixtureEvaluatorVersion, Configuration: map[string]any{}},
+		DestinationID:       "receiver",
+	}, query.Current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tracer.eventBatches.Load(); got != 1 {
+		t.Fatalf("CreateSubscription across %d corpora used %d event batches, want 1", corpusCount, got)
+	}
+
+	var prevSavedPos, prevSubPos int64
+	for i, corpusID := range corpusIDs {
+		w, err := store.ReadChanges(ctx, org, corpusID, 0, 100, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var savedPos, subPos int64
+		var savedCount, subCount int
+		for _, e := range w.Events {
+			switch {
+			case e.Type == "saved_query.created" && e.ResourceID == query.ID:
+				savedCount++
+				savedPos = e.Position
+			case e.Type == "subscription.created" && e.ResourceID == sub.ID:
+				subCount++
+				subPos = e.Position
+			}
+		}
+		if savedCount != 1 || subCount != 1 {
+			t.Fatalf("corpus[%d]=%s counts: saved=%d sub=%d, want 1/1", i, corpusID, savedCount, subCount)
+		}
+		if savedPos <= prevSavedPos {
+			t.Fatalf("saved_query.created positions not strictly increasing at corpus[%d]: prev=%d got=%d", i, prevSavedPos, savedPos)
+		}
+		if subPos <= prevSubPos {
+			t.Fatalf("subscription.created positions not strictly increasing at corpus[%d]: prev=%d got=%d", i, prevSubPos, subPos)
+		}
+		prevSavedPos, prevSubPos = savedPos, subPos
+	}
+	if sub.Current.ActivationPosition != prevSubPos {
+		t.Fatalf("ActivationPosition=%d, want last corpus position %d", sub.Current.ActivationPosition, prevSubPos)
+	}
+
+	// Mid-batch failure: duplicate corpus IDs collide on change_events unique event_id.
+	dupDef := def
+	dupDef.CorpusIDs = []string{corpusIDs[0], corpusIDs[1], corpusIDs[0]}
+	if _, err := store.CreateSavedQuery(ctx, org, monitoring.SavedQueryInput{Key: "q-dup-err", Name: "Dup", Definition: dupDef}); err == nil {
+		t.Fatal("expected duplicate scoped event batch to fail")
+	}
+	failedID := content.StableID("saved_query", org, "q-dup-err")
+	for _, corpusID := range []string{corpusIDs[0], corpusIDs[1]} {
+		w, err := store.ReadChanges(ctx, org, corpusID, 0, 100, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range w.Events {
+			if e.ResourceID == failedID {
+				t.Fatalf("rolled-back mid-batch failure leaked event %+v into corpus %s", e, corpusID)
+			}
+		}
+	}
+}
+
+type monitoringSQLTracer struct {
+	mu               sync.Mutex
+	queries          []string
+	eventBatchSizes  []int
+	currentBatchSize int
+	queryRTTs        atomic.Int64
+	batchRTTs        atomic.Int64
+	eventBatches     atomic.Int64
+	inEventBatch     atomic.Bool
+}
+
+func (tr *monitoringSQLTracer) reset() {
+	tr.mu.Lock()
+	tr.queries = nil
+	tr.eventBatchSizes = nil
+	tr.currentBatchSize = 0
+	tr.mu.Unlock()
+	tr.queryRTTs.Store(0)
+	tr.batchRTTs.Store(0)
+	tr.eventBatches.Store(0)
+}
+
+func (tr *monitoringSQLTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	tr.queryRTTs.Add(1)
+	tr.mu.Lock()
+	tr.queries = append(tr.queries, d.SQL)
+	tr.mu.Unlock()
+	return ctx
+}
+
+func (*monitoringSQLTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (tr *monitoringSQLTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
+	tr.batchRTTs.Add(1)
+	tr.inEventBatch.Store(false)
+	tr.mu.Lock()
+	tr.currentBatchSize = d.Batch.Len()
+	tr.mu.Unlock()
+	return ctx
+}
+
+func (tr *monitoringSQLTracer) TraceBatchQuery(_ context.Context, _ *pgx.Conn, d pgx.TraceBatchQueryData) {
+	tr.mu.Lock()
+	if strings.Contains(d.SQL, "INSERT INTO change_events") && !tr.inEventBatch.Swap(true) {
+		tr.eventBatches.Add(1)
+		tr.eventBatchSizes = append(tr.eventBatchSizes, tr.currentBatchSize)
+	}
+	tr.queries = append(tr.queries, d.SQL)
+	tr.mu.Unlock()
+}
+
+func (*monitoringSQLTracer) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+func BenchmarkMonitoringSavedQueryRead(b *testing.B) {
+	ctx := context.Background()
+	cfg := postgres.AdapterPoolConfig(b, ctx)
+	cfg.MaxConns = 16
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(pool.Close)
+	org := fmt.Sprintf("bench-saved-query-read-%d", time.Now().UnixNano())
+	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write"}, Corpora: []string{"*"}}
+	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "c1", Name: "C1"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	store := contentStores(pool)
+	q, err := store.CreateSavedQuery(ctx, org, monitoring.SavedQueryInput{
+		Key:  "bench-q",
+		Name: "Bench Query",
+		Definition: monitoring.Definition{
+			CorpusIDs:        []string{c.ID},
+			Expression:       map[string]any{"text": "neutral"},
+			RetrievalProfile: "default",
+			TemporalPolicy:   "from_activation",
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("serial", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			got, err := store.SavedQuery(ctx, org, q.ID)
+			if err != nil || got.ID != q.ID {
+				b.Fatalf("SavedQuery: %v, %v", got, err)
+			}
+		}
+	})
+	b.Run("parallel_8", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetParallelism(8)
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				got, err := store.SavedQuery(ctx, org, q.ID)
+				if err != nil || got.ID != q.ID {
+					b.Errorf("SavedQuery: %v, %v", got, err)
+					return
+				}
+			}
+		})
+	})
+}
+
+func BenchmarkMonitoringAppendScopedEvents(b *testing.B) {
+	for _, corpusCount := range []int{1, 4, 8, 16} {
+		b.Run(fmt.Sprintf("corpora_%d", corpusCount), func(b *testing.B) {
+			ctx := context.Background()
+			tracer := &monitoringSQLTracer{}
+			cfg := postgres.AdapterPoolConfig(b, ctx)
+			cfg.MaxConns = 4
+			cfg.ConnConfig.Tracer = tracer
+			pool, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(pool.Close)
+			org := fmt.Sprintf("bench-scoped-events-%d-%d", corpusCount, time.Now().UnixNano())
+			scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write"}, Corpora: []string{"*"}}
+			corporaSvc := corpus.Service{Store: postgres.Store{Pool: pool}}
+			corpusIDs := make([]string, corpusCount)
+			for i := range corpusCount {
+				c, _, err := corporaSvc.Create(ctx, scope, corpus.CreateInput{Key: fmt.Sprintf("c-%d", i), Name: fmt.Sprintf("Corpus %d", i)})
+				if err != nil {
+					b.Fatal(err)
+				}
+				corpusIDs[i] = c.ID
+			}
+			store := contentStores(pool)
+			def := monitoring.Definition{
+				CorpusIDs:        corpusIDs,
+				Expression:       map[string]any{"text": "neutral"},
+				RetrievalProfile: "default",
+				TemporalPolicy:   "from_activation",
+			}
+			// Warm prepared statements before timing.
+			if _, err := store.CreateSavedQuery(ctx, org, monitoring.SavedQueryInput{Key: "warmup", Name: "Warmup", Definition: def}); err != nil {
+				b.Fatal(err)
+			}
+			tracer.reset()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				_, err := store.CreateSavedQuery(ctx, org, monitoring.SavedQueryInput{
+					Key:        fmt.Sprintf("q-%d", i),
+					Name:       "Query",
+					Definition: def,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			totalRTTs := tracer.queryRTTs.Load() + tracer.batchRTTs.Load()
+			b.ReportMetric(float64(totalRTTs)/float64(b.N), "rtts/op")
+			b.ReportMetric(float64(tracer.eventBatches.Load())/float64(b.N), "event-batches/op")
+		})
 	}
 }

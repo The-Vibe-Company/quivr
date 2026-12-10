@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -152,6 +153,38 @@ func metadataModalCorpora(ctx context.Context, tx pgx.Tx, org string, q content.
 }
 
 const metadataTimeoutSQL = `SELECT set_config('statement_timeout',$1,true)`
+const dateEpochReadySQL = `SELECT to_regprocedure('projection_metadata_filter_epoch(text)') IS NOT NULL`
+const dateEpochCacheLimit = 1024
+
+// Positive readiness of projection_metadata_filter_epoch(text) is immutable
+// once migrations or index bootstrap install it; false is never cached so
+// newly applied migrations take effect immediately without a restart.
+var dateEpochReadiness = struct {
+	sync.RWMutex
+	ready map[*pgxpool.Pool]struct{}
+}{ready: make(map[*pgxpool.Pool]struct{})}
+
+func dateEpochReadyCached(pool *pgxpool.Pool) bool {
+	if pool == nil {
+		return false
+	}
+	dateEpochReadiness.RLock()
+	_, ok := dateEpochReadiness.ready[pool]
+	dateEpochReadiness.RUnlock()
+	return ok
+}
+
+func rememberDateEpochReady(pool *pgxpool.Pool) {
+	if pool == nil {
+		return
+	}
+	dateEpochReadiness.Lock()
+	if len(dateEpochReadiness.ready) >= dateEpochCacheLimit {
+		clear(dateEpochReadiness.ready)
+	}
+	dateEpochReadiness.ready[pool] = struct{}{}
+	dateEpochReadiness.Unlock()
+}
 
 func metadataTimeout(ctx context.Context) (string, error) {
 	deadline, _ := ctx.Deadline()
@@ -191,33 +224,59 @@ func metadataScan(ctx context.Context, tx pgx.Tx, sql string, args []any, dest .
 	return errors.Join(err, results.Close())
 }
 
+func metadataScanPair(ctx context.Context, tx pgx.Tx, sql1 string, args1, dest1 []any, sql2 string, args2, dest2 []any) error {
+	timeout, err := metadataTimeout(ctx)
+	if err != nil {
+		return err
+	}
+	batch := &pgx.Batch{}
+	batch.Queue(metadataTimeoutSQL, timeout)
+	batch.Queue(sql1, args1...)
+	batch.Queue(sql2, args2...)
+	results := tx.SendBatch(ctx, batch)
+	if _, err := results.Exec(); err != nil {
+		_ = results.Close()
+		return err
+	}
+	if err := results.QueryRow().Scan(dest1...); err != nil {
+		return errors.Join(err, results.Close())
+	}
+	err = results.QueryRow().Scan(dest2...)
+	return errors.Join(err, results.Close())
+}
+
 func metadataCorpusPage(ctx context.Context, tx pgx.Tx, pool *pgxpool.Pool, org, id string, q content.RecordQuery, route content.CatalogFilterRoute) ([]content.Record, error) {
 	store := legacyPostings
+	hasDateFilter := false
+	for _, f := range route.Filters {
+		if f.Gte != "" || f.Lte != "" {
+			hasDateFilter = true
+			break
+		}
+	}
+	needDateProbe := hasDateFilter && !dateEpochReadyCached(pool)
 	if len(route.Filters) > 0 {
+		var datesReady bool
 		ready, retired, err := facetPostingStatus(org, q.FilterRoutes, func(sql string, args []any, dest ...any) error {
-			return metadataScan(ctx, tx, sql, args, dest...)
+			if !needDateProbe {
+				return metadataScan(ctx, tx, sql, args, dest...)
+			}
+			return metadataScanPair(ctx, tx, sql, args, dest, dateEpochReadySQL, nil, []any{&datesReady})
 		})
 		if err != nil {
 			return nil, err
+		}
+		if needDateProbe {
+			if !datesReady {
+				return nil, publicerr.ContentUnavailable
+			}
+			rememberDateEpochReady(pool)
 		}
 		if ready {
 			store = compactPostings
 		} else if retired {
 			store = projectionJSON
 		}
-	}
-	for _, f := range route.Filters {
-		if f.Gte == "" && f.Lte == "" {
-			continue
-		}
-		var datesReady bool
-		if err := metadataScan(ctx, tx, `SELECT to_regprocedure('projection_metadata_filter_epoch(text)') IS NOT NULL`, nil, &datesReady); err != nil {
-			return nil, err
-		}
-		if !datesReady {
-			return nil, publicerr.ContentUnavailable
-		}
-		break
 	}
 	page, last, complete, err := metadataOrderedWindow(ctx, tx, org, id, q, 512, store)
 	if err != nil || complete {

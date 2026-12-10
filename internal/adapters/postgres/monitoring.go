@@ -78,15 +78,47 @@ func (s MonitoringStore) monitoringCommandAttempt(ctx context.Context, org, fami
 
 // appendScopedEvents appends one public event per pinned Corpus, because the
 // change feed is read per Corpus. They share the resource and differ only in
-// their stable per-Corpus event ID, derived from mutation. It returns the last position.
+// their stable per-Corpus event ID, derived from mutation. All appends travel
+// in one pgx.Batch so N corpora require a single DB round trip while preserving
+// exact sequence order and error reporting. It returns the last position.
 func appendScopedEvents(ctx context.Context, tx pgx.Tx, org, kind, resource, id, mutation string, corpusIDs []string) (int64, error) {
-	var last int64
+	if len(corpusIDs) == 0 {
+		return 0, nil
+	}
+	batch := &pgx.Batch{}
 	for _, corpusID := range corpusIDs {
-		position, err := appendEventAt(ctx, tx, eventInput{Organization: org, CorpusID: corpusID, Kind: kind, Resource: resource, ResourceID: id, MutationID: mutation + "/" + corpusID})
-		if err != nil {
+		event := eventInput{
+			Organization: org,
+			CorpusID:     corpusID,
+			Kind:         kind,
+			Resource:     resource,
+			ResourceID:   id,
+			MutationID:   mutation + "/" + corpusID,
+		}
+		batch.Queue(appendEventSQL, eventArguments(ctx, event)...)
+	}
+	if resource == "record" {
+		queueRecordObservations(batch, []string{org}, []string{id})
+	}
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	var last int64
+	for range corpusIDs {
+		var position int64
+		if err := results.QueryRow().Scan(&position); err != nil {
 			return 0, err
 		}
 		last = position
+	}
+	if resource == "record" {
+		for range len(recordObservationSQL) {
+			if _, err := results.Exec(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := results.Close(); err != nil {
+		return 0, err
 	}
 	return last, nil
 }
@@ -129,7 +161,7 @@ func (s MonitoringStore) CreateSavedQuery(ctx context.Context, org string, in mo
 func (s MonitoringStore) SavedQuery(ctx context.Context, org, id string) (monitoring.SavedQuery, error) {
 	q := monitoring.SavedQuery{}
 	var definition, vectors []byte
-	err := database(ctx, s.Pool).QueryRow(ctx, `SELECT q.id,q.name,q.deleted,v.id,v.definition,v.query_vectors FROM saved_queries q JOIN saved_query_versions v ON v.organization=q.organization AND v.id=q.current_version_id WHERE q.organization=$1 AND q.id=$2 FOR UPDATE OF q`, org, id).Scan(&q.ID, &q.Name, &q.Deleted, &q.Current.VersionID, &definition, &vectors)
+	err := database(ctx, s.Pool).QueryRow(ctx, `SELECT q.id,q.name,q.deleted,v.id,v.definition,v.query_vectors FROM saved_queries q JOIN saved_query_versions v ON v.organization=q.organization AND v.id=q.current_version_id WHERE q.organization=$1 AND q.id=$2`, org, id).Scan(&q.ID, &q.Name, &q.Deleted, &q.Current.VersionID, &definition, &vectors)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return q, monitoring.ErrNotFound
 	}

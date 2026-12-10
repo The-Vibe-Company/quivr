@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -387,6 +389,7 @@ type metadataPageQuery struct {
 type metadataPageTrace struct {
 	queries           []metadataPageQuery
 	batches           int
+	batchSizes        []int
 	unbatchedTimeouts int
 }
 
@@ -400,9 +403,10 @@ func (s *metadataPageTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d 
 func (*metadataPageTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func (s *metadataPageTrace) TraceBatchStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
-	if d.Batch.Len() == 2 {
+	if d.Batch.Len() >= 2 {
 		s.batches++
 	}
+	s.batchSizes = append(s.batchSizes, d.Batch.Len())
 	return ctx
 }
 
@@ -411,3 +415,311 @@ func (s *metadataPageTrace) TraceBatchQuery(_ context.Context, _ *pgx.Conn, d pg
 }
 
 func (*metadataPageTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+// TestMetadataCatalogDateEpochCacheAndPipelining verifies:
+// 1. Missing projection_metadata_filter_epoch(text) is never cached (false is never cached)
+//    so a newly applied migration/index install takes effect immediately on the same pool.
+// 2. Cold misses pipeline facetPostingStatus + to_regprocedure in one pgx.Batch (3 statements
+//    including set_config, eliminating 1 DB RTT).
+// 3. Warm hits on the same pool skip to_regprocedure completely.
+// 4. Positive readiness is isolated per *pgxpool.Pool and race-safe under concurrency.
+func TestMetadataCatalogDateEpochCacheAndPipelining(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	seedFixture := func(t *testing.T, pool *pgxpool.Pool) {
+		t.Helper()
+		seedQueueCorpus(t, ctx, pool, "example")
+		for _, sql := range []string{
+			`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id)
+ VALUES ('example','r000001','corpus','example','1','v1'),('example','r000002','corpus','example','2','v2')`,
+			`INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command)
+ SELECT organization,id,'text',record_key,current_version_id,1,'','{}' FROM records`,
+			`INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES
+ ('example','v1','generation','{"date":"2026-10-01T00:00:00.000Z"}'),
+ ('example','v2','generation','{"date":"2026-10-02T00:00:00.000Z"}')`,
+		} {
+			if _, err := pool.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	dateFilter := corpus.TypedFilter{
+		MetadataFilter: corpus.MetadataFilter{Field: "date", Gte: "2026-10-02T00:00:00.000Z", Lte: "2026-10-02T00:00:00.000Z"},
+		Type:           "datetime",
+	}
+	dateQuery := content.RecordQuery{
+		CorpusIDs:    []string{"corpus"},
+		Metadata:     []corpus.MetadataFilter{dateFilter.MetadataFilter},
+		FilterRoutes: []content.CatalogFilterRoute{{CorpusID: "corpus", GenerationID: "generation", Filters: []corpus.TypedFilter{dateFilter}}},
+		Limit:        10,
+	}
+
+	countEpochProbes := func(tr *metadataPageTrace) int {
+		n := 0
+		for _, q := range tr.queries {
+			if strings.Contains(q.sql, "projection_metadata_filter_epoch(text)") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Pool A starts at MigratedAdapterPool without EnsureIndexes (no date epoch helper yet).
+	poolA := MigratedAdapterPool(t, ctx)
+	seedFixture(t, poolA)
+	traceA := &metadataPageTrace{}
+	cfgA := poolA.Config()
+	cfgA.ConnConfig.Tracer = traceA
+	observedA, err := pgxpool.NewWithConfig(ctx, cfgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observedA.Close()
+	storeA := RecordStore{Pool: observedA}
+
+	// 1. Two consecutive calls before EnsureIndexes: must never cache false, and each
+	// cold miss pipelines facetPostingStatus + to_regprocedure in one 3-statement batch.
+	for attempt := 1; attempt <= 2; attempt++ {
+		*traceA = metadataPageTrace{}
+		got, err := storeA.Records(ctx, "example", "corpus", dateQuery)
+		if !errors.Is(err, publicerr.ContentUnavailable) || len(got) != 0 {
+			t.Fatalf("attempt %d before EnsureIndexes: got %v, %v; want ContentUnavailable", attempt, got, err)
+		}
+		if dateEpochReadyCached(observedA) {
+			t.Fatalf("attempt %d must never cache false readiness", attempt)
+		}
+		if probes := countEpochProbes(traceA); probes != 1 {
+			t.Fatalf("attempt %d epoch probes = %d, want 1", attempt, probes)
+		}
+		if len(traceA.batchSizes) != 1 || traceA.batchSizes[0] != 3 {
+			t.Fatalf("attempt %d cold-miss batch sizes = %v, want [3] (set_config + facetPostingStatus + to_regprocedure)", attempt, traceA.batchSizes)
+		}
+	}
+
+	// 2. Install indexes/helper on the live DB; the very next call on the SAME pool must
+	// pick it up immediately via 1 pipelined cold-miss batch and cache positive readiness.
+	if err := EnsureIndexes(ctx, poolA); err != nil {
+		t.Fatal(err)
+	}
+	*traceA = metadataPageTrace{}
+	gotCold, err := storeA.Records(ctx, "example", "corpus", dateQuery)
+	if err != nil || len(gotCold) != 1 || gotCold[0].ID != "r000002" {
+		t.Fatalf("cold call after EnsureIndexes: got %v, %v; want [r000002]", gotCold, err)
+	}
+	if !dateEpochReadyCached(observedA) {
+		t.Fatal("positive readiness was not cached after cold hit")
+	}
+	if probes := countEpochProbes(traceA); probes != 1 {
+		t.Fatalf("cold hit epoch probes = %d, want 1", probes)
+	}
+	if len(traceA.batchSizes) < 2 || traceA.batchSizes[0] != 3 {
+		t.Fatalf("cold hit first batch sizes = %v, want first batch len 3 (pipelined)", traceA.batchSizes)
+	}
+
+	// 3. Warm call on the same pool must skip to_regprocedure completely.
+	*traceA = metadataPageTrace{}
+	gotWarm, err := storeA.Records(ctx, "example", "corpus", dateQuery)
+	if err != nil || len(gotWarm) != 1 || gotWarm[0].ID != "r000002" {
+		t.Fatalf("warm call: got %v, %v; want [r000002]", gotWarm, err)
+	}
+	if probes := countEpochProbes(traceA); probes != 0 {
+		t.Fatalf("warm hit executed %d epoch probes, want 0", probes)
+	}
+	if len(traceA.batchSizes) < 2 || traceA.batchSizes[0] != 2 {
+		t.Fatalf("warm hit batch sizes = %v, want first batch len 2 (set_config + facetPostingStatus only)", traceA.batchSizes)
+	}
+
+	// 4. Pool isolation: positive cache on observedA must not leak to a separate unmigrated pool.
+	poolB := MigratedAdapterPool(t, ctx)
+	seedFixture(t, poolB)
+	if dateEpochReadyCached(poolB) {
+		t.Fatal("positive readiness leaked across pools")
+	}
+	if got, err := (RecordStore{Pool: poolB}).Records(ctx, "example", "corpus", dateQuery); !errors.Is(err, publicerr.ContentUnavailable) || len(got) != 0 {
+		t.Fatalf("separate unmigrated pool: got %v, %v; want ContentUnavailable", got, err)
+	}
+
+	// 5. Concurrent cold-to-warm transition under -race on a fresh pool pointing to poolA.
+	cfgC := poolA.Config()
+	cfgC.MaxConns = 4
+	observedC, err := pgxpool.NewWithConfig(ctx, cfgC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observedC.Close()
+	storeC := RecordStore{Pool: observedC}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := storeC.Records(ctx, "example", "corpus", dateQuery)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(got) != 1 || got[0].ID != "r000002" {
+				errs <- fmt.Errorf("unexpected records: %+v", got)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if !dateEpochReadyCached(observedC) {
+		t.Fatal("concurrent cold-to-warm transition did not cache positive readiness")
+	}
+}
+
+type metadataBenchTrace struct {
+	queryRTTs   atomic.Int64
+	batchRTTs   atomic.Int64
+	epochProbes atomic.Int64
+}
+
+func (tr *metadataBenchTrace) reset() {
+	tr.queryRTTs.Store(0)
+	tr.batchRTTs.Store(0)
+	tr.epochProbes.Store(0)
+}
+
+func (tr *metadataBenchTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	tr.queryRTTs.Add(1)
+	if strings.Contains(d.SQL, "projection_metadata_filter_epoch(text)") {
+		tr.epochProbes.Add(1)
+	}
+	return ctx
+}
+
+func (*metadataBenchTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (tr *metadataBenchTrace) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	tr.batchRTTs.Add(1)
+	return ctx
+}
+
+func (tr *metadataBenchTrace) TraceBatchQuery(_ context.Context, _ *pgx.Conn, d pgx.TraceBatchQueryData) {
+	if strings.Contains(d.SQL, "projection_metadata_filter_epoch(text)") {
+		tr.epochProbes.Add(1)
+	}
+}
+
+func (*metadataBenchTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+func BenchmarkMetadataCatalogDateBrowse(b *testing.B) {
+	ctx := context.Background()
+	pool := MigratedAdapterPool(b, ctx)
+	for _, corpusID := range []string{"corpus-a", "corpus-b"} {
+		if _, err := pool.Exec(ctx, `INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval)
+ VALUES ('example',$1,$1,'',$1,'{}') ON CONFLICT DO NOTHING`, corpusID); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, sql := range []string{
+		`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id)
+ SELECT 'example',c||'-r'||lpad(i::text,5,'0'),c,'example',i::text,c||'-v'||i
+ FROM (VALUES ('corpus-a'),('corpus-b')) AS corpora(c), generate_series(1,1000) i`,
+		`INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command)
+ SELECT organization,id,'text',record_key,current_version_id,1,'','{}' FROM records`,
+		`UPDATE records SET current_accepted_at='2026-10-01'::timestamptz+record_key::int*interval '1 second'`,
+		`INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+ SELECT organization,current_version_id,corpus_id||'-gen',jsonb_build_object(
+   'date',CASE WHEN record_key::int%20=0 THEN '2026-10-02T00:00:00.000Z' ELSE '2026-10-01T00:00:00.000Z' END
+ ) FROM records`,
+		`INSERT INTO projection_metadata_filter_values(organization,corpus_id,generation_id,version_id,field,value,date_epoch_ms)
+ SELECT pm.organization,r.corpus_id,pm.generation_id,pm.version_id,'date',pm.data->'date',
+ CASE WHEN pm.data->>'date'='2026-10-02T00:00:00.000Z' THEN 1790899200000::bigint ELSE 1790812800000::bigint END
+ FROM projection_metadata pm JOIN records r ON r.organization=pm.organization AND r.current_version_id=pm.version_id`,
+		`INSERT INTO facet_scopes(organization,corpus_id,generation_id) VALUES ('example','corpus-a','corpus-a-gen'),('example','corpus-b','corpus-b-gen')`,
+		`INSERT INTO facet_fields(scope_id,field_id,field) SELECT scope_id,1,'date' FROM facet_scopes`,
+		`INSERT INTO facet_values(scope_id,field_id,val_id,value,date_epoch_ms)
+ SELECT f.scope_id,f.field_id,row_number() OVER (PARTITION BY f.scope_id ORDER BY d.value),d.value,d.date_epoch_ms
+ FROM facet_fields f JOIN facet_scopes s USING (scope_id)
+ JOIN (SELECT DISTINCT corpus_id,value,date_epoch_ms FROM projection_metadata_filter_values) d USING (corpus_id)`,
+		`INSERT INTO facet_versions(scope_id,version_id)
+ SELECT s.scope_id,m.version_id FROM facet_scopes s JOIN projection_metadata m USING (organization,generation_id)`,
+		`INSERT INTO facet_postings(scope_id,field_id,val_id,version_int)
+ SELECT f.scope_id,f.field_id,d.val_id,v.version_int FROM projection_metadata_filter_values e
+ JOIN facet_scopes s USING (organization,corpus_id,generation_id)
+ JOIN facet_fields f USING (scope_id,field) JOIN facet_values d USING (scope_id,field_id,value)
+ JOIN facet_versions v ON (v.scope_id,v.version_id)=(s.scope_id,e.version_id)`,
+		`UPDATE projection_metadata SET filter_indexed=true,compact_indexed=true`,
+	} {
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := EnsureIndexes(ctx, pool); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE records, projection_metadata, facet_scopes, facet_fields, facet_values, facet_versions, facet_postings`); err != nil {
+		b.Fatal(err)
+	}
+	dateFilter := corpus.TypedFilter{
+		MetadataFilter: corpus.MetadataFilter{Field: "date", Gte: "2026-10-02T00:00:00.000Z", Lte: "2026-10-02T00:00:00.000Z"},
+		Type:           "datetime",
+	}
+	singleQ := content.RecordQuery{
+		CorpusIDs:    []string{"corpus-a"},
+		Metadata:     []corpus.MetadataFilter{dateFilter.MetadataFilter},
+		FilterRoutes: []content.CatalogFilterRoute{{CorpusID: "corpus-a", GenerationID: "corpus-a-gen", Filters: []corpus.TypedFilter{dateFilter}}},
+		Order:        content.RecordIDOrder,
+		Limit:        20,
+	}
+	twoCorporaQ := content.RecordQuery{
+		CorpusIDs: []string{"corpus-a", "corpus-b"},
+		Metadata:  []corpus.MetadataFilter{dateFilter.MetadataFilter},
+		FilterRoutes: []content.CatalogFilterRoute{
+			{CorpusID: "corpus-a", GenerationID: "corpus-a-gen", Filters: []corpus.TypedFilter{dateFilter}},
+			{CorpusID: "corpus-b", GenerationID: "corpus-b-gen", Filters: []corpus.TypedFilter{dateFilter}},
+		},
+		Order: content.RecordIDOrder,
+		Limit: 20,
+	}
+
+	runBench := func(b *testing.B, q content.RecordQuery, cold bool) {
+		trace := &metadataBenchTrace{}
+		cfg := pool.Config()
+		cfg.ConnConfig.Tracer = trace
+		observed, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(observed.Close)
+		store := RecordStore{Pool: observed}
+		// Warmup (populates statement cache and positive readiness cache).
+		got, err := store.Records(ctx, "example", q.CorpusIDs[0], q)
+		if err != nil || len(got) != 20 {
+			b.Fatalf("warmup Records: %d, %v", len(got), err)
+		}
+		trace.reset()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if cold {
+				b.StopTimer()
+				dateEpochReadiness.Lock()
+				delete(dateEpochReadiness.ready, observed)
+				dateEpochReadiness.Unlock()
+				b.StartTimer()
+			}
+			got, err := store.Records(ctx, "example", q.CorpusIDs[0], q)
+			if err != nil || len(got) != 20 {
+				b.Fatalf("Records: %d, %v", len(got), err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(trace.batchRTTs.Load())/float64(b.N), "batches/op")
+		b.ReportMetric(float64(trace.queryRTTs.Load()+trace.batchRTTs.Load())/float64(b.N), "rtts/op")
+		b.ReportMetric(float64(trace.epochProbes.Load())/float64(b.N), "epoch-probes/op")
+	}
+
+	b.Run("single_corpus_cold", func(b *testing.B) { runBench(b, singleQ, true) })
+	b.Run("single_corpus_warm", func(b *testing.B) { runBench(b, singleQ, false) })
+	b.Run("two_corpora_warm", func(b *testing.B) { runBench(b, twoCorporaQ, false) })
+}
