@@ -254,8 +254,14 @@ function resolveProgressiveProfiles(profileList, requestedProfile) {
     requestedProfile === "deep" ||
     ((requestedProfile === undefined || requestedProfile === "default") && defaultIsDeep);
   if (!wantsDeep) return null;
-  return { fast: fastTarget, deep: "deep" };
+  return { fast: fastTarget, deep: "deep", defaultIsDeep };
 }
+
+const DONE_FRAMES = {
+  deep: 'event: done\ndata: {"stage":"deep"}\n\n',
+  fast: 'event: done\ndata: {"stage":"fast"}\n\n',
+  fastDegraded: 'event: done\ndata: {"stage":"fast","degraded":true}\n\n',
+};
 
 function serializeStreamError(error) {
   const status = error?.status || 503;
@@ -691,6 +697,7 @@ async function countFacets({ count, ids, fields, predicates, timeline, accuracy 
 /** The Versions the demo read of each Record, newest last, bounded. */
 export function createHistory() {
   const records = new Map();
+  let rev = 0;
   return {
     note(record, version, acceptedAt) {
       if (!record || !version) return;
@@ -699,12 +706,14 @@ export function createHistory() {
         list.push({ version_id: version, ...(acceptedAt ? { accepted_at: acceptedAt } : {}) });
         list.sort((a, b) => (a.accepted_at || "").localeCompare(b.accepted_at || ""));
         if (list.length > MAX_HISTORY_VERSIONS) list.shift();
+        rev++;
       }
       records.delete(record);
       records.set(record, list);
       if (records.size > MAX_HISTORY_RECORDS) records.delete(records.keys().next().value);
     },
     of: (record) => [...(records.get(record) || [])],
+    revision: () => rev,
   };
 }
 
@@ -1685,30 +1694,57 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   function searchCacheKey(ids, predicates, query, modality, profile, limit) {
     return JSON.stringify([ids, modality, profile ?? "", limit, query, predicates]);
   }
-  function getCachedSearch(key) {
+  function getCachedSearchEntry(key) {
     const cached = searchCache.get(key);
     if (!cached) return undefined;
     if (Date.now() - cached.at < SEARCH_CACHE_TTL_MS) {
       searchCache.delete(key);
       searchCache.set(key, cached);
-      return cached.value;
+      return cached;
     }
     searchCache.delete(key);
     return undefined;
   }
-  async function search(ids, predicates, query, modality, profile, limit, signal, sharedSources) {
+  function findWarmDeepEntry(ids, predicates, query, modality, plan, limit) {
+    const direct = getCachedSearchEntry(searchCacheKey(ids, predicates, query, modality, plan.deep, limit));
+    if (direct) return direct;
+    if (!plan.defaultIsDeep) return undefined;
+    return (
+      getCachedSearchEntry(searchCacheKey(ids, predicates, query, modality, undefined, limit)) ||
+      getCachedSearchEntry(searchCacheKey(ids, predicates, query, modality, "default", limit))
+    );
+  }
+  function peekFreshCorpora(ids) {
+    const now = Date.now();
+    const infos = new Map();
+    for (const id of ids) {
+      const known = corpora.get(id);
+      if (!known || now - known.at >= CORPUS_TTL_MS) return null;
+      infos.set(id, known.value);
+    }
+    return infos;
+  }
+  function infosMatch(a, b, ids) {
+    if (a === b) return true;
+    if (!a || !b || a.size !== b.size) return false;
+    for (const id of ids) {
+      if (a.get(id) !== b.get(id)) return false;
+    }
+    return true;
+  }
+  async function searchWithEntry(ids, predicates, query, modality, profile, limit, signal, sharedSources) {
     signal?.throwIfAborted();
     const key = searchCacheKey(ids, predicates, query, modality, profile, limit);
-    const cached = getCachedSearch(key);
+    const cached = getCachedSearchEntry(key);
     if (cached) {
-      if (sharedSources && Array.isArray(cached.rows)) {
-        for (const r of cached.rows) {
+      if (sharedSources && Array.isArray(cached.value.rows)) {
+        for (const r of cached.value.rows) {
           if (r?.record?.record_id && r.record.source?.corpus_id) {
             sharedSources.set(r.record.record_id, r.record.source);
           }
         }
       }
-      return { ...cached, [FROM_SEARCH_CACHE]: true };
+      return { data: cached.value, entry: cached, fromCache: true };
     }
     return coalesce(
       searchInFlight,
@@ -1716,20 +1752,22 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       signal,
       SEARCH_TIMEOUT_MS,
       async (sharedSignal) => {
-        const fresh = getCachedSearch(key);
-        if (fresh) return { ...fresh, [FROM_SEARCH_CACHE]: true };
+        const fresh = getCachedSearchEntry(key);
+        if (fresh) return { data: fresh.value, entry: fresh, fromCache: true };
         const generation = searchCacheGeneration;
         const value = await runSearch(ids, predicates, query, modality, profile, limit, sharedSignal, sharedSources);
         sharedSignal.throwIfAborted();
         // Do not pin degraded or legacy-fallback answers in cache so a recovering
         // encoder or rebuilt corpus is retried promptly.
         const isDegraded = Boolean(value.fallback || value.retrieval_profile?.degraded?.length);
+        let entry = null;
         if (!isDegraded && generation === searchCacheGeneration) {
+          entry = { at: Date.now(), value, ids: [...ids], built: null };
           searchCache.delete(key);
-          searchCache.set(key, { at: Date.now(), value, ids: [...ids] });
+          searchCache.set(key, entry);
           if (searchCache.size > MAX_SEARCH_CACHE) searchCache.delete(searchCache.keys().next().value);
         }
-        return value;
+        return { data: value, entry, fromCache: false };
       },
       SEARCH_TIMEOUT_MS,
     );
@@ -2339,6 +2377,47 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     return page;
   }
 
+  async function resolveSearchPage({ data, entry, fromCache }, infos, modality, signal) {
+    const histRev = typeof history?.revision === "function" ? history.revision() : null;
+    if (
+      entry?.built &&
+      histRev !== null &&
+      entry.built.historyRev === histRev &&
+      infosMatch(entry.built.infos, infos, entry.ids)
+    ) {
+      const page = fromCache
+        ? (entry.built.cachedPage ??= { ...entry.built.page, [FROM_SEARCH_CACHE]: true })
+        : entry.built.page;
+      return { page, frames: entry.built.frames };
+    }
+    const page = await buildPage(data, infos, modality, signal);
+    if (entry && histRev !== null) {
+      const built = {
+        page,
+        cachedPage: fromCache ? { ...page, [FROM_SEARCH_CACHE]: true } : null,
+        infos,
+        historyRev: histRev,
+        frames: new Map(),
+      };
+      entry.built = built;
+      return { page: fromCache ? built.cachedPage : page, frames: built.frames };
+    }
+    if (fromCache) page[FROM_SEARCH_CACHE] = true;
+    return { page, frames: null };
+  }
+
+  function sseFrameFor(event, page, frames) {
+    if (frames) {
+      let frame = frames.get(event);
+      if (!frame) {
+        frame = `event: ${event}\ndata: ${JSON.stringify(page)}\n\n`;
+        frames.set(event, frame);
+      }
+      return frame;
+    }
+    return `event: ${event}\ndata: ${JSON.stringify(page)}\n\n`;
+  }
+
   return {
     /** GET /demo/corpora: the corpora the demo reads and their fields. */
     async corpora({ fresh = false, waitForCounts = false } = {}) {
@@ -2377,7 +2456,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       const { ids, predicates, modality, query, profile, limit, cursor } = await parsePageParams(params);
       signal = recordReads.signal(ids, signal);
       const dataPromise = query
-        ? search(ids, predicates, query, modality, profile, limit, signal)
+        ? searchWithEntry(ids, predicates, query, modality, profile, limit, signal)
         : list(ids, predicates, PAGE, cursor, modality, signal);
       const corporaController = new AbortController();
       const abortCorpora = () => corporaController.abort(signal.reason);
@@ -2394,16 +2473,17 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       ));
       // Prevent unhandledRejection if search/list rejects before corporaPromise is awaited.
       corporaPromise.catch(() => {});
-      let data;
+      let result;
       let infos;
       try {
-        data = await dataPromise;
+        result = await dataPromise;
         infos = new Map((await corporaPromise).filter(Boolean).map((c) => [c.corpus_id, c]));
       } finally {
         if (signal) signal.removeEventListener("abort", abortCorpora);
         if (!infos) corporaController.abort();
       }
-      return buildPage(data, infos, modality, signal);
+      if (query) return (await resolveSearchPage(result, infos, modality, signal)).page;
+      return buildPage(result, infos, modality, signal);
     },
     /**
      * GET /demo/explore/stream: progressive two-stage SSE search.
@@ -2420,23 +2500,40 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       onStart?.();
       if (signal.aborted) return;
 
-      const corporaController = new AbortController();
-      const abortCorpora = () => corporaController.abort(signal.reason);
-      signal.addEventListener("abort", abortCorpora, { once: true });
-      const corporaPromise = Promise.all(ids.map((id) =>
-        corpus(id, corporaController.signal).catch((err) => {
-          if (!query || corporaController.signal.aborted || err.status === 404) throw err;
-          return null;
-        }),
-      ));
-      corporaPromise.catch(() => {});
-      const resolveCorpora = async () =>
-        new Map((await corporaPromise).filter(Boolean).map((c) => [c.corpus_id, c]));
+      let corporaController;
+      let abortCorpora;
+      let corporaPromise;
+      let infosPromise;
+      let corporaSettled = false;
+      const resolveCorpora = () => {
+        if (infosPromise) return infosPromise;
+        const fresh = peekFreshCorpora(ids);
+        if (fresh) {
+          corporaSettled = true;
+          infosPromise = Promise.resolve(fresh);
+          return infosPromise;
+        }
+        corporaController = new AbortController();
+        abortCorpora = () => corporaController.abort(signal.reason);
+        if (signal.aborted) abortCorpora();
+        else signal.addEventListener("abort", abortCorpora, { once: true });
+        corporaPromise = Promise.all(ids.map((id) =>
+          corpus(id, corporaController.signal).catch((err) => {
+            if (!query || corporaController.signal.aborted || err.status === 404) throw err;
+            return null;
+          }),
+        ));
+        corporaPromise.catch(() => {});
+        infosPromise = corporaPromise.then((list) => {
+          corporaSettled = true;
+          return new Map(list.filter(Boolean).map((c) => [c.corpus_id, c]));
+        });
+        return infosPromise;
+      };
 
       let fastController;
       let deepController;
       let abortStages;
-      let corporaSettled = false;
       try {
         let profileList;
         try {
@@ -2449,17 +2546,26 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         const plan = query ? resolveProgressiveProfiles(profileList, profile) : null;
 
         if (!plan) {
+          // Start corpus metadata resolution concurrently with search/list.
+          resolveCorpora().catch(() => {});
           try {
-            const data = query
-              ? await search(ids, predicates, query, modality, profile, limit, signal)
-              : await list(ids, predicates, PAGE, cursor, modality, signal);
-            const infos = await resolveCorpora();
-            corporaSettled = true;
-            const page = await buildPage(data, infos, modality, signal);
-            if (signal.aborted) return;
             const stage = profile === "fast" ? "fast" : "deep";
-            await onEvent?.(stage, page);
-            if (!signal.aborted) await onEvent?.("done", { stage });
+            if (query) {
+              const result = await searchWithEntry(ids, predicates, query, modality, profile, limit, signal);
+              const infos = await resolveCorpora();
+              const { page, frames } = await resolveSearchPage(result, infos, modality, signal);
+              if (signal.aborted) return;
+              await onEvent?.(stage, page, sseFrameFor(stage, page, frames));
+            } else {
+              const data = await list(ids, predicates, PAGE, cursor, modality, signal);
+              const infos = await resolveCorpora();
+              const page = await buildPage(data, infos, modality, signal);
+              if (signal.aborted) return;
+              await onEvent?.(stage, page, sseFrameFor(stage, page, null));
+            }
+            if (!signal.aborted) {
+              await onEvent?.("done", { stage }, stage === "fast" ? DONE_FRAMES.fast : DONE_FRAMES.deep);
+            }
           } catch (error) {
             if (clientSignal?.aborted) return;
             await onEvent?.("error", serializeStreamError(error));
@@ -2467,23 +2573,30 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
           return;
         }
 
-        // If deep is already warm in cache, emit deep directly without firing a redundant fast search.
-        const deepKey = searchCacheKey(ids, predicates, query, modality, plan.deep, limit);
-        const cachedDeep = getCachedSearch(deepKey);
-        if (cachedDeep) {
+        // If deep is already warm in cache (including under default when default aliases deep),
+        // emit the cached deep frame directly without firing any upstream fast or deep search.
+        const cachedDeepEntry = findWarmDeepEntry(ids, predicates, query, modality, plan, limit);
+        if (cachedDeepEntry) {
           try {
             const infos = await resolveCorpora();
-            corporaSettled = true;
-            const deepPage = await buildPage({ ...cachedDeep, [FROM_SEARCH_CACHE]: true }, infos, modality, signal);
+            const { page: deepPage, frames } = await resolveSearchPage(
+              { data: cachedDeepEntry.value, entry: cachedDeepEntry, fromCache: true },
+              infos,
+              modality,
+              signal,
+            );
             if (signal.aborted) return;
-            await onEvent?.("deep", deepPage);
-            if (!signal.aborted) await onEvent?.("done", { stage: "deep" });
+            await onEvent?.("deep", deepPage, sseFrameFor("deep", deepPage, frames));
+            if (!signal.aborted) await onEvent?.("done", { stage: "deep" }, DONE_FRAMES.deep);
           } catch (error) {
             if (clientSignal?.aborted) return;
             await onEvent?.("error", serializeStreamError(error));
           }
           return;
         }
+
+        // Start corpus metadata resolution concurrently with both search stages.
+        resolveCorpora().catch(() => {});
 
         fastController = new AbortController();
         deepController = new AbortController();
@@ -2497,10 +2610,18 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         // Share confirmed record sources between fast and deep passes of this stream.
         const sharedSources = new Map();
         const runStage = async (stageProfile, stageSignal) => {
-          const data = await search(ids, predicates, query, modality, stageProfile, limit, stageSignal, sharedSources);
+          const result = await searchWithEntry(
+            ids,
+            predicates,
+            query,
+            modality,
+            stageProfile,
+            limit,
+            stageSignal,
+            sharedSources,
+          );
           const infos = await resolveCorpora();
-          corporaSettled = true;
-          return buildPage(data, infos, modality, stageSignal);
+          return resolveSearchPage(result, infos, modality, stageSignal);
         };
 
         let emittedFast = false;
@@ -2509,19 +2630,19 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         let deepError = null;
         // Serialize SSE writes so fast and deep frames never interleave out of order.
         let writeChain = Promise.resolve();
-        const emit = (event, payload) => {
+        const emit = (event, payload, rawFrame) => {
           writeChain = writeChain.then(() => {
             if (signal.aborted) return;
-            return onEvent?.(event, payload);
+            return onEvent?.(event, payload, rawFrame);
           });
           return writeChain;
         };
 
         const fastPromise = runStage(plan.fast, fastController.signal).then(
-          async (fastPage) => {
+          async ({ page: fastPage, frames }) => {
             if (signal.aborted || emittedDeep) return;
             emittedFast = true;
-            await emit("fast", fastPage);
+            await emit("fast", fastPage, sseFrameFor("fast", fastPage, frames));
           },
           (error) => {
             fastError = error;
@@ -2529,14 +2650,14 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         );
 
         const deepPromise = runStage(plan.deep, deepController.signal).then(
-          async (deepPage) => {
+          async ({ page: deepPage, frames }) => {
             if (signal.aborted) return;
             emittedDeep = true;
             // Deep beat fast: cancel fast immediately so we never regress from deep to fast.
             if (!emittedFast && !fastController.signal.aborted) {
               fastController.abort(new Error("superseded by deep"));
             }
-            await emit("deep", deepPage);
+            await emit("deep", deepPage, sseFrameFor("deep", deepPage, frames));
           },
           (error) => {
             deepError = error;
@@ -2548,17 +2669,17 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         if (clientSignal?.aborted) return;
 
         if (emittedDeep) {
-          await onEvent?.("done", { stage: "deep" });
+          await onEvent?.("done", { stage: "deep" }, DONE_FRAMES.deep);
         } else if (emittedFast) {
           // Deep failed or timed out after fast succeeded: keep fast results cleanly.
-          await onEvent?.("done", { stage: "fast", degraded: true });
+          await onEvent?.("done", { stage: "fast", degraded: true }, DONE_FRAMES.fastDegraded);
         } else {
           await onEvent?.("error", serializeStreamError(signal.aborted ? signal.reason : (deepError || fastError)));
         }
       } finally {
-        signal.removeEventListener("abort", abortCorpora);
+        if (abortCorpora) signal.removeEventListener("abort", abortCorpora);
         if (abortStages) signal.removeEventListener("abort", abortStages);
-        if (!corporaSettled) corporaController.abort();
+        if (corporaController && !corporaSettled) corporaController.abort();
       }
     },
     /**

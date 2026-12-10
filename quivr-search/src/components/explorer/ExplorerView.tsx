@@ -18,8 +18,10 @@ import {
   fetchExplore,
   formatTimingDetail,
   predicatesOf,
+  preserveStageLead,
   rangeLabel,
   readState,
+  reconcileExplorePage,
   searchTimingMs,
   streamExplore,
   TIMELINE_FIELD,
@@ -30,6 +32,7 @@ import {
   type ExploreStage,
   type ExplorerState,
   type Modality,
+  type PageLead,
   type Range,
 } from "../../lib/explore";
 import { recentExplore } from "../../lib/recordCache";
@@ -87,6 +90,7 @@ const SEARCH_PROFILES = [
 const VISUAL_LIMIT = 48;
 const PARALLEL_MODALITIES = ["text", "image"] as const;
 const IMAGE_STRIP_LIMIT = 16;
+const EMPTY_ITEMS: ExploreItem[] = [];
 // The common fields after the first ones, offered under "Autres champs".
 const REST = COMMON_TYPES.map(([name]) => name).filter((name) => name !== TIMELINE_FIELD && !FIRST.includes(name));
 
@@ -307,6 +311,8 @@ export function ExplorerView({
   const scroller = useRef<HTMLDivElement>(null);
   const listBox = useRef<HTMLElement>(null);
   const listPosition = useRef<{ window: number; list: number; focused: HTMLElement | null }>(null);
+  // Pixel-locks the visible row when progressive SSE deep reranking updates a scrolled list.
+  const scrollAnchor = useRef<{ recordId: string; offsetTop: number } | null>(null);
   const openRecord = useCallback((id: string) => {
     listPosition.current = {
       window: window.scrollY,
@@ -391,31 +397,77 @@ export function ExplorerView({
     const controller = new AbortController();
     reads.current = controller;
     near.current = false;
-    setStatus("loading");
-    setRefining(false);
-    setMore("idle");
-    setViewer(null);
-    setImageStrip(null);
     const signal = controller.signal;
     const show = (
       data: ExplorePage,
-      first: { byDate?: string; byRank?: string },
+      first: PageLead,
       { resetScroll = true } = {},
     ) => {
       setPage(data);
       setPageKey(listKey);
-      setLead({ key: listKey, ...first });
+      setLead((prev) =>
+        prev && prev.key === listKey && prev.byDate === first.byDate && prev.byRank === first.byRank
+          ? prev
+          : { key: listKey, ...first },
+      );
       setStatus("ready");
       if (!resetScroll) return;
+      scrollAnchor.current = null;
       // A different result list starts at the top.
       (gallery || audioMode ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
       if (listBox.current && listBox.current.getBoundingClientRect().top < 0)
         listBox.current.scrollIntoView({ block: "start" });
     };
-    const leadOf = (data: ExplorePage) => ({
+    const leadOf = (data: ExplorePage): PageLead => ({
       byDate: byDate(data.items)[0]?.record_id,
       byRank: data.items[0]?.record_id,
     });
+    const captureScrollAnchor = () => {
+      const container = scroller.current;
+      if (!container || container.scrollTop <= 0) {
+        scrollAnchor.current = null;
+        return;
+      }
+      const containerRect = container.getBoundingClientRect();
+      const selectedRow = container.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+      if (selectedRow) {
+        const rect = selectedRow.getBoundingClientRect();
+        if (rect.bottom > containerRect.top && rect.top < containerRect.bottom) {
+          const recordId = selectedRow.dataset.record;
+          if (recordId) {
+            scrollAnchor.current = { recordId, offsetTop: rect.top - containerRect.top };
+            return;
+          }
+        }
+      }
+      const stickyTop = containerRect.top + 30;
+      for (const row of container.querySelectorAll<HTMLElement>('[role="option"][data-record]')) {
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom > stickyTop) {
+          const recordId = row.dataset.record;
+          if (recordId) scrollAnchor.current = { recordId, offsetTop: rect.top - containerRect.top };
+          return;
+        }
+      }
+      scrollAnchor.current = null;
+    };
+
+    // Synchronous cache fast path: avoid a 1-frame loading flicker or image-strip teardown.
+    const cached = recentExplore.get(listKey);
+    if (cached) {
+      setRefining(false);
+      setMore("idle");
+      setViewer(null);
+      show(cached.page, cached.lead);
+      setImageStrip(cached.parallel ? { key: listKey, ...cached.parallel } : null);
+      return () => controller.abort();
+    }
+
+    setStatus("loading");
+    setRefining(false);
+    setMore("idle");
+    setViewer(null);
+    setImageStrip(null);
     const showError = (e: unknown) => {
       if (signal.aborted) return;
       setRefining(false);
@@ -437,6 +489,8 @@ export function ExplorerView({
       }
       let painted = false;
       let lastStage: ExploreStage | null = null;
+      let lastStagePage: ExplorePage | null = null;
+      let lastStageLead: PageLead | null = null;
       try {
         const data = await streamExplore(
           reading,
@@ -446,30 +500,31 @@ export function ExplorerView({
             onStage(stage, stagePage) {
               if (signal.aborted) return;
               const firstPaint = !painted;
+              const reconciled = firstPaint ? stagePage : reconcileExplorePage(lastStagePage, stagePage);
+              const nextLead = leadOf(reconciled);
+              const activeLead = firstPaint ? nextLead : preserveStageLead(lastStageLead, nextLead, reconciled.items);
+              if (!firstPaint && reconciled.items !== lastStagePage?.items) captureScrollAnchor();
               painted = true;
               lastStage = stage;
-              show(stagePage, leadOf(stagePage), { resetScroll: firstPaint });
+              lastStagePage = reconciled;
+              lastStageLead = activeLead;
+              show(reconciled, activeLead, { resetScroll: firstPaint });
               setRefining(stage === "fast");
             },
           },
           signal,
         );
         signal.throwIfAborted();
-        if (!painted) show(data, leadOf(data));
+        const finalPage = lastStagePage ?? data;
+        if (!painted) show(finalPage, leadOf(finalPage));
         // Only cache final deep (or non-SSE fallback) results under the deep key; never pin degraded fast.
-        return { page: data, cacheable: lastStage !== "fast" };
+        return { page: finalPage, cacheable: lastStage !== "fast" };
       } finally {
         if (!signal.aborted) setRefining(false);
       }
     };
     Promise.resolve().then(async () => {
       signal.throwIfAborted();
-      const cached = recentExplore.get(listKey);
-      if (cached) {
-        show(cached.page, cached.lead);
-        if (cached.parallel) setImageStrip({ key: listKey, ...cached.parallel });
-        return;
-      }
       if (!parallel) {
         const { page: data, cacheable } = await loadText(modality);
         if (signal.aborted) return;
@@ -676,7 +731,22 @@ export function ExplorerView({
   // A search keeps its rank on request; otherwise rows go by date.
   const byDay = !state.q || state.sort !== "relevance";
   const workspacePage = page;
-  const items = useMemo(() => (byDay ? byDate(workspacePage?.items || []) : workspacePage?.items || []), [workspacePage, byDay]);
+  const workspaceItems = workspacePage?.items;
+  const items = useMemo(
+    () => (byDay ? byDate(workspaceItems || EMPTY_ITEMS) : workspaceItems || EMPTY_ITEMS),
+    [workspaceItems, byDay],
+  );
+  useLayoutEffect(() => {
+    const anchor = scrollAnchor.current;
+    const container = scroller.current;
+    if (!anchor || !container) return;
+    scrollAnchor.current = null;
+    const target = container.querySelector<HTMLElement>(`[role="option"][data-record="${CSS.escape(anchor.recordId)}"]`);
+    if (!target) return;
+    const zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+    const delta = target.getBoundingClientRect().top - container.getBoundingClientRect().top - anchor.offsetTop;
+    if (Math.abs(delta) >= 1) container.scrollTop += delta / zoom;
+  }, [items]);
   const first = lead?.key === listKey ? (byDay ? lead.byDate : lead.byRank) : undefined;
   const userPickedHere = !!state.selected && pickedRow.current?.key === listKey && pickedRow.current.id === state.selected;
   const previewed = parallel && !userPickedHere && !items.some((item) => item.record_id === state.selected)
@@ -686,10 +756,10 @@ export function ExplorerView({
   const currentStrip = parallel && imageStrip?.key === listKey ? imageStrip : null;
   const photoPage = parallel ? currentStrip?.page : page;
   const galleryItems = useMemo(() => {
-    const raw = page?.items || [];
+    const raw = workspaceItems || EMPTY_ITEMS;
     if (!state.q || state.sort === "recent") return byDate(raw);
     return raw;
-  }, [page, state.q, state.sort]);
+  }, [workspaceItems, state.q, state.sort]);
   // The viewer follows the gallery or the rail, in the same order as its cards.
   const photos = useMemo(
     () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : galleryItems).map(asImage).filter((i): i is ImageItem => !!i)),

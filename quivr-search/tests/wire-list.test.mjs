@@ -143,3 +143,29 @@ test("wireDays labels and reads the corpus once per row, then groups by day", ()
     new Intl.DateTimeFormat("fr-FR", { day: "2-digit", month: "2-digit" }).format(new Date("2026-05-02T09:41:00")),
   );
 });
+
+test("wireDays assigns stable day-occurrence IDs independent of group index when a newer day is prepended", () => {
+  const base = [
+    item("a", { "metadata.published_at": ["2026-05-02T09:41:00"] }),
+    item("b", { "metadata.published_at": ["2026-05-01T10:00:00"] }),
+  ];
+  const withNewerDay = [
+    item("z", { "metadata.published_at": ["2026-05-03T11:00:00"] }),
+    ...base,
+  ];
+  const beforeIds = wire.wireDays(base, true, () => "").map((day) => day.id);
+  const afterIds = wire.wireDays(withNewerDay, true, () => "").map((day) => day.id);
+  assert.deepEqual(beforeIds, ["2026-05-02", "2026-05-01"]);
+  assert.deepEqual(afterIds, ["2026-05-03", "2026-05-02", "2026-05-01"]);
+
+  // Non-contiguous duplicate day keys still receive unique IDs without shifting earlier days.
+  const nonContiguous = [
+    item("a", { "metadata.published_at": ["2026-05-02T09:41:00"] }),
+    item("b", { "metadata.published_at": ["2026-05-01T10:00:00"] }),
+    item("c", { "metadata.published_at": ["2026-05-02T08:00:00"] }),
+  ];
+  assert.deepEqual(
+    wire.wireDays(nonContiguous, true, () => "").map((day) => day.id),
+    ["2026-05-02", "2026-05-01", "2026-05-02#1"],
+  );
+});

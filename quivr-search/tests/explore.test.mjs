@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   createExplorer,
   createHistory,
+  FROM_SEARCH_CACHE,
   MAX_BLOB_METADATA,
   MAX_SEARCH_CACHE,
   READ_TIMEOUT_MS,
@@ -3591,4 +3592,176 @@ test("Explorer stream() runs progressive fast+deep concurrently, reuses fast hyd
   });
   assert.deepEqual(seenProfiles, [null]);
   assert.deepEqual(singleEvents.map((e) => e.event), ["deep", "done"]);
+});
+
+test("Explorer stream() reuses pre-serialized SSE frames on warm LRU hits, shares default->deep cache, and invalidates on history revision", async () => {
+  const PROFILES = [
+    { name: "reranked", aliases: ["deep", "default"], provider: { kind: "plugin" } },
+    { name: "builtin", aliases: ["fast"], provider: { kind: "engine" } },
+  ];
+  const history = createHistory();
+  let searchCalls = 0;
+  const seenProfiles = [];
+  const explorer = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path === "/v0/search/profiles") return { status: 200, data: { items: PROFILES } };
+      if (path === "/v0/corpora/c1") return { status: 200, data: { corpus_id: "c1", name: "C1", effective_retrieval: { fields: [] } } };
+      if (path === "/v0/search") {
+        searchCalls++;
+        seenProfiles.push(body.profile ?? null);
+        return {
+          status: 200,
+          serverTiming: "rerank;dur=210",
+          data: {
+            items: [
+              {
+                record_id: "rec_1",
+                version_id: "ver_1",
+                rank: 1,
+                score: 0.92,
+                source: { corpus_id: "c1", namespace: "ns", record_key: "k1" },
+                title: "Headline",
+                text: "Body text",
+                common_metadata: { published_at: "2026-05-02T09:00:00Z" },
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`unexpected ${path}`);
+    },
+    readable: async () => ["c1"],
+    picked: () => ["c1"],
+    demo: () => "c1",
+    history,
+  });
+
+  // 1. Warm the default (= deep) cache via explorer.page() first.
+  const pageFromJson = await explorer.page(new URLSearchParams({ q: "harbor", modality: "text" }));
+  assert.equal(searchCalls, 1);
+  assert.equal(pageFromJson[FROM_SEARCH_CACHE], undefined);
+
+  // 2. stream() for the same query hits the warm default->deep cache with ZERO duplicate upstream fast/deep calls!
+  const hit1 = [];
+  await explorer.stream(new URLSearchParams({ q: "harbor", modality: "text" }), {
+    onEvent: (event, data, frame) => hit1.push({ event, data, frame }),
+  });
+  assert.equal(searchCalls, 1, "warm default->deep cache must not spawn any upstream fast or deep call");
+  assert.deepEqual(hit1.map((e) => e.event), ["deep", "done"]);
+  assert.equal(hit1[0].data[FROM_SEARCH_CACHE], true);
+  assert.equal(typeof hit1[0].frame, "string");
+  assert.equal(hit1[1].frame, 'event: done\ndata: {"stage":"deep"}\n\n');
+
+  // 3. A second warm hit reuses the exact same cached page object and pre-serialized SSE frame string (no re-build / re-stringify).
+  const hit2 = [];
+  await explorer.stream(new URLSearchParams({ q: "harbor", modality: "text" }), {
+    onEvent: (event, data, frame) => hit2.push({ event, data, frame }),
+  });
+  assert.equal(searchCalls, 1);
+  assert.equal(hit2[0].data, hit1[0].data, "cached page reference must be reused without cloning");
+  assert.equal(hit2[0].frame, hit1[0].frame, "pre-serialized SSE frame string must be reused");
+  assert.equal(hit2[0].data[FROM_SEARCH_CACHE], true);
+
+  // 4. Noting a new version bumps history.revision(), cleanly rebuilding version numbers instead of serving stale metadata.
+  const revBefore = history.revision();
+  history.note("rec_1", "ver_0", "2026-05-01T08:00:00Z");
+  history.note("rec_1", "ver_1", "2026-05-02T09:00:00Z");
+  assert.ok(history.revision() > revBefore);
+
+  const hit3 = [];
+  await explorer.stream(new URLSearchParams({ q: "harbor", modality: "text" }), {
+    onEvent: (event, data, frame) => hit3.push({ event, data, frame }),
+  });
+  assert.equal(searchCalls, 1, "still served from searchCache without upstream search");
+  assert.equal(hit3[0].data.items[0].version, 2, "rebuilt page reflects updated history version count");
+  assert.notEqual(hit3[0].frame, hit2[0].frame, "rebuilt page produces updated SSE frame");
+  assert.equal(hit3[0].data[FROM_SEARCH_CACHE], true);
+});
+
+test("Explorer stream() non-progressive branch starts cold corpus resolution concurrently with search and list", async () => {
+  const PROFILES_SINGLE = [
+    { name: "builtin", aliases: ["default"], provider: { kind: "engine" } },
+  ];
+  for (const mode of ["query", "list"]) {
+    let corporaStarted = false;
+    let releaseWork;
+    const workGate = new Promise((resolve) => {
+      releaseWork = resolve;
+    });
+    let corporaStartedBeforeWorkFinished = false;
+
+    const explorer = createExplorer({
+      upstream: async (path) => {
+        if (path === "/v0/search/profiles") return { status: 200, data: { items: PROFILES_SINGLE } };
+        if (path === "/v0/corpora/c1") {
+          corporaStarted = true;
+          return { status: 200, data: { corpus_id: "c1", name: "C1", effective_retrieval: { fields: [] } } };
+        }
+        if (path === "/v0/search") {
+          await workGate;
+          corporaStartedBeforeWorkFinished = corporaStarted;
+          return {
+            status: 200,
+            data: {
+              items: [
+                {
+                  record_id: "rec_1",
+                  version_id: "ver_1",
+                  rank: 1,
+                  score: 0.9,
+                  source: { corpus_id: "c1", namespace: "ns", record_key: "k1" },
+                  title: "Headline",
+                  text: "Body text",
+                  common_metadata: { published_at: "2026-05-02T09:00:00Z" },
+                },
+              ],
+            },
+          };
+        }
+        if (path.startsWith("/v0/records?")) {
+          await workGate;
+          corporaStartedBeforeWorkFinished = corporaStarted;
+          return {
+            status: 200,
+            data: {
+              items: [
+                {
+                  record_id: "rec_1",
+                  latest_version_id: "ver_1",
+                  corpus_id: "c1",
+                  namespace: "ns",
+                  record_key: "k1",
+                  title: "Headline",
+                  excerpt: "Body text",
+                  common_metadata: { published_at: "2026-05-02T09:00:00Z" },
+                },
+              ],
+            },
+          };
+        }
+        throw new Error(`unexpected ${path}`);
+      },
+      readable: async () => ["c1"],
+      picked: () => ["c1"],
+      demo: () => "c1",
+      history: createHistory(),
+    });
+
+    const events = [];
+    const params = mode === "query" ? new URLSearchParams({ q: "harbor" }) : new URLSearchParams();
+    const run = explorer.stream(params, {
+      onEvent: (event, data) => events.push({ event, data }),
+    });
+    // Wait a macrotask so both the primary search/list and concurrent corpus fetch start.
+    await new Promise((r) => setTimeout(r, 10));
+    releaseWork();
+    await run;
+
+    assert.equal(
+      corporaStartedBeforeWorkFinished,
+      true,
+      `cold resolveCorpora() must run concurrently with ${mode} in non-progressive stream()`,
+    );
+    assert.deepEqual(events.map((e) => e.event), ["deep", "done"]);
+  }
 });
