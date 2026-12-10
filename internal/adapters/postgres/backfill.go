@@ -16,75 +16,31 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// backfillScopeSQL selects current eligible Versions for the requested
-// registration and generation. Parameters are:
-//
-//	$1 organization, $2 corpus, $3 generation, $4 accepted-after,
-//	$5 accepted-before, $6 served space, $7 target spaces,
-//	$8 registration, $9 pinned plan (or empty for the active plan),
-//	$10 authorize complete owner coverage instead of selecting gaps.
-//
-// The served projection remains the baseline that makes a Version eligible
-// for backfill. The owner projection is optional: an absent owner projection
-// is an independent-fill candidate. An explicit evaluation assignment can
-// admit an existing owner cut without requiring served-space coverage, while
-// that stored cut still uses the Fill/segmentation-differs policy. A source
-// route assignment takes precedence over the default assignment; an
-// evaluation assignment is considered independently of the served route.
-//
-// The source media type comes only from accepted_revisions. The empty value is
-// normalized to text/plain, matching the value recorded at acceptance; no
-// normalizer output is consulted.
-// Materialize the scoped current Versions before projection joins: immediately
-// after bulk acceptance, stale statistics can otherwise turn those joins into
-// repeated full scans. Push the caller's fixed Version predicate into this CTE
-// so checkpoint batches and single-Version authorization retain their bounds.
-func backfillScopeSQL(versionPredicate string) string {
-	return `(
-WITH current_versions AS MATERIALIZED (
- SELECT r.id AS record_id,r.namespace,v.id AS version_id,v.organization,
- COALESCE(NULLIF(ar.source_media_type,''),'text/plain') AS source_media_type
- FROM records r
- JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)
- JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
- LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order
- WHERE r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersionSQL + `
- AND ($4::timestamptz IS NULL OR rc.accepted_at>=$4)
- AND ($5::timestamptz IS NULL OR rc.accepted_at<$5)
- ` + versionPredicate + `
-), selected AS (
- SELECT cv.record_id,cv.namespace,cv.version_id,
-   cv.source_media_type,
-   selected_pr.plugin_id AS plugin_id,
-   served_pc.segmentation_id AS served_segmentation_id,
-   owner_pc.segmentation_id AS owner_segmentation_id,
-   COALESCE(owner_s.recipe,'') AS owner_recipe,
-   EXISTS(
+// backfillEvaluationMatchSQL reports whether registration $8 holds an explicit
+// evaluation assignment for the given source media type and owner plugin under
+// pinned plan $9 (or the active plan when $9 is empty).
+func backfillEvaluationMatchSQL() string {
+	return `EXISTS(
      SELECT 1
      FROM pipeline_plan_roles er
      WHERE er.plan_id=COALESCE(NULLIF($9,''),(SELECT plan_id FROM active_pipeline_plan))
        AND er.registration_id=$8
        AND er.role='ingestion-evaluation:'||cv.source_media_type||':'||selected_pr.plugin_id
-   ) AS evaluation_match
- FROM current_versions cv
- JOIN projection_coverage served_pc ON served_pc.organization=cv.organization AND served_pc.version_id=cv.version_id AND served_pc.generation_id=$3 AND ` + effectiveCoverageSQL("served_pc") + `
- JOIN plugin_registrations selected_pr ON selected_pr.id=$8
- LEFT JOIN projection_coverage owner_pc ON owner_pc.organization=cv.organization AND owner_pc.version_id=cv.version_id AND owner_pc.generation_id=$3 AND owner_pc.plugin_id=selected_pr.plugin_id
- LEFT JOIN segmentations owner_s ON owner_s.organization=owner_pc.organization AND owner_s.id=owner_pc.segmentation_id
- WHERE NOT EXISTS(
+   )`
+}
+
+// backfillRouteWhereSQL filters a candidate row (with aliases cv, selected_pr,
+// served_pc, owner_s in scope) to Versions whose target spaces and active or
+// pinned plan assignments select registration $8.
+func backfillRouteWhereSQL() string {
+	return `NOT EXISTS(
      SELECT 1
      FROM vector_spaces target_vs
      WHERE target_vs.id=ANY($7::text[])
        AND target_vs.owner_plugin_id IS DISTINCT FROM selected_pr.plugin_id
    )
    AND (
-     EXISTS(
-       SELECT 1
-       FROM pipeline_plan_roles er
-       WHERE er.plan_id=COALESCE(NULLIF($9,''),(SELECT plan_id FROM active_pipeline_plan))
-         AND er.registration_id=$8
-         AND er.role='ingestion-evaluation:'||cv.source_media_type||':'||selected_pr.plugin_id
-     )
+     ` + backfillEvaluationMatchSQL() + `
      OR EXISTS(
        SELECT 1
      FROM pipeline_plan_roles rr
@@ -147,15 +103,34 @@ WITH current_versions AS MATERIALIZED (
            )
        )
      )
-   )
-)
-SELECT selected.record_id,selected.namespace,selected.version_id,selected.source_media_type,
-  selected.owner_recipe,
-  selected.plugin_id,
-  (selected.owner_segmentation_id IS NULL) AS independent,
-  COALESCE(selected.owner_segmentation_id,selected.served_segmentation_id) AS segmentation_id
-FROM selected
-WHERE $10::bool OR (
+   )`
+}
+
+// backfillScopeSelectedCTE joins a materialized current_versions CTE to served
+// and owner projection coverage and applies the active/pinned plan's routing
+// and evaluation assignments. Parameters $1..$9 match backfillScopeSQL.
+func backfillScopeSelectedCTE() string {
+	return `, selected AS (
+ SELECT cv.record_id,cv.namespace,cv.version_id,
+   cv.source_media_type,
+   selected_pr.plugin_id AS plugin_id,
+   served_pc.segmentation_id AS served_segmentation_id,
+   owner_pc.segmentation_id AS owner_segmentation_id,
+   COALESCE(owner_s.recipe,'') AS owner_recipe,
+   ` + backfillEvaluationMatchSQL() + ` AS evaluation_match
+ FROM current_versions cv
+ JOIN projection_coverage served_pc ON served_pc.organization=cv.organization AND served_pc.version_id=cv.version_id AND served_pc.generation_id=$3 AND ` + effectiveCoverageSQL("served_pc") + `
+ JOIN plugin_registrations selected_pr ON selected_pr.id=$8
+ LEFT JOIN projection_coverage owner_pc ON owner_pc.organization=cv.organization AND owner_pc.version_id=cv.version_id AND owner_pc.generation_id=$3 AND owner_pc.plugin_id=selected_pr.plugin_id
+ LEFT JOIN segmentations owner_s ON owner_s.organization=owner_pc.organization AND owner_s.id=owner_pc.segmentation_id
+ WHERE ` + backfillRouteWhereSQL() + `
+)`
+}
+
+// backfillScopeCoverageWhereSQL selects rows of the selected CTE that miss a
+// target space vector (or all selected rows when $10 is true).
+func backfillScopeCoverageWhereSQL() string {
+	return `$10::bool OR (
   (
     selected.owner_segmentation_id IS NULL
     OR selected.evaluation_match
@@ -187,8 +162,168 @@ WHERE $10::bool OR (
         )
     )
   )
-)
 )`
+}
+
+// backfillScopeSQL selects current eligible Versions for the requested
+// registration and generation. Parameters are:
+//
+//	$1 organization, $2 corpus, $3 generation, $4 accepted-after,
+//	$5 accepted-before, $6 served space, $7 target spaces,
+//	$8 registration, $9 pinned plan (or empty for the active plan),
+//	$10 authorize complete owner coverage instead of selecting gaps.
+//
+// The served projection remains the baseline that makes a Version eligible
+// for backfill. The owner projection is optional: an absent owner projection
+// is an independent-fill candidate. An explicit evaluation assignment can
+// admit an existing owner cut without requiring served-space coverage, while
+// that stored cut still uses the Fill/segmentation-differs policy. A source
+// route assignment takes precedence over the default assignment; an
+// evaluation assignment is considered independently of the served route.
+//
+// The source media type comes only from accepted_revisions. The empty value is
+// normalized to text/plain, matching the value recorded at acceptance; no
+// normalizer output is consulted.
+// Materialize the scoped current Versions before projection joins: immediately
+// after bulk acceptance, stale statistics can otherwise turn those joins into
+// repeated full scans. Push the caller's fixed Version predicate into this CTE
+// so batch and single-Version authorization retain their bounds.
+func backfillScopeSQL(versionPredicate string) string {
+	return `(
+WITH current_versions AS MATERIALIZED (
+ SELECT r.id AS record_id,r.namespace,v.id AS version_id,v.organization,
+ COALESCE(NULLIF(ar.source_media_type,''),'text/plain') AS source_media_type
+ FROM records r
+ JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)
+ JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
+ LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order
+ WHERE r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersionSQL + `
+ AND ($4::timestamptz IS NULL OR rc.accepted_at>=$4)
+ AND ($5::timestamptz IS NULL OR rc.accepted_at<$5)
+ ` + versionPredicate + `
+)` + backfillScopeSelectedCTE() + `
+SELECT selected.record_id,selected.namespace,selected.version_id,selected.source_media_type,
+  selected.owner_recipe,
+  selected.plugin_id,
+  (selected.owner_segmentation_id IS NULL) AS independent,
+  COALESCE(selected.owner_segmentation_id,selected.served_segmentation_id) AS segmentation_id
+FROM selected
+WHERE ` + backfillScopeCoverageWhereSQL() + `
+)`
+}
+
+const (
+	backfillCandidateMinWindow    = 2000
+	backfillCandidateMaxWindow    = 10000
+	backfillCandidateWindowFactor = 8
+)
+
+func backfillCandidateWindowSize(limit int) int {
+	return min(max(limit*backfillCandidateWindowFactor, backfillCandidateMinWindow), backfillCandidateMaxWindow)
+}
+
+// backfillCandidatesWindowSQL bounds each candidate lookup to at most $12
+// current Versions after cursor $11 via records_by_current_version so large
+// corpora never materialize every remaining Version just to take a small page.
+// LATERAL point lookups with OFFSET 0 keep every downstream table on primary-key
+// or unique-key seeks even when table statistics are stale, and preserving
+// current_version_id order lets LIMIT $13 stop probing once a page is full.
+// It always returns the scanned window's count and highest current_version_id
+// alongside up to $13 matching candidates so the caller can advance past
+// windows whose rows are all covered or ineligible.
+func backfillCandidatesWindowSQL() string {
+	return `WITH record_window AS MATERIALIZED (
+ SELECT r.id,r.namespace,r.organization,r.current_version_id,r.withdrawn
+ FROM records r
+ WHERE r.organization=$1 AND r.corpus_id=$2
+  AND r.current_version_id IS NOT NULL
+  AND r.current_version_id>$11
+ ORDER BY r.current_version_id ASC
+ LIMIT $12
+), window_meta AS (
+ SELECT count(*) AS window_count,COALESCE(max(current_version_id),'') AS last_version_id
+ FROM record_window
+), ordered_window AS (
+ SELECT r.id,r.namespace,r.organization,r.current_version_id,r.withdrawn
+ FROM record_window r
+ WHERE NOT r.withdrawn
+ ORDER BY r.current_version_id ASC
+), current_versions AS (
+ SELECT r.id AS record_id,r.namespace,r.current_version_id AS version_id,r.organization,
+  COALESCE(NULLIF(ar.source_media_type,''),'text/plain') AS source_media_type
+ FROM ordered_window r
+ JOIN LATERAL (
+  SELECT v.organization,v.id,v.record_id,v.slot,v.acceptance_order,v.baseline_ready,v.quarantined
+  FROM record_versions v
+  WHERE v.organization=r.organization AND v.id=r.current_version_id
+   AND v.baseline_ready AND NOT v.quarantined
+  OFFSET 0
+ ) v ON true
+ JOIN LATERAL (
+  SELECT ar.source_media_type
+  FROM accepted_revisions ar
+  WHERE ar.organization=v.organization AND ar.record_id=v.record_id AND ar.slot=v.slot
+  OFFSET 0
+ ) ar ON true
+ LEFT JOIN LATERAL (
+  SELECT rc.accepted_at
+  FROM ingestion_receipts rc
+  WHERE ($4::timestamptz IS NOT NULL OR $5::timestamptz IS NOT NULL)
+   AND rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order
+  OFFSET 0
+ ) rc ON true
+ WHERE ` + eligibleVersionPointSQL + `
+  AND ($4::timestamptz IS NULL OR rc.accepted_at>=$4)
+  AND ($5::timestamptz IS NULL OR rc.accepted_at<$5)
+), selected AS (
+ SELECT cv.record_id,cv.namespace,cv.version_id,
+  cv.source_media_type,
+  selected_pr.plugin_id AS plugin_id,
+  served_pc.segmentation_id AS served_segmentation_id,
+  owner_pc.segmentation_id AS owner_segmentation_id,
+  COALESCE(owner_s.recipe,'') AS owner_recipe,
+  ` + backfillEvaluationMatchSQL() + ` AS evaluation_match
+ FROM current_versions cv
+ JOIN LATERAL (
+  SELECT pr.plugin_id
+  FROM plugin_registrations pr
+  WHERE pr.id=$8
+  OFFSET 0
+ ) selected_pr ON true
+ JOIN LATERAL (
+  SELECT pc.plugin_id,pc.segmentation_id
+  FROM projection_coverage pc
+  WHERE pc.organization=cv.organization AND pc.version_id=cv.version_id AND pc.generation_id=$3
+   AND ` + effectiveCoverageSQL("pc") + `
+  OFFSET 0
+ ) served_pc ON true
+ LEFT JOIN LATERAL (
+  SELECT pc.organization,pc.segmentation_id
+  FROM projection_coverage pc
+  WHERE pc.organization=cv.organization AND pc.version_id=cv.version_id AND pc.generation_id=$3
+   AND pc.plugin_id=selected_pr.plugin_id
+  OFFSET 0
+ ) owner_pc ON true
+ LEFT JOIN LATERAL (
+  SELECT s.recipe
+  FROM segmentations s
+  WHERE s.organization=owner_pc.organization AND s.id=owner_pc.segmentation_id
+  OFFSET 0
+ ) owner_s ON true
+ WHERE ` + backfillRouteWhereSQL() + `
+), candidates AS (
+ SELECT selected.record_id,selected.version_id,selected.namespace,selected.source_media_type,
+  selected.owner_recipe,selected.plugin_id,(selected.owner_segmentation_id IS NULL) AS independent
+ FROM selected
+ WHERE ` + backfillScopeCoverageWhereSQL() + `
+ ORDER BY selected.version_id ASC
+ LIMIT $13
+)
+SELECT wm.window_count,wm.last_version_id,
+ c.record_id,c.version_id,c.namespace,c.source_media_type,c.owner_recipe,c.plugin_id,c.independent
+FROM window_meta wm
+LEFT JOIN candidates c ON true
+ORDER BY c.version_id ASC`
 }
 
 // BackfillSize measures a backfill scope in the Corpus's routed generation.
@@ -523,6 +658,9 @@ func addCounters(ctx context.Context, tx pgx.Tx, org, id string, add map[string]
 }
 
 // BackfillCandidates lists the next Versions to fill after the checkpoint.
+// Each iteration scans a bounded keyset window of current Versions via
+// records_by_current_version so large corpora stay O(window) per page rather
+// than materializing every remaining Version in the Corpus.
 func (s BackfillStore) BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]backfill.Candidate, error) {
 	op, err := (OperationStore{Pool: s.Pool}).Operation(ctx, org, id)
 	if err != nil {
@@ -531,25 +669,67 @@ func (s BackfillStore) BackfillCandidates(ctx context.Context, org, id string, g
 	if op.Backfill == nil {
 		return nil, operations.ErrUnsupportedKind
 	}
-	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT scope.record_id,scope.version_id,scope.namespace,scope.source_media_type,scope.owner_recipe,scope.plugin_id,scope.independent
-FROM `+backfillScopeSQL("AND v.id>$11")+` scope
-WHERE scope.version_id>$11
-ORDER BY scope.version_id
-LIMIT $12`,
-		org, op.CorpusID, g.ID, op.Backfill.AcceptedAfter, op.Backfill.AcceptedBefore, g.SpaceID, op.Backfill.Spaces, op.Backfill.RegistrationID, op.Backfill.PlanID, false, op.Backfill.Checkpoint, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	out := []backfill.Candidate{}
-	for rows.Next() {
-		var c backfill.Candidate
-		if err = rows.Scan(&c.RecordID, &c.VersionID, &c.Namespace, &c.SourceMediaType, &c.Recipe, &c.OwnerPluginID, &c.Independent); err != nil {
+	if limit <= 0 {
+		return out, nil
+	}
+	query := backfillCandidatesWindowSQL()
+	windowSize := backfillCandidateWindowSize(limit)
+	cursor := op.Backfill.Checkpoint
+	for len(out) < limit {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		out = append(out, c)
+		batch, windowCount, lastVersionID, err := s.backfillCandidatesWindow(ctx, query, org, op, g, cursor, windowSize, limit-len(out))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
+		if len(out) >= limit || windowCount < windowSize || lastVersionID == "" || lastVersionID == cursor {
+			break
+		}
+		cursor = lastVersionID
 	}
-	return out, rows.Err()
+	return out, nil
+}
+
+func (s BackfillStore) backfillCandidatesWindow(ctx context.Context, query, org string, op operations.Operation, g content.Generation, cursor string, windowSize, remaining int) ([]backfill.Candidate, int, string, error) {
+	rows, err := database(ctx, s.Pool).Query(ctx, query,
+		org, op.CorpusID, g.ID, op.Backfill.AcceptedAfter, op.Backfill.AcceptedBefore, g.SpaceID, op.Backfill.Spaces, op.Backfill.RegistrationID, op.Backfill.PlanID, false, cursor, windowSize, remaining)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	defer rows.Close()
+	var (
+		out           []backfill.Candidate
+		windowCount   int
+		lastVersionID string
+	)
+	for rows.Next() {
+		var (
+			recordID, versionID, namespace, sourceMediaType, ownerRecipe, pluginID *string
+			independent                                                            *bool
+		)
+		if err = rows.Scan(&windowCount, &lastVersionID, &recordID, &versionID, &namespace, &sourceMediaType, &ownerRecipe, &pluginID, &independent); err != nil {
+			return nil, 0, "", err
+		}
+		if versionID == nil {
+			continue
+		}
+		out = append(out, backfill.Candidate{
+			RecordID:        *recordID,
+			VersionID:       *versionID,
+			Namespace:       *namespace,
+			SourceMediaType: *sourceMediaType,
+			Recipe:          *ownerRecipe,
+			OwnerPluginID:   *pluginID,
+			Independent:     *independent,
+		})
+	}
+	if err = rows.Err(); err != nil {
+		return nil, 0, "", err
+	}
+	return out, windowCount, lastVersionID, nil
 }
 
 // CoveredEmbeddings lists the artifacts a generation holds for the segments
