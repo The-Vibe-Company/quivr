@@ -2,7 +2,7 @@
 // rollups as the usage tab. Documents received per source, stacked by hour,
 // and the searches per mode with the most frequent query. Each card opens
 // the usage tab for the detail.
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import { Columns } from "./UsageChart";
 import { useAdminStats } from "../../lib/adminStats";
 import {
@@ -39,12 +39,20 @@ export function Glance({
   const queries = useAdminStats("top-queries", "24h", onUnauthorized, 1);
   // A source keeps its colour for as long as the page is open.
   const slots = useRef(new Map<string, number>()).current;
-  const now = Date.now();
 
   const docs = received.data;
-  const docBins = binsFor(docs, now);
-  const series = docs ? sourceSeries(docs, docBins, slots).series : [];
-  const modes = searches.data ? modeRows(searches.data, binsFor(searches.data, now)) : [];
+  const docBins = useMemo(() => binsFor(docs, Date.now()), [docs]);
+  const series = useMemo(
+    () => (docs ? sourceSeries(docs, docBins, slots).series : []),
+    [docs, docBins, slots],
+  );
+  const modes = useMemo(
+    () =>
+      searches.data
+        ? modeRows(searches.data, binsFor(searches.data, Date.now()))
+        : [],
+    [searches.data],
+  );
   const searched = modes.reduce((n, m) => n + m.count, 0);
   const top = queries.data?.recording ? queries.data.items[0] : undefined;
 
