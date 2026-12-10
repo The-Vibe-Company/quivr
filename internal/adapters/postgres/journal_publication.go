@@ -342,26 +342,49 @@ func dispatchHeadSQL(org, checkpoint string) string {
 		` ELSE COALESCE(` + journalHeadSQL(org) + `,0) END`
 }
 
+// lockEvaluationResources takes the evaluation fences in one round trip.
 func lockEvaluationResources(ctx context.Context, tx pgx.Tx, org string, records, subscriptions []string) error {
-	if err := lockProjectionRouting(ctx, tx); err != nil {
-		return err
-	}
-	if err := lockJournalRecords(ctx, tx, org, records); err != nil {
-		return err
-	}
 	batch := &pgx.Batch{}
-	batch.Queue(`SELECT id FROM records WHERE organization=$1 AND id=ANY($2) AND `+parallelJournalSQL+` ORDER BY id FOR UPDATE`, org, records)
-	batch.Queue(`SELECT id FROM subscriptions WHERE organization=$1 AND id=ANY($2) AND `+parallelJournalSQL+` ORDER BY id FOR UPDATE`, org, subscriptions)
+	queueEvaluationResourceLocks(batch, org, records, subscriptions)
 	return tx.SendBatch(ctx, batch).Close()
 }
 
+// evaluationResourceLockStatements is the number of results queued by
+// queueEvaluationResourceLocks; callers draining a shared batch skip them.
+const evaluationResourceLockStatements = 5
+
+// queueEvaluationResourceLocks keeps the global order: routing and journal mode
+// (shared), Record claims, Records, then Subscriptions. queueJournalRecordLocks
+// already locks the Record rows, so they are not locked a second time. Each
+// statement still runs with its own READ COMMITTED snapshot, taken after the
+// preceding locks in the pipeline were granted.
+func queueEvaluationResourceLocks(batch *pgx.Batch, org string, records, subscriptions []string) {
+	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	queueJournalRecordLocks(batch, org, records)
+	keys := slices.Clone(subscriptions)
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+	batch.Queue(`SELECT id FROM subscriptions WHERE organization=$1 AND id=ANY($2) AND `+parallelJournalSQL+` ORDER BY id FOR UPDATE`, org, keys)
+}
+
+var publishedResourcesSQL = `SELECT ` + parallelJournalSQL + ` AND (
+ EXISTS(SELECT FROM subscriptions s WHERE s.organization=$1 AND s.id=ANY($3) AND ` + subscriptionBoundarySQL("s") + `>` + journalHeadSQL("$1") + `)
+ OR EXISTS(SELECT FROM change_events e WHERE e.organization=$1 AND e.resource_type='record' AND e.resource_id=ANY($2) AND e.sequence>` + journalHeadSQL("$1") + `)
+ OR EXISTS(SELECT FROM unnest($4::bigint[]) p WHERE p>` + journalHeadSQL("$1") + `))`
+
 func requirePublishedResources(ctx context.Context, tx pgx.Tx, org string, records, subscriptions []string, positions []int64) error {
+	return publishedResourcesResult(tx.QueryRow(ctx, publishedResourcesSQL, org, records, subscriptions, positions))
+}
+
+// queuePublishedResources must follow the resource locks so its fresh
+// snapshot observes every writer that held them.
+func queuePublishedResources(batch *pgx.Batch, org string, records, subscriptions []string, positions []int64) {
+	batch.Queue(publishedResourcesSQL, org, records, subscriptions, positions)
+}
+
+func publishedResourcesResult(row pgx.Row) error {
 	var pending bool
-	err := tx.QueryRow(ctx, `SELECT `+parallelJournalSQL+` AND (
- EXISTS(SELECT FROM subscriptions s WHERE s.organization=$1 AND s.id=ANY($3) AND `+subscriptionBoundarySQL("s")+`>`+journalHeadSQL("$1")+`)
- OR EXISTS(SELECT FROM change_events e WHERE e.organization=$1 AND e.resource_type='record' AND e.resource_id=ANY($2) AND e.sequence>`+journalHeadSQL("$1")+`)
- OR EXISTS(SELECT FROM unnest($4::bigint[]) p WHERE p>`+journalHeadSQL("$1")+`))`, org, records, subscriptions, positions).Scan(&pending)
-	if err != nil {
+	if err := row.Scan(&pending); err != nil {
 		return err
 	}
 	if pending {
