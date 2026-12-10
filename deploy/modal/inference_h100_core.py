@@ -562,7 +562,12 @@ class PriorityScheduler:
                                or (max_units is not None and len(chosen) >= max_units)):
                     break
                 chosen.append(unit)
-            if lane is Lane.L2:
+            # A full slice (item cap reached, or no wider unit can fit the token budget) cannot
+            # take any nearby unit: every candidate has bucket >= max_bucket, so the O(Q log Q)
+            # nearby scan below would skip them all. Skipping it is exactly equivalent.
+            full = ((max_units is not None and len(chosen) >= max_units)
+                    or (len(chosen) + 1) * max_bucket > budget)
+            if lane is Lane.L2 and not full:
                 taken = {id(unit) for unit in chosen}
                 # Top up sparse L2 slices with nearby same-modality buckets within budget so
                 # mixed-length requests never shatter into tiny GPU calls, while capping
@@ -579,8 +584,17 @@ class PriorityScheduler:
                         continue
                     chosen.append(unit)
                     max_bucket = next_bucket
+            # Pop only up to the deepest chosen unit and put the skipped ones back in order:
+            # O(depth of the slice) instead of rebuilding the whole O(Q) backlog every slice.
             taken = {id(unit) for unit in chosen}
-            self._queues[lane] = collections.deque(u for u in queue if id(u) not in taken)
+            skipped, missing = [], len(taken)
+            while missing:
+                unit = queue.popleft()
+                if id(unit) in taken:
+                    missing -= 1
+                else:
+                    skipped.append(unit)
+            queue.extendleft(reversed(skipped))
             chosen.sort(key=lambda unit: unit.tokens)
             padded = len(chosen) * max_bucket
         return Slice(lane, 'embed' if head.key is not None else 'score', head.key, chosen, padded, budget)
@@ -774,6 +788,7 @@ def render_metrics(*, waits, busy, depth, bulk_token_budget, bulk_effective_budg
 
 
 METRICS_CONTENT_TYPE = b'text/plain; version=0.0.4; charset=utf-8'
+COMPACT_SEPARATORS = (',', ':')
 
 
 # --------------------------------------------------------------------------- /v1/classify
@@ -1900,6 +1915,28 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
     if paired_embeddings:
         routes['/v1/embeddings-paired'] = 'POST'
 
+    health_cache = {}
+
+    def health_body():
+        """Serialized /health payload, cached per value of its only module-level field.
+
+        Every other field is bound when the app is built, so the bytes only change if
+        `emb.MODEL` does; the cache key makes that case serialize fresh bytes.
+        """
+        key = emb.MODEL
+        raw = health_cache.get(key)
+        if raw is None:
+            health = {'status': 'ok', 'gpu': gpu, 'embedder': {'model': key, 'revision': embedder_revision},
+                      'reranker': {'model': reranker_model, 'revision': reranker_revision},
+                      'modalities': ['text', 'image'], 'lanes': [lane.name for lane in Lane]}
+            if mm_reranker_model is not None:
+                health['mm_reranker'] = {'model': mm_reranker_model, 'revision': mm_reranker_revision}
+            if paired_embeddings:
+                health['paired_embeddings'] = True
+            health_cache.clear()
+            raw = health_cache[key] = json.dumps(health, allow_nan=False).encode()
+        return raw
+
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
             while True:
@@ -1917,8 +1954,9 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             await send({'type': 'http.response.start', 'status': status, 'headers': headers})
             await send({'type': 'http.response.body', 'body': raw})
 
-        async def reply(status, body, extra=()):
-            await respond(status, json.dumps(body, allow_nan=False).encode(), extra=extra)
+        async def reply(status, body, extra=(), compact=False):
+            separators = COMPACT_SEPARATORS if compact else None
+            await respond(status, json.dumps(body, allow_nan=False, separators=separators).encode(), extra=extra)
 
         async def error(status, code, param=None, extra=()):
             kind = 'rate_limit_error' if status == 429 else 'invalid_request_error' if status < 500 else 'server_error'
@@ -1938,14 +1976,7 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             await error(405, 'method_not_allowed')
             return
         if path == '/health':
-            health = {'status': 'ok', 'gpu': gpu, 'embedder': {'model': emb.MODEL, 'revision': embedder_revision},
-                      'reranker': {'model': reranker_model, 'revision': reranker_revision},
-                      'modalities': ['text', 'image'], 'lanes': [lane.name for lane in Lane]}
-            if mm_reranker_model is not None:
-                health['mm_reranker'] = {'model': mm_reranker_model, 'revision': mm_reranker_revision}
-            if paired_embeddings:
-                health['paired_embeddings'] = True
-            await reply(200, health)
+            await respond(200, health_body())
             return
         if path == MM_RERANK_ROUTE and mm_reranker_model is None:
             await error(503, 'multimodal_reranker_disabled')
@@ -2063,6 +2094,7 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             scale = b'yes-no-margin' if request.raw_score else b'sigmoid-yes-no-margin'
             extra = ((b'x-quivr-reranker-config', reranker_config.encode('ascii')),
                      (b'x-quivr-reranker-score-scale', scale))
-        await reply(200, result, extra=extra)
+        # Compact JSON on the hot vector/score routes; other routes keep their byte form.
+        await reply(200, result, extra=extra, compact=embedding or path == '/rerank')
 
     return app
