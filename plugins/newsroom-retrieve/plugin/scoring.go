@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
@@ -76,6 +77,33 @@ type legStats struct {
 	min  float64
 	max  float64
 	n    int
+	// asinh memoizes the leg-invariant asinh_rrf bounds so the per-candidate
+	// fusion loop evaluates math.Asinh once per candidate instead of three
+	// times. nil (zero-value legStats) disables memoization.
+	asinh *atomic.Pointer[asinhBounds]
+}
+
+// asinhBounds holds asinh((min-mean)/std/scale) and asinh((max-mean)/std/scale)
+// for one leg and one scale. Values are immutable once published.
+type asinhBounds struct {
+	scale  float64
+	lo, hi float64
+}
+
+// asinhLoHi returns the leg's asinh bounds for scale, computing them with the
+// exact same expression as the per-candidate term so results are bit-identical.
+func (st legStats) asinhLoHi(scale float64) (lo, hi float64) {
+	if st.asinh != nil {
+		if c := st.asinh.Load(); c != nil && c.scale == scale {
+			return c.lo, c.hi
+		}
+	}
+	lo = math.Asinh((st.min - st.mean) / st.std / scale)
+	hi = math.Asinh((st.max - st.mean) / st.std / scale)
+	if st.asinh != nil {
+		st.asinh.Store(&asinhBounds{scale: scale, lo: lo, hi: hi})
+	}
+	return lo, hi
 }
 
 func computeLegStats(cands []quivrplugin.Candidate) legStats {
@@ -101,7 +129,11 @@ func computeLegStats(cands []quivrplugin.Candidate) legStats {
 		varSq += d * d
 	}
 	std := math.Sqrt(varSq / float64(n))
-	return legStats{mean: mean, std: std, min: minV, max: maxV, n: n}
+	st := legStats{mean: mean, std: std, min: minV, max: maxV, n: n}
+	if n > 1 && std >= 1e-9 {
+		st.asinh = new(atomic.Pointer[asinhBounds])
+	}
+	return st
 }
 
 // Stage-1 fusion modes accepted by the "fusion" setting.
@@ -161,7 +193,8 @@ func normalizeLegScore(score float64, rank int, st legStats, spec fusionSpec) fl
 // candidates. asinh is strictly increasing, so the leg's min and max map to the
 // extremes of u without a second pass; it compresses outliers smoothly instead
 // of clipping them. A flat or single-candidate leg gets the neutral u = 0.5.
-// A Record missing from the leg contributes nothing (0.0 floor).
+// A Record missing from the leg contributes nothing (0.0 floor). The leg
+// bounds are invariant across candidates and memoized on st (see asinhLoHi).
 func asinhRRFScore(score float64, rank int, st legStats, spec fusionSpec) float64 {
 	scale := spec.AsinhScale
 	if scale <= 0 {
@@ -174,10 +207,9 @@ func asinhRRFScore(score float64, rank int, st legStats, spec fusionSpec) float6
 	alpha := clamp01(spec.AsinhWeight)
 	u := 0.5
 	if st.n > 1 && st.std >= 1e-9 {
-		asinhOf := func(v float64) float64 { return math.Asinh((v - st.mean) / st.std / scale) }
-		lo, hi := asinhOf(st.min), asinhOf(st.max)
+		lo, hi := st.asinhLoHi(scale)
 		if hi-lo > 1e-12 {
-			u = clamp01((asinhOf(score) - lo) / (hi - lo))
+			u = clamp01((math.Asinh((score-st.mean)/st.std/scale) - lo) / (hi - lo))
 		}
 	}
 	if rank < 1 {
@@ -264,12 +296,14 @@ func stripLeadingTitle(title, lead string) string {
 
 // sliceSourceRanges extracts each SourceRange's exact rune span from PassageText
 // using sr.End - sr.Start + separator rune length, so body text containing "\n\n"
-// never breaks range splitting.
+// never breaks range splitting. Parts are zero-copy substrings of PassageText;
+// invalid UTF-8 falls back to the []rune path, which rewrites bad bytes to
+// U+FFFD, so the returned text is identical in every case.
 func sliceSourceRanges(c quivrplugin.Candidate) ([]string, bool) {
 	if len(c.SourceRanges) <= 1 || c.PassageText == "" {
 		return nil, false
 	}
-	runes := []rune(c.PassageText)
+	text := c.PassageText
 	sepLen := utf8.RuneCountInString(c.SourceSeparator)
 	expected := 0
 	for i, sr := range c.SourceRanges {
@@ -282,20 +316,96 @@ func sliceSourceRanges(c quivrplugin.Candidate) ([]string, bool) {
 			expected += sepLen
 		}
 	}
-	if expected != len(runes) {
+	if len(text) < expected {
+		return nil, false // fewer bytes than runes needed
+	}
+	if isASCII(text) {
+		// Rune offsets are byte offsets.
+		if expected != len(text) {
+			return nil, false
+		}
+		parts := make([]string, len(c.SourceRanges))
+		pos := 0
+		for i, sr := range c.SourceRanges {
+			if i > 0 {
+				pos += sepLen
+			}
+			w := sr.End - sr.Start
+			parts[i] = text[pos : pos+w]
+			pos += w
+		}
+		return parts, true
+	}
+	// One pass: decode runes, record the byte offset of every range boundary,
+	// and detect invalid UTF-8 (which the []rune path rewrites to U+FFFD).
+	parts := make([]string, len(c.SourceRanges))
+	var boundsBuf [16]int
+	bounds := boundsBuf[:0] // byte offsets: start_0, end_0, start_1, end_1, ...
+	ri, wantRune, off, runes := 0, 0, 0, 0
+	valid := true
+	nextBound := func() {
+		// Rune index of the next boundary (start or end of range ri/2).
+		k := len(bounds)
+		ri = k / 2
+		if k%2 == 0 {
+			if ri > 0 {
+				wantRune += sepLen
+			}
+		} else {
+			wantRune += c.SourceRanges[ri].End - c.SourceRanges[ri].Start
+		}
+	}
+	nextBound()
+	for {
+		for len(bounds) < 2*len(c.SourceRanges) && runes == wantRune {
+			bounds = append(bounds, off)
+			if len(bounds) < 2*len(c.SourceRanges) {
+				nextBound()
+			}
+		}
+		if off >= len(text) {
+			break
+		}
+		if text[off] < utf8.RuneSelf {
+			off++
+		} else {
+			r, sz := utf8.DecodeRuneInString(text[off:])
+			if r == utf8.RuneError && sz == 1 {
+				valid = false
+			}
+			off += sz
+		}
+		runes++
+	}
+	if runes != expected {
 		return nil, false
 	}
-	parts := make([]string, len(c.SourceRanges))
-	pos := 0
-	for i, sr := range c.SourceRanges {
-		if i > 0 {
-			pos += sepLen
+	if !valid {
+		runes := []rune(text)
+		pos := 0
+		for i, sr := range c.SourceRanges {
+			if i > 0 {
+				pos += sepLen
+			}
+			w := sr.End - sr.Start
+			parts[i] = string(runes[pos : pos+w])
+			pos += w
 		}
-		w := sr.End - sr.Start
-		parts[i] = string(runes[pos : pos+w])
-		pos += w
+		return parts, true
+	}
+	for i := range parts {
+		parts[i] = text[bounds[2*i]:bounds[2*i+1]]
 	}
 	return parts, true
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // extractTitleAndLead returns the headline (preferring explicit Candidate.Title
