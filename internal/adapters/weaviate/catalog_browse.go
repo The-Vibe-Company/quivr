@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"weak"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -24,8 +23,6 @@ const (
 	catalogAcceptedAt    = "acceptedAt"
 	catalogIndexed       = "catalogIndexed"
 	catalogSchemaRefresh = 30 * time.Second
-	// catalogLegacyCap bounds the routes remembered as free of legacy items.
-	catalogLegacyCap = 4096
 )
 
 var errCatalogBrowseUnavailable = errors.New("catalog item index unavailable")
@@ -104,69 +101,38 @@ func (s *Store) checkCatalogSchema(ctx context.Context, collection string) error
 	return nil
 }
 
-// catalogLegacyKey names one projection route of one Store. The weak store
-// pointer keeps the process-wide cache from retaining closed stores.
-type catalogLegacyKey struct {
-	store                                   weak.Pointer[Store]
-	collection, org, corpusID, generationID string
-}
-
-// catalogLegacyCache remembers, for catalogSchemaRefresh, routes whose
-// legacy-item probe found nothing. Only clean probes are recorded: a route
-// with legacy items or a failed probe is probed again on the next open, so a
-// generation that finishes its upgrade becomes browsable immediately.
-type catalogLegacyCache struct {
-	mu     sync.Mutex
-	expiry map[catalogLegacyKey]time.Time
-}
-
-var catalogLegacyClean catalogLegacyCache
-
-func (c *catalogLegacyCache) fresh(key catalogLegacyKey, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	expiry, ok := c.expiry[key]
-	if ok && !now.Before(expiry) {
-		delete(c.expiry, key)
-		return false
+// catalogRouteBase selects a route's items. Legacy items, written before
+// catalogIndexed existed, are found by adding a NOT EQUAL true on it.
+func catalogRouteBase(ctx context.Context, org string, route retrieval.Route) (context.Context, filter, error) {
+	tctx, err := tenantContext(ctx, route.Generation.Collection, org, route.CorpusID, route.Generation.ID)
+	if err != nil {
+		return nil, filter{}, err
 	}
-	return ok
+	base := and(equal(itemKind, "item"), generationFilter(tctx, org, route.Generation.ID))
+	if tenantFrom(tctx) == "" {
+		base = and(base, equal("corpusId", route.CorpusID))
+	}
+	return tctx, base, nil
 }
 
-// record keeps at most catalogLegacyCap entries. When full it drops one
-// arbitrary entry in constant time: forgetting a clean route only costs a
-// probe, and lookups drop expired entries.
-func (c *catalogLegacyCache) record(key catalogLegacyKey, expiry time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.expiry == nil {
-		c.expiry = make(map[catalogLegacyKey]time.Time)
-	}
-	if _, ok := c.expiry[key]; !ok && len(c.expiry) >= catalogLegacyCap {
-		for k := range c.expiry {
-			delete(c.expiry, k)
-			break
-		}
-	}
-	c.expiry[key] = expiry
-}
-
-// catalogLegacyFree reports whether a route holds no pre-upgrade item, the
-// items written before catalogIndexed existed. A clean answer is reused for
-// catalogSchemaRefresh, the same staleness the schema probe accepts.
-func (s *Store) catalogLegacyFree(ctx context.Context, org string, route retrieval.Route, base filter) (bool, error) {
-	key := catalogLegacyKey{weak.Make(s), route.Generation.Collection, org, route.CorpusID, route.Generation.ID}
-	now := time.Now()
-	if catalogLegacyClean.fresh(key, now) {
-		return true, nil
+// catalogLegacyFree fails with errCatalogBrowseUnavailable while a route
+// still holds a legacy item. It reads Weaviate on every open: a cached
+// answer would hide a legacy item written after it, by this process or an
+// older writer.
+func (s *Store) catalogLegacyFree(ctx context.Context, org string, route retrieval.Route) error {
+	tctx, base, err := catalogRouteBase(ctx, org, route)
+	if err != nil {
+		return err
 	}
 	legacy := filter{operator: pb.Filters_OPERATOR_NOT_EQUAL, field: catalogIndexed, jsonKey: "valueBoolean", value: true}
-	found, err := s.projectionRows(ctx, route.Generation.Collection, and(base, legacy), 1, searchOrder{}, nil, false)
-	if err != nil || len(found) != 0 {
-		return false, err
+	found, err := s.projectionRows(tctx, route.Generation.Collection, and(base, legacy), 1, searchOrder{}, nil, false)
+	if err != nil {
+		return err
 	}
-	catalogLegacyClean.record(key, now.Add(catalogSchemaRefresh))
-	return true, nil
+	if len(found) != 0 {
+		return errCatalogBrowseUnavailable
+	}
+	return nil
 }
 
 type catalogRoute struct {
@@ -211,12 +177,16 @@ func catalogDatePredicateSupported(f corpus.TypedFilter) bool {
 	return true
 }
 
+// OpenCatalogBrowse runs the schema and legacy-item reads alongside the
+// visibility resolution, since none depends on another. Errors are reported
+// in the order the reads used to run: schema, then visibility, then legacy
+// items on the routes visibility keeps.
 func (s *Store) OpenCatalogBrowse(ctx context.Context, scope corpus.Scope, q content.RecordQuery) (content.CatalogSeek, error) {
 	if !catalogDateSupported(q.AcceptedAfter) || !catalogDateSupported(q.AcceptedBefore) || !catalogDateSupported(q.AfterAcceptedAt) {
 		return nil, errCatalogBrowseUnavailable
 	}
 	routes := make([]retrieval.Route, 0, len(q.FilterRoutes))
-	checked := make(map[string]bool)
+	var collections []string
 	for _, selection := range q.FilterRoutes {
 		g := selection.Generation
 		if !scope.Contains(selection.CorpusID) || !className.MatchString(g.Collection) || g.ID == "" ||
@@ -229,74 +199,101 @@ func (s *Store) OpenCatalogBrowse(ctx context.Context, scope corpus.Scope, q con
 				return nil, errCatalogBrowseUnavailable
 			}
 		}
-		if !checked[g.Collection] {
-			if err := s.catalogSchemaReady(ctx, g.Collection); err != nil {
-				return nil, err
-			}
-			checked[g.Collection] = true
+		if !slices.Contains(collections, g.Collection) {
+			collections = append(collections, g.Collection)
 		}
 		routes = append(routes, retrieval.Route{CorpusID: selection.CorpusID, Generation: g})
 	}
-	var visibilityFilters map[string]filter
-	if principals, enforced := visibility.Principals(ctx); enforced {
-		if s.Visibility == nil {
-			return nil, errCatalogBrowseUnavailable
+	principals, enforced := visibility.Principals(ctx)
+	if enforced && s.Visibility == nil {
+		return nil, errCatalogBrowseUnavailable
+	}
+
+	checkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	schemaErrs := make([]error, len(collections))
+	legacyErrs := make(map[catalogRouteKey]error, len(routes))
+	var legacyMu sync.Mutex
+	checks := new(errgroup.Group)
+	checks.SetLimit(maxVisibilityConcurrency)
+	launched := make(chan struct{})
+	go func(routes []retrieval.Route) {
+		defer close(launched)
+		for i, collection := range collections {
+			checks.Go(func() error {
+				if schemaErrs[i] = s.catalogSchemaReady(checkCtx, collection); schemaErrs[i] != nil {
+					cancel() // The schema error wins; stop the other reads.
+				}
+				return nil
+			})
 		}
-		var err error
-		routes, visibilityFilters, _, err = s.resolveVisibility(ctx, routes, scope, principals, false)
+		for _, route := range routes {
+			checks.Go(func() error {
+				err := s.catalogLegacyFree(checkCtx, scope.Organization, route)
+				legacyMu.Lock()
+				legacyErrs[catalogRouteKeyOf(route)] = err
+				legacyMu.Unlock()
+				return nil
+			})
+		}
+	}(routes) // resolveVisibility below replaces routes.
+
+	var visibilityFilters map[string]filter
+	var visibilityErr error
+	if enforced {
+		routes, visibilityFilters, _, visibilityErr = s.resolveVisibility(checkCtx, routes, scope, principals, false)
+	}
+	<-launched
+	_ = checks.Wait()
+	for _, err := range schemaErrs {
 		if err != nil {
+			return nil, err
+		}
+	}
+	if visibilityErr != nil {
+		return nil, visibilityErr
+	}
+	for _, route := range routes {
+		if err := legacyErrs[catalogRouteKeyOf(route)]; err != nil {
 			return nil, err
 		}
 	}
 
 	prepared := make([]catalogRoute, len(routes))
-	group, gctx := errgroup.WithContext(ctx)
-	group.SetLimit(maxVisibilityConcurrency)
 	for i, route := range routes {
-		group.Go(func() error {
-			tctx, err := tenantContext(gctx, route.Generation.Collection, scope.Organization, route.CorpusID, route.Generation.ID)
-			if err != nil {
-				return err
-			}
-			base := and(equal(itemKind, "item"), generationFilter(tctx, scope.Organization, route.Generation.ID))
-			if tenantFrom(tctx) == "" {
-				base = and(base, equal("corpusId", route.CorpusID))
-			}
-			clean, err := s.catalogLegacyFree(tctx, scope.Organization, route, base)
-			if err != nil {
-				return err
-			}
-			if !clean {
-				return errCatalogBrowseUnavailable
-			}
-			conditions := []filter{base, visibilityFilters[route.CorpusID]}
-			for _, selection := range q.FilterRoutes {
-				if selection.CorpusID == route.CorpusID {
-					for _, predicate := range selection.Filters {
-						conditions = append(conditions, metadataConditionFor(route.Generation, predicate))
-					}
-					break
+		_, base, err := catalogRouteBase(ctx, scope.Organization, route)
+		if err != nil {
+			return nil, err
+		}
+		conditions := []filter{base, visibilityFilters[route.CorpusID]}
+		for _, selection := range q.FilterRoutes {
+			if selection.CorpusID == route.CorpusID {
+				for _, predicate := range selection.Filters {
+					conditions = append(conditions, metadataConditionFor(route.Generation, predicate))
 				}
+				break
 			}
-			if q.Modality != "" {
-				conditions = append(conditions, containsAny(modalitiesProperty, []string{q.Modality}))
-			}
-			if q.AcceptedAfter != nil {
-				conditions = append(conditions, catalogDateFilter(pb.Filters_OPERATOR_GREATER_THAN_EQUAL, *q.AcceptedAfter))
-			}
-			if q.AcceptedBefore != nil {
-				conditions = append(conditions, catalogDateFilter(pb.Filters_OPERATOR_LESS_THAN, *q.AcceptedBefore))
-			}
-			prepared[i] = catalogRoute{Route: route, where: and(conditions...)}
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
+		}
+		if q.Modality != "" {
+			conditions = append(conditions, containsAny(modalitiesProperty, []string{q.Modality}))
+		}
+		if q.AcceptedAfter != nil {
+			conditions = append(conditions, catalogDateFilter(pb.Filters_OPERATOR_GREATER_THAN_EQUAL, *q.AcceptedAfter))
+		}
+		if q.AcceptedBefore != nil {
+			conditions = append(conditions, catalogDateFilter(pb.Filters_OPERATOR_LESS_THAN, *q.AcceptedBefore))
+		}
+		prepared[i] = catalogRoute{Route: route, where: and(conditions...)}
 	}
 	return func(ctx context.Context, after content.CatalogPosition, limit int) ([]content.CatalogCandidate, error) {
 		return s.seekCatalog(ctx, scope.Organization, prepared, q, after, limit)
 	}, nil
+}
+
+type catalogRouteKey struct{ corpusID, generationID string }
+
+func catalogRouteKeyOf(route retrieval.Route) catalogRouteKey {
+	return catalogRouteKey{route.CorpusID, route.Generation.ID}
 }
 
 func catalogDateFilter(op pb.Filters_Operator, at time.Time) filter {

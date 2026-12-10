@@ -7,18 +7,17 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
-	"weak"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
 func TestCatalogBrowseKeyset(t *testing.T) {
@@ -167,29 +166,61 @@ func TestCatalogBrowseRechecksExpiredSchema(t *testing.T) {
 	})
 }
 
-// catalogLegacyFake serves a ready schema for catalogLegacyCollection and
-// answers the legacy-item probe from legacy, by generation ID. It counts
-// every Weaviate request so tests can compare cold and warm opens.
+// catalogLegacyFake serves the schema of catalogLegacyCollection and answers
+// the legacy-item probe from legacy, by generation ID. With rendezvous set,
+// each schema read and probe waits for the other to arrive, so an open that
+// runs them one after the other times out.
 type catalogLegacyFake struct {
-	mu       sync.Mutex
-	legacy   map[string]bool
-	fail     bool
-	gets     atomic.Int64
-	probes   atomic.Int64
-	probesBy map[string]int
+	mu          sync.Mutex
+	legacy      map[string]bool
+	fail        bool
+	unready     bool
+	rendezvous  bool
+	schemaSeen  chan struct{}
+	probeSeen   chan struct{}
+	schemaOnce  sync.Once
+	probeOnce   sync.Once
+	gets        atomic.Int64
+	probes      atomic.Int64
+	probedRoute map[string]int
 }
 
 const catalogLegacyCollection = "CatalogLegacy"
 
 func newCatalogLegacyStore(t *testing.T) (*Store, *catalogLegacyFake) {
 	t.Helper()
-	fake := &catalogLegacyFake{legacy: map[string]bool{}, probesBy: map[string]int{}}
+	fake := &catalogLegacyFake{
+		legacy: map[string]bool{}, probedRoute: map[string]int{},
+		schemaSeen: make(chan struct{}), probeSeen: make(chan struct{}),
+	}
+	meet := func(r *http.Request, mine *sync.Once, signal, other chan struct{}) error {
+		if !fake.rendezvous {
+			return nil
+		}
+		mine.Do(func() { close(signal) })
+		select {
+		case <-other:
+			return nil
+		case <-r.Context().Done():
+			return r.Context().Err()
+		}
+	}
 	s := New("http://projection.example")
 	s.Client.Transport = catalogProbeTransport(func(r *http.Request) (*http.Response, error) {
 		var body string
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/schema/"+catalogLegacyCollection:
 			fake.gets.Add(1)
+			if err := meet(r, &fake.schemaOnce, fake.schemaSeen, fake.probeSeen); err != nil {
+				return nil, err
+			}
+			fake.mu.Lock()
+			unready := fake.unready
+			fake.mu.Unlock()
+			if unready {
+				body = `{"invertedIndexConfig":{"indexNullState":false}}`
+				break
+			}
 			body = `{
 				"invertedIndexConfig":{"indexNullState":true},
 				"properties":[
@@ -208,6 +239,9 @@ func newCatalogLegacyStore(t *testing.T) (*Store, *catalogLegacyFake) {
 				return nil, fmt.Errorf("unexpected query %s", query)
 			}
 			fake.probes.Add(1)
+			if err := meet(r, &fake.probeOnce, fake.probeSeen, fake.schemaSeen); err != nil {
+				return nil, err
+			}
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
 			if fake.fail {
@@ -216,7 +250,7 @@ func newCatalogLegacyStore(t *testing.T) (*Store, *catalogLegacyFake) {
 			rows := "[]"
 			for generation, legacy := range fake.legacy {
 				if strings.Contains(query, `\"`+generation+`\"`) {
-					fake.probesBy[generation]++
+					fake.probedRoute[generation]++
 					if legacy {
 						rows = `[{"_additional":{"id":"legacy"}}]`
 					}
@@ -237,8 +271,6 @@ func (f *catalogLegacyFake) set(generation string, legacy bool) {
 	f.legacy[generation] = legacy
 }
 
-func (f *catalogLegacyFake) calls() int64 { return f.gets.Load() + f.probes.Load() }
-
 func catalogLegacyQuery(generations ...string) (corpus.Scope, content.RecordQuery) {
 	scope := corpus.Scope{Organization: "org"}
 	var q content.RecordQuery
@@ -251,76 +283,74 @@ func catalogLegacyQuery(generations ...string) (corpus.Scope, content.RecordQuer
 	return scope, q
 }
 
-func TestCatalogBrowseCachesCleanLegacyProbe(t *testing.T) {
+func TestCatalogBrowseOverlapsLegacyProbeWithSchemaRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx := t.Context()
 		s, fake := newCatalogLegacyStore(t)
+		fake.rendezvous = true
 		fake.set("clean", false)
 		scope, q := catalogLegacyQuery("clean")
-		open := func(want error, wantCalls int64) {
-			t.Helper()
-			before := fake.calls()
-			if _, err := s.OpenCatalogBrowse(ctx, scope, q); !errors.Is(err, want) {
-				t.Fatalf("catalog open returned %v, want %v", err, want)
-			}
-			if got := fake.calls() - before; got != wantCalls {
-				t.Fatalf("catalog open made %d Weaviate calls, want %d", got, wantCalls)
-			}
+		if _, err := s.OpenCatalogBrowse(t.Context(), scope, q); err != nil {
+			t.Fatalf("schema read and legacy probe did not overlap: %v", err)
 		}
-		// Cold: schema GET plus legacy probe. Warm: schema GET only.
-		open(nil, 2)
-		open(nil, 1)
-		open(nil, 1)
-		// Another store has its own cache entry for the same route.
-		other, otherFake := newCatalogLegacyStore(t)
-		otherFake.set("clean", true)
-		if _, err := other.OpenCatalogBrowse(ctx, scope, q); !errors.Is(err, errCatalogBrowseUnavailable) {
-			t.Fatalf("a clean route on one store leaked into another: %v", err)
+		if gets, probes := fake.gets.Load(), fake.probes.Load(); gets != 1 || probes != 1 {
+			t.Fatalf("open made %d schema reads and %d probes, want 1 and 1", gets, probes)
 		}
-		// A legacy item that appears later is seen once the clean answer expires.
-		fake.set("clean", true)
-		time.Sleep(catalogSchemaRefresh - time.Nanosecond)
-		open(nil, 1)
-		time.Sleep(time.Nanosecond)
-		open(errCatalogBrowseUnavailable, 2)
 	})
 }
 
-func TestCatalogBrowseNeverCachesLegacyOrFailedProbe(t *testing.T) {
+func TestCatalogBrowseDetectsLegacyItemsOnEveryOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
 		s, fake := newCatalogLegacyStore(t)
-		fake.set("upgrading", true)
-		fake.set("clean", false)
-		scope, q := catalogLegacyQuery("upgrading")
-		for range 3 {
-			if _, err := s.OpenCatalogBrowse(ctx, scope, q); !errors.Is(err, errCatalogBrowseUnavailable) {
-				t.Fatalf("route with legacy items opened: %v", err)
+		fake.set("route", false)
+		scope, q := catalogLegacyQuery("route")
+		open := func(want error) {
+			t.Helper()
+			if _, err := s.OpenCatalogBrowse(ctx, scope, q); !errors.Is(err, want) {
+				t.Fatalf("catalog open returned %v, want %v", err, want)
 			}
 		}
-		if got := fake.probesBy["upgrading"]; got != 3 {
-			t.Fatalf("legacy route probed %d times, want 3", got)
-		}
+		open(nil)
+		// A legacy item written after a clean open is seen on the next one.
+		fake.set("route", true)
+		open(errCatalogBrowseUnavailable)
+		open(errCatalogBrowseUnavailable)
 		// Finishing the upgrade switches the route on the next open.
-		fake.set("upgrading", false)
-		if _, err := s.OpenCatalogBrowse(ctx, scope, q); err != nil {
-			t.Fatalf("upgraded route still unavailable: %v", err)
+		fake.set("route", false)
+		open(nil)
+		if got := fake.probedRoute["route"]; got != 4 {
+			t.Fatalf("route probed %d times over 4 opens", got)
 		}
-		// A failed probe is not recorded as clean.
-		scope, q = catalogLegacyQuery("clean")
 		fake.fail = true
 		if _, err := s.OpenCatalogBrowse(ctx, scope, q); err == nil {
 			t.Fatal("catalog open succeeded on a failed probe")
 		}
-		fake.fail = false
-		fake.set("clean", true)
-		if _, err := s.OpenCatalogBrowse(ctx, scope, q); !errors.Is(err, errCatalogBrowseUnavailable) {
-			t.Fatalf("failed probe was cached as clean: %v", err)
+		// An unready schema wins over the failing probe that runs with it.
+		fake.unready = true
+		open(errCatalogBrowseUnavailable)
+	})
+}
+
+type catalogHiddenResolver struct{ visibility.Resolver }
+
+func (catalogHiddenResolver) Sources(context.Context, string, string, []string) (visibility.Sources, error) {
+	return visibility.Sources{}, nil
+}
+
+func TestCatalogBrowseIgnoresLegacyItemsOnHiddenRoutes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, fake := newCatalogLegacyStore(t)
+		s.Visibility = catalogHiddenResolver{}
+		fake.set("hidden", true)
+		scope, q := catalogLegacyQuery("hidden")
+		ctx := visibility.WithPrincipals(t.Context(), []string{"user"})
+		if _, err := s.OpenCatalogBrowse(ctx, scope, q); err != nil {
+			t.Fatalf("legacy items on a route visibility removes blocked the open: %v", err)
 		}
 	})
 }
 
-func TestCatalogBrowseLegacyCacheConcurrentRoutes(t *testing.T) {
+func TestCatalogBrowseConcurrentLegacyProbes(t *testing.T) {
 	ctx := t.Context()
 	s, fake := newCatalogLegacyStore(t)
 	generations := make([]string, 16)
@@ -328,54 +358,23 @@ func TestCatalogBrowseLegacyCacheConcurrentRoutes(t *testing.T) {
 		generations[i] = fmt.Sprintf("gen%02d", i)
 		fake.set(generations[i], i%4 == 0)
 	}
-	run := func() {
-		var wg sync.WaitGroup
-		for w := range 32 {
-			wg.Go(func() {
-				id := generations[w%len(generations)]
-				scope, q := catalogLegacyQuery(id)
-				_, err := s.OpenCatalogBrowse(ctx, scope, q)
-				if legacy := w%len(generations)%4 == 0; legacy != errors.Is(err, errCatalogBrowseUnavailable) || (!legacy && err != nil) {
-					t.Errorf("route %s returned %v", id, err)
-				}
-			})
-		}
-		wg.Wait()
+	const opens = 64
+	var wg sync.WaitGroup
+	for w := range opens {
+		wg.Go(func() {
+			i := w % len(generations)
+			scope, q := catalogLegacyQuery(generations[i], generations[(i+1)%len(generations)])
+			_, err := s.OpenCatalogBrowse(ctx, scope, q)
+			legacy := i%4 == 0 || (i+1)%len(generations)%4 == 0
+			if legacy != errors.Is(err, errCatalogBrowseUnavailable) || (!legacy && err != nil) {
+				t.Errorf("routes %d and %d returned %v", i, (i+1)%len(generations), err)
+			}
+		})
 	}
-	run()
-	coldProbes := fake.probes.Load()
-	run()
-	// Warm clean routes skip the probe; only the 4 legacy routes, opened
-	// twice each, probe again.
-	if warm := fake.probes.Load() - coldProbes; warm != 8 {
-		t.Fatalf("warm pass made %d legacy probes, want 8", warm)
+	wg.Wait()
+	if got := fake.probes.Load(); got != 2*opens {
+		t.Fatalf("%d opens of 2 routes made %d probes", opens, got)
 	}
-}
-
-func TestCatalogBrowseLegacyCacheBounded(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var c catalogLegacyCache
-		s := New("http://projection.example")
-		key := func(i int) catalogLegacyKey {
-			return catalogLegacyKey{weak.Make(s), "C", "org", "corpus", strconv.Itoa(i)}
-		}
-		now := time.Now()
-		for i := range catalogLegacyCap + 64 {
-			c.record(key(i), now.Add(catalogSchemaRefresh))
-		}
-		if got := len(c.expiry); got != catalogLegacyCap {
-			t.Fatalf("cache holds %d entries, want %d", got, catalogLegacyCap)
-		}
-		// Refreshing a remembered route evicts nothing.
-		c.record(key(catalogLegacyCap+63), now.Add(catalogSchemaRefresh))
-		if got := len(c.expiry); got != catalogLegacyCap || !c.fresh(key(catalogLegacyCap+63), now) {
-			t.Fatalf("refresh changed the cache: %d entries", got)
-		}
-		// A lookup at expiry drops the entry.
-		if c.fresh(key(catalogLegacyCap+63), now.Add(catalogSchemaRefresh)) || len(c.expiry) != catalogLegacyCap-1 {
-			t.Fatal("expired entry reported fresh or kept")
-		}
-	})
 }
 
 type catalogProbeTransport func(*http.Request) (*http.Response, error)
