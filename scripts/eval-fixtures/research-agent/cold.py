@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 
 ENGINE = "584f8e8545c81e0897a6616f1003e7674068d186"
-HARNESS = "3a5dc8952805d92817926facd3c7f21e136916a5"
+HARNESS = "0787062435619e4a2693b389b3e8f6f401d83feb"
 FROZEN = "d4023bc17eec32b86243aa8e49f036d40d8f2f5b"
 MODEL_APIS = {
     "gpt-6.2-sol": "responses",

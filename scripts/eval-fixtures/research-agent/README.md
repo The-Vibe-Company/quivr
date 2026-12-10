@@ -12,7 +12,7 @@ git fetch origin main refs/pull/4751/head
 root="$(mktemp -d "${TMPDIR:-/tmp}/quivr-research.XXXXXX")"
 runner="$(git rev-parse --show-toplevel)"
 git worktree add --detach "$root/engine" 584f8e8545c81e0897a6616f1003e7674068d186
-git worktree add --detach "$root/harness" 3a5dc8952805d92817926facd3c7f21e136916a5
+git worktree add --detach "$root/harness" 0787062435619e4a2693b389b3e8f6f401d83feb
 boot="$runner/scripts/eval-fixtures/research-agent/cold.py"
 python3 "$boot" "$root/engine" "$root/harness" "$runner" dev "$root/dev" --prepare-only
 python3 "$boot" "$root/engine" "$root/harness" "$runner" heldout "$root/heldout" --prepare-only
