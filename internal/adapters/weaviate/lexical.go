@@ -12,12 +12,43 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
-// lexicalPatchConcurrency bounds parallel property-only PATCH calls to Weaviate.
+// lexicalPatchConcurrency is the strict upper bound on concurrent Weaviate
+// requests (inventory reads, per-segment probes, and property-only PATCH
+// calls) issued by one UpdateLexicalText call. lexicalWaveConcurrency bounds
+// how many segment chunks are inventoried and patched concurrently; every
+// wave draws its requests from the same lexicalPatchConcurrency budget.
 const (
 	lexicalPatchConcurrency  = 16
+	lexicalWaveConcurrency   = 4
 	lexicalProjectionBatch   = 25
 	lexicalInventoryMaxBytes = 16 << 20
 )
+
+var errLexicalInventoryTruncated = errors.New("lexical projection inventory truncated")
+
+// lexicalBudget is a counting semaphore shared by every request of one
+// UpdateLexicalText call. A slot is held only for the duration of a single
+// Weaviate request, never while waiting on other work, so nested waves,
+// probes, and PATCH calls cannot deadlock.
+type lexicalBudget chan struct{}
+
+func (b lexicalBudget) do(ctx context.Context, fn func() error) error {
+	select {
+	case b <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-b }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+type lexicalPatch struct {
+	objectID    string
+	lexicalText string
+}
 
 // UpdateLexicalText updates only the searchable lexicalText property on each
 // segment's projected Weaviate object(s) using merge PATCH. It never modifies
@@ -49,53 +80,88 @@ func (s *Store) UpdateLexicalText(ctx context.Context, g content.Generation, org
 		target[u.SegmentID] = u.LexicalText
 		order = append(order, u.SegmentID)
 	}
-	for segments := range slices.Chunk(order, lexicalProjectionBatch) {
-		if err := s.updateLexicalBatch(ctx, g, org, segments, target); err != nil {
-			return err
-		}
+	budget := make(lexicalBudget, lexicalPatchConcurrency)
+	if len(order) <= lexicalProjectionBatch {
+		return s.updateLexicalBatch(ctx, budget, g, org, order, target)
 	}
-	return nil
-}
-
-func (s *Store) updateLexicalBatch(ctx context.Context, g content.Generation, org string, segments []string, target map[string]string) error {
-	scope := generationFilter(ctx, org, g.ID)
-	rows, err := s.projectionRowsLimit(ctx, g.Collection, and(scope, containsAny("segmentId", segments)),
-		embeddingInventoryLimit, searchOrder{}, []string{"segmentId", lexicalProperty}, false, lexicalInventoryMaxBytes)
-	if err != nil {
+	group, gctx := errgroup.WithContext(ctx)
+	group.SetLimit(lexicalWaveConcurrency)
+	for segments := range slices.Chunk(order, lexicalProjectionBatch) {
+		if gctx.Err() != nil {
+			break
+		}
+		goRecover(gctx, group, "update_lexical_wave", func() error {
+			return s.updateLexicalBatch(gctx, budget, g, org, segments, target)
+		})
+	}
+	if err := group.Wait(); err != nil {
 		return err
 	}
-	full := len(rows) >= embeddingInventoryLimit
-	rowsBySegment := make(map[string][]projectionRow, len(segments))
-	for _, row := range rows {
-		rowsBySegment[row.SegmentID] = append(rowsBySegment[row.SegmentID], row)
+	return ctx.Err()
+}
+
+func (s *Store) updateLexicalBatch(ctx context.Context, budget lexicalBudget, g content.Generation, org string, segments []string, target map[string]string) error {
+	scope := generationFilter(ctx, org, g.ID)
+	fields := []string{"segmentId", lexicalProperty}
+	var rows []projectionRow
+	if err := budget.do(ctx, func() (err error) {
+		rows, err = s.projectionRowsLimit(ctx, g.Collection, and(scope, containsAny("segmentId", segments)),
+			embeddingInventoryLimit, searchOrder{}, fields, false, lexicalInventoryMaxBytes)
+		return err
+	}); err != nil {
+		return err
 	}
 
-	type patchSpec struct {
-		objectID    string
-		lexicalText string
-	}
-	var patches []patchSpec
-	for _, segmentID := range segments {
-		segRows := rowsBySegment[segmentID]
-		if full {
-			segRows, err = s.projectionRowsLimit(ctx, g.Collection, and(scope, equal("segmentId", segmentID)),
-				embeddingInventoryLimit, searchOrder{}, []string{"segmentId", lexicalProperty}, false, lexicalInventoryMaxBytes)
-			if err != nil {
-				return err
-			}
-			if len(segRows) >= embeddingInventoryLimit {
-				return errors.New("lexical projection inventory truncated")
-			}
+	var patches []lexicalPatch
+	if len(rows) >= embeddingInventoryLimit {
+		// The shared inventory was truncated: probe every segment on its
+		// own, concurrently, retaining only the pending patches per segment.
+		rows = nil
+		perSegment := make([][]lexicalPatch, len(segments))
+		found := make([]bool, len(segments))
+		truncated := make([]bool, len(segments))
+		group, gctx := errgroup.WithContext(ctx)
+		group.SetLimit(lexicalPatchConcurrency)
+		for i, segmentID := range segments {
+			goRecover(gctx, group, "update_lexical_probe", func() error {
+				var segRows []projectionRow
+				if err := budget.do(gctx, func() (err error) {
+					segRows, err = s.projectionRowsLimit(gctx, g.Collection, and(scope, equal("segmentId", segmentID)),
+						embeddingInventoryLimit, searchOrder{}, fields, false, lexicalInventoryMaxBytes)
+					return err
+				}); err != nil {
+					return err
+				}
+				truncated[i] = len(segRows) >= embeddingInventoryLimit
+				found[i] = len(segRows) > 0
+				perSegment[i] = appendLexicalPatches(nil, segRows, target[segmentID])
+				return nil
+			})
 		}
-		if len(segRows) == 0 {
-			return retrieval.ErrProjectionMissing
+		if err := group.Wait(); err != nil {
+			return err
 		}
-		want := target[segmentID]
-		for _, row := range segRows {
-			if row.LexicalText == want {
-				continue
+		// Report in segment order so errors stay deterministic.
+		for i := range segments {
+			if truncated[i] {
+				return errLexicalInventoryTruncated
 			}
-			patches = append(patches, patchSpec{objectID: row.Additional.ID, lexicalText: want})
+			if !found[i] {
+				return retrieval.ErrProjectionMissing
+			}
+			patches = append(patches, perSegment[i]...)
+		}
+	} else {
+		rowsBySegment := make(map[string][]projectionRow, len(segments))
+		for _, row := range rows {
+			rowsBySegment[row.SegmentID] = append(rowsBySegment[row.SegmentID], row)
+		}
+		for _, segmentID := range segments {
+			segRows := rowsBySegment[segmentID]
+			if len(segRows) == 0 {
+				return retrieval.ErrProjectionMissing
+			}
+			patches = appendLexicalPatches(patches, segRows, target[segmentID])
 		}
 	}
 	if len(patches) == 0 {
@@ -114,14 +180,28 @@ func (s *Store) updateLexicalBatch(ctx context.Context, g content.Generation, or
 			if tenant != "" {
 				body["tenant"] = tenant
 			}
-			status, err := s.call(gctx, http.MethodPatch, tenantPath(gctx, "/v1/objects/"+g.Collection+"/"+spec.objectID), body, nil)
-			if status == http.StatusNotFound {
-				return retrieval.ErrProjectionMissing
-			}
-			return err
+			return budget.do(gctx, func() error {
+				status, err := s.call(gctx, http.MethodPatch, tenantPath(gctx, "/v1/objects/"+g.Collection+"/"+spec.objectID), body, nil)
+				if status == http.StatusNotFound {
+					return retrieval.ErrProjectionMissing
+				}
+				return err
+			})
 		})
 	}
 	return group.Wait()
+}
+
+// appendLexicalPatches appends a PATCH for every row whose lexicalText has not
+// yet converged to want.
+func appendLexicalPatches(dst []lexicalPatch, rows []projectionRow, want string) []lexicalPatch {
+	for _, row := range rows {
+		if row.LexicalText == want {
+			continue
+		}
+		dst = append(dst, lexicalPatch{objectID: row.Additional.ID, lexicalText: want})
+	}
+	return dst
 }
 
 var _ retrieval.LexicalProjection = (*Store)(nil)
