@@ -10,7 +10,9 @@ import { ask, parts, startAgent } from "./agent-fixture.mjs";
 
 const ECHO = "ECHOED-PRIVATE-QUESTION-5530";
 const QUESTION = `Quand le pont a-t-il ouvert ? ${ECHO}`;
-const BLOCKED = `The response was filtered due to the prompt triggering content_filter. jailbreak: detected. input: ${ECHO}`;
+// An identifier-shaped value in the refusal body, next to the markers: nothing of the body but the markers may be logged.
+const TENANT = "acme_private_tenant_4471";
+const BLOCKED = `The response was filtered due to the prompt triggering content_filter. jailbreak: detected. tenant=${TENANT} input: ${ECHO}`;
 const refuse = { fail: { status: 400, raw: BLOCKED } };
 const PROVIDER_WORDS = /content_filter|jailbreak|filtered due|Azure/iu;
 
@@ -29,7 +31,7 @@ test("a non-JSON safety refusal ends the turn as a filtered outcome, in fixed wo
   assert.equal(chunks.find((c) => c.type === "finish")?.finishReason, "content-filter");
   assert.equal(parts(message, "data-citation").length, 0);
   // Nothing the provider wrote, and nothing of the question, reaches the browser.
-  assert.ok(!raw.includes(ECHO) && !PROVIDER_WORDS.test(raw));
+  assert.ok(!raw.includes(ECHO) && !raw.includes(TENANT) && !PROVIDER_WORDS.test(raw));
 });
 
 test("the refusal is final: one model request, no other model, no search, no synthesis", async (t) => {
@@ -48,7 +50,7 @@ test("the refusal is logged as its own outcome with bounded fixed fields and no 
     [log.outcome, log.error_status, log.error_code, log.error_markers, log.error_stage, log.error_step, log.error_tools],
     ["filtered", 400, "content_filter", ["jailbreak"], "research", 0, true],
   );
-  assert.ok(!JSON.stringify(log).includes(ECHO) && !/filtered due/u.test(JSON.stringify(log)));
+  assert.ok(!JSON.stringify(log).includes(ECHO) && !JSON.stringify(log).includes(TENANT) && !/filtered due/u.test(JSON.stringify(log)));
 });
 
 test("a JSON envelope that names the filter is the same outcome", async (t) => {

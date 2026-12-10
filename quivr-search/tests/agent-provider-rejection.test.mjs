@@ -3,6 +3,7 @@
 // Nothing the provider wrote as prose, and nothing of the request, is ever logged.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { codeCategory, KNOWN_CODES, KNOWN_FIELDS, paramCategory } from "../agent/error-fields.ts";
 import { defaultScript } from "../agent/stub/model.mjs";
 import { ask, callTool, say, startAgent } from "./agent-fixture.mjs";
 
@@ -16,18 +17,38 @@ async function refused(t, script) {
   return agent.logs[0];
 }
 
-test("a provider refusal is logged with its code and parameter, never its message", async (t) => {
+test("a provider refusal is logged by category: a known code, and the request field its parameter names", async (t) => {
   const log = await refused(t, () => ({ fail: { status: 400, message: `bad input: ${ECHO}`, code: "invalid_request_error", param: "messages.2.content" } }));
-  assert.deepEqual([log.outcome, log.error_status, log.error_code, log.error_param], ["error", 400, "invalid_request_error", "messages.2.content"]);
+  assert.deepEqual([log.outcome, log.error_status, log.error_code, log.error_param], ["error", 400, "invalid_request_error", "messages"]);
   assert.ok(!JSON.stringify(log).includes(ECHO));
 });
 
-test("a code or parameter that is not a plain identifier is not logged", async (t) => {
-  const log = await refused(t, () => ({ fail: { status: 400, message: "x", code: `question: ${ECHO}`, param: "a\nb" } }));
-  assert.equal(log.error_status, 400);
-  assert.equal(log.error_code, undefined);
-  assert.equal(log.error_param, undefined);
-  assert.ok(!JSON.stringify(log).includes(ECHO));
+test("no value the agent does not know reaches a log, however harmless it looks: it is the category `other`", async (t) => {
+  // Identifier-shaped, token-shaped, one-word and near-miss values: a provider can put anything in these two fields.
+  const canaries = ["acme_private_tenant_4471", "sk_live_abcDEF1234567890", "Dupont", "Invalid_Request_Error", "invalid_request_error ", "content-filter", "messages"];
+  for (const value of canaries) {
+    const log = await refused(t, () => ({ fail: { status: 400, message: "x", code: value === "messages" ? "messages" : value, param: value } }));
+    const wanted = value === "messages" ? ["other", "messages"] : ["other", "other"];
+    assert.deepEqual([log.error_code, log.error_param], wanted, JSON.stringify(value));
+    if (value !== "messages") assert.ok(!JSON.stringify(log).includes(value.trim()), `${value} reached the log`);
+  }
+});
+
+test("a numeric code or a structured value is the category `other`, never its value", async (t) => {
+  const log = await refused(t, () => ({ fail: { status: 400, message: "x", code: 4471, param: { id: ECHO } } }));
+  assert.deepEqual([log.error_code, log.error_param], ["other", "other"]);
+  assert.ok(!JSON.stringify(log).includes(ECHO) && !JSON.stringify(log).includes("4471"));
+});
+
+test("every known code and field passes as itself, and a parameter is reduced to its field", () => {
+  for (const code of KNOWN_CODES) assert.equal(codeCategory({ data: { error: { code } } }), code);
+  for (const field of KNOWN_FIELDS) {
+    assert.equal(paramCategory({ data: { error: { param: field } } }), field);
+    assert.equal(paramCategory({ data: { error: { param: `${field}.12.content[3]` } } }), field, "its path below the field is dropped");
+  }
+  assert.equal(paramCategory({ data: { error: { param: "messages_private_4471.0" } } }), "other");
+  assert.equal(codeCategory({ data: { error: {} } }), undefined);
+  assert.equal(codeCategory(undefined), undefined);
 });
 
 test("a refusal with no code or parameter still logs its status, and no empty fields", async (t) => {

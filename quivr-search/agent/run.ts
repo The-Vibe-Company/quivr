@@ -23,12 +23,12 @@ import { AnswerGate } from "./gate.ts";
 import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
 import { connectMcp, type McpGateway } from "./mcp.ts";
 import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
+import { codeCategory, paramCategory } from "./error-fields.ts";
 import { modelFor } from "./provider.ts";
 import { providerRefusal } from "./refusal.ts";
 import type { ParsedRequest } from "./request.ts";
 import { buildTools, searchQuestion } from "./tools.ts";
 import { MAX_SCOPE_REFUSALS, Turn, type Chunk } from "./turn.ts";
-import { asObject } from "./util.ts";
 import { reachableCorpora, verifyCurrent, verifyPassages, type Lookup } from "./verify.ts";
 
 /** The only text a browser gets about a failure. Never provider, engine or exception text. */
@@ -47,7 +47,7 @@ export interface TurnLog {
   /** An error's class and HTTP status, never its message: a message may echo prompts or results. */
   error_class?: string;
   error_status?: number;
-  /** The provider's own `error.code` and `error.param`, only when each is a plain identifier (see {@link providerField}). */
+  /** The category of the provider's `error.code` and `error.param`: a known value, or `other` (see error-fields.ts). Never the value. */
   error_code?: string;
   error_param?: string;
   /** `filtered` only: the allowlisted names present in the provider's refusal (a fixed list; present is not "fired"). */
@@ -56,15 +56,6 @@ export interface TurnLog {
   error_stage?: "research" | "synthesis";
   error_step?: number;
   error_tools?: boolean;
-}
-
-/** A provider's `code` or `param` is logged only as a short identifier: it names a kind of refusal or a request field, never prose. */
-const PROVIDER_FIELD = /^[A-Za-z0-9_.:[\]-]{1,64}$/u;
-
-function providerField(error: unknown, field: "code" | "param"): string | undefined {
-  const value = asObject(asObject((error as { data?: unknown } | null)?.data)?.error)?.[field];
-  const text = typeof value === "number" && Number.isInteger(value) ? String(value) : value;
-  return typeof text === "string" && PROVIDER_FIELD.test(text) ? text : undefined;
 }
 
 export interface RunDeps {
@@ -173,11 +164,11 @@ const errorStatus = (error: unknown): number | undefined => {
   return typeof status === "number" ? status : undefined;
 };
 
-/** What a failure adds to the log: a refusal by the provider's filter as fixed fields, any other failure as its sanitised code and parameter. */
+/** What a failure adds to the log: a refusal by the provider's filter as fixed fields, any other failure as the category of its code and parameter. */
 function failureFields(error: unknown): Pick<TurnLog, "error_code" | "error_param" | "error_markers"> {
   const refusal = providerRefusal(error);
   if (refusal) return { error_code: "content_filter", ...(refusal.markers.length ? { error_markers: refusal.markers } : {}) };
-  const [code, param] = [providerField(error, "code"), providerField(error, "param")];
+  const [code, param] = [codeCategory(error), paramCategory(error)];
   return { ...(code ? { error_code: code } : {}), ...(param ? { error_param: param } : {}) };
 }
 
