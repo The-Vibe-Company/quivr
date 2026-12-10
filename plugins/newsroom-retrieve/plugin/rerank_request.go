@@ -80,6 +80,13 @@ func appendRerankJSONString(out []byte, text string) []byte {
 			continue
 		}
 		if b >= utf8.RuneSelf {
+			// Most non-ASCII text is valid 2-byte Latin. Its rune is never
+			// U+2028/U+2029 and never the malformed-byte replacement, so the
+			// encoder can copy the width without the general decoder.
+			if b >= 0xC2 && b < 0xE0 && i+1 < len(text) && text[i+1]&0xC0 == 0x80 {
+				i += 2
+				continue
+			}
 			r, width := utf8.DecodeRuneInString(text[i:])
 			switch {
 			case r == utf8.RuneError && width == 1:

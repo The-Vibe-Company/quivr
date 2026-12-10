@@ -888,18 +888,52 @@ func minMaxNormalize(vals []float64) []float64 {
 }
 
 func dedupByRecord(cands []quivrplugin.Candidate) []quivrplugin.Candidate {
-	seen := make(map[string]bool, len(cands))
-	out := make([]quivrplugin.Candidate, 0, len(cands))
-	sorted := make([]quivrplugin.Candidate, len(cands))
-	copy(sorted, cands)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Score > sorted[j].Score })
-	for _, c := range sorted {
-		k := recordKey(c)
-		if seen[k] {
+	// Resolve the winning candidate per Record first so ties and duplicates
+	// never move a whole Candidate around during the sort. winners maps a
+	// Record key to its position in order, so no map range feeds the sort.
+	winners := make(map[string]int, len(cands))
+	order := make([]int, 0, len(cands))
+	for i := range cands {
+		key := recordKey(cands[i])
+		if pos, ok := winners[key]; ok {
+			if cands[i].Score > cands[order[pos]].Score {
+				order[pos] = i
+			}
 			continue
 		}
-		seen[k] = true
-		out = append(out, c)
+		winners[key] = len(order)
+		order = append(order, i)
+	}
+	// Stand in for sort.SliceStable on the full candidate list: equal scores keep
+	// the earliest original position, just like dedup after a stable sort. NaN
+	// sorts after every finite score so the comparator is a strict order.
+	slices.SortFunc(order, func(a, b int) int {
+		sa, sb := cands[a].Score, cands[b].Score
+		switch {
+		case math.IsNaN(sa) && !math.IsNaN(sb):
+			return 1
+		case !math.IsNaN(sa) && math.IsNaN(sb):
+			return -1
+		case !math.IsNaN(sa) && !math.IsNaN(sb):
+			switch {
+			case sa > sb:
+				return -1
+			case sb > sa:
+				return 1
+			}
+		}
+		switch {
+		case a < b:
+			return -1
+		case a > b:
+			return 1
+		default:
+			return 0
+		}
+	})
+	out := make([]quivrplugin.Candidate, len(order))
+	for i, idx := range order {
+		out[i] = cands[idx]
 	}
 	return out
 }
