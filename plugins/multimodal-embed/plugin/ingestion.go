@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -24,31 +23,36 @@ type ingester struct {
 	documents  *documentBatcher
 	images     *imageBatcher
 	mu         sync.Mutex
-	cache      map[[32]byte]*list.Element
-	order      *list.List
+	cache      map[[32]byte]*cacheEntry
+	cacheHead  *cacheEntry
+	cacheTail  *cacheEntry
 	bytes      int
 	tokenizer  tokenCounter
 	imagePlans imagePlanCache
 }
-type cachedVector struct {
-	key    [32]byte
-	vector []float32
+
+type cacheEntry struct {
+	key        [32]byte
+	vector     []float32
+	prev, next *cacheEntry
 }
 
 func newIngester(c configuration, key string, log *slog.Logger) *ingester {
 	client := newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, c.MaxConcurrentRequests)
+	spaceID := c.spaceID()
 	i := &ingester{
 		config:  c,
-		spaceID: c.spaceID(),
+		spaceID: spaceID,
 		provider: provider{
-			config: c,
-			key:    key,
-			log:    log,
-			gate:   newProviderGate(c.MaxConcurrentRequests),
-			client: client,
+			config:   c,
+			spaceID:  spaceID,
+			key:      key,
+			log:      log,
+			gate:     newProviderGate(c.MaxConcurrentRequests),
+			client:   client,
+			respBufs: make(chan *[]byte, max(4, c.MaxConcurrentRequests)),
 		},
-		cache: map[[32]byte]*list.Element{},
-		order: list.New(),
+		cache: map[[32]byte]*cacheEntry{},
 	}
 	i.tokenizer = byteCounter{}
 	if c.Tokenizer != nil {
@@ -59,29 +63,90 @@ func newIngester(c configuration, key string, log *slog.Logger) *ingester {
 	i.images = newImageBatcher(&i.provider)
 	return i
 }
+
+func (i *ingester) lruPushFrontLocked(e *cacheEntry) {
+	e.prev = nil
+	e.next = i.cacheHead
+	if i.cacheHead != nil {
+		i.cacheHead.prev = e
+	} else {
+		i.cacheTail = e
+	}
+	i.cacheHead = e
+}
+
+func (i *ingester) lruUnlinkLocked(e *cacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		i.cacheHead = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		i.cacheTail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (i *ingester) lruMoveToFrontLocked(e *cacheEntry) {
+	if e == i.cacheHead {
+		return
+	}
+	i.lruUnlinkLocked(e)
+	i.lruPushFrontLocked(e)
+}
+
 func (i *ingester) get(key [32]byte) []float32 {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if e, ok := i.cache[key]; ok {
-		i.order.MoveToFront(e)
-		return append([]float32(nil), e.Value.(cachedVector).vector...)
+		i.lruMoveToFrontLocked(e)
+		return append([]float32(nil), e.vector...)
 	}
 	return nil
 }
+
 func (i *ingester) put(key [32]byte, v []float32) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if _, ok := i.cache[key]; ok {
 		return
 	}
-	i.cache[key] = i.order.PushFront(cachedVector{key, append([]float32(nil), v...)})
-	i.bytes += len(v) * 4
-	for i.order.Len() > 4096 || i.bytes > 32<<20 {
-		e := i.order.Back()
-		item := e.Value.(cachedVector)
-		delete(i.cache, item.key)
-		i.order.Remove(e)
-		i.bytes -= len(item.vector) * 4
+	needBytes := len(v) * 4
+	var entry *cacheEntry
+	if (len(i.cache) >= 4096 || i.bytes+needBytes > 32<<20) && i.cacheTail != nil {
+		// Reuse the evicted LRU node and its backing float32 buffer to avoid
+		// steady-state GC churn across 100M+ cold ingestion vectors.
+		entry = i.cacheTail
+		delete(i.cache, entry.key)
+		i.lruUnlinkLocked(entry)
+		i.bytes -= len(entry.vector) * 4
+		entry.key = key
+		if cap(entry.vector) >= len(v) {
+			entry.vector = entry.vector[:len(v)]
+		} else {
+			entry.vector = make([]float32, len(v))
+		}
+		copy(entry.vector, v)
+	} else {
+		entry = &cacheEntry{
+			key:    key,
+			vector: append([]float32(nil), v...),
+		}
+	}
+	i.lruPushFrontLocked(entry)
+	i.cache[key] = entry
+	i.bytes += needBytes
+	for len(i.cache) > 4096 || i.bytes > 32<<20 {
+		evict := i.cacheTail
+		if evict == nil {
+			break
+		}
+		delete(i.cache, evict.key)
+		i.lruUnlinkLocked(evict)
+		i.bytes -= len(evict.vector) * 4
 	}
 }
 func (i *ingester) planSegments(ctx context.Context, req *quivrplugin.IngestRequest, images []quivrplugin.IngestBlobPart) (segmentPlan, error) {
@@ -155,8 +220,12 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	vectors := make([][]float32, len(inputs))
 	keys := make([][32]byte, len(inputs))
 	var missing []int
+	var keyBuf []byte
 	for n, input := range inputs {
-		keys[n] = sha256.Sum256([]byte(req.OrganizationID + "\x00" + input))
+		keyBuf = append(keyBuf[:0], req.OrganizationID...)
+		keyBuf = append(keyBuf, 0)
+		keyBuf = append(keyBuf, input...)
+		keys[n] = sha256.Sum256(keyBuf)
 		vectors[n] = i.get(keys[n])
 		if vectors[n] == nil {
 			missing = append(missing, n)
