@@ -48,9 +48,13 @@ type historyStage struct {
 	kind, table, keys, guard, mutation string
 	tableLock                          string
 	imports, clock                     bool
+	nextOrgSQL, lockSQL, mutationSQL   string
 }
 
-const tableLockHistoryBatchCap = 100
+const (
+	tableLockHistoryBatchCap = 100
+	historyBatchBeginSQL     = `BEGIN; SET LOCAL lock_timeout='100ms'; SET LOCAL statement_timeout='3s'`
+)
 
 // Scalar point probes intentionally exclude whole-table hash alternatives.
 var historyWatermark = `LEAST(COALESCE((SELECT p.pruned_through FROM change_journal_prunes p WHERE p.organization=c.organization),0),` + journalHeadSQL("c.organization") + `)`
@@ -111,102 +115,190 @@ var historyStages = []historyStage{
 		mutation:  `DELETE FROM journal_request_claims h`},
 }
 
+func init() {
+	for i := range historyStages {
+		historyStages[i].prepare()
+	}
+}
+
+func historyKeyCursorSQL(keys []string, expr string) string {
+	parts := make([]string, len(keys))
+	for i, key := range keys {
+		if key == "sequence" {
+			parts[i] = fmt.Sprintf("COALESCE((%s->>%d)::bigint,0)", expr, i)
+		} else {
+			parts[i] = fmt.Sprintf("COALESCE(%s->>%d,'')", expr, i)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func (st *historyStage) prepare() {
+	keys := strings.Split(st.keys, ",")
+	pairsH := make([]string, len(keys))
+	pairsC := make([]string, len(keys))
+	pairsT := make([]string, len(keys))
+	desc := make([]string, len(keys))
+	for i, key := range keys {
+		pairsH[i] = "h." + key
+		pairsC[i] = "c." + key
+		pairsT[i] = "t." + key
+		desc[i] = key + " DESC"
+	}
+	tKeys := strings.Join(pairsT, ",")
+	checkpointCursor := historyKeyCursorSQL(keys, "checkpoint.cursor")
+	st.nextOrgSQL = `WITH checkpoint AS MATERIALIZED (` +
+		`SELECT cursor FROM history_retention_progress WHERE kind=$1 FOR UPDATE SKIP LOCKED` +
+		`), next_org AS MATERIALIZED (` +
+		`SELECT checkpoint.cursor,` +
+		`(SELECT t.organization FROM ` + st.table + ` t WHERE (` + tKeys + `)>(` + checkpointCursor + `) ORDER BY ` + tKeys + ` LIMIT 1) AS org ` +
+		`FROM checkpoint` +
+		`), reset AS (` +
+		`UPDATE history_retention_progress h SET cursor='[]'::jsonb ` +
+		`FROM next_org n WHERE h.kind=$1 AND n.org IS NULL AND n.cursor<>'[]'::jsonb` +
+		`) SELECT n.cursor, n.org FROM next_org n`
+
+	if st.tableLock != "" {
+		st.lockSQL = `LOCK TABLE ` + st.table + ` IN ` + st.tableLock + ` MODE NOWAIT`
+	}
+
+	paramCursor := historyKeyCursorSQL(keys, "$1::jsonb")
+	join := `(` + strings.Join(pairsH, ",") + `)=(` + strings.Join(pairsC, ",") + `)`
+	var b strings.Builder
+	b.WriteString(`WITH candidates AS MATERIALIZED (SELECT * FROM `)
+	b.WriteString(st.table)
+	b.WriteString(` WHERE organization=$2 AND (`)
+	b.WriteString(st.keys)
+	b.WriteString(`)>(`)
+	b.WriteString(paramCursor)
+	b.WriteString(`) ORDER BY `)
+	b.WriteString(st.keys)
+	b.WriteString(` LIMIT $3 FOR UPDATE), `)
+	if st.clock {
+		// First observation starts a full window, conservatively for old and
+		// previous-binary rows too. Clock initialization and reclamation target
+		// disjoint rows of this bounded, locked candidate page.
+		b.WriteString(`clocked AS (UPDATE `)
+		b.WriteString(st.table)
+		b.WriteString(` h SET retention_started_at=now() FROM candidates c WHERE `)
+		b.WriteString(join)
+		b.WriteString(` AND c.retention_started_at IS NULL RETURNING 1), `)
+	}
+	b.WriteString(`mutated AS (`)
+	b.WriteString(st.mutation)
+	if strings.HasPrefix(st.mutation, "DELETE") {
+		b.WriteString(` USING candidates c WHERE `)
+	} else {
+		b.WriteString(` FROM candidates c WHERE `)
+	}
+	b.WriteString(join)
+	b.WriteString(` AND `)
+	b.WriteString(st.guard)
+	b.WriteString(` RETURNING 1), next_cursor AS (`)
+	b.WriteString(`SELECT COALESCE((SELECT jsonb_build_array(`)
+	b.WriteString(st.keys)
+	b.WriteString(`) FROM candidates ORDER BY `)
+	b.WriteString(strings.Join(desc, ","))
+	b.WriteString(` LIMIT 1),'[]'::jsonb) AS cursor), progress AS (`)
+	b.WriteString(`UPDATE history_retention_progress h SET cursor=n.cursor FROM next_cursor n WHERE h.kind=$5 AND h.cursor IS DISTINCT FROM n.cursor`)
+	b.WriteString(`) SELECT (SELECT count(*) FROM mutated)`)
+	st.mutationSQL = b.String()
+}
+
 func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, stage historyStage, batch int) (int, error) {
 	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 	defer cancel()
-	tx, err := s.Pool.Begin(ctx)
+	conn, err := s.Pool.Acquire(ctx)
 	if err != nil {
 		return 0, err
 	}
+	defer conn.Release()
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
+		if conn.Conn().PgConn().TxStatus() != 'I' {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+			defer cancel()
+			_, _ = conn.Exec(cleanup, "rollback")
+		}
 	}()
-	if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout='100ms'; SET LOCAL statement_timeout='3s'`); err != nil {
+	// Open the transaction and arm lock/statement timeouts before any
+	// extended-protocol Parse in the setup batch acquires table locks.
+	if _, err = conn.Exec(ctx, historyBatchBeginSQL); err != nil {
 		return 0, err
 	}
+
 	// An ordinary application write initializes only this stage's checkpoint.
 	// The transaction deadline also bounds conflicts with another worker.
-	if _, err = tx.Exec(ctx, `INSERT INTO history_retention_progress(kind) VALUES($1) ON CONFLICT DO NOTHING`, stage.kind); err != nil {
+	// Keeping INSERT and SELECT as separate statements in one batch gives
+	// SELECT a fresh READ COMMITTED snapshot after ON CONFLICT DO NOTHING.
+	setup := &pgx.Batch{}
+	setup.Queue(`INSERT INTO history_retention_progress(kind) VALUES($1) ON CONFLICT DO NOTHING`, stage.kind)
+	setup.Queue(stage.nextOrgSQL, stage.kind)
+	if stage.tableLock != "" {
+		// Tighten statement_timeout before the locked cleanup batch begins so
+		// PostgreSQL arms the 250ms timer at the start of that pipeline.
+		setup.Queue(`SELECT set_config('statement_timeout','250ms',true)`)
+	}
+	setupResults := conn.SendBatch(ctx, setup)
+	if _, err = setupResults.Exec(); err != nil {
+		_ = setupResults.Close()
 		return 0, err
 	}
 	var cursor json.RawMessage
-	err = tx.QueryRow(ctx, `SELECT cursor FROM history_retention_progress WHERE kind=$1 FOR UPDATE SKIP LOCKED`, stage.kind).Scan(&cursor)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	keys := strings.Split(stage.keys, ",")
-	parts := make([]string, len(keys))
-	for i, key := range keys {
-		parts[i] = fmt.Sprintf("COALESCE($1::jsonb->>%d,'')", i)
-		if key == "sequence" {
-			parts[i] = fmt.Sprintf("COALESCE(($1::jsonb->>%d)::bigint,0)", i)
+	var org *string
+	if err = setupResults.QueryRow().Scan(&cursor, &org); err != nil {
+		_ = setupResults.Close()
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
 		}
-	}
-	keyCursor := strings.Join(parts, ",")
-	var org string
-	err = tx.QueryRow(ctx, `SELECT organization FROM `+stage.table+` WHERE (`+stage.keys+`)>(`+keyCursor+`) ORDER BY `+stage.keys+` LIMIT 1`, cursor).Scan(&org)
-	if errors.Is(err, pgx.ErrNoRows) {
-		_, err = tx.Exec(ctx, `UPDATE history_retention_progress SET cursor='[]' WHERE kind=$1`, stage.kind)
-		if err == nil {
-			err = tx.Commit(ctx)
-		}
-		return 0, err
-	}
-	if err != nil {
 		return 0, err
 	}
 	if stage.tableLock != "" {
-		batch = min(batch, tableLockHistoryBatchCap)
-		// Acquire the fence immediately or leave this page for the next pass.
-		// In particular, never queue an exclusive lock in front of writers.
-		if _, err = tx.Exec(ctx, `LOCK TABLE `+stage.table+` IN `+stage.tableLock+` MODE NOWAIT`); err != nil {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
-				return 0, nil
-			}
+		if _, err = setupResults.Exec(); err != nil {
+			_ = setupResults.Close()
 			return 0, err
 		}
-		if _, err = tx.Exec(ctx, `SET LOCAL statement_timeout = '250ms'`); err != nil {
-			return 0, err
-		}
-	} else if err = lockJournal(ctx, tx, org); err != nil {
-		// Writers changing eligibility take the journal before row locks.
+	}
+	if err = setupResults.Close(); err != nil {
 		return 0, err
 	}
+	if org == nil {
+		return 0, historyCommit(ctx, conn)
+	}
+
 	age := p.AlertDetail
 	if stage.imports {
 		age = p.ImportDetail
 	}
-	candidate := `WITH candidates AS MATERIALIZED (SELECT * FROM ` + stage.table + ` WHERE organization=$2 AND (` + stage.keys + `)>(` + keyCursor + `) ORDER BY ` + stage.keys + ` LIMIT $3 FOR UPDATE), `
-	pairsH, pairsC := []string{}, []string{}
-	desc := []string{}
-	for _, key := range keys {
-		pairsH = append(pairsH, "h."+key)
-		pairsC = append(pairsC, "c."+key)
-		desc = append(desc, key+" DESC")
+	var work *pgx.Batch
+	var lockStatements int
+	if stage.tableLock != "" {
+		batch = min(batch, tableLockHistoryBatchCap)
+		// Acquire the fence immediately or leave this page for the next pass.
+		// In particular, never queue an exclusive lock in front of writers.
+		work = &pgx.Batch{}
+		work.Queue(stage.lockSQL)
+		lockStatements = 1
+	} else {
+		// Writers changing eligibility take the journal before row locks.
+		work = journalBatch(*org)
+		lockStatements = work.Len()
 	}
-	join := `(` + strings.Join(pairsH, ",") + `)=(` + strings.Join(pairsC, ",") + `)`
-	if stage.clock {
-		// First observation starts a full window, conservatively for old and
-		// previous-binary rows too. Clock initialization and reclamation target
-		// disjoint rows of this bounded, locked candidate page.
-		candidate += `clocked AS (UPDATE ` + stage.table + ` h SET retention_started_at=now()
- FROM candidates c WHERE ` + join + ` AND c.retention_started_at IS NULL RETURNING 1), `
+	work.Queue(stage.mutationSQL, cursor, *org, batch, age.Seconds(), stage.kind)
+	work.Queue("commit")
+
+	results := conn.SendBatch(ctx, work)
+	defer results.Close()
+	for range lockStatements {
+		if _, err = results.Exec(); err != nil {
+			var pgErr *pgconn.PgError
+			if stage.tableLock != "" && errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+				return 0, nil
+			}
+			return 0, err
+		}
 	}
-	mutation := stage.mutation + ` FROM candidates c WHERE ` + join + ` AND ` + stage.guard + ` RETURNING 1`
-	if strings.HasPrefix(stage.mutation, "DELETE") {
-		mutation = stage.mutation + ` USING candidates c WHERE ` + join + ` AND ` + stage.guard + ` RETURNING 1`
-	}
-	query := candidate + `mutated AS (` + mutation + `) SELECT
- COALESCE((SELECT jsonb_build_array(` + stage.keys + `) FROM candidates ORDER BY ` + strings.Join(desc, ",") + ` LIMIT 1),'[]'::jsonb),(SELECT count(*) FROM mutated)`
 	var removed int
-	err = tx.QueryRow(ctx, query, cursor, org, batch, age.Seconds()).Scan(&cursor, &removed)
-	if err != nil {
+	if err = results.QueryRow().Scan(&removed); err != nil {
 		// A canceled cleanup rolls back without advancing the checkpoint.
 		var pgErr *pgconn.PgError
 		if stage.tableLock != "" && errors.As(err, &pgErr) && pgErr.Code == "57014" {
@@ -214,8 +306,26 @@ func (s HistoryStore) historyBatch(parent context.Context, p history.Policy, sta
 		}
 		return 0, err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE history_retention_progress SET cursor=$2 WHERE kind=$1`, stage.kind, cursor); err != nil {
+	tag, err := results.Exec()
+	if err != nil {
 		return 0, err
 	}
-	return removed, tx.Commit(ctx)
+	if tag.String() != "COMMIT" {
+		return 0, pgx.ErrTxCommitRollback
+	}
+	if err = results.Close(); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+func historyCommit(ctx context.Context, conn *pgxpool.Conn) error {
+	tag, err := conn.Exec(ctx, "commit")
+	if err != nil {
+		return err
+	}
+	if tag.String() != "COMMIT" {
+		return pgx.ErrTxCommitRollback
+	}
+	return nil
 }
