@@ -178,7 +178,7 @@ func TestCLIMCPReadProfile(t *testing.T) {
 		t.Fatalf("Part %s does not hold excerpt %q at [%d,%d): %q", hit.PartKey, hit.Excerpt.Text, hit.Excerpt.Start, hit.Excerpt.End, string(cited))
 	}
 
-	// A bounded window cuts the same Part by code points: around the hit it holds the excerpt, and its text is the exact slice.
+	// A bounded window cuts the same Part by code points: centred on the hit's start it contains that offset, and its text is the exact slice.
 	var window struct {
 		Version struct {
 			Manifest struct {
@@ -201,9 +201,9 @@ func TestCLIMCPReadProfile(t *testing.T) {
 	if len(window.Version.Manifest.Parts) != 1 || !window.IsCurrent || window.Withdrawn {
 		t.Fatalf("windowed read_record = %+v", window)
 	}
-	if p := window.Version.Manifest.Parts[0]; p.TotalCodepoints != len(cited) || p.WindowEnd-p.WindowStart > 24 || p.WindowStart > hit.Excerpt.Start || p.WindowEnd < hit.Excerpt.End ||
+	if p := window.Version.Manifest.Parts[0]; p.TotalCodepoints != len(cited) || p.WindowEnd-p.WindowStart > 24 || p.WindowStart > hit.Excerpt.Start || p.WindowEnd <= hit.Excerpt.Start ||
 		p.Content.Text != string(cited[p.WindowStart:p.WindowEnd]) || p.HasMore != (p.WindowEnd < len(cited)) {
-		t.Fatalf("window of Part %s = %+v, want the code points of %q around the hit", hit.PartKey, p, string(cited))
+		t.Fatalf("window of Part %s = %+v, want the code points of %q around the hit start", hit.PartKey, p, string(cited))
 	}
 
 	// The same Corpus can be profiled, counted and browsed without a question.
