@@ -725,20 +725,373 @@ type SearchAnswer struct {
 // the scope. A ranking: at most limit hits, each a candidate served in an
 // earlier round of this search, each once.
 func CheckSearchOutput(raw []byte, request SearchRequest, m *Manifest) []Issue {
+	_, issues := judgeSearchOutput(raw, request, m, nil)
+	return issues
+}
+
+// judgeSearchOutput is CheckSearchOutput returning the decoded answer too, so
+// RetrievalSession.Judge parses the body once. A ranking answer that the
+// strict single-pass decoder accepts is, by construction, schema-valid and
+// decodes exactly as json.Unmarshal would; any other body takes the reference
+// path (schema validation, then json.Unmarshal), so every Issue is unchanged.
+// session, when set, supplies its O(1) index of served segments.
+func judgeSearchOutput(raw []byte, request SearchRequest, m *Manifest, session *RetrievalSession) (SearchAnswer, []Issue) {
 	if limit := RetrievalMaxResponseBytes(m); len(raw) > limit {
-		return []Issue{{Code: CodeResponseTooLarge, Message: fmt.Sprintf("the response is %d bytes; the limit is %d (declared max_response_bytes, capped by the engine at %d)", len(raw), limit, EngineRetrievalMaxResponseBytes)}}
+		return SearchAnswer{}, []Issue{{Code: CodeResponseTooLarge, Message: fmt.Sprintf("the response is %d bytes; the limit is %d (declared max_response_bytes, capped by the engine at %d)", len(raw), limit, EngineRetrievalMaxResponseBytes)}}
 	}
-	if issues := ValidateDocument("retrieval-search-response.schema.json", raw); len(issues) > 0 {
-		return issues
+	answer, ok := decodeStrictRanking(raw)
+	if !ok {
+		if issues := ValidateDocument("retrieval-search-response.schema.json", raw); len(issues) > 0 {
+			return SearchAnswer{}, issues
+		}
+		var err error
+		if answer, err = DecodeSearch(raw); err != nil {
+			return SearchAnswer{}, []Issue{{Code: CodeSchema, Message: err.Error()}}
+		}
 	}
-	answer, err := DecodeSearch(raw)
-	if err != nil {
-		return []Issue{{Code: CodeSchema, Message: err.Error()}}
-	}
+	var issues []Issue
 	if answer.Ranking != nil {
-		return rankingIssues(answer.Ranking.Hits, request)
+		var index map[string]servedRef
+		if session != nil {
+			index = session.servedIndex()
+		}
+		issues = rankingIssues(answer.Ranking.Hits, request, index)
+	} else {
+		issues = requestIssues(answer.Requests, request, m)
 	}
-	return requestIssues(answer.Requests, request, m)
+	return answer, issues
+}
+
+// Bounds of retrieval-search-response.schema.json the strict decoder enforces.
+const (
+	maxRankedHits             = 50
+	maxRankedHitExplanationCP = 1024
+)
+
+// decodeStrictRanking decodes, in one pass, a ranking answer of the exact
+// shape retrieval-search-response.schema.json admits: an object holding
+// "ranking" ({"hits": [...]}, at most 50 hits of segment_id, score and an
+// optional explanation) and an optional "usage" (paid_calls, cost_cents).
+// It reports ok only when the body is valid against the schema and the
+// returned answer equals what DecodeSearch returns. Anything else (requests,
+// unknown or duplicate keys, wrong types, out-of-range values, numbers that
+// need care, invalid UTF-8, trailing bytes) yields ok false, and the caller
+// takes the reference path so its Issues stay byte-identical.
+func decodeStrictRanking(raw []byte) (SearchAnswer, bool) {
+	d := strictDecoder{b: raw}
+	var answer SearchAnswer
+	if !d.consume('{') {
+		return answer, false
+	}
+	var seenRanking, seenUsage bool
+	ok := d.object(func(key []byte) bool {
+		switch string(key) {
+		case "ranking":
+			if seenRanking {
+				return false
+			}
+			seenRanking = true
+			hits, ok := d.hits()
+			if !ok {
+				return false
+			}
+			answer.Ranking = &SearchRanking{Hits: hits}
+			return true
+		case "usage":
+			if seenUsage {
+				return false
+			}
+			seenUsage = true
+			usage, ok := d.usage()
+			if !ok {
+				return false
+			}
+			answer.Usage = usage
+			return true
+		}
+		return false
+	})
+	if !ok || !seenRanking {
+		return SearchAnswer{}, false
+	}
+	d.ws()
+	if d.i != len(d.b) {
+		return SearchAnswer{}, false
+	}
+	return answer, true
+}
+
+// strictDecoder scans the narrow JSON grammar decodeStrictRanking accepts.
+type strictDecoder struct {
+	b []byte
+	i int
+}
+
+func (d *strictDecoder) ws() {
+	for d.i < len(d.b) {
+		switch d.b[d.i] {
+		case ' ', '\t', '\n', '\r':
+			d.i++
+		default:
+			return
+		}
+	}
+}
+
+// consume skips whitespace and then the byte c.
+func (d *strictDecoder) consume(c byte) bool {
+	d.ws()
+	if d.i < len(d.b) && d.b[d.i] == c {
+		d.i++
+		return true
+	}
+	return false
+}
+
+// object reads the members of an object whose '{' was consumed, calling
+// member with each key positioned before its value.
+func (d *strictDecoder) object(member func(key []byte) bool) bool {
+	if d.consume('}') {
+		return true
+	}
+	for {
+		key, ok := d.key()
+		if !ok || !d.consume(':') || !member(key) {
+			return false
+		}
+		if d.consume(',') {
+			continue
+		}
+		return d.consume('}')
+	}
+}
+
+// key reads an object key made of plain ASCII without escapes: every key the
+// schema admits is one, and anything else falls back.
+func (d *strictDecoder) key() ([]byte, bool) {
+	if !d.consume('"') {
+		return nil, false
+	}
+	start := d.i
+	for d.i < len(d.b) {
+		c := d.b[d.i]
+		switch {
+		case c == '"':
+			d.i++
+			return d.b[start : d.i-1], true
+		case c < 0x20 || c == '\\' || c >= utf8.RuneSelf:
+			return nil, false
+		}
+		d.i++
+	}
+	return nil, false
+}
+
+// str reads a string value exactly as encoding/json decodes it. Escaped
+// strings are decoded by encoding/json itself; invalid UTF-8, which it would
+// silently replace, falls back.
+func (d *strictDecoder) str() (string, bool) {
+	if !d.consume('"') {
+		return "", false
+	}
+	start := d.i
+	escaped, ascii := false, true
+	for d.i < len(d.b) {
+		c := d.b[d.i]
+		switch {
+		case c == '"':
+			d.i++
+			body := d.b[start : d.i-1]
+			if escaped {
+				var s string
+				if json.Unmarshal(d.b[start-1:d.i], &s) != nil {
+					return "", false
+				}
+				return s, true
+			}
+			if !ascii && !utf8.Valid(body) {
+				return "", false
+			}
+			return string(body), true
+		case c < 0x20:
+			return "", false
+		case c == '\\':
+			escaped = true
+			d.i++ // the escaped byte cannot end the string
+		case c >= utf8.RuneSelf:
+			ascii = false
+		}
+		d.i++
+	}
+	return "", false
+}
+
+// number reads a JSON number token, reporting whether it has a sign, a
+// fraction or an exponent.
+func (d *strictDecoder) number() (tok []byte, plainDigits bool, ok bool) {
+	d.ws()
+	start := d.i
+	b := d.b
+	plainDigits = true
+	if d.i < len(b) && b[d.i] == '-' {
+		plainDigits = false
+		d.i++
+	}
+	switch {
+	case d.i < len(b) && b[d.i] == '0':
+		d.i++
+	case d.i < len(b) && b[d.i] >= '1' && b[d.i] <= '9':
+		for d.i < len(b) && b[d.i] >= '0' && b[d.i] <= '9' {
+			d.i++
+		}
+	default:
+		return nil, false, false
+	}
+	if d.i < len(b) && b[d.i] == '.' {
+		plainDigits = false
+		d.i++
+		if d.i >= len(b) || b[d.i] < '0' || b[d.i] > '9' {
+			return nil, false, false
+		}
+		for d.i < len(b) && b[d.i] >= '0' && b[d.i] <= '9' {
+			d.i++
+		}
+	}
+	if d.i < len(b) && (b[d.i] == 'e' || b[d.i] == 'E') {
+		plainDigits = false
+		d.i++
+		if d.i < len(b) && (b[d.i] == '+' || b[d.i] == '-') {
+			d.i++
+		}
+		if d.i >= len(b) || b[d.i] < '0' || b[d.i] > '9' {
+			return nil, false, false
+		}
+		for d.i < len(b) && b[d.i] >= '0' && b[d.i] <= '9' {
+			d.i++
+		}
+	}
+	return b[start:d.i], plainDigits, true
+}
+
+// float reads any JSON number that fits a float64, as encoding/json does.
+func (d *strictDecoder) float() (float64, []byte, bool) {
+	tok, _, ok := d.number()
+	if !ok {
+		return 0, nil, false
+	}
+	f, err := strconv.ParseFloat(string(tok), 64)
+	return f, tok, err == nil
+}
+
+// hits reads {"hits": [...]}, the ranking object.
+func (d *strictDecoder) hits() ([]RankedHit, bool) {
+	if !d.consume('{') {
+		return nil, false
+	}
+	var hits []RankedHit
+	ok := d.object(func(key []byte) bool {
+		if string(key) != "hits" || hits != nil || !d.consume('[') {
+			return false
+		}
+		hits = make([]RankedHit, 0, 16)
+		if d.consume(']') {
+			return true
+		}
+		for {
+			if len(hits) == maxRankedHits {
+				return false
+			}
+			hit, ok := d.hit()
+			if !ok {
+				return false
+			}
+			hits = append(hits, hit)
+			if d.consume(',') {
+				continue
+			}
+			return d.consume(']')
+		}
+	})
+	if !ok || hits == nil {
+		return nil, false
+	}
+	return hits, true
+}
+
+// hit reads one ranked hit.
+func (d *strictDecoder) hit() (RankedHit, bool) {
+	var hit RankedHit
+	if !d.consume('{') {
+		return hit, false
+	}
+	var seenID, seenScore, seenExplanation bool
+	ok := d.object(func(key []byte) bool {
+		var ok bool
+		switch string(key) {
+		case "segment_id":
+			if seenID {
+				return false
+			}
+			seenID = true
+			hit.SegmentID, ok = d.str()
+			return ok && hit.SegmentID != ""
+		case "score":
+			if seenScore {
+				return false
+			}
+			seenScore = true
+			hit.Score, _, ok = d.float()
+			return ok
+		case "explanation":
+			if seenExplanation {
+				return false
+			}
+			seenExplanation = true
+			hit.Explanation, ok = d.str()
+			if !ok || hit.Explanation == "" {
+				return false
+			}
+			return len(hit.Explanation) <= maxRankedHitExplanationCP || utf8.RuneCountInString(hit.Explanation) <= maxRankedHitExplanationCP
+		}
+		return false
+	})
+	return hit, ok && seenID && seenScore
+}
+
+// usage reads the optional usage object; only plain non-negative values are
+// taken, every other spelling falls back.
+func (d *strictDecoder) usage() (*SearchUsage, bool) {
+	if !d.consume('{') {
+		return nil, false
+	}
+	usage := &SearchUsage{}
+	var seenCalls, seenCost bool
+	ok := d.object(func(key []byte) bool {
+		switch string(key) {
+		case "paid_calls":
+			if seenCalls {
+				return false
+			}
+			seenCalls = true
+			tok, plain, ok := d.number()
+			if !ok || !plain {
+				return false
+			}
+			n, err := strconv.ParseInt(string(tok), 10, strconv.IntSize)
+			usage.PaidCalls = int(n)
+			return err == nil
+		case "cost_cents":
+			if seenCost {
+				return false
+			}
+			seenCost = true
+			f, tok, ok := d.float()
+			usage.CostCents = f
+			return ok && tok[0] != '-'
+		}
+		return false
+	})
+	return usage, ok
 }
 
 func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manifest) []Issue {
@@ -751,21 +1104,19 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 		issues = append(issues, Issue{Code: CodeTooManyRequests, Path: "/requests",
 			Message: fmt.Sprintf("%d candidate requests; the manifest declares at most %d per round (limits.max_requests)", len(requests), limit)})
 	}
-	spaces := map[string]SearchSpace{}
-	ids := []string{}
-	for _, s := range request.Spaces {
-		spaces[s.ID] = s
-		ids = append(ids, s.ID)
-	}
+	// The offered spaces are indexed only once a request names one.
+	var spaces map[string]SearchSpace
+	var ids []string
 	maxK := retrievalMaxCandidates(m)
 	for i, c := range requests {
-		path := fmt.Sprintf("/requests/%d", i)
+		// path formats "/requests/<i><suffix>" only when an issue occurs.
+		path := func(suffix string) string { return "/requests/" + strconv.Itoa(i) + suffix }
 		if c.Limit() > maxK {
-			issues = append(issues, Issue{Code: CodeCandidateLimit, Path: path + "/k",
+			issues = append(issues, Issue{Code: CodeCandidateLimit, Path: path("/k"),
 				Message: fmt.Sprintf("limit is %d; the manifest declares at most %d candidates per request (limits.max_candidates)", c.Limit(), maxK)})
 		} else if c.K > LegacyMaxRetrievalCandidates {
 			if !m.SupportsDeepCandidatePools() {
-				issues = append(issues, Issue{Code: CodeCandidateLimit, Path: path + "/k",
+				issues = append(issues, Issue{Code: CodeCandidateLimit, Path: path("/k"),
 					Message: fmt.Sprintf("k above %d requires a plugin_api range admitting only Plugin API %s or later", LegacyMaxRetrievalCandidates, FeatureSince(FeatureDeepCandidatePools))})
 			}
 		}
@@ -774,36 +1125,36 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 			if c.QueryBlobID == "" {
 				field = "filter/modalities"
 			}
-			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/" + field,
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path("/") + field,
 				Message: fmt.Sprintf("%s requires a plugin_api range admitting only Plugin API %s or later", field, FeatureSince(FeatureMultimodalRetrieval))})
 		}
 		if c.Filter != nil && (len(c.Filter.RegionLabels) > 0 || len(c.Filter.ExcludeRegionLabels) > 0) && !m.SupportsRegionFilters() {
-			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/filter",
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path("/filter"),
 				Message: fmt.Sprintf("region_labels and exclude_region_labels require a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureRegionFilters))})
 		}
 		if c.Filter != nil && slices.Contains(c.Filter.RegionLabels, "") && !m.strictlySpeaks(FeatureUnlabeledRegionFilter) {
-			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/filter/region_labels",
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path("/filter/region_labels"),
 				Message: fmt.Sprintf("an empty region label requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureUnlabeledRegionFilter))})
 		}
 		if c.KeywordMatch != nil && !m.SupportsKeywordMatch() {
-			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/keyword_match",
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path("/keyword_match"),
 				Message: fmt.Sprintf("keyword_match requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureKeywordMatch))})
 		}
 		if c.QueryBlobID != "" && (request.Query.Modality != QueryModalityImage || c.QueryBlobID != request.Query.BlobID) {
-			issues = append(issues, Issue{Code: CodeUnknownQueryBlob, Path: path + "/query_blob_id",
+			issues = append(issues, Issue{Code: CodeUnknownQueryBlob, Path: path("/query_blob_id"),
 				Message: fmt.Sprintf("query Blob %q is not the search's query Blob; a request may only rank by the Blob the caller searched with", c.QueryBlobID)})
 		}
 		if c.IncludeLead && !m.SupportsRichRetrievalCandidates() {
-			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/include_lead",
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path("/include_lead"),
 				Message: fmt.Sprintf("include_lead requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureRichRetrievalCandidates))})
 		}
 		if c.Thumbnails != 0 {
 			switch {
 			case !m.SupportsCandidateThumbnails():
-				issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/thumbnails",
+				issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path("/thumbnails"),
 					Message: fmt.Sprintf("thumbnails requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureCandidateThumbnails))})
 			case c.Thumbnails < 0 || c.Thumbnails > MaxCandidateThumbnails:
-				issues = append(issues, Issue{Code: CodeCandidateLimit, Path: path + "/thumbnails",
+				issues = append(issues, Issue{Code: CodeCandidateLimit, Path: path("/thumbnails"),
 					Message: fmt.Sprintf("thumbnails is %d; a request attaches 0 to %d thumbnails", c.Thumbnails, MaxCandidateThumbnails)})
 			}
 		}
@@ -811,33 +1162,41 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 			r, _ := ParseRange(m.Compatibility.PluginAPI)
 			_, admitted := admitsFeature(r, FeatureProfileCandidates)
 			if !admitted || c.Profile == nil || !m.RequiresProfile(c.Profile.Name) {
-				issues = append(issues, Issue{Code: CodePluginDependency, Path: path + "/profile", Message: "profile candidates require the profile-candidates feature and a full profile name declared in requires"})
+				issues = append(issues, Issue{Code: CodePluginDependency, Path: path("/profile"), Message: "profile candidates require the profile-candidates feature and a full profile name declared in requires"})
 			}
 			if c.Profile != nil && c.Profile.Mode != "" {
 				if _, admitted := admitsFeature(r, FeatureProfileCandidateMode); !admitted {
-					issues = append(issues, Issue{Code: CodePluginDependency, Path: path + "/profile/mode", Message: "profile mode requires the profile-candidate-mode feature"})
+					issues = append(issues, Issue{Code: CodePluginDependency, Path: path("/profile/mode"), Message: "profile mode requires the profile-candidate-mode feature"})
 				}
 			}
 		}
 		if c.Primitive != PrimitiveBM25 && c.Primitive != PrimitiveProfile {
+			if spaces == nil {
+				spaces = make(map[string]SearchSpace, len(request.Spaces))
+				ids = make([]string, 0, len(request.Spaces))
+				for _, s := range request.Spaces {
+					spaces[s.ID] = s
+					ids = append(ids, s.ID)
+				}
+			}
 			space, known := spaces[c.Space]
 			switch {
 			case !known:
-				issues = append(issues, Issue{Code: CodeUnknownSpace, Path: path + "/space",
+				issues = append(issues, Issue{Code: CodeUnknownSpace, Path: path("/space"),
 					Message: fmt.Sprintf("space %q is not one of the spaces this search offers (%v)", c.Space, ids)})
 			case c.Vector != nil && len(c.Vector) != space.Dimensions:
-				issues = append(issues, Issue{Code: CodeDimensionMismatch, Path: path + "/vector",
+				issues = append(issues, Issue{Code: CodeDimensionMismatch, Path: path("/vector"),
 					Message: fmt.Sprintf("%d numbers; space %q has %d dimensions", len(c.Vector), c.Space, space.Dimensions)})
 			case c.QueryBlobID != "" && !slices.Contains(space.QueryModalities, QueryModalityImage):
-				issues = append(issues, Issue{Code: CodeUnknownSpace, Path: path + "/space",
+				issues = append(issues, Issue{Code: CodeUnknownSpace, Path: path("/space"),
 					Message: fmt.Sprintf("space %q encodes no image query (query modalities %v)", c.Space, space.QueryModalities)})
 			case c.Vector == nil && c.QueryBlobID == "" && !slices.Contains(space.QueryModalities, QueryModalityText):
-				issues = append(issues, Issue{Code: CodeUnknownSpace, Path: path + "/space",
+				issues = append(issues, Issue{Code: CodeUnknownSpace, Path: path("/space"),
 					Message: fmt.Sprintf("space %q encodes no text query (query modalities %v)", c.Space, space.QueryModalities)})
 			}
 			for j, x := range c.Vector {
 				if math.IsInf(float64(float32(x)), 0) {
-					issues = append(issues, Issue{Code: CodeInvalidVector, Path: fmt.Sprintf("%s/vector/%d", path, j), Message: fmt.Sprintf("%v does not fit a finite 32-bit float", x)})
+					issues = append(issues, Issue{Code: CodeInvalidVector, Path: path("/vector/" + strconv.Itoa(j)), Message: fmt.Sprintf("%v does not fit a finite 32-bit float", x)})
 					break
 				}
 			}
@@ -845,7 +1204,7 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 		if c.Filter != nil && len(request.Scope.Modalities) > 0 {
 			for j, modality := range c.Filter.Modalities {
 				if !slices.Contains(request.Scope.Modalities, modality) {
-					issues = append(issues, Issue{Code: CodeFilterOutsideScope, Path: fmt.Sprintf("%s/filter/modalities/%d", path, j),
+					issues = append(issues, Issue{Code: CodeFilterOutsideScope, Path: path("/filter/modalities/" + strconv.Itoa(j)),
 						Message: fmt.Sprintf("modality %q is outside the search's scope %v; a filter narrows the scope, never widens it", modality, request.Scope.Modalities)})
 				}
 			}
@@ -853,7 +1212,7 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 		if c.Filter != nil && len(request.Scope.SourceNamespaces) > 0 {
 			for j, ns := range c.Filter.SourceNamespaces {
 				if !slices.Contains(request.Scope.SourceNamespaces, ns) {
-					issues = append(issues, Issue{Code: CodeFilterOutsideScope, Path: fmt.Sprintf("%s/filter/source_namespaces/%d", path, j),
+					issues = append(issues, Issue{Code: CodeFilterOutsideScope, Path: path("/filter/source_namespaces/" + strconv.Itoa(j)),
 						Message: fmt.Sprintf("Source Namespace %q is outside the search's scope %v; a filter narrows the scope, never widens it", ns, request.Scope.SourceNamespaces)})
 				}
 			}
@@ -862,33 +1221,79 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 	return issues
 }
 
-func rankingIssues(hits []RankedHit, request SearchRequest) []Issue {
+// rankingIssues checks a ranking against the candidates served so far.
+// index, when set, is the session's index of request.Served; otherwise one is
+// built for this call.
+func rankingIssues(hits []RankedHit, request SearchRequest, index map[string]servedRef) []Issue {
 	var issues []Issue
 	if len(hits) > request.Limit {
 		issues = append(issues, Issue{Code: CodeTooManyHits, Path: "/ranking/hits",
 			Message: fmt.Sprintf("%d hits; the search asks for at most %d (limit)", len(hits), request.Limit)})
 	}
-	served := map[string]bool{}
-	for _, s := range request.Served {
-		for _, c := range s.Candidates {
-			served[c.SegmentID] = true
-		}
+	if index == nil {
+		index = buildServedIndex(request.Served)
 	}
-	seen := map[string]int{}
+	// A ranking holds at most 50 hits, so duplicates are found by a scan of
+	// the earlier hits; a larger slice is indexed instead.
+	var seen map[string]int
+	if len(hits) > maxRankedHits {
+		seen = make(map[string]int, len(hits))
+	}
 	for i, h := range hits {
-		path := fmt.Sprintf("/ranking/hits/%d/segment_id", i)
-		if first, dup := seen[h.SegmentID]; dup {
-			issues = append(issues, Issue{Code: CodeDuplicateHit, Path: path,
+		first, dup := -1, false
+		if seen != nil {
+			first, dup = seen[h.SegmentID]
+		} else {
+			for j := range i {
+				if hits[j].SegmentID == h.SegmentID {
+					first, dup = j, true
+					break
+				}
+			}
+		}
+		if dup {
+			issues = append(issues, Issue{Code: CodeDuplicateHit, Path: rankedHitPath(i),
 				Message: fmt.Sprintf("segment %q repeats /ranking/hits/%d; rank each segment once", h.SegmentID, first)})
 			continue
 		}
-		seen[h.SegmentID] = i
-		if !served[h.SegmentID] {
-			issues = append(issues, Issue{Code: CodeUnservedCandidate, Path: path,
+		if seen != nil {
+			seen[h.SegmentID] = i
+		}
+		if _, served := index[h.SegmentID]; !served {
+			issues = append(issues, Issue{Code: CodeUnservedCandidate, Path: rankedHitPath(i),
 				Message: fmt.Sprintf("segment %q was never served in this search; a ranking holds only candidates the core served, which it has authorized", h.SegmentID)})
 		}
 	}
 	return issues
+}
+
+func rankedHitPath(i int) string {
+	return "/ranking/hits/" + strconv.Itoa(i) + "/segment_id"
+}
+
+// servedRef locates a served candidate: request.Served[r].Candidates[c].
+type servedRef struct{ r, c int }
+
+// buildServedIndex indexes every served segment at its first occurrence.
+func buildServedIndex(served []ServedRequest) map[string]servedRef {
+	n := 0
+	for _, r := range served {
+		n += len(r.Candidates)
+	}
+	index := make(map[string]servedRef, n)
+	indexServed(index, served, 0)
+	return index
+}
+
+// indexServed adds served[from:] to index, keeping first occurrences.
+func indexServed(index map[string]servedRef, served []ServedRequest, from int) {
+	for r := from; r < len(served); r++ {
+		for c, cand := range served[r].Candidates {
+			if _, ok := index[cand.SegmentID]; !ok {
+				index[cand.SegmentID] = servedRef{r, c}
+			}
+		}
+	}
 }
 
 // DecodeSearch decodes a search answer.
@@ -906,6 +1311,9 @@ type RetrievalSession struct {
 	request SearchRequest
 	usage   SearchUsage
 	cost    SearchCost
+	// served indexes request.Served by segment id; built on first use and
+	// extended by Serve. Served candidates are immutable once recorded.
+	served map[string]servedRef
 }
 
 // NewRetrievalSession starts a search at round 1 from its first request.
@@ -928,12 +1336,9 @@ func (s *RetrievalSession) Request() SearchRequest { return s.request }
 
 // Judge checks the current round's 200 answer and records its usage.
 func (s *RetrievalSession) Judge(raw []byte) (SearchAnswer, []Issue) {
-	if issues := CheckSearchOutput(raw, s.request, s.m); len(issues) > 0 {
+	answer, issues := judgeSearchOutput(raw, s.request, s.m, s)
+	if len(issues) > 0 {
 		return SearchAnswer{}, issues
-	}
-	answer, err := DecodeSearch(raw)
-	if err != nil {
-		return SearchAnswer{}, []Issue{{Code: CodeSchema, Message: err.Error()}}
 	}
 	if answer.Usage != nil {
 		s.usage.PaidCalls += answer.Usage.PaidCalls
@@ -947,6 +1352,7 @@ func (s *RetrievalSession) Judge(raw []byte) (SearchAnswer, []Issue) {
 // order, and moves to the next round under a new invocation id.
 func (s *RetrievalSession) Serve(invocationID string, requests []CandidateRequest, candidates [][]Candidate) {
 	served := slices.Clone(s.request.Served)
+	from := len(served)
 	for i, r := range requests {
 		c := candidates[i]
 		if c == nil {
@@ -961,6 +1367,9 @@ func (s *RetrievalSession) Serve(invocationID string, requests []CandidateReques
 		})
 	}
 	s.request.Served = served
+	if s.served != nil {
+		indexServed(s.served, served, from)
+	}
 	s.request.Round++
 	s.request.InvocationID = invocationID
 }
@@ -973,14 +1382,19 @@ func (s *RetrievalSession) Usage() SearchUsage { return s.usage }
 
 // Served returns a served candidate by segment id.
 func (s *RetrievalSession) Served(segmentID string) (Candidate, bool) {
-	for _, r := range s.request.Served {
-		for _, c := range r.Candidates {
-			if c.SegmentID == segmentID {
-				return c, true
-			}
-		}
+	ref, ok := s.servedIndex()[segmentID]
+	if !ok {
+		return Candidate{}, false
 	}
-	return Candidate{}, false
+	return s.request.Served[ref.r].Candidates[ref.c], true
+}
+
+// servedIndex returns the index of every served segment, building it once.
+func (s *RetrievalSession) servedIndex() map[string]servedRef {
+	if s.served == nil {
+		s.served = buildServedIndex(s.request.Served)
+	}
+	return s.served
 }
 
 // Budget reports a declared spend over the profile's max_cost_cents.

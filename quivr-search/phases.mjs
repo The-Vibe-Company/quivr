@@ -31,6 +31,9 @@ function splitUnquoted(input, delimiter) {
   return parts;
 }
 
+/** Split a quote-free input on `delimiter`: no quoted delimiter or escape can occur. */
+const splitPlain = (input, delimiter) => input.split(delimiter);
+
 /** Decode a token or quoted-string parameter value, returning null when malformed. */
 function parseParamValue(raw) {
   const value = raw.trim();
@@ -59,8 +62,10 @@ function parseParamValue(raw) {
 /** `routing;dur=1.5, encode;dur=4` as a null-prototype map { routing: 1.5, encode: 4 }. */
 export function parseServerTiming(header) {
   const phases = Object.create(null);
-  for (const metric of splitUnquoted(String(header || ""), ",")) {
-    const [rawName, ...params] = splitUnquoted(metric, ";");
+  const text = String(header || "");
+  const split = text.includes('"') ? splitUnquoted : splitPlain;
+  for (const metric of split(text, ",")) {
+    const [rawName, ...params] = split(metric, ";");
     const name = rawName.trim();
     if (!name) continue;
     let durRaw;
@@ -86,25 +91,53 @@ export function parseServerTiming(header) {
 /** Nearest-rank percentile of a sorted list. */
 const percentile = (sorted, p) => sorted[Math.ceil(p * sorted.length) - 1];
 
+const copySummary = (summary) => ({
+  searches: summary.searches,
+  phases: summary.phases.map((phase) => ({ ...phase })),
+});
+
 /** The last `size` searches, each phase's p50 and p95 over them. */
 export function createPhaseWindow(size = WINDOW) {
-  const searches = [];
+  const capacity = Math.max(0, Math.floor(size));
+  const searches = capacity > 0 ? new Array(capacity) : [];
+  let start = 0;
+  let count = 0;
+  let revision = 0;
+  let cachedRevision = -1;
+  let cachedSummary;
   return {
     record(header) {
       const phases = parseServerTiming(header);
-      if (!Object.keys(phases).length) return;
-      searches.push(phases);
-      if (searches.length > size) searches.shift();
+      if (!Object.keys(phases).length || capacity === 0) return;
+      if (count < capacity) {
+        searches[(start + count) % capacity] = phases;
+        count++;
+      } else {
+        searches[start] = phases;
+        start = (start + 1) % capacity;
+      }
+      revision++;
     },
     summary() {
-      const names = [...new Set(searches.flatMap((s) => Object.keys(s)))];
-      return {
-        searches: searches.length,
+      if (cachedRevision === revision) return copySummary(cachedSummary);
+      const names = [];
+      const seen = new Set();
+      const values = new Map();
+      for (let offset = 0; offset < count; offset++) {
+        const search = searches[(start + offset) % capacity];
+        for (const name of Object.keys(search)) {
+          if (!seen.has(name)) {
+            seen.add(name);
+            names.push(name);
+            values.set(name, []);
+          }
+          values.get(name).push(search[name]);
+        }
+      }
+      cachedSummary = {
+        searches: count,
         phases: names.map((name) => {
-          const sorted = searches
-            .map((s) => s[name])
-            .filter((ms) => ms !== undefined)
-            .sort((a, b) => a - b);
+          const sorted = values.get(name).sort((a, b) => a - b);
           return {
             phase: name,
             p50_ms: percentile(sorted, 0.5),
@@ -112,6 +145,8 @@ export function createPhaseWindow(size = WINDOW) {
           };
         }),
       };
+      cachedRevision = revision;
+      return copySummary(cachedSummary);
     },
   };
 }

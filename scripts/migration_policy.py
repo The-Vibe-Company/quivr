@@ -16,6 +16,47 @@ EXPANSION = re.compile(r'^-- quivr:expand ([0-9]{8}T[0-9]{4}Z_[a-z0-9_]+\.sql)$'
 INVENTORY = 'migrations/legacy.json'
 CONTRACT_DDL = {'CreateStmt', 'CreateSeqStmt', 'CreateEnumStmt', 'IndexStmt',
                 'AlterTableStmt', 'AlterSeqStmt', 'AlterEnumStmt', 'DropStmt', 'RenameStmt', 'CommentStmt'}
+_PARSE_CACHE = {}
+
+
+def _parse(sql):
+    """Parse each distinct SQL text once, including cached syntax failures."""
+    cached = _PARSE_CACHE.get(sql)
+    if cached is None:
+        try:
+            parsed = parse_sql(sql)
+        except Error as error:
+            _PARSE_CACHE[sql] = (False, error)
+            raise
+        _PARSE_CACHE[sql] = (True, parsed)
+        return parsed
+    ok, value = cached
+    if not ok:
+        raise value
+    return value
+
+
+def _git_blobs(root, specs):
+    """Read many git objects through one ``git cat-file --batch`` subprocess."""
+    if not specs:
+        return {}
+    result = subprocess.run(['git', 'cat-file', '--batch'], cwd=root,
+                            input=''.join(spec + '\n' for spec in specs).encode(),
+                            capture_output=True, check=True)
+    data = result.stdout
+    blobs = {}
+    offset = 0
+    for spec in specs:
+        end = data.index(b'\n', offset)
+        header = data[offset:end].split(b' ')
+        offset = end + 1
+        if len(header) == 2 and header[1] == b'missing':
+            blobs[spec] = None
+            continue
+        size = int(header[2])
+        blobs[spec] = data[offset:offset + size]
+        offset += size + 1
+    return blobs
 
 
 def nodes(value):
@@ -71,7 +112,7 @@ def foreign_key_history(sql, known, is_contract=False, is_legacy=False):
     """
     known = set(known)
     try:
-        for raw in parse_sql(sql):
+        for raw in _parse(sql):
             stmt = raw.stmt()
             kind = stmt['@']
             if kind == 'CreateStmt':
@@ -151,7 +192,7 @@ def index_history(sql, known):
     """
     known = set(known)
     try:
-        for raw in parse_sql(sql):
+        for raw in _parse(sql):
             stmt = raw.stmt()
             kind = stmt['@']
             if kind == 'IndexStmt':
@@ -183,7 +224,7 @@ def expand_risks(sql, nonunique_indexes=frozenset(), foreign_keys=frozenset()):
     nonunique_indexes = set(nonunique_indexes)
     foreign_keys = set(foreign_keys)
     risks = []
-    for raw in parse_sql(sql):
+    for raw in _parse(sql):
         stmt = raw.stmt()
         kind = stmt['@']
         risks.extend(runner_risks(stmt))
@@ -278,7 +319,7 @@ def policy_errors(sql, previous, nonunique_indexes=frozenset(), foreign_keys=fro
     if CONTRACT in markers and not contract:
         errors.append('contract tag must be the first line')
     try:
-        statements = parse_sql(sql)
+        statements = _parse(sql)
         if not statements:
             errors.append('migration has no SQL statements')
         # Transaction control defeats the runner's atomicity/advisory lock;
@@ -309,9 +350,12 @@ def policy_errors(sql, previous, nonunique_indexes=frozenset(), foreign_keys=fro
 def check(root, base, previous):
     inventory = json.loads((root / INVENTORY).read_text())
     found = []
+    names = sorted(previous)
+    specs = [f'{base}:{INVENTORY}'] + [f'{base}:migrations/{name}' for name in names]
+    blobs = _git_blobs(root, specs)
     # The exception inventory itself is immutable once on main: no new bypasses.
-    original = subprocess.run(['git', 'show', f'{base}:{INVENTORY}'], cwd=root, capture_output=True, text=True)
-    if original.returncode == 0 and json.loads(original.stdout) != inventory:
+    original = blobs[f'{base}:{INVENTORY}']
+    if original is not None and json.loads(original.decode('utf-8')) != inventory:
         found.append(INVENTORY+': historical classification is frozen')
     for name, entry in inventory.items():
         path = root / 'migrations' / name
@@ -322,9 +366,11 @@ def check(root, base, previous):
     expansions = set()
     base_indexes = set()
     base_fkeys = set()
-    for name in sorted(previous):
-        old = subprocess.run(['git', 'show', f'{base}:migrations/{name}'], cwd=root, capture_output=True, check=True)
-        sql = old.stdout.decode('utf-8')
+    for name in names:
+        old = blobs[f'{base}:migrations/{name}']
+        if old is None:
+            raise subprocess.CalledProcessError(1, ['git', 'show', f'{base}:migrations/{name}'])
+        sql = old.decode('utf-8')
         try:
             if sql.split('\n')[0].removesuffix('\r') != CONTRACT and not expand_risks(sql, base_indexes, base_fkeys):
                 expansions.add(name)
@@ -347,8 +393,10 @@ def check(root, base, previous):
         found.extend(path.name+': '+error for error in policy_errors(sql, expansions, known_indexes, known_fkeys))
         # Merged post-policy migrations are frozen too.
         if path.name in previous:
-            old = subprocess.run(['git', 'show', f'{base}:migrations/{path.name}'], cwd=root, capture_output=True, check=True)
-            if old.stdout != path.read_bytes():
+            old = blobs[f'{base}:migrations/{path.name}']
+            if old is None:
+                raise subprocess.CalledProcessError(1, ['git', 'show', f'{base}:migrations/{path.name}'])
+            if old != path.read_bytes():
                 found.append(path.name+': merged migration is frozen')
         # Optional contracts cannot prove an index or constraint exists in an expansion.
         is_contract = sql.split('\n')[0].removesuffix('\r') == CONTRACT

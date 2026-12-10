@@ -146,37 +146,39 @@ export const titleOf = (
     : doc.record_key);
 
 const decimal = (value: number) => value.toFixed(1).replace(".", ",");
-// French keeps a number and its unit on one line.
-const nb = (text: string) => text.replace(/ (ms|s|min|h)\b/g, "\u00a0$1");
 
 /** Precise: "12 ms", "1,84 s", "42,1 s", "3 min 05 s", "2 h 10 min" */
-export const duration = (ms: number) => nb(precise(ms));
+export const duration = (ms: number) => precise(ms);
 function precise(ms: number) {
-  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 1000) return `${Math.round(ms)}\u00a0ms`;
   const s = ms / 1000;
-  if (s < 10) return `${s.toFixed(2).replace(".", ",")} s`;
-  if (s < 60) return `${decimal(s)} s`;
+  if (s < 10) return `${s.toFixed(2).replace(".", ",")}\u00a0s`;
+  if (s < 60) return `${decimal(s)}\u00a0s`;
   const m = Math.floor(s / 60);
   if (m < 60)
-    return `${m} min ${String(Math.floor(s % 60)).padStart(2, "0")} s`;
-  return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`;
+    return `${m}\u00a0min ${String(Math.floor(s % 60)).padStart(2, "0")}\u00a0s`;
+  return `${Math.floor(m / 60)}\u00a0h ${String(m % 60).padStart(2, "0")}\u00a0min`;
 }
 
 /** Compact, for a cell: "640 ms", "1,8 s", "42 s", "3 min", "2 h" */
-export const short = (ms: number) => nb(compact(ms));
+export const short = (ms: number) => compact(ms);
 function compact(ms: number) {
-  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 1000) return `${Math.round(ms)}\u00a0ms`;
   const s = ms / 1000;
-  if (s < 10) return `${decimal(s)} s`;
-  if (s < 60) return `${Math.round(s)} s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  return `${Math.floor(s / 3600)} h`;
+  if (s < 10) return `${decimal(s)}\u00a0s`;
+  if (s < 60) return `${Math.round(s)}\u00a0s`;
+  if (s < 3600) return `${Math.floor(s / 60)}\u00a0min`;
+  return `${Math.floor(s / 3600)}\u00a0h`;
 }
 
 export const acceptedAt = (row: AdminDocument) => row.steps.accepted_at || "";
-const newestFirst = (a: AdminDocument, b: AdminDocument) =>
-  acceptedAt(b).localeCompare(acceptedAt(a)) ||
-  b.version_id.localeCompare(a.version_id);
+const newestFirst = (a: AdminDocument, b: AdminDocument) => {
+  const aAt = acceptedAt(a);
+  const bAt = acceptedAt(b);
+  if (aAt !== bAt) return aAt < bAt ? 1 : -1;
+  if (a.version_id === b.version_id) return 0;
+  return a.version_id < b.version_id ? 1 : -1;
+};
 
 const LIVE = 50;
 const FRESH_MS = 2000;
@@ -210,6 +212,8 @@ export function useAdminStream(onUnauthorized: () => void) {
   const arrivals = useRef<number[]>([]);
   const unannounced = useRef(0);
   const announcedAt = useRef(0);
+  const freshDeadlines = useRef(new Map<string, number>());
+  const freshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -220,10 +224,51 @@ export function useAdminStream(onUnauthorized: () => void) {
     // A key without observability:read will not gain it by retrying.
     let refused = false;
     let failed = false;
+    // The first open follows the snapshot this effect already asked for; a
+    // later one means the stream reconnected and the snapshot may be stale.
+    let hadDisconnect = false;
     const commit = (next: AdminRow[]) => {
       rowsRef.current = next;
       setRows(next);
     };
+    // One timer serves every fresh row, firing at the earliest deadline.
+    const expireFresh = () => {
+      const now = Date.now();
+      const expired: string[] = [];
+      let next = Infinity;
+      for (const [id, deadline] of freshDeadlines.current) {
+        if (deadline <= now) expired.push(id);
+        else next = Math.min(next, deadline);
+      }
+      if (expired.length) {
+        for (const id of expired) freshDeadlines.current.delete(id);
+        setFresh((current) => {
+          const remaining = new Set(current);
+          for (const id of expired) remaining.delete(id);
+          return remaining;
+        });
+      }
+      freshTimer.current = undefined;
+      if (next < Infinity)
+        freshTimer.current = setTimeout(
+          expireFresh,
+          Math.max(0, next - Date.now()),
+        );
+    };
+    const scheduleFresh = () => {
+      clearTimeout(freshTimer.current);
+      freshTimer.current = undefined;
+      let due = Infinity;
+      for (const deadline of freshDeadlines.current.values())
+        due = Math.min(due, deadline);
+      if (due < Infinity)
+        freshTimer.current = setTimeout(
+          expireFresh,
+          Math.max(0, due - Date.now()),
+        );
+    };
+    // A manual reload replaces this effect; deadlines already waiting stay.
+    scheduleFresh();
     const load = () => {
       const ticket = ++loads;
       return fetchAdmin(controller.signal)
@@ -283,10 +328,13 @@ export function useAdminStream(onUnauthorized: () => void) {
     void load();
     source.onopen = () => {
       setConnected(true);
+      if (!hadDisconnect) return;
+      hadDisconnect = false;
       void load();
     };
     source.onerror = () => {
       if (refused) return;
+      hadDisconnect = true;
       setConnected(false);
       if (source.readyState === EventSource.CLOSED) {
         void load();
@@ -333,16 +381,10 @@ export function useAdminStream(onUnauthorized: () => void) {
       );
       if (crowded) return;
       const newIds = added.map((r) => r.version_id);
+      const expiresAt = now + FRESH_MS;
+      for (const id of newIds) freshDeadlines.current.set(id, expiresAt);
       setFresh((current) => new Set([...current, ...newIds]));
-      setTimeout(
-        () =>
-          setFresh((current) => {
-            const next = new Set(current);
-            newIds.forEach((id) => next.delete(id));
-            return next;
-          }),
-        FRESH_MS,
-      );
+      scheduleFresh();
     });
     return () => {
       source.close();
@@ -350,6 +392,7 @@ export function useAdminStream(onUnauthorized: () => void) {
       clearTimeout(retry);
       clearTimeout(calm);
       clearTimeout(announce);
+      clearTimeout(freshTimer.current);
     };
   }, [attempt, onUnauthorized]);
 
