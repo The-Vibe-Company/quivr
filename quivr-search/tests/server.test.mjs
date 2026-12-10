@@ -234,6 +234,77 @@ test("search relays the chosen profile and shares profile reads until core refus
   });
 });
 
+test("the Explorer relays search phases without hashing a dynamic search answer", async (t) => {
+  const seen = [];
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push({ method: req.method, url: req.url, body: Buffer.concat(chunks).toString("utf8") });
+    const json = (status, data, headers = {}) => {
+      res.writeHead(status, { "Content-Type": "application/json", ...headers });
+      res.end(JSON.stringify(data));
+    };
+    const url = new URL(req.url, "http://core");
+    if (url.pathname === "/v0/corpora/demo")
+      return json(200, { corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } });
+    if (url.pathname === "/v0/search" && req.method === "POST") {
+      return json(
+        200,
+        {
+          items: [{
+            record_id: "rec_1",
+            version_id: "v1",
+            rank: 1,
+            source: { corpus_id: "demo", namespace: "web-demo", record_key: "rec_1" },
+            common_metadata: {},
+            title: "Harbor",
+            text: "The harbor at dawn.",
+          }],
+        },
+        { "Server-Timing": "routing;dur=2.5, encode;dur=7" },
+      );
+    }
+    return json(200, { items: [] });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+  const base = await startDemo(t, upstream.address().port);
+
+  const found = await fetch(base + "/demo/explore?corpora=demo&q=harbor");
+  assert.equal(found.status, 200);
+  assert.deepEqual((await found.json()).items.map((item) => item.record_id), ["rec_1"]);
+  // The engine's phases are relayed before the facade's own core time.
+  assert.match(
+    found.headers.get("server-timing"),
+    /^routing;dur=2\.5, encode;dur=7, core;dur=[\d.]+;desc="\d+ calls?"$/,
+  );
+  // A query answer changes with the corpus, so it carries no SHA-256 ETag.
+  assert.equal(found.headers.get("etag"), null);
+  assert.equal(found.headers.get("cache-control"), "private, no-cache");
+
+  // A browse page still has a stable answer to revalidate.
+  const browse = await fetch(base + "/demo/explore?corpora=demo");
+  assert.equal(browse.status, 200);
+  assert.match(browse.headers.get("etag"), /^W\/"[^"]+"$/);
+
+  const phases = await fetch(base + "/demo/admin/search-phases");
+  assert.deepEqual(await phases.json(), {
+    searches: 1,
+    phases: [
+      { phase: "routing", p50_ms: 2.5, p95_ms: 2.5 },
+      { phase: "encode", p50_ms: 7, p95_ms: 7 },
+    ],
+  });
+  // The search reached the engine once, unchanged apart from the Explorer's limits.
+  const searches = seen.filter((call) => call.method === "POST" && new URL(call.url, "http://core").pathname === "/v0/search");
+  assert.equal(searches.length, 1);
+  assert.deepEqual(JSON.parse(searches[0].body).corpus_ids, ["demo"]);
+});
+
 test("closing a search request aborts the engine request", { timeout: 5000 }, async (t) => {
   const { promise: arrived, resolve: markArrived } = Promise.withResolvers();
   const { promise: disconnected, resolve: markDisconnected } = Promise.withResolvers();

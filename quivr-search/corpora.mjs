@@ -65,12 +65,14 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
   }
   function forget(id) {
     if (demo !== id) return;
+    // The configured corpora may be gone too: they are looked up again.
+    const dropped = [id, ...found.filter((other) => other !== id)];
     demo = undefined;
     checked = undefined;
-    // The configured corpora may be gone too: they are looked up again.
-    if (expiresAt !== undefined) expiresAt = 0;
+    found = [];
+    expiresAt = undefined;
     lookup = undefined;
-    onDropped([id]);
+    onDropped(dropped);
   }
 
   return {
@@ -88,32 +90,48 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
       checked = { at: Date.now() };
       return demo;
     },
-    /** The demo corpus first, then the configured ones; fresh looks the names up again. */
+    /** Every corpus known readable right now, never waiting on a refresh. */
+    readableCached() {
+      if (!demo) return [];
+      return [demo, ...found.filter((other) => other !== demo)];
+    },
+    /**
+     * The demo corpus first, then the configured ones. The first read waits
+     * for the names; once resolved, an expired list is served while one lookup
+     * refreshes it. `fresh` waits for that lookup and reports its failure.
+     */
     async readable({ fresh = false } = {}) {
       const id = await this.ready();
       if (!entries.length) return [id];
-      if (fresh || expiresAt === undefined || Date.now() >= expiresAt) {
+      const resolved = expiresAt !== undefined;
+      if (fresh || !resolved) {
         try {
           await refresh();
         } catch (error) {
-          if (expiresAt === undefined) throw error;
-          if (Date.now() >= expiresAt) replace([]);
+          if (!resolved) throw error;
+          if (fresh && Date.now() >= expiresAt) replace([]);
         }
+      } else if (Date.now() >= expiresAt) {
+        // Serve the known list while one lookup refreshes it.
+        void refresh().catch(() => {});
       }
       if (demo !== id) return this.readable();
       return [id, ...found.filter((other) => other !== id)];
     },
-    /** Refresh during the last five seconds of freshness, then wait at expiry. */
+    /**
+     * Check the demo corpus exists. Once it is known, an ordinary read serves
+     * it while a stale check refreshes in the background; `fresh` waits.
+     */
     confirm({ fresh = false } = {}) {
       const id = demo;
       if (!id) return Promise.resolve(true);
       const now = Date.now();
-      const check = checked;
+      const check = checked ?? (checked = { at: now - REFRESH_MS });
       const age = now - check.at;
       const unavailable = () => failure(503, "La démo se prépare. Réessayez dans un instant.");
       if (!fresh && age < REFRESH_MS) return Promise.resolve(true);
-      if (!fresh && !check.promise && now < check.retryAt)
-        return age >= CHECK_MS ? Promise.reject(unavailable()) : Promise.resolve(true);
+      if (!fresh && !check.promise && check.retryAt !== undefined && now < check.retryAt)
+        return Promise.resolve(true);
       check.promise ??= Promise.resolve()
         .then(() => upstream(`/v0/corpora/${encodeURIComponent(id)}`))
         .catch(() => null)
@@ -132,7 +150,11 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
           return null;
         })
         .finally(() => { check.promise = undefined; });
-      if (!fresh && age < CHECK_MS) return Promise.resolve(true);
+      if (!fresh) {
+        // A stale corpus is good enough for this request: refresh in the background.
+        void check.promise.catch(() => {});
+        return Promise.resolve(true);
+      }
       return check.promise.then((there) => {
         if (there === null && age >= CHECK_MS) throw unavailable();
         return there ?? true;
