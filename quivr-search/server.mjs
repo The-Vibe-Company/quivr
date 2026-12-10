@@ -1309,10 +1309,10 @@ async function send(res, status, data, headers = {}, options = {}) {
   if (status === 413) head.Connection ??= "close";
   const spent = coreTime.getStore();
   // The engine's phases, when it sent any, then the facade's own core time.
-  if (spent?.calls)
+  if (spent && (spent.calls || options.reportCoreTiming))
     head["Server-Timing"] = [
       headers["Server-Timing"],
-      `core;dur=${spent.ms.toFixed(1)};desc="${spent.calls} call${spent.calls > 1 ? "s" : ""}"`,
+      `core;dur=${spent.ms.toFixed(1)};desc="${spent.calls} call${spent.calls === 1 ? "" : "s"}"`,
     ]
       .filter(Boolean)
       .join(", ");
@@ -1895,7 +1895,8 @@ async function handle(req, res) {
         await seedRecordCorpora(page.items);
         // Relay the engine's phases as the direct search route does, and keep
         // them for the Admin tab's per-phase numbers. Skip recording stale
-        // Server-Timing on BFF searchCache hits.
+        // engine phases on BFF searchCache hits. Report this request's core
+        // time even when the cache avoided every core call.
         const timing = !page[FROM_SEARCH_CACHE] && page.timing && Object.keys(page.timing).length
           ? Object.entries(page.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
           : "";
@@ -1906,7 +1907,7 @@ async function handle(req, res) {
           200,
           page,
           timing ? { "Server-Timing": timing } : {},
-          { etag: !searching },
+          { etag: !searching, reportCoreTiming: searching },
         );
         return;
       }

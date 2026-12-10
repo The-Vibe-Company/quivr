@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
-import { evaluateSearchLatency, facetFailures } from "./demo-canary-evaluation.mjs";
+import { evaluateFacetSnapshot, evaluateSearchLatency } from "./demo-canary-evaluation.mjs";
 
 const FACETS_PATH = "/demo/explore/facets";
 const SEARCH_PATH = "/demo/explore";
@@ -72,7 +72,9 @@ async function runCanary(report) {
     fields: "metadata.language,metadata.subjects,metadata.country",
     accuracy: "fast",
   }, { cold: true });
-  report.failures.push(...facetFailures(facets));
+  const snapshot = evaluateFacetSnapshot(facets, Date.now());
+  report.failures.push(...snapshot.failures);
+  report.measurements.push(...snapshot.measurements);
 
   const cold = [];
   const warm = [];
@@ -85,7 +87,10 @@ async function runCanary(report) {
       if (!Array.isArray(sample.data?.items)) {
         throw new Error(`${SEARCH_PATH}: expected items[] in the ${phase} search response.`);
       }
-      samples.push(sample.latency);
+      samples.push({
+        clientMs: sample.latency,
+        serverTiming: sample.headers.get("Server-Timing"),
+      });
     }
   }
 
