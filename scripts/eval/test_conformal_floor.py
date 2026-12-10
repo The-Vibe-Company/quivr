@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import math
 import pathlib
 import random
 import tempfile
@@ -68,6 +69,196 @@ SCORE_SCALE_CHANGED = {
 PINNED_PIPELINE = cf.PipelineSpec.from_dict({**BASE_PIPELINE.to_canonical_dict(), **SCORE_SCALE})
 
 
+def _reference_binomial_cdf(k: int, n: int, p: float) -> float:
+    """Pre-optimization implementation, kept as an independent parity oracle."""
+    if type(n) is not int or n < 0:
+        raise ValueError(f'n must be a non-negative integer; got {n!r}')
+    if type(k) is not int:
+        raise ValueError(f'k must be an integer; got {k!r}')
+    if not cf._is_finite_number(p) or not (0.0 <= float(p) <= 1.0):
+        raise ValueError(f'p must be in [0, 1]; got {p!r}')
+    if k < 0:
+        return 0.0
+    if k >= n:
+        return 1.0
+    p = float(p)
+    if p == 0.0:
+        return 1.0
+    if p == 1.0:
+        return 0.0
+
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    lg_n1 = math.lgamma(n + 1)
+    log_terms = [
+        lg_n1 - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * log_p + (n - j) * log_q
+        for j in range(k + 1)
+    ]
+    max_log = max(log_terms)
+    total = math.exp(max_log) * sum(math.exp(lt - max_log) for lt in log_terms)
+    return min(1.0, max(0.0, total))
+
+
+def _reference_clopper_pearson_upper(k: int, n: int, delta: float) -> float:
+    """Pre-optimization bisection against the reference binomial CDF."""
+    delta = cf._validate_delta(delta)
+    if type(n) is not int or n < 0:
+        raise ValueError(f'n must be a non-negative integer; got {n!r}')
+    if type(k) is not int or not (0 <= k <= n):
+        raise ValueError(f'k must be an integer in [0, n]; got k={k!r}, n={n!r}')
+    if n == 0 or k == n:
+        return 1.0
+    if k == 0:
+        return 1.0 - (delta ** (1.0 / n))
+    lo = k / n
+    hi = 1.0
+    for _ in range(70):
+        mid = 0.5 * (lo + hi)
+        if _reference_binomial_cdf(k, n, mid) > delta:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _reference_fit_ltt_grid(cal_records, *, alpha=cf.DEFAULT_TARGET_ALPHA, delta=cf.DEFAULT_DELTA,
+                            logit_grid=None, carz_grid=None, fwer_method=cf.DEFAULT_FWER_METHOD):
+    """Brute-force LTT grid fit, kept as an independent parity oracle."""
+    cf._validate_alpha(alpha)
+    delta = cf._validate_delta(delta)
+    no_ans_cal = [r for r in cal_records if not r.answerable]
+    ans_cal = [r for r in cal_records if r.answerable]
+    n0 = len(no_ans_cal)
+    min_n = cf.min_conformal_samples(alpha)
+    if n0 < min_n:
+        return {
+            'feasible': False,
+            'alpha': float(alpha),
+            'delta': delta,
+            'fwer_method': fwer_method,
+            'n_cal_no_answer': n0,
+            'n_cal_answerable': len(ans_cal),
+            'min_required_n': min_n,
+            'refusal_code': 'insufficient_samples',
+            'refusal_reason': (
+                f'insufficient no-answer calibration queries for LTT at alpha={alpha}: '
+                f'n={n0} < ceil(1/{alpha})-1={min_n}'
+            ),
+        }
+
+    has_carz = any(r.top1_carz is not None for r in cal_records)
+    l_grid = cf._validate_grid(
+        cf.DEFAULT_LOGIT_GRID if logit_grid is None else logit_grid,
+        low=cf.LOGIT_FLOOR_MIN, high=cf.LOGIT_FLOOR_MAX, label='logit_grid')
+    if carz_grid is None:
+        c_grid = cf._validate_grid(
+            cf.DEFAULT_CARZ_GRID if has_carz else (cf.DEFAULT_CARZ_FLOOR,),
+            low=cf.CARZ_FLOOR_MIN, high=cf.CARZ_FLOOR_MAX, label='carz_grid')
+    else:
+        c_grid = cf._validate_grid(
+            carz_grid, low=cf.CARZ_FLOOR_MIN, high=cf.CARZ_FLOOR_MAX, label='carz_grid')
+
+    candidates = []
+    for lf in l_grid:
+        for cf_floor in c_grid:
+            fp_k = sum(1 for r in no_ans_cal if cf.query_returns_items(r, lf, cf_floor))
+            fa_k = sum(1 for r in ans_cal if not cf.query_returns_items(r, lf, cf_floor))
+            p_val = _reference_binomial_cdf(fp_k, n0, float(alpha))
+            candidates.append({
+                'abstention_logit_floor': lf,
+                'abstention_carz_floor': cf_floor,
+                'cal_no_answer_fp': fp_k,
+                'cal_no_answer_fpr': fp_k / n0,
+                'cal_answerable_fa': fa_k,
+                'cal_answerable_fa_rate': (fa_k / len(ans_cal)) if ans_cal else None,
+                'binomial_p_value': p_val,
+                'clopper_pearson_ucb_marginal': _reference_clopper_pearson_upper(fp_k, n0, delta),
+            })
+
+    m = len(candidates)
+    p_values = [c['binomial_p_value'] for c in candidates]
+    rejected, eff_deltas = cf.fwer_reject(p_values, delta, method=fwer_method)
+    fwer_delta = delta if fwer_method == 'fixed_sequence' else (delta / m)
+
+    feasible_points = []
+    for cand, ok, eff_d in zip(candidates, rejected, eff_deltas):
+        cand['fwer_alpha_threshold'] = eff_d
+        cand['clopper_pearson_ucb_fwer'] = _reference_clopper_pearson_upper(
+            cand['cal_no_answer_fp'], n0, eff_d)
+        cand['certified'] = ok
+        if ok:
+            feasible_points.append(cand)
+
+    if not feasible_points:
+        min_p = min(p_values)
+        return {
+            'feasible': False,
+            'alpha': float(alpha),
+            'delta': delta,
+            'fwer_method': fwer_method,
+            'n_cal_no_answer': n0,
+            'n_cal_answerable': len(ans_cal),
+            'grid_size': m,
+            'logit_grid': list(l_grid),
+            'carz_grid': list(c_grid),
+            'min_p_value': min_p,
+            'fwer_threshold_min': delta if fwer_method == 'fixed_sequence' else (delta / m),
+            'refusal_code': 'infeasible_ltt_grid',
+            'refusal_reason': (
+                f'no (logit_floor, carz_floor) point in {m}-point grid passed '
+                f'{fwer_method} FWER control at alpha={alpha}, delta={delta} '
+                f'(min binomial p={min_p:.6g}, threshold={fwer_delta:.6g}, n_no_answer={n0})'
+            ),
+        }
+
+    def _selection_key(point):
+        fa_rate = point['cal_answerable_fa_rate']
+        return (
+            0.0 if fa_rate is None else fa_rate,
+            point['cal_no_answer_fpr'],
+            point['binomial_p_value'],
+            point['abstention_logit_floor'],
+            point['abstention_carz_floor'],
+        )
+
+    feasible_points.sort(key=_selection_key)
+    selected = feasible_points[0]
+    return {
+        'feasible': True,
+        'alpha': float(alpha),
+        'delta': delta,
+        'fwer_method': fwer_method,
+        'n_cal_no_answer': n0,
+        'n_cal_answerable': len(ans_cal),
+        'grid_size': m,
+        'feasible_count': len(feasible_points),
+        'logit_grid': list(l_grid),
+        'carz_grid': list(c_grid),
+        'selected': selected,
+        'top_feasible': feasible_points[:5],
+    }
+
+
+def _assert_parity(testcase, got, want, path='root'):
+    """Recursive result parity; floats must agree within the documented 1e-12."""
+    if isinstance(want, dict):
+        testcase.assertEqual(set(got), set(want), f'{path}: keys differ')
+        for key in want:
+            if key == 'refusal_reason':
+                continue
+            _assert_parity(testcase, got[key], want[key], f'{path}.{key}')
+    elif isinstance(want, list):
+        testcase.assertEqual(len(got), len(want), f'{path}: lengths differ')
+        for idx, (got_item, want_item) in enumerate(zip(got, want)):
+            _assert_parity(testcase, got_item, want_item, f'{path}[{idx}]')
+    elif isinstance(want, float):
+        testcase.assertIsInstance(got, float, f'{path}: expected float')
+        testcase.assertLessEqual(abs(got - want), 1e-12, f'{path}: {got!r} != {want!r}')
+    else:
+        testcase.assertEqual(got, want, path)
+
+
+
 def make_record(
     qid: str,
     *,
@@ -87,6 +278,21 @@ def make_record(
         n_returned=n_returned,
         pipeline=pipeline,
     )
+
+
+def _random_calibration(rng, n_no, n_ans, *, has_carz):
+    def record(qid, answerable):
+        return make_record(
+            qid,
+            answerable=answerable,
+            n_returned=rng.choice((0, 0, 1, 10, 50)),
+            top1_margin=None if rng.random() < 0.08 else rng.uniform(-4.0, 4.0),
+            top1_carz=rng.uniform(0.0, 8.0) if has_carz and rng.random() < 0.6 else None,
+        )
+
+    cal = [record(f'no-{i}', False) for i in range(n_no)]
+    cal.extend(record(f'ans-{i}', True) for i in range(n_ans))
+    return cal
 
 
 class SplitConformalGuaranteeTest(unittest.TestCase):
@@ -212,6 +418,114 @@ class LTTJointGridTest(unittest.TestCase):
         self.assertEqual(res['refusal_code'], 'infeasible_ltt_grid')
         self.assertIn('FWER', res['refusal_reason'])
         self.assertGreater(res['min_p_value'], res['fwer_threshold_min'])
+
+
+class MemoizedBoundsParityTest(unittest.TestCase):
+    def test_binomial_cdf_matches_reference_on_edges_and_random(self):
+        cases = [
+            (-2, 10, 0.3), (-1, 0, 0.5), (0, 0, 0.5), (0, 10, 0.0),
+            (0, 10, 1.0), (0, 50, 0.1), (5, 5, 0.3), (6, 5, 0.3),
+            (0, 1, 0.5), (1, 2, 0.0), (1, 2, 1.0), (49, 50, 0.001),
+            (1, 200, 0.999),
+        ]
+        rng = random.Random(20240610)
+        for _ in range(300):
+            n = rng.randint(0, 200)
+            cases.append((rng.randint(-2, n + 2), n, rng.choice((0.0, 1.0, rng.random()))))
+        for k, n, p in cases:
+            with self.subTest(k=k, n=n, p=p):
+                got = cf.binomial_cdf(k, n, p)
+                want = _reference_binomial_cdf(k, n, p)
+                self.assertLessEqual(abs(got - want), 1e-12, f'{got!r} != {want!r}')
+
+    def test_clopper_pearson_upper_matches_reference_on_edges_and_random(self):
+        cases = [
+            (0, 0, 0.05), (0, 1, 0.05), (1, 1, 0.1), (10, 10, 0.02),
+            (0, 50, 0.05), (1, 80, 0.01), (3, 120, 0.05), (5, 200, 0.025),
+        ]
+        rng = random.Random(424242)
+        for _ in range(120):
+            n = rng.randint(0, 200)
+            cases.append((rng.randint(0, n), n, rng.choice(
+                (0.01, 0.05, 0.1, 0.2, rng.uniform(0.001, 0.5)))))
+        for k, n, delta in cases:
+            with self.subTest(k=k, n=n, delta=delta):
+                got = cf.clopper_pearson_upper(k, n, delta)
+                want = _reference_clopper_pearson_upper(k, n, delta)
+                self.assertLessEqual(abs(got - want), 1e-12, f'{got!r} != {want!r}')
+
+    def test_bounds_still_reject_invalid_boolean_arguments(self):
+        with self.assertRaises(ValueError):
+            cf.binomial_cdf(True, 10, 0.3)
+        with self.assertRaises(ValueError):
+            cf.binomial_cdf(1, True, 0.3)
+        with self.assertRaises(ValueError):
+            cf.binomial_cdf(1, 10, True)
+        with self.assertRaises(ValueError):
+            cf.clopper_pearson_upper(True, 10, 0.05)
+        with self.assertRaises(ValueError):
+            cf.clopper_pearson_upper(1, True, 0.05)
+
+    def test_grid_return_counts_match_bruteforce_for_every_cell(self):
+        rng = random.Random(7)
+        records = [
+            make_record(
+                f'r{i}',
+                n_returned=rng.choice((0, 0, 1, 10, 50)),
+                top1_margin=None if rng.random() < 0.15 else rng.uniform(-4.0, 4.0),
+                top1_carz=None if rng.random() < 0.4 else rng.uniform(0.0, 8.0),
+            )
+            for i in range(150)
+        ]
+        l_grid = (2.0, 0.5, 0.0, -1.0, -3.0)
+        c_grid = (7.0, 4.2, 3.5)
+        counts = cf._grid_return_counts(records, l_grid, c_grid)
+        for i, lf in enumerate(l_grid):
+            for j, cf_floor in enumerate(c_grid):
+                expected = sum(1 for r in records if cf.query_returns_items(r, lf, cf_floor))
+                self.assertEqual(counts[i][j], expected, f'cell {(lf, cf_floor)}')
+
+    def test_fit_ltt_grid_matches_bruteforce_reference(self):
+        scenarios = [
+            dict(seed=1, n_no=30, n_ans=25, has_carz=True, alpha=0.1, delta=0.1,
+                 fwer_method='holm', logit_grid=(-2.0, -1.0, 0.0, 0.5, 2.0),
+                 carz_grid=(3.5, 4.2, 5.5)),
+            dict(seed=2, n_no=40, n_ans=20, has_carz=False, alpha=0.05, delta=0.1,
+                 fwer_method='bonferroni', logit_grid=(-1.0, 0.0, 1.0),
+                 carz_grid=(4.2,)),
+            dict(seed=3, n_no=4, n_ans=10, has_carz=True, alpha=0.2, delta=0.05,
+                 fwer_method='fixed_sequence', logit_grid=(-1.0, 0.0, 1.0, 2.0),
+                 carz_grid=(3.5, 6.0)),
+            dict(seed=4, n_no=8, n_ans=5, has_carz=True, alpha=0.1, delta=0.1,
+                 fwer_method='holm', logit_grid=(-1.0, 0.0, 1.0),
+                 carz_grid=(4.2, 5.0)),
+        ]
+        for scenario in scenarios:
+            with self.subTest(seed=scenario['seed']):
+                rng = random.Random(scenario['seed'])
+                cal = _random_calibration(
+                    rng, scenario['n_no'], scenario['n_ans'], has_carz=scenario['has_carz'])
+                kwargs = {key: scenario[key] for key in (
+                    'alpha', 'delta', 'fwer_method', 'logit_grid', 'carz_grid')}
+                got = cf.fit_ltt_grid(cal, **kwargs)
+                want = _reference_fit_ltt_grid(cal, **kwargs)
+                _assert_parity(self, got, want)
+
+        # A hard-infeasible grid keeps its refusal code and threshold parity.
+        infeasible = [
+            make_record(f'no-{i}', answerable=False, top1_margin=2.5, top1_carz=5.5)
+            for i in range(30)
+        ] + [
+            make_record(f'ans-{i}', answerable=True, top1_margin=3.0, top1_carz=6.0)
+            for i in range(20)
+        ]
+        kwargs = dict(alpha=0.1, delta=0.05, logit_grid=(-1.0, 0.0, 1.0, 2.0),
+                      carz_grid=(4.2, 5.0))
+        got = cf.fit_ltt_grid(infeasible, **kwargs)
+        want = _reference_fit_ltt_grid(infeasible, **kwargs)
+        self.assertFalse(got['feasible'])
+        self.assertEqual(got['refusal_code'], want['refusal_code'])
+        _assert_parity(self, got, want)
 
 
 class EdgeCasesAndRefusalsTest(unittest.TestCase):
