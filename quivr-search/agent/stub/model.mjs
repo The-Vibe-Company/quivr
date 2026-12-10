@@ -96,7 +96,7 @@ export function defaultScript({ body }) {
 
 /**
  * @param {{ key?: string, script?: typeof defaultScript, onRequest?: (request: { body: any, headers: http.IncomingHttpHeaders, url: string, closed: Promise<void> }) => void }} [options]
- * A script may return `{ reasoning?, text?, toolCalls?, usage?, hold?, fail? }` (`fail: { status, message }` refuses the request); `usage: null` omits usage,
+ * A script may return `{ reasoning?, text?, toolCalls?, usage?, hold?, fail? }` (`fail: { status, message, code?, param? }` refuses the request); `usage: null` omits usage,
  * and `hold` is a promise the reply waits for (a test uses it to keep a call open).
  */
 export function createStubModel(options = {}) {
@@ -137,7 +137,7 @@ export function createStubModel(options = {}) {
     }
     if (reply.fail) {
       // A provider that refuses the request, as a deployment that cannot call tools on this API does.
-      res.writeHead(reply.fail.status, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { message: reply.fail.message, code: "stub_refusal" } }));
+      res.writeHead(reply.fail.status, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { message: reply.fail.message, code: "code" in reply.fail ? reply.fail.code : "stub_refusal", ...("param" in reply.fail ? { param: reply.fail.param } : {}) } }));
       return;
     }
     if (res.destroyed) return;

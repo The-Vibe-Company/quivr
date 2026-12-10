@@ -27,6 +27,7 @@ import { modelFor } from "./provider.ts";
 import type { ParsedRequest } from "./request.ts";
 import { buildTools, searchQuestion } from "./tools.ts";
 import { MAX_SCOPE_REFUSALS, Turn, type Chunk } from "./turn.ts";
+import { asObject } from "./util.ts";
 import { reachableCorpora, verifyCurrent, verifyPassages, type Lookup } from "./verify.ts";
 
 /** The only text a browser gets about a failure. Never provider, engine or exception text. */
@@ -44,6 +45,22 @@ export interface TurnLog {
   /** An error's class and HTTP status, never its message: a message may echo prompts or results. */
   error_class?: string;
   error_status?: number;
+  /** The provider's own `error.code` and `error.param`, only when each is a plain identifier (see {@link providerField}). */
+  error_code?: string;
+  error_param?: string;
+  /** Where the failure was: the research loop (with its step, from 0, and whether the request offered tools) or the synthesis. */
+  error_stage?: "research" | "synthesis";
+  error_step?: number;
+  error_tools?: boolean;
+}
+
+/** A provider's `code` or `param` is logged only as a short identifier: it names a kind of refusal or a request field, never prose. */
+const PROVIDER_FIELD = /^[A-Za-z0-9_.:[\]-]{1,64}$/u;
+
+function providerField(error: unknown, field: "code" | "param"): string | undefined {
+  const value = asObject(asObject((error as { data?: unknown } | null)?.data)?.error)?.[field];
+  const text = typeof value === "number" && Number.isInteger(value) ? String(value) : value;
+  return typeof text === "string" && PROVIDER_FIELD.test(text) ? text : undefined;
 }
 
 export interface RunDeps {
@@ -158,6 +175,8 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
   const messageId = `msg_${randomUUID()}`;
   const metadata = { model: request.model, mode: request.mode } as const;
   let logged = false;
+  // Where the turn is, for the log of a failure: set as each model request is prepared, cleared once the research is over.
+  let where: Pick<TurnLog, "error_stage" | "error_step" | "error_tools"> = {};
   let usage: AgentUsage = { steps: 0, total_tokens: 0, input_tokens: 0, output_tokens: 0, usage_reported: false, tool_calls: 0 };
   const log = (outcome: TurnLog["outcome"], error?: unknown): void => {
     if (logged) return;
@@ -166,6 +185,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
       event: "agent_turn", model: request.model, mode: request.mode, outcome, steps: usage.steps, tool_calls: usage.tool_calls,
       total_tokens: usage.total_tokens, duration_ms: Math.round(now() - startedAt),
       ...(error instanceof Error ? { error_class: error.name } : {}), ...(errorStatus(error) !== undefined ? { error_status: errorStatus(error) } : {}),
+      ...(error !== undefined ? { ...(providerField(error, "code") ? { error_code: providerField(error, "code") } : {}), ...(providerField(error, "param") ? { error_param: providerField(error, "param") } : {}), ...where } : {}),
     });
   };
 
@@ -233,14 +253,17 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             if (stepNumber >= turn.budget.steps - 1 || spent || turn.counts.scopeRefused >= MAX_SCOPE_REFUSALS) {
               // The last step carries no tools: whatever the model writes ends the loop.
               if (stepNumber >= turn.budget.steps - 1 && stepNumber > 0) turn.budgetExhausted = true;
+              where = { error_stage: "research", error_step: stepNumber, error_tools: false };
               return { activeTools: [], messages: compact };
             }
+            where = { error_stage: "research", error_step: stepNumber, error_tools: true };
             return { messages: compact };
           },
         });
         await research.consumeStream({ onError: (error) => void (failure ??= error) });
         signal.throwIfAborted();
         if (failure) throw failure;
+        where = {};
         const steps = (await research.steps).map((s) => ({ usage: s.usage }));
 
         // 2. Verify.
@@ -321,6 +344,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           if (turn.lowConfidence) notes.push("le moteur a signalé low_confidence : rien de convaincant n’a été trouvé.");
           if (turn.budgetExhausted) notes.push("la recherche a atteint son budget : la réponse peut être incomplète.");
           let synthesisFailure: unknown;
+          where = { error_stage: "synthesis" };
           const result = streamText({
             model,
             system: synthesisSystem({ nonce, today }),
