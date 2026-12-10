@@ -120,6 +120,36 @@ class Repository(unittest.TestCase):
             self.assertEqual(d.load(path), {d.digest('zorblax')})
 
 
+class WorkerParity(unittest.TestCase):
+    def test_worker_paths_report_identical_findings_and_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            contents = {f'f{i:03}.txt': f'clean {i}\n' for i in range(150)}
+            contents['f010.txt'] = 'clean\nZorblax\n'
+            contents['f080.txt'] = 'Acme\nWídgets\n'
+            legacy_hash = hashlib.sha256((d.SALT + 'z rblax').encode()).hexdigest()
+            contents['f140.txt'] = 'Zörblax\n'
+            for name, text in contents.items():
+                (root / name).write_text(text)
+            hashes = TERMS | {legacy_hash}
+            single = d.scan(root, hashes, workers=1)
+            multi = d.scan(root, hashes, workers=4)
+        self.assertEqual(single, multi)
+        self.assertEqual(
+            [(path.name, line, term) for path, line, term in multi],
+            [('f010.txt', 2, 'zorblax'), ('f080.txt', 2, 'acme widgets'),
+             ('f140.txt', 1, 'zorblax'), ('f140.txt', 1, 'z rblax')],
+        )
+
+    def test_malformed_hashes_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            (root / 'file.txt').write_text('Zorblax\n')
+            self.assertEqual(d.scan(root, {'not-hex', 'abc'}), [])
+
+
 class Command(unittest.TestCase):
     def test_stdin_mode_reports_and_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

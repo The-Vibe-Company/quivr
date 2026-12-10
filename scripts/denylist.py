@@ -194,27 +194,52 @@ def _collect_candidates(batch):
                 collect_variants(text)
         snapshots.append((rel, text))
 
-    # Candidates contain only ASCII words and spaces. One payload keeps
-    # transfer costs low when tokenization runs in worker processes.
-    return '\n'.join(candidates).encode('ascii'), snapshots
+    return candidates, snapshots
 
 
-def _scan_batches(results, hashes):
-    seen_clean = set()
+def _hashes_bytes(hashes):
+    parsed = set()
+    for value in hashes:
+        try:
+            parsed.add(bytes.fromhex(value))
+        except (TypeError, ValueError):
+            continue
+    return frozenset(parsed)
+
+
+_WORKER_HASHES = frozenset()
+_WORKER_SEEN_CLEAN = set()
+_WORKER_SHA256 = hashlib.sha256(_SALT_BYTES)
+
+
+def _init_worker(hashes):
+    global _WORKER_HASHES, _WORKER_SEEN_CLEAN, _WORKER_SHA256
+    _WORKER_HASHES = _hashes_bytes(hashes)
+    _WORKER_SEEN_CLEAN = set()
+    _WORKER_SHA256 = hashlib.sha256(_SALT_BYTES)
+
+
+def _is_denied_candidate(term):
+    candidate = _WORKER_SHA256.copy()
+    candidate.update(term.encode('ascii'))
+    return candidate.digest() in _WORKER_HASHES
+
+
+def _scan_batch(batch):
+    candidates, snapshots = _collect_candidates(batch)
+    unchecked = candidates - _WORKER_SEEN_CLEAN
+    denied = {term for term in unchecked if _is_denied_candidate(term)}
+    _WORKER_SEEN_CLEAN.update(unchecked - denied)
+    if not denied:
+        return []
+    is_denied = denied.__contains__
     found = []
-    for payload, snapshots in results:
-        unchecked = set(payload.splitlines()) - seen_clean
-        denied = {term for term in unchecked
-                  if hashlib.sha256(_SALT_BYTES + term).hexdigest() in hashes}
-        seen_clean.update(unchecked - denied)
-        if denied:
-            is_denied = {term.decode('ascii') for term in denied}.__contains__
-            for rel, text in snapshots:
-                for _, term in _find_in_text(str(rel), is_denied):
-                    found.append((rel, 0, term))
-                if text is not None:
-                    for number, term in _find_in_text(text, is_denied):
-                        found.append((rel, number, term))
+    for rel, text in snapshots:
+        for _, term in _find_in_text(str(rel), is_denied):
+            found.append((rel, 0, term))
+        if text is not None:
+            for number, term in _find_in_text(text, is_denied):
+                found.append((rel, number, term))
     return found
 
 
@@ -225,11 +250,12 @@ def scan(root, hashes, *, workers=1):
     batches = [(root, paths[i:i + batch_size]) for i in range(0, len(paths), batch_size)]
     worker_count = min(workers, len(batches))
     if worker_count <= 1:
-        return _scan_batches(map(_collect_candidates, batches), hashes)
-    # Only tokenization runs in parallel. The parent owns the clean-term cache
-    # and reports findings in repository order from the scanned snapshots.
-    with ProcessPoolExecutor(max_workers=worker_count) as pool:
-        return _scan_batches(pool.map(_collect_candidates, batches), hashes)
+        _init_worker(hashes)
+        return list(chain.from_iterable(map(_scan_batch, batches)))
+    with ProcessPoolExecutor(
+        max_workers=worker_count, initializer=_init_worker, initargs=(hashes,),
+    ) as pool:
+        return list(chain.from_iterable(pool.map(_scan_batch, batches)))
 
 
 def main(argv=None, stdin=sys.stdin, stdout=sys.stdout, *, scan_workers=1):
