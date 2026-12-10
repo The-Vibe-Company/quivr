@@ -316,28 +316,30 @@ func invalidConfig(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalidConfig, fmt.Sprintf(format, args...))
 }
 
-func (r *Record) validate() error {
-	switch {
-	case r.ID == "":
-		return fmt.Errorf("%w: ID is required", ErrInvalidRecord)
-	case r.PublishedAt.IsZero():
-		return fmt.Errorf("%w: record %q has no PublishedAt", ErrInvalidRecord, r.ID)
-	case normEmitter(r.Emitter) == "":
-		return fmt.Errorf("%w: record %q has no Emitter", ErrInvalidRecord, r.ID)
+func (r *Record) validate() (string, error) {
+	if r.ID == "" {
+		return "", fmt.Errorf("%w: ID is required", ErrInvalidRecord)
+	}
+	if r.PublishedAt.IsZero() {
+		return "", fmt.Errorf("%w: record %q has no PublishedAt", ErrInvalidRecord, r.ID)
+	}
+	emitter := normEmitter(r.Emitter)
+	if emitter == "" {
+		return "", fmt.Errorf("%w: record %q has no Emitter", ErrInvalidRecord, r.ID)
 	}
 	for i, x := range r.Vector {
 		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
-			return fmt.Errorf("%w: record %q vector[%d] is not finite", ErrInvalidRecord, r.ID, i)
+			return "", fmt.Errorf("%w: record %q vector[%d] is not finite", ErrInvalidRecord, r.ID, i)
 		}
 	}
 	for i, s := range r.SentenceEmbeddings {
 		for j, x := range s {
 			if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
-				return fmt.Errorf("%w: record %q sentence embedding [%d][%d] is not finite", ErrInvalidRecord, r.ID, i, j)
+				return "", fmt.Errorf("%w: record %q sentence embedding [%d][%d] is not finite", ErrInvalidRecord, r.ID, i, j)
 			}
 		}
 	}
-	return nil
+	return emitter, nil
 }
 
 // Evaluate computes the signals for rec against neighbors. It does not modify
@@ -347,7 +349,8 @@ func Evaluate(rec Record, neighbors []Neighbor, cfg Config) (Result, error) {
 	if err := cfg.Validate(); err != nil {
 		return Result{}, err
 	}
-	if err := rec.validate(); err != nil {
+	recEmitter, err := rec.validate()
+	if err != nil {
 		return Result{}, err
 	}
 	noise, noiseScore, err := classifyNoise(&rec, cfg.Noise)
@@ -357,7 +360,8 @@ func Evaluate(rec Record, neighbors []Neighbor, cfg Config) (Result, error) {
 
 	sorted := windowed(&rec, neighbors, time.Duration(cfg.WindowHours)*time.Hour)
 	cands := score(&rec, sorted, &cfg)
-	best := bestMatch(&rec, cands, &cfg)
+	recLang := primaryLanguage(rec.Language)
+	best := bestMatch(recLang, cands, &cfg)
 
 	res := Result{Relation: RelationBreakingNew, EventID: rec.ID, Noise: noise, NoiseScore: noiseScore}
 	if best >= 0 {
@@ -366,15 +370,15 @@ func Evaluate(rec Record, neighbors []Neighbor, cfg Config) (Result, error) {
 		res.MatchID = m.n.ID
 		res.Cosine = m.cos
 		res.Score = m.score
-		res.CrossLanguage = crossLanguage(rec.Language, m.n.Language)
-		res.SameEmitter = normEmitter(rec.Emitter) == normEmitter(m.n.Emitter)
+		res.CrossLanguage = crossLanguagePrimary(recLang, m.n.Language)
+		res.SameEmitter = recEmitter == normEmitter(m.n.Emitter)
 		res.Containment = containment(
 			relayShingles(rec.Title, rec.LeadText, cfg.StripQuotesForRelay),
 			relayShingles(m.n.Title, m.n.LeadText, cfg.StripQuotesForRelay))
 		res.Ratio = relayRatio(res.Containment, m.cos, cfg.RelayCosineWeight)
 		res.Relation = classifyRelation(&res, &rec, m.n, &cfg)
 	}
-	summarizeEvent(&res, &rec, sorted, &cfg)
+	summarizeEvent(&res, &rec, recEmitter, sorted, &cfg)
 	return res, nil
 }
 
@@ -454,6 +458,47 @@ type candidate struct {
 	score float64
 }
 
+type topCandidate struct {
+	idx int
+	cos float64
+}
+
+// worseTopCandidate reports whether a ranks worse than b in top-K selection:
+// lower cosine is worse, and for equal cosines a later index in sorted
+// (PublishedAt, ID) order is worse.
+func worseTopCandidate(a, b topCandidate) bool {
+	if c := cmp.Compare(a.cos, b.cos); c != 0 {
+		return c < 0
+	}
+	return a.idx > b.idx
+}
+
+func siftDownTopCandidate(h []topCandidate, i int) {
+	for {
+		left := 2*i + 1
+		if left >= len(h) {
+			return
+		}
+		worst := left
+		if right := left + 1; right < len(h) && worseTopCandidate(h[right], h[left]) {
+			worst = right
+		}
+		if !worseTopCandidate(h[worst], h[i]) {
+			return
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
+}
+
+func applyAnchorAdjustment(c *candidate, recAnchors anchorSet, cfg *Config) {
+	overlap, ok := anchorOverlap(recAnchors, anchors(c.n.Title, c.n.LeadText))
+	if !ok {
+		return
+	}
+	c.score += cfg.AnchorWeight * (overlap - cfg.AnchorCenter)
+}
+
 // score computes the cosine of every neighbor, then applies the anchor
 // adjustment to the AnchorTopK highest cosines (ties keep the sorted order).
 func score(rec *Record, sorted []*Neighbor, cfg *Config) []candidate {
@@ -463,40 +508,84 @@ func score(rec *Record, sorted []*Neighbor, cfg *Config) []candidate {
 		c := cosine(rec.Vector, recNorm, n.Vector)
 		cands[i] = candidate{n: n, cos: c, score: c}
 	}
-	if !cfg.AnchorEnabled || len(cands) == 0 {
+	if !cfg.AnchorEnabled || len(cands) == 0 || cfg.AnchorTopK <= 0 {
 		return cands
 	}
 	recAnchors := anchors(rec.Title, rec.LeadText)
 	if len(recAnchors.base) == 0 && len(recAnchors.arabic) == 0 {
 		return cands
 	}
-	order := make([]int, len(cands))
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(cands[b].cos, cands[a].cos) })
-	for _, i := range order[:min(cfg.AnchorTopK, len(order))] {
-		overlap, ok := anchorOverlap(recAnchors, anchors(cands[i].n.Title, cands[i].n.LeadText))
-		if !ok {
-			continue
+	k := cfg.AnchorTopK
+	if k >= len(cands) {
+		for i := range cands {
+			applyAnchorAdjustment(&cands[i], recAnchors, cfg)
 		}
-		cands[i].score += cfg.AnchorWeight * (overlap - cfg.AnchorCenter)
+		return cands
+	}
+	if k == 1 {
+		best := 0
+		bestCos := cands[0].cos
+		for i := 1; i < len(cands); i++ {
+			if cmp.Compare(cands[i].cos, bestCos) > 0 {
+				best = i
+				bestCos = cands[i].cos
+			}
+		}
+		applyAnchorAdjustment(&cands[best], recAnchors, cfg)
+		return cands
+	}
+	var topBuf [16]topCandidate
+	var top []topCandidate
+	if k <= len(topBuf) {
+		top = topBuf[:k]
+	} else {
+		top = make([]topCandidate, k)
+	}
+	for i := range k {
+		top[i] = topCandidate{idx: i, cos: cands[i].cos}
+	}
+	for p := k/2 - 1; p >= 0; p-- {
+		siftDownTopCandidate(top, p)
+	}
+	// Because i increases strictly, i > top[0].idx always holds, so a cosine tie
+	// never displaces the current worst top-K candidate.
+	for i := k; i < len(cands); i++ {
+		c := cands[i].cos
+		if cmp.Compare(c, top[0].cos) > 0 {
+			top[0] = topCandidate{idx: i, cos: c}
+			siftDownTopCandidate(top, 0)
+		}
+	}
+	for _, tc := range top {
+		applyAnchorAdjustment(&cands[tc.idx], recAnchors, cfg)
 	}
 	return cands
 }
 
 // bestMatch returns the candidate with the highest adjusted score among those
 // reaching their threshold; the earliest wins a tie. -1 means no match.
-func bestMatch(rec *Record, cands []candidate, cfg *Config) int {
+// recLang must already be folded with primaryLanguage.
+func bestMatch(recLang string, cands []candidate, cfg *Config) int {
 	best := -1
+	var bestScore float64
+	minTheta := min(cfg.ThetaSameLang, cfg.ThetaCrossLang)
+	maxTheta := max(cfg.ThetaSameLang, cfg.ThetaCrossLang)
 	for i := range cands {
-		theta := cfg.ThetaSameLang
-		if crossLanguage(rec.Language, cands[i].n.Language) {
-			theta = cfg.ThetaCrossLang
+		s := cands[i].score
+		if !(s >= minTheta) || (best >= 0 && !(s > bestScore)) {
+			continue
 		}
-		if cands[i].score >= theta && (best < 0 || cands[i].score > cands[best].score) {
-			best = i
+		if s < maxTheta {
+			theta := cfg.ThetaSameLang
+			if crossLanguagePrimary(recLang, cands[i].n.Language) {
+				theta = cfg.ThetaCrossLang
+			}
+			if s < theta {
+				continue
+			}
 		}
+		best = i
+		bestScore = s
 	}
 	return best
 }
@@ -510,12 +599,16 @@ func primaryLanguage(tag string) string {
 	return strings.ToLower(tag)
 }
 
-// crossLanguage is true only when both languages are known and differ. Unknown
-// languages take the stricter same-language threshold so they never merge on
-// the looser cross-language one.
-func crossLanguage(a, b string) bool {
-	a, b = primaryLanguage(a), primaryLanguage(b)
-	return a != "" && b != "" && a != b
+// crossLanguagePrimary reports whether already-folded primary language a and
+// raw BCP 47 tag b are both known and differ. Unknown languages take the
+// stricter same-language threshold so they never merge on the looser
+// cross-language one.
+func crossLanguagePrimary(a, b string) bool {
+	if a == "" {
+		return false
+	}
+	b = primaryLanguage(b)
+	return b != "" && a != b
 }
 
 func normEmitter(e string) string { return strings.ToLower(strings.TrimSpace(e)) }
@@ -527,40 +620,65 @@ type member struct {
 }
 
 // summarizeEvent fills the corroboration, chronology and burst signals from the
-// record and every in-window neighbor committed under res.EventID.
-func summarizeEvent(res *Result, rec *Record, sorted []*Neighbor, cfg *Config) {
-	members := make([]member, 0, len(sorted)+1)
-	members = append(members, member{rec.ID, rec.PublishedAt, normEmitter(rec.Emitter)})
+// record and every in-window neighbor committed under res.EventID. sorted is
+// already ordered by (PublishedAt, ID), so rec is merged in a single O(M) pass.
+func summarizeEvent(res *Result, rec *Record, recEmitter string, sorted []*Neighbor, cfg *Config) {
+	var stackBuf [64]member
+	members := stackBuf[:0]
+	recInserted := false
 	for _, n := range sorted {
-		if n.event() == res.EventID {
-			members = append(members, member{n.ID, n.PublishedAt, normEmitter(n.Emitter)})
+		if n.event() != res.EventID {
+			continue
 		}
+		if !recInserted && cmp.Or(rec.PublishedAt.Compare(n.PublishedAt), strings.Compare(rec.ID, n.ID)) <= 0 {
+			members = append(members, member{rec.ID, rec.PublishedAt, recEmitter})
+			recInserted = true
+		}
+		members = append(members, member{n.ID, n.PublishedAt, normEmitter(n.Emitter)})
 	}
-	slices.SortFunc(members, func(a, b member) int {
-		return cmp.Or(a.at.Compare(b.at), strings.Compare(a.id, b.id))
-	})
+	if len(members) == 0 {
+		res.EarliestRecordID = rec.ID
+		n := 0
+		if recEmitter != "" {
+			n = 1
+		}
+		res.IndependentEmitters = n
+		res.DistinctEmittersWindow = n
+		res.Burst = n >= cfg.BurstMinEmitters
+		return
+	}
+	if !recInserted {
+		members = append(members, member{rec.ID, rec.PublishedAt, recEmitter})
+	}
 	res.EarliestRecordID = members[0].id
 
 	// Unknown (empty) emitters are never counted: they cannot be told apart.
-	all := make(map[string]struct{}, len(members))
-	inWindow := make(map[string]int, len(members))
+	// counts keeps every non-empty emitter seen in the event (including ones
+	// whose in-window count later drops to zero), so len(counts) equals the
+	// total distinct emitters while active tracks those in the current span.
+	counts := make(map[string]int, len(members))
 	span := time.Duration(cfg.BurstWindowMinutes) * time.Minute
-	left, widest := 0, 0
+	left, active, widest := 0, 0, 0
 	for _, m := range members {
 		if m.emitter != "" {
-			all[m.emitter] = struct{}{}
-			inWindow[m.emitter]++
+			c := counts[m.emitter]
+			if c == 0 {
+				active++
+			}
+			counts[m.emitter] = c + 1
 		}
 		for ; m.at.Sub(members[left].at) > span; left++ {
 			if e := members[left].emitter; e != "" {
-				if inWindow[e]--; inWindow[e] == 0 {
-					delete(inWindow, e)
+				c := counts[e] - 1
+				counts[e] = c
+				if c == 0 {
+					active--
 				}
 			}
 		}
-		widest = max(widest, len(inWindow))
+		widest = max(widest, active)
 	}
-	res.IndependentEmitters = len(all)
+	res.IndependentEmitters = len(counts)
 	res.DistinctEmittersWindow = widest
 	res.Burst = widest >= cfg.BurstMinEmitters
 }
@@ -634,25 +752,33 @@ func normalizeArabic(s string) string { return arabicLetters.Replace(foldText(s)
 // arabicStem strips proclitics from a word already passed through
 // normalizeArabic.
 func arabicStem(w string) string {
-	for {
-		if _, keep := arabicRadicalStems[w]; keep {
-			return w
-		}
-		switch {
-		case strings.HasPrefix(w, "ال") && utf8.RuneCountInString(w) >= minArabicStem+2:
-			w = w[len("ال"):]
-		case utf8.RuneCountInString(w) >= minArabicStem+1 && strings.ContainsRune("وفبلك", firstRune(w)):
-			_, size := utf8.DecodeRuneInString(w)
-			w = w[size:]
-		default:
-			return w
-		}
-	}
+	stem, _ := arabicStemCount(w)
+	return stem
 }
 
-func firstRune(s string) rune {
-	r, _ := utf8.DecodeRuneInString(s)
-	return r
+// arabicStemCount strips proclitics while tracking the rune count
+// incrementally, avoiding repeated O(len(w)) rune scans.
+func arabicStemCount(w string) (string, int) {
+	n := utf8.RuneCountInString(w)
+	for n > minArabicStem {
+		if _, keep := arabicRadicalStems[w]; keep {
+			return w, n
+		}
+		if n >= minArabicStem+2 && strings.HasPrefix(w, "ال") {
+			w = w[len("ال"):]
+			n -= 2
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(w)
+		switch r {
+		case 'و', 'ف', 'ب', 'ل', 'ك':
+			w = w[size:]
+			n--
+		default:
+			return w, n
+		}
+	}
+	return w, n
 }
 
 func isArabicRune(r rune) bool { return unicode.Is(unicode.Arabic, r) && unicode.IsLetter(r) }
@@ -660,8 +786,8 @@ func isArabicRune(r rune) bool { return unicode.Is(unicode.Arabic, r) && unicode
 // arabicKey is the anchor key of an Arabic token, or "" when the token is a
 // function word or shorter than three runes once stemmed.
 func arabicKey(tok string) string {
-	stem := arabicStem(normalizeArabic(tok))
-	if utf8.RuneCountInString(stem) < 3 {
+	stem, n := arabicStemCount(normalizeArabic(tok))
+	if n < 3 {
 		return ""
 	}
 	if _, stop := arabicStopwords[stem]; stop {
