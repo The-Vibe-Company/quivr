@@ -62,7 +62,8 @@ func (s session) do(ctx context.Context, link string) (*http.Response, error) {
 			return nil, errResync
 		case status == http.StatusUnauthorized && !renewed:
 			// An access token can be revoked or expire early: renew it once.
-			s.forgetToken()
+			// Only this refused token is forgotten, never a newer renewal.
+			s.forgetToken(token)
 			renewed = true
 			attempt--
 			continue
