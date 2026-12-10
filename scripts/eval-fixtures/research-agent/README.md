@@ -8,11 +8,11 @@ From an authorized clone containing this evaluator revision, prepare the other
 two pinned checkouts. Keep the runner at the exact head being evaluated.
 
 ```sh
-git fetch origin main refs/pull/4751/head
+git fetch origin main refs/pull/4755/head
 root="$(mktemp -d "${TMPDIR:-/tmp}/quivr-research.XXXXXX")"
 runner="$(git rev-parse --show-toplevel)"
 git worktree add --detach "$root/engine" 584f8e8545c81e0897a6616f1003e7674068d186
-git worktree add --detach "$root/harness" 0787062435619e4a2693b389b3e8f6f401d83feb
+git worktree add --detach "$root/harness" 5dd89c7a9e804021ff1e57013004b432dd523126
 boot="$runner/scripts/eval-fixtures/research-agent/cold.py"
 python3 "$boot" "$root/engine" "$root/harness" "$runner" dev "$root/dev" --prepare-only
 python3 "$boot" "$root/engine" "$root/harness" "$runner" heldout "$root/heldout" --prepare-only
