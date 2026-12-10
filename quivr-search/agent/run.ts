@@ -26,7 +26,7 @@ import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
 import { modelFor } from "./provider.ts";
 import type { ParsedRequest } from "./request.ts";
 import { buildTools } from "./tools.ts";
-import { Turn, type Chunk } from "./turn.ts";
+import { MAX_SCOPE_REFUSALS, Turn, type Chunk } from "./turn.ts";
 import { reachableCorpora, verifyCurrent, verifyPassages, type Lookup } from "./verify.ts";
 
 /** The only text a browser gets about a failure. Never provider, engine or exception text. */
@@ -210,7 +210,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         let failure: unknown;
         const research = streamText({
           model,
-          system: researchSystem({ mode: request.mode, nonce, today, corpora: scope.length, modalities: request.modalities }),
+          system: researchSystem({ mode: request.mode, nonce, today, corpora: scope, modalities: request.modalities }),
           messages: conversation,
           tools,
           stopWhen: stepCountIs(turn.budget.steps),
@@ -226,7 +226,8 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             const compact = compactMessages(pruneMessages({ messages, reasoning: keepReasoning ? "none" : "all" }));
             const spent =
               turn.counts.search >= turn.budget.search && turn.counts.read >= turn.budget.read && turn.counts.facets >= turn.budget.facets;
-            if (stepNumber >= turn.budget.steps - 1 || spent) {
+            // A model that keeps naming corpora outside the scope spends no budget: past its refusals, no more tools.
+            if (stepNumber >= turn.budget.steps - 1 || spent || turn.counts.scopeRefused >= MAX_SCOPE_REFUSALS) {
               // The last step carries no tools: whatever the model writes ends the loop.
               if (stepNumber >= turn.budget.steps - 1 && stepNumber > 0) turn.budgetExhausted = true;
               return { activeTools: [], messages: compact };

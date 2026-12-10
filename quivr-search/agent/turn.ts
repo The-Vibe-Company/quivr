@@ -33,6 +33,14 @@ export interface Budget {
   packetCodePoints: number;
 }
 
+/**
+ * How many calls naming a corpus outside the scope end a turn's use of tools. The first is answered with the
+ * valid handles, which is all a model needs to correct itself. A refused call spends none of the search or
+ * facet budget, so without this bound a model that kept inventing handles would use every step of the turn
+ * for nothing: at this many, the tools are taken away and the turn goes on to its answer with what it has.
+ */
+export const MAX_SCOPE_REFUSALS = 2;
+
 export const BUDGETS: Record<AgentMode, Budget> = {
   fast: { steps: 5, search: 3, read: 2, facets: 0, searchLimit: 8, readChars: 3000, passagesPerRead: 12, packetCodePoints: 12_000 },
   deep: { steps: 12, search: 8, read: 8, facets: 3, searchLimit: 10, readChars: 6000, passagesPerRead: 24, packetCodePoints: 36_000 },
@@ -86,7 +94,7 @@ export class Turn {
   readonly ledger = new EvidenceLedger();
   /** Records a search surfaced this turn: a read may only open these. */
   readonly seen = new Map<string, SeenRecord>();
-  readonly counts = { search: 0, read: 0, facets: 0, calls: 0 };
+  readonly counts = { search: 0, read: 0, facets: 0, calls: 0, scopeRefused: 0 };
   /** Results the egress fence kept from the model. */
   withheld = 0;
   /** Passages dropped for failing verification. */
