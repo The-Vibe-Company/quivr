@@ -9,11 +9,51 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { alertRoutes } from "../alerts.mjs";
+import { alertRoutes, excerpt } from "../alerts.mjs";
 import { createRecordReads } from "../record-reads.mjs";
 
 const KEY = "fixture-server-key";
 const OWNER = "quivr-web-demo";
+
+const LONG =
+  "Le marché du samedi s’est tenu sur la place comme chaque semaine. ".repeat(
+    8,
+  );
+
+test("excerpt folds accents and ligatures before matching, like the plain terms it is given", () => {
+  // The ASCII fast path and the general fold path agree on both text and terms.
+  assert.equal(excerpt("Le cafe ouvre.", ["cafe"]), "Le cafe ouvre.");
+  assert.equal(excerpt("Le cafe ouvre.", ["café"]), "Le cafe ouvre.");
+
+  const caught = (word, term) => {
+    const out = excerpt(`${LONG}${word}`, [term]);
+    assert.ok(out.startsWith("… "), `${term} is found late in the text`);
+    assert.ok(out.endsWith(word), `${term} clips around ${word}`);
+  };
+  caught("Le café ouvre tôt.", "cafe"); // NFKD, then marks removed
+  caught("Le cœur de la ville bat.", "coeur"); // œ ligature
+  caught("Une encyclopædia ancienne.", "encyclopaedia"); // æ ligature
+});
+
+test("excerpt clips on word boundaries around the first matched term", () => {
+  const words = Array.from(
+    { length: 80 },
+    (_, i) => `mot${String(i).padStart(2, "0")}`,
+  );
+  words[50] = "orage";
+  const text = words.join(" ");
+  const out = excerpt(text, ["orage"]);
+  assert.ok(out.startsWith("… "));
+  assert.ok(out.endsWith(" …"));
+  const body = out.slice(2, -2);
+  const at = text.indexOf(body);
+  assert.ok(at > 0);
+  assert.ok(text[at - 1] === " ", "starts on a word boundary");
+  assert.ok(text[at + body.length] === " ", "ends on a word boundary");
+  assert.ok(body.length <= 240);
+  assert.ok(body.split(" ").every((word) => words.includes(word)));
+  assert.ok(body.split(" ").includes("orage"));
+});
 
 test("a preview upstream deadline is a retryable timeout", async () => {
   const route = alertRoutes({
@@ -783,6 +823,103 @@ test("the saved-query version cache is bounded and rereads an evicted version", 
     { sqv0: 2, sqv1: 2, sqv2: 1 },
     "a cache of two keeps the newest versions and rereads the ones it evicted",
   );
+});
+
+function versionGate(status) {
+  let reads = 0;
+  let release;
+  let gate = new Promise((resolve) => (release = resolve));
+  const version = {
+    saved_query_id: "sq",
+    version_id: "sqv",
+    definition: {
+      corpus_ids: ["demo"],
+      expression: { kind: "keywords", match: { term: "x" } },
+    },
+  };
+  const sub = {
+    subscription_id: "sub",
+    name: "Alert",
+    enabled: true,
+    deleted: false,
+    owner: "owner",
+    current_version: {
+      saved_query_id: "sq",
+      saved_query_version_id: "sqv",
+    },
+  };
+  const upstream = async (path) => {
+    const url = new URL(path, "http://core");
+    if (url.pathname === "/v0/saved-queries/sq/versions/sqv") {
+      reads++;
+      await gate;
+      return status === 200
+        ? { status, data: version }
+        : { status, data: { code: "internal" } };
+    }
+    if (url.pathname === "/v0/subscriptions/sub")
+      return { status: 200, data: sub };
+    if (url.pathname === "/v0/matches")
+      return { status: 200, data: { items: [] } };
+    return { status: 404, data: { code: "not_found" } };
+  };
+  const route = alertRoutes({
+    upstream,
+    records: createRecordReads(),
+    jsonBody: async () => ({}),
+    fail: (status, message) => Object.assign(new Error(message), { status }),
+    evaluator: "alerts@0.4.0",
+    owner: "owner",
+    registry: {
+      ids: () => ["sub"],
+      add: async () => {},
+      remove: async () => {},
+      created: () => undefined,
+    },
+  });
+  return {
+    route,
+    reads: () => reads,
+    release: () => release(),
+    openGate: () => {
+      gate = Promise.resolve();
+    },
+  };
+}
+
+test("concurrent reads of one saved-query version share a single upstream GET", async () => {
+  const core = versionGate(200);
+  const pages = Array.from({ length: 4 }, () =>
+    core.route({ method: "GET" }, "/demo/alerts/sub", "demo"),
+  );
+  await delay(0);
+  assert.equal(core.reads(), 1, "one GET while the other pages wait");
+  core.release();
+  assert.deepEqual(
+    (await Promise.all(pages)).map((page) => page.status),
+    [200, 200, 200, 200],
+  );
+  assert.equal(core.reads(), 1, "the shared answer is cached");
+});
+
+test("a failed saved-query version read is not cached and leaves no in-flight entry", async () => {
+  const core = versionGate(503);
+  const pages = Array.from({ length: 3 }, () =>
+    core.route({ method: "GET" }, "/demo/alerts/sub", "demo"),
+  );
+  await delay(0);
+  assert.equal(core.reads(), 1, "one GET while the other pages wait");
+  core.release();
+  assert.deepEqual(
+    (await Promise.all(pages)).map((page) => page.status),
+    [503, 503, 503],
+  );
+  core.openGate();
+  assert.equal(
+    (await core.route({ method: "GET" }, "/demo/alerts/sub", "demo")).status,
+    503,
+  );
+  assert.equal(core.reads(), 2, "a failure is read again, not reused");
 });
 
 // A round gate: every core read queued before the next tick resolves together.
