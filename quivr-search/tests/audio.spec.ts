@@ -694,6 +694,10 @@ test("tabber à travers les cartes ne lit pas d’avance les enregistrements qui
   await page.goto("/?view=explorer&modality=audio");
   const cards = results(page).locator(".audio-card");
   await expect(cards).toHaveCount(2);
+  // install() lets timers keep running in real time; on a slow runner the
+  // 80 ms wait can elapse between two Tab stops and read a card that was left.
+  // Freeze the clock now that the page is up, so only runFor() moves time.
+  await page.clock.pauseAt(new Date());
   const play = (n: number) => cards.nth(n).getByRole("button", { name: /^Écouter/ });
   // Each card is left within the 80 ms it waits before reading.
   await play(0).focus();
@@ -702,15 +706,17 @@ test("tabber à travers les cartes ne lit pas d’avance les enregistrements qui
   await page.clock.runFor(30);
   await page.getByRole("searchbox", { name: "Chercher dans les documents" }).focus();
   await page.clock.runFor(1000);
+  // Tabbed straight through: none of the cards left behind read anything.
+  expect(versionReads).toEqual([]);
   // Moving inside a card keeps it; resting on it reads its Version.
   await play(1).focus();
   await page.clock.runFor(30);
   await cards.nth(1).getByRole("button", { name: "Note vocale du chantier", exact: true }).focus();
   await page.clock.runFor(1000);
-  await expect.poll(() => versionReads.length).toBeGreaterThan(0);
+  // The first read is the rested card's, and it settled before the next move.
+  await expect.poll(() => versionReads).toEqual(["rec_memo"]);
   // The cards tabbed through read nothing: the only read is the one rested on.
   await play(0).focus();
   await page.clock.runFor(1000);
-  await expect.poll(() => versionReads).toContain("rec_talk");
-  expect(versionReads).toEqual(["rec_memo", "rec_talk"]);
+  await expect.poll(() => versionReads).toEqual(["rec_memo", "rec_talk"]);
 });

@@ -272,17 +272,18 @@ func CheckAndDecodeSegmentAndEmbed(raw []byte, request IngestionRequestView, m *
 	speaksMultiPart := manifestSpeaks(m, FeatureMultiPartSegments)
 	speaksMultimodalIngest := manifestSpeaks(m, FeatureMultimodalIngestion)
 	for i, s := range answer.Segments {
-		path := "/segments/" + strconv.Itoa(i)
+		// The segment path is built only when an issue reports it.
+		path := func() string { return "/segments/" + strconv.Itoa(i) }
 		mask := masks[i]
 		rangesPresent := mask&fieldSourceRanges != 0
 		separatorPresent := mask&fieldSourceSeparator != 0
 		regionPresent := mask&fieldRegion != 0
 		if mask&fieldModality != 0 && !speaksMultimodalQuery {
-			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/modality",
+			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path() + "/modality",
 				Message: fmt.Sprintf("modality requires Plugin API %s or later", FeatureSince(FeatureMultimodalQuery))})
 		}
 		if mask&fieldTemporal != 0 && !speaksMultimodalQuery {
-			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/temporal",
+			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path() + "/temporal",
 				Message: fmt.Sprintf("temporal requires Plugin API %s or later", FeatureSince(FeatureMultimodalQuery))})
 		}
 		if (rangesPresent || separatorPresent) && !speaksMultiPart {
@@ -290,96 +291,88 @@ func CheckAndDecodeSegmentAndEmbed(raw []byte, request IngestionRequestView, m *
 			if !rangesPresent {
 				field = "source_separator"
 			}
-			issues = append(issues, Issue{Code: CodeMultiPartUnsupported, Path: path + "/" + field,
+			issues = append(issues, Issue{Code: CodeMultiPartUnsupported, Path: path() + "/" + field,
 				Message: fmt.Sprintf("%s requires Plugin API %s or later", field, FeatureSince(FeatureMultiPartSegments))})
 		}
 		if regionPresent && !speaksMultimodalIngest {
-			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/region",
+			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path() + "/region",
 				Message: fmt.Sprintf("region requires Plugin API %s or later", FeatureSince(FeatureMultimodalIngestion))})
 		}
 		length, known := parts[s.PartKey]
 		isBlob := blobParts[s.PartKey]
 		switch {
 		case !known && !isBlob:
-			issues = append(issues, Issue{Code: CodeUnknownPartKey, Path: path + "/part_key",
+			issues = append(issues, Issue{Code: CodeUnknownPartKey, Path: path() + "/part_key",
 				Message: fmt.Sprintf("Part key %q is not a Part of the request (Parts: %v)", s.PartKey, keys)})
 		case isBlob:
 			if !speaksMultimodalIngest {
-				issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/part_key",
+				issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path() + "/part_key",
 					Message: fmt.Sprintf("Blob Part segments require Plugin API %s or later", FeatureSince(FeatureMultimodalIngestion))})
 			}
 			if s.Start != 0 || s.End != 0 {
-				issues = append(issues, Issue{Code: CodeOffsetOutOfRange, Path: path,
+				issues = append(issues, Issue{Code: CodeOffsetOutOfRange, Path: path(),
 					Message: fmt.Sprintf("Blob Part %q segment offsets must be [0, 0), got [%d, %d)", s.PartKey, s.Start, s.End)})
 			}
 			if s.Region == nil && s.Temporal == nil {
-				issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path + "/region",
+				issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path() + "/region",
 					Message: fmt.Sprintf("Blob Part %q segment requires region provenance or a temporal anchor", s.PartKey)})
 			}
-			issues = append(issues, blobAnchorIssues(path, s)...)
+			issues = append(issues, blobAnchorIssues(path(), s)...)
 			if len(s.SourceRanges) > 0 || s.SourceSeparator != "" {
-				issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path + "/source_ranges",
+				issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path() + "/source_ranges",
 					Message: "Blob Part segments may not carry text source_ranges or source_separator"})
 			}
 		case s.Start > s.End || s.End > length:
-			issues = append(issues, Issue{Code: CodeOffsetOutOfRange, Path: path,
+			issues = append(issues, Issue{Code: CodeOffsetOutOfRange, Path: path(),
 				Message: fmt.Sprintf("offsets [%d, %d) are outside Part %q, which has %d code points; start <= end <= length", s.Start, s.End, s.PartKey, length)})
 		case s.Start == s.End && !hasTitle:
-			issues = append(issues, Issue{Code: CodeEmptySegment, Path: path,
+			issues = append(issues, Issue{Code: CodeEmptySegment, Path: path(),
 				Message: fmt.Sprintf("segment [%d, %d) of Part %q is empty; an empty segment stands for the title alone, so it needs a Part with the role title", s.Start, s.End, s.PartKey)})
 		}
 		if known && s.Region != nil {
-			issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path + "/region",
+			issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path() + "/region",
 				Message: fmt.Sprintf("region applies only to Blob Parts, not text Part %q", s.PartKey)})
 		}
 		if known && !isBlob {
-			issues = append(issues, temporalIssues(path, s.Temporal)...)
+			if s.Temporal != nil {
+				issues = append(issues, temporalIssues(path(), s.Temporal)...)
+			}
 			if s.Modality != "" && s.Modality != content.ModalityText && !(s.Modality == content.ModalityAudio && s.Temporal != nil) {
-				issues = append(issues, Issue{Code: CodeInvalidModality, Path: path + "/modality",
+				issues = append(issues, Issue{Code: CodeInvalidModality, Path: path() + "/modality",
 					Message: fmt.Sprintf("text Part %q requires text modality or an audio temporal anchor", s.PartKey)})
 			}
 		}
 		if s.Region != nil {
-			issues = append(issues, regionIssues(path+"/region", s.Region)...)
+			issues = append(issues, regionIssues(path()+"/region", s.Region)...)
 		}
 		if len(s.SourceRanges) > MaxSourceRanges {
-			issues = append(issues, Issue{Code: CodeTooManySourceRanges, Path: path + "/source_ranges",
+			issues = append(issues, Issue{Code: CodeTooManySourceRanges, Path: path() + "/source_ranges",
 				Message: fmt.Sprintf("%d source ranges; at most %d are allowed", len(s.SourceRanges), MaxSourceRanges)})
 		}
-		if strings.ContainsRune(s.SourceSeparator, 0) || !utf8.ValidString(s.SourceSeparator) {
-			issues = append(issues, Issue{Code: CodeInvalidSourceSeparator, Path: path + "/source_separator",
+		if n, clean := scanIndexableText(s.SourceSeparator); !clean {
+			issues = append(issues, Issue{Code: CodeInvalidSourceSeparator, Path: path() + "/source_separator",
 				Message: "the source separator contains a NUL character or invalid UTF-8"})
-		} else if n := utf8.RuneCountInString(s.SourceSeparator); n > MaxSourceSeparatorRunes {
-			issues = append(issues, Issue{Code: CodeInvalidSourceSeparator, Path: path + "/source_separator",
+		} else if n > MaxSourceSeparatorRunes {
+			issues = append(issues, Issue{Code: CodeInvalidSourceSeparator, Path: path() + "/source_separator",
 				Message: fmt.Sprintf("the source separator has %d code points; at most %d are allowed", n, MaxSourceSeparatorRunes)})
 		}
 		if len(s.SourceRanges) > 0 && !isBlob {
-			issues = append(issues, sourceRangeIssues(path+"/source_ranges", s, parts, partOrder)...)
+			issues = append(issues, sourceRangeIssues(path()+"/source_ranges", s, parts, partOrder)...)
 		}
 		identity := sourceSegmentIdentity(s)
 		if first, dup := seen[identity]; dup {
-			issues = append(issues, Issue{Code: CodeDuplicateSegment, Path: path,
+			issues = append(issues, Issue{Code: CodeDuplicateSegment, Path: path(),
 				Message: fmt.Sprintf("segment [%d, %d) of Part %q repeats /segments/%d; return each segment once", s.Start, s.End, s.PartKey, first)})
 		} else {
 			seen[identity] = i
 		}
-		issues = append(issues, vectorIssues(path+"/vectors", s.Vectors, request.Spaces, m)...)
-		if strings.ContainsRune(s.LexicalText, 0) || !utf8.ValidString(s.LexicalText) {
-			issues = append(issues, Issue{Code: CodeInvalidLexicalText, Path: path + "/lexical_text", Message: "the lexical text contains a NUL character or invalid UTF-8, which the engine cannot index"})
-		} else if n := utf8.RuneCountInString(s.LexicalText); n > MaxLexicalTextRunes {
-			issues = append(issues, Issue{Code: CodeLexicalTextTooLarge, Path: path + "/lexical_text",
-				Message: fmt.Sprintf("the lexical text has %d code points; the engine indexes at most %d", n, MaxLexicalTextRunes)})
+		issues = append(issues, segmentVectorIssues(i, s.Vectors, request.Spaces, m)...)
+		if code, message := lexicalTextIssue(s.LexicalText); code != "" {
+			issues = append(issues, Issue{Code: code, Path: path() + "/lexical_text", Message: message})
 		}
 		if len(s.Provenance) > 0 {
-			var provenance any
-			_ = json.Unmarshal(s.Provenance, &provenance)
-			compact, _ := json.Marshal(provenance)
-			switch {
-			case len(compact) > MaxProvenanceBytes:
-				issues = append(issues, Issue{Code: CodeProvenanceTooLarge, Path: path + "/provenance",
-					Message: fmt.Sprintf("the provenance serializes to %d bytes of JSON; the engine stores at most %d", len(compact), MaxProvenanceBytes)})
-			case containsNUL(provenance):
-				issues = append(issues, Issue{Code: CodeInvalidProvenance, Path: path + "/provenance", Message: "the provenance contains a NUL character, which the engine cannot store"})
+			if code, message := provenanceIssue(s.Provenance); code != "" {
+				issues = append(issues, Issue{Code: code, Path: path() + "/provenance", Message: message})
 			}
 		}
 	}
@@ -527,13 +520,37 @@ func sourceSegmentIdentity(s IngestionSegment) string {
 			s.Region.Label)
 	}
 	if len(s.SourceRanges) == 0 {
-		return fmt.Sprintf("%s\x00%d\x00%d", s.PartKey, s.Start, s.End)
+		b := make([]byte, 0, len(s.PartKey)+2+2*20)
+		b = append(b, s.PartKey...)
+		b = append(b, 0)
+		b = strconv.AppendInt(b, int64(s.Start), 10)
+		b = append(b, 0)
+		b = strconv.AppendInt(b, int64(s.End), 10)
+		return string(b)
 	}
-	var b strings.Builder
+	size := 0
 	for _, r := range s.SourceRanges {
-		fmt.Fprintf(&b, "%s\x00%d\x00%d\x00", r.PartKey, r.Start, r.End)
+		size += len(r.PartKey) + 3 + 2*20
 	}
-	return b.String()
+	b := make([]byte, 0, size)
+	for _, r := range s.SourceRanges {
+		b = append(b, r.PartKey...)
+		b = append(b, 0)
+		b = strconv.AppendInt(b, int64(r.Start), 10)
+		b = append(b, 0)
+		b = strconv.AppendInt(b, int64(r.End), 10)
+		b = append(b, 0)
+	}
+	return string(b)
+}
+
+// rangeKey identifies one source range for duplicate detection. A comparable
+// struct replaces the formatted "part\x00start\x00end" string: the formatted
+// form splits back uniquely (the two trailing fields are integers), so both
+// keys partition ranges identically.
+type rangeKey struct {
+	part       string
+	start, end int
 }
 
 func sourceRangeIssues(path string, segment IngestionSegment, parts map[string]int, partOrder map[string]int) []Issue {
@@ -542,52 +559,57 @@ func sourceRangeIssues(path string, segment IngestionSegment, parts map[string]i
 		issues = append(issues, Issue{Code: CodeSourceRangeAnchor, Path: path + "/0",
 			Message: fmt.Sprintf("the legacy anchor [%d, %d) of Part %q must equal the first source range", segment.Start, segment.End, segment.PartKey)})
 	}
-	seen := map[string]int{}
+	// The range path is formatted only when an issue reports it.
+	rangePath := func(i int) string { return path + "/" + strconv.Itoa(i) }
+	seen := make(map[rangeKey]int, len(segment.SourceRanges))
 	lastPart := -1
 	lastEnd := map[string]int{}
 	packedRunes := 0
 	validRanges := 0
+	separatorRunes := -1
 	for i, r := range segment.SourceRanges {
-		rangePath := fmt.Sprintf("%s/%d", path, i)
 		length, known := parts[r.PartKey]
 		if !known {
-			issues = append(issues, Issue{Code: CodeUnknownPartKey, Path: rangePath + "/part_key",
+			issues = append(issues, Issue{Code: CodeUnknownPartKey, Path: rangePath(i) + "/part_key",
 				Message: fmt.Sprintf("Part key %q is not a Part of the request", r.PartKey)})
 			continue
 		}
 		if r.Start >= r.End {
-			issues = append(issues, Issue{Code: CodeSourceRangeEmpty, Path: rangePath,
+			issues = append(issues, Issue{Code: CodeSourceRangeEmpty, Path: rangePath(i),
 				Message: fmt.Sprintf("source range [%d, %d) of Part %q must be non-empty", r.Start, r.End, r.PartKey)})
 		} else if r.Start < 0 || r.End > length {
-			issues = append(issues, Issue{Code: CodeOffsetOutOfRange, Path: rangePath,
+			issues = append(issues, Issue{Code: CodeOffsetOutOfRange, Path: rangePath(i),
 				Message: fmt.Sprintf("source range [%d, %d) is outside Part %q, which has %d code points", r.Start, r.End, r.PartKey, length)})
 		} else if r.End-r.Start > MaxSourceRangeRunes {
-			issues = append(issues, Issue{Code: CodeSourceRangeTooLarge, Path: rangePath,
+			issues = append(issues, Issue{Code: CodeSourceRangeTooLarge, Path: rangePath(i),
 				Message: fmt.Sprintf("source range spans %d code points; at most %d are allowed", r.End-r.Start, MaxSourceRangeRunes)})
 		} else {
 			if validRanges > 0 {
-				packedRunes += utf8.RuneCountInString(segment.SourceSeparator)
+				if separatorRunes < 0 {
+					separatorRunes = utf8.RuneCountInString(segment.SourceSeparator)
+				}
+				packedRunes += separatorRunes
 			}
 			packedRunes += r.End - r.Start
 			validRanges++
 		}
-		identity := fmt.Sprintf("%s\x00%d\x00%d", r.PartKey, r.Start, r.End)
-		if first, duplicate := seen[identity]; duplicate {
-			issues = append(issues, Issue{Code: CodeDuplicateSourceRange, Path: rangePath,
+		key := rangeKey{part: r.PartKey, start: r.Start, end: r.End}
+		if first, duplicate := seen[key]; duplicate {
+			issues = append(issues, Issue{Code: CodeDuplicateSourceRange, Path: rangePath(i),
 				Message: fmt.Sprintf("source range repeats /%s/%d", path, first)})
 			continue
-		} else {
-			seen[identity] = i
 		}
+		seen[key] = i
 		order := partOrder[r.PartKey]
-		if order < lastPart || (order == lastPart && r.Start < lastEnd[r.PartKey]) {
-			issues = append(issues, Issue{Code: CodeSourceRangeOrder, Path: rangePath,
+		last := lastEnd[r.PartKey]
+		if order < lastPart || (order == lastPart && r.Start < last) {
+			issues = append(issues, Issue{Code: CodeSourceRangeOrder, Path: rangePath(i),
 				Message: "source ranges must follow request Part order and be increasing without overlap within a Part"})
 		}
 		if order > lastPart {
 			lastPart = order
 		}
-		if r.End > lastEnd[r.PartKey] {
+		if r.End > last {
 			lastEnd[r.PartKey] = r.End
 		}
 	}
@@ -598,6 +620,21 @@ func sourceRangeIssues(path string, segment IngestionSegment, parts map[string]i
 	return issues
 }
 
+// segmentVectorIssues is vectorIssues for /segments/<i>/vectors, formatting
+// the path only when an issue reports it.
+func segmentVectorIssues(i int, vectors map[string][]float32, requested []string, m *Manifest) []Issue {
+	if len(requested) == 1 && len(vectors) == 1 {
+		id := requested[0]
+		if vec, ok := vectors[id]; ok {
+			if issue := checkVectorAt(func() string { return "/segments/" + strconv.Itoa(i) + "/vectors/" + pointerToken(id) }, id, vec, m); issue != nil {
+				return []Issue{*issue}
+			}
+			return nil
+		}
+	}
+	return vectorIssues("/segments/"+strconv.Itoa(i)+"/vectors", vectors, requested, m)
+}
+
 // vectorIssues checks one vector per requested space, with the declared
 // dimensions and values a 32-bit float index can hold.
 func vectorIssues(path string, vectors map[string][]float32, requested []string, m *Manifest) []Issue {
@@ -605,7 +642,7 @@ func vectorIssues(path string, vectors map[string][]float32, requested []string,
 	if len(requested) == 1 && len(vectors) == 1 {
 		id := requested[0]
 		if vec, ok := vectors[id]; ok {
-			if issue := checkVector(path+"/"+pointerToken(id), id, vec, m); issue != nil {
+			if issue := checkVectorAt(func() string { return path + "/" + pointerToken(id) }, id, vec, m); issue != nil {
 				return []Issue{*issue}
 			}
 			return nil
@@ -631,7 +668,7 @@ func vectorIssues(path string, vectors map[string][]float32, requested []string,
 				Message: fmt.Sprintf("a vector for space %q, which the request does not ask for (requested: %v)", id, requested)})
 			continue
 		}
-		if issue := checkVector(path+"/"+pointerToken(id), id, vectors[id], m); issue != nil {
+		if issue := checkVectorAt(func() string { return path + "/" + pointerToken(id) }, id, vectors[id], m); issue != nil {
 			issues = append(issues, *issue)
 		}
 	}
@@ -640,26 +677,31 @@ func vectorIssues(path string, vectors map[string][]float32, requested []string,
 
 // checkVector judges one vector against the declared space.
 func checkVector[T float32 | float64](path, space string, vector []T, m *Manifest) *Issue {
+	return checkVectorAt(func() string { return path }, space, vector, m)
+}
+
+// checkVectorAt is checkVector with the issue path built only on failure.
+func checkVectorAt[T float32 | float64](path func() string, space string, vector []T, m *Manifest) *Issue {
 	declared, ok := DeclaredSpace(m, space)
 	if !ok {
-		return &Issue{Code: CodeUnrequestedSpace, Path: path, Message: fmt.Sprintf("space %q is not declared by the manifest", space)}
+		return &Issue{Code: CodeUnrequestedSpace, Path: path(), Message: fmt.Sprintf("space %q is not declared by the manifest", space)}
 	}
 	if len(vector) != declared.Dimensions {
-		return &Issue{Code: CodeDimensionMismatch, Path: path,
+		return &Issue{Code: CodeDimensionMismatch, Path: path(),
 			Message: fmt.Sprintf("%d numbers; space %q declares %d dimensions", len(vector), space, declared.Dimensions)}
 	}
 	zero := true
 	for i, x := range vector {
 		f64 := float64(x)
 		if math.IsNaN(f64) || math.IsInf(float64(float32(x)), 0) {
-			return &Issue{Code: CodeInvalidVector, Path: fmt.Sprintf("%s/%d", path, i), Message: fmt.Sprintf("%v does not fit a finite 32-bit float", x)}
+			return &Issue{Code: CodeInvalidVector, Path: path() + "/" + strconv.Itoa(i), Message: fmt.Sprintf("%v does not fit a finite 32-bit float", x)}
 		}
 		if x != 0 {
 			zero = false
 		}
 	}
 	if zero && declared.Metric == "cosine" {
-		return &Issue{Code: CodeInvalidVector, Path: path, Message: fmt.Sprintf("an all-zero vector has no direction, so space %q (cosine) cannot rank it", space)}
+		return &Issue{Code: CodeInvalidVector, Path: path(), Message: fmt.Sprintf("an all-zero vector has no direction, so space %q (cosine) cannot rank it", space)}
 	}
 	return nil
 }
@@ -689,6 +731,14 @@ func CheckEmbedQueryOutput(raw []byte, space string, m *Manifest) []Issue {
 	if len(raw) > EmbedQueryMaxResponseBytes {
 		return []Issue{{Code: CodeResponseTooLarge, Message: fmt.Sprintf("the response is %d bytes; an embed_query answer is at most %d", len(raw), EmbedQueryMaxResponseBytes)}}
 	}
+	if vector, ok := decodeEmbedQueryStrict(raw); ok {
+		if issue := checkVector("/vector", space, vector, m); issue != nil {
+			return []Issue{*issue}
+		}
+		return nil
+	}
+	// Any schema or syntax discrepancy takes the canonical path, which owns
+	// the exact jsonschema error reporting.
 	if issues := ValidateDocument("ingestion-embed-query-response.schema.json", raw); len(issues) > 0 {
 		return issues
 	}
@@ -714,4 +764,327 @@ func Float32s[T float32 | float64](vector []T) []float32 {
 		out[i] = float32(x)
 	}
 	return out
+}
+
+// scanIndexableText counts the code points of s in one pass and reports
+// whether s is free of NUL characters and valid UTF-8, fusing the former
+// strings.ContainsRune, utf8.ValidString and utf8.RuneCountInString passes.
+// The count is meaningful only when clean is true.
+func scanIndexableText(s string) (runes int, clean bool) {
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c == 0 {
+				return 0, false
+			}
+			i++
+			runes++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			return 0, false
+		}
+		i += size
+		runes++
+	}
+	return runes, true
+}
+
+// lexicalTextIssue judges a segment's lexical text; code is empty when the
+// engine can index it.
+func lexicalTextIssue(text string) (code, message string) {
+	n, clean := scanIndexableText(text)
+	switch {
+	case !clean:
+		return CodeInvalidLexicalText, "the lexical text contains a NUL character or invalid UTF-8, which the engine cannot index"
+	case n > MaxLexicalTextRunes:
+		return CodeLexicalTextTooLarge, fmt.Sprintf("the lexical text has %d code points; the engine indexes at most %d", n, MaxLexicalTextRunes)
+	}
+	return "", ""
+}
+
+// provenanceIssue judges a segment's provenance as the engine stores it: the
+// size of its re-serialized JSON, then NUL characters. code is empty when the
+// engine can store it.
+func provenanceIssue(raw json.RawMessage) (code, message string) {
+	if n, ok := compactProvenanceLen(raw); ok {
+		// Without a backslash no string can hold a NUL: JSON forbids raw
+		// control characters, so a NUL needs the \u0000 escape.
+		if n > MaxProvenanceBytes {
+			return CodeProvenanceTooLarge, fmt.Sprintf("the provenance serializes to %d bytes of JSON; the engine stores at most %d", n, MaxProvenanceBytes)
+		}
+		return "", ""
+	}
+	var provenance any
+	_ = json.Unmarshal(raw, &provenance)
+	compact, _ := json.Marshal(provenance)
+	switch {
+	case len(compact) > MaxProvenanceBytes:
+		return CodeProvenanceTooLarge, fmt.Sprintf("the provenance serializes to %d bytes of JSON; the engine stores at most %d", len(compact), MaxProvenanceBytes)
+	case containsNUL(provenance):
+		return CodeInvalidProvenance, "the provenance contains a NUL character, which the engine cannot store"
+	}
+	return "", ""
+}
+
+// provenanceMaxObjectKeys bounds the per-object duplicate-key scan of
+// compactProvenanceLen; larger objects take the decoding path.
+const provenanceMaxObjectKeys = 64
+
+// provenanceMaxDepth bounds the nesting compactProvenanceLen follows; deeper
+// documents take the decoding path, which owns the decoder's depth limit.
+const provenanceMaxDepth = 512
+
+type provenanceFrame struct {
+	object   bool
+	wantKey  bool
+	keyStart int
+}
+
+// compactProvenanceLen computes len(json.Marshal(v)) for v decoded from raw
+// into an any, without decoding: whitespace drops, strings gain the escapes
+// json.Marshal adds (<, >, & and U+2028/U+2029 become six-byte \u escapes),
+// numbers take their float64 re-encoding. raw must be valid JSON (the strict
+// decoder and the RawMessage fallback both guarantee it). ok is false, and
+// the caller must decode, when raw holds a backslash (escapes, including
+// \u0000), invalid UTF-8, a number float64 cannot hold, a duplicate object
+// key (the decoder keeps only the last) or an object with more than
+// provenanceMaxObjectKeys keys.
+func compactProvenanceLen(raw []byte) (n int, ok bool) {
+	var keyBuf [provenanceMaxObjectKeys][]byte
+	keys := keyBuf[:0]
+	var frameBuf [16]provenanceFrame
+	frames := frameBuf[:0]
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			i++
+		case '{':
+			if len(frames) >= provenanceMaxDepth {
+				return 0, false
+			}
+			frames = append(frames, provenanceFrame{object: true, wantKey: true, keyStart: len(keys)})
+			n++
+			i++
+		case '[':
+			if len(frames) >= provenanceMaxDepth {
+				return 0, false
+			}
+			frames = append(frames, provenanceFrame{keyStart: len(keys)})
+			n++
+			i++
+		case '}', ']':
+			if len(frames) == 0 {
+				return 0, false
+			}
+			keys = keys[:frames[len(frames)-1].keyStart]
+			frames = frames[:len(frames)-1]
+			n++
+			i++
+		case ',':
+			if len(frames) > 0 && frames[len(frames)-1].object {
+				frames[len(frames)-1].wantKey = true
+			}
+			n++
+			i++
+		case ':':
+			n++
+			i++
+		case '"':
+			j := i + 1
+			size := 2
+			for {
+				if j >= len(raw) {
+					return 0, false
+				}
+				b := raw[j]
+				if b == '"' {
+					break
+				}
+				if b == '\\' || b < 0x20 {
+					return 0, false
+				}
+				if b < utf8.RuneSelf {
+					if b == '<' || b == '>' || b == '&' {
+						size += 6
+					} else {
+						size++
+					}
+					j++
+					continue
+				}
+				r, w := utf8.DecodeRune(raw[j:])
+				if r == utf8.RuneError && w == 1 {
+					return 0, false
+				}
+				if r == ' ' || r == ' ' {
+					size += 6
+				} else {
+					size += w
+				}
+				j += w
+			}
+			if top := len(frames) - 1; top >= 0 && frames[top].object && frames[top].wantKey {
+				key := raw[i+1 : j]
+				siblings := keys[frames[top].keyStart:]
+				if len(siblings) >= provenanceMaxObjectKeys {
+					return 0, false
+				}
+				for _, k := range siblings {
+					if string(k) == string(key) {
+						return 0, false
+					}
+				}
+				keys = append(keys, key)
+				frames[top].wantKey = false
+			}
+			n += size
+			i = j + 1
+		case 't', 'f', 'n':
+			literal := "null"
+			if c == 't' {
+				literal = "true"
+			} else if c == 'f' {
+				literal = "false"
+			}
+			if len(raw)-i < len(literal) || string(raw[i:i+len(literal)]) != literal {
+				return 0, false
+			}
+			n += len(literal)
+			i += len(literal)
+		default:
+			j := i
+			simple := true
+			digits := 0
+			for j < len(raw) {
+				b := raw[j]
+				if b >= '0' && b <= '9' {
+					digits++
+				} else if b == '-' && j == i {
+					// sign of the integer part
+				} else if b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
+					simple = false
+				} else {
+					break
+				}
+				j++
+			}
+			if j == i {
+				return 0, false
+			}
+			if simple && digits <= 15 {
+				// An integer below 10^15 survives float64 exactly and
+				// re-encodes to the same digits.
+				n += j - i
+			} else {
+				w, ok := float64JSONLen(bytesAsString(raw[i:j]))
+				if !ok {
+					return 0, false
+				}
+				n += w
+			}
+			i = j
+		}
+	}
+	return n, len(frames) == 0
+}
+
+// float64JSONLen is the length of json.Marshal of the float64 a JSON number
+// token decodes to.
+func float64JSONLen(token string) (int, bool) {
+	f, err := strconv.ParseFloat(token, 64)
+	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+		return 0, false
+	}
+	var buf [40]byte
+	format := byte('f')
+	if abs := math.Abs(f); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	b := strconv.AppendFloat(buf[:0], f, format, -1, 64)
+	if format == 'e' {
+		// json.Marshal writes e-09 as e-9.
+		if m := len(b); m >= 4 && b[m-4] == 'e' && b[m-3] == '-' && b[m-2] == '0' {
+			return m - 1, true
+		}
+	}
+	return len(b), true
+}
+
+// decodeEmbedQueryStrict decodes an embed_query answer in one pass while
+// enforcing ingestion-embed-query-response.schema.json: one object whose only
+// member is "vector", an array of 1 to 4096 numbers. Any schema or syntax
+// discrepancy, a duplicate member or a number float64 cannot hold returns
+// ok=false so the caller falls back to ValidateDocument.
+func decodeEmbedQueryStrict(raw []byte) ([]float64, bool) {
+	s := segJSONScanner{b: raw}
+	s.skipWS()
+	if !s.consume('{') {
+		return nil, false
+	}
+	s.skipWS()
+	key, ok := s.parseString()
+	if !ok || key != "vector" {
+		return nil, false
+	}
+	s.skipWS()
+	if !s.consume(':') {
+		return nil, false
+	}
+	s.skipWS()
+	if !s.consume('[') {
+		return nil, false
+	}
+	s.skipWS()
+	// Count the elements first so the vector is allocated once at its size.
+	vector := make([]float64, 0, embedQueryCapHint(raw[s.i:]))
+	for {
+		tok, ok := s.scanNumber()
+		if !ok {
+			return nil, false
+		}
+		v, err := strconv.ParseFloat(bytesAsString(tok), 64)
+		if err != nil {
+			return nil, false
+		}
+		vector = append(vector, v)
+		if len(vector) > 4096 {
+			return nil, false
+		}
+		s.skipWS()
+		if s.consume(',') {
+			s.skipWS()
+			continue
+		}
+		if s.consume(']') {
+			break
+		}
+		return nil, false
+	}
+	s.skipWS()
+	if !s.consume('}') {
+		return nil, false
+	}
+	s.skipWS()
+	if s.i != len(s.b) {
+		return nil, false
+	}
+	return vector, true
+}
+
+// embedQueryCapHint estimates the element count of the number array that
+// rest starts inside: one more than its commas before the closing bracket.
+func embedQueryCapHint(rest []byte) int {
+	n := 1
+	for _, c := range rest {
+		if c == ']' {
+			break
+		}
+		if c == ',' {
+			n++
+		}
+	}
+	return min(n, 4096)
 }

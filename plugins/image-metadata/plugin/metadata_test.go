@@ -1,13 +1,17 @@
 package plugin
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
 	"image/color"
+	"math"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -376,4 +380,351 @@ func TestFirstRealValueWins(t *testing.T) {
 	if got := clean("Harbour\u202eat\u200b dusk\ufeff", maxFieldRunes); got != "Harbour at dusk" {
 		t.Fatalf("cleaned %q", got)
 	}
+}
+
+// cleanReference is the previous multi-pass clean implementation, kept as a
+// parity oracle and benchmark baseline.
+func cleanReference(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	s = strings.ToValidUTF8(s, "")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if utf8.RuneCountInString(s) > limit {
+		s = strings.TrimSpace(string([]rune(s)[:limit]))
+	}
+	return s
+}
+
+// decodeTextScalar is the previous decodeText implementation using a scalar
+// byte loop, kept as a parity oracle and benchmark baseline.
+func decodeTextScalar(b []byte) string {
+	if i := indexByteScalar(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	runes := make([]rune, len(b))
+	for i, c := range b {
+		runes[i] = rune(c)
+	}
+	return string(runes)
+}
+
+func indexByteScalar(b []byte, c byte) int {
+	for i, v := range b {
+		if v == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestCleanParity(t *testing.T) {
+	// Explicit expectations for tricky cases so regressions cannot be masked by
+	// a shared mistake in the reference oracle.
+	explicit := []struct {
+		name  string
+		in    string
+		limit int
+		want  string
+	}{
+		{"empty", "", 10, ""},
+		{"zero limit", "hello", 0, ""},
+		{"negative limit", "hello", -1, ""},
+		{"clean ascii exact limit", "hello", 5, "hello"},
+		{"clean ascii with single space", "hello world", 11, "hello world"},
+		{"leading and trailing space", "  hello world  ", 20, "hello world"},
+		{"repeated spaces", "hello   world", 20, "hello world"},
+		{"all spaces", "   \t\r\n  ", 20, ""},
+		{"invalid utf8 dropped without space", "a\xffb", 10, "ab"},
+		{"invalid utf8 run dropped", "a\xff\xfe\x80b", 10, "ab"},
+		{"invalid utf8 inside spaces", "a \xff b", 10, "a b"},
+		{"invalid utf8 truncated multibyte", "a\xe2\x80b\xf0\x9f\x98c", 10, "abc"},
+		{"invalid utf8 overlong and surrogate", "a\xc0\xafb\xed\xa0\x80c", 10, "abc"},
+		{"invalid utf8 only", "\xff\xfe\x80", 10, ""},
+		{"valid U+FFFD kept while invalid dropped", "a\xef\xbf\xbd\xffb", 10, "a\ufffdb"},
+		{"ascii control chars", "\x00a\x01b\x1fc\x7fd", 20, "a b c d"},
+		{"c1 control chars", "a\u0080b\u0085c\u009fd", 20, "a b c d"},
+		{"bidi overrides and isolates (Cf)", "a\u202eb\u202ac\u202cd\u2066e\u2069f", 20, "a b c d e f"},
+		{"zero-width BOM soft-hyphen (Cf)", "\ufeffa\u200bb\u200cc\u200dd\u00ade\u200ef\u200fg", 20, "a b c d e f g"},
+		{"line and paragraph separators", "a\u2028b\u2029c\u2028\u2029d", 20, "a b c d"},
+		{"unicode spaces", "a\u00a0b\u2000c\u202fd\u3000e", 20, "a b c d e"},
+		{"limit cuts at word end", "abc def", 3, "abc"},
+		{"limit cuts on space trims trailing", "abc def", 4, "abc"},
+		{"limit includes next word char", "abc def", 5, "abc d"},
+		{"limit 1 with spaces", "  a b  ", 1, "a"},
+		{"limit cuts multibyte on space", "éé éé", 3, "éé"},
+		{"limit includes multibyte after space", "éé éé", 4, "éé é"},
+		{"limit with cf separator at boundary", "ab\u202ecd", 3, "ab"},
+		{"limit with U+2028 at boundary", "ab\u2028cd", 3, "ab"},
+		{"limit with invalid utf8 before boundary", "ab\xffcd", 3, "abc"},
+		{"limit with invalid utf8 inside boundary space", "ab \xff cd", 3, "ab"},
+		{"4-byte emoji rune counting", "🌅🌄 🌊🏄", 3, "🌅🌄"},
+		{"4-byte emoji past space", "🌅🌄 🌊🏄", 4, "🌅🌄 🌊"},
+		{"max int limit clean", "Harbour at dusk", math.MaxInt, "Harbour at dusk"},
+		{"max int limit dirty", "  Café\u202eterrace  ", math.MaxInt, "Café terrace"},
+	}
+	for _, tc := range explicit {
+		t.Run(tc.name, func(t *testing.T) {
+			got := clean(tc.in, tc.limit)
+			if got != tc.want {
+				t.Fatalf("clean(%q, %d) = %q, want %q", tc.in, tc.limit, got, tc.want)
+			}
+			if tc.limit >= 0 {
+				if ref := cleanReference(tc.in, tc.limit); got != ref {
+					t.Fatalf("clean(%q, %d) = %q, reference = %q", tc.in, tc.limit, got, ref)
+				}
+			}
+		})
+	}
+
+	// Exhaustive limit sweep over a wide variety of inputs.
+	inputs := []string{
+		"",
+		" ",
+		"a",
+		"ab",
+		"a b",
+		"  a  b  c  ",
+		"Harbour at dusk",
+		"Harbour  at dusk",
+		"Harbour at dusk ",
+		" Harbour at dusk",
+		"Line\x01one\r\n\tline   two \x7f",
+		"\ufeff\u202eHarbour\u200b\u2028at\u2029dusk\u00a0\u3000!",
+		"Café\xff terrace\xfe\x80 \xef\xbf\xbd 夕暮れ 🌅🌄",
+		"\xff\xfe\xc0\xaf\xed\xa0\x80",
+		"a\xffb\xfec\xe2\x80d",
+		"a \xff b \xe2\x80 c \xef\xbf\xbd d",
+		"éé\u200bçç\u2028üü\u2029öö",
+		strings.Repeat("a ", 20),
+		strings.Repeat("é ", 20),
+	}
+	limits := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 20, 32, 64, 200}
+	for _, in := range inputs {
+		for _, limit := range limits {
+			got := clean(in, limit)
+			want := cleanReference(in, limit)
+			if got != want {
+				t.Fatalf("clean(%q, %d) = %q, want %q", in, limit, got, want)
+			}
+		}
+	}
+
+	// Randomized mixed corpus covering arbitrary combinations of ASCII,
+	// controls, Cf, Unicode spaces, multibyte runes, and invalid UTF-8 bytes.
+	alphabet := []string{
+		"a", "Z", "0", " ", "  ", "\t", "\n", "\r", "\x00", "\x01", "\x7f",
+		"\u0085", "\u00a0", "\u00ad", "\u200b", "\u200d", "\u2028", "\u2029",
+		"\u202e", "\u2066", "\u3000", "\ufeff", "\ufffd",
+		"é", "ü", "日", "🌅",
+		"\xff", "\xfe", "\x80", "\xc0\xaf", "\xe2\x80", "\xed\xa0\x80",
+	}
+	rng := rand.New(rand.NewPCG(42, 99))
+	var sb strings.Builder
+	for range 500 {
+		sb.Reset()
+		n := rng.IntN(24)
+		for range n {
+			sb.WriteString(alphabet[rng.IntN(len(alphabet))])
+		}
+		in := sb.String()
+		for _, limit := range []int{0, 1, 2, 3, 5, 8, 13, 32} {
+			got := clean(in, limit)
+			want := cleanReference(in, limit)
+			if got != want {
+				t.Fatalf("random clean(%q, %d) = %q, want %q", in, limit, got, want)
+			}
+		}
+	}
+}
+
+func TestCleanAllUnicodeCodePoints(t *testing.T) {
+	// Verify every valid Unicode scalar value matches the exact separator
+	// classification of the reference pipeline.
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if r >= 0xD800 && r <= 0xDFFF {
+			continue
+		}
+		var buf [utf8.UTFMax + 2]byte
+		buf[0] = 'a'
+		n := utf8.EncodeRune(buf[1:], r)
+		buf[1+n] = 'b'
+		in := string(buf[:2+n])
+		wantSep := unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' || unicode.IsSpace(r)
+		want := in
+		if wantSep {
+			want = "a b"
+		}
+		if got := clean(in, 10); got != want {
+			t.Fatalf("U+%04X: clean(%q, 10) = %q, want %q", r, in, got, want)
+		}
+	}
+}
+
+func TestCleanAllocations(t *testing.T) {
+	zeroAllocCases := []struct {
+		name  string
+		in    string
+		limit int
+	}{
+		{"empty", "", maxFieldRunes},
+		{"clean ascii short", "Harbour at dusk", maxFieldRunes},
+		{"clean ascii exact limit", "Harbour at dusk", len("Harbour at dusk")},
+		{"clean ascii caption", strings.Repeat("Harbour at dusk. ", 20)[:339], maxCaptionRunes},
+		{"all blank", "   \t\r\n\x00\u202e\ufeff   ", maxFieldRunes},
+		{"all invalid utf8", "\xff\xfe\x80\xc0", maxFieldRunes},
+	}
+	for _, tc := range zeroAllocCases {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() {
+				_ = clean(tc.in, tc.limit)
+			})
+			if allocs != 0 {
+				t.Fatalf("clean(%q, %d): %.1f allocs/op, want 0", tc.in, tc.limit, allocs)
+			}
+		})
+	}
+
+	singleAllocCases := []struct {
+		name  string
+		in    string
+		limit int
+	}{
+		{"dirty ascii", "  Line\x01one\r\n\tline   two \x7f", maxFieldRunes},
+		{"utf8 within limit", "Quai à l'aube / Café terrace", maxFieldRunes},
+		{"truncated ascii", strings.Repeat("a", maxCaptionRunes+200), maxCaptionRunes},
+	}
+	for _, tc := range singleAllocCases {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() {
+				_ = clean(tc.in, tc.limit)
+			})
+			if allocs != 1 {
+				t.Fatalf("clean(%q, %d): %.1f allocs/op, want 1", tc.in, tc.limit, allocs)
+			}
+		})
+	}
+}
+
+func TestDecodeTextParity(t *testing.T) {
+	longASCII := bytes.Repeat([]byte("Harbour at dusk. "), 128)
+	longWithNUL := append(append([]byte{}, longASCII...), 0, 'x', 'y')
+	cases := [][]byte{
+		nil,
+		{},
+		{0},
+		[]byte("Harbour at dusk"),
+		[]byte("Harbour at dusk\x00trailing"),
+		[]byte("Caf\xe9 terrace"),
+		[]byte("Caf\xe9 terrace\x00ignored"),
+		[]byte("Quai à l'aube\x00ignored"),
+		longASCII,
+		longWithNUL,
+	}
+	for i, b := range cases {
+		if got, want := decodeText(b), decodeTextScalar(b); got != want {
+			t.Fatalf("case %d: decodeText = %q, want %q", i, got, want)
+		}
+	}
+}
+
+var benchStringSink string
+
+func BenchmarkClean(b *testing.B) {
+	cases := []struct {
+		name  string
+		in    string
+		limit int
+	}{
+		{"clean_ascii_short", "Harbour at dusk", maxFieldRunes},
+		{"clean_ascii_caption", strings.Repeat("Fishing boats moored along the old harbour wall. ", 6)[:293], maxCaptionRunes},
+		{"dirty_ws_ctrl_cf", "  Fishing\tboats\r\nmoored   along\x01the\u202eold\u200b harbour\u2028wall.\ufeff  ", maxCaptionRunes},
+		{"utf8_multilingual", "Quai à l'aube / 夕暮れの港 / Café terrace", maxCaptionRunes},
+		{"invalid_utf8", "Harbour\xff\xfe at\xe2\x80 dusk \xc0\xaf", maxFieldRunes},
+		{"truncated_ascii", strings.Repeat("Harbour at dusk. ", 150), maxCaptionRunes},
+		{"truncated_utf8", strings.Repeat("Quai à l'aube. ", 180), maxCaptionRunes},
+		{"all_blank", "   \t\r\n\x00  ", maxFieldRunes},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name+"/old", func(b *testing.B) {
+			b.ReportAllocs()
+			var out string
+			for b.Loop() {
+				out = cleanReference(tc.in, tc.limit)
+			}
+			benchStringSink = out
+		})
+		b.Run(tc.name+"/new", func(b *testing.B) {
+			b.ReportAllocs()
+			var out string
+			for b.Loop() {
+				out = clean(tc.in, tc.limit)
+			}
+			benchStringSink = out
+		})
+	}
+}
+
+func BenchmarkDecodeText(b *testing.B) {
+	makePayload := func(n int, nulAt int) []byte {
+		p := bytes.Repeat([]byte("Harbour at dusk. "), (n/17)+1)[:n]
+		if nulAt >= 0 && nulAt < n {
+			p[nulAt] = 0
+		}
+		return p
+	}
+	cases := []struct {
+		name string
+		in   []byte
+	}{
+		{"short_24_nul", makePayload(24, 18)},
+		{"caption_256_nul", makePayload(256, 240)},
+		{"caption_2048_nul", makePayload(2048, 2000)},
+		{"caption_2048_no_nul", makePayload(2048, -1)},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name+"/scalar", func(b *testing.B) {
+			b.ReportAllocs()
+			var out string
+			for b.Loop() {
+				out = decodeTextScalar(tc.in)
+			}
+			benchStringSink = out
+		})
+		b.Run(tc.name+"/simd", func(b *testing.B) {
+			b.ReportAllocs()
+			var out string
+			for b.Loop() {
+				out = decodeText(tc.in)
+			}
+			benchStringSink = out
+		})
+	}
+}
+
+var benchMetaSink imageMeta
+
+func BenchmarkExtractMetadata(b *testing.B) {
+	img := fillImage(8, 6, gray)
+	photo := makeJPEG(b, img,
+		exifSegment(sampleEXIF(le, 6)),
+		iptcSegment(sampleIPTC()),
+		xmpSegment(xmpPacket(sampleXMPElements)),
+	)
+	h := imageHeader{format: "jpeg", width: 8, height: 6}
+	b.ReportAllocs()
+	var m imageMeta
+	for b.Loop() {
+		m = extractMetadata(photo, h)
+	}
+	benchMetaSink = m
 }

@@ -297,31 +297,58 @@ func (s SubmissionStore) withdrawAttempt(ctx context.Context, scope corpus.Scope
 	if err != nil {
 		return content.Receipt{}, err
 	}
+	requestDigest := sha256.Sum256(canonical)
+	recordID := content.StableID("record", scope.Organization, w.Source.CorpusID, w.Source.Namespace, w.Source.RecordKey)
 	tx, err := database(ctx, s.Pool).Begin(ctx)
 	if err != nil {
 		return content.Receipt{}, err
 	}
 	defer rollbackTx(ctx, tx)
-	if err = lockProjectionRouting(ctx, tx); err != nil {
-		return content.Receipt{}, err
-	}
-	if err = lockJournalRequest(ctx, tx, scope.Organization, "withdrawal", w.Key); err != nil {
-		return content.Receipt{}, err
-	}
-	recordID := content.StableID("record", scope.Organization, w.Source.CorpusID, w.Source.Namespace, w.Source.RecordKey)
-	if err = lockJournalRecord(ctx, tx, scope.Organization, recordID); err != nil {
-		return content.Receipt{}, err
-	}
-	requestDigest := sha256.Sum256(canonical)
-	if err = lockJournal(ctx, tx, scope.Organization); err != nil {
-		return content.Receipt{}, err
-	}
+
+	// Acquire routing, request, Record and journal fences in that order, then
+	// run the guarded replay/corpus lookup and the Record fence advance in the
+	// same round trip. Separate statements keep fresh READ COMMITTED snapshots
+	// after each lock; the mutations are guarded so a replay or a missing
+	// Corpus changes nothing it could commit.
+	guard := &pgx.Batch{}
+	guard.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	queueJournalClaim(guard, scope.Organization, "withdrawal", w.Key)
+	queueJournalClaim(guard, scope.Organization, "record", recordID)
+	guard.Queue(`SELECT id FROM records WHERE organization=$1 AND id=$2 AND `+parallelJournalSQL+` FOR UPDATE`, scope.Organization, recordID)
+	guard.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, scope.Organization)
+	guard.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, scope.Organization)
+	lookupIndex := guard.Len()
 	query, args := buildAcceptLookupQuery(ctx, scope.Organization, "withdrawal", w.Key, recordID, w.Source.CorpusID)
-	row, err := scanReplayReceiptRow(tx.QueryRow(ctx, query, args...))
+	guard.Queue(query, args...)
+	const fresh = ` EXISTS(SELECT 1 FROM corpora WHERE organization=$1 AND id=$3)
+ AND NOT EXISTS(SELECT 1 FROM ingestion_receipts WHERE organization=$1 AND route_family='withdrawal' AND request_key=$4)`
+	guard.Queue(`INSERT INTO records(organization,id,corpus_id,namespace,record_key)
+ SELECT $1,$2,$3,$5,$6 WHERE`+fresh+` ON CONFLICT DO NOTHING`, scope.Organization, recordID, w.Source.CorpusID, w.Key, w.Source.Namespace, w.Source.RecordKey)
+	guard.Queue(`SELECT withdrawn FROM records WHERE organization=$1 AND id=$2 AND`+fresh+` FOR UPDATE`, scope.Organization, recordID, w.Source.CorpusID, w.Key)
+	guard.Queue(`UPDATE records SET acceptance_order=acceptance_order+1,withdrawn=true,withdrawn_at=CASE WHEN withdrawn THEN withdrawn_at ELSE clock_timestamp() END
+ WHERE organization=$1 AND id=$2 AND`+fresh+` RETURNING acceptance_order`, scope.Organization, recordID, w.Source.CorpusID, w.Key)
+	guardResults := tx.SendBatch(ctx, guard)
+	for range lookupIndex {
+		if _, err = guardResults.Exec(); err != nil {
+			_ = guardResults.Close()
+			return content.Receipt{}, err
+		}
+	}
+	row, err := scanReplayReceiptRow(guardResults.QueryRow())
 	if err != nil {
+		_ = guardResults.Close()
 		return content.Receipt{}, err
 	}
+	_, insertErr := guardResults.Exec()
+	var priorWithdrawn bool
+	priorErr := guardResults.QueryRow().Scan(&priorWithdrawn)
+	var order int64
+	updateErr := guardResults.QueryRow().Scan(&order)
+	closeErr := guardResults.Close()
 	if row.replayID != nil {
+		if closeErr != nil {
+			return content.Receipt{}, closeErr
+		}
 		if !requestMatchesDigest(row.previous, row.previousDigest, canonical, requestDigest) {
 			return content.Receipt{}, content.ErrConflict
 		}
@@ -340,33 +367,26 @@ func (s SubmissionStore) withdrawAttempt(ctx context.Context, scope corpus.Scope
 	if !row.corpusExists {
 		return content.Receipt{}, corpus.ErrNotFound
 	}
+	for _, err := range []error{insertErr, priorErr, updateErr, closeErr} {
+		if err != nil {
+			return content.Receipt{}, err
+		}
+	}
 	requestCopy, receiptCommand, _ := importRequestStorage(canonical, s.RetainImportAuditDetail)
-	if _, err = tx.Exec(ctx, `INSERT INTO records(organization,id,corpus_id,namespace,record_key) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, scope.Organization, recordID, w.Source.CorpusID, w.Source.Namespace, w.Source.RecordKey); err != nil {
-		return content.Receipt{}, err
-	}
-	var priorWithdrawn bool
-	if err = tx.QueryRow(ctx, "SELECT withdrawn FROM records WHERE organization=$1 AND id=$2 FOR UPDATE", scope.Organization, recordID).Scan(&priorWithdrawn); err != nil {
-		return content.Receipt{}, err
-	}
-	var order int64
-	if err = tx.QueryRow(ctx, "UPDATE records SET acceptance_order=acceptance_order+1,withdrawn=true,withdrawn_at=CASE WHEN withdrawn THEN withdrawn_at ELSE clock_timestamp() END WHERE organization=$1 AND id=$2 RETURNING acceptance_order", scope.Organization, recordID).Scan(&order); err != nil {
-		return content.Receipt{}, err
-	}
-	if _, err = tx.Exec(ctx, "INSERT INTO tombstones(organization,record_id) VALUES($1,$2) ON CONFLICT DO NOTHING", scope.Organization, recordID); err != nil {
-		return content.Receipt{}, err
-	}
 	digest := content.Hash(canonical)
 	receiptID := content.StableID("receipt", scope.Organization, "withdrawal", w.Key)
-	_, err = tx.Exec(ctx, `INSERT INTO ingestion_receipts(organization,id,route_family,request_key,canonical_request,command,corpus_id,record_id,acceptance_order,slot,digest,state,outcome,processing,error_code,request_digest) VALUES($1,$2,'withdrawal',$3,$4,$5,$6,$7,$8,$9,$10,'resolved','withdrawal_applied','idle','',$11)`, scope.Organization, receiptID, w.Key, requestCopy, receiptCommand, w.Source.CorpusID, recordID, order, "withdrawal:"+w.Key, digest, requestDigest[:])
-	if err != nil {
-		return content.Receipt{}, err
-	}
+	// Store the absorbing Tombstone, the resolved Receipt and the Record event
+	// together; the transaction still owns the fences taken above.
+	writes := &pgx.Batch{}
+	writes.Queue("INSERT INTO tombstones(organization,record_id) VALUES($1,$2) ON CONFLICT DO NOTHING", scope.Organization, recordID)
+	writes.Queue(`INSERT INTO ingestion_receipts(organization,id,route_family,request_key,canonical_request,command,corpus_id,record_id,acceptance_order,slot,digest,state,outcome,processing,error_code,request_digest) VALUES($1,$2,'withdrawal',$3,$4,$5,$6,$7,$8,$9,$10,'resolved','withdrawal_applied','idle','',$11)`, scope.Organization, receiptID, w.Key, requestCopy, receiptCommand, w.Source.CorpusID, recordID, order, "withdrawal:"+w.Key, digest, requestDigest[:])
 	// Emit the Record event exactly once per identity, even across repeat
 	// withdrawals with different request keys.
 	if !priorWithdrawn {
-		if err = appendEvent(ctx, tx, eventInput{Organization: scope.Organization, CorpusID: w.Source.CorpusID, Kind: "record.withdrawn", Resource: "record", ResourceID: recordID, MutationID: content.StableID("withdrawal", recordID)}); err != nil {
-			return content.Receipt{}, err
-		}
+		queueEvent(ctx, writes, eventInput{Organization: scope.Organization, CorpusID: w.Source.CorpusID, Kind: "record.withdrawn", Resource: "record", ResourceID: recordID, MutationID: content.StableID("withdrawal", recordID)})
+	}
+	if err = tx.SendBatch(ctx, writes).Close(); err != nil {
+		return content.Receipt{}, err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return content.Receipt{}, err

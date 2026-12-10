@@ -137,6 +137,66 @@ test("a failed logo is retried only after ten minutes", (t) => {
   );
 });
 
+test("a canvas that throws while rounding is dropped for the next logo", () => {
+  install();
+  const made = [];
+  let tainted = true;
+  const marked = () => {
+    const data = new Uint8ClampedArray(64 * 64 * 4);
+    for (let y = 16; y < 48; y++)
+      for (let x = 16; x < 48; x++) {
+        const i = (y * 64 + x) * 4;
+        data[i] = data[i + 1] = data[i + 2] = 255;
+        data[i + 3] = 255;
+      }
+    return data;
+  };
+  const previous = globalThis.document;
+  globalThis.document = {
+    createElement() {
+      const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          clearRect() {},
+          drawImage() {},
+          fillRect() {},
+          getImageData: () => {
+            if (tainted) throw new Error("tainted canvas");
+            return { data: marked() };
+          },
+          set fillStyle(_value) {},
+          set imageSmoothingQuality(_value) {},
+        }),
+        toDataURL: () => "data:image/png;base64,rounded",
+      };
+      made.push(canvas);
+      return canvas;
+    },
+  };
+  try {
+    // A tainted icon makes round() throw: its URL is kept as the fallback and
+    // the scratch canvases that touched it are dropped.
+    subscribeLogo(freshId(), () => {});
+    FakeImage.all.at(-1).load(64, 64);
+    assert.equal(made.length, 2);
+
+    // The next icon gets a fresh pair, never the tainted one.
+    tainted = false;
+    subscribeLogo(freshId(), () => {});
+    FakeImage.all.at(-1).load(64, 64);
+    assert.equal(made.length, 4);
+
+    // Leave the shared scratch empty for the reuse test that follows.
+    tainted = true;
+    subscribeLogo(freshId(), () => {});
+    FakeImage.all.at(-1).load(64, 64);
+  } finally {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  }
+});
+
 test("rounding reuses one pair of scratch canvases for every icon", () => {
   install();
   const made = [];

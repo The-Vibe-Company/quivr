@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -145,7 +147,7 @@ func TestGenrePriorLanguageParityFREN(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var enP, frP [][]string
+			var enP, frP genrePhraseIndex
 			if tc.enPhrase != "" {
 				enP = compileGenrePhrases([]string{tc.enPhrase})
 				frP = compileGenrePhrases([]string{tc.frPhrase})
@@ -320,4 +322,230 @@ func configurationForGenreTest(t *testing.T, endpoint, extra string) configurati
 		t.Fatal(err)
 	}
 	return cfg
+}
+
+// legacyGenreFeatures is the pre-index implementation of extractGenreFeatures
+// (three separator scans, FieldsFunc tokenization, linear phrase scan). It is
+// the reference that the optimized path must match bit for bit.
+func legacyGenreFeatures(title, lead string, phrases [][]string) genreFeatures {
+	var f genreFeatures
+	seps := strings.Count(title, "|") + strings.Count(title, ";") + strings.Count(title, "•")
+	f.TitleSeparators = float64(min(seps, 3)) / 3.0
+	f.TimestampDensity = float64(min(genreClockMarkers(lead), 5)) / 5.0
+	f.BulletDensity = genreBulletDensity(lead)
+	if words := legacyGenreWordCount(lead); words > 0 && words < genreShortLeadWordLimit {
+		f.ShortLead = 1.0
+	}
+	if len(phrases) > 0 {
+		titleScore := legacyGenrePhraseScore(legacyGenreFoldTokens(title), phrases)
+		headTokens := legacyGenreFoldTokens(genreLeadHead(lead))
+		if len(headTokens) > genreLeadHeadMaxTokens {
+			headTokens = headTokens[:genreLeadHeadMaxTokens]
+		}
+		leadScore := legacyGenrePhraseScore(headTokens, phrases)
+		f.PhraseMatch = max(titleScore, leadScore)
+	}
+	return f
+}
+
+func legacyCompileGenrePhrases(raw []string) [][]string {
+	out := make([][]string, 0, len(raw))
+	for _, p := range raw {
+		if toks := legacyGenreFoldTokens(p); len(toks) > 0 {
+			out = append(out, toks)
+		}
+	}
+	return out
+}
+
+func legacyGenreFoldTokens(s string) []string {
+	raw := strings.FieldsFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	out := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		if f := foldWord(tok); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func legacyGenreWordCount(s string) int {
+	n := 0
+	inWord := false
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if !inWord {
+				n++
+				inWord = true
+			}
+		} else {
+			inWord = false
+		}
+	}
+	return n
+}
+
+func legacyGenrePhraseScore(words []string, list [][]string) float64 {
+	first := -1
+	for _, p := range list {
+		for i := 0; i+len(p) <= len(words) && (first < 0 || i < first); i++ {
+			if genreEqualWordsLegacy(words[i:i+len(p)], p) {
+				first = i
+				break
+			}
+		}
+	}
+	switch {
+	case first < 0:
+		return 0
+	case first <= 1:
+		return 1
+	default:
+		return 0.5
+	}
+}
+
+func genreEqualWordsLegacy(a, b []string) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+var genreFixturePhrases = []string{
+	"daily briefing", "revue de presse", "morning roundup", "what to watch", "en bref",
+	"live updates", "the week ahead", "agenda du jour", "à la une", "Œuvres choisies",
+	"news in brief", "top stories", "le point sur", "today in", "weekend reading",
+}
+
+// genreRandomText draws words, separators, clock markers, bullets, mixed
+// case, accented and non-Latin runes and occasional invalid UTF-8.
+func genreRandomText(r *rand.Rand, words int) string {
+	vocab := []string{
+		"daily", "Daily", "BRIEFING", "briefing", "revue", "de", "presse", "Presse", "morning", "roundup",
+		"what", "to", "watch", "en", "bref", "à", "la", "une", "Œuvres", "choisies", "ÉTÉ", "straße",
+		"東京", "Ⅻ", "ﬁnance", "café", "naïve", "x1", "2026", "today", "in", "top", "stories", "le", "point", "sur",
+	}
+	seps := []string{" ", " ", " ", ", ", " | ", "; ", " • ", "\n", "\n- ", "\n1. ", ": ", " 08:30 ", " 9h15 ", "\xff", "–", "'"}
+	var b strings.Builder
+	for range words {
+		b.WriteString(vocab[r.IntN(len(vocab))])
+		b.WriteString(seps[r.IntN(len(seps))])
+	}
+	return b.String()
+}
+
+func TestGenreFeaturesMatchLegacyImplementation(t *testing.T) {
+	r := rand.New(rand.NewPCG(34675, 7))
+	phraseSets := [][]string{
+		nil,
+		{"daily briefing"},
+		genreFixturePhrases,
+		{"to", "de la", "en bref en bref", "", "!!", "daily briefing", "daily briefing"},
+	}
+	for iter := range 4000 {
+		title := genreRandomText(r, r.IntN(12))
+		lead := genreRandomText(r, r.IntN(90))
+		raw := phraseSets[iter%len(phraseSets)]
+		got := extractGenreFeatures(title, lead, compileGenrePhrases(raw))
+		want := legacyGenreFeatures(title, lead, legacyCompileGenrePhrases(raw))
+		if got != want || math.Float64bits(got.listinessScore()) != math.Float64bits(want.listinessScore()) {
+			t.Fatalf("diverged from legacy for title=%q lead=%q phrases=%q:\n got %+v\nwant %+v", title, lead, raw, got, want)
+		}
+		if g, w := genreWordCount(lead), legacyGenreWordCount(lead); g != w {
+			t.Fatalf("genreWordCount(%q) = %d, want %d", lead, g, w)
+		}
+		if g, w := genreFoldTokens(title), legacyGenreFoldTokens(title); strings.Join(g, "\x00") != strings.Join(w, "\x00") || len(g) != len(w) {
+			t.Fatalf("genreFoldTokens(%q) = %q, want %q", title, g, w)
+		}
+	}
+}
+
+func TestGenreTitleSeparatorsSinglePass(t *testing.T) {
+	for _, tc := range []struct {
+		title string
+		want  int
+	}{
+		{"", 0},
+		{"plain headline", 0},
+		{"a | b", 1},
+		{"a ; b • c", 2},
+		{"a | b | c | d | e", 3},
+		{"•••", 3},
+		{"\xe2\x80", 0},       // truncated '•'
+		{"\xe2\x80\xa3 x", 0}, // '‣' shares the lead bytes but is not a separator
+		{"– — ·", 0},
+	} {
+		if got := genreTitleSeparators(tc.title); got != tc.want {
+			t.Errorf("genreTitleSeparators(%q) = %d, want %d", tc.title, got, tc.want)
+		}
+	}
+}
+
+func TestCompileGenrePhrasesIndexesByFirstToken(t *testing.T) {
+	idx := compileGenrePhrases([]string{"Daily Briefing", "daily news", "  ", "Revue de presse"})
+	if len(idx) != 2 || len(idx["daily"]) != 2 || len(idx["revue"]) != 1 {
+		t.Fatalf("unexpected index %q", idx)
+	}
+	if compileGenrePhrases(nil) != nil || compileGenrePhrases([]string{"--"}) != nil {
+		t.Fatal("phrases without tokens must compile to a nil index")
+	}
+	// A phrase longer than the remaining words cannot match, and the lead
+	// head is capped at genreLeadHeadMaxTokens words.
+	idx = compileGenrePhrases([]string{"in brief"})
+	if got := extractGenreFeatures("Markets in", "", idx).PhraseMatch; got != 0 {
+		t.Fatalf("truncated phrase matched: %v", got)
+	}
+	lead := strings.Repeat("word ", genreLeadHeadMaxTokens-1) + "in brief"
+	if got := extractGenreFeatures("Title", lead, idx).PhraseMatch; got != 0 {
+		t.Fatalf("phrase past the lead-head token cap matched: %v", got)
+	}
+}
+
+func genreBenchFixture() (title, lead string, raw []string) {
+	title = "Tuesday Morning Roundup: Harbour Strike | Budget Vote ; Regional Elections"
+	lead = "Port authorities announced on Tuesday that new automated gantry cranes will enter service next month after months of engineering testing across the northern maritime terminal, improving container throughput for regional exporters, cutting truck congestion near the gates, and reducing vessel turnaround times during peak shipping weeks."
+	raw = make([]string, 0, 60)
+	for i := range 4 {
+		for _, p := range genreFixturePhrases {
+			raw = append(raw, fmt.Sprintf("%s %d", p, i))
+		}
+	}
+	return title, lead, raw
+}
+
+func BenchmarkGenreFeaturesLegacy(b *testing.B) {
+	title, lead, raw := genreBenchFixture()
+	phrases := legacyCompileGenrePhrases(raw)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = legacyGenreFeatures(title, lead, phrases)
+	}
+}
+
+func BenchmarkGenreFeaturesIndexed(b *testing.B) {
+	title, lead, raw := genreBenchFixture()
+	phrases := compileGenrePhrases(raw)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = extractGenreFeatures(title, lead, phrases)
+	}
+}
+
+func BenchmarkGenreWordCountLegacy(b *testing.B) {
+	_, lead, _ := genreBenchFixture()
+	for b.Loop() {
+		_ = legacyGenreWordCount(lead)
+	}
+}
+
+func BenchmarkGenreWordCountASCII(b *testing.B) {
+	_, lead, _ := genreBenchFixture()
+	for b.Loop() {
+		_ = genreWordCount(lead)
+	}
 }

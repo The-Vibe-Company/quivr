@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"sync"
 )
 
 // Retriever answers searches in rounds (the retrieval Contribution, Plugin
@@ -311,6 +312,46 @@ func (p *Plugin) serveSearch(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+// rangeFeatureCache and versionFeatureCache memoize compatibility checks that
+// depend only on the manifest's Plugin API range or negotiated version, so a
+// search does not repeat regex, split and atoi work on every round.
+var (
+	rangeFeatureCache   sync.Map // map[string]bool, keyed by range+"\x00"+feature
+	versionFeatureCache sync.Map // map[string]bool, keyed by version+"\x00"+feature
+)
+
+func cachedStrictlySpeaksRange(r, feature string) bool {
+	key := r + "\x00" + feature
+	if speaks, ok := rangeFeatureCache.Load(key); ok {
+		return speaks.(bool)
+	}
+	speaks := strictlySpeaksRange(r, feature)
+	rangeFeatureCache.Store(key, speaks)
+	return speaks
+}
+
+func cachedVersionSpeaks(version, feature string) bool {
+	key := version + "\x00" + feature
+	if speaks, ok := versionFeatureCache.Load(key); ok {
+		return speaks.(bool)
+	}
+	speaks := resolveAPIFeatures(version).speaks(feature)
+	versionFeatureCache.Store(key, speaks)
+	return speaks
+}
+
+// searchResponse is a retrieval search response: candidate requests or the
+// final ranking, never both, plus optional usage.
+type searchResponse struct {
+	Ranking  *rankingResponse   `json:"ranking,omitempty"`
+	Requests []CandidateRequest `json:"requests,omitempty"`
+	Usage    *Usage             `json:"usage,omitempty"`
+}
+
+type rankingResponse struct {
+	Hits []RankedHit `json:"hits"`
+}
+
 // encodeSearch encodes an answer and checks it the way the core will: no
 // requests in the last round, request and k limits, and a ranking of served
 // candidates only, each once, at most limit.
@@ -319,7 +360,7 @@ func (p *Plugin) encodeSearch(req *SearchRequest, a *SearchAnswer) ([]byte, stri
 	if a == nil {
 		return nil, "Search returned no answer; return Rank() for an empty ranking"
 	}
-	doc := map[string]any{}
+	response := searchResponse{Usage: a.Usage}
 	if len(a.Requests) > 0 {
 		if req.Round >= min(rc.Limits.MaxRounds, 3) {
 			return nil, fmt.Sprintf("round %d is the last one; answer a ranking", req.Round)
@@ -337,7 +378,7 @@ func (p *Plugin) encodeSearch(req *SearchRequest, a *SearchAnswer) ([]byte, stri
 						}
 					}
 				}
-				if !resolveAPIFeatures(p.m.pluginAPI).speaks("profile_candidates") || !declared {
+				if !cachedVersionSpeaks(p.m.pluginAPI, "profile_candidates") || !declared {
 					return nil, fmt.Sprintf("request %d: profile must be declared in requires and supported by this Plugin API", i)
 				}
 			}
@@ -348,19 +389,23 @@ func (p *Plugin) encodeSearch(req *SearchRequest, a *SearchAnswer) ([]byte, stri
 			if limit < 1 || limit > rc.Limits.MaxCandidates {
 				return nil, fmt.Sprintf("request %d: k %d is outside 1..max_candidates %d", i, c.K, rc.Limits.MaxCandidates)
 			}
-			if c.K > 100 && !strictlySpeaksRange(p.m.Compatibility.PluginAPI, "deep_candidate_pools") {
+			if c.K > 100 && !cachedStrictlySpeaksRange(p.m.Compatibility.PluginAPI, "deep_candidate_pools") {
 				return nil, fmt.Sprintf("request %d: k above 100 requires a plugin_api range admitting only Plugin API %s or later", i, FeatureSince["deep_candidate_pools"])
 			}
-			if c.IncludeLead && !strictlySpeaksRange(p.m.Compatibility.PluginAPI, "rich_retrieval_candidates") {
+			if c.IncludeLead && !cachedStrictlySpeaksRange(p.m.Compatibility.PluginAPI, "rich_retrieval_candidates") {
 				return nil, fmt.Sprintf("request %d: include_lead requires a plugin_api range admitting only Plugin API %s or later", i, FeatureSince["rich_retrieval_candidates"])
 			}
 			if problem := multimodalRequestProblem(p.m.Compatibility.PluginAPI, req, c); problem != "" {
 				return nil, fmt.Sprintf("request %d: %s", i, problem)
 			}
 		}
-		doc["requests"] = a.Requests
+		response.Requests = a.Requests
 	} else {
-		served := map[string]bool{}
+		servedCount := 0
+		for _, s := range req.Served {
+			servedCount += len(s.Candidates)
+		}
+		served := make(map[string]bool, servedCount)
 		for _, s := range req.Served {
 			for _, c := range s.Candidates {
 				served[c.SegmentID] = true
@@ -369,7 +414,7 @@ func (p *Plugin) encodeSearch(req *SearchRequest, a *SearchAnswer) ([]byte, stri
 		if len(a.Ranking) > req.Limit {
 			return nil, fmt.Sprintf("%d hits exceed the search's limit %d", len(a.Ranking), req.Limit)
 		}
-		seen := map[string]bool{}
+		seen := make(map[string]bool, len(a.Ranking))
 		for i, h := range a.Ranking {
 			if !served[h.SegmentID] || seen[h.SegmentID] {
 				return nil, fmt.Sprintf("hit %d: segment %q was not served in this search, or is ranked twice", i, h.SegmentID)
@@ -380,15 +425,12 @@ func (p *Plugin) encodeSearch(req *SearchRequest, a *SearchAnswer) ([]byte, stri
 		if hits == nil {
 			hits = []RankedHit{}
 		}
-		doc["ranking"] = map[string]any{"hits": hits}
-	}
-	if a.Usage != nil {
-		doc["usage"] = a.Usage
+		response.Ranking = &rankingResponse{Hits: hits}
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(doc); err != nil {
+	if err := enc.Encode(response); err != nil {
 		return nil, "the answer is not JSON-encodable: " + err.Error()
 	}
 	body := buf.Bytes()
@@ -413,7 +455,7 @@ func multimodalRequestProblem(pluginAPI string, req *SearchRequest, c CandidateR
 	if c.QueryBlobID == "" && len(modalities) == 0 {
 		return ""
 	}
-	if !strictlySpeaksRange(pluginAPI, "multimodal_retrieval") {
+	if !cachedStrictlySpeaksRange(pluginAPI, "multimodal_retrieval") {
 		return fmt.Sprintf("query_blob_id and filter modalities require a plugin_api range admitting only Plugin API %s or later", FeatureSince["multimodal_retrieval"])
 	}
 	if c.QueryBlobID != "" {

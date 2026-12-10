@@ -19,52 +19,344 @@ const (
 	fnvPrime64  = 1099511628211
 )
 
-var ligatures = strings.NewReplacer("œ", "oe", "Œ", "oe", "æ", "ae", "Æ", "ae", "ß", "ss")
+const asciiNonASCII = 0xFF
 
-func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) }
+// asciiFold maps every byte to its folded ASCII word byte ('a'..'z', '0'..'9'),
+// 0 for ASCII separators, or asciiNonASCII for non-ASCII bytes (>= utf8.RuneSelf).
+var asciiFold = func() [256]byte {
+	var t [256]byte
+	for b := '0'; b <= '9'; b++ {
+		t[b] = byte(b)
+	}
+	for b := 'a'; b <= 'z'; b++ {
+		t[b] = byte(b)
+	}
+	for b := 'A'; b <= 'Z'; b++ {
+		t[b] = byte(b + ('a' - 'A'))
+	}
+	for b := utf8.RuneSelf; b < 256; b++ {
+		t[b] = asciiNonASCII
+	}
+	return t
+}()
+
+func isWordRune(r rune) bool {
+	if uint32(r) < utf8.RuneSelf {
+		return asciiFold[r] != 0
+	}
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)
+}
 
 func isSeparator(r rune) bool { return !isWordRune(r) }
+
+func ligatureReplacement(b0, b1 byte) string {
+	switch b0 {
+	case 0xC3:
+		switch b1 {
+		case 0x86, 0xA6: // Æ, æ
+			return "ae"
+		case 0x9F: // ß
+			return "ss"
+		}
+	case 0xC5:
+		if b1 == 0x92 || b1 == 0x93 { // Œ, œ
+			return "oe"
+		}
+	}
+	return ""
+}
+
+// replaceLigatures replaces œ/Œ -> oe, æ/Æ -> ae, and ß -> ss starting from
+// firstNonASCII. It returns s unchanged without allocating when no ligature
+// bytes appear. Every matched 2-byte UTF-8 sequence maps to 2 ASCII bytes, so
+// the output length is always len(s).
+func replaceLigatures(s string, firstNonASCII int) string {
+	for i := firstNonASCII; i+1 < len(s); i++ {
+		if ligatureReplacement(s[i], s[i+1]) == "" {
+			continue
+		}
+		var sb strings.Builder
+		sb.Grow(len(s))
+		sb.WriteString(s[:i])
+		last := i
+		for j := i; j+1 < len(s); {
+			if repl := ligatureReplacement(s[j], s[j+1]); repl != "" {
+				sb.WriteString(s[last:j])
+				sb.WriteString(repl)
+				j += 2
+				last = j
+				continue
+			}
+			j++
+		}
+		sb.WriteString(s[last:])
+		return sb.String()
+	}
+	return s
+}
+
+func foldRune(r rune) rune {
+	if uint32(r) < utf8.RuneSelf {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}
+	if r == 'ـ' || unicode.Is(unicode.Mn, r) {
+		return -1
+	}
+	return unicode.ToLower(r)
+}
+
+func foldTextUnicode(text string, firstNonASCII int) string {
+	return strings.Map(foldRune, norm.NFKD.String(replaceLigatures(text, firstNonASCII)))
+}
+
+type asciiTokenSpan struct {
+	start, end int
+	hasUpper   bool
+}
 
 // foldTokens splits text into words after NFKD folding: compatibility forms
 // (ﬁ, full-width letters) expand, ligatures open, combining marks (accents,
 // Arabic vowel signs) and tatweel drop, and letters lowercase.
 func foldTokens(text string) []string {
-	return strings.FieldsFunc(foldText(text), isSeparator)
+	var stackSpans [64]asciiTokenSpan
+	spans := stackSpans[:0]
+	tokStart := -1
+	tokUpper := false
+	upperBytes := 0
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		c := asciiFold[b]
+		if c == asciiNonASCII {
+			return strings.FieldsFunc(foldTextUnicode(text, i), isSeparator)
+		}
+		if c != 0 {
+			if tokStart < 0 {
+				tokStart = i
+				tokUpper = false
+			}
+			if c != b {
+				tokUpper = true
+			}
+		} else if tokStart >= 0 {
+			spans = append(spans, asciiTokenSpan{start: tokStart, end: i, hasUpper: tokUpper})
+			if tokUpper {
+				upperBytes += i - tokStart
+			}
+			tokStart = -1
+		}
+	}
+	if tokStart >= 0 {
+		spans = append(spans, asciiTokenSpan{start: tokStart, end: len(text), hasUpper: tokUpper})
+		if tokUpper {
+			upperBytes += len(text) - tokStart
+		}
+	}
+	if len(spans) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(spans))
+	if upperBytes == 0 {
+		for i, sp := range spans {
+			out[i] = text[sp.start:sp.end]
+		}
+		return out
+	}
+	var sb strings.Builder
+	sb.Grow(upperBytes)
+	for _, sp := range spans {
+		if !sp.hasUpper {
+			continue
+		}
+		for j := sp.start; j < sp.end; j++ {
+			sb.WriteByte(asciiFold[text[j]])
+		}
+	}
+	lowered := sb.String()
+	off := 0
+	for i, sp := range spans {
+		if !sp.hasUpper {
+			out[i] = text[sp.start:sp.end]
+			continue
+		}
+		n := sp.end - sp.start
+		out[i] = lowered[off : off+n]
+		off += n
+	}
+	return out
 }
 
 func foldText(text string) string {
-	return strings.Map(func(r rune) rune {
-		if r == 'ـ' || unicode.Is(unicode.Mn, r) {
-			return -1
+	firstUpper := -1
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			return foldTextUnicode(text, i)
 		}
-		return unicode.ToLower(r)
-	}, norm.NFKD.String(ligatures.Replace(text)))
+		if b >= 'A' && b <= 'Z' {
+			firstUpper = i
+			for j := i + 1; j < len(text); j++ {
+				if text[j] >= utf8.RuneSelf {
+					return foldTextUnicode(text, j)
+				}
+			}
+			break
+		}
+	}
+	if firstUpper < 0 {
+		return text
+	}
+	if len(text) <= 64 {
+		var buf [64]byte
+		copy(buf[:firstUpper], text[:firstUpper])
+		for i := firstUpper; i < len(text); i++ {
+			b := text[i]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			buf[i] = b
+		}
+		return string(buf[:len(text)])
+	}
+	var sb strings.Builder
+	sb.Grow(len(text))
+	last := 0
+	for i := firstUpper; i < len(text); i++ {
+		b := text[i]
+		if b >= 'A' && b <= 'Z' {
+			sb.WriteString(text[last:i])
+			sb.WriteByte(b + ('a' - 'A'))
+			last = i + 1
+		}
+	}
+	sb.WriteString(text[last:])
+	return sb.String()
+}
+
+// shingler streams folded tokens from one or more texts into a sliding
+// shingleSize-word window and collects their FNV-1a 64-bit hashes without
+// concatenating inputs or materializing a token slice.
+type shingler struct {
+	win   [shingleSize]string
+	count int
+	out   []uint64
+}
+
+func (s *shingler) push(tok string, remBytes int) {
+	if s.count < shingleSize {
+		s.win[s.count] = tok
+		s.count++
+		if s.count < shingleSize {
+			return
+		}
+		s.out = make([]uint64, 0, 1+remBytes/5)
+	} else {
+		copy(s.win[:], s.win[1:])
+		s.win[shingleSize-1] = tok
+	}
+	s.out = append(s.out, hashShingle5(&s.win))
+}
+
+func (s *shingler) pushText(text string, tailBytes int) {
+	tokStart := -1
+	for i := 0; i < len(text); i++ {
+		c := asciiFold[text[i]]
+		if c == asciiNonASCII {
+			resume := i
+			if tokStart >= 0 {
+				resume = tokStart
+			}
+			s.pushUnicode(text[resume:], i-resume, tailBytes)
+			return
+		}
+		if c != 0 {
+			if tokStart < 0 {
+				tokStart = i
+			}
+		} else if tokStart >= 0 {
+			s.push(text[tokStart:i], len(text)-i+tailBytes)
+			tokStart = -1
+		}
+	}
+	if tokStart >= 0 {
+		s.push(text[tokStart:], tailBytes)
+	}
+}
+
+func (s *shingler) pushUnicode(text string, firstNonASCII int, tailBytes int) {
+	folded := foldTextUnicode(text, firstNonASCII)
+	start := -1
+	for i, r := range folded {
+		if isWordRune(r) {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			s.push(folded[start:i], len(folded)-i+tailBytes)
+			start = -1
+		}
+	}
+	if start >= 0 {
+		s.push(folded[start:], tailBytes)
+	}
+}
+
+func (s *shingler) finish() []uint64 {
+	if s.count == 0 {
+		return nil
+	}
+	if s.count < shingleSize {
+		return []uint64{hashShingleSlice(s.win[:s.count])}
+	}
+	slices.Sort(s.out)
+	return slices.Compact(s.out)
+}
+
+func hashShingle5(win *[shingleSize]string) uint64 {
+	h := uint64(fnvOffset64)
+	for j := range shingleSize {
+		if j > 0 {
+			h = (h ^ ' ') * fnvPrime64
+		}
+		w := win[j]
+		for k := 0; k < len(w); k++ {
+			c := w[k]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			h = (h ^ uint64(c)) * fnvPrime64
+		}
+	}
+	return h
+}
+
+func hashShingleSlice(words []string) uint64 {
+	h := uint64(fnvOffset64)
+	for j, w := range words {
+		if j > 0 {
+			h = (h ^ ' ') * fnvPrime64
+		}
+		for k := 0; k < len(w); k++ {
+			c := w[k]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			h = (h ^ uint64(c)) * fnvPrime64
+		}
+	}
+	return h
 }
 
 // shingles returns the sorted, de-duplicated hashes of the word 5-grams of
 // title and lead. A text of fewer than five words yields one shingle covering
 // all of it, so two identical short texts still match.
 func shingles(title, lead string) []uint64 {
-	words := foldTokens(title + "\n" + lead)
-	if len(words) == 0 {
-		return nil
-	}
-	n := min(shingleSize, len(words))
-	out := make([]uint64, 0, len(words)-n+1)
-	for i := 0; i+n <= len(words); i++ {
-		h := uint64(fnvOffset64)
-		for j, w := range words[i : i+n] {
-			if j > 0 {
-				h = (h ^ ' ') * fnvPrime64
-			}
-			for k := 0; k < len(w); k++ {
-				h = (h ^ uint64(w[k])) * fnvPrime64
-			}
-		}
-		out = append(out, h)
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	var sh shingler
+	sh.pushText(title, len(lead))
+	sh.pushText(lead, 0)
+	return sh.finish()
 }
 
 // quoteMarks lists the balanced quote styles stripped before relay shingling:
