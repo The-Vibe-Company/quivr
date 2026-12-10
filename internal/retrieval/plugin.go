@@ -152,13 +152,17 @@ func invocationID() string {
 // It is ErrUnavailable; transports answer it as their own panic guard does.
 var ErrPanicked = fmt.Errorf("%w: dependency panicked", ErrUnavailable)
 
-// unavailable is ErrUnavailable for a failed dependency call, keeping
-// ErrPanicked so a transport can tell a recovered panic from an outage.
+// unavailable preserves typed dependency refusals and recovered panics.
+// Other dependency failures are reported as unavailable.
 func unavailable(err error) error {
-	if errors.Is(err, ErrPanicked) {
+	switch {
+	case errors.Is(err, ErrPanicked):
 		return err
+	case errors.Is(err, ErrMetadataFilterUnavailable):
+		return ErrMetadataFilterUnavailable
+	default:
+		return ErrUnavailable
 	}
-	return ErrUnavailable
 }
 
 // recovered turns a panic of the call it is deferred in into ErrPanicked. The
@@ -528,7 +532,7 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 			// The plugin refuses this query: it can never be answered.
 			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
 			return out, ErrUnsupported
-		case errors.Is(err, ErrPluginInvalid):
+		case errors.Is(err, ErrPluginInvalid), errors.Is(err, ErrMetadataFilterUnavailable):
 			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
 			return out, err
 		default:

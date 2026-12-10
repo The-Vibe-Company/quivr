@@ -41,6 +41,11 @@ func (s RecordStore) CountFacets(ctx context.Context, org string, q content.Face
 		defer tx.Rollback(context.WithoutCancel(ctx))
 		db = tx
 	}
+	if q.UsesPersons() {
+		if err := requireCatalogPersons(ctx, db, org, q.Records.FilterRoutes); err != nil {
+			return nil, err
+		}
+	}
 	sql, args, indexed, err := planFacetRows(ctx, db, pool, org, q, "")
 	if err != nil {
 		return nil, err
