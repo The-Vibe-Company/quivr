@@ -15,6 +15,7 @@ import (
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -338,6 +339,15 @@ func TestGRPCBreaker(t *testing.T) {
 		t.Fatalf("breaker fast-fail p99 = %s, want <= 20ms", p99)
 	}
 
+	restartCtx, cancelRestart := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelRestart()
+	conns := store.grpcPooled().pool.conns
+	// Observe the outage before rebinding so readiness must come from srv2.
+	for _, conn := range conns {
+		conn.Connect()
+	}
+	awaitGRPCPoolState(t, restartCtx, conns, connectivity.TransientFailure)
+
 	// Restart a healthy server on the same address with a probe gate to verify
 	// half-open admits exactly one probe.
 	lis2, err := net.Listen("tcp", addr)
@@ -353,19 +363,24 @@ func TestGRPCBreaker(t *testing.T) {
 	go func() { _ = srv2.Serve(lis2) }()
 	t.Cleanup(srv2.Stop)
 
+	// The search can use any read-pool connection.
+	awaitGRPCPoolState(t, restartCtx, conns, connectivity.Ready)
+
 	// Advance fake clock past cooldown without sleeping.
 	advance(cooldown + time.Millisecond)
 
 	// Launch the single half-open probe and wait until it reaches the server.
 	probeDone := make(chan error, 1)
 	go func() {
-		_, err := store.Search(context.Background(), routes, scope, req)
+		_, err := store.Search(t.Context(), routes, scope, req)
 		probeDone <- err
 	}()
 	select {
 	case <-probeGate.entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("half-open probe did not reach restarted server")
+	case err := <-probeDone:
+		t.Fatalf("half-open probe finished while waiting for server entry: %v", err)
+	case <-restartCtx.Done():
+		t.Fatalf("half-open probe did not reach restarted server: %v", restartCtx.Err())
 	}
 
 	// While the single probe is in-flight, concurrent callers must be rejected.
@@ -404,6 +419,17 @@ func TestGRPCBreaker(t *testing.T) {
 		hits, err := store.Search(context.Background(), routes, scope, req)
 		if err != nil || len(hits) != 1 {
 			t.Fatalf("post-recovery search %d = %v, %v", i, hits, err)
+		}
+	}
+}
+
+func awaitGRPCPoolState(t *testing.T, ctx context.Context, conns []*grpc.ClientConn, want connectivity.State) {
+	t.Helper()
+	for i, conn := range conns {
+		for state := conn.GetState(); state != want; state = conn.GetState() {
+			if !conn.WaitForStateChange(ctx, state) {
+				t.Fatalf("read pool connection %d state = %s, want %s: %v", i, conn.GetState(), want, ctx.Err())
+			}
 		}
 	}
 }
