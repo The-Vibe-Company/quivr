@@ -1290,11 +1290,11 @@ export function createImages({ upstream, readable, history, records: recordReads
         const metadata = hit.common_metadata;
         const hitHeadline = nonEmpty(hit.headline) || nonEmpty(hit.title) || nonEmpty(metadata?.title);
         const hitCaption = nonEmpty(hit.caption) || nonEmpty(metadata?.caption);
-        const hitCorpus = nonEmpty(hit.source?.corpus_id ?? hit.corpus_id);
+        const hitCorpus = nonEmpty(hit.source?.corpus_id) || nonEmpty(hit.corpus_id);
         const namespace = nonEmpty(hit.source?.namespace) || nonEmpty(hit.source) || nonEmpty(hit.namespace);
         if (hitCorpus && !ids.includes(hitCorpus)) continue;
-        if (hitCorpus) rememberSource(hit.record_id, hit.source?.corpus_id ? hit.source : { corpus_id: hitCorpus, namespace });
-        const sourceName = nonEmpty(metadata?.source) || namespace;
+        if (hitCorpus) rememberSource(hit.record_id, { corpus_id: hitCorpus, namespace });
+        const sourceName = nonEmpty(metadata?.source) || nonEmpty(metadata?.credit) || namespace;
         const createdAt = validTimestamp(metadata?.published_at) || validTimestamp(hit.created_at) ||
           validTimestamp(hit.published_at) || validTimestamp(hit.accepted_at) || null;
         const score = finiteNumber(hit.score);

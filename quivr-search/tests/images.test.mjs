@@ -308,6 +308,109 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
   assert.equal(warmed.data.items[0].caption, "Full caption from the immutable version.");
 });
 
+test("POST /demo/images/search keeps source.corpus_id photo hits on the compact no-lookup path and falls back to top-level corpus_id", async () => {
+  const calls = [];
+  const images = createImages({
+    readable: async () => ["photos"],
+    upstream: async (path, method = "GET") => {
+      calls.push(`${method} ${path}`);
+      if (path === "/v0/search" && method === "POST") {
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_inline_source",
+                version_id: "ver_inline_source",
+                source: { corpus_id: "photos", namespace: "Photo Pool" },
+                headline: "Harbor at dawn",
+                common_metadata: {
+                  source: "Example Wire",
+                  credit: "Example Photographer",
+                  published_at: "2030-01-02T00:00:00Z",
+                  caption: "Boats on calm water",
+                },
+                rank: 1,
+                score: 0.93,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_inline_source",
+                  width: 1200,
+                  height: 800,
+                  thumbnail_url: "https://signed.example/must-not-leak",
+                },
+              },
+              {
+                record_id: "rec_top_level",
+                version_id: "ver_top_level",
+                corpus_id: "photos",
+                source: { corpus_id: "  " },
+                title: "Mountain ridge",
+                common_metadata: {
+                  published_at: "2030-01-03T00:00:00Z",
+                  caption: "Snowy peaks",
+                },
+                rank: 2,
+                score: 0.9,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_top_level",
+                },
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`unexpected upstream call ${method} ${path}`);
+    },
+  });
+
+  const { data } = await images.search({ query: "harbor", limit: 10 });
+  assert.deepEqual(calls, ["POST /v0/search"]);
+  assert.deepEqual(data.items, [
+    {
+      record_id: "rec_inline_source",
+      version_id: "ver_inline_source",
+      corpus_id: "photos",
+      headline: "Harbor at dawn",
+      caption: "Boats on calm water",
+      source: "Example Wire",
+      created_at: "2030-01-02T00:00:00Z",
+      media: {
+        part_key: "image",
+        media_type: "image/jpeg",
+        blob_id: "blob_inline_source",
+        width: 1200,
+        height: 800,
+      },
+      modality: "image",
+      rank: 1,
+      score: 0.93,
+    },
+    {
+      record_id: "rec_top_level",
+      version_id: "ver_top_level",
+      corpus_id: "photos",
+      headline: "Mountain ridge",
+      caption: "Snowy peaks",
+      source: "",
+      created_at: "2030-01-03T00:00:00Z",
+      media: {
+        part_key: "image",
+        media_type: "image/jpeg",
+        blob_id: "blob_top_level",
+      },
+      modality: "image",
+      rank: 2,
+      score: 0.9,
+    },
+  ]);
+});
+
 test("GET /demo/images/feed legacy fallback pages past text-heavy pages and merges excluded corpora newest-first", async () => {
   // 1. Text-heavy legacy corpus: page 1 has only text records + cursor, page 2 has images.
   const pageCalls = [];
