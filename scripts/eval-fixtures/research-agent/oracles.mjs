@@ -1,5 +1,5 @@
-// Answer facts keyed to frozen case/turn IDs. These are checked against the
-// answer text, never the citations or model-provided evidence.
+// Lexical reference terms keyed to frozen case/turn IDs. A hit says nothing
+// about whether the answer affirms or contradicts the reference.
 const facts = {
   "d04/1": [/\bcopper\b/i], "d05/1": [/\bglass\b/i], "d06/1": [/\b2024\b/],
   "d07/1": [/\b(?:17|seventeen)\s+posts\b/i],
@@ -20,7 +20,7 @@ const facts = {
 };
 const literal = new Set(["d01/1", "d02/1", "d03/1", "d10/1", "d19/1", "h01/1", "h02/1", "h08/1", "h14/1"]);
 
-export function answerOracle(caseId, index, turn) {
+export function answerTextCheck(caseId, index, turn) {
   const id = `${caseId}/${index + 1}`;
   if (turn.abstain) return null;
   const verbatim = turn.verbatim ?? (literal.has(id) ? [turn.answer] : []);
@@ -28,11 +28,10 @@ export function answerOracle(caseId, index, turn) {
   if (!verbatim.length && !required.length) throw new Error("Missing independent answer expectation");
   return (answer) => {
     const visible = answer.replace(/\[\d+\]/g, "").replace(/[*_]/g, "");
-    if (!verbatim.every((text) => visible.includes(text)) || !required.every((fact) => fact.test(visible))) return false;
-    if (id !== "d14/1") return true;
-    // A correct number elsewhere in a contradictory answer is insufficient.
-    const celsius = /(?:[-−]\s*)?(?:\d+(?:[.,]\d+)?|[a-z]+)\s*(?:degrees?\s+(?:celsius|centigrade)|°\s*c\b)/gi;
-    return [...visible.matchAll(celsius)].every(([reading]) => /^(?:8|eight)(?=\s|°)/i.test(reading));
+    return {
+      wording: verbatim.length ? verbatim.every((text) => visible.includes(text)) : null,
+      lexical_match: required.length ? required.every((term) => term.test(visible)) : null,
+    };
   };
 }
 

@@ -60,15 +60,15 @@ node scripts/eval-research-agent.mjs --split dev \
   --out /tmp/research-eval-dev
 ```
 
-Layer 1 checks independent answer facts and authored playback alongside
-canonical citations, refusal, freshness, predicates, injection and usage.
-Over-budget, missing usage and budget exhaustion fail. The SSE cap is 8 MiB.
-Optional Layer 2 uses the configured judge; the cold bootstrap disables it.
-Run `node --test quivr-search/tests/eval-research-agent.test.mjs` and
-`python3 scripts/eval-fixtures/research-agent/test_cold.py` for owner checks.
+Mechanics gates check required literal wording, authored playback, canonical citations, refusal,
+freshness, predicates, injection and usage. The SSE cap is 8 MiB. Lexical hits are diagnostic only.
+Set `EVAL_JUDGE_URL` (full chat completions endpoint), `EVAL_JUDGE_MODEL` and `EVAL_JUDGE_KEY`
+on a direct invocation to assess the propositions needed from the frozen reference answer.
+The cold bootstrap leaves the judge disabled, so factual answers remain unassessed. Exit `2`
+means incomplete quality, `1` means a hard failure or assessed contradiction, and `0` means
+mechanics passed and all required reference propositions were assessed as supported.
 
-Use the safe per-turn counters in `report.json` to find successful searches,
-reads, and citations in one turn. Share only the JSON and Markdown reports
-and `bootstrap.json` after inspection. Keep credentials, private state, raw streams and logs local.
-Reports are marked unverified even for remote endpoints. Corroborate Foundry
-activity with redacted provider evidence before calling an outcome live.
+Both reports include the resolved model, scorer digest and assessment coverage. Use the safe
+per-turn counters in `report.json` to find successful searches, reads and citations in one turn.
+Share only inspected reports and `bootstrap.json`. Keep credentials, private state and raw logs local.
+Corroborate Foundry activity with redacted provider evidence before calling an outcome live.

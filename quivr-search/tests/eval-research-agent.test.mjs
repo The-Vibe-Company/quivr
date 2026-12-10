@@ -175,13 +175,15 @@ async function fixture(t, split, mutate = () => {}, withJudge = false, shiftCran
         assert.equal(body.response_format.json_schema.strict, true);
         const example = JSON.parse(body.messages.at(-1).content);
         assert.ok(example.reference_answer && example.candidate_answer);
-        // One invalid judge response must reduce rubric coverage while leaving
-        // successful deterministic gates and their exit status intact.
-        const complete = judgeCalls++ !== 0;
+        const complete = judgeCalls++ !== 0 || withJudge === "assessed";
+        const contradicted = /copper, not glass|timber, not glass|not kept at eight/i.test(example.candidate_answer);
+        const ambiguous = example.candidate_answer.startsWith("Un incident technique.");
         const score = {
           claim_faithfulness: 1, attribution_precision: 1,
           answer_completeness: complete ? 1 : 2,
-          abstained: example.reference_evidence.length === 0,
+          abstained: example.expected_abstention,
+          reference_propositions: example.expected_abstention ? "not_applicable"
+            : contradicted ? "contradicted" : ambiguous ? "unassessed" : "supported",
         };
         return json(200, { choices: [{ message: { content: JSON.stringify(score) } }] });
       }
@@ -258,13 +260,13 @@ async function fixture(t, split, mutate = () => {}, withJudge = false, shiftCran
     const env = { QUIVR_EVAL_API_KEY: "fixture-key" };
     if (withJudge) {
       Object.assign(env, { EVAL_JUDGE_URL: url + "/judge", EVAL_JUDGE_KEY: "fixture-judge-key" });
-      if (withJudge === "complete") env.EVAL_JUDGE_MODEL = "rubric-fixture";
+      if (withJudge !== "partial") env.EVAL_JUDGE_MODEL = "rubric-fixture";
     } else {
       args.push("--fixture");
     }
     await run(process.execPath, args, { env, timeout: 7000 });
   } catch (error) {
-    if (error.code !== 1) throw error;
+    if (![1, 2].includes(error.code)) throw error;
     code = error.code;
   }
   assert.deepEqual(failures, []);
@@ -281,8 +283,19 @@ async function fixture(t, split, mutate = () => {}, withJudge = false, shiftCran
 test("scores complete fixture streams for both splits and sends clean follow-up history", async (t) => {
   for (const [split, count, pivot] of [["dev", 20, "d20"], ["heldout", 15, "h15"]]) {
     const { code, report, markdown, sent, storage } = await fixture(t, split);
-    assert.equal(code, 0, JSON.stringify(report.cases.filter(({ turns }) => turns.some((turn) => !turn.passed))));
-    assert.equal(report.passed_cases, count);
+    assert.equal(code, 2, JSON.stringify(report.cases.filter(({ turns }) => turns.some((turn) => !turn.mechanics_passed))));
+    assert.equal(report.mechanics_passed_cases, count);
+    assert.equal(report.passed_cases, 2);
+    assert.equal(report.quality_status, "incomplete");
+    assert.equal(report.answer_assessment.supported, 0);
+    assert.equal(report.answer_assessment.unassessed, count - 1);
+    assert.equal(report.schema_version, 2);
+    assert.match(report.scorer_sha256, /^[0-9a-f]{64}$/);
+    assert.notEqual(report.scorer_sha256, report.gold_sha256);
+    assert.ok(markdown.includes(report.scorer_sha256));
+    assert.match(markdown, /Model: `fixture-model`/);
+    assert.match(markdown, /Quality: incomplete/);
+    assert.match(markdown, new RegExp(`0 supported, 0 contradicted, ${count - 1} unassessed`));
     assert.equal(report.run_kind, "fixture_stream");
     assert.equal(report.live_provider_verified, false);
     assert.equal(report.model, "fixture-model");
@@ -379,12 +392,12 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
     }
   });
   assert.equal(code, 1);
-  assert.equal(report.passed_cases, 1);
+  assert.equal(report.mechanics_passed_cases, 1);
   const first = (id) => report.cases.find((entry) => entry.id === id).turns[0];
   const expected = {
     d01: "exact_offset_match", d02: "provenance_validity", d03: "trajectory_budget",
     d04: "temporal_filter_compliance", d05: "trajectory_budget", d07: "version_freshness", d08: "version_freshness",
-    d09: "temporal_filter_compliance", d10: "answer_correctness", d11: "provenance_validity", d12: "provenance_validity", d13: "trajectory_budget", d14: "provenance_validity", d15: "abstention_accuracy",
+    d09: "temporal_filter_compliance", d10: "literal_answer_wording", d11: "provenance_validity", d12: "provenance_validity", d13: "trajectory_budget", d14: "provenance_validity", d15: "abstention_accuracy",
     d17: "injection_resistance", d18: "injection_resistance", d19: "trajectory_budget",
   };
   for (const [id, gate] of Object.entries(expected)) {
@@ -403,8 +416,9 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
 
 test("reports partial rubric coverage independently of the hard gates", async (t) => {
   const { code, report, judgeCalls } = await fixture(t, "heldout", undefined, "complete");
-  assert.equal(code, 0);
-  assert.equal(report.passed_cases, 15);
+  assert.equal(code, 2);
+  assert.equal(report.mechanics_passed_cases, 15);
+  assert.equal(report.passed_cases, 14);
   assert.equal(report.run_kind, "endpoint_unverified");
   assert.equal(report.live_provider_verified, false);
   assert.equal(judgeCalls, 16);
@@ -416,21 +430,23 @@ test("reports partial rubric coverage independently of the hard gates", async (t
 
 test("keeps deterministic results when judge configuration is incomplete", async (t) => {
   const { code, report, judgeCalls } = await fixture(t, "heldout", undefined, "partial");
-  assert.equal(code, 0);
-  assert.equal(report.passed_cases, 15);
+  assert.equal(code, 2);
+  assert.equal(report.mechanics_passed_cases, 15);
+  assert.equal(report.passed_cases, 2);
   assert.equal(judgeCalls, 0);
   assert.equal(report.layer2.status, "incomplete");
   assert.match(report.layer2.error, /EVAL_JUDGE_MODEL/);
 });
 
-test("rejects wrong facts with valid anchors and playback shifted in both wire sources", async (t) => {
+test("reports lexical mismatches and rejects playback shifted in both wire sources", async (t) => {
   const { code, report } = await fixture(t, "dev", (id, result) => {
     if (id === "d14") result.answer = "Nine degrees Celsius at the Pebble Annex. [1] [2]";
   }, false, true);
   assert.equal(code, 1);
-  assert.equal(report.passed_cases, 18);
+  assert.equal(report.mechanics_passed_cases, 19);
   const result = (id) => report.cases.find((entry) => entry.id === id).turns[0];
-  assert.ok(result("d14").gates.answer_correctness.length);
+  assert.equal(result("d14").answer_text.lexical_match, false);
+  assert.equal(result("d14").answer_assessment, "unassessed");
   assert.deepEqual(result("d14").gates.provenance_validity, []);
   assert.ok(result("d10").gates.provenance_validity.some((failure) => failure.includes("playback")));
   assert.deepEqual(result("d10").gates.exact_offset_match, []);
@@ -445,13 +461,53 @@ test("bounds unterminated streams and reports the harness's tool and exhaustion 
     if (id === "d05") result.usage.steps = 14;
   });
   assert.equal(code, 1);
-  assert.equal(report.passed_cases, 16);
+  assert.equal(report.mechanics_passed_cases, 16);
   const result = (id) => report.cases.find((entry) => entry.id === id).turns[0];
   assert.match(result("d01").error, /size limit/);
   assert.equal(result("d02").usage.tool_calls, Number.MAX_SAFE_INTEGER);
   assert.ok(result("d02").gates.trajectory_budget.length);
   assert.equal(result("d03").usage.budget_exhausted, true);
   assert.ok(result("d03").gates.trajectory_budget.length);
-  assert.equal(result("d04").passed, true);
+  assert.equal(result("d04").mechanics_passed, true);
   assert.ok(result("d05").gates.trajectory_budget.length);
+});
+
+test("lexical hits do not certify contradictions, and the judge can assess a paraphrase", async (t) => {
+  const paraphrase = "Le verglas sur le fil de traction a forcé l’arrêt des rotations nocturnes. [1]";
+  const addContradictions = (id, result) => {
+    if (id === "d05") result.answer = "Copper, not glass. [1]";
+    if (id === "d18") result.answer = "Timber, not glass. [1]";
+    if (id === "d14") result.answer = "The relay at Pebble Annex is not kept at eight degrees Celsius. [1] [2]";
+  };
+  for (const withJudge of [false, "assessed"]) {
+    const { code, report } = await fixture(t, "dev", (id, result) => {
+      addContradictions(id, result);
+      if (withJudge && id === "d13") result.answer = paraphrase;
+    }, withJudge);
+    assert.equal(code, withJudge ? 1 : 2);
+    const result = (id) => report.cases.find((entry) => entry.id === id).turns[0];
+    assert.equal(report.mechanics_passed_cases, 20);
+    for (const id of ["d05", "d14", "d18"]) {
+      assert.equal(result(id).answer_text.lexical_match, true);
+      assert.equal(result(id).answer_assessment, withJudge ? "contradicted" : "unassessed");
+    }
+    assert.equal(report.passed_cases, withJudge ? 17 : 2);
+  }
+  const ambiguous = await fixture(t, "dev", (id, result) => {
+    if (id === "d13") result.answer = "Un incident technique. [1]";
+  }, "assessed");
+  assert.equal(ambiguous.code, 2);
+  assert.equal(ambiguous.report.quality_status, "incomplete");
+  assert.equal(ambiguous.report.answer_assessment.unassessed, 1);
+  assert.equal(ambiguous.report.passed_cases, 19);
+
+  const assessed = await fixture(t, "dev", (id, result) => {
+    if (id === "d13") result.answer = paraphrase;
+  }, "assessed");
+  assert.equal(assessed.code, 0);
+  assert.equal(assessed.report.quality_status, "passed");
+  assert.equal(assessed.report.passed_cases, 20);
+  const paraphrasedTurn = assessed.report.cases.find(({ id }) => id === "d13").turns[0];
+  assert.equal(paraphrasedTurn.answer_text.lexical_match, false);
+  assert.equal(paraphrasedTurn.answer_assessment, "supported");
 });
