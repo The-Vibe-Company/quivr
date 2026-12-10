@@ -140,6 +140,14 @@ func TestFacetSQLPlaceholderBindings(t *testing.T) {
 			}
 		}
 	}
+	assertAllPlaceholdersBound(t, "facetSnapshotReadSQL", facetSnapshotReadSQL, []any{
+		"org_a",
+		[]string{"corpus_a", "corpus_b"},
+		facetSnapshotMinAge.Seconds(),
+		float64(facetSnapshotCost),
+		"",
+		[]string{"metadata.language", "metadata.subjects"},
+	})
 }
 
 type facetSQLTracer struct {

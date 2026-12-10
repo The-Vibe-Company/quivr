@@ -29,9 +29,12 @@ func mergeSnap(field string, f snapshotField) facetSnapshot {
 	return facetSnapshot{Fields: map[string]snapshotField{field: f}}
 }
 
-// Owns exactness of merged snapshots: an incomplete snapshot merges only
-// when every other Corpus holds no value of the field, never for dates, and
-// only when it kept at least the values asked for.
+// Owns exactness and Fagin/threshold bounds of merged snapshots: complete
+// snapshots and single-valued incomplete snapshots merge exactly; multi-corpus
+// incomplete non-datetime snapshots certify exact only when every top-K item
+// appears in every incomplete Corpus and strictly beats unseen and outside
+// upper bounds, and otherwise return a fast approximate top-K; datetime and
+// truncated snapshots (< limit) are still refused.
 func TestFacetSnapshotMergeExactness(t *testing.T) {
 	t.Parallel()
 	const name = "metadata.subjects"
@@ -48,9 +51,9 @@ func TestFacetSnapshotMergeExactness(t *testing.T) {
 			}
 			// The incomplete Corpus is not first, so order does not matter.
 			snaps = append(snaps, mergeSnap(name, incomplete))
-			got, ok := mergeSnapshots(snaps, field, dayRange{})
-			if !ok {
-				t.Fatalf("%d empty corpora: merge refused", others)
+			got, ok, approx := mergeSnapshots(snaps, field, dayRange{})
+			if !ok || approx {
+				t.Fatalf("%d empty corpora: ok=%v approx=%v, want exact merge", others, ok, approx)
 			}
 			if !reflect.DeepEqual(got, full[:field.Limit]) {
 				t.Fatalf("%d empty corpora: got %v, want %v", others, got, full[:field.Limit])
@@ -61,30 +64,119 @@ func TestFacetSnapshotMergeExactness(t *testing.T) {
 	t.Run("the full kept depth merges exactly", func(t *testing.T) {
 		at := field
 		at.Limit = facetSnapshotValues
-		got, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, empty), mergeSnap(name, incomplete)}, at, dayRange{})
-		if !ok || !reflect.DeepEqual(got, full) {
-			t.Fatalf("ok=%v, got %d buckets, want all %d", ok, len(got), len(full))
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, empty), mergeSnap(name, incomplete)}, at, dayRange{})
+		if !ok || approx || !reflect.DeepEqual(got, full) {
+			t.Fatalf("ok=%v approx=%v, got %d buckets, want exact %d", ok, approx, len(got), len(full))
 		}
 	})
 
 	t.Run("a corpus missing the field is not empty", func(t *testing.T) {
-		if _, ok := mergeSnapshots([]facetSnapshot{{Fields: map[string]snapshotField{}}, mergeSnap(name, incomplete)}, field, dayRange{}); ok {
+		if _, ok, _ := mergeSnapshots([]facetSnapshot{{Fields: map[string]snapshotField{}}, mergeSnap(name, incomplete)}, field, dayRange{}); ok {
 			t.Fatal("merged with a snapshot that does not hold the field")
 		}
 	})
 
-	t.Run("incomplete with a non-empty complete corpus is refused", func(t *testing.T) {
-		// An omitted value of the incomplete Corpus could reach the top
-		// once added to the other Corpus's count.
-		other := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("omitted", 5000)}}
-		if _, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, incomplete), mergeSnap(name, other), mergeSnap(name, empty)}, field, dayRange{}); ok {
-			t.Fatal("merged an incomplete snapshot with a non-empty one")
+	t.Run("huge incomplete and small complete corpus certify exact via Fagin bounds", func(t *testing.T) {
+		// incomplete keeps v0000(2000)..v0999(1001), so tailFloor=1001.
+		// small complete corpus adds 50 to v0000 and has a rare value with count 5.
+		// Every top-10 item is in incomplete (UB == LB), and the 10th item
+		// v0009(1991) > max(unseenUB=1001, UB(v0010)=1990, UB(rare)=5+1001=1006).
+		small := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{
+			mergeBucket("v0000", 50),
+			mergeBucket("rare", 5),
+		}}
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, incomplete), mergeSnap(name, small), mergeSnap(name, empty)}, field, dayRange{})
+		want := append([]rawBucket(nil), full[:field.Limit]...)
+		want[0].Count += 50
+		if !ok || approx || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ok=%v approx=%v got %v, want exact %v", ok, approx, got, want)
 		}
 	})
 
-	t.Run("two incomplete corpora are refused", func(t *testing.T) {
-		if _, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, incomplete), mergeSnap(name, incomplete)}, field, dayRange{}); ok {
-			t.Fatal("merged two incomplete snapshots")
+	t.Run("incomplete with complete corpus returns fast approximate when an outside UB threatens top-K", func(t *testing.T) {
+		// rare has LB=995 in complete corpus and is absent from incomplete (tailFloor=1001),
+		// so UB(rare)=1996 >= LB(v0009)=1991: cannot certify exact, must mark approx=true.
+		threatening := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{
+			mergeBucket("v0000", 50),
+			mergeBucket("rare", 995),
+		}}
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, incomplete), mergeSnap(name, threatening)}, field, dayRange{})
+		want := append([]rawBucket(nil), full[:field.Limit]...)
+		want[0].Count += 50
+		if !ok || !approx || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ok=%v approx=%v got %v, want approximate %v", ok, approx, got, want)
+		}
+	})
+
+	t.Run("incomplete with complete corpus returns fast approximate when a top-K item is missing from incomplete", func(t *testing.T) {
+		// "omitted" leads with LB=5000 but was omitted by incomplete (tailFloor=1001),
+		// so its true count is in [5000, 6001] (UB != LB): must serve fast with approx=true.
+		other := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("omitted", 5000)}}
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, incomplete), mergeSnap(name, other), mergeSnap(name, empty)}, field, dayRange{})
+		want := append([]rawBucket{mergeBucket("omitted", 5000)}, full[:field.Limit-1]...)
+		if !ok || !approx || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ok=%v approx=%v got %v, want approximate %v", ok, approx, got, want)
+		}
+	})
+
+	t.Run("two overlapping incomplete corpora certify exact when top-K beats unseen and outside UBs", func(t *testing.T) {
+		// Each has v0000(2000)..v0999(1001), tailFloor=1001 -> unseenUB=2002.
+		// All top-10 items appear in both corpora (exact counts 4000..3982), and
+		// 3982 > max(unseenUB=2002, UB(v0010)=3980).
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, incomplete), mergeSnap(name, incomplete)}, field, dayRange{})
+		want := make([]rawBucket, field.Limit)
+		for i := range want {
+			want[i] = rawBucket{Value: full[i].Value, Count: full[i].Count * 2}
+		}
+		if !ok || approx || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ok=%v approx=%v got %v, want exact %v", ok, approx, got, want)
+		}
+	})
+
+	t.Run("two overlapping incomplete corpora serve fast approximate when tail bounds overlap", func(t *testing.T) {
+		// Corpus A keeps v0000(1100)..v0999(101), tailFloor=101.
+		// Corpus B keeps v0000(1050), v0001(1049), ..., plus corpus-specific values
+		// so some top-10 items are missing from one corpus and unseenUB overlaps.
+		bucketsA := make([]rawBucket, facetSnapshotValues)
+		bucketsB := make([]rawBucket, facetSnapshotValues)
+		for i := range facetSnapshotValues {
+			bucketsA[i] = mergeBucket(fmt.Sprintf("a%04d", i), int64(facetSnapshotValues+100-i))
+			bucketsB[i] = mergeBucket(fmt.Sprintf("b%04d", i), int64(facetSnapshotValues+50-i))
+		}
+		// Shared top values appear in both corpora and get exact summed counts.
+		bucketsA[0] = mergeBucket("shared-top", 5000)
+		bucketsB[0] = mergeBucket("shared-top", 4000)
+		bucketsA[1] = mergeBucket("shared-second", 3000)
+		bucketsB[1] = mergeBucket("shared-second", 2500)
+		snapA := mergeSnap(name, snapshotField{Type: "string", Complete: false, Buckets: bucketsA})
+		snapB := mergeSnap(name, snapshotField{Type: "string", Complete: false, Buckets: bucketsB})
+
+		got, ok, approx := mergeSnapshots([]facetSnapshot{snapA, snapB}, field, dayRange{})
+		if !ok || !approx {
+			t.Fatalf("ok=%v approx=%v, want fast approximate merge", ok, approx)
+		}
+		if len(got) != field.Limit {
+			t.Fatalf("len=%d, want %d", len(got), field.Limit)
+		}
+		if !reflect.DeepEqual(got[0], mergeBucket("shared-top", 9000)) || !reflect.DeepEqual(got[1], mergeBucket("shared-second", 5500)) {
+			t.Fatalf("top overlapping buckets = %v, want shared-top(9000), shared-second(5500)", got[:2])
+		}
+	})
+
+	t.Run("exact cutoff tie with maxOutsideUB is conservatively marked approximate", func(t *testing.T) {
+		// Limit=2; v0000(2000), v0001(1999) are in incomplete (tailFloor=1001).
+		// Complete corpus has "tie-outside" with count 998 -> UB=998+1001=1999 == LB(v0001).
+		tight := content.FacetField{Field: name, Type: "string", Limit: 2}
+		other := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("tie-outside", 998)}}
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, incomplete), mergeSnap(name, other)}, tight, dayRange{})
+		if !ok || !approx || !reflect.DeepEqual(got, full[:2]) {
+			t.Fatalf("boundary tie: ok=%v approx=%v got %v, want approx=true %v", ok, approx, got, full[:2])
+		}
+		// One less (997 -> UB=1998 < 1999) certifies exact!
+		otherBelow := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("tie-outside", 997)}}
+		got, ok, approx = mergeSnapshots([]facetSnapshot{mergeSnap(name, incomplete), mergeSnap(name, otherBelow)}, tight, dayRange{})
+		if !ok || approx || !reflect.DeepEqual(got, full[:2]) {
+			t.Fatalf("strictly below boundary: ok=%v approx=%v got %v, want exact %v", ok, approx, got, full[:2])
 		}
 	})
 
@@ -100,15 +192,15 @@ func TestFacetSnapshotMergeExactness(t *testing.T) {
 			"alone":           {mergeSnap(dated.Field, partial)},
 			"with empty peer": {mergeSnap(dated.Field, partial), mergeSnap(dated.Field, none)},
 		} {
-			if _, ok := mergeSnapshots(snaps, dated, dayRange{}); ok {
+			if _, ok, _ := mergeSnapshots(snaps, dated, dayRange{}); ok {
 				t.Fatalf("%s: merged an incomplete date snapshot", label)
 			}
 		}
 		complete := partial
 		complete.Complete = true
-		got, ok := mergeSnapshots([]facetSnapshot{mergeSnap(dated.Field, complete), mergeSnap(dated.Field, none)}, dated, dayRange{})
-		if !ok || !reflect.DeepEqual(got, days[:2]) {
-			t.Fatalf("complete dates: ok=%v got %v, want %v", ok, got, days[:2])
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(dated.Field, complete), mergeSnap(dated.Field, none)}, dated, dayRange{})
+		if !ok || approx || !reflect.DeepEqual(got, days[:2]) {
+			t.Fatalf("complete dates: ok=%v approx=%v got %v, want exact %v", ok, approx, got, days[:2])
 		}
 	})
 
@@ -118,29 +210,29 @@ func TestFacetSnapshotMergeExactness(t *testing.T) {
 			"empty peer after":  {mergeSnap(name, short), mergeSnap(name, empty)},
 			"empty peer before": {mergeSnap(name, empty), mergeSnap(name, short)},
 		} {
-			if _, ok := mergeSnapshots(snaps, field, dayRange{}); ok {
+			if _, ok, _ := mergeSnapshots(snaps, field, dayRange{}); ok {
 				t.Fatalf("%s: merged %d kept values for a limit of %d", label, len(short.Buckets), field.Limit)
 			}
 		}
 		// One Corpus's snapshot is still read alone as before.
-		if got, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, short)}, field, dayRange{}); !ok || !reflect.DeepEqual(got, short.Buckets) {
-			t.Fatalf("alone: ok=%v got %v", ok, got)
+		if got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, short)}, field, dayRange{}); !ok || approx || !reflect.DeepEqual(got, short.Buckets) {
+			t.Fatalf("alone: ok=%v approx=%v got %v", ok, approx, got)
 		}
 		within := field
 		within.Limit = len(short.Buckets)
-		got, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, short), mergeSnap(name, empty)}, within, dayRange{})
-		if !ok || !reflect.DeepEqual(got, short.Buckets) {
-			t.Fatalf("limit within kept values: ok=%v got %v", ok, got)
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, short), mergeSnap(name, empty)}, within, dayRange{})
+		if !ok || approx || !reflect.DeepEqual(got, short.Buckets) {
+			t.Fatalf("limit within kept values: ok=%v approx=%v got %v", ok, approx, got)
 		}
 	})
 
 	t.Run("complete corpora still merge and sum", func(t *testing.T) {
 		a := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("x", 3), mergeBucket("y", 2)}}
 		b := snapshotField{Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("y", 2), mergeBucket("z", 1)}}
-		got, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, a), mergeSnap(name, b), mergeSnap(name, empty)}, field, dayRange{})
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, a), mergeSnap(name, b), mergeSnap(name, empty)}, field, dayRange{})
 		want := []rawBucket{mergeBucket("y", 4), mergeBucket("x", 3), mergeBucket("z", 1)}
-		if !ok || !reflect.DeepEqual(got, want) {
-			t.Fatalf("ok=%v got %v, want %v", ok, got, want)
+		if !ok || approx || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ok=%v approx=%v got %v, want exact %v", ok, approx, got, want)
 		}
 	})
 }
@@ -233,14 +325,14 @@ func TestFacetSnapshotMergeDatePeriods(t *testing.T) {
 			mergeBucket("2026-01-01T00:00:00Z", 1),
 			mergeBucket("2026-01-03T00:00:00Z", 4),
 		}}
-		got, ok := mergeSnapshots([]facetSnapshot{mergeSnap(name, a), mergeSnap(name, b)}, field, dayRange{})
+		got, ok, approx := mergeSnapshots([]facetSnapshot{mergeSnap(name, a), mergeSnap(name, b)}, field, dayRange{})
 		want := []rawBucket{
 			mergeBucket("2026-01-01T00:00:00Z", 6),
 			mergeBucket("2026-01-02T00:00:00Z", 2),
 			mergeBucket("2026-01-03T00:00:00Z", 4),
 		}
-		if !ok || !reflect.DeepEqual(got, want) {
-			t.Fatalf("ok=%v got %v, want %v", ok, got, want)
+		if !ok || approx || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ok=%v approx=%v got %v, want exact %v", ok, approx, got, want)
 		}
 	})
 }
