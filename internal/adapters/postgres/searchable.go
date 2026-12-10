@@ -696,6 +696,12 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 // extensions_blob_id, so only an uncompacted, non-empty value is de-TOASTed.
 const inlineExtensionsSQL = `v.extensions_blob_id IS NULL AND v.extensions<>'{}'::jsonb`
 
+// A compacted Version may keep {"quivr.metadata": node} inline (see
+// versionMetadataStub). It is made only when the offloaded object has no
+// transcript, so the stub alone settles common metadata and rules a
+// transcript out. The full object stays authoritative for every other read.
+const inlineStubSQL = `(v.extensions_blob_id IS NOT NULL AND v.extensions ? 'quivr.metadata')`
+
 const inlineTranscriptSQL = `CASE WHEN ` + inlineExtensionsSQL + ` THEN v.extensions->'audio-transcribe.transcript'->'data' END`
 
 // A publication without Blob Parts stamps has_image_parts=false with
@@ -721,10 +727,10 @@ func hydrationLookupsSQL(response, hot bool) string {
 	if response {
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation"
 		innerSegmentFields = segmentFields
-		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript,v.no_image_parts"
+		outerVersionFields = ",v.manifest_blob_id,v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.extensions_stub,v.transcript,v.no_image_parts"
 		innerVersionFields = `,v.manifest_blob_id,CASE WHEN ` + inlineExtensionsSQL + ` THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
 		    (c.display_metadata_missing OR c.display_version_id<>v.id) AS needs_extensions_blob,
-		    v.extensions_blob_id,` + inlineTranscriptSQL + ` AS transcript,` + noImagePartsSQL + ` AS no_image_parts`
+		    v.extensions_blob_id,` + inlineStubSQL + ` AS extensions_stub,` + inlineTranscriptSQL + ` AS transcript,` + noImagePartsSQL + ` AS no_image_parts`
 		generationFields = ",g.spaces,g.space_id," + servedSpacesSQL + " AS served_spaces"
 	}
 	if response || hot {
@@ -736,10 +742,10 @@ func hydrationLookupsSQL(response, hot bool) string {
 		leadField += ",display_version_id"
 	}
 	if hot {
-		outerVersionFields = ",v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.transcript,v.no_image_parts"
-		innerVersionFields = `,CASE WHEN c.display_metadata_missing AND ` + inlineExtensionsSQL + ` THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
-		    c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AS needs_extensions_blob,
-		    v.extensions_blob_id,` + inlineTranscriptSQL + ` AS transcript,` + noImagePartsSQL + ` AS no_image_parts`
+		outerVersionFields = ",v.common_metadata,v.needs_extensions_blob,v.extensions_blob_id,v.extensions_stub,v.transcript,v.no_image_parts"
+		innerVersionFields = `,CASE WHEN c.display_metadata_missing AND v.extensions ? 'quivr.metadata' THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata,
+		    c.display_metadata_missing AND v.extensions_blob_id IS NOT NULL AND NOT (v.extensions ? 'quivr.metadata') AS needs_extensions_blob,
+		    v.extensions_blob_id,` + inlineStubSQL + ` AS extensions_stub,` + inlineTranscriptSQL + ` AS transcript,` + noImagePartsSQL + ` AS no_image_parts`
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.ordinal,sg.source_ranges,sg.source_ranges_json,sg.source_separator,sg.simple_text,sg.image_region,sg.temporal,sg.modality"
 		innerSegmentFields = `,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,
 		    coalesce((sg.derivation->>'ordinal')::int,0) AS ordinal,
@@ -859,7 +865,7 @@ var hydrateSourcesSQL = `CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='
 ) END`
 
 // hydrateRowFieldsSQL lists the columns of a hit or lead row of hydrateSQL.
-const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,needs_extensions_blob,extensions_blob_id,source_media_type,title,transcript,no_image_parts`
+const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,namespace,record_key,accepted_at,manifest_blob_id,common_metadata,needs_extensions_blob,extensions_blob_id,extensions_stub,source_media_type,title,transcript,no_image_parts`
 
 // For pre-expansion writes, sort only the requested segmentation's segments
 // to retain the lowest-ordinal, then lowest-ID ordering of the old lead index.
@@ -904,8 +910,9 @@ var hydrateEligibleSQL = `
 // has a current no-image flag and no audio evidence: no inline or compacted
 // transcript, no temporal or audio anchor, and no audio or video source MIME
 // type. A transcript or audio anchor can name an audio Part on a text
-// passage, so any of them keeps the seek.
-const hydrateNoMediaSQL = `c.no_image_parts AND c.transcript IS NULL AND c.extensions_blob_id IS NULL
+// passage, so any of them keeps the seek. A compacted Version with an inline
+// stub has no transcript by construction, so it does not keep the seek.
+const hydrateNoMediaSQL = `c.no_image_parts AND c.transcript IS NULL AND (c.extensions_blob_id IS NULL OR c.extensions_stub)
  AND c.temporal IS NULL AND c.modality<>'audio' AND lower(coalesce(c.source_media_type,'')) NOT LIKE 'audio/%'
  AND lower(coalesce(c.source_media_type,'')) NOT LIKE 'video/%'`
 

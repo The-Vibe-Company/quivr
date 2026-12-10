@@ -16,6 +16,16 @@ import (
 const versionMetadataEnabledSQL = `EXISTS(SELECT 1 FROM version_metadata_compaction WHERE singleton AND enabled)`
 const versionMetadataInlineBytes = 256
 
+// versionMetadataStubBytes bounds the inline copy of the common metadata that
+// an offloaded extensions object keeps (see versionMetadataStub).
+const versionMetadataStubBytes = 2048
+
+// Extension namespaces the stub reads or must never hide.
+const (
+	commonMetadataNamespace = content.CommonMetadataNamespace
+	transcriptNamespace     = "audio-transcribe.transcript"
+)
+
 type versionMetadataField struct {
 	inline []byte
 	blob   *content.Blob
@@ -59,6 +69,44 @@ func marshalVersionMetadata(w content.Work) (versionMetadataWrite, error) {
 	}
 	m.provenance.inline, m.extensions.inline = provenance, rawExtensions
 	return m, nil
+}
+
+// offloaded records that canonical now lives in blob. Provenance is cleared.
+// Extensions keep versionMetadataStub, or are cleared when there is none, so
+// the blob stays the only full copy.
+func (f *versionMetadataField) offloaded(blob *content.Blob, canonical []byte, extensions bool) {
+	f.inline, f.blob = []byte("{}"), blob
+	if extensions {
+		if stub := versionMetadataStub(canonical); stub != nil {
+			f.inline = stub
+		}
+	}
+}
+
+// versionMetadataStub returns the inline copy of the common metadata
+// extension, {"quivr.metadata": <node>}, that stays in record_versions.extensions
+// after the full object moves to extensions_blob_id. Search hydration reads it
+// instead of fetching the blob. Full Version reads never use it: a non-NULL
+// extensions_blob_id always selects the blob.
+//
+// A stub also promises that the blob holds nothing else hydration reads, so
+// none is made when the object carries a transcript: audio hydration must keep
+// reading that blob. None is made over versionMetadataStubBytes either, which
+// leaves the column '{}'. canonical is compact JSON.
+func versionMetadataStub(canonical []byte) []byte {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(canonical, &fields) != nil {
+		return nil
+	}
+	node, ok := fields[commonMetadataNamespace]
+	if _, transcript := fields[transcriptNamespace]; !ok || transcript {
+		return nil
+	}
+	stub, err := json.Marshal(map[string]json.RawMessage{commonMetadataNamespace: node})
+	if err != nil || len(stub) > versionMetadataStubBytes {
+		return nil
+	}
+	return stub
 }
 
 func (m versionMetadataWrite) canOffload() bool {
@@ -207,7 +255,7 @@ FROM unnest($2::text[]) ids(id) JOIN content_blobs b ON (b.organization,b.blob_i
 					outcomes[i] = upload.err
 					break
 				}
-				field.inline, field.blob = []byte("{}"), &upload.blob
+				field.offloaded(&upload.blob, upload.raw, j == 1)
 			}
 		}
 	}
@@ -237,7 +285,7 @@ func prepareVersionMetadata(ctx context.Context, db querier, blobs content.Blobs
 
 func offloadVersionMetadata(ctx context.Context, db querier, blobs content.Blobs, org string, provenance, extensions []byte, pending map[string]content.Blob) (versionMetadataWrite, error) {
 	m := versionMetadataWrite{provenance: versionMetadataField{inline: provenance}, extensions: versionMetadataField{inline: extensions}}
-	for _, f := range []*versionMetadataField{&m.provenance, &m.extensions} {
+	for i, f := range []*versionMetadataField{&m.provenance, &m.extensions} {
 		raw, err := compactVersionMetadata(f.inline)
 		if err != nil {
 			return m, err
@@ -248,14 +296,14 @@ func offloadVersionMetadata(ctx context.Context, db querier, blobs content.Blobs
 		sha := content.Hash(raw)
 		id := content.StableID("blob", org, sha)
 		if blob, ok := pending[id]; ok {
-			f.inline, f.blob = []byte("{}"), &blob
+			f.offloaded(&blob, raw, i == 1)
 			continue
 		}
 		blob, err := storeVersionMetadataBlob(ctx, db, blobs, org, id, sha, raw)
 		if err != nil {
 			return m, err
 		}
-		f.inline, f.blob = []byte("{}"), &blob
+		f.offloaded(&blob, raw, i == 1)
 		pending[id] = blob
 	}
 	return m, nil
