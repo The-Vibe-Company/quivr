@@ -3,7 +3,7 @@
 // last hour, day or week. Read-only; the facade caches each read a few
 // seconds, so every section can poll.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { APIError, request } from "./search";
+import { APIError, request } from "./search.ts";
 
 export type StatsWindow = "1h" | "24h" | "7d";
 
@@ -148,12 +148,20 @@ interface Recent<T> {
   value: T;
 }
 
+interface InFlight<T> {
+  controller: AbortController;
+  promise: Promise<T>;
+  waiters: number;
+}
+
 const recent = new Map<string, Recent<unknown>>();
-const pending = new Map<string, Promise<unknown>>();
+const pending = new Map<string, InFlight<unknown>>();
 // The newest read is the only one that may fill the cache: responses can
 // arrive out of order when a retry overtakes a slow poll.
 const newest = new Map<string, number>();
 let reads = 0;
+// A read started before a session was refused must never repopulate the cache.
+let epoch = 0;
 
 const statsKey = (
   kind: keyof StatsKinds,
@@ -163,9 +171,50 @@ const statsKey = (
 
 /** Forget every cached rollup, e.g. after the session is refused. */
 export function clearAdminStats() {
+  epoch++;
   recent.clear();
   pending.clear();
   newest.clear();
+}
+
+/**
+ * The 1 h rollup that judges plugin states: a section showing another window
+ * must fall back to the dedicated read, never borrow its own 24 h or 7 d
+ * numbers as the last hour.
+ */
+export function hourWindowStats<T extends { window: StatsWindow }>(
+  window: StatsWindow,
+  current: T | null,
+  fallback: T | null,
+) {
+  return window === "1h" && current?.window === "1h" ? current : fallback;
+}
+
+/**
+ * Share one request between callers without binding it to any one caller's
+ * lifecycle: an unmounting section releases its place, and the request is only
+ * cancelled once every section has gone. A sibling still watching the same
+ * numbers therefore never sees an AbortError caused by another section.
+ */
+function joinRead<T>(
+  key: string,
+  entry: InFlight<T>,
+  signal: AbortSignal | undefined,
+) {
+  entry.waiters++;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    signal?.removeEventListener("abort", release);
+    entry.waiters--;
+    if (entry.waiters > 0) return;
+    if (pending.get(key) === entry) pending.delete(key);
+    entry.controller.abort();
+  };
+  if (signal?.aborted) release();
+  else signal?.addEventListener("abort", release, { once: true });
+  return entry.promise.finally(release);
 }
 
 /**
@@ -175,7 +224,7 @@ export function clearAdminStats() {
  * explicit retry reads the current numbers itself, so a newly opened tab never
  * mistakes another section's snapshot for its own.
  */
-function readShared<K extends keyof StatsKinds>(
+export function readAdminStats<K extends keyof StatsKinds>(
   kind: K,
   window: StatsWindow,
   signal: AbortSignal | undefined,
@@ -187,13 +236,18 @@ function readShared<K extends keyof StatsKinds>(
     const fresh = recent.get(key);
     if (fresh && Date.now() - fresh.at < SHARED_MS)
       return Promise.resolve(fresh.value as StatsKinds[K]);
-    const inFlight = pending.get(key);
-    if (inFlight) return inFlight as Promise<StatsKinds[K]>;
+    const inFlight = pending.get(key) as InFlight<StatsKinds[K]> | undefined;
+    if (inFlight && !inFlight.controller.signal.aborted)
+      return joinRead(key, inFlight, signal);
   }
   const ticket = ++reads;
-  const read = fetchStats(kind, window, signal, limit)
+  const gen = epoch;
+  const controller = new AbortController();
+  const read = fetchStats(kind, window, controller.signal, limit)
     .then((value) => {
-      // An older response must not replace a newer snapshot in the cache.
+      // A read from before a refusal, or an older response, must not replace
+      // the current snapshot in the cache.
+      if (gen !== epoch) return value;
       if (ticket < (newest.get(key) ?? 0)) return value;
       newest.set(key, ticket);
       recent.delete(key);
@@ -202,10 +256,11 @@ function readShared<K extends keyof StatsKinds>(
       return value;
     })
     .finally(() => {
-      if (pending.get(key) === read) pending.delete(key);
+      if (pending.get(key)?.controller === controller) pending.delete(key);
     });
-  pending.set(key, read);
-  return read;
+  const entry: InFlight<StatsKinds[K]> = { controller, promise: read, waiters: 0 };
+  pending.set(key, entry);
+  return joinRead(key, entry, signal);
 }
 
 export interface AdminStatsOptions {
@@ -240,7 +295,7 @@ export function useAdminStats<K extends keyof StatsKinds>(
     const controller = new AbortController();
     const read = (startNew: boolean) => {
       const ticket = ++latest.current;
-      return readShared(kind, window, controller.signal, limit, startNew)
+      return readAdminStats(kind, window, controller.signal, limit, startNew)
         .then((next) => {
           if (ticket !== latest.current || controller.signal.aborted) return;
           setData(next);

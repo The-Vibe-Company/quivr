@@ -5,7 +5,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { CheckCircle, Hourglass, Moon, TrendUp } from "@phosphor-icons/react";
 import { AdminSection, WindowPicker, type SectionProps } from "./AdminSection";
-import { useAdminStats, type StatsWindow } from "../../lib/adminStats";
+import { hourWindowStats, useAdminStats, type StatsWindow } from "../../lib/adminStats";
 import { duration, short, type StepKey } from "../../lib/admin";
 import {
   bottleneck,
@@ -105,8 +105,7 @@ export function Bottlenecks({
   const hour = useAdminStats("plugins", "1h", onUnauthorized, undefined, {
     poll: window !== "1h",
   });
-  const hourData =
-    window === "1h" ? (pluginCalls.data ?? hour.data) : hour.data;
+  const hourData = hourWindowStats(window, pluginCalls.data, hour.data);
   const rows = useMemo(
     () => stepRows(steps.data, calls, stats?.waiting_by_step),
     [steps.data, calls, stats?.waiting_by_step],
