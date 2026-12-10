@@ -213,6 +213,7 @@ WHERE ` + backfillScopeCoverageWhereSQL() + `
 }
 
 const (
+	backfillCandidateMaxWindows   = 2
 	backfillCandidateMinWindow    = 2000
 	backfillCandidateMaxWindow    = 10000
 	backfillCandidateWindowFactor = 8
@@ -657,40 +658,46 @@ func addCounters(ctx context.Context, tx pgx.Tx, org, id string, add map[string]
 	return err
 }
 
-// BackfillCandidates lists the next Versions to fill after the checkpoint.
-// Each iteration scans a bounded keyset window of current Versions via
-// records_by_current_version so large corpora stay O(window) per page rather
-// than materializing every remaining Version in the Corpus.
-func (s BackfillStore) BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]backfill.Candidate, error) {
+// BackfillCandidates scans up to two keyset windows after the checkpoint.
+func (s BackfillStore) BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]backfill.Candidate, string, error) {
 	op, err := (OperationStore{Pool: s.Pool}).Operation(ctx, org, id)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if op.Backfill == nil {
-		return nil, operations.ErrUnsupportedKind
+		return nil, "", operations.ErrUnsupportedKind
 	}
 	out := []backfill.Candidate{}
 	if limit <= 0 {
-		return out, nil
+		return out, "", nil
 	}
 	query := backfillCandidatesWindowSQL()
 	windowSize := backfillCandidateWindowSize(limit)
 	cursor := op.Backfill.Checkpoint
-	for len(out) < limit {
+	for range backfillCandidateMaxWindows {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		batch, windowCount, lastVersionID, err := s.backfillCandidatesWindow(ctx, query, org, op, g, cursor, windowSize, limit-len(out))
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		out = append(out, batch...)
-		if len(out) >= limit || windowCount < windowSize || lastVersionID == "" || lastVersionID == cursor {
+		if len(out) == limit {
+			// SQL may have stopped probing candidates inside this window.
+			return out, out[len(out)-1].VersionID, nil
+		}
+		if windowCount > 0 {
+			cursor = lastVersionID
+		}
+		if windowCount < windowSize {
+			if len(out) == 0 {
+				return out, "", nil
+			}
 			break
 		}
-		cursor = lastVersionID
 	}
-	return out, nil
+	return out, cursor, nil
 }
 
 func (s BackfillStore) backfillCandidatesWindow(ctx context.Context, query, org string, op operations.Operation, g content.Generation, cursor string, windowSize, remaining int) ([]backfill.Candidate, int, string, error) {
@@ -890,9 +897,10 @@ ON CONFLICT(epoch,organization,record_id) DO UPDATE SET revision=routing_dirty_r
 // of Versions in one transaction: ONE operations FOR UPDATE check, ONE unnest
 // bulk upsert into projection_coverage (when independent items are present),
 // ONE batched compact_embedding_coverage merge, and ONE progress counter
-// increment per batch.
-func (s BackfillStore) CoverBackfillBatch(ctx context.Context, org, id string, g content.Generation, items []backfill.BatchCoverItem) error {
-	if len(items) == 0 {
+// increment per batch. resumeAfter covers any scanned suffix after the last
+// candidate and is committed with the candidate outcomes.
+func (s BackfillStore) CoverBackfillBatch(ctx context.Context, org, id string, g content.Generation, items []backfill.BatchCoverItem, resumeAfter string) error {
+	if len(items) == 0 && resumeAfter == "" {
 		return nil
 	}
 	tx, err := database(ctx, s.Pool).Begin(ctx)
@@ -912,7 +920,7 @@ func (s BackfillStore) CoverBackfillBatch(ctx context.Context, org, id string, g
 			checkIDs = append(checkIDs, item.VersionID)
 		}
 	}
-	if len(checkIDs) > 0 {
+	if len(checkIDs) > 0 || resumeAfter != "" {
 		if err = lockProjectionRouting(ctx, tx); err != nil {
 			return err
 		}
@@ -920,6 +928,16 @@ func (s BackfillStore) CoverBackfillBatch(ctx context.Context, org, id string, g
 	op, err := runningBackfillForUpdate(ctx, tx, org, id)
 	if err != nil {
 		return err
+	}
+
+	if len(checkIDs) == 0 && resumeAfter != "" {
+		var routed bool
+		if err = tx.QueryRow(ctx, `SELECT COALESCE(`+routedGenerationSQL("$1", "$2")+`=$3,false)`, org, op.CorpusID, g.ID).Scan(&routed); err != nil {
+			return err
+		}
+		if !routed {
+			return ErrGenerationChanged
+		}
 	}
 
 	eligibleByVersion := make(map[string]bool, len(checkIDs))
@@ -1035,7 +1053,7 @@ FOR SHARE OF r,v`, org, checkIDs, op.CorpusID, g.ID)
 	}
 
 	counters := map[string]int64{}
-	maxVersionID := op.Backfill.Checkpoint
+	maxVersionID := max(op.Backfill.Checkpoint, resumeAfter)
 	countedVersions := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		if item.VersionID <= op.Backfill.Checkpoint {
@@ -1068,7 +1086,7 @@ FOR SHARE OF r,v`, org, checkIDs, op.CorpusID, g.ID)
 			}
 		}
 	}
-	if len(counters) > 0 {
+	if maxVersionID > op.Backfill.Checkpoint {
 		if err = advance(ctx, tx, org, id, maxVersionID, counters); err != nil {
 			return err
 		}
@@ -1333,10 +1351,15 @@ func advance(ctx context.Context, tx pgx.Tx, org, id, versionID string, counters
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if tag.RowsAffected() == 0 || len(counters) == 0 {
 		return nil
 	}
 	return addCounters(ctx, tx, org, id, counters)
+}
+
+// AdvanceBackfillCheckpoint commits a scanned range with no candidate outcomes.
+func (s BackfillStore) AdvanceBackfillCheckpoint(ctx context.Context, org, id string, g content.Generation, resumeAfter string) error {
+	return s.CoverBackfillBatch(ctx, org, id, g, nil, resumeAfter)
 }
 
 // SkipBackfill moves the checkpoint past a Version the backfill cannot fill.

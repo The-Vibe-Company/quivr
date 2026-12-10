@@ -45,10 +45,14 @@ type RunStore interface {
 	// scope the first time, and returns that generation. It is
 	// operations.ErrNotRunning once the backfill is paused or stopped.
 	CarryBackfillSpaces(ctx context.Context, org, id string) (content.Generation, error)
-	// BackfillCandidates lists, after the checkpoint and in Version id order,
-	// the Versions in scope the generation serves with a vector in its
-	// served space for every segment and without one in a target space.
-	BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]Candidate, error)
+	// BackfillCandidates scans a bounded range after the checkpoint and returns
+	// Versions that need target vectors, in Version ID order. The resume
+	// position is safe to commit after all returned candidates are handled.
+	// An empty page with no resume position means the scan is exhausted.
+	BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) (candidates []Candidate, resumeAfter string, err error)
+	// AdvanceBackfillCheckpoint records scan progress without counting a Version
+	// outcome. It is operations.ErrNotRunning once the backfill is paused or stopped.
+	AdvanceBackfillCheckpoint(ctx context.Context, org, id string, g content.Generation, resumeAfter string) error
 	// CoveredEmbeddings lists the artifacts the generation holds for the
 	// segments of seg, in every space.
 	CoveredEmbeddings(ctx context.Context, org, generationID string, seg content.Segmentation) ([]content.Embedding, error)
@@ -83,7 +87,7 @@ type BatchCoverItem struct {
 // skips, checkpoint advancement and progress counters for a batch of Versions
 // in one transaction.
 type BatchRunStore interface {
-	CoverBackfillBatch(ctx context.Context, org, id string, g content.Generation, items []BatchCoverItem) error
+	CoverBackfillBatch(ctx context.Context, org, id string, g content.Generation, items []BatchCoverItem, resumeAfter string) error
 }
 
 // CoveredBatchStore is an optional RunStore capability that lists the covered
@@ -216,11 +220,18 @@ func (b Backfiller) Step(ctx context.Context, org, id string) (Progress, error) 
 		return Progress{}, err
 	}
 	batch := min(max(1, int(settings.Rate)), maxBatch)
-	candidates, err := b.Store.BackfillCandidates(ctx, org, id, t.Generation, batch)
+	candidates, resumeAfter, err := b.Store.BackfillCandidates(ctx, org, id, t.Generation, batch)
 	if err != nil {
 		return Progress{}, err
 	}
 	if len(candidates) == 0 {
+		if resumeAfter != "" {
+			err := b.Store.AdvanceBackfillCheckpoint(ctx, org, id, t.Generation, resumeAfter)
+			if errors.Is(err, operations.ErrNotRunning) {
+				err = nil
+			}
+			return Progress{}, err
+		}
 		err := b.Store.CompleteBackfill(ctx, org, id, t.Generation.ID)
 		if errors.Is(err, operations.ErrNotRunning) {
 			return Progress{}, nil
@@ -417,8 +428,13 @@ func (b Backfiller) Step(ctx context.Context, org, id string) (Progress, error) 
 				SkipCode:     o.skipCode,
 			}
 		}
+		// A failed suffix still needs to be reachable from the checkpoint.
+		checkpoint := ""
+		if commitEnd == len(candidates) && resumeAfter > items[len(items)-1].VersionID {
+			checkpoint = resumeAfter
+		}
 		if batchStore, ok := b.Store.(BatchRunStore); ok {
-			if err := batchStore.CoverBackfillBatch(ctx, org, op.ID, t.Generation, items); err != nil {
+			if err := batchStore.CoverBackfillBatch(ctx, org, op.ID, t.Generation, items, checkpoint); err != nil {
 				commitErr = err
 			} else {
 				completed = commitEnd
@@ -439,6 +455,9 @@ func (b Backfiller) Step(ctx context.Context, org, id string) (Progress, error) 
 					break
 				}
 				completed++
+			}
+			if commitErr == nil && checkpoint != "" {
+				commitErr = b.Store.AdvanceBackfillCheckpoint(ctx, org, op.ID, t.Generation, checkpoint)
 			}
 		}
 	}

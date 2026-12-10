@@ -5850,7 +5850,7 @@ What a backfill fills and how far it got.
 | `accepted_after` | string (date-time) |  |  |
 | `accepted_before` | string (date-time) |  |  |
 | `plan_id` | string |  | The Pipeline Plan the backfill is pinned to, once it started. Minimum length `1`. |
-| `checkpoint` | string |  | The last Version id it finished; it resumes after it, in Version id order. Minimum length `1`. |
+| `checkpoint` | string |  | The Version ID after which the backfill resumes scanning, in Version ID order. Minimum length `1`. |
 | `estimate` | [`BackfillEstimate`](#backfillestimate) | yes |  |
 
 <details>
@@ -5882,7 +5882,7 @@ properties:
   checkpoint:
     type: string
     minLength: 1
-    description: The last Version id it finished; it resumes after it, in Version id order.
+    description: The Version ID after which the backfill resumes scanning, in Version ID order.
   estimate:
     $ref: '#/components/schemas/BackfillEstimate'
 required:

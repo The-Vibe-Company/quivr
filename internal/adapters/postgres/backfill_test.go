@@ -363,7 +363,7 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 			t.Fatalf("backfill changed generation from %s to %s", target.Generation.ID, generation.ID)
 		}
 		query, done = context.WithTimeout(ctx, 5*time.Second)
-		batch, err := f.store.BackfillCandidates(query, f.org, op.ID, generation, 4)
+		batch, _, err := f.store.BackfillCandidates(query, f.org, op.ID, generation, 4)
 		done()
 		if err != nil || len(batch) != 4 {
 			t.Fatalf("first batch %+v %v, want four candidates", batch, err)
@@ -374,7 +374,7 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 			}
 		}
 		query, done = context.WithTimeout(ctx, 5*time.Second)
-		next, err := f.store.BackfillCandidates(query, f.org, op.ID, generation, 4)
+		next, _, err := f.store.BackfillCandidates(query, f.org, op.ID, generation, 4)
 		done()
 		if err != nil || len(next) != 4 || next[0].VersionID <= batch[3].VersionID {
 			t.Fatalf("after four committed Versions %+v %v, want four new candidates beyond %s", next, err, batch[3].VersionID)
@@ -399,7 +399,7 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 	if err != nil || secondaryOp.State != operations.StateQueued || secondaryOp.Backfill == nil || secondaryOp.Backfill.RegistrationID != secondaryRegistration {
 		t.Fatalf("secondary owner acceptance %+v %v", secondaryOp, err)
 	}
-	secondaryCandidates, err := store.BackfillCandidates(ctx, f.org, secondaryOp.ID, f.generation, 10)
+	secondaryCandidates, _, err := store.BackfillCandidates(ctx, f.org, secondaryOp.ID, f.generation, 10)
 	if err != nil || len(secondaryCandidates) != 1 || secondaryCandidates[0].VersionID != secondaryVersion || secondaryCandidates[0].Recipe != "plugin:example.secondary_fill@0.1.0" {
 		t.Fatalf("secondary owner candidates %+v %v, want only %s", secondaryCandidates, err, secondaryVersion)
 	}
@@ -469,7 +469,7 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 	if routed, err := store.Generation(ctx, f.org, f.corpusID); err != nil || !routed.Carries(f.target) {
 		t.Fatalf("routed generation %+v %v", routed, err)
 	}
-	candidates, err := store.BackfillCandidates(ctx, f.org, op.ID, g, 2)
+	candidates, _, err := store.BackfillCandidates(ctx, f.org, op.ID, g, 2)
 	if err != nil || len(candidates) != 2 || candidates[0].Recipe != "plugin:example.fill@0.1.0" {
 		t.Fatalf("candidates %+v %v", candidates, err)
 	}
@@ -481,7 +481,7 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 		t.Fatal("a backfilled Version appended a change event")
 	}
 	// The checkpoint moves past it: it is never listed again.
-	next, err := store.BackfillCandidates(ctx, f.org, op.ID, g, 10)
+	next, _, err := store.BackfillCandidates(ctx, f.org, op.ID, g, 10)
 	if err != nil || len(next) != 2 || next[0].VersionID != candidates[1].VersionID {
 		t.Fatalf("after the checkpoint %+v %v", next, err)
 	}
@@ -519,7 +519,7 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 	if err = f.fill(ctx, t, op.ID, g, next[1].VersionID); err != nil {
 		t.Fatal(err)
 	}
-	if rest, err := store.BackfillCandidates(ctx, f.org, op.ID, g, 10); err != nil || len(rest) != 0 {
+	if rest, _, err := store.BackfillCandidates(ctx, f.org, op.ID, g, 10); err != nil || len(rest) != 0 {
 		t.Fatalf("left %+v %v", rest, err)
 	}
 	read, err := store.Operation(ctx, f.org, op.ID)
@@ -560,7 +560,7 @@ func TestBackfillScopeCheckpointAndControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	left, err := store.BackfillCandidates(ctx, f.org, other.ID, promoted, 10)
+	left, _, err := store.BackfillCandidates(ctx, f.org, other.ID, promoted, 10)
 	if err != nil || len(left) != 2 || !((left[0].VersionID == f.versions[0] && left[1].VersionID == skippedVersion) || (left[1].VersionID == f.versions[0] && left[0].VersionID == skippedVersion)) {
 		t.Fatalf("candidates after a promotion %+v %v, want %s and skipped %s exactly once", left, err, f.versions[0], skippedVersion)
 	}
@@ -659,7 +659,7 @@ VALUES($1,$2,$3,$4,'evaluation')`, f.org, existing.VersionID, f.generation.ID, e
 	if _, err = f.pool.Exec(ctx, `UPDATE active_pipeline_plan SET plan_id=$1`, nextPlan); err != nil {
 		t.Fatal(err)
 	}
-	candidates, err := store.BackfillCandidates(ctx, f.org, op.ID, f.generation, 20)
+	candidates, _, err := store.BackfillCandidates(ctx, f.org, op.ID, f.generation, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -861,7 +861,7 @@ func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	candidates, err := f.store.BackfillCandidates(ctx, f.org, op.ID, g, 20)
+	candidates, _, err := f.store.BackfillCandidates(ctx, f.org, op.ID, g, 20)
 	if err != nil || len(candidates) != 14 {
 		t.Fatalf("candidates len=%d err=%v, want 14", len(candidates), err)
 	}
@@ -909,12 +909,12 @@ func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
 	items = append(items, buildStandardItem(withdrawnVersion))
 
 	// Wrong generation must fail without advancing checkpoint.
-	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, content.Generation{ID: "wrong-gen"}, items); !errors.Is(err, postgres.ErrGenerationChanged) {
+	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, content.Generation{ID: "wrong-gen"}, items, ""); !errors.Is(err, postgres.ErrGenerationChanged) {
 		t.Fatalf("wrong generation: %v, want ErrGenerationChanged", err)
 	}
 
 	tracer.take()
-	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items); err != nil {
+	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items, ""); err != nil {
 		t.Fatalf("CoverBackfillBatch: %v", err)
 	}
 	batchSQL := tracer.take()
@@ -945,7 +945,7 @@ func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
 	}
 
 	// Replaying the same batch must be idempotent without double-counting counters.
-	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items); err != nil {
+	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items, ""); err != nil {
 		t.Fatalf("replay CoverBackfillBatch: %v", err)
 	}
 	replayed, err := f.store.Operation(ctx, f.org, op.ID)
@@ -976,7 +976,7 @@ func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
 	if _, err = f.store.PauseOperation(ctx, f.org, op.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items[:1]); !errors.Is(err, operations.ErrNotRunning) {
+	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items[:1], ""); !errors.Is(err, operations.ErrNotRunning) {
 		t.Fatalf("paused CoverBackfillBatch: %v, want ErrNotRunning", err)
 	}
 
@@ -1000,7 +1000,7 @@ func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cands, err := ef.store.BackfillCandidates(ctx, ef.org, eop.ID, eg, 10)
+		cands, _, err := ef.store.BackfillCandidates(ctx, ef.org, eop.ID, eg, 10)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1041,7 +1041,7 @@ func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
 			t.Fatalf("got %d independent eval items, want 3", len(evalBatch))
 		}
 		tracer.take()
-		if err = tracedStore.CoverBackfillBatch(ctx, ef.org, eop.ID, eg, evalBatch); err != nil {
+		if err = tracedStore.CoverBackfillBatch(ctx, ef.org, eop.ID, eg, evalBatch, ""); err != nil {
 			t.Fatalf("CoverBackfillBatch independent: %v", err)
 		}
 		evalSQL := tracer.take()

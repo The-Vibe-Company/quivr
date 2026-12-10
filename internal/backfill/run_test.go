@@ -41,9 +41,12 @@ func (s *runStore) BeginBackfill(_ context.Context, org, id, plan string) (backf
 func (s *runStore) CarryBackfillSpaces(context.Context, string, string) (content.Generation, error) {
 	return content.Generation{ID: "gen", SpaceID: served, SpacesProjected: true, Spaces: []content.GenerationSpace{{ID: served}, {ID: target}}}, nil
 }
-func (s *runStore) BackfillCandidates(_ context.Context, _, _ string, _ content.Generation, limit int) ([]backfill.Candidate, error) {
+func (s *runStore) BackfillCandidates(_ context.Context, _, _ string, _ content.Generation, limit int) ([]backfill.Candidate, string, error) {
 	s.events = append(s.events, "candidates")
-	return s.candidates[:min(limit, len(s.candidates))], nil
+	return s.candidates[:min(limit, len(s.candidates))], "", nil
+}
+func (s *runStore) AdvanceBackfillCheckpoint(context.Context, string, string, content.Generation, string) error {
+	panic("unexpected scan-only checkpoint")
 }
 func (s *runStore) CoveredEmbeddings(_ context.Context, _, _ string, seg content.Segmentation) ([]content.Embedding, error) {
 	return s.covered[seg.VersionID], nil
@@ -394,12 +397,12 @@ type batchTestStore struct {
 	batchErr   error
 }
 
-func (s *batchTestStore) BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]backfill.Candidate, error) {
+func (s *batchTestStore) BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]backfill.Candidate, string, error) {
 	s.lastLimit = limit
 	return s.runStore.BackfillCandidates(ctx, org, id, g, limit)
 }
 
-func (s *batchTestStore) CoverBackfillBatch(_ context.Context, _, _ string, _ content.Generation, items []backfill.BatchCoverItem) error {
+func (s *batchTestStore) CoverBackfillBatch(_ context.Context, _, _ string, _ content.Generation, items []backfill.BatchCoverItem, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.batchCalls++
@@ -689,15 +692,15 @@ func (s *rttStore) CarryBackfillSpaces(ctx context.Context, org, id string) (con
 	s.c.trip(&s.c.pg)
 	return s.runStore.CarryBackfillSpaces(ctx, org, id)
 }
-func (s *rttStore) BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]backfill.Candidate, error) {
+func (s *rttStore) BackfillCandidates(ctx context.Context, org, id string, g content.Generation, limit int) ([]backfill.Candidate, string, error) {
 	s.c.trip(&s.c.pg)
-	return s.candidates[:min(limit, len(s.candidates))], nil
+	return s.candidates[:min(limit, len(s.candidates))], "", nil
 }
 func (s *rttStore) CoveredEmbeddings(_ context.Context, org, _ string, seg content.Segmentation) ([]content.Embedding, error) {
 	s.c.trip(&s.c.pg)
 	return rttCovered(org, seg), nil
 }
-func (s *rttStore) CoverBackfillBatch(_ context.Context, _, _ string, _ content.Generation, items []backfill.BatchCoverItem) error {
+func (s *rttStore) CoverBackfillBatch(_ context.Context, _, _ string, _ content.Generation, items []backfill.BatchCoverItem, _ string) error {
 	s.c.trip(&s.c.pg)
 	s.mu.Lock()
 	defer s.mu.Unlock()
