@@ -1,10 +1,12 @@
 package quivrplugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -304,4 +306,296 @@ func TestFetchReportsACoherentPushStatus(t *testing.T) {
 	if status, _, raw := call(h, "/v0/contributions/connector/fetch", fetchBody(nil)); status != 500 {
 		t.Fatalf("status %d: %s", status, raw)
 	}
+}
+
+var (
+	benchmarkMatchRoutePath bool
+	benchmarkHeader         string
+	benchmarkRoute          *ConnectorAPIRoute
+	benchmarkEncoded        []byte
+)
+
+func legacyMatchRoutePath(pattern, path string) bool {
+	patterns, actual := strings.Split(pattern, "/"), strings.Split(path, "/")
+	if len(patterns) != len(actual) {
+		return false
+	}
+	for i, segment := range actual {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+		if !strings.HasPrefix(patterns[i], "{") && patterns[i] != segment {
+			return false
+		}
+	}
+	return true
+}
+
+func TestMatchRoutePathParity(t *testing.T) {
+	cases := []struct{ pattern, path string }{
+		{"", ""},
+		{"/", ""},
+		{"", "/"},
+		{"/", "/"},
+		{"events/{category}", "events/news"},
+		{"events/{category}", "events/."},
+		{"events/{category}", "events/.."},
+		{"events/{category}", "events/"},
+		{"events/{category}", "/events/news"},
+		{"events/{category}", "events/news/extra"},
+		{"events//news", "events//news"},
+		{"events/{category}/items/{id}", "events/news/items/42"},
+		{"{a}/{b}/{c}", "one/two/three"},
+		{"{a}/{b}", "one/two/three"},
+		{"one/two", "{a}/{b}"},
+		{"é/{name}", "é/naïve"},
+	}
+	for _, tc := range cases {
+		if got, want := matchRoutePath(tc.pattern, tc.path), legacyMatchRoutePath(tc.pattern, tc.path); got != want {
+			t.Fatalf("matchRoutePath(%q, %q) = %t, want %t", tc.pattern, tc.path, got, want)
+		}
+	}
+	segments := []string{"", ".", "..", "a", "b", "{x}", "{", "}", "x{y}", "é", "a b"}
+	for _, p := range segments {
+		for _, p2 := range segments {
+			pattern := p + "/" + p2
+			for _, a := range segments {
+				for _, a2 := range segments {
+					path := a + "/" + a2
+					if got, want := matchRoutePath(pattern, path), legacyMatchRoutePath(pattern, path); got != want {
+						t.Fatalf("matchRoutePath(%q, %q) = %t, want %t", pattern, path, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestMatchRoutePathZeroAlloc(t *testing.T) {
+	if allocs := testing.AllocsPerRun(100, func() {
+		benchmarkMatchRoutePath = matchRoutePath("events/{category}/items/{id}", "events/news/items/42")
+	}); allocs != 0 {
+		t.Fatalf("matchRoutePath allocated %v times per run", allocs)
+	}
+}
+
+func legacyHeader(r *RelayedRequest, name string) string {
+	if values := r.Headers[strings.ToLower(name)]; len(values) > 0 {
+		return values[0]
+	}
+	return ""
+}
+
+func TestHeaderParity(t *testing.T) {
+	r := &RelayedRequest{Headers: map[string][]string{
+		"x-signature":  {"sig-1"},
+		"x-empty":      {},
+		"":             {"empty-name"},
+		"content-type": {"application/json"},
+		"ünicode":      {"unicode"},
+	}}
+	names := []string{
+		"x-signature", "X-Signature", "X-SIGNATURE", "x-Empty", "X-EMPTY",
+		"", "Content-Type", "content-type", "Ünicode", "ünicode", "missing", "x-unknown",
+	}
+	for _, name := range names {
+		if got, want := r.Header(name), legacyHeader(r, name); got != want {
+			t.Fatalf("Header(%q) = %q, want %q", name, got, want)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		benchmarkHeader = r.Header("x-signature")
+	}); allocs != 0 {
+		t.Fatalf("Header allocated %v times per run for an already-lowercase name", allocs)
+	}
+}
+
+func legacyEncodeDelivery(p *Plugin, d *Delivery) ([]byte, string) {
+	if d == nil {
+		return nil, "Receive returned no delivery and no error"
+	}
+	accepted := d.Verdict == VerdictAccepted
+	switch {
+	case d.Verdict != VerdictAccepted && d.Verdict != VerdictRefused:
+		return nil, fmt.Sprintf("verdict %q is neither accepted nor refused", d.Verdict)
+	case accepted && (d.Status < 200 || d.Status > 299):
+		return nil, fmt.Sprintf("an accepted delivery answers the source with a 2xx status, not %d", d.Status)
+	case !accepted && (d.Status < 400 || d.Status > 499):
+		return nil, fmt.Sprintf("a refused delivery answers the source with a 4xx status, not %d", d.Status)
+	case !accepted && len(d.Items) > 0:
+		return nil, "a refused delivery carries no items"
+	case len(d.Items) > p.m.maxItems:
+		return nil, fmt.Sprintf("%d items exceed max_items %d", len(d.Items), p.m.maxItems)
+	case len(d.Body) > 64<<10:
+		return nil, fmt.Sprintf("the answer body is %d bytes; the source is answered at most 64 KiB", len(d.Body))
+	}
+	for _, item := range d.Items {
+		if item.Content != nil && item.Content.Kind == "manifest" && len(item.Content.Parts) == 0 {
+			return nil, fmt.Sprintf("item %q of a delivery has no Manifest Parts", item.RecordKey)
+		}
+		if len(item.Attachments) > 0 {
+			return nil, fmt.Sprintf("item %q of a delivery carries attachments; a pull run returns them", item.RecordKey)
+		}
+	}
+	out := deliveryJSON{Verdict: d.Verdict, Items: d.Items, Reads: d.Reads}
+	out.Response.Status, out.Response.ContentType, out.Response.Body = d.Status, d.ContentType, d.Body
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(out); err != nil {
+		return nil, "the delivery is not JSON-encodable: " + err.Error()
+	}
+	if buf.Len() > p.m.maxBytes {
+		return nil, fmt.Sprintf("the response is %d bytes; max_response_bytes is %d", buf.Len(), p.m.maxBytes)
+	}
+	if err := validate("plugins/v0/connector-receive-response.schema.json", buf.Bytes()); err != nil {
+		return nil, "the delivery does not match the response schema: " + err.Error()
+	}
+	return buf.Bytes(), ""
+}
+
+func TestEncodeDeliveryParity(t *testing.T) {
+	p, err := New("testdata/routes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tooMany := make([]Item, p.m.maxItems+1)
+	for i := range tooMany {
+		tooMany[i] = Item{RecordKey: fmt.Sprintf("record-%d", i), Content: Text("body")}
+	}
+	cases := []struct {
+		name     string
+		delivery *Delivery
+	}{
+		{"accepted empty", Accept()},
+		{"accepted text", Accept(Item{RecordKey: "a", Revision: "1", Content: Text("fog")})},
+		{"accepted manifest", Accept(Item{RecordKey: "a", Content: NewManifest(TextPart("body", "body", "fog"), TextPart("title", "title", "alert"))})},
+		{"refused", Refuse(401, "bad signature")},
+		{"accepted 4xx", &Delivery{Verdict: VerdictAccepted, Status: 400}},
+		{"refused 2xx", &Delivery{Verdict: VerdictRefused, Status: 200}},
+		{"refused with items", &Delivery{Verdict: VerdictRefused, Status: 401, Items: []Item{{RecordKey: "a"}}}},
+		{"unknown verdict", &Delivery{Verdict: "maybe", Status: 200}},
+		{"empty manifest", Accept(Item{RecordKey: "a", Content: NewManifest()})},
+		{"attachments", Accept(Item{RecordKey: "a", Content: NewManifest(TextPart("b", "body", "x")), Attachments: []Attachment{{Key: "f", Role: "attachment", MediaType: "text/plain", Ref: "r"}}})},
+		{"too many items", Accept(tooMany...)},
+		{"oversized body", Respond(200, "text/plain", strings.Repeat("x", 64<<10+1))},
+		{"no delivery", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotBody, gotProblem := p.encodeDelivery(tc.delivery)
+			wantBody, wantProblem := legacyEncodeDelivery(p, tc.delivery)
+			if gotProblem != wantProblem {
+				t.Fatalf("problem = %q, want %q", gotProblem, wantProblem)
+			}
+			if !bytes.Equal(gotBody, wantBody) {
+				t.Fatalf("body = %s, want %s", gotBody, wantBody)
+			}
+		})
+	}
+}
+
+func BenchmarkMatchRoutePath(b *testing.B) {
+	cases := []struct{ name, pattern, path string }{
+		{"template", "events/{category}/items/{id}", "events/news/items/42"},
+		{"literal", "events/news/items/42", "events/news/items/42"},
+		{"dot", "events/{category}", "events/.."},
+	}
+	for _, tc := range cases {
+		b.Run("legacy/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchmarkMatchRoutePath = legacyMatchRoutePath(tc.pattern, tc.path)
+			}
+		})
+		b.Run("optimized/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchmarkMatchRoutePath = matchRoutePath(tc.pattern, tc.path)
+			}
+		})
+	}
+}
+
+func BenchmarkHeader(b *testing.B) {
+	r := &RelayedRequest{Headers: map[string][]string{
+		"x-signature":  {"sig-1"},
+		"content-type": {"application/json"},
+	}}
+	for _, tc := range []struct{ name, header string }{
+		{"lowercase", "x-signature"},
+		{"mixedcase", "X-Signature"},
+	} {
+		b.Run("legacy/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchmarkHeader = legacyHeader(r, tc.header)
+			}
+		})
+		b.Run("optimized/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchmarkHeader = r.Header(tc.header)
+			}
+		})
+	}
+}
+
+func BenchmarkDeclaredRouteLookup(b *testing.B) {
+	routes := make([]ConnectorAPIRoute, 256)
+	for i := range routes {
+		routes[i] = ConnectorAPIRoute{Name: fmt.Sprintf("route-%03d", i)}
+	}
+	api := &ConnectorAPI{Routes: routes}
+	target := routes[len(routes)-1].Name
+	_ = declaredRoute(api, target)
+	b.Run("linear", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var got *ConnectorAPIRoute
+			for i := range api.Routes {
+				if api.Routes[i].Name == target {
+					got = &api.Routes[i]
+					break
+				}
+			}
+			benchmarkRoute = got
+		}
+	})
+	b.Run("indexed", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			benchmarkRoute = declaredRoute(api, target)
+		}
+	})
+}
+
+func BenchmarkEncodeDelivery(b *testing.B) {
+	p, err := New("testdata/routes.json")
+	if err != nil {
+		b.Fatal(err)
+	}
+	items := make([]Item, 8)
+	for i := range items {
+		items[i] = Item{
+			RecordKey: fmt.Sprintf("record-%d", i),
+			Revision:  "1",
+			Content:   NewManifest(TextPart("body", "body", strings.Repeat("text ", 16))),
+		}
+	}
+	d := Accept(items...)
+	d.Body = `{"ok":true}`
+	d.ContentType = "application/json"
+	b.Run("legacy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			benchmarkEncoded, _ = legacyEncodeDelivery(p, d)
+		}
+	})
+	b.Run("optimized", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			benchmarkEncoded, _ = p.encodeDelivery(d)
+		}
+	})
 }
