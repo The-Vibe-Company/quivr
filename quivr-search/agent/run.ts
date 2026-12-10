@@ -18,7 +18,7 @@ import {
 } from "ai";
 import { codePointLength } from "./codepoints.ts";
 import type { AgentConfig } from "./config.ts";
-import type { AgentUsage } from "./contract.ts";
+import { ABSTENTION_TEXT, type AgentUsage } from "./contract.ts";
 import { AnswerGate } from "./gate.ts";
 import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
 import { connectMcp, type McpGateway } from "./mcp.ts";
@@ -27,11 +27,10 @@ import { modelFor } from "./provider.ts";
 import type { ParsedRequest } from "./request.ts";
 import { buildTools } from "./tools.ts";
 import { Turn, type Chunk } from "./turn.ts";
-import { rereadMatches, verifyCurrent, type Lookup } from "./verify.ts";
+import { reachableCorpora, reread, verifyCurrent, type Lookup } from "./verify.ts";
 
 /** The only text a browser gets about a failure. Never provider, engine or exception text. */
 export const FAILURE_TEXT = "L’agent n’a pas pu terminer la recherche. Réessayez dans un instant.";
-const ABSTENTION_TEXT = "Je n’ai trouvé aucune source qui permette de répondre à cette question.";
 
 export interface TurnLog {
   event: "agent_turn";
@@ -74,7 +73,7 @@ export function usageOf(steps: { usage: LanguageModelUsage }[], toolCalls: numbe
     output += sum(usage.outputTokens);
     total += sum(stepTotal);
   }
-  return { steps: steps.length, total_tokens: total, input_tokens: input, output_tokens: output, usage_reported: reported && steps.length > 0, tool_calls: toolCalls };
+  return { steps: steps.length, total_tokens: total, input_tokens: input, output_tokens: output, usage_reported: reported, tool_calls: toolCalls };
 }
 
 const TOOL_RESULT_HEAD = /^\[\d+\] .*$/gmu;
@@ -182,7 +181,25 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
       const nonce = randomBytes(12).toString("hex");
       const mcp: McpGateway = await (deps.connect ?? connectMcp)({ url: config.mcpUrl, key: config.mcpKey, correlationId: messageId });
       try {
-        const turn = new Turn({ scope: request.corpora, predicates: request.predicates, mode: request.mode, nonce, mcp, lookup: deps.lookup, signal, write, now });
+        // Which of the turn's corpora the agent's own key reaches: the others are reported and left out.
+        const reachable = await reachableCorpora(mcp, signal);
+        const scope = reachable ? request.corpora.filter((c) => reachable.has(c)) : request.corpora;
+        const turn = new Turn({ scope, predicates: request.predicates, modalities: request.modalities, mode: request.mode, nonce, mcp, lookup: deps.lookup, signal, write, now });
+        const unreachable = request.corpora.filter((c) => !scope.includes(c));
+        if (unreachable.length) turn.caveat("excluded_corpora", { corpora: unreachable });
+        if (!scope.length) {
+          // Nothing to search: the refusal is the server's, and no model is asked.
+          const id = `t_${randomUUID()}`;
+          write({ type: "text-start", id });
+          write({ type: "text-delta", id, delta: ABSTENTION_TEXT });
+          write({ type: "text-end", id });
+          turn.caveat("abstention");
+          usage = usageOf([], 0);
+          write({ type: "message-metadata", messageMetadata: { ...metadata, usage } });
+          write({ type: "finish", finishReason: "stop" });
+          log("ok");
+          return;
+        }
         const { model, providerOptions, settings, keepReasoning } = modelFor(config, request.model, deps.fetch);
         const today = (deps.today ?? (() => new Date().toISOString().slice(0, 10)))();
         const conversation: ModelMessage[] = request.history.map((m) => ({ role: m.role, content: m.text }));
@@ -193,7 +210,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         let failure: unknown;
         const research = streamText({
           model,
-          system: researchSystem({ mode: request.mode, nonce, today, corpora: request.corpora.length }),
+          system: researchSystem({ mode: request.mode, nonce, today, corpora: scope.length, modalities: request.modalities }),
           messages: conversation,
           tools,
           stopWhen: stepCountIs(turn.budget.steps),
@@ -283,7 +300,9 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
               if (shown) write({ type: "text-delta", id: textId, delta: shown });
             } else if (raw.type === "text-end") {
               const rest = gate.flush();
-              if (rest) write({ type: "text-delta", id: textId, delta: rest });
+              // An answer that is only the sentinel is written as the server's own refusal.
+              if (gate.abstained) write({ type: "text-delta", id: textId, delta: ABSTENTION_TEXT });
+              else if (rest) write({ type: "text-delta", id: textId, delta: rest });
               write({ type: "text-end", id: textId });
               open = false;
             } else if (raw.type === "error") {
@@ -302,8 +321,14 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         const rereadId = turn.stepId();
         const cited = offered.filter((e) => gate.cited.has(e.handle));
         if (cited.length) turn.step(rereadId, { kind: "lookup", status: "running" });
-        const checks = await Promise.all(cited.map((e) => rereadMatches(e, mcp, signal)));
-        const verified = cited.filter((_, i) => checks[i]);
+        const checks = await Promise.all(cited.map((e) => reread(e, mcp, signal)));
+        // An audio passage carries playback timing only when the canonical transcript gave it.
+        const verified: Evidence[] = [];
+        cited.forEach((entry, i) => {
+          if (!checks[i].ok) return;
+          const { start_ms: _start, end_ms: _end, ...rest } = entry;
+          verified.push(checks[i].timing ? { ...rest, ...checks[i].timing } : rest);
+        });
         if (verified.length < cited.length) {
           turn.unverified += cited.length - verified.length;
           turn.caveat("unverified_dropped", { count: turn.unverified });

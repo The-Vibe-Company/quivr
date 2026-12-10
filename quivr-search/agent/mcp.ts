@@ -1,10 +1,10 @@
 // The agent's only way to the engine: Quivr's MCP read tools over Streamable HTTP
-// (`POST /mcp`, stateless, one bearer key per request). Only three tools are ever
+// (`POST /mcp`, stateless, one bearer key per request). Only four read tools are ever
 // called, whatever the key could reach, and nothing here logs arguments or results.
 import { createMCPClient } from "@ai-sdk/mcp";
 import { asArray, asObject, asString, type Json } from "./util.ts";
 
-export const MCP_TOOLS = ["search", "facets", "read_record"] as const;
+export const MCP_TOOLS = ["list_corpora", "search", "facets", "read_record"] as const;
 export type McpToolName = (typeof MCP_TOOLS)[number];
 
 /** A tool call the engine refused or failed; `message` is for the model, never for a browser. */

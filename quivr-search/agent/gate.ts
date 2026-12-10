@@ -111,13 +111,60 @@ export class MarkdownGuard {
   }
 }
 
+/** The word the model writes, alone, when the passages do not answer; the server writes the refusal itself. */
+export const ABSTAIN_SENTINEL = "ABSTENTION";
+
+/**
+ * Turns an answer that is only the sentinel into an abstention. The refusal is the server's
+ * fixed sentence whatever the model, the question's language or any wording the question asks
+ * for, so a refusal reads the same on every path. Only as much of the start of the answer is
+ * held as it takes to tell whether it is the sentinel: an ordinary answer is not delayed.
+ */
+export class AbstentionGate {
+  abstained = false;
+  #state: "deciding" | "passing" | "abstaining" = "deciding";
+  #held = "";
+
+  push(delta: string): string {
+    if (this.#state === "passing") return delta;
+    if (this.#state === "abstaining") return "";
+    this.#held += delta;
+    const start = this.#held.trimStart().toUpperCase();
+    if (!start) return "";
+    if (start.startsWith(ABSTAIN_SENTINEL)) {
+      this.#state = "abstaining";
+      this.abstained = true;
+      this.#held = "";
+      return "";
+    }
+    if (ABSTAIN_SENTINEL.startsWith(start)) return "";
+    this.#state = "passing";
+    const out = this.#held;
+    this.#held = "";
+    return out;
+  }
+
+  /** What was held when the answer ended: a short answer that only began like the sentinel. */
+  flush(): string {
+    const rest = this.#state === "deciding" ? this.#held : "";
+    this.#held = "";
+    return rest;
+  }
+}
+
 /** Everything the answer passes through on its way to the browser. */
 export class AnswerGate {
+  readonly abstention = new AbstentionGate();
   readonly citations: CitationGate;
   readonly markdown = new MarkdownGuard();
 
   constructor(allowed: ReadonlySet<number>) {
     this.citations = new CitationGate(allowed);
+  }
+
+  /** The answer was the sentinel: the caller writes the fixed refusal in its place. */
+  get abstained(): boolean {
+    return this.abstention.abstained;
   }
 
   get cited(): ReadonlySet<number> {
@@ -129,10 +176,11 @@ export class AnswerGate {
   }
 
   push(delta: string): string {
-    return this.markdown.push(this.citations.push(delta));
+    return this.markdown.push(this.citations.push(this.abstention.push(delta)));
   }
 
   flush(): string {
-    return this.markdown.push(this.citations.flush()) + this.markdown.flush();
+    const held = this.abstention.flush();
+    return this.markdown.push(this.citations.push(held) + this.citations.flush()) + this.markdown.flush();
   }
 }

@@ -89,8 +89,8 @@ test("a search then a read streams phases, steps and verified citations the SDK 
   const nonce = /<quivr_evidence nonce=\\?"([0-9a-f]+)\\?">/u.exec(seenBy(answer))?.[1];
   assert.ok(nonce);
   assert.match(answer.messages[0].content, new RegExp(nonce, "u"));
-  // The search, the model's read, then one canonical re-read per cited passage (two).
-  assert.deepEqual(mcpCalls.map((c) => c.name), ["search", "read_record", "read_record", "read_record"]);
+  // The corpora the key reaches, the search, the model's read, then one canonical re-read per cited passage (two).
+  assert.deepEqual(mcpCalls.map((c) => c.name), ["list_corpora", "search", "read_record", "read_record", "read_record"]);
   assert.ok(mcpCalls.every((c) => c.key === STUB_KEY && c.correlation));
   assert.equal(logs.length, 1);
   assert.equal(logs[0].outcome, "ok");

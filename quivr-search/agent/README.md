@@ -24,13 +24,15 @@ It is off unless configured. With it off, `GET /demo/session` reports `agent_ena
 The wire contract is [`contract.ts`](contract.ts) and a complete turn is [`sample-turn.ts`](sample-turn.ts). In short:
 
 - `GET /demo/session` adds `agent_enabled`, `agent_models` and `agent_default_model`.
-- The body is what `DefaultChatTransport` posts, plus `model`, `mode` (`fast` or `deep`), `corpora` and `predicates`. Only the `text` parts of `user` and `assistant` messages are read.
+- The body is what `DefaultChatTransport` posts, plus `model`, `mode` (`fast` or `deep`), `corpora`, `predicates` and `modalities` (`text` and/or `audio`: it narrows and never widens, and another value is a 400). Only the `text` parts of `user` and `assistant` messages are read.
 - The stream carries `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat` and `source-document` parts, and the turn's `usage` counters in message metadata.
 
 ## What it guarantees
 
 - **A citation is verified.** Its handle, quote and `[start, end)` Unicode code point offsets come from what the engine returned, never from the model. Before an answer is written the Records are checked in one `POST /v0/records/lookup` (not withdrawn, current Version); each cited passage is re-read from the Part's text before it is sent. A handle that was not verified is removed from the streamed text.
-- **Scope is the server's.** The corpora are the request's selection intersected with those the demo may read; a corpus outside it is refused before any engine call. The request's `predicates` apply to every search and the model can only narrow them. Every search is fenced to text and audio.
+- **Scope is the server's.** The corpora are the request's selection intersected with those the demo may read; a corpus outside it is refused before any engine call, and a corpus the agent's read key cannot reach is left out and reported in an `excluded_corpora` caveat instead of failing the search. The request's `predicates` apply to every search and the model can only narrow them. Every search is fenced to text and audio.
+- **One refusal.** When nothing verified answers, the text is `ABSTENTION_TEXT` from [`contract.ts`](contract.ts) with an `abstention` caveat and no citation: the server's own sentence, whatever the model, the question's language or the wording the question asks for.
+- **Audio is timed from its transcript.** `start_ms` and `end_ms` of an audio citation come from the transcript's timed segments over exactly `[start, end)`, for a search hit and a read alike; when they cannot be derived and checked against the text they are absent.
 - **Nothing private leaves.** No model reasoning and no tool arguments or results are written to a browser, a log or any store: the stream passes a chunk allowlist, failures read as one fixed sentence, and a log line holds counts only.
 - **Photos stay on the server.** Nothing from photos or their captions is sent to the model, in a first turn or a follow-up (a follow-up is rebuilt from text only), and no image is cited. A `media_withheld` caveat says how many results were left out.
 - **Documents are data.** Evidence is framed in nonce-tagged delimiters; text that imitates the frame is defanged, and Markdown images and HTML in the answer are removed.

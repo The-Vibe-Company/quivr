@@ -2,7 +2,7 @@
 // that decides what the model sees or may reach is decided here, not by the model:
 // the model allowlist, the corpus scope, the mandatory predicates, and a history
 // rebuilt from text only.
-import { AGENT_MODES, AGENT_REQUEST_LIMITS, type AgentMode, type MetadataFilter } from "./contract.ts";
+import { AGENT_MODALITIES, AGENT_MODES, AGENT_REQUEST_LIMITS, type AgentModality, type AgentMode, type MetadataFilter } from "./contract.ts";
 import type { AgentConfig } from "./config.ts";
 import { asArray, asObject, asString } from "./util.ts";
 
@@ -27,6 +27,8 @@ export interface ParsedRequest {
   corpora: string[];
   /** Predicates every search of the turn must satisfy. */
   predicates: MetadataFilter[];
+  /** What the turn may read: text, audio, or both. Never wider than the agent's own fence. */
+  modalities: AgentModality[];
   /** The conversation, text only; the last message is the user's question. */
   history: HistoryMessage[];
 }
@@ -103,5 +105,17 @@ export function parseAgentRequest(body: unknown, config: AgentConfig, deps: Pars
       throw new AgentHttpError(400, "Ce filtre n’est pas valide.");
     }
   }
-  return { model, mode: mode as AgentMode, corpora, predicates, history };
+  let modalities: AgentModality[] = [...AGENT_MODALITIES];
+  if (request.modalities !== undefined) {
+    const asked = asArray(request.modalities);
+    // Anything but text or audio is refused, not ignored: a photo scope must not quietly become "both".
+    if (
+      !Array.isArray(request.modalities) ||
+      !asked.length ||
+      !asked.every((m) => (AGENT_MODALITIES as readonly unknown[]).includes(m))
+    )
+      throw new AgentHttpError(400, "Modalité non prise en charge.");
+    modalities = AGENT_MODALITIES.filter((m) => asked.includes(m));
+  }
+  return { model, mode: mode as AgentMode, corpora, predicates, modalities, history };
 }

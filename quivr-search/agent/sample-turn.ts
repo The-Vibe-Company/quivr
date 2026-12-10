@@ -5,7 +5,7 @@
 // citation whose quote holds an accent and a character outside the Basic
 // Multilingual Plane, so UTF-16 offsets would be wrong by one.
 import type { UIMessageChunk } from "ai";
-import type { AgentMessageMetadata, ResearchDataParts } from "./contract.ts";
+import { ABSTENTION_TEXT, type AgentMessageMetadata, type ResearchDataParts } from "./contract.ts";
 
 export type SampleChunk = UIMessageChunk<AgentMessageMetadata, ResearchDataParts>;
 
@@ -30,7 +30,7 @@ export const SAMPLE_TURN_CHUNKS: SampleChunk[] = [
       query: "ouverture du pont à haubans",
       mode: "hybrid",
       corpora: ["crp_01"],
-      filters: ["published_at ≥ 2025-01-01"],
+      filters: ["Date de publication : depuis le 2025-01-01"],
     },
   },
   {
@@ -42,7 +42,7 @@ export const SAMPLE_TURN_CHUNKS: SampleChunk[] = [
       query: "ouverture du pont à haubans",
       mode: "hybrid",
       corpora: ["crp_01"],
-      filters: ["published_at ≥ 2025-01-01"],
+      filters: ["Date de publication : depuis le 2025-01-01"],
       hits: 3,
       latency_ms: 412,
     },
@@ -107,3 +107,51 @@ export const SAMPLE_TURN_CHUNKS: SampleChunk[] = [
 export function sampleTurnSse(chunks: SampleChunk[] = SAMPLE_TURN_CHUNKS): string {
   return chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
 }
+
+/**
+ * An audio citation. `[start, end)` are code points of the transcript Part's text, and the
+ * milliseconds are derived from the transcript's timed segments over exactly that range, so
+ * a player can seek to `start_ms`. Without a verified timing both are absent.
+ */
+export const SAMPLE_AUDIO_CITATION_CHUNK: SampleChunk = {
+  type: "data-citation",
+  id: "c2",
+  data: {
+    handle: 2,
+    record_id: "rec_02",
+    version_id: "ver_02",
+    corpus_id: "crp_02",
+    part_key: "body-0",
+    start: 30,
+    end: 110,
+    quote: "Speaker 2: Le pont rouvre lundi, nous avons confirmé la date avec la préfecture.",
+    title: "Journal du matin",
+    modality: "audio",
+    start_ms: 5000,
+    end_ms: 9500,
+    verified: true,
+  },
+};
+
+/**
+ * A refusal: nothing verified answers the question. The text is the server's fixed
+ * `ABSTENTION_TEXT`, with an `abstention` caveat and no citation. It is the same sentence
+ * whatever the model, and whatever wording the question asked for.
+ */
+export const SAMPLE_ABSTENTION_TURN_CHUNKS: SampleChunk[] = [
+  { type: "start", messageId: "msg_2", messageMetadata: metadata },
+  { type: "data-phase", id: "search", data: { phase: "search", status: "active" } },
+  { type: "data-step", id: "s1", data: { kind: "search", status: "done", query: "pont fantôme", mode: "hybrid", corpora: ["crp_01"], filters: [], hits: 0, latency_ms: 210 } },
+  { type: "data-phase", id: "search", data: { phase: "search", status: "done" } },
+  { type: "data-phase", id: "synthesize", data: { phase: "synthesize", status: "active" } },
+  { type: "text-start", id: "t1" },
+  { type: "text-delta", id: "t1", delta: ABSTENTION_TEXT },
+  { type: "text-end", id: "t1" },
+  { type: "data-caveat", id: "abstention", data: { id: "abstention", kind: "abstention", message: "Aucune source vérifiée ne permet de répondre à cette question." } },
+  { type: "data-phase", id: "synthesize", data: { phase: "synthesize", status: "done" } },
+  {
+    type: "message-metadata",
+    messageMetadata: { ...metadata, usage: { steps: 2, total_tokens: 700, input_tokens: 640, output_tokens: 60, usage_reported: true, tool_calls: 1 } },
+  },
+  { type: "finish", finishReason: "stop" },
+];

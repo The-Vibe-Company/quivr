@@ -89,11 +89,11 @@ const userMessage = (text) => ({ id: `u${Math.random()}`, role: "user", parts: [
  * Asks one question the way a browser does: DefaultChatTransport, then the SDK's own
  * message folding. Returns the folded message, the chunks, and the raw SSE text.
  */
-export async function ask(url, text, { model, mode, corpora, predicates, history = [], signal } = {}) {
+export async function ask(url, text, { model, mode, corpora, predicates, modalities, history = [], signal } = {}) {
   let raw = Promise.resolve("");
   const transport = new DefaultChatTransport({
     api: url,
-    body: { ...(model ? { model } : {}), ...(mode ? { mode } : {}), ...(corpora ? { corpora } : {}), ...(predicates ? { predicates } : {}) },
+    body: { ...(model ? { model } : {}), ...(mode ? { mode } : {}), ...(corpora ? { corpora } : {}), ...(predicates ? { predicates } : {}), ...(modalities ? { modalities } : {}) },
     fetch: async (input, init) => {
       const response = await fetch(input, init);
       raw = response.clone().text();

@@ -5,11 +5,13 @@ import test from "node:test";
 import { passagesOf, sliceCodePoints } from "../agent/codepoints.ts";
 import { apiOf, readAgentConfig, sessionFields } from "../agent/config.ts";
 import { admitHit, admitPart, modelMetadata } from "../agent/egress.ts";
-import { AnswerGate } from "../agent/gate.ts";
+import { AbstentionGate, AnswerGate } from "../agent/gate.ts";
 import { EvidenceLedger, frameEvidence } from "../agent/ledger.ts";
 import { AgentHttpError, parseAgentRequest } from "../agent/request.ts";
 import { compactMessages, usageOf } from "../agent/run.ts";
 import { dateBound, mergePredicates } from "../agent/tools.ts";
+import { transcriptTiming } from "../agent/timing.ts";
+import { filterLabels } from "../agent/turn.ts";
 
 const config = readAgentConfig({
   DEMO_AGENT_ENABLED: "true",
@@ -220,5 +222,93 @@ test("usage sums the steps the provider reported and says when it did not report
   assert.deepEqual(usageOf([{ usage: { inputTokens: 7, outputTokens: 3 } }, { usage: {} }], 0), {
     steps: 2, total_tokens: 10, input_tokens: 7, output_tokens: 3, usage_reported: false, tool_calls: 0,
   });
-  assert.equal(usageOf([], 0).usage_reported, false);
+  // No generation step is a definite zero, not an unavailable figure.
+  assert.deepEqual(usageOf([], 0), { steps: 0, total_tokens: 0, input_tokens: 0, output_tokens: 0, usage_reported: true, tool_calls: 0 });
+});
+
+test("a passage is timed only from transcript segments that cover its exact range and agree with the text", () => {
+  const body = "Un deux.\n\nTrois quatre.\n\nCinq.";
+  // Code points: [0,8) "Un deux.", [10,23) "Trois quatre.", [25,30) "Cinq."
+  const extensions = {
+    "audio-transcribe.transcript": {
+      data: {
+        segments: [
+          { part_key: "body-0", start_rune: 0, end_rune: 8, start_ms: 0, end_ms: 1800, text: "Un deux." },
+          { part_key: "body-0", start_rune: 10, end_rune: 23, start_ms: 2000, end_ms: 5200, text: "Trois quatre." },
+          { part_key: "body-0", start_rune: 25, end_rune: 30, start_ms: 5400, end_ms: 6100, text: "Cinq." },
+          { part_key: "other", start_rune: 0, end_rune: 30, start_ms: 0, end_ms: 99999, text: "x" },
+        ],
+      },
+    },
+  };
+  const time = (start, end, ext = extensions) => transcriptTiming(ext, "body-0", start, end, Array.from(body).slice(start, end).join(""));
+  assert.deepEqual(time(10, 23), { start_ms: 2000, end_ms: 5200 });
+  // A passage across two segments spans both; one inside a segment takes that segment's bounds.
+  assert.deepEqual(time(0, 23), { start_ms: 0, end_ms: 5200 });
+  assert.deepEqual(time(12, 17), { start_ms: 2000, end_ms: 5200 });
+  // Another Part's segments never count, and a range no segment covers has no timing.
+  assert.equal(transcriptTiming(extensions, "body-1", 0, 8, "Un deux."), undefined);
+  assert.equal(time(8, 10), undefined);
+  // A segment inside the passage that disagrees with the text voids the timing.
+  const stale = { "audio-transcribe.transcript": { data: { segments: [{ part_key: "body-0", start_rune: 10, end_rune: 23, start_ms: 2000, end_ms: 5200, text: "Autre texte." }] } } };
+  assert.equal(time(10, 23, stale), undefined);
+  // No extension, a malformed one, and impossible bounds all read as unavailable, never as zero.
+  assert.equal(time(10, 23, null), undefined);
+  assert.equal(time(10, 23, { "audio-transcribe.transcript": { data: { segments: "no" } } }), undefined);
+  assert.equal(time(10, 23, { "audio-transcribe.transcript": { data: { segments: [{ part_key: "body-0", start_rune: 10, end_rune: 23, start_ms: 9, end_ms: 3, text: "Trois quatre." }] } } }), undefined);
+});
+
+test("the abstention gate turns an answer that is only the sentinel into a refusal and delays no other answer", () => {
+  const run = (deltas) => {
+    const gate = new AbstentionGate();
+    const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
+    return { out, abstained: gate.abstained };
+  };
+  assert.deepEqual(run(["ABSTENTION"]), { out: "", abstained: true });
+  assert.deepEqual(run(["  abs", "tention.", " Voici pourquoi."]), { out: "", abstained: true }, "what follows the sentinel is dropped");
+  // An ordinary answer is released as soon as it cannot be the sentinel, in order and whole.
+  assert.deepEqual(run(["Abs", "olument ", "oui."]), { out: "Absolument oui.", abstained: false });
+  assert.deepEqual(run(["Le pont a ouvert."]), { out: "Le pont a ouvert.", abstained: false });
+  // An answer that ends while it could still be the sentinel is not lost.
+  assert.deepEqual(run(["Abst"]), { out: "Abst", abstained: false });
+  const gate = new AnswerGate(new Set([1]));
+  assert.equal(gate.push("ABSTENTION") + gate.flush(), "");
+  assert.equal(gate.abstained, true);
+});
+
+test("filters are labelled in the interface's words", () => {
+  assert.deepEqual(
+    filterLabels([
+      { field: "metadata.language", any_of: ["fr", "en"] },
+      { field: "published_at", gte: "2025-01-01T00:00:00Z", lte: "2025-12-31T23:59:59.999Z" },
+      { field: "metadata.published_at", gte: "2025-03-01T00:00:00Z" },
+      { field: "metadata.published_at", lte: "2025-03-31T23:59:59.999Z" },
+      { field: "metadata.source_type", any_of: ["wire"] },
+      { field: "metadata.exclusive", any_of: [true] },
+      { field: "metadata.rubrique_locale", any_of: ["x"] },
+    ]),
+    [
+      "Langue : français ou anglais",
+      "Date de publication : du 2025-01-01 au 2025-12-31",
+      "Date de publication : depuis le 2025-03-01",
+      "Date de publication : jusqu’au 2025-03-31",
+      "Type de source : wire",
+      "Exclusive : oui",
+      "Rubrique locale : x",
+    ],
+  );
+});
+
+test("a request may narrow the modalities to text or to audio and may not name another", () => {
+  const deps = { readable: ["c1"], predicatesOf: (raw) => JSON.parse(raw) };
+  const messages = [{ role: "user", parts: [{ type: "text", text: "Q" }] }];
+  const modalities = (value) => parseAgentRequest({ messages, ...(value === undefined ? {} : { modalities: value }) }, config, deps).modalities;
+  assert.deepEqual(modalities(undefined), ["text", "audio"]);
+  assert.deepEqual(modalities(["audio"]), ["audio"]);
+  assert.deepEqual(modalities(["audio", "text", "audio"]), ["text", "audio"]);
+  for (const bad of [["image"], ["text", "image"], ["video"], [], "text", [1], null]) {
+    assert.throws(() => modalities(bad), (error) => error instanceof AgentHttpError && error.status === 400 && error.message === "Modalité non prise en charge.", JSON.stringify(bad));
+  }
+  // The scope narrows what the fence admits: an audio hit is out of a text-only turn, a photo is out of every turn.
+  assert.deepEqual([admitHit({ modality: "audio" }, ["text"]), admitHit({ modality: "text" }, ["text"]), admitHit({ modality: "image" }, ["text", "audio"])], [false, true, false]);
 });

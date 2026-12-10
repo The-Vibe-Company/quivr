@@ -19,6 +19,18 @@ export type AgentMode = (typeof AGENT_MODES)[number];
 export const AGENT_PHASES = ["scope", "search", "read", "verify", "synthesize"] as const;
 export type AgentPhase = (typeof AGENT_PHASES)[number];
 
+/** The modalities the agent can read. Photos and video are never offered to a hosted model. */
+export const AGENT_MODALITIES = ["text", "audio"] as const;
+export type AgentModality = (typeof AGENT_MODALITIES)[number];
+
+/**
+ * The answer the server writes whenever there is nothing verified to answer from. It is
+ * the server's, not the model's: it is the same sentence whatever the model, the language
+ * of the question or any wording the question asks for, so a client or an evaluator can
+ * recognise a refusal by this text and by the `abstention` caveat that comes with it.
+ */
+export const ABSTENTION_TEXT = "Je n’ai trouvé aucune source qui permette de répondre à cette question.";
+
 /** Limits the server enforces on a request; a breach answers HTTP 400/413 `{ error }`. */
 export const AGENT_REQUEST_LIMITS = {
   maxMessages: 24,
@@ -77,6 +89,12 @@ export interface AgentRequestBody {
   corpora?: string[];
   /** Filters every search of the turn must satisfy; the model cannot remove them. */
   predicates?: MetadataFilter[];
+  /**
+   * Narrows the turn to text, or to audio; omitted means both. It can only narrow:
+   * a value other than `text` or `audio` (a photo, for instance) is refused with 400 rather
+   * than ignored, so a modality carried from elsewhere cannot silently widen the search.
+   */
+  modalities?: AgentModality[];
 }
 
 // ── POST /demo/agent/stream: response (AI SDK v6 UIMessageStream over SSE) ───
@@ -124,7 +142,7 @@ export interface StepData {
   mode?: "lexical" | "semantic" | "hybrid";
   /** Corpus ids the call was fenced to. */
   corpora?: string[];
-  /** Human-readable filter labels, French, e.g. `published_at ≥ 2026-01-01`. */
+  /** Filter labels in the interface's words, French: `Langue : français`, `Date de publication : depuis le 2026-01-01`. */
   filters?: string[];
   /** `search`: passages kept for the model. `facets`: fields counted. */
   hits?: number;
@@ -160,7 +178,13 @@ export interface CitationData {
   source?: string;
   /** Photos and their captions are never sent to the model, so there is no image citation. */
   modality: "text" | "audio";
-  /** `audio`: the passage on the media timeline, in milliseconds. */
+  /**
+   * `audio` only: the passage on the media timeline, in milliseconds, derived from the
+   * transcript's own timed segments over exactly `[start, end)` and checked against the
+   * Part's text. Present only when that derivation succeeded; absent means the timing is
+   * unavailable, never that the passage starts at zero. The same rule holds for a passage
+   * found by a search and one reached by expanding a read.
+   */
   start_ms?: number;
   end_ms?: number;
   /** Always true on the wire; a citation that fails verification is dropped and reported as a caveat. */
@@ -190,7 +214,10 @@ export interface CaveatData {
   message: string;
   /** `excluded_corpora`, `degraded`: the corpus ids concerned, sorted. */
   corpora?: string[];
-  /** `excluded_corpora`: the metadata fields those corpora lack. `degraded`: the engine's reasons. */
+  /**
+   * `excluded_corpora`: the metadata fields those corpora lack, or none when the corpora
+   * were left out because the agent's read key does not reach them. `degraded`: the engine's reasons.
+   */
   fields?: string[];
   /** `unverified_dropped`, `media_withheld`: how many were left out. */
   count?: number;

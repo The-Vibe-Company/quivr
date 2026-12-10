@@ -9,7 +9,7 @@ import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import { codePointLength, passagesOf } from "./codepoints.ts";
 import type { MetadataFilter } from "./contract.ts";
-import { ADMITTED_MODALITIES, admitHit, admitPart, modelMetadata } from "./egress.ts";
+import { admitHit, admitPart, modelMetadata } from "./egress.ts";
 import { frameEvidence, type Evidence } from "./ledger.ts";
 import { McpToolError } from "./mcp.ts";
 import { corporaOf } from "./verify.ts";
@@ -138,7 +138,7 @@ export function buildTools(turn: Turn): ToolSet {
             corpus_ids: corpora,
             mode: base.mode,
             limit: Math.min(input.limit ?? turn.budget.searchLimit, turn.budget.searchLimit),
-            filter: { modalities: [...ADMITTED_MODALITIES], ...(predicates.length ? { metadata: predicates } : {}) },
+            filter: { modalities: [...turn.options.modalities], ...(predicates.length ? { metadata: predicates } : {}) },
           },
           turn.options.signal,
         );
@@ -160,7 +160,6 @@ export function buildTools(turn: Turn): ToolSet {
         if (!scopeSet.has(corpus_id)) return;
         const meta = modelMetadata(hit.common_metadata);
         const modality = asString(hit.modality) === "audio" ? ("audio" as const) : ("text" as const);
-        const temporal = asObject(hit.temporal);
         const title = asString(hit.title) ?? "Document sans titre";
         const published_at = meta.published_at;
         const accepted_at = asString(hit.accepted_at);
@@ -171,8 +170,7 @@ export function buildTools(turn: Turn): ToolSet {
             turn.ledger.add({
               record_id, version_id, corpus_id, part_key, start: p.start, end: p.end, quote: p.text, title, modality,
               ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}),
-              ...(modality === "audio" && asInt(temporal?.start_ms) !== undefined ? { start_ms: asInt(temporal?.start_ms) as number } : {}),
-              ...(modality === "audio" && asInt(temporal?.end_ms) !== undefined ? { end_ms: asInt(temporal?.end_ms) as number } : {}),
+        // No timing yet: a passage cut from a hit is timed from the canonical transcript when it is cited.
               ...(hit.low_confidence === true ? { low_confidence: true } : {}),
             }),
           );
@@ -182,10 +180,13 @@ export function buildTools(turn: Turn): ToolSet {
       for (const raw of asArray(result.items)) {
         const hit = asObject(raw);
         if (!hit) continue;
+        // The egress fence first (photos and what comes from them), then the turn's own scope:
+        // an audio hit in a text-only turn is simply out of scope, and is not withheld media.
         if (!admitHit(hit)) {
           withheld++;
           continue;
         }
+        if (!admitHit(hit, turn.options.modalities)) continue;
         const excerpt = asObject(hit.excerpt);
         const text = asString(excerpt?.text);
         const start = asInt(excerpt?.start);

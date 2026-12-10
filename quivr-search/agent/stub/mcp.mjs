@@ -46,6 +46,12 @@ export const RECORDS = {
 };
 
 const cps = (s) => Array.from(s);
+
+/** The transcript's timed segments, as the audio transcript plugin records them: code point range and milliseconds. */
+const SEGMENTS = TRANSCRIPT.split("\n\n").reduce((out, text, i) => {
+  const start_rune = out.length ? out.at(-1).end_rune + 2 : 0;
+  return [...out, { part_key: "transcript", start_rune, end_rune: start_rune + Array.from(text).length, start_ms: i * 5000, end_ms: i * 5000 + 4500, text, speaker: `speaker_${i}` }];
+}, []);
 const terms = (q) => q.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((t) => t.length >= 3);
 const current = (r) => r.versions[r.versions.length - 1];
 
@@ -73,7 +79,7 @@ const hitOf = (id, r, version, partKey, p, rank) => ({
     // Descriptions of pictures must never reach a model.
     ...(r.modality === "image" ? { caption: r.versions[0].parts.caption } : {}),
   },
-  ...(r.modality === "audio" ? { temporal: { unit: "milliseconds", start_ms: 4000, end_ms: 9500 } } : {}),
+  ...(r.modality === "audio" ? { temporal: { unit: "milliseconds", start_ms: SEGMENTS.find((g) => g.start_rune === p.start)?.start_ms ?? 0, end_ms: SEGMENTS.find((g) => g.start_rune === p.start)?.end_ms ?? 0 } } : {}),
   ...(r.modality === "image" ? { region: { x: 0, y: 0, width: 1, height: 1 } } : {}),
 });
 
@@ -112,7 +118,7 @@ function search(args, allowed, leakImages = false, omitSource = false) {
   };
 }
 
-function readRecord(args, allowed) {
+function readRecord(args, allowed, transcript = "ok") {
   const r = RECORDS[args.record_id];
   if (!r || !allowed.has(r.corpus)) return { error: "record not found" };
   const version = args.version_id ? r.versions.find((v) => v.id === args.version_id) : current(r);
@@ -135,7 +141,13 @@ function readRecord(args, allowed) {
     });
   return {
     record: { record_id: args.record_id, source: { corpus_id: r.corpus, namespace: r.source }, current_version_id: current(r).id, withdrawn: Boolean(r.withdrawn) },
-    version: { version_id: version.id, record_id: args.record_id, title: r.title, manifest: { parts } },
+    version: {
+      version_id: version.id, record_id: args.record_id, title: r.title, manifest: { parts },
+      // Extensions come back only when asked for, as the engine does.
+      ...(args.include_extensions && r.modality === "audio" && transcript !== "absent"
+        ? { extensions: { "audio-transcribe.transcript": { schema_version: "1", data: { version: "1", segments: transcript === "stale" ? SEGMENTS.map((g) => ({ ...g, text: `${g.text} (édité)` })) : SEGMENTS } } } }
+        : {}),
+    },
     withdrawn: Boolean(r.withdrawn),
     is_current: version.id === current(r).id,
   };
@@ -157,8 +169,9 @@ const TOOLS = ["list_corpora", "list_search_profiles", "search", "facets", "list
 
 /**
  * @param {{ key?: string, authorized?: string[], onCall?: (call: {name: string, args: any, key: string, correlation: string|undefined}) => void,
- *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean, omitSource?: boolean }} [options]
+ *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean, omitSource?: boolean, transcript?: 'ok'|'absent'|'stale', failList?: boolean }} [options]
  * `leakImages` makes the stub ignore the modality filter, as a faulty engine might.
+ * `transcript` shapes the audio transcript extension: 'absent' omits it, 'stale' makes its text disagree with the Part.
  * `omitSource` leaves the `source` object out of search hits, which the engine's schema allows.
  * `authorized` are the corpus ids the key may read (default crp_a, crp_b).
  * `hold` lets a test keep a call open until the client goes away.
@@ -192,7 +205,9 @@ export function createStubMcp(options = {}) {
     const closed = new Promise((resolve) => res.on("close", resolve));
     await options.hold?.(name, { closed });
     if (res.destroyed) return;
-    const out = name === "search" ? search(args, allowed, options.leakImages, options.omitSource) : name === "read_record" ? readRecord(args, allowed) : name === "facets" ? facets(args, allowed) : { items: [] };
+    if (name === "list_corpora" && options.failList) return reply({ isError: true, content: [{ type: "text", text: "unavailable" }] });
+    if (name === "list_corpora") return reply({ content: [{ type: "text", text: JSON.stringify({ items: [...allowed].map((corpus_id) => ({ corpus_id, name: corpus_id })) }) }] });
+    const out = name === "search" ? search(args, allowed, options.leakImages, options.omitSource) : name === "read_record" ? readRecord(args, allowed, options.transcript) : name === "facets" ? facets(args, allowed) : { items: [] };
     if (out.error) return reply({ isError: true, content: [{ type: "text", text: out.error }] });
     reply({ content: [{ type: "text", text: JSON.stringify(out) }] });
   });

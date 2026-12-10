@@ -5,6 +5,7 @@ import type { UIMessageChunk } from "ai";
 import {
   AGENT_PHASES,
   type AgentMessageMetadata,
+  type AgentModality,
   type AgentMode,
   type AgentPhase,
   type CaveatData,
@@ -41,7 +42,7 @@ const CAVEAT_MESSAGES: Record<CaveatKind, string> = {
   abstention: "Aucune source vérifiée ne permet de répondre à cette question.",
   low_confidence: "Le moteur n’a rien trouvé de convaincant : les passages sont des suppositions, pas des preuves.",
   degraded: "Certains corpus ont été interrogés avec une méthode moins précise.",
-  excluded_corpora: "Des corpus n’ont pas été interrogés : ils n’ont pas le champ demandé.",
+  excluded_corpora: "Des corpus n’ont pas été interrogés : le champ demandé leur manque, ou l’agent n’y a pas accès.",
   unverified_dropped: "Des sources n’ont pas pu être vérifiées (retirées, remplacées ou illisibles) et ont été écartées.",
   media_withheld: "Des photos et leurs légendes n’ont pas été transmises au modèle.",
   budget_exhausted: "La recherche a atteint son budget : la réponse peut être incomplète.",
@@ -66,6 +67,8 @@ export interface SeenRecord {
 export interface TurnOptions {
   scope: string[];
   predicates: MetadataFilter[];
+  /** What the turn may read; every search is fenced to it. */
+  modalities: readonly AgentModality[];
   mode: AgentMode;
   nonce: string;
   mcp: McpGateway;
@@ -145,14 +148,48 @@ export class Turn {
   }
 }
 
-/** Human labels of predicates for a step: `published_at ≥ 2026-01-01`. */
+const FIELD_LABELS: Record<string, string> = {
+  language: "Langue",
+  published_at: "Date de publication",
+  subjects: "Sujets",
+  tags: "Étiquettes",
+  country: "Pays",
+  place: "Lieu",
+  source: "Source",
+  source_type: "Type de source",
+  author: "Auteur",
+};
+const languageNames = new Intl.DisplayNames(["fr"], { type: "language" });
+
+function fieldLabel(field: string): string {
+  const name = field.replace(/^metadata\./u, "");
+  const known = FIELD_LABELS[name];
+  if (known) return known;
+  const spaced = name.replace(/_/gu, " ");
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function valueLabel(field: string, value: string | number | boolean): string {
+  if (typeof value === "boolean") return value ? "oui" : "non";
+  if (field.replace(/^metadata\./u, "") === "language" && typeof value === "string") {
+    try {
+      return languageNames.of(value) ?? value;
+    } catch {
+      return value;
+    }
+  }
+  return String(value);
+}
+
+/** Labels of predicates for a step, in the words of the interface: `Langue : français`. */
 export function filterLabels(predicates: MetadataFilter[]): string[] {
   const out: string[] = [];
   for (const p of predicates) {
-    const field = p.field.replace(/^metadata\./u, "");
-    if (p.gte) out.push(`${field} ≥ ${p.gte.slice(0, 10)}`);
-    if (p.lte) out.push(`${field} ≤ ${p.lte.slice(0, 10)}`);
-    if (p.any_of) out.push(`${field} = ${p.any_of.map(String).join(" | ")}`);
+    const label = fieldLabel(p.field);
+    if (p.gte && p.lte) out.push(`${label} : du ${p.gte.slice(0, 10)} au ${p.lte.slice(0, 10)}`);
+    else if (p.gte) out.push(`${label} : depuis le ${p.gte.slice(0, 10)}`);
+    else if (p.lte) out.push(`${label} : jusqu’au ${p.lte.slice(0, 10)}`);
+    if (p.any_of) out.push(`${label} : ${p.any_of.map((v) => valueLabel(p.field, v)).join(" ou ")}`);
   }
   return out;
 }

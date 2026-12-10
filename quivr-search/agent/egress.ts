@@ -9,15 +9,20 @@ import { asArray, asObject, asString, type Json } from "./util.ts";
 
 /** The modalities every search of the agent is fenced to, whatever the model asks. */
 export const ADMITTED_MODALITIES = ["text", "audio"] as const;
+type Admitted = (typeof ADMITTED_MODALITIES)[number];
 
 const MEDIA_MODALITIES = new Set(["image", "video"]);
 // Roles of Parts that describe or are read out of a picture.
 const MEDIA_DERIVED_ROLE = /caption|alt[-_ ]?text|ocr|vision|thumbnail|photo|picture|image|exif|iptc|description|legend/iu;
 
-/** Whether a search hit may be shown to the model: text or audio, no image region, no image media. */
-export function admitHit(hit: Json): boolean {
+/**
+ * Whether a search hit may be shown to the model: text or audio, no image region, no image
+ * media, and inside the turn's scope (`scope` can only narrow the two admitted modalities).
+ */
+export function admitHit(hit: Json, scope: readonly Admitted[] = ADMITTED_MODALITIES): boolean {
   const modality = asString(hit.modality) ?? "text";
   if (modality !== "text" && modality !== "audio") return false;
+  if (!scope.includes(modality)) return false;
   if (hit.region !== undefined) return false;
   const mediaModality = asString(asObject(hit.media)?.modality);
   if (mediaModality && MEDIA_MODALITIES.has(mediaModality)) return false;
