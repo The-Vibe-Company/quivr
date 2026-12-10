@@ -2,6 +2,7 @@
 """Verify or download the pinned multilingual-E5 snapshot for offline TEI."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -19,11 +20,23 @@ LOCK = json.loads((ROOT / 'third_party/e5/model-lock.json').read_text())
 REPOSITORY = 'intfloat/multilingual-e5-small'
 SUPPORTED = {('Linux', 'x86_64'), ('Darwin', 'arm64')}
 DOWNLOAD_TIMEOUT_SECONDS = 120
+CHUNK_SIZE = 1024 * 1024
+MAX_DOWNLOAD_WORKERS = 4
+
+
+def _file_digest(stream):
+    try:
+        return hashlib.file_digest(stream, 'sha256')
+    except AttributeError:  # Python < 3.11 has no C-level file_digest.
+        digest = hashlib.sha256()
+        while chunk := stream.read(CHUNK_SIZE):
+            digest.update(chunk)
+        return digest
 
 
 def digest(path):
     with pathlib.Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        return _file_digest(stream).hexdigest()
 
 
 def _mirror_base_url(value):
@@ -84,20 +97,21 @@ def _download(output, name, expected, *, mirror=None):
     fd, temporary_name = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.partial',
                                            dir=path.parent)
     temporary = pathlib.Path(temporary_name)
+    hasher = hashlib.sha256()
     try:
         with os.fdopen(fd, 'wb') as output_stream:
             with urllib.request.urlopen(_asset_url(name, mirror=mirror),
                                         timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
+                while chunk := response.read(CHUNK_SIZE):
                     output_stream.write(chunk)
+                    hasher.update(chunk)
             output_stream.flush()
             os.fsync(output_stream.fileno())
-        if digest(temporary) != expected:
-            raise RuntimeError('Pinned model checksum mismatch: ' + name)
-        temporary.chmod(0o644)
+            # Reject a corrupt stream before it can replace a pinned asset.
+            if hasher.hexdigest() != expected:
+                raise RuntimeError('Pinned model checksum mismatch: ' + name)
+            os.fchmod(output_stream.fileno(), 0o644)
+            os.fsync(output_stream.fileno())
         temporary.replace(path)
     except Exception:
         temporary.unlink(missing_ok=True)
@@ -126,17 +140,28 @@ def prepare(output=None, *, verify_only=False, mirror=None, mirror_base_url=None
         verify(output)
     else:
         output.mkdir(parents=True, exist_ok=True)
+        missing = []
         for name, expected in LOCK['files'].items():
             path = _asset_path(output, name)
             try:
                 _verify_asset(output, name, expected)
             except RuntimeError:
-                _download(output, name, expected, mirror=mirror)
-                _verify_asset(output, name, expected)
-                downloaded += path.stat().st_size
+                missing.append((name, expected))
             else:
                 path.chmod(0o644)
-        verify(output)
+        if missing:
+            workers = min(len(missing), MAX_DOWNLOAD_WORKERS)
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(_download, output, name, expected, mirror=mirror)
+                    for name, expected in missing
+                ]
+                for future in futures:
+                    future.result()
+            for name, _expected in missing:
+                downloaded += _asset_path(output, name).stat().st_size
+        # Every asset was verified exactly once, either from the cache above or
+        # while its stream was hashed to the temporary file before the atomic move.
     return {
         'model_revision': LOCK['model_revision'],
         'tei_image': LOCK['tei_image'],

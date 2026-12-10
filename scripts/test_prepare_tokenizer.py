@@ -6,6 +6,7 @@ import json
 import pathlib
 import subprocess
 import tempfile
+import threading
 import unittest
 from urllib.error import HTTPError
 from unittest import mock
@@ -95,6 +96,72 @@ class PrepareTokenizerTests(unittest.TestCase):
                         prepare_tokenizer.prepare_hosted(repository, revision, digest)
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 prepare_tokenizer.main(['--hosted'])
+
+    def test_warm_asset_is_digested_as_a_stream(self):
+        data = b'cached tokenizer' * 4096
+        digest = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp) / 'tokenizer.json'
+            target.write_bytes(data)
+            with mock.patch.object(pathlib.Path, 'read_bytes', side_effect=AssertionError('warm cache must stream')), \
+                    mock.patch('urllib.request.urlopen', side_effect=AssertionError('warm cache must not fetch')):
+                prepare_tokenizer.prepare_asset('example/model', 'a' * 40, digest, target, limit=len(data))
+            self.assertEqual(target.read_bytes(), data)
+
+    def test_warm_runtime_trusts_the_venv_version_stamp_before_importing(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(prepare_tokenizer, 'ROOT', pathlib.Path(tmp)):
+            root = pathlib.Path(tmp)
+            python = root / '.scratch/tokenizer/venv/bin/python'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            metadata = root / '.scratch/tokenizer/venv/lib/python3.12/site-packages/tokenizers-0.23.2.dist-info/METADATA'
+            metadata.parent.mkdir(parents=True)
+            version = prepare_tokenizer.PROFILE['implementation_version']
+            metadata.write_text(f'Metadata-Version: 2.1\nName: tokenizers\nVersion: {version}\n')
+            with mock.patch('subprocess.run', side_effect=AssertionError('warm metadata must skip import check')):
+                self.assertEqual(prepare_tokenizer.prepare_runtime(), python)
+            metadata.write_text('Metadata-Version: 2.1\nName: tokenizers\nVersion: 0.0.0\n')
+            with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as check:
+                self.assertEqual(prepare_tokenizer.prepare_runtime(), python)
+            check.assert_called_once()
+
+    def test_prepare_and_hosted_overlap_asset_with_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(prepare_tokenizer, 'ROOT', pathlib.Path(tmp)):
+            root = pathlib.Path(tmp)
+            python = pathlib.Path('/fixture/python')
+            digest = 'b' * 64
+            cases = [
+                ('prepare', lambda: prepare_tokenizer.prepare(),
+                 {'python': str(python), 'model': str(root / '.scratch/tokenizer/tokenizer.json')}),
+                ('hosted', lambda: prepare_tokenizer.prepare_hosted('example/model', 'a' * 40, digest),
+                 {'python': str(python), 'model': str(root / '.scratch/tokenizer' / (digest + '.json')),
+                  'sha256': digest}),
+            ]
+            for name, call, expected in cases:
+                with self.subTest(mode=name):
+                    barrier = threading.Barrier(2)
+                    def asset(*args, **kwargs):
+                        barrier.wait(timeout=5)
+                    def runtime(*args, **kwargs):
+                        barrier.wait(timeout=5)
+                        return python
+                    with mock.patch.object(prepare_tokenizer, 'prepare_core_asset', side_effect=asset), \
+                            mock.patch.object(prepare_tokenizer, 'prepare_asset', side_effect=asset), \
+                            mock.patch.object(prepare_tokenizer, 'prepare_runtime', side_effect=runtime):
+                        self.assertEqual(call(), expected)
+
+    def test_prefetch_downloads_both_assets_concurrently(self):
+        barrier = threading.Barrier(2)
+        def staged(*args, **kwargs):
+            barrier.wait(timeout=5)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(prepare_tokenizer, 'prepare_core_asset', side_effect=staged) as core, \
+                mock.patch.object(prepare_tokenizer, 'prepare_asset', side_effect=staged) as gemma:
+            prepare_tokenizer.main(['--prefetch', tmp])
+        core.assert_called_once_with(pathlib.Path(tmp) / 'tokenizer.json', False)
+        gemma.assert_called_once_with(*prepare_tokenizer.gemma_pin(),
+                                      pathlib.Path(tmp) / 'embeddinggemma-2.json',
+                                      limit=64 * 1024 * 1024, offline=False)
 
     def test_no_arguments_emit_original_core_bytes(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(prepare_tokenizer, 'ROOT', pathlib.Path(tmp)):

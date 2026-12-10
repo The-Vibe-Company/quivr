@@ -696,8 +696,11 @@ test("tabber à travers les cartes ne lit pas d’avance les enregistrements qui
   await expect(cards).toHaveCount(2);
   // install() lets timers keep running in real time; on a slow runner the
   // 80 ms wait can elapse between two Tab stops and read a card that was left.
-  // Freeze the clock now that the page is up, so only runFor() moves time.
-  await page.clock.pauseAt(new Date());
+  // Fix Date.now() before pausing at the same instant so pauseAt() always has
+  // zero delta (never in the past even if IPC lags) and only runFor() moves time.
+  const frozen = new Date("2026-10-05T10:00:00.000Z");
+  await page.clock.setFixedTime(frozen);
+  await page.clock.pauseAt(frozen);
   const play = (n: number) => cards.nth(n).getByRole("button", { name: /^Écouter/ });
   // Each card is left within the 80 ms it waits before reading.
   await play(0).focus();
