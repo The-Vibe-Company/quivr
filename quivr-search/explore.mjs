@@ -56,6 +56,9 @@ const FACET_FIELDS = 16;
 const MAX_FACET_CACHE = 128;
 const FACET_FRESH_MS = 20_000;
 const FACET_STALE_MS = FACET_FRESH_MS + 120_000;
+// Short-lived search result cache (bounded LRU) for repeated queries.
+export const MAX_SEARCH_CACHE = 64;
+export const SEARCH_CACHE_TTL_MS = 15_000;
 // A search's upstream bound, its keyword retry's too: as long as the browser
 // waits (src/lib/search.ts), above the engine's own hard search deadline.
 export const SEARCH_TIMEOUT_MS = 35_000;
@@ -122,6 +125,7 @@ const modalityExclusionReason = (response) => {
 const DAYS_UP_TO_MONTHS = 2;
 const YEARS_FROM_MONTHS = 36;
 const CORPUS_TTL_MS = 60000;
+const CORPUS_STALE_MS = CORPUS_TTL_MS + 10 * 60_000;
 const MAX_BLOBS = 5;
 // Blob metadata is content-addressed and immutable: the most recent answers
 // stay cached, bounded so a long-lived process never grows without limit.
@@ -630,7 +634,7 @@ export function createHistory() {
   };
 }
 
-function awaitWaiter(entry, signal, timeout) {
+function awaitWaiter(entry, signal, timeout, ceiling = READ_TIMEOUT_MS) {
   if (signal?.aborted) {
     if (entry.waiters === 0 && !entry.done) entry.controller.abort(signal.reason);
     return Promise.reject(signal.reason);
@@ -657,7 +661,7 @@ function awaitWaiter(entry, signal, timeout) {
   return new Promise((resolve, reject) => {
     rejectWaiter = reject;
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
-    if (Number.isFinite(timeout) && timeout < READ_TIMEOUT_MS) {
+    if (Number.isFinite(timeout) && timeout < ceiling) {
       timer = setTimeout(() => {
         const err = Object.assign(new Error("timeout"), { name: "TimeoutError" });
         release(err);
@@ -680,10 +684,10 @@ function awaitWaiter(entry, signal, timeout) {
   });
 }
 
-// Coalesce concurrent immutable reads under an independent AbortController and
-// READ_TIMEOUT_MS ceiling so one caller's abort or tighter timeout never cancels
-// other joined callers. Upstream is aborted only when every waiter detaches.
-function coalesce(inFlight, key, signal, timeout, run) {
+// Coalesce concurrent reads under an independent AbortController and shared
+// ceiling so one caller's abort or tighter timeout never cancels other joined
+// callers. Upstream is aborted only when every waiter detaches.
+function coalesce(inFlight, key, signal, timeout, run, ceiling = READ_TIMEOUT_MS) {
   signal?.throwIfAborted();
   let entry = inFlight.get(key);
   if (!entry || entry.controller.signal.aborted) {
@@ -692,7 +696,7 @@ function coalesce(inFlight, key, signal, timeout, run) {
     inFlight.set(key, entry);
     entry.promise = (async () => {
       try {
-        return await run(controller.signal, READ_TIMEOUT_MS);
+        return await run(controller.signal, ceiling);
       } finally {
         entry.done = true;
         if (inFlight.get(key) === entry) inFlight.delete(key);
@@ -700,7 +704,7 @@ function coalesce(inFlight, key, signal, timeout, run) {
     })();
     entry.promise.catch(() => {});
   }
-  return awaitWaiter(entry, signal, timeout);
+  return awaitWaiter(entry, signal, timeout, ceiling);
 }
 
 /** ?corpora=* asks for "Tous": every corpus the demo reads. */
@@ -721,7 +725,22 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   const defaultAccuracy = facetAccuracy === "fast" ? "fast" : "exact";
   const facetCache = new Map();
   const facetsInFlight = new Map();
-  // Corpora as the engine describes them, read again after a minute.
+  const searchCache = new Map();
+  const searchInFlight = new Map();
+  let searchCacheGeneration = 0;
+  function evictSearchCacheForCorpus(id) {
+    searchCacheGeneration++;
+    for (const [key, cached] of searchCache) {
+      if (cached.ids.includes(id)) searchCache.delete(key);
+    }
+  }
+  function evictSearchCacheForRecord(recordId) {
+    if (!recordId || !searchCache.size) return;
+    for (const [key, cached] of searchCache) {
+      if (cached.value.rows.some((r) => r.record.record_id === recordId)) searchCache.delete(key);
+    }
+  }
+  // Corpora as the engine describes them, served stale-while-revalidate past a minute.
   const corpora = new Map();
   const corporaInFlight = new Map();
   // A Record's detail read is shared by concurrent callers while it runs; no
@@ -732,27 +751,37 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   async function corpus(id, signal) {
     signal?.throwIfAborted();
     const known = corpora.get(id);
-    if (known && Date.now() - known.at < CORPUS_TTL_MS) return known.value;
-    return coalesce(corporaInFlight, id, signal, READ_TIMEOUT_MS, async (sharedSignal, sharedTimeout) => {
-      const fresh = corpora.get(id);
-      if (fresh && Date.now() - fresh.at < CORPUS_TTL_MS) return fresh.value;
-      const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, sharedTimeout, sharedSignal);
-      sharedSignal.throwIfAborted();
-      if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
-      // A corpus the key cannot read, or that is gone, is not offered; any
-      // other answer is passing, and the corpus is described again later.
-      if (response.status === 403 || response.status === 404) throw failure(404, "Corpus introuvable.");
-      if (response.status !== 200) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
-      const data = response.data;
-      const value = {
-        corpus_id: id,
-        name: data.name || (id === demo() ? "Espace démo" : id),
-        demo: id === demo(),
-        ...fieldsOf(data),
-      };
-      corpora.set(id, { at: Date.now(), value });
-      return value;
-    });
+    const age = known ? Date.now() - known.at : Infinity;
+    if (known && age < CORPUS_TTL_MS) return known.value;
+    const refresh = (waiter) =>
+      coalesce(corporaInFlight, id, waiter, READ_TIMEOUT_MS, async (sharedSignal, sharedTimeout) => {
+        const fresh = corpora.get(id);
+        if (fresh && Date.now() - fresh.at < CORPUS_TTL_MS) return fresh.value;
+        const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, sharedTimeout, sharedSignal);
+        sharedSignal.throwIfAborted();
+        if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
+        // A corpus the key cannot read, or that is gone, is not offered; any
+        // other answer is passing, and the corpus is described again later.
+        if (response.status === 403 || response.status === 404) {
+          corpora.delete(id);
+          throw failure(404, "Corpus introuvable.");
+        }
+        if (response.status !== 200) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
+        const data = response.data;
+        const value = {
+          corpus_id: id,
+          name: data.name || (id === demo() ? "Espace démo" : id),
+          demo: id === demo(),
+          ...fieldsOf(data),
+        };
+        corpora.set(id, { at: Date.now(), value });
+        return value;
+      });
+    if (known && age < CORPUS_STALE_MS) {
+      if (!corporaInFlight.has(id)) refresh().catch(() => {});
+      return known.value;
+    }
+    return refresh(signal);
   }
 
   const corpusStats = new Map();
@@ -834,6 +863,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     await recordReads.lookup(upstream, wanted, (entry, item) => {
       if (item?.record?.withdrawn) {
         recordReads.dropRecord(entry.record_id);
+        evictSearchCacheForRecord(entry.record_id);
         absent.add(entry.record_id);
         return;
       }
@@ -845,6 +875,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         rememberVersion(entry.record_id, entry.version_id, item.version);
       else if (item?.error && !item.error.retryable && ["not_found", "forbidden"].includes(item.error.code)) {
         recordReads.dropRecord(entry.record_id);
+        evictSearchCacheForRecord(entry.record_id);
         absent.add(entry.record_id);
       }
     }, timeout, signal);
@@ -899,79 +930,96 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     return response;
   }
 
-  // Short-lived negative capability cache (30 s TTL, matching images.mjs)
-  // used on multi-corpus ("Tous") image searches so pre-0.23 or text-only
-  // corpora do not repeatedly trigger fan-out probing.
-  const noModalityUntil = new Map();
+  // Short-lived negative capability caches (30 s TTL, matching images.mjs)
+  // used on multi-corpus ("Tous") image and text searches so pre-0.23 or
+  // incompatible corpora do not repeatedly trigger 8-OR fallbacks or fan-out probing.
+  const noModalityByMode = {
+    image: new Map(),
+    text: new Map(),
+  };
 
-  function rememberNoModality(corpusId, reason) {
-    noModalityUntil.delete(corpusId);
-    noModalityUntil.set(corpusId, {
+  function rememberNoModality(modality, corpusId, reason) {
+    const cache = noModalityByMode[modality];
+    if (!cache) return;
+    cache.delete(corpusId);
+    cache.set(corpusId, {
       until: Date.now() + NO_MODALITY_TTL_MS,
       reason: reason || "modality_filter_unavailable",
     });
-    if (noModalityUntil.size > MAX_CORPORA * 4) {
-      noModalityUntil.delete(noModalityUntil.keys().next().value);
+    if (cache.size > MAX_CORPORA * 4) {
+      cache.delete(cache.keys().next().value);
     }
   }
 
-  // Splits the corpora of a mixed image search into those to search and those
+  // Splits the corpora of a mixed modality search into those to search and those
   // a cached rejection leaves out. A rejection past its TTL but within
   // NO_MODALITY_STALE_MS still leaves its corpus out, and one background probe
   // of that corpus alone refreshes or clears it (a corpus rebuilt since is
   // searched again from the next request). When stale rejections alone would
   // leave nothing to search, they are dropped and the corpora probed in line.
-  function splitModalityCache(ids, probeBody) {
+  function splitModalityCache(modality, ids, probeBody) {
+    const cache = noModalityByMode[modality];
+    if (!cache) return { candidates: [...ids], skipped: [] };
     const now = Date.now();
     const candidates = [];
     const skipped = [];
     const stale = [];
     for (const id of ids) {
-      const cached = noModalityUntil.get(id);
+      const cached = cache.get(id);
       if (cached && cached.until > now) {
         skipped.push({ corpus_id: id, fields: [], reason: cached.reason });
       } else if (cached && probeBody && cached.until + NO_MODALITY_STALE_MS > now) {
         stale.push({ corpus_id: id, fields: [], reason: cached.reason });
       } else {
-        if (cached) noModalityUntil.delete(id);
+        if (cached) cache.delete(id);
         candidates.push(id);
       }
     }
     if (stale.length && candidates.length) {
-      for (const entry of stale) revalidateModality(entry.corpus_id, probeBody);
+      for (const entry of stale) revalidateModality(modality, entry.corpus_id, probeBody);
       skipped.push(...stale);
     } else {
       for (const { corpus_id: id } of stale) {
-        noModalityUntil.delete(id);
+        cache.delete(id);
         candidates.push(id);
       }
     }
     return { candidates, skipped };
   }
 
-  // One probe at a time per corpus, detached from any browser request: the
-  // smallest image search of that corpus alone. A refusal is cached again; an
-  // answer, or a failure that says nothing of the filter, clears the entry.
+  // One probe at a time per (modality, corpus), detached from any browser request:
+  // the smallest search of that corpus alone. A refusal is cached again; an
+  // answer, or a failure that says nothing of the filter, clears the entry
+  // and evicts cached searches that excluded that corpus.
   const modalityProbes = new Set();
-  function revalidateModality(id, body) {
-    if (modalityProbes.has(id)) return;
-    modalityProbes.add(id);
+  function revalidateModality(modality, id, body) {
+    const cache = noModalityByMode[modality];
+    const probeKey = `${modality}:${id}`;
+    if (!cache || modalityProbes.has(probeKey)) return;
+    modalityProbes.add(probeKey);
     const probe = {
       query: body.query,
       corpus_ids: [id],
       limit: 1,
-      filter: { modalities: ["image"] },
+      filter: { modalities: [modality] },
       ...(body.profile ? { profile: body.profile } : {}),
     };
     (async () => upstream("/v0/search", "POST", probe, READ_TIMEOUT_MS))()
       .then(
         (response) => {
-          if (isModalitySearchIsolated(response)) rememberNoModality(id, modalityExclusionReason(response));
-          else noModalityUntil.delete(id);
+          if (isModalitySearchIsolated(response)) {
+            rememberNoModality(modality, id, modalityExclusionReason(response));
+          } else {
+            cache.delete(id);
+            evictSearchCacheForCorpus(id);
+          }
         },
-        () => noModalityUntil.delete(id),
+        () => {
+          cache.delete(id);
+          evictSearchCacheForCorpus(id);
+        },
       )
-      .finally(() => modalityProbes.delete(id));
+      .finally(() => modalityProbes.delete(probeKey));
   }
 
   // Fallback for image browse on corpora without metadata filtering: scan
@@ -1412,7 +1460,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     {
       isolated = (res) => res?.status === 422 && SEARCH_ISOLATED.has(res.data?.code),
       reasonOf = exclusionReason,
-      cacheModality = false,
+      cacheModality = "",
       cacheAllReasons = false,
     } = {},
   ) {
@@ -1428,17 +1476,18 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       ),
     );
     const ok = alone.filter((a) => a.response?.status === 200);
-    if (cacheModality) {
-      for (const a of ok) noModalityUntil.delete(a.id);
+    const modalityCache = cacheModality ? noModalityByMode[cacheModality] : null;
+    if (modalityCache) {
+      for (const a of ok) modalityCache.delete(a.id);
     }
     const left = alone
       .filter((a) => a.response?.status !== 200)
       .map((a) => {
         const reason = reasonOf(a.response);
-        if (cacheModality && isolated(a.response)) {
+        if (modalityCache && isolated(a.response)) {
           const code = rejectionCode(a.response);
           if (cacheAllReasons || MODALITY_ONLY_REJECTION_CODES.has(code)) {
-            rememberNoModality(a.id, reason);
+            rememberNoModality(cacheModality, a.id, reason);
           }
         }
         return { corpus_id: a.id, fields: [], reason };
@@ -1517,8 +1566,46 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   }
 
   // The best documents for a text under the predicates, as listing rows
-  // would carry them: one per Record, in rank order.
+  // would carry them: one per Record, in rank order. Repeated queries reuse a
+  // short-lived bounded LRU cache, and concurrent identical queries coalesce.
   async function search(ids, predicates, query, modality, profile, limit, signal) {
+    signal?.throwIfAborted();
+    const key = JSON.stringify([ids, modality, profile ?? "", limit, query, predicates]);
+    const cached = searchCache.get(key);
+    if (cached) {
+      if (Date.now() - cached.at < SEARCH_CACHE_TTL_MS) {
+        searchCache.delete(key);
+        searchCache.set(key, cached);
+        return cached.value;
+      }
+      searchCache.delete(key);
+    }
+    return coalesce(
+      searchInFlight,
+      key,
+      signal,
+      SEARCH_TIMEOUT_MS,
+      async (sharedSignal) => {
+        const fresh = searchCache.get(key);
+        if (fresh && Date.now() - fresh.at < SEARCH_CACHE_TTL_MS) return fresh.value;
+        const generation = searchCacheGeneration;
+        const value = await runSearch(ids, predicates, query, modality, profile, limit, sharedSignal);
+        sharedSignal.throwIfAborted();
+        // Do not pin degraded or legacy-fallback answers in cache so a recovering
+        // encoder or rebuilt corpus is retried promptly.
+        const isDegraded = Boolean(value.fallback || value.retrieval_profile?.degraded?.length);
+        if (!isDegraded && generation === searchCacheGeneration) {
+          searchCache.delete(key);
+          searchCache.set(key, { at: Date.now(), value, ids: [...ids] });
+          if (searchCache.size > MAX_SEARCH_CACHE) searchCache.delete(searchCache.keys().next().value);
+        }
+        return value;
+      },
+      SEARCH_TIMEOUT_MS,
+    );
+  }
+
+  async function runSearch(ids, predicates, query, modality, profile, limit, signal) {
     // Share one request-wide deadline across search, retries/fan-out, and
     // Record source hydration so slow searches never overrun the browser budget.
     const startedAt = Date.now();
@@ -1551,7 +1638,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
 
       // Fast path across mixed corpora: skip corpora recently cached as lacking modality support.
       if (ids.length > 1) {
-        const { candidates, skipped } = splitModalityCache(ids, body);
+        const { candidates, skipped } = splitModalityCache("image", ids, body);
         if (candidates.length === 0) {
           response = { status: 200, data: { items: [] } };
           left = skipped;
@@ -1561,7 +1648,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
             response = fast;
             left = skipped;
           } else {
-            for (const id of candidates) noModalityUntil.delete(id);
+            for (const id of candidates) noModalityByMode.image.delete(id);
           }
         }
       }
@@ -1572,7 +1659,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
           ({ response, left } = await searchApart(ids, body, signal, response, budget, {
             isolated: isModalitySearchIsolated,
             reasonOf: modalityExclusionReason,
-            cacheModality: true,
+            cacheModality: "image",
             cacheAllReasons: !predicates.length,
           }));
         }
@@ -1605,19 +1692,78 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         }
         response = fb;
       }
-    } else if (modality === "text" || modality === "audio") {
+    } else if (modality === "text") {
+      const body = {
+        ...request,
+        filter: {
+          modalities: ["text"],
+          ...(predicates.length ? { metadata: predicates } : {}),
+        },
+      };
+
+      // Fast path across mixed corpora: skip corpora recently cached as lacking text modality support.
+      if (ids.length > 1) {
+        const { candidates, skipped } = splitModalityCache("text", ids, body);
+        if (candidates.length === 0) {
+          // When any cached corpus failed only for modality_filter_unavailable, jump
+          // straight to the legacy source_type fallback instead of repeating native probes.
+          if (skipped.some((e) => e.reason === "modality_filter_unavailable")) {
+            response = { status: 422, data: { code: "modality_filter_unavailable" } };
+          } else {
+            response = { status: 200, data: { items: [] } };
+            left = skipped;
+          }
+        } else if (skipped.length > 0) {
+          const fast = await searchOnce(candidates, body, signal, budget);
+          if (fast.status === 200) {
+            response = fast;
+            left = skipped;
+          } else {
+            for (const id of candidates) noModalityByMode.text.delete(id);
+          }
+        }
+      }
+
+      if (!response) {
+        response = await searchOnce(ids, body, signal, budget);
+        if (ids.length > 1 && isModalitySearchIsolated(response)) {
+          ({ response, left } = await searchApart(ids, body, signal, response, budget, {
+            isolated: isModalitySearchIsolated,
+            reasonOf: modalityExclusionReason,
+            cacheModality: "text",
+            cacheAllReasons: !predicates.length,
+          }));
+        }
+      }
+
+      // Fall back to metadata.source_type ONLY when all corpora reject native modality filtering.
+      if (response.status === 422 && rejectionCode(response) === "modality_filter_unavailable") {
+        fallback = "source_type_metadata";
+        const metadata = searchSourceTypes(predicates, TEXT_SOURCE_TYPES);
+        if (!metadata) return { rows: [] };
+        const fallbackBody = { ...request, filter: { metadata } };
+        response = await searchOnce(ids, fallbackBody, signal, budget);
+        left = [];
+        if (ids.length > 1 && isModalitySearchIsolated(response)) {
+          ({ response, left } = await searchApart(ids, fallbackBody, signal, response, budget, {
+            isolated: isModalitySearchIsolated,
+            reasonOf: exclusionReason,
+          }));
+        }
+      }
+    } else if (modality === "audio") {
       // Audio searches its transcripts' timed passages (filter.modalities audio).
       let body = {
         ...request,
         filter: {
-          modalities: [modality],
+          modalities: ["audio"],
           ...(predicates.length ? { metadata: predicates } : {}),
         },
       };
       response = await searchOnce(ids, body, signal, budget);
       if (response.status === 422 && rejectionCode(response) === "modality_filter_unavailable") {
         fallback = "source_type_metadata";
-        const metadata = searchSourceTypes(predicates, modality === "audio" ? AUDIO_SOURCE_TYPES : TEXT_SOURCE_TYPES);
+        const metadata = searchSourceTypes(predicates, AUDIO_SOURCE_TYPES);
         if (!metadata) return { rows: [] };
         body = { ...request, filter: { metadata } };
         response = await searchOnce(ids, body, signal, budget);
@@ -1694,29 +1840,33 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     const hydratedRows = [];
     const scopedHits = hits.filter((hit) => !hit.source?.corpus_id || ids.includes(hit.source.corpus_id));
     for (const hit of scopedHits) if (hit.source?.corpus_id) rememberSource(hit.record_id, hit.source);
-    const richHits = scopedHits.filter((hit) =>
-      hit.version_id && hit.source?.corpus_id && hit.common_metadata &&
-      typeof hit.common_metadata === "object" && !Array.isArray(hit.common_metadata) &&
-      (nonEmpty(hit.title) || nonEmpty(hit.text) || nonEmpty(hit.excerpt?.text)),
+    // Any hit with inline source, version, and display text can render list and
+    // initial-preview rows directly without hydrating full Versions (even when a
+    // corpus declares custom filter fields or Go omitted an empty common_metadata).
+    // Full Record opens always fetch the canonical Version via record().
+    // Image-only hits without inline text and audio hits (which need transcript
+    // segment/speaker metadata) stay on the lookup hydration fallback.
+    const compact = new Set(
+      scopedHits
+        .filter((hit) =>
+          hit.version_id &&
+          hit.source?.corpus_id &&
+          hit.modality !== "audio" &&
+          !hitAudio(hit.media) &&
+          (hit.common_metadata == null ||
+            (typeof hit.common_metadata === "object" && !Array.isArray(hit.common_metadata))) &&
+          (nonEmpty(hit.title) || nonEmpty(hit.text) || nonEmpty(hit.excerpt?.text)),
+        )
+        .map((hit) => hit.record_id),
     );
-    // Preserve fields mapped to corpus-specific Version data when the hit
-    // only carries common metadata. These hits still use manifest hydration.
-    const richCorpora = new Set(richHits.map((hit) => hit.source.corpus_id));
-    const compactCorpora = new Set();
-    await Promise.all([...richCorpora].map(async (id) => {
-      const info = await corpus(id, signal).catch((err) => {
-        if (signal?.aborted) throw err;
-        return null;
-      });
-      if (info?.own?.every((field) => field.source_pointer?.startsWith("/extensions/quivr.metadata/data/")))
-        compactCorpora.add(id);
-    }));
-    const compact = new Set(richHits.filter((hit) => compactCorpora.has(hit.source.corpus_id)).map((hit) => hit.record_id));
-    const { absent, confirmedSources } = await prefetch(
-      scopedHits.filter((hit) => !compact.has(hit.record_id)),
-      signal,
-      Math.min(READ_TIMEOUT_MS, Math.max(1, SEARCH_TIMEOUT_MS - (Date.now() - startedAt))),
-    );
+    const needsHydration = scopedHits.filter((hit) => !compact.has(hit.record_id));
+    const { absent, confirmedSources } = needsHydration.length
+      ? await prefetch(
+          needsHydration,
+          signal,
+          Math.min(READ_TIMEOUT_MS, Math.max(1, SEARCH_TIMEOUT_MS - (Date.now() - startedAt))),
+        )
+      : { absent: new Set(), confirmedSources: new Map() };
     signal?.throwIfAborted();
     const versionErrors = [];
     const queue = [];
@@ -1728,7 +1878,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       if (compact.has(hit.record_id)) {
         // Use the same row formatter as browsing without caching a partial
         // Version. Opening the Record reads its full Version and provenance.
-        const metadata = hit.common_metadata;
+        const metadata = hit.common_metadata ?? {};
         hydratedRows[index] = toSearchRow(hit, hit.source, {
           version_id: hit.version_id,
           accepted_at: nonEmpty(hit.accepted_at) || undefined,
@@ -1909,8 +2059,10 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   function rememberSources(items) {
     if (!Array.isArray(items)) return;
     for (const item of items) {
-      if (item?.withdrawn) recordReads.dropRecord(item.record_id);
-      else rememberSource(item?.record_id, item?.source);
+      if (item?.withdrawn) {
+        recordReads.dropRecord(item.record_id);
+        evictSearchCacheForRecord(item.record_id);
+      } else rememberSource(item?.record_id, item?.source);
     }
   }
   async function sourceOf(record, signal, timeout = READ_TIMEOUT_MS) {
@@ -1919,6 +2071,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, sharedTimeout, sharedSignal);
       if ([403, 404].includes(response.status) || response.data?.withdrawn) {
         recordReads.dropRecord(record);
+        evictSearchCacheForRecord(record);
         return null;
       }
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
@@ -2165,7 +2318,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
           if (facetCache.size > MAX_FACET_CACHE) facetCache.delete(facetCache.keys().next().value);
         }
         return value;
-      });
+      }, FACET_TIMEOUT_MS);
       if (cached && age < FACET_STALE_MS) {
         if (!facetsInFlight.has(key)) refresh().catch(() => {});
         return cached.value;
@@ -2175,12 +2328,14 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     /** Invalidate scope-dependent Explorer caches. */
     dropCorpora(ids) {
       corpusGeneration++;
+      searchCacheGeneration++;
       for (const id of ids) {
         corpora.delete(id);
         corporaInFlight.get(id)?.controller.abort(failure(403, "Corpus non autorisé."));
         corporaInFlight.delete(id);
         corpusStats.delete(id);
-        noModalityUntil.delete(id);
+        noModalityByMode.image.delete(id);
+        noModalityByMode.text.delete(id);
       }
       nativeListUnsupportedUntil = 0;
       for (const [key, cached] of facetCache) {
@@ -2190,6 +2345,16 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         const [scope] = JSON.parse(key);
         if (scope.some((id) => ids.has(id))) {
           facetsInFlight.delete(key);
+          entry.controller.abort(failure(403, "Corpus non autorisé."));
+        }
+      }
+      for (const [key, cached] of searchCache) {
+        if (cached.ids.some((id) => ids.has(id))) searchCache.delete(key);
+      }
+      for (const [key, entry] of searchInFlight) {
+        const [scope] = JSON.parse(key);
+        if (scope.some((id) => ids.has(id))) {
+          searchInFlight.delete(key);
           entry.controller.abort(failure(403, "Corpus non autorisé."));
         }
       }
@@ -2203,7 +2368,10 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       const response = await readRecord(id);
       if (response.status >= 500) throw failure(503, "Ce document est momentanément indisponible. Réessayez.");
       const record = response.data;
-      if ([403, 404].includes(response.status) || record?.withdrawn) recordReads.dropRecord(id);
+      if ([403, 404].includes(response.status) || record?.withdrawn) {
+        recordReads.dropRecord(id);
+        evictSearchCacheForRecord(id);
+      }
       if (response.status !== 200 || record?.withdrawn || !(await readable()).includes(record.source?.corpus_id))
         throw failure(404, "Document introuvable.");
       const signal = recordReads.signal([record.source.corpus_id]);

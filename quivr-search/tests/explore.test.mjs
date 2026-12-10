@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createExplorer, createHistory, MAX_BLOB_METADATA, READ_TIMEOUT_MS, SEARCH_TIMEOUT_MS } from "../explore.mjs";
+import {
+  createExplorer,
+  createHistory,
+  MAX_BLOB_METADATA,
+  MAX_SEARCH_CACHE,
+  READ_TIMEOUT_MS,
+  SEARCH_CACHE_TTL_MS,
+  SEARCH_TIMEOUT_MS,
+} from "../explore.mjs";
 import { corporaPicker } from "../views.mjs";
 
 // How the Explorer counts a date (THE-1184): the step of its histogram and
@@ -39,9 +47,9 @@ test("Explorer forwards allowlisted profiles on searches and the image metadata 
     }
   }
 
-  for (const raw of ["profile=typo", "profile=deep%20", "profile=deep&profile=fast"]) {
+  for (const [idx, raw] of ["profile=typo", "profile=deep%20", "profile=deep&profile=fast"].entries()) {
     searches.length = 0;
-    await explorer.page(new URLSearchParams(`q=harbour&${raw}`));
+    await explorer.page(new URLSearchParams(`q=harbour-${idx}&${raw}`));
     assert.equal(searches.length, 1, raw);
     assert.equal(Object.hasOwn(searches[0], "profile"), false, raw);
   }
@@ -1705,8 +1713,8 @@ test("Explorer cold search reads its 50 rows with one lookup and renders the row
   assert.equal(single.reads().length, 102, "the search, the refused lookup, then 50 Record and 50 Version reads");
   assert.deepEqual(page, before);
 
-  // Warm legacy hits only recheck the Records.
-  await batched.explorer.page(new URLSearchParams({ q: "a" }));
+  // Warm legacy hits on a subsequent query only recheck the Records.
+  await batched.explorer.page(new URLSearchParams({ q: "a2" }));
   assert.deepEqual(batched.reads().slice(2), ["POST /v0/search", "POST /v0/records/lookup"]);
   assert.equal(batched.lookups[1].items.length, 50);
   assert.ok(batched.lookups[1].items.every((item) => !item.version_id));
@@ -1783,13 +1791,13 @@ test("Explorer rechecks withdrawal before serving a cached Version from a legacy
       ...(entry.version_id ? { version: lookupVersion(entry.record_id) } : {}),
     })),
   );
-  const search = () => engine.explorer.page(new URLSearchParams({ q: "a" }));
-  assert.equal((await search()).items.length, 1);
+  const search = (q) => engine.explorer.page(new URLSearchParams({ q }));
+  assert.equal((await search("a")).items.length, 1);
   withdrawn = true;
-  assert.equal((await search()).items.length, 0);
+  assert.equal((await search("b")).items.length, 0);
   assert.deepEqual(engine.lookups[1].items, [{ record_id: "rec_a" }]);
   withdrawn = false;
-  assert.equal((await search()).items.length, 1);
+  assert.equal((await search("c")).items.length, 1);
   assert.deepEqual(engine.lookups[2].items, [{ record_id: "rec_a", version_id: "ver_rec_a" }]);
   assert.deepEqual(engine.gets, []);
 });
@@ -2102,22 +2110,55 @@ test("rich hits render Explorer rows, hydrate only legacy hits and fetch manifes
   assert.ok(reads.some(([path]) => path === "/v0/records/inline/versions/ver_inline"));
 });
 
-test("rich-hit search prefetches the version when the corpus describe fails", async () => {
-  const version = imageVersion("inline", "Manifest title", "2025-06-02T09:00:00Z", { withBlob: false });
+test("inline hits render without lookup even with custom corpus fields, omitted common_metadata, or failed corpus describe", async () => {
   const lookups = [];
+  const source = { corpus_id: "c1", namespace: "example", record_key: "note" };
+  let corpusStatus = 200;
   const explorer = createExplorer({
     upstream: async (path, method, body) => {
-      if (path === "/v0/corpora/c1") return { status: 503, data: {} };
-      if (path === "/v0/search") return { status: 200, data: { items: [{
-        record_id: "inline",
-        version_id: "ver_inline",
-        source: { corpus_id: "c1", namespace: "example", record_key: "note" },
-        title: "Inline title",
-        common_metadata: {},
-      }] } };
+      if (path === "/v0/corpora/c1") {
+        if (corpusStatus !== 200) return { status: corpusStatus, data: {} };
+        return {
+          status: 200,
+          data: {
+            name: "Custom Corpus",
+            effective_retrieval: {
+              fields: [
+                { name: "desk", type: "string", roles: ["filter"], source_pointer: "/extensions/custom/data/desk" },
+              ],
+            },
+          },
+        };
+      }
+      if (path === "/v0/search") {
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "inline_custom",
+                version_id: "ver_custom",
+                rank: 1,
+                source,
+                title: "Custom corpus headline",
+                text: "Lead paragraph rendered inline.",
+                common_metadata: { language: "en", source: "Wire" },
+              },
+              {
+                record_id: "inline_no_meta",
+                version_id: "ver_no_meta",
+                rank: 2,
+                source,
+                title: "Omitted metadata hit",
+                excerpt: { text: "Excerpt text without common_metadata." },
+              },
+            ],
+          },
+        };
+      }
       if (path === "/v0/records/lookup" && method === "POST") {
         lookups.push(body.items);
-        return { status: 200, data: { items: [{ version }] } };
+        return { status: 200, data: { items: [] } };
       }
       assert.fail(`Unexpected upstream request: ${method} ${path}`);
     },
@@ -2127,9 +2168,39 @@ test("rich-hit search prefetches the version when the corpus describe fails", as
     history: createHistory(),
   });
 
+  // 1. Custom own filter field outside quivr.metadata + omitted common_metadata both skip lookup.
   const page = await explorer.page(new URLSearchParams({ q: "port" }));
-  assert.deepEqual(lookups, [[{ record_id: "inline", version_id: "ver_inline" }]]);
-  assert.deepEqual(page.items.map(({ record_id, title }) => [record_id, title]), [["inline", "Manifest title"]]);
+  assert.deepEqual(lookups, []);
+  assert.deepEqual(
+    page.items.map(({ record_id, title, excerpt, metadata }) => ({ record_id, title, excerpt, metadata })),
+    [
+      {
+        record_id: "inline_custom",
+        title: "Custom corpus headline",
+        excerpt: "Lead paragraph rendered inline.",
+        metadata: { "metadata.language": ["en"], "metadata.source": ["Wire"] },
+      },
+      {
+        record_id: "inline_no_meta",
+        title: "Omitted metadata hit",
+        excerpt: "Excerpt text without common_metadata.",
+        metadata: {},
+      },
+    ],
+  );
+
+  // 2. Even when corpus describe fails (503), inline hits still render without lookup.
+  explorer.dropCorpora(new Set(["c1"]));
+  corpusStatus = 503;
+  const degradedCorpusPage = await explorer.page(new URLSearchParams({ q: "harbor" }));
+  assert.deepEqual(lookups, []);
+  assert.deepEqual(
+    degradedCorpusPage.items.map(({ record_id, title }) => [record_id, title]),
+    [
+      ["inline_custom", "Custom corpus headline"],
+      ["inline_no_meta", "Omitted metadata hit"],
+    ],
+  );
 });
 
 test("fast facets batch common fields, coalesce waiters and serve stale during refresh", async (t) => {
@@ -2885,4 +2956,369 @@ test("Explorer hydration queues start rows in order and keep the page order", as
       return { status: 404, data: {} };
     },
   });
+});
+
+test("Explorer corpus() serves stale-while-revalidate past CORPUS_TTL_MS, evicts on 404, and aborts on dropCorpora", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  let corpusCalls = 0;
+  let gate = Promise.withResolvers();
+  let started = Promise.withResolvers();
+  let nextResponse = { status: 200, data: { name: "Archive v1", effective_retrieval: { fields: [] } } };
+  let abortedRefresh = false;
+
+  const explorer = createExplorer({
+    readable: async () => ["c1"],
+    demo: () => "c1",
+    upstream: async (path, _method, _body, _timeout, signal) => {
+      if (path === "/v0/corpora/c1") {
+        corpusCalls++;
+        started.resolve();
+        signal?.addEventListener("abort", () => {
+          abortedRefresh = true;
+        });
+        await gate.promise;
+        signal?.throwIfAborted();
+        return nextResponse;
+      }
+      return { status: 200, data: { items: [], count: 1 } };
+    },
+  });
+
+  // 1. Cold fetch populates cache.
+  gate.resolve();
+  const cold = await explorer.corpora();
+  assert.equal(cold.items[0].name, "Archive v1");
+  assert.equal(corpusCalls, 1);
+
+  // 2. Within CORPUS_TTL_MS, cached value is reused with zero upstream calls.
+  t.mock.timers.tick(59_000);
+  const fresh = await explorer.corpora();
+  assert.equal(fresh.items[0].name, "Archive v1");
+  assert.equal(corpusCalls, 1);
+
+  // 3. Past CORPUS_TTL_MS (within SWR window), stale value returns immediately
+  //    while one background refresh runs (deduped across concurrent callers).
+  t.mock.timers.tick(2_000);
+  gate = Promise.withResolvers();
+  started = Promise.withResolvers();
+  nextResponse = { status: 200, data: { name: "Archive v2", effective_retrieval: { fields: [] } } };
+  const [stale1, stale2] = await Promise.all([explorer.corpora(), explorer.corpora()]);
+  await started.promise;
+  assert.equal(stale1.items[0].name, "Archive v1");
+  assert.equal(stale2.items[0].name, "Archive v1");
+  assert.equal(corpusCalls, 2, "stale SWR triggers a single coalesced background refresh");
+
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  const refreshed = await explorer.corpora();
+  assert.equal(refreshed.items[0].name, "Archive v2");
+  assert.equal(corpusCalls, 2);
+
+  // 4. Background 404 evicts the stale entry so the next request sees the removal.
+  t.mock.timers.tick(61_000);
+  gate = Promise.withResolvers();
+  started = Promise.withResolvers();
+  nextResponse = { status: 404, data: { code: "not_found" } };
+  const beforeGone = await explorer.corpora();
+  assert.equal(beforeGone.items[0].name, "Archive v2");
+  await started.promise;
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  const gone = await explorer.corpora();
+  assert.deepEqual(gone.items, []);
+
+  // 5. dropCorpora aborts an in-flight SWR refresh so it cannot repopulate cache.
+  nextResponse = { status: 200, data: { name: "Archive v3", effective_retrieval: { fields: [] } } };
+  gate = Promise.withResolvers();
+  gate.resolve();
+  assert.equal((await explorer.corpora()).items[0].name, "Archive v3");
+  t.mock.timers.tick(61_000);
+  gate = Promise.withResolvers();
+  started = Promise.withResolvers();
+  nextResponse = { status: 200, data: { name: "Stale resurrect", effective_retrieval: { fields: [] } } };
+  await explorer.corpora();
+  await started.promise;
+  explorer.dropCorpora(new Set(["c1"]));
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(abortedRefresh, true, "dropCorpora must abort in-flight SWR corpus refresh");
+});
+
+test("Explorer modality=text caches negative modality support, revalidates in background, and isolates image vs text caches", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const calls = [];
+  let rebuilt = false;
+  const explorer = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path === "/v0/search") {
+        calls.push(body);
+        if (!rebuilt && body.corpus_ids.includes("legacy") && body.filter?.modalities?.includes("text")) {
+          return { status: 422, data: { code: "modality_filter_unavailable" } };
+        }
+        if (body.corpus_ids.includes("modern") && body.filter?.modalities?.includes("image")) {
+          return { status: 422, data: { code: "unsupported_search" } };
+        }
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_txt",
+                version_id: "ver_txt",
+                rank: 1,
+                modality: "text",
+                source: { corpus_id: "modern", namespace: "news", record_key: "a1" },
+                title: "Port report",
+                text: "Shipping traffic summary.",
+                common_metadata: { language: "en", source_type: "news_item" },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 200, data: { name: path.split("/").at(-1), effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["legacy", "modern"],
+    demo: () => "modern",
+    history: createHistory(),
+  });
+
+  // 1. First mixed-corpus text search isolates legacy via searchApart without 8-OR fallback.
+  const first = await explorer.page(new URLSearchParams({ q: "port", modality: "text" }));
+  assert.equal(first.items.length, 1);
+  assert.equal(first.fallback, undefined);
+  assert.deepEqual(first.excluded_corpora, [
+    { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
+  ]);
+  assert.ok(
+    calls.every((b) => Array.isArray(b.filter?.modalities)),
+    "mixed text search must not fall back to 8-OR source_type when a modern corpus answers",
+  );
+
+  // 2. Subsequent text search within 30s queries ONLY ["modern"] directly in 1 call.
+  t.mock.timers.tick(10_000);
+  const beforeSecond = calls.length;
+  const second = await explorer.page(new URLSearchParams({ q: "cargo", modality: "text" }));
+  assert.equal(calls.length, beforeSecond + 1);
+  assert.deepEqual(calls.at(-1).corpus_ids, ["modern"]);
+  assert.deepEqual(calls.at(-1).filter, { modalities: ["text"] });
+  assert.deepEqual(second.excluded_corpora, [
+    { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
+  ]);
+
+  // 3. Caching modern as image-unsupported must NOT poison its text modality cache.
+  await explorer.page(new URLSearchParams({ q: "ships", modality: "image" }));
+  const beforeThird = calls.length;
+  await explorer.page(new URLSearchParams({ q: "docks", modality: "text" }));
+  assert.equal(calls.length, beforeThird + 1);
+  assert.deepEqual(calls.at(-1).corpus_ids, ["modern"]);
+
+  // 4. Past 30s TTL, stale entry skips legacy while probing it in the background;
+  //    once rebuilt, the next request searches both corpora together again.
+  rebuilt = true;
+  t.mock.timers.tick(20_001);
+  const beforeStale = calls.length;
+  const stale = await explorer.page(new URLSearchParams({ q: "harbor", modality: "text" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(
+    calls.slice(beforeStale).map((b) => [b.corpus_ids, b.filter]),
+    [
+      [["legacy"], { modalities: ["text"] }],
+      [["modern"], { modalities: ["text"] }],
+    ],
+  );
+  assert.deepEqual(stale.excluded_corpora, [
+    { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
+  ]);
+
+  const beforeFresh = calls.length;
+  const fresh = await explorer.page(new URLSearchParams({ q: "harbor", modality: "text" }));
+  assert.deepEqual(calls.slice(beforeFresh).map((b) => b.corpus_ids), [["legacy", "modern"]]);
+  assert.equal(fresh.excluded_corpora, undefined);
+
+  // 5. All-legacy multi-corpus text search falls back to source_type and skips doomed
+  //    native probes on the next query within TTL while still returning results.
+  const legacyCalls = [];
+  const allLegacy = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path === "/v0/search") {
+        legacyCalls.push(body);
+        if (body.filter?.modalities) return { status: 422, data: { code: "modality_filter_unavailable" } };
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_legacy",
+                version_id: "ver_legacy",
+                rank: 1,
+                source: { corpus_id: "leg_a", namespace: "news", record_key: "l1" },
+                title: "Legacy text",
+                text: "Returned from source_type fallback.",
+                common_metadata: { source_type: "news_item" },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 200, data: { name: path.split("/").at(-1), effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["leg_a", "leg_b"],
+    demo: () => "leg_a",
+    history: createHistory(),
+  });
+  const fb1 = await allLegacy.page(new URLSearchParams({ q: "alpha", modality: "text" }));
+  assert.equal(fb1.fallback, "source_type_metadata");
+  assert.equal(fb1.items.length, 1);
+  const beforeFb2 = legacyCalls.length;
+  const fb2 = await allLegacy.page(new URLSearchParams({ q: "beta", modality: "text" }));
+  assert.equal(fb2.fallback, "source_type_metadata");
+  assert.equal(fb2.items.length, 1);
+  assert.equal(legacyCalls.length, beforeFb2 + 1, "all-legacy text search skips repeated native probes during TTL");
+  assert.equal(legacyCalls.at(-1).filter?.modalities, undefined);
+});
+
+test("Explorer search() coalesces concurrent queries with abort isolation, caches in a bounded LRU, and invalidates on dropCorpora or withdrawal", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const searchCalls = [];
+  let searchGate = Promise.withResolvers();
+  let searchStarted = Promise.withResolvers();
+  let abortedUpstream = false;
+  let degradeNext = false;
+  let withdrawnRecord = false;
+  let activeCorpora = ["c1"];
+
+  const explorer = createExplorer({
+    upstream: async (path, _method, body, _timeout, signal) => {
+      if (path === "/v0/search") {
+        searchCalls.push(body);
+        searchStarted.resolve();
+        signal?.addEventListener("abort", () => {
+          abortedUpstream = true;
+        });
+        await searchGate.promise;
+        signal?.throwIfAborted();
+        if (degradeNext && body.mode !== "lexical") {
+          return { status: 503, data: { code: "model_unavailable" } };
+        }
+        const cid = body.corpus_ids[0];
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: `rec_${body.query}`,
+                version_id: `ver_${body.query}`,
+                rank: 1,
+                source: { corpus_id: cid, namespace: "news", record_key: body.query },
+                title: `Title ${body.query}`,
+                text: `Body ${body.query}`,
+                common_metadata: { language: "en" },
+              },
+            ],
+          },
+        };
+      }
+      if (path.startsWith("/v0/records/")) {
+        return {
+          status: withdrawnRecord ? 404 : 200,
+          data: withdrawnRecord ? { code: "not_found" } : { record_id: "rec_cached", source: { corpus_id: "c1" }, withdrawn: false },
+        };
+      }
+      return { status: 200, data: { name: path.split("/").at(-1), effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => activeCorpora,
+    readable: async () => activeCorpora,
+    demo: () => "c1",
+    history: createHistory(),
+  });
+
+  // 1. Concurrent identical queries coalesce into 1 upstream call; aborting one waiter does not cancel the other.
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const p1 = explorer.page(new URLSearchParams({ q: "cached" }), c1.signal);
+  const p2 = explorer.page(new URLSearchParams({ q: "cached" }), c2.signal);
+  await searchStarted.promise;
+  c1.abort();
+  await assert.rejects(p1, { name: "AbortError" });
+  assert.equal(abortedUpstream, false, "aborting one coalesced search waiter must not abort upstream");
+  searchGate.resolve();
+  const res2 = await p2;
+  assert.equal(searchCalls.length, 1);
+  assert.deepEqual(res2.items.map((i) => i.record_id), ["rec_cached"]);
+
+  // 2. Identical query within SEARCH_CACHE_TTL_MS hits the LRU cache (0 upstream calls).
+  t.mock.timers.tick(SEARCH_CACHE_TTL_MS - 1);
+  const hit = await explorer.page(new URLSearchParams({ q: "cached" }));
+  assert.equal(searchCalls.length, 1);
+  assert.deepEqual(hit.items.map((i) => i.record_id), ["rec_cached"]);
+
+  // 3. Past SEARCH_CACHE_TTL_MS, cache expires and re-queries upstream.
+  t.mock.timers.tick(2);
+  searchGate = Promise.withResolvers();
+  searchGate.resolve();
+  await explorer.page(new URLSearchParams({ q: "cached" }));
+  assert.equal(searchCalls.length, 2);
+
+  // 4. Opening a withdrawn/404 record evicts search cache entries containing that record.
+  withdrawnRecord = true;
+  await assert.rejects(explorer.record("rec_cached"), (err) => err.status === 404);
+  await explorer.page(new URLSearchParams({ q: "cached" }));
+  assert.equal(searchCalls.length, 3, "withdrawn record read must evict search cache entries carrying it");
+  withdrawnRecord = false;
+
+  // 5. Degraded lexical-fallback answers are NOT cached.
+  degradeNext = true;
+  const degraded = await explorer.page(new URLSearchParams({ q: "degraded" }));
+  assert.equal(degraded.retrieval_profile.degraded[0].reason, "vectors_unavailable");
+  degradeNext = false;
+  const beforeRetry = searchCalls.length;
+  const recovered = await explorer.page(new URLSearchParams({ q: "degraded" }));
+  assert.equal(searchCalls.length, beforeRetry + 1, "degraded search results must not be cached");
+  assert.equal(recovered.retrieval_profile, undefined);
+
+  // 6. dropCorpora evicts cached searches for the dropped corpus (preserving others)
+  //    and aborts in-flight searches for the dropped corpus.
+  activeCorpora = ["c2"];
+  await explorer.page(new URLSearchParams({ q: "other_corpus" }));
+  activeCorpora = ["c1"];
+  searchGate = Promise.withResolvers();
+  searchStarted = Promise.withResolvers();
+  abortedUpstream = false;
+  const inFlightDropped = explorer.page(new URLSearchParams({ q: "inflight_drop" }));
+  await searchStarted.promise;
+  explorer.dropCorpora(new Set(["c1"]));
+  searchGate.resolve();
+  await assert.rejects(inFlightDropped, (err) => err.status === 403);
+  assert.equal(abortedUpstream, true, "dropCorpora must abort in-flight searches for dropped corpus");
+
+  // c1 cache was evicted; c2 cache remained intact.
+  const beforeScopeCheck = searchCalls.length;
+  activeCorpora = ["c2"];
+  await explorer.page(new URLSearchParams({ q: "other_corpus" }));
+  assert.equal(searchCalls.length, beforeScopeCheck, "unrelated corpus search cache must survive dropCorpora");
+  activeCorpora = ["c1"];
+  await explorer.page(new URLSearchParams({ q: "cached" }));
+  assert.equal(searchCalls.length, beforeScopeCheck + 1, "dropped corpus search cache must be evicted");
+
+  // 7. Bounded LRU (MAX_SEARCH_CACHE): inserting MAX_SEARCH_CACHE + 1 entries evicts
+  //    the least recently used entry while preserving touched and newest entries.
+  explorer.dropCorpora(new Set(["c1", "c2"]));
+  searchCalls.length = 0;
+  for (let i = 0; i < MAX_SEARCH_CACHE; i++) {
+    await explorer.page(new URLSearchParams({ q: `lru_${i}` }));
+  }
+  assert.equal(searchCalls.length, MAX_SEARCH_CACHE);
+  // Touch lru_0 so lru_1 becomes the least recently used entry.
+  await explorer.page(new URLSearchParams({ q: "lru_0" }));
+  assert.equal(searchCalls.length, MAX_SEARCH_CACHE, "touching lru_0 hits cache");
+  // Insert one more entry to trigger eviction of lru_1.
+  await explorer.page(new URLSearchParams({ q: "lru_overflow" }));
+  assert.equal(searchCalls.length, MAX_SEARCH_CACHE + 1);
+  // lru_0 (touched) and lru_overflow (newest) stay cached; lru_1 was evicted.
+  await explorer.page(new URLSearchParams({ q: "lru_0" }));
+  await explorer.page(new URLSearchParams({ q: "lru_overflow" }));
+  assert.equal(searchCalls.length, MAX_SEARCH_CACHE + 1);
+  await explorer.page(new URLSearchParams({ q: "lru_1" }));
+  assert.equal(searchCalls.length, MAX_SEARCH_CACHE + 2, "least recently used search entry must be evicted");
 });
