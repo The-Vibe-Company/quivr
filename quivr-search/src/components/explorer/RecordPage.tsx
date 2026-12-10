@@ -20,6 +20,15 @@ import { loadRecord, peekRecord, peekVersion, rememberVersion } from "../../lib/
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
+import { highlightRange } from "../../lib/agent";
+
+/** A passage to mark in a Part's text, by Unicode code points, else by its words. */
+export interface RecordHighlight {
+  partKey?: string;
+  start?: number;
+  end?: number;
+  quote?: string;
+}
 
 const fullText = (version: VersionDetail) => {
   const { title, captions, texts } = textsOf(version);
@@ -36,11 +45,14 @@ export function RecordPage({
   expectedVersion,
   onBack,
   onUnauthorized,
+  highlight,
 }: {
   id: string;
   expectedVersion?: string;
   onBack: () => void;
   onUnauthorized: () => void;
+  /** A cited passage, marked and scrolled to once the text shows. */
+  highlight?: RecordHighlight;
 }) {
   const [detail, setDetail] = useState(() => peekRecord(id, expectedVersion));
   const [error, setError] = useState("");
@@ -66,9 +78,11 @@ export function RecordPage({
   const heading = useRef<HTMLHeadingElement>(null);
   // Focus moves to the document's title once it shows, for keyboard and screen readers.
   const loaded = !!detail;
+  // A cited passage takes the scroll instead of the title.
+  const marking = !!highlight;
   useEffect(() => {
-    if (loaded) heading.current?.focus();
-  }, [loaded]);
+    if (loaded) heading.current?.focus(marking ? { preventScroll: true } : undefined);
+  }, [loaded, marking]);
   // Another document starts with its source folded again.
   useEffect(() => {
     setRawOpen(false);
@@ -159,6 +173,17 @@ export function RecordPage({
     [version, previous],
   );
   const shownText = useMemo(() => (version ? textsOf(version) : null), [version]);
+  // The Part the cited passage is in: the one named, else the first that holds the quote.
+  const markedKey = useMemo(() => {
+    if (!highlight || !shownText) return undefined;
+    const named = shownText.texts.find((t) => t.key === highlight.partKey);
+    if (named && highlightRange(named.text, highlight)) return named.key;
+    return shownText.texts.find((t) => highlightRange(t.text, { quote: highlight.quote }))?.key;
+  }, [highlight, shownText]);
+  const article = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (markedKey) article.current?.querySelector("mark[data-citation]")?.scrollIntoView({ block: "center" });
+  }, [markedKey]);
   const imageMeta = useMemo(() => (version ? imageMetadataOf(version) : null), [version]);
   const imagePart = useMemo(() => (version ? imagePartOf(version) : undefined), [version]);
   const exifRows = useMemo(
@@ -238,7 +263,7 @@ export function RecordPage({
     !!bodyMetadata.length;
 
   return (
-    <article className="record-page" aria-labelledby="record-title">
+    <article ref={article} className="record-page" aria-labelledby="record-title">
       {back}
       <header className="record-head">
         <p className="row-meta">
@@ -292,11 +317,22 @@ export function RecordPage({
                   {c.text.trim()}
                 </p>
               ))}
-              {shownText?.texts.map((t) => (
-                <p key={t.key} className="reader-text" dir="auto">
-                  {t.text.trim()}
-                </p>
-              ))}
+              {shownText?.texts.map((t) => {
+                const range = t.key === markedKey && highlight ? highlightRange(t.text, highlight) : null;
+                return (
+                  <p key={t.key} className="reader-text" dir="auto">
+                    {range ? (
+                      <>
+                        {range[0]}
+                        <mark data-citation="">{range[1]}</mark>
+                        {range[2]}
+                      </>
+                    ) : (
+                      t.text.trim()
+                    )}
+                  </p>
+                );
+              })}
               {bodyMetadata.map((m) => (
                 <p key={m.key} className="reader-text" dir="auto">
                   {m.text.trim()}

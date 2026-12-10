@@ -37,6 +37,8 @@ import {
 } from "../../lib/explore";
 import { recentExplore } from "../../lib/recordCache";
 import type { SearchProfile } from "../../types";
+import type { AgentHandoff } from "../../lib/agent";
+import { AgentIcon } from "../RailIcons";
 import {
   formatImageTiming,
   searchImages,
@@ -140,6 +142,7 @@ export function ExplorerView({
   onState,
   notify,
   onUnauthorized,
+  onAskAgent,
 }: {
   /** The demo corpus, where an image imported goes. */
   corpus: string;
@@ -162,6 +165,8 @@ export function ExplorerView({
   onState: (params: string) => void;
   notify: (text: string) => void;
   onUnauthorized: () => void;
+  /** Hands the search and its filters to the Agent, when the facade serves it. */
+  onAskAgent?: (handoff: AgentHandoff) => void;
 }) {
   const [state, setState] = useState<ExplorerState>(() => readState(new URLSearchParams(initial)));
   const [searchReset, setSearchReset] = useState(0);
@@ -1103,6 +1108,30 @@ export function ExplorerView({
               clearImage={clearVisual}
               searchFile={image.searchFile}
             />
+            {onAskAgent && (
+              <button
+                type="button"
+                className="button explorer-import explorer-ask-agent"
+                onClick={() =>
+                  onAskAgent({
+                    query: state.q,
+                    corpora: allPicked ? [] : picked,
+                    modality: modality === "all" ? undefined : modality,
+                    predicates,
+                    explorerParams: writeState(state, defaultMode).toString(),
+                    labels: predicates.map((p) => {
+                      if (p.field === TIMELINE_FIELD && state.range) return `Période : ${rangeLabel(state.range)}`;
+                      const values = state.selection[p.field] || [];
+                      if (!p.any_of) return `${fieldLabel(p.field)} : ${rangeLabel({ from: String(values[0]), to: String(values[0]) })}`;
+                      return `${fieldLabel(p.field)} : ${p.any_of.map((v) => valueLabel(v, types.get(p.field), p.field)).join(", ")}`;
+                    }),
+                  })
+                }
+              >
+                <AgentIcon size={16} />
+                <span>Demander à l’agent</span>
+              </button>
+            )}
             {audioMode ? (
               <button type="button" className="button explorer-import" onClick={() => setImportingAudio(true)}>
                 <UploadSimple size={16} aria-hidden="true" />

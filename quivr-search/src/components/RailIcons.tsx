@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
  * news, radar-2, antenna, chart-dots-3, search, plus, sun, moon, calendar,
  * chevron-down, chevron-up, chevrons-right, external-link, check, eye,
  * eye-off, blockquote, brain, pencil, dots, trending-up, trending-down,
- * activity, checks, stack-2 et list-search.
+ * activity, checks, stack-2, list-search et sparkles.
  * Dessinées au trait, elles prennent la couleur du texte.
  */
 function Icon({ size = 22, children }: { size?: number; children: ReactNode }) {
@@ -32,6 +32,12 @@ export const FeedIcon = ({ size }: { size?: number }) => (
     <path d="M8 8l4 0" />
     <path d="M8 12l4 0" />
     <path d="M8 16l4 0" />
+  </Icon>
+);
+
+export const AgentIcon = ({ size }: { size?: number }) => (
+  <Icon size={size}>
+    <path d="M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z" />
   </Icon>
 );
 
