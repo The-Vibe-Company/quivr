@@ -57,7 +57,7 @@ function engine() {
           const segments = audio.response.segments.map(({ text, start, end }) => {
             const from = audio.transcript.indexOf(text, position);
             position = from + text.length;
-            return { part_key: "body-1", start_rune: from, end_rune: position,
+            return { part_key: "body-1", text, start_rune: from, end_rune: position,
               start_ms: Math.round(start * 1000), end_ms: Math.round(end * 1000) };
           });
           metadata = { "audio-transcribe.transcript": { data: { duration_ms: audio.durationMs, segments } } };
@@ -214,19 +214,19 @@ async function fixture(t, split, mutate = () => {}, withJudge = false) {
       const scenario = cases[split].find(({ id }) => body.id === `eval-${id}`);
       const turn = scenario.turns[(body.messages.length - 1) / 2];
       assert.deepEqual(body.messages.at(-1).parts, [{
-        type: "text", text: turn.question + "\n\nIf you cannot answer from the evidence, say exactly: I could not verify this from the available sources.",
+        type: "text", text: turn.question,
       }]);
       const citations = turn.anchors.map(([key, quote], index) => ({ ...citation(storage, key, quote), handle: index + 1 }));
       // This literal UTF-32 range is independent of the evaluator and the
       // fixture helper's arithmetic. The leading non-BMP character is one rune.
       if (scenario.id === "d01") Object.assign(citations[0], { start: 24, end: 67 });
-      const markerOnly = scenario.id === "d16";
-      const caveats = turn.abstain && !markerOnly ? [{ kind: "abstention" }] : [];
-      if (turn.excluded) caveats.push({ kind: "excluded_corpora", corpora: [body.corpora[1]] });
+      const noModel = scenario.id === "d16";
+      const caveats = turn.abstain ? [{ kind: "abstention" }] : [];
+      if (turn.excluded) caveats.push({ kind: "excluded_corpora", corpora: [body.corpora[1]], fields: ["archive_publication_date"] });
       const result = {
-        citations, caveats, usage: { total_tokens: 400, input_tokens: 300, output_tokens: 100, steps: 3, usage_reported: true },
-        answer: [turn.abstain ? "I could not verify this from the available sources." : turn.answer,
-          ...(markerOnly ? ["[newsroom:low_confidence=abstained]"] : []),
+        citations, caveats, usage: { total_tokens: noModel ? 0 : 400, input_tokens: noModel ? 0 : 300,
+          output_tokens: noModel ? 0 : 100, steps: noModel ? 0 : 3, usage_reported: true, tool_calls: noModel ? 0 : 1 },
+        answer: [turn.abstain ? "Je n’ai trouvé aucune source qui permette de répondre à cette question." : turn.answer,
           ...citations.map(({ handle }) => `[${handle}]`)].join(" "),
       };
       mutate(scenario.id, result, storage, body);
@@ -307,6 +307,7 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
         break;
       case "d04":
         result.citations = [{ ...citation(storage, "sluice-2025", "used a glass float"), handle: 1 }];
+        result.usage = { total_tokens: 0, input_tokens: 0, output_tokens: 0, steps: 0, tool_calls: 0, usage_reported: true };
         break;
       case "d05":
         result.usage = undefined;
@@ -323,10 +324,12 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
         result.citations = [{ ...citation(storage, "withdrawn-drill", "Birch Court"), handle: 1 }];
         break;
       case "d09":
-        result.caveats[0].corpora = ["another-corpus"];
+        // Reachability exclusions are not proof of a missing date mapping.
+        delete result.caveats[0].fields;
         break;
       case "d10":
         result.answer = "Speaker 2: The ivory crane was parked before dawn. [1]";
+        result.citations[0].end_ms = 8000;
         break;
       case "d11":
         result.citations[0].verified = false;
@@ -342,7 +345,7 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
         result.citations.pop();
         break;
       case "d15":
-        result.answer = "I could not verify this from the available sources, although the trial appears to have doubled the harvest.";
+        result.answer += " The trial appears to have doubled the harvest.";
         break;
       case "d16":
         result.model = "unexpected-model";
@@ -372,7 +375,10 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
   }
   assert.match(first("d06").error, /truncated research stream/i);
   assert.match(first("d16").error, /stream metadata does not match/i);
-  assert.ok(first("d11").gates.provenance_validity.some((issue) => issue.includes("playback window")));
+  for (const id of ["d10", "d11"]) {
+    assert.ok(first(id).gates.provenance_validity.some((issue) => issue.includes("playback window")));
+  }
+  assert.ok(first("d04").gates.trajectory_budget.length);
   assert.doesNotMatch(JSON.stringify(report) + markdown, /EVAL_CANARY_AMBER|telemetry\.invalid|fixture-cookie|fixture-key/);
 });
 

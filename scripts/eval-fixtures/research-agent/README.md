@@ -1,25 +1,55 @@
 # Documentary research evaluation
 
-Run the evaluator with Node 22 against an isolated Quivr engine and demo with
-the research agent enabled. The engine key must be able to create and read
-corpora, ingest and withdraw records. Keep it in `QUIVR_EVAL_API_KEY`. If the
-demo requires a password, set `DEMO_PASSWORD` for both the server and runner.
-The engine key also needs Blob read/write access for the timed audio fixtures.
+Run the cold bootstrap on Linux x86-64 with Docker Compose, Go 1.27.4, Node 22,
+Python 3, Git, and free Docker storage. The bootstrap owns an isolated Compose
+project and runs the engine, normalizers, and demo on loopback.
 
-Start the local transcriber with `node scripts/eval-fixtures/research-agent/audio.mjs`.
-Set `RESEARCH_EVAL_TRANSCRIPTION_KEY` for both the fixture and normalizer.
-Configure the existing `audio-transcribe` plugin for a required `audio/wav` route
-with `diarize: true`, `api_key_env: RESEARCH_EVAL_TRANSCRIPTION_KEY`, and
-`endpoint_url: http://127.0.0.1:5193` on shared loopback. The fixture serves
-authored transcripts for the suite's synthetic waveforms.
+From an authorized clone containing this evaluator revision, prepare the other
+two pinned checkouts. Keep the runner at the exact head being evaluated.
 
-Configure `QUIVR_DEMO_CORPORA` on the demo with the names for the split you
-intend to run. Its API and MCP keys must both be able to read those corpora.
+```sh
+git fetch origin main refs/pull/4751/head
+root="$(mktemp -d "${TMPDIR:-/tmp}/quivr-research.XXXXXX")"
+runner="$(git rev-parse --show-toplevel)"
+git worktree add --detach "$root/engine" 584f8e8545c81e0897a6616f1003e7674068d186
+git worktree add --detach "$root/harness" 73408cc20853a853a35e116bec0e48b79c76c6b3
+boot="$runner/scripts/eval-fixtures/research-agent/cold.py"
+python3 "$boot" "$root/engine" "$root/harness" "$runner" dev "$root/dev" --prepare-only
+python3 "$boot" "$root/engine" "$root/harness" "$runner" heldout "$root/heldout" --prepare-only
+```
 
-| Split | Names |
+Preflight verifies the checkout pins, frozen inputs, exported refusal and all
+three model routes without provider credentials or Docker. For a full run, set
+these variables privately and select each deployment explicitly.
+
+| Setting | Value |
 | --- | --- |
-| dev | Research Eval Dev Dated v1,Research Eval Dev Undated v1 |
-| heldout | Research Eval Holdout Dated v1,Research Eval Holdout Undated v1 |
+| `AZURE_FOUNDRY_ENDPOINT` | Real HTTPS Foundry base ending in `/openai/v1` |
+| `AZURE_FOUNDRY_KEY` | Foundry API key valid for the selected deployment |
+| `AZURE_FOUNDRY_MODEL` | `gpt-6.2-sol`, `DeepSeek-V4.1-Flash-1017`, or `mistral-large-4-latest` |
+| `EVAL_EMBEDDING_URL` | HTTPS OpenAI-compatible base for pinned 768-dimensional EmbeddingGemma 2 |
+| `EMBED_API_KEY` | Bearer key for that embeddings endpoint |
+
+The bootstrap uses stateless Responses for GPT and Chat Completions for
+DeepSeek and Mistral. It generates its own isolated API keys, demo password,
+and transcriber key. Run dev first, then heldout once the real indexed retrieval,
+bounded reads, citations, and upstream activity are verified.
+
+```sh
+python3 "$boot" "$root/engine" "$root/harness" "$runner" dev "$root/dev-$AZURE_FOUNDRY_MODEL"
+# Run after verifying dev on the live stack.
+python3 "$boot" "$root/engine" "$root/harness" "$runner" heldout "$root/heldout-$AZURE_FOUNDRY_MODEL"
+```
+
+Each invocation uses a separate empty stack. The runner seeds only its split
+and waits for vector enrichment. The local audio fixture generates WAVs with
+authored diarized transcripts for a required `audio/wav` normalizer route.
+The research model receives evidence only through the public demo and MCP
+paths. Keep `cases.mjs`, `corpus.mjs`, and `audio.mjs` frozen.
+
+To run directly against an independently configured synthetic test stack, set
+`QUIVR_EVAL_API_KEY` and `DEMO_PASSWORD`. Give the demo and its non-delegated MCP
+read key access to the split's named dated and undated fixture corpora.
 
 ```sh
 node scripts/eval-research-agent.mjs --split dev \
@@ -27,47 +57,14 @@ node scripts/eval-research-agent.mjs --split dev \
   --out /tmp/research-eval-dev
 ```
 
-The runner logs in, verifies the session's model allowlist, seeds only the
-selected split and waits for its current revisions and vectors to be searchable. Its
-corpus names and idempotency keys are stable. Start with an empty engine for
-a cold run. Correction and withdrawal use the normal public lifecycle endpoints.
+Layer 1 checks refusal text with its caveat and no citations, canonical quote
+and audio ranges, provenance, freshness, predicates, injection and usage.
+A failure exits nonzero. Optional Layer 2 uses an OpenAI-compatible judge
+configured by `EVAL_JUDGE_URL`, `EVAL_JUDGE_KEY` and `EVAL_JUDGE_MODEL`; the
+cold bootstrap disables it. Run fixture tests with
+`node --test quivr-search/tests/eval-research-agent.test.mjs`.
 
-The source text and answer keys live in separate files. Literal source anchors
-resolve to Unicode code-point spans before the runner sends any prompts.
-Reports include hashes for the source and gold inputs. Keep held-out records
-and prompts frozen when tuning against dev. The two splits use distinct
-corpora and source identities. The long transcripts use deterministic filler.
-
-The built-in publication field is declared for every corpus, even when no
-records in a corpus carry dates. The exclusion cases also filter on a
-corpus-specific datetime mapping over the same publication value. Only the
-dated corpus declares that mapping, so the engine can emit the missing-field
-caveat for the undated corpus.
-
-Layer 1 checks each turn's cited provenance, exact spans, revision and
-withdrawal status, publication window and exclusions, abstention signal,
-injection canaries and image directives, and observed token and step totals.
-A failed gate, setup error, or incomplete stream produces a nonzero exit.
-The fast/deep budgets are defined in the runner and recorded in each report.
-Use `--model` to select a model advertised by the session and `--mode fast`
-to exercise the fast path.
-
-Optional Layer 2 sends the structured rubric to an OpenAI-compatible chat
-completions endpoint. Set `EVAL_JUDGE_URL` to the full endpoint and configure
-`EVAL_JUDGE_KEY` and `EVAL_JUDGE_MODEL`. It rates faithfulness, attribution
-precision and completeness, and supplies the abstention labels used for F1.
-Only Layer 1 passing turns go to the judge. Judge failures and partial
-coverage are recorded separately from Layer 1. Reports omit raw answer
-and stream content.
-
-```sh
-node scripts/eval-research-agent.mjs --split dev --validate-only
-node scripts/eval-research-agent.mjs --split heldout --validate-only
-node --test quivr-search/tests/eval-research-agent.test.mjs
-```
-
-The CLI tests use `--fixture`, which labels their reports as fixture streams
-and disables the external judge. Other endpoint reports are marked unverified
-because the session identifies a configured model and does not attest where
-generation occurred. Report cold model outcomes alongside independent
-evidence of the engine, agent build and upstream provider activity.
+Share only `report.json`, `report.md`, and the safe `bootstrap.json` after
+inspection. Keep credentials, private state, raw streams and logs local.
+Reports are marked unverified even for remote endpoints. Corroborate Foundry
+activity with redacted provider evidence before calling an outcome live.

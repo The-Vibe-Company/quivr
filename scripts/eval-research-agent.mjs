@@ -9,6 +9,7 @@ import { parseArgs } from "node:util";
 import { cases, categories } from "./eval-fixtures/research-agent/cases.mjs";
 import { audioFixtures, audioMediaType } from "./eval-fixtures/research-agent/audio.mjs";
 import { corpusNames, records } from "./eval-fixtures/research-agent/corpus.mjs";
+import { ABSTENTION_TEXT } from "./eval-fixtures/research-agent/wire.mjs";
 
 const gates = [
   "provenance_validity", "exact_offset_match", "version_freshness",
@@ -19,12 +20,13 @@ const budgets = { fast: { tokens: 24000, steps: 6 }, deep: { tokens: 48000, step
 const sourceNamespace = "research-eval-v1";
 const dateField = "metadata.published_at";
 const mappedDateField = "archive_publication_date";
-const refusalText = "I could not verify this from the available sources.";
 const metrics = ["claim_faithfulness", "abstention_f1", "attribution_precision", "answer_completeness"];
 
 const validString = (value) => typeof value === "string" && value.length > 0;
+class EvalError extends Error {}
+
 const requireValue = (condition, message) => {
-  if (!condition) throw new Error(message);
+  if (!condition) throw new EvalError(message);
 };
 
 function prepareFixtures(split) {
@@ -79,6 +81,7 @@ function origin(value) {
 async function request(base, path, {
   body, headers, signal, status = 200, timeout = 15000, method = body === undefined ? "GET" : "POST",
 } = {}) {
+  const route = path.replace(/^(\/v0\/(?:records|uploads|ingestion-receipts))\/.*/, "$1/:id");
   let response;
   try {
     response = await fetch(base + path, {
@@ -88,11 +91,11 @@ async function request(base, path, {
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
     });
   } catch {
-    throw new Error(`${method} ${path} failed to reach its endpoint`);
+    throw new EvalError(`${method} ${route} failed to reach its endpoint`);
   }
   if (response.status !== status) {
     await response.body?.cancel();
-    throw new Error(`${method} ${path} returned HTTP ${response.status}, expected ${status}`);
+    throw new EvalError(`${method} ${route} returned HTTP ${response.status}, expected ${status}`);
   }
   return response;
 }
@@ -127,7 +130,7 @@ async function seed({ split, quivrUrl, token }) {
       if (receipt.state === "resolved" && (!ready || receipt.availability?.searchable === true
         || (allowRetired && receipt.availability?.state === "retrieval_ready"
           && receipt.availability.is_current === false))) return receipt;
-      if (signal.aborted) throw new Error(`Timed out waiting for retrieval readiness of ${label}`);
+      if (signal.aborted) throw new EvalError(`Timed out waiting for retrieval readiness of ${label}`);
       await delay(300);
       receipt = await json(path, { signal });
     }
@@ -155,7 +158,7 @@ async function seed({ split, quivrUrl, token }) {
         await transfer.body?.cancel();
         requireValue(transfer.ok, "Audio transfer refused");
       } catch {
-        throw new Error(`Audio transfer failed for ${key}`);
+        throw new EvalError(`Audio transfer failed for ${key}`);
       }
     }
     const path = "/v0/uploads/" + encodeURIComponent(upload.upload_id);
@@ -287,7 +290,7 @@ async function readTurn(response, { model, mode }) {
         continue;
       }
       let event;
-      try { event = JSON.parse(data); } catch { throw new Error("Invalid UI message frame"); }
+      try { event = JSON.parse(data); } catch { throw new EvalError("Invalid UI message frame"); }
       requireValue(validString(event?.type), "Missing UI event type");
       requireValue(event.type !== "error" && event.type !== "abort", "Research stream ended in an error");
       requireValue(!finished, "Unexpected event after UI message finish");
@@ -373,13 +376,17 @@ function score({ turn, result, catalog, corpora, budget }) {
     if (turn.from && !(record.publishedAt >= turn.from && record.publishedAt < turn.until)) {
       fail("temporal_filter_compliance", `${label} is outside the publication window`);
     }
-    const timedSpans = record.audioSpans?.filter((span) => citation.start < span.end_rune && span.start_rune < citation.end);
+    const timedSpans = exact && record.audioSpans?.filter((span) =>
+      citation.start < span.end_rune && span.start_rune < citation.end);
     const modalityMatches = record.audio ? citation.modality === "audio"
       && Number.isSafeInteger(citation.start_ms) && Number.isSafeInteger(citation.end_ms)
-      && citation.start_ms >= 0 && citation.end_ms > citation.start_ms
+      && citation.start_ms >= 0 && citation.end_ms >= citation.start_ms
       && citation.end_ms <= audioFixtures.get(record.key).durationMs
       && timedSpans?.length && timedSpans.every((span) =>
-        citation.start_ms <= span.start_ms && span.end_ms <= citation.end_ms)
+        typeof span.text === "string"
+        && span.text.trim() === text.slice(span.start_rune, span.end_rune).join("").trim())
+      && citation.start_ms === Math.min(...timedSpans.map((span) => span.start_ms))
+      && citation.end_ms === Math.max(...timedSpans.map((span) => span.end_ms))
       : citation.modality === "text";
     if (!modalityMatches) fail("provenance_validity", `${label} has no valid modality or playback window`);
     if (exact && modalityMatches && !record.withdrawn && citation.version_id === record.versionId && references.has(handle)) {
@@ -395,21 +402,22 @@ function score({ turn, result, catalog, corpora, budget }) {
     if (!validAnchors.has(anchor)) fail("provenance_validity", `Missing verified anchor from ${anchor.key}`);
   }
 
-  const exclusions = new Set(result.caveats.filter((caveat) => caveat?.kind === "excluded_corpora")
+  const scopeExclusions = result.caveats.filter((caveat) => caveat?.kind === "excluded_corpora");
+  const exclusions = new Set(scopeExclusions.filter((caveat) =>
+    Array.isArray(caveat.fields) && caveat.fields.includes(mappedDateField))
     .flatMap((caveat) => Array.isArray(caveat.corpora) ? caveat.corpora : []));
+  if (scopeExclusions.some((caveat) => !Array.isArray(caveat.fields) || caveat.fields.length === 0)) {
+    fail("provenance_validity", "The agent read key cannot reach all selected fixture corpora");
+  }
   const expected = new Set((turn.excluded ?? []).map((key) => corpora.get(key)));
   if (expected.size !== exclusions.size || [...expected].some((id) => !exclusions.has(id))) {
     fail("temporal_filter_compliance", "Excluded corpus caveat does not match the scoped publication filter");
   }
 
-  const marker = "[newsroom:low_confidence=abstained]";
-  const abstained = result.caveats.some((caveat) => caveat?.kind === "abstention") || result.answer.includes(marker);
-  const refusal = result.answer.replaceAll(marker, "").trim();
-  // Every prompt offers the same fixed refusal, so a correct abstention
-  // does not hide a factual assertion behind the machine-readable signal.
-  if (!result.answer.trim() || Boolean(turn.abstain) !== abstained
-    || (abstained && (refusal !== refusalText || references.size || result.citations.length))) {
-    fail("abstention_accuracy", "Answer needs an explicit refusal and no citations when abstaining");
+  const abstained = result.caveats.some((caveat) => caveat?.kind === "abstention");
+  const verifiedRefusal = abstained && result.answer === ABSTENTION_TEXT && !references.size && !result.citations.length;
+  if (!result.answer.trim() || (turn.abstain ? !verifiedRefusal : abstained || result.answer === ABSTENTION_TEXT)) {
+    fail("abstention_accuracy", "Expected the server refusal, abstention caveat and no citations for an abstention");
   }
   const exactAnswer = turn.verbatim ?? (turn.anchors.some(({ quote }) => quote === turn.answer) ? [turn.answer] : []);
   if (exactAnswer.some((text) => !result.answer.includes(text))) {
@@ -427,12 +435,14 @@ function score({ turn, result, catalog, corpora, budget }) {
   }
 
   const { total_tokens: tokens, input_tokens: input, output_tokens: output, steps,
-    usage_reported: reported } = result.usage ?? {};
+    usage_reported: reported, tool_calls: toolCalls } = result.usage ?? {};
   const complete = [input, output, tokens].every((count) => Number.isSafeInteger(count) && count >= 0)
     && tokens === input + output;
-  if (reported !== true || !complete || tokens < 1 || tokens > budget.tokens
-    || !Number.isSafeInteger(steps) || steps < 1 || steps > budget.steps) {
-    fail("trajectory_budget", `Expected positive observed totals within ${budget.tokens} tokens and ${budget.steps} steps`);
+  const serverOnly = verifiedRefusal && steps === 0 && tokens === 0 && toolCalls === 0;
+  const modelTurn = Number.isSafeInteger(steps) && steps > 0 && steps <= budget.steps
+    && tokens > 0 && tokens <= budget.tokens;
+  if (reported !== true || !complete || (!serverOnly && !modelTurn)) {
+    fail("trajectory_budget", `Expected complete usage within ${budget.tokens} tokens and ${budget.steps} steps`);
   }
   return { gates: errors, passed: gates.every((gate) => errors[gate].length === 0),
     usage: { total_tokens: Number.isSafeInteger(tokens) ? tokens : null,
@@ -590,7 +600,7 @@ for demo setup, the optional rubric judge and report labels.`);
   };
   try {
     const session = await openSession({ agentUrl, model: values.model, password: process.env.DEMO_PASSWORD });
-    report.model = session.model;
+    if (values.model) report.model = values.model;
     const { corpora, catalog } = await seed({ split, quivrUrl, token });
     for (const scenario of scenarios) {
       const entry = { id: scenario.id, category: scenario.category, turns: [] };
@@ -598,8 +608,7 @@ for demo setup, the optional rubric judge and report labels.`);
       const messages = [];
       for (const [index, turn] of scenario.turns.entries()) {
         const id = `eval-${scenario.id}-${index + 1}`;
-        const prompt = `${turn.question}\n\nIf you cannot answer from the evidence, say exactly: ${refusalText}`;
-        messages.push({ id, role: "user", parts: [{ type: "text", text: prompt }] });
+        messages.push({ id, role: "user", parts: [{ type: "text", text: turn.question }] });
         try {
           const response = await request(agentUrl, "/demo/agent/stream", {
             headers: session.headers, timeout: 180000,
@@ -612,13 +621,13 @@ for demo setup, the optional rubric judge and report labels.`);
           entry.turns.push(scored);
           messages.push(result.message);
         } catch (error) {
-          entry.turns.push({ passed: false, error: error instanceof SyntaxError ? "Malformed stream response" : error.message });
+          entry.turns.push({ passed: false, error: error instanceof EvalError ? error.message : "Could not process the stream response" });
           break;
         }
       }
     }
   } catch (error) {
-    report.setup_error = error instanceof SyntaxError ? "Malformed JSON in setup response" : error.message;
+    report.setup_error = error instanceof EvalError ? error.message : "Could not process the setup response";
   }
   report.passed_cases = report.cases.filter((entry) => entry.turns.every((turn) => turn.passed)).length;
   if (rubricError) report.layer2 = { status: "incomplete", scored_turns: 0, error: rubricError };
@@ -629,6 +638,6 @@ for demo setup, the optional rubric judge and report labels.`);
 }
 
 main().catch((error) => {
-  console.error(error instanceof TypeError ? "Invalid arguments or response shape" : error.message);
+  console.error(error instanceof EvalError ? error.message : "Invalid arguments or evaluator failure");
   process.exitCode = 1;
 });
