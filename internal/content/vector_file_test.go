@@ -59,6 +59,156 @@ func TestVectorFileIntegrityAndSparseRows(t *testing.T) {
 	}
 }
 
+func TestDecodeEmbeddingFileValidationContracts(t *testing.T) {
+	// 13 dims exercises both the 4-wide SWAR loop (3*4=12) and the odd scalar tail.
+	boundaryBits := []uint32{
+		0x00000000, // +0.0
+		0x80000000, // -0.0
+		0x00000001, // +SmallestNonzeroFloat32 (subnormal)
+		0x80000001, // -SmallestNonzeroFloat32 (subnormal)
+		0x007fffff, // +max subnormal
+		0x807fffff, // -max subnormal
+		0x00800000, // +min normal
+		0x80800000, // -min normal
+		0x7f7fffff, // +MaxFloat32 (adjacent to +Inf)
+		0xff7fffff, // -MaxFloat32 (adjacent to -Inf)
+		math.Float32bits(1.5),
+		math.Float32bits(-42.25),
+		0x7f7ffffe, // tail finite value
+	}
+	boundaryVec := make([]float32, len(boundaryBits))
+	for i, u := range boundaryBits {
+		boundaryVec[i] = math.Float32frombits(u)
+	}
+	zeroVec := make([]float32, len(boundaryBits))
+
+	f := EmbeddingFile{
+		Organization:   "org",
+		CorpusID:       "corpus",
+		VersionID:      "version",
+		SegmentationID: "cuts",
+		Recipe:         "recipe",
+		SpaceID:        "space",
+		Producer:       "plugin:p@1",
+		Dimensions:     len(boundaryBits),
+		RowCount:       3,
+		Presence:       []byte{0b101}, // row 0 and row 2 present, row 1 absent
+	}
+	raw, err := EncodeEmbeddingFile(f, [][]float32{boundaryVec, nil, zeroVec})
+	if err != nil {
+		t.Fatalf("encode finite boundary vectors: %v", err)
+	}
+	decoded, err := DecodeEmbeddingFile(f, raw)
+	if err != nil {
+		t.Fatalf("decode finite boundary vectors: %v", err)
+	}
+	if decoded[1] != nil {
+		t.Fatalf("absent row decoded as non-nil: %v", decoded[1])
+	}
+	for i, wantBits := range boundaryBits {
+		if gotBits := math.Float32bits(decoded[0][i]); gotBits != wantBits {
+			t.Fatalf("dim %d bits = 0x%08x, want 0x%08x", i, gotBits, wantBits)
+		}
+		if gotBits := math.Float32bits(decoded[2][i]); gotBits != 0 {
+			t.Fatalf("zero vector dim %d bits = 0x%08x, want 0", i, gotBits)
+		}
+	}
+	if _, err := embeddingFileMatrix(f, raw); err != nil {
+		t.Fatalf("embeddingFileMatrix rejected valid boundary file: %v", err)
+	}
+
+	// Non-finite values must be rejected in every SWAR lane and in the scalar tail
+	// by EncodeEmbeddingFile, DecodeEmbeddingFile, and embeddingFileMatrix.
+	matrixStart := len(raw) - f.RowCount*f.Dimensions*4
+	nonFinite := []struct {
+		name string
+		bits uint32
+	}{
+		{"+Inf", 0x7f800000},
+		{"-Inf", 0xff800000},
+		{"+qNaN", 0x7fc00000},
+		{"-qNaN", 0xffc00000},
+		{"+sNaN", 0x7f800001},
+		{"-sNaN", 0xff800001},
+		{"max-payload-NaN", 0xffffffff},
+	}
+	for _, pos := range []int{0, 1, 7, 12} {
+		for _, nf := range nonFinite {
+			badVec := slices.Clone(boundaryVec)
+			badVec[pos] = math.Float32frombits(nf.bits)
+			if _, err := EncodeEmbeddingFile(f, [][]float32{badVec, nil, zeroVec}); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("EncodeEmbeddingFile accepted %s at dim %d: %v", nf.name, pos, err)
+			}
+			corrupt := bytes.Clone(raw)
+			binary.LittleEndian.PutUint32(corrupt[matrixStart+pos*4:], nf.bits)
+			if _, err := DecodeEmbeddingFile(f, corrupt); !errors.Is(err, ErrArtifactCorrupt) {
+				t.Fatalf("DecodeEmbeddingFile accepted %s at dim %d: %v", nf.name, pos, err)
+			}
+			if _, err := embeddingFileMatrix(f, corrupt); !errors.Is(err, ErrArtifactCorrupt) {
+				t.Fatalf("embeddingFileMatrix accepted %s at dim %d: %v", nf.name, pos, err)
+			}
+		}
+	}
+
+	// Wide odd-dimension absent row (17 dims = 68 bytes) exercises the 32-byte,
+	// 8-byte, and 4-byte loops of isZeroBytes.
+	wide := f
+	wide.Dimensions = 17
+	wide.RowCount = 2
+	wide.Presence = []byte{0b01} // row 0 present, row 1 absent
+	wideRaw, err := EncodeEmbeddingFile(wide, [][]float32{make([]float32, 17), nil})
+	if err != nil {
+		t.Fatalf("encode wide sparse file: %v", err)
+	}
+	absentStart := len(wideRaw) - 17*4
+	for _, byteOff := range []int{0, 7, 31, 32, 63, 64, 67} {
+		corrupt := bytes.Clone(wideRaw)
+		corrupt[absentStart+byteOff] = 0x01
+		if _, err := DecodeEmbeddingFile(wide, corrupt); !errors.Is(err, ErrArtifactCorrupt) {
+			t.Fatalf("DecodeEmbeddingFile accepted non-zero absent byte at offset %d: %v", byteOff, err)
+		}
+		if _, err := embeddingFileMatrix(wide, corrupt); !errors.Is(err, ErrArtifactCorrupt) {
+			t.Fatalf("embeddingFileMatrix accepted non-zero absent byte at offset %d: %v", byteOff, err)
+		}
+	}
+
+	// Header JSON with non-zero ID or non-empty Blob, or descriptor field drift,
+	// must be rejected just as reflect.DeepEqual(header, fileHeader(f)) did.
+	rebuildHeader := func(h EmbeddingFile) []byte {
+		hb, err := json.Marshal(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]byte, 12+len(hb)+f.RowCount*f.Dimensions*4)
+		copy(out, vectorFileMagic)
+		binary.LittleEndian.PutUint32(out[8:], uint32(len(hb)))
+		copy(out[12:], hb)
+		copy(out[12+len(hb):], raw[matrixStart:])
+		return out
+	}
+	withID := fileHeader(f)
+	withID.ID = 9
+	withBlob := fileHeader(f)
+	withBlob.Blob = Blob{Key: "unexpected"}
+	for _, tc := range []struct {
+		name string
+		file EmbeddingFile
+		raw  []byte
+	}{
+		{"header carries ID", f, rebuildHeader(withID)},
+		{"header carries Blob", f, rebuildHeader(withBlob)},
+		{"corpus mismatch", func() EmbeddingFile { c := f; c.CorpusID = "other"; return c }(), raw},
+		{"recipe mismatch", func() EmbeddingFile { c := f; c.Recipe = "other"; return c }(), raw},
+		{"presence mismatch", func() EmbeddingFile { c := f; c.Presence = []byte{0b111}; return c }(), raw},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DecodeEmbeddingFile(tc.file, tc.raw); !errors.Is(err, ErrArtifactCorrupt) {
+				t.Fatalf("DecodeEmbeddingFile accepted %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
 // memoryEmbeddingFiles stores one embedding group the way the PostgreSQL
 // repository does: one descriptor whose ID survives updates, artifact rows
 // without their per-artifact Manifest, existing rows kept on conflict, and
@@ -334,5 +484,68 @@ func BenchmarkSaveEmbeddingGroup(b *testing.B) {
 				b.ReportMetric(float64(groupReads)/float64(b.N), "group-reads/op")
 			})
 		}
+	}
+}
+
+func BenchmarkDecodeEmbeddingFile(b *testing.B) {
+	cases := []struct {
+		name       string
+		rows       int
+		dimensions int
+		sparse     bool
+	}{
+		{name: "dense/rows=16/dim=768", rows: 16, dimensions: 768, sparse: false},
+		{name: "sparse/rows=16/dim=768", rows: 16, dimensions: 768, sparse: true},
+		{name: "dense/rows=64/dim=1024", rows: 64, dimensions: 1024, sparse: false},
+		{name: "sparse/rows=64/dim=1536", rows: 64, dimensions: 1536, sparse: true},
+	}
+	for _, tc := range cases {
+		f := EmbeddingFile{
+			Organization:   "org",
+			VersionID:      "version",
+			SegmentationID: "cuts",
+			SpaceID:        "space",
+			Producer:       "plugin:p@1",
+			Dimensions:     tc.dimensions,
+			RowCount:       tc.rows,
+			Presence:       make([]byte, (tc.rows+7)/8),
+		}
+		vectors := make([][]float32, tc.rows)
+		backing := make([]float32, tc.rows*tc.dimensions)
+		for i := range vectors {
+			if tc.sparse && i%4 == 1 {
+				continue
+			}
+			MarkPresent(f.Presence, i)
+			v := backing[i*tc.dimensions : (i+1)*tc.dimensions : (i+1)*tc.dimensions]
+			for j := range v {
+				v[j] = float32(i%97)*0.25 - float32(j%13)*0.125
+			}
+			vectors[i] = v
+		}
+		raw, err := EncodeEmbeddingFile(f, vectors)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run("decode/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for range b.N {
+				decoded, err := DecodeEmbeddingFile(f, raw)
+				if err != nil || len(decoded) != tc.rows {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("validate/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for range b.N {
+				matrix, err := embeddingFileMatrix(f, raw)
+				if err != nil || len(matrix) == 0 {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

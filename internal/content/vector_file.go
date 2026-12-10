@@ -12,7 +12,6 @@ import (
 	"io"
 	"math"
 	"math/bits"
-	"reflect"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -87,7 +86,157 @@ func Present(bitmap []byte, ordinal int) bool {
 }
 func MarkPresent(bitmap []byte, ordinal int) { bitmap[ordinal/8] |= 1 << uint(ordinal%8) }
 
+const (
+	vectorFileMagic = "QVEC\x00\x00\x00\x01"
+
+	// An IEEE 754 float32 is NaN or +/-Inf iff all 8 exponent bits (bits 30..23)
+	// are 1. Adding 1<<23 to (bits & 0x7f800000) carries into bit 31 iff all 8
+	// exponent bits are 1; bit 31 starts cleared, so two packed 32-bit lanes in
+	// a uint64 cannot carry across the lane boundary.
+	float32ExpMask    uint32 = 0x7f800000
+	float32ExpMask64  uint64 = 0x7f8000007f800000
+	float32ExpAdd64   uint64 = 0x0080000000800000
+	float32SignMask64 uint64 = 0x8000000080000000
+)
+
 func fileHeader(f EmbeddingFile) EmbeddingFile { f.ID = 0; f.Blob = Blob{}; return f }
+
+// sameFileHeader compares the immutable header fields of two EmbeddingFile
+// descriptors without reflection (every field except ID and Blob).
+func sameFileHeader(a, b EmbeddingFile) bool {
+	return a.Organization == b.Organization &&
+		a.CorpusID == b.CorpusID &&
+		a.VersionID == b.VersionID &&
+		a.SegmentationID == b.SegmentationID &&
+		a.Recipe == b.Recipe &&
+		a.SpaceID == b.SpaceID &&
+		a.Producer == b.Producer &&
+		a.Dimensions == b.Dimensions &&
+		a.RowCount == b.RowCount &&
+		(a.Presence == nil) == (b.Presence == nil) &&
+		bytes.Equal(a.Presence, b.Presence)
+}
+
+// isZeroBytes reports whether every byte in b is zero without allocating a
+// reference zero buffer.
+func isZeroBytes(b []byte) bool {
+	for len(b) >= 32 {
+		if binary.LittleEndian.Uint64(b[0:8])|
+			binary.LittleEndian.Uint64(b[8:16])|
+			binary.LittleEndian.Uint64(b[16:24])|
+			binary.LittleEndian.Uint64(b[24:32]) != 0 {
+			return false
+		}
+		b = b[32:]
+	}
+	for len(b) >= 8 {
+		if binary.LittleEndian.Uint64(b) != 0 {
+			return false
+		}
+		b = b[8:]
+	}
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// encodeVectorRow writes src as little-endian float32 into dst
+// (len(dst) == 4*len(src)) and reports whether every value is finite.
+func encodeVectorRow(dst []byte, src []float32) bool {
+	n := len(src)
+	if n == 0 {
+		return true
+	}
+	_ = dst[4*n-1]
+	var bad uint64
+	i := 0
+	for ; i+3 < n; i += 4 {
+		s := src[i : i+4]
+		w0 := uint64(math.Float32bits(s[0])) | uint64(math.Float32bits(s[1]))<<32
+		w1 := uint64(math.Float32bits(s[2])) | uint64(math.Float32bits(s[3]))<<32
+		bad |= ((w0 & float32ExpMask64) + float32ExpAdd64) |
+			((w1 & float32ExpMask64) + float32ExpAdd64)
+		b := dst[4*i : 4*i+16]
+		binary.LittleEndian.PutUint64(b[0:8], w0)
+		binary.LittleEndian.PutUint64(b[8:16], w1)
+	}
+	for ; i < n; i++ {
+		u := math.Float32bits(src[i])
+		if u&float32ExpMask == float32ExpMask {
+			return false
+		}
+		binary.LittleEndian.PutUint32(dst[4*i:], u)
+	}
+	return bad&float32SignMask64 == 0
+}
+
+// decodeVectorRow decodes little-endian float32 values from src into dst
+// (len(src) == 4*len(dst)) and reports whether every value is finite.
+func decodeVectorRow(dst []float32, src []byte) bool {
+	n := len(dst)
+	if n == 0 {
+		return true
+	}
+	_ = src[4*n-1]
+	var bad uint64
+	i := 0
+	for ; i+3 < n; i += 4 {
+		b := src[4*i : 4*i+16]
+		w0 := binary.LittleEndian.Uint64(b[0:8])
+		w1 := binary.LittleEndian.Uint64(b[8:16])
+		bad |= ((w0 & float32ExpMask64) + float32ExpAdd64) |
+			((w1 & float32ExpMask64) + float32ExpAdd64)
+		d := dst[i : i+4]
+		d[0] = math.Float32frombits(uint32(w0))
+		d[1] = math.Float32frombits(uint32(w0 >> 32))
+		d[2] = math.Float32frombits(uint32(w1))
+		d[3] = math.Float32frombits(uint32(w1 >> 32))
+	}
+	for ; i < n; i++ {
+		u := binary.LittleEndian.Uint32(src[4*i:])
+		if u&float32ExpMask == float32ExpMask {
+			return false
+		}
+		dst[i] = math.Float32frombits(u)
+	}
+	return bad&float32SignMask64 == 0
+}
+
+// validateVectorRow reports whether every little-endian float32 in src (whose
+// length is a multiple of 4) is finite.
+func validateVectorRow(src []byte) bool {
+	var bad uint64
+	for len(src) >= 32 {
+		w0 := binary.LittleEndian.Uint64(src[0:8])
+		w1 := binary.LittleEndian.Uint64(src[8:16])
+		w2 := binary.LittleEndian.Uint64(src[16:24])
+		w3 := binary.LittleEndian.Uint64(src[24:32])
+		bad |= ((w0 & float32ExpMask64) + float32ExpAdd64) |
+			((w1 & float32ExpMask64) + float32ExpAdd64) |
+			((w2 & float32ExpMask64) + float32ExpAdd64) |
+			((w3 & float32ExpMask64) + float32ExpAdd64)
+		src = src[32:]
+	}
+	for len(src) >= 8 {
+		w := binary.LittleEndian.Uint64(src)
+		bad |= (w & float32ExpMask64) + float32ExpAdd64
+		src = src[8:]
+	}
+	if bad&float32SignMask64 != 0 {
+		return false
+	}
+	for len(src) >= 4 {
+		u := binary.LittleEndian.Uint32(src)
+		if u&float32ExpMask == float32ExpMask {
+			return false
+		}
+		src = src[4:]
+	}
+	return true
+}
 func validFileShape(f EmbeddingFile) bool {
 	return f.Organization != "" && f.VersionID != "" && f.SegmentationID != "" && f.SpaceID != "" && f.Producer != "" && f.Dimensions > 0 && f.Dimensions <= MaxDimensions && f.RowCount > 0 && int64(f.RowCount) <= MaxVectorFileBytes/(int64(f.Dimensions)*4) && len(f.Presence) == (f.RowCount+7)/8 && (f.RowCount%8 == 0 || f.Presence[len(f.Presence)-1]>>uint(f.RowCount%8) == 0)
 }
@@ -107,7 +256,7 @@ func EncodeEmbeddingFile(f EmbeddingFile, vectors [][]float32) ([]byte, error) {
 		return nil, ErrInvalid
 	}
 	raw := make([]byte, int(size))
-	copy(raw, []byte("QVEC\x00\x00\x00\x01"))
+	copy(raw, vectorFileMagic)
 	binary.LittleEndian.PutUint32(raw[8:], uint32(len(header)))
 	copy(raw[12:], header)
 	offset := 12 + len(header)
@@ -117,7 +266,7 @@ func EncodeEmbeddingFile(f EmbeddingFile, vectors [][]float32) ([]byte, error) {
 				return nil, ErrInvalid
 			}
 			// Validate and write in place: no per-row buffer.
-			if !putVector(raw[offset:offset+4*f.Dimensions], v) {
+			if !encodeVectorRow(raw[offset:offset+4*f.Dimensions], v) {
 				return nil, ErrInvalid
 			}
 		} else if len(v) != 0 {
@@ -142,7 +291,7 @@ func embeddingFileMatrix(f EmbeddingFile, raw []byte) ([]byte, error) {
 // embeddingFileHeader verifies the file's framing and header and returns its
 // unverified row matrix.
 func embeddingFileHeader(f EmbeddingFile, raw []byte) ([]byte, error) {
-	if !validFileShape(f) || len(raw) < 12 || int64(len(raw)) > MaxVectorFileBytes || !bytes.Equal(raw[:8], []byte("QVEC\x00\x00\x00\x01")) {
+	if !validFileShape(f) || len(raw) < 12 || int64(len(raw)) > MaxVectorFileBytes || string(raw[:8]) != vectorFileMagic {
 		return nil, ErrArtifactCorrupt
 	}
 	n := int(binary.LittleEndian.Uint32(raw[8:]))
@@ -150,7 +299,7 @@ func embeddingFileHeader(f EmbeddingFile, raw []byte) ([]byte, error) {
 		return nil, ErrArtifactCorrupt
 	}
 	var header EmbeddingFile
-	if json.Unmarshal(raw[12:12+n], &header) != nil || !reflect.DeepEqual(header, fileHeader(f)) {
+	if json.Unmarshal(raw[12:12+n], &header) != nil || header.ID != 0 || header.Blob != (Blob{}) || !sameFileHeader(header, f) {
 		return nil, ErrArtifactCorrupt
 	}
 	return raw[12+n:], nil
@@ -161,12 +310,11 @@ func embeddingFileHeader(f EmbeddingFile, raw []byte) ([]byte, error) {
 // backing, so verification and decoding share one pass over the matrix.
 func validMatrixRows(f EmbeddingFile, matrix []byte, decoded [][]float32, backing []float32) bool {
 	width := 4 * f.Dimensions
-	zero := make([]byte, width)
 	next := 0
 	for i := range f.RowCount {
 		row := matrix[i*width : (i+1)*width]
 		if !Present(f.Presence, i) {
-			if !bytes.Equal(row, zero) {
+			if !isZeroBytes(row) {
 				return false
 			}
 			continue
@@ -174,17 +322,14 @@ func validMatrixRows(f EmbeddingFile, matrix []byte, decoded [][]float32, backin
 		if decoded != nil {
 			v := backing[next : next+f.Dimensions : next+f.Dimensions]
 			next += f.Dimensions
-			if !getVector(v, row) {
+			if !decodeVectorRow(v, row) {
 				return false
 			}
 			decoded[i] = v
 			continue
 		}
-		for offset := 0; offset < len(row); offset += 4 {
-			v := float64(math.Float32frombits(binary.LittleEndian.Uint32(row[offset:])))
-			if math.IsNaN(v) || math.IsInf(v, 0) {
-				return false
-			}
+		if !validateVectorRow(row) {
+			return false
 		}
 	}
 	return true
@@ -278,7 +423,7 @@ func (s Service) LoadEmbeddingData(ctx context.Context, artifacts []Embedding) (
 		if !ok {
 			group = &fileGroup{descriptor: f}
 			files[f.Blob.Key] = group
-		} else if group.descriptor.Blob != f.Blob || !reflect.DeepEqual(fileHeader(group.descriptor), fileHeader(f)) {
+		} else if group.descriptor.Blob != f.Blob || !sameFileHeader(group.descriptor, f) {
 			return nil, ErrArtifactCorrupt
 		}
 		group.indices = append(group.indices, i)
@@ -301,18 +446,20 @@ func (s Service) LoadEmbeddingData(ctx context.Context, artifacts []Embedding) (
 		if err != nil {
 			return err
 		}
-		for _, i := range group.indices {
+		backing := make([]float32, len(group.indices)*f.Dimensions)
+		for k, i := range group.indices {
 			e := artifacts[i]
 			if e.Ordinal < 0 || e.Ordinal >= f.RowCount || !Present(f.Presence, e.Ordinal) || e.Organization != f.Organization || e.VersionID != f.VersionID || e.SegmentationID != f.SegmentationID || e.SpaceID != f.SpaceID || e.Producer != f.Producer {
 				return ErrArtifactCorrupt
 			}
 			row := matrix[e.Ordinal*4*f.Dimensions : (e.Ordinal+1)*4*f.Dimensions]
-			vector, err := ReadVector(row)
+			vector := backing[k*f.Dimensions : (k+1)*f.Dimensions : (k+1)*f.Dimensions]
+			ok := decodeVectorRow(vector, row)
 			expected := e
 			expected.ID = ""
 			expected.Manifest = Blob{}
 			manifest := embeddingManifest(expected)
-			if err != nil || Hash(row) != e.Payload.SHA256 || e.ID != ids.id(manifest, row) {
+			if !ok || Hash(row) != e.Payload.SHA256 || e.ID != ids.id(manifest, row) {
 				return ErrArtifactCorrupt
 			}
 			result[i] = EmbeddingData{e, vector}
