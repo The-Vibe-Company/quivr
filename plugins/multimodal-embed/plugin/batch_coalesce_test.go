@@ -185,9 +185,20 @@ func closedLoop(t *testing.T, o coalesceOptions, workers, docsEach, passages int
 			go func() {
 				defer wg.Done()
 				rng := rand.New(rand.NewPCG(7, uint64(w)))
-				think := func() { time.Sleep(time.Duration(rng.IntN(80)) * time.Millisecond) }
-				think()
-				for range docsEach {
+				think := func(doc int) {
+					elapsed := time.Since(start)
+					// Give each arrival its own offset within a virtual millisecond.
+					// Batch windows and provider delays are whole milliseconds, so
+					// an arrival cannot race another document's window closing.
+					offset := time.Duration(doc*workers+w+1) * time.Nanosecond
+					delay := time.Duration(rng.IntN(80))*time.Millisecond + offset - elapsed%time.Millisecond
+					if delay <= 0 {
+						delay += time.Millisecond
+					}
+					time.Sleep(delay)
+				}
+				think(0)
+				for doc := range docsEach {
 					began := time.Now()
 					if _, err := rig.embed(t.Context(), "org", passages); err != nil {
 						t.Error(err)
@@ -196,7 +207,7 @@ func closedLoop(t *testing.T, o coalesceOptions, workers, docsEach, passages int
 					mu.Lock()
 					worst = max(worst, time.Since(began))
 					mu.Unlock()
-					think()
+					think(doc + 1)
 				}
 			}()
 		}
@@ -301,15 +312,14 @@ func TestDocumentBatchCoalescePolicies(t *testing.T) {
 				t.Logf("%-13s workers=%3d %-8s %v", model.name, workers, policy.name, results[policy.name])
 			}
 			legacy, hold, def := results["legacy"], results["hold-any"], results["default"]
-			// Where the default does not hold it runs legacy's algorithm; the
-			// tolerance only absorbs goroutine ordering within one virtual instant.
-			if def.docsPerSec < 0.95*legacy.docsPerSec {
-				t.Errorf("%s workers=%d: default %.1f docs/s loses to legacy %.1f", model.name, workers, def.docsPerSec, legacy.docsPerSec)
-			}
-			if float64(def.calls) > 1.10*float64(legacy.calls) {
-				t.Errorf("%s workers=%d: default made %d calls, legacy %d", model.name, workers, def.calls, legacy.calls)
-			}
-			if workers >= 64 {
+			if workers <= 32 {
+				// Up to two batches of outstanding passages, the default
+				// should flush on the same windows as legacy.
+				if def.calls != legacy.calls || def.elapsed != legacy.elapsed {
+					t.Errorf("%s workers=%d: default made %d calls in %v, want legacy's %d calls in %v",
+						model.name, workers, def.calls, def.elapsed, legacy.calls, legacy.elapsed)
+				}
+			} else {
 				if def.fill < 0.9 {
 					t.Errorf("%s workers=%d: default fill = %.0f%%, want >= 90%%", model.name, workers, def.fill*100)
 				}
