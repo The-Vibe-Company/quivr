@@ -748,50 +748,59 @@ func TestHotHydrateScalePerfCanonicalParity(t *testing.T) {
 		}
 	})
 
-	// D2. A compacted Version that kept its inline metadata stub hydrates from
-	// the stub: one lookup, no extensions blob read and no recheck, with the
-	// same hit as the canonical read of the full object. A stub-less one (D)
-	// still reads the object.
-	t.Run("compacted extensions_blob_id with an inline stub", func(t *testing.T) {
-		const object = `{"quivr.metadata":{"schema_version":"1","data":{"language":"fr","source_type":"rss"}},"example.editorial":{"data":{"headline":"Harbor"}}}`
-		extBlob, err := blobs.Put(ctx, org, []byte(object))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := pool.Exec(ctx, `INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length)
- VALUES($1,'ext-stub',$2,$3,$4)`, org, extBlob.Key, extBlob.SHA256, extBlob.Size); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := pool.Exec(ctx, `UPDATE record_versions SET extensions='{"quivr.metadata":{"schema_version":"1","data":{"language":"fr","source_type":"rss"}}}', extensions_blob_id='ext-stub'
- WHERE (organization,id)=($1,$2)`, org, mpVerID); err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			_, _ = pool.Exec(ctx, `UPDATE record_versions SET extensions='{"quivr.metadata":{"schema_version":"1","data":{"language":"en","source_type":"rss"}}}', extensions_blob_id=NULL
+	// D2. A compacted Version that kept an inline stub, or the marker for
+	// having no common metadata, hydrates without the object: one lookup, no
+	// blob read and no recheck, with the same hit as the canonical read of the
+	// full object. A stub-less one (D) still reads the object.
+	for i, tc := range []struct{ name, inline, object, metadata string }{
+		{"inline stub", `{"quivr.metadata":{"schema_version":"1","data":{"language":"fr","source_type":"rss"}}}`,
+			`{"quivr.metadata":{"schema_version":"1","data":{"language":"fr","source_type":"rss"}},"example.editorial":{"data":{"headline":"Harbor"}}}`,
+			`{"language":"fr","source_type":"rss"}`},
+		{"absence marker", `{"quivr.metadata":null}`, `{"example.editorial":{"data":{"headline":"Harbor"}}}`, ""},
+	} {
+		t.Run("compacted extensions_blob_id with an "+tc.name, func(t *testing.T) {
+			blobID := "ext-stub-" + strconv.Itoa(i)
+			extBlob, err := blobs.Put(ctx, org, []byte(tc.object))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length)
+ VALUES($1,$2,$3,$4,$5)`, org, blobID, extBlob.Key, extBlob.SHA256, extBlob.Size); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `UPDATE record_versions SET extensions=$3::jsonb, extensions_blob_id=$4
+ WHERE (organization,id)=($1,$2)`, org, mpVerID, tc.inline, blobID); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				_, _ = pool.Exec(ctx, `UPDATE record_versions SET extensions='{"quivr.metadata":{"schema_version":"1","data":{"language":"en","source_type":"rss"}}}', extensions_blob_id=NULL
  WHERE (organization,id)=($1,$2)`, org, mpVerID)
-		}()
-		canonicalStub, err := readService.Hydrate(readerCtx, scope, []content.Candidate{
-			{SegmentID: mpSegs[0].ID, VersionID: mpVerID, GenerationID: genID},
+			}()
+			canonicalStub, err := readService.Hydrate(readerCtx, scope, []content.Candidate{
+				{SegmentID: mpSegs[0].ID, VersionID: mpVerID, GenerationID: genID},
+			})
+			if err != nil || len(canonicalStub) != 1 {
+				t.Fatalf("canonical hydrate: %+v, err=%v", canonicalStub, err)
+			}
+			for _, display := range []*content.DisplayPayload{nil, {Compact: true, VersionID: mpVerID}} {
+				tracer.reset()
+				blobs.gets.Store(0)
+				hot, err := readService.Hydrate(readerCtx, scope, []content.Candidate{
+					{SegmentID: mpSegs[0].ID, VersionID: mpVerID, GenerationID: genID, Text: mpSegs[0].Text, DisplayPayload: display},
+				})
+				if err != nil {
+					t.Fatalf("hot hydrate: %v", err)
+				}
+				if !reflect.DeepEqual(hot, canonicalStub) || string(hot[0].CommonMetadata) != tc.metadata {
+					t.Fatalf("metadata parity mismatch (display %+v):\ngot:  %+v\nwant: %+v", display, hot, canonicalStub)
+				}
+				if tracer.lookups.Load() != 1 || tracer.rechecks.Load() != 0 || blobs.gets.Load() != 0 {
+					t.Fatalf("hydration (display %+v) did %d lookups, %d rechecks and %d blob GETs, want 1, 0 and 0",
+						display, tracer.lookups.Load(), tracer.rechecks.Load(), blobs.gets.Load())
+				}
+			}
 		})
-		if err != nil || len(canonicalStub) != 1 {
-			t.Fatalf("canonical hydrate beside a stub: %+v, err=%v", canonicalStub, err)
-		}
-		tracer.reset()
-		blobs.gets.Store(0)
-		hotStub, err := readService.Hydrate(readerCtx, scope, []content.Candidate{
-			{SegmentID: mpSegs[0].ID, VersionID: mpVerID, GenerationID: genID, Text: mpSegs[0].Text},
-		})
-		if err != nil {
-			t.Fatalf("hot hydrate beside a stub: %v", err)
-		}
-		if !reflect.DeepEqual(hotStub, canonicalStub) || string(hotStub[0].CommonMetadata) != `{"language":"fr","source_type":"rss"}` {
-			t.Fatalf("stub metadata parity mismatch:\ngot:  %+v\nwant: %+v", hotStub, canonicalStub)
-		}
-		if tracer.lookups.Load() != 1 || tracer.rechecks.Load() != 0 || blobs.gets.Load() != 0 {
-			t.Fatalf("hydration beside a stub did %d lookups, %d rechecks and %d blob GETs, want 1, 0 and 0",
-				tracer.lookups.Load(), tracer.rechecks.Load(), blobs.gets.Load())
-		}
-	})
+	}
 
 	// E. Serving fences: ACL, quarantined, baseline_ready enforced identically without DisplayPayload.
 	t.Run("fences without compactDisplayPayload", func(t *testing.T) {

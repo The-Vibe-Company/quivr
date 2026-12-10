@@ -18,7 +18,8 @@ const versionMetadataInlineBytes = 256
 
 // versionMetadataStubBytes bounds the inline copy of the common metadata that
 // an offloaded extensions object keeps (see versionMetadataStub).
-const versionMetadataStubBytes = 2048
+// It stays under the size at which PostgreSQL compresses a column value.
+const versionMetadataStubBytes = 1024
 
 // Extension namespaces the stub reads or must never hide.
 const (
@@ -92,15 +93,20 @@ func (f *versionMetadataField) offloaded(blob *content.Blob, canonical []byte, e
 // A stub also promises that the blob holds nothing else hydration reads, so
 // none is made when the object carries a transcript: audio hydration must keep
 // reading that blob. None is made over versionMetadataStubBytes either, which
-// leaves the column '{}'. canonical is compact JSON.
+// leaves the column '{}'. An object without common metadata gets the absence
+// marker {"quivr.metadata": null}: the key exists and its data is NULL, as a
+// read of the object finds none. canonical is compact JSON.
 func versionMetadataStub(canonical []byte) []byte {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(canonical, &fields) != nil {
 		return nil
 	}
 	node, ok := fields[commonMetadataNamespace]
-	if _, transcript := fields[transcriptNamespace]; !ok || transcript {
+	if _, transcript := fields[transcriptNamespace]; transcript {
 		return nil
+	}
+	if !ok {
+		node = json.RawMessage("null")
 	}
 	stub, err := json.Marshal(map[string]json.RawMessage{commonMetadataNamespace: node})
 	if err != nil || len(stub) > versionMetadataStubBytes {

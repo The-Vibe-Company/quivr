@@ -23,7 +23,7 @@ func TestVersionMetadataStub(t *testing.T) {
 		{"common metadata alone", `{` + metadata + `}`, `{` + metadata + `}`},
 		{"other extensions stay out", `{` + metadata + `,"example.editorial":{"data":{"headline":"Harbor"}}}`, `{` + metadata + `}`},
 		{"transcript keeps the object authoritative", `{` + metadata + `,"audio-transcribe.transcript":{"data":{}}}`, ""},
-		{"no common metadata", `{"example.editorial":{"data":{"headline":"Harbor"}}}`, ""},
+		{"no common metadata gets the absence marker", `{"example.editorial":{"data":{"headline":"Harbor"}}}`, `{"quivr.metadata":null}`},
 		{"stub at the bound", note(versionMetadataStubBytes - len(note(0))), note(versionMetadataStubBytes - len(note(0)))},
 		{"stub over the bound", note(versionMetadataStubBytes - len(note(0)) + 1), ""},
 		{"not an object", `[1]`, ""},
@@ -121,6 +121,7 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 		exec(`UPDATE record_versions SET extensions_blob_id=$3 WHERE organization=$1 AND id=$2`, org, id, "object-"+id)
 	}
 	legacy("legacy", `{`+metadata("fr")+`,`+filler+`}`)
+	legacy("legacy-plugin", `{"example.other":{"data":{"extra":"`+strings.Repeat("harbor ", 40)+`"}}}`)
 	legacy("legacy-transcript", `{`+metadata("fr")+`,"audio-transcribe.transcript":{"data":{}}}`)
 	legacy("legacy-malformed", `{"quivr.metadata":`)
 	legacy("legacy-unreadable", `{`+metadata("de")+`}`)
@@ -149,14 +150,16 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 	stub := func(language string) string {
 		return `{"quivr.metadata": {"data": {"language": "` + language + `"}, "schema_version": "1"}}`
 	}
+	const marker = `{"quivr.metadata": null}`
 	for _, tc := range []struct {
 		id, extensions string
 		offloaded      bool
 	}{
 		{"offloaded", stub("en"), true},
 		{"transcript", "{}", true},
-		{"no-metadata", "{}", true},
+		{"no-metadata", marker, true},
 		{"legacy", stub("fr"), true},
+		{"legacy-plugin", marker, true},
 		{"legacy-transcript", "{}", true},
 		{"legacy-malformed", "{}", true},
 		{"legacy-unreadable", "{}", true},
@@ -168,15 +171,17 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 	}
 
 	// The object, not the stub, is what a full Version read returns.
-	var key, other string
-	if err := pool.QueryRow(ctx, `SELECT b.object_key FROM record_versions v JOIN content_blobs b
- ON (b.organization,b.blob_id)=(v.organization,v.extensions_blob_id) WHERE v.organization=$1 AND v.id='offloaded'`, org).Scan(&key); err != nil {
-		t.Fatal(err)
+	objectKey := func(id string) (key string) {
+		t.Helper()
+		err := pool.QueryRow(ctx, `SELECT b.object_key FROM record_versions v JOIN content_blobs b
+ ON (b.organization,b.blob_id)=(v.organization,v.extensions_blob_id) WHERE v.organization=$1 AND v.id=$2`, org, id).Scan(&key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
 	}
-	if err := pool.QueryRow(ctx, `SELECT b.object_key FROM record_versions v JOIN content_blobs b
- ON (b.organization,b.blob_id)=(v.organization,v.extensions_blob_id) WHERE v.organization=$1 AND v.id='legacy'`, org).Scan(&other); err != nil {
-		t.Fatal(err)
-	}
+	key, other := objectKey("offloaded"), objectKey("legacy")
+	marked, markedLegacy := objectKey("no-metadata"), objectKey("legacy-plugin")
 	objects.mu.Lock()
 	full := strings.Contains(string(objects.data["/versions/"+key]), "ferry arrival") && strings.Contains(string(objects.data["/versions/"+other]), "ferry arrival")
 	objects.mu.Unlock()
@@ -189,7 +194,7 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 	tuples := func() (versions string) {
 		t.Helper()
 		err := pool.QueryRow(ctx, `SELECT string_agg(id||':'||xmin::text,',' ORDER BY id) FROM record_versions
- WHERE organization=$1 AND id IN ('offloaded','legacy')`, org).Scan(&versions)
+ WHERE organization=$1 AND id IN ('offloaded','legacy','no-metadata','legacy-plugin')`, org).Scan(&versions)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,8 +202,10 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 	}
 	before := tuples()
 	compact()
-	if blobs.count(key) != 0 || blobs.count(other) != 1 || before != tuples() {
-		// Only the repair pass read the earlier object, and only once.
-		t.Fatalf("a stubbed Version was reselected: reads %d and %d, tuples %s -> %s", blobs.count(key), blobs.count(other), before, tuples())
+	// Only the repair pass read an earlier object, and only once. The absence
+	// marker settles a Version without common metadata as a stub does.
+	reads := [4]int{blobs.count(key), blobs.count(other), blobs.count(marked), blobs.count(markedLegacy)}
+	if reads != [4]int{0, 1, 0, 1} || before != tuples() {
+		t.Fatalf("a stubbed Version was reselected: reads %v, tuples %s -> %s", reads, before, tuples())
 	}
 }

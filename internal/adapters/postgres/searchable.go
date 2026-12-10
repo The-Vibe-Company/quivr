@@ -987,10 +987,11 @@ func hydrateRowsSQL(leadHits string) string {
 }
 
 // Text ranges may have transcript timestamps even without an audio MIME
-// type or a playable Part. Compaction leaves no inline transcript marker.
+// type or a playable Part. A compacted Version without a stub may hold them;
+// one with a stub holds none.
 const hydrateExtensionsSQL = `NOT c.lead AND c.extensions_blob_id IS NOT NULL AND
  (c.needs_extensions_blob OR ` + hotHydrateAudioExtensionSQL + ` OR
-  (c.start_offset<c.end_offset AND c.derivation->>'region' IS NULL AND c.modality IN ('','text','audio')))`
+  (c.start_offset<c.end_offset AND NOT c.extensions_stub AND c.derivation->>'region' IS NULL AND c.modality IN ('','text','audio')))`
 
 var hydrateResultSQL = `SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.namespace,c.record_key,c.accepted_at,
  c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
