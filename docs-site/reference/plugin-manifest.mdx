@@ -144,6 +144,7 @@ Every field of `quivr-plugin.yaml`, the manifest a plugin ships. It is written i
 | --- | --- | --- | --- |
 | `run` | object | no | Language-neutral local development command (argv, no shell). |
 | `run.command` | array of string | yes | — |
+| `run.inherit_listener` | boolean | no | The local command accepts a bound TCP listener through QUIVR_PLUGIN_LISTEN_FD on Unix. |
 
 ## Other fields
 
