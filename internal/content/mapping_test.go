@@ -1,6 +1,8 @@
 package content_test
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -100,5 +102,106 @@ func TestItemTextSelectors(t *testing.T) {
 	fields[1].PartKeyPrefix = "missing"
 	if content.ItemText(v, fields)["body"] != "" {
 		t.Fatal("Part prefix ignored")
+	}
+}
+
+// Pointer resolution must match the canonical JSON source view exactly:
+// typed Go values, nil sections, whole-section pointers, escaped tokens and
+// invalid UTF-8 resolve to what a JSON round trip of the Version would yield.
+func TestMappingResolvesCanonicalSourceView(t *testing.T) {
+	v, seg := mappedVersion()
+	v.Manifest.Parts = append(v.Manifest.Parts,
+		content.Part{Key: "body-2", Role: "body", Content: content.Text{Kind: "text", Text: "Third."}},
+		content.Part{Key: "note", Role: "note", Content: content.Text{Kind: "text", Text: "bad\xffbyte"}},
+	)
+	v.Extensions["example.typed"] = content.Extension{SchemaVersion: "2", Data: map[string]any{
+		"labels": []string{"x", "y"},
+		"nested": map[string]string{"k": "nested value"},
+		"count":  7,
+		"empty":  []any{},
+		"none":   []any(nil),
+	}}
+	v.Extensions["example.nil"] = content.Extension{SchemaVersion: "3"}
+	v.Provenance["people"] = []map[string]any{{"name": []string{"ada", "alan"}}, {"name": "grace"}, {"other": 1}}
+	fields := []corpus.Field{
+		search("labels", "/extensions/example.typed/data/labels", "string_array"),
+		search("nested", "/extensions/example.typed/data/nested/k", "string"),
+		search("count", "/extensions/example.typed/data/count", "string"),
+		search("empty", "/extensions/example.typed/data/empty", "string_array"),
+		search("none", "/extensions/example.typed/data/none", "string_array"),
+		search("nil-data", "/extensions/example.nil/data/x", "string"),
+		search("schema", "/extensions/example.typed/schema_version", "string"),
+		search("whole-ext", "/extensions/example.typed", "string"),
+		search("missing-ext", "/extensions/absent/data/x", "string"),
+		search("kind", "/manifest/kind", "string"),
+		search("part-text", "/manifest/parts/2/content/text", "string"),
+		search("bad-index", "/manifest/parts/02/content/text", "string"),
+		search("invalid-utf8", "/manifest/parts/3/content/text", "string"),
+		search("unknown-root", "/elsewhere/x", "string"),
+		search("bad-pointer", "provenance/a~1b", "string"),
+		{Name: "people", SourcePointer: "/provenance/people", ValuePointer: "/name", Type: "string_array", Roles: []string{"search"}},
+		{Name: "bodies", PartRole: "body", Type: "string_array", Roles: []string{"search"}},
+		{Name: "prefixed", PartRole: "body", PartKeyPrefix: "body-", Type: "string", Roles: []string{"search"}},
+		{Name: "notes", PartRole: "note", Type: "string", Roles: []string{"search"}},
+		{Name: "no-role", PartRole: "absent", Type: "string", Roles: []string{"search"}},
+	}
+	texts, skipped := content.ProjectionText(v, seg, fields)
+	wantBody := "First.\n\nx\ny\n\nnested value\n\n2\n\nmanifest\n\nThird.\n\nbad\ufffdbyte\n\nada\nalan\ngrace\n\nFirst. Second.\nThird.\n\nThird.\n\nbad\ufffdbyte"
+	if skipped != 10 || texts[0].Title != "Plain title" || texts[0].Body != wantBody || texts[1].Body != "Second." {
+		t.Fatalf("projection = %q %d", texts, skipped)
+	}
+	got := content.ItemText(v, fields)
+	want := map[string]string{
+		"title": "Plain title", "body": "First. Second.\n\nThird.", "labels": "x\ny", "nested": "nested value",
+		"schema": "2", "kind": "manifest", "part-text": "Third.", "invalid-utf8": "bad\ufffdbyte",
+		"people": "ada\nalan\ngrace", "bodies": "First. Second.\nThird.", "prefixed": "Third.", "notes": "bad\ufffdbyte",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("item text = %q", got)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Fatalf("item text %q = %q; want %q (all %q)", k, got[k], w, got)
+		}
+	}
+}
+
+func benchVersion() (content.Version, content.Segmentation, []corpus.Field) {
+	parts := []content.Part{{Key: "title", Role: "title", Content: content.Text{Kind: "text", Text: "Quarterly weather review"}}}
+	seg := content.Segmentation{ID: "s1", VersionID: "v1"}
+	body := strings.Repeat("Rain fell across the northern valleys while the coast stayed dry. ", 16)
+	for i := 0; i < 24; i++ {
+		key := "body-" + strconv.Itoa(i)
+		parts = append(parts, content.Part{Key: key, Role: "body", Content: content.Text{Kind: "text", Text: body}})
+		seg.Segments = append(seg.Segments, content.Segment{ID: "p" + strconv.Itoa(i), PartKey: key, Text: body, Title: "Quarterly weather review", Derivation: content.SegmentDerivation{Ordinal: i}})
+	}
+	v := content.Version{ID: "v1", Manifest: content.Manifest{Kind: "manifest", Parts: parts}, Extensions: content.Extensions{
+		"quivr.metadata":    {SchemaVersion: "1", Data: map[string]any{"language": "en", "source_type": "report", "tags": []any{"weather", "science"}, "author": []any{"Ada"}, "published_at": "2026-10-01T14:30:00Z"}},
+		"example.editorial": {SchemaVersion: "1", Data: map[string]any{"headline": "Structured headline", "summary": "Structured summary", "subjects": []any{"alpha", "beta"}, "score": 3.5}},
+	}, Provenance: map[string]any{"desk": "science", "urgency": 2.0, "people": []any{map[string]any{"name": "Ada"}, map[string]any{"name": "Alan"}}}}
+	fields := []corpus.Field{
+		search("title", "/extensions/example.editorial/data/headline", "string"),
+		search("summary", "/extensions/example.editorial/data/summary", "string"),
+		search("subjects", "/extensions/example.editorial/data/subjects", "string_array"),
+		{Name: "people", SourcePointer: "/provenance/people", ValuePointer: "/name", Type: "string_array", Roles: []string{"search"}},
+		{Name: "score", SourcePointer: "/extensions/example.editorial/data/score", Type: "number", Roles: []string{"filter"}},
+		{Name: "desk", SourcePointer: "/provenance/desk", Type: "string", Roles: []string{"filter", "search"}},
+	}
+	return v, seg, fields
+}
+
+func BenchmarkProjectionText(b *testing.B) {
+	v, seg, fields := benchVersion()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		content.ProjectionText(v, seg, fields)
+	}
+}
+
+func BenchmarkItemText(b *testing.B) {
+	v, _, fields := benchVersion()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		content.ItemText(v, fields)
 	}
 }

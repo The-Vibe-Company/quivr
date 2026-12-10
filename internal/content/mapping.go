@@ -1,7 +1,6 @@
 package content
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -11,8 +10,9 @@ import (
 type SegmentText struct{ Title, Body string }
 
 // ProjectionText derives each segment's projected text from the Version's
-// canonical source view and a generation's pinned retrieval fields. Without
-// search mappings it is exactly the segment title and canonical segment text.
+// canonical source view (see sourceResolver) and a generation's pinned
+// retrieval fields. Without search mappings it is exactly the segment title
+// and canonical segment text.
 //
 // A search field named corpus.TitleField replaces the projected title. Every
 // other search field is placed once per Version, after the canonical text of
@@ -28,13 +28,13 @@ func ProjectionText(v Version, seg Segmentation, fields []corpus.Field) ([]Segme
 	if len(fields) == 0 || len(out) == 0 {
 		return out, 0
 	}
-	view := sourceView(v)
+	r := sourceResolver{v: &v}
 	skipped, title, extra := 0, "", []string{}
 	for _, f := range fields {
 		if !f.Searchable() {
 			continue
 		}
-		text, ok := fieldText(view, f)
+		text, ok := fieldText(&r, f)
 		if !ok {
 			skipped++
 			continue
@@ -62,48 +62,86 @@ func ProjectionText(v Version, seg Segmentation, fields []corpus.Field) ([]Segme
 	return out, skipped
 }
 
-// sourceView is the canonical source representation mapping pointers address.
-func sourceView(v Version) any {
-	b, _ := json.Marshal(struct {
-		Manifest   Manifest       `json:"manifest"`
-		Extensions Extensions     `json:"extensions"`
-		Provenance map[string]any `json:"provenance"`
-	}{v.Manifest, v.Extensions, v.Provenance})
-	var view any
-	_ = json.Unmarshal(b, &view)
-	return view
+// sourceResolver resolves mapping pointers against the canonical source view
+// of a Version: the JSON object {"manifest", "extensions", "provenance"} as
+// json.Unmarshal would decode it. It never materializes that whole view. A
+// /provenance pointer walks Provenance directly, an /extensions/<ns>/data
+// pointer walks that namespace's Data directly, and only a pointer that
+// addresses the Manifest or another part of Extensions encodes that one
+// section, once per resolver. Values are normalized to their JSON-decoded form
+// only where they are not already in it, so results match the canonical view.
+type sourceResolver struct {
+	v                       *Version
+	manifest, extensions    any
+	manifestOK, extensionOK bool
+	manifestDone, extDone   bool
 }
 
-func fieldValue(view any, f corpus.Field) (any, bool) {
-	var node any
-	var ok bool
-	if f.PartRole != "" {
-		parts, found := pointerValue(view, "/manifest/parts")
-		if !found {
-			return "", false
-		}
-		items, _ := parts.([]any)
-		var values []any
-		for _, item := range items {
-			part, _ := item.(map[string]any)
-			key, _ := part["key"].(string)
-			if part["role"] == f.PartRole && strings.HasPrefix(key, f.PartKeyPrefix) {
-				c, _ := part["content"].(map[string]any)
-				if text, yes := c["text"].(string); yes && text != "" {
-					values = append(values, text)
-				}
+func (r *sourceResolver) resolve(pointer string) (any, bool) {
+	tokens, ok := corpus.PointerTokens(pointer)
+	if !ok {
+		return nil, false
+	}
+	switch tokens[0] {
+	case "provenance":
+		return pointerValue(r.v.Provenance, tokens[1:])
+	case "extensions":
+		if len(tokens) >= 3 && tokens[2] == "data" && exactKey(tokens[1]) {
+			ext, found := r.v.Extensions[tokens[1]]
+			if !found {
+				return nil, false
 			}
+			return pointerValue(ext.Data, tokens[3:])
 		}
+		if !r.extDone {
+			r.extensions, r.extensionOK = jsonView(r.v.Extensions)
+			r.extDone = true
+		}
+		if !r.extensionOK {
+			return nil, false
+		}
+		return pointerValue(r.extensions, tokens[1:])
+	case "manifest":
+		if !r.manifestDone {
+			r.manifest, r.manifestOK = jsonView(r.v.Manifest)
+			r.manifestDone = true
+		}
+		if !r.manifestOK {
+			return nil, false
+		}
+		return pointerValue(r.manifest, tokens[1:])
+	}
+	return nil, false
+}
+
+// partTexts is the non-empty canonical text of the Manifest Parts a
+// PartRole field selects, read from the Parts without encoding the Manifest.
+func (r *sourceResolver) partTexts(f corpus.Field) []string {
+	var values []string
+	for _, p := range r.v.Manifest.Parts {
+		if jsonString(p.Role) != f.PartRole || !strings.HasPrefix(jsonString(p.Key), f.PartKeyPrefix) {
+			continue
+		}
+		if text := jsonString(p.Content.Text); text != "" {
+			values = append(values, text)
+		}
+	}
+	return values
+}
+
+func fieldValue(r *sourceResolver, f corpus.Field) (any, bool) {
+	if f.PartRole != "" {
+		texts := r.partTexts(f)
 		if f.Type == "string_array" {
+			var values []any
+			for _, text := range texts {
+				values = append(values, text)
+			}
 			return values, len(values) > 0
 		}
-		texts := make([]string, len(values))
-		for i, value := range values {
-			texts[i] = value.(string)
-		}
-		return strings.Join(texts, "\n\n"), len(values) > 0
+		return strings.Join(texts, "\n\n"), len(texts) > 0
 	}
-	node, ok = pointerValue(view, f.SourcePointer)
+	node, ok := r.resolve(f.SourcePointer)
 	if !ok {
 		return "", false
 	}
@@ -112,9 +150,13 @@ func fieldValue(view any, f corpus.Field) (any, bool) {
 		if !yes {
 			return "", false
 		}
+		tokens, valid := corpus.PointerTokens(f.ValuePointer)
 		var values []any
 		for _, item := range items {
-			selected, found := pointerValue(item, f.ValuePointer)
+			if !valid {
+				break
+			}
+			selected, found := pointerValue(item, tokens)
 			if !found {
 				continue
 			}
@@ -130,8 +172,8 @@ func fieldValue(view any, f corpus.Field) (any, bool) {
 	return node, true
 }
 
-func fieldText(view any, f corpus.Field) (string, bool) {
-	node, ok := fieldValue(view, f)
+func fieldText(r *sourceResolver, f corpus.Field) (string, bool) {
+	node, ok := fieldValue(r, f)
 	if !ok {
 		return "", false
 	}
@@ -186,9 +228,9 @@ func ItemFields(fields []corpus.Field) []corpus.Field {
 // ItemText is each logical field's text, indexed once for a Version. Its values never come from embedding/model text.
 func ItemText(v Version, fields []corpus.Field) map[string]string {
 	out := map[string]string{}
-	view := sourceView(v)
+	r := sourceResolver{v: &v}
 	for _, f := range ItemFields(fields) {
-		if text, ok := fieldText(view, f); ok {
+		if text, ok := fieldText(&r, f); ok {
 			out[f.Name] = text
 		}
 	}
