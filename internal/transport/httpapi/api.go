@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -243,11 +245,17 @@ func requestScope(ctx context.Context) corpus.Scope {
 // Connector API authentication belongs to the declared plugin route. Malformed
 // addresses in this namespace retain their public 404 before authentication.
 func isConnectorAPIPath(path string) bool {
-	if !strings.HasPrefix(path, "/v0/connectors/") {
+	const prefix = "/v0/connectors/"
+	if !strings.HasPrefix(path, prefix) {
 		return false
 	}
-	parts := strings.SplitN(strings.TrimPrefix(path, "/v0/connectors/"), "/", 3)
-	return len(parts) >= 2 && parts[1] == "api"
+	rest := path[len(prefix):]
+	i := strings.IndexByte(rest, '/')
+	if i < 0 {
+		return false
+	}
+	after := rest[i+1:]
+	return after == "api" || strings.HasPrefix(after, "api/")
 }
 
 func (a *API) create(w http.ResponseWriter, r *http.Request, s corpus.Scope) {
@@ -290,20 +298,214 @@ type cursor struct {
 	Scope string `json:"scope"`
 }
 
-func scopeDigest(s corpus.Scope) string {
-	s.ActorID = "" // Audit attribution does not change permissions or pagination.
-	s.VisibilityMode = ""
-	s.Actions = append([]string{}, s.Actions...)
-	s.Corpora = append([]string{}, s.Corpora...)
-	sort.Strings(s.Actions)
-	sort.Strings(s.Corpora)
-	b, _ := json.Marshal(s)
-	if s.Principals != nil {
-		principals, _ := json.Marshal(s.Principals)
-		b = append(b, principals...)
+const scopeHexDigits = "0123456789abcdef"
+
+// invalidUTF8JSON caches the exact replacement bytes json.Marshal emits for an
+// invalid UTF-8 byte (raw U+FFFD under Go 1.27 jsonv2, or `\ufffd` under
+// legacy encoding/json) so scopeDigest stays byte-identical to json.Marshal.
+var invalidUTF8JSON = func() string {
+	b, _ := json.Marshal("\x80")
+	return string(b[1 : len(b)-1])
+}()
+
+// scopeHasher streams canonical JSON bytes into SHA-256 without allocating an
+// intermediate serialized slice. Scopes fitting in the stack buffer hash via
+// sha256.Sum256 with zero hash-state heap allocations; larger scopes spill
+// incrementally into a lazily initialized sha256.New() stream.
+type scopeHasher struct {
+	h     hash.Hash
+	spill []byte
+	n     int
+	buf   [512]byte
+}
+
+func (w *scopeHasher) flush() {
+	if w.n == 0 {
+		return
 	}
-	h := sha256.Sum256(b)
-	return base64.RawURLEncoding.EncodeToString(h[:])
+	if w.h == nil {
+		w.h = sha256.New()
+		w.spill = make([]byte, len(w.buf))
+	}
+	copy(w.spill, w.buf[:w.n])
+	_, _ = w.h.Write(w.spill[:w.n])
+	w.n = 0
+}
+
+func (w *scopeHasher) writeByte(b byte) {
+	if w.n == len(w.buf) {
+		w.flush()
+	}
+	w.buf[w.n] = b
+	w.n++
+}
+
+func (w *scopeHasher) writeTwo(a, b byte) {
+	if w.n+2 <= len(w.buf) {
+		w.buf[w.n] = a
+		w.buf[w.n+1] = b
+		w.n += 2
+		return
+	}
+	w.writeByte(a)
+	w.writeByte(b)
+}
+
+func (w *scopeHasher) writeUnicodeEscape(b byte) {
+	if w.n+6 <= len(w.buf) {
+		w.buf[w.n] = '\\'
+		w.buf[w.n+1] = 'u'
+		w.buf[w.n+2] = '0'
+		w.buf[w.n+3] = '0'
+		w.buf[w.n+4] = scopeHexDigits[b>>4]
+		w.buf[w.n+5] = scopeHexDigits[b&0xF]
+		w.n += 6
+		return
+	}
+	w.writeString(`\u00`)
+	w.writeTwo(scopeHexDigits[b>>4], scopeHexDigits[b&0xF])
+}
+
+func (w *scopeHasher) writeString(s string) {
+	if w.n+len(s) <= len(w.buf) {
+		w.n += copy(w.buf[w.n:], s)
+		return
+	}
+	for len(s) > 0 {
+		if w.n == len(w.buf) {
+			w.flush()
+		}
+		copied := copy(w.buf[w.n:], s)
+		w.n += copied
+		s = s[copied:]
+	}
+}
+
+// writeJSONString emits the exact bytes encoding/json.Marshal writes for s
+// (with default HTML escaping for <, >, &, control characters, U+2028/U+2029,
+// and invalid UTF-8 replacement as \ufffd).
+func (w *scopeHasher) writeJSONString(s string) {
+	w.writeByte('"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				w.writeString(s[start:i])
+			}
+			switch b {
+			case '\\', '"':
+				w.writeTwo('\\', b)
+			case '\b':
+				w.writeTwo('\\', 'b')
+			case '\f':
+				w.writeTwo('\\', 'f')
+			case '\n':
+				w.writeTwo('\\', 'n')
+			case '\r':
+				w.writeTwo('\\', 'r')
+			case '\t':
+				w.writeTwo('\\', 't')
+			default:
+				w.writeUnicodeEscape(b)
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				w.writeString(s[start:i])
+			}
+			w.writeString(invalidUTF8JSON)
+			i++
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				w.writeString(s[start:i])
+			}
+			if c == '\u2028' {
+				w.writeString(`\u2028`)
+			} else {
+				w.writeString(`\u2029`)
+			}
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		w.writeString(s[start:])
+	}
+	w.writeByte('"')
+}
+
+func (w *scopeHasher) writeJSONStringArray(items []string) {
+	w.writeByte('[')
+	for i, item := range items {
+		if i > 0 {
+			w.writeByte(',')
+		}
+		w.writeJSONString(item)
+	}
+	w.writeByte(']')
+}
+
+func (w *scopeHasher) writeSortedJSONStringArray(items []string) {
+	if len(items) <= 1 || slices.IsSorted(items) {
+		w.writeJSONStringArray(items)
+		return
+	}
+	var stack [16]string
+	var ordered []string
+	if len(items) <= len(stack) {
+		ordered = stack[:len(items)]
+	} else {
+		ordered = make([]string, len(items))
+	}
+	copy(ordered, items)
+	slices.Sort(ordered)
+	w.writeJSONStringArray(ordered)
+}
+
+func (w *scopeHasher) encodeSum() string {
+	var enc [43]byte
+	if w.h == nil {
+		sum := sha256.Sum256(w.buf[:w.n])
+		base64.RawURLEncoding.Encode(enc[:], sum[:])
+		return string(enc[:])
+	}
+	w.flush()
+	sum := w.h.Sum(w.spill[:0])
+	base64.RawURLEncoding.Encode(enc[:], sum)
+	return string(enc[:])
+}
+
+// scopeDigest hashes the authorization scope into a base64url SHA-256 token
+// bound into signed page cursors. The byte stream matches json.Marshal(s) with
+// ActorID and VisibilityMode cleared, sorted non-nil Actions and Corpora, plus
+// json.Marshal(s.Principals) when non-nil, preserving cursor compatibility
+// across rolling upgrades.
+func scopeDigest(s corpus.Scope) string {
+	var w scopeHasher
+	w.writeString(`{"organization":`)
+	w.writeJSONString(s.Organization)
+	w.writeString(`,"actions":`)
+	w.writeSortedJSONStringArray(s.Actions)
+	w.writeString(`,"corpora":`)
+	w.writeSortedJSONStringArray(s.Corpora)
+	w.writeByte('}')
+	if s.Principals != nil {
+		w.writeJSONStringArray(s.Principals)
+	}
+	return w.encodeSum()
 }
 
 // Page cursor signing domains. Every token signed with CursorKey names its
@@ -394,15 +596,52 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, schema *jsonschema.Sc
 	return raw, true
 }
 
+func isJSONContentType(ct string) bool {
+	if ct == "application/json" || ct == "application/json; charset=utf-8" {
+		return true
+	}
+	if ct == "" {
+		return false
+	}
+	media, _, err := mime.ParseMediaType(ct)
+	return err == nil && media == "application/json"
+}
+
+func readAllSized(r io.Reader, size int) ([]byte, error) {
+	b := make([]byte, 0, size)
+	for {
+		n, err := r.Read(b[len(b):cap(b)])
+		b = b[:len(b)+n]
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return b, err
+		}
+		if len(b) == cap(b) {
+			b = append(b, 0)[:len(b)]
+		}
+	}
+}
+
 // readPayload reads one bounded UTF-8 JSON request body without decoding it.
 func readPayload(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" {
+	var ct string
+	if vals := r.Header["Content-Type"]; len(vals) > 0 {
+		ct = vals[0]
+	}
+	if !isJSONContentType(ct) {
 		writeError(w, publicerr.UnsupportedMediaType, nil)
 		return nil, false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	payload, err := io.ReadAll(r.Body)
+	var payload []byte
+	var err error
+	if r.ContentLength > 0 && r.ContentLength <= limit && r.ContentLength < int64(math.MaxInt) {
+		payload, err = readAllSized(r.Body, int(r.ContentLength)+1)
+	} else {
+		payload, err = io.ReadAll(r.Body)
+	}
 	if err != nil {
 		var large *http.MaxBytesError
 		deadline, hasDeadline := r.Context().Deadline()

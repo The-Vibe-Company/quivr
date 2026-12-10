@@ -5,7 +5,119 @@ import { randomKey } from "../lib/key";
 import { Dialog } from "./Dialog";
 import type { Receipt } from "../types";
 const STORAGE = "quivr-demo-draft.v1";
+export const DRAFT_SAVE_MS = 300;
+export const RECEIPT_POLL_MS = 700;
 type Draft = { text: string; key: string; receipt?: Receipt };
+type Visibility = {
+  readonly visibilityState: DocumentVisibilityState;
+  addEventListener(type: "visibilitychange", listener: () => void): void;
+  removeEventListener(type: "visibilitychange", listener: () => void): void;
+};
+
+/**
+ * UTF-8 byte length with no allocation, matching TextEncoder exactly: a valid
+ * surrogate pair is one 4-byte code point and a lone surrogate becomes U+FFFD
+ * (3 bytes).
+ */
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/** Coalesces rapid draft snapshots into one write, with a synchronous flush. */
+export function createDraftWriter<T>(
+  persist: (value: T) => void,
+  delay = DRAFT_SAVE_MS,
+) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pending: { value: T } | null = null;
+  const flush = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (pending === null) return;
+    const value = pending.value;
+    pending = null;
+    persist(value);
+  };
+  const write = (value: T) => {
+    pending = { value };
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(flush, delay);
+  };
+  return { write, flush };
+}
+
+/**
+ * Polls while the page is visible, then waits `delay` after each answer so slow
+ * requests never overlap. A hidden tab holds its timer; showing it polls once
+ * and resumes. Works without a document and tears down timer and listener.
+ */
+export function pollWhileVisible(
+  refresh: () => void | Promise<void>,
+  delay: number,
+  source: Visibility | null = typeof document === "undefined" ? null : document,
+) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  let running = false;
+  function clear() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+  function schedule(ms: number) {
+    if (stopped) return;
+    clear();
+    timer = setTimeout(run, ms);
+  }
+  function run() {
+    timer = null;
+    if (stopped || running) return;
+    if (source?.visibilityState === "hidden") return;
+    running = true;
+    Promise.resolve()
+      .then(refresh)
+      .catch(() => {})
+      .finally(() => {
+        running = false;
+        schedule(delay);
+      });
+  }
+  function onVisibility() {
+    if (stopped) return;
+    if (source?.visibilityState === "hidden") clear();
+    else schedule(0);
+  }
+  if (source) source.addEventListener("visibilitychange", onVisibility);
+  if (source?.visibilityState !== "hidden") schedule(0);
+  return () => {
+    stopped = true;
+    clear();
+    source?.removeEventListener("visibilitychange", onVisibility);
+  };
+}
+
 function fresh(): Draft {
   return { text: "", key: randomKey() };
 }
@@ -37,15 +149,39 @@ export function AddText({
   const [error, setError] = useState("");
   const [pollAttempt, setPollAttempt] = useState(0);
   const [storageUnavailable, setStorageUnavailable] = useState(false);
+  const mountedRef = useRef(true);
+  const storageRef = useRef(storage);
+  storageRef.current = storage;
+  const writerRef = useRef<ReturnType<typeof createDraftWriter<Draft>> | null>(
+    null,
+  );
+  if (writerRef.current === null) {
+    writerRef.current = createDraftWriter<Draft>((next) => {
+      try {
+        sessionStorage.setItem(storageRef.current, JSON.stringify(next));
+      } catch {
+        if (mountedRef.current) setStorageUnavailable(true);
+      }
+    });
+  }
   const save = (next: Draft) => {
     setDraft(next);
-    try {
-      sessionStorage.setItem(storage, JSON.stringify(next));
-    } catch {
-      setStorageUnavailable(true);
-    }
+    writerRef.current!.write(next);
   };
-  const bytes = new TextEncoder().encode(draft.text).length;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      writerRef.current?.flush();
+    };
+  }, []);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const flush = () => writerRef.current?.flush();
+    window.addEventListener("pagehide", flush);
+    return () => window.removeEventListener("pagehide", flush);
+  }, []);
+  const bytes = utf8ByteLength(draft.text);
   const ready = draft.receipt?.availability?.searchable === true;
   const blocked = draft.receipt?.processing.state === "blocked";
   const semanticPending =
@@ -54,9 +190,9 @@ export function AddText({
     const id = draft.receipt?.receipt_id;
     if (!id || blocked || (ready && !semanticPending)) return;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
     const deadline = Date.now() + 90000;
     let notified = ready;
+    let stop: (() => void) | null = null;
     const poll = async () => {
       try {
         const receipt = await fetchReceipt(id, controller.signal);
@@ -71,28 +207,31 @@ export function AddText({
           receipt.processing.state === "blocked" ||
           (receipt.availability?.searchable &&
             receipt.processing.state === "idle")
-        )
+        ) {
+          stop?.();
           return;
+        }
         if (Date.now() > deadline) {
           setError(
             "Votre texte est enregistré. Le traitement continue ; vous pouvez vérifier son état à nouveau.",
           );
-          return;
+          stop?.();
         }
-        timer = setTimeout(poll, 700);
       } catch (error) {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
           setError(
             error instanceof Error
               ? error.message
               : "Impossible de vérifier cet ajout.",
           );
+          stop?.();
+        }
       }
     };
-    void poll();
+    stop = pollWhileVisible(poll, RECEIPT_POLL_MS);
     return () => {
+      stop?.();
       controller.abort();
-      clearTimeout(timer);
     };
     // Poll owns the successive receipt snapshots until completion or explicit retry.
   }, [draft.receipt?.receipt_id, pollAttempt]);
@@ -102,9 +241,11 @@ export function AddText({
     setSending(true);
     setError("");
     save(draft);
+    writerRef.current?.flush();
     try {
       const receipt = await addText(draft.text, draft.key, corpus);
       save({ ...draft, receipt });
+      writerRef.current?.flush();
       onAdded();
     } catch (error) {
       setError(

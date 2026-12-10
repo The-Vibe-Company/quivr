@@ -25,7 +25,13 @@ var errUnavailable = errors.New("tokenizer unavailable")
 const (
 	defaultTimeout     = 10 * time.Second
 	defaultMaxResponse = 16 << 20
+	// stdoutBuffer holds a typical response whole, so it is decoded in place
+	// from the reader's buffer without being copied first.
+	stdoutBuffer = 1 << 20
 )
+
+// requestBuffers recycles the encoded request lines between calls.
+var requestBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
 // Server keeps one pinned tokenizer process alive and serializes requests to it
 // (THE-675): loading the 17 MB tokenizer dominated every search when a process
@@ -42,6 +48,7 @@ type Server struct {
 	once   sync.Once
 	slot   chan struct{} // holds the right to use proc
 	proc   *serverProcess
+	reader *bufio.Reader // reused by every process, under slot
 	closed bool
 	spawns int
 }
@@ -50,6 +57,7 @@ type serverProcess struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
+	line   []byte // reused for responses larger than the stdout buffer
 }
 
 type exchangeResult struct {
@@ -81,12 +89,14 @@ func (s *Server) Encode(ctx context.Context, input []TokenInput) ([]Encoding, er
 	select {
 	case s.slot <- struct{}{}:
 	case <-ctx.Done():
+		releaseRequest(b)
 		return nil, errUnavailable
 	}
 	done := make(chan exchangeResult, 1)
 	go func() {
 		defer func() { <-s.slot }()
-		encodings, err := s.exchange(b, len(input))
+		encodings, err := s.exchange(b.Bytes(), len(input))
+		releaseRequest(b)
 		done <- exchangeResult{encodings, err}
 	}()
 	// A cancelled caller returns at once; the exchange completes (or hits the hard
@@ -99,7 +109,7 @@ func (s *Server) Encode(ctx context.Context, input []TokenInput) ([]Encoding, er
 	}
 }
 
-// exchange runs while holding the slot.
+// exchange runs while holding the slot; b is one request line, '\n' included.
 func (s *Server) exchange(b []byte, items int) ([]Encoding, error) {
 	if s.closed {
 		return nil, errUnavailable
@@ -112,7 +122,7 @@ func (s *Server) exchange(b []byte, items int) ([]Encoding, error) {
 		s.proc = p
 	}
 	p := s.proc
-	line, err := s.roundTrip(p, append(b, '\n'))
+	line, err := s.roundTrip(p, b)
 	// Never include subprocess output in errors: it may contain source content.
 	if err != nil {
 		s.stop()
@@ -121,8 +131,8 @@ func (s *Server) exchange(b []byte, items int) ([]Encoding, error) {
 	if bytes.Equal(line, []byte("null")) {
 		return nil, errUnavailable
 	}
-	var encodings []Encoding
-	if err = json.Unmarshal(line, &encodings); err != nil || len(encodings) != items {
+	encodings, err := decodeEncodings(line, items)
+	if err != nil || len(encodings) != items {
 		s.stop()
 		return nil, errors.New("invalid tokenizer response")
 	}
@@ -143,7 +153,12 @@ func (s *Server) start() (*serverProcess, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	p := &serverProcess{cmd: cmd, stdin: stdin, stdout: bufio.NewReaderSize(stdout, 64<<10)}
+	if s.reader == nil {
+		s.reader = bufio.NewReaderSize(stdout, stdoutBuffer)
+	} else {
+		s.reader.Reset(stdout)
+	}
+	p := &serverProcess{cmd: cmd, stdin: stdin, stdout: s.reader}
 	line, err := s.roundTrip(p, nil)
 	if err != nil || string(line) != "ready" {
 		kill(p)
@@ -161,7 +176,7 @@ func (s *Server) roundTrip(p *serverProcess, request []byte) ([]byte, error) {
 		_, err = p.stdin.Write(request)
 	}
 	if err == nil {
-		line, err = readLine(p.stdout, s.maxResponse)
+		line, err = readLine(p.stdout, s.maxResponse, &p.line)
 	}
 	if !timer.Stop() {
 		return nil, errUnavailable
@@ -169,21 +184,140 @@ func (s *Server) roundTrip(p *serverProcess, request []byte) ([]byte, error) {
 	return line, err
 }
 
-func readLine(r *bufio.Reader, limit int) ([]byte, error) {
-	var line []byte
+// readLine returns the next line without its '\n'. A line that fits r's buffer
+// is returned in place; a longer one is assembled in *scratch, which is kept
+// for the next call. Either way the result is only valid until the next read.
+func readLine(r *bufio.Reader, limit int, scratch *[]byte) ([]byte, error) {
+	chunk, err := r.ReadSlice('\n')
+	if err == nil {
+		if len(chunk) > limit+1 {
+			return nil, errors.New("tokenizer response too large")
+		}
+		return chunk[:len(chunk)-1], nil
+	}
+	line := (*scratch)[:0]
 	for {
-		chunk, err := r.ReadSlice('\n')
 		if len(line)+len(chunk) > limit+1 {
 			return nil, errors.New("tokenizer response too large")
 		}
 		line = append(line, chunk...)
+		*scratch = line
 		if err == nil {
 			return line[:len(line)-1], nil
 		}
 		if !errors.Is(err, bufio.ErrBufferFull) {
 			return nil, err
 		}
+		chunk, err = r.ReadSlice('\n')
 	}
+}
+
+// decodeEncodings decodes a response of items encodings. The helper's compact
+// output is parsed in one pass; anything else (spacing, other key order,
+// floats, large numbers, malformed JSON) is left to encoding/json, so what is
+// accepted and what it decodes to are exactly json.Unmarshal's. The result
+// never aliases line.
+func decodeEncodings(line []byte, items int) ([]Encoding, error) {
+	if encodings, ok := parseCompactEncodings(line, items); ok {
+		return encodings, nil
+	}
+	var encodings []Encoding
+	err := json.Unmarshal(line, &encodings)
+	return encodings, err
+}
+
+// parseCompactEncodings accepts exactly
+//
+//	[{"tokens":N,"offsets":[[N,N],...]},...]
+//
+// with N a JSON integer of at most 9 digits (so it fits any int).
+func parseCompactEncodings(b []byte, items int) ([]Encoding, bool) {
+	p := compactParser{b: b}
+	if !p.next('[') {
+		return nil, false
+	}
+	encodings := make([]Encoding, 0, items)
+	if p.next(']') {
+		return encodings, p.i == len(b)
+	}
+	for {
+		if !p.literal(`{"tokens":`) {
+			return nil, false
+		}
+		tokens, ok := p.integer()
+		if !ok || !p.literal(`,"offsets":[`) {
+			return nil, false
+		}
+		// Every pair takes at least 6 bytes ("[0,0],"), which bounds the hint.
+		offsets := make([][2]int, 0, min(tokens, (len(b)-p.i)/6))
+		if !p.next(']') {
+			for {
+				if !p.next('[') {
+					return nil, false
+				}
+				start, ok := p.integer()
+				if !ok || !p.next(',') {
+					return nil, false
+				}
+				end, ok := p.integer()
+				if !ok || !p.next(']') {
+					return nil, false
+				}
+				offsets = append(offsets, [2]int{start, end})
+				if p.next(']') {
+					break
+				}
+				if !p.next(',') {
+					return nil, false
+				}
+			}
+		}
+		if !p.next('}') {
+			return nil, false
+		}
+		encodings = append(encodings, Encoding{Tokens: tokens, Offsets: offsets})
+		if p.next(']') {
+			return encodings, p.i == len(b)
+		}
+		if !p.next(',') {
+			return nil, false
+		}
+	}
+}
+
+type compactParser struct {
+	b []byte
+	i int
+}
+
+func (p *compactParser) next(c byte) bool {
+	if p.i < len(p.b) && p.b[p.i] == c {
+		p.i++
+		return true
+	}
+	return false
+}
+
+func (p *compactParser) literal(s string) bool {
+	if len(p.b)-p.i < len(s) || string(p.b[p.i:p.i+len(s)]) != s {
+		return false
+	}
+	p.i += len(s)
+	return true
+}
+
+// integer reads a non-negative JSON integer of at most 9 digits.
+func (p *compactParser) integer() (int, bool) {
+	start, n := p.i, 0
+	for p.i < len(p.b) && p.i-start <= 9 && '0' <= p.b[p.i] && p.b[p.i] <= '9' {
+		n = n*10 + int(p.b[p.i]-'0')
+		p.i++
+	}
+	digits := p.i - start
+	if digits == 0 || digits > 9 || (digits > 1 && p.b[start] == '0') {
+		return 0, false
+	}
+	return n, true
 }
 
 func (s *Server) stop() {
@@ -215,24 +349,38 @@ type TokenizerConfig struct {
 	Model  string `json:"model"`
 }
 
-// request applies the batch limits of the recipe.
-func request(input []TokenInput) ([]byte, error) {
+// request applies the batch limits of the recipe and encodes input as one
+// request line (json.Marshal's bytes and '\n') in a pooled buffer; the caller
+// hands it back with releaseRequest.
+func request(input []TokenInput) (*bytes.Buffer, error) {
 	if len(input) > 512 {
 		return nil, limit("the Version makes %d tokenizer inputs; the recipe takes at most 512", len(input))
 	}
-	b, err := json.Marshal(input)
-	if err != nil {
+	b := requestBuffers.Get().(*bytes.Buffer)
+	b.Reset()
+	if err := json.NewEncoder(b).Encode(input); err != nil {
+		releaseRequest(b)
 		return nil, err
 	}
-	if len(b) > Parameters.MaxSerializedBatchBytes {
-		return nil, limit("the text sent to the tokenizer is %d bytes; the recipe takes at most %d", len(b), Parameters.MaxSerializedBatchBytes)
+	if n := b.Len() - 1; n > Parameters.MaxSerializedBatchBytes {
+		releaseRequest(b)
+		return nil, limit("the text sent to the tokenizer is %d bytes; the recipe takes at most %d", n, Parameters.MaxSerializedBatchBytes)
 	}
 	rawBytes := 0
 	for _, item := range input {
 		rawBytes += len(item.Text)
 	}
 	if rawBytes > Parameters.MaxModelBatchBytes {
+		releaseRequest(b)
 		return nil, limit("the text sent to the tokenizer is %d bytes; the recipe takes at most %d", rawBytes, Parameters.MaxModelBatchBytes)
 	}
 	return b, nil
+}
+
+// releaseRequest recycles a request buffer unless an oversized batch grew it
+// past twice the largest request the recipe sends.
+func releaseRequest(b *bytes.Buffer) {
+	if b.Cap() <= 2*(Parameters.MaxSerializedBatchBytes+1) {
+		requestBuffers.Put(b)
+	}
 }

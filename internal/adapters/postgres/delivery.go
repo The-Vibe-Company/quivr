@@ -2,8 +2,7 @@ package postgres
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -30,36 +29,34 @@ func (s DeliveryStore) ClaimDelivery(ctx context.Context, lease time.Duration) (
 	return works[0], nil
 }
 
-// deliveryUpdated appends the feed-only delivery.updated event for one state
-// transition. It creates no Delivery or outbox work, so it never causes a webhook.
-func deliveryUpdated(ctx context.Context, tx pgx.Tx, org, corpusID, deliveryID string, number int, state string) error {
-	return appendEvent(ctx, tx, deliveryStateEvent(org, corpusID, deliveryID, number, state))
+// queueDeliveryUpdated queues the feed-only delivery.updated event for one
+// state transition. It creates no Delivery or outbox work, so it never causes
+// a webhook. As with appendEvent, the append must return its position.
+func queueDeliveryUpdated(ctx context.Context, batch *pgx.Batch, org, corpusID, deliveryID string, number int, state string) {
+	batch.Queue(appendEventSQL, eventArguments(ctx, deliveryStateEvent(org, corpusID, deliveryID, number, state))...).QueryRow(scanDeliveryEventPosition)
 }
 
-func park(ctx context.Context, tx pgx.Tx, org, deliveryID string) error {
-	_, err := tx.Exec(ctx, `UPDATE delivery_outbox SET available_at='infinity',lease_until='-infinity' WHERE organization=$1 AND delivery_id=$2`, org, deliveryID)
-	if err != nil {
-		return err
-	}
-	return observeQueueMetricKeys(ctx, tx, []queueMetricKey{{source: "delivery", org: org, id: deliveryID}})
+func scanDeliveryEventPosition(row pgx.Row) error {
+	var sequence int64
+	return row.Scan(&sequence)
 }
 
-// exhaust ends automatic attempts for a pending Delivery without a new attempt.
-func exhaust(ctx context.Context, tx pgx.Tx, org, corpusID, deliveryID string, number int, reason string) error {
-	if _, err := tx.Exec(ctx, `UPDATE deliveries SET state='exhausted',exhausted_reason=$3 WHERE organization=$1 AND id=$2`, org, deliveryID, reason); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM delivery_outbox WHERE organization=$1 AND delivery_id=$2`, org, deliveryID); err != nil {
-		return err
-	}
-	if err := deliveryUpdated(ctx, tx, org, corpusID, deliveryID, number, "exhausted"); err != nil {
-		return err
-	}
-	return observeQueueMetricKeys(ctx, tx, []queueMetricKey{{source: "delivery", org: org, id: deliveryID}})
+// queuePark parks refused work without an attempt.
+func queuePark(batch *pgx.Batch, org, deliveryID string, metrics []queueMetricKey) {
+	batch.Queue(deliveryParkSQL, org, deliveryID)
+	queueMetricObservations(batch, metrics)
+}
+
+// queueExhaust ends automatic attempts for a pending Delivery without a new attempt.
+func queueExhaust(ctx context.Context, batch *pgx.Batch, org, corpusID, deliveryID string, number int, reason string, metrics []queueMetricKey) {
+	batch.Queue(deliveryExhaustSQL, org, deliveryID, reason)
+	batch.Queue(deliveryWorkDeleteSQL, org, deliveryID)
+	queueDeliveryUpdated(ctx, batch, org, corpusID, deliveryID, number, "exhausted")
+	queueMetricObservations(batch, metrics)
 }
 
 func attemptID(org, deliveryID string, number int) string {
-	return content.StableID("attempt", org, deliveryID, fmt.Sprint(number))
+	return content.StableID("attempt", org, deliveryID, strconv.Itoa(number))
 }
 
 // Admit rechecks canonical admission under the journal lock and commits the
@@ -91,6 +88,76 @@ func (s DeliveryStore) admit(ctx context.Context, w monitoring.DeliveryWork, win
 	return result0, result1, err
 }
 
+// deliveryLeaseHeldSQL fences stale claims: a step that outlived its lease
+// must not admit work another worker now holds or that an outcome already
+// parked. It locks the outbox row before the Delivery row, as every writer does.
+const deliveryLeaseHeldSQL = `SELECT EXISTS(SELECT 1 FROM delivery_outbox WHERE organization=$1 AND delivery_id=$2 AND lease_until=$3 AND lease_until>now() FOR UPDATE)`
+
+// deliveryAdmissionSQL is the single-Delivery admission read, formatted once.
+var deliveryAdmissionSQL = `SELECT d.state,d.attempt_count,d.destination_id,d.event_id,n.body,m.corpus_id,n.kind,s.enabled,s.deleted,
+  ` + recordGoneSQL + `,
+  ` + laterNoticesSQL + `,
+  coalesce((SELECT o.available_at FROM delivery_outbox o WHERE o.organization=d.organization AND o.delivery_id=d.id)>coalesce(d.window_start,d.created_at)+make_interval(secs => $3::double precision),false)
+FROM deliveries d
+JOIN matches m ON (m.organization,m.id)=(d.organization,d.match_id)
+JOIN monitoring_notices n ON (n.organization,n.event_id)=(d.organization,d.event_id)
+JOIN subscriptions s ON (s.organization,s.id)=(m.organization,m.subscription_id)
+JOIN records r ON (r.organization,r.id)=(m.organization,m.record_id)
+WHERE d.organization=$1 AND d.id=$2 FOR UPDATE OF d`
+
+const (
+	deliveryUnknownOutcomeSQL = `INSERT INTO delivery_attempt_outcomes(organization,attempt_id,outcome,error_code,error_message) VALUES($1,$2,'unknown','webhook_outcome_unknown','attempt outcome unknown after worker interruption') ON CONFLICT DO NOTHING`
+	deliveryRecoveredSQL      = `UPDATE deliveries SET state='pending',last_outcome='unknown' WHERE organization=$1 AND id=$2`
+	deliveryAttemptSQL        = `INSERT INTO delivery_attempts(organization,id,delivery_id,number) VALUES($1,$2,$3,$4)`
+	deliveryDeliveringSQL     = `UPDATE deliveries SET state='delivering',attempt_count=$3 WHERE organization=$1 AND id=$2`
+	deliveryParkSQL           = `UPDATE delivery_outbox SET available_at='infinity',lease_until='-infinity' WHERE organization=$1 AND delivery_id=$2`
+	deliveryExhaustSQL        = `UPDATE deliveries SET state='exhausted',exhausted_reason=$3 WHERE organization=$1 AND id=$2`
+	deliveryRescheduleSQL     = `UPDATE delivery_outbox SET available_at=$3,lease_until='-infinity' WHERE organization=$1 AND delivery_id=$2`
+	deliveryWorkDeleteSQL     = `DELETE FROM delivery_outbox WHERE organization=$1 AND delivery_id=$2`
+)
+
+// readDeliveryAdmission pipelines the per-item admission reads in their
+// established order: the journal fence, the Record and Subscription locks, the
+// publication proof, the outbox lease fence (outbox lock) and the admission
+// read (Delivery lock). Each is its own statement, so every read takes a fresh
+// snapshot after the locks before it are held. A pending publication or a lost
+// lease returns before the later results are used; the deferred Close drains
+// them so the connection stays usable, and the caller rolls back.
+func readDeliveryAdmission(ctx context.Context, tx pgx.Tx, w monitoring.DeliveryWork, ids []string, window time.Duration) (deliveryAdmissionGuard, error) {
+	var g deliveryAdmissionGuard
+	org := w.Organization
+	batch := journalBatch(org)
+	queueDeliveryResourceLocks(batch, org, ids)
+	locks := batch.Len()
+	batch.Queue(deliveryPublicationPendingSQL, org, ids)
+	batch.Queue(deliveryLeaseHeldSQL, org, w.DeliveryID, w.Lease)
+	batch.Queue(deliveryAdmissionSQL, org, w.DeliveryID, window.Seconds())
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	for range locks {
+		if _, err := results.Exec(); err != nil {
+			return g, err
+		}
+	}
+	var pending bool
+	if err := results.QueryRow().Scan(&pending); err != nil {
+		return g, err
+	}
+	if pending {
+		return g, ErrJournalUnpublished
+	}
+	if err := results.QueryRow().Scan(&g.held); err != nil {
+		return g, err
+	}
+	if !g.held {
+		return g, nil
+	}
+	if err := results.QueryRow().Scan(&g.state, &g.count, &g.destination, &g.eventID, &g.body, &g.corpusID, &g.kind, &g.enabled, &g.deleted, &g.withdrawn, &g.later.Corrected, &g.later.NoLongerMatches, &g.elapsed); err != nil {
+		return g, err
+	}
+	return g, results.Close()
+}
+
 func (s DeliveryStore) admitAttempt(ctx context.Context, w monitoring.DeliveryWork, window time.Duration, configured func(org, destinationID string) bool) (monitoring.AdmittedAttempt, string, error) {
 	org := w.Organization
 	tx, err := s.Pool.Begin(ctx)
@@ -98,100 +165,60 @@ func (s DeliveryStore) admitAttempt(ctx context.Context, w monitoring.DeliveryWo
 		return monitoring.AdmittedAttempt{}, "", err
 	}
 	defer tx.Rollback(ctx)
-	if err = lockJournal(ctx, tx, org); err != nil {
-		return monitoring.AdmittedAttempt{}, "", err
-	}
-	locks := &pgx.Batch{}
-	queueDeliveryResourceLocks(locks, org, []string{w.DeliveryID})
-	if err = tx.SendBatch(ctx, locks).Close(); err != nil {
-		return monitoring.AdmittedAttempt{}, "", err
-	}
-	if err = requirePublishedDeliveries(ctx, tx, org, []string{w.DeliveryID}); err != nil {
-		return monitoring.AdmittedAttempt{}, "", err
-	}
-	// Fence stale claims: a step that outlived its lease must not admit work
-	// another worker now holds or that an outcome already parked.
-	var held bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_outbox WHERE organization=$1 AND delivery_id=$2 AND lease_until=$3 AND lease_until>now() FOR UPDATE)`, org, w.DeliveryID, w.Lease).Scan(&held); err != nil {
-		return monitoring.AdmittedAttempt{}, "", err
-	}
-	if !held {
-		return monitoring.AdmittedAttempt{}, "lease_lost", nil
-	}
-	var state, destination, eventID, corpusID, kind string
-	var count int
-	var body []byte
-	var enabled, deleted, withdrawn, elapsed bool
-	var later monitoring.Later
-	err = tx.QueryRow(ctx, `SELECT d.state,d.attempt_count,d.destination_id,d.event_id,n.body,m.corpus_id,n.kind,s.enabled,s.deleted,
-  `+recordGoneSQL+`,
-  `+laterNoticesSQL+`,
-  coalesce((SELECT o.available_at FROM delivery_outbox o WHERE o.organization=d.organization AND o.delivery_id=d.id)>coalesce(d.window_start,d.created_at)+make_interval(secs => $3::double precision),false)
-FROM deliveries d
-JOIN matches m ON (m.organization,m.id)=(d.organization,d.match_id)
-JOIN monitoring_notices n ON (n.organization,n.event_id)=(d.organization,d.event_id)
-JOIN subscriptions s ON (s.organization,s.id)=(m.organization,m.subscription_id)
-JOIN records r ON (r.organization,r.id)=(m.organization,m.record_id)
-WHERE d.organization=$1 AND d.id=$2 FOR UPDATE OF d`, org, w.DeliveryID, window.Seconds()).Scan(&state, &count, &destination, &eventID, &body, &corpusID, &kind, &enabled, &deleted, &withdrawn, &later.Corrected, &later.NoLongerMatches, &elapsed)
+	ids := []string{w.DeliveryID}
+	g, err := readDeliveryAdmission(ctx, tx, w, ids, window)
 	if err != nil {
 		return monitoring.AdmittedAttempt{}, "", err
 	}
-	refuse := func(reason string) (monitoring.AdmittedAttempt, string, error) {
-		if err := park(ctx, tx, org, w.DeliveryID); err != nil {
-			return monitoring.AdmittedAttempt{}, "", err
-		}
-		return monitoring.AdmittedAttempt{}, reason, tx.Commit(ctx)
+	if !g.held {
+		return monitoring.AdmittedAttempt{}, "lease_lost", nil
 	}
-	switch state {
+	// Every write below is queued in its established order and sent as one
+	// batch; only the unknown-outcome insert, whose row count decides the
+	// recovery writes, takes its own round trip.
+	writes := &pgx.Batch{}
+	metrics := []queueMetricKey{{source: "delivery", org: org, id: w.DeliveryID}}
+	switch g.state {
 	case "delivered", "exhausted":
-		if _, err = tx.Exec(ctx, `DELETE FROM delivery_outbox WHERE organization=$1 AND delivery_id=$2`, org, w.DeliveryID); err != nil {
-			return monitoring.AdmittedAttempt{}, "", err
-		}
-		if err = observeQueueMetricKeys(ctx, tx, []queueMetricKey{{source: "delivery", org: org, id: w.DeliveryID}}); err != nil {
+		writes.Queue(deliveryWorkDeleteSQL, org, w.DeliveryID)
+		queueMetricObservations(writes, metrics)
+		if err = tx.SendBatch(ctx, writes).Close(); err != nil {
 			return monitoring.AdmittedAttempt{}, "", err
 		}
 		return monitoring.AdmittedAttempt{}, "terminal", tx.Commit(ctx)
 	case "delivering":
-		tag, err := tx.Exec(ctx, `INSERT INTO delivery_attempt_outcomes(organization,attempt_id,outcome,error_code,error_message) VALUES($1,$2,'unknown','webhook_outcome_unknown','attempt outcome unknown after worker interruption') ON CONFLICT DO NOTHING`, org, attemptID(org, w.DeliveryID, count))
+		tag, err := tx.Exec(ctx, deliveryUnknownOutcomeSQL, org, attemptID(org, w.DeliveryID, g.count))
 		if err != nil {
 			return monitoring.AdmittedAttempt{}, "", err
 		}
 		if tag.RowsAffected() == 1 {
-			if _, err = tx.Exec(ctx, `UPDATE deliveries SET state='pending',last_outcome='unknown' WHERE organization=$1 AND id=$2`, org, w.DeliveryID); err != nil {
-				return monitoring.AdmittedAttempt{}, "", err
-			}
-			if err = deliveryUpdated(ctx, tx, org, corpusID, w.DeliveryID, count, "pending"); err != nil {
-				return monitoring.AdmittedAttempt{}, "", err
-			}
+			writes.Queue(deliveryRecoveredSQL, org, w.DeliveryID)
+			queueDeliveryUpdated(ctx, writes, org, g.corpusID, w.DeliveryID, g.count, "pending")
 		}
 	}
-	reason := monitoring.AdmissionReason(kind, enabled, deleted, withdrawn, later)
+	var a monitoring.AdmittedAttempt
+	reason := monitoring.AdmissionReason(g.kind, g.enabled, g.deleted, g.withdrawn, g.later)
 	switch {
-	case !configured(org, destination):
-		return refuse("destination_unavailable")
+	case !configured(org, g.destination):
+		reason = "destination_unavailable"
+		queuePark(writes, org, w.DeliveryID, metrics)
 	case reason != "":
-		return refuse(reason)
-	case elapsed:
-		if err = exhaust(ctx, tx, org, corpusID, w.DeliveryID, count, "window_elapsed"); err != nil {
-			return monitoring.AdmittedAttempt{}, "", err
-		}
-		return monitoring.AdmittedAttempt{}, "window_elapsed", tx.Commit(ctx)
+		queuePark(writes, org, w.DeliveryID, metrics)
+	case g.elapsed:
+		reason = "window_elapsed"
+		queueExhaust(ctx, writes, org, g.corpusID, w.DeliveryID, g.count, reason, metrics)
+	default:
+		a = monitoring.AdmittedAttempt{Organization: org, DeliveryID: w.DeliveryID, Number: g.count + 1, EventID: g.eventID, DestinationID: g.destination, Body: g.body, TraceContext: w.TraceContext}
+		a.AttemptID = attemptID(org, w.DeliveryID, a.Number)
+		writes.Queue(deliveryAttemptSQL, org, a.AttemptID, a.DeliveryID, a.Number)
+		writes.Queue(deliveryDeliveringSQL, org, a.DeliveryID, a.Number)
+		queueDeliveryUpdated(ctx, writes, org, g.corpusID, a.DeliveryID, a.Number, "delivering")
+		queueMetricObservations(writes, metrics)
 	}
-	a := monitoring.AdmittedAttempt{Organization: org, DeliveryID: w.DeliveryID, Number: count + 1, EventID: eventID, DestinationID: destination, Body: body, TraceContext: w.TraceContext}
-	a.AttemptID = attemptID(org, w.DeliveryID, a.Number)
-	if _, err = tx.Exec(ctx, `INSERT INTO delivery_attempts(organization,id,delivery_id,number) VALUES($1,$2,$3,$4)`, org, a.AttemptID, a.DeliveryID, a.Number); err != nil {
+	if err = tx.SendBatch(ctx, writes).Close(); err != nil {
 		return monitoring.AdmittedAttempt{}, "", err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE deliveries SET state='delivering',attempt_count=$3 WHERE organization=$1 AND id=$2`, org, a.DeliveryID, a.Number); err != nil {
-		return monitoring.AdmittedAttempt{}, "", err
-	}
-	if err = deliveryUpdated(ctx, tx, org, corpusID, a.DeliveryID, a.Number, "delivering"); err != nil {
-		return monitoring.AdmittedAttempt{}, "", err
-	}
-	if err = observeQueueMetricKeys(ctx, tx, []queueMetricKey{{source: "delivery", org: org, id: a.DeliveryID}}); err != nil {
-		return monitoring.AdmittedAttempt{}, "", err
-	}
-	return a, "", tx.Commit(ctx)
+	return a, reason, tx.Commit(ctx)
 }
 
 // Record appends the attempt outcome once and moves the Delivery: delivered on
@@ -210,6 +237,25 @@ func (s DeliveryStore) record(ctx context.Context, a monitoring.AdmittedAttempt,
 	return err
 }
 
+// deliveryRecordOutcomeSQL appends the outcome once and, only when this call
+// appended it, moves the Delivery. The window is judged on the database clock
+// from the Delivery's window start (its creation, or the re-enable for a
+// notice committed while disabled); every wait, including a receiver's
+// Retry-After, is capped at the window end so one final attempt can happen at
+// the edge. The first column reports the append; the rest are NULL unless the
+// Delivery moved.
+const deliveryRecordOutcomeSQL = `WITH outcome AS (
+  INSERT INTO delivery_attempt_outcomes(organization,attempt_id,outcome,http_status,error_code,error_message) VALUES($1,$7,$4,$8,$9,left($10,200)) ON CONFLICT DO NOTHING RETURNING attempt_id),
+moved AS (
+  UPDATE deliveries d SET
+  state=CASE WHEN $4='acknowledged' THEN 'delivered' WHEN $4='permanent_error' OR now()>=coalesce(d.window_start,d.created_at)+make_interval(secs => $6::double precision) THEN 'exhausted' ELSE 'pending' END,
+  exhausted_reason=CASE WHEN $4='acknowledged' THEN '' WHEN $4='permanent_error' THEN 'permanent_error' WHEN now()>=coalesce(d.window_start,d.created_at)+make_interval(secs => $6::double precision) THEN 'window_elapsed' ELSE '' END,
+  last_outcome=$4
+  FROM matches m
+  WHERE EXISTS(SELECT FROM outcome) AND d.organization=$1 AND d.id=$2 AND d.state='delivering' AND d.attempt_count=$3 AND (m.organization,m.id)=(d.organization,d.match_id)
+  RETURNING m.corpus_id,d.state,LEAST(now()+make_interval(secs => $5::double precision),coalesce(d.window_start,d.created_at)+make_interval(secs => $6::double precision)) AS next)
+SELECT EXISTS(SELECT FROM outcome),moved.corpus_id,moved.state,moved.next FROM (SELECT) AS one LEFT JOIN moved ON true`
+
 func (s DeliveryStore) recordAttempt(ctx context.Context, a monitoring.AdmittedAttempt, o monitoring.AttemptOutcome, r monitoring.Retry) error {
 	org := a.Organization
 	tx, err := s.Pool.Begin(ctx)
@@ -217,56 +263,42 @@ func (s DeliveryStore) recordAttempt(ctx context.Context, a monitoring.AdmittedA
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err = lockJournal(ctx, tx, org); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `SELECT delivery_id FROM delivery_outbox WHERE organization=$1 AND delivery_id=$2 FOR UPDATE`, org, a.DeliveryID); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `SELECT id FROM deliveries WHERE organization=$1 AND id=$2 FOR UPDATE`, org, a.DeliveryID); err != nil {
-		return err
-	}
 	var status any
 	if o.HTTPStatus != 0 {
 		status = o.HTTPStatus
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO delivery_attempt_outcomes(organization,attempt_id,outcome,http_status,error_code,error_message) VALUES($1,$2,$3,$4,$5,left($6,200)) ON CONFLICT DO NOTHING`,
-		org, a.AttemptID, o.Outcome, status, o.ErrorCode, o.ErrorMessage)
-	if err != nil || tag.RowsAffected() == 0 {
+	// One batch: the journal fence, the outbox then Delivery locks, and the
+	// guarded outcome append with its Delivery transition.
+	var appended bool
+	var corpusID, state *string
+	var next *time.Time
+	reads := journalBatch(org)
+	reads.Queue(`SELECT delivery_id FROM delivery_outbox WHERE organization=$1 AND delivery_id=$2 FOR UPDATE`, org, a.DeliveryID)
+	reads.Queue(`SELECT id FROM deliveries WHERE organization=$1 AND id=$2 FOR UPDATE`, org, a.DeliveryID)
+	reads.Queue(deliveryRecordOutcomeSQL, org, a.DeliveryID, a.Number, o.Outcome, r.Delay.Seconds(), r.Window.Seconds(), a.AttemptID, status, o.ErrorCode, o.ErrorMessage).QueryRow(func(row pgx.Row) error {
+		return row.Scan(&appended, &corpusID, &state, &next)
+	})
+	if err = tx.SendBatch(ctx, reads).Close(); err != nil {
 		return err
 	}
-	// The window is judged on the database clock from the Delivery's window
-	// start (its creation, or the re-enable for a notice committed while
-	// disabled); every wait, including a receiver's Retry-After, is capped at
-	// the window end so one final attempt can happen at the edge.
-	var corpusID, state string
-	var next time.Time
-	err = tx.QueryRow(ctx, `UPDATE deliveries d SET
-  state=CASE WHEN $4='acknowledged' THEN 'delivered' WHEN $4='permanent_error' OR now()>=coalesce(d.window_start,d.created_at)+make_interval(secs => $6::double precision) THEN 'exhausted' ELSE 'pending' END,
-  exhausted_reason=CASE WHEN $4='acknowledged' THEN '' WHEN $4='permanent_error' THEN 'permanent_error' WHEN now()>=coalesce(d.window_start,d.created_at)+make_interval(secs => $6::double precision) THEN 'window_elapsed' ELSE '' END,
-  last_outcome=$4
-FROM matches m
-WHERE d.organization=$1 AND d.id=$2 AND d.state='delivering' AND d.attempt_count=$3 AND (m.organization,m.id)=(d.organization,d.match_id)
-RETURNING m.corpus_id,d.state,LEAST(now()+make_interval(secs => $5::double precision),coalesce(d.window_start,d.created_at)+make_interval(secs => $6::double precision))`,
-		org, a.DeliveryID, a.Number, o.Outcome, r.Delay.Seconds(), r.Window.Seconds()).Scan(&corpusID, &state, &next)
-	if errors.Is(err, pgx.ErrNoRows) {
+	// An outcome already recorded (for example unknown after a lease expiry)
+	// is never overwritten, and nothing is committed.
+	if !appended {
+		return nil
+	}
+	// The attempt is stale (no longer the delivering one): keep its outcome.
+	if state == nil {
 		return tx.Commit(ctx)
 	}
-	if err != nil {
-		return err
-	}
-	if err = deliveryUpdated(ctx, tx, org, corpusID, a.DeliveryID, a.Number, state); err != nil {
-		return err
-	}
-	if state == "pending" {
-		_, err = tx.Exec(ctx, `UPDATE delivery_outbox SET available_at=$3,lease_until='-infinity' WHERE organization=$1 AND delivery_id=$2`, org, a.DeliveryID, next)
+	writes := &pgx.Batch{}
+	queueDeliveryUpdated(ctx, writes, org, *corpusID, a.DeliveryID, a.Number, *state)
+	if *state == "pending" {
+		writes.Queue(deliveryRescheduleSQL, org, a.DeliveryID, *next)
 	} else {
-		_, err = tx.Exec(ctx, `DELETE FROM delivery_outbox WHERE organization=$1 AND delivery_id=$2`, org, a.DeliveryID)
+		writes.Queue(deliveryWorkDeleteSQL, org, a.DeliveryID)
 	}
-	if err != nil {
-		return err
-	}
-	if err = observeQueueMetricKeys(ctx, tx, []queueMetricKey{{source: "delivery", org: org, id: a.DeliveryID}}); err != nil {
+	queueMetricObservations(writes, []queueMetricKey{{source: "delivery", org: org, id: a.DeliveryID}})
+	if err = tx.SendBatch(ctx, writes).Close(); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

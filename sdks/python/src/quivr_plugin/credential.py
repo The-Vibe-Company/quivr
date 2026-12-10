@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 from collections.abc import Iterator, Mapping
 from typing import Any
 
@@ -35,7 +36,10 @@ class Credential(Mapping[str, Any]):
                     collect(nested)
 
         collect(value)
-        self._secrets = sorted(secrets, key=len, reverse=True)
+        ordered = sorted(secrets, key=lambda secret: (-len(secret), secret))
+        self._secrets = ordered
+        self._redactor = (re.compile("|".join(re.escape(secret) for secret in ordered))
+                          if ordered else None)
 
     def __getitem__(self, key: str) -> Any:
         return self._value[key]
@@ -55,19 +59,39 @@ class Credential(Mapping[str, Any]):
 
     def redact(self, text: str) -> str:
         """Scrub string values of at least four characters, as in the Go kit."""
-        for secret in self._secrets:
-            text = text.replace(secret, REDACTED)
-        return text
+        redactor = self._redactor
+        if redactor is None or not text:
+            return text
+        return redactor.sub(REDACTED, text)
 
     def redact_value(self, value: Any) -> Any:
         if isinstance(value, Credential):
             return REDACTED
+        if not self._secrets:
+            return value
         if isinstance(value, str):
             return self.redact(value)
         if isinstance(value, Mapping):
-            return {self.redact(str(key)): self.redact_value(item) for key, item in value.items()}
+            redacted = {}
+            changed = type(value) is not dict
+            for key, item in value.items():
+                safe_key = self.redact(str(key))
+                safe_item = self.redact_value(item)
+                if safe_key is not key or safe_item is not item:
+                    changed = True
+                redacted[safe_key] = safe_item
+            return redacted if changed else value
         if isinstance(value, (list, tuple)):
-            return [self.redact_value(item) for item in value]
+            redacted = []
+            changed = False
+            for item in value:
+                safe_item = self.redact_value(item)
+                if safe_item is not item:
+                    changed = True
+                redacted.append(safe_item)
+            if not changed and type(value) in (list, tuple):
+                return value
+            return redacted
         if value is None or isinstance(value, (bool, int, float)):
             return value
         return self.redact(str(value))
@@ -83,20 +107,27 @@ class CredentialLogger(logging.Logger):
         self._invocation_id = credential.redact(invocation_id)
 
     def handle(self, record: logging.LogRecord) -> None:
+        credential = self._credential
         safe = copy.copy(record)
-        safe.msg = self._credential.redact(record.getMessage())
+        if not credential._secrets:
+            safe.invocation_id = self._invocation_id
+            self._destination.handle(safe)
+            return
+        safe.msg = credential.redact(record.getMessage())
         safe.args = ()
         if record.exc_info:
             try:
                 exception = self._safe_exception(record.exc_info[1], {})
                 detail = logging.Formatter().formatException((type(exception), exception, exception.__traceback__))
-                safe.exc_text = self._credential.redact(detail)
+                safe.exc_text = credential.redact(detail)
             except Exception:
                 safe.exc_text = "exception details unavailable"
             safe.exc_info = None
-        for key, value in vars(safe).copy().items():
+        for key, value in vars(safe).items():
             if key not in ("msg", "args", "exc_info"):
-                setattr(safe, key, self._credential.redact_value(value))
+                scrubbed = credential.redact_value(value)
+                if scrubbed is not value:
+                    setattr(safe, key, scrubbed)
         safe.invocation_id = self._invocation_id
         self._destination.handle(safe)
 
