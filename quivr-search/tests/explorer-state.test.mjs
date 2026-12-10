@@ -86,14 +86,14 @@ test("Explorer discovers distinct profiles by name and alias and preserves the e
 
 // The Explorer's address (THE-1204): what a shared or reloaded link restores.
 test("l’adresse de l’Explorer se relit à l’identique, et une date impossible n’est pas une période", () => {
-  const address = "q=port&f=metadata.language%3Afr&f=desk%3Asport&range=2026-10-03..2026-10-05&window=2026-09..2026-10&sort=relevance&selected=rec_1";
+  const address = "q=port&f=metadata.language%3Afr&f=desk%3Asport&range=2026-10-03..2026-10-05&window=2026-09..2026-10&sort=recent&selected=rec_1";
   const state = readState(new URLSearchParams(address));
   assert.deepEqual(state, {
     q: "port",
     selection: { "metadata.language": ["fr"], desk: ["sport"] },
     range: { from: "2026-10-03", to: "2026-10-05" },
     window: { from: "2026-09", to: "2026-10" },
-    sort: "relevance",
+    sort: "recent",
     selected: "rec_1",
   });
   assert.equal(writeState(state).toString(), address);
@@ -102,20 +102,31 @@ test("l’adresse de l’Explorer se relit à l’identique, et une date impossi
   assert.equal(rangeLabel({ from: "2026-10-03", to: "2026-10-05" }), "3 – 5 oct. 2026");
 });
 
-test("modality round-trips in URL state (omitted for all/invalid) and adds no predicate", () => {
-  const imgState = readState(new URLSearchParams("modality=image&q=harbor"));
-  assert.equal(imgState.modality, "image");
-  assert.equal(writeState(imgState).toString(), "q=harbor&modality=image");
+test("modality round-trips in URL state (omitted for all/invalid), defaults sort to relevance, and adds no predicate", () => {
+  for (const modality of [undefined, "text", "image", "audio"]) {
+    const suffix = modality ? `&modality=${modality}` : "";
+    const omitted = readState(new URLSearchParams(`q=harbor${suffix}`));
+    assert.equal(omitted.modality, modality);
+    assert.equal(omitted.sort, "relevance");
+    assert.equal(writeState(omitted).toString(), `q=harbor${suffix}`);
 
-  const textState = readState(new URLSearchParams("modality=text"));
-  assert.equal(textState.modality, "text");
-  assert.equal(writeState(textState).toString(), "modality=text");
+    const explicitRelevance = readState(new URLSearchParams(`q=harbor&sort=relevance${suffix}`));
+    assert.equal(explicitRelevance.sort, "relevance");
+    assert.equal(writeState(explicitRelevance).toString(), `q=harbor${suffix}`);
 
-  // Audio ranks by relevance by default, as images do.
-  const audioState = readState(new URLSearchParams("modality=audio&q=budget"));
-  assert.equal(audioState.modality, "audio");
-  assert.equal(audioState.sort, "relevance");
-  assert.equal(writeState(audioState).toString(), "q=budget&modality=audio");
+    const invalidSort = readState(new URLSearchParams(`q=harbor&sort=unknown${suffix}`));
+    assert.equal(invalidSort.sort, "relevance");
+    assert.equal(writeState(invalidSort).toString(), `q=harbor${suffix}`);
+
+    const recent = readState(new URLSearchParams(`q=harbor&sort=recent${suffix}`));
+    assert.equal(recent.sort, "recent");
+    assert.equal(writeState(recent).toString(), `q=harbor&sort=recent${suffix}`);
+  }
+
+  const textBrowse = readState(new URLSearchParams("modality=text"));
+  assert.equal(textBrowse.modality, "text");
+  assert.equal(textBrowse.sort, "relevance");
+  assert.equal(writeState(textBrowse).toString(), "modality=text");
 
   for (const raw of ["all", "video", ""]) {
     const state = readState(new URLSearchParams(raw ? { modality: raw } : {}));

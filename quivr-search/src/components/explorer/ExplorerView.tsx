@@ -80,8 +80,6 @@ const MODALITIES = [
   ["text", "Textes", "Textes seuls"],
   ["audio", "Audio", "Enregistrements, cherchables dans leur transcription"],
 ] as const;
-/** Modes ranked by relevance by default: images and recordings. */
-const rankedMode = (modality?: Modality) => modality === "image" || modality === "audio";
 const SEARCH_PROFILES = [
   ["fast", "Rapide", "Recherche hybride sans reclassement"],
   ["deep", "Approfondie", "Recherche avec reclassement des résultats"],
@@ -204,7 +202,7 @@ export function ExplorerView({
   const dropText = useCallback(() => {
     setSearchReset((n) => n + 1);
     setState((s) =>
-      s.q ? { ...s, q: "", selected: null, sort: rankedMode(s.modality) ? "relevance" : "recent" } : s,
+      s.q ? { ...s, q: "", selected: null, sort: "relevance" } : s,
     );
   }, []);
   // What each read names: "Tous" asks the facade for every corpus it reads
@@ -249,7 +247,7 @@ export function ExplorerView({
     setState((s) =>
       s.q === q
         ? s
-        : { ...s, q, selected: null, sort: q ? s.sort : rankedMode(s.modality) ? "relevance" : "recent" },
+        : { ...s, q, selected: null, sort: q ? s.sort : "relevance" },
     );
   }, [clearVisual]);
 
@@ -677,7 +675,7 @@ export function ExplorerView({
     if (visual) image.clear();
     filter(() => ({
       modality: next === "all" ? undefined : next,
-      sort: rankedMode(next) ? "relevance" : "recent",
+      sort: "relevance",
     }));
   };
   const clearAll = () => filter(() => ({ selection: {}, range: undefined, window: undefined }));
@@ -728,7 +726,7 @@ export function ExplorerView({
       .flatMap(([, count]) => count.excluded_corpora || []),
   ]), [listExcluded, counts]);
   const timeline = timelineCount?.fields?.[0];
-  // A search keeps its rank on request; otherwise rows go by date.
+  // Browsing, or a search sorted by date, groups rows by day; a search otherwise keeps its rank.
   const byDay = !state.q || state.sort !== "relevance";
   const workspacePage = page;
   const workspaceItems = workspacePage?.items;
@@ -1305,11 +1303,11 @@ export function ExplorerView({
                   <select
                     value={state.sort}
                     onChange={(event) =>
-                      setState((s) => ({ ...s, sort: event.target.value === "relevance" ? "relevance" : "recent" }))
+                      setState((s) => ({ ...s, sort: event.target.value === "recent" ? "recent" : "relevance" }))
                     }
                   >
-                    <option value="recent">Plus récentes</option>
                     <option value="relevance">Pertinence</option>
+                    <option value="recent">Plus récentes</option>
                   </select>
                 </label>
               )}
