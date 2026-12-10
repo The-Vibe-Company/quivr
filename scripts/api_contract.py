@@ -17,6 +17,30 @@ def _contract():
     return bundle.load()
 
 
+def _compile_route(pattern):
+    parts = pattern.split('/')
+    last = len(parts) - 1
+    return re.compile('/'.join(
+        '.+' if part == '{path}' and i == last
+        else '[^/]+' if part.startswith('{')
+        else re.escape(part)
+        for i, part in enumerate(parts)))
+
+
+@functools.lru_cache(maxsize=1)
+def _route_matchers():
+    return tuple((pattern, _compile_route(pattern)) for pattern in _contract()['paths'])
+
+
+@functools.lru_cache(maxsize=2048)
+def _resolve_route(route_path):
+    if route_path in _contract()['paths']:
+        return route_path, ()
+    matches = tuple(pattern for pattern, matcher in _route_matchers()
+                    if matcher.fullmatch(route_path))
+    return (matches[0] if len(matches) == 1 else None), matches
+
+
 @functools.lru_cache(maxsize=None)
 def _validator(route, method, response_status, media):
     doc = _contract()
@@ -31,18 +55,12 @@ def check_response(method, path, status, body, content_type='application/json', 
     if status == 204 and body not in (None, '', b''):
         raise AssertionError(f'{prefix}: HTTP 204 cannot carry a response body')
     doc = _contract()
-    route = urllib.parse.urlsplit(path).path
-    if route not in doc['paths']:
+    route, matches = _resolve_route(urllib.parse.urlsplit(path).path)
+    if route is None:
         # The connector API's terminal {path} includes nested route segments.
-        matches = [pattern for pattern in doc['paths']
-                   if re.fullmatch('/'.join('.+' if part == '{path}' and i == len(pattern.split('/')) - 1
-                                           else '[^/]+' if part.startswith('{') else re.escape(part)
-                                           for i, part in enumerate(pattern.split('/'))), route)]
-        if len(matches) != 1:
-            if not matches and status == 404:
-                return _check_body(prefix, None, '', '', body, content_type)
-            raise AssertionError(f'{prefix}: expected one contract route, got {matches}')
-        route = matches[0]
+        if not matches and status == 404:
+            return _check_body(prefix, None, '', '', body, content_type)
+        raise AssertionError(f'{prefix}: expected one contract route, got {list(matches)}')
     operation = doc['paths'][route].get(method.lower())
     if operation is None:
         if status == 405:
