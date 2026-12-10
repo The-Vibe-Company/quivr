@@ -72,8 +72,9 @@ export function binsOf(span: Span, window: UsageWindow): Bin[] {
  * index comes from its offset rather than a scan, then the boundaries are
  * checked exactly.
  */
-function binAt(bins: Bin[], t: number): number {
+export function binAt(bins: Bin[], t: number): number {
   if (!bins.length) return -1;
+  if (!Number.isFinite(t)) return -1;
   const width = bins[0].end - bins[0].start;
   if (width <= 0) return -1;
   const i = Math.floor((t - bins[0].start) / width);
