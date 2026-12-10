@@ -63,20 +63,47 @@ export function transcriptOf(extensions: Record<string, { data?: unknown }> | un
   if (!data || typeof data !== "object") return null;
   const raw = data as { segments?: unknown; language?: unknown; duration_ms?: unknown; speakers?: unknown };
   if (!Array.isArray(raw.segments)) return null;
+  const source = raw.segments;
   const segments: TranscriptSegment[] = [];
-  for (const entry of raw.segments.slice(0, MAX_SEGMENTS)) {
+  // Speakers in turn order; meaningful as-is while the segments stay presorted.
+  const heard = new Set<string>();
+  let ordered = true;
+  let prevStart = 0;
+  let prevEnd = 0;
+  const limit = Math.min(source.length, MAX_SEGMENTS);
+  for (let i = 0; i < limit; i++) {
+    const entry = source[i];
     if (!entry || typeof entry !== "object") continue;
     const { start_ms, end_ms, text, speaker } = entry as Record<string, unknown>;
     if (!wholeMs(start_ms) || !wholeMs(end_ms) || end_ms < start_ms || typeof text !== "string") continue;
     const clean = text.replace(/\s+/g, " ").trim();
+    if (!clean) continue;
+    if (segments.length && (start_ms < prevStart || (start_ms === prevStart && end_ms < prevEnd))) ordered = false;
     const who = speakerOf(speaker);
-    if (clean) segments.push({ start_ms, end_ms, text: clean, ...(who ? { speaker: who } : {}) });
+    segments.push({ start_ms, end_ms, text: clean, ...(who ? { speaker: who } : {}) });
+    if (who) heard.add(who);
+    prevStart = start_ms;
+    prevEnd = end_ms;
   }
-  segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  if (!ordered) {
+    segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+    heard.clear();
+    for (let i = 0; i < segments.length; i++) {
+      const who = segments[i].speaker;
+      if (who) heard.add(who);
+    }
+  }
   // A speaker declared but never heard has no turn to show, filter or count.
-  const heard = new Set(segments.flatMap((s) => (s.speaker ? [s.speaker] : [])));
-  const declared = (Array.isArray(raw.speakers) ? raw.speakers.slice(0, MAX_SEGMENTS) : []).map(speakerOf);
-  const speakers = new Set([...declared.filter((s) => heard.has(s)), ...heard]);
+  const declared = Array.isArray(raw.speakers) ? raw.speakers : null;
+  const speakers = new Set<string>();
+  if (declared) {
+    const declaredLimit = Math.min(declared.length, MAX_SEGMENTS);
+    for (let i = 0; i < declaredLimit; i++) {
+      const who = speakerOf(declared[i]);
+      if (heard.has(who)) speakers.add(who);
+    }
+  }
+  for (const who of heard) speakers.add(who);
   return {
     segments,
     ...(speakers.size ? { speakers: [...speakers] } : {}),
@@ -109,14 +136,30 @@ export function activeSegment(segments: TranscriptSegment[], ms: number): number
 export const overlaps = (segment: TranscriptSegment, match: { start_ms: number; end_ms: number }) =>
   segment.start_ms < Math.max(match.end_ms, match.start_ms + 1) && segment.end_ms > match.start_ms;
 
+const LABEL_CACHE_MAX = 512;
+const speakerLabels = new Map<string, string>();
+const languageLabels = new Map<string, string>();
+
+function rememberLabel(cache: Map<string, string>, key: string, label: string): string {
+  if (cache.size >= LABEL_CACHE_MAX) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
+  cache.set(key, label);
+  return label;
+}
+
 /**
  * A speaker for display: a diarizer's raw ID ("speaker_0", "SPEAKER_01",
  * "spk-2") reads "Intervenant 1" (counted from one); a name, "Speaker 1"
  * included, is kept as given.
  */
 export function speakerLabel(speaker: string): string {
-  const id = speaker.trim().match(/^(?:speaker|spk)[_-]?(\d{1,4})$/i);
-  return id ? `Intervenant ${Number(id[1]) + 1}` : speaker.trim();
+  const key = speaker.trim();
+  const cached = speakerLabels.get(key);
+  if (cached !== undefined) return cached;
+  const id = key.match(/^(?:speaker|spk)[_-]?(\d{1,4})$/i);
+  return rememberLabel(speakerLabels, key, id ? `Intervenant ${Number(id[1]) + 1}` : key);
 }
 
 /** "2 intervenants", for a recording's card. */
@@ -129,14 +172,15 @@ export const SPEAKER_TONES = 8;
 export const speakerTone = (speakers: readonly string[], speaker: string) =>
   Math.max(0, speakers.indexOf(speaker)) % SPEAKER_TONES;
 
+const CLOCK_DIGITS = Array.from({ length: 60 }, (_, n) => (n < 10 ? "0" : "") + n);
+
 /** "04:12", or "1:02:09" past an hour; never negative, rounded down to the second. */
 export function clock(ms: number): string {
   const total = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  return h ? `${h}:${CLOCK_DIGITS[m]}:${CLOCK_DIGITS[s]}` : `${CLOCK_DIGITS[m]}:${CLOCK_DIGITS[s]}`;
 }
 
 /** "4 minutes 12 secondes", for screen readers. */
@@ -145,9 +189,11 @@ export function spokenClock(ms: number): string {
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
-  const part = (n: number, word: string) => (n ? [`${n} ${word}${n > 1 ? "s" : ""}`] : []);
-  const words = [...part(h, "heure"), ...part(m, "minute"), ...part(s, "seconde")];
-  return words.length ? words.join(" ") : "0 seconde";
+  let words = "";
+  if (h) words = `${h} heure${h > 1 ? "s" : ""}`;
+  if (m) words += `${words ? " " : ""}${m} minute${m > 1 ? "s" : ""}`;
+  if (s) words += `${words ? " " : ""}${s} seconde${s > 1 ? "s" : ""}`;
+  return words || "0 seconde";
 }
 
 const languageNames = (() => {
@@ -161,12 +207,17 @@ const languageNames = (() => {
 /** "Français" for "fr"; a name the endpoint spelled out is kept, "auto" is no language. */
 export function languageLabel(language?: string): string {
   const raw = (language || "").trim();
-  if (!raw || raw.toLowerCase() === "auto") return "";
-  if (/^[a-z]{2,3}(-[a-z0-9]{2,8})*$/i.test(raw)) {
-    const name = languageNames?.of(raw);
-    if (name && name.toLowerCase() !== raw.toLowerCase()) return name.charAt(0).toUpperCase() + name.slice(1);
+  const cached = languageLabels.get(raw);
+  if (cached !== undefined) return cached;
+  let label = "";
+  if (raw && raw.toLowerCase() !== "auto") {
+    label = raw.charAt(0).toUpperCase() + raw.slice(1);
+    if (/^[a-z]{2,3}(-[a-z0-9]{2,8})*$/i.test(raw)) {
+      const name = languageNames?.of(raw);
+      if (name && name.toLowerCase() !== raw.toLowerCase()) label = name.charAt(0).toUpperCase() + name.slice(1);
+    }
   }
-  return raw.charAt(0).toUpperCase() + raw.slice(1);
+  return rememberLabel(languageLabels, raw, label);
 }
 
 const FORMAT_NAMES: Record<string, string> = {
