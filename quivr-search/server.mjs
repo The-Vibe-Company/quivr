@@ -1112,7 +1112,12 @@ function decodeSegment(raw) {
 // Node's built-in fetch does not expose its Agent in Node 22. Reuse the
 // standard HTTP(S) agents for bounded JSON and part reads. Change streams
 // keep their separate transport, so they do not hold these slots open.
-const agentOptions = { keepAlive: true, timeout: 60_000, maxSockets: 64 };
+const agentOptions = {
+  keepAlive: true,
+  keepAliveMsecs: 60_000,
+  timeout: 60_000,
+  maxSockets: 64,
+};
 const httpAgent = new http.Agent(agentOptions);
 const httpsAgent = new https.Agent(agentOptions);
 const decompressors = new Map([
@@ -1280,8 +1285,9 @@ const fresh = (req, etag) =>
     .split(",")
     .some((value) => value.trim().replace(/^W\//, "") === etag.replace(/^W\//, ""));
 // A JSON answer. A successful read carries an ETag and is revalidated on each
-// use, so a browser reading the same snapshot or list again gets a 304.
-async function send(res, status, data, headers = {}) {
+// use, so a browser reading the same snapshot or list again gets a 304; a
+// caller may opt a dynamic answer out of that hashing.
+async function send(res, status, data, headers = {}, options = {}) {
   const req = res.req;
   const body = Buffer.from(JSON.stringify(data));
   const head = {
@@ -1302,10 +1308,12 @@ async function send(res, status, data, headers = {}) {
   head.Vary ??= "Accept-Encoding";
   let encoded;
   if (status === 200 && req.method === "GET") {
-    // The same JSON can be sent as identity, gzip or Brotli.
-    head.ETag = `W/${tag(body)}`;
+    // The same JSON can be sent as identity, gzip or Brotli. A dynamic
+    // search answer has no stable validator to earn the SHA-256.
+    const validated = options.etag !== false;
+    if (validated) head.ETag = `W/${tag(body)}`;
     head["Cache-Control"] = headers["Cache-Control"] ?? "private, no-cache";
-    if (fresh(req, head.ETag)) {
+    if (validated && fresh(req, head.ETag)) {
       res.writeHead(304, head);
       res.end();
       return;
@@ -1313,11 +1321,16 @@ async function send(res, status, data, headers = {}) {
     if (body.length >= COMPRESS_MIN) {
       const coding = encoding(req);
       if (coding) {
-        const cacheKey = `${head.ETag}:${coding}`;
-        let compressed = getCompressedJson(cacheKey);
-        if (!compressed) {
+        let compressed;
+        if (validated) {
+          const cacheKey = `${head.ETag}:${coding}`;
+          compressed = getCompressedJson(cacheKey);
+          if (!compressed) {
+            compressed = await compress(body, coding);
+            rememberCompressedJson(cacheKey, compressed);
+          }
+        } else {
           compressed = await compress(body, coding);
-          rememberCompressedJson(cacheKey, compressed);
         }
         head["Content-Encoding"] = coding;
         head["Content-Length"] = compressed.length;
@@ -1407,9 +1420,11 @@ function rememberRecordCorpus(recordId, corpusId) {
   }
 }
 
-async function seedRecordCorpora(items, signal) {
+function seedRecordCorpora(items, signal) {
   if (!Array.isArray(items) || !items.length) return;
-  const allowed = new Set(await readable());
+  // The corpora already resolved for this request; a revalidation may run in
+  // the background, but seeding must not wait on it.
+  const allowed = new Set(corpora.readableCached());
   signal?.throwIfAborted();
   for (const item of items) {
     const source = item?.source;
@@ -1737,8 +1752,8 @@ async function handle(req, res) {
     ) {
       if (!authenticated(req))
         throw fail(401, "Ouvrez la démo pour continuer.");
-      // Ordinary requests refresh near expiry and wait once the check expires.
-      // Session always waits for the latest check.
+      // Ordinary requests serve the known corpus while a stale check refreshes
+      // in the background. Session always waits for the latest check.
       await corpora.confirm({ fresh: path === "/demo/session" });
       const id = await corpora.ready();
       if (path === "/demo/session" && req.method === "GET") {
@@ -1794,7 +1809,20 @@ async function handle(req, res) {
         // The Explorer validates the search profile alongside the other query parameters.
         const page = await explorer.page(url.searchParams, left.signal);
         await seedRecordCorpora(page.items);
-        await send(res, 200, page);
+        // Relay the engine's phases as the direct search route does, and keep
+        // them for the Admin tab's per-phase numbers.
+        const timing = page.timing && Object.keys(page.timing).length
+          ? Object.entries(page.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
+          : "";
+        if (timing) searchPhases.record(timing);
+        const searching = Boolean((url.searchParams.get("q") || "").trim());
+        await send(
+          res,
+          200,
+          page,
+          timing ? { "Server-Timing": timing } : {},
+          { etag: !searching },
+        );
         return;
       }
       if (path === "/demo/explore/facets" && req.method === "GET") {
