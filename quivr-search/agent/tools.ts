@@ -175,6 +175,12 @@ export function quotedSpans(question: string): string[] {
   return spans.slice(0, MAX_NAMED);
 }
 
+/** What a search gives back: the text for the model and, for a title look-up, the document it found. */
+export interface SearchOutcome extends ModelText {
+  /** The document with the exact title, and whether the only text found of it is the headline itself. */
+  titled?: { record_id: string; version_id: string; headlineOnly: boolean };
+}
+
 /** The arguments of a search, as the tool takes them and as the turn itself makes them. */
 export interface SearchInput {
   query: string;
@@ -195,7 +201,7 @@ export interface SearchInput {
  * budget and in the steps, over the same scope, modalities and predicates, of which only a hit whose title is that
  * span is kept. What the model is told is what the engine found: a document with that exact title.
  */
-export async function runSearch(turn: Turn, input: SearchInput, title?: string): Promise<ModelText> {
+export async function runSearch(turn: Turn, input: SearchInput, title?: string): Promise<SearchOutcome> {
   const { scope } = turn.options;
   const scopeSet = new Set(scope);
   const id = turn.stepId();
@@ -314,10 +320,14 @@ export async function runSearch(turn: Turn, input: SearchInput, title?: string):
   // The engine's signals belong to the question's own search: a look-up of a title that finds nothing is not one.
   const notes = wanted === undefined ? signals(turn, result) : [];
   // What is told is read from the ledger's own entries, as the engine returned them: a document with this exact title.
-  if (wanted !== undefined && kept.length)
-    notes.push(`le moteur a trouvé un document au titre exact : « ${plainTitle(kept[0].title)} » ${[...new Set(kept.map((e) => `[${e.handle}]`))].join(" ")} ; lis-le avec read_record si l’extrait ne suffit pas.`);
+  const found = wanted !== undefined ? kept[0] : undefined;
+  // The only text the engine returned of that document is its headline: the excerpt is the title, not the document.
+  const headlineOnly = found !== undefined && kept.filter((e) => e.record_id === found.record_id).every((e) => titleKey(e.quote) === wanted);
+  if (found)
+    notes.push(`le moteur a trouvé un document au titre exact : « ${plainTitle(found.title)} » ${[...new Set(kept.map((e) => `[${e.handle}]`))].join(" ")} ; ${headlineOnly ? "cet extrait est le titre lui-même, pas le texte du document ; " : ""}lis-le avec read_record si l’extrait ne suffit pas.`);
   turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
-  return framed(turn, kept, notes, wanted === undefined ? "Aucun passage trouvé." : "Aucun document n’a ce titre exact.");
+  const text = framed(turn, kept, notes, wanted === undefined ? "Aucun passage trouvé." : "Aucun document n’a ce titre exact.").text;
+  return { text, ...(found ? { titled: { record_id: found.record_id, version_id: found.version_id, headlineOnly } } : {}) };
 }
 
 /** The longest query the `search` tool takes; the user's question is clipped to it, never reworded. */
@@ -336,16 +346,151 @@ const QUERY_CODE_POINTS = 500;
 export async function searchQuestion(turn: Turn, question: string): Promise<ModelMessage[]> {
   if (turn.budget.search < 1 || !question) return [];
   const query = Array.from(question).slice(0, QUERY_CODE_POINTS).join("");
-  const asked: { toolCallId: string; query: string; text: string }[] = [];
+  const asked: { toolCallId: string; toolName: "search" | "read_record"; input: Record<string, string>; text: string }[] = [];
   // Each quoted span is its own search of the budget, first so that its passages lead the evidence. The question's
   // own search and one search of the model's are kept: a span past that is left to the model.
   const spans = quotedSpans(question).slice(0, Math.max(0, turn.budget.search - 2));
-  for (const [i, span] of spans.entries()) asked.push({ toolCallId: `initial_title_search_${i + 1}`, query: span, text: (await runSearch(turn, { query: span, mode: "hybrid" }, span)).text });
-  asked.push({ toolCallId: "initial_search", query, text: (await runSearch(turn, { query, mode: "hybrid" })).text });
+  for (const [i, span] of spans.entries()) {
+    const found = await runSearch(turn, { query: span, mode: "hybrid" }, span);
+    asked.push({ toolCallId: `initial_title_search_${i + 1}`, toolName: "search", input: { query: span }, text: found.text });
+    // A title hit that is only the headline says nothing of the document: its text is read, as a read of the
+    // budget, when the model is left a read of its own after it.
+    if (found.titled?.headlineOnly && turn.budget.read - turn.counts.read >= 2) {
+      const input = { record_id: found.titled.record_id, version_id: found.titled.version_id };
+      asked.push({ toolCallId: `initial_title_read_${i + 1}`, toolName: "read_record", input, text: (await runRead(turn, input, true)).text });
+    }
+  }
+  asked.push({ toolCallId: "initial_search", toolName: "search", input: { query }, text: (await runSearch(turn, { query, mode: "hybrid" })).text });
   return [
-    { role: "assistant", content: asked.map((a) => ({ type: "tool-call" as const, toolCallId: a.toolCallId, toolName: "search", input: { query: a.query } })) },
-    { role: "tool", content: asked.map((a) => ({ type: "tool-result" as const, toolCallId: a.toolCallId, toolName: "search", output: { type: "text" as const, value: a.text } })) },
+    { role: "assistant", content: asked.map((a) => ({ type: "tool-call" as const, toolCallId: a.toolCallId, toolName: a.toolName, input: a.input })) },
+    { role: "tool", content: asked.map((a) => ({ type: "tool-result" as const, toolCallId: a.toolCallId, toolName: a.toolName, output: { type: "text" as const, value: a.text } })) },
   ];
+}
+
+/** What a read takes, as the `read_record` tool takes it. */
+export interface ReadInput {
+  record_id: string;
+  version_id?: string;
+  part_key?: string;
+  around_offset?: number;
+  offset?: number;
+  max_chars?: number;
+}
+
+/**
+ * One read of the turn, whoever asks for it: the model through `read_record`, or the turn itself for the document a
+ * quoted title found (`afterTitle`). The read budget, the steps, the scope, withdrawal and currency checks, the egress
+ * fence and the ledger are the same for both. After a title, the headline Part (the Part the manifest gives the role
+ * `title`) is left out when the document has any other text, since the title hit already is the headline.
+ */
+export async function runRead(turn: Turn, input: ReadInput, afterTitle = false): Promise<ModelText> {
+  const { scope } = turn.options;
+  const scopeSet = new Set(scope);
+  const id = turn.stepId();
+  const known = turn.seen.get(input.record_id);
+  turn.phase("read");
+  const base = { kind: "read" as const, record_id: input.record_id, ...(known ? { title: known.title } : {}) };
+  if (!known) {
+    turn.step(id, { ...base, status: "error", message: STEP_ERRORS.unknownRecord });
+    return refuse("Ce document n’a pas été trouvé par une recherche : lis seulement des documents déjà trouvés.");
+  }
+  if (turn.counts.read >= turn.budget.read) {
+    turn.budgetExhausted = true;
+    turn.step(id, { ...base, status: "error", message: STEP_ERRORS.budget });
+    return refuse("Budget de lectures atteint : arrête-toi.");
+  }
+  turn.counts.read++;
+  turn.step(id, { ...base, status: "running" });
+  const started = turn.options.now();
+  const window = Math.min(input.max_chars ?? turn.budget.readChars, turn.budget.readChars);
+  let result: Json;
+  try {
+    result = await turn.options.mcp.call(
+      "read_record",
+      {
+        record_id: input.record_id,
+        ...(input.version_id ? { version_id: input.version_id } : {}),
+        ...(input.part_key ? { part_keys: [input.part_key] } : {}),
+        ...(input.around_offset !== undefined ? { around_offset: input.around_offset } : input.offset !== undefined ? { offset: input.offset } : {}),
+        max_chars: window,
+      },
+      turn.options.signal,
+    );
+  } catch (error) {
+    if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
+    turn.step(id, { ...base, status: "error", message: STEP_ERRORS.failed });
+    return refuse("La lecture a échoué.");
+  }
+  const record = asObject(result.record);
+  const version = asObject(result.version);
+  const corpus_id = asString(asObject(record?.source)?.corpus_id);
+  const version_id = asString(version?.version_id);
+  if (!corpus_id || !scopeSet.has(corpus_id) || !version_id) {
+    turn.step(id, { ...base, status: "error", message: STEP_ERRORS.outOfScope });
+    return refuse("Ce document est hors périmètre.");
+  }
+  if (result.withdrawn !== false || result.is_current !== true) {
+    turn.unverified++;
+    turn.caveat("unverified_dropped", { count: turn.unverified });
+    turn.step(id, { ...base, status: "done", hits: 0, latency_ms: Math.round(turn.options.now() - started) });
+    return refuse(
+      result.withdrawn === true
+        ? "Ce document a été retiré : ne l’utilise pas."
+        : "Cette version a été remplacée : relis le document sans version_id pour obtenir la version courante.",
+    );
+  }
+  const kept: Evidence[] = [];
+  const manifestParts = asArray(asObject(version?.manifest)?.parts);
+  // A read narrowed to some Parts leaves out their parents, and a parent is what says whether a
+  // Part is a picture's caption or a recording's transcript: fetch the missing ancestors first.
+  const kinds = classifyParts([...manifestParts, ...(await ancestorsOf(turn, input.record_id, version_id, manifestParts))]);
+  let candidates: { part_key: string; modality: "text" | "audio"; start: number; end: number; text: string }[] = [];
+  for (const raw of manifestParts) {
+    const part = asObject(raw);
+    const part_key = asString(part?.key);
+    const text = asString(asObject(part?.content)?.text);
+    // Only text is ever read; a blob is never sent.
+    if (!part || !part_key || asString(asObject(part.content)?.kind) !== "text" || text === undefined) continue;
+    // Each Part is judged on its own: what a picture produced is withheld, and a Part of a
+    // modality outside the turn's scope is left out, whatever the hit that led here was.
+    const modality = kinds.get(part_key) ?? "unknown";
+    // What a picture produced, and a Part whose provenance could not be resolved, are withheld:
+    // missing context never authorizes text.
+    if (modality === "media" || modality === "unknown" || mediaDerivedRole(part)) {
+      turn.withheld++;
+      continue;
+    }
+    if (!turn.options.modalities.includes(modality)) continue;
+    const base0 = asInt(part.window_start) ?? 0;
+    for (const p of passagesOf(text, base0, PASSAGE_CODE_POINTS)) candidates.push({ part_key, modality, ...p });
+  }
+  // After a title, the text is what is not the headline; a document with nothing else is said to be only its headline.
+  let headlineOnly = false;
+  if (afterTitle) {
+    const headlines = new Set(manifestParts.map((part) => (asString(asObject(part)?.role) === "title" ? asString(asObject(part)?.key) : undefined)));
+    const text = candidates.filter((c) => !headlines.has(c.part_key));
+    headlineOnly = text.length === 0;
+    if (!headlineOnly) candidates = text;
+  }
+  if (turn.withheld) turn.caveat("media_withheld", { count: turn.withheld });
+  // Keep the passages nearest the requested position when there are more than the budget allows.
+  const centre = input.around_offset ?? input.offset ?? 0;
+  if (candidates.length > turn.budget.passagesPerRead)
+    candidates = [...candidates].sort((a, b) => Math.abs(a.start - centre) - Math.abs(b.start - centre)).slice(0, turn.budget.passagesPerRead);
+  candidates.sort((a, b) => a.start - b.start);
+  for (const c of candidates) {
+    kept.push(
+      turn.ledger.add({
+        record_id: input.record_id, version_id, corpus_id, part_key: c.part_key, start: c.start, end: c.end, quote: c.text,
+        title: known.title, modality: c.modality,
+        ...(known.published_at ? { published_at: known.published_at } : {}), ...(known.accepted_at ? { accepted_at: known.accepted_at } : {}),
+        ...(known.source ? { source: known.source } : {}),
+      }),
+    );
+  }
+  turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
+  const notes = headlineOnly && kept.length ? ["ce document n’a pas d’autre texte que son titre : ne présente pas ce titre comme son contenu."] : [];
+  return framed(turn, kept, notes, "Rien à lire dans cette fenêtre.");
 }
 
 export function buildTools(turn: Turn): ToolSet {
@@ -365,7 +510,7 @@ export function buildTools(turn: Turn): ToolSet {
       language: z.string().min(2).max(12).optional(),
       limit: z.number().int().min(1).max(20).optional(),
     }),
-    execute: (input) => runSearch(turn, input),
+    execute: async (input) => ({ text: (await runSearch(turn, input)).text }),
     toModelOutput: ({ output }) => ({ type: "text", value: (output as ModelText).text }),
   });
 
@@ -381,104 +526,7 @@ export function buildTools(turn: Turn): ToolSet {
       offset: z.number().int().min(0).optional(),
       max_chars: z.number().int().min(200).max(6000).optional(),
     }),
-    async execute(input): Promise<ModelText> {
-      const id = turn.stepId();
-      const known = turn.seen.get(input.record_id);
-      turn.phase("read");
-      const base = { kind: "read" as const, record_id: input.record_id, ...(known ? { title: known.title } : {}) };
-      if (!known) {
-        turn.step(id, { ...base, status: "error", message: STEP_ERRORS.unknownRecord });
-        return refuse("Ce document n’a pas été trouvé par une recherche : lis seulement des documents déjà trouvés.");
-      }
-      if (turn.counts.read >= turn.budget.read) {
-        turn.budgetExhausted = true;
-        turn.step(id, { ...base, status: "error", message: STEP_ERRORS.budget });
-        return refuse("Budget de lectures atteint : arrête-toi.");
-      }
-      turn.counts.read++;
-      turn.step(id, { ...base, status: "running" });
-      const started = turn.options.now();
-      const window = Math.min(input.max_chars ?? turn.budget.readChars, turn.budget.readChars);
-      let result: Json;
-      try {
-        result = await turn.options.mcp.call(
-          "read_record",
-          {
-            record_id: input.record_id,
-            ...(input.version_id ? { version_id: input.version_id } : {}),
-            ...(input.part_key ? { part_keys: [input.part_key] } : {}),
-            ...(input.around_offset !== undefined ? { around_offset: input.around_offset } : input.offset !== undefined ? { offset: input.offset } : {}),
-            max_chars: window,
-          },
-          turn.options.signal,
-        );
-      } catch (error) {
-        if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
-        turn.step(id, { ...base, status: "error", message: STEP_ERRORS.failed });
-        return refuse("La lecture a échoué.");
-      }
-      const record = asObject(result.record);
-      const version = asObject(result.version);
-      const corpus_id = asString(asObject(record?.source)?.corpus_id);
-      const version_id = asString(version?.version_id);
-      if (!corpus_id || !scopeSet.has(corpus_id) || !version_id) {
-        turn.step(id, { ...base, status: "error", message: STEP_ERRORS.outOfScope });
-        return refuse("Ce document est hors périmètre.");
-      }
-      if (result.withdrawn !== false || result.is_current !== true) {
-        turn.unverified++;
-        turn.caveat("unverified_dropped", { count: turn.unverified });
-        turn.step(id, { ...base, status: "done", hits: 0, latency_ms: Math.round(turn.options.now() - started) });
-        return refuse(
-          result.withdrawn === true
-            ? "Ce document a été retiré : ne l’utilise pas."
-            : "Cette version a été remplacée : relis le document sans version_id pour obtenir la version courante.",
-        );
-      }
-      const kept: Evidence[] = [];
-      const manifestParts = asArray(asObject(version?.manifest)?.parts);
-      // A read narrowed to some Parts leaves out their parents, and a parent is what says whether a
-      // Part is a picture's caption or a recording's transcript: fetch the missing ancestors first.
-      const kinds = classifyParts([...manifestParts, ...(await ancestorsOf(turn, input.record_id, version_id, manifestParts))]);
-      let candidates: { part_key: string; modality: "text" | "audio"; start: number; end: number; text: string }[] = [];
-      for (const raw of manifestParts) {
-        const part = asObject(raw);
-        const part_key = asString(part?.key);
-        const text = asString(asObject(part?.content)?.text);
-        // Only text is ever read; a blob is never sent.
-        if (!part || !part_key || asString(asObject(part.content)?.kind) !== "text" || text === undefined) continue;
-        // Each Part is judged on its own: what a picture produced is withheld, and a Part of a
-        // modality outside the turn's scope is left out, whatever the hit that led here was.
-        const modality = kinds.get(part_key) ?? "unknown";
-        // What a picture produced, and a Part whose provenance could not be resolved, are withheld:
-        // missing context never authorizes text.
-        if (modality === "media" || modality === "unknown" || mediaDerivedRole(part)) {
-          turn.withheld++;
-          continue;
-        }
-        if (!turn.options.modalities.includes(modality)) continue;
-        const base0 = asInt(part.window_start) ?? 0;
-        for (const p of passagesOf(text, base0, PASSAGE_CODE_POINTS)) candidates.push({ part_key, modality, ...p });
-      }
-      if (turn.withheld) turn.caveat("media_withheld", { count: turn.withheld });
-      // Keep the passages nearest the requested position when there are more than the budget allows.
-      const centre = input.around_offset ?? input.offset ?? 0;
-      if (candidates.length > turn.budget.passagesPerRead)
-        candidates = [...candidates].sort((a, b) => Math.abs(a.start - centre) - Math.abs(b.start - centre)).slice(0, turn.budget.passagesPerRead);
-      candidates.sort((a, b) => a.start - b.start);
-      for (const c of candidates) {
-        kept.push(
-          turn.ledger.add({
-            record_id: input.record_id, version_id, corpus_id, part_key: c.part_key, start: c.start, end: c.end, quote: c.text,
-            title: known.title, modality: c.modality,
-            ...(known.published_at ? { published_at: known.published_at } : {}), ...(known.accepted_at ? { accepted_at: known.accepted_at } : {}),
-            ...(known.source ? { source: known.source } : {}),
-          }),
-        );
-      }
-      turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
-      return framed(turn, kept, [], "Rien à lire dans cette fenêtre.");
-    },
+    execute: (input) => runRead(turn, input),
     toModelOutput: ({ output }) => ({ type: "text", value: (output as ModelText).text }),
   });
 

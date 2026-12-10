@@ -74,6 +74,17 @@ export const RECORDS = {
     corpus: "crp_a", source: "harbour-office", title: "Lifebuoy Inspection Log", modality: "text", language: "fr",
     published_at: "2025-01-12T08:00:00Z", versions: [{ id: "ver_log_1", parts: { body: "Inspection entries.\n\nThe starboard lifebuoy was replaced in May." } }],
   },
+  // A syndicated article: its headline is a Part of its own and the body never repeats it, so a search on the
+  // title finds the headline Part and nothing of the text.
+  rec_wire: {
+    corpus: "crp_a", source: "wire", title: "Harbour Dredging Update", modality: "text", language: "en",
+    published_at: "2025-03-20T08:00:00Z", versions: [{ id: "ver_wire_1", parts: { title: "Harbour Dredging Update", body: "Excavation of the east basin starts in June.\n\nThe works will last eleven weeks." } }],
+  },
+  // A Record whose only text is its headline.
+  rec_headline: {
+    corpus: "crp_a", source: "wire", title: "Dockside Headline Digest", modality: "text", language: "en",
+    published_at: "2025-03-21T08:00:00Z", versions: [{ id: "ver_headline_1", parts: { title: "Dockside Headline Digest" } }],
+  },
   rec_private: {
     corpus: "crp_private", source: "interne", title: "Note interne", modality: "text", published_at: "2025-01-01T00:00:00Z",
     versions: [{ id: "ver_private_1", parts: { body: "Le pont à haubans: note interne hors périmètre." } }],
@@ -140,7 +151,9 @@ function search(args, allowed, leakImages = false, omitSource = false) {
     for (const [partKey, text] of Object.entries(version.parts)) {
       if (modalities && !modalities.includes(r.partModality?.[partKey] ?? r.modality) && !leakImages) continue;
       for (const p of passages(text)) {
-        if (want.some((t) => p.text.toLowerCase().includes(t) || r.title.toLowerCase().includes(t))) items.push(hitOf(id, r, version, partKey, p, 0));
+        // The index ranks a Record's title; a Record that keeps its title in a Part of its own is found by that Part.
+        const byTitle = !("title" in version.parts) && r.title.toLowerCase();
+        if (want.some((t) => p.text.toLowerCase().includes(t) || (byTitle && byTitle.includes(t)))) items.push(hitOf(id, r, version, partKey, p, 0));
       }
     }
   }
@@ -172,7 +185,7 @@ function readRecord(args, allowed, transcript = "ok", diverge) {
     .filter(([key]) => !args.part_keys || args.part_keys.includes(key))
     .map(([key, text]) => {
       const all = cps(text);
-      const role = key === "caption" ? "caption" : "body";
+      const role = key === "caption" ? "caption" : key === "title" ? "title" : "body";
       const parent = r.parents?.[key] ? { parent_key: r.parents[key] } : {};
       if (!windowed) return { key, role, ...parent, content: { kind: "text", text } };
       const centre = args.around_offset ?? args.offset ?? 0;
