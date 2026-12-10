@@ -51,7 +51,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
-        fetch-depth: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && '0' || '2' }}
+        fetch-depth: 2
         ref: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('refs/pull/{0}/merge', github.event.pull_request.number) || inputs.ref || github.sha }}
         persist-credentials: false
     - name: Resolve the immutable commit for every verification job
@@ -134,7 +134,8 @@ jobs:
         cache-dependency-path: |
           scripts/ci-requirements-*.txt
           scripts/ci-constraints.txt
-    - run: python3 scripts/ci_fetch.py -- pip install --require-hashes -r scripts/ci-requirements-base.txt
+    - if: matrix.group != 'go' && matrix.group != 'sdk-go'
+      run: python3 scripts/ci_fetch.py -- pip install --require-hashes -r scripts/ci-requirements-base.txt
     - if: startsWith(matrix.group, 'eval-')
       run: |
         python3 scripts/ci_fetch.py -- pip install --require-hashes -r scripts/ci-requirements-eval.txt
@@ -231,6 +232,10 @@ jobs:
       with:
         ref: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
         persist-credentials: false
+        sparse-checkout: |
+          scripts/ci_select.py
+          scripts/image_context.py
+        sparse-checkout-cone-mode: false
     - run: python3 scripts/ci_select.py --aggregate check
       env:
         CI_NEEDS: ${{ toJSON(needs) }}
@@ -685,6 +690,10 @@ jobs:
       with:
         ref: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
         persist-credentials: false
+        sparse-checkout: |
+          scripts/ci_select.py
+          scripts/image_context.py
+        sparse-checkout-cone-mode: false
     - run: python3 scripts/ci_select.py --aggregate verify
       env:
         CI_NEEDS: ${{ toJSON(needs) }}
