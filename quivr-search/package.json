@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "start": "node server.mjs",
-    "test": "npm run --silent test:unit && npm run --silent test:browser",
+    "test": "npm run --silent test:unit && playwright test",
     "test:browser": "playwright test",
     "test:unit": "node --test --test-timeout=10000 --test-reporter=./tests/unit-progress.mjs --test-reporter-destination=stdout --test-reporter=spec --test-reporter-destination=stdout tests/*.test.mjs",
     "test:live-demo": "node scripts/demo-tester-army.mjs",
