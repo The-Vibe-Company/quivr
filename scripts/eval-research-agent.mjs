@@ -402,7 +402,7 @@ function score({ turn, result, catalog, corpora, budget }) {
         && span.text.trim() === text.slice(span.start_rune, span.end_rune).join("").trim())
       && citation.start_ms === Math.min(...timedSpans.map((span) => span.start_ms))
       && citation.end_ms === Math.max(...timedSpans.map((span) => span.end_ms))
-      : citation.modality === "text";
+      : citation.modality === "text" && citation.start_ms === undefined && citation.end_ms === undefined;
     if (!modalityMatches) fail("provenance_validity", `${label} has no valid modality or playback window`);
     if (exact && modalityMatches && !record.withdrawn && citation.version_id === record.versionId && references.has(handle)) {
       for (const anchor of turn.anchors) {
@@ -451,7 +451,7 @@ function score({ turn, result, catalog, corpora, budget }) {
 
   const { total_tokens: tokens, input_tokens: input, output_tokens: output, steps,
     usage_reported: reported, tool_calls: toolCalls } = result.usage ?? {};
-  const complete = [input, output, tokens].every((count) => Number.isSafeInteger(count) && count >= 0)
+  const complete = [input, output, tokens, toolCalls].every((count) => Number.isSafeInteger(count) && count >= 0)
     && tokens === input + output;
   const serverOnly = verifiedRefusal && steps === 0 && tokens === 0 && toolCalls === 0;
   const modelTurn = Number.isSafeInteger(steps) && steps > 0 && steps <= budget.steps

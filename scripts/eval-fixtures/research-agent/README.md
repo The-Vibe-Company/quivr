@@ -48,8 +48,9 @@ The research model receives evidence only through the public demo and MCP
 paths. Keep `cases.mjs`, `corpus.mjs`, and `audio.mjs` frozen.
 
 To run directly against an independently configured synthetic test stack, set
-`QUIVR_EVAL_API_KEY` and `DEMO_PASSWORD`. Give the demo and its non-delegated MCP
-read key access to the split's named dated and undated fixture corpora.
+`QUIVR_EVAL_API_KEY` with corpus, content and blob read/write permissions, plus
+`DEMO_PASSWORD` when enabled. Give the demo and its non-delegated MCP read key
+access to the split's named dated and undated fixture corpora.
 
 ```sh
 node scripts/eval-research-agent.mjs --split dev \
