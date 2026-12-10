@@ -66,7 +66,63 @@ func (c configuration) documentInput(title, body string) string {
 	if title == "" {
 		title = "none"
 	}
-	return strings.NewReplacer("{prefix}", c.DocumentPrefix, "{title}", title, "{text}", body).Replace(c.DocumentTemplate)
+	return expandDocumentTemplate(c.DocumentTemplate, c.DocumentPrefix, title, body)
+}
+
+// expandDocumentTemplate substitutes {prefix}, {title} and {text} in one
+// left-to-right pass. Substituted values are never re-scanned, so literal
+// placeholder text inside prefix/title/body is emitted verbatim. This matches
+// strings.NewReplacer, whose generic algorithm is also non-recursive; none of
+// the three placeholders is a prefix of another, so at most one can match at
+// any position and argument-order priority cannot change the result.
+func expandDocumentTemplate(template, prefix, title, body string) string {
+	size := len(template)
+	for rest := template; ; {
+		i := strings.IndexByte(rest, '{')
+		if i < 0 {
+			break
+		}
+		rest = rest[i:]
+		switch {
+		case strings.HasPrefix(rest, "{prefix}"):
+			size += len(prefix) - len("{prefix}")
+			rest = rest[len("{prefix}"):]
+		case strings.HasPrefix(rest, "{title}"):
+			size += len(title) - len("{title}")
+			rest = rest[len("{title}"):]
+		case strings.HasPrefix(rest, "{text}"):
+			size += len(body) - len("{text}")
+			rest = rest[len("{text}"):]
+		default:
+			rest = rest[1:]
+		}
+	}
+	var b strings.Builder
+	b.Grow(size)
+	for rest := template; ; {
+		i := strings.IndexByte(rest, '{')
+		if i < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:i])
+		rest = rest[i:]
+		switch {
+		case strings.HasPrefix(rest, "{prefix}"):
+			b.WriteString(prefix)
+			rest = rest[len("{prefix}"):]
+		case strings.HasPrefix(rest, "{title}"):
+			b.WriteString(title)
+			rest = rest[len("{title}"):]
+		case strings.HasPrefix(rest, "{text}"):
+			b.WriteString(body)
+			rest = rest[len("{text}"):]
+		default:
+			b.WriteByte('{')
+			rest = rest[1:]
+		}
+	}
+	return b.String()
 }
 
 // noOffsetsJSONSize is the length of `,"no_offsets":true`.
@@ -185,7 +241,21 @@ func encodeOne(ctx context.Context, t tokenCounter, text string, special bool) (
 	return out[0], nil
 }
 func paragraphText(group []paragraph) string {
+	switch len(group) {
+	case 0:
+		return ""
+	case 1:
+		return group[0].text
+	}
+	total := 0
+	for i, p := range group {
+		if i > 0 && (p.key != group[i-1].key || p.start != group[i-1].end) {
+			total += len(sourceSeparator)
+		}
+		total += len(p.text)
+	}
 	var b strings.Builder
+	b.Grow(total)
 	for i, p := range group {
 		if i > 0 && (p.key != group[i-1].key || p.start != group[i-1].end) {
 			b.WriteString(sourceSeparator)
