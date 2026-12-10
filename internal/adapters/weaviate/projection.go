@@ -63,14 +63,15 @@ type Store struct {
 	// LockVectorSchema serializes class schema updates across processes.
 	LockVectorSchema func(context.Context, string) (func(), error)
 	// vectors remembers the named vectors known to exist, by collection.
-	vectors            *sync.Map
-	vectorSchema       *semaphore.Weighted
-	pathseerSupported  atomic.Bool
-	metadataMu         sync.Mutex
-	metadataProperties map[string]bool
-	displaySchemaProbe map[string]time.Time
-	schemaSync         map[string]*semaphore.Weighted
-	metrics            atomic.Pointer[telemetry.DependencyMetrics]
+	vectors               *sync.Map
+	vectorSchema          *semaphore.Weighted
+	pathseerSupported     atomic.Bool
+	rq1CenteringSupported atomic.Bool
+	metadataMu            sync.Mutex
+	metadataProperties    map[string]bool
+	displaySchemaProbe    map[string]time.Time
+	schemaSync            map[string]*semaphore.Weighted
+	metrics               atomic.Pointer[telemetry.DependencyMetrics]
 
 	catalogSchemaExpiry atomic.Pointer[time.Time]
 	// bulkWrites admits bulk-class gRPC batch writes; nil admits all.
@@ -141,10 +142,9 @@ const defaultFlatSearchCutoff = 40000
 // vectorConfig declares an HNSW named vector stored as index says; a nil
 // index (a space recorded before index settings) gets the default. "none"
 // also opts out of a quantization the database applies by default. RQ-4
-// graphs are created centered, and so are RQ-1 graphs once the server is known
-// to run 1.40 or later (the version PathSeer also requires). Graphs already
-// created keep their format.
-func vectorConfig(metric string, index *content.VectorIndex, filterStrategy string) map[string]any {
+// graphs are created centered, and so are RQ-1 graphs when centerRQ1 is true
+// (Weaviate 1.41 or later). Graphs already created keep their format.
+func vectorConfig(metric string, index *content.VectorIndex, filterStrategy string, centerRQ1 bool) map[string]any {
 	config := map[string]any{
 		"distance": distance(metric), "filterStrategy": filterStrategy, "flatSearchCutoff": defaultFlatSearchCutoff,
 	}
@@ -154,7 +154,7 @@ func vectorConfig(metric string, index *content.VectorIndex, filterStrategy stri
 	}
 	if bits, limit := rqConfig(index); bits != 0 {
 		rq := map[string]any{"enabled": true, "bits": bits, "rescoreLimit": limit}
-		if bits == 4 || (bits == 1 && filterStrategy == filterPathseer) {
+		if bits == 4 || (bits == 1 && centerRQ1) {
 			rq["centering"] = true
 		}
 		config["rq"] = rq
@@ -210,29 +210,74 @@ func rqSetting(raw any, index *content.VectorIndex) (map[string]any, int, bool) 
 	return rq, limit, true
 }
 
+// parseServerVersion parses a Weaviate "major.minor.patch..." version string.
+func parseServerVersion(version string) (major, minor int, ok bool) {
+	parts := strings.SplitN(version, ".", 3)
+	if len(parts) != 3 {
+		return 0, 0, false
+	}
+	major, majorErr := strconv.Atoi(parts[0])
+	minor, minorErr := strconv.Atoi(parts[1])
+	patch, _, _ := strings.Cut(parts[2], "-")
+	patch, _, _ = strings.Cut(patch, "+")
+	_, patchErr := strconv.ParseUint(patch, 10, 32)
+	if majorErr != nil || minorErr != nil || patchErr != nil || major < 0 || minor < 0 {
+		return 0, 0, false
+	}
+	return major, minor, true
+}
+
+func serverVersionAtLeast(major, minor, minMajor, minMinor int) bool {
+	return major > minMajor || (major == minMajor && minor >= minMinor)
+}
+
+// probeServerCapabilities queries /v1/meta and latches version-gated HNSW
+// capabilities: PathSeer (1.40+) and centered RQ-1 (1.41+).
+func (s *Store) probeServerCapabilities(ctx context.Context) {
+	var meta struct {
+		Version string `json:"version"`
+	}
+	if _, err := s.call(ctx, http.MethodGet, "/v1/meta", nil, &meta); err != nil {
+		return
+	}
+	major, minor, ok := parseServerVersion(meta.Version)
+	if !ok {
+		return
+	}
+	if serverVersionAtLeast(major, minor, 1, 40) {
+		s.pathseerSupported.Store(true)
+	}
+	if serverVersionAtLeast(major, minor, 1, 41) {
+		s.rq1CenteringSupported.Store(true)
+	}
+}
+
 // Before 1.40, Weaviate rejects PathSeer during collection creation and updates.
 // Use ACORN until the endpoint reports a version that supports PathSeer.
 func (s *Store) hnswFilterStrategy(ctx context.Context) string {
 	if s.pathseerSupported.Load() {
 		return filterPathseer
 	}
-	var meta struct {
-		Version string `json:"version"`
-	}
-	if _, err := s.call(ctx, http.MethodGet, "/v1/meta", nil, &meta); err != nil {
-		return filterAcorn
-	}
-	if parts := strings.SplitN(meta.Version, ".", 3); len(parts) == 3 {
-		major, majorErr := strconv.Atoi(parts[0])
-		minor, err := strconv.Atoi(parts[1])
-		patch, _, _ := strings.Cut(parts[2], "-")
-		patch, _, _ = strings.Cut(patch, "+")
-		if _, patchErr := strconv.ParseUint(patch, 10, 32); majorErr == nil && err == nil && patchErr == nil && (major > 1 || (major == 1 && minor >= 40)) {
-			s.pathseerSupported.Store(true)
-			return filterPathseer
-		}
+	s.probeServerCapabilities(ctx)
+	if s.pathseerSupported.Load() {
+		return filterPathseer
 	}
 	return filterAcorn
+}
+
+// newVectorCapabilities returns the HNSW filter strategy and RQ-1 centering
+// capability for creating a vector with index, probing /v1/meta at most once.
+func (s *Store) newVectorCapabilities(ctx context.Context, index *content.VectorIndex) (filterStrategy string, centerRQ1 bool) {
+	needRQ1 := index != nil && index.Quantization == content.QuantizationRQ1
+	if !s.pathseerSupported.Load() || (needRQ1 && !s.rq1CenteringSupported.Load()) {
+		s.probeServerCapabilities(ctx)
+	}
+	if s.pathseerSupported.Load() {
+		filterStrategy = filterPathseer
+	} else {
+		filterStrategy = filterAcorn
+	}
+	return filterStrategy, s.rq1CenteringSupported.Load()
 }
 
 func needsPathseer(config map[string]any, strategy string) bool {
@@ -371,10 +416,33 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		configs = map[string]any{}
 	}
 	var filterStrategy string
+	if s.pathseerSupported.Load() {
+		filterStrategy = filterPathseer
+	}
+	centerRQ1 := s.rq1CenteringSupported.Load()
 	for _, raw := range configs {
-		if hnswQueryConfig(raw)["filterStrategy"] == filterPathseer {
+		cfg := hnswQueryConfig(raw)
+		if cfg["filterStrategy"] == filterPathseer {
 			filterStrategy = filterPathseer
-			break
+		}
+		if rq, _ := cfg["rq"].(map[string]any); rq["enabled"] == true && rq["bits"] == float64(1) && rq["centering"] == true {
+			centerRQ1 = true
+		}
+	}
+	probed := false
+	probe := func() {
+		if probed {
+			return
+		}
+		probed = true
+		s.probeServerCapabilities(ctx)
+		if s.pathseerSupported.Load() {
+			filterStrategy = filterPathseer
+		} else if filterStrategy == "" {
+			filterStrategy = filterAcorn
+		}
+		if s.rq1CenteringSupported.Load() {
+			centerRQ1 = true
 		}
 	}
 	changed := false
@@ -387,10 +455,13 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		raw, exists := configs[name]
 		cfg := hnswQueryConfig(raw)
 		if filterStrategy == "" && (!exists || needsPathseer(cfg, filterPathseer)) {
-			filterStrategy = s.hnswFilterStrategy(ctx)
+			probe()
 		}
 		if !exists {
-			configs[name] = vectorConfig(sp.Metric, index, filterStrategy)
+			if !centerRQ1 && index != nil && index.Quantization == content.QuantizationRQ1 {
+				probe()
+			}
+			configs[name] = vectorConfig(sp.Metric, index, filterStrategy, centerRQ1)
 			filterUpdates[name] = true
 			changed = true
 			if index == nil || index.Quantization != content.QuantizationNone {
@@ -753,8 +824,8 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 	for _, name := range []string{"title", "body", lexicalProperty} {
 		properties = append(properties, searchable(name))
 	}
-	filterStrategy := s.hnswFilterStrategy(ctx)
-	schema := map[string]any{"class": collection, "properties": properties, "vectorConfig": map[string]any{legacyVector: vectorConfig("cosine", s.DefaultIndex, filterStrategy)}, "invertedIndexConfig": map[string]any{"stopwords": map[string]any{"preset": "none"}, "indexNullState": true}, "replicationConfig": map[string]any{"factor": 1}}
+	filterStrategy, centerRQ1 := s.newVectorCapabilities(ctx, s.DefaultIndex)
+	schema := map[string]any{"class": collection, "properties": properties, "vectorConfig": map[string]any{legacyVector: vectorConfig("cosine", s.DefaultIndex, filterStrategy, centerRQ1)}, "invertedIndexConfig": map[string]any{"stopwords": map[string]any{"preset": "none"}, "indexNullState": true}, "replicationConfig": map[string]any{"factor": 1}}
 	if collection == InitialCollection {
 		// A read already admitted before archive may still reach its shard.
 		// Canonical routing rejects new reads while the Corpus is archived.
