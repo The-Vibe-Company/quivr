@@ -80,3 +80,8 @@ disappears. It appends one line of counts, booleans and enumerated values per de
 `diag.jsonl`, and writes `diag-summary.json`. Share only those two files and `report.json`/`bootstrap.json`
 after inspection; keep `diag-table.private.json` (the dev questions) and the logs local. Without the flag nothing
 is recorded. See `quivr-search/agent/diag.ts`.
+
+The diagnostic also records, per model search and read call, the argument shape, how many hits the engine returned, how many the agent
+kept and why it rejected the rest, and whether a hit covers an anchor; and it asks the engine's search the turn's own question (and a
+keyword form of the anchor's words) in each mode, outside the model loop, to report the rank of the anchor's passage. Those extra
+read-only searches cost no model calls and spend none of the turn's budget.

@@ -174,7 +174,7 @@ export function buildTools(turn: Turn): ToolSet {
       const from = input.published_from ? dateBound(input.published_from, false) : undefined;
       const to = input.published_to ? dateBound(input.published_to, true) : undefined;
       if ((input.published_from && !from) || (input.published_to && !to))
-        return refuse("Dates invalides : utilise AAAA-MM-JJ.");
+        return (turn.probe?.callEnded("search", "refused_dates"), refuse("Dates invalides : utilise AAAA-MM-JJ."));
       if (from || to) asked.push({ field: "metadata.published_at", ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) });
       if (input.language) asked.push({ field: "metadata.language", any_of: [input.language] });
       const predicates = mergePredicates(turn.options.predicates, asked);
@@ -182,11 +182,13 @@ export function buildTools(turn: Turn): ToolSet {
       turn.phase("search");
       if (!corpora.every((c) => scopeSet.has(c))) {
         turn.step(id, { ...base, corpora: corpora.filter((c) => scopeSet.has(c)), status: "error", message: STEP_ERRORS.outOfScope });
+        turn.probe?.callEnded("search", "refused_scope");
         return scopeRefusal(turn, scope);
       }
       if (turn.counts.search >= turn.budget.search) {
         turn.budgetExhausted = true;
         turn.step(id, { ...base, status: "error", message: STEP_ERRORS.budget });
+        turn.probe?.callEnded("search", "refused_budget");
         return refuse("Budget de recherches atteint : arrête-toi.");
       }
       turn.counts.search++;
@@ -208,10 +210,13 @@ export function buildTools(turn: Turn): ToolSet {
       } catch (error) {
         if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
         turn.step(id, { ...base, status: "error", message: STEP_ERRORS.failed });
+        turn.probe?.callEnded("search", "error");
         return refuse("La recherche a échoué ; tu peux réessayer autrement.");
       }
       const kept: Evidence[] = [];
       let withheld = 0;
+      // Why the agent kept a hit out of the ledger, for the dev diagnostic only.
+      const rejected = { media: 0, modality_scope: 0, range_mismatch: 0, missing_ids: 0, out_of_scope: 0, unplaced: 0 };
       // Records the ledger takes from a hit once its corpus is known and inside the scope.
       const take = (hit: Json, corpus_id: string): void => {
         const excerpt = asObject(hit.excerpt) as Json;
@@ -220,7 +225,10 @@ export function buildTools(turn: Turn): ToolSet {
         const record_id = asString(hit.record_id) as string;
         const version_id = asString(hit.version_id) as string;
         const part_key = asString(hit.part_key) as string;
-        if (!scopeSet.has(corpus_id)) return;
+        if (!scopeSet.has(corpus_id)) {
+          rejected.out_of_scope++;
+          return;
+        }
         const meta = modelMetadata(hit.common_metadata);
         const modality = asString(hit.modality) === "audio" ? ("audio" as const) : ("text" as const);
         const title = asString(hit.title) ?? "Document sans titre";
@@ -247,9 +255,13 @@ export function buildTools(turn: Turn): ToolSet {
         // an audio hit in a text-only turn is simply out of scope, and is not withheld media.
         if (!admitHit(hit)) {
           withheld++;
+          rejected.media++;
           continue;
         }
-        if (!admitHit(hit, turn.options.modalities)) continue;
+        if (!admitHit(hit, turn.options.modalities)) {
+          rejected.modality_scope++;
+          continue;
+        }
         const excerpt = asObject(hit.excerpt);
         const text = asString(excerpt?.text);
         const start = asInt(excerpt?.start);
@@ -257,9 +269,13 @@ export function buildTools(turn: Turn): ToolSet {
         // A hit whose range does not match its text cannot be cited exactly.
         if (!text || start === undefined || end === undefined || codePointLength(text) !== end - start) {
           turn.unverified++;
+          rejected.range_mismatch++;
           continue;
         }
-        if (!asString(hit.record_id) || !asString(hit.version_id) || !asString(hit.part_key)) continue;
+        if (!asString(hit.record_id) || !asString(hit.version_id) || !asString(hit.part_key)) {
+          rejected.missing_ids++;
+          continue;
+        }
         // The hit names its corpus, or the search covered one corpus only; otherwise the engine's lookup places it.
         const corpus_id = asString(asObject(hit.source)?.corpus_id) ?? (corpora.length === 1 ? corpora[0] : undefined);
         if (corpus_id) take(hit, corpus_id);
@@ -271,7 +287,10 @@ export function buildTools(turn: Turn): ToolSet {
           const corpus_id = placed.get(hit.record_id as string);
           // A hit that cannot be placed is left out: the corpus fence fails closed.
           if (corpus_id) take(hit, corpus_id);
-          else turn.unverified++;
+          else {
+            turn.unverified++;
+            rejected.unplaced++;
+          }
         }
       }
       if (withheld) {
@@ -282,6 +301,11 @@ export function buildTools(turn: Turn): ToolSet {
       const notes = signals(turn, result);
       turn.probe?.searchResult(asArray(result.items).length);
       turn.probe?.fromTool("search", kept);
+      turn.probe?.searchCall({
+        mode: base.mode, corpora: corpora.length, predicates: predicates.length, limit: Math.min(input.limit ?? turn.budget.searchLimit, turn.budget.searchLimit),
+        query: input.query, items: asArray(result.items), admitted: kept.length, rejected,
+        lowConfidence: result.low_confidence === true, degraded: asArray(result.degraded).length,
+      });
       turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
       return framed(turn, kept, notes, "Aucun passage trouvé.");
     },
@@ -307,11 +331,13 @@ export function buildTools(turn: Turn): ToolSet {
       const base = { kind: "read" as const, record_id: input.record_id, ...(known ? { title: known.title } : {}) };
       if (!known) {
         turn.step(id, { ...base, status: "error", message: STEP_ERRORS.unknownRecord });
+        turn.probe?.callEnded("read", "unknown_record");
         return refuse("Ce document n’a pas été trouvé par une recherche : lis seulement des documents déjà trouvés.");
       }
       if (turn.counts.read >= turn.budget.read) {
         turn.budgetExhausted = true;
         turn.step(id, { ...base, status: "error", message: STEP_ERRORS.budget });
+        turn.probe?.callEnded("read", "refused_budget");
         return refuse("Budget de lectures atteint : arrête-toi.");
       }
       turn.counts.read++;
@@ -334,6 +360,7 @@ export function buildTools(turn: Turn): ToolSet {
       } catch (error) {
         if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
         turn.step(id, { ...base, status: "error", message: STEP_ERRORS.failed });
+        turn.probe?.callEnded("read", "error");
         return refuse("La lecture a échoué.");
       }
       const record = asObject(result.record);
@@ -342,11 +369,13 @@ export function buildTools(turn: Turn): ToolSet {
       const version_id = asString(version?.version_id);
       if (!corpus_id || !scopeSet.has(corpus_id) || !version_id) {
         turn.step(id, { ...base, status: "error", message: STEP_ERRORS.outOfScope });
+        turn.probe?.callEnded("read", "out_of_scope");
         return refuse("Ce document est hors périmètre.");
       }
       if (result.withdrawn !== false || result.is_current !== true) {
         turn.unverified++;
         turn.caveat("unverified_dropped", { count: turn.unverified });
+        turn.probe?.callEnded("read", "stale");
         turn.step(id, { ...base, status: "done", hits: 0, latency_ms: Math.round(turn.options.now() - started) });
         return refuse(
           result.withdrawn === true
@@ -359,6 +388,7 @@ export function buildTools(turn: Turn): ToolSet {
       // A read narrowed to some Parts leaves out their parents, and a parent is what says whether a
       // Part is a picture's caption or a recording's transcript: fetch the missing ancestors first.
       const kinds = classifyParts([...manifestParts, ...(await ancestorsOf(turn, input.record_id, version_id, manifestParts))]);
+      let overWindow = false;
       let candidates: { part_key: string; modality: "text" | "audio"; start: number; end: number; text: string }[] = [];
       for (const raw of manifestParts) {
         const part = asObject(raw);
@@ -376,7 +406,10 @@ export function buildTools(turn: Turn): ToolSet {
           continue;
         }
         if (!turn.options.modalities.includes(modality)) continue;
-        if ((asInt(part.total_codepoints) ?? 0) > window) turn.probe?.readOverWindow();
+        if ((asInt(part.total_codepoints) ?? 0) > window) {
+          overWindow = true;
+          turn.probe?.readOverWindow();
+        }
         const base0 = asInt(part.window_start) ?? 0;
         for (const p of passagesOf(text, base0, PASSAGE_CODE_POINTS)) candidates.push({ part_key, modality, ...p });
       }
@@ -397,6 +430,7 @@ export function buildTools(turn: Turn): ToolSet {
         );
       }
       turn.probe?.fromTool("read", kept);
+      turn.probe?.readCall(kept, overWindow);
       turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
       return framed(turn, kept, [], "Rien à lire dans cette fenêtre.");
     },

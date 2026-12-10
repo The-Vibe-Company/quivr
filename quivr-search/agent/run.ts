@@ -26,7 +26,7 @@ import { connectMcp, type McpGateway } from "./mcp.ts";
 import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
 import { modelFor } from "./provider.ts";
 import type { ParsedRequest } from "./request.ts";
-import { buildTools } from "./tools.ts";
+import { buildTools, mergePredicates } from "./tools.ts";
 import { MAX_SCOPE_REFUSALS, Turn, type Chunk } from "./turn.ts";
 import { reachableCorpora, verifyCurrent, verifyPassages, type Lookup } from "./verify.ts";
 
@@ -207,6 +207,14 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           write({ type: "finish", finishReason: "stop" });
           log("ok");
           return;
+        }
+        // Dev diagnostic only: the engine's own answer to this question, outside the model loop and the turn's budget.
+        if (probe) {
+          const asked = mergePredicates(request.predicates, []);
+          await probe.engine(
+            (query, mode) => mcp.call("search", { query, corpus_ids: scope, mode, limit: turn.budget.searchLimit, filter: { modalities: [...request.modalities], ...(asked.length ? { metadata: asked } : {}) } }, signal),
+            request.history.at(-1)?.text ?? "",
+          );
         }
         const { model, providerOptions, settings, keepReasoning } = modelFor(config, request.model, deps.fetch);
         const today = (deps.today ?? (() => new Date().toISOString().slice(0, 10)))();
