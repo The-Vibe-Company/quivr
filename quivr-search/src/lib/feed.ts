@@ -1,7 +1,7 @@
 // The Veille feed through the demo facade: a snapshot and a live SSE stream
 // the facade builds from the core change feed. No core credential or cursor
 // reaches the browser.
-import { request } from "./search";
+import { request } from "./search.ts";
 
 export interface FeedMedia {
   part_key: string;
@@ -58,9 +58,11 @@ type Dates = Pick<FeedItem, "record_id" | "received_at" | "published_at">;
 const sortKey = (item: Dates) => item.received_at || item.published_at || "";
 
 /** Newest first; items with no known date last. */
-export const newestFirst = (a: Dates, b: Dates) =>
-  sortKey(b).localeCompare(sortKey(a)) ||
-  a.record_id.localeCompare(b.record_id);
+export const newestFirst = (a: Dates, b: Dates) => {
+  const ak = sortKey(a);
+  const bk = sortKey(b);
+  return bk < ak ? -1 : bk > ak ? 1 : a.record_id < b.record_id ? -1 : a.record_id > b.record_id ? 1 : 0;
+};
 
 /** One page of a period, newest first, read from Quivr by the facade. */
 export const fetchFeedPage = (
