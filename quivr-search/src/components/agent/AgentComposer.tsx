@@ -95,7 +95,8 @@ export function AgentComposer({
         else onSubmit();
       }}
     >
-      {chips.length > 0 && (
+      {/* The way back to the Explorer outlives the chips: the saved search is still there. */}
+      {(chips.length > 0 || onExplorer) && (
         <div className="agent-scope" role="group" aria-label="Périmètre de la recherche">
           {chips.map((chip) => (
             <span key={chip.key} className="agent-chip" data-unsupported={(chip.key === "modality" && !!unsupported) || undefined}>

@@ -96,6 +96,19 @@ export interface CaveatData {
   count?: number;
 }
 
+/** Where a citation points: its Record, the exact Version and Part, and the code points in it. */
+export interface CitationAnchor {
+  record: string;
+  version: string;
+  highlight: { partKey: string; start: number; end: number; quote: string };
+}
+
+export const anchorOf = (c: CitationData): CitationAnchor => ({
+  record: c.record_id,
+  version: c.version_id,
+  highlight: { partKey: c.part_key, start: c.start, end: c.end, quote: c.quote },
+});
+
 /** The modalities the agent reads; photos and video never reach a hosted model. */
 export type AgentModality = "text" | "audio";
 
@@ -243,8 +256,8 @@ export const citeHandle = (href: string | undefined) => {
 /**
  * Where to mark a citation in a Part's text as shown: the text is drawn
  * trimmed at its start, and offsets count Unicode code points (an emoji is
- * one). Falls back to the quote's first occurrence when the offsets do not
- * hold it, and to nothing when neither does.
+ * one). The span must hold exactly the quote; otherwise nothing is marked,
+ * rather than another passage that happens to read the same.
  */
 export function highlightRange(
   text: string,
@@ -254,20 +267,12 @@ export function highlightRange(
   const lead = Array.from(text.slice(0, text.length - text.trimStart().length)).length;
   const shown = Array.from(text.trim());
   const { start, end, quote } = highlight;
-  if (start !== undefined && end !== undefined && end > start && start >= lead && end <= points.length) {
-    const marked = points.slice(start, end).join("");
-    if (!quote || marked === quote || marked.trim() === quote.trim()) {
-      const from = Math.min(start - lead, shown.length);
-      const to = Math.min(end - lead, shown.length);
-      if (to > from) return [shown.slice(0, from).join(""), shown.slice(from, to).join(""), shown.slice(to).join("")];
-    }
-  }
-  const needle = quote?.trim();
-  if (!needle) return null;
-  const joined = shown.join("");
-  const at = joined.indexOf(needle);
-  if (at < 0) return null;
-  return [joined.slice(0, at), needle, joined.slice(at + needle.length)];
+  if (start === undefined || end === undefined || end <= start || start < lead || end > points.length) return null;
+  const marked = points.slice(start, end).join("");
+  if (quote !== undefined && marked !== quote && marked.trim() !== quote.trim()) return null;
+  const from = Math.min(start - lead, shown.length);
+  const to = Math.min(end - lead, shown.length);
+  return to > from ? [shown.slice(0, from).join(""), shown.slice(from, to).join(""), shown.slice(to).join("")] : null;
 }
 
 /** "il y a 3 s"-free latency for a step badge: "420 ms", "1,2 s". */

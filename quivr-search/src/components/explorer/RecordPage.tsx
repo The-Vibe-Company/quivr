@@ -45,20 +45,26 @@ export function RecordPage({
   expectedVersion,
   onBack,
   onUnauthorized,
+  version: cited,
   highlight,
 }: {
   id: string;
   expectedVersion?: string;
   onBack: () => void;
   onUnauthorized: () => void;
-  /** A cited passage, marked and scrolled to once the text shows. */
+  /**
+   * The Version to show first, read by its own id: a citation's, which a
+   * newer Version of the document must not replace.
+   */
+  version?: string;
+  /** A cited passage in that Version, marked and scrolled to once its text shows. */
   highlight?: RecordHighlight;
 }) {
   const [detail, setDetail] = useState(() => peekRecord(id, expectedVersion));
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   // The Version shown, and the ones read to compare, by id.
-  const [shown, setShown] = useState<string | null>(detail?.version?.version_id || null);
+  const [shown, setShown] = useState<string | null>(cited || detail?.version?.version_id || null);
   const [read, setRead] = useState(() =>
     new Map<string, VersionDetail>(detail?.version ? [[detail.version.version_id, detail.version]] : []),
   );
@@ -100,7 +106,7 @@ export function RecordPage({
       .then((data) => {
         if (!active) return;
         setDetail(data);
-        setShown(data.version?.version_id || null);
+        setShown(cited || data.version?.version_id || null);
         setRead(new Map(data.version ? [[data.version.version_id, data.version]] : []));
       })
       .catch((e) => {
@@ -109,7 +115,7 @@ export function RecordPage({
         setError(e instanceof APIError ? e.message : "Ce document ne s’affiche pas.");
       });
     return () => { active = false; };
-  }, [id, expectedVersion, attempt, onUnauthorized]);
+  }, [id, expectedVersion, cited, attempt, onUnauthorized]);
 
   // The Version shown and the one before it, read when not known yet.
   const versions = detail?.versions || [];
@@ -173,13 +179,15 @@ export function RecordPage({
     [version, previous],
   );
   const shownText = useMemo(() => (version ? textsOf(version) : null), [version]);
-  // The Part the cited passage is in: the one named, else the first that holds the quote.
+  // The cited passage is marked in the cited Version only, in the Part it
+  // names, where its code points must still read as its quote.
+  const citing = !!highlight && (!cited || shown === cited);
   const markedKey = useMemo(() => {
-    if (!highlight || !shownText) return undefined;
+    if (!citing || !highlight || !shownText) return undefined;
     const named = shownText.texts.find((t) => t.key === highlight.partKey);
-    if (named && highlightRange(named.text, highlight)) return named.key;
-    return shownText.texts.find((t) => highlightRange(t.text, { quote: highlight.quote }))?.key;
-  }, [highlight, shownText]);
+    return named && highlightRange(named.text, highlight) ? named.key : undefined;
+  }, [citing, highlight, shownText]);
+  const passageMissing = citing && !!shownText && !markedKey;
   const article = useRef<HTMLElement>(null);
   useEffect(() => {
     if (markedKey) article.current?.querySelector("mark[data-citation]")?.scrollIntoView({ block: "center" });
@@ -281,7 +289,9 @@ export function RecordPage({
         </h2>
         {version && current && version.version_id !== current.version_id && (
           <p className="record-older" role="note">
-            Vous lisez une version antérieure.{" "}
+            {cited && version.version_id === cited
+              ? "Vous lisez la version citée ; une version plus récente existe."
+              : "Vous lisez une version antérieure."}{" "}
             <button type="button" className="link-button" onClick={() => setShown(current.version_id)}>
               Revenir à la version actuelle
             </button>
@@ -293,13 +303,21 @@ export function RecordPage({
           {!shown ? (
             <p className="muted">Ce document n’a plus de version lisible.</p>
           ) : failed.has(shown) ? (
-            <Notice title="Cette version ne s’affiche pas." onRetry={() => retryVersion(shown)}>
+            <Notice
+              title={shown === cited ? "La version citée ne s’affiche pas." : "Cette version ne s’affiche pas."}
+              onRetry={() => retryVersion(shown)}
+            >
               Le moteur n’a pas pu la lire. Réessayez dans un instant.
             </Notice>
           ) : !version ? (
             <LoadingState label="Chargement du texte…" rows={3} />
           ) : hasReadableContent ? (
             <>
+              {passageMissing && (
+                <p className="record-older record-citation-missing" role="alert">
+                  Le passage cité ne se retrouve pas dans cette version : rien n’y est surligné.
+                </p>
+              )}
               {imagePart && (
                 <ImagePreview
                   key={`${record.record_id}:${version.version_id}:${imagePart.key}`}

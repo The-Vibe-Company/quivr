@@ -304,6 +304,10 @@ test("takes the Explorer's search and filters as removable scope", async ({ page
   expect(asked[0]).toMatchObject({ corpora: ["wires"], modalities: ["text"] });
   expect(asked[0]).not.toHaveProperty("predicates");
 
+  // With every chip removed, the way back to the saved search stays.
+  await scope.getByRole("button", { name: "Retirer corpus Dépêches d’agence" }).click();
+  await scope.getByRole("button", { name: "Retirer type Textes" }).click();
+  await expect(scope.locator(".agent-chip")).toHaveCount(0);
   await scope.getByRole("button", { name: "Revenir à l’Explorer" }).click();
   await expect(page.locator("#explorer-search")).toHaveValue("port");
 });
@@ -453,4 +457,71 @@ test("plays a timed audio citation from its start, and opens an untimed one in i
   await expect(drawer.getByRole("note")).toContainText("Minutage indisponible");
   await expect(drawer.locator("mark[data-citation]")).toHaveText(SPOKEN);
   await expect(page.getByRole("dialog", { name: /^Lecture audio/ })).toHaveCount(0);
+});
+
+// A citation of an older Version: the document's latest text has changed since.
+const OLDER = {
+  handle: 1, record_id: "rec_tram", version_id: "ver_tram_0", corpus_id: "demo", part_key: "body",
+  start: 37, end: 73, quote: "menacent de cesser le travail demain",
+  title: "Les conducteurs de tramway menacent de cesser le travail", modality: "text", verified: true,
+};
+async function citing(page: Page, citation: object) {
+  await page.route("**/demo/agent/stream", (route) =>
+    route.fulfill({
+      status: 200,
+      headers: SSE_HEADERS,
+      body: sse([
+        { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "fast" } },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: "Les conducteurs menaçaient d’arrêter le travail [1]." },
+        { type: "text-end", id: "t1" },
+        { type: "data-citation", id: "c1", data: citation },
+        { type: "finish", finishReason: "stop" },
+      ]),
+    }),
+  );
+}
+
+for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
+  test(`opens the cited Version, not a newer one, in the drawer and in the Explorer (${size.width} px)`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await serve(page);
+    await citing(page, OLDER);
+    await page.goto("/?view=agent");
+    await ask(page, "Que disaient les conducteurs ?");
+    await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+    const drawer = page.getByRole("dialog", { name: "Source 1" });
+    await expect(drawer.locator("mark[data-citation]")).toHaveText("menacent de cesser le travail demain");
+    await expect(drawer.getByRole("note").filter({ hasText: "Vous lisez la version citée" })).toBeVisible();
+    // The latest Version's text, "ont cessé le travail ce matin", is not what is shown.
+    await expect(drawer).not.toContainText("ont cessé le travail ce matin");
+
+    // The Explorer action stays reachable on a phone, and keeps the anchor.
+    await drawer.getByRole("button", { name: "Ouvrir dans l’Explorer" }).click();
+    await expect(page).toHaveURL(/view=explorer.*record=rec_tram/);
+    const explored = page.getByRole("article");
+    await expect(explored.locator("mark[data-citation]")).toHaveText("menacent de cesser le travail demain");
+    await expect(explored).not.toContainText("ont cessé le travail ce matin");
+  });
+
+test("says when the cited Version or passage cannot be shown, and marks nothing else", async ({ page }) => {
+  await serve(page);
+  // The passage's code points no longer read as its quote.
+  await citing(page, { ...OLDER, start: 0, end: 36 });
+  await page.goto("/?view=agent");
+  await ask(page, "Que disaient les conducteurs ?");
+  await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+  const drawer = page.getByRole("dialog", { name: "Source 1" });
+  await expect(drawer.getByRole("alert")).toContainText("Le passage cité ne se retrouve pas dans cette version");
+  await expect(drawer.locator("mark[data-citation]")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // A cited Version the engine no longer serves.
+  await page.route("**/v0/records/rec_tram/versions/ver_tram_gone", (route) => route.fulfill({ status: 404, json: { message: "Version introuvable." } }));
+  await citing(page, { ...OLDER, version_id: "ver_tram_gone" });
+  await ask(page, "Et avant ?");
+  await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+  await expect(drawer).toContainText("La version citée ne s’affiche pas.");
+  await expect(drawer.locator("mark[data-citation]")).toHaveCount(0);
+  await expect(drawer).not.toContainText("ont cessé le travail ce matin");
 });

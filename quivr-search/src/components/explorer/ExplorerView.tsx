@@ -37,7 +37,7 @@ import {
 } from "../../lib/explore";
 import { recentExplore } from "../../lib/recordCache";
 import type { SearchProfile } from "../../types";
-import type { AgentHandoff } from "../../lib/agent";
+import type { AgentHandoff, CitationAnchor } from "../../lib/agent";
 import { AgentIcon } from "../RailIcons";
 import {
   formatImageTiming,
@@ -143,6 +143,7 @@ export function ExplorerView({
   notify,
   onUnauthorized,
   onAskAgent,
+  recordAnchor,
 }: {
   /** The demo corpus, where an image imported goes. */
   corpus: string;
@@ -167,6 +168,8 @@ export function ExplorerView({
   onUnauthorized: () => void;
   /** Hands the search and its filters to the Agent, when the facade serves it. */
   onAskAgent?: (handoff: AgentHandoff) => void;
+  /** A citation the Agent opened here: its Record shows the cited Version and passage. */
+  recordAnchor?: CitationAnchor | null;
 }) {
   const [state, setState] = useState<ExplorerState>(() => readState(new URLSearchParams(initial)));
   const [searchReset, setSearchReset] = useState(0);
@@ -1074,6 +1077,8 @@ export function ExplorerView({
           key={record}
           id={record}
           expectedVersion={items.find((item) => item.record_id === record)?.version_id}
+          version={recordAnchor?.record === record ? recordAnchor.version : undefined}
+          highlight={recordAnchor?.record === record ? recordAnchor.highlight : undefined}
           onBack={closeRecord}
           onUnauthorized={onUnauthorized}
         />

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import type { CitationData } from "../../lib/agent";
+import { anchorOf, type CitationAnchor, type CitationData } from "../../lib/agent";
 import type { AudioInfo } from "../../lib/audio";
 import type { VersionDetail } from "../../lib/explore";
 import { APIError, request } from "../../lib/search";
@@ -26,7 +26,8 @@ export function SourceDrawer({
 }: {
   citation: CitationData;
   onClose: () => void;
-  onExplorer: (record: string) => void;
+  /** Opens the Explorer on the cited Version and passage. */
+  onExplorer: (anchor: CitationAnchor) => void;
   onUnauthorized: () => void;
 }) {
   if (citation.modality === "audio" && citation.start_ms !== undefined)
@@ -55,7 +56,8 @@ function TimedAudio({
 }: {
   citation: CitationData;
   onClose: () => void;
-  onExplorer: (record: string) => void;
+  /** Opens the Explorer on the cited Version and passage. */
+  onExplorer: (anchor: CitationAnchor) => void;
   onUnauthorized: () => void;
 }) {
   const [audio, setAudio] = useState<AudioInfo | null | undefined>(undefined);
@@ -104,7 +106,8 @@ function TimedAudio({
         onClose={onClose}
         onOpenRecord={(id) => {
           onClose();
-          onExplorer(id);
+          // The recording opens in the Explorer on the cited Version and transcript passage.
+          onExplorer(id === citation.record_id ? anchorOf(citation) : { ...anchorOf(citation), record: id });
         }}
         onUnauthorized={onUnauthorized}
       />
@@ -123,7 +126,8 @@ function TextDrawer({
   /** Why an audio citation opens here rather than in the player. */
   note?: string;
   onClose: () => void;
-  onExplorer: (record: string) => void;
+  /** Opens the Explorer on the cited Version and passage. */
+  onExplorer: (anchor: CitationAnchor) => void;
   onUnauthorized: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -178,8 +182,17 @@ function TextDrawer({
             </p>
             <VerifiedBadge />
           </div>
-          <button type="button" className="button small quiet" onClick={() => onExplorer(citation.record_id)}>
-            Ouvrir dans l’Explorer
+          {/* On a phone the words give way to the icon; the name stays. */}
+          <button
+            type="button"
+            className="button small quiet agent-drawer-explore"
+            aria-label="Ouvrir dans l’Explorer"
+            onClick={() => onExplorer(anchorOf(citation))}
+          >
+            <svg width={16} height={16} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6M11 13l9-9M15 4h5v5" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span className="agent-drawer-explore-label">Ouvrir dans l’Explorer</span>
           </button>
           <button type="button" className="agent-drawer-close" aria-label="Fermer la source" onClick={close}>
             <svg width={16} height={16} viewBox="0 0 24 24" aria-hidden="true">
@@ -194,12 +207,13 @@ function TextDrawer({
             </p>
           )}
           <Suspense fallback={<LoadingState label="Chargement du document…" rows={3} />}>
+            {/* The cited Version, read by its id: never the document's latest in its place. */}
             <RecordPage
               id={citation.record_id}
-              expectedVersion={citation.version_id}
+              version={citation.version_id}
               onBack={close}
               onUnauthorized={onUnauthorized}
-              highlight={{ partKey: citation.part_key, start: citation.start, end: citation.end, quote: citation.quote }}
+              highlight={anchorOf(citation).highlight}
             />
           </Suspense>
         </div>

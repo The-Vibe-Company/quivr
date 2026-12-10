@@ -40,7 +40,7 @@ import { ChartTip } from "./components/ChartTip";
 import { fetchCorpora, scopeOf, type Corpus } from "./lib/corpora";
 import { clearFacetCache, syncFacetScope } from "./lib/facetCache";
 import type { SearchProfile } from "./types";
-import type { AgentHandoff, AgentSession } from "./lib/agent";
+import type { AgentHandoff, AgentSession, CitationAnchor } from "./lib/agent";
 
 // Share the opening preload with React.lazy, including its styles.
 function reuseLoad<T>(load: () => Promise<T>) {
@@ -426,10 +426,18 @@ function Dashboard({
     setHandoff(next);
     setView("agent");
   }, []);
-  const fromAgent = useCallback((params: string, target?: string) => {
+  // A citation the Agent opens in the Explorer: its exact Version and passage.
+  const [recordAnchor, setRecordAnchor] = useState<CitationAnchor | null>(null);
+  const fromAgent = useCallback((params: string, anchor?: CitationAnchor) => {
     if (params) setExplorerParams(params);
-    setRecord(target || null);
+    setRecordAnchor(anchor || null);
+    setRecord(anchor?.record || null);
     setView("explorer");
+  }, []);
+  // Any other document, or the list, leaves the citation behind.
+  const openExplored = useCallback((id: string | null) => {
+    setRecordAnchor(null);
+    setRecord(id);
   }, []);
   // The Agent's page keeps the monitoring work for after its first paint.
   const focused = view === "explorer" || view === "agent";
@@ -916,11 +924,12 @@ function Dashboard({
               all={!explored.length}
               onPicked={setExplored}
               record={record}
-              onRecord={setRecord}
+              onRecord={openExplored}
               onReady={explorerPainted}
               initial={explorerParams}
               onState={setExplorerParams}
               onAskAgent={agentOn ? askAgent : undefined}
+              recordAnchor={recordAnchor}
               notify={notify}
               onUnauthorized={onUnauthorized}
             />

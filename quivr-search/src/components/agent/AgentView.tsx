@@ -12,6 +12,7 @@ import {
   type AgentMode,
   type AgentScope,
   type AgentSession,
+  type CitationAnchor,
   type CitationData,
   type ResearchUIMessage,
 } from "../../lib/agent";
@@ -71,7 +72,7 @@ export function AgentView({
   handoff: AgentHandoff | null;
   onHandoff: () => void;
   /** Opens the Explorer on its address, or on a document. */
-  onExplorer: (params: string, record?: string) => void;
+  onExplorer: (params: string, anchor?: CitationAnchor) => void;
   onUnauthorized: () => void;
 }) {
   const models = session.agent_models || [];
@@ -267,7 +268,7 @@ export function AgentView({
         <SourceDrawer
           citation={inspected}
           onClose={closeInspector}
-          onExplorer={(record) => onExplorer("", record)}
+          onExplorer={(anchor) => onExplorer("", anchor)}
           onUnauthorized={onUnauthorized}
         />
       )}

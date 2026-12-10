@@ -1025,8 +1025,18 @@
     border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
     animation-name: agent-sheet;
   }
-  .agent-drawer-head .button {
-    display: none;
+  /* The Explorer action stays, as its icon: its name is the button's label. */
+  .agent-drawer-explore {
+    min-height: 36px;
+    padding: 0 10px;
+  }
+  .agent-drawer-explore-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .agent-model-menu {
     min-width: min(260px, calc(100vw - 48px));
