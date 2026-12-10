@@ -11,11 +11,20 @@ function p95(samples) {
   return sorted[Math.ceil(0.95 * sorted.length) - 1];
 }
 
+function snapshotTime(value) {
+  if (typeof value !== "string" || !SNAPSHOT_TIMESTAMP.test(value)) return NaN;
+  // Date.parse can normalize impossible calendar dates or an hour of 24.
+  const wallTime = value.slice(0, 19);
+  const calendar = new Date(`${wallTime}Z`);
+  if (!Number.isFinite(calendar.getTime()) || !calendar.toISOString().startsWith(wallTime)) return NaN;
+  return Date.parse(value);
+}
+
 export function evaluateFacetSnapshot(facets, nowMs) {
   const failures = [];
   const measurements = [`Explorer facets approximate=${facets?.approximate === true}.`];
   const asOf = facets?.as_of;
-  const timestamp = typeof asOf === "string" && SNAPSHOT_TIMESTAMP.test(asOf) ? Date.parse(asOf) : NaN;
+  const timestamp = snapshotTime(asOf);
   if (!Number.isFinite(timestamp)) {
     failures.push("Explorer facets response is missing a valid as_of timestamp.");
     return { failures, measurements };

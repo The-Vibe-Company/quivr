@@ -9,6 +9,7 @@ test("live canary requires a fresh snapshot and gates cold and warm search on co
   assert.match(snapshot.measurements.join("\n"), /approximate=true\.[\s\S]*snapshot age: 7\.00 days/);
   assert.match(evaluateFacetSnapshot({ approximate: true }, now).failures[0], /missing a valid as_of/);
   assert.match(evaluateFacetSnapshot({ as_of: "2026-01-08" }, now).failures[0], /missing a valid as_of/);
+  assert.match(evaluateFacetSnapshot({ as_of: "2026-02-30T12:00:00Z" }, now).failures[0], /missing a valid as_of/);
   const stale = evaluateFacetSnapshot({ as_of: "2025-12-31T12:00:00Z" }, now);
   assert.match(stale.failures[0], /older than 7 days/);
 
@@ -28,10 +29,14 @@ test("live canary requires a fresh snapshot and gates cold and warm search on co
   assert.match(passing.measurements.join("\n"), /warm server p95 \(core\): 0\.00 ms/);
 
   const slow = samples([40, 300.1, 37, 41, 45], 500);
-  const failing = evaluateSearchLatency({ cold: slow, warm: [...cached.slice(1), { clientMs: 80, serverTiming: null }] });
-  assert.equal(failing.failures.length, 2);
+  const failing = evaluateSearchLatency({
+    cold: slow,
+    warm: [...cached.slice(2), { clientMs: 80, serverTiming: null }, { clientMs: 80, serverTiming: "core;dur=oops" }],
+  });
+  assert.equal(failing.failures.length, 3);
   assert.match(failing.failures[0], /cold server p95 \(core\): 300\.10 ms .*Budget exceeded/);
-  assert.match(failing.failures[1], /warm sample 5: missing Server-Timing header/);
+  assert.match(failing.failures[1], /warm sample 4: missing Server-Timing header/);
+  assert.match(failing.failures[2], /warm sample 5: Server-Timing is missing a valid core;dur=/);
   assert.ok(failing.measurements.some((line) => line.includes("warm client p95")));
   assert.ok(failing.measurements.every((line) => !line.includes("warm server p95")));
 });
