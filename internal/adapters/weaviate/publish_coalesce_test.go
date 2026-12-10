@@ -3,7 +3,9 @@ package weaviate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"reflect"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -15,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
@@ -390,5 +393,228 @@ func BenchmarkConcurrentIngestPublish(b *testing.B) {
 			}
 			b.ReportMetric(float64(calls)/float64(b.N*workers), "rpcs/doc")
 		})
+	}
+}
+
+// richGeneration sets every field sameGeneration compares, with two
+// elements in each slice and map so reordering and truncation show.
+func richGeneration() content.Generation {
+	boost := 3
+	return content.Generation{
+		ID: "gen", Collection: "Collection", ProfileVersion: "v1", SpaceID: "text",
+		Fields: []corpus.Field{
+			{Name: "title", SourcePointer: "/title", Type: "string", Roles: []string{"search", "facet"}, Boost: &boost,
+				Analyzer: "standard", PartRole: "body", PartKeyPrefix: "p.", ValuePointer: "/value"},
+			{Name: "tags", Type: "string", Roles: []string{"filter"}},
+		},
+		SourceNamespaceProjected: true, MetadataProjected: true, ItemKeywordsProjected: true, ModalityProjected: true,
+		Spaces: []content.GenerationSpace{
+			{ID: "text", Metric: "cosine", Role: content.SpaceServed, OwnerPluginID: "plugin",
+				Index: &content.VectorIndex{Quantization: "rq8", RescoreLimit: -1, EF: 64, DynamicEFMin: 8,
+					DynamicEFMax: 128, DynamicEFFactor: 4, InitialRescoreLimit: 10}},
+			{ID: "image", Metric: "dot"},
+		},
+		SpacesProjected:  true,
+		IngestionRouting: &content.IngestionRouting{Default: "a", Routes: map[string]string{"text/plain": "a", "image/png": "b"}},
+	}
+}
+
+// deepCopy returns v with every slice, map and pointer freshly allocated,
+// equal to v but sharing no memory with it.
+func deepCopy(v reflect.Value) reflect.Value {
+	out := reflect.New(v.Type()).Elem()
+	switch v.Kind() {
+	case reflect.Pointer:
+		if !v.IsNil() {
+			p := reflect.New(v.Type().Elem())
+			p.Elem().Set(deepCopy(v.Elem()))
+			out.Set(p)
+		}
+	case reflect.Slice:
+		if !v.IsNil() {
+			out.Set(reflect.MakeSlice(v.Type(), v.Len(), v.Len()))
+			for i := range v.Len() {
+				out.Index(i).Set(deepCopy(v.Index(i)))
+			}
+		}
+	case reflect.Map:
+		if !v.IsNil() {
+			out.Set(reflect.MakeMapWithSize(v.Type(), v.Len()))
+			for it := v.MapRange(); it.Next(); {
+				out.SetMapIndex(deepCopy(it.Key()), deepCopy(it.Value()))
+			}
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			out.Field(i).Set(deepCopy(v.Field(i)))
+		}
+	default:
+		out.Set(v)
+	}
+	return out
+}
+
+// mutate changes v in place in every way reflect.DeepEqual can tell apart,
+// and some it cannot (a pointer to an equal copy), calling check after each
+// change and restoring v afterwards. A kind it does not know fails the
+// test: sameGeneration must learn to compare it first.
+func mutate(t *testing.T, path string, v reflect.Value, check func(path string)) {
+	t.Helper()
+	try := func(what string, to reflect.Value) {
+		old := reflect.New(v.Type()).Elem()
+		old.Set(v)
+		v.Set(to)
+		check(path + " " + what)
+		v.Set(old)
+	}
+	switch v.Kind() {
+	case reflect.String:
+		try("changed", reflect.ValueOf(v.String()+"x").Convert(v.Type()))
+		try("emptied", reflect.Zero(v.Type()))
+	case reflect.Bool:
+		try("toggled", reflect.ValueOf(!v.Bool()))
+	case reflect.Int:
+		try("incremented", reflect.ValueOf(int(v.Int())+1))
+	case reflect.Pointer:
+		if v.IsNil() {
+			try("set to zero", reflect.New(v.Type().Elem()))
+			return
+		}
+		try("cleared", reflect.Zero(v.Type()))
+		try("copied", deepCopy(v))
+		mutate(t, path+".*", v.Elem(), check)
+	case reflect.Slice:
+		if v.IsNil() {
+			try("made empty", reflect.MakeSlice(v.Type(), 0, 0))
+			try("given one zero element", reflect.MakeSlice(v.Type(), 1, 1))
+			return
+		}
+		try("cleared", reflect.Zero(v.Type()))
+		try("copied", deepCopy(v))
+		try("grown", reflect.Append(v, reflect.Zero(v.Type().Elem())))
+		if v.Len() > 0 {
+			try("truncated", v.Slice(0, v.Len()-1))
+		}
+		if v.Len() > 1 {
+			swapped := deepCopy(v)
+			reflect.Swapper(swapped.Interface())(0, v.Len()-1)
+			try("reordered", swapped)
+		}
+		for i := range v.Len() {
+			mutate(t, fmt.Sprintf("%s[%d]", path, i), v.Index(i), check)
+		}
+	case reflect.Map:
+		if v.IsNil() {
+			try("made empty", reflect.MakeMap(v.Type()))
+			return
+		}
+		try("cleared", reflect.Zero(v.Type()))
+		try("copied", deepCopy(v))
+		added := deepCopy(v)
+		added.SetMapIndex(reflect.ValueOf("added/key"), reflect.Zero(v.Type().Elem()))
+		try("given a key", added)
+		for _, k := range v.MapKeys() {
+			removed := deepCopy(v)
+			removed.SetMapIndex(k, reflect.Value{})
+			try(fmt.Sprintf("without %q", k), removed)
+			value := reflect.New(v.Type().Elem()).Elem()
+			value.Set(v.MapIndex(k))
+			mutate(t, fmt.Sprintf("%s[%q]", path, k), value, func(p string) {
+				changed := deepCopy(v)
+				changed.SetMapIndex(k, value)
+				try(p, changed)
+			})
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			mutate(t, path+"."+v.Type().Field(i).Name, v.Field(i), check)
+		}
+	default:
+		t.Fatalf("%s: kind %s is not compared by sameGeneration; extend it and this test", path, v.Kind())
+	}
+}
+
+// sameGeneration decides window compatibility exactly as reflect.DeepEqual
+// did, for every field of content.Generation and of the types it holds,
+// including ones added later, without allocating.
+func TestPublishCoalesceSameGenerationMatchesDeepEqual(t *testing.T) {
+	empty := content.Generation{
+		Fields: []corpus.Field{}, Spaces: []content.GenerationSpace{},
+		IngestionRouting: &content.IngestionRouting{Routes: map[string]string{}},
+	}
+	for name, base := range map[string]content.Generation{
+		"zero": {}, "empty but set": empty, "rich": richGeneration(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := reflect.ValueOf(&base).Elem()
+			got := deepCopy(want)
+			g := got.Addr().Interface().(*content.Generation)
+			checks := 0
+			mutate(t, "Generation", got, func(path string) {
+				checks++
+				for _, order := range [][2]*content.Generation{{&base, g}, {g, &base}} {
+					a, b := order[0], order[1]
+					if same, deep := sameGeneration(a, b), reflect.DeepEqual(*a, *b); same != deep {
+						t.Errorf("%s: sameGeneration=%v, reflect.DeepEqual=%v", path, same, deep)
+					}
+				}
+			})
+			if !sameGeneration(&base, &base) || !sameGeneration(&base, g) {
+				t.Fatal("a generation differs from itself or from its deep copy")
+			}
+			if checks == 0 {
+				t.Fatal("no mutation was checked")
+			}
+			if allocs := testing.AllocsPerRun(100, func() { sameGeneration(&base, g) }); allocs != 0 {
+				t.Fatalf("sameGeneration allocated %v times per call, want 0", allocs)
+			}
+		})
+	}
+}
+
+// BenchmarkPublishCoalesceCompatible is the compatibility check submit runs
+// under the coalescer mutex, through the publish coalescer's own compatible
+// function, with the reflect.DeepEqual it replaced as the baseline. The
+// window's request is compared with a caller's carrying an equal generation
+// in distinct memory, the same generation (shared memory), and one differing
+// only in its last compared field.
+func BenchmarkPublishCoalesceCompatible(b *testing.B) {
+	g := richGeneration()
+	doc := ingestDocuments(b, batchGeneration(true), 1)[0]
+	request := func(g content.Generation) publishRequest {
+		return publishRequest{g: g, org: batchOrg, corpusID: "corpus", doc: doc}
+	}
+	differs := deepCopy(reflect.ValueOf(g)).Interface().(content.Generation)
+	differs.IngestionRouting.Routes["image/png"] = "c"
+	first := request(g)
+	for _, impl := range []struct {
+		name       string
+		compatible func(a, b publishRequest) bool
+	}{
+		{"deepequal", func(a, b publishRequest) bool { return reflect.DeepEqual(a.g, b.g) }},
+		{"structural", newPublishCoalescer(nil, publishCoalesceDocs, publishCoalesceWait).compatible},
+	} {
+		for _, tc := range []struct {
+			name  string
+			other publishRequest
+			want  bool
+		}{
+			{"equal-copy", request(deepCopy(reflect.ValueOf(g)).Interface().(content.Generation)), true},
+			{"shared", request(g), true},
+			{"differs-last", request(differs), false},
+		} {
+			b.Run(impl.name+"/"+tc.name, func(b *testing.B) {
+				var mu sync.Mutex
+				b.ReportAllocs()
+				for b.Loop() {
+					mu.Lock()
+					ok := impl.compatible(first, tc.other)
+					mu.Unlock()
+					if ok != tc.want {
+						b.Fatalf("compatible=%v, want %v", ok, tc.want)
+					}
+				}
+			})
+		}
 	}
 }
