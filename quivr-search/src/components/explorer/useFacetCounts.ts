@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { APIError } from "../../lib/search";
-import { fetchFacets, TIMELINE_FIELD, type Facets, type MetadataFilter, type Modality, type Range } from "../../lib/explore";
+import { APIError } from "../../lib/search.ts";
+import { fetchFacets, TIMELINE_FIELD, type Facets, type MetadataFilter, type Modality, type Range } from "../../lib/explore.ts";
 
 // Requests one view runs at once: the engine admits eight counts per instance.
 const AT_ONCE = 3;
@@ -35,7 +35,7 @@ export interface FieldCount extends Partial<Facets> {
 }
 
 /** What one field is read for. */
-interface Scope {
+export interface Scope {
   key: string;
   corpora: string[];
   field: string;
@@ -52,7 +52,7 @@ interface Scope {
  * another mode or another span asks for nothing. A date field keeps its own
  * period, which picks the step it zooms to. The timeline follows every filter.
  */
-function scopeOf(
+export function scopeOf(
   corpora: string[],
   field: string,
   predicates: MetadataFilter[],
@@ -86,10 +86,266 @@ interface Cached {
   data: Facets;
 }
 
+/** Where the engine's reads go; a test supplies its own deterministic reader. */
+export type FetchFacets = typeof fetchFacets;
+
+export interface FacetCountsEngineOptions {
+  /** Reads uncached facet values. Defaults to the demo facade. */
+  read?: FetchFacets;
+  /** The clock used for cache freshness. Defaults to `Date.now`. */
+  now?: () => number;
+  /** Called after stored counts or errors change. */
+  onChange?: () => void;
+  /** Called when a read is refused because the session ended. */
+  onUnauthorized?: () => void;
+  /**
+   * How long to wait before dispatching new uncached reads, so rapid scope
+   * changes (a search query or filter clicks settling) coalesce into one read.
+   * `0` dispatches at once, preserving the sidebar's existing behaviour.
+   */
+  settleMs?: number;
+}
+
+/**
+ * The facet cache and its dispatch queue, without React. The hook below wires
+ * it to render state; tests drive it directly with a deterministic reader and
+ * clock. Pausing keeps stored values visible, stops new uncached reads (and
+ * `refineExact` work, should a caller add it) while a text search owns the
+ * engine, and resumes the queue when the search settles.
+ */
+export class FacetCountsEngine {
+  cache = new Map<string, Cached>();
+  errors = new Map<string, string>();
+  // Requests under way, by scope key, and the reads waiting for a slot. A
+  // batch maps each of its fields to its one controller: `running` holds the
+  // requests themselves, so a batch of three fields takes one slot, not three.
+  inflight = new Map<string, AbortController>();
+  running = new Set<AbortController>();
+  queue: Scope[] = [];
+  // The last values shown per field, for the corpora shown, while new ones load.
+  shown = new Map<string, FieldCount>();
+  scopes: Scope[] = [];
+  enabled = false;
+  paused = false;
+  disposed = false;
+  corporaKey = "";
+  settleTimer: ReturnType<typeof setTimeout> | undefined;
+  settleMs: number;
+  read: FetchFacets;
+  now: () => number;
+  onChange: () => void;
+  onUnauthorized: () => void;
+
+  constructor(options: FacetCountsEngineOptions = {}) {
+    this.read = options.read || fetchFacets;
+    this.now = options.now || Date.now;
+    this.onChange = options.onChange || (() => {});
+    this.onUnauthorized = options.onUnauthorized || (() => {});
+    this.settleMs = options.settleMs || 0;
+  }
+
+  setSettleMs(ms: number) {
+    if (ms === this.settleMs) return;
+    this.settleMs = ms;
+    if (this.settleTimer !== undefined) this.cancelSettle();
+    if (!this.disposed && this.enabled && !this.paused && this.queue.length) this.schedule();
+  }
+
+  fresh(scope: Scope) {
+    const hit = this.cache.get(scope.key);
+    return !!hit && this.now() - hit.at < (scope.field === TIMELINE_FIELD ? TIMELINE_FRESH_MS : OPTIONS_FRESH_MS);
+  }
+
+  cancelSettle() {
+    if (this.settleTimer === undefined) return;
+    clearTimeout(this.settleTimer);
+    this.settleTimer = undefined;
+  }
+
+  schedule() {
+    this.cancelSettle();
+    if (this.settleMs <= 0) {
+      this.pump();
+      return;
+    }
+    this.settleTimer = setTimeout(() => {
+      this.settleTimer = undefined;
+      this.pump();
+    }, this.settleMs);
+  }
+
+  /** Drops the dimmed fallback values when the corpora shown change. */
+  prepare(corporaKey: string) {
+    if (this.corporaKey === corporaKey) return;
+    this.corporaKey = corporaKey;
+    this.shown.clear();
+  }
+
+  /** Keeps queued/under-way reads that the scopes shown still want. */
+  prune() {
+    const wanted = new Set(this.scopes.map((s) => s.key));
+    this.queue = this.queue.filter((s) => wanted.has(s.key));
+    for (const [key, controller] of [...this.inflight]) {
+      if (wanted.has(key)) continue;
+      // A batch still serving a wanted field keeps going.
+      const shared = [...this.inflight].some(([k, c]) => c === controller && wanted.has(k));
+      if (!shared) {
+        controller.abort();
+        this.running.delete(controller);
+      }
+      this.inflight.delete(key);
+    }
+  }
+
+  enqueue() {
+    for (const s of this.scopes) {
+      if (this.fresh(s) || this.errors.has(s.key) || this.inflight.has(s.key)) continue;
+      if (this.queue.some((q) => q.key === s.key)) continue;
+      this.queue.push(s);
+    }
+  }
+
+  /** Stops this view's timers and reads; stored values stay for a remount. */
+  stop() {
+    this.cancelSettle();
+    for (const c of this.running) c.abort();
+    this.inflight.clear();
+    this.running.clear();
+    this.queue = [];
+  }
+
+  /**
+   * Applies the scopes shown and whether reads may run. Cached values are
+   * untouched, so they keep rendering while `paused`; resume drains the queue.
+   */
+  setScopes(scopes: Scope[], { enabled, paused, corporaKey }: { enabled: boolean; paused: boolean; corporaKey: string }) {
+    if (this.disposed) return;
+    const resumed = this.paused && !paused;
+    this.scopes = scopes;
+    this.enabled = enabled;
+    this.paused = paused;
+    this.prepare(corporaKey);
+    this.cancelSettle();
+    if (!enabled) {
+      this.stop();
+      return;
+    }
+    this.prune();
+    if (paused) return;
+    this.enqueue();
+    if (!this.queue.length) return;
+    // Resume drains queued reads at once; ordinary scope changes settle first.
+    if (resumed) this.pump();
+    else this.schedule();
+  }
+
+  retry() {
+    this.errors.clear();
+    this.onChange();
+  }
+
+  pump() {
+    this.cancelSettle();
+    if (this.disposed || !this.enabled || this.paused) return;
+    while (this.running.size < AT_ONCE && this.queue.length) {
+      const first = this.queue.shift()!;
+      const batch = [first];
+      if (first.shared) {
+        for (let i = 0; i < this.queue.length && batch.length < FAST_BATCH_SIZE;) {
+          const next = this.queue[i];
+          if (next.shared && next.corpora.join(",") === first.corpora.join(",")) {
+            batch.push(...this.queue.splice(i, 1));
+          } else i++;
+        }
+      }
+      const controller = new AbortController();
+      this.running.add(controller);
+      for (const s of batch) this.inflight.set(s.key, controller);
+      const read =
+        batch.length === 1
+          ? this.read(first.corpora, first.predicates, first.window, { field: first.field, accuracy: "fast", modality: first.modality }, controller.signal)
+          : this.read(first.corpora, [], undefined, { fields: batch.map((s) => s.field), accuracy: "fast" }, controller.signal);
+      read
+        .then((data) => {
+          if (controller.signal.aborted) return;
+          for (const s of batch) {
+            const value = batch.length === 1 ? data : { ...data, fields: data.fields.filter((f) => f.field === s.field) };
+            this.cache.delete(s.key);
+            this.cache.set(s.key, { at: this.now(), data: value });
+            this.errors.delete(s.key);
+          }
+          while (this.cache.size > CACHE_KEYS) {
+            const oldest = this.cache.keys().next();
+            if (oldest.done) break;
+            this.cache.delete(oldest.value);
+          }
+        })
+        .catch((e) => {
+          if (controller.signal.aborted) return;
+          if (e instanceof APIError && e.status === 401) {
+            // Signed out: every read stops and nothing read stays.
+            for (const c of this.running) c.abort();
+            this.inflight.clear();
+            this.running.clear();
+            this.queue = [];
+            this.cache.clear();
+            this.errors.clear();
+            this.shown.clear();
+            this.cancelSettle();
+            this.onChange();
+            this.onUnauthorized();
+            return;
+          }
+          const message = e instanceof APIError ? e.message : "Les filtres ne s’affichent pas.";
+          for (const s of batch) this.errors.set(s.key, message);
+        })
+        .finally(() => {
+          this.running.delete(controller);
+          for (const s of batch) if (this.inflight.get(s.key) === controller) this.inflight.delete(s.key);
+          if (!controller.signal.aborted) {
+            this.onChange();
+            this.pump();
+          }
+        });
+    }
+  }
+
+  /** The values shown: those read for the scope shown, else the last values read for the same corpora. */
+  countsFor(scopes: Scope[]) {
+    const out = new Map<string, FieldCount>();
+    for (const s of scopes) {
+      const hit = this.cache.get(s.key);
+      const error = this.errors.get(s.key);
+      if (hit) {
+        const count: FieldCount = { ...hit.data, key: s.key, current: true, ...(error ? { error } : {}) };
+        this.shown.set(s.field, count);
+        out.set(s.field, count);
+        continue;
+      }
+      const last = this.shown.get(s.field);
+      if (last) out.set(s.field, { ...last, current: false, ...(error ? { error } : { error: undefined }) });
+      else if (error) out.set(s.field, { key: s.key, current: false, error });
+    }
+    return out;
+  }
+
+  /** Stops every read and timer the view owns; stored values go with it. */
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.stop();
+    this.cache.clear();
+    this.errors.clear();
+    this.shown.clear();
+  }
+}
+
 /**
  * The values each filter offers, read fast once per corpus set and kept in
  * memory; no exact recount ever follows. Fields shown later join the reads.
  * A `401` clears everything and signs out; `retry` asks again for what failed.
+ * `paused` keeps stored values on screen but holds new uncached reads until the
+ * active text search settles.
  */
 export function useFacetCounts({
   corpora,
@@ -98,6 +354,8 @@ export function useFacetCounts({
   modality,
   fields,
   enabled,
+  paused = false,
+  settleMs = 0,
   onUnauthorized,
 }: {
   corpora: string[];
@@ -107,18 +365,12 @@ export function useFacetCounts({
   modality?: Modality;
   fields: string[];
   enabled: boolean;
+  /** Hold new uncached reads while a search owns the engine; cached values stay. */
+  paused?: boolean;
+  /** Debounce new reads so rapid search/filter changes coalesce. Defaults to none. */
+  settleMs?: number;
   onUnauthorized: () => void;
 }) {
-  const cache = useRef(new Map<string, Cached>());
-  const errors = useRef(new Map<string, string>());
-  // Requests under way, by scope key, and the reads waiting for a slot. A
-  // batch maps each of its fields to its one controller: `running` holds the
-  // requests themselves, so a batch of three fields takes one slot, not three.
-  const inflight = useRef(new Map<string, AbortController>());
-  const running = useRef(new Set<AbortController>());
-  const queue = useRef<Scope[]>([]);
-  // The last values shown per field, for the corpora shown, while new ones load.
-  const shown = useRef(new Map<string, FieldCount>());
   const [version, setVersion] = useState(0);
   const [attempt, setAttempt] = useState(0);
   const bump = useCallback(() => setVersion((v) => v + 1), []);
@@ -139,143 +391,36 @@ export function useFacetCounts({
     [corporaKey, fieldsKey, timelineKey, ownPeriods],
   );
 
-  const fresh = (scope: Scope) => {
-    const hit = cache.current.get(scope.key);
-    return !!hit && Date.now() - hit.at < (scope.field === TIMELINE_FIELD ? TIMELINE_FRESH_MS : OPTIONS_FRESH_MS);
-  };
+  const engine = useRef<FacetCountsEngine | null>(null);
+  if (!engine.current) {
+    engine.current = new FacetCountsEngine({
+      onChange: bump,
+      onUnauthorized: () => unauthorized.current(),
+      settleMs,
+    });
+  }
+  const store = engine.current;
 
-  const pump = useCallback(() => {
-    while (running.current.size < AT_ONCE && queue.current.length) {
-      const first = queue.current.shift()!;
-      const batch = [first];
-      if (first.shared) {
-        for (let i = 0; i < queue.current.length && batch.length < FAST_BATCH_SIZE;) {
-          const next = queue.current[i];
-          if (next.shared && next.corpora.join(",") === first.corpora.join(",")) {
-            batch.push(...queue.current.splice(i, 1));
-          } else i++;
-        }
-      }
-      const controller = new AbortController();
-      running.current.add(controller);
-      for (const s of batch) inflight.current.set(s.key, controller);
-      const read =
-        batch.length === 1
-          ? fetchFacets(first.corpora, first.predicates, first.window, { field: first.field, accuracy: "fast", modality: first.modality }, controller.signal)
-          : fetchFacets(first.corpora, [], undefined, { fields: batch.map((s) => s.field), accuracy: "fast" }, controller.signal);
-      read
-        .then((data) => {
-          if (controller.signal.aborted) return;
-          for (const s of batch) {
-            const value = batch.length === 1 ? data : { ...data, fields: data.fields.filter((f) => f.field === s.field) };
-            cache.current.delete(s.key);
-            cache.current.set(s.key, { at: Date.now(), data: value });
-            errors.current.delete(s.key);
-          }
-          while (cache.current.size > CACHE_KEYS) {
-            const oldest = cache.current.keys().next();
-            if (oldest.done) break;
-            cache.current.delete(oldest.value);
-          }
-        })
-        .catch((e) => {
-          if (controller.signal.aborted) return;
-          if (e instanceof APIError && e.status === 401) {
-            // Signed out: every read stops and nothing read stays.
-            for (const c of running.current) c.abort();
-            inflight.current.clear();
-            running.current.clear();
-            queue.current = [];
-            cache.current.clear();
-            errors.current.clear();
-            shown.current.clear();
-            bump();
-            unauthorized.current();
-            return;
-          }
-          const message = e instanceof APIError ? e.message : "Les filtres ne s’affichent pas.";
-          for (const s of batch) errors.current.set(s.key, message);
-        })
-        .finally(() => {
-          running.current.delete(controller);
-          for (const s of batch) if (inflight.current.get(s.key) === controller) inflight.current.delete(s.key);
-          if (!controller.signal.aborted) {
-            bump();
-            pump();
-          }
-        });
-    }
-  }, [bump]);
-
-  // Ask for the scopes shown that are neither stored, failed nor under way;
-  // reads no longer wanted stop.
   useEffect(() => {
-    if (!enabled) return;
-    const wanted = new Set(scopes.map((s) => s.key));
-    queue.current = queue.current.filter((s) => wanted.has(s.key));
-    for (const [key, controller] of [...inflight.current]) {
-      if (wanted.has(key)) continue;
-      // A batch still serving a wanted field keeps going.
-      const shared = [...inflight.current].some(([k, c]) => c === controller && wanted.has(k));
-      if (!shared) {
-        controller.abort();
-        running.current.delete(controller);
-      }
-      inflight.current.delete(key);
-    }
-    for (const s of scopes) {
-      if (fresh(s) || errors.current.has(s.key) || inflight.current.has(s.key)) continue;
-      if (queue.current.some((q) => q.key === s.key)) continue;
-      queue.current.push(s);
-    }
-    pump();
-    // `fresh` reads refs only.
-  }, [scopes, enabled, attempt, pump]);
+    store.setSettleMs(settleMs);
+  }, [store, settleMs]);
 
-  // Leaving the view, or disabled: reads under way stop, stored values stay.
   useEffect(() => {
-    if (!enabled) return;
-    const keys = inflight.current;
-    const requests = running.current;
-    return () => {
-      for (const c of requests) c.abort();
-      keys.clear();
-      requests.clear();
-      queue.current = [];
-    };
-  }, [enabled]);
+    store.setScopes(scopes, { enabled, paused, corporaKey });
+  }, [store, scopes, enabled, paused, attempt, corporaKey]);
+
+  useEffect(() => () => store.stop(), [store]);
 
   /** Asks again for what failed. */
   const retry = useCallback(() => {
-    errors.current.clear();
+    store.retry();
     setAttempt((n) => n + 1);
-  }, []);
+  }, [store]);
 
   // The values shown: those read for the scope shown, else the last values
   // read for the same corpora, dimmed while new ones load.
-  const shownFor = useRef(corporaKey);
-  if (shownFor.current !== corporaKey) {
-    shownFor.current = corporaKey;
-    shown.current = new Map();
-  }
-  const counts = useMemo(() => {
-    const out = new Map<string, FieldCount>();
-    for (const s of scopes) {
-      const hit = cache.current.get(s.key);
-      const error = errors.current.get(s.key);
-      if (hit) {
-        const count: FieldCount = { ...hit.data, key: s.key, current: true, ...(error ? { error } : {}) };
-        shown.current.set(s.field, count);
-        out.set(s.field, count);
-        continue;
-      }
-      const last = shown.current.get(s.field);
-      if (last) out.set(s.field, { ...last, current: false, ...(error ? { error } : { error: undefined }) });
-      else if (error) out.set(s.field, { key: s.key, current: false, error });
-    }
-    return out;
-    // `version` marks every read stored or failed.
-  }, [scopes, version, attempt]);
+  store.prepare(corporaKey);
+  const counts = useMemo(() => store.countsFor(scopes), [store, scopes, version, attempt]);
 
   return { counts, retry };
 }
