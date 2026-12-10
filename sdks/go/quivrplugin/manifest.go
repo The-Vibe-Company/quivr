@@ -1,7 +1,6 @@
 package quivrplugin
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -524,28 +523,271 @@ func strictlySpeaksRange(r, feature string) bool {
 
 // compareVersions orders MAJOR.MINOR.PATCH release versions.
 func compareVersions(a, b string) int {
-	as, bs := strings.Split(a, "."), strings.Split(b, ".")
 	for i := 0; i < 3; i++ {
-		x, _ := strconv.Atoi(as[i])
-		y, _ := strconv.Atoi(bs[i])
+		aDot, bDot := strings.IndexByte(a, '.'), strings.IndexByte(b, '.')
+		ax, bx := a, b
+		if aDot >= 0 {
+			ax = a[:aDot]
+		}
+		if bDot >= 0 {
+			bx = b[:bDot]
+		}
+		x, _ := strconv.Atoi(ax)
+		y, _ := strconv.Atoi(bx)
 		if x != y {
 			if x < y {
 				return -1
 			}
 			return 1
 		}
+		if aDot >= 0 {
+			a = a[aDot+1:]
+		} else {
+			a = ""
+		}
+		if bDot >= 0 {
+			b = b[bDot+1:]
+		} else {
+			b = ""
+		}
 	}
 	return 0
 }
 
-// compact returns the length of a JSON value once compacted.
+// compactLen returns the length of a JSON value once compacted. It scans raw
+// bytes in place instead of growing a temporary buffer. When the value has
+// insignificant whitespace, compactJSONValid confirms that scan's count is the
+// compacted length; invalid JSON keeps the legacy fallback of the raw length.
 func compactLen(raw json.RawMessage) int {
 	if len(raw) == 0 {
 		return 0
 	}
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, raw); err != nil {
-		return len(raw)
+	length, spaced, inString, escaped := len(raw), false, false, false
+	for _, c := range raw {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case ' ', '\t', '\r', '\n':
+			length--
+			spaced = true
+		}
 	}
-	return buf.Len()
+	if !spaced || compactJSONValid(raw) {
+		return length
+	}
+	return len(raw)
+}
+
+const compactJSONMaxDepth = 10000
+
+// compactJSONValid reports whether raw is one JSON value, matching
+// encoding/json's scanner: invalid UTF-8 inside strings is allowed, control
+// bytes are not, and values may nest up to compactJSONMaxDepth levels.
+func compactJSONValid(raw []byte) bool {
+	i := compactJSONSpace(raw, 0)
+	i, ok := compactJSONValue(raw, i, 0)
+	if !ok {
+		return false
+	}
+	return compactJSONSpace(raw, i) == len(raw)
+}
+
+func compactJSONSpace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func compactJSONValue(b []byte, i, depth int) (int, bool) {
+	if i >= len(b) {
+		return i, false
+	}
+	switch b[i] {
+	case '{':
+		return compactJSONObject(b, i+1, depth)
+	case '[':
+		return compactJSONArray(b, i+1, depth)
+	case '"':
+		return compactJSONString(b, i+1)
+	case 't':
+		return compactJSONLiteral(b, i, "true")
+	case 'f':
+		return compactJSONLiteral(b, i, "false")
+	case 'n':
+		return compactJSONLiteral(b, i, "null")
+	}
+	if b[i] == '-' || '0' <= b[i] && b[i] <= '9' {
+		return compactJSONNumber(b, i)
+	}
+	return i, false
+}
+
+func compactJSONObject(b []byte, i, depth int) (int, bool) {
+	if depth >= compactJSONMaxDepth {
+		return i, false
+	}
+	i = compactJSONSpace(b, i)
+	if i < len(b) && b[i] == '}' {
+		return i + 1, true
+	}
+	for {
+		i = compactJSONSpace(b, i)
+		if i >= len(b) || b[i] != '"' {
+			return i, false
+		}
+		var ok bool
+		if i, ok = compactJSONString(b, i+1); !ok {
+			return i, false
+		}
+		i = compactJSONSpace(b, i)
+		if i >= len(b) || b[i] != ':' {
+			return i, false
+		}
+		i = compactJSONSpace(b, i+1)
+		if i, ok = compactJSONValue(b, i, depth+1); !ok {
+			return i, false
+		}
+		i = compactJSONSpace(b, i)
+		if i >= len(b) {
+			return i, false
+		}
+		switch b[i] {
+		case ',':
+			i++
+		case '}':
+			return i + 1, true
+		default:
+			return i, false
+		}
+	}
+}
+
+func compactJSONArray(b []byte, i, depth int) (int, bool) {
+	if depth >= compactJSONMaxDepth {
+		return i, false
+	}
+	i = compactJSONSpace(b, i)
+	if i < len(b) && b[i] == ']' {
+		return i + 1, true
+	}
+	for {
+		var ok bool
+		if i, ok = compactJSONValue(b, i, depth+1); !ok {
+			return i, false
+		}
+		i = compactJSONSpace(b, i)
+		if i >= len(b) {
+			return i, false
+		}
+		switch b[i] {
+		case ',':
+			i = compactJSONSpace(b, i+1)
+		case ']':
+			return i + 1, true
+		default:
+			return i, false
+		}
+	}
+}
+
+func compactJSONString(b []byte, i int) (int, bool) {
+	for i < len(b) {
+		switch c := b[i]; {
+		case c == '"':
+			return i + 1, true
+		case c == '\\':
+			i++
+			if i >= len(b) {
+				return i, false
+			}
+			switch b[i] {
+			case 'b', 'f', 'n', 'r', 't', '\\', '/', '"':
+				i++
+			case 'u':
+				if i+4 >= len(b) {
+					return i, false
+				}
+				for _, h := range b[i+1 : i+5] {
+					if !('0' <= h && h <= '9' || 'a' <= h && h <= 'f' || 'A' <= h && h <= 'F') {
+						return i, false
+					}
+				}
+				i += 5
+			default:
+				return i, false
+			}
+		case c < 0x20:
+			return i, false
+		default:
+			i++
+		}
+	}
+	return i, false
+}
+
+func compactJSONNumber(b []byte, i int) (int, bool) {
+	if b[i] == '-' {
+		i++
+		if i >= len(b) {
+			return i, false
+		}
+	}
+	switch {
+	case b[i] == '0':
+		i++
+	case '1' <= b[i] && b[i] <= '9':
+		for i < len(b) && '0' <= b[i] && b[i] <= '9' {
+			i++
+		}
+	default:
+		return i, false
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return i, false
+		}
+		for i < len(b) && '0' <= b[i] && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return i, false
+		}
+		for i < len(b) && '0' <= b[i] && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+func compactJSONLiteral(b []byte, i int, literal string) (int, bool) {
+	if len(b)-i < len(literal) || string(b[i:i+len(literal)]) != literal {
+		return i, false
+	}
+	return i + len(literal), true
 }
