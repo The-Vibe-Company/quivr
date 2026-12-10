@@ -123,8 +123,8 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 	if captured == 0 {
 		t.Fatal("publication exchange guard captured no journal lock statements")
 	}
-	if totalTrips > 10 {
-		t.Errorf("group commit took %d total exchanges, want at most 10", totalTrips)
+	if totalTrips > 4 {
+		t.Errorf("group commit took %d total exchanges, want at most 4", totalTrips)
 	}
 	if lockedTrips > 2 {
 		t.Errorf("publication held journal across %d round trips, want at most 2", lockedTrips)
@@ -340,8 +340,8 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 		if captured == 0 {
 			t.Fatal("enrichment exchange guard captured no journal lock statements")
 		}
-		if totalTrips > 10 {
-			t.Errorf("group commit took %d total exchanges, want at most 10", totalTrips)
+		if totalTrips > 5 {
+			t.Errorf("group commit took %d total exchanges, want at most 5", totalTrips)
 		}
 		if lockedTrips > 2 {
 			t.Errorf("enrichment held journal across %d round trips, want at most 2", lockedTrips)
@@ -423,6 +423,53 @@ func TestPreparedPublicationGroupsKeepAtomicOrderedFeed(t *testing.T) {
 		var current *string
 		if err = pool.QueryRow(ctx, `SELECT r.withdrawn,r.current_version_id,v.baseline_ready FROM records r JOIN record_versions v ON (v.organization,v.id)=(r.organization,$3) WHERE r.organization=$1 AND r.id=$2`, org, extra[0].Work.RecordID, extra[0].Work.VersionID).Scan(&withdrawn, &current, &ready); err != nil || !withdrawn || ready || current != nil {
 			t.Fatalf("fallback republished withdrawn record: withdrawn=%v ready=%v current=%v err=%v", withdrawn, ready, current, err)
+		}
+	})
+
+	t.Run("grouped media publication writes blob parts, derivatives, and image flags in one bulk statement", func(t *testing.T) {
+		if _, err = pool.Exec(ctx, `INSERT INTO verified_blobs(organization,blob_id,object_key,sha256,byte_length,media_type)
+ VALUES($1,'media-img','obj/img','img-sha',1024,'image/png'),($1,'media-pdf','obj/pdf','pdf-sha',2048,'application/pdf')`, org); err != nil {
+			t.Fatal(err)
+		}
+		mediaEntries := []content.PublicationCommit{prepare("media-image"), prepare("media-pdf")}
+		mediaEntries[0].Publication.BlobParts = []content.BlobPart{
+			{Key: "photo", BlobID: "media-img", Role: "image", Facts: content.BlobPartFacts{Width: 1600, Height: 900, ExifOrientation: 1, OrientationNormalized: true}},
+		}
+		mediaEntries[0].Publication.Derivatives = []content.Derivative{
+			{PartKey: "photo", Kind: content.DerivativeImageRendition, Variant: content.VariantThumbnail, MediaType: "image/webp", Width: 512, Height: 288, Producer: "plugin:media@1", Blob: content.Blob{Key: "obj/thumb", SHA256: "thumb-sha", Size: 400}},
+		}
+		mediaEntries[1].Publication.BlobParts = []content.BlobPart{
+			{Key: "doc", BlobID: "media-pdf", Role: "attachment"},
+		}
+		trips.mu.Lock()
+		trips.lockedTrips, trips.locksSeen, trips.totalTrips = 0, 0, 0
+		trips.mu.Unlock()
+		if err = commitPrepared(ctx, stores, mediaEntries); err != nil {
+			t.Fatal(err)
+		}
+		trips.mu.Lock()
+		mediaTotal, mediaLocked := trips.totalTrips, trips.lockedTrips
+		trips.mu.Unlock()
+		if mediaTotal > 4 || mediaLocked > 2 {
+			t.Fatalf("media group commit took %d total / %d locked exchanges, want at most 4 / 2", mediaTotal, mediaLocked)
+		}
+		for i, wantImg := range []bool{true, false} {
+			var hasImg *bool
+			var parts, derivs int
+			vid := mediaEntries[i].Work.VersionID
+			if err = pool.QueryRow(ctx, `SELECT v.has_image_parts,
+ (SELECT count(*) FROM version_blob_parts bp WHERE bp.organization=$1 AND bp.version_id=$2),
+ (SELECT count(*) FROM version_derivatives d WHERE d.organization=$1 AND d.version_id=$2)
+ FROM record_versions v WHERE v.organization=$1 AND v.id=$2`, org, vid).Scan(&hasImg, &parts, &derivs); err != nil {
+				t.Fatal(err)
+			}
+			wantDerivs := 0
+			if wantImg {
+				wantDerivs = 1
+			}
+			if hasImg == nil || *hasImg != wantImg || parts != 1 || derivs != wantDerivs {
+				t.Fatalf("media member %d: has_image_parts=%v parts=%d derivs=%d, want %v/1/%d", i, hasImg, parts, derivs, wantImg, wantDerivs)
+			}
 		}
 	})
 

@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -69,10 +70,18 @@ type ingestionPipelineGuard struct {
 
 // pipeline handles only the ordinary served case. Any exceptional member
 // leaves the whole group to the existing finishes under the same fence,
-// before allocating events or sending mutable writes.
-func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error) {
-	var versions, generations, segmentations, events, plans, owners []string
-	var vectors []bool
+// before allocating events or sending mutable writes. When preReads is non-nil,
+// its statements (staged publication writes or compact coverage upserts) run
+// ahead of the journal fence in the same pgx.Batch exchange.
+func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx, preReads *pgx.Batch, afterPreReads func()) (bool, error) {
+	n := len(group.entries)
+	versions := make([]string, 0, n)
+	generations := make([]string, 0, n)
+	segmentations := make([]string, 0, n)
+	events := make([]string, 0, n)
+	plans := make([]string, 0, n)
+	owners := make([]string, 0, n)
+	vectors := make([]bool, 0, n)
 	var receiptOrdinals, recipeOrdinals []int
 	var receipts, records, slots, receiptVersions, receiptPlans, recipeVersions, recipeGenerations []string
 	var receiptPinned []bool
@@ -117,8 +126,19 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 		}
 	}
 
-	reads := journalBatch(group.organization)
-	guards := make([]ingestionPipelineGuard, len(group.entries))
+	// commitJournalGroup already acquired lockProjectionRoutingSQL in Exchange 1,
+	// so only the legacy organization_journals fence statements are needed here.
+	reads := preReads
+	if reads == nil {
+		reads = &pgx.Batch{}
+	}
+	for _, q := range journalBatch(group.organization).QueuedQueries {
+		if q.SQL == lockProjectionRoutingSQL {
+			continue
+		}
+		reads.Queue(q.SQL, q.Arguments...)
+	}
+	guards := make([]ingestionPipelineGuard, n)
 	reads.Queue(ingestionPipelineGuardSQL, group.organization, versions, generations, segmentations, events, plans, owners, vectors).Query(func(rows pgx.Rows) error {
 		var found int
 		for rows.Next() {
@@ -185,15 +205,37 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 	if err := tx.SendBatch(ctx, reads).Close(); err != nil {
 		return false, err
 	}
+	if afterPreReads != nil {
+		afterPreReads()
+	}
+	var lastRoutingRaw []byte
+	var lastRouting *content.IngestionRouting
+	var hasLastRouting bool
+	var lastSpacesRaw []byte
+	var lastSpaces []content.GenerationSpace
+	var hasLastSpaces bool
 	for i, e := range group.entries {
 		guard := guards[i]
 		seg, g := pipelineProjection(e)
-		if guard.record != e.RecordID || guard.gone || guard.quarantined || !guard.active || guard.digest == nil || *guard.digest != content.SegmentationDigest(seg) || guard.source == nil {
+		digest, cached := group.digests[seg.ID]
+		if !cached {
+			digest = content.SegmentationDigest(seg)
+		}
+		if guard.record != e.RecordID || guard.gone || guard.quarantined || !guard.active || guard.digest == nil || *guard.digest != digest || guard.source == nil {
 			return false, nil
 		}
 		if len(guard.routing) > 0 {
-			if err := json.Unmarshal(guard.routing, &g.IngestionRouting); err != nil {
-				return false, err
+			if hasLastRouting && bytes.Equal(guard.routing, lastRoutingRaw) {
+				g.IngestionRouting = lastRouting
+			} else {
+				var parsed *content.IngestionRouting
+				if err := json.Unmarshal(guard.routing, &parsed); err != nil {
+					return false, err
+				}
+				lastRoutingRaw = guard.routing
+				lastRouting = parsed
+				hasLastRouting = true
+				g.IngestionRouting = parsed
 			}
 		}
 		owner := content.PluginOfRecipe(seg.Recipe)
@@ -208,9 +250,16 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 		}
 		if e.Kind == content.CommitVectors {
 			current := content.Generation{SpaceID: guard.primary}
-			var err error
-			if current.Spaces, err = scanSpaces(guard.spaces); err != nil {
-				return false, err
+			if hasLastSpaces && bytes.Equal(guard.spaces, lastSpacesRaw) {
+				current.Spaces = lastSpaces
+			} else {
+				var err error
+				if current.Spaces, err = scanSpaces(guard.spaces); err != nil {
+					return false, err
+				}
+				lastSpacesRaw = guard.spaces
+				lastSpaces = current.Spaces
+				hasLastSpaces = true
 			}
 			if !guard.eligible || !group.preparedVectors[seg.VersionID] || len(e.Artifacts) == 0 || guard.evaluations || current.ServedFor(owner) != g.ServedFor(owner) {
 				return false, nil
@@ -219,7 +268,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 	}
 	group.locked = true
 	writes := &pgx.Batch{}
-	var resolvedVersions, finishedVersions, finishedSegments []string
+	var resolvedVersions, finishedVersions, unsummarizedSegments []string
 	var baselineVersions, baselineGenerations, baselineSegments []string
 	var currentRecords, currentVersions, vectorVersions, vectorGenerations []string
 	for i, e := range group.entries {
@@ -236,7 +285,9 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 			queueEvent(member, writes, eventInput{Organization: group.organization, CorpusID: guard.corpus, Kind: "receipt.resolved", Resource: "receipt", ResourceID: w.ReceiptID})
 			if group.segmented[seg.VersionID] {
 				finishedVersions = append(finishedVersions, seg.VersionID)
-				finishedSegments = append(finishedSegments, seg.ID)
+				if !group.modalitySummarized[seg.ID] {
+					unsummarizedSegments = append(unsummarizedSegments, seg.ID)
+				}
 			}
 		}
 		if e.Kind == content.CommitVectors {
@@ -269,23 +320,43 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
  WHERE rc.organization=$1 AND rc.id=i.receipt_id AND rc.id=ANY($2::text[])
  AND (rc.state,rc.outcome,rc.version_id,rc.processing,rc.error_code) IS DISTINCT FROM ('resolved','created',i.version_id,'idle','')`, org, receipts, resolvedVersions)
 	}
-	if len(finishedVersions) > 0 {
-		// Summarize persisted segments before coverage and the current pointer
-		// become visible to the Record modality trigger.
+	if len(unsummarizedSegments) > 0 {
+		// Summarize persisted segments for single-member preparations that did
+		// not compute modality_mask inline during segmentation insert, before
+		// coverage and the current pointer become visible to the Record trigger.
 		writes.Queue(`WITH masks AS (
  SELECT sg.segmentation_id,bit_or(`+segmentModalityBitSQL+`) AS mask
- FROM segments sg WHERE sg.organization=$1 AND sg.segmentation_id=ANY($3::text[])
+ FROM segments sg WHERE sg.organization=$1 AND sg.segmentation_id=ANY($2::text[])
  GROUP BY sg.segmentation_id
- ), summary AS (
- UPDATE segmentations s SET modality_mask=coalesce(m.mask,0)
- FROM unnest($3::text[]) i(id) LEFT JOIN masks m ON m.segmentation_id=i.id
- WHERE s.organization=$1 AND s.id=i.id AND s.id=ANY($3::text[])
- AND s.modality_mask IS DISTINCT FROM coalesce(m.mask,0)
  )
- UPDATE record_versions v SET segmented_at=clock_timestamp()
+ UPDATE segmentations s SET modality_mask=coalesce(m.mask,0)
+ FROM unnest($2::text[]) i(id) LEFT JOIN masks m ON m.segmentation_id=i.id
+ WHERE s.organization=$1 AND s.id=i.id AND s.id=ANY($2::text[])
+ AND s.modality_mask IS DISTINCT FROM coalesce(m.mask,0)`, org, unsummarizedSegments)
+	}
+	if len(baselineVersions) > 0 {
+		writes.Queue(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
+ SELECT $1,i.version_id,i.generation_id,i.segmentation_id
+ FROM unnest($2::text[],$3::text[],$4::text[]) i(version_id,generation_id,segmentation_id)
+ ON CONFLICT DO NOTHING`, org, baselineVersions, baselineGenerations, baselineSegments)
+		finishedParam := finishedVersions
+		if finishedParam == nil {
+			finishedParam = []string{}
+		}
+		writes.Queue(`WITH stamp AS (SELECT clock_timestamp() AS ts)
+ UPDATE record_versions v SET
+ segmented_at=CASE WHEN v.id=ANY($3::text[]) AND v.segmented_at IS NULL AND v.materialized_at IS NOT NULL THEN stamp.ts ELSE v.segmented_at END,
+ baseline_ready=true,processing='idle',error_code='',
+ retrieval_ready_at=CASE WHEN v.materialized_at IS NULL THEN NULL ELSE coalesce(v.retrieval_ready_at,stamp.ts) END
+ FROM stamp
  WHERE v.organization=$1 AND v.id=ANY($2::text[])
- AND v.segmented_at IS NULL AND v.materialized_at IS NOT NULL`, org, finishedVersions, finishedSegments)
-		// The upsert must synchronize with a concurrent queue drain.
+ AND ((v.baseline_ready,v.processing,v.error_code) IS DISTINCT FROM (true,'idle','')
+      OR ((v.retrieval_ready_at IS NULL) IS DISTINCT FROM (v.materialized_at IS NULL))
+      OR (v.id=ANY($3::text[]) AND v.segmented_at IS NULL AND v.materialized_at IS NOT NULL))`, org, baselineVersions, finishedParam)
+	}
+	if len(finishedVersions) > 0 {
+		// The upsert must synchronize with a concurrent queue drain and follows
+		// modality_mask and segmented_at completion.
 		writes.Queue(`INSERT INTO projection_purge_candidates(organization,version_id)
  SELECT $1,i.id FROM unnest($2::text[]) i(id) ORDER BY i.id
  ON CONFLICT(organization,version_id) DO UPDATE SET version_id=EXCLUDED.version_id`, org, finishedVersions)
@@ -298,16 +369,6 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
  WHERE v.organization=$1 AND v.id=ANY($2::text[])
  AND ((v.enrichment_state,v.enrichment_error,v.enrichment_reason) IS DISTINCT FROM ('idle','',NULL)
       OR ((v.enriched_at IS NULL) IS DISTINCT FROM (v.materialized_at IS NULL)))`, org, vectorVersions)
-	}
-	if len(baselineVersions) > 0 {
-		writes.Queue(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
- SELECT $1,i.version_id,i.generation_id,i.segmentation_id
- FROM unnest($2::text[],$3::text[],$4::text[]) i(version_id,generation_id,segmentation_id)
- ON CONFLICT DO NOTHING`, org, baselineVersions, baselineGenerations, baselineSegments)
-		writes.Queue(`UPDATE record_versions v SET baseline_ready=true,processing='idle',error_code='',retrieval_ready_at=`+firstStep("retrieval_ready_at")+`
- WHERE v.organization=$1 AND v.id=ANY($2::text[])
- AND ((v.baseline_ready,v.processing,v.error_code) IS DISTINCT FROM (true,'idle','')
-      OR ((v.retrieval_ready_at IS NULL) IS DISTINCT FROM (v.materialized_at IS NULL)))`, org, baselineVersions)
 	}
 	if len(currentRecords) > 0 {
 		writes.Queue(`UPDATE records r SET current_version_id=i.version_id

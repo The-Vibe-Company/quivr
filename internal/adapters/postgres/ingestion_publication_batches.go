@@ -3,10 +3,13 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -18,14 +21,16 @@ type journalEvent struct {
 	trace string
 }
 type journalGroup struct {
-	organization    string
-	locked          bool
-	events          []journalEvent
-	records         map[string]bool
-	beforeFinishes  []journalFinish
-	entries         []content.IngestionCommit
-	preparedVectors map[string]bool
-	segmented       map[string]bool
+	organization       string
+	locked             bool
+	events             []journalEvent
+	records            map[string]bool
+	beforeFinishes     []journalFinish
+	entries            []content.IngestionCommit
+	preparedVectors    map[string]bool
+	segmented          map[string]bool
+	modalitySummarized map[string]bool
+	digests            map[string]string
 }
 
 var errJournalReplay = errors.New("journal receipt already resolved")
@@ -197,6 +202,241 @@ func (s MaterializationStore) stageIngestionMetadata(ctx context.Context, org st
 	return prepareIngestionMetadata(prepareCtx, db, s.Blobs, org, entries, outcomes)
 }
 
+func queueJournalGroupLocks(locks *pgx.Batch, org string, entries []content.IngestionCommit) {
+	locks.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	keys := make([]string, len(entries))
+	var vectorRecords, vectorVersions []string
+	for i, entry := range entries {
+		keys[i] = entry.RecordID
+		if entry.Kind == content.CommitVectors {
+			vectorRecords = append(vectorRecords, entry.RecordID)
+			vectorVersions = append(vectorVersions, entry.Segmentation.VersionID)
+		}
+	}
+	queueJournalRecordLocks(locks, org, keys)
+	if len(vectorVersions) != 0 {
+		// Validate that the grouped Record locks protect the actual Versions.
+		locks.Queue(`SELECT count(*) FROM unnest($2::text[],$3::text[]) k(record_id,version_id)
+ JOIN record_versions v ON (v.organization,v.record_id,v.id)=($1,k.record_id,k.version_id)`, org, vectorRecords, vectorVersions).QueryRow(func(row pgx.Row) error {
+			var found int
+			if err := row.Scan(&found); err != nil {
+				return err
+			}
+			if found != len(vectorVersions) {
+				return ErrGenerationChanged
+			}
+			return nil
+		})
+	}
+	if len(entries) > 1 {
+		queuePublicationGroupGuards(locks, org, entries)
+	}
+}
+
+// pipelinedPoolTx wraps a *pgxpool.Conn whose BEGIN statement was pipelined in
+// the first pgx.Batch exchange alongside the group lock fence.
+type pipelinedPoolTx struct {
+	conn      *pgxpool.Conn
+	closed    bool
+	savepoint int
+}
+
+type closedTxRow struct{ err error }
+
+func (r closedTxRow) Scan(...any) error { return r.err }
+
+type closedTxBatchResults struct{ err error }
+
+func (r closedTxBatchResults) Exec() (pgconn.CommandTag, error) { return pgconn.CommandTag{}, r.err }
+func (r closedTxBatchResults) Query() (pgx.Rows, error)         { return nil, r.err }
+func (r closedTxBatchResults) QueryRow() pgx.Row                { return closedTxRow{err: r.err} }
+func (r closedTxBatchResults) Close() error                     { return r.err }
+
+func (t *pipelinedPoolTx) release(ctx context.Context) {
+	if !t.conn.Conn().IsClosed() && t.conn.Conn().PgConn().TxStatus() != 'I' {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_, _ = t.conn.Exec(cleanup, "rollback")
+	}
+	t.conn.Release()
+}
+
+func (t *pipelinedPoolTx) Begin(ctx context.Context) (pgx.Tx, error) {
+	if t.closed {
+		return nil, pgx.ErrTxClosed
+	}
+	t.savepoint++
+	name := fmt.Sprintf("_quivr_sp_%d", t.savepoint)
+	if _, err := t.conn.Exec(ctx, "savepoint "+name); err != nil {
+		return nil, err
+	}
+	return &pipelinedSavepointTx{parent: t, name: name}, nil
+}
+
+func (t *pipelinedPoolTx) Commit(ctx context.Context) error {
+	if t.closed {
+		return pgx.ErrTxClosed
+	}
+	tag, err := t.conn.Exec(ctx, "commit")
+	t.closed = true
+	if err != nil {
+		return err
+	}
+	if tag.String() != "COMMIT" {
+		return pgx.ErrTxCommitRollback
+	}
+	return nil
+}
+
+func (t *pipelinedPoolTx) Rollback(ctx context.Context) error {
+	if t.closed {
+		return pgx.ErrTxClosed
+	}
+	t.closed = true
+	if t.conn.Conn().IsClosed() || t.conn.Conn().PgConn().TxStatus() == 'I' {
+		return nil
+	}
+	_, err := t.conn.Exec(ctx, "rollback")
+	return err
+}
+
+func (t *pipelinedPoolTx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {
+	if t.closed {
+		return 0, pgx.ErrTxClosed
+	}
+	return t.conn.CopyFrom(ctx, tableName, columnNames, rowSrc)
+}
+
+func (t *pipelinedPoolTx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if t.closed {
+		return closedTxBatchResults{err: pgx.ErrTxClosed}
+	}
+	return t.conn.SendBatch(ctx, b)
+}
+
+func (t *pipelinedPoolTx) LargeObjects() pgx.LargeObjects {
+	return pgx.LargeObjects{}
+}
+
+func (t *pipelinedPoolTx) Prepare(ctx context.Context, name, sql string) (*pgconn.StatementDescription, error) {
+	if t.closed {
+		return nil, pgx.ErrTxClosed
+	}
+	return t.conn.Conn().Prepare(ctx, name, sql)
+}
+
+func (t *pipelinedPoolTx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	if t.closed {
+		return pgconn.CommandTag{}, pgx.ErrTxClosed
+	}
+	return t.conn.Exec(ctx, sql, arguments...)
+}
+
+func (t *pipelinedPoolTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if t.closed {
+		return nil, pgx.ErrTxClosed
+	}
+	return t.conn.Query(ctx, sql, args...)
+}
+
+func (t *pipelinedPoolTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if t.closed {
+		return closedTxRow{err: pgx.ErrTxClosed}
+	}
+	return t.conn.QueryRow(ctx, sql, args...)
+}
+
+func (t *pipelinedPoolTx) Conn() *pgx.Conn {
+	return t.conn.Conn()
+}
+
+type pipelinedSavepointTx struct {
+	parent *pipelinedPoolTx
+	name   string
+	closed bool
+}
+
+func (s *pipelinedSavepointTx) isClosed() bool {
+	return s.closed || s.parent == nil || s.parent.closed
+}
+
+func (s *pipelinedSavepointTx) Begin(ctx context.Context) (pgx.Tx, error) {
+	if s.isClosed() {
+		return nil, pgx.ErrTxClosed
+	}
+	return s.parent.Begin(ctx)
+}
+
+func (s *pipelinedSavepointTx) Commit(ctx context.Context) error {
+	if s.isClosed() {
+		return pgx.ErrTxClosed
+	}
+	s.closed = true
+	_, err := s.parent.conn.Exec(ctx, "release savepoint "+s.name)
+	return err
+}
+
+func (s *pipelinedSavepointTx) Rollback(ctx context.Context) error {
+	if s.isClosed() {
+		return pgx.ErrTxClosed
+	}
+	s.closed = true
+	batch := &pgx.Batch{}
+	batch.Queue("rollback to savepoint " + s.name)
+	batch.Queue("release savepoint " + s.name)
+	return s.parent.conn.SendBatch(ctx, batch).Close()
+}
+
+func (s *pipelinedSavepointTx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {
+	if s.isClosed() {
+		return 0, pgx.ErrTxClosed
+	}
+	return s.parent.CopyFrom(ctx, tableName, columnNames, rowSrc)
+}
+
+func (s *pipelinedSavepointTx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if s.isClosed() {
+		return closedTxBatchResults{err: pgx.ErrTxClosed}
+	}
+	return s.parent.SendBatch(ctx, b)
+}
+
+func (s *pipelinedSavepointTx) LargeObjects() pgx.LargeObjects {
+	return s.parent.LargeObjects()
+}
+
+func (s *pipelinedSavepointTx) Prepare(ctx context.Context, name, sql string) (*pgconn.StatementDescription, error) {
+	if s.isClosed() {
+		return nil, pgx.ErrTxClosed
+	}
+	return s.parent.Prepare(ctx, name, sql)
+}
+
+func (s *pipelinedSavepointTx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	if s.isClosed() {
+		return pgconn.CommandTag{}, pgx.ErrTxClosed
+	}
+	return s.parent.Exec(ctx, sql, arguments...)
+}
+
+func (s *pipelinedSavepointTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if s.isClosed() {
+		return nil, pgx.ErrTxClosed
+	}
+	return s.parent.Query(ctx, sql, args...)
+}
+
+func (s *pipelinedSavepointTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if s.isClosed() {
+		return closedTxRow{err: pgx.ErrTxClosed}
+	}
+	return s.parent.QueryRow(ctx, sql, args...)
+}
+
+func (s *pipelinedSavepointTx) Conn() *pgx.Conn {
+	return s.parent.Conn()
+}
+
 func commitJournalGroup(ctx context.Context, pool *pgxpool.Pool, org string, preparations []journalPreparation, metadata []versionMetadataWrite, entries []content.IngestionCommit) error {
 	memberError := func() error {
 		for _, entry := range entries {
@@ -210,99 +450,97 @@ func commitJournalGroup(ctx context.Context, pool *pgxpool.Pool, org string, pre
 		if err := memberError(); err != nil {
 			return err
 		}
-		tx, err := database(ctx, pool).Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(context.WithoutCancel(ctx))
+		var tx pgx.Tx
 		locks := &pgx.Batch{}
-		locks.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
-		keys := make([]string, len(entries))
-		var vectorRecords, vectorVersions []string
-		for i, entry := range entries {
-			keys[i] = entry.RecordID
-			if entry.Kind == content.CommitVectors {
-				vectorRecords = append(vectorRecords, entry.RecordID)
-				vectorVersions = append(vectorVersions, entry.Segmentation.VersionID)
+		db := database(ctx, pool)
+		if p, ok := db.(*pgxpool.Pool); ok {
+			conn, err := p.Acquire(ctx)
+			if err != nil {
+				return err
 			}
+			ptx := &pipelinedPoolTx{conn: conn}
+			defer ptx.release(ctx)
+			locks.Queue("begin")
+			tx = ptx
+		} else {
+			var err error
+			tx, err = db.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback(context.WithoutCancel(ctx))
 		}
-		queueJournalRecordLocks(locks, org, keys)
-		if len(vectorVersions) != 0 {
-			// Validate that the grouped Record locks protect the actual Versions.
-			locks.Queue(`SELECT count(*) FROM unnest($2::text[],$3::text[]) k(record_id,version_id)
- JOIN record_versions v ON (v.organization,v.record_id,v.id)=($1,k.record_id,k.version_id)`, org, vectorRecords, vectorVersions).QueryRow(func(row pgx.Row) error {
-				var found int
-				if err := row.Scan(&found); err != nil {
-					return err
-				}
-				if found != len(vectorVersions) {
-					return ErrGenerationChanged
-				}
-				return nil
-			})
-		}
-		if len(entries) > 1 {
-			queuePublicationGroupGuards(locks, org, entries)
-		}
-		if err = tx.SendBatch(ctx, locks).Close(); err != nil {
+		queueJournalGroupLocks(locks, org, entries)
+		if err := tx.SendBatch(ctx, locks).Close(); err != nil {
 			return err
 		}
-		group := &journalGroup{organization: org, records: map[string]bool{}, entries: entries, preparedVectors: map[string]bool{}, segmented: map[string]bool{}}
-		ctx = context.WithValue(ctx, journalGroupKey{}, group)
-		bulk, err := group.prepareBulk(ctx, tx, metadata)
-		if err != nil {
-			return err
+		return runJournalGroupInTx(ctx, tx, org, preparations, metadata, entries, memberError)
+	})
+}
+
+func runJournalGroupInTx(ctx context.Context, tx pgx.Tx, org string, preparations []journalPreparation, metadata []versionMetadataWrite, entries []content.IngestionCommit, memberError func() error) error {
+	group := &journalGroup{
+		organization:       org,
+		records:            map[string]bool{},
+		entries:            entries,
+		preparedVectors:    map[string]bool{},
+		segmented:          map[string]bool{},
+		modalitySummarized: map[string]bool{},
+	}
+	ctx = context.WithValue(ctx, journalGroupKey{}, group)
+	bulk, preReads, afterPreReads, err := group.prepareBulk(ctx, tx, metadata)
+	if err != nil {
+		return err
+	}
+	finishes := make([]journalFinish, 0, len(preparations))
+	if !bulk {
+		for _, prepare := range preparations {
+			finish, err := prepare(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if finish != nil {
+				finishes = append(finishes, finish)
+			}
 		}
-		finishes := make([]journalFinish, 0, len(preparations))
-		if !bulk {
-			for _, prepare := range preparations {
-				finish, err := prepare(ctx, tx)
-				if err != nil {
-					return err
-				}
-				if finish != nil {
-					finishes = append(finishes, finish)
-				}
-			}
-			if len(finishes) == 0 {
-				return nil
-			}
+		if len(finishes) == 0 {
+			return nil
 		}
-		if err = memberError(); err != nil {
-			return err
+	}
+	if err = memberError(); err != nil {
+		return err
+	}
+	pipelined, err := group.pipeline(ctx, tx, preReads, afterPreReads)
+	if err != nil {
+		return err
+	}
+	group.locked = true
+	if !pipelined {
+		if bulk {
+			// Roll back all speculative writes before the single-member path
+			// handles exceptional routing, evaluation, or receipt states.
+			return ErrGenerationChanged
 		}
-		pipelined, err := group.pipeline(ctx, tx)
-		if err != nil {
-			return err
-		}
-		group.locked = true
-		if !pipelined {
-			if bulk {
-				// Roll back all speculative writes before the single-member path
-				// handles exceptional routing, evaluation, or receipt states.
-				return ErrGenerationChanged
-			}
-			for _, finish := range group.beforeFinishes {
-				if err = finish(); err != nil {
-					return err
-				}
-			}
-			for _, finish := range finishes {
-				if err = finish(); err != nil {
-					return err
-				}
-			}
-			if err = group.append(ctx, tx); err != nil {
+		for _, finish := range group.beforeFinishes {
+			if err = finish(); err != nil {
 				return err
 			}
 		}
-		// AfterFunc links cancellation during I/O, but its callback may lag.
-		// Recheck members synchronously at the durable commit boundary.
-		if err = memberError(); err != nil {
+		for _, finish := range finishes {
+			if err = finish(); err != nil {
+				return err
+			}
+		}
+		if err = group.append(ctx, tx); err != nil {
 			return err
 		}
-		return tx.Commit(ctx)
-	})
+	}
+	// AfterFunc links cancellation during I/O, but its callback may lag.
+	// Recheck members synchronously at the durable commit boundary.
+	if err = memberError(); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Allocate stable positions and observe final canonical state once per
@@ -314,16 +552,22 @@ func (group *journalGroup) append(ctx context.Context, tx pgx.Tx) error {
 }
 
 func (group *journalGroup) queueAppend(writes *pgx.Batch) {
-	if len(group.events) > 0 {
-		ids, corpora, kinds, resources, records, versions, traces := []string{}, []string{}, []string{}, []string{}, []string{}, []string{}, []string{}
-		for _, e := range group.events {
-			ids = append(ids, eventID(e.eventInput))
-			corpora = append(corpora, e.CorpusID)
-			kinds = append(kinds, e.Kind)
-			resources = append(resources, e.Resource)
-			records = append(records, e.ResourceID)
-			versions = append(versions, e.VersionID)
-			traces = append(traces, e.trace)
+	if n := len(group.events); n > 0 {
+		ids := make([]string, n)
+		corpora := make([]string, n)
+		kinds := make([]string, n)
+		resources := make([]string, n)
+		records := make([]string, n)
+		versions := make([]string, n)
+		traces := make([]string, n)
+		for i, e := range group.events {
+			ids[i] = eventID(e.eventInput)
+			corpora[i] = e.CorpusID
+			kinds[i] = e.Kind
+			resources[i] = e.Resource
+			records[i] = e.ResourceID
+			versions[i] = e.VersionID
+			traces[i] = e.trace
 		}
 		writes.Queue(`WITH inputs AS MATERIALIZED (
  SELECT * FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[])
@@ -332,17 +576,18 @@ func (group *journalGroup) queueAppend(writes *pgx.Batch) {
  INSERT INTO change_events(organization,sequence,event_id,corpus_id,event_type,resource_type,resource_id,record_version_id,trace_context,writer_xid)
  SELECT $1,CASE WHEN p.parallel THEN nextval('change_event_positions') ELSE p.base+e.n END,
  e.id,e.corpus,e.kind,e.resource,e.record,NULLIF(e.version,''),e.trace,p.xid
- FROM inputs e CROSS JOIN positions p ORDER BY e.n`, group.organization, len(group.events), ids, corpora, kinds, resources, records, versions, traces)
+ FROM inputs e CROSS JOIN positions p ORDER BY e.n`, group.organization, n, ids, corpora, kinds, resources, records, versions, traces)
 	}
-	orgs, records := []string{}, []string{}
-	for record := range group.records {
-		records = append(records, record)
-	}
-	slices.Sort(records)
-	for range records {
-		orgs = append(orgs, group.organization)
-	}
-	if len(records) > 0 {
+	if nr := len(group.records); nr > 0 {
+		records := make([]string, 0, nr)
+		for record := range group.records {
+			records = append(records, record)
+		}
+		slices.Sort(records)
+		orgs := make([]string, nr)
+		for i := range orgs {
+			orgs[i] = group.organization
+		}
 		queueRecordObservations(writes, orgs, records)
 	}
 }
