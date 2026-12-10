@@ -3,8 +3,10 @@
 Local SDK: modal==1.6.1. Deploy from the repository root; see deploy/modal/README.md.
 EMBED_MIN_CONTAINERS=0 scales the GPU to zero; set a positive count for warm queries.
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
+import threading
 
 import modal
 
@@ -41,6 +43,8 @@ gpu_image = (modal.Image.debian_slim(python_version='3.12')
 
 MAX_IMAGE_PIXELS = 40_000_000
 DEFAULT_IMAGE_MAX_EDGE = 512
+IMAGE_PREP_WORKERS = 4
+_EXECUTOR_INIT_LOCK = threading.Lock()
 
 
 def _prepare_image(image_bytes: bytes, max_edge: int = DEFAULT_IMAGE_MAX_EDGE):
@@ -81,10 +85,34 @@ def _prepare_image(image_bytes: bytes, max_edge: int = DEFAULT_IMAGE_MAX_EDGE):
         raise InvalidRequest('input') from None
 
 
+def _prepare_image_isolated(item):
+    """Prepare one image item, isolating InvalidRequest to None for batch sibling safety."""
+    from embedding_api import InvalidRequest
+    try:
+        return _prepare_image(item['bytes'], item.get('max_edge', DEFAULT_IMAGE_MAX_EDGE))
+    except InvalidRequest:
+        # Isolate per-item decode/pixel-bound failures so sibling requests in
+        # the same dynamic GPU batch still succeed; web() maps None to HTTP 400.
+        return None
+
+
 # A list lets Modal fall back when one GPU type has no capacity; all fit the model.
 @app.cls(image=gpu_image, gpu=['L4', 'A10G', 'L40S'], cpu=4, memory=8192, timeout=90,
          min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS, scaledown_window=60)
 class Encoder:
+    def _get_image_executor(self):
+        executor = getattr(self, '_image_executor', None)
+        if executor is None:
+            with _EXECUTOR_INIT_LOCK:
+                executor = getattr(self, '_image_executor', None)
+                if executor is None:
+                    executor = ThreadPoolExecutor(
+                        max_workers=IMAGE_PREP_WORKERS,
+                        thread_name_prefix='image-prep',
+                    )
+                    self._image_executor = executor
+        return executor
+
     @modal.enter()
     def load(self):
         from huggingface_hub import ModelCard
@@ -93,6 +121,7 @@ class Encoder:
         # Recheck the baked model card before loading any weights.
         if ModelCard.load('/model/README.md').data.license != 'apache-2.0':
             raise ValueError('pinned model card licence must be Apache-2.0')
+        self._get_image_executor()
         self.model = SentenceTransformer('/model', device='cuda', local_files_only=True,
             config_kwargs={'audio_config': None},
             model_kwargs={'torch_dtype': torch.bfloat16})
@@ -101,30 +130,52 @@ class Encoder:
     # same class. Accepting either text strings or image dicts lets text and image
     # requests share one warm GPU container with dynamic batching.
     @modal.batched(max_batch_size=32, wait_ms=20)
-    def encode(self, items: list) -> list[list[float] | None]:
-        from embedding_api import DIMENSIONS, InvalidRequest, encode_batch
+    def encode(self, items: list) -> list[bytes | None]:
+        from embedding_api import encode_batch, pack_float32_rows
 
         if all(isinstance(item, str) for item in items):
-            return encode_batch(self.model, items)
+            return encode_batch(self.model, items, packed=True)
 
-        results: list[list[float] | None] = [None] * len(items)
+        results: list[bytes | None] = [None] * len(items)
         text_indices, text_inputs = [], []
+        image_entries = []
+        for index, item in enumerate(items):
+            if isinstance(item, str):
+                text_indices.append(index)
+                text_inputs.append(item)
+            else:
+                image_entries.append((index, item))
+
         pure_indices, pure_inputs = [], []
         joint_indices, joint_inputs = [], []
         images = []
         try:
-            for index, item in enumerate(items):
-                if isinstance(item, str):
-                    text_indices.append(index)
-                    text_inputs.append(item)
+            prepared_images = []
+            if len(image_entries) == 1:
+                image = _prepare_image_isolated(image_entries[0][1])
+                if image is not None:
+                    images.append(image)
+                prepared_images.append(image)
+            elif len(image_entries) > 1:
+                executor = self._get_image_executor()
+                futures = [executor.submit(_prepare_image_isolated, item) for _, item in image_entries]
+                first_error = None
+                for future in futures:
+                    try:
+                        image = future.result()
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+                    else:
+                        if image is not None:
+                            images.append(image)
+                        prepared_images.append(image)
+                if first_error is not None:
+                    raise first_error
+
+            for (index, item), image in zip(image_entries, prepared_images):
+                if image is None:
                     continue
-                try:
-                    image = _prepare_image(item['bytes'], item.get('max_edge', DEFAULT_IMAGE_MAX_EDGE))
-                except InvalidRequest:
-                    # Isolate per-item decode/pixel-bound failures so sibling requests in
-                    # the same dynamic GPU batch still succeed; web() maps None to HTTP 400.
-                    continue
-                images.append(image)
                 text = item.get('text')
                 if text is not None:
                     joint_indices.append(index)
@@ -136,11 +187,9 @@ class Encoder:
                     pure_inputs.append(image)
 
             if text_inputs:
-                for index, vector in zip(text_indices, encode_batch(self.model, text_inputs)):
+                for index, vector in zip(text_indices, encode_batch(self.model, text_inputs, packed=True)):
                     results[index] = vector
 
-            if pure_inputs or joint_inputs:
-                import numpy as np
             for indices, batch in ((pure_indices, pure_inputs), (joint_indices, joint_inputs)):
                 if not batch:
                     continue
@@ -152,12 +201,7 @@ class Encoder:
                     convert_to_numpy=True,
                     normalize_embeddings=True,
                 )
-                if vectors.shape != (len(batch), DIMENSIONS):
-                    raise RuntimeError('unexpected embedding shape')
-                # Cast to float32 and L2 re-normalize row-wise to remove bfloat16 norm jitter.
-                vectors = vectors.astype(np.float32)
-                vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
-                for index, vector in zip(indices, vectors.tolist()):
+                for index, vector in zip(indices, pack_float32_rows(vectors, len(batch))):
                     results[index] = vector
         finally:
             for image in images:
