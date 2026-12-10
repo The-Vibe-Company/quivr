@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,6 +99,54 @@ func leafIssues(verr *jsonschema.ValidationError, code, prefix string) []Issue {
 	return issues
 }
 
+// maxCompiledConfigSchemas bounds the compiled configuration schema cache.
+// Only the plugin manifests loaded by a process populate it, so it rarely
+// holds more than a handful of entries.
+const maxCompiledConfigSchemas = 256
+
+type compiledConfigSchema struct {
+	schema *jsonschema.Schema
+	err    error
+}
+
+// compiledConfigSchemas caches compiled manifest configuration schemas keyed
+// by the SHA-256 of the raw schema bytes. Compiled schemas and compile errors
+// are read-only once built and safe for concurrent Validate calls.
+var compiledConfigSchemas = struct {
+	sync.Mutex
+	byKey map[[sha256.Size]byte]compiledConfigSchema
+}{byKey: map[[sha256.Size]byte]compiledConfigSchema{}}
+
+func compiledConfigSchemaFor(raw []byte) (*jsonschema.Schema, error) {
+	key := sha256.Sum256(raw)
+	compiledConfigSchemas.Lock()
+	entry, hit := compiledConfigSchemas.byKey[key]
+	compiledConfigSchemas.Unlock()
+	if hit {
+		return entry.schema, entry.err
+	}
+	schema, err := compileConfigSchema(raw)
+	compiledConfigSchemas.Lock()
+	if existing, exists := compiledConfigSchemas.byKey[key]; exists {
+		compiledConfigSchemas.Unlock()
+		return existing.schema, existing.err
+	}
+	if len(compiledConfigSchemas.byKey) >= maxCompiledConfigSchemas {
+		clear(compiledConfigSchemas.byKey)
+	}
+	compiledConfigSchemas.byKey[key] = compiledConfigSchema{schema: schema, err: err}
+	compiledConfigSchemas.Unlock()
+	return schema, err
+}
+
+func compileConfigSchema(raw []byte) (*jsonschema.Schema, error) {
+	schemaValue, err := decodeInstance(raw)
+	if err != nil {
+		return nil, err
+	}
+	return compileUserSchema(schemaValue)
+}
+
 // ValidateConfiguration validates plugin configuration (a JSON object) against
 // the manifest configuration schema, as the engine does before an invocation.
 // A manifest without a configuration schema accepts any object. Issue paths
@@ -113,11 +162,7 @@ func ValidateConfiguration(m *Manifest, config []byte) []Issue {
 	if m == nil || m.Configuration == nil {
 		return nil
 	}
-	schemaValue, err := decodeInstance(m.Configuration.Schema)
-	if err != nil {
-		return []Issue{{Code: CodeInvalidConfigSchema, Path: "/configuration/schema", Message: err.Error()}}
-	}
-	schema, err := compileUserSchema(schemaValue)
+	schema, err := compiledConfigSchemaFor(m.Configuration.Schema)
 	if err != nil {
 		return []Issue{{Code: CodeInvalidConfigSchema, Path: "/configuration/schema", Message: err.Error()}}
 	}
