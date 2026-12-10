@@ -1145,3 +1145,205 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     await new Promise((resolve) => streamServer.close(resolve));
   }
 });
+
+test("la transition SSE fast -> deep préserve les nœuds DOM/images, l’aperçu actif et le défilement", async ({ page }) => {
+  engine.options.profiles = [
+    { name: "deep", aliases: ["deep", "default"], provider: { kind: "plugin" } },
+    { name: "default", aliases: ["fast"], provider: { kind: "engine" } },
+  ];
+  const makeItem = (id: string, title: string, publishedAt: string, score: number, withThumb = false) => ({
+    record_id: id,
+    version_id: `ver_${id}`,
+    corpus_id: "wires",
+    namespace: "wire",
+    title,
+    excerpt: `Texte de ${title}`,
+    received_at: publishedAt,
+    published_at: publishedAt,
+    score,
+    metadata: { "metadata.published_at": [publishedAt], "metadata.source_type": ["news_item"] },
+    ...(withThumb ? { media: { part_key: "image", media_type: "image/jpeg", width: 640, height: 480 } } : {}),
+  });
+
+  // Scenario A: byDay mode — deep prepends a newer day above existing day groups + thumbnails.
+  const day2 = daysAgo(2, 12);
+  const day3 = daysAgo(3, 12);
+  const day1 = daysAgo(1, 12);
+  const fastByDay = [
+    makeItem("rec_day2", "Dépêche du jour 2", day2, 0.031, true),
+    makeItem("rec_day3", "Dépêche du jour 3", day3, 0.025, true),
+  ];
+  const deepByDay = [
+    makeItem("rec_day1", "Dépêche plus récente du jour 1", day1, 0.96, false),
+    makeItem("rec_day2", "Dépêche du jour 2", day2, 0.91, true),
+    makeItem("rec_day3", "Dépêche du jour 3", day3, 0.84, true),
+  ];
+
+  // Scenario B: relevance mode — deep returns the exact same top-N IDs in same order with updated scores.
+  const fastSameOrder = [
+    makeItem("rec_same_1", "Résultat stable 1", day2, 0.032, true),
+    makeItem("rec_same_2", "Résultat stable 2", day3, 0.029, true),
+  ];
+  const deepSameOrder = [
+    makeItem("rec_same_1", "Résultat stable 1", day2, 0.95, true),
+    makeItem("rec_same_2", "Résultat stable 2", day3, 0.88, true),
+  ];
+
+  // Scenario C: scrolled relevance list — deep prepends 4 new rows above the visible anchor.
+  const fastScrolled = Array.from({ length: 40 }, (_, i) =>
+    makeItem(`rec_scroll_${i}`, `Document défilé ${i}`, daysAgo(2, 12 - (i % 10)), 0.03 - i * 0.0005),
+  );
+  const deepScrolled = [
+    ...Array.from({ length: 4 }, (_, i) =>
+      makeItem(`rec_top_${i}`, `Nouveau premier ${i}`, daysAgo(0, 12 - i), 0.99 - i * 0.01),
+    ),
+    ...fastScrolled.map((item, i) => ({ ...item, score: 0.9 - i * 0.01 })),
+  ];
+
+  let scenario: "byDay" | "sameOrder" | "scrolled" = "byDay";
+  let releaseDeep!: () => void;
+  let deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+  const streamServer = http.createServer(async (_req, res) => {
+    const active = scenario;
+    const fastPayload = active === "byDay" ? fastByDay : active === "sameOrder" ? fastSameOrder : fastScrolled;
+    const deepPayload = active === "byDay" ? deepByDay : active === "sameOrder" ? deepSameOrder : deepScrolled;
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.write(`event: fast\ndata: ${JSON.stringify({ items: fastPayload, timing: { fuse: 15 } })}\n\n`);
+    await deepPending;
+    if (res.destroyed) return;
+    res.write(`event: deep\ndata: ${JSON.stringify({ items: deepPayload, timing: { rerank: 260 } })}\n\n`);
+    res.write(`event: done\ndata: ${JSON.stringify({ stage: "deep" })}\n\n`);
+    res.end();
+  });
+  streamServer.listen(0, "127.0.0.1");
+  await once(streamServer, "listening");
+  const { port } = streamServer.address() as { port: number };
+  try {
+    const syntheticTitles = new Map([
+      ...deepByDay.map((i) => [i.record_id, i] as const),
+      ...deepSameOrder.map((i) => [i.record_id, i] as const),
+      ...deepScrolled.map((i) => [i.record_id, i] as const),
+    ]);
+    await page.route("**/demo/explore/records/*", async (route) => {
+      const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").pop() || "");
+      const item = syntheticTitles.get(id);
+      if (!item) return route.fallback();
+      await route.fulfill({
+        json: {
+          record: {
+            record_id: item.record_id,
+            source: { corpus_id: "wires", namespace: item.namespace, record_key: item.record_id },
+            withdrawn: false,
+            current_version_id: item.version_id,
+          },
+          version: {
+            record_id: item.record_id,
+            version_id: item.version_id,
+            accepted_at: item.published_at,
+            manifest: {
+              parts: [
+                { key: "title", role: "title", content: { kind: "text", text: item.title } },
+                { key: "body", role: "body", content: { kind: "text", text: item.excerpt } },
+              ],
+            },
+            extensions: { "quivr.metadata": { data: { published_at: item.published_at } } },
+            availability: { state: "retrieval_ready", searchable: true, is_current: true },
+          },
+          versions: [{ version_id: item.version_id, accepted_at: item.published_at }],
+          corpus: engine.ws.corpora.find((c) => c.corpus_id === "wires"),
+          blobs: [],
+        },
+      });
+    });
+    await page.route("**/demo/explore/stream**", (route) => {
+      const target = new URL(route.request().url());
+      return route.continue({ url: `http://127.0.0.1:${port}${target.pathname}${target.search}` });
+    });
+
+    // 1. Prepending a newer day in default date-grouped mode keeps existing day-group, row & img DOM nodes intact
+    //    AND keeps the already-previewed lead anchored without jumping.
+    const profilesReq = page.waitForRequest("**/v0/search/profiles");
+    await page.goto("/?view=explorer&corpora=wires&modality=text");
+    await profilesReq;
+    const search = page.getByRole("searchbox", { name: "Chercher dans les documents" });
+    await search.fill("jour");
+    await expect(headlines(page)).toHaveText(["Dépêche du jour 2", "Dépêche du jour 3"]);
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Dépêche du jour 2");
+
+    const day2RowBefore = await page.locator('[data-record="rec_day2"]').elementHandle();
+    const day2ImgBefore = await page.locator('[data-record="rec_day2"] img').elementHandle();
+    const day2GroupBefore = await page.locator('.wire-group:has([data-record="rec_day2"])').elementHandle();
+
+    releaseDeep();
+    await expect(headlines(page)).toHaveText([
+      "Dépêche plus récente du jour 1",
+      "Dépêche du jour 2",
+      "Dépêche du jour 3",
+    ]);
+    await expect(page.locator(".explorer-refining")).toHaveCount(0);
+    // Existing day group, row, and thumbnail <img> were NOT torn down or remounted!
+    expect(await page.locator('[data-record="rec_day2"]').evaluate((el, prev) => el === prev, day2RowBefore)).toBe(true);
+    expect(await page.locator('[data-record="rec_day2"] img').evaluate((el, prev) => el === prev, day2ImgBefore)).toBe(true);
+    expect(await page.locator('.wire-group:has([data-record="rec_day2"])').evaluate((el, prev) => el === prev, day2GroupBefore)).toBe(true);
+    // Auto-previewed lead stayed anchored on rec_day2 instead of jumping to rec_day1.
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Dépêche du jour 2");
+
+    // 2. Same top-N IDs in same order (relevance mode) preserves exact row & <img> DOM nodes and updates timing.
+    scenario = "sameOrder";
+    deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+    await page.locator(".explorer-sort select").selectOption("relevance");
+    await search.fill("stable");
+    await expect(headlines(page)).toHaveText(["Résultat stable 1", "Résultat stable 2"]);
+    await expect(pills(page).locator(".explorer-timing")).toHaveText("15 ms");
+
+    const sameRowBefore = await page.locator('[data-record="rec_same_1"]').elementHandle();
+    const sameImgBefore = await page.locator('[data-record="rec_same_1"] img').elementHandle();
+    releaseDeep();
+    await expect(page.locator(".explorer-refining")).toHaveCount(0);
+    await expect(pills(page).locator(".explorer-timing")).toHaveText("260 ms");
+    expect(await page.locator('[data-record="rec_same_1"]').evaluate((el, prev) => el === prev, sameRowBefore)).toBe(true);
+    expect(await page.locator('[data-record="rec_same_1"] img').evaluate((el, prev) => el === prev, sameImgBefore)).toBe(true);
+
+    // 3. Scrolled list stays pixel-locked on its visible anchor when deep prepends new rows above the viewport.
+    scenario = "scrolled";
+    deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+    await search.fill("defile");
+    await expect(rows(page)).toHaveCount(40);
+    const scroller = page.locator(".explorer-scroll");
+    const anchorBefore = await scroller.evaluate((el) => {
+      el.scrollTop = 300;
+      const box = el.getBoundingClientRect();
+      for (const row of el.querySelectorAll<HTMLElement>('[role="option"][data-record]')) {
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom > box.top + 30) {
+          return { recordId: row.dataset.record!, offsetTop: rect.top - box.top, scrollTop: el.scrollTop };
+        }
+      }
+      return null;
+    });
+    expect(anchorBefore).not.toBeNull();
+    expect(anchorBefore!.scrollTop).toBeGreaterThan(0);
+
+    releaseDeep();
+    await expect(rows(page)).toHaveCount(44);
+    await expect(page.locator(".explorer-refining")).toHaveCount(0);
+
+    const anchorAfter = await scroller.evaluate((el, recordId) => {
+      const box = el.getBoundingClientRect();
+      const row = el.querySelector<HTMLElement>(`[role="option"][data-record="${CSS.escape(recordId)}"]`);
+      return row ? { offsetTop: row.getBoundingClientRect().top - box.top, scrollTop: el.scrollTop } : null;
+    }, anchorBefore!.recordId);
+    expect(anchorAfter).not.toBeNull();
+    expect(anchorAfter!.scrollTop).toBeGreaterThan(anchorBefore!.scrollTop);
+    expect(Math.abs(anchorAfter!.offsetTop - anchorBefore!.offsetTop)).toBeLessThanOrEqual(2);
+  } finally {
+    releaseDeep();
+    streamServer.closeAllConnections();
+    await new Promise((resolve) => streamServer.close(resolve));
+  }
+});

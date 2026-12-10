@@ -9,8 +9,11 @@ import {
   imagePartOf,
   partContentUrl,
   predicatesOf,
+  preserveStageLead,
   rangeLabel,
   readState,
+  reconcileExplorePage,
+  sameExploreItem,
   searchTimingMs,
   streamExplore,
   textsOf,
@@ -413,4 +416,83 @@ test("streamExplore parses chunked SSE stages, falls back to fetchExplore when u
   await Promise.resolve();
   controller.abort();
   await assert.rejects(pending, { name: "AbortError" });
+
+  // 7. Split CRLF delimiter across chunk boundary (\r at end of chunk 1, \n at start of chunk 2).
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response(
+      streamFrom([
+        `event: fast\r\ndata: ${fastPayload}\r`,
+        `\n\r\nevent: done\r\ndata: {"stage":"fast"}\r\n\r\n`,
+      ]),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    ),
+  );
+  const splitCrlf = [];
+  const splitCrlfFinal = await streamExplore(["c1"], [], { q: "port" }, {
+    onStage: (stage, page) => splitCrlf.push({ stage, ids: page.items.map((i) => i.record_id) }),
+  });
+  assert.deepEqual(splitCrlf, [{ stage: "fast", ids: ["r1"] }]);
+  assert.deepEqual(splitCrlfFinal.items.map((i) => i.record_id), ["r1"]);
+});
+
+test("reconcileExplorePage and preserveStageLead eliminate redundant churn when deep matches or overlaps fast", () => {
+  const makeItem = (id, overrides = {}) => ({
+    record_id: id,
+    version_id: `ver_${id}`,
+    corpus_id: "wires",
+    namespace: "wire",
+    title: `Headline ${id}`,
+    excerpt: `Excerpt ${id}`,
+    published_at: "2026-05-02T09:00:00Z",
+    metadata: { "metadata.language": ["fr"], "metadata.subjects": ["economie", "port"] },
+    version: 1,
+    score: 0.03,
+    ...overrides,
+  });
+
+  const fastA = makeItem("r1", { score: 0.031 });
+  const fastB = makeItem("r2", { score: 0.028 });
+  const fastPage = { items: [fastA, fastB], timing: { fuse: 14 } };
+
+  // 1. Same top-N IDs in same order (even with updated reranker scores + timing) reuses EXACT items array & item refs!
+  const deepSameOrder = {
+    items: [makeItem("r1", { score: 0.94 }), makeItem("r2", { score: 0.87 })],
+    timing: { rerank: 280 },
+  };
+  assert.equal(sameExploreItem(fastA, deepSameOrder.items[0]), true);
+  const reconciledSame = reconcileExplorePage(fastPage, deepSameOrder);
+  assert.equal(reconciledSame.items, fastPage.items, "identical order must reuse previous items array reference");
+  assert.equal(reconciledSame.items[0], fastA);
+  assert.equal(reconciledSame.items[1], fastB);
+  assert.deepEqual(reconciledSame.timing, { rerank: 280 });
+
+  // 2. Reordered + new item preserves exact object references for unchanged rows and swaps modified/new rows.
+  const deepReordered = {
+    items: [
+      makeItem("r3", { score: 0.99 }),
+      makeItem("r2", { score: 0.91 }),
+      makeItem("r1", { score: 0.82, title: "Updated headline r1" }),
+    ],
+    timing: { rerank: 310 },
+  };
+  const reconciledReorder = reconcileExplorePage(fastPage, deepReordered);
+  assert.notEqual(reconciledReorder.items, fastPage.items);
+  assert.equal(reconciledReorder.items[0].record_id, "r3");
+  assert.equal(reconciledReorder.items[1], fastB, "unchanged overlapping item must preserve exact object reference");
+  assert.notEqual(reconciledReorder.items[2], fastA, "changed title must use incoming item");
+  assert.equal(reconciledReorder.items[2].title, "Updated headline r1");
+
+  // 3. preserveStageLead keeps fast's auto-previewed record anchored when still present, falls back when dropped.
+  assert.deepEqual(
+    preserveStageLead({ byDate: "r1", byRank: "r1" }, { byDate: "r3", byRank: "r3" }, reconciledReorder.items),
+    { byDate: "r1", byRank: "r1" },
+  );
+  assert.deepEqual(
+    preserveStageLead({ byDate: "r_gone", byRank: "r1" }, { byDate: "r3", byRank: "r3" }, reconciledReorder.items),
+    { byDate: "r3", byRank: "r1" },
+  );
+  assert.deepEqual(
+    preserveStageLead({ byDate: undefined, byRank: undefined }, { byDate: "r3", byRank: "r3" }, reconciledReorder.items),
+    { byDate: "r3", byRank: "r3" },
+  );
 });

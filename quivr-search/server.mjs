@@ -1808,9 +1808,9 @@ async function handle(req, res) {
         };
         res.on("close", onClose);
         if (res.destroyed || req.socket?.destroyed) left.abort();
-        const writeEvent = (event, data) => {
+        const writeEvent = (event, data, rawFrame) => {
           if (left.signal.aborted || res.destroyed || res.writableEnded) return;
-          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+          res.write(rawFrame ?? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         };
         let keepalive;
         try {
@@ -1818,6 +1818,7 @@ async function handle(req, res) {
             signal: left.signal,
             onStart() {
               if (left.signal.aborted || res.destroyed || res.writableEnded) return;
+              req.socket?.setNoDelay?.(true);
               res.writeHead(200, {
                 "Content-Type": "text/event-stream; charset=utf-8",
                 "Cache-Control": "no-store",
@@ -1831,7 +1832,7 @@ async function handle(req, res) {
               }, 15_000);
               keepalive.unref?.();
             },
-            onEvent(event, data) {
+            onEvent(event, data, rawFrame) {
               if (left.signal.aborted || res.destroyed || res.writableEnded) return;
               if (event === "fast" || event === "deep") {
                 seedRecordCorpora(data.items, left.signal);
@@ -1842,7 +1843,7 @@ async function handle(req, res) {
                   if (timing) searchPhases.record(timing);
                 }
               }
-              writeEvent(event, data);
+              writeEvent(event, data, rawFrame);
             },
           });
           if (res.headersSent && !res.writableEnded && !res.destroyed) res.end();

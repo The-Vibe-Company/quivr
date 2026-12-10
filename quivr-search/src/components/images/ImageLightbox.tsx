@@ -21,6 +21,7 @@ import {
 import {
   formatImageDate,
   formatScore,
+  thumbnailUrlOf,
   type ImageItem,
 } from "../../lib/images";
 import { loadRecord, loadVersion, peekVersion } from "../../lib/recordCache";
@@ -31,8 +32,13 @@ import "../../images.css";
 // Arrow keys held down skip through many images: the neighbors are warmed once the viewer rests.
 const PREWARM_DELAY_MS = 120;
 
-const imageUrl = (item: ImageItem, variant: "preview" | "thumbnail" | "original") =>
+const proxyImageUrl = (item: ImageItem, variant: "preview" | "thumbnail" | "original") =>
   partContentUrl(item.record_id, item.version_id, item.media.part_key, variant);
+
+const imageUrl = (item: ImageItem, variant: "preview" | "thumbnail" | "original") =>
+  variant === "thumbnail"
+    ? thumbnailUrlOf(item, proxyImageUrl(item, "thumbnail"))
+    : proxyImageUrl(item, variant);
 
 /** The facts beside the image: its EXIF/IPTC rows, then dimensions, format and common metadata, deduplicated by label. */
 function factRowsOf(
@@ -122,7 +128,16 @@ function LightboxMedia({ item, headline }: { item: ImageItem; headline: string }
           width={item.media.width}
           height={item.media.height}
           decoding="async"
-          onError={() => setThumbnailFailed(true)}
+          onError={(event) => {
+            const img = event.currentTarget;
+            const proxy = proxyImageUrl(item, "thumbnail");
+            if (!img.dataset.fallback && imageUrl(item, "thumbnail") !== proxy) {
+              img.dataset.fallback = "true";
+              img.src = proxy;
+              return;
+            }
+            setThumbnailFailed(true);
+          }}
         />
       )}
       {preview !== "failed" && (

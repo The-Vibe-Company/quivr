@@ -53,19 +53,26 @@ type WireRowData = {
   time: string;
 };
 
-type WireDay = { key: string; label: string; rows: WireRowData[] };
+type WireDay = { id: string; key: string; label: string; rows: WireRowData[] };
 
 /**
  * Each row's labels and corpus are worked out once per list change, and rows
  * are grouped under the day header they belong to (or one relevance group).
+ * Group IDs are keyed by day occurrence (not array index) so prepending a new
+ * day during progressive SSE updates never unmounts existing day groups.
  */
 export function wireDays(items: ExploreItem[], byDay: boolean, corpusOf: (item: ExploreItem) => string) {
   const days: WireDay[] = [];
+  const seen = new Map<string, number>();
   for (const item of items) {
     const at = dateOf(item);
     const key = byDay ? dayKey(at) : "all";
-    if (days.at(-1)?.key !== key)
-      days.push({ key, label: byDay ? dayHeading(at) : "Les plus pertinents d’abord", rows: [] });
+    if (days.at(-1)?.key !== key) {
+      const count = seen.get(key) || 0;
+      seen.set(key, count + 1);
+      const id = count === 0 ? key : `${key}#${count}`;
+      days.push({ id, key, label: byDay ? dayHeading(at) : "Les plus pertinents d’abord", rows: [] });
+    }
     days.at(-1)!.rows.push({
       item,
       at,
@@ -188,15 +195,15 @@ export const WireList = memo(function WireList({
 
   return (
     <div className="wire-list" role="listbox" aria-label="Documents" ref={list} onKeyDown={keys} data-by-day={byDay || undefined}>
-      {groups.map((group, g) => (
+      {groups.map((group) => (
         <div
-          key={`${group.key}-${g}`}
+          key={group.id}
           className="wire-group"
           role="group"
-          aria-labelledby={`wire-day-${g}`}
+          aria-labelledby={`wire-day-${group.id}`}
           style={{ containIntrinsicBlockSize: `auto ${30 + group.rows.length * estimatedRowHeight}px` }}
         >
-          <div className="wire-day" id={`wire-day-${g}`}>
+          <div className="wire-day" id={`wire-day-${group.id}`}>
             {group.label}
           </div>
           {group.rows.map((row) => (

@@ -3,7 +3,7 @@ import { Sparkle } from "@phosphor-icons/react";
 import { loadRecord } from "../../lib/recordCache";
 import { APIError } from "../../lib/search";
 import { partContentUrl } from "../../lib/explore";
-import { formatImageDate, formatScore, type ImageItem } from "../../lib/images";
+import { formatImageDate, formatScore, thumbnailUrlOf, type ImageItem } from "../../lib/images";
 import "../../images.css";
 
 // Panoramas and tall portraits are cropped to these shapes, never beyond.
@@ -40,7 +40,9 @@ export function photoTileInfo(
   };
 }
 
-const thumbnailOf = (item: ImageItem) => partContentUrl(item.record_id, item.version_id, item.media.part_key, "thumbnail");
+const proxyThumbnailOf = (item: ImageItem) =>
+  partContentUrl(item.record_id, item.version_id, item.media.part_key, "thumbnail");
+const thumbnailOf = (item: ImageItem) => thumbnailUrlOf(item, proxyThumbnailOf(item));
 
 /** Reading a photo's record ahead waits this long on a tile, so sweeping across the grid reads nothing. */
 const WARM_DELAY_MS = 80;
@@ -163,6 +165,15 @@ const PhotoTile = memo(function PhotoTile({
           loading={index < 6 ? "eager" : "lazy"}
           fetchPriority={index < 4 ? "high" : undefined}
           decoding="async"
+          onError={(event) => {
+            const img = event.currentTarget;
+            if (img.dataset.fallback) return;
+            const proxy = proxyThumbnailOf(item);
+            if (thumbnail !== proxy) {
+              img.dataset.fallback = "true";
+              img.src = proxy;
+            }
+          }}
         />
       </button>
       <div className="photo-overlay">

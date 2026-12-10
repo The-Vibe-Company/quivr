@@ -507,14 +507,30 @@ export async function streamExplore(
   };
 
   const drainBuffer = (flush: boolean) => {
-    const normalized = buffer.replace(/\r\n/g, "\n");
-    const blocks = normalized.split("\n\n");
-    buffer = flush ? "" : (blocks.pop() ?? "");
-    for (const block of blocks) {
+    if (buffer.includes("\r")) buffer = buffer.replace(/\r\n/g, "\n");
+    let start = 0;
+    for (;;) {
+      const sep = buffer.indexOf("\n\n", start);
+      if (sep === -1) break;
+      const block = buffer.slice(start, sep);
+      start = sep + 2;
       if (!block.trim()) continue;
       const frame = parseSSEBlock(block);
       if (frame) handleFrame(frame.event, frame.data);
-      if (done || streamError) break;
+      if (done || streamError) {
+        buffer = "";
+        return;
+      }
+    }
+    if (flush) {
+      const tail = start === 0 ? buffer : buffer.slice(start);
+      buffer = "";
+      if (tail.trim()) {
+        const frame = parseSSEBlock(tail);
+        if (frame) handleFrame(frame.event, frame.data);
+      }
+    } else if (start > 0) {
+      buffer = buffer.slice(start);
     }
   };
 
@@ -547,6 +563,132 @@ export async function streamExplore(
   if (streamError && !latest) throw streamError;
   if (latest) return latest;
   throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
+}
+
+function sameScalarList(a: Scalar[] | undefined, b: Scalar[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameMetadata(a: Record<string, Scalar[]>, b: Record<string, Scalar[]>): boolean {
+  if (a === b) return true;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.hasOwn(b, key) || !sameScalarList(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function sameMedia(a: ExploreItem["media"], b: ExploreItem["media"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.part_key === b.part_key &&
+    a.media_type === b.media_type &&
+    a.blob_id === b.blob_id &&
+    a.width === b.width &&
+    a.height === b.height
+  );
+}
+
+function sameAudio(a: ExploreItem["audio"], b: ExploreItem["audio"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.part_key === b.part_key &&
+    a.media_type === b.media_type &&
+    a.duration_ms === b.duration_ms &&
+    a.language === b.language &&
+    a.segments === b.segments &&
+    a.speakers === b.speakers &&
+    a.match?.start_ms === b.match?.start_ms &&
+    a.match?.end_ms === b.match?.end_ms &&
+    a.match?.text === b.match?.text
+  );
+}
+
+/**
+ * True when two ExploreItem payloads render identically in the wire list and
+ * preview (ignoring transient ranking scores that change between fast/deep).
+ */
+export function sameExploreItem(a: ExploreItem, b: ExploreItem): boolean {
+  if (a === b) return true;
+  return (
+    a.record_id === b.record_id &&
+    a.version_id === b.version_id &&
+    a.corpus_id === b.corpus_id &&
+    a.namespace === b.namespace &&
+    a.title === b.title &&
+    a.excerpt === b.excerpt &&
+    a.received_at === b.received_at &&
+    a.published_at === b.published_at &&
+    a.link === b.link &&
+    a.updated_at === b.updated_at &&
+    a.previous_version_id === b.previous_version_id &&
+    a.version === b.version &&
+    a.modality === b.modality &&
+    sameMedia(a.media, b.media) &&
+    sameAudio(a.audio, b.audio) &&
+    sameMetadata(a.metadata, b.metadata)
+  );
+}
+
+/**
+ * Reuses stable `ExploreItem` references across progressive `fast` -> `deep`
+ * SSE updates so memoized rows avoid re-rendering and unchanged top-N lists
+ * keep the exact previous `items` array reference.
+ */
+export function reconcileExplorePage(previous: ExplorePage | null, next: ExplorePage): ExplorePage {
+  if (!previous || !previous.items.length || !next.items.length) return next;
+  const prevItems = previous.items;
+  const nextItems = next.items;
+  const prevById = new Map<string, ExploreItem>();
+  for (const item of prevItems) prevById.set(item.record_id, item);
+
+  let sameOrder = prevItems.length === nextItems.length;
+  let reusedAny = false;
+  const merged = new Array<ExploreItem>(nextItems.length);
+  for (let i = 0; i < nextItems.length; i++) {
+    const incoming = nextItems[i];
+    const existing = prevById.get(incoming.record_id);
+    if (existing && sameExploreItem(existing, incoming)) {
+      merged[i] = existing;
+      reusedAny = true;
+      if (sameOrder && prevItems[i] !== existing) sameOrder = false;
+    } else {
+      merged[i] = incoming;
+      sameOrder = false;
+    }
+  }
+  if (sameOrder) return { ...next, items: prevItems };
+  if (reusedAny) return { ...next, items: merged };
+  return next;
+}
+
+export interface PageLead {
+  byDate?: string;
+  byRank?: string;
+}
+
+/**
+ * Keeps the auto-previewed lead record from `fast` anchored across a `deep`
+ * update whenever that record is still present in the refined list.
+ */
+export function preserveStageLead(
+  previous: PageLead | null | undefined,
+  next: PageLead,
+  items: ExploreItem[],
+): PageLead {
+  if (!previous) return next;
+  const ids = new Set(items.map((item) => item.record_id));
+  return {
+    byDate: previous.byDate && ids.has(previous.byDate) ? previous.byDate : next.byDate,
+    byRank: previous.byRank && ids.has(previous.byRank) ? previous.byRank : next.byRank,
+  };
 }
 
 // An exact count may take the engine 25 s, and the
