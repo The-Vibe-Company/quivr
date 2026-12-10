@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { passagesOf, sliceCodePoints } from "../agent/codepoints.ts";
 import { apiOf, readAgentConfig, sessionFields } from "../agent/config.ts";
-import { admitHit, admitPart, modelMetadata } from "../agent/egress.ts";
+import { admitHit, admitPart, classifyParts, modelMetadata } from "../agent/egress.ts";
 import { AbstentionGate, AnswerGate } from "../agent/gate.ts";
 import { EvidenceLedger, frameEvidence } from "../agent/ledger.ts";
 import { AgentHttpError, parseAgentRequest } from "../agent/request.ts";
@@ -311,4 +311,65 @@ test("a request may narrow the modalities to text or to audio and may not name a
   }
   // The scope narrows what the fence admits: an audio hit is out of a text-only turn, a photo is out of every turn.
   assert.deepEqual([admitHit({ modality: "audio" }, ["text"]), admitHit({ modality: "text" }, ["text"]), admitHit({ modality: "image" }, ["text", "audio"])], [false, true, false]);
+});
+
+test("each Part's modality comes from the manifest: what hangs under a picture is media, under a recording is audio", () => {
+  const blob = (key, media_type, parent_key) => ({ key, ...(parent_key ? { parent_key } : {}), role: "source", content: { kind: "blob", blob_id: `b_${key}`, media_type } });
+  const text = (key, parent_key, role = "body") => ({ key, ...(parent_key ? { parent_key } : {}), role, content: { kind: "text", text: key } });
+  const kinds = classifyParts([
+    // A photo as the image plugin writes it: whatever the roles are called, the text hangs under the picture.
+    blob("image", "image/jpeg"), text("title", "image", "title"), text("caption", "image", "legend"), text("metadata", "image", "exif-notes"),
+    // A recording: the transcript hangs under it, one level deeper for a continued body.
+    blob("source", "audio/wav"), text("body-0", "source"), text("body-1", "body-0"),
+    // A written article with a PDF original: its text is text.
+    blob("original", "application/pdf"), text("extract", "original"), text("headline"),
+    // Broken manifests fail safe: a parent loop or a missing parent is plain text, never a crash.
+    text("loop-a", "loop-b"), text("loop-b", "loop-a"), text("orphan", "missing"),
+    blob("video", "video/mp4"), text("subtitle", "video"),
+  ]);
+  assert.deepEqual(Object.fromEntries(kinds), {
+    image: "media", title: "media", caption: "media", metadata: "media",
+    source: "audio", "body-0": "audio", "body-1": "audio",
+    original: "text", extract: "text", headline: "text",
+    "loop-a": "text", "loop-b": "text", orphan: "text",
+    video: "media", subtitle: "media",
+  });
+  // Siblings are independent: a text Part of a mixed record is not made audio by the transcript beside it.
+  assert.equal(classifyParts([text("body"), blob("source", "audio/wav"), text("transcript", "source")]).get("body"), "text");
+});
+
+test("a mandatory bound is compared as an instant, and only real dates are accepted", () => {
+  const at = (bound) => mergePredicates([{ field: "published_at", ...bound.mandatory }], [{ field: "published_at", ...bound.asked }])[0];
+  // Same date, different offsets: 11:00+02:00 is 09:00Z, looser than 10:00Z, so the mandatory bound stays.
+  assert.equal(at({ mandatory: { gte: "2025-03-01T10:00:00Z" }, asked: { gte: "2025-03-01T11:00:00+02:00" } }).gte, "2025-03-01T10:00:00Z");
+  // 13:00+02:00 is 11:00Z, tighter, so it wins; the same for an upper bound read the other way.
+  assert.equal(at({ mandatory: { gte: "2025-03-01T10:00:00Z" }, asked: { gte: "2025-03-01T13:00:00+02:00" } }).gte, "2025-03-01T13:00:00+02:00");
+  assert.equal(at({ mandatory: { lte: "2025-03-01T10:00:00Z" }, asked: { lte: "2025-03-01T11:00:00+02:00" } }).lte, "2025-03-01T11:00:00+02:00");
+  assert.equal(at({ mandatory: { lte: "2025-03-01T10:00:00Z" }, asked: { lte: "2025-03-01T13:00:00+02:00" } }).lte, "2025-03-01T10:00:00Z");
+  // The same instant in two spellings keeps the mandatory one; an unreadable asked bound is ignored.
+  assert.equal(at({ mandatory: { gte: "2025-03-01T10:00:00Z" }, asked: { gte: "2025-03-01T12:00:00+02:00" } }).gte, "2025-03-01T10:00:00Z");
+  assert.equal(at({ mandatory: { gte: "2025-03-01T10:00:00Z" }, asked: { gte: "not a date" } }).gte, "2025-03-01T10:00:00Z");
+  // A bound on the other side is kept, and both bounds survive together.
+  assert.deepEqual(at({ mandatory: { gte: "2025-01-01T00:00:00Z" }, asked: { lte: "2025-06-30T23:59:59.999Z" } }), { field: "metadata.published_at", gte: "2025-01-01T00:00:00Z", lte: "2025-06-30T23:59:59.999Z" });
+  assert.deepEqual(["2025-02-31", "2025-13-01", "2025-02-29", "hier"].map((d) => dateBound(d, true)), [undefined, undefined, undefined, undefined]);
+  assert.deepEqual(["2024-02-29", "2025-02-28"].map((d) => dateBound(d, true)), ["2024-02-29T23:59:59.999Z", "2025-02-28T23:59:59.999Z"]);
+});
+
+test("a segment that overlaps a passage only in part must still agree with the text where they overlap", () => {
+  const part = "Un deux. Trois quatre."; // [0,8) "Un deux.", [9,22) "Trois quatre."
+  const segments = (first) => ({
+    "audio-transcribe.transcript": { data: { segments: [
+      { part_key: "p", start_rune: 0, end_rune: 8, start_ms: 0, end_ms: 1800, text: first },
+      { part_key: "p", start_rune: 9, end_rune: 22, start_ms: 2000, end_ms: 5200, text: "Trois quatre." },
+    ] } },
+  });
+  const time = (ext, start, end) => transcriptTiming(ext, "p", start, end, Array.from(part).slice(start, end).join(""));
+  // The passage [3,15) cuts the first segment in the middle and the second at its start.
+  assert.deepEqual(time(segments("Un deux."), 3, 15), { start_ms: 0, end_ms: 5200 });
+  assert.equal(time(segments("Xx yyyy."), 3, 15), undefined, "the first segment disagrees where it overlaps");
+  // Only the overlap is compared: text that differs outside the passage does not void it.
+  assert.deepEqual(time(segments("Zz deux."), 3, 8), { start_ms: 0, end_ms: 1800 });
+  // A segment whose text cannot be checked against its own range is no proof.
+  assert.equal(time(segments("Un deux"), 3, 15), undefined, "text shorter than its range");
+  assert.equal(time(segments(undefined), 3, 15), undefined, "no text");
 });

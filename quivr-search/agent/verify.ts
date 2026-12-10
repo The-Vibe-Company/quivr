@@ -2,7 +2,7 @@
 // the Version is its current one (one batched lookup), and the quote is the exact
 // text of the Part at those offsets (a re-read of the engine's canonical text).
 import { codePointLength, sliceCodePoints } from "./codepoints.ts";
-import { transcriptTiming, type Timing } from "./timing.ts";
+import { transcriptTiming } from "./timing.ts";
 import type { Evidence } from "./ledger.ts";
 import { McpToolError, type McpGateway } from "./mcp.ts";
 import { asArray, asInt, asObject, asString } from "./util.ts";
@@ -49,55 +49,97 @@ export async function verifyCurrent(
   return { ok, dropped };
 }
 
-export interface Reread {
-  /** The Part's text at the entry's offsets is exactly the quote, and the Version is current and not withdrawn. */
-  ok: boolean;
-  /** Audio only: the passage's playback timing from the canonical transcript segments, when they support it. */
-  timing?: Timing;
+/** The most code points one verification read covers; passages further apart than this are read separately. */
+const VERIFY_WINDOW = 6000;
+/** Verification reads in flight at once. */
+const VERIFY_PARALLEL = 4;
+
+interface VerifyWindow {
+  record_id: string;
+  version_id: string;
+  part_key: string;
+  start: number;
+  end: number;
+  entries: Evidence[];
+}
+
+/** Passages grouped by Part, and each Part's passages into reads of bounded width. */
+function windowsOf(entries: Evidence[]): VerifyWindow[] {
+  const byPart = new Map<string, Evidence[]>();
+  for (const e of entries) {
+    const key = `${e.record_id}\u0000${e.version_id}\u0000${e.part_key}`;
+    byPart.set(key, [...(byPart.get(key) ?? []), e]);
+  }
+  const windows: VerifyWindow[] = [];
+  for (const group of byPart.values()) {
+    let current: VerifyWindow | undefined;
+    for (const e of [...group].sort((a, b) => a.start - b.start)) {
+      if (!current || e.end - current.start > VERIFY_WINDOW) {
+        current = { record_id: e.record_id, version_id: e.version_id, part_key: e.part_key, start: e.start, end: e.end, entries: [] };
+        windows.push(current);
+      }
+      current.end = Math.max(current.end, e.end);
+      current.entries.push(e);
+    }
+  }
+  return windows;
 }
 
 /**
- * Re-reads the Part at the entry's offsets and compares the text code point for
- * code point. Offsets that do not exist in the Part, or text that differs, fail. For an
- * audio passage the same read also returns the transcript's timed segments, which give
- * its playback timing.
+ * Checks every passage against the engine's canonical text before anything may cite it: the Version is
+ * current and not withdrawn, and the Part's text at the passage's offsets is, code point for code point,
+ * the quote. Passages of one Part are checked from one window read. An audio passage also gets its
+ * playback timing from the transcript's timed segments, or none when they cannot support it.
+ * Only what passes is returned, so a handle the model is given is a handle that was verified.
  */
-export async function reread(entry: Evidence, mcp: McpGateway, signal: AbortSignal): Promise<Reread> {
-  const length = entry.end - entry.start;
-  if (length <= 0 || codePointLength(entry.quote) !== length) return { ok: false };
-  let result;
-  try {
-    result = await mcp.call(
-      "read_record",
-      {
-        record_id: entry.record_id,
-        version_id: entry.version_id,
-        part_keys: [entry.part_key],
-        offset: entry.start,
-        max_chars: length,
-        ...(entry.modality === "audio" ? { include_extensions: true } : {}),
-      },
-      signal,
-    );
-  } catch (error) {
-    if (signal.aborted) throw error;
-    return { ok: false };
+export async function verifyPassages(entries: Evidence[], mcp: McpGateway, signal: AbortSignal): Promise<{ ok: Evidence[]; dropped: Evidence[] }> {
+  const verdict = new Map<Evidence, Evidence | undefined>();
+  const windows = windowsOf(entries.filter((e) => e.end > e.start && codePointLength(e.quote) === e.end - e.start));
+  const check = async (w: VerifyWindow): Promise<void> => {
+    let result;
+    try {
+      result = await mcp.call(
+        "read_record",
+        {
+          record_id: w.record_id,
+          version_id: w.version_id,
+          part_keys: [w.part_key],
+          offset: w.start,
+          max_chars: w.end - w.start,
+          ...(w.entries.some((e) => e.modality === "audio") ? { include_extensions: true } : {}),
+        },
+        signal,
+      );
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return;
+    }
+    if (result.withdrawn !== false || result.is_current !== true) return;
+    const version = asObject(result.version);
+    const part = asArray(asObject(version?.manifest)?.parts).map(asObject).find((p) => asString(p?.key) === w.part_key);
+    const text = asString(asObject(part?.content)?.text);
+    if (text === undefined || asInt(part?.window_start) !== w.start) return;
+    for (const e of w.entries) {
+      const canonical = sliceCodePoints(text, e.start - w.start, e.end - w.start);
+      if (canonical !== e.quote) continue;
+      const { start_ms: _start, end_ms: _end, ...rest } = e;
+      const timing = e.modality === "audio" ? transcriptTiming(version?.extensions, e.part_key, e.start, e.end, canonical) : undefined;
+      verdict.set(e, timing ? { ...rest, ...timing } : rest);
+    }
+  };
+  // A small pool: a turn that offers many passages does not open that many connections.
+  const queue = [...windows];
+  await Promise.all(Array.from({ length: Math.min(VERIFY_PARALLEL, queue.length) }, async () => {
+    for (let w = queue.shift(); w; w = queue.shift()) await check(w);
+  }));
+  const ok: Evidence[] = [];
+  const dropped: Evidence[] = [];
+  for (const e of entries) {
+    const verified = verdict.get(e);
+    if (verified) ok.push(verified);
+    else dropped.push(e);
   }
-  if (result.withdrawn !== false || result.is_current !== true) return { ok: false };
-  const version = asObject(result.version);
-  const parts = asArray(asObject(version?.manifest)?.parts).map(asObject);
-  const part = parts.find((p) => asString(p?.key) === entry.part_key);
-  const text = asString(asObject(part?.content)?.text);
-  if (text === undefined || asInt(part?.window_start) !== entry.start) return { ok: false };
-  if (sliceCodePoints(text, 0, length) !== entry.quote) return { ok: false };
-  if (entry.modality !== "audio") return { ok: true };
-  const timing = transcriptTiming(version?.extensions, entry.part_key, entry.start, entry.end, text);
-  return timing ? { ok: true, timing } : { ok: true };
-}
-
-/** Whether the passage still reads as it was observed; see {@link reread}. */
-export async function rereadMatches(entry: Evidence, mcp: McpGateway, signal: AbortSignal): Promise<boolean> {
-  return (await reread(entry, mcp, signal)).ok;
+  return { ok, dropped };
 }
 
 /**

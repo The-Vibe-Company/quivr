@@ -27,7 +27,7 @@ import { modelFor } from "./provider.ts";
 import type { ParsedRequest } from "./request.ts";
 import { buildTools } from "./tools.ts";
 import { Turn, type Chunk } from "./turn.ts";
-import { reachableCorpora, reread, verifyCurrent, type Lookup } from "./verify.ts";
+import { reachableCorpora, verifyCurrent, verifyPassages, type Lookup } from "./verify.ts";
 
 /** The only text a browser gets about a failure. Never provider, engine or exception text. */
 export const FAILURE_TEXT = "L’agent n’a pas pu terminer la recherche. Réessayez dans un instant.";
@@ -179,7 +179,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
       const { config } = deps;
       write({ type: "start", messageId, messageMetadata: metadata });
       const nonce = randomBytes(12).toString("hex");
-      const mcp: McpGateway = await (deps.connect ?? connectMcp)({ url: config.mcpUrl, key: config.mcpKey, correlationId: messageId });
+      const mcp: McpGateway = await (deps.connect ?? connectMcp)({ url: config.mcpUrl, key: config.mcpKey, correlationId: messageId, signal });
       try {
         // Which of the turn's corpora the agent's own key reaches: the others are reported and left out.
         const reachable = await reachableCorpora(mcp, signal);
@@ -249,24 +249,37 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           turn.unverified += dropped.length;
           turn.caveat("unverified_dropped", { count: turn.unverified });
         }
-        // The evidence offered to the answer, within its budget.
-        const offered: Evidence[] = [];
+        // The evidence the answer may use, within its budget, and checked against the engine's canonical
+        // text *before* it is offered: a handle the model is given is a handle that was verified, so the
+        // text, the citations and the caveats of the answer cannot disagree.
+        const budgeted: Evidence[] = [];
         let spentCodePoints = 0;
         for (const e of ok) {
           const cost = codePointLength(e.quote) + 80;
           if (spentCodePoints + cost > turn.budget.packetCodePoints) break;
           spentCodePoints += cost;
-          offered.push(e);
+          budgeted.push(e);
         }
-        turn.step(verifyId, { kind: "lookup", status: "done", hits: offered.length });
+        turn.step(verifyId, { kind: "lookup", status: "done", hits: budgeted.length });
+        const rereadId = turn.stepId();
+        if (budgeted.length) turn.step(rereadId, { kind: "lookup", status: "running" });
+        const checked = await verifyPassages(budgeted, mcp, signal);
+        const offered = checked.ok;
+        turn.ledger.remove(checked.dropped.map((e) => e.handle));
+        if (checked.dropped.length) {
+          turn.unverified += checked.dropped.length;
+          turn.caveat("unverified_dropped", { count: turn.unverified });
+        }
+        if (budgeted.length) turn.step(rereadId, { kind: "lookup", status: "done", hits: offered.length });
 
         // 3. Synthesize.
         turn.phase("synthesize");
         const gate = new AnswerGate(new Set(offered.map((e) => e.handle)));
         const textId = `t_${randomUUID()}`;
         let synthesisSteps: { usage: LanguageModelUsage }[] = [];
-        if (!offered.length && turn.counts.search > 0) {
-          // Searched, found nothing citable: the answer is an abstention, without asking a model.
+        if (!offered.length) {
+          // Nothing verified to answer from, whether or not a search was made: the refusal is the server's
+          // fixed sentence, and no model is asked to write an answer it has no evidence for.
           write({ type: "text-start", id: textId });
           write({ type: "text-delta", id: textId, delta: ABSTENTION_TEXT });
           write({ type: "text-end", id: textId });
@@ -317,23 +330,8 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           turn.caveat("unverified_dropped", { count: turn.unverified });
         }
 
-        // 4. Re-read each cited passage from the engine's text and send what still matches.
-        const rereadId = turn.stepId();
-        const cited = offered.filter((e) => gate.cited.has(e.handle));
-        if (cited.length) turn.step(rereadId, { kind: "lookup", status: "running" });
-        const checks = await Promise.all(cited.map((e) => reread(e, mcp, signal)));
-        // An audio passage carries playback timing only when the canonical transcript gave it.
-        const verified: Evidence[] = [];
-        cited.forEach((entry, i) => {
-          if (!checks[i].ok) return;
-          const { start_ms: _start, end_ms: _end, ...rest } = entry;
-          verified.push(checks[i].timing ? { ...rest, ...checks[i].timing } : rest);
-        });
-        if (verified.length < cited.length) {
-          turn.unverified += cited.length - verified.length;
-          turn.caveat("unverified_dropped", { count: turn.unverified });
-        }
-        if (cited.length) turn.step(rereadId, { kind: "lookup", status: "done", hits: verified.length });
+        // 4. The citations of the answer: the passages it cites, all verified before they could be cited.
+        const verified = offered.filter((e) => gate.cited.has(e.handle));
         const sources = new Set<string>();
         for (const e of verified) {
           write({ type: "data-citation", id: `c${e.handle}`, data: citationOf(e) });

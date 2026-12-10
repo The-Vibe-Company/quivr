@@ -27,6 +27,10 @@ export interface McpOptions {
   correlationId: string;
   /** Per call deadline, ms. */
   timeoutMs?: number;
+  /** The turn's signal: a browser that leaves, or a drain, cancels the handshake and the discovery too. */
+  signal?: AbortSignal;
+  /** Deadline of the handshake and tool discovery together, ms. */
+  setupTimeoutMs?: number;
 }
 
 type ToolLike = { execute?: (args: Json, options: { toolCallId: string; messages: []; abortSignal?: AbortSignal }) => Promise<unknown> };
@@ -51,16 +55,21 @@ export function parseToolResult(name: string, result: unknown): Json {
 }
 
 export async function connectMcp(options: McpOptions): Promise<McpGateway> {
+  // One bound for the whole setup: the turn's own signal, and a deadline for an engine that never answers.
+  const setup = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(options.setupTimeoutMs ?? 10_000)]);
   const client = await createMCPClient({
     transport: {
       type: "http",
       url: options.url,
       headers: { Authorization: `Bearer ${options.key}`, "X-Correlation-Id": options.correlationId },
     },
+    initializationOptions: { signal: setup },
   });
   let tools: Record<string, ToolLike>;
   try {
-    tools = (await client.tools()) as unknown as Record<string, ToolLike>;
+    // `tools()` takes no signal; the same discovery in two steps does.
+    const definitions = await client.listTools({ options: { signal: setup } });
+    tools = client.toolsFromDefinitions(definitions) as unknown as Record<string, ToolLike>;
   } catch (error) {
     await client.close().catch(() => undefined);
     throw error;

@@ -33,9 +33,9 @@ function fakeCore() {
   });
 }
 
-async function startServer(t, { env = {}, script = defaultScript } = {}) {
+async function startServer(t, { env = {}, script = defaultScript, mcp: mcpOptions = {} } = {}) {
   const modelRequests = [];
-  const [core, mcp, model] = [fakeCore(), createStubMcp(), createStubModel({ script, onRequest: (r) => modelRequests.push(r) })];
+  const [core, mcp, model] = [fakeCore(), createStubMcp(mcpOptions), createStubModel({ script, onRequest: (r) => modelRequests.push(r) })];
   const [corePort, mcpPort, modelPort] = [await listen(core), await listen(mcp), await listen(model)];
   const child = spawn(process.execPath, ["server.mjs"], {
     cwd: root,
@@ -187,4 +187,24 @@ test("a turn that outlasts the drain period is ended with the fixed failure sent
   assert.ok(!/"type":"data-citation"/u.test(sse));
   const [code, signal] = await once(child, "exit");
   assert.ok(code === 0 || signal === "SIGTERM", `exit ${code} ${signal}`);
+});
+
+test("a drain ends a turn still connecting to the engine, instead of waiting on a handshake that never finishes", async (t) => {
+  const reached = Promise.withResolvers();
+  let engineClosed;
+  const { base, child, modelRequests } = await startServer(t, {
+    env: { DEMO_DRAIN_MS: "50" },
+    mcp: { holdRpc: (method, { closed }) => (method === "initialize" ? ((engineClosed = closed), reached.resolve(), closed) : undefined) },
+  });
+  const turn = postJson(`${base}/demo/agent/stream`, question("Quoi ?"), { origin: base });
+  await reached.promise;
+  child.kill("SIGTERM");
+  // The turn is aborted after the grace period, which cancels the pending handshake: the response
+  // ends with the fixed failure sentence, the engine's request is closed, and the process leaves.
+  const sse = await (await turn).text();
+  assert.match(sse, /"type":"error","errorText":"L’agent n’a pas pu terminer la recherche\. Réessayez dans un instant\."/u);
+  await engineClosed;
+  const [code, signal] = await once(child, "exit");
+  assert.ok(code === 0 || signal === "SIGTERM", `exit ${code} ${signal}`);
+  assert.equal(modelRequests.length, 0);
 });

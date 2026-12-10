@@ -33,11 +33,21 @@ export const RECORDS = {
   },
   rec_photo: {
     corpus: "crp_a", source: "agence-photo", title: "Photo du pont", modality: "image", published_at: "2025-03-03T09:00:00Z",
+    // As the image plugin writes it: the text hangs under the picture's blob.
+    blobs: [{ key: "image", media_type: "image/jpeg" }], parents: { caption: "image" },
     versions: [{ id: "ver_photo_1", parts: { caption: "Photo du pont à haubans au lever du soleil, pont ouvert." } }],
   },
   rec_audio: {
     corpus: "crp_b", source: "radio", title: "Journal du matin", modality: "audio", published_at: undefined,
+    // As the audio plugin writes it: the transcript hangs under the recording's blob.
+    blobs: [{ key: "source", media_type: "audio/wav" }], parents: { transcript: "source" },
     versions: [{ id: "ver_audio_1", parts: { transcript: TRANSCRIPT } }],
+  },
+  rec_mixed: {
+    // A record holding text and a recording's transcript: each Part has its own modality.
+    corpus: "crp_a", source: "dossier", title: "Dossier mixte", modality: "text", published_at: "2025-05-01T08:00:00Z",
+    blobs: [{ key: "source", media_type: "audio/wav" }], parents: { transcript: "source" }, partModality: { transcript: "audio" },
+    versions: [{ id: "ver_mixed_1", parts: { body: "Dossier mixte : le texte écrit du dossier.", transcript: "Speaker 1: Extrait audio du dossier mixte, confidentiel." } }],
   },
   rec_private: {
     corpus: "crp_private", source: "interne", title: "Note interne", modality: "text", published_at: "2025-01-01T00:00:00Z",
@@ -72,14 +82,14 @@ const hitOf = (id, r, version, partKey, p, rank) => ({
   segment_id: `seg_${id}_${p.start}`, segmentation_id: "sgm_1", projection_generation_id: "pg_1",
   excerpt: { text: p.text, start: p.start, end: p.end },
   source: { corpus_id: r.corpus, namespace: r.source },
-  title: r.title, modality: r.modality,
+  title: r.title, modality: r.partModality?.[partKey] ?? r.modality,
   availability: { state: "retrieval_ready" },
   common_metadata: {
     language: "fr", ...(r.published_at ? { published_at: r.published_at } : {}),
     // Descriptions of pictures must never reach a model.
     ...(r.modality === "image" ? { caption: r.versions[0].parts.caption } : {}),
   },
-  ...(r.modality === "audio" ? { temporal: { unit: "milliseconds", start_ms: SEGMENTS.find((g) => g.start_rune === p.start)?.start_ms ?? 0, end_ms: SEGMENTS.find((g) => g.start_rune === p.start)?.end_ms ?? 0 } } : {}),
+  ...((r.partModality?.[partKey] ?? r.modality) === "audio" ? { temporal: { unit: "milliseconds", start_ms: SEGMENTS.find((g) => g.start_rune === p.start)?.start_ms ?? 0, end_ms: SEGMENTS.find((g) => g.start_rune === p.start)?.end_ms ?? 0 } } : {}),
   ...(r.modality === "image" ? { region: { x: 0, y: 0, width: 1, height: 1 } } : {}),
 });
 
@@ -95,12 +105,12 @@ function search(args, allowed, leakImages = false, omitSource = false) {
   for (const [id, r] of Object.entries(RECORDS)) {
     if (!args.corpus_ids.includes(r.corpus) || r.withdrawn) continue;
     if (dated && !r.published_at) { excluded.set(r.corpus, ["metadata.published_at"]); continue; }
-    if (modalities && !modalities.includes(r.modality) && !leakImages) continue;
     // A date filter keeps the Records published inside it.
     const range = metadata.find((m) => m.field === "metadata.published_at");
     if (range && r.published_at && ((range.gte && r.published_at < range.gte) || (range.lte && r.published_at > range.lte))) continue;
     const version = current(r);
     for (const [partKey, text] of Object.entries(version.parts)) {
+      if (modalities && !modalities.includes(r.partModality?.[partKey] ?? r.modality) && !leakImages) continue;
       for (const p of passages(text)) {
         if (want.some((t) => p.text.toLowerCase().includes(t))) items.push(hitOf(id, r, version, partKey, p, 0));
       }
@@ -118,7 +128,7 @@ function search(args, allowed, leakImages = false, omitSource = false) {
   };
 }
 
-function readRecord(args, allowed, transcript = "ok") {
+function readRecord(args, allowed, transcript = "ok", diverge) {
   const r = RECORDS[args.record_id];
   if (!r || !allowed.has(r.corpus)) return { error: "record not found" };
   const version = args.version_id ? r.versions.find((v) => v.id === args.version_id) : current(r);
@@ -130,15 +140,21 @@ function readRecord(args, allowed, transcript = "ok") {
     .map(([key, text]) => {
       const all = cps(text);
       const role = key === "caption" ? "caption" : "body";
-      if (!windowed) return { key, role, content: { kind: "text", text } };
+      const parent = r.parents?.[key] ? { parent_key: r.parents[key] } : {};
+      if (!windowed) return { key, role, ...parent, content: { kind: "text", text } };
       const centre = args.around_offset ?? args.offset ?? 0;
       const start = args.around_offset !== undefined ? Math.max(0, centre - Math.floor(max / 2)) : Math.min(centre, all.length);
       const end = Math.min(all.length, start + max);
       return {
-        key, role, content: { kind: "text", text: all.slice(start, end).join("") },
+        key, role, ...parent,
+        // `diverge` makes the canonical text differ from what a search excerpt said, from that code point on.
+        content: { kind: "text", text: all.slice(start, end).map((ch, i) => (diverge && args.record_id === diverge.record_id && start + i >= diverge.from ? "¤" : ch)).join("") },
         window_start: start, window_end: end, total_codepoints: all.length, has_more: end < all.length,
       };
     });
+  // Blob Parts (the recording or picture) come with the manifest and are never windowed.
+  const blobs = (r.blobs ?? []).filter((b) => !args.part_keys || args.part_keys.includes(b.key)).map((b) => ({ key: b.key, role: "source", content: { kind: "blob", blob_id: `blob_${b.key}`, media_type: b.media_type } }));
+  parts.push(...blobs);
   return {
     record: { record_id: args.record_id, source: { corpus_id: r.corpus, namespace: r.source }, current_version_id: current(r).id, withdrawn: Boolean(r.withdrawn) },
     version: {
@@ -153,13 +169,26 @@ function readRecord(args, allowed, transcript = "ok") {
   };
 }
 
+// Counted values by modality; the photo-only one must never reach a model.
+const FACET_VALUES = {
+  text: [{ value: "travaux", count: 2 }],
+  audio: [{ value: "radio", count: 1 }],
+  image: [{ value: "PHOTO-ONLY-SUBJECT", count: 5 }],
+};
+
 function facets(args, allowed) {
   const bad = args.corpus_ids.filter((c) => !allowed.has(c));
   if (bad.length) return { error: `corpus not authorized: ${bad[0]}` };
+  // Without a modality the engine counts them all, photos included.
+  const modalities = args.modality ? [args.modality] : Object.keys(FACET_VALUES);
   return {
     items: args.fields.map((f) => ({
       field: f.field,
-      buckets: f.field.endsWith("language") ? [{ value: "fr", count: 4 }] : [{ value: "2025-03-01T00:00:00Z", count: 2 }, { value: "2025-04-01T00:00:00Z", count: 1 }],
+      buckets: f.field.endsWith("language")
+        ? [{ value: "fr", count: 4 }]
+        : f.field.endsWith("published_at")
+          ? [{ value: "2025-03-01T00:00:00Z", count: 2 }, { value: "2025-04-01T00:00:00Z", count: 1 }]
+          : modalities.flatMap((m) => FACET_VALUES[m] ?? []),
     })),
     excluded_corpora: [], approximate: false,
   };
@@ -169,9 +198,10 @@ const TOOLS = ["list_corpora", "list_search_profiles", "search", "facets", "list
 
 /**
  * @param {{ key?: string, authorized?: string[], onCall?: (call: {name: string, args: any, key: string, correlation: string|undefined}) => void,
- *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean, omitSource?: boolean, transcript?: 'ok'|'absent'|'stale', failList?: boolean }} [options]
+ *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean, omitSource?: boolean, transcript?: 'ok'|'absent'|'stale', failList?: boolean, holdRpc?: (method: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, diverge?: { record_id: string, from: number } }} [options]
  * `leakImages` makes the stub ignore the modality filter, as a faulty engine might.
  * `transcript` shapes the audio transcript extension: 'absent' omits it, 'stale' makes its text disagree with the Part.
+ * `holdRpc` keeps `initialize` or `tools/list` open until the client leaves; `diverge` makes a windowed read's text differ from `from` on.
  * `omitSource` leaves the `source` object out of search hits, which the engine's schema allows.
  * `authorized` are the corpus ids the key may read (default crp_a, crp_b).
  * `hold` lets a test keep a call open until the client goes away.
@@ -192,6 +222,11 @@ export function createStubMcp(options = {}) {
     if (message.id === undefined) { res.writeHead(202).end(); return; }
     const reply = (result) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
     const fail = (code, text) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code, message: text } }));
+    // A handshake or discovery that never finishes, until the client goes away.
+    if (options.holdRpc && (message.method === "initialize" || message.method === "tools/list")) {
+      await options.holdRpc(message.method, { closed: new Promise((resolve) => res.on("close", resolve)) });
+      if (res.destroyed) return;
+    }
     if (message.method === "initialize") {
       return reply({ protocolVersion: message.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" } });
     }
@@ -207,7 +242,7 @@ export function createStubMcp(options = {}) {
     if (res.destroyed) return;
     if (name === "list_corpora" && options.failList) return reply({ isError: true, content: [{ type: "text", text: "unavailable" }] });
     if (name === "list_corpora") return reply({ content: [{ type: "text", text: JSON.stringify({ items: [...allowed].map((corpus_id) => ({ corpus_id, name: corpus_id })) }) }] });
-    const out = name === "search" ? search(args, allowed, options.leakImages, options.omitSource) : name === "read_record" ? readRecord(args, allowed, options.transcript) : name === "facets" ? facets(args, allowed) : { items: [] };
+    const out = name === "search" ? search(args, allowed, options.leakImages, options.omitSource) : name === "read_record" ? readRecord(args, allowed, options.transcript, options.diverge) : name === "facets" ? facets(args, allowed) : { items: [] };
     if (out.error) return reply({ isError: true, content: [{ type: "text", text: out.error }] });
     reply({ content: [{ type: "text", text: JSON.stringify(out) }] });
   });

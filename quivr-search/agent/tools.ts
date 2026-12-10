@@ -9,7 +9,7 @@ import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import { codePointLength, passagesOf } from "./codepoints.ts";
 import type { MetadataFilter } from "./contract.ts";
-import { admitHit, admitPart, modelMetadata } from "./egress.ts";
+import { admitHit, classifyParts, FACET_FIELDS, mediaDerivedRole, modelMetadata } from "./egress.ts";
 import { frameEvidence, type Evidence } from "./ledger.ts";
 import { McpToolError } from "./mcp.ts";
 import { corporaOf } from "./verify.ts";
@@ -27,16 +27,33 @@ const field = (name: string): string => (name.startsWith("metadata.") ? name : `
 const DAY = /^\d{4}-\d{2}-\d{2}$/u;
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
 
-/** A date the model gave, as the RFC 3339 bound the engine takes, or undefined when it is not a date. */
+/** A date the model gave, as the RFC 3339 bound the engine takes, or undefined when it is not a real date. */
 export function dateBound(value: string, end: boolean): string | undefined {
-  if (DAY.test(value)) return end ? `${value}T23:59:59.999Z` : `${value}T00:00:00Z`;
-  return INSTANT.test(value) ? value : undefined;
+  if (DAY.test(value)) {
+    const bound = end ? `${value}T23:59:59.999Z` : `${value}T00:00:00Z`;
+    // 2025-02-31 reads as a date but is not one: it must come back the same day.
+    const date = new Date(bound);
+    return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value) ? bound : undefined;
+  }
+  return INSTANT.test(value) && !Number.isNaN(Date.parse(value)) ? value : undefined;
+}
+
+/**
+ * The tighter of two bounds, compared as instants: 11:00+02:00 is 09:00Z, earlier than 10:00Z,
+ * whatever the strings sort as. `keep` is the mandatory bound: on a tie, or when either does not
+ * parse, it stays, so the model can never move the boundary the turn was given.
+ */
+function tighter(keep: string | undefined, other: string | undefined, later: boolean): string | undefined {
+  if (!keep || !other) return keep ?? other;
+  const [a, b] = [Date.parse(keep), Date.parse(other)];
+  if (Number.isNaN(a) || Number.isNaN(b)) return keep;
+  return (later ? b > a : b < a) ? other : keep;
 }
 
 /**
  * The turn's mandatory predicates plus what the model asked to narrow by. The model
  * can only narrow: a bound is combined with the mandatory one by taking the tighter
- * value, and a value list on a mandatory field is the mandatory one.
+ * instant, and a value list on a mandatory field is the mandatory one.
  */
 export function mergePredicates(mandatory: MetadataFilter[], asked: MetadataFilter[]): MetadataFilter[] {
   const merged = new Map<string, MetadataFilter>();
@@ -48,8 +65,8 @@ export function mergePredicates(mandatory: MetadataFilter[], asked: MetadataFilt
       merged.set(key, { ...p, field: key });
       continue;
     }
-    const gte = [known.gte, p.gte].filter((v): v is string => Boolean(v)).sort().at(-1);
-    const lte = [known.lte, p.lte].filter((v): v is string => Boolean(v)).sort()[0];
+    const gte = tighter(known.gte, p.gte, true);
+    const lte = tighter(known.lte, p.lte, false);
     merged.set(key, { field: key, ...(known.any_of ? { any_of: known.any_of } : p.any_of ? { any_of: p.any_of } : {}), ...(gte ? { gte } : {}), ...(lte ? { lte } : {}) });
   }
   return [...merged.values()];
@@ -290,18 +307,25 @@ export function buildTools(turn: Turn): ToolSet {
         );
       }
       const kept: Evidence[] = [];
-      const parts = asArray(asObject(version?.manifest)?.parts).map(asObject);
-      let candidates: { part_key: string; start: number; end: number; text: string }[] = [];
-      for (const part of parts) {
-        if (!part || !admitPart(part)) {
-          if (part) turn.withheld++;
+      const manifestParts = asArray(asObject(version?.manifest)?.parts);
+      const kinds = classifyParts(manifestParts);
+      let candidates: { part_key: string; modality: "text" | "audio"; start: number; end: number; text: string }[] = [];
+      for (const raw of manifestParts) {
+        const part = asObject(raw);
+        const part_key = asString(part?.key);
+        const text = asString(asObject(part?.content)?.text);
+        // Only text is ever read; a blob is never sent.
+        if (!part || !part_key || asString(asObject(part.content)?.kind) !== "text" || text === undefined) continue;
+        // Each Part is judged on its own: what a picture produced is withheld, and a Part of a
+        // modality outside the turn's scope is left out, whatever the hit that led here was.
+        const modality = kinds.get(part_key) ?? "text";
+        if (modality === "media" || mediaDerivedRole(part)) {
+          turn.withheld++;
           continue;
         }
-        const part_key = asString(part.key);
-        const text = asString(asObject(part.content)?.text);
-        if (!part_key || text === undefined) continue;
+        if (!turn.options.modalities.includes(modality)) continue;
         const base0 = asInt(part.window_start) ?? 0;
-        for (const p of passagesOf(text, base0, PASSAGE_CODE_POINTS)) candidates.push({ part_key, ...p });
+        for (const p of passagesOf(text, base0, PASSAGE_CODE_POINTS)) candidates.push({ part_key, modality, ...p });
       }
       if (turn.withheld) turn.caveat("media_withheld", { count: turn.withheld });
       // Keep the passages nearest the requested position when there are more than the budget allows.
@@ -313,7 +337,7 @@ export function buildTools(turn: Turn): ToolSet {
         kept.push(
           turn.ledger.add({
             record_id: input.record_id, version_id, corpus_id, part_key: c.part_key, start: c.start, end: c.end, quote: c.text,
-            title: known.title, modality: known.modality,
+            title: known.title, modality: c.modality,
             ...(known.published_at ? { published_at: known.published_at } : {}), ...(known.accepted_at ? { accepted_at: known.accepted_at } : {}),
             ...(known.source ? { source: known.source } : {}),
           }),
@@ -327,10 +351,10 @@ export function buildTools(turn: Turn): ToolSet {
 
   const facets = tool({
     description:
-      "Compte les documents par valeur de champ (metadata.language, metadata.subjects, …) ou par date (metadata.published_at avec interval day|month|year), " +
-      "pour savoir ce que contiennent les corpus avant de chercher. Ne renvoie pas de passages.",
+      "Compte les documents par valeur de champ (language, subjects, tags, country, place, source, source_type, author) ou par date (published_at avec interval day|month|year), " +
+      "pour savoir ce que contiennent les corpus avant de chercher. Ne renvoie pas de passages. Seuls ces champs sont comptés.",
     inputSchema: z.object({
-      fields: z.array(z.object({ field: z.string().min(1).max(80), interval: z.enum(["day", "month", "year"]).optional(), limit: z.number().int().min(1).max(30).optional() })).min(1).max(4),
+      fields: z.array(z.object({ field: z.enum(FACET_FIELDS), interval: z.enum(["day", "month", "year"]).optional(), limit: z.number().int().min(1).max(30).optional() })).min(1).max(4),
       corpus_ids: z.array(z.string().min(1)).min(1).max(16).optional(),
     }),
     async execute(input): Promise<ModelText> {
@@ -350,33 +374,48 @@ export function buildTools(turn: Turn): ToolSet {
       turn.counts.facets++;
       turn.step(id, { ...base, status: "running" });
       const started = turn.options.now();
-      let result: Json;
+      const fields = input.fields.map((f) => ({ ...f, field: field(f.field), ...(f.field === "published_at" && !f.interval ? { interval: "month" as const } : {}) }));
+      let results: Json[];
       try {
-        result = await turn.options.mcp.call(
-          "facets",
-          { corpus_ids: corpora, fields: input.fields.map((f) => ({ ...f, field: field(f.field) })), accuracy: "fast", ...(turn.options.predicates.length ? { filter: { metadata: turn.options.predicates } } : {}) },
-          turn.options.signal,
+        // The engine counts one modality at a time, so each modality of the turn is counted on its own:
+        // what a photo carries is never in a count the model reads, and the counts are merged here.
+        results = await Promise.all(
+          turn.options.modalities.map((modality) =>
+            turn.options.mcp.call(
+              "facets",
+              { corpus_ids: corpora, fields, modality, accuracy: "fast", ...(turn.options.predicates.length ? { filter: { metadata: turn.options.predicates } } : {}) },
+              turn.options.signal,
+            ),
+          ),
         );
       } catch (error) {
         if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
         turn.step(id, { ...base, status: "error", message: STEP_ERRORS.failed });
         return refuse("Le comptage a échoué.");
       }
-      const lines: string[] = [];
-      for (const raw of asArray(result.items)) {
-        const item = asObject(raw);
-        const name = asString(item?.field);
-        if (!name) continue;
-        const buckets = asArray(item?.buckets)
-          .map(asObject)
-          .filter((b): b is Json => b !== undefined)
-          .slice(0, 12)
-          .map((b) => `${String(b.value).slice(0, 80)} (${asInt(b.count) ?? "?"})`);
-        lines.push(`${name} : ${buckets.join(", ") || "aucune valeur"}`);
+      const counted = new Map<string, Map<string, number>>();
+      for (const result of results) {
+        for (const raw of asArray(result.items)) {
+          const item = asObject(raw);
+          const name = asString(item?.field);
+          if (!name) continue;
+          const values = counted.get(name) ?? new Map<string, number>();
+          counted.set(name, values);
+          for (const bucket of asArray(item?.buckets).map(asObject)) {
+            if (!bucket) continue;
+            const value = String(bucket.value).slice(0, 80);
+            values.set(value, (values.get(value) ?? 0) + (asInt(bucket.count) ?? 0));
+          }
+        }
       }
-      const notes = signals(turn, result);
+      const lines = [...counted].map(([name, values]) => {
+        // Dates read oldest first; any other field, most frequent first.
+        const ordered = [...values].sort((a, b) => (name.endsWith("published_at") ? a[0].localeCompare(b[0]) : b[1] - a[1]));
+        return `${name} : ${ordered.slice(0, 12).map(([value, count]) => `${value} (${count})`).join(", ") || "aucune valeur"}`;
+      });
+      const notes = results.flatMap((result) => signals(turn, result));
       turn.step(id, { ...base, status: "done", hits: lines.length, latency_ms: Math.round(turn.options.now() - started) });
-      return { text: `${lines.join("\n") || "Aucun comptage."}${notes.length ? `\n\nSignaux :\n${notes.map((n) => `- ${n}`).join("\n")}` : ""}` };
+      return { text: `${lines.join("\n") || "Aucun comptage."}${notes.length ? `\n\nSignaux :\n${[...new Set(notes)].map((n) => `- ${n}`).join("\n")}` : ""}` };
     },
     toModelOutput: ({ output }) => ({ type: "text", value: (output as ModelText).text }),
   });

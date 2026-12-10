@@ -35,6 +35,8 @@ export interface AgentOptions {
 }
 
 const KEEP_ALIVE_MS = 15_000;
+/** How long a drain waits for turns it has just aborted before it lets the process go. */
+const ABORT_GRACE_MS = 2_000;
 
 function refuse(res: ServerResponse, status: number, message: string, headers: Record<string, string> = {}): void {
   if (res.headersSent) {
@@ -114,13 +116,17 @@ export function createResearchAgent(options: AgentOptions): AgentRoute {
       const finished = new Promise<void>((resolve) => {
         idle = resolve;
       });
+      let grace: ReturnType<typeof setTimeout> | undefined;
       const timer = setTimeout(() => {
         for (const controller of running) controller.abort();
+        // An aborted turn ends at once; one that somehow does not must not hold the shutdown.
+        grace = setTimeout(() => idle?.(), ABORT_GRACE_MS);
       }, timeoutMs);
       try {
         await finished;
       } finally {
         clearTimeout(timer);
+        clearTimeout(grace);
       }
     },
   };

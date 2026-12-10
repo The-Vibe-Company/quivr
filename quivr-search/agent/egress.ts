@@ -29,12 +29,50 @@ export function admitHit(hit: Json, scope: readonly Admitted[] = ADMITTED_MODALI
   return true;
 }
 
-/** Whether a Part of a read Record may be shown to the model: text, and not derived from a picture. */
-export function admitPart(part: Json): boolean {
-  const content = asObject(part.content);
-  if (asString(content?.kind) !== "text") return false;
+/** Whether a Part is text whose role says it describes or was read out of a picture. */
+export function mediaDerivedRole(part: Json): boolean {
   const role = asString(part.role);
-  return !(role && MEDIA_DERIVED_ROLE.test(role));
+  return Boolean(role && MEDIA_DERIVED_ROLE.test(role));
+}
+
+/** Whether a Part of a read Record may be shown to the model: text, and not derived from a picture by its role. */
+export function admitPart(part: Json): boolean {
+  return asString(asObject(part.content)?.kind) === "text" && !mediaDerivedRole(part);
+}
+
+export type PartModality = "text" | "audio" | "media";
+
+/**
+ * The modality of each Part of a manifest, from the manifest itself: a Part under a blob (through
+ * `parent_key`, however deep) is of that blob's kind, so the caption, title and metadata text of a
+ * photo are `media` and the transcript of a recording is `audio`, whatever their roles are called
+ * and whatever the modality of the hit that led to the Record. A Part under no blob is `text`.
+ * A Part is never given the modality of a sibling.
+ */
+export function classifyParts(parts: unknown): Map<string, PartModality> {
+  const byKey = new Map<string, Json>();
+  for (const raw of asArray(parts)) {
+    const part = asObject(raw);
+    const key = asString(part?.key);
+    if (part && key) byKey.set(key, part);
+  }
+  const out = new Map<string, PartModality>();
+  for (const [key, part] of byKey) {
+    let kind: PartModality = "text";
+    let at: Json | undefined = part;
+    for (let depth = 0; at && depth < 8; depth++) {
+      const content = asObject(at.content);
+      if (asString(content?.kind) === "blob") {
+        const type = asString(content?.media_type) ?? "";
+        kind = type.startsWith("audio/") ? "audio" : type.startsWith("image/") || type.startsWith("video/") ? "media" : "text";
+        break;
+      }
+      const parent = asString(at.parent_key);
+      at = parent ? byKey.get(parent) : undefined;
+    }
+    out.set(key, kind);
+  }
+  return out;
 }
 
 // The only common metadata fields the model sees: none can carry a picture's description.
@@ -58,3 +96,10 @@ export function hasAdmittedText(parts: unknown): boolean {
     return part !== undefined && admitPart(part);
   });
 }
+
+/**
+ * The metadata fields whose counted values the hosted model may read. A corpus can declare any
+ * field it likes, including ones that hold what a picture's caption would; only these common
+ * descriptive fields are counted for the model.
+ */
+export const FACET_FIELDS = ["language", "published_at", "subjects", "tags", "country", "place", "source", "source_type", "author"] as const;
