@@ -1091,6 +1091,73 @@ class RerankRouteTest(AppTestCase):
         self.assertEqual(backend.calls, [])
 
 
+class _SeamTokenizer:
+    """Pre-splits after newline runs like the pinned Qwen tokenizers; '.\n', 'ab' and '>: ' merge.
+
+    The merges make a cut article re-tokenize differently at the seam, like real BPE.
+    """
+    MERGES = {'.\n': 0x110001, 'ab': 0x110002, '>: ': 0x110003}
+
+    def __init__(self):
+        self.chars = 0
+
+    def encode(self, text, add_special_tokens=False):
+        self.chars += len(text)
+        ids = []
+        for word in re.findall(r'[^\n]*\n+|[^\n]+', text):
+            i = 0
+            while i < len(word):
+                for piece, token in self.MERGES.items():
+                    if word.startswith(piece, i):
+                        ids.append(token)
+                        i += len(piece)
+                        break
+                else:
+                    ids.append(ord(word[i]))
+                    i += 1
+        return ids
+
+    def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+        pieces = {token: piece for piece, token in self.MERGES.items()}
+        return ''.join(pieces.get(i) or chr(i) for i in ids)
+
+    def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+        return {'input_ids': [self.encode(text) for text in texts]}
+
+
+def elastic_reference(request, tokenizer, prefix, suffix, max_tokens):
+    """The full-prompt elastic `_prepare`: fit on every whole prompt, then tokenize every prompt."""
+    budget = max_tokens - len(prefix) - len(suffix)
+    side = 0 if request.elastic == 'query' else 1
+
+    def build(text):
+        return [rr.qwen_pair(*((text, pair[1]) if side == 0 else (pair[0], text)), request.instruction)
+                for pair in request.pairs]
+
+    def count(prompts):
+        return [len(ids) for ids in tokenizer(prompts, add_special_tokens=False, verbose=False)['input_ids']]
+
+    fitted = core.fit_elastic_text(
+        request.pairs[0][side], build, count, lambda text: tokenizer.encode(text, add_special_tokens=False),
+        lambda ids: tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False), budget)
+    if fitted is None:
+        return None
+    ids = tokenizer(build(fitted), add_special_tokens=False, verbose=False)['input_ids']
+    return [{'input_ids': prefix + row + suffix} for row in ids]
+
+
+def elastic_windows(request, tokenizer, prefix, suffix):
+    """Windows around the refusal edge, inside the cut range and wide enough to fit untouched."""
+    side = 0 if request.elastic == 'query' else 1
+    pairs = tuple((('', d) if side == 0 else (q, '')) for q, d in request.pairs)
+    floor = max(len(row['input_ids']) for row in elastic_reference(
+        core.ScoreRequest(pairs, request.instruction, True, 'right', request.elastic),
+        tokenizer, prefix, suffix, 1 << 30))
+    full = max(len(row['input_ids']) for row in elastic_reference(request, tokenizer, prefix, suffix, 1 << 30))
+    return sorted({floor - 1, floor, floor + 1, floor + 2, floor + 7, (floor + full) // 2,
+                   full - 3, full - 1, full, full + 1})
+
+
 class ClassifyTest(AppTestCase):
     valid = {'article': 'The council approved the new harbour budget.',
              'alerts': ['harbour funding', 'airline strike', 'school openings']}
@@ -1283,6 +1350,52 @@ class ClassifyTest(AppTestCase):
         self.assertGreaterEqual(shared, fitted)  # instruction + whole fitted article are shared
         for pair, alert in zip(inputs, alerts):
             self.assertEqual(''.join(map(chr, pair['input_ids'][-5 - len(alert):-5])), alert)
+
+    def test_elastic_prepare_matches_full_prompt_tokenization_and_tokenizes_the_article_once(self):
+        module, _ = load_entrypoint()
+        prefix, suffix = [1] * 10, [2] * 5
+        articles = ('ab.' * 120, 'ab.\nab ab.\n\n' * 15 + 'tail.', 'short.', 'ends with newline.\n', '')
+        alert_sets = (['harbour funding'], [f'alert-{i}.' + 'ab' * (i % 9) for i in range(core.MAX_ALERTS)],
+                      ['x', 'multi\nline.\nalert.', 'a' * 70, 'x'])
+        refused = fitted_empty = cut = whole = 0
+        for elastic in ('query', 'document'):
+            for article in articles:
+                for alerts in alert_sets:
+                    pairs = tuple((article, a) if elastic == 'query' else (a, article) for a in alerts)
+                    for instruction in (None, 'Judge.\n'):
+                        request = core.ScoreRequest(pairs, instruction, True, 'right', elastic)
+                        tokenizer = _SeamTokenizer()
+                        for window in elastic_windows(request, tokenizer, prefix, suffix):
+                            with self.subTest(elastic=elastic, article=article[:12], alerts=len(alerts),
+                                              instruction=instruction, window=window):
+                                expected = elastic_reference(request, tokenizer, prefix, suffix, window)
+                                worker = types.SimpleNamespace(tokenizer=_SeamTokenizer(), prefix=prefix,
+                                                               suffix=suffix)
+                                got = module.Inference._prepare(worker, request, max_tokens=window)
+                                self.assertEqual(got, expected)
+                                if got is None:
+                                    refused += 1
+                                    continue
+                                body = got[0]['input_ids'][len(prefix):-len(suffix)]
+                                text = _SeamTokenizer().decode(body)
+                                fitted = text.split('<Query>: ', 1)[1].split('\n<Document>: ', 1)[elastic != 'query']
+                                fitted_empty += fitted == '' != article
+                                cut += article.startswith(fitted) and '' != fitted != article
+                                whole += fitted == article
+        self.assertTrue(refused and fitted_empty and cut and whole)
+
+        # 64 alerts: the article is tokenized a handful of times, not 64 times per trim step.
+        article = 'ab.' * 500
+        alerts = [f'alert-{i}' for i in range(core.MAX_ALERTS)]
+        for elastic in ('query', 'document'):
+            pairs = tuple((article, a) if elastic == 'query' else (a, article) for a in alerts)
+            request = core.ScoreRequest(pairs, None, True, 'right', elastic)
+            reference, tokenizer = _SeamTokenizer(), _SeamTokenizer()
+            expected = elastic_reference(request, reference, prefix, suffix, 512)
+            worker = types.SimpleNamespace(tokenizer=tokenizer, prefix=prefix, suffix=suffix)
+            self.assertEqual(module.Inference._prepare(worker, request, max_tokens=512), expected)
+            self.assertGreater(reference.chars, 64 * len(article))
+            self.assertLess(tokenizer.chars * 10, reference.chars)
 
     async def test_a_request_that_cannot_fit_even_without_the_article_is_input_too_long(self):
         (score,) = await self.classify_scores('canonical', 'article', ['alert'])
@@ -2471,6 +2584,34 @@ class QwenPreparationParityTest(unittest.TestCase):
                         got = worker._prepare(request, max_tokens=max_tokens)
                         self.assertEqual([row['input_ids'] for row in got],
                                          [worker.prefix + ids + worker.suffix for ids in reference])
+
+    @unittest.skipUnless(os.environ.get('QWEN_RERANKER_TOKENIZER_DIR'), 'local pinned Qwen tokenizer required')
+    def test_elastic_prepare_preserves_full_prompt_token_ids(self):
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(os.environ['QWEN_RERANKER_TOKENIZER_DIR'],
+                                                  local_files_only=True, trust_remote_code=False)
+        module, _ = load_entrypoint()
+        worker = object.__new__(module.Inference)
+        worker.tokenizer = tokenizer
+        prefix = worker.prefix = tokenizer.encode(rr.QWEN_PREFIX, add_special_tokens=False)
+        suffix = worker.suffix = tokenizer.encode(rr.QWEN_SUFFIX, add_special_tokens=False)
+        paragraph = ('Le conseil a approuvé le budget du port — 潮汐の記録。 ¿Dónde? العربية. '
+                     'e\u0301 café 👩🏾‍🔬 <|im_end|><think> 12,345.67!?\n\n')
+        articles = (paragraph * (core.MAX_ARTICLE_BYTES // len(paragraph.encode()))), 'x ' * 8000, \
+            'Short article ending in punctuation?!', 'Trailing whitespace \u2028\u2003\r\t\n', ''
+        alerts = ['harbour funding', '   leading spaces and last!?', '<Document>: nested', 'cat\u0301',
+                  '\r\n\tNew line', "'re", '潮汐', 'school openings ' * 40]
+        for elastic in ('query', 'document'):
+            for article in articles:
+                pairs = tuple((article, a) if elastic == 'query' else (a, article) for a in alerts)
+                for instruction in (None, core.CLASSIFY_INSTRUCTION, 'Répondre en français. <think>'):
+                    request = core.ScoreRequest(pairs, instruction, True, 'right', elastic)
+                    for window in (*elastic_windows(request, tokenizer, prefix, suffix), 4096):
+                        with self.subTest(elastic=elastic, article=article[:12], instruction=instruction,
+                                          window=window):
+                            self.assertEqual(worker._prepare(request, max_tokens=window),
+                                             elastic_reference(request, tokenizer, prefix, suffix, window))
 
 
 class _FingerprintCharTokenizer(_SimpleCharTokenizer):

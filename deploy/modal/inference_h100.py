@@ -1703,23 +1703,44 @@ class Inference:
             if any(pair[side] != elastic for pair in pairs):
                 raise ValueError('elastic side must be shared by every pair')
 
-            def build(text):
-                return [qwen_pair(*((text, pair[1]) if side == 0 else (pair[0], text)), request.instruction)
-                        for pair in pairs]
+            # Both pinned Qwen tokenizers pre-split before "<Document" (see the shared-query branch
+            # below), so a prompt's ids are its query part's ids followed by its document part's ids.
+            # Tokenize each alert part and the elastic part once; when the longest pair overflows,
+            # fit only the elastic part against what the longest alert leaves. The over-budget count
+            # of every trim step equals the full-prompt one, so the cut is identical.
+            if side == 0:
+                def part(text):
+                    return qwen_query_prefix(text, request.instruction)
+                fixed_texts = [QWEN_DOCUMENT_PREFIX + document for _, document in pairs]
+            else:
+                def part(text):
+                    return QWEN_DOCUMENT_PREFIX + text
+                fixed_texts = [qwen_query_prefix(query, request.instruction) for query, _ in pairs]
+            *fixed, shared = tokenizer([*fixed_texts, part(elastic)], add_special_tokens=False,
+                                       verbose=False)['input_ids']
+            longest = max(map(len, fixed))
+            if longest + len(shared) > budget:
+                last = [None, None]
 
-            def count(prompts):
-                return [len(ids) for ids in tokenizer(prompts, add_special_tokens=False,
-                                                      verbose=False)['input_ids']]
+                def count(prompts):
+                    (ids,) = tokenizer(prompts, add_special_tokens=False, verbose=False)['input_ids']
+                    last[:] = prompts[0], ids
+                    return [len(ids)]
 
-            fitted = core.fit_elastic_text(
-                elastic, build, count,
-                lambda text: tokenizer.encode(text, add_special_tokens=False),
-                lambda ids: tokenizer.decode(ids, skip_special_tokens=False,
-                                             clean_up_tokenization_spaces=False),
-                budget)
-            if fitted is None:
-                return None
-            prompts, truncate = build(fitted), False
+                fitted = core.fit_elastic_text(
+                    elastic, lambda text: [part(text)], count,
+                    lambda text: tokenizer.encode(text, add_special_tokens=False),
+                    lambda ids: tokenizer.decode(ids, skip_special_tokens=False,
+                                                 clean_up_tokenization_spaces=False),
+                    budget - longest)
+                if fitted is None:
+                    return None
+                if last[0] != part(fitted):  # fit_elastic_text returns the candidate it counted last
+                    count([part(fitted)])
+                shared = last[1]
+            if side == 0:
+                return [{'input_ids': prefix + shared + ids + suffix} for ids in fixed]
+            return [{'input_ids': prefix + ids + shared + suffix} for ids in fixed]
         else:
             tokenizer.truncation_side = request.direction
             query = pairs[0][0] if pairs else None
