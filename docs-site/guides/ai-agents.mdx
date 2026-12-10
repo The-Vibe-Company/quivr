@@ -33,7 +33,7 @@ Use the executable in `go env GOBIN`, or in the `bin` directory under `go env GO
 <Steps>
 <Step title="Add Quivr to your client">
 
-Use the `read` profile to give the agent `list_corpora`, `search` and `read_record`. Add the `quivr` entry to your client's `mcpServers` configuration. Replace the two environment values and use the full path to `quivr` if the client cannot find it.
+Use the `read` profile to give the agent `list_corpora`, `list_search_profiles`, `search`, `facets`, `list_records`, `count_records` and `read_record`. Add the `quivr` entry to your client's `mcpServers` configuration. Replace the two environment values and use the full path to `quivr` if the client cannot find it.
 
 - In Claude Desktop, go to **Settings**, then **Developer** and **Edit Config** to open `claude_desktop_config.json`. [Local MCP server setup](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
 - In Cursor, use your personal `~/.cursor/mcp.json` for this configuration with an API key. [Cursor MCP configuration](https://cursor.com/docs/mcp#configuration-locations)
@@ -70,7 +70,11 @@ This lists the tools `quivr mcp` offers, without an agent and without contacting
 ```
 
 ```text
+count_records
+facets
 list_corpora
+list_records
+list_search_profiles
 read_record
 search
 ```

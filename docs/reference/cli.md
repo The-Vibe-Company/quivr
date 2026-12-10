@@ -250,13 +250,21 @@ Flags:
     	tool profile to serve (required): read|ingest
 
 Profiles:
-  read  list reachable Corpora, search them and read Records; no tool changes data
+  read  list reachable Corpora and retrieval profiles, search, count and browse them, and read Records; no tool changes data
     list_corpora  List reachable Corpora
+    list_search_profiles  List search profiles
     search  Search Corpora
+    facets  Count values of metadata fields
+    list_records  List Records of Corpora
+    count_records  Count Records of a Corpus
     read_record  Read a Record
   ingest  the read tools, plus ingest text into a Corpus and follow its Ingestion Receipt; no tool withdraws or deletes
     list_corpora  List reachable Corpora
+    list_search_profiles  List search profiles
     search  Search Corpora
+    facets  Count values of metadata fields
+    list_records  List Records of Corpora
+    count_records  Count Records of a Corpus
     read_record  Read a Record
     ingest_text  Ingest text into a Corpus
     read_receipt  Read an Ingestion Receipt

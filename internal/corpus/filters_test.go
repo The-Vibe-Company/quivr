@@ -41,3 +41,25 @@ func TestMetadataPredicatesResolveAgainstFilterableFields(t *testing.T) {
 		}
 	}
 }
+
+// Owns the date predicate semantics a facet drill-down relies on: bounds are
+// inclusive and compared in UTC milliseconds, so a bucket from its start to one
+// millisecond before the next start holds the whole bucket, and any_of equality
+// on a bucket start holds only that instant.
+func TestDateBucketBoundsNormalizeToInclusiveUTCMilliseconds(t *testing.T) {
+	for in, want := range map[string]string{
+		"2026-12-01T00:00:00Z":          "2026-12-01T00:00:00.000Z",
+		"2026-12-31T23:59:59.999Z":      "2026-12-31T23:59:59.999Z",
+		"2026-12-31T23:59:59.9999Z":     "2026-12-31T23:59:59.999Z",
+		"2027-01-01T01:00:00.000+01:00": "2027-01-01T00:00:00.000Z",
+	} {
+		if got, ok := corpus.FilterDate(in); !ok || got != want {
+			t.Errorf("FilterDate(%q) = %q %v, want %q", in, got, ok, want)
+		}
+	}
+	fields := []corpus.Field{}
+	_, _, err := corpus.ResolveFilters([]corpus.MetadataFilter{{Field: "metadata.published_at", Gte: "2026-12-01T00:00:00.000Z", Lte: "2026-12-31T23:59:59.999Z"}}, fields)
+	if err != nil {
+		t.Errorf("December bucket range refused: %v", err)
+	}
+}

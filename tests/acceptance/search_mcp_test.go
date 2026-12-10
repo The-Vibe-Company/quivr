@@ -136,7 +136,7 @@ func TestCLIMCPReadProfile(t *testing.T) {
 			t.Errorf("tool %s is not declared read-only", tool.Name)
 		}
 	}
-	if want := []string{"list_corpora", "read_record", "search"}; !slices.Equal(names, want) {
+	if want := []string{"count_records", "facets", "list_corpora", "list_records", "list_search_profiles", "read_record", "search"}; !slices.Equal(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
 
@@ -176,6 +176,76 @@ func TestCLIMCPReadProfile(t *testing.T) {
 	}
 	if hit.Excerpt.End > len(cited) || string(cited[hit.Excerpt.Start:hit.Excerpt.End]) != hit.Excerpt.Text {
 		t.Fatalf("Part %s does not hold excerpt %q at [%d,%d): %q", hit.PartKey, hit.Excerpt.Text, hit.Excerpt.Start, hit.Excerpt.End, string(cited))
+	}
+
+	// A bounded window cuts the same Part by code points: centred on the hit's start it contains that offset, and its text is the exact slice.
+	var window struct {
+		Version struct {
+			Manifest struct {
+				Parts []struct {
+					Key     string `json:"key"`
+					Content struct {
+						Text string `json:"text"`
+					} `json:"content"`
+					WindowStart     int  `json:"window_start"`
+					WindowEnd       int  `json:"window_end"`
+					TotalCodepoints int  `json:"total_codepoints"`
+					HasMore         bool `json:"has_more"`
+				} `json:"parts"`
+			} `json:"manifest"`
+		} `json:"version"`
+		IsCurrent bool `json:"is_current"`
+		Withdrawn bool `json:"withdrawn"`
+	}
+	decodeTool(t, agent, "read_record", map[string]any{"record_id": hit.RecordID, "version_id": hit.VersionID, "part_keys": []string{hit.PartKey}, "around_offset": hit.Excerpt.Start, "max_chars": 24}, &window)
+	if len(window.Version.Manifest.Parts) != 1 || !window.IsCurrent || window.Withdrawn {
+		t.Fatalf("windowed read_record = %+v", window)
+	}
+	if p := window.Version.Manifest.Parts[0]; p.TotalCodepoints != len(cited) || p.WindowEnd-p.WindowStart > 24 || p.WindowStart > hit.Excerpt.Start || p.WindowEnd <= hit.Excerpt.Start ||
+		p.Content.Text != string(cited[p.WindowStart:p.WindowEnd]) || p.HasMore != (p.WindowEnd < len(cited)) {
+		t.Fatalf("window of Part %s = %+v, want the code points of %q around the hit start", hit.PartKey, p, string(cited))
+	}
+
+	// The same Corpus can be profiled, counted and browsed without a question.
+	var profiles struct {
+		Items []struct {
+			Name     string `json:"name"`
+			FullName string `json:"full_name"`
+		} `json:"items"`
+	}
+	decodeTool(t, agent, "list_search_profiles", nil, &profiles)
+	defaultProfile := ""
+	for _, p := range profiles.Items {
+		if p.Name == "default" {
+			defaultProfile = p.FullName
+		}
+	}
+	if defaultProfile == "" {
+		t.Fatalf("list_search_profiles = %+v, want the default profile with its full name", profiles)
+	}
+	var count struct {
+		Count int `json:"count"`
+	}
+	decodeTool(t, agent, "count_records", map[string]any{"corpus_id": c}, &count)
+	var listed struct {
+		Items []struct {
+			RecordID string `json:"record_id"`
+		} `json:"items"`
+	}
+	decodeTool(t, agent, "list_records", map[string]any{"corpus_id": c}, &listed)
+	if count.Count != 1 || len(listed.Items) != 1 || listed.Items[0].RecordID != hit.RecordID {
+		t.Fatalf("count_records %d and list_records %+v, want the one Record %s", count.Count, listed.Items, hit.RecordID)
+	}
+	var signals struct {
+		Items          []mcpHit `json:"items"`
+		LowConfidence  *bool    `json:"low_confidence"`
+		Degraded       []any    `json:"degraded"`
+		ExcludedCorpus []any    `json:"excluded_corpora"`
+	}
+	decodeTool(t, agent, "search", map[string]any{"query": "glacier meltwater", "corpus_ids": []string{c}, "mode": "lexical", "profile": defaultProfile,
+		"filter": map[string]any{"modalities": []string{"text"}, "record_ids": []string{hit.RecordID}}}, &signals)
+	if len(signals.Items) == 0 || signals.LowConfidence == nil || *signals.LowConfidence || signals.Degraded == nil || signals.ExcludedCorpus == nil {
+		t.Fatalf("filtered search by full profile name = %+v, want a hit and the signals present", signals)
 	}
 	var current mcpRecordRead
 	decodeTool(t, agent, "read_record", map[string]any{"record_id": hit.RecordID}, &current)
@@ -231,7 +301,7 @@ func TestCLIMCPIngestProfile(t *testing.T) {
 
 	agent := connectMCP(t, bin, "ingest", admin)
 	names, tools := toolNames(t, agent)
-	if want := []string{"ingest_text", "list_corpora", "read_receipt", "read_record", "search"}; !slices.Equal(names, want) {
+	if want := []string{"count_records", "facets", "ingest_text", "list_corpora", "list_records", "list_search_profiles", "read_receipt", "read_record", "search"}; !slices.Equal(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
 	for _, name := range names {
