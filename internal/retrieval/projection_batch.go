@@ -44,10 +44,11 @@ func (p MetadataProjection) PublishDocuments(ctx context.Context, g content.Gene
 		// Publish here records metadata after each document's projection.
 		return PublishDocuments(ctx, metadataOnly{p}, g, org, corpusID, docs)
 	}
-	if err := PublishDocuments(ctx, p.Projection, g, org, corpusID, docs); err != nil {
+	publishCtx, coverage := observePersonsReplay(ctx, g)
+	if err := PublishDocuments(publishCtx, p.Projection, g, org, corpusID, docs); err != nil {
 		return err
 	}
-	return p.saveMetadata(ctx, g, org, docs)
+	return p.saveMetadata(ctx, g, org, docs, coverage)
 }
 
 // PublishEmbeddingsBatch forwards to the wrapped projection; embeddings carry

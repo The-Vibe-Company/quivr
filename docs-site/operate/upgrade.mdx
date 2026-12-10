@@ -41,7 +41,7 @@ Use this sequence for a deployment that can run overlapping instances. A rolling
 
 ### Person filters during the overlap
 
-Filtering, browsing or counting by `metadata.persons` needs every stored Version of a Corpus to have been published by a worker that projects the field. A Corpus built before the upgrade, or one that a previous worker published into during the overlap, answers `422 metadata_filter_unavailable` for that field only, and every other field and unfiltered read keep working. Rebuild the Corpus with `rebuildCorpusProjection` once only new workers run to restore it.
+Filtering search results, listing records or counting facets by `metadata.persons` requires a projection with complete person metadata. A Corpus built before the upgrade can return `422 metadata_filter_unavailable` for this field. The same error can occur when a previous worker writes into a newer projection during the overlap, even if a new worker retries the publication. Unfiltered reads and other metadata fields remain available. After the previous workers have drained, run `rebuildCorpusProjection` for each affected Corpus to restore person filters and facets.
 
 ### Drain legacy ingestion before retiring workers
 

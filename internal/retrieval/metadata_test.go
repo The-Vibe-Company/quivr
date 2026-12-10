@@ -3,10 +3,11 @@ package retrieval_test
 import (
 	"context"
 	"errors"
+	"testing"
+
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
-	"testing"
 )
 
 // Owns route exclusion and request inheritance into plugin candidate rounds.
@@ -36,5 +37,54 @@ func TestMetadataFiltersExcludeRoutesAndSurvivePluginRounds(t *testing.T) {
 	got, err = s.Search(context.Background(), searchScope, q)
 	if err != nil || len(got.Hits) != 0 || len(got.ExcludedCorpora) != 2 || len(p.searched) != calls || got.Usage == nil || got.Usage.Phases.Routing != got.Usage.Elapsed || got.Usage.Rounds != 0 {
 		t.Fatalf("all routes excluded: %+v %v, projection calls %d", got, err, len(p.searched))
+	}
+}
+
+// personsRouting adds the stored-row answer a previous binary's publications
+// change: which generations hold only Versions published with persons.
+type personsRouting struct {
+	spaceRouting
+	complete map[string]bool
+	err      error
+}
+
+func (r *personsRouting) PersonsComplete(_ context.Context, _, generationID string) (bool, error) {
+	return r.complete[generationID], r.err
+}
+
+// Owns the search-side reaction to the stored-row answer: a generation that
+// records the capability but holds a Version a previous writer published
+// without persons is refused like an older generation, only for persons; a
+// failed read is unavailable, not an empty or unfiltered result.
+func TestPersonsFilterRequiresEveryStoredVersionToBeProjected(t *testing.T) {
+	p := &fakeProjection{}
+	s := service(p, &fakeEmbeddings{})
+	g := content.Generation{ID: "gen", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", MetadataProjected: true, ItemKeywordsProjected: true, PersonsProjected: true}
+	routing := &personsRouting{spaceRouting: spaceRouting{"a": g}, complete: map[string]bool{"gen": true}}
+	s.Routing = routing
+	search := func(field string) error {
+		q := retrieval.Request{Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"a"}}
+		if field != "" {
+			q.Metadata = []corpus.MetadataFilter{{Field: field, AnyOf: []any{"x"}}}
+		}
+		_, err := s.Search(context.Background(), searchScope, q)
+		return err
+	}
+	if err := search("metadata.persons"); err != nil {
+		t.Fatalf("complete generation: %v", err)
+	}
+	routing.complete["gen"] = false
+	if err := search("metadata.persons"); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+		t.Fatalf("generation holding a Version without persons: %v, want metadata_filter_unavailable", err)
+	}
+	if err := search("metadata.language"); err != nil {
+		t.Fatalf("another field on the same generation: %v", err)
+	}
+	if err := search(""); err != nil {
+		t.Fatalf("unfiltered search on the same generation: %v", err)
+	}
+	routing.err = errors.New("offline")
+	if err := search("metadata.persons"); err == nil || errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+		t.Fatalf("failed coverage read: %v, want an unavailable error", err)
 	}
 }

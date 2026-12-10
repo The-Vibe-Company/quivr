@@ -792,8 +792,8 @@ func (p *rebuildPipeline) publishBatch(jobs []*rebuildJob) {
 		}
 		items[i] = RebuildCoverage{Segmentation: job.seg, Artifacts: artifacts}
 	}
-	projection, saveMetadata := deferMetadata(p.r.Projection, p.target.Generation, p.org, docs)
-	if err := PublishDocuments(p.work, projection, p.target.Generation, p.org, p.target.Operation.CorpusID, docs); err != nil {
+	publishCtx, projection, saveMetadata := deferMetadata(p.work, p.r.Projection, p.target.Generation, p.org, docs)
+	if err := PublishDocuments(publishCtx, projection, p.target.Generation, p.org, p.target.Operation.CorpusID, docs); err != nil {
 		p.failBatch(jobs, err)
 		return
 	}

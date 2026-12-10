@@ -238,9 +238,10 @@ func coalesceShard(g content.Generation, versionID string) int {
 
 // publishRequest is one Publish call waiting in a window.
 type publishRequest struct {
-	g             content.Generation
-	org, corpusID string
-	doc           retrieval.DocumentProjection
+	g                 content.Generation
+	org, corpusID     string
+	doc               retrieval.DocumentProjection
+	incompletePersons func(string)
 }
 
 // publishCoalescer coalesces bulk-class Publish calls of one tenant into
@@ -378,6 +379,9 @@ func sameRouting(a, b *content.IngestionRouting) bool {
 }
 
 func (s *Store) publishRequestDirect(ctx context.Context, r publishRequest) error {
+	if r.incompletePersons != nil {
+		ctx = retrieval.WithIncompletePersons(ctx, r.incompletePersons)
+	}
 	if len(r.doc.Embeddings) > 0 {
 		return s.publishDocumentsDirect(ctx, r.g, r.org, r.corpusID, []retrieval.DocumentProjection{r.doc})
 	}
@@ -396,8 +400,23 @@ func (s *Store) publishGroup(ctx context.Context, reqs []publishRequest, errs []
 		return
 	}
 	docs := make([]retrieval.DocumentProjection, len(reqs))
+	var reporters map[string][]func(string)
 	for i, req := range reqs {
 		docs[i] = req.doc
+		if req.incompletePersons != nil {
+			if reporters == nil {
+				reporters = make(map[string][]func(string))
+			}
+			id := req.doc.Version.ID
+			reporters[id] = append(reporters[id], req.incompletePersons)
+		}
+	}
+	if len(reporters) != 0 {
+		ctx = retrieval.WithIncompletePersons(ctx, func(version string) {
+			for _, report := range reporters[version] {
+				report(version)
+			}
+		})
 	}
 	err := s.publishDocumentsDirect(ctx, r.g, r.org, r.corpusID, docs)
 	if err == nil {

@@ -30,7 +30,7 @@ func (s Service) ProjectsFilter(ctx context.Context, org string, g content.Gener
 	}
 	coverage, ok := s.Routing.(PersonsCoverage)
 	if !ok {
-		return true, nil
+		return false, nil
 	}
 	return coverage.PersonsComplete(ctx, org, g.ID)
 }

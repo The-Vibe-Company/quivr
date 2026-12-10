@@ -16,6 +16,8 @@ import (
 
 const maxMetadataPropertyCache = 2048
 
+var personsProperty = computeMetadataProperty(corpus.PersonsField, "string_array", false)
+
 type metadataPropertyKey struct {
 	name    string
 	typ     string
@@ -97,6 +99,9 @@ func (s *Store) ensureMetadata(ctx context.Context, g content.Generation) error 
 	}
 	var props []map[string]any
 	for _, f := range corpus.FilterFields(g.Fields) {
+		if f.Name == corpus.PersonsField && !g.PersonsProjected {
+			continue
+		}
 		p := metadataSchema(f)
 		p["name"] = metadataPropertyFor(g, f)
 		if g.ItemKeywordsProjected && (f.Type == "datetime" || f.Type == "number") {

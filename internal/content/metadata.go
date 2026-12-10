@@ -34,16 +34,14 @@ func ProjectionMetadata(v Version, fields []corpus.Field) map[string]any {
 // name cannot be declared as a field.
 const CatalogMarkerKey = "_projection"
 
-// CatalogMetadata is what a publication stores in the catalog row of a Version:
-// its filter values plus a marker that this writer projected metadata.persons.
-// A previous binary does not know the field, so its publication of the same
-// Version stores no marker, and the row then shows that its persons, if any,
-// were not projected. The marker is stored with the values it vouches for, so
-// whichever writer publishes last decides it, whatever the route or the
-// generation flag said when the Corpus was created.
-func CatalogMetadata(v Version, fields []corpus.Field) map[string]any {
-	out := ProjectionMetadata(v, fields)
-	out[CatalogMarkerKey] = map[string]any{"persons": true}
+// CatalogMetadata records the filter values the search projection can answer.
+func CatalogMetadata(v Version, g Generation, personsComplete bool) map[string]any {
+	out := ProjectionMetadata(v, g.Fields)
+	if g.PersonsProjected && personsComplete {
+		out[CatalogMarkerKey] = map[string]any{"persons": true}
+	} else {
+		delete(out, corpus.PersonsField)
+	}
 	return out
 }
 
