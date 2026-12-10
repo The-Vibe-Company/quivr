@@ -2,9 +2,10 @@
 // beginning and the count of each day, from the facade's
 // /demo/admin/history, which reads the engine's exact counts in the reader's
 // time zone and caches them. Read-only.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { APIError, request } from "./search";
 import type { StatsStatus } from "./adminStats";
+import { pollWhileVisible } from "./numbers";
 
 export interface History {
   time_zone: string;
@@ -21,7 +22,12 @@ export interface History {
   days: { day: string; count: number }[];
 }
 
-const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+let knownZone: string | null = null;
+const zone = () => {
+  if (knownZone === null)
+    knownZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  return knownZone;
+};
 
 export const fetchHistory = (signal?: AbortSignal) =>
   request<History>(
@@ -30,41 +36,86 @@ export const fetchHistory = (signal?: AbortSignal) =>
     signal,
   );
 
+// A day's labels never change: the formatters read UTC calendar dates only.
+// Bounded so a stream of arbitrary dates cannot grow them without end.
+const LABEL_LIMIT = 512;
+const labelCaches: Map<string, string>[] = [];
+const labelFormat = (format: Intl.DateTimeFormat) => {
+  const cache = new Map<string, string>();
+  labelCaches.push(cache);
+  return (day: string) => {
+    const cached = cache.get(day);
+    if (cached !== undefined) return cached;
+    const label = format.format(asDate(day));
+    cache.set(day, label);
+    if (cache.size > LABEL_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    return label;
+  };
+};
+
+// The last answer, shown at once on the next mount while it is reread.
+let cachedHistory: { zone: string; value: History } | null = null;
+const peekHistory = (key: string) =>
+  cachedHistory?.zone === key ? cachedHistory.value : null;
+const rememberHistory = (key: string, value: History) => {
+  cachedHistory = { zone: key, value };
+};
+
+/** Drop the module caches; tests use it, production keeps the warm answers. */
+export const clearHistoryCache = () => {
+  cachedHistory = null;
+  knownZone = null;
+  for (const cache of labelCaches) cache.clear();
+};
+
 const POLL_MS = 60000;
 
 /** The history, reread every minute while the page is visible. */
 export function useHistory(onUnauthorized: () => void) {
-  const [data, setData] = useState<History | null>(null);
-  const [status, setStatus] = useState<StatsStatus>("loading");
+  const [data, setData] = useState<History | null>(() => peekHistory(zone()));
+  const [status, setStatus] = useState<StatsStatus>(() =>
+    peekHistory(zone()) ? "ready" : "loading",
+  );
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  // A slower read that finishes after a newer one must not overwrite it.
+  const sequence = useRef(0);
   useEffect(() => {
     const controller = new AbortController();
-    const read = () =>
-      fetchHistory(controller.signal)
+    let stopPolling = () => {};
+    const read = () => {
+      const id = ++sequence.current;
+      const key = zone();
+      return fetchHistory(controller.signal)
         .then((next) => {
+          if (controller.signal.aborted || id !== sequence.current) return;
+          rememberHistory(key, next);
           setData(next);
           setStatus("ready");
         })
         .catch((e) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || id !== sequence.current) return;
           if (e instanceof APIError && e.status === 401)
             return onUnauthorized();
           setError(e instanceof Error ? e.message : "Chiffres indisponibles.");
           if (e instanceof APIError && e.status === 403) {
             // The key cannot read documents: polling will not change that.
-            clearInterval(timer);
+            stopPolling();
             setStatus("unavailable");
           } else setStatus("error");
         });
-    setStatus("loading");
+    };
+    // An answer kept from an earlier mount stays visible while it is reread.
+    setStatus((current) => (current === "ready" ? current : "loading"));
     void read();
-    const timer = setInterval(() => {
-      if (!document.hidden) void read();
-    }, POLL_MS);
+    stopPolling = pollWhileVisible(() => void read(), POLL_MS);
     return () => {
+      sequence.current += 1;
+      stopPolling();
       controller.abort();
-      clearInterval(timer);
     };
   }, [attempt, onUnauthorized]);
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
@@ -93,8 +144,8 @@ const fullDay = new Intl.DateTimeFormat("fr-FR", {
 });
 
 /** "lun. 5 oct. 2026" */
-export const dayLabel = (day: string) => longDay.format(asDate(day));
+export const dayLabel = labelFormat(longDay);
 /** "5 oct." */
-export const dayTick = (day: string) => shortDay.format(asDate(day));
+export const dayTick = labelFormat(shortDay);
 /** "5 octobre 2026" */
-export const dayName = (day: string) => fullDay.format(asDate(day));
+export const dayName = labelFormat(fullDay);
