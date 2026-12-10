@@ -27,8 +27,17 @@ func TestCompactCoverageUpsertSQLDistinctGuard(t *testing.T) {
 			sql:  lockCompactCoverageFilesSQL,
 			fragments: []string{
 				"FROM embedding_files",
-				"WHERE id=ANY($1::bigint[])",
+				"WHERE id=ANY($1::bigint[]) AND organization_id=(SELECT id FROM storage_organizations WHERE organization=$2)",
 				"ORDER BY id",
+				"FOR UPDATE",
+			},
+		},
+		{
+			name: "lockCompactCoverageSingleSQL",
+			sql:  lockCompactCoverageSingleSQL,
+			fragments: []string{
+				"FROM embedding_files",
+				"WHERE id=$1 AND organization_id=(SELECT id FROM storage_organizations WHERE organization=$2)",
 				"FOR UPDATE",
 			},
 		},
@@ -197,6 +206,7 @@ func TestCompactCoverageMergeBitmapPopcount(t *testing.T) {
 
 type fakeCompactFile struct {
 	id       int64
+	org      string
 	orgID    int64
 	rowCount int
 	previous []byte
@@ -216,43 +226,92 @@ type fakeCompactCoverageTx struct {
 	pgx.Tx
 
 	files        map[int64]fakeCompactFile
+	artifacts    []content.Embedding
 	lockOrder    []int64
 	lockQueries  int
 	loadQueries  int
 	singleLocks  int
 	singleLoads  int
+	batchCalls   int
+	batchClosed  int
 	execCalls    []capturedCompactUpsert
 	queryHistory []string
 }
 
-func (tx *fakeCompactCoverageTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+func (tx *fakeCompactCoverageTx) SendBatch(_ context.Context, b *pgx.Batch) pgx.BatchResults {
+	tx.batchCalls++
+	return &fakeCompactBatchResults{tx: tx, batch: b}
+}
+
+type fakeCompactBatchResults struct {
+	tx     *fakeCompactCoverageTx
+	batch  *pgx.Batch
+	idx    int
+	closed bool
+}
+
+func (br *fakeCompactBatchResults) Exec() (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, fmt.Errorf("unexpected batch Exec")
+}
+
+func (br *fakeCompactBatchResults) Query() (pgx.Rows, error) {
+	if br.idx >= len(br.batch.QueuedQueries) {
+		return nil, fmt.Errorf("batch query index %d out of range", br.idx)
+	}
+	q := br.batch.QueuedQueries[br.idx]
+	br.idx++
+	return br.tx.dispatchQuery(q.SQL, q.Arguments)
+}
+
+func (br *fakeCompactBatchResults) QueryRow() pgx.Row {
+	if br.idx >= len(br.batch.QueuedQueries) {
+		return fakeCompactRow{err: fmt.Errorf("batch queryRow index %d out of range", br.idx)}
+	}
+	q := br.batch.QueuedQueries[br.idx]
+	br.idx++
+	return br.tx.dispatchQueryRow(q.SQL, q.Arguments)
+}
+
+func (br *fakeCompactBatchResults) Close() error {
+	if !br.closed {
+		br.closed = true
+		br.tx.batchClosed++
+	}
+	return nil
+}
+
+func (tx *fakeCompactCoverageTx) dispatchQuery(sql string, args []any) (pgx.Rows, error) {
 	tx.queryHistory = append(tx.queryHistory, sql)
-	switch {
-	case sql == lockCompactCoverageFilesSQL:
+	switch sql {
+	case validateCompactCoverageSQL, validateCompactCoverageBatchSQL:
+		return &fakeValidateRows{artifacts: tx.artifacts, idx: -1}, nil
+	case lockCompactCoverageFilesSQL:
 		tx.lockQueries++
 		ids, ok := args[0].([]int64)
 		if !ok {
 			return nil, fmt.Errorf("unexpected lock args[0] type %T", args[0])
 		}
+		org := args[1].(string)
 		tx.lockOrder = slices.Clone(ids)
 		sorted := slices.Clone(ids)
 		slices.Sort(sorted)
 		rows := make([]fakeCompactFile, 0, len(sorted))
 		for _, id := range sorted {
-			if f, exists := tx.files[id]; exists {
+			if f, exists := tx.files[id]; exists && (f.org == "" || f.org == org) {
 				rows = append(rows, f)
 			}
 		}
 		return &fakeLockRows{rows: rows, idx: -1}, nil
-	case sql == loadCompactCoverageBatchSQL:
+	case loadCompactCoverageByFilesSQL:
 		tx.loadQueries++
-		fileIDs, ok := args[1].([]int64)
+		fileIDs, ok := args[0].([]int64)
 		if !ok {
-			return nil, fmt.Errorf("unexpected load args[1] type %T", args[1])
+			return nil, fmt.Errorf("unexpected load args[0] type %T", args[0])
 		}
+		org := args[2].(string)
 		var rows []fakeCovRow
 		for _, id := range fileIDs {
-			if f, exists := tx.files[id]; exists && f.previous != nil {
+			if f, exists := tx.files[id]; exists && (f.org == "" || f.org == org) && f.previous != nil {
 				rows = append(rows, fakeCovRow{fileID: id, covered: slices.Clone(f.previous)})
 			}
 		}
@@ -262,22 +321,24 @@ func (tx *fakeCompactCoverageTx) Query(_ context.Context, sql string, args ...an
 	}
 }
 
-func (tx *fakeCompactCoverageTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+func (tx *fakeCompactCoverageTx) dispatchQueryRow(sql string, args []any) pgx.Row {
 	tx.queryHistory = append(tx.queryHistory, sql)
-	switch {
-	case strings.Contains(sql, "FROM embedding_files WHERE id=$1 FOR UPDATE"):
+	switch sql {
+	case lockCompactCoverageSingleSQL:
 		tx.singleLocks++
 		fileID := args[0].(int64)
+		org := args[1].(string)
 		f, exists := tx.files[fileID]
-		if !exists {
+		if !exists || (f.org != "" && f.org != org) {
 			return fakeCompactRow{err: pgx.ErrNoRows}
 		}
 		return fakeCompactRow{vals: []any{f.orgID, f.rowCount}}
-	case strings.Contains(sql, "SELECT covered FROM compact_embedding_coverage"):
+	case loadCompactCoverageSingleByFileSQL:
 		tx.singleLoads++
-		fileID := args[1].(int64)
+		fileID := args[0].(int64)
+		org := args[2].(string)
 		f, exists := tx.files[fileID]
-		if !exists || f.previous == nil {
+		if !exists || (f.org != "" && f.org != org) || f.previous == nil {
 			return fakeCompactRow{err: pgx.ErrNoRows}
 		}
 		return fakeCompactRow{vals: []any{slices.Clone(f.previous)}}
@@ -320,6 +381,59 @@ func (tx *fakeCompactCoverageTx) Exec(_ context.Context, sql string, args ...any
 	default:
 		return pgconn.CommandTag{}, fmt.Errorf("unexpected Exec SQL: %s", sql)
 	}
+}
+
+type fakeValidateRows struct {
+	pgx.Rows
+	artifacts []content.Embedding
+	idx       int
+}
+
+func (r *fakeValidateRows) Next() bool {
+	r.idx++
+	return r.idx < len(r.artifacts)
+}
+
+func (r *fakeValidateRows) Scan(dest ...any) error {
+	e := r.artifacts[r.idx]
+	*(dest[0].(*int)) = r.idx + 1
+	*(dest[1].(*string)) = e.ID
+	*(dest[2].(*string)) = e.Producer
+	*(dest[3].(*string)) = e.InputSHA
+	return nil
+}
+
+func (r *fakeValidateRows) Err() error { return nil }
+func (r *fakeValidateRows) Close()     {}
+
+func artifactsForMasks(org string, files map[int64]fakeCompactFile, fileIDs []int64, byFile map[int64][]byte) []content.Embedding {
+	var out []content.Embedding
+	for _, fid := range fileIDs {
+		f := files[fid]
+		mask := byFile[fid]
+		for ord := range f.rowCount {
+			if !content.Present(mask, ord) {
+				continue
+			}
+			segID := fmt.Sprintf("seg-%d-%d", fid, ord)
+			inSHA := content.Hash([]byte(segID))
+			producer := "plugin:example@1"
+			out = append(out, content.Embedding{
+				ID:             content.Hash([]byte(fmt.Sprintf("art-%d-%d", fid, ord))),
+				Organization:   org,
+				VersionID:      fmt.Sprintf("ver-%d", fid),
+				SegmentationID: fmt.Sprintf("segmentation-%d", fid),
+				SegmentID:      segID,
+				SpaceID:        "space-1",
+				Producer:       producer,
+				InputSHA:       inSHA,
+				DerivationID:   content.StableID("embedding-derivation", org, segID, "space-1", inSHA, producer),
+				Ordinal:        ord,
+				File:           &content.EmbeddingFile{ID: fid, RowCount: f.rowCount},
+			})
+		}
+	}
+	return out
 }
 
 type fakeCompactRow struct {
@@ -397,36 +511,37 @@ func (r *fakeCovRows) Close()     {}
 func TestCompactCoverageMultiFileSkipsUnchangedAndPreservesOrdering(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	const org = "org-compact"
+	gen := func(id string) content.Generation { return content.Generation{ID: id, SpaceID: "space-1"} }
 
 	t.Run("all_unchanged_skips_exec", func(t *testing.T) {
 		t.Parallel()
-		tx := &fakeCompactCoverageTx{
-			files: map[int64]fakeCompactFile{
-				10: {id: 10, orgID: 1, rowCount: 10, previous: []byte{0x07, 0x03}},
-				20: {id: 20, orgID: 1, rowCount: 8, previous: []byte{0x0f}},
-				30: {id: 30, orgID: 1, rowCount: 12, previous: []byte{0xff, 0x0f}},
-				40: {id: 40, orgID: 1, rowCount: 5, previous: []byte{0x1f}},
-			},
+		files := map[int64]fakeCompactFile{
+			10: {id: 10, org: org, orgID: 1, rowCount: 10, previous: []byte{0x07, 0x03}},
+			20: {id: 20, org: org, orgID: 1, rowCount: 8, previous: []byte{0x0f}},
+			30: {id: 30, org: org, orgID: 1, rowCount: 12, previous: []byte{0xff, 0x0f}},
+			40: {id: 40, org: org, orgID: 1, rowCount: 5, previous: []byte{0x1f}},
 		}
-		fileIDs := []int64{10, 20, 30, 40}
+		fileIDs := []int64{40, 20, 10, 30}
 		byFile := map[int64][]byte{
 			10: {0x05, 0x01},
 			20: {0x03},
 			30: {0xaa, 0x05},
 			40: {0x11},
 		}
-		inserted, err := mergeMultiFileCompactCoverage(ctx, tx, fileIDs, "gen-1", byFile)
+		artifacts := artifactsForMasks(org, files, fileIDs, byFile)
+		tx := &fakeCompactCoverageTx{files: files, artifacts: artifacts}
+		inserted, err := insertCompactCoverageBatch(ctx, tx, org, gen("gen-1"), artifacts)
 		if err != nil {
-			t.Fatalf("mergeMultiFileCompactCoverage err = %v", err)
+			t.Fatalf("insertCompactCoverageBatch err = %v", err)
 		}
 		if inserted != 0 {
 			t.Fatalf("inserted = %d, want 0", inserted)
 		}
-		if tx.lockQueries != 1 || !slices.Equal(tx.lockOrder, fileIDs) {
-			t.Fatalf("lock queries=%d order=%v, want 1 with %v", tx.lockQueries, tx.lockOrder, fileIDs)
-		}
-		if tx.loadQueries != 1 {
-			t.Fatalf("load queries = %d, want 1", tx.loadQueries)
+		wantOrder := []int64{10, 20, 30, 40}
+		if tx.batchCalls != 1 || tx.batchClosed != 1 || tx.lockQueries != 1 || tx.loadQueries != 1 || !slices.Equal(tx.lockOrder, wantOrder) {
+			t.Fatalf("batches=%d/%d locks=%d loads=%d order=%v, want 1/1/1/1 with %v",
+				tx.batchCalls, tx.batchClosed, tx.lockQueries, tx.loadQueries, tx.lockOrder, wantOrder)
 		}
 		if len(tx.execCalls) != 0 {
 			t.Fatalf("expected tx.Exec to be skipped when all files are unchanged, got %d exec calls", len(tx.execCalls))
@@ -435,29 +550,29 @@ func TestCompactCoverageMultiFileSkipsUnchangedAndPreservesOrdering(t *testing.T
 
 	t.Run("mixed_skips_only_unchanged", func(t *testing.T) {
 		t.Parallel()
-		tx := &fakeCompactCoverageTx{
-			files: map[int64]fakeCompactFile{
-				10: {id: 10, orgID: 7, rowCount: 8, previous: []byte{0x03}},
-				20: {id: 20, orgID: 7, rowCount: 8, previous: []byte{0x01}},
-				30: {id: 30, orgID: 7, rowCount: 8, previous: nil},
-				40: {id: 40, orgID: 7, rowCount: 8, previous: []byte{0x0f}},
-				50: {id: 50, orgID: 7, rowCount: 10, previous: nil},
-			},
+		files := map[int64]fakeCompactFile{
+			10: {id: 10, org: org, orgID: 7, rowCount: 8, previous: []byte{0x03}},
+			20: {id: 20, org: org, orgID: 7, rowCount: 8, previous: []byte{0x01}},
+			30: {id: 30, org: org, orgID: 7, rowCount: 8, previous: nil},
+			40: {id: 40, org: org, orgID: 7, rowCount: 8, previous: []byte{0x0f}},
+			50: {id: 50, org: org, orgID: 7, rowCount: 10, previous: nil},
 		}
 		fileIDs := []int64{10, 20, 30, 40, 50}
 		byFile := map[int64][]byte{
 			10: {0x01},       // unchanged (delta=0, len(prev)>0) -> skipped
 			20: {0x05},       // changed (delta=1) -> upserted with 0x05
-			30: {0x00},       // brand new row (delta=0, len(prev)==0) -> upserted with 0x00
+			30: {0x02},       // brand new row (delta=1, len(prev)==0) -> upserted with 0x02
 			40: {0x0f},       // unchanged (delta=0, len(prev)>0) -> skipped
 			50: {0x07, 0x02}, // brand new row (delta=4, rows=10) -> upserted with {0x07, 0x02}
 		}
-		inserted, err := mergeMultiFileCompactCoverage(ctx, tx, fileIDs, "gen-2", byFile)
+		artifacts := artifactsForMasks(org, files, fileIDs, byFile)
+		tx := &fakeCompactCoverageTx{files: files, artifacts: artifacts}
+		inserted, err := insertCompactCoverageBatch(ctx, tx, org, gen("gen-2"), artifacts)
 		if err != nil {
-			t.Fatalf("mergeMultiFileCompactCoverage err = %v", err)
+			t.Fatalf("insertCompactCoverageBatch err = %v", err)
 		}
-		if inserted != 5 {
-			t.Fatalf("inserted = %d, want 5", inserted)
+		if inserted != 6 {
+			t.Fatalf("inserted = %d, want 6", inserted)
 		}
 		if !slices.Equal(tx.lockOrder, fileIDs) {
 			t.Fatalf("lockOrder = %v, want %v", tx.lockOrder, fileIDs)
@@ -472,7 +587,7 @@ func TestCompactCoverageMultiFileSkipsUnchangedAndPreservesOrdering(t *testing.T
 		if !slices.Equal(got.orgIDs, []int64{7, 7, 7}) || !slices.Equal(got.fileIDs, []int64{20, 30, 50}) {
 			t.Fatalf("upserted orgs=%v files=%v, want [7 7 7] [20 30 50]", got.orgIDs, got.fileIDs)
 		}
-		wantMasks := [][]byte{{0x05}, {0x00}, {0x07, 0x02}}
+		wantMasks := [][]byte{{0x05}, {0x02}, {0x07, 0x02}}
 		if len(got.masks) != len(wantMasks) {
 			t.Fatalf("masks len = %d, want %d", len(got.masks), len(wantMasks))
 		}
@@ -485,22 +600,40 @@ func TestCompactCoverageMultiFileSkipsUnchangedAndPreservesOrdering(t *testing.T
 
 	t.Run("conflict_aborts_before_exec", func(t *testing.T) {
 		t.Parallel()
-		tx := &fakeCompactCoverageTx{
-			files: map[int64]fakeCompactFile{
-				10: {id: 10, orgID: 1, rowCount: 8, previous: []byte{0x01}},
-				20: {id: 20, orgID: 1, rowCount: 10, previous: []byte{0x01}}, // length 1 != (10+7)/8 = 2
-			},
+		files := map[int64]fakeCompactFile{
+			10: {id: 10, org: org, orgID: 1, rowCount: 8, previous: []byte{0x01}},
+			20: {id: 20, org: org, orgID: 1, rowCount: 10, previous: []byte{0x01}}, // length 1 != (10+7)/8 = 2
 		}
 		fileIDs := []int64{10, 20}
 		byFile := map[int64][]byte{
 			10: {0x03},
 			20: {0x01, 0x00},
 		}
-		if _, err := mergeMultiFileCompactCoverage(ctx, tx, fileIDs, "gen-1", byFile); !errors.Is(err, content.ErrConflict) {
+		artifacts := artifactsForMasks(org, files, fileIDs, byFile)
+		tx := &fakeCompactCoverageTx{files: files, artifacts: artifacts}
+		if _, err := insertCompactCoverageBatch(ctx, tx, org, gen("gen-1"), artifacts); !errors.Is(err, content.ErrConflict) {
 			t.Fatalf("err = %v, want content.ErrConflict", err)
 		}
-		if len(tx.execCalls) != 0 {
-			t.Fatalf("expected 0 exec calls on conflict, got %d", len(tx.execCalls))
+		if tx.batchClosed != 1 || len(tx.execCalls) != 0 {
+			t.Fatalf("batchClosed=%d execs=%d, want 1 and 0", tx.batchClosed, len(tx.execCalls))
+		}
+	})
+
+	t.Run("cross_org_file_rejected_by_org_scoped_lock", func(t *testing.T) {
+		t.Parallel()
+		files := map[int64]fakeCompactFile{
+			10: {id: 10, org: org, orgID: 1, rowCount: 8},
+			20: {id: 20, org: "other-org", orgID: 2, rowCount: 8},
+		}
+		fileIDs := []int64{10, 20}
+		byFile := map[int64][]byte{10: {0x01}, 20: {0x01}}
+		artifacts := artifactsForMasks(org, files, fileIDs, byFile)
+		tx := &fakeCompactCoverageTx{files: files, artifacts: artifacts}
+		if _, err := insertCompactCoverageBatch(ctx, tx, org, gen("gen-1"), artifacts); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("err = %v, want pgx.ErrNoRows", err)
+		}
+		if tx.batchClosed != 1 || len(tx.execCalls) != 0 {
+			t.Fatalf("batchClosed=%d execs=%d, want 1 and 0", tx.batchClosed, len(tx.execCalls))
 		}
 	})
 
@@ -514,7 +647,7 @@ func TestCompactCoverageMultiFileSkipsUnchangedAndPreservesOrdering(t *testing.T
 		for i := range batchSize {
 			id := int64(100 + i)
 			fileIDs[i] = id
-			files[id] = fakeCompactFile{id: id, orgID: 1, rowCount: 10, previous: []byte{0x0f, 0x01}}
+			files[id] = fakeCompactFile{id: id, org: org, orgID: 1, rowCount: 10, previous: []byte{0x0f, 0x01}}
 			byFileReplay[id] = []byte{0x0f, 0x01}
 			if i < 4 {
 				byFilePartial[id] = []byte{0x1f, 0x03}
@@ -523,16 +656,18 @@ func TestCompactCoverageMultiFileSkipsUnchangedAndPreservesOrdering(t *testing.T
 			}
 		}
 
-		replayTx := &fakeCompactCoverageTx{files: files}
-		if delta, err := mergeMultiFileCompactCoverage(ctx, replayTx, fileIDs, "gen-replay", byFileReplay); err != nil || delta != 0 {
+		replayArtifacts := artifactsForMasks(org, files, fileIDs, byFileReplay)
+		replayTx := &fakeCompactCoverageTx{files: files, artifacts: replayArtifacts}
+		if delta, err := insertCompactCoverageBatch(ctx, replayTx, org, gen("gen-replay"), replayArtifacts); err != nil || delta != 0 {
 			t.Fatalf("replay merge: delta=%d err=%v, want 0 nil", delta, err)
 		}
 		if len(replayTx.execCalls) != 0 {
 			t.Fatalf("64-file replay exec calls = %d, want 0 (down from 1 with 64 rows)", len(replayTx.execCalls))
 		}
 
-		partialTx := &fakeCompactCoverageTx{files: files}
-		if delta, err := mergeMultiFileCompactCoverage(ctx, partialTx, fileIDs, "gen-partial", byFilePartial); err != nil || delta != 8 {
+		partialArtifacts := artifactsForMasks(org, files, fileIDs, byFilePartial)
+		partialTx := &fakeCompactCoverageTx{files: files, artifacts: partialArtifacts}
+		if delta, err := insertCompactCoverageBatch(ctx, partialTx, org, gen("gen-partial"), partialArtifacts); err != nil || delta != 8 {
 			t.Fatalf("partial merge: delta=%d err=%v, want 8 nil", delta, err)
 		}
 		if len(partialTx.execCalls) != 1 || len(partialTx.execCalls[0].fileIDs) != 4 {
@@ -545,20 +680,24 @@ func TestCompactCoverageMultiFileSkipsUnchangedAndPreservesOrdering(t *testing.T
 func TestCompactCoverageSingleFileDistinctGuardAndReplaySkip(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	const org = "org-compact"
+	g := content.Generation{ID: "gen-1", SpaceID: "space-1"}
+	seg := content.Segmentation{ID: "segmentation-10", VersionID: "ver-10"}
 
 	t.Run("fresh_insert", func(t *testing.T) {
 		t.Parallel()
-		tx := &fakeCompactCoverageTx{
-			files: map[int64]fakeCompactFile{
-				10: {id: 10, orgID: 3, rowCount: 10, previous: nil},
-			},
+		files := map[int64]fakeCompactFile{
+			10: {id: 10, org: org, orgID: 3, rowCount: 10, previous: nil},
 		}
-		delta, err := mergeSingleFileCompactCoverage(ctx, tx, 10, "gen-1", []byte{0x05, 0x02})
+		artifacts := artifactsForMasks(org, files, []int64{10}, map[int64][]byte{10: {0x05, 0x02}})
+		tx := &fakeCompactCoverageTx{files: files, artifacts: artifacts}
+		delta, err := insertCompactCoverage(ctx, tx, org, seg, g, artifacts)
 		if err != nil || delta != 3 {
 			t.Fatalf("delta=%d err=%v, want 3 nil", delta, err)
 		}
-		if tx.singleLocks != 1 || tx.singleLoads != 1 || len(tx.execCalls) != 1 {
-			t.Fatalf("locks=%d loads=%d execs=%d, want 1/1/1", tx.singleLocks, tx.singleLoads, len(tx.execCalls))
+		if tx.batchCalls != 1 || tx.batchClosed != 1 || tx.singleLocks != 1 || tx.singleLoads != 1 || len(tx.execCalls) != 1 {
+			t.Fatalf("batches=%d/%d locks=%d loads=%d execs=%d, want 1/1/1/1/1",
+				tx.batchCalls, tx.batchClosed, tx.singleLocks, tx.singleLoads, len(tx.execCalls))
 		}
 		if !bytes.Equal(tx.execCalls[0].singleMask, []byte{0x05, 0x02}) {
 			t.Fatalf("singleMask = %x, want 0502", tx.execCalls[0].singleMask)
@@ -567,12 +706,12 @@ func TestCompactCoverageSingleFileDistinctGuardAndReplaySkip(t *testing.T) {
 
 	t.Run("partial_update", func(t *testing.T) {
 		t.Parallel()
-		tx := &fakeCompactCoverageTx{
-			files: map[int64]fakeCompactFile{
-				10: {id: 10, orgID: 3, rowCount: 10, previous: []byte{0x01, 0x00}},
-			},
+		files := map[int64]fakeCompactFile{
+			10: {id: 10, org: org, orgID: 3, rowCount: 10, previous: []byte{0x01, 0x00}},
 		}
-		delta, err := mergeSingleFileCompactCoverage(ctx, tx, 10, "gen-1", []byte{0x03, 0x02})
+		artifacts := artifactsForMasks(org, files, []int64{10}, map[int64][]byte{10: {0x03, 0x02}})
+		tx := &fakeCompactCoverageTx{files: files, artifacts: artifacts}
+		delta, err := insertCompactCoverage(ctx, tx, org, seg, g, artifacts)
 		if err != nil || delta != 2 {
 			t.Fatalf("delta=%d err=%v, want 2 nil", delta, err)
 		}
@@ -583,12 +722,12 @@ func TestCompactCoverageSingleFileDistinctGuardAndReplaySkip(t *testing.T) {
 
 	t.Run("idempotent_replay_skips_exec", func(t *testing.T) {
 		t.Parallel()
-		tx := &fakeCompactCoverageTx{
-			files: map[int64]fakeCompactFile{
-				10: {id: 10, orgID: 3, rowCount: 10, previous: []byte{0x03, 0x02}},
-			},
+		files := map[int64]fakeCompactFile{
+			10: {id: 10, org: org, orgID: 3, rowCount: 10, previous: []byte{0x03, 0x02}},
 		}
-		delta, err := mergeSingleFileCompactCoverage(ctx, tx, 10, "gen-1", []byte{0x01, 0x02})
+		artifacts := artifactsForMasks(org, files, []int64{10}, map[int64][]byte{10: {0x01, 0x02}})
+		tx := &fakeCompactCoverageTx{files: files, artifacts: artifacts}
+		delta, err := insertCompactCoverage(ctx, tx, org, seg, g, artifacts)
 		if err != nil || delta != 0 {
 			t.Fatalf("delta=%d err=%v, want 0 nil", delta, err)
 		}
@@ -599,16 +738,16 @@ func TestCompactCoverageSingleFileDistinctGuardAndReplaySkip(t *testing.T) {
 
 	t.Run("conflict_aborts_before_exec", func(t *testing.T) {
 		t.Parallel()
-		tx := &fakeCompactCoverageTx{
-			files: map[int64]fakeCompactFile{
-				10: {id: 10, orgID: 3, rowCount: 10, previous: []byte{0x01}},
-			},
+		files := map[int64]fakeCompactFile{
+			10: {id: 10, org: org, orgID: 3, rowCount: 10, previous: []byte{0x01}},
 		}
-		if _, err := mergeSingleFileCompactCoverage(ctx, tx, 10, "gen-1", []byte{0x01, 0x00}); !errors.Is(err, content.ErrConflict) {
+		artifacts := artifactsForMasks(org, files, []int64{10}, map[int64][]byte{10: {0x01, 0x00}})
+		tx := &fakeCompactCoverageTx{files: files, artifacts: artifacts}
+		if _, err := insertCompactCoverage(ctx, tx, org, seg, g, artifacts); !errors.Is(err, content.ErrConflict) {
 			t.Fatalf("err = %v, want content.ErrConflict", err)
 		}
-		if len(tx.execCalls) != 0 {
-			t.Fatalf("expected 0 exec calls on conflict, got %d", len(tx.execCalls))
+		if tx.batchClosed != 1 || len(tx.execCalls) != 0 {
+			t.Fatalf("batchClosed=%d execs=%d, want 1 and 0", tx.batchClosed, len(tx.execCalls))
 		}
 	})
 }
@@ -619,29 +758,46 @@ func TestCompactCoverageIdempotentReplayAvoidsDeadTuples(t *testing.T) {
 	defer cancel()
 	pool := MigratedAdapterPool(t, ctx)
 
-	var orgID int64
-	if err := pool.QueryRow(ctx, `INSERT INTO storage_organizations(organization) VALUES('compact-cov-replay') RETURNING id`).Scan(&orgID); err != nil {
+	const org = "compact-cov-replay"
+	const corpusID = "corpus"
+	space := content.VectorSpace{ID: "compact-cov-space", Dimensions: 4, Manifest: []byte(`{"id":"compact-cov-space","dimensions":4}`)}
+	if _, err := pool.Exec(ctx, `INSERT INTO vector_spaces(id,owner_plugin_id,manifest) VALUES($1,'plugin:example',$2) ON CONFLICT DO NOTHING`, space.ID, space.Manifest); err != nil {
 		t.Fatal(err)
 	}
-	var spaceID int
-	if err := pool.QueryRow(ctx, `INSERT INTO storage_spaces(space_id) VALUES('compact-cov-space') RETURNING id`).Scan(&spaceID); err != nil {
-		t.Fatal(err)
-	}
+	proj := ProjectionStore{Pool: pool}
+	emb := EmbeddingStore{Pool: pool}
+
+	segs := make([]content.Segmentation, 3)
+	storedArtifacts := make([][]content.Embedding, 3)
 	fileIDs := make([]int64, 3)
-	for i := range fileIDs {
-		err := pool.QueryRow(ctx, `INSERT INTO embedding_files(
- organization_id,version_id,segmentation_id,space_id,corpus_id,recipe,producer,object_key,sha256,byte_length,dimensions,row_count,presence
-) VALUES($1,$2,$3,$4,'corpus','recipe','producer',$5,sha256('file'::bytea),128,4,10,$6) RETURNING id`,
-			orgID, fmt.Sprintf("ver-%d", i), fmt.Sprintf("seg-%d", i), spaceID, fmt.Sprintf("obj-%d", i), []byte{0xff, 0x03}).Scan(&fileIDs[i])
-		if err != nil {
+	for i := range 3 {
+		vid := fmt.Sprintf("ver-%d", i)
+		seedSegmentWriteVersion(t, ctx, pool, org, corpusID, fmt.Sprintf("rec-%d", i), vid)
+		segs[i] = buildTestSegmentation(org, vid, "recipe", 10)
+		if err := proj.SaveSegmentation(ctx, org, segs[i]); err != nil {
 			t.Fatal(err)
 		}
+		f, arts := buildTestEmbeddings(org, corpusID, segs[i], space, "producer")
+		saved, err := emb.SaveEmbeddingGroup(ctx, f, space, arts, "")
+		if err != nil || !saved {
+			t.Fatalf("SaveEmbeddingGroup %d: saved=%v err=%v", i, saved, err)
+		}
+		gotFile, gotArts, err := emb.EmbeddingGroup(ctx, org, segs[i].ID, space.ID)
+		if err != nil || len(gotArts) != 10 {
+			t.Fatalf("EmbeddingGroup %d: len=%d err=%v", i, len(gotArts), err)
+		}
+		storedArtifacts[i] = gotArts
+		fileIDs[i] = gotFile.ID
 	}
-	slices.Sort(fileIDs)
+
+	var orgID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM storage_organizations WHERE organization=$1`, org).Scan(&orgID); err != nil {
+		t.Fatal(err)
+	}
 
 	const genID = "gen-replay"
+	g := content.Generation{ID: genID, SpaceID: space.ID, Spaces: []content.GenerationSpace{{ID: space.ID}}, SpacesProjected: true}
 
-	// 1. Single-file fresh insert, partial update, and idempotent replay.
 	runTx := func(fn func(tx pgx.Tx) error) {
 		t.Helper()
 		tx, err := pool.Begin(ctx)
@@ -657,22 +813,31 @@ func TestCompactCoverageIdempotentReplayAvoidsDeadTuples(t *testing.T) {
 		}
 	}
 
+	pick := func(all []content.Embedding, ords ...int) []content.Embedding {
+		out := make([]content.Embedding, len(ords))
+		for i, o := range ords {
+			out[i] = all[o]
+		}
+		return out
+	}
+
+	// 1. Single-file fresh insert (ordinals 0, 2 -> 0x05, 0x00), partial update (+ordinal 9 -> 0x05, 0x02), and replay.
 	runTx(func(tx pgx.Tx) error {
-		delta, err := mergeSingleFileCompactCoverage(ctx, tx, fileIDs[0], genID, []byte{0x05, 0x00})
+		delta, err := insertCompactCoverage(ctx, tx, org, segs[0], g, pick(storedArtifacts[0], 0, 2))
 		if err != nil || delta != 2 {
 			return fmt.Errorf("single fresh: delta=%d err=%v, want 2 nil", delta, err)
 		}
 		return nil
 	})
 	runTx(func(tx pgx.Tx) error {
-		delta, err := mergeSingleFileCompactCoverage(ctx, tx, fileIDs[0], genID, []byte{0x05, 0x02})
+		delta, err := insertCompactCoverage(ctx, tx, org, segs[0], g, pick(storedArtifacts[0], 0, 2, 9))
 		if err != nil || delta != 1 {
 			return fmt.Errorf("single update: delta=%d err=%v, want 1 nil", delta, err)
 		}
 		return nil
 	})
 	runTx(func(tx pgx.Tx) error {
-		delta, err := mergeSingleFileCompactCoverage(ctx, tx, fileIDs[0], genID, []byte{0x05, 0x02})
+		delta, err := insertCompactCoverage(ctx, tx, org, segs[0], g, pick(storedArtifacts[0], 0, 2, 9))
 		if err != nil || delta != 0 {
 			return fmt.Errorf("single replay: delta=%d err=%v, want 0 nil", delta, err)
 		}
@@ -690,23 +855,31 @@ func TestCompactCoverageIdempotentReplayAvoidsDeadTuples(t *testing.T) {
 	}
 
 	// 3. Multi-file fresh + mixed + full replay.
+	mixed := append(append(pick(storedArtifacts[0], 0, 2, 9), pick(storedArtifacts[1], 0, 1, 8)...), pick(storedArtifacts[2], 0)...)
 	runTx(func(tx pgx.Tx) error {
-		delta, err := mergeMultiFileCompactCoverage(ctx, tx, fileIDs, genID, map[int64][]byte{
-			fileIDs[0]: {0x05, 0x02}, // unchanged
-			fileIDs[1]: {0x03, 0x01}, // fresh (+3)
-			fileIDs[2]: {0x01, 0x00}, // fresh (+1)
-		})
+		delta, err := insertCompactCoverageBatch(ctx, tx, org, g, mixed)
 		if err != nil || delta != 4 {
 			return fmt.Errorf("multi mixed: delta=%d err=%v, want 4 nil", delta, err)
 		}
 		return nil
 	})
 
+	sortedIDs := slices.Clone(fileIDs)
+	slices.Sort(sortedIDs)
+	wantCovered := map[int64][]byte{
+		fileIDs[0]: {0x05, 0x02},
+		fileIDs[1]: {0x03, 0x01},
+		fileIDs[2]: {0x01, 0x00},
+	}
+	sortedMasks := make([][]byte, len(sortedIDs))
+	for i, id := range sortedIDs {
+		sortedMasks[i] = wantCovered[id]
+	}
 	tag, err = pool.Exec(ctx, upsertCompactCoverageBatchSQL,
 		[]int64{orgID, orgID, orgID},
-		fileIDs,
+		sortedIDs,
 		genID,
-		[][]byte{{0x05, 0x02}, {0x03, 0x01}, {0x01, 0x00}},
+		sortedMasks,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -715,12 +888,6 @@ func TestCompactCoverageIdempotentReplayAvoidsDeadTuples(t *testing.T) {
 		t.Fatalf("upsertCompactCoverageBatchSQL identical replay RowsAffected = %d, want 0", tag.RowsAffected())
 	}
 
-	// Verify stored bitmaps match expected merges.
-	wantCovered := map[int64][]byte{
-		fileIDs[0]: {0x05, 0x02},
-		fileIDs[1]: {0x03, 0x01},
-		fileIDs[2]: {0x01, 0x00},
-	}
 	for id, want := range wantCovered {
 		var got []byte
 		if err := pool.QueryRow(ctx, `SELECT covered FROM compact_embedding_coverage WHERE organization_id=$1 AND file_id=$2 AND generation_id=$3`, orgID, id, genID).Scan(&got); err != nil {
@@ -733,7 +900,7 @@ func TestCompactCoverageIdempotentReplayAvoidsDeadTuples(t *testing.T) {
 
 	// 4. Multi-file replay returns 0 delta and preserves stored rows.
 	runTx(func(tx pgx.Tx) error {
-		delta, err := mergeMultiFileCompactCoverage(ctx, tx, fileIDs, genID, wantCovered)
+		delta, err := insertCompactCoverageBatch(ctx, tx, org, g, mixed)
 		if err != nil || delta != 0 {
 			return fmt.Errorf("multi full replay: delta=%d err=%v, want 0 nil", delta, err)
 		}

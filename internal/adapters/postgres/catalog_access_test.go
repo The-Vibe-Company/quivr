@@ -179,17 +179,31 @@ type catalogAccessTrace struct {
 	coverage, catalog pgx.TraceQueryStartData
 }
 
+func (r *catalogAccessTrace) observe(sql string, args []any) {
+	if strings.HasPrefix(sql, "SELECT covered FROM compact_embedding_coverage") {
+		r.coverage = pgx.TraceQueryStartData{SQL: sql, Args: args}
+	}
+	if strings.HasPrefix(sql, "SELECT id,corpus_id,namespace,record_key,withdrawn") {
+		r.catalog = pgx.TraceQueryStartData{SQL: sql, Args: args}
+	}
+}
+
 func (r *catalogAccessTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	if strings.HasPrefix(d.SQL, "SELECT covered FROM compact_embedding_coverage") {
-		r.coverage = d
-	}
-	if strings.HasPrefix(d.SQL, "SELECT id,corpus_id,namespace,record_key,withdrawn") {
-		r.catalog = d
-	}
+	r.observe(d.SQL, d.Args)
 	return ctx
 }
 
 func (*catalogAccessTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (r *catalogAccessTrace) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+
+func (r *catalogAccessTrace) TraceBatchQuery(_ context.Context, _ *pgx.Conn, d pgx.TraceBatchQueryData) {
+	r.observe(d.SQL, d.Args)
+}
+
+func (*catalogAccessTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
 
 type catalogAccessPlan struct {
 	NodeType  string              `json:"Node Type"`

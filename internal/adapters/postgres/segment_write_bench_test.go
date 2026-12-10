@@ -177,17 +177,17 @@ func TestSegmentWriteUnnestSQLContracts(t *testing.T) {
 			sql:  lockCompactCoverageFilesSQL,
 			fragments: []string{
 				"FROM embedding_files",
-				"WHERE id=ANY($1::bigint[])",
+				"WHERE id=ANY($1::bigint[]) AND organization_id=(SELECT id FROM storage_organizations WHERE organization=$2)",
 				"ORDER BY id",
 				"FOR UPDATE",
 			},
 		},
 		{
-			name: "loadCompactCoverageBatchSQL",
-			sql:  loadCompactCoverageBatchSQL,
+			name: "loadCompactCoverageByFilesSQL",
+			sql:  loadCompactCoverageByFilesSQL,
 			fragments: []string{
-				"FROM unnest($1::bigint[],$2::bigint[]) AS req(organization_id,file_id)",
-				"JOIN compact_embedding_coverage c ON c.organization_id=req.organization_id AND c.file_id=req.file_id AND c.generation_id=$3",
+				"FROM unnest($1::bigint[]) AS req(file_id)",
+				"JOIN compact_embedding_coverage c ON c.organization_id=(SELECT id FROM storage_organizations WHERE organization=$3) AND c.file_id=req.file_id AND c.generation_id=$2",
 			},
 		},
 		{
@@ -632,6 +632,9 @@ func TestSaveSegmentationAndEmbeddingsStatementBounds(t *testing.T) {
 	}
 	if covDataStmts > 4 {
 		t.Fatalf("insertCompactCoverage(N=%d) executed %d data statements, want <= 4", n, covDataStmts)
+	}
+	if covTrips > 2 {
+		t.Fatalf("insertCompactCoverage(N=%d) took %d round trips, want <= 2", n, covTrips)
 	}
 
 	// Replay coverage returns 0 new bits; missing row returns pgx.ErrNoRows;

@@ -44,34 +44,31 @@ var validateCompactCoverageBatchSQL = compactCoverageValidationSQL(
 	`JOIN embedding_files f ON f.id=e.file_id AND f.version_id=req.version_id AND f.segmentation_id=req.segmentation_id`,
 )
 
+// Scope embedding_files FOR UPDATE locks to the caller's organization so an
+// invalid or forged file_id can never transiently lock another tenant's row
+// during the pipelined batch.
 const lockCompactCoverageFilesSQL = `SELECT id,organization_id,row_count
 FROM embedding_files
-WHERE id=ANY($1::bigint[])
+WHERE id=ANY($1::bigint[]) AND organization_id=(SELECT id FROM storage_organizations WHERE organization=$2)
 ORDER BY id
 FOR UPDATE`
 
 const lockCompactCoverageSingleSQL = `SELECT organization_id,row_count
 FROM embedding_files
-WHERE id=$1
+WHERE id=$1 AND organization_id=(SELECT id FROM storage_organizations WHERE organization=$2)
 FOR UPDATE`
 
-const loadCompactCoverageBatchSQL = `SELECT c.file_id,c.covered
-FROM unnest($1::bigint[],$2::bigint[]) AS req(organization_id,file_id)
-JOIN compact_embedding_coverage c ON c.organization_id=req.organization_id AND c.file_id=req.file_id AND c.generation_id=$3`
-
-// loadCompactCoverageByFilesSQL and loadCompactCoverageSingleByFileSQL join
-// embedding_files by PK so they can be pipelined immediately after the
-// FOR UPDATE lock statement in the same pgx.Batch while still taking a fresh
-// READ COMMITTED snapshot after the file locks are granted.
+// loadCompactCoverageByFilesSQL and loadCompactCoverageSingleByFileSQL resolve
+// organization_id via the unique storage_organizations index so they can be
+// pipelined immediately after the FOR UPDATE lock statement in the same
+// pgx.Batch while taking a fresh READ COMMITTED snapshot and seeking the full
+// compact_embedding_coverage primary key.
 const loadCompactCoverageByFilesSQL = `SELECT c.file_id,c.covered
-FROM embedding_files f
-JOIN compact_embedding_coverage c ON c.organization_id=f.organization_id AND c.file_id=f.id AND c.generation_id=$2
-WHERE f.id=ANY($1::bigint[])`
+FROM unnest($1::bigint[]) AS req(file_id)
+JOIN compact_embedding_coverage c ON c.organization_id=(SELECT id FROM storage_organizations WHERE organization=$3) AND c.file_id=req.file_id AND c.generation_id=$2`
 
-const loadCompactCoverageSingleByFileSQL = `SELECT c.covered
-FROM embedding_files f
-JOIN compact_embedding_coverage c ON c.organization_id=f.organization_id AND c.file_id=f.id AND c.generation_id=$2
-WHERE f.id=$1`
+const loadCompactCoverageSingleByFileSQL = `SELECT covered FROM compact_embedding_coverage
+WHERE organization_id=(SELECT id FROM storage_organizations WHERE organization=$3) AND file_id=$1 AND generation_id=$2`
 
 const upsertCompactCoverageBatchSQL = `INSERT INTO compact_embedding_coverage(organization_id,file_id,generation_id,covered)
 SELECT x.organization_id,x.file_id,$3,x.covered
@@ -232,11 +229,11 @@ func stageCompactCoverageArtifacts(ctx context.Context, tx pgx.Tx, org string, s
 	singleFile := len(batch.SortedFileIDs) == 1
 	if singleFile {
 		fileID := batch.SortedFileIDs[0]
-		pgBatch.Queue(lockCompactCoverageSingleSQL, fileID)
-		pgBatch.Queue(loadCompactCoverageSingleByFileSQL, fileID, g.ID)
+		pgBatch.Queue(lockCompactCoverageSingleSQL, fileID, org)
+		pgBatch.Queue(loadCompactCoverageSingleByFileSQL, fileID, g.ID, org)
 	} else {
-		pgBatch.Queue(lockCompactCoverageFilesSQL, batch.SortedFileIDs)
-		pgBatch.Queue(loadCompactCoverageByFilesSQL, batch.SortedFileIDs, g.ID)
+		pgBatch.Queue(lockCompactCoverageFilesSQL, batch.SortedFileIDs, org)
+		pgBatch.Queue(loadCompactCoverageByFilesSQL, batch.SortedFileIDs, g.ID, org)
 	}
 
 	results := tx.SendBatch(ctx, pgBatch)
@@ -391,121 +388,6 @@ func stageCompactCoverageArtifacts(ctx context.Context, tx pgx.Tx, org string, s
 		masks:        mergedMasks,
 		generationID: g.ID,
 	}, nil
-}
-
-func mergeSingleFileCompactCoverage(ctx context.Context, tx pgx.Tx, fileID int64, generationID string, mask []byte) (int64, error) {
-	// Serialize per-file bitmap updates before reading the old mask, so
-	// counter deltas also remain correct under concurrent backfills.
-	var rows int
-	var organizationID int64
-	if err := tx.QueryRow(ctx, `SELECT organization_id,row_count FROM embedding_files WHERE id=$1 FOR UPDATE`, fileID).Scan(&organizationID, &rows); err != nil {
-		return 0, err
-	}
-	if len(mask) != (rows+7)/8 {
-		return 0, content.ErrInvalid
-	}
-	var previous []byte
-	err := tx.QueryRow(ctx, `SELECT covered FROM compact_embedding_coverage WHERE organization_id=$1 AND file_id=$2 AND generation_id=$3`, organizationID, fileID, generationID).Scan(&previous)
-	if err != nil && err != pgx.ErrNoRows {
-		return 0, err
-	}
-	merged, inserted, err := mergeCoverageBitmap(mask, previous, rows)
-	if err != nil {
-		return 0, err
-	}
-	if inserted == 0 && len(previous) > 0 {
-		return 0, nil
-	}
-	_, err = tx.Exec(ctx, upsertCompactCoverageSingleSQL, fileID, generationID, merged)
-	if err != nil {
-		return 0, err
-	}
-	return inserted, nil
-}
-
-func mergeMultiFileCompactCoverage(ctx context.Context, tx pgx.Tx, fileIDs []int64, generationID string, byFile map[int64][]byte) (int64, error) {
-	// Lock every touched embedding_files row in ascending ID order before
-	// reading compact_embedding_coverage in a fresh READ COMMITTED snapshot.
-	lockRows, err := tx.Query(ctx, lockCompactCoverageFilesSQL, fileIDs)
-	if err != nil {
-		return 0, err
-	}
-	orgIDs := make([]int64, 0, len(fileIDs))
-	rowCounts := make([]int, 0, len(fileIDs))
-	idx := 0
-	for lockRows.Next() {
-		var id, organizationID int64
-		var rows int
-		if err = lockRows.Scan(&id, &organizationID, &rows); err != nil {
-			lockRows.Close()
-			return 0, err
-		}
-		if idx >= len(fileIDs) || id != fileIDs[idx] {
-			lockRows.Close()
-			return 0, pgx.ErrNoRows
-		}
-		if len(byFile[id]) != (rows+7)/8 {
-			lockRows.Close()
-			return 0, content.ErrInvalid
-		}
-		orgIDs = append(orgIDs, organizationID)
-		rowCounts = append(rowCounts, rows)
-		idx++
-	}
-	if err = lockRows.Err(); err != nil {
-		lockRows.Close()
-		return 0, err
-	}
-	lockRows.Close()
-	if idx != len(fileIDs) {
-		return 0, pgx.ErrNoRows
-	}
-
-	covRows, err := tx.Query(ctx, loadCompactCoverageBatchSQL, orgIDs, fileIDs, generationID)
-	if err != nil {
-		return 0, err
-	}
-	prevByFile := make(map[int64][]byte, len(fileIDs))
-	for covRows.Next() {
-		var fileID int64
-		var covered []byte
-		if err = covRows.Scan(&fileID, &covered); err != nil {
-			covRows.Close()
-			return 0, err
-		}
-		prevByFile[fileID] = covered
-	}
-	if err = covRows.Err(); err != nil {
-		covRows.Close()
-		return 0, err
-	}
-	covRows.Close()
-
-	var inserted int64
-	upsertOrgIDs := make([]int64, 0, len(fileIDs))
-	upsertFileIDs := make([]int64, 0, len(fileIDs))
-	mergedMasks := make([][]byte, 0, len(fileIDs))
-	for i, fileID := range fileIDs {
-		prev := prevByFile[fileID]
-		merged, delta, err := mergeCoverageBitmap(byFile[fileID], prev, rowCounts[i])
-		if err != nil {
-			return 0, err
-		}
-		inserted += delta
-		if delta == 0 && len(prev) > 0 {
-			continue
-		}
-		upsertOrgIDs = append(upsertOrgIDs, orgIDs[i])
-		upsertFileIDs = append(upsertFileIDs, fileID)
-		mergedMasks = append(mergedMasks, merged)
-	}
-	if len(upsertFileIDs) == 0 {
-		return inserted, nil
-	}
-	if _, err = tx.Exec(ctx, upsertCompactCoverageBatchSQL, upsertOrgIDs, upsertFileIDs, generationID, mergedMasks); err != nil {
-		return 0, err
-	}
-	return inserted, nil
 }
 
 func mergeCoverageBitmap(mask, previous []byte, rows int) ([]byte, int64, error) {

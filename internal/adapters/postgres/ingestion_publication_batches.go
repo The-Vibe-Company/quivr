@@ -241,8 +241,19 @@ type pipelinedPoolTx struct {
 	savepoint int
 }
 
+type closedTxRow struct{ err error }
+
+func (r closedTxRow) Scan(...any) error { return r.err }
+
+type closedTxBatchResults struct{ err error }
+
+func (r closedTxBatchResults) Exec() (pgconn.CommandTag, error) { return pgconn.CommandTag{}, r.err }
+func (r closedTxBatchResults) Query() (pgx.Rows, error)         { return nil, r.err }
+func (r closedTxBatchResults) QueryRow() pgx.Row                { return closedTxRow{err: r.err} }
+func (r closedTxBatchResults) Close() error                     { return r.err }
+
 func (t *pipelinedPoolTx) release(ctx context.Context) {
-	if !t.closed && t.conn.Conn().PgConn().TxStatus() != 'I' {
+	if !t.conn.Conn().IsClosed() && t.conn.Conn().PgConn().TxStatus() != 'I' {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		_, _ = t.conn.Exec(cleanup, "rollback")
@@ -282,7 +293,7 @@ func (t *pipelinedPoolTx) Rollback(ctx context.Context) error {
 		return pgx.ErrTxClosed
 	}
 	t.closed = true
-	if t.conn.Conn().PgConn().TxStatus() == 'I' {
+	if t.conn.Conn().IsClosed() || t.conn.Conn().PgConn().TxStatus() == 'I' {
 		return nil
 	}
 	_, err := t.conn.Exec(ctx, "rollback")
@@ -290,10 +301,16 @@ func (t *pipelinedPoolTx) Rollback(ctx context.Context) error {
 }
 
 func (t *pipelinedPoolTx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {
+	if t.closed {
+		return 0, pgx.ErrTxClosed
+	}
 	return t.conn.CopyFrom(ctx, tableName, columnNames, rowSrc)
 }
 
 func (t *pipelinedPoolTx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if t.closed {
+		return closedTxBatchResults{err: pgx.ErrTxClosed}
+	}
 	return t.conn.SendBatch(ctx, b)
 }
 
@@ -302,18 +319,30 @@ func (t *pipelinedPoolTx) LargeObjects() pgx.LargeObjects {
 }
 
 func (t *pipelinedPoolTx) Prepare(ctx context.Context, name, sql string) (*pgconn.StatementDescription, error) {
+	if t.closed {
+		return nil, pgx.ErrTxClosed
+	}
 	return t.conn.Conn().Prepare(ctx, name, sql)
 }
 
 func (t *pipelinedPoolTx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	if t.closed {
+		return pgconn.CommandTag{}, pgx.ErrTxClosed
+	}
 	return t.conn.Exec(ctx, sql, arguments...)
 }
 
 func (t *pipelinedPoolTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if t.closed {
+		return nil, pgx.ErrTxClosed
+	}
 	return t.conn.Query(ctx, sql, args...)
 }
 
 func (t *pipelinedPoolTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if t.closed {
+		return closedTxRow{err: pgx.ErrTxClosed}
+	}
 	return t.conn.QueryRow(ctx, sql, args...)
 }
 
@@ -327,15 +356,19 @@ type pipelinedSavepointTx struct {
 	closed bool
 }
 
+func (s *pipelinedSavepointTx) isClosed() bool {
+	return s.closed || s.parent == nil || s.parent.closed
+}
+
 func (s *pipelinedSavepointTx) Begin(ctx context.Context) (pgx.Tx, error) {
-	if s.closed {
+	if s.isClosed() {
 		return nil, pgx.ErrTxClosed
 	}
 	return s.parent.Begin(ctx)
 }
 
 func (s *pipelinedSavepointTx) Commit(ctx context.Context) error {
-	if s.closed {
+	if s.isClosed() {
 		return pgx.ErrTxClosed
 	}
 	s.closed = true
@@ -344,19 +377,27 @@ func (s *pipelinedSavepointTx) Commit(ctx context.Context) error {
 }
 
 func (s *pipelinedSavepointTx) Rollback(ctx context.Context) error {
-	if s.closed {
+	if s.isClosed() {
 		return pgx.ErrTxClosed
 	}
 	s.closed = true
-	_, err := s.parent.conn.Exec(ctx, "rollback to savepoint "+s.name)
-	return err
+	batch := &pgx.Batch{}
+	batch.Queue("rollback to savepoint " + s.name)
+	batch.Queue("release savepoint " + s.name)
+	return s.parent.conn.SendBatch(ctx, batch).Close()
 }
 
 func (s *pipelinedSavepointTx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {
+	if s.isClosed() {
+		return 0, pgx.ErrTxClosed
+	}
 	return s.parent.CopyFrom(ctx, tableName, columnNames, rowSrc)
 }
 
 func (s *pipelinedSavepointTx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if s.isClosed() {
+		return closedTxBatchResults{err: pgx.ErrTxClosed}
+	}
 	return s.parent.SendBatch(ctx, b)
 }
 
@@ -365,18 +406,30 @@ func (s *pipelinedSavepointTx) LargeObjects() pgx.LargeObjects {
 }
 
 func (s *pipelinedSavepointTx) Prepare(ctx context.Context, name, sql string) (*pgconn.StatementDescription, error) {
+	if s.isClosed() {
+		return nil, pgx.ErrTxClosed
+	}
 	return s.parent.Prepare(ctx, name, sql)
 }
 
 func (s *pipelinedSavepointTx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	if s.isClosed() {
+		return pgconn.CommandTag{}, pgx.ErrTxClosed
+	}
 	return s.parent.Exec(ctx, sql, arguments...)
 }
 
 func (s *pipelinedSavepointTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if s.isClosed() {
+		return nil, pgx.ErrTxClosed
+	}
 	return s.parent.Query(ctx, sql, args...)
 }
 
 func (s *pipelinedSavepointTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if s.isClosed() {
+		return closedTxRow{err: pgx.ErrTxClosed}
+	}
 	return s.parent.QueryRow(ctx, sql, args...)
 }
 
