@@ -95,6 +95,22 @@ func TestMCPEndpointHostAndOriginBoundary(t *testing.T) {
 		host, origin, fetchSite string
 		want                    int
 	}
+	ipv6Proxy := []probe{
+		{"[2001:db8::1]", "", "", 200},
+		{"[2001:db8::1]:443", "", "", 200},
+		{"[2001:DB8::1]", "", "", 200},
+		{"[2001:db8::1]", "https://[2001:db8::1]", "", 200},
+		{"[2001:db8::1]", "https://[2001:db8::1]:443", "", 200},
+		{"[2001:db8::1]:443", "https://[2001:db8::1]", "", 200},
+		{"[2001:db8::1]:443", "https://[2001:db8::1]:443", "", 200},
+		{"[2001:db8::1]", "http://[2001:db8::1]", "", 403},
+		{"[2001:db8::1]", "https://[2001:db8::1]:8443", "", 403},
+		{"[2001:db8::1]", "https://[2001:db8::2]", "", 403},
+		{"[2001:db8::1]:8443", "", "", 403},
+		{"[2001:db8::2]", "", "", 403},
+		{"2001:db8::1", "", "", 403},
+		{"[2001:db8::1]:", "", "", 403},
+	}
 	for _, deployment := range []struct {
 		name    string
 		options []httpapi.Option
@@ -110,6 +126,16 @@ func TestMCPEndpointHostAndOriginBoundary(t *testing.T) {
 			{"", "{self-tls}", "", 403},
 			{"", "{self}/", "", 403},
 			{"", "null", "", 403},
+			// A loopback IPv6 literal, with and without the default port.
+			{"[::1]:8080", "", "", 200},
+			{"[::1]:8080", "http://[::1]:8080", "", 200},
+			{"[::1]:8080", "https://[::1]:8080", "", 403},
+			{"[::1]:8080", "http://[::1]:9090", "", 403},
+			{"[::1]", "http://[::1]", "", 200},
+			{"[::1]", "http://[::1]:80", "", 200},
+			{"[::1]:80", "http://[::1]", "", 200},
+			{"[::1]", "https://[::1]", "", 403},
+			{"[::1]", "http://[::1]:8080", "", 403},
 			{"", "", "same-origin", 200},
 			{"", "", "none", 200},
 			{"", "", "same-site", 403},
@@ -130,6 +156,10 @@ func TestMCPEndpointHostAndOriginBoundary(t *testing.T) {
 			{"quivr.example.test", "https://evil.example.test", "", 403},
 			{"quivr.example.test", "", "cross-site", 403},
 		}},
+		// The same public IPv6 origin written with and without its default port
+		// is one origin: Host selection and Origin matching agree on it.
+		{"same-host proxy, IPv6 public URL with its port", []httpapi.Option{httpapi.WithMCP("https://[2001:db8::1]:443"), loopbackProxies}, ipv6Proxy},
+		{"same-host proxy, IPv6 public URL without a port", []httpapi.Option{httpapi.WithMCP("https://[2001:DB8::1]"), loopbackProxies}, ipv6Proxy},
 		{"public URL but an untrusted peer", []httpapi.Option{httpapi.WithMCP(public), httpapi.WithTrustedPushProxies([]string{"10.0.0.0/8"})}, []probe{
 			{"quivr.example.test", "", "", 403},
 			{"", "", "", 200},

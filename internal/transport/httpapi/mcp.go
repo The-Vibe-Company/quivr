@@ -112,17 +112,29 @@ func (a *API) newMCP() (*mcpEndpoint, error) {
 	return e, nil
 }
 
-// canonicalHost lowercases host and drops the port the scheme implies.
-func canonicalHost(host, scheme string) string {
-	host = strings.ToLower(host)
-	name, port, err := net.SplitHostPort(host)
-	if err != nil {
-		return host
+// canonicalHost writes an authority (a Host header or the host of a URL) in one
+// form, so that two spellings of one origin are equal: lower case, an IPv6
+// literal always in brackets, and a port only when it is not the default of the
+// scheme. A malformed authority (an IPv6 literal without brackets, or a colon
+// with no port) is returned as written, which no well-formed one equals.
+func canonicalHost(authority, scheme string) string {
+	authority = strings.ToLower(authority)
+	host, port, err := net.SplitHostPort(authority)
+	if err != nil || port == "" {
+		// No port, or malformed: as written. A bracketed literal or a name stays
+		// as it is; an IPv6 literal without brackets matches nothing well formed.
+		return authority
 	}
 	if port == map[string]string{"http": "80", "https": "443"}[scheme] {
-		return name
+		port = ""
 	}
-	return host
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port == "" {
+		return host
+	}
+	return host + ":" + port
 }
 
 // mcpRoute picks the SDK handler for r and the origin a browser page must have
