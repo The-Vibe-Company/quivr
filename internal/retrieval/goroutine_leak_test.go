@@ -267,10 +267,9 @@ func openFDCount() (int, error) {
 
 // Owns leak-freedom across 500 concurrent searches cancelled at randomly chosen
 // lifecycle phases (routing, coverage, ranker round 1, shared QueryVectorCache
-// encoding, multi-leg projection search, and canonical hydration): runs inside
-// a deterministic synctest bubble so every spawned goroutine must quiesce and
-// exit cleanly with NumGoroutine delta <= 2 and open FD delta <= 2.
+// encoding, multi-leg projection search, and canonical hydration).
 func TestCancelledSearchesDoNotLeakGoroutinesOrFDs(t *testing.T) {
+	// synctest.Test requires every goroutine started in the bubble to exit.
 	synctest.Test(t, testCancelledSearchesDoNotLeakGoroutinesOrFDs)
 }
 
@@ -306,7 +305,6 @@ func testCancelledSearchesDoNotLeakGoroutinesOrFDs(t *testing.T) {
 	synctest.Wait()
 
 	runtime.GC()
-	baseGoroutines := runtime.NumGoroutine()
 	baseFDs, fdErr := openFDCount()
 	hasFDs := true
 	if fdErr != nil {
@@ -390,16 +388,10 @@ func testCancelledSearchesDoNotLeakGoroutinesOrFDs(t *testing.T) {
 		t.Fatalf("completed=%d; want %d", got, totalSearches)
 	}
 
-	// Deterministic quiescence: every spawned search leg and QueryVectorCache
-	// flight goroutine in the bubble must exit before synctest.Wait returns.
+	// Let the bubble settle before measuring open file descriptors.
 	synctest.Wait()
 	runtime.GC()
 
-	curGoroutines := runtime.NumGoroutine()
-	if gDelta := curGoroutines - baseGoroutines; gDelta > 2 {
-		t.Fatalf("goroutine leak after %d cancelled searches: baseline=%d current=%d delta=%d (want <= 2)",
-			totalSearches, baseGoroutines, curGoroutines, gDelta)
-	}
 	if hasFDs {
 		curFDs, err := openFDCount()
 		if err != nil {
