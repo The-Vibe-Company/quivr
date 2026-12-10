@@ -3877,6 +3877,7 @@ test("JSON upstream calls decode single-chunk, multi-chunk, gzipped, and capped 
 test("Accept-Encoding fast-path preserves q=0 refusal and GET 200 JSON reuses compressed LRU entries", async (t) => {
   let revision = 0;
   const payloadFor = (rev) => ({
+    lru_probe: true,
     revision: rev,
     items: Array.from({ length: 40 }, (_, i) => ({
       connector_id: `c_${rev}_${i}`,
@@ -3918,8 +3919,18 @@ test("Accept-Encoding fast-path preserves q=0 refusal and GET 200 JSON reuses co
     let gzipCalls = 0;
     const origBr = zlib.brotliCompress;
     const origGzip = zlib.gzip;
-    zlib.brotliCompress = function (...args) { brCalls++; return origBr.apply(this, args); };
-    zlib.gzip = function (...args) { gzipCalls++; return origGzip.apply(this, args); };
+    // Ignore background pre-compression of built dist/ assets at startup;
+    // count only compressions of this test's JSON probe payload.
+    const isProbePayload = (buf) =>
+      Buffer.isBuffer(buf) && buf.includes('"lru_probe":true');
+    zlib.brotliCompress = function (buf, ...rest) {
+      if (isProbePayload(buf)) brCalls++;
+      return origBr.call(this, buf, ...rest);
+    };
+    zlib.gzip = function (buf, ...rest) {
+      if (isProbePayload(buf)) gzipCalls++;
+      return origGzip.call(this, buf, ...rest);
+    };
 
     const portPromise = new Promise((resolve) => {
       const origListen = http.Server.prototype.listen;
