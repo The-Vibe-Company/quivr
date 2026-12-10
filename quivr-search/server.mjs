@@ -222,6 +222,7 @@ const explorer = createExplorer({
   demo: corpora.demo,
   history,
   records: recordReads,
+  profiles: () => profiles("/v0/search/profiles"),
   facetAccuracy: process.env.QUIVR_DEMO_FACET_ACCURACY,
 });
 const images = createImages({
@@ -1797,6 +1798,79 @@ async function handle(req, res) {
         await send(res, 200, await explorer.corpora({ fresh, waitForCounts }), {
           Vary: "Accept-Encoding, Cookie",
         });
+        return;
+      }
+      if (path === "/demo/explore/stream" && req.method === "GET") {
+        // Progressive two-stage SSE search: abort both upstream stages immediately if the client leaves.
+        const left = new AbortController();
+        const onClose = () => {
+          if (!res.writableEnded) left.abort();
+        };
+        res.on("close", onClose);
+        if (res.destroyed || req.socket?.destroyed) left.abort();
+        const writeEvent = (event, data) => {
+          if (left.signal.aborted || res.destroyed || res.writableEnded) return;
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+        let keepalive;
+        try {
+          await explorer.stream(url.searchParams, {
+            signal: left.signal,
+            onStart() {
+              if (left.signal.aborted || res.destroyed || res.writableEnded) return;
+              res.writeHead(200, {
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+              });
+              res.flushHeaders?.();
+              keepalive = setInterval(() => {
+                if (!left.signal.aborted && !res.destroyed && !res.writableEnded) {
+                  res.write(": keepalive\n\n");
+                }
+              }, 15_000);
+              keepalive.unref?.();
+            },
+            onEvent(event, data) {
+              if (left.signal.aborted || res.destroyed || res.writableEnded) return;
+              if (event === "fast" || event === "deep") {
+                seedRecordCorpora(data.items, left.signal);
+                const timing = data.timing && Object.keys(data.timing).length
+                  ? Object.entries(data.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
+                  : "";
+                if (timing) searchPhases.record(timing);
+              }
+              writeEvent(event, data);
+            },
+          });
+          if (res.headersSent && !res.writableEnded && !res.destroyed) res.end();
+        } catch (error) {
+          if (left.signal.aborted || res.destroyed) return;
+          if (res.headersSent) {
+            if (!res.writableEnded) {
+              const status = error.status || 503;
+              writeEvent("error", {
+                status,
+                code:
+                  error.status && error.code
+                    ? error.code
+                    : status === 503
+                      ? "demo_unavailable"
+                      : "demo_request_failed",
+                message: error.status
+                  ? error.message
+                  : "Le moteur est momentanément indisponible. Réessayez.",
+                retryable: status === 503,
+              });
+              res.end();
+            }
+            return;
+          }
+          throw error;
+        } finally {
+          if (keepalive) clearInterval(keepalive);
+          res.off("close", onClose);
+        }
         return;
       }
       if (path === "/demo/explore" && req.method === "GET") {

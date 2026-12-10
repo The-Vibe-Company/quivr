@@ -3322,3 +3322,273 @@ test("Explorer search() coalesces concurrent queries with abort isolation, cache
   await explorer.page(new URLSearchParams({ q: "lru_1" }));
   assert.equal(searchCalls.length, MAX_SEARCH_CACHE + 2, "least recently used search entry must be evicted");
 });
+
+test("Explorer stream() runs progressive fast+deep concurrently, reuses fast hydration, handles deep-first/failures, and cancels both on abort", async () => {
+  const PROFILES_DEFAULT_DEEP = [
+    { name: "deep", aliases: ["deep", "default"], provider: { kind: "plugin", plugin_id: "rerank" } },
+    { name: "default", aliases: ["fast"], provider: { kind: "engine" } },
+  ];
+  const PROFILES_SINGLE = [{ name: "default", provider: { kind: "engine" } }];
+  let currentProfiles = PROFILES_DEFAULT_DEEP;
+
+  const versions = {
+    rec_a: {
+      record_id: "rec_a",
+      version_id: "ver_a",
+      accepted_at: "2026-06-01T10:00:00Z",
+      manifest: { parts: [{ key: "title", role: "title", content: { kind: "text", text: "Alpha dispatch" } }] },
+      extensions: { "quivr.metadata": { data: { published_at: "2026-06-01T10:00:00Z", source_type: "news_item" } } },
+    },
+    rec_b: {
+      record_id: "rec_b",
+      version_id: "ver_b",
+      accepted_at: "2026-06-01T11:00:00Z",
+      manifest: { parts: [{ key: "title", role: "title", content: { kind: "text", text: "Beta dispatch" } }] },
+      extensions: { "quivr.metadata": { data: { published_at: "2026-06-01T11:00:00Z", source_type: "news_item" } } },
+    },
+    rec_c: {
+      record_id: "rec_c",
+      version_id: "ver_c",
+      accepted_at: "2026-06-01T12:00:00Z",
+      manifest: { parts: [{ key: "title", role: "title", content: { kind: "text", text: "Gamma dispatch" } }] },
+      extensions: { "quivr.metadata": { data: { published_at: "2026-06-01T12:00:00Z", source_type: "news_item" } } },
+    },
+  };
+
+  let searchHandler;
+  const lookupCalls = [];
+  const explorer = createExplorer({
+    upstream: async (path, method, body, _timeout, signal) => {
+      if (path === "/v0/search") return searchHandler(body, signal);
+      if (path === "/v0/records/lookup") {
+        lookupCalls.push(body.items.map((x) => ({ record_id: x.record_id, version_id: x.version_id })));
+        return {
+          status: 200,
+          data: {
+            items: body.items.map((entry) => ({
+              record: { record_id: entry.record_id, source: { corpus_id: "c1", namespace: "wire", record_key: entry.record_id }, withdrawn: false },
+              ...(entry.version_id ? { version: versions[entry.record_id] } : {}),
+            })),
+          },
+        };
+      }
+      return { status: 200, data: { name: "Archive", effective_retrieval: { fields: [] } } };
+    },
+    profiles: async () => ({ status: 200, data: { items: currentProfiles } }),
+    picked: async (params) => {
+      const c = params.get("corpora");
+      if (c === "forbidden") throw Object.assign(new Error("Corpus non autorisé."), { status: 403 });
+      return ["c1"];
+    },
+    readable: async () => ["c1"],
+    demo: () => "c1",
+    history: createHistory(),
+  });
+
+  // 1. Pre-stream validation rejects BEFORE onStart is invoked.
+  let started = false;
+  await assert.rejects(
+    explorer.stream(new URLSearchParams({ corpora: "forbidden", q: "test" }), {
+      onStart: () => { started = true; },
+    }),
+    (err) => err.status === 403,
+  );
+  assert.equal(started, false, "403 corpus check must reject before onStart");
+
+  await assert.rejects(
+    explorer.stream(new URLSearchParams({ q: "test", limit: "999" }), {
+      onStart: () => { started = true; },
+    }),
+    (err) => err.status === 422,
+  );
+  assert.equal(started, false, "422 limit check must reject before onStart");
+
+  // 2. Progressive two-stage when default aliases deep (omitted profile):
+  //    fast emits immediately while deep is gated; deep reuses hydrated versions/sources from fast.
+  const deepGate = Promise.withResolvers();
+  const deepStarted = Promise.withResolvers();
+  const fastEmitted = Promise.withResolvers();
+  const seenProfiles = [];
+  searchHandler = async (body) => {
+    seenProfiles.push(body.profile ?? null);
+    if (body.profile === "fast") {
+      return {
+        status: 200,
+        serverTiming: "routing;dur=2, encode;dur=10, fuse;dur=4",
+        data: {
+          items: [
+            { record_id: "rec_a", version_id: "ver_a", rank: 1, score: 0.9 },
+            { record_id: "rec_b", version_id: "ver_b", rank: 2, score: 0.7 },
+          ],
+        },
+      };
+    }
+    deepStarted.resolve();
+    await deepGate.promise;
+    return {
+      status: 200,
+      serverTiming: "routing;dur=2, rerank;dur=420",
+      data: {
+        items: [
+          { record_id: "rec_b", version_id: "ver_b", rank: 1, score: 0.98 },
+          { record_id: "rec_c", version_id: "ver_c", rank: 2, score: 0.85 },
+          { record_id: "rec_a", version_id: "ver_a", rank: 3, score: 0.65 },
+        ],
+      },
+    };
+  };
+
+  const events = [];
+  const streamPromise = explorer.stream(new URLSearchParams({ q: "port", modality: "text" }), {
+    onStart: () => { started = true; },
+    onEvent: (event, data) => {
+      events.push({ event, data });
+      if (event === "fast") fastEmitted.resolve();
+    },
+  });
+
+  // Both fast and deep started concurrently; fast arrives BEFORE deepGate is released.
+  await Promise.all([deepStarted.promise, fastEmitted.promise]);
+  assert.equal(started, true);
+  assert.deepEqual(events.map((e) => e.event), ["fast"]);
+  assert.deepEqual(events[0].data.items.map((i) => i.record_id), ["rec_a", "rec_b"]);
+  assert.deepEqual({ ...events[0].data.timing }, { routing: 2, encode: 10, fuse: 4 });
+
+  // Release deep: only rec_c needs lookup because rec_a and rec_b were hydrated by fast!
+  deepGate.resolve();
+  await streamPromise;
+  assert.deepEqual(seenProfiles.sort(), ["deep", "fast"]);
+  assert.deepEqual(events.map((e) => e.event), ["fast", "deep", "done"]);
+  assert.deepEqual(events[1].data.items.map((i) => i.record_id), ["rec_b", "rec_c", "rec_a"]);
+  assert.deepEqual({ ...events[1].data.timing }, { routing: 2, rerank: 420 });
+  assert.deepEqual(events[2].data, { stage: "deep" });
+  assert.equal(lookupCalls.length, 2);
+  assert.deepEqual(lookupCalls[0], [
+    { record_id: "rec_a", version_id: "ver_a" },
+    { record_id: "rec_b", version_id: "ver_b" },
+  ]);
+  assert.deepEqual(
+    lookupCalls[1],
+    [{ record_id: "rec_c", version_id: "ver_c" }],
+    "deep pass must reuse cached versions and record sources hydrated by fast",
+  );
+
+  // 3. Warm deep cache hit emits deep+done directly without firing another fast search.
+  seenProfiles.length = 0;
+  const cachedEvents = [];
+  await explorer.stream(new URLSearchParams({ q: "port", modality: "text" }), {
+    onEvent: (event, data) => cachedEvents.push({ event, data }),
+  });
+  assert.deepEqual(seenProfiles, []);
+  assert.deepEqual(cachedEvents.map((e) => e.event), ["deep", "done"]);
+  assert.deepEqual(cachedEvents[0].data.items.map((i) => i.record_id), ["rec_b", "rec_c", "rec_a"]);
+
+  // 4. Deep finishes BEFORE fast: fast is aborted immediately and NEVER emitted after deep.
+  let fastAborted = false;
+  const fastHold = Promise.withResolvers();
+  searchHandler = async (body, signal) => {
+    if (body.profile === "fast") {
+      signal.addEventListener("abort", () => {
+        fastAborted = true;
+        fastHold.resolve();
+      }, { once: true });
+      await fastHold.promise;
+      signal.throwIfAborted();
+      return { status: 200, data: { items: [{ record_id: "rec_a", version_id: "ver_a", rank: 1 }] } };
+    }
+    return { status: 200, data: { items: [{ record_id: "rec_b", version_id: "ver_b", rank: 1 }] } };
+  };
+  const deepFirstEvents = [];
+  await explorer.stream(new URLSearchParams({ q: "deep-beats-fast", profile: "deep" }), {
+    onEvent: (event, data) => deepFirstEvents.push({ event, data }),
+  });
+  assert.equal(fastAborted, true, "fast must be aborted once deep finishes first");
+  assert.deepEqual(deepFirstEvents.map((e) => e.event), ["deep", "done"]);
+  assert.deepEqual(deepFirstEvents[0].data.items.map((i) => i.record_id), ["rec_b"]);
+
+  // 5. Deep fails after fast succeeded: keep fast results and emit done cleanly (NO error event).
+  searchHandler = async (body) => {
+    if (body.profile === "fast") {
+      return { status: 200, data: { items: [{ record_id: "rec_a", version_id: "ver_a", rank: 1 }] } };
+    }
+    return { status: 503, data: { code: "dependency_unavailable" } };
+  };
+  const degradedEvents = [];
+  await explorer.stream(new URLSearchParams({ q: "deep-fails", profile: "deep" }), {
+    onEvent: (event, data) => degradedEvents.push({ event, data }),
+  });
+  assert.deepEqual(degradedEvents.map((e) => e.event), ["fast", "done"]);
+  assert.deepEqual(degradedEvents[0].data.items.map((i) => i.record_id), ["rec_a"]);
+  assert.deepEqual(degradedEvents[1].data, { stage: "fast", degraded: true });
+
+  // 6. Fast fails while deep succeeds: emit deep + done cleanly (NO error event).
+  searchHandler = async (body) => {
+    if (body.profile === "fast") return { status: 503, data: {} };
+    return { status: 200, data: { items: [{ record_id: "rec_b", version_id: "ver_b", rank: 1 }] } };
+  };
+  const fastFailEvents = [];
+  await explorer.stream(new URLSearchParams({ q: "fast-fails", profile: "deep" }), {
+    onEvent: (event, data) => fastFailEvents.push({ event, data }),
+  });
+  assert.deepEqual(fastFailEvents.map((e) => e.event), ["deep", "done"]);
+  assert.deepEqual(fastFailEvents[0].data.items.map((i) => i.record_id), ["rec_b"]);
+
+  // 7. Both fast and deep fail: emit event: error with structured status/message.
+  searchHandler = async () => ({ status: 503, data: {} });
+  const bothFailEvents = [];
+  await explorer.stream(new URLSearchParams({ q: "both-fail", profile: "deep" }), {
+    onEvent: (event, data) => bothFailEvents.push({ event, data }),
+  });
+  assert.deepEqual(bothFailEvents.map((e) => e.event), ["error"]);
+  assert.equal(bothFailEvents[0].data.status, 503);
+  assert.equal(bothFailEvents[0].data.retryable, true);
+
+  // 8. Client abort cancels BOTH upstream searches immediately and emits no trailing events.
+  const aborted = { fast: false, deep: false };
+  const bothStarted = { fast: Promise.withResolvers(), deep: Promise.withResolvers() };
+  const holdBoth = { fast: Promise.withResolvers(), deep: Promise.withResolvers() };
+  searchHandler = async (body, signal) => {
+    const key = body.profile === "fast" ? "fast" : "deep";
+    bothStarted[key].resolve();
+    signal.addEventListener("abort", () => {
+      aborted[key] = true;
+      holdBoth[key].resolve();
+    }, { once: true });
+    await holdBoth[key].promise;
+    signal.throwIfAborted();
+    return { status: 200, data: { items: [] } };
+  };
+  const clientController = new AbortController();
+  const abortEvents = [];
+  const abortStream = explorer.stream(new URLSearchParams({ q: "cancel-me", profile: "deep" }), {
+    signal: clientController.signal,
+    onEvent: (event, data) => abortEvents.push({ event, data }),
+  });
+  await Promise.all([bothStarted.fast.promise, bothStarted.deep.promise]);
+  clientController.abort();
+  await abortStream;
+  assert.deepEqual(aborted, { fast: true, deep: true }, "client abort must cancel both fast and deep upstream searches");
+  assert.deepEqual(abortEvents, []);
+
+  // 9. Explicit profile=fast or single-profile engine runs only ONE upstream search.
+  seenProfiles.length = 0;
+  searchHandler = async (body) => {
+    seenProfiles.push(body.profile ?? null);
+    return { status: 200, data: { items: [{ record_id: "rec_a", version_id: "ver_a", rank: 1 }] } };
+  };
+  const fastOnlyEvents = [];
+  await explorer.stream(new URLSearchParams({ q: "fast-only", profile: "fast" }), {
+    onEvent: (event, data) => fastOnlyEvents.push({ event, data }),
+  });
+  assert.deepEqual(seenProfiles, ["fast"]);
+  assert.deepEqual(fastOnlyEvents.map((e) => e.event), ["fast", "done"]);
+
+  currentProfiles = PROFILES_SINGLE;
+  seenProfiles.length = 0;
+  const singleEvents = [];
+  await explorer.stream(new URLSearchParams({ q: "single-profile" }), {
+    onEvent: (event, data) => singleEvents.push({ event, data }),
+  });
+  assert.deepEqual(seenProfiles, [null]);
+  assert.deepEqual(singleEvents.map((e) => e.event), ["deep", "done"]);
+});

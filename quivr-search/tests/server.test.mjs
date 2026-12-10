@@ -4181,3 +4181,173 @@ test("logoFor enforces the 16 MiB byte cap with O(1) byte accounting", async (t)
   assert.equal((await fetch(`${base}/demo/sources/logo/rss_0`)).status, 200);
   assert.equal(iconHits.get("0"), 2, "oldest logo was evicted when byte cap was exceeded");
 });
+
+test("GET /demo/explore/stream streams fast before deep with X-Accel-Buffering: no, propagates close aborts, and keeps /demo/explore intact", async (t) => {
+  const PROFILES = [
+    { name: "deep", aliases: ["deep", "default"], provider: { kind: "plugin", plugin_id: "rerank" } },
+    { name: "default", aliases: ["fast"], provider: { kind: "engine" } },
+  ];
+  let deepGate = Promise.withResolvers();
+  let fastGate = null;
+  const started = { fast: Promise.withResolvers(), deep: Promise.withResolvers() };
+  const aborted = { fast: false, deep: false };
+  const upstreamClosed = { fast: Promise.withResolvers(), deep: Promise.withResolvers() };
+
+  const hit = (recordId, versionId, title, rank, score) => ({
+    record_id: recordId,
+    version_id: versionId,
+    rank,
+    score,
+    title,
+    text: `Body for ${title}`,
+    source: { corpus_id: "demo", namespace: "wire", record_key: recordId },
+    common_metadata: { published_at: "2026-06-01T10:00:00Z", source_type: "news_item" },
+  });
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
+
+    if (req.method === "POST" && req.url === "/v0/corpora") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } }));
+    }
+    if (req.method === "GET" && req.url === "/v0/corpora/demo") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } }));
+    }
+    if (req.method === "GET" && req.url === "/v0/search/profiles") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ items: PROFILES }));
+    }
+    if (req.method === "POST" && req.url === "/v0/search") {
+      const stage = body?.profile === "fast" ? "fast" : "deep";
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          aborted[stage] = true;
+          upstreamClosed[stage].resolve();
+        }
+      });
+      started[stage]?.resolve();
+      if (stage === "fast") {
+        if (fastGate) await fastGate.promise;
+        if (res.destroyed) return;
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Server-Timing": "routing;dur=2, encode;dur=12, fuse;dur=6",
+        });
+        return res.end(JSON.stringify({
+          items: [
+            hit("rec_fast_1", "ver_fast_1", "Fast first", 1, 0.8),
+            hit("rec_fast_2", "ver_fast_2", "Fast second", 2, 0.7),
+          ],
+        }));
+      }
+      if (deepGate) await deepGate.promise;
+      if (res.destroyed) return;
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Server-Timing": "routing;dur=2, rerank;dur=350",
+      });
+      return res.end(JSON.stringify({
+        items: [
+          hit("rec_fast_2", "ver_fast_2", "Fast second", 1, 0.99),
+          hit("rec_deep_3", "ver_deep_3", "Deep promoted", 2, 0.91),
+        ],
+      }));
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end('{"code":"not_found"}');
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+
+  const { base } = await spawnDemo(t, upstream.address().port);
+
+  // 1. Invalid parameters fail with HTTP 422 JSON BEFORE opening an SSE stream.
+  const bad = await fetch(`${base}/demo/explore/stream?q=port&limit=999`);
+  assert.equal(bad.status, 422);
+  assert.match(bad.headers.get("content-type") || "", /application\/json/);
+
+  // 2. GET /demo/explore/stream emits event: fast immediately while deep is still held,
+  //    then emits event: deep + event: done once released, with X-Accel-Buffering: no.
+  const streamRes = await fetch(`${base}/demo/explore/stream?q=port&modality=text`);
+  assert.equal(streamRes.status, 200);
+  assert.equal(streamRes.headers.get("content-type"), "text/event-stream; charset=utf-8");
+  assert.equal(streamRes.headers.get("cache-control"), "no-store");
+  assert.equal(streamRes.headers.get("x-accel-buffering"), "no");
+
+  const reader = streamRes.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const readNextFrame = async () => {
+    for (;;) {
+      const idx = buf.indexOf("\n\n");
+      if (idx !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const lines = block.split("\n");
+        const event = lines.find((l) => l.startsWith("event:"))?.slice(6).trim();
+        const data = JSON.parse(lines.find((l) => l.startsWith("data:"))?.slice(5).trim() || "null");
+        return { event, data };
+      }
+      const { value, done } = await reader.read();
+      if (done) return null;
+      buf += decoder.decode(value, { stream: true });
+    }
+  };
+
+  // Fast arrives while deepGate is still locked!
+  const firstFrame = await readNextFrame();
+  assert.equal(firstFrame.event, "fast");
+  assert.deepEqual(firstFrame.data.items.map((i) => i.record_id), ["rec_fast_1", "rec_fast_2"]);
+  assert.deepEqual(firstFrame.data.timing, { routing: 2, encode: 12, fuse: 6 });
+  await started.deep.promise;
+
+  // Release deep: receive deep + done, then stream closes cleanly.
+  deepGate.resolve();
+  const secondFrame = await readNextFrame();
+  assert.equal(secondFrame.event, "deep");
+  assert.deepEqual(secondFrame.data.items.map((i) => i.record_id), ["rec_fast_2", "rec_deep_3"]);
+  assert.deepEqual(secondFrame.data.timing, { routing: 2, rerank: 350 });
+  const thirdFrame = await readNextFrame();
+  assert.equal(thirdFrame.event, "done");
+  assert.deepEqual(thirdFrame.data, { stage: "deep" });
+  assert.equal(await readNextFrame(), null);
+
+  // 3. Non-streaming GET /demo/explore remains 100% intact with JSON + Server-Timing.
+  const jsonRes = await fetch(`${base}/demo/explore?q=json-check&modality=text`);
+  assert.equal(jsonRes.status, 200);
+  assert.match(jsonRes.headers.get("content-type") || "", /application\/json/);
+  assert.match(jsonRes.headers.get("server-timing") || "", /rerank;dur=350/);
+  const jsonPage = await jsonRes.json();
+  assert.deepEqual(jsonPage.items.map((i) => i.record_id), ["rec_fast_2", "rec_deep_3"]);
+
+  // 4. Closing the SSE client connection cancels BOTH in-flight upstream searches immediately.
+  fastGate = Promise.withResolvers();
+  deepGate = Promise.withResolvers();
+  started.fast = Promise.withResolvers();
+  started.deep = Promise.withResolvers();
+  aborted.fast = false;
+  aborted.deep = false;
+  upstreamClosed.fast = Promise.withResolvers();
+  upstreamClosed.deep = Promise.withResolvers();
+
+  const abortController = new AbortController();
+  const pendingRes = await fetch(`${base}/demo/explore/stream?q=abort-both&modality=text`, {
+    signal: abortController.signal,
+  });
+  assert.equal(pendingRes.status, 200);
+  await Promise.all([started.fast.promise, started.deep.promise]);
+  abortController.abort();
+  void pendingRes.body?.cancel().catch(() => {});
+  await Promise.all([upstreamClosed.fast.promise, upstreamClosed.deep.promise]);
+  assert.deepEqual(aborted, { fast: true, deep: true }, "res.on('close') must cancel both upstream fast and deep searches");
+  fastGate.resolve();
+  deepGate.resolve();
+});
