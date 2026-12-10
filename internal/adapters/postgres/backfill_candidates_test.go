@@ -244,6 +244,12 @@ func TestBackfillCandidatesKeysetWindowAdvancementAndPaging(t *testing.T) {
 	const org = "example-window"
 	const corpusID = "multi"
 	opID, g := seedBackfillWindowCorpus(t, ctx, basePool, org, corpusID)
+	// Start with the one-time scope count already recorded. The scope and
+	// control test owns that count; this fixture exercises candidate paging.
+	if _, err := basePool.Exec(ctx, `UPDATE operations SET counters='{"versions_in_scope":100}'
+WHERE organization=$1 AND id=$2`, org, opID); err != nil {
+		t.Fatalf("record initial scope count: %v", err)
+	}
 	after := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	before := after.Add(-24 * time.Hour)
 	if _, err := basePool.Exec(ctx, `UPDATE backfills SET accepted_after=$3 WHERE organization=$1 AND operation_id=$2`, org, opID, after); err != nil {
