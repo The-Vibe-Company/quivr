@@ -100,6 +100,30 @@ class PreparedSearch(unittest.TestCase):
                     self.assertEqual(index.rank(q, v), ranking)
                     self.assertEqual(index.rank(q, dense=scores), ranking)
 
+    def test_candidate_limits_ties_and_zero_fill_match_previous_scorer(self):
+        # Own top-K boundaries, unsorted doc-id tie-breaking and unmatched
+        # zero-score padding. Equal lexical and dense scores force both the
+        # prefix partition and the final stable ordering to use doc_ids.
+        docs = ['apple', 'apple apple', 'apple', 'pear', 'apple pear', 'unrelated',
+                'apple', 'apple', 'pear apple', 'unrelated', 'apple', 'pear', 'apple apple', 'unrelated']
+        ids = ['n', 'b', 'a', 'c', 'f', 'e', 'g', 'm', 'h', 'j', 'd', 'l', 'i', 'k']
+        pieces = [[1, 0], [1, 0], [0, 1], [0, 1], [1, 1], [1, 0], [0, 1],
+                  [1, 0], [1, 1], [1, 0], [0, 1], [0, 1], [1, 0]]
+        owners = list(range(13))
+        queries = ['apple', 'APPLE missing', '', 'unseen']
+        vectors = [[1, 0], [1, 0], [1, 0], [1, 0]]
+        for weight in (0, .5, 1):
+            for count in (10, 11, 13, 20):
+                with self.subTest(weight=weight, count=count):
+                    cfg = search_trial.configuration({'dense_weight': weight, 'candidate_count': count})
+                    expected = [reference_rank(docs, ids, q, v, pieces, owners, cfg)
+                                for q, v in zip(queries, vectors)]
+                    index = search_trial.SearchIndex(docs, ids, pieces, owners, cfg)
+                    batch = index.dense_scores(vectors) if weight else [None] * len(queries)
+                    for q, v, scores, ranking in zip(queries, vectors, batch, expected):
+                        self.assertEqual(index.rank(q, v), ranking)
+                        self.assertEqual(index.rank(q, dense=scores), ranking)
+
 class Reranker(unittest.TestCase):
     def test_rerank_admission_batching_deadlines_and_usage(self):
         budget = embeddings.Budget(100000, 1)

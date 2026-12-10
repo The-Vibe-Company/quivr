@@ -33,6 +33,7 @@ LOG = logging.getLogger(__name__)
 CACHE_CONCURRENCY = 4
 LATENCY_SAMPLE_SIZE = 50
 LATENCY_SAMPLE_POLICY = 'sha256-query-id-v1; max=50'
+_WORD_RE = re.compile(r'\w+')
 
 
 def resource_class(policy):
@@ -71,26 +72,36 @@ def configuration(value):
 
 
 class BM25:
-    """Prepared term postings; scoring visits only the query's terms."""
+    """Prepared term postings with static weights; scoring visits only query terms."""
     def __init__(self, docs):
-        self.postings = collections.defaultdict(list)
+        postings = collections.defaultdict(list)
         lengths = []
         for i, text in enumerate(docs):
-            terms = collections.Counter(re.findall(r'\w+', text.casefold()))
+            terms = collections.Counter(_WORD_RE.findall(text.casefold()))
             lengths.append(sum(terms.values()))
             for word, tf in terms.items():
-                self.postings[word].append((i, tf))
+                postings[word].append((i, tf))
         self.count = len(docs)
         average = sum(lengths) / self.count or 1
         self.norms = [1.2 * (.25 + .75 * length / average) for length in lengths]
-        self.idfs = {word: math.log(1 + (self.count - len(postings) + .5) / (len(postings) + .5))
-                     for word, postings in self.postings.items()}
+        self.idfs = {word: math.log(1 + (self.count - len(items) + .5) / (len(items) + .5))
+                     for word, items in postings.items()}
+        self.postings = {word: [(i, self.idfs[word] * tf * 2.2 / (tf + self.norms[i])) for i, tf in items]
+                         for word, items in postings.items()}
 
     def score(self, query):
         scores = [0.] * self.count
-        for word in set(re.findall(r'\w+', query.casefold())):
-            for i, tf in self.postings.get(word, ()):
-                scores[i] += self.idfs[word] * tf * 2.2 / (tf + self.norms[i])
+        for word in set(_WORD_RE.findall(query.casefold())):
+            for i, weight in self.postings.get(word, ()):
+                scores[i] += weight
+        return scores
+
+    def matched(self, query):
+        """Return only documents with a nonzero query term match."""
+        scores = {}
+        for word in set(_WORD_RE.findall(query.casefold())):
+            for i, weight in self.postings.get(word, ()):
+                scores[i] = scores.get(i, 0.) + weight
         return scores
 
 
@@ -100,6 +111,11 @@ class SearchIndex:
         self.doc_ids, self.cfg, self.owners = doc_ids, cfg, owners
         self.lexical = BM25(docs) if cfg['dense_weight'] < 1 else None
         self.pieces = direct.normalize(piece_vectors) if cfg['dense_weight'] > 0 else None
+        ranks = [0] * len(doc_ids)
+        for position, index in enumerate(sorted(range(len(doc_ids)), key=doc_ids.__getitem__)):
+            ranks[index] = position
+        self._id_ranks = ranks
+        self._id_ranks_np = None
 
     def dense_scores(self, query_vectors):
         import numpy as np
@@ -108,25 +124,50 @@ class SearchIndex:
         np.maximum.at(dense.T, self.owners, scores.T)
         return dense
 
+    def _rank_order(self, values, np):
+        return np.lexsort((self._id_ranks_np, -np.asarray(values)))
+
+    def _top_k(self, indices, values, limit, np):
+        if limit <= 0 or len(indices) == 0:
+            return indices[:0]
+        values = np.asarray(values)
+        if len(indices) > limit:
+            part = np.argpartition(-values, limit - 1)[:limit]
+            keep = values >= values[part].min()
+            indices, values = indices[keep], values[keep]
+        return indices[np.lexsort((self._id_ranks_np[indices], -values))][:limit]
+
     def rank(self, query, query_vector=None, dense=None):
-        order = lambda values: sorted(range(len(self.doc_ids)), key=lambda i: (-values[i], self.doc_ids[i]))
+        import numpy as np
+        if self._id_ranks_np is None:
+            self._id_ranks_np = np.asarray(self._id_ranks, dtype=np.int64)
         alpha = self.cfg['dense_weight']
+        limit = min(self.cfg['candidate_count'], len(self.doc_ids))
         if alpha == 0:
-            selected = order(self.lexical.score(query))
+            matched = self.lexical.matched(query)
+            indices = np.fromiter(matched, dtype=np.int64, count=len(matched))
+            values = np.fromiter(matched.values(), dtype=np.float64, count=len(matched))
+            selected = self._top_k(indices, values, limit, np) if len(indices) else indices
+            if len(selected) < limit:
+                mask = np.ones(len(self.doc_ids), dtype=bool)
+                mask[indices] = False
+                zeros = np.flatnonzero(mask)
+                zeros = zeros[np.argsort(self._id_ranks_np[zeros], kind='stable')]
+                selected = np.concatenate([selected, zeros[:limit - len(selected)]])
         else:
             if dense is None:
                 dense = self.dense_scores([query_vector])[0]
-            dense_order = order(dense)
             if alpha == 1:
-                selected = dense_order
+                selected = self._top_k(np.arange(len(self.doc_ids)), dense, limit, np)
             else:
-                lexical_order = order(self.lexical.score(query))
-                fused = [0.] * len(self.doc_ids)
-                for weight, ranking in ((alpha, dense_order), (1 - alpha, lexical_order)):
-                    for position, index in enumerate(ranking, 1):
-                        fused[index] += weight / (60 + position)
-                selected = order(fused)
-        return [self.doc_ids[i] for i in selected[:self.cfg['candidate_count']]]
+                dense_order = self._rank_order(dense, np)
+                lexical_order = self._rank_order(self.lexical.score(query), np)
+                fused = np.zeros(len(self.doc_ids), dtype=np.float64)
+                positions = np.arange(1, len(self.doc_ids) + 1, dtype=np.float64)
+                fused[dense_order] = alpha / (60 + positions)
+                fused[lexical_order] += (1 - alpha) / (60 + positions)
+                selected = self._rank_order(fused, np)[:limit]
+        return [self.doc_ids[i] for i in selected[:limit]]
 
 
 def rerank(query, passages, budget, key, price, timing=None):
