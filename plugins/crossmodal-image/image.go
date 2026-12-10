@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/draw"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
 	"math"
-	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
@@ -19,7 +20,82 @@ import (
 const (
 	maxImageDimension = 16384
 	maxImagePixels    = 64_000_000
+
+	pngSignatureUint64 uint64 = 0x89504e470d0a1a0a
+	pngChunkIHDR       uint32 = 'I'<<24 | 'H'<<16 | 'D'<<8 | 'R'
+	pngChunkTEXT       uint32 = 't'<<24 | 'E'<<16 | 'X'<<8 | 't'
+	pngChunkIEND       uint32 = 'I'<<24 | 'E'<<16 | 'N'<<8 | 'D'
+	pngIHDRMinLen             = 33 // 8-byte signature + 4 len + 4 type + 13 IHDR + 4 CRC
+	maxPNGTextChunks          = 16
+	maxPNGTextChunkLen        = 4096
+
+	// Bound pooled encoder row buffers, output scratch buffers, and pixel
+	// conversion buffers so unusually large crops cannot retain multi-megabyte
+	// backing arrays in sync.Pool.
+	maxPooledPNGWidth      = 4096
+	maxPooledPNGBufCap     = 1 << 20
+	maxPooledScratchPixCap = 2 << 20
 )
+
+type subImager interface {
+	SubImage(r image.Rectangle) image.Image
+}
+
+type pngEncoderBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *pngEncoderBufferPool) Get() *png.EncoderBuffer {
+	if v := p.pool.Get(); v != nil {
+		return v.(*png.EncoderBuffer)
+	}
+	return nil
+}
+
+func (p *pngEncoderBufferPool) Put(b *png.EncoderBuffer) {
+	if b != nil {
+		p.pool.Put(b)
+	}
+}
+
+var (
+	cropPNGBufferPool = &pngEncoderBufferPool{}
+	cropPNGEncoder    = png.Encoder{
+		CompressionLevel: png.BestSpeed,
+		BufferPool:       cropPNGBufferPool,
+	}
+	cropPNGEncoderUnpooled = png.Encoder{
+		CompressionLevel: png.BestSpeed,
+	}
+	cropPNGOutPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+	cropScratchPixPool sync.Pool
+)
+
+func acquireScratchPix(w, h int) (*[]byte, bool) {
+	if w <= 0 || h <= 0 || int64(w) > (maxPooledScratchPixCap/4)/int64(h) {
+		return nil, false
+	}
+	size := w * h * 4
+	if v := cropScratchPixPool.Get(); v != nil {
+		bp := v.(*[]byte)
+		if cap(*bp) >= size {
+			*bp = (*bp)[:size]
+			return bp, true
+		}
+	}
+	b := make([]byte, size)
+	return &b, true
+}
+
+func releaseScratchPix(bp *[]byte, pooled bool) {
+	if pooled && bp != nil && cap(*bp) <= maxPooledScratchPixCap {
+		cropScratchPixPool.Put(bp)
+	}
+}
 
 type decodedImage struct {
 	img        image.Image
@@ -39,19 +115,38 @@ func decodeImage(data []byte, mediaType string) (decodedImage, error) {
 	if len(data) == 0 {
 		return decodedImage{}, quivrplugin.TerminalIngestError("invalid_image", "image payload is empty")
 	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return decodedImage{}, quivrplugin.TerminalIngestError("invalid_image", "cannot decode image header")
-	}
-	if cfg.Width < 1 || cfg.Height < 1 {
-		return decodedImage{}, quivrplugin.TerminalIngestError("invalid_image", "image dimensions must be positive")
-	}
-	if cfg.Width > maxImageDimension || cfg.Height > maxImageDimension || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
-		return decodedImage{}, quivrplugin.TerminalIngestError("image_too_large", "image dimensions exceed the decoded pixel limit")
-	}
-	img, format, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return decodedImage{}, quivrplugin.TerminalIngestError("invalid_image", "cannot decode image bytes")
+	var img image.Image
+	var format string
+	if w, h, ok := parsePNGDimensions(data); ok {
+		if w > maxImageDimension || h > maxImageDimension || int64(w)*int64(h) > maxImagePixels {
+			return decodedImage{}, quivrplugin.TerminalIngestError("image_too_large", "image dimensions exceed the decoded pixel limit")
+		}
+		var r bytes.Reader
+		r.Reset(data)
+		var err error
+		img, err = png.Decode(&r)
+		if err != nil {
+			return decodedImage{}, quivrplugin.TerminalIngestError("invalid_image", "cannot decode image bytes")
+		}
+		format = "png"
+	} else {
+		var r bytes.Reader
+		r.Reset(data)
+		cfg, _, err := image.DecodeConfig(&r)
+		if err != nil {
+			return decodedImage{}, quivrplugin.TerminalIngestError("invalid_image", "cannot decode image header")
+		}
+		if cfg.Width < 1 || cfg.Height < 1 {
+			return decodedImage{}, quivrplugin.TerminalIngestError("invalid_image", "image dimensions must be positive")
+		}
+		if cfg.Width > maxImageDimension || cfg.Height > maxImageDimension || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+			return decodedImage{}, quivrplugin.TerminalIngestError("image_too_large", "image dimensions exceed the decoded pixel limit")
+		}
+		r.Reset(data)
+		img, format, err = image.Decode(&r)
+		if err != nil {
+			return decodedImage{}, quivrplugin.TerminalIngestError("invalid_image", "cannot decode image bytes")
+		}
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
@@ -71,39 +166,87 @@ func decodeImage(data []byte, mediaType string) (decodedImage, error) {
 	return out, nil
 }
 
+// parsePNGDimensions validates a PNG signature and IHDR chunk directly over
+// data without allocating a decoder or buffered reader. It returns ok=false for
+// non-PNG payloads or any malformed/unsupported IHDR so callers can fall back
+// to image.DecodeConfig.
+func parsePNGDimensions(data []byte) (int, int, bool) {
+	if len(data) < pngIHDRMinLen {
+		return 0, 0, false
+	}
+	if binary.BigEndian.Uint64(data[0:8]) != pngSignatureUint64 {
+		return 0, 0, false
+	}
+	if binary.BigEndian.Uint32(data[8:12]) != 13 || binary.BigEndian.Uint32(data[12:16]) != pngChunkIHDR {
+		return 0, 0, false
+	}
+	if data[26] != 0 || data[27] != 0 || (data[28] != 0 && data[28] != 1) {
+		return 0, 0, false
+	}
+	if !validPNGDepthColorType(data[24], data[25]) {
+		return 0, 0, false
+	}
+	w := int32(binary.BigEndian.Uint32(data[16:20]))
+	h := int32(binary.BigEndian.Uint32(data[20:24]))
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	if int64(w)*int64(h) > math.MaxInt/8 {
+		return 0, 0, false
+	}
+	if crc32.ChecksumIEEE(data[12:29]) != binary.BigEndian.Uint32(data[29:33]) {
+		return 0, 0, false
+	}
+	return int(w), int(h), true
+}
+
+func validPNGDepthColorType(depth, colorType byte) bool {
+	switch depth {
+	case 1, 2, 4:
+		return colorType == 0 || colorType == 3
+	case 8:
+		return colorType == 0 || colorType == 2 || colorType == 3 || colorType == 4 || colorType == 6
+	case 16:
+		return colorType == 0 || colorType == 2 || colorType == 4 || colorType == 6
+	default:
+		return false
+	}
+}
+
 // parsePNGTextChunks extracts standard uncompressed PNG tEXt metadata chunks
 // (for example Title, Description, Keywords).
 func parsePNGTextChunks(data []byte) map[string]string {
-	const sig = "\x89PNG\r\n\x1a\n"
-	if len(data) < len(sig) || string(data[:len(sig)]) != sig {
+	if len(data) < 8 || binary.BigEndian.Uint64(data[:8]) != pngSignatureUint64 {
 		return nil
 	}
-	chunks := map[string]string{}
-	pos := len(sig)
-	for pos+12 <= len(data) && len(chunks) < 16 {
-		length := int(binary.BigEndian.Uint32(data[pos : pos+4]))
-		kind := string(data[pos+4 : pos+8])
+	var chunks map[string]string
+	pos := 8
+	for len(data)-pos >= 12 && len(chunks) < maxPNGTextChunks {
+		hdr := data[pos : pos+8]
+		length := binary.BigEndian.Uint32(hdr[0:4])
+		chunkType := binary.BigEndian.Uint32(hdr[4:8])
 		pos += 8
-		if length < 0 || pos+length+4 > len(data) {
+		if uint64(length) > uint64(len(data)-pos-4) {
 			break
 		}
-		payload := data[pos : pos+length]
-		pos += length + 4 // payload + CRC
-		if kind == "tEXt" && length <= 4096 {
+		payloadEnd := pos + int(length)
+		payload := data[pos:payloadEnd]
+		pos = payloadEnd + 4 // payload + CRC
+		if chunkType == pngChunkTEXT && length <= maxPNGTextChunkLen {
 			if nul := bytes.IndexByte(payload, 0); nul > 0 && nul < len(payload)-1 {
-				k := strings.TrimSpace(string(payload[:nul]))
-				v := strings.TrimSpace(string(payload[nul+1:]))
-				if k != "" && v != "" && utf8.ValidString(k) && utf8.ValidString(v) && !strings.ContainsRune(v, 0) {
-					chunks[k] = v
+				kb := bytes.TrimSpace(payload[:nul])
+				vb := bytes.TrimSpace(payload[nul+1:])
+				if len(kb) > 0 && len(vb) > 0 && utf8.Valid(kb) && utf8.Valid(vb) && bytes.IndexByte(vb, 0) < 0 {
+					if chunks == nil {
+						chunks = make(map[string]string)
+					}
+					chunks[string(kb)] = string(vb)
 				}
 			}
 		}
-		if kind == "IEND" {
+		if chunkType == pngChunkIEND {
 			break
 		}
-	}
-	if len(chunks) == 0 {
-		return nil
 	}
 	return chunks
 }
@@ -186,13 +329,77 @@ func cropToPNG(img image.Image, rect image.Rectangle) ([]byte, error) {
 	if shifted.Empty() {
 		shifted = b
 	}
-	dst := image.NewNRGBA(image.Rect(0, 0, shifted.Dx(), shifted.Dy()))
-	draw.Draw(dst, dst.Bounds(), img, shifted.Min, draw.Src)
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, dst); err != nil {
+
+	var cropped image.Image
+	var scratchPix *[]byte
+	var scratchPooled bool
+	defer func() {
+		releaseScratchPix(scratchPix, scratchPooled)
+	}()
+
+	switch src := img.(type) {
+	case *image.YCbCr, *image.CMYK:
+		// image/png encodes YCbCr and CMYK through its 16-bit fallback path
+		// (6 bytes/px + per-pixel interface boxing). Drawing into image.RGBA
+		// uses draw.Draw's specialized fast paths and encodes as 8-bit RGB PNG.
+		w, h := shifted.Dx(), shifted.Dy()
+		var dst *image.RGBA
+		if scratchPix, scratchPooled = acquireScratchPix(w, h); scratchPooled {
+			dst = &image.RGBA{Pix: *scratchPix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
+		} else {
+			dst = image.NewRGBA(image.Rect(0, 0, w, h))
+		}
+		draw.Draw(dst, dst.Bounds(), img, shifted.Min, draw.Src)
+		cropped = dst
+	case subImager:
+		if shifted == b {
+			cropped = img
+		} else if sub := src.SubImage(shifted); sub != nil && sub.Bounds() == shifted && !sub.Bounds().Empty() {
+			cropped = sub
+		}
+	}
+	if cropped == nil {
+		w, h := shifted.Dx(), shifted.Dy()
+		var dst *image.NRGBA
+		if scratchPix, scratchPooled = acquireScratchPix(w, h); scratchPooled {
+			dst = &image.NRGBA{Pix: *scratchPix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
+		} else {
+			dst = image.NewNRGBA(image.Rect(0, 0, w, h))
+		}
+		draw.Draw(dst, dst.Bounds(), img, shifted.Min, draw.Src)
+		cropped = dst
+	}
+
+	return encodeCropPNG(cropped)
+}
+
+func encodeCropPNG(m image.Image) ([]byte, error) {
+	buf := cropPNGOutPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	putBack := true
+	defer func() {
+		if putBack && buf.Cap() <= maxPooledPNGBufCap {
+			buf.Reset()
+			cropPNGOutPool.Put(buf)
+		}
+	}()
+
+	enc := &cropPNGEncoder
+	if m.Bounds().Dx() > maxPooledPNGWidth {
+		enc = &cropPNGEncoderUnpooled
+	}
+	if err := enc.Encode(buf, m); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	raw := buf.Bytes()
+	if buf.Cap() > maxPooledPNGBufCap {
+		putBack = false
+		if cap(raw) <= len(raw)+len(raw)/2 {
+			return raw[:len(raw):len(raw)], nil
+		}
+		return bytes.Clone(raw), nil
+	}
+	return bytes.Clone(raw), nil
 }
 
 func round6(v float64) float64 {
