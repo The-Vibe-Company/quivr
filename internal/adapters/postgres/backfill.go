@@ -213,6 +213,7 @@ WHERE ` + backfillScopeCoverageWhereSQL() + `
 }
 
 const (
+	backfillCandidateMaxWindows   = 2
 	backfillCandidateMinWindow    = 2000
 	backfillCandidateMaxWindow    = 10000
 	backfillCandidateWindowFactor = 8
