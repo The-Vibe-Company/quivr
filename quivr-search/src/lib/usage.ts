@@ -67,6 +67,20 @@ export function binsOf(span: Span, window: UsageWindow): Bin[] {
   }));
 }
 
+/**
+ * The column holding a time: bins are contiguous and of one width, so the
+ * index comes from its offset rather than a scan, then the boundaries are
+ * checked exactly.
+ */
+function binAt(bins: Bin[], t: number): number {
+  if (!bins.length) return -1;
+  const width = bins[0].end - bins[0].start;
+  if (width <= 0) return -1;
+  const i = Math.floor((t - bins[0].start) / width);
+  if (i < 0 || i >= bins.length) return -1;
+  return t >= bins[i].start && t < bins[i].end ? i : -1;
+}
+
 /** The count of every column, from buckets that start inside it. */
 export function countsIn(
   bins: Bin[],
@@ -75,7 +89,7 @@ export function countsIn(
   const out = bins.map(() => 0);
   for (const p of points) {
     const t = Date.parse(p.start);
-    const i = bins.findIndex((b) => t >= b.start && t < b.end);
+    const i = binAt(bins, t);
     if (i >= 0) out[i] += p.count;
   }
   return out;
@@ -207,7 +221,7 @@ export function modeRows(list: StatsList<SearchStats>, bins: Bin[]) {
     for (const item of items)
       for (const p of item.points) {
         const t = Date.parse(p.start);
-        const i = bins.findIndex((b) => t >= b.start && t < b.end);
+        const i = binAt(bins, t);
         if (i >= 0) p95s[i] = Math.max(p95s[i] ?? 0, p.p95_ms);
       }
     rows.push({

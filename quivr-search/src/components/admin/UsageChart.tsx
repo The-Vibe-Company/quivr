@@ -3,7 +3,7 @@
 // Pointing at a column, or moving with the arrow keys once the chart has
 // focus, shows its range and its values; a visually hidden table carries the
 // same numbers for screen readers.
-import { useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   binRange,
   count,
@@ -35,12 +35,19 @@ export function Columns({
   const [point, setPoint] = useState<number | null>(null);
   // Set only by the keyboard, so pointing with a mouse announces nothing.
   const [spoken, setSpoken] = useState<number | null>(null);
-  const totals = bins.map((_, i) =>
-    series.reduce((sum, s) => sum + s.values[i], 0),
-  );
-  const max = Math.max(1, ...totals);
-  const peak = totals.indexOf(Math.max(...totals));
-  const sum = totals.reduce((a, b) => a + b, 0);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const columnsRef = useRef<HTMLDivElement>(null);
+  const { totals, max, peak, sum } = useMemo(() => {
+    const totals = bins.map((_, i) =>
+      series.reduce((sum, s) => sum + s.values[i], 0),
+    );
+    return {
+      totals,
+      max: Math.max(1, ...totals),
+      peak: totals.indexOf(Math.max(...totals)),
+      sum: totals.reduce((a, b) => a + b, 0),
+    };
+  }, [bins, series]);
   const noun = (n: number) =>
     n ? `${count(n)} ${n > 1 ? unit[1] : unit[0]}` : `Aucun ${unit[0]}`;
   const summary = sum
@@ -57,18 +64,66 @@ export function Columns({
         : []),
       noun(totals[i]),
     ].join(", ");
-  const ticks = ticksOf(bins, window);
+  const ticks = useMemo(() => ticksOf(bins, window), [bins, window]);
   // The tooltip sits over its column, kept inside the chart at both ends.
   const left = shown === null ? 0 : ((shown + 0.5) / bins.length) * 100;
+  // Hover changes only the tooltip and the highlight on one column, so the
+  // columns are built once and the active child is marked directly.
+  const bars = useMemo(
+    () =>
+      bins.map((bin, i) => (
+        <div
+          key={bin.start}
+          className="usage-slot"
+          data-index={i}
+          data-current={i === bins.length - 1 || undefined}
+        >
+          {totals[i] > 0 && (
+            <div
+              className="usage-stack"
+              style={{ height: `${(totals[i] / max) * 100}%` }}
+            >
+              {series.map((s) =>
+                s.values[i] > 0 ? (
+                  <span
+                    key={s.id}
+                    className="usage-segment"
+                    data-slot={s.slot}
+                    style={{ flexGrow: s.values[i] }}
+                  />
+                ) : null,
+              )}
+            </div>
+          )}
+        </div>
+      )),
+    [bins, max, series, totals],
+  );
+  useLayoutEffect(() => {
+    const slot = columnsRef.current?.querySelector<HTMLElement>(
+      `[data-index="${point}"]`,
+    );
+    slot?.setAttribute("data-point", "true");
+    return () => slot?.removeAttribute("data-point");
+  }, [point, bars]);
   return (
     <div className="usage-chart" data-tone={tone}>
       <div
+        ref={columnsRef}
         className="usage-columns"
         role="img"
         aria-label={summary}
         tabIndex={0}
         style={{
           gridTemplateColumns: `repeat(${bins.length}, minmax(0, 1fr))`,
+        }}
+        onMouseMove={(event) => {
+          const slot = (event.target as HTMLElement).closest<HTMLElement>(
+            "[data-index]",
+          );
+          if (!slot) return;
+          const i = Number(slot.dataset.index);
+          setPoint((current) => (current === i ? current : i));
         }}
         onMouseLeave={() => setPoint(null)}
         onBlur={() => {
@@ -92,33 +147,7 @@ export function Columns({
           setSpoken(next);
         }}
       >
-        {bins.map((bin, i) => (
-          <div
-            key={bin.start}
-            className="usage-slot"
-            data-point={shown === i || undefined}
-            data-current={i === bins.length - 1 || undefined}
-            onMouseEnter={() => setPoint(i)}
-          >
-            {totals[i] > 0 && (
-              <div
-                className="usage-stack"
-                style={{ height: `${(totals[i] / max) * 100}%` }}
-              >
-                {series.map((s) =>
-                  s.values[i] > 0 ? (
-                    <span
-                      key={s.id}
-                      className="usage-segment"
-                      data-slot={s.slot}
-                      style={{ flexGrow: s.values[i] }}
-                    />
-                  ) : null,
-                )}
-              </div>
-            )}
-          </div>
-        ))}
+        {bars}
         {shown !== null && (
           <div
             className="usage-tip"
@@ -169,33 +198,38 @@ export function Columns({
       </div>
       {/* A table ignores a 1px width, so the wrapper hides it. */}
       <div className="visually-hidden">
-        <table>
-          <caption>{label}</caption>
-          <thead>
-            <tr>
-              <th scope="col">Période</th>
-              {series.length > 1 &&
-                series.map((s) => (
-                  <th key={s.id} scope="col">
-                    {s.label}
-                  </th>
-                ))}
-              <th scope="col">Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            {bins.map((bin, i) =>
-              totals[i] > 0 ? (
-                <tr key={bin.start}>
-                  <th scope="row">{binRange(bin, window)}</th>
-                  {series.length > 1 &&
-                    series.map((s) => <td key={s.id}>{s.values[i]}</td>)}
-                  <td>{totals[i]}</td>
-                </tr>
-              ) : null,
+        <details onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>
+          <summary>{label}</summary>
+          <table>
+            <caption>{label}</caption>
+            <thead>
+              <tr>
+                <th scope="col">Période</th>
+                {series.length > 1 &&
+                  series.map((s) => (
+                    <th key={s.id} scope="col">
+                      {s.label}
+                    </th>
+                  ))}
+                <th scope="col">Total</th>
+              </tr>
+            </thead>
+            {detailsOpen && (
+              <tbody>
+                {bins.map((bin, i) =>
+                  totals[i] > 0 ? (
+                    <tr key={bin.start}>
+                      <th scope="row">{binRange(bin, window)}</th>
+                      {series.length > 1 &&
+                        series.map((s) => <td key={s.id}>{s.values[i]}</td>)}
+                      <td>{totals[i]}</td>
+                    </tr>
+                  ) : null,
+                )}
+              </tbody>
             )}
-          </tbody>
-        </table>
+          </table>
+        </details>
       </div>
     </div>
   );
