@@ -1228,9 +1228,13 @@ LEFT JOIN LATERAL (
 ) ls ON true`
 
 func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scope, cs []content.Candidate, ready func(map[int]content.Located)) (map[int]content.Located, error) {
-	out, fallback, leads, err := s.hotHydrate(ctx, scope, cs)
-	if err != nil || len(fallback)+len(leads) == 0 {
-		return out, err
+	out, fallback, pending, err := s.hotHydrate(ctx, scope, cs)
+	if err != nil {
+		return nil, err
+	}
+	leads := projectedLeads(ctx, out, pending)
+	if len(fallback)+len(leads) == 0 {
+		return out, nil
 	}
 	// Revalidate hot hits beside the fallback under the same snapshot. The
 	// service can then use its usual recheck after any asynchronous blob reads.
@@ -1277,6 +1281,61 @@ func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scop
 	return remap(located), nil
 }
 
+// pendingLead is the canonical lead of the verified hit at, as hotHydrate
+// fenced it, when the hit's display copy did not supply it.
+type pendingLead struct {
+	at         int
+	id, digest string
+}
+
+// projectedLeads attaches the pending leads whose projected copy has the
+// fenced canonical digest, and returns the hits whose lead the canonical
+// statement must still read. A lead copy is only bytes: the hit's own fences
+// authorize its lead, as for a display copy's lead, and the digest proves
+// the copy is the canonical text.
+func projectedLeads(ctx context.Context, out map[int]content.Located, pending []pendingLead) []int {
+	read := content.LeadPassagesFrom(ctx)
+	// asked[k] is the request for pending[k] plus one; zero asks nothing,
+	// since an empty ID or digest is no lead a copy can stand in for.
+	asked := make([]int, len(pending))
+	var requests []content.LeadPassage
+	for k, p := range pending {
+		if read != nil && p.id != "" && p.digest != "" {
+			h := out[p.at].Hydrated
+			requests = append(requests, content.LeadPassage{CorpusID: h.CorpusID, GenerationID: h.GenerationID, VersionID: h.VersionID, SegmentID: p.id})
+			asked[k] = len(requests)
+		}
+	}
+	var texts map[int]string
+	if len(requests) > 0 {
+		if found, err := read(ctx, requests); err == nil {
+			texts = found
+		}
+	}
+	leads := make([]int, 0, len(pending))
+	shared := make(map[content.LeadPassage]*content.Located)
+	for k, p := range pending {
+		j := asked[k] - 1
+		text, ok := texts[j]
+		if j < 0 || !ok || !content.VerifiesPassage(text, p.digest) {
+			leads = append(leads, p.at)
+			continue
+		}
+		request := requests[j]
+		lead := shared[request]
+		if lead == nil {
+			lead = &content.Located{VerifiedText: true, Hydrated: content.Hydrated{
+				Segment: content.Segment{ID: p.id, Text: text},
+			}}
+			shared[request] = lead
+		}
+		l := out[p.at]
+		l.Lead = lead
+		out[p.at] = l
+	}
+	return leads
+}
+
 // hotHit is a hit verified by hotHydrate that a canonical statement only
 // fences. lead asks that statement for the hit's canonical lead as well.
 type hotHit struct {
@@ -1285,9 +1344,9 @@ type hotHit struct {
 }
 
 // hotHydrate returns the verified hits, the candidates that need canonical
-// hydration, and the verified hits (in the first result) whose requested
-// lead the projection could not supply.
-func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, []int, []int, error) {
+// hydration, and the fenced leads of verified hits (in the first result)
+// that their display copies could not supply.
+func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, []int, []pendingLead, error) {
 	acl, args := hydrationVisibility(ctx, scope, cs, false, true)
 	rows, err := database(ctx, s.Pool).Query(ctx, hotHydrateHeadSQL+acl+hotHydrateTailSQL, args...)
 	if err != nil {
@@ -1295,7 +1354,8 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 	}
 	defer rows.Close()
 	out := make(map[int]content.Located, len(cs))
-	var fallback, leads []int
+	var fallback []int
+	var leads []pendingLead
 	for rows.Next() {
 		var n, sourceRanges int
 		var leadID, leadDigest string
@@ -1377,7 +1437,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 			}
 			p.Derivation.SourceRanges = ranges
 		}
-		lead := false
+		var lead *pendingLead
 		if c.IncludeLead && p.Derivation.Ordinal > 0 && leadID != c.SegmentID && (simpleText || !imageWithoutLead) {
 			if d != nil && leadID != "" && d.LeadSegmentID == leadID && content.VerifiesPassage(d.LeadText, leadDigest) {
 				l.Lead = &content.Located{VerifiedText: true, Hydrated: content.Hydrated{
@@ -1385,7 +1445,7 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 				}}
 			} else {
 				// The passage is verified. Hydrate only its canonical lead.
-				lead = true
+				lead = &pendingLead{at: i, id: leadID, digest: leadDigest}
 			}
 		}
 		h.GenerationID = c.GenerationID
@@ -1411,8 +1471,8 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		}
 		l.VerifiedText = true
 		out[i] = l
-		if lead {
-			leads = append(leads, i)
+		if lead != nil {
+			leads = append(leads, *lead)
 		}
 	}
 	return out, fallback, leads, rows.Err()

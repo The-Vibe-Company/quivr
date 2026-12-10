@@ -83,6 +83,14 @@ func (p MetadataProjection) UpdateLexicalText(ctx context.Context, g content.Gen
 	return updater.UpdateLexicalText(ctx, g, org, corpusID, updates)
 }
 
+func (p MetadataProjection) ReadLeadPassages(ctx context.Context, routes []Route, org string, leads []content.LeadPassage) (map[int]string, error) {
+	reader, ok := p.Projection.(LeadPassageProjection)
+	if !ok {
+		return nil, nil
+	}
+	return reader.ReadLeadPassages(ctx, routes, org, leads)
+}
+
 func (p MetadataProjection) UsesRouteRankFusion(routes []Route) bool {
 	fusion, ok := p.Projection.(RouteRankFusion)
 	return ok && fusion.UsesRouteRankFusion(routes)

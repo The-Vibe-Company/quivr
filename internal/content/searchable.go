@@ -446,6 +446,33 @@ type LeadHydrator interface {
 	HydratesLeads() bool
 }
 
+// LeadPassage names the lead Segment of a hit that a LeadHydrator fenced:
+// the hit's Corpus, Generation and Version route a read of its projected copy.
+type LeadPassage struct {
+	CorpusID, GenerationID, VersionID, SegmentID string
+}
+
+// LeadPassageReader reads projected copies of lead passages and returns, at
+// each request's index, the text it found. A copy grants nothing: a
+// LeadHydrator uses it only when it has the lead's fenced canonical digest
+// (VerifiesPassage), and reads the canonical lead for any copy that is
+// absent, does not match, or when the reader fails.
+type LeadPassageReader func(context.Context, []LeadPassage) (map[int]string, error)
+
+type leadPassagesKey struct{}
+
+// WithLeadPassages lets a LeadHydrator called with ctx try read before it
+// reads leads from canonical storage.
+func WithLeadPassages(ctx context.Context, read LeadPassageReader) context.Context {
+	return context.WithValue(ctx, leadPassagesKey{}, read)
+}
+
+// LeadPassagesFrom returns the reader WithLeadPassages set, or nil.
+func LeadPassagesFrom(ctx context.Context) LeadPassageReader {
+	read, _ := ctx.Value(leadPassagesKey{}).(LeadPassageReader)
+	return read
+}
+
 // StreamingHydrator is a BaselineRepository that looks a batch up in parts
 // and reports each part as soon as it completes, so Service.Hydrate starts
 // reading the part's uncached blobs while the other parts are still looked
@@ -1420,6 +1447,8 @@ type HydrationAtomicityChecker interface {
 // Baseline.Hydrate already enforces every visibility and currentness fence.
 // A LeadHydrator's inline leads are cut in the same excerpt pass as their
 // candidates and share their candidates' fences and recheck.
+// Projected lead copies (WithLeadPassages) read after the lookup's fence
+// are rechecked like blobs.
 // The result holds, at each candidate's index, its hydration, or nothing when
 // the caller may not read it or it is no longer current.
 func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]Hydrated, error) {
@@ -1428,6 +1457,17 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 	}
 	if len(cs) == 0 {
 		return map[int]Hydrated{}, nil
+	}
+	// Projected lead copies are read after the lookup's fence, like blobs:
+	// a lookup that asked for any must recheck before returning them.
+	var readLeadCopies atomic.Bool
+	if read := LeadPassagesFrom(ctx); read != nil {
+		ctx = WithLeadPassages(ctx, func(ctx context.Context, requests []LeadPassage) (map[int]string, error) {
+			if len(requests) > 0 {
+				readLeadCopies.Store(true)
+			}
+			return read(ctx, requests)
+		})
 	}
 	// A StreamingHydrator's completed parts start their blob reads while
 	// its other parts are still looked up.
@@ -1493,7 +1533,7 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 	if checker, ok := s.Baseline.(HydrationAtomicityChecker); ok {
 		atomicLookup = checker.HydrateIsAtomic(ctx, len(cs))
 	}
-	if len(found) == 0 || (!readBlobs && atomicLookup) {
+	if len(found) == 0 || (!readBlobs && !readLeadCopies.Load() && atomicLookup) {
 		return out, nil
 	}
 	recheck := make([]Candidate, len(found))

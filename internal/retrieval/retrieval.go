@@ -253,6 +253,13 @@ type LexicalProjection interface {
 	UpdateLexicalText(ctx context.Context, g content.Generation, org, corpusID string, updates []content.SegmentLexicalUpdate) error
 }
 
+// LeadPassageProjection is an optional Projection capability that reads the
+// projected copies of lead passages within the routed generations, for
+// content.WithLeadPassages. A lead outside routes is not found.
+type LeadPassageProjection interface {
+	ReadLeadPassages(ctx context.Context, routes []Route, org string, leads []content.LeadPassage) (map[int]string, error)
+}
+
 // RouteRankFusion is implemented by projections with independent corpus indexes.
 type RouteRankFusion interface {
 	UsesRouteRankFusion([]Route) bool
