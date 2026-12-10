@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -348,8 +349,12 @@ func serve() error {
 }
 
 func listen() (net.Listener, error) {
-	if os.Getenv(devhost.EnvListenFD) == "3" {
-		file := os.NewFile(3, "plugin listener")
+	if value := os.Getenv(devhost.EnvListenFD); value != "" {
+		fd, err := strconv.Atoi(value)
+		if err != nil || fd < 3 {
+			return nil, fmt.Errorf("invalid %s: %q", devhost.EnvListenFD, value)
+		}
+		file := os.NewFile(uintptr(fd), "plugin listener")
 		defer file.Close()
 		return net.FileListener(file)
 	}

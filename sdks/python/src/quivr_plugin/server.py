@@ -22,6 +22,7 @@ import math
 import os
 import re
 import signal
+import socket
 import threading
 import time
 import traceback
@@ -143,11 +144,22 @@ class _PluginHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, server_address: tuple[str, int], handler_class: type[BaseHTTPRequestHandler]) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[BaseHTTPRequestHandler],
+        listener: socket.socket | None = None,
+    ) -> None:
         self._draining = threading.Event()
         self._in_flight_cond = threading.Condition()
         self._in_flight = 0
-        super().__init__(server_address, handler_class)
+        super().__init__(server_address, handler_class, bind_and_activate=listener is None)
+        if listener is not None:
+            self.socket.close()
+            self.socket = listener
+            self.server_address = listener.getsockname()
+            self.server_name = socket.getfqdn(self.server_address[0])
+            self.server_port = self.server_address[1]
 
     def begin_request(self) -> None:
         with self._in_flight_cond:
@@ -673,8 +685,9 @@ class Plugin:
         port: int = 0,
         *,
         idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+        listener: socket.socket | None = None,
     ) -> ThreadingHTTPServer:
-        """Build (but do not start) a threaded HTTP server bound to host:port."""
+        """Build a threaded HTTP server that owns the supplied listener or binds host:port."""
         timeout_seconds = _validate_positive_timeout("idle_timeout", idle_timeout)
         self.check_registered()
         plugin = self
@@ -790,7 +803,7 @@ class Plugin:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 log.debug("http %s", format % args)
 
-        return _PluginHTTPServer((host, port), Handler)
+        return _PluginHTTPServer((host, port), Handler, listener)
 
     def serve(
         self,
@@ -801,13 +814,28 @@ class Plugin:
         idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
         shutdown_timeout: float | None = DEFAULT_SHUTDOWN_TIMEOUT,
     ) -> None:
-        """Serve until interrupted. Host and port default to QUIVR_PLUGIN_HOST / QUIVR_PLUGIN_PORT,
-        then 127.0.0.1:8080 (``quivr plugin dev`` sets both)."""
+        """Serve until interrupted using QUIVR_PLUGIN_LISTEN_FD when supplied.
+        For a new listener, host and port default to QUIVR_PLUGIN_HOST / QUIVR_PLUGIN_PORT,
+        then 127.0.0.1:8080."""
         drain_timeout = _validate_positive_timeout("shutdown_timeout", shutdown_timeout)
         configure_logging(log_level)
         host = host or os.environ.get("QUIVR_PLUGIN_HOST") or "127.0.0.1"
         port = port if port is not None else int(os.environ.get("QUIVR_PLUGIN_PORT") or 8080)
-        server = self.make_server(host, port, idle_timeout=idle_timeout)
+        inherited_fd = os.environ.pop("QUIVR_PLUGIN_LISTEN_FD", "")
+        if inherited_fd:
+            fd = int(inherited_fd)
+            if fd < 3:
+                raise ValueError("QUIVR_PLUGIN_LISTEN_FD must be a descriptor number >= 3")
+            listener = socket.socket(fileno=fd)
+            try:
+                listener.set_inheritable(False)
+                listener.setblocking(True)
+                server = self.make_server(host, port, idle_timeout=idle_timeout, listener=listener)
+            except BaseException:
+                listener.close()
+                raise
+        else:
+            server = self.make_server(host, port, idle_timeout=idle_timeout)
         m = self.manifest.model
         log.info("plugin listening", extra={"plugin": m.id, "version": m.version, "address": f"http://{host}:{server.server_port}",
                                             "manifest_digest": self.manifest.digest})

@@ -155,6 +155,10 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "inherit_listener": {
+          "type": "boolean",
+          "description": "The local command accepts a bound TCP listener through QUIVR_PLUGIN_LISTEN_FD on Unix."
         }
       }
     },

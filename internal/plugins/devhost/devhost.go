@@ -58,7 +58,7 @@ type Options struct {
 	Host            string           // defaults to 127.0.0.1
 	Port            int              // 0 picks a free port
 	InheritListener bool             // pass a bound listener on Unix
-	Listener        *net.TCPListener // optional caller-owned listener when InheritListener is true
+	Listener        *net.TCPListener // optional caller-owned listener bound on Host when inheriting
 	Env             []string         // extra environment entries
 	Output          io.Writer        // receives the plugin's stdout and stderr; nil discards
 }
@@ -77,11 +77,11 @@ type Process struct {
 
 // Listen binds a TCP listener for a plugin. Port zero lets the kernel choose.
 func Listen(host string, port int) (*net.TCPListener, error) {
-	addr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	listener, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return nil, err
 	}
-	return net.ListenTCP("tcp", addr)
+	return listener.(*net.TCPListener), nil
 }
 
 // FreePort probes for a port for plugins that bind their own listener. The

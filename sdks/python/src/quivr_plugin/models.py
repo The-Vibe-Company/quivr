@@ -420,6 +420,7 @@ class RunCommand(Model):
     "Language-neutral local development command (argv, no shell)."
 
     command: list[str]
+    inherit_listener: bool | None = None
 
 
 @dataclass(kw_only=True)

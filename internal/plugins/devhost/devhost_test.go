@@ -59,11 +59,12 @@ func start(t *testing.T, dir string, env ...string) *devhost.Process {
 	t.Cleanup(cancel)
 	var logs strings.Builder
 	p, err := devhost.Start(devhost.Options{
-		Dir:      dir,
-		Command:  fakeplugin.Command(),
-		Manifest: filepath.Join(dir, plugins.ManifestFile),
-		Env:      append([]string{fakeplugin.EnvEnable + "=1"}, env...),
-		Output:   &logs,
+		Dir:             dir,
+		Command:         fakeplugin.Command(),
+		Manifest:        filepath.Join(dir, plugins.ManifestFile),
+		Env:             append([]string{fakeplugin.EnvEnable + "=1"}, env...),
+		Output:          &logs,
+		InheritListener: true,
 	})
 	if err != nil {
 		t.Fatal(err)

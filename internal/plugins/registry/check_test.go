@@ -80,7 +80,7 @@ func TestRegistrationCheckRunsTheContractRunner(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			proc, err := devhost.Start(devhost.Options{Command: fakeplugin.Command(), Manifest: tc.manifest, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + tc.mode}})
+			proc, err := devhost.Start(devhost.Options{Command: fakeplugin.Command(), InheritListener: true, Manifest: tc.manifest, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + tc.mode}})
 			if err != nil {
 				t.Fatal(err)
 			}

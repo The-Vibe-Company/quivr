@@ -430,7 +430,10 @@ func (r *run) reach(ctx context.Context) (*devhost.Process, bool) {
 			raw, _ := json.Marshal(r.signing)
 			env = []string{plugins.EnvPluginSigningKeys + "=" + string(raw)}
 		}
-		proc, err = devhost.Start(devhost.Options{Dir: dir, Command: r.m.Run.Command, Manifest: r.report.Plugin.ManifestPath, Output: output, Env: env})
+		proc, err = devhost.Start(devhost.Options{
+			Dir: dir, Command: r.m.Run.Command, Manifest: r.report.Plugin.ManifestPath,
+			Output: output, Env: env, InheritListener: r.m.Run.InheritListener,
+		})
 		if err == nil {
 			r.baseURL = proc.BaseURL
 			r.report.Target.BaseURL = proc.BaseURL

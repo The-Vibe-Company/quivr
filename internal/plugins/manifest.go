@@ -293,7 +293,8 @@ type Secret struct {
 }
 
 type Run struct {
-	Command []string `json:"command"`
+	Command         []string `json:"command"`
+	InheritListener bool     `json:"inherit_listener,omitempty"`
 }
 
 // RangeCheck reports a declared range against the version this engine offers.

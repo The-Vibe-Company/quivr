@@ -1043,12 +1043,21 @@ language and the Contract Runner, but not the engine.
 | `QUIVR_PLUGIN_PORT` | Port assigned for the session |
 | `QUIVR_PLUGIN_MANIFEST` | Absolute path of the inspected `quivr-plugin.yaml` |
 
-The plugin must serve the routes above on that address. On Linux, for 60
-seconds, the kernel gives the assigned port to no socket that asks for any free
-port, so the plugin's listener must set `SO_REUSEADDR`, as Go's `net.Listen`
-and Python's `http.server` do. A process that binds that exact port with
-`SO_REUSEADDR` can still take it. `dev` stops the plugin with SIGTERM, then
-SIGKILL after five seconds.
+The plugin serves the routes above on that address. On Unix, a manifest with
+`run.inherit_listener: true` tells `quivr plugin dev` and `quivr plugin test`
+to bind a TCP listener before launch and pass its descriptor number in
+`QUIVR_PLUGIN_LISTEN_FD`. The plugin serves from that listener directly. The Go
+SDK's `Serve` and `ServeReady` and the Python SDK's `serve` accept it. Run
+commands must preserve the descriptor, for example by launching the executable
+directly or using a wrapper that calls `exec`. Launch a prebuilt Go binary
+when opting in because `go run` drops inherited descriptors. `dev --watch`
+keeps the same listener bound across restarts.
+
+When the descriptor is absent, the plugin binds the host and port itself.
+On Linux, automatically chosen ports use a best-effort `TIME_WAIT` reservation,
+so self-binding plugins should set `SO_REUSEADDR` as Go's `net.Listen` and
+Python's `http.server` do. `dev` stops the plugin with SIGTERM and sends
+SIGKILL after five seconds if needed.
 
 **Invocation fixtures** (`plugin-fixture.schema.json`) name an input file,
 relative to the fixture, with its media type and optional `configuration`,

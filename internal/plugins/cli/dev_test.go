@@ -102,6 +102,7 @@ contributions:
   normalizer:
     media_types: [text/markdown]
 run:
+  inherit_listener: true
   command: %s
 `, command)
 	writeFile(t, filepath.Join(dir, plugins.ManifestFile), []byte(manifest))

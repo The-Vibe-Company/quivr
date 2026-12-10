@@ -51,7 +51,7 @@ func TestAssignedPortStaysReservedForThePlugin(t *testing.T) {
 
 	dir, _ := writePlugin(t)
 	p, err := devhost.Start(devhost.Options{
-		Dir: dir, Command: []string{fakeplugin.Command()[0], "-test.run=^TestAssignedPortStaysReservedForThePlugin$"},
+		Dir: dir, Command: []string{os.Args[0], "-test.run=^TestAssignedPortStaysReservedForThePlugin$"},
 		Manifest: filepath.Join(dir, plugins.ManifestFile), InheritListener: true,
 		Env: []string{gatedChild + "=" + gate.Addr().String()},
 	})
