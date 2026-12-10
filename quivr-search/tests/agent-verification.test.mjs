@@ -58,6 +58,24 @@ test("a handle reaches the browser only for a passage verified before the answer
   });
 });
 
+test("a quotation of the cited passage keeps its marker through the whole turn, an unrelated one does not", async (t) => {
+  const SENTENCE = "The harbour footbridge opened to walkers on 3 March 2025, after two years of works.";
+  const answering = (write) => ({ body }) =>
+    synthesis(body) ? say(write(handleOf(body, "The harbour footbridge"))) : [callTool("search", { query: "harbour footbridge" }), say("Fin.")][toolResults(body)];
+  const real = await startAgent(t, { script: answering((n) => `« ${SENTENCE} » — *Harbour footbridge* [${n}]`) });
+  const { message } = await ask(real.url, "Quote the harbour footbridge note.");
+  const text = parts(message, "text").map((p) => p.text).join("");
+  // The quotation is published, under the handle of the passage that holds it, and nothing was removed.
+  assert.match(text, new RegExp(`^« ${SENTENCE} » \\[(\\d+)\\] — \\*Harbour footbridge\\* \\[\\1\\]$`, "u"));
+  assert.equal(parts(message, "data-citation").length, 1);
+  assert.ok(!parts(message, "data-caveat").some((p) => p.data.kind === "unsupported_removed"));
+  // The same attribution after a quotation the passage does not hold: the quotation goes, the attribution stays.
+  const invented = await startAgent(t, { script: answering((n) => `« The footbridge cost forty million euros in total. » — *Harbour footbridge* [${n}]`) });
+  const other = await ask(invented.url, "Quote the harbour footbridge note.");
+  assert.match(parts(other.message, "text").map((p) => p.text).join(""), /^— \*Harbour footbridge\* \[\d+\]$/u);
+  assert.ok(parts(other.message, "data-caveat").some((p) => p.data.kind === "unsupported_removed"));
+});
+
 test("with no verified evidence the answer is always the server's refusal, even when research never searched", async (t) => {
   const { url, modelRequests } = await startAgent(t, {
     script: ({ body }) => (synthesis(body) ? say("Le pont a ouvert le 3 mars 2025.") : say("Fin.")),

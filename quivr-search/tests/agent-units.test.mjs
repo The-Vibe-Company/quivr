@@ -443,6 +443,46 @@ test("a marker backs only the claim it ends: an uncited sentence is never publis
   for (let cut = 1; cut < answer.length; cut++) assert.deepEqual(run([1, 2], [answer.slice(0, cut), answer.slice(cut)]), whole, `cut at ${cut}`);
 });
 
+test("a quotation is kept with its marker only when a passage that marker names holds it verbatim", () => {
+  const passages = new Map([
+    [1, "Le balancier a été révisé. La jauge était étalonnée. Le registre fut clos en mai."],
+    [2, "Autre note : le pont a coûté 40 millions d’euros au total."],
+  ]);
+  const run = (deltas, allowed = [1, 2]) => {
+    const gate = new AnswerGate(new Set(allowed), passages);
+    const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
+    return { out, cited: [...gate.cited], removed: gate.removed };
+  };
+  const source = "— *Carnet du balancier violet*";
+  // The real shape: a quoted sentence, then its attribution, one marker. The marker the model wrote backs both.
+  assert.deepEqual(run([`« La jauge était étalonnée. » ${source} [1]`]), { out: `« La jauge était étalonnée. » [1] ${source} [1]`, cited: [1], removed: 0 });
+  assert.deepEqual(run([`- « La jauge était étalonnée. »\n- ${source} [1]`]), { out: `- « La jauge était étalonnée. » [1]\n- ${source} [1]`, cited: [1], removed: 0 });
+  // Only a handle whose passage holds it backs it: the other handle of the run is the attribution's alone.
+  assert.equal(run([`« La jauge était étalonnée. » ${source} [2][1]`]).out, `« La jauge était étalonnée. » [1] ${source} [2][1]`);
+  assert.equal(run([`« le pont a coûté 40 millions d’euros au total. » ${source} [1][2]`]).out, `« le pont a coûté 40 millions d’euros au total. » [2] ${source} [1][2]`);
+  // Everything else is the claim with no marker it was: the attribution keeps its marker, nothing else is rescued.
+  for (const [what, text] of [
+    ["a quotation the passages do not hold", `« Le pont a coûté 40 millions. » ${source} [1]`],
+    ["a quotation held only by a handle the run does not name", `« le pont a coûté 40 millions d’euros au total. » ${source} [1]`],
+    ["a verbatim sentence that is not quoted", `La jauge était étalonnée. ${source} [1]`],
+    ["a paraphrase in quotation marks", `« La jauge avait été calibrée. » ${source} [1]`],
+    ["a quotation that is not exact (case)", `« la jauge était étalonnée. » ${source} [1]`],
+    ["a fragment too short to ground anything", `« La jauge. » ${source} [1]`],
+    ["a quotation with words of the model before it", `Il écrit : « La jauge était étalonnée. » ${source} [1]`],
+  ]) assert.deepEqual(run([text]), { out: `${source} [1]`, cited: [1], removed: 1 }, what);
+  // A claim next to a genuine quotation is judged on its own: an unsupported one is still removed.
+  assert.deepEqual(run([`« La jauge était étalonnée. » Le pont a coûté 40 millions. ${source} [1]`]), { out: `« La jauge était étalonnée. » [1] ${source} [1]`, cited: [1], removed: 1 });
+  // A marker that names nothing verified backs nothing, a quotation included.
+  assert.deepEqual(run([`« La jauge était étalonnée. » ${source} [9]`]), { out: "", cited: [], removed: 2 });
+  // Without the passages (the default) nothing is rescued: the rule only ever adds what a passage holds.
+  const bare = new AnswerGate(new Set([1]));
+  assert.equal(bare.push(`« La jauge était étalonnée. » ${source} [1]`) + bare.flush(), `${source} [1]`);
+  // The same answer, split anywhere, publishes the same text and the same count.
+  const answer = `Voici : « La jauge était étalonnée. » ${source} [1]. « Le registre fut clos en mai. » ${source} [1]`;
+  const whole = run([answer]);
+  for (let cut = 1; cut < answer.length; cut++) assert.deepEqual(run([answer.slice(0, cut), answer.slice(cut)]), whole, `cut at ${cut}`);
+});
+
 test("claims are read on what a reader sees: emphasis does not hide a sentence boundary, a list number is not content", () => {
   const run = (allowed, deltas) => {
     const gate = new AnswerGate(new Set(allowed));

@@ -99,8 +99,8 @@ export class AnswerGate {
   readonly markdown = new MarkdownGuard();
   readonly claims: CitedClaims;
 
-  constructor(allowed: ReadonlySet<number>) {
-    this.claims = new CitedClaims(allowed);
+  constructor(allowed: ReadonlySet<number>, passages?: ReadonlyMap<number, string>) {
+    this.claims = new CitedClaims(allowed, passages);
   }
 
   /** The answer was the sentinel: the caller writes the fixed refusal in its place. */

@@ -26,6 +26,14 @@
 // This is provenance, not entailment: nothing here checks that a claim follows from the passage its
 // marker names. That is a question of the answer's quality, and an evaluation answers it.
 //
+// One quotation is a claim on its own. A unit that is wholly a quotation (« … », “ … ” or "…") is kept, with the
+// marker that follows it, when its text is an exact code-point substring of the canonical text of a verified passage that
+// marker names, and then only under the handles of the run whose passage contains it: the marker the model wrote is
+// the one used, and a handle whose passage does not hold the quotation never backs it. `« La jauge était étalonnée. » — *Titre* [1]`
+// keeps its quotation, as `« La jauge était étalonnée. » [1]` does. A paraphrase, a quotation the passage does not hold
+// (or holds only under another handle), a sentence that is not quoted and a quotation of fewer than MIN_QUOTE_WORDS words
+// are claims with no marker and are dropped as before.
+//
 // It works on the stream, holding only what it needs to decide, so the answer appears claim by claim.
 const NUMBERS = String.raw`\d{1,3}(?:\s*[,;]\s*\d{1,3})*`;
 /** A run of adjacent markers: `[1]`, `[1, 2]`, `[1][3]`. */
@@ -33,6 +41,11 @@ const RUN = new RegExp(String.raw`^\[${NUMBERS}\](?:\s*\[${NUMBERS}\])*`, "u");
 /** The start of a marker that more text could complete. */
 const PREFIX = /^\[[\d\s,;]{0,30}$/u;
 const SAYS_SOMETHING = /[\p{L}\p{N}]/u;
+/** A unit that is only a quotation: its delimiters around the quoted text, and what closes the sentence after. */
+const QUOTATION = /^(?:«|“|")\s*(.+?)\s*(?:»|”|")[\s\p{P}]*$/su;
+const WORD = /[\p{L}\p{N}]+/gu;
+/** Fewer words than this is a fragment that sits in nearly any passage, so it grounds nothing. */
+const MIN_QUOTE_WORDS = 3;
 const SPACE = /\s/u;
 const STOP = /[.!?…]/u;
 /** What closes a sentence after its full stop without being part of the next one: `.”`, `.)`, `.»`. */
@@ -246,6 +259,8 @@ export class CitedClaims {
   /** Whether anything has been published. */
   published = false;
   #allowed: ReadonlySet<number>;
+  /** The canonical text of each verified passage, by handle: what a quotation must be an exact substring of. */
+  #passages: ReadonlyMap<number, string>;
   #claim = "";
   #held = "";
   /** Whether `#claim` begins a line: true for the start of the answer, false after a marker. */
@@ -255,8 +270,16 @@ export class CitedClaims {
   /** The line the text so far ends on. */
   #line: Line = { lead: "", prefix: "", kept: false };
 
-  constructor(allowed: ReadonlySet<number>) {
+  constructor(allowed: ReadonlySet<number>, passages: ReadonlyMap<number, string> = new Map()) {
     this.#allowed = allowed;
+    this.#passages = passages;
+  }
+
+  /** The handles, among `markers`, whose verified passage holds the quotation that `unit` is wholly made of. */
+  #quotedBy(stretch: string, kind: Uint8Array, unit: Unit, markers: readonly number[]): number[] {
+    const quoted = QUOTATION.exec(seen(stretch, kind, unit.start, unit.start + unit.text.length).trim())?.[1];
+    if (!quoted || (quoted.match(WORD)?.length ?? 0) < MIN_QUOTE_WORDS) return [];
+    return markers.filter((n) => this.#passages.get(n)?.includes(quoted));
   }
 
   /** Feeds visible text; returns the claims that can be published now. */
@@ -328,12 +351,23 @@ export class CitedClaims {
     const kind = markupOf(stretch, this.#lineStart);
     // Punctuation that closes the claim before this stretch stays with that claim.
     const tail = this.#lineStart ? 0 : tailOf(stretch, kind);
-    const [entry, fresh] = [this.#line, this.#lineStart];
-    this.#lineStart = false;
     const verified = [...new Set([...markers.matchAll(/\d+/gu)].map((m) => Number(m[0])))].filter((n) => this.#allowed.has(n));
     const units = unitsOf(stretch, kind, tail);
     let last = -1;
     for (let i = units.length - 1; i >= 0 && last < 0; i--) if (units[i].says) last = i;
+    // A quotation the marker's passage holds verbatim, before the claim the marker closes: settled first, as if the model had
+    // written the marker right after it, under only the handles whose passage holds it; the rest of the stretch follows.
+    for (let i = 0; i < last; i++) {
+      const handles = units[i].says ? this.#quotedBy(stretch, kind, units[i], verified) : [];
+      if (!handles.length) continue;
+      const end = units[i].start + units[i].text.length;
+      this.#claim = `${stretch.slice(0, end)} `;
+      const head = this.#settle(handles.map((n) => `[${n}]`).join(""));
+      this.#claim = stretch.slice(end);
+      return head + this.#settle(markers);
+    }
+    const [entry, fresh] = [this.#line, this.#lineStart];
+    this.#lineStart = false;
     this.removed += claimCount(units.slice(0, Math.max(last, 0)));
     const keep = last >= 0 && verified.length > 0;
     // Where the text now ends: the line it is on, and whether a claim of that line is published.
