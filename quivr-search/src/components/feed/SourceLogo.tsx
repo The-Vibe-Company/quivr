@@ -140,6 +140,9 @@ function settle(connectorId: string, image: HTMLImageElement) {
     try {
       ready.set(connectorId, round(image));
     } catch {
+      // A tainted canvas (an SVG logo, say) cannot be read again: drop the
+      // shared scratch pair so it does not poison the next logo's rounding.
+      scratch = null;
       ready.set(connectorId, image.src);
     }
   }

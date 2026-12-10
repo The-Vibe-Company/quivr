@@ -5,9 +5,48 @@ import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from . import plugin_boundary as pb
+else:
+    import plugin_boundary as pb
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "plugin_boundary.py"
 INTERNAL = "github.com/The-Vibe-Company/quivr/internal"
+
+
+def legacy_imports(source: str) -> list[str]:
+    tokens = [
+        match.group(0)
+        for match in pb._GO_TOKEN.finditer(source)
+        if not match.group(0).startswith(("//", "/*"))
+    ]
+    found: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if tokens[i] != "import":
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            break
+        if tokens[i] == "(":
+            i += 1
+            while i < n and tokens[i] != ")":
+                tok = tokens[i]
+                if tok[0] in ('"', "`"):
+                    found.append(pb._unquote(tok))
+                i += 1
+            if i < n and tokens[i] == ")":
+                i += 1
+        elif tokens[i][0] in ('"', "`"):
+            found.append(pb._unquote(tokens[i]))
+            i += 1
+        elif i + 1 < n and tokens[i + 1][0] in ('"', "`"):
+            found.append(pb._unquote(tokens[i + 1]))
+            i += 2
+    return found
 
 
 class PluginBoundaryTest(unittest.TestCase):
@@ -81,6 +120,70 @@ class PluginBoundaryTest(unittest.TestCase):
             "plugins/work/go.work: uses or replaces the engine module",
         ):
             self.assertIn(expected, result.stderr)
+
+    def test_single_walk_matches_legacy_discovery_order(self):
+        root = self.tree({
+            "plugins/b/main.go": "package main\n",
+            "plugins/a/z.go": "package a\n",
+            "plugins/a/nested/y.go": "package nested\n",
+            "plugins/a/go.mod": "module example.com/a\n",
+            "plugins/a/nested/go.work": "go 1.24\n",
+            "plugins/node_modules/ignored.go": f'package x\n\nimport "{INTERNAL}/nm"\n',
+            "plugins/testdata/ignored.go": f'package x\n\nimport "{INTERNAL}/td"\n',
+            "plugins/.git/ignored.go": f'package x\n\nimport "{INTERNAL}/git"\n',
+            "sdks/go/s/s.go": "package s\n",
+            "sdks/go/s/go.mod": "module example.com/s\n",
+            "deploy/plugins/main.go": "package main\n",
+            "deploy/plugins/go.work": "go 1.24\n",
+        })
+        legacy = [[], [], []]
+        for tree in pb.TREES:
+            base = root / tree
+            if not base.is_dir():
+                continue
+            for kind, pattern in enumerate(("*.go", "go.mod", "go.work")):
+                legacy[kind].extend(
+                    path
+                    for path in sorted(base.rglob(pattern))
+                    if not pb.SKIP.intersection(path.relative_to(root).parts)
+                )
+        self.assertEqual(pb.files(root), tuple(legacy))
+
+    def test_pruned_directories_are_not_scanned_for_violations(self):
+        root = self.tree({
+            "plugins/ok/main.go": f'package main\n\nimport "{INTERNAL}/ok"\n',
+            "plugins/node_modules/bad.go": f'package x\n\nimport "{INTERNAL}/nm"\n',
+            "plugins/testdata/bad.go": f'package x\n\nimport "{INTERNAL}/td"\n',
+            "plugins/.git/bad.go": f'package x\n\nimport "{INTERNAL}/git"\n',
+            "plugins/__pycache__/bad.go": f'package x\n\nimport "{INTERNAL}/py"\n',
+            "plugins/venv/bad.go": f'package x\n\nimport "{INTERNAL}/venv"\n',
+            "plugins/.venv/bad.go": f'package x\n\nimport "{INTERNAL}/dotvenv"\n',
+        })
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"plugins/ok/main.go: imports {INTERNAL}/ok", result.stderr)
+        for skipped in ("node_modules", "testdata", ".git", "__pycache__", "venv", ".venv"):
+            self.assertNotIn(f"/{skipped}/bad.go", result.stderr)
+
+    def test_imports_match_full_scan_for_valid_go(self):
+        sources = (
+            'package main; import "fmt"\n',
+            f'package main\n\nimport (\n\t"fmt"\n\tcontent "{INTERNAL}/content"\n)\n\nvar x = 1\n',
+            f'//go:build linux\n\npackage x\n\nimport _ "{INTERNAL}/plugins"\n\ntype T struct{{}}\n',
+            'package p\n\nimport (\n\talias `example.com/x`\n\t_ `example.com/y`\n)\n\nconst c = `import "fake"`\n',
+            'package p\n\n// import "' + INTERNAL + '/commented"\nimport "fmt" // trailing\n\nfunc f() { _ = "import \\"x\\"" }\n',
+        )
+        for source in sources:
+            self.assertEqual(pb.imports(source), legacy_imports(source), source)
+
+    def test_imports_stop_lexing_at_top_level_declarations(self):
+        source = (
+            "package main\n\n"
+            'import "fmt"\n\n'
+            "func f() {}\n\n"
+            f'import "{INTERNAL}/late"\n'
+        )
+        self.assertEqual(pb.imports(source), ["fmt"])
 
 
 if __name__ == "__main__":
