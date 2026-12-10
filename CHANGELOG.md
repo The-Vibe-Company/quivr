@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.29.1](https://github.com/The-Vibe-Company/quivr/compare/v2.29.0...v2.29.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **devhost:** make plugin port reservation handoff exclusive under concurrent tests ([#4729](https://github.com/The-Vibe-Company/quivr/issues/4729)) ([ad02fbb](https://github.com/The-Vibe-Company/quivr/commit/ad02fbbdf16a39c69c5617afc0ecb34835cc6e0d))
+* **postgres:** keep a facet snapshot when one field has too many values ([#4741](https://github.com/The-Vibe-Company/quivr/issues/4741)) ([54b36fc](https://github.com/The-Vibe-Company/quivr/commit/54b36fcb6f4dea77b169e299ceb2314efa7ec05e))
+* **postgres:** retire unstubbable version repair candidates ([#4739](https://github.com/The-Vibe-Company/quivr/issues/4739)) ([d0865a9](https://github.com/The-Vibe-Company/quivr/commit/d0865a90a36e2b4a6acf3ef097b94b6e0a97d609))
+
+
+### Performance Improvements
+
+* **ci:** parallelize codegen and roundtrips in contracts.sh ([#4730](https://github.com/The-Vibe-Company/quivr/issues/4730)) ([3ce802c](https://github.com/The-Vibe-Company/quivr/commit/3ce802cd1b5ce0baf87d3b4845c56f5ad91a0d45))
+* **postgres:** keep inline quivr.metadata stub on extensions offload to skip cold blob hydration ([#4731](https://github.com/The-Vibe-Company/quivr/issues/4731)) ([c5ef36f](https://github.com/The-Vibe-Company/quivr/commit/c5ef36fb420682d1eadf0c9920da58170a04963d))
+* **web:** make Explorer categories instant with SWR facet cache, startup pre-warm, and persistent tab cache ([#4728](https://github.com/The-Vibe-Company/quivr/issues/4728)) ([5e7ba1f](https://github.com/The-Vibe-Company/quivr/commit/5e7ba1fc58740f76d2dae40fd2489e81c0e38e71))
+
 ## [2.29.0](https://github.com/The-Vibe-Company/quivr/compare/v2.28.0...v2.29.0) (2026-12-10)
 
 

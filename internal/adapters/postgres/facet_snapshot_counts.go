@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -15,16 +14,17 @@ import (
 
 var snapshotModalities = [...]string{"", content.ModalityText, content.ModalityImage, content.ModalityAudio, content.ModalityVideo}
 
-// Hard memory and cardinality ceilings for in-process sliced snapshot
-// accumulation. Generously accommodates normal corpora plus multiple 100k-day
-// datetime fields (~2.2 MiB each), while preventing high-cardinality fields on
-// 100M+ corpora from OOM-killing the API process.
+// Hard memory ceilings for in-process sliced snapshot accumulation, shared
+// equally by the fields of a Corpus. Generously accommodates normal Corpora
+// plus multiple 100k-day datetime fields (~2.2 MiB each). A field that holds
+// more distinct values than its share (an author or subject field on a
+// 100M+ Corpus) keeps its most frequent ones and is stored as approximate:
+// failing the whole refresh instead would leave the Corpus without a
+// snapshot, and every fast read across it on a sample.
 const (
 	facetSnapshotMaxAccumulatorEntries = 1_000_000
 	facetSnapshotMaxAccumulatorBytes   = 64 << 20 // 64 MiB of tracked raw value bytes
 )
-
-var errSnapshotCardinalityExceeded = errors.New("facet snapshot accumulator cardinality budget exceeded")
 
 // snapshotSlice is a half-open range [lower, upper) over records.id COLLATE "C".
 // An omitted lower bound means (-inf, upper); an omitted upper bound means [lower, +inf).
@@ -75,18 +75,28 @@ func facetSnapshotSlices(count int) []snapshotSlice {
 }
 
 type facetSnapshotAccumulator struct {
-	fields       []content.FacetField
-	counts       [len(snapshotModalities)]int64
-	maxEntries   int
-	maxBytes     int64
-	totalEntries int
-	totalBytes   int64
+	fields []content.FacetField
+	counts [len(snapshotModalities)]int64
+	// A field holds at most fieldEntries[i] values and fieldBytes bytes of
+	// them (not limited when zero); one that would hold more drops its least
+	// frequent half first.
+	fieldEntries []int
+	fieldBytes   int64
 	// buckets[fieldIdx][rawJSONValue] -> index into entryCounts so repeated
 	// hits across slices update counts in place with zero string allocations.
 	buckets     []map[string]int
 	entryCounts [][len(snapshotModalities)]int64
+	// free lists the entryCounts slots of dropped values, for reuse.
+	free []int
+	// bytes tracks the raw value bytes each field holds.
+	bytes []int64
+	// approximate marks the fields that dropped values: their counts are
+	// lower bounds and their most frequent values may be incomplete.
+	approximate []bool
 }
 
+// newFacetSnapshotAccumulator bounds the Corpus's fields to the shared
+// ceilings; a ceiling of zero or less leaves its dimension unbounded.
 func newFacetSnapshotAccumulator(fields []content.FacetField) *facetSnapshotAccumulator {
 	return newFacetSnapshotAccumulatorWithBudget(fields, facetSnapshotMaxAccumulatorEntries, facetSnapshotMaxAccumulatorBytes)
 }
@@ -96,12 +106,25 @@ func newFacetSnapshotAccumulatorWithBudget(fields []content.FacetField, maxEntri
 	for i := range buckets {
 		buckets[i] = make(map[string]int)
 	}
-	return &facetSnapshotAccumulator{
-		fields:     fields,
-		maxEntries: maxEntries,
-		maxBytes:   maxBytes,
-		buckets:    buckets,
+	a := &facetSnapshotAccumulator{
+		fields:       fields,
+		fieldEntries: make([]int, len(fields)),
+		buckets:      buckets,
+		bytes:        make([]int64, len(fields)),
+		approximate:  make([]bool, len(fields)),
 	}
+	share := max(len(fields), 1)
+	for i, f := range fields {
+		if maxEntries > 0 {
+			// A field always holds twice what its snapshot keeps (a date
+			// field its whole range of days) before it drops anything.
+			a.fieldEntries[i] = max(maxEntries/share, 2*f.Limit, 2)
+		}
+	}
+	if maxBytes > 0 {
+		a.fieldBytes = max(maxBytes/int64(share), 1)
+	}
+	return a
 }
 
 func (a *facetSnapshotAccumulator) addMembership(mask int, count int64) {
@@ -115,22 +138,25 @@ func (a *facetSnapshotAccumulator) addMembership(mask int, count int64) {
 	}
 }
 
-func (a *facetSnapshotAccumulator) addValue(mask, field int, value []byte, count int64) error {
+func (a *facetSnapshotAccumulator) addValue(mask, field int, value []byte, count int64) {
 	if count == 0 || field < 0 || field >= len(a.buckets) {
-		return nil
+		return
 	}
 	m := a.buckets[field]
 	idx, ok := m[string(value)]
 	if !ok {
-		nextEntries := a.totalEntries + 1
-		nextBytes := a.totalBytes + int64(len(value))
-		if (a.maxEntries > 0 && nextEntries > a.maxEntries) || (a.maxBytes > 0 && nextBytes > a.maxBytes) {
-			return fmt.Errorf("%w: entries=%d bytes=%d", errSnapshotCardinalityExceeded, nextEntries, nextBytes)
+		size := int64(len(value))
+		if (a.fieldEntries[field] > 0 && len(m)+1 > a.fieldEntries[field]) || (a.fieldBytes > 0 && a.bytes[field]+size > a.fieldBytes) {
+			a.dropLeastFrequent(field)
 		}
-		a.totalEntries = nextEntries
-		a.totalBytes = nextBytes
-		idx = len(a.entryCounts)
-		a.entryCounts = append(a.entryCounts, [len(snapshotModalities)]int64{})
+		if n := len(a.free); n > 0 {
+			idx, a.free = a.free[n-1], a.free[:n-1]
+			a.entryCounts[idx] = [len(snapshotModalities)]int64{}
+		} else {
+			idx = len(a.entryCounts)
+			a.entryCounts = append(a.entryCounts, [len(snapshotModalities)]int64{})
+		}
+		a.bytes[field] += size
 		m[string(value)] = idx
 	}
 	c := &a.entryCounts[idx]
@@ -140,7 +166,43 @@ func (a *facetSnapshotAccumulator) addValue(mask, field int, value []byte, count
 			c[mode] += count
 		}
 	}
-	return nil
+}
+
+// dropLeastFrequent keeps the most frequent half of a field's values, by
+// count and then in byte order of the value, and frees the rest. A value
+// dropped here and counted again later restarts from zero, so the field's
+// counts are lower bounds from then on.
+func (a *facetSnapshotAccumulator) dropLeastFrequent(field int) {
+	type entry struct {
+		value string
+		idx   int
+	}
+	m := a.buckets[field]
+	ranked := make([]entry, 0, len(m))
+	for value, idx := range m {
+		ranked = append(ranked, entry{value, idx})
+	}
+	sort.Slice(ranked, func(x, y int) bool {
+		if cx, cy := a.entryCounts[ranked[x].idx][0], a.entryCounts[ranked[y].idx][0]; cx != cy {
+			return cx > cy
+		}
+		return ranked[x].value < ranked[y].value
+	})
+	keep, kept := 0, int64(0)
+	for keep < len(ranked) && (a.fieldEntries[field] <= 0 || keep < a.fieldEntries[field]/2) {
+		size := int64(len(ranked[keep].value))
+		if a.fieldBytes > 0 && kept+size > a.fieldBytes/2 {
+			break
+		}
+		kept += size
+		keep++
+	}
+	for _, e := range ranked[keep:] {
+		delete(m, e.value)
+		a.free = append(a.free, e.idx)
+	}
+	a.bytes[field] = kept
+	a.approximate[field] = a.approximate[field] || keep < len(ranked)
 }
 
 func (a *facetSnapshotAccumulator) build() facetSnapshot {
@@ -184,16 +246,29 @@ func (a *facetSnapshotAccumulator) build() facetSnapshot {
 		}
 	}
 	snap := facetSnapshot{
-		Fields:     snapshotFields(a.fields, modeBuckets[0]),
+		Fields:     a.markApproximate(snapshotFields(a.fields, modeBuckets[0])),
 		Modalities: make(map[string]snapshotModality, len(snapshotModalities)-1),
 	}
 	for i, mode := range snapshotModalities[1:] {
 		snap.Modalities[mode] = snapshotModality{
 			Count:  a.counts[i+1],
-			Fields: snapshotFields(a.fields, modeBuckets[i+1]),
+			Fields: a.markApproximate(snapshotFields(a.fields, modeBuckets[i+1])),
 		}
 	}
 	return snap
+}
+
+// markApproximate labels the fields that dropped values. Their kept values
+// are never a complete list, however few remain in a modality.
+func (a *facetSnapshotAccumulator) markApproximate(fields map[string]snapshotField) map[string]snapshotField {
+	for i, f := range a.fields {
+		if a.approximate[i] {
+			field := fields[f.Field]
+			field.Complete, field.Approximate = false, true
+			fields[f.Field] = field
+		}
+	}
+	return fields
 }
 
 // The route fence, membership and counts share one statement snapshot. In
@@ -263,7 +338,8 @@ func (s RecordStore) scanFacetSnapshotSlice(ctx context.Context, tx pgx.Tx, org 
 			acc.addMembership(mask, count)
 			return nil
 		}
-		return acc.addValue(mask, field, value, count)
+		acc.addValue(mask, field, value, count)
+		return nil
 	})
 	return err
 }
