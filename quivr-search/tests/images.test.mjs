@@ -154,10 +154,11 @@ test("POST /demo/images/search validates query vs query_blob_id and corpus fence
   );
 });
 
-test("POST /demo/images/search Text->Image sends modalities with include_media and falls back on modality_filter_unavailable", async () => {
+test("POST /demo/images/search Text->Image sends modalities with include_media when allowlisted and falls back on modality_filter_unavailable", async () => {
   const sent = [];
   const images = createImages({
     readable: async () => ["demo", "wires"],
+    thumbnailOrigins: ["https://storage.example"],
     upstream: async (path, method, body) => {
       if (path === "/v0/search" && method === "POST") {
         sent.push(body);
@@ -230,6 +231,7 @@ test("POST /demo/images/search requests include_media and uses hydrated hit.medi
   let hasCaption = true;
   const images = createImages({
     readable: async () => ["wires"],
+    thumbnailOrigins: ["https://signed.example"],
     upstream: async (path, method, body) => {
       if (path === "/v0/search" && method === "POST") {
         assert.equal(body.query_blob_id, "blob_seed");
@@ -322,6 +324,7 @@ test("POST /demo/images/search keeps source.corpus_id photo hits on the compact 
   const calls = [];
   const images = createImages({
     readable: async () => ["photos"],
+    thumbnailOrigins: ["https://signed.example"],
     upstream: async (path, method = "GET") => {
       calls.push(`${method} ${path}`);
       if (path === "/v0/search" && method === "POST") {
@@ -1618,11 +1621,12 @@ test("warmCaptions hydrates leftover Versions with bounded parallelism", async (
   assert.equal(completed, total, "every leftover Version is hydrated");
 });
 
-test("POST /demo/images/search sends include_media, prefers valid HTTP(S) thumbnail_url, and falls back to proxy URL otherwise", async () => {
+test("POST /demo/images/search sends include_media, prefers allowlisted HTTP(S) thumbnail_url, and falls back to proxy URL otherwise", async () => {
   const sent = [];
   const images = createImages({
     readable: async () => ["photos"],
     records: createRecordReads(),
+    thumbnailOrigins: ["https://storage.example", "http://127.0.0.1:9000"],
     upstream: async (path, method = "GET", body) => {
       if (path === "/v0/search" && method === "POST") {
         sent.push(body);
@@ -1760,6 +1764,73 @@ test("POST /demo/images/search sends include_media, prefers valid HTTP(S) thumbn
                   blob_id: "blob_hydrated_proxy",
                 },
               },
+              // 7. Cross-origin thumbnail from an origin NOT in the allowlist -> proxy fallback & expires stripped.
+              {
+                record_id: "rec_unlisted_origin",
+                version_id: "ver_unlisted_origin",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Unlisted origin",
+                common_metadata: { caption: "Must reject non-allowlisted origin" },
+                rank: 9,
+                score: 0.8,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_unlisted_origin",
+                  thumbnail_url: "https://other-bucket.example/thumb.jpg?sig=nope",
+                  thumbnail_expires_at: "2030-01-02T03:06:05Z",
+                },
+              },
+              // 8. Scheme/port/credential mismatches -> proxy fallback.
+              {
+                record_id: "rec_scheme_mismatch",
+                version_id: "ver_scheme_mismatch",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Scheme mismatch",
+                common_metadata: { caption: "Must reject http when only https allowlisted" },
+                rank: 10,
+                score: 0.78,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_scheme_mismatch",
+                  thumbnail_url: "http://storage.example/bucket/thumb.jpg?sig=3",
+                },
+              },
+              {
+                record_id: "rec_port_mismatch",
+                version_id: "ver_port_mismatch",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Port mismatch",
+                common_metadata: { caption: "Must reject non-allowlisted port" },
+                rank: 11,
+                score: 0.76,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_port_mismatch",
+                  thumbnail_url: "https://storage.example:8443/bucket/thumb.jpg?sig=4",
+                },
+              },
+              {
+                record_id: "rec_userinfo",
+                version_id: "ver_userinfo",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Userinfo in URL",
+                common_metadata: { caption: "Must reject embedded credentials" },
+                rank: 12,
+                score: 0.74,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_userinfo",
+                  thumbnail_url: "https://user:pass@storage.example/bucket/thumb.jpg?sig=5",
+                },
+              },
             ],
           },
         };
@@ -1783,7 +1854,7 @@ test("POST /demo/images/search sends include_media, prefers valid HTTP(S) thumbn
     },
   });
 
-  const { data } = await images.search({ query: "harbor", limit: 10 });
+  const { data } = await images.search({ query: "harbor", limit: 16 });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].include_media, true);
 
@@ -1822,6 +1893,70 @@ test("POST /demo/images/search sends include_media, prefers valid HTTP(S) thumbn
     byId.get("rec_hydrated_proxy").media.thumbnail_url,
     "/demo/explore/records/rec_hydrated_proxy/versions/ver_rec_hydrated_proxy/parts/image/content?variant=thumbnail",
   );
+  assert.equal(
+    byId.get("rec_unlisted_origin").media.thumbnail_url,
+    "/demo/explore/records/rec_unlisted_origin/versions/ver_unlisted_origin/parts/image/content?variant=thumbnail",
+  );
+  assert.equal("thumbnail_expires_at" in byId.get("rec_unlisted_origin").media, false);
+  assert.equal(
+    byId.get("rec_scheme_mismatch").media.thumbnail_url,
+    "/demo/explore/records/rec_scheme_mismatch/versions/ver_scheme_mismatch/parts/image/content?variant=thumbnail",
+  );
+  assert.equal(
+    byId.get("rec_port_mismatch").media.thumbnail_url,
+    "/demo/explore/records/rec_port_mismatch/versions/ver_port_mismatch/parts/image/content?variant=thumbnail",
+  );
+  assert.equal(
+    byId.get("rec_userinfo").media.thumbnail_url,
+    "/demo/explore/records/rec_userinfo/versions/ver_userinfo/parts/image/content?variant=thumbnail",
+  );
+});
+
+test("POST /demo/images/search omits include_media and forces proxy URLs when thumbnailOrigins is not configured", async () => {
+  const sent = [];
+  const images = createImages({
+    readable: async () => ["photos"],
+    records: createRecordReads(),
+    upstream: async (path, method = "GET", body) => {
+      if (path === "/v0/search" && method === "POST") {
+        sent.push(body);
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_default",
+                version_id: "ver_default",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Default CSP mode",
+                common_metadata: { caption: "Must never expose cross-origin URL without allowlist" },
+                rank: 1,
+                score: 0.96,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_default",
+                  thumbnail_url: "https://storage.example/bucket/thumb.jpg?sig=blocked",
+                  thumbnail_expires_at: "2030-01-02T03:06:05Z",
+                },
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  });
+
+  const { data } = await images.search({ query: "harbor", limit: 5 });
+  assert.equal(sent.length, 1);
+  assert.equal("include_media" in sent[0], false);
+  assert.equal(
+    data.items[0].media.thumbnail_url,
+    "/demo/explore/records/rec_default/versions/ver_default/parts/image/content?variant=thumbnail",
+  );
+  assert.equal("thumbnail_expires_at" in data.items[0].media, false);
 });
 
 test("POST /demo/images/search retries cleanly without include_media on cores that reject the field", async () => {
@@ -1829,6 +1964,7 @@ test("POST /demo/images/search retries cleanly without include_media on cores th
   const images = createImages({
     readable: async () => ["photos"],
     records: createRecordReads(),
+    thumbnailOrigins: ["https://storage.example"],
     upstream: async (path, method = "GET", body) => {
       if (path === "/v0/search" && method === "POST") {
         sent.push(body);
@@ -1870,4 +2006,166 @@ test("POST /demo/images/search retries cleanly without include_media on cores th
     data.items[0].media.thumbnail_url,
     "/demo/explore/records/rec_legacy/versions/ver_legacy/parts/image/content?variant=thumbnail",
   );
+});
+
+test("server.mjs enforces QUIVR_THUMBNAIL_IMG_ORIGINS in both CSP img-src and /demo/images/search", async (t) => {
+  const core = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && url.pathname === "/v0/corpora") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ corpus_id: "demo", name: "Espace démo" }));
+    }
+    if (req.method === "GET" && url.pathname === "/v0/corpora/demo") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ corpus_id: "demo", name: "Espace démo" }));
+    }
+    if (req.method === "POST" && url.pathname === "/v0/search") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          items: [
+            {
+              record_id: "rec_allowed",
+              version_id: "ver_allowed",
+              corpus_id: "demo",
+              headline: "Allowed origin",
+              caption: "Served directly when allowlisted",
+              rank: 1,
+              score: 0.95,
+              modality: "image",
+              media: {
+                part_key: "image",
+                media_type: "image/jpeg",
+                blob_id: "blob_allowed",
+                thumbnail_url: "https://storage.example/bucket/allowed.jpg?sig=1",
+                thumbnail_expires_at: "2030-01-02T03:06:05Z",
+              },
+            },
+            {
+              record_id: "rec_other",
+              version_id: "ver_other",
+              corpus_id: "demo",
+              headline: "Unlisted origin",
+              caption: "Always proxied",
+              rank: 2,
+              score: 0.9,
+              modality: "image",
+              media: {
+                part_key: "image",
+                media_type: "image/jpeg",
+                blob_id: "blob_other",
+                thumbnail_url: "https://unlisted.example/bucket/other.jpg?sig=2",
+                thumbnail_expires_at: "2030-01-02T03:06:05Z",
+              },
+            },
+          ],
+        }),
+      );
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ message: "not found" }));
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+
+  const launch = async (extraEnv) => {
+    const child = spawn(process.execPath, ["server.mjs"], {
+      env: {
+        ...process.env,
+        PORT: "0",
+        HOST: "127.0.0.1",
+        QUIVR_API_URL: `http://127.0.0.1:${core.address().port}`,
+        QUIVR_API_KEY: "test-key",
+        DEMO_PASSWORD: "secret-password",
+        QUIVR_THUMBNAIL_IMG_ORIGINS: "",
+        ...extraEnv,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    t.after(() => child.kill());
+    const base = await new Promise((resolve, reject) => {
+      let out = "";
+      let errOut = "";
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error(`server did not start: ${errOut}`));
+      }, 10_000);
+      child.stdout.on("data", (chunk) => {
+        out += chunk.toString();
+        const m = out.match(/listening on 127\.0\.0\.1:(\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(`http://127.0.0.1:${m[1]}`);
+        }
+      });
+      child.stderr.on("data", (chunk) => {
+        errOut += chunk.toString();
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`server exited (${code}): ${errOut}`));
+      });
+    });
+    const login = await fetch(`${base}/demo/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: base },
+      body: JSON.stringify({ password: "secret-password" }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    return { base, cookie };
+  };
+
+  // 1. Default (unset/empty): CSP img-src stays strictly 'self' data: and all thumbnails use BFF proxy.
+  const def = await launch({});
+  const defRes = await fetch(`${def.base}/demo/images/search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: def.base, Cookie: def.cookie },
+    body: JSON.stringify({ query: "harbor" }),
+  });
+  assert.equal(defRes.status, 200);
+  assert.equal(
+    defRes.headers.get("content-security-policy"),
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  );
+  const defBody = await defRes.json();
+  assert.equal(
+    defBody.items[0].media.thumbnail_url,
+    "/demo/explore/records/rec_allowed/versions/ver_allowed/parts/image/content?variant=thumbnail",
+  );
+  assert.equal("thumbnail_expires_at" in defBody.items[0].media, false);
+  assert.equal(
+    defBody.items[1].media.thumbnail_url,
+    "/demo/explore/records/rec_other/versions/ver_other/parts/image/content?variant=thumbnail",
+  );
+
+  // 2. Configured: CSP img-src appends only exact validated origins; only matching origins expose direct URLs.
+  const cfg = await launch({
+    QUIVR_THUMBNAIL_IMG_ORIGINS: "https://storage.example, *, https:, https://bad.example/path",
+  });
+  const cfgRes = await fetch(`${cfg.base}/demo/images/search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: cfg.base, Cookie: cfg.cookie },
+    body: JSON.stringify({ query: "harbor" }),
+  });
+  assert.equal(cfgRes.status, 200);
+  assert.equal(
+    cfgRes.headers.get("content-security-policy"),
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://storage.example; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  );
+  const cfgBody = await cfgRes.json();
+  assert.equal(
+    cfgBody.items[0].media.thumbnail_url,
+    "https://storage.example/bucket/allowed.jpg?sig=1",
+  );
+  assert.equal(cfgBody.items[0].media.thumbnail_expires_at, "2030-01-02T03:06:05Z");
+  assert.equal(
+    cfgBody.items[1].media.thumbnail_url,
+    "/demo/explore/records/rec_other/versions/ver_other/parts/image/content?variant=thumbnail",
+  );
+  assert.equal("thumbnail_expires_at" in cfgBody.items[1].media, false);
 });

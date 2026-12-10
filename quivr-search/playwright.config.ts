@@ -12,6 +12,7 @@ const isolatedSpecs = [
   "dashboard",
   "deep-search",
   "demo-tester-army",
+  "direct-thumbnails-csp",
   "explorer-performance",
   "explorer",
   "facet-counts",
