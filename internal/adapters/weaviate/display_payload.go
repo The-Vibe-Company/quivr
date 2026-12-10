@@ -167,6 +167,13 @@ var errDisplayUnavailable = errors.New("projection display property unavailable"
 
 // Read the display copy in the ranked reply when its window is small.
 func (s *Store) searchRankedPassages(ctx context.Context, collection string, branch searchBranch, where filter, depth int) ([]itemRow, error) {
+	// Ranking fans out to every matching sub-tenant and keeps only the
+	// merged top depth. Inline text and display would transfer a full window
+	// from each sub-tenant only to discard most of it, so a multi-shard read
+	// ranks on identities alone and the final winners read their display.
+	if shardFanoutSpans(ctx, where) {
+		return s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false)
+	}
 	expectedRows := depth
 	// Grouped replies yield one ranked row per group. The response byte
 	// limit still applies to every object on the wire, including runner-ups.
@@ -650,6 +657,12 @@ const maxSpeculativeInlineVersions = 25
 // another request for ambiguous passages. A full or duplicate window must
 // use the canonical sorted scan, whose cutoff affects passage selection.
 func (s *Store) smallSparsePassageWindow(ctx context.Context, collection string, where passageFilter, pin filter, versions, limit int) ([]itemRow, bool) {
+	// A multi-shard window would read full passage text and display copies
+	// from every sub-tenant only to let the merge discard most rows. Fall
+	// back to the lean pinned scan; final winners read their display later.
+	if shardFanoutSpans(ctx, pin) {
+		return nil, false
+	}
 	if versions > maxInlineSparseVersions || versions > maxSpeculativeInlineVersions || s.grpc == nil {
 		return nil, false
 	}

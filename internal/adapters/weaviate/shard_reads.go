@@ -17,6 +17,15 @@ import (
 // answers are on different scales. Callers fuse the legs themselves.
 var errShardedNativeHybrid = errors.New("native hybrid query on a sharded generation")
 
+// shardFanoutSpans reports whether ctx fans a read over more than one
+// sub-tenant for where. Inline passage text and display copies are only
+// worth requesting when the read stays on one shard; a fan-out merge would
+// discard all but its top window.
+func shardFanoutSpans(ctx context.Context, where filter) bool {
+	fan := shardFanoutFrom(ctx)
+	return fan != nil && len(fan.shards(where)) > 1
+}
+
 // searchShardRows is searchRowFields for a sharded generation: the read goes
 // to every sub-tenant that can match it, each answering its own top limit,
 // and the rows merge in the read's order and keep the top limit. A ranked or
