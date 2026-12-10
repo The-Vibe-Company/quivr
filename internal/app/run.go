@@ -753,6 +753,14 @@ func Run(command string, args ...string) error {
 		events.ready(ctx, "migrations complete")
 		return nil
 	}
+	// Warm optional object-store credentials without holding up startup.
+	if warmer, ok := blobs.(interface{ Warm(context.Context) }); ok {
+		go func() {
+			warmCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			warmer.Warm(warmCtx)
+		}()
+	}
 	connectorStore := postgres.ConnectorStore{Pool: pool}
 	acquisition := &orchestration.Connectors{Scheduler: connectorStore, Acquirer: connectors.Acquirer{PublicURL: cfg.PublicURL, Store: connectorStore, Registry: registry, Sealer: sealer, Ingest: contents, Blobs: uploadService, DirectBlobs: &uploads.VerifiedWriter{Store: uploadStore, Objects: blobs}, Receipts: receipts}}
 	var runtime atomic.Pointer[orchestration.Runtime]

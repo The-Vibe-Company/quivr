@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
+	"github.com/The-Vibe-Company/quivr/internal/outbound"
 )
 
 func testDelegationStore(t *testing.T) *Store {
@@ -31,7 +31,7 @@ func testDelegationStore(t *testing.T) *Store {
 	return store
 }
 
-func TestBootstrapPrewarmsDelegation(t *testing.T) {
+func TestWarmPrewarmsDelegation(t *testing.T) {
 	now := time.Unix(1000, 0).UTC()
 	for _, tc := range []struct {
 		name    string
@@ -60,14 +60,14 @@ func TestBootstrapPrewarmsDelegation(t *testing.T) {
 				fetches.Add(1)
 				return tc.fetch(ctx, info)
 			}
-			if err := store.Bootstrap(t.Context()); err != nil {
-				t.Fatalf("Bootstrap returned %v, want nil", err)
-			}
+			store.Warm(t.Context())
 			if got := fetches.Load(); got != 1 {
-				t.Fatalf("Bootstrap fetched %d delegation keys, want 1", got)
+				t.Fatalf("Warm fetched %d delegation keys, want 1", got)
 			}
 			if cached := store.delegation.Load(); (cached != nil) != tc.wantKey {
 				t.Fatalf("cached delegation key present=%t, want %t", cached != nil, tc.wantKey)
+			} else if cached != nil && !cached.expiry.Equal(now.Add(time.Hour)) {
+				t.Fatalf("cached key expiry = %v, want %v", cached.expiry, now.Add(time.Hour))
 			}
 		})
 	}
@@ -81,6 +81,7 @@ func TestSigningCredentialProactivelyRefreshesOnce(t *testing.T) {
 	store.delegation.Store(&delegationKey{credential: cached, expiry: now.Add(10 * time.Minute)})
 
 	started := make(chan struct{})
+	returned := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseRefresh := func() { releaseOnce.Do(func() { close(release) }) }
@@ -96,6 +97,7 @@ func TestSigningCredentialProactivelyRefreshesOnce(t *testing.T) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+		defer close(returned)
 		return replacement, nil
 	}
 
@@ -118,37 +120,52 @@ func TestSigningCredentialProactivelyRefreshesOnce(t *testing.T) {
 		t.Fatalf("proactive refresh fetched %d keys, want 1", got)
 	}
 	releaseRefresh()
-	for store.refreshing.Load() {
-		runtime.Gosched()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background refresh did not return")
 	}
-	if updated := store.delegation.Load(); updated == nil || updated.credential != replacement {
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	updated := store.delegation.Load()
+	if updated == nil || updated.credential != replacement {
 		t.Fatalf("cached key after refresh = %v, want replacement", updated)
+	}
+	if !updated.expiry.Equal(now.Add(time.Hour)) {
+		t.Fatalf("refreshed key expiry = %v, want %v", updated.expiry, now.Add(time.Hour))
 	}
 }
 
 func TestSigningCredentialServesCacheAfterBackgroundFailure(t *testing.T) {
 	store := testDelegationStore(t)
 	now := time.Unix(1000, 0).UTC()
-	store.now = func() time.Time { return now }
+	var clock atomic.Int64
+	clock.Store(now.UnixNano())
+	store.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
 	cached := &service.UserDelegationCredential{}
 	store.delegation.Store(&delegationKey{credential: cached, expiry: now.Add(10 * time.Minute)})
 
-	finished := make(chan struct{})
-	var finishOnce sync.Once
+	var fetches atomic.Int32
 	store.fetchDelegation = func(context.Context, service.KeyInfo) (*service.UserDelegationCredential, error) {
-		finishOnce.Do(func() { close(finished) })
+		fetches.Add(1)
 		return nil, errors.New("delegation unavailable")
 	}
 	if got, err := store.signingCredential(t.Context(), now.Add(time.Minute)); err != nil || got != cached {
 		t.Fatalf("signer returned %p, %v; want cached %p", got, err, cached)
 	}
-	select {
-	case <-finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("background refresh did not finish")
+	store.refreshWG.Wait()
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("failed refresh fetched %d keys, want 1", got)
 	}
-	if got, err := store.signingCredential(t.Context(), now.Add(time.Minute)); err != nil || got != cached {
-		t.Fatalf("signer after failed refresh returned %p, %v; want cached %p", got, err, cached)
+	clock.Store(now.Add(10 * time.Second).UnixNano())
+	for range 10 {
+		if got, err := store.signingCredential(t.Context(), now.Add(time.Minute)); err != nil || got != cached {
+			t.Fatalf("signer after failed refresh returned %p, %v; want cached %p", got, err, cached)
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("cooldown retried the failed refresh: %d fetches, want 1", got)
 	}
 }
 
@@ -207,26 +224,46 @@ func TestCloseCancelsBackgroundRefresh(t *testing.T) {
 	}
 	select {
 	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not cancel the background refresh")
+	default:
+		t.Fatal("Close returned before the background refresh exited")
 	}
 }
 
 func TestNewStoreTunesHTTP1Pool(t *testing.T) {
-	transport := &http.Transport{}
-	store, err := newStore(Config{Endpoint: "https://account.blob.example", Container: "objects"}, emulatorCredential{}, transport)
+	original := outbound.Transport(nil)
+	if !original.ForceAttemptHTTP2 {
+		t.Fatal("test requires a transport that starts with HTTP/2 enabled")
+	}
+	store, err := newStore(Config{Endpoint: "https://account.blob.example", Container: "objects"}, emulatorCredential{}, original)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if transport.ForceAttemptHTTP2 {
+	if !original.ForceAttemptHTTP2 || original.IdleConnTimeout != 90*time.Second ||
+		original.MaxIdleConnsPerHost != 128 || original.MaxConnsPerHost != 0 {
+		t.Fatalf("newStore modified the caller's transport: %+v", original)
+	}
+	tuned := store.transport
+	if tuned == nil {
+		t.Fatal("store has no tuned *http.Transport")
+	}
+	if tuned == original {
+		t.Fatal("tuned transport must be a clone, not the caller's transport")
+	}
+	if tuned.ForceAttemptHTTP2 {
 		t.Fatal("Azure Blob transport must use HTTP/1.1")
 	}
-	if transport.IdleConnTimeout != 5*time.Minute {
-		t.Fatalf("IdleConnTimeout = %v, want 5m", transport.IdleConnTimeout)
+	if tuned.TLSNextProto == nil || len(tuned.TLSNextProto) != 0 {
+		t.Fatalf("TLSNextProto = %v, want an empty non-nil map", tuned.TLSNextProto)
 	}
-	if transport.MaxIdleConnsPerHost != blobHTTP1Connections || transport.MaxConnsPerHost != blobHTTP1Connections {
+	if tuned.IdleConnTimeout != 5*time.Minute {
+		t.Fatalf("IdleConnTimeout = %v, want 5m", tuned.IdleConnTimeout)
+	}
+	if tuned.MaxIdleConns < blobHTTP1Connections {
+		t.Fatalf("MaxIdleConns = %d, want at least %d", tuned.MaxIdleConns, blobHTTP1Connections)
+	}
+	if tuned.MaxIdleConnsPerHost != blobHTTP1Connections || tuned.MaxConnsPerHost != blobHTTP1Connections {
 		t.Fatalf("connection pool = %d idle / %d total, want %d",
-			transport.MaxIdleConnsPerHost, transport.MaxConnsPerHost, blobHTTP1Connections)
+			tuned.MaxIdleConnsPerHost, tuned.MaxConnsPerHost, blobHTTP1Connections)
 	}
 }

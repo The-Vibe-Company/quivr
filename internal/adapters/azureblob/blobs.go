@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -37,19 +38,24 @@ type Config struct {
 type Store struct {
 	service     *service.Client
 	container   *container.Client
+	transport   *http.Transport
 	name        string
 	baseBlobURL string
 	metrics     atomic.Pointer[telemetry.DependencyMetrics]
 
 	stagingDeletes chan struct{}
 
-	delegationMu    sync.Mutex
-	delegation      atomic.Pointer[delegationKey]
-	refreshing      atomic.Bool
-	lifecycle       context.Context
-	stop            context.CancelFunc
-	now             func() time.Time
-	fetchDelegation func(context.Context, service.KeyInfo) (*service.UserDelegationCredential, error)
+	delegationMu     sync.Mutex
+	delegation       atomic.Pointer[delegationKey]
+	refreshing       atomic.Bool
+	nextRefreshAfter atomic.Int64
+	refreshMu        sync.Mutex
+	closed           bool
+	refreshWG        sync.WaitGroup
+	lifecycle        context.Context
+	stop             context.CancelFunc
+	now              func() time.Time
+	fetchDelegation  func(context.Context, service.KeyInfo) (*service.UserDelegationCredential, error)
 }
 
 // New authenticates with the projected Microsoft Entra workload identity.
@@ -85,10 +91,10 @@ func validContainer(name string) bool {
 }
 
 func newStore(cfg Config, credential azcore.TokenCredential, transport http.RoundTripper) (*Store, error) {
-	tuneBlobTransport(transport)
+	tuned := tuneBlobTransport(transport)
 	client, err := service.NewClient(cfg.Endpoint, credential, &service.ClientOptions{ClientOptions: azcore.ClientOptions{
 		Transport: &http.Client{
-			Transport:     telemetry.Transport(transport, "azureblob.request"),
+			Transport:     telemetry.Transport(tuned, "azureblob.request"),
 			CheckRedirect: outbound.CheckRedirect,
 		},
 		Retry: policy.RetryOptions{MaxRetries: 2},
@@ -103,8 +109,9 @@ func newStore(cfg Config, credential azcore.TokenCredential, transport http.Roun
 		return nil, errors.New("invalid Azure Blob container URL")
 	}
 	lifecycle, stop := context.WithCancel(context.Background())
+	blobTransport, _ := tuned.(*http.Transport)
 	return &Store{
-		service: client, container: objects, name: cfg.Container,
+		service: client, container: objects, transport: blobTransport, name: cfg.Container,
 		baseBlobURL: base.String() + "/", stagingDeletes: make(chan struct{}, 16),
 		lifecycle: lifecycle, stop: stop, now: time.Now,
 		fetchDelegation: func(ctx context.Context, info service.KeyInfo) (*service.UserDelegationCredential, error) {
@@ -131,13 +138,21 @@ const (
 	blobHTTP1Connections = 128
 )
 
-func tuneBlobTransport(transport http.RoundTripper) {
-	if t, ok := transport.(*http.Transport); ok {
-		t.ForceAttemptHTTP2 = false
-		t.IdleConnTimeout = 5 * time.Minute
-		t.MaxIdleConnsPerHost = blobHTTP1Connections
-		t.MaxConnsPerHost = blobHTTP1Connections
+func tuneBlobTransport(transport http.RoundTripper) http.RoundTripper {
+	t, ok := transport.(*http.Transport)
+	if !ok {
+		return transport
 	}
+	tuned := t.Clone()
+	tuned.ForceAttemptHTTP2 = false
+	tuned.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	tuned.IdleConnTimeout = 5 * time.Minute
+	tuned.MaxIdleConnsPerHost = blobHTTP1Connections
+	if tuned.MaxIdleConns > 0 && tuned.MaxIdleConns < blobHTTP1Connections {
+		tuned.MaxIdleConns = blobHTTP1Connections
+	}
+	tuned.MaxConnsPerHost = blobHTTP1Connections
+	return tuned
 }
 
 func transferTimeout(size int64) time.Duration {
@@ -145,21 +160,38 @@ func transferTimeout(size int64) time.Duration {
 	return requestTimeout + time.Duration(min(size, 1<<40)/transferFloorRate)*time.Second
 }
 
-// Bootstrap checks the deployment-provisioned container and warms the user
-// delegation key so the first signed reference avoids a cold round trip.
-func (s *Store) Bootstrap(ctx context.Context) error {
-	if err := s.Ready(ctx); err != nil {
-		return err
+// Bootstrap checks the deployment-provisioned container.
+func (s *Store) Bootstrap(ctx context.Context) error { return s.Ready(ctx) }
+
+// Warm fetches the user delegation key so the first signed reference avoids a
+// cold round trip. It is best-effort and safe to call more than once.
+func (s *Store) Warm(ctx context.Context) {
+	s.refreshMu.Lock()
+	closed := s.closed
+	s.refreshMu.Unlock()
+	if closed || ctx.Err() != nil {
+		return
 	}
-	warming, cancel := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	_, _ = s.signingCredential(warming, s.now().Add(delegationLifetime))
-	return nil
+	stop := context.AfterFunc(s.lifecycle, cancel)
+	defer stop()
+	now := s.now()
+	_, _ = s.renewDelegation(ctx, now, now.Add(delegationRefreshWindow))
 }
 
-// Close cancels background credential refreshes during process shutdown.
+// Close stops background credential refreshes and waits for them to exit.
 func (s *Store) Close() error {
-	s.stop()
+	s.refreshMu.Lock()
+	if !s.closed {
+		s.closed = true
+		s.stop()
+	}
+	s.refreshMu.Unlock()
+	s.refreshWG.Wait()
+	if s.transport != nil {
+		s.transport.CloseIdleConnections()
+	}
 	return nil
 }
 

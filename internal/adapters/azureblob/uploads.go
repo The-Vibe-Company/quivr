@@ -78,9 +78,10 @@ type delegationKey struct {
 }
 
 const (
-	delegationSkew          = 5 * time.Minute
-	delegationRefreshWindow = 15 * time.Minute
-	delegationLifetime      = time.Hour
+	delegationSkew            = 5 * time.Minute
+	delegationRefreshWindow   = 15 * time.Minute
+	delegationLifetime        = time.Hour
+	delegationFailureCooldown = 30 * time.Second
 )
 
 func (s *Store) signingCredential(ctx context.Context, expires time.Time) (*service.UserDelegationCredential, error) {
@@ -105,22 +106,39 @@ func (s *Store) renewDelegation(ctx context.Context, expires, minExpiry time.Tim
 }
 
 // refreshDelegationAsync serves the cached key immediately and renews it in
-// the background. Only one refresh may run at a time, and its bounded lifetime
-// keeps a slow or unavailable dependency from accumulating goroutines.
+// the background. Only one refresh may run at a time, failures cool down, and
+// Close waits for any refresh to exit.
 func (s *Store) refreshDelegationAsync() {
+	if s.now().UnixNano() < s.nextRefreshAfter.Load() {
+		return
+	}
 	if !s.refreshing.CompareAndSwap(false, true) {
 		return
 	}
+	s.refreshMu.Lock()
+	if s.closed {
+		s.refreshMu.Unlock()
+		s.refreshing.Store(false)
+		return
+	}
+	s.refreshWG.Add(1)
+	s.refreshMu.Unlock()
 	go func() {
+		defer s.refreshWG.Done()
 		defer s.refreshing.Store(false)
 		ctx, cancel := context.WithTimeout(s.lifecycle, requestTimeout)
 		defer cancel()
 		now := s.now()
-		_, _ = s.renewDelegation(ctx, now.Add(delegationLifetime), now.Add(delegationLifetime+delegationSkew))
+		if _, err := s.renewDelegation(ctx, now, now.Add(delegationRefreshWindow)); err != nil {
+			s.nextRefreshAfter.Store(s.now().Add(delegationFailureCooldown).UnixNano())
+		}
 	}()
 }
 
 func (s *Store) fetchDelegationLocked(ctx context.Context, expires time.Time) (*service.UserDelegationCredential, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	now := s.now().UTC()
 	keyExpiry := now.Add(delegationLifetime)
 	if later := expires.Add(2 * delegationSkew); later.After(keyExpiry) {
