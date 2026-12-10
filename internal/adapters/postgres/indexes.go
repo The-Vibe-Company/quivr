@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -293,18 +294,226 @@ func inspectIndex(ctx context.Context, conn *pgx.Conn, index indexDefinition) (i
 	return results[0], nil
 }
 
+// Maintenance step timeouts and backfill batch bounds for EnsureIndexes and
+// EnsureIndexesWithOptions.
+const (
+	// DefaultIndexStepTimeout bounds each individual index build, recovery,
+	// retirement, VACUUM, or backfill/prune batch instead of enforcing a single
+	// monolithic timeout across the entire maintenance pass.
+	DefaultIndexStepTimeout = 30 * time.Minute
+
+	// DefaultIndexControlTimeout bounds short metadata, advisory-lock, trigger
+	// synchronization, and catalog inspection steps.
+	DefaultIndexControlTimeout = 2 * time.Minute
+
+	// DefaultFacetBackfillBatchSize is the number of pending projection_metadata
+	// rows updated per short transaction during facet index backfill. At 130M
+	// rows this reduces serial transactions from 260,000 (LIMIT 500) to 26,000
+	// while keeping each batch lock hold bounded and resumable.
+	DefaultFacetBackfillBatchSize = 5000
+
+	// MaxFacetBackfillBatchSize caps configured backfill batches to avoid
+	// oversized transition tables and long row-lock holds.
+	MaxFacetBackfillBatchSize = 20000
+)
+
+// IndexMaintenanceOptions tunes per-step timeouts, facet backfill batching, and
+// optional progress reporting for EnsureIndexesWithOptions. Zero values select
+// the safe defaults.
+type IndexMaintenanceOptions struct {
+	// PerIndexTimeout bounds each individual CREATE/DROP INDEX CONCURRENTLY,
+	// VACUUM, and backfill/prune batch. Defaults to DefaultIndexStepTimeout.
+	PerIndexTimeout time.Duration
+
+	// ControlTimeout bounds session setup, advisory lock acquisition, trigger
+	// synchronization, catalog probes, and pending checks. Defaults to
+	// DefaultIndexControlTimeout.
+	ControlTimeout time.Duration
+
+	// FacetBackfillBatchSize sets the row limit per backfillFacetIndex
+	// transaction, clamped to [1, MaxFacetBackfillBatchSize]. Defaults to
+	// DefaultFacetBackfillBatchSize.
+	FacetBackfillBatchSize int
+
+	// OnProgress, when non-nil, receives structured progress updates after
+	// catalog inspection, per-index decisions/builds, and each backfill batch.
+	OnProgress func(IndexMaintenanceProgress)
+}
+
+// IndexMaintenanceProgress describes a completed or skipped maintenance step.
+type IndexMaintenanceProgress struct {
+	Phase        string
+	Target       string
+	Action       string
+	RowsAffected int64
+	TotalRows    int64
+	BatchNumber  int
+	BatchSize    int
+}
+
+func (o IndexMaintenanceOptions) normalized() IndexMaintenanceOptions {
+	if o.PerIndexTimeout <= 0 {
+		o.PerIndexTimeout = DefaultIndexStepTimeout
+	}
+	if o.ControlTimeout <= 0 {
+		o.ControlTimeout = DefaultIndexControlTimeout
+	}
+	if o.FacetBackfillBatchSize <= 0 {
+		o.FacetBackfillBatchSize = DefaultFacetBackfillBatchSize
+	} else if o.FacetBackfillBatchSize > MaxFacetBackfillBatchSize {
+		o.FacetBackfillBatchSize = MaxFacetBackfillBatchSize
+	}
+	return o
+}
+
+func (o IndexMaintenanceOptions) reportProgress(p IndexMaintenanceProgress) {
+	if o.OnProgress != nil {
+		o.OnProgress(p)
+	}
+}
+
+func withStepTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, timeout)
+}
+
+func formatPGTimeout(d time.Duration) string {
+	if d <= 0 {
+		return "1ms"
+	}
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%dmin", d/time.Minute)
+	}
+	if d >= time.Second && d%time.Second == 0 {
+		return fmt.Sprintf("%ds", d/time.Second)
+	}
+	ms := d.Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return fmt.Sprintf("%dms", ms)
+}
+
+func sessionTimeoutSQL(perIndexTimeout time.Duration) string {
+	return "SET lock_timeout = '0'; SET statement_timeout = '" + formatPGTimeout(perIndexTimeout) + "'"
+}
+
+func buildCreateIndexConcurrentlySQL(index indexDefinition) string {
+	columns := make([]string, len(index.Columns))
+	for n, column := range index.Columns {
+		columns[n] = pgx.Identifier{column}.Sanitize()
+	}
+	keys := strings.Join(columns, ", ")
+	if index.ExpressionKeys != "" {
+		keys = index.ExpressionKeys
+	}
+	sql := "CREATE INDEX CONCURRENTLY IF NOT EXISTS " + pgx.Identifier{index.Name}.Sanitize() +
+		" ON " + pgx.Identifier{index.Table}.Sanitize() + " (" + keys + ")"
+	if len(index.Include) > 0 {
+		included := make([]string, len(index.Include))
+		for n, column := range index.Include {
+			included[n] = pgx.Identifier{column}.Sanitize()
+		}
+		sql += " INCLUDE (" + strings.Join(included, ", ") + ")"
+	}
+	if index.Predicate != "" {
+		sql += " WHERE " + index.Predicate
+	}
+	return sql
+}
+
+func backfillFacetBatchSQL(marker, assignment string, batchSize int) string {
+	return `WITH pending AS MATERIALIZED (
+ SELECT organization,version_id,generation_id FROM projection_metadata
+ WHERE NOT ` + marker + ` ORDER BY organization,generation_id,version_id
+ LIMIT ` + strconv.Itoa(batchSize) + ` FOR UPDATE SKIP LOCKED)
+ UPDATE projection_metadata pm SET ` + assignment + ` FROM pending p
+ WHERE (pm.organization,pm.version_id,pm.generation_id)=(p.organization,p.version_id,p.generation_id)`
+}
+
+type indexMaintenanceBackend interface {
+	configureSession(ctx context.Context, perIndexTimeout time.Duration) error
+	tryAdvisoryLock(ctx context.Context, lockID int64) (bool, error)
+	ensureMetadataCatalogSync(ctx context.Context) error
+	legacyFacetsRetired(ctx context.Context) (bool, error)
+	inspectIndexes(ctx context.Context, defs []indexDefinition) ([]indexInspection, error)
+	execDDL(ctx context.Context, sql string) error
+	execBackfillBatch(ctx context.Context, sql string) (int64, error)
+	hasPendingBackfill(ctx context.Context, marker string) (bool, error)
+	pruneLegacyFacets(ctx context.Context, opts IndexMaintenanceOptions) error
+}
+
+type pgIndexMaintenanceBackend struct {
+	conn *pgx.Conn
+}
+
+func (b pgIndexMaintenanceBackend) configureSession(ctx context.Context, perIndexTimeout time.Duration) error {
+	_, err := b.conn.Exec(ctx, sessionTimeoutSQL(perIndexTimeout))
+	return err
+}
+
+func (b pgIndexMaintenanceBackend) tryAdvisoryLock(ctx context.Context, lockID int64) (bool, error) {
+	var locked bool
+	err := b.conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", lockID).Scan(&locked)
+	return locked, err
+}
+
+func (b pgIndexMaintenanceBackend) ensureMetadataCatalogSync(ctx context.Context) error {
+	return ensureMetadataCatalogSync(ctx, b.conn)
+}
+
+func (b pgIndexMaintenanceBackend) legacyFacetsRetired(ctx context.Context) (bool, error) {
+	var retired bool
+	err := b.conn.QueryRow(ctx, `SELECT retired FROM facet_legacy_retirement`).Scan(&retired)
+	return retired, err
+}
+
+func (b pgIndexMaintenanceBackend) inspectIndexes(ctx context.Context, defs []indexDefinition) ([]indexInspection, error) {
+	return inspectIndexes(ctx, b.conn, defs)
+}
+
+func (b pgIndexMaintenanceBackend) execDDL(ctx context.Context, sql string) error {
+	_, err := b.conn.Exec(ctx, sql)
+	return err
+}
+
+func (b pgIndexMaintenanceBackend) execBackfillBatch(ctx context.Context, sql string) (int64, error) {
+	result, err := b.conn.Exec(ctx, sql)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+func (b pgIndexMaintenanceBackend) hasPendingBackfill(ctx context.Context, marker string) (bool, error) {
+	var pending bool
+	err := b.conn.QueryRow(ctx, `SELECT EXISTS(SELECT FROM projection_metadata WHERE NOT `+marker+`)`).Scan(&pending)
+	return pending, err
+}
+
+func (b pgIndexMaintenanceBackend) pruneLegacyFacets(ctx context.Context, opts IndexMaintenanceOptions) error {
+	return pruneLegacyFacets(ctx, b.conn, opts)
+}
+
 // EnsureIndexes runs resumable index work after schema migrations commit. Each
-// build preserves concurrent writes, reuses a matching valid index, and repairs
-// the invalid catalog entry PostgreSQL can leave after a canceled build.
-func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
+// build preserves concurrent writes, reuses a matching valid index, repairs
+// invalid catalog entries left by canceled builds, and applies an independent
+// per-step timeout budget so large tables do not starve later indexes.
+func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) error {
+	return EnsureIndexesWithOptions(ctx, pool, IndexMaintenanceOptions{})
+}
+
+// EnsureIndexesWithOptions runs EnsureIndexes with caller-provided per-step
+// timeout budgets, facet backfill batch sizing, and optional progress callback.
+func EnsureIndexesWithOptions(ctx context.Context, pool *pgxpool.Pool, opts IndexMaintenanceOptions) (err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("%w: %w", ErrIndexSetup, err)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
-	pooled, err := pool.Acquire(ctx)
+	opts = opts.normalized()
+	acquireCtx, cancelAcquire := withStepTimeout(ctx, opts.ControlTimeout)
+	pooled, err := pool.Acquire(acquireCtx)
+	cancelAcquire()
 	if err != nil {
 		return err
 	}
@@ -315,25 +524,45 @@ func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
 		defer cancel()
 		conn.Close(cleanup)
 	}()
-	if _, err := conn.Exec(ctx, "SET lock_timeout = '0'; SET statement_timeout = '30min'"); err != nil {
+	return runIndexMaintenance(ctx, pgIndexMaintenanceBackend{conn: conn}, opts)
+}
+
+func runIndexMaintenance(ctx context.Context, backend indexMaintenanceBackend, opts IndexMaintenanceOptions) error {
+	opts = opts.normalized()
+
+	setupCtx, cancelSetup := withStepTimeout(ctx, opts.ControlTimeout)
+	err := backend.configureSession(setupCtx, opts.PerIndexTimeout)
+	cancelSetup()
+	if err != nil {
 		return err
 	}
-	var locked bool
+
 	// Only one live process maintains indexes. Other processes retry promptly
 	// instead of waiting on this session for the duration of its index work.
-	if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", indexAdvisoryLock).Scan(&locked); err != nil {
+	lockCtx, cancelLock := withStepTimeout(ctx, opts.ControlTimeout)
+	locked, err := backend.tryAdvisoryLock(lockCtx, indexAdvisoryLock)
+	cancelLock()
+	if err != nil {
 		return err
 	}
 	if !locked {
 		return ErrIndexBusy
 	}
-	if err := ensureMetadataCatalogSync(ctx, conn); err != nil {
+
+	syncCtx, cancelSync := withStepTimeout(ctx, opts.ControlTimeout)
+	err = backend.ensureMetadataCatalogSync(syncCtx)
+	cancelSync()
+	if err != nil {
 		return err
 	}
-	var legacyRetired bool
-	if err := conn.QueryRow(ctx, `SELECT retired FROM facet_legacy_retirement`).Scan(&legacyRetired); err != nil {
+
+	retireFlagCtx, cancelRetireFlag := withStepTimeout(ctx, opts.ControlTimeout)
+	legacyRetired, err := backend.legacyFacetsRetired(retireFlagCtx)
+	cancelRetireFlag()
+	if err != nil {
 		return err
 	}
+
 	// Inspect every expected concurrent and retired index in one catalog query
 	// before deciding which indexes to build, recover, or retire.
 	startupDefs := make([]indexDefinition, 0, len(concurrentIndexes)+len(retiredIndexes))
@@ -341,10 +570,21 @@ func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
 	for _, retired := range retiredIndexes {
 		startupDefs = append(startupDefs, retired.Index)
 	}
-	inspected, err := inspectIndexes(ctx, conn, startupDefs)
+	probeCtx, cancelProbe := withStepTimeout(ctx, opts.ControlTimeout)
+	inspected, err := backend.inspectIndexes(probeCtx, startupDefs)
+	cancelProbe()
 	if err != nil {
 		return fmt.Errorf("inspect indexes: %w", err)
 	}
+	if len(inspected) != len(startupDefs) {
+		return fmt.Errorf("inspect indexes: got %d states for %d definitions", len(inspected), len(startupDefs))
+	}
+	opts.reportProgress(IndexMaintenanceProgress{
+		Phase:  "inspect",
+		Target: "catalog",
+		Action: "probe",
+	})
+
 	concurrentInspected := inspected[:len(concurrentIndexes)]
 	retiredInspected := inspected[len(concurrentIndexes):]
 	for i, index := range concurrentIndexes {
@@ -355,9 +595,17 @@ func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
 				return fmt.Errorf("index %s has an incompatible definition; refusing retirement: %w", index.Name, ErrIndexConflict)
 			}
 			if found {
-				if _, err := conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+pgx.Identifier{index.Name}.Sanitize()); err != nil {
+				dropCtx, cancelDrop := withStepTimeout(ctx, opts.PerIndexTimeout)
+				err := backend.execDDL(dropCtx, "DROP INDEX CONCURRENTLY IF EXISTS "+pgx.Identifier{index.Name}.Sanitize())
+				cancelDrop()
+				if err != nil {
 					return fmt.Errorf("retire index %s: %w", index.Name, err)
 				}
+				opts.reportProgress(IndexMaintenanceProgress{
+					Phase:  "retire",
+					Target: index.Name,
+					Action: "retire",
+				})
 			}
 			continue
 		}
@@ -366,39 +614,53 @@ func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
 				return fmt.Errorf("index %s has an incompatible definition; inspect and rename the conflicting object: %w", index.Name, ErrIndexConflict)
 			}
 			if valid {
+				opts.reportProgress(IndexMaintenanceProgress{
+					Phase:  "index",
+					Target: index.Name,
+					Action: "skip_valid",
+				})
 				continue
 			}
-			if _, err := conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+pgx.Identifier{index.Name}.Sanitize()); err != nil {
+			dropCtx, cancelDrop := withStepTimeout(ctx, opts.PerIndexTimeout)
+			err := backend.execDDL(dropCtx, "DROP INDEX CONCURRENTLY IF EXISTS "+pgx.Identifier{index.Name}.Sanitize())
+			cancelDrop()
+			if err != nil {
 				return fmt.Errorf("recover index %s: %w", index.Name, err)
 			}
+			opts.reportProgress(IndexMaintenanceProgress{
+				Phase:  "index",
+				Target: index.Name,
+				Action: "recover_invalid",
+			})
 		}
-		columns := make([]string, len(index.Columns))
-		for n, column := range index.Columns {
-			columns[n] = pgx.Identifier{column}.Sanitize()
-		}
-		keys := strings.Join(columns, ", ")
-		if index.ExpressionKeys != "" {
-			keys = index.ExpressionKeys
-		}
-		sql := "CREATE INDEX CONCURRENTLY IF NOT EXISTS " + pgx.Identifier{index.Name}.Sanitize() +
-			" ON " + pgx.Identifier{index.Table}.Sanitize() + " (" + keys + ")"
-		if len(index.Include) > 0 {
-			included := make([]string, len(index.Include))
-			for n, column := range index.Include {
-				included[n] = pgx.Identifier{column}.Sanitize()
-			}
-			sql += " INCLUDE (" + strings.Join(included, ", ") + ")"
-		}
-		if index.Predicate != "" {
-			sql += " WHERE " + index.Predicate
-		}
-		if _, err := conn.Exec(ctx, sql); err != nil {
+
+		// Each index build gets its own fresh PerIndexTimeout derived from the
+		// caller's context so a slow mega-table build never starves later ones.
+		buildCtx, cancelBuild := withStepTimeout(ctx, opts.PerIndexTimeout)
+		err := backend.execDDL(buildCtx, buildCreateIndexConcurrentlySQL(index))
+		cancelBuild()
+		if err != nil {
 			return fmt.Errorf("build index %s: %w", index.Name, err)
 		}
-		verified, err := inspectIndex(ctx, conn, index)
-		if err != nil || !verified.found || !verified.valid || !verified.matches {
-			return fmt.Errorf("index %s did not become valid with the expected definition (valid=%t, matches=%t): %v", index.Name, verified.valid, verified.matches, err)
+
+		verifyCtx, cancelVerify := withStepTimeout(ctx, opts.ControlTimeout)
+		verifiedRows, err := backend.inspectIndexes(verifyCtx, []indexDefinition{index})
+		cancelVerify()
+		var verified indexInspection
+		if len(verifiedRows) == 1 {
+			verified = verifiedRows[0]
 		}
+		if err != nil {
+			return fmt.Errorf("index %s did not become valid with the expected definition (valid=%t, matches=%t): %w", index.Name, verified.valid, verified.matches, err)
+		}
+		if !verified.found || !verified.valid || !verified.matches {
+			return fmt.Errorf("index %s did not become valid with the expected definition (valid=%t, matches=%t): <nil>", index.Name, verified.valid, verified.matches)
+		}
+		opts.reportProgress(IndexMaintenanceProgress{
+			Phase:  "index",
+			Target: index.Name,
+			Action: "create",
+		})
 	}
 	for i, retired := range retiredIndexes {
 		state := retiredInspected[i]
@@ -408,69 +670,117 @@ func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
 		if !state.matches {
 			return fmt.Errorf("index %s has an incompatible definition; refusing retirement: %w", retired.Index.Name, ErrIndexConflict)
 		}
-		replacement, err := inspectIndex(ctx, conn, retired.Replacement)
+		repCtx, cancelRep := withStepTimeout(ctx, opts.ControlTimeout)
+		repRows, err := backend.inspectIndexes(repCtx, []indexDefinition{retired.Replacement})
+		cancelRep()
 		if err != nil {
 			return fmt.Errorf("inspect replacement index %s: %w", retired.Replacement.Name, err)
+		}
+		var replacement indexInspection
+		if len(repRows) == 1 {
+			replacement = repRows[0]
 		}
 		if !replacement.found || !replacement.valid || !replacement.matches {
 			return fmt.Errorf("replacement index %s is not valid and compatible; refusing retirement of %s", retired.Replacement.Name, retired.Index.Name)
 		}
-		if _, err := conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+pgx.Identifier{retired.Index.Name}.Sanitize()); err != nil {
+		dropCtx, cancelDrop := withStepTimeout(ctx, opts.PerIndexTimeout)
+		err = backend.execDDL(dropCtx, "DROP INDEX CONCURRENTLY IF EXISTS "+pgx.Identifier{retired.Index.Name}.Sanitize())
+		cancelDrop()
+		if err != nil {
 			return fmt.Errorf("retire index %s: %w", retired.Index.Name, err)
 		}
+		opts.reportProgress(IndexMaintenanceProgress{
+			Phase:  "retire",
+			Target: retired.Index.Name,
+			Action: "retire",
+		})
 	}
 	// Work commits in short batches so a restart only sees remaining sources.
 	if !legacyRetired {
-		if err := backfillFacetIndex(ctx, conn, "filter_indexed", "data=pm.data"); err != nil {
+		if err := runBackfillFacetIndex(ctx, backend, "filter_indexed", "data=pm.data", opts); err != nil {
 			return err
 		}
 	}
-	if err := backfillFacetIndex(ctx, conn, "compact_indexed", "compact_indexed=true"); err != nil {
+	if err := runBackfillFacetIndex(ctx, backend, "compact_indexed", "compact_indexed=true", opts); err != nil {
 		return err
 	}
 	if legacyRetired {
 		// Vacuum can release the empty heap while respecting snapshots that
 		// started before retirement and can still see the deleted rows.
-		if _, err := conn.Exec(ctx, `VACUUM projection_metadata_filter_values`); err != nil {
+		vacCtx, cancelVac := withStepTimeout(ctx, opts.PerIndexTimeout)
+		err := backend.execDDL(vacCtx, `VACUUM projection_metadata_filter_values`)
+		cancelVac()
+		if err != nil {
 			return err
 		}
-	} else if err := pruneLegacyFacets(ctx, conn); err != nil {
+	} else if err := backend.pruneLegacyFacets(ctx, opts); err != nil {
 		return err
 	}
 	// All consumers now use point probes or scoped B-tree entries.
-	_, err = conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS projection_metadata_values")
+	dropLegacyCtx, cancelDropLegacy := withStepTimeout(ctx, opts.PerIndexTimeout)
+	err = backend.execDDL(dropLegacyCtx, "DROP INDEX CONCURRENTLY IF EXISTS projection_metadata_values")
+	cancelDropLegacy()
 	return err
 }
 
 func backfillFacetIndex(ctx context.Context, conn *pgx.Conn, marker, assignment string) error {
+	return runBackfillFacetIndex(ctx, pgIndexMaintenanceBackend{conn: conn}, marker, assignment, IndexMaintenanceOptions{}.normalized())
+}
+
+func runBackfillFacetIndex(ctx context.Context, backend indexMaintenanceBackend, marker, assignment string, opts IndexMaintenanceOptions) error {
+	opts = opts.normalized()
+	batchSQL := backfillFacetBatchSQL(marker, assignment, opts.FacetBackfillBatchSize)
+	var totalRows int64
+	var batchNum int
 	for {
-		result, err := conn.Exec(ctx, `WITH pending AS MATERIALIZED (
- SELECT organization,version_id,generation_id FROM projection_metadata
- WHERE NOT `+marker+` ORDER BY organization,generation_id,version_id
- LIMIT 500 FOR UPDATE SKIP LOCKED)
- UPDATE projection_metadata pm SET `+assignment+` FROM pending p
- WHERE (pm.organization,pm.version_id,pm.generation_id)=(p.organization,p.version_id,p.generation_id)`)
+		batchCtx, cancelBatch := withStepTimeout(ctx, opts.PerIndexTimeout)
+		affected, err := backend.execBackfillBatch(batchCtx, batchSQL)
+		cancelBatch()
 		if err != nil {
 			return err
 		}
-		if result.RowsAffected() == 0 {
+		if affected == 0 {
 			break
 		}
+		batchNum++
+		totalRows += affected
+		opts.reportProgress(IndexMaintenanceProgress{
+			Phase:        "backfill",
+			Target:       marker,
+			Action:       "batch",
+			RowsAffected: affected,
+			TotalRows:    totalRows,
+			BatchNumber:  batchNum,
+			BatchSize:    opts.FacetBackfillBatchSize,
+		})
 	}
-	var pending bool
-	if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT FROM projection_metadata WHERE NOT `+marker+`)`).Scan(&pending); err != nil {
+	checkCtx, cancelCheck := withStepTimeout(ctx, opts.ControlTimeout)
+	pending, err := backend.hasPendingBackfill(checkCtx, marker)
+	cancelCheck()
+	if err != nil {
 		return err
 	}
 	if pending {
 		return ErrIndexBusy
 	}
+	opts.reportProgress(IndexMaintenanceProgress{
+		Phase:       "backfill",
+		Target:      marker,
+		Action:      "complete",
+		TotalRows:   totalRows,
+		BatchNumber: batchNum,
+		BatchSize:   opts.FacetBackfillBatchSize,
+	})
 	return nil
 }
 
-func pruneLegacyFacets(ctx context.Context, conn *pgx.Conn) error {
+func pruneLegacyFacets(ctx context.Context, conn *pgx.Conn, opts IndexMaintenanceOptions) error {
+	opts = opts.normalized()
 	type scope struct{ org, corpus, generation string }
-	rows, err := conn.Query(ctx, `SELECT organization,corpus_id,generation_id FROM facet_scopes WHERE legacy_retired ORDER BY scope_id`)
+	listCtx, cancelList := withStepTimeout(ctx, opts.ControlTimeout)
+	rows, err := conn.Query(listCtx, `SELECT organization,corpus_id,generation_id FROM facet_scopes WHERE legacy_retired ORDER BY scope_id`)
 	if err != nil {
+		cancelList()
 		return err
 	}
 	scopes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (scope, error) {
@@ -478,6 +788,7 @@ func pruneLegacyFacets(ctx context.Context, conn *pgx.Conn) error {
 		err := row.Scan(&s.org, &s.corpus, &s.generation)
 		return s, err
 	})
+	cancelList()
 	if err != nil {
 		return err
 	}
@@ -487,7 +798,8 @@ func pruneLegacyFacets(ctx context.Context, conn *pgx.Conn) error {
 			// Retired scopes receive no new legacy rows. The keyset avoids
 			// repeatedly stepping over deleted entries in a large scope. A
 			// restart can begin at the first remaining entry.
-			err := conn.QueryRow(ctx, `WITH batch AS MATERIALIZED (
+			batchCtx, cancelBatch := withStepTimeout(ctx, opts.PerIndexTimeout)
+			err := conn.QueryRow(batchCtx, `WITH batch AS MATERIALIZED (
  SELECT ctid,field,value,version_id FROM projection_metadata_filter_values
  WHERE (organization,corpus_id,generation_id)=($1,$2,$3)
  AND ($4::text IS NULL OR (field,value,version_id)>($4,$5::text::jsonb,$6::text))
@@ -497,6 +809,7 @@ func pruneLegacyFacets(ctx context.Context, conn *pgx.Conn) error {
  )
  SELECT field,value::text,version_id FROM batch ORDER BY field DESC,value DESC,version_id DESC LIMIT 1`,
 				s.org, s.corpus, s.generation, field, value, version).Scan(&field, &value, &version)
+			cancelBatch()
 			if errors.Is(err, pgx.ErrNoRows) {
 				break
 			}
@@ -505,8 +818,11 @@ func pruneLegacyFacets(ctx context.Context, conn *pgx.Conn) error {
 			}
 		}
 		var remaining bool
-		if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT FROM projection_metadata_filter_values
- WHERE (organization,corpus_id,generation_id)=($1,$2,$3))`, s.org, s.corpus, s.generation).Scan(&remaining); err != nil {
+		checkCtx, cancelCheck := withStepTimeout(ctx, opts.ControlTimeout)
+		err := conn.QueryRow(checkCtx, `SELECT EXISTS(SELECT FROM projection_metadata_filter_values
+ WHERE (organization,corpus_id,generation_id)=($1,$2,$3))`, s.org, s.corpus, s.generation).Scan(&remaining)
+		cancelCheck()
+		if err != nil {
 			return err
 		}
 		if remaining {
