@@ -170,3 +170,52 @@ test("the engine handshake is bounded: an engine that never answers is given up 
     (error) => error instanceof Error,
   );
 });
+
+test("a Part read by key keeps its provenance: the recording above it is resolved, and what cannot be resolved is not read", async (t) => {
+  const readBy = (record_id, part_key) => ({ body, step }) =>
+    synthesis(body) ? say("Rien.") : step === 0 ? callTool("search", { query: record_id === "rec_orphan" ? "orphelin" : "mixte" }) : step === 1 ? callTool("read_record", { record_id, part_key }) : say("Fin.");
+  const readOutput = (modelRequests) => lastToolOutput(modelRequests.find((r) => toolResults(r.body) === 2));
+
+  await t.test("the transcript asked for by key is audio, because its recording is looked up first", async (sub) => {
+    const { url, mcpCalls, modelRequests } = await startAgent(sub, { script: readBy("rec_mixed", "transcript") });
+    const { message } = await ask(url, "Que dit le dossier mixte ?", { modalities: ["audio"] });
+    assert.match(readOutput(modelRequests), /Extrait audio/u, "the transcript was read in an audio-only turn");
+    // The narrowed reply holds no recording, so the agent asked the engine for it by key.
+    // Then only the verification read of the offered passage, which is of the transcript again.
+    const reads = mcpCalls.filter((c) => c.name === "read_record").map((c) => c.args.part_keys?.join());
+    assert.deepEqual(reads.slice(0, 2), ["transcript", "source"]);
+    assert.ok(reads.slice(2).every((k) => k === "transcript"));
+    assert.ok(!parts(message, "data-caveat").some((p) => p.data.kind === "media_withheld"));
+  });
+
+  await t.test("the same read in a text-only turn reads nothing: the Part is audio, whatever the key", async (sub) => {
+    const { url, modelRequests } = await startAgent(sub, { script: readBy("rec_mixed", "transcript") });
+    await ask(url, "Que dit le dossier mixte ?", { modalities: ["text"] });
+    assert.ok(!readOutput(modelRequests).includes("Extrait audio"));
+  });
+
+  await t.test("a Part whose parent cannot be found is unknown and is withheld, never read as text", async (sub) => {
+    const { url, mcpCalls, modelRequests } = await startAgent(sub, { script: readBy("rec_orphan", "body") });
+    const { message } = await ask(url, "Que dit le document orphelin ?");
+    assert.ok(!readOutput(modelRequests).includes("provenance de ce texte"));
+    assert.equal(parts(message, "data-caveat").find((p) => p.data.kind === "media_withheld")?.data.count, 1);
+    const reads = mcpCalls.filter((c) => c.name === "read_record").map((c) => c.args.part_keys?.join());
+    assert.deepEqual(reads.slice(0, 2), ["body", "ghost"], "the missing parent was asked for, and the engine had none");
+  });
+});
+
+test("a mandatory bound given under both spellings of a field keeps the tighter one, as the production parser accepts it", async (t) => {
+  const { url, mcpCalls } = await startAgent(t, {
+    script: ({ body }) => (synthesis(body) ? say("Rien.") : [callTool("search", { query: "pont" }), say("Fin.")][toolResults(body)]),
+  });
+  await ask(url, "Quoi ?", {
+    predicates: [
+      { field: "published_at", gte: "2025-03-01T10:00:00Z" },
+      { field: "metadata.published_at", gte: "2025-03-01T09:00:00Z" },
+    ],
+  });
+  assert.deepEqual(mcpCalls.find((c) => c.name === "search").args.filter.metadata, [{ field: "metadata.published_at", gte: "2025-03-01T10:00:00Z" }]);
+  // Both spellings of a list intersect; two lists with nothing in common are refused.
+  const none = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messages: [{ role: "user", parts: [{ type: "text", text: "Q" }] }], predicates: [{ field: "language", any_of: ["fr"] }, { field: "metadata.language", any_of: ["en"] }] }) });
+  assert.equal(none.status, 400);
+});

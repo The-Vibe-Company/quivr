@@ -3,6 +3,7 @@
 // What is shown is what the agent sends and what it lets out; how a hosted model answers
 // is not shown, and a stub run is never a live run.
 import assert from "node:assert/strict";
+import { ABSTENTION_TEXT } from "../agent/contract.ts";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -94,6 +95,71 @@ for (const { name, model, path } of ADAPTERS) {
     // Four generation steps (search, read, end of research, answer) at 120 tokens each.
     assert.deepEqual(message.metadata.usage, { steps: 4, total_tokens: 480, input_tokens: 400, output_tokens: 80, usage_reported: true, tool_calls: 2 });
     assert.deepEqual(logs.map((l) => l.outcome), ["ok"]);
+  });
+
+  // What an answer publishes: claims a verified passage backs, and nothing else, however the model wrote it.
+  const answering = (write) => ({ body }) =>
+    !body.tools?.length
+      ? write(handleOf(body, "Le pont à haubans a ouvert"), handleOf(body, "Les riverains"))
+      : [callTool("search", { query: "pont haubans ouverture", corpus_ids: ["crp_a"] }), say("Fin.")][toolOutputs(body)];
+  const visible = (message) => parts(message, "text").map((p) => p.text).join("");
+  const caveats = (message) => parts(message, "data-caveat").map((p) => p.data.kind).sort();
+  const markersOf = (text) => [...new Set([...text.matchAll(/\[(\d+)\]/gu)].map((m) => Number(m[1])))].sort();
+
+  test(`${name}: a mixed answer keeps the supported claims and loses the unsupported one with its marker`, async (t) => {
+    const { url } = await startAgent(t, {
+      env: ENV,
+      script: answering((a, b) => say(`Le pont a ouvert le 3 mars [${a}]. Il a coûté 40 millions [9]. Les riverains l’ont salué [${b}].`)),
+    });
+    const { message, raw } = await ask(url, "Que sait-on du pont ?", { model, modalities: ["text"] });
+    assert.equal(visible(message), "Le pont a ouvert le 3 mars [1]. Les riverains l’ont salué [2].");
+    assert.ok(!raw.includes("40 millions"), "the unsupported claim is nowhere in the stream");
+    // The citations are exactly the markers of the text: both directions.
+    assert.deepEqual(parts(message, "data-citation").map((p) => p.data.handle).sort(), markersOf(visible(message)));
+    const removed = parts(message, "data-caveat").find((p) => p.data.kind === "unsupported_removed");
+    assert.equal(removed.data.count, 1);
+    assert.ok(!caveats(message).includes("abstention"));
+  });
+
+  test(`${name}: an answer none of whose claims is backed is the fixed refusal, never the claim`, async (t) => {
+    for (const reply of ["Le pont a ouvert en juillet [9].", "Le pont a ouvert en juillet."]) {
+      const { url } = await startAgent(t, { env: ENV, script: answering(() => say(reply)) });
+      const { message, raw } = await ask(url, "Quand le pont a-t-il ouvert ?", { model, modalities: ["text"] });
+      assert.equal(visible(message), ABSTENTION_TEXT, reply);
+      assert.ok(!raw.includes("juillet"));
+      assert.equal(parts(message, "data-citation").length, 0);
+      assert.deepEqual(caveats(message), ["abstention", "unsupported_removed"]);
+    }
+  });
+
+  test(`${name}: a provider failure after a verified claim leaves text and citations that agree, then reports the failure`, async (t) => {
+    // Cut right after the marker (the claim is still held back) and after more text (the claim has been settled).
+    for (const [where, rest] of [["right after the marker", []], ["after more text", [" puis il a coûté très cher"]]]) {
+      const { url, logs } = await startAgent(t, {
+        env: ENV,
+        script: answering((a) => ({ cutAfter: [`Le pont a ouvert le 3 mars [${a}]`, ...rest] })),
+      });
+      const { message, chunks, raw } = await ask(url, "Quand le pont a-t-il ouvert ?", { model, modalities: ["text"] });
+      assert.equal(visible(message), "Le pont a ouvert le 3 mars [1]", where);
+      assert.ok(!raw.includes("coûté"), where);
+      assert.deepEqual(parts(message, "data-citation").map((p) => p.data.handle), [1], where);
+      const at = (type) => chunks.findIndex((c) => c.type === type);
+      // The text closes, its citation follows, and only then does the failure come.
+      assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), `${where}: ${chunks.map((c) => c.type).join()}`);
+      assert.equal(chunks.find((c) => c.type === "error").errorText, "L’agent n’a pas pu terminer la recherche. Réessayez dans un instant.");
+      assert.equal(logs[0].outcome, "error");
+    }
+  });
+
+  test(`${name}: a marker that only a removed tag carried does not count, so no citation is published for it`, async (t) => {
+    const { url } = await startAgent(t, {
+      env: ENV,
+      script: answering((a) => say(`<span title="[${a}]">Le pont a ouvert le 3 mars</span>.`)),
+    });
+    const { message, raw } = await ask(url, "Quand le pont a-t-il ouvert ?", { model, modalities: ["text"] });
+    assert.equal(visible(message), ABSTENTION_TEXT);
+    assert.ok(!raw.includes("<span") && !raw.includes("Le pont a ouvert le 3 mars"));
+    assert.equal(parts(message, "data-citation").length, 0);
   });
 
   test(`${name}: no reasoning, encrypted reasoning, key or provider text reaches a browser or a log`, async (t) => {

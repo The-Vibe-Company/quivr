@@ -197,6 +197,7 @@ export const CAVEAT_KINDS = [
   "degraded",
   "excluded_corpora",
   "unverified_dropped",
+  "unsupported_removed",
   "media_withheld",
   "budget_exhausted",
 ] as const;
@@ -219,7 +220,7 @@ export interface CaveatData {
    * were left out because the agent's read key does not reach them. `degraded`: the engine's reasons.
    */
   fields?: string[];
-  /** `unverified_dropped`, `media_withheld`: how many were left out. */
+  /** `unverified_dropped`, `unsupported_removed`, `media_withheld`: how many were left out (passages, claims, results). */
   count?: number;
 }
 

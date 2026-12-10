@@ -43,6 +43,12 @@ export const RECORDS = {
     blobs: [{ key: "source", media_type: "audio/wav" }], parents: { transcript: "source" },
     versions: [{ id: "ver_audio_1", parts: { transcript: TRANSCRIPT } }],
   },
+  rec_orphan: {
+    // A Part whose parent is not in the manifest: where it came from cannot be established.
+    corpus: "crp_a", source: "archive", title: "Document orphelin", modality: "text", published_at: "2025-06-01T08:00:00Z",
+    parents: { body: "ghost" },
+    versions: [{ id: "ver_orphan_1", parts: { body: "Document orphelin : la provenance de ce texte est introuvable." } }],
+  },
   rec_mixed: {
     // A record holding text and a recording's transcript: each Part has its own modality.
     corpus: "crp_a", source: "dossier", title: "Dossier mixte", modality: "text", published_at: "2025-05-01T08:00:00Z",
@@ -133,6 +139,11 @@ function readRecord(args, allowed, transcript = "ok", diverge) {
   if (!r || !allowed.has(r.corpus)) return { error: "record not found" };
   const version = args.version_id ? r.versions.find((v) => v.id === args.version_id) : current(r);
   if (!version) return { error: "version not found" };
+  // As the engine does, unknown part keys are refused rather than skipped.
+  if (args.part_keys) {
+    const known = new Set([...Object.keys(version.parts), ...(r.blobs ?? []).map((b) => b.key)]);
+    if (args.part_keys.some((k) => !known.has(k))) return { error: "unknown part" };
+  }
   const windowed = ["part_keys", "offset", "around_offset", "max_chars"].some((k) => args[k] !== undefined);
   const max = args.max_chars ?? 12000;
   const parts = Object.entries(version.parts)

@@ -277,12 +277,41 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         const gate = new AnswerGate(new Set(offered.map((e) => e.handle)));
         const textId = `t_${randomUUID()}`;
         let synthesisSteps: { usage: LanguageModelUsage }[] = [];
+        let textOpen = false;
+        const emit = (text: string): void => {
+          if (!text) return;
+          if (!textOpen) {
+            write({ type: "text-start", id: textId });
+            textOpen = true;
+          }
+          write({ type: "text-delta", id: textId, delta: text });
+        };
+        // The citations of the answer are the verified markers of the text actually published, written
+        // whenever text has been, however the turn ends: text and citations are one publication.
+        let published: Evidence[] | undefined;
+        const publish = (): Evidence[] => {
+          if (published) return published;
+          if (textOpen) {
+            write({ type: "text-end", id: textId });
+            textOpen = false;
+          }
+          published = offered.filter((e) => gate.cited.has(e.handle));
+          const sources = new Set<string>();
+          for (const e of published) {
+            write({ type: "data-citation", id: `c${e.handle}`, data: citationOf(e) });
+            const sourceId = `${e.record_id}@${e.version_id}`;
+            if (!sources.has(sourceId)) {
+              sources.add(sourceId);
+              write({ type: "source-document", sourceId, mediaType: "text/plain", title: e.title });
+            }
+          }
+          deps.seed?.(published.map((e) => ({ record_id: e.record_id, corpus_id: e.corpus_id })));
+          return published;
+        };
         if (!offered.length) {
           // Nothing verified to answer from, whether or not a search was made: the refusal is the server's
           // fixed sentence, and no model is asked to write an answer it has no evidence for.
-          write({ type: "text-start", id: textId });
-          write({ type: "text-delta", id: textId, delta: ABSTENTION_TEXT });
-          write({ type: "text-end", id: textId });
+          emit(ABSTENTION_TEXT);
         } else {
           const notes: string[] = [];
           if (turn.lowConfidence) notes.push("le moteur a signalé low_confidence : rien de convaincant n’a été trouvé.");
@@ -303,45 +332,30 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             },
           });
           const ui = result.toUIMessageStream<never>({ sendStart: false, sendFinish: false, sendReasoning: false, sendSources: false, onError: () => FAILURE_TEXT });
-          let open = false;
-          for await (const raw of ui as unknown as AsyncIterable<Chunk>) {
-            if (raw.type === "text-start") {
-              open = true;
-              write({ type: "text-start", id: textId });
-            } else if (raw.type === "text-delta") {
-              const shown = gate.push(raw.delta);
-              if (shown) write({ type: "text-delta", id: textId, delta: shown });
-            } else if (raw.type === "text-end") {
-              const rest = gate.flush();
-              // An answer that is only the sentinel is written as the server's own refusal.
-              if (gate.abstained) write({ type: "text-delta", id: textId, delta: ABSTENTION_TEXT });
-              else if (rest) write({ type: "text-delta", id: textId, delta: rest });
-              write({ type: "text-end", id: textId });
-              open = false;
-            } else if (raw.type === "error") {
-              throw synthesisFailure ?? new Error("synthesis failed");
+          try {
+            for await (const raw of ui as unknown as AsyncIterable<Chunk>) {
+              if (raw.type === "text-delta") emit(gate.push(raw.delta));
+              else if (raw.type === "error") throw synthesisFailure ?? new Error("synthesis failed");
             }
+            emit(gate.flush());
+            synthesisSteps = (await result.steps).map((s) => ({ usage: s.usage }));
+          } catch (error) {
+            // What was published is grounded, and a claim still held back that is complete and verified is
+            // too; an unfinished one is dropped. Their citations go out with them, then the failure is reported.
+            emit(gate.flush());
+            publish();
+            throw error;
           }
-          if (open) write({ type: "text-end", id: textId });
-          synthesisSteps = (await result.steps).map((s) => ({ usage: s.usage }));
+          // No grounded claim, or the model said so: the refusal is the server's, written in place of an answer.
+          if (!gate.grounded) emit(ABSTENTION_TEXT);
         }
         if (gate.removed) {
-          turn.unverified += gate.removed;
-          turn.caveat("unverified_dropped", { count: turn.unverified });
+          turn.unsupported = gate.removed;
+          turn.caveat("unsupported_removed", { count: turn.unsupported });
         }
 
-        // 4. The citations of the answer: the passages it cites, all verified before they could be cited.
-        const verified = offered.filter((e) => gate.cited.has(e.handle));
-        const sources = new Set<string>();
-        for (const e of verified) {
-          write({ type: "data-citation", id: `c${e.handle}`, data: citationOf(e) });
-          const sourceId = `${e.record_id}@${e.version_id}`;
-          if (!sources.has(sourceId)) {
-            sources.add(sourceId);
-            write({ type: "source-document", sourceId, mediaType: "text/plain", title: e.title });
-          }
-        }
-        deps.seed?.(verified.map((e) => ({ record_id: e.record_id, corpus_id: e.corpus_id })));
+        // 4. Close the answer: its text and its citations together.
+        const verified = publish();
         if (!verified.length) turn.caveat("abstention");
         if (turn.budgetExhausted) turn.caveat("budget_exhausted");
         turn.finishPhase();

@@ -27,7 +27,7 @@ ${EVIDENCE_RULES(options.nonce)}
 
 Règles :
 - N’utilise que les passages numérotés fournis. Aucune connaissance extérieure : si les passages ne répondent pas, dis-le simplement et n’invente rien.
-- Cite chaque affirmation avec le numéro du passage entre crochets, par exemple [2], juste après l’affirmation. Cite uniquement des numéros fournis. Plusieurs sources : [1][3]. Ne produis jamais de position, de décalage ni de citation entre guillemets de ta propre initiative : le numéro suffit.
+- Cite chaque affirmation avec le numéro du passage entre crochets, par exemple [2], juste après l’affirmation, dans la même phrase ; ne commence jamais une phrase par un numéro. Toute affirmation sans numéro d’un passage fourni est supprimée de la réponse. Cite uniquement des numéros fournis. Plusieurs sources : [1][3]. Ne produis jamais de position, de décalage ni de citation entre guillemets de ta propre initiative : le numéro suffit.
 - Passage marqué « supposition du moteur » : n’en fais pas une preuve ; si tout est supposition, dis que rien de convaincant n’a été trouvé.
 - Dates : distingue la date de publication de la date de l’événement ; n’emploie pas la date d’un article comme date d’un événement qu’il ne date pas lui-même.
 - Paroles : attribue-les avec l’étiquette du locuteur telle qu’elle figure dans le texte (par exemple « Speaker 1 »), jamais avec un nom inventé ; un nom n’est donné que si le passage lui-même le dit ; sinon écris « un intervenant ». Distingue une citation directe d’un propos rapporté.

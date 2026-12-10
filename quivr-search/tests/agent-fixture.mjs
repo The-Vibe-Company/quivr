@@ -3,6 +3,7 @@
 // received is recorded so a test can assert on it. Nothing here scores a model.
 import http from "node:http";
 import { DefaultChatTransport, readUIMessageStream } from "ai";
+import { predicatesOf } from "../explore.mjs";
 import { createResearchAgent } from "../agent/index.ts";
 import { createStubMcp, lookupStub, STUB_KEY } from "../agent/stub/mcp.mjs";
 import { createStubModel, defaultScript, ENCRYPTED_REASONING, REASONING_CANARY, STUB_MODEL_KEY } from "../agent/stub/model.mjs";
@@ -67,7 +68,8 @@ export async function startAgent(t, options = {}) {
     ...(options.seed ? { seed: options.seed } : {}),
     ...(options.keepAliveMs ? { keepAliveMs: options.keepAliveMs } : {}),
   });
-  const ctx = { readable: options.readable ?? ["crp_a", "crp_b"], predicatesOf: (raw) => JSON.parse(raw) };
+  const ctx = { readable: options.readable ?? ["crp_a", "crp_b"], // The production predicate parser: a fake would accept shapes the real one refuses, and the reverse.
+    predicatesOf };
   const web = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);

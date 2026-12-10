@@ -4,6 +4,7 @@
 // rebuilt from text only.
 import { AGENT_MODALITIES, AGENT_MODES, AGENT_REQUEST_LIMITS, type AgentModality, type AgentMode, type MetadataFilter } from "./contract.ts";
 import type { AgentConfig } from "./config.ts";
+import { normalizePredicates } from "./predicates.ts";
 import { asArray, asObject, asString } from "./util.ts";
 
 /** An error with the HTTP status the route answers, and a message safe to show. */
@@ -100,7 +101,8 @@ export function parseAgentRequest(body: unknown, config: AgentConfig, deps: Pars
   let predicates: MetadataFilter[] = [];
   if (request.predicates !== undefined) {
     try {
-      predicates = deps.predicatesOf(JSON.stringify(request.predicates));
+      // One constraint per field, whichever spellings the request used for it.
+      predicates = normalizePredicates(deps.predicatesOf(JSON.stringify(request.predicates)));
     } catch {
       throw new AgentHttpError(400, "Ce filtre n’est pas valide.");
     }

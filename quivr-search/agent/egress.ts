@@ -40,7 +40,7 @@ export function admitPart(part: Json): boolean {
   return asString(asObject(part.content)?.kind) === "text" && !mediaDerivedRole(part);
 }
 
-export type PartModality = "text" | "audio" | "media";
+export type PartModality = "text" | "audio" | "media" | "unknown";
 
 /**
  * The modality of each Part of a manifest, from the manifest itself: a Part under a blob (through
@@ -48,6 +48,10 @@ export type PartModality = "text" | "audio" | "media";
  * photo are `media` and the transcript of a recording is `audio`, whatever their roles are called
  * and whatever the modality of the hit that led to the Record. A Part under no blob is `text`.
  * A Part is never given the modality of a sibling.
+ *
+ * A Part whose chain cannot be followed to its end (a parent the manifest does not hold, a loop, a
+ * chain too deep) is `unknown`: missing context never authorizes text. A reply narrowed to some Parts
+ * leaves out their parents, so the caller completes the manifest before it trusts a classification.
  */
 export function classifyParts(parts: unknown): Map<string, PartModality> {
   const byKey = new Map<string, Json>();
@@ -58,7 +62,7 @@ export function classifyParts(parts: unknown): Map<string, PartModality> {
   }
   const out = new Map<string, PartModality>();
   for (const [key, part] of byKey) {
-    let kind: PartModality = "text";
+    let kind: PartModality = "unknown";
     let at: Json | undefined = part;
     for (let depth = 0; at && depth < 8; depth++) {
       const content = asObject(at.content);
@@ -68,11 +72,30 @@ export function classifyParts(parts: unknown): Map<string, PartModality> {
         break;
       }
       const parent = asString(at.parent_key);
-      at = parent ? byKey.get(parent) : undefined;
+      // No parent: a root that is not a blob, so a written Part. A parent that is absent: unknown.
+      if (!parent) {
+        kind = "text";
+        break;
+      }
+      at = byKey.get(parent);
     }
     out.set(key, kind);
   }
   return out;
+}
+
+/** The parent keys the manifest refers to but does not hold: what to fetch before classifying. */
+export function missingParents(parts: unknown): string[] {
+  const held = new Set<string>();
+  const wanted = new Set<string>();
+  for (const raw of asArray(parts)) {
+    const part = asObject(raw);
+    const key = asString(part?.key);
+    if (key) held.add(key);
+    const parent = asString(part?.parent_key);
+    if (parent) wanted.add(parent);
+  }
+  return [...wanted].filter((k) => !held.has(k));
 }
 
 // The only common metadata fields the model sees: none can carry a picture's description.

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { passagesOf, sliceCodePoints } from "../agent/codepoints.ts";
 import { apiOf, readAgentConfig, sessionFields } from "../agent/config.ts";
-import { admitHit, admitPart, classifyParts, modelMetadata } from "../agent/egress.ts";
+import { admitHit, admitPart, classifyParts, missingParents, modelMetadata } from "../agent/egress.ts";
 import { AbstentionGate, AnswerGate } from "../agent/gate.ts";
 import { EvidenceLedger, frameEvidence } from "../agent/ledger.ts";
 import { AgentHttpError, parseAgentRequest } from "../agent/request.ts";
@@ -42,20 +42,61 @@ test("passages cut a window into paragraphs, then sentences, with exact code poi
   assert.deepEqual(passagesOf("x".repeat(25), 0, 10).map((p) => p.end - p.start), [10, 10, 5]);
 });
 
-test("the answer gate keeps verified handles, removes any other, and holds a token split across chunks", () => {
+test("an answer is published only as claims a verified passage backs, whatever the chunking", () => {
   const run = (allowed, deltas) => {
     const gate = new AnswerGate(new Set(allowed));
     const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
-    return { out, cited: [...gate.cited], removed: gate.removed };
+    return { out, cited: [...gate.cited], removed: gate.removed, grounded: gate.grounded };
   };
-  assert.deepEqual(run([1, 2], ["Oui [1] et [", "2", "] mais [9]."]), { out: "Oui [1] et [2] mais .", cited: [1, 2], removed: 1 });
-  // Grouped handles keep only the verified ones.
-  assert.deepEqual(run([1, 3], ["Vu [1, 2, 3]."]), { out: "Vu [1][3].", cited: [1, 3], removed: 1 });
-  // Brackets that are not citations pass untouched; a held prefix is released at the end.
-  assert.deepEqual(run([1], ["Voir [note] et [12"]), { out: "Voir [note] et [12", cited: [], removed: 0 });
-  // Images and tags are removed, even when split across chunks; a lone "<" or "!" is text.
-  const hostile = run([], ["Avant ![x](https://exfil.example/?d=1", "23) ", "<img src=x> <b>gras</b> a < b, ", "Bravo!"]);
-  assert.equal(hostile.out, "Avant   gras a < b, Bravo!");
+  // A claim ends at its marker. The unsupported one goes, and the supported ones keep their punctuation.
+  assert.deepEqual(run([1, 2], ["Oui [1] et [", "2", "] mais [9]."]), { out: "Oui [1] et [2].", cited: [1, 2], removed: 1, grounded: true });
+  assert.deepEqual(run([1, 2], ["Le pont a ouvert le 3 mars [1]. Il a coûté 40 millions [9]. Salué [2]."]), { out: "Le pont a ouvert le 3 mars [1]. Salué [2].", cited: [1, 2], removed: 1, grounded: true });
+  // A closing remark that says something and has no marker is not backed; the stop of the claim before it stays.
+  assert.deepEqual(run([1], ["Le conseil a voté [1]. En conclusion, tout va bien."]), { out: "Le conseil a voté [1].", cited: [1], removed: 1, grounded: true });
+  // Nothing grounded publishes nothing: an unavailable handle, no marker at all, or only a held fragment.
+  assert.deepEqual(run([1], ["Le pont a ouvert en juillet [9]."]), { out: "", cited: [], removed: 1, grounded: false });
+  assert.deepEqual(run([1], ["Le pont a ouvert en juillet."]), { out: "", cited: [], removed: 1, grounded: false });
+  assert.deepEqual(run([1], ["Oui [1", "2"]), { out: "", cited: [], removed: 1, grounded: false });
+  // Adjacent markers support one claim together: one verified is enough, and only verified ones stay.
+  assert.deepEqual(run([1, 3], ["Vu [1, 2, 3]."]), { out: "Vu [1][3].", cited: [1, 3], removed: 0, grounded: true });
+  assert.deepEqual(run([1], ["Ok [9][1].", ""]), { out: "Ok [1].", cited: [1], removed: 0, grounded: true });
+  assert.deepEqual(run([1], ["Ok [9] ", "[", "1]."]), { out: "Ok [1].", cited: [1], removed: 0, grounded: true });
+  // Brackets that are not markers are text of the claim.
+  assert.deepEqual(run([1], ["Voir [note] puis [1]."]), { out: "Voir [note] puis [1].", cited: [1], removed: 0, grounded: true });
+  // The same answer, split anywhere, publishes the same text.
+  // The closing ", fin." says something and has no marker, so it goes, and it takes its comma.
+  const answer = "Le pont a ouvert [1]. Cher [9]. Salué [2], fin.";
+  const whole = run([1, 2], [answer]).out;
+  for (let cut = 1; cut < answer.length; cut++) assert.equal(run([1, 2], [answer.slice(0, cut), answer.slice(cut)]).out, whole, `cut at ${cut}`);
+  assert.equal(whole, "Le pont a ouvert [1]. Salué [2]");
+});
+
+test("only what a reader sees can carry a marker: images and tags are removed before markers count", () => {
+  const run = (allowed, deltas) => {
+    const gate = new AnswerGate(new Set(allowed));
+    const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
+    return { out, cited: [...gate.cited] };
+  };
+  // A marker hidden in a tag's attribute vanishes with the tag, so the claim has none and is not published.
+  assert.deepEqual(run([1], ['<span title="[1]">Le pont a ouvert le 3 mars</span>.']), { out: "", cited: [] });
+  assert.deepEqual(run([1], ['<span title="[1]">Le pont a ouvert [1]</span>.']), { out: "Le pont a ouvert [1].", cited: [1] });
+  // Images are removed even when split across chunks; a lone "<" or "!" is text.
+  assert.deepEqual(run([1], ["Avant ![x](https://exfil.example/?d=1", "23) <img src=x> a < b [1], Bravo!"]), { out: "Avant   a < b [1]", cited: [1] });
+});
+
+test("an answer that is only the sentinel is a refusal, and delays no other answer", () => {
+  const run = (deltas) => {
+    const gate = new AbstentionGate();
+    const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
+    return { out, abstained: gate.abstained };
+  };
+  assert.deepEqual(run(["ABSTENTION"]), { out: "", abstained: true });
+  assert.deepEqual(run(["  abs", "tention.", " Voici pourquoi."]), { out: "", abstained: true }, "what follows the sentinel is dropped");
+  assert.deepEqual(run(["Abs", "olument ", "oui."]), { out: "Absolument oui.", abstained: false });
+  assert.deepEqual(run(["Abst"]), { out: "Abst", abstained: false });
+  const gate = new AnswerGate(new Set([1]));
+  assert.equal(gate.push("ABSTENTION") + gate.flush(), "");
+  assert.deepEqual([gate.abstained, gate.grounded], [true, false]);
 });
 
 test("a request is read from text parts only, from verified roles, within limits", () => {
@@ -100,7 +141,8 @@ test("a request is read from text parts only, from verified roles, within limits
   assert.deepEqual(refused({ messages: ask, corpora: ["zz"] }), [400, "Aucun corpus lisible dans la sélection."]);
   assert.deepEqual(refused({ messages: ask, corpora: "c1" }), [400, "Corpus invalides."]);
   assert.deepEqual(parseAgentRequest({ messages: ask, corpora: ["c2", "zz"] }, config, deps).corpora, ["c2"]);
-  assert.deepEqual(refused({ messages: ask, predicates: "x" }), "accepted", "predicate shape is the injected validator's to judge");
+  // A validator's answer that is not a list of predicates is refused, not passed on.
+  assert.deepEqual(refused({ messages: ask, predicates: "x" }), [400, "Ce filtre n’est pas valide."]);
   assert.deepEqual(refused(null), [400, "Requête invalide."]);
   // Emoji count as one character each: 8000 of them fit, though they are 16000 UTF-16 units.
   assert.equal(refused({ messages: [text("user", "🌉".repeat(8000))] }), "accepted");
@@ -258,24 +300,6 @@ test("a passage is timed only from transcript segments that cover its exact rang
   assert.equal(time(10, 23, { "audio-transcribe.transcript": { data: { segments: [{ part_key: "body-0", start_rune: 10, end_rune: 23, start_ms: 9, end_ms: 3, text: "Trois quatre." }] } } }), undefined);
 });
 
-test("the abstention gate turns an answer that is only the sentinel into a refusal and delays no other answer", () => {
-  const run = (deltas) => {
-    const gate = new AbstentionGate();
-    const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
-    return { out, abstained: gate.abstained };
-  };
-  assert.deepEqual(run(["ABSTENTION"]), { out: "", abstained: true });
-  assert.deepEqual(run(["  abs", "tention.", " Voici pourquoi."]), { out: "", abstained: true }, "what follows the sentinel is dropped");
-  // An ordinary answer is released as soon as it cannot be the sentinel, in order and whole.
-  assert.deepEqual(run(["Abs", "olument ", "oui."]), { out: "Absolument oui.", abstained: false });
-  assert.deepEqual(run(["Le pont a ouvert."]), { out: "Le pont a ouvert.", abstained: false });
-  // An answer that ends while it could still be the sentinel is not lost.
-  assert.deepEqual(run(["Abst"]), { out: "Abst", abstained: false });
-  const gate = new AnswerGate(new Set([1]));
-  assert.equal(gate.push("ABSTENTION") + gate.flush(), "");
-  assert.equal(gate.abstained, true);
-});
-
 test("filters are labelled in the interface's words", () => {
   assert.deepEqual(
     filterLabels([
@@ -323,7 +347,7 @@ test("each Part's modality comes from the manifest: what hangs under a picture i
     blob("source", "audio/wav"), text("body-0", "source"), text("body-1", "body-0"),
     // A written article with a PDF original: its text is text.
     blob("original", "application/pdf"), text("extract", "original"), text("headline"),
-    // Broken manifests fail safe: a parent loop or a missing parent is plain text, never a crash.
+    // Broken manifests fail safe: a parent loop or a parent the manifest lacks is unknown, never text and never a crash.
     text("loop-a", "loop-b"), text("loop-b", "loop-a"), text("orphan", "missing"),
     blob("video", "video/mp4"), text("subtitle", "video"),
   ]);
@@ -331,7 +355,7 @@ test("each Part's modality comes from the manifest: what hangs under a picture i
     image: "media", title: "media", caption: "media", metadata: "media",
     source: "audio", "body-0": "audio", "body-1": "audio",
     original: "text", extract: "text", headline: "text",
-    "loop-a": "text", "loop-b": "text", orphan: "text",
+    "loop-a": "unknown", "loop-b": "unknown", orphan: "unknown",
     video: "media", subtitle: "media",
   });
   // Siblings are independent: a text Part of a mixed record is not made audio by the transcript beside it.
@@ -372,4 +396,19 @@ test("a segment that overlaps a passage only in part must still agree with the t
   // A segment whose text cannot be checked against its own range is no proof.
   assert.equal(time(segments("Un deux"), 3, 15), undefined, "text shorter than its range");
   assert.equal(time(segments(undefined), 3, 15), undefined, "no text");
+});
+
+test("a manifest narrowed to some Parts names the parents it lacks, and what stays unresolved is unknown", () => {
+  const text = (key, parent_key) => ({ key, ...(parent_key ? { parent_key } : {}), role: "body", content: { kind: "text", text: "t" } });
+  const blob = (key, media_type) => ({ key, role: "source", content: { kind: "blob", blob_id: key, media_type } });
+  // The reply for part_keys ["transcript"] holds the transcript but not the recording it hangs under.
+  const narrowed = [text("transcript", "source")];
+  assert.deepEqual(missingParents(narrowed), ["source"]);
+  assert.equal(classifyParts(narrowed).get("transcript"), "unknown", "alone, it does not count as text");
+  // With the ancestor fetched, the same Part is audio; with a chain fetched in two steps too.
+  assert.equal(classifyParts([...narrowed, blob("source", "audio/wav")]).get("transcript"), "audio");
+  const deep = [text("body-1", "body-0"), text("body-0", "source")];
+  assert.deepEqual(missingParents(deep), ["source"]);
+  assert.equal(classifyParts([...deep, blob("source", "image/png")]).get("body-1"), "media");
+  assert.deepEqual(missingParents([text("a"), text("b", "a")]), []);
 });

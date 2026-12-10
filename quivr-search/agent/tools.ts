@@ -9,9 +9,10 @@ import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import { codePointLength, passagesOf } from "./codepoints.ts";
 import type { MetadataFilter } from "./contract.ts";
-import { admitHit, classifyParts, FACET_FIELDS, mediaDerivedRole, modelMetadata } from "./egress.ts";
+import { admitHit, classifyParts, FACET_FIELDS, mediaDerivedRole, missingParents, modelMetadata } from "./egress.ts";
 import { frameEvidence, type Evidence } from "./ledger.ts";
 import { McpToolError } from "./mcp.ts";
+import { metadataField, normalizePredicates, tighter } from "./predicates.ts";
 import { corporaOf } from "./verify.ts";
 import { filterLabels, STEP_ERRORS, type Turn } from "./turn.ts";
 import { asArray, asInt, asObject, asString, type Json } from "./util.ts";
@@ -22,7 +23,7 @@ interface ModelText {
 }
 
 const PASSAGE_CODE_POINTS = 480;
-const field = (name: string): string => (name.startsWith("metadata.") ? name : `metadata.${name}`);
+const field = metadataField;
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/u;
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
@@ -39,26 +40,14 @@ export function dateBound(value: string, end: boolean): string | undefined {
 }
 
 /**
- * The tighter of two bounds, compared as instants: 11:00+02:00 is 09:00Z, earlier than 10:00Z,
- * whatever the strings sort as. `keep` is the mandatory bound: on a tie, or when either does not
- * parse, it stays, so the model can never move the boundary the turn was given.
- */
-function tighter(keep: string | undefined, other: string | undefined, later: boolean): string | undefined {
-  if (!keep || !other) return keep ?? other;
-  const [a, b] = [Date.parse(keep), Date.parse(other)];
-  if (Number.isNaN(a) || Number.isNaN(b)) return keep;
-  return (later ? b > a : b < a) ? other : keep;
-}
-
-/**
  * The turn's mandatory predicates plus what the model asked to narrow by. The model
  * can only narrow: a bound is combined with the mandatory one by taking the tighter
  * instant, and a value list on a mandatory field is the mandatory one.
  */
 export function mergePredicates(mandatory: MetadataFilter[], asked: MetadataFilter[]): MetadataFilter[] {
-  const merged = new Map<string, MetadataFilter>();
-  for (const p of mandatory) merged.set(field(p.field), { ...p, field: field(p.field) });
-  for (const p of asked) {
+  // The mandatory predicates first, one per field even when a field was written in two spellings.
+  const merged = new Map<string, MetadataFilter>(normalizePredicates(mandatory).map((p) => [p.field, p]));
+  for (const p of normalizePredicates(asked)) {
     const key = field(p.field);
     const known = merged.get(key);
     if (!known) {
@@ -103,6 +92,30 @@ function framed(turn: Turn, entries: Evidence[], notes: string[], empty: string)
 }
 
 const refuse = (message: string): ModelText => ({ text: message });
+
+/**
+ * The ancestors a narrowed read left out, as manifest Parts (no text), found by asking the engine for
+ * the missing parents by key until the chain ends. One that cannot be fetched is simply not returned,
+ * and the Part under it stays unknown.
+ */
+async function ancestorsOf(turn: Turn, record_id: string, version_id: string, parts: unknown[]): Promise<unknown[]> {
+  const found: unknown[] = [];
+  let wanted = missingParents(parts);
+  for (let depth = 0; wanted.length && depth < 8; depth++) {
+    let result: Json;
+    try {
+      result = await turn.options.mcp.call("read_record", { record_id, version_id, part_keys: wanted, max_chars: 1 }, turn.options.signal);
+    } catch (error) {
+      if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
+      return found;
+    }
+    const got = asArray(asObject(asObject(result.version)?.manifest)?.parts);
+    if (!got.length) return found;
+    found.push(...got);
+    wanted = missingParents([...parts, ...found]);
+  }
+  return found;
+}
 
 export function buildTools(turn: Turn): ToolSet {
   const { scope } = turn.options;
@@ -308,7 +321,9 @@ export function buildTools(turn: Turn): ToolSet {
       }
       const kept: Evidence[] = [];
       const manifestParts = asArray(asObject(version?.manifest)?.parts);
-      const kinds = classifyParts(manifestParts);
+      // A read narrowed to some Parts leaves out their parents, and a parent is what says whether a
+      // Part is a picture's caption or a recording's transcript: fetch the missing ancestors first.
+      const kinds = classifyParts([...manifestParts, ...(await ancestorsOf(turn, input.record_id, version_id, manifestParts))]);
       let candidates: { part_key: string; modality: "text" | "audio"; start: number; end: number; text: string }[] = [];
       for (const raw of manifestParts) {
         const part = asObject(raw);
@@ -318,8 +333,10 @@ export function buildTools(turn: Turn): ToolSet {
         if (!part || !part_key || asString(asObject(part.content)?.kind) !== "text" || text === undefined) continue;
         // Each Part is judged on its own: what a picture produced is withheld, and a Part of a
         // modality outside the turn's scope is left out, whatever the hit that led here was.
-        const modality = kinds.get(part_key) ?? "text";
-        if (modality === "media" || mediaDerivedRole(part)) {
+        const modality = kinds.get(part_key) ?? "unknown";
+        // What a picture produced, and a Part whose provenance could not be resolved, are withheld:
+        // missing context never authorizes text.
+        if (modality === "media" || modality === "unknown" || mediaDerivedRole(part)) {
           turn.withheld++;
           continue;
         }

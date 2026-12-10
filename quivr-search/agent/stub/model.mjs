@@ -119,6 +119,22 @@ export function createStubModel(options = {}) {
     const turn = step++;
     const reply = (await script({ body, step: turn })) ?? {};
     if (reply.hold) await reply.hold;
+    if (reply.cutAfter) {
+      // The connection drops after some text, as a provider failing mid-answer does.
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      if (responses) {
+        const send = (type, event) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...event })}\n\n`);
+        send("response.created", { response: { id: "resp_stub", object: "response", created_at: 1_700_000_000, status: "in_progress", model: body.model } });
+        send("response.output_item.added", { output_index: 0, item: { type: "message", id: "msg_stub", role: "assistant", status: "in_progress", content: [] } });
+        for (const delta of reply.cutAfter) send("response.output_text.delta", { item_id: "msg_stub", output_index: 0, content_index: 0, delta });
+      } else {
+        const send = (delta) => res.write(`data: ${JSON.stringify({ id: "chatcmpl-stub", object: "chat.completion.chunk", model: body.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
+        send({ role: "assistant", content: "" });
+        for (const delta of reply.cutAfter) send({ content: delta });
+      }
+      setTimeout(() => res.destroy(), 20);
+      return;
+    }
     if (reply.fail) {
       // A provider that refuses the request, as a deployment that cannot call tools on this API does.
       res.writeHead(reply.fail.status, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { message: reply.fail.message, code: "stub_refusal" } }));
