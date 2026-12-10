@@ -222,20 +222,39 @@ FROM generate_series(1,$2::int) i`, corpusID, count)
 		}
 	}
 
-	// Large text-only Corpus (5,000 records, 0 image rows) vs tiny image Corpus (3 image rows).
+	// Large text-only Corpus (5,000 records, 0 image rows) vs tiny image-only
+	// Corpus (3 image rows, including one version_id mid-way through large-text's
+	// key range). Each version holds at most one role='served' owner row to
+	// satisfy projection_coverage_served.
 	seedCorpus("large-text", 5000, true)
-	seedCorpus("small-image", 3, true)
-	exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest)
+	seedCorpus("small-image", 3, false)
+	exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id)
+VALUES('example','small-image-rec-mid','small-image','docs','mid','large-text-ver-02500-img');
+INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,
+ source_position,text_blob_id,manifest_blob_id,provenance,baseline_ready)
+VALUES('example','large-text-ver-02500-img','small-image-rec-mid','current','mid',1,'','blob','blob','{}',true);
+INSERT INTO segmentations(organization,id,version_id,recipe,digest)
 SELECT 'example','small-image-img-seg-'||lpad(i::text,5,'0'),'small-image-ver-'||lpad(i::text,5,'0'),'plugin:example.image@1.0.0',i::text
-FROM generate_series(1,3) i;
+FROM generate_series(1,3) i
+UNION ALL
+SELECT 'example','small-image-img-seg-mid','large-text-ver-02500-img','plugin:example.image@1.0.0','mid';
 INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,plugin_id,role)
 SELECT 'example','small-image-ver-'||lpad(i::text,5,'0'),'shared-gen','small-image-img-seg-'||lpad(i::text,5,'0'),'example.image','served'
-FROM generate_series(1,3) i`)
+FROM generate_series(1,3) i
+UNION ALL
+SELECT 'example','large-text-ver-02500-img','shared-gen','small-image-img-seg-mid','example.image','served'`)
 
-	// Multi-plugin Corpus: early image rows are withdrawn/quarantined/tombstoned,
-	// only the last image record is eligible and restricted to role:image-reader.
-	seedCorpus("multi-plugin", 50, true)
+	// Multi-plugin Corpus: records 4..49 are served by example.text; records
+	// 1, 2, 3, 50 are served by example.image (1..3 are withdrawn/quarantined/
+	// tombstoned; only 50 is eligible and restricted to role:image-reader).
+	seedCorpus("multi-plugin", 50, false)
 	exec(`INSERT INTO segmentations(organization,id,version_id,recipe,digest)
+SELECT 'example','multi-plugin-txt-seg-'||lpad(i::text,5,'0'),'multi-plugin-ver-'||lpad(i::text,5,'0'),'plugin:example.text@1.0.0',i::text
+FROM generate_series(4,49) i;
+INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,plugin_id,role)
+SELECT 'example','multi-plugin-ver-'||lpad(i::text,5,'0'),'shared-gen','multi-plugin-txt-seg-'||lpad(i::text,5,'0'),'example.text','served'
+FROM generate_series(4,49) i;
+INSERT INTO segmentations(organization,id,version_id,recipe,digest)
 SELECT 'example','multi-plugin-img-seg-'||lpad(i::text,5,'0'),'multi-plugin-ver-'||lpad(i::text,5,'0'),'plugin:example.image@1.0.0',i::text
 FROM unnest(ARRAY[1,2,3,50]) i;
 INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,plugin_id,role)
@@ -298,7 +317,7 @@ VALUES('example','owned-sparse-ver-00500','owned-gen','owned-sparse-txt-seg-0050
 			}
 
 			expectPresence(ctx, "large-text", map[string]int64{"text-served": 1, "image-served": 0, "eval-space": 0}, false)
-			expectPresence(ctx, "small-image", map[string]int64{"text-served": 1, "image-served": 1, "eval-space": 0}, false)
+			expectPresence(ctx, "small-image", map[string]int64{"text-served": 0, "image-served": 1, "eval-space": 0}, false)
 			expectPresence(ctx, "empty", map[string]int64{"text-served": 0, "image-served": 0, "eval-space": 0}, true)
 			expectPresence(ctx, "multi-plugin", map[string]int64{"text-served": 1, "image-served": 1, "eval-space": 0}, false)
 			expectPresence(ctx, "owned-sparse", map[string]int64{"text-served": 1}, false)
