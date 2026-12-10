@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -32,7 +34,7 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 		"WHERE sr.part_key<>c.part_key AND sp.blob_id IS NOT NULL AND (cb.organization,cb.blob_id)>=(c.organization,sp.blob_id)",
 		"WHERE (sr.part_key=c.part_key AND b.blob_id IS NOT NULL) OR sb.blob_id IS NOT NULL",
 		"'ordinal',coalesce((c.derivation->>'ordinal')::integer,0)",
-		"v.extensions->'quivr.metadata'->'data' AS common_metadata",
+		"THEN v.extensions->'quivr.metadata'->'data' END AS common_metadata",
 		"coalesce(c.title,'')",
 		"FROM accepted_revisions ar",
 		"FROM segmentations s",
@@ -333,4 +335,89 @@ func TestSnapshotRollbackNeverPoolsAPoisonedConnection(t *testing.T) {
 	}
 	// The closed connection's goodbye waits on the stalled socket otherwise.
 	proxy.closeAll()
+}
+
+// Compacted or empty extensions are never de-TOASTed. The media seek is
+// skipped only for a current no-image Version with no audio evidence.
+func TestHydrateSQLSkipsCompactedExtensionsAndAbsentMedia(t *testing.T) {
+	t.Parallel()
+	hot := hotHydrateHeadSQL + hotHydrateTailSQL
+	for name, query := range map[string]string{"canonical": hydrateSQL(""), "mixed": hydrateMixedSQL("", 12), "hot": hot} {
+		for _, fragment := range []string{
+			"CASE WHEN v.extensions_blob_id IS NULL AND v.extensions<>'{}'::jsonb THEN v.extensions->'audio-transcribe.transcript'->'data' END AS transcript",
+			"coalesce(v.has_image_parts IS FALSE AND v.image_parts_materialized_at=v.materialized_at,false) AS no_image_parts",
+			"WHERE NOT c.lead AND NOT (c.no_image_parts AND c.transcript IS NULL AND c.extensions_blob_id IS NULL",
+			"AND c.temporal IS NULL AND c.modality<>'audio' AND lower(coalesce(c.source_media_type,'')) NOT LIKE 'audio/%'",
+			"AND lower(coalesce(c.source_media_type,'')) NOT LIKE 'video/%')",
+		} {
+			if !strings.Contains(query, fragment) {
+				t.Fatalf("%s hydration SQL missing %q", name, fragment)
+			}
+		}
+		// Every inline extension read sits behind the compaction gate.
+		if n, gated := strings.Count(query, "v.extensions->"), strings.Count(query, "v.extensions<>'{}'::jsonb THEN v.extensions->"); n != gated || n != 2 {
+			t.Fatalf("%s hydration SQL reads inline extensions %d times, %d gated; want 2 gated", name, n, gated)
+		}
+	}
+	if !strings.Contains(hot, "jsonb_array_length(sg.derivation->'source_ranges')>1 THEN sg.derivation->'source_ranges' END AS source_ranges_json") ||
+		!strings.Contains(hot, "c.ordinal,c.source_ranges,c.source_ranges_json,c.source_separator") {
+		t.Fatal("hot hydration must project multi-range source_ranges for inline verification")
+	}
+	// A hot hit's lead row keeps its n but never pairs with its fence row.
+	mixed := hydrateMixedSQL("", 12)
+	if !strings.Contains(mixed, "FROM eligible_hits h WHERE h.include_lead") ||
+		!strings.Contains(mixed, "FULL JOIN fenced f ON (h.n,h.lead)=(f.n,f.lead)") ||
+		!strings.Contains(hydrateSQL(""), "FROM hits h WHERE h.include_lead") {
+		t.Fatal("mixed hydration must derive leads from every eligible hit that asked and keep lead rows apart from fences")
+	}
+}
+
+// splitSourceExcerpts reproduces the canonical excerpts of a verified
+// multi-range passage, or reports a mismatch so the hit falls back.
+func TestSplitSourceExcerpts(t *testing.T) {
+	t.Parallel()
+	runes := utf8.RuneCountInString
+	p1, p2, p3 := "één 🌌 packed lead opening", "第二段 packed lead continued", "tail ü"
+	two := []content.SourceRange{{PartKey: "p1", Start: 0, End: runes(p1)}, {PartKey: "p2", Start: 0, End: runes(p2)}}
+	three := []content.SourceRange{{PartKey: "p1", Start: 4, End: runes(p1)}, {PartKey: "p2", Start: 0, End: 3}, {PartKey: "p3", Start: 2, End: 2 + runes(p3)}}
+	for _, tc := range []struct {
+		name, text, sep string
+		ranges          []content.SourceRange
+		want            []string
+	}{
+		{"two ranges", p1 + "\n\n" + p2, "\n\n", two, []string{p1, p2}},
+		{"three ranges", "🌌 packed lead opening" + " … " + "第二段" + " … " + p3, " … ", three, []string{"🌌 packed lead opening", "第二段", p3}},
+		{"empty separator", p1 + p2, "", two, []string{p1, p2}},
+		{"separator inside an excerpt", "a\n\nb" + "\n\n" + "c", "\n\n", []content.SourceRange{{PartKey: "x", End: 4}, {PartKey: "y", End: 1}}, []string{"a\n\nb", "c"}},
+	} {
+		start, end := tc.ranges[0].Start, tc.ranges[0].End
+		got, ok := splitSourceExcerpts(tc.text, tc.sep, tc.ranges[0].PartKey, start, end, tc.ranges)
+		if !ok || len(got) != len(tc.want) {
+			t.Fatalf("%s: split = %+v, %t", tc.name, got, ok)
+		}
+		for k, e := range got {
+			if e.Text != tc.want[k] || !reflect.DeepEqual(e.SourceRange, tc.ranges[k]) {
+				t.Fatalf("%s: excerpt %d = %+v, want %q at %+v", tc.name, k, e, tc.want[k], tc.ranges[k])
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name, text, sep string
+		ranges          []content.SourceRange
+		partKey         string
+	}{
+		{"wrong separator", p1 + "\n" + p2, "\n\n", two, "p1"},
+		{"tampered separator byte", p1 + "\n\r" + p2, "\n\n", two, "p1"},
+		{"too short", p1 + "\n\n" + p2[:len(p2)-1], "\n\n", two, "p1"},
+		{"too long", p1 + "\n\n" + p2 + "!", "\n\n", two, "p1"},
+		{"invalid UTF-8", p1 + "\n\n" + p2[:len(p2)-1] + "\xff", "\n\n", two, "p1"},
+		{"first range is not the segment", p1 + "\n\n" + p2, "\n\n", two, "p2"},
+		{"empty range", p1 + "\n\n", "\n\n", []content.SourceRange{two[0], {PartKey: "p2", Start: 3, End: 3}}, "p1"},
+		{"negative range", p1 + "\n\n" + p2, "\n\n", []content.SourceRange{two[0], {PartKey: "p2", Start: -1, End: runes(p2) - 1}}, "p1"},
+		{"single range", p1, "\n\n", two[:1], "p1"},
+	} {
+		if got, ok := splitSourceExcerpts(tc.text, tc.sep, tc.partKey, tc.ranges[0].Start, tc.ranges[0].End, tc.ranges); ok {
+			t.Fatalf("%s: split = %+v, want a mismatch", tc.name, got)
+		}
+	}
 }

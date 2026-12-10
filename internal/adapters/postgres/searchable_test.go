@@ -418,6 +418,10 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
               ($3,'a-image','image/png'),($3,'z-image','image/webp'),($3,'body','application/pdf')) p(version_id,part_key,media_type)`, org, preferred, fallback); err != nil {
 			return err
 		}
+		// The media writer flags image Parts on their Version (derivatives.go).
+		if _, err := conn.Exec(ctx, `UPDATE pg_temp.record_versions SET has_image_parts=true WHERE organization=$1 AND id IN ($2,$3)`, org, preferred, fallback); err != nil {
+			return err
+		}
 		_, err := conn.Exec(ctx, `LOAD 'auto_explain'; SET auto_explain.log_min_duration=0; SET auto_explain.log_analyze=on; SET auto_explain.log_buffers=on; SET auto_explain.log_format=json; SET auto_explain.log_level=notice`)
 		return err
 	}
