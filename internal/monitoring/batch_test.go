@@ -3,12 +3,17 @@ package monitoring_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost/fakeplugin"
+	"log/slog"
+	"math"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/monitoring"
 )
@@ -533,4 +538,282 @@ type cancelOnNoMatchStore struct {
 
 func (c *cancelOnNoMatchStore) CommitNoMatches(ctx context.Context, intents []monitoring.Intent) ([]string, error) {
 	return c.onNoMatch(ctx, intents)
+}
+
+// overlapStore runs claim before ClaimRelated answers: a failure is the
+// claim's error and the fake then leases nothing.
+type overlapStore struct {
+	*fakeEvaluation
+	claim func(context.Context) error
+}
+
+func (s *overlapStore) ClaimRelated(ctx context.Context, in monitoring.Intent, ev monitoring.Evaluator, limit int, lease time.Duration) ([]monitoring.Intent, error) {
+	if s.claim != nil {
+		if err := s.claim(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s.fakeEvaluation.ClaimRelated(ctx, in, ev, limit, lease)
+}
+
+// gatedVersions runs read before answering the Article.
+type gatedVersions struct {
+	parts
+	read func(context.Context) error
+}
+
+func (g gatedVersions) Article(ctx context.Context, org, corpusID, recordID, versionID string) (monitoring.Article, error) {
+	if err := g.read(ctx); err != nil {
+		return monitoring.Article{}, err
+	}
+	return g.parts.Article(ctx, org, corpusID, recordID, versionID)
+}
+
+// readStarted waits until the Article read started; a sequential step never
+// starts it before claiming related intents.
+func readStarted(ctx context.Context, started <-chan struct{}) error {
+	select {
+	case <-started:
+		return nil
+	case <-ctx.Done():
+		return errors.New("the Article read did not start while claiming related intents")
+	}
+}
+
+// The Record Version is read while related intents are claimed and admitted.
+// A failed or canceled read retries every admitted intent of the group, and
+// the read never outlives the step.
+func TestEngineReadsTheArticleWhileClaimingRelatedIntents(t *testing.T) {
+	errDown := errors.New("content store down")
+	for _, tc := range []struct {
+		name string
+		// read and claim get a channel closed once the Article read started.
+		read      func(ctx context.Context, started chan struct{}) error
+		claim     func(ctx context.Context, started <-chan struct{}, cancel context.CancelFunc) error
+		evaluated int
+		retried   string
+		completed string
+	}{
+		{
+			name: "claim waits for the read to start",
+			read: func(_ context.Context, started chan struct{}) error { close(started); return nil },
+			claim: func(ctx context.Context, started <-chan struct{}, _ context.CancelFunc) error {
+				return readStarted(ctx, started)
+			},
+			evaluated: 3, retried: "[]", completed: "[subscription_disabled]",
+		},
+		{
+			name: "failed read retries every admitted intent",
+			read: func(_ context.Context, started chan struct{}) error { close(started); return errDown },
+			claim: func(ctx context.Context, started <-chan struct{}, _ context.CancelFunc) error {
+				return readStarted(ctx, started)
+			},
+			retried:   "[content_unavailable content_unavailable content_unavailable]",
+			completed: "[subscription_disabled]",
+		},
+		{
+			name: "canceled read retries every admitted intent",
+			read: func(ctx context.Context, started chan struct{}) error {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			claim: func(ctx context.Context, started <-chan struct{}, cancel context.CancelFunc) error {
+				defer cancel()
+				return readStarted(ctx, started)
+			},
+			retried:   "[content_unavailable content_unavailable content_unavailable]",
+			completed: "[subscription_disabled]",
+		},
+		{
+			name: "failed claim with a failed read retries the first intent",
+			read: func(_ context.Context, started chan struct{}) error { close(started); return errDown },
+			claim: func(ctx context.Context, started <-chan struct{}, _ context.CancelFunc) error {
+				return errors.Join(readStarted(ctx, started), errDown)
+			},
+			retried:   "[content_unavailable]",
+			completed: "[]",
+		},
+		{
+			name: "failed claim still evaluates the first intent",
+			read: func(_ context.Context, started chan struct{}) error { close(started); return nil },
+			claim: func(ctx context.Context, started <-chan struct{}, _ context.CancelFunc) error {
+				return errors.Join(readStarted(ctx, started), errDown)
+			},
+			evaluated: 1, retried: "[]", completed: "[]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evaluator := &phraseEvaluator{max: 32}
+			base, engine, _ := batchScenario(evaluator, "strike", "election", "disabled", "strike")
+			disabled := base.targets["subv-2"]
+			disabled.Enabled = false
+			base.targets["subv-2"] = disabled
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			started := make(chan struct{})
+			var returned atomic.Bool
+			engine.Store = &overlapStore{fakeEvaluation: base, claim: func(ctx context.Context) error { return tc.claim(ctx, started, cancel) }}
+			engine.Versions = gatedVersions{parts: parts{{Key: "title", Role: "title", Text: "Harbour strike"}}, read: func(ctx context.Context) error {
+				defer returned.Store(true)
+				return tc.read(ctx, started)
+			}}
+			if progressed, _ := engine.Step(ctx); !progressed {
+				t.Fatal("step made no progress")
+			}
+			if !returned.Load() {
+				t.Fatal("the Article read outlived the step")
+			}
+			subscriptions := 0
+			for _, call := range evaluator.calls {
+				for _, item := range call.Items {
+					subscriptions += len(item.Subscriptions)
+				}
+			}
+			if subscriptions != tc.evaluated {
+				t.Fatalf("evaluated %d intents, want %d: %+v", subscriptions, tc.evaluated, evaluator.calls)
+			}
+			if got := fmt.Sprint(base.retried); got != tc.retried {
+				t.Fatalf("retried %s, want %s", got, tc.retried)
+			}
+			if got := fmt.Sprint(base.completed); got != tc.completed {
+				t.Fatalf("completed %s, want %s", got, tc.completed)
+			}
+		})
+	}
+}
+
+// Equal query vectors share one evaluation whatever their float sign of
+// zero, distinct ones (another space, value, length or nil) do not, and the
+// batch is the same whatever order the intents were claimed in.
+func TestEngineGroupsQueryVectorsByValue(t *testing.T) {
+	negZero := float32(math.Copysign(0, -1))
+	vectors := []struct {
+		text    string
+		vectors []monitoring.QueryVector
+	}{
+		{"strike", []monitoring.QueryVector{{SpaceID: "s1", Vector: []float32{0, 1}}}},
+		{"strike", []monitoring.QueryVector{{SpaceID: "s1", Vector: []float32{negZero, 1}}}},
+		{"strike", []monitoring.QueryVector{{SpaceID: "s2", Vector: []float32{0, 1}}}},
+		{"strike", []monitoring.QueryVector{{SpaceID: "s1", Vector: []float32{1, 0}}}},
+		{"strike", []monitoring.QueryVector{{SpaceID: "s1", Vector: []float32{0, 1, 0}}}},
+		{"strike", []monitoring.QueryVector{{SpaceID: "s1"}}},
+		{"strike", []monitoring.QueryVector{{SpaceID: "s1", Vector: []float32{}}}},
+		{"strike", []monitoring.QueryVector{}},
+		{"strike", nil},
+		{"strike", nil},
+		{"election", []monitoring.QueryVector{{SpaceID: "s1", Vector: []float32{0, 1}}}},
+	}
+	batchFor := func(order []int) []string {
+		texts := make([]string, len(order))
+		for i, j := range order {
+			texts[i] = vectors[j].text
+		}
+		evaluator := &phraseEvaluator{max: 32}
+		store, engine, _ := batchScenario(evaluator, texts...)
+		for i, j := range order {
+			sv := fmt.Sprintf("subv-%d", i)
+			target := store.targets[sv]
+			target.QueryVectors = vectors[j].vectors
+			// Name the vector, not the claim position, so orders compare.
+			target.Subscription.Owner = fmt.Sprintf("v%d", j)
+			store.targets[sv] = target
+		}
+		if progressed, err := engine.Step(context.Background()); !progressed || err != nil {
+			t.Fatal(progressed, err)
+		}
+		if len(evaluator.calls) != 1 {
+			t.Fatalf("want one call, got %d", len(evaluator.calls))
+		}
+		var items []string
+		for _, item := range evaluator.calls[0].Items {
+			var owners []string
+			for _, ref := range item.Subscriptions {
+				owners = append(owners, ref.Owner)
+			}
+			items = append(items, item.ID+":"+fmt.Sprint(item.Expression["text"])+fmt.Sprint(sorted(owners)))
+		}
+		return items
+	}
+	forward := make([]int, len(vectors))
+	backward := make([]int, len(vectors))
+	for i := range vectors {
+		forward[i], backward[len(vectors)-1-i] = i, i
+	}
+	got := batchFor(forward)
+	if len(got) != 9 {
+		t.Fatalf("want 9 distinct evaluations, got %v", got)
+	}
+	shared := map[string]bool{}
+	for _, item := range got {
+		shared[item[strings.Index(item, ":")+1:]] = true
+	}
+	if !shared["strike[v0 v1]"] || !shared["strike[v8 v9]"] {
+		t.Fatalf("equal vectors were not shared: %v", got)
+	}
+	if again := batchFor(backward); fmt.Sprint(again) != fmt.Sprint(got) {
+		t.Fatalf("claim order changed the batch:\n%v\n%v", got, again)
+	}
+}
+
+// quietLogs discards engine logs for the benchmark so they neither cost time
+// nor interleave with its results.
+func quietLogs(b *testing.B) {
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	b.Cleanup(func() { slog.SetDefault(previous) })
+}
+
+// benchmarkQueryVector is an embedding-sized query vector with realistic values.
+func benchmarkQueryVector(seed int) []monitoring.QueryVector {
+	v := make([]float32, 768)
+	for i := range v {
+		v[i] = float32(math.Sin(float64(seed*7919+i))) * 0.12345678
+	}
+	return []monitoring.QueryVector{{SpaceID: "space-1", Vector: v}}
+}
+
+// BenchmarkEngineStepQueryVectors steps one Record Version with 64 due
+// Subscriptions carrying 16 distinct 768-dimension query vectors.
+func BenchmarkEngineStepQueryVectors(b *testing.B) {
+	queries := make([][]monitoring.QueryVector, 16)
+	for i := range queries {
+		queries[i] = benchmarkQueryVector(i)
+	}
+	texts := make([]string, 64)
+	for i := range texts {
+		texts[i] = "strike"
+	}
+	quietLogs(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		evaluator := &phraseEvaluator{max: 64}
+		store, engine, _ := batchScenario(evaluator, texts...)
+		for i := range texts {
+			sv := fmt.Sprintf("subv-%d", i)
+			target := store.targets[sv]
+			target.QueryVectors = queries[i%len(queries)]
+			store.targets[sv] = target
+		}
+		if _, err := engine.Step(context.Background()); err != nil || len(evaluator.calls) != 1 || len(evaluator.calls[0].Items) != len(queries) {
+			b.Fatal(err, evaluator.calls)
+		}
+	}
+}
+
+// BenchmarkEngineStepSlowReads steps one Record Version whose Article read
+// and related claim each take a store round trip.
+func BenchmarkEngineStepSlowReads(b *testing.B) {
+	const roundTrip = 200 * time.Microsecond
+	quietLogs(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		evaluator := &phraseEvaluator{max: 32}
+		base, engine, _ := batchScenario(evaluator, "strike", "election", "strike", "election")
+		engine.Store = &overlapStore{fakeEvaluation: base, claim: func(context.Context) error { time.Sleep(roundTrip); return nil }}
+		engine.Versions = gatedVersions{parts: parts{{Key: "title", Role: "title", Text: "Harbour strike"}}, read: func(context.Context) error { time.Sleep(roundTrip); return nil }}
+		if _, err := engine.Step(context.Background()); err != nil || len(evaluator.calls) != 1 {
+			b.Fatal(err, evaluator.calls)
+		}
+	}
 }

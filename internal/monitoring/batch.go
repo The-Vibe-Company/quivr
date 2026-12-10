@@ -6,11 +6,15 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 	"go.opentelemetry.io/otel/trace"
 
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
+	"hash"
 	"log/slog"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -182,18 +186,36 @@ func (e Engine) processIntent(ctx context.Context, in Intent) (worked bool, step
 		return true, e.retry(ctx, in, "evaluator_unavailable")
 	}
 	group := []pending{first}
-	if limit := e.groupLimit(evaluator); limit > 1 {
-		related, err := e.Store.ClaimRelated(ctx, in, first.target.Subscription.Evaluator, limit-1, e.lease())
-		if err != nil {
-			// The first intent alone still makes progress.
-			slog.WarnContext(ctx, "related evaluation claim unavailable", "error", boundedError(err))
-		}
-		if len(related) > 0 {
-			group = append(group, e.admitRelated(ctx, related, key)...)
-		}
+	var article Article
+	var articleErr error
+	readArticle := func() {
+		article, articleErr = e.Versions.Article(ctx, in.Organization, in.CorpusID, in.RecordID, in.VersionID)
 	}
-	article, err := e.Versions.Article(ctx, in.Organization, in.CorpusID, in.RecordID, in.VersionID)
-	if err != nil {
+	if limit := e.groupLimit(evaluator); limit > 1 {
+		// The Record Version is the same whichever related intents are
+		// admitted: read it while they are claimed and admitted. The read
+		// never outlives this step, even if claiming panics.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			readArticle()
+		}()
+		func() {
+			defer wg.Wait()
+			related, err := e.Store.ClaimRelated(ctx, in, first.target.Subscription.Evaluator, limit-1, e.lease())
+			if err != nil {
+				// The first intent alone still makes progress.
+				slog.WarnContext(ctx, "related evaluation claim unavailable", "error", boundedError(err))
+			}
+			if len(related) > 0 {
+				group = append(group, e.admitRelated(ctx, related, key)...)
+			}
+		}()
+	} else {
+		readArticle()
+	}
+	if articleErr != nil {
 		return true, e.retryAll(ctx, group, "content_unavailable")
 	}
 	items := distinctItems(group)
@@ -328,7 +350,7 @@ func (e Engine) groupLimit(evaluator EvaluationPort) int {
 // distinctItems deduplicates the group's (expression, configuration) pairs:
 // each distinct pair is evaluated once and its decision fans back out to
 // every intent that pins it, whatever its Subscription or owner. Items are
-// ordered by their canonical JSON, so the same group yields the same batch.
+// ordered by their canonical key, so the same group yields the same batch.
 func distinctItems(group []pending) []BatchItem {
 	type keyed struct {
 		key  string
@@ -337,6 +359,7 @@ func distinctItems(group []pending) []BatchItem {
 	byKey := map[string]int{}
 	var distinct []keyed
 	keys := make([]string, len(group))
+	var vectors queryVectorHasher
 	for i, p := range group {
 		expression, configuration := p.target.Definition.Expression, p.target.Subscription.Evaluator.Configuration
 		if expression == nil {
@@ -345,9 +368,11 @@ func distinctItems(group []pending) []BatchItem {
 		if configuration == nil {
 			configuration = map[string]any{}
 		}
-		// encoding/json sorts object keys: equal values have equal keys.
-		raw, _ := json.Marshal([]any{expression, configuration, p.target.QueryVectors})
-		keys[i] = string(raw)
+		// encoding/json sorts object keys: equal values have equal keys. The
+		// marshaled array is self-delimiting, so the query vector suffix
+		// cannot blur two pairs together.
+		raw, _ := json.Marshal([]any{expression, configuration})
+		keys[i] = string(vectors.appendKey(raw, p.target.QueryVectors))
 		ref := SubscriptionRef{SubscriptionID: p.in.SubscriptionID, SubscriptionVersionID: p.in.SubscriptionVersionID, SavedQueryID: p.target.Subscription.SavedQueryID, SavedQueryVersionID: p.target.Subscription.SavedQueryVersionID, Owner: p.target.Subscription.Owner}
 		if j, ok := byKey[keys[i]]; ok {
 			distinct[j].item.Subscriptions = append(distinct[j].item.Subscriptions, ref)
@@ -367,6 +392,53 @@ func distinctItems(group []pending) []BatchItem {
 		group[i].item = byKey[keys[i]]
 	}
 	return items
+}
+
+// queryVectorHasher keys query vectors by a SHA-256 digest of their space
+// ids and float32 bits instead of formatting every float as JSON. Equal
+// float32 values have equal bits once -0 is folded into +0.
+type queryVectorHasher struct {
+	h       hash.Hash
+	scratch []byte
+}
+
+// appendKey appends 'n' for nil vectors (marshaled as null, so they keep
+// sorting after the others) or '[' and the digest of the vectors.
+func (q *queryVectorHasher) appendKey(dst []byte, vectors []QueryVector) []byte {
+	if vectors == nil {
+		return append(dst, 'n')
+	}
+	if q.h == nil {
+		q.h = sha256.New()
+	} else {
+		q.h.Reset()
+	}
+	buf := binary.LittleEndian.AppendUint64(q.scratch[:0], uint64(len(vectors)))
+	for _, v := range vectors {
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(v.SpaceID)))
+		buf = append(buf, v.SpaceID...)
+		// A nil vector marshaled as null, an empty one as [].
+		if v.Vector == nil {
+			buf = append(buf, 0)
+			continue
+		}
+		buf = append(buf, 1)
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(v.Vector)))
+		for _, f := range v.Vector {
+			bits := math.Float32bits(f)
+			if bits == 1<<31 { // -0
+				bits = 0
+			}
+			buf = binary.LittleEndian.AppendUint32(buf, bits)
+		}
+		if len(buf) >= 4096 {
+			q.h.Write(buf)
+			buf = buf[:0]
+		}
+	}
+	q.h.Write(buf)
+	q.scratch = buf[:0]
+	return q.h.Sum(append(dst, '['))
 }
 
 type VectorReader interface {
