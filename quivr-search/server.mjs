@@ -98,8 +98,11 @@ const logos = new Map();
 const logoOwners = new Map();
 const LOGO_OWNER_TTL = 60_000;
 let logoOwnershipRevision = 0;
-const cachedBytes = () =>
-  [...logos.values()].reduce((sum, entry) => sum + (entry.logo?.bytes.length || 0), 0);
+let logoBytes = 0;
+function evictLogo(key) {
+  logoBytes -= logos.get(key)?.logo?.bytes.length || 0;
+  logos.delete(key);
+}
 function logoFor(feedURL) {
   const known = logos.get(feedURL);
   if (known && (known.pending || Date.now() < known.until)) return known.pending || known.logo;
@@ -107,15 +110,17 @@ function logoFor(feedURL) {
     .logo(feedURL)
     .catch(() => null)
     .then((logo) => {
-      logos.delete(feedURL);
+      evictLogo(feedURL);
       logos.set(feedURL, { logo, until: Date.now() + (logo ? LOGO_TTL : LOGO_MISS_TTL) });
+      logoBytes += logo?.bytes.length || 0;
       // Oldest first, until both the count and the bytes fit.
       for (const [key, entry] of logos) {
-        if (logos.size <= MAX_LOGOS && cachedBytes() <= MAX_LOGO_CACHE_BYTES) break;
-        if (key !== feedURL && !entry.pending) logos.delete(key);
+        if (logos.size <= MAX_LOGOS && logoBytes <= MAX_LOGO_CACHE_BYTES) break;
+        if (key !== feedURL && !entry.pending) evictLogo(key);
       }
       return logo;
     });
+  evictLogo(feedURL);
   logos.set(feedURL, { pending });
   return pending;
 }
@@ -320,6 +325,55 @@ async function upstream(path, method = "GET", body, timeout = 8000, signal) {
     }
   }
 }
+function readBounded(stream, limit) {
+  return new Promise((resolve, reject) => {
+    if (stream.destroyed) {
+      reject(stream.errored || new Error("Upstream response closed prematurely"));
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    const cleanup = () => {
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("error", onError);
+      stream.off("close", onClose);
+    };
+    const onData = (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        cleanup();
+        stream.on("error", () => {});
+        stream.destroy();
+        reject(
+          Object.assign(fail(502, "Réponse du moteur invalide."), {
+            oversized: true,
+          }),
+        );
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size));
+    };
+    const onError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = () => {
+      if (!stream.readableEnded) {
+        cleanup();
+        reject(stream.errored || new Error("Upstream response closed prematurely"));
+      }
+    };
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onError);
+    stream.on("close", onClose);
+  });
+}
 async function upstreamCall(path, method, body, timeout, signal) {
   const isAdmin = path === "/v0/admin" || path.startsWith("/v0/admin/");
   const targetCore = isAdmin ? adminCore : core;
@@ -332,26 +386,24 @@ async function upstreamCall(path, method, body, timeout, signal) {
     },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
+    web: false,
   });
-  const chunks = [];
-  let size = 0;
   // One lookup answers up to 100 Records and Versions, each read alone
   // within the 2 MiB bound; a larger answer is dropped and the Explorer
   // reads them one by one instead.
   const limit = path === "/v0/records/lookup" ? 32 << 20 : 2 << 20;
-  for await (const chunk of response.body) {
-    size += chunk.length;
-    if (size > limit)
-      throw Object.assign(fail(502, "Réponse du moteur invalide."), {
-        oversized: true,
-      });
-    chunks.push(chunk);
-  }
-  const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const raw = await readBounded(response.body, limit);
+  const data = JSON.parse(raw.toString("utf8"));
+  const rawTiming = response.headers["server-timing"];
   return {
     status: response.status,
     data,
-    serverTiming: response.headers.get("server-timing"),
+    serverTiming:
+      rawTiming == null
+        ? null
+        : Array.isArray(rawTiming)
+          ? rawTiming.join(", ")
+          : rawTiming,
   };
 }
 // A single revalidation owns the profile snapshot for this engine key.
@@ -1070,7 +1122,7 @@ const decompressors = new Map([
   ["x-gzip", zlib.createGunzip],
 ]);
 
-function coreRequest(url, { method, headers, body, signal }) {
+function coreRequest(url, { method, headers, body, signal, web = true }) {
   const target = new URL(url);
   const transport = target.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) => {
@@ -1091,10 +1143,14 @@ function coreRequest(url, { method, headers, body, signal }) {
         reject(new Error("Unexpected upstream redirect"));
         return;
       }
-      const headers = new Headers(response.headers);
-      const codings = status === 204 || status === 304 ? [] :
-        (headers.get("content-encoding") || "").split(",").map((coding) => coding.trim().toLowerCase())
-          .filter((coding) => coding && coding !== "identity").reverse();
+      const rawEncoding = status === 204 || status === 304 ? "" : response.headers["content-encoding"];
+      const codings = rawEncoding
+        ? (Array.isArray(rawEncoding) ? rawEncoding.join(",") : rawEncoding)
+            .split(",")
+            .map((coding) => coding.trim().toLowerCase())
+            .filter((coding) => coding && coding !== "identity")
+            .reverse()
+        : [];
       if (codings.some((coding) => !decompressors.has(coding))) {
         response.destroy();
         reject(new Error("Unsupported upstream content encoding"));
@@ -1106,7 +1162,11 @@ function coreRequest(url, { method, headers, body, signal }) {
         body = decoders.at(-1);
         void pipeline(response, ...decoders).catch(() => {});
       }
-      resolve({ status, headers, body: Readable.toWeb(body) });
+      if (!web) {
+        resolve({ status, headers: response.headers, body });
+        return;
+      }
+      resolve({ status, headers: new Headers(response.headers), body: Readable.toWeb(body) });
     });
     request.on("error", (error) => reject(signal?.aborted ? signal.reason : error));
     request.end(body);
@@ -1151,16 +1211,28 @@ function authenticated(req) {
 const brotli = promisify(zlib.brotliCompress);
 const gzip = promisify(zlib.gzip);
 const COMPRESS_MIN = 1024;
+const ACCEPT_BR = /(?:^|,)\s*br\s*(?:,|$)/i;
+const ACCEPT_GZIP = /(?:^|,)\s*gzip\s*(?:,|$)/i;
+const ACCEPT_PARAM_SEP = /\s*;\s*/;
+const Q_ZERO = /^q=0(\.0*)?$/;
 function encoding(req) {
+  const raw = req.headers["accept-encoding"];
+  if (!raw) return "";
+  if (!raw.includes(";")) {
+    if (ACCEPT_BR.test(raw)) return "br";
+    if (ACCEPT_GZIP.test(raw)) return "gzip";
+    return "";
+  }
   // Codings the client accepts, "br;q=0" (refused) left out.
-  const accepted = new Set(
-    (req.headers["accept-encoding"] || "")
-      .split(",")
-      .map((part) => part.trim().split(/\s*;\s*/))
-      .filter(([, q]) => !/^q=0(\.0*)?$/.test(q || ""))
-      .map(([name]) => name.toLowerCase()),
-  );
-  return accepted.has("br") ? "br" : accepted.has("gzip") ? "gzip" : "";
+  let hasGzip = false;
+  for (const part of raw.split(",")) {
+    const [name, q] = part.trim().split(ACCEPT_PARAM_SEP);
+    if (q && Q_ZERO.test(q)) continue;
+    const coding = name.toLowerCase();
+    if (coding === "br") return "br";
+    if (coding === "gzip") hasGzip = true;
+  }
+  return hasGzip ? "gzip" : "";
 }
 async function compress(body, coding) {
   if (coding === "br")
@@ -1171,6 +1243,35 @@ async function compress(body, coding) {
       },
     });
   return gzip(body);
+}
+const MAX_COMPRESSED_JSON_ENTRIES = 64;
+const MAX_COMPRESSED_JSON_BYTES = 4 << 20;
+const compressedJson = new Map();
+let compressedJsonBytes = 0;
+function getCompressedJson(key) {
+  const hit = compressedJson.get(key);
+  if (!hit) return undefined;
+  compressedJson.delete(key);
+  compressedJson.set(key, hit);
+  return hit;
+}
+function rememberCompressedJson(key, bytes) {
+  if (bytes.length > MAX_COMPRESSED_JSON_BYTES) return;
+  const prev = compressedJson.get(key);
+  if (prev) {
+    compressedJsonBytes -= prev.length;
+    compressedJson.delete(key);
+  }
+  compressedJson.set(key, bytes);
+  compressedJsonBytes += bytes.length;
+  while (
+    compressedJson.size > MAX_COMPRESSED_JSON_ENTRIES ||
+    compressedJsonBytes > MAX_COMPRESSED_JSON_BYTES
+  ) {
+    const oldest = compressedJson.keys().next().value;
+    compressedJsonBytes -= compressedJson.get(oldest).length;
+    compressedJson.delete(oldest);
+  }
 }
 const tag = (body) =>
   `"${createHash("sha256").update(body).digest("base64url").slice(0, 27)}"`;
@@ -1199,6 +1300,7 @@ async function send(res, status, data, headers = {}) {
       .filter(Boolean)
       .join(", ");
   head.Vary ??= "Accept-Encoding";
+  let encoded;
   if (status === 200 && req.method === "GET") {
     // The same JSON can be sent as identity, gzip or Brotli.
     head.ETag = `W/${tag(body)}`;
@@ -1208,8 +1310,25 @@ async function send(res, status, data, headers = {}) {
       res.end();
       return;
     }
+    if (body.length >= COMPRESS_MIN) {
+      const coding = encoding(req);
+      if (coding) {
+        const cacheKey = `${head.ETag}:${coding}`;
+        let compressed = getCompressedJson(cacheKey);
+        if (!compressed) {
+          compressed = await compress(body, coding);
+          rememberCompressedJson(cacheKey, compressed);
+        }
+        head["Content-Encoding"] = coding;
+        head["Content-Length"] = compressed.length;
+        res.writeHead(status, head);
+        res.end(compressed);
+        return;
+      }
+      encoded = null;
+    }
   }
-  await reply(res, status, head, body);
+  await reply(res, status, head, body, encoded);
 }
 // `encoded`: the body's compressed forms, or null for one sent as is.
 async function reply(res, status, head, body, encoded) {
