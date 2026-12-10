@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -36,6 +35,11 @@ func (s SpaceStore) RegisterSpaces(ctx context.Context, spaces []content.Registe
 
 // registerSpaces is RegisterSpaces inside tx, which a plugin activation
 // commits with its plan.
+//
+// Under the lock it reads every declared space's registry row in one
+// statement, checks the spaces in their given order, and writes them and
+// retires the rest in one batch: a fixed number of round trips whatever the
+// number of spaces.
 func registerSpaces(ctx context.Context, tx pgx.Tx, spaces []content.RegisteredSpace) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, spacesLock); err != nil {
 		return err
@@ -44,9 +48,19 @@ func registerSpaces(ctx context.Context, tx pgx.Tx, spaces []content.RegisteredS
 	if err != nil {
 		return err
 	}
-	ids := make([]string, 0, len(spaces))
-	for _, sp := range spaces {
-		ids = append(ids, sp.ID)
+	ids := make([]string, len(spaces))
+	for i, sp := range spaces {
+		ids[i] = sp.ID
+	}
+	current, err := registeredSpaces(ctx, tx, spaces)
+	if err != nil {
+		return err
+	}
+	batch := &pgx.Batch{}
+	// written is what this call wrote to each id so far: a later entry with
+	// the same id meets the row the earlier one left.
+	written := make(map[string]*registeredRow, len(spaces))
+	for i, sp := range spaces {
 		// The index setting is deployment configuration, not part of the
 		// space: it changes in place and applies to generations built later.
 		var index []byte
@@ -55,42 +69,112 @@ func registerSpaces(ctx context.Context, tx pgx.Tx, spaces []content.RegisteredS
 				return err
 			}
 		}
-		var owner, model, metric string
-		var dimensions int
-		err := tx.QueryRow(ctx, `SELECT owner_plugin_id,model,dimensions,metric FROM vector_spaces WHERE id=$1 FOR UPDATE`, sp.ID).Scan(&owner, &model, &dimensions, &metric)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			if _, err = tx.Exec(ctx, `INSERT INTO vector_spaces(id,manifest,name,version,owner_plugin_id,owner_plugin_version,model,dimensions,metric,indexes,query_modalities,role,vector_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-				sp.ID, sp.Manifest, sp.Name, sp.Version, sp.OwnerPluginID, sp.OwnerPluginVersion, sp.Model, sp.Dimensions, sp.Metric, sp.Indexes, sp.QueryModalities, sp.Role, index); err != nil {
-				return err
+		row := current[i]
+		if prior, ok := written[sp.ID]; ok {
+			row = *prior
+			// An UPDATE keeps the stored manifest; an INSERT stored the first
+			// entry's.
+			row.sameManifest = current[i].sameManifest
+			if !current[i].found {
+				row.sameManifest = current[i].sameFirst
 			}
-			continue
-		case err != nil:
+		}
+		if err = checkSpace(sp, row); err != nil {
 			return err
 		}
-		// A row written before the registry (the built-in space, saved with
-		// its first vector) has no description yet: it takes this one.
-		described := dimensions > 0
-		if described && owner != sp.OwnerPluginID {
-			return &content.SpaceError{Kind: content.ErrSpaceOwner, Space: sp.ID, Detail: fmt.Sprintf("it belongs to %s; a space has exactly one owner, so declare a space of your own", ownerName(owner))}
+		if !row.found {
+			batch.Queue(`INSERT INTO vector_spaces(id,manifest,name,version,owner_plugin_id,owner_plugin_version,model,dimensions,metric,indexes,query_modalities,role,vector_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+				sp.ID, sp.Manifest, sp.Name, sp.Version, sp.OwnerPluginID, sp.OwnerPluginVersion, sp.Model, sp.Dimensions, sp.Metric, sp.Indexes, sp.QueryModalities, sp.Role, index)
+		} else {
+			batch.Queue(`UPDATE vector_spaces SET name=$2,version=$3,owner_plugin_id=$4,owner_plugin_version=$5,model=$6,dimensions=$7,metric=$8,indexes=$9,query_modalities=$10,role=$11,vector_index=$12 WHERE id=$1`,
+				sp.ID, sp.Name, sp.Version, sp.OwnerPluginID, sp.OwnerPluginVersion, sp.Model, sp.Dimensions, sp.Metric, sp.Indexes, sp.QueryModalities, sp.Role, index)
 		}
-		if described && (model != sp.Model || dimensions != sp.Dimensions || metric != sp.Metric) {
-			return &content.SpaceError{Kind: content.ErrSpaceChanged, Space: sp.ID, Detail: fmt.Sprintf("it was registered as %s, %d dimensions, %s; bump the space version to register %s, %d dimensions, %s", model, dimensions, metric, sp.Model, sp.Dimensions, sp.Metric)}
-		}
-		var same bool
-		if err = tx.QueryRow(ctx, `SELECT manifest=$2::jsonb FROM vector_spaces WHERE id=$1`, sp.ID, sp.Manifest).Scan(&same); err != nil {
-			return err
-		}
-		if !same {
-			return &content.SpaceError{Kind: content.ErrSpaceChanged, Space: sp.ID, Detail: "its description differs from the registered one; bump the space version"}
-		}
-		if _, err = tx.Exec(ctx, `UPDATE vector_spaces SET name=$2,version=$3,owner_plugin_id=$4,owner_plugin_version=$5,model=$6,dimensions=$7,metric=$8,indexes=$9,query_modalities=$10,role=$11,vector_index=$12 WHERE id=$1`,
-			sp.ID, sp.Name, sp.Version, sp.OwnerPluginID, sp.OwnerPluginVersion, sp.Model, sp.Dimensions, sp.Metric, sp.Indexes, sp.QueryModalities, sp.Role, index); err != nil {
+		written[sp.ID] = &registeredRow{found: true, owner: sp.OwnerPluginID, model: sp.Model, dimensions: sp.Dimensions, metric: sp.Metric}
+	}
+	batch.Queue(`UPDATE vector_spaces SET role='retired' WHERE NOT (id=ANY($1)) AND role<>'retired'`, ids)
+	results := tx.SendBatch(ctx, batch)
+	for range batch.Len() {
+		if _, err = results.Exec(); err != nil {
+			results.Close()
 			return err
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE vector_spaces SET role='retired' WHERE NOT (id=ANY($1)) AND role<>'retired'`, ids)
-	return err
+	return results.Close()
+}
+
+// registeredRow is a declared space's registry row as registerSpaces meets
+// it.
+type registeredRow struct {
+	found                   bool
+	owner, model, metric    string
+	dimensions              int
+	sameManifest, sameFirst *bool
+}
+
+// registeredSpaces locks and reads the registry row of each of spaces, in
+// their order. sameManifest compares the row's manifest and sameFirst the
+// first entry's with the same id as jsonb, so key order and spacing never
+// count as a change. Lock waits are recognised by the locking column list.
+func registeredSpaces(ctx context.Context, tx pgx.Tx, spaces []content.RegisteredSpace) ([]registeredRow, error) {
+	out := make([]registeredRow, len(spaces))
+	if len(spaces) == 0 {
+		return out, nil
+	}
+	ids := make([]string, len(spaces))
+	manifests := make([]json.RawMessage, len(spaces))
+	for i, sp := range spaces {
+		ids[i], manifests[i] = sp.ID, sp.Manifest
+	}
+	rows, err := tx.Query(ctx, `WITH req AS (
+ SELECT r.id,r.manifest,r.ord FROM unnest($1::text[],$2::jsonb[]) WITH ORDINALITY r(id,manifest,ord)
+), vs AS (
+ SELECT id,owner_plugin_id,model,dimensions,metric,manifest
+ FROM vector_spaces WHERE id=ANY($1) ORDER BY id FOR UPDATE
+)
+SELECT req.ord,vs.id IS NOT NULL,COALESCE(vs.owner_plugin_id,''),COALESCE(vs.model,''),COALESCE(vs.dimensions,0),COALESCE(vs.metric,''),
+ vs.manifest=req.manifest,
+ (SELECT f.manifest FROM req f WHERE f.id=req.id ORDER BY f.ord LIMIT 1)=req.manifest
+FROM req LEFT JOIN vs ON vs.id=req.id`, ids, manifests)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ord int
+		var r registeredRow
+		if err = rows.Scan(&ord, &r.found, &r.owner, &r.model, &r.dimensions, &r.metric, &r.sameManifest, &r.sameFirst); err != nil {
+			return nil, err
+		}
+		if ord < 1 || ord > len(out) {
+			return nil, fmt.Errorf("vector space lookup returned entry %d of %d", ord, len(out))
+		}
+		out[ord-1] = r
+	}
+	return out, rows.Err()
+}
+
+// checkSpace refuses sp when the registry row it meets holds another owner
+// or another model, dimensions, metric or description.
+func checkSpace(sp content.RegisteredSpace, row registeredRow) error {
+	if !row.found {
+		return nil
+	}
+	// A row written before the registry (the built-in space, saved with
+	// its first vector) has no description yet: it takes this one.
+	described := row.dimensions > 0
+	if described && row.owner != sp.OwnerPluginID {
+		return &content.SpaceError{Kind: content.ErrSpaceOwner, Space: sp.ID, Detail: fmt.Sprintf("it belongs to %s; a space has exactly one owner, so declare a space of your own", ownerName(row.owner))}
+	}
+	if described && (row.model != sp.Model || row.dimensions != sp.Dimensions || row.metric != sp.Metric) {
+		return &content.SpaceError{Kind: content.ErrSpaceChanged, Space: sp.ID, Detail: fmt.Sprintf("it was registered as %s, %d dimensions, %s; bump the space version to register %s, %d dimensions, %s", row.model, row.dimensions, row.metric, sp.Model, sp.Dimensions, sp.Metric)}
+	}
+	if row.sameManifest == nil {
+		return fmt.Errorf("vector space %s: compare a missing manifest", sp.ID)
+	}
+	if !*row.sameManifest {
+		return &content.SpaceError{Kind: content.ErrSpaceChanged, Space: sp.ID, Detail: "its description differs from the registered one; bump the space version"}
+	}
+	return nil
 }
 
 func ownerName(owner string) string {
