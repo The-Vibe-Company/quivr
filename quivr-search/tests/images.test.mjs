@@ -113,6 +113,8 @@ test("GET /demo/images/feed returns recent image items and falls back on metadat
     blob_id: "blob_rec_img1",
     width: 1600,
     height: 1200,
+    thumbnail_url:
+      "/demo/explore/records/rec_img1/versions/ver_rec_img1/parts/image/content?variant=thumbnail",
   });
   assert.equal(feed.items[1].record_id, "rec_img2");
   assert.equal(typeof feed.timing.total_ms, "number");
@@ -152,7 +154,7 @@ test("POST /demo/images/search validates query vs query_blob_id and corpus fence
   );
 });
 
-test("POST /demo/images/search Text->Image sends modalities without include_media and falls back on modality_filter_unavailable", async () => {
+test("POST /demo/images/search Text->Image sends modalities with include_media and falls back on modality_filter_unavailable", async () => {
   const sent = [];
   const images = createImages({
     readable: async () => ["demo", "wires"],
@@ -198,13 +200,14 @@ test("POST /demo/images/search Text->Image sends modalities without include_medi
     query: "harbor boats",
     corpus_ids: ["wires"],
     limit: 12,
+    include_media: true,
     filter: { modalities: ["image"] },
   });
-  assert.equal("include_media" in sent[0], false);
   assert.deepEqual(sent[1], {
     query: "harbor boats",
     corpus_ids: ["wires"],
     limit: 12,
+    include_media: true,
     filter: { metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }] },
   });
   assert.equal(data.mode, "text_to_image");
@@ -214,11 +217,15 @@ test("POST /demo/images/search Text->Image sends modalities without include_medi
   assert.equal(data.items[0].score, 0.87);
   assert.equal(data.items[0].modality, "image");
   assert.equal(data.items[0].media.blob_id, "blob_rec_img1");
+  assert.equal(
+    data.items[0].media.thumbnail_url,
+    "/demo/explore/records/rec_img1/versions/ver_rec_img1/parts/image/content?variant=thumbnail",
+  );
   assert.equal(data.timing.phases.total, 24);
   assert.equal(serverTiming, "routing;dur=2.1, index;dur=19.4, total;dur=24.0");
 });
 
-test("POST /demo/images/search uses hydrated hit.media without include_media or extra version reads", async () => {
+test("POST /demo/images/search requests include_media and uses hydrated hit.media without extra version reads", async () => {
   let versionCalls = 0;
   let hasCaption = true;
   const images = createImages({
@@ -226,7 +233,7 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
     upstream: async (path, method, body) => {
       if (path === "/v0/search" && method === "POST") {
         assert.equal(body.query_blob_id, "blob_seed");
-        assert.equal("include_media" in body, false);
+        assert.equal(body.include_media, true);
         assert.deepEqual(body.filter, { modalities: ["image"] });
         return {
           status: 200,
@@ -252,7 +259,7 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
                   blob_id: "blob_match",
                   width: 1200,
                   height: 800,
-                  thumbnail_url: "https://signed.example/must-not-leak",
+                  thumbnail_url: "https://signed.example/thumb/match.jpg?sig=abc",
                   thumbnail_expires_at: "2030-01-02T03:06:05Z",
                 },
               },
@@ -284,8 +291,11 @@ test("POST /demo/images/search uses hydrated hit.media without include_media or 
   assert.equal(data.mode, "image_to_image");
   assert.equal(data.items.length, 1);
   assert.equal(data.items[0].media.blob_id, "blob_match");
-  assert.equal("thumbnail_url" in data.items[0].media, false);
-  assert.equal("thumbnail_expires_at" in data.items[0].media, false);
+  assert.equal(
+    data.items[0].media.thumbnail_url,
+    "https://signed.example/thumb/match.jpg?sig=abc",
+  );
+  assert.equal(data.items[0].media.thumbnail_expires_at, "2030-01-02T03:06:05Z");
   assert.equal(data.items[0].score, 0.94);
   assert.equal(data.items[0].corpus_id, "wires");
   assert.equal(data.items[0].source, "Photo Pool");
@@ -339,7 +349,7 @@ test("POST /demo/images/search keeps source.corpus_id photo hits on the compact 
                   blob_id: "blob_inline_source",
                   width: 1200,
                   height: 800,
-                  thumbnail_url: "https://signed.example/must-not-leak",
+                  thumbnail_url: "https://signed.example/thumb/inline.jpg?sig=1",
                 },
               },
               {
@@ -386,6 +396,7 @@ test("POST /demo/images/search keeps source.corpus_id photo hits on the compact 
         blob_id: "blob_inline_source",
         width: 1200,
         height: 800,
+        thumbnail_url: "https://signed.example/thumb/inline.jpg?sig=1",
       },
       modality: "image",
       rank: 1,
@@ -403,6 +414,8 @@ test("POST /demo/images/search keeps source.corpus_id photo hits on the compact 
         part_key: "image",
         media_type: "image/jpeg",
         blob_id: "blob_top_level",
+        thumbnail_url:
+          "/demo/explore/records/rec_top_level/versions/ver_top_level/parts/image/content?variant=thumbnail",
       },
       modality: "image",
       rank: 2,
@@ -1603,4 +1616,258 @@ test("warmCaptions hydrates leftover Versions with bounded parallelism", async (
   gate.resolve();
   await waitUntil(() => completed === total);
   assert.equal(completed, total, "every leftover Version is hydrated");
+});
+
+test("POST /demo/images/search sends include_media, prefers valid HTTP(S) thumbnail_url, and falls back to proxy URL otherwise", async () => {
+  const sent = [];
+  const images = createImages({
+    readable: async () => ["photos"],
+    records: createRecordReads(),
+    upstream: async (path, method = "GET", body) => {
+      if (path === "/v0/search" && method === "POST") {
+        sent.push(body);
+        return {
+          status: 200,
+          data: {
+            items: [
+              // 1. Compact hit with valid HTTPS presigned URL + expiry.
+              {
+                record_id: "rec_https",
+                version_id: "ver_https",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "HTTPS signed",
+                common_metadata: { caption: "Direct HTTPS thumbnail" },
+                rank: 1,
+                score: 0.98,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_https",
+                  thumbnail_url: "  https://storage.example/bucket/thumb.jpg?X-Amz-Signature=deadbeef  ",
+                  thumbnail_expires_at: "2030-01-02T03:06:05Z",
+                },
+              },
+              // 2. Compact hit with valid HTTP URL (e.g. local object store).
+              {
+                record_id: "rec_http",
+                version_id: "ver_http",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "HTTP signed",
+                common_metadata: { caption: "Direct HTTP thumbnail" },
+                rank: 2,
+                score: 0.95,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/webp",
+                  blob_id: "blob_http",
+                  thumbnail_url: "http://127.0.0.1:9000/thumbs/rec_http.webp?sig=1",
+                },
+              },
+              // 3. Compact hit omitting thumbnail_url -> BFF proxy URL with encoded part_key.
+              {
+                record_id: "rec_absent",
+                version_id: "ver_absent",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "No direct thumbnail",
+                common_metadata: { caption: "Proxy fallback" },
+                rank: 3,
+                score: 0.92,
+                modality: "image",
+                media: {
+                  part_key: "image:0",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_absent",
+                },
+              },
+              // 4. Compact hits with invalid/non-HTTP(S) thumbnail_url -> rejected and proxy fallback used.
+              {
+                record_id: "rec_js",
+                version_id: "ver_js",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Unsafe scheme",
+                common_metadata: { caption: "Must reject javascript:" },
+                rank: 4,
+                score: 0.9,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_js",
+                  thumbnail_url: "javascript:alert(1)",
+                  thumbnail_expires_at: "2030-01-02T03:06:05Z",
+                },
+              },
+              {
+                record_id: "rec_relative",
+                version_id: "ver_relative",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Relative path",
+                common_metadata: { caption: "Must reject relative URL" },
+                rank: 5,
+                score: 0.88,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_relative",
+                  thumbnail_url: "/internal/path.jpg",
+                },
+              },
+              {
+                record_id: "rec_blank",
+                version_id: "ver_blank",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Whitespace URL",
+                common_metadata: { caption: "Must reject blank URL" },
+                rank: 6,
+                score: 0.86,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_blank",
+                  thumbnail_url: "   ",
+                },
+              },
+              // 5. Hydrated hit (missing headline -> triggers lookup) keeps direct thumbnail_url after version merge.
+              {
+                record_id: "rec_hydrated_direct",
+                version_id: "ver_rec_hydrated_direct",
+                source: { corpus_id: "photos", namespace: "pool" },
+                rank: 7,
+                score: 0.84,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_hydrated_direct",
+                  thumbnail_url: "https://storage.example/bucket/hydrated.jpg?sig=2",
+                },
+              },
+              // 6. Hydrated hit without thumbnail_url uses BFF proxy URL after version merge.
+              {
+                record_id: "rec_hydrated_proxy",
+                version_id: "ver_rec_hydrated_proxy",
+                source: { corpus_id: "photos", namespace: "pool" },
+                rank: 8,
+                score: 0.82,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_hydrated_proxy",
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (path === "/v0/records/lookup" && method === "POST") {
+        return {
+          status: 200,
+          data: {
+            items: body.items.map((entry, index) => ({
+              index,
+              record: photoRecord(entry.record_id, "photos"),
+              version: photoVersion(entry.record_id, {
+                headline: `Hydrated ${entry.record_id}`,
+                caption: `Caption ${entry.record_id}`,
+              }),
+            })),
+          },
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  });
+
+  const { data } = await images.search({ query: "harbor", limit: 10 });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].include_media, true);
+
+  const byId = new Map(data.items.map((item) => [item.record_id, item]));
+  assert.equal(
+    byId.get("rec_https").media.thumbnail_url,
+    "https://storage.example/bucket/thumb.jpg?X-Amz-Signature=deadbeef",
+  );
+  assert.equal(byId.get("rec_https").media.thumbnail_expires_at, "2030-01-02T03:06:05Z");
+  assert.equal(
+    byId.get("rec_http").media.thumbnail_url,
+    "http://127.0.0.1:9000/thumbs/rec_http.webp?sig=1",
+  );
+  assert.equal(
+    byId.get("rec_absent").media.thumbnail_url,
+    "/demo/explore/records/rec_absent/versions/ver_absent/parts/image%3A0/content?variant=thumbnail",
+  );
+  assert.equal(
+    byId.get("rec_js").media.thumbnail_url,
+    "/demo/explore/records/rec_js/versions/ver_js/parts/image/content?variant=thumbnail",
+  );
+  assert.equal("thumbnail_expires_at" in byId.get("rec_js").media, false);
+  assert.equal(
+    byId.get("rec_relative").media.thumbnail_url,
+    "/demo/explore/records/rec_relative/versions/ver_relative/parts/image/content?variant=thumbnail",
+  );
+  assert.equal(
+    byId.get("rec_blank").media.thumbnail_url,
+    "/demo/explore/records/rec_blank/versions/ver_blank/parts/image/content?variant=thumbnail",
+  );
+  assert.equal(
+    byId.get("rec_hydrated_direct").media.thumbnail_url,
+    "https://storage.example/bucket/hydrated.jpg?sig=2",
+  );
+  assert.equal(
+    byId.get("rec_hydrated_proxy").media.thumbnail_url,
+    "/demo/explore/records/rec_hydrated_proxy/versions/ver_rec_hydrated_proxy/parts/image/content?variant=thumbnail",
+  );
+});
+
+test("POST /demo/images/search retries cleanly without include_media on cores that reject the field", async () => {
+  const sent = [];
+  const images = createImages({
+    readable: async () => ["photos"],
+    records: createRecordReads(),
+    upstream: async (path, method = "GET", body) => {
+      if (path === "/v0/search" && method === "POST") {
+        sent.push(body);
+        if (body.include_media) {
+          return {
+            status: 400,
+            data: { code: "unknown_field", field: "/include_media", message: "unknown field include_media" },
+          };
+        }
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_legacy",
+                version_id: "ver_legacy",
+                source: { corpus_id: "photos", namespace: "pool" },
+                title: "Legacy core photo",
+                common_metadata: { caption: "Served via proxy fallback" },
+                rank: 1,
+                score: 0.91,
+                modality: "image",
+                media: { part_key: "image", media_type: "image/jpeg", blob_id: "blob_legacy" },
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  });
+
+  const { data } = await images.search({ query: "legacy", limit: 5 });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].include_media, true);
+  assert.equal("include_media" in sent[1], false);
+  assert.equal(data.items.length, 1);
+  assert.equal(
+    data.items[0].media.thumbnail_url,
+    "/demo/explore/records/rec_legacy/versions/ver_legacy/parts/image/content?variant=thumbnail",
+  );
 });

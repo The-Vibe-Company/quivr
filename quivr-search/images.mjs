@@ -57,6 +57,40 @@ const positiveDim = (value) =>
 const finiteNumber = (value) =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
+const validHttpUrl = (value) => {
+  const raw = nonEmpty(value);
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname)
+      return "";
+    return raw;
+  } catch {
+    return "";
+  }
+};
+
+const proxyThumbnailUrl = (recordId, versionId, partKey) => {
+  const r = nonEmpty(recordId);
+  const v = nonEmpty(versionId);
+  const p = nonEmpty(partKey);
+  if (!r || !v || !p) return "";
+  return `/demo/explore/records/${encodeURIComponent(r)}/versions/${encodeURIComponent(v)}/parts/${encodeURIComponent(p)}/content?variant=thumbnail`;
+};
+
+const withThumbnailUrl = (media, recordId, versionId) => {
+  if (!media) return null;
+  const direct = validHttpUrl(media.thumbnail_url);
+  if (direct) return media.thumbnail_url === direct ? media : { ...media, thumbnail_url: direct };
+  const fallback = proxyThumbnailUrl(recordId, versionId, media.part_key);
+  if (fallback) return { ...media, thumbnail_url: fallback };
+  if ("thumbnail_url" in media) {
+    const { thumbnail_url: _omit, ...rest } = media;
+    return rest;
+  }
+  return media;
+};
+
 const normalizeMedia = (raw) => {
   if (!raw || typeof raw !== "object") return null;
   const partKey = nonEmpty(raw.part_key);
@@ -71,6 +105,12 @@ const normalizeMedia = (raw) => {
   const height = positiveDim(raw.height);
   if (width !== undefined) media.width = width;
   if (height !== undefined) media.height = height;
+  const thumbnailUrl = validHttpUrl(raw.thumbnail_url);
+  if (thumbnailUrl) {
+    media.thumbnail_url = thumbnailUrl;
+    const expiresAt = validTimestamp(raw.thumbnail_expires_at);
+    if (expiresAt) media.thumbnail_expires_at = expiresAt;
+  }
   return media;
 };
 
@@ -95,6 +135,18 @@ const isQueryBlobRejected = (response) => {
   if (!response || (response.status !== 400 && response.status !== 422))
     return false;
   return String(response.data?.code || "").toLowerCase() === "unsupported_search";
+};
+
+const isIncludeMediaRejected = (response, allowGenericUnknown = false) => {
+  if (!response || (response.status !== 400 && response.status !== 422))
+    return false;
+  const field = String(response.data?.field || "").toLowerCase();
+  if (field.includes("include_media")) return true;
+  const msg = String(response.data?.message || "").toLowerCase();
+  if (msg.includes("include_media")) return true;
+  if (!allowGenericUnknown || isQueryBlobRejected(response)) return false;
+  const code = String(response.data?.code || "").toLowerCase();
+  return code === "unknown_field" || code === "invalid_schema";
 };
 
 const isCorpusCapabilityRejection = (response) => {
@@ -150,7 +202,11 @@ const newestFirst = (a, b) => {
 
 const toImageItem = (record, version, preferredHeadline) => {
   const described = describe(record, version, version.accepted_at);
-  const media = normalizeMedia(described.media);
+  const media = withThumbnailUrl(
+    normalizeMedia(described.media),
+    record.record_id,
+    version.version_id,
+  );
   if (!media) return null;
 
   const metaA = version.extensions?.["image-metadata.image"]?.data;
@@ -269,8 +325,9 @@ export function createImages({ upstream, readable, history, records: recordReads
     if (modalityProbes.has(id)) return;
     modalityProbes.add(id);
     const scope = recordReads.signal([id]);
+    const { include_media: _omit, ...probe } = probeBody;
     (async () =>
-      upstream("/v0/search", "POST", { ...probeBody, corpus_ids: [id], limit: 1 }, 10000, scope))()
+      upstream("/v0/search", "POST", { ...probe, corpus_ids: [id], limit: 1 }, 10000, scope))()
       .then(
         (response) => {
           if (scope.aborted) return;
@@ -1051,14 +1108,25 @@ export function createImages({ upstream, readable, history, records: recordReads
               query,
               corpus_ids: corpusIds,
               limit,
+              include_media: true,
               filter: { modalities: ["image"] },
             }
           : {
               query_blob_id: queryBlobId,
               corpus_ids: corpusIds,
               limit,
+              include_media: true,
               filter: { modalities: ["image"] },
             };
+
+      async function callSearch(searchBody, allowGenericUnknown = false) {
+        const res = await timed.call("/v0/search", "POST", searchBody, 10000, signal);
+        if (searchBody.include_media && isIncludeMediaRejected(res, allowGenericUnknown)) {
+          const { include_media: _omit, ...withoutMedia } = searchBody;
+          return timed.call("/v0/search", "POST", withoutMedia, 10000, signal);
+        }
+        return res;
+      }
 
       // Across mixed "Tous" selections (text-only + multimodal corpora), probe
       // per corpus when a combined modality search is rejected so multimodal
@@ -1067,13 +1135,7 @@ export function createImages({ upstream, readable, history, records: recordReads
         if (ids.length > 1) {
           const { candidates, skipped } = splitModalityCache(ids, buildPrimaryBody([]));
           if (candidates.length > 0 && skipped.length > 0) {
-            const fast = await timed.call(
-              "/v0/search",
-              "POST",
-              buildPrimaryBody(candidates),
-              10000,
-              signal,
-            );
+            const fast = await callSearch(buildPrimaryBody(candidates));
             if (fast.status === 200) {
               return mergePerCorpusSearch(
                 [
@@ -1090,13 +1152,7 @@ export function createImages({ upstream, readable, history, records: recordReads
           }
         }
 
-        const combined = await timed.call(
-          "/v0/search",
-          "POST",
-          buildPrimaryBody(ids),
-          10000,
-          signal,
-        );
+        const combined = await callSearch(buildPrimaryBody(ids));
         if (
           combined.status === 200 ||
           ids.length <= 1 ||
@@ -1107,14 +1163,7 @@ export function createImages({ upstream, readable, history, records: recordReads
 
         const perCorpus = await Promise.all(
           ids.map(async (corpusId) => {
-            const res = await timed
-              .call(
-                "/v0/search",
-                "POST",
-                buildPrimaryBody([corpusId]),
-                10000,
-                signal,
-              )
+            const res = await callSearch(buildPrimaryBody([corpusId]))
               .catch((err) => {
                 if (signal?.aborted) throw err;
                 return { status: 503, data: {} };
@@ -1145,32 +1194,21 @@ export function createImages({ upstream, readable, history, records: recordReads
             query,
             corpus_ids: ids,
             limit,
+            include_media: true,
             filter: {
               metadata: [
                 { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
               ],
             },
           };
-          response = await timed.call(
-            "/v0/search",
-            "POST",
-            fallbackBody,
-            10000,
-            signal,
-          );
+          response = await callSearch(fallbackBody, true);
           if (
             (response.status === 503 &&
               response.data?.code === "model_unavailable") ||
             (response.status === 422 &&
               response.data?.code === "modality_filter_unavailable")
           ) {
-            response = await timed.call(
-              "/v0/search",
-              "POST",
-              { ...fallbackBody, mode: "lexical" },
-              10000,
-              signal,
-            );
+            response = await callSearch({ ...fallbackBody, mode: "lexical" }, true);
           }
         }
         if (response.status !== 200) {
@@ -1207,22 +1245,17 @@ export function createImages({ upstream, readable, history, records: recordReads
         if (shouldFallbackModality(response)) {
           // Keep an image-capable metadata predicate first so non-image hits do not starve the limit.
           fallback = "source_type_metadata";
-          response = await timed.call(
-            "/v0/search",
-            "POST",
-            {
-              query_blob_id: queryBlobId,
-              corpus_ids: ids,
-              limit,
-              filter: {
-                metadata: [
-                  { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
-                ],
-              },
+          response = await callSearch({
+            query_blob_id: queryBlobId,
+            corpus_ids: ids,
+            limit,
+            include_media: true,
+            filter: {
+              metadata: [
+                { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
+              ],
             },
-            10000,
-            signal,
-          );
+          }, true);
           if (
             !isQueryBlobRejected(response) &&
             (response.status === 400 ||
@@ -1233,17 +1266,12 @@ export function createImages({ upstream, readable, history, records: recordReads
             // Over-fetch when unfiltered so removing non-image hits after hydration still fills `limit`.
             fallback = "unfiltered_image_query";
             const overfetchLimit = Math.min(MAX_LIMIT, Math.max(limit * 3, 60));
-            response = await timed.call(
-              "/v0/search",
-              "POST",
-              {
-                query_blob_id: queryBlobId,
-                corpus_ids: ids,
-                limit: overfetchLimit,
-              },
-              10000,
-              signal,
-            );
+            response = await callSearch({
+              query_blob_id: queryBlobId,
+              corpus_ids: ids,
+              limit: overfetchLimit,
+              include_media: true,
+            }, true);
           }
         }
         if (response.status !== 200) {
@@ -1322,7 +1350,7 @@ export function createImages({ upstream, readable, history, records: recordReads
             caption: hasCaption ? hitCaption : "",
             source: sourceName,
             created_at: createdAt,
-            media: hitMedia,
+            media: withThumbnailUrl(hitMedia, hit.record_id, hit.version_id),
             modality,
             rank,
             ...(score !== undefined ? { score } : {}),
@@ -1374,9 +1402,14 @@ export function createImages({ upstream, readable, history, records: recordReads
             versionData,
             hitHeadline,
           );
-          const mergedMedia = hitMedia
-            ? { ...(base?.media || {}), ...hitMedia }
-            : base?.media || null;
+          const baseMedia = base?.media
+            ? (({ thumbnail_url: _proxy, ...rest }) => rest)(base.media)
+            : null;
+          const mergedMedia = withThumbnailUrl(
+            hitMedia ? { ...(baseMedia || {}), ...hitMedia } : base?.media || null,
+            hit.record_id,
+            hit.version_id || versionData.version_id,
+          );
           if (mergedMedia) {
             const headline = hitHeadline || base?.headline || hit.record_id;
             const caption =
@@ -1413,7 +1446,7 @@ export function createImages({ upstream, readable, history, records: recordReads
             caption: caption && caption !== headline ? caption : "",
             source: sourceName || nonEmpty(source?.namespace),
             created_at: createdAt,
-            media: hitMedia,
+            media: withThumbnailUrl(hitMedia, hit.record_id, hit.version_id),
             modality,
             rank,
             ...(score !== undefined ? { score } : {}),
