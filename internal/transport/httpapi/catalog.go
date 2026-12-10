@@ -1,17 +1,18 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -110,28 +111,16 @@ func (a *API) recordQuery(w http.ResponseWriter, r *http.Request, count bool) (s
 	}
 	if !count && values.Has("metadata") {
 		raw := values.Get("metadata")
-		decoder := json.NewDecoder(bytes.NewBufferString(raw))
-		decoder.DisallowUnknownFields()
-		if len(raw) > 262144 || decoder.Decode(&q.Metadata) != nil || len(q.Metadata) == 0 || corpus.ValidateFilters(q.Metadata) != nil {
+		if len(raw) > maxCatalogMetadataBytes {
 			writeError(w, publicerr.InvalidQuery, nil)
 			return "", q, false
 		}
-		var predicates []any
-		if json.Unmarshal([]byte(raw), &predicates) != nil {
+		filters, err := decodeCatalogMetadata(raw)
+		if err != nil {
 			writeError(w, publicerr.InvalidQuery, nil)
 			return "", q, false
 		}
-		for _, predicate := range predicates {
-			if a.schemas["MetadataFilter"].Validate(predicate) != nil {
-				writeError(w, publicerr.InvalidQuery, nil)
-				return "", q, false
-			}
-		}
-		var extra any
-		if decoder.Decode(&extra) != io.EOF {
-			writeError(w, publicerr.InvalidQuery, nil)
-			return "", q, false
-		}
+		q.Metadata = filters
 	}
 	if values.Has("modality") {
 		q.Modality = values.Get("modality")
@@ -159,6 +148,215 @@ func (a *API) recordQuery(w http.ResponseWriter, r *http.Request, count bool) (s
 		return "", q, false
 	}
 	return corpusID, q, true
+}
+
+const maxCatalogMetadataBytes = 262144
+
+// decodeCatalogMetadata parses the metadata query parameter in a single pass.
+// It applies the structural rules that the MetadataFilter schema adds on top of
+// the shared corpus contract (unknown keys, explicit null, union member types)
+// without a second unmarshal or per-predicate schema reflection.
+// corpus.ValidateFilters still owns field names, scalar bounds, dates and
+// uniqueness, so the accepted input set is unchanged.
+func decodeCatalogMetadata(raw string) ([]corpus.MetadataFilter, error) {
+	d := catalogMetadataDecoder{jsonScanner: jsonScanner{data: []byte(raw)}}
+	d.skipWS()
+	filters, err := d.parseFilters()
+	if err != nil {
+		return nil, err
+	}
+	d.skipWS()
+	if d.pos != len(d.data) || len(filters) == 0 || corpus.ValidateFilters(filters) != nil {
+		return nil, corpus.ErrInvalidFilter
+	}
+	return filters, nil
+}
+
+// catalogMetadataDecoder mirrors the MetadataFilter schema over the shared
+// zero-copy JSON scanner. Dates stay as their raw strings so filter validation
+// keeps rejecting comma fractions and out-of-range offsets.
+type catalogMetadataDecoder struct {
+	jsonScanner
+}
+
+func (d *catalogMetadataDecoder) parseFilters() ([]corpus.MetadataFilter, error) {
+	if d.pos >= len(d.data) || d.data[d.pos] != '[' {
+		return nil, corpus.ErrInvalidFilter
+	}
+	d.pos++
+	d.skipWS()
+	if d.pos < len(d.data) && d.data[d.pos] == ']' {
+		return nil, corpus.ErrInvalidFilter
+	}
+	out := make([]corpus.MetadataFilter, 0, 4)
+	for {
+		f, err := d.parseFilter()
+		if err != nil {
+			return nil, err
+		}
+		if len(out) >= corpus.MaxMetadataFilters {
+			return nil, corpus.ErrInvalidFilter
+		}
+		out = append(out, f)
+		d.skipWS()
+		if d.pos >= len(d.data) {
+			return nil, corpus.ErrInvalidFilter
+		}
+		switch d.data[d.pos] {
+		case ',':
+			d.pos++
+			d.skipWS()
+		case ']':
+			d.pos++
+			return out, nil
+		default:
+			return nil, corpus.ErrInvalidFilter
+		}
+	}
+}
+
+func (d *catalogMetadataDecoder) parseFilter() (corpus.MetadataFilter, error) {
+	if d.pos >= len(d.data) || d.data[d.pos] != '{' {
+		return corpus.MetadataFilter{}, corpus.ErrInvalidFilter
+	}
+	d.pos++
+	d.skipWS()
+	if d.pos < len(d.data) && d.data[d.pos] == '}' {
+		return corpus.MetadataFilter{}, corpus.ErrInvalidFilter
+	}
+	const (
+		hasField uint8 = 1 << iota
+		hasAnyOf
+		hasGte
+		hasLte
+	)
+	var (
+		f          corpus.MetadataFilter
+		seen       uint8
+		conditions uint8
+	)
+	for {
+		key, err := d.scanKey()
+		if err != nil {
+			return corpus.MetadataFilter{}, err
+		}
+		if err := d.expectColon(); err != nil {
+			return corpus.MetadataFilter{}, err
+		}
+		switch string(key) {
+		case "field":
+			f.Field, err = d.decodeCatalogString()
+			if err != nil {
+				return corpus.MetadataFilter{}, err
+			}
+			seen |= hasField
+		case "any_of":
+			f.AnyOf, err = d.parseAnyOf()
+			if err != nil {
+				return corpus.MetadataFilter{}, err
+			}
+			conditions |= hasAnyOf
+		case "gte":
+			f.Gte, err = d.decodeCatalogString()
+			if err != nil {
+				return corpus.MetadataFilter{}, err
+			}
+			conditions |= hasGte
+		case "lte":
+			f.Lte, err = d.decodeCatalogString()
+			if err != nil {
+				return corpus.MetadataFilter{}, err
+			}
+			conditions |= hasLte
+		default:
+			return corpus.MetadataFilter{}, corpus.ErrInvalidFilter
+		}
+		d.skipWS()
+		if d.pos >= len(d.data) {
+			return corpus.MetadataFilter{}, corpus.ErrInvalidFilter
+		}
+		switch d.data[d.pos] {
+		case ',':
+			d.pos++
+			d.skipWS()
+		case '}':
+			d.pos++
+			if seen&hasField == 0 || conditions == 0 {
+				return corpus.MetadataFilter{}, corpus.ErrInvalidFilter
+			}
+			return f, nil
+		default:
+			return corpus.MetadataFilter{}, corpus.ErrInvalidFilter
+		}
+	}
+}
+
+func (d *catalogMetadataDecoder) parseAnyOf() ([]any, error) {
+	if d.pos >= len(d.data) || d.data[d.pos] != '[' {
+		return nil, corpus.ErrInvalidFilter
+	}
+	d.pos++
+	d.skipWS()
+	if d.pos < len(d.data) && d.data[d.pos] == ']' {
+		return nil, corpus.ErrInvalidFilter
+	}
+	out := make([]any, 0, 4)
+	for {
+		if d.pos >= len(d.data) {
+			return nil, corpus.ErrInvalidFilter
+		}
+		if len(out) >= corpus.MaxFilterValues {
+			return nil, corpus.ErrInvalidFilter
+		}
+		var elem any
+		switch d.data[d.pos] {
+		case '"':
+			v, err := d.decodeCatalogString()
+			if err != nil {
+				return nil, err
+			}
+			elem = v
+		case 't':
+			if d.pos+4 > len(d.data) || string(d.data[d.pos:d.pos+4]) != "true" {
+				return nil, corpus.ErrInvalidFilter
+			}
+			d.pos += 4
+			elem = true
+		case 'f':
+			if d.pos+5 > len(d.data) || string(d.data[d.pos:d.pos+5]) != "false" {
+				return nil, corpus.ErrInvalidFilter
+			}
+			d.pos += 5
+			elem = false
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			start := d.pos
+			if err := d.skipNumber(); err != nil {
+				return nil, err
+			}
+			n, err := strconv.ParseFloat(string(d.data[start:d.pos]), 64)
+			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+				return nil, corpus.ErrInvalidFilter
+			}
+			elem = n
+		default:
+			return nil, corpus.ErrInvalidFilter
+		}
+		out = append(out, elem)
+		d.skipWS()
+		if d.pos >= len(d.data) {
+			return nil, corpus.ErrInvalidFilter
+		}
+		switch d.data[d.pos] {
+		case ',':
+			d.pos++
+			d.skipWS()
+		case ']':
+			d.pos++
+			return out, nil
+		default:
+			return nil, corpus.ErrInvalidFilter
+		}
+	}
 }
 
 // Go's layout parser also accepts a one-digit hour, comma fractions and
@@ -342,4 +540,19 @@ func writeCatalogScopeError(w http.ResponseWriter, ids []string) {
 	body.ResyncUrl = &resync
 	body.Message += "; resynchronize"
 	send(w, status, body)
+}
+
+// decodeCatalogString keeps encoding/json's replacement of invalid UTF-8 so
+// the scanner accepts exactly the strings the previous decoder accepted.
+func (d *catalogMetadataDecoder) decodeCatalogString() (string, error) {
+	s, err := d.decodeString()
+	if err != nil || utf8.ValidString(s) {
+		return s, err
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(r)
+	}
+	return b.String(), nil
 }
