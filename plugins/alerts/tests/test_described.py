@@ -7,7 +7,10 @@ import json
 import os
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
+
+from quivr_plugin import Evaluation, EvaluationQueryVector
 
 from alerts import described, jev, rule
 from alerts.fake_system_one import FakeSystemOne
@@ -27,6 +30,40 @@ FR_PARTS = [
 
 def D(text):
     return {"kind": "described", "description": text}
+
+
+def full_cut(text, budget):
+    """The previous binary search over full ``json.dumps`` sizes, kept as the oracle."""
+    if described._size(text) <= budget:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if described._size(text[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    prefix = text[:lo]
+    boundary = prefix.rstrip().rfind(" ")
+    return prefix[:boundary].rstrip() if boundary > 0 else prefix
+
+
+def full_text(parts, budget):
+    """The previous per-Part text accumulation over full ``json.dumps`` sizes, kept as the oracle."""
+    text, keys, truncated = "", [], False
+    for part in parts:
+        joined = (text + "\n\n" + part["text"]) if text else part["text"]
+        if described._size(joined) <= budget:
+            text = joined
+            keys.append(part["key"])
+            continue
+        kept = full_cut(joined, budget)
+        if len(kept) > len(text) + 2:
+            keys.append(part["key"])
+            text = kept
+        truncated = True
+        break
+    return text, keys, truncated
 
 
 class FakeServer(unittest.TestCase):
@@ -154,6 +191,73 @@ class State(FakeServer):
         self.assertEqual({k: state[k] for k in ("title", "source", "author", "category")},
                          {"title": "Les dockers votent la grève au port", "source": "wire", "author": "Jane Doe", "category": ["Economy", "Labour"]})
         self.assertNotIn("desk", state)
+
+
+class Bytes(unittest.TestCase):
+    TEXTS = [
+        "plain ascii words with spaces " * 8,
+        "café résumé naïve — em dash and “curly quotes” " * 8,
+        "emoji 😀🚢🎉 and accents é " * 8,
+        'quotes " and backslashes \\ and more \\\\ ' * 8,
+        "controls \x00\x01\x08\x0b\x0c\n\r\t\x1f here " * 4,
+        "mixed 😀 \"quote\" \\ \x00 café end " * 6,
+    ]
+
+    def test_cut_matches_the_full_json_dumps_search_for_every_character_class(self):
+        for text in self.TEXTS:
+            full = described._size(text)
+            for budget in {0, 1, 2, 3, 4, 5, 7, 10, 17, 31, 64, 100, full - 1, full, full + 1}:
+                if budget < 0:
+                    continue
+                with self.subTest(text=text[:24], budget=budget):
+                    cut = described._cut(text, budget)
+                    self.assertEqual(cut, full_cut(text, budget))
+                    self.assertTrue(text.startswith(cut))
+                    if cut:
+                        self.assertLessEqual(described._size(cut), budget)
+
+    def test_multibyte_and_control_parts_accumulate_like_full_json_sizes(self):
+        parts = [
+            {"key": "accents", "role": "body", "text": "Café " + "é" * 3_000},
+            {"key": "emoji", "role": "body", "text": "quotes \" and \\ and \n newline " + "😀" * 2_000},
+            {"key": "tail", "role": "body", "text": "tail " * 10_000},
+        ]
+        budget = described.MAX_STATE_BYTES - described._size({"text": ""})
+        text, keys, truncated = full_text(parts, budget)
+        state = described.article_state({"parts": parts}, {})
+        self.assertEqual(state.value, {"text": text} if text else {})
+        self.assertEqual(state.part_keys, keys)
+        self.assertEqual(state.truncated, truncated)
+        self.assertLessEqual(described._size(state.value), described.MAX_STATE_BYTES)
+
+    def test_a_body_that_exactly_fills_the_remaining_budget_is_kept_whole(self):
+        title = {"key": "title", "role": "title", "text": "Harbour"}
+        base = described._size({**described.article_state({"parts": [title]}, {}).value, "text": ""})
+        budget = described.MAX_STATE_BYTES - base
+        text = "a" * (budget - 2)
+        state = described.article_state({"parts": [title, {"key": "body", "role": "body", "text": text}]}, {})
+        self.assertFalse(state.truncated)
+        self.assertEqual(state.value["text"], text)
+        self.assertEqual(described._size(state.value), described.MAX_STATE_BYTES - 2)
+        state = described.article_state({"parts": [title, {"key": "body", "role": "body", "text": text + "b"}]}, {})
+        self.assertTrue(state.truncated)
+        self.assertEqual(state.value["text"], text)
+        self.assertLessEqual(described._size(state.value), described.MAX_STATE_BYTES)
+
+
+class Pruning(unittest.TestCase):
+    def test_a_batch_pruned_by_the_stage1_gate_never_builds_the_article_state(self):
+        evaluation = Evaluation(
+            id="e1", expression=D(STRIKE), configuration={"stage1_gate_threshold": 0.9}, subscriptions=[],
+            query_vector=EvaluationQueryVector(vector_space_id="space", vector=[1.0, 0.0]),
+        )
+        record = {"vector_space_id": "space", "vectors_ready": True,
+                  "parts": [{"key": "body", "role": "body", "text": "Dockers stopped work.",
+                             "vectors": [{"segment_id": "s1", "vector": [0.0, 1.0]}]}]}
+        with patch.object(described, "article_state", side_effect=AssertionError("state built for a pruned batch")):
+            decisions = described.decide([evaluation], record, {}, SimpleNamespace(name="Fake", model="fake-1"))
+        self.assertEqual(decisions[0].decision, "no_match")
+        self.assertIn("stage 1 gate", decisions[0].evidence.explanation)
 
 
 class Errors(FakeServer):
