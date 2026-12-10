@@ -16,15 +16,45 @@ def requirements(host=None):
         raise RuntimeError(f'The local stack runs on Linux x86_64 and on macOS with Apple Silicon (arm64); this machine is {system} {machine}.')
     return ROOT/'third_party/tokenizer'/SUPPORTED[system,machine]
 
+def _venv_python_version(python):
+    """The exact major.minor of a venv interpreter, read without executing it."""
+    venv = python.parent.parent
+    declared = None
+    try:
+        for line in (venv/'pyvenv.cfg').read_text(encoding='utf-8', errors='replace').splitlines():
+            key, separator, value = line.partition('=')
+            if separator and key.strip().lower() in {'version', 'version_info'}:
+                match = re.match(r'(\d+)\.(\d+)', value.strip())
+                if match:
+                    declared = f'{match.group(1)}.{match.group(2)}'
+                break
+    except OSError:
+        pass
+    # A host upgrade can leave pyvenv.cfg stale while the interpreter symlink moves on; a mismatch is ambiguous.
+    match = re.fullmatch(r'python(\d+)\.(\d+)', pathlib.Path(os.path.realpath(python)).name)
+    linked = f'{match.group(1)}.{match.group(2)}' if match else None
+    if declared and linked and declared != linked:
+        return None
+    return declared or linked
+
+
 def _runtime_metadata_matches(python):
-    """A warm venv carries the pinned version in tokenizers' dist-info stamp."""
+    """A warm venv carries the pinned version in tokenizers' dist-info stamp for its own interpreter."""
+    version = _venv_python_version(python)
+    if not version:
+        return False
     expected = f'Version: {PROFILE["implementation_version"]}'
-    for metadata in python.parent.parent.glob('lib*/python*/site-packages/tokenizers-*.dist-info/METADATA'):
+    for metadata in python.parent.parent.glob(f'lib*/python{version}/site-packages/tokenizers-*.dist-info/METADATA'):
         try:
-            if any(line.strip() == expected for line in metadata.read_text(encoding='utf-8', errors='replace').splitlines()):
-                return True
+            text = metadata.read_text(encoding='utf-8', errors='replace')
         except OSError:
             continue
+        # Only the RFC-822 header section is authoritative; stop at the first blank line.
+        for line in text.splitlines():
+            if not line.strip():
+                break
+            if line.strip() == expected:
+                return True
     return False
 
 def prepare_runtime(hosted=False):
@@ -88,11 +118,18 @@ def _prepare_together(asset, runtime):
     with ThreadPoolExecutor(max_workers=2) as pool:
         model = pool.submit(asset)
         python = pool.submit(runtime)
-    return python.result(), model.result()
+    # Asset failures take precedence: an invalid tokenizer must not hide behind a runtime error.
+    model_result = model.result()
+    return python.result(), model_result
 
 def prepare(offline=False):
     target = ROOT / '.scratch/tokenizer/tokenizer.json'
-    python, _ = _prepare_together(lambda: prepare_core_asset(target, offline), prepare_runtime)
+    if offline:
+        # Validate the cached bytes first so an offline miss never creates a venv or reaches pip.
+        prepare_core_asset(target, offline=True)
+        python = prepare_runtime()
+    else:
+        python, _ = _prepare_together(lambda: prepare_core_asset(target, offline), prepare_runtime)
     return dict(python=str(python), model=str(target))
 
 
@@ -108,10 +145,15 @@ def prepare_hosted(repository, revision, sha256, output=None, *, offline=False):
     if not re.fullmatch(r'[0-9a-f]{64}', sha256):
         raise ValueError('sha256 must be a lowercase SHA-256 checksum')
     target = pathlib.Path(output).resolve() if output else ROOT / '.scratch/tokenizer' / (sha256 + '.json')
-    python, _ = _prepare_together(
-        lambda: prepare_asset(repository, revision, sha256, target, limit=64 * 1024 * 1024, offline=offline),
-        lambda: prepare_runtime(hosted=True),
-    )
+    if offline:
+        # Validate the cached bytes first so an offline miss never creates a venv or reaches pip.
+        prepare_asset(repository, revision, sha256, target, limit=64 * 1024 * 1024, offline=True)
+        python = prepare_runtime(hosted=True)
+    else:
+        python, _ = _prepare_together(
+            lambda: prepare_asset(repository, revision, sha256, target, limit=64 * 1024 * 1024, offline=offline),
+            lambda: prepare_runtime(hosted=True),
+        )
     return dict(python=str(python), model=str(target), sha256=sha256)
 
 
