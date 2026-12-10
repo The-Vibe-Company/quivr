@@ -43,6 +43,14 @@ class ColdLauncherTest(unittest.TestCase):
         self.assertEqual(demo["DEMO_SECURE_COOKIE"], "false")
         self.assertEqual(set(sentinel) & embed.keys(), {"EMBED_API_KEY"})
 
+    def test_diagnostic_flag_is_dev_only_and_off_by_default(self):
+        for split, flag, ok in (("heldout", "--diagnose", False), ("dev", "--diagnose", True)):
+            with patch.object(sys, "argv", ["cold.py", "e", "h", "r", split, "o", flag]), \
+                 patch.object(cold, "run", side_effect=RuntimeError("stopped after argument validation")):
+                with self.assertRaises(RuntimeError if ok else SystemExit) as caught:
+                    cold.main()
+                self.assertEqual(ok, "validation" in str(caught.exception))
+
     def test_deadline_ends_unresponsive_child(self):
         with self.assertRaises(subprocess.TimeoutExpired):
             cold.run([sys.executable, "-c", "import signal; signal.pause()"], timeout=0)

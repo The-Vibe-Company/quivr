@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 
 ENGINE = "584f8e8545c81e0897a6616f1003e7674068d186"
-HARNESS = "5dd89c7a9e804021ff1e57013004b432dd523126"
+HARNESS = "bf105029b933722eb03ddfd8bc80e2f3824b5524"  # local diagnostic: the agent with the dev stage counts (diag.ts)
 FROZEN = "d4023bc17eec32b86243aa8e49f036d40d8f2f5b"
 MODEL_APIS = {
     "gpt-6.2-sol": "responses",
@@ -173,8 +173,11 @@ def main():
         if phase not in ("up", "down") or not project.startswith("quivr-research-35977-"):
             raise SystemExit("Invalid isolated stack phase")
         return stack_phase(Path(engine), project, phase, Path(config))
-    if len(sys.argv) not in (6, 7) or sys.argv[4] not in {"dev", "heldout"} or sys.argv[6:] not in ([], ["--prepare-only"]):
-        raise SystemExit("usage: quivr-cold.py ENGINE HARNESS RUNNER dev|heldout NEW_OUT_DIR [--prepare-only]")
+    if len(sys.argv) not in (6, 7) or sys.argv[4] not in {"dev", "heldout"} or sys.argv[6:] not in ([], ["--prepare-only"], ["--diagnose"]):
+        raise SystemExit("usage: quivr-cold.py ENGINE HARNESS RUNNER dev|heldout NEW_OUT_DIR [--prepare-only|--diagnose]")
+    diagnose = sys.argv[6:] == ["--diagnose"]
+    if diagnose and sys.argv[4] != "dev":
+        raise SystemExit("--diagnose records stage counts for the dev split only")
     engine, harness, runner = [Path(arg).resolve() for arg in sys.argv[1:4]]
     split, out = sys.argv[4], Path(sys.argv[5]).resolve()
     for tree, sha in ((engine, ENGINE), (harness, HARNESS), (runner, None)):
@@ -219,6 +222,10 @@ def main():
     run(["npm", "ci", "--no-audit", "--no-fund"], cwd=web, timeout=300)
     run(["npm", "run", "build:agent"], cwd=web, timeout=120)
     out.mkdir(parents=True, exist_ok=False)
+    # Opt-in, dev only: counts and enums per dev turn in diag.jsonl; the table of dev questions stays private.
+    diag_table, diag_out = out / "diag-table.private.json", out / "diag.jsonl"
+    if diagnose:
+        run(["node", str(runner / "scripts/research-agent-diag.mjs"), "table", str(diag_table)], cwd=runner)
     project = f"quivr-research-35977-{split}-{secrets.token_hex(4)}"
     ring = {"active": "local", "keys": [{"id": "local", "secret":
             base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")}]}
@@ -329,13 +336,21 @@ def main():
                 "DEMO_AGENT_ENABLED": "true", "QUIVR_DEMO_WARM_FACETS": "false", "QUIVR_DEMO_CORPORA": names,
                 "QUIVR_API_URL": engine_url, "QUIVR_API_KEY": stack.state["demo"],
                 "QUIVR_MCP_URL": mcp_url, "QUIVR_MCP_READ_API_KEY": mcp_key,
+                **({"QUIVR_AGENT_DIAG_TABLE": str(diag_table), "QUIVR_AGENT_DIAG_OUT": str(diag_out)} if diagnose else {}),
             }), "demo.log")
         await_http(proc, agent_url + "/healthz", 204, log)
         write_private(out / "bootstrap.json", dict(engine=ENGINE, harness=HARNESS, runner=runner_sha,
-              split=split, model=model, model_api=MODEL_APIS[model], provider_verified=False))
-        return run(["node", cli, "--split", split, "--agent-url", agent_url, "--quivr-url", engine_url,
+              split=split, model=model, model_api=MODEL_APIS[model], provider_verified=False, diagnostic=diagnose))
+        code = run(["node", cli, "--split", split, "--agent-url", agent_url, "--quivr-url", engine_url,
               "--model", model, "--mode", "deep", "--out", str(out)],
               cwd=runner, timeout=5400, check=False, env={**common, "QUIVR_EVAL_API_KEY": eval_key, "DEMO_PASSWORD": demo_password}).returncode
+        if diagnose:
+            summary = run(["node", str(runner / "scripts/research-agent-diag.mjs"), "summary", str(diag_out)],
+                          cwd=runner, check=False, capture_output=True, text=True)
+            if summary.returncode == 0:
+                write_private(out / "diag-summary.json", json.loads(summary.stdout))
+            print("Stage counts: " + ("diag-summary.json written" if summary.returncode == 0 else "no turn was recorded"))
+        return code
     finally:
         try:
             if stack_config.exists():

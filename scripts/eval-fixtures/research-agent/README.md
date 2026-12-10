@@ -72,3 +72,11 @@ Both reports include the resolved model, scorer digest and assessment coverage. 
 per-turn counters in `report.json` to find successful searches, reads and citations in one turn.
 Share only inspected reports and `bootstrap.json`. Keep credentials, private state and raw logs local.
 Corroborate Foundry activity with redacted provider evidence before calling an outcome live.
+
+## Dev stage diagnostic (temporary, local, opt-in)
+
+Add `--diagnose` to a dev run (never held-out) to record where the support for an answerable turn
+disappears. It appends one line of counts, booleans and enumerated values per dev turn to
+`diag.jsonl`, and writes `diag-summary.json`. Share only those two files and `report.json`/`bootstrap.json`
+after inspection; keep `diag-table.private.json` (the dev questions) and the logs local. Without the flag nothing
+is recorded. See `quivr-search/agent/diag.ts`.
