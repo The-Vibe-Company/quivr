@@ -373,28 +373,47 @@ export const fetchFacets = (
 export const fetchRecordDetail = (id: string, signal?: AbortSignal) =>
   request<RecordDetail>(`/demo/explore/records/${encodeURIComponent(id)}`, undefined, signal);
 
+// Reusable French locale formatters hoisted to module scope so hot render
+// paths avoid allocating Intl formatters on every call.
+const periodMonthFormat = new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric", timeZone: "UTC" });
+const periodDayFormat = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+const shortMonthYearFormat = new Intl.DateTimeFormat("fr-FR", { month: "short", year: "numeric", timeZone: "UTC" });
+const shortMonthFormat = new Intl.DateTimeFormat("fr-FR", { month: "short", timeZone: "UTC" });
+const shortDayYearFormat = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+const shortDayFormat = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", timeZone: "UTC" });
+const shortFallbackYearFormat = new Intl.DateTimeFormat("fr-FR", { year: "numeric", timeZone: "UTC" });
+const shortFallbackFormat = new Intl.DateTimeFormat("fr-FR", { timeZone: "UTC" });
+const ageDateFormat = new Intl.DateTimeFormat("fr-FR");
+const dateTimeFormat = new Intl.DateTimeFormat("fr-FR", { dateStyle: "long", timeStyle: "short" });
+const countFormat = new Intl.NumberFormat("fr-FR");
+const decimal1Format = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
+const decimal4Format = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 4 });
+
+const formatUtcPeriod = (period: string, formatter: Intl.DateTimeFormat) => {
+  const at = Date.parse(`${period.length === 7 ? `${period}-01` : period}T00:00:00Z`);
+  return Number.isNaN(at) ? "Invalid Date" : formatter.format(at);
+};
+
 /** "2026", "octobre 2026" or "5 octobre 2026" for a period. */
 export const periodLabel = (period: string) =>
-  period.length === 4
-    ? period
-    : new Date(`${period.length === 7 ? `${period}-01` : period}T00:00:00Z`).toLocaleDateString("fr-FR", {
-        ...(period.length === 7 ? {} : { day: "numeric" }),
-        month: "long",
-        year: "numeric",
-        timeZone: "UTC",
-      });
-
-const SHORT: Record<number, Intl.DateTimeFormatOptions> = {
-  4: {},
-  7: { month: "short" },
-  10: { day: "numeric", month: "short" },
-};
+  period.length === 4 ? period : formatUtcPeriod(period, period.length === 7 ? periodMonthFormat : periodDayFormat);
 
 /** A period, short: "2026", "oct. 2026", "5 oct. 2026"; the year left out on request. */
 export function shortPeriod(period: string, withYear = true) {
   if (period.length === 4) return period;
-  const at = new Date(`${period.length === 7 ? `${period}-01` : period}T00:00:00Z`);
-  return at.toLocaleDateString("fr-FR", { ...SHORT[period.length], ...(withYear ? { year: "numeric" } : {}), timeZone: "UTC" });
+  const formatter =
+    period.length === 7
+      ? withYear
+        ? shortMonthYearFormat
+        : shortMonthFormat
+      : period.length === 10
+        ? withYear
+          ? shortDayYearFormat
+          : shortDayFormat
+        : withYear
+          ? shortFallbackYearFormat
+          : shortFallbackFormat;
+  return formatUtcPeriod(period, formatter);
 }
 
 /** "3 – 5 oct. 2026", "sept. – oct. 2026", or one period alone. */
@@ -406,7 +425,7 @@ export function rangeLabel({ from, to }: Range) {
 }
 
 /** "12 400" for a count. */
-export const countLabel = (n: number) => n.toLocaleString("fr-FR");
+export const countLabel = (n: number) => countFormat.format(n);
 
 /** The earliest of instants written in RFC 3339, compared as instants. */
 export const earliest = (instants: string[]) =>
@@ -426,7 +445,7 @@ export function ageLabel(asOf: string, now = Date.now()) {
   if (minutes < 1) return "à l’instant";
   if (minutes < 60) return `il y a ${minutes} min`;
   const hours = Math.floor(minutes / 60);
-  return hours < 24 ? `il y a ${hours} h` : `le ${new Date(asOf).toLocaleDateString("fr-FR")}`;
+  return hours < 24 ? `il y a ${hours} h` : `le ${ageDateFormat.format(taken)}`;
 }
 
 const languages = new Intl.DisplayNames(["fr"], { type: "language", fallback: "code" });
@@ -443,8 +462,7 @@ export function valueLabel(value: Scalar, type?: Field["type"], field?: string) 
   if (type === "datetime" && typeof value === "string") {
     if (PERIOD.test(value)) return periodLabel(value);
     const at = Date.parse(value);
-    if (!Number.isNaN(at))
-      return new Date(at).toLocaleString("fr-FR", { dateStyle: "long", timeStyle: "short" });
+    if (!Number.isNaN(at)) return dateTimeFormat.format(at);
   }
   return String(value);
 }
@@ -459,7 +477,7 @@ export function sizeLabel(bytes: number) {
     n /= 1024;
     i += 1;
   }
-  return `${n.toLocaleString("fr-FR", { maximumFractionDigits: 1 })} ${units[i]}`;
+  return `${decimal1Format.format(n)} ${units[i]}`;
 }
 
 export const fetchVersion = (record: string, version: string, signal?: AbortSignal) =>
@@ -634,7 +652,7 @@ export function imageMetadataOf(version: VersionDetail | null | undefined): Imag
 }
 
 const shortNumber = (n: number) =>
-  Number.isInteger(n) ? String(n) : n.toLocaleString("fr-FR", { maximumFractionDigits: 1 });
+  Number.isInteger(n) ? String(n) : decimal1Format.format(n);
 
 function formatExposureTime(seconds: number) {
   if (seconds < 1) {
@@ -643,7 +661,7 @@ function formatExposureTime(seconds: number) {
       return `1/${denom} s`;
     }
   }
-  return `${seconds.toLocaleString("fr-FR", { maximumFractionDigits: 4 })} s`;
+  return `${decimal4Format.format(seconds)} s`;
 }
 
 /** Structured EXIF/IPTC facts formatted as `[label, value]` pairs for display. */
@@ -797,7 +815,7 @@ export function formatTimingDetail(timing?: Record<string, number>): string {
   if (!timing) return "";
   return Object.entries(timing)
     .filter(([, ms]) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0)
-    .map(([phase, ms]) => `${phase} : ${ms.toLocaleString("fr-FR", { maximumFractionDigits: 1 })} ms`)
+    .map(([phase, ms]) => `${phase} : ${decimal1Format.format(ms)} ms`)
     .join(" · ");
 }
 
