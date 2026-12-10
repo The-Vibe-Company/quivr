@@ -6,6 +6,7 @@ or sleeps.
 """
 from concurrent.futures import ThreadPoolExecutor
 import errno
+import hashlib
 import io
 import json
 import os
@@ -211,6 +212,94 @@ class GoBinCache(unittest.TestCase):
                 updated = go_bin_cache.ensure_many(specs)
                 self.assertEqual(build.call_count, 1)
             self.assertEqual(subprocess.check_output([str(updated['mod-b'])], text=True), 'b1:b-updated:td-v1:7f454c4601')
+
+    def test_digest_cache_preserves_fingerprints_and_shares_module_trees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            app, _ = _write_module(root)
+            for mode in ('build', 'test'):
+                with self.subTest(mode=mode):
+                    baseline = go_bin_cache.fingerprint(app, '.', go=GO, mode=mode, env=self.env)
+                    cache = go_bin_cache._ModuleDigestCache()
+                    with mock.patch.object(
+                        go_bin_cache, '_walk_module_files', wraps=go_bin_cache._walk_module_files
+                    ) as walk:
+                        first = go_bin_cache.fingerprint(
+                            app, '.', go=GO, mode=mode, env=self.env, _digest_cache=cache,
+                        )
+                        reads_after_first = walk.call_count
+                        second = go_bin_cache.fingerprint(
+                            app, '.', go=GO, mode=mode, env=self.env, _digest_cache=cache,
+                        )
+                    self.assertEqual(first, baseline)
+                    self.assertEqual(second, baseline)
+                    self.assertGreater(reads_after_first, 0)
+                    self.assertEqual(walk.call_count, reads_after_first)
+
+    def test_ensure_many_shares_module_digests_across_parallel_misses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cache = root / 'bin'
+            app, _ = _write_module(root)
+            specs = [
+                {'name': 'mod-a', 'cwd': app, 'package': '.', 'go': GO, 'cache_dir': cache, 'env': self.env},
+                {'name': 'mod-b', 'cwd': app, 'package': '.', 'go': GO, 'cache_dir': cache, 'env': self.env},
+            ]
+
+            def fake_build(target, stamp_path, expected, cwd, package, *, go, mode, extra_args, env):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('built')
+                return target
+
+            with mock.patch.object(
+                go_bin_cache, '_walk_module_files', wraps=go_bin_cache._walk_module_files
+            ) as walk, mock.patch.object(go_bin_cache, '_build_uncached', side_effect=fake_build) as build:
+                built = go_bin_cache.ensure_many(specs)
+            self.assertEqual(set(built), {'mod-a', 'mod-b'})
+            self.assertEqual(build.call_count, 2)
+            # One app tree plus its local replace dependency, shared by both specs
+            # through every pre-check, shared-lock, and exclusive-lock fingerprint.
+            self.assertEqual(walk.call_count, 2)
+
+    def test_ensure_many_rehashes_changed_files_on_later_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cache = root / 'bin'
+            app, _ = _write_module(root)
+            specs = [
+                {'name': 'mod', 'cwd': app, 'package': '.', 'go': GO, 'cache_dir': cache, 'env': self.env},
+            ]
+
+            def fake_build(target, stamp_path, expected, cwd, package, *, go, mode, extra_args, env):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b'\x7fELF' + expected.encode())
+                os.chmod(target, 0o755)
+                st = target.stat()
+                digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                go_bin_cache._write_stamp_atomic(stamp_path, {
+                    'fingerprint': expected, 'inode': st.st_ino, 'size': st.st_size,
+                    'mtime_ns': st.st_mtime_ns, 'sha256': digest,
+                })
+                return target
+
+            with mock.patch.object(
+                go_bin_cache, '_walk_module_files', wraps=go_bin_cache._walk_module_files
+            ) as walk, mock.patch.object(go_bin_cache, '_build_uncached', side_effect=fake_build) as build:
+                go_bin_cache.ensure_many(specs)
+                self.assertEqual(build.call_count, 1)
+                self.assertEqual(walk.call_count, 2)
+
+                walk.reset_mock()
+                go_bin_cache.ensure_many(specs)
+                self.assertEqual(build.call_count, 1)
+                # A cache from the first call must not leak into the next one.
+                self.assertEqual(walk.call_count, 2)
+
+                (app / 'data.txt').write_text('changed')
+                walk.reset_mock()
+                go_bin_cache.ensure_many(specs)
+                self.assertEqual(build.call_count, 2)
+                self.assertEqual(walk.call_count, 2)
 
     def test_cli_ensure_prints_cached_path(self):
         with tempfile.TemporaryDirectory() as tmp:
