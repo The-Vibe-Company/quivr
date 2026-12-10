@@ -4,22 +4,29 @@ import threading
 import importlib.util
 import email.utils
 import http.client
+import http.server
 import io
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import types
 import unittest
 import urllib.error
+import urllib.request
 from unittest import mock
 
-import embeddings
-import trec
+EVAL_DIR = pathlib.Path(__file__).resolve().parent
+if str(EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(EVAL_DIR))
+
+import embeddings  # noqa: E402
+import trec  # noqa: E402
 
 HAS_NUMPY = importlib.util.find_spec('numpy') is not None
 HAS_RANX = importlib.util.find_spec('ranx') is not None
-import direct_bakeoff as bakeoff
+import direct_bakeoff as bakeoff  # noqa: E402
 
 
 @unittest.skipUnless(HAS_NUMPY, 'local comparison needs numpy')
@@ -34,6 +41,22 @@ class Retrieval(unittest.TestCase):
         self.assertEqual(owners, [0, 0, 0, 1])
         with self.assertRaises(ValueError):
             bakeoff.rank(['a'], ['q'], [[0, 0]], [[1, 0]], [0])
+
+    def test_argpartition_top_ten_matches_full_stable_document_order(self):
+        doc_ids = [f'd{index:02d}' for index in range(20)]
+        # Nine distinct scores, then five documents tied for the last slot.
+        scores = [100 - index for index in range(9)] + [10] * 5 + [1] * 6
+        ranking = bakeoff.rank(doc_ids, ['q'], [[1, 0]],
+                               [[score, 1] for score in scores], list(range(len(scores))))
+        self.assertEqual(ranking, {'q': doc_ids[:10]})
+        # Every document tied still resolves to the first ten identifiers.
+        ranking = bakeoff.rank(doc_ids, ['q'], [[1, 0]],
+                               [[1, 1]] * len(scores), list(range(len(scores))))
+        self.assertEqual(ranking, {'q': doc_ids[:10]})
+        # Fewer candidates than the top-ten limit keeps the full stable order.
+        ranking = bakeoff.rank(doc_ids[:3], ['q'], [[1, 0]],
+                               [[1, 0], [2, 0], [2, 0]], [0, 1, 2])
+        self.assertEqual(ranking, {'q': doc_ids[:3]})
 
 
 class Providers(unittest.TestCase):
@@ -63,6 +86,52 @@ class Providers(unittest.TestCase):
             self.assertEqual([future.result(5) for future in futures], [b'body', b'body'])
         self.assertEqual(client.http_seconds, 3)
         self.assertEqual(client.admission_seconds, 0)
+
+    def test_keep_alive_handler_reuses_one_http11_connection(self):
+        peers = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                peers.append(self.client_address)
+                body = b'{}'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        handler = bakeoff._KeepAliveHTTP()
+        opener = urllib.request.build_opener(embeddings.NoRedirect(), handler)
+        try:
+            for _ in range(2):
+                request = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/', data=b'{}',
+                                                 headers={'Content-Type': 'application/json'}, method='POST')
+                with opener.open(request, timeout=2) as response:
+                    self.assertEqual(response.read(), b'{}')
+            self.assertEqual(len(peers), 2)
+            self.assertEqual(peers[0], peers[1])
+        finally:
+            cached = getattr(handler._local, 'connection', None)
+            if cached:
+                cached[1].close()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_post_serializes_request_once_across_retries(self):
+        client = bakeoff.Hosted('https://example.com', 'fixture-key', embeddings.Budget(1000, 1), 'tiny')
+        failure = urllib.error.HTTPError('https://example.com', 503, 'retry', {}, io.BytesIO())
+        success = io.BytesIO(b'{"embeddings":{"float":[[1,0]]},'
+                             b'"meta":{"billed_units":{"input_tokens":1}}}')
+        with mock.patch.object(client.opener, 'open', side_effect=[failure, success]), \
+                mock.patch.object(bakeoff.json, 'dumps', wraps=json.dumps) as dumps, \
+                mock.patch.object(bakeoff.time, 'sleep'):
+            self.assertEqual(client.embed('Cohere-Embed-V5-Pro', ['a'], 'document', dimensions=2), [[1, 0]])
+        self.assertEqual(dumps.call_count, 1)
 
     def test_hosted_success_requires_exact_nonnegative_usage(self):
         # Own successful-response admission; unknown failed attempts are a
@@ -112,7 +181,9 @@ class Providers(unittest.TestCase):
         self.assertEqual(budget.summary()['confirmed_input_tokens'], 10)
         for bad in ([{'index': 0, 'embedding': [1, 0]}],
                     [{'index': 0, 'embedding': [1, 0]}, {'index': 0, 'embedding': [0, 1]}],
-                    [{'index': 0, 'embedding': [float('nan'), 0]}, {'index': 1, 'embedding': [0, 1]}]):
+                    [{'index': 0, 'embedding': [float('nan'), 0]}, {'index': 1, 'embedding': [0, 1]}],
+                    [{'index': 0, 'embedding': [float('inf'), 0]}, {'index': 1, 'embedding': [0, 1]}],
+                    [{'index': 0, 'embedding': [0, 0]}, {'index': 1, 'embedding': [0, 1]}]):
             with mock.patch.object(client.opener, 'open', return_value=io.BytesIO(json.dumps({'data': bad}).encode())):
                 with self.assertRaisesRegex(RuntimeError, 'invalid'):
                     client.embed(['a', 'b'], 'document')
