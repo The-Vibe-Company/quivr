@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -99,16 +100,8 @@ func dev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	// The plugin's output and dev's status lines share stderr.
 	stderr = &lockedWriter{w: stderr}
-	if opts.port == 0 {
-		// One port for the whole session, so restarts keep the same address.
-		port, err := devhost.FreePort("127.0.0.1")
-		if err != nil {
-			fmt.Fprintf(stderr, "quivr plugin dev: assign a port: %v\n", err)
-			return ExitInvalid
-		}
-		opts.port = port
-	}
 	s := &devSession{devOptions: opts, stdout: stdout, stderr: stderr}
+	defer s.closeListener()
 	proc, ok := s.start(ctx)
 	if !opts.watch {
 		if proc != nil {
@@ -170,6 +163,14 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 type devSession struct {
 	devOptions
 	stdout, stderr io.Writer
+	listener       *net.TCPListener
+}
+
+func (s *devSession) closeListener() {
+	if s.listener != nil {
+		_ = s.listener.Close()
+		s.listener = nil
+	}
 }
 
 func (s *devSession) status(format string, args ...any) {
@@ -245,13 +246,28 @@ func (s *devSession) start(ctx context.Context) (*devhost.Process, bool) {
 		env = []string{plugins.EnvPluginSigningKeys + "=" + string(raw)}
 		ctx = plugins.WithRequestSigning(ctx, m.ID, ring)
 	}
+	inheritListener := m.Run.InheritListener && devhost.SupportsListenerHandoff
+	if !inheritListener {
+		s.closeListener()
+	} else if s.listener == nil {
+		// Keep the address bound between watch generations.
+		listener, err := devhost.Listen("127.0.0.1", s.port)
+		if err != nil {
+			s.status("listen for plugin: %v", err)
+			return nil, false
+		}
+		s.listener = listener
+		s.port = listener.Addr().(*net.TCPAddr).Port
+	}
 	proc, err := devhost.Start(devhost.Options{
 		Dir: s.dir, Command: m.Run.Command, Manifest: report.Path, Port: s.port, Output: s.stderr, Env: env,
+		InheritListener: inheritListener, Listener: s.listener,
 	})
 	if err != nil {
 		s.status("%v", err)
 		return nil, false
 	}
+	s.port = proc.Port
 	s.status("started %s %s: %s on %s", m.ID, m.Version, strings.Join(m.Run.Command, " "), proc.BaseURL)
 	healthCtx, cancel := context.WithTimeout(ctx, s.startupTimeout)
 	err = proc.WaitHealthy(healthCtx)

@@ -43,6 +43,7 @@ const (
 	FeatureCompanionAttachments           Feature = "companion_attachments"
 	FeatureUnlabeledRegionFilter          Feature = "unlabeled_region_filter"
 	FeatureCandidateTemporal              Feature = "candidate_temporal"
+	FeatureInheritedListener              Feature = "inherited_listener"
 )
 
 // FeatureDefinition records the public history and manifest admission rules.
@@ -92,6 +93,7 @@ var featureTable = []FeatureDefinition{
 	{FeatureCompanionAttachments, "0.26.0", "Companion attachments beside a connector's source attachment, published as Blob Parts of the normalized Version", "", ""},
 	{FeatureUnlabeledRegionFilter, "0.27.0", "Select unlabeled segments in retrieval candidate region filters", "", ""},
 	{FeatureCandidateTemporal, "0.28.0", "Optional timestamps on retrieval candidates", "", ""},
+	{FeatureInheritedListener, "0.29.0", "Inherited TCP listener for local plugin launches", "", "/run/inherit_listener"},
 }
 
 // FeatureTable returns the introduction history, oldest first.

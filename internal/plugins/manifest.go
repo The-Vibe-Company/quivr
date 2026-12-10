@@ -293,7 +293,8 @@ type Secret struct {
 }
 
 type Run struct {
-	Command []string `json:"command"`
+	Command         []string `json:"command"`
+	InheritListener bool     `json:"inherit_listener,omitempty"`
 }
 
 // RangeCheck reports a declared range against the version this engine offers.
@@ -726,6 +727,13 @@ func contributionVersionIssues(root map[string]any, r Range) []Issue {
 			if ingestion["paging"] != true {
 				continue
 			}
+		}
+		if row.Feature == FeatureInheritedListener {
+			if !strictAPI(r).Speaks(row.Feature) {
+				issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: row.Field,
+					Message: fmt.Sprintf(`%s requires a plugin_api range admitting only Plugin API %s or later`, row.Field, row.Since)})
+			}
+			continue
 		}
 		if minimum, admitted := admitsFeature(r, row.Feature); !admitted {
 			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: row.Field,

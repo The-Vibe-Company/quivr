@@ -31,7 +31,7 @@ func TestFixtureProtocolCarriesScriptAndDecisions(t *testing.T) {
 	if err := os.WriteFile(path, scriptedsource.Manifest, 0600); err != nil {
 		t.Fatal(err)
 	}
-	process, err := devhost.Start(devhost.Options{Command: fakeplugin.Command(), Manifest: path, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=fixture"}})
+	process, err := devhost.Start(devhost.Options{Command: fakeplugin.Command(), InheritListener: true, Manifest: path, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=fixture"}})
 	if err != nil {
 		t.Fatal(err)
 	}

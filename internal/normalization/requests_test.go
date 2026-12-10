@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,7 +55,7 @@ func TestEngineAndContractRunnerRequestsAgree(t *testing.T) {
 		assertRequestParity(t, got, want, true)
 	})
 	t.Run("ingestion", func(t *testing.T) {
-		pin, captured := capturePin(t, "ingestion-valid", map[string]string{"certified.ingestion-valid.small": plugins.SpaceServed})
+		pin, captured := capturePin(t, "ingestion-valid", ">=0.6.0 <0.9.0", map[string]string{"certified.ingestion-valid.small": plugins.SpaceServed})
 		raw := readFixture(t, "ingestion-valid", "memo.json")
 		run, issues := devhost.BuildIngestionRun(raw, &pin.Manifest)
 		requireBuilt(t, issues, nil)
@@ -75,7 +76,7 @@ func TestEngineAndContractRunnerRequestsAgree(t *testing.T) {
 		assertRequestParity(t, *captured, want, false)
 	})
 	t.Run("subscription", func(t *testing.T) {
-		pin, captured := capturePin(t, "subscription-valid", nil)
+		pin, captured := capturePin(t, "subscription-valid", ">=0.2.0 <0.3.0", nil)
 		path := filepath.Join("../../tests/plugin-contract/subscription-valid/fixtures/news.json")
 		batches, issues, err := devhost.BuildSubscriptionRequests(path, &pin.Manifest)
 		requireBuilt(t, issues, err)
@@ -104,7 +105,7 @@ func TestEngineAndContractRunnerRequestsAgree(t *testing.T) {
 		assertRequestParity(t, *captured, batches[0].Body, false)
 	})
 	t.Run("connector", func(t *testing.T) {
-		pin, captured := capturePin(t, "connector-valid", nil)
+		pin, captured := capturePin(t, "connector-valid", ">=0.3.0 <0.6.0", nil)
 		run, issues, err := devhost.BuildConnectorRun("../../tests/plugin-contract/connector-valid/fixtures/pages.json", &pin.Manifest)
 		requireBuilt(t, issues, err)
 		want := run.FetchRequest(run.Checkpoint, 0, 0, "same")
@@ -139,7 +140,7 @@ func TestEngineAndContractRunnerRequestsAgree(t *testing.T) {
 		assertRequestParity(t, *captured, run.AttachmentRequest(item, at, &grant, "same"), false)
 	})
 	t.Run("retrieval", func(t *testing.T) {
-		pin, captured := capturePin(t, "retrieval-valid", nil)
+		pin, captured := capturePin(t, "retrieval-valid", ">=0.7.0 <0.8.0", nil)
 		run, issues := devhost.BuildRetrievalRun(readFixture(t, "retrieval-valid", "wire.json"), &pin.Manifest)
 		requireBuilt(t, issues, nil)
 		q := run.Request(run.Profiles[0], "same")
@@ -152,7 +153,7 @@ func TestEngineAndContractRunnerRequestsAgree(t *testing.T) {
 	})
 }
 
-func capturePin(t *testing.T, name string, spaces map[string]string) (*plugins.Pin, *[]byte) {
+func capturePin(t *testing.T, name, apiRange string, spaces map[string]string) (*plugins.Pin, *[]byte) {
 	t.Helper()
 	var pin *plugins.Pin
 	var captured []byte
@@ -166,8 +167,16 @@ func capturePin(t *testing.T, name string, spaces map[string]string) (*plugins.P
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": "refused", "message": "fixture captured", "retryable": false, "error_class": "source"})
 	}))
 	t.Cleanup(server.Close)
-	var err error
-	pin, err = plugins.LoadPin(plugins.PinConfig{Manifest: filepath.Join("../../tests/plugin-contract", name, plugins.ManifestFile), Endpoint: server.URL, Spaces: spaces})
+	path := filepath.Join("../../tests/plugin-contract", name, plugins.ManifestFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep this wire comparison on its original API. The contract suite's
+	// manifest selects a newer launch convention that this HTTP fixture never uses.
+	legacy := strings.Replace(string(raw), `">=0.29.0 <0.30.0"`, `"`+apiRange+`"`, 1)
+	legacy = strings.Replace(legacy, "  inherit_listener: true\n", "", 1)
+	pin, err = plugins.LoadPinManifest([]byte(legacy), path, plugins.PinConfig{Endpoint: server.URL, Spaces: spaces})
 	if err != nil {
 		t.Fatal(err)
 	}

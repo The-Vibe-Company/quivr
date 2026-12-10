@@ -59,11 +59,12 @@ func start(t *testing.T, dir string, env ...string) *devhost.Process {
 	t.Cleanup(cancel)
 	var logs strings.Builder
 	p, err := devhost.Start(devhost.Options{
-		Dir:      dir,
-		Command:  fakeplugin.Command(),
-		Manifest: filepath.Join(dir, plugins.ManifestFile),
-		Env:      append([]string{fakeplugin.EnvEnable + "=1"}, env...),
-		Output:   &logs,
+		Dir:             dir,
+		Command:         fakeplugin.Command(),
+		Manifest:        filepath.Join(dir, plugins.ManifestFile),
+		Env:             append([]string{fakeplugin.EnvEnable + "=1"}, env...),
+		Output:          &logs,
+		InheritListener: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +127,7 @@ contributions:
 func TestWaitHealthyFailsWhenTheProcessExits(t *testing.T) {
 	dir, _ := writePlugin(t)
 	var logs strings.Builder
-	p, err := devhost.Start(devhost.Options{Dir: dir, Command: fakeplugin.Command(), Manifest: filepath.Join(dir, plugins.ManifestFile),
+	p, err := devhost.Start(devhost.Options{Dir: dir, Command: fakeplugin.Command(), InheritListener: true, Manifest: filepath.Join(dir, plugins.ManifestFile),
 		Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=exit"}, Output: &logs})
 	if err != nil {
 		t.Fatal(err)

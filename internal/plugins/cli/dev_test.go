@@ -97,11 +97,12 @@ func fakePluginDir(t *testing.T, env ...string) string {
 version: 1.0.0
 compatibility:
   engine: ">=0.1.0 <0.3.0"
-  plugin_api: ">=0.1.0 <0.2.0"
+  plugin_api: ">=0.29.0 <0.30.0"
 contributions:
   normalizer:
     media_types: [text/markdown]
 run:
+  inherit_listener: true
   command: %s
 `, command)
 	writeFile(t, filepath.Join(dir, plugins.ManifestFile), []byte(manifest))
@@ -139,7 +140,7 @@ func subscriptionPluginDir(t *testing.T, env ...string) string {
 version: 1.0.0
 compatibility:
   engine: ">=0.1.0 <0.3.0"
-  plugin_api: ">=0.1.0 <0.3.0"
+  plugin_api: ">=0.29.0 <0.30.0"
 contributions:
   normalizer:
     media_types: [text/markdown]
@@ -147,6 +148,7 @@ contributions:
     expression_schema: {type: object, required: [text], properties: {text: {type: string}}}
     max_batch_size: 1
 run:
+  inherit_listener: true
   command: %s
 `, command)))
 	writeFile(t, filepath.Join(dir, "fixtures", "alerts.json"), []byte(`{

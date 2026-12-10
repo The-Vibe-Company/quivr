@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,6 +32,7 @@ const (
 	EnvHost     = "QUIVR_PLUGIN_HOST"
 	EnvPort     = "QUIVR_PLUGIN_PORT"
 	EnvManifest = "QUIVR_PLUGIN_MANIFEST"
+	EnvListenFD = "QUIVR_PLUGIN_LISTEN_FD"
 )
 
 // ManifestDigestHeader carries the sha256 digest of the plugin's manifest bytes
@@ -561,19 +563,33 @@ func listenAddr() string {
 	return net.JoinHostPort(host, port)
 }
 
-// Serve listens on QUIVR_PLUGIN_HOST:QUIVR_PLUGIN_PORT (default
-// 127.0.0.1:8080) until SIGINT or SIGTERM.
+// Serve serves the inherited listener or binds QUIVR_PLUGIN_HOST:QUIVR_PLUGIN_PORT
+// (default 127.0.0.1:8080) until SIGINT or SIGTERM.
 func (p *Plugin) Serve() error {
 	return p.ServeReady(nil)
 }
 
-// ServeReady listens on QUIVR_PLUGIN_HOST:QUIVR_PLUGIN_PORT (default
-// 127.0.0.1:8080) until SIGINT or SIGTERM, calling onReady with the bound
-// address once the listener is open.
+// ServeReady is Serve with a callback that receives the bound address before
+// the HTTP server starts.
 func (p *Plugin) ServeReady(onReady func(addr string)) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return p.serveAddr(ctx, listenAddr(), onReady)
+	return p.serve(ctx, listenFromEnv, onReady)
+}
+
+func listenFromEnv() (net.Listener, error) {
+	value := os.Getenv(EnvListenFD)
+	if value == "" {
+		return net.Listen("tcp", listenAddr())
+	}
+	_ = os.Unsetenv(EnvListenFD)
+	fd, err := strconv.Atoi(value)
+	if err != nil || fd < 3 {
+		return nil, fmt.Errorf("invalid %s: %q", EnvListenFD, value)
+	}
+	file := os.NewFile(uintptr(fd), "plugin listener")
+	defer file.Close()
+	return net.FileListener(file)
 }
 
 func (p *Plugin) newHTTPServer(addr string, handler http.Handler) *http.Server {
@@ -591,14 +607,20 @@ func (p *Plugin) ServeAddr(ctx context.Context, addr string) error {
 }
 
 func (p *Plugin) serveAddr(ctx context.Context, addr string, onReady func(addr string)) error {
+	if addr == "" {
+		addr = ":http"
+	}
+	return p.serve(ctx, func() (net.Listener, error) {
+		return net.Listen("tcp", addr)
+	}, onReady)
+}
+
+func (p *Plugin) serve(ctx context.Context, listen func() (net.Listener, error), onReady func(addr string)) error {
 	handler, err := p.Handler()
 	if err != nil {
 		return err
 	}
-	if addr == "" {
-		addr = ":http"
-	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listen()
 	if err != nil {
 		return err
 	}
