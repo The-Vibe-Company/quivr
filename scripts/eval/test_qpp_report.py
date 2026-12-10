@@ -7,6 +7,7 @@ import pathlib
 import random
 import sys
 import tempfile
+import time
 import unittest
 
 EVAL_DIR = pathlib.Path(__file__).resolve().parent
@@ -123,6 +124,277 @@ class QPPStatisticsTest(unittest.TestCase):
         # Depth savings monotonically non-decreasing
         savings = [pt['depth_savings_pct'] for pt in oracle]
         self.assertEqual(savings, sorted(savings))
+
+
+def _reference_kendall_tau_b(xs, ys):
+    n = len(xs)
+    if n < 2:
+        return {
+            'tau': None,
+            'p_value': None,
+            'n': n,
+            'concordant': 0,
+            'discordant': 0,
+            'ties_x': 0,
+            'ties_y': 0,
+            'ties_xy': 0,
+        }
+    concordant = discordant = ties_x = ties_y = ties_xy = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            dx = xs[i] - xs[j]
+            dy = ys[i] - ys[j]
+            if dx == 0.0 and dy == 0.0:
+                ties_xy += 1
+            elif dx == 0.0:
+                ties_x += 1
+            elif dy == 0.0:
+                ties_y += 1
+            elif (dx > 0.0 and dy > 0.0) or (dx < 0.0 and dy < 0.0):
+                concordant += 1
+            else:
+                discordant += 1
+    denom_sq = (concordant + discordant + ties_x) * (concordant + discordant + ties_y)
+    base = {
+        'n': n,
+        'concordant': concordant,
+        'discordant': discordant,
+        'ties_x': ties_x,
+        'ties_y': ties_y,
+        'ties_xy': ties_xy,
+    }
+    if denom_sq <= 0:
+        return {'tau': None, 'p_value': None, **base}
+
+    def _groups(vals):
+        counts = {}
+        for value in vals:
+            counts[value] = counts.get(value, 0) + 1
+        return [c for c in counts.values() if c > 1]
+
+    tx_groups = _groups(xs)
+    ty_groups = _groups(ys)
+    v0 = n * (n - 1) * (2 * n + 5)
+    vt = sum(t * (t - 1) * (2 * t + 5) for t in tx_groups)
+    vu = sum(u * (u - 1) * (2 * u + 5) for u in ty_groups)
+    v1 = sum(t * (t - 1) for t in tx_groups) * sum(u * (u - 1) for u in ty_groups)
+    v2 = (
+        sum(t * (t - 1) * (t - 2) for t in tx_groups)
+        * sum(u * (u - 1) * (u - 2) for u in ty_groups)
+    )
+    var_s = (v0 - vt - vu) / 18.0
+    if n > 1:
+        var_s += v1 / (2.0 * n * (n - 1))
+    if n > 2:
+        var_s += v2 / (9.0 * n * (n - 1) * (n - 2))
+    s_stat = concordant - discordant
+    tau = s_stat / math.sqrt(denom_sq)
+    p_value = None if var_s <= 0.0 else math.erfc((abs(s_stat) / math.sqrt(var_s)) / math.sqrt(2.0))
+    return {'tau': tau, 'p_value': p_value, **base}
+
+
+def _reference_auroc(scores, labels):
+    pos = [float(s) for s, y in zip(scores, labels) if y]
+    neg = [float(s) for s, y in zip(scores, labels) if not y]
+    if not pos or not neg:
+        return None
+    wins = 0.0
+    for ps in pos:
+        for ns in neg:
+            if ps > ns:
+                wins += 1.0
+            elif ps == ns:
+                wins += 0.5
+    return wins / (len(pos) * len(neg))
+
+
+def _reference_random_baseline(records, *, skip_rates, trials, seed):
+    n = len(records)
+    if n == 0:
+        return []
+    rng = random.Random(seed)
+    base_order = sorted(records, key=lambda r: r.query_id)
+    full_ndcg = sum(r.reranked_ndcg10 for r in base_order) / n
+    full_depth = sum(r.rerank_depth for r in base_order) / n
+    accum = {float(r): {'ndcg': 0.0, 'depth': 0.0} for r in skip_rates}
+    for _ in range(trials):
+        perm = list(base_order)
+        rng.shuffle(perm)
+        for rate in skip_rates:
+            n_skip = min(n, max(0, int(round(float(rate) * n))))
+            ndcg = (
+                sum(r.stage1_ndcg10 for r in perm[:n_skip])
+                + sum(r.reranked_ndcg10 for r in perm[n_skip:])
+            ) / n
+            depth = sum(r.rerank_depth for r in perm[n_skip:]) / n
+            accum[float(rate)]['ndcg'] += ndcg
+            accum[float(rate)]['depth'] += depth
+    curve = []
+    for rate in skip_rates:
+        n_skip = min(n, max(0, int(round(float(rate) * n))))
+        mean_ndcg = accum[float(rate)]['ndcg'] / trials
+        mean_depth = accum[float(rate)]['depth'] / trials
+        loss = full_ndcg - mean_ndcg
+        if abs(loss) < 1e-12:
+            loss = 0.0
+        curve.append({
+            'target_skip_rate': float(rate),
+            'actual_skip_rate': n_skip / n,
+            'n_skipped': n_skip,
+            'mean_depth': mean_depth,
+            'depth_savings_pct': 100.0 * (1.0 - mean_depth / full_depth) if full_depth > 0 else 0.0,
+            'mean_ndcg10': mean_ndcg,
+            'ndcg_loss': loss,
+            'ndcg_retention_pct': (100.0 * mean_ndcg / full_ndcg) if full_ndcg > 0 else None,
+        })
+    return curve
+
+
+class RankAlgorithmParityTest(unittest.TestCase):
+    def _assert_kendall_parity(self, xs, ys):
+        expected = _reference_kendall_tau_b(xs, ys)
+        actual = qr.kendall_tau_b(xs, ys)
+        self.assertEqual(expected.keys(), actual.keys())
+        for key in expected:
+            if isinstance(expected[key], float):
+                self.assertLessEqual(abs(expected[key] - actual[key]), 1e-12, key)
+            else:
+                self.assertEqual(expected[key], actual[key], key)
+
+    def _assert_auroc_parity(self, scores, labels):
+        expected = _reference_auroc(scores, labels)
+        actual = qr.auroc_score(scores, labels)
+        if expected is None:
+            self.assertIsNone(actual)
+        else:
+            self.assertLessEqual(abs(expected - actual), 1e-12)
+
+    def test_kendall_matches_reference_on_randomized_ties_and_edge_cases(self):
+        rng = random.Random(2024)
+        levels = [0, 1, 2, 3, 5, 8, 13]
+        for _ in range(300):
+            n = rng.randint(0, 24)
+            xs = [rng.choice(levels) for _ in range(n)]
+            ys = [rng.choice(levels) for _ in range(n)]
+            self._assert_kendall_parity(xs, ys)
+        for _ in range(100):
+            n = rng.randint(0, 20)
+            xs = [rng.choice(levels) if rng.random() < 0.5 else rng.random() for _ in range(n)]
+            ys = [rng.choice(levels) if rng.random() < 0.5 else rng.random() for _ in range(n)]
+            self._assert_kendall_parity(xs, ys)
+
+        self._assert_kendall_parity([], [])
+        self._assert_kendall_parity([7], [3])
+        self._assert_kendall_parity([2, 2, 2, 2], [5, 5, 5, 5])
+        self._assert_kendall_parity([1, 1, 1, 1], [1, 2, 3, 4])
+        self._assert_kendall_parity([1, 2, 3, 4, 5], [10, 20, 30, 40, 50])
+        self._assert_kendall_parity([1, 2, 3, 4, 5], [50, 40, 30, 20, 10])
+        self._assert_kendall_parity([1, 1, 2, 3], [1, 2, 2, 3])
+
+    def test_auroc_matches_reference_on_randomized_ties_and_edge_cases(self):
+        rng = random.Random(2025)
+        score_levels = [0.0, 0.25, 0.5, 1.0, 2.0]
+        for _ in range(400):
+            n = rng.randint(0, 30)
+            scores = [rng.choice(score_levels) if rng.random() < 0.6 else rng.random() for _ in range(n)]
+            labels = [rng.random() < 0.5 for _ in range(n)]
+            self._assert_auroc_parity(scores, labels)
+
+        self._assert_auroc_parity([], [])
+        self._assert_auroc_parity([0.3], [True])
+        self._assert_auroc_parity([0.3], [False])
+        self._assert_auroc_parity([0.5] * 8, [True, False] * 4)
+        self._assert_auroc_parity([0.1, 0.2, 0.8, 0.9], [False, False, True, True])
+        self._assert_auroc_parity([0.9, 0.8, 0.2, 0.1], [False, False, True, True])
+        self._assert_auroc_parity([0.1, 0.2], [True, True])
+        self._assert_auroc_parity([0.1, 0.2], [False, False])
+
+    def test_random_baseline_matches_reference_and_preserves_rng_sequence(self):
+        rng = random.Random(2026)
+        for n, trials in ((0, 5), (1, 5), (2, 10), (17, 12), (60, 8)):
+            records = [
+                qr.PairedQueryRecord(
+                    query_id=f'q{i:03d}',
+                    stage1_ndcg10=rng.random(),
+                    reranked_ndcg10=rng.random(),
+                    features={},
+                    rerank_depth=rng.randint(1, 100),
+                )
+                for i in range(n)
+            ]
+            rng.shuffle(records)
+            expected = _reference_random_baseline(
+                records, skip_rates=qr.DEFAULT_SKIP_RATES, trials=trials, seed=99,
+            )
+            actual = qr.compute_random_baseline_curve(
+                records, skip_rates=qr.DEFAULT_SKIP_RATES, trials=trials, seed=99,
+            )
+            self.assertEqual(len(expected), len(actual))
+            for exp_pt, act_pt in zip(expected, actual):
+                for key in exp_pt:
+                    if isinstance(exp_pt[key], float):
+                        self.assertLessEqual(abs(exp_pt[key] - act_pt[key]), 1e-12, key)
+                    else:
+                        self.assertEqual(exp_pt[key], act_pt[key], key)
+            repeat = qr.compute_random_baseline_curve(
+                records, skip_rates=qr.DEFAULT_SKIP_RATES, trials=trials, seed=99,
+            )
+            self.assertEqual(actual, repeat)
+
+    def test_rank_algorithm_timing_measurement(self):
+        rng = random.Random(2027)
+        n = 1200
+        xs = [rng.choice([0, 1, 2, 3, 4]) if rng.random() < 0.4 else rng.random() for _ in range(n)]
+        ys = [rng.choice([0, 1, 2, 3, 4]) if rng.random() < 0.4 else rng.random() for _ in range(n)]
+        labels = [rng.random() < 0.5 for _ in range(n)]
+        records = [
+            qr.PairedQueryRecord(
+                query_id=f'q{i:04d}',
+                stage1_ndcg10=rng.random(),
+                reranked_ndcg10=rng.random(),
+                features={},
+                rerank_depth=rng.randint(1, 100),
+            )
+            for i in range(400)
+        ]
+
+        def _measure(fn):
+            started = time.perf_counter()
+            result = fn()
+            return result, time.perf_counter() - started
+
+        ref_tau, ref_tau_s = _measure(lambda: _reference_kendall_tau_b(xs, ys))
+        fast_tau, fast_tau_s = _measure(lambda: qr.kendall_tau_b(xs, ys))
+        ref_auc, ref_auc_s = _measure(lambda: _reference_auroc(xs, labels))
+        fast_auc, fast_auc_s = _measure(lambda: qr.auroc_score(xs, labels))
+        ref_rand, ref_rand_s = _measure(
+            lambda: _reference_random_baseline(
+                records, skip_rates=qr.DEFAULT_SKIP_RATES, trials=10, seed=5,
+            )
+        )
+        fast_rand, fast_rand_s = _measure(
+            lambda: qr.compute_random_baseline_curve(
+                records, skip_rates=qr.DEFAULT_SKIP_RATES, trials=10, seed=5,
+            )
+        )
+
+        self.assertEqual(ref_tau['concordant'], fast_tau['concordant'])
+        self.assertEqual(ref_tau['discordant'], fast_tau['discordant'])
+        self.assertLessEqual(abs(ref_auc - fast_auc), 1e-12)
+        self.assertEqual(len(ref_rand), len(fast_rand))
+        for exp_pt, act_pt in zip(ref_rand, fast_rand):
+            for key in exp_pt:
+                if isinstance(exp_pt[key], float):
+                    self.assertLessEqual(abs(exp_pt[key] - act_pt[key]), 1e-12, key)
+                else:
+                    self.assertEqual(exp_pt[key], act_pt[key], key)
+        print(
+            '\nrank timing: '
+            f'kendall reference={ref_tau_s:.4f}s optimized={fast_tau_s:.4f}s; '
+            f'auroc reference={ref_auc_s:.4f}s optimized={fast_auc_s:.4f}s; '
+            f'random-baseline reference={ref_rand_s:.4f}s optimized={fast_rand_s:.4f}s',
+            file=sys.stderr,
+        )
 
 
 class DeterminismAndLedgerSchemaTest(unittest.TestCase):

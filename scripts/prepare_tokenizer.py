@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare pinned offline tokenizers for core.ingest or hosted models; never download weights or execute model code."""
 import argparse, hashlib, json, os, pathlib, platform, re, subprocess, sys, tempfile, venv
+from concurrent.futures import ThreadPoolExecutor
 
 from ci_fetch import fetch_url
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -15,25 +16,41 @@ def requirements(host=None):
         raise RuntimeError(f'The local stack runs on Linux x86_64 and on macOS with Apple Silicon (arm64); this machine is {system} {machine}.')
     return ROOT/'third_party/tokenizer'/SUPPORTED[system,machine]
 
+def _runtime_metadata_matches(python):
+    """A warm venv carries the pinned version in tokenizers' dist-info stamp."""
+    expected = f'Version: {PROFILE["implementation_version"]}'
+    for metadata in python.parent.parent.glob('lib*/python*/site-packages/tokenizers-*.dist-info/METADATA'):
+        try:
+            if any(line.strip() == expected for line in metadata.read_text(encoding='utf-8', errors='replace').splitlines()):
+                return True
+        except OSError:
+            continue
+    return False
+
 def prepare_runtime(hosted=False):
     pinned=requirements()
     work=ROOT/'.scratch/tokenizer';work.mkdir(parents=True,exist_ok=True)
     python=work/'venv/bin/python'
     # Standalone Pythons on Linux and macOS resolve libpython beside the original interpreter; copying it breaks that lookup.
     if not python.exists():venv.EnvBuilder(with_pip=True,symlinks=True).create(work/'venv')
-    check=subprocess.run([str(python),'-c','import tokenizers;assert tokenizers.__version__=="0.23.2"'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    if check.returncode:
-        options = {'stdout': sys.stderr} if hosted else {}
-        command = [str(python), '-m', 'pip', 'install', '--only-binary=:all:',
-                   '--no-deps', '--require-hashes', '-r', str(pinned)]
-        # CI checkouts use the bounded fetch wrapper for pip.
-        if os.environ.get('GITHUB_ACTIONS') == 'true':
-            command = [sys.executable, str(ROOT/'scripts/ci_fetch.py'), '--', *command]
-        subprocess.run(command, check=True, **options)
+    if not _runtime_metadata_matches(python):
+        check=subprocess.run([str(python),'-c',f'import tokenizers;assert tokenizers.__version__=="{PROFILE["implementation_version"]}"'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        if check.returncode:
+            options = {'stdout': sys.stderr} if hosted else {}
+            command = [str(python), '-m', 'pip', 'install', '--only-binary=:all:',
+                       '--no-deps', '--require-hashes', '-r', str(pinned)]
+            # CI checkouts use the bounded fetch wrapper for pip.
+            if os.environ.get('GITHUB_ACTIONS') == 'true':
+                command = [sys.executable, str(ROOT/'scripts/ci_fetch.py'), '--', *command]
+            subprocess.run(command, check=True, **options)
     return python
 
+def _file_sha256(path):
+    with pathlib.Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
 def prepare_asset(repository, revision, sha256, target, *, limit, offline=False):
-    if target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == sha256:
+    if target.exists() and _file_sha256(target) == sha256:
         print(f'tokenizer cache hit: {target.name} ({sha256})', file=sys.stderr)
         return
     if offline:
@@ -67,10 +84,16 @@ def gemma_pin():
     return lock['model'], lock['source_revision'], lock['files']['tokenizer.json']['sha256']
 
 
+def _prepare_together(asset, runtime):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        model = pool.submit(asset)
+        python = pool.submit(runtime)
+    return python.result(), model.result()
+
 def prepare(offline=False):
     target = ROOT / '.scratch/tokenizer/tokenizer.json'
-    prepare_core_asset(target, offline)
-    return dict(python=str(prepare_runtime()), model=str(target))
+    python, _ = _prepare_together(lambda: prepare_core_asset(target, offline), prepare_runtime)
+    return dict(python=str(python), model=str(target))
 
 
 def prepare_hosted(repository, revision, sha256, output=None, *, offline=False):
@@ -85,8 +108,11 @@ def prepare_hosted(repository, revision, sha256, output=None, *, offline=False):
     if not re.fullmatch(r'[0-9a-f]{64}', sha256):
         raise ValueError('sha256 must be a lowercase SHA-256 checksum')
     target = pathlib.Path(output).resolve() if output else ROOT / '.scratch/tokenizer' / (sha256 + '.json')
-    prepare_asset(repository, revision, sha256, target, limit=64 * 1024 * 1024, offline=offline)
-    return dict(python=str(prepare_runtime(hosted=True)), model=str(target), sha256=sha256)
+    python, _ = _prepare_together(
+        lambda: prepare_asset(repository, revision, sha256, target, limit=64 * 1024 * 1024, offline=offline),
+        lambda: prepare_runtime(hosted=True),
+    )
+    return dict(python=str(python), model=str(target), sha256=sha256)
 
 
 def main(argv=None):
@@ -113,9 +139,14 @@ def main(argv=None):
         if any([args.repository, args.revision, args.sha256]) or (args.output and not args.gemma):
             parser.error('model pins require --hosted and --output requires --hosted or --gemma')
         if args.prefetch:
-            prepare_core_asset(args.prefetch / 'tokenizer.json', args.offline)
-            prepare_asset(*gemma_pin(), args.prefetch / 'embeddinggemma-2.json',
-                          limit=64 * 1024 * 1024, offline=args.offline)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                downloads = [
+                    pool.submit(prepare_core_asset, args.prefetch / 'tokenizer.json', args.offline),
+                    pool.submit(prepare_asset, *gemma_pin(), args.prefetch / 'embeddinggemma-2.json',
+                                limit=64 * 1024 * 1024, offline=args.offline),
+                ]
+                for download in downloads:
+                    download.result()
             return
         if args.gemma:
             target = args.output or ROOT / '.scratch/tokenizer/embeddinggemma-2.json'
