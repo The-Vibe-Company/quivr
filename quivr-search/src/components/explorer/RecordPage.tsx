@@ -184,13 +184,15 @@ export function RecordPage({
   // The cited passage is marked in the cited Version only, in the Part it
   // names, where its code points must still read as its quote.
   const citing = !!highlight && (!cited || shown === cited);
-  // The title Part, drawn in the heading: a citation may point into it too.
+  // The title Part the heading draws (textsOf's own choice: a whitespace-only
+  // title Part before it is skipped): a citation may point into it too.
   const titlePart = useMemo(
     () =>
       version?.manifest.parts.find(
-        (p): p is typeof p & { content: { kind: "text"; text: string } } => p.role === "title" && p.content.kind === "text",
+        (p): p is typeof p & { content: { kind: "text"; text: string } } =>
+          p.key === shownText?.titleKey && p.content.kind === "text",
       ),
-    [version],
+    [version, shownText],
   );
   const markedKey = useMemo(() => {
     if (!citing || !highlight || !shownText) return undefined;

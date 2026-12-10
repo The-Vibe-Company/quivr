@@ -605,3 +605,41 @@ test("marks a citation into the title Part, in the drawer and in the Explorer", 
   await expect(explored.locator("mark[data-citation]")).toHaveText("Les conducteurs de tramway");
   await expect(page.getByRole("article").getByRole("alert")).toHaveCount(0);
 });
+
+// Two title Parts, the first whitespace only: the heading draws the second, and a citation into
+// it is marked there. The engine accepts both (distinct keys, nonempty text).
+const BLANK_FIRST = {
+  ...LONG_OLDER,
+  manifest: {
+    parts: [
+      { key: "title-blank", role: "title", content: { kind: "text", text: "  \n " } },
+      { key: "title-main", role: "title", content: { kind: "text", text: "Les conducteurs de tramway menacent de cesser le travail" } },
+      { key: "body", role: "body", content: { kind: "text", text: "Les conducteurs du réseau de tramway menacent de cesser le travail demain." } },
+    ],
+  },
+};
+for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
+  test(`marks the displayed title Part when a whitespace-only title Part comes first (${size.width} px)`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await serve(page);
+    await page.route("**/v0/records/rec_tram/versions/ver_tram_0", (route) => route.fulfill({ json: BLANK_FIRST }));
+    await citing(page, { ...OLDER, part_key: "title-main", start: 0, end: 26, quote: "Les conducteurs de tramway" });
+    await page.goto("/?view=agent");
+    await ask(page, "Que disaient les conducteurs ?");
+    const pill = answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ });
+    await pill.click();
+    for (const [where, scope] of [
+      ["drawer", page.getByRole("dialog", { name: "Source 1" })],
+      ["Explorer", page.getByRole("article")],
+    ] as const) {
+      const heading = scope.getByRole("heading", { level: 2 });
+      await expect(heading, where).toHaveText("Les conducteurs de tramway menacent de cesser le travail");
+      await expect(heading.locator("mark[data-citation]"), where).toHaveText("Les conducteurs de tramway");
+      await expect(heading.locator("mark[data-citation]"), where).toBeInViewport();
+      await expect(scope.getByRole("alert"), where).toHaveCount(0);
+      if (where === "drawer") {
+        await expect(heading).toBeFocused();
+        await scope.getByRole("button", { name: "Ouvrir dans l’Explorer" }).click();
+      }
+    }
+  });
