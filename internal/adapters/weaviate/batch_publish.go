@@ -264,6 +264,7 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 				return documentPlan{}, err
 			}
 			enrichFromAnchor(g, &enriched, object.Properties)
+			s.placeCropVectors(g, &enriched, anchorRegionLabel(object.Properties))
 			object = enriched
 			placed++
 		}

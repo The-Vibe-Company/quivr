@@ -119,6 +119,13 @@ type VectorIndex struct {
 	// one keep the single tenant and are omitted, so an unsharded generation
 	// records the same JSON as before. A generation keeps its count for life.
 	ShardCount int `json:"shard_count,omitempty"`
+	// Crop, when set, stores the vectors of segments with an image region
+	// label (visual crops) under a second named vector built with these
+	// settings, so the space's primary graph holds no crop. It needs a
+	// modality-projected generation, which records region labels. Nil keeps
+	// every vector in one graph and is omitted, so a generation without it
+	// records the same JSON as before. A generation keeps its setting for life.
+	Crop *VectorIndex `json:"crop,omitempty"`
 }
 
 // DefaultVectorIndex compresses vectors to 8 bits and enables automatic
@@ -167,6 +174,14 @@ func (x VectorIndex) Validate() error {
 	}
 	if x.ShardCount < 0 || x.ShardCount > MaxShardCount {
 		return fmt.Errorf("shard_count must be 0 or 1 (one tenant), or between 2 and %d", MaxShardCount)
+	}
+	if x.Crop != nil {
+		if x.Crop.ShardCount != 0 || x.Crop.Crop != nil {
+			return errors.New("crop cannot set shard_count or crop")
+		}
+		if err := x.Crop.Validate(); err != nil {
+			return fmt.Errorf("crop: %w", err)
+		}
 	}
 	minEF, maxEF := x.DynamicEFMin, x.DynamicEFMax
 	if minEF == 0 {

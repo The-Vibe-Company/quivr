@@ -450,6 +450,18 @@ Rescore and HNSW query settings update existing indexes in place. Use the same c
 
 A generation keeps the shard count it was built with. Like quantization, a change applies to new Corpora and rebuilds, while existing Corpora keep serving from their current tenants. To split an existing Corpus, rebuild it as described below.
 
+`crop` stores the vectors of segments with an image region label, such as the visual crops of an image, in a second graph with its own settings. The primary graph then holds no crop, so it stays small, and a search limited to unlabelled segments (`region_labels: [""]`) ranks it without a region filter. A search limited to labels ranks only the crop graph. Any other search ranks both and merges the results by score. `crop` accepts the settings above except `shard_count` and `crop`. Its omitted `quantization` is `rq-8`, and it inherits nothing from the space's settings. A `crop` under `vector_index.spaces` replaces the deployment's. It needs a generation that records region labels. Omitted (the default), every vector stays in one graph. A generation keeps its setting for life, and a change applies to new Corpora and rebuilds.
+
+```json
+{
+  "vector_index": {
+    "quantization": "rq-4",
+    "max_connections": 24,
+    "crop": {"quantization": "rq-1", "max_connections": 16}
+  }
+}
+```
+
 Changing quantization applies to new Corpora. Existing Corpora keep their index format and its rescore limit until rebuilt. Start the rebuild with `POST /v0/corpora/{corpus_id}/rebuilds` and a body containing a new `idempotency_key`, using a key with `projections:rebuild`. Follow the returned Operation with `GET /v0/operations/{operation_id}`, using `operations:read`. The Corpus keeps serving its previous generation until the rebuild activates.
 
 ## Webhook destinations

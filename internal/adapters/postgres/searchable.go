@@ -91,7 +91,9 @@ func (s ProjectionStore) AlignDefaultGeneration(ctx context.Context) (DefaultMov
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, spacesLock); err != nil {
 		return move, err
 	}
-	// A default built before named spaces carries its one space. A dimension
+	// A default built before named spaces carries its one space. A crop
+	// tier's presence and quantization name graphs, so they rotate it too;
+	// its other settings change in place like the primary graph's. A dimension
 	// change requires a new space key at registration and is detected by the
 	// space list comparison.
 	var matches bool
@@ -105,6 +107,7 @@ func (s ProjectionStore) AlignDefaultGeneration(ctx context.Context) (DefaultMov
  OR recorded.e->>'owner_plugin_id' IS DISTINCT FROM vs.owner_plugin_id
  OR COALESCE(recorded.e->'index'->>'quantization','rq-8') IS DISTINCT FROM COALESCE(vs.vector_index->>'quantization','rq-8')
  OR GREATEST(COALESCE((recorded.e->'index'->>'shard_count')::int,1),1) IS DISTINCT FROM GREATEST(COALESCE((vs.vector_index->>'shard_count')::int,1),1)
+ OR COALESCE(recorded.e->'index'->'crop'->>'quantization','') IS DISTINCT FROM COALESCE(vs.vector_index->'crop'->>'quantization','')
  )))))
 FROM `+effectiveGenerationsSQL+` d WHERE d.active`).Scan(&move.Previous, &matches)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && matches) {

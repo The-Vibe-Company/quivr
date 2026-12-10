@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -63,6 +64,13 @@ func TestVectorIndexConfiguration(t *testing.T) {
 		{`{"vector_index":{"flat_search_cutoff":-1}}`, content.VectorIndex{}, false},
 		{`{"vector_index":{"flat_search_cutoff":100000001}}`, content.VectorIndex{}, false},
 		{`{"vector_index":{"spaces":{"another.space":{"vector_cache_max_objects":-1}}}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"quantization":"rq-4","max_connections":24,"crop":{"quantization":"rq-1","max_connections":16}}}`, content.VectorIndex{Quantization: "rq-4", RescoreLimit: -1, MaxConnections: 24, Crop: &content.VectorIndex{Quantization: "rq-1", MaxConnections: 16}}, true},
+		{`{"vector_index":{"crop":{"quantization":"rq-1"},"spaces":{"quivr.e5_small":{"crop":{"ef_construction":64}}}}}`, content.VectorIndex{Quantization: "rq-8", RescoreLimit: -1, Crop: &content.VectorIndex{Quantization: "rq-8", RescoreLimit: -1, EFConstruction: 64}}, true},
+		{`{"vector_index":{"crop":{"quantization":"rq-2"}}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"crop":{"shard_count":4}}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"crop":{"shard_count":1}}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"spaces":{"another.space":{"crop":{"shard_count":0}}}}}`, content.VectorIndex{}, false},
+		{`{"vector_index":{"spaces":{"another.space":{"crop":{"crop":{}}}}}}`, content.VectorIndex{}, false},
 	} {
 		var cfg Config
 		if err := json.Unmarshal([]byte(tc.input), &cfg); err != nil {
@@ -76,7 +84,7 @@ func TestVectorIndexConfiguration(t *testing.T) {
 			continue
 		}
 		spaces := cfg.DeploymentSpaces(nil)
-		if len(spaces) != 1 || spaces[0].Index == nil || *spaces[0].Index != tc.want {
+		if len(spaces) != 1 || spaces[0].Index == nil || !reflect.DeepEqual(*spaces[0].Index, tc.want) {
 			t.Fatalf("config %s: registered %+v, want index %+v", tc.input, spaces, tc.want)
 		}
 	}
@@ -84,22 +92,24 @@ func TestVectorIndexConfiguration(t *testing.T) {
 
 func TestVectorIndexRuntimeAndProjectionSettings(t *testing.T) {
 	var cfg Config
-	const settings = `{"vector_index":{"rescore_limit":0,"spaces":{"example.space":{"rescore_limit":128},"example.space@2":{"rescore_limit":64,"dynamic_ef_factor":6},"quivr.e5_small":{"rescore_limit":256,"dynamic_ef_max":300,"max_connections":24,"vector_cache_max_objects":1000000}}}}`
+	const settings = `{"vector_index":{"rescore_limit":0,"spaces":{"example.space":{"rescore_limit":128},"example.space@2":{"rescore_limit":64,"dynamic_ef_factor":6},"quivr.e5_small":{"rescore_limit":256,"dynamic_ef_max":300,"max_connections":24,"vector_cache_max_objects":1000000,"crop":{"quantization":"rq-1","rescore_limit":64,"ef":128,"max_connections":16}}}}}`
 	if err := json.Unmarshal([]byte(settings), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]content.VectorIndex{
 		"example.space@1": {Quantization: "rq-8", RescoreLimit: 128},
 		"example.space@2": {Quantization: "rq-8", RescoreLimit: 64, DynamicEFFactor: 6},
-		BuiltinSpace().ID: {Quantization: "rq-8", RescoreLimit: 256, DynamicEFMax: 300, MaxConnections: 24, VectorCacheMaxObjects: 1_000_000},
+		BuiltinSpace().ID: {Quantization: "rq-8", RescoreLimit: 256, DynamicEFMax: 300, MaxConnections: 24, VectorCacheMaxObjects: 1_000_000,
+			Crop: &content.VectorIndex{Quantization: "rq-1", RescoreLimit: 64, EF: 128, MaxConnections: 16}},
 	} {
-		if got := cfg.VectorIndex.forKey(key); got != want {
+		if got := cfg.VectorIndex.forKey(key); !reflect.DeepEqual(got, want) {
 			t.Errorf("runtime index for %q = %+v, want %+v", key, got, want)
 		}
 	}
 	registered := cfg.projectionSpaces(nil)
-	want := content.VectorIndex{Quantization: "rq-8", InitialRescoreLimit: 256, MaxConnections: 24, VectorCacheMaxObjects: 1_000_000}
-	if len(registered) != 1 || registered[0].Index == nil || *registered[0].Index != want {
+	want := content.VectorIndex{Quantization: "rq-8", InitialRescoreLimit: 256, MaxConnections: 24, VectorCacheMaxObjects: 1_000_000,
+		Crop: &content.VectorIndex{Quantization: "rq-1", InitialRescoreLimit: 64, MaxConnections: 16}}
+	if len(registered) != 1 || registered[0].Index == nil || !reflect.DeepEqual(*registered[0].Index, want) {
 		t.Fatalf("registered %+v, want recorded index %+v", registered, want)
 	}
 }

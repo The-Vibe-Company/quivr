@@ -328,11 +328,25 @@ func sameSpaces(a, b []content.GenerationSpace) bool {
 	for i := range a {
 		x, y := &a[i], &b[i]
 		if x.ID != y.ID || x.Metric != y.Metric || x.Role != y.Role ||
-			x.OwnerPluginID != y.OwnerPluginID || !samePointee(x.Index, y.Index) {
+			x.OwnerPluginID != y.OwnerPluginID || !sameVectorIndex(x.Index, y.Index) {
 			return false
 		}
 	}
 	return true
+}
+
+// sameVectorIndex compares index settings as reflect.DeepEqual does,
+// following the crop tier's pointer instead of comparing its address.
+func sameVectorIndex(a, b *content.VectorIndex) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a == b {
+		return true
+	}
+	x, y := *a, *b
+	x.Crop, y.Crop = nil, nil
+	return x == y && sameVectorIndex(a.Crop, b.Crop)
 }
 
 // samePointee compares pointers as reflect.DeepEqual does: both nil, or both

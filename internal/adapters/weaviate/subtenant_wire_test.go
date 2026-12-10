@@ -1034,7 +1034,7 @@ func TestSubtenantWireProvisioningResolvesFresh(t *testing.T) {
 
 // subtenantWireRanker is a gRPC Weaviate that ranks: BM25 scores item
 // anchors by Version and passages by segment from fixed tables, nearVector
-// scores passages by segment, a text sort orders by the text, and a group
+// scores the passages storing its target vector by segment, a text sort orders by the text, and a group
 // request is answered as a server without grouping answers it. Everything
 // else is fakeWeaviate. Ties order by segment id.
 type subtenantWireRanker struct {
@@ -1080,8 +1080,10 @@ func (f *subtenantWireRanker) Search(ctx context.Context, req *pb.SearchRequest,
 			r.Metadata.Score, r.Metadata.ScorePresent = float32(score), true
 		case req.GetNearVector() != nil:
 			score, ok := f.dense[h.segment]
-			if !ok {
-				continue // item anchors carry no passage vector
+			if !ok || !slices.ContainsFunc(object.message.GetVectors(), func(v *pb.Vectors) bool {
+				return slices.Contains(req.GetNearVector().GetTargets().GetTargetVectors(), v.GetName())
+			}) {
+				continue // item anchors and other graphs carry no such vector
 			}
 			h.score = score
 			r.Metadata.Distance, r.Metadata.DistancePresent = float32(1-score), true

@@ -107,14 +107,21 @@ const lexicalProperty = "lexicalText"
 // under: legacyVector for a generation built before named spaces; for a
 // space the generation records an index setting for, a name derived from the
 // space key and the recorded settings. Retain the historical rescore limit in
-// this hash for existing graphs. Runtime settings never enter the hash.
+// this hash for existing graphs. Runtime settings never enter the hash. A
+// crop-tier space also hashes its crop quantization (see cropVectorName).
 // Otherwise use legacyVector for the built-in space or hash the space key alone.
 func (s *Store) VectorName(g content.Generation, space string) string {
 	if !g.SpacesProjected {
 		return legacyVector
 	}
 	if index := spaceIndex(g, space); index != nil {
-		return "s_" + content.Hash([]byte("quivr/named-vector/v2\x00" + space + "\x00" + index.Quantization + "\x00" + strconv.Itoa(index.RescoreLimit)))[:24]
+		key := "quivr/named-vector/v2\x00" + space + "\x00" + index.Quantization + "\x00" + strconv.Itoa(index.RescoreLimit)
+		if crop := cropIndex(g, space); crop != nil {
+			// A crop-tier primary graph never shares a name with a graph
+			// that holds crops, and its name determines its crop vector's.
+			key += "\x00crop\x00" + crop.Quantization
+		}
+		return "s_" + content.Hash([]byte(key))[:24]
 	}
 	if space == s.LegacySpace {
 		return legacyVector
@@ -358,7 +365,12 @@ func (s *Store) runtimeIndex(sp content.GenerationSpace) (*content.VectorIndex, 
 	if s.RuntimeIndex == nil {
 		return &index, true
 	}
-	runtime := s.RuntimeIndex(sp.ID)
+	return withRuntimeSettings(index, s.RuntimeIndex(sp.ID))
+}
+
+// withRuntimeSettings applies the deployment's query controls to a recorded
+// index, and its rescore limit when both use the same quantization.
+func withRuntimeSettings(index, runtime content.VectorIndex) (*content.VectorIndex, bool) {
 	index.EF = runtime.EF
 	index.DynamicEFMin = runtime.DynamicEFMin
 	index.DynamicEFMax = runtime.DynamicEFMax
@@ -390,6 +402,11 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		for _, sp := range spaces {
 			if _, ok := known.Load(g.Collection + "/" + s.VectorName(g, sp.ID)); !ok {
 				return false
+			}
+			if crop := cropVectorName(g, sp.ID); crop != "" {
+				if _, ok := known.Load(g.Collection + "/" + crop); !ok {
+					return false
+				}
 			}
 		}
 		return true
@@ -457,9 +474,22 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 	rescoreSettings := map[string]*content.VectorIndex{}
 	querySettings := map[string]*content.VectorIndex{}
 	filterUpdates := map[string]bool{}
+	type namedVector struct {
+		name, metric string
+		index        *content.VectorIndex
+		tuneRescore  bool
+	}
+	vectors := make([]namedVector, 0, len(spaces))
 	for _, sp := range spaces {
-		name := s.VectorName(g, sp.ID)
 		index, tuneRescore := s.runtimeIndex(sp)
+		vectors = append(vectors, namedVector{s.VectorName(g, sp.ID), sp.Metric, index, tuneRescore})
+		if crop := cropVectorName(g, sp.ID); crop != "" {
+			index, tuneRescore := s.cropRuntimeIndex(sp)
+			vectors = append(vectors, namedVector{crop, sp.Metric, index, tuneRescore})
+		}
+	}
+	for _, v := range vectors {
+		name, index, tuneRescore := v.name, v.index, v.tuneRescore
 		raw, exists := configs[name]
 		cfg := hnswQueryConfig(raw)
 		if filterStrategy == "" && (!exists || needsPathseer(cfg, filterPathseer)) {
@@ -469,7 +499,7 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 			if !centerRQ1 && index != nil && index.Quantization == content.QuantizationRQ1 {
 				probe()
 			}
-			configs[name] = vectorConfig(sp.Metric, index, filterStrategy, centerRQ1)
+			configs[name] = vectorConfig(v.metric, index, filterStrategy, centerRQ1)
 			filterUpdates[name] = true
 			changed = true
 			if index == nil || index.Quantization != content.QuantizationNone {
@@ -517,8 +547,8 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		}
 		configs, _ = class["vectorConfig"].(map[string]any)
 	}
-	for _, sp := range spaces {
-		name := s.VectorName(g, sp.ID)
+	for _, v := range vectors {
+		name := v.name
 		if _, ok := configs[name]; !ok {
 			return errors.New("projection named vector missing")
 		}
@@ -538,9 +568,8 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 			}
 		}
 	}
-	for _, sp := range spaces {
-		name := s.VectorName(g, sp.ID)
-		known.Store(g.Collection+"/"+name, true)
+	for _, v := range vectors {
+		known.Store(g.Collection+"/"+v.name, true)
 	}
 	return nil
 }
@@ -1192,6 +1221,8 @@ type projectionRow struct {
 	Kind        string `json:"itemKind"`
 	Revision    int64  `json:"embeddingRevision"`
 	LexicalText string `json:"lexicalText"`
+	// RegionLabel is read only by a crop-tier generation's vector inventory.
+	RegionLabel string `json:"regionLabel"`
 	Additional  struct {
 		ID      string `json:"id"`
 		Created int64  `json:"creationTimeUnix,string"`
@@ -1843,12 +1874,13 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 		return nil, err
 	}
 	operands = append(operands, modality, region)
+	regionOperand := len(operands) - 1
 	operands = append(operands, identityConditions(q)...)
 	where := and(operands...)
 	// For a vector search, every route names the space's vectors the same
 	// way, or the query cannot rank them together; a keyword search reads
 	// no vector.
-	target := ""
+	target, crop := "", ""
 	for _, r := range routes {
 		if q.Mode == "lexical" {
 			break
@@ -1861,7 +1893,8 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 		if target != "" && name != target {
 			return nil, errors.New("routes store the space under different vectors")
 		}
-		target = name
+		// The primary name determines the crop vector's.
+		target, crop = name, cropVectorName(r.Generation, space)
 		// A generation's named vectors exist from its first vector write; a
 		// semantic or hybrid search before any (a new install, a Corpus whose
 		// Versions still wait for their vectors) adds them, and finds nothing.
@@ -1889,12 +1922,16 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 	if branch.mode != "semantic" && branch.mode != "hybrid" {
 		branch.mode = "lexical"
 	}
+	if branch.mode != "lexical" && crop != "" {
+		operands[regionOperand] = filter{}
+		branch, where = cropTierBranch(branch, crop, q.RegionLabels, where, and(operands...))
+	}
 	limit := retrieval.CandidateLimit
 	if q.K > 0 {
 		limit = q.K
 	}
 	var rows []itemRow
-	if branch.mode == "hybrid" && shardFanoutFrom(ctx) != nil {
+	if branch.mode == "hybrid" && (shardFanoutFrom(ctx) != nil || branch.crop != nil) {
 		rows, err = s.searchFusedHybrid(ctx, collection, branch, where, limit)
 	} else {
 		rows, err = s.searchRows(ctx, collection, branch, where, searchOrder{}, limit, false, false)
@@ -2074,6 +2111,10 @@ func (s *Store) embeddingRows(ctx context.Context, g content.Generation, where f
 	if g.ItemKeywordsProjected {
 		properties = append(properties, itemKind)
 	}
+	if cropTiered(g) {
+		// A replayed identity is verified under the vectors its label chose.
+		properties = append(properties, regionLabelProperty)
+	}
 	rows, err := s.projectionRows(ctx, g.Collection, where, limit, order, properties, true)
 	if err != nil {
 		return nil, err
@@ -2130,12 +2171,14 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		var revision int64
 		var found, replacing, hasSeed bool
 		var snapshot projectionRow
+		label := ""
 		for _, row := range rows {
 			switch row.Additional.ID {
 			case anchorID:
 				hasSeed = row.Kind == segmentKind
 			case object.ID:
 				found = true
+				label = row.RegionLabel
 			default:
 				replacing = true
 				revision = max(revision, row.Revision)
@@ -2150,11 +2193,14 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		}
 		if full && len(rows) >= embeddingInventoryLimit && !found {
 			// An older object with the requested ID may be beyond the page.
-			if _, found, err = s.object(ctx, g.Collection, object.ID); err != nil {
+			var stored storedObject
+			if stored, found, err = s.object(ctx, g.Collection, object.ID); err != nil {
 				return err
 			}
+			label = anchorRegionLabel(stored.Properties)
 		}
 		if found {
+			s.placeCropVectors(g, &object, label)
 			existing = append(existing, object)
 			continue
 		}
@@ -2179,6 +2225,7 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		}
 		object := spec.object
 		enrichFromAnchor(g, &object, anchor.Properties)
+		s.placeCropVectors(g, &object, anchorRegionLabel(anchor.Properties))
 		if spec.replacing {
 			object.Properties[embeddingRevision] = spec.revision + 1
 		}
