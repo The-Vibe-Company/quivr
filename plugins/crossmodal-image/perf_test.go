@@ -162,44 +162,173 @@ func TestEmbedRegionsParallelMatchesSequential(t *testing.T) {
 	}
 }
 
-// scriptedEncoder fails chosen regions after a per-region delay.
-type scriptedEncoder struct {
-	fail    map[string]error
-	delay   map[string]time.Duration
-	started atomic.Int32
+// regionGate lets a test decide exactly when each region starts, fails and
+// finishes. Nothing here depends on goroutine scheduling or wall-clock delays:
+// a region signals its start, then waits for the test to release it.
+type regionGate struct {
+	fail     map[string]error
+	block    map[string]bool
+	releases map[string]chan struct{}
+	started  chan string
+	done     chan string
+	canceled chan string
+	active   atomic.Int32
 }
 
-func (e *scriptedEncoder) embedRegion(ctx context.Context, _ decodedImage, _ []byte, pr plannedRegion) ([]float32, error) {
-	e.started.Add(1)
-	select {
-	case <-time.After(e.delay[pr.region.Label]):
-	case <-ctx.Done():
-		return nil, errors.New("cancelled " + pr.region.Label)
+func newRegionGate(regions []plannedRegion) *regionGate {
+	g := &regionGate{
+		fail:     map[string]error{},
+		block:    map[string]bool{},
+		releases: make(map[string]chan struct{}, len(regions)),
+		started:  make(chan string, len(regions)),
+		done:     make(chan string, len(regions)),
+		canceled: make(chan string, len(regions)),
 	}
-	if err := e.fail[pr.region.Label]; err != nil {
+	for _, pr := range regions {
+		g.releases[pr.region.Label] = make(chan struct{}, 1)
+	}
+	return g
+}
+
+func (g *regionGate) release(label string) {
+	select {
+	case g.releases[label] <- struct{}{}:
+	default:
+	}
+}
+
+func (g *regionGate) releaseAll() {
+	for label := range g.releases {
+		g.release(label)
+	}
+}
+
+func (g *regionGate) embedRegion(ctx context.Context, _ decodedImage, _ []byte, pr plannedRegion) ([]float32, error) {
+	label := pr.region.Label
+	g.active.Add(1)
+	g.started <- label
+	if g.block[label] {
+		select {
+		case <-ctx.Done():
+			g.canceled <- label
+			return nil, ctx.Err()
+		case <-g.releases[label]:
+		}
+	}
+	err := g.fail[label]
+	g.done <- label
+	if err != nil {
 		return nil, err
 	}
 	return []float32{1}, nil
 }
 
-func (e *scriptedEncoder) embedQuery(context.Context, string) ([]float32, error) { return nil, nil }
+func (g *regionGate) embedQuery(context.Context, string) ([]float32, error) { return nil, nil }
+
+func waitForLabels(t *testing.T, ch <-chan string, what string, wanted ...string) {
+	t.Helper()
+	remaining := make(map[string]bool, len(wanted))
+	for _, label := range wanted {
+		remaining[label] = true
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for len(remaining) > 0 {
+		select {
+		case label := <-ch:
+			delete(remaining, label)
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s; still waiting for %v", what, remaining)
+		}
+	}
+}
+
+type embedRegionsResult struct {
+	out []map[string][]float32
+	err error
+}
+
+func runEmbedRegionsInBackground(t *testing.T, ctx context.Context, enc crossModalEncoder, regions []plannedRegion, workers int) <-chan embedRegionsResult {
+	t.Helper()
+	result := make(chan embedRegionsResult, 1)
+	go func() {
+		out, err := embedRegions(ctx, map[string]crossModalEncoder{"s": enc}, []string{"s"}, decodedImage{}, nil, regions, workers)
+		result <- embedRegionsResult{out: out, err: err}
+	}()
+	return result
+}
+
+func awaitEmbedRegions(t *testing.T, result <-chan embedRegionsResult) embedRegionsResult {
+	t.Helper()
+	select {
+	case got := <-result:
+		return got
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for embedRegions to return")
+		return embedRegionsResult{}
+	}
+}
 
 func TestEmbedRegionsReturnsSequentialError(t *testing.T) {
 	regions := planRegions(40, 40, pluginConfig{RegionMode: "grid", GridRows: 4, GridCols: 4})
 	errEarly := errors.New("early region failed")
 	errLate := errors.New("late region failed")
-	enc := &scriptedEncoder{
-		// grid:0,3 is region 4; grid:0,1 is region 2 and fails last in time.
-		fail:  map[string]error{"grid:0,1": errEarly, "grid:0,3": errLate},
-		delay: map[string]time.Duration{"grid:0,1": 30 * time.Millisecond, "grid:0,2": time.Second},
-	}
-	_, err := embedRegions(context.Background(), map[string]crossModalEncoder{"s": enc}, []string{"s"}, decodedImage{}, nil, regions, 4)
-	if err != errEarly {
-		t.Fatalf("err = %v, want the lowest-index region error %v", err, errEarly)
-	}
-	if n := enc.started.Load(); n > 6 {
-		t.Fatalf("dispatched %d regions after a failure, want no dispatch past the failed region", n)
-	}
+
+	// grid:0,1 is region 2; grid:0,3 is region 4. Release region 4 first so it
+	// fails before region 2, then let region 2 fail: the returned error must
+	// still be the one the sequential loop would have returned.
+	t.Run("lowest-index error wins even when a later region fails first", func(t *testing.T) {
+		enc := newRegionGate(regions)
+		enc.block["grid:0,1"] = true
+		enc.block["grid:0,3"] = true
+		enc.fail["grid:0,1"] = errEarly
+		enc.fail["grid:0,3"] = errLate
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		defer enc.releaseAll()
+
+		// Enough workers to start both failing regions in the initial window.
+		result := runEmbedRegionsInBackground(t, ctx, enc, regions, 5)
+		waitForLabels(t, enc.started, "starts", "grid:0,1", "grid:0,3")
+
+		enc.release("grid:0,3")
+		waitForLabels(t, enc.done, "completions", "grid:0,3")
+		enc.release("grid:0,1")
+		waitForLabels(t, enc.done, "completions", "grid:0,1")
+
+		if got := awaitEmbedRegions(t, result); got.err != errEarly {
+			t.Fatalf("err = %v, want the lowest-index region error %v", got.err, errEarly)
+		}
+	})
+
+	// With four workers the first four regions are in flight. A failure in
+	// region 0 must cancel regions 1..3 and stop the workers from claiming
+	// anything else.
+	t.Run("failure cancels higher-index in-flight regions and stops dispatch", func(t *testing.T) {
+		enc := newRegionGate(regions)
+		first := []string{regions[0].region.Label, regions[1].region.Label, regions[2].region.Label, regions[3].region.Label}
+		higher := first[1:]
+		for _, label := range first {
+			enc.block[label] = true
+		}
+		enc.fail[first[0]] = errEarly
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		defer enc.releaseAll()
+
+		result := runEmbedRegionsInBackground(t, ctx, enc, regions, 4)
+		waitForLabels(t, enc.started, "starts", first...)
+
+		enc.release(first[0])
+		waitForLabels(t, enc.canceled, "cancellations", higher...)
+
+		if got := awaitEmbedRegions(t, result); got.err != errEarly {
+			t.Fatalf("err = %v, want the first region's error %v", got.err, errEarly)
+		}
+		if n := enc.active.Load(); n != int32(len(first)) {
+			t.Fatalf("dispatched %d regions, want only the %d already in flight when the failure was reported", n, len(first))
+		}
+	})
 }
 
 func TestHTTPFullFrameSendsOriginalBytesAndCropsGrid(t *testing.T) {
