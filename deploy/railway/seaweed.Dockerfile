@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # SeaweedFS 4.45 is rebuilt from the upstream tag so the published wrapper
 # keeps its application version and entrypoint while receiving fixed Go
 # modules. The archive and commit are recorded in deploy/seaweed/source-lock.json.
@@ -19,6 +20,7 @@ RUN set -eux; \
     curl -fsSL -o seaweed.tar.gz "https://github.com/seaweedfs/seaweedfs/archive/${SEAWEED_COMMIT}.tar.gz"; \
     echo "${SEAWEED_SOURCE_SHA256}  seaweed.tar.gz" | sha256sum -c -; \
     tar -xzf seaweed.tar.gz; \
+    rm -f seaweed.tar.gz; \
     test -d "/src/seaweedfs-${SEAWEED_COMMIT}"
 WORKDIR /src/seaweedfs-${SEAWEED_COMMIT}
 # Go 1.27 canonicalizes the upstream go 1.26 directive while updating the
@@ -26,7 +28,9 @@ WORKDIR /src/seaweedfs-${SEAWEED_COMMIT}
 # x/net v0.62.0 brings crypto, sys, term and text; text brings sync and mod.
 # Go 1.27's tidy check also requires x/tools v0.51.0 from the inherited graph.
 # brotli v1.2.7 fixes GO-2026-6888.
-RUN set -eux; \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    set -eux; \
     go mod edit -go=1.26.0 \
       -require=golang.org/x/crypto@v0.58.0 \
       -require=golang.org/x/net@v0.62.0 \
