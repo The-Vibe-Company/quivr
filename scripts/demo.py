@@ -24,6 +24,7 @@ import verify_report
 from local import ROOT, Stack, port, run
 
 
+UNIT_TEST_TIMEOUT = 60
 BROWSER_TEST_TIMEOUT = 420
 
 
@@ -83,7 +84,7 @@ def chromium_installed():
     return subprocess.run(['node', '-e', probe], cwd=ROOT, stderr=subprocess.DEVNULL).returncode == 0
 
 
-def stop_browser_tests(tests):
+def stop_test_processes(tests):
     # Playwright needs time to close Chromium, which runs in its own group.
     with suppress(ProcessLookupError):
         os.killpg(tests.pid, signal.SIGTERM)
@@ -97,15 +98,14 @@ def stop_browser_tests(tests):
             os.killpg(tests.pid, signal.SIGKILL)
 
 
-def run_browser_tests(env, log):
-    command = ['npm', 'test', '--prefix', 'quivr-search', '--', '--reporter=list,json']
-    # Terminate npm and Playwright's workers together on timeout or interruption.
+def run_frontend_tests(command, env, timeout, log=None):
+    # Terminate the runner and its workers together on timeout or interruption.
     with subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=log,
                           start_new_session=True) as tests:
         try:
-            code = tests.wait(timeout=BROWSER_TEST_TIMEOUT)
+            code = tests.wait(timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            stop_browser_tests(tests)
+            stop_test_processes(tests)
             raise
         if code:
             raise subprocess.CalledProcessError(code, command)
@@ -203,17 +203,28 @@ def main():
         if verify:
             test_env = {**os.environ, 'QUIVR_DEMO_URL': base, 'QUIVR_DEMO_PASSWORD': demo_password, 'QUIVR_DEMO_FEEDS_URL': feeds_url,
                         'QUIVR_DEMO_ARTIFACTS': str(stack.directory / 'browser')}
+            print('Running frontend unit tests', flush=True)
+            try:
+                run_frontend_tests(['npm', 'run', 'test:unit', '--prefix', 'quivr-search'], test_env, UNIT_TEST_TIMEOUT)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                message = (f'Unit test process exceeded {error.timeout}s' if isinstance(error, subprocess.TimeoutExpired)
+                           else f'Unit test runner exited with status {error.returncode}')
+                failures = [{'test': 'Frontend unit tests', 'seconds': None,
+                             'excerpt': f'{message}. See the unit reporter output in the job log.'}]
+                raise
+
             # The JSON report names each failed spec and times every spec (THE-755); list stays in browser.log.
             test_env['PLAYWRIGHT_JSON_OUTPUT_NAME'] = str(browser_report)
             browser_log = stack.directory / 'browser.log'
+            command = ['npm', 'run', 'test:browser', '--prefix', 'quivr-search', '--', '--reporter=list,json']
             try:
                 with browser_log.open('w') as log:
-                    run_browser_tests(test_env, log)
+                    run_frontend_tests(command, test_env, BROWSER_TEST_TIMEOUT, log)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 if isinstance(error, subprocess.TimeoutExpired):
-                    test = f'npm test timed out after {error.timeout}s'
+                    test = f'Playwright timed out after {error.timeout}s'
                 else:
-                    test = 'npm test'
+                    test = 'Playwright'
                     failures = verify_report.browser_results(browser_report)[1]
                 if not failures:
                     with browser_log.open('rb') as log:
