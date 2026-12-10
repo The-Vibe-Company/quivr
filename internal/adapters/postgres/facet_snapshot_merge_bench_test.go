@@ -36,7 +36,7 @@ func BenchmarkMergeSnapshotsDatetime(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				if _, ok := mergeSnapshots(snapshots, field, dayRange{}); !ok {
+				if _, ok, _ := mergeSnapshots(snapshots, field, dayRange{}); !ok {
 					b.Fatal("merge refused")
 				}
 			}
@@ -64,7 +64,33 @@ func BenchmarkMergeSnapshotsString(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		if _, ok := mergeSnapshots(snapshots, field, dayRange{}); !ok {
+		if _, ok, _ := mergeSnapshots(snapshots, field, dayRange{}); !ok {
+			b.Fatal("merge refused")
+		}
+	}
+}
+
+// BenchmarkMergeSnapshotsStringIncomplete measures multi-corpus Fagin/threshold
+// merging across bounded top-1000 snapshots (e.g. Explorer metadata.subjects).
+func BenchmarkMergeSnapshotsStringIncomplete(b *testing.B) {
+	const (
+		corpora = 8
+		values  = facetSnapshotValues
+	)
+	snapshots := make([]facetSnapshot, corpora)
+	for c := range snapshots {
+		buckets := make([]rawBucket, values)
+		for i := range buckets {
+			text, _ := json.Marshal(fmt.Sprintf("subject-%04d", (i*7+c)%values))
+			buckets[i] = rawBucket{Value: text, Count: int64(values - i + c)}
+		}
+		snapshots[c] = mergeSnap("metadata.subjects", snapshotField{Type: "string", Complete: false, Buckets: buckets})
+	}
+	field := content.FacetField{Field: "metadata.subjects", Type: "string", Limit: 50}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, ok, _ := mergeSnapshots(snapshots, field, dayRange{}); !ok {
 			b.Fatal("merge refused")
 		}
 	}

@@ -51,13 +51,18 @@ func (q *FacetQuery) ResolveModality() error {
 	return nil
 }
 
-// FacetCounts are counted fields and how they were counted. Both markers
+// FacetCounts are counted fields and how they were counted. All markers
 // are zero for an exact live count.
 type FacetCounts struct {
 	Items []Facet
 	// AsOf is when the stored snapshot that answered was taken (the oldest,
 	// across Corpora). Changes accepted since are not counted.
 	AsOf *time.Time
+	// Approximate is true when counts are estimates — either scaled from a
+	// uniform sample of Records, or merged from bounded top-K per-Corpus
+	// snapshots whose exact global top-K membership or counts cannot be
+	// certified.
+	Approximate bool
 	// SampleFraction, between 0 and 1, is the share of the Corpora's Records
 	// counted when counts are estimates scaled from a uniform sample.
 	SampleFraction float64

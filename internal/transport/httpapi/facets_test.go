@@ -91,6 +91,13 @@ func TestFacetRequestAuthorizationAndRouting(t *testing.T) {
 	if fast["as_of"] != "2026-10-09T03:00:00Z" || fast["approximate"] != true || fast["sample_fraction"] != 0.25 {
 		t.Fatalf("fast markers: %v", fast)
 	}
+	// An approximate multi-corpus snapshot merge sets as_of and approximate
+	// without sample_fraction.
+	storage.fast = content.FacetCounts{AsOf: &asOf, Approximate: true}
+	fastMerged := call(catalogReader, `{"corpus_ids":["corpus_a","corpus_b"],"fields":[{"field":"metadata.language"}],"accuracy":"fast","modality":"image"}`, 200)
+	if fastMerged["as_of"] != "2026-10-09T03:00:00Z" || fastMerged["approximate"] != true || fastMerged["sample_fraction"] != nil {
+		t.Fatalf("fast merged markers: %v", fastMerged)
+	}
 	if declared := storage.query.Declared["corpus_a"]; storage.query.Modality != "image" || !storage.query.Fast || len(declared) != len(corpus.CommonFilterFields())+1 || declared[len(declared)-1] != (content.FacetField{Field: "rating", Type: "number"}) {
 		t.Fatalf("fast request: %#v", storage.query)
 	}

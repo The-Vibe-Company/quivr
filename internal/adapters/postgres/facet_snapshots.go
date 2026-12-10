@@ -199,12 +199,21 @@ func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.
 	// take the bounded live count below, then a caller-scoped sample on timeout.
 	days, snapshotable := snapshotScope(q)
 	var durationMS int64
+	var snap snapshotFacetResult
 	if _, enforced := visibility.Principals(ctx); !enforced && snapshotable {
-		counts, ok, duration, err := s.snapshotFacets(ctx, org, q, days)
-		if err != nil || ok {
-			return counts, err
+		var err error
+		snap, err = s.snapshotFacets(ctx, org, q, days)
+		if err != nil {
+			return content.FacetCounts{}, err
 		}
-		durationMS = duration
+		if snap.usable && len(snap.missingIdx) == 0 {
+			return content.FacetCounts{
+				Items:       snap.items,
+				AsOf:        snap.asOf,
+				Approximate: snap.approximate,
+			}, nil
+		}
+		durationMS = snap.durationMS
 	} else {
 		duration, err := s.facetSnapshotDuration(ctx, org, q.Records.FilterRoutes)
 		if err != nil {
@@ -212,6 +221,35 @@ func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.
 		}
 		durationMS = duration
 	}
+	fallbackQ := q
+	partialSnapshot := snap.usable && len(snap.missingIdx) < len(q.Fields)
+	if partialSnapshot {
+		missingFields := make([]content.FacetField, len(snap.missingIdx))
+		for i, idx := range snap.missingIdx {
+			missingFields[i] = q.Fields[idx]
+		}
+		fallbackQ.Fields = missingFields
+	}
+	fallback, err := s.countFacetsFallback(ctx, org, fallbackQ, durationMS, snapshotable, days)
+	if err != nil {
+		return content.FacetCounts{}, err
+	}
+	if !partialSnapshot {
+		return fallback, nil
+	}
+	items := snap.items
+	for i, idx := range snap.missingIdx {
+		items[idx] = fallback.Items[i]
+	}
+	return content.FacetCounts{
+		Items:          items,
+		AsOf:           snap.asOf,
+		Approximate:    snap.approximate || fallback.Approximate || fallback.SampleFraction > 0,
+		SampleFraction: fallback.SampleFraction,
+	}, nil
+}
+
+func (s RecordStore) countFacetsFallback(ctx context.Context, org string, q content.FacetQuery, durationMS int64, snapshotable bool, days dayRange) (content.FacetCounts, error) {
 	// Previous slow builds predict that an exact count will exhaust its budget.
 	if durationMS > facetExactAttempt.Milliseconds() {
 		return s.sampleFacets(ctx, org, q)
@@ -365,26 +403,59 @@ func wholeDay(bound string, before time.Duration) (time.Time, bool) {
 	return day.Add(-before).Truncate(24 * time.Hour), day.Equal(t)
 }
 
-// snapshotFacets merges the routed Corpora's snapshots. It answers only when
-// every Corpus has one of its routed generation and, across several Corpora,
-// every field kept all its values; it refreshes those missing or old. The third
-// return value sums the last snapshot build durations of the routed,
-// non-archived Corpora.
-func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.FacetQuery, days dayRange) (content.FacetCounts, bool, int64, error) {
+// facetSnapshotReadSQL reads only the requested fields ($6::text[]) from each
+// Corpus's stored snapshot JSONB object, returning '{}' when the snapshot (and
+// requested modality rollup, if any) exists as a JSONB object even if none of
+// the requested keys are present, and NULL only when the snapshot or modality
+// rollup itself is absent.
+const facetSnapshotReadSQL = `SELECT c.id,c.archived,s.generation_id,
+ CASE WHEN jsonb_typeof(f.fields_obj)='object'
+  THEN COALESCE((SELECT jsonb_object_agg(k,f.fields_obj->k) FROM unnest($6::text[]) AS k WHERE f.fields_obj ? k),'{}'::jsonb)
+  ELSE NULL
+ END,
+ s.taken_at,
+ s.taken_at < now()-greatest($3::float8*interval '1 second',s.duration_ms*$4::float8*interval '1 millisecond'),
+ COALESCE(s.duration_ms,0)
+ FROM corpora c
+ LEFT JOIN facet_snapshots s ON s.organization=c.organization AND s.corpus_id=c.id AND s.data IS NOT NULL
+ CROSS JOIN LATERAL (SELECT CASE WHEN $5::text='' THEN s.data->'fields' ELSE s.data->'modalities'->$5->'fields' END AS fields_obj) f
+ WHERE c.organization=$1 AND c.id=ANY($2::text[])`
+
+type snapshotFacetResult struct {
+	usable      bool
+	items       []content.Facet
+	missingIdx  []int
+	asOf        *time.Time
+	approximate bool
+	durationMS  int64
+}
+
+// snapshotFacets reads the requested fields from the routed Corpora's snapshots
+// and resolves each field independently via mergeSnapshots. Corpora with
+// missing, retired, or old snapshots are refreshed in the background. When all
+// non-archived routed Corpora have usable snapshots, fields that cannot be
+// answered from snapshots are reported in missingIdx so the caller only falls
+// back for that subset.
+func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.FacetQuery, days dayRange) (snapshotFacetResult, error) {
 	routes := map[string]string{}
-	ids := []string{}
+	ids := make([]string, 0, len(q.Records.FilterRoutes))
 	for _, r := range q.Records.FilterRoutes {
 		routes[r.CorpusID] = r.GenerationID
 		ids = append(ids, r.CorpusID)
 	}
-	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT c.id,c.archived,s.generation_id,
- CASE WHEN $5::text='' THEN s.data->'fields' ELSE s.data->'modalities'->$5->'fields' END,s.taken_at,
- s.taken_at < now()-greatest($3::float8*interval '1 second',s.duration_ms*$4::float8*interval '1 millisecond'),
- COALESCE(s.duration_ms,0)
- FROM corpora c LEFT JOIN facet_snapshots s ON s.organization=c.organization AND s.corpus_id=c.id AND s.data IS NOT NULL
- WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids, facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost), q.Records.Modality)
+	fieldNames := make([]string, 0, len(q.Fields))
+	seenFields := make(map[string]struct{}, len(q.Fields))
+	for _, f := range q.Fields {
+		if _, dup := seenFields[f.Field]; dup {
+			continue
+		}
+		seenFields[f.Field] = struct{}{}
+		fieldNames = append(fieldNames, f.Field)
+	}
+	rows, err := database(ctx, s.Pool).Query(ctx, facetSnapshotReadSQL,
+		org, ids, facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost), q.Records.Modality, fieldNames)
 	if err != nil {
-		return content.FacetCounts{}, false, 0, err
+		return snapshotFacetResult{}, err
 	}
 	snapshots := []facetSnapshot{}
 	var asOf *time.Time
@@ -401,7 +472,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		var durationMS int64
 		if err = rows.Scan(&id, &archived, &generation, &data, &taken, &old, &durationMS); err != nil {
 			rows.Close()
-			return content.FacetCounts{}, false, 0, err
+			return snapshotFacetResult{}, err
 		}
 		// An archived Corpus counts nothing, as in a live count.
 		if archived {
@@ -416,7 +487,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		var snap facetSnapshot
 		if err = json.Unmarshal(data, &snap.Fields); err != nil {
 			rows.Close()
-			return content.FacetCounts{}, false, 0, err
+			return snapshotFacetResult{}, err
 		}
 		if *old {
 			refresh = append(refresh, id)
@@ -428,7 +499,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
-		return content.FacetCounts{}, false, 0, err
+		return snapshotFacetResult{}, err
 	}
 	stale := []snapshotTarget{}
 	for _, id := range refresh {
@@ -440,38 +511,67 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		s.refreshLater(ctx, org, stale)
 	}
 	if !usable {
-		return content.FacetCounts{}, false, totalDurationMS, nil
+		return snapshotFacetResult{durationMS: totalDurationMS}, nil
 	}
 	merged := make([][]rawBucket, len(q.Fields))
+	var missingIdx []int
+	anyApprox := false
 	for i, f := range q.Fields {
-		var ok bool
-		if merged[i], ok = mergeSnapshots(snapshots, f, days); !ok {
-			return content.FacetCounts{}, false, totalDurationMS, nil
+		buckets, ok, approx := mergeSnapshots(snapshots, f, days)
+		if !ok {
+			missingIdx = append(missingIdx, i)
+			continue
+		}
+		merged[i] = buckets
+		if approx {
+			anyApprox = true
 		}
 	}
+	if len(missingIdx) == len(q.Fields) {
+		return snapshotFacetResult{
+			usable:     true,
+			missingIdx: missingIdx,
+			durationMS: totalDurationMS,
+		}, nil
+	}
 	items, err := decodeFacets(q.Fields, merged)
-	return content.FacetCounts{Items: items, AsOf: asOf}, err == nil, totalDurationMS, err
+	if err != nil {
+		return snapshotFacetResult{}, err
+	}
+	return snapshotFacetResult{
+		usable:      true,
+		items:       items,
+		missingIdx:  missingIdx,
+		asOf:        asOf,
+		approximate: anyApprox,
+		durationMS:  totalDurationMS,
+	}, nil
 }
 
 // mergeSnapshots selects a field's buckets as the live aggregation does:
 // the most frequent first, ties by JSON text in byte order, and date periods
 // then in time order.
-func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRange) ([]rawBucket, bool) {
+//
+// The second return value reports whether the snapshots can answer the field;
+// the third reports whether the merged top-K is approximate (true only when
+// multiple non-empty snapshots include at least one bounded top-K snapshot and
+// Fagin/threshold bounds cannot mathematically certify exact top-K membership
+// and counts).
+func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRange) ([]rawBucket, bool, bool) {
 	// Days summed into periods or kept by a window are exact only when every
-	// day was kept. An incomplete snapshot kept its most frequent values in
-	// the order below, so its first f.Limit are the field's top values alone,
-	// and still across Corpora when no other snapshot holds any value of the
-	// field and it kept at least f.Limit: merging then adds nothing. Values
-	// of two snapshots merge exactly only when both kept every value.
+	// day was kept. An incomplete non-datetime snapshot kept its most frequent
+	// values in descending (count, value) order; across multiple Corpora it
+	// must have kept at least f.Limit values (and at least one) to provide a
+	// valid tail floor.
 	incomplete, valued := false, 0
 	for _, snap := range snapshots {
 		field, ok := snap.Fields[f.Field]
 		if !ok || field.Type != f.Type {
-			return nil, false
+			return nil, false, false
 		}
 		if !field.Complete {
-			if f.Type == "datetime" || len(snapshots) > 1 && len(field.Buckets) < f.Limit {
-				return nil, false
+			if f.Type == "datetime" || (len(snapshots) > 1 && (len(field.Buckets) < f.Limit || len(field.Buckets) == 0)) {
+				return nil, false, false
 			}
 			incomplete = true
 		}
@@ -480,7 +580,7 @@ func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRan
 		}
 	}
 	if incomplete && valued > 1 {
-		return nil, false
+		return mergeSnapshotsBounded(snapshots, f)
 	}
 	counts := map[string]int64{}
 	for _, snap := range snapshots {
@@ -489,7 +589,7 @@ func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRan
 			if f.Type == "datetime" {
 				key, ok := period(b.Value, f.Interval, days)
 				if !ok {
-					return nil, false
+					return nil, false, false
 				}
 				if key == "" {
 					continue
@@ -516,7 +616,100 @@ func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRan
 	if f.Type == "datetime" {
 		sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].Value, out[j].Value) < 0 })
 	}
-	return out, true
+	return out, true, false
+}
+
+// mergeSnapshotsBounded merges a non-datetime field across multiple non-empty
+// snapshots when at least one snapshot is bounded (!Complete). Each bounded
+// snapshot i has a strict upper bound tailFloor[i] on any value it omitted (its
+// minimum kept bucket count). Using Fagin/threshold bounds:
+//   - LB(v) = sum of known counts for v across all snapshots;
+//   - UB(v) = LB(v) + sum_{i where v not in snap[i]} tailFloor[i];
+//   - unseenUB = sum_i tailFloor[i].
+//
+// The merged top-K is certified exact (approx=false) only when every returned
+// item has UB(v) == LB(v) (exact count) AND, when filling all f.Limit slots,
+// the last returned item's exact count is strictly greater than both unseenUB
+// and UB(u) for every seen candidate u outside the top-K. Otherwise it still
+// returns the merged top-K with approx=true rather than falling back to a slow
+// live scan.
+func mergeSnapshotsBounded(snapshots []facetSnapshot, f content.FacetField) ([]rawBucket, bool, bool) {
+	tailFloors := make([]int64, len(snapshots))
+	var totalTailFloor int64
+	for i, snap := range snapshots {
+		field := snap.Fields[f.Field]
+		if field.Complete || len(field.Buckets) == 0 {
+			continue
+		}
+		floor := field.Buckets[len(field.Buckets)-1].Count
+		for _, b := range field.Buckets[:len(field.Buckets)-1] {
+			if b.Count < floor {
+				floor = b.Count
+			}
+		}
+		tailFloors[i] = floor
+		totalTailFloor += floor
+	}
+	type boundedCount struct {
+		count       int64
+		presentTail int64
+	}
+	merged := make(map[string]boundedCount)
+	for i, snap := range snapshots {
+		field := snap.Fields[f.Field]
+		floor := tailFloors[i]
+		for _, b := range field.Buckets {
+			key := string(b.Value)
+			entry := merged[key]
+			entry.count += b.Count
+			entry.presentTail += floor
+			merged[key] = entry
+		}
+	}
+	type mergedCandidate struct {
+		rawBucket
+		missingTail int64
+	}
+	candidates := make([]mergedCandidate, 0, len(merged))
+	for key, entry := range merged {
+		candidates = append(candidates, mergedCandidate{
+			rawBucket:   rawBucket{Value: json.RawMessage(key), Count: entry.count},
+			missingTail: max(totalTailFloor-entry.presentTail, 0),
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Count != candidates[j].Count {
+			return candidates[i].Count > candidates[j].Count
+		}
+		return bytes.Compare(candidates[i].Value, candidates[j].Value) < 0
+	})
+	limit := max(f.Limit, 0)
+	n := min(len(candidates), limit)
+	exact := len(candidates) >= limit || totalTailFloor == 0
+	if exact {
+		for i := range n {
+			if candidates[i].missingTail > 0 {
+				exact = false
+				break
+			}
+		}
+	}
+	if exact && n > 0 && n == limit {
+		maxOutsideUB := totalTailFloor
+		for i := n; i < len(candidates); i++ {
+			if ub := candidates[i].Count + candidates[i].missingTail; ub > maxOutsideUB {
+				maxOutsideUB = ub
+			}
+		}
+		if candidates[n-1].Count <= maxOutsideUB {
+			exact = false
+		}
+	}
+	out := make([]rawBucket, n)
+	for i := range n {
+		out[i] = candidates[i].rawBucket
+	}
+	return out, true, !exact
 }
 
 // period is the JSON text of the interval a day bucket falls in, or "" when
@@ -1003,5 +1196,5 @@ func (s RecordStore) countFacetSample(ctx context.Context, org string, q content
 		}
 	}
 	items, err := decodeFacets(q.Fields, counted)
-	return content.FacetCounts{Items: items, SampleFraction: fraction}, err
+	return content.FacetCounts{Items: items, Approximate: true, SampleFraction: fraction}, err
 }

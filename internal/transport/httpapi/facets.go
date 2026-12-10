@@ -1043,7 +1043,7 @@ func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.S
 		AsOf           *time.Time                   `json:"as_of,omitempty"`
 		Approximate    bool                         `json:"approximate,omitempty"`
 		SampleFraction float64                      `json:"sample_fraction,omitempty"`
-	}{counts.Items, exclusionsToTransport(excluded), counts.AsOf, counts.SampleFraction > 0, counts.SampleFraction})
+	}{counts.Items, exclusionsToTransport(excluded), counts.AsOf, counts.Approximate || counts.SampleFraction > 0, counts.SampleFraction})
 }
 
 func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.FacetQuery, routes map[string]content.CatalogCorpus) (content.FacetQuery, []corpus.CorpusExclusion, error) {

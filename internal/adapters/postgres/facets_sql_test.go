@@ -2,9 +2,11 @@ package postgres
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"regexp"
 	"slices"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -140,7 +143,525 @@ func TestFacetSQLPlaceholderBindings(t *testing.T) {
 			}
 		}
 	}
+	assertAllPlaceholdersBound(t, "facetSnapshotReadSQL", facetSnapshotReadSQL, []any{
+		"org_a",
+		[]string{"corpus_a", "corpus_b"},
+		facetSnapshotMinAge.Seconds(),
+		float64(facetSnapshotCost),
+		"",
+		[]string{"metadata.language", "metadata.subjects"},
+	})
 }
+
+// Owns request-path orchestration of CountFacetsFast across field-scoped JSONB
+// snapshot reads, multi-corpus Fagin/threshold merging, per-field fallback
+// without discarding resolved fields, and non-spurious refresh when a requested
+// field is absent from an existing snapshot.
+func TestCountFacetsFastSnapshotPerFieldAndFieldScopedRead(t *testing.T) {
+	t.Parallel()
+	const (
+		oidBool        = 16
+		oidInt8        = 20
+		oidInt4        = 23
+		oidText        = 25
+		oidFloat8      = 701
+		oidBoolArray   = 1000
+		oidInt4Array   = 1007
+		oidTextArray   = 1009
+		oidTimestamptz = 1184
+		oidJSONB       = 3802
+	)
+	type snapRow struct {
+		corpusID   string
+		archived   bool
+		generation string
+		data       []byte // nil represents SQL NULL
+		takenAt    time.Time
+		old        bool
+		durationMS int64
+	}
+	type tracedQuery struct {
+		sql  string
+		args []any
+	}
+	type wireState struct {
+		mu           sync.Mutex
+		snapRows     []snapRow
+		fallbackRows [][][]byte
+		queries      []tracedQuery
+		refreshCalls int
+	}
+	encodeCell := func(oid uint32, text []byte, format int16) []byte {
+		if text == nil || format == 0 {
+			return text
+		}
+		switch oid {
+		case oidBool:
+			if string(text) == "t" {
+				return []byte{1}
+			}
+			return []byte{0}
+		case oidInt4:
+			v, _ := strconv.ParseInt(string(text), 10, 32)
+			var buf [4]byte
+			binary.BigEndian.PutUint32(buf[:], uint32(int32(v)))
+			return buf[:]
+		case oidInt8:
+			v, _ := strconv.ParseInt(string(text), 10, 64)
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], uint64(v))
+			return buf[:]
+		case oidTimestamptz:
+			ts, _ := time.Parse(time.RFC3339Nano, string(text))
+			micros := ts.UTC().Sub(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).Microseconds()
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], uint64(micros))
+			return buf[:]
+		case oidJSONB:
+			return append([]byte{1}, text...)
+		default:
+			return text
+		}
+	}
+	newPool := func(st *wireState) *pgxpool.Pool {
+		t.Helper()
+		paramOIDsFor := func(sql string) []uint32 {
+			switch {
+			case strings.Contains(sql, "CROSS JOIN LATERAL"):
+				return []uint32{oidText, oidTextArray, oidFloat8, oidFloat8, oidText, oidTextArray}
+			case strings.Contains(sql, "INSERT INTO facet_snapshots"):
+				return []uint32{oidText, oidText, oidText, oidFloat8, oidFloat8, oidFloat8}
+			case strings.Contains(sql, "facet_legacy_retirement"):
+				return []uint32{oidText, oidTextArray, oidTextArray}
+			case strings.Contains(sql, "FROM pg_index"):
+				return nil
+			case strings.Contains(sql, "NOT filter_indexed"):
+				return []uint32{oidText, oidTextArray, oidTextArray}
+			default:
+				maxIdx := 0
+				for _, m := range sqlPlaceholderPattern.FindAllStringSubmatch(sql, -1) {
+					if idx, err := strconv.Atoi(m[1]); err == nil && idx > maxIdx {
+						maxIdx = idx
+					}
+				}
+				oids := make([]uint32, maxIdx)
+				for i := range oids {
+					oids[i] = oidText
+				}
+				for i := 1; i <= maxIdx; i++ {
+					p := "$" + strconv.Itoa(i)
+					switch {
+					case strings.Contains(sql, p+"::text[]"):
+						oids[i-1] = oidTextArray
+					case strings.Contains(sql, p+"::bool[]"):
+						oids[i-1] = oidBoolArray
+					case strings.Contains(sql, p+"::int[]") || strings.Contains(sql, p+"::int4[]"):
+						oids[i-1] = oidInt4Array
+					case strings.Contains(sql, "LIMIT "+p) || strings.Contains(sql, p+"::int"):
+						oids[i-1] = oidInt4
+					case strings.Contains(sql, p+"::float8"):
+						oids[i-1] = oidFloat8
+					}
+				}
+				return oids
+			}
+		}
+		fieldsFor := func(sql string) []pgproto3.FieldDescription {
+			col := func(name string, oid uint32) pgproto3.FieldDescription {
+				return pgproto3.FieldDescription{Name: []byte(name), DataTypeOID: oid}
+			}
+			switch {
+			case strings.Contains(sql, "CROSS JOIN LATERAL"):
+				return []pgproto3.FieldDescription{
+					col("id", oidText),
+					col("archived", oidBool),
+					col("generation_id", oidText),
+					col("fields", oidJSONB),
+					col("taken_at", oidTimestamptz),
+					col("old", oidBool),
+					col("duration_ms", oidInt8),
+				}
+			case strings.Contains(sql, "facet_legacy_retirement"):
+				return []pgproto3.FieldDescription{col("ready", oidBool), col("retired", oidBool)}
+			case strings.Contains(sql, "FROM pg_index"):
+				return []pgproto3.FieldDescription{col("idx1", oidBool), col("idx2", oidBool)}
+			case strings.Contains(sql, "NOT filter_indexed"):
+				return []pgproto3.FieldDescription{col("ok", oidBool)}
+			default:
+				return []pgproto3.FieldDescription{col("idx", oidInt4), col("value", oidJSONB), col("count", oidInt8)}
+			}
+		}
+		serveConn := func(server net.Conn) {
+			defer server.Close()
+			b := pgproto3.NewBackend(server, server)
+			startup, err := b.ReceiveStartupMessage()
+			if err != nil {
+				return
+			}
+			if _, ok := startup.(*pgproto3.SSLRequest); ok {
+				if _, err = server.Write([]byte{'N'}); err != nil {
+					return
+				}
+				if _, err = b.ReceiveStartupMessage(); err != nil {
+					return
+				}
+			}
+			for _, m := range []pgproto3.BackendMessage{
+				&pgproto3.AuthenticationOk{},
+				&pgproto3.ParameterStatus{Name: "server_version", Value: "17.12"},
+				&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"},
+				&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"},
+				&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}},
+				&pgproto3.ReadyForQuery{TxStatus: 'I'},
+			} {
+				b.Send(m)
+			}
+			if err = b.Flush(); err != nil {
+				return
+			}
+			stmts := map[string]string{}
+			var boundSQL string
+			var boundResultFormats []int16
+			txStatus := byte('I')
+			for {
+				msg, err := b.Receive()
+				if err != nil {
+					return
+				}
+				switch m := msg.(type) {
+				case *pgproto3.Terminate:
+					return
+				case *pgproto3.Query:
+					for _, part := range strings.Split(m.String, ";") {
+						stmt := strings.TrimSpace(part)
+						if stmt == "" {
+							continue
+						}
+						upper := strings.ToUpper(stmt)
+						switch {
+						case strings.HasPrefix(upper, "BEGIN"):
+							txStatus = 'T'
+							b.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+						case strings.HasPrefix(upper, "ROLLBACK"):
+							txStatus = 'I'
+							b.Send(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")})
+						case strings.HasPrefix(upper, "SET "):
+							b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SET")})
+						default:
+							b.Send(&pgproto3.CommandComplete{CommandTag: []byte("OK")})
+						}
+					}
+					b.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+					if err = b.Flush(); err != nil {
+						return
+					}
+				case *pgproto3.Parse:
+					stmts[m.Name] = m.Query
+					b.Send(&pgproto3.ParseComplete{})
+				case *pgproto3.Describe:
+					sql := stmts[m.Name]
+					b.Send(&pgproto3.ParameterDescription{ParameterOIDs: paramOIDsFor(sql)})
+					if cols := fieldsFor(sql); len(cols) > 0 {
+						b.Send(&pgproto3.RowDescription{Fields: cols})
+					} else {
+						b.Send(&pgproto3.NoData{})
+					}
+				case *pgproto3.Bind:
+					boundSQL = stmts[m.PreparedStatement]
+					boundResultFormats = append([]int16(nil), m.ResultFormatCodes...)
+					b.Send(&pgproto3.BindComplete{})
+				case *pgproto3.Execute:
+					cols := fieldsFor(boundSQL)
+					var rows [][][]byte
+					switch {
+					case strings.Contains(boundSQL, "CROSS JOIN LATERAL"):
+						st.mu.Lock()
+						for _, r := range st.snapRows {
+							arch := []byte("f")
+							if r.archived {
+								arch = []byte("t")
+							}
+							old := []byte("f")
+							if r.old {
+								old = []byte("t")
+							}
+							rows = append(rows, [][]byte{
+								[]byte(r.corpusID),
+								arch,
+								[]byte(r.generation),
+								r.data,
+								[]byte(r.takenAt.UTC().Format(time.RFC3339Nano)),
+								old,
+								[]byte(strconv.FormatInt(r.durationMS, 10)),
+							})
+						}
+						st.mu.Unlock()
+					case strings.Contains(boundSQL, "INSERT INTO facet_snapshots"):
+						st.mu.Lock()
+						st.refreshCalls++
+						st.mu.Unlock()
+					case strings.Contains(boundSQL, "facet_legacy_retirement"):
+						// compact ready=false, legacy retired=true -> projection_metadata fallback
+						rows = [][][]byte{{[]byte("f"), []byte("t")}}
+					case strings.Contains(boundSQL, "FROM pg_index"):
+						rows = [][][]byte{{[]byte("f"), []byte("f")}}
+					case strings.Contains(boundSQL, "NOT filter_indexed"):
+						rows = [][][]byte{{[]byte("t")}}
+					default:
+						st.mu.Lock()
+						rows = append(rows, st.fallbackRows...)
+						st.mu.Unlock()
+					}
+					for _, row := range rows {
+						encoded := make([][]byte, len(row))
+						for i, cell := range row {
+							fmtCode := int16(0)
+							if len(boundResultFormats) == 1 {
+								fmtCode = boundResultFormats[0]
+							} else if i < len(boundResultFormats) {
+								fmtCode = boundResultFormats[i]
+							}
+							encoded[i] = encodeCell(cols[i].DataTypeOID, cell, fmtCode)
+						}
+						b.Send(&pgproto3.DataRow{Values: encoded})
+					}
+					b.Send(&pgproto3.CommandComplete{CommandTag: []byte(fmt.Sprintf("SELECT %d", len(rows)))})
+				case *pgproto3.Sync:
+					b.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+					if err = b.Flush(); err != nil {
+						return
+					}
+				}
+			}
+		}
+		cfg, err := pgxpool.ParseConfig("postgres://user@127.0.0.1:5432/test?sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.MaxConns = 1
+		cfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+		cfg.ConnConfig.Tracer = &queryArgsTracer{onQuery: func(sql string, args []any) {
+			st.mu.Lock()
+			st.queries = append(st.queries, tracedQuery{sql: sql, args: append([]any(nil), args...)})
+			st.mu.Unlock()
+		}}
+		cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go serveConn(server)
+			return client, nil
+		}
+		pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+
+	mustJSON := func(m map[string]snapshotField) []byte {
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	t1 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 6, 1, 10, 5, 0, 0, time.UTC)
+	routes := []content.CatalogFilterRoute{
+		{CorpusID: "ca", GenerationID: "g1"},
+		{CorpusID: "cb", GenerationID: "g2"},
+	}
+
+	t.Run("field-scoped read and per-field fallback preserve snapshot fields and as_of", func(t *testing.T) {
+		st := &wireState{
+			snapRows: []snapRow{
+				{
+					corpusID:   "ca",
+					generation: "g1",
+					data: mustJSON(map[string]snapshotField{
+						"metadata.language":     {Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("en", 40)}},
+						"metadata.published_at": {Type: "datetime", Complete: false, Buckets: []rawBucket{mergeBucket("2026-01-01T00:00:00Z", 40)}},
+						"metadata.country":      {Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("US", 30)}},
+					}),
+					takenAt:    t1,
+					durationMS: 50,
+				},
+				{
+					corpusID:   "cb",
+					generation: "g2",
+					data: mustJSON(map[string]snapshotField{
+						"metadata.language":     {Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("en", 10), mergeBucket("fr", 5)}},
+						"metadata.published_at": {Type: "datetime", Complete: true, Buckets: []rawBucket{mergeBucket("2026-01-01T00:00:00Z", 15)}},
+						"metadata.country":      {Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("FR", 15)}},
+					}),
+					takenAt:    t2,
+					durationMS: 30,
+				},
+			},
+			// Fallback returns ONLY index 0 (metadata.published_at).
+			fallbackRows: [][][]byte{
+				{[]byte("0"), []byte(`"2026-01-01T00:00:00Z"`), []byte("55")},
+			},
+		}
+		store := RecordStore{Pool: newPool(st)}
+		q := content.FacetQuery{
+			Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes},
+			Fields: []content.FacetField{
+				{Field: "metadata.language", Type: "string", Limit: 10},
+				{Field: "metadata.published_at", Type: "datetime", Interval: "month", Limit: 10},
+				{Field: "metadata.country", Type: "string", Limit: 10},
+			},
+		}
+		got, err := store.CountFacetsFast(context.Background(), "org_a", q)
+		if err != nil {
+			t.Fatalf("CountFacetsFast: %v", err)
+		}
+		if got.AsOf == nil || !got.AsOf.Equal(t1) || got.Approximate || got.SampleFraction != 0 {
+			t.Fatalf("markers = (asOf=%v approx=%t sample=%v), want asOf=%v exact", got.AsOf, got.Approximate, got.SampleFraction, t1)
+		}
+		want := []content.Facet{
+			{Field: "metadata.language", Buckets: []content.FacetBucket{{Value: "en", Count: 50}, {Value: "fr", Count: 5}}},
+			{Field: "metadata.published_at", Buckets: []content.FacetBucket{{Value: "2026-01-01T00:00:00Z", Count: 55}}},
+			{Field: "metadata.country", Buckets: []content.FacetBucket{{Value: "US", Count: 30}, {Value: "FR", Count: 15}}},
+		}
+		if !reflect.DeepEqual(got.Items, want) {
+			t.Fatalf("items = %#v, want %#v", got.Items, want)
+		}
+		// Verify $6 passed the requested fields to facetSnapshotReadSQL and the
+		// fallback query only queried metadata.published_at (not language or country).
+		st.mu.Lock()
+		queries := append([]tracedQuery(nil), st.queries...)
+		st.mu.Unlock()
+		if len(queries) < 2 {
+			t.Fatalf("expected snapshot + fallback queries, got %d", len(queries))
+		}
+		wantFieldArg := []string{"metadata.language", "metadata.published_at", "metadata.country"}
+		if len(queries[0].args) != 6 || !reflect.DeepEqual(queries[0].args[5], wantFieldArg) {
+			t.Fatalf("snapshot read $6 = %#v, want %#v", queries[0].args, wantFieldArg)
+		}
+		sawFallback := false
+		for _, tq := range queries[1:] {
+			if strings.Contains(tq.sql, "projection_metadata") {
+				sawFallback = true
+				for _, arg := range tq.args {
+					if s, ok := arg.(string); ok && (s == "metadata.language" || s == "metadata.country") {
+						t.Fatalf("fallback query re-scanned snapshot-resolved field %q: args=%#v", s, tq.args)
+					}
+				}
+			}
+		}
+		if !sawFallback {
+			t.Fatalf("expected projection_metadata fallback query for metadata.published_at")
+		}
+	})
+
+	t.Run("multi-corpus incomplete Fagin merge answers in 1 RTT without fallback", func(t *testing.T) {
+		full := topBuckets(facetSnapshotValues)
+		st := &wireState{
+			snapRows: []snapRow{
+				{
+					corpusID:   "ca",
+					generation: "g1",
+					data: mustJSON(map[string]snapshotField{
+						"metadata.subjects": {Type: "string", Complete: false, Buckets: full},
+					}),
+					takenAt:    t1,
+					durationMS: 5000,
+				},
+				{
+					corpusID:   "cb",
+					generation: "g2",
+					data: mustJSON(map[string]snapshotField{
+						"metadata.subjects": {Type: "string", Complete: true, Buckets: []rawBucket{mergeBucket("omitted", 5000)}},
+					}),
+					takenAt:    t2,
+					durationMS: 100,
+				},
+			},
+		}
+		store := RecordStore{Pool: newPool(st)}
+		q := content.FacetQuery{
+			Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes},
+			Fields:  []content.FacetField{{Field: "metadata.subjects", Type: "string", Limit: 5}},
+		}
+		got, err := store.CountFacetsFast(context.Background(), "org_a", q)
+		if err != nil {
+			t.Fatalf("CountFacetsFast: %v", err)
+		}
+		if got.AsOf == nil || !got.AsOf.Equal(t1) || !got.Approximate || got.SampleFraction != 0 {
+			t.Fatalf("markers = (asOf=%v approx=%t sample=%v), want asOf=%v approx=true sample=0", got.AsOf, got.Approximate, got.SampleFraction, t1)
+		}
+		if len(got.Items) != 1 || len(got.Items[0].Buckets) != 5 || got.Items[0].Buckets[0] != (content.FacetBucket{Value: "omitted", Count: 5000}) {
+			t.Fatalf("items = %#v", got.Items)
+		}
+		st.mu.Lock()
+		nQueries := len(st.queries)
+		st.mu.Unlock()
+		if nQueries != 1 {
+			t.Fatalf("expected 1 SQL query (zero fallback), ran %d", nQueries)
+		}
+	})
+
+	t.Run("absent requested field returns empty object and triggers no refresh", func(t *testing.T) {
+		st := &wireState{
+			snapRows: []snapRow{
+				{
+					corpusID:   "ca",
+					generation: "g1",
+					data:       []byte(`{}`),
+					takenAt:    t1,
+					durationMS: 10,
+				},
+				{
+					corpusID:   "cb",
+					generation: "g2",
+					data:       []byte(`{}`),
+					takenAt:    t2,
+					durationMS: 10,
+				},
+			},
+			fallbackRows: [][][]byte{
+				{[]byte("0"), []byte(`"custom_val"`), []byte("7")},
+			},
+		}
+		store := RecordStore{Pool: newPool(st)}
+		q := content.FacetQuery{
+			Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes},
+			Fields:  []content.FacetField{{Field: "custom_unstored", Type: "string", Limit: 10}},
+			Declared: map[string][]content.FacetField{
+				"ca": {{Field: "metadata.language", Type: "string"}},
+				"cb": {{Field: "metadata.language", Type: "string"}},
+			},
+		}
+		got, err := store.CountFacetsFast(context.Background(), "org_a", q)
+		if err != nil {
+			t.Fatalf("CountFacetsFast: %v", err)
+		}
+		if got.AsOf != nil || got.Approximate || len(got.Items) != 1 || !reflect.DeepEqual(got.Items[0].Buckets, []content.FacetBucket{{Value: "custom_val", Count: 7}}) {
+			t.Fatalf("got = %#v, want live fallback without as_of", got)
+		}
+		st.mu.Lock()
+		refreshes := st.refreshCalls
+		st.mu.Unlock()
+		if refreshes != 0 {
+			t.Fatalf("spurious refresh triggered (%d calls) for absent field on existing snapshot", refreshes)
+		}
+	})
+}
+
+type queryArgsTracer struct {
+	onQuery func(sql string, args []any)
+}
+
+func (t *queryArgsTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if t.onQuery != nil {
+		t.onQuery(d.SQL, d.Args)
+	}
+	return ctx
+}
+
+func (*queryArgsTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 type facetSQLTracer struct {
 	mu   sync.Mutex
