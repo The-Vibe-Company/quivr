@@ -2,13 +2,16 @@
 import csv
 import io
 import importlib.util
+import itertools
 import json
 import pathlib
+import re
 import shutil
 import signal
 import sys
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 import types
 from unittest import mock
@@ -20,6 +23,80 @@ def articles():
     return [news.Article(str(i), 'Le port ouvre une liaison',
                          f'Un ferry transporte {i + 10} voyageurs vers une île.',
                          f'2026-{1 + i % 2:02d}-02', 'transport') for i in range(8)]
+
+
+def grouping_articles():
+    def article(i, text, updated='2026-01-02T00:00:00+00:00', story=''):
+        return news.Article(str(i), f'Title {i}', text, updated[:10],
+                            published_at=updated, updated_at=updated, story_id=story)
+    return [
+        article(0, 'alpha beta gamma delta epsilon zeta eta theta'),
+        article(1, 'alpha beta gamma delta epsilon zeta eta theta', '2026-01-02T01:00:00+00:00'),
+        article(2, 'alpha beta gamma delta epsilon zeta eta theta iota', '2026-01-02T02:00:00+00:00'),
+        article(3, 'kappa lambda mu nu xi omicron pi rho'),
+        article(4, 'short text'),
+        article(5, 'short text', '2026-01-02T01:00:00+00:00'),
+        article(6, ''),
+        article(7, '', '2026-01-02T01:00:00+00:00'),
+        article(8, 'Café déjà vu à Paris'),
+        article(9, 'Café déjà vu à Paris', '2026-01-02T01:00:00+00:00'),
+        article(10, 'alpha beta gamma delta epsilon zeta eta theta', '2026-01-09T00:00:00+00:00'),
+        article(11, 'story text one two three four five six seven', story='s1'),
+        article(12, 'different story text eight nine ten eleven twelve', '2026-01-03T00:00:00+00:00', story='s1'),
+        article(13, 'alpha beta gamma delta epsilon zeta eta theta mu', '2026-01-02T02:00:00+00:00'),
+        article(14, 'alpha beta gamma delta epsilon zeta eta theta', '2026-01-02T00:30:00+00:00', story='s2'),
+    ]
+
+
+def reference_groups(articles, cfg):
+    parents = list(range(len(articles)))
+
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    def join(i, j):
+        parents[root(i)] = root(j)
+
+    stories, shingles, dates = {}, [], []
+    for i, article in enumerate(articles):
+        if cfg['group_versions'] and article.story_id:
+            if article.story_id in stories:
+                join(i, stories[article.story_id])
+            stories[article.story_id] = i
+        tokens = news.normalize(article.text).split()
+        grams = {tuple(tokens[j:j + 5]) for j in range(max(1, len(tokens) - 4))}
+        date = news.timestamp(article.updated_at)
+        if cfg['near_duplicate_threshold']:
+            for j in range(i):
+                if (abs((date - dates[j]).total_seconds()) <= cfg['near_duplicate_window_hours'] * 3600
+                        and len(grams & shingles[j]) / len(grams | shingles[j]) >= cfg['near_duplicate_threshold']):
+                    join(i, j)
+        shingles.append(grams)
+        dates.append(date)
+    groups = {}
+    for i, article in enumerate(articles):
+        groups.setdefault(root(i), []).append(article)
+    output = set()
+    for group in groups.values():
+        newest = lambda a: (a.updated_at, a.id)
+        key = newest if cfg['representative'] == 'latest' else lambda a: (len(a.text), *newest(a))
+        chosen = max(group, key=key)
+        previous = sorted((a for a in group if a.id != chosen.id and a.updated_at <= chosen.updated_at), key=newest)
+        previous = previous[-cfg['max_previous_versions']:] if cfg['max_previous_versions'] else []
+        output.add((frozenset(a.id for a in group), chosen.id,
+                    tuple(a.id for a in previous), max(a.updated_at for a in group)))
+    return output
+
+
+def selected_groups(selected):
+    output = set()
+    for article in selected:
+        previous = tuple(v['id'] for v in article.previous_versions)
+        output.add((frozenset([article.id, *previous]), article.id, previous, article.latest_story_update))
+    return output
 
 
 def unavailable_scorer(qrels, rankings):
@@ -290,6 +367,62 @@ def providers():
             self.assertEqual(len(news.read_articles(directory)), 5)  # options are opt-in
             with self.assertRaises(news.BuildError):
                 news.read_articles(directory, {'filter': {'field': 'source', 'values': ['wire']}})
+
+    def test_near_duplicate_grouping_matches_reference_across_thresholds_and_windows(self):
+        corpus = grouping_articles()
+        defaults = {'filter': None, 'group_versions': False, 'near_duplicate_threshold': 0,
+                    'near_duplicate_window_hours': 48, 'representative': 'latest',
+                    'max_previous_versions': 10}
+        for threshold, window, versions, representative in itertools.product(
+                [0, .5, .75, .9, 1], [1, 48], [False, True], ['latest', 'complete']):
+            with self.subTest(threshold=threshold, window=window, versions=versions,
+                              representative=representative):
+                cfg = {**defaults, 'near_duplicate_threshold': threshold,
+                       'near_duplicate_window_hours': window, 'group_versions': versions,
+                       'representative': representative}
+                self.assertEqual(selected_groups(news.group_articles(corpus, cfg)),
+                                 reference_groups(corpus, cfg))
+
+    def test_zero_threshold_skips_tokenization_and_shingling(self):
+        corpus = grouping_articles()
+        cfg = {'filter': None, 'group_versions': True, 'near_duplicate_threshold': 0,
+               'near_duplicate_window_hours': 48, 'representative': 'latest',
+               'max_previous_versions': 10}
+        expected = reference_groups(corpus, cfg)
+        with mock.patch.object(news, 'normalize', side_effect=AssertionError('tokenized')):
+            selected = news.group_articles(corpus, cfg)
+        self.assertEqual(selected_groups(selected), expected)
+
+    def test_normalize_and_timestamp_preserve_reference_semantics(self):
+        def reference(value):
+            return ' '.join(re.findall(r'\w+', unicodedata.normalize('NFKC', value).casefold()))
+        for value in ['Plain ASCII text 123', 'Café déjà vu', 'Ｆｕｌｌｗｉｄｔｈ ＡＢＣ',
+                      'Straße İstanbul', '', 'A—B', 'A\u0301']:
+            with self.subTest(value=value):
+                self.assertEqual(news.normalize(value), reference(value))
+        for value, expected in [
+                ('2026-01-02', '2026-01-02T00:00:00+00:00'),
+                ('2026-01-02T03:04:05Z', '2026-01-02T03:04:05+00:00'),
+                ('2026-01-02t03:04:05z', '2026-01-02T03:04:05+00:00'),
+                ('2026-01-02T03:04:05.123456Z', '2026-01-02T03:04:05.123456+00:00'),
+                ('2026-02-01T00:30:00+02:00', '2026-01-31T22:30:00+00:00')]:
+            with self.subTest(value=value):
+                self.assertEqual(news.timestamp(value).isoformat(), expected)
+        for value in [None, '', '2026-01-02T00:30:00', '2026-01-02 00:00:00', '02-01-2026']:
+            with self.subTest(value=value), self.assertRaises(news.BuildError):
+                news.timestamp(value)
+
+    def test_filter_values_are_set_matched_without_breaking_non_string_rows(self):
+        rows = [
+            {'id': 'wire', 'title': 'Port', 'text': 'A ferry.', 'published_at': '2026-01-02', 'credit': 'wire'},
+            {'id': 'print', 'title': 'Port', 'text': 'A ferry.', 'published_at': '2026-01-02', 'credit': 'print'},
+            {'id': 'other', 'title': 'Port', 'text': 'A ferry.', 'published_at': '2026-01-02', 'credit': 'blog'},
+            {'id': 'list', 'title': 'Port', 'text': 'A ferry.', 'published_at': '2026-01-02', 'credit': ['wire']}]
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, 'articles.json').write_text(json.dumps(rows))
+            selected = news.read_articles(directory, {'filter': {'field': 'credit',
+                                                                 'values': ['wire', 'print']}})
+        self.assertEqual({a.id for a in selected}, {'wire', 'print'})
 
 
 @unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen'), 'needs age tools')

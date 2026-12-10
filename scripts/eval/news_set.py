@@ -203,9 +203,16 @@ class Storage(Protocol):
         """Remove only the caller's unique, aborted publication objects."""
 
 
+_WORD_RE = re.compile(r'\w+')
+_TIMESTAMP_RE = re.compile(
+    r'\d{4}-\d{2}-\d{2}(?:[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2}))?')
+
+
 def normalize(text):
-    text = unicodedata.normalize('NFKC', text).casefold()
-    return ' '.join(re.findall(r'\w+', text))
+    if not isinstance(text, str) or not text.isascii():
+        text = unicodedata.normalize('NFKC', text)
+    text = text.casefold()
+    return ' '.join(_WORD_RE.findall(text))
 
 
 def words(text):
@@ -234,7 +241,7 @@ def article_options(value):
 
 
 def timestamp(value):
-    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2}))?', value):
+    if not isinstance(value, str) or not _TIMESTAMP_RE.fullmatch(value):
         raise BuildError('article timestamp must include a timezone, or be an ISO date')
     parsed = datetime.datetime.fromisoformat(value.replace('Z', '+00:00').replace('z', '+00:00'))
     return parsed.replace(tzinfo=datetime.timezone.utc) if parsed.tzinfo is None else parsed.astimezone(datetime.timezone.utc)
@@ -254,26 +261,38 @@ def group_articles(articles, cfg):
         return i
     def join(i, j):
         parents[root(i)] = root(j)
-    stories, inverted, shingles, dates = {}, collections.defaultdict(list), [], []
+    stories, dates = {}, []
     threshold = cfg['near_duplicate_threshold']
-    for i, article in enumerate(articles):
-        if cfg['group_versions'] and article.story_id:
-            if article.story_id in stories:
-                join(i, stories[article.story_id])
-            stories[article.story_id] = i
-        tokens = normalize(article.text).split()
-        grams = {tuple(tokens[j:j + 5]) for j in range(max(1, len(tokens) - 4))}
-        date = timestamp(article.updated_at)
-        if threshold:
-            possible = set(j for gram in grams for j in inverted[gram])
-            for j in possible:
-                if (abs((date - dates[j]).total_seconds()) <= cfg['near_duplicate_window_hours'] * 3600
-                        and len(grams & shingles[j]) / len(grams | shingles[j]) >= threshold):
+    if threshold:
+        inverted, shingle_lens = collections.defaultdict(list), []
+        for i, article in enumerate(articles):
+            if cfg['group_versions'] and article.story_id:
+                if article.story_id in stories:
+                    join(i, stories[article.story_id])
+                stories[article.story_id] = i
+            tokens = normalize(article.text).split()
+            grams = {tuple(tokens[j:j + 5]) for j in range(max(1, len(tokens) - 4))}
+            date, length = timestamp(article.updated_at), len(grams)
+            counts = collections.Counter()
+            for gram in grams:
+                counts.update(inverted[gram])
+            for j, overlap in counts.items():
+                other = shingle_lens[j]
+                if (root(i) != root(j)
+                        and min(length, other) / max(length, other) >= threshold
+                        and abs((date - dates[j]).total_seconds()) <= cfg['near_duplicate_window_hours'] * 3600
+                        and overlap / (length + other - overlap) >= threshold):
                     join(i, j)
             for gram in grams:
                 inverted[gram].append(i)
-        shingles.append(grams)
-        dates.append(date)
+            shingle_lens.append(length)
+            dates.append(date)
+    else:
+        for i, article in enumerate(articles):
+            if cfg['group_versions'] and article.story_id:
+                if article.story_id in stories:
+                    join(i, stories[article.story_id])
+                stories[article.story_id] = i
     groups = collections.defaultdict(list)
     for i, article in enumerate(articles):
         groups[root(i)].append(article)
@@ -295,6 +314,9 @@ def group_articles(articles, cfg):
 def read_articles(directory, options=None):
     """Private JSON/JSONL exports, with opt-in credit filtering and version grouping."""
     result, seen, cfg = [], set(), article_options({} if options is None else options)
+    selected = cfg['filter']
+    filter_field = selected['field'] if selected else None
+    filter_values = set(selected['values']) if selected else None
     try:
         for path in sorted(pathlib.Path(directory).rglob('*')):
             if path.suffix not in ('.json', '.jsonl') or not path.is_file():
@@ -305,8 +327,8 @@ def read_articles(directory, options=None):
                 rows = json.loads(path.read_text())
                 rows = rows if isinstance(rows, list) else [rows]
             for row in rows:
-                selected = cfg['filter']
-                if selected and row.get(selected['field']) not in selected['values']:
+                if filter_field and (not isinstance(row.get(filter_field), str)
+                                     or row[filter_field] not in filter_values):
                     continue
                 if any(not isinstance(row.get(k), str) or not row[k].strip()
                        for k in ('id', 'title', 'text', 'published_at')):
