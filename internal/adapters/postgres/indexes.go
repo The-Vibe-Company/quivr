@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -156,6 +157,136 @@ func ensureMetadataCatalogSync(ctx context.Context, conn *pgx.Conn) error {
 	return tx.Commit(ctx)
 }
 
+type indexInspection struct {
+	found   bool
+	valid   bool
+	matches bool
+}
+
+type indexInspectionSpec struct {
+	Ordinal        int      `json:"ord"`
+	Name           string   `json:"name"`
+	Table          string   `json:"table_name"`
+	Columns        []string `json:"columns"`
+	Include        []string `json:"include"`
+	Predicate      string   `json:"predicate"`
+	ExpressionKeys string   `json:"expression_keys"`
+	Unique         bool     `json:"is_unique"`
+}
+
+const inspectIndexesSQL = `WITH expected AS (
+ SELECT ord, name, table_name,
+  COALESCE(columns, '{}'::text[]) AS columns,
+  COALESCE(include, '{}'::text[]) AS include,
+  COALESCE(predicate, '') AS predicate,
+  COALESCE(expression_keys, '') AS expression_keys,
+  COALESCE(is_unique, false) AS is_unique
+ FROM jsonb_to_recordset($2::jsonb) AS e(
+  ord int, name text, table_name text, columns text[], include text[],
+  predicate text, expression_keys text, is_unique boolean)
+)
+SELECT e.ord, COALESCE(i.indisvalid, false), CASE
+ WHEN i.indexrelid IS NULL THEN false
+ ELSE COALESCE(
+  i.indrelid=to_regclass(e.table_name) AND am.amname='btree' AND i.indisunique=e.is_unique AND
+  CASE WHEN e.expression_keys<>'' THEN pg_get_indexdef(c.oid)=format('CREATE INDEX %I ON %I.%I USING btree (%s)%s%s',
+   c.relname, ns.nspname, tab.relname, e.expression_keys,
+   CASE WHEN cardinality(e.include)>0 THEN ' INCLUDE (' ||
+    (SELECT string_agg(quote_ident(col), ', ' ORDER BY n) FROM unnest(e.include) WITH ORDINALITY AS included(col,n)) || ')' ELSE '' END,
+   CASE WHEN e.predicate='' THEN '' ELSE ' WHERE ' || e.predicate END)
+  ELSE i.indexprs IS NULL AND i.indnkeyatts=cardinality(e.columns)
+  AND NOT EXISTS(SELECT FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ordinal)
+                 JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
+                 JOIN pg_opclass opc ON opc.oid=i.indclass[k.ordinal::int-1]
+                 WHERE i.indcollation[k.ordinal::int-1]<>a.attcollation OR NOT opc.opcdefault)
+  AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ordinal)
+            JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
+            ORDER BY k.ordinal)=(e.columns || e.include)
+  AND COALESCE(pg_get_expr(i.indpred, i.indrelid), '')=e.predicate END, false)
+ END
+FROM pg_class c
+JOIN pg_namespace n ON n.oid=c.relnamespace
+JOIN expected e ON e.name=c.relname
+LEFT JOIN pg_index i ON i.indexrelid=c.oid
+LEFT JOIN pg_class tab ON tab.oid=i.indrelid
+LEFT JOIN pg_namespace ns ON ns.oid=tab.relnamespace
+LEFT JOIN pg_am am ON am.oid=c.relam
+WHERE c.relname = ANY($1) AND n.nspname = current_schema()`
+
+func buildIndexInspectionQueryArgs(defs []indexDefinition) ([]string, []byte, error) {
+	specs := make([]indexInspectionSpec, len(defs))
+	names := make([]string, 0, len(defs))
+	seen := make(map[string]struct{}, len(defs))
+	for i, def := range defs {
+		cols := def.Columns
+		if cols == nil {
+			cols = []string{}
+		}
+		inc := def.Include
+		if inc == nil {
+			inc = []string{}
+		}
+		specs[i] = indexInspectionSpec{
+			Ordinal:        i,
+			Name:           def.Name,
+			Table:          def.Table,
+			Columns:        cols,
+			Include:        inc,
+			Predicate:      def.Predicate,
+			ExpressionKeys: def.ExpressionKeys,
+			Unique:         def.Unique,
+		}
+		if _, ok := seen[def.Name]; !ok {
+			seen[def.Name] = struct{}{}
+			names = append(names, def.Name)
+		}
+	}
+	payload, err := json.Marshal(specs)
+	if err != nil {
+		return nil, nil, err
+	}
+	return names, payload, nil
+}
+
+func inspectIndexes(ctx context.Context, conn *pgx.Conn, defs []indexDefinition) ([]indexInspection, error) {
+	if len(defs) == 0 {
+		return nil, nil
+	}
+	names, payload, err := buildIndexInspectionQueryArgs(defs)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := conn.Query(ctx, inspectIndexesSQL, names, payload)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	results := make([]indexInspection, len(defs))
+	for rows.Next() {
+		var ord int
+		var valid, matches bool
+		if err := rows.Scan(&ord, &valid, &matches); err != nil {
+			return nil, err
+		}
+		if ord < 0 || ord >= len(results) {
+			return nil, fmt.Errorf("unexpected index inspection ordinal %d", ord)
+		}
+		results[ord] = indexInspection{found: true, valid: valid, matches: matches}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func inspectIndex(ctx context.Context, conn *pgx.Conn, index indexDefinition) (indexInspection, error) {
+	results, err := inspectIndexes(ctx, conn, []indexDefinition{index})
+	if err != nil {
+		return indexInspection{}, err
+	}
+	return results[0], nil
+}
+
 // EnsureIndexes runs resumable index work after schema migrations commit. Each
 // build preserves concurrent writes, reuses a matching valid index, and repairs
 // the invalid catalog entry PostgreSQL can leave after a canceled build.
@@ -193,45 +324,26 @@ func EnsureIndexes(ctx context.Context, pool *pgxpool.Pool) (err error) {
 	if err := ensureMetadataCatalogSync(ctx, conn); err != nil {
 		return err
 	}
-	inspect := func(index indexDefinition) (found, valid, matches bool, err error) {
-		err = conn.QueryRow(ctx, `SELECT COALESCE(i.indisvalid, false), COALESCE(
- i.indrelid=to_regclass($2) AND am.amname='btree' AND i.indisunique=$7 AND
- CASE WHEN $5<>'' THEN pg_get_indexdef(c.oid)=format('CREATE INDEX %I ON %I.%I USING btree (%s)%s%s',
-  c.relname, ns.nspname, tab.relname, $5,
-  CASE WHEN cardinality($6::text[])>0 THEN ' INCLUDE (' ||
-   (SELECT string_agg(quote_ident(col), ', ' ORDER BY n) FROM unnest($6::text[]) WITH ORDINALITY AS included(col,n)) || ')' ELSE '' END,
-  CASE WHEN $4='' THEN '' ELSE ' WHERE ' || $4 END)
- ELSE i.indexprs IS NULL AND i.indnkeyatts=cardinality($3::text[])
- AND NOT EXISTS(SELECT FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ordinal)
-                JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
-                JOIN pg_opclass opc ON opc.oid=i.indclass[k.ordinal::int-1]
-                WHERE i.indcollation[k.ordinal::int-1]<>a.attcollation OR NOT opc.opcdefault)
- AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ordinal)
-           JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
-           ORDER BY k.ordinal)=($3::text[] || $6::text[])
- AND COALESCE(pg_get_expr(i.indpred, i.indrelid), '')=$4 END, false)
-FROM pg_class c LEFT JOIN pg_index i ON i.indexrelid=c.oid
-LEFT JOIN pg_class tab ON tab.oid=i.indrelid
-LEFT JOIN pg_namespace ns ON ns.oid=tab.relnamespace
-LEFT JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass($1)`,
-			index.Name, index.Table, index.Columns, index.Predicate, index.ExpressionKeys, index.Include, index.Unique).Scan(&valid, &matches)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, false, false, nil
-		}
-		if err != nil {
-			return false, false, false, err
-		}
-		return true, valid, matches, nil
-	}
 	var legacyRetired bool
 	if err := conn.QueryRow(ctx, `SELECT retired FROM facet_legacy_retirement`).Scan(&legacyRetired); err != nil {
 		return err
 	}
-	for _, index := range concurrentIndexes {
-		found, valid, matches, err := inspect(index)
-		if err != nil {
-			return fmt.Errorf("inspect index %s: %w", index.Name, err)
-		}
+	// Inspect every expected concurrent and retired index in one catalog query
+	// before deciding which indexes to build, recover, or retire.
+	startupDefs := make([]indexDefinition, 0, len(concurrentIndexes)+len(retiredIndexes))
+	startupDefs = append(startupDefs, concurrentIndexes...)
+	for _, retired := range retiredIndexes {
+		startupDefs = append(startupDefs, retired.Index)
+	}
+	inspected, err := inspectIndexes(ctx, conn, startupDefs)
+	if err != nil {
+		return fmt.Errorf("inspect indexes: %w", err)
+	}
+	concurrentInspected := inspected[:len(concurrentIndexes)]
+	retiredInspected := inspected[len(concurrentIndexes):]
+	for i, index := range concurrentIndexes {
+		state := concurrentInspected[i]
+		found, valid, matches := state.found, state.valid, state.matches
 		if legacyRetired && (index.Table == "projection_metadata_filter_values" || index.Name == "projection_metadata_filter_pending") {
 			if found && !matches {
 				return fmt.Errorf("index %s has an incompatible definition; refusing retirement: %w", index.Name, ErrIndexConflict)
@@ -277,26 +389,24 @@ LEFT JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass($1)`,
 		if _, err := conn.Exec(ctx, sql); err != nil {
 			return fmt.Errorf("build index %s: %w", index.Name, err)
 		}
-		if found, valid, matches, err := inspect(index); err != nil || !found || !valid || !matches {
-			return fmt.Errorf("index %s did not become valid with the expected definition (valid=%t, matches=%t): %v", index.Name, valid, matches, err)
+		verified, err := inspectIndex(ctx, conn, index)
+		if err != nil || !verified.found || !verified.valid || !verified.matches {
+			return fmt.Errorf("index %s did not become valid with the expected definition (valid=%t, matches=%t): %v", index.Name, verified.valid, verified.matches, err)
 		}
 	}
-	for _, retired := range retiredIndexes {
-		found, _, matches, err := inspect(retired.Index)
-		if err != nil {
-			return fmt.Errorf("inspect index %s: %w", retired.Index.Name, err)
-		}
-		if !found {
+	for i, retired := range retiredIndexes {
+		state := retiredInspected[i]
+		if !state.found {
 			continue
 		}
-		if !matches {
+		if !state.matches {
 			return fmt.Errorf("index %s has an incompatible definition; refusing retirement: %w", retired.Index.Name, ErrIndexConflict)
 		}
-		replacementFound, replacementValid, replacementMatches, err := inspect(retired.Replacement)
+		replacement, err := inspectIndex(ctx, conn, retired.Replacement)
 		if err != nil {
 			return fmt.Errorf("inspect replacement index %s: %w", retired.Replacement.Name, err)
 		}
-		if !replacementFound || !replacementValid || !replacementMatches {
+		if !replacement.found || !replacement.valid || !replacement.matches {
 			return fmt.Errorf("replacement index %s is not valid and compatible; refusing retirement of %s", retired.Replacement.Name, retired.Index.Name)
 		}
 		if _, err := conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+pgx.Identifier{retired.Index.Name}.Sanitize()); err != nil {
