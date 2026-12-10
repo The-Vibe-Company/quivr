@@ -1119,7 +1119,7 @@ func Run(command string, args ...string) error {
 			httpapi.WithQueues(queueSnapshots),
 			httpapi.WithLifecycle(loops),
 			// The read tools of `quivr mcp`, served to MCP clients as POST /mcp.
-			httpapi.WithMCP(),
+			httpapi.WithMCP(cfg.PublicURL),
 			httpapi.WithAudit(auditStore),
 			httpapi.WithReadAudit(cfg.AuditReadAccess),
 			httpapi.WithConnectors(connectors.Service{Store: connectorStore, Tokens: connectorStore, Registry: registry, Sealer: sealer, MinInterval: minInterval, PublicURL: cfg.PublicURL}),

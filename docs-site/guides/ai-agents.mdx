@@ -129,7 +129,7 @@ curl -s "$QUIVR_API_URL/mcp" \
   -d '{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}' | jq -r '.result.tools[].name'
 ```
 
-A missing or unknown key answers 401. A key that serves several people through delegated visibility also needs one `X-Quivr-Actor` and one `X-Quivr-Principals` header on every request, or it answers 403. The endpoint has no sessions and never offers `ingest_text`: use `quivr mcp --profile ingest` to add text.
+A missing or unknown key answers 401. A key that serves several people through delegated visibility also needs one `X-Quivr-Actor` and one `X-Quivr-Principals` header on every request, or it answers 403. The endpoint has no sessions and never offers `ingest_text`: use `quivr mcp --profile ingest` to add text. Call it from a server, not from a web page: a request from another origin answers `403`. If a gateway or proxy sits in front of Quivr, read [the MCP endpoint behind a gateway](/reference/configuration#the-mcp-endpoint-behind-a-gateway) first.
 
 ## Disconnect the agent
 

@@ -99,7 +99,7 @@ func serveMCP(ctx context.Context, env Env, args []string) int {
 	if err != nil {
 		return report(env, err)
 	}
-	server, err := newMCPServer(profile, func(*mcp.CallToolRequest) (*client.ClientWithResponses, string, error) { return cl, base, nil })
+	server, err := newMCPServer(profile, false, func(*mcp.CallToolRequest) (*client.ClientWithResponses, string, error) { return cl, base, nil })
 	if err != nil {
 		return report(env, err)
 	}
@@ -133,7 +133,7 @@ func NewReadMCPServer(bind MCPCallerBinding) (*mcp.Server, error) {
 	if !ok {
 		return nil, errors.New("mcp read profile is not declared")
 	}
-	return newMCPServer(profile, func(req *mcp.CallToolRequest) (*client.ClientWithResponses, string, error) {
+	return newMCPServer(profile, true, func(req *mcp.CallToolRequest) (*client.ClientWithResponses, string, error) {
 		if req == nil || req.Extra == nil || req.Extra.Header == nil {
 			return nil, "", &Failure{Exit: ExitInvalid, Code: "invalid_api_key", Message: "the call carries no HTTP request headers"}
 		}
@@ -141,9 +141,16 @@ func NewReadMCPServer(bind MCPCallerBinding) (*mcp.Server, error) {
 	})
 }
 
-// newMCPServer registers the profile's catalogue tools on an MCP server.
-func newMCPServer(profile MCPProfile, bind mcpBinding) (*mcp.Server, error) {
-	server := mcp.NewServer(&mcp.Implementation{Name: "quivr", Title: "Quivr", Version: buildVersion()}, &mcp.ServerOptions{Instructions: profile.Instructions})
+// newMCPServer registers the profile's catalogue tools on an MCP server. A
+// hosted server answers each request on its own, so it advertises no
+// tool-list-change notifications: its catalogue is fixed and nothing could
+// carry them.
+func newMCPServer(profile MCPProfile, hosted bool, bind mcpBinding) (*mcp.Server, error) {
+	options := &mcp.ServerOptions{Instructions: profile.Instructions}
+	if hosted {
+		options.Capabilities = &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "quivr", Title: "Quivr", Version: buildVersion()}, options)
 	for _, tool := range MCPToolsFor(profile.Name) {
 		call, ok := mcpHandlers[tool.Name]
 		if !ok {

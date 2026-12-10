@@ -53,18 +53,24 @@ func mcpServer(t *testing.T, options ...httpapi.Option) *httptest.Server {
 // mcpServerReading is mcpServer with the Record reads wrapped by records.
 func mcpServerReading(t *testing.T, records func(*lookupStore) content.RecordReader, options ...httpapi.Option) *httptest.Server {
 	t.Helper()
+	return mcpServerOver(t, records, retrieval.Service{}, options...)
+}
+
+// mcpServerOver is mcpServerReading with the given retrieval service.
+func mcpServerOver(t *testing.T, records func(*lookupStore) content.RecordReader, search retrieval.Service, options ...httpapi.Option) *httptest.Server {
+	t.Helper()
 	store := &lookupStore{records: map[string]content.Record{}, acls: map[string][]string{}, versions: map[string]content.StoredVersion{}, blobs: map[string][]byte{}}
 	store.add(t, "corpus_a", "rec-a", "ver-a", "alpha text")
 	store.add(t, "corpus_a", "rec-a-secret", "ver-a-secret", "restricted text", "group:a")
 	store.add(t, "corpus_b", "rec-b", "ver-b", "beta text")
-	actions := []string{"content:read", "corpora:read"}
+	actions := []string{"content:read", "corpora:read", "search:query"}
 	keys := map[string]corpus.Scope{
 		mcpAlice:     {Organization: "org_a", Actions: actions, Corpora: []string{"corpus_a"}},
 		mcpBob:       {Organization: "org_a", Actions: actions, Corpora: []string{"corpus_b"}},
 		mcpDelegated: {Organization: "org_a", VisibilityMode: visibility.Enforce, Actions: actions, Corpora: []string{"corpus_a"}},
 	}
-	options = append([]httpapi.Option{httpapi.WithMCP()}, options...)
-	handler, err := httpapi.New(scopedCorpora{}, content.Service{RecordStore: records(store), Versions: store, Blobs: store}, retrieval.Service{}, uploads.Service{}, keys, catalogCursorKey, options...)
+	options = append([]httpapi.Option{httpapi.WithMCP("")}, options...)
+	handler, err := httpapi.New(scopedCorpora{}, content.Service{RecordStore: records(store), Versions: store, Blobs: store}, search, uploads.Service{}, keys, catalogCursorKey, options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +337,7 @@ func TestMCPEndpointIsOptInAndNeverOnTheAdminListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, admin, err := httpapi.NewSplit(nil, content.Service{}, retrieval.Service{}, uploads.Service{}, keys, adminKeys, catalogCursorKey, httpapi.WithMCP())
+	_, admin, err := httpapi.NewSplit(nil, content.Service{}, retrieval.Service{}, uploads.Service{}, keys, adminKeys, catalogCursorKey, httpapi.WithMCP(""))
 	if err != nil {
 		t.Fatal(err)
 	}

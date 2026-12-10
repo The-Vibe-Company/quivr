@@ -103,8 +103,11 @@ type API struct {
 
 	// mcpEnabled asks for POST /mcp (WithMCP); mcp serves it on the functional
 	// listener and is nil elsewhere.
-	mcpEnabled bool
-	mcp        http.Handler
+	mcpEnabled   bool
+	mcpPublicURL string
+	// mcpDeadline bounds one /mcp request; zero means batchTimeout.
+	mcpDeadline time.Duration
+	mcp         *mcpEndpoint
 }
 
 func New(store corpus.Store, contents content.Service, search retrieval.Service, uploadService uploads.Service, keys map[string]corpus.Scope, cursorKey []byte, options ...Option) (http.Handler, error) {
