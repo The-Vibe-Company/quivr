@@ -212,6 +212,41 @@ test("discovery follows the page, refuses private hops and reports clear errors"
   assert.equal(await code(resolved.discover("http://loop.test/")), "private_address");
 });
 
+test("a mid-body stall settles the request instead of hanging", { timeout: 2000 }, async (t) => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/rss+xml", "Content-Length": "1000" });
+    res.write("<rss>");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const guard = feedGuard({ privateOrigins: [base] });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const originalGet = http.get;
+  let bodyStarted;
+  const received = new Promise((resolve) => (bodyStarted = resolve));
+  http.get = function (...args) {
+    const request = originalGet.apply(this, args);
+    request.once("response", (response) => response.once("data", bodyStarted));
+    return request;
+  };
+  const realNow = Date.now;
+  let clockReads = 0;
+  Date.now = () => (clockReads++ === 0 ? 0 : 9850);
+  try {
+    const pending = guard.discover(`${base}/feed`);
+    await received;
+    const started = performance.now();
+    t.mock.timers.tick(200);
+    await assert.rejects(pending, { code: "unreachable" });
+    assert.ok(performance.now() - started < 500, "the timeout must settle the promise");
+  } finally {
+    Date.now = realNow;
+    http.get = originalGet;
+  }
+});
+
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
 // A PNG header for the given size.
 const png = (width, height) => {
