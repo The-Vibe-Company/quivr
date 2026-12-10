@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import hashlib
 import json
+import operator
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,49 +31,57 @@ MAX_ATTACHMENT_BYTES = 25 << 20
 DEFAULT_ATTACHMENT_TIMEOUT_MS = 120000
 
 _COMPARATOR = re.compile(r"^(>=|<=|>|<|=)?(\d+)\.(\d+)\.(\d+)$")
+_OPERATORS = {">=": operator.ge, ">": operator.gt, "<=": operator.le,
+              "<": operator.lt, "=": operator.eq}
+_SUPPORTED_VERSIONS = tuple(
+    (version, tuple(int(part) for part in version.split(".")))
+    for version in SUPPORTED_PLUGIN_API_VERSIONS
+)
+_FEATURE_MIN_VERSIONS = {
+    feature: tuple(int(part) for part in since.split("."))
+    for feature, since in FEATURE_SINCE.items()
+}
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
-def negotiate_plugin_api(declared_range: str) -> str | None:
-    """Return the highest supported Plugin API version a manifest range admits, or None.
-
-    The range grammar is the one of contracts/plugins/v0/README.md: whitespace-separated
-    comparators (>=, >, <=, <, =, none meaning =) over MAJOR.MINOR.PATCH, all of which must hold.
-    """
+def _comparators(declared_range: str) -> tuple[tuple[str, tuple[int, int, int]], ...] | None:
     comparators = []
     for token in declared_range.split():
         match = _COMPARATOR.match(token)
         if not match:
             return None
         comparators.append((match.group(1) or "=", tuple(int(g) for g in match.group(2, 3, 4))))
-    tests = {">=": lambda a, b: a >= b, ">": lambda a, b: a > b, "<=": lambda a, b: a <= b,
-             "<": lambda a, b: a < b, "=": lambda a, b: a == b}
-    for version in reversed(SUPPORTED_PLUGIN_API_VERSIONS):
-        candidate = tuple(int(n) for n in version.split("."))
-        if comparators and all(tests[op](candidate, bound) for op, bound in comparators):
+    return tuple(comparators)
+
+
+@functools.lru_cache(maxsize=256)
+def negotiate_plugin_api(declared_range: str) -> str | None:
+    """Return the highest supported Plugin API version a manifest range admits, or None.
+
+    The range grammar is the one of contracts/plugins/v0/README.md: whitespace-separated
+    comparators (>=, >, <=, <, =, none meaning =) over MAJOR.MINOR.PATCH, all of which must hold.
+    """
+    comparators = _comparators(declared_range)
+    if comparators is None or not comparators:
+        return None
+    for version, candidate in reversed(_SUPPORTED_VERSIONS):
+        if all(_OPERATORS[op](candidate, bound) for op, bound in comparators):
             return version
     return None
 
 
+@functools.lru_cache(maxsize=256)
 def strictly_speaks_plugin_api(declared_range: str, feature: str) -> bool:
     """Return True when declared_range admits at least one supported API version and every admitted version speaks feature."""
-    since = FEATURE_SINCE.get(feature)
-    if since is None:
+    min_version = _FEATURE_MIN_VERSIONS.get(feature)
+    if min_version is None:
         return False
-    min_version = tuple(int(n) for n in since.split("."))
-    comparators = []
-    for token in declared_range.split():
-        match = _COMPARATOR.match(token)
-        if not match:
-            return False
-        comparators.append((match.group(1) or "=", tuple(int(g) for g in match.group(2, 3, 4))))
-    if not comparators:
+    comparators = _comparators(declared_range)
+    if comparators is None or not comparators:
         return False
-    tests = {">=": lambda a, b: a >= b, ">": lambda a, b: a > b, "<=": lambda a, b: a <= b,
-             "<": lambda a, b: a < b, "=": lambda a, b: a == b}
     admitted = False
-    for version in SUPPORTED_PLUGIN_API_VERSIONS:
-        candidate = tuple(int(n) for n in version.split("."))
-        if all(tests[op](candidate, bound) for op, bound in comparators):
+    for _version, candidate in _SUPPORTED_VERSIONS:
+        if all(_OPERATORS[op](candidate, bound) for op, bound in comparators):
             admitted = True
             if candidate < min_version:
                 return False
@@ -90,12 +100,14 @@ class LoadedManifest:
     raw: bytes
     model: PluginManifest
     _validators: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _digest: str | None = field(default=None, init=False, repr=False, compare=False)
+    _contributions: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
 
     def _schema_validator(self, key: str, schema: Any) -> Any:
         if schema is None:
             return None
         validator = self._validators.get(key)
-        if validator is None or validator.schema != schema:
+        if validator is None or (validator.schema is not schema and validator.schema != schema):
             validator = compile_schema(schema)
             self._validators[key] = validator
         return validator
@@ -103,13 +115,24 @@ class LoadedManifest:
     @property
     def digest(self) -> str:
         """``sha256:<hex>`` of the raw manifest bytes, as served by discovery."""
-        return "sha256:" + hashlib.sha256(self.raw).hexdigest()
+        digest = self._digest
+        if digest is None:
+            digest = "sha256:" + hashlib.sha256(self.raw).hexdigest()
+            object.__setattr__(self, "_digest", digest)
+        return digest
 
     @property
     def contributions(self) -> list[str]:
         """Declared Contributions in protocol order, as discovery lists them."""
-        declared = self.model.contributions
-        return [name for name in ("normalizer", "subscription", "connector", "ingestion", "retrieval") if getattr(declared, name) is not None]
+        contributions = self._contributions
+        if contributions is None:
+            declared = self.model.contributions
+            contributions = tuple(
+                name for name in ("normalizer", "subscription", "connector", "ingestion", "retrieval")
+                if getattr(declared, name) is not None
+            )
+            object.__setattr__(self, "_contributions", contributions)
+        return list(contributions)
 
     @property
     def plugin_api(self) -> str:
@@ -255,7 +278,7 @@ def load_manifest(path: str | Path) -> LoadedManifest:
     except OSError as exc:
         raise ManifestError(f"cannot read {path}: {exc}") from exc
     try:
-        document = _jsonable(yaml.safe_load(raw))
+        document = _jsonable(yaml.load(raw, Loader=_YAML_LOADER))
     except yaml.YAMLError as exc:
         raise ManifestError(f"{path} is not valid YAML: {exc}") from exc
     problems = protocol_errors("plugin-manifest.schema.json", document)

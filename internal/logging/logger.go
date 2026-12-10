@@ -70,7 +70,7 @@ func New(writer io.Writer, options Options) (*slog.Logger, error) {
 	if err != nil {
 		return nil, err
 	}
-	redactor := sanitizer{secrets: normalizeSecrets(options.Secrets)}
+	redactor := newSanitizer(options.Secrets)
 
 	service := options.Service
 	if service == "" {
@@ -106,8 +106,8 @@ func New(writer io.Writer, options Options) (*slog.Logger, error) {
 		slog.String("environment", redactor.sanitizeString(environment)),
 	}
 	return slog.New(&safeHandler{
-		next:    jsonHandler.WithAttrs(base),
-		secrets: redactor.secrets,
+		next:     jsonHandler.WithAttrs(base),
+		redactor: redactor,
 	}), nil
 }
 
@@ -138,7 +138,7 @@ func processInstance() string {
 
 type safeHandler struct {
 	next        slog.Handler
-	secrets     []string
+	redactor    sanitizer
 	redactGroup bool
 	attrs       []slog.Attr
 	groups      []string
@@ -152,16 +152,27 @@ func (h *safeHandler) Handle(ctx context.Context, record slog.Record) error {
 	clean := slog.NewRecord(record.Time, record.Level, h.sanitizeString(record.Message), record.PC)
 	id := RequestID(ctx)
 	sc := trace.SpanContextFromContext(ctx)
+	removeReqID := id != ""
 	for _, attr := range h.attrs {
-		clean.AddAttrs(withoutRequestID(attr, id != ""))
+		clean.AddAttrs(withoutRequestID(attr, removeReqID))
 	}
-	var attrs []slog.Attr
-	record.Attrs(func(attr slog.Attr) bool {
-		attrs = append(attrs, withoutRequestID(h.sanitizeAttr(attr, h.redactGroup), id != ""))
-		return true
-	})
-	clean.AddAttrs(wrapGroups(h.groups, attrs)...)
-	if id != "" {
+	if len(h.groups) == 0 {
+		record.Attrs(func(attr slog.Attr) bool {
+			clean.AddAttrs(withoutRequestID(h.sanitizeAttr(attr, h.redactGroup), removeReqID))
+			return true
+		})
+	} else {
+		var attrs []slog.Attr
+		if n := record.NumAttrs(); n > 0 {
+			attrs = make([]slog.Attr, 0, n)
+		}
+		record.Attrs(func(attr slog.Attr) bool {
+			attrs = append(attrs, withoutRequestID(h.sanitizeAttr(attr, h.redactGroup), removeReqID))
+			return true
+		})
+		clean.AddAttrs(wrapGroups(h.groups, attrs)...)
+	}
+	if removeReqID {
 		clean.AddAttrs(slog.String("request_id", h.sanitizeString(id)))
 	}
 	clean.AddAttrs(slog.String("trace_id", traceID(sc)), slog.String("span_id", spanID(sc)))
@@ -179,9 +190,13 @@ func withoutRequestID(attr slog.Attr, remove bool) slog.Attr {
 		return slog.Attr{}
 	}
 	if attr.Value.Kind() == slog.KindGroup {
+		group := attr.Value.Group()
 		var children []slog.Attr
-		for _, child := range attr.Value.Group() {
-			children = append(children, withoutRequestID(child, true))
+		if len(group) > 0 {
+			children = make([]slog.Attr, 0, len(group))
+			for _, child := range group {
+				children = append(children, withoutRequestID(child, true))
+			}
 		}
 		attr.Value = slog.GroupValue(children...)
 	}
@@ -198,8 +213,11 @@ func wrapGroups(groups []string, attrs []slog.Attr) []slog.Attr {
 func (h *safeHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	copy := *h
 	var clean []slog.Attr
-	for _, attr := range attrs {
-		clean = append(clean, h.sanitizeAttr(attr, h.redactGroup))
+	if len(attrs) > 0 {
+		clean = make([]slog.Attr, 0, len(attrs))
+		for _, attr := range attrs {
+			clean = append(clean, h.sanitizeAttr(attr, h.redactGroup))
+		}
 	}
 	copy.attrs = append(append([]slog.Attr(nil), h.attrs...), wrapGroups(h.groups, clean)...)
 	return &copy
@@ -226,15 +244,38 @@ func fieldName(key string) string {
 }
 
 type sanitizer struct {
-	secrets []string
+	secrets        []string
+	secretReplacer *strings.Replacer
+	minSecretLen   int
+}
+
+func newSanitizer(rawSecrets []string) sanitizer {
+	secrets := normalizeSecrets(rawSecrets)
+	if len(secrets) == 0 {
+		return sanitizer{}
+	}
+	pairs := make([]string, 0, len(secrets)*2)
+	for _, secret := range secrets {
+		pairs = append(pairs, secret, redactedValue)
+	}
+	replacer := strings.NewReplacer(pairs...)
+	// Force internal replacer construction during New() instead of on the
+	// first log call.
+	replacer.Replace("")
+	return sanitizer{
+		secrets:        secrets,
+		secretReplacer: replacer,
+		// normalizeSecrets sorts longest-first, so the last element is shortest.
+		minSecretLen: len(secrets[len(secrets)-1]),
+	}
 }
 
 func (h *safeHandler) sanitizer() sanitizer {
-	return sanitizer{secrets: h.secrets}
+	return h.redactor
 }
 
 func (h *safeHandler) sanitizeString(value string) string {
-	return h.sanitizer().sanitizeString(value)
+	return h.redactor.sanitizeString(value)
 }
 
 func (h *safeHandler) sanitizeAttr(attr slog.Attr, redactAll bool) slog.Attr {
@@ -244,11 +285,11 @@ func (h *safeHandler) sanitizeAttr(attr slog.Attr, redactAll bool) slog.Attr {
 	if redactAll || sensitiveKey(attr.Key) || errorKey(attr.Key) {
 		return slog.String(attr.Key, redactedValue)
 	}
-	return slog.Attr{Key: fieldName(attr.Key), Value: h.sanitizeValue(attr.Value)}
+	return slog.Attr{Key: fieldName(attr.Key), Value: h.redactor.sanitizeValue(attr.Value)}
 }
 
 func (h *safeHandler) sanitizeValue(value slog.Value) slog.Value {
-	return h.sanitizer().sanitizeValue(value)
+	return h.redactor.sanitizeValue(value)
 }
 
 func (s sanitizer) sanitizeValue(value slog.Value) slog.Value {
@@ -326,12 +367,120 @@ var (
 )
 
 func (s sanitizer) sanitizeString(value string) string {
-	for _, secret := range s.secrets {
-		value = strings.ReplaceAll(value, secret, redactedValue)
+	if s.secretReplacer != nil && len(value) >= s.minSecretLen {
+		// singleStringReplacer (1 secret) returns value with 0 allocs on miss;
+		// genericReplacer (>1 secrets) allocates unconditionally on Replace, so
+		// pre-probe with SIMD strings.Contains for typical secret counts.
+		if len(s.secrets) == 1 || len(s.secrets) > 32 || containsAnySecret(value, s.secrets) {
+			value = s.secretReplacer.Replace(value)
+		}
 	}
-	value = urlPattern.ReplaceAllStringFunc(value, sanitizeURL)
-	value = secretAssignmentPattern.ReplaceAllString(value, `${1}`+redactedValue)
-	return authorizationPattern.ReplaceAllString(value, `${1}`+redactedValue)
+	if len(value) >= 5 && strings.Contains(value, "://") {
+		value = urlPattern.ReplaceAllStringFunc(value, sanitizeURL)
+	}
+	if strings.IndexByte(value, ':') < 0 && strings.IndexByte(value, '=') < 0 {
+		return value
+	}
+	lastSep := len(value) - 1
+	for lastSep >= 0 && value[lastSep] != ':' && value[lastSep] != '=' {
+		lastSep--
+	}
+	if lastSep < 5 {
+		return value
+	}
+	maybeSecret, maybeAuth := probeSecretPatterns(value[:lastSep])
+	if maybeSecret {
+		value = secretAssignmentPattern.ReplaceAllString(value, `${1}`+redactedValue)
+	}
+	if maybeAuth {
+		value = authorizationPattern.ReplaceAllString(value, `${1}`+redactedValue)
+	}
+	return value
+}
+
+func containsAnySecret(value string, secrets []string) bool {
+	for _, secret := range secrets {
+		if strings.Contains(value, secret) {
+			return true
+		}
+	}
+	return false
+}
+
+// probeSecretPatterns checks whether prefix (everything before the last ':' or
+// '=') can possibly contain a keyword matched by secretAssignmentPattern or
+// authorizationPattern. Any non-ASCII byte falls back to running both regexes
+// so RE2 (?i) Unicode folding (e.g. U+017F 'ſ' -> 's', U+212A 'K' -> 'k')
+// cannot produce a false negative.
+func probeSecretPatterns(prefix string) (maybeSecret, maybeAuth bool) {
+	n := len(prefix)
+	for i := 0; i < n; i++ {
+		c := prefix[i]
+		if c >= 0x80 {
+			return true, true
+		}
+		switch c | 0x20 {
+		case 'a':
+			if !maybeAuth && i+13 <= n && equalFoldASCII(prefix[i+1:i+13], "uthorization") {
+				return true, true
+			}
+			if !maybeSecret && i+6 <= n && prefix[i+1]|0x20 == 'p' && prefix[i+2]|0x20 == 'i' && hasKeySuffix(prefix[i+3:]) {
+				maybeSecret = true
+			}
+		case 'c':
+			if !maybeAuth && i+6 <= n && equalFoldASCII(prefix[i+1:i+6], "ookie") {
+				return true, true
+			}
+			if !maybeSecret && i+10 <= n && equalFoldASCII(prefix[i+1:i+10], "redential") {
+				maybeSecret = true
+			}
+		case 'p':
+			if !maybeSecret {
+				if i+8 <= n && equalFoldASCII(prefix[i+1:i+8], "assword") {
+					maybeSecret = true
+				} else if i+10 <= n && equalFoldASCII(prefix[i+1:i+7], "rivate") && hasKeySuffix(prefix[i+7:]) {
+					maybeSecret = true
+				}
+			}
+		case 's':
+			if !maybeSecret && i+6 <= n && equalFoldASCII(prefix[i+1:i+6], "ecret") {
+				maybeSecret = true
+			}
+		case 't':
+			if !maybeSecret && i+5 <= n && equalFoldASCII(prefix[i+1:i+5], "oken") {
+				maybeSecret = true
+			}
+		}
+	}
+	return maybeSecret, maybeAuth
+}
+
+// equalFoldASCII reports whether s equals lower under ASCII case folding.
+// lower must contain only lowercase ASCII letters ('a'..'z').
+func equalFoldASCII(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		if s[i]|0x20 != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasKeySuffix(rest string) bool {
+	if len(rest) >= 3 && equalFoldASCII(rest[:3], "key") {
+		return true
+	}
+	if len(rest) >= 4 && (rest[0] == '-' || rest[0] == '_') && equalFoldASCII(rest[1:4], "key") {
+		return true
+	}
+	return false
+}
+
+func isASCIISpace(b byte) bool {
+	return b == ' ' || (b >= '\t' && b <= '\r')
 }
 
 func sanitizeURL(raw string) string {
@@ -347,11 +496,90 @@ func sanitizeURL(raw string) string {
 }
 
 func sensitiveKey(key string) bool {
-	lower := strings.ToLower(strings.TrimSpace(key))
-	lower = strings.ReplaceAll(lower, "-", "_")
+	start := 0
+	end := len(key)
+	for start < end && isASCIISpace(key[start]) {
+		start++
+	}
+	for end > start && isASCIISpace(key[end-1]) {
+		end--
+	}
+	trimmed := key[start:end]
+	if len(trimmed) > 64 {
+		return sensitiveKeySlow(key)
+	}
+	var buf [64]byte
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c >= 0x80 {
+			return sensitiveKeySlow(key)
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		} else if c == '-' {
+			c = '_'
+		}
+		buf[i] = c
+	}
 	// These are operator-facing metadata, not credential values. In
 	// particular, an opaque API-key fingerprint is safe to retain in access
 	// records, and the startup summary reports whether deposits are enabled.
+	switch string(buf[:len(trimmed)]) {
+	case "api_key_id", "credential_deposits":
+		return false
+	}
+	n := 0
+	for i := 0; i < len(trimmed); i++ {
+		if buf[i] != '_' {
+			buf[n] = buf[i]
+			n++
+		}
+	}
+	if n < 5 {
+		return false
+	}
+	for i := 0; i <= n-5; i++ {
+		switch buf[i] {
+		case 'a':
+			if i+6 <= n && string(buf[i+1:i+6]) == "pikey" {
+				return true
+			}
+			if i+13 <= n && string(buf[i+1:i+13]) == "uthorization" {
+				return true
+			}
+		case 'c':
+			if i+6 <= n && string(buf[i+1:i+6]) == "ookie" {
+				return true
+			}
+			if i+10 <= n && string(buf[i+1:i+10]) == "redential" {
+				return true
+			}
+			if i+13 <= n && string(buf[i+1:i+13]) == "onfiguration" {
+				return true
+			}
+		case 'p':
+			if i+8 <= n && string(buf[i+1:i+8]) == "assword" {
+				return true
+			}
+			if i+10 <= n && string(buf[i+1:i+10]) == "rivatekey" {
+				return true
+			}
+		case 's':
+			if i+6 <= n && string(buf[i+1:i+6]) == "ecret" {
+				return true
+			}
+		case 't':
+			if i+5 <= n && string(buf[i+1:i+5]) == "oken" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sensitiveKeySlow(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	lower = strings.ReplaceAll(lower, "-", "_")
 	switch lower {
 	case "api_key_id", "credential_deposits":
 		return false
@@ -366,6 +594,47 @@ func sensitiveKey(key string) bool {
 }
 
 func errorKey(key string) bool {
+	start := 0
+	end := len(key)
+	for start < end && isASCIISpace(key[start]) {
+		start++
+	}
+	for end > start && isASCIISpace(key[end-1]) {
+		end--
+	}
+	trimmed := key[start:end]
+	n := len(trimmed)
+	if n == 0 {
+		return false
+	}
+	if trimmed[0] >= 0x80 || trimmed[n-1] >= 0x80 {
+		return errorKeySlow(key)
+	}
+	switch n {
+	case 3:
+		return equalFoldASCII(trimmed, "err")
+	case 5:
+		return equalFoldASCII(trimmed, "error") || equalFoldASCII(trimmed, "cause")
+	case 6:
+		if equalFoldASCII(trimmed, "errors") || equalFoldASCII(trimmed, "causes") {
+			return true
+		}
+	case 9:
+		if equalFoldASCII(trimmed, "exception") {
+			return true
+		}
+	case 10:
+		if equalFoldASCII(trimmed, "exceptions") {
+			return true
+		}
+	}
+	if n >= 6 && (trimmed[n-6] == '_' || trimmed[n-6] == '.') && equalFoldASCII(trimmed[n-5:], "error") {
+		return true
+	}
+	return false
+}
+
+func errorKeySlow(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	switch lower {
 	case "error", "errors", "err", "cause", "causes", "exception", "exceptions":
