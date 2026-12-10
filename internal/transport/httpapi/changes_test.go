@@ -31,11 +31,13 @@ type memoryJournal struct {
 	fail    error
 }
 
-func (j *memoryJournal) append(corpusID, kind, id string) {
+func (j *memoryJournal) append(corpusID, kind string, ids ...string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	p := int64(len(j.events) + 1)
-	j.events = append(j.events, changes.Event{Position: p, ID: "event_" + id + "_" + kind, Type: kind, CorpusID: corpusID, ResourceKind: "record", ResourceID: id, OccurredAt: time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)})
+	for _, id := range ids {
+		p := int64(len(j.events) + 1)
+		j.events = append(j.events, changes.Event{Position: p, ID: "event_" + id + "_" + kind, Type: kind, CorpusID: corpusID, ResourceKind: "record", ResourceID: id, OccurredAt: time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)})
+	}
 }
 
 func (j *memoryJournal) ReadChanges(_ context.Context, _, corpusID string, after int64, limit int, _ time.Duration) (changes.Window, error) {
@@ -652,9 +654,8 @@ func TestStreamBatchesVisibilityRecheckAndCatchesMidPageRevocation(t *testing.T)
 			if cp, ok := stream.next(t); !ok || cp.event != "checkpoint" {
 				t.Fatalf("want initial checkpoint, got %+v", cp)
 			}
-			for _, id := range []string{"r1", "r2", "r3", "r4", "r5"} {
-				journal.append("corpus_a", "record.accepted", id)
-			}
+			// Publish the whole page before the stream can read any of it.
+			journal.append("corpus_a", "record.accepted", "r1", "r2", "r3", "r4", "r5")
 			wantCount := 5
 			if revokeMidPage {
 				wantCount = 3 // r1, r4, r5 (r2 and r3 revoked mid-page)
