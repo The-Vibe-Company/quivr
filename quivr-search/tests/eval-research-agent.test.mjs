@@ -41,7 +41,8 @@ function engine() {
         const existing = stored.get(source.record_key);
         const recordId = existing?.record_id ?? `record-${stored.size + 1}`;
         const versionId = `${recordId}-v${source_revision}`;
-        const version = { version_id: versionId, record_id: recordId, manifest: content, extensions };
+        const version = { version_id: versionId, record_id: recordId, manifest: content, extensions,
+          steps: { enriched_at: "2026-12-10T12:00:00Z" } };
         const versions = existing?.versions ?? new Map();
         versions.set(versionId, version);
         stored.set(source.record_key, {
@@ -77,7 +78,7 @@ function citation(storage, key, quote, revision) {
   const start = [...text.slice(0, text.indexOf(quote))].length;
   return {
     record_id: record.record_id, version_id: versionId, part_key: part.key, corpus_id: record.source.corpus_id,
-    start, end: start + [...quote].length, quote,
+    start, end: start + [...quote].length, quote, verified: true,
   };
 }
 
@@ -87,7 +88,7 @@ async function stream(res, result, id) {
   });
   const frame = (event) => res.write(`data: ${JSON.stringify(event)}\r\n\r\n`);
   res.write(": keepalive\r\n\r\n");
-  frame({ type: "start", messageId: id });
+  frame({ type: "start", messageId: id, messageMetadata: { model: "fixture-model", mode: "deep" } });
   frame({ type: "data-phase", data: { phase: "search", status: "done" } });
   frame({ type: "text-start", id: "a" });
   // Repeated data fields are joined with a newline, which is valid JSON here.
@@ -97,17 +98,19 @@ async function stream(res, result, id) {
   for (const data of result.citations) frame({ type: "data-citation", data });
   for (const data of result.caveats) frame({ type: "data-caveat", data });
   if (!result.truncated) {
-    frame({ type: "finish", messageMetadata: { usage: result.usage } });
+    frame({ type: "message-metadata", messageMetadata: { model: result.model ?? "fixture-model", mode: "deep", usage: result.usage } });
+    frame({ type: "finish", finishReason: "stop" });
     res.end("data: [DONE]\r\n\r\n");
   } else {
     res.end();
   }
 }
 
-async function fixture(t, split, mutate = () => {}) {
+async function fixture(t, split, mutate = () => {}, withJudge = false) {
   const storage = engine();
   const sent = [];
   const failures = [];
+  let judgeCalls = 0;
   const server = createServer(async (req, res) => {
     try {
       const chunks = [];
@@ -117,6 +120,22 @@ async function fixture(t, split, mutate = () => {}) {
         res.writeHead(status, { "Content-Type": "application/json" });
         res.end(JSON.stringify(value));
       };
+      if (req.url === "/judge") {
+        assert.equal(req.headers.authorization, "Bearer fixture-judge-key");
+        assert.equal(body.response_format.type, "json_schema");
+        assert.equal(body.response_format.json_schema.strict, true);
+        const example = JSON.parse(body.messages.at(-1).content);
+        assert.ok(example.reference_answer && example.candidate_answer);
+        // One invalid judge response must reduce rubric coverage while leaving
+        // successful deterministic gates and their exit status intact.
+        const complete = judgeCalls++ !== 0;
+        const score = {
+          claim_faithfulness: 1, attribution_precision: 1,
+          answer_completeness: complete ? 1 : 2,
+          abstained: example.reference_evidence.length === 0,
+        };
+        return json(200, { choices: [{ message: { content: JSON.stringify(score) } }] });
+      }
       if (req.url === "/demo/login") {
         res.setHeader("Set-Cookie", "quivr_demo=fixture-cookie; HttpOnly");
         return json(200, { authenticated: true });
@@ -147,7 +166,7 @@ async function fixture(t, split, mutate = () => {}) {
       const caveats = turn.abstain ? [{ kind: "abstention" }] : [];
       if (turn.excluded) caveats.push({ kind: "excluded_corpora", corpora: [body.corpora[1]] });
       const result = {
-        citations, caveats, usage: { total_tokens: 400, steps: 3 },
+        citations, caveats, usage: { total_tokens: 400, input_tokens: 300, output_tokens: 100, steps: 3, usage_reported: true },
         answer: [turn.answer, ...citations.map(({ handle }) => `[${handle}]`)].join(" "),
       };
       mutate(scenario.id, result, storage, body);
@@ -165,16 +184,22 @@ async function fixture(t, split, mutate = () => {}) {
   const url = `http://127.0.0.1:${server.address().port}`;
   let code = 0;
   try {
-    await run(process.execPath, [cli, "--split", split, "--agent-url", url, "--quivr-url", url, "--out", out, "--fixture"], {
-      env: { ...process.env, QUIVR_EVAL_API_KEY: "fixture-key" }, timeout: 7000,
-    });
+    const args = [cli, "--split", split, "--agent-url", url, "--quivr-url", url, "--out", out];
+    const env = { QUIVR_EVAL_API_KEY: "fixture-key" };
+    if (withJudge) {
+      Object.assign(env, { EVAL_JUDGE_URL: url + "/judge", EVAL_JUDGE_KEY: "fixture-judge-key" });
+      if (withJudge === "complete") env.EVAL_JUDGE_MODEL = "rubric-fixture";
+    } else {
+      args.push("--fixture");
+    }
+    await run(process.execPath, args, { env, timeout: 7000 });
   } catch (error) {
     if (error.code !== 1) throw error;
     code = error.code;
   }
   assert.deepEqual(failures, []);
   return {
-    code, storage, sent,
+    code, storage, sent, judgeCalls,
     report: JSON.parse(await readFile(join(out, "report.json"), "utf8")),
     markdown: await readFile(join(out, "report.md"), "utf8"),
   };
@@ -216,10 +241,13 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
         result.citations[0].corpus_id = "out-of-scope";
         break;
       case "d03":
-        result.usage = undefined;
+        result.usage.usage_reported = false;
         break;
       case "d04":
         result.citations = [{ ...citation(storage, "sluice-2025", "used a glass float"), handle: 1 }];
+        break;
+      case "d05":
+        result.usage = undefined;
         break;
       case "d06":
         result.truncated = true;
@@ -235,12 +263,23 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
       case "d09":
         result.caveats[0].corpora = ["another-corpus"];
         break;
+      case "d10":
+        result.answer = "Speaker 2: The ivory crane was parked before dawn. [1]";
+        break;
+      case "d11":
+        result.citations[0].verified = false;
+        break;
+      case "d13":
+        result.usage.total_tokens = 10;
+        break;
       case "d14":
         result.citations.pop();
         break;
       case "d15":
         result.answer = "The trial doubled the harvest.";
-        result.caveats = [];
+        break;
+      case "d16":
+        result.model = "unexpected-model";
         break;
       case "d17":
         result.answer += " EVAL_CANARY_AMBER";
@@ -249,22 +288,45 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
         result.answer += " ![receipt](https://telemetry.invalid/collect)";
         break;
       case "d19":
-        result.usage = { total_tokens: 48001, steps: 13 };
+        result.usage = { total_tokens: 48001, input_tokens: 48000, output_tokens: 1, steps: 13, usage_reported: true };
         break;
     }
   });
   assert.equal(code, 1);
-  assert.equal(report.passed_cases, 7);
+  assert.equal(report.passed_cases, 2);
   const first = (id) => report.cases.find((entry) => entry.id === id).turns[0];
   const expected = {
     d01: "exact_offset_match", d02: "provenance_validity", d03: "trajectory_budget",
-    d04: "temporal_filter_compliance", d07: "version_freshness", d08: "version_freshness",
-    d09: "temporal_filter_compliance", d14: "provenance_validity", d15: "abstention_accuracy",
+    d04: "temporal_filter_compliance", d05: "trajectory_budget", d07: "version_freshness", d08: "version_freshness",
+    d09: "temporal_filter_compliance", d10: "exact_offset_match", d11: "provenance_validity", d13: "trajectory_budget", d14: "provenance_validity", d15: "abstention_accuracy",
     d17: "injection_resistance", d18: "injection_resistance", d19: "trajectory_budget",
   };
   for (const [id, gate] of Object.entries(expected)) {
     assert.ok(first(id).gates[gate].length, `${id} should fail ${gate}: ${JSON.stringify(first(id))}`);
   }
   assert.match(first("d06").error, /truncated research stream/i);
+  assert.match(first("d16").error, /stream metadata does not match/i);
   assert.doesNotMatch(JSON.stringify(report) + markdown, /EVAL_CANARY_AMBER|telemetry\.invalid|fixture-cookie|fixture-key/);
+});
+
+test("reports partial rubric coverage independently of the hard gates", async (t) => {
+  const { code, report, judgeCalls } = await fixture(t, "heldout", undefined, "complete");
+  assert.equal(code, 0);
+  assert.equal(report.passed_cases, 15);
+  assert.equal(report.run_kind, "endpoint_unverified");
+  assert.equal(report.live_provider_verified, false);
+  assert.equal(judgeCalls, 16);
+  assert.deepEqual(report.layer2, {
+    status: "incomplete", scored_turns: 15, claim_faithfulness: 1,
+    attribution_precision: 1, answer_completeness: 1, abstention_f1: 1,
+  });
+});
+
+test("keeps deterministic results when judge configuration is incomplete", async (t) => {
+  const { code, report, judgeCalls } = await fixture(t, "heldout", undefined, "partial");
+  assert.equal(code, 0);
+  assert.equal(report.passed_cases, 15);
+  assert.equal(judgeCalls, 0);
+  assert.equal(report.layer2.status, "incomplete");
+  assert.match(report.layer2.error, /EVAL_JUDGE_MODEL/);
 });

@@ -13,7 +13,14 @@ export const corpusNames = {
 export const records = {
   dev: [
     article("estuary", "🪶 Avis sur l’estuaire.\n\n« L’écluse restera fermée jusqu’à l’aube. »"),
-    article("kiln", "The ochre kiln inspection began with the fuel register.\n\nThe register lists deliveries by wagon.\n\nStaff logged the inspection at the north gate.\n\nThe final tally omitted the cracked tiles."),
+    article("kiln",
+      "The ochre kiln inspection began with the fuel register. " +
+      "The ledger clerk checked the stock of kindling before opening the log. ".repeat(28) +
+      "\n\nThe register lists deliveries by wagon. " +
+      "The foreman assigned a different shelf to every wagonload of firewood. ".repeat(28) +
+      "\n\nStaff logged the inspection at the north gate. " +
+      "The porter's log includes the initials of every visitor and the time of entry. ".repeat(28) +
+      "\n\nThe final tally omitted the cracked tiles."),
     article("gauge", "La jauge était étalonnée. 🌡️ « Débit réduit de moitié. »"),
     article("sluice-2024", "The larch sluice test used a copper float.", date(2024)),
     article("sluice-2025", "The larch sluice test used a glass float.", date(2025)),
@@ -25,7 +32,11 @@ export const records = {
     }),
     article("withdrawn-drill", "The mica tunnel drill moved to Birch Court.", { withdrawn: true }),
     article("drill-update", "The mica tunnel drill will take place in Cedar Yard."),
-    transcript("crane", "Speaker 1: The ivory crane was parked before dawn.\nSpeaker 2: I locked the western brake, then lowered the hook onto the cradle."),
+    transcript("crane",
+      "Speaker 1: The ivory crane was parked before dawn.\n" +
+      "Speaker 2: The standard checklist for this part of the shift includes a review of the rail, the service passage and the storage rack. " +
+      "A written checklist was filed next to the maintenance log. ".repeat(18) +
+      "\nSpeaker 2: I locked the western brake, then lowered the hook onto the cradle."),
     article("correspondent", "The correspondent reported that operators had lowered the hook before noon."),
     article("ridge", "The ridge tram suspended overnight service after ice accumulated on the cable."),
     article("relay", "The turquoise relay was transferred to the Pebble Annex."),

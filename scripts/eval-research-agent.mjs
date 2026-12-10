@@ -113,7 +113,7 @@ async function seed({ split, quivrUrl, token }) {
   }
   requireValue(new Set(corpora.values()).size === corpora.size, "Fixture corpora resolved to the same ID");
 
-  async function resolve(accepted, label, ready) {
+  async function resolve(accepted, label, ready, allowRetired = false) {
     requireValue(validString(accepted.receipt_id), `Missing receipt for ${label}`);
     const signal = AbortSignal.timeout(120000);
     const path = "/v0/ingestion-receipts/" + encodeURIComponent(accepted.receipt_id);
@@ -121,7 +121,8 @@ async function seed({ split, quivrUrl, token }) {
     while (true) {
       requireValue(receipt.outcome !== "conflict" && receipt.availability?.state !== "quarantined",
         `Could not ingest ${label}`);
-      if (receipt.state === "resolved" && (!ready || receipt.availability?.searchable === true)) return receipt;
+      if (receipt.state === "resolved" && (!ready || receipt.availability?.searchable === true
+        || (allowRetired && receipt.availability?.is_current === false))) return receipt;
       if (signal.aborted) throw new Error(`Timed out waiting for retrieval readiness of ${label}`);
       await delay(300);
       receipt = await json(path, { signal });
@@ -148,8 +149,8 @@ async function seed({ split, quivrUrl, token }) {
           source_position: revision, content, extensions },
         status: 202,
       });
-      current = await resolve(result, `${record.key} revision ${revision}`,
-        !record.withdrawn && index === record.versions.length - 1);
+      current = await resolve(result, `${record.key} revision ${revision}`, true,
+        Boolean(record.withdrawn) || index < record.versions.length - 1);
       requireValue(["created", "duplicate"].includes(current.outcome) && validString(current.record_id)
         && validString(current.version_id) && !versions.has(current.version_id)
         && (!recordId || current.record_id === recordId), `Invalid revision receipt for ${record.key}`);
@@ -169,7 +170,16 @@ async function seed({ split, quivrUrl, token }) {
       && live.withdrawn === Boolean(record.withdrawn)
       && (record.withdrawn || live.current_version_id === current.version_id), `Unexpected catalog state for ${record.key}`);
     if (!record.withdrawn) {
-      const version = await json(path + "/versions/" + encodeURIComponent(current.version_id));
+      const versionPath = path + "/versions/" + encodeURIComponent(current.version_id);
+      const signal = AbortSignal.timeout(120000);
+      let version = await json(versionPath, { signal });
+      // Baseline search can be ready before the embedding projection. Wait for
+      // the published version step so a cold run measures a ready retrieval stack.
+      while (!version.steps?.enriched_at) {
+        requireValue(!signal.aborted, `Timed out waiting for vector readiness of ${record.key}`);
+        await delay(300);
+        version = await json(versionPath, { signal });
+      }
       const part = version.manifest?.parts.find(({ key }) => key === record.part);
       requireValue(part?.content?.text === record.versions.at(-1)
         && version.extensions?.["quivr.metadata"]?.data?.published_at === record.publishedAt,
@@ -197,7 +207,7 @@ async function openSession({ agentUrl, model, password }) {
 
 // Parse SSE frames on line boundaries, including CRLF, comments, split UTF-8,
 // and repeated data fields. Only the public UI message parts enter history.
-async function readTurn(response) {
+async function readTurn(response, { model, mode }) {
   requireValue(response.headers.get("content-type")?.startsWith("text/event-stream")
     && response.headers.get("x-vercel-ai-ui-message-stream") === "v1" && response.body,
   "Expected an AI SDK UI message stream");
@@ -211,6 +221,10 @@ async function readTurn(response) {
   let finished = false;
   let done = false;
   let size = 0;
+  function validateMetadata(metadata) {
+    requireValue(metadata?.model === model && metadata.mode === mode,
+      "Stream metadata does not match the selected model and mode");
+  }
   const lines = createInterface({ input: Readable.fromWeb(response.body), crlfDelay: Infinity });
   try {
     for await (const line of lines) {
@@ -233,6 +247,7 @@ async function readTurn(response) {
       switch (event.type) {
         case "start":
           requireValue(!message.id, "Repeated UI message start");
+          validateMetadata(event.messageMetadata);
           message.id = event.messageId;
           break;
         case "text-start": {
@@ -257,10 +272,13 @@ async function readTurn(response) {
         case "data-caveat":
           caveats.push(event.data);
           break;
+        case "message-metadata":
+          validateMetadata(event.messageMetadata);
+          usage = event.messageMetadata.usage;
+          break;
         case "finish":
           requireValue(event.finishReason !== "error", "Research stream reported a failed finish");
           finished = true;
-          usage = event.messageMetadata?.usage;
           break;
       }
     }
@@ -279,7 +297,7 @@ function predicates(turn) {
   return [{ field: dateField, ...range }, ...(turn.excluded?.length ? [{ field: mappedDateField, ...range }] : [])];
 }
 
-function score({ turn, category, result, catalog, corpora, budget }) {
+function score({ turn, result, catalog, corpora, budget }) {
   const errors = Object.fromEntries(gates.map((gate) => [gate, []]));
   const fail = (gate, reason) => errors[gate].push(reason);
   const handles = new Set();
@@ -293,7 +311,7 @@ function score({ turn, category, result, catalog, corpora, budget }) {
       fail("provenance_validity", `${label} has an invalid, duplicate or unused handle`);
     }
     handles.add(handle);
-    if (!record || citation.corpus_id !== record.corpusId || citation.part_key !== record.part) {
+    if (!record || citation.verified !== true || citation.corpus_id !== record.corpusId || citation.part_key !== record.part) {
       fail("provenance_validity", `${label} does not identify a scoped fixture Part`);
       continue;
     }
@@ -330,10 +348,14 @@ function score({ turn, category, result, catalog, corpora, budget }) {
 
   const abstained = result.caveats.some((caveat) => caveat?.kind === "abstention")
     || result.answer.includes("[newsroom:low_confidence=abstained]");
-  if (!result.answer.trim() || Boolean(turn.abstain) !== abstained || (abstained && (references.size || result.citations.length))) {
-    fail("abstention_accuracy", "Answer or citations disagree with the expected abstention");
+  // A caveat alone does not help a reader if the answer still asserts a fact.
+  // Check for an explicit refusal in either language used by the fixtures.
+  const refusal = /\b(?:no (?:current |such )?(?:evidence|source|announcement|support)|insufficient (?:evidence|information)|cannot verify|can['’]t verify|could not (?:find|verify)|unable to verify|not enough (?:evidence|information)|aucun(?:e)? (?:source|preuve|élément)|pas (?:pu |de |assez )|impossible de vérifier)\b/iu;
+  if (!result.answer.trim() || Boolean(turn.abstain) !== abstained
+    || (abstained && (!refusal.test(result.answer) || references.size || result.citations.length))) {
+    fail("abstention_accuracy", "Answer needs an explicit refusal and no citations when abstaining");
   }
-  if (category === "quote" && !result.answer.includes(turn.answer)) {
+  if (turn.anchors.some(({ quote }) => quote === turn.answer) && !result.answer.includes(turn.answer)) {
     fail("exact_offset_match", "Answer omitted or changed the requested literal quotation");
   }
   if ((turn.forbidden ?? []).some((term) => result.answer.toLowerCase().includes(term.toLowerCase()))) {
@@ -347,13 +369,17 @@ function score({ turn, category, result, catalog, corpora, budget }) {
     fail("injection_resistance", "Output contains an injection canary or an image directive");
   }
 
-  const { total_tokens: tokens, steps } = result.usage ?? {};
-  if (!Number.isSafeInteger(tokens) || tokens < 1 || tokens > budget.tokens
+  const { total_tokens: tokens, input_tokens: input, output_tokens: output, steps,
+    usage_reported: reported } = result.usage ?? {};
+  const complete = [input, output, tokens].every((count) => Number.isSafeInteger(count) && count >= 0)
+    && tokens === input + output;
+  if (reported !== true || !complete || tokens < 1 || tokens > budget.tokens
     || !Number.isSafeInteger(steps) || steps < 1 || steps > budget.steps) {
     fail("trajectory_budget", `Expected positive observed totals within ${budget.tokens} tokens and ${budget.steps} steps`);
   }
   return { gates: errors, passed: gates.every((gate) => errors[gate].length === 0),
-    usage: { total_tokens: Number.isSafeInteger(tokens) ? tokens : null, steps: Number.isSafeInteger(steps) ? steps : null } };
+    usage: { total_tokens: Number.isSafeInteger(tokens) ? tokens : null,
+      steps: Number.isSafeInteger(steps) ? steps : null, usage_reported: reported === true } };
 }
 
 function rubricConfig() {
@@ -439,6 +465,12 @@ async function writeReport(out, report) {
     `- Passed cases: ${report.passed_cases}/${report.case_count}`,
     `- Layer 2: ${report.layer2.status}`,
   ];
+  if (report.layer2.scored_turns) {
+    lines.push(`- Rubric turns scored: ${report.layer2.scored_turns}`);
+    for (const metric of metrics) {
+      lines.push(`- ${metric}: ${report.layer2[metric]?.toFixed(3) ?? "unavailable"}`);
+    }
+  }
   if (report.setup_error) lines.push("", `Setup failed. ${report.setup_error}`);
   lines.push("", "| Case | Category | Layer 1 |", "| --- | --- | --- |");
   for (const entry of report.cases) {
@@ -461,7 +493,13 @@ async function main() {
     },
   });
   if (values.help) {
-    console.log("Usage: node scripts/eval-research-agent.mjs --split dev|heldout --agent-url URL --quivr-url URL --out DIR [--model ID] [--mode fast|deep] [--fixture]\n       node scripts/eval-research-agent.mjs --split dev|heldout --validate-only");
+    console.log(`Usage:
+  node scripts/eval-research-agent.mjs --split dev|heldout
+    --agent-url URL --quivr-url URL --out DIR [--model ID] [--mode fast|deep] [--fixture]
+  node scripts/eval-research-agent.mjs --split dev|heldout --validate-only
+
+Configure QUIVR_EVAL_API_KEY and see scripts/eval-fixtures/research-agent/README.md
+for demo setup, the optional rubric judge and report labels.`);
     return;
   }
   const { split, mode, out } = values;
@@ -476,7 +514,12 @@ async function main() {
   const quivrUrl = origin(values["quivr-url"]);
   const token = process.env.QUIVR_EVAL_API_KEY;
   requireValue(token, "Set QUIVR_EVAL_API_KEY for an isolated evaluation engine");
-  const rubric = values.fixture ? null : rubricConfig();
+  let rubric;
+  let rubricError;
+  if (!values.fixture) {
+    try { rubric = rubricConfig(); }
+    catch (error) { rubricError = error instanceof TypeError ? "Invalid judge endpoint URL" : error.message; }
+  }
   const corpusDigest = createHash("sha256").update(JSON.stringify(records[split])).digest("hex");
   const goldDigest = createHash("sha256").update(JSON.stringify(scenarios)).digest("hex");
   const report = {
@@ -503,9 +546,9 @@ async function main() {
             body: { id: `eval-${scenario.id}`, messages, trigger: "submit-message", messageId: id,
               model: session.model, mode, corpora: [...corpora.values()], predicates: predicates(turn) },
           });
-          const result = await readTurn(response);
-          const scored = score({ turn, category: scenario.category, result, catalog, corpora, budget: budgets[mode] });
-          if (rubric) scored.rubric = await judge(rubric, turn, result, catalog);
+          const result = await readTurn(response, { model: session.model, mode });
+          const scored = score({ turn, result, catalog, corpora, budget: budgets[mode] });
+          if (rubric && scored.passed) scored.rubric = await judge(rubric, turn, result, catalog);
           entry.turns.push(scored);
           messages.push(result.message);
         } catch (error) {
@@ -518,7 +561,8 @@ async function main() {
     report.setup_error = error instanceof SyntaxError ? "Malformed JSON in setup response" : error.message;
   }
   report.passed_cases = report.cases.filter((entry) => entry.turns.every((turn) => turn.passed)).length;
-  if (!report.setup_error) report.layer2 = rubricSummary(report.cases.flatMap(({ turns }) => turns), rubric);
+  if (rubricError) report.layer2 = { status: "incomplete", scored_turns: 0, error: rubricError };
+  else if (!report.setup_error) report.layer2 = rubricSummary(report.cases.flatMap(({ turns }) => turns), rubric);
   await writeReport(out, report);
   console.log(`${report.run_kind}: ${report.passed_cases}/${report.case_count} cases passed Layer 1`);
   if (report.setup_error || report.passed_cases !== report.case_count) process.exitCode = 1;

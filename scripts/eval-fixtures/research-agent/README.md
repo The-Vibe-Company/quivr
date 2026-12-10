@@ -20,7 +20,7 @@ node scripts/eval-research-agent.mjs --split dev \
 ```
 
 The runner logs in, verifies the session's model allowlist, seeds only the
-selected split and waits for its current revisions to become searchable. Its
+selected split and waits for its current revisions and vectors to be searchable. Its
 corpus names and idempotency keys are stable. Start with an empty engine for
 a cold run. If developing against an existing engine, reuse the same authored
 fixtures or start a fresh isolated engine. Correction and withdrawal fixtures
@@ -51,7 +51,8 @@ Optional Layer 2 sends the structured rubric to an OpenAI-compatible chat
 completions endpoint. Set `EVAL_JUDGE_URL` to the full endpoint and configure
 `EVAL_JUDGE_KEY` and `EVAL_JUDGE_MODEL`. It rates faithfulness, attribution
 precision and completeness, and supplies the abstention labels used for F1.
-Judge failures are recorded separately from Layer 1. Reports omit raw answer
+Only Layer 1 passing turns go to the judge. Judge failures and partial
+coverage are recorded separately from Layer 1. Reports omit raw answer
 and stream content.
 
 ```sh
