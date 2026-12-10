@@ -428,8 +428,8 @@ func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRan
 // period is the JSON text of the interval a day bucket falls in, or "" when
 // the day lies outside the range kept.
 func period(raw json.RawMessage, interval string, days dayRange) (string, bool) {
-	var value string
-	if json.Unmarshal(raw, &value) != nil {
+	value, ok := snapshotDateText(raw)
+	if !ok {
 		return "", false
 	}
 	day, err := time.Parse(time.RFC3339, value)
@@ -440,13 +440,92 @@ func period(raw json.RawMessage, interval string, days dayRange) (string, bool) 
 		return "", true
 	}
 	switch interval {
+	case "day":
+		// A snapshot's day bucket is already the canonical JSON text of the
+		// day PostgreSQL truncated it to. Re-encoding the parsed time would
+		// rewrite the same bytes; the merge reads up to a hundred thousand of
+		// them per Corpus, so keep the text it was given when it already has
+		// the fixed layout the formatter below would produce.
+		if canonicalDayText(raw) {
+			return string(raw), true
+		}
 	case "month":
 		day = time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, time.UTC)
 	case "year":
 		day = time.Date(day.Year(), 1, 1, 0, 0, 0, 0, time.UTC)
 	}
-	text, _ := json.Marshal(day.Format("2006-01-02T15:04:05Z"))
-	return string(text), true
+	return quoteDay(day), true
+}
+
+// snapshotDateText unquotes a snapshot bucket's JSON string without the
+// allocation and reflection of json.Unmarshal. Dates never need escaping, but
+// an escaped or non-string value still takes the general decoder so the merge
+// keeps refusing anything a plain JSON read would refuse.
+func snapshotDateText(raw []byte) (string, bool) {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		inner := raw[1 : len(raw)-1]
+		simple := true
+		for _, c := range inner {
+			if c == '\\' || c < 0x20 {
+				simple = false
+				break
+			}
+		}
+		if simple {
+			return string(inner), true
+		}
+	}
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// canonicalDayText reports that raw is exactly a quoted 2006-01-02T15:04:05Z
+// instant, the layout quoteDay writes. Formatting such an instant returns its
+// own text, so interval "day" can keep it instead of re-encoding it.
+func canonicalDayText(raw []byte) bool {
+	if len(raw) != 22 || raw[0] != '"' || raw[21] != '"' {
+		return false
+	}
+	inner := raw[1:21]
+	for i, c := range inner {
+		switch i {
+		case 4, 7:
+			if c != '-' {
+				return false
+			}
+		case 10:
+			if c != 'T' {
+				return false
+			}
+		case 13, 16:
+			if c != ':' {
+				return false
+			}
+		case 19:
+			if c != 'Z' {
+				return false
+			}
+		default:
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// quoteDay writes the JSON text of a day the way json.Marshal would, without
+// the string copy and reflection. The layout is fixed ASCII, so it never needs
+// escaping.
+func quoteDay(day time.Time) string {
+	buf := make([]byte, 0, 22)
+	buf = append(buf, '"')
+	buf = day.AppendFormat(buf, "2006-01-02T15:04:05Z")
+	buf = append(buf, '"')
+	return string(buf)
 }
 
 type snapshotTarget struct {
