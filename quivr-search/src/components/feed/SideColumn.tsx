@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import { plural } from "../../lib/format";
 import type { FeedItem } from "../../lib/feed";
 import { daily, dayLabel, hourly, shortDay } from "../../lib/moments";
@@ -7,13 +8,16 @@ import type { Topic } from "../../lib/stats";
 const titleCase = (text: string) =>
   text.replace(/(^|[\s-])(\p{Ll})/gu, (_, before: string, letter: string) => before + letter.toUpperCase());
 
+const fold = (text: string) =>
+  text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
+
 /**
  * Beside the feed: the topics of the moment, the words and names that come
  * back most in the titles of the period (a click searches them, a second
  * click clears the search), and the articles of the last seven days, one bar
  * per day (a click picks the day), or of the day picked, hour by hour.
  */
-export function SideColumn({
+export const SideColumn = memo(function SideColumn({
   topics: subjects,
   query,
   span,
@@ -44,15 +48,24 @@ export function SideColumn({
   now: number;
 }) {
   const top = Math.max(1, ...subjects.map((t) => t.count));
-  const fold = (text: string) =>
-    text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
-  const times = span.map((i) => i.received_at || i.published_at);
-  const week = daily(times, now).map((d) =>
-    counts ? { ...d, count: counts.get(d.day) ?? d.count } : d,
-  );
-  const loaded = hourly(times, day || week[week.length - 1].day, now);
-  const today = loaded.today;
-  const hours = hourCounts || loaded.counts;
+  const foldedQuery = fold(query);
+  const week = useMemo(() => {
+    const days = daily([], now);
+    if (counts && days.every((d) => counts.has(d.day))) {
+      return days.map((d) => ({ ...d, count: counts.get(d.day) ?? d.count }));
+    }
+    const times = span.map((i) => i.received_at || i.published_at);
+    return daily(times, now).map((d) =>
+      counts ? { ...d, count: counts.get(d.day) ?? d.count } : d,
+    );
+  }, [span, counts, now]);
+  const loaded = useMemo(() => {
+    if (!day || hourCounts) return null;
+    const times = span.map((i) => i.received_at || i.published_at);
+    return hourly(times, day, now);
+  }, [span, day, hourCounts, now]);
+  const today = hourCounts ? day === week[week.length - 1].day : !!loaded?.today;
+  const hours = hourCounts || loaded?.counts || [];
   const bars = day ? hours : week.map((d) => d.count);
   const total = bars.reduce((sum, n) => sum + n, 0);
   const most = Math.max(1, ...bars);
@@ -66,7 +79,7 @@ export function SideColumn({
           </div>
           <ol className="topics">
             {subjects.map((t, index) => {
-              const active = fold(query) === fold(t.label);
+              const active = foldedQuery === fold(t.label);
               return (
                 <li key={t.label}>
                   <button
@@ -164,4 +177,4 @@ export function SideColumn({
       </section>
     </aside>
   );
-}
+});
