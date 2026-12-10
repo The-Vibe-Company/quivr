@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -303,4 +304,97 @@ func BenchmarkRenditions(b *testing.B) {
 			}
 		}
 	})
+}
+
+// orientPerPixel is orient with the orientation switch inside the pixel
+// loop, kept as the reference the hoisted loop must match.
+func orientPerPixel(src *image.RGBA, orientation int) *image.RGBA {
+	if orientation < 2 || orientation > 8 {
+		return src
+	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dw, dh := w, h
+	if orientation >= 5 {
+		dw, dh = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		for x := 0; x < dw; x++ {
+			var sx, sy int
+			switch orientation {
+			case 2:
+				sx, sy = w-1-x, y
+			case 3:
+				sx, sy = w-1-x, h-1-y
+			case 4:
+				sx, sy = x, h-1-y
+			case 5:
+				sx, sy = y, x
+			case 6:
+				sx, sy = y, h-1-x
+			case 7:
+				sx, sy = w-1-y, h-1-x
+			case 8:
+				sx, sy = w-1-y, x
+			}
+			si, di := src.PixOffset(sx, sy), dst.PixOffset(x, y)
+			copy(dst.Pix[di:di+4], src.Pix[si:si+4])
+		}
+	}
+	return dst
+}
+
+func noiseRGBA(w, h int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			c := noise(x, y)
+			c.A = uint8(x*7 + y*13)
+			img.SetRGBA(x, y, color.RGBA(c))
+		}
+	}
+	return img
+}
+
+// Every orientation, including the out-of-range ones, is pixel-identical to
+// the per-pixel reference, on degenerate, odd and non-square sizes and on a
+// subimage with a non-zero origin.
+func TestOrientMatchesPerPixel(t *testing.T) {
+	for _, size := range []image.Point{{0, 0}, {0, 5}, {1, 1}, {1, 7}, {7, 1}, {2, 3}, {13, 9}, {64, 33}} {
+		src := noiseRGBA(size.X, size.Y)
+		for orientation := 0; orientation <= 9; orientation++ {
+			got, want := orient(src, orientation), orientPerPixel(src, orientation)
+			if got.Bounds() != want.Bounds() || !bytes.Equal(got.Pix, want.Pix) {
+				t.Errorf("%v orientation %d: differs from the per-pixel reference", size, orientation)
+			}
+		}
+	}
+	parent := noiseRGBA(40, 30)
+	crop := image.Rect(5, 3, 36, 20)
+	sub := parent.SubImage(crop).(*image.RGBA)
+	moved := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
+	xdraw.Draw(moved, moved.Bounds(), sub, crop.Min, xdraw.Src)
+	for orientation := 2; orientation <= 8; orientation++ {
+		got, want := orient(sub, orientation), orientPerPixel(moved, orientation)
+		if got.Bounds() != want.Bounds() || !bytes.Equal(got.Pix, want.Pix) {
+			t.Errorf("subimage orientation %d: differs from the per-pixel reference", orientation)
+		}
+	}
+}
+
+// The per-pixel switch against the hoisted loop on a 1024x768 preview.
+func BenchmarkOrient(b *testing.B) {
+	src := noiseRGBA(1024, 768)
+	for _, orientation := range []int{2, 3, 4, 6, 8} {
+		b.Run(fmt.Sprintf("orientation=%d/per-pixel", orientation), func(b *testing.B) {
+			for b.Loop() {
+				orientPerPixel(src, orientation)
+			}
+		})
+		b.Run(fmt.Sprintf("orientation=%d/hoisted", orientation), func(b *testing.B) {
+			for b.Loop() {
+				orient(src, orientation)
+			}
+		})
+	}
 }

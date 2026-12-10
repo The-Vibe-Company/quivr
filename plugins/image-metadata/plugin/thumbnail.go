@@ -182,37 +182,55 @@ func opaque(img image.Image) bool {
 // orient applies an EXIF orientation (1-8) so the result displays upright:
 // 2 mirrors horizontally, 3 rotates 180°, 4 mirrors vertically, 5 transposes,
 // 6 rotates 90° clockwise, 7 transverses and 8 rotates 90° counter-clockwise.
+// The orientation is resolved once into the source pixel of the destination
+// origin and the source steps of one destination column and row, so the
+// copy loop does not branch on it per pixel.
 func orient(src *image.RGBA, orientation int) *image.RGBA {
 	if orientation < 2 || orientation > 8 {
 		return src
 	}
-	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	sb := src.Bounds()
+	w, h := sb.Dx(), sb.Dy()
 	dw, dh := w, h
 	if orientation >= 5 {
 		dw, dh = h, w
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	for y := 0; y < dh; y++ {
-		for x := 0; x < dw; x++ {
-			var sx, sy int
-			switch orientation {
-			case 2:
-				sx, sy = w-1-x, y
-			case 3:
-				sx, sy = w-1-x, h-1-y
-			case 4:
-				sx, sy = x, h-1-y
-			case 5:
-				sx, sy = y, x
-			case 6:
-				sx, sy = y, h-1-x
-			case 7:
-				sx, sy = w-1-y, h-1-x
-			case 8:
-				sx, sy = w-1-y, x
-			}
-			si, di := src.PixOffset(sx, sy), dst.PixOffset(x, y)
-			copy(dst.Pix[di:di+4], src.Pix[si:si+4])
+	if w == 0 || h == 0 {
+		return dst
+	}
+	// at is the Pix offset of stored pixel (x, y), relative to sb.Min.
+	at := func(x, y int) int { return src.PixOffset(sb.Min.X+x, sb.Min.Y+y) }
+	right, down := 4, src.Stride
+	var origin, stepX, stepY int
+	switch orientation {
+	case 2:
+		origin, stepX, stepY = at(w-1, 0), -right, down
+	case 3:
+		origin, stepX, stepY = at(w-1, h-1), -right, -down
+	case 4:
+		origin, stepX, stepY = at(0, h-1), right, -down
+	case 5:
+		origin, stepX, stepY = at(0, 0), down, right
+	case 6:
+		origin, stepX, stepY = at(0, h-1), -down, right
+	case 7:
+		origin, stepX, stepY = at(w-1, h-1), -down, -right
+	case 8:
+		origin, stepX, stepY = at(w-1, 0), down, -right
+	}
+	for y := range dh {
+		row := dst.Pix[y*dst.Stride:][:4*dw]
+		si := origin + y*stepY
+		if stepX == right {
+			copy(row, src.Pix[si:si+4*dw])
+			continue
+		}
+		for di := 0; di < len(row); di += 4 {
+			s := src.Pix[si : si+4 : si+4]
+			d := row[di : di+4 : di+4]
+			d[0], d[1], d[2], d[3] = s[0], s[1], s[2], s[3]
+			si += stepX
 		}
 	}
 	return dst
