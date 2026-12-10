@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,9 +11,9 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/routing"
 )
 
-// Owns batched recoverRouting: constant O(1) PG round trips on a 256-record
-// batch, queuing both current and distinct desired versions, skipping withdrawn
-// records, inheriting receipt work queues, and idempotent replay.
+// Owns batched recoverRouting: bounded candidate lookups and O(1) PG round
+// trips on 256 records, queuing both current and distinct desired versions,
+// skipping withdrawn records, inheriting receipt work queues, and idempotent replay.
 func TestRoutingRecoveryBatch256AndIdempotency(t *testing.T) {
 	if IsolatedAdapterDatabases() {
 		t.Parallel()
@@ -97,6 +98,30 @@ func TestRoutingRecoveryBatch256AndIdempotency(t *testing.T) {
 	if stats.sqlRTTs > 8 || stats.batchRTTs > 1 {
 		t.Fatalf("recoverRouting used sqlRTTs=%d batchRTTs=%d for 256 records, want sqlRTTs<=8 batchRTTs<=1", stats.sqlRTTs, stats.batchRTTs)
 	}
+	var candidates []rttEntry
+	for _, entry := range stats.entries {
+		if strings.Contains(entry.sql, "routing_coverage_gaps") && strings.Contains(entry.sql, "accepted_revisions") {
+			candidates = append(candidates, entry)
+		}
+	}
+	if len(candidates) != 1 {
+		t.Fatalf("captured %d recovery candidate queries, want 1", len(candidates))
+	}
+	var plan []struct{ Plan recoveryPlanNode }
+	if err := f.pool.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+candidates[0].sql, candidates[0].args...).Scan(&plan); err != nil {
+		t.Fatalf("explain recovery candidates: %v", err)
+	}
+	if len(plan) != 1 {
+		t.Fatalf("EXPLAIN returned %d plans, want 1", len(plan))
+	}
+	// Allow headroom over three key lookups per input, while catching scans
+	// that repeatedly visit other rows in the same Organization.
+	visits := plan[0].Plan.candidateLookupVisits()
+	const maxVisits = 4 * (routingBatch + 10)
+	if visits == 0 || visits > maxVisits {
+		t.Fatalf("recovery candidate query visited %.0f rows, want 1..%d for %d input versions", visits, maxVisits, routingBatch+10)
+	}
+	t.Logf("recovery candidate lookups visited %.0f rows (limit %d)", visits, maxVisits)
 
 	// Idempotent replay from cursor='' must insert 0 rows and skip observeQueueRecords.
 	if _, err := f.pool.Exec(ctx, `UPDATE routing_operations SET phase='recovery',cursor_organization='',cursor_record='' WHERE id=$1`, epoch); err != nil {
@@ -116,6 +141,12 @@ func TestRoutingRecoveryBatch256AndIdempotency(t *testing.T) {
 	if queued != 250 {
 		t.Fatalf("serving_projections after idempotent replay = %d, want 250", queued)
 	}
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM pipeline_plan_work WHERE kind='serving_projection' AND organization=$1`, f.org).Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	if pinned != 250 {
+		t.Fatalf("serving projection pins after idempotent replay = %d, want 250", pinned)
+	}
 
 	// Next step sees empty trailing page and advances to cleanup.
 	if _, err := store.StepRouting(ctx, f.org, epoch); err != nil {
@@ -128,4 +159,24 @@ func TestRoutingRecoveryBatch256AndIdempotency(t *testing.T) {
 	if phase != "cleanup" {
 		t.Fatalf("phase after trailing empty recovery page = %q, want cleanup", phase)
 	}
+}
+
+type recoveryPlanNode struct {
+	Relation string             `json:"Relation Name"`
+	Rows     float64            `json:"Actual Rows"`
+	Filtered float64            `json:"Rows Removed by Filter"`
+	Loops    float64            `json:"Actual Loops"`
+	Plans    []recoveryPlanNode `json:"Plans"`
+}
+
+func (p recoveryPlanNode) candidateLookupVisits() float64 {
+	var visits float64
+	switch p.Relation {
+	case "record_versions", "records", "accepted_revisions":
+		visits = (p.Rows + p.Filtered) * p.Loops
+	}
+	for _, child := range p.Plans {
+		visits += child.candidateLookupVisits()
+	}
+	return visits
 }
