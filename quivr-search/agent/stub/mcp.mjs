@@ -60,6 +60,20 @@ export const RECORDS = {
     corpus: "crp_a", source: "harbour-news", title: "Harbour footbridge", modality: "text", language: "en",
     published_at: "2025-03-05T08:00:00Z", versions: [{ id: "ver_harbour_1", parts: { body: "The harbour footbridge opened to walkers on 3 March 2025, after two years of works." } }],
   },
+  // Nine notes that share most of their words with a long question, then a document with a title of its own: a
+  // search on the whole question returns the notes first and, at the engine's limit, never reaches the document.
+  ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`rec_note_${i + 1}`, {
+    corpus: "crp_a", source: "notes", title: `Quarterly note ${i + 1}`, modality: "text", language: "en",
+    published_at: "2025-02-01T08:00:00Z", versions: [{ id: `ver_note_${i + 1}`, parts: { body: "What was said about the document: nothing was recorded on this subject." } }],
+  }])),
+  rec_charter: {
+    corpus: "crp_a", source: "harbour-office", title: "Ferry Safety Charter", modality: "text", language: "fr",
+    published_at: "2025-01-10T08:00:00Z", versions: [{ id: "ver_charter_1", parts: { body: "Preamble.\n\nEvery ferry carries one lifebuoy per ten passengers.\n\nThe crew drills each month." } }],
+  },
+  rec_log: {
+    corpus: "crp_a", source: "harbour-office", title: "Lifebuoy Inspection Log", modality: "text", language: "fr",
+    published_at: "2025-01-12T08:00:00Z", versions: [{ id: "ver_log_1", parts: { body: "Inspection entries.\n\nThe starboard lifebuoy was replaced in May." } }],
+  },
   rec_private: {
     corpus: "crp_private", source: "interne", title: "Note interne", modality: "text", published_at: "2025-01-01T00:00:00Z",
     versions: [{ id: "ver_private_1", parts: { body: "Le pont à haubans: note interne hors périmètre." } }],
@@ -126,7 +140,7 @@ function search(args, allowed, leakImages = false, omitSource = false) {
     for (const [partKey, text] of Object.entries(version.parts)) {
       if (modalities && !modalities.includes(r.partModality?.[partKey] ?? r.modality) && !leakImages) continue;
       for (const p of passages(text)) {
-        if (want.some((t) => p.text.toLowerCase().includes(t))) items.push(hitOf(id, r, version, partKey, p, 0));
+        if (want.some((t) => p.text.toLowerCase().includes(t) || r.title.toLowerCase().includes(t))) items.push(hitOf(id, r, version, partKey, p, 0));
       }
     }
   }
