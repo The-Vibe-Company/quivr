@@ -5,7 +5,6 @@ const MODES: Array<[AgentMode, string, string]> = [
   ["fast", "Rapide", "Quelques recherches, une réponse en quelques secondes"],
   ["deep", "Approfondi", "Plus de requêtes et de lectures avant de répondre"],
 ];
-const MODALITY_LABELS = { text: "Textes", image: "Images", audio: "Audio", all: "Tout" } as const;
 
 /**
  * The question box: the prompt, the model and the mode it is sent with, and
@@ -64,16 +63,6 @@ export function AgentComposer({
       kind: "Corpus",
       remove: () => onScope({ ...scope, corpora: scope.corpora.filter((c) => c !== id) }),
     })),
-    ...(scope.modality && scope.modality !== "all"
-      ? [
-          {
-            key: "modality",
-            label: MODALITY_LABELS[scope.modality],
-            kind: "Type",
-            remove: () => onScope({ ...scope, modality: undefined }),
-          },
-        ]
-      : []),
     ...scope.predicates.map((p, i) => ({
       key: `filter:${i}:${p.filter.field}`,
       label: p.label,

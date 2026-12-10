@@ -1,6 +1,5 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
 import type { CitationData } from "../../lib/agent";
-import type { ImageItem } from "../../lib/images";
 import { LoadingState } from "../ui";
 import { VerifiedBadge } from "./CitationPill";
 
@@ -9,23 +8,20 @@ const RecordPage = lazy(() =>
   Promise.all([import("../explorer/RecordPage"), import("../../explorer.css")]).then(([m]) => ({ default: m.RecordPage })),
 );
 const AudioPlayer = lazy(() => import("../audio/AudioPlayer").then((m) => ({ default: m.AudioPlayer })));
-const ImageLightbox = lazy(() => import("../images/ImageLightbox").then((m) => ({ default: m.ImageLightbox })));
 
 /**
  * A citation opened in place, the conversation kept beneath: a passage of
  * text in the document page with the passage marked, a recording in the
- * player at the passage, an image in the lightbox. Closing returns the focus
- * to what opened it.
+ * player at the passage. Closing returns the focus to what opened it. (No
+ * image is cited: photos and captions never reach the model.)
  */
 export function SourceDrawer({
   citation,
-  corpusName,
   onClose,
   onExplorer,
   onUnauthorized,
 }: {
   citation: CitationData;
-  corpusName: (id: string) => string;
   onClose: () => void;
   onExplorer: (record: string) => void;
   onUnauthorized: () => void;
@@ -38,7 +34,7 @@ export function SourceDrawer({
             record_id: citation.record_id,
             version_id: citation.version_id,
             title: citation.title,
-            audio: { ...citation.audio, part_key: citation.audio.part_key },
+            audio: citation.audio,
           }}
           startMs={citation.start_ms || 0}
           query={citation.quote}
@@ -51,38 +47,6 @@ export function SourceDrawer({
         />
       </Suspense>
     );
-  if (citation.modality === "image" && citation.image) {
-    const item: ImageItem = {
-      record_id: citation.record_id,
-      version_id: citation.version_id,
-      corpus_id: citation.corpus_id,
-      headline: citation.title,
-      caption: citation.quote,
-      source: citation.source || "",
-      created_at: citation.published_at || null,
-      media: citation.image,
-    };
-    return (
-      <Suspense fallback={null}>
-        <ImageLightbox
-          items={[item]}
-          index={0}
-          corpusName={corpusName}
-          onIndex={() => {}}
-          onClose={onClose}
-          onSimilar={() => {
-            onClose();
-            onExplorer(citation.record_id);
-          }}
-          onExplore={(id) => {
-            onClose();
-            onExplorer(id);
-          }}
-          onUnauthorized={onUnauthorized}
-        />
-      </Suspense>
-    );
-  }
   return <TextDrawer citation={citation} onClose={onClose} onExplorer={onExplorer} onUnauthorized={onUnauthorized} />;
 }
 
@@ -98,7 +62,16 @@ function TextDrawer({
   onUnauthorized: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  // Closed while still in the page, so the browser hands the focus back
+  // before React removes it; inert content cannot take the focus after.
+  const close = () => {
+    if (ref.current?.open) ref.current.close();
+    onClose();
+  };
   useEffect(() => {
+    // Back to the pill or source card that opened it, once closed: closing
+    // a dialog already taken out of the page would leave the focus on <body>.
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = ref.current!;
     dialog.showModal();
     const prior = document.body.style.overflow;
@@ -106,6 +79,7 @@ function TextDrawer({
     return () => {
       if (dialog.open) dialog.close();
       document.body.style.overflow = prior;
+      if (opener?.isConnected) opener.focus();
     };
   }, []);
   return (
@@ -115,11 +89,17 @@ function TextDrawer({
       aria-labelledby="agent-drawer-title"
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        close();
+      }}
+      // Escape may close the dialog without a cancel event (the browser's
+      // close watcher): the page follows. A close event queued by an effect
+      // that reopened the dialog since (StrictMode) is not one.
+      onClose={() => {
+        if (!ref.current?.open) onClose();
       }}
       onClick={(event) => {
         // A click on the backdrop, outside the panel, closes it.
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) close();
       }}
     >
       <div className="agent-drawer-panel">
@@ -136,7 +116,7 @@ function TextDrawer({
           <button type="button" className="button small quiet" onClick={() => onExplorer(citation.record_id)}>
             Ouvrir dans l’Explorer
           </button>
-          <button type="button" className="agent-drawer-close" aria-label="Fermer la source" onClick={onClose}>
+          <button type="button" className="agent-drawer-close" aria-label="Fermer la source" onClick={close}>
             <svg width={16} height={16} viewBox="0 0 24 24" aria-hidden="true">
               <path d="M18 6 6 18M6 6l12 12" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />
             </svg>
@@ -147,7 +127,7 @@ function TextDrawer({
             <RecordPage
               id={citation.record_id}
               expectedVersion={citation.version_id}
-              onBack={onClose}
+              onBack={close}
               onUnauthorized={onUnauthorized}
               highlight={{ partKey: citation.part_key, start: citation.start, end: citation.end, quote: citation.quote }}
             />

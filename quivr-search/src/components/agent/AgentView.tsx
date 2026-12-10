@@ -43,14 +43,14 @@ const STARTERS: Array<{ title: string; prompt: string }> = [
 
 // The facade's answer to a refused stream, in words a reader can act on.
 async function refusal(response: Response) {
-  let code = "";
+  let said = "";
   try {
-    const data = (await response.clone().json()) as { code?: string; message?: string };
-    code = data.code || "";
+    const data = (await response.clone().json()) as { error?: string };
+    said = typeof data.error === "string" ? data.error : "";
   } catch {
-    code = "";
+    said = "";
   }
-  if (response.status === 400 && code.includes("model")) return "Ce modèle n’est plus proposé. Choisissez-en un autre.";
+  if (response.status === 400 && said.includes("model")) return "Ce modèle n’est plus proposé. Choisissez-en un autre.";
   if (response.status === 503) return "L’agent est indisponible pour le moment.";
   if (response.status === 429) return "L’agent est très demandé. Réessayez dans un instant.";
   return "La recherche n’a pas pu aboutir. Réessayez.";
@@ -81,7 +81,6 @@ export function AgentView({
   );
   const [input, setInput] = useState(handoff?.query || "");
   const [inspected, setInspected] = useState<CitationData | null>(null);
-  const opener = useRef<HTMLElement | null>(null);
 
   // A handoff that arrives while the page is open replaces the scope.
   const taken = useRef(handoff);
@@ -145,16 +144,9 @@ export function AgentView({
     },
     [busy, model, sendMessage, clearError],
   );
-  const inspect = useCallback((citation: CitationData, from: HTMLElement | null) => {
-    opener.current = from;
-    setInspected(citation);
-  }, []);
-  const closeInspector = useCallback(() => {
-    setInspected(null);
-    // Back to the pill or source card that opened it.
-    const from = opener.current;
-    requestAnimationFrame(() => from?.isConnected && from.focus());
-  }, []);
+  const inspect = useCallback((citation: CitationData) => setInspected(citation), []);
+  // The drawer and the player give the focus back to what opened them.
+  const closeInspector = useCallback(() => setInspected(null), []);
 
   // New content follows the reader down unless they scrolled up to read.
   const end = useRef<HTMLDivElement>(null);
@@ -266,7 +258,6 @@ export function AgentView({
       {inspected && (
         <SourceDrawer
           citation={inspected}
-          corpusName={(id) => names.get(id) || id}
           onClose={closeInspector}
           onExplorer={(record) => onExplorer("", record)}
           onUnauthorized={onUnauthorized}

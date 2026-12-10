@@ -1,10 +1,11 @@
 // The research agent's browser contract (OpenBoard #35975, #35973): what
 // `POST /demo/agent/stream` sends as AI SDK UIMessageStream parts, what the
-// page posts back, and the pure helpers the view draws with. Nothing here
-// imports the AI SDK at run time, so the shell can read these types and the
-// Explorer handoff without loading the agent's chunk.
+// page posts back, and the pure helpers the view draws with. The types mirror
+// the harness's quivr-search/agent/contract.ts. Nothing here imports the AI
+// SDK at run time, so the shell can read these types and the Explorer
+// handoff without loading the agent's chunk.
 import type { UIMessage } from "ai";
-import type { MetadataFilter, Modality } from "./explore";
+import type { MetadataFilter } from "./explore";
 
 /** "Rapide" or "Approfondi": how much the agent may search before it answers. */
 export type AgentMode = "fast" | "deep";
@@ -47,6 +48,8 @@ export interface StepData {
   latency_ms?: number;
   record_id?: string;
   title?: string;
+  /** On an error: a fixed sentence, never provider or engine text. */
+  message?: string;
 }
 
 /** A passage the harness verified against the current Version's text. */
@@ -62,28 +65,51 @@ export interface CitationData {
   quote: string;
   title: string;
   published_at?: string;
+  accepted_at?: string;
   source?: string;
-  modality: "text" | "audio" | "image";
+  /** Photos and their captions never reach the model: no image citation. */
+  modality: "text" | "audio";
+  /** Audio: the passage on the media timeline. */
   start_ms?: number;
   end_ms?: number;
+  /** Audio: the recording's Part, when sent; the player opens on it. */
   audio?: { part_key: string; media_type: string; duration_ms?: number };
-  image?: { part_key: string; media_type: string; width?: number; height?: number; blob_id?: string };
+  verified: true;
 }
 
 export interface CaveatData {
-  kind: "abstention" | "low_confidence" | "degraded" | "excluded_corpora" | "unverified_dropped";
+  id: string;
+  kind:
+    | "abstention"
+    | "low_confidence"
+    | "degraded"
+    | "excluded_corpora"
+    | "unverified_dropped"
+    | "media_withheld"
+    | "budget_exhausted";
   message: string;
   corpora?: string[];
+  fields?: string[];
+  count?: number;
 }
 
 export interface AgentMetadata {
   model?: string;
   mode?: AgentMode;
+  usage?: {
+    steps: number;
+    total_tokens: number;
+    input_tokens: number;
+    output_tokens: number;
+    usage_reported: boolean;
+    tool_calls: number;
+  };
 }
 
 export type ResearchUIMessage = UIMessage<
   AgentMetadata,
-  { phase: PhaseData; step: StepData; citation: CitationData; caveat: CaveatData }
+  { phase: PhaseData; step: StepData; citation: CitationData; caveat: CaveatData },
+  Record<string, never>
 >;
 
 /** What the Explorer hands the agent: its search and filters, as scope. */
@@ -91,7 +117,6 @@ export interface AgentHandoff {
   query: string;
   /** The corpora picked; none for every corpus. */
   corpora: string[];
-  modality?: Modality;
   predicates: MetadataFilter[];
   /** The Explorer's own address, to go back to it as it was. */
   explorerParams: string;
@@ -102,7 +127,6 @@ export interface AgentHandoff {
 /** The scope the agent searches within, as chips the reader may remove. */
 export interface AgentScope {
   corpora: string[];
-  modality?: Modality;
   predicates: Array<{ filter: MetadataFilter; label: string }>;
   explorerParams?: string;
 }
@@ -113,7 +137,6 @@ export function requestBody(model: string, mode: AgentMode, scope: AgentScope) {
     model,
     mode,
     ...(scope.corpora.length ? { corpora: scope.corpora } : {}),
-    ...(scope.modality ? { modality: scope.modality } : {}),
     ...(scope.predicates.length ? { predicates: scope.predicates.map((p) => p.filter) } : {}),
   };
 }
@@ -121,7 +144,6 @@ export function requestBody(model: string, mode: AgentMode, scope: AgentScope) {
 export function scopeOfHandoff(handoff: AgentHandoff): AgentScope {
   return {
     corpora: handoff.corpora,
-    modality: handoff.modality,
     predicates: handoff.predicates.map((filter, i) => ({ filter, label: handoff.labels[i] || filter.field })),
     explorerParams: handoff.explorerParams,
   };

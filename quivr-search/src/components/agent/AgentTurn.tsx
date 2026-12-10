@@ -14,6 +14,8 @@ const CAVEAT_TITLES: Record<CaveatData["kind"], string> = {
   degraded: "Recherche dégradée",
   excluded_corpora: "Corpus écartés",
   unverified_dropped: "Citations écartées",
+  media_withheld: "Images non transmises",
+  budget_exhausted: "Recherche écourtée",
 };
 
 /**
@@ -86,8 +88,8 @@ export const AgentTurn = memo(function AgentTurn({
           live={streaming && !view.text}
         />
       )}
-      {view.caveats.map((caveat, i) => (
-        <div key={i} className="agent-caveat" data-kind={caveat.kind} role="note">
+      {view.caveats.map((caveat) => (
+        <div key={caveat.id} className="agent-caveat" data-kind={caveat.kind} role="note">
           <strong>{CAVEAT_TITLES[caveat.kind] || "À noter"}</strong>
           <span>{caveat.message}</span>
         </div>

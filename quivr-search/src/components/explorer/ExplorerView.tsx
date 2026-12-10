@@ -1116,7 +1116,6 @@ export function ExplorerView({
                   onAskAgent({
                     query: state.q,
                     corpora: allPicked ? [] : picked,
-                    modality: modality === "all" ? undefined : modality,
                     predicates,
                     explorerParams: writeState(state, defaultMode).toString(),
                     labels: predicates.map((p) => {

@@ -2,7 +2,7 @@ import { useId, useRef, useState } from "react";
 import { clockLabel, type CitationData } from "../../lib/agent";
 import { formatAbsolute } from "../../lib/connectors";
 
-const MODALITY_LABELS = { text: "Texte", audio: "Audio", image: "Image" } as const;
+const MODALITY_LABELS = { text: "Texte", audio: "Audio" } as const;
 
 const when = (iso?: string) => {
   if (!iso) return "";
@@ -10,7 +10,7 @@ const when = (iso?: string) => {
   return Number.isNaN(date.getTime()) ? "" : formatAbsolute(iso);
 };
 
-/** Where a citation sits: "Audio · 1:05", "Image", "Texte". */
+/** Where a citation sits: "Audio · 1:05" or "Texte". */
 export const locator = (c: CitationData) =>
   c.modality === "audio" && c.start_ms !== undefined
     ? `${MODALITY_LABELS.audio} · ${clockLabel(c.start_ms)}`

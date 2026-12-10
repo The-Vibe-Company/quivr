@@ -20,6 +20,9 @@ const safety = (origin: string): Pluggable[] => [
       allowedImagePrefixes: [],
       allowDataImages: false,
       allowedProtocols: ["https", "http", "mailto"],
+      blockedImageClass: "agent-blocked-image",
+      // A link to anywhere else keeps its words, without the link.
+      linkBlockPolicy: "text-only",
     },
   ],
 ];
@@ -68,6 +71,17 @@ export const MarkdownMessage = memo(function MarkdownMessage({
           </a>
         );
       },
+      // Where harden took out an image: said in French, never loaded.
+      span: ({ className, children, node: _node, ...rest }: ComponentProps<"span"> & { node?: unknown }) =>
+        className === "agent-blocked-image" ? (
+          <span className="agent-blocked-image" role="note">
+            Image externe bloquée
+          </span>
+        ) : (
+          <span className={className} {...rest}>
+            {children}
+          </span>
+        ),
       img: ({ alt }: ComponentProps<"img">) => (
         <span className="agent-blocked-image" role="note">
           Image externe bloquée{alt ? ` : ${alt}` : ""}
