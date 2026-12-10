@@ -21,8 +21,7 @@ func TestParallelEvaluationWaitsForEditsAndPublishesNotices(t *testing.T) {
 	// A writer in another database could pin it between publication turns.
 	for _, page := range []int{1, 32} {
 		t.Run(fmt.Sprintf("page=%d", page), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
+			ctx := t.Context()
 			f := newCorrectionFixture(t, ctx, adapterPool(t, ctx), "adapter-parallel-evaluation-")
 			subs := []monitoring.Subscription{f.subscribe("first"), f.subscribe("second")}
 			journal := postgres.JournalStore{Pool: f.pool}
@@ -36,11 +35,7 @@ func TestParallelEvaluationWaitsForEditsAndPublishesNotices(t *testing.T) {
 			})
 			record, version := f.publish("article", "first-version", "A neutral article")
 			// Publish the original trigger, then stall a later Subscription edit.
-			for range 2 {
-				if _, err := journal.Advance(ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
+			awaitParallelEvaluationPublication(t, journal, "original trigger")
 			low, err := f.pool.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -65,11 +60,7 @@ func TestParallelEvaluationWaitsForEditsAndPublishesNotices(t *testing.T) {
 			if err = low.Commit(ctx); err != nil {
 				t.Fatal(err)
 			}
-			for range 2 {
-				if _, err = journal.Advance(ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
+			awaitParallelEvaluationPublication(t, journal, "subscription edit")
 			if _, err = evaluation.FanOut(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -108,11 +99,7 @@ func TestParallelEvaluationWaitsForEditsAndPublishesNotices(t *testing.T) {
 			if _, _, err = delivery.Admit(ctx, works[0], time.Hour, func(string, string) bool { return true }); !errors.Is(err, postgres.ErrJournalUnpublished) {
 				t.Fatalf("unpublished notice admitted: %v", err)
 			}
-			for range 2 {
-				if _, err = journal.Advance(ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
+			awaitParallelEvaluationPublication(t, journal, "match and delivery notices")
 			if m, err := f.store.Match(ctx, f.org, matchID); err != nil || m.RecordVersionID != version {
 				t.Fatalf("published Match=%+v %v", m, err)
 			}
@@ -123,5 +110,27 @@ func TestParallelEvaluationWaitsForEditsAndPublishesNotices(t *testing.T) {
 				t.Fatalf("published delivery admission: %s %v", reason, err)
 			}
 		})
+	}
+}
+
+func awaitParallelEvaluationPublication(t *testing.T, journal postgres.JournalStore, phase string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	status, err := journal.Status(ctx)
+	if err != nil {
+		t.Fatalf("%s: read journal publication target: %v", phase, err)
+	}
+	// Each sample can allocate another position, so keep the original target.
+	target := status.AllocatedThrough
+	for status.PublishedThrough < target {
+		if _, err := journal.Advance(ctx); err != nil {
+			t.Fatalf("%s: advance journal from %d through %d: %v", phase, status.PublishedThrough, target, err)
+		}
+		next, err := journal.Status(ctx)
+		if err != nil {
+			t.Fatalf("%s: read journal progress from %d through %d: %v", phase, status.PublishedThrough, target, err)
+		}
+		status = next
 	}
 }
