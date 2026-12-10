@@ -141,14 +141,22 @@ def secrets_of(state):
     return sorted({v for k, v in state.items() if isinstance(v, str) and len(v) >= 16 and k not in ('scoped_id',)}, key=len, reverse=True)
 
 
+def _redaction(secrets):
+    ordered = sorted(secrets, key=len, reverse=True)
+    return re.compile('|'.join(re.escape(secret) for secret in ordered))
+
+
 def redact_text(text, secrets):
-    for secret in secrets:
-        text = text.replace(secret, REDACTED)
-    return text
+    if not secrets:
+        return text
+    return _redaction(secrets).sub(REDACTED, text)
 
 
 def redact_tree(directory, secrets):
     """Redact every exportable text artifact under directory in place; returns the files changed."""
+    if not secrets:
+        return []
+    pattern = _redaction(secrets)
     changed = []
     for path in sorted(pathlib.Path(directory).rglob('*')):
         if not path.is_file() or path.name in PRIVATE or (path.suffix not in TEXT_SUFFIXES and not ROTATED.search(path.name)):
@@ -157,8 +165,8 @@ def redact_tree(directory, secrets):
             text = path.read_text()
         except (UnicodeDecodeError, OSError):
             continue
-        clean = redact_text(text, secrets)
-        if clean != text:
+        clean, replacements = pattern.subn(REDACTED, text)
+        if replacements:
             path.write_text(clean)
             changed.append(path.name)
     return changed
