@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"math"
 	"regexp"
 	"strconv"
@@ -112,7 +113,7 @@ func extractMetadata(data []byte, h imageHeader) imageMeta {
 // when they are not valid UTF-8 (EXIF ASCII, PNG tEXt and IIM without a
 // declared character set are commonly either).
 func decodeText(b []byte) string {
-	if i := indexByte(b, 0); i >= 0 {
+	if i := bytes.IndexByte(b, 0); i >= 0 {
 		b = b[:i]
 	}
 	if utf8.Valid(b) {
@@ -125,32 +126,120 @@ func decodeText(b []byte) string {
 	return string(runes)
 }
 
-func indexByte(b []byte, c byte) int {
-	for i, v := range b {
-		if v == c {
-			return i
-		}
-	}
-	return -1
+// isCleanSpace reports whether a non-ASCII rune acts as collapsible whitespace
+// in clean: control characters, Unicode format characters (Cf covers bidi
+// overrides like U+202E, zero-width and BOM characters), Unicode whitespace,
+// and line/paragraph separators.
+func isCleanSpace(r rune) bool {
+	return unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
 }
 
 // clean returns s as valid UTF-8 on one line: control and format characters
 // become spaces, runs of white space collapse, and the result keeps at most
 // limit code points.
 func clean(s string, limit int) string {
-	s = strings.ToValidUTF8(s, "")
-	s = strings.Map(func(r rune) rune {
-		// Cf covers bidi overrides (U+202E), zero-width and BOM characters.
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
-			return ' '
-		}
-		return r
-	}, s)
-	s = strings.Join(strings.Fields(s), " ")
-	if utf8.RuneCountInString(s) > limit {
-		s = strings.TrimSpace(string([]rune(s)[:limit]))
+	if limit <= 0 || s == "" {
+		return ""
 	}
-	return s
+	// Zero-alloc fast path: already clean, space-collapsed printable ASCII
+	// within the rune limit.
+	if len(s) <= limit && s[0] != ' ' && s[len(s)-1] != ' ' {
+		prevSpace := false
+		cleanASCII := true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c > ' ' && c < 0x7f {
+				prevSpace = false
+				continue
+			}
+			if c == ' ' && !prevSpace {
+				prevSpace = true
+				continue
+			}
+			cleanASCII = false
+			break
+		}
+		if cleanASCII {
+			return s
+		}
+	}
+
+	var b strings.Builder
+	runes := 0
+	needSpace := false
+
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c > ' ' && c < 0x7f {
+				if needSpace {
+					if limit-runes < 2 {
+						break
+					}
+					b.WriteByte(' ')
+					runes++
+					needSpace = false
+				} else if runes == 0 {
+					b.Grow(min(len(s)-i, limit))
+				}
+				start := i
+				rem := limit - runes
+				end := len(s)
+				if rem < end-i {
+					end = i + rem
+				}
+				for i++; i < end; i++ {
+					if s[i] <= ' ' || s[i] >= 0x7f {
+						break
+					}
+				}
+				b.WriteString(s[start:i])
+				runes += i - start
+				if runes == limit {
+					break
+				}
+				continue
+			}
+			if runes > 0 {
+				needSpace = true
+			}
+			i++
+			continue
+		}
+
+		start := i
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		if isCleanSpace(r) {
+			if runes > 0 {
+				needSpace = true
+			}
+			continue
+		}
+		if needSpace {
+			if limit-runes < 2 {
+				break
+			}
+			b.WriteByte(' ')
+			runes++
+			needSpace = false
+		} else if runes == 0 {
+			remBytes := len(s) - start
+			if limit <= remBytes/utf8.UTFMax {
+				remBytes = limit * utf8.UTFMax
+			}
+			b.Grow(remBytes)
+		}
+		b.WriteString(s[start:i])
+		runes++
+		if runes == limit {
+			break
+		}
+	}
+	return b.String()
 }
 
 func firstClean(limit int, values ...string) string {
