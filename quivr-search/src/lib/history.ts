@@ -58,14 +58,18 @@ const labelFormat = (format: Intl.DateTimeFormat) => {
 
 // The last answer, shown at once on the next mount while it is reread.
 let cachedHistory: { zone: string; value: History } | null = null;
+// Incremented on every cache clear so an in-flight read from an earlier
+// session never repopulates the cache after sign-out or refusal.
+let cacheEpoch = 0;
 const peekHistory = (key: string) =>
   cachedHistory?.zone === key ? cachedHistory.value : null;
 const rememberHistory = (key: string, value: History) => {
   cachedHistory = { zone: key, value };
 };
 
-/** Drop the module caches; tests use it, production keeps the warm answers. */
+/** Drop the module caches, e.g. on sign-out, refused access, or between tests. */
 export const clearHistoryCache = () => {
+  cacheEpoch += 1;
   cachedHistory = null;
   knownZone = null;
   for (const cache of labelCaches) cache.clear();
@@ -88,21 +92,33 @@ export function useHistory(onUnauthorized: () => void) {
     let stopPolling = () => {};
     const read = () => {
       const id = ++sequence.current;
+      const gen = cacheEpoch;
       const key = zone();
       return fetchHistory(controller.signal)
         .then((next) => {
-          if (controller.signal.aborted || id !== sequence.current) return;
+          if (
+            controller.signal.aborted ||
+            id !== sequence.current ||
+            gen !== cacheEpoch
+          )
+            return;
           rememberHistory(key, next);
           setData(next);
           setStatus("ready");
         })
         .catch((e) => {
           if (controller.signal.aborted || id !== sequence.current) return;
-          if (e instanceof APIError && e.status === 401)
+          if (e instanceof APIError && e.status === 401) {
+            clearHistoryCache();
+            setData(null);
+            setStatus("loading");
             return onUnauthorized();
+          }
           setError(e instanceof Error ? e.message : "Chiffres indisponibles.");
           if (e instanceof APIError && e.status === 403) {
             // The key cannot read documents: polling will not change that.
+            clearHistoryCache();
+            setData(null);
             stopPolling();
             setStatus("unavailable");
           } else setStatus("error");

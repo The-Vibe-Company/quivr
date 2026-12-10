@@ -264,6 +264,7 @@ export default function App() {
   }, []);
   const onUnauthorized = useCallback(() => {
     void import("./lib/recordCache").then((cache) => cache.clearExplorerCache()).catch(() => {});
+    void import("./lib/history").then((cache) => cache.clearHistoryCache()).catch(() => {});
     setAuth("login");
   }, []);
 

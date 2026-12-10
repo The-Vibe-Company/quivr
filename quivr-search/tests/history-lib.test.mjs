@@ -365,3 +365,123 @@ test("a 401 asks the page to sign out and leaves the poll running", async (t) =>
   assert.equal(calls, 2, "a renewal may still make the next poll useful");
   assert.equal(unauthorized, 2);
 });
+
+test("a 401 clears the warm cache and data so the next session starts empty", async (t) => {
+  clearHistoryCache();
+  t.after(clearHistoryCache);
+  let calls = 0;
+  let unauthorized = 0;
+  const third = Promise.withResolvers();
+  install(
+    t,
+    t.mock.method(globalThis, "fetch", () => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve(Response.json(history(42)));
+      if (calls === 2)
+        return Promise.resolve(
+          Response.json({ message: "Session expirée" }, { status: 401 }),
+        );
+      return third.promise;
+    }),
+  );
+
+  const first = mount(t);
+  await settle();
+  assert.equal(first.harness.states[0].total, 42);
+  assert.equal(first.status(), "ready");
+  first.cleanup();
+
+  const second = mount(t, () => (unauthorized += 1));
+  assert.equal(second.harness.states[0].total, 42, "starts warm from cache");
+  await settle();
+  assert.equal(unauthorized, 1);
+  assert.equal(second.harness.states[0], null, "401 clears active data");
+  assert.equal(second.status(), "loading");
+  second.cleanup();
+
+  const nextSession = mount(t);
+  assert.equal(
+    nextSession.harness.states[0],
+    null,
+    "subsequent session does not hydrate previous session history",
+  );
+  assert.equal(nextSession.status(), "loading");
+  nextSession.cleanup();
+});
+
+test("a 403 from a warm cache clears data and cache and transitions to unavailable", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  clearHistoryCache();
+  t.after(clearHistoryCache);
+  let calls = 0;
+  let unauthorized = 0;
+  const third = Promise.withResolvers();
+  install(
+    t,
+    t.mock.method(globalThis, "fetch", () => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve(Response.json(history(42)));
+      if (calls === 2)
+        return Promise.resolve(
+          Response.json({ message: "Interdit" }, { status: 403 }),
+        );
+      return third.promise;
+    }),
+  );
+
+  const first = mount(t);
+  await settle();
+  assert.equal(first.harness.states[0].total, 42);
+  assert.equal(first.status(), "ready");
+  first.cleanup();
+
+  const second = mount(t, () => (unauthorized += 1));
+  assert.equal(second.harness.states[0].total, 42, "starts warm from cache");
+  assert.equal(second.status(), "ready");
+  await settle();
+  assert.equal(second.harness.states[0], null, "403 clears stale data");
+  assert.equal(second.status(), "unavailable");
+  assert.equal(unauthorized, 0);
+
+  t.mock.timers.tick(180_000);
+  await settle();
+  assert.equal(calls, 2, "403 stops polling");
+  second.cleanup();
+
+  const remount = mount(t);
+  assert.equal(
+    remount.harness.states[0],
+    null,
+    "403 clears module cache so remount does not flash stale data",
+  );
+  assert.equal(remount.status(), "loading");
+  remount.cleanup();
+});
+
+test("clearHistoryCache discards an in-flight read from an earlier session", async (t) => {
+  clearHistoryCache();
+  t.after(clearHistoryCache);
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  let calls = 0;
+  install(
+    t,
+    t.mock.method(globalThis, "fetch", () => {
+      calls += 1;
+      return calls === 1 ? first.promise : second.promise;
+    }),
+  );
+
+  const mounted = mount(t);
+  await settle();
+  clearHistoryCache();
+  first.resolve(Response.json(history(99)));
+  await settle();
+  assert.equal(mounted.harness.states[0], null);
+  mounted.cleanup();
+
+  const next = mount(t);
+  assert.equal(next.harness.states[0], null, "pre-clear read did not repopulate cache");
+  assert.equal(next.status(), "loading");
+  next.cleanup();
+});
