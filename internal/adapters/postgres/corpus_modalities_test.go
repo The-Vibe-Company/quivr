@@ -266,6 +266,8 @@ func TestModalityOmitPerfPostgresStore(t *testing.T) {
 	}
 	exec(`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval)
  VALUES($1,$2,$2,'','Text','{}'),($1,$3,$3,'','Empty','{}')`, org, textCorpus, emptyCorpus)
+	exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length)
+ VALUES($1,'b','modality-omit-blob','modality-omit-blob',1)`, org)
 
 	store := &CorpusModalityStore{Pool: pool}
 	// Before prepare_record_modality_masks.sql is installed, CorpusModalityStore
