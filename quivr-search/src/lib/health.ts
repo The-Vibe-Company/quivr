@@ -3,7 +3,6 @@
 // whether each plugin is healthy, degraded, down or idle. Pure functions, so
 // the thresholds have one owner test (tests/health.spec.ts).
 import {
-  fillPoints,
   type PluginCallStats,
   type StatsPoint,
   type StatsWindow,
@@ -115,29 +114,57 @@ export function mergePoints(
   list: Omit<List<unknown>, "items">,
   series: { points: StatsPoint[] }[],
 ) {
-  const filled = series.map((s) => fillPoints(list, s.points));
-  if (!filled.length) return fillPoints(list, []);
-  return filled[0].map((first, i) => {
-    const at = filled.map((f) => f[i]);
-    const count = at.reduce((n, p) => n + p.count, 0);
-    const errors = at.reduce((n, p) => n + p.errors, 0);
-    return {
-      start: first.start,
-      count,
-      errors,
-      p50_ms: weighted(at, "p50_ms").value ?? 0,
-      p95_ms: weighted(at, "p95_ms").value ?? 0,
-    };
-  });
+  const step = list.resolution_seconds * 1000;
+  const from = Math.floor(Date.parse(list.from) / step) * step;
+  const to = Date.parse(list.to);
+  // Keep the same grid fillPoints would have built, once instead of per series.
+  const buckets =
+    Number.isFinite(step) && step > 0 && Number.isFinite(from) && Number.isFinite(to)
+      ? Math.max(0, Math.ceil((to - from) / step))
+      : 0;
+  const count = new Array<number>(buckets).fill(0);
+  const errors = new Array<number>(buckets).fill(0);
+  // Weighted sums use the same positive counts as weighted(), not every count.
+  const weight = new Array<number>(buckets).fill(0);
+  const p50 = new Array<number>(buckets).fill(0);
+  const p95 = new Array<number>(buckets).fill(0);
+  for (const s of series)
+    for (const p of s.points) {
+      const at = Math.floor(Date.parse(p.start) / step) * step;
+      const i = (at - from) / step;
+      if (!Number.isInteger(i) || i < 0 || i >= buckets) continue;
+      count[i] += p.count;
+      errors[i] += p.errors;
+      if (p.count > 0) {
+        weight[i] += p.count;
+        p50[i] += p.count * p.p50_ms;
+        p95[i] += p.count * p.p95_ms;
+      }
+    }
+  const out: StatsPoint[] = [];
+  for (let i = 0; i < buckets; i++)
+    out.push({
+      start: new Date(from + i * step).toISOString(),
+      count: count[i],
+      errors: errors[i],
+      p50_ms: weight[i] ? p50[i] / weight[i] : 0,
+      p95_ms: weight[i] ? p95[i] / weight[i] : 0,
+    });
+  return out;
 }
 
 /** Splits filled buckets into the recent ones and those before. */
 function split(points: StatsPoint[], window: StatsWindow, to: string) {
   const cut = Date.parse(to) - RECENT_MINUTES[window] * MINUTE;
-  return {
-    recent: points.filter((p) => Date.parse(p.start) >= cut),
-    before: points.filter((p) => Date.parse(p.start) < cut),
-  };
+  if (Number.isNaN(cut)) return { recent: [], before: [] };
+  const recent: StatsPoint[] = [];
+  const before: StatsPoint[] = [];
+  for (const p of points) {
+    const start = Date.parse(p.start);
+    if (Number.isNaN(start)) continue;
+    (start >= cut ? recent : before).push(p);
+  }
+  return { recent, before };
 }
 
 /** One row per pipeline step, judged against the step's own usual time. */
@@ -194,8 +221,9 @@ export interface Verdict {
   text: string;
 }
 
+const number = new Intl.NumberFormat("fr-FR");
 const docs = (n: number) =>
-  `${n.toLocaleString("fr-FR")} document${n > 1 ? "s" : ""}`;
+  `${number.format(n)} document${n > 1 ? "s" : ""}`;
 const since = (at: string | undefined, now: number) => {
   if (!at) return "";
   const ms = Math.max(0, now - Date.parse(at));
@@ -323,7 +351,7 @@ const latest = <T extends { last_error_at?: string }>(items: T[]) =>
     .sort((a, b) => b.last_error_at!.localeCompare(a.last_error_at!))[0];
 
 const calls = (n: number) =>
-  `${n.toLocaleString("fr-FR")} appel${n > 1 ? "s" : ""}`;
+  `${number.format(n)} appel${n > 1 ? "s" : ""}`;
 
 /**
  * The state of one plugin now, from its minutes with calls among the last
@@ -350,7 +378,7 @@ function pluginState(
   const all = sum(recent);
   const latest = sum(recent.slice(-2));
   const last = recent[recent.length - 1];
-  const failing = `${calls(latest.errors)} sur ${latest.count.toLocaleString("fr-FR")} en échec ces dernières minutes.`;
+  const failing = `${calls(latest.errors)} sur ${number.format(latest.count)} en échec ces dernières minutes.`;
   // One failed call of a rarely called plugin is not an outage: down needs
   // a few failed calls over the latest two minutes.
   if (
@@ -378,17 +406,30 @@ export function pluginRows(
   window: List<PluginCallStats> | null,
   hour: List<PluginCallStats> | null,
 ): PluginRow[] {
-  const ids = [
-    ...new Set([
-      ...active.map((a) => a.plugin_id),
-      ...(window?.items || []).map((i) => i.plugin_id),
-    ]),
-  ];
+  const planById = new Map<string, ActivePlugin[]>();
+  for (const plugin of active) {
+    const list = planById.get(plugin.plugin_id);
+    if (list) list.push(plugin);
+    else planById.set(plugin.plugin_id, [plugin]);
+  }
+  const seriesById = new Map<string, PluginCallStats[]>();
+  for (const item of window?.items || []) {
+    const list = seriesById.get(item.plugin_id);
+    if (list) list.push(item);
+    else seriesById.set(item.plugin_id, [item]);
+  }
+  const nowById = new Map<string, PluginCallStats[]>();
+  for (const item of hour?.items || []) {
+    const list = nowById.get(item.plugin_id);
+    if (list) list.push(item);
+    else nowById.set(item.plugin_id, [item]);
+  }
+  const ids = [...new Set([...planById.keys(), ...seriesById.keys()])];
   const minutes = window ? WINDOW_MINUTES[window.window] : 60;
   return ids.map((id) => {
-    const plan = active.filter((a) => a.plugin_id === id);
-    const series = (window?.items || []).filter((i) => i.plugin_id === id);
-    const now = (hour?.items || []).filter((i) => i.plugin_id === id);
+    const plan = planById.get(id) || [];
+    const series = seriesById.get(id) || [];
+    const now = nowById.get(id) || [];
     const count = series.reduce((n, s) => n + s.summary.count, 0);
     const errors = series.reduce((n, s) => n + s.summary.errors, 0);
     const operations: OperationRow[] = series
@@ -414,7 +455,7 @@ export function pluginRows(
       (p) =>
         `${bucketTime.format(new Date(p.start))} · ${
           p.count
-            ? `${calls(p.count)}, ${p.errors ? `${p.errors.toLocaleString("fr-FR")} en erreur` : "aucune erreur"}`
+            ? `${calls(p.count)}, ${p.errors ? `${number.format(p.errors)} en erreur` : "aucune erreur"}`
             : "aucun appel"
         }`,
     );
