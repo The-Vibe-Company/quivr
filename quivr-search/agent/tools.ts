@@ -280,6 +280,8 @@ export function buildTools(turn: Turn): ToolSet {
       }
       if (turn.unverified) turn.caveat("unverified_dropped", { count: turn.unverified });
       const notes = signals(turn, result);
+      turn.probe?.searchResult(asArray(result.items).length);
+      turn.probe?.fromTool("search", kept);
       turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
       return framed(turn, kept, notes, "Aucun passage trouvé.");
     },
@@ -374,6 +376,7 @@ export function buildTools(turn: Turn): ToolSet {
           continue;
         }
         if (!turn.options.modalities.includes(modality)) continue;
+        if ((asInt(part.total_codepoints) ?? 0) > window) turn.probe?.readOverWindow();
         const base0 = asInt(part.window_start) ?? 0;
         for (const p of passagesOf(text, base0, PASSAGE_CODE_POINTS)) candidates.push({ part_key, modality, ...p });
       }
@@ -393,6 +396,7 @@ export function buildTools(turn: Turn): ToolSet {
           }),
         );
       }
+      turn.probe?.fromTool("read", kept);
       turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
       return framed(turn, kept, [], "Rien à lire dans cette fenêtre.");
     },

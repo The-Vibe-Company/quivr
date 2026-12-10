@@ -4,6 +4,7 @@
 // the turn as AI SDK UIMessageStream server-sent events.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { pipeUIMessageStreamToResponse } from "ai";
+import { readDiag } from "./diag.ts";
 import { readAgentConfig, sessionFields, type AgentConfig } from "./config.ts";
 import type { AgentSessionFields } from "./contract.ts";
 import { AgentHttpError, parseAgentRequest, type ParseDeps } from "./request.ts";
@@ -49,6 +50,8 @@ function refuse(res: ServerResponse, status: number, message: string, headers: R
 
 export function createResearchAgent(options: AgentOptions): AgentRoute {
   const config = readAgentConfig(options.env);
+  // Off unless both QUIVR_AGENT_DIAG_* settings name a file: a local dev-only diagnostic, see diag.ts.
+  const diag = readDiag(options.env);
   const running = new Set<AbortController>();
   let draining = false;
   let idle: (() => void) | undefined;
@@ -88,6 +91,7 @@ export function createResearchAgent(options: AgentOptions): AgentRoute {
         const stream = runTurn(
           {
             config,
+            ...(diag ? { diag } : {}),
             lookup: options.lookup,
             ...(options.seed ? { seed: options.seed } : {}),
             ...(options.log ? { log: options.log } : {}),

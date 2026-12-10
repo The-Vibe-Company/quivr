@@ -19,6 +19,7 @@ import {
 import { codePointLength } from "./codepoints.ts";
 import type { AgentConfig } from "./config.ts";
 import { ABSTENTION_TEXT, type AgentUsage } from "./contract.ts";
+import type { Diag } from "./diag.ts";
 import { AnswerGate } from "./gate.ts";
 import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
 import { connectMcp, type McpGateway } from "./mcp.ts";
@@ -56,6 +57,8 @@ export interface RunDeps {
   now?: () => number;
   today?: () => string;
   connect?: typeof connectMcp;
+  /** The local dev stage diagnostic (diag.ts); absent unless the environment asks for it. */
+  diag?: Diag;
 }
 
 const sum = (n: number | undefined): number => (typeof n === "number" && Number.isFinite(n) ? n : 0);
@@ -158,10 +161,13 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
   const messageId = `msg_${randomUUID()}`;
   const metadata = { model: request.model, mode: request.mode } as const;
   let logged = false;
+  // Counts for the local dev diagnostic, only for a turn that asks one of its own dev questions.
+  const probe = deps.diag?.begin(request.history.at(-1)?.text ?? "");
   let usage: AgentUsage = { steps: 0, total_tokens: 0, input_tokens: 0, output_tokens: 0, usage_reported: false, tool_calls: 0 };
   const log = (outcome: TurnLog["outcome"], error?: unknown): void => {
     if (logged) return;
     logged = true;
+    probe?.flush(outcome);
     deps.log?.({
       event: "agent_turn", model: request.model, mode: request.mode, outcome, steps: usage.steps, tool_calls: usage.tool_calls,
       total_tokens: usage.total_tokens, duration_ms: Math.round(now() - startedAt),
@@ -185,6 +191,8 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         const reachable = await reachableCorpora(mcp, signal);
         const scope = reachable ? request.corpora.filter((c) => reachable.has(c)) : request.corpora;
         const turn = new Turn({ scope, predicates: request.predicates, modalities: request.modalities, mode: request.mode, nonce, mcp, lookup: deps.lookup, signal, write, now });
+        turn.probe = probe;
+        probe?.scope(scope.length);
         const unreachable = request.corpora.filter((c) => !scope.includes(c));
         if (unreachable.length) turn.caveat("excluded_corpora", { corpora: unreachable });
         if (!scope.length) {
@@ -238,13 +246,18 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         await research.consumeStream({ onError: (error) => void (failure ??= error) });
         signal.throwIfAborted();
         if (failure) throw failure;
-        const steps = (await research.steps).map((s) => ({ usage: s.usage }));
+        const researchSteps = await research.steps;
+        const steps = researchSteps.map((s) => ({ usage: s.usage }));
+        for (const s of researchSteps) probe?.researchStep(s.finishReason);
+        probe?.researchEnd(turn.counts, turn.budgetExhausted);
 
         // 2. Verify.
         turn.phase("verify");
         const verifyId = turn.stepId();
         turn.step(verifyId, { kind: "lookup", status: "running" });
-        const { ok, dropped } = await verifyCurrent(turn.ledger.all(), deps.lookup, signal);
+        probe?.ledger(turn.ledger.all());
+        const { ok, dropped } = await verifyCurrent(turn.ledger.all(), deps.lookup, signal, probe?.currentStats);
+        probe?.current(ok);
         turn.ledger.remove(dropped.map((e) => e.handle));
         if (dropped.length) {
           turn.unverified += dropped.length;
@@ -261,11 +274,13 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           spentCodePoints += cost;
           budgeted.push(e);
         }
+        probe?.budget(budgeted, ok, turn.budget.packetCodePoints, spentCodePoints);
         turn.step(verifyId, { kind: "lookup", status: "done", hits: budgeted.length });
         const rereadId = turn.stepId();
         if (budgeted.length) turn.step(rereadId, { kind: "lookup", status: "running" });
-        const checked = await verifyPassages(budgeted, mcp, signal);
+        const checked = await verifyPassages(budgeted, mcp, signal, probe?.passageStats);
         const offered = checked.ok;
+        probe?.offered(offered);
         turn.ledger.remove(checked.dropped.map((e) => e.handle));
         if (checked.dropped.length) {
           turn.unverified += checked.dropped.length;
@@ -289,6 +304,11 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         };
         // The citations of the answer are the verified markers of the text actually published, written
         // whenever text has been, however the turn ends: text and citations are one publication.
+        let modelChars = 0;
+        const emitModel = (text: string): void => {
+          modelChars += text.length;
+          emit(text);
+        };
         let published: Evidence[] | undefined;
         const publish = (): Evidence[] => {
           if (published) return published;
@@ -297,6 +317,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             textOpen = false;
           }
           published = offered.filter((e) => gate.cited.has(e.handle));
+          probe?.published(published, modelChars);
           const sources = new Set<string>();
           for (const e of published) {
             write({ type: "data-citation", id: `c${e.handle}`, data: citationOf(e) });
@@ -317,6 +338,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           const notes: string[] = [];
           if (turn.lowConfidence) notes.push("le moteur a signalé low_confidence : rien de convaincant n’a été trouvé.");
           if (turn.budgetExhausted) notes.push("la recherche a atteint son budget : la réponse peut être incomplète.");
+          probe?.synthesisStart();
           let synthesisFailure: unknown;
           const result = streamText({
             model,
@@ -335,15 +357,21 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           const ui = result.toUIMessageStream<never>({ sendStart: false, sendFinish: false, sendReasoning: false, sendSources: false, onError: () => FAILURE_TEXT });
           try {
             for await (const raw of ui as unknown as AsyncIterable<Chunk>) {
-              if (raw.type === "text-delta") emit(gate.push(raw.delta));
+              if (raw.type === "text-delta") {
+                probe?.synthesisDelta(raw.delta);
+                emitModel(gate.push(raw.delta));
+              }
               else if (raw.type === "error") throw synthesisFailure ?? new Error("synthesis failed");
             }
-            emit(gate.flush());
+            emitModel(gate.flush());
             synthesisSteps = (await result.steps).map((s) => ({ usage: s.usage }));
+            if (probe) probe.synthesisEnd({ finishReason: await result.finishReason, usage: await result.usage });
           } catch (error) {
             // What was published carries verified citations, and a claim still held back that is complete and verified is
             // too; an unfinished one is dropped. Their citations go out with them, then the failure is reported.
-            emit(gate.flush());
+            emitModel(gate.flush());
+            probe?.synthesisEnd({ failed: true });
+            probe?.gate(gate);
             // The claims left out of what was published are reported on this path as on the other.
             if (gate.removed) {
               turn.unsupported = gate.removed;
@@ -353,6 +381,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             throw error;
           }
           // No cited claim, or the model said so: the refusal is the server's, written in place of an answer.
+          probe?.gate(gate);
           if (!gate.anyCited) emit(ABSTENTION_TEXT);
         }
         if (gate.removed) {

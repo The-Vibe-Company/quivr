@@ -15,6 +15,7 @@ import {
   type StepData,
 } from "./contract.ts";
 import { EvidenceLedger } from "./ledger.ts";
+import type { StageProbe } from "./diag.ts";
 import type { McpGateway } from "./mcp.ts";
 import type { Lookup } from "./verify.ts";
 
@@ -103,6 +104,8 @@ export class Turn {
   unsupported = 0;
   lowConfidence = false;
   budgetExhausted = false;
+  /** The local dev diagnostic's counts for this turn, when it is on; see diag.ts. */
+  probe?: StageProbe;
   #phase = -1;
   #caveats = new Map<string, CaveatData>();
   #steps = 0;

@@ -5,6 +5,7 @@ import { codePointLength, sliceCodePoints } from "./codepoints.ts";
 import { transcriptTiming } from "./timing.ts";
 import type { Evidence } from "./ledger.ts";
 import { McpToolError, type McpGateway } from "./mcp.ts";
+import { lookupOutcomeOf, type CurrentStats, type PassageStats, type PassageDrop } from "./diag.ts";
 import { asArray, asInt, asObject, asString } from "./util.ts";
 
 /** Answers `POST /v0/records/lookup` for `items`; resolves its `items` array as the engine returned it. */
@@ -20,6 +21,7 @@ export async function verifyCurrent(
   entries: Evidence[],
   lookup: Lookup,
   signal: AbortSignal,
+  stats?: CurrentStats,
 ): Promise<{ ok: Evidence[]; dropped: Evidence[] }> {
   const wanted = new Map<string, { record_id: string; version_id: string }>();
   for (const e of entries) wanted.set(`${e.record_id}\u0000${e.version_id}`, { record_id: e.record_id, version_id: e.version_id });
@@ -28,19 +30,36 @@ export async function verifyCurrent(
   for (let at = 0; at < items.length; at += LOOKUP_BATCH) {
     const batch = items.slice(at, at + LOOKUP_BATCH);
     let answers: unknown[] = [];
+    const began = stats ? Date.now() : 0;
     try {
       answers = await lookup(batch, signal);
+      if (stats) {
+        if (stats.outcome === "not_run") stats.outcome = "ok";
+        stats.response_bytes += JSON.stringify(answers).length;
+      }
     } catch (error) {
       if (signal.aborted) throw error;
+      if (stats) Object.assign(stats, lookupOutcomeOf(error));
+    }
+    if (stats) {
+      stats.latency_ms += Date.now() - began;
+      stats.items += batch.length;
     }
     batch.forEach((item, position) => {
       const answer = asArray(answers).map(asObject).find((a) => a && asInt(a.index) === position) ?? asObject(answers[position]);
       const record = asObject(answer?.record);
       const current = asString(record?.current_version_id);
-      verdict.set(
-        `${item.record_id}\u0000${item.version_id}`,
-        Boolean(record) && record?.withdrawn === false && current === item.version_id,
-      );
+      const good = Boolean(record) && record?.withdrawn === false && current === item.version_id;
+      verdict.set(`${item.record_id}\u0000${item.version_id}`, good);
+      if (stats) {
+        if (answer) stats.answered++;
+        if (good) stats.ok++;
+        else if (!answer) stats.dropped_by.no_answer++;
+        else if (!record) stats.dropped_by.no_record++;
+        else if (record.withdrawn === true) stats.dropped_by.withdrawn++;
+        else if (record.withdrawn !== false) stats.dropped_by.malformed++;
+        else stats.dropped_by.stale_version++;
+      }
     });
   }
   const ok: Evidence[] = [];
@@ -92,9 +111,13 @@ function windowsOf(entries: Evidence[]): VerifyWindow[] {
  * playback timing from the transcript's timed segments, or none when they cannot support it.
  * Only what passes is returned, so a handle the model is given is a handle that was verified.
  */
-export async function verifyPassages(entries: Evidence[], mcp: McpGateway, signal: AbortSignal): Promise<{ ok: Evidence[]; dropped: Evidence[] }> {
+export async function verifyPassages(entries: Evidence[], mcp: McpGateway, signal: AbortSignal, stats?: PassageStats): Promise<{ ok: Evidence[]; dropped: Evidence[] }> {
   const verdict = new Map<Evidence, Evidence | undefined>();
+  const why = new Map<Evidence, PassageDrop>();
   const windows = windowsOf(entries.filter((e) => e.end > e.start && codePointLength(e.quote) === e.end - e.start));
+  const lose = (w: VerifyWindow, reason: PassageDrop): void => {
+    for (const e of w.entries) why.set(e, reason);
+  };
   const check = async (w: VerifyWindow): Promise<void> => {
     let result;
     try {
@@ -112,16 +135,21 @@ export async function verifyPassages(entries: Evidence[], mcp: McpGateway, signa
       );
     } catch (error) {
       if (signal.aborted) throw error;
+      lose(w, "read_error");
       return;
     }
-    if (result.withdrawn !== false || result.is_current !== true) return;
+    if (result.withdrawn !== false || result.is_current !== true) return lose(w, "withdrawn_or_stale");
     const version = asObject(result.version);
     const part = asArray(asObject(version?.manifest)?.parts).map(asObject).find((p) => asString(p?.key) === w.part_key);
     const text = asString(asObject(part?.content)?.text);
-    if (text === undefined || asInt(part?.window_start) !== w.start) return;
+    if (text === undefined) return lose(w, "no_text");
+    if (asInt(part?.window_start) !== w.start) return lose(w, "window_start_mismatch");
     for (const e of w.entries) {
       const canonical = sliceCodePoints(text, e.start - w.start, e.end - w.start);
-      if (canonical !== e.quote) continue;
+      if (canonical !== e.quote) {
+        why.set(e, "text_mismatch");
+        continue;
+      }
       const { start_ms: _start, end_ms: _end, ...rest } = e;
       const timing = e.modality === "audio" ? transcriptTiming(version?.extensions, e.part_key, e.start, e.end, canonical) : undefined;
       verdict.set(e, timing ? { ...rest, ...timing } : rest);
@@ -137,8 +165,12 @@ export async function verifyPassages(entries: Evidence[], mcp: McpGateway, signa
   for (const e of entries) {
     const verified = verdict.get(e);
     if (verified) ok.push(verified);
-    else dropped.push(e);
+    else {
+      dropped.push(e);
+      if (stats) stats.dropped_by[why.get(e) ?? "malformed_range"]++;
+    }
   }
+  if (stats) Object.assign(stats, { entries: entries.length, windows: windows.length, ok: ok.length });
   return { ok, dropped };
 }
 

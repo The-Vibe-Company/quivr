@@ -1695,7 +1695,9 @@ async function removeSource(req, corpus) {
 // bundle or a missing setting leaves the demo running with `agent_enabled: false`.
 async function lookupRecords(items, signal) {
   const response = await upstream("/v0/records/lookup", "POST", { items }, 8000, signal);
-  if (response.status !== 200 || !Array.isArray(response.data?.items)) throw new Error("lookup failed");
+  // The reason and status are enums for the dev diagnostic (agent/diag.ts); the message stays fixed.
+  if (response.status !== 200) throw Object.assign(new Error("lookup failed"), { reason: "http_status", status: response.status });
+  if (!Array.isArray(response.data?.items)) throw Object.assign(new Error("lookup failed"), { reason: "bad_shape", status: response.status });
   return response.data.items;
 }
 async function loadAgent() {
