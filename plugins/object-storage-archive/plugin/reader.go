@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -55,12 +56,10 @@ func openArchive(ctx context.Context, s *storage, obj object) (*archiveReader, e
 	defer stopOpening()
 	r.cancel = cancel
 	if strings.HasSuffix(obj.Key, ".zip") {
-		remote := &rangeReader{ctx: live, s: s, obj: obj, count: &r.bytes}
-		if err := checkZipDirectory(remote, obj.Size); err != nil {
-			cancel()
-			return nil, archiveError(err)
-		}
-		zr, err := zip.NewReader(remote, obj.Size)
+		// Pin the tail and central directory fetched by checkZipDirectory so
+		// zip.NewReader parses them from memory instead of re-fetching ranges.
+		remote := &rangeReader{ctx: live, s: s, obj: obj, count: &r.bytes, pinBudget: maxPinnedZipBytes}
+		zr, err := loadZipDirectory(remote, obj.Size)
 		if err != nil {
 			cancel()
 			return nil, archiveError(err)
@@ -82,7 +81,7 @@ func openArchive(ctx context.Context, s *storage, obj object) (*archiveReader, e
 		cancel()
 		return nil, err
 	}
-	gz, err := gzip.NewReader(bufio.NewReader(countedReader{body, &r.bytes}))
+	gz, err := gzip.NewReader(bufio.NewReaderSize(countedReader{body, &r.bytes}, gzipReadBuffer))
 	if err != nil {
 		body.Close()
 		cancel()
@@ -92,6 +91,16 @@ func openArchive(ctx context.Context, s *storage, obj object) (*archiveReader, e
 	r.finish = func() error { _, err := io.Copy(io.Discard, gz); return err }
 	r.close = func() error { cancel(); gz.Close(); err := body.Close(); s.close(); return err }
 	return r, nil
+}
+
+// loadZipDirectory bounds the directory before archive/zip parses it. Spans
+// pinned by the check are served from memory to zip.NewReader, then released.
+func loadZipDirectory(remote *rangeReader, size int64) (*zip.Reader, error) {
+	defer remote.unpin()
+	if err := checkZipDirectory(remote, size); err != nil {
+		return nil, err
+	}
+	return zip.NewReader(remote, size)
 }
 func (r *archiveReader) next() (member, error) {
 	if r.tar != nil {
@@ -134,6 +143,54 @@ type rangeReader struct {
 	mu           sync.Mutex
 	window       []byte
 	windowOffset int64
+	// Pinned spans survive window replacement while the ZIP directory is
+	// checked and parsed. pinBudget bounds their total size; zero disables.
+	pinned    []span
+	pinnedLen int64
+	pinBudget int64
+}
+
+type span struct {
+	off  int64
+	data []byte
+}
+
+// gzipReadBuffer amortizes TAR.GZ body reads into fewer, larger syscalls.
+const gzipReadBuffer = 256 << 10
+
+// The tail scan (<= 66 KiB, held in at most one 1 MiB window) plus a
+// directory of at most maxZipDirectoryBytes must fit; anything else misses.
+const maxPinnedZipBytes = maxZipDirectoryBytes + 2<<20
+
+// pin retains data while the budget allows. Caller-owned buffers are copied
+// only after the budget check, so disabled pinning allocates nothing.
+func (r *rangeReader) pin(off int64, data []byte, borrowed bool) {
+	if r.pinBudget <= 0 || int64(len(data)) > r.pinBudget-r.pinnedLen {
+		return
+	}
+	if borrowed {
+		data = bytes.Clone(data)
+	}
+	r.pinned = append(r.pinned, span{off, data})
+	r.pinnedLen += int64(len(data))
+}
+
+func (r *rangeReader) unpin() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pinned, r.pinnedLen, r.pinBudget = nil, 0, 0
+}
+
+func (r *rangeReader) cached(off, n int64) []byte {
+	for _, sp := range r.pinned {
+		if off >= sp.off && off+n <= sp.off+int64(len(sp.data)) {
+			return sp.data[off-sp.off : off-sp.off+n]
+		}
+	}
+	if off >= r.windowOffset && off+n <= r.windowOffset+int64(len(r.window)) {
+		return r.window[off-r.windowOffset : off-r.windowOffset+n]
+	}
+	return nil
 }
 
 func (r *rangeReader) ReadAt(p []byte, off int64) (int, error) {
@@ -149,8 +206,8 @@ func (r *rangeReader) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 	nbytes := min(int64(len(p)), r.obj.Size-off)
-	if off >= r.windowOffset && off+nbytes <= r.windowOffset+int64(len(r.window)) {
-		n := copy(p, r.window[off-r.windowOffset:off-r.windowOffset+nbytes])
+	if hit := r.cached(off, nbytes); hit != nil {
+		n := copy(p, hit)
 		if n < len(p) {
 			return n, io.EOF
 		}
@@ -167,6 +224,9 @@ func (r *rangeReader) ReadAt(p []byte, off int64) (int, error) {
 	if nbytes >= 1<<20 {
 		n, err := io.ReadFull(body, p[:nbytes])
 		r.count.Add(int64(n))
+		if err == nil {
+			r.pin(off, p[:n], true)
+		}
 		if err == nil && n < len(p) {
 			err = io.EOF
 		}
@@ -179,6 +239,7 @@ func (r *rangeReader) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	r.window, r.windowOffset = data, off
+	r.pin(off, data, false)
 	n = copy(p, data[:nbytes])
 	if n < len(p) {
 		return n, io.EOF

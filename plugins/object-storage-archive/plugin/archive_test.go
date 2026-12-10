@@ -49,7 +49,7 @@ func syntheticTar(t *testing.T, paths ...string) []byte {
 
 // The fake owns only S3 HTTP responses. The connector owns parsing, page
 // boundaries, checkpoints and recovery; no existing connector reads archives.
-func objectServer(t *testing.T, data []byte, keys ...string) *httptest.Server {
+func objectServer(t testing.TB, data []byte, keys ...string) *httptest.Server {
 	t.Helper()
 	objectKey := "inbox/2026.tar.gz"
 	if bytes.HasPrefix(data, []byte("PK")) {
@@ -61,7 +61,7 @@ func objectServer(t *testing.T, data []byte, keys ...string) *httptest.Server {
 	return objectSetServer(t, map[string][]byte{objectKey: data})
 }
 
-func objectSetServer(t *testing.T, objects map[string][]byte) *httptest.Server {
+func objectSetServer(t testing.TB, objects map[string][]byte) *httptest.Server {
 	t.Helper()
 	keys := make([]string, 0, len(objects))
 	for key := range objects {
