@@ -13,57 +13,105 @@ import (
 	"weak"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// embeddingDerivation holds the only Segment derivation fields a compact
+// artifact descriptor reads. Decoding the full content.SegmentDerivation also
+// allocates its source ranges, anchors and title digests on every row. The
+// tags match content.SegmentDerivation. Invalid JSON or a wrong-typed value in
+// one of these fields still fails the read; the other fields are not read.
+type embeddingDerivation struct {
+	NormalizedSHA256 string `json:"normalized_content_sha256"`
+	ModelInput       string `json:"model_input"`
+	ModelInputSHA256 string `json:"model_input_sha256"`
+}
+
+// EmbeddingGroup reads the embedding file and its ordered compact artifact
+// descriptors in one statement. A file without compact rows returns the file
+// and no artifacts; an absent file is corpus.ErrNotFound.
 func (s EmbeddingStore) EmbeddingGroup(ctx context.Context, org, segmentation, space string) (content.EmbeddingFile, []content.Embedding, error) {
 	var f content.EmbeddingFile
-	var sha []byte
-	err := s.Pool.QueryRow(ctx, `SELECT f.id,o.organization,f.corpus_id,f.version_id,f.segmentation_id,f.recipe,sp.space_id,f.producer,f.object_key,f.sha256,f.byte_length,f.dimensions,f.row_count,f.presence
- FROM storage_organizations o JOIN embedding_files f ON f.organization_id=o.id JOIN storage_spaces sp ON sp.id=f.space_id
- WHERE o.organization=$1 AND f.segmentation_id=$2 AND sp.space_id=$3`, org, segmentation, space).Scan(&f.ID, &f.Organization, &f.CorpusID, &f.VersionID, &f.SegmentationID, &f.Recipe, &f.SpaceID, &f.Producer, &f.Blob.Key, &sha, &f.Blob.Size, &f.Dimensions, &f.RowCount, &f.Presence)
-	if err != nil {
-		return f, nil, notFound(err)
-	}
-	f.Blob.SHA256 = hex.EncodeToString(sha)
-	rows, err := s.Pool.Query(ctx, `SELECT k.segment_id,e.ordinal,e.vector_sha256,e.artifact_sha256,sg.part_key,sg.text_sha256,sg.derivation
- FROM compact_embeddings e JOIN storage_segments k ON (k.organization_id,k.id)=(e.organization_id,e.segment_id)
- JOIN segments sg ON sg.organization=$2 AND sg.id=k.segment_id WHERE e.file_id=$1 ORDER BY e.ordinal`, f.ID, org)
+	rows, err := s.Pool.Query(ctx, `SELECT f.id,o.organization,f.corpus_id,f.version_id,f.segmentation_id,f.recipe,sp.space_id,
+ f.producer,f.object_key,f.sha256,f.byte_length,f.dimensions,f.row_count,f.presence,
+ k.segment_id,e.ordinal,e.vector_sha256,e.artifact_sha256,sg.part_key,sg.text_sha256,sg.derivation
+ FROM storage_organizations o
+ JOIN storage_spaces sp ON sp.space_id=$3
+ JOIN embedding_files f ON f.organization_id=o.id AND f.space_id=sp.id AND f.segmentation_id=$2
+ LEFT JOIN compact_embeddings e ON e.file_id=f.id
+ LEFT JOIN storage_segments k ON (k.organization_id,k.id)=(e.organization_id,e.segment_id)
+ LEFT JOIN segments sg ON sg.organization=$1 AND sg.id=k.segment_id
+ WHERE o.organization=$1
+ ORDER BY e.ordinal`, org, segmentation, space)
 	if err != nil {
 		return f, nil, err
 	}
 	defer rows.Close()
+	var (
+		sha, vectorSHA, artifactSHA, derivation []byte
+		segmentID, partKey, sliceSHA            pgtype.Text
+		ordinal                                 pgtype.Int4
+	)
+	// The file columns repeat on every row; decode them from the first only.
+	const fileColumns = 14
+	dest := []any{&f.ID, &f.Organization, &f.CorpusID, &f.VersionID, &f.SegmentationID, &f.Recipe, &f.SpaceID,
+		&f.Producer, &f.Blob.Key, &sha, &f.Blob.Size, &f.Dimensions, &f.RowCount, &f.Presence,
+		&segmentID, &ordinal, &vectorSHA, &artifactSHA, &partKey, &sliceSHA, &derivation}
+	orgPrefix := content.Hash([]byte(org)) + "/sha256/"
+	found := false
 	var artifacts []content.Embedding
 	for rows.Next() {
-		var e content.Embedding
-		var vectorSHA, artifactSHA, derivation []byte
-		if err = rows.Scan(&e.SegmentID, &e.Ordinal, &vectorSHA, &artifactSHA, &e.PartKey, &e.SliceSHA, &derivation); err != nil {
+		if err = rows.Scan(dest...); err != nil {
 			return f, nil, err
 		}
-		var d content.SegmentDerivation
+		if !found {
+			found = true
+			f.Blob.SHA256 = hex.EncodeToString(sha)
+			clear(dest[:fileColumns])
+		}
+		if !segmentID.Valid || !ordinal.Valid || !partKey.Valid || !sliceSHA.Valid {
+			continue
+		}
+		var d embeddingDerivation
 		if err = json.Unmarshal(derivation, &d); err != nil {
 			return f, nil, err
 		}
-		e.ID = hex.EncodeToString(artifactSHA)
-		e.Organization = org
-		e.CorpusID = f.CorpusID
-		e.VersionID = f.VersionID
-		e.SegmentationID = f.SegmentationID
-		e.Recipe = f.Recipe
-		e.SpaceID = f.SpaceID
-		e.Producer = f.Producer
-		e.SourceSHA = d.NormalizedSHA256
-		e.InputSHA = d.ModelInputSHA256
-		e.InputBytes = len(d.ModelInput)
-		e.DerivationID = content.StableID("embedding-derivation", org, e.SegmentID, space, e.InputSHA, e.Producer)
-		e.Payload = content.Blob{SHA256: hex.EncodeToString(vectorSHA), Size: int64(4 * f.Dimensions)}
-		e.Payload.Key = content.Hash([]byte(org)) + "/sha256/" + e.Payload.SHA256
-		e.File = &f
-		artifacts = append(artifacts, e)
+		if artifacts == nil {
+			artifacts = make([]content.Embedding, 0, max(f.RowCount, 1))
+		}
+		vectorHex := hex.EncodeToString(vectorSHA)
+		artifacts = append(artifacts, content.Embedding{
+			ID:             hex.EncodeToString(artifactSHA),
+			Organization:   org,
+			CorpusID:       f.CorpusID,
+			VersionID:      f.VersionID,
+			SegmentationID: f.SegmentationID,
+			SegmentID:      segmentID.String,
+			PartKey:        partKey.String,
+			Recipe:         f.Recipe,
+			SpaceID:        f.SpaceID,
+			Producer:       f.Producer,
+			SliceSHA:       sliceSHA.String,
+			SourceSHA:      d.NormalizedSHA256,
+			InputSHA:       d.ModelInputSHA256,
+			InputBytes:     len(d.ModelInput),
+			DerivationID:   content.StableID("embedding-derivation", org, segmentID.String, space, d.ModelInputSHA256, f.Producer),
+			Ordinal:        int(ordinal.Int32),
+			Payload:        content.Blob{Key: orgPrefix + vectorHex, SHA256: vectorHex, Size: int64(4 * f.Dimensions)},
+			File:           &f,
+		})
 	}
-	return f, artifacts, rows.Err()
+	if err = rows.Err(); err != nil {
+		return f, nil, err
+	}
+	if !found {
+		return f, nil, corpus.ErrNotFound
+	}
+	return f, artifacts, nil
 }
 
 // EmbeddingGroups reads the embedding file and ordered compact artifact
@@ -110,7 +158,7 @@ func (s EmbeddingStore) EmbeddingGroups(ctx context.Context, org string, segment
 			out[fp.SegmentationID] = content.StoredEmbeddingGroup{File: *fp}
 		}
 		if segmentID != nil && ordinal != nil && partKey != nil && sliceSHA != nil {
-			var d content.SegmentDerivation
+			var d embeddingDerivation
 			if err = json.Unmarshal(derivation, &d); err != nil {
 				return nil, err
 			}

@@ -397,7 +397,7 @@ func (f embeddingGroupFixture) segment(tb testing.TB, ctx context.Context, recip
 // SaveEmbeddingGroup no longer reads the group or its vector file back after
 // committing: what it returns equals the stored group as EmbeddingGroup and
 // LoadEmbeddingData read it, including the durable file ID, and it sends the
-// two readback statements fewer.
+// readback statement fewer.
 func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
 	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -466,7 +466,7 @@ func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
 		t.Fatalf("idempotent replay rewrote the file tuple: %s → %s", beforeReplay, afterReplay)
 	}
 
-	// The same fresh save through the readback sends two statements more.
+	// The same fresh save through the readback sends one statement more: EmbeddingGroup.
 	cost := func(svc content.Service, recipe string) int64 {
 		seg, data := f.segment(t, ctx, recipe)
 		before := statements.n.Load()
@@ -477,8 +477,8 @@ func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
 	}
 	zero := cost(fast, "plugin:core.ingest@1.0.1")
 	readback := cost(content.Service{Embeddings: readbackEmbeddings{f.stores}, Blobs: objects}, "plugin:core.ingest@1.0.2")
-	if readback-zero != 2 {
-		t.Fatalf("readback save sent %d statements, zero-readback %d; want 2 fewer", readback, zero)
+	if readback-zero != 1 {
+		t.Fatalf("readback save sent %d statements, zero-readback %d; want 1 fewer", readback, zero)
 	}
 }
 
@@ -676,5 +676,148 @@ func BenchmarkSaveEmbeddingGroup(b *testing.B) {
 			b.ReportMetric(float64(statements.n.Load()-before)/float64(b.N), "pg-stmts/op")
 			b.ReportMetric(float64(objects.reads.Load()-reads)/float64(b.N), "object-reads/op")
 		})
+	}
+}
+
+// TestEmbeddingGroupReadsMatchBatchReads owns the single-file read contract:
+// EmbeddingGroup returns what EmbeddingGroups returns for the same
+// Segmentation, a file without compact rows yields the file and no
+// artifacts, an absent file is corpus.ErrNotFound, and a derivation that does
+// not decode fails both reads.
+func TestEmbeddingGroupReadsMatchBatchReads(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	pool, statements := countedPool(t, ctx)
+	f := newEmbeddingGroupFixture(t, ctx, pool, 4)
+	save := func(recipe string) content.Segmentation {
+		t.Helper()
+		seg, data := f.segment(t, ctx, recipe)
+		if _, err := f.service.SaveEmbeddingGroup(ctx, seg, f.space, data); err != nil {
+			t.Fatal(err)
+		}
+		return seg
+	}
+	single := func(id string) (content.EmbeddingFile, []content.Embedding, error) {
+		t.Helper()
+		before := statements.n.Load()
+		file, artifacts, err := f.stores.EmbeddingGroup(ctx, f.org, id, f.space.ID)
+		if n := statements.n.Load() - before; n != 1 {
+			t.Fatalf("EmbeddingGroup sent %d statements, want 1", n)
+		}
+		return file, artifacts, err
+	}
+	parity := func(name, id string, want int) {
+		t.Helper()
+		file, artifacts, err := single(id)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		groups, err := f.stores.EmbeddingGroups(ctx, f.org, []string{id}, f.space.ID)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		g, ok := groups[id]
+		if !ok || len(artifacts) != want || file.ID == 0 || file.Blob.SHA256 == "" {
+			t.Fatalf("%s: file %+v with %d artifacts (batch found=%v), want %d", name, file, len(artifacts), ok, want)
+		}
+		if !reflect.DeepEqual(file, g.File) || !reflect.DeepEqual(artifacts, g.Artifacts) {
+			t.Fatalf("%s: single read differs from batch read:\n got %+v %+v\nwant %+v %+v", name, file, artifacts, g.File, g.Artifacts)
+		}
+		// The derivation fields come from the stored JSON keys.
+		for i, e := range artifacts {
+			var source, input string
+			var inputBytes int
+			if err := pool.QueryRow(ctx, `SELECT derivation->>'normalized_content_sha256',derivation->>'model_input_sha256',
+ COALESCE(octet_length(derivation->>'model_input'),0) FROM segments WHERE organization=$1 AND id=$2`, f.org, e.SegmentID).Scan(&source, &input, &inputBytes); err != nil {
+				t.Fatal(err)
+			}
+			if e.Ordinal != i || e.File == nil || e.File.ID != file.ID || source == "" || input == "" ||
+				e.SourceSHA != source || e.InputSHA != input || e.InputBytes != inputBytes {
+				t.Fatalf("%s: artifact %d = %+v, want derivation %s %s %d", name, i, e, source, input, inputBytes)
+			}
+		}
+	}
+
+	full := save("plugin:core.ingest@1.0.0")
+	if _, err := pool.Exec(ctx, `UPDATE segments SET derivation=jsonb_set(derivation,'{model_input}','"query: w1"')
+ WHERE organization=$1 AND id=$2`, f.org, full.Segments[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	parity("full group", full.ID, 4)
+
+	empty := save("plugin:core.ingest@1.0.1")
+	if _, err := pool.Exec(ctx, `DELETE FROM compact_embeddings e USING embedding_files f, storage_organizations o
+ WHERE e.file_id=f.id AND o.id=f.organization_id AND o.organization=$1 AND f.segmentation_id=$2`, f.org, empty.ID); err != nil {
+		t.Fatal(err)
+	}
+	parity("file without compact rows", empty.ID, 0)
+	if _, artifacts, _ := single(empty.ID); artifacts != nil {
+		t.Fatalf("file without compact rows returned non-nil artifacts %#v", artifacts)
+	}
+
+	if _, artifacts, err := single("absent-segmentation"); !errors.Is(err, corpus.ErrNotFound) || artifacts != nil {
+		t.Fatalf("absent file: artifacts %v, err %v; want corpus.ErrNotFound", artifacts, err)
+	}
+	if groups, err := f.stores.EmbeddingGroups(ctx, f.org, []string{"absent-segmentation"}, f.space.ID); err != nil || len(groups) != 0 {
+		t.Fatalf("absent batch: %v, %v", groups, err)
+	}
+
+	// jsonb only stores well-formed JSON; a derivation field of the wrong
+	// type is the malformed document a read can meet.
+	if _, err := pool.Exec(ctx, `UPDATE segments SET derivation=jsonb_set(derivation,'{model_input}','5')
+ WHERE organization=$1 AND id=$2`, f.org, full.Segments[2].ID); err != nil {
+		t.Fatal(err)
+	}
+	var typeErr *json.UnmarshalTypeError
+	if _, artifacts, err := single(full.ID); !errors.As(err, &typeErr) || artifacts != nil {
+		t.Fatalf("malformed derivation: artifacts %v, err %v; want a JSON type error", artifacts, err)
+	}
+	if groups, err := f.stores.EmbeddingGroups(ctx, f.org, []string{full.ID}, f.space.ID); !errors.As(err, &typeErr) || groups != nil {
+		t.Fatalf("malformed derivation in batch: %v, %v; want a JSON type error", groups, err)
+	}
+}
+
+// BenchmarkEmbeddingGroupRead reads one stored group through the single-file
+// read and the batch read. Compare against the parent commit with
+// -benchmem; pg-stmts/op counts round trips that loopback timing hides.
+func BenchmarkEmbeddingGroupRead(b *testing.B) {
+	ctx := context.Background()
+	pool, statements := countedPool(b, ctx)
+	for _, rows := range []int{32, 256} {
+		f := newEmbeddingGroupFixture(b, ctx, pool, rows)
+		seg, data := f.segment(b, ctx, "plugin:core.ingest@1.0.0")
+		if _, err := f.service.SaveEmbeddingGroup(ctx, seg, f.space, data); err != nil {
+			b.Fatal(err)
+		}
+		reads := map[string]func() error{
+			"EmbeddingGroup": func() error {
+				_, artifacts, err := f.stores.EmbeddingGroup(ctx, f.org, seg.ID, f.space.ID)
+				if err == nil && len(artifacts) != rows {
+					err = fmt.Errorf("%d artifacts, want %d", len(artifacts), rows)
+				}
+				return err
+			},
+			"EmbeddingGroups": func() error {
+				groups, err := f.stores.EmbeddingGroups(ctx, f.org, []string{seg.ID}, f.space.ID)
+				if err == nil && len(groups[seg.ID].Artifacts) != rows {
+					err = fmt.Errorf("%d artifacts, want %d", len(groups[seg.ID].Artifacts), rows)
+				}
+				return err
+			},
+		}
+		for _, name := range []string{"EmbeddingGroup", "EmbeddingGroups"} {
+			read := reads[name]
+			b.Run(fmt.Sprintf("%s/rows=%d", name, rows), func(b *testing.B) {
+				b.ReportAllocs()
+				before := statements.n.Load()
+				for b.Loop() {
+					if err := read(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(float64(statements.n.Load()-before)/float64(b.N), "pg-stmts/op")
+			})
+		}
 	}
 }
