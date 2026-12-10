@@ -11,7 +11,73 @@ from collections import OrderedDict
 from .client import Jev, MODEL, RUBRIC_VERSION, Result
 
 TOKENIZER_SHA256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+DEFAULT_URL = "https://api.typesafe.ai/v1/systemone"
+MAX_CLIENTS = 8
 log = logging.getLogger("quivr_plugin.jev_rerank")
+
+
+def load_tokenizer(path: str, digest: str):
+    """Read, verify by SHA-256 and configure the tokenizer; no lock is held for this I/O."""
+    import tokenizers
+    from tokenizers import Tokenizer
+    if tokenizers.__version__ != "0.23.2":
+        raise ValueError("tokenizer version")
+    with open(path, "rb") as source:
+        raw = source.read()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("tokenizer digest")
+    tokenizer = Tokenizer.from_str(raw.decode())
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    return tokenizer
+
+
+def cut(tokenizer, text: str, encoding, bound: int) -> str:
+    """The longest prefix ending on a clean token boundary that re-encodes within bound tokens.
+
+    Candidate cuts follow tokens whose character span does not overlap the next token's.
+    The largest cut is tried first, as it nearly always fits; otherwise the cuts are
+    bisected, since a longer prefix never re-encodes to fewer tokens.
+    """
+    offsets = encoding.offsets
+    if len(offsets) <= bound:
+        return text
+    cuts = [retained for retained in range(1, bound + 1) if offsets[retained][0] >= offsets[retained - 1][1]]
+
+    def fits(index: int) -> bool:
+        prefix = text[:offsets[cuts[index] - 1][1]]
+        return len(tokenizer.encode(prefix, add_special_tokens=False)) <= bound
+
+    if not cuts:
+        return ""
+    if fits(len(cuts) - 1):
+        return text[:offsets[cuts[-1] - 1][1]]
+    low, high, best = 0, len(cuts) - 2, -1
+    while low <= high:
+        middle = (low + high) // 2
+        if fits(middle):
+            best, low = middle, middle + 1
+        else:
+            high = middle - 1
+    return text[:offsets[cuts[best] - 1][1]] if best >= 0 else ""
+
+
+def dedupe(candidates, limit: int) -> list:
+    """Keep each candidate whose span overlaps no earlier kept span of the same record part.
+
+    Kept spans are grouped by (record_id, version_id, part_key), so a candidate is only
+    compared with its own part's kept spans, and the scan stops once limit spans are kept.
+    """
+    unique, kept_by_part = [], {}
+    for candidate in candidates:
+        if 0 <= limit <= len(unique):
+            break
+        kept = kept_by_part.setdefault((candidate.record_id, candidate.version_id, candidate.part_key), [])
+        if any(candidate.start < end and start < candidate.end for start, end in kept):
+            continue
+        kept.append((candidate.start, candidate.end))
+        unique.append(candidate)
+    return unique[:limit]
 
 
 class Retriever:
@@ -19,40 +85,64 @@ class Retriever:
         self.cache: OrderedDict[tuple, float] = OrderedDict()
         self.lock = threading.Lock()
         self.tokenizers = {}
+        # Clients are keyed by the exact credential and endpoint, so a rotated key or
+        # another endpoint never reuses a client built for different credentials.
+        self.clients: OrderedDict[tuple[str, str], Jev] = OrderedDict()
+        self.clients_lock = threading.Lock()
 
-    def trim(self, text: str, count: str, path: str, digest: str) -> str:
-        if count == "full":
-            return text
+    def client(self, key: str, url: str) -> Jev:
+        with self.clients_lock:
+            client = self.clients.get((key, url))
+            if client is None:
+                client = self.clients[(key, url)] = Jev(key, url)
+                evicted = [self.clients.popitem(last=False)[1] for _ in range(len(self.clients) - MAX_CLIENTS)]
+            else:
+                self.clients.move_to_end((key, url))
+                evicted = []
+        for old in evicted:
+            self._close_client(old)
+        return client
+
+    def close(self) -> None:
+        with self.clients_lock:
+            clients = list(self.clients.values())
+            self.clients.clear()
+        for client in clients:
+            self._close_client(client)
+
+    @staticmethod
+    def _close_client(client) -> None:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+
+    def tokenizer(self, path: str, digest: str):
+        with self.lock:
+            tokenizer = self.tokenizers.get((path, digest))
+        if tokenizer is not None:
+            return tokenizer
+        loaded = load_tokenizer(path, digest)
         with self.lock:
             tokenizer = self.tokenizers.get((path, digest))
             if tokenizer is None:
-                import tokenizers
-                from tokenizers import Tokenizer
-                if tokenizers.__version__ != "0.23.2":
-                    raise ValueError("tokenizer version")
-                with open(path, "rb") as source:
-                    raw = source.read()
-                if hashlib.sha256(raw).hexdigest() != digest:
-                    raise ValueError("tokenizer digest")
-                tokenizer = Tokenizer.from_str(raw.decode())
-                tokenizer.no_truncation()
-                tokenizer.no_padding()
+                tokenizer = loaded
                 self.tokenizers = {(path, digest): tokenizer}
-        encoding = tokenizer.encode(text, add_special_tokens=False)
+        return tokenizer
+
+    def trim_all(self, texts: list[str], count: str, path: str, digest: str) -> list[str]:
+        if count == "full":
+            return list(texts)
+        tokenizer = self.tokenizer(path, digest)
         bound = int(count)
-        if len(encoding.offsets) <= bound:
-            return text
-        retained = bound
-        while retained:
-            end = encoding.offsets[retained - 1][1]
-            if encoding.offsets[retained][0] < end:
-                retained -= 1
-                continue
-            prefix = text[:end]
-            if len(tokenizer.encode(prefix, add_special_tokens=False).ids) <= bound:
-                return prefix
-            retained -= 1
-        return ""
+        encode_batch = getattr(tokenizer, "encode_batch", None)
+        if callable(encode_batch):
+            encodings = encode_batch(list(texts), add_special_tokens=False)
+        else:
+            encodings = [tokenizer.encode(text, add_special_tokens=False) for text in texts]
+        return [cut(tokenizer, text, encoding, bound) for text, encoding in zip(texts, encodings)]
+
+    def trim(self, text: str, count: str, path: str, digest: str) -> str:
+        return self.trim_all([text], count, path, digest)[0]
 
     def search(self, request):
         start = time.monotonic()
@@ -64,14 +154,7 @@ class Retriever:
         candidates = [candidate for served in request.served for candidate in served.candidates]
         deadline = start + min(2.0, max(0, request.budget.remaining_time_ms / 1000 - 0.01)) if request.budget else start + 2.0
         cost_limit = min(1.0, request.budget.remaining_cost_cents) if request.budget else 1.0
-        unique = []
-        for candidate in candidates:
-            if any(candidate.record_id == kept.record_id and candidate.version_id == kept.version_id
-                   and candidate.part_key == kept.part_key and candidate.start < kept.end and kept.start < candidate.end
-                   for kept in unique):
-                continue
-            unique.append(candidate)
-        unique = unique[:int(count)]
+        unique = dedupe(candidates, int(count))
         scores, keys, passages = {}, {}, {}
         normalized = " ".join(request.query.text.split())
         digest = config.get("tokenizer_sha256", TOKENIZER_SHA256)
@@ -97,11 +180,11 @@ class Retriever:
             result.reason = "API key not configured"
         elif passages:
             try:
-                passages = {position: self.trim(text, trim, config.get("tokenizer_path", ""), digest) for position, text in passages.items()}
+                passages = dict(zip(passages, self.trim_all(list(passages.values()), trim, config.get("tokenizer_path", ""), digest)))
             except (OSError, ValueError, ImportError):
                 result.reason = "tokenizer unavailable"
             if not result.reason:
-                result = Jev(key, os.environ.get("TYPESAFE_API_URL", "").strip() or "https://api.typesafe.ai/v1/systemone").judge(
+                result = self.client(key, os.environ.get("TYPESAFE_API_URL", "").strip() or DEFAULT_URL).judge(
                     normalized, passages, deadline, cost_limit)
             if not result.reason:
                 with self.lock:
