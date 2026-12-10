@@ -626,6 +626,9 @@ func Run(command string, args ...string) error {
 	auditStore := postgres.AuditStore{Pool: pool}
 	var closeProjection func()
 	closeResources = func(deadline context.Context) {
+		if closer, ok := blobs.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
 		if closeProjection != nil {
 			closeProjection()
 		}

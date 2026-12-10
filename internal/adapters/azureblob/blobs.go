@@ -43,8 +43,13 @@ type Store struct {
 
 	stagingDeletes chan struct{}
 
-	delegationMu sync.Mutex
-	delegation   atomic.Pointer[delegationKey]
+	delegationMu    sync.Mutex
+	delegation      atomic.Pointer[delegationKey]
+	refreshing      atomic.Bool
+	lifecycle       context.Context
+	stop            context.CancelFunc
+	now             func() time.Time
+	fetchDelegation func(context.Context, service.KeyInfo) (*service.UserDelegationCredential, error)
 }
 
 // New authenticates with the projected Microsoft Entra workload identity.
@@ -80,6 +85,7 @@ func validContainer(name string) bool {
 }
 
 func newStore(cfg Config, credential azcore.TokenCredential, transport http.RoundTripper) (*Store, error) {
+	tuneBlobTransport(transport)
 	client, err := service.NewClient(cfg.Endpoint, credential, &service.ClientOptions{ClientOptions: azcore.ClientOptions{
 		Transport: &http.Client{
 			Transport:     telemetry.Transport(transport, "azureblob.request"),
@@ -96,9 +102,14 @@ func newStore(cfg Config, credential azcore.TokenCredential, transport http.Roun
 		base.User != nil || base.ForceQuery || base.RawQuery != "" || base.Fragment != "" {
 		return nil, errors.New("invalid Azure Blob container URL")
 	}
+	lifecycle, stop := context.WithCancel(context.Background())
 	return &Store{
 		service: client, container: objects, name: cfg.Container,
 		baseBlobURL: base.String() + "/", stagingDeletes: make(chan struct{}, 16),
+		lifecycle: lifecycle, stop: stop, now: time.Now,
+		fetchDelegation: func(ctx context.Context, info service.KeyInfo) (*service.UserDelegationCredential, error) {
+			return client.GetUserDelegationCredential(ctx, info, nil)
+		},
 	}, nil
 }
 
@@ -114,15 +125,43 @@ const (
 	requestTimeout    = 5 * time.Second
 	transferFloorRate = 512 << 10
 	canonicalLimit    = 2 << 20
+
+	// blobHTTP1Connections matches content's blob read fan-out so a cold
+	// hydration wave does not queue on the HTTP/1.1 connection pool.
+	blobHTTP1Connections = 128
 )
+
+func tuneBlobTransport(transport http.RoundTripper) {
+	if t, ok := transport.(*http.Transport); ok {
+		t.ForceAttemptHTTP2 = false
+		t.IdleConnTimeout = 5 * time.Minute
+		t.MaxIdleConnsPerHost = blobHTTP1Connections
+		t.MaxConnsPerHost = blobHTTP1Connections
+	}
+}
 
 func transferTimeout(size int64) time.Duration {
 	// Divide first to keep large streaming sizes from overflowing.
 	return requestTimeout + time.Duration(min(size, 1<<40)/transferFloorRate)*time.Second
 }
 
-// Bootstrap checks the deployment-provisioned container.
-func (s *Store) Bootstrap(ctx context.Context) error { return s.Ready(ctx) }
+// Bootstrap checks the deployment-provisioned container and warms the user
+// delegation key so the first signed reference avoids a cold round trip.
+func (s *Store) Bootstrap(ctx context.Context) error {
+	if err := s.Ready(ctx); err != nil {
+		return err
+	}
+	warming, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	_, _ = s.signingCredential(warming, s.now().Add(delegationLifetime))
+	return nil
+}
+
+// Close cancels background credential refreshes during process shutdown.
+func (s *Store) Close() error {
+	s.stop()
+	return nil
+}
 
 func (s *Store) Ready(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
