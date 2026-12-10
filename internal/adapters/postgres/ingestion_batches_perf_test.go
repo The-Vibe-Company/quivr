@@ -538,7 +538,12 @@ func TestIngestionBatchClaimConcurrentDispatchersPartitionArrivals(t *testing.T)
 						return
 					}
 					// Simulate lost acknowledgements reaching lease expiry.
-					if _, err = shared.Exec(ctx, "UPDATE ingestion_batches SET lease_until='-infinity'"); err != nil {
+					// Lock unlocked active leases in primary-key order so
+					// concurrent workers cannot invert row lock order across
+					// MVCC tuple relocations and deadlock (SQLSTATE 40P01).
+					if _, err = shared.Exec(ctx, `WITH expired AS MATERIALIZED (
+ SELECT id FROM ingestion_batches WHERE lease_until>'-infinity' ORDER BY id FOR UPDATE SKIP LOCKED
+) UPDATE ingestion_batches b SET lease_until='-infinity' FROM expired e WHERE b.id=e.id`); err != nil {
 						fail(err)
 						return
 					}
