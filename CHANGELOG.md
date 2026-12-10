@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.28.0](https://github.com/The-Vibe-Company/quivr/compare/v2.27.0...v2.28.0) (2026-12-10)
+
+
+### Features
+
+* **weaviate:** store visual crops in an opt-in crop vector tier ([#4713](https://github.com/The-Vibe-Company/quivr/issues/4713)) ([be7328e](https://github.com/The-Vibe-Company/quivr/commit/be7328e4a94e1194b74fe4ac873249513d881178))
+* **web:** default Explorer text search sort to relevance ([#4717](https://github.com/The-Vibe-Company/quivr/issues/4717)) ([c592e26](https://github.com/The-Vibe-Company/quivr/commit/c592e266474f4da2bbdc5f81fbf53367de1d88a4))
+* **web:** support direct presigned thumbnails with strict CSP img-src allowlist and React fallback ([#4707](https://github.com/The-Vibe-Company/quivr/issues/4707)) ([86a8f2a](https://github.com/The-Vibe-Company/quivr/commit/86a8f2a19faf6b9342f91555b7ad908e36970c5c))
+
+
+### Performance Improvements
+
+* **hydrate:** verify deep leads from Weaviate passage copies before canonical Blob reads ([#4708](https://github.com/The-Vibe-Company/quivr/issues/4708)) ([cc9aaf4](https://github.com/The-Vibe-Company/quivr/commit/cc9aaf437755c88eb1bef9739327c56c4e533f96))
+* **plugins:** reduce response buffer, vector slab, and LRU cache churn in multimodal-embed ([#4715](https://github.com/The-Vibe-Company/quivr/issues/4715)) ([ead0efc](https://github.com/The-Vibe-Company/quivr/commit/ead0efcd906e2bfb254c28fd0cd58faeec8ecc7b))
+* **postgres:** keep canonical snapshot day text when merging facet timelines ([#4709](https://github.com/The-Vibe-Company/quivr/issues/4709)) ([820c0c0](https://github.com/The-Vibe-Company/quivr/commit/820c0c0a6f95319c9d8319c9225421b5d30ec920))
+
 ## [2.27.0](https://github.com/The-Vibe-Company/quivr/compare/v2.26.0...v2.27.0) (2026-12-10)
 
 
