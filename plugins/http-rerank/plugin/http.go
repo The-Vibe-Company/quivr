@@ -21,9 +21,30 @@ const (
 )
 
 type result struct {
-	Index          *int     `json:"index"`
-	Score          *float64 `json:"score"`
-	RelevanceScore *float64 `json:"relevance_score"`
+	Index          int     `json:"index"`
+	Score          float64 `json:"score"`
+	RelevanceScore float64 `json:"relevance_score"`
+}
+
+func payloadCapacity(model, query string, docs []string) int {
+	size := len(model) + len(query) + 64
+	for _, doc := range docs {
+		size += len(doc) + 8
+	}
+	return size
+}
+
+func encodePayload(payload any, capacity int) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.Grow(capacity)
+	if err := json.NewEncoder(&buf).Encode(payload); err != nil {
+		return nil, err
+	}
+	body := buf.Bytes()
+	if n := len(body); n > 0 && body[n-1] == '\n' {
+		body = body[:n-1]
+	}
+	return body, nil
 }
 
 func (r retriever) rerank(ctx context.Context, cfg configuration, query string, docs []string) ([]float64, string, error) {
@@ -50,7 +71,7 @@ func (r retriever) rerankTracked(ctx context.Context, cfg configuration, query s
 			TopN      int      `json:"top_n"`
 		}{cfg.Model, query, docs, len(docs)}
 	}
-	body, err := json.Marshal(payload)
+	body, err := encodePayload(payload, payloadCapacity(cfg.Model, query, docs))
 	if err != nil {
 		return nil, timeoutPhaseNone, errors.New("could not encode reranker request")
 	}
@@ -74,6 +95,7 @@ func (r retriever) rerankTracked(ctx context.Context, cfg configuration, query s
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		return nil, timeoutPhaseNone, fmt.Errorf("reranker returned HTTP %d", response.StatusCode)
 	}
 	stage.set(timeoutPhaseResponseRead)
@@ -102,14 +124,17 @@ func requestFailure(ctx context.Context, phase string, err error) (string, error
 }
 
 func decodeScores(raw []byte, protocol string, count int) ([]float64, error) {
-	var results []result
+	results := make([]result, count)
+	for i := range results {
+		results[i] = result{Index: -1, Score: math.NaN(), RelevanceScore: math.NaN()}
+	}
 	var err error
 	if protocol == "tei" {
 		err = json.Unmarshal(raw, &results)
 	} else {
-		var response struct {
+		response := struct {
 			Results []result `json:"results"`
-		}
+		}{Results: results}
 		err = json.Unmarshal(raw, &response)
 		results = response.Results
 	}
@@ -119,18 +144,22 @@ func decodeScores(raw []byte, protocol string, count int) ([]float64, error) {
 	}
 
 	scores := make([]float64, count)
-	seen := make([]bool, count)
+	var seenSmall [64]bool
+	seen := seenSmall[:]
+	if count > len(seen) {
+		seen = make([]bool, count)
+	}
 	for _, entry := range results {
 		score := entry.Score
 		if protocol == "cohere" {
 			score = entry.RelevanceScore
 		}
-		if entry.Index == nil || *entry.Index < 0 || *entry.Index >= count ||
-			seen[*entry.Index] || score == nil || math.IsNaN(*score) || math.IsInf(*score, 0) {
+		if entry.Index < 0 || entry.Index >= count || seen[entry.Index] ||
+			math.IsNaN(score) || math.IsInf(score, 0) {
 			return nil, invalid
 		}
-		scores[*entry.Index] = *score
-		seen[*entry.Index] = true
+		scores[entry.Index] = score
+		seen[entry.Index] = true
 	}
 	return scores, nil
 }
