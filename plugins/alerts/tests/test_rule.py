@@ -2,11 +2,19 @@
 
 Run: python3 -m unittest discover -s tests
 """
+import itertools
+import random
+import re
+import time
+import unicodedata
 import unittest
+from collections import defaultdict
 from pathlib import Path
 
 from quivr_plugin.testing import expected_decisions, invoke_subscription_fixture
 
+from alerts import text
+from alerts.keywords import Article, evaluate
 from alerts.rule import plugin
 from support import decide, decision, reply
 
@@ -41,6 +49,108 @@ class Terms(unittest.TestCase):
 
     def test_a_term_without_letters_or_digits_never_matches(self):
         self.assertEqual(decision(T("%")), "no_match")
+
+
+# The folding and phrase scan as first written, kept as the reference the fast paths must reproduce exactly.
+_LEGACY_WORD = re.compile(r"[^\W_]+")
+_LEGACY_LIGATURES = str.maketrans({"œ": "oe", "Œ": "OE", "æ": "ae", "Æ": "AE", "ø": "o", "Ø": "O", "đ": "d", "Đ": "D", "ł": "l", "Ł": "L"})
+
+
+def legacy_fold(value):
+    decomposed = unicodedata.normalize("NFKD", value.translate(_LEGACY_LIGATURES))
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+
+
+def legacy_words(value):
+    return _LEGACY_WORD.findall(legacy_fold(value))
+
+
+class LegacyWordIndex:
+    def __init__(self, value):
+        self.words = legacy_words(value)
+        self.positions = defaultdict(list)
+        for i, word in enumerate(self.words):
+            self.positions[word].append(i)
+
+    def contains(self, phrase):
+        return bool(phrase) and any(self.words[start:start + len(phrase)] == phrase for start in self.positions.get(phrase[0], ()))
+
+
+SAMPLES = [
+    "", " ", "Airbus", "AIRBUS a320-NEO, l'usine_de Toulouse!", "tab\tnew\nline\r\x0b\x0c end", "a_b __c__ 42x 3.14",
+    "\x00\x7f ~`!@#$%^&*()[]{}<>?/\\|", "Grève à l'usine d'Airbus : les salariés appellent à la grève",
+    "Œuvre, cœur, Ærø, Łódź, Đakovo, ﬁnancée, ﬀ, ½, ²³, Ⅻ, ㎏, ｆｕｌｌ ｗｉｄｔｈ", "naïve façade crème brûlée NOËL",
+    "e\u0301 e\u0300\u0323 a\u20dd n\u0303\u0303 \u0301lone", "Straße STRASSE ß ẞ ŉ ǰ İstanbul ı ﬅ",
+    "الإضراب في مصنع إيرباص، يُضرِبُ العُمّال ٣٤٥", "罢工 工厂 東京都の工場でストライキ 서울 파업 ＡＢＣ１２３",
+    "Ελληνικά ΣΟΦΟΣ σοφος ς Ὀδυσσεύς", "Привет, Ёлка! ё й", "עברית שָׁלוֹם", "हिन्दी हड़ताल", "ไทย นัดหยุดงาน",
+    "emoji 👍🏽 family 👨‍👩‍👧 flag 🇫🇷 a\u200db", "\U0001d400\U0001d7d8 mathematical bold", "trailing combining\u0301",
+]
+
+
+class Folding(unittest.TestCase):
+    """The ASCII fast path, the combining-mark table and the term cache change no folded word."""
+
+    def test_fold_words_and_same_value_match_the_reference(self):
+        cases = SAMPLES + [left + right for left, right in itertools.product(SAMPLES[:8], SAMPLES[8:])]
+        # Folding works code point by code point; mixes of letters and stacked marks check it holds in context.
+        marks = [chr(code) for code in range(0x300, 0x370)] + ["\u0591", "\u064b", "\u0651", "\u093c", "\u302a", "\u20dd", "\u0345"]
+        letters = list("aeiouAEIOU ß'-_") + ["é", "İ", "ǰ", "Σ", "ﬁ", "œ", "가", "ᄀ", "Ꭰ", "ꭰ", "ع", "字", "①"]
+        generator = random.Random(34276)
+        ascii_characters = [chr(code) for code in range(128)]
+        cases += ["".join(generator.choice(ascii_characters) for _ in range(generator.randint(0, 40))) for _ in range(2000)]
+        cases += ["".join(generator.choice(marks if generator.random() < 0.4 else letters) for _ in range(generator.randint(1, 24)))
+                  for _ in range(2000)]
+        for value in cases:
+            with self.subTest(value=value):
+                self.assertEqual(text.fold(value), legacy_fold(value))
+                self.assertEqual(text.words(value), legacy_words(value))
+                self.assertEqual(text.phrase(value), tuple(legacy_words(value)))
+                self.assertEqual(text.same_value(value), " ".join(legacy_fold(value).split()))
+        # Every code point of the multilingual planes outside the surrogates, in blocks mixing scripts, marks and spaces.
+        for start in range(0, 0x20000, 4096):
+            value = "".join(chr(code) for code in range(start, start + 4096) if not 0xD800 <= code < 0xE000)
+            with self.subTest(block=hex(start)):
+                self.assertEqual(text.fold(value), legacy_fold(value))
+                self.assertEqual(text.words(value), legacy_words(value))
+
+    def test_phrase_scan_matches_the_reference(self):
+        body = ("de la grève de la usine de la de la Ville. La grève de l'usine à la Ville de Paris. "
+                "Le grève, la grève; DE LA GRÈVE de la de la de la fin")
+        vocabulary = sorted(set(legacy_words(body))) + ["absent"]
+        index, reference = text.WordIndex(body), LegacyWordIndex(body)
+        phrases = [[]] + [[w] for w in vocabulary] + [list(p) for p in itertools.product(vocabulary, repeat=2)]
+        found = legacy_words(body)
+        phrases += [found[i:i + n] for n in (3, 4, 7) for i in range(len(found) - n + 1)]
+        phrases += [found[:n] + ["absent"] for n in (1, 3)] + [found[-3:] + [found[0]], found + ["fin"], found]
+        phrases += [["de", "la"] * 3, ["la", "de", "la", "de"], ["de", "la", "de", "la", "de", "la", "fin"]]
+        for wanted in phrases:
+            with self.subTest(phrase=wanted):
+                expected = reference.contains(wanted)
+                self.assertEqual(index.contains(wanted), expected)
+                self.assertEqual(index.contains(tuple(wanted)), expected)
+
+    def test_keyword_evaluation_before_after_benchmark(self):
+        # A long article of common words and a batch of phrase alerts anchored on them, as one subscription sees it.
+        filler = "de la le les des et à en du que un une pour sur dans par au est avec ce qui ".split()
+        body = " ".join(filler[i % len(filler)] + (" Grève à l'usine" if i % 97 == 0 else "") for i in range(4000))
+        record = {"parts": [{"key": "title", "role": "title", "text": "Grève chez un constructeur"},
+                            {"key": "body", "role": "body", "text": body}]}
+        terms = [f"de la {w}" for w in ("grève", "ville", "fin")] + ["à l'usine", "la le les", "et à en du que", "absent"]
+        repetitions = 40
+
+        started = time.perf_counter()
+        for _ in range(repetitions):
+            parts = [(part["key"], LegacyWordIndex(part["text"])) for part in record["parts"]]
+            before = [[key for key, index in parts if index.contains(legacy_words(term))] for term in terms]
+        legacy_seconds = time.perf_counter() - started
+        started = time.perf_counter()
+        for _ in range(repetitions):
+            article = Article.prepare(record, {})
+            after = [list(evaluate({"term": term}, article).terms.get(term, [])) for term in terms]
+        current_seconds = time.perf_counter() - started
+        self.assertEqual(after, before)
+        print(f"\nkeyword phrases {len(terms)} terms x {repetitions} articles: before {legacy_seconds:.6f}s, after {current_seconds:.6f}s")
+        self.assertLess(current_seconds, legacy_seconds)
 
 
 class Groups(unittest.TestCase):

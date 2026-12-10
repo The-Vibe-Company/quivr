@@ -19,7 +19,7 @@ from typing import Any
 
 from quivr_plugin import record_field
 
-from .text import WordIndex, same_value, words
+from .text import WordIndex, phrase, same_value
 
 log = logging.getLogger("alerts.keywords")
 
@@ -88,8 +88,9 @@ def _display(value: Any) -> str:
 
 def evaluate(node: dict[str, Any], article: Article) -> Outcome:
     if "term" in node:
-        phrase = words(node["term"])
-        keys = [key for key, index in article.parts if index.contains(phrase)]
+        # The term's words are tokenized once per distinct term, not once per article and Part.
+        wanted_words = phrase(node["term"])
+        keys = [key for key, index in article.parts if index.contains(wanted_words)]
         return Outcome(True, terms={node["term"]: keys}) if keys else Outcome(False)
     if "field" in node:
         value = article.value(node["field"])
