@@ -110,6 +110,7 @@ QUIVR_DEMO_URL=https://<live demo> npm run journeys:live --prefix quivr-search/j
 | `QUIVR_DEMO_FACET_ACCURACY` | Optional `fast` to answer `/demo/explore/facets` requests that name no `accuracy` from the engine's stored counts or a sample (labelled `as_of` or `approximate`) instead of an exact count, which reads every document and takes seconds on a million. Any other value, and unset, keep exact counts. A request's own `accuracy=` always wins |
 | `QUIVR_DEMO_WARM_FACETS` | Set to `false` to disable warming the default Explorer categories at startup and every five minutes. Enabled by default |
 | `QUIVR_THUMBNAIL_IMG_ORIGINS` | Optional comma-separated exact `http(s)://host[:port]` origins allowed in `Content-Security-Policy` `img-src` for direct presigned image thumbnails (`include_media: true`). Invalid entries (wildcards, paths, credentials, non-HTTP(S) schemes) are ignored. Unset by default: `img-src 'self' data:` stays unchanged and thumbnails load through the same-origin proxy |
+| `DEMO_AGENT_ENABLED` | `true` turns on the research agent (`POST /demo/agent/stream`); it also needs the model and MCP settings in [`agent/README.md`](agent/README.md), which lists them. Off by default |
 | `DEMO_PASSWORD` | Shared demo password, required on public binds |
 | `HOST`, `PORT` | Bind address/port; defaults `127.0.0.1:5183` |
 | `DEMO_SECURE_COOKIE` | Set `true` behind HTTPS; cookie is always HttpOnly and SameSite=Strict |

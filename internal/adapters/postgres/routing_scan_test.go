@@ -20,8 +20,9 @@ import (
 type rttTimingKey struct{}
 
 type rttEntry struct {
-	sql string
-	dur time.Duration
+	sql  string
+	args []any
+	dur  time.Duration
 }
 
 type routingRTTTracer struct {
@@ -43,14 +44,14 @@ func (t *routingRTTTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d p
 	}
 	t.sql = append(t.sql, d.SQL)
 	t.mu.Unlock()
-	return context.WithValue(ctx, rttTimingKey{}, rttEntry{sql: d.SQL, dur: time.Duration(time.Now().UnixNano())})
+	return context.WithValue(ctx, rttTimingKey{}, rttEntry{sql: d.SQL, args: d.Args, dur: time.Duration(time.Now().UnixNano())})
 }
 
 func (t *routingRTTTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
 	if e, ok := ctx.Value(rttTimingKey{}).(rttEntry); ok {
-		d := time.Duration(time.Now().UnixNano()) - e.dur
+		e.dur = time.Duration(time.Now().UnixNano()) - e.dur
 		t.mu.Lock()
-		t.entries = append(t.entries, rttEntry{sql: e.sql, dur: d})
+		t.entries = append(t.entries, e)
 		t.mu.Unlock()
 	}
 }

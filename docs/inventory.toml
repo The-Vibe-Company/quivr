@@ -127,6 +127,7 @@ excluded = [
 "internal/adapters/postgres/AGENTS.md" = { audience = "contributor", kind = "guide", summary = "keep PostgreSQL test contracts at their durable owners" }
 "quivr-search/AGENTS.md" = { audience = "contributor", kind = "guide", summary = "keep demo test contracts at their observable owners" }
 "quivr-search/README.md" = { audience = "functional", kind = "guide", summary = "the demo web app: search, sources, live feed and the admin view" }
+"quivr-search/agent/README.md" = { audience = "functional", kind = "guide", summary = "configure and develop the demo's research agent: its stream, guarantees and local stubs" }
 "scripts/eval-fixtures/research-agent/README.md" = { audience = "contributor", kind = "guide", summary = "run the documentary research evaluation and interpret its gate reports" }
 "sdks/AGENTS.md" = { audience = "contributor", kind = "guide", summary = "keep each SDK test contract at its owning boundary" }
 "sdks/go/README.md" = { audience = "plugin-author", kind = "guide", summary = "write, test and certify every kind of plugin in Go" }
@@ -180,7 +181,8 @@ excluded = [
 "plugins/rss/README.md" = 60
 "plugins/x-list/README.md" = 60
 "quivr-search/AGENTS.md" = 10
-"quivr-search/README.md" = 128
+"quivr-search/README.md" = 129
+"quivr-search/agent/README.md" = 44
 "scripts/eval-fixtures/research-agent/README.md" = 74
 "sdks/AGENTS.md" = 8
 "sdks/go/README.md" = 212

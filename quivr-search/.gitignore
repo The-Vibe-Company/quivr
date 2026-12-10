@@ -4,3 +4,4 @@ dist
 *.local
 
 *.tsbuildinfo
+dist-server

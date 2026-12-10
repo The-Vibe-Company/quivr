@@ -100,6 +100,14 @@ type API struct {
 
 	// changePoll is how often an open change stream reads the journal again.
 	changePoll time.Duration
+
+	// mcpEnabled asks for POST /mcp (WithMCP); mcp serves it on the functional
+	// listener and is nil elsewhere.
+	mcpEnabled   bool
+	mcpPublicURL string
+	// mcpDeadline bounds one /mcp request; zero means batchTimeout.
+	mcpDeadline time.Duration
+	mcp         *mcpEndpoint
 }
 
 func New(store corpus.Store, contents content.Service, search retrieval.Service, uploadService uploads.Service, keys map[string]corpus.Scope, cursorKey []byte, options ...Option) (http.Handler, error) {
@@ -152,6 +160,12 @@ func buildAPI(store corpus.Store, contents content.Service, search retrieval.Ser
 	}
 	a.router = mux
 	a.loadMetrics.RegisterRoutes(mux.Templates()...)
+	if a.mcpEnabled && surface != surfaceAdmin {
+		if a.mcp, err = a.newMCP(); err != nil {
+			return nil, err
+		}
+		a.loadMetrics.RegisterRoutes(mcpPath)
+	}
 	if surface != surfaceAdmin {
 		a.loadMetrics.BindSearchAdmission(a.searchAdmission.Stats)
 	}
@@ -207,6 +221,10 @@ func (a *API) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	scope.Principals, _ = visibility.Principals(r.Context())
 	r = r.WithContext(context.WithValue(r.Context(), scopeContextKey{}, scope))
+	if a.mcp != nil && r.Pattern == mcpPath {
+		a.serveMCP(w, r)
+		return
+	}
 	// Streams and routed searches own their service deadlines.
 	if r.Method == "GET" && r.URL.Path == "/v0/changes/stream" ||
 		r.Method == "POST" && r.URL.Path == "/v0/search" && (a.Retrieval.Ranker != nil || a.Retrieval.ProfilesRouter != nil) {

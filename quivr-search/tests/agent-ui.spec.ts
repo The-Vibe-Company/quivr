@@ -1,0 +1,663 @@
+import { test, expect, type Page, type Request } from "@playwright/test";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { fakeEngine, type Engine } from "./fake-engine";
+
+// The research agent's page (OpenBoard #35975) against the fake engine and
+// fixed UIMessageStream turns in the wire shape the harness publishes
+// (quivr-search/agent/contract.ts). These specs check what the page asks
+// and shows; how the harness searches and verifies is tested on its side.
+
+const MODELS = ["gpt-6.2-sol", "DeepSeek-V4.1-Flash-1017", "mistral-large-4-latest"];
+const SERVED = { agent_enabled: true, agent_models: MODELS, agent_default_model: MODELS[0] };
+const SSE_HEADERS = {
+  "Content-Type": "text/event-stream",
+  "Cache-Control": "no-store",
+  "x-vercel-ai-ui-message-stream": "v1",
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "content-type",
+};
+const sse = (chunks: object[]) => chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
+
+// Literal passages of the fake engine's records, by Unicode code points.
+const STORM_QUOTE = "Des grêlons ont été signalés autour du village";
+const CITATIONS = [
+  {
+    handle: 1,
+    record_id: "rec_storm",
+    version_id: "ver_storm",
+    corpus_id: "demo",
+    part_key: "body",
+    start: 69,
+    end: 115,
+    quote: STORM_QUOTE,
+    title: "Orages : la grêle frappe les vergers de la vallée",
+    source: "Dépêches exemple",
+    modality: "text",
+    verified: true,
+  },
+  {
+    handle: 2,
+    record_id: "rec_match",
+    version_id: "ver_match",
+    corpus_id: "demo",
+    part_key: "body",
+    start: 0,
+    end: 42,
+    quote: "La rencontre prévue ce soir a été reportée",
+    title: "Football : le match du soir reporté en raison des orages",
+    modality: "text",
+    verified: true,
+  },
+];
+const ANSWER = [
+  "## Ce que disent les sources",
+  "",
+  "Des grêlons ont frappé les vergers de la vallée [1], et le match du soir a été reporté [2].",
+  "",
+  "- Une cellule de crise est active [1].",
+  "- Le montant des dégâts n’est pas connu [9].",
+  "",
+  "![suivi](https://tracker.example/pixel.png?d=vergers)",
+].join("\n");
+const step = (id: string, data: object) => ({ type: "data-step", id, data });
+const phase = (name: string, status: string) => ({ type: "data-phase", id: name, data: { phase: name, status } });
+let replies = 0;
+const OPENING = (model: string, mode = "fast") => [
+  { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model, mode } },
+  { type: "start-step" },
+  phase("scope", "done"),
+  phase("search", "active"),
+  step("s1", { kind: "search", status: "running", query: "grêle vergers", mode: "hybrid", corpora: ["demo"], filters: ["Langue : fr"] }),
+];
+const CLOSING = [
+  step("s1", { kind: "search", status: "done", query: "grêle vergers", mode: "hybrid", corpora: ["demo"], filters: ["Langue : fr"], hits: 3, latency_ms: 412 }),
+  phase("search", "done"),
+  step("s2", { kind: "read", status: "done", record_id: "rec_storm", title: "Orages : la grêle frappe les vergers", latency_ms: 88 }),
+  phase("read", "done"),
+  phase("verify", "done"),
+  phase("synthesize", "active"),
+  // A provider's private reasoning must never be drawn, even if a stream carried it.
+  { type: "reasoning-start", id: "r1" },
+  { type: "reasoning-delta", id: "r1", delta: "RAISONNEMENT PRIVÉ" },
+  { type: "reasoning-end", id: "r1" },
+  { type: "text-start", id: "t1" },
+  { type: "text-delta", id: "t1", delta: ANSWER },
+  { type: "text-end", id: "t1" },
+  ...CITATIONS.map((data) => ({ type: "data-citation", id: `c${data.handle}`, data })),
+  {
+    type: "data-caveat",
+    id: "excluded_corpora",
+    data: { id: "excluded_corpora", kind: "excluded_corpora", message: "Un corpus n’a pas de date de publication et n’a pas été interrogé.", corpora: ["wires"], fields: ["metadata.published_at"] },
+  },
+  phase("synthesize", "done"),
+  { type: "finish-step" },
+  { type: "finish", finishReason: "stop" },
+];
+
+let engine: Engine;
+let asked: Array<Record<string, unknown>>;
+async function serve(page: Page, session: object = SERVED, text = ANSWER) {
+  engine = await fakeEngine(page);
+  asked = [];
+  await page.route("**/demo/session", (route) => route.fulfill({ json: { corpus_id: "demo", name: "Espace démo", ...session } }));
+  await page.route("**/demo/agent/stream", async (route) => {
+    const body = route.request().postDataJSON();
+    asked.push(body);
+    const closing = CLOSING.map((chunk) => (chunk.type === "text-delta" ? { ...chunk, delta: text } : chunk));
+    await route.fulfill({ status: 200, headers: SSE_HEADERS, body: sse([...OPENING(body.model, body.mode), ...closing]) });
+  });
+}
+test.beforeEach(async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+});
+test.afterEach(async () => {
+  await engine.close();
+});
+
+const prompt = (page: Page) => page.getByRole("textbox", { name: "Votre question" });
+const answer = (page: Page) => page.getByRole("list", { name: "Conversation" }).locator(":scope > li").last();
+const turns = (page: Page) => page.getByRole("list", { name: "Conversation" }).locator(":scope > li");
+async function ask(page: Page, text: string) {
+  const before = await turns(page).count();
+  await prompt(page).fill(text);
+  await prompt(page).press("Enter");
+  await expect(turns(page)).toHaveCount(before + 2);
+  await expect(answer(page).getByRole("region", { name: "Sources citées" })).toBeVisible();
+}
+
+test("stays out of the app, its code included, when the facade does not serve the agent", async ({ page }) => {
+  const loaded: string[] = [];
+  page.on("request", (r: Request) => {
+    if (/\/components\/agent\/|agent-(sdk|markdown)/.test(r.url())) loaded.push(r.url());
+  });
+  await serve(page, { agent_enabled: false, agent_models: [], agent_default_model: "" });
+  await page.goto("/?view=agent");
+  await expect(page.getByRole("link", { name: "Fil" })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Agent" })).toHaveCount(0);
+  await page.getByRole("link", { name: "Explorer" }).click();
+  await expect(page.locator("#explorer-search")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Demander à l’agent" })).toHaveCount(0);
+  expect(loaded).toEqual([]);
+});
+
+test("switches among the served models by keyboard and sends the one picked, with the mode", async ({ page }) => {
+  await serve(page);
+  await page.goto("/?view=agent");
+  // "/" puts the cursor in the question box, as it does in the other tabs' search.
+  await expect(prompt(page)).toBeVisible();
+  await page.locator("body").press("/");
+  await expect(prompt(page)).toBeFocused();
+  const picker = page.getByRole("button", { name: /^Modèle :/ });
+  await expect(picker).toHaveAccessibleName("Modèle : gpt-6.2-sol");
+
+  for (const [index, model] of MODELS.entries()) {
+    await picker.focus();
+    await picker.press("ArrowDown");
+    const items = page.getByRole("menu", { name: "Modèles" }).getByRole("menuitemradio");
+    await expect(items).toHaveCount(3);
+    for (let i = 0; i < index; i++) await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await expect(picker).toBeFocused();
+    await expect(page.getByRole("menu", { name: "Modèles" })).toHaveCount(0);
+    await ask(page, `Question ${index + 1}`);
+    expect(asked.at(-1)).toMatchObject({ model, mode: "fast" });
+    await expect(answer(page).locator(".agent-badge").first()).toHaveText(model.replace(/-latest$/, "").replace(/-\d{4}$/, ""));
+  }
+
+  await page.getByRole("radio", { name: "Approfondi" }).click();
+  await page.getByRole("button", { name: "Régénérer" }).click();
+  await expect.poll(() => asked.length).toBe(4);
+  expect(asked[3]).toMatchObject({ model: MODELS[2], mode: "deep", trigger: "regenerate-message" });
+
+  // The pick outlives a reload while the facade still offers it.
+  await page.reload();
+  await expect(page.getByRole("button", { name: /^Modèle :/ })).toHaveAccessibleName("Modèle : mistral-large-4");
+});
+
+test("draws the observed research, the answer and only verified citations, without reasoning or remote images", async ({ page }) => {
+  const remote: string[] = [];
+  page.on("request", (r: Request) => {
+    if (r.url().includes("tracker.example")) remote.push(r.url());
+  });
+  await serve(page);
+  await page.goto("/?view=agent");
+  await ask(page, "Que s’est-il passé avec la grêle ?");
+  const turn = answer(page);
+
+  const timeline = turn.getByRole("button", { name: "1 recherche · 2 étapes · 2 sources vérifiées" });
+  await expect(timeline).toHaveAttribute("aria-expanded", "false");
+  await timeline.click();
+  const steps = turn.getByRole("list", { name: "Recherches et lectures" }).getByRole("listitem");
+  await expect(steps).toHaveCount(2);
+  await expect(steps.first()).toContainText("« grêle vergers »");
+  await expect(steps.first()).toContainText("3 résultats");
+  await expect(steps.first()).toContainText("412 ms");
+  await expect(steps.first()).toContainText("Langue : fr");
+
+  await expect(turn.getByRole("heading", { name: "Ce que disent les sources" })).toBeVisible();
+  await expect(turn.locator(".agent-markdown").getByRole("button", { name: /^Source \d :/ })).toHaveCount(3);
+  // [9] names no verified passage: it stays text, not a pill.
+  await expect(turn.locator(".agent-markdown")).toContainText("[9]");
+  await expect(turn.getByRole("note").filter({ hasText: "Image externe bloquée" })).toBeVisible();
+  await expect(turn.locator(".agent-markdown img")).toHaveCount(0);
+  // With fields: left out for a missing field, not for access.
+  await expect(turn.getByRole("note").filter({ hasText: "Corpus écartés" })).toContainText("Non interrogés : Dépêches d’agence (sans ");
+  await expect(turn).not.toContainText("RAISONNEMENT PRIVÉ");
+  await expect(turn.getByRole("region", { name: "Sources citées" }).getByRole("listitem")).toHaveCount(2);
+
+  await turn.getByRole("button", { name: /^Source 1 :/ }).first().hover();
+  await expect(page.getByRole("tooltip")).toContainText(STORM_QUOTE);
+  expect(remote).toEqual([]);
+});
+
+// What the harness publishes when item 2 of this answer loses its uncited first sentence
+// (agent/claims.ts): still item 2, on its own line, with its own citation.
+test("draws each cited list item as its own item with its own citation pill", async ({ page }) => {
+  await serve(page, SERVED, "1. Des grêlons ont frappé les vergers de la vallée [1]\n2. Le match du soir a été reporté [2]");
+  await page.goto("/?view=agent");
+  await ask(page, "Que s’est-il passé avec la grêle ?");
+  const items = answer(page).locator(".agent-markdown ol > li");
+  await expect(items).toHaveCount(2);
+  await expect(items.nth(0)).toContainText("Des grêlons ont frappé les vergers de la vallée");
+  await expect(items.nth(1)).toContainText("Le match du soir a été reporté");
+  // One pill in each, and the right one: the item's citation is not carried by its neighbour.
+  await expect(items.nth(0).getByRole("button", { name: /^Source \d :/ })).toHaveCount(1);
+  await expect(items.nth(0).getByRole("button", { name: /^Source 1 :/ })).toHaveCount(1);
+  await expect(items.nth(1).getByRole("button", { name: /^Source \d :/ })).toHaveCount(1);
+  await expect(items.nth(1).getByRole("button", { name: /^Source 2 :/ })).toHaveCount(1);
+});
+
+test("streams the research live and stops it on request", async ({ page }) => {
+  // A stream the test writes chunk by chunk.
+  let res: http.ServerResponse | undefined;
+  let closed = false;
+  const server = http.createServer((req, response) => {
+    if (req.method === "OPTIONS") return response.writeHead(204, SSE_HEADERS).end();
+    response.writeHead(200, SSE_HEADERS);
+    res = response;
+    req.on("close", () => (closed = true));
+  });
+  const opened = new Promise<void>((resolve) => server.on("request", (req) => req.method === "POST" && resolve()));
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const live = `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream`;
+  try {
+    await serve(page);
+    await page.route("**/demo/agent/stream", (route) => route.continue({ url: live }));
+    await page.goto("/?view=agent");
+    await prompt(page).fill("Que s’est-il passé avec la grêle ?");
+    await prompt(page).press("Enter");
+    await opened;
+    res!.write(sse(OPENING(MODELS[0])).replace("data: [DONE]\n\n", ""));
+
+    const turn = answer(page);
+    await expect(turn.getByRole("button", { name: "Recherche multi-requêtes…" })).toHaveAttribute("aria-expanded", "true");
+    await expect(turn.getByRole("listitem").filter({ hasText: "Exploration des facettes" })).toHaveAttribute("data-status", "done");
+    await expect(turn.getByRole("status", { name: "En cours" })).toBeVisible();
+
+    await page.getByRole("button", { name: "Arrêter la recherche" }).click();
+    await expect.poll(() => closed).toBe(true);
+    await expect(page.getByRole("button", { name: "Envoyer la question" })).toBeVisible();
+  } finally {
+    res?.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("opens a cited passage in place, marked, and gives the focus back", async ({ page }) => {
+  await serve(page);
+  await page.goto("/?view=agent");
+  await ask(page, "Que s’est-il passé avec la grêle ?");
+  const pill = answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).first();
+  await pill.focus();
+  await page.keyboard.press("Enter");
+
+  const drawer = page.getByRole("dialog", { name: "Source 1" });
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByRole("heading", { name: "Orages : la grêle frappe les vergers de la vallée" })).toBeVisible();
+  const mark = drawer.locator("mark[data-citation]");
+  await expect(mark).toHaveText(STORM_QUOTE);
+  await expect(mark).toBeInViewport();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("dialog")).toHaveCount(0);
+  await expect(pill).toBeFocused();
+  // The conversation is still there.
+  await expect(answer(page).getByRole("heading", { name: "Ce que disent les sources" })).toBeVisible();
+});
+
+test("opens a citation as a sheet on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await serve(page);
+  await page.goto("/?view=agent");
+  await ask(page, "Que s’est-il passé avec la grêle ?");
+  const card = answer(page).getByRole("region", { name: "Sources citées" }).getByRole("button", { name: /^Source 2 :/ });
+  await card.click();
+  const drawer = page.getByRole("dialog", { name: "Source 2" });
+  await expect(drawer.locator("mark[data-citation]")).toHaveText("La rencontre prévue ce soir a été reportée");
+  const box = await drawer.boundingBox();
+  expect(box && Math.round(box.width)).toBe(390);
+  await drawer.getByRole("button", { name: "Fermer la source" }).click();
+  await expect(card).toBeFocused();
+});
+
+test("takes the Explorer's search and filters as removable scope", async ({ page }) => {
+  await serve(page);
+  Object.assign(engine.explorer, { listed: ["rec_wport"] });
+  await page.goto("/?view=explorer&corpora=wires&q=port&f=desk:economy&modality=text");
+  await expect(page.locator("#explorer-search")).toHaveValue("port");
+  await page.getByRole("button", { name: "Demander à l’agent" }).click();
+
+  await expect(prompt(page)).toHaveValue("port");
+  await expect(prompt(page)).toBeFocused();
+  const scope = page.getByRole("group", { name: "Périmètre de la recherche" });
+  await expect(scope).toContainText("Dépêches d’agence");
+  await expect(scope).toContainText("Desk : economy");
+  await expect(scope).toContainText("Textes");
+  await scope.getByRole("button", { name: "Retirer filtre Desk : economy" }).click();
+  await expect(scope).not.toContainText("Desk : economy");
+  await prompt(page).press("Enter");
+  await expect.poll(() => asked.length).toBe(1);
+  // The Explorer's text scope narrows the turn; it is never dropped.
+  expect(asked[0]).toMatchObject({ corpora: ["wires"], modalities: ["text"] });
+  expect(asked[0]).not.toHaveProperty("predicates");
+
+  // With every chip removed, the way back to the saved search stays.
+  await scope.getByRole("button", { name: "Retirer corpus Dépêches d’agence" }).click();
+  await scope.getByRole("button", { name: "Retirer type Textes" }).click();
+  await expect(scope.locator(".agent-chip")).toHaveCount(0);
+  await scope.getByRole("button", { name: "Revenir à l’Explorer" }).click();
+  await expect(page.locator("#explorer-search")).toHaveValue("port");
+});
+
+test("says it cannot search an Explorer photo scope, and sends nothing until it is removed", async ({ page }) => {
+  await serve(page);
+  await page.goto("/?view=explorer&modality=image");
+  await page.getByRole("button", { name: "Demander à l’agent" }).click();
+  const scope = page.getByRole("group", { name: "Périmètre de la recherche" });
+  await expect(scope).toContainText("Photos");
+  await expect(page.getByRole("alert")).toContainText("L’agent ne lit pas les photos");
+  await prompt(page).fill("Que montrent les photos du port ?");
+  await expect(page.getByRole("button", { name: "Envoyer la question" })).toBeDisabled();
+  await prompt(page).press("Enter");
+  await scope.getByRole("button", { name: "Retirer type Photos" }).click();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await prompt(page).press("Enter");
+  await expect.poll(() => asked.length).toBe(1);
+  // Removed by the reader, not widened by the page: the first Enter sent nothing.
+  expect(asked[0]).not.toHaveProperty("modalities");
+  expect(asked[0].messages).toHaveLength(1);
+});
+
+test("names the corpora it may not read, and refuses in the server's words", async ({ page }) => {
+  await serve(page);
+  await page.route("**/demo/agent/stream", (route) =>
+    route.fulfill({
+      status: 200,
+      headers: SSE_HEADERS,
+      body: sse([
+        { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "fast" } },
+        phase("search", "done"),
+        // No fields: left out because the agent's key does not reach the corpus.
+        { type: "data-caveat", id: "excluded_corpora", data: { id: "excluded_corpora", kind: "excluded_corpora", message: "Certains corpus n’ont pas été interrogés.", corpora: ["wires"] } },
+        { type: "data-caveat", id: "abstention", data: { id: "abstention", kind: "abstention", message: "Aucune source vérifiée ne permet de répondre à cette question." } },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: "Je n’ai trouvé aucune source qui permette de répondre à cette question." },
+        { type: "text-end", id: "t1" },
+        { type: "finish", finishReason: "stop" },
+      ]),
+    }),
+  );
+  await page.goto("/?view=agent");
+  await prompt(page).fill("Qui a gagné le match ?");
+  await prompt(page).press("Enter");
+  const turn = answer(page);
+  const access = turn.getByRole("note").filter({ hasText: "Corpus inaccessibles" });
+  await expect(access).toContainText("Non interrogés, faute d’accès : Dépêches d’agence");
+  await expect(turn.getByRole("note").filter({ hasText: "Pas de réponse sûre" })).toBeVisible();
+  // The refusal is the caveat; its sentence is not drawn again as an answer.
+  await expect(turn).not.toContainText("Je n’ai trouvé aucune source");
+  await expect(turn.getByRole("region", { name: "Sources citées" })).toHaveCount(0);
+});
+
+// A recording with a transcript Part, as the engine stores it.
+const RATE = 8000;
+function wav(seconds: number) {
+  const data = RATE * seconds * 2;
+  const out = Buffer.alloc(44 + data);
+  out.write("RIFF", 0, "latin1");
+  out.writeUInt32LE(36 + data, 4);
+  out.write("WAVEfmt ", 8, "latin1");
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(1, 22);
+  out.writeUInt32LE(RATE, 24);
+  out.writeUInt32LE(RATE * 2, 28);
+  out.writeUInt16LE(2, 32);
+  out.writeUInt16LE(16, 34);
+  out.write("data", 36, "latin1");
+  out.writeUInt32LE(data, 40);
+  return out;
+}
+const TRANSCRIPT = "Intervenant 1 : Bienvenue à tous.\n\nIntervenant 2 : Le pont rouvre lundi, la date est confirmée.";
+const SPOKEN = "Le pont rouvre lundi, la date est confirmée.";
+async function recording(page: Page, timed: boolean) {
+  const at = Array.from(TRANSCRIPT.slice(0, TRANSCRIPT.indexOf(SPOKEN))).length;
+  const version = {
+    record_id: "rec_talk",
+    version_id: "ver_talk",
+    accepted_at: new Date().toISOString(),
+    manifest: {
+      parts: [
+        { key: "audio", role: "source", content: { kind: "blob", blob_id: "blob_talk", media_type: "audio/wav" } },
+        { key: "title", role: "title", content: { kind: "text", text: "Journal du matin" } },
+        { key: "transcript", role: "transcript", content: { kind: "text", text: TRANSCRIPT } },
+      ],
+    },
+    extensions: {},
+    availability: { state: "retrieval_ready", searchable: true, is_current: true },
+  };
+  await page.route("**/v0/records/rec_talk/versions/ver_talk", (route) => route.fulfill({ json: version }));
+  await page.route("**/demo/explore/records/rec_talk", (route) =>
+    route.fulfill({
+      json: {
+        record: { record_id: "rec_talk", source: { corpus_id: "demo", namespace: "radio", record_key: "key-rec_talk" }, withdrawn: false, current_version_id: "ver_talk" },
+        version,
+        versions: [{ version_id: "ver_talk", accepted_at: version.accepted_at }],
+        corpus: { corpus_id: "demo", name: "Espace démo", demo: true, common: [], own: [] },
+        blobs: [],
+      },
+    }),
+  );
+  await page.route("**/demo/explore/records/rec_talk/versions/ver_talk/parts/audio/content", (route) =>
+    route.fulfill({ status: 200, body: wav(30), headers: { "Content-Type": "audio/wav", "Accept-Ranges": "bytes" } }),
+  );
+  const citation = {
+    handle: 1, record_id: "rec_talk", version_id: "ver_talk", corpus_id: "demo", part_key: "transcript",
+    start: at, end: at + Array.from(SPOKEN).length, quote: SPOKEN, title: "Journal du matin", source: "radio",
+    modality: "audio", verified: true, ...(timed ? { start_ms: 12000, end_ms: 15500 } : {}),
+  };
+  await page.route("**/demo/agent/stream", (route) =>
+    route.fulfill({
+      status: 200,
+      headers: SSE_HEADERS,
+      body: sse([
+        { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "fast" } },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: "Le pont rouvre lundi [1]." },
+        { type: "text-end", id: "t1" },
+        { type: "data-citation", id: "c1", data: citation },
+        { type: "finish", finishReason: "stop" },
+      ]),
+    }),
+  );
+}
+
+test("plays a timed audio citation from its start, and opens an untimed one in its transcript", async ({ page }) => {
+  await serve(page);
+  await recording(page, true);
+  await page.goto("/?view=agent");
+  await ask(page, "Quand le pont rouvre-t-il ?");
+  const pill = answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ });
+  await expect(answer(page).getByRole("region", { name: "Sources citées" })).toContainText("Audio · 0:12");
+  await pill.click();
+  const player = page.getByRole("dialog", { name: /^Lecture audio/ });
+  await expect(player.getByRole("slider", { name: "Position de lecture" })).toHaveAttribute("aria-valuenow", "12");
+  await page.keyboard.press("Escape");
+  await expect(player).toHaveCount(0);
+  await expect(pill).toBeFocused();
+
+  // Without a timing the server could check, no seek: the transcript opens at the passage.
+  await recording(page, false);
+  await ask(page, "Et la date ?");
+  await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+  const drawer = page.getByRole("dialog", { name: "Source 1" });
+  await expect(drawer.getByRole("note")).toContainText("Minutage indisponible");
+  await expect(drawer.locator("mark[data-citation]")).toHaveText(SPOKEN);
+  await expect(page.getByRole("dialog", { name: /^Lecture audio/ })).toHaveCount(0);
+});
+
+// A citation of an older Version: the document's latest text has changed since.
+const OLDER = {
+  handle: 1, record_id: "rec_tram", version_id: "ver_tram_0", corpus_id: "demo", part_key: "body",
+  start: 37, end: 73, quote: "menacent de cesser le travail demain",
+  title: "Les conducteurs de tramway menacent de cesser le travail", modality: "text", verified: true,
+};
+async function citing(page: Page, citation: object) {
+  await page.route("**/demo/agent/stream", (route) =>
+    route.fulfill({
+      status: 200,
+      headers: SSE_HEADERS,
+      body: sse([
+        { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "fast" } },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: "Les conducteurs menaçaient d’arrêter le travail [1]." },
+        { type: "text-end", id: "t1" },
+        { type: "data-citation", id: "c1", data: citation },
+        { type: "finish", finishReason: "stop" },
+      ]),
+    }),
+  );
+}
+
+for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
+  test(`opens the cited Version, not a newer one, in the drawer and in the Explorer (${size.width} px)`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await serve(page);
+    await citing(page, OLDER);
+    await page.goto("/?view=agent");
+    await ask(page, "Que disaient les conducteurs ?");
+    await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+    const drawer = page.getByRole("dialog", { name: "Source 1" });
+    await expect(drawer.locator("mark[data-citation]")).toHaveText("menacent de cesser le travail demain");
+    await expect(drawer.getByRole("note").filter({ hasText: "Vous lisez la version citée" })).toBeVisible();
+    // The latest Version's text, "ont cessé le travail ce matin", is not what is shown.
+    await expect(drawer).not.toContainText("ont cessé le travail ce matin");
+
+    // The Explorer action stays reachable on a phone, and keeps the anchor.
+    await drawer.getByRole("button", { name: "Ouvrir dans l’Explorer" }).click();
+    await expect(page).toHaveURL(/view=explorer.*record=rec_tram/);
+    const explored = page.getByRole("article");
+    await expect(explored.locator("mark[data-citation]")).toHaveText("menacent de cesser le travail demain");
+    await expect(explored).not.toContainText("ont cessé le travail ce matin");
+  });
+
+test("says when the cited Version or passage cannot be shown, and marks nothing else", async ({ page }) => {
+  await serve(page);
+  // The passage's code points no longer read as its quote.
+  await citing(page, { ...OLDER, start: 0, end: 36 });
+  await page.goto("/?view=agent");
+  await ask(page, "Que disaient les conducteurs ?");
+  await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+  const drawer = page.getByRole("dialog", { name: "Source 1" });
+  await expect(drawer.getByRole("alert")).toContainText("Le passage cité ne se retrouve pas dans cette version");
+  await expect(drawer.locator("mark[data-citation]")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // A cited Version the engine no longer serves.
+  await page.route("**/v0/records/rec_tram/versions/ver_tram_gone", (route) => route.fulfill({ status: 404, json: { message: "Version introuvable." } }));
+  await citing(page, { ...OLDER, version_id: "ver_tram_gone" });
+  await ask(page, "Et avant ?");
+  await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+  await expect(drawer).toContainText("La version citée ne s’affiche pas.");
+  await expect(drawer.locator("mark[data-citation]")).toHaveCount(0);
+  await expect(drawer).not.toContainText("ont cessé le travail ce matin");
+});
+
+const FILLER = Array.from({ length: 30 }, (_, i) => `Paragraphe ${i + 1} : rappel du contexte, sans le passage cité.`).join("\n\n");
+const LONG_BODY = `${FILLER}\n\nLes conducteurs du réseau de tramway menacent de cesser le travail demain. Les lignes restent ouvertes.`;
+const LONG_START = Array.from(LONG_BODY.slice(0, LONG_BODY.indexOf("menacent"))).length;
+const LONG_OLDER = {
+  record_id: "rec_tram",
+  version_id: "ver_tram_0",
+  manifest: {
+    parts: [
+      { key: "title", role: "title", content: { kind: "text", text: "Les conducteurs de tramway menacent de cesser le travail" } },
+      { key: "body", role: "body", content: { kind: "text", text: LONG_BODY } },
+    ],
+  },
+  extensions: {},
+  availability: { state: "retrieval_ready", searchable: true, is_current: false },
+};
+
+// Holds every request a pattern matches until released, then lets the fake engine answer.
+async function hold(page: Page, pattern: string, json?: object) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let seen!: () => void;
+  const requested = new Promise<void>((resolve) => (seen = resolve));
+  await page.route(pattern, async (route) => {
+    seen();
+    await released;
+    await (json ? route.fulfill({ json }) : route.fallback());
+  });
+  return { requested, release };
+}
+
+for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
+  for (const first of ["cited Version", "record detail"] as const)
+    test(`keeps the cited oldest Version whichever answer comes first: ${first} (${size.width} px)`, async ({ page }) => {
+      await page.setViewportSize(size);
+      await serve(page);
+      await citing(page, { ...OLDER, start: LONG_START, end: LONG_START + 36 });
+      await page.goto("/?view=agent");
+      await ask(page, "Que disaient les conducteurs ?");
+      // A cold open: the document's detail (latest Version) and the cited Version, both in flight.
+      const detail = await hold(page, "**/demo/explore/records/rec_tram");
+      // The cited oldest Version is long: its passage is far below the fold, so only a
+      // scroll after the page mounts brings it into view.
+      const cited = await hold(page, "**/v0/records/rec_tram/versions/ver_tram_0", LONG_OLDER);
+      await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+      await Promise.all([detail.requested, cited.requested]);
+      const [early, late] = first === "cited Version" ? [cited, detail] : [detail, cited];
+      const earlyUrl = first === "cited Version" ? /versions\/ver_tram_0$/ : /explore\/records\/rec_tram$/;
+      const answered = page.waitForResponse(earlyUrl);
+      early.release();
+      await answered;
+      late.release();
+
+      const drawer = page.getByRole("dialog", { name: "Source 1" });
+      const mark = drawer.locator("mark[data-citation]");
+      await expect(mark).toHaveText("menacent de cesser le travail demain");
+      await expect(mark).toBeInViewport();
+      await expect(drawer.getByRole("heading", { level: 2 })).toBeFocused();
+      await expect(drawer).not.toContainText("Chargement du texte");
+      await expect(drawer).not.toContainText("ont cessé le travail ce matin");
+    });
+
+test("marks a citation into the title Part, in the drawer and in the Explorer", async ({ page }) => {
+  await serve(page);
+  await citing(page, { ...OLDER, part_key: "title", start: 0, end: 26, quote: "Les conducteurs de tramway" });
+  await page.goto("/?view=agent");
+  await ask(page, "Que disaient les conducteurs ?");
+  await answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ }).click();
+  const drawer = page.getByRole("dialog", { name: "Source 1" });
+  const heading = drawer.getByRole("heading", { level: 2 });
+  await expect(heading.locator("mark[data-citation]")).toHaveText("Les conducteurs de tramway");
+  // The older Version's title, not the newer one's.
+  await expect(heading).toHaveText("Les conducteurs de tramway menacent de cesser le travail");
+  await expect(drawer.getByRole("alert")).toHaveCount(0);
+
+  await drawer.getByRole("button", { name: "Ouvrir dans l’Explorer" }).click();
+  const explored = page.getByRole("article").getByRole("heading", { level: 2 });
+  await expect(explored.locator("mark[data-citation]")).toHaveText("Les conducteurs de tramway");
+  await expect(page.getByRole("article").getByRole("alert")).toHaveCount(0);
+});
+
+// Two title Parts, the first whitespace only: the heading draws the second, and a citation into
+// it is marked there. The engine accepts both (distinct keys, nonempty text).
+const BLANK_FIRST = {
+  ...LONG_OLDER,
+  manifest: {
+    parts: [
+      { key: "title-blank", role: "title", content: { kind: "text", text: "  \n " } },
+      { key: "title-main", role: "title", content: { kind: "text", text: "Les conducteurs de tramway menacent de cesser le travail" } },
+      { key: "body", role: "body", content: { kind: "text", text: "Les conducteurs du réseau de tramway menacent de cesser le travail demain." } },
+    ],
+  },
+};
+for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
+  test(`marks the displayed title Part when a whitespace-only title Part comes first (${size.width} px)`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await serve(page);
+    await page.route("**/v0/records/rec_tram/versions/ver_tram_0", (route) => route.fulfill({ json: BLANK_FIRST }));
+    await citing(page, { ...OLDER, part_key: "title-main", start: 0, end: 26, quote: "Les conducteurs de tramway" });
+    await page.goto("/?view=agent");
+    await ask(page, "Que disaient les conducteurs ?");
+    const pill = answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 1 :/ });
+    await pill.click();
+    for (const [where, scope] of [
+      ["drawer", page.getByRole("dialog", { name: "Source 1" })],
+      ["Explorer", page.getByRole("article")],
+    ] as const) {
+      const heading = scope.getByRole("heading", { level: 2 });
+      await expect(heading, where).toHaveText("Les conducteurs de tramway menacent de cesser le travail");
+      await expect(heading.locator("mark[data-citation]"), where).toHaveText("Les conducteurs de tramway");
+      await expect(heading.locator("mark[data-citation]"), where).toBeInViewport();
+      await expect(scope.getByRole("alert"), where).toHaveCount(0);
+      if (where === "drawer") {
+        await expect(heading).toBeFocused();
+        await scope.getByRole("button", { name: "Ouvrir dans l’Explorer" }).click();
+      }
+    }
+  });

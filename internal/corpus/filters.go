@@ -44,22 +44,47 @@ type CorpusExclusion struct {
 	Fields   []string `json:"fields"`
 }
 
+// PersonsField is the common field whose projection older generations lack:
+// Versions published before it was filterable never wrote it. A generation
+// answers it only when it is persons projected (content.Generation).
+const PersonsField = "metadata.persons"
+
 // CommonFilterFields use a distinct logical prefix so existing Corpus mappings
 // named language or tags retain their meaning.
 func CommonFilterFields() []Field {
 	out := []Field{}
-	for _, name := range []string{"language", "published_at", "source_type", "source", "author", "subjects", "tags", "country", "place"} {
+	for _, name := range []string{"language", "published_at", "source_type", "source", "author", "subjects", "tags", "country", "place", "persons"} {
 		typ := "string"
 		switch name {
 		case "published_at":
 			typ = "datetime"
-		case "author", "subjects", "tags", "country", "place":
+		case "author", "subjects", "tags", "country", "place", "persons":
 			typ = "string_array"
 		}
 		out = append(out, Field{Name: "metadata." + name, SourcePointer: "/extensions/quivr.metadata/data/" + name, Type: typ, Roles: []string{"filter"}})
 	}
 	return out
 }
+
+// FieldNames lists the fields the filters name, in order.
+func FieldNames(filters []MetadataFilter) []string {
+	names := make([]string, len(filters))
+	for i, f := range filters {
+		names[i] = f.Field
+	}
+	return names
+}
+
+// FiltersPersons reports whether a request needs metadata.persons coverage.
+func FiltersPersons(filters []MetadataFilter) bool {
+	for _, f := range filters {
+		if f.Field == PersonsField {
+			return true
+		}
+	}
+	return false
+}
+
 func FilterFields(fields []Field) []Field {
 	out := CommonFilterFields()
 	for _, f := range fields {

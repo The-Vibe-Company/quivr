@@ -1690,6 +1690,36 @@ async function removeSource(req, corpus) {
   await saveState();
   return { status: 200, data: { removed: siblings.map((c) => c.connector_id) } };
 }
+// The research agent (agent/): bundled by `npm run build` into dist-server/agent.mjs,
+// so the runtime image needs no node_modules. Loaded only when enabled; a missing
+// bundle or a missing setting leaves the demo running with `agent_enabled: false`.
+async function lookupRecords(items, signal) {
+  const response = await upstream("/v0/records/lookup", "POST", { items }, 8000, signal);
+  if (response.status !== 200 || !Array.isArray(response.data?.items)) throw new Error("lookup failed");
+  return response.data.items;
+}
+async function loadAgent() {
+  if (process.env.DEMO_AGENT_ENABLED !== "true") return null;
+  try {
+    const { createResearchAgent } = await import("./dist-server/agent.mjs");
+    const route = createResearchAgent({
+      env: process.env,
+      lookup: lookupRecords,
+      seed: (items) => seedRecordCorpora(items),
+      // Counts and identifiers only: never questions, answers, reasoning or tool results.
+      log: (entry) => console.log(JSON.stringify(entry)),
+    });
+    if (!route.enabled) console.warn(`Research agent disabled: ${route.config.reason}.`);
+    return route;
+  } catch (error) {
+    console.warn(`Research agent unavailable (is dist-server/agent.mjs built? npm run build:agent): ${error.code || error.name}`);
+    return null;
+  }
+}
+const agent = await loadAgent();
+const agentSession = () =>
+  agent?.sessionFields() ?? { agent_enabled: false, agent_models: [], agent_default_model: "" };
+let draining = false;
 const server = http.createServer((req, res) =>
   coreTime.run({ calls: 0, ms: 0 }, () => handle(req, res)),
 );
@@ -1713,7 +1743,7 @@ async function handle(req, res) {
       if (!sameOrigin) throw fail(403, "Origine non autorisée.");
     }
     if (path === "/healthz" && req.method === "GET") {
-      res.writeHead(204);
+      res.writeHead(draining ? 503 : 204);
       res.end();
       return;
     }
@@ -1734,6 +1764,7 @@ async function handle(req, res) {
     }
     if (
       path === "/demo/session" ||
+      path === "/demo/agent/stream" ||
       path.startsWith("/v0/") ||
       path.startsWith("/demo/feeds/") ||
       path === "/demo/sources/remove" ||
@@ -1765,7 +1796,15 @@ async function handle(req, res) {
       await corpora.confirm({ fresh: path === "/demo/session" });
       const id = await corpora.ready();
       if (path === "/demo/session" && req.method === "GET") {
-        await send(res, 200, { corpus_id: id, name: "Espace démo" });
+        await send(res, 200, { corpus_id: id, name: "Espace démo", ...agentSession() });
+        return;
+      }
+      // The research agent: a UIMessageStream over server-sent events. It answers
+      // its own errors before the stream starts and inside it.
+      if (path === "/demo/agent/stream" && req.method === "POST") {
+        const body = await jsonBody(req);
+        if (!agent) throw fail(503, "L’agent n’est pas activé.");
+        await agent.stream(req, res, body, { readable: await readable(), predicatesOf: (raw) => predicatesOf(raw) });
         return;
       }
       // The Veille page: a snapshot and a live stream of the corpora picked
@@ -2438,6 +2477,22 @@ async function handle(req, res) {
     });
   }
 }
+// SIGTERM (a deploy or a scale-down): stop taking new connections and new turns,
+// let the turns in flight finish within DEMO_DRAIN_MS, then close what is left (the
+// long-lived Fil and Explorer streams reconnect to another instance) and exit.
+const DRAIN_MS = Number(process.env.DEMO_DRAIN_MS) > 0 ? Number(process.env.DEMO_DRAIN_MS) : 25_000;
+process.once("SIGTERM", async () => {
+  draining = true;
+  console.log("SIGTERM: draining");
+  server.close();
+  server.closeIdleConnections();
+  await agent?.drain(DRAIN_MS);
+  server.closeAllConnections();
+  // Leave through the signal, as an undrained process would: process.exit() waits about
+  // half a second at exit when the built static files are present (measured), and a
+  // handler that costs every stop that long is not worth a clean exit code.
+  process.kill(process.pid, "SIGTERM");
+});
 server.requestTimeout = 70_000;
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;

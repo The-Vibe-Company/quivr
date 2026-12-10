@@ -1,8 +1,19 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    // Streamdown imports rehype-raw for raw HTML, which the agent never
+    // renders (src/components/agent/MarkdownMessage.tsx), and tailwind-merge
+    // for Tailwind classes this app does not have: small stand-ins take their
+    // place in the agent's lazy chunk.
+    alias: {
+      "rehype-raw": fileURLToPath(new URL("./src/components/agent/noRawHtml.ts", import.meta.url)),
+      "tailwind-merge": fileURLToPath(new URL("./src/components/agent/plainClassNames.ts", import.meta.url)),
+    },
+  },
   build: {
     // Browsers of the last few years: regular expressions with \p{…} stay
     // literals, compiled once, instead of a new RegExp on every call.
@@ -10,8 +21,29 @@ export default defineConfig({
     rollupOptions: {
       output: {
         // React changes far less often than the app: its own chunk stays cached across deploys.
-        manualChunks: (id) =>
-          /node_modules\/(react|react-dom|scheduler)\//.test(id) ? "react" : undefined,
+        // The agent's libraries load with its tab only, in two named chunks
+        // with their own budget (perf/budgets.json agent_chunk_js_kb). A group
+        // also takes the modules its own import, so React goes first, with
+        // Vite's preload helper: both load with every page.
+        codeSplitting: {
+          groups: [
+            {
+              name: "react",
+              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]|vite[\\/]preload-helper/,
+              priority: 3,
+            },
+            {
+              name: "agent-sdk",
+              test: /node_modules[\\/](ai|@ai-sdk[\\/][^\\/]+|swr|throttleit|use-sync-external-store|@standard-schema[\\/][^\\/]+|@opentelemetry[\\/]api|zod|eventsource-parser)[\\/]/,
+              priority: 2,
+            },
+            {
+              name: "agent-markdown",
+              test: /node_modules[\\/](streamdown|marked|remend|unified|bail|devlop|extend|is-plain-obj|trough|vfile[^\\/]*|unist-[^\\/]+|mdast-[^\\/]+|micromark[^\\/]*|hast-[^\\/]+|hastscript|rehype-[^\\/]+|remark-[^\\/]+|html-url-attributes|property-information|space-separated-tokens|comma-separated-tokens|decode-named-character-reference|character-entities[^\\/]*|ccount|escape-string-regexp|markdown-table|longest-streak|zwitch|trim-lines|web-namespaces|style-to-js|style-to-object|inline-style-parser|estree-util-[^\\/]+|@ungap[\\/]structured-clone|clsx)[\\/]|src[\\/]components[\\/]agent[\\/](noRawHtml|plainClassNames)\.ts$/,
+              priority: 1,
+            },
+          ],
+        },
       },
     },
   },

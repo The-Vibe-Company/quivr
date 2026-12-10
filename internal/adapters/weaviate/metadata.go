@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -15,6 +16,12 @@ import (
 )
 
 const maxMetadataPropertyCache = 2048
+
+// The m_ prefix also lets embedding replacements preserve this proof when
+// copying physical metadata from an earlier anchor.
+const personsCoverageProperty = "m_persons_projected"
+
+var personsProperty = computeMetadataProperty(corpus.PersonsField, "string_array", false)
 
 type metadataPropertyKey struct {
 	name    string
@@ -89,6 +96,16 @@ func metadataSchema(f corpus.Field) map[string]any {
 	return property
 }
 
+// projectedMetadataFields keeps schema creation, writes and explicit gRPC
+// property selection on the same generation-specific field set.
+func projectedMetadataFields(g content.Generation) []corpus.Field {
+	fields := corpus.FilterFields(g.Fields)
+	if !g.PersonsProjected {
+		fields = slices.DeleteFunc(fields, func(f corpus.Field) bool { return f.Name == corpus.PersonsField })
+	}
+	return fields
+}
+
 // A cache avoids schema reads on each Version; concurrent processes reconcile
 // duplicate property creation by reading the collection again.
 func (s *Store) ensureMetadata(ctx context.Context, g content.Generation) error {
@@ -96,7 +113,10 @@ func (s *Store) ensureMetadata(ctx context.Context, g content.Generation) error 
 		return nil
 	}
 	var props []map[string]any
-	for _, f := range corpus.FilterFields(g.Fields) {
+	if g.PersonsProjected {
+		props = append(props, map[string]any{"name": personsCoverageProperty, "dataType": []string{"boolean"}, "indexFilterable": true})
+	}
+	for _, f := range projectedMetadataFields(g) {
 		p := metadataSchema(f)
 		p["name"] = metadataPropertyFor(g, f)
 		if g.ItemKeywordsProjected && (f.Type == "datetime" || f.Type == "number") {

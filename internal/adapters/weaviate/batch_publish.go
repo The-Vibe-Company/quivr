@@ -49,7 +49,7 @@ func (s *Store) PublishDocuments(ctx context.Context, g content.Generation, org,
 	s.observeBatchModalities(g, org, corpusID, docs)
 	if len(docs) == 1 && s.publishes.coalesces(ctx) {
 		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection, shard: coalesceShard(g, docs[0].Version.ID)}
-		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: docs[0]})
+		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: docs[0], incompletePersons: retrieval.IncompletePersonsReporter(ctx)})
 	}
 	return s.publishDocumentsDirect(ctx, g, org, corpusID, docs)
 }

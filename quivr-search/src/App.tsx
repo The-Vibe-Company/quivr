@@ -13,6 +13,7 @@ import {
 } from "react";
 import {
   AdminIcon,
+  AgentIcon,
   AlertsIcon,
   ArrowRightIcon,
   ExplorerIcon,
@@ -39,6 +40,7 @@ import { ChartTip } from "./components/ChartTip";
 import { fetchCorpora, scopeOf, type Corpus } from "./lib/corpora";
 import { clearFacetCache, syncFacetScope } from "./lib/facetCache";
 import type { SearchProfile } from "./types";
+import type { AgentHandoff, AgentSession, CitationAnchor } from "./lib/agent";
 
 // Share the opening preload with React.lazy, including its styles.
 function reuseLoad<T>(load: () => Promise<T>) {
@@ -73,6 +75,9 @@ const loaders = {
     return view;
   }),
   addText: reuseLoad(() => import("./components/AddText")),
+  // The agent's chunk (the AI SDK, Streamdown, its styles) loads only when
+  // the facade serves the agent, and never on the idle prefetch.
+  agent: reuseLoad(() => import("./components/agent/AgentView")),
 };
 const FeedPage = lazy(() => loaders.feed().then((m) => ({ default: m.FeedPage })));
 const AlertsView = lazy(() => loaders.alerts().then((m) => ({ default: m.AlertsView })));
@@ -83,6 +88,7 @@ const AdminView = lazy(() => loaders.admin().then((m) => ({ default: m.AdminView
 const ExplorerView = lazy(() =>
   loaders.explorer().then((m) => ({ default: m.ExplorerView })),
 );
+const AgentView = lazy(() => loaders.agent().then((m) => ({ default: m.AgentView })));
 const AddText = lazy(() => loaders.addText().then((m) => ({ default: m.AddText })));
 // The feed's filter with nothing picked (FeedPage's ALL), kept here so the
 // shell does not load the Fil's code to reset it.
@@ -101,7 +107,7 @@ function prefetchTabs() {
   let idle: number | undefined;
   let stopped = false;
   const load = async () => {
-    for (const target of [...TABS.map((tab) => tab.view), "addText"] as const) {
+    for (const target of [...TABS.map((tab) => tab.view).filter((view) => view !== "agent"), "addText"] as const) {
       if (stopped || savingData()) return;
       await loaders[target]().catch(() => {});
     }
@@ -125,16 +131,17 @@ function prefetchTabs() {
 }
 
 type Auth = "loading" | "login" | "ready" | "error";
-type View = "feed" | "explorer" | "alerts" | "sources" | "admin";
+type View = "feed" | "explorer" | "agent" | "alerts" | "sources" | "admin";
 export type Doc = { record: string; version: string };
 
 // Fil, Explorer, Alertes, Sources and the read-only Admin. The Fil is the
 // home page; the Explorer searches every corpus, texts and images alike, and
 // holds the former Images tab as its "Images" mode (/?view=images still
-// opens it).
+// opens it). The Agent shows only when the facade serves it.
 const TABS: { view: View; label: string; href: string }[] = [
   { view: "feed", label: "Fil", href: "/" },
   { view: "explorer", label: "Explorer", href: "/?view=explorer" },
+  { view: "agent", label: "Agent", href: "/?view=agent" },
   { view: "alerts", label: "Alertes", href: "/?view=alerts" },
   { view: "sources", label: "Sources", href: "/?view=sources" },
   { view: "admin", label: "Admin", href: "/?view=admin" },
@@ -142,6 +149,7 @@ const TABS: { view: View; label: string; href: string }[] = [
 const TAB_ICONS: Record<View, ComponentType<{ size?: number }>> = {
   feed: FeedIcon,
   explorer: ExplorerIcon,
+  agent: AgentIcon,
   alerts: AlertsIcon,
   sources: SourcesIcon,
   admin: AdminIcon,
@@ -149,6 +157,7 @@ const TAB_ICONS: Record<View, ComponentType<{ size?: number }>> = {
 const TITLES: Record<View, string> = {
   feed: "Fil",
   explorer: "Explorer",
+  agent: "Agent",
   alerts: "Alertes",
   sources: "Sources",
   admin: "Admin",
@@ -165,7 +174,7 @@ function urlState() {
   const view: View =
     raw === "explorer" || raw === "images" || raw === "audio"
       ? "explorer"
-      : raw === "alerts" || raw === "admin"
+      : raw === "alerts" || raw === "admin" || raw === "agent"
         ? raw
         : ["sources", "connectors"].includes(raw)
           ? "sources"
@@ -218,12 +227,14 @@ class TabBoundary extends Component<{ children: ReactNode }, { failed: boolean }
   }
 }
 
-// The tab the address opens on loads with the page, not after the session.
-void loaders[urlState().view]().catch(() => {});
+// The tab the address opens on loads with the page, not after the session;
+// the Agent waits for the session to say it is served.
+if (urlState().view !== "agent") void loaders[urlState().view]().catch(() => {});
 
 export default function App() {
   const [auth, setAuth] = useState<Auth>("loading");
   const [corpus, setCorpus] = useState("");
+  const [agent, setAgent] = useState<AgentSession>({});
   const [authError, setAuthError] = useState("");
   const [password, setPassword] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
@@ -236,6 +247,16 @@ export default function App() {
       const config = await sessionRead.current;
       // The facade returns 200 for signed-in sessions and passwordless demos.
       setCorpus(config.corpus_id);
+      const served = config as typeof config & AgentSession;
+      setAgent(
+        served.agent_enabled && served.agent_models?.length
+          ? {
+              agent_enabled: true,
+              agent_models: served.agent_models,
+              agent_default_model: served.agent_default_model,
+            }
+          : {},
+      );
       setAuth("ready");
     } catch (error) {
       setAuth(
@@ -271,7 +292,7 @@ export default function App() {
   }, []);
 
   if (auth === "ready")
-    return <Dashboard corpus={corpus} onUnauthorized={onUnauthorized} />;
+    return <Dashboard corpus={corpus} agent={agent} onUnauthorized={onUnauthorized} />;
   return (
     <div className="auth-page">
       <a href="/" className="brand brand-compact">
@@ -344,12 +365,18 @@ export default function App() {
 
 function Dashboard({
   corpus,
+  agent,
   onUnauthorized,
 }: {
   corpus: string;
+  agent: AgentSession;
   onUnauthorized: () => void;
 }) {
-  const [initial] = useState(urlState);
+  const agentOn = !!agent.agent_enabled;
+  const [initial] = useState(() => {
+    const state = urlState();
+    return state.view === "agent" && !agentOn ? { ...state, view: "feed" as View } : state;
+  });
   const [view, setView] = useState<View>(initial.view);
   // The top bar's places a page fills (see InBar), held once mounted.
   const [barMeta, setBarMeta] = useState<HTMLElement | null>(null);
@@ -392,6 +419,28 @@ function Dashboard({
   // The Explorer's own part of the address: its search, filters, range and
   // the document it previews (THE-1204).
   const [explorerParams, setExplorerParams] = useState(initial.explorer);
+  // What the Explorer handed the Agent, until the Agent takes it.
+  const [handoff, setHandoff] = useState<AgentHandoff | null>(null);
+  const tookHandoff = useCallback(() => setHandoff(null), []);
+  const askAgent = useCallback((next: AgentHandoff) => {
+    setHandoff(next);
+    setView("agent");
+  }, []);
+  // A citation the Agent opens in the Explorer: its exact Version and passage.
+  const [recordAnchor, setRecordAnchor] = useState<CitationAnchor | null>(null);
+  const fromAgent = useCallback((params: string, anchor?: CitationAnchor) => {
+    if (params) setExplorerParams(params);
+    setRecordAnchor(anchor || null);
+    setRecord(anchor?.record || null);
+    setView("explorer");
+  }, []);
+  // Any other document, or the list, leaves the citation behind.
+  const openExplored = useCallback((id: string | null) => {
+    setRecordAnchor(null);
+    setRecord(id);
+  }, []);
+  // The Agent's page keeps the monitoring work for after its first paint.
+  const focused = view === "explorer" || view === "agent";
   const scope = scopeOf(feedCorpora, corpus);
   // The corpora the Explorer reads: "Tous" waits for the list of corpora,
   // and is the demo corpus alone when that list cannot be read.
@@ -427,9 +476,9 @@ function Dashboard({
     };
   }, [backgroundReady, explorerReady, view]);
   const hold = () => paused;
-  const feed = useFeedStream(hold, onUnauthorized, scope, backgroundReady || view !== "explorer");
+  const feed = useFeedStream(hold, onUnauthorized, scope, backgroundReady || !focused);
   const alerts = useAlertList(onUnauthorized, backgroundReady || view === "feed" || view === "alerts");
-  const sources = useConnectorList(onUnauthorized, backgroundReady || view !== "explorer");
+  const sources = useConnectorList(onUnauthorized, backgroundReady || !focused);
   // Before any child renders: every label of a source reads these names.
   useMemo(() => rememberSourceNames(sources.connectors), [sources.connectors]);
   const reading = useReadState();
@@ -564,8 +613,11 @@ function Dashboard({
         (event.key === "/" && !typing) ||
         ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")
       ) {
-        // The Explorer has its own search field.
-        const field = document.querySelector<HTMLInputElement>("main:not([hidden]) #explorer-search") || searchRef.current;
+        // The Explorer has its own search field, the Agent its question box.
+        const field =
+          document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+            "main:not([hidden]) #explorer-search, main:not([hidden]) #agent-prompt",
+          ) || searchRef.current;
         if (!field) return;
         event.preventDefault();
         field.focus();
@@ -588,6 +640,7 @@ function Dashboard({
   );
   const badges: Record<View, string> = {
     explorer: "",
+    agent: "",
     feed: "",
     alerts: alertCount ? String(alertCount) : "",
     sources: toCheck ? String(toCheck) : "",
@@ -595,6 +648,7 @@ function Dashboard({
   };
   const badgeLabels: Record<View, string> = {
     explorer: "",
+    agent: "",
     feed: "",
     admin: "",
     alerts: `${alertCount} article${alertCount > 1 ? "s" : ""} non lu${alertCount > 1 ? "s" : ""} attrapé${alertCount > 1 ? "s" : ""} par vos alertes`,
@@ -629,7 +683,7 @@ function Dashboard({
           <span className="visually-hidden">Quivr Veille, accueil</span>
         </a>
         <span className="rail-sep" aria-hidden="true" />
-        {TABS.map(({ view: target, label, href }) => {
+        {TABS.filter((tab) => tab.view !== "agent" || agentOn).map(({ view: target, label, href }) => {
           const Icon = TAB_ICONS[target];
           const tab = (
             <a
@@ -729,8 +783,11 @@ function Dashboard({
           {/* A page's own figures beside its title: its count, what needs a look. */}
           <span className="bar-meta" ref={setBarMeta} data-stale={view !== page || undefined} />
         </span>
-        {/* The Explorer has its own search, at the top of its page. */}
-        {view === "explorer" && !record ? (
+        {/* The Explorer has its own search, at the top of its page; the
+            Agent has its question box. */}
+        {view === "agent" ? (
+          <div className="bar-slot" />
+        ) : view === "explorer" && !record ? (
           <div className="bar-slot" ref={setBarSearch} data-stale={view !== page || undefined} />
         ) : (
         <form
@@ -867,11 +924,22 @@ function Dashboard({
               all={!explored.length}
               onPicked={setExplored}
               record={record}
-              onRecord={setRecord}
+              onRecord={openExplored}
               onReady={explorerPainted}
               initial={explorerParams}
               onState={setExplorerParams}
+              onAskAgent={agentOn ? askAgent : undefined}
+              recordAnchor={recordAnchor}
               notify={notify}
+              onUnauthorized={onUnauthorized}
+            />
+          ) : page === "agent" ? (
+            <AgentView
+              session={agent}
+              corpora={allCorpora}
+              handoff={handoff}
+              onHandoff={tookHandoff}
+              onExplorer={fromAgent}
               onUnauthorized={onUnauthorized}
             />
           ) : page === "admin" ? (

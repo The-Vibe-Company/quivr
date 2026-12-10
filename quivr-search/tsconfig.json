@@ -23,6 +23,7 @@
   },
   "include": [
     "src",
+    "agent",
     "vite.config.ts",
     "tests",
     "playwright.config.ts"

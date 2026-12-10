@@ -256,7 +256,7 @@ func catalogDateSupported(at *time.Time) bool {
 }
 
 func catalogMetadataDatesSupported(g content.Generation, metadata map[string]any) bool {
-	for _, field := range corpus.FilterFields(g.Fields) {
+	for _, field := range projectedMetadataFields(g) {
 		if field.Type != "datetime" {
 			continue
 		}
@@ -304,7 +304,7 @@ func (s *Store) OpenCatalogBrowse(ctx context.Context, scope corpus.Scope, q con
 			return nil, errCatalogBrowseUnavailable
 		}
 		for _, predicate := range selection.Filters {
-			if predicate.Type == "datetime" && !catalogDatePredicateSupported(predicate) {
+			if predicate.Field == corpus.PersonsField || (predicate.Type == "datetime" && !catalogDatePredicateSupported(predicate)) {
 				return nil, errCatalogBrowseUnavailable
 			}
 		}

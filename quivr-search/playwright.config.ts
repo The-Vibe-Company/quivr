@@ -7,6 +7,7 @@ const isolatedSpecs = [
   "admin-health",
   "admin-history",
   "admin-search-phases",
+  "agent-ui",
   "alertStats",
   "audio",
   "dashboard",

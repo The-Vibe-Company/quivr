@@ -161,6 +161,36 @@ class WebImageContextTest(unittest.TestCase):
         self.assertIsNone(image_context.check_web(root, root / 'Dockerfile', entry='web/server.mjs'))
 
 
+class WebBundleImageContextTest(unittest.TestCase):
+    """server.mjs loads a bundle the build stage produces: the image must build it and ship it."""
+    def repo(self, build_copy, runtime_copy):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / 'web' / 'agent').mkdir(parents=True)
+        (root / 'web' / 'server.mjs').write_text('const { make } = await import("./dist-server/agent.mjs");\n')
+        (root / 'web' / 'agent' / 'index.ts').write_text('export { run } from "./run.ts";\n')
+        (root / 'web' / 'agent' / 'run.ts').write_text('export const run = 1;\n')
+        (root / 'web' / 'agent' / 'build.mjs').write_text('// bundles agent/index.ts\n')
+        (root / 'Dockerfile').write_text(
+            f'FROM node AS build\n{build_copy}\nRUN npm run build\nFROM node\nCOPY web/*.mjs ./\n{runtime_copy}\n')
+        return root
+
+    def test_agent_sources_missing_from_build_stage_fail_and_name_them(self):
+        root = self.repo('COPY web/agent/index.ts ./agent/index.ts', 'COPY --from=build /app/dist-server ./dist-server')
+        failure = image_context.check_web(root, root / 'Dockerfile', entry='web/server.mjs')
+        self.assertIn('web/agent/run.ts', failure)
+        self.assertIn('web/agent/build.mjs', failure)
+        self.assertIn('build stage', failure)
+
+    def test_bundle_missing_from_runtime_stage_fails(self):
+        root = self.repo('COPY web/agent ./agent', 'COPY --from=build /app/dist ./dist')
+        failure = image_context.check_web(root, root / 'Dockerfile', entry='web/server.mjs')
+        self.assertIn('runtime stage does not copy the server bundle dist-server/', failure)
+
+    def test_bundle_copied_from_the_build_stage_passes(self):
+        root = self.repo('COPY web/agent ./agent', 'COPY --from=build /app/dist-server ./dist-server')
+        self.assertIsNone(image_context.check_web(root, root / 'Dockerfile', entry='web/server.mjs'))
+
+
 class PythonImageContextTest(unittest.TestCase):
     """The stage that copies a Python script copies every repository module it imports."""
     def repo(self, copy_line):
