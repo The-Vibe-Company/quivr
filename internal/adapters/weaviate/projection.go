@@ -2188,8 +2188,9 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		return err
 	}
 	// Verify replayed identities before destructive cleanup so a corrupt
-	// winner cannot trigger deletion of older objects.
-	if err := s.verifyBatch(ctx, existing); err != nil {
+	// winner cannot trigger deletion of older objects. A replayed identity
+	// is never rewritten: Weaviate would re-key its docID and tombstone it.
+	if err := s.verifyEmbeddingReplay(ctx, existing); err != nil {
 		return err
 	}
 	if len(replacements) > 0 {
@@ -2211,7 +2212,7 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		}
 		// Re-verify after cleanup so a superseded replayed identity that was
 		// just retired cannot return nil and commit deleted vectors.
-		if err := s.verifyBatch(ctx, existing); err != nil {
+		if err := s.verifyEmbeddingReplay(ctx, existing); err != nil {
 			return err
 		}
 	}
