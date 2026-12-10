@@ -1,5 +1,45 @@
 # Changelog
 
+## [2.26.0](https://github.com/The-Vibe-Company/quivr/compare/v2.25.7...v2.26.0) (2026-12-10)
+
+
+### Features
+
+* **weaviate:** expose HNSW memory/build knobs and centered RQ-1, enable gRPC round_robin LB, and raise maxTenantSearches to 64 ([#4676](https://github.com/The-Vibe-Company/quivr/issues/4676)) ([f721f86](https://github.com/The-Vibe-Company/quivr/commit/f721f86b79ccdfd5147465062a2b76c7f083b781))
+* **web:** add progressive two-stage SSE search (/demo/explore/stream) showing fast results immediately before deep rerank ([#4682](https://github.com/The-Vibe-Company/quivr/issues/4682)) ([b622170](https://github.com/The-Vibe-Company/quivr/commit/b622170836e99ad7ff17f1275dec673eb68aa59a))
+
+
+### Bug Fixes
+
+* **weaviate:** own lexical patch body slice per request and defer catalog probe cleanup ([#4695](https://github.com/The-Vibe-Company/quivr/issues/4695)) ([21b1829](https://github.com/The-Vibe-Company/quivr/commit/21b1829345717f7a8a8e6cae79d60035a1abf533))
+* **web:** restore compact image search fast path in images.mjs by reading hit.source.corpus_id ([#4674](https://github.com/The-Vibe-Company/quivr/issues/4674)) ([04a5910](https://github.com/The-Vibe-Company/quivr/commit/04a591057751a5d44fad1949fdac305cd483f175))
+
+
+### Performance Improvements
+
+* **bff:** enable compact zero-hydration search for inline hits, make corpora counts SWR, and add search LRU/coalescing in explore.mjs ([#4667](https://github.com/The-Vibe-Company/quivr/issues/4667)) ([d2b6eec](https://github.com/The-Vibe-Company/quivr/commit/d2b6eec1d9bcb0d503e2412141f8de03d1305b4b))
+* **bff:** make corpora.confirm/readable SWR, propagate search AbortSignal, tune Brotli/keep-alive, and record /demo/explore Server-Timing ([#4664](https://github.com/The-Vibe-Company/quivr/issues/4664)) ([004e9c7](https://github.com/The-Vibe-Company/quivr/commit/004e9c794592aa04d8e882d2d78bc9394c601bf8))
+* **content:** shard HydrationBlobCache, raise max cache cap to 16 GiB, and add configurable derivative share ([#4677](https://github.com/The-Vibe-Company/quivr/issues/4677)) ([cc182ea](https://github.com/The-Vibe-Company/quivr/commit/cc182eacb60e0a2b2d2732e6eccf0591a7dfd8ee))
+* **eval:** precompute static BM25 posting weights and replace Python tuple sorts with NumPy top-K in search_trial.py ([#4684](https://github.com/The-Vibe-Company/quivr/issues/4684)) ([e9b451d](https://github.com/The-Vibe-Company/quivr/commit/e9b451d2f90a08c62b9e9e1cbcc39ba9c1947c53))
+* **httpapi:** honor profile Objective on DefaultProfile in SearchAdmission and emit pre-validated CommonMetadata directly ([#4671](https://github.com/The-Vibe-Company/quivr/issues/4671)) ([509fc37](https://github.com/The-Vibe-Company/quivr/commit/509fc372d1d1eea8e640d84deb7b8681b8b0f35a))
+* **newsroom-retrieve:** add org-scoped rerank pairCache and scale default-profile Round-1 candidate K with req.Limit ([#4668](https://github.com/The-Vibe-Company/quivr/issues/4668)) ([9a2109e](https://github.com/The-Vibe-Company/quivr/commit/9a2109e6a9ce9a9379b96d0058d76fcab148398b))
+* **postgres,retrieval:** prevent O(N) VectorSpaces full-corpus scan timeouts at 130M-doc scale ([#4686](https://github.com/The-Vibe-Company/quivr/issues/4686)) ([4478149](https://github.com/The-Vibe-Company/quivr/commit/4478149e2e5c125b42804e2bb585d15399919e89))
+* **postgres:** handle multi-range lead segments and passageText without compactDisplayPayload in hotHydrate, raise shard floor to 128 ([#4688](https://github.com/The-Vibe-Company/quivr/issues/4688)) ([fabb3f5](https://github.com/The-Vibe-Company/quivr/commit/fabb3f52c64417b9b30116bd329ffbea7152c4b5))
+* **postgres:** quantize datetime facet dictionary keys to UTC day and avoid per-batch subtransactions at 130M-doc scale ([#4680](https://github.com/The-Vibe-Company/quivr/issues/4680)) ([61d53fd](https://github.com/The-Vibe-Company/quivr/commit/61d53fd1220196a09bd41995a2fe72a42b7612fe))
+* **postgres:** read corpus_record_totals and adaptively narrow prefix in sampleFacets ([#4679](https://github.com/The-Vibe-Company/quivr/issues/4679)) ([40bc3f2](https://github.com/The-Vibe-Company/quivr/commit/40bc3f2d9afb3b6d1ea2037e65f625f3fb8257c3))
+* **retrieval:** add opt-in short-TTL singleflight routing cache ([#4666](https://github.com/The-Vibe-Company/quivr/issues/4666)) ([f18220f](https://github.com/The-Vibe-Company/quivr/commit/f18220f3f136eca6838f577ba34987fb6a698cf7))
+* **retrieval:** omit redundant modality filter on single-modality corpora to restore pure unfiltered HNSW ([#4678](https://github.com/The-Vibe-Company/quivr/issues/4678)) ([c4506e6](https://github.com/The-Vibe-Company/quivr/commit/c4506e6c816be83d181f5d7be0c5e4a066a6f107))
+* **routing:** O(1) static route lookup, stack path split, and zero-map param capture in Mux ([#4662](https://github.com/The-Vibe-Company/quivr/issues/4662)) ([2f2271c](https://github.com/The-Vibe-Company/quivr/commit/2f2271c26898913aad8f1ec766fd32a31b97db84))
+* **weaviate:** cache per-generation catalogIndexed readiness in OpenCatalogBrowse and support cluster env keys in infrastructure.py ([#4675](https://github.com/The-Vibe-Company/quivr/issues/4675)) ([c06bb12](https://github.com/The-Vibe-Company/quivr/commit/c06bb123df749c3c369920ef901f72896437b854))
+* **weaviate:** eliminate per-object HTTP PATCH overhead and batch lexical updates efficiently in lexical.go ([#4681](https://github.com/The-Vibe-Company/quivr/issues/4681)) ([2773fd8](https://github.com/The-Vibe-Company/quivr/commit/2773fd852b6f840f4d232d05a070d5a2e9a62f6f))
+* **weaviate:** skip compactDisplayPayload duplication on visual crops and drop redundant itemKind bitmap in readDisplayRows ([#4683](https://github.com/The-Vibe-Company/quivr/issues/4683)) ([f5cfe8e](https://github.com/The-Vibe-Company/quivr/commit/f5cfe8e0bb233bd84c1fc07e05303e61295cea62))
+* **weaviate:** strip 10M-doc itemKind/modality bitmaps from versionId-pinned sparse passage scans and prevent false RQ-8 GroupBy tie fallbacks ([#4673](https://github.com/The-Vibe-Company/quivr/issues/4673)) ([84dee3a](https://github.com/The-Vibe-Company/quivr/commit/84dee3a1672a64d32da95667a78030f0c5e1d8de))
+* **web:** cache local-day epoch bounds, eliminate duplicate Date parsing, and memoize day labels in format.ts ([#4660](https://github.com/The-Vibe-Company/quivr/issues/4660)) ([8c1025d](https://github.com/The-Vibe-Company/quivr/commit/8c1025d29fb8590e9253c495efd16e723f5f6afe))
+* **web:** defer uncached facet scans while search is active in useFacetCounts ([#4669](https://github.com/The-Vibe-Company/quivr/issues/4669)) ([2590a93](https://github.com/The-Vibe-Company/quivr/commit/2590a9337dd172d0f68e86741d921914426cbbc8))
+* **web:** delay auto-Preview detail fetch when inline item exists, wire ref-counted abort in recordCache, and align fetchExplore timeout ([#4670](https://github.com/The-Vibe-Company/quivr/issues/4670)) ([5174e4c](https://github.com/The-Vibe-Company/quivr/commit/5174e4c0e62820898908a560ab41324518bc168d))
+* **web:** fix dead recentExplore cache, keep results visible while searching, run Tout image strip on fast profile, and bypass Fil debounce on Enter ([#4665](https://github.com/The-Vibe-Company/quivr/issues/4665)) ([32ec735](https://github.com/The-Vibe-Company/quivr/commit/32ec735b4acae09a22a5698d0fe338bccb43da14))
+* **web:** O(1) Set guard and coalesced asynchronous localStorage persistence in readState.ts ([#4655](https://github.com/The-Vibe-Company/quivr/issues/4655)) ([8445fe1](https://github.com/The-Vibe-Company/quivr/commit/8445fe14212e2dfaf4a4c1dff75d12e00f89d10d))
+
 ## [2.25.7](https://github.com/The-Vibe-Company/quivr/compare/v2.25.6...v2.25.7) (2026-12-10)
 
 
