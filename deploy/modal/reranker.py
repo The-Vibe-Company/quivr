@@ -101,6 +101,13 @@ def _expand_prefix_cache(base_cache, batch_size):
                 for layer in base_cache):
             return None
         return tuple(tuple(t.expand(batch_size, *t.shape[1:]) for t in layer) for layer in base_cache)
+    if (callable(getattr(base_cache, 'batch_repeat_interleave', None))
+            and not getattr(base_cache, 'is_sliding', False)
+            and getattr(base_cache, 'max_cache_len', None) is None
+            and getattr(base_cache, 'batch_size', 1) == 1):
+        cache = copy.copy(base_cache)
+        cache.batch_repeat_interleave(batch_size)
+        return cache
     return None
 
 
@@ -112,6 +119,13 @@ def _cuda_is_active():
     return bool(callable(is_available) and is_available())
 
 
+def _is_tensor_like(value, torch_mod):
+    tensor_type = getattr(torch_mod, 'Tensor', None)
+    if isinstance(tensor_type, type) and isinstance(value, tensor_type):
+        return True
+    return callable(getattr(value, 'to', None))
+
+
 def _pin_and_to_cuda(value, *, cuda_active=None):
     """Pin CPU tensors and transfer asynchronously to CUDA when CUDA is active."""
     import collections.abc
@@ -119,7 +133,13 @@ def _pin_and_to_cuda(value, *, cuda_active=None):
 
     if cuda_active is None:
         cuda_active = _cuda_is_active()
-    if isinstance(value, torch.Tensor):
+    if isinstance(value, collections.abc.Mapping):
+        return {key: _pin_and_to_cuda(item, cuda_active=cuda_active) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_pin_and_to_cuda(item, cuda_active=cuda_active) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_pin_and_to_cuda(item, cuda_active=cuda_active) for item in value)
+    if _is_tensor_like(value, torch):
         if not cuda_active:
             return value
         device = getattr(value, 'device', None)
@@ -131,13 +151,10 @@ def _pin_and_to_cuda(value, *, cuda_active=None):
                     value = pin()
                 except RuntimeError:
                     pass
-        return value.to('cuda', non_blocking=True)
-    if isinstance(value, collections.abc.Mapping):
-        return {key: _pin_and_to_cuda(item, cuda_active=cuda_active) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_pin_and_to_cuda(item, cuda_active=cuda_active) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_pin_and_to_cuda(item, cuda_active=cuda_active) for item in value)
+        try:
+            return value.to('cuda', non_blocking=True)
+        except TypeError:
+            return value.to('cuda')
     return value
 
 
@@ -226,8 +243,11 @@ class Reranker:
             return None
         suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
         suffix_batch = _pin_and_to_cuda(self.tokenizer.pad(suffix_inputs, padding=True, return_tensors='pt'))
-        prefix_mask = torch.ones((batch_size, prefix_len), dtype=suffix_batch['attention_mask'].dtype,
-                                 device=suffix_batch['attention_mask'].device)
+        prefix_mask = torch.ones(
+            (batch_size, prefix_len),
+            dtype=suffix_batch['attention_mask'].dtype,
+            device=getattr(suffix_batch['attention_mask'], 'device', 'cuda' if _cuda_is_active() else 'cpu'),
+        )
         full_mask = torch.cat([prefix_mask, suffix_batch['attention_mask']], dim=1)
         position_ids = full_mask.long().cumsum(-1) - 1
         position_ids.masked_fill_(full_mask == 0, 1)

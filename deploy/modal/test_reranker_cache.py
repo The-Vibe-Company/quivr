@@ -588,6 +588,40 @@ class PinnedTransferTest(unittest.TestCase):
         self.assertEqual(out['input_ids'].device.type, 'cpu')
         self.assertEqual(cpu_log, [])
 
+    def test_pin_and_to_cuda_duck_types_without_torch_tensor_and_falls_back_on_to_signature(self):
+        module = _load_reranker()
+        stub_torch = types.ModuleType('torch')
+        stub_torch.cuda = types.SimpleNamespace(is_available=lambda: True)
+
+        class StubTensor:
+            def __init__(self):
+                self.moved_to = []
+
+            def to(self, device):
+                self.moved_to.append(device)
+                return self
+
+        class StubBatch(dict):
+            def to(self, _device):
+                raise AssertionError('Mapping wrapper .to() must not bypass per-tensor transfer')
+
+        tensor = StubTensor()
+        batch = StubBatch(input_ids=tensor, label='kept')
+        with patch.dict(sys.modules, {'torch': stub_torch}):
+            out = module._pin_and_to_cuda(batch)
+
+        self.assertIs(out['input_ids'], tensor)
+        self.assertEqual(tensor.moved_to, ['cuda'])
+        self.assertEqual(out['label'], 'kept')
+
+        # Also verify when stub torch exposes neither Tensor nor cuda.
+        minimal_torch = types.ModuleType('torch')
+        untouched = StubTensor()
+        with patch.dict(sys.modules, {'torch': minimal_torch}):
+            out_cpu = module._pin_and_to_cuda(StubBatch(input_ids=untouched))
+        self.assertIs(out_cpu['input_ids'], untouched)
+        self.assertEqual(untouched.moved_to, [])
+
 
 class RerankerParityAndFallbackTest(unittest.TestCase):
     def _build_reranker(self, module, model):
