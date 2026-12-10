@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -24,7 +25,10 @@ type SpaceDescriptions interface {
 // are always read from the current generation. TTL controls refresh attempts
 // after a healthy refresh, not how long a snapshot remains useful during a slow
 // refresh or outage; repeated refresh failures back off exponentially up to
-// 15 minutes and reset on recovery.
+// 15 minutes and reset on recovery. A count that ran out its deadline waits
+// at least 5 minutes, and a Corpus too large to count
+// (content.ErrCoverageDeferred) is rechecked every 15 minutes, so neither
+// holds a database backend on every attempt.
 type SpaceSnapshots struct {
 	registry SpaceDescriptions
 	parent   context.Context
@@ -40,6 +44,13 @@ type SpaceSnapshots struct {
 const (
 	coldCoverageWait          = 250 * time.Millisecond
 	maxCoverageFailureBackoff = 15 * time.Minute
+	coverageRefreshTimeout    = time.Minute
+	// coverageTimeoutBackoff is the least wait after a count that overran
+	// coverageRefreshTimeout: it spent the whole deadline in the database.
+	coverageTimeoutBackoff = 5 * time.Minute
+	// coverageDeferredRecheck spaces size checks of a Corpus too large to
+	// count; each check is cheap, but nothing changes faster than it grows.
+	coverageDeferredRecheck = maxCoverageFailureBackoff
 )
 
 type spaceSnapshot struct {
@@ -48,6 +59,9 @@ type spaceSnapshot struct {
 	total          int64
 	observed, next time.Time
 	failures       int
+	// deferred records that the last refresh found the Corpus too large to
+	// count, so the condition is logged once rather than on every recheck.
+	deferred bool
 }
 
 func NewSpaceSnapshots(parent context.Context, registry SpaceDescriptions, ttl time.Duration) *SpaceSnapshots {
@@ -118,13 +132,12 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 
 func (c *SpaceSnapshots) refresh(org, corpusID, key string, entry *spaceSnapshot) {
 	// The refresh outlives a request deadline, but not application shutdown.
-	ctx, cancel := context.WithTimeout(c.parent, time.Minute)
+	ctx, cancel := context.WithTimeout(c.parent, coverageRefreshTimeout)
 	defer cancel()
 	observed := time.Now()
 	g, spaces, total, err := c.registry.VectorSpaces(ctx, org, corpusID)
-	if err != nil && c.parent.Err() == nil {
-		slog.WarnContext(ctx, "vector space coverage refresh failed", "corpus", corpusID, "error", err)
-	}
+	deferred := errors.Is(err, content.ErrCoverageDeferred)
+	timedOut := err != nil && !deferred && c.parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
 	c.mu.Lock()
 	defer func() {
 		close(c.pending)
@@ -133,10 +146,24 @@ func (c *SpaceSnapshots) refresh(org, corpusID, key string, entry *spaceSnapshot
 	}()
 	if err != nil {
 		entry.failures++
-		entry.next = time.Now().Add(coverageFailureBackoff(c.ttl, entry.failures))
+		delay := coverageFailureBackoff(c.ttl, entry.failures)
+		switch {
+		case deferred:
+			delay = max(delay, coverageDeferredRecheck)
+			if !entry.deferred {
+				slog.InfoContext(ctx, "vector space coverage count deferred for a large corpus", "corpus", corpusID, "recheck", delay, "error", err)
+			}
+		case timedOut:
+			delay = max(delay, coverageTimeoutBackoff)
+			slog.WarnContext(ctx, "vector space coverage refresh timed out", "corpus", corpusID, "timeout", coverageRefreshTimeout, "retry", delay, "error", err)
+		case c.parent.Err() == nil:
+			slog.WarnContext(ctx, "vector space coverage refresh failed", "corpus", corpusID, "error", err)
+		}
+		entry.deferred = deferred
+		entry.next = time.Now().Add(delay)
 		return
 	}
-	entry.failures = 0
+	entry.failures, entry.deferred = 0, false
 	entry.next = time.Now().Add(c.ttl)
 	if current, ok := c.entries[key]; snapshotKey(org, corpusID, g) != key || !ok || current.Value != entry {
 		return

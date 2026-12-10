@@ -2,8 +2,15 @@ package content
 
 import (
 	"context"
+	"errors"
+
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 )
+
+// ErrCoverageDeferred reports that a Corpus holds more Records than an exact
+// coverage count may visit. The count is not attempted: callers keep their
+// last observation, or report coverage as unknown, and retry much later.
+var ErrCoverageDeferred = errors.New("vector space coverage count deferred: corpus exceeds the scan limit")
 
 type VectorSpaceStore interface {
 	VectorSpaces(context.Context, string, string) (Generation, []SpaceCoverage, int64, error)

@@ -17,6 +17,7 @@ type snapshotRegistry struct {
 	reads      int
 	complete   chan struct{}
 	fail       bool
+	err        error
 }
 
 func (r *snapshotRegistry) DescribeVectorSpaces(context.Context, string, string) (content.Generation, []content.SpaceCoverage, error) {
@@ -33,6 +34,9 @@ func (r *snapshotRegistry) VectorSpaces(ctx context.Context, org, id string) (co
 	case <-r.complete:
 	case <-ctx.Done():
 		return g, nil, 0, ctx.Err()
+	}
+	if r.err != nil {
+		return g, nil, 0, r.err
 	}
 	if r.fail {
 		return g, nil, 0, errors.New("registry unavailable")
@@ -279,5 +283,83 @@ func TestSpaceSnapshotsEvictLeastRecentlyUsed(t *testing.T) {
 		}
 		cancel()
 		synctest.Wait()
+	})
+}
+
+// A Corpus too large to count, or a count that runs out its deadline, must
+// not hold a database backend on every TTL: the deferred size check waits 15
+// minutes and a timed-out count at least 5, while an observation taken
+// before the Corpus grew stays known with its age and a recovered count
+// returns to the TTL.
+func TestSpaceSnapshotsLargeCorpusDoesNotThrash(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		closed := make(chan struct{})
+		close(closed)
+		registry := &snapshotRegistry{generation: "a", complete: closed}
+		cache := NewSpaceSnapshots(ctx, registry, 10*time.Second)
+		read := func() content.SpaceCoverage {
+			t.Helper()
+			_, spaces, _, err := cache.VectorSpaces(context.Background(), "org", "corpus")
+			if err != nil || len(spaces) != 1 {
+				t.Fatalf("spaces %+v, error %v", spaces, err)
+			}
+			synctest.Wait()
+			return spaces[0]
+		}
+		read()
+		if sp := read(); sp.CoverageUnknown || sp.Segments != 7 {
+			t.Fatalf("small corpus lost exact coverage: %+v", sp)
+		}
+
+		// The Corpus grows past the scan limit.
+		registry.err = fmt.Errorf("%w: 2000000 records, limit 1000000", content.ErrCoverageDeferred)
+		time.Sleep(11 * time.Second)
+		read()
+		if registry.reads != 2 {
+			t.Fatalf("reads=%d, want 2", registry.reads)
+		}
+		time.Sleep(coverageDeferredRecheck - time.Second)
+		if sp := read(); sp.CoverageUnknown || sp.Segments != 7 || sp.CoverageAgeMS == nil {
+			t.Fatalf("deferred count dropped the earlier observation: %+v", sp)
+		}
+		if registry.reads != 2 {
+			t.Fatalf("deferred corpus rechecked within %s: reads=%d", coverageDeferredRecheck, registry.reads)
+		}
+		time.Sleep(2 * time.Second)
+		read()
+		if registry.reads != 3 {
+			t.Fatalf("deferred corpus never rechecked: reads=%d", registry.reads)
+		}
+
+		// The count is attempted again but runs out its deadline.
+		registry.err = nil
+		registry.complete = make(chan struct{})
+		time.Sleep(coverageDeferredRecheck + time.Second)
+		read()
+		time.Sleep(coverageRefreshTimeout)
+		synctest.Wait()
+		if registry.reads != 4 {
+			t.Fatalf("reads=%d, want 4", registry.reads)
+		}
+		time.Sleep(coverageTimeoutBackoff - time.Second)
+		read()
+		if registry.reads != 4 {
+			t.Fatalf("timed-out count retried within %s: reads=%d", coverageTimeoutBackoff, registry.reads)
+		}
+
+		// Recovery returns to the TTL.
+		close(registry.complete)
+		time.Sleep(2 * time.Second)
+		read()
+		if sp := read(); registry.reads != 5 || sp.CoverageUnknown || sp.Segments != 7 || *sp.CoverageAgeMS != 0 {
+			t.Fatalf("recovered count: reads=%d %+v", registry.reads, sp)
+		}
+		time.Sleep(11 * time.Second)
+		read()
+		if registry.reads != 6 {
+			t.Fatalf("recovery did not reset the backoff: reads=%d", registry.reads)
+		}
 	})
 }
