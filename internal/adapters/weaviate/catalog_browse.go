@@ -115,11 +115,106 @@ func catalogRouteBase(ctx context.Context, org string, route retrieval.Route) (c
 	return tctx, base, nil
 }
 
+// A managed tenant's readiness probe intersects the whole tenant bitmap
+// with the inverted catalogIndexed index, so a positive answer is reused
+// briefly. Ingestion can still publish an item whose dates the catalog
+// cannot represent (catalogIndexed=false), so the answer is not monotonic:
+// the short TTL revalidates it instead of trusting an old generation or a
+// tenant that was purged and provisioned again under the same name.
+const (
+	catalogReadinessRefresh = 30 * time.Second
+	catalogReadinessLimit   = 1024
+)
+
+type catalogReadinessKey struct {
+	store                       *Store
+	org, corpusID, generationID string
+}
+
+// A flight collapses concurrent misses for one tenant into a single probe.
+type catalogReadinessFlight struct {
+	done chan struct{}
+	err  error
+}
+
+var catalogReadiness = struct {
+	sync.Mutex
+	expires map[catalogReadinessKey]time.Time
+	flights map[catalogReadinessKey]*catalogReadinessFlight
+}{
+	expires: make(map[catalogReadinessKey]time.Time),
+	flights: make(map[catalogReadinessKey]*catalogReadinessFlight),
+}
+
+func catalogReadinessReady(ctx context.Context, key catalogReadinessKey, probe func() error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		now := time.Now()
+		catalogReadiness.Lock()
+		if expiry, ok := catalogReadiness.expires[key]; ok {
+			if now.Before(expiry) {
+				catalogReadiness.Unlock()
+				return nil
+			}
+			delete(catalogReadiness.expires, key)
+		}
+		if flight := catalogReadiness.flights[key]; flight != nil {
+			catalogReadiness.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err == nil {
+					return nil
+				}
+				// A canceled leader should not fail callers that still have time.
+				if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+					continue
+				}
+				return flight.err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		flight := &catalogReadinessFlight{done: make(chan struct{})}
+		catalogReadiness.flights[key] = flight
+		catalogReadiness.Unlock()
+
+		err := probe()
+
+		catalogReadiness.Lock()
+		flight.err = err
+		if err == nil {
+			if len(catalogReadiness.expires) >= catalogReadinessLimit {
+				clear(catalogReadiness.expires)
+			}
+			catalogReadiness.expires[key] = time.Now().Add(catalogReadinessRefresh)
+		}
+		delete(catalogReadiness.flights, key)
+		close(flight.done)
+		catalogReadiness.Unlock()
+		return err
+	}
+}
+
 // catalogLegacyFree fails with errCatalogBrowseUnavailable while a route
-// still holds a legacy item. It reads Weaviate on every open: a cached
-// answer would hide a legacy item written after it, by this process or an
-// older writer.
+// still holds a legacy item. The managed tenant collection caches a ready
+// answer for catalogReadinessRefresh; other collections read Weaviate on
+// every open because they have no tenant shard to scope a cache to.
 func (s *Store) catalogLegacyFree(ctx context.Context, org string, route retrieval.Route) error {
+	if route.Generation.Collection != InitialCollection {
+		return s.catalogLegacyProbe(ctx, org, route)
+	}
+	key := catalogReadinessKey{
+		store: s, org: org,
+		corpusID: route.CorpusID, generationID: route.Generation.ID,
+	}
+	return catalogReadinessReady(ctx, key, func() error {
+		return s.catalogLegacyProbe(ctx, org, route)
+	})
+}
+
+func (s *Store) catalogLegacyProbe(ctx context.Context, org string, route retrieval.Route) error {
 	tctx, base, err := catalogRouteBase(ctx, org, route)
 	if err != nil {
 		return err
