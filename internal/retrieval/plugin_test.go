@@ -617,3 +617,190 @@ func TestItemProjectedFetchUsesBoundedHeadroomInsteadOfTripleOverfetch(t *testin
 		t.Fatalf("legacy K(100) = %d, want 300", got)
 	}
 }
+
+type versionRecordBaseline struct {
+	content.BaselineRepository
+	lookups     *atomic.Int64
+	hydratedIDs *[]string
+}
+
+func (b versionRecordBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	if b.lookups != nil {
+		b.lookups.Add(1)
+	}
+	out := make(map[int]content.Located, len(cs))
+	for i, c := range cs {
+		if b.hydratedIDs != nil {
+			*b.hydratedIDs = append(*b.hydratedIDs, c.SegmentID)
+		}
+		if len(c.SegmentID) >= 6 && c.SegmentID[:6] == "stale-" {
+			continue
+		}
+		recID := "record-" + c.SegmentID
+		verID := "version-" + c.SegmentID
+		if c.VersionID != "" {
+			recID = "record-" + c.VersionID
+			verID = c.VersionID
+		}
+		h := content.Hydrated{
+			GenerationID: c.GenerationID,
+			RecordID:     recID,
+			VersionID:    verID,
+			TextSHA256:   content.Hash([]byte(segmentText)),
+			Segment:      content.Segment{ID: c.SegmentID, PartKey: "body", End: len([]rune(segmentText))},
+		}
+		if len(c.SegmentID) >= 4 && c.SegmentID[:4] == "vec-" {
+			h.EmbeddingID, h.SpaceID = "embedding-"+c.SegmentID, "space"
+		}
+		out[i] = content.Located{Hydrated: h, Blob: content.Blob{Key: "blob-" + c.SegmentID}}
+	}
+	return out, nil
+}
+
+func TestHydrateRoundGroupByRecordPreDedupsVersionIDAndUsesWave1Headroom(t *testing.T) {
+	t.Run("group_by_record pre-dedups non-empty VersionID and preserves empty VersionID order in one wave", func(t *testing.T) {
+		p := &fakeProjection{candidates: []content.Candidate{
+			{SegmentID: "vec-v1-a", GenerationID: "gen", VersionID: "v1", Score: 1.0},
+			{SegmentID: "vec-v1-b", GenerationID: "gen", VersionID: "v1", Score: 0.95},
+			{SegmentID: "vec-v1-c", GenerationID: "gen", VersionID: "v1", Score: 0.90},
+			{SegmentID: "vec-empty-1", GenerationID: "gen", VersionID: "", Score: 0.85},
+			{SegmentID: "vec-v2-a", GenerationID: "gen", VersionID: "v2", Score: 0.80},
+			{SegmentID: "vec-v2-b", GenerationID: "gen", VersionID: "v2", Score: 0.75},
+			{SegmentID: "vec-empty-2", GenerationID: "gen", VersionID: "", Score: 0.70},
+			{SegmentID: "vec-v3-a", GenerationID: "gen", VersionID: "v3", Score: 0.65},
+		}}
+		lookups := &atomic.Int64{}
+		var hydratedIDs []string
+		var servedIDs []string
+		ranker := &scriptedRanker{maxCandidates: 100, answer: func(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
+			if len(q.Served) == 0 {
+				return answer(map[string]any{"requests": []any{
+					map[string]any{"primitive": "near_vector", "space": "space", "query_text": q.Query.Text, "k": 4, "group_by": "record"},
+				}})
+			}
+			for _, c := range q.Served[0].Candidates {
+				servedIDs = append(servedIDs, c.SegmentID)
+			}
+			return answer(map[string]any{"ranking": map[string]any{"hits": []any{}}})
+		}}
+		s := rankedService(p, ranker)
+		s.Content.Baseline = versionRecordBaseline{lookups: lookups, hydratedIDs: &hydratedIDs}
+		if _, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default"}); err != nil {
+			t.Fatal(err)
+		}
+		wantServed := []string{"vec-v1-a", "vec-empty-1", "vec-v2-a", "vec-empty-2"}
+		if !slices.Equal(servedIDs, wantServed) {
+			t.Fatalf("served = %v, want %v", servedIDs, wantServed)
+		}
+		// 1 lookup + 1 recheck = 2 calls (single Wave-1 hydration).
+		if got := lookups.Load(); got != 2 {
+			t.Fatalf("baseline lookups = %d, want 2 (single hydration wave)", got)
+		}
+		for _, id := range hydratedIDs {
+			if id == "vec-v1-b" || id == "vec-v1-c" || id == "vec-v2-b" {
+				t.Fatalf("duplicate VersionID segment %q should have been pre-deduplicated before hydration (hydrated=%v)", id, hydratedIDs)
+			}
+		}
+	})
+
+	t.Run("ungrouped leg preserves multiple segments sharing VersionID", func(t *testing.T) {
+		p := &fakeProjection{candidates: []content.Candidate{
+			{SegmentID: "vec-v1-a", GenerationID: "gen", VersionID: "v1", Score: 1.0},
+			{SegmentID: "vec-v1-b", GenerationID: "gen", VersionID: "v1", Score: 0.9},
+			{SegmentID: "vec-v2-a", GenerationID: "gen", VersionID: "v2", Score: 0.8},
+		}}
+		var servedIDs []string
+		ranker := &scriptedRanker{maxCandidates: 100, answer: func(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
+			if len(q.Served) == 0 {
+				return answer(map[string]any{"requests": []any{
+					map[string]any{"primitive": "near_vector", "space": "space", "query_text": q.Query.Text, "k": 3},
+				}})
+			}
+			for _, c := range q.Served[0].Candidates {
+				servedIDs = append(servedIDs, c.SegmentID)
+			}
+			return answer(map[string]any{"ranking": map[string]any{"hits": []any{}}})
+		}}
+		s := rankedService(p, ranker)
+		s.Content.Baseline = versionRecordBaseline{}
+		if _, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default"}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"vec-v1-a", "vec-v1-b", "vec-v2-a"}
+		if !slices.Equal(servedIDs, want) {
+			t.Fatalf("ungrouped served = %v, want %v", servedIDs, want)
+		}
+	})
+
+	t.Run("wave-1 headroom absorbs filtered and stale drops without Wave 2 while truncating to exact K", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			primitive string
+			groupBy   string
+			k         int
+			stale     int
+			noVec     int
+			live      int
+		}{
+			{name: "group_by_record_small_k_2_stale", primitive: "bm25", groupBy: "record", k: 10, stale: 2, live: 15},
+			{name: "near_vector_missing_embedding_2", primitive: "near_vector", groupBy: "", k: 16, noVec: 2, live: 20},
+			{name: "group_by_record_no_drops_exact_k", primitive: "bm25", groupBy: "record", k: 10, live: 20},
+			{name: "group_by_record_large_k_caps_headroom_at_6", primitive: "bm25", groupBy: "record", k: 64, stale: 6, live: 80},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := &fakeProjection{}
+				for i := range tc.stale {
+					p.candidates = append(p.candidates, content.Candidate{
+						SegmentID: fmt.Sprintf("stale-%d", i), GenerationID: "gen", VersionID: fmt.Sprintf("vs-%d", i), Score: 100 - float64(i),
+					})
+				}
+				for i := range tc.noVec {
+					p.candidates = append(p.candidates, content.Candidate{
+						SegmentID: fmt.Sprintf("novec-%d", i), GenerationID: "gen", VersionID: fmt.Sprintf("vn-%d", i), Score: 90 - float64(i),
+					})
+				}
+				for i := range tc.live {
+					p.candidates = append(p.candidates, content.Candidate{
+						SegmentID: fmt.Sprintf("vec-live-%d", i), GenerationID: "gen", VersionID: fmt.Sprintf("vl-%d", i), Score: 80 - float64(i),
+					})
+				}
+				lookups := &atomic.Int64{}
+				var servedIDs []string
+				ranker := &scriptedRanker{maxCandidates: 100, answer: func(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
+					if len(q.Served) == 0 {
+						req := map[string]any{"primitive": tc.primitive, "query_text": q.Query.Text, "k": tc.k}
+						if tc.primitive == "near_vector" {
+							req["space"] = "space"
+						}
+						if tc.groupBy != "" {
+							req["group_by"] = tc.groupBy
+						}
+						return answer(map[string]any{"requests": []any{req}})
+					}
+					for _, c := range q.Served[0].Candidates {
+						servedIDs = append(servedIDs, c.SegmentID)
+					}
+					return answer(map[string]any{"ranking": map[string]any{"hits": []any{}}})
+				}}
+				s := rankedService(p, ranker)
+				s.Content.Baseline = versionRecordBaseline{lookups: lookups}
+				if _, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default"}); err != nil {
+					t.Fatal(err)
+				}
+				if len(servedIDs) != tc.k {
+					t.Fatalf("len(served) = %d, want exact k=%d", len(servedIDs), tc.k)
+				}
+				for i, id := range servedIDs {
+					want := fmt.Sprintf("vec-live-%d", i)
+					if id != want {
+						t.Fatalf("served[%d] = %q, want %q", i, id, want)
+					}
+				}
+				if got := lookups.Load(); got != 2 {
+					t.Fatalf("baseline lookups = %d, want 2 (single Wave-1 hydration + recheck)", got)
+				}
+			})
+		}
+	})
+}

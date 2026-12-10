@@ -1463,11 +1463,63 @@ func startEncode(ctx context.Context, encode func(context.Context) ([]float32, t
 	return enc
 }
 
+// dedupCandidatesByVersion pre-deduplicates candidates with a non-empty
+// VersionID while preserving exact ranking order. Candidates without a
+// VersionID are never dropped because they cannot be proven to share a Record
+// before hydration.
+func dedupCandidatesByVersion(unique []content.Candidate) []content.Candidate {
+	if len(unique) <= 1 {
+		return unique
+	}
+	var seen map[string]struct{}
+	var out []content.Candidate
+	for i, f := range unique {
+		if f.VersionID == "" {
+			if out != nil {
+				out = append(out, f)
+			}
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, len(unique))
+		}
+		if _, dup := seen[f.VersionID]; dup {
+			if out == nil {
+				out = make([]content.Candidate, i, len(unique)-1)
+				copy(out, unique[:i])
+			}
+			continue
+		}
+		seen[f.VersionID] = struct{}{}
+		if out != nil {
+			out = append(out, f)
+		}
+	}
+	if out == nil {
+		return unique
+	}
+	return out
+}
+
+// wave1Headroom returns bounded Wave-1 hydration headroom for legs whose
+// post-hydration filters (record grouping, omitted modality defense-in-depth,
+// or vector embedding coverage verification) can drop candidates after
+// hydration. Unfiltered legs keep exact size so they read only what they keep.
+func wave1Headroom(c plugins.CandidateRequest, fc *fetchedCandidates) int {
+	if c.GroupBy != plugins.GroupByRecord &&
+		!(fc.modalityOmitted.Load() && len(fc.requestedModalities) > 0) &&
+		c.Primitive != plugins.PrimitiveNearVector {
+		return 0
+	}
+	return min(max(c.K/8, 2), 6)
+}
+
 // hydrateRound hydrates fetched candidates across all non-profile requests in
 // the round wave-by-wave, coalescing overlapping SegmentIDs into one batch
 // lookup per wave so Postgres and blob reads are never duplicated across legs.
 func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugins.CandidateRequest, fetched []*fetchedCandidates, served [][]plugins.Candidate) error {
 	type legState struct {
+		unique   []content.Candidate
 		next     int
 		out      []plugins.Candidate
 		hydrated []content.Hydrated
@@ -1483,8 +1535,12 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 		if fc == nil {
 			continue
 		}
-		states[i] = &legState{out: []plugins.Candidate{}, hydrated: []content.Hydrated{}, records: map[string]bool{}}
-		if len(fc.unique) > 0 && requests[i].K > 0 {
+		unique := fc.unique
+		if requests[i].GroupBy == plugins.GroupByRecord {
+			unique = dedupCandidatesByVersion(unique)
+		}
+		states[i] = &legState{unique: unique, out: []plugins.Candidate{}, hydrated: []content.Hydrated{}, records: map[string]bool{}}
+		if len(unique) > 0 && requests[i].K > 0 {
 			active = true
 		}
 	}
@@ -1514,13 +1570,15 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			if st == nil {
 				continue
 			}
-			unique := fetched[i].unique
+			unique := st.unique
 			c := requests[i]
 			if st.next >= len(unique) || len(st.out) >= c.K {
 				continue
 			}
 			size := c.K - len(st.out)
-			if st.next > 0 {
+			if st.next == 0 {
+				size += wave1Headroom(c, fetched[i])
+			} else {
 				if len(st.out) == 0 || batch == maxHydrationBatches {
 					size = len(unique)
 				} else {

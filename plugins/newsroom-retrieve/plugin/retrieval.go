@@ -183,13 +183,12 @@ func (c configuration) includeLead() bool {
 }
 
 func (c configuration) forFastTextQuery(req *quivrplugin.SearchRequest) configuration {
-	const visualCap = 30
 	lookahead := 2 * min(req.Limit, 40)
 	denseCap, lexicalFloor := max(40, lookahead), 30
 	if isImageOnlyScope(req.Scope.Modalities) {
 		// Keep caption coverage and title scoring for text-to-image queries,
 		// and never starve the grouped visual leg below the requested limit.
-		denseCap, lexicalFloor = max(visualCap, req.Limit), 35
+		denseCap, lexicalFloor = max(photoVisualCap, req.Limit), photoLexicalFloor
 	} else if !scopeAllowsImage(req.Scope.Modalities) {
 		c.TitleLeadWeight = 0
 	}
@@ -824,14 +823,19 @@ const (
 	defaultProfileDenseFloor        = 40
 	defaultProfileLexicalMultiplier = 2
 	defaultProfileLexicalFloor      = 30
+	photoVisualCap                  = 30
+	photoLexicalFloor               = 35
 )
 
 // scaleDefaultRound1K returns Round-1 dense and lexical candidate counts for
 // non-fast profiles. For the non-reranked default profile with a positive page
 // limit, un-overridden dense_k/lexical_k scale proportionally with req.Limit
 // (floored at 40/30 and bounded by clampK) to avoid over-fetching 160-320
-// hydrated candidates for small pages. Deep/reranked queries, unbounded limits,
-// large pages, and explicit dense_k/lexical_k overrides preserve full depth.
+// hydrated candidates for small pages. Deep image-only queries never run the
+// text cross-encoder reranker (textRerankActive is always false), so their
+// un-overridden depths cap to the non-reranked photo budget while preserving
+// req.Limit. Deep text/audio/unconstrained queries, unbounded limits, large
+// pages, and explicit dense_k/lexical_k overrides preserve full depth.
 func scaleDefaultRound1K(req *quivrplugin.SearchRequest, cfg configuration) (denseK, lexK int) {
 	limit := 0
 	if req != nil {
@@ -839,7 +843,24 @@ func scaleDefaultRound1K(req *quivrplugin.SearchRequest, cfg configuration) (den
 	}
 	denseK = clampK(cfg.DenseK, limit)
 	lexK = clampK(cfg.LexicalK, limit)
-	if req == nil || limit <= 0 || (req.Profile != "" && req.Profile != "default") {
+	if req == nil || limit <= 0 {
+		return denseK, lexK
+	}
+	if req.Profile == "deep" && isImageOnlyScope(req.Scope.Modalities) {
+		if !cfg.denseKExplicit {
+			if capped := max(photoVisualCap, limit); capped < denseK {
+				denseK = capped
+			}
+		}
+		if !cfg.lexicalKExplicit {
+			lookahead := 2 * min(limit, 40)
+			if capped := max(max(photoLexicalFloor, lookahead), limit); capped < lexK {
+				lexK = capped
+			}
+		}
+		return denseK, lexK
+	}
+	if req.Profile != "" && req.Profile != "default" {
 		return denseK, lexK
 	}
 	if !cfg.denseKExplicit {

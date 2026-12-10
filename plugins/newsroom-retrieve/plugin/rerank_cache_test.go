@@ -494,6 +494,56 @@ func TestNewsroomRerankPerfDefaultProfileRound1KScaling(t *testing.T) {
 			wantLegs: 2, wantDenseK: 100, wantLexK: 60, wantIncludeLed: true,
 		},
 		{
+			name: "deep_image_scope_limit_10_caps_non_reranked_photo_depth", profile: "deep", limit: 10, query: shortQuery,
+			cfgJSON:    `{"rerank_endpoint":"https://reranker.example.com/rerank"}`,
+			modalities: []string{"image"},
+			wantLegs:   2, wantDenseK: 30, wantLexK: 35, wantIncludeLed: false,
+		},
+		{
+			name: "deep_image_scope_limit_10_fast_photo_fusion_4leg_caps_all_legs", profile: "deep", limit: 10, query: shortQuery,
+			cfgJSON:    `{"rerank_endpoint":"https://reranker.example.com/rerank","fast_photo_full_frame_rrf":true}`,
+			modalities: []string{"image"},
+			wantLegs:   4, wantDenseK: 30, wantLexK: 35, wantIncludeLed: false,
+		},
+		{
+			name: "deep_image_scope_limit_25_scales_lexical_lookahead", profile: "deep", limit: 25, query: shortQuery,
+			modalities: []string{"image"},
+			wantLegs:   2, wantDenseK: 30, wantLexK: 50, wantIncludeLed: false,
+		},
+		{
+			name: "deep_image_scope_limit_50_never_starves", profile: "deep", limit: 50, query: shortQuery,
+			modalities: []string{"image"},
+			wantLegs:   2, wantDenseK: 50, wantLexK: 60, wantIncludeLed: false,
+		},
+		{
+			name: "deep_image_scope_limit_120_never_starves", profile: "deep", limit: 120, query: shortQuery,
+			modalities: []string{"image"},
+			wantLegs:   2, wantDenseK: 120, wantLexK: 120, wantIncludeLed: false,
+		},
+		{
+			name: "deep_image_scope_limit_0_unbounded_preserves_full", profile: "deep", limit: 0, query: shortQuery,
+			modalities: []string{"image"},
+			wantLegs:   2, wantDenseK: 100, wantLexK: 60, wantIncludeLed: false,
+		},
+		{
+			name: "deep_image_scope_explicit_dense_override_respected", profile: "deep", limit: 10, query: shortQuery,
+			cfgJSON:    `{"dense_k":80}`,
+			modalities: []string{"image"},
+			wantLegs:   2, wantDenseK: 80, wantLexK: 35, wantIncludeLed: false,
+		},
+		{
+			name: "deep_image_scope_explicit_lexical_override_respected", profile: "deep", limit: 10, query: shortQuery,
+			cfgJSON:    `{"lexical_k":55}`,
+			modalities: []string{"image"},
+			wantLegs:   2, wantDenseK: 30, wantLexK: 55, wantIncludeLed: false,
+		},
+		{
+			name: "deep_text_scope_limit_10_preserves_full_pool", profile: "deep", limit: 10, query: questionQuery,
+			cfgJSON:    `{"rerank_endpoint":"https://reranker.example.com/rerank"}`,
+			modalities: []string{"text"},
+			wantLegs:   4, wantDenseK: 100, wantLexK: 60, wantIncludeLed: true,
+		},
+		{
 			name: "fast_limit_10_keeps_fast_caps", profile: "fast", limit: 10, query: questionQuery,
 			wantLegs: 2, wantDenseK: 40, wantLexK: 30, wantIncludeLed: false,
 		},
