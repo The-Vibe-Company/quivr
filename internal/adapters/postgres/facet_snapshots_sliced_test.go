@@ -36,9 +36,8 @@ func sliceContainsID(s snapshotSlice, id string) bool {
 	return true
 }
 
-// Owns keyspace partitioning invariants, SQL placeholder completeness, and
-// exact accumulator parity across slices (empty slices, ties, top-K, datetime
-// chronological ordering, and overlapping modality bitmasks).
+// Owns keyspace partitioning invariants, SQL placeholder completeness,
+// accumulator exactness & memory/cardinality budgets, and backoff decay/reset.
 func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 	t.Parallel()
 
@@ -199,25 +198,31 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 			{Field: "metadata.empty", Type: "string", Limit: 5},
 		}
 		acc := newFacetSnapshotAccumulator(fields)
+		mustAdd := func(mask, field int, val string, count int64) {
+			t.Helper()
+			if err := acc.addValue(mask, field, []byte(val), count); err != nil {
+				t.Fatalf("addValue(%d, %d, %s): %v", mask, field, val, err)
+			}
+		}
 		// Slice 0: mixed modalities (text=1, image=2, text|image=3, uncovered=0).
 		acc.addMembership(0, 2)
 		acc.addMembership(1, 3)
 		acc.addMembership(3, 4)
-		acc.addValue(0, 0, []byte(`"de"`), 2)
-		acc.addValue(1, 0, []byte(`"en"`), 2)
-		acc.addValue(1, 0, []byte(`"fr"`), 1)
-		acc.addValue(3, 0, []byte(`"en"`), 1)
-		acc.addValue(3, 0, []byte(`"es"`), 3)
-		acc.addValue(1, 1, []byte(`"2026-03-01T00:00:00Z"`), 5)
-		acc.addValue(3, 1, []byte(`"2026-01-01T00:00:00Z"`), 1)
+		mustAdd(0, 0, `"de"`, 2)
+		mustAdd(1, 0, `"en"`, 2)
+		mustAdd(1, 0, `"fr"`, 1)
+		mustAdd(3, 0, `"en"`, 1)
+		mustAdd(3, 0, `"es"`, 3)
+		mustAdd(1, 1, `"2026-03-01T00:00:00Z"`, 5)
+		mustAdd(3, 1, `"2026-01-01T00:00:00Z"`, 1)
 		// Slice 1: empty (contributes nothing).
 		acc.addMembership(0, 0)
 		// Slice 2: audio=4, video=8; pushes "2026-01-01" above "2026-02-01" and creates tie on language.
 		acc.addMembership(4, 2)
 		acc.addMembership(8, 1)
-		acc.addValue(4, 0, []byte(`"de"`), 1) // de=3, en=3, es=3 -> C-order tie: de, en, es; fr=1 dropped by limit=3.
-		acc.addValue(4, 1, []byte(`"2026-02-01T00:00:00Z"`), 2)
-		acc.addValue(8, 1, []byte(`"2026-01-01T00:00:00Z"`), 3) // 2026-01-01=4, 2026-03-01=5, 2026-02-01=2 dropped.
+		mustAdd(4, 0, `"de"`, 1) // de=3, en=3, es=3 -> C-order tie: de, en, es; fr=1 dropped by limit=3.
+		mustAdd(4, 1, `"2026-02-01T00:00:00Z"`, 2)
+		mustAdd(8, 1, `"2026-01-01T00:00:00Z"`, 3) // 2026-01-01=4, 2026-03-01=5, 2026-02-01=2 dropped.
 
 		got := acc.build()
 		wantLang := snapshotField{
@@ -232,7 +237,6 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 		if !reflect.DeepEqual(got.Fields["metadata.language"], wantLang) {
 			t.Fatalf("language = %#v, want %#v", got.Fields["metadata.language"], wantLang)
 		}
-		// Datetime keeps top 2 by count (2026-03-01:5, 2026-01-01:4), then sorts chronologically.
 		wantDate := snapshotField{
 			Type:     "datetime",
 			Complete: false,
@@ -247,7 +251,6 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 		if empty := got.Fields["metadata.empty"]; !empty.Complete || len(empty.Buckets) != 0 {
 			t.Fatalf("empty field = %#v, want complete with 0 buckets", empty)
 		}
-		// Modality totals: text=3+4=7, image=4, audio=2, video=1.
 		wantCounts := map[string]int64{
 			content.ModalityText:  7,
 			content.ModalityImage: 4,
@@ -259,7 +262,6 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 				t.Fatalf("modality %s count = %d, want %d", mod, gotN, wantN)
 			}
 		}
-		// Image modality only saw mask=3 ("en":1, "es":3) -> Complete=true (< limit 3).
 		wantImgLang := snapshotField{
 			Type:     "string",
 			Complete: true,
@@ -272,32 +274,85 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 			t.Fatalf("image language = %#v, want %#v", got.Modalities[content.ModalityImage].Fields["metadata.language"], wantImgLang)
 		}
 	})
-}
 
-type slicedMockDoc struct {
-	id   string
-	mask int
-	lang string
-	day  string
+	t.Run("accumulator_cardinality_and_byte_budget", func(t *testing.T) {
+		fields := []content.FacetField{
+			{Field: "metadata.author", Type: "string", Limit: 10},
+			{Field: "metadata.url", Type: "string", Limit: 10},
+		}
+		// Entry cap trips on distinct values, while repeated hits on existing
+		// values across slices do not consume additional budget.
+		entryCap := newFacetSnapshotAccumulatorWithBudget(fields, 3, 1<<20)
+		for _, v := range []string{`"a"`, `"b"`, `"c"`} {
+			if err := entryCap.addValue(1, 0, []byte(v), 1); err != nil {
+				t.Fatalf("within entry cap %s: %v", v, err)
+			}
+		}
+		for range 10 {
+			if err := entryCap.addValue(2, 0, []byte(`"a"`), 5); err != nil {
+				t.Fatalf("repeated key hit should not trip entry cap: %v", err)
+			}
+		}
+		if err := entryCap.addValue(1, 1, []byte(`"d"`), 1); !errors.Is(err, errSnapshotCardinalityExceeded) {
+			t.Fatalf("4th distinct entry err = %v, want errSnapshotCardinalityExceeded", err)
+		}
+
+		// Byte cap trips even when total entry count is small.
+		byteCap := newFacetSnapshotAccumulatorWithBudget(fields, 1000, 16)
+		if err := byteCap.addValue(1, 0, []byte(`"1234567890"`), 1); err != nil { // 12 bytes
+			t.Fatalf("within byte cap: %v", err)
+		}
+		if err := byteCap.addValue(1, 0, []byte(`"1234567890"`), 4); err != nil { // existing key
+			t.Fatalf("repeated key hit should not trip byte cap: %v", err)
+		}
+		if err := byteCap.addValue(1, 1, []byte(`"abcdef"`), 1); !errors.Is(err, errSnapshotCardinalityExceeded) { // +8 = 20 > 16
+			t.Fatalf("over byte cap err = %v, want errSnapshotCardinalityExceeded", err)
+		}
+	})
+
+	t.Run("backoff_time_decay_and_cross_replica_recovery", func(t *testing.T) {
+		tracker := &snapshotBackoffTracker{}
+		t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+		taken1 := t0.Add(-5 * time.Minute)
+		taken2 := t0.Add(2 * time.Minute)
+
+		if d := tracker.recordFailureAt(nil, "org", "cid", "gen-1", &taken1, t0); d != 30*time.Second {
+			t.Fatalf("failure 1 = %v, want 30s", d)
+		}
+		if d := tracker.recordFailureAt(nil, "org", "cid", "gen-1", &taken1, t0.Add(1*time.Minute)); d != 1*time.Minute {
+			t.Fatalf("failure 2 = %v, want 1m", d)
+		}
+		// Another replica succeeded and advanced taken_at -> resets immediately to 30s.
+		if d := tracker.recordFailureAt(nil, "org", "cid", "gen-1", &taken2, t0.Add(3*time.Minute)); d != 30*time.Second {
+			t.Fatalf("after peer taken_at advance = %v, want 30s", d)
+		}
+		// Escalate again, then verify > 2*facetSnapshotMaxFailBackoff quiet time decays back to 30s.
+		if d := tracker.recordFailureAt(nil, "org", "cid", "gen-1", &taken2, t0.Add(4*time.Minute)); d != 1*time.Minute {
+			t.Fatalf("re-escalated failure 2 = %v, want 1m", d)
+		}
+		if d := tracker.recordFailureAt(nil, "org", "cid", "gen-1", &taken2, t0.Add(4*time.Minute+2*facetSnapshotMaxFailBackoff+time.Second)); d != 30*time.Second {
+			t.Fatalf("after 2*maxBackoff quiet time = %v, want 30s", d)
+		}
+	})
 }
 
 type slicedWireMockState struct {
-	mu                  sync.Mutex
-	estimatedRecords    int64
-	docs                []slicedMockDoc
-	failSliceAt         int // 1-based slice call index that returns errCode, 0 = disabled
-	failErrCode         string
-	routeChangeAtSlice  int // 1-based slice call index that returns routeOK=false, 0 = disabled
-	leaseLostOnRenew    bool
-	sliceSQLs           []string
-	beginQueries        []string
-	rollbackCount       int
-	backoffSeconds      []float64
-	clearedLeaseCount   int
-	publishedCount      int
-	publishedGeneration string
-	publishedSnap       facetSnapshot
-	snapshotCallCount   int
+	mu                 sync.Mutex
+	estimatedRecords   int64
+	leaseDuration      time.Duration // default facetSnapshotLease when 0
+	storedTakenAt      *time.Time
+	failSliceAt        int // 1-based slice call index that returns failErrCode, 0 = disabled
+	failErrCode        string
+	routeChangeAtSlice int // 1-based slice call index that returns routeOK=false, 0 = disabled
+	leaseLostOnRenew   bool
+	sliceSQLs          []string
+	beginQueries       []string
+	rollbackCount      int
+	backoffSeconds     []float64
+	clearedLeaseCount  int
+	publishedCount     int
+	snapshotCallCount  int
+	renewCallCount     int
 }
 
 func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Pool {
@@ -339,21 +394,10 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 			for i := range oids {
 				oids[i] = oidText
 			}
-			if strings.Contains(sql, "slice_totals") {
-				// Tail: unnest($text[], $bool[], $bool[])
-				if maxIdx >= 3 {
-					oids[maxIdx-3] = oidTextArray
-					oids[maxIdx-2] = oidBoolArray
-					oids[maxIdx-1] = oidBoolArray
-				}
-			} else if strings.Contains(sql, "WITH ORDINALITY AS f(field,is_date,lim,legacy,ordinal)") {
-				// Single-shot tail: unnest($text[], $bool[], $int4[], $bool[])
-				if maxIdx >= 4 {
-					oids[maxIdx-4] = oidTextArray
-					oids[maxIdx-3] = oidBoolArray
-					oids[maxIdx-2] = oidInt4Array
-					oids[maxIdx-1] = oidBoolArray
-				}
+			if strings.Contains(sql, "slice_totals") && maxIdx >= 3 {
+				oids[maxIdx-3], oids[maxIdx-2], oids[maxIdx-1] = oidTextArray, oidBoolArray, oidBoolArray
+			} else if strings.Contains(sql, "WITH ORDINALITY AS f(field,is_date,lim,legacy,ordinal)") && maxIdx >= 4 {
+				oids[maxIdx-4], oids[maxIdx-3], oids[maxIdx-2], oids[maxIdx-1] = oidTextArray, oidBoolArray, oidInt4Array, oidBoolArray
 			}
 			return oids
 		default:
@@ -367,18 +411,18 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 		}
 		switch {
 		case strings.Contains(sql, "INSERT INTO facet_snapshots"):
-			return []pgproto3.FieldDescription{col("clock_timestamp", oidTimestamptz), col("refreshing_until", oidTimestamptz)}
+			return []pgproto3.FieldDescription{
+				col("clock_timestamp", oidTimestamptz),
+				col("refreshing_until", oidTimestamptz),
+				col("taken_at", oidTimestamptz),
+			}
 		case strings.Contains(sql, "RETURNING refreshing_until"):
 			return []pgproto3.FieldDescription{col("refreshing_until", oidTimestamptz)}
 		case strings.Contains(sql, "corpus_record_totals"):
 			return []pgproto3.FieldDescription{col("total", oidInt8)}
 		case strings.Contains(sql, "/* facet snapshot */"):
 			return []pgproto3.FieldDescription{
-				col("ok", oidBool),
-				col("mask", oidInt4),
-				col("idx", oidInt4),
-				col("value", oidJSONB),
-				col("count", oidInt8),
+				col("ok", oidBool), col("mask", oidInt4), col("idx", oidInt4), col("value", oidJSONB), col("count", oidInt8),
 			}
 		default:
 			return nil
@@ -386,10 +430,7 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 	}
 
 	encodeCell := func(oid uint32, text []byte, format int16) []byte {
-		if text == nil {
-			return nil
-		}
-		if format == 0 {
+		if text == nil || format == 0 {
 			return text
 		}
 		switch oid {
@@ -410,8 +451,7 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 			return buf[:]
 		case oidTimestamptz:
 			ts, _ := time.Parse(time.RFC3339Nano, string(text))
-			pgEpoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-			micros := ts.UTC().Sub(pgEpoch).Microseconds()
+			micros := ts.UTC().Sub(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).Microseconds()
 			var buf [8]byte
 			binary.BigEndian.PutUint64(buf[:], uint64(micros))
 			return buf[:]
@@ -420,14 +460,6 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 		default:
 			return text
 		}
-	}
-
-	decodeFloat8 := func(raw []byte, fmtCode int16) float64 {
-		if fmtCode == 1 && len(raw) == 8 {
-			return math.Float64frombits(binary.BigEndian.Uint64(raw))
-		}
-		v, _ := strconv.ParseFloat(string(raw), 64)
-		return v
 	}
 
 	serveConn := func(server net.Conn) {
@@ -462,8 +494,7 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 		stmts := map[string]string{}
 		var boundSQL string
 		var boundParams [][]byte
-		var boundParamFormats []int16
-		var boundResultFormats []int16
+		var boundParamFormats, boundResultFormats []int16
 		txStatus := byte('I')
 		for {
 			msg, err := b.Receive()
@@ -540,9 +571,21 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 				switch {
 				case strings.Contains(boundSQL, "INSERT INTO facet_snapshots"):
 					now := time.Now().UTC().Truncate(time.Microsecond)
-					lease := now.Add(facetSnapshotLease)
-					rows = [][][]byte{{[]byte(now.Format(time.RFC3339Nano)), []byte(lease.Format(time.RFC3339Nano))}}
+					dur := state.leaseDuration
+					if dur == 0 && !state.leaseLostOnRenew {
+						dur = facetSnapshotLease
+					}
+					var takenBytes []byte
+					if state.storedTakenAt != nil {
+						takenBytes = []byte(state.storedTakenAt.UTC().Format(time.RFC3339Nano))
+					}
+					rows = [][][]byte{{
+						[]byte(now.Format(time.RFC3339Nano)),
+						[]byte(now.Add(dur).Format(time.RFC3339Nano)),
+						takenBytes,
+					}}
 				case strings.Contains(boundSQL, "RETURNING refreshing_until"):
+					state.renewCallCount++
 					if state.leaseLostOnRenew {
 						tag = "UPDATE 0"
 					} else {
@@ -557,25 +600,25 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 					tag = "UPDATE 1"
 				case strings.Contains(boundSQL, "SET refreshing_until=now()+"):
 					if len(boundParams) >= 3 {
-						state.backoffSeconds = append(state.backoffSeconds, decodeFloat8(boundParams[2], paramFmt(2)))
+						raw := boundParams[2]
+						var sec float64
+						if paramFmt(2) == 1 && len(raw) == 8 {
+							sec = math.Float64frombits(binary.BigEndian.Uint64(raw))
+						} else {
+							sec, _ = strconv.ParseFloat(string(raw), 64)
+						}
+						state.backoffSeconds = append(state.backoffSeconds, sec)
 					}
 					tag = "UPDATE 1"
 				case strings.Contains(boundSQL, "SET generation_id=$3"):
 					state.publishedCount++
-					if len(boundParams) >= 4 {
-						state.publishedGeneration = string(boundParams[2])
-						raw := boundParams[3]
-						if paramFmt(3) == 1 && len(raw) > 0 && raw[0] == 1 {
-							raw = raw[1:]
-						}
-						_ = json.Unmarshal(raw, &state.publishedSnap)
-					}
 					tag = "UPDATE 1"
 				case strings.Contains(boundSQL, "/* facet snapshot */"):
 					state.snapshotCallCount++
 					callIdx := state.snapshotCallCount
 					state.sliceSQLs = append(state.sliceSQLs, boundSQL)
-					if state.failSliceAt > 0 && callIdx == state.failSliceAt {
+					switch {
+					case state.failSliceAt > 0 && callIdx == state.failSliceAt:
 						code := state.failErrCode
 						if code == "" {
 							code = queryCanceled
@@ -586,81 +629,12 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 							Message:  "canceling statement due to statement timeout",
 						}
 						txStatus = 'E'
-					} else if state.routeChangeAtSlice > 0 && callIdx == state.routeChangeAtSlice {
+					case state.routeChangeAtSlice > 0 && callIdx == state.routeChangeAtSlice:
 						rows = [][][]byte{{[]byte("f"), []byte("0"), []byte("-1"), nil, []byte("0")}}
-					} else if strings.Contains(boundSQL, "slice_totals") {
-						// Extract [lower, upper) bounds from boundParams.
-						var sl snapshotSlice
-						paramCursor := 3 + 2 // $1..$3 + 2 field names (metadata.language, metadata.published_at)
-						if strings.Contains(boundSQL, `records.id COLLATE "C">=$`) {
-							sl.hasLower = true
-							sl.lower = string(boundParams[paramCursor])
-							paramCursor++
-						}
-						if strings.Contains(boundSQL, `records.id COLLATE "C"<$`) {
-							sl.hasUpper = true
-							sl.upper = string(boundParams[paramCursor])
-						}
-						rows = append(rows, [][]byte{[]byte("t"), []byte("0"), []byte("-1"), nil, []byte("0")})
-						memberByMask := map[int]int64{}
-						type key struct {
-							mask  int
-							idx   int
-							value string
-						}
-						valCounts := map[key]int64{}
-						for _, d := range state.docs {
-							if !sliceContainsID(sl, d.id) {
-								continue
-							}
-							memberByMask[d.mask]++
-							if d.lang != "" {
-								valCounts[key{d.mask, 0, `"` + d.lang + `"`}]++
-							}
-							if d.day != "" {
-								valCounts[key{d.mask, 1, `"` + d.day + `"`}]++
-							}
-						}
-						for mask, n := range memberByMask {
-							rows = append(rows, [][]byte{[]byte("t"), []byte(strconv.Itoa(mask)), []byte("-1"), nil, []byte(strconv.FormatInt(n, 10))})
-						}
-						for k, n := range valCounts {
-							rows = append(rows, [][]byte{[]byte("t"), []byte(strconv.Itoa(k.mask)), []byte(strconv.Itoa(k.idx)), []byte(k.value), []byte(strconv.FormatInt(n, 10))})
-						}
-					} else {
-						// Single-shot path.
-						rows = append(rows, [][]byte{[]byte("t"), []byte("0"), []byte("-1"), nil, []byte("0")})
-						modeCounts := [len(snapshotModalities)]int64{}
-						type key struct {
-							mode  int
-							idx   int
-							value string
-						}
-						valCounts := map[key]int64{}
-						for _, d := range state.docs {
-							for mode := 1; mode < len(snapshotModalities); mode++ {
-								if d.mask&(1<<(mode-1)) != 0 {
-									modeCounts[mode]++
-								}
-							}
-							for mode := 0; mode < len(snapshotModalities); mode++ {
-								if mode == 0 || d.mask&(1<<(mode-1)) != 0 {
-									if d.lang != "" {
-										valCounts[key{mode, 0, `"` + d.lang + `"`}]++
-									}
-									if d.day != "" {
-										valCounts[key{mode, 1, `"` + d.day + `"`}]++
-									}
-								}
-							}
-						}
-						for mode := 1; mode < len(snapshotModalities); mode++ {
-							if modeCounts[mode] > 0 {
-								rows = append(rows, [][]byte{[]byte("t"), []byte(strconv.Itoa(mode)), []byte("-1"), nil, []byte(strconv.FormatInt(modeCounts[mode], 10))})
-							}
-						}
-						for k, n := range valCounts {
-							rows = append(rows, [][]byte{[]byte("t"), []byte(strconv.Itoa(k.mode)), []byte(strconv.Itoa(k.idx)), []byte(k.value), []byte(strconv.FormatInt(n, 10))})
+					default:
+						rows = [][][]byte{
+							{[]byte("t"), []byte("0"), []byte("-1"), nil, []byte("0")},
+							{[]byte("t"), []byte("1"), []byte("0"), []byte(`"en"`), []byte("1")},
 						}
 					}
 					tag = fmt.Sprintf("SELECT %d", len(rows))
@@ -715,11 +689,10 @@ func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Po
 	return pool
 }
 
-// Owns end-to-end refreshFacetSnapshot orchestration over the pgx wire protocol:
-// small-corpus single-shot bypass, large-corpus sliced execution with per-slice
-// READ COMMITTED transactions, exact parity across non-hex boundaries and empty
-// slices, mid-refresh route fencing, lease-loss abort, and exponential failure
-// backoff with reset on success and generation change.
+// Owns refreshFacetSnapshot wire-level lifecycle contracts that require
+// deterministic mid-flight fault injection: single-shot vs short-lived sliced
+// transaction boundaries, mid-refresh route abort, lease-loss abort without
+// clobbering, and exponential failure backoff escalation + reset.
 func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -729,22 +702,9 @@ func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
 		{Field: "metadata.language", Type: "string"},
 		{Field: "metadata.published_at", Type: "datetime"},
 	}
-	docs := []slicedMockDoc{
-		// Slice 0: (-inf, "record_400") -> non-hex + hex
-		{id: "000-custom", mask: 1, lang: "en", day: "2026-01-01T00:00:00Z"},
-		{id: "record_", mask: 3, lang: "fr", day: "2026-02-01T00:00:00Z"},
-		{id: "record_12ab", mask: 0, lang: "de", day: "2026-01-01T00:00:00Z"},
-		// Slice 1: ["record_400", "record_800") -> exact lower boundary + interior
-		{id: "record_400", mask: 2, lang: "en", day: "2026-03-01T00:00:00Z"},
-		{id: "record_6abc", mask: 4, lang: "fr", day: "2026-02-01T00:00:00Z"},
-		// Slice 2: ["record_800", "record_c00") -> intentionally EMPTY!
-		// Slice 3: ["record_c00", +inf) -> exact boundary + non-hex tail
-		{id: "record_c00", mask: 8, lang: "en", day: "2026-01-01T00:00:00Z"},
-		{id: "zzz-custom-tail", mask: 1, lang: "de", day: "2026-03-01T00:00:00Z"},
-	}
 
-	t.Run("small_single_shot_vs_large_sliced_exact_parity", func(t *testing.T) {
-		smallState := &slicedWireMockState{estimatedRecords: 80_000, docs: docs}
+	t.Run("small_uses_single_shot_and_large_uses_short_lived_slices", func(t *testing.T) {
+		smallState := &slicedWireMockState{estimatedRecords: 80_000}
 		smallStore := RecordStore{Pool: newSlicedWireMockPool(t, smallState)}
 		if err := smallStore.refreshFacetSnapshot(ctx, "org-p", "cid-small", "gen-1", fields); err != nil {
 			t.Fatalf("small refresh: %v", err)
@@ -755,8 +715,11 @@ func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
 		if len(smallState.beginQueries) != 1 || !strings.Contains(smallState.beginQueries[0], "statement_timeout='120000'") {
 			t.Fatalf("small refresh begin = %v, want single 120000ms tx", smallState.beginQueries)
 		}
+		if strings.Contains(smallState.sliceSQLs[0], "slice_totals") {
+			t.Fatal("small corpus unexpectedly used sliced SQL")
+		}
 
-		largeState := &slicedWireMockState{estimatedRecords: 500_000, docs: docs}
+		largeState := &slicedWireMockState{estimatedRecords: 500_000}
 		largeStore := RecordStore{Pool: newSlicedWireMockPool(t, largeState)}
 		if err := largeStore.refreshFacetSnapshot(ctx, "org-p", "cid-large", "gen-1", fields); err != nil {
 			t.Fatalf("large refresh: %v", err)
@@ -771,16 +734,15 @@ func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
 			if !strings.Contains(bq, "ISOLATION LEVEL READ COMMITTED READ ONLY") || !strings.Contains(bq, "statement_timeout='30000'") {
 				t.Fatalf("slice %d begin = %q, want READ COMMITTED READ ONLY with 30000ms timeout", i, bq)
 			}
-		}
-		if !reflect.DeepEqual(largeState.publishedSnap, smallState.publishedSnap) {
-			t.Fatalf("sliced snapshot differs from single-shot:\nsliced=%#v\nsingle=%#v", largeState.publishedSnap, smallState.publishedSnap)
+			if !strings.Contains(largeState.sliceSQLs[i], "slice_totals") {
+				t.Fatalf("slice %d SQL missing slice_totals", i)
+			}
 		}
 	})
 
 	t.Run("route_change_mid_refresh_aborts_cleanly", func(t *testing.T) {
 		state := &slicedWireMockState{
 			estimatedRecords:   500_000,
-			docs:               docs,
 			routeChangeAtSlice: 2, // slice 1 succeeds, slice 2 detects route switch
 		}
 		store := RecordStore{Pool: newSlicedWireMockPool(t, state)}
@@ -804,12 +766,10 @@ func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
 	t.Run("exponential_failure_backoff_and_reset", func(t *testing.T) {
 		state := &slicedWireMockState{
 			estimatedRecords: 500_000,
-			docs:             docs,
 			failSliceAt:      1,
 			failErrCode:      queryCanceled,
 		}
-		pool := newSlicedWireMockPool(t, state)
-		store := RecordStore{Pool: pool}
+		store := RecordStore{Pool: newSlicedWireMockPool(t, state)}
 
 		for attempt := 1; attempt <= 6; attempt++ {
 			state.mu.Lock()
@@ -826,28 +786,38 @@ func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
 			t.Fatalf("consecutive backoff seconds = %v, want %v", state.backoffSeconds, wantSeq)
 		}
 
-		// A generation change resets backoff immediately on failure.
+		// Peer replica recovery (taken_at populated/advanced) resets backoff to 30s.
+		peerTaken := time.Now().UTC()
+		state.mu.Lock()
+		state.storedTakenAt = &peerTaken
+		state.snapshotCallCount = 0
+		state.backoffSeconds = nil
+		state.mu.Unlock()
+		if err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-1", fields); err == nil {
+			t.Fatal("post-peer-recovery failure: got nil error, want 57014")
+		}
+		if !reflect.DeepEqual(state.backoffSeconds, []float64{30}) {
+			t.Fatalf("post-peer-recovery backoff = %v, want [30]", state.backoffSeconds)
+		}
+
+		// Generation change also resets backoff to 30s, then escalates to 60s.
 		state.mu.Lock()
 		state.snapshotCallCount = 0
 		state.backoffSeconds = nil
 		state.mu.Unlock()
-		if err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-2", fields); err == nil {
-			t.Fatal("gen-2 failure: got nil error, want 57014")
-		}
-		if !reflect.DeepEqual(state.backoffSeconds, []float64{30}) {
-			t.Fatalf("gen-2 first failure backoff = %v, want [30]", state.backoffSeconds)
-		}
-		// Escalate gen-2 once more to 60s, then succeed and verify reset to 30s.
-		state.mu.Lock()
-		state.snapshotCallCount = 0
-		state.mu.Unlock()
-		if err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-2", fields); err == nil {
-			t.Fatal("gen-2 second failure: got nil error, want 57014")
+		for range 2 {
+			state.mu.Lock()
+			state.snapshotCallCount = 0
+			state.mu.Unlock()
+			if err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-2", fields); err == nil {
+				t.Fatal("gen-2 failure: got nil error, want 57014")
+			}
 		}
 		if !reflect.DeepEqual(state.backoffSeconds, []float64{30, 60}) {
 			t.Fatalf("gen-2 escalated backoff = %v, want [30 60]", state.backoffSeconds)
 		}
 
+		// Successful refresh resets backoff so a later failure starts back at 30s.
 		state.mu.Lock()
 		state.failSliceAt = 0
 		state.snapshotCallCount = 0
@@ -858,8 +828,6 @@ func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
 		if state.publishedCount != 1 {
 			t.Fatalf("recovery published = %d, want 1", state.publishedCount)
 		}
-
-		// After success, a subsequent failure starts back at 30s.
 		state.mu.Lock()
 		state.failSliceAt = 1
 		state.snapshotCallCount = 0
@@ -876,22 +844,60 @@ func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
 	t.Run("lease_lost_on_renewal_aborts_without_clobbering", func(t *testing.T) {
 		state := &slicedWireMockState{
 			estimatedRecords: 500_000,
-			docs:             docs,
-			leaseLostOnRenew: true,
+			leaseLostOnRenew: true, // leaseDuration=0 triggers immediate renewal inside refreshFacetSnapshot
 		}
 		store := RecordStore{Pool: newSlicedWireMockPool(t, state)}
-		_, err := store.renewFacetSnapshotLease(ctx, "org-l", "cid-lost", time.Now().UTC())
+		err := store.refreshFacetSnapshot(ctx, "org-l", "cid-lost", "gen-1", fields)
 		if !errors.Is(err, errSnapshotLeaseLost) {
-			t.Fatalf("renewFacetSnapshotLease err = %v, want errSnapshotLeaseLost", err)
+			t.Fatalf("refreshFacetSnapshot err = %v, want errSnapshotLeaseLost", err)
+		}
+		if state.renewCallCount != 1 {
+			t.Fatalf("renewCallCount = %d, want 1", state.renewCallCount)
+		}
+		if state.snapshotCallCount != 0 || state.publishedCount != 0 || state.clearedLeaseCount != 0 || len(state.backoffSeconds) != 0 {
+			t.Fatalf("lease-lost side effects = (slices=%d, pub=%d, clear=%d, backoff=%v), want all zero",
+				state.snapshotCallCount, state.publishedCount, state.clearedLeaseCount, state.backoffSeconds)
 		}
 	})
+}
+
+func assertExplainUsesIndex(t *testing.T, label string, explainJSON []byte, relation, wantIndex string) {
+	t.Helper()
+	var plans []struct {
+		Plan map[string]any `json:"Plan"`
+	}
+	if err := json.Unmarshal(explainJSON, &plans); err != nil || len(plans) != 1 {
+		t.Fatalf("%s: unmarshal explain: %v\n%s", label, err, explainJSON)
+	}
+	foundRelation, foundIndex := false, false
+	var walk func(map[string]any)
+	walk = func(node map[string]any) {
+		if rel, _ := node["Relation Name"].(string); rel == relation {
+			foundRelation = true
+			if idx, _ := node["Index Name"].(string); idx == wantIndex {
+				foundIndex = true
+			}
+		}
+		if children, ok := node["Plans"].([]any); ok {
+			for _, child := range children {
+				if m, ok := child.(map[string]any); ok {
+					walk(m)
+				}
+			}
+		}
+	}
+	walk(plans[0].Plan)
+	if !foundRelation || !foundIndex {
+		t.Fatalf("%s: relation=%q found=%t index=%q found=%t in plan:\n%s", label, relation, foundRelation, wantIndex, foundIndex, explainJSON)
+	}
 }
 
 // Owns real PostgreSQL 17 parity between sliced refreshFacetSnapshot and
 // single-shot buildFacetSnapshot across non-hex record IDs, exact slice
 // boundaries, empty slices, shared current_version_id, multiple modalities,
-// all declared facet types, mid-refresh route changes, and exponential failure
-// backoff persisted in facet_snapshots.refreshing_until.
+// all declared facet types, EXPLAIN plan proofs (records_catalog_order under
+// custom & generic plans, and corpus_record_totals skipping records),
+// mid-refresh route changes, and exponential failure backoff.
 func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1034,6 +1040,51 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
  VALUES($1,$2,0,300000,300000)`, org, cid)
 	exec(`INSERT INTO corpus_record_bootstrap(organization,corpus_id,complete)
  VALUES($1,$2,true)`, org, cid)
+
+	// EXPLAIN proofs:
+	// 1) Bootstrapped facetSnapshotEstimateSQL reads corpus_record_totals without touching records.
+	var estExplain []byte
+	if err := pool.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+facetSnapshotEstimateSQL,
+		org, cid, recordIDPrefix, recordIDPrefix+"004").Scan(&estExplain); err != nil {
+		t.Fatalf("explain bootstrapped estimate: %v", err)
+	}
+	if facetSample500mPerfExecutedRelation(t, estExplain, "records") {
+		t.Fatalf("bootstrapped facetSnapshotEstimateSQL executed records scan:\n%s", estExplain)
+	}
+	if !facetSample500mPerfExecutedRelation(t, estExplain, "corpus_record_totals") {
+		t.Fatalf("bootstrapped facetSnapshotEstimateSQL did not read corpus_record_totals:\n%s", estExplain)
+	}
+
+	// 2) facetSnapshotCountsSQLForSlice uses records_catalog_order under both
+	//    force_custom_plan and force_generic_plan (PostgreSQL 17 GENERIC_PLAN).
+	exec(`ANALYZE records, record_versions, projection_coverage, projection_metadata`)
+	midSlice := snapshotSlice{lower: "record_400", upper: "record_800", hasLower: true, hasUpper: true}
+	sliceSQL, sliceArgs := facetSnapshotCountsSQLForSlice(ctx, org, q, &midSlice)
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatalf("begin %s explain: %v", mode, err)
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan='off'`); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("disable seqscan %s: %v", mode, err)
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL plan_cache_mode='`+mode+`'`); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("set plan_cache_mode %s: %v", mode, err)
+		}
+		var planJSON []byte
+		if mode == "force_generic_plan" {
+			err = tx.QueryRow(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+sliceSQL, pgx.QueryExecModeSimpleProtocol).Scan(&planJSON)
+		} else {
+			err = tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+sliceSQL, sliceArgs...).Scan(&planJSON)
+		}
+		_ = tx.Rollback(ctx)
+		if err != nil {
+			t.Fatalf("explain %s: %v", mode, err)
+		}
+		assertExplainUsesIndex(t, "sliced/"+mode, planJSON, "records", "records_catalog_order")
+	}
 
 	tracer := &facetSQLTracer{}
 	cfg := pool.Config().Copy()

@@ -1,9 +1,9 @@
 package postgres
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -14,6 +14,17 @@ import (
 )
 
 var snapshotModalities = [...]string{"", content.ModalityText, content.ModalityImage, content.ModalityAudio, content.ModalityVideo}
+
+// Hard memory and cardinality ceilings for in-process sliced snapshot
+// accumulation. Generously accommodates normal corpora plus multiple 100k-day
+// datetime fields (~2.2 MiB each), while preventing high-cardinality fields on
+// 100M+ corpora from OOM-killing the API process.
+const (
+	facetSnapshotMaxAccumulatorEntries = 1_000_000
+	facetSnapshotMaxAccumulatorBytes   = 64 << 20 // 64 MiB of tracked raw value bytes
+)
+
+var errSnapshotCardinalityExceeded = errors.New("facet snapshot accumulator cardinality budget exceeded")
 
 // snapshotSlice is a half-open range [lower, upper) over records.id COLLATE "C".
 // An omitted lower bound means (-inf, upper); an omitted upper bound means [lower, +inf).
@@ -64,20 +75,32 @@ func facetSnapshotSlices(count int) []snapshotSlice {
 }
 
 type facetSnapshotAccumulator struct {
-	fields []content.FacetField
-	counts [len(snapshotModalities)]int64
-	// buckets[fieldIdx][rawJSONValue][modeIdx] holds exact accumulated counts.
-	buckets []map[string][len(snapshotModalities)]int64
+	fields       []content.FacetField
+	counts       [len(snapshotModalities)]int64
+	maxEntries   int
+	maxBytes     int64
+	totalEntries int
+	totalBytes   int64
+	// buckets[fieldIdx][rawJSONValue] -> index into entryCounts so repeated
+	// hits across slices update counts in place with zero string allocations.
+	buckets     []map[string]int
+	entryCounts [][len(snapshotModalities)]int64
 }
 
 func newFacetSnapshotAccumulator(fields []content.FacetField) *facetSnapshotAccumulator {
-	buckets := make([]map[string][len(snapshotModalities)]int64, len(fields))
+	return newFacetSnapshotAccumulatorWithBudget(fields, facetSnapshotMaxAccumulatorEntries, facetSnapshotMaxAccumulatorBytes)
+}
+
+func newFacetSnapshotAccumulatorWithBudget(fields []content.FacetField, maxEntries int, maxBytes int64) *facetSnapshotAccumulator {
+	buckets := make([]map[string]int, len(fields))
 	for i := range buckets {
-		buckets[i] = make(map[string][len(snapshotModalities)]int64)
+		buckets[i] = make(map[string]int)
 	}
 	return &facetSnapshotAccumulator{
-		fields:  fields,
-		buckets: buckets,
+		fields:     fields,
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		buckets:    buckets,
 	}
 }
 
@@ -92,46 +115,70 @@ func (a *facetSnapshotAccumulator) addMembership(mask int, count int64) {
 	}
 }
 
-func (a *facetSnapshotAccumulator) addValue(mask, field int, value []byte, count int64) {
+func (a *facetSnapshotAccumulator) addValue(mask, field int, value []byte, count int64) error {
 	if count == 0 || field < 0 || field >= len(a.buckets) {
-		return
+		return nil
 	}
 	m := a.buckets[field]
-	entry := m[string(value)]
-	entry[0] += count
+	idx, ok := m[string(value)]
+	if !ok {
+		nextEntries := a.totalEntries + 1
+		nextBytes := a.totalBytes + int64(len(value))
+		if (a.maxEntries > 0 && nextEntries > a.maxEntries) || (a.maxBytes > 0 && nextBytes > a.maxBytes) {
+			return fmt.Errorf("%w: entries=%d bytes=%d", errSnapshotCardinalityExceeded, nextEntries, nextBytes)
+		}
+		a.totalEntries = nextEntries
+		a.totalBytes = nextBytes
+		idx = len(a.entryCounts)
+		a.entryCounts = append(a.entryCounts, [len(snapshotModalities)]int64{})
+		m[string(value)] = idx
+	}
+	c := &a.entryCounts[idx]
+	c[0] += count
 	for mode := 1; mode < len(snapshotModalities); mode++ {
 		if mask&(1<<(mode-1)) != 0 {
-			entry[mode] += count
+			c[mode] += count
 		}
 	}
-	m[string(value)] = entry
+	return nil
 }
 
 func (a *facetSnapshotAccumulator) build() facetSnapshot {
+	type rankedBucket struct {
+		val   string
+		count int64
+	}
 	var modeBuckets [len(snapshotModalities)][][]rawBucket
 	for mode := range modeBuckets {
 		modeBuckets[mode] = make([][]rawBucket, len(a.fields))
 		for i, f := range a.fields {
-			values := make([]rawBucket, 0, len(a.buckets[i]))
-			for val, counts := range a.buckets[i] {
-				if counts[mode] > 0 {
-					values = append(values, rawBucket{Value: json.RawMessage(val), Count: counts[mode]})
+			limit := max(f.Limit, 0)
+			if limit == 0 || len(a.buckets[i]) == 0 {
+				continue
+			}
+			ranked := make([]rankedBucket, 0, len(a.buckets[i]))
+			for val, idx := range a.buckets[i] {
+				if n := a.entryCounts[idx][mode]; n > 0 {
+					ranked = append(ranked, rankedBucket{val: val, count: n})
 				}
 			}
-			sort.Slice(values, func(x, y int) bool {
-				if values[x].Count != values[y].Count {
-					return values[x].Count > values[y].Count
+			sort.Slice(ranked, func(x, y int) bool {
+				if ranked[x].count != ranked[y].count {
+					return ranked[x].count > ranked[y].count
 				}
-				return bytes.Compare(values[x].Value, values[y].Value) < 0
+				return ranked[x].val < ranked[y].val
 			})
-			limit := max(f.Limit, 0)
-			if len(values) > limit {
-				values = values[:limit]
+			if len(ranked) > limit {
+				ranked = ranked[:limit]
 			}
 			if f.Type == "datetime" {
-				sort.Slice(values, func(x, y int) bool {
-					return bytes.Compare(values[x].Value, values[y].Value) < 0
+				sort.Slice(ranked, func(x, y int) bool {
+					return ranked[x].val < ranked[y].val
 				})
+			}
+			values := make([]rawBucket, len(ranked))
+			for j, r := range ranked {
+				values[j] = rawBucket{Value: json.RawMessage(r.val), Count: r.count}
 			}
 			modeBuckets[mode][i] = values
 		}
@@ -214,10 +261,9 @@ func (s RecordStore) scanFacetSnapshotSlice(ctx context.Context, tx pgx.Tx, org 
 		}
 		if field < 0 {
 			acc.addMembership(mask, count)
-		} else {
-			acc.addValue(mask, field, value, count)
+			return nil
 		}
-		return nil
+		return acc.addValue(mask, field, value, count)
 	})
 	return err
 }
