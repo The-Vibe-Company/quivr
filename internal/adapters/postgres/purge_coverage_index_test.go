@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -194,12 +195,13 @@ WHERE pc.organization='example'`).Scan(&targetOld, &neighborOld, &live); err != 
 }
 
 type purgeCoveragePlan struct {
-	NodeType   string              `json:"Node Type"`
-	Relation   string              `json:"Relation Name"`
-	Index      string              `json:"Index Name"`
-	Condition  string              `json:"Index Cond"`
-	ActualRows float64             `json:"Actual Rows"`
-	Plans      []purgeCoveragePlan `json:"Plans"`
+	NodeType            string              `json:"Node Type"`
+	Relation            string              `json:"Relation Name"`
+	Index               string              `json:"Index Name"`
+	Condition           string              `json:"Index Cond"`
+	ActualRows          float64             `json:"Actual Rows"`
+	RowsRemovedByFilter float64             `json:"Rows Removed by Filter"`
+	Plans               []purgeCoveragePlan `json:"Plans"`
 }
 
 type purgeCoverageTrace struct {
@@ -228,7 +230,7 @@ func planReferences(plan purgeCoveragePlan, relation string) bool {
 	return false
 }
 
-func assertGenerationCoveragePlan(t *testing.T, raw []byte, limit int) {
+func assertGenerationCoveragePlan(t *testing.T, raw []byte, limit int, generic bool) {
 	t.Helper()
 	var plans []struct{ Plan purgeCoveragePlan }
 	if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
@@ -241,6 +243,17 @@ func assertGenerationCoveragePlan(t *testing.T, raw []byte, limit int) {
 			usedIndex = true
 			if !strings.Contains(plan.Condition, "organization") || !strings.Contains(plan.Condition, "generation_id") {
 				t.Errorf("generation index seek missing organization/generation predicate: %+v", plan)
+			}
+			if generic {
+				// A true generic plan keeps the generation literal opaque as $3.
+				// If PostgreSQL constant-folded it the "generic" case would really
+				// be testing a custom plan and prove nothing.
+				if !strings.Contains(plan.Condition, "$3") {
+					t.Errorf("forced generic plan folded the generation parameter into a constant: %+v", plan)
+				}
+				if plan.RowsRemovedByFilter != 0 {
+					t.Errorf("forced generic generation index scan filtered %.0f rows; want 0: %+v", plan.RowsRemovedByFilter, plan)
+				}
 			}
 		}
 		if plan.Relation == "projection_coverage" {
@@ -264,6 +277,28 @@ func assertGenerationCoveragePlan(t *testing.T, raw []byte, limit int) {
 	}
 }
 
+func purgeCoverageSQLLiteral(t *testing.T, v any) string {
+	t.Helper()
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	switch value := v.(type) {
+	case string:
+		return quote(value)
+	case []byte:
+		return quote(string(value))
+	case json.RawMessage:
+		return quote(string(value))
+	case int:
+		return strconv.Itoa(value)
+	case int64:
+		return strconv.FormatInt(value, 10)
+	case bool:
+		return strconv.FormatBool(value)
+	default:
+		t.Fatalf("unsupported Stage 1 argument type %T", v)
+		return ""
+	}
+}
+
 func explainGenerationCoverage(t *testing.T, ctx context.Context, p *pgxpool.Pool, query string, args []any, limit int, generic bool) {
 	t.Helper()
 	tx, err := p.Begin(ctx)
@@ -271,20 +306,37 @@ func explainGenerationCoverage(t *testing.T, ctx context.Context, p *pgxpool.Poo
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.Background())
+	explained := "EXPLAIN (ANALYZE, FORMAT JSON) " + query
+	explainArgs := args
 	if generic {
+		// EXPLAIN <query> plans the inner statement as a utility statement with
+		// PARAM_FLAG_CONST and never consults plancache, so force_generic_plan
+		// would silently be a no-op. Prepare the exact Stage 1 query, force a
+		// generic cached plan, and EXPLAIN EXECUTE so PostgreSQL really emits a
+		// generic plan whose generation parameter stays opaque as $3.
+		if _, err = tx.Exec(ctx, `PREPARE stage1_gen(text, text, text, int, jsonb) AS `+query); err != nil {
+			t.Fatalf("PREPARE Stage 1 generic: %v\n%s", err, query)
+		}
+		defer func() { _, _ = tx.Exec(context.Background(), `DEALLOCATE stage1_gen`) }()
 		if _, err = tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_generic_plan`); err != nil {
 			t.Fatal(err)
 		}
+		literals := make([]string, len(args))
+		for i, arg := range args {
+			literals[i] = purgeCoverageSQLLiteral(t, arg)
+		}
+		explained = "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE stage1_gen(" + strings.Join(literals, ", ") + ")"
+		explainArgs = nil
 	}
 	var raw []byte
-	if err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+query, args...).Scan(&raw); err != nil {
-		t.Fatalf("EXPLAIN Stage 1 generic=%t: %v\n%s", generic, err, query)
+	if err = tx.QueryRow(ctx, explained, explainArgs...).Scan(&raw); err != nil {
+		t.Fatalf("EXPLAIN Stage 1 generic=%t: %v\n%s", generic, err, explained)
 	}
 	name := "custom"
 	if generic {
 		name = "generic"
 	}
-	t.Run(name, func(t *testing.T) { assertGenerationCoveragePlan(t, raw, limit) })
+	t.Run(name, func(t *testing.T) { assertGenerationCoveragePlan(t, raw, limit, generic) })
 }
 
 // Stage 1 must seek projection_coverage_by_generation_plugin on the retired
