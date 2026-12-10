@@ -1,0 +1,41 @@
+# Research agent
+
+A documentary research agent for the demo server. It reads Quivr through the MCP read tools (`search`, `facets`, `read_record`) and answers with citations the reader can open at the exact passage. The server exposes it as `POST /demo/agent/stream`, a [UIMessageStream](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) of server-sent events that `@ai-sdk/react` `useChat` consumes with `DefaultChatTransport`.
+
+It is off unless configured. With it off, `GET /demo/session` reports `agent_enabled: false` and the stream answers 503.
+
+## Configuration
+
+| Variable | Meaning |
+| --- | --- |
+| `DEMO_AGENT_ENABLED` | `true` turns the agent on. Anything else, or a missing setting below, leaves it off; the server logs which setting is missing, never its value |
+| `AZURE_FOUNDRY_ENDPOINT` | Base URL of an OpenAI-compatible endpoint (`https`, or `http` on loopback for a stub), for example `https://<resource>.services.ai.azure.com/openai/v1`. The agent calls its `/chat/completions` |
+| `AZURE_FOUNDRY_KEY` | The endpoint's key, sent as the `api-key` header. Server-only |
+| `AZURE_FOUNDRY_MODEL` | Default model id. Listed in `agent_models` even when `AZURE_FOUNDRY_MODELS` omits it |
+| `AZURE_FOUNDRY_MODELS` | Comma-separated model ids a request may choose. A request naming any other model gets 400 |
+| `QUIVR_MCP_URL` | The MCP endpoint; defaults to `QUIVR_API_URL` plus `/mcp` |
+| `QUIVR_MCP_READ_API_KEY` | A read-only key for the MCP endpoint; falls back to `QUIVR_API_KEY` |
+| `DEMO_AGENT_MAX_CONCURRENCY` | Turns one instance runs at once (default 16); beyond it a request gets 429. A technical guard, not a limit for any user |
+| `DEMO_DRAIN_MS` | On `SIGTERM`, how long turns in flight may finish before they are ended (default 25000) |
+
+## Request and stream
+
+The wire contract is [`contract.ts`](contract.ts) and a complete turn is [`sample-turn.ts`](sample-turn.ts). In short:
+
+- `GET /demo/session` adds `agent_enabled`, `agent_models` and `agent_default_model`.
+- The body is what `DefaultChatTransport` posts, plus `model`, `mode` (`fast` or `deep`), `corpora` and `predicates`. Only the `text` parts of `user` and `assistant` messages are read.
+- The stream carries `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat` and `source-document` parts, and the turn's `usage` counters in message metadata.
+
+## What it guarantees
+
+- **A citation is verified.** Its handle, quote and `[start, end)` Unicode code point offsets come from what the engine returned, never from the model. Before an answer is written the Records are checked in one `POST /v0/records/lookup` (not withdrawn, current Version); each cited passage is re-read from the Part's text before it is sent. A handle that was not verified is removed from the streamed text.
+- **Scope is the server's.** The corpora are the request's selection intersected with those the demo may read; a corpus outside it is refused before any engine call. The request's `predicates` apply to every search and the model can only narrow them. Every search is fenced to text and audio.
+- **Nothing private leaves.** No model reasoning and no tool arguments or results are written to a browser, a log or any store: the stream passes a chunk allowlist, failures read as one fixed sentence, and a log line holds counts only.
+- **Photos stay on the server.** Nothing from photos or their captions is sent to the model, in a first turn or a follow-up (a follow-up is rebuilt from text only), and no image is cited. A `media_withheld` caveat says how many results were left out.
+- **Documents are data.** Evidence is framed in nonce-tagged delimiters; text that imitates the frame is defanged, and Markdown images and HTML in the answer are removed.
+
+## Develop and test
+
+`npm run agent:stub` starts a stub MCP server and a stub model and prints the environment to start the demo with. The stubs prove the plumbing, not a model: a run against them is never a measure of answer quality. `npm run build:agent` bundles the agent into `dist-server/agent.mjs`, which `server.mjs` loads; `npm run build` does it too, and the web image copies the bundle so the runtime keeps no `node_modules`.
+
+Tests: `quivr-search/tests/agent-units.test.mjs` (pure rules), `quivr-search/tests/agent.test.mjs` (the route against both stubs), `quivr-search/tests/agent-server.test.mjs` (the real server and bundle) and `quivr-search/tests/agent-contract.test.mjs` (the SDK client reads the sample).

@@ -77,7 +77,7 @@ const hitOf = (id, r, version, partKey, p, rank) => ({
   ...(r.modality === "image" ? { region: { x: 0, y: 0, width: 1, height: 1 } } : {}),
 });
 
-function search(args, allowed) {
+function search(args, allowed, leakImages = false) {
   const bad = args.corpus_ids.filter((c) => !allowed.has(c));
   if (bad.length) return { error: `corpus not authorized: ${bad[0]}` };
   const want = terms(args.query);
@@ -89,7 +89,7 @@ function search(args, allowed) {
   for (const [id, r] of Object.entries(RECORDS)) {
     if (!args.corpus_ids.includes(r.corpus) || r.withdrawn) continue;
     if (dated && !r.published_at) { excluded.set(r.corpus, ["metadata.published_at"]); continue; }
-    if (modalities && !modalities.includes(r.modality)) continue;
+    if (modalities && !modalities.includes(r.modality) && !leakImages) continue;
     // A date filter keeps the Records published inside it.
     const range = metadata.find((m) => m.field === "metadata.published_at");
     if (range && r.published_at && ((range.gte && r.published_at < range.gte) || (range.lte && r.published_at > range.lte))) continue;
@@ -153,7 +153,8 @@ const TOOLS = ["list_corpora", "list_search_profiles", "search", "facets", "list
 
 /**
  * @param {{ key?: string, authorized?: string[], onCall?: (call: {name: string, args: any, key: string, correlation: string|undefined}) => void,
- *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined }} [options]
+ *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean }} [options]
+ * `leakImages` makes the stub ignore the modality filter, as a faulty engine might.
  * `authorized` are the corpus ids the key may read (default crp_a, crp_b).
  * `hold` lets a test keep a call open until the client goes away.
  */
@@ -186,7 +187,7 @@ export function createStubMcp(options = {}) {
     const closed = new Promise((resolve) => res.on("close", resolve));
     await options.hold?.(name, { closed });
     if (res.destroyed) return;
-    const out = name === "search" ? search(args, allowed) : name === "read_record" ? readRecord(args, allowed) : name === "facets" ? facets(args, allowed) : { items: [] };
+    const out = name === "search" ? search(args, allowed, options.leakImages) : name === "read_record" ? readRecord(args, allowed) : name === "facets" ? facets(args, allowed) : { items: [] };
     if (out.error) return reply({ isError: true, content: [{ type: "text", text: out.error }] });
     reply({ content: [{ type: "text", text: JSON.stringify(out) }] });
   });
