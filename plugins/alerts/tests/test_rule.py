@@ -3,17 +3,24 @@
 Run: python3 -m unittest discover -s tests
 """
 import itertools
+import logging
+import os
 import random
+import threading
 import re
 import time
 import unicodedata
 import unittest
 from collections import defaultdict
 from pathlib import Path
+from unittest.mock import patch
 
+from quivr_plugin import record_field, system_one
 from quivr_plugin.testing import expected_decisions, invoke_subscription_fixture
 
-from alerts import text
+from alerts import keywords, rule, text
+from alerts.http_classifier import HTTPClassifier
+from alerts.jev import Jev
 from alerts.keywords import Article, evaluate
 from alerts.rule import plugin
 from support import decide, decision, reply
@@ -150,6 +157,216 @@ class Folding(unittest.TestCase):
         current_seconds = time.perf_counter() - started
         self.assertEqual(after, before)
         print(f"\nkeyword phrases {len(terms)} terms x {repetitions} articles: before {legacy_seconds:.6f}s, after {current_seconds:.6f}s")
+        self.assertLess(current_seconds, legacy_seconds)
+
+
+class EagerArticle:
+    """The article as first written: every Part indexed and every field read on each use, kept as the reference."""
+
+    def __init__(self, record, configuration):
+        roles = set(configuration.get("text_roles") or keywords.DEFAULT_TEXT_ROLES)
+        self.record = record
+        self.parts = [(p["key"], text.WordIndex(p["text"])) for p in record.get("parts", []) if p["role"] in roles]
+        self.fields = {**keywords.BUILT_IN_FIELDS, **configuration.get("fields", {})}
+
+    def value(self, name):
+        pointer = name if name.startswith("/") else self.fields.get(name)
+        return None if pointer is None else record_field(self.record, pointer)
+
+
+class CountingWordIndex(text.WordIndex):
+    __slots__ = ()
+    built = 0
+
+    def __init__(self, value):
+        type(self).built += 1
+        super().__init__(value)
+
+
+class FixedClassifier:
+    """A described.Classifier scoring every description the same, without a network."""
+
+    name = "Fixed"
+    model = "fixed-1"
+
+    def __init__(self, score=0.9):
+        self.score = score
+        self.calls = 0
+
+    def judge(self, state, descriptions):
+        self.calls += 1
+        return {description: self.score for description in descriptions}
+
+
+class LazyArticle(unittest.TestCase):
+    """Word indexes are built only for keyword terms; field values are read once per article."""
+
+    def setUp(self):
+        CountingWordIndex.built = 0
+        index = patch.object(keywords, "WordIndex", CountingWordIndex)
+        index.start()
+        self.addCleanup(index.stop)
+        previous = rule.classifier
+        self.judge = FixedClassifier()
+        rule.classifier = lambda: self.judge
+        self.addCleanup(setattr, rule, "classifier", previous)
+
+    def test_a_described_only_batch_builds_no_word_index(self):
+        evaluations = [({"kind": "described", "description": f"alert {i}"}, {}) for i in range(5)]
+        evaluations.append(({"kind": "described", "description": "elsewhere", "sources": ["blogs"]}, {}))
+        answer = reply(evaluations)
+        self.assertEqual(answer.status, 200, answer.body)
+        self.assertEqual([d["decision"] for d in answer.body["decisions"]], ["match"] * 5 + ["no_match"])
+        self.assertEqual(self.judge.calls, 1)
+        self.assertEqual(CountingWordIndex.built, 0)
+
+    def test_not_ready_and_field_only_batches_build_no_word_index(self):
+        answer = reply([({"kind": "described", "description": "strike", "meaning_check": "classifier"}, {}),
+                        ({"kind": "keywords", "match": {"field": "source", "equals": "wire"}}, {})], enriched=False)
+        self.assertEqual([d["decision"] for d in answer.body["decisions"]], ["not_ready", "match"])
+        self.assertEqual(CountingWordIndex.built, 0)
+
+    def test_keyword_terms_index_each_searched_part_once_per_batch(self):
+        evaluations = [({"kind": "keywords", "match": T("grève")}, {}), ({"kind": "keywords", "match": T("Boeing")}, {}),
+                       ({"kind": "keywords_or_meaning", "match": T("Airbus"), "description": "strike", "meaning_check": "classifier"}, {}),
+                       ({"kind": "described", "description": "strike", "meaning_check": "classifier"}, {})]
+        answer = reply(evaluations)
+        self.assertEqual([d["decision"] for d in answer.body["decisions"]], ["match", "no_match", "match", "match"])
+        # Title and body are searched; the caption is not.
+        self.assertEqual(CountingWordIndex.built, 2)
+
+    def test_keywords_and_meaning_evidence_is_unchanged(self):
+        answer = reply([({"kind": "keywords_and_meaning", "match": T("grève"), "description": "strike", "meaning_check": "classifier"}, {})])
+        evidence = answer.body["decisions"][0]["evidence"]
+        self.assertEqual(evidence["part_keys"], ["title", "body"])
+        self.assertEqual(evidence["details"]["keywords"]["terms"], [{"term": "grève", "part_keys": ["title", "body"]}])
+
+    def test_keys_never_build_an_index(self):
+        article = Article.prepare({"parts": [{"key": "t", "role": "title", "text": "a"}, {"key": "c", "role": "caption", "text": "b"},
+                                             {"key": "b", "role": "body", "text": "c"}]}, {})
+        self.assertEqual(article.keys, ["t", "b"])
+        self.assertFalse(article.indexed)
+        self.assertIs(article.parts, article.parts)
+        self.assertTrue(article.indexed)
+        self.assertEqual([key for key, _ in article.parts], article.keys)
+
+    def test_outcomes_match_the_eager_reference(self):
+        record = {"parts": [{"key": "title", "role": "title", "text": "Airbus : grève à Toulouse"},
+                            {"key": "body", "role": "body", "text": "L'intersyndicale appelle à la grève. Économie, social."},
+                            {"key": "caption", "role": "caption", "text": "Photo de sport"}],
+                  "source": {"namespace": "wire"}, "provenance": {"producer": "newsdesk", "origin": "client"},
+                  "extensions": {"example.news": {"data": {"author": "Jane Doé", "categories": ["Économie", "Social"], "pages": 3}}}}
+        mapping = {"fields": {"author": "/extensions/example.news/data/author", "category": "/extensions/example.news/data/categories"}}
+        leaves = [T("grève"), T("Airbus"), T("sport"), T("à la grève"), T("absent"), {"field": "source", "equals": "WIRE"},
+                  {"field": "category", "equals": "economie"}, {"field": "author", "equals": "jane doe"},
+                  {"field": "/extensions/example.news/data/pages", "equals": 3}, {"field": "unmapped", "equals": "x"}]
+        trees = list(leaves) + [{"not": leaf} for leaf in leaves]
+        trees += [{group: list(pair)} for group in ("all", "any") for pair in itertools.combinations(leaves, 2)]
+        trees += [{"all": [T("grève"), {"any": [{"field": "category", "equals": "sport"}, {"not": T("sport")}]}]}]
+        # The unmapped field logs a warning on every use, eager or lazy; silence it here.
+        logging.disable(logging.WARNING)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        for configuration in ({}, mapping, {**mapping, "text_roles": ["caption", "body"]}):
+            for tree in trees:
+                with self.subTest(configuration=configuration, tree=tree):
+                    self.assertEqual(evaluate(tree, Article.prepare(record, configuration)), evaluate(tree, EagerArticle(record, configuration)))
+
+    def test_field_values_are_read_once_per_pointer(self):
+        record = {"source": {"namespace": "wire"}, "parts": []}
+        tree = {"any": [{"field": "source", "equals": value} for value in ("a", "b", "c", "wire")]
+                + [{"field": "/source/namespace", "equals": "d"}]}
+        article = Article.prepare(record, {})
+        with patch.object(keywords, "record_field", wraps=record_field) as reads:
+            for _ in range(3):
+                self.assertTrue(evaluate(tree, article).satisfied)
+        self.assertEqual(reads.call_count, 1)
+
+    def test_an_unmapped_field_is_logged_on_every_use(self):
+        article = Article.prepare({"parts": []}, {})
+        with self.assertLogs("alerts.keywords", "WARNING") as logs:
+            for _ in range(3):
+                self.assertIsNone(article.value("author"))
+        self.assertEqual(len(logs.records), 3)
+
+
+class JevClient(unittest.TestCase):
+    """The default classifier reuses one Jev client until its environment changes."""
+
+    def setUp(self):
+        saved = (rule._http_classifier_config, rule._http_classifier, rule._jev_config, rule._jev)
+        self.addCleanup(self.restore, saved)
+
+    @staticmethod
+    def restore(saved):
+        rule._http_classifier_config, rule._http_classifier, rule._jev_config, rule._jev = saved
+
+    @staticmethod
+    def configured(**env):
+        return patch.dict(os.environ, {"TYPESAFE_API_KEY": "", "TYPESAFE_API_URL": "", "ALERTS_CLASSIFY_URL": "", **env})
+
+    def test_one_client_per_environment(self):
+        with self.configured(TYPESAFE_API_KEY="first"):
+            client = rule.default_classifier()
+            self.assertIsInstance(client, Jev)
+            self.assertIs(rule.default_classifier(), client)
+        with self.configured(TYPESAFE_API_KEY="second"):
+            second = rule.default_classifier()
+            self.assertIsNot(second, client)
+            self.assertEqual(second._client.key, "second")
+        with self.configured(TYPESAFE_API_KEY="second", TYPESAFE_API_URL="http://127.0.0.1:9/v1/systemone"):
+            moved = rule.default_classifier()
+            self.assertIsNot(moved, second)
+            self.assertEqual(moved._client.url.port, 9)
+        with self.configured():
+            self.assertIsNone(rule.default_classifier())
+        with patch.dict(os.environ, {"TYPESAFE_API_KEY": "first"}):
+            os.environ.pop("TYPESAFE_API_URL", None)
+            os.environ.pop("ALERTS_CLASSIFY_URL", None)
+            self.assertEqual(rule.default_classifier()._client.url.geturl(), system_one.URL)
+        with self.configured(TYPESAFE_API_KEY="first", ALERTS_CLASSIFY_URL="http://127.0.0.1:9/v1/classify"):
+            self.assertIsInstance(rule.default_classifier(), HTTPClassifier)
+
+    def test_concurrent_requests_share_one_client(self):
+        with self.configured(TYPESAFE_API_KEY="shared"):
+            barrier = threading.Barrier(16)
+            seen = []
+
+            def resolve():
+                barrier.wait()
+                seen.append(rule.default_classifier())
+
+            threads = [threading.Thread(target=resolve) for _ in range(16)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(len(seen), 16)
+        self.assertEqual({id(client) for client in seen}, {id(seen[0])})
+
+    def test_lazy_article_and_pooled_client_before_after_benchmark(self):
+        # A long article, a meaning-only batch and a filter-heavy keyword batch, as one subscription sees them.
+        body = " ".join("Grève à l'usine d'Airbus, les salariés appellent à la grève jeudi." for _ in range(400))
+        record = {"parts": [{"key": "title", "role": "title", "text": "Grève chez un constructeur"},
+                            {"key": "body", "role": "body", "text": body}],
+                  "source": {"namespace": "wire"}, "provenance": {"producer": "newsdesk", "origin": "client"}}
+        filters = {"any": [{"field": name, "equals": f"v{i}"} for i in range(8) for name in ("source", "producer", "origin")]}
+        repetitions = 60
+
+        with self.configured(TYPESAFE_API_KEY="bench"):
+            started = time.perf_counter()
+            for _ in range(repetitions):
+                eager = EagerArticle(record, {})
+                before = (evaluate(filters, eager), [Jev.from_environment() for _ in range(4)][-1]._client.key)
+            legacy_seconds = time.perf_counter() - started
+            started = time.perf_counter()
+            for _ in range(repetitions):
+                article = Article.prepare(record, {})
+                after = (evaluate(filters, article), [rule.default_classifier() for _ in range(4)][-1]._client.key)
+            current_seconds = time.perf_counter() - started
+        self.assertEqual(after, before)
+        self.assertFalse(article.indexed)
+        print(f"\nmeaning-only article + {len(filters['any'])} field filters x {repetitions} articles: "
+              f"before {legacy_seconds:.6f}s, after {current_seconds:.6f}s ({legacy_seconds / current_seconds:.1f}x)")
         self.assertLess(current_seconds, legacy_seconds)
 
 

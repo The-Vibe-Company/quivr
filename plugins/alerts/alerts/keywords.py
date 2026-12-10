@@ -36,26 +36,61 @@ BUILT_IN_FIELDS = {
 DEFAULT_TEXT_ROLES = ("title", "body")
 
 
-@dataclass
 class Article:
-    """One Record Version, prepared once per request for every evaluation of the batch."""
+    """One Record Version, prepared once per request for every evaluation of the batch.
 
-    record: dict[str, Any]
-    parts: list[tuple[str, WordIndex]]
-    fields: dict[str, str]
+    The word index of each searched Part is built on first use, so a batch of
+    described or meaning-only evaluations never folds the article's text, and
+    metadata field values are read once per article and name. An Article
+    belongs to one request; concurrent first uses would at worst build the
+    same immutable index twice, never a different one.
+    """
+
+    __slots__ = ("record", "fields", "_texts", "_parts", "_values")
+
+    def __init__(self, record: dict[str, Any], texts: list[tuple[str, str]], fields: dict[str, str]) -> None:
+        self.record = record
+        self.fields = fields
+        self._texts = texts
+        self._parts: list[tuple[str, WordIndex]] | None = None
+        self._values: dict[str, Any] = {}
 
     @classmethod
     def prepare(cls, record: dict[str, Any], configuration: dict[str, Any]) -> "Article":
         roles = set(configuration.get("text_roles") or DEFAULT_TEXT_ROLES)
-        parts = [(p["key"], WordIndex(p["text"])) for p in record.get("parts", []) if p["role"] in roles]
-        return cls(record=record, parts=parts, fields={**BUILT_IN_FIELDS, **configuration.get("fields", {})})
+        texts = [(p["key"], p["text"]) for p in record.get("parts", []) if p["role"] in roles]
+        return cls(record, texts, {**BUILT_IN_FIELDS, **configuration.get("fields", {})})
+
+    @property
+    def keys(self) -> list[str]:
+        """The keys of the searched Parts, in record order, without building their word indexes."""
+        return [key for key, _ in self._texts]
+
+    @property
+    def parts(self) -> list[tuple[str, WordIndex]]:
+        """Each searched Part's key and word index, built on the first keyword term."""
+        parts = self._parts
+        if parts is None:
+            parts = [(key, WordIndex(value)) for key, value in self._texts]
+            self._parts = parts
+        return parts
+
+    @property
+    def indexed(self) -> bool:
+        """Whether the word indexes have been built."""
+        return self._parts is not None
 
     def value(self, name: str) -> Any:
         pointer = name if name.startswith("/") else self.fields.get(name)
         if pointer is None:
+            # Not cached: every evaluation naming an unmapped field still logs it.
             log.warning("field %r is not mapped; map it in the plugin configuration under fields", name)
             return None
-        return record_field(self.record, pointer)
+        values = self._values
+        if pointer in values:
+            return values[pointer]
+        found = values[pointer] = record_field(self.record, pointer)
+        return found
 
 
 @dataclass
