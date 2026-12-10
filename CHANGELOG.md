@@ -1,5 +1,39 @@
 # Changelog
 
+## [2.25.3](https://github.com/The-Vibe-Company/quivr/compare/v2.25.2...v2.25.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **plugins:** make TestEmbedRegionsReturnsSequentialError deterministic under parallel region dispatch ([#4527](https://github.com/The-Vibe-Company/quivr/issues/4527)) ([36855e6](https://github.com/The-Vibe-Company/quivr/commit/36855e6a0f57c4bac1523c4fdc092bf4f2d007f8))
+* **web:** detach shared adminStats AbortSignal, add post-401 epoch guard, and check Bottlenecks 1h window ([#4534](https://github.com/The-Vibe-Company/quivr/issues/4534)) ([eb0d295](https://github.com/The-Vibe-Company/quivr/commit/eb0d2952e3f905d91e82cb22e2f2d8976b840980))
+
+
+### Performance Improvements
+
+* **bff:** bypass Web stream conversion on JSON upstream calls, fast-path Accept-Encoding, and cache compressed GET JSON ([#4524](https://github.com/The-Vibe-Company/quivr/issues/4524)) ([309ff5a](https://github.com/The-Vibe-Company/quivr/commit/309ff5a222a38878fbf1fcfc2ffb25f005cb5875))
+* **bff:** linearize alert arrival counts, coalesce topicsOf, and remove queue.shift in catalog.mjs ([#4531](https://github.com/The-Vibe-Company/quivr/issues/4531)) ([23b4775](https://github.com/The-Vibe-Company/quivr/commit/23b4775e164b9d282d85cc459e30002cc816b98d))
+* **bff:** parallelize multi-corpus page hydration, cache merged topics, and hoist SSE serialization in views.mjs ([#4535](https://github.com/The-Vibe-Company/quivr/issues/4535)) ([300ce8f](https://github.com/The-Vibe-Company/quivr/commit/300ce8fd98a5ebc5838be903cc83affd79d58067))
+* **ci:** parallelize Go plugin module downloads, tests, and certification in plugin_sdk_go.sh ([#4518](https://github.com/The-Vibe-Company/quivr/issues/4518)) ([a421a9a](https://github.com/The-Vibe-Company/quivr/commit/a421a9a84759a2319e4ade4b8a823c10cc4c6c7a))
+* **ci:** parallelize multi-module Go prefetch and verification in ([3ebfd14](https://github.com/The-Vibe-Company/quivr/commit/3ebfd14192367293d7c9bebd42b36315951df1a6))
+* **ci:** parallelize multi-module Go prefetch and verification in prepare_release_go.sh ([#4532](https://github.com/The-Vibe-Company/quivr/issues/4532)) ([3ebfd14](https://github.com/The-Vibe-Company/quivr/commit/3ebfd14192367293d7c9bebd42b36315951df1a6))
+* **ci:** reuse cached quivr binary, batch editable installs, and parallelize plugin checks in plugin_sdk.sh ([#4522](https://github.com/The-Vibe-Company/quivr/issues/4522)) ([a89775a](https://github.com/The-Vibe-Company/quivr/commit/a89775a1f1fa10425761d7466d6870ee7ce852e9))
+* **content:** eliminate full-manifest JSON round trips in ProjectionText, ItemText, and ProjectionMetadata ([#4511](https://github.com/The-Vibe-Company/quivr/issues/4511)) ([cefb8dd](https://github.com/The-Vibe-Company/quivr/commit/cefb8dd79e57d1f4b39d0ed9156ef58724cbbc30))
+* **modal:** replace deepcopy KV prefix expansion with stride-0 views and pinned async H2D transfers in reranker ([#4512](https://github.com/The-Vibe-Company/quivr/issues/4512)) ([d41802c](https://github.com/The-Vibe-Company/quivr/commit/d41802cb30fbc313e6217378f2af0effbb074b8a))
+* **monitoring:** cancel sibling preview goroutines on first evaluator error and bound worker pool ([#4509](https://github.com/The-Vibe-Company/quivr/issues/4509)) ([ca21b79](https://github.com/The-Vibe-Company/quivr/commit/ca21b799fdfb3c0c58d779a01124de73b7492c85))
+* **monitoring:** overlap article loading with ClaimRelated and hash QueryVectors without float JSON formatting ([#4523](https://github.com/The-Vibe-Company/quivr/issues/4523)) ([c399c7a](https://github.com/The-Vibe-Company/quivr/commit/c399c7af389b1cfedf691b0fea3b563e7170ee99))
+* **plugins:** defer described alert state construction past Stage-1 vector gate and linearize text budgeting ([#4525](https://github.com/The-Vibe-Company/quivr/issues/4525)) ([5703ea7](https://github.com/The-Vibe-Company/quivr/commit/5703ea792e850cb0194cb3317095a197ce58a7c8))
+* **plugins:** fast-path ASCII frenchLightStem and fuse non-ASCII folding in newsroom-retrieve ([#4530](https://github.com/The-Vibe-Company/quivr/issues/4530)) ([46ffcdc](https://github.com/The-Vibe-Company/quivr/commit/46ffcdcbf18157f0182dfbfb1f50be2aa5100611))
+* **postgres:** collapse SubscriptionEmbeddings into one snapshot-consistent CTE query ([#4519](https://github.com/The-Vibe-Company/quivr/issues/4519)) ([655a395](https://github.com/The-Vibe-Company/quivr/commit/655a3956f0884043664b5bd679cbe730dc960270))
+* **postgres:** pipeline RecordCount timeout setup and CorpusStats histogram/source reads ([#4540](https://github.com/The-Vibe-Company/quivr/issues/4540)) ([4d19926](https://github.com/The-Vibe-Company/quivr/commit/4d1992616a770c935db04ffd50017dac9a9e8c9d))
+* **sdk-python:** linearize System One request batching from O(N^2) to O(N) ([#4520](https://github.com/The-Vibe-Company/quivr/issues/4520)) ([ca29e36](https://github.com/The-Vibe-Company/quivr/commit/ca29e367425732af8a7fbb2d93783991f4447c66))
+* **weaviate:** cache metadata property names and eliminate json.Marshal in sameMetadata ([#4533](https://github.com/The-Vibe-Company/quivr/issues/4533)) ([6762d58](https://github.com/The-Vibe-Company/quivr/commit/6762d588b25232d27783a1b83a0c5ec1ab719bd5))
+* **weaviate:** overlap catalog legacy-item probe with schema and visibility reads ([#4513](https://github.com/The-Vibe-Company/quivr/issues/4513)) ([5ddce66](https://github.com/The-Vibe-Company/quivr/commit/5ddce6677bf8a341643cd0f12b53aa175f234954))
+* **web:** cache Intl formatters in explore.ts and eliminate pointer-move reflows and O(N) scans in Timeline.tsx ([#4529](https://github.com/The-Vibe-Company/quivr/issues/4529)) ([71df321](https://github.com/The-Vibe-Company/quivr/commit/71df3211890eaadc0dcfd849f755dafb8abfe907))
+* **web:** defer hidden 366-row History table and isolate DayColumns hover ([#4537](https://github.com/The-Vibe-Company/quivr/issues/4537)) ([f3806f1](https://github.com/The-Vibe-Company/quivr/commit/f3806f1dfbfaa21875a41476f01623e273f23adb))
+* **web:** eliminate alert-sort waste on SSE updates in App.tsx with dedicated unread catch counter ([#4528](https://github.com/The-Vibe-Company/quivr/issues/4528)) ([f1f156e](https://github.com/The-Vibe-Company/quivr/commit/f1f156e2662a677b2e04aac394d2adee7ebfc9fb))
+* **web:** skip redundant daily/hourly scans and memoize SideColumn in Feed ([#4536](https://github.com/The-Vibe-Company/quivr/issues/4536)) ([80204c7](https://github.com/The-Vibe-Company/quivr/commit/80204c7e1853667ef3729c9baf6ac548540f02a5))
+
 ## [2.25.2](https://github.com/The-Vibe-Company/quivr/compare/v2.25.1...v2.25.2) (2026-12-10)
 
 
