@@ -5,7 +5,7 @@
 //   4. reports a sanitized `data-step` to the browser;
 //   5. returns the model nothing but nonce-framed evidence text.
 // The engine's raw result never leaves `execute`: it is not returned, streamed or logged.
-import { tool, type ToolSet } from "ai";
+import { tool, type ModelMessage, type ToolSet } from "ai";
 import { z } from "zod";
 import { codePointLength, passagesOf } from "./codepoints.ts";
 import type { MetadataFilter } from "./contract.ts";
@@ -150,6 +150,165 @@ async function ancestorsOf(turn: Turn, record_id: string, version_id: string, pa
   return found;
 }
 
+/** The arguments of a search, as the tool takes them and as the turn itself makes them. */
+export interface SearchInput {
+  query: string;
+  mode?: "lexical" | "semantic" | "hybrid";
+  corpus_ids?: string[];
+  published_from?: string;
+  published_to?: string;
+  language?: string;
+  limit?: number;
+}
+
+/**
+ * One search of the turn, whoever asks for it: the model through the `search` tool, or the turn itself for the
+ * question as the user wrote it. The scope fence, the search budget, the steps, the egress fence and the ledger are
+ * the same for both: there is one way to put evidence in front of the model.
+ */
+export async function runSearch(turn: Turn, input: SearchInput): Promise<ModelText> {
+  const { scope } = turn.options;
+  const scopeSet = new Set(scope);
+  const id = turn.stepId();
+  const corpora = input.corpus_ids ? [...new Set(input.corpus_ids)] : scope;
+  const asked: MetadataFilter[] = [];
+  const from = input.published_from ? dateBound(input.published_from, false) : undefined;
+  const to = input.published_to ? dateBound(input.published_to, true) : undefined;
+  if ((input.published_from && !from) || (input.published_to && !to))
+    return refuse("Dates invalides : utilise AAAA-MM-JJ.");
+  if (from || to) asked.push({ field: "metadata.published_at", ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) });
+  if (input.language) asked.push({ field: "metadata.language", any_of: [input.language] });
+  const predicates = mergePredicates(turn.options.predicates, asked);
+  const base = { kind: "search" as const, query: input.query, mode: input.mode ?? ("hybrid" as const), corpora, filters: filterLabels(predicates) };
+  turn.phase("search");
+  if (!corpora.every((c) => scopeSet.has(c))) {
+    turn.step(id, { ...base, corpora: corpora.filter((c) => scopeSet.has(c)), status: "error", message: STEP_ERRORS.outOfScope });
+    return scopeRefusal(turn, scope);
+  }
+  if (turn.counts.search >= turn.budget.search) {
+    turn.budgetExhausted = true;
+    turn.step(id, { ...base, status: "error", message: STEP_ERRORS.budget });
+    return refuse("Budget de recherches atteint : arrête-toi.");
+  }
+  turn.counts.search++;
+  turn.step(id, { ...base, status: "running" });
+  const started = turn.options.now();
+  let result: Json;
+  try {
+    result = await turn.options.mcp.call(
+      "search",
+      {
+        query: input.query,
+        corpus_ids: corpora,
+        mode: base.mode,
+        limit: Math.min(input.limit ?? turn.budget.searchLimit, turn.budget.searchLimit),
+        filter: { modalities: [...turn.options.modalities], ...(predicates.length ? { metadata: predicates } : {}) },
+      },
+      turn.options.signal,
+    );
+  } catch (error) {
+    if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
+    turn.step(id, { ...base, status: "error", message: STEP_ERRORS.failed });
+    return refuse("La recherche a échoué ; tu peux réessayer autrement.");
+  }
+  const kept: Evidence[] = [];
+  let withheld = 0;
+  // Records the ledger takes from a hit once its corpus is known and inside the scope.
+  const take = (hit: Json, corpus_id: string): void => {
+    const excerpt = asObject(hit.excerpt) as Json;
+    const text = asString(excerpt.text) as string;
+    const start = asInt(excerpt.start) as number;
+    const record_id = asString(hit.record_id) as string;
+    const version_id = asString(hit.version_id) as string;
+    const part_key = asString(hit.part_key) as string;
+    if (!scopeSet.has(corpus_id)) return;
+    const meta = modelMetadata(hit.common_metadata);
+    const modality = asString(hit.modality) === "audio" ? ("audio" as const) : ("text" as const);
+    const title = asString(hit.title) ?? "Document sans titre";
+    const published_at = meta.published_at;
+    const accepted_at = asString(hit.accepted_at);
+    const source = meta.source ?? asString(asObject(hit.source)?.namespace);
+    turn.seen.set(record_id, { corpus_id, title, modality, ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}) });
+    for (const p of passagesOf(text, start, PASSAGE_CODE_POINTS)) {
+      kept.push(
+        turn.ledger.add({
+          record_id, version_id, corpus_id, part_key, start: p.start, end: p.end, quote: p.text, title, modality,
+          ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}),
+    // No timing yet: a passage cut from a hit is timed from the canonical transcript when it is cited.
+          ...(hit.low_confidence === true ? { low_confidence: true } : {}),
+        }),
+      );
+    }
+  };
+  const unplaced: Json[] = [];
+  for (const raw of asArray(result.items)) {
+    const hit = asObject(raw);
+    if (!hit) continue;
+    // The egress fence first (photos and what comes from them), then the turn's own scope:
+    // an audio hit in a text-only turn is simply out of scope, and is not withheld media.
+    if (!admitHit(hit)) {
+      withheld++;
+      continue;
+    }
+    if (!admitHit(hit, turn.options.modalities)) continue;
+    const excerpt = asObject(hit.excerpt);
+    const text = asString(excerpt?.text);
+    const start = asInt(excerpt?.start);
+    const end = asInt(excerpt?.end);
+    // A hit whose range does not match its text cannot be cited exactly.
+    if (!text || start === undefined || end === undefined || codePointLength(text) !== end - start) {
+      turn.unverified++;
+      continue;
+    }
+    if (!asString(hit.record_id) || !asString(hit.version_id) || !asString(hit.part_key)) continue;
+    // The hit names its corpus, or the search covered one corpus only; otherwise the engine's lookup places it.
+    const corpus_id = asString(asObject(hit.source)?.corpus_id) ?? (corpora.length === 1 ? corpora[0] : undefined);
+    if (corpus_id) take(hit, corpus_id);
+    else unplaced.push(hit);
+  }
+  if (unplaced.length) {
+    const placed = await corporaOf(unplaced.map((h) => ({ record_id: h.record_id as string, version_id: h.version_id as string })), turn.options.lookup, turn.options.signal);
+    for (const hit of unplaced) {
+      const corpus_id = placed.get(hit.record_id as string);
+      // A hit that cannot be placed is left out: the corpus fence fails closed.
+      if (corpus_id) take(hit, corpus_id);
+      else turn.unverified++;
+    }
+  }
+  if (withheld) {
+    turn.withheld += withheld;
+    turn.caveat("media_withheld", { count: turn.withheld });
+  }
+  if (turn.unverified) turn.caveat("unverified_dropped", { count: turn.unverified });
+  const notes = signals(turn, result);
+  turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
+  return framed(turn, kept, notes, "Aucun passage trouvé.");
+}
+
+/** The longest query the `search` tool takes; the user's question is clipped to it, never reworded. */
+const QUERY_CODE_POINTS = 500;
+
+/**
+ * The first search of a turn is the user's own question, as written, over the whole scope. A model's first query is
+ * a rewrite of it, often with a language or a date range nobody asked for, and a filter or a rewrite can only lose
+ * passages the question itself would have found. So the turn runs it once, before the model is asked anything, and
+ * the model starts from its result: nothing is added to the request's predicates, modalities or corpora, the search
+ * spends one of the mode's searches like any other, and what it finds is verified like the rest.
+ *
+ * Returns the exchange as the model's own history (a `search` call and its framed evidence), or nothing when the
+ * turn has no search to spend.
+ */
+export async function searchQuestion(turn: Turn, question: string): Promise<ModelMessage[]> {
+  if (turn.budget.search < 1 || !question) return [];
+  const query = Array.from(question).slice(0, QUERY_CODE_POINTS).join("");
+  const { text } = await runSearch(turn, { query, mode: "hybrid" });
+  const toolCallId = "initial_search";
+  return [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "search", input: { query } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "search", output: { type: "text", value: text } }] },
+  ];
+}
+
 export function buildTools(turn: Turn): ToolSet {
   const { scope } = turn.options;
   const scopeSet = new Set(scope);
@@ -157,7 +316,7 @@ export function buildTools(turn: Turn): ToolSet {
   const search = tool({
     description:
       "Cherche des passages dans les corpus. Renvoie des passages numérotés [n] avec leur provenance. " +
-      "Filtres facultatifs : published_from / published_to (AAAA-MM-JJ), language (ex. fr). Sans corpus_ids, la recherche porte sur tout le périmètre.",
+      "Filtres facultatifs : published_from / published_to (AAAA-MM-JJ), language (ex. fr) ; à n’utiliser que si la question les demande explicitement, car un filtre écarte des passages. Sans corpus_ids, la recherche porte sur tout le périmètre.",
     inputSchema: z.object({
       query: z.string().min(1).max(500),
       mode: z.enum(["lexical", "semantic", "hybrid"]).optional(),
@@ -167,122 +326,7 @@ export function buildTools(turn: Turn): ToolSet {
       language: z.string().min(2).max(12).optional(),
       limit: z.number().int().min(1).max(20).optional(),
     }),
-    async execute(input): Promise<ModelText> {
-      const id = turn.stepId();
-      const corpora = input.corpus_ids ? [...new Set(input.corpus_ids)] : scope;
-      const asked: MetadataFilter[] = [];
-      const from = input.published_from ? dateBound(input.published_from, false) : undefined;
-      const to = input.published_to ? dateBound(input.published_to, true) : undefined;
-      if ((input.published_from && !from) || (input.published_to && !to))
-        return refuse("Dates invalides : utilise AAAA-MM-JJ.");
-      if (from || to) asked.push({ field: "metadata.published_at", ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) });
-      if (input.language) asked.push({ field: "metadata.language", any_of: [input.language] });
-      const predicates = mergePredicates(turn.options.predicates, asked);
-      const base = { kind: "search" as const, query: input.query, mode: input.mode ?? ("hybrid" as const), corpora, filters: filterLabels(predicates) };
-      turn.phase("search");
-      if (!corpora.every((c) => scopeSet.has(c))) {
-        turn.step(id, { ...base, corpora: corpora.filter((c) => scopeSet.has(c)), status: "error", message: STEP_ERRORS.outOfScope });
-        return scopeRefusal(turn, scope);
-      }
-      if (turn.counts.search >= turn.budget.search) {
-        turn.budgetExhausted = true;
-        turn.step(id, { ...base, status: "error", message: STEP_ERRORS.budget });
-        return refuse("Budget de recherches atteint : arrête-toi.");
-      }
-      turn.counts.search++;
-      turn.step(id, { ...base, status: "running" });
-      const started = turn.options.now();
-      let result: Json;
-      try {
-        result = await turn.options.mcp.call(
-          "search",
-          {
-            query: input.query,
-            corpus_ids: corpora,
-            mode: base.mode,
-            limit: Math.min(input.limit ?? turn.budget.searchLimit, turn.budget.searchLimit),
-            filter: { modalities: [...turn.options.modalities], ...(predicates.length ? { metadata: predicates } : {}) },
-          },
-          turn.options.signal,
-        );
-      } catch (error) {
-        if (turn.options.signal.aborted || !(error instanceof McpToolError)) throw error;
-        turn.step(id, { ...base, status: "error", message: STEP_ERRORS.failed });
-        return refuse("La recherche a échoué ; tu peux réessayer autrement.");
-      }
-      const kept: Evidence[] = [];
-      let withheld = 0;
-      // Records the ledger takes from a hit once its corpus is known and inside the scope.
-      const take = (hit: Json, corpus_id: string): void => {
-        const excerpt = asObject(hit.excerpt) as Json;
-        const text = asString(excerpt.text) as string;
-        const start = asInt(excerpt.start) as number;
-        const record_id = asString(hit.record_id) as string;
-        const version_id = asString(hit.version_id) as string;
-        const part_key = asString(hit.part_key) as string;
-        if (!scopeSet.has(corpus_id)) return;
-        const meta = modelMetadata(hit.common_metadata);
-        const modality = asString(hit.modality) === "audio" ? ("audio" as const) : ("text" as const);
-        const title = asString(hit.title) ?? "Document sans titre";
-        const published_at = meta.published_at;
-        const accepted_at = asString(hit.accepted_at);
-        const source = meta.source ?? asString(asObject(hit.source)?.namespace);
-        turn.seen.set(record_id, { corpus_id, title, modality, ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}) });
-        for (const p of passagesOf(text, start, PASSAGE_CODE_POINTS)) {
-          kept.push(
-            turn.ledger.add({
-              record_id, version_id, corpus_id, part_key, start: p.start, end: p.end, quote: p.text, title, modality,
-              ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}),
-        // No timing yet: a passage cut from a hit is timed from the canonical transcript when it is cited.
-              ...(hit.low_confidence === true ? { low_confidence: true } : {}),
-            }),
-          );
-        }
-      };
-      const unplaced: Json[] = [];
-      for (const raw of asArray(result.items)) {
-        const hit = asObject(raw);
-        if (!hit) continue;
-        // The egress fence first (photos and what comes from them), then the turn's own scope:
-        // an audio hit in a text-only turn is simply out of scope, and is not withheld media.
-        if (!admitHit(hit)) {
-          withheld++;
-          continue;
-        }
-        if (!admitHit(hit, turn.options.modalities)) continue;
-        const excerpt = asObject(hit.excerpt);
-        const text = asString(excerpt?.text);
-        const start = asInt(excerpt?.start);
-        const end = asInt(excerpt?.end);
-        // A hit whose range does not match its text cannot be cited exactly.
-        if (!text || start === undefined || end === undefined || codePointLength(text) !== end - start) {
-          turn.unverified++;
-          continue;
-        }
-        if (!asString(hit.record_id) || !asString(hit.version_id) || !asString(hit.part_key)) continue;
-        // The hit names its corpus, or the search covered one corpus only; otherwise the engine's lookup places it.
-        const corpus_id = asString(asObject(hit.source)?.corpus_id) ?? (corpora.length === 1 ? corpora[0] : undefined);
-        if (corpus_id) take(hit, corpus_id);
-        else unplaced.push(hit);
-      }
-      if (unplaced.length) {
-        const placed = await corporaOf(unplaced.map((h) => ({ record_id: h.record_id as string, version_id: h.version_id as string })), turn.options.lookup, turn.options.signal);
-        for (const hit of unplaced) {
-          const corpus_id = placed.get(hit.record_id as string);
-          // A hit that cannot be placed is left out: the corpus fence fails closed.
-          if (corpus_id) take(hit, corpus_id);
-          else turn.unverified++;
-        }
-      }
-      if (withheld) {
-        turn.withheld += withheld;
-        turn.caveat("media_withheld", { count: turn.withheld });
-      }
-      if (turn.unverified) turn.caveat("unverified_dropped", { count: turn.unverified });
-      const notes = signals(turn, result);
-      turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
-      return framed(turn, kept, notes, "Aucun passage trouvé.");
-    },
+    execute: (input) => runSearch(turn, input),
     toModelOutput: ({ output }) => ({ type: "text", value: (output as ModelText).text }),
   });
 

@@ -17,6 +17,7 @@ It is off unless configured. With it off, `GET /demo/session` reports `agent_ena
 | `QUIVR_MCP_URL` | The MCP endpoint; defaults to `QUIVR_API_URL` plus `/mcp` |
 | `QUIVR_MCP_READ_API_KEY` | A read-only key for the MCP endpoint; falls back to `QUIVR_API_KEY` |
 | `DEMO_AGENT_MAX_CONCURRENCY` | Turns one instance runs at once (default 16); beyond it a request gets 429. A technical guard, not a limit for any user |
+| `DEMO_AGENT_INITIAL_SEARCH` | `false` stops a turn from first searching the user's question as written, over the whole scope and with only the request's own restrictions (default on, one of the mode's searches; a follow-up question is never searched this way). Off, the model alone writes every query: use it to compare the two on the same questions |
 | `DEMO_DRAIN_MS` | On `SIGTERM`, how long turns in flight may finish before they are ended (default 25000) |
 
 ## Request and stream

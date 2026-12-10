@@ -25,6 +25,11 @@ export interface AgentConfig {
   mcpKey: string;
   /** Per instance technical guard on simultaneous turns, not a usage limit of any user. */
   maxConcurrent: number;
+  /**
+   * Whether a turn first searches the user's question as written (on by default). Off, the model alone decides what
+   * is searched: the setting exists to compare the two on the same questions, and to go back.
+   */
+  initialSearch: boolean;
 }
 
 type Env = Record<string, string | undefined>;
@@ -49,6 +54,7 @@ export function readAgentConfig(env: Env): AgentConfig {
     mcpUrl: clean(env.QUIVR_MCP_URL) || (core ? `${core}/mcp` : ""),
     mcpKey: clean(env.QUIVR_MCP_READ_API_KEY) || clean(env.QUIVR_API_KEY),
     maxConcurrent: Math.max(1, Number.parseInt(clean(env.DEMO_AGENT_MAX_CONCURRENCY), 10) || 16),
+    initialSearch: clean(env.DEMO_AGENT_INITIAL_SEARCH).toLowerCase() !== "false",
   };
   // `id=api` pairs, e.g. `model-a=responses,model-b=chat`. Only selectable models are read.
   const apis: Record<string, ModelApi> = {};
