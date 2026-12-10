@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"google.golang.org/grpc/codes"
@@ -114,17 +115,24 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 	for _, tc := range []struct {
 		name      string
 		compact   bool
+		photo     bool
 		emptyText bool
 		duplicate bool
 		oversize  bool
+		full      bool
 		wantCalls int
 	}{
 		{name: "complete", compact: true, wantCalls: 1},
 		{name: "duplicate snapshot", compact: true, duplicate: true, wantCalls: 3},
-		{name: "photo without compact display", wantCalls: 1},
-		{name: "empty photo passages without compact display", emptyText: true, wantCalls: 1},
-		{name: "duplicate photo without compact display", duplicate: true, wantCalls: 3},
-		{name: "oversize photo window", oversize: true, wantCalls: 3},
+		{name: "without compact display", wantCalls: 1},
+		{name: "empty passages tie-break without compact display", emptyText: true, wantCalls: 1},
+		{name: "duplicate without compact display", duplicate: true, wantCalls: 3},
+		{name: "oversize without compact display", oversize: true, wantCalls: 3},
+		{name: "full window without compact display", full: true, wantCalls: 3},
+		{name: "photo without compact display", photo: true, wantCalls: 1},
+		{name: "empty photo passages without compact display", photo: true, emptyText: true, wantCalls: 1},
+		{name: "duplicate photo without compact display", photo: true, duplicate: true, wantCalls: 3},
+		{name: "oversize photo window", photo: true, oversize: true, wantCalls: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := New("http://index.invalid")
@@ -154,23 +162,28 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 				calls++
 				sortBy := req.GetSortBy()
 				fields := req.GetProperties().GetNonRefProperties()
-				if (calls != 1 || !tc.compact) && (len(sortBy) != 1 || !slices.Equal(sortBy[0].GetPath(), []string{"segmentId"})) {
-					t.Fatalf("expected segment-ID order: %v", req)
+				if calls != 1 && (len(sortBy) != 1 || !slices.Equal(sortBy[0].GetPath(), []string{"segmentId"})) {
+					t.Fatalf("expected segment-ID order on fallback call %d: %v", calls, req)
 				}
 				if calls == 1 {
-					if (tc.compact && len(sortBy) != 0) || slices.Contains(fields, compactDisplayProperty) != tc.compact ||
-						!slices.Contains(fields, passageText) {
-						t.Fatalf("expected text in the first window: %v", req)
+					if len(sortBy) != 0 || slices.Contains(fields, compactDisplayProperty) != tc.compact ||
+						!slices.Contains(fields, passageText) || !slices.Contains(fields, "versionId") {
+						t.Fatalf("expected unsorted inline passage read in the first window: %v", req)
 					}
 					if tc.oversize {
 						return nil, status.Error(codes.ResourceExhausted, "received message larger than max")
 					}
 					rows := []*pb.SearchResult{best, first}
-					if !tc.compact {
-						rows = []*pb.SearchResult{first, best}
-					}
 					if tc.duplicate {
 						rows = append(rows, best)
+					}
+					if tc.full {
+						rows = make([]*pb.SearchResult, req.GetLimit())
+						rows[0] = best
+						rows[1] = first
+						for i := 2; i < len(rows); i++ {
+							rows[i] = segment(fmt.Sprintf("m-pad-%03d", i), "filler")
+						}
 					}
 					return &pb.SearchReply{Results: rows}, nil
 				}
@@ -188,15 +201,274 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 			}}
 			top := []content.Candidate{{GenerationID: "generation", VersionID: "version"}}
 			q := retrieval.Request{}
-			if !tc.compact {
+			if tc.photo {
 				q.Modalities = []string{"image"}
 			}
 			rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, equal(itemKind, segmentKind),
 				top, itemPassageTerms("harbour inspection", nil), 1, 1, nil, q, nil)
 			if err != nil || exhausted || len(rows) != 1 || rows[0].SegmentID != wantSegment ||
-				rows[0].Text != wantText || (rows[0].CompactDisplay != "") != tc.compact || calls != tc.wantCalls {
+				rows[0].Text != wantText || !rows[0].passageTextRead || (rows[0].CompactDisplay != "") != tc.compact || calls != tc.wantCalls {
 				t.Fatalf("selected %+v after %d calls, exhausted=%t, err=%v", rows, calls, exhausted, err)
 			}
 		})
 	}
+
+	t.Run("photo window above small cap still uses ordered inline read", func(t *testing.T) {
+		store := New("http://index.invalid")
+		store.noteDisplaySchema(collection, false, false)
+		top := make([]content.Candidate, maxInlineSparseVersions+1)
+		results := make([]*pb.SearchResult, len(top))
+		for i := range top {
+			ver := fmt.Sprintf("v-%03d", i)
+			seg := fmt.Sprintf("s-%03d", i)
+			top[i] = content.Candidate{GenerationID: "generation", VersionID: ver}
+			results[i] = &pb.SearchResult{Properties: &pb.PropertiesResult{NonRefProps: &pb.Properties{
+				Fields: map[string]*pb.Value{
+					"segmentId":    {Kind: &pb.Value_TextValue{TextValue: seg}},
+					"versionId":    {Kind: &pb.Value_TextValue{TextValue: ver}},
+					"generationId": {Kind: &pb.Value_TextValue{TextValue: "generation"}},
+					passageText:    {Kind: &pb.Value_TextValue{TextValue: ""}},
+				},
+			}}}
+		}
+		calls := 0
+		store.grpc = denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+			calls++
+			sortBy := req.GetSortBy()
+			fields := req.GetProperties().GetNonRefProperties()
+			if len(sortBy) != 1 || !slices.Equal(sortBy[0].GetPath(), []string{"segmentId"}) ||
+				!slices.Contains(fields, passageText) || slices.Contains(fields, compactDisplayProperty) {
+				t.Fatalf("expected ordered photo inline read: %v", req)
+			}
+			return &pb.SearchReply{Results: results}, nil
+		}}
+		rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, equal(itemKind, segmentKind),
+			top, itemPassageTerms("harbour", nil), len(top), len(top), nil, retrieval.Request{Modalities: []string{"image"}}, nil)
+		if err != nil || exhausted || len(rows) != len(top) || calls != 1 {
+			t.Fatalf("selected %d/%d rows after %d calls, exhausted=%t, err=%v", len(rows), len(top), calls, exhausted, err)
+		}
+		for _, r := range rows {
+			if !r.passageTextRead || !r.hasPassageCopy() {
+				t.Fatalf("expected passage copy on photo row: %+v", r)
+			}
+		}
+	})
+}
+
+func TestLexicalItemSearchAttachesPassageDisplayWithoutCompactSchema(t *testing.T) {
+	const (
+		richText   = "Harbour inspection teams published the full ferry repair schedule for winter crossings."
+		singleText = "Harbour ferry timetable for the northern terminal."
+	)
+	schema := `{"properties":[` +
+		`{"name":"itemKind"},{"name":"recordId"},{"name":"embeddingRevision"},` +
+		`{"name":"passageText"},{"name":"versionId"},{"name":"body"},{"name":"body_folded"}]}`
+
+	mkSegment := func(seg, ver, text string, withText bool) *pb.SearchResult {
+		fields := map[string]*pb.Value{
+			"segmentId":    {Kind: &pb.Value_TextValue{TextValue: seg}},
+			"generationId": {Kind: &pb.Value_TextValue{TextValue: "generation"}},
+			"versionId":    {Kind: &pb.Value_TextValue{TextValue: ver}},
+		}
+		if withText {
+			fields[passageText] = &pb.Value{Kind: &pb.Value_TextValue{TextValue: text}}
+		}
+		return &pb.SearchResult{Properties: &pb.PropertiesResult{NonRefProps: &pb.Properties{Fields: fields}}}
+	}
+	mkItem := func(ver string, score float32) *pb.SearchResult {
+		return &pb.SearchResult{
+			Properties: &pb.PropertiesResult{NonRefProps: &pb.Properties{Fields: map[string]*pb.Value{
+				"generationId": {Kind: &pb.Value_TextValue{TextValue: "generation"}},
+				"versionId":    {Kind: &pb.Value_TextValue{TextValue: ver}},
+			}}},
+			Metadata: &pb.MetadataResult{ScorePresent: true, Score: score},
+		}
+	}
+
+	type wantCandidate struct {
+		segment string
+		version string
+		score   float64
+		text    string
+	}
+
+	for _, tc := range []struct {
+		name             string
+		groupBy          string
+		oversize         bool
+		wantPassageCalls int
+		wantDisplayReads int
+		want             []wantCandidate
+	}{
+		{
+			name:             "grouped inline small window",
+			groupBy:          "record",
+			wantPassageCalls: 1,
+			wantDisplayReads: 0,
+			want: []wantCandidate{
+				{segment: "z-rich", version: "v-multi", score: 4, text: richText},
+				{segment: "s-single", version: "v-single", score: 3, text: singleText},
+				{segment: "a-img", version: "v-img", score: 2, text: ""},
+			},
+		},
+		{
+			name:             "grouped oversize fallback reads display rows",
+			groupBy:          "record",
+			oversize:         true,
+			wantPassageCalls: 4,
+			wantDisplayReads: 1,
+			want: []wantCandidate{
+				{segment: "z-rich", version: "v-multi", score: 4, text: richText},
+				{segment: "s-single", version: "v-single", score: 3, text: singleText},
+				{segment: "a-img", version: "v-img", score: 2, text: ""},
+			},
+		},
+		{
+			name:             "ungrouped reads display rows without compact schema",
+			groupBy:          "",
+			wantPassageCalls: 2,
+			wantDisplayReads: 1,
+			want: []wantCandidate{
+				{segment: "a-footer", version: "v-multi", score: 4, text: "Page 1"},
+				{segment: "z-rich", version: "v-multi", score: 4, text: richText},
+				{segment: "s-single", version: "v-single", score: 3, text: singleText},
+				{segment: "a-img", version: "v-img", score: 2, text: ""},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := New("http://index.invalid")
+			store.Client.Transport = &schemaCountingTransport{schema: schema}
+
+			allPassages := []struct {
+				seg, ver, text string
+			}{
+				// Reverse order within v-multi and v-img to verify passageOrder tie-breaking.
+				{seg: "z-rich", ver: "v-multi", text: richText},
+				{seg: "a-footer", ver: "v-multi", text: "Page 1"},
+				{seg: "s-single", ver: "v-single", text: singleText},
+				{seg: "z-img", ver: "v-img", text: ""},
+				{seg: "a-img", ver: "v-img", text: ""},
+			}
+			// Grouped mode picks one best passage per version; ungrouped includes every returned passage.
+			if tc.groupBy == "" {
+				allPassages = allPassages[:4]
+				allPassages[3] = struct{ seg, ver, text string }{seg: "a-img", ver: "v-img", text: ""}
+			}
+
+			var passageCalls, displayReads atomic.Int32
+			var failedInline atomic.Bool
+			store.grpc = denseSearchClient{search: func(req *pb.SearchRequest) (*pb.SearchReply, error) {
+				fields := req.GetProperties().GetNonRefProperties()
+				if slices.Contains(fields, compactDisplayProperty) || slices.Contains(fields, displayPayload) {
+					return nil, fmt.Errorf("unexpected optional display fields on legacy schema: %v", fields)
+				}
+				if req.GetBm25Search() != nil {
+					return &pb.SearchReply{Results: []*pb.SearchResult{
+						mkItem("v-multi", 4),
+						mkItem("v-single", 3),
+						mkItem("v-img", 2),
+					}}, nil
+				}
+				passageCalls.Add(1)
+				withText := slices.Contains(fields, passageText)
+				hasSegFilter := protoHasFilterProperty(req.GetFilters(), "segmentId")
+				if withText && hasSegFilter && len(req.GetSortBy()) == 0 {
+					displayReads.Add(1)
+				}
+				if tc.oversize && withText && len(req.GetSortBy()) == 0 && !hasSegFilter && failedInline.CompareAndSwap(false, true) {
+					return nil, status.Error(codes.ResourceExhausted, "received message larger than max")
+				}
+				var out []*pb.SearchResult
+				for _, p := range allPassages {
+					if hasSegFilter && !protoFilterMatchesValue(req.GetFilters(), "segmentId", p.seg) {
+						continue
+					}
+					out = append(out, mkSegment(p.seg, p.ver, p.text, withText))
+				}
+				if len(req.GetSortBy()) == 1 && slices.Equal(req.GetSortBy()[0].GetPath(), []string{"segmentId"}) {
+					slices.SortFunc(out, func(a, b *pb.SearchResult) int {
+						sa := a.GetProperties().GetNonRefProps().GetFields()["segmentId"].GetTextValue()
+						sb := b.GetProperties().GetNonRefProps().GetFields()["segmentId"].GetTextValue()
+						if sa < sb {
+							return -1
+						}
+						if sa > sb {
+							return 1
+						}
+						return 0
+					})
+				}
+				return &pb.SearchReply{Results: out}, nil
+			}}
+
+			gen := content.Generation{
+				ID:                    "generation",
+				Collection:            InitialCollection,
+				ItemKeywordsProjected: true,
+				Fields: []corpus.Field{
+					{Name: "body", PartRole: "body", Type: "string", Roles: []string{"search"}, Analyzer: "folded"},
+				},
+			}
+			hits, err := store.Search(t.Context(),
+				[]retrieval.Route{{CorpusID: "corpus", Generation: gen}},
+				corpus.Scope{Organization: "organization", Corpora: []string{"corpus"}},
+				retrieval.Request{Query: "harbour inspection", Mode: "lexical", GroupBy: tc.groupBy, K: 10},
+			)
+			if err != nil {
+				t.Fatalf("lexical search failed: %v", err)
+			}
+			if gotPassage, gotDisplay := int(passageCalls.Load()), int(displayReads.Load()); gotPassage != tc.wantPassageCalls || gotDisplay != tc.wantDisplayReads {
+				t.Fatalf("passage calls = %d (want %d), display reads = %d (want %d)",
+					gotPassage, tc.wantPassageCalls, gotDisplay, tc.wantDisplayReads)
+			}
+			if len(hits) != len(tc.want) {
+				t.Fatalf("got %d hits (%+v), want %d", len(hits), hits, len(tc.want))
+			}
+			for i, w := range tc.want {
+				h := hits[i]
+				d := h.DisplayPayload
+				if h.SegmentID != w.segment || h.VersionID != w.version || h.Score != w.score || h.Text != w.text ||
+					d == nil || !d.Compact || d.VersionID != w.version {
+					t.Fatalf("hit[%d] = %+v (display=%+v), want segment=%s version=%s score=%v text=%q",
+						i, h, d, w.segment, w.version, w.score, w.text)
+				}
+			}
+		})
+	}
+}
+
+func protoHasFilterProperty(f *pb.Filters, prop string) bool {
+	if f == nil {
+		return false
+	}
+	if f.GetTarget().GetProperty() == prop {
+		return true
+	}
+	for _, sub := range f.GetFilters() {
+		if protoHasFilterProperty(sub, prop) {
+			return true
+		}
+	}
+	return false
+}
+
+func protoFilterMatchesValue(f *pb.Filters, prop, value string) bool {
+	if f == nil {
+		return false
+	}
+	if f.GetTarget().GetProperty() == prop {
+		if f.GetOperator() == pb.Filters_OPERATOR_EQUAL && f.GetValueText() == value {
+			return true
+		}
+		if f.GetOperator() == pb.Filters_OPERATOR_CONTAINS_ANY && slices.Contains(f.GetValueTextArray().GetValues(), value) {
+			return true
+		}
+	}
+	for _, sub := range f.GetFilters() {
+		if protoFilterMatchesValue(sub, prop, value) {
+			return true
+		}
+	}
+	return false
 }

@@ -423,7 +423,7 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 		copyDisplayLeads(candidates, rows)
 	}
 	ids := displayIDs(candidates, rows, false)
-	if len(fields) > 0 && len(ids) > 0 {
+	if (len(fields) > 0 || s.grpc != nil) && len(ids) > 0 {
 		if includeLead {
 			ids = append(ids, displayIDs(candidates, rows, true)...)
 		}
@@ -462,19 +462,21 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 	}
 }
 
+const maxInlineSparseVersions = 64
+
 // A complete small window needs neither the server's segment-ID sort nor
 // another request for ambiguous passages. A full or duplicate window must
 // use the canonical sorted scan, whose cutoff affects passage selection.
 func (s *Store) smallSparsePassageWindow(ctx context.Context, collection string, where filter, versions, limit int) ([]itemRow, bool) {
-	const maxInlineVersions = 64
-	if versions > maxInlineVersions || s.grpc == nil {
+	if versions > maxInlineSparseVersions || s.grpc == nil {
 		return nil, false
 	}
 	fields := s.cachedDisplayFields(collection)
-	if !slices.Contains(fields, compactDisplayProperty) {
-		return nil, false
-	}
 	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, limit, true, true, fields...)
+	if err != nil && errors.Is(err, errDisplayUnavailable) && len(fields) > 0 && ctx.Err() == nil {
+		// A replica can lag the optional schema without missing passage text.
+		rows, err = s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, limit, true, true)
+	}
 	if err != nil || len(rows) >= limit {
 		return nil, false
 	}
