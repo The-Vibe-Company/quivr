@@ -37,6 +37,8 @@ WEAVIATE_KEYS = {
     'AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED', 'AUTOSCHEMA_ENABLED',
     'GRPC_PORT', 'DEFAULT_VECTORIZER_MODULE', 'PERSISTENCE_DATA_PATH', 'DEFAULT_QUANTIZATION',
     'ASYNC_INDEXING', 'PERSISTENCE_MEMTABLES_MAX_SIZE_MB', 'RAFT_BOOTSTRAP_TIMEOUT', 'GOMEMLIMIT',
+    'CLUSTER_HOSTNAME', 'CLUSTER_JOIN', 'RAFT_JOIN', 'LIMIT_RESOURCES',
+    'PERSISTENCE_LSM_MAX_SEGMENT_SIZE', 'HNSW_STARTUP_WAIT_FOR_VECTOR_CACHE',
 }
 AUTOSCALER_KEYS = {
     'QUIVR_AUTOSCALER_BACKEND', 'QUIVR_AUTOSCALER_QUEUE', 'QUIVR_AUTOSCALER_MIN', 'QUIVR_AUTOSCALER_MAX',
@@ -83,7 +85,12 @@ def validate(services, resolved=False):
         if not isinstance(environment, dict) or set(environment) - KEYS[name]:
             raise ValueError('unsupported infrastructure setting')
         for key, value in environment.items():
-            pattern = r'[a-zA-Z0-9.:_\[\]-]+' if key == 'QUIVR_ADMIN_LISTEN' else r'[a-zA-Z0-9./_-]+'
+            if key == 'QUIVR_ADMIN_LISTEN':
+                pattern = r'[a-zA-Z0-9.:_\[\]-]+'
+            elif key in ('CLUSTER_JOIN', 'RAFT_JOIN'):
+                pattern = r'[a-zA-Z0-9./_,-]+'
+            else:
+                pattern = r'[a-zA-Z0-9./_-]+'
             if not isinstance(value, str) or not re.fullmatch(pattern, value):
                 raise ValueError('invalid infrastructure value')
             if safe_environment(key, value) == '<invalid>':
@@ -383,6 +390,14 @@ def safe_environment(name, value):
         valid = value == '50051'
     elif name == 'PERSISTENCE_DATA_PATH':
         valid = value == '/var/lib/weaviate'
+    elif name == 'CLUSTER_HOSTNAME':
+        valid = bool(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}', value))
+    elif name in ('CLUSTER_JOIN', 'RAFT_JOIN'):
+        valid = bool(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]*(,[a-zA-Z0-9][a-zA-Z0-9._-]*)*', value))
+    elif name in ('LIMIT_RESOURCES', 'HNSW_STARTUP_WAIT_FOR_VECTOR_CACHE'):
+        valid = value in ('true', 'false')
+    elif name == 'PERSISTENCE_LSM_MAX_SEGMENT_SIZE':
+        valid = bool(re.fullmatch(r'[1-9][0-9]{0,11}(\.[0-9]{1,6})?(kB|MB|GB|TB|KiB|MiB|GiB|TiB)?', value))
     elif name.endswith(('MEMTABLES_MAX_SIZE_MB', 'BOOTSTRAP_TIMEOUT', 'MAX_CONNECTIONS',
                          'MEMORY_MB', 'VOLUME_MB', 'EFFECTIVE_IO_CONCURRENCY',
                          'DOCUMENTS_PER_REPLICA', '_MIN', '_MAX')):
