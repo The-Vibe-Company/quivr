@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import {
   bottleneck,
+  mergePoints,
   pluginRows,
   stepRows,
   type Waiting,
@@ -211,4 +212,118 @@ test("un plugin est en panne, dégradé, rétabli ou au repos selon ses dernièr
     expect(got.state, name).toBe(want);
     expect(got.reason, name).toMatch(reason);
   }
+});
+
+// The fused merge and plugin index are pure rules: one bucket grid, sparse
+// points placed by time, and each plugin's rows grouped once instead of
+// rescanning every series per plugin.
+const span = (from: string, to: string, resolution_seconds = 60) => ({
+  window: "1h" as const,
+  resolution_seconds,
+  from,
+  to,
+});
+const pt = (
+  start: string,
+  count: number,
+  errors: number,
+  p50_ms: number,
+  p95_ms: number,
+): StatsPoint => ({ start, count, errors, p50_ms, p95_ms });
+const zero = (start: string) => pt(start, 0, 0, 0, 0);
+
+test("mergePoints fills one grid and count-weights sparse series together", () => {
+  const window = span("2026-09-30T11:00:00Z", "2026-09-30T11:05:00Z");
+  const series = [
+    {
+      points: [
+        pt("2026-09-30T11:00:00Z", 2, 0, 10, 100),
+        pt("2026-09-30T11:02:00Z", 1, 1, 30, 300),
+      ],
+    },
+    {
+      points: [
+        pt("2026-09-30T11:00:00Z", 1, 2, 40, 400),
+        pt("2026-09-30T11:04:00Z", 3, 1, 5, 50),
+      ],
+    },
+  ];
+
+  expect(mergePoints(window, series)).toEqual([
+    pt("2026-09-30T11:00:00.000Z", 3, 2, 20, 200),
+    zero("2026-09-30T11:01:00.000Z"),
+    pt("2026-09-30T11:02:00.000Z", 1, 1, 30, 300),
+    zero("2026-09-30T11:03:00.000Z"),
+    pt("2026-09-30T11:04:00.000Z", 3, 1, 5, 50),
+  ]);
+  expect(mergePoints(window, [])).toEqual(
+    ["11:00", "11:01", "11:02", "11:03", "11:04"].map((time) =>
+      zero(`2026-09-30T${time}:00.000Z`),
+    ),
+  );
+});
+
+test("mergePoints ignores NaN, before-window and past-end timestamps", () => {
+  const window = span("2026-09-30T11:00:00Z", "2026-09-30T11:04:00Z");
+  const points = [
+    pt("2026-09-30T11:00:00Z", 2, 1, 10, 100),
+    pt("not a date", 100, 100, 1, 1),
+    pt("2026-09-30T10:59:59Z", 100, 100, 1, 1),
+    pt("2026-09-30T11:04:00Z", 100, 100, 1, 1),
+    pt("2026-09-30T11:01:30Z", 1, 0, 20, 200),
+  ];
+
+  expect(mergePoints(window, [{ points }])).toEqual([
+    pt("2026-09-30T11:00:00.000Z", 2, 1, 10, 100),
+    pt("2026-09-30T11:01:00.000Z", 1, 0, 20, 200),
+    zero("2026-09-30T11:02:00.000Z"),
+    zero("2026-09-30T11:03:00.000Z"),
+  ]);
+  expect(
+    mergePoints(span("not a date", "2026-09-30T11:04:00Z"), [{ points }]),
+  ).toEqual([]);
+});
+
+test("pluginRows groups interleaved series once, active plugins first", () => {
+  const window = span("2026-09-30T11:00:00Z", "2026-09-30T11:03:00Z");
+  const call = (plugin_id: string, operation: string, points: StatsPoint[]) => ({
+    plugin_id,
+    plugin_version: "1",
+    operation,
+    summary: {
+      count: points.reduce((n, p) => n + p.count, 0),
+      errors: points.reduce((n, p) => n + p.errors, 0),
+    },
+    points,
+  });
+  const windowItems = [
+    call("a", "op1", [pt("2026-09-30T11:00:00Z", 2, 1, 10, 100)]),
+    call("b", "op2", [pt("2026-09-30T11:00:00Z", 1, 0, 20, 200)]),
+    call("a", "op2", [pt("2026-09-30T11:01:00Z", 3, 0, 30, 300)]),
+    call("b", "op1", [pt("2026-09-30T11:02:00Z", 4, 2, 40, 400)]),
+  ];
+  const rows = pluginRows(
+    [
+      { plugin_id: "a", version: "1", roles: ["ingestion"] },
+      { plugin_id: "c", version: "2", roles: ["retrieval"] },
+    ],
+    { ...window, items: windowItems },
+    null,
+  );
+
+  expect(rows.map((r) => r.plugin_id)).toEqual(["a", "c", "b"]);
+  const a = rows[0];
+  expect(a.count).toBe(5);
+  expect(a.errors).toBe(1);
+  expect(a.operations.map((o) => [o.operation, o.count])).toEqual([
+    ["op2", 3],
+    ["op1", 2],
+  ]);
+  expect(a.spark).toEqual([0.5, 0, null]);
+  const b = rows[2];
+  expect(b.count).toBe(5);
+  expect(b.errors).toBe(2);
+  expect(b.spark).toEqual([0, null, 0.5]);
+  expect(rows[1].count).toBe(0);
+  expect(rows[1].state).toBe("idle");
 });
