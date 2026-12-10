@@ -134,19 +134,25 @@ func distance(metric string) string {
 	return "cosine"
 }
 
+// defaultFlatSearchCutoff is the filtered match count below which a new graph
+// scans the matches instead of walking HNSW, unless the index records one.
+const defaultFlatSearchCutoff = 40000
+
 // vectorConfig declares an HNSW named vector stored as index says; a nil
 // index (a space recorded before index settings) gets the default. "none"
-// also opts out of a quantization the database applies by default.
+// also opts out of a quantization the database applies by default. RQ-4 and
+// RQ-1 graphs are created centered; graphs already created keep their format.
 func vectorConfig(metric string, index *content.VectorIndex, filterStrategy string) map[string]any {
 	config := map[string]any{
-		"distance": distance(metric), "filterStrategy": filterStrategy, "flatSearchCutoff": 40000,
+		"distance": distance(metric), "filterStrategy": filterStrategy, "flatSearchCutoff": defaultFlatSearchCutoff,
 	}
 	if index != nil {
 		applyHNSWQuerySettings(config, index)
+		applyHNSWBuildSettings(config, index)
 	}
 	if bits, limit := rqConfig(index); bits != 0 {
 		rq := map[string]any{"enabled": true, "bits": bits, "rescoreLimit": limit}
-		if bits == 4 {
+		if bits == 4 || bits == 1 {
 			rq["centering"] = true
 		}
 		config["rq"] = rq
@@ -154,6 +160,23 @@ func vectorConfig(metric string, index *content.VectorIndex, filterStrategy stri
 		config["skipDefaultQuantization"] = true
 	}
 	return map[string]any{"vectorizer": map[string]any{"none": nil}, "vectorIndexType": "hnsw", "vectorIndexConfig": config}
+}
+
+// applyHNSWBuildSettings sets the graph build and memory settings an index
+// records. They apply when the graph is created; zero keeps the default.
+func applyHNSWBuildSettings(config map[string]any, index *content.VectorIndex) {
+	if index.MaxConnections > 0 {
+		config["maxConnections"] = index.MaxConnections
+	}
+	if index.EFConstruction > 0 {
+		config["efConstruction"] = index.EFConstruction
+	}
+	if index.FlatSearchCutoff > 0 {
+		config["flatSearchCutoff"] = index.FlatSearchCutoff
+	}
+	if index.VectorCacheMaxObjects > 0 {
+		config["vectorCacheMaxObjects"] = index.VectorCacheMaxObjects
+	}
 }
 
 func rqConfig(index *content.VectorIndex) (bits, limit int) {
@@ -474,7 +497,25 @@ func (s *Store) callLimit(ctx context.Context, method, path string, in, out any,
 	if err != nil {
 		return 0, err
 	}
-	return s.send(ctx, s.Client, method, path, body, out, responseLimit)
+	return s.send(ctx, s.controlPlaneClient(method, path), method, path, body, out, responseLimit)
+}
+
+// controlPlaneTimeout is the least time a schema or tenant change may take.
+// A large multi-node cluster commits such a change through consensus and can
+// exceed the read timeout while it does; a request timeout configured above
+// this is kept as is.
+const controlPlaneTimeout = 30 * time.Second
+
+// controlPlaneClient extends the request timeout of a schema or tenant change
+// to controlPlaneTimeout. Reads and an unbounded timeout stay as configured.
+func (s *Store) controlPlaneClient(method, path string) *http.Client {
+	client := s.Client
+	if method == http.MethodGet || method == http.MethodHead || !strings.HasPrefix(path, "/v1/schema") || client.Timeout <= 0 || client.Timeout >= controlPlaneTimeout {
+		return client
+	}
+	extended := *client
+	extended.Timeout = controlPlaneTimeout
+	return &extended
 }
 
 // writeCall sends a write whose deadline grows with its encoded size.
@@ -698,6 +739,11 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 		property := filterable(name)
 		if collection == InitialCollection && (name == "organization" || name == "corpusId" || name == "generationId") {
 			// Retain these values for canonical hydration and replay checks.
+			property["indexFilterable"] = false
+		}
+		if name == "segmentationId" {
+			// Read back for hydration only; no query filters on it, so a new
+			// collection skips its inverted index.
 			property["indexFilterable"] = false
 		}
 		properties = append(properties, property)
