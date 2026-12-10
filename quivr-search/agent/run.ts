@@ -325,7 +325,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
 
         // 3. Synthesize.
         turn.phase("synthesize");
-        const gate = new AnswerGate(new Set(offered.map((e) => e.handle)));
+        const gate = new AnswerGate(new Set(offered.map((e) => e.handle)), new Map(offered.map((e) => [e.handle, e.quote])));
         const textId = `t_${randomUUID()}`;
         let synthesisSteps: { usage: LanguageModelUsage }[] = [];
         let textOpen = false;
