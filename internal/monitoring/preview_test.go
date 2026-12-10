@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost/fakeplugin"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/monitoring"
+	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost/fakeplugin"
 )
 
 // recentRecords lists articles newest first; each one's text is its record id.
@@ -223,5 +224,405 @@ func TestPreviewPreparationSharesBudget(t *testing.T) {
 		if !errors.Is(err, monitoring.ErrPreviewTimeout) || ctx.Err() != nil {
 			t.Fatalf("input preparation must share the budget, got %v, caller %v", err, ctx.Err())
 		}
+	})
+}
+
+type countingArticles struct {
+	calls atomic.Int64
+}
+
+func (a *countingArticles) Article(ctx context.Context, _, _, recordID, _ string) (monitoring.Article, error) {
+	a.calls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return monitoring.Article{}, err
+	}
+	return monitoring.Article{Parts: []monitoring.Part{{Key: "body", Role: "body", Text: recordID}}}, nil
+}
+
+// scriptedEvaluator controls per-record behavior for concurrency, cancellation,
+// and benchmark measurements without depending on wall-clock sleeps in tests.
+type scriptedEvaluator struct {
+	fakeplugin.Fixture
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	started     atomic.Int64
+	completed   atomic.Int64
+	cancelled   atomic.Int64
+	fn          func(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error)
+}
+
+func (e *scriptedEvaluator) Evaluate(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error) {
+	e.started.Add(1)
+	cur := e.inFlight.Add(1)
+	for {
+		prev := e.maxInFlight.Load()
+		if cur <= prev || e.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer e.inFlight.Add(-1)
+
+	out, err := e.fn(ctx, batch)
+	if err != nil {
+		if ctx.Err() != nil {
+			e.cancelled.Add(1)
+		}
+		return nil, err
+	}
+	e.completed.Add(1)
+	return out, nil
+}
+
+func previewRecordIDs(n int) []string {
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("rec-%02d", i)
+	}
+	return ids
+}
+
+// A fatal evaluator error cancels in-flight sibling evaluations immediately,
+// stops queued Records from starting, and returns the fatal error even when
+// earlier-indexed siblings were cancelled by it.
+func TestPreviewCancelsSiblingsOnFirstError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failErr   error
+		wantErr   error
+		failIndex int
+	}{
+		{name: "evaluator error at index 4 cancels earlier and later siblings", failErr: monitoring.ErrEvaluation, wantErr: monitoring.ErrPreviewFailed, failIndex: 4},
+		{name: "evaluator unavailable at index 0 cancels siblings", failErr: monitoring.ErrEvaluatorUnavailable, wantErr: monitoring.ErrPreviewUnavailable, failIndex: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ids := previewRecordIDs(monitoring.MaxPreviewRecords)
+				failID := ids[tc.failIndex]
+				s, _, _ := previewService(ids...)
+				articles := &countingArticles{}
+				s.Versions = articles
+				s.PreviewBudget = 4 * time.Second
+
+				eval := &scriptedEvaluator{
+					fn: func(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error) {
+						if batch.RecordID == failID {
+							return nil, tc.failErr
+						}
+						<-ctx.Done()
+						return nil, fmt.Errorf("%w: %v", monitoring.ErrEvaluatorUnavailable, ctx.Err())
+					},
+				}
+				s.Evaluators.(monitoring.Evaluators)["test.scripted@1"] = eval
+
+				start := time.Now()
+				_, err := s.Preview(context.Background(), writer, monitoring.PreviewInput{
+					Definition: inline("corpus_a"),
+					Evaluator:  monitoring.Evaluator{PluginID: "test.scripted", Version: "1", Configuration: map[string]any{}},
+					Limit:      monitoring.MaxPreviewRecords,
+				})
+				elapsed := time.Since(start)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("want %v, got %v", tc.wantErr, err)
+				}
+				if elapsed != 0 {
+					t.Fatalf("siblings must cancel immediately without waiting for budget, elapsed %v", elapsed)
+				}
+				const maxWorkers = 8
+				if started := eval.started.Load(); started > maxWorkers {
+					t.Fatalf("want at most %d started evaluator calls after immediate error, got %d", maxWorkers, started)
+				}
+				if readCalls := articles.calls.Load(); readCalls > maxWorkers {
+					t.Fatalf("want at most %d article reads after immediate error, got %d", maxWorkers, readCalls)
+				}
+				if eval.inFlight.Load() != 0 {
+					t.Fatalf("leaked in-flight evaluator calls: %d", eval.inFlight.Load())
+				}
+				if got, want := eval.cancelled.Load(), eval.started.Load()-1; got != want {
+					t.Fatalf("every started sibling must observe cancellation: cancelled %d, started siblings %d", got, want)
+				}
+			})
+		})
+	}
+}
+
+// Concurrent preview evaluations stay bounded to the worker pool size and
+// produce Matches in deterministic newest-first order regardless of completion order.
+func TestPreviewBoundsConcurrencyAndPreservesOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ids := previewRecordIDs(monitoring.MaxPreviewRecords)
+		s, _, _ := previewService(ids...)
+		s.PreviewBudget = 10 * time.Second
+
+		delayByID := make(map[string]time.Duration, len(ids))
+		decisionByID := make(map[string]monitoring.Decision, len(ids))
+		var wantMatches []string
+		wantNotReady := 0
+		for i, id := range ids {
+			// Finish older Records before newer ones to expose ordering bugs.
+			delayByID[id] = time.Duration(len(ids)-i) * time.Millisecond
+			switch i % 3 {
+			case 0:
+				decisionByID[id] = monitoring.DecisionMatch
+				wantMatches = append(wantMatches, id)
+			case 1:
+				decisionByID[id] = monitoring.DecisionNotReady
+				wantNotReady++
+			default:
+				decisionByID[id] = monitoring.DecisionNoMatch
+			}
+		}
+
+		eval := &scriptedEvaluator{
+			fn: func(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error) {
+				timer := time.NewTimer(delayByID[batch.RecordID])
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+				d := decisionByID[batch.RecordID]
+				ev := monitoring.Evaluation{Decision: d}
+				if d == monitoring.DecisionMatch {
+					ev.Explanation = "matched " + batch.RecordID
+					ev.PartKeys = []string{"body"}
+				}
+				return []monitoring.Outcome{{Evaluation: ev}}, nil
+			},
+		}
+		s.Evaluators.(monitoring.Evaluators)["test.scripted@1"] = eval
+
+		got, err := s.Preview(context.Background(), writer, monitoring.PreviewInput{
+			Definition: inline("corpus_a"),
+			Evaluator:  monitoring.Evaluator{PluginID: "test.scripted", Version: "1", Configuration: map[string]any{}},
+			Limit:      monitoring.MaxPreviewRecords,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const maxWorkers = 8
+		if peak := eval.maxInFlight.Load(); peak < 2 || peak > maxWorkers {
+			t.Fatalf("want peak concurrency in [2, %d], got %d", maxWorkers, peak)
+		}
+		if !got.Complete || got.Evaluated != len(ids) || got.NotReady != wantNotReady {
+			t.Fatalf("want complete=true evaluated=%d not_ready=%d, got %+v", len(ids), wantNotReady, got)
+		}
+		if len(got.Matches) != len(wantMatches) {
+			t.Fatalf("want %d matches, got %d", len(wantMatches), len(got.Matches))
+		}
+		for i, wantID := range wantMatches {
+			if got.Matches[i].RecordID != wantID {
+				t.Fatalf("match[%d]: want %s (newest first), got %s", i, wantID, got.Matches[i].RecordID)
+			}
+		}
+	})
+}
+
+// Budget exhaustion returns decided Records as a partial result without
+// dispatching queued Records after the deadline, while caller cancellation
+// or a shorter caller deadline still fails the preview immediately.
+func TestPreviewBudgetPartialResultAndCallerCancel(t *testing.T) {
+	t.Run("budget expiry returns partial ordered result", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ids := previewRecordIDs(20)
+			s, _, _ := previewService(ids...)
+			articles := &countingArticles{}
+			s.Versions = articles
+			s.PreviewBudget = 100 * time.Millisecond
+
+			eval := &scriptedEvaluator{
+				fn: func(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error) {
+					// First 4 Records finish quickly; remaining Records wait for budget expiry.
+					switch batch.RecordID {
+					case "rec-00", "rec-02":
+						return []monitoring.Outcome{{Evaluation: monitoring.Evaluation{
+							Decision: monitoring.DecisionMatch, Explanation: "ok", PartKeys: []string{"body"},
+						}}}, nil
+					case "rec-01":
+						return []monitoring.Outcome{{Evaluation: monitoring.Evaluation{Decision: monitoring.DecisionNotReady}}}, nil
+					case "rec-03":
+						return []monitoring.Outcome{{Evaluation: monitoring.Evaluation{Decision: monitoring.DecisionNoMatch}}}, nil
+					default:
+						<-ctx.Done()
+						return nil, fmt.Errorf("%w: %v", monitoring.ErrEvaluatorUnavailable, ctx.Err())
+					}
+				},
+			}
+			s.Evaluators.(monitoring.Evaluators)["test.scripted@1"] = eval
+
+			parentCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			got, err := s.Preview(parentCtx, writer, monitoring.PreviewInput{
+				Definition: inline("corpus_a"),
+				Evaluator:  monitoring.Evaluator{PluginID: "test.scripted", Version: "1", Configuration: map[string]any{}},
+				Limit:      20,
+			})
+			if err != nil {
+				t.Fatalf("budget exhaustion must return partial result, got err %v", err)
+			}
+			if got.Complete || got.Evaluated != 4 || got.NotReady != 1 || len(got.Matches) != 2 ||
+				got.Matches[0].RecordID != "rec-00" || got.Matches[1].RecordID != "rec-02" {
+				t.Fatalf("unexpected partial preview result: %+v", got)
+			}
+			if started := eval.started.Load(); started > 12 {
+				t.Fatalf("queued Records should not start after budget expiry: started %d of 20", started)
+			}
+		})
+	})
+
+	t.Run("caller cancellation aborts siblings immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ids := previewRecordIDs(monitoring.MaxPreviewRecords)
+			s, _, _ := previewService(ids...)
+			s.PreviewBudget = 4 * time.Second
+
+			started := make(chan struct{}, monitoring.MaxPreviewRecords)
+			eval := &scriptedEvaluator{
+				fn: func(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error) {
+					started <- struct{}{}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}
+			s.Evaluators.(monitoring.Evaluators)["test.scripted@1"] = eval
+
+			parentCtx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.Preview(parentCtx, writer, monitoring.PreviewInput{
+					Definition: inline("corpus_a"),
+					Evaluator:  monitoring.Evaluator{PluginID: "test.scripted", Version: "1", Configuration: map[string]any{}},
+					Limit:      monitoring.MaxPreviewRecords,
+				})
+				done <- err
+			}()
+			<-started
+			cancel()
+			err := <-done
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("want context.Canceled, got %v", err)
+			}
+			if eval.started.Load() > 8 {
+				t.Fatalf("want at most 8 started calls on caller cancel, got %d", eval.started.Load())
+			}
+		})
+	})
+
+	t.Run("caller deadline shorter than budget returns ErrPreviewTimeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ids := previewRecordIDs(10)
+			s, _, _ := previewService(ids...)
+			s.PreviewBudget = 4 * time.Second
+
+			eval := &scriptedEvaluator{
+				fn: func(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}
+			s.Evaluators.(monitoring.Evaluators)["test.scripted@1"] = eval
+
+			parentCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			_, err := s.Preview(parentCtx, writer, monitoring.PreviewInput{
+				Definition: inline("corpus_a"),
+				Evaluator:  monitoring.Evaluator{PluginID: "test.scripted", Version: "1", Configuration: map[string]any{}},
+				Limit:      10,
+			})
+			if !errors.Is(err, monitoring.ErrPreviewTimeout) {
+				t.Fatalf("want ErrPreviewTimeout, got %v", err)
+			}
+			if elapsed := time.Since(start); elapsed != 50*time.Millisecond {
+				t.Fatalf("want timeout at caller deadline 50ms, got %v", elapsed)
+			}
+		})
+	})
+}
+
+func BenchmarkPreview(b *testing.B) {
+	b.Run("ErrorOnFirstRecord_50Records", func(b *testing.B) {
+		ids := previewRecordIDs(monitoring.MaxPreviewRecords)
+		s, _, _ := previewService(ids...)
+		articles := &countingArticles{}
+		s.Versions = articles
+		s.PreviewBudget = 4 * time.Second
+
+		eval := &scriptedEvaluator{
+			fn: func(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error) {
+				if batch.RecordID == "rec-00" {
+					return nil, monitoring.ErrEvaluation
+				}
+				timer := time.NewTimer(1 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return nil, fmt.Errorf("%w: %v", monitoring.ErrEvaluatorUnavailable, ctx.Err())
+				case <-timer.C:
+				}
+				return []monitoring.Outcome{{Evaluation: monitoring.Evaluation{
+					Decision: monitoring.DecisionMatch, Explanation: "match", PartKeys: []string{"body"},
+				}}}, nil
+			},
+		}
+		s.Evaluators.(monitoring.Evaluators)["test.scripted@1"] = eval
+
+		in := monitoring.PreviewInput{
+			Definition: inline("corpus_a"),
+			Evaluator:  monitoring.Evaluator{PluginID: "test.scripted", Version: "1", Configuration: map[string]any{}},
+			Limit:      monitoring.MaxPreviewRecords,
+		}
+		ctx := context.Background()
+
+		b.ResetTimer()
+		for range b.N {
+			_, err := s.Preview(ctx, writer, in)
+			if !errors.Is(err, monitoring.ErrPreviewFailed) {
+				b.Fatalf("want ErrPreviewFailed, got %v", err)
+			}
+		}
+		b.StopTimer()
+
+		n := float64(b.N)
+		b.ReportMetric(float64(eval.started.Load())/n, "eval-calls/op")
+		b.ReportMetric(float64(eval.completed.Load())/n, "wasted-completed/op")
+		b.ReportMetric(float64(articles.calls.Load())/n, "article-reads/op")
+	})
+
+	b.Run("Success_50Records", func(b *testing.B) {
+		ids := previewRecordIDs(monitoring.MaxPreviewRecords)
+		s, _, _ := previewService(ids...)
+		articles := &countingArticles{}
+		s.Versions = articles
+		s.PreviewBudget = 4 * time.Second
+
+		eval := &scriptedEvaluator{
+			fn: func(ctx context.Context, batch monitoring.Batch) ([]monitoring.Outcome, error) {
+				return []monitoring.Outcome{{Evaluation: monitoring.Evaluation{
+					Decision: monitoring.DecisionMatch, Explanation: "match", PartKeys: []string{"body"},
+				}}}, nil
+			},
+		}
+		s.Evaluators.(monitoring.Evaluators)["test.scripted@1"] = eval
+
+		in := monitoring.PreviewInput{
+			Definition: inline("corpus_a"),
+			Evaluator:  monitoring.Evaluator{PluginID: "test.scripted", Version: "1", Configuration: map[string]any{}},
+			Limit:      monitoring.MaxPreviewRecords,
+		}
+		ctx := context.Background()
+
+		b.ResetTimer()
+		for range b.N {
+			res, err := s.Preview(ctx, writer, in)
+			if err != nil || !res.Complete || res.Evaluated != monitoring.MaxPreviewRecords {
+				b.Fatalf("unexpected result: %+v, err=%v", res, err)
+			}
+		}
+		b.StopTimer()
+
+		n := float64(b.N)
+		b.ReportMetric(float64(eval.started.Load())/n, "eval-calls/op")
+		b.ReportMetric(float64(articles.calls.Load())/n, "article-reads/op")
 	})
 }

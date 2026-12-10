@@ -3,8 +3,9 @@ package monitoring
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
@@ -171,33 +172,36 @@ func (s Service) Preview(ctx context.Context, scope corpus.Scope, in PreviewInpu
 	}
 	evaluator, _ := s.Evaluators.Evaluator(EvaluatorKey(in.Evaluator))
 	decided := make([]*Evaluation, len(recent))
-	errs := make([]error, len(recent))
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, previewCalls)
+	group, gctx := errgroup.WithContext(ctx)
+	group.SetLimit(previewCalls)
 	for i, r := range recent {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case slots <- struct{}{}:
-			case <-ctx.Done():
-				return
+		if gctx.Err() != nil {
+			break
+		}
+		group.Go(func() error {
+			if gctx.Err() != nil {
+				return nil
 			}
-			defer func() { <-slots }()
-			decided[i], errs[i] = s.previewOne(ctx, evaluator, scope.Organization, r, item)
-		}()
+			ev, err := s.previewOne(gctx, evaluator, scope.Organization, r, item)
+			if err != nil {
+				// Out of time is not an evaluator failure: the Record is left out.
+				if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
+					return nil
+				}
+				return err
+			}
+			decided[i] = ev
+			return nil
+		})
 	}
-	wg.Wait()
+	if err := group.Wait(); err != nil {
+		return PreviewResult{}, err
+	}
+	if parent.Err() != nil {
+		return PreviewResult{}, parent.Err()
+	}
 	out := PreviewResult{Complete: true}
 	for i, r := range recent {
-		if errs[i] != nil {
-			// Out of time is not an evaluator failure: the Record is left out.
-			if errors.Is(errs[i], context.DeadlineExceeded) && parent.Err() == nil {
-				out.Complete = false
-				continue
-			}
-			return PreviewResult{}, errs[i]
-		}
 		if decided[i] == nil {
 			out.Complete = false
 			continue
@@ -213,9 +217,6 @@ func (s Service) Preview(ctx context.Context, scope corpus.Scope, in PreviewInpu
 			out.Matches = append(out.Matches, PreviewMatch{RecentVersion: r, Evidence: MatchEvidence{
 				Evaluator: in.Evaluator, Explanation: decided[i].Explanation, PartKeys: decided[i].PartKeys, Details: decided[i].Details}})
 		}
-	}
-	if parent.Err() != nil {
-		return PreviewResult{}, parent.Err()
 	}
 	return out, nil
 }
@@ -247,7 +248,16 @@ func (s Service) previewOne(ctx context.Context, evaluator EvaluationPort, org s
 		}
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := loadVectors(ctx, evaluator, s.Versions, org, r.CorpusID, r.VersionID, &article, []BatchItem{item}); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	outcomes, err := evaluator.Evaluate(ctx, Batch{Organization: org, CorpusID: r.CorpusID, RecordID: r.RecordID, VersionID: r.VersionID,
