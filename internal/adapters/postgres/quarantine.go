@@ -13,6 +13,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/operations"
 	"github.com/The-Vibe-Company/quivr/internal/quarantine"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -178,53 +179,121 @@ func (s QuarantineStore) acceptReprocessAttempt(ctx context.Context, org, key st
 // previous: it takes the Versions f keeps now, pins them to the active plan
 // and records its dispatch intent. The caller holds the journal lock.
 func insertReprocess(ctx context.Context, tx pgx.Tx, org, id, key string, canonical []byte, previous string, f quarantine.Filter, fromStage string, e operations.ReprocessEstimate) (operations.Operation, error) {
-	var generation string
-	if err := tx.QueryRow(ctx, `SELECT `+routedGenerationSQL("$1", "$2")+` FROM corpora WHERE organization=$1 AND id=$2`, org, f.CorpusID).Scan(&generation); err != nil {
-		return operations.Operation{}, notFound(err)
-	}
-	// Two reprocesses of one Corpus would rerun the same Versions.
-	var busy bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE organization=$1 AND corpus_id=$2 AND kind=$3 AND state NOT IN ('succeeded','failed','canceled'))`, org, f.CorpusID, operations.KindQuarantineReprocess).Scan(&busy); err != nil {
-		return operations.Operation{}, err
-	}
-	if busy {
-		return operations.Operation{}, quarantine.ErrInProgress
-	}
-	// Pinned at acceptance: every step reruns with the plan active now,
-	// even on a worker that has not followed it yet.
-	var plan string
-	if err := tx.QueryRow(ctx, `SELECT plan_id FROM active_pipeline_plan`).Scan(&plan); err != nil {
-		return operations.Operation{}, err
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO operations(organization,id,kind,corpus_id,request_key,canonical_request,target_generation_id,previous_operation_id) VALUES($1,$2,$3,$4,$5,$6,$7,nullif($8,''))`, org, id, operations.KindQuarantineReprocess, f.CorpusID, key, canonical, generation, previous); err != nil {
+	generation, plan, err := reprocessTargets(ctx, tx, org, f.CorpusID)
+	if err != nil {
 		return operations.Operation{}, err
 	}
 	estimate, err := json.Marshal(e)
 	if err != nil {
 		return operations.Operation{}, err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO quarantine_reprocesses(organization,operation_id,plugin,code,quarantined_after,quarantined_before,plan_id,estimate,from_stage) VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''))`, org, id, f.Plugin, f.Code, f.After, f.Before, plan, estimate, fromStage); err != nil {
-		return operations.Operation{}, err
-	}
-	args := append(stuckArgs(org, nil, f), id)
-	tag, err := tx.Exec(ctx, `INSERT INTO quarantine_reprocess_items(organization,operation_id,version_id,record_id,receipt_id,stage,previous)
-SELECT $1,$8,v.id,v.record_id,rc.id,coalesce(v.quarantine_stage,'ingestion'),`+reasonSQL+` FROM `+stuckSQL, args...)
+	// The Operation, its scope and its items go in one round trip, in the
+	// order sequential statements would run them.
+	writes := &pgx.Batch{}
+	writes.Queue(`INSERT INTO operations(organization,id,kind,corpus_id,request_key,canonical_request,target_generation_id,previous_operation_id) VALUES($1,$2,$3,$4,$5,$6,$7,nullif($8,''))`, org, id, operations.KindQuarantineReprocess, f.CorpusID, key, canonical, generation, previous)
+	writes.Queue(`INSERT INTO quarantine_reprocesses(organization,operation_id,plugin,code,quarantined_after,quarantined_before,plan_id,estimate,from_stage) VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''))`, org, id, f.Plugin, f.Code, f.After, f.Before, plan, estimate, fromStage)
+	writes.Queue(`INSERT INTO quarantine_reprocess_items(organization,operation_id,version_id,record_id,receipt_id,stage,previous)
+SELECT $1,$8,v.id,v.record_id,rc.id,coalesce(v.quarantine_stage,'ingestion'),`+reasonSQL+` FROM `+stuckSQL, append(stuckArgs(org, nil, f), id)...)
+	tags, err := sendQuarantineBatch(ctx, tx, writes)
 	if err != nil {
 		return operations.Operation{}, err
 	}
-	if err = addCounters(ctx, tx, org, id, map[string]int64{"versions_in_scope": tag.RowsAffected(), "versions_recovered": 0, "versions_quarantined": 0, "versions_skipped": 0}); err != nil {
+	if err = addCounters(ctx, tx, org, id, map[string]int64{"versions_in_scope": tags[2].RowsAffected(), "versions_recovered": 0, "versions_quarantined": 0, "versions_skipped": 0}); err != nil {
 		return operations.Operation{}, err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id) VALUES('operation',$1,$2,$3)`, org, id, plan); err != nil {
-		return operations.Operation{}, err
-	}
-	if _, err = tx.Exec(ctx, `INSERT INTO operation_outbox(organization,operation_id,trace_context) VALUES($1,$2,$3)`, org, id, telemetry.Encode(ctx)); err != nil {
+	dispatch := &pgx.Batch{}
+	dispatch.Queue(`INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id) VALUES('operation',$1,$2,$3)`, org, id, plan)
+	dispatch.Queue(`INSERT INTO operation_outbox(organization,operation_id,trace_context) VALUES($1,$2,$3)`, org, id, telemetry.Encode(ctx))
+	if _, err = sendQuarantineBatch(ctx, tx, dispatch); err != nil {
 		return operations.Operation{}, err
 	}
 	if err = operationEvent(ctx, tx, org, f.CorpusID, id, operations.StateQueued); err != nil {
 		return operations.Operation{}, err
 	}
 	return scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE organization=$1 AND id=$2`, org, id))
+}
+
+// reprocessTargets reads, in one round trip, the generation a reprocess of
+// corpusID targets and the plan it pins, refusing a Corpus another reprocess
+// is still running on. Results are checked in statement order, so an unknown
+// Corpus is corpus.ErrNotFound before a busy one is quarantine.ErrInProgress.
+func reprocessTargets(ctx context.Context, tx pgx.Tx, org, corpusID string) (generation, plan string, err error) {
+	reads := &pgx.Batch{}
+	reads.Queue(`SELECT `+routedGenerationSQL("$1", "$2")+` FROM corpora WHERE organization=$1 AND id=$2`, org, corpusID)
+	// Two reprocesses of one Corpus would rerun the same Versions.
+	reads.Queue(`SELECT EXISTS(SELECT 1 FROM operations WHERE organization=$1 AND corpus_id=$2 AND kind=$3 AND state NOT IN ('succeeded','failed','canceled'))`, org, corpusID, operations.KindQuarantineReprocess)
+	// Pinned at acceptance: every step reruns with the plan active now,
+	// even on a worker that has not followed it yet.
+	reads.Queue(`SELECT plan_id FROM active_pipeline_plan`)
+	results := tx.SendBatch(ctx, reads)
+	defer results.Close()
+	if err = results.QueryRow().Scan(&generation); err != nil {
+		return "", "", notFound(err)
+	}
+	var busy bool
+	if err = results.QueryRow().Scan(&busy); err != nil {
+		return "", "", err
+	}
+	if busy {
+		return "", "", quarantine.ErrInProgress
+	}
+	if err = results.QueryRow().Scan(&plan); err != nil {
+		return "", "", err
+	}
+	return generation, plan, results.Close()
+}
+
+// sendQuarantineBatch sends writes in one round trip and returns their
+// command tags. It fails with the first statement's error, as the same
+// statements run one by one would, and always closes the results.
+func sendQuarantineBatch(ctx context.Context, tx pgx.Tx, writes *pgx.Batch) ([]pgconn.CommandTag, error) {
+	results := tx.SendBatch(ctx, writes)
+	defer results.Close()
+	tags := make([]pgconn.CommandTag, writes.Len())
+	for i := range tags {
+		tag, err := results.Exec()
+		if err != nil {
+			return nil, err
+		}
+		tags[i] = tag
+	}
+	return tags, results.Close()
+}
+
+// quarantineVersionRecordSQL is the Record lookup of observeQueueVersion.
+const quarantineVersionRecordSQL = `SELECT record_id FROM record_versions WHERE organization=$1 AND id=$2`
+
+// sendQuarantineWritesObserving sends writes followed by the Record lookup of
+// observeQueueVersion for versionID in one round trip. It returns the Record
+// to observe, or found=false for a Version that does not exist, which
+// observeQueueVersion ignores. A Version never changes Record.
+func sendQuarantineWritesObserving(ctx context.Context, tx pgx.Tx, writes *pgx.Batch, org, versionID string) (record string, found bool, err error) {
+	n := writes.Len()
+	writes.Queue(quarantineVersionRecordSQL, org, versionID)
+	results := tx.SendBatch(ctx, writes)
+	defer results.Close()
+	for range n {
+		if _, err = results.Exec(); err != nil {
+			return "", false, err
+		}
+	}
+	err = results.QueryRow().Scan(&record)
+	switch {
+	case err == nil:
+		found = true
+	case errors.Is(err, pgx.ErrNoRows):
+	default:
+		return "", false, err
+	}
+	return record, found, results.Close()
+}
+
+// observeQuarantineRecord is the observation step of observeQueueVersion.
+func observeQuarantineRecord(ctx context.Context, tx pgx.Tx, org, record string, found bool) error {
+	if !found {
+		return nil
+	}
+	return observeQueueRecords(ctx, tx, []string{org}, []string{record})
 }
 
 // reprocessOf decodes the reprocess columns of an Operation row.
@@ -324,32 +393,37 @@ FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v
 }
 
 // settle ends an item with an outcome and counts it.
+// The Version's Record is read with the item update: a Version never changes
+// Record, and the observation itself still follows the counters.
 func settle(ctx context.Context, tx pgx.Tx, org, id, versionID, phase, code string) error {
-	if _, err := tx.Exec(ctx, `UPDATE quarantine_reprocess_items SET phase=$4,outcome_code=$5,updated_at=now() WHERE organization=$1 AND operation_id=$2 AND version_id=$3`, org, id, versionID, phase, code); err != nil {
+	writes := &pgx.Batch{}
+	writes.Queue(`UPDATE quarantine_reprocess_items SET phase=$4,outcome_code=$5,updated_at=now() WHERE organization=$1 AND operation_id=$2 AND version_id=$3`, org, id, versionID, phase, code)
+	record, found, err := sendQuarantineWritesObserving(ctx, tx, writes, org, versionID)
+	if err != nil {
 		return err
 	}
 	counters := map[string]int64{"versions_" + phase: 1}
 	if phase == quarantine.PhaseSkipped {
 		counters["skipped_"+code] = 1
 	}
-	if err := addCounters(ctx, tx, org, id, counters); err != nil {
+	if err = addCounters(ctx, tx, org, id, counters); err != nil {
 		return err
 	}
-	return observeQueueVersion(ctx, tx, org, versionID)
+	return observeQuarantineRecord(ctx, tx, org, record, found)
 }
 
 // release lifts a Version's quarantine so its baseline runs like a new
 // Version's; quarantined_at is cleared, and set again by a new quarantine.
 func release(ctx context.Context, tx pgx.Tx, org, versionID, receiptID string) error {
+	writes := &pgx.Batch{}
 	// Reprocessing owns the released pipeline and its follow-on jobs as bulk.
-	if _, err := tx.Exec(ctx, `UPDATE ingestion_receipts SET work_queue='bulk' WHERE organization=$1 AND id=$2`, org, receiptID); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `UPDATE record_versions SET quarantined=false,quarantine=NULL,quarantine_stage=NULL,quarantined_at=NULL,processing='queued',error_code='' WHERE organization=$1 AND id=$2`, org, versionID)
+	writes.Queue(`UPDATE ingestion_receipts SET work_queue='bulk' WHERE organization=$1 AND id=$2`, org, receiptID)
+	writes.Queue(`UPDATE record_versions SET quarantined=false,quarantine=NULL,quarantine_stage=NULL,quarantined_at=NULL,processing='queued',error_code='' WHERE organization=$1 AND id=$2`, org, versionID)
+	record, found, err := sendQuarantineWritesObserving(ctx, tx, writes, org, versionID)
 	if err != nil {
 		return err
 	}
-	return observeQueueVersion(ctx, tx, org, versionID)
+	return observeQuarantineRecord(ctx, tx, org, record, found)
 }
 
 // StartReprocessItem takes and prepares the next pending item: see
@@ -424,21 +498,29 @@ func (s QuarantineStore) startReprocessItemAttempt(ctx context.Context, org, id 
 		// The previous normalization is moved aside, with its retry budget:
 		// the normalizer runs again and its outcome is recorded as for a
 		// first normalization. The item keeps the reason it replaces.
-		if _, err = tx.Exec(ctx, `DELETE FROM normalizations WHERE organization=$1 AND version_id=$2`, org, it.VersionID); err != nil {
-			return nil, err
-		}
-		if _, err = tx.Exec(ctx, `DELETE FROM normalization_attempts WHERE organization=$1 AND version_id=$2`, org, it.VersionID); err != nil {
-			return nil, err
-		}
+		// Those writes and the item's new phase go in one round trip.
 		it.Phase = quarantine.PhaseRenormalizing
-	} else if err = release(ctx, tx, org, it.VersionID, it.ReceiptID); err != nil {
+		writes := &pgx.Batch{}
+		writes.Queue(`DELETE FROM normalizations WHERE organization=$1 AND version_id=$2`, org, it.VersionID)
+		writes.Queue(`DELETE FROM normalization_attempts WHERE organization=$1 AND version_id=$2`, org, it.VersionID)
+		writes.Queue(startItemSQL, org, id, it.VersionID, it.Phase, it.Stage)
+		if _, err = sendQuarantineBatch(ctx, tx, writes); err != nil {
+			return nil, err
+		}
+		return it, tx.Commit(ctx)
+	}
+	if err = release(ctx, tx, org, it.VersionID, it.ReceiptID); err != nil {
 		return nil, err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE quarantine_reprocess_items SET phase=$4,stage=$5,updated_at=now() WHERE organization=$1 AND operation_id=$2 AND version_id=$3`, org, id, it.VersionID, it.Phase, it.Stage); err != nil {
+	// Queue observations read items: the phase changes after the release
+	// is observed, as before.
+	if _, err = tx.Exec(ctx, startItemSQL, org, id, it.VersionID, it.Phase, it.Stage); err != nil {
 		return nil, err
 	}
 	return it, tx.Commit(ctx)
 }
+
+const startItemSQL = `UPDATE quarantine_reprocess_items SET phase=$4,stage=$5,updated_at=now() WHERE organization=$1 AND operation_id=$2 AND version_id=$3`
 
 func commitAfter(ctx context.Context, tx pgx.Tx, err error) error {
 	if err != nil {
@@ -559,19 +641,15 @@ func (s QuarantineStore) republishAttempt(ctx context.Context, org, id string, i
 	if stage == nil {
 		return content.ErrConflict
 	}
-	if _, err = tx.Exec(ctx, `DELETE FROM version_parts WHERE organization=$1 AND version_id=$2`, org, item.VersionID); err != nil {
-		return err
-	}
-	for _, part := range p.Parts {
-		if _, err = tx.Exec(ctx, `INSERT INTO version_parts(organization,version_id,part_key,role,blob_id,pack_offset,pack_length)
-VALUES($1,$2,$3,$4,$5,$6,$7)`, org, item.VersionID, part.Key, part.Role, content.StableID("blob", org, part.Blob.SHA256), part.Pack.Offset, part.Pack.Length); err != nil {
-			return err
-		}
-	}
-	if _, err = tx.Exec(ctx, `UPDATE record_versions SET text_blob_id=$3,manifest_blob_id=$4,provenance=$5,extensions=$6,provenance_blob_id=$7,extensions_blob_id=$8,
+	// The Parts are replaced and the Version republished in one round trip.
+	writes := &pgx.Batch{}
+	writes.Queue(`DELETE FROM version_parts WHERE organization=$1 AND version_id=$2`, org, item.VersionID)
+	queueRepublishedParts(writes, org, item.VersionID, p.Parts)
+	writes.Queue(`UPDATE record_versions SET text_blob_id=$3,manifest_blob_id=$4,provenance=$5,extensions=$6,provenance_blob_id=$7,extensions_blob_id=$8,
  materialized_at=stamp.published_at,has_image_parts=CASE WHEN $9 THEN false END,image_parts_materialized_at=stamp.published_at
  FROM (SELECT clock_timestamp() AS published_at) stamp WHERE organization=$1 AND id=$2`,
-		org, item.VersionID, content.StableID("blob", org, p.Normalized.SHA256), content.StableID("blob", org, p.Manifest.SHA256), metadata.provenance.inline, metadata.extensions.inline, metadata.provenance.blobID(org), metadata.extensions.blobID(org), len(p.BlobParts) == 0); err != nil {
+		org, item.VersionID, content.StableID("blob", org, p.Normalized.SHA256), content.StableID("blob", org, p.Manifest.SHA256), metadata.provenance.inline, metadata.extensions.inline, metadata.provenance.blobID(org), metadata.extensions.blobID(org), len(p.BlobParts) == 0)
+	if _, err = sendQuarantineBatch(ctx, tx, writes); err != nil {
 		return err
 	}
 	if err = replaceVersionMedia(ctx, tx, org, item.VersionID, p); err != nil {
@@ -589,6 +667,29 @@ VALUES($1,$2,$3,$4,$5,$6,$7)`, org, item.VersionID, part.Key, part.Role, content
 	}
 	*released = true
 	return tx.Commit(ctx)
+}
+
+// republishedPartsSQL inserts the Parts of a republished Version in one
+// statement, in their published order. Like the per-Part inserts it replaces,
+// it has no conflict clause: a repeated Part key is a unique violation.
+const republishedPartsSQL = `INSERT INTO version_parts(organization,version_id,part_key,role,blob_id,pack_offset,pack_length)
+SELECT $1,$2,p.part_key,p.role,p.blob_id,p.pack_offset,p.pack_length
+FROM unnest($3::text[],$4::text[],$5::text[],$6::bigint[],$7::bigint[]) WITH ORDINALITY p(part_key,role,blob_id,pack_offset,pack_length,ord)
+ORDER BY p.ord`
+
+// queueRepublishedParts queues the insert of parts, if any; an absent pack
+// offset or length stays NULL.
+func queueRepublishedParts(batch *pgx.Batch, org, versionID string, parts []content.PartBlob) {
+	if len(parts) == 0 {
+		return
+	}
+	keys, roles, blobs := make([]string, len(parts)), make([]string, len(parts)), make([]string, len(parts))
+	offsets, lengths := make([]*int64, len(parts)), make([]*int64, len(parts))
+	for i, part := range parts {
+		keys[i], roles[i], blobs[i] = part.Key, part.Role, content.StableID("blob", org, part.Blob.SHA256)
+		offsets[i], lengths[i] = part.Pack.Offset, part.Pack.Length
+	}
+	batch.Queue(republishedPartsSQL, org, versionID, keys, roles, blobs, offsets, lengths)
 }
 
 // RequarantineItem keeps a renormalizing Version quarantined with its new
