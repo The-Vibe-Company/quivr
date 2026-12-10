@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import migration_policy as p
 
 
@@ -63,6 +64,91 @@ class PolicyTests(unittest.TestCase):
         for sql, allowed in cases:
             with self.subTest(sql=sql):
                 self.assertEqual(not p.expand_risks(sql), allowed)
+
+    def test_check_reads_base_blobs_in_one_git_batch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            def git(*args):
+                subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+            git('init', '-q', '-b', 'main')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'test')
+            (root / 'migrations').mkdir()
+            paths = [root / 'migrations' / f'2026100{i}T0000Z_{name}.sql'
+                     for i, name in enumerate(('alpha', 'beta', 'gamma'), 1)]
+            for path in paths:
+                table = path.stem.rsplit('_', 1)[-1]
+                path.write_text(f'CREATE TABLE {table}(id int);')
+            (root / p.INVENTORY).write_text('{}')
+            git('add', '.')
+            git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+            calls = []
+            real_run = subprocess.run
+            def spy(*args, **kwargs):
+                calls.append(list(args[0]))
+                return real_run(*args, **kwargs)
+            with mock.patch.object(p.subprocess, 'run', side_effect=spy):
+                errors = p.check(root, 'main', {path.name for path in paths})
+            self.assertEqual(errors, [])
+            self.assertEqual([call for call in calls if call[:2] == ['git', 'cat-file']],
+                             [['git', 'cat-file', '--batch']])
+            self.assertFalse(any(call[:2] == ['git', 'show'] for call in calls))
+
+    def test_parse_is_cached_per_distinct_sql_text(self):
+        good = 'CREATE TABLE items(id int);'
+        bad = 'DROP TABLE;'
+        p._PARSE_CACHE.clear()
+        calls = []
+        real_parse = p.parse_sql
+        def spy(sql):
+            calls.append(sql)
+            return real_parse(sql)
+        with mock.patch.object(p, 'parse_sql', side_effect=spy):
+            p.expand_risks(good)
+            p.index_history(good, set())
+            p.foreign_key_history(good, set())
+            p.policy_errors(good, set())
+            p.policy_errors(bad, set())
+            with self.assertRaises(p.Error):
+                p.expand_risks(bad)
+        self.assertEqual(calls, [good, bad])
+
+    def test_check_error_messages_are_exact(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            def git(*args):
+                subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+            git('init', '-q', '-b', 'main')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'test')
+            (root / 'migrations').mkdir()
+            alpha = root / 'migrations/20261001T0000Z_alpha.sql'
+            alpha.write_text('CREATE TABLE items(id int);')
+            beta = root / 'migrations/20261002T0000Z_beta.sql'
+            beta.write_text('ALTER TABLE items ADD COLUMN title text;')
+            gamma = root / 'migrations/20261003T0000Z_gamma.sql'
+            gamma.write_text('CREATE TABLE gamma(id int);')
+            inventory = {alpha.name: {
+                'sha256': hashlib.sha256(alpha.read_bytes()).hexdigest(),
+                'classification': 'additive', 'risks': []}}
+            (root / p.INVENTORY).write_text(json.dumps(inventory))
+            git('add', '.')
+            git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+            previous = {alpha.name, beta.name, gamma.name}
+            alpha.write_text('CREATE TABLE items(id bigint);')
+            beta.write_text('ALTER TABLE items ADD COLUMN title bigint;')
+            gamma.unlink()
+            down = root / 'migrations/20261004T0000Z_down.sql'
+            down.write_text('DROP TABLE items;')
+            inventory[alpha.name]['classification'] = 'legacy-risk'
+            (root / p.INVENTORY).write_text(json.dumps(inventory))
+            self.assertEqual(p.check(root, 'main', previous), [
+                p.INVENTORY+': historical classification is frozen',
+                alpha.name+': historical migration was changed or removed',
+                gamma.name+': merged migration is missing; merge main or restore it',
+                beta.name+': merged migration is frozen',
+                down.name+': down migrations are forbidden; roll back the application',
+            ])
 
     def test_expand_drops_only_proven_foreign_keys_with_restrict(self):
         with tempfile.TemporaryDirectory() as temp:
