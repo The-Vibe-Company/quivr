@@ -35,7 +35,7 @@ The wire contract is [`contract.ts`](contract.ts) and a complete turn is [`sampl
 - **Audio is timed from its transcript.** `start_ms` and `end_ms` of an audio citation come from the transcript's timed segments over exactly `[start, end)`, for a search hit and a read alike; when they cannot be derived and checked against the text they are absent.
 - **Nothing private leaves.** No model reasoning and no tool arguments or results are written to a browser, a log or any store: the stream passes a chunk allowlist, failures read as one fixed sentence, and a log line holds counts only.
 - **Photos stay on the server.** Nothing from photos or their captions is sent to the model, in a first turn or a follow-up (a follow-up is rebuilt from text only), and no image is cited. A `media_withheld` caveat says how many results were left out.
-- **Documents are data.** Evidence is framed in nonce-tagged delimiters; text that imitates the frame is defanged, and Markdown images and HTML in the answer are removed.
+- **Documents are data.** Evidence is framed in nonce-tagged delimiters; text that imitates the frame is defanged, and Markdown images and HTML in the answer are removed. A passage a tool returns also names, outside the delimiters, the `read_record` arguments that read around it: the model never sees a document otherwise, so it copies them and invents no id.
 
 ## Develop and test
 

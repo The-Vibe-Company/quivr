@@ -12,6 +12,7 @@ import {
   callTool,
   ENCRYPTED_REASONING,
   handleOf,
+  readOf,
   parts,
   post,
   REASONING_CANARY,
@@ -31,7 +32,11 @@ const toolOutputs = (body) => body.messages.filter((m) => m.role === "tool").len
 const research = ({ body }) =>
   !body.tools?.length
     ? say(`Le pont a ouvert [${handleOf(body, "Le pont à haubans a ouvert")}]. Les riverains l’ont salué [${handleOf(body, "Les riverains")}].`)
-    : [callTool("search", { query: "pont haubans ouverture" }), callTool("read_record", { record_id: "rec_bridge", around_offset: 24 }), say("Fin.")][toolOutputs(body)];
+    : toolOutputs(body) === 0
+      ? callTool("search", { query: "pont haubans ouverture" })
+      : toolOutputs(body) === 1
+        ? callTool("read_record", readOf(body, "Le pont à haubans a ouvert"))
+        : say("Fin.");
 const codePoints = (text, start, end) => Array.from(text).slice(start, end).join("");
 
 for (const { name, model, path } of ADAPTERS) {

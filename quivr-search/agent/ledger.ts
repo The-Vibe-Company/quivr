@@ -91,12 +91,27 @@ export function citationOf(e: Evidence): CitationData {
 const DELIMITER = /<(\/?)\s*quivr_evidence/giu;
 const defang = (text: string): string => text.replace(DELIMITER, "‹$1quivr_evidence");
 
-/** One passage as the model reads it: a handle, its provenance, and the text inside nonce-tagged delimiters. */
-export function frameEvidence(e: Evidence, nonce: string): string {
+/**
+ * Where to read around a passage, as `read_record` takes it. The research tools frame nothing else of a
+ * document, so this is how a model can name one: it copies these fields and invents none. Only a locator
+ * the tool would accept is shown.
+ */
+export function readLocator(e: Evidence): string | undefined {
+  if ([e.record_id, e.version_id, e.part_key].some((id) => id.length < 1 || id.length > 200)) return undefined;
+  return JSON.stringify({ record_id: e.record_id, version_id: e.version_id, part_key: e.part_key, around_offset: e.start });
+}
+
+/**
+ * One passage as the model reads it: a handle, its provenance, and the text inside nonce-tagged delimiters.
+ * `locator` adds the read locator to the head, outside the delimiters, for the tools that let the model read on;
+ * the answer's own evidence is framed without it.
+ */
+export function frameEvidence(e: Evidence, nonce: string, options: { locator?: boolean } = {}): string {
   const meta = [e.published_at ? `publié ${e.published_at.slice(0, 10)}` : "", e.source ?? "", e.modality === "audio" ? "audio" : ""]
     .filter(Boolean)
     .join(", ");
   const guess = e.low_confidence ? " (supposition du moteur, pas une preuve)" : "";
-  const head = `[${e.handle}] ${defang(e.title).replace(/\s+/gu, " ").slice(0, 160)}${meta ? ` (${defang(meta)})` : ""}${guess}`;
+  const locator = options.locator ? readLocator(e) : undefined;
+  const head = `[${e.handle}] ${defang(e.title).replace(/\s+/gu, " ").slice(0, 160)}${meta ? ` (${defang(meta)})` : ""}${guess}${locator ? ` · lecture : ${defang(locator)}` : ""}`;
   return `${head}\n<quivr_evidence nonce="${nonce}">${defang(e.quote)}</quivr_evidence>`;
 }

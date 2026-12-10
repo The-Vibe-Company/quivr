@@ -38,6 +38,19 @@ export function handleOf(request, snippet) {
 }
 
 /**
+ * The arguments of `read_record` for the passage that starts with `snippet`, copied from what the
+ * model was sent: the research tools' output is all it knows about a document, so a read that needs
+ * more than that cannot be made by a model, whatever a test script writes.
+ */
+export function readOf(request, snippet) {
+  const text = request.messages.map((m) => flat(m.content)).join("\n");
+  const escaped = snippet.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const match = new RegExp(`\\[\\d+\\] [^\\n]*lecture : (\\{[^\\n]*\\})\\n<quivr_evidence[^>]*>${escaped}`, "u").exec(text);
+  if (!match) throw new Error(`the model was never shown how to read the passage starting with ${JSON.stringify(snippet)}`);
+  return JSON.parse(match[1]);
+}
+
+/**
  * Starts the stubs and the agent.
  * @param {import("node:test").TestContext} t
  * @param {{ script?: Function, env?: Record<string,string>, lookup?: Function, mcp?: object, keepAliveMs?: number, readable?: string[], seed?: Function }} [options]

@@ -87,7 +87,7 @@ function signals(turn: Turn, result: Json): string[] {
 }
 
 function framed(turn: Turn, entries: Evidence[], notes: string[], empty: string): ModelText {
-  const body = entries.length ? entries.map((e) => frameEvidence(e, turn.options.nonce)).join("\n\n") : empty;
+  const body = entries.length ? entries.map((e) => frameEvidence(e, turn.options.nonce, { locator: true })).join("\n\n") : empty;
   return { text: notes.length ? `${body}\n\nSignaux :\n${notes.map((n) => `- ${n}`).join("\n")}` : body };
 }
 
@@ -288,7 +288,7 @@ export function buildTools(turn: Turn): ToolSet {
 
   const readRecord = tool({
     description:
-      "Lit un document déjà trouvé par `search` (record_id, et version_id du passage) autour d’une position : around_offset = début du passage. " +
+      "Lit le texte autour d’un passage déjà fourni. Recopie tels quels les champs du `lecture` de ce passage (record_id, version_id, part_key, around_offset) ; n’en invente aucun. " +
       "Renvoie les passages voisins numérotés [n]. Ne lit que des documents trouvés par une recherche.",
     inputSchema: z.object({
       record_id: z.string().min(1).max(200),

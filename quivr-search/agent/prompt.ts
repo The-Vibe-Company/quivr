@@ -19,7 +19,7 @@ ${EVIDENCE_RULES(options.nonce)}
 
 Méthode :
 ${deep ? "1. Commence par `facets` (dates, langues, sujets) pour savoir ce que contiennent les corpus, puis cible les recherches.\n2." : "1."} Lance des recherches courtes et variées (mots-clés ET formulations naturelles ; ${deep ? "plusieurs en parallèle" : "deux ou trois"} ; mode hybrid par défaut). Une question en français peut être couverte par des documents en anglais, et inversement : cherche dans les deux langues si besoin.
-${deep ? "3." : "2."} Quand un extrait est tronqué ou ne suffit pas, lis le document avec \`read_record\` autour de l’extrait (around_offset).
+${deep ? "3." : "2."} Quand un extrait est tronqué ou ne suffit pas, lis le texte voisin avec \`read_record\`, en recopiant le champ \`lecture\` du passage (record_id, version_id, part_key, around_offset), jamais un identifiant que tu n’as pas reçu.
 ${deep ? "4." : "3."} Dates : la date de publication (published_at) et la date d’arrivée dans Quivr (accepted_at) sont différentes. Pour une question sur « quand » ou sur une période, utilise la date de publication ; ne confonds pas la date d’un article avec celle de l’événement qu’il rapporte. Si un corpus est exclu faute de date, dis-le.
 ${deep ? "5." : "4."} Arrête-toi dès que les passages suffisent, ou qu’une recherche ciblée ne trouve rien : n’invente pas pour compléter. Ne produis pas la réponse finale maintenant : une étape de rédaction suivra.
 

@@ -1,0 +1,238 @@
+{
+  "corpus_id": "corpus_a",
+  "hit": {
+    "end": 388,
+    "part_key": "body",
+    "record_id": "rec_wire",
+    "start": 317,
+    "text": "Le pont à haubans a ouvert le 3 mars 2025 🌉 après deux ans de chantier.",
+    "version_id": "ver_wire"
+  },
+  "lookup": {
+    "request": {
+      "items": [
+        {
+          "record_id": "rec_wire",
+          "version_id": "ver_wire"
+        }
+      ]
+    },
+    "response": {
+      "items": [
+        {
+          "index": 0,
+          "record": {
+            "current_version_id": "ver_wire",
+            "record_id": "rec_wire",
+            "source": {
+              "corpus_id": "corpus_a",
+              "namespace": "feed",
+              "record_key": "rec_wire"
+            },
+            "withdrawn": false
+          },
+          "version": {
+            "accepted_at": "2026-11-01T00:00:00Z",
+            "availability": {
+              "is_current": true,
+              "searchable": true,
+              "state": "retrieval_ready"
+            },
+            "manifest": {
+              "kind": "manifest",
+              "parts": [
+                {
+                  "content": {
+                    "kind": "text",
+                    "text": "Chronique des travaux du quartier, première partie : le calendrier du chantier, les entreprises retenues et les réunions publiques prévues au printemps.\n\nLe conseil de quartier a examiné les plans, les accès provisoires et les déviations de circulation, puis il a demandé un point d’étape à chaque fin de trimestre.\n\nLe pont à haubans a ouvert le 3 mars 2025 🌉 après deux ans de chantier.\n\nLes riverains ont salué l’ouverture, tout en regrettant que l’éclairage des quais ne soit pas encore terminé, selon le compte rendu de la mairie.\n\nDeuxième partie : le bilan financier, les avenants signés en cours de chantier et la répartition des coûts entre les partenaires du projet.\n\nTroisième partie : les prochaines étapes, la réfection des quais, la plantation d’arbres et l’ouverture d’une piste cyclable le long de la rive."
+                  },
+                  "key": "body",
+                  "role": "body"
+                }
+              ]
+            },
+            "processing": {
+              "state": "idle"
+            },
+            "record_id": "rec_wire",
+            "relations": [],
+            "steps": {
+              "accepted_at": "2026-11-01T00:00:00Z",
+              "materialized_at": "2026-11-01T00:00:00Z"
+            },
+            "version_id": "ver_wire"
+          }
+        }
+      ]
+    }
+  },
+  "note": "Recorded by TestMCPWireTheResearchAgentReads in internal/transport/httpapi; rewrite with QUIVR_RECORD_MCP_WIRE=1.",
+  "part_text": "Chronique des travaux du quartier, première partie : le calendrier du chantier, les entreprises retenues et les réunions publiques prévues au printemps.\n\nLe conseil de quartier a examiné les plans, les accès provisoires et les déviations de circulation, puis il a demandé un point d’étape à chaque fin de trimestre.\n\nLe pont à haubans a ouvert le 3 mars 2025 🌉 après deux ans de chantier.\n\nLes riverains ont salué l’ouverture, tout en regrettant que l’éclairage des quais ne soit pas encore terminé, selon le compte rendu de la mairie.\n\nDeuxième partie : le bilan financier, les avenants signés en cours de chantier et la répartition des coûts entre les partenaires du projet.\n\nTroisième partie : les prochaines étapes, la réfection des quais, la plantation d’arbres et l’ouverture d’une piste cyclable le long de la rive.",
+  "reads": [
+    {
+      "request": {
+        "around_offset": 317,
+        "max_chars": 200,
+        "part_keys": [
+          "body"
+        ],
+        "record_id": "rec_wire",
+        "version_id": "ver_wire"
+      },
+      "response": {
+        "is_current": true,
+        "record": {
+          "current_version_id": "ver_wire",
+          "record_id": "rec_wire",
+          "source": {
+            "corpus_id": "corpus_a",
+            "namespace": "feed",
+            "record_key": "rec_wire"
+          },
+          "withdrawn": false
+        },
+        "version": {
+          "accepted_at": "2026-11-01T00:00:00Z",
+          "availability": {
+            "is_current": true,
+            "searchable": true,
+            "state": "retrieval_ready"
+          },
+          "manifest": {
+            "kind": "manifest",
+            "parts": [
+              {
+                "content": {
+                  "kind": "text",
+                  "text": "es et les déviations de circulation, puis il a demandé un point d’étape à chaque fin de trimestre.\n\nLe pont à haubans a ouvert le 3 mars 2025 🌉 après deux ans de chantier.\n\nLes riverains ont salué l’o"
+                },
+                "has_more": true,
+                "key": "body",
+                "role": "body",
+                "total_codepoints": 822,
+                "window_end": 417,
+                "window_start": 217
+              }
+            ]
+          },
+          "processing": {
+            "state": "idle"
+          },
+          "record_id": "rec_wire",
+          "relations": [],
+          "steps": {
+            "accepted_at": "2026-11-01T00:00:00Z",
+            "materialized_at": "2026-11-01T00:00:00Z"
+          },
+          "version_id": "ver_wire"
+        },
+        "withdrawn": false
+      }
+    },
+    {
+      "request": {
+        "max_chars": 200,
+        "offset": 217,
+        "part_keys": [
+          "body"
+        ],
+        "record_id": "rec_wire",
+        "version_id": "ver_wire"
+      },
+      "response": {
+        "is_current": true,
+        "record": {
+          "current_version_id": "ver_wire",
+          "record_id": "rec_wire",
+          "source": {
+            "corpus_id": "corpus_a",
+            "namespace": "feed",
+            "record_key": "rec_wire"
+          },
+          "withdrawn": false
+        },
+        "version": {
+          "accepted_at": "2026-11-01T00:00:00Z",
+          "availability": {
+            "is_current": true,
+            "searchable": true,
+            "state": "retrieval_ready"
+          },
+          "manifest": {
+            "kind": "manifest",
+            "parts": [
+              {
+                "content": {
+                  "kind": "text",
+                  "text": "es et les déviations de circulation, puis il a demandé un point d’étape à chaque fin de trimestre.\n\nLe pont à haubans a ouvert le 3 mars 2025 🌉 après deux ans de chantier.\n\nLes riverains ont salué l’o"
+                },
+                "has_more": true,
+                "key": "body",
+                "role": "body",
+                "total_codepoints": 822,
+                "window_end": 417,
+                "window_start": 217
+              }
+            ]
+          },
+          "processing": {
+            "state": "idle"
+          },
+          "record_id": "rec_wire",
+          "relations": [],
+          "steps": {
+            "accepted_at": "2026-11-01T00:00:00Z",
+            "materialized_at": "2026-11-01T00:00:00Z"
+          },
+          "version_id": "ver_wire"
+        },
+        "withdrawn": false
+      }
+    }
+  ],
+  "search": {
+    "degraded": [],
+    "excluded_corpora": [],
+    "items": [
+      {
+        "accepted_at": "2026-11-01T00:00:00Z",
+        "availability": {
+          "is_current": true,
+          "searchable": true,
+          "state": "retrieval_ready"
+        },
+        "common_metadata": {
+          "language": "fr",
+          "published_at": "2025-03-03T08:00:00Z",
+          "source": "chronique-locale"
+        },
+        "excerpt": {
+          "coordinate_system": "unicode_codepoint",
+          "end": 388,
+          "start": 317,
+          "text": "Le pont à haubans a ouvert le 3 mars 2025 🌉 après deux ans de chantier."
+        },
+        "explanation": "closest passage",
+        "modality": "text",
+        "part_key": "body",
+        "projection_generation_id": "pg_wire",
+        "rank": 1,
+        "record_id": "rec_wire",
+        "segment_id": "seg_wire",
+        "segmentation_id": "sgm_wire",
+        "source": {
+          "corpus_id": "corpus_a",
+          "namespace": "feed",
+          "record_key": "rec_wire"
+        },
+        "title": "Chronique des travaux",
+        "version_id": "ver_wire"
+      }
+    ],
+    "low_confidence": false,
+    "retrieval_profile": {
+      "name": "core.retrieve/default",
+      "version": "plugin:core.retrieve@1/default"
+    }
+  }
+}
