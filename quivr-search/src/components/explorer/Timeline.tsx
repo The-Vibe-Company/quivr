@@ -18,13 +18,18 @@ const STEP: Record<Interval, string> = { day: "par jour", month: "par mois", yea
 const LABEL_PX = 110;
 
 /** The width an element is drawn at, followed as it changes. */
-function useWidth<T extends HTMLElement>() {
+function useWidth<T extends HTMLElement>(onResize?: () => void) {
   const ref = useRef<T>(null);
   const [width, setWidth] = useState(0);
+  const onResizeRef = useRef(onResize);
+  onResizeRef.current = onResize;
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
-    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    const observer = new ResizeObserver(([entry]) => {
+      onResizeRef.current?.();
+      setWidth(entry.contentRect.width);
+    });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
@@ -114,7 +119,67 @@ export const Timeline = memo(function Timeline({
     ? periodsBetween(span.from, span.to, interval) || (facet?.values || []).map(({ value }) => String(value))
     : [], [span, interval, facet]);
   const most = useMemo(() => Math.max(1, ...counts.values()), [counts]);
-  const [bars, width] = useWidth<HTMLDivElement>();
+  const periodIndex = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < periods.length; i++) {
+      if (!map.has(periods[i])) map.set(periods[i], i);
+    }
+    return map;
+  }, [periods]);
+  const periodLabels = useMemo(() => periods.map(periodLabel), [periods]);
+  const prefixCounts = useMemo(() => {
+    const prefix = new Array<number>(periods.length + 1);
+    prefix[0] = 0;
+    for (let i = 0; i < periods.length; i++) {
+      prefix[i + 1] = prefix[i] + (counts.get(periods[i]) || 0);
+    }
+    return prefix;
+  }, [periods, counts]);
+  const rangeOverlap = useMemo(() => {
+    if (!range) return { first: -1, count: 0 };
+    let first = -1;
+    let count = 0;
+    for (let i = 0; i < periods.length; i++) {
+      if (overlaps(periods[i], range)) {
+        if (first < 0) first = i;
+        count++;
+      }
+    }
+    return { first, count };
+  }, [periods, range]);
+
+  const boxRef = useRef<{ left: number; width: number } | null>(null);
+  const invalidateBox = useCallback(() => {
+    boxRef.current = null;
+  }, []);
+  const [bars, width] = useWidth<HTMLDivElement>(invalidateBox);
+  useEffect(() => {
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      const el = bars.current;
+      if (
+        !el ||
+        target === window ||
+        target === document ||
+        (target instanceof Node && target.contains(el))
+      ) {
+        invalidateBox();
+      }
+    };
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("resize", invalidateBox, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll, { capture: true });
+      window.removeEventListener("resize", invalidateBox);
+    };
+  }, [bars, invalidateBox]);
+  const measureBox = useCallback(() => {
+    const rect = bars.current?.getBoundingClientRect();
+    const box = rect && rect.width > 0 ? { left: rect.left, width: rect.width } : null;
+    boxRef.current = box;
+    return box;
+  }, [bars]);
+
   // A drag in progress: the period it started on and the one under the
   // pointer, by name, so new counts arriving meanwhile cannot shift it.
   const [drag, setDrag] = useState<{ anchor: string; at: string } | null>(null);
@@ -127,25 +192,31 @@ export const Timeline = memo(function Timeline({
     to: periods[Math.max(i, j)],
   }), [periods]);
   // A drag over periods no longer drawn is dropped.
-  const dragged = useMemo(() =>
-    drag && periods.includes(drag.anchor) && periods.includes(drag.at)
-      ? between(periods.indexOf(drag.anchor), periods.indexOf(drag.at))
-      : undefined, [drag, periods, between]);
+  const dragSpan = useMemo(() => {
+    if (!drag) return undefined;
+    const anchor = periodIndex.get(drag.anchor);
+    const at = periodIndex.get(drag.at);
+    if (anchor === undefined || at === undefined) return undefined;
+    const lo = Math.min(anchor, at);
+    const hi = Math.max(anchor, at);
+    return { lo, hi, range: { from: periods[lo], to: periods[hi] } };
+  }, [drag, periodIndex, periods]);
+  const dragged = dragSpan?.range;
   const picked = dragged || range;
-  const indexAt = (x: number) => {
-    const box = bars.current?.getBoundingClientRect();
-    if (!box || !periods.length) return -1;
+  const indexAt = (x: number, fresh = false) => {
+    if (!periods.length) return -1;
+    const box = fresh ? measureBox() : (boxRef.current ?? measureBox());
+    if (!box) return -1;
     return Math.max(0, Math.min(periods.length - 1, Math.floor(((x - box.left) / box.width) * periods.length)));
   };
   // A Shift+click extends the range from its first period.
   const extend = useCallback((i: number) => {
-    const from = range ? periods.findIndex((p) => overlaps(p, range)) : -1;
-    return from >= 0 ? between(from, i) : between(i, i);
-  }, [range, periods, between]);
+    return rangeOverlap.first >= 0 ? between(rangeOverlap.first, i) : between(i, i);
+  }, [rangeOverlap.first, between]);
 
   const down = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
-    const i = indexAt(event.clientX);
+    const i = indexAt(event.clientX, true);
     if (i < 0) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     setDrag({ anchor: periods[i], at: periods[i] });
@@ -159,10 +230,16 @@ export const Timeline = memo(function Timeline({
     if (!drag) return;
     setDrag(null);
     if (!dragged) return;
-    onRange(event.shiftKey && drag.anchor === drag.at ? extend(periods.indexOf(drag.at)) : dragged);
+    const at = periodIndex.get(drag.at);
+    onRange(event.shiftKey && drag.anchor === drag.at && at !== undefined ? extend(at) : dragged);
   };
   // One stop in the tab order: ← → Début Fin move along the bars.
-  const current = focused && periods.includes(focused) ? focused : periods.find((p) => range && overlaps(p, range)) || periods.at(-1);
+  const current =
+    focused && periodIndex.has(focused)
+      ? focused
+      : rangeOverlap.first >= 0
+        ? periods[rangeOverlap.first]
+        : periods.at(-1);
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
     const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button")];
     const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
@@ -178,18 +255,18 @@ export const Timeline = memo(function Timeline({
   };
 
   // A range can be zoomed into unless it is one day already drawn alone.
-  const zoomable =
-    !!range && (periods.filter((p) => overlaps(p, range)).length > 1 || interval !== "day");
+  const zoomable = !!range && (rangeOverlap.count > 1 || interval !== "day");
   // The caption reads the bar under the pointer, else the range being
   // dragged, else the span and its step.
-  const read = drag ? undefined : hover && periods.includes(hover) ? hover : undefined;
+  const readIndex = !drag && hover ? (periodIndex.get(hover) ?? -1) : -1;
+  const read = readIndex >= 0 ? periods[readIndex] : undefined;
   const readCount = read ? counts.get(read) || 0 : 0;
-  const draggedCount = dragged
-    ? periods.filter((p) => overlaps(p, dragged)).reduce((n, p) => n + (counts.get(p) || 0), 0)
-    : 0;
-  const ticks = useMemo(() => ticksOf(periods, interval, width), [periods, interval, width]);
+  const draggedCount = dragSpan ? prefixCounts[dragSpan.hi + 1] - prefixCounts[dragSpan.lo] : 0;
+  const ticks = useMemo(
+    () => ticksOf(periods, interval, width).map((i) => ({ index: i, period: periods[i], label: tickLabel(periods[i], interval) })),
+    [periods, interval, width],
+  );
   // Hover only changes the caption and the highlight on one bar.
-  const readIndex = read ? periods.indexOf(read) : -1;
   useLayoutEffect(() => {
     const bar = bars.current?.children[readIndex];
     bar?.setAttribute("data-hover", "true");
@@ -199,7 +276,7 @@ export const Timeline = memo(function Timeline({
   const barButtons = useMemo(() => periods.map((p, i) => {
     const count = counts.get(p) || 0;
     const documents = `${estimateLabel(count, approximate)} ${count > 1 ? "documents" : "document"}`;
-    const inside = !!picked && overlaps(p, picked);
+    const inside = dragSpan ? i >= dragSpan.lo && i <= dragSpan.hi : !!range && overlaps(p, range);
     return (
       <button
         key={p}
@@ -209,7 +286,7 @@ export const Timeline = memo(function Timeline({
         data-outside={(picked && !inside) || undefined}
         tabIndex={p === current ? 0 : -1}
         onFocus={() => setFocused(p)}
-        aria-label={`${periodLabel(p)} : ${documents}`}
+        aria-label={`${periodLabels[i]} : ${documents}`}
         onClick={(event) => {
           // A pointer picks on release, over the whole drag; keys pick here.
           if (event.detail !== 0) return;
@@ -223,14 +300,14 @@ export const Timeline = memo(function Timeline({
         />
       </button>
     );
-  }), [periods, counts, most, approximate, picked, current, onRange, extend, between]);
+  }), [periods, periodLabels, counts, most, approximate, dragSpan, range, picked, current, onRange, extend, between]);
   return (
     <section className="timeline" aria-label="Chronologie" data-stale={stale || undefined}>
       <div className="timeline-head">
         <p className="timeline-caption" aria-hidden={read || dragged ? true : undefined}>
           {read ? (
             <>
-              <strong>{periodLabel(read)}</strong>
+              <strong>{periodLabels[readIndex]}</strong>
               <span className="timeline-figure">
                 {estimateLabel(readCount, approximate)} document{readCount > 1 ? "s" : ""}
               </span>
@@ -286,10 +363,14 @@ export const Timeline = memo(function Timeline({
         data-empty={!periods.length || undefined}
         data-dense={periods.length > 90 || undefined}
         data-dragging={dragged ? true : undefined}
+        onPointerEnter={periods.length ? measureBox : undefined}
         onPointerDown={periods.length ? down : undefined}
         onPointerMove={periods.length ? move : undefined}
         onPointerUp={up}
-        onPointerLeave={() => setHover(undefined)}
+        onPointerLeave={() => {
+          if (!drag) invalidateBox();
+          setHover(undefined);
+        }}
         onPointerCancel={() => setDrag(null)}
         onKeyDown={keys}
       >
@@ -297,14 +378,14 @@ export const Timeline = memo(function Timeline({
       </div>
       <div className="timeline-axis" aria-hidden="true">
         {periods.length > 0 &&
-          ticks.map((i) => (
+          ticks.map(({ index: i, period, label }) => (
             <span
-              key={periods[i]}
+              key={period}
               style={{ left: `${((i + 0.5) / periods.length) * 100}%` }}
               // Labels at the ends lean inwards rather than overflow.
               data-edge={i / periods.length < 0.04 ? "start" : i / periods.length > 0.94 ? "end" : undefined}
             >
-              {tickLabel(periods[i], interval)}
+              {label}
             </span>
           ))}
       </div>
