@@ -1,6 +1,7 @@
 package weaviate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -357,4 +358,75 @@ func TestUpdateLexicalTextProbePanicRecovered(t *testing.T) {
 	if !errors.Is(err, retrieval.ErrUnavailable) {
 		t.Fatalf("err = %v, want ErrUnavailable", err)
 	}
+}
+
+// lexical500mPerfLegacyPatchBody reproduces the map[string]any body that
+// UpdateLexicalText used before the pre-encoded PATCH pipeline, so the fast
+// encoder can be checked byte-for-byte and measured against it.
+func lexical500mPerfLegacyPatchBody(class, objectID, lexicalText, tenant string) []byte {
+	body := map[string]any{
+		"class":      class,
+		"id":         objectID,
+		"properties": map[string]any{lexicalProperty: lexicalText},
+	}
+	if tenant != "" {
+		body["tenant"] = tenant
+	}
+	raw, _ := json.Marshal(body)
+	return raw
+}
+
+func TestLexical500mPerfPatchBodyMatchesLegacyJSON(t *testing.T) {
+	cases := []struct {
+		name        string
+		class       string
+		objectID    string
+		lexicalText string
+		tenant      string
+	}{
+		{name: "plain", class: "LexicalPerf", objectID: "obj-1", lexicalText: "solar panel installation", tenant: "tenant-a"},
+		{name: "no tenant", class: "LexicalPerf", objectID: "obj-1", lexicalText: "solar panel installation"},
+		{name: "controls", class: "LexicalPerf", objectID: "obj-2", lexicalText: "solar\nphotovoltaic\t\"array\"\\", tenant: "tenant-a"},
+		{name: "html escapes", class: "LexicalPerf", objectID: "obj-3", lexicalText: "<script>&value</script>", tenant: "tenant-a"},
+		{name: "line separators", class: "LexicalPerf", objectID: "obj-4", lexicalText: "a\u2028b\u2029c", tenant: "tenant-a"},
+		{name: "invalid utf8", class: "LexicalPerf", objectID: "obj-5", lexicalText: string([]byte{'a', 0xff, 'b'}), tenant: "tenant-a"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := lexical500mPerfLegacyPatchBody(tc.class, tc.objectID, tc.lexicalText, tc.tenant)
+			got := appendLexicalPatchBody(make([]byte, 0, len(want)+32), tc.class, tc.objectID, tc.lexicalText, tc.tenant)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("fast PATCH body differs from legacy encoding:\n got %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkLexical500mPerfPatchBody(b *testing.B) {
+	const (
+		class       = "LexicalPerf"
+		objectID    = "obj-000123"
+		lexicalText = "solar panel installation\nphotovoltaic array\nrenewable energy"
+		tenant      = "tenant-a"
+	)
+	b.Run("legacy_map_json", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if len(lexical500mPerfLegacyPatchBody(class, objectID, lexicalText, tenant)) == 0 {
+				b.Fatal("empty body")
+			}
+		}
+	})
+	b.Run("pooled_preencoded", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			buf := lexicalPatchBodyPool.Get().(*bytes.Buffer)
+			buf.Grow(len(class) + len(objectID) + len(lexicalText) + len(tenant) + 96)
+			body := appendLexicalPatchBody(buf.AvailableBuffer(), class, objectID, lexicalText, tenant)
+			if len(body) == 0 {
+				b.Fatal("empty body")
+			}
+			releaseLexicalPatchBody(buf)
+		}
+	})
 }
