@@ -12,6 +12,29 @@ const SNAPSHOT_ITEMS = 300;
 const DAY_PAGE = 40;
 const MAX_CLIENTS = 200;
 const KEEPALIVE_MS = 15000;
+// The merged topics follow catalog.mjs: complete answers stay fresh longer
+// than ones still being built, and the cache stays bounded.
+const TOPICS_FRESH_MS = 15000;
+const TOPICS_PARTIAL_MS = 2000;
+const TOPICS_TTL_MS = 60000;
+const MAX_CACHED_TOPICS = 100;
+
+// SSE frames for the same event and data object are built once, however many
+// browsers are following the corpora. A status frame stays per client.
+const frames = new WeakMap();
+function serializedFrame(event, data) {
+  if (!data || (typeof data !== "object" && typeof data !== "function")) {
+    return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  }
+  let byEvent = frames.get(data);
+  if (!byEvent) frames.set(data, (byEvent = new Map()));
+  let text = byEvent.get(event);
+  if (text === undefined) {
+    text = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    byEvent.set(event, text);
+  }
+  return text;
+}
 
 /** Adds b's counts into a: numbers, maps of numbers and lists of numbers. */
 function add(a, b) {
@@ -60,6 +83,55 @@ export function createViews({ feedFor, indexFor, upstream }) {
   }, KEEPALIVE_MS);
   keepalive.unref();
 
+  const topicCache = new Map();
+  const topicReads = new Map();
+
+  /** The newest titles of every corpus, merged as for one corpus (catalog.mjs). */
+  async function mergeTopics(corpora, q) {
+    const answers = await Promise.all(corpora.map((id) => indexFor(id).titles(q)));
+    // The newest TOPIC_TITLES over every corpus, as for one.
+    const known = answers.flatMap((a) => a.known);
+    const kept = known.length > TOPIC_TITLES ? known.sort((a, b) => b.at - a.at).slice(0, TOPIC_TITLES) : known;
+    const status = progress(answers.map(statusOf));
+    return {
+      items: topics(kept.map((k) => k.title), TOPICS),
+      ...status,
+      partial: status.partial || kept.length < known.length,
+      as_of: new Date().toISOString(),
+    };
+  }
+
+  /** A merged answer, reused while fresh and shared by callers reading it now. */
+  function cachedTopics(corpora, q) {
+    const key = JSON.stringify([corpora, q]);
+    const now = Date.now();
+    const hit = topicCache.get(key);
+    if (hit) {
+      const ttl = hit.value.building || hit.value.partial ? TOPICS_PARTIAL_MS : TOPICS_FRESH_MS;
+      if (now - hit.at < ttl) return hit.value;
+      topicCache.delete(key);
+    }
+    const reading = topicReads.get(key);
+    if (reading) return reading;
+    const pending = mergeTopics(corpora, q)
+      .then((value) => {
+        const at = Date.now();
+        topicCache.delete(key);
+        topicCache.set(key, { at, value });
+        for (const [cached, entry] of topicCache) {
+          if (at - entry.at < TOPICS_TTL_MS) break;
+          topicCache.delete(cached);
+        }
+        while (topicCache.size > MAX_CACHED_TOPICS) topicCache.delete(topicCache.keys().next().value);
+        return value;
+      })
+      .finally(() => {
+        if (topicReads.get(key) === pending) topicReads.delete(key);
+      });
+    topicReads.set(key, pending);
+    return pending;
+  }
+
   return {
     async snapshot(corpora) {
       if (corpora.length === 1) return feedFor(corpora[0]).snapshot();
@@ -85,7 +157,10 @@ export function createViews({ feedFor, indexFor, upstream }) {
           stop();
           return res.headersSent ? res.end() : res.destroy();
         }
-        const text = `event: ${event}\ndata: ${JSON.stringify(event === "status" ? { live: live() } : data)}\n\n`;
+        const text =
+          event === "status"
+            ? `event: status\ndata: ${JSON.stringify({ live: live() })}\n\n`
+            : serializedFrame(event, data);
         if (waiting) waiting.push(text);
         else res.write(text);
       };
@@ -134,12 +209,12 @@ export function createViews({ feedFor, indexFor, upstream }) {
       const records = response.data.items || [];
       // Each corpus's feed describes its own Records; the listing's order holds.
       const described = new Map();
-      // One corpus after the other, so the page reads Versions a few at a time.
-      for (const id of corpora) {
-        const own = records.filter((record) => record.source?.corpus_id === id);
-        if (!own.length) continue;
-        for (const item of await feedFor(id).describeRecords(own)) described.set(item.record_id, item);
-      }
+      // The corpora hydrate together, then the page follows the listing order.
+      const groups = corpora
+        .map((id) => ({ id, own: records.filter((record) => record.source?.corpus_id === id) }))
+        .filter(({ own }) => own.length);
+      const answers = await Promise.all(groups.map(({ id, own }) => feedFor(id).describeRecords(own)));
+      for (const answer of answers) for (const item of answer) described.set(item.record_id, item);
       const page = { items: records.map((r) => described.get(r.record_id)).filter(Boolean) };
       if (response.data.next_page_cursor) page.next_cursor = response.data.next_page_cursor;
       return page;
@@ -162,17 +237,7 @@ export function createViews({ feedFor, indexFor, upstream }) {
     },
     async topics(corpora, q) {
       if (corpora.length === 1) return indexFor(corpora[0]).topics(q);
-      const answers = await Promise.all(corpora.map((id) => indexFor(id).titles(q)));
-      // The newest TOPIC_TITLES over every corpus, as for one.
-      const known = answers.flatMap((a) => a.known);
-      const kept = known.length > TOPIC_TITLES ? known.sort((a, b) => b.at - a.at).slice(0, TOPIC_TITLES) : known;
-      const status = progress(answers.map(statusOf));
-      return {
-        items: topics(kept.map((k) => k.title), TOPICS),
-        ...status,
-        partial: status.partial || kept.length < known.length,
-        as_of: new Date().toISOString(),
-      };
+      return cachedTopics(corpora, q);
     },
   };
 }
