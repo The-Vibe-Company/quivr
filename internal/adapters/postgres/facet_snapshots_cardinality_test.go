@@ -117,9 +117,17 @@ func TestFastFacetsServeSnapshotsOfHighCardinalityCorpora(t *testing.T) {
 		"metadata.subjects": {Value: "common", Count: 30},
 	}
 	for _, item := range got.Items {
-		if len(item.Buckets) == 0 || item.Buckets[0] != wantHead[item.Field] {
-			t.Fatalf("%s buckets = %v, want first %v", item.Field, item.Buckets, wantHead[item.Field])
+		want, ok := wantHead[item.Field]
+		if !ok {
+			t.Fatalf("unexpected or duplicate facet %q", item.Field)
 		}
+		if len(item.Buckets) == 0 || item.Buckets[0] != want {
+			t.Fatalf("%s buckets = %v, want first %v", item.Field, item.Buckets, want)
+		}
+		delete(wantHead, item.Field)
+	}
+	if len(wantHead) != 0 {
+		t.Fatalf("missing snapshot facets: %v", wantHead)
 	}
 	// The subjects of the large Corpus were counted from the values the
 	// refresh could hold, and the answer says so.

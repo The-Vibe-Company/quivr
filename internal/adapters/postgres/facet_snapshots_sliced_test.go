@@ -8,18 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"net"
 	"reflect"
-	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -37,7 +32,7 @@ func sliceContainsID(s snapshotSlice, id string) bool {
 }
 
 // Owns keyspace partitioning invariants, SQL placeholder completeness,
-// accumulator exactness & memory/cardinality budgets, and backoff decay/reset.
+// accumulator exactness & memory/cardinality budgets, and backoff decay and peer recovery.
 func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 	t.Parallel()
 
@@ -372,530 +367,16 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 	})
 }
 
-type slicedWireMockState struct {
-	mu                 sync.Mutex
-	estimatedRecords   int64
-	leaseDuration      time.Duration // default facetSnapshotLease when 0
-	storedTakenAt      *time.Time
-	failSliceAt        int // 1-based slice call index that returns failErrCode, 0 = disabled
-	failErrCode        string
-	routeChangeAtSlice int // 1-based slice call index that returns routeOK=false, 0 = disabled
-	leaseLostOnRenew   bool
-	sliceSQLs          []string
-	beginQueries       []string
-	rollbackCount      int
-	backoffSeconds     []float64
-	clearedLeaseCount  int
-	publishedCount     int
-	snapshotCallCount  int
-	renewCallCount     int
+// The tracer observes real transactions and lets the test change database state
+// at a query boundary. PostgreSQL executes every statement and returns its rows.
+type snapshotRefreshTrace func(context.Context, *pgx.Conn, string)
+
+func (trace snapshotRefreshTrace) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	trace(ctx, conn, data.SQL)
+	return ctx
 }
 
-func newSlicedWireMockPool(t *testing.T, state *slicedWireMockState) *pgxpool.Pool {
-	t.Helper()
-
-	const (
-		oidBool        = 16
-		oidInt8        = 20
-		oidInt4        = 23
-		oidText        = 25
-		oidFloat8      = 701
-		oidBoolArray   = 1000
-		oidInt4Array   = 1007
-		oidTextArray   = 1009
-		oidTimestamptz = 1184
-		oidJSONB       = 3802
-	)
-
-	paramOIDsFor := func(sql string) []uint32 {
-		switch {
-		case strings.Contains(sql, "INSERT INTO facet_snapshots"):
-			return []uint32{oidText, oidText, oidText, oidFloat8, oidFloat8, oidFloat8}
-		case strings.Contains(sql, "corpus_record_totals"):
-			return []uint32{oidText, oidText, oidText, oidText}
-		case strings.Contains(sql, "SET refreshing_until=NULL"):
-			return []uint32{oidText, oidText, oidTimestamptz}
-		case strings.Contains(sql, "SET refreshing_until=now()+"):
-			return []uint32{oidText, oidText, oidFloat8, oidTimestamptz}
-		case strings.Contains(sql, "SET generation_id=$3"):
-			return []uint32{oidText, oidText, oidText, oidJSONB, oidTimestamptz, oidInt8, oidTimestamptz}
-		case strings.Contains(sql, "/* facet snapshot */"):
-			maxIdx := 0
-			for _, m := range facetSample500mPerfPlaceholderRe.FindAllStringSubmatch(sql, -1) {
-				if idx, err := strconv.Atoi(m[1]); err == nil && idx > maxIdx {
-					maxIdx = idx
-				}
-			}
-			oids := make([]uint32, maxIdx)
-			for i := range oids {
-				oids[i] = oidText
-			}
-			if strings.Contains(sql, "slice_totals") && maxIdx >= 3 {
-				oids[maxIdx-3], oids[maxIdx-2], oids[maxIdx-1] = oidTextArray, oidBoolArray, oidBoolArray
-			} else if strings.Contains(sql, "WITH ORDINALITY AS f(field,is_date,lim,legacy,ordinal)") && maxIdx >= 4 {
-				oids[maxIdx-4], oids[maxIdx-3], oids[maxIdx-2], oids[maxIdx-1] = oidTextArray, oidBoolArray, oidInt4Array, oidBoolArray
-			}
-			return oids
-		default:
-			return nil
-		}
-	}
-
-	fieldsFor := func(sql string) []pgproto3.FieldDescription {
-		col := func(name string, oid uint32) pgproto3.FieldDescription {
-			return pgproto3.FieldDescription{Name: []byte(name), DataTypeOID: oid, Format: 0}
-		}
-		switch {
-		case strings.Contains(sql, "INSERT INTO facet_snapshots"):
-			return []pgproto3.FieldDescription{
-				col("clock_timestamp", oidTimestamptz),
-				col("refreshing_until", oidTimestamptz),
-				col("taken_at", oidTimestamptz),
-			}
-		case strings.Contains(sql, "RETURNING refreshing_until"):
-			return []pgproto3.FieldDescription{col("refreshing_until", oidTimestamptz)}
-		case strings.Contains(sql, "corpus_record_totals"):
-			return []pgproto3.FieldDescription{col("total", oidInt8)}
-		case strings.Contains(sql, "/* facet snapshot */"):
-			return []pgproto3.FieldDescription{
-				col("ok", oidBool), col("mask", oidInt4), col("idx", oidInt4), col("value", oidJSONB), col("count", oidInt8),
-			}
-		default:
-			return nil
-		}
-	}
-
-	encodeCell := func(oid uint32, text []byte, format int16) []byte {
-		if text == nil || format == 0 {
-			return text
-		}
-		switch oid {
-		case oidBool:
-			if string(text) == "t" {
-				return []byte{1}
-			}
-			return []byte{0}
-		case oidInt4:
-			v, _ := strconv.ParseInt(string(text), 10, 32)
-			var buf [4]byte
-			binary.BigEndian.PutUint32(buf[:], uint32(int32(v)))
-			return buf[:]
-		case oidInt8:
-			v, _ := strconv.ParseInt(string(text), 10, 64)
-			var buf [8]byte
-			binary.BigEndian.PutUint64(buf[:], uint64(v))
-			return buf[:]
-		case oidTimestamptz:
-			ts, _ := time.Parse(time.RFC3339Nano, string(text))
-			micros := ts.UTC().Sub(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).Microseconds()
-			var buf [8]byte
-			binary.BigEndian.PutUint64(buf[:], uint64(micros))
-			return buf[:]
-		case oidJSONB:
-			return append([]byte{1}, text...)
-		default:
-			return text
-		}
-	}
-
-	serveConn := func(server net.Conn) {
-		defer server.Close()
-		b := pgproto3.NewBackend(server, server)
-		startup, err := b.ReceiveStartupMessage()
-		if err != nil {
-			return
-		}
-		if _, ok := startup.(*pgproto3.SSLRequest); ok {
-			if _, err = server.Write([]byte{'N'}); err != nil {
-				return
-			}
-			if _, err = b.ReceiveStartupMessage(); err != nil {
-				return
-			}
-		}
-		for _, m := range []pgproto3.BackendMessage{
-			&pgproto3.AuthenticationOk{},
-			&pgproto3.ParameterStatus{Name: "server_version", Value: "17.12"},
-			&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"},
-			&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"},
-			&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}},
-			&pgproto3.ReadyForQuery{TxStatus: 'I'},
-		} {
-			b.Send(m)
-		}
-		if err = b.Flush(); err != nil {
-			return
-		}
-
-		stmts := map[string]string{}
-		var boundSQL string
-		var boundParams [][]byte
-		var boundParamFormats, boundResultFormats []int16
-		txStatus := byte('I')
-		for {
-			msg, err := b.Receive()
-			if err != nil {
-				return
-			}
-			switch m := msg.(type) {
-			case *pgproto3.Terminate:
-				return
-			case *pgproto3.Query:
-				for _, part := range strings.Split(m.String, ";") {
-					stmt := strings.TrimSpace(part)
-					if stmt == "" {
-						continue
-					}
-					upper := strings.ToUpper(stmt)
-					switch {
-					case strings.HasPrefix(upper, "BEGIN"):
-						txStatus = 'T'
-						state.mu.Lock()
-						state.beginQueries = append(state.beginQueries, m.String)
-						state.mu.Unlock()
-						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
-					case strings.HasPrefix(upper, "ROLLBACK"):
-						txStatus = 'I'
-						state.mu.Lock()
-						state.rollbackCount++
-						state.mu.Unlock()
-						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")})
-					case strings.HasPrefix(upper, "SET "):
-						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SET")})
-					default:
-						b.Send(&pgproto3.CommandComplete{CommandTag: []byte("OK")})
-					}
-				}
-				b.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
-				if err = b.Flush(); err != nil {
-					return
-				}
-			case *pgproto3.Parse:
-				stmts[m.Name] = m.Query
-				b.Send(&pgproto3.ParseComplete{})
-			case *pgproto3.Describe:
-				sql := stmts[m.Name]
-				b.Send(&pgproto3.ParameterDescription{ParameterOIDs: paramOIDsFor(sql)})
-				if cols := fieldsFor(sql); len(cols) > 0 {
-					b.Send(&pgproto3.RowDescription{Fields: cols})
-				} else {
-					b.Send(&pgproto3.NoData{})
-				}
-			case *pgproto3.Bind:
-				boundSQL = stmts[m.PreparedStatement]
-				boundParams = append([][]byte(nil), m.Parameters...)
-				boundParamFormats = append([]int16(nil), m.ParameterFormatCodes...)
-				boundResultFormats = append([]int16(nil), m.ResultFormatCodes...)
-				b.Send(&pgproto3.BindComplete{})
-			case *pgproto3.Execute:
-				cols := fieldsFor(boundSQL)
-				var rows [][][]byte
-				tag := "SELECT 1"
-				var pgErr *pgproto3.ErrorResponse
-
-				paramFmt := func(i int) int16 {
-					if len(boundParamFormats) == 1 {
-						return boundParamFormats[0]
-					}
-					if i < len(boundParamFormats) {
-						return boundParamFormats[i]
-					}
-					return 0
-				}
-
-				state.mu.Lock()
-				switch {
-				case strings.Contains(boundSQL, "INSERT INTO facet_snapshots"):
-					now := time.Now().UTC().Truncate(time.Microsecond)
-					dur := state.leaseDuration
-					if dur == 0 && !state.leaseLostOnRenew {
-						dur = facetSnapshotLease
-					}
-					var takenBytes []byte
-					if state.storedTakenAt != nil {
-						takenBytes = []byte(state.storedTakenAt.UTC().Format(time.RFC3339Nano))
-					}
-					rows = [][][]byte{{
-						[]byte(now.Format(time.RFC3339Nano)),
-						[]byte(now.Add(dur).Format(time.RFC3339Nano)),
-						takenBytes,
-					}}
-				case strings.Contains(boundSQL, "RETURNING refreshing_until"):
-					state.renewCallCount++
-					if state.leaseLostOnRenew {
-						tag = "UPDATE 0"
-					} else {
-						renewed := time.Now().UTC().Add(facetSnapshotLease).Truncate(time.Microsecond)
-						rows = [][][]byte{{[]byte(renewed.Format(time.RFC3339Nano))}}
-						tag = "UPDATE 1"
-					}
-				case strings.Contains(boundSQL, "corpus_record_totals"):
-					rows = [][][]byte{{[]byte(strconv.FormatInt(state.estimatedRecords, 10))}}
-				case strings.Contains(boundSQL, "SET refreshing_until=NULL"):
-					state.clearedLeaseCount++
-					tag = "UPDATE 1"
-				case strings.Contains(boundSQL, "SET refreshing_until=now()+"):
-					if len(boundParams) >= 3 {
-						raw := boundParams[2]
-						var sec float64
-						if paramFmt(2) == 1 && len(raw) == 8 {
-							sec = math.Float64frombits(binary.BigEndian.Uint64(raw))
-						} else {
-							sec, _ = strconv.ParseFloat(string(raw), 64)
-						}
-						state.backoffSeconds = append(state.backoffSeconds, sec)
-					}
-					tag = "UPDATE 1"
-				case strings.Contains(boundSQL, "SET generation_id=$3"):
-					state.publishedCount++
-					tag = "UPDATE 1"
-				case strings.Contains(boundSQL, "/* facet snapshot */"):
-					state.snapshotCallCount++
-					callIdx := state.snapshotCallCount
-					state.sliceSQLs = append(state.sliceSQLs, boundSQL)
-					switch {
-					case state.failSliceAt > 0 && callIdx == state.failSliceAt:
-						code := state.failErrCode
-						if code == "" {
-							code = queryCanceled
-						}
-						pgErr = &pgproto3.ErrorResponse{
-							Severity: "ERROR",
-							Code:     code,
-							Message:  "canceling statement due to statement timeout",
-						}
-						txStatus = 'E'
-					case state.routeChangeAtSlice > 0 && callIdx == state.routeChangeAtSlice:
-						rows = [][][]byte{{[]byte("f"), []byte("0"), []byte("-1"), nil, []byte("0")}}
-					default:
-						rows = [][][]byte{
-							{[]byte("t"), []byte("0"), []byte("-1"), nil, []byte("0")},
-							{[]byte("t"), []byte("1"), []byte("0"), []byte(`"en"`), []byte("1")},
-						}
-					}
-					tag = fmt.Sprintf("SELECT %d", len(rows))
-				}
-				state.mu.Unlock()
-
-				if pgErr != nil {
-					b.Send(pgErr)
-					continue
-				}
-				for _, row := range rows {
-					encoded := make([][]byte, len(row))
-					for i, cell := range row {
-						var fmtCode int16
-						if len(boundResultFormats) == 1 {
-							fmtCode = boundResultFormats[0]
-						} else if i < len(boundResultFormats) {
-							fmtCode = boundResultFormats[i]
-						}
-						encoded[i] = encodeCell(cols[i].DataTypeOID, cell, fmtCode)
-					}
-					b.Send(&pgproto3.DataRow{Values: encoded})
-				}
-				b.Send(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
-			case *pgproto3.Close:
-				b.Send(&pgproto3.CloseComplete{})
-			case *pgproto3.Sync:
-				b.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
-				if err = b.Flush(); err != nil {
-					return
-				}
-			}
-		}
-	}
-
-	cfg, err := pgxpool.ParseConfig("postgres://user@127.0.0.1:5432/test?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.MaxConns = 4
-	cfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
-	cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
-		client, server := net.Pipe()
-		go serveConn(server)
-		return client, nil
-	}
-	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
-}
-
-// Owns refreshFacetSnapshot wire-level lifecycle contracts that require
-// deterministic mid-flight fault injection: single-shot vs short-lived sliced
-// transaction boundaries, mid-refresh route abort, lease-loss abort without
-// clobbering, and exponential failure backoff escalation + reset.
-func TestFacetSnapshotSlicedWireLifecycleFencingAndBackoff(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	fields := []content.FacetField{
-		{Field: "metadata.language", Type: "string"},
-		{Field: "metadata.published_at", Type: "datetime"},
-	}
-
-	t.Run("small_uses_single_shot_and_large_uses_short_lived_slices", func(t *testing.T) {
-		smallState := &slicedWireMockState{estimatedRecords: 80_000}
-		smallStore := RecordStore{Pool: newSlicedWireMockPool(t, smallState)}
-		if err := smallStore.refreshFacetSnapshot(ctx, "org-p", "cid-small", "gen-1", fields); err != nil {
-			t.Fatalf("small refresh: %v", err)
-		}
-		if smallState.snapshotCallCount != 1 || smallState.publishedCount != 1 {
-			t.Fatalf("small refresh calls=%d published=%d, want 1/1", smallState.snapshotCallCount, smallState.publishedCount)
-		}
-		if len(smallState.beginQueries) != 1 || !strings.Contains(smallState.beginQueries[0], "statement_timeout='120000'") {
-			t.Fatalf("small refresh begin = %v, want single 120000ms tx", smallState.beginQueries)
-		}
-		if strings.Contains(smallState.sliceSQLs[0], "slice_totals") {
-			t.Fatal("small corpus unexpectedly used sliced SQL")
-		}
-
-		largeState := &slicedWireMockState{estimatedRecords: 500_000}
-		largeStore := RecordStore{Pool: newSlicedWireMockPool(t, largeState)}
-		if err := largeStore.refreshFacetSnapshot(ctx, "org-p", "cid-large", "gen-1", fields); err != nil {
-			t.Fatalf("large refresh: %v", err)
-		}
-		if largeState.snapshotCallCount != 4 || largeState.publishedCount != 1 {
-			t.Fatalf("large refresh calls=%d published=%d, want 4/1", largeState.snapshotCallCount, largeState.publishedCount)
-		}
-		if len(largeState.beginQueries) != 4 || largeState.rollbackCount != 4 {
-			t.Fatalf("large refresh tx lifecycle begins=%d rollbacks=%d, want 4 short-lived txs", len(largeState.beginQueries), largeState.rollbackCount)
-		}
-		for i, bq := range largeState.beginQueries {
-			if !strings.Contains(bq, "ISOLATION LEVEL READ COMMITTED READ ONLY") || !strings.Contains(bq, "statement_timeout='30000'") {
-				t.Fatalf("slice %d begin = %q, want READ COMMITTED READ ONLY with 30000ms timeout", i, bq)
-			}
-			if !strings.Contains(largeState.sliceSQLs[i], "slice_totals") {
-				t.Fatalf("slice %d SQL missing slice_totals", i)
-			}
-		}
-	})
-
-	t.Run("route_change_mid_refresh_aborts_cleanly", func(t *testing.T) {
-		state := &slicedWireMockState{
-			estimatedRecords:   500_000,
-			routeChangeAtSlice: 2, // slice 1 succeeds, slice 2 detects route switch
-		}
-		store := RecordStore{Pool: newSlicedWireMockPool(t, state)}
-		if err := store.refreshFacetSnapshot(ctx, "org-r", "cid-route", "gen-1", fields); err != nil {
-			t.Fatalf("route-changed refresh returned error %v, want nil clean abort", err)
-		}
-		if state.snapshotCallCount != 2 {
-			t.Fatalf("executed %d slices after route change on slice 2, want immediate stop at 2", state.snapshotCallCount)
-		}
-		if state.publishedCount != 0 {
-			t.Fatalf("published %d snapshots after route change, want 0", state.publishedCount)
-		}
-		if state.clearedLeaseCount != 1 {
-			t.Fatalf("cleared lease %d times, want 1", state.clearedLeaseCount)
-		}
-		if len(state.backoffSeconds) != 0 {
-			t.Fatalf("route change recorded failure backoff %v, want none", state.backoffSeconds)
-		}
-	})
-
-	t.Run("exponential_failure_backoff_and_reset", func(t *testing.T) {
-		state := &slicedWireMockState{
-			estimatedRecords: 500_000,
-			failSliceAt:      1,
-			failErrCode:      queryCanceled,
-		}
-		store := RecordStore{Pool: newSlicedWireMockPool(t, state)}
-
-		for attempt := 1; attempt <= 6; attempt++ {
-			state.mu.Lock()
-			state.snapshotCallCount = 0
-			state.mu.Unlock()
-			err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-1", fields)
-			var pgErr *pgconn.PgError
-			if !errors.As(err, &pgErr) || pgErr.Code != queryCanceled {
-				t.Fatalf("attempt %d: err = %v, want SQLSTATE 57014", attempt, err)
-			}
-		}
-		wantSeq := []float64{30, 60, 120, 300, 900, 900}
-		if !reflect.DeepEqual(state.backoffSeconds, wantSeq) {
-			t.Fatalf("consecutive backoff seconds = %v, want %v", state.backoffSeconds, wantSeq)
-		}
-
-		// Peer replica recovery (taken_at populated/advanced) resets backoff to 30s.
-		peerTaken := time.Now().UTC()
-		state.mu.Lock()
-		state.storedTakenAt = &peerTaken
-		state.snapshotCallCount = 0
-		state.backoffSeconds = nil
-		state.mu.Unlock()
-		if err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-1", fields); err == nil {
-			t.Fatal("post-peer-recovery failure: got nil error, want 57014")
-		}
-		if !reflect.DeepEqual(state.backoffSeconds, []float64{30}) {
-			t.Fatalf("post-peer-recovery backoff = %v, want [30]", state.backoffSeconds)
-		}
-
-		// Generation change also resets backoff to 30s, then escalates to 60s.
-		state.mu.Lock()
-		state.snapshotCallCount = 0
-		state.backoffSeconds = nil
-		state.mu.Unlock()
-		for range 2 {
-			state.mu.Lock()
-			state.snapshotCallCount = 0
-			state.mu.Unlock()
-			if err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-2", fields); err == nil {
-				t.Fatal("gen-2 failure: got nil error, want 57014")
-			}
-		}
-		if !reflect.DeepEqual(state.backoffSeconds, []float64{30, 60}) {
-			t.Fatalf("gen-2 escalated backoff = %v, want [30 60]", state.backoffSeconds)
-		}
-
-		// Successful refresh resets backoff so a later failure starts back at 30s.
-		state.mu.Lock()
-		state.failSliceAt = 0
-		state.snapshotCallCount = 0
-		state.mu.Unlock()
-		if err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-2", fields); err != nil {
-			t.Fatalf("recovery refresh: %v", err)
-		}
-		if state.publishedCount != 1 {
-			t.Fatalf("recovery published = %d, want 1", state.publishedCount)
-		}
-		state.mu.Lock()
-		state.failSliceAt = 1
-		state.snapshotCallCount = 0
-		state.backoffSeconds = nil
-		state.mu.Unlock()
-		if err := store.refreshFacetSnapshot(ctx, "org-b", "cid-backoff", "gen-2", fields); err == nil {
-			t.Fatal("post-recovery failure: got nil error, want 57014")
-		}
-		if !reflect.DeepEqual(state.backoffSeconds, []float64{30}) {
-			t.Fatalf("post-recovery backoff = %v, want [30]", state.backoffSeconds)
-		}
-	})
-
-	t.Run("lease_lost_on_renewal_aborts_without_clobbering", func(t *testing.T) {
-		state := &slicedWireMockState{
-			estimatedRecords: 500_000,
-			leaseLostOnRenew: true, // leaseDuration=0 triggers immediate renewal inside refreshFacetSnapshot
-		}
-		store := RecordStore{Pool: newSlicedWireMockPool(t, state)}
-		err := store.refreshFacetSnapshot(ctx, "org-l", "cid-lost", "gen-1", fields)
-		if !errors.Is(err, errSnapshotLeaseLost) {
-			t.Fatalf("refreshFacetSnapshot err = %v, want errSnapshotLeaseLost", err)
-		}
-		if state.renewCallCount != 1 {
-			t.Fatalf("renewCallCount = %d, want 1", state.renewCallCount)
-		}
-		if state.snapshotCallCount != 0 || state.publishedCount != 0 || state.clearedLeaseCount != 0 || len(state.backoffSeconds) != 0 {
-			t.Fatalf("lease-lost side effects = (slices=%d, pub=%d, clear=%d, backoff=%v), want all zero",
-				state.snapshotCallCount, state.publishedCount, state.clearedLeaseCount, state.backoffSeconds)
-		}
-	})
-}
+func (snapshotRefreshTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func assertExplainUsesIndex(t *testing.T, label string, explainJSON []byte, relation, wantIndex string) {
 	t.Helper()
@@ -933,10 +414,10 @@ func assertExplainUsesIndex(t *testing.T, label string, explainJSON []byte, rela
 // boundaries, empty slices, shared current_version_id, multiple modalities,
 // all declared facet types, EXPLAIN plan proofs (records_catalog_order under
 // custom & generic plans, and corpus_record_totals skipping records),
-// mid-refresh route changes, and exponential failure backoff.
+// transaction budgets, route and lease fencing, and failure backoff.
 func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool := indexedAdapterPool(t, ctx)
 
@@ -1053,7 +534,90 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 		{Field: "metadata.verified", Type: "boolean", Limit: facetSnapshotValues},
 	}
 
-	// Build single-shot reference directly on the exact same corpus.
+	loadSnapshot := func() (snap facetSnapshot, taken time.Time, lease *time.Time) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT data,taken_at,refreshing_until FROM facet_snapshots
+ WHERE organization=$1 AND corpus_id=$2`, org, cid).Scan(&snap, &taken, &lease); err != nil {
+			t.Fatalf("load stored snapshot: %v", err)
+		}
+		return snap, taken, lease
+	}
+
+	var countQueries int
+	var onCount func(context.Context, *pgx.Conn)
+	var beforeEstimate func()
+	cfg := pool.Config().Copy()
+	// Reuse one session so distinct virtual transaction IDs prove that slices
+	// are separate transactions even when they use the same connection.
+	cfg.MaxConns = 1
+	cfg.ConnConfig.Tracer = snapshotRefreshTrace(func(ctx context.Context, conn *pgx.Conn, sql string) {
+		if beforeEstimate != nil && sql == facetSnapshotEstimateSQL {
+			beforeEstimate()
+		}
+		if strings.Contains(sql, "/* facet snapshot */") {
+			countQueries++
+			if onCount != nil {
+				onCount(ctx, conn)
+			}
+		}
+	})
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracedPool.Close()
+	store := RecordStore{Pool: tracedPool}
+
+	assertCountTransactions := func(wantQueries int, wantTimeout string) {
+		t.Helper()
+		countQueries = 0
+		transactions := make(map[string]bool)
+		var backendPID uint32
+		onCount = func(ctx context.Context, conn *pgx.Conn) {
+			var id, isolation, readOnly, timeout string
+			err := conn.QueryRow(ctx, `SELECT virtualtransaction, current_setting('transaction_isolation'),
+ current_setting('transaction_read_only'), current_setting('statement_timeout')
+ FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='virtualxid' AND granted`).Scan(&id, &isolation, &readOnly, &timeout)
+			if err != nil {
+				t.Fatalf("inspect count transaction %d: %v", countQueries, err)
+			}
+			if isolation != "read committed" || readOnly != "on" || timeout != wantTimeout {
+				t.Fatalf("count transaction %d: isolation=%q read_only=%q timeout=%q, want read committed, on, %s",
+					countQueries, isolation, readOnly, timeout, wantTimeout)
+			}
+			if countQueries == 1 {
+				backendPID = conn.PgConn().PID()
+			}
+			if pid := conn.PgConn().PID(); pid != backendPID {
+				t.Fatalf("count transaction %d used backend %d, want reused backend %d", countQueries, pid, backendPID)
+			}
+			transactions[id] = true
+		}
+		defer func() { onCount = nil }()
+		if err := store.refreshFacetSnapshot(ctx, org, cid, gen, fields); err != nil {
+			t.Fatalf("refresh with %d count queries expected: %v", wantQueries, err)
+		}
+		if countQueries != wantQueries || len(transactions) != wantQueries {
+			t.Fatalf("refresh used %d count queries in %d transactions, want %d of each", countQueries, len(transactions), wantQueries)
+		}
+		conn, err := tracedPool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Release()
+		pgConn := conn.Conn().PgConn()
+		if pgConn.PID() != backendPID || pgConn.TxStatus() != 'I' {
+			t.Fatalf("refresh left backend %d with status %q, want reused backend %d idle", pgConn.PID(), pgConn.TxStatus(), backendPID)
+		}
+	}
+
+	// The same small Corpus supplies the single-shot reference.
+	assertCountTransactions(1, "2min")
+	wantSnap, _, lease := loadSnapshot()
+	if lease != nil {
+		t.Fatalf("single-shot refresh left lease %v", lease)
+	}
+
 	q := content.FacetQuery{
 		Records: content.RecordQuery{
 			CorpusIDs:    []string{cid},
@@ -1061,15 +625,6 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 		},
 		Fields: fields,
 	}
-	var wantSnap facetSnapshot
-	if err := (RecordStore{Pool: pool}).bounded(ctx, facetSnapshotDeadline, facetSnapshotDeadline, facetSnapshotWorkMem, pgx.ReadCommitted, func(tx pgx.Tx) error {
-		var err error
-		wantSnap, err = (RecordStore{Pool: pool}).buildFacetSnapshot(ctx, tx, org, q)
-		return err
-	}); err != nil {
-		t.Fatalf("single-shot buildFacetSnapshot: %v", err)
-	}
-
 	// Seed bootstrapped corpus_record_totals above facetSnapshotSliceThreshold so
 	// refreshFacetSnapshot naturally takes the 4-slice production path.
 	exec(`INSERT INTO corpus_record_totals(organization,corpus_id,shard,eligible,catalog)
@@ -1130,25 +685,14 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 		assertExplainUsesIndex(t, "sliced/"+mode, planJSON, "records", "records_catalog_order")
 	}
 
-	tracer := &facetSQLTracer{}
-	cfg := pool.Config().Copy()
-	cfg.ConnConfig.Tracer = tracer
-	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
+	expireSnapshot := func() {
+		exec(`UPDATE facet_snapshots SET taken_at=now()-interval '1 hour',refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`, org, cid)
 	}
-	defer tracedPool.Close()
-
-	store := RecordStore{Pool: tracedPool}
-	if err := store.refreshFacetSnapshot(ctx, org, cid, gen, fields); err != nil {
-		t.Fatalf("sliced refreshFacetSnapshot: %v", err)
-	}
-	if n := tracer.count(`records.id COLLATE "C"`); n != 4 {
-		t.Fatalf("sliced refresh executed %d sliced statements, want 4", n)
-	}
-	var gotSnap facetSnapshot
-	if err := pool.QueryRow(ctx, `SELECT data FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`, org, cid).Scan(&gotSnap); err != nil {
-		t.Fatalf("load stored snapshot: %v", err)
+	expireSnapshot()
+	assertCountTransactions(4, "30s")
+	gotSnap, _, lease := loadSnapshot()
+	if lease != nil {
+		t.Fatalf("sliced refresh left lease %v", lease)
 	}
 	if !reflect.DeepEqual(gotSnap, wantSnap) {
 		t.Fatalf("sliced snapshot mismatch vs single-shot:\ngot=%#v\nwant=%#v", gotSnap, wantSnap)
@@ -1162,79 +706,133 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 		t.Fatalf("total counted language docs = %d, want 8 (including non-hex & shared version)", langTotal)
 	}
 
-	// Route change aborts sliced refresh cleanly without overwriting the stored snapshot.
-	exec(`INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id) VALUES($1,$2,$3)`, org, cid, nextGen)
-	exec(`UPDATE facet_snapshots SET taken_at=taken_at-interval '1 hour',refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`, org, cid)
-	tracer.reset()
-	if err := store.refreshFacetSnapshot(ctx, org, cid, gen, fields); err != nil {
-		t.Fatalf("stale-route sliced refresh: %v", err)
-	}
-	if n := tracer.count(`records.id COLLATE "C"`); n != 1 {
-		t.Fatalf("stale-route sliced refresh executed %d slices, want stop on slice 1", n)
-	}
-	var leaseCleared bool
-	if err := pool.QueryRow(ctx, `SELECT refreshing_until IS NULL FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`, org, cid).Scan(&leaseCleared); err != nil || !leaseCleared {
-		t.Fatalf("stale-route lease cleared = %t (%v), want true", leaseCleared, err)
-	}
-
-	// Exponential failure backoff on real PostgreSQL: consecutive failures
-	// escalate refreshing_until (30s -> 1m), and a successful refresh resets it
-	// back to 30s on a subsequent failure.
-	const badCID = "corpus-backoff"
-	exec(`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval)
- VALUES($1,$2,$2,'\x'::bytea,$2,'{}'::jsonb)`, org, badCID)
-	exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id,current_accepted_at)
- VALUES($1,'bad-1',$2,'pub','bad-1','v_bad','2026-10-01T00:00:00Z')`, org, badCID)
-	exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready,quarantined)
- VALUES($1,'v_bad','bad-1','text','v_bad',1,'','{}'::jsonb,'b1','b1',true,false)`, org)
-	exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data)
- VALUES($1,'v_bad',$2,'{"metadata.published_at":"not-a-date"}'::jsonb)`, org, gen)
-	// Leave the row unindexed so the count reads projection_metadata.data and hits 22007.
-	exec(`UPDATE projection_metadata SET filter_indexed=false,compact_indexed=false
- WHERE organization=$1 AND version_id='v_bad'`, org)
-
-	badFields := []content.FacetField{{Field: "metadata.published_at", Type: "datetime"}}
-	leaseDelaySec := func() float64 {
+	expireSnapshot()
+	_, staleTaken, _ := loadSnapshot()
+	assertSnapshotPreserved := func(wantLease *time.Time) {
 		t.Helper()
-		var sec float64
-		if err := pool.QueryRow(ctx, `SELECT EXTRACT(EPOCH FROM (refreshing_until - now())) FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`, org, badCID).Scan(&sec); err != nil {
-			t.Fatalf("read refreshing_until: %v", err)
+		snap, taken, lease := loadSnapshot()
+		if !reflect.DeepEqual(snap, wantSnap) || !taken.Equal(staleTaken) || !reflect.DeepEqual(lease, wantLease) {
+			t.Fatalf("snapshot after aborted refresh: same data=%t, taken_at=%v, lease=%v; want original data, taken_at=%v, lease=%v",
+				reflect.DeepEqual(snap, wantSnap), taken, lease, staleTaken, wantLease)
 		}
-		return sec
 	}
 
-	if err := store.refreshFacetSnapshot(ctx, org, badCID, gen, badFields); err == nil {
-		t.Fatal("first malformed refresh: got nil, want error")
+	countQueries = 0
+	onCount = func(context.Context, *pgx.Conn) {
+		if countQueries == 2 {
+			exec(`INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id) VALUES($1,$2,$3)`, org, cid, nextGen)
+		}
 	}
-	firstDelay := leaseDelaySec()
-	if firstDelay <= 10 || firstDelay > 45 {
-		t.Fatalf("first failure backoff = %.1fs, want ~30s", firstDelay)
+	if err := store.refreshFacetSnapshot(ctx, org, cid, gen, fields); err != nil {
+		t.Fatalf("route changed during refresh: %v", err)
+	}
+	onCount = nil
+	if countQueries != 2 {
+		t.Fatalf("route changed before slice 2: executed %d count queries, want 2", countQueries)
+	}
+	assertSnapshotPreserved(nil)
+	exec(`DELETE FROM corpus_projection_routes WHERE organization=$1 AND corpus_id=$2`, org, cid)
+
+	// Give the acquired lease an already elapsed deadline so renewal is due
+	// before the first slice. Replace it from another session after acquisition.
+	exec(`CREATE FUNCTION expire_snapshot_test_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+  IF OLD.refreshing_until IS NULL THEN
+   NEW.refreshing_until := clock_timestamp()-interval '1 second';
+  END IF;
+  RETURN NEW;
+ END $$`)
+	exec(`CREATE TRIGGER expire_snapshot_test_lease BEFORE UPDATE OF refreshing_until ON facet_snapshots
+ FOR EACH ROW EXECUTE FUNCTION expire_snapshot_test_lease()`)
+	countQueries = 0
+	var replacement time.Time
+	var replaceErr error
+	beforeEstimate = func() {
+		replaceErr = pool.QueryRow(ctx, `UPDATE facet_snapshots SET refreshing_until=now()+interval '1 hour'
+ WHERE organization=$1 AND corpus_id=$2 RETURNING refreshing_until`, org, cid).Scan(&replacement)
+	}
+	err = store.refreshFacetSnapshot(ctx, org, cid, gen, fields)
+	if replaceErr != nil {
+		t.Fatalf("replace refresh lease: %v", replaceErr)
+	}
+	if !errors.Is(err, errSnapshotLeaseLost) {
+		t.Fatalf("replaced lease: got %v, want %v", err, errSnapshotLeaseLost)
+	}
+	beforeEstimate = nil
+	if countQueries != 0 {
+		t.Fatalf("lost lease before first slice: executed %d count queries, want 0", countQueries)
+	}
+	assertSnapshotPreserved(&replacement)
+	exec(`DROP TRIGGER expire_snapshot_test_lease ON facet_snapshots`)
+
+	// PostgreSQL cancels the slice on its statement budget while another
+	// transaction holds a conflicting lock. Shorten the budget after checking
+	// the real settings above so the test can exercise expiry cheaply.
+	failRefresh := func(generation string, wantDelay time.Duration) {
+		t.Helper()
+		exec(`UPDATE facet_snapshots SET refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`, org, cid)
+		var before time.Time
+		if err := pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&before); err != nil {
+			t.Fatal(err)
+		}
+		blocker, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blocker.Rollback(ctx)
+		if _, err := blocker.Exec(ctx, `LOCK TABLE projection_metadata IN ACCESS EXCLUSIVE MODE`); err != nil {
+			t.Fatalf("lock slice input: %v", err)
+		}
+		countQueries = 0
+		onCount = func(ctx context.Context, conn *pgx.Conn) {
+			if _, err := conn.Exec(ctx, `SET LOCAL statement_timeout='10ms'`); err != nil {
+				t.Fatalf("shorten slice statement timeout: %v", err)
+			}
+		}
+		defer func() { onCount = nil }()
+		err = store.refreshFacetSnapshot(ctx, org, cid, generation, fields)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "57014" || countQueries != 1 {
+			t.Fatalf("timed-out refresh: error=%v, count queries=%d, want PostgreSQL 57014 after one query", err, countQueries)
+		}
+		_, _, lease := loadSnapshot()
+		var after time.Time
+		if err := pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&after); err != nil {
+			t.Fatal(err)
+		}
+		if lease == nil || lease.Before(before.Add(wantDelay)) || lease.After(after.Add(wantDelay)) {
+			t.Fatalf("failure lease = %v, want %v after refresh failure between %v and %v", lease, wantDelay, before, after)
+		}
+		assertSnapshotPreserved(lease)
+	}
+	for _, delay := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute, 15 * time.Minute} {
+		failRefresh(gen, delay)
 	}
 
-	// Expire lease in SQL (zero wall-clock sleep) and fail a second time.
-	exec(`UPDATE facet_snapshots SET refreshing_until=now()-interval '1 second' WHERE organization=$1 AND corpus_id=$2`, org, badCID)
-	if err := store.refreshFacetSnapshot(ctx, org, badCID, gen, badFields); err == nil {
-		t.Fatal("second malformed refresh: got nil, want error")
-	}
-	secondDelay := leaseDelaySec()
-	if secondDelay <= 45 || secondDelay > 75 {
-		t.Fatalf("second failure backoff = %.1fs, want ~60s (> first %.1fs)", secondDelay, firstDelay)
-	}
-
-	// Fix the record, succeed, then break again -> backoff resets to ~30s.
-	exec(`UPDATE projection_metadata SET data='{"metadata.published_at":"2026-10-01T00:00:00Z"}'::jsonb WHERE organization=$1 AND version_id='v_bad'`, org)
-	exec(`UPDATE facet_snapshots SET refreshing_until=now()-interval '1 second' WHERE organization=$1 AND corpus_id=$2`, org, badCID)
-	if err := store.refreshFacetSnapshot(ctx, org, badCID, gen, badFields); err != nil {
+	exec(`UPDATE facet_snapshots SET refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`, org, cid)
+	if err := store.refreshFacetSnapshot(ctx, org, cid, gen, fields); err != nil {
 		t.Fatalf("recovery refresh: %v", err)
 	}
-	exec(`UPDATE projection_metadata SET data='{"metadata.published_at":"still-bad"}'::jsonb WHERE organization=$1 AND version_id='v_bad'`, org)
-	exec(`UPDATE projection_metadata SET filter_indexed=false,compact_indexed=false WHERE organization=$1 AND version_id='v_bad'`, org)
-	exec(`UPDATE facet_snapshots SET taken_at=taken_at-interval '1 hour' WHERE organization=$1 AND corpus_id=$2`, org, badCID)
-	if err := store.refreshFacetSnapshot(ctx, org, badCID, gen, badFields); err == nil {
-		t.Fatal("post-recovery failure: got nil, want error")
+	recovered, recoveredAt, lease := loadSnapshot()
+	if !reflect.DeepEqual(recovered, wantSnap) || !recoveredAt.After(staleTaken) || lease != nil {
+		t.Fatalf("recovery refresh: same data=%t, taken_at=%v, lease=%v; want original counts, newer timestamp and no lease",
+			reflect.DeepEqual(recovered, wantSnap), recoveredAt, lease)
 	}
-	resetDelay := leaseDelaySec()
-	if resetDelay <= 10 || resetDelay > 45 {
-		t.Fatalf("post-recovery backoff = %.1fs, want reset to ~30s", resetDelay)
-	}
+	// Restore the old timestamp to make the next failure depend on the local
+	// reset rather than the tracker's handling of a peer's newer snapshot.
+	exec(`UPDATE facet_snapshots SET taken_at=$3 WHERE organization=$1 AND corpus_id=$2`, org, cid, staleTaken)
+	failRefresh(gen, 30*time.Second)
+	failRefresh(gen, time.Minute)
+
+	// A peer advanced the published timestamp. Age it enough that a refresh
+	// can start, while keeping it newer than our last observed timestamp.
+	staleTaken = staleTaken.Add(time.Minute)
+	exec(`UPDATE facet_snapshots SET taken_at=$3 WHERE organization=$1 AND corpus_id=$2`, org, cid, staleTaken)
+	failRefresh(gen, 30*time.Second)
+	failRefresh(gen, time.Minute)
+
+	// A different routed generation resets the count with the same timestamp.
+	exec(`INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id) VALUES($1,$2,$3)`, org, cid, nextGen)
+	failRefresh(nextGen, 30*time.Second)
+	failRefresh(nextGen, time.Minute)
 }
