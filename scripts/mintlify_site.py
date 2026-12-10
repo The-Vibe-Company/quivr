@@ -62,6 +62,8 @@ _ATX = re.compile(r'^( {0,3}#{1,6}[ \t]+)(.*?)(?:[ \t]+#+)?[ \t]*$')
 _SLUG = '\x00'  # marks where a heading's anchor goes until the heading is converted
 _DETAILS = re.compile(r"^<details>[ \t]*\n<summary>(.*?)</summary>[ \t]*$", re.M)
 _NOTICE = re.compile(r'^> Generated from .*\n\n?', re.M)  # the contributor notice of a generated page
+_TICKS = re.compile(r'`+')  # a run of backticks
+_TITLE = re.compile(r'''\s+("[^"\n]*"|'[^'\n]*')''')  # a link title after its destination
 
 
 class Site:
@@ -102,13 +104,14 @@ class Site:
 
 def _code_end(text, start):
     """The end of the code span opening at `start`, or None when its backticks are literal."""
-    run = len(text) - len(text[start:].lstrip('`'))
+    run = _TICKS.match(text, start).end()
     ticks = run - start
     stop = text.find('\n\n', start)
     stop = len(text) if stop == -1 else stop
-    closing = re.compile(r'(?<!`)`{%d}(?!`)' % ticks)
-    match = closing.search(text, run, stop)
-    return match.end() if match else None
+    for match in _TICKS.finditer(text, run, stop):
+        if match.end() - match.start() == ticks:
+            return match.end()
+    return None
 
 
 def _bracket_end(text, start):
@@ -142,7 +145,7 @@ def _destination_end(text, start):
     if not target:
         return None
     index = start + len(target)
-    title = re.compile(r'''\s+("[^"\n]*"|'[^'\n]*')''').match(text, index)
+    title = _TITLE.match(text, index)
     if title:
         index = title.end()
     while text.startswith(' ', index):
@@ -180,7 +183,7 @@ class Converter:
                     out.append(text[index:end])
                     index = end
                     continue
-                run = len(text) - len(text[index:].lstrip('`'))
+                run = _TICKS.match(text, index).end()
                 out.append(text[index:run])
                 index = run
                 continue
@@ -345,6 +348,17 @@ def humanize(operation_id):
     return text[:1].upper() + text[1:]
 
 
+def _multiline(value):
+    """Whether any string in `value` spans lines; the C emitter wraps those differently."""
+    if isinstance(value, str):
+        return '\n' in value or '\r' in value
+    if isinstance(value, dict):
+        return any(_multiline(key) or _multiline(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_multiline(item) for item in value)
+    return False
+
+
 def bundle(root):
     """The HTTP contract as one YAML document: Mintlify rejects references to other files.
 
@@ -368,7 +382,11 @@ def bundle(root):
                 operation.setdefault('tags', [group])
                 if 'summary' not in operation and operation.get('operationId'):
                     operation['summary'] = humanize(operation['operationId'])
-    return yaml.safe_dump(spec, sort_keys=False, allow_unicode=True, width=120)
+    dumper = getattr(yaml, 'CSafeDumper', yaml.SafeDumper)
+    if dumper is not yaml.SafeDumper and _multiline(spec):
+        dumper = yaml.SafeDumper  # keep multiline scalars byte-identical to the pure emitter
+    return yaml.dump(spec, Dumper=dumper, sort_keys=False, allow_unicode=True, width=120,
+                     default_flow_style=False)
 
 
 # The plugin contract ---------------------------------------------------------------
@@ -541,10 +559,18 @@ def plugin_protocol(root):
     the error envelope and the fixtures, from the schemas."""
     folder = pathlib.Path(root) / PLUGIN_SCHEMAS
     names = sorted(path.name for path in folder.glob('*.schema.json'))
+    schema_files = set(names)
+    schemas = {}
+
+    def load(name):
+        if name not in schemas:
+            schemas[name] = _load(root, name)
+        return schemas[name]
+
     operations = {}  # contribution -> [(method, route, request schema or None, response schema or None)]
     for name in names:
         if name.endswith('-request.schema.json') or name in ('discovery.schema.json', 'health.schema.json'):
-            schema = _load(root, name)
+            schema = load(name)
             match = _ROUTE.match(schema.get('description', ''))
             if not match:
                 continue
@@ -554,7 +580,7 @@ def plugin_protocol(root):
             request = name if name.endswith('-request.schema.json') else None
             contribution = route.split('/')[3] if route.startswith('/v0/contributions/') else ''
             operations.setdefault(contribution, []).append(
-                (method, route, request, response if (folder / response).is_file() else None))
+                (method, route, request, response if response in schema_files else None))
     body = ['The HTTP routes a plugin serves, with every field of their JSON bodies, the error envelope and the '
             'fixture files `quivr plugin test` reads. A plugin serves JSON over HTTP; every route is under `/v0`, '
             'the major version of the Plugin API. The schemas in `contracts/plugins/v0/` are the source of truth; '
@@ -576,7 +602,7 @@ def plugin_protocol(root):
         body += [f'## {heading}', '']
         for method, route, request, response in sorted(operations[key], key=lambda op: op[1]):
             body += [f'### `{method} {route}`', '']
-            about = _load(root, request or response).get('description', '')
+            about = load(request or response).get('description', '')
             about = _ROUTE.sub('', about).lstrip(' .,:')
             if about and not re.match(r'\w*_', about):
                 about = about[:1].upper() + about[1:]
@@ -585,7 +611,7 @@ def plugin_protocol(root):
             for label, name in (('Request body', request), ('Response body (200)', response)):
                 if not name:
                     continue
-                schema = _load(root, name)
+                schema = load(name)
                 # Candidate source ranges sit below served[].candidates[]; keep
                 # enough depth for their part_key/start/end fields to remain
                 # visible in the generated protocol reference without making
@@ -596,7 +622,7 @@ def plugin_protocol(root):
                 } else 2
                 rows = list(_fields(schema, schema.get('$defs', {}), max_depth=depth))
                 body += [f'**{label}** (`{name}`)', '', *(_table(rows) if rows else ['No fields.']), '']
-    error = _load(root, 'error.schema.json')
+    error = load('error.schema.json')
     body += ['## Errors', '', _cell(error.get('description', '')), '',
              *_table(list(_fields(error, error.get('$defs', {})))), '']
     fixtures = [name for name in names if name.endswith('fixture.schema.json')]
@@ -604,7 +630,7 @@ def plugin_protocol(root):
         body += ['## Fixtures', '', 'Local test inputs that `quivr plugin dev` and `quivr plugin test` turn into '
                  'requests. A plugin keeps its own in `fixtures/*.json`.', '']
         for name in fixtures:
-            schema = _load(root, name)
+            schema = load(name)
             title = name[:-len('.schema.json')].replace('plugin-fixture', 'normalizer-fixture').replace('-', ' ')
             body += [f'### {title[:1].upper() + title[1:]}', '', _cell(schema.get('description', '')), '',
                      f'Schema: `{name}`.', '', *_table(list(_fields(schema, schema.get('$defs', {}), max_depth=1))), '']
@@ -652,11 +678,19 @@ def _navigation(value):
 _LINK = re.compile(r'\]\((/[^)\s]*)\)|\b(?:href|src)="(/[^"]*)"')
 
 
-def _resolves(out, target):
+def _resolves(out, target, site_files=None):
     path = target.split('#', 1)[0].split('?', 1)[0].strip('/')
+    if site_files is None:
+        site_files = {item.relative_to(out).as_posix() for item in out.rglob('*') if item.is_file()}
     if path in ('', 'index'):
-        return (out / 'index.mdx').is_file()
-    return any((out / candidate).is_file() for candidate in (path + '.mdx', path + '/index.mdx', path))
+        return 'index.mdx' in site_files
+    for candidate in (path + '.mdx', path + '/index.mdx', path):
+        normalized = posixpath.normpath(candidate)
+        if normalized in site_files:
+            return True
+        if (normalized == '..' or normalized.startswith('../')) and (out / candidate).is_file():
+            return True
+    return False
 
 
 def site_pages(root):
@@ -680,17 +714,21 @@ _JSON_TAG = re.compile(r'`json:"([a-z0-9_]+)[,"]')
 def configuration_keys(root):
     """[(file, struct, key)] of the JSON keys of the configuration structs."""
     keys = []
+    sources = {}
     for file, struct in CONFIGURATION:
-        path = pathlib.Path(root) / file
-        if not path.is_file():
+        if file not in sources:
+            path = pathlib.Path(root) / file
+            sources[file] = path.read_text(encoding='utf-8') if path.is_file() else None
+        text = sources[file]
+        if text is None:
             continue
-        match = re.search(r'^type ' + struct + r' struct \{\n(.*?)^\}', path.read_text(encoding='utf-8'), re.M | re.S)
+        match = re.search(r'^type ' + struct + r' struct \{\n(.*?)^\}', text, re.M | re.S)
         if match:
             keys += [(file, struct, key) for key in _JSON_TAG.findall(match.group(1))]
     return keys
 
 
-def check(root):
+def check(root, files=None):
     """[(path, rule, message, fix)] of the site in checkout `root`."""
     root = pathlib.Path(root)
     out = root / SITE
@@ -698,13 +736,14 @@ def check(root):
         return []
     problems = []
     regenerate = f'run `make docs-site` and commit the result; never edit a generated file by hand'
-    try:
-        files = render(root)
-    except plugin_catalog.CatalogError as error:
-        return [(plugin_catalog.CATALOG, 'site-plugin-catalog', str(error), 'fix the catalog or manifest')]
-    except ModuleNotFoundError as error:
-        return [(SITE, 'stale-docs-site', f'cannot generate the site to compare it ({error})',
-                 'install the pinned tools with `pip install -r contracts/http/v0/checks/requirements.txt`')]
+    if files is None:
+        try:
+            files = render(root)
+        except plugin_catalog.CatalogError as error:
+            return [(plugin_catalog.CATALOG, 'site-plugin-catalog', str(error), 'fix the catalog or manifest')]
+        except ModuleNotFoundError as error:
+            return [(SITE, 'stale-docs-site', f'cannot generate the site to compare it ({error})',
+                     'install the pinned tools with `pip install -r contracts/http/v0/checks/requirements.txt`')]
     for name, content in sorted(files.items()):
         data = content.encode('utf-8') if isinstance(content, str) else content
         if not (out / name).is_file() or (out / name).read_bytes() != data:
@@ -718,6 +757,7 @@ def check(root):
                     for path, message, fix in plugin_catalog.check(root, out, config, files))
     listed = set(_navigation(config.get('navigation', {})))
     pages = site_pages(root)
+    page_set = set(pages)
     for page in pages:
         if page not in listed:
             problems.append((f'{SITE}/{page}.mdx', 'site-navigation', 'this page is not in the navigation',
@@ -725,15 +765,16 @@ def check(root):
     for entry in sorted(listed):
         if entry.endswith(('.yaml', '.json')) or entry.startswith(('http://', 'https://')):
             continue
-        if entry not in pages and f'{entry}.mdx' not in files:  # a missing generated page is already stale
+        if entry not in page_set and f'{entry}.mdx' not in files:  # a missing generated page is already stale
             problems.append((f'{SITE}/docs.json', 'site-navigation', f'the navigation names "{entry}", which has no page',
                              f'write docs-site/{entry}.mdx, or remove the entry'))
+    site_files = {path.relative_to(out).as_posix() for path in out.rglob('*') if path.is_file()}
     for page in pages:
         text = (out / f'{page}.mdx').read_text(encoding='utf-8')
         for number, line in docs._lines_outside_fences(text):
             for match in _LINK.finditer(line):
                 target = match.group(1) or match.group(2)
-                if not _resolves(out, target):
+                if not _resolves(out, target, site_files):
                     problems.append((f'{SITE}/{page}.mdx', 'site-link', f'line {number}: {target} is not a page or '
                                      'file of the site', 'link to an existing page, such as /get-started/first-search'))
     documented = (out / CONFIGURATION_PAGE).read_text(encoding='utf-8') if (out / CONFIGURATION_PAGE).is_file() else None
@@ -746,11 +787,13 @@ def check(root):
     return problems
 
 
-def write(root):
+def write(root, files=None):
     """Regenerate the generated files of docs-site/; return the site paths written."""
     root = pathlib.Path(root)
+    if files is None:
+        files = render(root)
     written = []
-    for name, content in sorted(render(root).items()):
+    for name, content in sorted(files.items()):
         path = root / SITE / name
         data = content.encode('utf-8') if isinstance(content, str) else content
         if path.is_file() and path.read_bytes() == data:
@@ -766,12 +809,13 @@ def main(argv=None):
     parser.add_argument('--root', default=str(docs.ROOT))
     args = parser.parse_args(argv)
     try:
-        for name in write(args.root):
+        files = render(args.root)
+        for name in write(args.root, files):
             print(f'wrote {SITE}/{name}')
     except plugin_catalog.CatalogError as error:
         print(f'{plugin_catalog.CATALOG}: [site-plugin-catalog] {error}', file=sys.stderr)
         return 1
-    problems = check(args.root)
+    problems = check(args.root, files)
     for path, rule, message, fix in problems:
         print(f'{path}: [{rule}] {message}. Fix: {fix}.')
     return 1 if problems else 0
