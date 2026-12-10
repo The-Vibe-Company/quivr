@@ -2,6 +2,7 @@ package content
 
 import (
 	"context"
+	"sync/atomic"
 )
 
 // DerivationPrefetchBatch names one recipe's Versions and spaces whose
@@ -26,9 +27,10 @@ type pagePrefetchKey struct {
 }
 
 // DerivationPrefetch is an immutable, batch-scoped snapshot of stored
-// segmentations, embedding group descriptors, and pending-page flags. It is
-// read-only once constructed and safe for concurrent access across derive
-// workers. Unprefetched keys always fall back to the underlying store.
+// segmentations, embedding group descriptors, and pending-page flags. Its maps
+// are read-only once constructed and safe for concurrent access across derive
+// workers; the only mutable state is the one-shot fresh page-0 hints, which
+// are atomic. Unprefetched keys always fall back to the underlying store.
 type DerivationPrefetch struct {
 	queriedSegs  map[segPrefetchKey]struct{}
 	segs         map[segPrefetchKey]StoredSegmentation
@@ -36,6 +38,11 @@ type DerivationPrefetch struct {
 	embs         map[embPrefetchKey]StoredEmbeddingGroup
 	queriedPages map[pagePrefetchKey]struct{}
 	hasPages     map[pagePrefetchKey]bool
+	// freshNoPage holds, for Versions without a stored segmentation, a hint
+	// that no page 0 existed when the batch was read. Each hint is consumed
+	// at most once, so pages a derivation commits later are never hidden
+	// from a second attempt under the same context.
+	freshNoPage map[pagePrefetchKey]*atomic.Bool
 }
 
 type derivationPrefetchKey struct{}
@@ -93,8 +100,23 @@ func PrefetchedNoIngestionPages(ctx context.Context, org, versionID, recipe stri
 	return !p.hasPages[key]
 }
 
+// ConsumePrefetchedNoFreshIngestionPage reports, at most once per key, that a
+// batch prefetch confirmed no page 0 existed for (org, versionID, recipe) of a
+// Version that had no stored segmentation. Later calls, unprefetched keys,
+// Versions with a stored segmentation, and Versions whose page 0 existed all
+// return false, so callers fall back to reading page 0 from the store.
+func ConsumePrefetchedNoFreshIngestionPage(ctx context.Context, org, versionID, recipe string) bool {
+	p := derivationPrefetchFrom(ctx)
+	if p == nil {
+		return false
+	}
+	hint := p.freshNoPage[pagePrefetchKey{org: org, recipe: recipe, versionID: versionID}]
+	return hint != nil && hint.CompareAndSwap(true, false)
+}
+
 // PrefetchDerivation bulk-loads stored segmentations, embedding group
-// descriptors, and pending ingestion page-0 flags for the requested batches.
+// descriptors, and pending ingestion page-0 flags for the requested batches,
+// including one-shot page-0 hints for Versions without a stored segmentation.
 // Any batch read error is ignored so per-Version fallback preserves exact
 // error classification.
 func (s Service) PrefetchDerivation(ctx context.Context, org string, batches []DerivationPrefetchBatch) *DerivationPrefetch {
@@ -115,6 +137,7 @@ func (s Service) PrefetchDerivation(ctx context.Context, org string, batches []D
 		embs:         map[embPrefetchKey]StoredEmbeddingGroup{},
 		queriedPages: map[pagePrefetchKey]struct{}{},
 		hasPages:     map[pagePrefetchKey]bool{},
+		freshNoPage:  map[pagePrefetchKey]*atomic.Bool{},
 	}
 
 	for _, b := range batches {
@@ -126,47 +149,49 @@ func (s Service) PrefetchDerivation(ctx context.Context, org string, batches []D
 			continue
 		}
 		foundSegIDs := make([]string, 0, len(storedSegs))
-		foundVersionIDs := make([]string, 0, len(storedSegs))
 		for _, vid := range b.VersionIDs {
 			key := segPrefetchKey{org: org, recipe: b.Recipe, versionID: vid}
 			p.queriedSegs[key] = struct{}{}
 			if seg, ok := storedSegs[vid]; ok {
 				p.segs[key] = seg
 				foundSegIDs = append(foundSegIDs, seg.ID)
-				foundVersionIDs = append(foundVersionIDs, vid)
 			}
 		}
-		if len(foundSegIDs) == 0 {
-			continue
-		}
-		if hasEmbBatch {
-			for _, space := range b.Spaces {
-				if space == "" {
-					continue
-				}
-				groups, err := embStore.EmbeddingGroups(ctx, org, foundSegIDs, space)
-				if err != nil {
-					continue
-				}
-				for _, sid := range foundSegIDs {
-					key := embPrefetchKey{org: org, spaceID: space, segmentationID: sid}
-					p.queriedEmbs[key] = struct{}{}
-					if group, ok := groups[sid]; ok {
-						p.embs[key] = group
+		if b.Paged && hasPageBatch {
+			// One statement covers stored and fresh Versions alike: a fresh
+			// paged Version otherwise reads its page 0 once per derivation.
+			if pages, err := pageStore.HasIngestionPages(ctx, org, b.VersionIDs, b.Recipe); err == nil {
+				for _, vid := range b.VersionIDs {
+					key := pagePrefetchKey{org: org, recipe: b.Recipe, versionID: vid}
+					if _, stored := storedSegs[vid]; stored {
+						p.queriedPages[key] = struct{}{}
+						if pages[vid] {
+							p.hasPages[key] = true
+						}
+					} else if !pages[vid] {
+						hint := &atomic.Bool{}
+						hint.Store(true)
+						p.freshNoPage[key] = hint
 					}
 				}
 			}
 		}
-		if b.Paged && hasPageBatch {
-			pages, err := pageStore.HasIngestionPages(ctx, org, foundVersionIDs, b.Recipe)
+		if len(foundSegIDs) == 0 || !hasEmbBatch {
+			continue
+		}
+		for _, space := range b.Spaces {
+			if space == "" {
+				continue
+			}
+			groups, err := embStore.EmbeddingGroups(ctx, org, foundSegIDs, space)
 			if err != nil {
 				continue
 			}
-			for _, vid := range foundVersionIDs {
-				key := pagePrefetchKey{org: org, recipe: b.Recipe, versionID: vid}
-				p.queriedPages[key] = struct{}{}
-				if pages[vid] {
-					p.hasPages[key] = true
+			for _, sid := range foundSegIDs {
+				key := embPrefetchKey{org: org, spaceID: space, segmentationID: sid}
+				p.queriedEmbs[key] = struct{}{}
+				if group, ok := groups[sid]; ok {
+					p.embs[key] = group
 				}
 			}
 		}

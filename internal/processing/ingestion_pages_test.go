@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -250,4 +252,266 @@ func TestDerivePacksBoundedItemsAndPagesSizeRefusals(t *testing.T) {
 			}
 		})
 	}
+}
+
+// prefetchPageStore is a paged baseline with batch reads that counts page
+// reads and can force the committed page bytes to differ from the encoded
+// page, as when a concurrent derivation committed first.
+type prefetchPageStore struct {
+	itemDerivationStore
+	pageReads   int
+	pageBatches int
+	reencode    bool
+}
+
+func (s *prefetchPageStore) StoredSegmentations(ctx context.Context, org string, ids []string, recipe string) (map[string]content.StoredSegmentation, error) {
+	out := map[string]content.StoredSegmentation{}
+	for _, id := range ids {
+		if seg, err := s.StoredSegmentation(ctx, org, id, recipe); err == nil {
+			out[id] = seg
+		}
+	}
+	return out, nil
+}
+
+func (s *prefetchPageStore) HasIngestionPages(_ context.Context, _ string, ids []string, _ string) (map[string]bool, error) {
+	s.pageBatches++
+	out := map[string]bool{}
+	if _, ok := s.pages[0]; ok {
+		for _, id := range ids {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+func (s *prefetchPageStore) IngestionPage(ctx context.Context, org, v, recipe, key string, n int) (content.IngestionPage, bool, error) {
+	s.pageReads++
+	return s.itemDerivationStore.IngestionPage(ctx, org, v, recipe, key, n)
+}
+
+func (s *prefetchPageStore) SaveIngestionPage(ctx context.Context, org, v, recipe, key string, n int, p content.IngestionPage) (content.IngestionPage, error) {
+	if s.reencode {
+		p.Segments = append(append(json.RawMessage{}, p.Segments...), ' ')
+	}
+	return s.itemDerivationStore.SaveIngestionPage(ctx, org, v, recipe, key, n, p)
+}
+
+func newPrefetchPageStore() *prefetchPageStore {
+	return &prefetchPageStore{itemDerivationStore: itemDerivationStore{pages: map[int]content.IngestionPage{}}}
+}
+
+func inputSizeRefusal() error {
+	return errors.Join(content.Refused("owner refusal"), &plugins.PluginError{Code: "input_size"})
+}
+
+func boundedItem() content.Version {
+	v := content.Version{ID: "item", RecordID: "record", Manifest: content.Manifest{Parts: []content.Part{
+		{Key: "slug", Role: "context", Content: content.Text{Kind: "text", Text: "update"}},
+		{Key: "headline", Role: "title", Content: content.Text{Kind: "text", Text: "Library opens"}},
+	}}}
+	for n := range 6 {
+		v.Manifest.Parts = append(v.Manifest.Parts, content.Part{Key: fmt.Sprintf("paragraph-%02d", n), Role: "body", Content: content.Text{Kind: "text", Text: strings.Repeat("word ", 20)}})
+	}
+	return v
+}
+
+// A fresh paged Version whose page 0 a batch prefetch confirmed absent is
+// derived without reading page 0, and a size-refused whole item reads page 0
+// once rather than twice. The hint is one-shot: a retry under the same
+// context reads committed pages from the store and resumes them.
+func TestDeriveSkipsPrefetchedPageZeroRead(t *testing.T) {
+	g := content.Generation{SpaceID: "example.paged.text@1"}
+	refusal := inputSizeRefusal()
+	for _, tc := range []struct {
+		name      string
+		prefetch  bool
+		refusal   error
+		pageReads int
+	}{
+		{name: "whole item without prefetch", pageReads: 1},
+		{name: "whole item with prefetch", prefetch: true, pageReads: 0},
+		// Pages 1..7 are read; page 0 is read once (was twice) or not at all.
+		{name: "refused item without prefetch", refusal: refusal, pageReads: 8},
+		{name: "refused item with prefetch", prefetch: true, refusal: refusal, pageReads: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := boundedItem()
+			owner := &boundedItemOwner{wholeError: tc.refusal}
+			store := newPrefetchPageStore()
+			artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
+			d := processing.PluginDeriver{Content: content.Service{Baseline: store, Embeddings: artifacts, Blobs: artifacts}, Plugin: owner}
+			ctx := t.Context()
+			if tc.prefetch {
+				decorate := d.PrefetchDerivation(ctx, "org", []content.Version{v}, g)
+				if decorate == nil {
+					t.Fatal("no prefetch")
+				}
+				ctx = decorate(ctx)
+				if store.pageBatches != 1 {
+					t.Fatalf("page batches=%d; want 1", store.pageBatches)
+				}
+			}
+			seg, data, err := d.Derive(ctx, "org", "corpus", v, g)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if store.pageReads != tc.pageReads {
+				t.Fatalf("page reads=%d; want %d", store.pageReads, tc.pageReads)
+			}
+			if len(seg.Segments) == 0 || len(seg.Segments) != len(data) {
+				t.Fatalf("segments=%d vectors=%d", len(seg.Segments), len(data))
+			}
+		})
+	}
+
+	t.Run("retry under same context resumes committed pages", func(t *testing.T) {
+		v := boundedItem()
+		owner := &boundedItemOwner{wholeError: refusal, failPage: true}
+		store := newPrefetchPageStore()
+		artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
+		d := processing.PluginDeriver{Content: content.Service{Baseline: store, Embeddings: artifacts, Blobs: artifacts}, Plugin: owner}
+		ctx := d.PrefetchDerivation(t.Context(), "org", []content.Version{v}, g)(t.Context())
+		if _, _, err := d.Derive(ctx, "org", "corpus", v, g); err == nil {
+			t.Fatal("page outage did not interrupt derivation")
+		}
+		if store.pageReads != 1 || len(store.pages) != 1 {
+			t.Fatalf("first attempt page reads=%d committed=%d; want 1 and 1", store.pageReads, len(store.pages))
+		}
+		owner.failPage = false
+		reads := store.pageReads
+		if _, _, err := d.Derive(ctx, "org", "corpus", v, g); err != nil {
+			t.Fatal(err)
+		}
+		// Page 0 is read from the store, not hidden by the consumed hint.
+		if owner.pageCalls != len(v.Manifest.Parts)+1 || store.pageReads-reads != len(v.Manifest.Parts) {
+			t.Fatalf("pageCalls=%d page reads=%d; want %d and %d", owner.pageCalls, store.pageReads-reads, len(v.Manifest.Parts)+1, len(v.Manifest.Parts))
+		}
+	})
+}
+
+// trickyPageOwner pages segments whose fields stress the JSON round trip:
+// nil and non-canonical Provenance, invalid UTF-8, nil and empty slices and
+// maps, negative zero, and float32 values that are not exactly decimal.
+type trickyPageOwner struct{ boundedItemOwner }
+
+func (p *trickyPageOwner) SegmentAndEmbedPage(ctx context.Context, org, corpusID string, v content.Version, spaces []string, cursor json.RawMessage) (processing.PluginPage, error) {
+	page, err := p.boundedItemOwner.SegmentAndEmbedPage(ctx, org, corpusID, v, spaces, cursor)
+	if err != nil {
+		return page, err
+	}
+	for i := range page.Segments {
+		s := &page.Segments[i]
+		n := len(s.PartKey)
+		switch n % 4 {
+		case 0:
+			s.Provenance = json.RawMessage(` { "note" : "<a & b>" , "n" : 1.50 } `)
+			s.LexicalText = "caf\xe9 au lait"
+		case 1:
+			s.Provenance = json.RawMessage(`null`)
+			s.SourceRanges = []content.SourceRange{}
+		case 2:
+			s.LexicalText = "line\u2028sep <tag>"
+		case 3:
+			s.Provenance = json.RawMessage("\t{\"n\" : [1.50, -0, 2E+3],\n \"s\": \"a b\"} ")
+		}
+		s.Vectors = map[string][]float32{spaces[0]: {float32(1) / 3, float32(math.Copysign(0, -1))}}
+	}
+	return page, nil
+}
+
+// Using the just-encoded segments in place of decoding the committed page
+// derives exactly what decoding derives.
+func TestDeriveSkipsRedundantPageDecodeIdentically(t *testing.T) {
+	g := content.Generation{SpaceID: "example.paged.text@1"}
+	derive := func(reencode bool) (content.Segmentation, []content.EmbeddingData) {
+		v := content.Version{ID: "item", RecordID: "record"}
+		for n := range 8 {
+			v.Manifest.Parts = append(v.Manifest.Parts, content.Part{Key: fmt.Sprintf("p%0*d", n+1, n), Role: "body", Content: content.Text{Kind: "text", Text: "word word"}})
+		}
+		store := newPrefetchPageStore()
+		store.reencode = reencode
+		artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
+		d := processing.PluginDeriver{Content: content.Service{Baseline: store, Embeddings: artifacts, Blobs: artifacts}, Plugin: &trickyPageOwner{boundedItemOwner{wholeError: inputSizeRefusal()}}}
+		seg, data, err := d.Derive(t.Context(), "org", "corpus", v, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return seg, data
+	}
+	fastSeg, fastData := derive(false)
+	if len(fastSeg.Segments) != 8 {
+		t.Fatalf("paged segments=%d; want 8", len(fastSeg.Segments))
+	}
+	slowSeg, slowData := derive(true)
+	if !reflect.DeepEqual(fastSeg, slowSeg) {
+		t.Fatalf("segmentation differs:\nfast %+v\nslow %+v", fastSeg, slowSeg)
+	}
+	if !reflect.DeepEqual(fastData, slowData) {
+		t.Fatalf("embedding data differs:\nfast %+v\nslow %+v", fastData, slowData)
+	}
+}
+
+// vectorPageOwner pages a fixed number of segments with wide vectors.
+type vectorPageOwner struct {
+	boundedItemOwner
+	perPage, dims int
+}
+
+func (p *vectorPageOwner) SegmentAndEmbedPage(_ context.Context, _, _ string, v content.Version, spaces []string, cursor json.RawMessage) (processing.PluginPage, error) {
+	part := 0
+	if len(cursor) > 0 {
+		if err := json.Unmarshal(cursor, &part); err != nil {
+			return processing.PluginPage{}, err
+		}
+	}
+	source := v.Manifest.Parts[part]
+	page := processing.PluginPage{Segments: make([]processing.PluginSegment, p.perPage)}
+	step := len(source.Content.Text) / p.perPage
+	for i := range page.Segments {
+		vec := make([]float32, p.dims)
+		for j := range vec {
+			vec[j] = float32(math.Sin(float64(part*p.perPage*p.dims + i*p.dims + j)))
+		}
+		page.Segments[i] = processing.PluginSegment{SegmentInput: content.SegmentInput{PartKey: source.Key, Start: i * step, End: (i + 1) * step}, Vectors: map[string][]float32{spaces[0]: vec}}
+	}
+	if part+1 < len(v.Manifest.Parts) {
+		page.Next, _ = json.Marshal(part + 1)
+	}
+	return page, nil
+}
+
+func (*vectorPageOwner) Descriptor() processing.IngestionDescriptor {
+	return processing.IngestionDescriptor{Recipe: "plugin:example.paged@1", Producer: "plugin:example.paged@1", Paged: true,
+		Spaces: []string{"example.paged.text@1"}, VectorSpaces: map[string]content.VectorSpace{
+			"example.paged.text@1": {ID: "example.paged.text@1", Dimensions: 768, Manifest: json.RawMessage(`{"space":"example.paged.text"}`)},
+		}}
+}
+
+// BenchmarkDerivePagedVersion derives a fresh paged Version of 8 pages of 16
+// segments with 768-dimension vectors under a batch prefetch, reporting the
+// page reads issued per Version.
+func BenchmarkDerivePagedVersion(b *testing.B) {
+	g := content.Generation{SpaceID: "example.paged.text@1"}
+	v := content.Version{ID: "item", RecordID: "record"}
+	for n := range 8 {
+		v.Manifest.Parts = append(v.Manifest.Parts, content.Part{Key: fmt.Sprintf("p%d", n), Role: "body", Content: content.Text{Kind: "text", Text: strings.Repeat("word ", 64)}})
+	}
+	owner := &vectorPageOwner{boundedItemOwner: boundedItemOwner{wholeError: inputSizeRefusal()}, perPage: 16, dims: 768}
+	reads := 0
+	b.ReportAllocs()
+	for b.Loop() {
+		store := newPrefetchPageStore()
+		artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
+		d := processing.PluginDeriver{Content: content.Service{Baseline: store, Embeddings: artifacts, Blobs: artifacts}, Plugin: owner}
+		ctx := b.Context()
+		if decorate := d.PrefetchDerivation(ctx, "org", []content.Version{v}, g); decorate != nil {
+			ctx = decorate(ctx)
+		}
+		if _, _, err := d.Derive(ctx, "org", "corpus", v, g); err != nil {
+			b.Fatal(err)
+		}
+		reads += store.pageReads
+	}
+	b.ReportMetric(float64(reads)/float64(b.N), "pagereads/op")
 }

@@ -200,3 +200,115 @@ func TestDerivationPrefetchEliminatesPerVersionStoreReads(t *testing.T) {
 		t.Fatalf("multi-file LoadEmbeddingData: %+v err=%v", loaded, err)
 	}
 }
+
+type failingPageBatchBaseline struct{ *batchPrefetchBaseline }
+
+func (failingPageBatchBaseline) HasIngestionPages(context.Context, string, []string, string) (map[string]bool, error) {
+	return nil, errors.New("page batch unavailable")
+}
+
+// A paged batch reads page-0 flags for fresh Versions in the same statement as
+// stored ones. Each fresh hint is consumed at most once, even concurrently,
+// and never changes the stored-Version page semantics.
+func TestDerivationPrefetchFreshPageZeroHints(t *testing.T) {
+	ctx := context.Background()
+	org, recipe := "org", "plugin:text.embed@1.2.0"
+	stored := StoredSegmentation{ID: "seg-stored"}
+
+	t.Run("hints", func(t *testing.T) {
+		base := &batchPrefetchBaseline{
+			segs:  map[string]StoredSegmentation{"stored": stored},
+			pages: map[string]bool{"fresh-paged": true},
+		}
+		svc := Service{Baseline: base}
+		p := svc.PrefetchDerivation(ctx, org, []DerivationPrefetchBatch{{
+			Recipe: recipe, VersionIDs: []string{"stored", "fresh", "fresh-paged"}, Paged: true,
+		}})
+		if p == nil || base.pageBatches != 1 {
+			t.Fatalf("prefetch=%v page batches=%d; want one", p, base.pageBatches)
+		}
+		pctx := WithDerivationPrefetch(ctx, p)
+		if !PrefetchedNoIngestionPages(pctx, org, "stored", recipe) {
+			t.Fatal("stored Version lost its page-0 flag")
+		}
+		if PrefetchedNoIngestionPages(pctx, org, "fresh", recipe) {
+			t.Fatal("fresh Version must not claim stored-page semantics")
+		}
+		for _, tc := range []struct {
+			ctx      context.Context
+			org, id  string
+			recipe   string
+			consumed bool
+		}{
+			{ctx: ctx, org: org, id: "fresh", recipe: recipe},
+			{ctx: pctx, org: org, id: "stored", recipe: recipe},
+			{ctx: pctx, org: org, id: "fresh-paged", recipe: recipe},
+			{ctx: pctx, org: "other", id: "fresh", recipe: recipe},
+			{ctx: pctx, org: org, id: "fresh", recipe: "other"},
+			{ctx: pctx, org: org, id: "unknown", recipe: recipe},
+			{ctx: pctx, org: org, id: "fresh", recipe: recipe, consumed: true},
+			{ctx: pctx, org: org, id: "fresh", recipe: recipe},
+		} {
+			if got := ConsumePrefetchedNoFreshIngestionPage(tc.ctx, tc.org, tc.id, tc.recipe); got != tc.consumed {
+				t.Fatalf("consume(%s,%s,%s)=%v; want %v", tc.org, tc.id, tc.recipe, got, tc.consumed)
+			}
+		}
+	})
+
+	t.Run("all fresh", func(t *testing.T) {
+		base := &batchPrefetchBaseline{segs: map[string]StoredSegmentation{}}
+		p := Service{Baseline: base}.PrefetchDerivation(ctx, org, []DerivationPrefetchBatch{{
+			Recipe: recipe, VersionIDs: []string{"a", "b"}, Paged: true,
+		}})
+		if p == nil || base.pageBatches != 1 {
+			t.Fatalf("prefetch=%v page batches=%d; want one", p, base.pageBatches)
+		}
+		pctx := WithDerivationPrefetch(ctx, p)
+		if !ConsumePrefetchedNoFreshIngestionPage(pctx, org, "a", recipe) || !ConsumePrefetchedNoFreshIngestionPage(pctx, org, "b", recipe) {
+			t.Fatal("fresh Versions without page 0 got no hint")
+		}
+	})
+
+	t.Run("unpaged and failed batches give no hint", func(t *testing.T) {
+		base := &batchPrefetchBaseline{segs: map[string]StoredSegmentation{"stored": stored}}
+		for _, tc := range []struct {
+			svc   Service
+			paged bool
+		}{{svc: Service{Baseline: base}}, {svc: Service{Baseline: failingPageBatchBaseline{base}}, paged: true}} {
+			svc, paged := tc.svc, tc.paged
+			p := svc.PrefetchDerivation(ctx, org, []DerivationPrefetchBatch{{
+				Recipe: recipe, VersionIDs: []string{"stored", "fresh"}, Paged: paged,
+			}})
+			pctx := WithDerivationPrefetch(ctx, p)
+			if ConsumePrefetchedNoFreshIngestionPage(pctx, org, "fresh", recipe) || PrefetchedNoIngestionPages(pctx, org, "stored", recipe) {
+				t.Fatalf("paged=%v: page hints without a page read", paged)
+			}
+		}
+		if base.pageBatches != 0 {
+			t.Fatalf("unpaged batch read pages %d times", base.pageBatches)
+		}
+	})
+
+	t.Run("concurrent consumption", func(t *testing.T) {
+		base := &batchPrefetchBaseline{segs: map[string]StoredSegmentation{}}
+		pctx := WithDerivationPrefetch(ctx, Service{Baseline: base}.PrefetchDerivation(ctx, org, []DerivationPrefetchBatch{{
+			Recipe: recipe, VersionIDs: []string{"fresh"}, Paged: true,
+		}}))
+		var wins sync.WaitGroup
+		var mu sync.Mutex
+		consumed := 0
+		for range 32 {
+			wins.Go(func() {
+				if ConsumePrefetchedNoFreshIngestionPage(pctx, org, "fresh", recipe) {
+					mu.Lock()
+					consumed++
+					mu.Unlock()
+				}
+			})
+		}
+		wins.Wait()
+		if consumed != 1 {
+			t.Fatalf("hint consumed %d times; want 1", consumed)
+		}
+	})
+}
