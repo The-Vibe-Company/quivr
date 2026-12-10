@@ -9,7 +9,112 @@ import unittest
 from unittest.mock import patch
 
 from quivr_plugin import system_one
-from quivr_plugin.system_one import MODEL, SystemOne
+from quivr_plugin.system_one import MAX_REQUEST_BYTES, MODEL, SystemOne
+
+
+class Batching(unittest.TestCase):
+    def reference_batches(self, state, questions):
+        groups = []
+        for name, question in questions.items():
+            if len(system_one.payload(state, {name: question})) > MAX_REQUEST_BYTES:
+                raise ValueError("single question exceeds request size bound")
+            if groups and len(system_one.payload(state, {**groups[-1], name: question})) <= MAX_REQUEST_BYTES:
+                groups[-1][name] = question
+            else:
+                groups.append({name: question})
+        return groups
+
+    def assert_reference_parity(self, state, questions):
+        groups = system_one.batches(state, questions)
+        self.assertEqual(groups, self.reference_batches(state, questions))
+        self.assertEqual(
+            [item for group in groups for item in group.items()],
+            list(questions.items()),
+        )
+        for group in groups:
+            self.assertLessEqual(len(system_one.payload(state, group)), MAX_REQUEST_BYTES)
+        return groups
+
+    def sized_question(self, state, name, target_bytes, prefix=""):
+        value = {"text": prefix}
+        padding = target_bytes - len(system_one.payload(state, {name: value}))
+        self.assertGreaterEqual(padding, 0)
+        value["text"] = prefix + "x" * padding
+        self.assertEqual(len(system_one.payload(state, {name: value})), target_bytes)
+        return value
+
+    def pair_at_size(self, state, target_bytes):
+        first = {"text": "x" * 64}
+        padding = target_bytes - len(system_one.payload(state, {"q0": first, "q1": {"text": ""}}))
+        self.assertGreaterEqual(padding, 0)
+        second = {"text": "x" * padding}
+        self.assertEqual(len(system_one.payload(state, {"q0": first, "q1": second})), target_bytes)
+        return {"q0": first, "q1": second}
+
+    def test_ascii_parity_and_order(self):
+        state = {"article": {"text": "plain ascii", "tags": ["a", "b"]}}
+        questions = {"q0": {"text": "first" * 3}, "q1": {"text": "second"}, "q2": {}}
+        self.assert_reference_parity(state, questions)
+
+    def test_unicode_and_escape_parity(self):
+        state = {"article": {"text": "café 日本語 😀", "tags": ["naïve", "北京"]}}
+        questions = {
+            "plain": {"text": "hello"},
+            "unicode": {"text": "naïve café 日本語 😀"},
+            "quotes": {"text": 'he said "hi" \\ and\nnewline'},
+            "combined": {"text": 'a\\b"c\n\t' + "é" * 10},
+        }
+        self.assert_reference_parity(state, questions)
+
+    def test_many_questions_split_without_exceeding_cap(self):
+        state = {"article": {"text": "x" * 1000}}
+        questions = {f"q{i}": {"text": "y" * 20_000} for i in range(12)}
+        groups = self.assert_reference_parity(state, questions)
+        self.assertGreater(len(groups), 1)
+
+    def test_single_question_exact_cap_fits_and_one_byte_over_raises(self):
+        state = {"article": {"text": "state"}}
+        exact = self.sized_question(state, "q", MAX_REQUEST_BYTES)
+        groups = self.assert_reference_parity(state, {"q": exact})
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(system_one.payload(state, groups[0])), MAX_REQUEST_BYTES)
+
+        over = self.sized_question(state, "q", MAX_REQUEST_BYTES + 1)
+        with self.assertRaises(ValueError):
+            system_one.batches(state, {"q": over})
+
+    def test_pair_exact_cap_stays_together_and_one_byte_over_splits(self):
+        state = {"article": {"text": "state"}}
+        exact = self.pair_at_size(state, MAX_REQUEST_BYTES)
+        groups = self.assert_reference_parity(state, exact)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(system_one.payload(state, groups[0])), MAX_REQUEST_BYTES)
+
+        over = self.pair_at_size(state, MAX_REQUEST_BYTES + 1)
+        groups = self.assert_reference_parity(state, over)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual([list(group) for group in groups], [["q0"], ["q1"]])
+
+    def test_unicode_exact_cap_boundaries(self):
+        state = {"article": {"text": "café 日本語 😀"}}
+        prefix = 'naïve "quoted" \\ 日本語 '
+        exact = self.sized_question(state, "q", MAX_REQUEST_BYTES, prefix=prefix)
+        groups = self.assert_reference_parity(state, {"q": exact})
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(system_one.payload(state, groups[0])), MAX_REQUEST_BYTES)
+
+        over = self.sized_question(state, "q", MAX_REQUEST_BYTES + 1, prefix=prefix)
+        with self.assertRaises(ValueError):
+            system_one.batches(state, {"q": over})
+
+    def test_oversized_question_raises_even_mid_batch(self):
+        state = {"article": {"text": "state"}}
+        over = self.sized_question(state, "big", MAX_REQUEST_BYTES + 1)
+        with self.assertRaises(ValueError):
+            system_one.batches(state, {"ok": {"text": "small"}, "big": over})
+
+    def test_empty_questions_returns_no_groups(self):
+        self.assertEqual(system_one.batches({"article": {"text": "state"}}, {}), [])
 
 
 class Transport(unittest.TestCase):

@@ -46,16 +46,28 @@ def payload(state: dict, questions: dict) -> bytes:
                       ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def _member_bytes(name, question) -> int:
+    """UTF-8 length of one serialized ``questions`` member, excluding braces."""
+    member = json.dumps({name: question}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return len(member) - 2
+
+
 def batches(state: dict, questions: dict) -> list[dict]:
     """Fit the complete UTF-8 body under the provider cap, preserving question IDs."""
+    base_bytes = len(payload(state, {}))
     groups: list[dict] = []
+    group_bytes = 0
     for name, question in questions.items():
-        if len(payload(state, {name: question})) > MAX_REQUEST_BYTES:
+        member_bytes = _member_bytes(name, question)
+        single_bytes = base_bytes + member_bytes
+        if single_bytes > MAX_REQUEST_BYTES:
             raise ValueError("single question exceeds request size bound")
-        if groups and len(payload(state, {**groups[-1], name: question})) <= MAX_REQUEST_BYTES:
+        if groups and group_bytes + 1 + member_bytes <= MAX_REQUEST_BYTES:
             groups[-1][name] = question
+            group_bytes += 1 + member_bytes
         else:
             groups.append({name: question})
+            group_bytes = single_bytes
     return groups
 
 
