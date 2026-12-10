@@ -3770,3 +3770,343 @@ test("the catalog reuses the shared record and version cache", async (t) => {
   assert.equal(versionReads, 1, "the catalog did not read the cached Version again");
   assert.equal(lookups, 0, "the catalog did not look up a Version already cached");
 });
+
+test("JSON upstream calls decode single-chunk, multi-chunk, gzipped, and capped bodies directly", async (t) => {
+  const acceptedAt = new Date().toISOString();
+  const largeLookupText = "x".repeat(2_200_000);
+  const upstream = http.createServer(async (req, res) => {
+    const reqChunks = [];
+    for await (const chunk of req) reqChunks.push(chunk);
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/v0/connectors") {
+      const mode = url.searchParams.get("page_cursor") || "single";
+      if (mode === "single") {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Server-Timing": "db;dur=1.2",
+        });
+        return res.end(JSON.stringify({ items: [{ connector_id: "c1", corpus_id: "demo", source_namespace: "wire" }] }));
+      }
+      if (mode === "chunked") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        const full = JSON.stringify({ items: [{ connector_id: "c2", corpus_id: "demo", source_namespace: "wire" }] });
+        for (let i = 0; i < full.length; i += 17) res.write(full.slice(i, i + 17));
+        return res.end();
+      }
+      if (mode === "gzip") {
+        const gz = zlib.gzipSync(
+          JSON.stringify({ items: [{ connector_id: "c3", corpus_id: "demo", source_namespace: "wire" }] }),
+        );
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+        return res.end(gz);
+      }
+      if (mode === "oversized") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ items: [{ connector_id: "big", corpus_id: "demo", pad: "a".repeat((2 << 20) + 1024) }] }));
+      }
+    }
+    if (req.method === "GET" && url.pathname === "/v0/records") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        items: [{
+          record_id: "rec_big_lookup",
+          source: { corpus_id: "demo", namespace: "wire", record_key: "rec_big_lookup" },
+          withdrawn: false,
+          current_version_id: "v_big",
+        }],
+      }));
+    }
+    if (req.method === "POST" && url.pathname === "/v0/records/lookup") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        items: [{
+          index: 0,
+          record: {
+            record_id: "rec_big_lookup",
+            source: { corpus_id: "demo", namespace: "wire", record_key: "rec_big_lookup" },
+            withdrawn: false,
+            current_version_id: "v_big",
+          },
+          version: {
+            record_id: "rec_big_lookup",
+            version_id: "v_big",
+            accepted_at: acceptedAt,
+            manifest: { parts: [{ key: "body", role: "body", content: { kind: "text", text: largeLookupText } }] },
+          },
+        }],
+      }));
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end('{"code":"not_found"}');
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+  const base = await startDemo(t, upstream.address().port);
+
+  // Single-chunk response preserves Server-Timing and body.
+  const single = await fetch(`${base}/v0/connectors?page_cursor=single`);
+  assert.equal(single.status, 200);
+  assert.match(single.headers.get("server-timing"), /^db;dur=1\.2, core;dur=[\d.]+;desc="\d+ calls?"$/);
+  assert.equal((await single.json()).items[0].connector_id, "c1");
+
+  // Multi-chunk response reassembles cleanly.
+  const chunked = await fetch(`${base}/v0/connectors?page_cursor=chunked`);
+  assert.equal(chunked.status, 200);
+  assert.equal((await chunked.json()).items[0].connector_id, "c2");
+
+  // Gzip-encoded upstream JSON is decompressed on the Node Readable path.
+  const gzipped = await fetch(`${base}/v0/connectors?page_cursor=gzip`);
+  assert.equal(gzipped.status, 200);
+  assert.equal((await gzipped.json()).items[0].connector_id, "c3");
+
+  // Responses over 2 MiB on standard endpoints are rejected as 502.
+  const oversized = await fetch(`${base}/v0/connectors?page_cursor=oversized`);
+  assert.equal(oversized.status, 502);
+
+  // /v0/records/lookup keeps its 32 MiB cap (a >2 MiB lookup still succeeds).
+  const explored = await fetch(`${base}/demo/explore`);
+  assert.equal(explored.status, 200);
+  const page = await explored.json();
+  assert.equal(page.items[0].record_id, "rec_big_lookup");
+});
+
+test("Accept-Encoding fast-path preserves q=0 refusal and GET 200 JSON reuses compressed LRU entries", async (t) => {
+  let revision = 0;
+  const payloadFor = (rev) => ({
+    lru_probe: true,
+    revision: rev,
+    items: Array.from({ length: 40 }, (_, i) => ({
+      connector_id: `c_${rev}_${i}`,
+      corpus_id: "demo",
+      kind: "rss",
+      source_namespace: `Source ${rev}-${i}`,
+      enabled: true,
+    })),
+  });
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    if (req.method === "POST" && req.url === "/v0/corpora") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      return res.end('{"corpus_id":"demo","name":"Espace démo","effective_retrieval":{"fields":[]}}');
+    }
+    if (req.method === "GET" && req.url === "/v0/corpora/demo") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end('{"corpus_id":"demo","name":"Espace démo","effective_retrieval":{"fields":[]}}');
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(payloadFor(revision)));
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+
+  // Run server.mjs in an async child process with zlib.brotliCompress and zlib.gzip
+  // wrapped so we can directly observe compression cache hits and misses while the
+  // parent event loop services the fake upstream.
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+    import assert from "node:assert/strict";
+    import http from "node:http";
+    import zlib from "node:zlib";
+
+    let brCalls = 0;
+    let gzipCalls = 0;
+    const origBr = zlib.brotliCompress;
+    const origGzip = zlib.gzip;
+    // Ignore background pre-compression of built dist/ assets at startup;
+    // count only compressions of this test's JSON probe payload.
+    const isProbePayload = (buf) =>
+      Buffer.isBuffer(buf) && buf.includes('"lru_probe":true');
+    zlib.brotliCompress = function (buf, ...rest) {
+      if (isProbePayload(buf)) brCalls++;
+      return origBr.call(this, buf, ...rest);
+    };
+    zlib.gzip = function (buf, ...rest) {
+      if (isProbePayload(buf)) gzipCalls++;
+      return origGzip.call(this, buf, ...rest);
+    };
+
+    const portPromise = new Promise((resolve) => {
+      const origListen = http.Server.prototype.listen;
+      http.Server.prototype.listen = function (...args) {
+        this.once("listening", () => resolve(this.address().port));
+        return origListen.apply(this, args);
+      };
+    });
+    await import("./server.mjs");
+    const port = await portPromise;
+
+    const req = (path, headers = {}, method = "GET", body) => new Promise((resolve, reject) => {
+      const r = http.request({ host: "127.0.0.1", port, path, method, headers }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      r.on("error", reject);
+      r.end(body);
+    });
+    const decode = ({ headers, body }) =>
+      headers["content-encoding"] === "br" ? zlib.brotliDecompressSync(body) :
+      headers["content-encoding"] === "gzip" ? zlib.gunzipSync(body) : body;
+
+    // 1. Accept-Encoding fast-path (no ";") and slow-path (with ";") cases.
+    const cases = [
+      ["gzip, deflate, br, zstd", "br"],
+      ["GZIP, DEFLATE", "gzip"],
+      ["  BR  ", "br"],
+      ["x-gzip", undefined],
+      ["zbr, br2, mygzip", undefined],
+      ["br;q=0, gzip", "gzip"],
+      ["br;q=0.000, gzip", "gzip"],
+      ["br; q=0 , gzip; q=0.8", "gzip"],
+      ["br;q=0, gzip;q=0", undefined],
+      ["br;q=0.5, gzip;q=1.0", "br"],
+      ["br;q=0, br", "br"],
+    ];
+    for (const [header, expected] of cases) {
+      const res = await req("/v0/connectors", { "Accept-Encoding": header });
+      assert.equal(res.status, 200, header);
+      assert.equal(res.headers["content-encoding"], expected, header);
+      assert.equal(res.headers.vary, "Accept-Encoding", header);
+      assert.equal(JSON.parse(decode(res)).revision, 0, header);
+    }
+
+    // 2. Compressed GET 200 JSON LRU cache hit: brotli and gzip each compressed only once
+    // across all matching GET 200 requests above and repeated requests below.
+    assert.equal(brCalls, 1, "br compressed once for identical GET 200 ETag");
+    assert.equal(gzipCalls, 1, "gzip compressed once for identical GET 200 ETag");
+    const repeatBr = await req("/v0/connectors", { "Accept-Encoding": "br" });
+    assert.equal(repeatBr.headers["content-encoding"], "br");
+    assert.equal(repeatBr.headers.vary, "Accept-Encoding");
+    assert.equal(brCalls, 1, "repeated br GET 200 served from compressed LRU");
+
+    // 3. POST 200 is compressed but NOT cached in the GET 200 LRU.
+    const brBeforePost = brCalls;
+    for (let i = 0; i < 2; i++) {
+      const post = await req(
+        "/v0/search",
+        {
+          Origin: \`http://127.0.0.1:\${port}\`,
+          "Content-Type": "application/json",
+          "Accept-Encoding": "br",
+        },
+        "POST",
+        JSON.stringify({ query: "q", corpus_ids: ["demo"] }),
+      );
+      assert.equal(post.status, 200);
+      assert.equal(post.headers["content-encoding"], "br");
+      assert.equal(post.headers.vary, "Accept-Encoding");
+      assert.equal(post.headers["cache-control"], "no-store");
+    }
+    assert.equal(brCalls, brBeforePost + 2, "POST 200 responses bypass GET compressed LRU");
+
+    process.exit(0);
+  `], {
+    cwd: new URL("../", import.meta.url),
+    env: {
+      HOST: "127.0.0.1",
+      PORT: "0",
+      DEMO_PASSWORD: "",
+      QUIVR_API_URL: `http://127.0.0.1:${upstream.address().port}`,
+      QUIVR_API_KEY: "fixture-server-key",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const [exitCode] = await once(child, "exit");
+  assert.equal(exitCode, 0, stderr || stdout);
+  assert.equal(stdout.includes("listening"), true);
+
+  // Also verify LRU eviction past 64 distinct GET 200 payloads returns exact data for every revision.
+  const base = await startDemo(t, upstream.address().port);
+  for (let rev = 1; rev <= 70; rev++) {
+    revision = rev;
+    const res = await raw(`${base}/v0/connectors`, { "Accept-Encoding": "br" });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers["content-encoding"], "br");
+    assert.equal(res.headers.vary, "Accept-Encoding");
+    assert.equal(JSON.parse(decode(res)).revision, rev);
+  }
+});
+
+test("logoFor enforces the 16 MiB byte cap with O(1) byte accounting", async (t) => {
+  // Valid 500 KiB PNG (under feeds.mjs MAX_LOGO_BYTES = 512 KiB).
+  const bigPng = Buffer.alloc(500 << 10, 0x2a);
+  Buffer.from("89504e470d0a1a0a0000000d494844520000004000000040", "hex").copy(bigPng, 0);
+  const iconHits = new Map();
+  const site = http.createServer((req, res) => {
+    const host = `http://${req.headers.host}`;
+    const feedMatch = req.url.match(/^\/feed\/(\d+)$/);
+    if (feedMatch) {
+      res.writeHead(200, { "Content-Type": "application/rss+xml" });
+      return res.end(`<rss><channel><link>${host}/home/${feedMatch[1]}</link><item/></channel></rss>`);
+    }
+    const homeMatch = req.url.match(/^\/home\/(\d+)$/);
+    if (homeMatch) {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      return res.end(`<link rel="apple-touch-icon" href="/icon/${homeMatch[1]}.png">`);
+    }
+    const iconMatch = req.url.match(/^\/icon\/(\d+)\.png$/);
+    if (iconMatch) {
+      const id = iconMatch[1];
+      iconHits.set(id, (iconHits.get(id) || 0) + 1);
+      res.writeHead(200, { "Content-Type": "image/png" });
+      return res.end(bigPng);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  site.listen(0, "127.0.0.1");
+  await once(site, "listening");
+  const origin = `http://127.0.0.1:${site.address().port}`;
+  const upstream = http.createServer((req, res) => {
+    const match = req.url.match(/^\/v0\/connectors\/rss_(\d+)$/);
+    if (match) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        connector_id: `rss_${match[1]}`,
+        corpus_id: "demo",
+        kind: "rss",
+        source_namespace: `Feed ${match[1]}`,
+        config: { url: `${origin}/feed/${match[1]}` },
+      }));
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end('{"code":"not_found"}');
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+    site.closeAllConnections();
+    site.close();
+  });
+  const base = await startDemo(t, upstream.address().port, {
+    DEMO_FEED_PRIVATE_ORIGINS: origin,
+  });
+
+  // 34 * 500 KiB = 17,000 KiB > 16 MiB (16,384 KiB), so the oldest logos are evicted.
+  for (let i = 0; i < 34; i++) {
+    const r = await fetch(`${base}/demo/sources/logo/rss_${i}`);
+    assert.equal(r.status, 200, `rss_${i}`);
+    assert.equal((await r.arrayBuffer()).byteLength, bigPng.length);
+  }
+  assert.equal(iconHits.get("0"), 1);
+  assert.equal(iconHits.get("33"), 1);
+
+  // The newest logo is still cached; the oldest logo was evicted and is refetched.
+  assert.equal((await fetch(`${base}/demo/sources/logo/rss_33`)).status, 200);
+  assert.equal(iconHits.get("33"), 1, "newest logo remains cached");
+  assert.equal((await fetch(`${base}/demo/sources/logo/rss_0`)).status, 200);
+  assert.equal(iconHits.get("0"), 2, "oldest logo was evicted when byte cap was exceeded");
+});
