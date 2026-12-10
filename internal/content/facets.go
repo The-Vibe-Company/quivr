@@ -59,9 +59,10 @@ type FacetCounts struct {
 	// across Corpora). Changes accepted since are not counted.
 	AsOf *time.Time
 	// Approximate is true when counts are estimates — either scaled from a
-	// uniform sample of Records, or merged from bounded top-K per-Corpus
+	// uniform sample of Records, merged from bounded top-K per-Corpus
 	// snapshots whose exact global top-K membership or counts cannot be
-	// certified.
+	// certified, or read from a snapshot that kept only the most frequent
+	// values of a field with more values than a refresh can hold.
 	Approximate bool
 	// SampleFraction, between 0 and 1, is the share of the Corpora's Records
 	// counted when counts are estimates scaled from a uniform sample.
