@@ -70,6 +70,10 @@ export const RECORDS = {
     corpus: "crp_a", source: "harbour-office", title: "Ferry Safety Charter", modality: "text", language: "fr",
     published_at: "2025-01-10T08:00:00Z", versions: [{ id: "ver_charter_1", parts: { body: "Preamble.\n\nEvery ferry carries one lifebuoy per ten passengers.\n\nThe crew drills each month." } }],
   },
+  rec_log: {
+    corpus: "crp_a", source: "harbour-office", title: "Lifebuoy Inspection Log", modality: "text", language: "fr",
+    published_at: "2025-01-12T08:00:00Z", versions: [{ id: "ver_log_1", parts: { body: "Inspection entries.\n\nThe starboard lifebuoy was replaced in May." } }],
+  },
   rec_private: {
     corpus: "crp_private", source: "interne", title: "Note interne", modality: "text", published_at: "2025-01-01T00:00:00Z",
     versions: [{ id: "ver_private_1", parts: { body: "Le pont à haubans: note interne hors périmètre." } }],

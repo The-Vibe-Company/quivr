@@ -92,6 +92,9 @@ export function citationOf(e: Evidence): CitationData {
 const DELIMITER = /<(\/?)\s*quivr_evidence/giu;
 const defang = (text: string): string => text.replace(DELIMITER, "‹$1quivr_evidence");
 
+/** A title as a line of text: delimiter lookalikes defanged, whitespace collapsed, bounded. */
+export const plainTitle = (title: string): string => sliceCodePoints(defang(title).replace(/\s+/gu, " "), 0, 160);
+
 /**
  * Where to read around a passage, as `read_record` takes it. The research tools frame nothing else of a
  * document, so this is how a model can name one: it copies these fields and invents none. Only a locator
@@ -113,6 +116,6 @@ export function frameEvidence(e: Evidence, nonce: string, options: { locator?: b
     .join(", ");
   const guess = e.low_confidence ? " (supposition du moteur, pas une preuve)" : "";
   const locator = options.locator ? readLocator(e) : undefined;
-  const head = `[${e.handle}] ${sliceCodePoints(defang(e.title).replace(/\s+/gu, " "), 0, 160)}${meta ? ` (${defang(meta)})` : ""}${guess}${locator ? ` · lecture : ${defang(locator)}` : ""}`;
+  const head = `[${e.handle}] ${plainTitle(e.title)}${meta ? ` (${defang(meta)})` : ""}${guess}${locator ? ` · lecture : ${defang(locator)}` : ""}`;
   return `${head}\n<quivr_evidence nonce="${nonce}">${defang(e.quote)}</quivr_evidence>`;
 }
