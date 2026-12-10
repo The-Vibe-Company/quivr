@@ -21,15 +21,76 @@ type profileSpend struct {
 	usage         ProfileUsage
 }
 
+const searchChainInlineCap = 4
+
+type corpusIDSet struct {
+	inline   [searchChainInlineCap]string
+	n        int
+	overflow map[string]struct{}
+}
+
+func (s *corpusIDSet) addRoutes(routes []Route) {
+	if s.overflow == nil && s.n == 0 && len(routes) > len(s.inline) {
+		s.overflow = make(map[string]struct{}, len(routes))
+	}
+	if s.overflow != nil {
+		for _, route := range routes {
+			s.overflow[route.CorpusID] = struct{}{}
+		}
+		return
+	}
+	for idx, route := range routes {
+		id := route.CorpusID
+		dup := false
+		for i := 0; i < s.n; i++ {
+			if s.inline[i] == id {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if s.n < len(s.inline) {
+			s.inline[s.n] = id
+			s.n++
+			continue
+		}
+		s.overflow = make(map[string]struct{}, s.n+len(routes)-idx)
+		for i := 0; i < s.n; i++ {
+			s.overflow[s.inline[i]] = struct{}{}
+		}
+		s.overflow[id] = struct{}{}
+		for _, rem := range routes[idx+1:] {
+			s.overflow[rem.CorpusID] = struct{}{}
+		}
+		return
+	}
+}
+
+func (s *corpusIDSet) has(id string) bool {
+	if s.overflow != nil {
+		_, ok := s.overflow[id]
+		return ok
+	}
+	for i := 0; i < s.n; i++ {
+		if s.inline[i] == id {
+			return true
+		}
+	}
+	return false
+}
+
 type searchChain struct {
 	mu                sync.Mutex
 	profiles          []*profileSpend
+	profileBuf        [2]*profileSpend
 	paidCalls         int
 	totalCost         plugins.SearchCost
 	costCents         float64
 	enforce           bool
-	degraded          map[string]bool
-	vectors           map[string]bool
+	degraded          map[string]struct{}
+	vectors           corpusIDSet
 	visibleCandidates map[content.Candidate]struct{}
 	// Resolved before the first ranker round, then shared by composed
 	// profiles and fallback for the same corpus routes.
@@ -44,6 +105,9 @@ func (c *searchChain) setEnforce(enforce bool) {
 
 func (c *searchChain) addProfile(spend *profileSpend) {
 	c.mu.Lock()
+	if c.profiles == nil {
+		c.profiles = c.profileBuf[:0]
+	}
 	c.profiles = append(c.profiles, spend)
 	c.mu.Unlock()
 }
@@ -60,10 +124,10 @@ func (c *searchChain) addDegraded(routes []Route) {
 	}
 	c.mu.Lock()
 	if c.degraded == nil {
-		c.degraded = map[string]bool{}
+		c.degraded = make(map[string]struct{}, len(routes))
 	}
 	for _, route := range routes {
-		c.degraded[route.CorpusID] = true
+		c.degraded[route.CorpusID] = struct{}{}
 	}
 	c.mu.Unlock()
 }
@@ -73,12 +137,7 @@ func (c *searchChain) addVectors(routes []Route) {
 		return
 	}
 	c.mu.Lock()
-	if c.vectors == nil {
-		c.vectors = map[string]bool{}
-	}
-	for _, route := range routes {
-		c.vectors[route.CorpusID] = true
-	}
+	c.vectors.addRoutes(routes)
 	c.mu.Unlock()
 }
 
@@ -109,41 +168,53 @@ func (c *searchChain) snapshotUsage() (paidCalls int, costCents float64, profile
 
 func (c *searchChain) degradations() []Degradation {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if len(c.degraded) == 0 {
+		c.mu.Unlock()
 		return nil
 	}
 	ids := make([]string, 0, len(c.degraded))
 	for id := range c.degraded {
-		if !c.vectors[id] {
+		if !c.vectors.has(id) {
 			ids = append(ids, id)
 		}
 	}
+	c.mu.Unlock()
 	if len(ids) == 0 {
 		return nil
 	}
-	slices.Sort(ids)
+	if len(ids) > 1 {
+		slices.Sort(ids)
+	}
 	return []Degradation{{Reason: DegradationVectorsUnavailable, CorpusIDs: ids}}
 }
 
 func appendDegradation(existing []Degradation, reason string, routes []Route) []Degradation {
-	ids := make([]string, 0, len(routes))
-	seen := map[string]bool{}
-	for _, r := range routes {
-		if r.CorpusID == "" || seen[r.CorpusID] {
-			continue
+	if len(routes) == 0 {
+		return existing
+	}
+	for i := range existing {
+		if existing[i].Reason == reason {
+			return existing
 		}
-		seen[r.CorpusID] = true
-		ids = append(ids, r.CorpusID)
+	}
+	if len(routes) == 1 {
+		if routes[0].CorpusID == "" {
+			return existing
+		}
+		return append(existing, Degradation{Reason: reason, CorpusIDs: []string{routes[0].CorpusID}})
+	}
+	ids := make([]string, 0, len(routes))
+	for _, r := range routes {
+		if r.CorpusID != "" {
+			ids = append(ids, r.CorpusID)
+		}
 	}
 	if len(ids) == 0 {
 		return existing
 	}
-	slices.Sort(ids)
-	for _, d := range existing {
-		if d.Reason == reason {
-			return existing
-		}
+	if len(ids) > 1 {
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
 	}
 	return append(existing, Degradation{Reason: reason, CorpusIDs: ids})
 }
@@ -188,7 +259,8 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	if !ok {
 		return nil, nil, Phases{}, fmt.Errorf("%w: required profile unavailable", ErrPluginInvalid)
 	}
-	full := ranker.Manifest().ID + "/" + local
+	m := ranker.Manifest()
+	full := m.ID + "/" + local
 	for _, f := range sv.frames {
 		if f.usage.Profile == full {
 			return nil, nil, Phases{}, fmt.Errorf("%w: profile cycle", ErrPluginInvalid)
@@ -235,40 +307,44 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 		}
 	}
 	deadline, ok := ctx.Deadline()
-	if !ok || time.Until(deadline) <= profileReturnMargin {
+	now := time.Now()
+	if !ok || deadline.Sub(now) <= profileReturnMargin {
 		return nil, nil, Phases{}, ErrDeadline
 	}
 	innerDeadline := deadline.Add(-profileReturnMargin)
-	if bound := time.Now().Add(ranker.Manifest().Contributions.Retrieval.Profiles[local].Deadline()); bound.Before(innerDeadline) {
+	if bound := now.Add(m.Contributions.Retrieval.Profiles[local].Deadline()); bound.Before(innerDeadline) {
 		innerDeadline = bound
 	}
 	innerCtx, cancel := context.WithDeadline(ctx, innerDeadline)
 	defer cancel()
 	inner := sv.s
 	inner.Ranker = ranker
-	if m := ranker.Manifest(); m.ID == "core.retrieve" && m.Version == "1.3.1" {
+	if m.ID == "core.retrieve" && m.Version == "1.3.1" {
 		// Core Retrieve 1.3.1 ranks and deduplicates by these three fields.
 		// A different version may consume the full candidate transcript.
 		inner.Ranker = scoreOnlyRanker{ranker}
 	}
-	result, err := inner.rankProfile(innerCtx, innerCtx, sv.scope, q, sv.routes, Result{Hits: []Hit{}, Profile: full}, time.Now(), sv.chain, sv.frames, nil, false)
+	result, err := inner.rankProfile(innerCtx, innerCtx, sv.scope, q, sv.routes, Result{Hits: []Hit{}, Profile: full}, now, sv.chain, sv.frames, nil, false)
 	if err != nil {
 		return nil, nil, Phases{}, err
 	}
 	var fallback *Result
-	defaultRanker, defaultLocal, hasDefault := sv.s.resolveProfile(DefaultProfile)
-	sameQuery := c.Profile.Query == "" || c.Profile.Query == origQuery
-	sameMode := c.Profile.Mode == "" || c.Profile.Mode == origMode || c.Profile.Mode == "hybrid"
-	enoughLimit := c.Profile.Limit >= origLimit
-	sameNamespaces := c.Filter == nil || (len(c.Filter.SourceNamespaces) == 0 || slices.Equal(c.Filter.SourceNamespaces, origNamespaces)) &&
-		(len(c.Filter.Modalities) == 0 || slices.Equal(c.Filter.Modalities, origModalities)) &&
-		slices.Equal(q.RegionLabels, origRegions) && slices.Equal(q.ExcludeRegionLabels, origExcluded)
-	if hasDefault && len(sv.frames) == 1 && sv.canFallback &&
-		sameQuery && sameMode && enoughLimit && sameNamespaces &&
-		ranker.Manifest().ID == defaultRanker.Manifest().ID && ranker.Manifest().Version == defaultRanker.Manifest().Version && local == defaultLocal {
-		saved := result
-		saved.Hits = slices.Clone(result.Hits)
-		fallback = &saved
+	if len(sv.frames) == 1 && sv.canFallback &&
+		(c.Profile.Query == "" || c.Profile.Query == origQuery) &&
+		(c.Profile.Mode == "" || c.Profile.Mode == origMode || c.Profile.Mode == "hybrid") &&
+		c.Profile.Limit >= origLimit &&
+		(c.Filter == nil ||
+			(len(c.Filter.SourceNamespaces) == 0 || slices.Equal(c.Filter.SourceNamespaces, origNamespaces)) &&
+				(len(c.Filter.Modalities) == 0 || slices.Equal(c.Filter.Modalities, origModalities)) &&
+				slices.Equal(q.RegionLabels, origRegions) && slices.Equal(q.ExcludeRegionLabels, origExcluded)) {
+		if defaultRanker, defaultLocal, hasDefault := sv.s.resolveProfile(DefaultProfile); hasDefault && local == defaultLocal {
+			dm := defaultRanker.Manifest()
+			if m.ID == dm.ID && m.Version == dm.Version {
+				saved := result
+				saved.Hits = slices.Clone(result.Hits)
+				fallback = &saved
+			}
+		}
 	}
 	var phases Phases
 	if u := result.Usage; u != nil {
@@ -280,16 +356,28 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 			Hydration:     u.Phases.Hydration,
 		}
 	}
-	out := make([]plugins.Candidate, 0, len(result.Hits))
-	outHydrated := make([]content.Hydrated, 0, len(result.Hits))
-	sv.mu.Lock()
-	for _, h := range result.Hits {
-		sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h.Hydrated}
-		out = append(out, sv.candidate(h.Hydrated, h.Score, h.Explanation))
-		outHydrated = append(outHydrated, h.Hydrated)
+	out := make([]plugins.Candidate, len(result.Hits))
+	needLeads := c.IncludeLead && len(result.Hits) > 0 && sv.api.Speaks(plugins.FeatureRichRetrievalCandidates)
+	var outHydrated []content.Hydrated
+	if needLeads {
+		outHydrated = make([]content.Hydrated, len(result.Hits))
 	}
-	sv.mu.Unlock()
-	if c.IncludeLead && sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) {
+	if len(result.Hits) > 0 {
+		for i := range result.Hits {
+			h := &result.Hits[i]
+			out[i] = sv.candidate(h.Hydrated, h.Score, h.Explanation)
+			if needLeads {
+				outHydrated[i] = h.Hydrated
+			}
+		}
+		sv.mu.Lock()
+		for i := range result.Hits {
+			h := &result.Hits[i]
+			sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h.Hydrated}
+		}
+		sv.mu.Unlock()
+	}
+	if needLeads {
 		// Use innerCtx so lead lookup/hydration stays inside the inner budget
 		// and preserves profileReturnMargin for the outer ranker to finish its round.
 		leadDur, err := sv.attachLeads(innerCtx, q, out, outHydrated)
@@ -310,19 +398,38 @@ func (r scoreOnlyRanker) Round(ctx context.Context, request plugins.SearchReques
 	if len(request.Served) == 0 {
 		return r.Ranker.Round(ctx, request)
 	}
+	totalCandidates := 0
+	for i := range request.Served {
+		totalCandidates += len(request.Served[i].Candidates)
+	}
 	served := make([]plugins.ServedRequest, len(request.Served))
-	for i, entry := range request.Served {
+	var backing []plugins.Candidate
+	if totalCandidates > 0 {
+		backing = make([]plugins.Candidate, totalCandidates)
+	}
+	off := 0
+	for i := range request.Served {
+		entry := &request.Served[i]
+		n := len(entry.Candidates)
+		var cands []plugins.Candidate
+		if n > 0 {
+			cands = backing[off : off+n : off+n]
+			off += n
+			for j := range entry.Candidates {
+				c := &entry.Candidates[j]
+				// Keep the Plugin API's required identifiers and offsets.
+				cands[j] = plugins.Candidate{
+					SegmentID: c.SegmentID, RecordID: c.RecordID, Score: c.Score,
+					VersionID: c.VersionID, PartKey: c.PartKey, Start: c.Start, End: c.End,
+				}
+			}
+		} else {
+			cands = []plugins.Candidate{}
+		}
 		// Build a fresh entry because the original can cache its full encoding.
 		served[i] = plugins.ServedRequest{
 			Round: entry.Round, RequestIndex: entry.RequestIndex, Request: entry.Request,
-			Candidates: make([]plugins.Candidate, len(entry.Candidates)),
-		}
-		for j, c := range entry.Candidates {
-			// Keep the Plugin API's required identifiers and offsets.
-			served[i].Candidates[j] = plugins.Candidate{
-				SegmentID: c.SegmentID, RecordID: c.RecordID, Score: c.Score,
-				VersionID: c.VersionID, PartKey: c.PartKey, Start: c.Start, End: c.End,
-			}
+			Candidates: cands,
 		}
 	}
 	request.Served = served

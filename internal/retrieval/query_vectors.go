@@ -1,7 +1,6 @@
 package retrieval
 
 import (
-	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -47,8 +46,8 @@ const (
 	// cold lookup at least queryVectorCountFlush after the previous fold. The
 	// family serializes its writers, which would otherwise bound concurrent
 	// hits.
-	queryVectorCountStripes = 16
-	queryVectorCountBatch   = 256
+	queryVectorCountStripes = 64
+	queryVectorCountBatch   = 1024
 	queryVectorCountFlush   = time.Second
 )
 
@@ -63,19 +62,106 @@ type lookupCount struct {
 }
 
 type queryFlight struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
+	done     chan struct{}
+	cancelMu sync.Mutex
+	cancel   context.CancelFunc
+	canceled bool
+	waiters  int
 	// abandoned is set once every waiter left, so its cancellation is not
 	// remembered as an encoder outage.
-	abandoned bool
-	vector    []float32
-	err       error
+	abandoned  bool
+	rawClaimed atomic.Bool
+	raw        []float32
+	vector     []float32
+	err        error
+}
+
+func (f *queryFlight) attachCancel(cancel context.CancelFunc) {
+	f.cancelMu.Lock()
+	if f.canceled {
+		f.cancelMu.Unlock()
+		cancel()
+		return
+	}
+	f.cancel = cancel
+	f.cancelMu.Unlock()
+}
+
+func (f *queryFlight) stop() {
+	f.cancelMu.Lock()
+	f.canceled = true
+	cancel := f.cancel
+	f.cancel = nil
+	f.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 type queryFailure struct {
 	until time.Time
 	err   error
+}
+
+// queryVectorLRU is an intrusive doubly-linked list of queryVectorEntry nodes.
+// All mutations happen while holding QueryVectorCache.mu.
+type queryVectorLRU struct {
+	head, tail *queryVectorEntry
+	length     int
+}
+
+func (l *queryVectorLRU) Len() int { return l.length }
+
+func (l *queryVectorLRU) back() *queryVectorEntry { return l.tail }
+
+func (l *queryVectorLRU) pushFront(e *queryVectorEntry) {
+	e.prev = nil
+	e.next = l.head
+	if l.head != nil {
+		l.head.prev = e
+	} else {
+		l.tail = e
+	}
+	l.head = e
+	l.length++
+}
+
+func (l *queryVectorLRU) moveToFront(e *queryVectorEntry) {
+	if e == l.head {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		l.tail = e.prev
+	}
+	e.prev = nil
+	e.next = l.head
+	if l.head != nil {
+		l.head.prev = e
+	} else {
+		l.tail = e
+	}
+	l.head = e
+}
+
+func (l *queryVectorLRU) remove(e *queryVectorEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		l.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		l.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+	l.length--
 }
 
 // QueryVectorCache keeps completed encodings for one service's encoders.
@@ -96,7 +182,7 @@ type QueryVectorCache struct {
 	flights      map[string]*queryFlight
 	failures     map[string]queryFailure
 	failureBytes int
-	lru          list.List
+	lru          queryVectorLRU
 	bytes        int
 }
 
@@ -105,6 +191,8 @@ type queryVectorEntry struct {
 	vector     []float32
 	bytes      int
 	referenced atomic.Bool
+	// prev and next are guarded by QueryVectorCache.mu.
+	prev, next *queryVectorEntry
 }
 
 func NewQueryVectorCache() *QueryVectorCache {
@@ -145,7 +233,7 @@ func (c *QueryVectorCache) count(l *lookupCount) {
 // flushCounts folds every pending lookup into the metric family.
 func (c *QueryVectorCache) flushCounts(now time.Time) {
 	c.counted.Store(now.UnixNano())
-	for _, l := range []*lookupCount{&c.hits, &c.misses} {
+	for _, l := range [2]*lookupCount{&c.hits, &c.misses} {
 		n := int64(0)
 		for i := range l.stripes {
 			n += l.stripes[i].n.Swap(0)
@@ -173,7 +261,24 @@ func normalizeQueryCacheText(text string) string {
 	if trimmed == "" {
 		return text
 	}
-	for i := 0; i < len(trimmed); i++ {
+	i := 0
+	for ; i+8 <= len(trimmed); i += 8 {
+		word := uint64(trimmed[i]) |
+			uint64(trimmed[i+1])<<8 |
+			uint64(trimmed[i+2])<<16 |
+			uint64(trimmed[i+3])<<24 |
+			uint64(trimmed[i+4])<<32 |
+			uint64(trimmed[i+5])<<40 |
+			uint64(trimmed[i+6])<<48 |
+			uint64(trimmed[i+7])<<56
+		if word&0x8080808080808080 != 0 {
+			if !norm.NFC.IsNormalString(trimmed) {
+				return norm.NFC.String(trimmed)
+			}
+			return trimmed
+		}
+	}
+	for ; i < len(trimmed); i++ {
 		if trimmed[i] >= utf8.RuneSelf {
 			if !norm.NFC.IsNormalString(trimmed) {
 				return norm.NFC.String(trimmed)
@@ -185,6 +290,9 @@ func normalizeQueryCacheText(text string) string {
 }
 
 func uvarintLen(v uint64) int {
+	if v < 0x80 {
+		return 1
+	}
 	n := 1
 	for v >= 0x80 {
 		v >>= 7
@@ -194,15 +302,39 @@ func uvarintLen(v uint64) int {
 }
 
 func appendKeyPart(b *strings.Builder, size *[binary.MaxVarintLen64]byte, part string) {
+	if len(part) < 0x80 {
+		b.WriteByte(byte(len(part)))
+		b.WriteString(part)
+		return
+	}
 	m := binary.PutUvarint(size[:], uint64(len(part)))
 	b.Write(size[:m])
 	b.WriteString(part)
 }
 
+const queryVectorKeyStackSize = 256
+
 func queryVectorKey(parts ...string) string {
 	n := 0
+	allShort := true
 	for _, part := range parts {
-		n += uvarintLen(uint64(len(part))) + len(part)
+		l := len(part)
+		if l >= 0x80 {
+			allShort = false
+			n += uvarintLen(uint64(l)) + l
+		} else {
+			n += 1 + l
+		}
+	}
+	if allShort && n <= queryVectorKeyStackSize {
+		var buf [queryVectorKeyStackSize]byte
+		off := 0
+		for _, part := range parts {
+			buf[off] = byte(len(part))
+			off++
+			off += copy(buf[off:], part)
+		}
+		return string(buf[:off])
 	}
 	var size [binary.MaxVarintLen64]byte
 	var key strings.Builder
@@ -214,10 +346,31 @@ func queryVectorKey(parts ...string) string {
 }
 
 func queryVectorKey4(p0, p1, p2, p3 string) string {
-	n := uvarintLen(uint64(len(p0))) + len(p0) +
-		uvarintLen(uint64(len(p1))) + len(p1) +
-		uvarintLen(uint64(len(p2))) + len(p2) +
-		uvarintLen(uint64(len(p3))) + len(p3)
+	l0, l1, l2, l3 := len(p0), len(p1), len(p2), len(p3)
+	if l0|l1|l2|l3 < 0x80 {
+		n := 4 + l0 + l1 + l2 + l3
+		if n <= queryVectorKeyStackSize {
+			var buf [queryVectorKeyStackSize]byte
+			off := 0
+			buf[off] = byte(l0)
+			off++
+			off += copy(buf[off:], p0)
+			buf[off] = byte(l1)
+			off++
+			off += copy(buf[off:], p1)
+			buf[off] = byte(l2)
+			off++
+			off += copy(buf[off:], p2)
+			buf[off] = byte(l3)
+			off++
+			off += copy(buf[off:], p3)
+			return string(buf[:off])
+		}
+	}
+	n := uvarintLen(uint64(l0)) + l0 +
+		uvarintLen(uint64(l1)) + l1 +
+		uvarintLen(uint64(l2)) + l2 +
+		uvarintLen(uint64(l3)) + l3
 	var size [binary.MaxVarintLen64]byte
 	var key strings.Builder
 	key.Grow(n)
@@ -229,11 +382,35 @@ func queryVectorKey4(p0, p1, p2, p3 string) string {
 }
 
 func queryVectorKey5(p0, p1, p2, p3, p4 string) string {
-	n := uvarintLen(uint64(len(p0))) + len(p0) +
-		uvarintLen(uint64(len(p1))) + len(p1) +
-		uvarintLen(uint64(len(p2))) + len(p2) +
-		uvarintLen(uint64(len(p3))) + len(p3) +
-		uvarintLen(uint64(len(p4))) + len(p4)
+	l0, l1, l2, l3, l4 := len(p0), len(p1), len(p2), len(p3), len(p4)
+	if l0|l1|l2|l3|l4 < 0x80 {
+		n := 5 + l0 + l1 + l2 + l3 + l4
+		if n <= queryVectorKeyStackSize {
+			var buf [queryVectorKeyStackSize]byte
+			off := 0
+			buf[off] = byte(l0)
+			off++
+			off += copy(buf[off:], p0)
+			buf[off] = byte(l1)
+			off++
+			off += copy(buf[off:], p1)
+			buf[off] = byte(l2)
+			off++
+			off += copy(buf[off:], p2)
+			buf[off] = byte(l3)
+			off++
+			off += copy(buf[off:], p3)
+			buf[off] = byte(l4)
+			off++
+			off += copy(buf[off:], p4)
+			return string(buf[:off])
+		}
+	}
+	n := uvarintLen(uint64(l0)) + l0 +
+		uvarintLen(uint64(l1)) + l1 +
+		uvarintLen(uint64(l2)) + l2 +
+		uvarintLen(uint64(l3)) + l3 +
+		uvarintLen(uint64(l4)) + l4
 	var size [binary.MaxVarintLen64]byte
 	var key strings.Builder
 	key.Grow(n)
@@ -275,6 +452,9 @@ func (c *QueryVectorCache) failure(key string, now time.Time) (error, bool) {
 
 // forget drops the remembered outage for key. The caller holds mu.
 func (c *QueryVectorCache) forget(key string) {
+	if len(c.failures) == 0 {
+		return
+	}
 	if _, ok := c.failures[key]; ok {
 		delete(c.failures, key)
 		c.failureBytes -= len(key)
@@ -316,20 +496,19 @@ func (c *QueryVectorCache) store(key string, vector []float32) int64 {
 	// with eviction cannot keep it looping.
 	chances := c.lru.Len()
 	for c.lru.Len() >= c.maxEntries || c.bytes+size > c.maxBytes {
-		node := c.lru.Back()
-		entry := node.Value.(*queryVectorEntry)
-		if chances > 0 && entry.referenced.Swap(false) {
+		entry := c.lru.back()
+		if chances > 0 && entry.referenced.Load() && entry.referenced.Swap(false) {
 			chances--
-			c.lru.MoveToFront(node)
+			c.lru.moveToFront(entry)
 			continue
 		}
 		c.entries.Delete(entry.key)
-		c.lru.Remove(node)
+		c.lru.remove(entry)
 		c.bytes -= entry.bytes
 		evicted++
 	}
 	entry := &queryVectorEntry{key: key, vector: vector, bytes: size}
-	c.lru.PushFront(entry)
+	c.lru.pushFront(entry)
 	c.entries.Store(key, entry)
 	c.bytes += size
 	return evicted
@@ -380,18 +559,24 @@ func (c *QueryVectorCache) encode(ctx context.Context, key string, run func(cont
 		c.mu.Unlock()
 		c.count(&c.misses)
 	} else {
-		now := time.Now()
-		if err, ok := c.failure(key, now); ok {
-			c.mu.Unlock()
-			c.count(&c.misses)
-			return nil, err
+		var now time.Time
+		if len(c.failures) > 0 {
+			now = time.Now()
+			if err, ok := c.failure(key, now); ok {
+				c.mu.Unlock()
+				c.count(&c.misses)
+				return nil, err
+			}
 		}
-		work, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryVectorTimeout)
-		f = &queryFlight{done: make(chan struct{}), cancel: cancel, waiters: 1}
-		key = strings.Clone(key)
+		f = &queryFlight{done: make(chan struct{}), waiters: 1}
 		c.flights[key] = f
 		c.mu.Unlock()
+		work, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryVectorTimeout)
+		f.attachCancel(cancel)
 		c.count(&c.misses)
+		if now.IsZero() {
+			now = time.Now()
+		}
 		if now.UnixNano()-c.counted.Load() >= int64(queryVectorCountFlush) {
 			c.flushCounts(now)
 		}
@@ -401,14 +586,17 @@ func (c *QueryVectorCache) encode(ctx context.Context, key string, run func(cont
 	case <-ctx.Done():
 		c.mu.Lock()
 		f.waiters--
-		if f.waiters == 0 {
+		abandoned := f.waiters == 0
+		if abandoned {
 			f.abandoned = true
 			if c.flights[key] == f {
 				delete(c.flights, key)
 			}
-			f.cancel()
 		}
 		c.mu.Unlock()
+		if abandoned {
+			f.stop()
+		}
 		return nil, ErrUnavailable
 	case <-f.done:
 		if ctx.Err() != nil {
@@ -416,6 +604,9 @@ func (c *QueryVectorCache) encode(ctx context.Context, key string, run func(cont
 		}
 		if f.err != nil {
 			return nil, f.err
+		}
+		if f.raw != nil && f.rawClaimed.CompareAndSwap(false, true) {
+			return f.raw, nil
 		}
 		return slices.Clone(f.vector), nil
 	}
@@ -425,34 +616,35 @@ func (c *QueryVectorCache) encode(ctx context.Context, key string, run func(cont
 // ErrUnavailable instead of crashing the process, and always releases the
 // flight.
 func (c *QueryVectorCache) fly(key string, f *queryFlight, work context.Context, run func(context.Context) ([]float32, error)) {
-	var vector []float32
+	var raw, stored []float32
 	var err error = ErrUnavailable
 	defer func() {
 		if r := recover(); r != nil {
 			// The panic value may quote tenant input; log only its type.
 			slog.Error("query encoder panicked; failing the shared lookup", "component", "search", "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
-			vector, err = nil, ErrUnavailable
+			raw, stored, err = nil, nil, ErrUnavailable
 		}
-		f.cancel()
-		c.finish(key, f, vector, err)
+		f.stop()
+		c.finish(key, f, raw, stored, err)
 	}()
-	vector, err = run(work)
+	raw, err = run(work)
 	if err == nil {
-		vector = slices.Clone(vector)
+		stored = slices.Clone(raw)
 	}
 }
 
-func (c *QueryVectorCache) finish(key string, f *queryFlight, vector []float32, err error) {
+func (c *QueryVectorCache) finish(key string, f *queryFlight, raw, stored []float32, err error) {
 	evicted := int64(0)
 	c.mu.Lock()
 	switch {
 	case err == nil:
-		evicted = c.store(key, vector)
+		evicted = c.store(key, stored)
 		c.forget(key)
 	case !f.abandoned && rememberable(err):
 		c.remember(key, err, time.Now())
 	}
-	f.vector = vector
+	f.raw = raw
+	f.vector = stored
 	f.err = err
 	if c.flights[key] == f {
 		delete(c.flights, key)
