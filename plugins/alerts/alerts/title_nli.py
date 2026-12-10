@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import functools
 import json
-import math
 import mmap
+import os
 from pathlib import Path
 from typing import Any, Protocol, Sequence
 
@@ -70,17 +70,20 @@ def labels_of(model_path: Path, labels: Sequence[str] | None) -> Sequence[str]:
 
 
 def probabilities(logits: Sequence[Sequence[float]], entailment: int, contradiction: int) -> list[tuple[float, float]]:
-    """Softmax of each row of NLI logits, as ``(p_contradiction, p_entailment)``."""
-    out = []
-    for row in logits:
-        values = [float(v) for v in row]
-        if not values or not all(math.isfinite(v) for v in values):
-            raise TerminalError("classifier_invalid_answer", "The title NLI model returned non-finite logits.")
-        top = max(values)
-        exps = [math.exp(v - top) for v in values]
-        total = sum(exps)
-        out.append((exps[contradiction] / total, exps[entailment] / total))
-    return out
+    """Stable softmax of the whole batch of NLI logits, as ``(p_contradiction, p_entailment)`` per row."""
+    import numpy  # noqa: PLC0415 (optional dependency)
+
+    array = numpy.asarray(logits, dtype=numpy.float64)
+    if array.ndim == 1 and array.shape[0] == 0:
+        return []
+    if array.ndim != 2 or array.shape[1] == 0:
+        raise TerminalError("classifier_invalid_answer", "The title NLI model returned non-finite logits.")
+    if not bool(numpy.all(numpy.isfinite(array))):
+        raise TerminalError("classifier_invalid_answer", "The title NLI model returned non-finite logits.")
+    shifted = array - numpy.max(array, axis=1, keepdims=True)
+    exps = numpy.exp(shifted)
+    normalized = exps / numpy.sum(exps, axis=1, keepdims=True)
+    return [(float(normalized[i, contradiction]), float(normalized[i, entailment])) for i in range(array.shape[0])]
 
 
 def refuse_quantized(path: Path) -> None:
@@ -91,6 +94,25 @@ def refuse_quantized(path: Path) -> None:
                 raise misconfigured(f"{path} is a quantized ({operator.decode()}) ONNX model; title NLI needs the FP32 export.")
 
 
+MAX_INTRA_OP_THREADS = 4
+INTER_OP_THREADS = 1
+
+
+def _intra_op_threads() -> int:
+    """Bound ONNX intra-op workers to a small per-process budget instead of every host core."""
+    return min(MAX_INTRA_OP_THREADS, os.cpu_count() or 1)
+
+
+def _session_options(onnxruntime: Any) -> Any:
+    """CPU session options with a bounded thread budget and no idle spin-wait across co-located workers."""
+    options = onnxruntime.SessionOptions()
+    options.intra_op_num_threads = _intra_op_threads()
+    options.inter_op_num_threads = INTER_OP_THREADS
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    return options
+
+
 @functools.lru_cache(maxsize=4)
 def _load(model_path: str, tokenizer_path: str) -> tuple[Any, Any]:
     """One CPU session and tokenizer per model, shared by every classifier built from the environment."""
@@ -99,7 +121,8 @@ def _load(model_path: str, tokenizer_path: str) -> tuple[Any, Any]:
 
     refuse_quantized(Path(model_path))
     try:
-        session = onnxruntime.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        session = onnxruntime.InferenceSession(model_path, sess_options=_session_options(onnxruntime),
+                                               providers=["CPUExecutionProvider"])
         tokenizer = Tokenizer.from_file(tokenizer_path)
     except Exception as error:  # noqa: BLE001 (any load failure is a configuration problem)
         raise misconfigured(f"The title NLI model or tokenizer cannot be loaded ({type(error).__name__}).") from None
@@ -157,7 +180,12 @@ class ONNXTitleNLIScorer:
             raise RetryableError("classifier_unavailable", "The title NLI model ran out of memory; the core retries.") from None
         except Exception as error:  # noqa: BLE001 (a failed run never becomes a neutral value)
             raise TerminalError("classifier_refused_request", f"The title NLI model failed ({type(error).__name__}).") from None
-        rows = getattr(logits, "tolist", lambda: logits)()
-        if len(rows) != len(pairs) or any(len(row) != self._count for row in rows):
+        shape = getattr(logits, "shape", None)
+        if shape is None:
+            rows = getattr(logits, "tolist", lambda: logits)()
+            if len(rows) != len(pairs) or any(len(row) != self._count for row in rows):
+                raise TerminalError("classifier_invalid_answer", "The title NLI model returned logits of the wrong shape.")
+            return probabilities(rows, self._entailment, self._contradiction)
+        if len(shape) != 2 or shape[0] != len(pairs) or shape[1] != self._count:
             raise TerminalError("classifier_invalid_answer", "The title NLI model returned logits of the wrong shape.")
-        return probabilities(rows, self._entailment, self._contradiction)
+        return probabilities(logits, self._entailment, self._contradiction)
