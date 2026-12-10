@@ -11,14 +11,17 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/outbound"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
+	"golang.org/x/sync/errgroup"
 )
 
 // Defaults and bounds for opt-in async Phase-2 lexical enrichment.
@@ -216,12 +219,14 @@ type synonymRule struct {
 	key    string
 	tokens []string
 	values []string
+	index  int
 }
 
 // SynonymLexicalEnricher expands segments using a generic, operator-configured
 // synonym map matched on whole-token boundaries.
 type SynonymLexicalEnricher struct {
-	rules []synonymRule
+	rules        []synonymRule
+	byFirstToken map[string][]synonymRule
 }
 
 // NewSynonymLexicalEnricher validates and compiles a synonym dictionary into a
@@ -262,7 +267,13 @@ func NewSynonymLexicalEnricher(synonyms map[string][]string) (*SynonymLexicalEnr
 		rules = append(rules, synonymRule{key: normKey, tokens: tokens, values: values})
 	}
 	sort.Slice(rules, func(i, j int) bool { return rules[i].key < rules[j].key })
-	return &SynonymLexicalEnricher{rules: rules}, nil
+	byFirstToken := make(map[string][]synonymRule, len(rules))
+	for i := range rules {
+		rules[i].index = i
+		first := rules[i].tokens[0]
+		byFirstToken[first] = append(byFirstToken[first], rules[i])
+	}
+	return &SynonymLexicalEnricher{rules: rules, byFirstToken: byFirstToken}, nil
 }
 
 // EnrichLexical matches configured synonym keys against each segment's
@@ -278,15 +289,29 @@ func (e *SynonymLexicalEnricher) EnrichLexical(ctx context.Context, req LexicalE
 		if len(tokens) == 0 {
 			continue
 		}
-		var terms []string
-		for _, rule := range e.rules {
-			if content.ContainsTokenSequence(tokens, rule.tokens) {
-				terms = append(terms, rule.values...)
+		// Probe the token index first, then sort the matched rule indices back
+		// into canonical order so output stays identical to a full linear scan
+		// while only checking rules that can start at a token in the segment.
+		var matched []int
+		for _, token := range tokens {
+			for _, rule := range e.byFirstToken[token] {
+				if slices.Contains(matched, rule.index) {
+					continue
+				}
+				if content.ContainsTokenSequence(tokens, rule.tokens) {
+					matched = append(matched, rule.index)
+				}
 			}
 		}
-		if len(terms) > 0 {
-			out[p.ID] = SegmentLexicalExpansion{Terms: terms}
+		if len(matched) == 0 {
+			continue
 		}
+		sort.Ints(matched)
+		var terms []string
+		for _, index := range matched {
+			terms = append(terms, e.rules[index].values...)
+		}
+		out[p.ID] = SegmentLexicalExpansion{Terms: terms}
 	}
 	return out, nil
 }
@@ -591,6 +616,64 @@ func (s Service) applyLexicalEnrichment(
 	minCosine := opts.minCosine()
 	maxQueries := opts.maxQueries()
 	encodedQueries := map[string][]float32{}
+
+	// Pre-collect every unique synthetic query that still needs a vector and
+	// encode them once in parallel. Query texts are deduplicated across all
+	// segments, so repeated Doc2Query-- suggestions cost one encoder round
+	// trip. Missing vectors are cached as nil after deterministic
+	// ErrInvalid/QueryTooLong skips; transient failures abort the whole batch
+	// so no partial lexical update is persisted.
+	if opts.QueryEncoder != nil && servedSpace != "" {
+		var pending []string
+		seenPending := make(map[string]struct{})
+		for _, p := range seg.Segments {
+			exp, ok := expansions[p.ID]
+			if !ok || len(exp.Queries) == 0 || len(segVectors[p.ID]) == 0 {
+				continue
+			}
+			for _, q := range exp.Queries {
+				if len(q.Vector) > 0 {
+					continue
+				}
+				qText := strings.TrimSpace(q.Text)
+				if qText == "" || utf8.RuneCountInString(qText) > maxLexicalCandidateRunes {
+					continue
+				}
+				if _, dup := seenPending[qText]; dup {
+					continue
+				}
+				seenPending[qText] = struct{}{}
+				pending = append(pending, qText)
+			}
+		}
+		if len(pending) > 0 {
+			group, groupCtx := errgroup.WithContext(ctx)
+			group.SetLimit(8)
+			var mu sync.Mutex
+			for _, qText := range pending {
+				qText := qText
+				group.Go(func() error {
+					encoded, encErr := opts.QueryEncoder.EncodeQuery(groupCtx, org, servedSpace, qText)
+					if encErr != nil {
+						if errors.Is(encErr, content.ErrInvalid) || errors.Is(encErr, publicerr.QueryTooLong) {
+							mu.Lock()
+							encodedQueries[qText] = nil
+							mu.Unlock()
+							return nil
+						}
+						return encErr
+					}
+					mu.Lock()
+					encodedQueries[qText] = encoded
+					mu.Unlock()
+					return nil
+				})
+			}
+			if err := group.Wait(); err != nil {
+				return seg, nil, err
+			}
+		}
+	}
 
 	var postgresUpdates []content.SegmentLexicalUpdate
 	var projectionUpdates []content.SegmentLexicalUpdate

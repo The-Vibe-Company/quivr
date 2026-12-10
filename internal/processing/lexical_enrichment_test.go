@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
+	"golang.org/x/sync/errgroup"
 )
 
 func TestGateByCosineSalienceFiltersHallucinationsAndOrdersDeterministically(t *testing.T) {
@@ -264,11 +268,11 @@ type staticQueryEncoder struct {
 	vectors    map[string][]float32
 	errByQuery map[string]error
 	err        error
-	calls      int
+	calls      atomic.Int64
 }
 
 func (e *staticQueryEncoder) EncodeQuery(_ context.Context, _, _, q string) ([]float32, error) {
-	e.calls++
+	e.calls.Add(1)
 	if e.err != nil {
 		return nil, e.err
 	}
@@ -478,5 +482,226 @@ func TestEnrichTransientQueryEncoderErrorSkipsPostgresWrite(t *testing.T) {
 	}
 	if called != 0 || baseline.updateCalls != 0 {
 		t.Fatalf("ineligible version invoked lexical enricher: calls=%d pgUpdates=%d", called, baseline.updateCalls)
+	}
+}
+
+// Indexing synonym rules by their first token must still emit every matched
+// rule exactly once, in canonical rule order, even when a key's tokens repeat.
+func TestSynonymLexicalEnricherIndexDeduplicatesMatchesInRuleOrder(t *testing.T) {
+	enricher, err := processing.NewSynonymLexicalEnricher(map[string][]string{
+		"solar":       {"sun"},
+		"panel":       {"array"},
+		"solar panel": {"pv"},
+	})
+	if err != nil {
+		t.Fatalf("NewSynonymLexicalEnricher: %v", err)
+	}
+	seg := content.Segmentation{Segments: []content.Segment{{
+		ID:   "s-repeats",
+		Text: "solar panels and panel arrays need solar panel output",
+	}}}
+	got, err := enricher.EnrichLexical(t.Context(), processing.LexicalEnrichmentRequest{Segmentation: seg})
+	if err != nil {
+		t.Fatalf("EnrichLexical: %v", err)
+	}
+	// Rules are emitted in normalized-key order: panel, solar, solar panel.
+	want := []string{"array", "sun", "pv"}
+	if !slices.Equal(got["s-repeats"].Terms, want) {
+		t.Fatalf("terms = %v, want %v", got["s-repeats"].Terms, want)
+	}
+}
+
+// Queries shared by multiple segments must be encoded once across the whole
+// batch, and deterministic invalid skips must not trigger extra encoder calls.
+func TestEnrichParallelQueryEncodingDeduplicatesAcrossSegments(t *testing.T) {
+	m := content.Manifest{Kind: "manifest", Parts: []content.Part{{Key: "body", Role: "body", Content: content.Text{Kind: "text", Text: "alpha beta gamma"}}}}
+	store := &oneVersionWithManifest{m: m}
+	baseline := &lexicalMemoryBaseline{stored: map[string]content.Segmentation{}}
+	artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
+	calls := 0
+	p := fillPlugin{segments: []content.SegmentInput{
+		{PartKey: "body", Start: 0, End: 5, LexicalText: "alpha"},
+		{PartKey: "body", Start: 6, End: 10, LexicalText: "beta"},
+	}, calls: &calls}
+	indexer := &recordingLexicalIndexer{}
+	doc2query := &staticLexicalEnricher{fn: func(req processing.LexicalEnrichmentRequest) map[string]processing.SegmentLexicalExpansion {
+		out := make(map[string]processing.SegmentLexicalExpansion, len(req.Segmentation.Segments))
+		for i, s := range req.Segmentation.Segments {
+			queries := []processing.ScoredLexicalCandidate{
+				{Text: "shared synthetic query"},
+				{Text: "invalid shared"},
+			}
+			if i == 0 {
+				queries = append(queries, processing.ScoredLexicalCandidate{Text: "unique alpha"})
+			} else {
+				queries = append(queries, processing.ScoredLexicalCandidate{Text: "unique beta"})
+			}
+			out[s.ID] = processing.SegmentLexicalExpansion{Queries: queries}
+		}
+		return out
+	}}
+	encoder := &staticQueryEncoder{
+		vectors: map[string][]float32{
+			"shared synthetic query": {1, 0},
+			"unique alpha":           {1, 0},
+			"unique beta":            {1, 0},
+		},
+		errByQuery: map[string]error{"invalid shared": content.ErrInvalid},
+	}
+	minCos := 0.0
+	service := processing.Service{
+		Content:         content.Service{Receipts: store, RecordStore: store, Versions: store, Blobs: store, Baseline: baseline, Embeddings: store},
+		Plugin:          &processing.PluginDeriver{Plugin: p, Content: content.Service{Baseline: baseline, Embeddings: artifacts, Blobs: artifacts}},
+		Routing:         generationRoute{generation: content.Generation{ID: "generation", SpaceID: "p.large@1"}},
+		Enrichment:      indexer,
+		LexicalEnricher: doc2query,
+		LexicalOptions:  processing.LexicalEnrichmentOptions{MinCosineSalience: &minCos, QueryEncoder: encoder},
+	}
+	if err := service.Enrich(t.Context(), "org", "receipt"); err != nil {
+		t.Fatalf("Enrich failed: %v", err)
+	}
+	if got := encoder.calls.Load(); got != 4 {
+		t.Fatalf("encoder calls = %d, want 4 (shared + invalid once, one unique per segment)", got)
+	}
+	gotLex := []string{
+		indexer.lastSeg.Segments[0].Derivation.LexicalText,
+		indexer.lastSeg.Segments[1].Derivation.LexicalText,
+	}
+	wantLex := []string{
+		"alpha\nshared synthetic query\nunique alpha",
+		"beta\nshared synthetic query\nunique beta",
+	}
+	if !slices.Equal(gotLex, wantLex) {
+		t.Fatalf("LexicalText = %v, want %v", gotLex, wantLex)
+	}
+}
+
+type latencyBenchmarkEncoder struct {
+	rtt   time.Duration
+	calls atomic.Int64
+}
+
+func (e *latencyBenchmarkEncoder) EncodeQuery(ctx context.Context, _, _, _ string) ([]float32, error) {
+	e.calls.Add(1)
+	timer := time.NewTimer(e.rtt)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return []float32{1, 0}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// BenchmarkSyntheticQueryEncodingParallel models a fixed encoder round trip with
+// the sequential loop the enrichment used before and the bounded errgroup that
+// now encodes unique synthetic queries in parallel.
+func BenchmarkSyntheticQueryEncodingParallel(b *testing.B) {
+	const uniqueQueries = 16
+	const simulatedRTT = 250 * time.Microsecond
+	queries := make([]string, uniqueQueries)
+	for i := range queries {
+		queries[i] = fmt.Sprintf("synthetic query %02d", i)
+	}
+	for _, parallel := range []bool{false, true} {
+		b.Run(fmt.Sprintf("parallel=%v", parallel), func(b *testing.B) {
+			encoder := &latencyBenchmarkEncoder{rtt: simulatedRTT}
+			ctx := context.Background()
+			b.ReportAllocs()
+			for b.Loop() {
+				if parallel {
+					group, groupCtx := errgroup.WithContext(ctx)
+					group.SetLimit(8)
+					for _, q := range queries {
+						q := q
+						group.Go(func() error {
+							_, err := encoder.EncodeQuery(groupCtx, "org", "space", q)
+							return err
+						})
+					}
+					if err := group.Wait(); err != nil {
+						b.Fatal(err)
+					}
+					continue
+				}
+				for _, q := range queries {
+					if _, err := encoder.EncodeQuery(ctx, "org", "space", q); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			b.ReportMetric(float64(encoder.calls.Load())/float64(b.N), "encoder-calls/op")
+		})
+	}
+}
+
+// BenchmarkSynonymLexicalEnrichment compares the full linear rule scan against
+// the first-token index while keeping the emitted term order identical.
+func BenchmarkSynonymLexicalEnrichment(b *testing.B) {
+	const (
+		ruleCount    = 256
+		segmentCount = 256
+	)
+	synonyms := make(map[string][]string, ruleCount)
+	for i := 0; i < ruleCount; i++ {
+		synonyms[fmt.Sprintf("term%03d phrase", i)] = []string{fmt.Sprintf("expansion %03d", i)}
+	}
+	segments := make([]content.Segment, 0, segmentCount)
+	for i := 0; i < segmentCount; i++ {
+		segments = append(segments, content.Segment{
+			ID:   fmt.Sprintf("segment-%03d", i),
+			Text: fmt.Sprintf("filler token %d term%03d phrase appears here", i, i%ruleCount),
+		})
+	}
+	req := processing.LexicalEnrichmentRequest{Segmentation: content.Segmentation{Segments: segments}}
+	enricher, err := processing.NewSynonymLexicalEnricher(synonyms)
+	if err != nil {
+		b.Fatal(err)
+	}
+	type linearRule struct {
+		key    string
+		tokens []string
+		values []string
+	}
+	linear := make([]linearRule, 0, len(synonyms))
+	for key, values := range synonyms {
+		tokens := content.LexicalTokens(key)
+		linear = append(linear, linearRule{key: strings.Join(tokens, " "), tokens: tokens, values: values})
+	}
+	sort.Slice(linear, func(i, j int) bool { return linear[i].key < linear[j].key })
+
+	for _, indexed := range []bool{false, true} {
+		b.Run(fmt.Sprintf("indexed=%v", indexed), func(b *testing.B) {
+			b.ReportAllocs()
+			var matched int
+			for b.Loop() {
+				var out map[string]processing.SegmentLexicalExpansion
+				if indexed {
+					var enrichErr error
+					out, enrichErr = enricher.EnrichLexical(context.Background(), req)
+					if enrichErr != nil {
+						b.Fatal(enrichErr)
+					}
+				} else {
+					out = make(map[string]processing.SegmentLexicalExpansion)
+					for _, seg := range segments {
+						tokens := content.LexicalTokens(seg.Text)
+						var terms []string
+						for _, rule := range linear {
+							if content.ContainsTokenSequence(tokens, rule.tokens) {
+								terms = append(terms, rule.values...)
+							}
+						}
+						if len(terms) > 0 {
+							out[seg.ID] = processing.SegmentLexicalExpansion{Terms: terms}
+						}
+					}
+				}
+				matched = len(out)
+			}
+			if matched != segmentCount {
+				b.Fatalf("matched %d segments, want %d", matched, segmentCount)
+			}
+		})
 	}
 }
