@@ -1,5 +1,39 @@
 # Changelog
 
+## [2.25.4](https://github.com/The-Vibe-Company/quivr/compare/v2.25.3...v2.25.4) (2026-12-10)
+
+
+### Bug Fixes
+
+* **plugins:** coalesce concurrent 401 OAuth token renewals in m365-mail ([#4544](https://github.com/The-Vibe-Company/quivr/issues/4544)) ([6d4b854](https://github.com/The-Vibe-Company/quivr/commit/6d4b85492f7fcfe35618c310e6a4839dd1ce9d2b))
+
+
+### Performance Improvements
+
+* **bff:** cache sorted feed snapshots, replace localeCompare with ASCII compare, and remove queue.shift in feed.mjs ([#4559](https://github.com/The-Vibe-Company/quivr/issues/4559)) ([e430d36](https://github.com/The-Vibe-Company/quivr/commit/e430d365cd34b982adc784e0f3921ce175345342))
+* **bff:** coalesce record reads, cache blob metadata, and use cursor queues in explore.mjs ([#4557](https://github.com/The-Vibe-Company/quivr/issues/4557)) ([dc073bf](https://github.com/The-Vibe-Company/quivr/commit/dc073bfadc2500aad3a799d758b348dea37fb171))
+* **bff:** lazily fold words once with first-word index in alerts.mjs excerpt() and coalesce queryVersion reads ([#4546](https://github.com/The-Vibe-Company/quivr/issues/4546)) ([b2602e3](https://github.com/The-Vibe-Company/quivr/commit/b2602e37c463e88ed0bc07a007c32369deab1d24))
+* **ci:** hash denylist candidates inside worker processes and eliminate repo-text IPC snapshots ([#4548](https://github.com/The-Vibe-Company/quivr/issues/4548)) ([25d1156](https://github.com/The-Vibe-Company/quivr/commit/25d1156c332ba68a7aea4f7c26a0bb09fea8c80d))
+* **ci:** overlap quivr-search build and Playwright checks with stack.up() ([#4554](https://github.com/The-Vibe-Company/quivr/issues/4554)) ([21f579f](https://github.com/The-Vibe-Company/quivr/commit/21f579f96b8d91fd3212b030a68e784602ee34e5))
+* **content:** eliminate float64 casts in putVector/getVector and pre-size maps in CheckCoverage ([#4553](https://github.com/The-Vibe-Company/quivr/issues/4553)) ([e87d5d1](https://github.com/The-Vibe-Company/quivr/commit/e87d5d1031370b3f0379a47980d416faf05eb3ad))
+* **cpu-encoder:** pass packed float32 bytes on base64 query responses and cache static health JSON ([#4551](https://github.com/The-Vibe-Company/quivr/issues/4551)) ([86993f8](https://github.com/The-Vibe-Company/quivr/commit/86993f80eea166fb0cf8645aad263eb3d3a09c27))
+* **docker:** add BuildKit module and build caches and strip binary in SeaweedFS and autoscaler Dockerfiles ([#4545](https://github.com/The-Vibe-Company/quivr/issues/4545)) ([39859d1](https://github.com/The-Vibe-Company/quivr/commit/39859d14a6052368e3cbc1b6c360668da06c7f35))
+* **modal:** eliminate redundant per-alert article tokenization in H100 /v1/classify ([#4550](https://github.com/The-Vibe-Company/quivr/issues/4550)) ([a4e2ccf](https://github.com/The-Vibe-Company/quivr/commit/a4e2ccf1035b97e7ddd94c7bfff4072a5582c3cf))
+* **modal:** overlap diarization with vLLM transcription and move mel extraction off GPU lock ([#4547](https://github.com/The-Vibe-Company/quivr/issues/4547)) ([7631303](https://github.com/The-Vibe-Company/quivr/commit/7631303ac098ca9454d96da6027b92df5c0b48f0))
+* **plugins:** cache compiled configuration JSON schemas in ValidateConfiguration ([#4538](https://github.com/The-Vibe-Company/quivr/issues/4538)) ([00d90fd](https://github.com/The-Vibe-Company/quivr/commit/00d90fdaeee5c7a109c6ef31101e090ea245935e))
+* **plugins:** lazily build WordIndex, cache Article.value, and pool Jev client in alerts ([#4555](https://github.com/The-Vibe-Company/quivr/issues/4555)) ([6e59d18](https://github.com/The-Vibe-Company/quivr/commit/6e59d186391c3c3909acdde108bb59617f0efbba))
+* **plugins:** replace per-segment strings.NewReplacer and pre-size paragraphText in multimodal-embed packing ([#4543](https://github.com/The-Vibe-Company/quivr/issues/4543)) ([ab21021](https://github.com/The-Vibe-Company/quivr/commit/ab21021893a91bf69b6dd6f561d93fe7474889cb))
+* **postgres:** collapse SaveProjectionMetadataBatch writability check and upsert into one CTE batch ([#4563](https://github.com/The-Vibe-Company/quivr/issues/4563)) ([d2ed2bf](https://github.com/The-Vibe-Company/quivr/commit/d2ed2bf9908ca2e2390b61c25d4d9b0ab8381311))
+* **postgres:** merge EmbeddingGroup reads into one query and decode slim derivation fields ([#4541](https://github.com/The-Vibe-Company/quivr/issues/4541)) ([5644273](https://github.com/The-Vibe-Company/quivr/commit/5644273ccadcf347152bff8e66b176cf9ba1f42b))
+* **processing:** prefetch page-0 status for fresh versions and skip redundant vector JSON unmarshal in ingestion pages ([#4558](https://github.com/The-Vibe-Company/quivr/issues/4558)) ([2d392bc](https://github.com/The-Vibe-Company/quivr/commit/2d392bcc2dc3a5df585cc40287cfef41e1f82acf))
+* **sdk-python:** cache parsed signing key ring and use C-backed regex in base64url verification ([#4549](https://github.com/The-Vibe-Company/quivr/issues/4549)) ([c4c3fc5](https://github.com/The-Vibe-Company/quivr/commit/c4c3fc5059d1def415c42348431da0392c33c099))
+* **sdk-python:** drop JSON round-trip in storage_encoded ([#4556](https://github.com/The-Vibe-Company/quivr/issues/4556)) ([671c201](https://github.com/The-Vibe-Company/quivr/commit/671c2011cabf62c13bc88e430424ef925d566528))
+* **weaviate:** precompute compactDisplayPayload per document and eliminate per-search allocs in display_payload ([#4562](https://github.com/The-Vibe-Company/quivr/issues/4562)) ([c905656](https://github.com/The-Vibe-Company/quivr/commit/c9056562927027349cad3f04d7bfea90f1ba510f))
+* **web:** fuse alertStats into a single pass without ISO round-trips and hoist Intl formatters in images.ts and Plugins.tsx ([#4566](https://github.com/The-Vibe-Company/quivr/issues/4566)) ([e53d0aa](https://github.com/The-Vibe-Company/quivr/commit/e53d0aab4020ff5e92a669d87ae30bafd450c592))
+* **web:** memoize Columns chart and use O(1) bin indexing ([#4560](https://github.com/The-Vibe-Company/quivr/issues/4560)) ([c5e187a](https://github.com/The-Vibe-Company/quivr/commit/c5e187a32cd05c09054928fdef3522fc7b9f6598))
+* **web:** move read-only access and pages Playwright specs to parallel isolated project ([#4542](https://github.com/The-Vibe-Company/quivr/issues/4542)) ([63ee99d](https://github.com/The-Vibe-Company/quivr/commit/63ee99d28c46e804e869d13ac2477bb71315f037))
+* **web:** pause hidden-tab polling in useNumbers and useDayCounts, memoize useLiveSince, and eliminate per-row Date allocs in moments.ts ([#4561](https://github.com/The-Vibe-Company/quivr/issues/4561)) ([a63fd05](https://github.com/The-Vibe-Company/quivr/commit/a63fd05e4dff8ebccd336c374a9330096141bf6a))
+
 ## [2.25.3](https://github.com/The-Vibe-Company/quivr/compare/v2.25.2...v2.25.3) (2026-12-10)
 
 
