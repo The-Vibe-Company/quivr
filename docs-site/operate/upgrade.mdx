@@ -140,6 +140,14 @@ offload disabled so previous binaries still read the inline JSON.
    in a maintenance window that can accommodate an exclusive lock and temporary
    disk space for the rewrite.
 
+An offloaded extensions object keeps its `quivr.metadata` extension inline in
+`record_versions.extensions` when that copy is at most 2 KiB and the object has
+no `audio-transcribe.transcript` extension. Search results read it without
+fetching the object, which stays the full copy that Version reads return.
+Rerun the command after upgrading to add the inline copy to Versions that an
+earlier release offloaded. Each pass rereads the objects of offloaded Versions
+that cannot have one.
+
 Metadata of 256 bytes or less stays inline. The backfill retains historical values whose
 JSONB text exceeds the object store's 2 MiB limit. Text-pack Part rows keep the
 keys and byte ranges that canonical hydration uses. Keep the PostgreSQL
