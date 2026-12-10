@@ -1,5 +1,43 @@
 # Changelog
 
+## [2.25.7](https://github.com/The-Vibe-Company/quivr/compare/v2.25.6...v2.25.7) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ci:** scope tokenizer venv metadata check to active Python minor version and preserve --offline fast-fail ([#4656](https://github.com/The-Vibe-Company/quivr/issues/4656)) ([476484b](https://github.com/The-Vibe-Company/quivr/commit/476484b40afdab73068aadf72e274128dc98cc57))
+* **sdk-go:** remove global declaredRouteIndexes sync.Map leak and restore first-wins & non-nil body parity in receive.go ([#4657](https://github.com/The-Vibe-Company/quivr/issues/4657)) ([f5cae1c](https://github.com/The-Vibe-Company/quivr/commit/f5cae1c5bb985e736d2f3aa1a08de671c5220f97))
+* **sdk-python:** preserve nested Credential redaction and LogRecord normalization when _secrets is empty ([#4663](https://github.com/The-Vibe-Company/quivr/issues/4663)) ([bb8d566](https://github.com/The-Vibe-Company/quivr/commit/bb8d566fa1ad4d95d0682fabe6a6489a37f23107))
+* **web:** clear cachedHistory on 401/403 and wire clearHistoryCache into App onUnauthorized ([#4658](https://github.com/The-Vibe-Company/quivr/issues/4658)) ([b4186fe](https://github.com/The-Vibe-Company/quivr/commit/b4186fe1114b0aa9afff8966456f23e4b39b9056))
+
+
+### Performance Improvements
+
+* **ci:** compile single-pass secret redaction regex and skip unchanged writes in verify_report.py ([#4633](https://github.com/The-Vibe-Company/quivr/issues/4633)) ([2215429](https://github.com/The-Vibe-Company/quivr/commit/221542951ec637619e380d18ad5e4b765085f828))
+* **ci:** hash E5 model assets once and download missing files in parallel ([#4618](https://github.com/The-Vibe-Company/quivr/issues/4618)) ([af7bd38](https://github.com/The-Vibe-Company/quivr/commit/af7bd3838bdef38b32044cc897104a8d2b30e65f))
+* **ci:** parallelize tokenizer prefetch, overlap runtime prep, and stream SHA-256 in prepare_tokenizer.py ([#4623](https://github.com/The-Vibe-Company/quivr/issues/4623)) ([aa9392c](https://github.com/The-Vibe-Company/quivr/commit/aa9392c0c2ab9c091512cab42c805b89c111a32d))
+* **ci:** precompile OpenAPI route matchers and cache route resolution in api_contract.py ([#4621](https://github.com/The-Vibe-Company/quivr/issues/4621)) ([b8e2f02](https://github.com/The-Vibe-Company/quivr/commit/b8e2f02a69922cee644fc5a4b198c70c05f933b9))
+* **eval:** memoize LTT bounds and sweep the conformal grid with prefix sums ([#4632](https://github.com/The-Vibe-Company/quivr/issues/4632)) ([3c374ec](https://github.com/The-Vibe-Company/quivr/commit/3c374ec3dc3e15dbafe691841d3602f379d9c30c))
+* **eval:** use O(N log N) rank statistics and prefix-sum Monte-Carlo in qpp_report.py ([#4631](https://github.com/The-Vibe-Company/quivr/issues/4631)) ([1f940d3](https://github.com/The-Vibe-Company/quivr/commit/1f940d3e5c9b542874db2b5c2abf4173bd795b8e))
+* **httpapi:** fast-path application/json Content-Type, pre-sized payload reads, and streaming scopeDigest in api ([#4638](https://github.com/The-Vibe-Company/quivr/issues/4638)) ([71a28e4](https://github.com/The-Vibe-Company/quivr/commit/71a28e4fc17e50b6c1ee1f92e04a90d69592a26c))
+* **httpapi:** replace generic map/jsonschema reflection with single-pass strict FacetRequest decoder in facets ([#4634](https://github.com/The-Vibe-Company/quivr/issues/4634)) ([6e25347](https://github.com/The-Vibe-Company/quivr/commit/6e253474d72c8753b799020768d2ef4949337c05))
+* **plugins:** batch Rust encode_batch, compact JSON stdout, and enlarged zero-copy stdio buffers in core-ingest tokenizer ([#4645](https://github.com/The-Vibe-Company/quivr/issues/4645)) ([30ac442](https://github.com/The-Vibe-Company/quivr/commit/30ac4424e97e9036a025c9c05c82b6d6792afd65))
+* **plugins:** eliminate O(P*N) full-document rune copies and double SHA-256 cache-key allocs in multimodal-embed pages ([#4639](https://github.com/The-Vibe-Company/quivr/issues/4639)) ([9fc1112](https://github.com/The-Vibe-Company/quivr/commit/9fc1112158bee2a004952f78df5a992d2470aa36))
+* **plugins:** eliminate per-passage byte copies, lazy batch hasher, and direct tenant-list pointer in newsroom-retrieve cache ([#4620](https://github.com/The-Vibe-Company/quivr/issues/4620)) ([9daa6ae](https://github.com/The-Vibe-Company/quivr/commit/9daa6aed563b1a6a421ad9af19eb36f3135f6a40))
+* **plugins:** replace encoding/xml Token copies with RawToken namespace stack and reused property scratch in image-metadata XMP ([#4627](https://github.com/The-Vibe-Company/quivr/issues/4627)) ([cf2737c](https://github.com/The-Vibe-Company/quivr/commit/cf2737cdfe73226dd8cb29e6aad2a7904226c16e))
+* **plugins:** single-pass CheckSubscriptionOutput, raw-byte details sizing, and cached user schemas in subscription ([#4635](https://github.com/The-Vibe-Company/quivr/issues/4635)) ([823fe8c](https://github.com/The-Vibe-Company/quivr/commit/823fe8c881d919162f4462263878da1d5e383840))
+* **plugins:** zero-alloc ASCII RFC3339 parser, streaming metadataTokenSet, and digit fast-skip in newsroom-retrieve metadata ([#4619](https://github.com/The-Vibe-Company/quivr/issues/4619)) ([b48c041](https://github.com/The-Vibe-Company/quivr/commit/b48c041f5c803eb80e3978cce8c2e602dba744a8))
+* **postgres:** pipeline Admit and Record single-delivery paths into two pgx.Batches in delivery ([#4647](https://github.com/The-Vibe-Company/quivr/issues/4647)) ([caff75e](https://github.com/The-Vibe-Company/quivr/commit/caff75e2b9ed2faecc16c53f130d5b1e50f3db62))
+* **sdk-go:** zero-alloc route path matching, O(1) route lookup, and value-copy elimination in receive.go ([#4641](https://github.com/The-Vibe-Company/quivr/issues/4641)) ([5a1b47c](https://github.com/The-Vibe-Company/quivr/commit/5a1b47cfa08a2f079a3d8fb1bea4403fb7e6b514))
+* **sdk-python:** cache record dict, O(N) response_problems, and single-pass _go_json_size in subscription.py ([#4642](https://github.com/The-Vibe-Company/quivr/issues/4642)) ([067eeb1](https://github.com/The-Vibe-Company/quivr/commit/067eeb1dd36726f1ca25257f90e496674a2d5d08))
+* **sdk-python:** compile single-pass secret regex and fast-path keyless/non-string LogRecord fields in credential.py ([#4646](https://github.com/The-Vibe-Company/quivr/issues/4646)) ([44fc874](https://github.com/The-Vibe-Company/quivr/commit/44fc874601ead3d3e48dc88f04ee0390e0258c44))
+* **signals:** bounded top-K anchor selection, hoisted language folding, and O(M) sorted event merge in signals ([#4643](https://github.com/The-Vibe-Company/quivr/issues/4643)) ([3082c53](https://github.com/The-Vibe-Company/quivr/commit/3082c53cd1f29b9b1d75096fff5c35acda5715fc))
+* **telemetry:** eliminate global write-lock serialization in LoadMetrics.Begin and zero-alloc status and method normalization ([#4629](https://github.com/The-Vibe-Company/quivr/issues/4629)) ([6985b19](https://github.com/The-Vibe-Company/quivr/commit/6985b19113b55820c59012c4f32dee1a1a5cd3ea))
+* **web:** cache History formatters, add SWR and visibility wake ([#4630](https://github.com/The-Vibe-Company/quivr/issues/4630)) ([c6fa440](https://github.com/The-Vibe-Company/quivr/commit/c6fa440851739c6b6389b6a218aaecce6f57f511))
+* **web:** debounce sessionStorage draft writes, avoid per-keystroke Uint8Array alloc, and pause hidden polling in AddText.tsx ([#4636](https://github.com/The-Vibe-Company/quivr/issues/4636)) ([3386fbb](https://github.com/The-Vibe-Company/quivr/commit/3386fbb1467b85aa2e467d7b8d63a6d9073d7d6e))
+* **web:** replace feed newestFirst ICU collation with ASCII comparator ([#4626](https://github.com/The-Vibe-Company/quivr/issues/4626)) ([27fda7c](https://github.com/The-Vibe-Company/quivr/commit/27fda7cdc3e3b4f57f32786ce53f2dc6db3b21f5))
+* **web:** single-pass transcriptOf speaker indexing, cached speaker/language labels, and alloc-free clock formatting in audio.ts ([#4624](https://github.com/The-Vibe-Company/quivr/issues/4624)) ([63c9583](https://github.com/The-Vibe-Company/quivr/commit/63c958374b695fb5d9d6b71d99b004f6fcd81c89))
+
 ## [2.25.6](https://github.com/The-Vibe-Company/quivr/compare/v2.25.5...v2.25.6) (2026-12-10)
 
 
