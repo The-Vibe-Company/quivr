@@ -32,7 +32,7 @@ func sliceContainsID(s snapshotSlice, id string) bool {
 }
 
 // Owns keyspace partitioning invariants, SQL placeholder completeness,
-// accumulator exactness & memory/cardinality budgets, and backoff schedule, decay, and reset.
+// accumulator exactness & memory/cardinality budgets, and backoff decay and peer recovery.
 func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 	t.Parallel()
 
@@ -341,21 +341,6 @@ func TestFacetSnapshotSlicedPartitioningAndAccumulatorParity(t *testing.T) {
 		}
 	})
 
-	t.Run("backoff_caps_and_resets_on_generation_change", func(t *testing.T) {
-		tracker := &snapshotBackoffTracker{}
-		now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
-		for i, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute, 15 * time.Minute} {
-			if got := tracker.recordFailureAt(nil, "org", "cid", "gen-1", nil, now); got != want {
-				t.Fatalf("failure %d backoff = %v, want %v", i+1, got, want)
-			}
-		}
-		for i, want := range []time.Duration{30 * time.Second, time.Minute} {
-			if got := tracker.recordFailureAt(nil, "org", "cid", "gen-2", nil, now); got != want {
-				t.Fatalf("new generation failure %d backoff = %v, want %v", i+1, got, want)
-			}
-		}
-	})
-
 	t.Run("backoff_time_decay_and_cross_replica_recovery", func(t *testing.T) {
 		tracker := &snapshotBackoffTracker{}
 		t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
@@ -587,6 +572,7 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 		t.Helper()
 		countQueries = 0
 		transactions := make(map[string]bool)
+		var backendPID uint32
 		onCount = func(ctx context.Context, conn *pgx.Conn) {
 			var id, isolation, readOnly, timeout string
 			err := conn.QueryRow(ctx, `SELECT virtualtransaction, current_setting('transaction_isolation'),
@@ -598,6 +584,12 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 			if isolation != "read committed" || readOnly != "on" || timeout != wantTimeout {
 				t.Fatalf("count transaction %d: isolation=%q read_only=%q timeout=%q, want read committed, on, %s",
 					countQueries, isolation, readOnly, timeout, wantTimeout)
+			}
+			if countQueries == 1 {
+				backendPID = conn.PgConn().PID()
+			}
+			if pid := conn.PgConn().PID(); pid != backendPID {
+				t.Fatalf("count transaction %d used backend %d, want reused backend %d", countQueries, pid, backendPID)
 			}
 			transactions[id] = true
 		}
@@ -613,8 +605,9 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Release()
-		if status := conn.Conn().PgConn().TxStatus(); status != 'I' {
-			t.Fatalf("refresh left PostgreSQL transaction status %q, want idle", status)
+		pgConn := conn.Conn().PgConn()
+		if pgConn.PID() != backendPID || pgConn.TxStatus() != 'I' {
+			t.Fatalf("refresh left backend %d with status %q, want reused backend %d idle", pgConn.PID(), pgConn.TxStatus(), backendPID)
 		}
 	}
 
@@ -753,14 +746,16 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
  FOR EACH ROW EXECUTE FUNCTION expire_snapshot_test_lease()`)
 	countQueries = 0
 	var replacement time.Time
+	var replaceErr error
 	beforeEstimate = func() {
-		err := pool.QueryRow(ctx, `UPDATE facet_snapshots SET refreshing_until=now()+interval '1 hour'
+		replaceErr = pool.QueryRow(ctx, `UPDATE facet_snapshots SET refreshing_until=now()+interval '1 hour'
  WHERE organization=$1 AND corpus_id=$2 RETURNING refreshing_until`, org, cid).Scan(&replacement)
-		if err != nil {
-			t.Fatalf("replace refresh lease: %v", err)
-		}
 	}
-	if err := store.refreshFacetSnapshot(ctx, org, cid, gen, fields); !errors.Is(err, errSnapshotLeaseLost) {
+	err = store.refreshFacetSnapshot(ctx, org, cid, gen, fields)
+	if replaceErr != nil {
+		t.Fatalf("replace refresh lease: %v", replaceErr)
+	}
+	if !errors.Is(err, errSnapshotLeaseLost) {
 		t.Fatalf("replaced lease: got %v, want %v", err, errSnapshotLeaseLost)
 	}
 	beforeEstimate = nil
@@ -773,7 +768,7 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 	// PostgreSQL cancels the slice on its statement budget while another
 	// transaction holds a conflicting lock. Shorten the budget after checking
 	// the real settings above so the test can exercise expiry cheaply.
-	failRefresh := func(wantDelay time.Duration) {
+	failRefresh := func(generation string, wantDelay time.Duration) {
 		t.Helper()
 		exec(`UPDATE facet_snapshots SET refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`, org, cid)
 		var before time.Time
@@ -795,7 +790,7 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 			}
 		}
 		defer func() { onCount = nil }()
-		err = store.refreshFacetSnapshot(ctx, org, cid, gen, fields)
+		err = store.refreshFacetSnapshot(ctx, org, cid, generation, fields)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "57014" || countQueries != 1 {
 			t.Fatalf("timed-out refresh: error=%v, count queries=%d, want PostgreSQL 57014 after one query", err, countQueries)
@@ -810,8 +805,9 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 		}
 		assertSnapshotPreserved(lease)
 	}
-	failRefresh(30 * time.Second)
-	failRefresh(time.Minute)
+	for _, delay := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute, 15 * time.Minute} {
+		failRefresh(gen, delay)
+	}
 
 	exec(`UPDATE facet_snapshots SET refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`, org, cid)
 	if err := store.refreshFacetSnapshot(ctx, org, cid, gen, fields); err != nil {
@@ -825,5 +821,18 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 	// Restore the old timestamp to make the next failure depend on the local
 	// reset rather than the tracker's handling of a peer's newer snapshot.
 	exec(`UPDATE facet_snapshots SET taken_at=$3 WHERE organization=$1 AND corpus_id=$2`, org, cid, staleTaken)
-	failRefresh(30 * time.Second)
+	failRefresh(gen, 30*time.Second)
+	failRefresh(gen, time.Minute)
+
+	// A peer advanced the published timestamp. Age it enough that a refresh
+	// can start, while keeping it newer than our last observed timestamp.
+	staleTaken = staleTaken.Add(time.Minute)
+	exec(`UPDATE facet_snapshots SET taken_at=$3 WHERE organization=$1 AND corpus_id=$2`, org, cid, staleTaken)
+	failRefresh(gen, 30*time.Second)
+	failRefresh(gen, time.Minute)
+
+	// A different routed generation resets the count with the same timestamp.
+	exec(`INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id) VALUES($1,$2,$3)`, org, cid, nextGen)
+	failRefresh(nextGen, 30*time.Second)
+	failRefresh(nextGen, time.Minute)
 }
