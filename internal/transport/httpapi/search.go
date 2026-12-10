@@ -161,7 +161,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 		w.Header().Set("Server-Timing", serverTiming(u.Phases, requestTiming{queue: queued, app: time.Since(entered)}))
 	}
 	wroteResponse = true
-	send(w, 200, response)
+	sendSearch(w, response)
 }
 
 type searchResponseExcerpt struct {
