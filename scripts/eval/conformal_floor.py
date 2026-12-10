@@ -62,6 +62,7 @@ run outputs (``report.json`` or run directory with optional ``candidate.json``,
 ``per_query_signals.jsonl`` / ``responses.jsonl``, and ``qrels.tsv``).
 """
 import argparse
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
@@ -875,11 +876,14 @@ def binomial_cdf(k: int, n: int, p: float) -> float:
         raise ValueError(f'k must be an integer; got {k!r}')
     if not _is_finite_number(p) or not (0.0 <= float(p) <= 1.0):
         raise ValueError(f'p must be in [0, 1]; got {p!r}')
+    return _binomial_cdf(k, n, float(p))
+
+
+def _binomial_cdf(k: int, n: int, p: float) -> float:
     if k < 0:
         return 0.0
     if k >= n:
         return 1.0
-    p = float(p)
     if p == 0.0:
         return 1.0
     if p == 1.0:
@@ -887,14 +891,16 @@ def binomial_cdf(k: int, n: int, p: float) -> float:
 
     log_p = math.log(p)
     log_q = math.log1p(-p)
-    lg_n1 = math.lgamma(n + 1)
 
-    log_terms = [
-        lg_n1 - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * log_p + (n - j) * log_q
-        for j in range(k + 1)
-    ]
+    # Term j=0 is C(n, 0) * p^0 * q^n. Each next log term follows from the
+    # previous one in O(1): log C(n, j+1) - log C(n, j) = log(n-j) - log(j+1).
+    log_terms = [n * log_q]
+    lt = n * log_q
+    for j in range(k):
+        lt += math.log(n - j) - math.log(j + 1) + log_p - log_q
+        log_terms.append(lt)
     max_log = max(log_terms)
-    total = math.exp(max_log) * sum(math.exp(lt - max_log) for lt in log_terms)
+    total = math.exp(max_log) * sum(math.exp(term - max_log) for term in log_terms)
     return min(1.0, max(0.0, total))
 
 
@@ -918,7 +924,7 @@ def clopper_pearson_upper(k: int, n: int, delta: float) -> float:
     hi = 1.0
     for _ in range(70):
         mid = 0.5 * (lo + hi)
-        if binomial_cdf(k, n, mid) > delta:
+        if _binomial_cdf(k, n, mid) > delta:
             lo = mid
         else:
             hi = mid
@@ -981,6 +987,81 @@ def _validate_grid(values: Sequence[float], *, low: float, high: float, label: s
     return tuple(sorted(set(cleaned), reverse=True))
 
 
+def _grid_return_counts(
+    records: Sequence[QueryRecord],
+    logit_grid: Sequence[float],
+    carz_grid: Sequence[float],
+) -> list[list[int]]:
+    """Count ``query_returns_items`` per grid cell with binned suffix sums.
+
+    ``logit_grid`` and ``carz_grid`` are sorted descending (most conservative
+    first). A record with a scored margin ``m`` returns items at logit index
+    ``i`` iff ``logit_grid[i] <= m``; carz follows the same rule. Binning every
+    record once by the first grid index where its condition holds, then taking a
+    2D prefix sum, yields all cells in O(N log |L| + |L| * |C|).
+    """
+    n_logit = len(logit_grid)
+    n_carz = len(carz_grid)
+    asc_logit = list(reversed(logit_grid))
+    asc_carz = list(reversed(carz_grid))
+
+    logit_hist = [0] * n_logit
+    carz_hist = [0] * n_carz
+    joint_hist = [[0] * n_carz for _ in range(n_logit)]
+    always_returns = 0
+
+    for record in records:
+        if record.n_returned == 0:
+            continue
+        margin = record.top1_margin
+        if margin is None:
+            always_returns += 1
+            continue
+
+        # First logit index whose floor is <= margin; n_logit means never.
+        logit_idx = n_logit - bisect_right(asc_logit, margin)
+        if logit_idx < n_logit:
+            logit_hist[logit_idx] += 1
+
+        carz = record.top1_carz
+        if carz is None:
+            continue
+        carz_idx = n_carz - bisect_right(asc_carz, carz)
+        if carz_idx < n_carz:
+            carz_hist[carz_idx] += 1
+        if logit_idx < n_logit and carz_idx < n_carz:
+            joint_hist[logit_idx][carz_idx] += 1
+
+    logit_cumulative = [0] * n_logit
+    running = 0
+    for idx in range(n_logit):
+        running += logit_hist[idx]
+        logit_cumulative[idx] = running
+
+    carz_cumulative = [0] * n_carz
+    running = 0
+    for idx in range(n_carz):
+        running += carz_hist[idx]
+        carz_cumulative[idx] = running
+
+    # 2D prefix sum of joint counts: records whose logit and carz indices are
+    # both at most (i, j), i.e. both conditions hold at that cell.
+    joint_prefix = [[0] * n_carz for _ in range(n_logit)]
+    for i in range(n_logit):
+        row_running = 0
+        for j in range(n_carz):
+            row_running += joint_hist[i][j]
+            joint_prefix[i][j] = row_running + (joint_prefix[i - 1][j] if i else 0)
+
+    return [
+        [
+            always_returns + logit_cumulative[i] + carz_cumulative[j] - joint_prefix[i][j]
+            for j in range(n_carz)
+        ]
+        for i in range(n_logit)
+    ]
+
+
 def fit_ltt_grid(
     cal_records: Sequence[QueryRecord],
     *,
@@ -1037,12 +1118,20 @@ def fit_ltt_grid(
         c_grid = _validate_grid(carz_grid, low=CARZ_FLOOR_MIN, high=CARZ_FLOOR_MAX, label='carz_grid')
 
     # Ordered most conservative -> least conservative for fixed_sequence compatibility.
+    no_ans_returns = _grid_return_counts(no_ans_cal, l_grid, c_grid)
+    ans_returns = _grid_return_counts(ans_cal, l_grid, c_grid)
+    # fp_k repeats across grid cells; memoize its bounds by fp_k (n0 and alpha/delta fixed).
+    cdf_by_fp: dict[int, float] = {}
+    cp_marginal_by_fp: dict[int, float] = {}
     candidates: list[dict[str, Any]] = []
-    for lf in l_grid:
-        for cf in c_grid:
-            fp_k = sum(1 for r in no_ans_cal if query_returns_items(r, lf, cf))
-            fa_k = sum(1 for r in ans_cal if not query_returns_items(r, lf, cf))
-            p_val = binomial_cdf(fp_k, n0, float(alpha))
+    for i, lf in enumerate(l_grid):
+        for j, cf in enumerate(c_grid):
+            fp_k = no_ans_returns[i][j]
+            fa_k = len(ans_cal) - ans_returns[i][j]
+            if fp_k not in cdf_by_fp:
+                cdf_by_fp[fp_k] = binomial_cdf(fp_k, n0, float(alpha))
+            if fp_k not in cp_marginal_by_fp:
+                cp_marginal_by_fp[fp_k] = clopper_pearson_upper(fp_k, n0, delta)
             candidates.append({
                 'abstention_logit_floor': lf,
                 'abstention_carz_floor': cf,
@@ -1050,8 +1139,8 @@ def fit_ltt_grid(
                 'cal_no_answer_fpr': fp_k / n0,
                 'cal_answerable_fa': fa_k,
                 'cal_answerable_fa_rate': (fa_k / len(ans_cal)) if ans_cal else None,
-                'binomial_p_value': p_val,
-                'clopper_pearson_ucb_marginal': clopper_pearson_upper(fp_k, n0, delta),
+                'binomial_p_value': cdf_by_fp[fp_k],
+                'clopper_pearson_ucb_marginal': cp_marginal_by_fp[fp_k],
             })
 
     m = len(candidates)
@@ -1060,9 +1149,14 @@ def fit_ltt_grid(
     fwer_delta = delta if fwer_method == 'fixed_sequence' else (delta / m)
 
     feasible_points: list[dict[str, Any]] = []
+    cp_fwer_by_key: dict[tuple[int, float], float] = {}
     for cand, ok, eff_d in zip(candidates, rejected, eff_deltas):
+        fp_k = cand['cal_no_answer_fp']
+        fwer_key = (fp_k, eff_d)
+        if fwer_key not in cp_fwer_by_key:
+            cp_fwer_by_key[fwer_key] = clopper_pearson_upper(fp_k, n0, eff_d)
         cand['fwer_alpha_threshold'] = eff_d
-        cand['clopper_pearson_ucb_fwer'] = clopper_pearson_upper(cand['cal_no_answer_fp'], n0, eff_d)
+        cand['clopper_pearson_ucb_fwer'] = cp_fwer_by_key[fwer_key]
         cand['certified'] = ok
         if ok:
             feasible_points.append(cand)
