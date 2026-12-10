@@ -650,6 +650,10 @@ type blobCacheKey struct {
 	// derivative keys a derivative object (ReadDerivative) apart from every
 	// canonical text blob: its bytes are never cut as text.
 	derivative bool
+	// metadata keys the extensionsMetadata hydration parses from an
+	// extensions blob apart from that blob's raw JSON, which Version reads
+	// cache under the same (organization, key, sha256, size).
+	metadata bool
 }
 
 func (k blobCacheKey) cacheable() bool {
@@ -669,7 +673,9 @@ type blobCacheEntry struct {
 	valid, ascii bool
 	// index locates the code points of valid non-ASCII text. It is built on
 	// the first cut and, while the entry is resident, charged to its bytes.
-	index      atomic.Pointer[textIndex]
+	index atomic.Pointer[textIndex]
+	// metadata is set, and text empty, on a metadata-keyed entry.
+	metadata   *extensionsMetadata
 	bytes      int64
 	prev, next *blobCacheEntry
 	// dprev and dnext link a derivative entry into the cache's derivative
@@ -852,6 +858,10 @@ func blobCacheShardIndex(key blobCacheKey, shards int) int {
 		h ^= 1
 		h *= prime64
 	}
+	if key.metadata {
+		h ^= 2
+		h *= prime64
+	}
 	return int(h & uint64(shards-1))
 }
 
@@ -900,6 +910,39 @@ func blobEntryCost(key blobCacheKey, text string, index *textIndex) int64 {
 		cost += index.cost()
 	}
 	return cost
+}
+
+// extensionsMetadata is what hydration reads from a Version's extensions
+// blob: its non-empty common metadata object, as JSON, and its transcript
+// index. It is immutable once parsed, so one cached value serves every hit.
+type extensionsMetadata struct {
+	common     string
+	transcript transcriptMetadata
+}
+
+// decodeExtensionsMetadata parses the extensions blob data, or fails with
+// ErrArtifactCorrupt when it does not decode as the extensions object.
+func decodeExtensionsMetadata(data []byte) (*extensionsMetadata, error) {
+	var extensions struct {
+		Common     struct{ Data json.RawMessage } `json:"quivr.metadata"`
+		Transcript struct{ Data json.RawMessage } `json:"audio-transcribe.transcript"`
+	}
+	if err := json.Unmarshal(data, &extensions); err != nil {
+		return nil, ErrArtifactCorrupt
+	}
+	m := &extensionsMetadata{transcript: decodeTranscript(extensions.Transcript.Data)}
+	if raw := extensions.Common.Data; len(raw) > 0 && raw[0] == '{' && string(raw) != "{}" {
+		m.common = string(raw)
+	}
+	return m, nil
+}
+
+// cost is the estimated memory m holds beyond its entry; a nil m holds none.
+func (m *extensionsMetadata) cost() int64 {
+	if m == nil {
+		return 0
+	}
+	return int64(unsafe.Sizeof(*m)) + int64(len(m.common)) + m.transcript.cost()
 }
 
 // blobGroup is one distinct blob a hydration batch cuts: its cache key, its
@@ -1048,7 +1091,7 @@ func (c *HydrationBlobCache) put(e *blobCacheEntry) *blobCacheEntry {
 	if c == nil || !e.key.cacheable() {
 		return e
 	}
-	e.bytes = blobEntryCost(e.key, e.text, e.index.Load())
+	e.bytes = blobEntryCost(e.key, e.text, e.index.Load()) + e.metadata.cost()
 	shard := c.shardFor(e.key)
 	if e.bytes > shard.budget {
 		return e
@@ -1469,7 +1512,9 @@ func (l *Located) applyTranscript(transcript transcriptMetadata) {
 	}
 	if l.Media != nil && l.Media.Modality == ModalityAudio && transcript.DurationMS != nil && *transcript.DurationMS > 0 {
 		media := *l.Media
-		media.DurationMS = transcript.DurationMS
+		// transcript may be cached: each hydration owns its duration.
+		durationMS := *transcript.DurationMS
+		media.DurationMS = &durationMS
 		l.Media = &media
 	}
 }
@@ -1574,13 +1619,20 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	slices := make(map[int][]SourceExcerpt, len(located)-len(regionOnly))
 	requests := make([]request, 0, total)
 	groups := make([]blobGroup, 0, total)
-	groupOf := make(map[string]int, total)
+	// A blob read for its extensions metadata is grouped apart from any text
+	// cut from the same object.
+	type groupID struct {
+		key      string
+		metadata bool
+	}
+	groupOf := make(map[groupID]int, total)
 	addRequest := func(blob Blob, r request) error {
-		g, ok := groupOf[blob.Key]
+		id := groupID{blob.Key, r.metadata}
+		g, ok := groupOf[id]
 		if !ok {
 			g = len(groups)
-			groupOf[blob.Key] = g
-			groups = append(groups, blobGroup{key: blobCacheKey{organization: org, key: blob.Key, sha256: blob.SHA256, size: blob.Size}})
+			groupOf[id] = g
+			groups = append(groups, blobGroup{key: blobCacheKey{organization: org, key: blob.Key, sha256: blob.SHA256, size: blob.Size, metadata: r.metadata}})
 		} else if k := groups[g].key; k.sha256 != blob.SHA256 || k.size != blob.Size {
 			return ErrArtifactCorrupt
 		}
@@ -1635,10 +1687,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		order[groups[r.group].end] = j
 		groups[r.group].end++
 	}
-	metadata := make([]struct {
-		common     json.RawMessage
-		transcript transcriptMetadata
-	}, len(metadataAt))
+	metadata := make([]*extensionsMetadata, len(metadataAt))
 	// cutBlob writes the excerpts of one group's requests into their pieces;
 	// requests of distinct groups write distinct pieces.
 	cutBlob := func(e *blobCacheEntry, g blobGroup) error {
@@ -1652,29 +1701,11 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		var whole textIndex
 		indexed := false
 		var parts map[[2]int64]textIndex
-		var commonMetadata json.RawMessage
-		var transcript transcriptMetadata
-		var decodedMetadata bool
 		for _, j := range order[g.start:g.end] {
 			req := &requests[j]
 			if req.metadata {
-				if !decodedMetadata {
-					var extensions struct {
-						Common     struct{ Data json.RawMessage } `json:"quivr.metadata"`
-						Transcript struct{ Data json.RawMessage } `json:"audio-transcribe.transcript"`
-					}
-					if err := json.Unmarshal([]byte(blob), &extensions); err != nil {
-						return ErrArtifactCorrupt
-					}
-					raw := extensions.Common.Data
-					if len(raw) > 0 && raw[0] == '{' && string(raw) != "{}" {
-						commonMetadata = raw
-					}
-					transcript = decodeTranscript(extensions.Transcript.Data)
-					decodedMetadata = true
-				}
-				metadata[req.at].common = commonMetadata
-				metadata[req.at].transcript = transcript
+				// A metadata group's entry is always a parsed one.
+				metadata[req.at] = e.metadata
 				continue
 			}
 			if len(req.ranges) > 0 {
@@ -1939,7 +1970,11 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	}
 	for at, i := range metadataAt {
 		l := located[i]
-		l.CommonMetadata = metadata[at].common
+		// The parsed metadata may be shared through BlobCache: each
+		// hydration gets its own copy of the common metadata bytes.
+		if m := metadata[at]; m.common != "" {
+			l.CommonMetadata = json.RawMessage(m.common)
+		}
 		l.applyTranscript(metadata[at].transcript)
 		located[i] = l
 	}
@@ -2001,7 +2036,9 @@ type RangeBlobReader interface {
 
 // readBlob reads a missed blob, through one shared flight per cacheable key
 // when BlobCache is set, and admits it to BlobCache only when its bytes match
-// the size and SHA-256 that canonical storage recorded.
+// the size and SHA-256 that canonical storage recorded. A metadata key's
+// entry holds only the extensionsMetadata parsed from the blob, never its
+// raw JSON.
 func (s Service) readBlob(ctx context.Context, key blobCacheKey) (*blobCacheEntry, error) {
 	read := func(ctx context.Context) (*blobCacheEntry, error) {
 		// An earlier flight may have admitted the blob since this batch missed.
@@ -2020,7 +2057,16 @@ func (s Service) readBlob(ctx context.Context, key blobCacheKey) (*blobCacheEntr
 		if err != nil {
 			return nil, err
 		}
-		e := newBlobEntry(key, string(data))
+		var e *blobCacheEntry
+		if key.metadata {
+			m, err := decodeExtensionsMetadata(data)
+			if err != nil {
+				return nil, err
+			}
+			e = &blobCacheEntry{key: key, metadata: m}
+		} else {
+			e = newBlobEntry(key, string(data))
+		}
 		if s.BlobCache != nil && key.cacheable() && int64(len(data)) == key.size && (verified || Hash(data) == key.sha256) {
 			e = s.BlobCache.put(e)
 		}
@@ -2081,27 +2127,28 @@ func (p *blobPrefetch) start(located map[int]Located) {
 // digest are left to the excerpt pass, which reads only their spanned bytes,
 // when range reads are available. The caller holds p.mu.
 func (p *blobPrefetch) startBlobs(l Located) {
-	p.startRead(l.ExtensionsBlob)
+	p.startRead(l.ExtensionsBlob, true)
 	_, rangeReads := p.s.Blobs.(RangeBlobReader)
 	switch {
 	case len(l.Sources) == 0 && l.ManifestBlob.Key != "" && len(l.Segment.Derivation.SourceRanges) > 0:
-		p.startRead(l.ManifestBlob)
+		p.startRead(l.ManifestBlob, false)
 	case len(l.Sources) > 0:
 		for _, source := range l.Sources {
-			p.startRead(source.Blob)
+			p.startRead(source.Blob, false)
 		}
 	default:
 		if rangeReads && l.TextSHA256 != "" && l.Pack.smallRange(l.Blob.Size) {
 			return
 		}
-		p.startRead(l.Blob)
+		p.startRead(l.Blob, false)
 	}
 }
 
-// startRead starts reading blob unless it has no key, is resident in
-// BlobCache or is already being read. The caller holds p.mu.
-func (p *blobPrefetch) startRead(blob Blob) {
-	key := blobCacheKey{organization: p.org, key: blob.Key, sha256: blob.SHA256, size: blob.Size}
+// startRead starts reading blob, for its extensions metadata when metadata
+// is set, unless it has no key, is resident in BlobCache or is already being
+// read. The caller holds p.mu.
+func (p *blobPrefetch) startRead(blob Blob, metadata bool) {
+	key := blobCacheKey{organization: p.org, key: blob.Key, sha256: blob.SHA256, size: blob.Size, metadata: metadata}
 	if key.key == "" || p.ctx.Err() != nil || p.reads[key] != nil || p.s.BlobCache.resident(key) != nil {
 		return
 	}

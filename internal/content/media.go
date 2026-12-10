@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 )
@@ -188,6 +189,21 @@ type transcriptMetadata struct {
 	singleKey  string
 	singlePart transcriptPartIndex
 	parts      map[string]transcriptPartIndex
+}
+
+// cost is the estimated memory t references beyond its own struct: its
+// duration, part keys, map entries and span arrays.
+func (t transcriptMetadata) cost() int64 {
+	const mapEntryOverhead = 16 // bucket tophash, key and value slots amortized
+	var n int64
+	if t.DurationMS != nil {
+		n += int64(unsafe.Sizeof(*t.DurationMS))
+	}
+	n += int64(len(t.singleKey)) + int64(cap(t.singlePart.spans))*int64(unsafe.Sizeof(transcriptSpan{}))
+	for k, part := range t.parts {
+		n += mapEntryOverhead + int64(len(k)) + int64(unsafe.Sizeof(k)+unsafe.Sizeof(part)) + int64(cap(part.spans))*int64(unsafe.Sizeof(transcriptSpan{}))
+	}
+	return n
 }
 
 type transcriptSpan struct {
