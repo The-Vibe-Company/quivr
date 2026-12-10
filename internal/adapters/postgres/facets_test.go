@@ -598,8 +598,8 @@ func TestFastFacetsMultiCorpusSnapshotMerge(t *testing.T) {
 	}
 
 	type snapBucket struct {
-		Value string `json:"value"`
-		Count int64  `json:"count"`
+		Value string `json:"v"`
+		Count int64  `json:"n"`
 	}
 	type snapFieldJSON struct {
 		Type     string       `json:"type"`
@@ -676,8 +676,12 @@ func TestFastFacetsMultiCorpusSnapshotMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exact Fagin merge: %v", err)
 	}
-	if len(snapshotCalls()) != 1 {
-		t.Fatalf("exact Fagin merge ran %d SQL queries, want 1", len(snapshotCalls()))
+	exactCalls := snapshotCalls()
+	if len(exactCalls) != 1 {
+		t.Fatalf("exact Fagin merge ran %d SQL queries, want 1", len(exactCalls))
+	}
+	if len(exactCalls[0].args) != 6 || !reflect.DeepEqual(exactCalls[0].args[5], []string{"metadata.subjects"}) {
+		t.Fatalf("snapshot read $6 = %#v, want [metadata.subjects]", exactCalls[0].args)
 	}
 	if exactMerged.AsOf == nil || !exactMerged.AsOf.Equal(aTakenAt) || exactMerged.Approximate || exactMerged.SampleFraction != 0 {
 		t.Fatalf("exact Fagin markers = (asOf=%v approx=%t sample=%v), want asOf=%v exact", exactMerged.AsOf, exactMerged.Approximate, exactMerged.SampleFraction, aTakenAt)
@@ -702,8 +706,9 @@ func TestFastFacetsMultiCorpusSnapshotMerge(t *testing.T) {
 		t.Fatalf("approx Fagin buckets = %#v, want shared-top=4900 with 5 buckets", approxMerged.Items)
 	}
 
-	// 3) Per-field resolution: incomplete datetime falls back ONLY for published_at while
-	// keeping metadata.language from the pre-change snapshot.
+	// 3) Per-field resolution with interleaved [snap, live, approx-snap]: incomplete
+	// datetime falls back ONLY for metadata.published_at while preserving order,
+	// pre-change metadata.language, approx-merged metadata.subjects, and markers.
 	if _, err = pool.Exec(ctx, `UPDATE facet_snapshots SET data=jsonb_set(data,'{fields,metadata.published_at,complete}','false') WHERE organization=$1 AND corpus_id=$2`, scope.Organization, a); err != nil {
 		t.Fatal(err)
 	}
@@ -713,37 +718,49 @@ func TestFastFacetsMultiCorpusSnapshotMerge(t *testing.T) {
 	mixedFields := []content.FacetField{
 		{Field: "metadata.language", Type: "string", Limit: 10},
 		{Field: "metadata.published_at", Type: "datetime", Interval: "month", Limit: 10},
+		{Field: "metadata.subjects", Type: "string_array", Limit: 5},
 	}
-	mixed, err := tracedStore.CountFacetsFast(ctx, scope.Organization, routed(mixedFields, a, b))
+	mixed, err := tracedStore.CountFacetsFast(ctx, scope.Organization, routed(mixedFields, a, c))
 	if err != nil {
 		t.Fatalf("per-field merge: %v", err)
 	}
-	if mixed.AsOf == nil || !mixed.AsOf.Equal(aTakenAt) || mixed.Approximate || mixed.SampleFraction != 0 {
-		t.Fatalf("per-field markers = (asOf=%v approx=%t sample=%v), want asOf=%v exact", mixed.AsOf, mixed.Approximate, mixed.SampleFraction, aTakenAt)
+	if mixed.AsOf == nil || !mixed.AsOf.Equal(aTakenAt) || !mixed.Approximate || mixed.SampleFraction != 0 {
+		t.Fatalf("per-field markers = (asOf=%v approx=%t sample=%v), want asOf=%v approx=true sample=0", mixed.AsOf, mixed.Approximate, mixed.SampleFraction, aTakenAt)
 	}
-	wantLangSnap := []content.FacetBucket{{Value: "en", Count: 1}, {Value: "fr", Count: 1}}
-	if !reflect.DeepEqual(mixed.Items[0].Buckets, wantLangSnap) {
-		t.Fatalf("language buckets = %#v, want pre-change snapshot %#v", mixed.Items[0].Buckets, wantLangSnap)
+	if len(mixed.Items) != 3 || mixed.Items[0].Field != "metadata.language" || mixed.Items[1].Field != "metadata.published_at" || mixed.Items[2].Field != "metadata.subjects" {
+		t.Fatalf("per-field order = %#v, want [metadata.language, metadata.published_at, metadata.subjects]", mixed.Items)
+	}
+	wantLangAC := []content.FacetBucket{{Value: "de", Count: 1}, {Value: "en", Count: 1}}
+	if !reflect.DeepEqual(mixed.Items[0].Buckets, wantLangAC) {
+		t.Fatalf("language buckets = %#v, want pre-change snapshot %#v", mixed.Items[0].Buckets, wantLangAC)
 	}
 	wantDateLive := []content.FacetBucket{
 		{Value: "2026-01-01T00:00:00Z", Count: 1},
-		{Value: "2026-02-01T00:00:00Z", Count: 1},
+		{Value: "2026-03-01T00:00:00Z", Count: 1},
 		{Value: "2026-04-01T00:00:00Z", Count: 1},
 	}
 	if !reflect.DeepEqual(mixed.Items[1].Buckets, wantDateLive) {
 		t.Fatalf("published_at buckets = %#v, want post-change live %#v", mixed.Items[1].Buckets, wantDateLive)
 	}
-	for _, tc := range snapshotCalls()[1:] {
+	if len(mixed.Items[2].Buckets) != 5 || mixed.Items[2].Buckets[0] != (content.FacetBucket{Value: "shared-top", Count: 4900}) {
+		t.Fatalf("subjects buckets = %#v, want approx-merged shared-top=4900 with 5 buckets", mixed.Items[2].Buckets)
+	}
+	mixedCalls := snapshotCalls()
+	wantMixedFieldsArg := []string{"metadata.language", "metadata.published_at", "metadata.subjects"}
+	if len(mixedCalls) < 2 || len(mixedCalls[0].args) != 6 || !reflect.DeepEqual(mixedCalls[0].args[5], wantMixedFieldsArg) {
+		t.Fatalf("per-field snapshot read $6 = %#v (calls=%d), want %#v", mixedCalls[0].args, len(mixedCalls), wantMixedFieldsArg)
+	}
+	for _, tc := range mixedCalls[1:] {
 		for _, arg := range tc.args {
 			switch v := arg.(type) {
 			case string:
-				if v == "metadata.language" {
-					t.Fatalf("fallback query re-scanned snapshot-resolved metadata.language: %s", tc.sql)
+				if v == "metadata.language" || v == "metadata.subjects" {
+					t.Fatalf("fallback query re-scanned snapshot-resolved field %q: %s", v, tc.sql)
 				}
 			case []string:
 				for _, s := range v {
-					if s == "metadata.language" {
-						t.Fatalf("fallback query re-scanned snapshot-resolved metadata.language: %s", tc.sql)
+					if s == "metadata.language" || s == "metadata.subjects" {
+						t.Fatalf("fallback query re-scanned snapshot-resolved field %q: %s", s, tc.sql)
 					}
 				}
 			}
@@ -755,6 +772,20 @@ func TestFastFacetsMultiCorpusSnapshotMerge(t *testing.T) {
 	if _, err = pool.Exec(ctx, `UPDATE facet_snapshots SET data=data #- '{fields,metadata.tags}',refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`, scope.Organization, a); err != nil {
 		t.Fatal(err)
 	}
+	assertUnrefreshed := func(label string) {
+		t.Helper()
+		var leaseCleared, hasTags bool
+		var gotTakenAt time.Time
+		if err := pool.QueryRow(ctx, `SELECT refreshing_until IS NULL, taken_at, data->'fields' ? 'metadata.tags' FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`,
+			scope.Organization, a).Scan(&leaseCleared, &gotTakenAt, &hasTags); err != nil {
+			t.Fatalf("%s: read snapshot state: %v", label, err)
+		}
+		if !leaseCleared || !gotTakenAt.Equal(aTakenAt) || hasTags {
+			t.Fatalf("%s triggered spurious snapshot refresh: leaseCleared=%t takenAt=%v (want %v) hasTags=%t",
+				label, leaseCleared, gotTakenAt, aTakenAt, hasTags)
+		}
+	}
+	wantLangAB := []content.FacetBucket{{Value: "en", Count: 1}, {Value: "fr", Count: 1}}
 	absentQ := routed([]content.FacetField{
 		{Field: "metadata.language", Type: "string", Limit: 10},
 		{Field: "metadata.tags", Type: "string_array", Limit: 10},
@@ -764,17 +795,15 @@ func TestFastFacetsMultiCorpusSnapshotMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("absent-field per-field read: %v", err)
 	}
-	if absentRes.AsOf == nil || !absentRes.AsOf.Equal(aTakenAt) || !reflect.DeepEqual(absentRes.Items[0].Buckets, wantLangSnap) {
-		t.Fatalf("absent-field language = %#v, want snapshot %#v asOf=%v", absentRes, wantLangSnap, aTakenAt)
+	if absentRes.AsOf == nil || !absentRes.AsOf.Equal(aTakenAt) || !reflect.DeepEqual(absentRes.Items[0].Buckets, wantLangAB) {
+		t.Fatalf("absent-field language = %#v, want snapshot %#v asOf=%v", absentRes, wantLangAB, aTakenAt)
 	}
 	wantTagsLive := []content.FacetBucket{{Value: "alpha", Count: 1}, {Value: "beta", Count: 1}, {Value: "late", Count: 1}}
 	if !reflect.DeepEqual(absentRes.Items[1].Buckets, wantTagsLive) {
 		t.Fatalf("absent-field tags = %#v, want live %#v", absentRes.Items[1].Buckets, wantTagsLive)
 	}
-	var leaseCleared bool
-	if err = pool.QueryRow(ctx, `SELECT refreshing_until IS NULL FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`, scope.Organization, a).Scan(&leaseCleared); err != nil || !leaseCleared {
-		t.Fatalf("absent field triggered spurious snapshot refresh: leaseCleared=%t err=%v", leaseCleared, err)
-	}
+	assertUnrefreshed("absent-field partial read")
+
 	// Querying ONLY the absent field exercises the zero-matching-keys COALESCE('{}'::jsonb)
 	// path: falls back cleanly with AsOf==nil and still triggers no refresh.
 	onlyAbsentQ := routed([]content.FacetField{{Field: "metadata.tags", Type: "string_array", Limit: 10}}, a, b)
@@ -786,9 +815,7 @@ func TestFastFacetsMultiCorpusSnapshotMerge(t *testing.T) {
 	if onlyAbsentRes.AsOf != nil || !reflect.DeepEqual(onlyAbsentRes.Items[0].Buckets, wantTagsLive) {
 		t.Fatalf("only-absent-field = %#v, want live %#v without as_of", onlyAbsentRes, wantTagsLive)
 	}
-	if err = pool.QueryRow(ctx, `SELECT refreshing_until IS NULL FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`, scope.Organization, a).Scan(&leaseCleared); err != nil || !leaseCleared {
-		t.Fatalf("only-absent field triggered spurious snapshot refresh: leaseCleared=%t err=%v", leaseCleared, err)
-	}
+	assertUnrefreshed("only-absent-field read")
 }
 
 type mergeTestTracer struct {
