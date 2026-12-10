@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -154,10 +155,12 @@ func (s RecordStore) facetSnapshotDuration(ctx context.Context, org string, rout
 // PostgreSQL stops itself after limit. A cancelled context only closes the
 // client's connection, and the server would finish the scan regardless.
 // Pool connections set PostgreSQL 17's transaction_timeout (default 30s),
-// which PostgreSQL arms at BEGIN from the session setting; raise it on the
-// acquired connection before BEGIN and RESET it before release. Callers that
-// run serialized background refreshes pass a non-empty workMem to avoid spills
-// without expanding memory on concurrent request-path fallback queries.
+// which PostgreSQL arms at BEGIN from the session setting; bounded() disarms
+// and re-arms it locally inside BeginQuery so the session value restores
+// automatically on rollback without extra setup or cleanup round trips.
+// Callers that run serialized background refreshes pass a non-empty workMem
+// to avoid spills without expanding memory on concurrent request-path
+// fallback queries.
 func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content.FacetQuery, below string, limit time.Duration, workMem string) ([][]rawBucket, error) {
 	var out [][]rawBucket
 	// Readiness and the count must share a snapshot: a concurrent publication
@@ -167,12 +170,7 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 		if err != nil {
 			return err
 		}
-		if indexed {
-			if err = hashJoinsOnly(ctx, tx); err != nil {
-				return err
-			}
-		}
-		out, err = scanFacetRows(ctx, tx, len(q.Fields), sql, args)
+		out, err = scanFacetRowsWithHashJoins(ctx, tx, len(q.Fields), sql, args, indexed)
 		return err
 	})
 	return out, err
@@ -181,36 +179,40 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 // bounded runs fn in a read-only transaction under the statement limit and
 // work_mem it names; see boundedFacetRows for why the timeouts are set so.
 func (s RecordStore) bounded(ctx context.Context, limit, transactionBudget time.Duration, workMem string, isolation pgx.TxIsoLevel, fn func(pgx.Tx) error) error {
-	conn, err := s.Pool.Acquire(ctx)
-	if err != nil {
-		return err
-	}
-	stmtMS := max(limit.Milliseconds(), 1)
+	stmtMS := min(max(limit.Milliseconds(), 1), int64(2147483647))
 	txMS := min(max(stmtMS, transactionBudget.Milliseconds())+5000, int64(2147483647))
-	if _, err = conn.Exec(ctx, `SELECT set_config('transaction_timeout',$1,false)`, fmt.Sprint(txMS)); err != nil {
-		conn.Release()
-		return err
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		if _, err := conn.Exec(cleanup, `RESET transaction_timeout`); err != nil {
-			_ = conn.Conn().Close(cleanup)
-		}
-		conn.Release()
-	}()
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: isolation})
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{
+		BeginQuery: boundedBeginQuery(txMS, stmtMS, workMem, isolation),
+	})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	// Compilation can consume most of the short facet budget on installations
-	// with JIT enabled, even when the indexed sample itself is small.
-	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),set_config('plan_cache_mode','force_custom_plan',true),set_config('jit','off',true),CASE WHEN $2<>'' THEN set_config('work_mem',$2,true) END`,
-		fmt.Sprint(stmtMS), workMem); err != nil {
-		return err
-	}
 	return fn(tx)
+}
+
+// boundedBeginQuery opens the read-only transaction and configures its
+// timeouts and planner settings in one simple-protocol round trip. Clearing
+// transaction_timeout to 0 before setting txMS disarms any tighter timer
+// PostgreSQL 17 armed at BEGIN from the pool's session setting, and SET LOCAL
+// restores the session value automatically when the transaction ends.
+// Compilation can consume most of the short facet budget on installations
+// with JIT enabled, even when the indexed sample itself is small.
+func boundedBeginQuery(txMS, stmtMS int64, workMem string, isolation pgx.TxIsoLevel) string {
+	var b strings.Builder
+	b.Grow(224)
+	b.WriteString("BEGIN")
+	if isolation != "" {
+		b.WriteString(" ISOLATION LEVEL ")
+		b.WriteString(strings.ToUpper(string(isolation)))
+	}
+	fmt.Fprintf(&b,
+		" READ ONLY; SET LOCAL transaction_timeout='0'; SET LOCAL transaction_timeout='%d'; SET LOCAL statement_timeout='%d'; SET LOCAL plan_cache_mode='force_custom_plan'; SET LOCAL jit='off'",
+		txMS, stmtMS)
+	if workMem != "" {
+		fmt.Fprintf(&b, "; SET LOCAL work_mem='%s'", strings.ReplaceAll(workMem, "'", "''"))
+	}
+	return b.String()
 }
 
 // snapshotScope says whether snapshots can answer the request exactly: no
