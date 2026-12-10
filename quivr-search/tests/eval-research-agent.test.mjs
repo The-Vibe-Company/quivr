@@ -117,6 +117,11 @@ async function stream(res, result, id) {
   res.write(": keepalive\r\n\r\n");
   frame({ type: "start", messageId: id, messageMetadata: { model: "fixture-model", mode: "deep" } });
   frame({ type: "data-phase", data: { phase: "search", status: "done" } });
+  if (result.citations.length) {
+    frame({ type: "data-step", id: "search-1", data: { kind: "search", status: "done", hits: 1, query: "PRIVATE_QUERY_SENTINEL" } });
+    frame({ type: "data-step", id: "read-1", data: { kind: "read", status: "running" } });
+    frame({ type: "data-step", id: "read-1", data: { kind: "read", status: "done", hits: 2, record_id: "PRIVATE_RECORD_SENTINEL" } });
+  }
   frame({ type: "text-start", id: "a" });
   // Repeated data fields are joined with a newline, which is valid JSON here.
   res.write('data: {"type":"text-delta",\r\n');
@@ -276,6 +281,10 @@ test("scores complete fixture streams for both splits and sends clean follow-up 
     assert.equal(report.run_kind, "fixture_stream");
     assert.equal(report.live_provider_verified, false);
     assert.match(markdown, /Live provider verified: no/);
+    assert.deepEqual(report.cases[0].turns[0].observed, {
+      searches_with_hits: 1, reads_with_passages: 1, verified_citations: 1,
+    });
+    assert.doesNotMatch(JSON.stringify(report) + markdown, /PRIVATE_(?:QUERY|RECORD)_SENTINEL/);
     assert.equal(sent.length, count + 1);
     const requests = sent.filter(({ id }) => id === `eval-${pivot}`);
     assert.equal(requests.length, 2);

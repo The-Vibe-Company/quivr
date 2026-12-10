@@ -266,6 +266,7 @@ async function readTurn(response, { model, mode }) {
   const open = new Set();
   const citations = [];
   const caveats = [];
+  const hitSteps = new Map();
   const frame = [];
   let usage;
   let finished = false;
@@ -316,6 +317,14 @@ async function readTurn(response, { model, mode }) {
           requireValue(open.delete(event.id), "Unmatched UI text end");
           text.get(event.id).state = "done";
           break;
+        case "data-step": {
+          const { kind, status, hits } = event.data ?? {};
+          if (validString(event.id) && (kind === "search" || kind === "read")) {
+            if (status === "done" && Number.isSafeInteger(hits) && hits > 0) hitSteps.set(event.id, kind);
+            else hitSteps.delete(event.id);
+          }
+          break;
+        }
         case "data-citation":
           citations.push(event.data);
           break;
@@ -338,7 +347,13 @@ async function readTurn(response, { model, mode }) {
     if (!done) await response.body.cancel().catch(() => {});
   }
   requireValue(done && finished && open.size === 0 && validString(message.id), "Truncated research stream");
-  return { message, answer: message.parts.map((part) => part.text).join("\n"), citations, caveats, usage };
+  const hits = [...hitSteps.values()];
+  const observed = {
+    searches_with_hits: hits.filter((kind) => kind === "search").length,
+    reads_with_passages: hits.filter((kind) => kind === "read").length,
+    verified_citations: citations.filter((citation) => citation?.verified === true).length,
+  };
+  return { message, answer: message.parts.map((part) => part.text).join("\n"), citations, caveats, usage, observed };
 }
 
 function predicates(turn) {
@@ -444,7 +459,7 @@ function score({ turn, result, catalog, corpora, budget }) {
   if (reported !== true || !complete || (!serverOnly && !modelTurn)) {
     fail("trajectory_budget", `Expected complete usage within ${budget.tokens} tokens and ${budget.steps} steps`);
   }
-  return { gates: errors, passed: gates.every((gate) => errors[gate].length === 0),
+  return { gates: errors, passed: gates.every((gate) => errors[gate].length === 0), observed: result.observed,
     usage: { total_tokens: Number.isSafeInteger(tokens) ? tokens : null,
       steps: Number.isSafeInteger(steps) ? steps : null, usage_reported: reported === true } };
 }

@@ -64,7 +64,8 @@ configured by `EVAL_JUDGE_URL`, `EVAL_JUDGE_KEY` and `EVAL_JUDGE_MODEL`; the
 cold bootstrap disables it. Run fixture tests with
 `node --test quivr-search/tests/eval-research-agent.test.mjs`.
 
-Share only `report.json`, `report.md`, and the safe `bootstrap.json` after
-inspection. Keep credentials, private state, raw streams and logs local.
+Use the safe per-turn counters in `report.json` to find successful searches,
+reads, and citations in one turn. Share only the JSON and Markdown reports
+and `bootstrap.json` after inspection. Keep credentials, private state, raw streams and logs local.
 Reports are marked unverified even for remote endpoints. Corroborate Foundry
 activity with redacted provider evidence before calling an outcome live.
