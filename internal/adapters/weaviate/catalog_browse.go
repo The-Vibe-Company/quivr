@@ -146,7 +146,7 @@ var catalogReadiness = struct {
 	flights: make(map[catalogReadinessKey]*catalogReadinessFlight),
 }
 
-func catalogReadinessReady(ctx context.Context, key catalogReadinessKey, probe func() error) error {
+func catalogReadinessReady(ctx context.Context, key catalogReadinessKey, probe func() error) (err error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -180,19 +180,27 @@ func catalogReadinessReady(ctx context.Context, key catalogReadinessKey, probe f
 		catalogReadiness.flights[key] = flight
 		catalogReadiness.Unlock()
 
-		err := probe()
-
-		catalogReadiness.Lock()
-		flight.err = err
-		if err == nil {
-			if len(catalogReadiness.expires) >= catalogReadinessLimit {
-				clear(catalogReadiness.expires)
+		defer func() {
+			recovered := recover()
+			if recovered != nil {
+				err = retrieval.ErrUnavailable
 			}
-			catalogReadiness.expires[key] = time.Now().Add(catalogReadinessRefresh)
-		}
-		delete(catalogReadiness.flights, key)
-		close(flight.done)
-		catalogReadiness.Unlock()
+			catalogReadiness.Lock()
+			flight.err = err
+			if err == nil {
+				if len(catalogReadiness.expires) >= catalogReadinessLimit {
+					clear(catalogReadiness.expires)
+				}
+				catalogReadiness.expires[key] = time.Now().Add(catalogReadinessRefresh)
+			}
+			delete(catalogReadiness.flights, key)
+			close(flight.done)
+			catalogReadiness.Unlock()
+			if recovered != nil {
+				panic(recovered)
+			}
+		}()
+		err = probe()
 		return err
 	}
 }

@@ -1,12 +1,10 @@
 package weaviate
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"net/http"
 	"slices"
-	"sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -28,23 +26,15 @@ const (
 
 var errLexicalInventoryTruncated = errors.New("lexical projection inventory truncated")
 
-// lexicalPatchBodyPool reuses the JSON buffers used to build property-only
-// PATCH bodies. Only the lexicalText value varies per object, so a per-call
-// map[string]any plus encoding/json reflection is unnecessary at scale.
-var lexicalPatchBodyPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, 512))
-	},
-}
-
-const maxPooledLexicalPatchBody = 64 << 10
-
-func releaseLexicalPatchBody(buf *bytes.Buffer) {
-	if buf.Cap() > maxPooledLexicalPatchBody {
-		return
+// estimateLexicalPatchBodyLen reserves enough room for the fixed JSON
+// document and worst-case escaping of every supplied string. One owned slice
+// per request avoids handing pool memory to an in-flight transport.
+func estimateLexicalPatchBodyLen(parts ...string) int {
+	n := 128
+	for _, part := range parts {
+		n += 6 * len(part)
 	}
-	buf.Reset()
-	lexicalPatchBodyPool.Put(buf)
+	return n
 }
 
 // appendLexicalPatchBody writes the exact same merge PATCH document that
@@ -225,10 +215,9 @@ func (s *Store) updateLexicalBatch(ctx context.Context, budget lexicalBudget, g 
 	}
 	for _, spec := range patches {
 		goRecover(gctx, group, "update_lexical_batch", func() error {
-			buf := lexicalPatchBodyPool.Get().(*bytes.Buffer)
-			defer releaseLexicalPatchBody(buf)
-			buf.Grow(len(g.Collection) + len(spec.objectID) + len(spec.lexicalText) + len(tenant) + 96)
-			body := appendLexicalPatchBody(buf.AvailableBuffer(), g.Collection, spec.objectID, spec.lexicalText, tenant)
+			body := appendLexicalPatchBody(make([]byte, 0,
+				estimateLexicalPatchBodyLen(g.Collection, spec.objectID, spec.lexicalText, tenant)),
+				g.Collection, spec.objectID, spec.lexicalText, tenant)
 			path := prefix + spec.objectID + suffix
 			return budget.do(gctx, func() error {
 				status, err := s.send(gctx, s.Client, http.MethodPatch, path, body, nil, 2<<20)
