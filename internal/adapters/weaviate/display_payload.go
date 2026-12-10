@@ -22,38 +22,65 @@ type compactDisplayPayload struct {
 	LeadSegmentID  string          `json:"l,omitempty"`
 }
 
+// segmentDisplay holds a document's compact display copies. Every passage
+// of a document carries one of at most two payloads, which differ only by
+// the lead reference, so both are encoded once per document and stored as
+// boxed values: add then costs a map write per passage, not a marshal.
 type segmentDisplay struct {
-	metadata json.RawMessage
-	lead     content.Segment
+	leadID string
+	// Either payload is nil when it would be empty, so the passage
+	// carries no compact copy.
+	shared, withLead any
 }
 
 func newSegmentDisplay(v content.Version, seg content.Segmentation) segmentDisplay {
-	var d segmentDisplay
+	var metadata json.RawMessage
 	if data := v.Extensions[content.CommonMetadataNamespace].Data; len(data) > 0 {
-		d.metadata, _ = json.Marshal(data)
+		metadata, _ = json.Marshal(data)
 	}
-	for _, p := range seg.Segments {
+	var lead *content.Segment
+	for i := range seg.Segments {
+		p := &seg.Segments[i]
 		if p.Text == "" || p.Derivation.Region != nil {
 			continue
 		}
-		if d.lead.ID == "" || p.Derivation.Ordinal < d.lead.Derivation.Ordinal ||
-			(p.Derivation.Ordinal == d.lead.Derivation.Ordinal && p.ID < d.lead.ID) {
-			d.lead = p
+		if lead == nil || lead.ID == "" || p.Derivation.Ordinal < lead.Derivation.Ordinal ||
+			(p.Derivation.Ordinal == lead.Derivation.Ordinal && p.ID < lead.ID) {
+			lead = p
 		}
+	}
+	d := segmentDisplay{shared: encodeCompactDisplay(compactDisplayPayload{CommonMetadata: metadata})}
+	if lead != nil {
+		d.leadID = lead.ID
+	}
+	if d.leadID == "" {
+		d.withLead = d.shared
+	} else {
+		d.withLead = encodeCompactDisplay(compactDisplayPayload{CommonMetadata: metadata, LeadSegmentID: d.leadID})
 	}
 	return d
 }
 
-func (d segmentDisplay) add(object *projectionObject, p content.Segment) {
-	payload := compactDisplayPayload{CommonMetadata: d.metadata}
-	if p.Derivation.Ordinal > 0 && p.ID != d.lead.ID {
-		payload.LeadSegmentID = d.lead.ID
-	}
+// encodeCompactDisplay returns the stored property value, or nil when the
+// payload is empty or cannot be encoded.
+func encodeCompactDisplay(payload compactDisplayPayload) any {
 	if len(payload.CommonMetadata) == 0 && payload.LeadSegmentID == "" {
-		return
+		return nil
 	}
-	if raw, err := json.Marshal(payload); err == nil {
-		object.Properties[compactDisplayProperty] = string(raw)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil
+	}
+	return string(raw)
+}
+
+func (d *segmentDisplay) add(object *projectionObject, p content.Segment) {
+	payload := d.shared
+	if p.Derivation.Ordinal > 0 && p.ID != d.leadID {
+		payload = d.withLead
+	}
+	if payload != nil {
+		object.Properties[compactDisplayProperty] = payload
 	}
 }
 
