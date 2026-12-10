@@ -22,9 +22,44 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+_FORBIDDEN_TOOL = re.compile(
+    r'pip(?:[0-9.]+)?|python(?:[0-9.]+)?-config|(?:apt|dpkg)(?:-.*)?')
+_BUILD_TOOLS = frozenset({'go', 'gcc', 'g++', 'cc', 'make'})
+_BINARY_DIRS = frozenset({'bin', 'sbin'})
+_DISCOVERY_TIMEOUT = 20
+_DISCOVERY_RETRY_SECONDS = 0.05
+_RUNNING_INSPECT_SECONDS = 0.25
+
 
 def docker(*args, env=None):
     return subprocess.check_output(['docker', *args], text=True, env=env).strip()
+
+
+def forbidden_tool(path):
+    return ('ensurepip' in path.parts or path.name == 'python-config.py'
+            or (any(part in _BINARY_DIRS for part in path.parts)
+                and (path.name in _BUILD_TOOLS or _FORBIDDEN_TOOL.fullmatch(path.name) is not None)))
+
+
+def wait_for_discovery(port, plugin_id, secret, container):
+    request = signed_request(port, plugin_id, secret)
+    deadline = time.monotonic() + _DISCOVERY_TIMEOUT
+    inspected_at = float('-inf')
+    while True:
+        try:
+            with urllib.request.urlopen(request, timeout=1) as response:
+                return json.load(response)
+        except ValueError as error:
+            raise RuntimeError(f'invalid discovery JSON: {container_logs(container)}') from error
+        except (OSError, urllib.error.URLError):
+            now = time.monotonic()
+            if now - inspected_at >= _RUNNING_INSPECT_SECONDS:
+                if now >= deadline or docker('inspect', '--format', '{{.State.Running}}', container) != 'true':
+                    raise RuntimeError(f'plugin did not serve discovery: {container_logs(container)}')
+                inspected_at = now
+            elif now >= deadline:
+                raise RuntimeError(f'plugin did not serve discovery: {container_logs(container)}')
+            time.sleep(min(_DISCOVERY_RETRY_SECONDS, max(0.0, deadline - now)))
 
 
 def signed_request(port, plugin_id, secret, target='/v0/discovery', payload=None):
@@ -86,10 +121,7 @@ def check(args):
             with tarfile.open(fileobj=process.stdout, mode='r|') as archive:
                 for member in archive:
                     path = pathlib.PurePosixPath(member.name)
-                    if ('ensurepip' in path.parts or path.name == 'python-config.py'
-                            or (any(part in {'bin', 'sbin'} for part in path.parts)
-                                and (path.name in {'go', 'gcc', 'g++', 'cc', 'make'}
-                                     or re.fullmatch(r'pip(?:[0-9.]+)?|python(?:[0-9.]+)?-config|(?:apt|dpkg)(?:-.*)?', path.name)))):
+                    if forbidden_tool(path):
                         raise RuntimeError(f'build tool in runtime: {path}')
         finally:
             process.stdout.close()
@@ -106,18 +138,7 @@ def check(args):
             return
         docker('start', container)
         port = docker('port', container, '8080/tcp')
-        deadline = time.monotonic() + 20
-        while True:
-            try:
-                request = signed_request(port, args.plugin_id, secret)
-                with urllib.request.urlopen(request, timeout=1) as response:
-                    discovery = json.load(response)
-                break
-            except ValueError as error:
-                raise RuntimeError(f'invalid discovery JSON: {container_logs(container)}') from error
-            except (OSError, urllib.error.URLError):
-                if time.monotonic() >= deadline or docker('inspect', '--format', '{{.State.Running}}', container) != 'true':
-                    raise RuntimeError(f'plugin did not serve discovery: {container_logs(container)}')
+        discovery = wait_for_discovery(port, args.plugin_id, secret, container)
         manifest = ROOT / 'plugins' / args.plugin / 'quivr-plugin.yaml'
         digest = 'sha256:' + hashlib.sha256(manifest.read_bytes()).hexdigest()
         if discovery['manifest_digest'] != digest:
