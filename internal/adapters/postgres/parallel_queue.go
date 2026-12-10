@@ -216,15 +216,12 @@ func reconcileParallelQueueRecords(ctx context.Context, tx pgx.Tx, dirty []paral
 	// Aggregate stripes are held before this batch takes queue_enrichment or
 	// corpus observation locks. Every subsequent statement has a fresh READ
 	// COMMITTED snapshot after any producer waiting on canonical state commits.
-	canonical := &pgx.Batch{}
-	queueRecordCanonicalObservations(canonical, orgs, records, true)
-	if err := tx.SendBatch(ctx, canonical).Close(); err != nil {
-		return err
-	}
-
-	backlog := &pgx.Batch{}
-	backlog.Queue(forceParallelQueueSQL(queueRecordObservationSQL[2]), orgs, records)
-	if err := tx.SendBatch(ctx, backlog).Close(); err != nil {
+	// Canonical observations and backlog reconciliation share one round trip
+	// while remaining separate statements in exact order.
+	observations := &pgx.Batch{}
+	queueRecordCanonicalObservations(observations, orgs, records, true)
+	observations.Queue(forceParallelQueueSQL(queueRecordObservationSQL[2]), orgs, records)
+	if err := tx.SendBatch(ctx, observations).Close(); err != nil {
 		return err
 	}
 
@@ -265,39 +262,29 @@ func reconcileParallelQueueRecords(ctx context.Context, tx pgx.Tx, dirty []paral
 	return tx.SendBatch(ctx, derived).Close()
 }
 
+// lockParallelQueueAggregates seeds and locks every touched aggregate stripe in
+// one pipelined pgx.Batch round trip. Statements stay separate so each
+// SELECT ... FOR UPDATE gets a fresh READ COMMITTED snapshot after its
+// preceding INSERT ... ON CONFLICT DO NOTHING, preserving the canonical lock
+// order: queue_backlog_totals (stripe, queue) before queue_metric_totals
+// (source, stripe).
 func lockParallelQueueAggregates(ctx context.Context, tx pgx.Tx, organizations []string) error {
-	if _, err := tx.Exec(ctx, `INSERT INTO queue_backlog_totals(stripe,queue)
+	batch := &pgx.Batch{}
+	batch.Queue(`INSERT INTO queue_backlog_totals(stripe,queue)
  SELECT DISTINCT (hashtextextended(o,0)&63)::integer,q
  FROM unnest($1::text[]) orgs(o) CROSS JOIN (VALUES('live'),('bulk')) queues(q)
- ORDER BY 1,2 ON CONFLICT DO NOTHING`, organizations); err != nil {
-		return err
-	}
-	rows, err := tx.Query(ctx, `SELECT stripe,queue FROM queue_backlog_totals
+ ORDER BY 1,2 ON CONFLICT DO NOTHING`, organizations)
+	batch.Queue(`SELECT stripe,queue FROM queue_backlog_totals
  WHERE stripe IN (SELECT DISTINCT (hashtextextended(o,0)&63)::integer FROM unnest($1::text[]) orgs(o))
  ORDER BY stripe,queue FOR UPDATE`, organizations)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `INSERT INTO queue_metric_totals(source,stripe)
+	batch.Queue(`INSERT INTO queue_metric_totals(source,stripe)
  SELECT source,(hashtextextended(o,0)&63)::integer
  FROM unnest($1::text[]) orgs(o) CROSS JOIN unnest($2::text[]) sources(source)
- ORDER BY source,2 ON CONFLICT DO NOTHING`, organizations, queueMetricSources); err != nil {
-		return err
-	}
-	rows, err = tx.Query(ctx, `SELECT source,stripe FROM queue_metric_totals
+ ORDER BY source,2 ON CONFLICT DO NOTHING`, organizations, queueMetricSources)
+	batch.Queue(`SELECT source,stripe FROM queue_metric_totals
  WHERE stripe IN (SELECT DISTINCT (hashtextextended(o,0)&63)::integer FROM unnest($1::text[]) orgs(o))
  ORDER BY source,stripe FOR UPDATE`, organizations)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-	}
-	return rows.Err()
+	return tx.SendBatch(ctx, batch).Close()
 }
 
 // Only pending receipts/intents can enter the metric, and prior memberships
