@@ -1,4 +1,4 @@
-import { request } from "./search";
+import { request } from "./search.ts";
 import type { Exclusion } from "./corpora";
 import type { SearchResponse } from "../types";
 
@@ -71,11 +71,18 @@ export function searchImages(
   );
 }
 
+const scoreFormat = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 2 });
+const imageDateFormat = new Intl.DateTimeFormat("fr-FR", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+
 /** Format a similarity score cleanly for card badges. */
 export function formatScore(score?: number): string {
   if (typeof score !== "number" || !Number.isFinite(score)) return "";
   if (score >= 0 && score <= 1) return `${Math.round(score * 100)} %`;
-  return score.toLocaleString("fr-FR", { maximumFractionDigits: 2 });
+  return scoreFormat.format(score);
 }
 
 /** Format the subtle search timing pill: e.g. "42 ms · Texte → Image". */
@@ -94,9 +101,5 @@ export function formatImageDate(iso: string | null | undefined): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
-  return new Date(ts).toLocaleDateString("fr-FR", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
+  return imageDateFormat.format(ts);
 }

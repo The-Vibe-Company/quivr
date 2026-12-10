@@ -4,7 +4,7 @@
 // each one it caught: exact for the articles the feed read, to the hour for
 // older ones) and from the date the facade noted when it created the alert.
 import type { FeedItem } from "./feed";
-import { daily } from "./moments";
+import { dayOf } from "./moments.ts";
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -81,62 +81,95 @@ export function alertStats({
   /** Matches counted by the facade. */
   total: number;
 }): AlertStats {
-  const times = caught.map((i) => Date.parse(arrivedAt(i))).filter((t) => !Number.isNaN(t));
   const created = createdAt ? Date.parse(createdAt) : NaN;
   const dated = !Number.isNaN(created);
   // An alert older than the dates noted is measured over the index's window.
   const since = dated ? created : oldest;
   const age = since === null ? 0 : Math.max(0, now - since);
-  const between = (from: number, to: number) => times.filter((t) => t > from && t <= to).length;
-
-  const week = between(now - 7 * DAY, now);
   const feedSince = oldest;
+  const weekFrom = now - 7 * DAY;
+  const beforeFrom = now - 14 * DAY;
+
+  // The buckets are known before the items are read, so one pass can fill
+  // them, the week and growth windows, the share and the sources together.
+  let mode: AlertStats["mode"] = "days";
+  let top = 0;
+  let n = 0;
+  let days: { day: string; count: number }[] | null = null;
+  let dayIndex: Map<string, number> | null = null;
+  if (since === null || age < 2 * DAY) {
+    mode = "hours";
+    top = new Date(now).setMinutes(0, 0, 0);
+  } else {
+    n = Math.min(30, Math.max(7, Math.ceil(age / DAY) + 1));
+    // Six more days before the first bar, for its moving average.
+    const count = n + 6;
+    days = Array.from({ length: count }, (_, i) => {
+      const start = new Date(now);
+      start.setHours(0, 0, 0, 0);
+      start.setDate(start.getDate() - (count - 1 - i));
+      return { day: dayOf(start.getTime()), count: 0 };
+    });
+    dayIndex = new Map(days.map((d, i) => [d.day, i]));
+  }
+
+  const hourBars = mode === "hours" ? new Array<number>(24).fill(0) : null;
+  const hours = new Array<number>(24).fill(0);
+  const bySource = new Map<string, number>();
+  let times = 0;
+  let week = 0;
+  let before = 0;
+  let within = 0;
+  for (const item of caught) {
+    bySource.set(item.namespace, (bySource.get(item.namespace) || 0) + 1);
+    const t = Date.parse(arrivedAt(item));
+    if (Number.isNaN(t)) continue;
+    times += 1;
+    if (t > weekFrom && t <= now) week += 1;
+    if (t > beforeFrom && t <= weekFrom) before += 1;
+    if (since !== null && t > since - 1 && t <= now) within += 1;
+    hours[new Date(t).getHours()] += 1;
+    if (hourBars) {
+      // Same bounds as `start - 1 < t <= start + HOUR - 1`, in one step.
+      const slot = 22 - Math.floor((top - t - 1) / HOUR);
+      if (slot >= 0 && slot < 24) hourBars[slot] += 1;
+    } else if (days && dayIndex) {
+      const i = dayIndex.get(dayOf(t));
+      if (i !== undefined) days[i].count += 1;
+    }
+  }
+
   const growth = since !== null && age >= 14 * DAY && feedSince !== null && feedSince <= now - 14 * DAY
-    ? (() => {
-        const before = between(now - 14 * DAY, now - 7 * DAY);
-        return { week, before, change: before ? Math.round(((week - before) / before) * 100) : null };
-      })()
+    ? { week, before, change: before ? Math.round(((week - before) / before) * 100) : null }
     : null;
 
   // Since its creation every Match counts; otherwise only what the index dates.
-  const count = dated ? total : times.length;
+  const count = dated ? total : times;
   const perDay = count && since !== null ? count / Math.max(age / DAY, 1 / 24) : null;
-  const share = since !== null && arrivedSince ? Math.min(1, between(since - 1, now) / arrivedSince) : null;
+  const share = since !== null && arrivedSince ? Math.min(1, within / arrivedSince) : null;
 
-  let mode: AlertStats["mode"] = "days";
   let bars: Bar[];
   let average: number[] | null = null;
-  if (since === null || age < 2 * DAY) {
-    mode = "hours";
-    const top = new Date(now).setMinutes(0, 0, 0);
+  if (hourBars) {
     bars = Array.from({ length: 24 }, (_, i) => {
       const start = top - (23 - i) * HOUR;
       return {
         key: String(start),
         label: `${new Date(start).getHours()} h`,
-        count: between(start - 1, start + HOUR - 1),
+        count: hourBars[i],
         recent: true,
       };
     });
   } else {
-    const n = Math.min(30, Math.max(7, Math.ceil(age / DAY) + 1));
-    const iso = times.map((t) => new Date(t).toISOString());
-    // Six more days before the first bar, for its moving average.
-    const days = daily(iso, now, n + 6);
-    bars = days.slice(6).map((d, i) => ({
+    bars = days!.slice(6).map((d, i) => ({
       key: d.day,
       label: dayMonth.format(new Date(`${d.day}T12:00:00`)),
       count: d.count,
       recent: i >= n - 7,
     }));
     if (n >= 14)
-      average = bars.map((_, i) => days.slice(i, i + 7).reduce((sum, d) => sum + d.count, 0) / 7);
+      average = bars.map((_, i) => days!.slice(i, i + 7).reduce((sum, d) => sum + d.count, 0) / 7);
   }
-
-  const bySource = new Map<string, number>();
-  for (const item of caught) bySource.set(item.namespace, (bySource.get(item.namespace) || 0) + 1);
-  const hours = new Array<number>(24).fill(0);
-  for (const t of times) hours[new Date(t).getHours()] += 1;
 
   return {
     since,
