@@ -432,7 +432,8 @@ class Results:
             keep = set()
             if len(selected) == 1:
                 for items in grouped.values():
-                    nan = {index for values, index in items if any(math.isnan(value) for value in values)}
+                    nan = {index for values, index in items
+                           if any(isinstance(value, float) and math.isnan(value) for value in values)}
                     keep.update(nan)
                     finite = [(values, index) for values, index in items if index not in nan]
                     if finite:
@@ -440,7 +441,8 @@ class Results:
                         keep.update(index for values, index in finite if values[0] == best)
             elif len(selected) == 2:
                 for items in grouped.values():
-                    nan = {index for values, index in items if any(math.isnan(value) for value in values)}
+                    nan = {index for values, index in items
+                           if any(isinstance(value, float) and math.isnan(value) for value in values)}
                     keep.update(nan)
                     finite = [(values, index) for values, index in items if index not in nan]
                     order = sorted(range(len(finite)), key=lambda i: (-finite[i][0][0], -finite[i][0][1]))
