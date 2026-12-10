@@ -15,23 +15,30 @@ mkdir -p "$work" internal/transport/generated client
 exec 9>"$work/.lock"
 python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 
-prepare_venv() {
-  local requirements="$checks/requirements-lock.txt" stamp="$work/venv/.requirements-stamp" expected
-  expected=$(python3 -c '
+requirements="$checks/requirements-lock.txt"
+# The local harness owns $work/venv. Install checks into a separate, stable
+# path because the venv's entry points embed its install directory.
+venv_key=$(python3 -c '
 import hashlib, os, sys
 with open(sys.argv[1], "rb") as lock:
-    print(hashlib.file_digest(lock, "sha256").hexdigest())
-print(os.path.realpath(sys.executable), sys.version)
+    digest = hashlib.file_digest(lock, "sha256")
+digest.update(os.fsencode(os.path.realpath(sys.executable)) + b"\0" + sys.version.encode())
+print(digest.hexdigest())
 ' "$requirements")
-  if [[ -x "$work/venv/bin/python" && -x "$work/venv/bin/pip" &&
-        -f "$stamp" && $(cat "$stamp") == "$expected" ]]; then
+venv="$work/check-venvs/$venv_key"
+
+prepare_venv() {
+  local stamp="$venv/.requirements-stamp"
+  if [[ -x "$venv/bin/python" && -x "$venv/bin/pip" &&
+        -f "$stamp" && $(cat "$stamp") == "$venv_key" ]]; then
     return
   fi
-  rm -rf "$work/venv"
-  python3 -m venv "$work/venv"
-  python3 scripts/ci_fetch.py -- "$work/venv/bin/pip" install -q --disable-pip-version-check \
+  rm -rf "$venv"
+  python3 -m venv "$venv"
+  python3 scripts/ci_fetch.py -- "$venv/bin/pip" install -q --disable-pip-version-check \
     --require-hashes -r "$requirements"
-  printf '%s\n' "$expected" > "$stamp"
+  printf '%s\n' "$venv_key" > "$stamp.tmp"
+  mv "$stamp.tmp" "$stamp"
 }
 
 plugin_api() {
@@ -41,8 +48,8 @@ plugin_api() {
 
 generate_bindings() {
   prepare_venv
-  "$work/venv/bin/python" contracts/http/v0/client_schema.py > "$work/transport-openapi.yaml"
-  "$work/venv/bin/python" contracts/http/v0/client_schema.py --opaque-plugin-responses > "$work/client-openapi.yaml"
+  "$venv/bin/python" contracts/http/v0/client_schema.py > "$work/transport-openapi.yaml"
+  "$venv/bin/python" contracts/http/v0/client_schema.py --opaque-plugin-responses > "$work/client-openapi.yaml"
   if [[ ! -x "$generator" ||
         $("$generator" -version 2>/dev/null) != "$generator_package"$'\n'"$generator_version" ]]; then
     GOBIN="$work/bin" python3 scripts/ci_fetch.py -- "$GO" install "$generator_package@$generator_version"
@@ -68,8 +75,8 @@ check_contracts() {
   cmp "$work/client.gen.go" client/client.gen.go
   # The generated reference pages (THE-707) come from the same contract; see cmd/quivr-reference.
   GOPROXY=off "$GO" run ./cmd/quivr-reference -check
-  "$work/venv/bin/python" "$checks/validate.py"
-  "$work/venv/bin/python" contracts/plugins/v0/checks/validate.py
+  "$venv/bin/python" "$checks/validate.py"
+  "$venv/bin/python" contracts/plugins/v0/checks/validate.py
   node "$checks/webhook.cjs"
 }
 
@@ -99,7 +106,7 @@ generate_sdk() {
 }
 
 roundtrip_python() {
-  PYTHONPATH="$work/python" "$work/venv/bin/python" "$checks/roundtrip.py"
+  PYTHONPATH="$work/python" "$venv/bin/python" "$checks/roundtrip.py"
 }
 
 roundtrip_typescript() {
