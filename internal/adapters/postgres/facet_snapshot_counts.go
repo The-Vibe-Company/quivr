@@ -1,7 +1,9 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -12,6 +14,140 @@ import (
 )
 
 var snapshotModalities = [...]string{"", content.ModalityText, content.ModalityImage, content.ModalityAudio, content.ModalityVideo}
+
+// snapshotSlice is a half-open range [lower, upper) over records.id COLLATE "C".
+// An omitted lower bound means (-inf, upper); an omitted upper bound means [lower, +inf).
+type snapshotSlice struct {
+	lower    string
+	upper    string
+	hasLower bool
+	hasUpper bool
+}
+
+func facetSnapshotSliceCount(estimatedRecords int64) int {
+	if estimatedRecords <= facetSnapshotSliceThreshold {
+		return 1
+	}
+	slices := facetSnapshotMinSlices
+	for slices < facetSnapshotMaxSlices && int64(slices)*facetSnapshotSliceTarget < estimatedRecords {
+		slices <<= 1
+	}
+	return slices
+}
+
+// facetSnapshotSlices partitions the entire records.id COLLATE "C" keyspace
+// into disjoint half-open ranges aligned on uniform 3-hex-digit record_
+// prefixes. Slice 0 is unbounded below (-inf, b_1) and the final slice is
+// unbounded above [b_{n-1}, +inf), so records with arbitrary or non-hex IDs
+// are never missed and never double-counted.
+func facetSnapshotSlices(count int) []snapshotSlice {
+	if count <= 1 {
+		return []snapshotSlice{{}}
+	}
+	n := 2
+	for n < count && n < facetSnapshotHexSpan {
+		n <<= 1
+	}
+	step := facetSnapshotHexSpan / n
+	out := make([]snapshotSlice, n)
+	for i := range n {
+		if i > 0 {
+			out[i].lower = fmt.Sprintf("%s%03x", recordIDPrefix, i*step)
+			out[i].hasLower = true
+		}
+		if i+1 < n {
+			out[i].upper = fmt.Sprintf("%s%03x", recordIDPrefix, (i+1)*step)
+			out[i].hasUpper = true
+		}
+	}
+	return out
+}
+
+type facetSnapshotAccumulator struct {
+	fields []content.FacetField
+	counts [len(snapshotModalities)]int64
+	// buckets[fieldIdx][rawJSONValue][modeIdx] holds exact accumulated counts.
+	buckets []map[string][len(snapshotModalities)]int64
+}
+
+func newFacetSnapshotAccumulator(fields []content.FacetField) *facetSnapshotAccumulator {
+	buckets := make([]map[string][len(snapshotModalities)]int64, len(fields))
+	for i := range buckets {
+		buckets[i] = make(map[string][len(snapshotModalities)]int64)
+	}
+	return &facetSnapshotAccumulator{
+		fields:  fields,
+		buckets: buckets,
+	}
+}
+
+func (a *facetSnapshotAccumulator) addMembership(mask int, count int64) {
+	if count == 0 {
+		return
+	}
+	for mode := 1; mode < len(snapshotModalities); mode++ {
+		if mask&(1<<(mode-1)) != 0 {
+			a.counts[mode] += count
+		}
+	}
+}
+
+func (a *facetSnapshotAccumulator) addValue(mask, field int, value []byte, count int64) {
+	if count == 0 || field < 0 || field >= len(a.buckets) {
+		return
+	}
+	m := a.buckets[field]
+	entry := m[string(value)]
+	entry[0] += count
+	for mode := 1; mode < len(snapshotModalities); mode++ {
+		if mask&(1<<(mode-1)) != 0 {
+			entry[mode] += count
+		}
+	}
+	m[string(value)] = entry
+}
+
+func (a *facetSnapshotAccumulator) build() facetSnapshot {
+	var modeBuckets [len(snapshotModalities)][][]rawBucket
+	for mode := range modeBuckets {
+		modeBuckets[mode] = make([][]rawBucket, len(a.fields))
+		for i, f := range a.fields {
+			values := make([]rawBucket, 0, len(a.buckets[i]))
+			for val, counts := range a.buckets[i] {
+				if counts[mode] > 0 {
+					values = append(values, rawBucket{Value: json.RawMessage(val), Count: counts[mode]})
+				}
+			}
+			sort.Slice(values, func(x, y int) bool {
+				if values[x].Count != values[y].Count {
+					return values[x].Count > values[y].Count
+				}
+				return bytes.Compare(values[x].Value, values[y].Value) < 0
+			})
+			limit := max(f.Limit, 0)
+			if len(values) > limit {
+				values = values[:limit]
+			}
+			if f.Type == "datetime" {
+				sort.Slice(values, func(x, y int) bool {
+					return bytes.Compare(values[x].Value, values[y].Value) < 0
+				})
+			}
+			modeBuckets[mode][i] = values
+		}
+	}
+	snap := facetSnapshot{
+		Fields:     snapshotFields(a.fields, modeBuckets[0]),
+		Modalities: make(map[string]snapshotModality, len(snapshotModalities)-1),
+	}
+	for i, mode := range snapshotModalities[1:] {
+		snap.Modalities[mode] = snapshotModality{
+			Count:  a.counts[i+1],
+			Fields: snapshotFields(a.fields, modeBuckets[i+1]),
+		}
+	}
+	return snap
+}
 
 // The route fence, membership and counts share one statement snapshot. In
 // particular, publication cannot land between the unfiltered and modal counts.
@@ -62,13 +198,42 @@ func (s RecordStore) buildFacetSnapshot(ctx context.Context, tx pgx.Tx, org stri
 	return snap, nil
 }
 
+func (s RecordStore) scanFacetSnapshotSlice(ctx context.Context, tx pgx.Tx, org string, q content.FacetQuery, slice snapshotSlice, acc *facetSnapshotAccumulator) error {
+	sql, args := facetSnapshotCountsSQLForSlice(ctx, org, q, &slice)
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		return err
+	}
+	var routeOK bool
+	var mask, field int
+	var value []byte
+	var count int64
+	_, err = pgx.ForEachRow(rows, []any{&routeOK, &mask, &field, &value, &count}, func() error {
+		if !routeOK {
+			return errSnapshotRouteChanged
+		}
+		if field < 0 {
+			acc.addMembership(mask, count)
+		} else {
+			acc.addValue(mask, field, value, count)
+		}
+		return nil
+	})
+	return err
+}
+
 func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuery) (string, []any) {
+	return facetSnapshotCountsSQLForSlice(ctx, org, q, nil)
+}
+
+func facetSnapshotCountsSQLForSlice(ctx context.Context, org string, q content.FacetQuery, slice *snapshotSlice) (string, []any) {
 	route := q.Records.FilterRoutes[0]
 	args := []any{org, route.CorpusID, route.GenerationID}
 	bind := func(value any) string {
 		args = append(args, value)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	sliced := slice != nil
 	fieldNames := make([]string, len(q.Fields))
 	limits := make([]int, len(q.Fields))
 	dates := make([]bool, len(q.Fields))
@@ -104,13 +269,22 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
 	// Filter the generation and the corpus before aggregating one mask per
 	// Version. Only the NULL branch opens the legacy segment index.
 	acl := visibilityPredicate(ctx, &args, "records")
+	var sliceCond strings.Builder
+	if sliced {
+		if slice.hasLower {
+			sliceCond.WriteString(` AND records.id COLLATE "C">=` + bind(slice.lower))
+		}
+		if slice.hasUpper {
+			sliceCond.WriteString(` AND records.id COLLATE "C"<` + bind(slice.upper))
+		}
+	}
 	sql := `/* facet snapshot */ WITH route AS MATERIALIZED (
  SELECT COALESCE(` + routedGenerationSQL("$1", "$2") + `=$3,false) AS ok
  ), eligible AS MATERIALIZED (
  SELECT records.current_version_id AS version_id,CASE WHEN conflict.version_id IS NULL THEN records.current_modality_mask END AS current_modality_mask FROM records
  LEFT JOIN record_modality_conflicts conflict ON (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id)
  JOIN record_versions v ON (v.organization,v.id)=(records.organization,records.current_version_id)
- WHERE (records.organization,records.corpus_id)=($1,$2) AND (SELECT ok FROM route)
+ WHERE records.organization=$1 AND records.corpus_id=$2` + sliceCond.String() + ` AND (SELECT ok FROM route)
  AND NOT COALESCE((SELECT c.archived FROM corpora c WHERE (c.organization,c.id)=($1,$2)),false)
  AND ` + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.") + acl + `
  ), covered AS (
@@ -122,11 +296,21 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
  GROUP BY pc.version_id
  ), members AS MATERIALIZED (
  SELECT e.version_id,COALESCE(c.mask,0) AS mask FROM eligible e LEFT JOIN covered c USING (version_id)
- ), modes(mode,bit) AS (VALUES (0,0),(1,1),(2,2),(3,4),(4,8)),
+ )`
+	if !sliced {
+		sql += `, modes(mode,bit) AS (VALUES (0,0),(1,1),(2,2),(3,4),(4,8))`
+	}
+	sql += `,
  membership AS (
  SELECT mask,count(*) AS documents FROM members GROUP BY mask
  )`
 	if len(q.Fields) == 0 {
+		if sliced {
+			return sql + `
+ SELECT ok,0,-1,NULL::jsonb,0::bigint FROM route
+ UNION ALL
+ SELECT true,mask,-1,NULL::jsonb,documents::bigint FROM membership`, args
+		}
 		sql += `, buckets AS (
  SELECT NULL::integer AS mode,NULL::integer AS idx,NULL::jsonb AS value,NULL::bigint AS count
  WHERE false
@@ -142,10 +326,19 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
  SELECT ready, CASE WHEN ready OR retired THEN false ELSE ` + filterIndexesValidSQL + `
  AND NOT EXISTS(SELECT FROM projection_metadata WHERE organization=$1 AND generation_id=$3 AND NOT filter_indexed) END AS legacy
  FROM status
- ), specification AS (
+ ), specification AS (`
+		if sliced {
+			sql += `
+ SELECT (f.ordinal-1)::integer AS idx,f.field,f.is_date,f.legacy
+ FROM unnest(` + bind(fieldNames) + `::text[],` + bind(dates) + `::boolean[],` + bind(legacyFields) + `::boolean[])
+ WITH ORDINALITY AS f(field,is_date,legacy,ordinal)`
+		} else {
+			sql += `
  SELECT (f.ordinal-1)::integer AS idx,f.field,f.is_date,f.lim,f.legacy
  FROM unnest(` + bind(fieldNames) + `::text[],` + bind(dates) + `::boolean[],` + bind(limits) + `::integer[],` + bind(legacyFields) + `::boolean[])
- WITH ORDINALITY AS f(field,is_date,lim,legacy,ordinal)
+ WITH ORDINALITY AS f(field,is_date,lim,legacy,ordinal)`
+		}
+		sql += `
  ), compact_counts AS (
  SELECT spec.idx,m.mask,p.scope_id,p.field_id,p.val_id,count(*) AS documents
  FROM facet_scopes s JOIN facet_versions v USING (scope_id)
@@ -181,7 +374,21 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
    ELSE to_jsonb(to_char(date '0001-01-01'+day::integer,'YYYY-MM-DD"T"HH24:MI:SS"Z"')) END,documents
  FROM legacy_counts
  UNION ALL ` + strings.Join(arms, " UNION ALL ") + `
- ), totals AS (
+ )`
+		if sliced {
+			return sql + `, slice_totals AS (
+ SELECT mask,idx,value,sum(documents)::bigint AS count
+ FROM values_by_mask
+ WHERE value IS NOT NULL
+ GROUP BY mask,idx,value
+ )
+ SELECT ok,0,-1,NULL::jsonb,0::bigint FROM route
+ UNION ALL
+ SELECT true,mask,-1,NULL::jsonb,documents::bigint FROM membership
+ UNION ALL
+ SELECT true,mask,idx,value,count FROM slice_totals`, args
+		}
+		sql += `, totals AS (
  SELECT mode,idx,value,sum(documents)::bigint AS count
  FROM values_by_mask v JOIN modes ON bit=0 OR (mask & bit)<>0
  WHERE value IS NOT NULL GROUP BY mode,idx,value

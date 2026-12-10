@@ -10,10 +10,12 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
@@ -53,14 +55,26 @@ const (
 	// connection per Corpus being read.
 	facetSnapshotMinAge = time.Minute
 	facetSnapshotCost   = 10
-	// A refresh holds its lease while running; on failure it shrinks the lease
-	// to a short back-off so transient failures recover promptly.
-	// A snapshot counts all modalities in one statement. Bound its MVCC
-	// snapshot lifetime independently of the request-path sample timeout.
-	facetSnapshotDeadline    = 2 * time.Minute
-	facetSnapshotLease       = facetSnapshotDeadline + time.Minute
-	facetSnapshotFailBackoff = 30 * time.Second
-	facetSnapshotWorkMem     = "64MB"
+	// A refresh holds its lease while running; on failure it backs off
+	// exponentially (30s -> 1m -> 2m -> 5m -> 15m cap) so persistent failures
+	// stop hammering PostgreSQL while transient failures still recover promptly.
+	// Small corpora count all modalities in one statement under
+	// facetSnapshotDeadline; large corpora partition across records.id COLLATE
+	// "C" slices in short-lived READ COMMITTED transactions so MVCC horizons
+	// stay short and each slice fits in work_mem without hitting statement_timeout.
+	facetSnapshotDeadline           = 2 * time.Minute
+	facetSnapshotLease              = facetSnapshotDeadline + time.Minute
+	facetSnapshotFailBackoff        = 30 * time.Second
+	facetSnapshotWorkMem            = "64MB"
+	facetSnapshotSliceThreshold     = 200_000
+	facetSnapshotSliceTarget        = 200_000
+	facetSnapshotMinSlices          = 4
+	facetSnapshotMaxSlices          = 4096
+	facetSnapshotHexSpan            = 1 << 12 // 4096 = 0x1000
+	facetSnapshotSliceDeadline      = 30 * time.Second
+	facetSnapshotTotalBudget        = 30 * time.Minute
+	facetSnapshotLeaseRenewInterval = facetSnapshotLease / 3
+	facetSnapshotBackoffCacheLimit  = 4096
 	// Record IDs are this prefix and a SHA-256 in hex: a range of IDs is a
 	// uniform sample, read from the catalog index.
 	recordIDPrefix = "record_"
@@ -68,7 +82,71 @@ const (
 	queryCanceled = "57014"
 )
 
-var errSnapshotRouteChanged = errors.New("facet snapshot generation changed during refresh")
+var (
+	errSnapshotRouteChanged = errors.New("facet snapshot generation changed during refresh")
+	errSnapshotLeaseLost    = errors.New("facet snapshot lease lost during refresh")
+)
+
+var facetSnapshotFailBackoffs = [...]time.Duration{
+	facetSnapshotFailBackoff,
+	1 * time.Minute,
+	2 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+}
+
+func facetSnapshotBackoffDuration(failures int) time.Duration {
+	if failures <= 1 {
+		return facetSnapshotFailBackoffs[0]
+	}
+	return facetSnapshotFailBackoffs[min(failures-1, len(facetSnapshotFailBackoffs)-1)]
+}
+
+type snapshotBackoffKey struct {
+	pool     *pgxpool.Pool
+	org      string
+	corpusID string
+}
+
+type snapshotBackoffEntry struct {
+	generation string
+	failures   int
+}
+
+type snapshotBackoffTracker struct {
+	mu      sync.Mutex
+	entries map[snapshotBackoffKey]snapshotBackoffEntry
+}
+
+var facetSnapshotBackoffs = &snapshotBackoffTracker{
+	entries: make(map[snapshotBackoffKey]snapshotBackoffEntry),
+}
+
+func (t *snapshotBackoffTracker) recordFailure(pool *pgxpool.Pool, org, corpusID, generation string) time.Duration {
+	key := snapshotBackoffKey{pool: pool, org: org, corpusID: corpusID}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.entries == nil {
+		t.entries = make(map[snapshotBackoffKey]snapshotBackoffEntry)
+	}
+	if _, exists := t.entries[key]; !exists && len(t.entries) >= facetSnapshotBackoffCacheLimit {
+		clear(t.entries)
+	}
+	entry := t.entries[key]
+	if entry.generation != generation {
+		entry = snapshotBackoffEntry{generation: generation}
+	}
+	entry.failures++
+	t.entries[key] = entry
+	return facetSnapshotBackoffDuration(entry.failures)
+}
+
+func (t *snapshotBackoffTracker) reset(pool *pgxpool.Pool, org, corpusID string) {
+	key := snapshotBackoffKey{pool: pool, org: org, corpusID: corpusID}
+	t.mu.Lock()
+	delete(t.entries, key)
+	t.mu.Unlock()
+}
 
 var _ content.FastFacetReader = RecordStore{}
 
@@ -562,7 +640,7 @@ func (s RecordStore) refreshLater(ctx context.Context, org string, targets []sna
 	default:
 		return
 	}
-	work, cancel := lifecycle.CleanupContext(ctx, time.Duration(len(targets))*facetSnapshotDeadline)
+	work, cancel := lifecycle.CleanupContext(ctx, time.Duration(len(targets))*facetSnapshotTotalBudget)
 	go func() {
 		defer func() { <-facetRefreshes }()
 		defer cancel()
@@ -572,6 +650,80 @@ func (s RecordStore) refreshLater(ctx context.Context, org string, targets []sna
 			}
 		}
 	}()
+}
+
+// facetSnapshotEstimateSQL estimates one Corpus's catalog record count in one
+// round trip: O(1) from striped corpus_record_totals when bootstrapped, or a
+// bounded 1/1024 prefix probe on records_catalog_order otherwise.
+const facetSnapshotEstimateSQL = `SELECT CASE WHEN status.ready THEN (
+ SELECT GREATEST(coalesce(sum(t.catalog),0)::bigint,0)
+ FROM corpus_record_totals t
+ WHERE t.organization=$1 AND t.corpus_id=$2
+) ELSE (
+ SELECT count(*)::bigint * 1024
+ FROM records
+ WHERE organization=$1 AND corpus_id=$2 AND id COLLATE "C">=$3 AND id COLLATE "C"<$4
+) END
+FROM (SELECT coalesce(b.complete,false) AS ready
+ FROM (SELECT $1::text AS organization, $2::text AS corpus_id) req
+ LEFT JOIN corpus_record_bootstrap b ON (b.organization,b.corpus_id)=(req.organization,req.corpus_id)
+ OFFSET 0) status`
+
+func (s RecordStore) estimateFacetSnapshotRecords(ctx context.Context, org, corpusID string) (int64, error) {
+	var total int64
+	err := s.Pool.QueryRow(ctx, facetSnapshotEstimateSQL, org, corpusID, recordIDPrefix, recordIDPrefix+"004").Scan(&total)
+	return total, err
+}
+
+func (s RecordStore) renewFacetSnapshotLease(ctx context.Context, org, corpusID string, leaseUntil time.Time) (time.Time, error) {
+	var renewed time.Time
+	err := s.Pool.QueryRow(ctx, `UPDATE facet_snapshots
+ SET refreshing_until=now()+$3::float8*interval '1 second'
+ WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$4
+ RETURNING refreshing_until`,
+		org, corpusID, facetSnapshotLease.Seconds(), leaseUntil).Scan(&renewed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, errSnapshotLeaseLost
+	}
+	return renewed, err
+}
+
+func (s RecordStore) buildFacetSnapshotSliced(ctx context.Context, org string, q content.FacetQuery, sliceCount int, leaseUntil time.Time) (facetSnapshot, time.Time, error) {
+	slices := facetSnapshotSlices(sliceCount)
+	acc := newFacetSnapshotAccumulator(q.Fields)
+	corpusID := q.Records.FilterRoutes[0].CorpusID
+	lastRenewed := time.Now()
+
+	for i := range slices {
+		if err := ctx.Err(); err != nil {
+			return facetSnapshot{}, leaseUntil, err
+		}
+		if i > 0 && time.Since(lastRenewed) >= facetSnapshotLeaseRenewInterval {
+			renewed, err := s.renewFacetSnapshotLease(ctx, org, corpusID, leaseUntil)
+			if err != nil {
+				return facetSnapshot{}, leaseUntil, err
+			}
+			leaseUntil = renewed
+			lastRenewed = time.Now()
+		}
+		sliceLimit := facetSnapshotSliceDeadline
+		if deadline, ok := ctx.Deadline(); ok {
+			if rem := time.Until(deadline); rem < sliceLimit {
+				sliceLimit = rem
+			}
+		}
+		if sliceLimit <= 0 {
+			return facetSnapshot{}, leaseUntil, context.DeadlineExceeded
+		}
+		slice := slices[i]
+		err := s.bounded(ctx, sliceLimit, sliceLimit, facetSnapshotWorkMem, pgx.ReadCommitted, func(tx pgx.Tx) error {
+			return s.scanFacetSnapshotSlice(ctx, tx, org, q, slice, acc)
+		})
+		if err != nil {
+			return facetSnapshot{}, leaseUntil, err
+		}
+	}
+	return acc.build(), leaseUntil, nil
 }
 
 // refreshFacetSnapshot takes the Corpus's refresh lease when its snapshot is
@@ -591,13 +743,21 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 	if err != nil {
 		return err
 	}
-	// Shrink only the lease this refresh claimed so a stale failed attempt
-	// whose lease already lapsed cannot shorten a newer refresh's lease.
-	shrinkLease := func() {
+	startMono := time.Now()
+	// Update only the lease this refresh owns so a stale failed attempt whose
+	// lease was already replaced cannot overwrite a newer refresh's lease.
+	backoffLease := func() {
+		backoff := facetSnapshotBackoffs.recordFailure(s.Pool, org, corpusID, generation)
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		_, _ = s.Pool.Exec(cleanup, `UPDATE facet_snapshots SET refreshing_until=LEAST(refreshing_until,now()+$3::float8*interval '1 second') WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$4`,
-			org, corpusID, facetSnapshotFailBackoff.Seconds(), leaseUntil)
+		_, _ = s.Pool.Exec(cleanup, `UPDATE facet_snapshots SET refreshing_until=now()+$3::float8*interval '1 second' WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$4`,
+			org, corpusID, backoff.Seconds(), leaseUntil)
+	}
+	clearLease := func() error {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_, err := s.Pool.Exec(cleanup, `UPDATE facet_snapshots SET refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$3`, org, corpusID, leaseUntil)
+		return err
 	}
 	fields := append([]content.FacetField(nil), declared...)
 	for i := range fields {
@@ -607,33 +767,57 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 		}
 	}
 	q := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{corpusID}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: corpusID, GenerationID: generation}}}, Fields: fields}
-	work, cancel := context.WithTimeout(ctx, facetSnapshotDeadline)
-	defer cancel()
-	var snap facetSnapshot
-	err = s.bounded(work, facetSnapshotDeadline, facetSnapshotDeadline, facetSnapshotWorkMem, pgx.ReadCommitted, func(tx pgx.Tx) error {
-		var err error
-		snap, err = s.buildFacetSnapshot(work, tx, org, q)
+	estimated, err := s.estimateFacetSnapshotRecords(ctx, org, corpusID)
+	if err != nil {
+		backoffLease()
 		return err
-	})
+	}
+	sliceCount := facetSnapshotSliceCount(estimated)
+	var snap facetSnapshot
+	if sliceCount <= 1 {
+		work, cancel := context.WithTimeout(ctx, facetSnapshotDeadline)
+		defer cancel()
+		err = s.bounded(work, facetSnapshotDeadline, facetSnapshotDeadline, facetSnapshotWorkMem, pgx.ReadCommitted, func(tx pgx.Tx) error {
+			var err error
+			snap, err = s.buildFacetSnapshot(work, tx, org, q)
+			return err
+		})
+	} else {
+		work, cancel := context.WithTimeout(ctx, facetSnapshotTotalBudget)
+		defer cancel()
+		snap, leaseUntil, err = s.buildFacetSnapshotSliced(work, org, q, sliceCount, leaseUntil)
+	}
 	if errors.Is(err, errSnapshotRouteChanged) {
-		_, err = s.Pool.Exec(ctx, `UPDATE facet_snapshots SET refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$3`, org, corpusID, leaseUntil)
+		facetSnapshotBackoffs.reset(s.Pool, org, corpusID)
+		return clearLease()
+	}
+	if errors.Is(err, errSnapshotLeaseLost) {
 		return err
 	}
 	if err != nil {
-		shrinkLease()
+		backoffLease()
 		return err
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {
-		shrinkLease()
+		backoffLease()
 		return err
 	}
-	_, err = s.Pool.Exec(ctx, `UPDATE facet_snapshots SET generation_id=$3,data=$4,taken_at=$5,duration_ms=$6,refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$7`,
-		org, corpusID, generation, data, started, time.Since(started).Milliseconds(), leaseUntil)
+	tag, err := s.Pool.Exec(ctx, `UPDATE facet_snapshots SET generation_id=$3,data=$4,taken_at=$5,duration_ms=$6,refreshing_until=NULL
+ WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$7
+ AND COALESCE(`+routedGenerationSQL("$1", "$2")+`=$3,false)`,
+		org, corpusID, generation, data, started, max(time.Since(startMono).Milliseconds(), 0), leaseUntil)
 	if err != nil {
-		shrinkLease()
+		backoffLease()
+		return err
 	}
-	return err
+	facetSnapshotBackoffs.reset(s.Pool, org, corpusID)
+	if tag.RowsAffected() == 0 {
+		// Either the route changed after the final slice or our lease was
+		// replaced. Clear refreshing_until only if we still own it.
+		_ = clearLease()
+	}
+	return nil
 }
 
 func snapshotFields(fields []content.FacetField, counted [][]rawBucket) map[string]snapshotField {
