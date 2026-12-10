@@ -85,7 +85,7 @@ func (t *hotHydrateScalePerfTracer) reset() {
 }
 
 func hotHydrateScalePerfPublishedRecord(
-	t *testing.T,
+	t testing.TB,
 	ctx context.Context,
 	service content.Service,
 	store MaterializationStore,

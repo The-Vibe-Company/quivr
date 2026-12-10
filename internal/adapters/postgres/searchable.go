@@ -806,7 +806,7 @@ func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.C
 			include[i] = c.IncludeLead
 			d := c.DisplayPayload
 			if hot {
-				missing[i] = (d == nil && c.Text != "") || (d != nil && (d.Compact || d.Region != nil) && len(d.CommonMetadata) == 0)
+				missing[i] = (d == nil && (c.Text != "" || pinnedImageCandidate(c))) || (d != nil && (d.Compact || d.Region != nil) && len(d.CommonMetadata) == 0)
 			} else {
 				missing[i] = d == nil || len(commonMetadataObject(d.CommonMetadata)) == 0 ||
 					(c.VersionID != "" && d.VersionID != "" && c.VersionID != d.VersionID)
@@ -1145,22 +1145,47 @@ func (s ProjectionStore) HydrateStreaming(ctx context.Context, scope corpus.Scop
 	if len(cs) == 0 {
 		return map[int]content.Located{}, nil
 	}
+	pinned := false
 	for _, c := range cs {
 		if c.DisplayPayload != nil || c.Text != "" {
 			return s.hydrateProjected(ctx, scope, cs, ready)
 		}
+		pinned = pinned || (pinnedImageCandidate(c) && !c.IncludeLead)
+	}
+	// A batch that canonical hydration would shard keeps its concurrent
+	// snapshot shards: one hot statement seeks every hit serially.
+	if pinned && s.canonicalShards(ctx, len(cs)) <= 1 {
+		return s.hydrateProjected(ctx, scope, cs, ready)
 	}
 	return s.hydrateCanonical(ctx, scope, cs, nil, ready)
 }
 
+// pinnedImageCandidate reports a ranked hit that carries its Version ID but
+// no projected copy: the shape of an image or visual-crop passage, whose
+// excerpt is empty and whose crop has no compact display payload. hotHydrate
+// serves it only when the fenced Segment is an image region on the hit's
+// image Part and its digest is the empty passage's; anything else falls back.
+// Without a projected copy the pin binds nothing, so, as in hydrateCanonical,
+// it never filters the canonical hit. A pinned candidate that asks for its
+// lead keeps the single canonical statement, which resolves that lead inline.
+func pinnedImageCandidate(c content.Candidate) bool {
+	return c.DisplayPayload == nil && c.Text == "" && c.VersionID != ""
+}
+
 func (s ProjectionStore) hydrateCanonical(ctx context.Context, scope corpus.Scope, cs []content.Candidate, hot []hotHit, ready func(map[int]content.Located)) (map[int]content.Located, error) {
-	db := database(ctx, s.Pool)
-	if s.Pool != nil && db == s.Pool {
-		if shards := hydrateShards(len(cs)-len(hot), s.Pool.Config().MaxConns); shards > 1 {
-			return s.hydrateSnapshotShards(ctx, scope, cs, hot, shards, ready)
-		}
+	if shards := s.canonicalShards(ctx, len(cs)-len(hot)); shards > 1 {
+		return s.hydrateSnapshotShards(ctx, scope, cs, hot, shards, ready)
 	}
-	return s.hydrateBatch(ctx, db, scope, cs, hot)
+	return s.hydrateBatch(ctx, database(ctx, s.Pool), scope, cs, hot)
+}
+
+// canonicalShards is the number of snapshot shards hydrateCanonical uses for
+// a batch of n canonical candidates: one inside a transaction.
+func (s ProjectionStore) canonicalShards(ctx context.Context, n int) int {
+	if s.Pool == nil || database(ctx, s.Pool) != s.Pool {
+		return 1
+	}
+	return hydrateShards(n, s.Pool.Config().MaxConns)
 }
 
 // The hot read shares the canonical routing, eligibility and ACL predicates.
@@ -1259,7 +1284,7 @@ func (s ProjectionStore) hydrateProjected(ctx context.Context, scope corpus.Scop
 	remap := func(in map[int]content.Located) map[int]content.Located {
 		result := make(map[int]content.Located, len(in))
 		for j, l := range in {
-			if c := batch[j]; c.VersionID == "" || c.VersionID == l.VersionID {
+			if c := batch[j]; c.VersionID == "" || c.VersionID == l.VersionID || pinnedImageCandidate(c) {
 				result[indices[j]] = l
 			}
 		}
@@ -1311,11 +1336,12 @@ func (s ProjectionStore) hotHydrate(ctx context.Context, scope corpus.Scope, cs 
 		}
 		i := n - 1
 		c := cs[i]
-		if !scope.Contains(h.CorpusID) || (c.VersionID != "" && c.VersionID != h.VersionID) {
+		pinnedImage := pinnedImageCandidate(c)
+		if !scope.Contains(h.CorpusID) || (c.VersionID != "" && c.VersionID != h.VersionID && !pinnedImage) {
 			continue
 		}
 		d := c.DisplayPayload
-		if (d == nil && c.Text == "") || needsExtensionsBlob && len(extensionsBlob) == 0 || sourceRanges > 1 && len(rangesJSON) == 0 {
+		if (d == nil && c.Text == "" && !pinnedImage) || needsExtensionsBlob && len(extensionsBlob) == 0 || sourceRanges > 1 && len(rangesJSON) == 0 {
 			fallback = append(fallback, i)
 			continue
 		}
@@ -1464,6 +1490,12 @@ func matchesDisplay(c content.Candidate, h *content.Hydrated) bool {
 	d := c.DisplayPayload
 	p := &h.Segment
 	if d == nil {
+		if pinnedImageCandidate(c) {
+			// No copy to verify: serve only a fenced image region whose
+			// canonical excerpt is empty, which the caller checked is on
+			// the Version's image Part.
+			return p.Derivation.Region != nil && p.Start == 0 && p.End == 0 && content.VerifiesPassage("", h.TextSHA256)
+		}
 		return c.Text != "" && (c.VersionID == "" || c.VersionID == h.VersionID) && content.VerifiesPassage(c.Text, h.TextSHA256)
 	}
 	if d.Compact {
