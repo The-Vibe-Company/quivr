@@ -78,16 +78,23 @@ export function loadRecord(id: string, version?: string) {
   return readShared(id, pendingRecords, () => fetchRecordDetail(id), (detail) => {
     records.set(id, detail);
     if (detail.version)
-      versions.set(JSON.stringify([id, detail.version.version_id]), detail.version);
+      versions.set(versionKey(id, detail.version.version_id), detail.version);
   });
 }
 
+const versionKey = (id: string, version: string) => JSON.stringify([id, version]);
+
 export function peekVersion(id: string, version: string) {
-  return versions.get(JSON.stringify([id, version]));
+  return versions.get(versionKey(id, version));
+}
+
+/** Keep a Version read elsewhere (for instance with its own AbortSignal). */
+export function rememberVersion(id: string, value: VersionDetail) {
+  versions.set(versionKey(id, value.version_id), value);
 }
 
 export function loadVersion(id: string, version: string) {
-  const key = JSON.stringify([id, version]);
+  const key = versionKey(id, version);
   const cached = versions.get(key);
   return cached
     ? Promise.resolve(cached)

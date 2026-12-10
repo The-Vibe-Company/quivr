@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clearExplorerCache, loadRecord, loadVersion, peekRecord, recentExplore } from "../src/lib/recordCache.ts";
+import { fetchVersion } from "../src/lib/explore.ts";
+import {
+  clearExplorerCache,
+  loadRecord,
+  loadVersion,
+  peekRecord,
+  peekVersion,
+  recentExplore,
+  rememberVersion,
+} from "../src/lib/recordCache.ts";
 
 test("Explorer readers share in-flight records and reuse their versions", async (t) => {
   t.after(clearExplorerCache);
@@ -56,4 +65,43 @@ test("a failed read can be retried and an expired session drops pending results"
   await assert.rejects(loadRecord("private"), { status: 503 });
   await loadRecord("private");
   assert.ok(peekRecord("private"));
+});
+
+test("a remembered Version is served by peekVersion and loadVersion without a read", async (t) => {
+  t.after(clearExplorerCache);
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ version_id: "other" }));
+  const version = { version_id: "v1" };
+  assert.equal(peekVersion("r", "v1"), undefined);
+  rememberVersion("r", version);
+  assert.strictEqual(peekVersion("r", "v1"), version);
+  assert.strictEqual(await loadVersion("r", "v1"), version);
+  assert.equal(peekVersion("other", "v1"), undefined);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("aborting a page's own Version read never aborts or poisons the shared one", async (t) => {
+  t.after(clearExplorerCache);
+  const responses = [];
+  const signals = [];
+  t.mock.method(globalThis, "fetch", (_path, init) => {
+    signals.push(init?.signal);
+    const response = Promise.withResolvers();
+    responses.push(response);
+    init?.signal?.addEventListener("abort", () => response.reject(init.signal.reason), { once: true });
+    return response.promise;
+  });
+  const shared = loadVersion("r", "v1");
+  const controller = new AbortController();
+  const own = fetchVersion("r", "v1", controller.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(signals.length, 2);
+  controller.abort();
+  await assert.rejects(own, { name: "AbortError" });
+  assert.equal(signals[1].aborted, true);
+  assert.equal(signals[0].aborted, false);
+  // A reader joining now still shares the same healthy in-flight read.
+  assert.strictEqual(loadVersion("r", "v1"), shared);
+  responses[0].resolve(Response.json({ version_id: "v1" }));
+  assert.deepEqual(await shared, { version_id: "v1" });
+  assert.deepEqual(peekVersion("r", "v1"), { version_id: "v1" });
 });
