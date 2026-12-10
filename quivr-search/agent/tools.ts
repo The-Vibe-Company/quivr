@@ -14,7 +14,7 @@ import { frameEvidence, type Evidence } from "./ledger.ts";
 import { McpToolError } from "./mcp.ts";
 import { metadataField, normalizePredicates, tighter } from "./predicates.ts";
 import { corporaOf } from "./verify.ts";
-import { filterLabels, STEP_ERRORS, type Turn } from "./turn.ts";
+import { filterLabels, MAX_SCOPE_REFUSALS, STEP_ERRORS, type Turn } from "./turn.ts";
 import { asArray, asInt, asObject, asString, type Json } from "./util.ts";
 
 /** What a tool returns to the model loop: text, already framed and fenced. */
@@ -94,6 +94,39 @@ function framed(turn: Turn, entries: Evidence[], notes: string[], empty: string)
 const refuse = (message: string): ModelText => ({ text: message });
 
 /**
+ * The `corpus_ids` parameter of a tool, offered whatever the size of the scope (one corpus included, so that a
+ * handle the model invents is refused there as anywhere). The scope belongs to the server: a call that omits
+ * it searches the whole scope, which is the normal case. A model may narrow it, and what it is offered to
+ * narrow to is the handles of the scope, in the schema it reads (an `enum`) and in the prompt, so it never has
+ * to guess one.
+ *
+ * What is checked here stays the server's check, in `execute`: the enum guides the model, it is not
+ * the fence. A handle outside the scope is refused with the valid ones (see `scopeRefusal`), never dropped,
+ * never widened to the scope and never passed to the engine.
+ */
+function corpusChoice(scope: readonly string[]) {
+  return {
+    corpus_ids: z
+      .array(z.string().min(1).max(200).meta({ enum: [...scope] }))
+      .min(1)
+      .max(16)
+      .optional()
+      .describe("Facultatif. Omets-le pour chercher dans tous les corpus du périmètre. Pour restreindre : uniquement des identifiants de l’énumération, copiés exactement."),
+  };
+}
+
+/**
+ * What the model is told when it named a corpus outside the scope. It counts: a refused call spends no
+ * search or facet budget, so at `MAX_SCOPE_REFUSALS` the model is told to stop (and the run takes the tools away).
+ * The handle it named is not repeated; the valid ones are.
+ */
+function scopeRefusal(turn: Turn, scope: readonly string[]): ModelText {
+  turn.counts.scopeRefused++;
+  if (turn.counts.scopeRefused >= MAX_SCOPE_REFUSALS) return refuse("Corpus hors périmètre, encore : n’appelle plus d’outil et rédige avec ce que tu as.");
+  return refuse(`Corpus hors périmètre. Omets corpus_ids pour chercher dans tout le périmètre, ou choisis parmi : ${scope.join(", ")}.`);
+}
+
+/**
  * The ancestors a narrowed read left out, as manifest Parts (no text), found by asking the engine for
  * the missing parents by key until the chain ends. One that cannot be fetched is simply not returned,
  * and the Part under it stays unknown.
@@ -124,11 +157,11 @@ export function buildTools(turn: Turn): ToolSet {
   const search = tool({
     description:
       "Cherche des passages dans les corpus. Renvoie des passages numérotés [n] avec leur provenance. " +
-      "Filtres facultatifs : published_from / published_to (AAAA-MM-JJ), language (ex. fr). Un corpus hors périmètre est refusé.",
+      "Filtres facultatifs : published_from / published_to (AAAA-MM-JJ), language (ex. fr). Sans corpus_ids, la recherche porte sur tout le périmètre.",
     inputSchema: z.object({
       query: z.string().min(1).max(500),
       mode: z.enum(["lexical", "semantic", "hybrid"]).optional(),
-      corpus_ids: z.array(z.string().min(1)).min(1).max(16).optional(),
+      ...corpusChoice(scope),
       published_from: z.string().max(40).optional(),
       published_to: z.string().max(40).optional(),
       language: z.string().min(2).max(12).optional(),
@@ -136,7 +169,7 @@ export function buildTools(turn: Turn): ToolSet {
     }),
     async execute(input): Promise<ModelText> {
       const id = turn.stepId();
-      const corpora = input.corpus_ids ?? scope;
+      const corpora = input.corpus_ids ? [...new Set(input.corpus_ids)] : scope;
       const asked: MetadataFilter[] = [];
       const from = input.published_from ? dateBound(input.published_from, false) : undefined;
       const to = input.published_to ? dateBound(input.published_to, true) : undefined;
@@ -149,7 +182,7 @@ export function buildTools(turn: Turn): ToolSet {
       turn.phase("search");
       if (!corpora.every((c) => scopeSet.has(c))) {
         turn.step(id, { ...base, corpora: corpora.filter((c) => scopeSet.has(c)), status: "error", message: STEP_ERRORS.outOfScope });
-        return refuse("Corpus hors périmètre : choisis parmi les corpus de la recherche.");
+        return scopeRefusal(turn, scope);
       }
       if (turn.counts.search >= turn.budget.search) {
         turn.budgetExhausted = true;
@@ -372,16 +405,16 @@ export function buildTools(turn: Turn): ToolSet {
       "pour savoir ce que contiennent les corpus avant de chercher. Ne renvoie pas de passages. Seuls ces champs sont comptés.",
     inputSchema: z.object({
       fields: z.array(z.object({ field: z.enum(FACET_FIELDS), interval: z.enum(["day", "month", "year"]).optional(), limit: z.number().int().min(1).max(30).optional() })).min(1).max(4),
-      corpus_ids: z.array(z.string().min(1)).min(1).max(16).optional(),
+      ...corpusChoice(scope),
     }),
     async execute(input): Promise<ModelText> {
       const id = turn.stepId();
-      const corpora = input.corpus_ids ?? scope;
+      const corpora = input.corpus_ids ? [...new Set(input.corpus_ids)] : scope;
       const base = { kind: "facets" as const, corpora, filters: filterLabels(turn.options.predicates) };
       turn.phase("scope");
       if (!corpora.every((c) => scopeSet.has(c))) {
         turn.step(id, { ...base, corpora: corpora.filter((c) => scopeSet.has(c)), status: "error", message: STEP_ERRORS.outOfScope });
-        return refuse("Corpus hors périmètre.");
+        return scopeRefusal(turn, scope);
       }
       if (turn.counts.facets >= turn.budget.facets) {
         turn.budgetExhausted = turn.budget.facets > 0;
