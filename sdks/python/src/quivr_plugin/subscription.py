@@ -21,11 +21,12 @@ replays with the same idempotency key must give the same answer.
 """
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
+from json.encoder import encode_basestring
 from typing import Any
 
+from ._json import _go_int, _go_json_float
 from .manifest import LoadedManifest
 from .models import Decision, EvaluatedRecord, Evaluation, Evidence, RecordPart, RecordProvenance, RecordSource, SubscriptionRequest, SubscriptionResponse
 
@@ -42,6 +43,7 @@ class SubscriptionInvocation:
     request: SubscriptionRequest
     manifest: LoadedManifest
     logger: logging.Logger = field(default_factory=lambda: logging.getLogger("quivr_plugin.invocation"))
+    _record_dict: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def record(self) -> EvaluatedRecord:
@@ -76,7 +78,10 @@ class SubscriptionInvocation:
         """Read a value of the evaluated record by JSON Pointer, for example
         ``/provenance/producer``, ``/source/namespace`` or
         ``/extensions/example.editorial/data/author``; ``default`` when absent."""
-        return record_field(self.request.record.to_dict(), pointer, default)
+        document = self._record_dict
+        if document is None:
+            document = self._record_dict = self.request.record.to_dict()
+        return record_field(document, pointer, default)
 
     @property
     def evaluations(self) -> list[Evaluation]:
@@ -130,15 +135,84 @@ def not_ready(evaluation: Evaluation | str, explanation: str | None = None) -> D
                     evidence=Evidence(explanation=explanation) if explanation else None)
 
 
-def _go_json_size(value: Any) -> int:
-    # Size of the value as Go's encoding/json marshals it (what the engine
-    # measures): compact, UTF-8, with <, > and & escaped as \\u003c and so on,
-    # and U+2028 and U+2029 escaped.
-    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    size = len(text.encode("utf-8"))
-    size += 5 * sum(text.count(c) for c in "<>&")
-    size += 3 * sum(text.count(c) for c in "\u2028\u2029")
+def _go_string_size(value: str) -> int:
+    encoded = encode_basestring(value)
+    size = len(encoded) if encoded.isascii() else len(encoded.encode("utf-8"))
+    if "<" in encoded or ">" in encoded or "&" in encoded:
+        size += 5 * (encoded.count("<") + encoded.count(">") + encoded.count("&"))
+    if "\u2028" in encoded or "\u2029" in encoded:
+        size += 3 * (encoded.count("\u2028") + encoded.count("\u2029"))
     return size
+
+
+def _go_json_size(value: Any) -> int:
+    # Length of the value as Go's encoding/json marshals the stored form: compact
+    # UTF-8, with <, > and & escaped as \\u003c and so on, U+2028 and U+2029
+    # escaped, and numbers formatted as the engine's float64 round trip. The walk
+    # never builds the full JSON document.
+    active: set[int] = set()
+
+    def size(item: Any) -> int:
+        if isinstance(item, str):
+            return _go_string_size(item)
+        if item is None:
+            return 4
+        if item is True:
+            return 4
+        if item is False:
+            return 5
+        if isinstance(item, int):
+            return len(_go_int(item))
+        if isinstance(item, float):
+            return len(_go_json_float(item))
+        if isinstance(item, (list, tuple)):
+            marker = id(item)
+            if marker in active:
+                raise ValueError("Circular reference detected")
+            active.add(marker)
+            try:
+                if not item:
+                    return 2
+                total = len(item) + 1
+                for child in item:
+                    total += size(child)
+                return total
+            finally:
+                active.discard(marker)
+        if isinstance(item, dict):
+            marker = id(item)
+            if marker in active:
+                raise ValueError("Circular reference detected")
+            active.add(marker)
+            try:
+                if not item:
+                    return 2
+                total = len(item) + 1
+                for key, child in item.items():
+                    if isinstance(key, str):
+                        pass
+                    elif isinstance(key, float):
+                        key = _go_json_float(key)
+                    elif key is True:
+                        key = "true"
+                    elif key is False:
+                        key = "false"
+                    elif key is None:
+                        key = "null"
+                    elif isinstance(key, int):
+                        key = int.__repr__(key)
+                    else:
+                        raise TypeError(
+                            f"keys must be str, int, float, bool or None, "
+                            f"not {key.__class__.__name__}"
+                        )
+                    total += _go_string_size(key) + 1 + size(child)
+                return total
+            finally:
+                active.discard(marker)
+        raise TypeError(f"Object of type {item.__class__.__name__} is not JSON serializable")
+
+    return size(value)
 
 
 def _contains_nul(value: Any) -> bool:
@@ -156,11 +230,12 @@ def response_problems(request: SubscriptionRequest, response: dict[str, Any]) ->
     evaluation, evidence for every match, Part keys that exist, and details of at most 16 KiB."""
     problems = []
     requested = [e.id for e in request.evaluations]
+    requested_ids = set(requested)
     known_parts = {p.key for p in request.record.parts}
     answered: set[str] = set()
     for i, decision in enumerate(response.get("decisions", [])):
         ident = decision.get("id")
-        if ident not in requested:
+        if ident not in requested_ids:
             problems.append(f"/decisions/{i}/id: evaluation {ident!r} was not requested")
         elif ident in answered:
             problems.append(f"/decisions/{i}/id: evaluation {ident!r} is answered more than once")
