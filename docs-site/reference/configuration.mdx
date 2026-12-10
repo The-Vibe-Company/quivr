@@ -269,12 +269,12 @@ Search, catalog pages, counts, facets, Version Parts and change events use the c
 
 ### The MCP endpoint behind a gateway
 
-`POST /mcp` serves the read tools to MCP clients with the same keys and delegated headers as `/v0`. A request carries one JSON-RPC message or batch and gets one JSON answer. Any other method answers `405`, and `subscriptions/listen` answers `400`. A request that outlives its 25 second deadline answers a retryable `503` `content_unavailable`, and the tool calls it started stop.
+`POST /mcp` serves the read tools to MCP clients with the same keys and delegated headers as `/v0`. A request carries one JSON-RPC message and gets one JSON answer. Any other method answers `405`. A batch (a JSON array) and `subscriptions/listen` answer `400`. The 25 second deadline starts when Quivr receives the request and covers reading the body as well as the tool call. A request that outlives it answers a retryable `503` `content_unavailable`, and the tool calls it started stop.
 
 Quivr checks where the request comes from before it runs a tool:
 
 - A request on a loopback connection must name a loopback `Host`; any other `Host` answers `403`. This stops a web page from reaching a local Quivr through a rebound name.
-- A request with an `Origin` header that is not its own origin, or `Sec-Fetch-Site: same-site` or `cross-site`, answers `403`. A request with neither header, as a native client or a server sends, is served. Browsers cannot call `/mcp` from another origin.
+- A request with `Sec-Fetch-Site: same-site` or `cross-site` answers `403`. A request with an `Origin` header must carry exactly one, equal in scheme, host and effective port to the origin Quivr serves, with no path; anything else, including `null`, answers `403`. That origin is `http://` and the request `Host` for a direct connection, and the origin of `public_url` for a verified proxy (below). A request with neither header, as a native client or a server sends, is served. A browser page behind a TLS proxy that is not in `connector_push.trusted_proxy_cidrs` therefore has an `https` origin that Quivr does not accept; call `/mcp` from a server instead.
 - A reverse proxy on the same host that forwards the public `Host` is served only when it connects from a network in `connector_push.trusted_proxy_cidrs`, `public_url` is set, and the forwarded `Host` is the host of `public_url`. Otherwise it answers `403`. The same list sets which peers may supply forwarded client addresses for source pushes, so list only networks you control.
 
 A gateway that adds a key or the delegated headers for a caller must do its own checks first. Accept only your public `Host`. Refuse any browser request whose `Origin` is not one of your pages, and do not attach a key to it. Delete every `Authorization`, `X-Quivr-Actor` and `X-Quivr-Principals` the client sent, then set your own, exactly one of each. Forward `Host` and `Origin` unchanged so that Quivr repeats the check.

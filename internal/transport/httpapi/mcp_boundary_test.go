@@ -107,6 +107,8 @@ func TestMCPEndpointHostAndOriginBoundary(t *testing.T) {
 			{"quivr.example.test:443", "", "", 403},
 			{"", "{self}", "", 200},
 			{"", "https://evil.example.test", "", 403},
+			{"", "{self-tls}", "", 403},
+			{"", "{self}/", "", 403},
 			{"", "null", "", 403},
 			{"", "", "same-origin", 200},
 			{"", "", "none", 200},
@@ -120,6 +122,11 @@ func TestMCPEndpointHostAndOriginBoundary(t *testing.T) {
 			{"evil.example.test", "", "", 403},
 			{"quivr.example.test:8443", "", "", 403},
 			{"quivr.example.test", "https://quivr.example.test", "", 200},
+			{"quivr.example.test", "https://quivr.example.test:443", "", 200},
+			{"quivr.example.test:443", "https://quivr.example.test", "", 200},
+			{"quivr.example.test", "http://quivr.example.test", "", 403},
+			{"quivr.example.test", "https://quivr.example.test:8443", "", 403},
+			{"quivr.example.test", "https://quivr.example.test/", "", 403},
 			{"quivr.example.test", "https://evil.example.test", "", 403},
 			{"quivr.example.test", "", "cross-site", 403},
 		}},
@@ -137,7 +144,7 @@ func TestMCPEndpointHostAndOriginBoundary(t *testing.T) {
 			_, list := mcpRPC(legacyProtocol, "tools/list", nil)
 			for _, key := range []string{mcpAlice, mcpDelegated} {
 				for _, p := range deployment.probes {
-					origin := strings.ReplaceAll(p.origin, "{self}", server.URL)
+					origin := strings.ReplaceAll(strings.ReplaceAll(p.origin, "{self-tls}", "https://"+strings.TrimPrefix(server.URL, "http://")), "{self}", server.URL)
 					extra := http.Header{}
 					if origin != "" {
 						extra.Set("Origin", origin)
@@ -154,10 +161,17 @@ func TestMCPEndpointHostAndOriginBoundary(t *testing.T) {
 		})
 	}
 
+	// Two Origin headers are never one origin.
+	server := mcpServer(t)
+	_, list := mcpRPC(legacyProtocol, "tools/list", nil)
+	status, _, _ := mcpSend(t, mcpRequest(context.Background(), server, mcpAlice, "", http.Header{"Origin": {server.URL, server.URL}}, list))
+	if status != 403 {
+		t.Errorf("two Origin headers: status %d; want 403", status)
+	}
+
 	// A refused origin gets the public error body and is audited like any refusal.
 	sink := &auditSink{}
-	server := mcpServer(t, httpapi.WithAudit(sink))
-	_, list := mcpRPC(legacyProtocol, "tools/list", nil)
+	server = mcpServer(t, httpapi.WithAudit(sink))
 	status, body, _ := mcpSend(t, mcpRequest(context.Background(), server, mcpAlice, "", http.Header{"Origin": {"https://evil.example.test"}}, list))
 	var e map[string]any
 	_ = json.Unmarshal([]byte(body), &e)
@@ -323,20 +337,17 @@ func TestMCPEndpointIsJSONOverPostOnly(t *testing.T) {
 	}
 	for _, protocol := range []string{legacyProtocol, currentProtocol} {
 		header, body := listen(protocol)
-		batch := "[" + body + `,{"jsonrpc":"2.0","id":2,"method":"tools/list"}]`
-		for name, payload := range map[string]string{"alone": body, "in a batch": batch} {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			status, out, h := mcpSend(t, mcpRequest(ctx, server, mcpAlice, "", header, payload))
-			cancel()
-			var reply struct {
-				Error struct {
-					Code int `json:"code"`
-				} `json:"error"`
-			}
-			_ = json.Unmarshal([]byte(out), &reply)
-			if status != http.StatusBadRequest || reply.Error.Code != -32601 || !strings.HasPrefix(h.Get("Content-Type"), "application/json") {
-				t.Errorf("%s, subscriptions/listen %s: status %d type %q body %s; want 400, method not found, JSON", protocol, name, status, h.Get("Content-Type"), out)
-			}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		status, out, h := mcpSend(t, mcpRequest(ctx, server, mcpAlice, "", header, body))
+		cancel()
+		var reply struct {
+			Error struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal([]byte(out), &reply)
+		if status != http.StatusBadRequest || reply.Error.Code != -32601 || !strings.HasPrefix(h.Get("Content-Type"), "application/json") {
+			t.Errorf("%s, subscriptions/listen: status %d type %q body %s; want 400, method not found, JSON", protocol, status, h.Get("Content-Type"), out)
 		}
 	}
 
@@ -352,5 +363,77 @@ func TestMCPEndpointIsJSONOverPostOnly(t *testing.T) {
 	}
 	if _, ok := reply.Result.Capabilities["tools"]; !ok || reply.Result.Capabilities["tools"]["listChanged"] == true || len(reply.Result.Capabilities["resources"]) != 0 {
 		t.Fatalf("capabilities %v; want tools without listChanged and nothing to subscribe to", reply.Result.Capabilities)
+	}
+}
+
+// One message per POST: a batch, of any size and with any content, is declined
+// before a call runs, so a request cannot multiply the work or the results it
+// buys with one body. Single messages are unchanged.
+func TestMCPEndpointDeclinesBatches(t *testing.T) {
+	server := mcpServer(t)
+	single := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	many := "[" + strings.Repeat(single+",", 999) + single + "]"
+	listen := `[{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{}}]`
+	for name, payload := range map[string]string{"empty": "[]", "one": "[" + single + "]", "indented": "\n\t [" + single + "]", "a thousand calls": many, "with a subscription": listen} {
+		for _, protocol := range []string{legacyProtocol, currentProtocol} {
+			header, _ := mcpRPC(protocol, "tools/list", nil)
+			status, out, h := mcpSend(t, mcpRequest(context.Background(), server, mcpAlice, "", header, payload))
+			var reply struct {
+				Error struct {
+					Code int `json:"code"`
+				} `json:"error"`
+			}
+			_ = json.Unmarshal([]byte(out), &reply)
+			if status != http.StatusBadRequest || reply.Error.Code != -32600 || !strings.HasPrefix(h.Get("Content-Type"), "application/json") || strings.Contains(out, `"tools"`) {
+				t.Errorf("%s batch, %s: status %d body %.160s; want 400 invalid request and no call", name, protocol, status, out)
+			}
+		}
+	}
+	if len(many) < 40000 || len(many) > 1<<20 {
+		t.Fatalf("the over-limit batch is %d bytes; it must fit the body limit to test the batch rule", len(many))
+	}
+	_, list := mcpRPC(legacyProtocol, "tools/list", nil)
+	if status, out, _ := mcpSend(t, mcpRequest(context.Background(), server, mcpAlice, "", nil, list)); status != 200 || !strings.Contains(out, `"tools"`) {
+		t.Fatalf("a single message: status %d body %.120s; want it served", status, out)
+	}
+}
+
+// The request deadline starts when the handler is entered, not when the body
+// has been read: a body that takes most of the budget leaves the rest to the
+// call, and one that takes all of it gets the retryable 503 before any tool
+// starts.
+func TestMCPDeadlineIncludesReadingTheBody(t *testing.T) {
+	const budget = 150 * time.Millisecond
+	entered, released := make(chan time.Time, 4), make(chan struct{}, 4)
+	handler := mcpHandler(t, func(store *lookupStore) content.RecordReader { return blockingRecords{store, entered, released} },
+		retrieval.Service{}, httpapi.WithMCPDeadline(budget))
+	server := httptest.NewUnstartedServer(handler)
+	// A write timeout, as the public listener has; ample, so that only the
+	// deadline under test decides the outcome.
+	server.Config.WriteTimeout = 5 * time.Second
+	server.Start()
+	t.Cleanup(server.Close)
+
+	header, call := mcpToolRPC(legacyProtocol, "read_record", map[string]any{"record_id": "rec-block"})
+	half := len(call) / 2
+	body, feed := io.Pipe()
+	req := mcpRequest(context.Background(), server, mcpAlice, "", header, "")
+	req.Body, req.ContentLength = body, -1
+	go func() {
+		_, _ = feed.Write([]byte(call[:half]))
+		time.Sleep(budget + 50*time.Millisecond) // the body outlives the budget
+		_, _ = feed.Write([]byte(call[half:]))
+		feed.Close()
+	}()
+	status, out, _ := mcpSend(t, req)
+	var e map[string]any
+	_ = json.Unmarshal([]byte(out), &e)
+	if status != http.StatusServiceUnavailable || e["code"] != "content_unavailable" || e["retryable"] != true {
+		t.Fatalf("a body that outlives the budget: status %d body %s; want a retryable 503", status, out)
+	}
+	select {
+	case <-entered:
+		t.Fatal("a tool started after the request's budget was spent reading the body")
+	default:
 	}
 }

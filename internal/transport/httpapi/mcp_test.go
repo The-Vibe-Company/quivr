@@ -59,6 +59,14 @@ func mcpServerReading(t *testing.T, records func(*lookupStore) content.RecordRea
 // mcpServerOver is mcpServerReading with the given retrieval service.
 func mcpServerOver(t *testing.T, records func(*lookupStore) content.RecordReader, search retrieval.Service, options ...httpapi.Option) *httptest.Server {
 	t.Helper()
+	server := httptest.NewServer(mcpHandler(t, records, search, options...))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// mcpHandler is the public API with the MCP endpoint, before any listener.
+func mcpHandler(t *testing.T, records func(*lookupStore) content.RecordReader, search retrieval.Service, options ...httpapi.Option) http.Handler {
+	t.Helper()
 	store := &lookupStore{records: map[string]content.Record{}, acls: map[string][]string{}, versions: map[string]content.StoredVersion{}, blobs: map[string][]byte{}}
 	store.add(t, "corpus_a", "rec-a", "ver-a", "alpha text")
 	store.add(t, "corpus_a", "rec-a-secret", "ver-a-secret", "restricted text", "group:a")
@@ -74,9 +82,7 @@ func mcpServerOver(t *testing.T, records func(*lookupStore) content.RecordReader
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-	return server
+	return handler
 }
 
 // callerHeaders adds the headers of one MCP caller to each request.

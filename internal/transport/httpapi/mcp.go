@@ -61,9 +61,6 @@ type mcpEndpoint struct {
 	// publicHost is the canonical host of public_url, or "" when none is set;
 	// publicScheme is its scheme.
 	publicHost, publicScheme string
-	// origins refuses browser requests from another origin. A request with no
-	// Origin or Fetch Metadata header is a native client and passes.
-	origins *http.CrossOriginProtection
 	// calls holds the context of each request being served, by mcpCallHeader.
 	calls sync.Map
 }
@@ -92,7 +89,7 @@ func (a *API) newMCP() (*mcpEndpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &mcpEndpoint{origins: http.NewCrossOriginProtection()}
+	e := &mcpEndpoint{}
 	if a.mcpPublicURL != "" {
 		u, err := url.Parse(a.mcpPublicURL)
 		if err != nil || u.Host == "" {
@@ -128,21 +125,64 @@ func canonicalHost(host, scheme string) string {
 	return host
 }
 
-// mcpHandler picks the SDK handler for r. The loopback Host check stays on
-// unless the connection comes from a trusted proxy network and names exactly
-// the public host: only the operator's own proxy can then be forwarding it.
-func (a *API) mcpHandler(e *mcpEndpoint, r *http.Request) http.Handler {
+// mcpRoute picks the SDK handler for r and the origin a browser page must have
+// to call it. The loopback Host check stays on unless the connection comes from
+// a trusted proxy network and names exactly the public host: only the
+// operator's own proxy can then be forwarding it, and the page's origin is the
+// configured public one. Any other connection is plain HTTP on the request Host.
+func (a *API) mcpRoute(e *mcpEndpoint, r *http.Request) (handler http.Handler, scheme, host string) {
+	scheme = "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	direct := func() (http.Handler, string, string) { return e.strict, scheme, canonicalHost(r.Host, scheme) }
 	if e.publicHost == "" || canonicalHost(r.Host, e.publicScheme) != e.publicHost {
-		return e.strict
+		return direct()
 	}
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		peer = r.RemoteAddr
 	}
 	if ip, err := netip.ParseAddr(peer); err == nil && trustedPushPeer(ip, a.pushProxyCIDRs) {
-		return e.proxied
+		return e.proxied, e.publicScheme, e.publicHost
 	}
-	return e.strict
+	return direct()
+}
+
+// fetchSiteAllowed applies the Fetch Metadata rule of browsers' own CSRF
+// defences: absent, same-origin or user-initiated (none) pass; same-site,
+// cross-site and anything else do not.
+func fetchSiteAllowed(values []string) bool {
+	switch len(values) {
+	case 0:
+		return true
+	case 1:
+		return values[0] == "same-origin" || values[0] == "none"
+	}
+	return false
+}
+
+// sameOrigin reports whether every Origin header names exactly the given
+// scheme, host and effective port. No Origin header is a native client and
+// passes; more than one, a null origin or one with a path is refused. The
+// default port of a scheme is the same as no port.
+func sameOrigin(origins []string, scheme, host string) bool {
+	switch len(origins) {
+	case 0:
+		return true
+	case 1:
+		u, err := url.Parse(origins[0])
+		return err == nil && u.Scheme == scheme && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && canonicalHost(u.Host, u.Scheme) == host
+	}
+	return false
+}
+
+// mcpExpired reports whether the request's deadline has passed. The aborted
+// work has a timer of its own at the same instant and can end before the
+// context reports it, so the clock decides too.
+func mcpExpired(ctx context.Context) bool {
+	due, ok := ctx.Deadline()
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) || ok && !time.Now().Before(due)
 }
 
 // mcpListenMethod is the one request that would switch the SDK to a
@@ -154,32 +194,10 @@ const mcpListenMethod = "subscriptions/listen"
 // without exactly one valid actor and principals header.
 func (a *API) serveMCP(w http.ResponseWriter, r *http.Request) {
 	e := a.mcp
-	// The endpoint answers POST and nothing else, whatever the SDK allows.
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		writeError(w, publicerr.MethodNotAllowed, nil)
-		return
-	}
-	// A browser from another origin is refused before any tool runs. A gateway
-	// that adds the caller's key must refuse such a request itself, first.
-	if err := e.origins.Check(r); err != nil {
-		writeError(w, publicerr.Forbidden, nil)
-		return
-	}
-	payload, ok := readPayload(w, r, maxRequestBytes)
-	if !ok {
-		return
-	}
-	if id, listen := listenRequest(payload); listen {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32601, "message": "subscriptions are not offered: this endpoint answers each POST with one JSON response"}})
-		return
-	}
-	r.Body = io.NopCloser(bytes.NewReader(payload))
-
-	// One deadline for the whole request, inside the server's write timeout. The
-	// tool calls end with it, however the protocol version treats cancellation.
+	// One absolute deadline for the whole request, inside the server's write
+	// timeout, started before anything is read: the body, the dispatch and the
+	// tool calls all spend the same budget, however the protocol version treats
+	// cancellation.
 	deadline := a.mcpDeadline
 	if deadline == 0 {
 		deadline = batchTimeout
@@ -187,6 +205,43 @@ func (a *API) serveMCP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), deadline)
 	defer cancel()
 	r = r.WithContext(ctx)
+
+	// The endpoint answers POST and nothing else, whatever the SDK allows.
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, publicerr.MethodNotAllowed, nil)
+		return
+	}
+	// A browser from another origin is refused before any tool runs: Fetch
+	// Metadata must not say the request is cross-site, and an Origin must be the
+	// exact origin Quivr serves. A request with neither is a native client. A
+	// gateway that adds the caller's key must refuse such a request itself, first.
+	handler, scheme, host := a.mcpRoute(e, r)
+	if !fetchSiteAllowed(r.Header.Values("Sec-Fetch-Site")) || !sameOrigin(r.Header.Values("Origin"), scheme, host) {
+		writeError(w, publicerr.Forbidden, nil)
+		return
+	}
+	payload, ok := readPayload(w, r, maxRequestBytes)
+	if !ok {
+		return
+	}
+	// A slow body can spend the budget: then no tool starts.
+	if mcpExpired(ctx) {
+		writeError(w, publicerr.ContentUnavailable, nil)
+		return
+	}
+	// One message per POST. Batches left the protocol in 2025-06-18, and each
+	// would add unbounded calls and results to one request.
+	if bytes.HasPrefix(bytes.TrimLeft(payload, " \t\r\n"), []byte("[")) {
+		mcpRefuse(w, json.RawMessage("null"), -32600, "batches are not offered: send one JSON-RPC message per POST")
+		return
+	}
+	if id, listen := listenRequest(payload); listen {
+		mcpRefuse(w, id, -32601, "subscriptions are not offered: this endpoint answers each POST with one JSON response")
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(payload))
+
 	var token [16]byte
 	_, _ = crand.Read(token[:])
 	call := hex.EncodeToString(token[:])
@@ -204,42 +259,35 @@ func (a *API) serveMCP(w http.ResponseWriter, r *http.Request) {
 	// the SDK's wait and the aborted tool call ended first: a retryable 503. The
 	// SDK's response is therefore held until it is known to be in time.
 	held := &mcpResult{header: make(http.Header)}
-	a.mcpHandler(e, r).ServeHTTP(held, r)
-	// The aborted call has a timer of its own at the same instant, so it can end
-	// before the request context reports the deadline: judge by the clock.
-	if due, _ := ctx.Deadline(); errors.Is(ctx.Err(), context.DeadlineExceeded) || !time.Now().Before(due) {
+	handler.ServeHTTP(held, r)
+	if mcpExpired(ctx) {
 		writeError(w, publicerr.ContentUnavailable, nil)
 		return
 	}
 	held.copyTo(w)
 }
 
-// listenRequest reports whether a JSON-RPC message or batch asks to listen for
+// mcpRefuse answers a request the endpoint does not offer with a JSON-RPC error.
+func mcpRefuse(w http.ResponseWriter, id json.RawMessage, code int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": message}})
+}
+
+// listenRequest reports whether a JSON-RPC message asks to listen for
 // subscriptions, and the ID of that request.
 func listenRequest(payload []byte) (json.RawMessage, bool) {
-	var batch []struct {
+	var m struct {
 		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
 	}
-	if json.Unmarshal(payload, &batch) != nil {
-		var one struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-		}
-		if json.Unmarshal(payload, &one) != nil {
-			return nil, false
-		}
-		batch = append(batch, one)
+	if json.Unmarshal(payload, &m) != nil || m.Method != mcpListenMethod {
+		return nil, false
 	}
-	for _, m := range batch {
-		if m.Method == mcpListenMethod {
-			if len(m.ID) == 0 {
-				return json.RawMessage("null"), true
-			}
-			return m.ID, true
-		}
+	if len(m.ID) == 0 {
+		return json.RawMessage("null"), true
 	}
-	return nil, false
+	return m.ID, true
 }
 
 // mcpClient binds one tool call to the API as the caller of the HTTP request
