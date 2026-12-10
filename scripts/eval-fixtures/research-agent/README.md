@@ -12,7 +12,7 @@ git fetch origin main refs/pull/4751/head
 root="$(mktemp -d "${TMPDIR:-/tmp}/quivr-research.XXXXXX")"
 runner="$(git rev-parse --show-toplevel)"
 git worktree add --detach "$root/engine" 584f8e8545c81e0897a6616f1003e7674068d186
-git worktree add --detach "$root/harness" 73408cc20853a853a35e116bec0e48b79c76c6b3
+git worktree add --detach "$root/harness" 3a5dc8952805d92817926facd3c7f21e136916a5
 boot="$runner/scripts/eval-fixtures/research-agent/cold.py"
 python3 "$boot" "$root/engine" "$root/harness" "$runner" dev "$root/dev" --prepare-only
 python3 "$boot" "$root/engine" "$root/harness" "$runner" heldout "$root/heldout" --prepare-only
@@ -41,8 +41,10 @@ python3 "$boot" "$root/engine" "$root/harness" "$runner" dev "$root/dev-$AZURE_F
 python3 "$boot" "$root/engine" "$root/harness" "$runner" heldout "$root/heldout-$AZURE_FOUNDRY_MODEL"
 ```
 
-Each invocation uses a separate empty stack. The runner seeds only its split
-and waits for vector enrichment. The local audio fixture generates WAVs with
+Each invocation uses a separate empty stack. Child environments use an
+allowlist and send credentials only to their owning process. Install, build,
+stack startup, evaluation and teardown have deadlines. The runner seeds its
+split and waits for vector enrichment. The local audio fixture generates WAVs with
 authored diarized transcripts for a required `audio/wav` normalizer route.
 The research model receives evidence only through the public demo and MCP
 paths. Keep `cases.mjs`, `corpus.mjs`, and `audio.mjs` frozen.
@@ -58,12 +60,12 @@ node scripts/eval-research-agent.mjs --split dev \
   --out /tmp/research-eval-dev
 ```
 
-Layer 1 checks refusal text with its caveat and no citations, canonical quote
-and audio ranges, provenance, freshness, predicates, injection and usage.
-A failure exits nonzero. Optional Layer 2 uses an OpenAI-compatible judge
-configured by `EVAL_JUDGE_URL`, `EVAL_JUDGE_KEY` and `EVAL_JUDGE_MODEL`; the
-cold bootstrap disables it. Run fixture tests with
-`node --test quivr-search/tests/eval-research-agent.test.mjs`.
+Layer 1 checks independent answer facts and authored playback alongside
+canonical citations, refusal, freshness, predicates, injection and usage.
+Over-budget, missing usage and budget exhaustion fail. The SSE cap is 8 MiB.
+Optional Layer 2 uses the configured judge; the cold bootstrap disables it.
+Run `node --test quivr-search/tests/eval-research-agent.test.mjs` and
+`python3 scripts/eval-fixtures/research-agent/test_cold.py` for owner checks.
 
 Use the safe per-turn counters in `report.json` to find successful searches,
 reads, and citations in one turn. Share only the JSON and Markdown reports

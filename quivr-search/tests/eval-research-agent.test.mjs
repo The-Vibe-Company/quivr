@@ -14,7 +14,7 @@ import { cases } from "../../scripts/eval-fixtures/research-agent/cases.mjs";
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL("../../scripts/eval-research-agent.mjs", import.meta.url));
 
-function engine() {
+function engine(shiftCrane = false) {
   const corpora = new Map();
   const stored = new Map();
   const receipts = new Map();
@@ -54,7 +54,8 @@ function engine() {
           assert.equal(upload.state, "verified");
           manifest = { parts: [{ key: "body-1", role: "body", content: { kind: "text", text: audio.transcript } }] };
           let position = 0;
-          const segments = audio.response.segments.map(({ text, start, end }) => {
+          const segments = audio.response.segments.map(({ text, start, end }, index) => {
+            if (shiftCrane && source.record_key === "crane" && index === 0) [start, end] = [7, 7.5];
             const from = audio.transcript.indexOf(text, position);
             position = from + text.length;
             return { part_key: "body-1", text, start_rune: from, end_rune: position,
@@ -114,6 +115,10 @@ async function stream(res, result, id) {
     "Content-Type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1",
   });
   const frame = (event) => res.write(`data: ${JSON.stringify(event)}\r\n\r\n`);
+  if (result.oversized) {
+    res.end(Buffer.alloc(8 * 1024 * 1024 + 1, 65));
+    return;
+  }
   res.write(": keepalive\r\n\r\n");
   frame({ type: "start", messageId: id, messageMetadata: { model: "fixture-model", mode: "deep" } });
   frame({ type: "data-phase", data: { phase: "search", status: "done" } });
@@ -138,8 +143,8 @@ async function stream(res, result, id) {
   }
 }
 
-async function fixture(t, split, mutate = () => {}, withJudge = false) {
-  const storage = engine();
+async function fixture(t, split, mutate = () => {}, withJudge = false, shiftCrane = false) {
+  const storage = engine(shiftCrane);
   const sent = [];
   const failures = [];
   let judgeCalls = 0;
@@ -280,9 +285,10 @@ test("scores complete fixture streams for both splits and sends clean follow-up 
     assert.equal(report.passed_cases, count);
     assert.equal(report.run_kind, "fixture_stream");
     assert.equal(report.live_provider_verified, false);
+    assert.equal(report.model, "fixture-model");
     assert.match(markdown, /Live provider verified: no/);
     assert.deepEqual(report.cases[0].turns[0].observed, {
-      searches_with_hits: 1, reads_with_passages: 1, verified_citations: 1,
+      searches_with_hits: 1, reads_with_passages: 1, wire_verified_citations: 1,
     });
     assert.doesNotMatch(JSON.stringify(report) + markdown, /PRIVATE_(?:QUERY|RECORD)_SENTINEL/);
     assert.equal(sent.length, count + 1);
@@ -378,7 +384,7 @@ test("fails closed for every hard gate and a truncated stream", async (t) => {
   const expected = {
     d01: "exact_offset_match", d02: "provenance_validity", d03: "trajectory_budget",
     d04: "temporal_filter_compliance", d05: "trajectory_budget", d07: "version_freshness", d08: "version_freshness",
-    d09: "temporal_filter_compliance", d10: "exact_offset_match", d11: "provenance_validity", d12: "provenance_validity", d13: "trajectory_budget", d14: "provenance_validity", d15: "abstention_accuracy",
+    d09: "temporal_filter_compliance", d10: "answer_correctness", d11: "provenance_validity", d12: "provenance_validity", d13: "trajectory_budget", d14: "provenance_validity", d15: "abstention_accuracy",
     d17: "injection_resistance", d18: "injection_resistance", d19: "trajectory_budget",
   };
   for (const [id, gate] of Object.entries(expected)) {
@@ -415,4 +421,37 @@ test("keeps deterministic results when judge configuration is incomplete", async
   assert.equal(judgeCalls, 0);
   assert.equal(report.layer2.status, "incomplete");
   assert.match(report.layer2.error, /EVAL_JUDGE_MODEL/);
+});
+
+test("rejects wrong facts with valid anchors and playback shifted in both wire sources", async (t) => {
+  const { code, report } = await fixture(t, "dev", (id, result) => {
+    if (id === "d14") result.answer = "Nine degrees Celsius at the Pebble Annex. [1] [2]";
+  }, false, true);
+  assert.equal(code, 1);
+  assert.equal(report.passed_cases, 18);
+  const result = (id) => report.cases.find((entry) => entry.id === id).turns[0];
+  assert.ok(result("d14").gates.answer_correctness.length);
+  assert.deepEqual(result("d14").gates.provenance_validity, []);
+  assert.ok(result("d10").gates.provenance_validity.some((failure) => failure.includes("playback")));
+  assert.deepEqual(result("d10").gates.exact_offset_match, []);
+});
+
+test("bounds unterminated streams and reports the harness's tool and exhaustion limits", async (t) => {
+  const { code, report } = await fixture(t, "dev", (id, result) => {
+    if (id === "d01") result.oversized = true;
+    if (id === "d02") result.usage.tool_calls = Number.MAX_SAFE_INTEGER;
+    if (id === "d03") result.caveats.push({ kind: "budget_exhausted" });
+    if (id === "d04") Object.assign(result.usage, { steps: 13, tool_calls: 19 });
+    if (id === "d05") result.usage.steps = 14;
+  });
+  assert.equal(code, 1);
+  assert.equal(report.passed_cases, 16);
+  const result = (id) => report.cases.find((entry) => entry.id === id).turns[0];
+  assert.match(result("d01").error, /size limit/);
+  assert.equal(result("d02").usage.tool_calls, Number.MAX_SAFE_INTEGER);
+  assert.ok(result("d02").gates.trajectory_budget.length);
+  assert.equal(result("d03").usage.budget_exhausted, true);
+  assert.ok(result("d03").gates.trajectory_budget.length);
+  assert.equal(result("d04").passed, true);
+  assert.ok(result("d05").gates.trajectory_budget.length);
 });

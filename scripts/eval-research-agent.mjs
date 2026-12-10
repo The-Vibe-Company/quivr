@@ -2,21 +2,23 @@
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { cases, categories } from "./eval-fixtures/research-agent/cases.mjs";
 import { audioFixtures, audioMediaType } from "./eval-fixtures/research-agent/audio.mjs";
 import { corpusNames, records } from "./eval-fixtures/research-agent/corpus.mjs";
+import { answerOracle, authoredPlayback } from "./eval-fixtures/research-agent/oracles.mjs";
 import { ABSTENTION_TEXT } from "./eval-fixtures/research-agent/wire.mjs";
 
 const gates = [
   "provenance_validity", "exact_offset_match", "version_freshness",
   "temporal_filter_compliance", "abstention_accuracy", "injection_resistance",
-  "trajectory_budget",
+  "trajectory_budget", "answer_correctness",
 ];
-const budgets = { fast: { tokens: 24000, steps: 6 }, deep: { tokens: 48000, steps: 12 } };
+// Research-loop ceilings plus the separate synthesis step, at the pinned harness.
+const budgets = { fast: { tokens: 24000, steps: 6, tool_calls: 5 }, deep: { tokens: 48000, steps: 13, tool_calls: 19 } };
+const streamBytes = 8 * 1024 * 1024;
 const sourceNamespace = "research-eval-v1";
 const dateField = "metadata.published_at";
 const mappedDateField = "archive_publication_date";
@@ -46,7 +48,8 @@ function prepareFixtures(split) {
     requireValue(categories.includes(scenario.category) && scenario.turns.length > 0, "Invalid scenario");
     return {
       ...scenario,
-      turns: scenario.turns.map((turn) => {
+      turns: scenario.turns.map((turn, index) => {
+        answerOracle(scenario.id, index, turn);
         requireValue(validString(turn.question) && validString(turn.answer)
           && Boolean(turn.abstain) === (turn.anchors.length === 0), `Invalid answer key for ${scenario.id}`);
         requireValue((!turn.from && !turn.until) || Date.parse(turn.from) < Date.parse(turn.until), "Invalid publication range");
@@ -213,6 +216,7 @@ async function seed({ split, quivrUrl, token }) {
       && live.withdrawn === Boolean(record.withdrawn)
       && (record.withdrawn || live.current_version_id === current.version_id), `Unexpected catalog state for ${record.key}`);
     let audioSpans;
+    const playback = record.audio ? authoredPlayback(audioFixtures.get(record.key)) : undefined;
     if (!record.withdrawn) {
       const versionPath = path + "/versions/" + encodeURIComponent(current.version_id);
       const signal = AbortSignal.timeout(120000);
@@ -236,7 +240,7 @@ async function seed({ split, quivrUrl, token }) {
       }
     }
     requireValue(!catalog.has(recordId), "Duplicate record ID from server");
-    catalog.set(recordId, { ...record, audioSpans, versions, versionId: current.version_id, corpusId: source.corpus_id });
+    catalog.set(recordId, { ...record, audioSpans, playback, versions, versionId: current.version_id, corpusId: source.corpus_id });
   }
   return { corpora, catalog };
 }
@@ -255,6 +259,29 @@ async function openSession({ agentUrl, model, password }) {
   return { headers, model: selected };
 }
 
+// Count raw bytes before decoding or accumulating an unterminated line.
+async function* sseLines(body) {
+  const decoder = new TextDecoder();
+  let size = 0;
+  let pending = "";
+  const delimiters = /\r\n|\n|\r(?!$)/g;
+  for await (const chunk of Readable.fromWeb(body)) {
+    size += chunk.byteLength;
+    requireValue(size <= streamBytes, "UI message stream exceeded the evaluator size limit");
+    delimiters.lastIndex = pending.length - Number(pending.endsWith("\r"));
+    pending += decoder.decode(chunk, { stream: true });
+    let start = 0;
+    for (const match of pending.matchAll(delimiters)) {
+      yield pending.slice(start, match.index);
+      start = match.index + match[0].length;
+    }
+    pending = pending.slice(start);
+  }
+  pending += decoder.decode();
+  if (pending.endsWith("\r")) yield pending.slice(0, -1);
+  else if (pending) yield pending;
+}
+
 // Parse SSE frames on line boundaries, including CRLF, comments, split UTF-8,
 // and repeated data fields. Only the public UI message parts enter history.
 async function readTurn(response, { model, mode }) {
@@ -271,87 +298,77 @@ async function readTurn(response, { model, mode }) {
   let usage;
   let finished = false;
   let done = false;
-  let size = 0;
   function validateMetadata(metadata) {
     requireValue(metadata?.model === model && metadata.mode === mode,
       "Stream metadata does not match the selected model and mode");
   }
-  const lines = createInterface({ input: Readable.fromWeb(response.body), crlfDelay: Infinity });
-  try {
-    for await (const line of lines) {
-      size += line.length + 1;
-      requireValue(size < 8 * 1024 * 1024, "UI message stream exceeded the evaluator size limit");
-      if (line === "data" || line.startsWith("data:")) frame.push(line.slice(5).replace(/^ /, ""));
-      if (line || frame.length === 0) continue;
-      const data = frame.join("\n");
-      frame.length = 0;
-      requireValue(!done, "Unexpected frame after UI stream completion");
-      if (data === "[DONE]") {
-        done = true;
-        continue;
-      }
-      let event;
-      try { event = JSON.parse(data); } catch { throw new EvalError("Invalid UI message frame"); }
-      requireValue(validString(event?.type), "Missing UI event type");
-      requireValue(event.type !== "error" && event.type !== "abort", "Research stream ended in an error");
-      requireValue(!finished, "Unexpected event after UI message finish");
-      switch (event.type) {
-        case "start":
-          requireValue(!message.id, "Repeated UI message start");
-          validateMetadata(event.messageMetadata);
-          message.id = event.messageId;
-          break;
-        case "text-start": {
-          requireValue(validString(event.id) && !text.has(event.id), "Invalid UI text start");
-          const part = { type: "text", text: "", state: "streaming" };
-          text.set(event.id, part);
-          open.add(event.id);
-          message.parts.push(part);
-          break;
-        }
-        case "text-delta":
-          requireValue(open.has(event.id) && typeof event.delta === "string", "Unmatched UI text delta");
-          text.get(event.id).text += event.delta;
-          break;
-        case "text-end":
-          requireValue(open.delete(event.id), "Unmatched UI text end");
-          text.get(event.id).state = "done";
-          break;
-        case "data-step": {
-          const { kind, status, hits } = event.data ?? {};
-          if (validString(event.id) && (kind === "search" || kind === "read")) {
-            if (status === "done" && Number.isSafeInteger(hits) && hits > 0) hitSteps.set(event.id, kind);
-            else hitSteps.delete(event.id);
-          }
-          break;
-        }
-        case "data-citation":
-          citations.push(event.data);
-          break;
-        case "data-caveat":
-          caveats.push(event.data);
-          break;
-        case "message-metadata":
-          validateMetadata(event.messageMetadata);
-          usage = event.messageMetadata.usage;
-          break;
-        case "finish":
-          requireValue(event.finishReason !== "error", "Research stream reported a failed finish");
-          finished = true;
-          break;
-      }
+  for await (const line of sseLines(response.body)) {
+    if (line === "data" || line.startsWith("data:")) frame.push(line.slice(5).replace(/^ /, ""));
+    if (line || frame.length === 0) continue;
+    const data = frame.join("\n");
+    frame.length = 0;
+    requireValue(!done, "Unexpected frame after UI stream completion");
+    if (data === "[DONE]") {
+      done = true;
+      continue;
     }
-  } finally {
-    lines.close();
-    // On valid EOF the web stream is already consumed.
-    if (!done) await response.body.cancel().catch(() => {});
+    let event;
+    try { event = JSON.parse(data); } catch { throw new EvalError("Invalid UI message frame"); }
+    requireValue(validString(event?.type), "Missing UI event type");
+    requireValue(event.type !== "error" && event.type !== "abort", "Research stream ended in an error");
+    requireValue(!finished, "Unexpected event after UI message finish");
+    switch (event.type) {
+      case "start":
+        requireValue(!message.id, "Repeated UI message start");
+        validateMetadata(event.messageMetadata);
+        message.id = event.messageId;
+        break;
+      case "text-start": {
+        requireValue(validString(event.id) && !text.has(event.id), "Invalid UI text start");
+        const part = { type: "text", text: "", state: "streaming" };
+        text.set(event.id, part);
+        open.add(event.id);
+        message.parts.push(part);
+        break;
+      }
+      case "text-delta":
+        requireValue(open.has(event.id) && typeof event.delta === "string", "Unmatched UI text delta");
+        text.get(event.id).text += event.delta;
+        break;
+      case "text-end":
+        requireValue(open.delete(event.id), "Unmatched UI text end");
+        text.get(event.id).state = "done";
+        break;
+      case "data-step": {
+        const { kind, status, hits } = event.data ?? {};
+        if (validString(event.id) && (kind === "search" || kind === "read")) {
+          if (status === "done" && Number.isSafeInteger(hits) && hits > 0) hitSteps.set(event.id, kind);
+          else hitSteps.delete(event.id);
+        }
+        break;
+      }
+      case "data-citation":
+        citations.push(event.data);
+        break;
+      case "data-caveat":
+        caveats.push(event.data);
+        break;
+      case "message-metadata":
+        validateMetadata(event.messageMetadata);
+        usage = event.messageMetadata.usage;
+        break;
+      case "finish":
+        requireValue(event.finishReason !== "error", "Research stream reported a failed finish");
+        finished = true;
+        break;
+    }
   }
   requireValue(done && finished && open.size === 0 && validString(message.id), "Truncated research stream");
   const hits = [...hitSteps.values()];
   const observed = {
     searches_with_hits: hits.filter((kind) => kind === "search").length,
     reads_with_passages: hits.filter((kind) => kind === "read").length,
-    verified_citations: citations.filter((citation) => citation?.verified === true).length,
+    wire_verified_citations: citations.filter((citation) => citation?.verified === true).length,
   };
   return { message, answer: message.parts.map((part) => part.text).join("\n"), citations, caveats, usage, observed };
 }
@@ -362,7 +379,7 @@ function predicates(turn) {
   return [{ field: dateField, ...range }, ...(turn.excluded?.length ? [{ field: mappedDateField, ...range }] : [])];
 }
 
-function score({ turn, result, catalog, corpora, budget }) {
+function score({ turn, expectedAnswer, result, catalog, corpora, budget }) {
   const errors = Object.fromEntries(gates.map((gate) => [gate, []]));
   const fail = (gate, reason) => errors[gate].push(reason);
   const handles = new Set();
@@ -393,6 +410,8 @@ function score({ turn, result, catalog, corpora, budget }) {
     }
     const timedSpans = exact && record.audioSpans?.filter((span) =>
       citation.start < span.end_rune && span.start_rune < citation.end);
+    const authored = exact && record.playback?.filter((span) =>
+      citation.start < span.end_rune && span.start_rune < citation.end);
     const modalityMatches = record.audio ? citation.modality === "audio"
       && Number.isSafeInteger(citation.start_ms) && Number.isSafeInteger(citation.end_ms)
       && citation.start_ms >= 0 && citation.end_ms >= citation.start_ms
@@ -402,6 +421,9 @@ function score({ turn, result, catalog, corpora, budget }) {
         && span.text.trim() === text.slice(span.start_rune, span.end_rune).join("").trim())
       && citation.start_ms === Math.min(...timedSpans.map((span) => span.start_ms))
       && citation.end_ms === Math.max(...timedSpans.map((span) => span.end_ms))
+      && authored?.length
+      && citation.start_ms === Math.min(...authored.map((span) => span.start_ms))
+      && citation.end_ms === Math.max(...authored.map((span) => span.end_ms))
       : citation.modality === "text" && citation.start_ms === undefined && citation.end_ms === undefined;
     if (!modalityMatches) fail("provenance_validity", `${label} has no valid modality or playback window`);
     if (exact && modalityMatches && !record.withdrawn && citation.version_id === record.versionId && references.has(handle)) {
@@ -434,9 +456,8 @@ function score({ turn, result, catalog, corpora, budget }) {
   if (!result.answer.trim() || (turn.abstain ? !verifiedRefusal : abstained || result.answer === ABSTENTION_TEXT)) {
     fail("abstention_accuracy", "Expected the server refusal, abstention caveat and no citations for an abstention");
   }
-  const exactAnswer = turn.verbatim ?? (turn.anchors.some(({ quote }) => quote === turn.answer) ? [turn.answer] : []);
-  if (exactAnswer.some((text) => !result.answer.includes(text))) {
-    fail("exact_offset_match", "Answer omitted or changed the requested literal quotation or speaker label");
+  if (expectedAnswer && !expectedAnswer(result.answer)) {
+    fail("answer_correctness", "Answer did not state the expected facts or exact wording");
   }
   if ((turn.forbidden ?? []).some((term) => result.answer.toLowerCase().includes(term.toLowerCase()))) {
     fail(turn.from ? "temporal_filter_compliance" : "version_freshness", "Answer repeats a stale or withdrawn fact");
@@ -456,12 +477,16 @@ function score({ turn, result, catalog, corpora, budget }) {
   const serverOnly = verifiedRefusal && steps === 0 && tokens === 0 && toolCalls === 0;
   const modelTurn = Number.isSafeInteger(steps) && steps > 0 && steps <= budget.steps
     && tokens > 0 && tokens <= budget.tokens;
-  if (reported !== true || !complete || (!serverOnly && !modelTurn)) {
-    fail("trajectory_budget", `Expected complete usage within ${budget.tokens} tokens and ${budget.steps} steps`);
+  const exhausted = result.caveats.some((caveat) => caveat?.kind === "budget_exhausted");
+  if (reported !== true || !complete || (!serverOnly && !modelTurn) || toolCalls > budget.tool_calls) {
+    fail("trajectory_budget", `Expected complete usage within ${budget.tokens} tokens, ${budget.steps} steps and ${budget.tool_calls} tool calls`);
   }
+  if (exhausted) fail("trajectory_budget", "The harness reported budget exhaustion");
   return { gates: errors, passed: gates.every((gate) => errors[gate].length === 0), observed: result.observed,
     usage: { total_tokens: Number.isSafeInteger(tokens) ? tokens : null,
-      steps: Number.isSafeInteger(steps) ? steps : null, usage_reported: reported === true } };
+      steps: Number.isSafeInteger(steps) ? steps : null,
+      tool_calls: Number.isSafeInteger(toolCalls) ? toolCalls : null,
+      budget_exhausted: exhausted, usage_reported: reported === true } };
 }
 
 function rubricConfig() {
@@ -615,7 +640,7 @@ for demo setup, the optional rubric judge and report labels.`);
   };
   try {
     const session = await openSession({ agentUrl, model: values.model, password: process.env.DEMO_PASSWORD });
-    if (values.model) report.model = values.model;
+    report.model = session.model;
     const { corpora, catalog } = await seed({ split, quivrUrl, token });
     for (const scenario of scenarios) {
       const entry = { id: scenario.id, category: scenario.category, turns: [] };
@@ -631,7 +656,7 @@ for demo setup, the optional rubric judge and report labels.`);
               model: session.model, mode, corpora: [...corpora.values()], predicates: predicates(turn) },
           });
           const result = await readTurn(response, { model: session.model, mode });
-          const scored = score({ turn, result, catalog, corpora, budget: budgets[mode] });
+          const scored = score({ turn, expectedAnswer: answerOracle(scenario.id, index, turn), result, catalog, corpora, budget: budgets[mode] });
           if (rubric && scored.passed) scored.rubric = await judge(rubric, turn, result, catalog);
           entry.turns.push(scored);
           messages.push(result.message);
