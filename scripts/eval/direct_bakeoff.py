@@ -15,7 +15,6 @@ import socket
 import subprocess
 import os
 import pathlib
-import math
 import re
 import random
 import time
@@ -78,6 +77,7 @@ class OpenAI:
         self.opener = urllib.request.build_opener(embeddings.NoRedirect())
 
     def embed(self, texts, mode):
+        import numpy as np
         vectors = []
         batch = self.config.get('batch_size', 16)
         prefix = self.config.get('query_prefix' if mode == 'query' else 'document_prefix', '')
@@ -106,9 +106,14 @@ class OpenAI:
                 if [item['index'] for item in ordered] != list(range(len(chunk))):
                     raise ValueError('indices')
                 received = [item['embedding'] for item in ordered]
-                if any(len(v) != self.config['dimensions'] or
-                       any(type(x) not in (int, float) or not math.isfinite(x) for x in v) or
-                       not any(x != 0 for x in v) for v in received):
+                try:
+                    matrix = np.asarray(received)
+                except (TypeError, ValueError):
+                    raise ValueError('vectors') from None
+                if (matrix.ndim != 2 or matrix.shape[1] != self.config['dimensions']
+                        or matrix.dtype.kind not in 'iuf'
+                        or not np.isfinite(matrix).all()
+                        or (matrix == 0).all(axis=1).any()):
                     raise ValueError('vectors')
                 vectors.extend(received)
             except embeddings.BudgetExceeded:
@@ -165,6 +170,97 @@ class DocumentAdmission:
                 self.condition.notify_all()
 
 
+class _KeepAliveResponse:
+    """Proxy an HTTP response while returning its connection to the handler."""
+    def __init__(self, response, handler, key, connection):
+        self._response, self._handler = response, handler
+        self._key, self._connection = key, connection
+        self._closed = False
+
+    def __getattr__(self, name):
+        return getattr(self._response, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close(clean=exc_type is None)
+
+    def close(self, clean=True):
+        if self._closed:
+            return
+        self._closed = True
+        response = self._response
+        reusable = clean and not response.will_close and response.fp is None
+        try:
+            response.close()
+        finally:
+            self._handler.release(self._key, self._connection, reusable)
+
+
+class _KeepAliveMixin:
+    """Reuse one HTTP/1.1 connection per thread, closing stale or unread ones."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._local = threading.local()
+
+    def release(self, key, connection, reusable):
+        if reusable and connection.sock is not None:
+            self._local.connection = (key, connection, True)
+            return
+        self.forget(key, connection)
+        connection.close()
+
+    def forget(self, key, connection):
+        cached = getattr(self._local, 'connection', None)
+        if cached is not None and cached[0] == key and cached[1] is connection:
+            self._local.connection = None
+
+    def do_open(self, http_class, req, **http_conn_args):
+        host = req.host
+        if not host:
+            raise urllib.error.URLError('no host given')
+        key = (host, req.timeout)
+        cached = getattr(self._local, 'connection', None)
+        connection = cached[1] if cached and cached[0] == key and cached[2] else None
+        if connection is not None and connection.sock is None:
+            connection = None
+        if connection is None:
+            connection = http_class(host, timeout=req.timeout, **http_conn_args)
+        connection.set_debuglevel(self._debuglevel)
+        headers = dict(req.unredirected_hdrs)
+        headers.update({name: value for name, value in req.headers.items() if name not in headers})
+        headers = {name.title(): value for name, value in headers.items()}
+        headers.setdefault('Connection', 'keep-alive')
+        if req._tunnel_host:
+            tunnel_headers = {}
+            if 'Proxy-Authorization' in headers:
+                tunnel_headers['Proxy-Authorization'] = headers.pop('Proxy-Authorization')
+            connection.set_tunnel(req._tunnel_host, headers=tunnel_headers)
+        try:
+            try:
+                connection.request(req.get_method(), req.selector, req.data, headers,
+                                   encode_chunked=req.has_header('Transfer-encoding'))
+            except OSError as error:
+                raise urllib.error.URLError(error)
+            response = connection.getresponse()
+        except BaseException:
+            self.forget(key, connection)
+            connection.close()
+            raise
+        response.url = req.get_full_url()
+        response.msg = response.reason
+        return _KeepAliveResponse(response, self, key, connection)
+
+
+class _KeepAliveHTTP(_KeepAliveMixin, urllib.request.HTTPHandler):
+    pass
+
+
+class _KeepAliveHTTPS(_KeepAliveMixin, urllib.request.HTTPSHandler):
+    pass
+
+
 class Hosted:
     def __init__(self, endpoint, key, budget, set_name, prices=None):
         target = urllib.parse.urlsplit(endpoint)
@@ -174,7 +270,7 @@ class Hosted:
         self.endpoint, self.key = endpoint.rstrip('/'), key
         self.budget, self.set_name = budget, set_name
         self.prices = PRICES if prices is None else prices
-        self.opener = urllib.request.build_opener(embeddings.NoRedirect())
+        self.opener = urllib.request.build_opener(embeddings.NoRedirect(), _KeepAliveHTTP(), _KeepAliveHTTPS())
         # Shallow task copies retain this limiter across all document batches.
         self.documents = DocumentAdmission()
         self.provider_gate = None
@@ -215,11 +311,12 @@ class Hosted:
     def post(self, path, body, texts, label, model, mode):
         # The shared gate's supported byte/subword bound, including special tokens.
         tokens = embeddings.estimate_tokens(texts)
+        payload = json.dumps(body).encode()
         for attempt in range(8):
             self.retry_attempts += int(attempt > 0)
             with self.blocked('ledger'):
                 call = self.budget.reserve(label, self.set_name, mode, tokens, self.prices[model])
-            request = urllib.request.Request(self.endpoint + path, data=json.dumps(body).encode(),
+            request = urllib.request.Request(self.endpoint + path, data=payload,
                                              headers={'Content-Type': 'application/json', 'api-key': self.key}, method='POST')
             try:
                 raw = self.read(request, mode)
@@ -342,12 +439,24 @@ def rank(doc_ids, query_ids, query_vectors, piece_vectors, owners):
     if len(queries) != len(query_ids) or len(pieces) != len(owners):
         raise ValueError('embedding counts do not match inputs')
     ranking = {}
+    limit = min(10, len(doc_ids))
     # Bound temporary score memory for long-document samples.
     for start in range(0, len(queries), 32):
         scores = queries[start:start + 32] @ pieces.T
         best = np.full((len(scores), len(doc_ids)), -np.inf, dtype=np.float32)
         np.maximum.at(best.T, owners, scores.T)
-        top = np.argsort(-best, axis=1, kind='stable')[:, :10]
+        if not limit:
+            ranking.update({query_ids[start + i]: [] for i in range(len(scores))})
+            continue
+        # argpartition finds the top ten without sorting every candidate; then
+        # stable-sort every candidate at or above the kth score so tied
+        # documents keep the same doc_id order as a full stable sort.
+        nearest = np.argpartition(-best, limit - 1, axis=1)[:, :limit]
+        threshold = best[np.arange(len(scores))[:, None], nearest].min(axis=1)
+        top = np.empty((len(scores), limit), dtype=np.intp)
+        for i in range(len(scores)):
+            candidates = np.flatnonzero(best[i] >= threshold[i])
+            top[i] = candidates[np.argsort(-best[i, candidates], kind='stable')[:limit]]
         ranking.update({query_ids[start + i]: [doc_ids[j] for j in row] for i, row in enumerate(top)})
     return ranking
 
