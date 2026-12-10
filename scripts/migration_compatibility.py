@@ -9,7 +9,6 @@ from functools import partial
 import json
 import os
 import pathlib
-import re
 import runpy
 import shutil
 import signal
@@ -126,43 +125,20 @@ def _force_cleanup_stack(stack):
         pass
 
 
-def mirror_docker_hub_images(stack, mirror):
-    config = stack.compose('config', '--format', 'json', capture_output=True, text=True, timeout=30)
-    services = {}
-    for name, service in json.loads(config.stdout)['services'].items():
-        image = service.get('image', '')
-        if not image:
-            continue
-        first, slash, rest = image.partition('/')
-        if first in {'docker.io', 'index.docker.io', 'registry-1.docker.io'} and slash:
-            image = rest
-        elif slash and ('.' in first or ':' in first or first == 'localhost'):
-            continue
-        if not re.fullmatch(r'[^@]+@sha256:[0-9a-f]{64}', image):
-            raise ValueError(f'Previous Compose service {name!r} must pin its Docker Hub image by digest')
-        if '/' not in image:
-            image = 'library/' + image
-        services[name] = {'image': f'{mirror}/{image}'}
-    if services:
-        overlay = stack.directory / 'registry-mirror.json'
-        overlay.write_text(json.dumps({'services': services}))
-        # Use the same references for the base's pulls, startup, and teardown.
-        stack.compose = partial(stack.compose, '-f', str(overlay))
-
-
 def exercise(args):
     sys.path.insert(0, str(args.previous_source / 'scripts'))
     import local
     stack = local.Stack('quivr-compat-'+uuid.uuid4().hex[:10])
     stack.verifying = True
     try:
-        if mirror := os.environ.get('QUIVR_MIGRATION_DOCKER_HUB_MIRROR'):
-            mirror_docker_hub_images(stack, mirror)
-        if not hasattr(stack, 'pull_dependencies'):
-            # The base harness may predate retryable pulls. Use the candidate
-            # helper without shadowing the base's ci_fetch import.
-            fetch = runpy.run_path(str(ROOT / 'scripts' / 'ci_fetch.py'))
-            fetch['pull_compose'](stack.compose)
+        # Use the candidate's pull policy even when the base has its own
+        # ci_fetch module. Keep the base's service selection and startup.
+        fetch = runpy.run_path(str(ROOT / 'scripts' / 'ci_fetch.py'))
+        pull_dependencies = partial(fetch['pull_compose'], stack.compose)
+        if hasattr(stack, 'pull_dependencies'):
+            stack.pull_dependencies = pull_dependencies
+        else:
+            pull_dependencies()
         stack.up()
         # Apply candidate expansion while the prior API and worker are live.
         migrate_env = stack.engine_environment('config.json') if hasattr(stack, 'engine_environment') else {**os.environ, 'QUIVR_CONFIG': str(stack.directory / 'config.json')}

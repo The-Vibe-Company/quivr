@@ -16,8 +16,7 @@ import migration_compatibility as mc
 
 
 class MigrationCompatibilityTests(unittest.TestCase):
-    def _run_exercise(self, *, inline_keys: bool, fail_down_timeout: bool = False,
-                      base_pulls: bool = False, images: dict[str, str] | None = None):
+    def _run_exercise(self, *, inline_keys: bool, fail_down_timeout: bool = False, base_pulls: bool = False):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             prev_source = root / 'previous'
@@ -88,25 +87,16 @@ class MigrationCompatibilityTests(unittest.TestCase):
                         raise RuntimeError('process shutdown timed out; tracked children still alive')
 
                 def compose(self, *args, **kwargs):
-                    if images is not None:
-                        model = {name: {'image': image} for name, image in images.items()}
-                        if args[0] == '-f':
-                            model.update(json.loads(pathlib.Path(args[1]).read_text())['services'])
-                            args = args[2:]
-                        if args[0] == 'config':
-                            return subprocess.CompletedProcess(args, 0, json.dumps({'services': model}))
-                        if args[0] == 'pull':
-                            events.append(('pulled_images', {name: service['image'] for name, service in model.items()}))
                     events.append(('compose', *args))
                     if args[0] == 'pull':
                         return subprocess.CompletedProcess(args, 0, '')
 
             class PullingStack(FakeStack):
-                def pull_dependencies(self):
-                    self.compose('pull', '--base-pull')
+                def pull_dependencies(self, *services):
+                    self.compose('pull', *services)
 
                 def up(self):
-                    self.pull_dependencies()
+                    self.pull_dependencies('seaweed')
                     super().up()
 
             fake_local = types.SimpleNamespace(Stack=PullingStack if base_pulls else FakeStack)
@@ -158,28 +148,12 @@ class MigrationCompatibilityTests(unittest.TestCase):
             ('up',),
         ])
 
-    def test_base_with_native_prepull_starts_without_candidate_prepull(self):
+    def test_native_prepull_uses_candidate_policy_and_base_service_selection(self):
         events, _, _ = self._run_exercise(inline_keys=False, base_pulls=True)
-        self.assertEqual(events[:2], [('compose', 'pull', '--base-pull'), ('up',)])
-
-    def test_ci_pulls_previous_stack_images_by_digest_without_docker_hub(self):
-        digest = 'sha256:' + 'a' * 64
-        images = {
-            'database': f'database:17@{digest}',
-            'storage': f'docker.io/upstream/storage:4@{digest}',
-            'queue': f'upstream/queue:1@{digest}',
-            'inference': f'other.registry/inference@{digest}',
-        }
-        for base_pulls in (False, True):
-            with self.subTest(base_pulls=base_pulls), \
-                    mock.patch.dict(os.environ, {'QUIVR_MIGRATION_DOCKER_HUB_MIRROR': 'mirror.example'}):
-                events, _, _ = self._run_exercise(inline_keys=False, base_pulls=base_pulls, images=images)
-                self.assertIn(('pulled_images', {
-                    'database': f'mirror.example/library/database:17@{digest}',
-                    'storage': f'mirror.example/upstream/storage:4@{digest}',
-                    'queue': f'mirror.example/upstream/queue:1@{digest}',
-                    'inference': f'other.registry/inference@{digest}',
-                }), events)
+        self.assertEqual(events[:2], [
+            ('compose', 'pull', '--policy', 'missing', '--include-deps', 'seaweed'),
+            ('up',),
+        ])
 
     def test_teardown_preserves_logs_and_runs_compose_down_when_stop_processes_times_out(self):
         events, copied_logs, _ = self._run_exercise(inline_keys=False, fail_down_timeout=True)
