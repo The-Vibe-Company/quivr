@@ -13,7 +13,7 @@ import (
 func Main() {
 	plugin, err := quivrplugin.New("")
 	if err == nil {
-		err = plugin.Connector("rss", feed{})
+		err = plugin.Connector("rss", newFeed())
 	}
 	if err == nil {
 		m := plugin.Manifest()

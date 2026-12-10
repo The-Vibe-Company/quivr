@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -11,11 +12,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -32,17 +35,20 @@ const Extension = "connector.rss"
 // it moved here, except the page and checkpoint byte bounds the plugin
 // protocol adds.
 const (
-	defaultTimeout  = 20 * time.Second
-	maxResponseSize = 10 << 20
-	maxRedirects    = 5
-	itemsPerPage    = 250
-	maxFeedItems    = 1000
-	seenCap         = 2000
-	ttlCap          = time.Hour
-	maxKeyBytes     = 1024
-	maxField        = 2048
-	maxCategories   = 50
-	maxEnclosures   = 20
+	defaultTimeout      = 20 * time.Second
+	idleConnTimeout     = 30 * time.Second
+	maxIdleConns        = 100
+	maxIdleConnsPerHost = 4
+	maxResponseSize     = 10 << 20
+	maxRedirects        = 5
+	itemsPerPage        = 250
+	maxFeedItems        = 1000
+	seenCap             = 2000
+	ttlCap              = time.Hour
+	maxKeyBytes         = 1024
+	maxField            = 2048
+	maxCategories       = 50
+	maxEnclosures       = 20
 	// maxItemText bounds the text of one item's Parts, well under the
 	// public 1 MiB command limit.
 	maxItemText = 768 << 10
@@ -66,6 +72,55 @@ const (
 type feed struct {
 	// timeout overrides the request timeout (tests).
 	timeout time.Duration
+
+	transportOnce    sync.Once
+	publicTransport  *http.Transport
+	privateTransport *http.Transport
+}
+
+func newFeed() *feed {
+	f := &feed{}
+	f.initTransports()
+	return f
+}
+
+func (f *feed) effectiveTimeout() time.Duration {
+	if f.timeout > 0 {
+		return f.timeout
+	}
+	return defaultTimeout
+}
+
+func newTransport(timeout time.Duration, allowPrivate bool) *http.Transport {
+	dialer := &net.Dialer{Timeout: timeout}
+	if !allowPrivate {
+		dialer.Control = refusePrivate
+	}
+	return &http.Transport{
+		DialContext:           dialer.DialContext,
+		Proxy:                 nil,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		MaxIdleConns:          maxIdleConns,
+		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
+		IdleConnTimeout:       idleConnTimeout,
+	}
+}
+
+func (f *feed) initTransports() {
+	f.transportOnce.Do(func() {
+		timeout := f.effectiveTimeout()
+		f.publicTransport = newTransport(timeout, false)
+		f.privateTransport = newTransport(timeout, true)
+	})
+}
+
+func (f *feed) transport(allowPrivate bool) *http.Transport {
+	f.initTransports()
+	if allowPrivate {
+		return f.privateTransport
+	}
+	return f.publicTransport
 }
 
 // configuration is the plugin configuration an installer sets in the pin.
@@ -135,7 +190,7 @@ func decodeRequest(configurationJSON json.RawMessage, instance quivrplugin.Insta
 	return conf, cfg, cred, nil
 }
 
-func (f feed) Fetch(ctx context.Context, req *quivrplugin.FetchRequest) (*quivrplugin.Page, error) {
+func (f *feed) Fetch(ctx context.Context, req *quivrplugin.FetchRequest) (*quivrplugin.Page, error) {
 	conf, cfg, cred, err := decodeRequest(req.Configuration, req.Connector, req.Credential)
 	if err != nil {
 		return nil, err
@@ -159,7 +214,7 @@ func (f feed) Fetch(ctx context.Context, req *quivrplugin.FetchRequest) (*quivrp
 	}
 	parser := gofeed.NewParser()
 	parser.KeepOriginalFeed = true
-	parsed, err := parser.Parse(strings.NewReader(string(body)))
+	parsed, err := parser.Parse(bytes.NewReader(body))
 	if err != nil || parsed == nil {
 		return nil, sourceError("malformed_feed")
 	}
@@ -205,17 +260,14 @@ func (f feed) Fetch(ctx context.Context, req *quivrplugin.FetchRequest) (*quivrp
 		cp.TTLSeconds = ttl
 		cp.NotBefore = notBefore(honorTTL, ttl, req.Now)
 	}
-	for len(cp.Seen) > 0 && len(encode(cp)) > maxCheckpointBytes {
-		cp.Seen = cp.Seen[min(len(cp.Seen), 64):]
-	}
-	page.Checkpoint = encode(cp)
+	page.Checkpoint = encodeCheckpoint(cp, maxCheckpointBytes)
 	return page, nil
 }
 
 // CheckCredential makes one request to the feed with the credential, if any. Only a
 // 401 or a 403 refuses it: any other outcome, such as an outage, leaves the
 // next fetch to report it, so a flaky feed does not block a deposit.
-func (f feed) CheckCredential(ctx context.Context, req *quivrplugin.CredentialRequest) (*quivrplugin.CredentialStatus, error) {
+func (f *feed) CheckCredential(ctx context.Context, req *quivrplugin.CredentialRequest) (*quivrplugin.CredentialStatus, error) {
 	conf, cfg, cred, err := decodeRequest(req.Configuration, req.Connector, req.Credential)
 	if err != nil {
 		return nil, err
@@ -249,6 +301,86 @@ func encode(cp checkpoint) json.RawMessage {
 	return b
 }
 
+// invalidUTF8Delta is the extra byte length encoding/json adds per invalid
+// UTF-8 byte: 2 when emitting the literal 3-byte U+FFFD (Go 1.27+ / jsonv2)
+// and 5 when emitting the 6-byte \ufffd escape (legacy encoding/json).
+var invalidUTF8Delta = func() int {
+	b, _ := json.Marshal("\x80")
+	// Subtract the 2 surrounding quotes and the 1 original input byte.
+	return len(b) - 3
+}()
+
+// jsonStringLen returns the exact byte length of s as emitted by encoding/json
+// (with default HTML escaping), excluding the surrounding quotes.
+func jsonStringLen(s string) int {
+	n := len(s)
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t':
+				n++
+			case c < 0x20 || c == '<' || c == '>' || c == '&':
+				n += 5
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			n += invalidUTF8Delta
+		} else if r == '\u2028' || r == '\u2029' {
+			n += 3 // 3-byte UTF-8 -> 6-byte \u2028 / \u2029
+		}
+		i += size
+	}
+	return n
+}
+
+// encodeCheckpoint marshals cp and, when it exceeds maxBytes, trims the oldest
+// Seen entries from the front so the result fits within maxBytes. The marshaled
+// bytes from the size check are returned directly instead of re-marshaling.
+func encodeCheckpoint(cp checkpoint, maxBytes int) json.RawMessage {
+	raw := encode(cp)
+	if len(raw) <= maxBytes || len(cp.Seen) == 0 {
+		return raw
+	}
+	// Each seen entry {"k":"...","r":"..."}, contributes 16+jsonStringLen(k)+jsonStringLen(r)
+	// bytes in JSON (dropping the last entry also omits ,"seen":[]).
+	excess := len(raw) - maxBytes
+	saved := 0
+	drop := 0
+	for drop < len(cp.Seen) && saved < excess {
+		saved += 16 + jsonStringLen(cp.Seen[drop].Key) + jsonStringLen(cp.Seen[drop].Revision)
+		drop++
+	}
+	orig := cp.Seen
+	cp.Seen = orig[drop:]
+	raw = encode(cp)
+	if len(raw) <= maxBytes || len(cp.Seen) == 0 {
+		return raw
+	}
+	// Binary-search fallback if removing drop entries still exceeded maxBytes.
+	lo, hi := drop+1, len(orig)
+	var best json.RawMessage
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cp.Seen = orig[mid:]
+		cand := encode(cp)
+		if len(cand) <= maxBytes {
+			best = cand
+			hi = mid - 1
+		} else {
+			lo = mid + 1
+		}
+	}
+	if best != nil {
+		return best
+	}
+	cp.Seen = nil
+	return encode(cp)
+}
+
 // boundSeen keeps the revisions of the keys present in the current feed plus
 // the most recent others, up to seenCap entries.
 func boundSeen(previous []seen, current []candidate, known map[string]string) []seen {
@@ -274,34 +406,40 @@ func boundSeen(previous []seen, current []candidate, known map[string]string) []
 	return out
 }
 
-// get fetches the feed. body reads the document; the credential check only
-// needs the status.
-func (f feed) get(ctx context.Context, conf configuration, rawURL string, cred *feedCredential, cp checkpoint, body bool) (*http.Response, []byte, error) {
-	target, err := url.Parse(rawURL)
-	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.User != nil {
-		return nil, nil, sourceError("invalid_config")
-	}
-	timeout := f.timeout
-	if timeout <= 0 {
-		timeout = defaultTimeout
-	}
-	dialer := &net.Dialer{Timeout: timeout}
-	if !conf.AllowPrivateAddresses {
-		dialer.Control = refusePrivate
-	}
-	transport := &http.Transport{}
-	transport.DialContext, transport.Proxy = dialer.DialContext, nil
-	transport.TLSHandshakeTimeout, transport.ResponseHeaderTimeout = timeout, timeout
-	transport.MaxIdleConns, transport.DisableKeepAlives = 1, true
-	client := &http.Client{Timeout: timeout, Transport: transport, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+// checkRedirect enforces redirect count, HTTPS credential preservation, and
+// literal private-address SSRF blocking on every redirect hop. Hostname
+// redirects are also validated after DNS resolution by refusePrivate on the
+// shared public transport.
+func checkRedirect(conf configuration, cred *feedCredential) func(*http.Request, []*http.Request) error {
+	return func(next *http.Request, via []*http.Request) error {
 		if len(via) > maxRedirects {
 			return errTooManyRedirects
 		}
 		if cred != nil && via[0].URL.Scheme == "https" && next.URL.Scheme != "https" {
 			return errInsecureRedirect
 		}
+		if !conf.AllowPrivateAddresses {
+			if ip, err := netip.ParseAddr(next.URL.Hostname()); err == nil && (ip.Zone() != "" || !public(ip)) {
+				return errAddressRefused
+			}
+		}
 		return nil
-	}}
+	}
+}
+
+// get fetches the feed. body reads the document; the credential check only
+// needs the status.
+func (f *feed) get(ctx context.Context, conf configuration, rawURL string, cred *feedCredential, cp checkpoint, body bool) (*http.Response, []byte, error) {
+	target, err := url.Parse(rawURL)
+	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.User != nil {
+		return nil, nil, sourceError("invalid_config")
+	}
+	timeout := f.effectiveTimeout()
+	client := &http.Client{
+		Timeout:       timeout,
+		Transport:     f.transport(conf.AllowPrivateAddresses),
+		CheckRedirect: checkRedirect(conf, cred),
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, nil, sourceError("invalid_config")

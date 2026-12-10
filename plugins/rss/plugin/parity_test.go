@@ -104,7 +104,7 @@ func TestParityWithTheBuiltInConnector(t *testing.T) {
 			for i, step := range steps {
 				serve([]byte(testdata(t, step.Feed)), step.ETag)
 				req := request(t, allowPrivate, cfg(srv.URL+"/feed"), "", json.RawMessage(step.CheckpointIn), step.Now)
-				page, err := feed{}.Fetch(context.Background(), req)
+				page, err := newFeed().Fetch(context.Background(), req)
 				if step.NotDue {
 					if !errors.Is(err, quivrplugin.ErrNotDue) {
 						t.Fatalf("step %d: want not_due, got %v", i, err)
@@ -146,7 +146,7 @@ func TestParityWithTheBuiltInConnector(t *testing.T) {
 					if pageNumber+1 >= maxParityPages {
 						t.Fatalf("step %d did not cover expected records within %d pages: %v", i, maxParityPages, missingRecordKeys(expected, observed))
 					}
-					page, err = feed{}.Fetch(context.Background(), request(t, allowPrivate, cfg(srv.URL+"/feed"), "", cp(page), step.Now))
+					page, err = newFeed().Fetch(context.Background(), request(t, allowPrivate, cfg(srv.URL+"/feed"), "", cp(page), step.Now))
 					if err != nil {
 						t.Fatalf("step %d backfill page %d: %v", i, pageNumber+1, err)
 					}
@@ -168,7 +168,7 @@ func TestCutoverFromABuiltInCheckpoint(t *testing.T) {
 	builtIn := steps[0]
 	srv, serve := goldenServer(t)
 	serve([]byte(testdata(t, "rss2-v2.xml")), `"v2"`)
-	page, err := feed{}.Fetch(context.Background(), request(t, allowPrivate, cfg(srv.URL+"/feed"), "", json.RawMessage(builtIn.Checkpoint), builtIn.Now.Add(time.Hour)))
+	page, err := newFeed().Fetch(context.Background(), request(t, allowPrivate, cfg(srv.URL+"/feed"), "", json.RawMessage(builtIn.Checkpoint), builtIn.Now.Add(time.Hour)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestCutoverFromABuiltInCheckpoint(t *testing.T) {
 	}
 	// A fresh response must converge through revision tracking, not a 304.
 	serve([]byte(testdata(t, "rss2-v2.xml")), `"v3"`)
-	settled, err := feed{}.Fetch(context.Background(), request(t, allowPrivate, cfg(srv.URL+"/feed"), "", cp(page), builtIn.Now.Add(2*time.Hour)))
+	settled, err := newFeed().Fetch(context.Background(), request(t, allowPrivate, cfg(srv.URL+"/feed"), "", cp(page), builtIn.Now.Add(2*time.Hour)))
 	if err != nil {
 		t.Fatal(err)
 	}

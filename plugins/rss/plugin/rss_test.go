@@ -97,7 +97,7 @@ func request(t *testing.T, configuration, config, credential string, checkpoint 
 	return &req
 }
 
-func rssFetch(t *testing.T, f feed, config, credential string, checkpoint json.RawMessage) (*quivrplugin.Page, error) {
+func rssFetch(t *testing.T, f *feed, config, credential string, checkpoint json.RawMessage) (*quivrplugin.Page, error) {
 	t.Helper()
 	return f.Fetch(context.Background(), request(t, allowPrivate, config, credential, checkpoint, testNow))
 }
@@ -147,7 +147,7 @@ func errorOf(err error) *quivrplugin.Error {
 
 func TestMapsRSS2ItemsToStructuredManifests(t *testing.T) {
 	srv := newFeedServer(t, testdata(t, "rss2.xml"))
-	page, err := rssFetch(t, feed{}, cfg(srv.URL+"/feed"), "", nil)
+	page, err := rssFetch(t, newFeed(), cfg(srv.URL+"/feed"), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,13 +210,13 @@ func TestMapsRSS2ItemsToStructuredManifests(t *testing.T) {
 func TestKeyFallsBackToAContentHash(t *testing.T) {
 	doc := `<rss version="2.0"><channel><title>T</title><item><title>Only a title</title><description>Body</description></item></channel></rss>`
 	srv := newFeedServer(t, doc)
-	page, err := rssFetch(t, feed{}, cfg(srv.URL), "", nil)
+	page, err := rssFetch(t, newFeed(), cfg(srv.URL), "", nil)
 	if err != nil || len(page.Items) != 1 || !strings.HasPrefix(page.Items[0].RecordKey, "sha256:") {
 		t.Fatalf("%v %+v", err, page)
 	}
 	long := `<rss version="2.0"><channel><title>T</title><item><guid>` + strings.Repeat("g", 2000) + `</guid><title>x</title></item></channel></rss>`
 	srv.set(long, `"long"`)
-	page, err = rssFetch(t, feed{}, cfg(srv.URL), "", nil)
+	page, err = rssFetch(t, newFeed(), cfg(srv.URL), "", nil)
 	if err != nil || len(page.Items) != 1 || !strings.HasPrefix(page.Items[0].RecordKey, "sha256:") {
 		t.Fatalf("oversized guid must be hashed: %v %+v", err, page)
 	}
@@ -225,19 +225,19 @@ func TestKeyFallsBackToAContentHash(t *testing.T) {
 func TestEmitsOnlyNewOrChangedItemsAndIgnoresFeedMetadata(t *testing.T) {
 	doc := testdata(t, "rss2.xml")
 	srv := newFeedServer(t, doc)
-	first, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", nil)
+	first, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", nil)
 	if err != nil || len(first.Items) != 2 {
 		t.Fatalf("%v %+v", err, first)
 	}
 	// Feed metadata changes (new ETag, full body): no item changed, nothing emitted.
 	srv.set(strings.Replace(doc, "Example Newsroom", "Renamed Newsroom", 1), `"v2"`)
-	again, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", cp(first))
+	again, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", cp(first))
 	if err != nil || len(again.Items) != 0 {
 		t.Fatalf("unchanged items re-emitted: %v %+v", err, again.Items)
 	}
 	// An item dropping out of the feed produces nothing (no withdrawal).
 	srv.set(`<rss version="2.0"><channel><title>T</title></channel></rss>`, `"v4"`)
-	gone, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", cp(again))
+	gone, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", cp(again))
 	if err != nil || len(gone.Items) != 0 {
 		t.Fatalf("dropped item %v %+v", err, gone.Items)
 	}
@@ -246,7 +246,7 @@ func TestEmitsOnlyNewOrChangedItemsAndIgnoresFeedMetadata(t *testing.T) {
 func TestRevisionIncludesEmittedFeedMetadata(t *testing.T) {
 	doc := testdata(t, "rss2.xml")
 	srv := newFeedServer(t, doc)
-	first, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", nil)
+	first, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", nil)
 	if err != nil || len(first.Items) != 2 {
 		t.Fatalf("initial fetch: %v %+v", err, first)
 	}
@@ -254,7 +254,7 @@ func TestRevisionIncludesEmittedFeedMetadata(t *testing.T) {
 	changed := strings.Replace(doc, "<link>https://news.example.org/</link>", "<link>https://feeds.example.net/</link>", 1)
 	changed = strings.Replace(changed, "<language>fr</language>", "<language>en</language>", 1)
 	srv.set(changed, `"v2"`)
-	second, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", nil)
+	second, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", nil)
 	if err != nil || len(second.Items) != 2 {
 		t.Fatalf("changed feed fetch: %v %+v", err, second)
 	}
@@ -270,7 +270,7 @@ func TestRevisionIncludesEmittedFeedMetadata(t *testing.T) {
 
 func TestInitialCheckpointStoresCommonMetadataRevisions(t *testing.T) {
 	srv := newFeedServer(t, testdata(t, "rss2.xml"))
-	page, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", nil)
+	page, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,13 +282,13 @@ func TestInitialCheckpointStoresCommonMetadataRevisions(t *testing.T) {
 
 func TestHonorTTLFalseIgnoresTheFeedTTL(t *testing.T) {
 	srv := newFeedServer(t, testdata(t, "rss2.xml"))
-	page, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", nil)
+	page, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", nil)
 	var at checkpoint
 	if _ = json.Unmarshal(cp(page), &at); err != nil || at.NotBefore != nil {
 		t.Fatalf("honor_ttl=false must ignore ttl: %v %v", err, at.NotBefore)
 	}
 	srv.set(strings.Replace(testdata(t, "rss2.xml"), "<ttl>15</ttl>", "<ttl>1440</ttl>", 1), `"day"`)
-	page, err = rssFetch(t, feed{}, cfg(srv.URL), "", nil)
+	page, err = rssFetch(t, newFeed(), cfg(srv.URL), "", nil)
 	if _ = json.Unmarshal(cp(page), &at); err != nil || at.NotBefore == nil || !at.NotBefore.Equal(testNow.Add(time.Hour)) {
 		t.Fatalf("ttl must be capped at 60 min: %v %v", err, at.NotBefore)
 	}
@@ -309,7 +309,7 @@ func TestMapsFailuresToHealthClasses(t *testing.T) {
 		srv.mu.Lock()
 		srv.status = status
 		srv.mu.Unlock()
-		_, err := rssFetch(t, feed{}, cfg(srv.URL), "", nil)
+		_, err := rssFetch(t, newFeed(), cfg(srv.URL), "", nil)
 		if got := errorOf(err); got.Class != want.Class || got.Code != want.Code {
 			t.Errorf("status %d: got %v want %v", status, err, want)
 		}
@@ -323,15 +323,15 @@ func TestMapsFailuresToHealthClasses(t *testing.T) {
 		srv.status = 0
 		srv.mu.Unlock()
 		srv.set(body, `"`+name+`"`)
-		if _, err := rssFetch(t, feed{}, cfg(srv.URL), "", nil); errorOf(err).Class != quivrplugin.ClassSource || errorOf(err).Code != "malformed_feed" {
+		if _, err := rssFetch(t, newFeed(), cfg(srv.URL), "", nil); errorOf(err).Class != quivrplugin.ClassSource || errorOf(err).Code != "malformed_feed" {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if _, err := rssFetch(t, feed{}, cfg("http://feed.invalid/rss"), "", nil); errorOf(err).Class != quivrplugin.ClassTransient || errorOf(err).Code != "dns_error" {
+	if _, err := rssFetch(t, newFeed(), cfg("http://feed.invalid/rss"), "", nil); errorOf(err).Class != quivrplugin.ClassTransient || errorOf(err).Code != "dns_error" {
 		t.Errorf("dns: %v", err)
 	}
 	// A bad checkpoint is a source error, not a crash.
-	if _, err := rssFetch(t, feed{}, cfg(srv.URL), "", json.RawMessage(`"nope"`)); errorOf(err).Code != "invalid_checkpoint" {
+	if _, err := rssFetch(t, newFeed(), cfg(srv.URL), "", json.RawMessage(`"nope"`)); errorOf(err).Code != "invalid_checkpoint" {
 		t.Errorf("checkpoint: %v", err)
 	}
 }
@@ -341,7 +341,7 @@ func TestBoundsSizeRedirectsAndTime(t *testing.T) {
 		fmt.Fprint(w, `<rss version="2.0"><channel><title>`+strings.Repeat("x", maxResponseSize)+`</title></channel></rss>`)
 	}))
 	defer big.Close()
-	if _, err := rssFetch(t, feed{}, cfg(big.URL), "", nil); errorOf(err).Code != "response_too_large" {
+	if _, err := rssFetch(t, newFeed(), cfg(big.URL), "", nil); errorOf(err).Code != "response_too_large" {
 		t.Errorf("size: %v", err)
 	}
 	var loop *httptest.Server
@@ -349,13 +349,13 @@ func TestBoundsSizeRedirectsAndTime(t *testing.T) {
 		http.Redirect(w, r, loop.URL+r.URL.Path+"x", http.StatusFound)
 	}))
 	defer loop.Close()
-	if _, err := rssFetch(t, feed{}, cfg(loop.URL+"/r"), "", nil); errorOf(err).Code != "too_many_redirects" {
+	if _, err := rssFetch(t, newFeed(), cfg(loop.URL+"/r"), "", nil); errorOf(err).Code != "too_many_redirects" {
 		t.Errorf("redirects: %v", err)
 	}
 	// The server waits for the client to give up, never on a clock of its own.
 	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 	defer slow.Close()
-	if _, err := rssFetch(t, feed{timeout: 50 * time.Millisecond}, cfg(slow.URL), "", nil); errorOf(err).Class != quivrplugin.ClassTransient || errorOf(err).Code != "timeout" {
+	if _, err := rssFetch(t, &feed{timeout: 50 * time.Millisecond}, cfg(slow.URL), "", nil); errorOf(err).Class != quivrplugin.ClassTransient || errorOf(err).Code != "timeout" {
 		t.Errorf("timeout: %v", err)
 	}
 }
@@ -363,7 +363,7 @@ func TestBoundsSizeRedirectsAndTime(t *testing.T) {
 func TestRefusesPrivateAddressesByDefault(t *testing.T) {
 	srv := newFeedServer(t, testdata(t, "rss2.xml"))
 	for _, configuration := range []string{`{}`, `null`} {
-		_, err := feed{}.Fetch(context.Background(), request(t, configuration, cfg(srv.URL), "", nil, testNow))
+		_, err := newFeed().Fetch(context.Background(), request(t, configuration, cfg(srv.URL), "", nil, testNow))
 		if errorOf(err).Class != quivrplugin.ClassSource || errorOf(err).Code != "address_not_allowed" {
 			t.Fatalf("loopback fetched with configuration %s: %v", configuration, err)
 		}
@@ -375,10 +375,10 @@ func TestRefusesPrivateAddressesByDefault(t *testing.T) {
 
 func TestSendsDepositedHTTPCredentials(t *testing.T) {
 	srv := newFeedServer(t, testdata(t, "rss2.xml"))
-	if _, err := rssFetch(t, feed{}, cfg(srv.URL), `{"username":"reader","password":"pw-test"}`, nil); err != nil {
+	if _, err := rssFetch(t, newFeed(), cfg(srv.URL), `{"username":"reader","password":"pw-test"}`, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rssFetch(t, feed{}, cfg(srv.URL), `{"token":"tok-test"}`, nil); err != nil {
+	if _, err := rssFetch(t, newFeed(), cfg(srv.URL), `{"token":"tok-test"}`, nil); err != nil {
 		t.Fatal(err)
 	}
 	if srv.auth[0] != "Basic cmVhZGVyOnB3LXRlc3Q=" || srv.auth[1] != "Bearer tok-test" {
@@ -402,7 +402,7 @@ func TestNeverDowngradesACredentialToPlainHTTP(t *testing.T) {
 		roots.AddCert(secure.Certificate())
 		x509.SetFallbackRoots(roots)
 	})
-	if _, err := rssFetch(t, feed{}, cfg(secure.URL), `{"token":"tok-test"}`, nil); errorOf(err).Code != "insecure_redirect" {
+	if _, err := rssFetch(t, newFeed(), cfg(secure.URL), `{"token":"tok-test"}`, nil); errorOf(err).Code != "insecure_redirect" {
 		t.Fatalf("downgrade followed: %v", err)
 	}
 	if len(plain.auth) != 0 {
@@ -418,7 +418,7 @@ func TestBoundsOversizedItemsAndMetadata(t *testing.T) {
 	huge := `<rss version="2.0"><channel><title>T</title><item><guid>big</guid><title>Big</title>` + cats.String() +
 		`<description><![CDATA[<p>` + strings.Repeat("word ", 200000) + `</p>]]></description></item></channel></rss>`
 	srv := newFeedServer(t, huge)
-	page, err := rssFetch(t, feed{}, cfg(srv.URL), "", nil)
+	page, err := rssFetch(t, newFeed(), cfg(srv.URL), "", nil)
 	if err != nil || len(page.Items) != 1 {
 		t.Fatalf("%v %+v", err, page)
 	}
@@ -458,7 +458,7 @@ func TestCutsAPageByBytesAndResumes(t *testing.T) {
 	var checkpointIn json.RawMessage
 	pages := 0
 	for {
-		page, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", checkpointIn)
+		page, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", checkpointIn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -495,7 +495,7 @@ func TestBoundsTheCheckpointBytes(t *testing.T) {
 	}
 	start, _ := json.Marshal(checkpoint{Seen: old})
 	srv := newFeedServer(t, testdata(t, "rss2.xml"))
-	page, err := rssFetch(t, feed{}, cfg(srv.URL), "", start)
+	page, err := rssFetch(t, newFeed(), cfg(srv.URL), "", start)
 	if err != nil || len(page.Items) != 2 {
 		t.Fatalf("%v %+v", err, page)
 	}
@@ -504,7 +504,7 @@ func TestBoundsTheCheckpointBytes(t *testing.T) {
 	}
 	// A 304 would hide pruning that discarded the current feed's revisions.
 	srv.set(testdata(t, "rss2.xml"), `"v2"`)
-	again, err := rssFetch(t, feed{}, cfg(srv.URL, `,"honor_ttl":false`), "", cp(page))
+	again, err := rssFetch(t, newFeed(), cfg(srv.URL, `,"honor_ttl":false`), "", cp(page))
 	if err != nil || len(again.Items) != 0 {
 		t.Fatalf("the current feed's revisions were dropped: %v %d items", err, len(again.Items))
 	}
@@ -519,7 +519,7 @@ func TestCheckCredentialRefusesOnlyOn401And403(t *testing.T) {
 		if err := json.Unmarshal([]byte(body), &req); err != nil {
 			t.Fatal(err)
 		}
-		_, err := feed{}.CheckCredential(context.Background(), &req)
+		_, err := newFeed().CheckCredential(context.Background(), &req)
 		return err
 	}
 	for status, code := range map[int]string{0: "", 401: "unauthorized", 403: "forbidden", 404: "", 500: ""} {
