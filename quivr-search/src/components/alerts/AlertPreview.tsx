@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, tokenize } from "../../lib/search";
 import {
   alertMessage,
@@ -22,7 +22,125 @@ type State =
 /** How long typing must pause before a keyword preview is asked for. */
 const DEBOUNCE_MS = 600;
 
+/** A preview is kept for a moment, bounded, so returning to it costs nothing. */
+export const PREVIEW_CACHE_MAX = 16;
+export const PREVIEW_CACHE_TTL_MS = 30_000;
+
 const decimal = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
+
+export interface PreviewCache {
+  get(key: string): Preview | undefined;
+  set(key: string, preview: Preview): void;
+  clear(): void;
+  readonly size: number;
+}
+
+/** A bounded LRU whose entries also expire, so stale engine results are not shown. */
+export function createPreviewCache({
+  max = PREVIEW_CACHE_MAX,
+  ttl = PREVIEW_CACHE_TTL_MS,
+  now = Date.now,
+}: {
+  max?: number;
+  ttl?: number;
+  now?: () => number;
+} = {}): PreviewCache {
+  const entries = new Map<string, { preview: Preview; storedAt: number }>();
+  return {
+    get(key) {
+      const entry = entries.get(key);
+      if (!entry) return undefined;
+      const at = now();
+      if (at - entry.storedAt >= ttl) {
+        entries.delete(key);
+        return undefined;
+      }
+      // A read makes this entry the newest, so the least recently read one goes first.
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry.preview;
+    },
+    set(key, preview) {
+      const at = now();
+      for (const [stale, entry] of entries) {
+        if (at - entry.storedAt >= ttl) entries.delete(stale);
+      }
+      entries.delete(key);
+      entries.set(key, { preview, storedAt: at });
+      while (entries.size > max) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+    },
+    clear() {
+      entries.clear();
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
+/** The previews shared by every alert form on the page. */
+export const previewCache = createPreviewCache();
+
+/**
+ * Reads a preview through the cache; only a completed result is stored, so an
+ * error or an aborted request is always asked for again.
+ */
+export async function previewFromCache(
+  expression: AlertExpression,
+  signal?: AbortSignal,
+  {
+    cache = previewCache,
+    fetch = previewAlert,
+  }: {
+    cache?: PreviewCache;
+    fetch?: (expression: AlertExpression, signal?: AbortSignal) => Promise<Preview>;
+  } = {},
+): Promise<{ preview: Preview; cached: boolean }> {
+  const key = JSON.stringify(expression);
+  const cached = cache.get(key);
+  if (cached) return { preview: cached, cached: true };
+  const preview = await fetch(expression, signal);
+  if (!signal?.aborted) cache.set(key, preview);
+  return { preview, cached: false };
+}
+
+/** The feed rows for the preview's caught records, without mapping the whole feed. */
+export function matchedFeedItems(
+  feedItems: FeedItem[],
+  items: Preview["items"],
+): Map<string, FeedItem> {
+  const wanted = new Set(items.map((item) => item.record_id));
+  const found = new Map<string, FeedItem>();
+  if (!wanted.size) return found;
+  for (const item of feedItems) {
+    const record_id = item.record_id;
+    if (wanted.delete(record_id)) {
+      found.set(record_id, item);
+      if (!wanted.size) break;
+    }
+  }
+  return found;
+}
+
+/** How often the alert would fire, from the span of the articles the engine judged. */
+export function previewRatePerDay(
+  feedItems: FeedItem[],
+  evaluated: number,
+  matched: number,
+  now: number,
+): number | null {
+  const times = feedItems
+    .map((item) => Date.parse(item.published_at || arrivedAt(item)))
+    .filter((time) => !Number.isNaN(time))
+    .sort((a, b) => b - a)
+    .slice(0, evaluated);
+  const span = times.length ? now - times[times.length - 1] : 0;
+  return span > 0 && matched ? matched / Math.max(span / 86400000, 1 / 24) : null;
+}
 
 /**
  * What the alert being written would have caught among the newest articles,
@@ -30,7 +148,7 @@ const decimal = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
  * A keyword alert is previewed as it is typed. A described alert asks a paid
  * classifier about every article, so it is previewed only on request.
  */
-export function AlertPreview({
+export const AlertPreview = memo(function AlertPreview({
   expression,
   onDemand,
   terms,
@@ -56,9 +174,14 @@ export function AlertPreview({
     running.current?.abort();
     const controller = new AbortController();
     running.current = controller;
+    const cached = previewCache.get(JSON.stringify(target));
+    if (cached) {
+      setStatus({ state: "done", preview: cached });
+      return;
+    }
     setStatus({ state: "loading" });
-    previewAlert(target, controller.signal)
-      .then((preview) => {
+    previewFromCache(target, controller.signal)
+      .then(({ preview }) => {
         if (!controller.signal.aborted) setStatus({ state: "done", preview });
       })
       .catch((error) => {
@@ -109,7 +232,7 @@ export function AlertPreview({
       )}
     </div>
   );
-}
+});
 
 function Result({
   preview,
@@ -127,16 +250,11 @@ function Result({
   // The judged articles are the newest ones: when they were published says
   // over how long, hence how often the alert would fire (a feed's poll
   // brings many at once, so their arrival says less).
-  const { byRecord, perDay } = useMemo(() => {
-    const byRecord = new Map(feedItems.map((i) => [i.record_id, i]));
-    const times = feedItems
-      .map((i) => Date.parse(i.published_at || arrivedAt(i)))
-      .filter((t) => !Number.isNaN(t))
-      .sort((a, b) => b - a)
-      .slice(0, evaluated);
-    const span = times.length ? Date.now() - times[times.length - 1] : 0;
-    return { byRecord, perDay: span > 0 && matched ? matched / Math.max(span / 86400000, 1 / 24) : null };
-  }, [feedItems, evaluated, matched]);
+  const byRecord = useMemo(() => matchedFeedItems(feedItems, items), [feedItems, items]);
+  const perDay = useMemo(
+    () => previewRatePerDay(feedItems, evaluated, matched, Date.now()),
+    [feedItems, evaluated, matched],
+  );
   if (!evaluated)
     return (
       <p className="alert-preview-title" data-empty="true">

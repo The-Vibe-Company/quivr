@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { partContentUrl } from "../../lib/explore";
 import type { ImageItem } from "../../lib/images";
 import { APIError } from "../../lib/search";
@@ -32,6 +32,8 @@ function readAsDataUrl(file: File, readerRef: { current: FileReader | null }): P
     reader.readAsDataURL(file);
   });
 }
+
+const hasFiles = (event: DragEvent) => event.dataTransfer.types.includes("Files");
 
 /**
  * The search by image: a file chosen or dropped is sent once as a query
@@ -91,23 +93,52 @@ export function useVisualQuery({
       setUploading(true);
       start.current();
       const label = file.name || "Image importée";
-      const previewSrc = await readAsDataUrl(file, readerRef);
-      if (!current()) return;
-      setVisual({ blobId: "", label, previewSrc, kind: "upload" });
-      try {
-        const uploaded = await uploadImage(file, { mode: "query", corpusId: corpus, signal: controller.signal });
-        if (current()) setVisual({ blobId: uploaded.blob_id, label, previewSrc, kind: "upload" });
-      } catch (e) {
-        if (!current()) return;
-        if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setVisual(null);
-        setError(e instanceof Error ? e.message : "L’analyse de l’image a échoué. Réessayez.");
-      } finally {
-        if (controllerRef.current === controller) {
-          controllerRef.current = null;
-          setUploading(false);
-        }
-      }
+
+      // The preview is read in the browser while the image is being uploaded:
+      // neither waits for the other, so the Base64 read never delays the send.
+      let previewSrc = "";
+      let blobId = "";
+      let failed = false;
+      let previewDone = false;
+      let uploadDone = false;
+      const show = () => {
+        if (current() && !failed) setVisual({ blobId, label, previewSrc, kind: "upload" });
+      };
+      const finish = () => {
+        if (!previewDone || !uploadDone) return;
+        if (controllerRef.current === controller) controllerRef.current = null;
+      };
+
+      const preview = readAsDataUrl(file, readerRef).then((dataUrl) => {
+        previewSrc = dataUrl;
+        previewDone = true;
+        show();
+        finish();
+      });
+      const upload = uploadImage(file, { mode: "query", corpusId: corpus, signal: controller.signal }).then(
+        (uploaded) => {
+          blobId = uploaded.blob_id;
+          uploadDone = true;
+          show();
+          if (controllerRef.current === controller) setUploading(false);
+          finish();
+        },
+        (e) => {
+          uploadDone = true;
+          if (current()) {
+            if (e instanceof APIError && e.status === 401) onUnauthorized();
+            else {
+              failed = true;
+              setVisual(null);
+              setError(e instanceof Error ? e.message : "L’analyse de l’image a échoué. Réessayez.");
+            }
+          }
+          if (controllerRef.current === controller) setUploading(false);
+          finish();
+        },
+      );
+
+      await Promise.all([preview, upload]);
     },
     [corpus, onUnauthorized],
   );
@@ -139,36 +170,40 @@ export function useVisualQuery({
   // A file dragged over the page can be dropped anywhere on it; when a modal
   // owns the screen we still preventDefault() so an accidental outside drop
   // never navigates the browser away from Explorer.
-  const hasFiles = (event: DragEvent) => event.dataTransfer.types.includes("Files");
-  const drop = {
-    onDragEnter: (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      event.preventDefault();
-      if (disabled) return;
-      dragDepth.current += 1;
-      setDragging(true);
-    },
-    onDragOver: (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = disabled ? "none" : "copy";
-    },
-    onDragLeave: (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      event.preventDefault();
-      if (disabled) return;
-      dragDepth.current = Math.max(0, dragDepth.current - 1);
-      if (dragDepth.current === 0) setDragging(false);
-    },
-    onDrop: (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      event.preventDefault();
-      dragDepth.current = 0;
-      setDragging(false);
-      if (disabled) return;
-      void searchFile(event.dataTransfer.files?.[0]);
-    },
-  };
+  const drop = useMemo(
+    () => ({
+      onDragEnter: (event: DragEvent) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        if (disabled) return;
+        dragDepth.current += 1;
+        setDragging(true);
+      },
+      onDragOver: (event: DragEvent) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = disabled ? "none" : "copy";
+      },
+      onDragLeave: (event: DragEvent) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        if (disabled) return;
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragging(false);
+      },
+      onDrop: (event: DragEvent) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        dragDepth.current = 0;
+        setDragging(false);
+        if (disabled) return;
+        void searchFile(event.dataTransfer.files?.[0]);
+      },
+    }),
+    [disabled, searchFile],
+  );
 
-  return { visual, uploading, error, dismissError: () => setError(""), dragging, drop, searchFile, similar, clear };
+  const dismissError = useCallback(() => setError(""), []);
+
+  return { visual, uploading, error, dismissError, dragging, drop, searchFile, similar, clear };
 }
