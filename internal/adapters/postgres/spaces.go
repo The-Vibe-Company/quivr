@@ -208,7 +208,9 @@ func scanSpaces(raw []byte) ([]content.GenerationSpace, error) {
 
 // VectorSpaces lists the spaces the Corpus's routed generation carries, as
 // the registry describes them, with the current segments that hold a vector
-// in each, and the total of current segments the generation projects.
+// in each, and the total of current segments the generation projects. A
+// Corpus above the scan limit gets content.ErrCoverageDeferred without being
+// counted.
 func (s SpaceStore) VectorSpaces(ctx context.Context, org, corpusID string) (content.Generation, []content.SpaceCoverage, int64, error) {
 	if _, enforced := visibility.Principals(ctx); enforced {
 		g, spaces, err := s.DescribeVectorSpaces(ctx, org, corpusID)
@@ -217,6 +219,21 @@ func (s SpaceStore) VectorSpaces(ctx context.Context, org, corpusID string) (con
 	g, err := (ProjectionStore{Pool: s.Pool}).Generation(ctx, org, corpusID)
 	if err != nil {
 		return g, nil, 0, notFound(err)
+	}
+	// projection_coverage carries no corpus, so an exact count must visit
+	// every Record of the Corpus. corpus_record_totals (at most 16 rows per
+	// Corpus) bounds that visit before it starts: past the limit the count
+	// would overrun any refresh deadline and hold a backend for all of it.
+	// While the totals are still being backfilled they undercount, and the
+	// count runs as before.
+	if limit := s.coverageScanRecords(); limit > 0 {
+		var records int64
+		if err = database(ctx, s.Pool).QueryRow(ctx, `SELECT COALESCE(sum(catalog),0)::bigint FROM corpus_record_totals WHERE organization=$1 AND corpus_id=$2`, org, corpusID).Scan(&records); err != nil {
+			return g, nil, 0, err
+		}
+		if records > limit {
+			return g, nil, 0, fmt.Errorf("%w: %d records, limit %d", content.ErrCoverageDeferred, records, limit)
+		}
 	}
 	// Aggregate at the Version/segmentation level using segmentations.segment_count
 	// (falling back to counting segments for pre-migration rows) and per-file
@@ -376,5 +393,23 @@ func (s SpaceStore) RegisteredSpaces(ctx context.Context) ([]content.RegisteredS
 	return out, rows.Err()
 }
 
+// DefaultCoverageScanRecords is the most Records an exact coverage count
+// visits when SpaceStore.CoverageScanRecords is zero: well inside the one
+// minute refresh deadline at a few tens of microseconds per Record.
+const DefaultCoverageScanRecords int64 = 1_000_000
+
 // SpaceStore persists vector space registrations and coverage.
-type SpaceStore struct{ Pool *pgxpool.Pool }
+type SpaceStore struct {
+	Pool *pgxpool.Pool
+	// CoverageScanRecords caps the Records VectorSpaces counts coverage
+	// over; a larger Corpus gets content.ErrCoverageDeferred. Zero means
+	// DefaultCoverageScanRecords and a negative value removes the cap.
+	CoverageScanRecords int64
+}
+
+func (s SpaceStore) coverageScanRecords() int64 {
+	if s.CoverageScanRecords == 0 {
+		return DefaultCoverageScanRecords
+	}
+	return s.CoverageScanRecords
+}
