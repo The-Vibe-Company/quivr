@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -74,7 +75,28 @@ func encodeCompactDisplay(payload compactDisplayPayload) any {
 	return string(raw)
 }
 
+// visualCropSegment reports whether a segment is a localized visual crop.
+// The four corner crops of an image repeat the document's common metadata,
+// which its text, full-frame and joint segments already carry, so writing it
+// again on every crop only inflates the hot objects bucket. A labelled region
+// smaller than the whole frame is localized too, while an unlabelled or
+// full-frame region keeps the copy.
+func visualCropSegment(p content.Segment) bool {
+	region := p.Derivation.Region
+	if region == nil {
+		return false
+	}
+	if strings.HasPrefix(region.Label, "visual_crop_") {
+		return true
+	}
+	fullFrame := region.X == 0 && region.Y == 0 && region.Width == 1 && region.Height == 1
+	return region.Label != "" && !fullFrame
+}
+
 func (d *segmentDisplay) add(object *projectionObject, p content.Segment) {
+	if visualCropSegment(p) {
+		return
+	}
 	payload := d.shared
 	if p.Derivation.Ordinal > 0 && p.ID != d.leadID {
 		payload = d.withLead
@@ -365,7 +387,13 @@ func (s *Store) readDisplayBatch(ctx context.Context, collection, org string, ba
 	segments := make([]string, 0, len(batch))
 	generations := make([]string, 0, len(batch))
 	seenSegments, seenGenerations := map[string]bool{}, map[string]bool{}
+	target := 0
 	for _, id := range batch {
+		// Item anchors carry no segment ID and no display copy.
+		if id.id == "" {
+			continue
+		}
+		target++
 		if !seenSegments[id.id] {
 			segments = append(segments, id.id)
 			seenSegments[id.id] = true
@@ -375,18 +403,48 @@ func (s *Store) readDisplayBatch(ctx context.Context, collection, org string, ba
 			seenGenerations[id.generationID] = true
 		}
 	}
-	where := and(containsAny("segmentId", segments), equal(itemKind, segmentKind))
+	if len(segments) == 0 {
+		return nil
+	}
+	// A non-empty segmentId already identifies a passage or unified segment,
+	// so the corpus-wide itemKind bitmap would only be intersected with its
+	// much smaller posting list. Legacy vector objects can share a segmentId,
+	// so read the kind and apply the same clause in Go. Widening the read
+	// when those duplicates crowd the window keeps the old row selection.
+	where := containsAny("segmentId", segments)
 	if tenantFrom(ctx) == "" {
 		where = and(where, equal("organization", org), containsAny("generationId", generations))
 	}
-	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(batch), true, true, fields...)
-	if err != nil && ctx.Err() == nil && len(fields) == 2 {
-		rows, err = s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, len(batch), true, true, displayPayload)
+	limit, maxLimit := target, max(displayReadBatch*8, target*8)
+	for {
+		rows, err := s.searchRowFields(ctx, collection, searchBranch{}, where, searchOrder{}, limit, true, true, []string{itemKind}, fields)
+		if err != nil && ctx.Err() == nil && len(fields) == 2 {
+			rows, err = s.searchRowFields(ctx, collection, searchBranch{}, where, searchOrder{}, limit, true, true, []string{itemKind}, []string{displayPayload})
+		}
+		if err != nil {
+			return nil
+		}
+		raw := len(rows)
+		hasKind := slices.ContainsFunc(rows, func(r itemRow) bool { return r.Kind != "" })
+		rows = slices.DeleteFunc(rows, func(r itemRow) bool {
+			if r.SegmentID == "" {
+				return true
+			}
+			if !hasKind {
+				// An older replica may omit the property entirely; keep its
+				// rows instead of losing the display text.
+				return false
+			}
+			return r.Kind != segmentKind && r.Kind != "passage"
+		})
+		if len(rows) > target {
+			rows = rows[:target]
+		}
+		if len(rows) >= target || raw < limit || limit >= maxLimit {
+			return rows
+		}
+		limit = min(limit*2, maxLimit)
 	}
-	if err != nil {
-		return nil
-	}
-	return rows
 }
 
 func mergeDisplayBatch(batch []displayRowID, rows []itemRow, into map[displayRowID]itemRow) {
@@ -403,6 +461,11 @@ func mergeDisplayBatch(batch []displayRowID, rows []itemRow, into map[displayRow
 		}
 	}
 	for _, r := range rows {
+		// Item anchors never carry a display copy. Ignore them defensively so
+		// a replica that returns one cannot shadow a segment row.
+		if r.SegmentID == "" {
+			continue
+		}
 		key := displayRowKey(r)
 		into[key] = r
 		if unversioned[key.candidateID] {
