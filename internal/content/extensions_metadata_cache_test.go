@@ -14,7 +14,7 @@ import (
 )
 
 // extMetaBaseline locates one verified text segment of an audio Version whose
-// metadata lives in blob.
+// metadata lives in blob, with stale common metadata the blob must replace.
 type extMetaBaseline struct {
 	BaselineRepository
 	blob Blob
@@ -22,7 +22,7 @@ type extMetaBaseline struct {
 
 func (b extMetaBaseline) Hydrate(context.Context, corpus.Scope, []Candidate) (map[int]Located, error) {
 	h := Hydrated{
-		RecordID: "r1", VersionID: "v1",
+		RecordID: "r1", VersionID: "v1", CommonMetadata: json.RawMessage(`{"stale":true}`),
 		Segment: Segment{ID: "s1", PartKey: "body", Start: 0, End: 5, Text: "hello"},
 		Media:   &HitMedia{PartKey: "audio", Modality: ModalityAudio},
 	}
@@ -121,7 +121,7 @@ func TestExtensionsMetadataCacheParityAndIsolation(t *testing.T) {
 	}
 }
 
-// Empty common metadata stays absent, and a malformed blob fails every
+// Empty common metadata clears the located one, and a malformed blob fails every
 // hydration with ErrArtifactCorrupt without being cached.
 func TestExtensionsMetadataCacheEmptyAndMalformed(t *testing.T) {
 	svc, _, _ := extMetaService(extMetaJSON(`{}`))

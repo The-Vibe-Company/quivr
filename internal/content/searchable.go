@@ -830,8 +830,8 @@ func newHydrationBlobCache(maxBytes int64, share, shards int) *HydrationBlobCach
 	return c
 }
 
-// blobCacheShardIndex hashes (organization, key, sha256, size, derivative)
-// with FNV-1a and masks it to the power-of-two shard count.
+// blobCacheShardIndex hashes (organization, key, sha256, size, derivative,
+// metadata) with FNV-1a and masks it to the power-of-two shard count.
 func blobCacheShardIndex(key blobCacheKey, shards int) int {
 	if shards <= 1 {
 		return 0
@@ -1149,7 +1149,7 @@ func (c *HydrationBlobCache) runeIndex(e *blobCacheEntry) textIndex {
 	evicted := 0
 	shard.mu.Lock()
 	if shard.entries[e.key] == e {
-		cost := blobEntryCost(e.key, e.text, ix)
+		cost := blobEntryCost(e.key, e.text, ix) + e.metadata.cost()
 		shard.usedBytes += cost - e.bytes
 		if e.key.derivative {
 			shard.derivativeBytes += cost - e.bytes
@@ -1974,6 +1974,8 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		// hydration gets its own copy of the common metadata bytes.
 		if m := metadata[at]; m.common != "" {
 			l.CommonMetadata = json.RawMessage(m.common)
+		} else {
+			l.CommonMetadata = nil
 		}
 		l.applyTranscript(metadata[at].transcript)
 		located[i] = l
