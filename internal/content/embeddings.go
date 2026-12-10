@@ -193,11 +193,31 @@ func VectorBytes(vector []float32) ([]byte, error) {
 // putVector writes vector as little-endian float32 into dst, which holds
 // exactly 4*len(vector) bytes, and reports whether every value is finite.
 func putVector(dst []byte, vector []float32) bool {
-	for i, x := range vector {
-		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+	if len(vector) == 0 {
+		return true
+	}
+	_ = dst[4*len(vector)-1]
+	dst = dst[:4*len(vector)]
+	for len(vector) >= 4 && len(dst) >= 16 {
+		w0 := uint64(math.Float32bits(vector[0])) | uint64(math.Float32bits(vector[1]))<<32
+		w1 := uint64(math.Float32bits(vector[2])) | uint64(math.Float32bits(vector[3]))<<32
+		if (((w0&float32ExpMask64)+float32ExpAdd64)|
+			((w1&float32ExpMask64)+float32ExpAdd64))&float32SignMask64 != 0 {
 			return false
 		}
-		binary.LittleEndian.PutUint32(dst[4*i:], math.Float32bits(x))
+		binary.LittleEndian.PutUint64(dst[0:8], w0)
+		binary.LittleEndian.PutUint64(dst[8:16], w1)
+		vector = vector[4:]
+		dst = dst[16:]
+	}
+	for len(vector) > 0 && len(dst) >= 4 {
+		bits := math.Float32bits(vector[0])
+		if bits&float32ExpMask == float32ExpMask {
+			return false
+		}
+		binary.LittleEndian.PutUint32(dst[0:4], bits)
+		vector = vector[1:]
+		dst = dst[4:]
 	}
 	return true
 }
@@ -205,13 +225,35 @@ func putVector(dst []byte, vector []float32) bool {
 // getVector decodes little-endian float32 values from src, which holds
 // exactly 4*len(dst) bytes, and reports whether every value is finite.
 func getVector(dst []float32, src []byte) bool {
-	finite := true
-	for i := range dst {
-		x := math.Float32frombits(binary.LittleEndian.Uint32(src[4*i:]))
-		finite = finite && !math.IsNaN(float64(x)) && !math.IsInf(float64(x), 0)
-		dst[i] = x
+	if len(dst) == 0 {
+		return true
 	}
-	return finite
+	_ = src[4*len(dst)-1]
+	src = src[:4*len(dst)]
+	for len(dst) >= 4 && len(src) >= 16 {
+		w0 := binary.LittleEndian.Uint64(src[0:8])
+		w1 := binary.LittleEndian.Uint64(src[8:16])
+		if (((w0&float32ExpMask64)+float32ExpAdd64)|
+			((w1&float32ExpMask64)+float32ExpAdd64))&float32SignMask64 != 0 {
+			return false
+		}
+		dst[0] = math.Float32frombits(uint32(w0))
+		dst[1] = math.Float32frombits(uint32(w0 >> 32))
+		dst[2] = math.Float32frombits(uint32(w1))
+		dst[3] = math.Float32frombits(uint32(w1 >> 32))
+		dst = dst[4:]
+		src = src[16:]
+	}
+	for len(dst) > 0 && len(src) >= 4 {
+		bits := binary.LittleEndian.Uint32(src[0:4])
+		if bits&float32ExpMask == float32ExpMask {
+			return false
+		}
+		dst[0] = math.Float32frombits(bits)
+		dst = dst[1:]
+		src = src[4:]
+	}
+	return true
 }
 
 func ReadVector(raw []byte) ([]float32, error) {
@@ -293,27 +335,117 @@ func manifestString(s string) string {
 // each segment has exactly one vector in the served space, and at most one in
 // each other space the generation carries, and nothing else.
 func CheckCoverage(seg Segmentation, g Generation, data []EmbeddingData) error {
-	spaces := map[string]bool{}
-	for _, id := range g.VectorSpaces() {
-		spaces[id] = true
+	if len(seg.Segments) == 0 {
+		if len(data) == 0 {
+			return nil
+		}
+		return ErrInvalid
 	}
-	segments := map[string]bool{}
-	for _, p := range seg.Segments {
-		segments[p.ID] = true
-	}
-	seen := map[[2]string]bool{}
-	served := map[string]bool{}
-	for _, p := range data {
-		key := [2]string{p.Artifact.SegmentID, p.Artifact.SpaceID}
-		if !segments[key[0]] || !spaces[key[1]] || seen[key] {
+	servedSpace := g.ServedFor(PluginOfRecipe(seg.Recipe))
+	if !g.SpacesProjected || len(g.Spaces) <= 1 {
+		onlySpace := g.SpaceID
+		if g.SpacesProjected && len(g.Spaces) == 1 {
+			onlySpace = g.Spaces[0].ID
+		}
+		if onlySpace != servedSpace {
 			return ErrInvalid
 		}
-		seen[key] = true
-		if key[1] == g.ServedFor(PluginOfRecipe(seg.Recipe)) {
-			served[key[0]] = true
+		segments := make(map[string]bool, len(seg.Segments))
+		for i := range seg.Segments {
+			segments[seg.Segments[i].ID] = false
+		}
+		if len(data) != len(segments) {
+			return ErrInvalid
+		}
+		for i := range data {
+			a := &data[i].Artifact
+			if a.SpaceID != onlySpace {
+				return ErrInvalid
+			}
+			alreadySeen, ok := segments[a.SegmentID]
+			if !ok || alreadySeen {
+				return ErrInvalid
+			}
+			segments[a.SegmentID] = true
+		}
+		return nil
+	}
+	if len(g.Spaces) <= 64 {
+		spaces := make(map[string]uint64, len(g.Spaces))
+		for i := range g.Spaces {
+			id := g.Spaces[i].ID
+			if _, exists := spaces[id]; !exists {
+				spaces[id] = uint64(1) << len(spaces)
+			}
+		}
+		servedBit, ok := spaces[servedSpace]
+		if !ok {
+			return ErrInvalid
+		}
+		segments := make(map[string]uint64, len(seg.Segments))
+		for i := range seg.Segments {
+			segments[seg.Segments[i].ID] = 0
+		}
+		if len(data) < len(segments) || (len(data)-1)/len(spaces) >= len(segments) {
+			return ErrInvalid
+		}
+		served := 0
+		for i := range data {
+			a := &data[i].Artifact
+			bit, ok := spaces[a.SpaceID]
+			if !ok {
+				return ErrInvalid
+			}
+			mask, ok := segments[a.SegmentID]
+			if !ok || mask&bit != 0 {
+				return ErrInvalid
+			}
+			segments[a.SegmentID] = mask | bit
+			if bit == servedBit {
+				served++
+			}
+		}
+		if served != len(segments) {
+			return ErrInvalid
+		}
+		return nil
+	}
+	spaces := make(map[string]struct{}, len(g.Spaces))
+	for i := range g.Spaces {
+		spaces[g.Spaces[i].ID] = struct{}{}
+	}
+	if _, ok := spaces[servedSpace]; !ok {
+		return ErrInvalid
+	}
+	segments := make(map[string]struct{}, len(seg.Segments))
+	for i := range seg.Segments {
+		segments[seg.Segments[i].ID] = struct{}{}
+	}
+	if len(data) < len(segments) || (len(data)-1)/len(spaces) >= len(segments) {
+		return ErrInvalid
+	}
+	seen := make(map[[2]string]struct{}, len(data))
+	// Each (segment, servedSpace) pair passes the seen check at most once, so
+	// counting served matches equals len(served) without allocating a map.
+	served := 0
+	for i := range data {
+		a := &data[i].Artifact
+		key := [2]string{a.SegmentID, a.SpaceID}
+		if _, ok := segments[key[0]]; !ok {
+			return ErrInvalid
+		}
+		if _, ok := spaces[key[1]]; !ok {
+			return ErrInvalid
+		}
+		if _, dup := seen[key]; dup {
+			return ErrInvalid
+		}
+		seen[key] = struct{}{}
+		if key[1] == servedSpace {
+			served++
 		}
 	}
-	if len(served) != len(segments) {
+	if served != len(segments) {
 		return ErrInvalid
 	}
 	return nil
