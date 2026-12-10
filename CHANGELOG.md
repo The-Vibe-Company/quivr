@@ -1,5 +1,42 @@
 # Changelog
 
+## [2.27.0](https://github.com/The-Vibe-Company/quivr/compare/v2.26.0...v2.27.0) (2026-12-10)
+
+
+### Features
+
+* **weaviate:** wire opt-in virtual sub-tenant sharding end-to-end ([#4703](https://github.com/The-Vibe-Company/quivr/issues/4703)) ([0190553](https://github.com/The-Vibe-Company/quivr/commit/0190553824d0e236be8f90b277530a3adcedc3be))
+
+
+### Bug Fixes
+
+* **eval:** guard keep-alive proxy tunnel reuse, detach in-flight sockets, and reject bool embeddings in direct_bakeoff.py ([#4698](https://github.com/The-Vibe-Company/quivr/issues/4698)) ([2de574d](https://github.com/The-Vibe-Company/quivr/commit/2de574d68f660a92ef2df9f1deac59df74df5cb6))
+
+
+### Performance Improvements
+
+* **azureblob:** prewarm delegation keys and pool HTTP/1.1 connections ([#4706](https://github.com/The-Vibe-Company/quivr/issues/4706)) ([09884be](https://github.com/The-Vibe-Company/quivr/commit/09884be4890804d18ca31a146d319ef83a212fd3))
+* **ci:** cache page reads, parse inventory once, linearize link line counting, and batch git cat-file in docs.py ([#4650](https://github.com/The-Vibe-Company/quivr/issues/4650)) ([e920ea4](https://github.com/The-Vibe-Company/quivr/commit/e920ea40470b96002c80742c96056ccddda6f581))
+* **ci:** eliminate O(N^2) backtick slicing, double render, redundant schema reads, and per-link stat syscalls in mintlify_site.py ([#4691](https://github.com/The-Vibe-Company/quivr/issues/4691)) ([cb052eb](https://github.com/The-Vibe-Company/quivr/commit/cb052eb1a89be277b74448a79a0416f2456e8d0f))
+* **ci:** precompile forbidden-tool regex, reuse discovery JWT, and throttle docker inspect in image_smoke.py ([#4651](https://github.com/The-Vibe-Company/quivr/issues/4651)) ([df19adb](https://github.com/The-Vibe-Company/quivr/commit/df19adb91d9bdccd69ab52e8951d08ec92d7423c))
+* **content:** cache parsed extensions metadata instead of raw blobs ([#4704](https://github.com/The-Vibe-Company/quivr/issues/4704)) ([3e31a4e](https://github.com/The-Vibe-Company/quivr/commit/3e31a4e7942f27f2d6d7e758ca05e101d07a846d))
+* **content:** stream StableID JSON into SHA-256, zero-alloc NewerPosition, and O(P) CheckManifest cycle and JSON budget checks ([#4628](https://github.com/The-Vibe-Company/quivr/issues/4628)) ([dd1e2e8](https://github.com/The-Vibe-Company/quivr/commit/dd1e2e8dc78acd3a65431f5bd5b6c5b78c448588))
+* **eval:** eliminate duplicate file reads in Results.list, direct-key lookup in get/compare, and O(N log N) Pareto in results.py ([#4687](https://github.com/The-Vibe-Company/quivr/issues/4687)) ([4cad7a7](https://github.com/The-Vibe-Company/quivr/commit/4cad7a73c232de1acc1f2f22ab4839f9da3f00bd))
+* **eval:** skip unused shingling, count inverted overlaps without set allocs, and drop retained shingle sets in news_set.py ([#4685](https://github.com/The-Vibe-Company/quivr/issues/4685)) ([7f946b8](https://github.com/The-Vibe-Company/quivr/commit/7f946b82964c4db9ef5b6da3255ac8ce960e02a4))
+* **eval:** tie-safe argpartition top-10 in rank, vectorized embed validation, and keep-alive HTTP in direct_bakeoff.py ([#4690](https://github.com/The-Vibe-Company/quivr/issues/4690)) ([5373f89](https://github.com/The-Vibe-Company/quivr/commit/5373f892e476cccad480dee185ccebf033a9a9df))
+* **newsroom-retrieve:** speed up rerank payloads and candidate dedup ([#4699](https://github.com/The-Vibe-Company/quivr/issues/4699)) ([b1d9f4a](https://github.com/The-Vibe-Company/quivr/commit/b1d9f4ad67f10d2c19d2c3bd6e7b4eb2ec85880e))
+* **plugins:** bitmask EXIF tag dedup, deferred IPTC text decode, and zero-alloc container chunk parsing in image-metadata ([#4649](https://github.com/The-Vibe-Company/quivr/issues/4649)) ([06e6378](https://github.com/The-Vibe-Company/quivr/commit/06e6378295d0cba2c9e67075e26d4c342cefcdbe))
+* **plugins:** single-pass CheckConnectorOutput and CheckAttachmentAnswer, streaming compactLen, and cached user schemas in connector ([#4640](https://github.com/The-Vibe-Company/quivr/issues/4640)) ([e9122fe](https://github.com/The-Vibe-Company/quivr/commit/e9122fe3de7caa731ec9440a257cb50e67b52728))
+* **postgres:** collapse outbox arrival probe and expired-batch reclaim into one CTE in claimIngestionBatch ([#4654](https://github.com/The-Vibe-Company/quivr/issues/4654)) ([29e2c08](https://github.com/The-Vibe-Company/quivr/commit/29e2c08fc1e2fed0862aca5f9842f86f2469cad1))
+* **postgres:** make EnsureIndexes maintenance per-index resumable and raise facet backfill batch size for 130M-doc scale ([#4694](https://github.com/The-Vibe-Company/quivr/issues/4694)) ([976f19c](https://github.com/The-Vibe-Company/quivr/commit/976f19cea83ebc7e11b43b3e7e98c0705d5379bd))
+* **postgres:** pipeline checkpoint init/lock and fold cursor update CTE inside mutation in history_retention ([#4661](https://github.com/The-Vibe-Company/quivr/issues/4661)) ([8579d2e](https://github.com/The-Vibe-Company/quivr/commit/8579d2ee9f000c87752f91e5be5d222586054706))
+* **postgres:** pipeline locks, generation/digest reads, and journal fences in RebuildStore coverRebuildAttempt ([#4622](https://github.com/The-Vibe-Company/quivr/issues/4622)) ([481f92b](https://github.com/The-Vibe-Company/quivr/commit/481f92bdc8d8024c5b23e82d29dc1490e5323474))
+* **postgres:** replace N+1 version_parts insert loop with UNNEST and pipeline reprocess/republish writes in quarantine ([#4659](https://github.com/The-Vibe-Company/quivr/issues/4659)) ([79279cb](https://github.com/The-Vibe-Company/quivr/commit/79279cb401dad0b51cf22cdb1635d2375656cffa))
+* **retrieval:** optimize candidate ranks, composition chain, and query vector cache ([#4701](https://github.com/The-Vibe-Company/quivr/issues/4701)) ([00c67db](https://github.com/The-Vibe-Company/quivr/commit/00c67dbba0b62ecb1d3efa3ff0c57395d17d1d63))
+* **sdk-go:** zero-alloc streaming compactLen and split-free semver parsing in manifest.go ([#4648](https://github.com/The-Vibe-Company/quivr/issues/4648)) ([4af3eec](https://github.com/The-Vibe-Company/quivr/commit/4af3eec44e9b3a490450a1c46354126aa6213fad))
+* **web:** eliminate SSE fast-to-deep DOM/scroll jitter and reuse cached SSE frames ([#4702](https://github.com/The-Vibe-Company/quivr/issues/4702)) ([bbd1d1a](https://github.com/The-Vibe-Company/quivr/commit/bbd1d1ad662e4374fdc469850c130b8fda889428))
+* **web:** pass include_media on image searches and use direct thumbnail_url when present in images.mjs ([#4693](https://github.com/The-Vibe-Company/quivr/issues/4693)) ([b5525e0](https://github.com/The-Vibe-Company/quivr/commit/b5525e0fbd3c546e64ee9274296562e8bbbb84c3))
+
 ## [2.26.0](https://github.com/The-Vibe-Company/quivr/compare/v2.25.7...v2.26.0) (2026-12-10)
 
 
