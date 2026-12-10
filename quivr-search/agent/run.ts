@@ -8,10 +8,8 @@
 // Nothing the browser receives comes from the model except answer text. Reasoning,
 // tool arguments and tool results are consumed here and never written.
 import { randomBytes, randomUUID } from "node:crypto";
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import {
   createUIMessageStream,
-  generateText,
   pruneMessages,
   stepCountIs,
   streamText,
@@ -25,6 +23,7 @@ import { AnswerGate } from "./gate.ts";
 import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
 import { connectMcp, type McpGateway } from "./mcp.ts";
 import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
+import { modelFor } from "./provider.ts";
 import type { ParsedRequest } from "./request.ts";
 import { buildTools } from "./tools.ts";
 import { Turn, type Chunk } from "./turn.ts";
@@ -33,7 +32,6 @@ import { rereadMatches, verifyCurrent, type Lookup } from "./verify.ts";
 /** The only text a browser gets about a failure. Never provider, engine or exception text. */
 export const FAILURE_TEXT = "L’agent n’a pas pu terminer la recherche. Réessayez dans un instant.";
 const ABSTENTION_TEXT = "Je n’ai trouvé aucune source qui permette de répondre à cette question.";
-const MAX_OUTPUT_TOKENS = 4096;
 
 export interface TurnLog {
   event: "agent_turn";
@@ -185,31 +183,30 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
       const mcp: McpGateway = await (deps.connect ?? connectMcp)({ url: config.mcpUrl, key: config.mcpKey, correlationId: messageId });
       try {
         const turn = new Turn({ scope: request.corpora, predicates: request.predicates, mode: request.mode, nonce, mcp, lookup: deps.lookup, signal, write, now });
-        const provider = createOpenAICompatible({
-          name: "azure-foundry",
-          baseURL: config.endpoint,
-          headers: { "api-key": config.apiKey },
-          includeUsage: true,
-          ...(deps.fetch ? { fetch: deps.fetch } : {}),
-        });
-        const model = provider.chatModel(request.model);
-        const providerOptions = { "azure-foundry": { max_completion_tokens: MAX_OUTPUT_TOKENS } };
+        const { model, providerOptions, settings, keepReasoning } = modelFor(config, request.model, deps.fetch);
         const today = (deps.today ?? (() => new Date().toISOString().slice(0, 10)))();
         const conversation: ModelMessage[] = request.history.map((m) => ({ role: m.role, content: m.text }));
         const question = request.history.at(-1)?.text ?? "";
 
         // 1. Research.
         const tools = buildTools(turn);
-        const research = await generateText({
+        let failure: unknown;
+        const research = streamText({
           model,
           system: researchSystem({ mode: request.mode, nonce, today, corpora: request.corpora.length }),
           messages: conversation,
           tools,
           stopWhen: stepCountIs(turn.budget.steps),
           providerOptions,
+          ...settings,
           abortSignal: signal,
+          // Errors of a stream are reported, not thrown: keep the first and raise it below.
+          onError: ({ error }) => {
+            failure ??= error;
+          },
           prepareStep: ({ stepNumber, messages }) => {
-            const compact = compactMessages(pruneMessages({ messages, reasoning: "all" }));
+            // Reasoning goes back only where the provider needs it to continue statelessly.
+            const compact = compactMessages(pruneMessages({ messages, reasoning: keepReasoning ? "none" : "all" }));
             const spent =
               turn.counts.search >= turn.budget.search && turn.counts.read >= turn.budget.read && turn.counts.facets >= turn.budget.facets;
             if (stepNumber >= turn.budget.steps - 1 || spent) {
@@ -220,7 +217,10 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             return { messages: compact };
           },
         });
-        const steps = research.steps.map((s) => ({ usage: s.usage }));
+        await research.consumeStream({ onError: (error) => void (failure ??= error) });
+        signal.throwIfAborted();
+        if (failure) throw failure;
+        const steps = (await research.steps).map((s) => ({ usage: s.usage }));
 
         // 2. Verify.
         turn.phase("verify");
@@ -257,6 +257,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           const notes: string[] = [];
           if (turn.lowConfidence) notes.push("le moteur a signalé low_confidence : rien de convaincant n’a été trouvé.");
           if (turn.budgetExhausted) notes.push("la recherche a atteint son budget : la réponse peut être incomplète.");
+          let synthesisFailure: unknown;
           const result = streamText({
             model,
             system: synthesisSystem({ nonce, today }),
@@ -265,7 +266,11 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
               { role: "user", content: synthesisPrompt({ question, evidence: offered.map((e) => frameEvidence(e, nonce)).join("\n\n"), notes }) },
             ],
             providerOptions,
+            ...settings,
             abortSignal: signal,
+            onError: ({ error }) => {
+              synthesisFailure ??= error;
+            },
           });
           const ui = result.toUIMessageStream<never>({ sendStart: false, sendFinish: false, sendReasoning: false, sendSources: false, onError: () => FAILURE_TEXT });
           let open = false;
@@ -282,7 +287,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
               write({ type: "text-end", id: textId });
               open = false;
             } else if (raw.type === "error") {
-              throw new Error("synthesis failed");
+              throw synthesisFailure ?? new Error("synthesis failed");
             }
           }
           if (open) write({ type: "text-end", id: textId });

@@ -9,10 +9,11 @@ It is off unless configured. With it off, `GET /demo/session` reports `agent_ena
 | Variable | Meaning |
 | --- | --- |
 | `DEMO_AGENT_ENABLED` | `true` turns the agent on. Anything else, or a missing setting below, leaves it off; the server logs which setting is missing, never its value |
-| `AZURE_FOUNDRY_ENDPOINT` | Base URL of an OpenAI-compatible endpoint (`https`, or `http` on loopback for a stub), for example `https://<resource>.services.ai.azure.com/openai/v1`. The agent calls its `/chat/completions` |
+| `AZURE_FOUNDRY_ENDPOINT` | Base URL of an OpenAI-compatible endpoint (`https`, or `http` on loopback for a stub), for example `https://<resource>.services.ai.azure.com/openai/v1`. The agent calls its `/chat/completions` or `/responses`, per deployment (`AZURE_FOUNDRY_MODEL_APIS`) |
 | `AZURE_FOUNDRY_KEY` | The endpoint's key, sent as the `api-key` header. Server-only |
 | `AZURE_FOUNDRY_MODEL` | Default model id. Listed in `agent_models` even when `AZURE_FOUNDRY_MODELS` omits it |
 | `AZURE_FOUNDRY_MODELS` | Comma-separated model ids a request may choose. A request naming any other model gets 400 |
+| `AZURE_FOUNDRY_MODEL_APIS` | Comma-separated `<model id>=chat\|responses` pairs naming the API each listed deployment is called through; a deployment not named uses `chat`. Name `responses` for a deployment whose Chat Completions refuses tools (it answers 400): it is then called stateless, with `store: false` and its reasoning handed back encrypted. A pair that names an unlisted model or an unknown API turns the agent off, with the reason in the log. Example: `gpt-deployment=responses` |
 | `QUIVR_MCP_URL` | The MCP endpoint; defaults to `QUIVR_API_URL` plus `/mcp` |
 | `QUIVR_MCP_READ_API_KEY` | A read-only key for the MCP endpoint; falls back to `QUIVR_API_KEY` |
 | `DEMO_AGENT_MAX_CONCURRENCY` | Turns one instance runs at once (default 16); beyond it a request gets 429. A technical guard, not a limit for any user |

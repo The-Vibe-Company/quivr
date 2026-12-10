@@ -146,14 +146,18 @@ test("SIGTERM stops new work, lets a turn in flight finish, then ends the proces
   assert.equal(modelRequests.length, 1);
 
   child.kill("SIGTERM");
-  // No new connection is accepted while the turn finishes.
+  // The instance reports itself unhealthy (503), or no longer accepts connections: a connection that
+  // was open when it began to close may still be served, so either answer shows the drain has begun.
   const deadline = AbortSignal.timeout(5000);
   for (;;) {
-    const refused = await fetch(`${base}/healthz`).then(() => false, () => true);
-    if (refused) break;
-    if (deadline.aborted) assert.fail("the server kept accepting connections after SIGTERM");
+    const health = await fetch(`${base}/healthz`).then((r) => r.status, () => "refused");
+    if (health === 503 || health === "refused") break;
+    if (deadline.aborted) assert.fail(`the server still reported healthy after SIGTERM (${health})`);
     await delay(10);
   }
+  // No new agent work is taken either way.
+  const another = await postJson(`${base}/demo/agent/stream`, question("Autre ?"), { origin: base }).then((r) => r.status, () => "refused");
+  assert.ok(another === 503 || another === "refused", `a new turn was accepted during the drain (${another})`);
   assert.equal(child.exitCode, null, "the process waits for the turn in flight");
   assert.equal(child.signalCode, null);
 

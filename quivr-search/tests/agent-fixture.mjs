@@ -5,9 +5,9 @@ import http from "node:http";
 import { DefaultChatTransport, readUIMessageStream } from "ai";
 import { createResearchAgent } from "../agent/index.ts";
 import { createStubMcp, lookupStub, STUB_KEY } from "../agent/stub/mcp.mjs";
-import { createStubModel, defaultScript, REASONING_CANARY, STUB_MODEL_KEY } from "../agent/stub/model.mjs";
+import { createStubModel, defaultScript, ENCRYPTED_REASONING, REASONING_CANARY, STUB_MODEL_KEY } from "../agent/stub/model.mjs";
 
-export { REASONING_CANARY, STUB_KEY, STUB_MODEL_KEY };
+export { ENCRYPTED_REASONING, REASONING_CANARY, STUB_KEY, STUB_MODEL_KEY };
 
 /** The text of the document the stub engine serves as `rec_bridge`'s current Version. */
 export const BRIDGE_TEXT =
@@ -24,7 +24,8 @@ export const say = (text) => ({ reasoning: REASONING_CANARY, text });
 const flat = (content) => (typeof content === "string" ? content : (content ?? []).map((p) => p.text ?? "").join(""));
 
 /** The model's view: everything the hosted model was sent in a request, as one string. */
-export const seenBy = (request) => JSON.stringify(request.messages) + (request.system ?? "");
+export const seenBy = (request) =>
+  JSON.stringify(request.messages ?? []) + JSON.stringify(request.input ?? []) + (request.system ?? "") + (request.instructions ?? "");
 
 /** The handle the evidence ledger gave the passage that starts with `snippet`, read from what the model received. */
 export function handleOf(request, snippet) {

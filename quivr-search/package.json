@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@ai-sdk/mcp": "^1.0.110",
+    "@ai-sdk/openai": "^3.0.148",
     "@ai-sdk/openai-compatible": "^2.0.96",
     "@ai-sdk/react": "^3.0.348",
     "@phosphor-icons/react": "^2.1.10",

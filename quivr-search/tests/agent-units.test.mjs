@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { passagesOf, sliceCodePoints } from "../agent/codepoints.ts";
-import { readAgentConfig, sessionFields } from "../agent/config.ts";
+import { apiOf, readAgentConfig, sessionFields } from "../agent/config.ts";
 import { admitHit, admitPart, modelMetadata } from "../agent/egress.ts";
 import { AnswerGate } from "../agent/gate.ts";
 import { EvidenceLedger, frameEvidence } from "../agent/ledger.ts";
@@ -122,6 +122,18 @@ test("configuration enables the agent only when complete, lists the default, and
   assert.match(off({ AZURE_FOUNDRY_ENDPOINT: "http://remote.example.test/v1" }).reason, /https/u);
   assert.equal(off({ AZURE_FOUNDRY_ENDPOINT: "http://127.0.0.1:9/v1" }).enabled, true, "plain http is for a loopback stub only");
   assert.deepEqual(sessionFields(off({ AZURE_FOUNDRY_KEY: "" })), { agent_enabled: false, agent_models: [], agent_default_model: "" });
+
+  // Each deployment's API: Chat Completions unless listed as `responses`.
+  const apis = (value) => off({ AZURE_FOUNDRY_MODELS: "alpha,beta", AZURE_FOUNDRY_MODEL_APIS: value });
+  assert.deepEqual(apis(" alpha = responses , beta=chat ").apis, { alpha: "responses", beta: "chat" });
+  assert.deepEqual([apiOf(apis("alpha=responses"), "alpha"), apiOf(apis("alpha=responses"), "beta"), apiOf(apis(""), "alpha")], ["responses", "chat", "chat"]);
+  // A typo disables the agent and says where; it never sends a deployment to the API that refuses its tools.
+  for (const bad of ["alpha=stream", "alpha", "gamma=responses", "=responses"]) {
+    const refused = apis(bad);
+    assert.equal(refused.enabled, false, bad);
+    assert.match(refused.reason, /^AZURE_FOUNDRY_MODEL_APIS has an entry that is not/u);
+    assert.ok(!refused.reason.includes("gamma") && !refused.reason.includes("stream"), "the entry itself is not echoed");
+  }
 });
 
 test("the egress fence admits text and audio and drops what shows as a photo or comes from one", () => {
