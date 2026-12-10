@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -12,6 +14,187 @@ import (
 )
 
 var snapshotModalities = [...]string{"", content.ModalityText, content.ModalityImage, content.ModalityAudio, content.ModalityVideo}
+
+// Hard memory and cardinality ceilings for in-process sliced snapshot
+// accumulation. Generously accommodates normal corpora plus multiple 100k-day
+// datetime fields (~2.2 MiB each), while preventing high-cardinality fields on
+// 100M+ corpora from OOM-killing the API process.
+const (
+	facetSnapshotMaxAccumulatorEntries = 1_000_000
+	facetSnapshotMaxAccumulatorBytes   = 64 << 20 // 64 MiB of tracked raw value bytes
+)
+
+var errSnapshotCardinalityExceeded = errors.New("facet snapshot accumulator cardinality budget exceeded")
+
+// snapshotSlice is a half-open range [lower, upper) over records.id COLLATE "C".
+// An omitted lower bound means (-inf, upper); an omitted upper bound means [lower, +inf).
+type snapshotSlice struct {
+	lower    string
+	upper    string
+	hasLower bool
+	hasUpper bool
+}
+
+func facetSnapshotSliceCount(estimatedRecords int64) int {
+	if estimatedRecords <= facetSnapshotSliceThreshold {
+		return 1
+	}
+	slices := facetSnapshotMinSlices
+	for slices < facetSnapshotMaxSlices && int64(slices)*facetSnapshotSliceTarget < estimatedRecords {
+		slices <<= 1
+	}
+	return slices
+}
+
+// facetSnapshotSlices partitions the entire records.id COLLATE "C" keyspace
+// into disjoint half-open ranges aligned on uniform 3-hex-digit record_
+// prefixes. Slice 0 is unbounded below (-inf, b_1) and the final slice is
+// unbounded above [b_{n-1}, +inf), so records with arbitrary or non-hex IDs
+// are never missed and never double-counted.
+func facetSnapshotSlices(count int) []snapshotSlice {
+	if count <= 1 {
+		return []snapshotSlice{{}}
+	}
+	n := 2
+	for n < count && n < facetSnapshotHexSpan {
+		n <<= 1
+	}
+	step := facetSnapshotHexSpan / n
+	out := make([]snapshotSlice, n)
+	for i := range n {
+		if i > 0 {
+			out[i].lower = fmt.Sprintf("%s%03x", recordIDPrefix, i*step)
+			out[i].hasLower = true
+		}
+		if i+1 < n {
+			out[i].upper = fmt.Sprintf("%s%03x", recordIDPrefix, (i+1)*step)
+			out[i].hasUpper = true
+		}
+	}
+	return out
+}
+
+type facetSnapshotAccumulator struct {
+	fields       []content.FacetField
+	counts       [len(snapshotModalities)]int64
+	maxEntries   int
+	maxBytes     int64
+	totalEntries int
+	totalBytes   int64
+	// buckets[fieldIdx][rawJSONValue] -> index into entryCounts so repeated
+	// hits across slices update counts in place with zero string allocations.
+	buckets     []map[string]int
+	entryCounts [][len(snapshotModalities)]int64
+}
+
+func newFacetSnapshotAccumulator(fields []content.FacetField) *facetSnapshotAccumulator {
+	return newFacetSnapshotAccumulatorWithBudget(fields, facetSnapshotMaxAccumulatorEntries, facetSnapshotMaxAccumulatorBytes)
+}
+
+func newFacetSnapshotAccumulatorWithBudget(fields []content.FacetField, maxEntries int, maxBytes int64) *facetSnapshotAccumulator {
+	buckets := make([]map[string]int, len(fields))
+	for i := range buckets {
+		buckets[i] = make(map[string]int)
+	}
+	return &facetSnapshotAccumulator{
+		fields:     fields,
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		buckets:    buckets,
+	}
+}
+
+func (a *facetSnapshotAccumulator) addMembership(mask int, count int64) {
+	if count == 0 {
+		return
+	}
+	for mode := 1; mode < len(snapshotModalities); mode++ {
+		if mask&(1<<(mode-1)) != 0 {
+			a.counts[mode] += count
+		}
+	}
+}
+
+func (a *facetSnapshotAccumulator) addValue(mask, field int, value []byte, count int64) error {
+	if count == 0 || field < 0 || field >= len(a.buckets) {
+		return nil
+	}
+	m := a.buckets[field]
+	idx, ok := m[string(value)]
+	if !ok {
+		nextEntries := a.totalEntries + 1
+		nextBytes := a.totalBytes + int64(len(value))
+		if (a.maxEntries > 0 && nextEntries > a.maxEntries) || (a.maxBytes > 0 && nextBytes > a.maxBytes) {
+			return fmt.Errorf("%w: entries=%d bytes=%d", errSnapshotCardinalityExceeded, nextEntries, nextBytes)
+		}
+		a.totalEntries = nextEntries
+		a.totalBytes = nextBytes
+		idx = len(a.entryCounts)
+		a.entryCounts = append(a.entryCounts, [len(snapshotModalities)]int64{})
+		m[string(value)] = idx
+	}
+	c := &a.entryCounts[idx]
+	c[0] += count
+	for mode := 1; mode < len(snapshotModalities); mode++ {
+		if mask&(1<<(mode-1)) != 0 {
+			c[mode] += count
+		}
+	}
+	return nil
+}
+
+func (a *facetSnapshotAccumulator) build() facetSnapshot {
+	type rankedBucket struct {
+		val   string
+		count int64
+	}
+	var modeBuckets [len(snapshotModalities)][][]rawBucket
+	for mode := range modeBuckets {
+		modeBuckets[mode] = make([][]rawBucket, len(a.fields))
+		for i, f := range a.fields {
+			limit := max(f.Limit, 0)
+			if limit == 0 || len(a.buckets[i]) == 0 {
+				continue
+			}
+			ranked := make([]rankedBucket, 0, len(a.buckets[i]))
+			for val, idx := range a.buckets[i] {
+				if n := a.entryCounts[idx][mode]; n > 0 {
+					ranked = append(ranked, rankedBucket{val: val, count: n})
+				}
+			}
+			sort.Slice(ranked, func(x, y int) bool {
+				if ranked[x].count != ranked[y].count {
+					return ranked[x].count > ranked[y].count
+				}
+				return ranked[x].val < ranked[y].val
+			})
+			if len(ranked) > limit {
+				ranked = ranked[:limit]
+			}
+			if f.Type == "datetime" {
+				sort.Slice(ranked, func(x, y int) bool {
+					return ranked[x].val < ranked[y].val
+				})
+			}
+			values := make([]rawBucket, len(ranked))
+			for j, r := range ranked {
+				values[j] = rawBucket{Value: json.RawMessage(r.val), Count: r.count}
+			}
+			modeBuckets[mode][i] = values
+		}
+	}
+	snap := facetSnapshot{
+		Fields:     snapshotFields(a.fields, modeBuckets[0]),
+		Modalities: make(map[string]snapshotModality, len(snapshotModalities)-1),
+	}
+	for i, mode := range snapshotModalities[1:] {
+		snap.Modalities[mode] = snapshotModality{
+			Count:  a.counts[i+1],
+			Fields: snapshotFields(a.fields, modeBuckets[i+1]),
+		}
+	}
+	return snap
+}
 
 // The route fence, membership and counts share one statement snapshot. In
 // particular, publication cannot land between the unfiltered and modal counts.
@@ -62,13 +245,41 @@ func (s RecordStore) buildFacetSnapshot(ctx context.Context, tx pgx.Tx, org stri
 	return snap, nil
 }
 
+func (s RecordStore) scanFacetSnapshotSlice(ctx context.Context, tx pgx.Tx, org string, q content.FacetQuery, slice snapshotSlice, acc *facetSnapshotAccumulator) error {
+	sql, args := facetSnapshotCountsSQLForSlice(ctx, org, q, &slice)
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		return err
+	}
+	var routeOK bool
+	var mask, field int
+	var value []byte
+	var count int64
+	_, err = pgx.ForEachRow(rows, []any{&routeOK, &mask, &field, &value, &count}, func() error {
+		if !routeOK {
+			return errSnapshotRouteChanged
+		}
+		if field < 0 {
+			acc.addMembership(mask, count)
+			return nil
+		}
+		return acc.addValue(mask, field, value, count)
+	})
+	return err
+}
+
 func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuery) (string, []any) {
+	return facetSnapshotCountsSQLForSlice(ctx, org, q, nil)
+}
+
+func facetSnapshotCountsSQLForSlice(ctx context.Context, org string, q content.FacetQuery, slice *snapshotSlice) (string, []any) {
 	route := q.Records.FilterRoutes[0]
 	args := []any{org, route.CorpusID, route.GenerationID}
 	bind := func(value any) string {
 		args = append(args, value)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	sliced := slice != nil
 	fieldNames := make([]string, len(q.Fields))
 	limits := make([]int, len(q.Fields))
 	dates := make([]bool, len(q.Fields))
@@ -104,13 +315,22 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
 	// Filter the generation and the corpus before aggregating one mask per
 	// Version. Only the NULL branch opens the legacy segment index.
 	acl := visibilityPredicate(ctx, &args, "records")
+	var sliceCond strings.Builder
+	if sliced {
+		if slice.hasLower {
+			sliceCond.WriteString(` AND records.id COLLATE "C">=` + bind(slice.lower))
+		}
+		if slice.hasUpper {
+			sliceCond.WriteString(` AND records.id COLLATE "C"<` + bind(slice.upper))
+		}
+	}
 	sql := `/* facet snapshot */ WITH route AS MATERIALIZED (
  SELECT COALESCE(` + routedGenerationSQL("$1", "$2") + `=$3,false) AS ok
  ), eligible AS MATERIALIZED (
  SELECT records.current_version_id AS version_id,CASE WHEN conflict.version_id IS NULL THEN records.current_modality_mask END AS current_modality_mask FROM records
  LEFT JOIN record_modality_conflicts conflict ON (conflict.organization,conflict.version_id)=(records.organization,records.current_version_id)
  JOIN record_versions v ON (v.organization,v.id)=(records.organization,records.current_version_id)
- WHERE (records.organization,records.corpus_id)=($1,$2) AND (SELECT ok FROM route)
+ WHERE records.organization=$1 AND records.corpus_id=$2` + sliceCond.String() + ` AND (SELECT ok FROM route)
  AND NOT COALESCE((SELECT c.archived FROM corpora c WHERE (c.organization,c.id)=($1,$2)),false)
  AND ` + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.") + acl + `
  ), covered AS (
@@ -122,11 +342,21 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
  GROUP BY pc.version_id
  ), members AS MATERIALIZED (
  SELECT e.version_id,COALESCE(c.mask,0) AS mask FROM eligible e LEFT JOIN covered c USING (version_id)
- ), modes(mode,bit) AS (VALUES (0,0),(1,1),(2,2),(3,4),(4,8)),
+ )`
+	if !sliced {
+		sql += `, modes(mode,bit) AS (VALUES (0,0),(1,1),(2,2),(3,4),(4,8))`
+	}
+	sql += `,
  membership AS (
  SELECT mask,count(*) AS documents FROM members GROUP BY mask
  )`
 	if len(q.Fields) == 0 {
+		if sliced {
+			return sql + `
+ SELECT ok,0,-1,NULL::jsonb,0::bigint FROM route
+ UNION ALL
+ SELECT true,mask,-1,NULL::jsonb,documents::bigint FROM membership`, args
+		}
 		sql += `, buckets AS (
  SELECT NULL::integer AS mode,NULL::integer AS idx,NULL::jsonb AS value,NULL::bigint AS count
  WHERE false
@@ -142,10 +372,19 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
  SELECT ready, CASE WHEN ready OR retired THEN false ELSE ` + filterIndexesValidSQL + `
  AND NOT EXISTS(SELECT FROM projection_metadata WHERE organization=$1 AND generation_id=$3 AND NOT filter_indexed) END AS legacy
  FROM status
- ), specification AS (
+ ), specification AS (`
+		if sliced {
+			sql += `
+ SELECT (f.ordinal-1)::integer AS idx,f.field,f.is_date,f.legacy
+ FROM unnest(` + bind(fieldNames) + `::text[],` + bind(dates) + `::boolean[],` + bind(legacyFields) + `::boolean[])
+ WITH ORDINALITY AS f(field,is_date,legacy,ordinal)`
+		} else {
+			sql += `
  SELECT (f.ordinal-1)::integer AS idx,f.field,f.is_date,f.lim,f.legacy
  FROM unnest(` + bind(fieldNames) + `::text[],` + bind(dates) + `::boolean[],` + bind(limits) + `::integer[],` + bind(legacyFields) + `::boolean[])
- WITH ORDINALITY AS f(field,is_date,lim,legacy,ordinal)
+ WITH ORDINALITY AS f(field,is_date,lim,legacy,ordinal)`
+		}
+		sql += `
  ), compact_counts AS (
  SELECT spec.idx,m.mask,p.scope_id,p.field_id,p.val_id,count(*) AS documents
  FROM facet_scopes s JOIN facet_versions v USING (scope_id)
@@ -181,7 +420,21 @@ func facetSnapshotCountsSQL(ctx context.Context, org string, q content.FacetQuer
    ELSE to_jsonb(to_char(date '0001-01-01'+day::integer,'YYYY-MM-DD"T"HH24:MI:SS"Z"')) END,documents
  FROM legacy_counts
  UNION ALL ` + strings.Join(arms, " UNION ALL ") + `
- ), totals AS (
+ )`
+		if sliced {
+			return sql + `, slice_totals AS (
+ SELECT mask,idx,value,sum(documents)::bigint AS count
+ FROM values_by_mask
+ WHERE value IS NOT NULL
+ GROUP BY mask,idx,value
+ )
+ SELECT ok,0,-1,NULL::jsonb,0::bigint FROM route
+ UNION ALL
+ SELECT true,mask,-1,NULL::jsonb,documents::bigint FROM membership
+ UNION ALL
+ SELECT true,mask,idx,value,count FROM slice_totals`, args
+		}
+		sql += `, totals AS (
  SELECT mode,idx,value,sum(documents)::bigint AS count
  FROM values_by_mask v JOIN modes ON bit=0 OR (mask & bit)<>0
  WHERE value IS NOT NULL GROUP BY mode,idx,value
