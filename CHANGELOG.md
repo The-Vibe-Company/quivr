@@ -1,5 +1,38 @@
 # Changelog
 
+## [2.25.6](https://github.com/The-Vibe-Company/quivr/compare/v2.25.5...v2.25.6) (2026-12-10)
+
+
+### Bug Fixes
+
+* **web:** make audio focus-prefetch order deterministic and reset SourceLogo scratch on error ([#4605](https://github.com/The-Vibe-Company/quivr/issues/4605)) ([3294539](https://github.com/The-Vibe-Company/quivr/commit/3294539ae33295a12e8cfc48799d8c24b6c49451))
+
+
+### Performance Improvements
+
+* **bff:** use ring buffer, cached summaries, and quote-free fast path in phases.mjs ([#4599](https://github.com/The-Vibe-Company/quivr/issues/4599)) ([a19922e](https://github.com/The-Vibe-Company/quivr/commit/a19922e8ebe514d2cf04b4e64e76601bac8b7106))
+* **ci:** batch git blob reads and deduplicate pglast SQL parses in migration_policy.py ([#4596](https://github.com/The-Vibe-Company/quivr/issues/4596)) ([844795a](https://github.com/The-Vibe-Company/quivr/commit/844795adb145c2d875ce4a9f1615147d3ad4af78))
+* **ci:** prune skipped dirs in single os.walk and fast-path Go import scanning in plugin_boundary.py ([#4602](https://github.com/The-Vibe-Company/quivr/issues/4602)) ([eb1b7dd](https://github.com/The-Vibe-Company/quivr/commit/eb1b7dd7b0330e7f95c790fd9c6400bc8d0a9404))
+* **logging:** guard regex sanitization with fast byte probes, precompile secret replacer, and avoid allocs in sensitiveKey/Handle ([#4606](https://github.com/The-Vibe-Company/quivr/issues/4606)) ([31a68bd](https://github.com/The-Vibe-Company/quivr/commit/31a68bd332adca4a80fff6356087936b4fc07826))
+* **newsroom-retrieve:** index compiled genre phrases by first token and eliminate intermediate slice allocs in genre.go ([#4591](https://github.com/The-Vibe-Company/quivr/issues/4591)) ([9fffedd](https://github.com/The-Vibe-Company/quivr/commit/9fffedd565c2493a42dd0f3fe63667250549d6c4))
+* **observability:** skip NormalizeQuery when record_query_text is off and eliminate slice/string churn in Key and NormalizeQuery ([#4616](https://github.com/The-Vibe-Company/quivr/issues/4616)) ([5bc6fb8](https://github.com/The-Vibe-Company/quivr/commit/5bc6fb8322196d2884dd0e4fe643a1d655a7927d))
+* **plugins:** fuse clean() into a single UTF-8/whitespace pass and use SIMD bytes.IndexByte in image-metadata ([#4595](https://github.com/The-Vibe-Company/quivr/issues/4595)) ([61ee828](https://github.com/The-Vibe-Company/quivr/commit/61ee828bc114736a3b820baf67f4aaa3ff45ffb9))
+* **plugins:** single-pass embed_query validation, zero-roundtrip provenance check, and struct-keyed sourceRangeIssues in ingestion ([#4612](https://github.com/The-Vibe-Company/quivr/issues/4612)) ([d08c2f0](https://github.com/The-Vibe-Company/quivr/commit/d08c2f07878327ab63e932a84a862270d94fdf5a))
+* **plugins:** single-pass strict search-answer decoding, lazy error paths, and O(1) Served index in retrieval ([#4601](https://github.com/The-Vibe-Company/quivr/issues/4601)) ([ed75f0b](https://github.com/The-Vibe-Company/quivr/commit/ed75f0bb5ab5753e0dbe2e7510a9ab3f9ee943dc))
+* **plugins:** validate JSON-safe extension data directly and use RWMutex for the schema cache ([#4604](https://github.com/The-Vibe-Company/quivr/issues/4604)) ([4c94053](https://github.com/The-Vibe-Company/quivr/commit/4c940533a42b19ff1fe18d63440951a80f05bb8d))
+* **postgres:** pipeline Withdraw locks, lookup, record update, and durable facts into two pgx.Batches in submissions ([#4615](https://github.com/The-Vibe-Company/quivr/issues/4615)) ([31d3ab8](https://github.com/The-Vibe-Company/quivr/commit/31d3ab8e73bd79feb8c948623571d1825aa7c11a))
+* **sdk-go:** avoid rune allocs and O(N^2) JSON budgeting in common metadata ([#4592](https://github.com/The-Vibe-Company/quivr/issues/4592)) ([e298e05](https://github.com/The-Vibe-Company/quivr/commit/e298e05cf5f3935e2f74db0f35dc1d2dfe674383))
+* **sdk-go:** cache API feature flags, use typed response struct, and pre-size maps in retrieval.go ([#4594](https://github.com/The-Vibe-Company/quivr/issues/4594)) ([f2bb99e](https://github.com/The-Vibe-Company/quivr/commit/f2bb99ea2bd77f85ed55f8364c6890a3d41c643f))
+* **sdk-go:** fast-path keyless credentials and skip redundant JSON escaping in redact.go ([#4598](https://github.com/The-Vibe-Company/quivr/issues/4598)) ([be16e38](https://github.com/The-Vibe-Company/quivr/commit/be16e3801f886dcc84961f816ce8147f6ede09e7))
+* **sdk-go:** replace global compiledMu Mutex with lock-free sync.Map in schema.go ([#4611](https://github.com/The-Vibe-Company/quivr/issues/4611)) ([7f07344](https://github.com/The-Vibe-Company/quivr/commit/7f07344a3b828b2856400747082b970b195b1a59))
+* **sdk-python:** cache manifest negotiation, digest and validators ([#4608](https://github.com/The-Vibe-Company/quivr/issues/4608)) ([c82b546](https://github.com/The-Vibe-Company/quivr/commit/c82b54653e70400d4a6314b696d86909c126af7f))
+* **signals:** add ASCII single-pass fast path in foldText/foldTokens and stream title and lead in shingles ([#4597](https://github.com/The-Vibe-Company/quivr/issues/4597)) ([d256777](https://github.com/The-Vibe-Company/quivr/commit/d256777a1b3ed58401526dec4decb875dcc32b4b))
+* **weaviate:** parallelize truncated-segment inventory probes and chunk waves in UpdateLexicalText ([#4593](https://github.com/The-Vibe-Company/quivr/issues/4593)) ([a2b6b6c](https://github.com/The-Vibe-Company/quivr/commit/a2b6b6c6934af5215fd2f369a6f3a57020adabab))
+* **web:** eliminate duplicate admin fetch and coalesce stream timers ([#4600](https://github.com/The-Vibe-Company/quivr/issues/4600)) ([d766b46](https://github.com/The-Vibe-Company/quivr/commit/d766b463f835e32ed395746d5cd8a37896c408a1))
+* **web:** gate 1Hz clock updates to running timelines and memoize Gantt derivation in TimelinePanel.tsx ([#4610](https://github.com/The-Vibe-Company/quivr/issues/4610)) ([acff436](https://github.com/The-Vibe-Company/quivr/commit/acff436b58ffa6c0dd29ed374ccd9fe91e27c332))
+* **web:** memoize AlertForm expression derivations and AlertPreview feed stats with LRU preview cache ([#4617](https://github.com/The-Vibe-Company/quivr/issues/4617)) ([764a4a4](https://github.com/The-Vibe-Company/quivr/commit/764a4a4ad992cb73db000f1ced5f9b568f38a00d))
+* **web:** overlap query image upload with data-URL preview read and stabilize drop handlers ([#4614](https://github.com/The-Vibe-Company/quivr/issues/4614)) ([f3e5afb](https://github.com/The-Vibe-Company/quivr/commit/f3e5afb848d707d61285ae6641f76c95fc6f7256))
+
 ## [2.25.5](https://github.com/The-Vibe-Company/quivr/compare/v2.25.4...v2.25.5) (2026-12-10)
 
 
