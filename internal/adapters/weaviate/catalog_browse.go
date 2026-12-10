@@ -7,7 +7,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -22,6 +24,8 @@ const (
 	catalogAcceptedAt    = "acceptedAt"
 	catalogIndexed       = "catalogIndexed"
 	catalogSchemaRefresh = 30 * time.Second
+	// catalogLegacyCap bounds the routes remembered as free of legacy items.
+	catalogLegacyCap = 4096
 )
 
 var errCatalogBrowseUnavailable = errors.New("catalog item index unavailable")
@@ -98,6 +102,71 @@ func (s *Store) checkCatalogSchema(ctx context.Context, collection string) error
 		return errCatalogBrowseUnavailable
 	}
 	return nil
+}
+
+// catalogLegacyKey names one projection route of one Store. The weak store
+// pointer keeps the process-wide cache from retaining closed stores.
+type catalogLegacyKey struct {
+	store                                   weak.Pointer[Store]
+	collection, org, corpusID, generationID string
+}
+
+// catalogLegacyCache remembers, for catalogSchemaRefresh, routes whose
+// legacy-item probe found nothing. Only clean probes are recorded: a route
+// with legacy items or a failed probe is probed again on the next open, so a
+// generation that finishes its upgrade becomes browsable immediately.
+type catalogLegacyCache struct {
+	mu     sync.Mutex
+	expiry map[catalogLegacyKey]time.Time
+}
+
+var catalogLegacyClean catalogLegacyCache
+
+func (c *catalogLegacyCache) fresh(key catalogLegacyKey, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	expiry, ok := c.expiry[key]
+	if ok && !now.Before(expiry) {
+		delete(c.expiry, key)
+		return false
+	}
+	return ok
+}
+
+// record keeps at most catalogLegacyCap entries. When full it drops one
+// arbitrary entry in constant time: forgetting a clean route only costs a
+// probe, and lookups drop expired entries.
+func (c *catalogLegacyCache) record(key catalogLegacyKey, expiry time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.expiry == nil {
+		c.expiry = make(map[catalogLegacyKey]time.Time)
+	}
+	if _, ok := c.expiry[key]; !ok && len(c.expiry) >= catalogLegacyCap {
+		for k := range c.expiry {
+			delete(c.expiry, k)
+			break
+		}
+	}
+	c.expiry[key] = expiry
+}
+
+// catalogLegacyFree reports whether a route holds no pre-upgrade item, the
+// items written before catalogIndexed existed. A clean answer is reused for
+// catalogSchemaRefresh, the same staleness the schema probe accepts.
+func (s *Store) catalogLegacyFree(ctx context.Context, org string, route retrieval.Route, base filter) (bool, error) {
+	key := catalogLegacyKey{weak.Make(s), route.Generation.Collection, org, route.CorpusID, route.Generation.ID}
+	now := time.Now()
+	if catalogLegacyClean.fresh(key, now) {
+		return true, nil
+	}
+	legacy := filter{operator: pb.Filters_OPERATOR_NOT_EQUAL, field: catalogIndexed, jsonKey: "valueBoolean", value: true}
+	found, err := s.projectionRows(ctx, route.Generation.Collection, and(base, legacy), 1, searchOrder{}, nil, false)
+	if err != nil || len(found) != 0 {
+		return false, err
+	}
+	catalogLegacyClean.record(key, now.Add(catalogSchemaRefresh))
+	return true, nil
 }
 
 type catalogRoute struct {
@@ -193,12 +262,11 @@ func (s *Store) OpenCatalogBrowse(ctx context.Context, scope corpus.Scope, q con
 			if tenantFrom(tctx) == "" {
 				base = and(base, equal("corpusId", route.CorpusID))
 			}
-			legacy := filter{operator: pb.Filters_OPERATOR_NOT_EQUAL, field: catalogIndexed, jsonKey: "valueBoolean", value: true}
-			found, err := s.projectionRows(tctx, route.Generation.Collection, and(base, legacy), 1, searchOrder{}, nil, false)
+			clean, err := s.catalogLegacyFree(tctx, scope.Organization, route, base)
 			if err != nil {
 				return err
 			}
-			if len(found) != 0 {
+			if !clean {
 				return errCatalogBrowseUnavailable
 			}
 			conditions := []filter{base, visibilityFilters[route.CorpusID]}
