@@ -152,7 +152,7 @@ func BenchmarkVersionMetadata(b *testing.B) {
 		scanned += visited
 	}
 	var offloaded int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM record_versions WHERE provenance='{}' AND extensions='{}'
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM record_versions WHERE provenance='{}'
  AND provenance_blob_id IS NOT NULL AND extensions_blob_id IS NOT NULL`).Scan(&offloaded); err != nil || offloaded != n {
 		b.Fatalf("offloaded %d/%d Versions: %v", offloaded, n, err)
 	}

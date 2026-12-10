@@ -791,18 +791,44 @@ func TestHotHydrateMultiRangeAndDecoupledLeads(t *testing.T) {
  WHERE (v.organization,v.id)=($1,$2) AND (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)`, f.org, versionID, mime)
 		}
 		defer sourceMIME("text/plain")
-		for _, tc := range []struct{ name, mime, extensions string }{
-			{"audio source", "audio/mpeg", `{}`},
-			{"video source", "video/mp4", `{}`},
-			{"inline transcript", "text/plain", `{"audio-transcribe.transcript":{"schema_version":"1","data":{"duration_ms":9000,"segments":[]}}}`},
+		// A non-empty object is the Version's compacted extensions object.
+		// Only an inline stub, which promises that it holds no transcript,
+		// lets a compacted Version skip the seek.
+		const transcript = `{"audio-transcribe.transcript":{"schema_version":"1","data":{"duration_ms":9000,"segments":[]}}}`
+		const stub = `{"quivr.metadata":{"schema_version":"1","data":{"language":"en"}}}`
+		for _, tc := range []struct {
+			name, mime, extensions, object string
+			skipped                        bool
+		}{
+			{name: "audio source", mime: "audio/mpeg", extensions: `{}`},
+			{name: "video source", mime: "video/mp4", extensions: `{}`},
+			{name: "inline transcript", mime: "text/plain", extensions: transcript},
+			{name: "compacted transcript", mime: "text/plain", extensions: `{}`, object: transcript},
+			{name: "compacted without a stub", mime: "text/plain", extensions: `{}`, object: stub},
+			{name: "audio source beside a stub", mime: "audio/mpeg", extensions: stub, object: stub},
+			{name: "text beside a stub", mime: "text/plain", extensions: stub, object: stub, skipped: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				sourceMIME(tc.mime)
 				exec(`UPDATE record_versions SET extensions=$3::jsonb WHERE organization=$1 AND id=$2`, f.org, versionID, tc.extensions)
-				defer exec(`UPDATE record_versions SET extensions='{}' WHERE organization=$1 AND id=$2`, f.org, versionID)
+				defer exec(`UPDATE record_versions SET extensions='{}',extensions_blob_id=NULL WHERE organization=$1 AND id=$2`, f.org, versionID)
+				if tc.object != "" {
+					blob, err := f.objects.Put(ctx, f.org, []byte(tc.object))
+					if err != nil {
+						t.Fatal(err)
+					}
+					exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES($1,'seek-gate',$2,$3,$4)`,
+						f.org, blob.Key, blob.SHA256, blob.Size)
+					defer exec(`DELETE FROM content_blobs WHERE organization=$1 AND blob_id='seek-gate'`, f.org)
+					exec(`UPDATE record_versions SET extensions_blob_id='seek-gate' WHERE organization=$1 AND id=$2`, f.org, versionID)
+				}
 				for _, cs := range [][]content.Candidate{canonical[at : at+1], projected[at : at+1]} {
 					got, _, err := hydrate(t, cs)
-					if media := got[0].Media; err != nil || media == nil || media.PartKey != "source" || media.Modality != content.ModalityAudio {
+					media := got[0].Media
+					if tc.skipped && (err != nil || media != nil) {
+						t.Fatalf("seek on a Version with a stub and no audio evidence: %+v, %v", got[0], err)
+					}
+					if !tc.skipped && (err != nil || media == nil || media.PartKey != "source" || media.Modality != content.ModalityAudio) {
 						t.Fatalf("audio Part on a no-image Version: %+v, %v", got[0], err)
 					}
 				}
