@@ -20,7 +20,7 @@ import { createPhaseWindow } from "./phases.mjs";
 import { activePlugins } from "./admin-plugins.mjs";
 import { corporaPicker, createViews } from "./views.mjs";
 import { demoCorpora } from "./corpora.mjs";
-import { createExplorer, createHistory, FROM_SEARCH_CACHE } from "./explore.mjs";
+import { createExplorer, createHistory, FROM_SEARCH_CACHE, predicatesOf } from "./explore.mjs";
 import { createImages } from "./images.mjs";
 import { createRecordReads } from "./record-reads.mjs";
 import { buildPageCsp, parseThumbnailImgOrigins } from "./csp.mjs";
@@ -1919,11 +1919,13 @@ async function handle(req, res) {
         if (res.destroyed) left.abort();
         const facets = await explorer.facets(url.searchParams, left.signal);
         const accuracy = url.searchParams.get("accuracy") || process.env.QUIVR_DEMO_FACET_ACCURACY;
-        // Recheck scope on reuse so an ETag cannot bypass a dropped corpus.
-        await send(res, 200, facets, accuracy === "fast" && !facets.approximate ? {
-          "Cache-Control": "private, no-cache",
+        const cacheable = accuracy === "fast" &&
+          !predicatesOf(url.searchParams.get("metadata")).length &&
+          !url.searchParams.get("window") && !url.searchParams.get("modality");
+        await send(res, 200, facets, {
+          "Cache-Control": cacheable ? "private, max-age=30, stale-while-revalidate=300" : "no-store",
           Vary: "Accept-Encoding, Cookie",
-        } : {});
+        }, { etag: cacheable });
         return;
       }
       const explored = path.match(/^\/demo\/explore\/records\/([\w-]+)$/);
@@ -2441,4 +2443,23 @@ server.headersTimeout = 66_000;
 server.listen(port, host, () => {
   console.log(`Quivr demo listening on ${host}:${server.address().port}`);
   corpora.check().then((problem) => problem && console.error(problem));
+  // The production entry point warms the same request as the opening sidebar.
+  // Node test subprocesses inherit NODE_TEST_CONTEXT and can opt in explicitly.
+  if ((process.env.QUIVR_DEMO_WARM_FACETS ?? (process.env.NODE_TEST_CONTEXT ? "false" : "true")) === "true") {
+    const warming = new AbortController();
+    const warm = async () => {
+      try {
+        await corpora.confirm();
+        await explorer.warmDefaultFacets(warming.signal);
+      } catch {
+        // Best effort: a failed warm must leave the request path available.
+      }
+    };
+    const timer = setInterval(warm, 5 * 60_000).unref();
+    server.once("close", () => {
+      clearInterval(timer);
+      warming.abort();
+    });
+    void warm();
+  }
 });
