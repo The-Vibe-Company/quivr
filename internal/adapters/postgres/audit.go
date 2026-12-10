@@ -66,20 +66,19 @@ func (s AuditStore) recordAttempt(ctx context.Context, e *audit.Event, command f
 		if errors.Is(err, audit.ErrReadOnly) {
 			// Estimates may cache confirmation facts; commit those read-side writes
 			// while excluding the estimate itself from the sensitive-action trail.
-			if err = action.Commit(ctx); err != nil {
-				return err
-			}
+			// COMMIT releases the open savepoint, so no RELEASE round trip.
 			return tx.Commit(ctx)
 		}
 		return err
 	}
-	if e.Outcome == "accepted" {
-		err = action.Commit(ctx)
-	} else {
-		err = action.Rollback(ctx)
-	}
-	if err != nil {
-		return err
+	// An accepted action keeps its savepoint open: the audit row joins it and
+	// COMMIT releases both, saving a RELEASE SAVEPOINT round trip. Any failure
+	// before COMMIT is undone by the deferred outer rollback. A refused action
+	// must still discard its writes while the audit row commits.
+	if e.Outcome != "accepted" {
+		if err := action.Rollback(ctx); err != nil {
+			return err
+		}
 	}
 	if err := appendAudit(ctx, tx, e); err != nil {
 		return err
