@@ -147,8 +147,9 @@ BEGIN
     RETURN closed;
 END $$;
 
--- The finite integer sequences enforce their bounds in nextval. The caller
--- runs new dictionary allocations and version mappings in one subtransaction.
+-- The finite integer sequences enforce their bounds in nextval. Near any
+-- bound, the caller runs new dictionary allocations and version mappings in
+-- one subtransaction so exhaustion marks the scope unavailable.
 CREATE OR REPLACE FUNCTION projection_metadata_compact_dictionary(sid integer, members jsonb) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -219,6 +220,7 @@ DECLARE
     version_keys jsonb;
     dictionary_missing boolean;
     dictionary_complete boolean;
+    id_reserve bigint;
     transaction_snapshot boolean := current_setting('transaction_isolation') IN ('repeatable read','serializable');
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -300,11 +302,21 @@ BEGIN
                 WHERE (f.scope_id,f.field,d.value)=(sid,m.field,m.value) OFFSET 0
             )
         );
-        -- Shared values and a version identity far from exhaustion need no
-        -- subtransaction. Reserve room for this batch and concurrent inserts
-        -- before taking the fast path on the bigint sequence.
-        IF dictionary_missing OR pg_sequence_last_value('facet_versions_version_int_seq') >=
-            9223372036854775807 - greatest(1048576,cardinality(batch.versions)::bigint) THEN
+        -- The subtransaction below only converts ID exhaustion into an
+        -- unavailable scope. Every new value or field takes one ID from a
+        -- descending integer sequence, so a batch needs at most one per
+        -- member. Far from every bound, allocate without a subtransaction:
+        -- new keys arrive in almost every batch, and entering one per
+        -- statement makes concurrent publishers contend on the subtransaction
+        -- SLRU. Reserve room for this batch and concurrent publishers. The
+        -- cached sequence state already counts values held in backend caches.
+        id_reserve := greatest(16777216,COALESCE(jsonb_array_length(members),0)::bigint);
+        IF pg_sequence_last_value('facet_versions_version_int_seq') >=
+                9223372036854775807 - greatest(1048576,cardinality(batch.versions)::bigint)
+            OR (dictionary_missing AND (
+                COALESCE(pg_sequence_last_value('facet_value_ids'),0) <= -2147483648 + id_reserve
+                OR COALESCE(pg_sequence_last_value('facet_field_ids'),0) <= -2147483648 + id_reserve
+                OR EXISTS (SELECT FROM facet_fields WHERE (scope_id,field_id)=(sid,2147483647)))) THEN
             BEGIN
                 IF dictionary_missing THEN
                     PERFORM projection_metadata_compact_dictionary(sid,members);
@@ -315,6 +327,9 @@ BEGIN
                 CONTINUE;
             END;
         ELSE
+            IF dictionary_missing THEN
+                PERFORM projection_metadata_compact_dictionary(sid,members);
+            END IF;
             version_keys := projection_metadata_compact_versions(sid,batch.versions,TG_OP='UPDATE');
         END IF;
 
