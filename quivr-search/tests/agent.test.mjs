@@ -355,3 +355,34 @@ test("a silent turn keeps the connection alive with SSE comments until the model
   release();
   assert.ok(!seen.includes('"type":"text-start"'), "the keepalives arrived before any answer text");
 });
+
+test("a hit that names no corpus is placed by the corpus searched or by the engine's lookup, and dropped when neither can", async (t) => {
+  const search = ({ body }) =>
+    body.tools?.length
+      ? [callTool("search", { query: "pont haubans" }), say("Fin.")][toolResults(body)]
+      : say(`Le pont a ouvert [${handleOf(body, "Le pont à haubans a ouvert")}].`);
+  const cited = (message) => parts(message, "data-citation").map((p) => [p.data.record_id, p.data.corpus_id]);
+
+  await t.test("one corpus searched: the hit belongs to it", async (sub) => {
+    const { url } = await startAgent(sub, { script: search, mcp: { omitSource: true } });
+    const { message } = await ask(url, "Quand le pont a-t-il ouvert ?", { corpora: ["crp_a"] });
+    assert.deepEqual(cited(message), [["rec_bridge", "crp_a"]]);
+  });
+
+  await t.test("several corpora searched: the lookup says which one", async (sub) => {
+    const { url } = await startAgent(sub, { script: search, mcp: { omitSource: true } });
+    const { message } = await ask(url, "Quand le pont a-t-il ouvert ?");
+    assert.deepEqual(cited(message), [["rec_bridge", "crp_a"]]);
+  });
+
+  await t.test("a record the lookup places outside the scope, or cannot place, is left out", async (sub) => {
+    const outside = async (items) => items.map((item, index) => ({ index, record: { record_id: item.record_id, source: { corpus_id: "crp_private" }, withdrawn: false, current_version_id: item.version_id } }));
+    const unknown = async (items) => items.map((item, index) => ({ index, error: { code: "not_found" } }));
+    for (const lookup of [outside, unknown]) {
+      const { url } = await startAgent(sub, { script: search, mcp: { omitSource: true }, lookup });
+      const { message } = await ask(url, "Quand le pont a-t-il ouvert ?");
+      assert.deepEqual(cited(message), []);
+      assert.ok(!/Le pont à haubans a ouvert/u.test(JSON.stringify(parts(message, "data-citation"))));
+    }
+  });
+});

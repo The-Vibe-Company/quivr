@@ -184,7 +184,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
       const nonce = randomBytes(12).toString("hex");
       const mcp: McpGateway = await (deps.connect ?? connectMcp)({ url: config.mcpUrl, key: config.mcpKey, correlationId: messageId });
       try {
-        const turn = new Turn({ scope: request.corpora, predicates: request.predicates, mode: request.mode, nonce, mcp, signal, write, now });
+        const turn = new Turn({ scope: request.corpora, predicates: request.predicates, mode: request.mode, nonce, mcp, lookup: deps.lookup, signal, write, now });
         const provider = createOpenAICompatible({
           name: "azure-foundry",
           baseURL: config.endpoint,

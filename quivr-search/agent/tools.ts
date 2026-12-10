@@ -12,6 +12,7 @@ import type { MetadataFilter } from "./contract.ts";
 import { ADMITTED_MODALITIES, admitHit, admitPart, modelMetadata } from "./egress.ts";
 import { frameEvidence, type Evidence } from "./ledger.ts";
 import { McpToolError } from "./mcp.ts";
+import { corporaOf } from "./verify.ts";
 import { filterLabels, STEP_ERRORS, type Turn } from "./turn.ts";
 import { asArray, asInt, asObject, asString, type Json } from "./util.ts";
 
@@ -148,27 +149,15 @@ export function buildTools(turn: Turn): ToolSet {
       }
       const kept: Evidence[] = [];
       let withheld = 0;
-      for (const raw of asArray(result.items)) {
-        const hit = asObject(raw);
-        if (!hit) continue;
-        if (!admitHit(hit)) {
-          withheld++;
-          continue;
-        }
-        const excerpt = asObject(hit.excerpt);
-        const text = asString(excerpt?.text);
-        const start = asInt(excerpt?.start);
-        const end = asInt(excerpt?.end);
-        const record_id = asString(hit.record_id);
-        const version_id = asString(hit.version_id);
-        const part_key = asString(hit.part_key);
-        const corpus_id = asString(asObject(hit.source)?.corpus_id);
-        // A hit whose range does not match its text cannot be cited exactly.
-        if (!text || start === undefined || end === undefined || codePointLength(text) !== end - start) {
-          turn.unverified++;
-          continue;
-        }
-        if (!record_id || !version_id || !part_key || !corpus_id || !scopeSet.has(corpus_id)) continue;
+      // Records the ledger takes from a hit once its corpus is known and inside the scope.
+      const take = (hit: Json, corpus_id: string): void => {
+        const excerpt = asObject(hit.excerpt) as Json;
+        const text = asString(excerpt.text) as string;
+        const start = asInt(excerpt.start) as number;
+        const record_id = asString(hit.record_id) as string;
+        const version_id = asString(hit.version_id) as string;
+        const part_key = asString(hit.part_key) as string;
+        if (!scopeSet.has(corpus_id)) return;
         const meta = modelMetadata(hit.common_metadata);
         const modality = asString(hit.modality) === "audio" ? ("audio" as const) : ("text" as const);
         const temporal = asObject(hit.temporal);
@@ -187,6 +176,38 @@ export function buildTools(turn: Turn): ToolSet {
               ...(hit.low_confidence === true ? { low_confidence: true } : {}),
             }),
           );
+        }
+      };
+      const unplaced: Json[] = [];
+      for (const raw of asArray(result.items)) {
+        const hit = asObject(raw);
+        if (!hit) continue;
+        if (!admitHit(hit)) {
+          withheld++;
+          continue;
+        }
+        const excerpt = asObject(hit.excerpt);
+        const text = asString(excerpt?.text);
+        const start = asInt(excerpt?.start);
+        const end = asInt(excerpt?.end);
+        // A hit whose range does not match its text cannot be cited exactly.
+        if (!text || start === undefined || end === undefined || codePointLength(text) !== end - start) {
+          turn.unverified++;
+          continue;
+        }
+        if (!asString(hit.record_id) || !asString(hit.version_id) || !asString(hit.part_key)) continue;
+        // The hit names its corpus, or the search covered one corpus only; otherwise the engine's lookup places it.
+        const corpus_id = asString(asObject(hit.source)?.corpus_id) ?? (corpora.length === 1 ? corpora[0] : undefined);
+        if (corpus_id) take(hit, corpus_id);
+        else unplaced.push(hit);
+      }
+      if (unplaced.length) {
+        const placed = await corporaOf(unplaced.map((h) => ({ record_id: h.record_id as string, version_id: h.version_id as string })), turn.options.lookup, turn.options.signal);
+        for (const hit of unplaced) {
+          const corpus_id = placed.get(hit.record_id as string);
+          // A hit that cannot be placed is left out: the corpus fence fails closed.
+          if (corpus_id) take(hit, corpus_id);
+          else turn.unverified++;
         }
       }
       if (withheld) {

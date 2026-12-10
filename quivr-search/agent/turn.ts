@@ -15,6 +15,7 @@ import {
 } from "./contract.ts";
 import { EvidenceLedger } from "./ledger.ts";
 import type { McpGateway } from "./mcp.ts";
+import type { Lookup } from "./verify.ts";
 
 export type Chunk = UIMessageChunk<AgentMessageMetadata, ResearchDataParts>;
 
@@ -68,6 +69,8 @@ export interface TurnOptions {
   mode: AgentMode;
   nonce: string;
   mcp: McpGateway;
+  /** The engine's record lookup: verifies Versions, and places a hit that names no corpus. */
+  lookup: Lookup;
   signal: AbortSignal;
   write: (chunk: Chunk) => void;
   now: () => number;

@@ -73,3 +73,31 @@ export async function rereadMatches(entry: Evidence, mcp: McpGateway, signal: Ab
   if (text === undefined || asInt(part?.window_start) !== entry.start) return false;
   return sliceCodePoints(text, 0, length) === entry.quote;
 }
+
+/**
+ * The corpus of each record, as the engine's lookup states it (`record.source.corpus_id`),
+ * for hits that did not carry one. A record the lookup cannot place is absent.
+ */
+export async function corporaOf(
+  items: { record_id: string; version_id: string }[],
+  lookup: Lookup,
+  signal: AbortSignal,
+): Promise<Map<string, string>> {
+  const unique = [...new Map(items.map((i) => [`${i.record_id}\u0000${i.version_id}`, i])).values()];
+  const placed = new Map<string, string>();
+  for (let at = 0; at < unique.length; at += LOOKUP_BATCH) {
+    const batch = unique.slice(at, at + LOOKUP_BATCH);
+    let answers: unknown[] = [];
+    try {
+      answers = await lookup(batch, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+    }
+    batch.forEach((item, position) => {
+      const answer = asArray(answers).map(asObject).find((a) => a && asInt(a.index) === position) ?? asObject(answers[position]);
+      const corpus = asString(asObject(asObject(answer?.record)?.source)?.corpus_id);
+      if (corpus) placed.set(item.record_id, corpus);
+    });
+  }
+  return placed;
+}

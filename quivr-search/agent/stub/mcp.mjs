@@ -77,7 +77,7 @@ const hitOf = (id, r, version, partKey, p, rank) => ({
   ...(r.modality === "image" ? { region: { x: 0, y: 0, width: 1, height: 1 } } : {}),
 });
 
-function search(args, allowed, leakImages = false) {
+function search(args, allowed, leakImages = false, omitSource = false) {
   const bad = args.corpus_ids.filter((c) => !allowed.has(c));
   if (bad.length) return { error: `corpus not authorized: ${bad[0]}` };
   const want = terms(args.query);
@@ -100,7 +100,11 @@ function search(args, allowed, leakImages = false) {
       }
     }
   }
-  const limited = items.slice(0, args.limit ?? 10).map((h, i) => ({ ...h, rank: i + 1 }));
+  const limited = items.slice(0, args.limit ?? 10).map((h, i) => {
+    const hit = { ...h, rank: i + 1 };
+    if (omitSource) delete hit.source;
+    return hit;
+  });
   return {
     items: limited, retrieval_profile: { name: "default", version: "1" },
     low_confidence: limited.length === 0, degraded: [],
@@ -153,8 +157,9 @@ const TOOLS = ["list_corpora", "list_search_profiles", "search", "facets", "list
 
 /**
  * @param {{ key?: string, authorized?: string[], onCall?: (call: {name: string, args: any, key: string, correlation: string|undefined}) => void,
- *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean }} [options]
+ *           hold?: (name: string, signal: { closed: Promise<void> }) => Promise<void> | undefined, leakImages?: boolean, omitSource?: boolean }} [options]
  * `leakImages` makes the stub ignore the modality filter, as a faulty engine might.
+ * `omitSource` leaves the `source` object out of search hits, which the engine's schema allows.
  * `authorized` are the corpus ids the key may read (default crp_a, crp_b).
  * `hold` lets a test keep a call open until the client goes away.
  */
@@ -187,7 +192,7 @@ export function createStubMcp(options = {}) {
     const closed = new Promise((resolve) => res.on("close", resolve));
     await options.hold?.(name, { closed });
     if (res.destroyed) return;
-    const out = name === "search" ? search(args, allowed, options.leakImages) : name === "read_record" ? readRecord(args, allowed) : name === "facets" ? facets(args, allowed) : { items: [] };
+    const out = name === "search" ? search(args, allowed, options.leakImages, options.omitSource) : name === "read_record" ? readRecord(args, allowed) : name === "facets" ? facets(args, allowed) : { items: [] };
     if (out.error) return reply({ isError: true, content: [{ type: "text", text: out.error }] });
     reply({ content: [{ type: "text", text: JSON.stringify(out) }] });
   });
