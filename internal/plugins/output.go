@@ -3,12 +3,16 @@ package plugins
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/contracts"
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -205,24 +209,23 @@ const maxCompiledExtensions = 256
 // compiledExtensions caches each manifest's compiled extension schemas. A
 // validator is read-only once built and every compiled schema is safe for
 // concurrent use, so one validator serves every check of its manifest.
+// Lookups, by far the common case, share the read lock.
 var compiledExtensions = struct {
-	sync.Mutex
+	sync.RWMutex
 	byKey map[[sha256.Size]byte]*declaredExtensions
 }{byKey: map[[sha256.Size]byte]*declaredExtensions{}}
 
 // newDeclaredExtensions returns the validator of the manifest's declared
 // extension schemas, compiling it on first use. Its key is the SHA-256 of
-// the plugin ID and the canonical JSON of the declared schemas, never the
-// manifest's address or its ID and version alone: a manifest reloaded with
-// other schemas under the same version compiles its own.
+// the plugin ID, its plugin_api range and the raw bytes of the declared
+// schemas, never the manifest's address or its ID and version alone: a
+// manifest reloaded with other schemas under the same version compiles its
+// own.
 func newDeclaredExtensions(m *Manifest) *declaredExtensions {
-	key, ok := extensionsKey(m)
-	if !ok {
-		return compileDeclaredExtensions(m)
-	}
-	compiledExtensions.Lock()
+	key := extensionsKey(m)
+	compiledExtensions.RLock()
 	d, hit := compiledExtensions.byKey[key]
-	compiledExtensions.Unlock()
+	compiledExtensions.RUnlock()
 	if hit {
 		return d
 	}
@@ -238,27 +241,60 @@ func newDeclaredExtensions(m *Manifest) *declaredExtensions {
 
 // extensionsKey identifies everything a compiled validator depends on: no
 // manifest, or the plugin ID its violations name, its plugin_api range (which
-// decides depicted persons) and its declared schemas.
-// Map keys marshal sorted and each raw schema compacted.
-func extensionsKey(m *Manifest) ([sha256.Size]byte, bool) {
-	h := sha256.New()
+// decides depicted persons) and its declared schemas. Namespaces and versions
+// are hashed in sorted order with their raw schema bytes, every field
+// length-prefixed so no two manifests share an encoding. Raw bytes are at
+// least as specific as their canonical JSON: two spellings of one schema
+// only compile twice.
+func extensionsKey(m *Manifest) [sha256.Size]byte {
 	if m == nil {
-		h.Write([]byte{0})
-	} else {
-		declared, err := json.Marshal(m.Extensions)
-		if err != nil {
-			return [sha256.Size]byte{}, false
-		}
-		id, _ := json.Marshal(m.ID)
-		pluginAPI, _ := json.Marshal(m.Compatibility.PluginAPI)
-		h.Write([]byte{1})
-		h.Write(id)
-		h.Write(pluginAPI)
-		h.Write(declared)
+		return sha256.Sum256([]byte{0})
 	}
-	var key [sha256.Size]byte
-	h.Sum(key[:0])
-	return key, true
+	size := 1 + 2*8 + len(m.ID) + len(m.Compatibility.PluginAPI) + 8
+	for namespace, versions := range m.Extensions {
+		size += 2*8 + len(namespace)
+		for version, raw := range versions {
+			size += 2*8 + len(version) + len(raw)
+		}
+	}
+	// Typical manifests fit the stack buffers; larger ones spill to the heap.
+	var stack [2048]byte
+	buf := stack[:0]
+	if size > len(stack) {
+		buf = make([]byte, 0, size)
+	}
+	buf = append(buf, 1)
+	buf = appendField(buf, m.ID)
+	buf = appendField(buf, m.Compatibility.PluginAPI)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(len(m.Extensions)))
+	var namespaceStack, versionStack [16]string
+	namespaces := namespaceStack[:0]
+	for namespace := range m.Extensions {
+		namespaces = append(namespaces, namespace)
+	}
+	slices.Sort(namespaces)
+	versionKeys := versionStack[:0]
+	for _, namespace := range namespaces {
+		versions := m.Extensions[namespace]
+		buf = appendField(buf, namespace)
+		buf = binary.BigEndian.AppendUint64(buf, uint64(len(versions)))
+		versionKeys = versionKeys[:0]
+		for version := range versions {
+			versionKeys = append(versionKeys, version)
+		}
+		slices.Sort(versionKeys)
+		for _, version := range versionKeys {
+			buf = appendField(buf, version)
+			buf = appendField(buf, versions[version])
+		}
+	}
+	return sha256.Sum256(buf)
+}
+
+// appendField appends s preceded by its length.
+func appendField[S ~string | ~[]byte](buf []byte, s S) []byte {
+	buf = binary.BigEndian.AppendUint64(buf, uint64(len(s)))
+	return append(buf, s...)
 }
 
 // compileDeclaredExtensions compiles the manifest's declared extension schemas and
@@ -302,32 +338,64 @@ func compileDeclaredExtensions(m *Manifest) *declaredExtensions {
 	return d
 }
 
-// Validate implements content.ExtensionValidator.
+// Validate implements content.ExtensionValidator. Namespaces are checked in
+// sorted order so the first violation reported is deterministic.
 func (d *declaredExtensions) Validate(_ context.Context, exts content.Extensions) error {
+	if len(exts) <= 1 {
+		for ns, ext := range exts {
+			return d.validateOne(ns, ext)
+		}
+		return nil
+	}
 	namespaces := make([]string, 0, len(exts))
 	for ns := range exts {
 		namespaces = append(namespaces, ns)
 	}
 	sort.Strings(namespaces)
 	for _, ns := range namespaces {
-		ext := exts[ns]
-		path := "/" + pointerToken(ns)
-		versions, ok := d.schemas[ns]
-		if !ok {
-			return &Violation{Kind: content.ErrUnsupported, Code: CodeUndeclaredNamespace, Path: path,
-				Detail: fmt.Sprintf("extension namespace %q is not declared by plugin %q; declare it under extensions in quivr-plugin.yaml", ns, d.plugin)}
+		if err := d.validateOne(ns, exts[ns]); err != nil {
+			return err
 		}
-		schema, ok := versions[ext.SchemaVersion]
-		if !ok {
-			detail := fmt.Sprintf("schema version %q of %q is not declared", ext.SchemaVersion, ns)
-			if err := d.errs[ns+"\x00"+ext.SchemaVersion]; err != nil {
-				detail = fmt.Sprintf("schema version %q of %q does not compile: %v", ext.SchemaVersion, ns, err)
-			}
-			return &Violation{Kind: content.ErrUnsupported, Code: CodeUndeclaredSchemaVersion, Path: path + "/schema_version", Detail: detail}
+	}
+	return nil
+}
+
+// validateOne judges one namespace's extension. Its JSON pointer is built
+// only when a violation needs it.
+func (d *declaredExtensions) validateOne(ns string, ext content.Extension) error {
+	versions, ok := d.schemas[ns]
+	if !ok {
+		return &Violation{Kind: content.ErrUnsupported, Code: CodeUndeclaredNamespace, Path: "/" + pointerToken(ns),
+			Detail: fmt.Sprintf("extension namespace %q is not declared by plugin %q; declare it under extensions in quivr-plugin.yaml", ns, d.plugin)}
+	}
+	schema, ok := versions[ext.SchemaVersion]
+	if !ok {
+		detail := fmt.Sprintf("schema version %q of %q is not declared", ext.SchemaVersion, ns)
+		if err := d.errs[ns+"\x00"+ext.SchemaVersion]; err != nil {
+			detail = fmt.Sprintf("schema version %q of %q does not compile: %v", ext.SchemaVersion, ns, err)
 		}
+		return &Violation{Kind: content.ErrUnsupported, Code: CodeUndeclaredSchemaVersion, Path: "/" + pointerToken(ns) + "/schema_version", Detail: detail}
+	}
+	// Data that already holds only the values a JSON decoder produces is
+	// validated as is: marshaling and decoding it again would yield the same
+	// instance (numbers compare as the same exact decimal either way). Any
+	// other Go value takes the round trip, which also reports what JSON
+	// cannot encode.
+	var instance any
+	pure, nul := jsonSafeObject(ext.Data)
+	if pure {
+		if nul {
+			return nulViolation(ns)
+		}
+		if ext.Data == nil {
+			instance = map[string]any{}
+		} else {
+			instance = ext.Data
+		}
+	} else {
 		data, err := json.Marshal(ext.Data)
 		if err != nil {
-			return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: path + "/data", Detail: err.Error()}
+			return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: "/" + pointerToken(ns) + "/data", Detail: err.Error()}
 		}
 		if string(data) == "null" {
 			data = []byte("{}")
@@ -335,33 +403,150 @@ func (d *declaredExtensions) Validate(_ context.Context, exts content.Extensions
 		// The engine stores extension data as JSON text, which cannot hold
 		// NUL; like Part text, such output is invalid, not retryable.
 		if containsNUL(ext.Data) {
-			return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: path + "/data",
-				Detail: fmt.Sprintf("%q data contains a NUL character, which the engine cannot store", ns)}
+			return nulViolation(ns)
 		}
-		instance, err := decodeInstance(data)
-		if err == nil {
-			err = schema.Validate(instance)
+		if instance, err = decodeInstance(data); err != nil {
+			return schemaViolation(ns, ext.SchemaVersion, err)
 		}
-		if err != nil {
-			detail := err.Error()
-			var verr *jsonschema.ValidationError
-			if errors.As(err, &verr) {
-				if leaves := leafIssues(verr, CodeInvalidExtension, ""); len(leaves) > 0 {
-					detail = fmt.Sprintf("at %s: %s", orRoot(leaves[0].Path), leaves[0].Message)
-				}
-			}
-			return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: path + "/data",
-				Detail: fmt.Sprintf("%q data does not match its declared schema version %q: %s", ns, ext.SchemaVersion, detail)}
-		}
-		if _, ok := ext.Data[commonMetadataPersons]; ok && d.noPersons && ns == content.CommonMetadataNamespace {
-			return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: path + "/data/" + commonMetadataPersons,
-				Detail: fmt.Sprintf("%q persons requires a plugin_api range admitting only Plugin API %s or later; plugin %q declares %q",
-					ns, FeatureSince(FeatureDepictedPersons), d.plugin, d.pluginAPI)}
-		}
-
+	}
+	if err := schema.Validate(instance); err != nil {
+		return schemaViolation(ns, ext.SchemaVersion, err)
+	}
+	if _, ok := ext.Data[commonMetadataPersons]; ok && d.noPersons && ns == content.CommonMetadataNamespace {
+		return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: "/" + pointerToken(ns) + "/data/" + commonMetadataPersons,
+			Detail: fmt.Sprintf("%q persons requires a plugin_api range admitting only Plugin API %s or later; plugin %q declares %q",
+				ns, FeatureSince(FeatureDepictedPersons), d.plugin, d.pluginAPI)}
 	}
 	return nil
 }
+
+func nulViolation(ns string) error {
+	return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: "/" + pointerToken(ns) + "/data",
+		Detail: fmt.Sprintf("%q data contains a NUL character, which the engine cannot store", ns)}
+}
+
+func schemaViolation(ns, version string, err error) error {
+	detail := err.Error()
+	var verr *jsonschema.ValidationError
+	if errors.As(err, &verr) {
+		if leaves := leafIssues(verr, CodeInvalidExtension, ""); len(leaves) > 0 {
+			detail = fmt.Sprintf("at %s: %s", orRoot(leaves[0].Path), leaves[0].Message)
+		}
+	}
+	return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: "/" + pointerToken(ns) + "/data",
+		Detail: fmt.Sprintf("%q data does not match its declared schema version %q: %s", ns, version, detail)}
+}
+
+// jsonSafeObject reports whether every value under data is one a JSON
+// decoder produces and json.Marshal followed by decodeInstance reproduces
+// unchanged, and whether a string or key holds NUL. A nil map counts: it
+// stands for the empty object. It never allocates.
+func jsonSafeObject(data map[string]any) (pure, nul bool) {
+	for k, v := range data {
+		if !utf8.ValidString(k) {
+			return false, nul
+		}
+		if strings.IndexByte(k, 0) >= 0 {
+			nul = true
+		}
+		if !jsonSafeValue(v, &nul) {
+			return false, nul
+		}
+	}
+	return true, nul
+}
+
+func jsonSafeValue(v any, nul *bool) bool {
+	switch v := v.(type) {
+	case nil, bool:
+		return true
+	case string:
+		// json.Marshal replaces invalid UTF-8, so such a string would not
+		// come back unchanged.
+		if !utf8.ValidString(v) {
+			return false
+		}
+		if strings.IndexByte(v, 0) >= 0 {
+			*nul = true
+		}
+		return true
+	case float64:
+		// NaN and infinities do not marshal; the round trip reports them.
+		return !math.IsNaN(v) && !math.IsInf(v, 0)
+	case json.Number:
+		// json.Marshal writes "" as 0 and rejects other malformed numbers.
+		return validJSONNumber(string(v))
+	case map[string]any:
+		// A nil map marshals as null, not as an object.
+		if v == nil {
+			return false
+		}
+		for k, e := range v {
+			if !utf8.ValidString(k) {
+				return false
+			}
+			if strings.IndexByte(k, 0) >= 0 {
+				*nul = true
+			}
+			if !jsonSafeValue(e, nul) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		// A nil slice marshals as null, not as an array.
+		if v == nil {
+			return false
+		}
+		for _, e := range v {
+			if !jsonSafeValue(e, nul) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// validJSONNumber reports whether s is a JSON number literal (RFC 8259).
+func validJSONNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' {
+		s = s[1:]
+		if s == "" {
+			return false
+		}
+	}
+	switch {
+	case s[0] == '0':
+		s = s[1:]
+	case '1' <= s[0] && s[0] <= '9':
+		for s = s[1:]; s != "" && isDigit(s[0]); s = s[1:] {
+		}
+	default:
+		return false
+	}
+	if len(s) >= 2 && s[0] == '.' && isDigit(s[1]) {
+		for s = s[2:]; s != "" && isDigit(s[0]); s = s[1:] {
+		}
+	}
+	if len(s) >= 2 && (s[0] == 'e' || s[0] == 'E') {
+		s = s[1:]
+		if s[0] == '+' || s[0] == '-' {
+			s = s[1:]
+			if s == "" {
+				return false
+			}
+		}
+		for ; s != "" && isDigit(s[0]); s = s[1:] {
+		}
+	}
+	return s == ""
+}
+
+func isDigit(c byte) bool { return '0' <= c && c <= '9' }
 
 // containsNUL reports whether a decoded JSON value holds a NUL character in a
 // string or an object key.
