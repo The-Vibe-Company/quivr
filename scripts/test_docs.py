@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 import docs as d
 
@@ -133,6 +134,45 @@ class Inventory(unittest.TestCase):
         self.assertEqual((finding.rule, finding.path), ('invalid-entry', 'docs/inventory.toml'))
 
 
+class Caching(unittest.TestCase):
+    def test_each_page_and_the_inventory_are_read_once_per_check(self):
+        with tmpdir() as tmp:
+            repo = Repo(tmp)
+            repo.write('docs/second.md', '# Second\n\nSee [guide](guide.md).\n')
+            repo.write('docs/inventory.toml', INVENTORY
+                       + '"docs/second.md" = { audience = "contributor", kind = "concept" }\n')
+            reads = []
+            original = pathlib.Path.read_text
+
+            def counting(path, *args, **kwargs):
+                reads.append(pathlib.Path(path))
+                return original(path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, 'read_text', counting):
+                self.assertEqual(repo.findings(), [])
+        counts = {}
+        for path in reads:
+            counts[path] = counts.get(path, 0) + 1
+        page_reads = {path: count for path, count in counts.items() if path.suffix == '.md'}
+        self.assertTrue(page_reads)
+        self.assertEqual(set(page_reads.values()), {1})
+        self.assertEqual(counts[repo.root / 'docs/inventory.toml'], 1)
+
+    def test_inventory_is_parsed_once_per_check(self):
+        with tmpdir() as tmp:
+            repo = Repo(tmp)
+            calls = []
+            original = d.tomllib.loads
+
+            def counting(text):
+                calls.append(text)
+                return original(text)
+
+            with mock.patch.object(d.tomllib, 'loads', counting):
+                self.assertEqual(repo.findings(), [])
+        self.assertEqual(len(calls), 1)
+
+
 class Links(unittest.TestCase):
     def test_broken_relative_link_fails_with_file_and_line(self):
         with tmpdir() as tmp:
@@ -142,6 +182,15 @@ class Links(unittest.TestCase):
         self.assertEqual((finding.rule, finding.path, finding.line), ('broken-link', 'docs/guide.md', 3))
         self.assertIn('docs/renamed.md', str(finding))
         self.assertIn('Fix:', str(finding))
+
+    def test_link_line_numbers_match_naive_newline_count(self):
+        lines = ['filler'] * 200
+        targets = (0, 49, 98, 199)
+        for number in targets:
+            lines[number] = f'[link {number}](missing-{number}.md)'
+        text = '\n'.join(lines) + '\n'
+        self.assertEqual(list(d._links(text)),
+                         [(number + 1, f'missing-{number}.md') for number in targets])
 
     def test_resolving_links_pass(self):
         with tmpdir() as tmp:
@@ -419,6 +468,30 @@ class Frozen(unittest.TestCase):
             repo = self.repo(tmp)
             (repo.root / 'history/load.md').rename(repo.root / 'history/load-2026.md')
             self.assertEqual(self.frozen(repo), [('frozen-document', 'history/load.md', 1)])
+
+    def test_changed_frozen_documents_are_read_with_one_cat_file_batch(self):
+        with tmpdir() as tmp:
+            repo = self.repo(tmp)
+            repo.write('docs/adr/0003-final.md', '# Third\n\nStatus: accepted\n\nThird body.\n')
+            repo.write('docs/adr/0004-later.md', '# Fourth\n\nStatus: accepted\n\nFourth body.\n')
+            commit(repo.root)
+            edited = ('docs/adr/0001-queue.md', 'docs/adr/0003-final.md',
+                      'docs/adr/0004-later.md', 'history/load.md')
+            for path in edited:
+                repo.write(path, (repo.root / path).read_text() + 'Edited.\n')
+            commands = []
+            original = subprocess.run
+
+            def spy(args, *rest, **kwargs):
+                if isinstance(args, list) and 'cat-file' in args:
+                    commands.append(args)
+                return original(args, *rest, **kwargs)
+
+            with mock.patch.object(d.subprocess, 'run', spy):
+                findings = d.check(repo.root, 'HEAD')
+        self.assertEqual(sorted(f.path for f in findings), sorted(edited))
+        self.assertEqual(len(commands), 1)
+        self.assertIn('--batch', commands[0])
 
     def test_new_documents_and_proposed_adrs_may_change(self):
         with tmpdir() as tmp:

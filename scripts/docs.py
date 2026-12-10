@@ -45,6 +45,7 @@ a path under a deleted top-level folder is not caught. To mention a path that
 no longer exists on purpose, write it without backticks.
 """
 import argparse
+import bisect
 import dataclasses
 import difflib
 import fnmatch
@@ -90,11 +91,34 @@ class Finding:
         return f'{self.path}:{self.line}: [{self.rule}] {self.message}. Fix: {self.fix}.'
 
 
-class Tree:
-    """The repository files a doc may refer to."""
+class Cache:
+    """Per-run file reads and inventory parse, shared by every check."""
 
     def __init__(self, root):
         self.root = pathlib.Path(root)
+        self._text = {}
+        self.inventory = None
+
+    def _key(self, path):
+        path = pathlib.Path(path)
+        if not path.is_absolute():
+            path = self.root / path
+        return os.path.normpath(os.fspath(path))
+
+    def text(self, path):
+        """The decoded text of `path`, read from disk once per run."""
+        key = self._key(path)
+        if key not in self._text:
+            self._text[key] = pathlib.Path(key).read_text(encoding='utf-8', errors='replace')
+        return self._text[key]
+
+
+class Tree:
+    """The repository files a doc may refer to."""
+
+    def __init__(self, root, cache=None):
+        self.root = pathlib.Path(root)
+        self.cache = cache if cache is not None else Cache(self.root)
         listed = _git(self.root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard')
         staged = _git(self.root, 'ls-files', '-z', '--stage')
         self.gitlinks = {entry.split('\t', 1)[1] for entry in staged if entry.startswith('160000 ')}
@@ -121,6 +145,9 @@ class Tree:
             return True
         return any(rel.startswith(link + '/') for link in self.gitlinks)
 
+    def text(self, rel):
+        return self.cache.text(rel)
+
 
 def _git(root, *args):
     out = subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True).stdout
@@ -131,20 +158,26 @@ def _matches(path, patterns):
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
 
 
-def load_inventory(root):
+def load_inventory(root, cache=None):
     """Return (pages, dated, excluded, line numbers, findings); pages is None when unreadable."""
     path = pathlib.Path(root) / INVENTORY
     if not path.is_file():
         return None, [], [], {}, [Finding(INVENTORY, 1, 'invalid-entry', 'the documentation inventory is missing',
                                         f'create {INVENTORY} with a [pages] table; see scripts/docs.py')]
-    text = path.read_text()
-    try:
-        data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
-        match = re.search(r'line (\d+)', str(error))
-        return None, [], [], {}, [Finding(INVENTORY, int(match.group(1)) if match else 1, 'invalid-entry',
-                                        f'the inventory is not valid TOML ({error})', 'fix the TOML syntax')]
-    lines = _table_lines(text, 'pages')
+    state = cache.inventory if cache is not None else None
+    if state is None:
+        text = cache.text(path) if cache is not None else path.read_text()
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as error:
+            match = re.search(r'line (\d+)', str(error))
+            return None, [], [], {}, [Finding(INVENTORY, int(match.group(1)) if match else 1, 'invalid-entry',
+                                            f'the inventory is not valid TOML ({error})', 'fix the TOML syntax')]
+        state = {'text': text, 'data': data, 'page_lines': _table_lines(text, 'pages'),
+                 'budget_lines': _table_lines(text, 'budgets')}
+        if cache is not None:
+            cache.inventory = state
+    data, lines = state['data'], state['page_lines']
     findings = []
     for key in sorted(set(data) - {'pages', 'dated', 'excluded', 'budgets'}):
         findings.append(Finding(INVENTORY, 1, 'invalid-entry', f'unknown top-level key "{key}"',
@@ -266,17 +299,18 @@ def _inline_target(prose, start):
 
 def _links(text):
     prose = _prose(text)
+    newlines = [index for index, char in enumerate(prose) if char == '\n']
     found = [(m.end(), _inline_target(prose, m.end())) for m in _INLINE.finditer(prose)]
     found += [(m.start(1), m.group(1)) for m in _REFERENCE.finditer(prose)]
     found += [(m.start(1), m.group(1)) for m in _HTML.finditer(prose)]
     for offset, raw in sorted(found, key=lambda item: item[0]):
         if raw:
-            yield prose.count('\n', 0, offset) + 1, raw
+            yield bisect.bisect_left(newlines, offset) + 1, raw
 
 
 def check_page(tree, page):
     findings = []
-    text = (tree.root / page).read_text(encoding='utf-8', errors='replace')
+    text = tree.text(page)
     here = posixpath.dirname(page)
     for number, raw in _links(text):
         target = _target(raw)
@@ -332,13 +366,22 @@ def _table_lines(text, table):
     return lines
 
 
-def load_budgets(root, pages):
+def load_budgets(root, pages, cache=None):
     """Return ({page: max lines}, [pages] line numbers, findings) from the inventory."""
-    text = (pathlib.Path(root) / INVENTORY).read_text()
-    data = tomllib.loads(text)
+    path = pathlib.Path(root) / INVENTORY
+    if cache is not None and cache.inventory is not None:
+        state = cache.inventory
+        data, page_lines = state['data'], state['page_lines']
+        lines = state['budget_lines']
+    else:
+        text = cache.text(path) if cache is not None else path.read_text()
+        data = tomllib.loads(text)
+        page_lines, lines = _table_lines(text, 'pages'), _table_lines(text, 'budgets')
+        if cache is not None:
+            cache.inventory = {'text': text, 'data': data, 'page_lines': page_lines,
+                               'budget_lines': lines}
     budgets, declared = data.get('budgets', {}), data.get('pages', {})
     declared = declared if isinstance(declared, dict) else {}
-    lines, page_lines = _table_lines(text, 'budgets'), _table_lines(text, 'pages')
     if not isinstance(budgets, dict):
         return {}, page_lines, [Finding(INVENTORY, 1, 'invalid-entry', '"budgets" must be a table',
                             'write [budgets] followed by one "path.md" = <max lines> line per page')]
@@ -364,7 +407,7 @@ def check_budgets(tree, pages, budgets, page_lines):
     for page in sorted(pages):
         if page not in tree.files:
             continue
-        size = len((tree.root / page).read_text(encoding='utf-8', errors='replace').splitlines())
+        size = len(tree.text(page).splitlines())
         budget = budgets.get(page)
         if budget is None:
             if page in BUDGETED or pages[page]['kind'] == 'guide':
@@ -382,7 +425,7 @@ def check_budgets(tree, pages, budgets, page_lines):
 
 def check_glossary(tree):
     """Each paragraph starting in bold in CONTEXT.md is a `**Term**:` with a definition and an `_Avoid_:` line."""
-    text = (tree.root / GLOSSARY).read_text(encoding='utf-8', errors='replace')
+    text = tree.text(GLOSSARY)
     terms, current = [], None
     for number, line in _lines_outside_fences(text):
         term = _TERM.match(line) if current is None else None  # a term starts a paragraph
@@ -445,6 +488,29 @@ def _first_difference(old, new):
     return 1
 
 
+def _cat_file_blobs(root, shas):
+    """Blob contents by object name, decoded with one `git cat-file --batch` invocation."""
+    unique = list(dict.fromkeys(shas))
+    if not unique:
+        return {}
+    out = subprocess.run(['git', '-C', str(root), 'cat-file', '--batch'],
+                         input=''.join(sha + '\n' for sha in unique).encode(),
+                         check=True, capture_output=True).stdout
+    blobs, offset = {}, 0
+    for sha in unique:
+        end = out.index(b'\n', offset)
+        header = out[offset:end].split()
+        if len(header) == 2 and header[1] == b'missing':
+            blobs[sha] = None
+            offset = end + 1
+            continue
+        start = end + 1
+        size = int(header[2])
+        blobs[sha] = out[start:start + size].decode('utf-8', errors='replace')
+        offset = start + size + 1
+    return blobs
+
+
 def check_frozen(tree, dated, base):
     """Findings for dated documents that differ from `base`, and new ones without a header."""
     root = tree.root
@@ -477,11 +543,10 @@ def check_frozen(tree, dated, base):
     hashed = subprocess.run(['git', '-C', str(root), 'hash-object', '--', *present],
                             check=True, capture_output=True, text=True).stdout.split() if present else []
     current = dict(zip(present, hashed))
-    for path, sha in sorted(blobs.items()):
-        if current.get(path) == sha:
-            continue
-        old = subprocess.run(['git', '-C', str(root), 'cat-file', 'blob', sha],
-                             check=True, capture_output=True).stdout.decode('utf-8', errors='replace')
+    changed = [path for path, sha in sorted(blobs.items()) if current.get(path) != sha]
+    previous = _cat_file_blobs(root, [blobs[path] for path in changed])
+    for path in changed:
+        old = previous[blobs[path]]
         status = _status(old)
         if status and status.lower().startswith('proposed'):
             continue
@@ -491,14 +556,14 @@ def check_frozen(tree, dated, base):
                                     f'dated document ({state} where this branch forked from {base}) was removed or moved',
                                     SUPERSEDE.format(commit=commit[:12], path=path)))
             continue
-        new = (root / path).read_text(encoding='utf-8', errors='replace')
+        new = tree.text(path)
         findings.append(Finding(path, _first_difference(old, new), 'frozen-document',
                                 f'dated document ({state} where this branch forked from {base}) was edited',
                                 SUPERSEDE.format(commit=commit[:12], path=path)))
     for path in sorted(tree.files):
         if path in blobs or not path.lower().endswith('.md') or not _matches(path, dated):
             continue
-        header = _header((root / path).read_text(encoding='utf-8', errors='replace'))
+        header = _header(tree.text(path))
         missing = [name for name, pattern in (('Date: YYYY-MM-DD', _DATE), ('Status: <status>', _STATUS))
                    if not pattern.search(header)]
         if missing:
@@ -546,24 +611,25 @@ def start_pages(pages, lines):
     return found, findings
 
 
-def page_title(root, page):
+def page_title(root, page, cache=None):
     """The first level-one heading of a page, or its path when it has none."""
     path = pathlib.Path(root) / page
     if path.is_file():
-        for _, line in _lines_outside_fences(path.read_text(encoding='utf-8', errors='replace')):
+        text = cache.text(path) if cache is not None else path.read_text(encoding='utf-8', errors='replace')
+        for _, line in _lines_outside_fences(text):
             match = _HEADING.match(line)
             if match:
                 return match.group(1)
     return page
 
 
-def _link(root, start, page, summary=None, title=None):
-    title = (title or page_title(root, page)).replace('[', '\\[').replace(']', '\\]')
+def _link(root, start, page, summary=None, title=None, cache=None):
+    title = (title or page_title(root, page, cache)).replace('[', '\\[').replace(']', '\\]')
     target = posixpath.relpath(page, posixpath.dirname(start) or '.')
     return f'- [{title}]({target})' + (f': {summary}' if summary else '')
 
 
-def render_start_page(root, pages, readers, audience):
+def render_start_page(root, pages, readers, audience, cache=None):
     """The Markdown of the start page of `audience`: every other living page for that reader, by kind."""
     start = readers[audience]
     title, intro = READERS[audience]
@@ -575,11 +641,11 @@ def render_start_page(root, pages, readers, audience):
         if listed:
             heading = SECTIONS.get(kind, kind.replace('-', ' ').capitalize())
             out += ['', f'## {heading}', '']
-            out += [_link(root, start, page, pages[page].get('summary')) for page in listed]
+            out += [_link(root, start, page, pages[page].get('summary'), cache=cache) for page in listed]
     others = [other for other in AUDIENCES if other != audience and other in readers]
     if others:  # titled from READERS, so a start page does not depend on another being written first
         out += ['', '## Other readers', '']
-        out += [_link(root, start, readers[other], title=READERS[other][0]) for other in others]
+        out += [_link(root, start, readers[other], title=READERS[other][0], cache=cache) for other in others]
     return '\n'.join(out) + '\n'
 
 
@@ -589,8 +655,8 @@ def check_start_pages(tree, pages, lines):
     for audience, page in sorted(readers.items()):
         if page not in tree.files:
             continue
-        expected = render_start_page(tree.root, pages, readers, audience)
-        actual = (tree.root / page).read_text(encoding='utf-8', errors='replace')
+        expected = render_start_page(tree.root, pages, readers, audience, tree.cache)
+        actual = tree.text(page)
         if actual != expected:
             findings.append(Finding(page, _first_difference(expected, actual), 'stale-start-page',
                                     f'the start page for audience "{audience}" is out of date with {INVENTORY}',
@@ -600,13 +666,14 @@ def check_start_pages(tree, pages, lines):
 
 def write_start_pages(root):
     """Regenerate every declared start page; return the paths written."""
-    pages, _, _, lines, _ = load_inventory(root)
+    cache = Cache(root)
+    pages, _, _, lines, _ = load_inventory(root, cache)
     readers, _ = start_pages(pages or {}, lines)
     written = []
     for audience, page in sorted(readers.items()):
         path = pathlib.Path(root) / page
-        text = render_start_page(root, pages, readers, audience)
-        if not path.is_file() or path.read_text(encoding='utf-8', errors='replace') != text:
+        text = render_start_page(root, pages, readers, audience, cache)
+        if not path.is_file() or cache.text(path) != text:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding='utf-8')
             written.append(page)
@@ -624,11 +691,12 @@ def check_docs_site(root):
 
 def check(root, base=None):
     """All findings; dated documents are compared with `base` only when one is given."""
+    cache = Cache(root)
     try:
-        tree = Tree(root)
+        tree = Tree(root, cache)
     except subprocess.CalledProcessError:
         return [Finding(str(root), 1, 'invalid-entry', 'not a git checkout', 'run the check from a clone of the repository')]
-    pages, dated, excluded, lines, findings = load_inventory(root)
+    pages, dated, excluded, lines, findings = load_inventory(root, cache)
     if pages is None:
         return findings
     for page in sorted(pages):
@@ -645,7 +713,7 @@ def check(root, base=None):
     for page in sorted(pages):
         if page in tree.files:
             findings.extend(check_page(tree, page))
-    budgets, page_lines, budget_findings = load_budgets(root, pages)
+    budgets, page_lines, budget_findings = load_budgets(root, pages, cache)
     findings.extend(budget_findings)
     findings.extend(check_budgets(tree, pages, budgets, page_lines))
     if GLOSSARY in pages and GLOSSARY in tree.files:
