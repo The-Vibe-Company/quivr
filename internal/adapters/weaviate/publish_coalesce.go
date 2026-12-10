@@ -3,11 +3,11 @@ package weaviate
 import (
 	"context"
 	"errors"
-	"reflect"
 	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
@@ -245,8 +245,112 @@ func newPublishCoalescer(s *Store, docs int, wait time.Duration) *publishCoalesc
 		docs: docs, wait: wait, open: map[publishKey]*window[publishKey, publishRequest]{},
 		direct:     s.publishRequestDirect,
 		group:      s.publishGroup,
-		compatible: func(a, b publishRequest) bool { return reflect.DeepEqual(a.g, b.g) },
+		compatible: func(a, b publishRequest) bool { return sameGeneration(&a.g, &b.g) },
 	}
+}
+
+// sameGeneration reports whether two generations are equal exactly as
+// reflect.DeepEqual sees them, nil and empty slices, maps and pointers
+// included, without reflection or allocation: submit calls it under the
+// coalescer's mutex for every bulk publication. A field added to
+// content.Generation or the types it holds must be compared here;
+// TestPublishCoalesceSameGenerationMatchesDeepEqual fails until it is.
+func sameGeneration(a, b *content.Generation) bool {
+	return a.ID == b.ID &&
+		a.Collection == b.Collection &&
+		a.ProfileVersion == b.ProfileVersion &&
+		a.SpaceID == b.SpaceID &&
+		a.SourceNamespaceProjected == b.SourceNamespaceProjected &&
+		a.MetadataProjected == b.MetadataProjected &&
+		a.ItemKeywordsProjected == b.ItemKeywordsProjected &&
+		a.ModalityProjected == b.ModalityProjected &&
+		a.SpacesProjected == b.SpacesProjected &&
+		sameFields(a.Fields, b.Fields) &&
+		sameSpaces(a.Spaces, b.Spaces) &&
+		sameRouting(a.IngestionRouting, b.IngestionRouting)
+}
+
+// sameHeader settles slice equality from the headers alone when it can: a
+// nil slice never equals a non-nil one, and slices sharing their first
+// element and length are equal. It reports whether the headers decided and,
+// if so, the result.
+func sameHeader[E any](a, b []E) (equal, decided bool) {
+	switch {
+	case (a == nil) != (b == nil) || len(a) != len(b):
+		return false, true
+	case len(a) == 0 || &a[0] == &b[0]:
+		return true, true
+	}
+	return false, false
+}
+
+func sameFields(a, b []corpus.Field) bool {
+	if equal, decided := sameHeader(a, b); decided {
+		return equal
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.Name != y.Name || x.SourcePointer != y.SourcePointer || x.Type != y.Type ||
+			x.Analyzer != y.Analyzer || x.PartRole != y.PartRole ||
+			x.PartKeyPrefix != y.PartKeyPrefix || x.ValuePointer != y.ValuePointer ||
+			!samePointee(x.Boost, y.Boost) || !sameStrings(x.Roles, y.Roles) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStrings(a, b []string) bool {
+	if equal, decided := sameHeader(a, b); decided {
+		return equal
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sameSpaces(a, b []content.GenerationSpace) bool {
+	if equal, decided := sameHeader(a, b); decided {
+		return equal
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.ID != y.ID || x.Metric != y.Metric || x.Role != y.Role ||
+			x.OwnerPluginID != y.OwnerPluginID || !samePointee(x.Index, y.Index) {
+			return false
+		}
+	}
+	return true
+}
+
+// samePointee compares pointers as reflect.DeepEqual does: both nil, or both
+// set to equal values.
+func samePointee[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a == b || *a == *b
+}
+
+func sameRouting(a, b *content.IngestionRouting) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a == b {
+		return true
+	}
+	if a.Default != b.Default || (a.Routes == nil) != (b.Routes == nil) || len(a.Routes) != len(b.Routes) {
+		return false
+	}
+	for k, v := range a.Routes {
+		if w, ok := b.Routes[k]; !ok || w != v {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) publishRequestDirect(ctx context.Context, r publishRequest) error {
