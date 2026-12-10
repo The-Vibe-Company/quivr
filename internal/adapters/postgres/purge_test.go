@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -777,3 +778,409 @@ func (t *purgeCancelTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, dat
 }
 
 func (*purgeCancelTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+type purgeQueryCounter struct{ queries atomic.Int64 }
+
+func (c *purgeQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.queries.Add(1)
+	return ctx
+}
+
+func (*purgeQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func tracedPurgePool(tb testing.TB, ctx context.Context, base *pgxpool.Pool) (*pgxpool.Pool, *purgeQueryCounter) {
+	tb.Helper()
+	counter := &purgeQueryCounter{}
+	cfg := base.Config().Copy()
+	cfg.ConnConfig.Tracer = counter
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(traced.Close)
+	return traced, counter
+}
+
+type claimPurgeFixture struct {
+	pool      *pgxpool.Pool
+	traced    *pgxpool.Pool
+	counter   *purgeQueryCounter
+	tenantCol string
+}
+
+// seedClaimPurgesFixture creates an isolated database populated with genCount
+// due generation purges and verCount due version purges across three
+// organizations, covering active/former defaults, org-scoped collections,
+// tenant-collection exclusion, serving + queued/running tenant routes, and
+// non-tenant corpora.
+func seedClaimPurgesFixture(tb testing.TB, ctx context.Context, genCount, verCount int) claimPurgeFixture {
+	tb.Helper()
+	const tenantCol = "QuivrTenant"
+	pool := postgres.MigratedAdapterPool(tb, ctx)
+	exec := func(sql string, args ...any) {
+		tb.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			tb.Fatalf("seed SQL %q: %v", sql, err)
+		}
+	}
+	exec(`INSERT INTO projection_generations(id,collection,profile_version,active,default_until,organization,corpus_id) VALUES
+ ('gen-active','ColM_Active','v1',true,NULL,NULL,NULL),
+ ('gen-former','ColB_Former','v1',false,now()-interval '1 day',NULL,NULL),
+ ('gen-org0-z','ColZ_Org0','v1',false,NULL,'org-0',NULL),
+ ('gen-org0-a','ColA_Org0','v1',false,NULL,'org-0',NULL),
+ ('gen-org0-a-dup','ColA_Org0','v1',false,NULL,'org-0',NULL),
+ ('gen-org0-tenant-1','QuivrTenant','v1',false,NULL,'org-0','org0-c0'),
+ ('gen-org0-tenant-2','QuivrTenant','v1',false,NULL,'org-0','org0-c0'),
+ ('gen-org0-tenant-3','QuivrTenant','v1',false,NULL,'org-0','org0-c0'),
+ ('gen-org0-tenant-4','QuivrTenant','v1',false,NULL,'org-0','org0-c0'),
+ ('gen-org1-c','ColC_Org1','v1',false,NULL,'org-1',NULL),
+ ('gen-org1-tenant-1','QuivrTenant','v1',false,NULL,'org-1','org1-c0'),
+ ('gen-org1-nontenant','ColC_Org1','v1',false,NULL,'org-1','org1-c1')`)
+
+	exec(`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval) VALUES
+ ('org-0','org0-c0','org0-c0','','Org0 C0','{}'),
+ ('org-1','org1-c0','org1-c0','','Org1 C0','{}'),
+ ('org-1','org1-c1','org1-c1','','Org1 C1','{}'),
+ ('org-2','org2-c0','org2-c0','','Org2 C0','{}')`)
+
+	exec(`INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id) VALUES
+ ('org-0','org0-c0','gen-org0-tenant-2'),
+ ('org-1','org1-c0','gen-org1-tenant-1'),
+ ('org-1','org1-c1','gen-org1-nontenant')`)
+
+	// org-0/org0-c0 has serving gen-org0-tenant-2, queued gen-org0-tenant-1,
+	// running gen-org0-tenant-3, and failed gen-org0-tenant-4 (excluded).
+	exec(`INSERT INTO operations(organization,id,kind,corpus_id,request_key,canonical_request,state,target_generation_id) VALUES
+ ('org-0','op-queued','projection_rebuild','org0-c0','k-q','{}','queued','gen-org0-tenant-1'),
+ ('org-0','op-running','projection_rebuild','org0-c0','k-r','{}','running','gen-org0-tenant-3'),
+ ('org-0','op-failed','projection_rebuild','org0-c0','k-f','{}','failed','gen-org0-tenant-4')`)
+
+	if genCount > 0 {
+		// Create distinct abandoned generations across orgs and reuse several
+		// generation IDs across corpora to exercise deduplication.
+		exec(`INSERT INTO projection_generations(id,collection,profile_version,active,organization)
+ SELECT 'gen-dead-'||i,
+  CASE WHEN i%2=0 THEN CASE WHEN i%4=0 THEN 'ColZ_Org0' ELSE 'ColA_Org0' END ELSE 'ColC_Org1' END,
+  'v1',false,
+  CASE WHEN i%2=0 THEN 'org-0' ELSE 'org-1' END
+ FROM generate_series(1, GREATEST($1/2, 1)) i`, genCount)
+		exec(`INSERT INTO projection_purges(organization,kind,corpus_id,generation_id,version_id,noticed_at)
+ SELECT CASE WHEN (((i-1)%GREATEST($1/2, 1))+1)%2=0 THEN 'org-0' ELSE 'org-1' END,
+  'generation',
+  'dead-corpus-'||i,
+  'gen-dead-'||(((i-1)%GREATEST($1/2, 1))+1),
+  '',
+  now()-interval '2 hours'+(i*interval '1 millisecond')
+ FROM generate_series(1,$1) i`, genCount)
+	}
+
+	if verCount > 0 {
+		exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES
+ ('org-0','blob','blob','blob',1),
+ ('org-1','blob','blob','blob',1),
+ ('org-2','blob','blob','blob',1)`)
+		// Distribute dead versions across org-0/org0-c0 (tenant + queued/running),
+		// org-1/org1-c0 (tenant serving only), org-1/org1-c1 (non-tenant route),
+		// and org-2/org2-c0 (unrouted default only).
+		exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,withdrawn)
+ SELECT CASE i%4 WHEN 0 THEN 'org-0' WHEN 1 THEN 'org-1' WHEN 2 THEN 'org-1' ELSE 'org-2' END,
+  'rec-'||i,
+  CASE i%4 WHEN 0 THEN 'org0-c0' WHEN 1 THEN 'org1-c0' WHEN 2 THEN 'org1-c1' ELSE 'org2-c0' END,
+  'ns','key-'||i,true
+ FROM generate_series(1,$1) i`, verCount)
+		exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,text_blob_id,manifest_blob_id,provenance,baseline_ready,processing,enrichment_state)
+ SELECT CASE i%4 WHEN 0 THEN 'org-0' WHEN 1 THEN 'org-1' WHEN 2 THEN 'org-1' ELSE 'org-2' END,
+  'ver-'||i,'rec-'||i,'text','dig-'||i,i,i::text,'blob','blob','{}',true,'idle','idle'
+ FROM generate_series(1,$1) i`, verCount)
+		exec(`INSERT INTO projection_purges(organization,kind,corpus_id,generation_id,version_id,noticed_at)
+ SELECT CASE i%4 WHEN 0 THEN 'org-0' WHEN 1 THEN 'org-1' WHEN 2 THEN 'org-1' ELSE 'org-2' END,
+  'version','','','ver-'||i,
+  now()-interval '2 hours'+(($2+i)*interval '1 millisecond')
+ FROM generate_series(1,$1) i`, verCount, genCount)
+	}
+
+	traced, counter := tracedPurgePool(tb, ctx, pool)
+	return claimPurgeFixture{pool: pool, traced: traced, counter: counter, tenantCol: tenantCol}
+}
+
+func TestClaimPurgesBatchesLookups(t *testing.T) {
+	parallelAdapterTest(t)
+
+	t.Run("empty-claim-uses-one-query", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		f := seedClaimPurgesFixture(t, ctx, 0, 0)
+		store := postgres.PurgeStore{Pool: f.traced, TenantCollection: f.tenantCol}
+		f.counter.queries.Store(0)
+		items, err := store.ClaimPurges(ctx, time.Hour, time.Minute, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 0 {
+			t.Fatalf("claimed %d items, want 0", len(items))
+		}
+		if got := f.counter.queries.Load(); got != 1 {
+			t.Fatalf("empty ClaimPurges executed %d SQL queries, want 1", got)
+		}
+	})
+
+	t.Run("mixed-100-preserves-order-exclusions-and-bounds-queries", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		f := seedClaimPurgesFixture(t, ctx, 50, 50)
+		store := postgres.PurgeStore{Pool: f.traced, TenantCollection: f.tenantCol}
+		f.counter.queries.Store(0)
+		items, err := store.ClaimPurges(ctx, time.Hour, time.Minute, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 100 {
+			t.Fatalf("claimed %d items, want 100", len(items))
+		}
+		if got := f.counter.queries.Load(); got != 4 {
+			t.Fatalf("mixed 100 ClaimPurges executed %d SQL queries, want 4", got)
+		}
+
+		wantOrgCols := map[string][]string{
+			"org-0": {"ColA_Org0", "ColB_Former", "ColM_Active", "ColZ_Org0"},
+			"org-1": {"ColB_Former", "ColC_Org1", "ColM_Active"},
+			"org-2": {"ColB_Former", "ColM_Active"},
+		}
+		wantOrg0Routes := []retrieval.Route{
+			{CorpusID: "org0-c0", Generation: content.Generation{ID: "gen-org0-tenant-1", Collection: f.tenantCol}},
+			{CorpusID: "org0-c0", Generation: content.Generation{ID: "gen-org0-tenant-2", Collection: f.tenantCol}},
+			{CorpusID: "org0-c0", Generation: content.Generation{ID: "gen-org0-tenant-3", Collection: f.tenantCol}},
+		}
+		wantOrg1C0Routes := []retrieval.Route{
+			{CorpusID: "org1-c0", Generation: content.Generation{ID: "gen-org1-tenant-1", Collection: f.tenantCol}},
+		}
+		equalRoute := func(a, b retrieval.Route) bool {
+			return a.CorpusID == b.CorpusID && a.Generation.ID == b.Generation.ID && a.Generation.Collection == b.Generation.Collection
+		}
+
+		var genSeen, verSeen int
+		var org0VerItems []*retrieval.PurgeItem
+		for i := range items {
+			it := &items[i]
+			switch it.Kind {
+			case retrieval.PurgeGeneration:
+				genSeen++
+				var genNum int
+				if _, err := fmt.Sscanf(it.GenerationID, "gen-dead-%d", &genNum); err != nil {
+					t.Fatalf("unexpected generation id %q: %v", it.GenerationID, err)
+				}
+				wantCol := "ColC_Org1"
+				if genNum%2 == 0 {
+					if genNum%4 == 0 {
+						wantCol = "ColZ_Org0"
+					} else {
+						wantCol = "ColA_Org0"
+					}
+				}
+				if !slices.Equal(it.Collections, []string{wantCol}) {
+					t.Fatalf("gen %s collections = %v, want [%s]", it.GenerationID, it.Collections, wantCol)
+				}
+				if len(it.VersionRoutes) != 0 {
+					t.Fatalf("gen %s had version routes %+v", it.GenerationID, it.VersionRoutes)
+				}
+			case retrieval.PurgeVersion:
+				verSeen++
+				if !slices.Equal(it.Collections, wantOrgCols[it.Organization]) {
+					t.Fatalf("version %s (%s) collections = %v, want %v", it.VersionID, it.Organization, it.Collections, wantOrgCols[it.Organization])
+				}
+				var verNum int
+				if _, err := fmt.Sscanf(it.VersionID, "ver-%d", &verNum); err != nil {
+					t.Fatalf("unexpected version id %q: %v", it.VersionID, err)
+				}
+				var wantRoutes []retrieval.Route
+				switch verNum % 4 {
+				case 0:
+					wantRoutes = wantOrg0Routes
+					org0VerItems = append(org0VerItems, it)
+				case 1:
+					wantRoutes = wantOrg1C0Routes
+				}
+				if !slices.EqualFunc(it.VersionRoutes, wantRoutes, equalRoute) {
+					t.Fatalf("version %s (%s) routes = %+v, want %+v", it.VersionID, it.Organization, it.VersionRoutes, wantRoutes)
+				}
+			default:
+				t.Fatalf("unexpected kind %q", it.Kind)
+			}
+		}
+		if genSeen != 50 || verSeen != 50 {
+			t.Fatalf("claimed gen=%d ver=%d, want 50/50", genSeen, verSeen)
+		}
+		// Mutating one item's slices must not affect another item from the same org.
+		if len(org0VerItems) >= 2 {
+			org0VerItems[0].Collections[0] = "mutated"
+			if org0VerItems[1].Collections[0] == "mutated" {
+				t.Fatal("Collections slice aliased across claimed items")
+			}
+			org0VerItems[0].VersionRoutes[0].CorpusID = "mutated"
+			if org0VerItems[1].VersionRoutes[0].CorpusID == "mutated" {
+				t.Fatal("VersionRoutes slice aliased across claimed items")
+			}
+		}
+	})
+
+	t.Run("versions-100-with-tenant-uses-three-queries", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		f := seedClaimPurgesFixture(t, ctx, 0, 100)
+		store := postgres.PurgeStore{Pool: f.traced, TenantCollection: f.tenantCol}
+		f.counter.queries.Store(0)
+		items, err := store.ClaimPurges(ctx, time.Hour, time.Minute, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 100 {
+			t.Fatalf("claimed %d items, want 100", len(items))
+		}
+		if got := f.counter.queries.Load(); got != 3 {
+			t.Fatalf("versions-only ClaimPurges (with tenant) executed %d SQL queries, want 3", got)
+		}
+	})
+
+	t.Run("versions-100-without-tenant-uses-two-queries", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		f := seedClaimPurgesFixture(t, ctx, 0, 100)
+		store := postgres.PurgeStore{Pool: f.traced, TenantCollection: ""}
+		f.counter.queries.Store(0)
+		items, err := store.ClaimPurges(ctx, time.Hour, time.Minute, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 100 {
+			t.Fatalf("claimed %d items, want 100", len(items))
+		}
+		if got := f.counter.queries.Load(); got != 2 {
+			t.Fatalf("versions-only ClaimPurges (no tenant) executed %d SQL queries, want 2", got)
+		}
+		// Without TenantCollection exclusion, org-0 includes QuivrTenant in sorted order.
+		wantOrg0 := []string{"ColA_Org0", "ColB_Former", "ColM_Active", "ColZ_Org0", "QuivrTenant"}
+		for _, it := range items {
+			if len(it.VersionRoutes) != 0 {
+				t.Fatalf("version %s had routes %+v with empty TenantCollection", it.VersionID, it.VersionRoutes)
+			}
+			if it.Organization == "org-0" && !slices.Equal(it.Collections, wantOrg0) {
+				t.Fatalf("org-0 version %s collections = %v, want %v", it.VersionID, it.Collections, wantOrg0)
+			}
+		}
+	})
+
+	t.Run("generations-100-uses-two-queries", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		f := seedClaimPurgesFixture(t, ctx, 100, 0)
+		store := postgres.PurgeStore{Pool: f.traced, TenantCollection: f.tenantCol}
+		f.counter.queries.Store(0)
+		items, err := store.ClaimPurges(ctx, time.Hour, time.Minute, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 100 {
+			t.Fatalf("claimed %d items, want 100", len(items))
+		}
+		if got := f.counter.queries.Load(); got != 2 {
+			t.Fatalf("generations-only ClaimPurges executed %d SQL queries, want 2", got)
+		}
+	})
+
+	t.Run("excluded-collections-and-missing-generation-yield-empty-slices", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		const tenantCol = "OnlyTenant"
+		pool := postgres.MigratedAdapterPool(t, ctx)
+		for _, q := range []string{
+			`INSERT INTO projection_generations(id,collection,profile_version,active,organization,corpus_id) VALUES
+ ('gen-only-tenant','OnlyTenant','v1',true,'org-t','c-t')`,
+			`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval) VALUES
+ ('org-t','c-t','c-t','','Tenant Only','{}')`,
+			`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES
+ ('org-t','blob','blob','blob',1)`,
+			`INSERT INTO records(organization,id,corpus_id,namespace,record_key,withdrawn) VALUES
+ ('org-t','rec-t','c-t','ns','k-t',true)`,
+			`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,text_blob_id,manifest_blob_id,provenance,baseline_ready,processing,enrichment_state) VALUES
+ ('org-t','ver-t','rec-t','text','dig-t',1,'1','blob','blob','{}',true,'idle','idle')`,
+			`INSERT INTO projection_purges(organization,kind,corpus_id,generation_id,version_id,noticed_at) VALUES
+ ('org-t','generation','c-t','gen-missing','',now()-interval '2 hours'),
+ ('org-t','version','','','ver-t',now()-interval '2 hours')`,
+		} {
+			if _, err := pool.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		traced, counter := tracedPurgePool(t, ctx, pool)
+		store := postgres.PurgeStore{Pool: traced, TenantCollection: tenantCol}
+		items, err := store.ClaimPurges(ctx, time.Hour, time.Minute, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 2 {
+			t.Fatalf("claimed %d items, want 2", len(items))
+		}
+		if got := counter.queries.Load(); got > 4 {
+			t.Fatalf("executed %d SQL queries, want <= 4", got)
+		}
+		for _, it := range items {
+			if len(it.Collections) != 0 {
+				t.Fatalf("item %+v collections = %v, want empty", it, it.Collections)
+			}
+			if it.Kind == retrieval.PurgeVersion {
+				want := []retrieval.Route{{CorpusID: "c-t", Generation: content.Generation{ID: "gen-only-tenant", Collection: tenantCol}}}
+				if !slices.EqualFunc(it.VersionRoutes, want, func(a, b retrieval.Route) bool {
+					return a.CorpusID == b.CorpusID && a.Generation.ID == b.Generation.ID && a.Generation.Collection == b.Generation.Collection
+				}) {
+					t.Fatalf("version routes = %+v, want %+v", it.VersionRoutes, want)
+				}
+			}
+		}
+	})
+}
+
+func BenchmarkClaimPurges100(b *testing.B) {
+	cases := []struct {
+		name      string
+		genCount  int
+		verCount  int
+		useTenant bool
+	}{
+		{"mixed_50g_50v_tenant", 50, 50, true},
+		{"versions_100_tenant", 0, 100, true},
+		{"versions_100_notenant", 0, 100, false},
+		{"generations_100", 100, 0, true},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := context.Background()
+			f := seedClaimPurgesFixture(b, ctx, tc.genCount, tc.verCount)
+			tenantCol := ""
+			if tc.useTenant {
+				tenantCol = f.tenantCol
+			}
+			store := postgres.PurgeStore{Pool: f.traced, TenantCollection: tenantCol}
+			var totalQueries int64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				b.StopTimer()
+				if _, err := f.pool.Exec(ctx, `UPDATE projection_purges SET lease_until='-infinity'`); err != nil {
+					b.Fatal(err)
+				}
+				f.counter.queries.Store(0)
+				b.StartTimer()
+				items, err := store.ClaimPurges(ctx, time.Hour, time.Minute, 100)
+				b.StopTimer()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(items) != 100 {
+					b.Fatalf("claimed %d items, want 100", len(items))
+				}
+				totalQueries += f.counter.queries.Load()
+			}
+			b.ReportMetric(float64(totalQueries)/float64(b.N), "queries/claim")
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
@@ -138,36 +139,64 @@ RETURNING p.organization,p.kind,p.corpus_id,p.generation_id,p.version_id,p.notic
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(items) == 0 {
+		return items, nil
+	}
+	var genIDs, versionOrgs, routeOrgs, routeVersions []string
+	seenGen := map[string]struct{}{}
+	seenOrg := map[string]struct{}{}
+	seenVersion := map[versionPurgeKey]struct{}{}
 	for i := range items {
 		it := &items[i]
-		// A generation lives in its own collection; a Version may have objects
-		// in any collection its Organization's generations or the current or
-		// former defaults use.
-		query, args := `SELECT collection FROM `+effectiveGenerationsSQL+` WHERE id=$1`, []any{it.GenerationID}
 		if it.Kind == retrieval.PurgeVersion {
-			query, args = `SELECT DISTINCT collection FROM `+effectiveGenerationsSQL+` WHERE (active OR default_until IS NOT NULL OR organization=$1) AND collection<>$2 ORDER BY collection`, []any{it.Organization, s.TenantCollection}
+			if _, ok := seenOrg[it.Organization]; !ok {
+				seenOrg[it.Organization] = struct{}{}
+				versionOrgs = append(versionOrgs, it.Organization)
+			}
 			if s.TenantCollection != "" {
-				it.VersionRoutes, err = s.versionPurgeRoutes(ctx, it.Organization, it.VersionID)
-				if err != nil {
-					return nil, err
+				key := versionPurgeKey{org: it.Organization, version: it.VersionID}
+				if _, ok := seenVersion[key]; !ok {
+					seenVersion[key] = struct{}{}
+					routeOrgs = append(routeOrgs, it.Organization)
+					routeVersions = append(routeVersions, it.VersionID)
 				}
 			}
+		} else if _, ok := seenGen[it.GenerationID]; !ok {
+			seenGen[it.GenerationID] = struct{}{}
+			genIDs = append(genIDs, it.GenerationID)
 		}
-		cols, err := s.Pool.Query(ctx, query, args...)
+	}
+
+	var genCollections map[string]string
+	if len(genIDs) > 0 {
+		genCollections, err = s.generationCollections(ctx, genIDs)
 		if err != nil {
 			return nil, err
 		}
-		for cols.Next() {
-			var c string
-			if err = cols.Scan(&c); err != nil {
-				cols.Close()
-				return nil, err
-			}
-			it.Collections = append(it.Collections, c)
-		}
-		cols.Close()
-		if err = cols.Err(); err != nil {
+	}
+	var orgCollections map[string][]string
+	if len(versionOrgs) > 0 {
+		orgCollections, err = s.versionCollections(ctx, versionOrgs)
+		if err != nil {
 			return nil, err
+		}
+	}
+	var routesByVersion map[versionPurgeKey][]retrieval.Route
+	if len(routeOrgs) > 0 {
+		routesByVersion, err = s.versionPurgeRoutes(ctx, routeOrgs, routeVersions)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i := range items {
+		it := &items[i]
+		if it.Kind == retrieval.PurgeVersion {
+			it.Collections = slices.Clone(orgCollections[it.Organization])
+			if s.TenantCollection != "" {
+				it.VersionRoutes = slices.Clone(routesByVersion[versionPurgeKey{org: it.Organization, version: it.VersionID}])
+			}
+		} else if c, ok := genCollections[it.GenerationID]; ok {
+			it.Collections = []string{c}
 		}
 	}
 	return items, nil
@@ -356,30 +385,129 @@ func (s PurgeStore) WithTenantVersionPurge(ctx context.Context, org, corpusID st
 	return purge(archived)
 }
 
-func (s PurgeStore) versionPurgeRoutes(ctx context.Context, org, version string) ([]retrieval.Route, error) {
-	// Abandoned tenants are removed as a unit. Only the serving and
-	// in-progress rebuild targets need an individual Version delete.
-	rows, err := s.Pool.Query(ctx, `WITH owner AS (
- SELECT r.corpus_id FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
- WHERE v.organization=$1 AND v.id=$2
-), targets AS (
- SELECT corpus_id,`+routedGenerationSQL("$1", "owner.corpus_id")+` AS generation_id FROM owner
- UNION
- SELECT o.corpus_id,o.target_generation_id FROM operations o JOIN owner USING(corpus_id)
- WHERE o.organization=$1 AND o.state IN ('queued','running')
-)
-SELECT t.corpus_id,g.id,g.collection FROM targets t JOIN `+effectiveGenerationsSQL+` g ON g.id=t.generation_id WHERE g.collection=$3 ORDER BY g.id`, org, version, s.TenantCollection)
+type versionPurgeKey struct {
+	org     string
+	version string
+}
+
+// A generation lives in its own collection.
+func (s PurgeStore) generationCollections(ctx context.Context, genIDs []string) (map[string]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id,collection FROM `+effectiveGenerationsSQL+` WHERE id=ANY($1::text[])`, genIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var routes []retrieval.Route
+	collections := make(map[string]string, len(genIDs))
 	for rows.Next() {
-		var r retrieval.Route
-		if err := rows.Scan(&r.CorpusID, &r.Generation.ID, &r.Generation.Collection); err != nil {
+		var id, collection string
+		if err := rows.Scan(&id, &collection); err != nil {
 			return nil, err
 		}
-		routes = append(routes, r)
+		collections[id] = collection
+	}
+	return collections, rows.Err()
+}
+
+// A Version may have objects in any collection its Organization's generations
+// or the current or former defaults use.
+func (s PurgeStore) versionCollections(ctx context.Context, orgs []string) (map[string][]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT collection,
+ CASE WHEN active OR default_until IS NOT NULL THEN NULL ELSE organization END,
+ active OR default_until IS NOT NULL
+FROM `+effectiveGenerationsSQL+`
+WHERE (active OR default_until IS NOT NULL OR organization=ANY($1::text[]))
+  AND collection<>$2
+ORDER BY collection`, orgs, s.TenantCollection)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type entry struct {
+		collection string
+		shared     bool
+		orgs       map[string]struct{}
+	}
+	var entries []entry
+	index := map[string]int{}
+	for rows.Next() {
+		var collection string
+		var org *string
+		var shared bool
+		if err := rows.Scan(&collection, &org, &shared); err != nil {
+			return nil, err
+		}
+		idx, ok := index[collection]
+		if !ok {
+			idx = len(entries)
+			index[collection] = idx
+			entries = append(entries, entry{collection: collection})
+		}
+		if shared {
+			entries[idx].shared = true
+		} else if org != nil {
+			if entries[idx].orgs == nil {
+				entries[idx].orgs = map[string]struct{}{}
+			}
+			entries[idx].orgs[*org] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	collections := make(map[string][]string, len(orgs))
+	for _, e := range entries {
+		if e.shared {
+			for _, org := range orgs {
+				collections[org] = append(collections[org], e.collection)
+			}
+			continue
+		}
+		for org := range e.orgs {
+			collections[org] = append(collections[org], e.collection)
+		}
+	}
+	return collections, nil
+}
+
+func (s PurgeStore) versionPurgeRoutes(ctx context.Context, orgs, versions []string) (map[versionPurgeKey][]retrieval.Route, error) {
+	// Abandoned tenants are removed as a unit. Only the serving and
+	// in-progress rebuild targets need an individual Version delete.
+	rows, err := s.Pool.Query(ctx, `WITH requested AS (
+ SELECT organization,version_id FROM unnest($1::text[],$2::text[]) AS req(organization,version_id)
+), owner AS (
+ SELECT v.organization,v.id AS version_id,r.corpus_id
+ FROM requested req
+ JOIN record_versions v ON (v.organization,v.id)=(req.organization,req.version_id)
+ JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+), owner_corpora AS (
+ SELECT DISTINCT organization,corpus_id FROM owner
+), targets AS (
+ SELECT organization,corpus_id,`+routedGenerationSQL("owner_corpora.organization", "owner_corpora.corpus_id")+` AS generation_id FROM owner_corpora
+ UNION
+ SELECT o.organization,o.corpus_id,o.target_generation_id FROM operations o
+ JOIN owner_corpora c ON (c.organization,c.corpus_id)=(o.organization,o.corpus_id)
+ WHERE o.state IN ('queued','running')
+), tenant_targets AS (
+ SELECT t.organization,t.corpus_id,g.id AS generation_id,g.collection
+ FROM targets t JOIN `+effectiveGenerationsSQL+` g ON g.id=t.generation_id
+ WHERE g.collection=$3
+)
+SELECT o.organization,o.version_id,tt.corpus_id,tt.generation_id,tt.collection
+FROM owner o
+JOIN tenant_targets tt ON (tt.organization,tt.corpus_id)=(o.organization,o.corpus_id)
+ORDER BY o.organization,o.version_id,tt.generation_id`, orgs, versions, s.TenantCollection)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	routes := make(map[versionPurgeKey][]retrieval.Route, len(orgs))
+	for rows.Next() {
+		var key versionPurgeKey
+		var r retrieval.Route
+		if err := rows.Scan(&key.org, &key.version, &r.CorpusID, &r.Generation.ID, &r.Generation.Collection); err != nil {
+			return nil, err
+		}
+		routes[key] = append(routes[key], r)
 	}
 	return routes, rows.Err()
 }
