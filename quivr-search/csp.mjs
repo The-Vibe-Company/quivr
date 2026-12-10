@@ -3,7 +3,7 @@
 // credentials, whitespace, and non-HTTP(S) schemes are rejected.
 
 const BASE_IMG_SRC = "'self' data:";
-const UNSAFE_ORIGIN_TOKEN = /[\s*;'"]/;
+const UNSAFE_ORIGIN_TOKEN = /[\u0000-\u001f\u007f\s*,;'"]/;
 const UNSAFE_AUTHORITY_CHARS = /[/?#@\\]/;
 
 /**

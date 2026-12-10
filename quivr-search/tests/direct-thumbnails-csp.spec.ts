@@ -37,18 +37,21 @@ async function startServer(
   password: string,
   extraEnv: Record<string, string> = {},
 ) {
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOST: "127.0.0.1",
+    PORT: "0",
+    QUIVR_API_URL: `http://127.0.0.1:${corePort}`,
+    QUIVR_API_KEY: "test-csp-key",
+    DEMO_PASSWORD: password,
+    ...extraEnv,
+  };
+  if (!("QUIVR_THUMBNAIL_IMG_ORIGINS" in extraEnv)) {
+    delete childEnv.QUIVR_THUMBNAIL_IMG_ORIGINS;
+  }
   const child = spawn(process.execPath, [SERVER], {
     cwd: ROOT,
-    env: {
-      ...process.env,
-      HOST: "127.0.0.1",
-      PORT: "0",
-      QUIVR_API_URL: `http://127.0.0.1:${corePort}`,
-      QUIVR_API_KEY: "test-csp-key",
-      DEMO_PASSWORD: password,
-      QUIVR_THUMBNAIL_IMG_ORIGINS: "",
-      ...extraEnv,
-    },
+    env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
   });
 

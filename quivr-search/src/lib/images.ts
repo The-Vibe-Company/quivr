@@ -99,7 +99,7 @@ export function formatImageTiming(
   return `${Math.round(ms)} ms · ${label}`;
 }
 
-const UNSAFE_ORIGIN_TOKEN = /[\s*;'"]/;
+const UNSAFE_ORIGIN_TOKEN = /[\u0000-\u001f\u007f\s*,;'"]/;
 const UNSAFE_AUTHORITY_CHARS = /[/?#@\\]/;
 
 function normalizeAllowedOrigins(allowedOrigins: Iterable<string>): Set<string> {

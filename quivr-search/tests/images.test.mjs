@@ -2073,17 +2073,20 @@ test("server.mjs enforces QUIVR_THUMBNAIL_IMG_ORIGINS in both CSP img-src and /d
   });
 
   const launch = async (extraEnv) => {
+    const childEnv = {
+      ...process.env,
+      PORT: "0",
+      HOST: "127.0.0.1",
+      QUIVR_API_URL: `http://127.0.0.1:${core.address().port}`,
+      QUIVR_API_KEY: "test-key",
+      DEMO_PASSWORD: "secret-password",
+      ...extraEnv,
+    };
+    if (!("QUIVR_THUMBNAIL_IMG_ORIGINS" in extraEnv)) {
+      delete childEnv.QUIVR_THUMBNAIL_IMG_ORIGINS;
+    }
     const child = spawn(process.execPath, ["server.mjs"], {
-      env: {
-        ...process.env,
-        PORT: "0",
-        HOST: "127.0.0.1",
-        QUIVR_API_URL: `http://127.0.0.1:${core.address().port}`,
-        QUIVR_API_KEY: "test-key",
-        DEMO_PASSWORD: "secret-password",
-        QUIVR_THUMBNAIL_IMG_ORIGINS: "",
-        ...extraEnv,
-      },
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     t.after(() => child.kill());

@@ -129,6 +129,8 @@ test("thumbnailUrlOf prefers safe direct/same-origin thumbnail_url and falls bac
     "*",
     "https://*.example.com",
     "https://path.example/bucket",
+    "https://comma-a.example,https://comma-b.example",
+    "https://ctrl.example\u0000",
   ];
   assert.equal(
     thumbnailUrlOf(baseItem("https://STORAGE.example/bucket/a.jpg?sig=1"), allowlist),
@@ -148,6 +150,8 @@ test("thumbnailUrlOf prefers safe direct/same-origin thumbnail_url and falls bac
     "https://storage.example.evil.com/a.jpg",
     "https://sub.example.com/a.jpg",
     "https://path.example/bucket/a.jpg",
+    "https://comma-a.example/a.jpg",
+    "https://ctrl.example/a.jpg",
     "https://other.example/a.jpg",
   ]) {
     assert.equal(thumbnailUrlOf(baseItem(blocked), allowlist), expectedProxy, blocked);
