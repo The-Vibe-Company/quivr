@@ -222,7 +222,11 @@ export function modelLabel(id: string) {
 /**
  * The answer's `[n]` markers as Markdown links to `#cite-n`, for the handles
  * the harness verified only: an unknown number stays plain text, and a
- * marker already written as a link, or inside code, is left alone.
+ * marker already written as a link, or inside code, is left alone. The server
+ * writes the markers of a claim as one adjacent series (`[1][3]`): each marker
+ * of a series is a link. A marker followed by `(`, `:` or a `[` that opens
+ * something other than another number (`[1][note]`) is a Markdown link or
+ * reference the answer wrote itself, and stays as written.
  */
 export function linkCitations(markdown: string, handles: ReadonlySet<number>) {
   let fenced = false;
@@ -239,7 +243,7 @@ export function linkCitations(markdown: string, handles: ReadonlySet<number>) {
         .map((piece, i) =>
           i % 2
             ? piece
-            : piece.replace(/\[(\d{1,3})\](?![(\[:])/g, (marker, n: string) =>
+            : piece.replace(/\[(\d{1,3})\](?!\(|:|\[(?!\d{1,3}\]))/g, (marker, n: string) =>
                 handles.has(Number(n)) ? `[${n}](#cite-${n})` : marker,
               ),
         )
