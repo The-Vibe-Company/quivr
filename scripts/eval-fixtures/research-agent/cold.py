@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 
 ENGINE = "584f8e8545c81e0897a6616f1003e7674068d186"
-HARNESS = "bf105029b933722eb03ddfd8bc80e2f3824b5524"  # local diagnostic: the agent with the dev stage counts (diag.ts)
+HARNESS = "29919853c553fc4994efde6645180cf1f2db090a"  # local diagnostic: the agent with the dev stage counts (diag.ts)
 FROZEN = "d4023bc17eec32b86243aa8e49f036d40d8f2f5b"
 MODEL_APIS = {
     "gpt-6.2-sol": "responses",
