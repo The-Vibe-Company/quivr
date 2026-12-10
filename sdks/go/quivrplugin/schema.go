@@ -25,7 +25,7 @@ var (
 	compiler    *jsonschema.Compiler
 	compileErr  error
 	compiledMu  sync.Mutex
-	compiled    = map[string]*jsonschema.Schema{}
+	compiled    sync.Map
 )
 
 func protocolSchema(name string) (*jsonschema.Schema, error) {
@@ -49,16 +49,19 @@ func protocolSchema(name string) (*jsonschema.Schema, error) {
 	if compileErr != nil {
 		return nil, compileErr
 	}
+	if s, ok := compiled.Load(name); ok {
+		return s.(*jsonschema.Schema), nil
+	}
 	compiledMu.Lock()
 	defer compiledMu.Unlock()
-	if s, ok := compiled[name]; ok {
-		return s, nil
+	if s, ok := compiled.Load(name); ok {
+		return s.(*jsonschema.Schema), nil
 	}
 	s, err := compiler.Compile(schemaBase + name)
 	if err != nil {
 		return nil, err
 	}
-	compiled[name] = s
+	compiled.Store(name, s)
 	return s, nil
 }
 

@@ -146,6 +146,10 @@ func (r *Recorder) PluginCall(c PluginCall) {
 	r.add(c.Organization, SeriesPluginCall, Key(c.Plugin, c.Version, c.Operation), Tiers, c.Duration, 0, 0, c.ErrorCode)
 }
 
+// queryTiers is the single-tier slice for SeriesSearchQuery so Search avoids
+// allocating a fresh slice on every recorded query.
+var queryTiers = []Tier{QueryTier}
+
 // Search records one public search and, when enabled, its query text.
 func (r *Recorder) Search(s Search) {
 	if r == nil || s.Organization == "" {
@@ -157,8 +161,10 @@ func (r *Recorder) Search(s Search) {
 		over = 1
 	}
 	r.add(s.Organization, SeriesSearch, Key(s.Mode, s.Profile), Tiers, s.Duration, int64(max(s.Results, 0)), over, s.ErrorCode)
-	if q := NormalizeQuery(s.Query); r.recordQueryText && q != "" {
-		r.add(s.Organization, SeriesSearchQuery, q, []Tier{QueryTier}, s.Duration, 0, 0, s.ErrorCode)
+	if r.recordQueryText {
+		if q := NormalizeQuery(s.Query); q != "" {
+			r.add(s.Organization, SeriesSearchQuery, q, queryTiers, s.Duration, 0, 0, s.ErrorCode)
+		}
 	}
 }
 
