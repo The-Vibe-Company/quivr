@@ -1103,6 +1103,11 @@ func itemSearchResponse(rows []itemSearchRow) []byte {
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		value := map[string]any{"segmentId": row.Segment, "generationId": "generation", "versionId": row.Version}
+		if row.Segment != "" {
+			// Every segment row is a unified segment, as Weaviate reports it
+			// to the version-pinned passage scans that read the kind.
+			value["itemKind"] = "segment"
+		}
 		if row.Text != "" {
 			value["passageText"] = row.Text
 		}
@@ -1965,8 +1970,8 @@ func TestJSONStreamRFC8259ParityWithEncodingJSON(t *testing.T) {
 				return itemSearchResponse([]itemSearchRow{{Version: "v1", Score: "2.0"}}), nil
 			case strings.Contains(query, "passageText"):
 				return []byte(`{"data":{"Get":{"ItemSearch":[` +
-					`{"segmentId":"aaa-plain","generationId":"generation","versionId":"v1","versionId":null,"passageText":"other text"},` +
-					`{"segmentId":"zzz-match","generationId":"generation","versionId":"v1","passageText":"harbour ferries","passageText":null}` +
+					`{"segmentId":"aaa-plain","generationId":"generation","itemKind":"segment","versionId":"v1","versionId":null,"passageText":"other text"},` +
+					`{"segmentId":"zzz-match","generationId":"generation","itemKind":"segment","versionId":"v1","passageText":"harbour ferries","passageText":null}` +
 					`]}}}`), nil
 			default:
 				return itemSearchResponse([]itemSearchRow{

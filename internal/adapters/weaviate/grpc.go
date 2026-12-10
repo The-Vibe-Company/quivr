@@ -596,6 +596,8 @@ func (s *Store) grpcSearchRows(ctx context.Context, collection string, branch se
 		row.Text = fields[passageText].GetTextValue()
 		row.Display = fields[displayPayload].GetTextValue()
 		row.CompactDisplay = fields[compactDisplayProperty].GetTextValue()
+		row.Kind = fields[itemKind].GetTextValue()
+		row.Modality = fields[modalityProperty].GetTextValue()
 		if m := result.GetMetadata(); m != nil {
 			row.scoreVal, row.hasScore = float64(m.Score), m.ScorePresent
 			row.distanceVal, row.hasDistance = float64(m.Distance), m.DistancePresent

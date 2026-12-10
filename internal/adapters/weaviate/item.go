@@ -2,6 +2,7 @@ package weaviate
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -285,12 +286,16 @@ func (s *Store) ensureProperties(ctx context.Context, collection string, props [
 }
 
 type itemRow struct {
-	SegmentID       string `json:"segmentId"`
-	GenerationID    string `json:"generationId"`
-	VersionID       string `json:"versionId"`
-	Text            string `json:"passageText"`
-	Display         string `json:"displayPayload"`
-	CompactDisplay  string `json:"compactDisplayPayload"`
+	SegmentID      string `json:"segmentId"`
+	GenerationID   string `json:"generationId"`
+	VersionID      string `json:"versionId"`
+	Text           string `json:"passageText"`
+	Display        string `json:"displayPayload"`
+	CompactDisplay string `json:"compactDisplayPayload"`
+	// Kind and Modality are read only by version-pinned passage scans that
+	// filter object kinds and modalities in Go (see searchPinnedPassages).
+	Kind            string `json:"itemKind"`
+	Modality        string `json:"modality"`
 	passageTextRead bool
 	Additional      struct {
 		Score    *string  `json:"score"`
@@ -333,7 +338,7 @@ var queryBufPool = sync.Pool{
 
 const maxPooledQueryCap = 64 << 10
 
-func buildSearchRowsRequestBody(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...string) []byte {
+func buildSearchRowsRequestBody(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, extra []string, display ...string) []byte {
 	bufPtr := queryBufPool.Get().(*[]byte)
 	qb := (*bufPtr)[:0]
 	est := len("{Get{(") + len(collection) + branch.encodedLen() + order.encodedLen() + where.encodedLen() + 128
@@ -365,6 +370,10 @@ func buildSearchRowsRequestBody(ctx context.Context, collection string, branch s
 		qb = append(qb, ' ')
 		qb = append(qb, passageText...)
 	}
+	for _, field := range extra {
+		qb = append(qb, ' ')
+		qb = append(qb, field...)
+	}
 	for _, field := range display {
 		qb = append(qb, ' ')
 		qb = append(qb, field...)
@@ -384,6 +393,12 @@ func buildSearchRowsRequestBody(ctx context.Context, collection string, branch s
 }
 
 func (s *Store) searchRows(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, display ...string) ([]itemRow, error) {
+	return s.searchRowFields(ctx, collection, branch, where, order, limit, item, text, nil, display)
+}
+
+// searchRowFields is searchRows with extra short filter properties (object
+// kind, modality) that do not imply a passage text read.
+func (s *Store) searchRowFields(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, extra, display []string) ([]itemRow, error) {
 	text = text || len(display) > 0
 	responseLimit := 2 << 20
 	if text {
@@ -391,7 +406,7 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 		responseLimit = 16 << 20
 	}
 	if s.grpc != nil {
-		fields := make([]string, 0, 4)
+		fields := make([]string, 0, 4+len(extra)+len(display))
 		fields = append(fields, "segmentId", "generationId")
 		if item {
 			fields = append(fields, "versionId")
@@ -399,6 +414,7 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 		if text {
 			fields = append(fields, passageText)
 		}
+		fields = append(fields, extra...)
 		fields = append(fields, display...)
 		rows, err := s.grpcSearchRows(ctx, collection, branch, where, order, limit, fields, responseLimit, true)
 		return markPassageTextRead(rows, text), err
@@ -406,7 +422,7 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 	if _, err := keywordOperator(branch.match); err != nil {
 		return nil, err
 	}
-	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text, display...)
+	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text, extra, display...)
 	client := s.Client
 	if _, bounded := ctx.Deadline(); bounded && client.Timeout != 0 {
 		// Search queries are already bounded by their caller. Keep the shared
@@ -1172,6 +1188,19 @@ func (s *jsonStream) decodeItemRow(wantItem, wantText bool, lastGenID *string) (
 					return row, err
 				}
 			}
+		case itemKind, modalityProperty:
+			// Present only when a pinned passage scan requests them.
+			val, ok, err := s.readOptionalString()
+			if err != nil {
+				return row, err
+			}
+			if ok {
+				if field == itemKind {
+					row.Kind = val
+				} else {
+					row.Modality = val
+				}
+			}
 		case passageText, displayPayload, compactDisplayProperty:
 			if wantText {
 				val, ok, err := s.readOptionalString()
@@ -1471,24 +1500,66 @@ func (s *Store) itemWhere(ctx context.Context, routes []retrieval.Route, scope c
 }
 
 func (s *Store) itemWhereMatched(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, kind string) (filter, bool, error) {
+	parts, matched, err := s.itemWhereParts(ctx, routes, scope, q, kind)
+	if err != nil || !matched {
+		return filter{}, matched, err
+	}
+	return parts.exact(), true, nil
+}
+
+// passageWhereMatched returns the passage filter and its version-pinned form.
+func (s *Store) passageWhereMatched(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) (passageFilter, bool, error) {
+	parts, matched, err := s.itemWhereParts(ctx, routes, scope, q, "passage")
+	if err != nil || !matched {
+		return passageFilter{}, matched, err
+	}
+	return passageFilter{exact: parts.exact(), pinned: parts.pinned(), modalities: slices.Clone(q.Modalities), pinnable: true}, true, nil
+}
+
+// itemWhereParts keeps the clauses of an item filter apart so a scan pinned
+// to a few Versions or Segments can drop the corpus-wide object kind and
+// modality clauses and apply them in Go instead.
+type itemWhereParts struct {
+	organization, kinds, routes, namespace, modality, region filter
+	identity                                                 []filter
+}
+
+func (w itemWhereParts) exact() filter {
+	all := make([]filter, 0, 6+len(w.identity))
+	all = append(all, w.organization, w.kinds, w.routes, w.namespace, w.modality, w.region)
+	return and(append(all, w.identity...)...)
+}
+
+// pinned omits the object kind and modality clauses. Each matches nearly
+// every passage of a large shard, so Weaviate would load two corpus-sized
+// bitmaps to intersect them with a few small versionId posting lists. The
+// organization, route, visibility, owner, metadata, namespace, region and
+// identity clauses all stay on the server.
+func (w itemWhereParts) pinned() filter {
+	all := make([]filter, 0, 4+len(w.identity))
+	all = append(all, w.organization, w.routes, w.namespace, w.region)
+	return and(append(all, w.identity...)...)
+}
+
+func (s *Store) itemWhereParts(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, kind string) (itemWhereParts, bool, error) {
 	clauses := make([]filter, 0, len(routes))
 	for _, r := range routes {
 		if !className.MatchString(r.Generation.Collection) || r.Generation.ID == "" {
-			return filter{}, false, errors.New("invalid projection route")
+			return itemWhereParts{}, false, errors.New("invalid projection route")
 		}
 		typed, missing, err := corpus.ResolveFilters(q.Metadata, r.Generation.Fields)
 		if err != nil {
-			return filter{}, false, err
+			return itemWhereParts{}, false, err
 		}
 		if len(missing) > 0 {
 			continue
 		}
 		if len(typed) > 0 && !r.Generation.MetadataProjected {
-			return filter{}, false, retrieval.ErrMetadataFilterUnavailable
+			return itemWhereParts{}, false, retrieval.ErrMetadataFilterUnavailable
 		}
 		if len(typed) > 0 {
 			if err = s.ensureMetadata(ctx, r.Generation); err != nil {
-				return filter{}, false, err
+				return itemWhereParts{}, false, err
 			}
 		}
 		values := make([]filter, 0, 4+len(typed))
@@ -1505,23 +1576,22 @@ func (s *Store) itemWhereMatched(ctx context.Context, routes []retrieval.Route, 
 		clauses = append(clauses, and(values...))
 	}
 	if len(clauses) == 0 {
-		return filter{}, false, nil
+		return itemWhereParts{}, false, nil
 	}
-	var kinds filter
+	var parts itemWhereParts
 	if kind == "item" {
-		kinds = equal(itemKind, "item")
+		parts.kinds = equal(itemKind, "item")
 	} else if kind == "passage" {
-		kinds = or(equal(itemKind, "passage"), equal(itemKind, segmentKind))
+		parts.kinds = or(equal(itemKind, "passage"), equal(itemKind, segmentKind))
 	}
 	// When kind == "vector", omit the itemKind OR filter: item anchors have no
 	// vectors, and nearVector already restricts to objects carrying the named vector.
-	all := make([]filter, 0, 5)
 	if tenantFrom(ctx) == "" {
-		all = append(all, equal("organization", scope.Organization))
+		parts.organization = equal("organization", scope.Organization)
 	}
-	all = append(all, kinds, or(clauses...))
+	parts.routes = or(clauses...)
 	if len(q.SourceNamespaces) > 0 {
-		all = append(all, containsAny(sourceNamespaceProperty, q.SourceNamespaces))
+		parts.namespace = containsAny(sourceNamespaceProperty, q.SourceNamespaces)
 	}
 	// Item anchors list their segments' modalities; segment and vector
 	// objects carry their own.
@@ -1529,17 +1599,15 @@ func (s *Store) itemWhereMatched(ctx context.Context, routes []retrieval.Route, 
 	if kind == "item" {
 		property = modalitiesProperty
 	}
-	modality, err := s.modalityFilter(ctx, routes, q.Modalities, property)
-	if err != nil {
-		return filter{}, false, err
+	var err error
+	if parts.modality, err = s.modalityFilter(ctx, routes, q.Modalities, property); err != nil {
+		return itemWhereParts{}, false, err
 	}
-	region, err := s.regionFilter(ctx, routes, q.RegionLabels, q.ExcludeRegionLabels, kind)
-	if err != nil {
-		return filter{}, false, err
+	if parts.region, err = s.regionFilter(ctx, routes, q.RegionLabels, q.ExcludeRegionLabels, kind); err != nil {
+		return itemWhereParts{}, false, err
 	}
-	all = append(all, modality, region)
-	all = append(all, identityConditions(q)...)
-	return and(all...), true, nil
+	parts.identity = identityConditions(q)
+	return parts, true, nil
 }
 
 type candidateID struct {
@@ -1829,6 +1897,97 @@ func versionFilter(items []content.Candidate) filter {
 	return containsAny("versionId", ids)
 }
 
+// passageFilter is the passage filter of a search. exact is the full filter.
+// pinned is the same filter without the object kind and modality clauses; it
+// is valid only together with a versionId or segmentId pin, and
+// searchPinnedPassages applies the dropped clauses in Go.
+type passageFilter struct {
+	exact      filter
+	pinned     filter
+	modalities []string
+	pinnable   bool
+}
+
+// exactPassageFilter wraps a filter that must reach the server unchanged.
+func exactPassageFilter(where filter) passageFilter {
+	return passageFilter{exact: where}
+}
+
+// keepsPassage applies the clauses that pinned drops: the object is a passage
+// or unified segment (not an item anchor, vector object or kindless legacy
+// object) of a requested modality. The kind and modality properties use field
+// tokenization, which matches the whole trimmed value, and an absent value
+// never matches.
+func (w passageFilter) keepsPassage(row itemRow) bool {
+	switch strings.TrimSpace(row.Kind) {
+	case "passage", segmentKind:
+	default:
+		return false
+	}
+	if len(w.modalities) == 0 {
+		return true
+	}
+	modality := strings.TrimSpace(row.Modality)
+	if modality == "" {
+		return false
+	}
+	for _, m := range w.modalities {
+		if strings.TrimSpace(m) == modality {
+			return true
+		}
+	}
+	return false
+}
+
+// pinnedPassageFields lists the properties keepsPassage reads. The modality
+// property is requested only with a modality filter: modalityFilter has then
+// reconciled it on every route, and an unknown property fails the query.
+func (w passageFilter) pinnedPassageFields() []string {
+	if len(w.modalities) > 0 {
+		return []string{itemKind, modalityProperty}
+	}
+	return []string{itemKind}
+}
+
+// searchPinnedPassages returns the rows that searchRows would return for
+// and(w.exact, pin) with the same order and limit, while sending only
+// and(w.pinned, pin) to the server. pin must select by versionId or segmentId
+// so the server touches small posting lists instead of corpus-sized kind and
+// modality bitmaps. extraRows bounds the non-passage objects the window may
+// hold, normally one item anchor per pinned Version.
+//
+// Parity: when the wider window is not full it holds every matching object,
+// so filtering it in Go and cutting it at limit gives the exact window. When
+// it is full, the filtered prefix is exact as long as it still reaches limit.
+// Otherwise vector objects or other modalities crowded the window, and the
+// exact query runs instead, so no passage can be lost to the extra rows.
+func (s *Store) searchPinnedPassages(ctx context.Context, collection string, w passageFilter, pin filter, order searchOrder, limit, extraRows int, text bool, display ...string) ([]itemRow, error) {
+	if !w.pinnable || pin.operator == 0 || limit <= 0 {
+		return s.searchRows(ctx, collection, searchBranch{}, and(w.exact, pin), order, limit, true, text, display...)
+	}
+	window := limit + max(0, extraRows)
+	if len(w.modalities) > 0 && !text {
+		// Segments of other modalities share the Version posting lists. A
+		// metadata row is small, so double the window rather than fall back.
+		window += limit
+	}
+	rows, err := s.searchRowFields(ctx, collection, searchBranch{}, and(w.pinned, pin), order, window, true, text, w.pinnedPassageFields(), display)
+	if err == nil {
+		complete := len(rows) < window
+		kept := slices.DeleteFunc(rows, func(row itemRow) bool { return !w.keepsPassage(row) })
+		if complete || len(kept) >= limit {
+			return kept[:min(len(kept), limit)], nil
+		}
+	} else if text || !errors.Is(err, errResponseLimit) || ctx.Err() != nil {
+		// Item anchors carry no text, so a text window over its byte budget
+		// would be over it exactly too; callers own that recovery.
+		return nil, err
+	}
+	// The wider window crowded out passages or its extra metadata rows broke
+	// the byte budget: run the exact query.
+	return s.searchRows(ctx, collection, searchBranch{}, and(w.exact, pin), order, limit, true, text, display...)
+}
+
 func groupPassageRows(rows []itemRow) (map[candidateID]itemRow, map[candidateID][]itemRow) {
 	best := make(map[candidateID]itemRow, len(rows))
 	ambiguous := map[candidateID][]itemRow{}
@@ -1880,7 +2039,7 @@ func missingCandidates(items []content.Candidate, present map[candidateID]itemRo
 
 // recoverMissingPassages guarantees that a high-passage item filling a shared
 // segmentId-ordered scan window cannot starve other ranked versions.
-func (s *Store) recoverMissingPassages(ctx context.Context, collection string, passageWhere filter, missing []content.Candidate, perVersionLimit int) ([]itemRow, error) {
+func (s *Store) recoverMissingPassages(ctx context.Context, collection string, passageWhere passageFilter, missing []content.Candidate, perVersionLimit int) ([]itemRow, error) {
 	seen := make(map[string]struct{}, len(missing))
 	versions := make([]string, 0, len(missing))
 	for _, c := range missing {
@@ -1901,7 +2060,8 @@ func (s *Store) recoverMissingPassages(ctx context.Context, collection string, p
 	group.SetLimit(missingPassageConcurrency)
 	for i, ver := range versions {
 		goRecover(gctx, group, "recover_missing_passages", func() error {
-			rows, err := s.searchRows(gctx, collection, searchBranch{}, and(passageWhere, equal("versionId", ver)), passageOrder, perVersionLimit, true, false)
+			// One item anchor shares the Version's posting list.
+			rows, err := s.searchPinnedPassages(gctx, collection, passageWhere, equal("versionId", ver), passageOrder, perVersionLimit, 1, false)
 			results[i] = rows
 			return err
 		})
@@ -1919,7 +2079,7 @@ func (s *Store) recoverMissingPassages(ctx context.Context, collection string, p
 // Choose a representative only where text affects the answer. Ungrouped
 // candidates all keep their segment IDs. With relative-score fusion a dense
 // match supplies the representative and the sparse score is independent of it.
-func (s *Store) resolveAmbiguousPassages(ctx context.Context, collection string, where filter, best map[candidateID]itemRow, ambiguous map[candidateID][]itemRow, query []passageTerms) (bool, error) {
+func (s *Store) resolveAmbiguousPassages(ctx context.Context, collection string, where passageFilter, best map[candidateID]itemRow, ambiguous map[candidateID][]itemRow, query []passageTerms) (bool, error) {
 	if len(ambiguous) == 0 {
 		return false, nil
 	}
@@ -1966,8 +2126,8 @@ func (s *Store) resolveAmbiguousPassages(ctx context.Context, collection string,
 		}
 	}
 	// Reserve room for the seed and replacement of a segment during a swap.
-	textWhere := and(where, idFilter)
-	textRows, err := s.searchPassageText(ctx, collection, textWhere, passageOrder, 2*len(rows))
+	// Item anchors carry no segmentId, so the pinned window needs no extra rows.
+	textRows, err := s.searchPinnedPassageText(ctx, collection, where, idFilter, passageOrder, 2*len(rows), 0)
 	if errors.Is(err, errResponseLimit) {
 		// Retain the canonical first passage already captured per item in the
 		// metadata window for byte-limit recovery.
@@ -2141,7 +2301,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 		if len(items) == 0 {
 			break
 		}
-		passageWhere, passageMatched, err := s.itemWhereMatched(ctx, p.routes, scope, q, "passage")
+		passageWhere, passageMatched, err := s.passageWhereMatched(ctx, p.routes, scope, q)
 		if err != nil || !passageMatched {
 			return err
 		}
@@ -2153,7 +2313,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 		var exhausted bool
 		if !grouped {
 			scanLimit := min(maxItemPassages, max(limit, topPassageScanLimit(len(ranked))))
-			rows, err = s.searchRows(ctx, collection, searchBranch{}, and(passageWhere, versionFilter(ranked)), passageOrder, scanLimit, true, false)
+			rows, err = s.searchPinnedPassages(ctx, collection, passageWhere, versionFilter(ranked), passageOrder, scanLimit, len(ranked), false)
 			if err != nil {
 				return err
 			}
@@ -2201,7 +2361,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 	return nil
 }
 
-func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere filter, ranked []content.Candidate, query []passageTerms, selectK, minTotal int, densePassages func() map[candidateID]content.Candidate, q retrieval.Request, displayRows map[displayRowID]itemRow) ([]itemRow, bool, error) {
+func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere passageFilter, ranked []content.Candidate, query []passageTerms, selectK, minTotal int, densePassages func() map[candidateID]content.Candidate, q retrieval.Request, displayRows map[displayRowID]itemRow) ([]itemRow, bool, error) {
 	topCount := min(len(ranked), selectK)
 	top := ranked[:topCount]
 	tail := ranked[topCount:]
@@ -2232,15 +2392,15 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 	var inline bool
 	topLimit := topPassageScanLimit(len(top))
 	if len(top) > 0 && !allDense {
-		topWhere := and(passageWhere, versionFilter(top))
-		topRows, inline = s.smallSparsePassageWindow(ctx, collection, topWhere, len(top), topLimit)
+		topPin := versionFilter(top)
+		topRows, inline = s.smallSparsePassageWindow(ctx, collection, passageWhere, topPin, len(top), topLimit)
 		if !inline && len(top) > maxInlineSparseVersions && s.grpc != nil && topLimit <= maxTopKPassageScan && slices.Equal(q.Modalities, []string{"image"}) &&
 			!slices.Contains(s.cachedDisplayFields(collection), compactDisplayProperty) {
-			topRows, inline = s.photoSparsePassageWindow(ctx, collection, topWhere, topLimit)
+			topRows, inline = s.photoSparsePassageWindow(ctx, collection, and(passageWhere.exact, topPin), topLimit)
 		}
 		if !inline {
 			var err error
-			topRows, err = s.searchRows(ctx, collection, searchBranch{}, topWhere, passageOrder, topLimit, true, false)
+			topRows, err = s.searchPinnedPassages(ctx, collection, passageWhere, topPin, passageOrder, topLimit, len(top), false)
 			if err != nil {
 				return nil, false, err
 			}
@@ -2309,9 +2469,9 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 	needTail := len(tailNeed) > 0 && (topCovered < selectK || len(best) < minTotal)
 	if needTail {
 		tailLimit := tailPassageScanLimit(len(tailNeed))
-		tailWhere := and(passageWhere, versionFilter(tailNeed))
+		tailPin := versionFilter(tailNeed)
 		fetchTail := func(tailCtx context.Context, perMissing int) (map[candidateID]itemRow, map[candidateID][]itemRow, error) {
-			tailRows, err := s.searchRows(tailCtx, collection, searchBranch{}, tailWhere, passageOrder, tailLimit, true, false)
+			tailRows, err := s.searchPinnedPassages(tailCtx, collection, passageWhere, tailPin, passageOrder, tailLimit, len(tailNeed), false)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2507,7 +2667,10 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 				depth = startDepth
 			}
 			checkPassageTies := smallSemantic || (q.Mode == "hybrid" && depth >= minHybridGroupingScan)
-			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic, checkPassageTies, displayRows)
+			// searchCollection keeps only the top K of a semantic answer;
+			// fusion and an unbounded K consume the whole grouped pool.
+			wholePool := q.Mode != "semantic" || q.K <= 0
+			byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, depth, maxDepth, smallSemantic, checkPassageTies, wholePool, displayRows)
 			if !errors.Is(err, errGroupByUnavailable) {
 				return byVersion, err
 			}
@@ -2575,7 +2738,7 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 
 // Weaviate applies the passage depth before grouping. Relative score fusion
 // keeps every group in the returned passage window to retain its score range.
-func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int, capped, checkPassageTies bool, displayRows map[displayRowID]itemRow) (map[candidateID]content.Candidate, error) {
+func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int, capped, checkPassageTies, wholePool bool, displayRows map[displayRowID]itemRow) (map[candidateID]content.Candidate, error) {
 	branch.groupBy = "versionId"
 	if checkPassageTies {
 		// A runner-up lets us detect ties hidden by one passage per group.
@@ -2608,22 +2771,20 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 			return nil, errGroupByUnavailable
 		}
 		dense := make(map[candidateID]content.Candidate, len(rows))
-		var scores map[float64]bool
-		if !capped && !boundaryOnly {
-			scores = make(map[float64]bool, len(rows))
-		}
 		for _, row := range rows {
 			candidate := row.candidate(true)
 			key := candidateKey(candidate, true)
-			if _, duplicate := dense[key]; duplicate || scores[candidate.Score] {
-				// Preserve the original tie handling for the fusion pool.
+			if _, duplicate := dense[key]; duplicate {
 				return nil, errGroupByUnavailable
 			}
 			dense[key] = candidate
+		}
+		if !capped && !boundaryOnly && groupTieCouldCrossCutoff(rows, limit, wholePool) {
+			// Preserve the original tie handling for the fusion pool.
+			return nil, errGroupByUnavailable
+		}
+		for _, row := range rows {
 			row.rememberDisplay(displayRows)
-			if scores != nil {
-				scores[candidate.Score] = true
-			}
 		}
 		if len(dense) >= limit || len(dense) == 0 || depth >= maxDepth {
 			return dense, nil
@@ -2636,6 +2797,42 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 // better than that score, Go can order any ties among the returned groups.
 func groupCapCouldHideTie(rows []itemRow, limit int) bool {
 	return len(rows)-worstGroupScoreCount(rows) < limit
+}
+
+// groupTieCouldCrossCutoff reports a tie between returned group leaders that
+// the raw passage window could resolve differently from the grouped reply.
+// Go orders the returned groups deterministically (ordered), so a tie only
+// matters where a group could fall on either side of a cutoff:
+//   - at the worst retained score, where the passage depth or group cap
+//     decides which tied groups are kept. That matters when the caller uses
+//     the whole pool (fusion, or no K cut), or when the tie reaches into
+//     the top limit;
+//   - across the top-limit boundary (ranks limit and limit+1), where a merge
+//     across shards can place the raw window's cutoff, and where the final
+//     K cut orders equal scores by segment ID across partitions.
+//
+// Any other tie scores strictly better than the worst retained leader, so
+// every raw read of the same depth holds both tied groups and the same
+// leaders, and the tie order comes from Go. Coarse quantized (RQ-8)
+// distances make such interior ties common in deep windows, where each one
+// used to rerun the whole read ungrouped at the same depth.
+func groupTieCouldCrossCutoff(rows []itemRow, limit int, wholePool bool) bool {
+	if len(rows) < 2 {
+		return false
+	}
+	if worst := worstGroupScoreCount(rows); worst > 1 && (wholePool || len(rows)-worst < limit) {
+		return true
+	}
+	if limit <= 0 || len(rows) <= limit {
+		return false
+	}
+	scores := make([]float64, len(rows))
+	for i, row := range rows {
+		// Matches row.candidate(true), which ranks the groups.
+		scores[i] = row.candidate(true).Score
+	}
+	slices.SortFunc(scores, func(a, b float64) int { return cmp.Compare(b, a) })
+	return scores[limit-1] == scores[limit]
 }
 
 func worstGroupScoreCount(rows []itemRow) int {

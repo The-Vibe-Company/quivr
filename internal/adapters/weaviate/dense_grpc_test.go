@@ -336,12 +336,17 @@ func TestHybridNativeGroupingChecksVersionTiesAgainstThePassageWindow(t *testing
 		tenant       bool
 		boundaryTie  bool
 		shortWindow  bool
+		limit        int
 		wantFallback bool
 	}{
 		{name: "interior tie in a serving tenant", tenant: true},
 		{name: "boundary tie in a serving tenant", tenant: true, boundaryTie: true, wantFallback: true},
-		{name: "interior tie across possible shards", wantFallback: true},
-		{name: "interior tie after a short initial window", tenant: true, shortWindow: true, wantFallback: true},
+		// Both tied groups score above the worst retained leader, so every
+		// raw read holds them and Go orders them.
+		{name: "interior tie across possible shards"},
+		{name: "interior tie after a short initial window", tenant: true, shortWindow: true},
+		{name: "worst-score tie across possible shards", boundaryTie: true, wantFallback: true},
+		{name: "tie across the top-limit cutoff across possible shards", limit: 1, wantFallback: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -375,7 +380,11 @@ func TestHybridNativeGroupingChecksVersionTiesAgainstThePassageWindow(t *testing
 				}}, nil
 			}}
 			branch := searchBranch{mode: "semantic", vector: []float32{1}}
-			dense, err := store.itemDenseGrouped(ctx, "Passages", branch, filter{}, 2, initialDepth, maxDepth, false, true, map[displayRowID]itemRow{})
+			limit := 2
+			if tc.limit > 0 {
+				limit = tc.limit
+			}
+			dense, err := store.itemDenseGrouped(ctx, "Passages", branch, filter{}, limit, initialDepth, maxDepth, false, true, true, map[displayRowID]itemRow{})
 			if tc.wantFallback {
 				if err != errGroupByUnavailable {
 					t.Fatalf("grouped search error = %v, want raw fallback", err)
