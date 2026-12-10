@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"strconv"
@@ -144,6 +145,42 @@ func (s *fixtureBlobStore) Read(_ context.Context, b content.Blob) ([]byte, erro
 		return nil, content.ErrArtifactMissing
 	}
 	return append([]byte(nil), raw...), nil
+}
+
+// rangeFixtureBlobStore adds byte-range reads to a fixture blob store and
+// counts both full and ranged reads so tests can tell which path ran.
+type rangeFixtureBlobStore struct {
+	*fixtureBlobStore
+	rangeReads atomic.Int64
+	rangeBytes atomic.Int64
+
+	rangeMu sync.Mutex
+	rangeFn func(key string, offset, count int64) ([]byte, error)
+}
+
+func (s *rangeFixtureBlobStore) ReadRange(_ context.Context, key string, offset, count int64) (io.ReadCloser, error) {
+	s.rangeReads.Add(1)
+	s.rangeBytes.Add(count)
+	s.rangeMu.Lock()
+	fn := s.rangeFn
+	s.rangeMu.Unlock()
+	if fn != nil {
+		data, err := fn(key, offset, count)
+		if err != nil {
+			return nil, err
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+	s.mu.RLock()
+	raw, ok := s.data[key]
+	s.mu.RUnlock()
+	if !ok {
+		return nil, content.ErrArtifactMissing
+	}
+	if offset < 0 || count <= 0 || offset > int64(len(raw)) || count > int64(len(raw))-offset {
+		return nil, content.ErrArtifactCorrupt
+	}
+	return io.NopCloser(bytes.NewReader(raw[offset : offset+count])), nil
 }
 
 type fixtureHydrationRepo struct {
@@ -1354,4 +1391,158 @@ func BenchmarkColdHydrationOverlap(b *testing.B) {
 			}
 		})
 	}
+}
+
+// packedRangeFixture locates one packed Part of a large shared blob whose
+// excerpt occupies a small byte window, so hydration can read only that window.
+func packedRangeFixture(t *testing.T, body string, startRune, endRune int) (*rangeFixtureBlobStore, *fixtureHydrationRepo, content.Blob, content.PackRange, string) {
+	t.Helper()
+	runes := []rune(body)
+	offset := int64(len(string(runes[:startRune])))
+	length := int64(len(string(runes[startRune:endRune])))
+	pack := content.PackRange{Offset: &offset, Length: &length}
+	blob := content.Blob{Key: "org/sha256/packed", SHA256: content.Hash([]byte(body)), Size: int64(len(body))}
+	want := string(runes[startRune:endRune])
+	store := &rangeFixtureBlobStore{fixtureBlobStore: &fixtureBlobStore{data: map[string][]byte{blob.Key: []byte(body)}}}
+	repo := &fixtureHydrationRepo{
+		located: map[string]content.Located{"s": {
+			Hydrated: content.Hydrated{RecordID: "r", VersionID: "v", TextSHA256: content.Hash([]byte(want)),
+				Segment: content.Segment{ID: "s", PartKey: "body", Start: 0, End: endRune - startRune}},
+			Blob: blob,
+			Pack: pack,
+		}},
+		withdrawn: map[string]bool{},
+		deniedOrg: map[string]bool{},
+	}
+	return store, repo, blob, pack, want
+}
+
+func packedRangeScope() corpus.Scope {
+	return corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
+}
+
+// A cold packed sub-range is fetched as one byte window and every excerpt is
+// verified against its recorded digest before it is served.
+func TestHydrateReadsPackedRangeVerifiedByDigest(t *testing.T) {
+	body := bigBlobText(1, 256<<10, true)
+	store, repo, _, _, want := packedRangeFixture(t, body, 20000, 21000)
+	svc := content.Service{Baseline: repo, Blobs: store}
+	got, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s"}})
+	if err != nil || len(got) != 1 || got[0].Segment.Text != want {
+		t.Fatalf("packed range hydration = %+v, %v; want %q", got, err, want)
+	}
+	if store.reads.Load() != 0 || store.rangeReads.Load() != 1 {
+		t.Fatalf("reads: %d full, %d range; want no full read and one range read", store.reads.Load(), store.rangeReads.Load())
+	}
+	if store.rangeBytes.Load() == 0 || store.rangeBytes.Load() >= int64(len(body))/2 {
+		t.Fatalf("range read %d bytes of a %d-byte blob, want only the spanned window", store.rangeBytes.Load(), len(body))
+	}
+	if repo.rechecks.Load() != 1 {
+		t.Fatalf("%d rechecks after a canonical range read, want 1", repo.rechecks.Load())
+	}
+}
+
+// A bad range response falls back to the verified full read; if the full
+// bytes are bad too, hydration fails closed with ErrArtifactCorrupt.
+func TestHydratePackedRangeFallsBackOnBadBytes(t *testing.T) {
+	body := bigBlobText(2, 256<<10, true)
+	t.Run("tampered range", func(t *testing.T) {
+		store, repo, _, _, want := packedRangeFixture(t, body, 30000, 31000)
+		store.rangeFn = func(_ string, _, count int64) ([]byte, error) {
+			return bytes.Repeat([]byte("x"), int(count)), nil
+		}
+		svc := content.Service{Baseline: repo, Blobs: store}
+		got, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s"}})
+		if err != nil || len(got) != 1 || got[0].Segment.Text != want {
+			t.Fatalf("tampered range hydration = %+v, %v; want fallback to full read", got, err)
+		}
+		if store.rangeReads.Load() != 1 || store.reads.Load() != 1 {
+			t.Fatalf("%d range reads, %d full reads; want one of each", store.rangeReads.Load(), store.reads.Load())
+		}
+	})
+	t.Run("short range", func(t *testing.T) {
+		store, repo, _, _, want := packedRangeFixture(t, body, 30000, 31000)
+		store.rangeFn = func(_ string, _, count int64) ([]byte, error) {
+			return bytes.Repeat([]byte("x"), int(count)-1), nil
+		}
+		svc := content.Service{Baseline: repo, Blobs: store}
+		got, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s"}})
+		if err != nil || len(got) != 1 || got[0].Segment.Text != want {
+			t.Fatalf("short range hydration = %+v, %v; want fallback to full read", got, err)
+		}
+		if store.rangeReads.Load() != 1 || store.reads.Load() != 1 {
+			t.Fatalf("%d range reads, %d full reads; want one of each", store.rangeReads.Load(), store.reads.Load())
+		}
+	})
+	t.Run("range error", func(t *testing.T) {
+		store, repo, _, _, want := packedRangeFixture(t, body, 30000, 31000)
+		store.rangeFn = func(string, int64, int64) ([]byte, error) { return nil, content.ErrArtifactMissing }
+		svc := content.Service{Baseline: repo, Blobs: store}
+		got, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s"}})
+		if err != nil || len(got) != 1 || got[0].Segment.Text != want {
+			t.Fatalf("range error hydration = %+v, %v; want fallback to full read", got, err)
+		}
+		if store.rangeReads.Load() != 1 || store.reads.Load() != 1 {
+			t.Fatalf("%d range reads, %d full reads; want one of each", store.rangeReads.Load(), store.reads.Load())
+		}
+	})
+	t.Run("tampered range and full", func(t *testing.T) {
+		store, repo, blob, _, _ := packedRangeFixture(t, body, 30000, 31000)
+		store.rangeFn = func(_ string, _, count int64) ([]byte, error) {
+			return bytes.Repeat([]byte("r"), int(count)), nil
+		}
+		store.mu.Lock()
+		store.data[blob.Key] = bytes.Repeat([]byte("f"), len(body))
+		store.mu.Unlock()
+		svc := content.Service{Baseline: repo, Blobs: store}
+		if _, err := svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s"}}); !errors.Is(err, content.ErrArtifactCorrupt) {
+			t.Fatalf("corrupt range and full hydration err = %v; want ErrArtifactCorrupt", err)
+		}
+	})
+}
+
+// Concurrent hydrations of the same packed window share one range read.
+func TestHydratePackedRangeCoalesces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body := bigBlobText(3, 256<<10, true)
+		store, repo, _, _, want := packedRangeFixture(t, body, 40000, 41000)
+		started := make(chan struct{}, 2)
+		release := make(chan struct{})
+		store.rangeFn = func(_ string, offset, count int64) ([]byte, error) {
+			started <- struct{}{}
+			<-release
+			raw := []byte(body)
+			return append([]byte(nil), raw[offset:offset+count]...), nil
+		}
+		svc := content.Service{Baseline: repo, Blobs: store, BlobCache: content.NewHydrationBlobCache(1 << 20)}
+		begin := make(chan struct{})
+		results := make([]map[int]content.Hydrated, 2)
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for k := range 2 {
+			wg.Add(1)
+			go func(k int) {
+				defer wg.Done()
+				<-begin
+				results[k], errs[k] = svc.Hydrate(context.Background(), packedRangeScope(), []content.Candidate{{SegmentID: "s"}})
+			}(k)
+		}
+		close(begin)
+		<-started
+		synctest.Wait()
+		rangeReads := store.rangeReads.Load()
+		close(release)
+		wg.Wait()
+		if rangeReads != 1 {
+			t.Fatalf("%d concurrent range reads, want one coalesced read", rangeReads)
+		}
+		for k := range 2 {
+			if errs[k] != nil || len(results[k]) != 1 || results[k][0].Segment.Text != want {
+				t.Fatalf("hydrate %d = %+v, %v; want %q", k, results[k], errs[k], want)
+			}
+		}
+		if store.reads.Load() != 0 {
+			t.Fatalf("%d full reads, want range reads only", store.reads.Load())
+		}
+	})
 }
