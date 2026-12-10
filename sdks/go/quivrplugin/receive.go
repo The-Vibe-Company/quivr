@@ -10,8 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
+
+var declaredRouteIndexes sync.Map
 
 // Receiver is implemented by the connector of a kind that declares the push
 // mode (Plugin API 0.5). The core owns the public webhook route of each
@@ -80,7 +83,14 @@ func (r *RelayedRequest) Body() []byte { return r.body }
 
 // Header returns the first value of a header, whatever the case of name.
 func (r *RelayedRequest) Header(name string) string {
-	if values := r.Headers[strings.ToLower(name)]; len(values) > 0 {
+	key := name
+	for i := 0; i < len(name); i++ {
+		if c := name[i]; (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			key = strings.ToLower(name)
+			break
+		}
+	}
+	if values := r.Headers[key]; len(values) > 0 {
 		return values[0]
 	}
 	return ""
@@ -155,39 +165,60 @@ func (p *Plugin) pushes() bool {
 	return false
 }
 
+func nextPathSegment(s string, at int) (segment string, next int, more bool) {
+	if i := strings.IndexByte(s[at:], '/'); i >= 0 {
+		return s[at : at+i], at + i + 1, true
+	}
+	return s[at:], len(s), false
+}
+
 // matchRoutePath matches a relative request path against a declared route.
 // Template segments match one nonempty segment; dot segments are never valid
 // even when a route uses a template there.
 func matchRoutePath(pattern, path string) bool {
-	patterns, actual := strings.Split(pattern, "/"), strings.Split(path, "/")
-	if len(patterns) != len(actual) {
-		return false
-	}
-	for i, segment := range actual {
-		if segment == "" || segment == "." || segment == ".." {
+	patternAt, pathAt := 0, 0
+	for {
+		patternSegment, patternNext, patternMore := nextPathSegment(pattern, patternAt)
+		pathSegment, pathNext, pathMore := nextPathSegment(path, pathAt)
+		if pathSegment == "" || pathSegment == "." || pathSegment == ".." {
 			return false
 		}
-		if !strings.HasPrefix(patterns[i], "{") && patterns[i] != segment {
+		if patternSegment == "" || (patternSegment[0] != '{' && patternSegment != pathSegment) {
 			return false
 		}
+		if !patternMore || !pathMore {
+			return patternMore == pathMore
+		}
+		patternAt, pathAt = patternNext, pathNext
 	}
-	return true
+}
+
+func declaredRoute(api *ConnectorAPI, name string) *ConnectorAPIRoute {
+	if api == nil {
+		return nil
+	}
+	if cached, ok := declaredRouteIndexes.Load(api); ok {
+		return cached.(map[string]*ConnectorAPIRoute)[name]
+	}
+	index := make(map[string]*ConnectorAPIRoute, len(api.Routes))
+	for i := range api.Routes {
+		index[api.Routes[i].Name] = &api.Routes[i]
+	}
+	cached, _ := declaredRouteIndexes.LoadOrStore(api, index)
+	return cached.(map[string]*ConnectorAPIRoute)[name]
 }
 
 func (p *Plugin) validateDeclaredRoute(k *kind, req *ReceiveRequest) (*ConnectorAPIRoute, string, string) {
-	declared := p.m.Connector.Kinds[req.Connector.Kind]
-	if declared.API == nil {
+	return p.validateDeclaredRouteAPI(k, p.m.Connector.Kinds[req.Connector.Kind].API, req)
+}
+
+func (p *Plugin) validateDeclaredRouteAPI(k *kind, api *ConnectorAPI, req *ReceiveRequest) (*ConnectorAPIRoute, string, string) {
+	if api == nil {
 		// A legacy receiver may see route fields from older engine versions; keep
 		// that path unchanged when the manifest has no secure API declaration.
 		return nil, "", ""
 	}
-	var route *ConnectorAPIRoute
-	for i := range declared.API.Routes {
-		if declared.API.Routes[i].Name == req.Route {
-			route = &declared.API.Routes[i]
-			break
-		}
-	}
+	route := declaredRoute(api, req.Route)
 	if route == nil {
 		return nil, "unknown_route", fmt.Sprintf("route %q is not declared for kind %q", req.Route, req.Connector.Kind)
 	}
@@ -220,15 +251,17 @@ func (p *Plugin) serveReceive(w http.ResponseWriter, r *http.Request) {
 		refuse(w, 400, "push_unsupported", fmt.Sprintf("kind %q does not declare the push mode", req.Connector.Kind), credential)
 		return
 	}
-	body, err := base64.StdEncoding.DecodeString(req.Request.BodyBase64)
-	if err != nil {
-		refuse(w, 400, "invalid_request", "request.body_base64 is not standard base64", credential)
-		return
+	if req.Request.BodyBase64 != "" {
+		body, err := base64.StdEncoding.DecodeString(req.Request.BodyBase64)
+		if err != nil {
+			refuse(w, 400, "invalid_request", "request.body_base64 is not standard base64", credential)
+			return
+		}
+		req.Request.body = body
 	}
-	req.Request.body = body
 	var receive func(context.Context, *ReceiveRequest) (*Delivery, error)
 	if req.Route != "" && declared.API != nil {
-		_, code, problem := p.validateDeclaredRoute(k, &req)
+		_, code, problem := p.validateDeclaredRouteAPI(k, declared.API, &req)
 		if problem != "" {
 			refuse(w, 400, code, problem, credential)
 			return
@@ -289,17 +322,31 @@ func (p *Plugin) encodeDelivery(d *Delivery) ([]byte, string) {
 	case len(d.Body) > 64<<10:
 		return nil, fmt.Sprintf("the answer body is %d bytes; the source is answered at most 64 KiB", len(d.Body))
 	}
-	for _, item := range d.Items {
+	size := 256 + len(d.Body)
+	for i := range d.Items {
+		item := &d.Items[i]
 		if item.Content != nil && item.Content.Kind == "manifest" && len(item.Content.Parts) == 0 {
 			return nil, fmt.Sprintf("item %q of a delivery has no Manifest Parts", item.RecordKey)
 		}
 		if len(item.Attachments) > 0 {
 			return nil, fmt.Sprintf("item %q of a delivery carries attachments; a pull run returns them", item.RecordKey)
 		}
+		size += 48 + len(item.RecordKey) + len(item.Revision) + len(item.SourcePosition)
+		if item.Content != nil {
+			size += 40 + len(item.Content.Kind) + len(item.Content.Text)
+			for j := range item.Content.Parts {
+				part := &item.Content.Parts[j]
+				size += 32 + len(part.Key) + len(part.ParentKey) + len(part.Role) + len(part.Content.Kind) + len(part.Content.Text)
+			}
+		}
 	}
 	out := deliveryJSON{Verdict: d.Verdict, Items: d.Items, Reads: d.Reads}
 	out.Response.Status, out.Response.ContentType, out.Response.Body = d.Status, d.ContentType, d.Body
 	var buf bytes.Buffer
+	if p.m.maxBytes > 0 && size > p.m.maxBytes {
+		size = p.m.maxBytes
+	}
+	buf.Grow(size)
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(out); err != nil {
