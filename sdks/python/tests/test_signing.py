@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from quivr_plugin import Plugin, NormalizerResponse, ManifestContent, Part, TextContent
-from quivr_plugin.signing import ENV_KEYS
+from quivr_plugin.signing import ENV_KEYS, verify
 from support import MANIFEST, make_request
 
 
@@ -27,6 +27,11 @@ NORMALIZER_TARGET = "/v0/contributions/normalizer?source=engine"
 
 def _encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _noncanonical(value: str) -> str:
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    return value[:-1] + alphabet[alphabet.index(value[-1]) + 1]
 
 
 def _token(secret: bytes, kid: str, *, audience: str, plugin_id: str, method: str,
@@ -183,8 +188,13 @@ class SignedCalls(unittest.TestCase):
             ("missing keys", '{"active":"current"}'),
             ("missing active", json.dumps({"keys": [valid_key]})),
             ("unknown active", _ring("retired", valid_key)),
+            ("duplicate JSON member", '{"active":"current","active":"current","keys":['
+             + json.dumps(valid_key, separators=(",", ":")) + "]}"),
+            ("duplicate kid", _ring("current", _key("current", CURRENT_SECRET), _key("current", OLD_SECRET))),
             ("malformed secret", _ring("current", {"id": "current", "secret": marker})),
+            ("non-canonical secret", _ring("current", {"id": "current", "secret": _noncanonical(_encode(CURRENT_SECRET))})),
             ("short secret", _ring("current", _key("current", b"short"))),
+            ("invalid time window", _ring("current", _key("current", CURRENT_SECRET, not_before=10, not_after=10))),
         ]
         plugin = self._plugin()
         with _running_server(plugin) as server:
@@ -193,6 +203,49 @@ class SignedCalls(unittest.TestCase):
                     status, document, raw = self._request(server, "GET", DISCOVERY_TARGET, token=token)
                     self._assert_invalid(status, document, raw)
                     self.assertNotIn(marker.encode(), raw)
+
+    def test_noncanonical_base64url_signature_is_rejected(self):
+        now = int(time.time())
+        token = _token(
+            CURRENT_SECRET, "current", audience=PLUGIN_ID, plugin_id=PLUGIN_ID,
+            method="GET", target=DISCOVERY_TARGET, body=b"", issued=now - 1, expiry=now + 59,
+        )
+        header64, claims64, signature64 = token[7:].split(".")
+        token = f"Bearer {header64}.{claims64}.{_noncanonical(signature64)}"
+        plugin = self._plugin()
+        ring = _ring("current", _key("current", CURRENT_SECRET))
+        with _running_server(plugin) as server, _environment(ring):
+            status, document, raw = self._request(server, "GET", DISCOVERY_TARGET, token=token)
+            self._assert_invalid(status, document, raw)
+
+    def test_signing_ring_cache_follows_the_environment(self):
+        now = int(time.time())
+        current = _token(
+            CURRENT_SECRET, "current", audience=PLUGIN_ID, plugin_id=PLUGIN_ID,
+            method="GET", target=DISCOVERY_TARGET, body=b"", issued=now - 1, expiry=now + 59,
+        )
+        old = _token(
+            OLD_SECRET, "old", audience=PLUGIN_ID, plugin_id=PLUGIN_ID,
+            method="GET", target=DISCOVERY_TARGET, body=b"", issued=now - 1, expiry=now + 59,
+        )
+
+        def accepts(token):
+            return verify(token, PLUGIN_ID, "GET", DISCOVERY_TARGET, b"")
+
+        with _environment(_ring("current", _key("current", CURRENT_SECRET))):
+            self.assertTrue(accepts(current))
+            self.assertTrue(accepts(current))
+            self.assertFalse(accepts(old))
+        with _environment(_ring("old", _key("old", OLD_SECRET))):
+            self.assertFalse(accepts(current))
+            self.assertTrue(accepts(old))
+        with _environment('{"active":"old","keys":[]}'):
+            self.assertFalse(accepts(old))
+            self.assertFalse(accepts(old))
+        with _environment(None):
+            self.assertFalse(accepts(old))
+        with _environment(_ring("old", _key("old", OLD_SECRET))):
+            self.assertTrue(accepts(old))
 
     def test_key_rotation_accepts_overlap_and_rejects_retired_keys(self):
         now = int(time.time())

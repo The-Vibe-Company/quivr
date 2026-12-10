@@ -6,20 +6,34 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import threading
 import time
 
 ENV_KEYS = "QUIVR_PLUGIN_SIGNING_KEYS"
 TOKEN_TYPE = "quivr-engine+jwt"
 
+_BASE64URL = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+_BASE64URL_VALUES = {
+    character: index
+    for index, character in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+}
+_RING_LOCK = threading.Lock()
+_RING_CACHE = None
+
 
 def _decode(value: str) -> bytes:
-    if not isinstance(value, str) or not value or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" for c in value):
+    if not isinstance(value, str) or not _BASE64URL.match(value):
+        raise ValueError("invalid base64url")
+    remainder = len(value) % 4
+    if remainder == 1:
         raise ValueError("invalid base64url")
     # Reject non-canonical trailing bits as well as padding and whitespace.
-    raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
-    if base64.urlsafe_b64encode(raw).decode().rstrip("=") != value:
+    if remainder == 2 and _BASE64URL_VALUES[value[-1]] & 0b1111:
         raise ValueError("invalid base64url")
-    return raw
+    if remainder == 3 and _BASE64URL_VALUES[value[-1]] & 0b11:
+        raise ValueError("invalid base64url")
+    return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
 
 
 def _object(pairs):
@@ -35,14 +49,46 @@ def _json(raw):
     return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw, object_pairs_hook=_object)
 
 
-def _key(raw, now):
+def _key(raw):
     if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not raw["id"]:
         raise ValueError("invalid key")
     secret = _decode(raw.get("secret"))
     start, end = raw.get("not_before", 0), raw.get("not_after", 0)
     if type(start) is not int or type(end) is not int or start < 0 or end < 0 or (end and end <= start) or len(secret) < 32:
         raise ValueError("invalid key")
-    return secret, start <= now and (not end or now < end)
+    return raw["id"], secret, start, end
+
+
+def _parse_ring(raw):
+    try:
+        document = _json(raw)
+        keys = document["keys"]
+        if not isinstance(keys, list) or not keys or len(keys) > 16:
+            return None
+        parsed = {}
+        for raw_key in keys:
+            key_id, secret, start, end = _key(raw_key)
+            if key_id in parsed:
+                return None
+            parsed[key_id] = (secret, start, end)
+        active = document.get("active")
+        if active not in parsed:
+            return None
+        return active, parsed
+    except (ValueError, TypeError, KeyError, IndexError, UnicodeError, OverflowError, RecursionError):
+        return None
+
+
+def _current_ring():
+    global _RING_CACHE
+    with _RING_LOCK:
+        raw = os.environ.get(ENV_KEYS, "")
+        cached = _RING_CACHE
+        if cached is not None and cached[0] == raw:
+            return cached[1]
+        ring = _parse_ring(raw)
+        _RING_CACHE = (raw, ring)
+        return ring
 
 
 def verify(authorization: str, audience: str, method: str, target: str, body: bytes) -> bool:
@@ -55,20 +101,15 @@ def verify(authorization: str, audience: str, method: str, target: str, body: by
         if not isinstance(header, dict) or set(header) != {"alg", "typ", "kid"} or header["alg"] != "HS256" or header["typ"] != TOKEN_TYPE:
             return False
         now = int(time.time())
-        ring = _json(os.environ.get(ENV_KEYS, "{}"))
-        keys = ring["keys"]
-        if not isinstance(keys, list) or not keys or len(keys) > 16:
+        ring = _current_ring()
+        if ring is None:
             return False
-        seen = set()
-        selected = None
-        for raw in keys:
-            secret, active = _key(raw, now)
-            if raw["id"] in seen:
-                return False
-            seen.add(raw["id"])
-            if raw["id"] == header["kid"] and active:
-                selected = secret
-        if selected is None or ring.get("active") not in seen:
+        _, keys = ring
+        key = keys.get(header["kid"])
+        if key is None:
+            return False
+        selected, start, end = key
+        if start > now or (end and now >= end):
             return False
         expected = hmac.digest(selected, (header64 + "." + claims64).encode("ascii"), "sha256")
         if not hmac.compare_digest(expected, _decode(signature64)):
