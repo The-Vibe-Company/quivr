@@ -431,8 +431,7 @@ func TestRebuildCursorResumesAndSweepsNewVersions(t *testing.T) {
 // Operation must resume after deployment and catch new work behind that cursor.
 func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	parallelAdapterTest(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	pool := postgres.MigratedAdapterPool(t, ctx)
 	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
@@ -456,9 +455,20 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Cross the 2048-record validation page boundary.
-	cloneCoveredRebuildRecords(t, f, seed.VersionID, 2052)
+	cloneRebuildRecords(t, f, seed.VersionID, 2052)
 	if err = f.store.CheckpointRebuild(ctx, f.org, op.ID, "version_zz002052"); err != nil {
 		t.Fatal(err)
+	}
+	// Bound validation and fence checks independently of fixture creation.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	f.ctx = ctx
+	readProgress := func() (cursor string, scanned bool) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT scan_cursor,scanned FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2`, f.org, op.ID).Scan(&cursor, &scanned); err != nil {
+			t.Fatalf("read validation progress for %s: %v", op.ID, err)
+		}
+		return cursor, scanned
 	}
 	resumed := postgres.RebuildStore{Pool: pool}
 	// A previously admitted writer prevents observer registration, but neither
@@ -482,6 +492,11 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	}
 	if done, err := resumed.ActivateRebuild(ctx, f.org, op.ID); err != nil || done {
 		t.Fatalf("first bounded validation: done=%v err=%v; want incomplete", done, err)
+	}
+	// The seed sorts before the clones, so the first 2,048 rows end here.
+	const firstPageCursor = "version_zz002047"
+	if cursor, scanned := readProgress(); cursor != firstPageCursor || scanned {
+		t.Fatalf("first validation page: cursor=%q scanned=%v, want %q and false", cursor, scanned, firstPageCursor)
 	}
 	// Queue bootstrap updates derived counts while publication is fenced.
 	// It must neither wait for that fence nor create unfenced rebuild dirties.
@@ -512,7 +527,13 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	if done, err := resumed.ActivateRebuild(ctx, f.org, op.ID); err != nil || done {
 		t.Fatalf("changed epoch skipped prefix validation: %v %v", done, err)
 	}
+	if cursor, scanned := readProgress(); cursor != firstPageCursor || scanned {
+		t.Fatalf("validation after epoch change: cursor=%q scanned=%v, want %q and false", cursor, scanned, firstPageCursor)
+	}
 	late := rebuildSegmentation(t, ctx, f.store, scope, c, "late")
+	if late.VersionID >= firstPageCursor {
+		t.Fatalf("late version %q must sort behind validation cursor %q", late.VersionID, firstPageCursor)
+	}
 	if err = f.store.Promote(ctx, f.org, late, prior); err != nil {
 		t.Fatal(err)
 	}
@@ -541,55 +562,28 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	if _, err = resumed.CoverRebuild(ctx, f.org, op.ID, late, nil); err != nil {
 		t.Fatal(err)
 	}
-	activated := false
-	for range 8 {
+	cursor, scanned := readProgress()
+	for {
 		done, err := resumed.ActivateRebuild(ctx, f.org, op.ID)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("resume validation for %s after cursor %q: %v", op.ID, cursor, err)
 		}
 		if done {
-			if f.state(op.ID) != operations.StateSucceeded || f.routed(c) != op.TargetGenerationID {
-				t.Fatal("activation did not publish the original Operation's target")
-			}
-			activated = true
 			break
 		}
-	}
-	if !activated {
-		t.Fatal("running rebuild failed to finish its persisted validation")
-	}
-	// Cancellation stops observation immediately. Scratch rows are reclaimed by
-	// ordinary dispatcher polling, even though this Operation never steps again.
-	stopped := f.rebuild(c, "cancel-validation")
-	if _, err = f.store.BeginRebuild(ctx, f.org, stopped.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = resumed.RebuildCandidates(ctx, f.org, stopped.ID, 25); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = f.store.CancelOperation(ctx, f.org, stopped.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err = f.store.ConfirmCancel(ctx, f.org, stopped.ID); err != nil {
-		t.Fatal(err)
-	}
-	// Each poll reclaims a bounded share of one 2048-record page of gaps.
-	remaining := -1
-	for polls := 0; polls < 2048/256+1 && remaining != 0; polls++ {
-		if _, err = f.store.ClaimOperations(ctx, 25); err != nil {
-			t.Fatal(err)
+		nextCursor, nextScanned := readProgress()
+		if nextCursor <= cursor && (scanned || !nextScanned) {
+			t.Fatalf("validation for %s stalled: cursor=%q scanned=%v after cursor=%q scanned=%v", op.ID, nextCursor, nextScanned, cursor, scanned)
 		}
-		if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)+(SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2)`, f.org, stopped.ID).Scan(&remaining); err != nil {
-			t.Fatal(err)
-		}
+		cursor, scanned = nextCursor, nextScanned
 	}
-	if remaining != 0 {
-		t.Fatalf("terminal validation scratch remaining=%d after polling", remaining)
+	if state, routed := f.state(op.ID), f.routed(c); state != operations.StateSucceeded || routed != op.TargetGenerationID {
+		t.Fatalf("activation for %s: state=%q routed=%q, want %q and %q", op.ID, state, routed, operations.StateSucceeded, op.TargetGenerationID)
 	}
 }
 
-// cloneCoveredRebuildRecords builds full validation pages without ingestion round trips.
-func cloneCoveredRebuildRecords(t *testing.T, f controlFixture, version string, count int) {
+// cloneRebuildRecords copies a seed record and its coverage without ingestion round trips.
+func cloneRebuildRecords(t *testing.T, f controlFixture, version string, count int) {
 	t.Helper()
 	// Use the seed row as the base and expand the LATERAL result. Expanding
 	// (jsonb_populate_record(...)).* in the SELECT list repeats the conversion
@@ -618,7 +612,7 @@ func cloneCoveredRebuildRecords(t *testing.T, f controlFixture, version string, 
 		 WHERE p.organization=$1 AND p.version_id=$2`,
 	} {
 		if _, err := f.pool.Exec(f.ctx, sql, f.org, version, count); err != nil {
-			t.Fatalf("clone covered rebuild records: %v", err)
+			t.Fatalf("clone rebuild records: %v", err)
 		}
 	}
 }
@@ -967,7 +961,7 @@ func TestRebuildCoverBatchAvoidsSelfPoisoningAndBatchesCompactCoverage(t *testin
 
 // Owns clean-page zero-write validation, multi-page validation progress,
 // stale checked-row self-healing, bounded exclusive fence acquisition under
-// concurrent shared routing lock holders, and lock-free idle/batch cleanup.
+// concurrent shared routing lock holders, and lock-free idle polling.
 func TestRebuildValidationSkipsCleanWritesAndActivatesUnderSharedLoad(t *testing.T) {
 	parallelAdapterTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -995,7 +989,7 @@ func TestRebuildValidationSkipsCleanWritesAndActivatesUnderSharedLoad(t *testing
 		t.Fatal(err)
 	}
 	// Clone 4100 covered records (4101 total -> 3 pages of 2048).
-	cloneCoveredRebuildRecords(t, f, seed.VersionID, 4100)
+	cloneRebuildRecords(t, f, seed.VersionID, 4100)
 
 	trace := &rebuildStatements{}
 	cfg := pool.Config()
@@ -1090,11 +1084,33 @@ func TestRebuildValidationSkipsCleanWritesAndActivatesUnderSharedLoad(t *testing
 	if n := trace.take(tryLock, dirtyDelete); n[0] != 0 || n[1] != 0 {
 		t.Fatalf("idle ClaimOperations ran %d advisory try-locks and %d dirty deletes, want 0", n[0], n[1])
 	}
+}
 
-	// Terminal cleanup drains dirty rows lock-free while a shared writer holds
-	// projectionRoutingLock, keeping the validation parent row until the writer
-	// finishes for strict orphan safety.
-	stopped := f.rebuild(c, "cleanup-under-load")
+// Dispatcher polling reclaims a canceled rebuild's scratch in bounded batches.
+// It drains the dirty rows under a shared writer but keeps the validation row
+// until the writer finishes, so an in-flight writer cannot orphan its rows.
+func TestCanceledRebuildValidationCleanup(t *testing.T) {
+	parallelAdapterTest(t)
+	ctx := t.Context()
+	pool := postgres.MigratedAdapterPool(t, ctx)
+	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
+		t.Fatal(err)
+	}
+	f := controlFixture{t: t, ctx: ctx, pool: pool, org: "adapter-rebuild-cleanup", store: contentStores(pool)}
+	c := f.corpus("cleanup")
+	scope := corpus.Scope{Organization: f.org, Actions: []string{"content:write"}, Corpora: []string{"*"}}
+	seed := rebuildSegmentation(t, ctx, f.store, scope, c, "seed")
+	prior, err := f.store.Generation(ctx, f.org, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.Promote(ctx, f.org, seed, prior); err != nil {
+		t.Fatal(err)
+	}
+	// The seed and clones make one more gap than a cleanup batch can drain.
+	const cleanupBatch = 1024
+	cloneRebuildRecords(t, f, seed.VersionID, cleanupBatch)
+	stopped := f.rebuild(c, "cancel-validation")
 	if _, err = f.store.BeginRebuild(ctx, f.org, stopped.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -1107,6 +1123,21 @@ func TestRebuildValidationSkipsCleanWritesAndActivatesUnderSharedLoad(t *testing
 	if err = f.store.ConfirmCancel(ctx, f.org, stopped.ID); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	readScratch := func() (dirty, validation int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT
+ (SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2),
+ (SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)`, f.org, stopped.ID).Scan(&dirty, &validation); err != nil {
+			t.Fatalf("read validation scratch for %s: %v", stopped.ID, err)
+		}
+		return dirty, validation
+	}
+	dirty, validation := readScratch()
+	if dirty != cleanupBatch+1 || validation != 1 {
+		t.Fatalf("scratch after canceling %s: dirty=%d validation=%d, want %d and 1", stopped.ID, dirty, validation, cleanupBatch+1)
+	}
 	writer, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -1115,25 +1146,23 @@ func TestRebuildValidationSkipsCleanWritesAndActivatesUnderSharedLoad(t *testing
 	if _, err = writer.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(642003)`); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if _, err = ops.ClaimOperations(ctx, 5); err != nil {
-			t.Fatal(err)
+	for dirty > 0 {
+		if _, err = f.store.ClaimOperations(ctx, 25); err != nil {
+			t.Fatalf("poll dispatcher with %d dirty rows for %s: %v", dirty, stopped.ID, err)
 		}
-	}
-	var dirtyLeft, validationLeft int
-	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2),(SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)`, f.org, stopped.ID).Scan(&dirtyLeft, &validationLeft); err != nil {
-		t.Fatal(err)
-	}
-	if dirtyLeft != 0 || validationLeft != 1 {
-		t.Fatalf("cleanup while writer held shared lock: dirty=%d validation=%d, want 0 and 1", dirtyLeft, validationLeft)
+		remaining, validation := readScratch()
+		if removed := dirty - remaining; removed <= 0 || removed > cleanupBatch || validation != 1 {
+			t.Fatalf("cleanup under shared fence for %s: dirty=%d (was %d) validation=%d, want 1 to %d removed and validation retained", stopped.ID, remaining, dirty, validation, cleanupBatch)
+		}
+		dirty = remaining
 	}
 	if err = writer.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = ops.ClaimOperations(ctx, 5); err != nil {
+	if _, err = f.store.ClaimOperations(ctx, 25); err != nil {
 		t.Fatal(err)
 	}
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2`, f.org, stopped.ID).Scan(&validationLeft); err != nil || validationLeft != 0 {
-		t.Fatalf("validation row remaining after writer released = %d err=%v, want 0", validationLeft, err)
+	if dirty, validation := readScratch(); dirty != 0 || validation != 0 {
+		t.Fatalf("scratch after releasing writer for %s: dirty=%d validation=%d, want 0 and 0", stopped.ID, dirty, validation)
 	}
 }
