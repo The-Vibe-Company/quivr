@@ -36,8 +36,49 @@ var rebuildGapSQL = `r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersio
 
 const currentVersionsSQL = `records r JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)`
 
+var (
+	readOperationSQL = `SELECT ` + operationColumns + ` FROM operations WHERE organization=$1 AND id=$2`
+	lockOperationSQL = readOperationSQL + ` FOR UPDATE`
+)
+
 func lockOperation(ctx context.Context, tx pgx.Tx, org, id string) (operations.Operation, error) {
-	return scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE organization=$1 AND id=$2 FOR UPDATE`, org, id))
+	return scanOperation(tx.QueryRow(ctx, lockOperationSQL, org, id))
+}
+
+// lockJournalOperation takes the journal fence and then the Operation row lock
+// in one round trip, keeping the routing -> journal -> Operation lock order.
+// The Operation read is its own statement, so under READ COMMITTED its
+// snapshot is taken once the journal lock is granted.
+func lockJournalOperation(ctx context.Context, tx pgx.Tx, org, id string) (operations.Operation, error) {
+	batch := journalBatch(org)
+	batch.Queue(lockOperationSQL, org, id)
+	return sendOperationBatch(ctx, tx, batch)
+}
+
+// readOperationUnderRouting takes the shared routing fence and reads the
+// Operation, unlocked, in one round trip.
+func readOperationUnderRouting(ctx context.Context, tx pgx.Tx, org, id string) (operations.Operation, error) {
+	batch := &pgx.Batch{}
+	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	batch.Queue(readOperationSQL, org, id)
+	return sendOperationBatch(ctx, tx, batch)
+}
+
+// sendOperationBatch runs the lock statements of batch, then scans the
+// Operation its last statement reads. Every path drains the batch.
+func sendOperationBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch) (operations.Operation, error) {
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	for range batch.Len() - 1 {
+		if _, err := results.Exec(); err != nil {
+			return operations.Operation{}, err
+		}
+	}
+	op, err := scanOperation(results.QueryRow())
+	if err != nil {
+		return op, err
+	}
+	return op, results.Close()
 }
 
 func (s RebuildStore) BeginRebuild(ctx context.Context, org, id string) (retrieval.RebuildTarget, error) {
@@ -60,10 +101,7 @@ func (s RebuildStore) beginRebuildAttempt(ctx context.Context, org, id string) (
 		return out, err
 	}
 	defer tx.Rollback(ctx)
-	if err = lockJournal(ctx, tx, org); err != nil {
-		return out, err
-	}
-	op, err := lockOperation(ctx, tx, org, id)
+	op, err := lockJournalOperation(ctx, tx, org, id)
 	if err != nil {
 		return out, err
 	}
@@ -295,6 +333,42 @@ func itemFailure(items []retrieval.RebuildCoverage, err error) error {
 const rebuildDigestsSQL = `SELECT s.digest FROM unnest($2::text[],$3::text[]) WITH ORDINALITY k(id,version_id,ord)
  LEFT JOIN segmentations s ON s.organization=$1 AND s.id=k.id AND s.version_id=k.version_id ORDER BY k.ord`
 
+// rebuildTargetSQL reads the target generation's vector spaces.
+var rebuildTargetSQL = `SELECT space_id,spaces,spaces_projected FROM ` + effectiveGenerationsSQL + ` WHERE id=$1`
+
+// readRebuildDigestsAndTarget reads the segmentation digests and the target
+// generation in one round trip. check judges the digests before the target is
+// scanned, so a digest conflict keeps precedence over a target read failure.
+// Both are plain reads under locks already held; neither depends on the other.
+func readRebuildDigestsAndTarget(ctx context.Context, tx pgx.Tx, org, generationID string, segmentations, versions []string, check func([]*string) error) (content.Generation, error) {
+	target := content.Generation{ID: generationID}
+	batch := &pgx.Batch{}
+	batch.Queue(rebuildDigestsSQL, org, segmentations, versions)
+	batch.Queue(rebuildTargetSQL, generationID)
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	rows, err := results.Query()
+	if err != nil {
+		return target, err
+	}
+	digests, err := pgx.CollectRows(rows, pgx.RowTo[*string])
+	if err != nil {
+		return target, err
+	}
+	if err = check(digests); err != nil {
+		return target, err
+	}
+	var spaces []byte
+	if err = results.QueryRow().Scan(&target.SpaceID, &spaces, &target.SpacesProjected); err != nil {
+		return target, err
+	}
+	if err = results.Close(); err != nil {
+		return target, err
+	}
+	target.Spaces, err = scanSpaces(spaces)
+	return target, err
+}
+
 // prepareRebuildCoverage inserts target coverage for the hinted items, in
 // Version order so concurrent batches lock shared rows in one order. It
 // returns the Versions each item newly covered and the total passage/space
@@ -315,28 +389,18 @@ func prepareRebuildCoverage(ctx context.Context, tx pgx.Tx, org string, op opera
 		segmentations[n], versions[n] = items[i].Segmentation.ID, items[i].Segmentation.VersionID
 		totalArtifacts += len(items[i].Artifacts)
 	}
-	rows, err := tx.Query(ctx, rebuildDigestsSQL, org, segmentations, versions)
-	if err != nil {
-		return nil, 0, err
-	}
-	digests, err := pgx.CollectRows(rows, pgx.RowTo[*string])
-	if err != nil {
-		return nil, 0, err
-	}
-	for n, i := range order {
-		if digests[n] == nil || *digests[n] != content.SegmentationDigest(items[i].Segmentation) {
-			return nil, 0, itemFailure(items, content.ErrConflict)
+	target, err := readRebuildDigestsAndTarget(ctx, tx, org, op.TargetGenerationID, segmentations, versions, func(digests []*string) error {
+		for n, i := range order {
+			if digests[n] == nil || *digests[n] != content.SegmentationDigest(items[i].Segmentation) {
+				return itemFailure(items, content.ErrConflict)
+			}
 		}
-	}
-	target := content.Generation{ID: op.TargetGenerationID}
-	var spaces []byte
-	if err = tx.QueryRow(ctx, `SELECT space_id,spaces,spaces_projected FROM `+effectiveGenerationsSQL+` WHERE id=$1`, op.TargetGenerationID).Scan(&target.SpaceID, &spaces, &target.SpacesProjected); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, 0, err
 	}
-	if target.Spaces, err = scanSpaces(spaces); err != nil {
-		return nil, 0, err
-	}
-	rows, err = tx.Query(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
+	rows, err := tx.Query(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
  SELECT $1,k.version_id,$2,k.segmentation_id FROM unnest($3::text[],$4::text[]) k(version_id,segmentation_id) ORDER BY k.version_id
  ON CONFLICT DO NOTHING RETURNING version_id`, org, op.TargetGenerationID, versions, segmentations)
 	if err != nil {
@@ -392,11 +456,8 @@ func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, i
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	if err = lockProjectionRouting(ctx, tx); err != nil {
-		return nil, err
-	}
-	var hintOp operations.Operation
-	hintOp, err = scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE organization=$1 AND id=$2`, org, id))
+	// The hint is read under the shared routing fence, in the same round trip.
+	hintOp, err := readOperationUnderRouting(ctx, tx, org, id)
 	if err != nil {
 		return nil, err
 	}
@@ -419,10 +480,7 @@ func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, i
 			return nil, err
 		}
 	}
-	if err = lockJournal(ctx, tx, org); err != nil {
-		return nil, err
-	}
-	op, err := lockOperation(ctx, tx, org, id)
+	op, err := lockJournalOperation(ctx, tx, org, id)
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +553,7 @@ func (s RebuildStore) ActivateRebuild(ctx context.Context, org, id string) (bool
 // fence, avoiding a blocking lock wait while validation is still scanning or
 // pending gaps remain.
 func (s RebuildStore) rebuildActivationNeedsFence(ctx context.Context, tx pgx.Tx, org, id string) (bool, error) {
-	op, err := scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE organization=$1 AND id=$2`, org, id))
+	op, err := scanOperation(tx.QueryRow(ctx, readOperationSQL, org, id))
 	if err != nil {
 		return false, err
 	}
@@ -509,22 +567,11 @@ func (s RebuildStore) rebuildActivationNeedsFence(ctx context.Context, tx pgx.Tx
 	if rank.routed == op.TargetGenerationID || rank.failure != nil {
 		return true, nil
 	}
-	var validated []byte
-	var scanned, ownerGap bool
-	err = tx.QueryRow(ctx, `SELECT fingerprint,scanned,owner_gap FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2`, org, id).Scan(&validated, &scanned, &ownerGap)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
+	validation, err := readRebuildValidationFingerprint(ctx, tx, org, id)
+	if err != nil || !validation.found || !bytes.Equal(validation.validated, validation.fingerprint) {
 		return false, err
 	}
-	fingerprint, err := rebuildFingerprint(ctx, tx, org, id)
-	if err != nil {
-		return false, err
-	}
-	if !bytes.Equal(validated, fingerprint) {
-		return false, nil
-	}
+	scanned, ownerGap := validation.scanned, validation.ownerGap
 	if ownerGap {
 		return true, nil
 	}
@@ -545,6 +592,38 @@ func (s RebuildStore) rebuildActivationNeedsFence(ctx context.Context, tx pgx.Tx
 		return true, nil
 	}
 	return !dirty, nil
+}
+
+type rebuildValidationRead struct {
+	found                  bool
+	validated, fingerprint []byte
+	scanned, ownerGap      bool
+}
+
+// readRebuildValidationFingerprint reads the validation row and the current
+// fingerprint in one round trip. Without a validation row, the fingerprint
+// result is discarded as before; both are unlocked reads.
+func readRebuildValidationFingerprint(ctx context.Context, tx pgx.Tx, org, id string) (rebuildValidationRead, error) {
+	var out rebuildValidationRead
+	batch := &pgx.Batch{}
+	batch.Queue(`SELECT fingerprint,scanned,owner_gap FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2`, org, id)
+	batch.Queue(rebuildFingerprintSQL, org, id)
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	err := results.QueryRow().Scan(&out.validated, &out.scanned, &out.ownerGap)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Not validated yet: not ready, whatever the fingerprint read gave.
+		// The deferred Close drains it.
+		return out, nil
+	}
+	if err != nil {
+		return out, err
+	}
+	out.found = true
+	if err = results.QueryRow().Scan(&out.fingerprint); err != nil {
+		return out, err
+	}
+	return out, results.Close()
 }
 
 func (s RebuildStore) activateRebuildAttempt(ctx context.Context, org, id string) (bool, error) {
@@ -570,10 +649,7 @@ func (s RebuildStore) activateRebuildAttempt(ctx context.Context, org, id string
 			return false, err
 		}
 	}
-	if err = lockJournal(ctx, tx, org); err != nil {
-		return false, err
-	}
-	op, err := lockOperation(ctx, tx, org, id)
+	op, err := lockJournalOperation(ctx, tx, org, id)
 	if err != nil {
 		return false, err
 	}
