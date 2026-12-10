@@ -573,6 +573,104 @@ func TestNearDuplicateFoldingSmallPool(t *testing.T) {
 	}
 }
 
+// Fast text search folds near-duplicates even though it never runs the text
+// reranker: the duplicate leaves its early slot, keeps its tag, and the page
+// stays score-monotone.
+func TestFastTextNearDuplicateFolding(t *testing.T) {
+	tei := newTEI(t, func(string, int) float64 { return 1 })
+	req := poolRequest(tei.srv.URL, `,"near_dup_jaccard":0.85`, strings.Repeat("T", 6), []string{"text"}, 6)
+	req.Profile = "fast"
+	dup := &req.Served[0].Candidates[1]
+	dup.Title, dup.Text = req.Served[0].Candidates[0].Title, req.Served[0].Candidates[0].Text
+	ans, err := retriever{client: newRerankHTTPClient()}.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tei.count() != 0 {
+		t.Fatalf("fast text search must not call the reranker: %v", tei.requests)
+	}
+	got := rankIDs(ans)
+	want := []string{"T000", "T002", "T003", "T004", "T005", "T001"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("fast ranking = %v, want %v", got, want)
+	}
+	if i := slices.Index(got, "T001"); !strings.Contains(ans.Ranking[i].Explanation, "near_dup") {
+		t.Fatalf("folded duplicate explanation = %q", ans.Ranking[i].Explanation)
+	}
+	for i := 1; i < len(ans.Ranking); i++ {
+		if ans.Ranking[i].Score > ans.Ranking[i-1].Score {
+			t.Fatalf("scores must stay non-increasing: %+v", ans.Ranking)
+		}
+	}
+}
+
+// With a page shorter than the pool, the folded duplicate is parked past the
+// returned page so the fast frame shows only distinct stories.
+func TestFastTextNearDuplicateFoldingPastPage(t *testing.T) {
+	tei := newTEI(t, func(string, int) float64 { return 1 })
+	req := poolRequest(tei.srv.URL, `,"near_dup_jaccard":0.85`, strings.Repeat("T", 8), []string{"text"}, 3)
+	req.Profile = "fast"
+	dup := &req.Served[0].Candidates[1]
+	dup.Title, dup.Text = req.Served[0].Candidates[0].Title, req.Served[0].Candidates[0].Text
+	ans, err := retriever{client: newRerankHTTPClient()}.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rankIDs(ans), []string{"T000", "T002", "T003"}; !slices.Equal(got, want) {
+		t.Fatalf("fast page = %v, want %v", got, want)
+	}
+}
+
+// near_dup_jaccard 0 is the default and leaves the fast path untouched.
+func TestFastTextNearDuplicateFoldingDisabled(t *testing.T) {
+	tei := newTEI(t, func(string, int) float64 { return 1 })
+	req := poolRequest(tei.srv.URL, ``, strings.Repeat("T", 6), []string{"text"}, 6)
+	req.Profile = "fast"
+	dup := &req.Served[0].Candidates[1]
+	dup.Title, dup.Text = req.Served[0].Candidates[0].Title, req.Served[0].Candidates[0].Text
+	ans, err := retriever{client: newRerankHTTPClient()}.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rankIDs(ans), []string{"T000", "T001", "T002", "T003", "T004", "T005"}; !slices.Equal(got, want) {
+		t.Fatalf("fast ranking without near_dup_jaccard = %v, want %v", got, want)
+	}
+	for _, hit := range ans.Ranking {
+		if strings.Contains(hit.Explanation, "near_dup") {
+			t.Fatalf("unexpected near_dup tag with folding disabled: %q", hit.Explanation)
+		}
+	}
+}
+
+// Deep reranking folds once; the reranked path must not apply the fast folding
+// a second time and duplicate the tag.
+func TestDeepTextNearDuplicateFoldingDoesNotDoubleFold(t *testing.T) {
+	tei := newTEI(t, func(string, int) float64 { return 1 })
+	req := poolRequest(tei.srv.URL, `,"near_dup_jaccard":0.9,"rerank_top_k":2,"rerank_band_end":0`, strings.Repeat("T", 6), []string{"text"}, 10)
+	dup := &req.Served[0].Candidates[1]
+	dup.Title, dup.Text = req.Served[0].Candidates[0].Title, req.Served[0].Candidates[0].Text
+	ans, err := retriever{client: newRerankHTTPClient()}.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := rankIDs(ans)
+	if n := slices.Index(got, "T001"); n < 0 {
+		t.Fatalf("the folded duplicate must stay in the result: %v", got)
+	}
+	if n := slices.Index(got, "T001"); strings.Count(ans.Ranking[n].Explanation, "near_dup") != 1 {
+		t.Fatalf("the folded duplicate must be tagged exactly once: %q", ans.Ranking[n].Explanation)
+	}
+	count := 0
+	for _, id := range got {
+		if id == "T001" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("the duplicate must appear once, got %d: %v", count, got)
+	}
+}
+
 func TestPrecisionConfigDefaultsAndBounds(t *testing.T) {
 	cfg, err := readConfig(json.RawMessage(`{}`))
 	if err != nil {
