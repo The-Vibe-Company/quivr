@@ -20,7 +20,7 @@ import (
 // deliveryFixture is one Organization with a promoted Record Version and one
 // committed Match plus pending Delivery per Subscription (destination "dest").
 type deliveryFixture struct {
-	t          *testing.T
+	t          testing.TB
 	ctx        context.Context
 	pool       *pgxpool.Pool
 	org        string
@@ -34,7 +34,7 @@ type deliveryFixture struct {
 	ds         postgres.DeliveryStore
 }
 
-func newDeliveryFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, prefix string, n int) *deliveryFixture {
+func newDeliveryFixture(t testing.TB, ctx context.Context, pool *pgxpool.Pool, prefix string, n int) *deliveryFixture {
 	t.Helper()
 	run := fmt.Sprint(time.Now().UnixNano())
 	org := prefix + run
