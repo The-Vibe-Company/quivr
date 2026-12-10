@@ -46,6 +46,7 @@ type Store struct {
 	Client     *http.Client
 	apiKey     string
 	Visibility visibility.Resolver
+	Modalities content.CorpusModalityResolver
 	// PurgeTimeout bounds each purge selection/delete request independently of search.
 	PurgeTimeout time.Duration
 	purgeBatch   atomic.Int64
@@ -774,6 +775,12 @@ func (s *Store) modalityFilter(ctx context.Context, routes []retrieval.Route, mo
 		if !r.Generation.ModalityProjected {
 			return filter{}, retrieval.ErrModalityFilterUnavailable
 		}
+	}
+	if canOmitModalityFilter(ctx, routes) {
+		retrieval.NoteModalityOmitted(ctx)
+		return filter{}, nil
+	}
+	for _, r := range routes {
 		if err := s.ensureModalitySchema(ctx, r.Generation); err != nil {
 			return filter{}, err
 		}
@@ -1397,6 +1404,7 @@ func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, co
 		legacyModalities = segmentModalities(seg)
 		seg = v.AudioTranscriptProjection(seg)
 	}
+	s.observeDocumentModalities(g, org, corpusID, v, seg)
 	metadata := projectionMetadata(g, v)
 	var display segmentDisplay
 	if g.ItemKeywordsProjected {

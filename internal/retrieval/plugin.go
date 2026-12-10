@@ -941,6 +941,9 @@ func (sv *server) startKeywordFallback(ctx context.Context, k int, pq Request, f
 		}
 		kk = string(who) + "\x00" + kk
 	}
+	if ForceModalityFilter(ctx) {
+		kk += "\x01forced"
+	}
 	go func() {
 		defer close(kw.done)
 		kw.err = guard(kwCtx, "projection.keyword_fallback", func() (err error) {
@@ -973,10 +976,12 @@ func (kw *keywordLeg) stop() {
 }
 
 type fetchedCandidates struct {
-	unique         []content.Candidate
-	vectorRoutes   []Route
-	fallbackRoutes []Route
-	phases         Phases
+	unique              []content.Candidate
+	vectorRoutes        []Route
+	fallbackRoutes      []Route
+	phases              Phases
+	requestedModalities []string
+	modalityOmitted     atomic.Bool
 }
 
 // serveRound executes all candidate requests of one round. When a round issues
@@ -1062,10 +1067,20 @@ func (sv *server) serveRound(ctx context.Context, q Request, requests []plugins.
 	if enforced && n-len(profileIndices) > 1 {
 		round = &roundVisibility{checks: make(map[roundVisibilityScope]map[string]int64)}
 	}
-	fetchPrimitive := func(i int, c plugins.CandidateRequest) {
+	var modRound *roundModality
+	if n-len(profileIndices) > 1 {
+		modRound = &roundModality{checks: make(map[roundModalityScope]map[string]uint8)}
+	}
+	fetchPrimitive := func(i int, c plugins.CandidateRequest, forceModality bool) {
 		legCtx := ctxs[i]
 		if round != nil {
 			legCtx = context.WithValue(legCtx, roundVisibilityKey{}, round)
+		}
+		if modRound != nil {
+			legCtx = context.WithValue(legCtx, roundModalityKey{}, modRound)
+		}
+		if forceModality {
+			legCtx = WithForceModalityFilter(legCtx)
 		}
 		recoverGo(legCtx, &wg, "candidate_request", func() error {
 			fc, err := sv.fetchCandidates(legCtx, q, c)
@@ -1087,7 +1102,7 @@ func (sv *server) serveRound(ctx context.Context, q Request, requests []plugins.
 			}
 			continue
 		}
-		fetchPrimitive(i, c)
+		fetchPrimitive(i, c, false)
 	}
 	if serializeProfiles {
 		current := profileIndices[0]
@@ -1120,28 +1135,49 @@ func (sv *server) serveRound(ctx context.Context, q Request, requests []plugins.
 			return nil, errs[i]
 		}
 	}
-	if round != nil {
+	if round != nil || modRound.hasChecks() {
 		for attempt := range 2 {
 			checkStart := time.Now()
-			current, err := round.current(ctx)
-			sv.timing.IndexQuery += time.Since(checkStart)
-			if err != nil {
-				return nil, unavailable(err)
+			visCurrent, modCurrent := true, true
+			var visErr, modErr error
+			checkVis := round != nil
+			checkMod := modRound.hasChecks()
+			if checkVis && checkMod {
+				var fenceWG sync.WaitGroup
+				fenceWG.Add(1)
+				go func() {
+					defer fenceWG.Done()
+					modCurrent, modErr = modRound.current(ctx)
+				}()
+				visCurrent, visErr = round.current(ctx)
+				fenceWG.Wait()
+			} else if checkVis {
+				visCurrent, visErr = round.current(ctx)
+			} else if checkMod {
+				modCurrent, modErr = modRound.current(ctx)
 			}
-			if current {
+			sv.timing.IndexQuery += time.Since(checkStart)
+			if visErr != nil {
+				return nil, unavailable(visErr)
+			}
+			if visCurrent && modErr == nil && modCurrent {
 				break
 			}
-			if attempt == 1 {
+			if !visCurrent && attempt == 1 {
 				return nil, ErrUnavailable
 			}
-			// Discard all primitive rows and retry on a fresh snapshot.
-			// Composed profiles have their own fences and are not replayed.
-			clear(round.checks)
+			// Discard all primitive rows and retry on a fresh snapshot with
+			// explicit modality filters enforced. Composed profiles have their
+			// own fences and are not replayed.
+			if round != nil {
+				clear(round.checks)
+			}
+			modRound.reset()
 			clear(legPhases)
 			retryStart := time.Now()
 			for i, c := range requests {
 				if c.Primitive != plugins.PrimitiveProfile {
-					fetchPrimitive(i, c)
+					fetchPrimitive(i, c, true)
 				}
 			}
 			wg.Wait()
@@ -1150,6 +1186,9 @@ func (sv *server) serveRound(ctx context.Context, q Request, requests []plugins.
 				if err != nil {
 					return nil, err
 				}
+			}
+			if round == nil {
+				break
 			}
 		}
 	}
@@ -1249,6 +1288,10 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 				return fc, ErrModalityFilterUnavailable
 			}
 		}
+	}
+	fc.requestedModalities = pq.Modalities
+	if len(pq.Modalities) > 0 {
+		ctx = WithModalityOmissionTracker(ctx, &fc.modalityOmitted)
 	}
 	// enc is the query encoding running beside the search, when the
 	// projection accepts a pending vector; searchCtx ends if it fails.
@@ -1526,6 +1569,10 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 				idx := wave.indices[j]
 				h, ok := hydrated[idx]
 				if !ok {
+					continue
+				}
+				if fetched[i].modalityOmitted.Load() && len(fetched[i].requestedModalities) > 0 &&
+					!slices.Contains(fetched[i].requestedModalities, h.Segment.Derivation.InferredModality()) {
 					continue
 				}
 				// A vector hit on the served space counts only with its embedding

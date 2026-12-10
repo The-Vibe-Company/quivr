@@ -92,3 +92,10 @@ func (p MetadataProjection) AcceptsPendingVector() bool {
 	pending, ok := p.Projection.(PendingVectorProjection)
 	return ok && pending.AcceptsPendingVector()
 }
+
+func (p MetadataProjection) ModalityResolver() content.CorpusModalityResolver {
+	if source, ok := p.Projection.(ModalityProjection); ok {
+		return source.ModalityResolver()
+	}
+	return nil
+}

@@ -66,7 +66,7 @@ func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corp
 	}
 	principals, enforced := visibility.Principals(ctx)
 	if !enforced {
-		return s.searchRouted(ctx, routes, scope, q)
+		return s.searchUnrestricted(ctx, routes, scope, q)
 	}
 	if s.Visibility == nil {
 		return nil, retrieval.ErrUnavailable
@@ -79,30 +79,49 @@ func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corp
 	// Item searches with a dense leg can omit visibility filters per route.
 	// The revision check covers the whole candidate set.
 	fencedItemSearch := s.grpc != nil && q.Mode != "lexical" && q.Field != retrieval.FieldLexical
-	for range 2 {
+	for attempt := range 2 {
 		allowed, filters, revisions, err := s.resolveVisibility(ctx, routes, scope, principals, fencedItemSearch)
 		if err != nil {
 			return nil, err
 		}
+		var omitted map[string]uint8
+		if attempt == 0 && len(allowed) > 0 && len(q.Modalities) > 0 && q.EvaluationPlugin == "" {
+			omitted = s.resolveModalityOmission(ctx, allowed, scope.Organization, q.Modalities)
+		}
 		rows := []content.Candidate{}
 		if len(allowed) > 0 {
-			rows, err = s.searchRouted(context.WithValue(ctx, routeVisibilityKey{}, filters), allowed, scope, q)
+			searchCtx := context.WithValue(ctx, routeVisibilityKey{}, filters)
+			if len(omitted) > 0 {
+				searchCtx = withOmittedModalities(searchCtx, omitted)
+			} else if attempt > 0 {
+				searchCtx = retrieval.WithForceModalityFilter(searchCtx)
+			}
+			rows, err = s.searchRouted(searchCtx, allowed, scope, q)
 			if err != nil {
 				return nil, err
 			}
 		}
 		if retrieval.DeferRoundVisibility(ctx, s, scope.Organization, revisions) {
+			if len(omitted) > 0 {
+				if !retrieval.DeferRoundModality(ctx, s, scope.Organization, omitted) {
+					modCurrent, modErr := s.checkModalityCurrent(ctx, scope.Organization, omitted)
+					if modErr != nil || !modCurrent {
+						continue
+					}
+				}
+			}
 			return rows, nil
 		}
-		current, err := s.Visibility.Current(ctx, scope.Organization, revisions)
-		if err != nil {
-			return nil, err
+		visCurrent, visErr, modCurrent, modErr := s.fenceVisibilityAndModality(ctx, scope.Organization, revisions, omitted)
+		if visErr != nil {
+			return nil, visErr
 		}
-		if current {
+		if visCurrent && modErr == nil && modCurrent {
 			return rows, nil
 		}
-		// A concurrent change can admit or remove namespaces while the
-		// index ranks. Discard the entire candidate set and resolve again.
+		// A concurrent change can admit or remove namespaces, or introduce a
+		// new modality, while the index ranks. Discard the entire candidate set
+		// and resolve again (attempt 1 always retains the explicit modality filter).
 	}
 	return nil, retrieval.ErrUnavailable
 }
