@@ -140,8 +140,10 @@ const defaultFlatSearchCutoff = 40000
 
 // vectorConfig declares an HNSW named vector stored as index says; a nil
 // index (a space recorded before index settings) gets the default. "none"
-// also opts out of a quantization the database applies by default. RQ-4 and
-// RQ-1 graphs are created centered; graphs already created keep their format.
+// also opts out of a quantization the database applies by default. RQ-4
+// graphs are created centered, and so are RQ-1 graphs once the server is known
+// to run 1.40 or later (the version PathSeer also requires). Graphs already
+// created keep their format.
 func vectorConfig(metric string, index *content.VectorIndex, filterStrategy string) map[string]any {
 	config := map[string]any{
 		"distance": distance(metric), "filterStrategy": filterStrategy, "flatSearchCutoff": defaultFlatSearchCutoff,
@@ -152,7 +154,7 @@ func vectorConfig(metric string, index *content.VectorIndex, filterStrategy stri
 	}
 	if bits, limit := rqConfig(index); bits != 0 {
 		rq := map[string]any{"enabled": true, "bits": bits, "rescoreLimit": limit}
-		if bits == 4 || bits == 1 {
+		if bits == 4 || (bits == 1 && filterStrategy == filterPathseer) {
 			rq["centering"] = true
 		}
 		config["rq"] = rq

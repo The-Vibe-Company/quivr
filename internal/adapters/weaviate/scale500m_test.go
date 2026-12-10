@@ -64,8 +64,9 @@ func TestVectorConfigHNSWBuildSettings(t *testing.T) {
 
 }
 
-// New RQ-1 and RQ-4 graphs are centered; an RQ-1 graph created before
-// centering keeps its format and its rescore limit stays tunable.
+// New RQ-4 graphs are centered, and new RQ-1 graphs too on a server known to
+// run 1.40 or later; an RQ-1 graph created before centering keeps its format
+// and its rescore limit stays tunable.
 func TestVectorConfigCentersRQ1(t *testing.T) {
 	for _, tc := range []struct {
 		quantization string
@@ -76,6 +77,10 @@ func TestVectorConfigCentersRQ1(t *testing.T) {
 		if rq["bits"] != tc.bits || rq["centering"] != true {
 			t.Errorf("%s rq = %v, want centered %v-bit", tc.quantization, rq, tc.bits)
 		}
+	}
+	older := weaviateScale500mHNSW(t, vectorConfig("cosine", &content.VectorIndex{Quantization: content.QuantizationRQ1}, filterAcorn))
+	if rq, _ := older["rq"].(map[string]any); rq["bits"] != float64(1) || rq["centering"] != nil {
+		t.Errorf("rq-1 before 1.40 = %v, want uncentered 1-bit", rq)
 	}
 	rq8 := weaviateScale500mHNSW(t, vectorConfig("cosine", &content.VectorIndex{Quantization: content.QuantizationRQ8}, filterPathseer))
 	if rq, _ := rq8["rq"].(map[string]any); rq["centering"] != nil {
