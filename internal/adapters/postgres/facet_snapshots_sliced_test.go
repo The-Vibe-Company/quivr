@@ -1075,7 +1075,15 @@ func TestFacetSnapshotSlicedPostgresParityAndBackoff(t *testing.T) {
 		}
 		var planJSON []byte
 		if mode == "force_generic_plan" {
-			err = tx.QueryRow(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+sliceSQL, pgx.QueryExecModeSimpleProtocol).Scan(&planJSON)
+			var results []*pgconn.Result
+			results, err = tx.Conn().PgConn().Exec(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+sliceSQL).ReadAll()
+			if err == nil {
+				if len(results) == 0 || len(results[0].Rows) == 0 || len(results[0].Rows[0]) == 0 {
+					err = errors.New("empty EXPLAIN GENERIC_PLAN result")
+				} else {
+					planJSON = results[0].Rows[0][0]
+				}
+			}
 		} else {
 			err = tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+sliceSQL, sliceArgs...).Scan(&planJSON)
 		}
