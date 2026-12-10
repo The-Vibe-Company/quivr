@@ -74,6 +74,29 @@ test("la fiche lit chaque version une fois par changement", async ({ page }) => 
   }
 });
 
+test("la source brute ne se construit qu’une fois dépliée et suit la version lue", async ({ page }) => {
+  const engine = await fakeEngine(page);
+  try {
+    await openRecord(page);
+    await expect(page.locator("#record-title")).toHaveText("Version ver_3");
+    const raw = page.locator("details.record-raw");
+    await expect(raw.locator("pre")).toHaveCount(0);
+
+    await raw.getByText("Source brute").click();
+    await expect(raw.locator("pre")).toHaveCount(1);
+    await expect(raw.locator("pre")).toContainText('"producer": "rss"');
+
+    await page.getByRole("button", { name: /^Version 2/ }).click();
+    await expect(page.locator("#record-title")).toHaveText("Version ver_2");
+    await expect(raw.locator("pre")).toHaveCount(1);
+
+    await raw.getByText("Source brute").click();
+    await expect(raw.locator("pre")).toHaveCount(0);
+  } finally {
+    await engine.close();
+  }
+});
+
 test("quitter la fiche interrompt la lecture d’une version en cours", async ({ page }) => {
   const engine = await fakeEngine(page);
   try {

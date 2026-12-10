@@ -3,7 +3,6 @@ import { ArrowLeft } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import { fieldLabel } from "../../lib/corpora";
 import {
-  fetchVersion,
   fieldValues,
   filenameFrom,
   imageFactRows,
@@ -16,7 +15,7 @@ import {
 } from "../../lib/explore";
 import { diffWords, summarize } from "../../lib/diff";
 import { formatAbsolute } from "../../lib/connectors";
-import { loadRecord, peekRecord, peekVersion } from "../../lib/recordCache";
+import { loadRecord, loadVersion, peekRecord, peekVersion } from "../../lib/recordCache";
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
@@ -25,6 +24,43 @@ const fullText = (version: VersionDetail) => {
   const { title, captions, texts } = textsOf(version);
   return [title, ...captions.map((c) => c.text), ...texts.map((t) => t.text)].filter(Boolean).join("\n\n");
 };
+
+const versionPath = (id: string, version: string) =>
+  `/v0/records/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`;
+
+const withAbort = (signal: AbortSignal, timeout?: AbortSignal) => {
+  if (!timeout) return signal;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeout]);
+  if (signal.aborted || timeout.aborted) {
+    const aborted = new AbortController();
+    aborted.abort();
+    return aborted.signal;
+  }
+  const combined = new AbortController();
+  const abort = () => combined.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  timeout.addEventListener("abort", abort, { once: true });
+  return combined.signal;
+};
+
+// recordCache owns the shared Version cache, but its loader cannot carry an
+// AbortSignal. Watch the one fetch it starts for this Version so leaving the
+// page still aborts the read; the cache stores only completed reads.
+function loadCachedVersion(id: string, version: string, signal: AbortSignal) {
+  const target = versionPath(id, version);
+  const original = globalThis.fetch;
+  const watched: typeof fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url !== target) return original(input, init);
+    return original(input, { ...init, signal: withAbort(signal, init?.signal ?? undefined) });
+  };
+  globalThis.fetch = watched;
+  try {
+    return loadVersion(id, version);
+  } finally {
+    globalThis.fetch = original;
+  }
+}
 
 /**
  * One document of the Explorer: its text, every metadata field, the
@@ -53,6 +89,8 @@ export function RecordPage({
   // Versions that could not be read, until asked again.
   const [failed, setFailed] = useState<Set<string>>(new Set());
   const [versionAttempt, setVersionAttempt] = useState(0);
+  // The raw source JSON stays folded, and is only built once asked for.
+  const [rawOpen, setRawOpen] = useState(false);
   const retryVersion = (versionId: string) => {
     setFailed((known) => {
       const next = new Set(known);
@@ -67,6 +105,10 @@ export function RecordPage({
   useEffect(() => {
     if (loaded) heading.current?.focus();
   }, [loaded]);
+  // Another document starts with its source folded again.
+  useEffect(() => {
+    setRawOpen(false);
+  }, [id]);
 
   // A response can be ahead of the listing. Only a change in the requested
   // version or an explicit retry should trigger another read.
@@ -125,7 +167,7 @@ export function RecordPage({
       }
       const controller = new AbortController();
       requests.current.set(versionId, controller);
-      fetchVersion(id, versionId, controller.signal)
+      loadCachedVersion(id, versionId, controller.signal)
         .then((v) => {
           if (controller.signal.aborted) return;
           setRead((known) => new Map(known).set(v.version_id, v));
@@ -146,6 +188,39 @@ export function RecordPage({
   const changes = useMemo(
     () => (version && previous ? diffWords(fullText(previous), fullText(version)) : null),
     [version, previous],
+  );
+  const shownText = useMemo(() => (version ? textsOf(version) : null), [version]);
+  const imageMeta = useMemo(() => (version ? imageMetadataOf(version) : null), [version]);
+  const imagePart = useMemo(() => (version ? imagePartOf(version) : undefined), [version]);
+  const exifRows = useMemo(
+    () => (imageMeta ? imageFactRows(imageMeta, { includeKeywords: true }) : []),
+    [imageMeta],
+  );
+  const corpusOf = detail?.corpus;
+  const fields = useMemo(() => (corpusOf ? [...corpusOf.common, ...corpusOf.own] : []), [corpusOf]);
+  const values = useMemo(
+    () =>
+      version && corpusOf
+        ? fields
+            .map((field) => ({ field, values: fieldValues(version, field) }))
+            .filter((f) => f.values.length)
+        : [],
+    [version, corpusOf, fields],
+  );
+  const raw = useMemo(() => {
+    if (!version) return undefined;
+    const sourceParts = version.manifest.parts.filter(
+      (p) => p.role === "source_html" || p.content.kind === "blob",
+    );
+    return {
+      extensions: version.extensions || {},
+      provenance: version.provenance || {},
+      ...(sourceParts.length ? { source_parts: sourceParts } : {}),
+    };
+  }, [version]);
+  const rawText = useMemo(
+    () => (rawOpen && raw ? JSON.stringify(raw, null, 2) : ""),
+    [raw, rawOpen],
   );
 
   const back = (
@@ -172,10 +247,6 @@ export function RecordPage({
 
   const { record, corpus, blobs } = detail;
   const current = detail.version;
-  const shownText = version ? textsOf(version) : null;
-  const imageMeta = version ? imageMetadataOf(version) : null;
-  const imagePart = version ? imagePartOf(version) : undefined;
-  const exifRows = imageMeta ? imageFactRows(imageMeta, { includeKeywords: true }) : [];
   const displayCaptions = shownText?.captions.length
     ? shownText.captions
     : imageMeta?.caption
@@ -196,20 +267,6 @@ export function RecordPage({
     !!displayCaptions.length ||
     !!shownText?.texts.length ||
     !!bodyMetadata.length;
-  const fields = [...corpus.common, ...corpus.own];
-  const values = version
-    ? fields
-        .map((field) => ({ field, values: fieldValues(version, field) }))
-        .filter((f) => f.values.length)
-    : [];
-  const sourceParts = version?.manifest.parts.filter(
-    (p) => p.role === "source_html" || p.content.kind === "blob",
-  );
-  const raw = version && {
-    extensions: version.extensions || {},
-    provenance: version.provenance || {},
-    ...(sourceParts?.length ? { source_parts: sourceParts } : {}),
-  };
 
   return (
     <article className="record-page" aria-labelledby="record-title">
@@ -383,7 +440,11 @@ export function RecordPage({
         </section>
       )}
       {raw && (
-        <details className="panel record-raw">
+        <details
+          className="panel record-raw"
+          open={rawOpen}
+          onToggle={(event) => setRawOpen(event.currentTarget.open)}
+        >
           <summary>Source brute</summary>
           <div className="record-raw-body">
             {/* The files the current Version was read from; another Version's are not listed. */}
@@ -404,7 +465,7 @@ export function RecordPage({
                 ? "Ce que Quivr garde de la source : ses extensions, sa provenance et ses parties d’origine. L’image est servie directement par le proxy de contenu."
                 : "Ce que Quivr garde de la source : ses extensions, sa provenance et ses parties d’origine. Quivr ne sert pas encore les octets des fichiers sources."}
             </p>
-            <pre>{JSON.stringify(raw, null, 2)}</pre>
+            {rawOpen && <pre>{rawText}</pre>}
           </div>
         </details>
       )}
