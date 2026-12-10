@@ -33,6 +33,14 @@ func scaleOpaqueBoxes(dst *image.RGBA, src image.Image) bool {
 	switch src := src.(type) {
 	case *image.YCbCr:
 		b := src.Bounds()
+		// With 4:2:0 and 4:2:2 chroma, each pair of columns starting on a
+		// non-negative even x shares one chroma sample; the boxes start on
+		// even columns, so the pairs never straddle two boxes.
+		if (src.SubsampleRatio == image.YCbCrSubsampleRatio420 ||
+			src.SubsampleRatio == image.YCbCrSubsampleRatio422) && b.Min.X >= 0 && b.Min.X%2 == 0 {
+			box = func(out []rgb, y int) { boxYCbCrShared(out, src, y, factor) }
+			break
+		}
 		// COffset accounts for the chroma phase of all six subsampling
 		// layouts, including a subimage starting on an odd coordinate.
 		columns := make([]int, sw)
@@ -108,6 +116,74 @@ func boxYCbCr(out []rgb, src *image.YCbCr, columns []int, y, factor int) {
 		inv := 1 / float32(rows*cols)
 		out[i] = rgb{float32(r) * inv, float32(g) * inv, float32(b) * inv}
 	}
+}
+
+// boxYCbCrShared is boxYCbCr for 4:2:0 and 4:2:2 images whose chroma
+// columns pair up from x = 0: column x reads chroma sample x/2 of its row.
+// Each chroma sample is read and weighted once for every luma sample that
+// shares it, a 2x1 pair or, for 4:2:0, a 2x2 block. The per-pixel
+// conversion and clamping are those of color.YCbCrToRGB, so the sums match
+// boxYCbCr exactly.
+func boxYCbCrShared(out []rgb, src *image.YCbCr, y, factor int) {
+	b := src.Bounds()
+	w := b.Dx()
+	rows := min(factor, b.Dy()-y)
+	// Rows sharing a chroma row form a group: luma rows [ends[g-1], ends[g]).
+	var luma, cb, cr [4][]byte
+	var ends [4]int
+	groups, prev := 0, -1
+	for dy := range rows {
+		start := (y + dy) * src.YStride
+		luma[dy] = src.Y[start : start+w]
+		if c := src.COffset(b.Min.X, b.Min.Y+y+dy); c != prev {
+			n := (w + 1) / 2
+			cb[groups], cr[groups] = src.Cb[c:c+n], src.Cr[c:c+n]
+			groups++
+			prev = c
+		}
+		ends[groups-1] = dy + 1
+	}
+	for i := range out {
+		x := i * factor
+		end := min(x+factor, w)
+		var r, g, bl int
+		first := 0
+		for k := range groups {
+			last := ends[k]
+			cbRow, crRow := cb[k], cr[k]
+			for cx := x; cx < end; cx += 2 {
+				cb1 := int32(cbRow[cx>>1]) - 128
+				cr1 := int32(crRow[cx>>1]) - 128
+				rc := 91881 * cr1
+				gc := -22554*cb1 - 46802*cr1
+				bc := 116130 * cb1
+				pair := cx+1 < end
+				for _, row := range luma[first:last] {
+					yy := int32(row[cx]) * 0x10101
+					r += clamp8(yy + rc)
+					g += clamp8(yy + gc)
+					bl += clamp8(yy + bc)
+					if pair {
+						yy = int32(row[cx+1]) * 0x10101
+						r += clamp8(yy + rc)
+						g += clamp8(yy + gc)
+						bl += clamp8(yy + bc)
+					}
+				}
+			}
+			first = last
+		}
+		inv := 1 / float32(rows*(end-x))
+		out[i] = rgb{float32(r) * inv, float32(g) * inv, float32(bl) * inv}
+	}
+}
+
+// clamp8 finishes one channel of color.YCbCrToRGB from its 16.16 sum.
+func clamp8(v int32) int {
+	if uint32(v)&0xff000000 == 0 {
+		return int(v >> 16)
+	}
+	return int(uint8(^(v >> 31)))
 }
 
 type boxTaps struct {
