@@ -2,6 +2,7 @@
 """Prepare and verify the pinned offline EmbeddingGemma text snapshot."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ LOCK_PATH = ROOT / 'third_party' / 'query-encoder' / 'model-lock.json'
 DOWNLOAD_TIMEOUT_SECONDS = 120  # Socket idle timeout.
 DOWNLOAD_TOTAL_SECONDS = 600
 CHUNK_SIZE = 1024 * 1024
+MAX_DOWNLOAD_WORKERS = 4
 _SUPPORTED_BACKENDS = ('onnx', 'pytorch')
 
 
@@ -121,22 +123,29 @@ def _asset_url(lock, name, mirror_base_url=None):
             + urllib.parse.quote(name, safe='/') + '?download=true')
 
 
-def _digest(path):
-    digest = hashlib.sha256()
-    size = 0
-    with pathlib.Path(path).open('rb') as stream:
+def _file_digest(stream):
+    try:
+        return hashlib.file_digest(stream, 'sha256')
+    except AttributeError:  # Python < 3.11 has no C-level file_digest.
+        digest = hashlib.sha256()
         while chunk := stream.read(CHUNK_SIZE):
             digest.update(chunk)
-            size += len(chunk)
-    return digest.hexdigest(), size
+        return digest
+
+
+def _digest(path):
+    with pathlib.Path(path).open('rb') as stream:
+        digest = _file_digest(stream)
+        return digest.hexdigest(), stream.tell()
 
 
 def _verify_asset(path, expected, name):
     if not path.is_file():
         raise RuntimeError('missing pinned model asset: ' + name)
-    actual, size = _digest(path)
-    if size != expected['size']:
+    # Reject a wrong-sized file before paying for a full SHA-256 pass.
+    if path.stat().st_size != expected['size']:
         raise RuntimeError('size mismatch for pinned model asset: ' + name)
+    actual, _size = _digest(path)
     if actual != expected['sha256']:
         raise RuntimeError('checksum mismatch for pinned model asset: ' + name)
 
@@ -207,16 +216,30 @@ def prepare(output, *, verify_only=False, lock_path=LOCK_PATH, mirror_base_url=N
         verify_model(output, lock_path=lock_path)
         return lock
     output.mkdir(parents=True, exist_ok=True)
+    missing = []
     for name, expected in lock['files'].items():
         path = _asset_path(output, name)
         try:
             _verify_asset(path, expected, name)
         except RuntimeError:
-            _download_asset(output, name, expected, lock, mirror_base_url=mirror_base_url)
-            _verify_asset(path, expected, name)
+            missing.append((name, expected))
         else:
             _normalize_mode(path)
-    return verify_model(output, lock_path=lock_path)
+    if missing:
+        workers = min(len(missing), MAX_DOWNLOAD_WORKERS)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(
+                    _download_asset, output, name, expected, lock,
+                    mirror_base_url=mirror_base_url,
+                )
+                for name, expected in missing
+            ]
+            for future in futures:
+                future.result()
+    # Every asset was verified exactly once, either from the cache above or
+    # while its stream was hashed to the temporary file before the atomic move.
+    return lock
 
 
 def _parser():
