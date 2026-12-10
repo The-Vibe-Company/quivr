@@ -204,7 +204,7 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 			if tc.photo {
 				q.Modalities = []string{"image"}
 			}
-			rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, equal(itemKind, segmentKind),
+			rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, exactPassageFilter(equal(itemKind, segmentKind)),
 				top, itemPassageTerms("harbour inspection", nil), 1, 1, nil, q, nil)
 			if err != nil || exhausted || len(rows) != 1 || rows[0].SegmentID != wantSegment ||
 				rows[0].Text != wantText || !rows[0].passageTextRead || (rows[0].CompactDisplay != "") != tc.compact || calls != tc.wantCalls {
@@ -242,7 +242,7 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 			}
 			return &pb.SearchReply{Results: results}, nil
 		}}
-		rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, equal(itemKind, segmentKind),
+		rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, exactPassageFilter(equal(itemKind, segmentKind)),
 			top, itemPassageTerms("harbour", nil), len(top), len(top), nil, retrieval.Request{Modalities: []string{"image"}}, nil)
 		if err != nil || exhausted || len(rows) != len(top) || calls != 1 {
 			t.Fatalf("selected %d/%d rows after %d calls, exhausted=%t, err=%v", len(rows), len(top), calls, exhausted, err)
@@ -269,6 +269,7 @@ func TestLexicalItemSearchAttachesPassageDisplayWithoutCompactSchema(t *testing.
 			"segmentId":    {Kind: &pb.Value_TextValue{TextValue: seg}},
 			"generationId": {Kind: &pb.Value_TextValue{TextValue: "generation"}},
 			"versionId":    {Kind: &pb.Value_TextValue{TextValue: ver}},
+			itemKind:       {Kind: &pb.Value_TextValue{TextValue: segmentKind}},
 		}
 		if withText {
 			fields[passageText] = &pb.Value{Kind: &pb.Value_TextValue{TextValue: text}}

@@ -491,18 +491,29 @@ func (s *Store) loadCandidateDisplay(ctx context.Context, collection, org string
 
 const maxInlineSparseVersions = 64
 
+// maxSpeculativeInlineVersions bounds the versions whose passage window is
+// read with text and display copies before it is known to fit. Past 25
+// versions the window holds 400 to 512 rows, and on long-document corpora
+// (above 16 passages per version, or 8 at 64 versions) it fills: the read
+// then transfers megabytes of passage text and display copies only to
+// discard them and repeat the scan without text. Larger windows use the
+// metadata-only scan and read text just for ambiguous versions.
+const maxSpeculativeInlineVersions = 25
+
 // A complete small window needs neither the server's segment-ID sort nor
 // another request for ambiguous passages. A full or duplicate window must
 // use the canonical sorted scan, whose cutoff affects passage selection.
-func (s *Store) smallSparsePassageWindow(ctx context.Context, collection string, where filter, versions, limit int) ([]itemRow, bool) {
-	if versions > maxInlineSparseVersions || s.grpc == nil {
+func (s *Store) smallSparsePassageWindow(ctx context.Context, collection string, where passageFilter, pin filter, versions, limit int) ([]itemRow, bool) {
+	if versions > maxInlineSparseVersions || versions > maxSpeculativeInlineVersions || s.grpc == nil {
 		return nil, false
 	}
 	fields := s.cachedDisplayFields(collection)
-	rows, err := s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, limit, true, true, fields...)
+	// Item anchors carry no text or display copy, so one extra row per
+	// version keeps a complete window complete.
+	rows, err := s.searchPinnedPassages(ctx, collection, where, pin, searchOrder{}, limit, versions, true, fields...)
 	if err != nil && errors.Is(err, errDisplayUnavailable) && len(fields) > 0 && ctx.Err() == nil {
 		// A replica can lag the optional schema without missing passage text.
-		rows, err = s.searchRows(ctx, collection, searchBranch{}, where, searchOrder{}, limit, true, true)
+		rows, err = s.searchPinnedPassages(ctx, collection, where, pin, searchOrder{}, limit, versions, true)
 	}
 	if err != nil || len(rows) >= limit {
 		return nil, false
@@ -516,6 +527,17 @@ func (s *Store) smallSparsePassageWindow(ctx context.Context, collection string,
 		seen[key] = struct{}{}
 	}
 	return rows, true
+}
+
+// searchPinnedPassageText is searchPassageText through searchPinnedPassages.
+func (s *Store) searchPinnedPassageText(ctx context.Context, collection string, where passageFilter, pin filter, order searchOrder, limit, extraRows int) ([]itemRow, error) {
+	if fields := s.cachedDisplayFields(collection); slices.Contains(fields, compactDisplayProperty) {
+		rows, err := s.searchPinnedPassages(ctx, collection, where, pin, order, limit, extraRows, true, fields...)
+		if err == nil || ctx.Err() != nil {
+			return rows, err
+		}
+	}
+	return s.searchPinnedPassages(ctx, collection, where, pin, order, limit, extraRows, true)
 }
 
 func (s *Store) searchPassageText(ctx context.Context, collection string, where filter, order searchOrder, limit int) ([]itemRow, error) {
