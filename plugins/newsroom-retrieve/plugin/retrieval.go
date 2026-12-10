@@ -869,6 +869,15 @@ func clampK(configured, limit int) int {
 	return k
 }
 
+// lexicalScaleAt returns the per-Record lexical coverage scale, or the neutral
+// scale when text scopes skipped building the photo-only slice.
+func lexicalScaleAt(scales []float64, i int) float64 {
+	if scales == nil {
+		return 1.0
+	}
+	return scales[i]
+}
+
 func fuseAndScore(
 	req *quivrplugin.SearchRequest,
 	cfg configuration,
@@ -1103,12 +1112,18 @@ func fuseAndScore(
 	if req != nil && (photoScope || cfg.TitleLeadWeight > 0 || cfg.MetadataOverlapWeight > 0) {
 		aspects = queryAspects(req.Query.Text)
 	}
-	candLexScales := make([]float64, len(bundles))
-	for i, b := range bundles {
-		if photoScope && len(aspects) >= 2 && b.HasLexical {
-			candLexScales[i] = candidateLexicalCoverageScale(aspects, b)
-		} else {
-			candLexScales[i] = 1.0
+	// Photo scopes scale each Record's lexical leg by its query-aspect
+	// coverage. Text scopes use a uniform scale, so skip both the slice and the
+	// fill loop.
+	var candLexScales []float64
+	if photoScope && len(aspects) >= 2 {
+		candLexScales = make([]float64, len(bundles))
+		for i, b := range bundles {
+			if b.HasLexical {
+				candLexScales[i] = candidateLexicalCoverageScale(aspects, b)
+			} else {
+				candLexScales[i] = 1.0
+			}
 		}
 	}
 
@@ -1124,14 +1139,14 @@ func fuseAndScore(
 			legs++
 		}
 		if b.HasLexical {
-			fused += lexScale * candLexScales[i] * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, spec)
+			fused += lexScale * lexicalScaleAt(candLexScales, i) * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, spec)
 			legs++
 		}
 		for li, el := range extras {
 			if h, ok := b.Extra[el.Name]; ok && el.Weight > 0 {
 				w := el.Weight
 				if el.Name == legLexView {
-					w *= lexScale * candLexScales[i]
+					w *= lexScale * lexicalScaleAt(candLexScales, i)
 				}
 				fused += w * normalizeLegScore(h.Score, h.Rank, extraStats[li], spec)
 				legs++
@@ -1150,8 +1165,8 @@ func fuseAndScore(
 		coverage := titleLeadCoverage(bundles, aspects, cfg.LeadChars)
 		for i, b := range bundles {
 			bonusScale := 1.0
-			if photoScope && !b.HasDense && candLexScales[i] < 1.0 {
-				bonusScale = candLexScales[i]
+			if photoScope && !b.HasDense && lexicalScaleAt(candLexScales, i) < 1.0 {
+				bonusScale = lexicalScaleAt(candLexScales, i)
 			}
 			b.FinalScore += bonusScale * cfg.TitleLeadWeight * coverage[i]
 		}
@@ -1214,8 +1229,8 @@ func fuseAndScore(
 			for i, b := range bundles {
 				if len(metaSets[i]) > 0 {
 					bonusScale := 1.0
-					if photoScope && !b.HasDense && candLexScales[i] < 1.0 {
-						bonusScale = candLexScales[i]
+					if photoScope && !b.HasDense && lexicalScaleAt(candLexScales, i) < 1.0 {
+						bonusScale = lexicalScaleAt(candLexScales, i)
 					}
 					b.FinalScore += bonusScale * cfg.MetadataOverlapWeight * scoreAspectCoverage(aspects, idfs, metaSets[i])
 				}

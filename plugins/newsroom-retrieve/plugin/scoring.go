@@ -888,18 +888,38 @@ func minMaxNormalize(vals []float64) []float64 {
 }
 
 func dedupByRecord(cands []quivrplugin.Candidate) []quivrplugin.Candidate {
-	seen := make(map[string]bool, len(cands))
-	out := make([]quivrplugin.Candidate, 0, len(cands))
-	sorted := make([]quivrplugin.Candidate, len(cands))
-	copy(sorted, cands)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Score > sorted[j].Score })
-	for _, c := range sorted {
-		k := recordKey(c)
-		if seen[k] {
-			continue
+	// Resolve the winning candidate per Record first so ties and duplicates
+	// never move a whole Candidate around during the sort.
+	winners := make(map[string]int, len(cands))
+	for i := range cands {
+		key := recordKey(cands[i])
+		if j, ok := winners[key]; !ok || cands[i].Score > cands[j].Score {
+			winners[key] = i
 		}
-		seen[k] = true
-		out = append(out, c)
+	}
+	order := make([]int, 0, len(winners))
+	for _, i := range winners {
+		order = append(order, i)
+	}
+	// Stand in for sort.SliceStable on the full candidate list: equal scores keep
+	// the earliest original position, just like dedup after a stable sort.
+	slices.SortFunc(order, func(a, b int) int {
+		switch sa, sb := cands[a].Score, cands[b].Score; {
+		case sa > sb:
+			return -1
+		case sb > sa:
+			return 1
+		case a < b:
+			return -1
+		case a > b:
+			return 1
+		default:
+			return 0
+		}
+	})
+	out := make([]quivrplugin.Candidate, len(order))
+	for i, idx := range order {
+		out[i] = cands[idx]
 	}
 	return out
 }
