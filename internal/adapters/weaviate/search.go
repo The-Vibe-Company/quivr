@@ -141,6 +141,10 @@ func (s *Store) searchRouted(ctx context.Context, routes []retrieval.Route, scop
 	if !q.RankAcrossRoutes && !s.UsesRouteRankFusion(routes) && !centered {
 		return s.searchCollection(ctx, routes, scope, q)
 	}
+	if slices.ContainsFunc(routes, func(r retrieval.Route) bool { return generationShardCount(r.Generation) > 1 }) {
+		// Sub-tenant reads of every route share one budget.
+		ctx = withShardSlots(ctx)
+	}
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(maxTenantSearches)
 	results := make([][]content.Candidate, len(routes))
@@ -230,6 +234,17 @@ func mergeRouteScores(results [][]content.Candidate, limit int) []content.Candid
 }
 
 func (s *Store) searchRoute(ctx context.Context, route retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
+	if generationShardCount(route.Generation) > 1 {
+		// A sharded generation ranks once, as one tenant: every read fans
+		// out to its sub-tenants and their rows merge before any window,
+		// grouping or fusion sees them. See searchShardRows.
+		ctx = withShardSlots(ctx)
+		fctx, err := withShardFanout(ctx, route.Generation, scope.Organization, route.CorpusID)
+		if err != nil {
+			return nil, err
+		}
+		return s.searchCollection(fctx, []retrieval.Route{route}, scope, q)
+	}
 	ctx, err := tenantContext(ctx, route.Generation.Collection, scope.Organization, route.CorpusID, route.Generation.ID)
 	if err != nil {
 		return nil, err

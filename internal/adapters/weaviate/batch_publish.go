@@ -48,17 +48,59 @@ func (s *Store) PublishDocuments(ctx context.Context, g content.Generation, org,
 	}
 	s.observeBatchModalities(g, org, corpusID, docs)
 	if len(docs) == 1 && s.publishes.coalesces(ctx) {
-		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection}
+		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection, shard: coalesceShard(g, docs[0].Version.ID)}
 		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: docs[0]})
 	}
 	return s.publishDocumentsDirect(ctx, g, org, corpusID, docs)
 }
 
 func (s *Store) publishDocumentsDirect(ctx context.Context, g content.Generation, org, corpusID string, docs []retrieval.DocumentProjection) error {
+	if n := generationShardCount(g); n > 1 {
+		return s.publishShardedDocuments(ctx, g, org, corpusID, docs, n)
+	}
 	tctx, err := tenantContext(ctx, g.Collection, org, corpusID, g.ID)
 	if err != nil {
 		return err
 	}
+	return s.publishTenantDocuments(ctx, tctx, g, org, corpusID, docs)
+}
+
+// publishShardedDocuments publishes each sub-tenant's documents as one batch,
+// sub-tenants in parallel. The first error in shard order is returned, so the
+// outcome does not depend on completion order.
+func (s *Store) publishShardedDocuments(ctx context.Context, g content.Generation, org, corpusID string, docs []retrieval.DocumentProjection, shardCount int) error {
+	if slices.ContainsFunc(docs, func(d retrieval.DocumentProjection) bool { return d.Version.ID == "" }) {
+		return errors.New("sharded projection write without a version")
+	}
+	groups := partitionByShard(docs, shardCount, func(d retrieval.DocumentProjection) string { return d.Version.ID })
+	errs := make([]error, shardCount)
+	var writers errgroup.Group
+	writers.SetLimit(bulkWriteConcurrency)
+	for shard, group := range groups {
+		if len(group) == 0 {
+			continue
+		}
+		writers.Go(func() error {
+			tctx, err := shardContext(ctx, g.Collection, org, corpusID, g.ID, shardCount, shard)
+			if err == nil {
+				err = s.publishTenantDocuments(ctx, tctx, g, org, corpusID, group)
+			}
+			errs[shard] = err
+			return nil
+		})
+	}
+	_ = writers.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// publishTenantDocuments publishes documents that all live in tctx's tenant.
+func (s *Store) publishTenantDocuments(ctx, tctx context.Context, g content.Generation, org, corpusID string, docs []retrieval.DocumentProjection) error {
+	var err error
 	if !className.MatchString(g.Collection) {
 		return errors.New("invalid projection route")
 	}
@@ -197,6 +239,11 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 	plan := documentPlan{objects: make([]projectionObject, 0, len(seg.Segments)+1), segments: make([]string, 0, len(seg.Segments))}
 	if g.Collection == InitialCollection && slices.ContainsFunc(d.Embeddings, func(e content.EmbeddingData) bool { return e.Artifact.CorpusID != corpusID }) {
 		// PublishEmbeddings routes these by their own Corpus.
+		plan.legacy = true
+	}
+	if generationShardCount(g) > 1 && slices.ContainsFunc(d.Embeddings, func(e content.EmbeddingData) bool { return e.Artifact.VersionID != v.ID }) {
+		// A sharded generation keeps vectors in their Version's sub-tenant;
+		// PublishEmbeddings routes vectors naming another Version there.
 		plan.legacy = true
 	}
 	metadata := projectionMetadata(g, v)
@@ -518,6 +565,13 @@ func (s *Store) publishLegacyDocuments(ctx, tctx context.Context, g content.Gene
 }
 
 // embeddingGroup coalesces the embeddings of documents routed to one tenant.
+// embeddingTenant is the tenant a batch group writes to: a Corpus's tenant
+// and, for a sharded generation, one of its sub-tenants.
+type embeddingTenant struct {
+	corpusID string
+	shard    int
+}
+
 type embeddingGroup struct {
 	ctx       context.Context
 	order     []string
@@ -582,7 +636,8 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 		}
 	}
 	var groups []*embeddingGroup
-	byCorpus := map[string]*embeddingGroup{}
+	byCorpus := map[embeddingTenant]*embeddingGroup{}
+	shardCount := generationShardCount(g)
 	var alone []int
 	for i, data := range docs {
 		if len(data) == 0 {
@@ -601,15 +656,30 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 				continue
 			}
 		}
-		group := byCorpus[corpusID]
+		tenant := embeddingTenant{corpusID: corpusID}
+		if shardCount > 1 {
+			version := data[0].Artifact.VersionID
+			if slices.ContainsFunc(data, func(d content.EmbeddingData) bool { return d.Artifact.VersionID != version }) {
+				// Its Versions may live in several sub-tenants; the
+				// single-document path splits them.
+				alone = append(alone, i)
+				continue
+			}
+			if version == "" {
+				errs[i] = errors.New("sharded projection write without a version")
+				continue
+			}
+			tenant.shard = versionShard(version, shardCount)
+		}
+		group := byCorpus[tenant]
 		if group == nil {
-			tctx, err := tenantContext(ctx, g.Collection, org, corpusID, g.ID)
+			tctx, err := shardContext(ctx, g.Collection, org, corpusID, g.ID, shardCount, tenant.shard)
 			if err != nil {
 				errs[i] = err
 				continue
 			}
 			group = &embeddingGroup{ctx: tctx, bySegment: map[string][]encodedEmbedding{}, owner: map[string]int{}}
-			byCorpus[corpusID] = group
+			byCorpus[tenant] = group
 			groups = append(groups, group)
 		}
 		if slices.ContainsFunc(order, func(id string) bool { _, ok := group.owner[id]; return ok }) {
@@ -624,9 +694,30 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 		}
 		group.order = append(group.order, order...)
 	}
-	for _, group := range groups {
-		if err := s.publishEmbeddingChunks(ctx, g, org, group, progress); err != nil {
-			return fail(err)
+	if shardCount > 1 && len(groups) > 1 {
+		// Sub-tenant groups write in parallel. Their documents are
+		// disjoint, so each settles only its own progress entries; only a
+		// cancelled ctx fails a group, and so the rest.
+		groupErrs := make([]error, len(groups))
+		var writers errgroup.Group
+		writers.SetLimit(min(len(groups), bulkWriteConcurrency))
+		for i, group := range groups {
+			writers.Go(func() error {
+				groupErrs[i] = s.publishEmbeddingChunks(ctx, g, org, group, progress)
+				return nil
+			})
+		}
+		_ = writers.Wait()
+		for _, err := range groupErrs {
+			if err != nil {
+				return fail(err)
+			}
+		}
+	} else {
+		for _, group := range groups {
+			if err := s.publishEmbeddingChunks(ctx, g, org, group, progress); err != nil {
+				return fail(err)
+			}
 		}
 	}
 	for _, i := range alone {

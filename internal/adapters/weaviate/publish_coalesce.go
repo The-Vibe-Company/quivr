@@ -225,6 +225,15 @@ func sharedFailure(err error) bool {
 // PublishDocuments call covers.
 type publishKey struct {
 	org, corpusID, generation, collection string
+	// shard is the Version's sub-tenant of a sharded generation, so a
+	// window fills and fails per sub-tenant; 0 otherwise.
+	shard int
+}
+
+// coalesceShard is the sub-tenant a window of a sharded generation writes:
+// the Version's, or 0 for an unsharded generation.
+func coalesceShard(g content.Generation, versionID string) int {
+	return versionShard(versionID, generationShardCount(g))
 }
 
 // publishRequest is one Publish call waiting in a window.

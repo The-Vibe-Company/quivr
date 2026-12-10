@@ -399,6 +399,9 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 // searchRowFields is searchRows with extra short filter properties (object
 // kind, modality) that do not imply a passage text read.
 func (s *Store) searchRowFields(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, extra, display []string) ([]itemRow, error) {
+	if fan := shardFanoutFrom(ctx); fan != nil {
+		return s.searchShardRows(ctx, fan, collection, branch, where, order, limit, item, text, extra, display)
+	}
 	text = text || len(display) > 0
 	responseLimit := 2 << 20
 	if text {

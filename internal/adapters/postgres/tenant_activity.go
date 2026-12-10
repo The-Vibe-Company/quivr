@@ -70,7 +70,7 @@ func (s Store) ReconcileTenantActivity(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	projectErr := s.Projection.SetGenerationActive(ctx, collection, org, corpusID, generation, !archived)
+	projectErr := s.Projection.SetGenerationActive(withProjectionTx(ctx, s.Pool, tx), collection, org, corpusID, generation, !archived)
 	checkpoint, cancel := lifecycle.CleanupContext(ctx, 2*time.Second)
 	defer cancel()
 	statement := `DELETE FROM projection_tenant_activity WHERE organization=$1 AND corpus_id=$2`

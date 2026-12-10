@@ -472,6 +472,9 @@ func classifyGRPCError(ctx, rpcCtx context.Context, err error) (classified error
 var errGroupByUnavailable = errors.New("projection version grouping unavailable")
 
 func (s *Store) grpcSearch(ctx context.Context, request *pb.SearchRequest, operation string, responseLimit int, callerDeadline bool) (results []*pb.SearchResult, err error) {
+	if shardFanoutFrom(ctx) != nil {
+		return nil, errUnshardedRead
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, fmt.Errorf("projection query aborted: %w", ctxErr)
 	}

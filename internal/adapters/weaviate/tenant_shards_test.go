@@ -182,27 +182,6 @@ func TestTenantShard500mRecordShardIndexIsUniform(t *testing.T) {
 	}
 }
 
-func TestTenantShard500mPerShardLimit(t *testing.T) {
-	for _, tc := range []struct{ global, shards, want int }{
-		{0, 32, 0},
-		{-5, 32, 0},
-		{100, 0, 100},
-		{100, 1, 100},
-		{10, 32, 10},     // floor of 16 capped by the global limit
-		{100, 32, 16},    // ceil(100/32)*3 = 12 -> floor 16
-		{100, 2, 100},    // 150 capped at 100
-		{1000, 32, 96},   // ceil(1000/32)=32 -> 96
-		{1000, 64, 48},   // ceil(1000/64)=16 -> 48
-		{1000, 3, 1000},  // 1002 capped
-		{10000, 64, 471}, // ceil(10000/64)=157 -> 471
-		{int(^uint(0) >> 1), 2, int(^uint(0) >> 1)},
-	} {
-		if got := perShardLimit(tc.global, tc.shards); got != tc.want {
-			t.Fatalf("perShardLimit(%d, %d) = %d, want %d", tc.global, tc.shards, got, tc.want)
-		}
-	}
-}
-
 func TestTenantShard500mConcurrentCallersAgree(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan string, 16)

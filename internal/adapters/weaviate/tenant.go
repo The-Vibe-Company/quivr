@@ -11,6 +11,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 const InitialCollection = "QuivrTextV5"
@@ -158,21 +164,273 @@ func allShardTenantNames(org, corpusID, generationID string, shardCount int) []s
 	return names
 }
 
-// perShardLimit is the candidate count requested from each sub-tenant before
-// a global merge: three times an even share, at least 16, never more than the
-// global limit.
-func perShardLimit(globalLimit, shardCount int) int {
-	if globalLimit <= 0 {
-		return 0
+// generationShardCount is the virtual sub-tenant count of a generation: what
+// it records for a tenant-backed collection, 1 for shared collections, which
+// never split. Every generation built before shard counts returns 1.
+func generationShardCount(g content.Generation) int {
+	if g.Collection != InitialCollection {
+		return 1
 	}
-	if shardCount <= 1 {
-		return globalLimit
+	return g.ShardCount()
+}
+
+// versionShard places a Version, with its item anchor, passages and vectors,
+// in one sub-tenant. Version is the grouping key of item search, so a group
+// never spans sub-tenants, and every write path carries the Version id.
+func versionShard(versionID string, shardCount int) int {
+	return recordShardIndex(versionID, shardCount)
+}
+
+// shardContext routes ctx to sub-tenant shard of a generation with
+// shardCount sub-tenants; with at most one it is exactly tenantContext.
+func shardContext(ctx context.Context, collection, org, corpusID, generationID string, shardCount, shard int) (context.Context, error) {
+	if shardCount <= 1 || collection != InitialCollection {
+		return tenantContext(ctx, collection, org, corpusID, generationID)
 	}
-	share := globalLimit/shardCount + min(globalLimit%shardCount, 1)
-	if share > globalLimit/3 {
-		return globalLimit
+	if org == "" || corpusID == "" || generationID == "" {
+		return nil, errors.New("incomplete projection tenant route")
 	}
-	return min(max(16, share*3), globalLimit)
+	if shard < 0 || shard >= shardCount {
+		return nil, fmt.Errorf("projection shard %d outside [0, %d)", shard, shardCount)
+	}
+	return context.WithValue(ctx, tenantKey{}, shardTenantName(org, corpusID, generationID, shardCount, shard)), nil
+}
+
+// versionContext routes ctx to the sub-tenant holding one Version.
+func versionContext(ctx context.Context, g content.Generation, org, corpusID, versionID string) (context.Context, error) {
+	n := generationShardCount(g)
+	if n <= 1 {
+		return tenantContext(ctx, g.Collection, org, corpusID, g.ID)
+	}
+	if versionID == "" {
+		return nil, errors.New("sharded projection write without a version")
+	}
+	return shardContext(ctx, g.Collection, org, corpusID, g.ID, n, versionShard(versionID, n))
+}
+
+// partitionByShard splits items into shardCount groups by the Version each
+// belongs to, keeping input order within a group.
+func partitionByShard[T any](items []T, shardCount int, versionOf func(T) string) [][]T {
+	groups := make([][]T, shardCount)
+	for _, item := range items {
+		i := versionShard(versionOf(item), shardCount)
+		groups[i] = append(groups[i], item)
+	}
+	return groups
+}
+
+// forEachRouteShard runs fn with ctx routed to each tenant of a route's
+// generation. An unsharded route runs fn once, inline. Sub-tenants run at
+// most maxTenantSearches at a time; the first error in shard order wins,
+// and the first error cancels the others.
+func forEachRouteShard(ctx context.Context, org string, route retrieval.Route, fn func(context.Context) error) error {
+	g := route.Generation
+	n := generationShardCount(g)
+	if n <= 1 {
+		tctx, err := tenantContext(ctx, g.Collection, org, route.CorpusID, g.ID)
+		if err != nil {
+			return err
+		}
+		return fn(tctx)
+	}
+	errs := make([]error, n)
+	group, gctx := errgroup.WithContext(ctx)
+	group.SetLimit(maxTenantSearches)
+	for shard := range n {
+		if gctx.Err() != nil {
+			break
+		}
+		goRecover(gctx, group, "route_shard", func() error {
+			sctx, err := shardContext(gctx, g.Collection, org, route.CorpusID, g.ID, n, shard)
+			if err == nil {
+				err = fn(sctx)
+			}
+			errs[shard] = err
+			return err
+		})
+	}
+	waitErr := group.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+	return waitErr
+}
+
+// shardFanout marks a context whose reads span every sub-tenant of one
+// sharded generation. Search ranks such a generation once, as one tenant:
+// searchRowFields sends each read to the sub-tenants and merges the rows, so
+// every window, refill and fusion sees the rows one tenant would return.
+type shardFanout struct {
+	org, corpusID, generationID string
+	count                       int
+}
+
+type shardFanoutKey struct{}
+
+// withShardFanout routes ctx to all sub-tenants of a sharded generation. The
+// tenant it carries is the generation's legacy tenant, which never holds a
+// sharded generation's objects: queries keep their tenant form (no route
+// filters), and a read that bypassed the fan-out could not see data.
+func withShardFanout(ctx context.Context, g content.Generation, org, corpusID string) (context.Context, error) {
+	n := generationShardCount(g)
+	tctx, err := tenantContext(ctx, g.Collection, org, corpusID, g.ID)
+	if err != nil || n <= 1 {
+		return tctx, err
+	}
+	return context.WithValue(tctx, shardFanoutKey{}, &shardFanout{org: org, corpusID: corpusID, generationID: g.ID, count: n}), nil
+}
+
+func shardFanoutFrom(ctx context.Context) *shardFanout {
+	fan, _ := ctx.Value(shardFanoutKey{}).(*shardFanout)
+	return fan
+}
+
+// errUnshardedRead reports a read that would have reached one tenant of a
+// sharded generation; it guards against a path missing the fan-out.
+var errUnshardedRead = errors.New("projection read bypassed sub-tenant fan-out")
+
+// context routes ctx to one sub-tenant, without the fan-out.
+func (f *shardFanout) context(ctx context.Context, shard int) context.Context {
+	sctx := context.WithValue(ctx, shardFanoutKey{}, (*shardFanout)(nil))
+	sctx, _ = shardContext(sctx, InitialCollection, f.org, f.corpusID, f.generationID, f.count, shard)
+	return sctx
+}
+
+// shards lists the sub-tenants a read with where can match, in shard order:
+// a Version lives in one sub-tenant, so a conjunct pinning Versions limits
+// the read to theirs; otherwise every sub-tenant.
+func (f *shardFanout) shards(where filter) []int {
+	var out []int
+	if versions, ok := pinnedVersions(where); ok {
+		seen := make([]bool, f.count)
+		for _, v := range versions {
+			seen[versionShard(v, f.count)] = true
+		}
+		for i, hit := range seen {
+			if hit {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	out = make([]int, f.count)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+// pinnedVersions returns the Versions of the first versionId EQUAL or
+// CONTAINS_ANY conjunct of where. Only conjunctions are searched: a pin under
+// OR or NOT does not bound the rows.
+func pinnedVersions(where filter) ([]string, bool) {
+	switch where.operator {
+	case pb.Filters_OPERATOR_AND:
+		for _, child := range where.children {
+			if versions, ok := pinnedVersions(child); ok {
+				return versions, true
+			}
+		}
+	case pb.Filters_OPERATOR_EQUAL:
+		if v, ok := where.value.(string); ok && where.field == "versionId" {
+			return []string{v}, true
+		}
+	case pb.Filters_OPERATOR_CONTAINS_ANY:
+		if vs, ok := where.value.([]string); ok && where.field == "versionId" {
+			return vs, true
+		}
+	}
+	return nil, false
+}
+
+type shardSlotsKey struct{}
+
+// withShardSlots gives a search one budget of maxTenantSearches sub-tenant
+// reads in flight, shared by its routes, legs and concurrent reads. Only
+// leaf reads take a slot, so nested fan-outs cannot deadlock.
+func withShardSlots(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(shardSlotsKey{}).(*semaphore.Weighted); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, shardSlotsKey{}, semaphore.NewWeighted(maxTenantSearches))
+}
+
+// acquireShardSlot takes a slot of the search's sub-tenant budget, if it has
+// one, and returns its release.
+func acquireShardSlot(ctx context.Context) (func(), error) {
+	slots, _ := ctx.Value(shardSlotsKey{}).(*semaphore.Weighted)
+	if slots == nil {
+		return func() {}, nil
+	}
+	if err := slots.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { slots.Release(1) }, nil
+}
+
+// generationShardMemoCap bounds the remembered shard counts. A count never
+// changes for a generation, so a full memo is simply cleared.
+const generationShardMemoCap = 4096
+
+type generationShardMemo struct {
+	mu     sync.RWMutex
+	counts map[string]int
+}
+
+func (m *generationShardMemo) get(generationID string) (int, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n, ok := m.counts[generationID]
+	return n, ok
+}
+
+func (m *generationShardMemo) put(generationID string, n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.counts == nil || len(m.counts) >= generationShardMemoCap {
+		m.counts = make(map[string]int, 64)
+	}
+	m.counts[generationID] = n
+}
+
+// shardsByID resolves the sub-tenant count of a generation named only by id,
+// as lifecycle calls name it, and remembers it: a committed generation keeps
+// its count for life. Without a resolver every generation is one tenant, as
+// before shard counts.
+func (s *Store) shardsByID(ctx context.Context, collection, generationID string) (int, error) {
+	if collection != InitialCollection || s.GenerationShards == nil {
+		return 1, nil
+	}
+	if n, ok := s.shardMemo.get(generationID); ok {
+		return n, nil
+	}
+	n, err := s.resolveShards(ctx, collection, generationID)
+	if err == nil {
+		s.shardMemo.put(generationID, n)
+	}
+	return n, err
+}
+
+// resolveShards asks the resolver without the memo. Provisioning uses it: it
+// can read a generation its caller has not committed yet, which a rolled
+// back and retried creation may record differently.
+func (s *Store) resolveShards(ctx context.Context, collection, generationID string) (int, error) {
+	if collection != InitialCollection || s.GenerationShards == nil {
+		return 1, nil
+	}
+	n, err := s.GenerationShards(ctx, generationID)
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 || n > content.MaxShardCount {
+		return 0, fmt.Errorf("generation shard count %d outside [0, %d]", n, content.MaxShardCount)
+	}
+	return max(n, 1), nil
 }
 
 type tenantKey struct{}
@@ -219,25 +477,48 @@ func tenantsPath(collection string) string {
 	return "/v1/schema/" + collection + "/tenants"
 }
 
+// generationTenants lists the tenants of a generation named by id: its one
+// tenant, or every sub-tenant in shard order.
+func (s *Store) generationTenants(ctx context.Context, collection, org, corpusID, generationID string, resolve func(context.Context, string, string) (int, error)) ([]string, error) {
+	if _, err := tenantContext(ctx, collection, org, corpusID, generationID); err != nil {
+		return nil, err
+	}
+	n, err := resolve(ctx, collection, generationID)
+	if err != nil {
+		return nil, err
+	}
+	return allShardTenantNames(org, corpusID, generationID, n), nil
+}
+
+func tenantSpecs(names []string, state string) []tenantSpec {
+	specs := make([]tenantSpec, len(names))
+	for i, name := range names {
+		specs[i] = tenantSpec{Name: name, ActivityStatus: state}
+	}
+	return specs
+}
+
 // EnsureGeneration explicitly provisions the shard before its route can serve.
+// A sharded generation provisions all its sub-tenants in one request.
 func (s *Store) EnsureGeneration(ctx context.Context, collection, org, corpusID, generationID string) error {
 	if collection != InitialCollection {
 		return nil
 	}
-	ctx, err := tenantContext(ctx, collection, org, corpusID, generationID)
+	names, err := s.generationTenants(ctx, collection, org, corpusID, generationID, s.resolveShards)
 	if err != nil {
 		return err
 	}
-	_, err = s.call(ctx, "POST", tenantsPath(collection), []tenantSpec{{Name: tenantFrom(ctx), ActivityStatus: "ACTIVE"}}, nil)
+	_, err = s.call(ctx, "POST", tenantsPath(collection), tenantSpecs(names, "ACTIVE"), nil)
 	return err
 }
 
-// SetGenerationActive changes the temperature of a routed generation.
+// SetGenerationActive changes the temperature of a routed generation, all of
+// its sub-tenants together.
 func (s *Store) SetGenerationActive(ctx context.Context, collection, org, corpusID, generationID string, active bool) error {
 	if collection != InitialCollection {
 		return nil
 	}
-	ctx, err := tenantContext(ctx, collection, org, corpusID, generationID)
+	names, err := s.generationTenants(ctx, collection, org, corpusID, generationID, s.shardsByID)
 	if err != nil {
 		return err
 	}
@@ -245,7 +526,7 @@ func (s *Store) SetGenerationActive(ctx context.Context, collection, org, corpus
 	if active {
 		state = "ACTIVE"
 	}
-	status, err := s.call(ctx, "PUT", tenantsPath(collection), []tenantSpec{{Name: tenantFrom(ctx), ActivityStatus: state}}, nil)
+	status, err := s.call(ctx, "PUT", tenantsPath(collection), tenantSpecs(names, state), nil)
 	if err != nil && status != 0 {
 		return fmt.Errorf("tenant activity update HTTP %d: %w", status, err)
 	}

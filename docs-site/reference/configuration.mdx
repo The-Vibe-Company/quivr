@@ -45,7 +45,7 @@ Required fields can come from a secret binding where listed above. Existing inli
 | `weaviate_url` | yes | The Weaviate search index, such as `http://weaviate:8080` |
 | `weaviate_grpc_address` | no | Weaviate gRPC host and port, such as `weaviate:50051`. `WEAVIATE_GRPC_ADDRESS` overrides this field. When set, batch writes, searches and filtered projection reads use gRPC. Schema, readiness, point reads and purge deletes use HTTP. With no address, all requests use HTTP. gRPC follows the TLS mode of `weaviate_url` and shares its `tls.weaviate` settings and API key. |
 | `weaviate_api_key` | no | Secret sent as `Authorization: Bearer <key>` on every index request. Omitted or empty keeps anonymous access. Use HTTPS for an external index. |
-| `vector_index` | no | How the search index compresses each vector space. Default 8-bit compression. See [Search index compression](#search-index-compression). |
+| `vector_index` | no | How the search index compresses each vector space, and how many sub-tenants a Corpus generation is split into. Default 8-bit compression and one tenant. See [Search index compression](#search-index-compression). |
 | `storage_backend` | no | Engine-owned object storage backend. Defaults to `s3`. Set `azureblob` for Azure Blob Storage. |
 | `s3` | for S3 | S3-compatible store settings. See [Object storage](#object-storage). |
 | `azure_blob` | for Azure Blob | Azure account endpoint and container. See [Azure Blob Storage](#azure-blob-storage). |
@@ -436,6 +436,19 @@ Set `ef` to `-1` for dynamic search or to a fixed value from 1 to 4096. With dyn
 Rescore and HNSW query settings update existing indexes in place. Use the same configuration for migrate, API, and workers. Drain processes using the old version or settings, run `quivr migrate`, and start the replacements. Migration updates the built-in legacy vector. The first vector search or vector write from a replacement process updates the generation's named vectors without changing their names or rebuilding data.
 
 `max_connections` (4 to 256), `ef_construction` (4 to 4096), `flat_search_cutoff` (up to 100,000,000, default 40,000) and `vector_cache_max_objects` shape the graph when it is created; zero or omitted keeps Weaviate's default. Lower `max_connections` trades recall for graph memory on very large spaces. New RQ-4 graphs are centered, and so are new RQ-1 graphs on Weaviate 1.41 or later. Like quantization, these settings apply to new Corpora and rebuilds; existing graphs and their named vectors are unchanged.
+
+`shard_count` splits each Corpus generation built after the change into that many virtual sub-tenants, so one Corpus can grow past the size a single Weaviate tenant handles well. Use it for Corpora of hundreds of millions of vectors. It accepts 0 to 64, and 0 (the default) or 1 keeps one tenant. Each Record Version, with all its passages and vectors, lives in one sub-tenant chosen from its id. A search ranks the generation once, as if it were one tenant. Each index read goes to every sub-tenant in parallel, each returns its own best matches, and the matches are merged before any ranking step uses them. So vector results are exact, and hybrid search fuses its keyword and vector results once, over all sub-tenants. Keyword scores use each sub-tenant's term statistics, which stay close when Versions are spread evenly. Matches with exactly equal scores are ordered by id, so a tie at the last place of a result window can select a different match than a single tenant would. `shard_count` applies to the whole deployment; setting it under `vector_index.spaces` prevents startup.
+
+```json
+{
+  "vector_index": {
+    "quantization": "rq-8",
+    "shard_count": 8
+  }
+}
+```
+
+A generation keeps the shard count it was built with. Like quantization, a change applies to new Corpora and rebuilds, while existing Corpora keep serving from their current tenants. To split an existing Corpus, rebuild it as described below.
 
 Changing quantization applies to new Corpora. Existing Corpora keep their index format and its rescore limit until rebuilt. Start the rebuild with `POST /v0/corpora/{corpus_id}/rebuilds` and a body containing a new `idempotency_key`, using a key with `projections:rebuild`. Follow the returned Operation with `GET /v0/operations/{operation_id}`, using `operations:read`. The Corpus keeps serving its previous generation until the rebuild activates.
 

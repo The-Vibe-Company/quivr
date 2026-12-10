@@ -308,6 +308,21 @@ func (g Generation) Serves(space string) bool {
 	return space == g.SpaceID
 }
 
+// ShardCount is the number of virtual sub-tenants the generation was built
+// with: the largest shard_count its spaces record, 1 when none does. Every
+// space a generation is built with records the same deployment-wide count,
+// and entries added later inherit it (or record no index), so the count
+// cannot change after the generation's first write.
+func (g Generation) ShardCount() int {
+	n := 1
+	for _, sp := range g.Spaces {
+		if sp.Index != nil && sp.Index.ShardCount > n {
+			n = sp.Index.ShardCount
+		}
+	}
+	return min(n, MaxShardCount)
+}
+
 // PluginOfRecipe is the producer plugin id of a plugin segmentation recipe.
 func PluginOfRecipe(recipe string) string {
 	if !strings.HasPrefix(recipe, "plugin:") {
