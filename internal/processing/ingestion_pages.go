@@ -1,10 +1,12 @@
 package processing
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
@@ -27,15 +29,27 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 	if err != nil {
 		return nil, false, err
 	}
+	// A batch prefetch may have confirmed that this fresh Version has no page
+	// 0 under any input. The hint is one-shot, so a retry under the same
+	// context reads the store again. Page 0 read for the whole-item decision is
+	// reused by the page loop below instead of being read twice.
+	var page0 content.IngestionPage
+	page0Known, page0Found := false, false
+	if content.ConsumePrefetchedNoFreshIngestionPage(ctx, org, v.ID, d.descriptor.Recipe) {
+		page0Known = true
+	}
 	// Keep consecutive Parts together for the owner's normal packing recipe.
 	// A single text Part retains its existing paged segmentation. Size limits
 	// partition work only: oversized items and size refusals still page in full.
 	if d.wholeImageItem(v) || wholeItemFits(v, false) {
-		_, committed, err := store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, 0)
-		if err != nil {
-			return nil, false, err
+		if !page0Known {
+			page0, page0Found, err = store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, 0)
+			if err != nil {
+				return nil, false, err
+			}
+			page0Known = true
 		}
-		if !committed {
+		if !page0Found {
 			segments, err := d.Plugin.SegmentAndEmbed(ctx, org, corpusID, v, spaces)
 			if err == nil {
 				return segments, false, nil
@@ -56,10 +70,17 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 			return nil, false, content.Refused("ingestion continuation did not advance")
 		}
 		seen[string(cursor)] = true
-		page, found, err := store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, number)
-		if err != nil {
-			return nil, false, err
+		var page content.IngestionPage
+		var found bool
+		if number == 0 && page0Known {
+			page, found = page0, page0Found
+		} else {
+			page, found, err = store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, number)
+			if err != nil {
+				return nil, false, err
+			}
 		}
+		var segments []PluginSegment
 		if !found {
 			result, err := plugin.SegmentAndEmbedPage(ctx, org, corpusID, v, spaces, cursor)
 			if err != nil {
@@ -76,10 +97,16 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 			if err != nil {
 				return nil, false, err
 			}
+			// The committed page is exactly what was just encoded: decoding it
+			// again would only rebuild result.Segments, vectors included.
+			if bytes.Equal(page.Segments, encoded) && decodedAsEncoded(result.Segments) {
+				segments = result.Segments
+			}
 		}
-		var segments []PluginSegment
-		if err = json.Unmarshal(page.Segments, &segments); err != nil {
-			return nil, false, content.ErrArtifactCorrupt
+		if segments == nil {
+			if err = json.Unmarshal(page.Segments, &segments); err != nil {
+				return nil, false, content.ErrArtifactCorrupt
+			}
 		}
 		out = append(out, segments...)
 		cursor = page.Next
@@ -88,6 +115,85 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 		}
 	}
 	return out, true, nil
+}
+
+// decodedAsEncoded reports whether json.Unmarshal(json.Marshal(segments))
+// would equal segments, after normalizing Provenance in place to the bytes
+// that decoding would yield. Encoding writes nil raw JSON as null, compacts
+// it, and escapes HTML and some non-ASCII characters; it also replaces invalid
+// UTF-8 in strings. So any string that is not valid UTF-8, or raw JSON that
+// is not plain compactable ASCII, makes the caller decode instead. Every
+// other field (ints, float32/float64, nil and empty slices and maps,
+// pointers) round-trips exactly through encoding/json.
+func decodedAsEncoded(segments []PluginSegment) bool {
+	for i := range segments {
+		s := &segments[i]
+		if !utf8.ValidString(s.PartKey) || !utf8.ValidString(s.LexicalText) || !utf8.ValidString(s.SourceSeparator) || !utf8.ValidString(s.Modality) {
+			return false
+		}
+		for _, r := range s.SourceRanges {
+			if !utf8.ValidString(r.PartKey) {
+				return false
+			}
+		}
+		if s.Region != nil && (!utf8.ValidString(s.Region.CoordinateSystem) || !utf8.ValidString(s.Region.Label)) {
+			return false
+		}
+		if s.Temporal != nil && (!utf8.ValidString(s.Temporal.Unit) || !utf8.ValidString(s.Temporal.DerivativeVariant)) {
+			return false
+		}
+		for space := range s.Vectors {
+			if !utf8.ValidString(space) {
+				return false
+			}
+		}
+		// On a later false return the caller decodes and discards segments,
+		// so normalizing in place first is harmless.
+		provenance, ok := encodedRawJSON(s.Provenance)
+		if !ok {
+			return false
+		}
+		s.Provenance = provenance
+	}
+	return true
+}
+
+// encodedRawJSON returns the bytes encoding/json writes for raw, a value that
+// json.Marshal already accepted, when they are plain ASCII JSON with no
+// escapes or HTML characters: raw with insignificant whitespace removed, or
+// null when raw is empty. It does not call the encoder, whose pooled buffer
+// would otherwise be shrunk by many small calls between page encodings.
+func encodedRawJSON(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 {
+		return json.RawMessage("null"), true
+	}
+	inString, spaces := false, 0
+	for _, c := range raw {
+		switch {
+		case c >= utf8.RuneSelf || c < 0x20 && (inString || c != '\t' && c != '\n' && c != '\r'), c == '\\', c == '<', c == '>', c == '&':
+			return nil, false
+		case c == '"':
+			inString = !inString
+		case !inString && (c == ' ' || c == '\t' || c == '\n' || c == '\r'):
+			spaces++
+		}
+	}
+	if inString {
+		return nil, false
+	}
+	if spaces == 0 {
+		return raw, true
+	}
+	out := make(json.RawMessage, 0, len(raw)-spaces)
+	for _, c := range raw {
+		if c == '"' {
+			inString = !inString
+		}
+		if inString || c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			out = append(out, c)
+		}
+	}
+	return out, true
 }
 
 // wholeItemRefused reports a terminal refusal of a whole-item call that
