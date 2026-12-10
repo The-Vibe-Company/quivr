@@ -71,6 +71,12 @@ const ingestionDispatchBatch = 8
 const ingestionStartConcurrency = 8
 const operationDispatchBatch = 32
 
+// backgroundStartConcurrency bounds in-flight starts on the connector,
+// evaluation and serving-projection lanes. Each of their intents owns a stable
+// workflow ID and settles independently, so a claim's starts need no order;
+// one slow Temporal RPC no longer serializes up to 32 starts behind it.
+const backgroundStartConcurrency = 8
+
 // One dispatcher runs independent source lanes. A stalled connector start
 // cannot hold receipts or operations behind its deadline; all lanes share the
 // same bounded batch/start protocol.
@@ -90,12 +96,12 @@ func (r *Runtime) dispatch(ctx context.Context) {
 			poll(200*time.Millisecond, r.operationIntents(), 1)
 		}
 		if r.Connectors != nil {
-			poll(500*time.Millisecond, r.connectorIntents(q), 1)
+			poll(500*time.Millisecond, r.connectorIntents(q), backgroundStartConcurrency)
 		}
 		if r.Evaluation != nil {
-			poll(time.Second, r.ingestionEvaluationIntents(q), 1)
+			poll(time.Second, r.ingestionEvaluationIntents(q), backgroundStartConcurrency)
 			if r.Evaluation.Serving != nil {
-				poll(200*time.Millisecond, r.servingProjectionIntents(q), 1)
+				poll(200*time.Millisecond, r.servingProjectionIntents(q), backgroundStartConcurrency)
 			}
 		}
 	}
