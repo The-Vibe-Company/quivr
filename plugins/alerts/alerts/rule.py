@@ -33,19 +33,32 @@ CLASSIFIER_CHECKS = ("jev", "classifier")
 _http_classifier_lock = Lock()
 _http_classifier_config: dict[str, str] = {}
 _http_classifier: HTTPClassifier | None = None
+# Environment variables Jev.from_environment reads.
+JEV_ENVIRONMENT = ("TYPESAFE_API_KEY", "TYPESAFE_API_URL")
+# The Jev client is reused across requests until its environment changes: it is
+# stateless between calls (its connections live in the shared System One pool,
+# closed at exit) and safe to share between threads.
+_jev_config: dict[str, str] | None = None
+_jev: Jev | None = None
 
 
 def default_classifier() -> described.Classifier | None:
     """The open /v1/classify backend when ALERTS_CLASSIFY_URL is set, else Jev when TYPESAFE_API_KEY is set, else None."""
-    global _http_classifier_config, _http_classifier
+    global _http_classifier_config, _http_classifier, _jev_config, _jev
     with _http_classifier_lock:
-        config = {name: value for name, value in os.environ.copy().items()
+        environment = os.environ.copy()
+        config = {name: value for name, value in environment.items()
                   if name.startswith("ALERTS_CLASSIFY_") or name in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
         if config != _http_classifier_config:
             _http_classifier = HTTPClassifier.from_environment(config)
             _http_classifier_config = config
-        judge = _http_classifier
-    return judge or Jev.from_environment()
+        if _http_classifier is not None:
+            return _http_classifier
+        jev_config = {name: environment[name] for name in JEV_ENVIRONMENT if name in environment}
+        if jev_config != _jev_config:
+            _jev = Jev.from_environment(jev_config)
+            _jev_config = jev_config
+        return _jev
 
 
 # The classifier of described alerts. Another classifier (described.Classifier) can be installed here.
@@ -57,7 +70,7 @@ def decide_keywords(article: Article, evaluation: Evaluation, outcome: Outcome |
         outcome = evaluate_tree(evaluation.expression["match"], article)
     if not outcome.satisfied:
         return no_match(evaluation)
-    keys = evidence.part_keys(outcome, [key for key, _ in article.parts])
+    keys = evidence.part_keys(outcome, article.keys)
     details = evidence.details(outcome)
     if evaluation.expression["kind"] != "keywords":
         details.update(kind=evaluation.expression["kind"], meaning_check=evaluation.expression.get("meaning_check", "jev"),
@@ -76,7 +89,7 @@ def with_keywords(decision: Decision, article: Article, evaluation: Evaluation, 
     if evaluation.expression["kind"] == "keywords_and_meaning" and outcome is not None:
         details["keywords"] = evidence.details(outcome)
         explanation = (explanation + " " + evidence.explanation(outcome))[:evidence.MAX_EXPLANATION]
-        supported = set(keys) | set(evidence.part_keys(outcome, [key for key, _ in article.parts]))
+        supported = set(keys) | set(evidence.part_keys(outcome, article.keys))
         keys = [part["key"] for part in article.record["parts"] if part["key"] in supported][:evidence.MAX_PART_KEYS]
     return match(evaluation, explanation, part_keys=keys or None, details=details)
 
