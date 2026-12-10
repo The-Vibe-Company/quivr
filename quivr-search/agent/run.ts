@@ -25,7 +25,7 @@ import { connectMcp, type McpGateway } from "./mcp.ts";
 import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
 import { modelFor } from "./provider.ts";
 import type { ParsedRequest } from "./request.ts";
-import { buildTools } from "./tools.ts";
+import { buildTools, searchQuestion } from "./tools.ts";
 import { MAX_SCOPE_REFUSALS, Turn, type Chunk } from "./turn.ts";
 import { reachableCorpora, verifyCurrent, verifyPassages, type Lookup } from "./verify.ts";
 
@@ -207,11 +207,14 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
 
         // 1. Research.
         const tools = buildTools(turn);
+        // The user's own words are searched first, over the whole scope, before any model-written query. A
+        // follow-up is not: it leans on the conversation before it, which only the model reads.
+        const initial = config.initialSearch && request.history.filter((m) => m.role === "user").length === 1 ? await searchQuestion(turn, question) : [];
         let failure: unknown;
         const research = streamText({
           model,
-          system: researchSystem({ mode: request.mode, nonce, today, corpora: scope, modalities: request.modalities }),
-          messages: conversation,
+          system: researchSystem({ mode: request.mode, nonce, today, corpora: scope, modalities: request.modalities, initial: initial.length > 0 }),
+          messages: [...conversation, ...initial],
           tools,
           stopWhen: stepCountIs(turn.budget.steps),
           providerOptions,

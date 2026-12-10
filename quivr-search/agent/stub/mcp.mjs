@@ -55,6 +55,11 @@ export const RECORDS = {
     blobs: [{ key: "source", media_type: "audio/wav" }], parents: { transcript: "source" }, partModality: { transcript: "audio" },
     versions: [{ id: "ver_mixed_1", parts: { body: "Dossier mixte : le texte écrit du dossier.", transcript: "Speaker 1: Extrait audio du dossier mixte, confidentiel." } }],
   },
+  rec_harbour: {
+    // The only document in English: a `language` filter on the engine's `fr` documents leaves it out.
+    corpus: "crp_a", source: "harbour-news", title: "Harbour footbridge", modality: "text", language: "en",
+    published_at: "2025-03-05T08:00:00Z", versions: [{ id: "ver_harbour_1", parts: { body: "The harbour footbridge opened to walkers on 3 March 2025, after two years of works." } }],
+  },
   rec_private: {
     corpus: "crp_private", source: "interne", title: "Note interne", modality: "text", published_at: "2025-01-01T00:00:00Z",
     versions: [{ id: "ver_private_1", parts: { body: "Le pont à haubans: note interne hors périmètre." } }],
@@ -91,7 +96,7 @@ const hitOf = (id, r, version, partKey, p, rank) => ({
   title: r.title, modality: r.partModality?.[partKey] ?? r.modality,
   availability: { state: "retrieval_ready" },
   common_metadata: {
-    language: "fr", ...(r.published_at ? { published_at: r.published_at } : {}),
+    language: r.language ?? "fr", ...(r.published_at ? { published_at: r.published_at } : {}),
     // Descriptions of pictures must never reach a model.
     ...(r.modality === "image" ? { caption: r.versions[0].parts.caption } : {}),
   },
@@ -114,6 +119,9 @@ function search(args, allowed, leakImages = false, omitSource = false) {
     // A date filter keeps the Records published inside it.
     const range = metadata.find((m) => m.field === "metadata.published_at");
     if (range && r.published_at && ((range.gte && r.published_at < range.gte) || (range.lte && r.published_at > range.lte))) continue;
+    // A language filter keeps the Records written in one of the languages it lists.
+    const wanted = metadata.find((m) => m.field === "metadata.language");
+    if (wanted && !wanted.any_of.includes(r.language ?? "fr")) continue;
     const version = current(r);
     for (const [partKey, text] of Object.entries(version.parts)) {
       if (modalities && !modalities.includes(r.partModality?.[partKey] ?? r.modality) && !leakImages) continue;

@@ -74,6 +74,8 @@ export async function startAgent(t, options = {}) {
       AZURE_FOUNDRY_MODELS: "model-a,model-b",
       QUIVR_MCP_URL: `http://127.0.0.1:${mcpPort}/mcp`,
       QUIVR_MCP_READ_API_KEY: STUB_KEY,
+      // Scripts here count the model's own calls; the initial search of the question is owned by agent-initial-search.test.mjs.
+      DEMO_AGENT_INITIAL_SEARCH: "false",
       ...options.env,
     },
     lookup: options.lookup ?? (async (items) => lookupStub(items)),
