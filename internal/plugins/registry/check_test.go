@@ -2,6 +2,7 @@ package registry_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -80,7 +81,29 @@ func TestRegistrationCheckRunsTheContractRunner(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			proc, err := devhost.Start(devhost.Options{Command: fakeplugin.Command(), InheritListener: true, Manifest: tc.manifest, Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + tc.mode}})
+			inspected := plugins.Validate(manifest)
+			if !inspected.Valid {
+				t.Fatalf("invalid fixture manifest: %+v", inspected.Errors)
+			}
+			ring, err := plugins.NewSigningKeys()
+			if err != nil {
+				t.Fatal(err)
+			}
+			engineKeys, err := json.Marshal(map[string]plugins.SigningKeys{inspected.Manifest.ID: ring})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pluginKeys, err := json.Marshal(ring)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(plugins.EnvSigningKeys, string(engineKeys))
+			t.Setenv(plugins.EnvSigningKeys+"_FILE", "")
+			proc, err := devhost.Start(devhost.Options{
+				Command: fakeplugin.Command(), InheritListener: true, Manifest: tc.manifest,
+				Env: []string{fakeplugin.EnvEnable + "=1", fakeplugin.EnvMode + "=" + tc.mode,
+					plugins.EnvPluginSigningKeys + "=" + string(pluginKeys)},
+			})
 			if err != nil {
 				t.Fatal(err)
 			}

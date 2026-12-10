@@ -3,6 +3,8 @@ package postgres_test
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -58,7 +60,7 @@ func TestIngestionEvaluationRunsAfterServedCommit(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			pool := postgres.MigratedAdapterPool(t, ctx)
-			manifest := "../../../tests/plugin-contract/ingestion-valid/quivr-plugin.yaml"
+			manifest := legacyIngestionManifest(t)
 			endpoint := startIngestionFixture(t, ctx, manifest, mode)
 			pins, err := plugins.LoadPins([]plugins.PinConfig{{Manifest: hashEmbedder, Endpoint: "http://127.0.0.1:9960", Spaces: hashSpaces}, {Manifest: manifest, Spaces: map[string]string{"certified.ingestion-valid.small": "served", "certified.ingestion-valid.large": "evaluation"}, Endpoint: endpoint}})
 			if err != nil {
@@ -246,6 +248,23 @@ func TestIngestionEvaluationRunsAfterServedCommit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Keep these adapter tests on their original wire API. They start the child
+// directly on the inherited socket, without the local launch manifest option.
+func legacyIngestionManifest(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../../tests/plugin-contract/ingestion-valid/quivr-plugin.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := strings.Replace(string(raw), `">=0.29.0 <0.30.0"`, `">=0.6.0 <0.9.0"`, 1)
+	manifest = strings.Replace(manifest, "  inherit_listener: true\n", "", 1)
+	path := filepath.Join(t.TempDir(), plugins.ManifestFile)
+	if err := os.WriteFile(path, []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 // Both projection lifecycle owners share the contract-validating process;
