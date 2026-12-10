@@ -132,7 +132,7 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 
 	// Shard sizing keeps small batches and tiny pools single-statement, gives
 	// each shard at least hydrateShardMin (16) candidates, and caps fan-out at
-	// hydrateMaxShards (12) shards and a quarter of MaxConns.
+	// hydrateMaxShards (6) shards and a quarter of MaxConns.
 	for _, tc := range []struct {
 		candidates int
 		maxConns   int32
@@ -144,17 +144,19 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 		{candidates: 32, maxConns: 100, want: 1},
 		{candidates: 50, maxConns: 16, want: 1},
 		{candidates: 127, maxConns: 100, want: 1},
-		{candidates: 128, maxConns: 100, want: 8},
+		{candidates: 128, maxConns: 100, want: 6},
 		{candidates: 128, maxConns: 16, want: 4},
 		{candidates: 200, maxConns: 16, want: 4},
-		{candidates: 200, maxConns: 100, want: 12},
+		{candidates: 200, maxConns: 100, want: 6},
 		{candidates: 200, maxConns: 1, want: 1},
 		{candidates: 200, maxConns: 7, want: 1},
 		{candidates: 200, maxConns: 8, want: 2},
 		{candidates: 200, maxConns: 12, want: 3},
-		{candidates: 200, maxConns: 47, want: 11},
-		{candidates: 200, maxConns: 48, want: 12},
-		{candidates: 1000, maxConns: 100, want: 12},
+		{candidates: 200, maxConns: 23, want: 5},
+		{candidates: 200, maxConns: 24, want: 6},
+		{candidates: 200, maxConns: 47, want: 6},
+		{candidates: 200, maxConns: 48, want: 6},
+		{candidates: 1000, maxConns: 100, want: 6},
 	} {
 		if got := hydrateShards(tc.candidates, tc.maxConns); got != tc.want {
 			t.Fatalf("hydrateShards(%d, %d) = %d, want %d", tc.candidates, tc.maxConns, got, tc.want)
