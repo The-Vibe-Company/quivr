@@ -227,8 +227,8 @@ export interface CaveatData {
   fields?: string[];
   /**
    * How many were left out. `unverified_dropped`: passages that failed verification. `media_withheld`: results.
-   * `unsupported_removed`: claims, where a claim is one sentence or one list item of the model's answer that
-   * carried no verified citation of its own: two uncited sentences are 2, a stretch of three sentences under
+   * `unsupported_removed`: claims, where a claim is one sentence or one list item of the model's answer, read as
+   * rendered Markdown (a list number or emphasis is not content), that carried no verified citation of its own: two uncited sentences are 2, a stretch of three sentences under
    * one marker is 2 (the sentence the marker ends is kept), and a bare marker with no claim counts nothing.
    */
   count?: number;

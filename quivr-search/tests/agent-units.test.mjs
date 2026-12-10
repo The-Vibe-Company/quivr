@@ -442,3 +442,65 @@ test("a marker backs only the claim it ends: an uncited sentence is never publis
   assert.deepEqual([whole.out, whole.removed], ["Le pont a ouvert [1]. Salué [2]", 5]);
   for (let cut = 1; cut < answer.length; cut++) assert.deepEqual(run([1, 2], [answer.slice(0, cut), answer.slice(cut)]), whole, `cut at ${cut}`);
 });
+
+test("claims are read on what a reader sees: emphasis does not hide a sentence boundary, a list number is not content", () => {
+  const run = (allowed, deltas) => {
+    const gate = new AnswerGate(new Set(allowed));
+    const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
+    return { out, cited: [...gate.cited], removed: gate.removed, anyCited: gate.anyCited };
+  };
+  const cited = (out, removed, handles = [1, 2]) => ({ out, cited: handles, removed, anyCited: true });
+  const nothing = (removed = 0) => ({ out: "", cited: [], removed, anyCited: false });
+  // An uncited sentence in bold, italic, struck or code, or in a quote or bracket, ends where the sentence ends.
+  for (const [open, close] of [["**", "**"], ["__", "__"], ["*", "*"], ["_", "_"], ["~~", "~~"], ["`", "`"], ["***", "***"], ["«", "»"], ["(", ")"], ["“", "”"], ['"', '"']]) {
+    const answer = `Le pont a ouvert le 3 mars [1]. ${open}Les travaux ont coûté 40 millions.${close} Les riverains ont salué l’ouverture [2].`;
+    assert.deepEqual(run([1, 2], [answer]), cited("Le pont a ouvert le 3 mars [1]. Les riverains ont salué l’ouverture [2].", 1), answer);
+  }
+  // Before the cited sentence, around it, with a marker after the stop, and with other stops (? ! …).
+  assert.deepEqual(run([1], ["**Les travaux ont coûté 40 millions.** Le pont a ouvert le 3 mars [1]."]), cited("Le pont a ouvert le 3 mars [1].", 1, [1]));
+  assert.deepEqual(run([1], ["Le pont a ouvert le 3 mars [1]. **Qui l’a payé ?** **Personne !** *Merci…*"]), cited("Le pont a ouvert le 3 mars [1].", 3, [1]));
+  assert.deepEqual(run([1, 2], ["**Le pont a ouvert le 3 mars.** [1] **Salué.** [2]"]), cited("**Le pont a ouvert le 3 mars.** [1] **Salué.** [2]", 0));
+  // A claim a model bolds whole keeps its emphasis and its stop, the stars stay paired.
+  assert.deepEqual(run([1, 2], ["**Le pont a ouvert le 3 mars [1].** **Cher.** *Salué [2].*"]), cited("**Le pont a ouvert le 3 mars [1].** *Salué [2].*", 1));
+  // A split inside an emphasis never leaves a stray star: the closer of a dropped opener goes, an opener left open is closed.
+  assert.deepEqual(run([1, 2], ["**Le pont a ouvert. Cher [1].** Salué [2]."]), cited("Cher [1]. Salué [2].", 1));
+  assert.deepEqual(run([1, 2], ["**Le pont a ouvert [1]. Cher.** Salué [2]"]), cited("**Le pont a ouvert [1].** Salué [2]", 1));
+  assert.deepEqual(run([1], ["**Le pont a ouvert [1]"]), cited("**Le pont a ouvert [1]**", 0, [1]));
+  // Syntax that is not emphasis is text: a star between spaces, an underscore inside a word, an "about" tilde.
+  assert.deepEqual(run([1], ["Le pont mesure 3 * 4 mètres, ~900 m, nommé pont_neuf [1]."]), cited("Le pont mesure 3 * 4 mètres, ~900 m, nommé pont_neuf [1].", 0, [1]));
+  // A link keeps its text and its address; a full stop in the address or the link's text is not a boundary of its own.
+  assert.deepEqual(run([1], ["Le pont a ouvert [le rapport](https://x.example/a.b) [1]."]), cited("Le pont a ouvert [le rapport](https://x.example/a.b) [1].", 0, [1]));
+  assert.deepEqual(run([1], ["[Cher.](https://x.example/a) Le pont a ouvert [1]."]), cited("Le pont a ouvert [1].", 1, [1]));
+  // An abbreviation is not a boundary inside emphasis either.
+  assert.deepEqual(run([1], ["**M. Dupont** a ouvert le pont [1]."]), cited("**M. Dupont** a ouvert le pont [1].", 0, [1]));
+
+  // An item made only of markers has no content: its number or bullet is what the renderer writes, not the model.
+  for (const bare of ["1. [1]\n2. [2]", "1) [1]\n2) [2]", "- [1]\n- [2]", "* [1]\n* [2]", "+ [1]\n+ [2]", "> [1]", "> 1. [1]", "# [1]", "- [ ] [1]", "10. [1]\n11. [2]", "1. [1][2]", "  1.  [1] \n\n  2.  [2]  "]) {
+    assert.deepEqual(run([1, 2], [bare]), nothing(), JSON.stringify(bare));
+  }
+  // ...and one that has a word or a number of its own is a claim, with its number kept.
+  assert.deepEqual(run([1, 2], ["1. Le pont a ouvert le 3 mars [1]\n2. Les riverains l’ont salué [2]"]), cited("1. Le pont a ouvert le 3 mars [1]\n2. Les riverains l’ont salué [2]", 0));
+  assert.deepEqual(run([1, 2], ["1. 40 [1]\n2. 3 mars [2]"]), cited("1. 40 [1]\n2. 3 mars [2]", 0));
+  assert.deepEqual(run([1, 2], ["1. [1]\n2. Les riverains l’ont salué [2]"]), cited("2. Les riverains l’ont salué [2]", 0, [2]));
+  // Items without a marker are claims removed, one each, numbers and all.
+  assert.deepEqual(run([1, 2], ["1. Cher\n2. Le pont a ouvert [1]\n3. Merci\n4. Salué [2]"]), cited("2. Le pont a ouvert [1]\n4. Salué [2]", 2));
+  assert.deepEqual(run([1, 2], ["- **Pont** : ouvert le 3 mars [1]\n- *Cher* [9]\n- Salué [2]"]), cited("- **Pont** : ouvert le 3 mars [1]\n- Salué [2]", 1));
+  assert.deepEqual(run([1], ["> Le pont a ouvert [1].\n> Cher."]), cited("> Le pont a ouvert [1].", 1, [1]));
+  // A list number or a bullet is not content in the middle of an answer either: the item after a cited one has none.
+  assert.deepEqual(run([1, 2], ["Le pont a ouvert [1]\n2. [2]"]), cited("Le pont a ouvert [1]", 0, [1]));
+  // A number in a sentence that is not at the start of a line is content: "En 2024." is a claim.
+  assert.deepEqual(run([1], ["Le pont a ouvert en 2024 [1]. 2024. Fin."]), cited("Le pont a ouvert en 2024 [1].", 2, [1]));
+
+  // However the answer is cut into chunks, the text, the citations and the count are the same.
+  for (const answer of [
+    "Le pont a ouvert le 3 mars [1]. **Les travaux ont coûté 40 millions.** Les riverains ont salué l’ouverture [2].",
+    "1. [1]\n2. [2]",
+    "1. Le pont a ouvert [1]\n2. Cher\n3. Salué [2]\n4. [9]",
+    "**Le pont a ouvert. Cher [1].** *Salué [2]*, fin.",
+    "> - **Pont** : ouvert [1]\n> - _Cher_ [9]\n> - Salué [2]",
+  ]) {
+    const whole = run([1, 2], [answer]);
+    for (let cut = 1; cut < answer.length; cut++) assert.deepEqual(run([1, 2], [answer.slice(0, cut), answer.slice(cut)]), whole, `${JSON.stringify(answer)} cut at ${cut}`);
+    for (const piece of [1, 2, 3]) assert.deepEqual(run([1, 2], answer.match(new RegExp(`[^]{1,${piece}}`, "gu"))), whole, `${JSON.stringify(answer)} in pieces of ${piece}`);
+  }
+});
