@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"math/rand/v2"
 	"os"
 	"reflect"
@@ -699,5 +701,348 @@ func TestTailDropGapMeasuresFromRankOne(t *testing.T) {
 	pool := []*recordBundle{scored("a", 3), scored("b", 6), scored("c", -1.4), scored("d", -2)}
 	if got := applyRelevanceCutoff(pool, cfg); !slices.Equal(got, pool[:3]) {
 		t.Fatalf("kept %v, want the first three hits", got)
+	}
+}
+
+// --- near-duplicate folding: exactness and speed ---
+
+// legacyFoldNearDuplicates is the pre-optimization folding path (joined
+// title+lead string, tokenSetOf, full jaccard), kept as the reference for the
+// equivalence tests and the paired benchmarks.
+func legacyFoldNearDuplicates(bundles []*recordBundle, window, horizon int, tau float64, leadChars int) []*recordBundle {
+	if !(tau > 0) || window <= 0 || len(bundles) < 2 {
+		return bundles
+	}
+	var kept, folded []*recordBundle
+	var keptSets []map[string]bool
+	i := 0
+	for ; i < len(bundles) && len(kept) < window; i++ {
+		b := bundles[i]
+		var set map[string]bool
+		if !isPhotoBundle(b) {
+			title, lead := extractTitleAndLead(b, leadChars)
+			set = tokenSetOf(title + " " + lead)
+		}
+		dup := false
+		if len(set) >= nearDupMinTokens {
+			for _, k := range keptSets {
+				if len(k) >= nearDupMinTokens && jaccard(set, k) >= tau {
+					dup = true
+					break
+				}
+			}
+		}
+		if dup {
+			folded = append(folded, b)
+			continue
+		}
+		kept = append(kept, b)
+		keptSets = append(keptSets, set)
+	}
+	if len(folded) == 0 {
+		return bundles
+	}
+	rest := bundles[i:]
+	split := min(len(rest), max(0, horizon-len(kept)))
+	out := make([]*recordBundle, 0, len(bundles))
+	out = append(out, kept...)
+	out = append(out, rest[:split]...)
+	ceiling := out[len(out)-1].FinalScore
+	for _, b := range folded {
+		b.FinalScore = math.Min(b.FinalScore, ceiling)
+		b.NearDup = true
+		appendExplanationTag(b, "near_dup")
+		out = append(out, b)
+	}
+	return append(out, rest[split:]...)
+}
+
+func setOf(words ...string) map[string]bool {
+	s := make(map[string]bool, len(words))
+	for _, w := range words {
+		s[w] = true
+	}
+	return s
+}
+
+// interned maps two string sets to the sorted id slices jaccardAtLeast takes.
+func interned(a, b map[string]bool) ([]int32, []int32) {
+	ids := map[string]int32{}
+	conv := func(m map[string]bool) []int32 {
+		out := []int32{}
+		for t := range m {
+			id, ok := ids[t]
+			if !ok {
+				id = int32(len(ids))
+				ids[t] = id
+			}
+			out = append(out, id)
+		}
+		slices.Sort(out)
+		return out
+	}
+	return conv(a), conv(b)
+}
+
+func atLeast(a, b map[string]bool, tau float64) bool {
+	x, y := interned(a, b)
+	return jaccardAtLeast(x, y, tau)
+}
+
+func numberedSet(prefix string, from, to int) map[string]bool {
+	s := make(map[string]bool, to-from)
+	for i := from; i < to; i++ {
+		s[fmt.Sprintf("%s%d", prefix, i)] = true
+	}
+	return s
+}
+
+func TestJaccardAtLeastBoundaries(t *testing.T) {
+	empty := map[string]bool{}
+	abcd := setOf("a", "b", "c", "d")
+	// |a|=10, |b|=10, inter=8: J = 8/12 = 2/3 exactly as computed by jaccard.
+	a, b := numberedSet("w", 0, 10), numberedSet("w", 2, 12)
+	j := jaccard(a, b)
+	for _, tc := range []struct {
+		name string
+		a, b map[string]bool
+		tau  float64
+		want bool
+	}{
+		{"both empty, positive tau", empty, empty, 0.5, false},
+		{"both empty, zero tau", empty, empty, 0, true},
+		{"one empty", empty, abcd, 0.1, false},
+		{"one empty, zero tau", abcd, empty, 0, true},
+		{"identical at tau 1", abcd, setOf("d", "c", "b", "a"), 1, true},
+		{"identical below 1", abcd, abcd, 0.9, true},
+		{"disjoint", abcd, setOf("e", "f", "g", "h"), 0.01, false},
+		{"exactly tau", a, b, j, true},
+		{"tau minus ulp", a, b, math.Nextafter(j, 0), true},
+		{"tau plus ulp", a, b, math.Nextafter(j, 1), false},
+		{"tau minus eps", a, b, j - 1e-12, true},
+		{"tau plus eps", a, b, j + 1e-12, false},
+		// Cardinality bound: 4/10 caps J at 0.4 even for a subset.
+		{"subset at size ratio", numberedSet("w", 0, 4), numberedSet("w", 0, 10), 0.4, true},
+		{"subset above size ratio", numberedSet("w", 0, 4), numberedSet("w", 0, 10), math.Nextafter(0.4, 1), false},
+		{"NaN tau", abcd, abcd, math.NaN(), false},
+	} {
+		if got := atLeast(tc.a, tc.b, tc.tau); got != tc.want {
+			t.Errorf("%s: jaccardAtLeast = %v, want %v", tc.name, got, tc.want)
+		}
+		if got, ref := atLeast(tc.a, tc.b, tc.tau), jaccard(tc.a, tc.b) >= tc.tau; got != ref {
+			t.Errorf("%s: jaccardAtLeast = %v but jaccard >= tau is %v", tc.name, got, ref)
+		}
+	}
+}
+
+// jaccardAtLeast must agree with jaccard(a, b) >= tau everywhere, including at
+// every attainable ratio and its float neighbours.
+func TestJaccardAtLeastMatchesJaccard(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 11))
+	for iter := 0; iter < 4000; iter++ {
+		na, nb := rng.IntN(40), rng.IntN(40)
+		universe := 1 + rng.IntN(60)
+		a, b := map[string]bool{}, map[string]bool{}
+		for range na {
+			a[fmt.Sprint(rng.IntN(universe))] = true
+		}
+		for range nb {
+			b[fmt.Sprint(rng.IntN(universe))] = true
+		}
+		j := jaccard(a, b)
+		taus := []float64{j, math.Nextafter(j, 0), math.Nextafter(j, 2), rng.Float64(), 1, 1e-9}
+		// Every ratio inter/(total-inter) attainable for these sizes.
+		total := len(a) + len(b)
+		for k := 0; k <= min(len(a), len(b)) && total > 0; k++ {
+			r := float64(k) / float64(total-k)
+			taus = append(taus, r, math.Nextafter(r, 0), math.Nextafter(r, 2))
+		}
+		for _, tau := range taus {
+			if got, want := atLeast(a, b, tau), j >= tau; got != want {
+				t.Fatalf("|a|=%d |b|=%d J=%v tau=%v: jaccardAtLeast=%v want %v", len(a), len(b), j, tau, got, want)
+			}
+			if got := atLeast(b, a, tau); got != (j >= tau) {
+				t.Fatalf("jaccardAtLeast is not symmetric at J=%v tau=%v", j, tau)
+			}
+		}
+	}
+}
+
+func TestTitleLeadTokenSetMatchesJoinedTokenSet(t *testing.T) {
+	cases := [][2]string{
+		{"", ""},
+		{"Titre", ""},
+		{"", "Le chapeau de l'article."},
+		{"La BCE relève ses taux", "Francfort — La Banque centrale européenne a relevé ses taux directeurs de 25 points."},
+		{"ends-mid", "word continues"},
+		{"Élection: 2024", "résultats définitifs, 12% d'abstention"},
+		{"bad\xffutf8", "\xfe\xfflead text"},
+		{"   ", "  ,,  "},
+	}
+	dict := newTokenDict(len(cases))
+	for _, c := range cases {
+		ids := dict.titleLeadSet(c[0], c[1])
+		if !slices.IsSorted(ids) || len(slices.Compact(slices.Clone(ids))) != len(ids) {
+			t.Fatalf("titleLeadSet(%q, %q) = %v is not strictly increasing", c[0], c[1], ids)
+		}
+		names := make(map[int32]string, len(dict.ids))
+		for tok, id := range dict.ids {
+			names[id] = tok
+		}
+		got := map[string]bool{}
+		for _, id := range ids {
+			got[names[id]] = true
+		}
+		if want := tokenSetOf(c[0] + " " + c[1]); !maps.Equal(got, want) {
+			t.Errorf("titleLeadSet(%q, %q) = %v, want %v", c[0], c[1], got, want)
+		}
+	}
+	for _, s := range []string{"", " a  b ", "x", "naïve café,déjà-vu", "\xffab\xffcd\xff", "42 l'an 2000!"} {
+		var got []string
+		forEachWord(s, func(w string) { got = append(got, w) })
+		if want := strings.FieldsFunc(s, contentSeparator); !slices.Equal(got, want) && !(len(got) == 0 && len(want) == 0) {
+			t.Errorf("forEachWord(%q) = %q, want %q", s, got, want)
+		}
+	}
+}
+
+// newsPool builds n text bundles with realistic headline+lead texts; every
+// dupEvery-th bundle re-sends an earlier story with a one-word edit.
+func newsPool(n, dupEvery int) []*recordBundle {
+	topics := []string{"banque centrale européenne", "élection municipale", "réforme des retraites", "climat et énergie",
+		"marché de l'emploi", "inflation alimentaire", "transport ferroviaire", "santé publique", "budget de l'État", "football européen"}
+	verbs := []string{"annonce", "relève", "conteste", "publie", "reporte", "examine", "prolonge", "suspend"}
+	out := make([]*recordBundle, 0, n)
+	for i := range n {
+		src := i
+		if dupEvery > 0 && i > 0 && i%dupEvery == 0 {
+			src = i - 1
+		}
+		topic, verb := topics[src%len(topics)], verbs[(src/len(topics))%len(verbs)]
+		title := fmt.Sprintf("Le gouvernement %s un plan sur %s numéro %d", verb, topic, src)
+		lead := fmt.Sprintf("Paris — Le ministre %s ce mardi les détails du dossier %s, %d semaines après les premières consultations avec les partenaires sociaux et les élus locaux.", verb, topic, src)
+		if src != i {
+			lead += " Mise à jour."
+		}
+		c := quivrplugin.Candidate{SegmentID: fmt.Sprintf("S%03d", i), RecordID: fmt.Sprintf("R%03d", i), PartKey: "body", Start: 0, Text: lead, Modality: "text"}
+		out = append(out, &recordBundle{RecordID: c.RecordID, Title: title, BestSeg: c, HasBestSeg: true, LeadSeg: &c,
+			FinalScore: 1 - float64(i)/float64(2*n), Explanation: "newsroom(convex,legs=2)"})
+	}
+	return out
+}
+
+func cloneBundles(in []*recordBundle) []*recordBundle {
+	out := make([]*recordBundle, len(in))
+	for i, b := range in {
+		c := *b
+		out[i] = &c
+	}
+	return out
+}
+
+func TestFoldNearDuplicatesMatchesLegacy(t *testing.T) {
+	for _, dupEvery := range []int{0, 2, 3, 7} {
+		for _, tau := range []float64{0.3, 0.6, 0.85, 0.9, 1} {
+			for _, window := range []int{1, 5, 20, 60} {
+				pool := newsPool(60, dupEvery)
+				got := foldNearDuplicates(cloneBundles(pool), window, window+10, tau, 250)
+				want := legacyFoldNearDuplicates(cloneBundles(pool), window, window+10, tau, 250)
+				if len(got) != len(want) {
+					t.Fatalf("dup=%d tau=%v window=%d: len %d != %d", dupEvery, tau, window, len(got), len(want))
+				}
+				for i := range got {
+					g, w := got[i], want[i]
+					if g.RecordID != w.RecordID || g.FinalScore != w.FinalScore || g.NearDup != w.NearDup || g.Explanation != w.Explanation {
+						t.Fatalf("dup=%d tau=%v window=%d rank %d: got %s/%v/%v/%q want %s/%v/%v/%q", dupEvery, tau, window, i,
+							g.RecordID, g.FinalScore, g.NearDup, g.Explanation, w.RecordID, w.FinalScore, w.NearDup, w.Explanation)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Folded Records keep the "near_dup" tag and are clamped to the score of
+// their new predecessor.
+func TestFoldNearDuplicatesCeilingAndTag(t *testing.T) {
+	pool := newsPool(6, 2) // R002 and R004 re-send R001 and R003.
+	pool[2].FinalScore = 5 // above every kept score: must be clamped
+	out := foldNearDuplicates(pool, 3, 3, 0.8, 250)
+	var ids []string
+	for _, b := range out {
+		ids = append(ids, b.RecordID)
+	}
+	if want := []string{"R000", "R001", "R003", "R002", "R004", "R005"}; !slices.Equal(ids, want) {
+		t.Fatalf("fold order = %v, want %v", ids, want)
+	}
+	if out[3].FinalScore != out[2].FinalScore || !out[3].NearDup || !strings.Contains(out[3].Explanation, "near_dup") {
+		t.Fatalf("folded record = %+v", out[3])
+	}
+}
+
+func BenchmarkFoldNearDuplicatesLegacy(b *testing.B) {
+	pool := newsPool(60, 3)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = legacyFoldNearDuplicates(cloneBundles(pool), 40, 50, 0.85, 250)
+	}
+}
+
+func BenchmarkFoldNearDuplicates(b *testing.B) {
+	pool := newsPool(60, 3)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = foldNearDuplicates(cloneBundles(pool), 40, 50, 0.85, 250)
+	}
+}
+
+func BenchmarkNearDupJaccardLegacy(b *testing.B) {
+	sets := make([]map[string]bool, 0, 40)
+	for _, bd := range newsPool(40, 0) {
+		title, lead := extractTitleAndLead(bd, 250)
+		sets = append(sets, tokenSetOf(title+" "+lead))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := range sets {
+			for j := range i {
+				_ = jaccard(sets[i], sets[j]) >= 0.85
+			}
+		}
+	}
+}
+
+func BenchmarkNearDupJaccard(b *testing.B) {
+	sets := make([][]int32, 0, 40)
+	dict := newTokenDict(40)
+	for _, bd := range newsPool(40, 0) {
+		title, lead := extractTitleAndLead(bd, 250)
+		sets = append(sets, dict.titleLeadSet(title, lead))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := range sets {
+			for j := range i {
+				_ = jaccardAtLeast(sets[i], sets[j], 0.85)
+			}
+		}
+	}
+}
+
+func BenchmarkNearDupTokenSetLegacy(b *testing.B) {
+	title, lead := extractTitleAndLead(newsPool(1, 0)[0], 250)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = tokenSetOf(title + " " + lead)
+	}
+}
+
+func BenchmarkNearDupTokenSet(b *testing.B) {
+	title, lead := extractTitleAndLead(newsPool(1, 0)[0], 250)
+	dict := newTokenDict(1)
+	b.ReportAllocs()
+	for b.Loop() {
+		dict.arena = dict.arena[:0]
+		_ = dict.titleLeadSet(title, lead)
 	}
 }

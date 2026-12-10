@@ -2,8 +2,7 @@ package plugin
 
 import (
 	"math"
-	"strings"
-	"unicode"
+	"slices"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -57,12 +56,12 @@ func (c configuration) softAndMatch(query string) *quivrplugin.KeywordMatch {
 	if !(c.BM25SoftAndRatio > 0) {
 		return nil
 	}
-	seen := map[string]bool{}
-	for _, tok := range strings.FieldsFunc(query, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+	seen := make(map[string]struct{}, wordCountHint(query))
+	forEachWord(query, func(tok string) {
 		if f := foldWord(tok); f != "" {
-			seen[f] = true
+			seen[f] = struct{}{}
 		}
-	}
+	})
 	n := len(seen)
 	if n < c.BM25SoftAndMinAspects {
 		return nil
@@ -88,21 +87,23 @@ func foldNearDuplicates(bundles []*recordBundle, window, horizon int, tau float6
 	if !(tau > 0) || window <= 0 || len(bundles) < 2 {
 		return bundles
 	}
-	var kept []*recordBundle
-	var keptSets []map[string]bool
-	var folded []*recordBundle
+	var kept, folded []*recordBundle
+	// Only kept sets large enough to fold against are compared; the order of
+	// comparisons does not matter since any match folds.
+	var keptSets [][]int32
+	dict := newTokenDict(min(window, len(bundles)))
 	i := 0
 	for ; i < len(bundles) && len(kept) < window; i++ {
 		b := bundles[i]
-		var set map[string]bool
+		var set []int32
 		if !isPhotoBundle(b) {
 			title, lead := extractTitleAndLead(b, leadChars)
-			set = tokenSetOf(title + " " + lead)
+			set = dict.titleLeadSet(title, lead)
 		}
 		dup := false
 		if len(set) >= nearDupMinTokens {
 			for _, k := range keptSets {
-				if len(k) >= nearDupMinTokens && jaccard(set, k) >= tau {
+				if jaccardAtLeast(set, k, tau) {
 					dup = true
 					break
 				}
@@ -113,7 +114,9 @@ func foldNearDuplicates(bundles []*recordBundle, window, horizon int, tau float6
 			continue
 		}
 		kept = append(kept, b)
-		keptSets = append(keptSets, set)
+		if len(set) >= nearDupMinTokens {
+			keptSets = append(keptSets, set)
+		}
 	}
 	if len(folded) == 0 {
 		return bundles
@@ -158,6 +161,160 @@ func jaccard(a, b map[string]bool) float64 {
 		}
 	}
 	return float64(inter) / float64(len(a)+len(b)-inter)
+}
+
+// jaccardAtLeast reports jaccard(A, B) >= tau for two token sets given as
+// strictly increasing token ids (see tokenDict), bit-for-bit: every shortcut
+// below only skips work whose outcome is already decided under the exact float
+// expression float64(inter)/float64(|A|+|B|-inter) that jaccard returns.
+//
+//   - Cardinality bound: inter <= small and the union >= large, and IEEE
+//     division is monotone in both operands, so the computed ratio never
+//     exceeds float64(small)/float64(large). When that bound is below tau the
+//     pair cannot qualify. (The bound is taken as a quotient, not as
+//     small < tau*large, so it is the same rounded quantity the final test
+//     compares and cannot disagree with it at the boundary.)
+//   - Early exit: the computed ratio is non-decreasing in inter for a fixed
+//     |A|+|B|, so "ratio >= tau" holds exactly when inter reaches the smallest
+//     qualifying count, needed. The sorted merge stops as soon as inter reaches
+//     needed (yes) or inter plus the unvisited members of either side can no
+//     longer reach it (no).
+func jaccardAtLeast(a, b []int32, tau float64) bool {
+	small, large := len(a), len(b)
+	if small > large {
+		small, large = large, small
+	}
+	if large == 0 {
+		return 0 >= tau // jaccard of two empty sets is 0
+	}
+	if !(float64(small)/float64(large) >= tau) {
+		return false
+	}
+	needed, ok := jaccardNeeded(small, len(a)+len(b), tau)
+	if !ok {
+		return false
+	}
+	inter, i, j := 0, 0, 0
+	for inter < needed {
+		if inter+min(len(a)-i, len(b)-j) < needed {
+			return false
+		}
+		switch x, y := a[i], b[j]; {
+		case x == y:
+			inter++
+			i++
+			j++
+		case x < y:
+			i++
+		default:
+			j++
+		}
+	}
+	return true
+}
+
+// jaccardNeeded returns the least inter in [0, small] whose computed ratio
+// float64(inter)/float64(total-inter) is at least tau, or false when none is.
+// The closed-form estimate solves inter/(total-inter) = tau; the two loops
+// correct it against the exact float predicate, which is monotone in inter.
+func jaccardNeeded(small, total int, tau float64) (int, bool) {
+	reaches := func(inter int) bool { return float64(inter)/float64(total-inter) >= tau }
+	needed := max(0, min(small, int(math.Ceil(tau*float64(total)/(1+tau)))))
+	for needed > 0 && reaches(needed-1) {
+		needed--
+	}
+	for needed <= small && !reaches(needed) {
+		needed++
+	}
+	return needed, needed <= small
+}
+
+// tokenDict interns the content tokens of one folding pass so each title+lead
+// token set becomes a sorted, duplicate-free []int32: interning is injective,
+// so set sizes and intersections are exactly those of the string sets, while
+// comparing two sets is a linear merge instead of per-token map lookups.
+// contentToken is pure, so raw words are memoized too: a word seen earlier in
+// the pass (common in a result list about one topic) skips folding and
+// stemming. Keys are substrings of the pass's own titles and leads, and the
+// dictionary does not outlive the pass.
+type tokenDict struct {
+	ids     map[string]int32 // content token -> id
+	words   map[string]int32 // raw word -> id, or -1 for no content token
+	scratch []int32
+	arena   []int32 // backing store of the returned sets
+}
+
+func newTokenDict(docs int) *tokenDict {
+	hint := min(8*docs, 1024)
+	return &tokenDict{
+		ids:     make(map[string]int32, hint),
+		words:   make(map[string]int32, hint),
+		scratch: make([]int32, 0, 64),
+		arena:   make([]int32, 0, min(32*docs, 4096)),
+	}
+}
+
+func (d *tokenDict) wordID(word string) int32 {
+	if id, ok := d.words[word]; ok {
+		return id
+	}
+	id := int32(-1)
+	if t := contentToken(word); t != "" {
+		var ok bool
+		if id, ok = d.ids[t]; !ok {
+			id = int32(len(d.ids))
+			d.ids[t] = id
+		}
+	}
+	d.words[word] = id
+	return id
+}
+
+// titleLeadSet is the token set of title + " " + lead without building the
+// joined string: the joining space is a token separator, so the content tokens
+// of the concatenation are exactly those of title followed by those of lead.
+func (d *tokenDict) titleLeadSet(title, lead string) []int32 {
+	d.scratch = d.scratch[:0]
+	add := func(word string) {
+		if id := d.wordID(word); id >= 0 {
+			d.scratch = append(d.scratch, id)
+		}
+	}
+	forEachWord(title, add)
+	forEachWord(lead, add)
+	if len(d.scratch) == 0 {
+		return nil
+	}
+	slices.Sort(d.scratch)
+	set := slices.Compact(d.scratch)
+	start := len(d.arena)
+	d.arena = append(d.arena, set...)
+	return d.arena[start:len(d.arena):len(d.arena)]
+}
+
+// forEachWord calls fn with every field of strings.FieldsFunc(s,
+// contentSeparator), in order, without allocating the field slice.
+func forEachWord(s string, fn func(string)) {
+	start := -1
+	for i, r := range s {
+		if contentSeparator(r) {
+			if start >= 0 {
+				fn(s[start:i])
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		fn(s[start:])
+	}
+}
+
+// wordCountHint is a cheap map size hint: about one word per six bytes of
+// prose, capped so a huge input does not over-reserve.
+func wordCountHint(s string) int {
+	return min(len(s)/6+1, 256)
 }
 
 // shouldAbstain reports whether the cross-encoder scored at least one record
