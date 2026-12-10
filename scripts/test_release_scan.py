@@ -6,12 +6,12 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event, Lock
 import unittest
 from unittest.mock import patch
 
-from scripts import scan_image_batch
-from scripts.release_scan import image_matrix, latest_release, newest_in_channel
+from scripts import release_scan, scan_image_batch
+from scripts.release_scan import image_matrix, image_targets, latest_release, load_targets, newest_in_channel, scan_images
 
 
 def image(slug, *, component='', plugin='', target=''):
@@ -162,3 +162,109 @@ exit 2
                 self.assertIn(['bash', root / 'scripts/scan_image.sh', f'sbom:{native}'], scan_commands)
                 self.assertFalse(spdx.exists())
                 self.assertFalse(native.exists())
+
+
+class ReleaseScanBatchTest(unittest.TestCase):
+    digest = 'a' * 64
+
+    def targets(self, *names):
+        return [{'image': f'ghcr.io/the-vibe-company/{name}@sha256:{self.digest}', 'name': name}
+                for name in names]
+
+    def test_image_targets_ignores_blank_lines_and_keeps_inventory_order(self):
+        engine, core = self.targets('quivr', 'quivr-core')
+        self.assertEqual(image_targets(engine['image'] + '\n\n' + core['image'] + '\n',
+                                       'The-Vibe-Company/quivr'), [engine, core])
+        self.assertEqual(image_matrix(engine['image'], 'The-Vibe-Company/quivr'), {'include': [engine]})
+
+    def test_load_targets_accepts_a_matrix_or_a_plain_list(self):
+        images = self.targets('quivr')
+        self.assertEqual(load_targets({'include': images}), images)
+        self.assertEqual(load_targets(images), images)
+
+    def test_scan_images_uses_isolated_directories_and_registry_sources(self):
+        images = self.targets('quivr', 'quivr-core')
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            (Path(kwargs['cwd']) / 'vulnerabilities.json').write_text('{}')
+            return subprocess.CompletedProcess(command, 0)
+
+        with TemporaryDirectory() as temp, patch.object(release_scan.subprocess, 'run', side_effect=run):
+            evidence = Path(temp) / 'evidence'
+            self.assertEqual(scan_images(images, evidence), [])
+            self.assertTrue((evidence / 'quivr' / 'vulnerabilities.json').is_file())
+            self.assertTrue((evidence / 'quivr-core' / 'vulnerabilities.json').is_file())
+
+        self.assertEqual([command[0][2] for command in calls], [f'registry:{image["image"]}' for image in images])
+        self.assertEqual([kwargs['cwd'] for _, kwargs in calls], [evidence / 'quivr', evidence / 'quivr-core'])
+        self.assertTrue(all(kwargs['check'] for _, kwargs in calls))
+
+    def test_scan_images_reports_every_failure_in_inventory_order_without_stopping(self):
+        images = self.targets('one', 'two', 'three')
+
+        def scan(image, output_dir):
+            if image['name'] in {'one', 'three'}:
+                raise subprocess.CalledProcessError(2, ['grype', image['image']])
+
+        stderr = StringIO()
+        with TemporaryDirectory() as temp, \
+                patch.object(release_scan, 'scan_image', side_effect=scan), redirect_stderr(stderr):
+            self.assertEqual(scan_images(images, temp), ['one', 'three'])
+        self.assertIn('Scan failed for one', stderr.getvalue())
+        self.assertIn('Scan failed for three', stderr.getvalue())
+
+    def test_scan_images_runs_four_scans_at_the_same_time(self):
+        images = self.targets(*(f'image-{index}' for index in range(4)))
+        barrier = Barrier(4)
+        lock = Lock()
+        active = peak = 0
+
+        def scan(image, output_dir):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                barrier.wait(timeout=5)
+            finally:
+                with lock:
+                    active -= 1
+
+        with TemporaryDirectory() as temp, patch.object(release_scan, 'scan_image', side_effect=scan):
+            self.assertEqual(scan_images(images, temp, workers=4), [])
+        self.assertEqual(peak, 4)
+
+    def test_scan_images_rejects_an_empty_batch_and_invalid_worker_count(self):
+        with TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError, 'empty'):
+            scan_images([], temp)
+        with TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError, 'positive'):
+            scan_images(self.targets('quivr'), temp, workers=0)
+
+    def test_scan_summary_reports_every_image_before_the_failure_list(self):
+        images = self.targets('engine', 'web', 'core')
+        with TemporaryDirectory() as temp:
+            summary = Path(temp) / 'summary.md'
+            release_scan.report_summary(images, ['engine', 'web'], summary)
+            lines = summary.read_text().splitlines()
+        self.assertIn('| engine | Failed |', lines)
+        self.assertIn('| web | Failed |', lines)
+        self.assertIn('| core | Passed |', lines)
+        self.assertEqual(lines[-1], 'Failed images: engine, web')
+
+    def test_scan_mode_writes_the_summary_and_returns_failure(self):
+        images = self.targets('engine', 'web')
+        stderr, stdout = StringIO(), StringIO()
+        with TemporaryDirectory() as temp:
+            summary = Path(temp) / 'summary.md'
+            with patch.object(release_scan.sys, 'argv',
+                              ['release_scan.py', 'scan', '--output-dir', temp, '--workers', '2']), \
+                    patch.object(release_scan.sys, 'stdin', StringIO(json.dumps(images))), \
+                    patch.object(release_scan, 'scan_images', return_value=['web']) as scan, \
+                    patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(release_scan.main(), 1)
+            self.assertIn('| web | Failed |', summary.read_text())
+        scan.assert_called_once_with(images, Path(temp), 2)
+        self.assertIn('Failed image scans: web', stderr.getvalue())
