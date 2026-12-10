@@ -275,6 +275,10 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
     WHERE (cc.organization_id,cc.file_id,cc.generation_id)=(c.organization_id,c.file_id,c.generation_id)
    ) SELECT count(*),COALESCE((SELECT jsonb_build_array(file_id,generation_id) FROM candidates ORDER BY file_id DESC,generation_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
 		} else if stage == 0 {
+			// compact_embedding_coverage has no generation-leading index, and
+			// ownership must follow embedding_files.corpus_id (also unindexed).
+			// Keep its primary-key keyset; Stage 1 below seeks the managed
+			// generation index instead of walking the organization.
 			args = []any{it.Organization, it.CorpusID, it.GenerationID, limit, cursor}
 			query = `WITH candidates AS MATERIALIZED (
     SELECT cc.organization_id,cc.file_id,cc.generation_id FROM compact_embedding_coverage cc
@@ -318,9 +322,18 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
    ) SELECT count(*),COALESCE((SELECT jsonb_build_array(version_id,generation_id) FROM candidates ORDER BY version_id DESC,generation_id DESC LIMIT 1),'[]'::jsonb) FROM candidates`
 			}
 			if query == "" {
-				versionScope := ""
+				candidateScope := ""
 				if it.Kind == retrieval.PurgeVersion {
-					versionScope = " AND pc.version_id=$5"
+					candidateScope = " AND pc.version_id=$5"
+				} else if stage == 1 {
+					// A generation purge owns only this generation's coverage.
+					// Constrain the candidate CTE so PostgreSQL seeks the
+					// (organization,generation_id) prefix of
+					// projection_coverage_by_generation_plugin instead of
+					// walking every row in the organization. The cursor tuple
+					// stays version-first so cursors persisted by earlier
+					// binaries continue to resume safely.
+					candidateScope = " AND pc.generation_id=$4"
 				}
 				keys := "pc.version_id,pc.generation_id" + pluginKey
 				desc := "version_id DESC,generation_id DESC"
@@ -334,7 +347,7 @@ func purgeCoverageBatch(ctx context.Context, tx pgx.Tx, it retrieval.PurgeItem, 
 					jsonKeys += ",plugin_id"
 				}
 				query = `WITH candidates AS MATERIALIZED (
-    SELECT pc.organization,` + keys + ` FROM ` + table + ` pc WHERE pc.organization=$1` + versionScope + ` AND (` + keys + `)>(` + cursorKeys + `)
+    SELECT pc.organization,` + keys + ` FROM ` + table + ` pc WHERE pc.organization=$1` + candidateScope + ` AND (` + keys + `)>(` + cursorKeys + `)
     ORDER BY ` + keys + ` LIMIT $6
    ), removed AS (
     DELETE FROM ` + table + ` pc USING candidates c WHERE pc.organization=c.organization AND (` + keys + `)=(` + candidateKeys + `)
