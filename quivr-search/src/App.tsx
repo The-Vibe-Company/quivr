@@ -29,7 +29,7 @@ import { LoadingState, Notice } from "./components/ui";
 import { APIError, login, searchProfiles, session } from "./lib/search";
 import { offersDeep } from "./lib/deep";
 import { useAlertList, useConnectorList, useFeedStream } from "./lib/workspace";
-import { catches } from "./lib/alerts";
+import { countUnreadCatches } from "./lib/alerts";
 import { useReadState } from "./lib/readState";
 import { rememberSourceNames } from "./lib/sourceNames";
 import { displayState, groupSources } from "./lib/connectors";
@@ -566,12 +566,10 @@ function Dashboard({
 
   // Articles an alert caught that this browser has not read yet, dated by
   // the facade's index (every catch, not only the feed's latest articles).
-  const caught = useMemo(() => catches(alerts.list, feed.items).byRecord, [alerts.list, feed.items]);
-  const alertCount = useMemo(() => {
-    let count = 0;
-    for (const item of caught.values()) if (isUnread(item)) count += 1;
-    return count;
-  }, [caught, isUnread]);
+  const alertCount = useMemo(
+    () => countUnreadCatches(alerts.list, feed.items, isUnread),
+    [alerts.list, feed.items, isUnread],
+  );
   const toCheck = useMemo(
     () => groupSources(sources.connectors).filter((c) => needsCheck(displayState(c))).length,
     [sources.connectors],

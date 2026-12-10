@@ -112,6 +112,37 @@ export function catches(list: AlertList | null, feed: FeedItem[]) {
   return { byRecord, byAlert };
 }
 
+/**
+ * How many articles the alerts caught that are unread, without grouping them
+ * by alert or sorting: the badge only needs the count. It dates each catch
+ * like {@link catches}, preferring the feed's article and falling back to the
+ * facade's index, so the badge agrees with the alerts page.
+ */
+export function countUnreadCatches(
+  list: AlertList | null,
+  feed: FeedItem[],
+  isUnread: (item: Dated) => boolean,
+): number {
+  if (!list?.available) return 0;
+  const loaded = new Map(feed.map((item) => [item.record_id, item]));
+  const records = list.dated?.records || {};
+  const namespaces = list.dated?.namespaces || [];
+  let count = 0;
+  for (const id of Object.keys(list.matched)) {
+    const indexed = records[id];
+    const item: Dated | undefined =
+      loaded.get(id) ||
+      (indexed && {
+        record_id: id,
+        version_id: indexed[0],
+        namespace: namespaces[indexed[1]] || "",
+        received_at: new Date(indexed[2] * 1000).toISOString(),
+      });
+    if (item && isUnread(item)) count += 1;
+  }
+  return count;
+}
+
 const path = (id: string) => `/demo/alerts/${encodeURIComponent(id)}`;
 const key = () => randomKey();
 
