@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -41,13 +42,18 @@ type observedMetadataReads struct {
 	mu     sync.Mutex
 	reads  map[string]int
 	onRead func(content.Blob)
+	fail   map[string]error
 }
 
 func (o *observedMetadataReads) Read(ctx context.Context, blob content.Blob) ([]byte, error) {
 	o.mu.Lock()
 	o.reads[blob.Key]++
 	hook := o.onRead
+	err := o.fail[blob.Key]
 	o.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	if hook != nil {
 		hook(blob)
 	}
@@ -109,7 +115,7 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 	compact()
 
 	// legacy stores the object as an earlier compaction did, leaving '{}'.
-	legacy := func(id, raw string) {
+	legacy := func(id, raw string) string {
 		t.Helper()
 		seed(id, "{}")
 		blob, err := store.Put(ctx, org, []byte(raw))
@@ -119,13 +125,19 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 		exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES($1,$2,$3,$4,$5)`,
 			org, "object-"+id, blob.Key, blob.SHA256, blob.Size)
 		exec(`UPDATE record_versions SET extensions_blob_id=$3 WHERE organization=$1 AND id=$2`, org, id, "object-"+id)
+		return blob.Key
 	}
 	legacy("legacy", `{`+metadata("fr")+`,`+filler+`}`)
 	legacy("legacy-plugin", `{"example.other":{"data":{"extra":"`+strings.Repeat("harbor ", 40)+`"}}}`)
-	legacy("legacy-transcript", `{`+metadata("fr")+`,"audio-transcribe.transcript":{"data":{}}}`)
-	legacy("legacy-malformed", `{"quivr.metadata":`)
-	legacy("legacy-unreadable", `{`+metadata("de")+`}`)
-	exec(`UPDATE content_blobs SET object_key='absent-object' WHERE organization=$1 AND blob_id='object-legacy-unreadable'`, org)
+	transcript := legacy("legacy-transcript", `{`+metadata("fr")+`,"audio-transcribe.transcript":{"data":{}}}`)
+	malformed := legacy("legacy-malformed", `{"quivr.metadata":`)
+	oversized := legacy("legacy-oversized", `{"quivr.metadata":{"data":{"note":"`+strings.Repeat("a", 1024)+`"}}}`)
+	missing := legacy("legacy-missing", `{`+metadata("es")+`}`)
+	unavailable := legacy("legacy-unavailable", `{`+metadata("de")+`}`)
+	blobs.fail = map[string]error{
+		missing:     content.ErrArtifactMissing,
+		unavailable: errors.New("object store unavailable"),
+	}
 	// A Version republished while its object is read keeps what the republish wrote.
 	legacy("legacy-republished", `{`+metadata("it")+`}`)
 	const republished = `{"example.editorial": {}}`
@@ -137,6 +149,7 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 		}
 	}
 	compact()
+	delete(blobs.fail, unavailable)
 
 	inline := func(id string) (extensions string, offloaded bool) {
 		t.Helper()
@@ -156,13 +169,10 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 		offloaded      bool
 	}{
 		{"offloaded", stub("en"), true},
-		{"transcript", "{}", true},
 		{"no-metadata", marker, true},
 		{"legacy", stub("fr"), true},
 		{"legacy-plugin", marker, true},
-		{"legacy-transcript", "{}", true},
-		{"legacy-malformed", "{}", true},
-		{"legacy-unreadable", "{}", true},
+		{"legacy-unavailable", "{}", true},
 		{"legacy-republished", republished, false},
 	} {
 		if got, offloaded := inline(tc.id); got != tc.extensions || offloaded != tc.offloaded {
@@ -201,7 +211,24 @@ func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
 		return versions
 	}
 	before := tuples()
+	for _, key := range []string{transcript, malformed, oversized, missing, unavailable} {
+		if got := blobs.count(key); got != 1 {
+			t.Fatalf("repair pass read %s %d times, want 1", key, got)
+		}
+	}
 	compact()
+	for _, key := range []string{transcript, malformed, oversized, missing} {
+		if got := blobs.count(key) - 1; got != 0 {
+			t.Errorf("after cursor wrap, compaction read unstubbable object %s %d extra times, want 0", key, got)
+		}
+	}
+	if got := blobs.count(objectKey("transcript")); got != 0 {
+		t.Errorf("compaction reread a newly offloaded transcript %d times, want 0", got)
+	}
+	if got, offloaded := inline("legacy-unavailable"); got != stub("de") || !offloaded || blobs.count(unavailable) != 2 {
+		t.Errorf("transient read did not recover on the next pass: inline %s, offloaded=%t, reads=%d",
+			got, offloaded, blobs.count(unavailable))
+	}
 	// Only the repair pass read an earlier object, and only once. The absence
 	// marker settles a Version without common metadata as a stub does.
 	reads := [4]int{blobs.count(key), blobs.count(other), blobs.count(marked), blobs.count(markedLegacy)}

@@ -72,16 +72,24 @@ func marshalVersionMetadata(w content.Work) (versionMetadataWrite, error) {
 	return m, nil
 }
 
-// offloaded records that canonical now lives in blob. Provenance is cleared.
-// Extensions keep versionMetadataStub, or are cleared when there is none, so
-// the blob stays the only full copy.
-func (f *versionMetadataField) offloaded(blob *content.Blob, canonical []byte, extensions bool) {
+// offloaded records that raw now lives in blob. Provenance is cleared.
+// Extensions keep a stub or a marker that repair has nothing to do.
+func (f *versionMetadataField) offloaded(blob *content.Blob, raw []byte, extensions bool) {
 	f.inline, f.blob = []byte("{}"), blob
 	if extensions {
-		if stub := versionMetadataStub(canonical); stub != nil {
-			f.inline = stub
-		}
+		f.inline = compactedVersionExtensions(raw)
 	}
+}
+
+// This marker is only for compaction. Search recognizes the quivr.metadata
+// key as a stub, so the marker leaves metadata and transcripts blob-backed.
+const unstubbableVersionExtensions = `{"quivr.compaction_unstubbable":true}`
+
+func compactedVersionExtensions(raw []byte) []byte {
+	if stub := versionMetadataStub(raw); stub != nil {
+		return stub
+	}
+	return []byte(unstubbableVersionExtensions)
 }
 
 // versionMetadataStub returns the inline copy of the common metadata
@@ -92,13 +100,13 @@ func (f *versionMetadataField) offloaded(blob *content.Blob, canonical []byte, e
 //
 // A stub also promises that the blob holds nothing else hydration reads, so
 // none is made when the object carries a transcript: audio hydration must keep
-// reading that blob. None is made over versionMetadataStubBytes either, which
-// leaves the column '{}'. An object without common metadata gets the absence
-// marker {"quivr.metadata": null}: the key exists and its data is NULL, as a
-// read of the object finds none. canonical is compact JSON.
-func versionMetadataStub(canonical []byte) []byte {
+// reading that blob. None is made over versionMetadataStubBytes either.
+// An object without common metadata gets the absence marker
+// {"quivr.metadata": null}: the key exists and its data is NULL, as a read of
+// the object finds none.
+func versionMetadataStub(raw []byte) []byte {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(canonical, &fields) != nil {
+	if json.Unmarshal(raw, &fields) != nil {
 		return nil
 	}
 	node, ok := fields[commonMetadataNamespace]
