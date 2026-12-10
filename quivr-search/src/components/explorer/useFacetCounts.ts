@@ -9,7 +9,8 @@ const FAST_BATCH_SIZE = 3;
 // Filter values per corpus set change slowly: keep them for the session's
 // working time, bounded. The timeline's counts follow every filter and expire sooner.
 const CACHE_KEYS = 200;
-const OPTIONS_FRESH_MS = 30 * 60_000;
+// Leave room for the BFF's 15-minute stale window within a 32-minute budget.
+const OPTIONS_FRESH_MS = 17 * 60_000;
 const TIMELINE_FRESH_MS = 20_000;
 // How often the age of the timeline's stored counts is read again.
 const AGE_TICK_MS = 30000;

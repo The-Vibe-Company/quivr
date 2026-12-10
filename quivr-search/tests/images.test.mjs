@@ -646,6 +646,7 @@ test("server.mjs enforces auth, same-origin CSRF, corpus fence, and Server-Timin
     env: {
       ...process.env,
       PORT: "0",
+      QUIVR_DEMO_WARM_FACETS: "false",
       HOST: "127.0.0.1",
       QUIVR_API_URL: `http://127.0.0.1:${core.address().port}`,
       QUIVR_API_KEY: "test-key",
@@ -2076,6 +2077,7 @@ test("server.mjs enforces QUIVR_THUMBNAIL_IMG_ORIGINS in both CSP img-src and /d
     const childEnv = {
       ...process.env,
       PORT: "0",
+      QUIVR_DEMO_WARM_FACETS: "false",
       HOST: "127.0.0.1",
       QUIVR_API_URL: `http://127.0.0.1:${core.address().port}`,
       QUIVR_API_KEY: "test-key",

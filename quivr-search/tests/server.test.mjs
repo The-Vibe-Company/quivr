@@ -36,6 +36,7 @@ test("the upload receipt timeout covers the header and keep-alive timeouts", () 
       HOST: "127.0.0.1",
       QUIVR_API_URL: "http://127.0.0.1:1",
       QUIVR_API_KEY: "fixture-server-key",
+      QUIVR_DEMO_WARM_FACETS: "false",
     },
   });
 });
@@ -128,6 +129,7 @@ async function spawnDemo(t, upstreamPort, env = {}) {
       ...process.env,
       HOST: "127.0.0.1",
       PORT: "0",
+      QUIVR_DEMO_WARM_FACETS: "false",
       DEMO_PASSWORD: "",
       QUIVR_API_URL: `http://127.0.0.1:${upstreamPort}`,
       QUIVR_API_KEY: "fixture-server-key",
@@ -1750,7 +1752,7 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
   const countsBeforeBatch = counts.length;
   const batch = await fetch(base + batchPath);
   assert.equal(batch.status, 200);
-  assert.equal(batch.headers.get("cache-control"), "private, max-age=30, stale-while-revalidate=300");
+  assert.equal(batch.headers.get("cache-control"), "private, no-cache");
   assert.equal(batch.headers.get("vary"), "Accept-Encoding, Cookie");
   const sample = await batch.json();
   assert.equal(sample.approximate, true);
@@ -1762,6 +1764,7 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
   assert.match(etag, /^W\//);
   const revalidated = await fetch(base + batchPath, { headers: { "If-None-Match": etag } });
   assert.equal(revalidated.status, 304);
+  assert.equal(revalidated.headers.get("cache-control"), "private, no-cache");
   assert.equal(revalidated.headers.get("vary"), "Accept-Encoding, Cookie");
   assert.equal(counts.length, countsAfterBatch);
   for (const path of [batchPath.replace("accuracy=fast", "accuracy=exact"), `${batchPath}&${filtered}`]) {
@@ -2021,6 +2024,7 @@ test("admin routes use QUIVR_ADMIN_URL and QUIVR_ADMIN_KEY when separated", asyn
         ...process.env,
         HOST: "127.0.0.1",
         PORT: "0",
+        QUIVR_DEMO_WARM_FACETS: "false",
         DEMO_PASSWORD: "",
         QUIVR_API_URL: `http://127.0.0.1:${functional.address().port}`,
         QUIVR_API_KEY: "fixture-server-key",
@@ -3317,6 +3321,7 @@ test("a preview request starts a fresh engine read while an abandoned read unwin
     env: {
       HOST: "127.0.0.1",
       PORT: "0",
+      QUIVR_DEMO_WARM_FACETS: "false",
       QUIVR_API_URL: "http://127.0.0.1:1",
       QUIVR_API_KEY: "fixture-server-key",
     },
@@ -4101,6 +4106,7 @@ test("Accept-Encoding fast-path preserves q=0 refusal and GET 200 JSON reuses co
     env: {
       HOST: "127.0.0.1",
       PORT: "0",
+      QUIVR_DEMO_WARM_FACETS: "false",
       DEMO_PASSWORD: "",
       QUIVR_API_URL: `http://127.0.0.1:${upstream.address().port}`,
       QUIVR_API_KEY: "fixture-server-key",

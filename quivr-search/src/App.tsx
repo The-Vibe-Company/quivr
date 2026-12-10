@@ -37,7 +37,7 @@ import { needsCheck } from "./lib/format";
 import { currentTheme, onSystemTheme, saveTheme, type Theme } from "./lib/theme";
 import { ChartTip } from "./components/ChartTip";
 import { fetchCorpora, scopeOf, type Corpus } from "./lib/corpora";
-import { clearFacetCache } from "./lib/facetCache";
+import { clearFacetCache, syncFacetScope } from "./lib/facetCache";
 import type { SearchProfile } from "./types";
 
 // Share the opening preload with React.lazy, including its styles.
@@ -441,14 +441,18 @@ function Dashboard({
   useEffect(() => {
     if (backgroundReady) return prefetchTabs();
   }, [backgroundReady]);
+  const listedFor = useRef<string | undefined>(undefined);
+  const inExplorer = view === "explorer";
   useEffect(() => {
+    // Recheck the readable corpus set on return to Explorer. Known values
+    // can paint while this metadata request runs.
+    const fresh = listedFor.current === corpus;
+    if (fresh && !inExplorer) return;
     const controller = new AbortController();
-    let readableScope: string | undefined;
     const applyCorpora = (items: Corpus[]) => {
+      listedFor.current = corpus;
       const known = new Set(items.map((c) => c.corpus_id));
-      const nextScope = JSON.stringify([...known].sort());
-      if (readableScope !== undefined && readableScope !== nextScope) clearFacetCache();
-      readableScope = nextScope;
+      syncFacetScope(known);
       setAllCorpora(items);
       // A corpus the address names that the demo no longer reads is dropped.
       setFeedCorpora((ids) => {
@@ -464,13 +468,13 @@ function Dashboard({
     };
     Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
-      return fetchCorpora(controller.signal);
+      return fetchCorpora(controller.signal, { fresh });
     })
       .then(async ({ items, counts_refreshing }) => {
         if (controller.signal.aborted) return;
         applyCorpora(items);
         if (counts_refreshing) {
-          const withCounts = await fetchCorpora(controller.signal, true);
+          const withCounts = await fetchCorpora(controller.signal, { waitForCounts: true });
           if (!controller.signal.aborted) applyCorpora(withCounts.items);
         }
       })
@@ -480,7 +484,7 @@ function Dashboard({
         setCorporaRead(true);
       });
     return () => controller.abort();
-  }, [corpus, onUnauthorized]);
+  }, [corpus, inExplorer, onUnauthorized]);
   useEffect(() => {
     const controller = new AbortController();
     Promise.resolve().then(() => {

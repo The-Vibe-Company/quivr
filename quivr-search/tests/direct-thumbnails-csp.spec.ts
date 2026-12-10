@@ -41,6 +41,7 @@ async function startServer(
     ...process.env,
     HOST: "127.0.0.1",
     PORT: "0",
+    QUIVR_DEMO_WARM_FACETS: "false",
     QUIVR_API_URL: `http://127.0.0.1:${corePort}`,
     QUIVR_API_KEY: "test-csp-key",
     DEMO_PASSWORD: password,

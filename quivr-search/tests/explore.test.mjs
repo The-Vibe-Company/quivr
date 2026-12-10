@@ -305,6 +305,22 @@ test("a corpus's own fields are counted apart, at most 16 at a time, and only th
   assert.deepEqual(out.fields.find((f) => f.field === language.name).values, [{ value: "x", count: 3 }]);
 });
 
+test("an explicit common facet honors a single corpus's field type", async () => {
+  const explorer = createExplorer({
+    upstream: async (path) => path === "/v0/corpora/c1"
+      ? { status: 200, data: { effective_retrieval: { fields: [{
+        name: "metadata.language", type: "string_array", roles: ["filter"], source_pointer: "/languages",
+      }] } } }
+      : { status: 200, data: { items: [{ field: "metadata.language", buckets: [at("fr", 3)] }] } },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+  });
+  const answer = await explorer.facets(new URLSearchParams({ field: "metadata.language", accuracy: "fast" }));
+  assert.deepEqual(answer.fields, [{
+    field: "metadata.language", type: "string_array", values: [{ value: "fr", count: 3 }],
+  }]);
+});
+
 // The browser asks one field at a time (THE-1387). A fast count may come from
 // the engine's stored counts or a sample: the facade relays how, the oldest
 // date for stored counts and any estimate as approximate, and asks the

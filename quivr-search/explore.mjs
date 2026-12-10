@@ -2429,6 +2429,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   async function facets(params, signal, { waitForRefresh = false } = {}) {
     signal?.throwIfAborted();
     const ids = await raceAbort(picked(params), signal);
+    signal?.throwIfAborted();
     const predicates = predicatesOf(params.get("metadata"));
     const modality = modalityOf(params.get("modality"));
     const accuracy = params.get("accuracy") || defaultAccuracy;
@@ -2445,7 +2446,9 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       : undefined;
     const read = async (sharedSignal) => {
       let fields = names.map((name) => commonFieldsByName.get(name));
-      if (!names.length || fields.some((spec) => !spec)) {
+      // A single corpus can override the type of a common field. The corpus
+      // lookup uses its cached schema when available.
+      if (ids.length === 1 || !names.length || fields.some((spec) => !spec)) {
         const infos = await Promise.all(ids.map((id) => corpus(id, sharedSignal)));
         fields = [...COMMON_FIELDS, ...(ids.length === 1 ? infos[0].own : [])];
         if (names.length) {

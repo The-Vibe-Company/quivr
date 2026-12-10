@@ -1923,7 +1923,7 @@ async function handle(req, res) {
           !predicatesOf(url.searchParams.get("metadata")).length &&
           !url.searchParams.get("window") && !url.searchParams.get("modality");
         await send(res, 200, facets, {
-          "Cache-Control": cacheable ? "private, max-age=30, stale-while-revalidate=300" : "no-store",
+          "Cache-Control": cacheable ? "private, no-cache" : "no-store",
           Vary: "Accept-Encoding, Cookie",
         }, { etag: cacheable });
         return;
@@ -2444,15 +2444,18 @@ server.listen(port, host, () => {
   console.log(`Quivr demo listening on ${host}:${server.address().port}`);
   corpora.check().then((problem) => problem && console.error(problem));
   // The production entry point warms the same request as the opening sidebar.
-  // Node test subprocesses inherit NODE_TEST_CONTEXT and can opt in explicitly.
-  if ((process.env.QUIVR_DEMO_WARM_FACETS ?? (process.env.NODE_TEST_CONTEXT ? "false" : "true")) === "true") {
+  if (process.env.QUIVR_DEMO_WARM_FACETS !== "false") {
     const warming = new AbortController();
+    let warned = false;
     const warm = async () => {
       try {
         await corpora.confirm();
         await explorer.warmDefaultFacets(warming.signal);
-      } catch {
-        // Best effort: a failed warm must leave the request path available.
+        warned = false;
+      } catch (error) {
+        if (warming.signal.aborted || warned) return;
+        warned = true;
+        console.warn("Explorer facet warm failed, will retry at the next interval.", error.message);
       }
     };
     const timer = setInterval(warm, 5 * 60_000).unref();

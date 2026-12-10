@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { once } from "node:events";
 import { createMixedFakeCore, startDemoServer } from "./demo-tester-army-fixture.mjs";
 
-test("text categories survive tab switches and clear when the session ends", async ({ page }) => {
+test("text categories survive tab switches and clear after corpus removal or sign-out", async ({ page }) => {
   const core = createMixedFakeCore();
   let demo: Awaited<ReturnType<typeof startDemoServer>> | undefined;
   try {
@@ -28,7 +28,9 @@ test("text categories survive tab switches and clear when the session ends", asy
         return;
       }
       // Estimated sidebar values stay available for the session.
-      const value = signedBackIn ? "revue" : params.get("corpora") === "archive" ? "presse" : "archive";
+      const value = signedBackIn ? "revue"
+        : core.state.archivedCorpus ? "bulletin"
+        : params.get("corpora") === "archive" ? "presse" : "archive";
       await route.fulfill({ json: {
         approximate: true,
         as_of: new Date(Date.now() - 3 * 60000).toISOString(),
@@ -73,6 +75,14 @@ test("text categories survive tab switches and clear when the session ends", asy
     await expect(values.filter({ hasText: /^archive$/ })).toHaveCount(3);
     await expect(column.locator(".facet[aria-busy=true]")).toHaveCount(0);
     expect(requests).toHaveLength(settled + 1);
+
+    await tabs.getByRole("link", { name: "Sources" }).click();
+    await expect(column).toHaveCount(0);
+    core.state.archivedCorpus = "archive";
+    await tabs.getByRole("link", { name: "Explorer" }).click();
+    await expect(corpora.getByRole("button", { name: /^Archive presse/ })).toHaveCount(0);
+    await expect(values.filter({ hasText: /^bulletin$/ })).toHaveCount(3);
+    expect(requests).toHaveLength(settled + 2);
 
     signedOut = true;
     await column.getByText("Autres champs", { exact: true }).click();
