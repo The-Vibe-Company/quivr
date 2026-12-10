@@ -152,3 +152,66 @@ func BenchmarkHydrateLeads(b *testing.B) {
 		})
 	}
 }
+
+// fullReadBlobStore hides ReadRange so the same fixture measures full reads.
+type fullReadBlobStore struct{ content.Blobs }
+
+// BenchmarkHydratePackedSubrange compares hydrating packed Parts cut from one
+// large blob by reading the whole object with reading only their spanned byte
+// window. Every excerpt is digest-verified in both modes.
+func BenchmarkHydratePackedSubrange(b *testing.B) {
+	const blobBytes, excerpts, excerptRunes, windowRunes = 4 << 20, 24, 400, 4096
+	body := bigBlobText(4, blobBytes, true)
+	runes := []rune(body)
+	blob := content.Blob{Key: "org/sha256/packed-bench", SHA256: content.Hash([]byte(body)), Size: int64(len(body))}
+	repo := &fixtureHydrationRepo{located: map[string]content.Located{}, withdrawn: map[string]bool{}, deniedOrg: map[string]bool{}}
+	candidates := make([]content.Candidate, excerpts)
+	step := (windowRunes - excerptRunes) / (excerpts - 1)
+	window := len(runes) / 2
+	for k := range excerpts {
+		startRune := window + k*step
+		endRune := startRune + excerptRunes
+		offset := int64(len(string(runes[:startRune])))
+		length := int64(len(string(runes[startRune:endRune])))
+		id := fmt.Sprintf("packed-range-bench-%d", k)
+		candidates[k] = content.Candidate{SegmentID: id, GenerationID: "gen-1"}
+		repo.located[id] = content.Located{
+			Hydrated: content.Hydrated{
+				RecordID:   "rec-packed-range",
+				VersionID:  "ver-packed-range",
+				TextSHA256: content.Hash([]byte(string(runes[startRune:endRune]))),
+				Segment:    content.Segment{ID: id, PartKey: "body", Start: 0, End: excerptRunes},
+			},
+			Blob: blob,
+			Pack: content.PackRange{Offset: &offset, Length: &length},
+		}
+	}
+	scope := corpus.Scope{Organization: "bench-org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
+	ctx := context.Background()
+	for _, mode := range []string{"full", "range"} {
+		b.Run(mode, func(b *testing.B) {
+			store := &rangeFixtureBlobStore{fixtureBlobStore: &fixtureBlobStore{data: map[string][]byte{blob.Key: []byte(body)}}}
+			var blobs content.Blobs = store
+			if mode == "full" {
+				blobs = fullReadBlobStore{Blobs: store}
+			}
+			svc := content.Service{Baseline: repo, Blobs: blobs}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				got, err := svc.Hydrate(ctx, scope, candidates)
+				if err != nil || len(got) != len(candidates) {
+					b.Fatalf("hydrate failed: %d, %v", len(got), err)
+				}
+			}
+			b.StopTimer()
+			if mode == "range" {
+				if store.reads.Load() != 0 || store.rangeReads.Load() == 0 {
+					b.Fatalf("range mode made %d full reads and %d range reads, want range reads only", store.reads.Load(), store.rangeReads.Load())
+				}
+			} else if store.reads.Load() == 0 {
+				b.Fatal("full mode made no full reads")
+			}
+		})
+	}
+}

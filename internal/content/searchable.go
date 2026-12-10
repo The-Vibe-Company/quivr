@@ -699,8 +699,10 @@ type HydrationBlobCache struct {
 	lookups   *telemetry.Counter
 	evictions *telemetry.Counter
 
-	// flights shares concurrent cold reads of one blob across hydrations.
+	// flights shares concurrent cold reads of one blob across hydrations,
+	// and ranges shares concurrent reads of one byte window.
 	flights blobFlights
+	ranges  blobFlights
 }
 
 var hydrationBlobCacheGauges = []telemetry.GaugeDefinition{
@@ -1220,6 +1222,10 @@ func runeBoundary(s string, i int) bool { return i == len(s) || utf8.RuneStart(s
 // included, complete in a single round-trip wave.
 const blobReadParallelism = 128
 
+// packedRangeMinBlobBytes is the smallest blob worth reading a packed
+// sub-range from instead of the whole object.
+const packedRangeMinBlobBytes int64 = 64 << 10
+
 // HydrationAtomicityChecker reports whether Baseline.Hydrate executes under a
 // single consistent visibility fence for a batch of n candidates. Backends that
 // shard large batches across independent connections return false so Service.Hydrate
@@ -1425,6 +1431,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		pack      PackRange
 		ranges    []SourceRange
 		metadata  bool
+		digest    string
 	}
 	var regionOnly map[int]bool
 	total := 0
@@ -1491,7 +1498,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 				}
 			}
 		default:
-			err = addRequest(l.Blob, request{at: at, source: SourceRange{PartKey: l.Segment.PartKey, Start: l.Segment.Start, End: l.Segment.End}, pack: l.Pack})
+			err = addRequest(l.Blob, request{at: at, source: SourceRange{PartKey: l.Segment.PartKey, Start: l.Segment.Start, End: l.Segment.End}, pack: l.Pack, digest: l.TextSHA256})
 		}
 		if err != nil {
 			return nil, false, err
@@ -1625,6 +1632,100 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		}
 		return nil
 	}
+	// packedSpan returns the byte window covering every request of g when all
+	// of them cut a packed sub-range much smaller than the shared blob.
+	packedSpan := func(g blobGroup) (start, length int64, ok bool) {
+		if g.key.size <= packedRangeMinBlobBytes {
+			return 0, 0, false
+		}
+		start, end := int64(math.MaxInt64), int64(0)
+		for _, j := range order[g.start:g.end] {
+			req := &requests[j]
+			if req.metadata || len(req.ranges) > 0 || req.digest == "" || req.pack.Offset == nil || req.pack.Length == nil {
+				return 0, 0, false
+			}
+			bounds, err := req.pack.bounds(g.key.size)
+			if err != nil {
+				return 0, 0, false
+			}
+			if bounds[0] < start {
+				start = bounds[0]
+			}
+			if bounds[1] > end {
+				end = bounds[1]
+			}
+		}
+		if end <= start || end-start > g.key.size/2 {
+			return 0, 0, false
+		}
+		return start, end - start, true
+	}
+	// readPackedRange fetches one byte window, coalescing concurrent reads of
+	// the same window across hydrations when BlobCache is available.
+	readPackedRange := func(ctx context.Context, key blobCacheKey, offset, count int64) (string, error) {
+		reader, ok := s.Blobs.(RangeBlobReader)
+		if !ok {
+			return "", errors.New("canonical blob range reads unavailable")
+		}
+		read := func(ctx context.Context) (*blobCacheEntry, error) {
+			body, err := reader.ReadRange(ctx, key.key, offset, count)
+			if err != nil {
+				return nil, err
+			}
+			if body == nil {
+				return nil, errors.New("canonical blob range read returned no body")
+			}
+			data, err := io.ReadAll(io.LimitReader(body, count+1))
+			body.Close()
+			if err != nil {
+				return nil, err
+			}
+			if int64(len(data)) != count {
+				return nil, ErrArtifactCorrupt
+			}
+			return &blobCacheEntry{key: key, text: string(data)}, nil
+		}
+		if s.BlobCache == nil || !key.cacheable() {
+			e, err := read(ctx)
+			if err != nil {
+				return "", err
+			}
+			return e.text, nil
+		}
+		rangeKey := key
+		rangeKey.key = fmt.Sprintf("%s#bytes:%d:%d", key.key, offset, count)
+		rangeKey.size = count
+		e, err := s.BlobCache.ranges.do(ctx, rangeKey, read)
+		if err != nil {
+			return "", err
+		}
+		return e.text, nil
+	}
+	// cutPackedRange cuts requests of g from a fetched span and verifies every
+	// resulting excerpt against its recorded digest before anything is kept.
+	cutPackedRange := func(g blobGroup, text string, start int64) error {
+		ix, ok := indexText(text)
+		if !ok {
+			return ErrArtifactCorrupt
+		}
+		for _, j := range order[g.start:g.end] {
+			req := &requests[j]
+			bounds, err := req.pack.bounds(g.key.size)
+			if err != nil {
+				return err
+			}
+			b0, b1 := bounds[0]-start, bounds[1]-start
+			if b0 < 0 || b1 > int64(len(text)) {
+				return ErrArtifactCorrupt
+			}
+			cut, valid := ix.cut(int(b0), int(b1), req.source.Start, req.source.End)
+			if !valid || !hashMatches(cut, req.digest) {
+				return ErrArtifactCorrupt
+			}
+			pieces[req.at] = SourceExcerpt{SourceRange: req.source, Text: cut}
+		}
+		return nil
+	}
 	s.BlobCache.getBatch(groups)
 	var misses []int
 	for g := range groups {
@@ -1680,14 +1781,29 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 						fail(recoveredBlobPanic(r))
 					}
 				}()
-				// Verify the whole shared object once through Read before slicing Parts.
-				var e *blobCacheEntry
-				var err error
 				if prefetched != nil {
-					e, err = prefetched.wait(batch)
-				} else {
-					e, err = s.readBlob(batch, g.key)
+					e, err := prefetched.wait(batch)
+					if err == nil {
+						err = cutBlob(e, g)
+					}
+					if err != nil {
+						fail(err)
+					}
+					return
 				}
+				if start, length, ok := packedSpan(g); ok {
+					if text, rangeErr := readPackedRange(batch, g.key, start, length); rangeErr == nil {
+						if cutPackedRange(g, text, start) == nil {
+							return
+						}
+					}
+					if batch.Err() != nil {
+						fail(batch.Err())
+						return
+					}
+				}
+				// Verify the whole shared object once through Read before slicing Parts.
+				e, err := s.readBlob(batch, g.key)
 				if err == nil {
 					err = cutBlob(e, g)
 				}
@@ -1753,6 +1869,14 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 // verifiedBlobReader returns bytes only after verifying the full object.
 type verifiedBlobReader interface {
 	ReadVerified(context.Context, Blob) ([]byte, error)
+}
+
+// RangeBlobReader optionally reads an exact byte window of an immutable
+// object. Canonical hydration uses it to fetch only the spanned bytes of
+// packed text Parts; every returned excerpt is still verified against its
+// recorded digest, and any range failure falls back to a verified full read.
+type RangeBlobReader interface {
+	ReadRange(ctx context.Context, key string, offset, count int64) (io.ReadCloser, error)
 }
 
 // readBlob reads a missed blob, through one shared flight per cacheable key
@@ -1833,17 +1957,25 @@ func (p *blobPrefetch) start(located map[int]Located) {
 }
 
 // startBlobs starts the reads of the blobs the excerpt pass cuts l from.
-// The caller holds p.mu.
+// Packed sub-ranges of large blobs are left to the excerpt pass, which reads
+// only their spanned bytes, when range reads are available. The caller holds p.mu.
 func (p *blobPrefetch) startBlobs(l Located) {
 	p.startRead(l.ExtensionsBlob)
+	_, rangeReads := p.s.Blobs.(RangeBlobReader)
 	switch {
 	case len(l.Sources) == 0 && l.ManifestBlob.Key != "" && len(l.Segment.Derivation.SourceRanges) > 0:
 		p.startRead(l.ManifestBlob)
 	case len(l.Sources) > 0:
 		for _, source := range l.Sources {
+			if rangeReads && source.Pack.smallRange(source.Blob.Size) {
+				continue
+			}
 			p.startRead(source.Blob)
 		}
 	default:
+		if rangeReads && l.Pack.smallRange(l.Blob.Size) {
+			return
+		}
 		p.startRead(l.Blob)
 	}
 }
@@ -1960,6 +2092,19 @@ func (p PackRange) bounds(size int64) ([2]int64, error) {
 		return [2]int64{}, ErrArtifactCorrupt
 	}
 	return [2]int64{offset, offset + length}, nil
+}
+
+// smallRange reports whether p addresses at most half of a blob larger than
+// the packed range read threshold.
+func (p PackRange) smallRange(size int64) bool {
+	if p.Offset == nil || p.Length == nil || size <= packedRangeMinBlobBytes {
+		return false
+	}
+	bounds, err := p.bounds(size)
+	if err != nil {
+		return false
+	}
+	return bounds[1]-bounds[0] <= size/2
 }
 
 func SegmentID(org, segmentation string, p Segment) string {
