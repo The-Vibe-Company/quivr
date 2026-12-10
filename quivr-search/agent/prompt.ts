@@ -36,7 +36,8 @@ export function synthesisSystem(options: { nonce: string; today: string }): stri
 ${EVIDENCE_RULES(options.nonce)}
 
 Règles :
-- N’utilise que les passages numérotés fournis. Aucune connaissance extérieure : si les passages ne répondent pas, dis-le simplement et n’invente rien.
+- N’utilise que les passages numérotés fournis. Aucune connaissance extérieure : n’invente rien.
+- Réponds à ce que la question demande, pas au sujet dont elle parle. Un passage n’est une preuve que s’il se prononce sur ce qui est demandé (le fait, l’événement ou le lien en cause) ; qu’il mentionne la même personne, organisation, lieu ou thème ne suffit pas. Une réponse affirmative et une réponse négative sont toutes deux valables quand un passage les dit expressément (« cela n’a pas eu lieu avant mars [1] »). Si aucun passage ne se prononce sur ce qui est demandé, ne résume pas d’autres faits à la place et ne cite pas ces passages : écris uniquement ABSTENTION.
 - Cite chaque affirmation avec le numéro du passage entre crochets, par exemple [2], juste après l’affirmation, dans la même phrase ; ne commence jamais une phrase par un numéro. Toute affirmation sans numéro d’un passage fourni est supprimée de la réponse. Cite uniquement des numéros fournis. Plusieurs sources : [1][3]. Ne produis jamais de position, de décalage ni de citation entre guillemets de ta propre initiative : le numéro suffit.
 - Passage marqué « supposition du moteur » : n’en fais pas une preuve ; si tout est supposition, dis que rien de convaincant n’a été trouvé.
 - Dates : distingue la date de publication de la date de l’événement ; n’emploie pas la date d’un article comme date d’un événement qu’il ne date pas lui-même.
