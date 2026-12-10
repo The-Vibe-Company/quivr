@@ -51,6 +51,12 @@ var concurrentIndexes = []indexDefinition{
 	{Name: "queue_receipts_pending", Table: "ingestion_receipts", Columns: []string{"organization", "id"}, Predicate: "((route_family = 'ingestion'::text) AND (state = 'pending'::text))"},
 	{Name: "queue_evaluations_pending", Table: "ingestion_evaluations", Columns: []string{"organization", "version_id"}, Predicate: "(state = 'queued'::text)"},
 	{Name: "queue_serving_pending", Table: "serving_projections", Columns: []string{"organization", "version_id"}, Predicate: "(state = 'queued'::text)"},
+	// Kept distinct from records_catalog_order (organization, corpus_id, id COLLATE "C"):
+	// queue_operation_scopes.go and routing_scan.go still page records with default
+	// collation (`id>$3 ORDER BY id`), which PostgreSQL cannot satisfy with a
+	// COLLATE "C" index when the database default collation is non-C. Retire only
+	// after migrating both keyset cursors and queries to COLLATE "C" together with
+	// collation-aware replacement inspection.
 	{Name: "queue_scope_records", Table: "records", Columns: []string{"organization", "corpus_id", "id"}},
 	{Name: "queue_operations_active", Table: "operations", Columns: []string{"organization", "corpus_id"}, Predicate: "(state = ANY (ARRAY['queued'::text, 'running'::text]))"},
 	{Name: "accepted_revisions_version_lookup", Table: "accepted_revisions", Columns: []string{"organization", "version_id"}},
