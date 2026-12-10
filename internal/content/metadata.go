@@ -2,17 +2,21 @@ package content
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 )
 
 // ProjectionMetadata extracts only declared, correctly typed filter values.
 func ProjectionMetadata(v Version, fields []corpus.Field) map[string]any {
-	view := sourceView(v)
+	r := sourceResolver{v: &v}
 	out := map[string]any{}
 	for _, f := range corpus.FilterFields(fields) {
-		node, ok := fieldValue(view, f)
+		node, ok := fieldValue(&r, f)
 		if !ok {
 			continue
 		}
@@ -23,14 +27,16 @@ func ProjectionMetadata(v Version, fields []corpus.Field) map[string]any {
 	}
 	return out
 }
-func pointerValue(view any, pointer string) (any, bool) {
-	tokens, ok := corpus.PointerTokens(pointer)
-	if !ok {
-		return nil, false
-	}
-	node := view
+
+// pointerValue walks RFC 6901 tokens from node and returns the addressed value
+// exactly as the canonical JSON source view holds it. Containers already in
+// their JSON-decoded form are walked in place; anything else (typed Go values,
+// maps a key could alias after UTF-8 coercion) is decoded from its own JSON
+// encoding first, so only the addressed subtree is ever re-encoded.
+func pointerValue(node any, tokens []string) (any, bool) {
 	for _, token := range tokens {
-		switch current := node.(type) {
+		var ok bool
+		switch current := walkable(node, token).(type) {
 		case map[string]any:
 			node, ok = current[token]
 		case []any:
@@ -39,14 +45,94 @@ func pointerValue(view any, pointer string) (any, bool) {
 			if ok {
 				node = current[i]
 			}
-		default:
-			ok = false
 		}
 		if !ok {
 			return nil, false
 		}
 	}
-	return node, true
+	if decodedForm(node) {
+		return node, true
+	}
+	return jsonView(node)
+}
+
+// walkable is node in its JSON-decoded shape for a lookup of token.
+func walkable(node any, token string) any {
+	switch current := node.(type) {
+	case map[string]any:
+		if exactKey(token) {
+			return current
+		}
+	case []any, nil, bool, float64, string:
+		return current
+	}
+	view, _ := jsonView(node)
+	return view
+}
+
+// exactKey reports whether a direct map lookup of token matches the decoded
+// view: encoding replaces invalid UTF-8 in keys with U+FFFD, so only a token
+// that is valid and free of U+FFFD can never alias a coerced key.
+func exactKey(token string) bool {
+	return utf8.ValidString(token) && !strings.ContainsRune(token, utf8.RuneError)
+}
+
+// decodedForm reports whether node is already what json.Unmarshal into an any
+// would produce from its encoding.
+func decodedForm(node any) bool {
+	switch value := node.(type) {
+	case nil, bool:
+		return true
+	case float64:
+		return !math.IsNaN(value) && !math.IsInf(value, 0)
+	case string:
+		return utf8.ValidString(value)
+	case []any:
+		if value == nil {
+			return false
+		}
+		for _, item := range value {
+			if !decodedForm(item) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		if value == nil {
+			return false
+		}
+		for key, item := range value {
+			if !utf8.ValidString(key) || !decodedForm(item) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// jsonView decodes value's JSON encoding into an any; it fails when value
+// cannot be encoded.
+func jsonView(value any) (any, bool) {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return nil, false
+	}
+	var view any
+	if json.Unmarshal(b, &view) != nil {
+		return nil, false
+	}
+	return view, true
+}
+
+// jsonString is s as it reads after a JSON round trip.
+func jsonString(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	view, _ := jsonView(s)
+	out, _ := view.(string)
+	return out
 }
 
 // MetadataWriter stores the typed values a generation actually projected,
