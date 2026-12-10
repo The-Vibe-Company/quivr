@@ -2,7 +2,7 @@
 // sections: plugin calls, searches, processing steps and top queries over the
 // last hour, day or week. Read-only; the facade caches each read a few
 // seconds, so every section can poll.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { APIError, request } from "./search";
 
 export type StatsWindow = "1h" | "24h" | "7d";
@@ -137,6 +137,83 @@ export function fillPoints(
 export type StatsStatus = "loading" | "ready" | "unavailable" | "error";
 
 const POLL_MS = 15000;
+// A just-read rollup is reused for this long, so several sections showing the
+// same window share one poll instead of fanning out.
+const SHARED_MS = 5000;
+// Bounded: a page asks for a handful of windows, never an unbounded history.
+const SHARED_LIMIT = 32;
+
+interface Recent<T> {
+  at: number;
+  value: T;
+}
+
+const recent = new Map<string, Recent<unknown>>();
+const pending = new Map<string, Promise<unknown>>();
+// The newest read is the only one that may fill the cache: responses can
+// arrive out of order when a retry overtakes a slow poll.
+const newest = new Map<string, number>();
+let reads = 0;
+
+const statsKey = (
+  kind: keyof StatsKinds,
+  window: StatsWindow,
+  limit?: number,
+) => `${kind}:${window}:${limit ?? ""}`;
+
+/** Forget every cached rollup, e.g. after the session is refused. */
+export function clearAdminStats() {
+  recent.clear();
+  pending.clear();
+  newest.clear();
+}
+
+/**
+ * One rollup over the facade's shared reads. A poll reuses a value read in the
+ * last few seconds or joins an identical request already in flight, so several
+ * sections watching the same window make one round trip. A mount or an
+ * explicit retry reads the current numbers itself, so a newly opened tab never
+ * mistakes another section's snapshot for its own.
+ */
+function readShared<K extends keyof StatsKinds>(
+  kind: K,
+  window: StatsWindow,
+  signal: AbortSignal | undefined,
+  limit: number | undefined,
+  startNew: boolean,
+) {
+  const key = statsKey(kind, window, limit);
+  if (!startNew) {
+    const fresh = recent.get(key);
+    if (fresh && Date.now() - fresh.at < SHARED_MS)
+      return Promise.resolve(fresh.value as StatsKinds[K]);
+    const inFlight = pending.get(key);
+    if (inFlight) return inFlight as Promise<StatsKinds[K]>;
+  }
+  const ticket = ++reads;
+  const read = fetchStats(kind, window, signal, limit)
+    .then((value) => {
+      // An older response must not replace a newer snapshot in the cache.
+      if (ticket < (newest.get(key) ?? 0)) return value;
+      newest.set(key, ticket);
+      recent.delete(key);
+      recent.set(key, { at: Date.now(), value });
+      while (recent.size > SHARED_LIMIT) recent.delete(recent.keys().next().value!);
+      return value;
+    })
+    .finally(() => {
+      if (pending.get(key) === read) pending.delete(key);
+    });
+  pending.set(key, read);
+  return read;
+}
+
+export interface AdminStatsOptions {
+  /** A section reusing another read of the same numbers skips its own poll. */
+  enabled?: boolean;
+  /** A section that reuses another window's read does not poll on its own. */
+  poll?: boolean;
+}
 
 /**
  * One rollup, reread every 15 s while the page is visible. `unavailable`
@@ -147,23 +224,34 @@ export function useAdminStats<K extends keyof StatsKinds>(
   window: StatsWindow,
   onUnauthorized: () => void,
   limit?: number,
+  { enabled = true, poll = true }: AdminStatsOptions = {},
 ) {
   const [data, setData] = useState<StatsKinds[K] | null>(null);
   const [status, setStatus] = useState<StatsStatus>("loading");
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  // Responses can arrive out of order (a slow poll after a manual retry):
+  // only the newest read may write, so older numbers never replace newer ones.
+  const latest = useRef(0);
+  const refused = useRef(onUnauthorized);
+  refused.current = onUnauthorized;
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
-    const read = () =>
-      fetchStats(kind, window, controller.signal, limit)
+    const read = (startNew: boolean) => {
+      const ticket = ++latest.current;
+      return readShared(kind, window, controller.signal, limit, startNew)
         .then((next) => {
+          if (ticket !== latest.current || controller.signal.aborted) return;
           setData(next);
           setStatus("ready");
         })
         .catch((e) => {
-          if (controller.signal.aborted) return;
-          if (e instanceof APIError && e.status === 401)
-            return onUnauthorized();
+          if (controller.signal.aborted || ticket !== latest.current) return;
+          if (e instanceof APIError && e.status === 401) {
+            clearAdminStats();
+            return refused.current();
+          }
           setError(e instanceof Error ? e.message : "Chiffres indisponibles.");
           if (e instanceof APIError && e.status === 403) {
             // Not enabled on this deployment: polling will not change that.
@@ -171,16 +259,20 @@ export function useAdminStats<K extends keyof StatsKinds>(
             setStatus("unavailable");
           } else setStatus("error");
         });
+    };
     setStatus("loading");
-    void read();
+    void read(true);
+    if (!poll) {
+      return () => controller.abort();
+    }
     const timer = setInterval(() => {
-      if (!document.hidden) void read();
+      if (!document.hidden) void read(false);
     }, POLL_MS);
     return () => {
       controller.abort();
       clearInterval(timer);
     };
-  }, [kind, window, limit, attempt, onUnauthorized]);
+  }, [kind, window, limit, attempt, enabled, poll]);
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
   return { data, status, error, reload };
 }
