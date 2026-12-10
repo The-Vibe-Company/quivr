@@ -206,7 +206,7 @@ function DayColumns({ days }: { days: HistoryData["days"] }) {
     );
     slot?.setAttribute("data-point", "true");
     return () => slot?.removeAttribute("data-point");
-  }, [point]);
+  }, [point, bars]);
   const describe = (i: number) =>
     `${dayLabel(days[i].day)} : ${days[i].count ? documents(days[i].count) : "aucun document"}`;
   return (

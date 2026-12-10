@@ -35,7 +35,6 @@ export function Columns({
   const [point, setPoint] = useState<number | null>(null);
   // Set only by the keyboard, so pointing with a mouse announces nothing.
   const [spoken, setSpoken] = useState<number | null>(null);
-  const [detailsOpen, setDetailsOpen] = useState(false);
   const columnsRef = useRef<HTMLDivElement>(null);
   const { totals, max, peak, sum } = useMemo(() => {
     const totals = bins.map((_, i) =>
@@ -106,6 +105,41 @@ export function Columns({
     slot?.setAttribute("data-point", "true");
     return () => slot?.removeAttribute("data-point");
   }, [point, bars]);
+  // Hover rerenders only the tooltip, so the accessible table is built once
+  // per read; keeping it out of the usual <details> also keeps it readable
+  // and leaves no invisible focus stop in the tab order.
+  const table = useMemo(
+    () => (
+      <table>
+        <caption>{label}</caption>
+        <thead>
+          <tr>
+            <th scope="col">Période</th>
+            {series.length > 1 &&
+              series.map((s) => (
+                <th key={s.id} scope="col">
+                  {s.label}
+                </th>
+              ))}
+            <th scope="col">Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          {bins.map((bin, i) =>
+            totals[i] > 0 ? (
+              <tr key={bin.start}>
+                <th scope="row">{binRange(bin, window)}</th>
+                {series.length > 1 &&
+                  series.map((s) => <td key={s.id}>{s.values[i]}</td>)}
+                <td>{totals[i]}</td>
+              </tr>
+            ) : null,
+          )}
+        </tbody>
+      </table>
+    ),
+    [bins, label, series, totals, window],
+  );
   return (
     <div className="usage-chart" data-tone={tone}>
       <div
@@ -197,40 +231,7 @@ export function Columns({
         ))}
       </div>
       {/* A table ignores a 1px width, so the wrapper hides it. */}
-      <div className="visually-hidden">
-        <details onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>
-          <summary>{label}</summary>
-          <table>
-            <caption>{label}</caption>
-            <thead>
-              <tr>
-                <th scope="col">Période</th>
-                {series.length > 1 &&
-                  series.map((s) => (
-                    <th key={s.id} scope="col">
-                      {s.label}
-                    </th>
-                  ))}
-                <th scope="col">Total</th>
-              </tr>
-            </thead>
-            {detailsOpen && (
-              <tbody>
-                {bins.map((bin, i) =>
-                  totals[i] > 0 ? (
-                    <tr key={bin.start}>
-                      <th scope="row">{binRange(bin, window)}</th>
-                      {series.length > 1 &&
-                        series.map((s) => <td key={s.id}>{s.values[i]}</td>)}
-                      <td>{totals[i]}</td>
-                    </tr>
-                  ) : null,
-                )}
-              </tbody>
-            )}
-          </table>
-        </details>
-      </div>
+      <div className="visually-hidden">{table}</div>
     </div>
   );
 }
