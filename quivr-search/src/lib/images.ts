@@ -1,4 +1,5 @@
 import { request } from "./search.ts";
+import { partContentUrl } from "./explore.ts";
 import type { Exclusion } from "./corpora";
 import type { SearchResponse } from "../types";
 
@@ -8,6 +9,8 @@ export interface ImageMedia {
   blob_id?: string;
   width?: number;
   height?: number;
+  thumbnail_url?: string;
+  thumbnail_expires_at?: string;
 }
 
 export interface ImageItem {
@@ -94,6 +97,84 @@ export function formatImageTiming(
   const label = mode === "text_to_image" ? "Texte → Image" : "Image → Image";
   if (typeof ms !== "number" || !Number.isFinite(ms)) return label;
   return `${Math.round(ms)} ms · ${label}`;
+}
+
+const UNSAFE_ORIGIN_TOKEN = /[\u0000-\u001f\u007f\s*,;'"]/;
+const UNSAFE_AUTHORITY_CHARS = /[/?#@\\]/;
+
+function normalizeAllowedOrigins(allowedOrigins: Iterable<string>): Set<string> {
+  const allowed = new Set<string>();
+  for (const entry of allowedOrigins) {
+    if (typeof entry !== "string") continue;
+    const token = entry.trim();
+    if (!token || UNSAFE_ORIGIN_TOKEN.test(token)) continue;
+    try {
+      const parsed = new URL(token);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (!token.toLowerCase().startsWith(`${parsed.protocol}//`)) continue;
+      const authority = token.slice(parsed.protocol.length + 2);
+      if (
+        !authority ||
+        UNSAFE_AUTHORITY_CHARS.test(authority) ||
+        !parsed.hostname ||
+        parsed.hostname.includes("*") ||
+        parsed.username ||
+        parsed.password ||
+        parsed.port === "0" ||
+        parsed.pathname !== "/" ||
+        parsed.search !== "" ||
+        parsed.hash !== "" ||
+        parsed.origin === "null"
+      )
+        continue;
+      allowed.add(parsed.origin);
+    } catch {
+      // Ignore malformed origin entries.
+    }
+  }
+  return allowed;
+}
+
+/** Same-origin BFF proxy URL for an image item's thumbnail. */
+export function proxyThumbnailUrlOf(
+  item: Pick<ImageItem, "record_id" | "version_id" | "media">,
+): string {
+  return partContentUrl(item.record_id, item.version_id, item.media.part_key, "thumbnail");
+}
+
+/**
+ * Resolve the thumbnail URL to render in `<img>`:
+ * prefers a validated direct `media.thumbnail_url` (same-origin `/...` path or
+ * `http(s)://` URL matching `allowedOrigins` when supplied) and falls back to
+ * the BFF proxy URL otherwise.
+ */
+export function thumbnailUrlOf(
+  item: Pick<ImageItem, "record_id" | "version_id" | "media">,
+  allowedOrigins?: Iterable<string>,
+): string {
+  const proxy = proxyThumbnailUrlOf(item);
+  const raw = typeof item.media.thumbnail_url === "string" ? item.media.thumbnail_url.trim() : "";
+  if (!raw) return proxy;
+  if (raw.startsWith("/")) {
+    return raw.startsWith("//") || raw.startsWith("/\\") || /\s/.test(raw) ? proxy : raw;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    )
+      return proxy;
+    if (allowedOrigins !== undefined) {
+      const allowed = normalizeAllowedOrigins(allowedOrigins);
+      if (!allowed.has(parsed.origin)) return proxy;
+    }
+    return raw;
+  } catch {
+    return proxy;
+  }
 }
 
 /** Format a date in compact French editorial style. */

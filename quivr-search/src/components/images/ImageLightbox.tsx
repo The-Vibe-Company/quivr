@@ -21,6 +21,8 @@ import {
 import {
   formatImageDate,
   formatScore,
+  proxyThumbnailUrlOf,
+  thumbnailUrlOf,
   type ImageItem,
 } from "../../lib/images";
 import { loadRecord, loadVersion, peekVersion } from "../../lib/recordCache";
@@ -102,7 +104,13 @@ async function loadImageVersion(recordId: string, versionId: string) {
 
 function LightboxMedia({ item, headline }: { item: ImageItem; headline: string }) {
   const [preview, setPreview] = useState<"loading" | "ready" | "failed">("loading");
-  const [thumbnailFailed, setThumbnailFailed] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [failedProxyUrl, setFailedProxyUrl] = useState<string | null>(null);
+  const directUrl = thumbnailUrlOf(item);
+  const proxyUrl = proxyThumbnailUrlOf(item);
+  const usingDirect = directUrl !== proxyUrl && failedUrl !== directUrl;
+  const thumbnailSrc = usingDirect ? directUrl : proxyUrl;
+  const thumbnailFailed = !usingDirect && failedProxyUrl === proxyUrl;
   if (preview === "failed" && thumbnailFailed) {
     return (
       <div className="img-lightbox-fallback">
@@ -117,12 +125,15 @@ function LightboxMedia({ item, headline }: { item: ImageItem; headline: string }
     <div className="img-lightbox-media">
       {preview !== "ready" && !thumbnailFailed && (
         <img
-          src={imageUrl(item, "thumbnail")}
+          src={thumbnailSrc}
           alt={headline}
           width={item.media.width}
           height={item.media.height}
           decoding="async"
-          onError={() => setThumbnailFailed(true)}
+          onError={() => {
+            if (usingDirect) setFailedUrl(directUrl);
+            else setFailedProxyUrl(proxyUrl);
+          }}
         />
       )}
       {preview !== "failed" && (

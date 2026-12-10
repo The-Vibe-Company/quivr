@@ -1,9 +1,8 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Sparkle } from "@phosphor-icons/react";
 import { loadRecord } from "../../lib/recordCache";
 import { APIError } from "../../lib/search";
-import { partContentUrl } from "../../lib/explore";
-import { formatImageDate, formatScore, type ImageItem } from "../../lib/images";
+import { formatImageDate, formatScore, proxyThumbnailUrlOf, thumbnailUrlOf, type ImageItem } from "../../lib/images";
 import "../../images.css";
 
 // Panoramas and tall portraits are cropped to these shapes, never beyond.
@@ -24,12 +23,13 @@ export interface PhotoTileInfo {
   corpus: string;
   meta: string;
   thumbnail: string;
+  proxyThumbnail: string;
 }
 
 export function photoTileInfo(
   item: ImageItem,
   corpusName: (id: string) => string,
-  thumbnailOf: (item: ImageItem) => string,
+  thumbnailOf: (item: ImageItem) => string = thumbnailUrlOf,
 ): PhotoTileInfo {
   return {
     shape: shapeOf(item),
@@ -37,10 +37,9 @@ export function photoTileInfo(
     corpus: item.corpus_id ? corpusName(item.corpus_id) : "",
     meta: [item.source || corpusName(item.corpus_id), formatImageDate(item.created_at)].filter(Boolean).join(" · "),
     thumbnail: thumbnailOf(item),
+    proxyThumbnail: proxyThumbnailUrlOf(item),
   };
 }
-
-const thumbnailOf = (item: ImageItem) => partContentUrl(item.record_id, item.version_id, item.media.part_key, "thumbnail");
 
 /** Reading a photo's record ahead waits this long on a tile, so sweeping across the grid reads nothing. */
 const WARM_DELAY_MS = 80;
@@ -88,7 +87,7 @@ export function PhotoGrid({
   useEffect(() => () => clearTimeout(timer.current), [items]);
   const open = useCallback((index: number) => latest.current.onOpen(index), []);
   const similar = useCallback((item: ImageItem, blobId: string) => latest.current.onSimilar(item, blobId), []);
-  const tiles = useMemo(() => items.map((item) => photoTileInfo(item, corpusName, thumbnailOf)), [items, corpusName]);
+  const tiles = useMemo(() => items.map((item) => photoTileInfo(item, corpusName, thumbnailUrlOf)), [items, corpusName]);
 
   return (
     <ul className="photo-grid" role="list" aria-label={label}>
@@ -104,6 +103,7 @@ export function PhotoGrid({
             corpus={tile.corpus}
             meta={tile.meta}
             thumbnail={tile.thumbnail}
+            proxyThumbnail={tile.proxyThumbnail}
             onOpen={open}
             onSimilar={similar}
             onWarm={warm}
@@ -124,6 +124,7 @@ const PhotoTile = memo(function PhotoTile({
   corpus,
   meta,
   thumbnail,
+  proxyThumbnail,
   onOpen,
   onSimilar,
   onWarm,
@@ -136,11 +137,14 @@ const PhotoTile = memo(function PhotoTile({
   corpus: string;
   meta: string;
   thumbnail: string;
+  proxyThumbnail: string;
   onOpen: (index: number) => void;
   onSimilar: (item: ImageItem, blobId: string) => void;
   onWarm: (item: ImageItem) => void;
   onCancelWarm: () => void;
 }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const src = failedUrl === thumbnail ? proxyThumbnail : thumbnail;
   const blobId = item.media.blob_id;
   return (
     <li className="photo-card" style={{ "--shape": shape } as CSSProperties}>
@@ -156,13 +160,16 @@ const PhotoTile = memo(function PhotoTile({
         aria-label={`Ouvrir l’image : ${item.headline}`}
       >
         <img
-          src={thumbnail}
+          src={src}
           alt={item.headline}
           width={item.media.width}
           height={item.media.height}
           loading={index < 6 ? "eager" : "lazy"}
           fetchPriority={index < 4 ? "high" : undefined}
           decoding="async"
+          onError={() => {
+            if (src !== proxyThumbnail) setFailedUrl(thumbnail);
+          }}
         />
       </button>
       <div className="photo-overlay">

@@ -4,6 +4,7 @@
 import { createRecordReads } from "./record-reads.mjs";
 import { describe } from "./feed.mjs";
 import { parseServerTiming } from "./phases.mjs";
+import { parseThumbnailImgOrigins } from "./csp.mjs";
 
 const DEFAULT_FEED_LIMIT = 60;
 const DEFAULT_SEARCH_LIMIT = 48;
@@ -57,13 +58,20 @@ const positiveDim = (value) =>
 const finiteNumber = (value) =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
-const validHttpUrl = (value) => {
+const validHttpUrl = (value, allowedOrigins) => {
+  if (!allowedOrigins || allowedOrigins.size === 0) return "";
   const raw = nonEmpty(value);
   if (!raw) return "";
   try {
     const parsed = new URL(raw);
-    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname)
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    )
       return "";
+    if (!allowedOrigins.has(parsed.origin)) return "";
     return raw;
   } catch {
     return "";
@@ -78,20 +86,23 @@ const proxyThumbnailUrl = (recordId, versionId, partKey) => {
   return `/demo/explore/records/${encodeURIComponent(r)}/versions/${encodeURIComponent(v)}/parts/${encodeURIComponent(p)}/content?variant=thumbnail`;
 };
 
-const withThumbnailUrl = (media, recordId, versionId) => {
+const withThumbnailUrl = (media, recordId, versionId, allowedOrigins) => {
   if (!media) return null;
-  const direct = validHttpUrl(media.thumbnail_url);
+  const direct = validHttpUrl(media.thumbnail_url, allowedOrigins);
   if (direct) return media.thumbnail_url === direct ? media : { ...media, thumbnail_url: direct };
   const fallback = proxyThumbnailUrl(recordId, versionId, media.part_key);
-  if (fallback) return { ...media, thumbnail_url: fallback };
-  if ("thumbnail_url" in media) {
-    const { thumbnail_url: _omit, ...rest } = media;
+  if (fallback) {
+    const { thumbnail_url: _omitUrl, thumbnail_expires_at: _omitExp, ...rest } = media;
+    return { ...rest, thumbnail_url: fallback };
+  }
+  if ("thumbnail_url" in media || "thumbnail_expires_at" in media) {
+    const { thumbnail_url: _omitUrl, thumbnail_expires_at: _omitExp, ...rest } = media;
     return rest;
   }
   return media;
 };
 
-const normalizeMedia = (raw) => {
+const normalizeMedia = (raw, allowedOrigins) => {
   if (!raw || typeof raw !== "object") return null;
   const partKey = nonEmpty(raw.part_key);
   if (!partKey) return null;
@@ -105,7 +116,7 @@ const normalizeMedia = (raw) => {
   const height = positiveDim(raw.height);
   if (width !== undefined) media.width = width;
   if (height !== undefined) media.height = height;
-  const thumbnailUrl = validHttpUrl(raw.thumbnail_url);
+  const thumbnailUrl = validHttpUrl(raw.thumbnail_url, allowedOrigins);
   if (thumbnailUrl) {
     media.thumbnail_url = thumbnailUrl;
     const expiresAt = validTimestamp(raw.thumbnail_expires_at);
@@ -267,8 +278,16 @@ const parseLimit = (raw, fallback) => {
   return Math.min(n, MAX_LIMIT);
 };
 
-export function createImages({ upstream, readable, history, records: recordReads = createRecordReads() }) {
+export function createImages({
+  upstream,
+  readable,
+  history,
+  records: recordReads = createRecordReads(),
+  thumbnailOrigins = [],
+}) {
   const { sources } = recordReads;
+  const allowedThumbnailOrigins = new Set(parseThumbnailImgOrigins(thumbnailOrigins));
+  const includeMediaParam = allowedThumbnailOrigins.size > 0 ? { include_media: true } : {};
   // Short-lived hint of corpora whose active generation rejects modality search
   // (used only to skip failing corpora on multi-corpus "Tous" requests).
   const noModalityUntil = new Map();
@@ -1108,14 +1127,14 @@ export function createImages({ upstream, readable, history, records: recordReads
               query,
               corpus_ids: corpusIds,
               limit,
-              include_media: true,
+              ...includeMediaParam,
               filter: { modalities: ["image"] },
             }
           : {
               query_blob_id: queryBlobId,
               corpus_ids: corpusIds,
               limit,
-              include_media: true,
+              ...includeMediaParam,
               filter: { modalities: ["image"] },
             };
 
@@ -1194,7 +1213,7 @@ export function createImages({ upstream, readable, history, records: recordReads
             query,
             corpus_ids: ids,
             limit,
-            include_media: true,
+            ...includeMediaParam,
             filter: {
               metadata: [
                 { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
@@ -1249,7 +1268,7 @@ export function createImages({ upstream, readable, history, records: recordReads
             query_blob_id: queryBlobId,
             corpus_ids: ids,
             limit,
-            include_media: true,
+            ...includeMediaParam,
             filter: {
               metadata: [
                 { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
@@ -1270,7 +1289,7 @@ export function createImages({ upstream, readable, history, records: recordReads
               query_blob_id: queryBlobId,
               corpus_ids: ids,
               limit: overfetchLimit,
-              include_media: true,
+              ...includeMediaParam,
             }, true);
           }
         }
@@ -1314,7 +1333,7 @@ export function createImages({ upstream, readable, history, records: recordReads
       const uncaptioned = [];
       for (let index = 0; index < hits.length; index++) {
         const hit = hits[index];
-        const hitMedia = normalizeMedia(hit.media);
+        const hitMedia = normalizeMedia(hit.media, allowedThumbnailOrigins);
         const metadata = hit.common_metadata;
         const hitHeadline = nonEmpty(hit.headline) || nonEmpty(hit.title) || nonEmpty(metadata?.title);
         const hitCaption = nonEmpty(hit.caption) || nonEmpty(metadata?.caption);
@@ -1350,7 +1369,7 @@ export function createImages({ upstream, readable, history, records: recordReads
             caption: hasCaption ? hitCaption : "",
             source: sourceName,
             created_at: createdAt,
-            media: withThumbnailUrl(hitMedia, hit.record_id, hit.version_id),
+            media: withThumbnailUrl(hitMedia, hit.record_id, hit.version_id, allowedThumbnailOrigins),
             modality,
             rank,
             ...(score !== undefined ? { score } : {}),
@@ -1409,6 +1428,7 @@ export function createImages({ upstream, readable, history, records: recordReads
             hitMedia ? { ...(baseMedia || {}), ...hitMedia } : base?.media || null,
             hit.record_id,
             hit.version_id || versionData.version_id,
+            allowedThumbnailOrigins,
           );
           if (mergedMedia) {
             const headline = hitHeadline || base?.headline || hit.record_id;
@@ -1446,7 +1466,7 @@ export function createImages({ upstream, readable, history, records: recordReads
             caption: caption && caption !== headline ? caption : "",
             source: sourceName || nonEmpty(source?.namespace),
             created_at: createdAt,
-            media: withThumbnailUrl(hitMedia, hit.record_id, hit.version_id),
+            media: withThumbnailUrl(hitMedia, hit.record_id, hit.version_id, allowedThumbnailOrigins),
             modality,
             rank,
             ...(score !== undefined ? { score } : {}),

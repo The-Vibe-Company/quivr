@@ -23,6 +23,7 @@ import { demoCorpora } from "./corpora.mjs";
 import { createExplorer, createHistory, FROM_SEARCH_CACHE } from "./explore.mjs";
 import { createImages } from "./images.mjs";
 import { createRecordReads } from "./record-reads.mjs";
+import { buildPageCsp, parseThumbnailImgOrigins } from "./csp.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "dist");
 const core = process.env.QUIVR_API_URL?.replace(/\/$/, "");
@@ -225,11 +226,20 @@ const explorer = createExplorer({
   profiles: () => profiles("/v0/search/profiles"),
   facetAccuracy: process.env.QUIVR_DEMO_FACET_ACCURACY,
 });
+const thumbnailImgOrigins = parseThumbnailImgOrigins(
+  process.env.QUIVR_THUMBNAIL_IMG_ORIGINS,
+  (token) =>
+    console.warn(
+      `QUIVR_THUMBNAIL_IMG_ORIGINS: ignoring invalid origin ${JSON.stringify(token)}`,
+    ),
+);
+const pageCsp = buildPageCsp(thumbnailImgOrigins);
 const images = createImages({
   upstream: (...args) => upstream(...args),
   readable,
   history,
   records: recordReads,
+  thumbnailOrigins: thumbnailImgOrigins,
 });
 // The plugins the engine runs, for the Admin tab's Plugins section (THE-797).
 const plugins = activePlugins({ upstream: (...args) => upstream(...args) });
@@ -1686,10 +1696,7 @@ const server = http.createServer((req, res) =>
 async function handle(req, res) {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "same-origin");
-  res.setHeader(
-    "Content-Security-Policy",
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-  );
+  res.setHeader("Content-Security-Policy", pageCsp);
   try {
     const url = new URL(req.url, "http://localhost");
     const path = url.pathname;
