@@ -7,6 +7,60 @@ import { APIError } from "./search";
 const REFRESH_MS = 60000;
 const BUILDING_MS = 1000;
 
+export interface PageVisibility {
+  readonly visibilityState: DocumentVisibilityState;
+  addEventListener(type: "visibilitychange", listener: () => void): void;
+  removeEventListener(type: "visibilitychange", listener: () => void): void;
+}
+
+const currentVisibility = (): PageVisibility | null =>
+  typeof document === "undefined" ? null : document;
+
+/**
+ * Runs `refresh` every `delay` milliseconds while the page is visible. A hidden
+ * tab holds its timer; showing the page refreshes once and resumes. Returns the
+ * teardown that clears the timer and its listener.
+ */
+export function pollWhileVisible(
+  refresh: () => void,
+  delay: number | (() => number),
+  source: PageVisibility | null = currentVisibility(),
+) {
+  const wait = typeof delay === "function" ? delay : () => delay;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const arm = (ms: number) => {
+    if (stopped) return;
+    clear();
+    timer = setTimeout(() => {
+      timer = null;
+      if (stopped) return;
+      if (source?.visibilityState !== "hidden") refresh();
+      if (!stopped) arm(wait());
+    }, ms);
+  };
+  const onVisibility = () => {
+    if (stopped) return;
+    if (source?.visibilityState === "hidden") clear();
+    else arm(0);
+  };
+  if (source) {
+    if (source.visibilityState !== "hidden") arm(wait());
+    source.addEventListener("visibilitychange", onVisibility);
+  }
+  return () => {
+    stopped = true;
+    clear();
+    source?.removeEventListener("visibilitychange", onVisibility);
+  };
+}
+
 /**
  * The answer for `key` (null asks nothing), the previous one meanwhile:
  * `current` says whether it answers this key.
@@ -76,13 +130,12 @@ export function useNumbers<T extends { building: boolean }>(
 
   useEffect(() => {
     if (key === null) return;
-    const timer = setTimeout(
+    return pollWhileVisible(
       () => {
         if (!busy.current) setTick((n) => n + 1);
       },
-      data?.value.building ? BUILDING_MS : REFRESH_MS,
+      () => (data?.value.building ? BUILDING_MS : REFRESH_MS),
     );
-    return () => clearTimeout(timer);
   }, [key, data, tick, failures]);
 
   const firstArrivals = useRef(arrivals);
@@ -96,6 +149,8 @@ export function useNumbers<T extends { building: boolean }>(
     }
     const wait = Math.max(0, fetched.current + every - Date.now());
     const timer = setTimeout(() => {
+      // Showing the page refreshes anyway; a hidden tab asks nothing.
+      if (currentVisibility()?.visibilityState === "hidden") return;
       // An answer on its way may predate the arrival: ask again once it is in.
       if (busy.current) again.current = true;
       else setTick((n) => n + 1);

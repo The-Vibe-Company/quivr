@@ -1,8 +1,9 @@
 // The feed's days as Quivr stores them: how many articles each day holds,
 // counted by the engine, and the articles of one picked day, loaded page by
 // page. The live feed only holds the latest articles; these reach the rest.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError } from "../../lib/search";
+import { pollWhileVisible } from "../../lib/numbers";
 import {
   fetchFeedDays,
   fetchFeedPage,
@@ -70,8 +71,7 @@ export function useDayCounts(today: string, scope: string, onUnauthorized: () =>
     return () => controller.abort();
   }, [today, ask, scope]);
   useEffect(() => {
-    const timer = setInterval(() => setAsk((n) => n + 1), REFRESH_MS);
-    return () => clearInterval(timer);
+    return pollWhileVisible(() => setAsk((n) => n + 1), REFRESH_MS);
   }, []);
   const refresh = useCallback(() => {
     if (Date.now() - fetched.current >= STALE_MS) setAsk((n) => n + 1);
@@ -87,14 +87,20 @@ export function useDayCounts(today: string, scope: string, onUnauthorized: () =>
 export function useLiveSince(items: FeedItem[]) {
   const firstSeen = useRef(new Map<string, string>());
   // Only articles still shown are kept, so one that comes back is dated anew.
-  const next = new Map<string, string>();
-  for (const item of items) {
-    const seen = firstSeen.current.get(item.record_id);
-    const at = seen && (!item.received_at || seen < item.received_at) ? seen : item.received_at;
-    if (at) next.set(item.record_id, at);
-  }
-  firstSeen.current = next;
-  return (asOf: string) => items.filter((item) => (next.get(item.record_id) || "") > asOf);
+  const next = useMemo(() => {
+    const kept = new Map<string, string>();
+    for (const item of items) {
+      const seen = firstSeen.current.get(item.record_id);
+      const at = seen && (!item.received_at || seen < item.received_at) ? seen : item.received_at;
+      if (at) kept.set(item.record_id, at);
+    }
+    firstSeen.current = kept;
+    return kept;
+  }, [items]);
+  return useCallback(
+    (asOf: string) => items.filter((item) => (next.get(item.record_id) || "") > asOf),
+    [items, next],
+  );
 }
 
 /** The articles of one day ("" for none), newest first, a page at a time. */
