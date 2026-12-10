@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/audit"
@@ -72,13 +74,95 @@ type sourceSnapshot struct {
 	expires        time.Time
 	sources        []sourceGrant
 	recordOverride bool
+
+	// Precomputed partition index populated once per loaded snapshot before
+	// publication, so concurrent Sources calls remain read-only.
+	prepared            bool
+	publicCount         int
+	restrictedCount     int
+	allNamespaces       []string
+	publicNamespaces    []string
+	nonPublicNamespaces []string
+	publicBits          []uint64
+	byPrincipal         map[string][]uint32
 }
 
-// sourceEntry is a cached source partition in the cache's recency list.
-type sourceEntry struct {
-	key      visibilityCorpus
-	snapshot sourceSnapshot
+// prepare builds immutable partition lookup tables once per loaded snapshot.
+func (s *sourceSnapshot) prepare() {
+	n := len(s.sources)
+	s.prepared = true
+	s.publicCount = 0
+	s.restrictedCount = 0
+	s.allNamespaces = nil
+	s.publicNamespaces = nil
+	s.nonPublicNamespaces = nil
+	s.publicBits = nil
+	s.byPrincipal = nil
+	if n == 0 {
+		return
+	}
+	var pubCount, resCount, totalGrantPrincipals int
+	for i := range s.sources {
+		g := &s.sources[i].grant
+		switch g.Visibility {
+		case visibility.Public:
+			pubCount++
+		case visibility.Restricted:
+			if len(g.AllowedPrincipals) > 0 {
+				resCount++
+				totalGrantPrincipals += len(g.AllowedPrincipals)
+			}
+		}
+	}
+	s.publicCount = pubCount
+	s.restrictedCount = resCount
+	s.allNamespaces = make([]string, n)
+	if pubCount > 0 {
+		s.publicNamespaces = make([]string, 0, pubCount)
+	}
+	if nonPubCount := n - pubCount; nonPubCount > 0 {
+		s.nonPublicNamespaces = make([]string, 0, nonPubCount)
+	}
+	if resCount > 0 {
+		s.byPrincipal = make(map[string][]uint32, min(totalGrantPrincipals, 256))
+		if pubCount > 0 {
+			s.publicBits = make([]uint64, (n+63)/64)
+		}
+	}
+	for i := range s.sources {
+		src := &s.sources[i]
+		s.allNamespaces[i] = src.namespace
+		switch src.grant.Visibility {
+		case visibility.Public:
+			s.publicNamespaces = append(s.publicNamespaces, src.namespace)
+			if s.publicBits != nil {
+				s.publicBits[uint(i)>>6] |= uint64(1) << (uint(i) & 63)
+			}
+		case visibility.Restricted:
+			s.nonPublicNamespaces = append(s.nonPublicNamespaces, src.namespace)
+			idx := uint32(i)
+			for _, p := range src.grant.AllowedPrincipals {
+				indices := s.byPrincipal[p]
+				if len(indices) == 0 || indices[len(indices)-1] != idx {
+					s.byPrincipal[p] = append(indices, idx)
+				}
+			}
+		default:
+			s.nonPublicNamespaces = append(s.nonPublicNamespaces, src.namespace)
+		}
+	}
 }
+
+// sourceEntry is an immutable cached source partition in the cache's recency
+// list. Readers mark referenced atomically without taking VisibilityStore.mu;
+// eviction uses it as a second-chance bit.
+type sourceEntry struct {
+	key        visibilityCorpus
+	snapshot   sourceSnapshot
+	referenced atomic.Bool
+}
+
+type sourceFastMap map[visibilityCorpus]*sourceEntry
 
 // sourceFlight is one in-progress load of a source partition. Callers that
 // find it under the current cache revision wait for it instead of loading.
@@ -99,10 +183,12 @@ var errSourceLoadInterrupted = errors.New("visibility source load did not comple
 
 // VisibilityStore caches only the projection's source partition. Canonical
 // reads always authorize against committed rows in their own SQL snapshot.
-// Concurrent misses on one partition share one load; a full cache evicts its
-// least recently used partitions, expired ones first from the cold end.
+// Cache hits read an immutable snapshot map lock-free and mark an atomic
+// second-chance bit; concurrent misses on one partition share one load, and a
+// full cache evicts expired entries first, then unreferenced cold entries.
 type VisibilityStore struct {
 	Pool     *pgxpool.Pool
+	fast     atomic.Pointer[sourceFastMap]
 	mu       sync.Mutex
 	cache    map[visibilityCorpus]*list.Element
 	lru      list.List // of *sourceEntry, most recently used first
@@ -161,23 +247,118 @@ func (s *VisibilityStore) invalidate(key visibilityCorpus) {
 	if e, ok := s.cache[key]; ok {
 		s.lru.Remove(e)
 		delete(s.cache, key)
+		s.publishFast()
 	}
 }
 
 func (s *VisibilityStore) Sources(ctx context.Context, org, id string, principals []string) (visibility.Sources, error) {
-	snapshot, err := s.snapshot(ctx, visibilityCorpus{org, id})
+	return s.sourcesUsing(ctx, visibilityCorpus{org, id}, principals, s.loadSources)
+}
+
+func (s *VisibilityStore) sourcesUsing(ctx context.Context, key visibilityCorpus, principals []string, load func(context.Context, visibilityCorpus) (sourceSnapshot, error)) (visibility.Sources, error) {
+	snapshot, err := s.snapshotPtrUsing(ctx, key, load)
 	if err != nil {
 		return visibility.Sources{}, err
 	}
+	return partitionSources(snapshot, principals), nil
+}
+
+func partitionSources(snapshot *sourceSnapshot, principals []string) visibility.Sources {
 	out := visibility.Sources{RecordOverride: snapshot.recordOverride, Revision: snapshot.revision}
-	for _, source := range snapshot.sources {
-		if source.grant.Allows(principals) {
-			out.Allowed = append(out.Allowed, source.namespace)
-		} else {
-			out.Denied = append(out.Denied, source.namespace)
+	n := len(snapshot.sources)
+	if n == 0 {
+		return out
+	}
+	if !snapshot.prepared {
+		out.Allowed = make([]string, 0, n)
+		out.Denied = make([]string, 0, n)
+		for i := range snapshot.sources {
+			src := &snapshot.sources[i]
+			if src.grant.Allows(principals) {
+				out.Allowed = append(out.Allowed, src.namespace)
+			} else {
+				out.Denied = append(out.Denied, src.namespace)
+			}
+		}
+		if len(out.Allowed) == 0 {
+			out.Allowed = nil
+		}
+		if len(out.Denied) == 0 {
+			out.Denied = nil
+		}
+		return out
+	}
+	if snapshot.restrictedCount == 0 || len(principals) == 0 {
+		out.Allowed, out.Denied = clonePublicSplit(snapshot.publicNamespaces, snapshot.nonPublicNamespaces)
+		return out
+	}
+
+	var stackBits [4]uint64
+	words := (n + 63) / 64
+	var matched []uint64
+	if words <= len(stackBits) {
+		matched = stackBits[:words]
+	} else {
+		matched = make([]uint64, words)
+	}
+
+	matchedRestricted := 0
+	for _, p := range principals {
+		for _, idx := range snapshot.byPrincipal[p] {
+			word := idx >> 6
+			mask := uint64(1) << (idx & 63)
+			if matched[word]&mask == 0 {
+				matched[word] |= mask
+				matchedRestricted++
+				if matchedRestricted == snapshot.restrictedCount {
+					goto build
+				}
+			}
 		}
 	}
-	return out, nil
+
+build:
+	if matchedRestricted == 0 {
+		out.Allowed, out.Denied = clonePublicSplit(snapshot.publicNamespaces, snapshot.nonPublicNamespaces)
+		return out
+	}
+	allowedCount := snapshot.publicCount + matchedRestricted
+	if allowedCount == n {
+		out.Allowed = slices.Clone(snapshot.allNamespaces)
+		return out
+	}
+	if snapshot.publicBits != nil {
+		for w := range matched {
+			matched[w] |= snapshot.publicBits[w]
+		}
+	}
+	buf := make([]string, n)
+	ai, di := 0, allowedCount
+	for i, ns := range snapshot.allNamespaces {
+		if matched[uint(i)>>6]&(uint64(1)<<(uint(i)&63)) != 0 {
+			buf[ai] = ns
+			ai++
+		} else {
+			buf[di] = ns
+			di++
+		}
+	}
+	out.Allowed = buf[:ai:ai]
+	out.Denied = buf[allowedCount:di:n]
+	return out
+}
+
+func clonePublicSplit(pub, nonPub []string) (allowed, denied []string) {
+	if len(pub) == 0 {
+		return nil, slices.Clone(nonPub)
+	}
+	if len(nonPub) == 0 {
+		return slices.Clone(pub), nil
+	}
+	buf := make([]string, len(pub)+len(nonPub))
+	copy(buf, pub)
+	copy(buf[len(pub):], nonPub)
+	return buf[:len(pub):len(pub)], buf[len(pub):len(buf):len(buf)]
 }
 
 func (s *VisibilityStore) snapshot(ctx context.Context, key visibilityCorpus) (sourceSnapshot, error) {
@@ -185,14 +366,30 @@ func (s *VisibilityStore) snapshot(ctx context.Context, key visibilityCorpus) (s
 }
 
 func (s *VisibilityStore) snapshotUsing(ctx context.Context, key visibilityCorpus, load func(context.Context, visibilityCorpus) (sourceSnapshot, error)) (sourceSnapshot, error) {
+	snapshot, err := s.snapshotPtrUsing(ctx, key, load)
+	if err != nil {
+		return sourceSnapshot{}, err
+	}
+	return *snapshot, nil
+}
+
+func (s *VisibilityStore) snapshotPtrUsing(ctx context.Context, key visibilityCorpus, load func(context.Context, visibilityCorpus) (sourceSnapshot, error)) (*sourceSnapshot, error) {
 	for {
 		start := time.Now()
+		if m := s.fast.Load(); m != nil {
+			if entry := (*m)[key]; entry != nil && start.Before(entry.snapshot.expires) {
+				if !entry.referenced.Load() {
+					entry.referenced.Store(true)
+				}
+				return &entry.snapshot, nil
+			}
+		}
 		s.mu.Lock()
 		if e, ok := s.cache[key]; ok {
 			if entry := e.Value.(*sourceEntry); start.Before(entry.snapshot.expires) {
 				s.lru.MoveToFront(e)
 				s.mu.Unlock()
-				return entry.snapshot, nil
+				return &entry.snapshot, nil
 			}
 		}
 		f := s.flights[key]
@@ -213,17 +410,17 @@ func (s *VisibilityStore) snapshotUsing(ctx context.Context, key visibilityCorpu
 		select {
 		case <-f.done:
 		case <-ctx.Done():
-			return sourceSnapshot{}, ctx.Err()
+			return nil, ctx.Err()
 		}
 		if f.current {
-			return f.snapshot, nil
+			return &f.snapshot, nil
 		}
 		if f.err != nil && !f.abandoned {
-			return sourceSnapshot{}, f.err
+			return nil, f.err
 		}
 		// An invalidation raced the load, or its caller gave up: load again.
 		if err := ctx.Err(); err != nil {
-			return sourceSnapshot{}, err
+			return nil, err
 		}
 	}
 }
@@ -254,22 +451,38 @@ func (s *VisibilityStore) fly(ctx context.Context, key visibilityCorpus, f *sour
 		close(f.done)
 	}()
 	f.snapshot, f.err = load(ctx, key)
+	if f.err == nil {
+		f.snapshot.prepare()
+	}
 	f.abandoned = f.err != nil && ctx.Err() != nil
 	panicking = false
 }
 
 // store caches a snapshot as the most recently used. It holds s.mu.
 func (s *VisibilityStore) store(key visibilityCorpus, snapshot sourceSnapshot) {
+	entry := &sourceEntry{key: key, snapshot: snapshot}
 	if e, ok := s.cache[key]; ok {
-		e.Value.(*sourceEntry).snapshot = snapshot
+		e.Value = entry
 		s.lru.MoveToFront(e)
+		s.publishFast()
 		return
 	}
 	now := time.Now()
+	chances := len(s.cache)
 	for e := s.lru.Back(); e != nil; e = s.lru.Back() {
 		cold := e.Value.(*sourceEntry)
-		if len(s.cache) < sourceCacheEntries && now.Before(cold.snapshot.expires) {
+		if !now.Before(cold.snapshot.expires) {
+			s.lru.Remove(e)
+			delete(s.cache, cold.key)
+			continue
+		}
+		if len(s.cache) < sourceCacheEntries {
 			break
+		}
+		if chances > 0 && cold.referenced.Swap(false) {
+			chances--
+			s.lru.MoveToFront(e)
+			continue
 		}
 		s.lru.Remove(e)
 		delete(s.cache, cold.key)
@@ -277,7 +490,21 @@ func (s *VisibilityStore) store(key visibilityCorpus, snapshot sourceSnapshot) {
 	if s.cache == nil {
 		s.cache = make(map[visibilityCorpus]*list.Element)
 	}
-	s.cache[key] = s.lru.PushFront(&sourceEntry{key: key, snapshot: snapshot})
+	s.cache[key] = s.lru.PushFront(entry)
+	s.publishFast()
+}
+
+// publishFast publishes an immutable read snapshot of s.cache. It holds s.mu.
+func (s *VisibilityStore) publishFast() {
+	if len(s.cache) == 0 {
+		s.fast.Store(nil)
+		return
+	}
+	next := make(sourceFastMap, len(s.cache))
+	for k, e := range s.cache {
+		next[k] = e.Value.(*sourceEntry)
+	}
+	s.fast.Store(&next)
 }
 
 func (s *VisibilityStore) loadSources(ctx context.Context, key visibilityCorpus) (sourceSnapshot, error) {
