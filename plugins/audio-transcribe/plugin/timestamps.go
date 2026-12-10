@@ -90,8 +90,106 @@ func timestampSegments(parts []bodyPart, timestamps []positionedTimestamp, group
 	return segments
 }
 
+const (
+	timestampSegmentJSONOverhead  = len(`{"part_key":,"start_rune":,"end_rune":,"start_ms":,"end_ms":,"text":}`)
+	timestampSegmentSpeakerKeyLen = len(`,"speaker":`)
+)
+
+// jsonASCIIExtra stores the extra bytes added by encoding/json.Marshal (with
+// HTML escaping enabled) for each ASCII byte.
+var jsonASCIIExtra = [utf8.RuneSelf]uint8{
+	0x00: 5, 0x01: 5, 0x02: 5, 0x03: 5, 0x04: 5, 0x05: 5, 0x06: 5, 0x07: 5,
+	'\b': 1, '\t': 1, '\n': 1, 0x0b: 5, '\f': 1, '\r': 1, 0x0e: 5, 0x0f: 5,
+	0x10: 5, 0x11: 5, 0x12: 5, 0x13: 5, 0x14: 5, 0x15: 5, 0x16: 5, 0x17: 5,
+	0x18: 5, 0x19: 5, 0x1a: 5, 0x1b: 5, 0x1c: 5, 0x1d: 5, 0x1e: 5, 0x1f: 5,
+	'"': 1, '&': 5, '<': 5, '>': 5, '\\': 1,
+}
+
+// jsonInvalidUTF8Extra is the extra byte count encoding/json.Marshal adds per
+// invalid UTF-8 byte (+2 for raw U+FFFD in jsonv2, +5 for \ufffd in jsonv1).
+var jsonInvalidUTF8Extra = func() int {
+	encoded, _ := json.Marshal(string([]byte{0xff}))
+	return len(encoded) - 3
+}()
+
+// jsonStringLen returns the exact byte length of encoding/json.Marshal(s).
+func jsonStringLen(s string) int {
+	n := len(s) + 2
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			n += int(jsonASCIIExtra[b])
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			n += jsonInvalidUTF8Extra
+		} else if r == '\u2028' || r == '\u2029' {
+			n += 3 // 3-byte UTF-8 sequence encodes as \u2028 or \u2029 (6 bytes).
+		}
+		i += size
+	}
+	return n
+}
+
+// jsonIntLen returns the exact byte length of encoding/json.Marshal(v).
+func jsonIntLen(v int) int {
+	n := 0
+	var u uint
+	if v < 0 {
+		n = 1
+		u = uint(-v)
+	} else {
+		u = uint(v)
+	}
+	switch {
+	case u < 10:
+		return n + 1
+	case u < 100:
+		return n + 2
+	case u < 1_000:
+		return n + 3
+	case u < 10_000:
+		return n + 4
+	case u < 100_000:
+		return n + 5
+	case u < 1_000_000:
+		return n + 6
+	case u < 10_000_000:
+		return n + 7
+	case u < 100_000_000:
+		return n + 8
+	case u < 1_000_000_000:
+		return n + 9
+	}
+	n += 10
+	for u /= 1_000_000_000; u >= 10; u /= 10 {
+		n++
+	}
+	return n
+}
+
+// timestampSegmentJSONLen returns the exact byte length of encoding/json.Marshal(segment).
+func timestampSegmentJSONLen(segment timestampSegment) int {
+	n := timestampSegmentJSONOverhead +
+		jsonStringLen(segment.PartKey) +
+		jsonIntLen(segment.StartRune) +
+		jsonIntLen(segment.EndRune) +
+		jsonIntLen(segment.StartMS) +
+		jsonIntLen(segment.EndMS) +
+		jsonStringLen(segment.Text)
+	if segment.Speaker != "" {
+		n += timestampSegmentSpeakerKeyLen + jsonStringLen(segment.Speaker)
+	}
+	return n
+}
+
 func packTimestamps(parts []bodyPart, timestamps []positionedTimestamp, groupWords, compact bool) ([]timestampSegment, bool) {
-	segments := make([]timestampSegment, 0)
+	capHint := min(len(timestamps), maxTimestampSegments)
+	if groupWords && capHint > 16 {
+		capHint = min(max(len(timestamps)/16, 16), maxTimestampSegments)
+	}
+	segments := make([]timestampSegment, 0, capHint)
 	var pending timestampSegment
 	var pendingWord bool
 	part, byteOffset, runeOffset, groupStart := 0, 0, 0, 0
@@ -101,8 +199,7 @@ func packTimestamps(parts []bodyPart, timestamps []positionedTimestamp, groupWor
 		if pending.Text == "" {
 			return true
 		}
-		encoded, _ := json.Marshal(pending)
-		used += len(encoded) + 1
+		used += timestampSegmentJSONLen(pending) + 1
 		if used > timestampJSONBudget || len(segments) == maxTimestampSegments {
 			return false
 		}

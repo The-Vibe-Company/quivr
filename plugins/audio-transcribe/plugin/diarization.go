@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -55,6 +56,9 @@ func speakerTiming(text string, result transcription, duration float64, groupWor
 func alignSpeakerTiming(text string, timing []timedText, duration float64, words bool) []speakerSpan {
 	spans := make([]speakerSpan, 0, min(len(timing), maxTimestampSegments))
 	offset := 0
+	var lastRaw []byte
+	var lastID string
+	var speakerCache map[string]string
 	for _, item := range timing {
 		label := item.label()
 		startMS, endMS, ok := item.timestampRange(duration, words)
@@ -69,8 +73,37 @@ func alignSpeakerTiming(text string, timing []timedText, duration float64, words
 			continue
 		}
 		offset = start + len(label)
+		var speaker string
+		if len(item.Speaker) != 0 {
+			if len(lastRaw) != 0 && bytes.Equal(item.Speaker, lastRaw) {
+				speaker = lastID
+			} else if inner, handled := fastSpeakerBytes(item.Speaker); handled {
+				if len(inner) != 0 {
+					if id, ok := speakerCache[string(inner)]; ok {
+						speaker = id
+					} else {
+						speaker = string(inner)
+						if len(lastRaw) != 0 {
+							if speakerCache == nil {
+								speakerCache = make(map[string]string, 8)
+								if lastID != "" {
+									speakerCache[lastID] = lastID
+								}
+							}
+							if len(speakerCache) < maxSpeakers*2 {
+								speakerCache[speaker] = speaker
+							}
+						}
+					}
+				}
+				lastRaw, lastID = item.Speaker, speaker
+			} else {
+				speaker = item.speakerIDFallback()
+				lastRaw, lastID = item.Speaker, speaker
+			}
+		}
 		spans = append(spans, speakerSpan{
-			start: start, end: offset, startMS: startMS, endMS: endMS, speaker: item.speakerID(), word: words,
+			start: start, end: offset, startMS: startMS, endMS: endMS, speaker: speaker, word: words,
 		})
 	}
 	return spans
@@ -130,13 +163,13 @@ func packSpeakerBody(text string, timing, wordTiming []speakerSpan, groupWords b
 		number := numbers[speaker]
 		newSpeaker := speaker != "" && number == 0
 		if newSpeaker {
-			encoded, _ := json.Marshal(speaker)
-			if len(appearances) == maxSpeakers || speakerBytes+len(encoded)+1 > speakerJSONBudget {
+			encodedLen := jsonStringLen(speaker)
+			if len(appearances) == maxSpeakers || speakerBytes+encodedLen+1 > speakerJSONBudget {
 				speaker, newSpeaker = "", false
 			} else {
 				number = len(appearances) + 1
 				numbers[speaker] = number
-				speakerBytes += len(encoded) + 1
+				speakerBytes += encodedLen + 1
 			}
 		}
 
@@ -247,16 +280,86 @@ func (span speakerSpan) timestamp(label, speaker string, byteStart int) position
 
 func hasSpeaker(timing []timedText) bool {
 	for _, item := range timing {
-		if item.speakerID() != "" {
+		if item.hasSpeakerID() {
 			return true
 		}
 	}
 	return false
 }
 
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// fastSpeakerBytes parses an unescaped JSON string speaker label without
+// allocating. When handled is true, inner holds the validated speaker bytes
+// (or nil when raw cannot yield a valid speaker ID). When handled is false,
+// the caller must fall back to json.Unmarshal.
+func fastSpeakerBytes(raw json.RawMessage) (inner []byte, handled bool) {
+	b := []byte(raw)
+	for len(b) > 0 && isJSONSpace(b[0]) {
+		b = b[1:]
+	}
+	for len(b) > 0 && isJSONSpace(b[len(b)-1]) {
+		b = b[:len(b)-1]
+	}
+	if len(b) < 2 || b[0] != '"' || b[len(b)-1] != '"' {
+		// Only a JSON string literal can unmarshal into a non-empty Go string.
+		return nil, true
+	}
+	inner = b[1 : len(b)-1]
+	hasNonSpace := false
+	hasNonASCII := false
+	for _, c := range inner {
+		if c < utf8.RuneSelf {
+			if c < 0x20 || c == '\\' || c == '"' {
+				return nil, false
+			}
+			if c != ' ' {
+				hasNonSpace = true
+			}
+		} else {
+			hasNonASCII = true
+		}
+	}
+	if !hasNonASCII {
+		if !hasNonSpace || len(inner) > maxSpeakerRunes {
+			return nil, true
+		}
+		return inner, true
+	}
+	if !utf8.Valid(inner) {
+		// encoding/json coerces invalid UTF-8 bytes inside JSON strings to U+FFFD.
+		return nil, false
+	}
+	if len(bytes.TrimSpace(inner)) == 0 || utf8.RuneCount(inner) > maxSpeakerRunes {
+		return nil, true
+	}
+	return inner, true
+}
+
+func (item timedText) hasSpeakerID() bool {
+	inner, handled := fastSpeakerBytes(item.Speaker)
+	if handled {
+		return len(inner) != 0
+	}
+	return item.speakerIDFallback() != ""
+}
+
 func (item timedText) speakerID() string {
+	inner, handled := fastSpeakerBytes(item.Speaker)
+	if handled {
+		if len(inner) == 0 {
+			return ""
+		}
+		return string(inner)
+	}
+	return item.speakerIDFallback()
+}
+
+func (item timedText) speakerIDFallback() string {
 	var id string
-	if len(item.Speaker) == 0 || json.Unmarshal(item.Speaker, &id) != nil ||
+	if json.Unmarshal(item.Speaker, &id) != nil ||
 		strings.TrimSpace(id) == "" || utf8.RuneCountInString(id) > maxSpeakerRunes {
 		return ""
 	}
