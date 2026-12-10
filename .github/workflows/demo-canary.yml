@@ -1,5 +1,7 @@
 name: Demo canary
 'on':
+  schedule:
+  - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       skip_browser:
@@ -20,9 +22,26 @@ concurrency:
 env:
   npm_config_fetch_retries: '0'
 jobs:
+  performance:
+    name: Live demo performance
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 24.21.0
+    - name: Check facet freshness and search latency
+      env:
+        DEMO_URL: ${{ vars.DEMO_URL }}
+        DEMO_PASSWORD: ${{ secrets.DEMO_PASSWORD }}
+      run: node quivr-search/scripts/demo-canary.mjs
   canary:
     name: Demo tester army
-    if: (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && vars.DEMO_URL != ''
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && vars.DEMO_URL != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
