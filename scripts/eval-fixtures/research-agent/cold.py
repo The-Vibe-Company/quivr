@@ -110,7 +110,7 @@ def main():
     project = f"quivr-research-35977-{split}-{secrets.token_hex(4)}"
     ring = {"active": "local", "keys": [{"id": "local", "secret":
             base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")}]}
-    mcp_key, transcribe_key, demo_password = (secrets.token_hex(32) for _ in range(3))
+    eval_key, mcp_key, transcribe_key, demo_password = (secrets.token_hex(32) for _ in range(4))
     pins, children = [], []
 
     def write(path, data):
@@ -135,6 +135,10 @@ def main():
             path = self.directory / "secrets/QUIVR_API_KEYS"
             keys = json.loads(path.read_text())
             keys[mcp_key] = {"organization": "org_d", "actions": ["corpora:read", "content:read", "search:query"], "corpora": ["*"]}
+            keys[eval_key] = {
+                "organization": "org_d", "corpora": ["*"],
+                "actions": ["corpora:read", "corpora:write", "content:read", "content:write", "blobs:read", "blobs:write"],
+            }
             write(path, keys)
 
         def engine_environment(self, config):
@@ -235,7 +239,7 @@ def main():
             fields = [{"name": "archive_publication_date", "type": "datetime", "roles": ["filter"],
                        "source_pointer": "/extensions/quivr.metadata/data/published_at"}] if " Dated " in name else []
             req = urllib.request.Request(engine_url + "/v0/corpora", method="POST",
-                headers={"Authorization": "Bearer " + stack.state["demo"], "Content-Type": "application/json"},
+                headers={"Authorization": "Bearer " + eval_key, "Content-Type": "application/json"},
                 data=json.dumps({"name": name, "idempotency_key": name, "retrieval": {"fields": fields}}).encode())
             with urllib.request.urlopen(req, timeout=10) as response:
                 if response.status != 201 or not json.load(response).get("corpus_id"):
@@ -256,7 +260,7 @@ def main():
               split=split, model=model, model_api=MODEL_APIS[model], provider_verified=False))
         return subprocess.run(["node", cli, "--split", split, "--agent-url", agent_url, "--quivr-url", engine_url,
               "--model", model, "--mode", "deep", "--out", str(out)],
-              cwd=runner, env={**common, "QUIVR_EVAL_API_KEY": stack.state["demo"], "DEMO_PASSWORD": demo_password}).returncode
+              cwd=runner, env={**common, "QUIVR_EVAL_API_KEY": eval_key, "DEMO_PASSWORD": demo_password}).returncode
     finally:
         try:
             stack.down(reset=False)
