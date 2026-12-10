@@ -704,6 +704,9 @@ type routeCoverage struct {
 
 func (s Service) resolveCoverage(ctx context.Context, org string, routes []Route) ([]routeCoverage, error) {
 	ctx = s.coverageContext(ctx, org, routes)
+	if covered, batched, err := s.Coverage.spacesBatch(ctx, s.Registry, org, routes); batched {
+		return covered, err
+	}
 	covered := make([]routeCoverage, len(routes))
 	errs := readEach(ctx, len(routes), "registry.vector_spaces", func(ctx context.Context, i int) (err error) {
 		covered[i].spaces, covered[i].total, err = s.Coverage.spaces(ctx, s.Registry, org, routes[i])
