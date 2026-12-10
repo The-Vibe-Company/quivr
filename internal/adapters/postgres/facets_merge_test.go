@@ -157,6 +157,7 @@ func TestFacetSnapshotMergeDatePeriods(t *testing.T) {
 		for _, day := range []string{
 			`"2026-01-01T00:00:00Z"`,
 			`"2026-02-01T12:34:56Z"`,
+			`"2024-02-29T00:00:00Z"`,
 			`"0001-01-01T00:00:00Z"`,
 			`"9999-12-31T23:59:59Z"`,
 		} {
@@ -207,7 +208,15 @@ func TestFacetSnapshotMergeDatePeriods(t *testing.T) {
 	})
 
 	t.Run("malformed values refuse the merge", func(t *testing.T) {
-		for _, raw := range []string{`"not-a-date"`, `123`, `null`, `"2026-02-30T00:00:00Z"`} {
+		for _, raw := range []string{
+			`"not-a-date"`,
+			`123`,
+			`null`,
+			`"2026-02-30T00:00:00Z"`,
+			`"2025-02-29T00:00:00Z"`,
+			`"2026-01-01"T00:00:00Z"`,
+			`"2026-01-01","2026-01-02"`,
+		} {
 			if got, ok := period(json.RawMessage(raw), "day", dayRange{}); ok {
 				t.Fatalf("raw %s: got %q ok=true, want refusal", raw, got)
 			}

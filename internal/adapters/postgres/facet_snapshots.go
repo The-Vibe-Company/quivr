@@ -393,17 +393,18 @@ func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRan
 	for _, snap := range snapshots {
 		field := snap.Fields[f.Field]
 		for _, b := range field.Buckets {
-			key := string(b.Value)
 			if f.Type == "datetime" {
-				var ok bool
-				if key, ok = period(b.Value, f.Interval, days); !ok {
+				key, ok := period(b.Value, f.Interval, days)
+				if !ok {
 					return nil, false
 				}
 				if key == "" {
 					continue
 				}
+				counts[key] += b.Count
+				continue
 			}
-			counts[key] += b.Count
+			counts[string(b.Value)] += b.Count
 		}
 	}
 	out := make([]rawBucket, 0, len(counts))
@@ -428,6 +429,32 @@ func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRan
 // period is the JSON text of the interval a day bucket falls in, or "" when
 // the day lies outside the range kept.
 func period(raw json.RawMessage, interval string, days dayRange) (string, bool) {
+	// A snapshot's day bucket is already the canonical JSON text of the day
+	// PostgreSQL truncated it to. The fixed layout has no quotes, escapes or
+	// control characters, so its text is also the merge key for a day
+	// interval and never needs the general decoder, a second scan or a
+	// re-encode. Canonical text is the common case: a refresh writes every
+	// day of a Corpus this way.
+	if canonicalDayText(raw) {
+		quoted := string(raw)
+		day, err := time.Parse(time.RFC3339, quoted[1:21])
+		if err != nil {
+			return "", false
+		}
+		if !days.from.IsZero() && day.Before(days.from) || !days.to.IsZero() && day.After(days.to) {
+			return "", true
+		}
+		if interval == "day" {
+			return quoted, true
+		}
+		switch interval {
+		case "month":
+			day = time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, time.UTC)
+		case "year":
+			day = time.Date(day.Year(), 1, 1, 0, 0, 0, 0, time.UTC)
+		}
+		return quoteDay(day), true
+	}
 	value, ok := snapshotDateText(raw)
 	if !ok {
 		return "", false
@@ -440,15 +467,6 @@ func period(raw json.RawMessage, interval string, days dayRange) (string, bool) 
 		return "", true
 	}
 	switch interval {
-	case "day":
-		// A snapshot's day bucket is already the canonical JSON text of the
-		// day PostgreSQL truncated it to. Re-encoding the parsed time would
-		// rewrite the same bytes; the merge reads up to a hundred thousand of
-		// them per Corpus, so keep the text it was given when it already has
-		// the fixed layout the formatter below would produce.
-		if canonicalDayText(raw) {
-			return string(raw), true
-		}
 	case "month":
 		day = time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, time.UTC)
 	case "year":
@@ -466,7 +484,7 @@ func snapshotDateText(raw []byte) (string, bool) {
 		inner := raw[1 : len(raw)-1]
 		simple := true
 		for _, c := range inner {
-			if c == '\\' || c < 0x20 {
+			if c == '"' || c == '\\' || c < 0x20 {
 				simple = false
 				break
 			}
@@ -521,11 +539,11 @@ func canonicalDayText(raw []byte) bool {
 // the string copy and reflection. The layout is fixed ASCII, so it never needs
 // escaping.
 func quoteDay(day time.Time) string {
-	buf := make([]byte, 0, 22)
-	buf = append(buf, '"')
-	buf = day.AppendFormat(buf, "2006-01-02T15:04:05Z")
-	buf = append(buf, '"')
-	return string(buf)
+	var buf [22]byte
+	buf[0] = '"'
+	b := day.AppendFormat(buf[:1], "2006-01-02T15:04:05Z")
+	b = append(b, '"')
+	return string(b)
 }
 
 type snapshotTarget struct {
