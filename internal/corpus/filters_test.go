@@ -41,3 +41,21 @@ func TestMetadataPredicatesResolveAgainstFilterableFields(t *testing.T) {
 		}
 	}
 }
+
+// Owns the common filter vocabulary: every quivr.metadata key a search hit
+// returns as common_metadata is filterable under its literal external name.
+func TestCommonFilterFieldsCoverPersons(t *testing.T) {
+	var persons *corpus.Field
+	for _, f := range corpus.CommonFilterFields() {
+		if f.Name == "metadata.persons" {
+			persons = &f
+		}
+	}
+	if persons == nil || persons.Type != "string_array" || persons.SourcePointer != "/extensions/quivr.metadata/data/persons" || !persons.Filterable() {
+		t.Fatalf("metadata.persons = %+v, want a filterable string_array read from quivr.metadata", persons)
+	}
+	got, missing, err := corpus.ResolveFilters([]corpus.MetadataFilter{{Field: "metadata.persons", AnyOf: []any{"Ada Lovelace"}}}, nil)
+	if err != nil || len(missing) != 0 || len(got) != 1 || got[0].Type != "string_array" {
+		t.Fatalf("resolve metadata.persons = %+v missing %v err %v", got, missing, err)
+	}
+}

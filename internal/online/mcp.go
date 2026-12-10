@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"runtime/debug"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/client"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -49,11 +51,15 @@ type mcpCaller func(ctx context.Context, cl *client.ClientWithResponses, base st
 // mcpHandlers binds each catalogue tool to its implementation. Each one goes
 // through the public API only; none withdraws, deletes or rebuilds anything.
 var mcpHandlers = map[string]mcpCaller{
-	"list_corpora": listCorporaTool,
-	"search":       searchTool,
-	"read_record":  readRecordTool,
-	"ingest_text":  ingestTextTool,
-	"read_receipt": readReceiptTool,
+	"list_corpora":         listCorporaTool,
+	"list_search_profiles": listSearchProfilesTool,
+	"search":               searchTool,
+	"facets":               facetsTool,
+	"list_records":         listRecordsTool,
+	"count_records":        countRecordsTool,
+	"read_record":          readRecordTool,
+	"ingest_text":          ingestTextTool,
+	"read_receipt":         readReceiptTool,
 }
 
 func serveMCP(ctx context.Context, env Env, args []string) int {
@@ -173,6 +179,17 @@ func listCorporaTool(ctx context.Context, cl *client.ClientWithResponses, base s
 	return json.RawMessage(raw), err
 }
 
+func listSearchProfilesTool(ctx context.Context, cl *client.ClientWithResponses, base string, _ json.RawMessage) (any, error) {
+	var list client.SearchProfileList
+	resp, err := cl.ListSearchProfiles(ctx)
+	raw, err := decode(ctx, base, resp, err, &list)
+	return json.RawMessage(raw), err
+}
+
+// lowConfidenceMarker is the stable suffix a retrieval plugin appends to the
+// explanation of every hit of a page it abstained on.
+const lowConfidenceMarker = " [newsroom:low_confidence=abstained]"
+
 func searchTool(ctx context.Context, cl *client.ClientWithResponses, base string, args json.RawMessage) (any, error) {
 	var body client.SearchRequest
 	if err := json.Unmarshal(args, &body); err != nil {
@@ -181,16 +198,131 @@ func searchTool(ctx context.Context, cl *client.ClientWithResponses, base string
 	var result client.SearchResponse
 	resp, err := cl.SearchRecords(ctx, body)
 	raw, err := decode(ctx, base, resp, err, &result)
+	if err != nil {
+		return nil, err
+	}
+	return promoteSearchSignals(raw)
+}
+
+// promoteSearchSignals returns the search response with its three signals as
+// explicit top-level fields, always present, so an agent never has to infer
+// them from an absent key or a suffix of free text: low_confidence (a hit's
+// explanation carried the abstention marker, which is removed and replaced by
+// low_confidence: true on that hit), degraded (retrieval_profile.degraded) and
+// excluded_corpora. Everything else is the public response unchanged.
+func promoteSearchSignals(raw []byte) (any, error) {
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(out["items"], &items); err != nil {
+		return nil, err
+	}
+	lowConfidence := false
+	for _, item := range items {
+		var explanation string
+		if json.Unmarshal(item["explanation"], &explanation) != nil || !strings.HasSuffix(explanation, lowConfidenceMarker) {
+			continue
+		}
+		lowConfidence = true
+		item["low_confidence"] = json.RawMessage("true")
+		if explanation = strings.TrimSuffix(explanation, lowConfidenceMarker); explanation == "" {
+			delete(item, "explanation")
+		} else {
+			item["explanation"], _ = json.Marshal(explanation)
+		}
+	}
+	var profile struct {
+		Degraded json.RawMessage `json:"degraded"`
+	}
+	_ = json.Unmarshal(out["retrieval_profile"], &profile)
+	out["items"], _ = json.Marshal(items)
+	out["low_confidence"], _ = json.Marshal(lowConfidence)
+	out["degraded"] = emptyArrayIfNull(profile.Degraded)
+	out["excluded_corpora"] = emptyArrayIfNull(out["excluded_corpora"])
+	return out, nil
+}
+
+func emptyArrayIfNull(v json.RawMessage) json.RawMessage {
+	if len(v) == 0 || string(v) == "null" {
+		return json.RawMessage("[]")
+	}
+	return v
+}
+
+func facetsTool(ctx context.Context, cl *client.ClientWithResponses, base string, args json.RawMessage) (any, error) {
+	var body client.FacetRequest
+	if err := json.Unmarshal(args, &body); err != nil {
+		return nil, err
+	}
+	var result client.FacetResponse
+	resp, err := cl.CountFacets(ctx, body)
+	raw, err := decode(ctx, base, resp, err, &result)
+	return json.RawMessage(raw), err
+}
+
+func listRecordsTool(ctx context.Context, cl *client.ClientWithResponses, base string, args json.RawMessage) (any, error) {
+	var in struct {
+		CorpusID       *string                        `json:"corpus_id"`
+		CorpusIDs      *[]string                      `json:"corpus_ids"`
+		Metadata       json.RawMessage                `json:"metadata"`
+		Modality       *client.Modality               `json:"modality"`
+		Order          *client.ListRecordsParamsOrder `json:"order"`
+		AcceptedAfter  *time.Time                     `json:"accepted_after"`
+		AcceptedBefore *time.Time                     `json:"accepted_before"`
+		PageCursor     *string                        `json:"page_cursor"`
+		Limit          *int                           `json:"limit"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, err
+	}
+	params := client.ListRecordsParams{CorpusId: in.CorpusID, CorpusIds: in.CorpusIDs, Modality: in.Modality, Order: in.Order,
+		AcceptedAfter: in.AcceptedAfter, AcceptedBefore: in.AcceptedBefore, PageCursor: in.PageCursor, Limit: in.Limit}
+	if len(in.Metadata) > 0 {
+		// The HTTP API takes the predicates as one JSON-encoded query parameter.
+		metadata := string(in.Metadata)
+		params.Metadata = &metadata
+	}
+	var page client.RecordPage
+	resp, err := cl.ListRecords(ctx, &params)
+	raw, err := decode(ctx, base, resp, err, &page)
+	return json.RawMessage(raw), err
+}
+
+func countRecordsTool(ctx context.Context, cl *client.ClientWithResponses, base string, args json.RawMessage) (any, error) {
+	var in struct {
+		CorpusID       string     `json:"corpus_id"`
+		AcceptedAfter  *time.Time `json:"accepted_after"`
+		AcceptedBefore *time.Time `json:"accepted_before"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, err
+	}
+	var count client.RecordCount
+	resp, err := cl.CountRecords(ctx, &client.CountRecordsParams{CorpusId: in.CorpusID, AcceptedAfter: in.AcceptedAfter, AcceptedBefore: in.AcceptedBefore})
+	raw, err := decode(ctx, base, resp, err, &count)
 	return json.RawMessage(raw), err
 }
 
 func readRecordTool(ctx context.Context, cl *client.ClientWithResponses, base string, args json.RawMessage) (any, error) {
 	var in struct {
-		RecordID  string `json:"record_id"`
-		VersionID string `json:"version_id"`
+		RecordID          string   `json:"record_id"`
+		VersionID         string   `json:"version_id"`
+		PartKeys          []string `json:"part_keys"`
+		Offset            *int     `json:"offset"`
+		AroundOffset      *int     `json:"around_offset"`
+		MaxChars          *int     `json:"max_chars"`
+		IncludeExtensions *bool    `json:"include_extensions"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return nil, err
+	}
+	window := in.PartKeys != nil || in.Offset != nil || in.AroundOffset != nil || in.MaxChars != nil || in.IncludeExtensions != nil
+	if window {
+		if err := checkWindow(in.Offset, in.AroundOffset, in.MaxChars); err != nil {
+			return nil, err
+		}
 	}
 	var record client.Record
 	resp, err := cl.GetRecord(ctx, in.RecordID)
@@ -211,7 +343,138 @@ func readRecordTool(ctx context.Context, cl *client.ClientWithResponses, base st
 	if err != nil {
 		return nil, err
 	}
-	return map[string]json.RawMessage{"record": rawRecord, "version": rawVersion}, nil
+	if !window {
+		return map[string]json.RawMessage{"record": rawRecord, "version": rawVersion}, nil
+	}
+	w := textWindow{PartKeys: in.PartKeys, Offset: in.Offset, Around: in.AroundOffset, MaxChars: defaultWindowChars, Extensions: in.IncludeExtensions != nil && *in.IncludeExtensions}
+	if in.MaxChars != nil {
+		w.MaxChars = *in.MaxChars
+	}
+	cut, err := w.apply(rawVersion)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"record":     json.RawMessage(rawRecord),
+		"version":    cut,
+		"withdrawn":  record.Withdrawn,
+		"is_current": record.CurrentVersionId != nil && *record.CurrentVersionId == versionID,
+	}, nil
+}
+
+// defaultWindowChars and maxWindowChars bound the text a windowed read_record
+// returns per Part, in Unicode code points.
+const (
+	defaultWindowChars = 12000
+	maxWindowChars     = 100000
+)
+
+func invalidWindow(message, hint string) error {
+	return &Failure{Exit: ExitInvalid, Code: "invalid_window", Message: message, Hint: hint}
+}
+
+func checkWindow(offset, around, maxChars *int) error {
+	switch {
+	case offset != nil && around != nil:
+		return invalidWindow("offset and around_offset are both set", "pass one: offset starts the window there, around_offset centres it")
+	case offset != nil && *offset < 0, around != nil && *around < 0:
+		return invalidWindow("offsets count code points from 0 and cannot be negative", "pass a code point offset such as a search hit's excerpt.start")
+	case maxChars != nil && (*maxChars < 1 || *maxChars > maxWindowChars):
+		return invalidWindow(fmt.Sprintf("max_chars must be between 1 and %d", maxWindowChars), "ask for a smaller window and call again with offset to continue")
+	}
+	return nil
+}
+
+// textWindow cuts the text of a Version's Parts to a window of Unicode code
+// points. It slices []rune, never bytes, so a window never splits an accented
+// letter or an emoji, and its offsets are those of search excerpts.
+type textWindow struct {
+	PartKeys   []string
+	Offset     *int
+	Around     *int
+	MaxChars   int
+	Extensions bool
+}
+
+// bounds returns [start, end) of the window in a text of total code points.
+func (w textWindow) bounds(total int) (int, int) {
+	start := 0
+	switch {
+	case w.Offset != nil:
+		start = *w.Offset
+	case w.Around != nil:
+		start = *w.Around - w.MaxChars/2
+	}
+	if w.Around != nil {
+		// A window centred near the end shifts back so it still holds MaxChars.
+		start = min(start, total-w.MaxChars)
+	}
+	start = min(max(start, 0), total)
+	return start, min(start+w.MaxChars, total)
+}
+
+// apply returns the Version with each selected text Part cut to the window and
+// annotated with window_start, window_end, total_codepoints and has_more.
+// Blob Parts have no text and pass unchanged. Without Extensions, the
+// extensions of the Version and its Parts are dropped.
+func (w textWindow) apply(rawVersion []byte) (map[string]json.RawMessage, error) {
+	var version map[string]json.RawMessage
+	var manifest map[string]json.RawMessage
+	var parts []map[string]json.RawMessage
+	if err := json.Unmarshal(rawVersion, &version); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(version["manifest"], &manifest); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(manifest["parts"], &parts); err != nil {
+		return nil, err
+	}
+	want, missing := map[string]bool{}, map[string]bool{}
+	for _, k := range w.PartKeys {
+		want[k], missing[k] = true, true
+	}
+	kept := make([]map[string]json.RawMessage, 0, len(parts))
+	for _, part := range parts {
+		var key string
+		if err := json.Unmarshal(part["key"], &key); err != nil {
+			return nil, err
+		}
+		if len(want) > 0 && !want[key] {
+			continue
+		}
+		delete(missing, key)
+		if !w.Extensions {
+			delete(part, "extensions")
+		}
+		var content map[string]json.RawMessage
+		var text string
+		if json.Unmarshal(part["content"], &content) == nil && json.Unmarshal(content["text"], &text) == nil {
+			runes := []rune(text)
+			start, end := w.bounds(len(runes))
+			content["text"], _ = json.Marshal(string(runes[start:end]))
+			part["content"], _ = json.Marshal(content)
+			part["window_start"], _ = json.Marshal(start)
+			part["window_end"], _ = json.Marshal(end)
+			part["total_codepoints"], _ = json.Marshal(len(runes))
+			part["has_more"], _ = json.Marshal(end < len(runes))
+		}
+		kept = append(kept, part)
+	}
+	if len(missing) > 0 {
+		keys := make([]string, 0, len(missing))
+		for k := range missing {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		return nil, invalidWindow("the Version has no Part "+strings.Join(keys, ", "), "version.manifest.parts of a read without part_keys lists the Part keys; a search hit's part_key names one")
+	}
+	if !w.Extensions {
+		delete(version, "extensions")
+	}
+	manifest["parts"], _ = json.Marshal(kept)
+	version["manifest"], _ = json.Marshal(manifest)
+	return version, nil
 }
 
 // mcpNamespace is the source namespace of text an agent ingests without naming one.

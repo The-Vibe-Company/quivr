@@ -48,12 +48,12 @@ type CorpusExclusion struct {
 // named language or tags retain their meaning.
 func CommonFilterFields() []Field {
 	out := []Field{}
-	for _, name := range []string{"language", "published_at", "source_type", "source", "author", "subjects", "tags", "country", "place"} {
+	for _, name := range []string{"language", "published_at", "source_type", "source", "author", "subjects", "tags", "country", "place", "persons"} {
 		typ := "string"
 		switch name {
 		case "published_at":
 			typ = "datetime"
-		case "author", "subjects", "tags", "country", "place":
+		case "author", "subjects", "tags", "country", "place", "persons":
 			typ = "string_array"
 		}
 		out = append(out, Field{Name: "metadata." + name, SourcePointer: "/extensions/quivr.metadata/data/" + name, Type: typ, Roles: []string{"filter"}})
