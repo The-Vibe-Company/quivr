@@ -1,0 +1,204 @@
+package postgres
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+)
+
+// The stub is the only part of an offloaded extensions object that stays
+// inline. It must carry the common metadata verbatim, and must never exist
+// beside a transcript, which hydration reads from the object.
+func TestVersionMetadataStub(t *testing.T) {
+	t.Parallel()
+	metadata := `"quivr.metadata":{"schema_version":"1","data":{"language":"en"}}`
+	note := func(n int) string { return `{"quivr.metadata":{"data":{"note":"` + strings.Repeat("a", n) + `"}}}` }
+	for _, tc := range []struct {
+		name, extensions, want string
+	}{
+		{"common metadata alone", `{` + metadata + `}`, `{` + metadata + `}`},
+		{"other extensions stay out", `{` + metadata + `,"example.editorial":{"data":{"headline":"Harbor"}}}`, `{` + metadata + `}`},
+		{"transcript keeps the object authoritative", `{` + metadata + `,"audio-transcribe.transcript":{"data":{}}}`, ""},
+		{"no common metadata", `{"example.editorial":{"data":{"headline":"Harbor"}}}`, ""},
+		{"stub at the bound", note(versionMetadataStubBytes - len(note(0))), note(versionMetadataStubBytes - len(note(0)))},
+		{"stub over the bound", note(versionMetadataStubBytes - len(note(0)) + 1), ""},
+		{"not an object", `[1]`, ""},
+	} {
+		if got := string(versionMetadataStub([]byte(tc.extensions))); got != tc.want {
+			t.Fatalf("%s: stub = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// observedMetadataReads records which objects a compaction reads and lets a
+// test change a Version while the object is being read.
+type observedMetadataReads struct {
+	content.Blobs
+	mu     sync.Mutex
+	reads  map[string]int
+	onRead func(content.Blob)
+}
+
+func (o *observedMetadataReads) Read(ctx context.Context, blob content.Blob) ([]byte, error) {
+	o.mu.Lock()
+	o.reads[blob.Key]++
+	hook := o.onRead
+	o.mu.Unlock()
+	if hook != nil {
+		hook(blob)
+	}
+	return o.Blobs.Read(ctx, blob)
+}
+
+func (o *observedMetadataReads) count(key string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.reads[key]
+}
+
+// Compaction keeps the stub on new offloads, repairs Versions compacted before
+// stubs existed from the object they reference, and never reselects a Version
+// that already has one.
+func TestVersionMetadataCompactionKeepsAndRepairsStubs(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	pool := MigratedAdapterPool(t, ctx)
+	const org = "metadata-stubs"
+	seedQueueCorpus(t, ctx, pool, org)
+	store, objects := newVersionObjectStore(t)
+	blobs := &observedMetadataReads{Blobs: store, reads: map[string]int{}}
+	compactor := VersionMetadataCompactor{Pool: pool, Blobs: blobs}
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compact := func() {
+		t.Helper()
+		for {
+			n, err := compactor.CompactBatch(ctx, 8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n == 0 {
+				return
+			}
+		}
+	}
+	filler := `"example.editorial":{"data":{"extra":"` + strings.Repeat("ferry arrival ", 40) + `"}}`
+	metadata := func(language string) string {
+		return `"quivr.metadata":{"schema_version":"1","data":{"language":"` + language + `"}}`
+	}
+	order := int64(0)
+	seed := func(id, extensions string) {
+		t.Helper()
+		order++
+		seedQueueRecord(t, ctx, pool, org, "record-"+id, id, "slot-"+id, "idle", order, true)
+		exec(`UPDATE record_versions SET extensions=$3::jsonb WHERE organization=$1 AND id=$2`, org, id, extensions)
+	}
+	seed("offloaded", `{`+metadata("en")+`,`+filler+`}`)
+	seed("transcript", `{`+metadata("en")+`,"audio-transcribe.transcript":{"data":{}},`+filler+`}`)
+	seed("no-metadata", `{`+filler+`}`)
+	exec(`INSERT INTO version_metadata_compaction(enabled) VALUES(true)`)
+	compact()
+
+	// legacy stores the object as an earlier compaction did, leaving '{}'.
+	legacy := func(id, raw string) {
+		t.Helper()
+		seed(id, "{}")
+		blob, err := store.Put(ctx, org, []byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES($1,$2,$3,$4,$5)`,
+			org, "object-"+id, blob.Key, blob.SHA256, blob.Size)
+		exec(`UPDATE record_versions SET extensions_blob_id=$3 WHERE organization=$1 AND id=$2`, org, id, "object-"+id)
+	}
+	legacy("legacy", `{`+metadata("fr")+`,`+filler+`}`)
+	legacy("legacy-transcript", `{`+metadata("fr")+`,"audio-transcribe.transcript":{"data":{}}}`)
+	legacy("legacy-malformed", `{"quivr.metadata":`)
+	legacy("legacy-unreadable", `{`+metadata("de")+`}`)
+	exec(`UPDATE content_blobs SET object_key='absent-object' WHERE organization=$1 AND blob_id='object-legacy-unreadable'`, org)
+	// A Version republished while its object is read keeps what the republish wrote.
+	legacy("legacy-republished", `{`+metadata("it")+`}`)
+	const republished = `{"example.editorial": {}}`
+	blobs.onRead = func(blob content.Blob) {
+		var id string
+		if pool.QueryRow(ctx, `SELECT id FROM record_versions WHERE organization=$1 AND id='legacy-republished'
+ AND extensions_blob_id IN (SELECT blob_id FROM content_blobs WHERE organization=$1 AND object_key=$2)`, org, blob.Key).Scan(&id) == nil {
+			exec(`UPDATE record_versions SET extensions=$2::jsonb,extensions_blob_id=NULL WHERE organization=$1 AND id='legacy-republished'`, org, republished)
+		}
+	}
+	compact()
+
+	inline := func(id string) (extensions string, offloaded bool) {
+		t.Helper()
+		err := pool.QueryRow(ctx, `SELECT extensions::text,extensions_blob_id IS NOT NULL FROM record_versions
+ WHERE organization=$1 AND id=$2`, org, id).Scan(&extensions, &offloaded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return extensions, offloaded
+	}
+	stub := func(language string) string {
+		return `{"quivr.metadata": {"data": {"language": "` + language + `"}, "schema_version": "1"}}`
+	}
+	for _, tc := range []struct {
+		id, extensions string
+		offloaded      bool
+	}{
+		{"offloaded", stub("en"), true},
+		{"transcript", "{}", true},
+		{"no-metadata", "{}", true},
+		{"legacy", stub("fr"), true},
+		{"legacy-transcript", "{}", true},
+		{"legacy-malformed", "{}", true},
+		{"legacy-unreadable", "{}", true},
+		{"legacy-republished", republished, false},
+	} {
+		if got, offloaded := inline(tc.id); got != tc.extensions || offloaded != tc.offloaded {
+			t.Fatalf("%s: inline extensions %s, offloaded=%t; want %s, offloaded=%t", tc.id, got, offloaded, tc.extensions, tc.offloaded)
+		}
+	}
+
+	// The object, not the stub, is what a full Version read returns.
+	var key, other string
+	if err := pool.QueryRow(ctx, `SELECT b.object_key FROM record_versions v JOIN content_blobs b
+ ON (b.organization,b.blob_id)=(v.organization,v.extensions_blob_id) WHERE v.organization=$1 AND v.id='offloaded'`, org).Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT b.object_key FROM record_versions v JOIN content_blobs b
+ ON (b.organization,b.blob_id)=(v.organization,v.extensions_blob_id) WHERE v.organization=$1 AND v.id='legacy'`, org).Scan(&other); err != nil {
+		t.Fatal(err)
+	}
+	objects.mu.Lock()
+	full := strings.Contains(string(objects.data["/versions/"+key]), "ferry arrival") && strings.Contains(string(objects.data["/versions/"+other]), "ferry arrival")
+	objects.mu.Unlock()
+	if !full {
+		t.Fatal("an offloaded object lost the extensions that the stub leaves out")
+	}
+
+	// Another pass leaves stubbed Versions alone: it neither reads their
+	// objects nor rewrites their tuples.
+	tuples := func() (versions string) {
+		t.Helper()
+		err := pool.QueryRow(ctx, `SELECT string_agg(id||':'||xmin::text,',' ORDER BY id) FROM record_versions
+ WHERE organization=$1 AND id IN ('offloaded','legacy')`, org).Scan(&versions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return versions
+	}
+	before := tuples()
+	compact()
+	if blobs.count(key) != 0 || blobs.count(other) != 1 || before != tuples() {
+		// Only the repair pass read the earlier object, and only once.
+		t.Fatalf("a stubbed Version was reselected: reads %d and %d, tuples %s -> %s", blobs.count(key), blobs.count(other), before, tuples())
+	}
+}

@@ -101,7 +101,7 @@ func BenchmarkHydrateProjectedMedia(b *testing.B) {
 	b.Run("K10", func(b *testing.B) {
 		benchmarkProjectedMedia(b, f, reader, projected, want, m)
 	})
-	compactProjectedMetadata(b, f, reader, projected, want)
+	compactProjectedMetadata(b, f, reader, projected, want, false)
 	for _, mode := range []string{"K10Compacted", "K10Mixed"} {
 		b.Run(mode, func(b *testing.B) {
 			if mode == "K10Mixed" {
@@ -137,7 +137,9 @@ func benchmarkProjectedMedia(b *testing.B, f leadFixture, reader content.Service
 	b.ReportMetric(float64(m.gets.Load())/float64(b.N), "blob_get/op")
 }
 
-func compactProjectedMetadata(tb testing.TB, f leadFixture, reader content.Service, projected []content.Candidate, want map[int]content.Hydrated) {
+// compactProjectedMetadata moves the common metadata of the text and image
+// candidates into an extensions object. stub keeps it inline as well.
+func compactProjectedMetadata(tb testing.TB, f leadFixture, reader content.Service, projected []content.Candidate, want map[int]content.Hydrated, stub bool) {
 	tb.Helper()
 	ctx := tb.Context()
 	pool := reader.Baseline.(postgres.ProjectionStore).Pool
@@ -150,8 +152,12 @@ func compactProjectedMetadata(tb testing.TB, f leadFixture, reader content.Servi
 		tb.Fatal(err)
 	}
 	for _, i := range []int{0, 6} {
-		updated, err := pool.Exec(ctx, `UPDATE record_versions SET extensions='{}',extensions_blob_id='compacted-metadata'
- WHERE (organization,id)=($1,$2)`, f.org, projected[i].VersionID)
+		inline := `{}`
+		if stub {
+			inline = `{"quivr.metadata":{"data":{"language":"en"}}}`
+		}
+		updated, err := pool.Exec(ctx, `UPDATE record_versions SET extensions=$3::jsonb,extensions_blob_id='compacted-metadata'
+ WHERE (organization,id)=($1,$2)`, f.org, projected[i].VersionID, inline)
 		if err != nil || updated.RowsAffected() != 1 {
 			tb.Fatalf("compact metadata for candidate %d: %v, %v", i, updated, err)
 		}
@@ -165,77 +171,90 @@ func compactProjectedMetadata(tb testing.TB, f leadFixture, reader content.Servi
 // candidate shape emitted by Weaviate without compactDisplayPayload.
 func TestProjectedMediaHydration(t *testing.T) {
 	parallelAdapterTest(t)
-	t.Run("compacted text and image metadata", func(t *testing.T) {
-		f, reader, projected, want, m := projectedMediaFixture(t, 0)
-		compactProjectedMetadata(t, f, reader, projected, want)
-		for _, tc := range []struct {
-			name     string
-			lookups  int64
-			coldGets int64
-			tampered bool
-		}{
-			{name: "verified", lookups: 1, coldGets: 1},
-			{name: "mixed fallback", lookups: 2, coldGets: 2, tampered: true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				cs := slices.Clone(projected)
-				if tc.tampered {
-					cs[2].Text = "unverified projection text"
-				}
-				reader := reader
-				reader.BlobCache = content.NewHydrationBlobCache(1 << 20)
-				for _, cold := range []bool{true, false} {
-					var gets, rechecks int64
-					if cold {
-						gets, rechecks = tc.coldGets, 1
-					}
-					m.exchanges.Store(0)
-					m.gets.Store(0)
-					m.rechecks.Store(0)
-					got, err := reader.Hydrate(t.Context(), f.scope, cs)
-					if err != nil || !reflect.DeepEqual(got, want) {
-						t.Fatalf("cold=%t: hydrated %d/%d canonical hits: %v", cold, len(got), len(want), err)
-					}
-					if pg, blobs, checks := m.exchanges.Load(), m.gets.Load(), m.rechecks.Load(); pg != tc.lookups+rechecks || blobs != gets || checks != rechecks {
-						t.Fatalf("cold=%t: %d SQL exchanges, %d Blob GETs, %d rechecks; want %d, %d, %d",
-							cold, pg, blobs, checks, tc.lookups+rechecks, gets, rechecks)
-					}
-				}
-			})
+	// An inline stub spares the extensions object: only the tampered text of
+	// the mixed case still reads canonical bytes, and a verified batch reads
+	// none and needs no recheck.
+	for _, stub := range []bool{false, true} {
+		name := "compacted text and image metadata"
+		if stub {
+			name += " with inline stub"
 		}
-		t.Run("image region fallback with projected metadata", func(t *testing.T) {
-			version := projected[6].VersionID
-			stale := &content.DisplayPayload{Compact: true, VersionID: "old-version", CommonMetadata: []byte(`{"language":"fr"}`)}
+		t.Run(name, func(t *testing.T) {
+			f, reader, projected, want, m := projectedMediaFixture(t, 0)
+			compactProjectedMetadata(t, f, reader, projected, want, stub)
 			for _, tc := range []struct {
-				name, version  string
-				display        *content.DisplayPayload
-				gets, rechecks int64
+				name                   string
+				lookups                int64
+				coldGets, coldRechecks int64
+				tampered               bool
 			}{
-				{"versioned", "", &content.DisplayPayload{Compact: true, VersionID: version, CommonMetadata: want[6].CommonMetadata}, 0, 0},
-				{"stale", "", stale, 1, 1},
-				{"conflicting versions", version, stale, 1, 1},
-				{"empty", "", &content.DisplayPayload{Compact: true, VersionID: version, CommonMetadata: []byte(`{}`)}, 1, 1},
+				{name: "verified", lookups: 1, coldGets: 1, coldRechecks: 1},
+				{name: "mixed fallback", lookups: 2, coldGets: 2, coldRechecks: 1, tampered: true},
 			} {
+				if stub {
+					tc.coldGets--
+					tc.coldRechecks = tc.coldGets
+				}
 				t.Run(tc.name, func(t *testing.T) {
-					c := projected[6]
-					c.VersionID = tc.version
-					c.Text = "unverified projection text"
-					c.DisplayPayload = tc.display
-					m.exchanges.Store(0)
-					m.gets.Store(0)
-					m.rechecks.Store(0)
-					got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
-					if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], want[6]) {
-						t.Fatalf("fallback hydration: got %+v, want %+v, error %v", got, want[6], err)
+					cs := slices.Clone(projected)
+					if tc.tampered {
+						cs[2].Text = "unverified projection text"
 					}
-					if pg, gets, checks := m.exchanges.Load(), m.gets.Load(), m.rechecks.Load(); pg != 2+tc.rechecks || gets != tc.gets || checks != tc.rechecks {
-						t.Fatalf("%d SQL exchanges, %d Blob GETs, %d rechecks; want %d, %d, %d",
-							pg, gets, checks, 2+tc.rechecks, tc.gets, tc.rechecks)
+					reader := reader
+					reader.BlobCache = content.NewHydrationBlobCache(1 << 20)
+					for _, cold := range []bool{true, false} {
+						var gets, rechecks int64
+						if cold {
+							gets, rechecks = tc.coldGets, tc.coldRechecks
+						}
+						m.exchanges.Store(0)
+						m.gets.Store(0)
+						m.rechecks.Store(0)
+						got, err := reader.Hydrate(t.Context(), f.scope, cs)
+						if err != nil || !reflect.DeepEqual(got, want) {
+							t.Fatalf("cold=%t: hydrated %d/%d canonical hits: %v", cold, len(got), len(want), err)
+						}
+						if pg, blobs, checks := m.exchanges.Load(), m.gets.Load(), m.rechecks.Load(); pg != tc.lookups+rechecks || blobs != gets || checks != rechecks {
+							t.Fatalf("cold=%t: %d SQL exchanges, %d Blob GETs, %d rechecks; want %d, %d, %d",
+								cold, pg, blobs, checks, tc.lookups+rechecks, gets, rechecks)
+						}
 					}
 				})
 			}
+			t.Run("image region fallback with projected metadata", func(t *testing.T) {
+				version := projected[6].VersionID
+				stale := &content.DisplayPayload{Compact: true, VersionID: "old-version", CommonMetadata: []byte(`{"language":"fr"}`)}
+				for _, tc := range []struct {
+					name, version  string
+					display        *content.DisplayPayload
+					gets, rechecks int64
+				}{
+					{"versioned", "", &content.DisplayPayload{Compact: true, VersionID: version, CommonMetadata: want[6].CommonMetadata}, 0, 0},
+					{"stale", "", stale, 1, 1},
+					{"conflicting versions", version, stale, 1, 1},
+					{"empty", "", &content.DisplayPayload{Compact: true, VersionID: version, CommonMetadata: []byte(`{}`)}, 1, 1},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						c := projected[6]
+						c.VersionID = tc.version
+						c.Text = "unverified projection text"
+						c.DisplayPayload = tc.display
+						m.exchanges.Store(0)
+						m.gets.Store(0)
+						m.rechecks.Store(0)
+						got, err := reader.Hydrate(t.Context(), f.scope, []content.Candidate{c})
+						if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], want[6]) {
+							t.Fatalf("fallback hydration: got %+v, want %+v, error %v", got, want[6], err)
+						}
+						if pg, gets, checks := m.exchanges.Load(), m.gets.Load(), m.rechecks.Load(); pg != 2+tc.rechecks || gets != tc.gets || checks != tc.rechecks {
+							t.Fatalf("%d SQL exchanges, %d Blob GETs, %d rechecks; want %d, %d, %d",
+								pg, gets, checks, 2+tc.rechecks, tc.gets, tc.rechecks)
+						}
+					})
+				}
+			})
 		})
-	})
+	}
 	f, reader, projected, want, m := projectedMediaFixture(t, 0)
 	t.Run("audio and transcript timestamps", func(t *testing.T) {
 		c := projected[1]
