@@ -2546,6 +2546,8 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         const plan = query ? resolveProgressiveProfiles(profileList, profile) : null;
 
         if (!plan) {
+          // Start corpus metadata resolution concurrently with search/list.
+          resolveCorpora().catch(() => {});
           try {
             const stage = profile === "fast" ? "fast" : "deep";
             if (query) {

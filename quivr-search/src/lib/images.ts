@@ -8,8 +8,6 @@ export interface ImageMedia {
   blob_id?: string;
   width?: number;
   height?: number;
-  thumbnail_url?: string;
-  thumbnail_expires_at?: string;
 }
 
 export interface ImageItem {
@@ -104,26 +102,4 @@ export function formatImageDate(iso: string | null | undefined): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
   return imageDateFormat.format(ts);
-}
-
-const SAFE_DIRECT_THUMBNAIL = /^https?:\/\/[^/\s]+/i;
-
-/**
- * Resolves an image's thumbnail URL: prefers a validated direct HTTP(S)
- * `media.thumbnail_url` (when not expired) or BFF proxy URL from `images.mjs`,
- * falling back to `fallback` otherwise.
- */
-export function thumbnailUrlOf(
-  item: Pick<ImageItem, "record_id" | "version_id" | "media">,
-  fallback: string,
-  now = Date.now(),
-): string {
-  const raw = item.media.thumbnail_url?.trim();
-  if (!raw) return fallback;
-  if (item.media.thumbnail_expires_at) {
-    const expiresAt = Date.parse(item.media.thumbnail_expires_at);
-    if (!Number.isNaN(expiresAt) && expiresAt <= now) return fallback;
-  }
-  if (SAFE_DIRECT_THUMBNAIL.test(raw) || raw.startsWith("/demo/explore/records/")) return raw;
-  return fallback;
 }

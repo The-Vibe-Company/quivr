@@ -3677,3 +3677,91 @@ test("Explorer stream() reuses pre-serialized SSE frames on warm LRU hits, share
   assert.notEqual(hit3[0].frame, hit2[0].frame, "rebuilt page produces updated SSE frame");
   assert.equal(hit3[0].data[FROM_SEARCH_CACHE], true);
 });
+
+test("Explorer stream() non-progressive branch starts cold corpus resolution concurrently with search and list", async () => {
+  const PROFILES_SINGLE = [
+    { name: "builtin", aliases: ["default"], provider: { kind: "engine" } },
+  ];
+  for (const mode of ["query", "list"]) {
+    let corporaStarted = false;
+    let releaseWork;
+    const workGate = new Promise((resolve) => {
+      releaseWork = resolve;
+    });
+    let corporaStartedBeforeWorkFinished = false;
+
+    const explorer = createExplorer({
+      upstream: async (path) => {
+        if (path === "/v0/search/profiles") return { status: 200, data: { items: PROFILES_SINGLE } };
+        if (path === "/v0/corpora/c1") {
+          corporaStarted = true;
+          return { status: 200, data: { corpus_id: "c1", name: "C1", effective_retrieval: { fields: [] } } };
+        }
+        if (path === "/v0/search") {
+          await workGate;
+          corporaStartedBeforeWorkFinished = corporaStarted;
+          return {
+            status: 200,
+            data: {
+              items: [
+                {
+                  record_id: "rec_1",
+                  version_id: "ver_1",
+                  rank: 1,
+                  score: 0.9,
+                  source: { corpus_id: "c1", namespace: "ns", record_key: "k1" },
+                  title: "Headline",
+                  text: "Body text",
+                  common_metadata: { published_at: "2026-05-02T09:00:00Z" },
+                },
+              ],
+            },
+          };
+        }
+        if (path.startsWith("/v0/records?")) {
+          await workGate;
+          corporaStartedBeforeWorkFinished = corporaStarted;
+          return {
+            status: 200,
+            data: {
+              items: [
+                {
+                  record_id: "rec_1",
+                  latest_version_id: "ver_1",
+                  corpus_id: "c1",
+                  namespace: "ns",
+                  record_key: "k1",
+                  title: "Headline",
+                  excerpt: "Body text",
+                  common_metadata: { published_at: "2026-05-02T09:00:00Z" },
+                },
+              ],
+            },
+          };
+        }
+        throw new Error(`unexpected ${path}`);
+      },
+      readable: async () => ["c1"],
+      picked: () => ["c1"],
+      demo: () => "c1",
+      history: createHistory(),
+    });
+
+    const events = [];
+    const params = mode === "query" ? new URLSearchParams({ q: "harbor" }) : new URLSearchParams();
+    const run = explorer.stream(params, {
+      onEvent: (event, data) => events.push({ event, data }),
+    });
+    // Wait a macrotask so both the primary search/list and concurrent corpus fetch start.
+    await new Promise((r) => setTimeout(r, 10));
+    releaseWork();
+    await run;
+
+    assert.equal(
+      corporaStartedBeforeWorkFinished,
+      true,
+      `cold resolveCorpora() must run concurrently with ${mode} in non-progressive stream()`,
+    );
+    assert.deepEqual(events.map((e) => e.event), ["deep", "done"]);
+  }
+});

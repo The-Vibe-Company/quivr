@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatImageDate, formatImageTiming, formatScore, thumbnailUrlOf } from "../src/lib/images.ts";
+import { formatImageDate, formatImageTiming, formatScore } from "../src/lib/images.ts";
 
 // The gallery's badges and dates (README: images) keep the exact French
 // strings they had before the Intl formatters were hoisted: these references
@@ -68,53 +68,4 @@ test("formatImageTiming keeps its labels and rounded milliseconds", () => {
     "12 ms · Image → Image",
   );
   assert.equal(formatImageTiming({ total_ms: Number.NaN }, "text_to_image"), "Texte → Image");
-});
-
-test("thumbnailUrlOf prefers valid non-expired direct HTTP(S) thumbnail_url and falls back safely", () => {
-  const fallback = "/demo/explore/records/rec_1/versions/ver_1/parts/image/content?variant=thumbnail";
-  const now = Date.parse("2026-06-01T12:00:00Z");
-  const itemWith = (media) => ({
-    record_id: "rec_1",
-    version_id: "ver_1",
-    media: { part_key: "image", media_type: "image/jpeg", ...media },
-  });
-
-  assert.equal(
-    thumbnailUrlOf(
-      itemWith({
-        thumbnail_url: "https://storage.example/thumbs/rec_1.webp?sig=ok",
-        thumbnail_expires_at: "2026-06-01T12:15:00Z",
-      }),
-      fallback,
-      now,
-    ),
-    "https://storage.example/thumbs/rec_1.webp?sig=ok",
-  );
-  assert.equal(
-    thumbnailUrlOf(
-      itemWith({
-        thumbnail_url: "https://storage.example/thumbs/rec_1.webp?sig=expired",
-        thumbnail_expires_at: "2026-06-01T11:59:59Z",
-      }),
-      fallback,
-      now,
-    ),
-    fallback,
-  );
-  assert.equal(
-    thumbnailUrlOf(itemWith({ thumbnail_url: "javascript:alert(1)" }), fallback, now),
-    fallback,
-  );
-  assert.equal(
-    thumbnailUrlOf(itemWith({ thumbnail_url: "data:image/png;base64,AAAA" }), fallback, now),
-    fallback,
-  );
-  assert.equal(
-    thumbnailUrlOf(itemWith({}), fallback, now),
-    fallback,
-  );
-  assert.equal(
-    thumbnailUrlOf(itemWith({ thumbnail_url: fallback }), fallback, now),
-    fallback,
-  );
 });

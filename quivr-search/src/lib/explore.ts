@@ -614,6 +614,8 @@ function sameAudio(a: ExploreItem["audio"], b: ExploreItem["audio"]): boolean {
 /**
  * True when two ExploreItem payloads render identically in the wire list and
  * preview (ignoring transient ranking scores that change between fast/deep).
+ * Ignoring `score` is safe because progressive SSE currently applies only to
+ * text/parallel modes (not PhotoGrid score badges).
  */
 export function sameExploreItem(a: ExploreItem, b: ExploreItem): boolean {
   if (a === b) return true;
