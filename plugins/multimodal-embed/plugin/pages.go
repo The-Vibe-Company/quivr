@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -14,6 +15,30 @@ type pagePassage struct {
 	segment quivrplugin.Segment
 	input   string
 	cost    int // precomputed token cost; < 0 means unknown
+	// startByte is the UTF-8 byte offset of segment.Start within the page
+	// window when known (bisection children); < 0 means unknown.
+	startByte int
+	// key memoizes the organization-scoped cache key of input once hashed so a
+	// cache miss is never hashed twice. input is immutable per passage.
+	key   [32]byte
+	keyed bool
+}
+
+// advanceRunes returns the byte offset reached by skipping n code points of s
+// starting at byte offset from. ASCII windows map code points to bytes 1:1.
+func advanceRunes(s string, ascii bool, from, n int) int {
+	if ascii {
+		return from + n
+	}
+	for ; n > 0 && from < len(s); n-- {
+		if s[from] < utf8.RuneSelf {
+			from++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[from:])
+		from += size
+	}
+	return from
 }
 
 func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.IngestRequest) (quivrplugin.IngestPage, error) {
@@ -21,8 +46,17 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 		return quivrplugin.IngestPage{}, quivrplugin.TerminalIngestError("invalid_page", "one source window and a page bound are required")
 	}
 	part := req.Parts[0]
-	runes := []rune(part.Text)
-	if req.Page.Start < 0 || req.Page.Start >= len(runes) {
+	text := part.Text
+	if !utf8.ValidString(text) {
+		// Keep the historical []rune normalization: every invalid byte becomes
+		// one U+FFFD code point, so offsets and model inputs stay identical.
+		text = string([]rune(text))
+	}
+	// Code point offsets are the protocol coordinates; slice UTF-8 directly
+	// instead of materializing the whole document as []rune on every page.
+	totalRunes := utf8.RuneCountInString(text)
+	ascii := totalRunes == len(text)
+	if req.Page.Start < 0 || req.Page.Start >= totalRunes {
 		return quivrplugin.IngestPage{}, quivrplugin.TerminalIngestError("invalid_page", "source start is outside the window")
 	}
 	c := i.config
@@ -39,7 +73,8 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 	c.DualLeadSegment = false
 	window := part
 	window.Role = "body"
-	window.Text = string(runes[req.Page.Start:])
+	window.Text = text[advanceRunes(text, ascii, 0, req.Page.Start):]
+	windowText := window.Text
 	segments, inputs, costs, err := c.packedSegments(ctx, []quivrplugin.IngestPart{window}, i.tokenizer)
 	if err != nil {
 		var refusal *quivrplugin.IngestError
@@ -48,7 +83,7 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 		}
 		// A conservative token estimate or a whitespace-only window cannot
 		// refuse source text. Let the provider negotiate finer cuts instead.
-		segments = []quivrplugin.Segment{{PartKey: part.Key, Start: 0, End: len(runes) - req.Page.Start, Vectors: map[string][]float32{}, Provenance: map[string]any{"budget_negotiated": true}}}
+		segments = []quivrplugin.Segment{{PartKey: part.Key, Start: 0, End: totalRunes - req.Page.Start, Vectors: map[string][]float32{}, Provenance: map[string]any{"budget_negotiated": true}}}
 		inputs = []string{c.documentInput("", window.Text)}
 		costs = []int{-1}
 	}
@@ -63,7 +98,7 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 			s.SourceRanges[k].Start += req.Page.Start
 			s.SourceRanges[k].End += req.Page.Start
 		}
-		pending[n] = pagePassage{segment: s, input: inputs[n], cost: costs[n]}
+		pending[n] = pagePassage{segment: s, input: inputs[n], cost: costs[n], startByte: -1}
 		pending[n].segment.Provenance["context_mode"] = "separate_passages"
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.CallBudgetMS)*time.Millisecond)
@@ -78,14 +113,46 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 		return i.documents.embed(ctx, req.OrganizationID, batchInputs, batchTokens, req.InvocationID)
 	}
 
+	// keyBuf is reused across every cache-key computation of this page so the
+	// organization-scoped key input is never re-allocated per passage. The key
+	// bytes are identical to sha256.Sum256([]byte(org + "\x00" + input)).
+	var keyBuf []byte
+	cacheKey := func(p *pagePassage) [32]byte {
+		if !p.keyed {
+			keyBuf = append(keyBuf[:0], req.OrganizationID...)
+			keyBuf = append(keyBuf, 0)
+			keyBuf = append(keyBuf, p.input...)
+			p.key = sha256.Sum256(keyBuf)
+			p.keyed = true
+		}
+		return p.key
+	}
+
+	// Window-relative (code point, byte) cursor of the last bisection end so
+	// successive bisections over the window scan forward instead of
+	// restarting at the window start.
+	cursorRune, cursorByte := 0, 0
 	bisectPassage := func(p pagePassage) ([]pagePassage, error) {
 		// Keep both halves as independently embedded source passages.
 		// Monotone Unicode bisection also handles an unknown provider bound.
 		mid := p.segment.Start + (p.segment.End-p.segment.Start)/2
 		bounds := [2][2]int{{p.segment.Start, mid}, {mid, p.segment.End}}
+		relStart := p.segment.Start - req.Page.Start
+		startByte := p.startByte
+		if startByte < 0 {
+			if relStart >= cursorRune {
+				startByte = advanceRunes(windowText, ascii, cursorByte, relStart-cursorRune)
+			} else {
+				startByte = advanceRunes(windowText, ascii, 0, relStart)
+			}
+		}
+		midByte := advanceRunes(windowText, ascii, startByte, mid-p.segment.Start)
+		endByte := advanceRunes(windowText, ascii, midByte, p.segment.End-mid)
+		cursorRune, cursorByte = p.segment.End-req.Page.Start, endByte
+		byteBounds := [2]int{startByte, midByte}
 		childInputs := [2]string{
-			c.documentInput("", string(runes[bounds[0][0]:bounds[0][1]])),
-			c.documentInput("", string(runes[bounds[1][0]:bounds[1][1]])),
+			c.documentInput("", windowText[startByte:midByte]),
+			c.documentInput("", windowText[midByte:endByte]),
 		}
 		encs, encErr := encodeBatch(ctx, i.tokenizer, []tokenInput{
 			{Text: childInputs[0], Special: true},
@@ -105,7 +172,7 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 			s.Provenance = maps.Clone(s.Provenance)
 			s.Provenance["provider_split"] = true
 			s.Provenance["input_tokens"] = encs[n].Tokens
-			children[n] = pagePassage{segment: s, input: childInputs[n], cost: encs[n].Tokens}
+			children[n] = pagePassage{segment: s, input: childInputs[n], cost: encs[n].Tokens, startByte: byteBounds[n]}
 		}
 		return children, nil
 	}
@@ -121,8 +188,7 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 		}
 		// Commit any leading cached passages immediately without starting a batch.
 		for len(pending) > 0 && len(page.Segments) < limit {
-			key := sha256.Sum256([]byte(req.OrganizationID + "\x00" + pending[0].input))
-			vector := i.get(key)
+			vector := i.get(cacheKey(&pending[0]))
 			if vector == nil {
 				break
 			}
@@ -170,7 +236,7 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 		take := 0
 		for take < maxWindow {
 			p := &pending[take]
-			key := sha256.Sum256([]byte(req.OrganizationID + "\x00" + p.input))
+			key := cacheKey(p)
 			if vector := i.get(key); vector != nil {
 				resolved[take] = vector
 				take++
@@ -299,7 +365,7 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 		i.provider.log.Info("embedding_split", "event", "hosted_embedding_split", "invocation_id", req.InvocationID, "source_codepoints", codepoints)
 	}
 	end := page.Segments[len(page.Segments)-1].End
-	if end < len(runes) {
+	if end < totalRunes {
 		page.NextStart = &end
 	}
 	return page, nil
