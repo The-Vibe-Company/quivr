@@ -441,7 +441,12 @@ func (s *Store) seekCatalog(ctx context.Context, org string, routes []catalogRou
 	}
 	pages := make([][]content.CatalogCandidate, len(jobs))
 	group, gctx := errgroup.WithContext(ctx)
-	group.SetLimit(maxVisibilityConcurrency)
+	parallel := maxVisibilityConcurrency
+	if len(jobs) > len(routes) {
+		// Sub-tenant pages are the parallel parts of one route's page.
+		parallel = maxTenantSearches
+	}
+	group.SetLimit(parallel)
 	for i, job := range jobs {
 		route := job.route
 		group.Go(func() error {

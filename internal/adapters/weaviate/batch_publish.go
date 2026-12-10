@@ -48,7 +48,7 @@ func (s *Store) PublishDocuments(ctx context.Context, g content.Generation, org,
 	}
 	s.observeBatchModalities(g, org, corpusID, docs)
 	if len(docs) == 1 && s.publishes.coalesces(ctx) {
-		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection}
+		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection, shard: coalesceShard(g, docs[0].Version.ID)}
 		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: docs[0]})
 	}
 	return s.publishDocumentsDirect(ctx, g, org, corpusID, docs)
@@ -239,6 +239,11 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 	plan := documentPlan{objects: make([]projectionObject, 0, len(seg.Segments)+1), segments: make([]string, 0, len(seg.Segments))}
 	if g.Collection == InitialCollection && slices.ContainsFunc(d.Embeddings, func(e content.EmbeddingData) bool { return e.Artifact.CorpusID != corpusID }) {
 		// PublishEmbeddings routes these by their own Corpus.
+		plan.legacy = true
+	}
+	if generationShardCount(g) > 1 && slices.ContainsFunc(d.Embeddings, func(e content.EmbeddingData) bool { return e.Artifact.VersionID != v.ID }) {
+		// A sharded generation keeps vectors in their Version's sub-tenant;
+		// PublishEmbeddings routes vectors naming another Version there.
 		plan.legacy = true
 	}
 	metadata := projectionMetadata(g, v)
@@ -689,9 +694,30 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 		}
 		group.order = append(group.order, order...)
 	}
-	for _, group := range groups {
-		if err := s.publishEmbeddingChunks(ctx, g, org, group, progress); err != nil {
-			return fail(err)
+	if shardCount > 1 && len(groups) > 1 {
+		// Sub-tenant groups write in parallel. Their documents are
+		// disjoint, so each settles only its own progress entries; only a
+		// cancelled ctx fails a group, and so the rest.
+		groupErrs := make([]error, len(groups))
+		var writers errgroup.Group
+		writers.SetLimit(min(len(groups), bulkWriteConcurrency))
+		for i, group := range groups {
+			writers.Go(func() error {
+				groupErrs[i] = s.publishEmbeddingChunks(ctx, g, org, group, progress)
+				return nil
+			})
+		}
+		_ = writers.Wait()
+		for _, err := range groupErrs {
+			if err != nil {
+				return fail(err)
+			}
+		}
+	} else {
+		for _, group := range groups {
+			if err := s.publishEmbeddingChunks(ctx, g, org, group, progress); err != nil {
+				return fail(err)
+			}
 		}
 	}
 	for _, i := range alone {

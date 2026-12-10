@@ -12,6 +12,8 @@ import (
 // whose callers share a flush context's routing values.
 type embeddingKey struct {
 	org, corpusID, generation, collection string
+	// shard is as publishKey's, of the call's first Version.
+	shard int
 }
 
 // embeddingRequest is one PublishEmbeddings call waiting in a window.

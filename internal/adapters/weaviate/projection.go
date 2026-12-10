@@ -642,6 +642,9 @@ func (s *Store) writeTimeout(size int) time.Duration {
 }
 
 func (s *Store) send(ctx context.Context, client *http.Client, method, path string, body []byte, out any, responseLimit int64) (int, error) {
+	if shardFanoutFrom(ctx) != nil && !strings.HasPrefix(path, "/v1/schema") && path != "/v1/meta" {
+		return 0, errUnshardedRead
+	}
 	req, err := http.NewRequestWithContext(ctx, method, s.Endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, s.safeError(err)
@@ -1498,7 +1501,7 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 // Version's own objects are written or have failed.
 func (s *Store) Publish(ctx context.Context, g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation) error {
 	if s.publishes.coalesces(ctx) {
-		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection}
+		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection, shard: coalesceShard(g, v.ID)}
 		doc := retrieval.DocumentProjection{Namespace: namespace, Version: v, Segmentation: seg}
 		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: doc})
 	}
@@ -1890,7 +1893,12 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 	if q.K > 0 {
 		limit = q.K
 	}
-	rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, limit, false, false)
+	var rows []itemRow
+	if branch.mode == "hybrid" && shardFanoutFrom(ctx) != nil {
+		rows, err = s.searchFusedHybrid(ctx, collection, branch, where, limit)
+	} else {
+		rows, err = s.searchRows(ctx, collection, branch, where, searchOrder{}, limit, false, false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1916,7 +1924,7 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 // returns only once the call's own embeddings are written or have failed.
 func (s *Store) PublishEmbeddings(ctx context.Context, g content.Generation, org string, data []content.EmbeddingData) error {
 	if len(data) > 0 && s.embeddings.coalesces(ctx) {
-		key := embeddingKey{org: org, corpusID: data[0].Artifact.CorpusID, generation: g.ID, collection: g.Collection}
+		key := embeddingKey{org: org, corpusID: data[0].Artifact.CorpusID, generation: g.ID, collection: g.Collection, shard: coalesceShard(g, data[0].Artifact.VersionID)}
 		return s.embeddings.submit(ctx, key, embeddingRequest{g: g, org: org, data: data})
 	}
 	return s.publishEmbeddingsDirect(ctx, g, org, data)

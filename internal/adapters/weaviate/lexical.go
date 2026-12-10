@@ -143,7 +143,8 @@ func (s *Store) updateShardedLexical(ctx context.Context, budget lexicalBudget, 
 	waves := slices.Collect(slices.Chunk(order, lexicalProjectionBatch))
 	present := make([][][]bool, len(waves))
 	group, gctx := errgroup.WithContext(ctx)
-	group.SetLimit(lexicalWaveConcurrency)
+	// Each worker reads one sub-tenant; the shared budget bounds requests.
+	group.SetLimit(lexicalPatchConcurrency)
 	for w, segments := range waves {
 		present[w] = make([][]bool, shardCount)
 		for shard := range shardCount {

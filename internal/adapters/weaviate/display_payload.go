@@ -380,6 +380,24 @@ func (s *Store) readDisplayRows(ctx context.Context, collection, org string, ids
 	}
 }
 
+// displayBatchVersions lists the Versions of a batch's passages, if every
+// passage names its Version.
+func displayBatchVersions(batch []displayRowID) ([]string, bool) {
+	var versions []string
+	for _, id := range batch {
+		if id.id == "" {
+			continue
+		}
+		if id.versionID == "" {
+			return nil, false
+		}
+		if !slices.Contains(versions, id.versionID) {
+			versions = append(versions, id.versionID)
+		}
+	}
+	return versions, len(versions) > 0
+}
+
 func (s *Store) readDisplayBatch(ctx context.Context, collection, org string, batch []displayRowID, fields []string) []itemRow {
 	if ctx.Err() != nil {
 		return nil
@@ -414,6 +432,13 @@ func (s *Store) readDisplayBatch(ctx context.Context, collection, org string, ba
 	where := containsAny("segmentId", segments)
 	if tenantFrom(ctx) == "" {
 		where = and(where, equal("organization", org), containsAny("generationId", generations))
+	}
+	if shardFanoutFrom(ctx) != nil {
+		// The passages belong to these Versions: pinning them sends the read
+		// only to their sub-tenants of a sharded generation.
+		if versions, ok := displayBatchVersions(batch); ok {
+			where = and(where, containsAny("versionId", versions))
+		}
 	}
 	limit, maxLimit := target, max(displayReadBatch*8, target*8)
 	for {

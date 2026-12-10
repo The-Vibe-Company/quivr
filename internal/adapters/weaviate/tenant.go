@@ -14,7 +14,9 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 const InitialCollection = "QuivrTextV5"
@@ -162,23 +164,6 @@ func allShardTenantNames(org, corpusID, generationID string, shardCount int) []s
 	return names
 }
 
-// perShardLimit is the candidate count requested from each sub-tenant before
-// a global merge: three times an even share, at least 16, never more than the
-// global limit.
-func perShardLimit(globalLimit, shardCount int) int {
-	if globalLimit <= 0 {
-		return 0
-	}
-	if shardCount <= 1 {
-		return globalLimit
-	}
-	share := globalLimit/shardCount + min(globalLimit%shardCount, 1)
-	if share > globalLimit/3 {
-		return globalLimit
-	}
-	return min(max(16, share*3), globalLimit)
-}
-
 // generationShardCount is the virtual sub-tenant count of a generation: what
 // it records for a tenant-backed collection, 1 for shared collections, which
 // never split. Every generation built before shard counts returns 1.
@@ -274,6 +259,118 @@ func forEachRouteShard(ctx context.Context, org string, route retrieval.Route, f
 		}
 	}
 	return waitErr
+}
+
+// shardFanout marks a context whose reads span every sub-tenant of one
+// sharded generation. Search ranks such a generation once, as one tenant:
+// searchRowFields sends each read to the sub-tenants and merges the rows, so
+// every window, refill and fusion sees the rows one tenant would return.
+type shardFanout struct {
+	org, corpusID, generationID string
+	count                       int
+}
+
+type shardFanoutKey struct{}
+
+// withShardFanout routes ctx to all sub-tenants of a sharded generation. The
+// tenant it carries is the generation's legacy tenant, which never holds a
+// sharded generation's objects: queries keep their tenant form (no route
+// filters), and a read that bypassed the fan-out could not see data.
+func withShardFanout(ctx context.Context, g content.Generation, org, corpusID string) (context.Context, error) {
+	n := generationShardCount(g)
+	tctx, err := tenantContext(ctx, g.Collection, org, corpusID, g.ID)
+	if err != nil || n <= 1 {
+		return tctx, err
+	}
+	return context.WithValue(tctx, shardFanoutKey{}, &shardFanout{org: org, corpusID: corpusID, generationID: g.ID, count: n}), nil
+}
+
+func shardFanoutFrom(ctx context.Context) *shardFanout {
+	fan, _ := ctx.Value(shardFanoutKey{}).(*shardFanout)
+	return fan
+}
+
+// errUnshardedRead reports a read that would have reached one tenant of a
+// sharded generation; it guards against a path missing the fan-out.
+var errUnshardedRead = errors.New("projection read bypassed sub-tenant fan-out")
+
+// context routes ctx to one sub-tenant, without the fan-out.
+func (f *shardFanout) context(ctx context.Context, shard int) context.Context {
+	sctx := context.WithValue(ctx, shardFanoutKey{}, (*shardFanout)(nil))
+	sctx, _ = shardContext(sctx, InitialCollection, f.org, f.corpusID, f.generationID, f.count, shard)
+	return sctx
+}
+
+// shards lists the sub-tenants a read with where can match, in shard order:
+// a Version lives in one sub-tenant, so a conjunct pinning Versions limits
+// the read to theirs; otherwise every sub-tenant.
+func (f *shardFanout) shards(where filter) []int {
+	var out []int
+	if versions, ok := pinnedVersions(where); ok {
+		seen := make([]bool, f.count)
+		for _, v := range versions {
+			seen[versionShard(v, f.count)] = true
+		}
+		for i, hit := range seen {
+			if hit {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	out = make([]int, f.count)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+// pinnedVersions returns the Versions of the first versionId EQUAL or
+// CONTAINS_ANY conjunct of where. Only conjunctions are searched: a pin under
+// OR or NOT does not bound the rows.
+func pinnedVersions(where filter) ([]string, bool) {
+	switch where.operator {
+	case pb.Filters_OPERATOR_AND:
+		for _, child := range where.children {
+			if versions, ok := pinnedVersions(child); ok {
+				return versions, true
+			}
+		}
+	case pb.Filters_OPERATOR_EQUAL:
+		if v, ok := where.value.(string); ok && where.field == "versionId" {
+			return []string{v}, true
+		}
+	case pb.Filters_OPERATOR_CONTAINS_ANY:
+		if vs, ok := where.value.([]string); ok && where.field == "versionId" {
+			return vs, true
+		}
+	}
+	return nil, false
+}
+
+type shardSlotsKey struct{}
+
+// withShardSlots gives a search one budget of maxTenantSearches sub-tenant
+// reads in flight, shared by its routes, legs and concurrent reads. Only
+// leaf reads take a slot, so nested fan-outs cannot deadlock.
+func withShardSlots(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(shardSlotsKey{}).(*semaphore.Weighted); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, shardSlotsKey{}, semaphore.NewWeighted(maxTenantSearches))
+}
+
+// acquireShardSlot takes a slot of the search's sub-tenant budget, if it has
+// one, and returns its release.
+func acquireShardSlot(ctx context.Context) (func(), error) {
+	slots, _ := ctx.Value(shardSlotsKey{}).(*semaphore.Weighted)
+	if slots == nil {
+		return func() {}, nil
+	}
+	if err := slots.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { slots.Release(1) }, nil
 }
 
 // generationShardMemoCap bounds the remembered shard counts. A count never

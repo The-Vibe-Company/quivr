@@ -399,6 +399,9 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 // searchRowFields is searchRows with extra short filter properties (object
 // kind, modality) that do not imply a passage text read.
 func (s *Store) searchRowFields(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, item, text bool, extra, display []string) ([]itemRow, error) {
+	if fan := shardFanoutFrom(ctx); fan != nil {
+		return s.searchShardRows(ctx, fan, collection, branch, where, order, limit, item, text, extra, display)
+	}
 	text = text || len(display) > 0
 	responseLimit := 2 << 20
 	if text {
@@ -2893,34 +2896,8 @@ func fuseItems(sparse, dense map[candidateID]content.Candidate, alpha float64, f
 // by the named vector that stores the space, which differs between
 // generations built with different index settings.
 func (s *Store) searchCollection(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
-	out, displayRows, err := s.rankCollection(ctx, routes, scope, q)
-	if err != nil {
-		return nil, err
-	}
-	s.attachCollectionDisplay(ctx, routes, scope, q, out, displayRows)
-	return out, nil
-}
-
-// attachCollectionDisplay loads display payloads for the final candidate
-// window of an item-keyword generation, reusing rows ranking returned.
-func (s *Store) attachCollectionDisplay(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, out []content.Candidate, displayRows map[displayRowID]itemRow) {
-	if len(out) == 0 {
-		return
-	}
-	for _, route := range routes {
-		g := route.Generation
-		if g.ItemKeywordsProjected {
-			s.loadCandidateDisplay(ctx, g.Collection, scope.Organization, out, displayRows, q.IncludeLead)
-			return
-		}
-	}
-}
-
-// rankCollection ranks routes of one collection, without display payloads,
-// and returns the rows ranking read that can carry them.
-func (s *Store) rankCollection(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, map[displayRowID]itemRow, error) {
 	if len(routes) == 0 {
-		return nil, nil, errors.New("projection route missing")
+		return nil, errors.New("projection route missing")
 	}
 	type partition struct {
 		item   bool
@@ -2931,7 +2908,7 @@ func (s *Store) rankCollection(ctx context.Context, routes []retrieval.Route, sc
 	for _, r := range routes {
 		// Partitions are merged, so every route must share one collection.
 		if r.Generation.Collection != routes[0].Generation.Collection {
-			return nil, nil, errors.New("invalid projection route")
+			return nil, errors.New("invalid projection route")
 		}
 		item := r.Generation.ItemKeywordsProjected && q.Field != retrieval.FieldLexical
 		key := strconv.FormatBool(item)
@@ -2967,39 +2944,37 @@ func (s *Store) rankCollection(ctx context.Context, routes []retrieval.Route, sc
 			if len(q.RecordIDs) > 0 {
 				for _, r := range p.routes {
 					if !r.Generation.ItemKeywordsProjected {
-						return nil, nil, retrieval.ErrMetadataFilterUnavailable
+						return nil, retrieval.ErrMetadataFilterUnavailable
 					}
 				}
 			}
 			rows, err = s.searchLegacy(ctx, p.routes, scope, q)
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if mixedRanks {
 			rows = retrieval.NormalizeCandidateRanks(rows)
 		}
 		out = append(out, rows...)
 	}
-	slices.SortStableFunc(out, compareRanked)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].SegmentID < out[j].SegmentID
+	})
 	if q.K > 0 && len(out) > q.K {
 		out = out[:q.K]
 	}
-	return out, displayRows, nil
-}
-
-// compareRanked is the final order of a collection's candidates: higher score
-// first, then segment id. Equal candidates keep their order (stable sorts),
-// so sub-tenant merges use it to rank exactly as one tenant would.
-func compareRanked(a, b content.Candidate) int {
-	if a.Score != b.Score {
-		switch {
-		case a.Score > b.Score:
-			return -1
-		case a.Score < b.Score:
-			return 1
+	if len(out) > 0 {
+		for _, route := range routes {
+			g := route.Generation
+			if g.ItemKeywordsProjected {
+				s.loadCandidateDisplay(ctx, g.Collection, scope.Organization, out, displayRows, q.IncludeLead)
+				break
+			}
 		}
-		return 0 // NaN stays unordered, as it always was.
 	}
-	return strings.Compare(a.SegmentID, b.SegmentID)
+	return out, nil
 }

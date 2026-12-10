@@ -614,11 +614,21 @@ type subtenantWireEngine struct {
 	block    chan struct{} // when set, queries wait for it or their cancellation
 	finished chan struct{}
 	fail     string // tenant answering HTTP 500
+	// nativeHybrid counts Weaviate hybrid queries, which fuse per tenant.
+	nativeHybrid int
 }
 
 type subtenantWireRow struct {
 	segment, version string
 	score            float64
+	dense            float64 // vector score when set; score otherwise
+}
+
+func (r subtenantWireRow) rank(semantic bool) float64 {
+	if semantic && r.dense != 0 {
+		return r.dense
+	}
+	return r.score
 }
 
 var (
@@ -651,6 +661,9 @@ func (e *subtenantWireEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 	e.mu.Lock()
 	e.queried = append(e.queried, tenant)
+	if strings.Contains(body.Query, "hybrid:") {
+		e.nativeHybrid++
+	}
 	e.mu.Unlock()
 	if e.started != nil {
 		e.started <- tenant
@@ -668,22 +681,25 @@ func (e *subtenantWireEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	rows := slices.Clone(e.rows[tenant])
+	semantic := strings.Contains(body.Query, "nearVector")
 	slices.SortStableFunc(rows, func(a, b subtenantWireRow) int {
-		if a.score != b.score {
-			if a.score > b.score {
+		if sa, sb := a.rank(semantic), b.rank(semantic); sa != sb {
+			if sa > sb {
 				return -1
 			}
 			return 1
 		}
-		return strings.Compare(a.segment, b.segment)
+		if c := strings.Compare(a.segment, b.segment); c != 0 {
+			return c
+		}
+		return strings.Compare(a.version, b.version)
 	})
 	rows = rows[:min(len(rows), limit)]
-	semantic := strings.Contains(body.Query, "nearVector")
 	out := make([]map[string]any, len(rows))
 	for i, row := range rows {
 		additional := map[string]any{"score": strconv.FormatFloat(row.score, 'g', -1, 64), "distance": nil}
 		if semantic {
-			additional = map[string]any{"score": nil, "distance": 1 - row.score}
+			additional = map[string]any{"score": nil, "distance": 1 - row.rank(true)}
 		}
 		out[i] = map[string]any{"segmentId": row.segment, "generationId": subtenantWireGen, "versionId": row.version, "_additional": additional}
 	}
@@ -858,35 +874,63 @@ func TestSubtenantWireSearchFailsWhenAnyShardFails(t *testing.T) {
 	}
 }
 
-func TestSubtenantWireMergeBreaksTiesLikeOneTenant(t *testing.T) {
-	c := func(segment string, score float64) content.Candidate {
-		return content.Candidate{SegmentID: segment, GenerationID: subtenantWireGen, VersionID: "v-" + segment, Score: score}
+func TestSubtenantWireRowMergeOrdersLikeOneTenant(t *testing.T) {
+	row := func(segment string, score float64) itemRow {
+		return itemRow{SegmentID: segment, GenerationID: subtenantWireGen, scoreVal: score, hasScore: true}
 	}
-	shards := []shardRanking{
-		{rows: []content.Candidate{c("b", 0.9), c("d", 0.5), c("z", 0.5)}},
-		{},
-		{rows: []content.Candidate{c("a", 0.9), c("c", 0.5), c("e", 0.1)}},
-		{rows: []content.Candidate{c("a", 0.9)}}, // equal on every key: shard order wins
+	dist := func(segment string, distance float64) itemRow {
+		return itemRow{SegmentID: segment, GenerationID: subtenantWireGen, distanceVal: distance, hasDistance: true}
 	}
-	merged, owners := mergeShardRankings(shards, 5)
-	var order []string
-	for i, m := range merged {
-		order = append(order, fmt.Sprintf("%s@%d", m.SegmentID, owners[i]))
+	ids := func(rows []itemRow) []string {
+		out := make([]string, len(rows))
+		for i, r := range rows {
+			out[i] = r.SegmentID
+		}
+		return out
 	}
-	if want := []string{"a@2", "a@3", "b@0", "c@2", "d@0"}; !slices.Equal(order, want) {
-		t.Fatalf("merge order %v, want %v", order, want)
+	lexical := [][]itemRow{{row("b", 0.9), row("d", 0.5), row("z", 0.5)}, nil, {row("a", 0.9), row("c", 0.5), row("e", 0.1)}}
+	if got := ids(mergeShardRows(lexical, searchBranch{mode: "lexical"}, searchOrder{}, 5)); !slices.Equal(got, []string{"a", "b", "c", "d", "z"}) {
+		t.Fatalf("BM25 merge %v", got)
 	}
-	// One tenant holding every row ranks them the same way.
-	var all []content.Candidate
-	for _, sh := range shards {
-		all = append(all, sh.rows...)
+	semantic := [][]itemRow{{dist("b", 0.1), dist("c", 0.4)}, {dist("a", 0.1), dist("d", 0.2)}}
+	if got := ids(mergeShardRows(semantic, searchBranch{mode: "semantic"}, searchOrder{}, 3)); !slices.Equal(got, []string{"a", "b", "d"}) {
+		t.Fatalf("distance merge %v", got)
 	}
-	slices.SortStableFunc(all, compareRanked)
-	if !reflect.DeepEqual(all[:5], merged) {
-		t.Fatalf("merge differs from one tenant's ranking: %v vs %v", merged, all[:5])
+	ordered := [][]itemRow{{row("b", 0), row("x", 0)}, {row("a", 0), row("c", 0)}}
+	if got := ids(mergeShardRows(ordered, searchBranch{}, passageOrder, 0)); !slices.Equal(got, []string{"a", "b", "c", "x"}) {
+		t.Fatalf("segment order merge %v", got)
 	}
-	if merged, _ := mergeShardRankings(nil, 5); len(merged) != 0 {
-		t.Fatalf("empty merge returned %v", merged)
+	if got := ids(mergeShardRows(ordered, searchBranch{}, searchOrder{field: "segmentId", desc: true}, 2)); !slices.Equal(got, []string{"x", "c"}) {
+		t.Fatalf("descending merge %v", got)
+	}
+	// Unranked, unordered reads keep shard order: Weaviate does not order them.
+	if got := ids(mergeShardRows(ordered, searchBranch{}, searchOrder{}, 3)); !slices.Equal(got, []string{"b", "x", "a"}) {
+		t.Fatalf("unordered merge %v", got)
+	}
+}
+
+func TestSubtenantWireFanoutPrunesVersionPinnedReads(t *testing.T) {
+	fan := &shardFanout{org: subtenantWireOrg, corpusID: subtenantWireCorpus, generationID: subtenantWireGen, count: 8}
+	if got := fan.shards(filter{}); len(got) != 8 {
+		t.Fatalf("unpinned read reaches %v", got)
+	}
+	v1, v2 := "pin-a", "pin-b"
+	want := []int{versionShard(v1, 8), versionShard(v2, 8)}
+	slices.Sort(want)
+	want = slices.Compact(want)
+	pinned := and(equal(itemKind, "passage"), and(containsAny("versionId", []string{v2, v1}), equal("segmentId", "s")))
+	if got := fan.shards(pinned); !slices.Equal(got, want) {
+		t.Fatalf("pinned read reaches %v, want %v", got, want)
+	}
+	if got := fan.shards(equal("versionId", v1)); !slices.Equal(got, []int{versionShard(v1, 8)}) {
+		t.Fatalf("equal pin reaches %v", got)
+	}
+	// A pin under OR does not bound the rows.
+	if got := fan.shards(or(equal("versionId", v1), equal("segmentId", "s"))); len(got) != 8 {
+		t.Fatalf("OR pin reaches %v, want every sub-tenant", got)
+	}
+	if got := fan.shards(containsAny("versionId", nil)); len(got) != 0 {
+		t.Fatalf("empty pin reaches %v", got)
 	}
 }
 
@@ -985,5 +1029,473 @@ func TestSubtenantWireProvisioningResolvesFresh(t *testing.T) {
 	}
 	if !slices.Equal(admin.requests, want) {
 		t.Fatalf("tenant requests\n got %q\nwant %q", admin.requests, want)
+	}
+}
+
+// subtenantWireRanker is a gRPC Weaviate that ranks: BM25 scores item
+// anchors by Version and passages by segment from fixed tables, nearVector
+// scores passages by segment, a text sort orders by the text, and a group
+// request is answered as a server without grouping answers it. Everything
+// else is fakeWeaviate. Ties order by segment id.
+type subtenantWireRanker struct {
+	*fakeWeaviate
+	bm25  map[string]float64 // item anchors by Version, passages by segment
+	dense map[string]float64 // passages by segment
+}
+
+func (f *subtenantWireRanker) Search(ctx context.Context, req *pb.SearchRequest, opts ...grpc.CallOption) (*pb.SearchReply, error) {
+	base := proto.Clone(req).(*pb.SearchRequest)
+	base.Bm25Search, base.NearVector, base.HybridSearch, base.GroupBy, base.SortBy = nil, nil, nil, nil, nil
+	base.Limit = 1 << 20
+	reply, err := f.fakeWeaviate.Search(ctx, base, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if req.GetHybridSearch() != nil {
+		return nil, errors.New("ranker: native hybrid reached the server")
+	}
+	type hit struct {
+		result  *pb.SearchResult
+		segment string
+		version string
+		score   float64
+		sortKey string
+	}
+	var hits []hit
+	f.mu.Lock()
+	for _, r := range reply.GetResults() {
+		object := f.objects[fakeKey(req.GetTenant(), r.GetMetadata().GetId())]
+		h := hit{result: r, segment: object.props["segmentId"].GetTextValue(), version: object.props["versionId"].GetTextValue()}
+		switch {
+		case req.GetBm25Search() != nil:
+			key := h.segment
+			if object.props[itemKind].GetTextValue() == "item" {
+				key = object.props["versionId"].GetTextValue()
+			}
+			score, ok := f.bm25[key]
+			if !ok {
+				continue // no matching term
+			}
+			h.score = score
+			r.Metadata.Score, r.Metadata.ScorePresent = float32(score), true
+		case req.GetNearVector() != nil:
+			score, ok := f.dense[h.segment]
+			if !ok {
+				continue // item anchors carry no passage vector
+			}
+			h.score = score
+			r.Metadata.Distance, r.Metadata.DistancePresent = float32(1-score), true
+		}
+		if sorts := req.GetSortBy(); len(sorts) > 0 {
+			h.sortKey = object.props[sorts[0].GetPath()[0]].GetTextValue()
+		}
+		hits = append(hits, h)
+	}
+	f.mu.Unlock()
+	ranked := req.GetBm25Search() != nil || req.GetNearVector() != nil
+	slices.SortStableFunc(hits, func(a, b hit) int {
+		if ranked && a.score != b.score {
+			if a.score > b.score {
+				return -1
+			}
+			return 1
+		}
+		if sorts := req.GetSortBy(); len(sorts) > 0 {
+			if c := strings.Compare(a.sortKey, b.sortKey); c != 0 {
+				if !sorts[0].GetAscending() {
+					return -c
+				}
+				return c
+			}
+		}
+		if ranked {
+			if c := strings.Compare(a.segment, b.segment); c != 0 {
+				return c
+			}
+			return strings.Compare(a.version, b.version)
+		}
+		return 0
+	})
+	hits = hits[:min(len(hits), int(req.GetLimit()))]
+	out := &pb.SearchReply{}
+	for _, h := range hits {
+		out.Results = append(out.Results, h.result)
+	}
+	if req.GetGroupBy() != nil && len(out.Results) > 0 {
+		// A server without grouping returns plain results; the store
+		// reads the raw window instead.
+		return out, nil
+	}
+	return out, nil
+}
+
+// subtenantWireHybridCorpus publishes n documents and scores them: the first
+// `hot` Versions are true hits placed in sub-tenant 0 of 8 (so of 2 and 4
+// too), strong in both legs, and the rest weak noise spread over the other
+// sub-tenants. Each document has two passages scored apart, to exercise
+// passage choice and grouping.
+func subtenantWireHybridCorpus(t testing.TB, g content.Generation, hot, noise int) (*subtenantWireRanker, []retrieval.DocumentProjection) {
+	t.Helper()
+	var versions []string
+	for i, h := 0, 0; h < hot; i++ {
+		v := fmt.Sprintf("hybrid-hot-%03d", i)
+		if versionShard(v, 8) == 0 {
+			versions = append(versions, v)
+			h++
+		}
+	}
+	for i, n := 0, 0; n < noise; i++ {
+		v := fmt.Sprintf("hybrid-noise-%03d", i)
+		if versionShard(v, 8) != 0 {
+			versions = append(versions, v)
+			n++
+		}
+	}
+	docs := make([]retrieval.DocumentProjection, len(versions))
+	ranker := &subtenantWireRanker{fakeWeaviate: newFakeWeaviate(), bm25: map[string]float64{}, dense: map[string]float64{}}
+	for i, version := range versions {
+		v := content.Version{ID: version, RecordID: "record-" + version}
+		seg := content.Segmentation{ID: "segmentation-" + version, VersionID: v.ID, Recipe: "fixed"}
+		d := retrieval.DocumentProjection{Namespace: "namespace", Version: v}
+		strong := i < hot
+		item := 0.05 + 0.01*float64(i%7)
+		if strong {
+			item = 9 - 0.7*float64(i) // distinct, descending
+		}
+		ranker.bm25[version] = item
+		for j := range 2 {
+			id := fmt.Sprintf("%s-passage-%d", version, j)
+			seg.Segments = append(seg.Segments, content.Segment{ID: id, Text: fmt.Sprintf("beacon passage %d of %s", j, version), Title: "Title"})
+			score := 0.2 + 0.02*float64((i*3+j)%9)
+			if strong {
+				// Dense disagrees with BM25 order, so fusion decides.
+				score = 0.95 - 0.04*float64((i*5+j*3)%hot)
+			}
+			ranker.dense[id] = score
+			ranker.bm25[id] = item
+			vector := []float32{float32(i + 1), float32(j + 1), 1}
+			raw, err := content.VectorBytes(vector)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.Embeddings = append(d.Embeddings, content.EmbeddingData{Vector: vector, Artifact: content.Embedding{
+				Organization: subtenantWireOrg, CorpusID: subtenantWireCorpus, VersionID: v.ID, SpaceID: subtenantWireSpace,
+				SegmentID: id, Payload: content.Blob{SHA256: content.Hash(raw)},
+			}})
+		}
+		d.Segmentation = seg
+		docs[i] = d
+	}
+	return ranker, docs
+}
+
+func subtenantWireHybridSearch(t testing.TB, shardCount int, q retrieval.Request) []content.Candidate {
+	t.Helper()
+	ctx := context.Background()
+	g := subtenantWireGeneration(shardCount, true)
+	ranker, docs := subtenantWireHybridCorpus(t, g, 6, 35)
+	s, _ := subtenantWireRecordingStore(ranker.fakeWeaviate)
+	if err := s.PublishDocuments(ctx, g, subtenantWireOrg, subtenantWireCorpus, docs); err != nil {
+		t.Fatal(err)
+	}
+	s.grpc = ranker
+	got, err := s.Search(ctx, []retrieval.Route{subtenantWireRoute(g)}, subtenantWireScope(), q)
+	if err != nil {
+		t.Fatalf("%d shards: %v", shardCount, err)
+	}
+	return got
+}
+
+// Hybrid fusion normalizes each leg over its window. Sharded generations
+// fuse once over windows merged from every sub-tenant, so sub-tenants that
+// hold only weak noise cannot rescale it to the top: the answer is the
+// single-tenant answer, scores, passages, grouping and display included.
+func TestSubtenantWireHybridMatchesSingleTenantUnderSkew(t *testing.T) {
+	for _, fusion := range []string{retrieval.FusionRelativeScore, retrieval.FusionRanked} {
+		for _, groupBy := range []string{"", "record"} {
+			for _, k := range []int{3, 4, 6, 10} {
+				for _, alpha := range []float64{0.25, 0.5, 0.8} {
+					name := fmt.Sprintf("%s/group=%q/K=%d/alpha=%g", fusion, groupBy, k, alpha)
+					q := retrieval.Request{Query: "beacon", Mode: "hybrid", K: k, GroupBy: groupBy, Vector: []float32{1, 0, 0},
+						Hybrid: &retrieval.HybridOptions{Alpha: alpha, Fusion: fusion}}
+					want := subtenantWireHybridSearch(t, 0, q)
+					if len(want) != k {
+						t.Fatalf("%s: single tenant returned %d", name, len(want))
+					}
+					for _, c := range want[:min(k, 6)] {
+						if !strings.HasPrefix(c.VersionID, "hybrid-hot-") {
+							t.Fatalf("%s: single tenant ranks noise %s in its top %d", name, c.VersionID, min(k, 6))
+						}
+					}
+					for _, shardCount := range []int{4, 8} {
+						if got := subtenantWireHybridSearch(t, shardCount, q); !reflect.DeepEqual(got, want) {
+							t.Fatalf("%s shards=%d:\n got %v\nwant %v", name, shardCount, subtenantWireBrief(got), subtenantWireBrief(want))
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Every lexical and semantic item search, grouped or not, matches too.
+func TestSubtenantWireItemLegsMatchSingleTenant(t *testing.T) {
+	for _, mode := range []string{"lexical", "semantic"} {
+		for _, groupBy := range []string{"", "record"} {
+			for _, k := range []int{1, 5, 12} {
+				q := retrieval.Request{Query: "beacon", Mode: mode, K: k, GroupBy: groupBy, Vector: []float32{1, 0, 0}}
+				want := subtenantWireHybridSearch(t, 0, q)
+				for _, shardCount := range []int{4, 8} {
+					if got := subtenantWireHybridSearch(t, shardCount, q); !reflect.DeepEqual(got, want) {
+						t.Fatalf("%s group=%q K=%d shards=%d:\n got %v\nwant %v", mode, groupBy, k, shardCount, subtenantWireBrief(got), subtenantWireBrief(want))
+					}
+				}
+			}
+		}
+	}
+}
+
+func subtenantWireBrief(cs []content.Candidate) []string {
+	out := make([]string, len(cs))
+	for i, c := range cs {
+		out[i] = fmt.Sprintf("%s:%.4f", c.SegmentID, c.Score)
+	}
+	return out
+}
+
+// subtenantWireHybridRows is subtenantWireCorpusRows with vector scores that
+// disagree with the keyword scores, so fusion decides the order.
+func subtenantWireHybridRows(shardCount int) (map[string][]subtenantWireRow, []subtenantWireRow) {
+	placed := subtenantWireCorpusRows(shardCount)
+	var all []subtenantWireRow
+	for tenant, rows := range placed {
+		for i := range rows {
+			n := 0
+			for _, c := range rows[i].segment {
+				n = n*31 + int(c)
+			}
+			rows[i].dense = 0.3 + float64(n%61)/100
+			if strings.HasPrefix(rows[i].version, "hot-") {
+				rows[i].dense = 0.97 - float64(n%7)/100
+			}
+		}
+		placed[tenant] = rows
+		all = append(all, rows...)
+	}
+	return placed, all
+}
+
+// subtenantWireFuseGlobally is the legacy hybrid answer over every row: the
+// top limit of each leg, fused once.
+func subtenantWireFuseGlobally(all []subtenantWireRow, q retrieval.Request) []content.Candidate {
+	limit := cmp.Or(q.K, retrieval.CandidateLimit)
+	leg := func(semantic bool) map[candidateID]content.Candidate {
+		rows := slices.Clone(all)
+		slices.SortStableFunc(rows, func(a, b subtenantWireRow) int {
+			if sa, sb := a.rank(semantic), b.rank(semantic); sa != sb {
+				if sa > sb {
+					return -1
+				}
+				return 1
+			}
+			if c := strings.Compare(a.segment, b.segment); c != 0 {
+				return c
+			}
+			return strings.Compare(a.version, b.version)
+		})
+		pool := map[candidateID]content.Candidate{}
+		for _, r := range rows[:min(len(rows), limit)] {
+			score := r.score
+			if semantic {
+				score = 1 - (1 - r.rank(true)) // as the distance round trip computes it
+			}
+			keepBest(pool, content.Candidate{SegmentID: r.segment, GenerationID: subtenantWireGen, VersionID: r.version, Score: score}, false)
+		}
+		return pool
+	}
+	fused := fuseItems(leg(false), leg(true), q.Hybrid.Alpha, q.Hybrid.Fusion, false)
+	fused = fused[:min(len(fused), q.K)]
+	for i := range fused {
+		fused[i].VersionID = ""
+	}
+	return fused
+}
+
+// Weaviate's hybrid fuses within one tenant. A sharded legacy generation
+// reads both legs across sub-tenants and fuses once, so its answer does not
+// depend on how many sub-tenants hold the rows, and the hot sub-tenant's
+// true hits are never displaced by other sub-tenants' rescaled noise.
+func TestSubtenantWireLegacyHybridFusesOnceAcrossSubTenants(t *testing.T) {
+	for _, fusion := range []string{retrieval.FusionRelativeScore, retrieval.FusionRanked} {
+		for _, k := range []int{3, 10, 40} {
+			for _, alpha := range []float64{0.3, 0.7} {
+				q := retrieval.Request{Query: "beacon", Mode: "hybrid", K: k, Vector: []float32{1, 0, 0},
+					Hybrid: &retrieval.HybridOptions{Alpha: alpha, Fusion: fusion}}
+				_, all := subtenantWireHybridRows(1)
+				want := subtenantWireFuseGlobally(all, q)
+				for _, shardCount := range []int{2, 4, 8} {
+					rows, _ := subtenantWireHybridRows(shardCount)
+					engine := &subtenantWireEngine{rows: rows}
+					server := httptest.NewServer(engine)
+					got, err := New(server.URL).Search(context.Background(), []retrieval.Route{subtenantWireRoute(subtenantWireGeneration(shardCount, false))}, subtenantWireScope(), q)
+					server.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if engine.nativeHybrid != 0 {
+						t.Fatalf("%d native hybrid queries reached sub-tenants", engine.nativeHybrid)
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("%s K=%d alpha=%g shards=%d:\n got %v\nwant %v", fusion, k, alpha, shardCount, subtenantWireBrief(got), subtenantWireBrief(want))
+					}
+				}
+			}
+		}
+	}
+	// An unsharded generation keeps Weaviate's own hybrid query.
+	rows, _ := subtenantWireHybridRows(0)
+	engine := &subtenantWireEngine{rows: rows}
+	server := httptest.NewServer(engine)
+	defer server.Close()
+	q := retrieval.Request{Query: "beacon", Mode: "hybrid", K: 5, Vector: []float32{1, 0, 0}}
+	if _, err := New(server.URL).Search(context.Background(), []retrieval.Route{subtenantWireRoute(subtenantWireGeneration(0, false))}, subtenantWireScope(), q); err != nil {
+		t.Fatal(err)
+	}
+	if engine.nativeHybrid != 1 {
+		t.Fatalf("unsharded hybrid sent %d native queries, want 1", engine.nativeHybrid)
+	}
+}
+
+// A read that bypassed the fan-out would reach one tenant: it fails instead.
+func TestSubtenantWireUnshardedReadsFailLoudly(t *testing.T) {
+	ctx := context.Background()
+	fctx, err := withShardFanout(ctx, subtenantWireGeneration(8, true), subtenantWireOrg, subtenantWireCorpus)
+	if err != nil || shardFanoutFrom(fctx) == nil {
+		t.Fatalf("fan-out context: %v", err)
+	}
+	if tenantFrom(fctx) != tenantName(subtenantWireOrg, subtenantWireCorpus, subtenantWireGen) {
+		t.Fatal("fan-out context lost its tenant form")
+	}
+	s := subtenantWireStore(newFakeWeaviate())
+	if _, err := s.grpcSearch(fctx, &pb.SearchRequest{Collection: InitialCollection}, "read", 1<<20, false); !errors.Is(err, errUnshardedRead) {
+		t.Fatalf("gRPC read under fan-out: %v", err)
+	}
+	if _, err := s.call(fctx, http.MethodGet, "/v1/objects/"+InitialCollection+"/id", nil, nil); !errors.Is(err, errUnshardedRead) {
+		t.Fatalf("REST object read under fan-out: %v", err)
+	}
+	if _, err := s.call(fctx, http.MethodGet, "/v1/schema/"+InitialCollection, nil, nil); err != nil {
+		t.Fatalf("schema read under fan-out: %v", err)
+	}
+	// An unsharded generation carries no fan-out.
+	plain, err := withShardFanout(ctx, subtenantWireGeneration(1, true), subtenantWireOrg, subtenantWireCorpus)
+	if err != nil || shardFanoutFrom(plain) != nil {
+		t.Fatalf("unsharded generation fanned out: %v", err)
+	}
+	for _, mode := range []searchBranch{{groupBy: "versionId"}, {mode: "hybrid"}} {
+		if _, err := s.searchRowFields(fctx, InitialCollection, mode, filter{}, searchOrder{}, 5, true, false, nil, nil); err == nil {
+			t.Fatalf("sharded %+v read was not refused", mode)
+		}
+	}
+}
+
+func TestSubtenantWireFailedResolutionIsNotRemembered(t *testing.T) {
+	s := New("http://weaviate.invalid")
+	var calls atomic.Int32
+	s.GenerationShards = func(context.Context, string) (int, error) {
+		if calls.Add(1) == 1 {
+			return 0, errors.New("generation not visible")
+		}
+		return 4, nil
+	}
+	ctx := context.Background()
+	if _, err := s.shardsByID(ctx, InitialCollection, subtenantWireGen); err == nil {
+		t.Fatal("failed resolution succeeded")
+	}
+	for range 3 {
+		if n, err := s.shardsByID(ctx, InitialCollection, subtenantWireGen); err != nil || n != 4 {
+			t.Fatalf("resolution after a failure: %d, %v", n, err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("resolver called %d times, want the failure and one remembered success", n)
+	}
+}
+
+func TestSubtenantWireCrossVersionVectorsTakeThePerDocumentPath(t *testing.T) {
+	for _, shardCount := range []int{0, 8} {
+		g := subtenantWireGeneration(shardCount, true)
+		d := subtenantWireDocuments(t, g, 1)[0]
+		s := subtenantWireStore(newFakeWeaviate())
+		if plan, err := s.planDocument(g, subtenantWireOrg, subtenantWireCorpus, d); err != nil || plan.legacy {
+			t.Fatalf("shards=%d own-Version vectors: legacy=%t, %v", shardCount, plan.legacy, err)
+		}
+		d.Embeddings[1].Artifact.VersionID = "another-version"
+		plan, err := s.planDocument(g, subtenantWireOrg, subtenantWireCorpus, d)
+		if err != nil || plan.legacy != (shardCount > 1) {
+			t.Fatalf("shards=%d foreign-Version vector: legacy=%t, %v", shardCount, plan.legacy, err)
+		}
+	}
+}
+
+func TestSubtenantWireCoalescingWindowsArePerSubTenant(t *testing.T) {
+	for _, v := range []string{"a", "b", "version-7", ""} {
+		if got := coalesceShard(subtenantWireGeneration(0, true), v); got != 0 {
+			t.Fatalf("unsharded window shard %d", got)
+		}
+		if got, want := coalesceShard(subtenantWireGeneration(8, true), v), versionShard(v, 8); got != want {
+			t.Fatalf("window shard of %q = %d, want %d", v, got, want)
+		}
+	}
+	legacy := subtenantWireGeneration(0, true)
+	if allocs := testing.AllocsPerRun(100, func() { coalesceShard(legacy, "v") }); allocs != 0 {
+		t.Fatalf("unsharded window key allocates %.0f", allocs)
+	}
+}
+
+// subtenantWireTenantLog records the tenant of every gRPC read.
+type subtenantWireTenantLog struct {
+	*fakeWeaviate
+	mu      sync.Mutex
+	tenants []string
+}
+
+func (f *subtenantWireTenantLog) Search(ctx context.Context, req *pb.SearchRequest, opts ...grpc.CallOption) (*pb.SearchReply, error) {
+	f.mu.Lock()
+	f.tenants = append(f.tenants, req.GetTenant())
+	f.mu.Unlock()
+	return f.fakeWeaviate.Search(ctx, req, opts...)
+}
+
+func TestSubtenantWireDisplayReadsReachOnlyOwningShards(t *testing.T) {
+	ctx := context.Background()
+	g := subtenantWireGeneration(8, true)
+	log := &subtenantWireTenantLog{fakeWeaviate: newFakeWeaviate()}
+	s := subtenantWireStore(log.fakeWeaviate)
+	s.grpc = log
+	fctx, err := withShardFanout(withShardSlots(ctx), g, subtenantWireOrg, subtenantWireCorpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := "display-version-a", "display-version-b"
+	ids := []displayRowID{
+		{candidateID: candidateID{generationID: subtenantWireGen, id: "seg-a"}, versionID: a},
+		{candidateID: candidateID{generationID: subtenantWireGen, id: "seg-b"}, versionID: b},
+	}
+	s.readDisplayRows(fctx, InitialCollection, subtenantWireOrg, ids, []string{displayPayload}, map[displayRowID]itemRow{})
+	want := map[string]bool{subtenantWireTenantOf(8, a): true, subtenantWireTenantOf(8, b): true}
+	if len(log.tenants) == 0 || len(log.tenants) > len(want) {
+		t.Fatalf("display read reached %d tenants, want the %d owning sub-tenants", len(log.tenants), len(want))
+	}
+	for _, tenant := range log.tenants {
+		if !want[tenant] {
+			t.Fatalf("display read reached non-owning tenant %s", tenant)
+		}
+	}
+	// Without every Version the read must cover all sub-tenants.
+	log.tenants = nil
+	ids[1].versionID = ""
+	s.readDisplayRows(fctx, InitialCollection, subtenantWireOrg, ids, []string{displayPayload}, map[displayRowID]itemRow{})
+	if len(log.tenants) != 8 {
+		t.Fatalf("display read without Versions reached %d tenants, want 8", len(log.tenants))
 	}
 }
