@@ -111,10 +111,12 @@ class PrepareTokenizerTests(unittest.TestCase):
     def test_warm_runtime_trusts_the_venv_version_stamp_before_importing(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(prepare_tokenizer, 'ROOT', pathlib.Path(tmp)):
             root = pathlib.Path(tmp)
-            python = root / '.scratch/tokenizer/venv/bin/python'
+            venv = root / '.scratch/tokenizer/venv'
+            python = venv / 'bin/python'
             python.parent.mkdir(parents=True)
             python.touch()
-            metadata = root / '.scratch/tokenizer/venv/lib/python3.12/site-packages/tokenizers-0.23.2.dist-info/METADATA'
+            (venv / 'pyvenv.cfg').write_text('home = /usr/bin\nversion = 3.12.3\n')
+            metadata = venv / 'lib/python3.12/site-packages/tokenizers-0.23.2.dist-info/METADATA'
             metadata.parent.mkdir(parents=True)
             version = prepare_tokenizer.PROFILE['implementation_version']
             metadata.write_text(f'Metadata-Version: 2.1\nName: tokenizers\nVersion: {version}\n')
@@ -124,6 +126,55 @@ class PrepareTokenizerTests(unittest.TestCase):
             with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as check:
                 self.assertEqual(prepare_tokenizer.prepare_runtime(), python)
             check.assert_called_once()
+
+    def test_stale_other_minor_metadata_is_not_trusted(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(prepare_tokenizer, 'ROOT', pathlib.Path(tmp)):
+            root = pathlib.Path(tmp)
+            venv = root / '.scratch/tokenizer/venv'
+            python = venv / 'bin/python'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            (venv / 'pyvenv.cfg').write_text('home = /usr/bin\nversion = 3.13.1\n')
+            version = prepare_tokenizer.PROFILE['implementation_version']
+            stale = venv / 'lib/python3.12/site-packages/tokenizers-0.23.2.dist-info/METADATA'
+            stale.parent.mkdir(parents=True)
+            stale.write_text(f'Metadata-Version: 2.1\nName: tokenizers\nVersion: {version}\n')
+            (venv / 'lib/python3.13/site-packages').mkdir(parents=True)
+            self.assertFalse(prepare_tokenizer._runtime_metadata_matches(python))
+            with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as check:
+                self.assertEqual(prepare_tokenizer.prepare_runtime(), python)
+            check.assert_called_once()
+
+    def test_metadata_only_reads_the_rfc822_header_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = pathlib.Path(tmp) / 'venv'
+            python = venv / 'bin/python'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            (venv / 'pyvenv.cfg').write_text('version_info = 3.12.3.final.0\n')
+            version = prepare_tokenizer.PROFILE['implementation_version']
+            metadata = venv / 'lib/python3.12/site-packages/tokenizers-0.23.2.dist-info/METADATA'
+            metadata.parent.mkdir(parents=True)
+            metadata.write_text(f'Metadata-Version: 2.1\nName: tokenizers\nVersion: 0.0.0\n\nVersion: {version}\n')
+            self.assertFalse(prepare_tokenizer._runtime_metadata_matches(python))
+
+    def test_offline_missing_asset_fails_before_runtime_or_venv(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(prepare_tokenizer, 'ROOT', pathlib.Path(tmp)):
+            with mock.patch.object(prepare_tokenizer, 'prepare_runtime', side_effect=AssertionError('runtime must not run')), \
+                    mock.patch('venv.EnvBuilder.create', side_effect=AssertionError('venv must not be created')):
+                with self.assertRaisesRegex(RuntimeError, 'missing or invalid cached tokenizer'):
+                    prepare_tokenizer.prepare(offline=True)
+                with self.assertRaisesRegex(RuntimeError, 'missing or invalid cached tokenizer'):
+                    prepare_tokenizer.prepare_hosted('example/model', 'a' * 40, 'b' * 64, offline=True)
+            self.assertFalse((pathlib.Path(tmp) / '.scratch/tokenizer/venv').exists())
+
+    def test_asset_error_takes_precedence_over_runtime_error(self):
+        def asset():
+            raise RuntimeError('asset failure')
+        def runtime():
+            raise RuntimeError('runtime failure')
+        with self.assertRaisesRegex(RuntimeError, 'asset failure'):
+            prepare_tokenizer._prepare_together(asset, runtime)
 
     def test_prepare_and_hosted_overlap_asset_with_runtime(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(prepare_tokenizer, 'ROOT', pathlib.Path(tmp)):
