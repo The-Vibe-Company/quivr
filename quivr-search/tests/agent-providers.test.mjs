@@ -176,7 +176,10 @@ for (const { name, model, path } of ADAPTERS) {
     italic: `Le pont a ouvert le 3 mars [${a}]. _Les travaux ont coûté 40 millions._ Les riverains ont salué l’ouverture [${b}].`,
     quoted: `Le pont a ouvert le 3 mars [${a}]. « Les travaux ont coûté 40 millions. » Les riverains ont salué l’ouverture [${b}].`,
     list: `1. Le pont a ouvert le 3 mars [${a}]\n2. Les travaux ont coûté 40 millions\n3. Les riverains ont salué l’ouverture [${b}]`,
+    // An item that opens with an uncited sentence and ends with a cited one stays an item.
+    item: `1. Le pont a ouvert le 3 mars [${a}]\n2. **Les travaux ont coûté 40 millions.** Les riverains ont salué l’ouverture [${b}]`,
   });
+  const ITEMS = "1. Le pont a ouvert le 3 mars [1]\n2. Les riverains ont salué l’ouverture [2]";
 
   test(`${name}: an uncited sentence in bold, italic or quotes is dropped like any other, complete or interrupted`, async (t) => {
     for (const shape of ["bold", "italic", "quoted"]) {
@@ -198,6 +201,26 @@ for (const { name, model, path } of ADAPTERS) {
         assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), `${shape}: ${where}`);
         assert.equal(parts(cut.message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, 1 + rest.length, `${shape}: ${where}`);
       }
+    }
+  });
+
+  test(`${name}: an item that loses its first sentence keeps its number and its line, complete or interrupted`, async (t) => {
+    const complete = await startAgent(t, { env: ENV, script: answering((a, b) => say(markdown(a, b).item)) });
+    const done = await ask(complete.url, "Que sait-on du pont ?", { model, modalities: ["text"] });
+    assert.equal(visible(done.message), ITEMS);
+    assert.ok(!done.raw.includes("40 millions"));
+    assert.deepEqual(parts(done.message, "data-citation").map((p) => p.data.handle).sort(), [1, 2]);
+    assert.equal(parts(done.message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, 1);
+    // Cut right after the later marker (held back), and after more text (the next item, uncited).
+    for (const [where, rest] of [["right after the later marker", []], ["after more text", ["\n3. **Merci de votre attention.**"]]]) {
+      const interrupted = await startAgent(t, { env: ENV, script: answering((a, b) => ({ cutAfter: [markdown(a, b).item, ...rest] })) });
+      const cut = await ask(interrupted.url, "Que sait-on du pont ?", { model, modalities: ["text"] });
+      assert.equal(visible(cut.message), ITEMS, where);
+      assert.ok(!cut.raw.includes("40 millions") && !cut.raw.includes("Merci"), where);
+      assert.deepEqual(parts(cut.message, "data-citation").map((p) => p.data.handle).sort(), [1, 2], where);
+      const at = (type) => cut.chunks.findIndex((c) => c.type === type);
+      assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), where);
+      assert.equal(parts(cut.message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, 1 + rest.length, where);
     }
   });
 

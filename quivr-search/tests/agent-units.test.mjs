@@ -504,3 +504,45 @@ test("claims are read on what a reader sees: emphasis does not hide a sentence b
     for (const piece of [1, 2, 3]) assert.deepEqual(run([1, 2], answer.match(new RegExp(`[^]{1,${piece}}`, "gu"))), whole, `${JSON.stringify(answer)} in pieces of ${piece}`);
   }
 });
+
+test("a kept sentence keeps its line's break and block syntax, whichever sentences before it are dropped", () => {
+  const run = (allowed, deltas) => {
+    const gate = new AnswerGate(new Set(allowed));
+    const out = deltas.map((d) => gate.push(d)).join("") + gate.flush();
+    return { out, cited: [...gate.cited], removed: gate.removed, anyCited: gate.anyCited };
+  };
+  const cited = (out, removed, handles = [1, 2]) => ({ out, cited: handles, removed, anyCited: true });
+  // The review's answer: item 2 loses its bold first sentence and stays item 2, on its own line, with its own citation.
+  assert.deepEqual(
+    run([1, 2], ["1. Le pont a ouvert le 3 mars [1]\n2. **Les travaux ont coûté 40 millions.** Les riverains ont salué l’ouverture [2]"]),
+    cited("1. Le pont a ouvert le 3 mars [1]\n2. Les riverains ont salué l’ouverture [2]", 1),
+  );
+  // Whatever the dropped sentence looks like, and whatever block the line is in.
+  for (const [dropped, kept] of [["Cher.", "B"], ["_Cher._", "B"], ["« Cher. »", "B"], ["Cher ? Très cher !", "B"]]) {
+    assert.deepEqual(run([1, 2], [`1. A [1]\n2. ${dropped} ${kept} [2]`]).out, `1. A [1]\n2. ${kept} [2]`, dropped);
+  }
+  assert.deepEqual(run([1, 2], ["- A [1]\n  - Cher. Sous-point [2]"]), cited("- A [1]\n  - Sous-point [2]", 1));
+  assert.deepEqual(run([1, 2], ["A [1]\n> Cher. B [2]"]), cited("A [1]\n> B [2]", 1));
+  assert.deepEqual(run([1, 2], ["A [1]\n\nCher. B [2]"]), cited("A [1]\n\nB [2]", 1));
+  assert.deepEqual(run([1, 2], ["1. Cher. B [1]\n2. Cher. C [2]"]), cited("1. B [1]\n2. C [2]", 2));
+  assert.deepEqual(run([1, 2], ["1. A [1]. Cher.\n2. B [2]"]), cited("1. A [1].\n2. B [2]", 1));
+  // The item's number stays when a sentence of it is kept, and is not brought back for an item with none.
+  assert.deepEqual(run([1, 2], ["1. A [1]\n2. Cher.\n3. Cher. B [2]"]), cited("1. A [1]\n3. B [2]", 2));
+  assert.deepEqual(run([1, 2], ["1. Cher.\n2. Cher.\n3. A [1]"]), { out: "3. A [1]", cited: [1], removed: 2, anyCited: true });
+  // The dropped sentence's text never comes back: only the line's own syntax does.
+  assert.ok(!run([1, 2], ["1. A [1]\n2. Prix 40 millions. B [2]"]).out.includes("40"));
+  // A marker between the dropped sentence and the kept one (even a bare one or an unverified one) does not lose the line.
+  assert.deepEqual(run([1, 2], ["- [1] Cher. B [2]"]), cited("- B [2]", 1, [2]));
+  assert.deepEqual(run([1, 2], ["A [1]\n- Cher [9]. B [2]"]).out.split("\n").map((l) => l.replace(/\.$/u, "")), ["A [1]", "- B [2]"]);
+  assert.deepEqual(run([1, 2], ["1. A [1]\n2. Cher [9]. B [2]"]).out.split("\n").map((l) => l.replace(/\.$/u, "")), ["1. A [1]", "2. B [2]"]);
+  // The same answers, split anywhere, publish the same text, citations and count.
+  for (const answer of [
+    "1. Le pont a ouvert le 3 mars [1]\n2. **Les travaux ont coûté 40 millions.** Les riverains ont salué l’ouverture [2]",
+    "- A [1]\n  - Cher. Sous-point [2]\n\nCher. B [2]",
+    "1. Cher [9]. B [1]\n2. Cher. C [2]\n> Cher. D [2]",
+  ]) {
+    const whole = run([1, 2], [answer]);
+    for (let cut = 1; cut < answer.length; cut++) assert.deepEqual(run([1, 2], [answer.slice(0, cut), answer.slice(cut)]), whole, `${JSON.stringify(answer)} cut at ${cut}`);
+    for (const piece of [1, 2, 3]) assert.deepEqual(run([1, 2], answer.match(new RegExp(`[^]{1,${piece}}`, "gu"))), whole, `${JSON.stringify(answer)} in pieces of ${piece}`);
+  }
+});

@@ -19,7 +19,9 @@
 // syntax: `**Les travaux ont coûté 40 millions.**` ends where the sentence ends, not after the stars, and
 // `2. [2]` has no content because `2.` is a number the renderer writes. Emphasis a split would leave
 // unpaired is paired again (a closer with no opener goes, an opener left open is closed), so a kept claim
-// never shows stray syntax.
+// never shows stray syntax. Which sentences survive does not change the block structure: a kept sentence that
+// is not the first of its list item or line brings that line's break and number or bullet with it (`Line`), and
+// the text of the dropped sentences never comes back with it.
 //
 // This is provenance, not entailment: nothing here checks that a claim follows from the passage its
 // marker names. That is a question of the answer's quality, and an evaluation answers it.
@@ -177,6 +179,30 @@ function closing(text: string, kind: Uint8Array, at: number): number {
 }
 
 /**
+ * The block structure of one line, kept apart from which of its sentences survive: the whitespace
+ * (line breaks, blank lines) before it, its block syntax (`2.`, `-`, `>`, indentation included), and whether a
+ * claim of it has been published. A kept sentence that is not the first of its line brings the line's lead and
+ * prefix with it, so an item that loses its first sentence is still an item, on its own line.
+ */
+interface Line {
+  lead: string;
+  prefix: string;
+  kept: boolean;
+}
+
+/** The line that starts at `at` (the start of the text, or just after a line break). */
+function lineAt(text: string, kind: Uint8Array, at: number): Line {
+  let end = at;
+  for (let i = at; i < text.length && text[i] !== "\n"; i++) {
+    if (kind[i] === BLOCK) end = i + 1;
+    else if (!SPACE.test(text[i])) break;
+  }
+  let from = at;
+  while (from > 0 && SPACE.test(text[from - 1])) from--;
+  return { lead: text.slice(from, at), prefix: text.slice(at, end), kept: false };
+}
+
+/**
  * How much of a stretch that follows a marker still belongs to the claim before it: its full stop and
  * whatever closes it (`.`, `.**`, `.”`, `)`), up to the first space.
  */
@@ -226,6 +252,8 @@ export class CitedClaims {
   #lineStart = true;
   /** The emphasis the last kept claim left open, closed by what follows it. */
   #open: string[] = [];
+  /** The line the text so far ends on. */
+  #line: Line = { lead: "", prefix: "", kept: false };
 
   constructor(allowed: ReadonlySet<number>) {
     this.#allowed = allowed;
@@ -300,22 +328,35 @@ export class CitedClaims {
     const kind = markupOf(stretch, this.#lineStart);
     // Punctuation that closes the claim before this stretch stays with that claim.
     const tail = this.#lineStart ? 0 : tailOf(stretch, kind);
+    const [entry, fresh] = [this.#line, this.#lineStart];
     this.#lineStart = false;
     const verified = [...new Set([...markers.matchAll(/\d+/gu)].map((m) => Number(m[0])))].filter((n) => this.#allowed.has(n));
     const units = unitsOf(stretch, kind, tail);
     let last = -1;
     for (let i = units.length - 1; i >= 0 && last < 0; i--) if (units[i].says) last = i;
     this.removed += claimCount(units.slice(0, Math.max(last, 0)));
+    const keep = last >= 0 && verified.length > 0;
+    // Where the text now ends: the line it is on, and whether a claim of that line is published.
+    const nl = stretch.lastIndexOf("\n");
+    const line = nl >= 0 ? lineAt(stretch, kind, nl + 1) : fresh ? lineAt(stretch, kind, 0) : entry;
+    this.#line = { ...line, kept: line.kept || (keep && units[last].start > nl) };
     // A dropped stretch publishes nothing, not even its stop: the next kept claim brings its own separator.
     if (last < 0) return "";
-    if (!verified.length) {
+    if (!keep) {
       this.removed++;
       return "";
     }
     // The kept claim, with whatever closes it before the marker (a quote mark, a bracket).
     const open: string[] = [];
-    const claim = paired(stretch, kind, units[last].start, stretch.length, open);
-    const out = (this.published ? this.#close(stretch, kind, tail) + units[last].space : "") + claim + verified.map((n) => `[${n}]`).join("");
+    const unit = units[last];
+    const claim = paired(stretch, kind, unit.start, stretch.length, open);
+    // The line the claim is on. A claim that opens its line, or follows a published claim of it, is
+    // separated as written; otherwise its line's own break and block syntax come back with it.
+    const at = stretch.lastIndexOf("\n", unit.start - 1) + 1;
+    const own = at > 0 || fresh ? lineAt(stretch, kind, at) : entry;
+    const opens = (at > 0 || fresh) && /^[ \t]*$/u.test(stretch.slice(at, unit.start));
+    const lead = opens || own.kept ? unit.space : own.lead + own.prefix + (own.prefix ? " " : "");
+    const out = (this.published ? this.#close(stretch, kind, tail) + lead : own.kept || opens ? "" : own.prefix + (own.prefix ? " " : "")) + claim + verified.map((n) => `[${n}]`).join("");
     this.#open = open;
     for (const n of verified) this.handles.add(n);
     this.published = true;
