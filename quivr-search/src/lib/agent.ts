@@ -171,6 +171,13 @@ export function requestBody(model: string, mode: AgentMode, scope: AgentScope) {
   };
 }
 
+/**
+ * Whether two scopes send the same request: same corpora, type and filters.
+ * A conversation only carries on within one scope; see AgentView.
+ */
+export const sameScope = (a: AgentScope, b: AgentScope) =>
+  JSON.stringify(requestBody("", "fast", a)) === JSON.stringify(requestBody("", "fast", b));
+
 export function scopeOfHandoff(handoff: AgentHandoff): AgentScope {
   return {
     corpora: handoff.corpora,

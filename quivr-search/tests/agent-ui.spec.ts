@@ -345,6 +345,11 @@ test("searches every corpus until one is picked, resets to all, and retries a qu
   await page.goto("/?view=agent");
   const chooser = page.getByRole("button", { name: /^Corpus :/ });
   const items = page.getByRole("menu", { name: "Corpus" }).getByRole("menuitemradio");
+  // What the model is given as conversation: the texts of the messages sent.
+  const sentTexts = (i: number) =>
+    (asked[i].messages as Array<{ parts: Array<{ type: string; text?: string }> }>).map((m) =>
+      m.parts.filter((p) => p.type === "text").map((p) => p.text).join(""),
+    );
   await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
   await ask(page, "Question 1");
   expect(asked[0]).not.toHaveProperty("corpora");
@@ -365,19 +370,39 @@ test("searches every corpus until one is picked, resets to all, and retries a qu
   await chooser.press("ArrowDown");
   await expect(page.getByRole("menuitemradio", { name: "Espace démo" })).toBeFocused();
   await page.keyboard.press("Escape");
+
+  // A question in another scope starts a new conversation: the earlier turn stays on
+  // screen, but its answer, drawn from every corpus, is not sent as context.
   await ask(page, "Question 2");
   expect(asked[1]).toMatchObject({ corpora: ["demo"] });
+  expect(sentTexts(1)).toEqual(["Question 2"]);
+  await expect(turns(page)).toHaveCount(4);
 
-  // Back to every corpus from the chooser: the next question reads them all,
-  // while regenerating the previous answer keeps the corpus it was asked in.
+  // Regenerating repeats the question over the corpus and conversation it was asked in,
+  // and puts the chooser back on that corpus: nothing is widened behind the reader's back.
   await chooser.click();
   await page.getByRole("menuitemradio", { name: "Tous les corpus" }).click();
   await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
   await page.getByRole("button", { name: "Régénérer" }).click();
   await expect.poll(() => asked.length).toBe(3);
   expect(asked[2]).toMatchObject({ corpora: ["demo"], trigger: "regenerate-message" });
+  expect(sentTexts(2)).toEqual(["Question 2"]);
+  await expect(chooser).toHaveAccessibleName("Corpus : Espace démo");
+
+  // A follow-up in the same scope carries the conversation on.
   await ask(page, "Question 3");
-  expect(asked[3]).not.toHaveProperty("corpora");
+  expect(asked[3]).toMatchObject({ corpora: ["demo"] });
+  expect(sentTexts(3)).toHaveLength(3);
+  expect(sentTexts(3)[0]).toBe("Question 2");
+  expect(sentTexts(3)[2]).toBe("Question 3");
+
+  // Back to every corpus: a new conversation again, every turn still shown.
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: "Tous les corpus" }).click();
+  await ask(page, "Question 4");
+  expect(asked[4]).not.toHaveProperty("corpora");
+  expect(sentTexts(4)).toEqual(["Question 4"]);
+  await expect(turns(page)).toHaveCount(8);
 
   // The scope's reset goes back to every corpus too.
   await chooser.click();

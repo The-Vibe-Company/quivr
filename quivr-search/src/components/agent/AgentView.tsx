@@ -6,6 +6,7 @@ import {
   modelLabel,
   requestBody,
   saveModel,
+  sameScope,
   unsupportedScope,
   scopeOfHandoff,
   type AgentHandoff,
@@ -101,9 +102,15 @@ export function AgentView({
   const latest = useRef({ model, mode, scope });
   latest.current = { model, mode, scope };
   // The scope the last question was sent with. A retry or a regeneration
-  // repeats that question over the same corpora and filters, whatever the
-  // chooser shows since; a new question takes the chooser's.
+  // repeats that question over the same corpora and filters, and puts the
+  // chooser back on them so what is shown is what is sent; a new question
+  // takes the chooser's.
   const sent = useRef<AgentScope>(scope);
+  // Where the conversation in that scope starts. Every turn stays on screen,
+  // but the model only reads the turns asked in the scope of the question:
+  // an answer drawn from one corpus is never context for a question about
+  // another. A question in a new scope starts a new conversation.
+  const from = useRef(0);
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
   const transport = useMemo(
@@ -111,7 +118,15 @@ export function AgentView({
       new DefaultChatTransport<ResearchUIMessage>({
         api: "/demo/agent/stream",
         credentials: "same-origin",
-        body: () => requestBody(latest.current.model, latest.current.mode, sent.current),
+        prepareSendMessagesRequest: ({ id, messages, trigger, messageId }) => ({
+          body: {
+            ...requestBody(latest.current.model, latest.current.mode, sent.current),
+            id,
+            messages: messages.slice(from.current),
+            trigger,
+            messageId,
+          },
+        }),
         fetch: async (input, init) => {
           const response = await fetch(input, init);
           if (response.status === 401) {
@@ -129,9 +144,13 @@ export function AgentView({
     experimental_throttle: 50,
   });
   const busy = status === "submitted" || status === "streaming";
+  const count = useRef(0);
+  count.current = messages.length;
 
   const retry = useCallback(() => {
-    if (!unsupportedScope(sent.current)) void regenerate();
+    if (unsupportedScope(sent.current)) return;
+    setScope(sent.current);
+    void regenerate();
   }, [regenerate]);
 
   // The answer renderer loads while the first question is typed.
@@ -150,6 +169,7 @@ export function AgentView({
       // A scope the agent cannot search is never sent, nor quietly widened.
       if (!prompt || busy || !model || unsupportedScope(latest.current.scope)) return;
       clearError();
+      if (!sameScope(latest.current.scope, sent.current)) from.current = count.current;
       sent.current = latest.current.scope;
       void sendMessage({ text: prompt });
       setInput("");
