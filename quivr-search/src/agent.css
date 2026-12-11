@@ -466,6 +466,9 @@
   flex: 1;
   font-variant-numeric: tabular-nums;
 }
+.agent-timeline-note {
+  color: var(--muted);
+}
 .agent-timeline-caret {
   color: var(--muted);
   transition: transform var(--duration) var(--ease);

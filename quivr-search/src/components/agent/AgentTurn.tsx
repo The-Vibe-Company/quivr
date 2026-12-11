@@ -20,6 +20,13 @@ const CAVEAT_TITLES: Record<CaveatData["kind"], string> = {
   provider_filtered: "Demande refusée par le fournisseur",
 };
 
+/** Caveats said as a muted segment of the research summary, not as a box. */
+const FOLDED: Partial<Record<CaveatData["kind"], (count?: number) => string>> = {
+  budget_exhausted: () => "recherche écourtée",
+  unverified_dropped: (n) =>
+    n ? `${n} citation${n > 1 ? "s" : ""} non vérifiée${n > 1 ? "s" : ""} retirée${n > 1 ? "s" : ""}` : "citations non vérifiées retirées",
+};
+
 /**
  * One turn of the conversation. An assistant turn shows only what the
  * harness observed and verified: its phases and search steps, its caveats,
@@ -73,6 +80,10 @@ export const AgentTurn = memo(function AgentTurn({
   const model = message.metadata?.model ? modelLabel(message.metadata.model) : fallbackModel;
   const sources = [...view.citations.values()].sort((a, b) => a.handle - b.handle);
   const answering = streaming && !!view.text;
+  const timeline = view.phases.length > 0 || view.steps.length > 0;
+  // Without a summary line to carry them, folded caveats keep their box.
+  const folded = timeline ? view.caveats.filter((c) => FOLDED[c.kind]) : [];
+  const boxed = view.caveats.filter((c) => !folded.includes(c));
   return (
     <li className="agent-turn" data-role="assistant" aria-busy={streaming || undefined}>
       <div className="agent-turn-head">
@@ -85,15 +96,16 @@ export const AgentTurn = memo(function AgentTurn({
           </span>
         )}
       </div>
-      {(view.phases.length > 0 || view.steps.length > 0) && (
+      {timeline && (
         <ResearchTimeline
           phases={view.phases}
           steps={view.steps}
           sources={sources.length}
           live={streaming && !view.text}
+          notes={folded.map((c) => ({ id: c.id, label: FOLDED[c.kind]!(c.count), message: c.message }))}
         />
       )}
-      {view.caveats.map((caveat) => (
+      {boxed.map((caveat) => (
         <Caveat key={caveat.id} caveat={caveat} corpusName={corpusName} />
       ))}
       {/* A refusal is the server's caveat, not the model's words: shown once, as the caveat. */}
