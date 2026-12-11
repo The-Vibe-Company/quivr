@@ -391,7 +391,15 @@ for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) 
       await serve(page, SERVED, LONG_ANSWER);
       await page.goto("/?view=agent");
       await ask(page, "Première question");
-      await ask(page, "Deuxième question");
+      // Scroll and submit in the same frame. The first scroll event can
+      // arrive after submission, as when typing shrinks the mobile composer.
+      await prompt(page).fill("Deuxième question");
+      await expect(page.getByRole("button", { name: "Envoyer la question" })).toBeEnabled();
+      await turns(page).first().evaluate((turn) => {
+        turn.scrollIntoView({ behavior: "instant", block: "start" });
+        document.querySelector<HTMLFormElement>(".agent-composer")!.requestSubmit();
+      });
+      await expect(turns(page)).toHaveCount(4);
       const composer = page.locator(".agent-composer");
       const lastSources = answer(page).getByRole("region", { name: "Sources citées" });
       // A new answer is followed down to its sources, above the composer.

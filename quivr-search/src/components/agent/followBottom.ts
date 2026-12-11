@@ -23,6 +23,9 @@ export function useFollowBottom(content: HTMLElement | null, active: boolean) {
   const jump = useRef<() => void>(() => {});
   const follow = useCallback(() => {
     pinned.current = true;
+    // Measure the current end before the new turn grows. An earlier scroll
+    // (e.g. the composer shrinking) can still have its event queued.
+    jump.current();
   }, []);
 
   useEffect(() => {
