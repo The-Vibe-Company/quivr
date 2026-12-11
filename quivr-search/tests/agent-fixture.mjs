@@ -53,7 +53,7 @@ export function readOf(request, snippet) {
 /**
  * Starts the stubs and the agent.
  * @param {import("node:test").TestContext} t
- * @param {{ script?: Function, env?: Record<string,string>, lookup?: Function, mcp?: object, keepAliveMs?: number, readable?: string[], seed?: Function }} [options]
+ * @param {{ script?: Function, env?: Record<string,string>, lookup?: Function, mcp?: object, keepAliveMs?: number, readable?: string[], seed?: Function, images?: Function }} [options]
  */
 export async function startAgent(t, options = {}) {
   const mcpCalls = [];
@@ -81,6 +81,7 @@ export async function startAgent(t, options = {}) {
     lookup: options.lookup ?? (async (items) => lookupStub(items)),
     log: (entry) => logs.push(entry),
     ...(options.seed ? { seed: options.seed } : {}),
+    ...(options.images ? { images: options.images } : {}),
     ...(options.keepAliveMs ? { keepAliveMs: options.keepAliveMs } : {}),
   });
   const ctx = { readable: options.readable ?? ["crp_a", "crp_b"], // The production predicate parser: a fake would accept shapes the real one refuses, and the reverse.

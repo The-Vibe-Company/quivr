@@ -226,6 +226,37 @@ test("POST /demo/images/search Text->Image sends modalities with include_media w
   assert.equal(serverTiming, "routing;dur=2.1, index;dur=19.4, total;dur=24.0");
 });
 
+test("a server-side image search keeps the caller's metadata predicates on every engine search and marks the engine's guesses", async () => {
+  // The research agent searches photos with its turn's mandatory predicates (OpenBoard #44496): no fallback may drop them,
+  // and a hit the engine only guessed at must stay recognizable, since the agent shows convincing matches only.
+  const sent = [];
+  const images = createImages({
+    readable: async () => ["wires"],
+    upstream: async (path, method, body) => {
+      if (path === "/v0/search" && method === "POST") {
+        sent.push(body);
+        if (body.filter?.modalities) return { status: 409, data: { code: "modality_filter_unavailable" } };
+        return {
+          status: 200,
+          data: {
+            low_confidence: true,
+            items: [{ record_id: "rec_img1", version_id: "ver_rec_img1", rank: 1, low_confidence: true, source: { corpus_id: "wires" }, headline: "Harbor", media: { part_key: "image", media_type: "image/png" } }],
+          },
+        };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+  const metadata = [{ field: "metadata.language", any_of: ["fr"] }];
+  const { data } = await images.search({ query: "harbor", corpora: ["wires"], limit: 8 }, new AbortController().signal, { metadata });
+  assert.deepEqual(sent.map((b) => b.filter), [
+    { modalities: ["image"], metadata },
+    { metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }, ...metadata] },
+  ]);
+  assert.equal(data.low_confidence, true);
+  assert.deepEqual(data.items.map((i) => [i.record_id, i.low_confidence]), [["rec_img1", true]]);
+});
+
 test("POST /demo/images/search requests include_media and uses hydrated hit.media without extra version reads", async () => {
   let versionCalls = 0;
   let hasCaption = true;

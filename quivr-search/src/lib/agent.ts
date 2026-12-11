@@ -6,6 +6,7 @@
 // handoff without loading the agent's chunk.
 import type { UIMessage } from "ai";
 import type { MetadataFilter } from "./explore";
+import type { ImageItem } from "./images";
 
 /** "Rapide" or "Approfondi": how much the agent may search before it answers. */
 export type AgentMode = "fast" | "deep";
@@ -97,12 +98,48 @@ export interface CaveatData {
   count?: number;
 }
 
-/** Where a citation points: its Record, the exact Version and Part, and the code points in it. */
+/** Where a citation points: its Record, the exact Version and Part, and the code points in it. A photo has no passage. */
 export interface CitationAnchor {
   record: string;
   version: string;
-  highlight: { partKey: string; start: number; end: number; quote: string };
+  highlight?: { partKey: string; start: number; end: number; quote: string };
 }
+
+/**
+ * A photo the harness found beside the answer (`data-images`). It was never
+ * shown to the model and is never cited; its thumbnail is read through the
+ * demo's authenticated part content route.
+ */
+export interface ImageData {
+  record_id: string;
+  version_id: string;
+  corpus_id: string;
+  part_key: string;
+  media_type?: string;
+  width?: number;
+  height?: number;
+  headline: string;
+  caption: string;
+  source?: string;
+  created_at?: string;
+}
+
+/** A photo of `data-images` in the shape the Explorer's image viewer reads. */
+export const imageItemOf = (image: ImageData): ImageItem => ({
+  record_id: image.record_id,
+  version_id: image.version_id,
+  corpus_id: image.corpus_id,
+  headline: image.headline,
+  caption: image.caption,
+  source: image.source || "",
+  created_at: image.created_at || null,
+  media: {
+    part_key: image.part_key,
+    media_type: image.media_type || "",
+    ...(image.width ? { width: image.width } : {}),
+    ...(image.height ? { height: image.height } : {}),
+  },
+});
 
 export const anchorOf = (c: CitationData): CitationAnchor => ({
   record: c.record_id,
@@ -131,7 +168,7 @@ export interface AgentMetadata {
 
 export type ResearchUIMessage = UIMessage<
   AgentMetadata,
-  { phase: PhaseData; step: StepData; citation: CitationData; caveat: CaveatData },
+  { phase: PhaseData; step: StepData; citation: CitationData; caveat: CaveatData; images: { items: ImageData[] } },
   Record<string, never>
 >;
 

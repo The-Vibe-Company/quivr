@@ -1068,8 +1068,12 @@ export function createImages({
       };
     },
 
-    /** POST /demo/images/search */
-    async search(body, signal) {
+    /**
+     * POST /demo/images/search. `options.metadata`, server-side callers only (the research
+     * agent's mandatory predicates): every image search of the call must also satisfy them.
+     */
+    async search(body, signal, options = {}) {
+      const metadata = Array.isArray(options.metadata) ? options.metadata : [];
       const started = performance.now();
       if (!body || typeof body !== "object" || Array.isArray(body))
         throw failure(400, "Requête invalide.");
@@ -1128,14 +1132,14 @@ export function createImages({
               corpus_ids: corpusIds,
               limit,
               ...includeMediaParam,
-              filter: { modalities: ["image"] },
+              filter: { modalities: ["image"], ...(metadata.length ? { metadata } : {}) },
             }
           : {
               query_blob_id: queryBlobId,
               corpus_ids: corpusIds,
               limit,
               ...includeMediaParam,
-              filter: { modalities: ["image"] },
+              filter: { modalities: ["image"], ...(metadata.length ? { metadata } : {}) },
             };
 
       async function callSearch(searchBody, allowGenericUnknown = false) {
@@ -1217,6 +1221,7 @@ export function createImages({
             filter: {
               metadata: [
                 { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
+                ...metadata,
               ],
             },
           };
@@ -1272,6 +1277,7 @@ export function createImages({
             filter: {
               metadata: [
                 { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
+                ...metadata,
               ],
             },
           }, true);
@@ -1327,6 +1333,8 @@ export function createImages({
       const hits = rawHits.filter(
         (hit) => hit?.record_id && !seen.has(hit.record_id) && seen.add(hit.record_id),
       );
+      // Hits the engine only guessed at (it abstained): a caller that shows only convincing matches leaves them out.
+      const guessed = new Set(hits.filter((hit) => hit.low_confidence === true).map((hit) => hit.record_id));
 
       const enriched = new Array(hits.length);
       const pending = [];
@@ -1542,7 +1550,10 @@ export function createImages({
       signal?.throwIfAborted();
       if (uncaptioned.length) warmCaptions(uncaptioned, ids);
 
-      const items = enriched.filter((item) => item && ids.includes(item.corpus_id)).slice(0, limit);
+      const items = enriched
+        .filter((item) => item && ids.includes(item.corpus_id))
+        .slice(0, limit)
+        .map((item) => (guessed.has(item.record_id) ? { ...item, low_confidence: true } : item));
       const phases = parseServerTiming(response.serverTiming);
       const data = {
         mode,
@@ -1550,6 +1561,7 @@ export function createImages({
         total: items.length,
         corpora: ids,
         ...(fallback ? { fallback } : {}),
+        ...(response.data?.low_confidence === true ? { low_confidence: true } : {}),
         ...(response.data?.excluded_corpora?.length
           ? { excluded_corpora: response.data.excluded_corpora }
           : {}),

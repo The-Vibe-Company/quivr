@@ -167,7 +167,8 @@ export function ImageLightbox({
   corpusName: (id: string) => string;
   onIndex: (next: number) => void;
   onClose: () => void;
-  onSimilar: (item: ImageItem, blobId: string) => void;
+  /** Absent, the viewer offers no similar-image search (the Agent's photos). */
+  onSimilar?: (item: ImageItem, blobId: string) => void;
   onExplore: (recordId: string, corpusId: string) => void;
   onUnauthorized: () => void;
 }) {
@@ -383,7 +384,7 @@ export function ImageLightbox({
             </div>
 
             <div className="img-lightbox-actions">
-              {resolvedBlobId && (
+              {resolvedBlobId && onSimilar && (
                 <button
                   type="button"
                   className="button primary"

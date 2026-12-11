@@ -185,6 +185,11 @@ export function AgentView({
   const inspect = useCallback((citation: CitationData) => setInspected(citation), []);
   // The drawer and the player give the focus back to what opened them.
   const closeInspector = useCallback(() => setInspected(null), []);
+  // A photo's document opens in the Explorer at the Version the photo came from.
+  const openRecord = useCallback(
+    (record: string, version: string) => onExplorer("", { record, version }),
+    [onExplorer],
+  );
 
   const names = useMemo(() => new Map(corpora.map((c) => [c.corpus_id, c.name])), [corpora]);
   const corpusName = useCallback((id: string) => names.get(id) || id, [names]);
@@ -256,6 +261,8 @@ export function AgentView({
                 fallbackModel={modelLabel(model)}
                 corpusName={corpusName}
                 onInspect={inspect}
+                onOpenRecord={openRecord}
+                onUnauthorized={onUnauthorized}
                 onRegenerate={i === lastAssistant && !busy ? retry : undefined}
               />
             ))}

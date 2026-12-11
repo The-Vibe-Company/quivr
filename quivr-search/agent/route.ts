@@ -26,6 +26,7 @@ export interface AgentOptions {
   env: Record<string, string | undefined>;
   lookup: Lookup;
   seed?: RunDeps["seed"];
+  images?: RunDeps["images"];
   log?: (entry: TurnLog) => void;
   fetch?: typeof fetch;
   /** SSE comment interval while a turn is silent; keeps load balancers from dropping it. */
@@ -91,6 +92,7 @@ export function createResearchAgent(options: AgentOptions): AgentRoute {
             lookup: options.lookup,
             ...(options.seed ? { seed: options.seed } : {}),
             ...(options.log ? { log: options.log } : {}),
+            ...(options.images ? { images: options.images } : {}),
             ...(options.fetch ? { fetch: options.fetch } : {}),
             ...(options.now ? { now: options.now } : {}),
             ...(options.today ? { today: options.today } : {}),

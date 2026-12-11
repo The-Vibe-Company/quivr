@@ -1,6 +1,7 @@
 import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { CaveatData, CitationData, PhaseData, ResearchUIMessage, StepData } from "../../lib/agent";
-import { modelLabel } from "../../lib/agent";
+import type { CaveatData, CitationData, ImageData, PhaseData, ResearchUIMessage, StepData } from "../../lib/agent";
+import { imageItemOf, modelLabel } from "../../lib/agent";
+import { proxyThumbnailUrlOf } from "../../lib/images";
 import { fieldLabel } from "../../lib/corpora";
 import { ResearchTimeline } from "./ResearchTimeline";
 import { loadMarkdown } from "./loadMarkdown";
@@ -8,6 +9,8 @@ import { SourceCard } from "./CitationPill";
 
 // Streamdown and its Markdown parsers load with the first answer, not with the page.
 const MarkdownMessage = lazy(() => loadMarkdown().then((m) => ({ default: m.MarkdownMessage })));
+// The Explorer's image viewer loads with the first photo opened.
+const ImageLightbox = lazy(() => import("../images/ImageLightbox").then((m) => ({ default: m.ImageLightbox })));
 
 const CAVEAT_TITLES: Record<CaveatData["kind"], string> = {
   abstention: "Pas de réponse sûre",
@@ -40,6 +43,8 @@ export const AgentTurn = memo(function AgentTurn({
   fallbackModel,
   corpusName,
   onInspect,
+  onOpenRecord,
+  onUnauthorized,
   onRegenerate,
 }: {
   message: ResearchUIMessage;
@@ -48,22 +53,28 @@ export const AgentTurn = memo(function AgentTurn({
   fallbackModel: string;
   corpusName: (id: string) => string;
   onInspect: (citation: CitationData, from: HTMLElement | null) => void;
+  /** Opens a photo's document in the Explorer, at its Version. */
+  onOpenRecord: (recordId: string, versionId: string) => void;
+  onUnauthorized: () => void;
   onRegenerate?: () => void;
 }) {
+  const [viewer, setViewer] = useState<number | null>(null);
   const view = useMemo(() => {
     const phases: PhaseData[] = [];
     const steps: Array<StepData & { id: string }> = [];
     const caveats: CaveatData[] = [];
     const citations = new Map<number, CitationData>();
     let text = "";
+    let images: ImageData[] = [];
     message.parts.forEach((part, i) => {
       if (part.type === "text") text += part.text;
       else if (part.type === "data-phase") phases.push(part.data);
       else if (part.type === "data-step") steps.push({ ...part.data, id: part.id || `step-${i}` });
       else if (part.type === "data-caveat") caveats.push(part.data);
       else if (part.type === "data-citation") citations.set(part.data.handle, part.data);
+      else if (part.type === "data-images") images = part.data.items;
     });
-    return { phases, steps, caveats, citations, text };
+    return { phases, steps, caveats, citations, text, photos: images.map(imageItemOf) };
   }, [message.parts]);
 
   if (message.role === "user") {
@@ -83,7 +94,9 @@ export const AgentTurn = memo(function AgentTurn({
   const timeline = view.phases.length > 0 || view.steps.length > 0;
   // Without a summary line to carry them, folded caveats keep their box.
   const folded = timeline ? view.caveats.filter((c) => FOLDED[c.kind]) : [];
-  const boxed = view.caveats.filter((c) => !folded.includes(c));
+  const photos = view.photos;
+  // Shown photos say it better than a box: they were found for the reader, and still never given to the model.
+  const boxed = view.caveats.filter((c) => !folded.includes(c) && !(photos.length && c.kind === "media_withheld"));
   return (
     <li className="agent-turn" data-role="assistant" aria-busy={streaming || undefined}>
       <div className="agent-turn-head">
@@ -133,6 +146,49 @@ export const AgentTurn = memo(function AgentTurn({
             ))}
           </SourceRow>
         </section>
+      )}
+      {photos.length > 0 && !answering && (
+        <section className="agent-sources agent-images" aria-label="Images">
+          <h3 className="agent-sources-title">
+            Images <span>{photos.length}</span>
+          </h3>
+          <SourceRow>
+            {photos.map((photo, i) => (
+              <li key={photo.record_id}>
+                <button type="button" className="agent-image" onClick={() => setViewer(i)} title={photo.caption || photo.headline}>
+                  <img
+                    src={proxyThumbnailUrlOf(photo)}
+                    alt={photo.headline}
+                    loading="lazy"
+                    decoding="async"
+                    width={photo.media.width && photo.media.height ? Math.round((96 * photo.media.width) / photo.media.height) : undefined}
+                    height={96}
+                  />
+                  <span className="agent-image-title" dir="auto">
+                    {photo.headline}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </SourceRow>
+        </section>
+      )}
+      {viewer !== null && photos[viewer] && (
+        <Suspense fallback={null}>
+          <ImageLightbox
+            items={photos}
+            index={viewer}
+            corpusName={corpusName}
+            onIndex={setViewer}
+            onClose={() => setViewer(null)}
+            onExplore={(recordId) => {
+              const photo = photos.find((p) => p.record_id === recordId);
+              setViewer(null);
+              onOpenRecord(recordId, photo?.version_id || "");
+            }}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
       )}
       {last && onRegenerate && (
         <div className="agent-turn-actions">

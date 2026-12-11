@@ -20,6 +20,7 @@ import { codePointLength } from "./codepoints.ts";
 import type { AgentConfig } from "./config.ts";
 import { ABSTENTION_TEXT, FILTERED_TEXT, type AgentUsage } from "./contract.ts";
 import { AnswerGate } from "./gate.ts";
+import { searchTurnImages, type ImageSearch } from "./images.ts";
 import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
 import { connectMcp, type McpGateway } from "./mcp.ts";
 import { researchSystem, synthesisPrompt, synthesisSystem } from "./prompt.ts";
@@ -64,6 +65,8 @@ export interface RunDeps {
   /** Makes the cited Records openable by this browser session. */
   seed?: (items: { record_id: string; corpus_id: string }[]) => void;
   log?: (entry: TurnLog) => void;
+  /** The server's image search, for the photos shown beside the answer and never sent to the model. */
+  images?: ImageSearch;
   fetch?: typeof fetch;
   now?: () => number;
   today?: () => string;
@@ -149,6 +152,7 @@ export function allowlist(): TransformStream<Chunk, Chunk> {
         case "data-step":
         case "data-citation":
         case "data-caveat":
+        case "data-images":
           controller.enqueue({ type: chunk.type, id: chunk.id, data: chunk.data } as Chunk);
           return;
         default:
@@ -244,6 +248,9 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         const today = (deps.today ?? (() => new Date().toISOString().slice(0, 10)))();
         const conversation: ModelMessage[] = request.history.map((m) => ({ role: m.role, content: m.text }));
         const question = request.history.at(-1)?.text ?? "";
+        // The photos beside the answer: searched by the harness with the question as the user wrote it, over the same
+        // corpora and predicates, while the model researches. Nothing of them is ever given to the model.
+        const photos = searchTurnImages(deps.images, { question, corpora: scope, predicates: request.predicates }, signal);
 
         // 1. Research.
         const tools = buildTools(turn);
@@ -424,8 +431,11 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           turn.caveat("unsupported_removed", { count: turn.unsupported });
         }
 
-        // 4. Close the answer: its text and its citations together.
+        // 4. Close the answer: its text and its citations together, then the photos found beside it.
         const verified = publish();
+        const images = await photos;
+        signal.throwIfAborted();
+        if (images.length) write({ type: "data-images", id: "images", data: { items: images } });
         if (!verified.length) turn.caveat("abstention");
         if (turn.budgetExhausted) turn.caveat("budget_exhausted");
         turn.finishPhase();
