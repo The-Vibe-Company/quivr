@@ -1,331 +1,13 @@
 package httpapi
 
 import (
-	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"strings"
+	"slices"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 )
-
-const maxJSONNestingDepth = 10000
-
-var errMalformedJSON = errors.New("malformed_json")
-
-// jsonScanner is a single-pass, zero-copy RFC 8259 JSON scanner over a UTF-8
-// byte slice. Object keys are compared directly against raw slices on the
-// unescaped fast path with zero heap allocations.
-type jsonScanner struct {
-	data  []byte
-	pos   int
-	depth int
-}
-
-func (s *jsonScanner) skipWS() {
-	d := s.data
-	i := s.pos
-	for i < len(d) {
-		switch d[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
-			s.pos = i
-			return
-		}
-	}
-	s.pos = i
-}
-
-const byteLanes uint64 = 0x0101010101010101
-
-// hasZeroByte detects a zero byte in a word. Subtracting one sets its high
-// bit. A borrow can affect a neighbour only if a zero was already present.
-func hasZeroByte(w uint64) bool {
-	return (w-byteLanes)&^w&(0x80*byteLanes) != 0
-}
-
-// plainStringPrefix skips bytes that need no JSON handling. UTF-8 was
-// validated on admission. A control byte has its top three bits clear.
-// XOR turns quotes and backslashes into zeroes for the same test.
-func plainStringPrefix(b []byte) int {
-	i := 0
-	for len(b)-i >= 8 {
-		w := binary.LittleEndian.Uint64(b[i:])
-		if hasZeroByte(w&(0xe0*byteLanes)) || hasZeroByte(w^('"'*byteLanes)) || hasZeroByte(w^('\\'*byteLanes)) {
-			break
-		}
-		i += 8
-	}
-	for i < len(b) && b[i] >= ' ' && b[i] != '"' && b[i] != '\\' {
-		i++
-	}
-	return i
-}
-
-// Each non-Unicode JSON escape maps to one nonzero byte.
-var simpleEscape = [256]byte{'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
-
-// scanString scans a JSON string starting at s.pos (which must be '"').
-// It returns raw content slice (excluding quotes), whether any escape sequence
-// was present, and error.
-func (s *jsonScanner) scanString() (raw []byte, escaped bool, err error) {
-	d := s.data
-	i := s.pos
-	if i >= len(d) || d[i] != '"' {
-		return nil, false, errMalformedJSON
-	}
-	i++
-	start := i
-	for {
-		i += plainStringPrefix(d[i:])
-		if i >= len(d) {
-			return nil, false, errMalformedJSON
-		}
-		if d[i] == '"' {
-			s.pos = i + 1
-			return d[start:i], escaped, nil
-		}
-		if d[i] != '\\' || i+1 >= len(d) {
-			return nil, false, errMalformedJSON
-		}
-		escaped = true
-		i++
-		switch {
-		case simpleEscape[d[i]] != 0:
-			i++
-		case d[i] == 'u':
-			if i+4 >= len(d) {
-				return nil, false, errMalformedJSON
-			}
-			for k := 1; k <= 4; k++ {
-				if !isHexDigit(d[i+k]) {
-					return nil, false, errMalformedJSON
-				}
-			}
-			i += 5
-		default:
-			return nil, false, errMalformedJSON
-		}
-	}
-}
-
-func isHexDigit(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
-// decodeString scans and decodes a JSON string into a Go string.
-func (s *jsonScanner) decodeString() (string, error) {
-	quoteStart := s.pos
-	raw, escaped, err := s.scanString()
-	if err != nil {
-		return "", err
-	}
-	if !escaped {
-		return string(raw), nil
-	}
-	return unescapeString(s.data[quoteStart:s.pos])
-}
-
-// unescapeString receives a quoted, syntax-checked string. Most document
-// escapes are line breaks or quotes. Keep UTF-16 and surrogate handling in
-// encoding/json and copy ordinary runs once into the final string.
-func unescapeString(quoted []byte) (string, error) {
-	raw := quoted[1 : len(quoted)-1]
-	if bytes.Contains(raw, []byte(`\u`)) {
-		var out string
-		if err := json.Unmarshal(quoted, &out); err != nil {
-			return "", errMalformedJSON
-		}
-		return out, nil
-	}
-	var out strings.Builder
-	out.Grow(len(raw))
-	for {
-		i := bytes.IndexByte(raw, '\\')
-		if i < 0 {
-			out.Write(raw)
-			return out.String(), nil
-		}
-		out.Write(raw[:i])
-		out.WriteByte(simpleEscape[raw[i+1]])
-		raw = raw[i+2:]
-	}
-}
-
-// scanKey scans a JSON object key and returns a byte slice view on the
-// unescaped fast path (zero allocs) or an unescaped byte slice on the slow path.
-func (s *jsonScanner) scanKey() ([]byte, error) {
-	quoteStart := s.pos
-	raw, escaped, err := s.scanString()
-	if err != nil {
-		return nil, err
-	}
-	if !escaped {
-		return raw, nil
-	}
-	out, err := unescapeString(s.data[quoteStart:s.pos])
-	return []byte(out), err
-}
-
-func (s *jsonScanner) expectColon() error {
-	s.skipWS()
-	if s.pos >= len(s.data) || s.data[s.pos] != ':' {
-		return errMalformedJSON
-	}
-	s.pos++
-	s.skipWS()
-	return nil
-}
-
-// skipValue strictly validates and skips one complete RFC 8259 JSON value
-// starting at s.pos (caller must call skipWS first).
-func (s *jsonScanner) skipValue() error {
-	if s.pos >= len(s.data) {
-		return errMalformedJSON
-	}
-	switch s.data[s.pos] {
-	case '{':
-		s.depth++
-		if s.depth > maxJSONNestingDepth {
-			return errMalformedJSON
-		}
-		s.pos++
-		s.skipWS()
-		if s.pos < len(s.data) && s.data[s.pos] == '}' {
-			s.pos++
-			s.depth--
-			return nil
-		}
-		for {
-			if _, _, err := s.scanString(); err != nil {
-				return err
-			}
-			if err := s.expectColon(); err != nil {
-				return err
-			}
-			if err := s.skipValue(); err != nil {
-				return err
-			}
-			s.skipWS()
-			if s.pos >= len(s.data) {
-				return errMalformedJSON
-			}
-			if s.data[s.pos] == ',' {
-				s.pos++
-				s.skipWS()
-				continue
-			}
-			if s.data[s.pos] == '}' {
-				s.pos++
-				s.depth--
-				return nil
-			}
-			return errMalformedJSON
-		}
-	case '[':
-		s.depth++
-		if s.depth > maxJSONNestingDepth {
-			return errMalformedJSON
-		}
-		s.pos++
-		s.skipWS()
-		if s.pos < len(s.data) && s.data[s.pos] == ']' {
-			s.pos++
-			s.depth--
-			return nil
-		}
-		for {
-			if err := s.skipValue(); err != nil {
-				return err
-			}
-			s.skipWS()
-			if s.pos >= len(s.data) {
-				return errMalformedJSON
-			}
-			if s.data[s.pos] == ',' {
-				s.pos++
-				s.skipWS()
-				continue
-			}
-			if s.data[s.pos] == ']' {
-				s.pos++
-				s.depth--
-				return nil
-			}
-			return errMalformedJSON
-		}
-	case '"':
-		_, _, err := s.scanString()
-		return err
-	case 't':
-		if s.pos+4 <= len(s.data) && string(s.data[s.pos:s.pos+4]) == "true" {
-			s.pos += 4
-			return nil
-		}
-		return errMalformedJSON
-	case 'f':
-		if s.pos+5 <= len(s.data) && string(s.data[s.pos:s.pos+5]) == "false" {
-			s.pos += 5
-			return nil
-		}
-		return errMalformedJSON
-	case 'n':
-		if s.pos+4 <= len(s.data) && string(s.data[s.pos:s.pos+4]) == "null" {
-			s.pos += 4
-			return nil
-		}
-		return errMalformedJSON
-	default:
-		return s.skipNumber()
-	}
-}
-
-func (s *jsonScanner) skipNumber() error {
-	d := s.data
-	i := s.pos
-	if i < len(d) && d[i] == '-' {
-		i++
-	}
-	if i >= len(d) {
-		return errMalformedJSON
-	}
-	if d[i] == '0' {
-		i++
-	} else if d[i] >= '1' && d[i] <= '9' {
-		i++
-		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
-			i++
-		}
-	} else {
-		return errMalformedJSON
-	}
-	if i < len(d) && d[i] == '.' {
-		i++
-		if i >= len(d) || d[i] < '0' || d[i] > '9' {
-			return errMalformedJSON
-		}
-		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
-			i++
-		}
-	}
-	if i < len(d) && (d[i] == 'e' || d[i] == 'E') {
-		i++
-		if i < len(d) && (d[i] == '+' || d[i] == '-') {
-			i++
-		}
-		if i >= len(d) || d[i] < '0' || d[i] > '9' {
-			return errMalformedJSON
-		}
-		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
-			i++
-		}
-	}
-	s.pos = i
-	return nil
-}
 
 // parseBatchEnvelope validates the top-level BatchRequest envelope in a single
 // zero-copy pass over payload, returning trimmed byte slices pointing directly
@@ -503,156 +185,6 @@ func decodeIngestCommand(raw []byte, checkSyntaxOnError bool) (content.Command, 
 	return cmd, nil
 }
 
-func (s *jsonScanner) parseIngestCommand() (content.Command, error) {
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return content.Command{}, errMalformedJSON
-	}
-	if s.data[s.pos] != '{' {
-		return content.Command{}, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return content.Command{}, errMalformedJSON
-	}
-	if s.data[s.pos] == '}' {
-		s.pos++
-		return content.Command{}, publicerr.InvalidSchema
-	}
-
-	const (
-		cmdKey uint16 = 1 << iota
-		cmdSource
-		cmdContent
-		cmdACL
-		cmdRevision
-		cmdPosition
-		cmdExtensions
-		cmdProvenance
-	)
-	var (
-		c       content.Command
-		seen    uint16
-		invalid uint16
-	)
-
-	for {
-		key, err := s.scanKey()
-		if err != nil {
-			return content.Command{}, err
-		}
-		if err := s.expectColon(); err != nil {
-			return content.Command{}, err
-		}
-		valStart := s.pos
-		var bit uint16
-		switch string(key) {
-		case "idempotency_key":
-			bit = cmdKey
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				c.Key = v
-			}
-		case "source":
-			bit = cmdSource
-			var src content.Source
-			src, err = s.parseSourceIdentity()
-			if err == nil {
-				c.Source = src
-			}
-		case "content":
-			bit = cmdContent
-			var text content.Text
-			var manifest *content.Manifest
-			text, manifest, err = s.parseCommandContent(true)
-			if err == nil {
-				c.Content = text
-				c.Manifest = manifest
-			}
-		case "record_acl":
-			bit = cmdACL
-			var acl []string
-			acl, err = s.parseRecordACL()
-			if err == nil {
-				c.ACL = acl
-			}
-		case "source_revision":
-			bit = cmdRevision
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				c.Revision = v
-			}
-		case "source_position":
-			bit = cmdPosition
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil && !isDecimalDigits(v) {
-				err = publicerr.InvalidSchema
-			}
-			if err == nil {
-				c.Position = v
-			}
-		case "extensions":
-			bit = cmdExtensions
-			var ext content.Extensions
-			ext, err = s.parseExtensions()
-			if err == nil {
-				c.Extensions = ext
-			}
-		case "provenance":
-			bit = cmdProvenance
-			var prov map[string]any
-			prov, err = s.parseProvenance()
-			if err == nil {
-				c.Provenance = prov
-			}
-		default:
-			return content.Command{}, publicerr.InvalidSchema
-		}
-		if err != nil {
-			if !errors.Is(err, publicerr.InvalidSchema) {
-				return content.Command{}, err
-			}
-			// Preserve legacy last-value-wins semantics on duplicate keys: skip
-			// this syntactically valid value and mark the field invalid unless a
-			// later duplicate key supplies a valid value.
-			s.pos = valStart
-			if skipErr := s.skipValue(); skipErr != nil {
-				return content.Command{}, skipErr
-			}
-			seen |= bit
-			invalid |= bit
-		} else {
-			seen |= bit
-			invalid &^= bit
-		}
-
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return content.Command{}, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == '}' {
-			s.pos++
-			break
-		}
-		return content.Command{}, errMalformedJSON
-	}
-
-	const required = cmdKey | cmdSource | cmdContent
-	if invalid != 0 || seen&required != required {
-		return content.Command{}, publicerr.InvalidSchema
-	}
-	return c, nil
-}
-
 func (s *jsonScanner) decodeNonEmptyString() (string, error) {
 	if s.pos >= len(s.data) {
 		return "", errMalformedJSON
@@ -668,903 +200,6 @@ func (s *jsonScanner) decodeNonEmptyString() (string, error) {
 		return "", publicerr.InvalidSchema
 	}
 	return v, nil
-}
-
-func (s *jsonScanner) parseSourceIdentity() (content.Source, error) {
-	if s.pos >= len(s.data) {
-		return content.Source{}, errMalformedJSON
-	}
-	if s.data[s.pos] != '{' {
-		return content.Source{}, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return content.Source{}, errMalformedJSON
-	}
-	if s.data[s.pos] == '}' {
-		s.pos++
-		return content.Source{}, publicerr.InvalidSchema
-	}
-	const (
-		srcCorpus uint8 = 1 << iota
-		srcNamespace
-		srcRecordKey
-	)
-	var (
-		out     content.Source
-		seen    uint8
-		invalid uint8
-	)
-	for {
-		key, err := s.scanKey()
-		if err != nil {
-			return content.Source{}, err
-		}
-		if err := s.expectColon(); err != nil {
-			return content.Source{}, err
-		}
-		valStart := s.pos
-		var bit uint8
-		switch string(key) {
-		case "corpus_id":
-			bit = srcCorpus
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.CorpusID = v
-			}
-		case "namespace":
-			bit = srcNamespace
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.Namespace = v
-			}
-		case "record_key":
-			bit = srcRecordKey
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.RecordKey = v
-			}
-		default:
-			return content.Source{}, publicerr.InvalidSchema
-		}
-		if err != nil {
-			if !errors.Is(err, publicerr.InvalidSchema) {
-				return content.Source{}, err
-			}
-			s.pos = valStart
-			if skipErr := s.skipValue(); skipErr != nil {
-				return content.Source{}, skipErr
-			}
-			seen |= bit
-			invalid |= bit
-		} else {
-			seen |= bit
-			invalid &^= bit
-		}
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return content.Source{}, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == '}' {
-			s.pos++
-			break
-		}
-		return content.Source{}, errMalformedJSON
-	}
-	if invalid != 0 || seen != (srcCorpus|srcNamespace|srcRecordKey) {
-		return content.Source{}, publicerr.InvalidSchema
-	}
-	return out, nil
-}
-
-func (s *jsonScanner) parseCommandContent(allowManifest bool) (content.Text, *content.Manifest, error) {
-	if s.pos >= len(s.data) {
-		return content.Text{}, nil, errMalformedJSON
-	}
-	if s.data[s.pos] != '{' {
-		return content.Text{}, nil, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return content.Text{}, nil, errMalformedJSON
-	}
-	if s.data[s.pos] == '}' {
-		s.pos++
-		return content.Text{}, nil, publicerr.InvalidSchema
-	}
-	const (
-		fKind uint8 = 1 << iota
-		fText
-		fBlobID
-		fMediaType
-		fParts
-		fRelations
-	)
-	var (
-		seen      uint8
-		invalid   uint8
-		kind      string
-		text      string
-		blobID    string
-		mediaType string
-		parts     []content.Part
-		relations []content.Relation
-	)
-	for {
-		key, err := s.scanKey()
-		if err != nil {
-			return content.Text{}, nil, err
-		}
-		if err := s.expectColon(); err != nil {
-			return content.Text{}, nil, err
-		}
-		valStart := s.pos
-		var bit uint8
-		switch string(key) {
-		case "kind":
-			bit = fKind
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				kind = v
-			}
-		case "text":
-			bit = fText
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				text = v
-			}
-		case "blob_id":
-			bit = fBlobID
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				blobID = v
-			}
-		case "media_type":
-			bit = fMediaType
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				mediaType = v
-			}
-		case "parts":
-			if !allowManifest {
-				return content.Text{}, nil, publicerr.InvalidSchema
-			}
-			bit = fParts
-			var p []content.Part
-			p, err = s.parseParts()
-			if err == nil {
-				parts = p
-			}
-		case "relations":
-			if !allowManifest {
-				return content.Text{}, nil, publicerr.InvalidSchema
-			}
-			bit = fRelations
-			var r []content.Relation
-			r, err = s.parseRelations()
-			if err == nil {
-				relations = r
-			}
-		default:
-			return content.Text{}, nil, publicerr.InvalidSchema
-		}
-		if err != nil {
-			if !errors.Is(err, publicerr.InvalidSchema) {
-				return content.Text{}, nil, err
-			}
-			s.pos = valStart
-			if skipErr := s.skipValue(); skipErr != nil {
-				return content.Text{}, nil, skipErr
-			}
-			seen |= bit
-			invalid |= bit
-		} else {
-			seen |= bit
-			invalid &^= bit
-		}
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return content.Text{}, nil, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == '}' {
-			s.pos++
-			break
-		}
-		return content.Text{}, nil, errMalformedJSON
-	}
-
-	if invalid != 0 {
-		return content.Text{}, nil, publicerr.InvalidSchema
-	}
-	switch kind {
-	case "text":
-		if seen != (fKind | fText) {
-			return content.Text{}, nil, publicerr.InvalidSchema
-		}
-		return content.Text{Kind: "text", Text: text}, nil, nil
-	case "blob":
-		if seen != (fKind | fBlobID | fMediaType) {
-			return content.Text{}, nil, publicerr.InvalidSchema
-		}
-		return content.Text{Kind: "blob", BlobID: blobID, MediaType: mediaType}, nil, nil
-	case "manifest":
-		if !allowManifest || seen&^(fKind|fParts|fRelations) != 0 || seen&(fKind|fParts) != (fKind|fParts) || len(parts) == 0 {
-			return content.Text{}, nil, publicerr.InvalidSchema
-		}
-		if relations == nil {
-			relations = []content.Relation{}
-		}
-		return content.Text{Kind: "manifest"}, &content.Manifest{Kind: "manifest", Parts: parts, Relations: relations}, nil
-	default:
-		return content.Text{}, nil, publicerr.InvalidSchema
-	}
-}
-
-func (s *jsonScanner) parseParts() ([]content.Part, error) {
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] != '[' {
-		return nil, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] == ']' {
-		s.pos++
-		return nil, publicerr.InvalidSchema // minItems: 1
-	}
-	parts := make([]content.Part, 0, 4)
-	for {
-		p, err := s.parsePart()
-		if err != nil {
-			return nil, err
-		}
-		parts = append(parts, p)
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return nil, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == ']' {
-			s.pos++
-			break
-		}
-		return nil, errMalformedJSON
-	}
-	return parts, nil
-}
-
-func (s *jsonScanner) parsePart() (content.Part, error) {
-	if s.pos >= len(s.data) {
-		return content.Part{}, errMalformedJSON
-	}
-	if s.data[s.pos] != '{' {
-		return content.Part{}, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return content.Part{}, errMalformedJSON
-	}
-	if s.data[s.pos] == '}' {
-		s.pos++
-		return content.Part{}, publicerr.InvalidSchema
-	}
-	const (
-		pKey uint8 = 1 << iota
-		pParentKey
-		pRole
-		pContent
-		pExtensions
-	)
-	var (
-		out     content.Part
-		seen    uint8
-		invalid uint8
-	)
-	for {
-		key, err := s.scanKey()
-		if err != nil {
-			return content.Part{}, err
-		}
-		if err := s.expectColon(); err != nil {
-			return content.Part{}, err
-		}
-		valStart := s.pos
-		var bit uint8
-		switch string(key) {
-		case "key":
-			bit = pKey
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.Key = v
-			}
-		case "parent_key":
-			bit = pParentKey
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.ParentKey = v
-			}
-		case "role":
-			bit = pRole
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.Role = v
-			}
-		case "content":
-			bit = pContent
-			var text content.Text
-			text, _, err = s.parseCommandContent(false)
-			if err == nil {
-				out.Content = text
-			}
-		case "extensions":
-			bit = pExtensions
-			var ext content.Extensions
-			ext, err = s.parseExtensions()
-			if err == nil {
-				out.Extensions = ext
-			}
-		default:
-			return content.Part{}, publicerr.InvalidSchema
-		}
-		if err != nil {
-			if !errors.Is(err, publicerr.InvalidSchema) {
-				return content.Part{}, err
-			}
-			s.pos = valStart
-			if skipErr := s.skipValue(); skipErr != nil {
-				return content.Part{}, skipErr
-			}
-			seen |= bit
-			invalid |= bit
-		} else {
-			seen |= bit
-			invalid &^= bit
-		}
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return content.Part{}, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == '}' {
-			s.pos++
-			break
-		}
-		return content.Part{}, errMalformedJSON
-	}
-	const required = pKey | pRole | pContent
-	if invalid != 0 || seen&required != required {
-		return content.Part{}, publicerr.InvalidSchema
-	}
-	return out, nil
-}
-
-func (s *jsonScanner) parseRelations() ([]content.Relation, error) {
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] != '[' {
-		return nil, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] == ']' {
-		s.pos++
-		return []content.Relation{}, nil
-	}
-	relations := make([]content.Relation, 0, 4)
-	for {
-		r, err := s.parseRelation()
-		if err != nil {
-			return nil, err
-		}
-		relations = append(relations, r)
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return nil, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == ']' {
-			s.pos++
-			break
-		}
-		return nil, errMalformedJSON
-	}
-	return relations, nil
-}
-
-func (s *jsonScanner) parseRelation() (content.Relation, error) {
-	if s.pos >= len(s.data) {
-		return content.Relation{}, errMalformedJSON
-	}
-	if s.data[s.pos] != '{' {
-		return content.Relation{}, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return content.Relation{}, errMalformedJSON
-	}
-	if s.data[s.pos] == '}' {
-		s.pos++
-		return content.Relation{}, publicerr.InvalidSchema
-	}
-	const (
-		rType uint8 = 1 << iota
-		rTarget
-		rRevision
-	)
-	var (
-		out     content.Relation
-		seen    uint8
-		invalid uint8
-	)
-	for {
-		key, err := s.scanKey()
-		if err != nil {
-			return content.Relation{}, err
-		}
-		if err := s.expectColon(); err != nil {
-			return content.Relation{}, err
-		}
-		valStart := s.pos
-		var bit uint8
-		switch string(key) {
-		case "type":
-			bit = rType
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.Type = v
-			}
-		case "target":
-			bit = rTarget
-			var src content.Source
-			src, err = s.parseSourceIdentity()
-			if err == nil {
-				out.Target = src
-			}
-		case "source_target_revision":
-			bit = rRevision
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.SourceTargetRevision = v
-			}
-		default:
-			return content.Relation{}, publicerr.InvalidSchema
-		}
-		if err != nil {
-			if !errors.Is(err, publicerr.InvalidSchema) {
-				return content.Relation{}, err
-			}
-			s.pos = valStart
-			if skipErr := s.skipValue(); skipErr != nil {
-				return content.Relation{}, skipErr
-			}
-			seen |= bit
-			invalid |= bit
-		} else {
-			seen |= bit
-			invalid &^= bit
-		}
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return content.Relation{}, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == '}' {
-			s.pos++
-			break
-		}
-		return content.Relation{}, errMalformedJSON
-	}
-	const required = rType | rTarget
-	if invalid != 0 || seen&required != required {
-		return content.Relation{}, publicerr.InvalidSchema
-	}
-	return out, nil
-}
-
-func (s *jsonScanner) parseExtensions() (content.Extensions, error) {
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] != '{' {
-		return nil, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	out := make(content.Extensions)
-	if s.data[s.pos] == '}' {
-		s.pos++
-		return out, nil
-	}
-	var invalidKeys map[string]struct{}
-	for {
-		ns, err := s.decodeString()
-		if err != nil {
-			return nil, err
-		}
-		if err := s.expectColon(); err != nil {
-			return nil, err
-		}
-		valStart := s.pos
-		ext, err := s.parseExtensionValue()
-		if err != nil {
-			if !errors.Is(err, publicerr.InvalidSchema) {
-				return nil, err
-			}
-			s.pos = valStart
-			if skipErr := s.skipValue(); skipErr != nil {
-				return nil, skipErr
-			}
-			if invalidKeys == nil {
-				invalidKeys = make(map[string]struct{}, 2)
-			}
-			invalidKeys[ns] = struct{}{}
-		} else {
-			out[ns] = ext
-			if invalidKeys != nil {
-				delete(invalidKeys, ns)
-			}
-		}
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return nil, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == '}' {
-			s.pos++
-			break
-		}
-		return nil, errMalformedJSON
-	}
-	if len(invalidKeys) > 0 {
-		return nil, publicerr.InvalidSchema
-	}
-	return out, nil
-}
-
-func (s *jsonScanner) parseExtensionValue() (content.Extension, error) {
-	if s.pos >= len(s.data) {
-		return content.Extension{}, errMalformedJSON
-	}
-	if s.data[s.pos] != '{' {
-		return content.Extension{}, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return content.Extension{}, errMalformedJSON
-	}
-	if s.data[s.pos] == '}' {
-		s.pos++
-		return content.Extension{}, publicerr.InvalidSchema
-	}
-	const (
-		eVersion uint8 = 1 << iota
-		eData
-	)
-	var (
-		out     content.Extension
-		seen    uint8
-		invalid uint8
-	)
-	for {
-		key, err := s.scanKey()
-		if err != nil {
-			return content.Extension{}, err
-		}
-		if err := s.expectColon(); err != nil {
-			return content.Extension{}, err
-		}
-		valStart := s.pos
-		var bit uint8
-		switch string(key) {
-		case "schema_version":
-			bit = eVersion
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out.SchemaVersion = v
-			}
-		case "data":
-			bit = eData
-			if s.pos >= len(s.data) {
-				err = errMalformedJSON
-			} else if s.data[s.pos] != '{' {
-				err = publicerr.InvalidSchema
-			} else {
-				start := s.pos
-				if err = s.skipValue(); err == nil {
-					var data map[string]any
-					if uErr := json.Unmarshal(s.data[start:s.pos], &data); uErr != nil {
-						err = errMalformedJSON
-					} else {
-						out.Data = data
-					}
-				}
-			}
-		default:
-			return content.Extension{}, publicerr.InvalidSchema
-		}
-		if err != nil {
-			if !errors.Is(err, publicerr.InvalidSchema) {
-				return content.Extension{}, err
-			}
-			s.pos = valStart
-			if skipErr := s.skipValue(); skipErr != nil {
-				return content.Extension{}, skipErr
-			}
-			seen |= bit
-			invalid |= bit
-		} else {
-			seen |= bit
-			invalid &^= bit
-		}
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return content.Extension{}, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == '}' {
-			s.pos++
-			break
-		}
-		return content.Extension{}, errMalformedJSON
-	}
-	if invalid != 0 || seen != (eVersion|eData) {
-		return content.Extension{}, publicerr.InvalidSchema
-	}
-	return out, nil
-}
-
-func (s *jsonScanner) parseProvenance() (map[string]any, error) {
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] != '{' {
-		return nil, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	out := map[string]any{}
-	if s.data[s.pos] == '}' {
-		s.pos++
-		return out, nil
-	}
-	const (
-		provProducer uint8 = 1 << iota
-		provVersion
-		provBlobIDs
-		provNormalization
-	)
-	var invalid uint8
-	for {
-		key, err := s.scanKey()
-		if err != nil {
-			return nil, err
-		}
-		if err := s.expectColon(); err != nil {
-			return nil, err
-		}
-		valStart := s.pos
-		var bit uint8
-		switch string(key) {
-		case "producer":
-			bit = provProducer
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out["producer"] = v
-			}
-		case "producer_version":
-			bit = provVersion
-			var v string
-			v, err = s.decodeNonEmptyString()
-			if err == nil {
-				out["producer_version"] = v
-			}
-		case "source_blob_ids":
-			bit = provBlobIDs
-			var ids []any
-			ids, err = s.parseSourceBlobIDs()
-			if err == nil {
-				out["source_blob_ids"] = ids
-			}
-		case "normalization":
-			// Engine-owned: rejected on input (same InvalidSchema outcome as
-			// commandFromTransport rejecting in.Provenance.Normalization != nil).
-			bit = provNormalization
-			err = publicerr.InvalidSchema
-		default:
-			return nil, publicerr.InvalidSchema
-		}
-		if err != nil {
-			if !errors.Is(err, publicerr.InvalidSchema) {
-				return nil, err
-			}
-			s.pos = valStart
-			if skipErr := s.skipValue(); skipErr != nil {
-				return nil, skipErr
-			}
-			invalid |= bit
-		} else {
-			invalid &^= bit
-		}
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return nil, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == '}' {
-			s.pos++
-			break
-		}
-		return nil, errMalformedJSON
-	}
-	if invalid != 0 {
-		return nil, publicerr.InvalidSchema
-	}
-	return out, nil
-}
-
-func (s *jsonScanner) parseSourceBlobIDs() ([]any, error) {
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] != '[' {
-		return nil, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	ids := []any{}
-	if s.data[s.pos] == ']' {
-		s.pos++
-		return ids, nil
-	}
-	for {
-		v, err := s.decodeNonEmptyString()
-		if err != nil {
-			return nil, err
-		}
-		ids = append(ids, v)
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return nil, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == ']' {
-			s.pos++
-			break
-		}
-		return nil, errMalformedJSON
-	}
-	return ids, nil
-}
-
-func (s *jsonScanner) parseRecordACL() ([]string, error) {
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] != '[' {
-		return nil, publicerr.InvalidSchema
-	}
-	s.pos++
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return nil, errMalformedJSON
-	}
-	if s.data[s.pos] == ']' {
-		s.pos++
-		return nil, publicerr.InvalidSchema // minItems: 1
-	}
-	const maxRecordACLItems = 64
-	acl := make([]string, 0, 4)
-	for {
-		v, err := s.decodeNonEmptyString()
-		if err != nil {
-			return nil, err
-		}
-		if !isVisibilityPrincipal(v) {
-			return nil, publicerr.InvalidSchema
-		}
-		if len(acl) >= maxRecordACLItems {
-			return nil, publicerr.InvalidSchema
-		}
-		for _, prev := range acl {
-			if prev == v {
-				return nil, publicerr.InvalidSchema // uniqueItems: true
-			}
-		}
-		acl = append(acl, v)
-		s.skipWS()
-		if s.pos >= len(s.data) {
-			return nil, errMalformedJSON
-		}
-		if s.data[s.pos] == ',' {
-			s.pos++
-			s.skipWS()
-			continue
-		}
-		if s.data[s.pos] == ']' {
-			s.pos++
-			break
-		}
-		return nil, errMalformedJSON
-	}
-	return acl, nil
 }
 
 func isDecimalDigits(s string) bool {
@@ -1604,4 +239,196 @@ func isVisibilityPrincipal(s string) bool {
 
 func isPrincipalChar(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+}
+
+// decodeObject handles objects whose keys are fixed by the command schema.
+// Each known key has a bit. A duplicate replaces both the value and its
+// validity, so a later valid occurrence can repair a schema error. Syntax
+// errors and unknown keys (bit zero) cannot be repaired.
+func (s *jsonScanner) decodeObject(required uint16, decode func(key []byte) (uint16, error)) (uint16, error) {
+	more, err := s.openContainer('{', '}')
+	var seen, invalid uint16
+	for more && err == nil {
+		key, keyErr := s.scanKey()
+		if keyErr != nil {
+			return 0, keyErr
+		}
+		if err := s.expectColon(); err != nil {
+			return 0, err
+		}
+		start := s.pos
+		bit, fieldErr := decode(key)
+		if fieldErr != nil {
+			if bit == 0 || !errors.Is(fieldErr, publicerr.InvalidSchema) {
+				return 0, fieldErr
+			}
+			// A decoder can reject a value before reaching its end.
+			s.pos = start
+			if err := s.skipValue(); err != nil {
+				return 0, err
+			}
+			invalid |= bit
+		} else {
+			invalid &^= bit
+		}
+		seen |= bit
+		more, err = s.nextItem('}')
+	}
+	if err != nil {
+		return 0, err
+	}
+	if invalid != 0 || seen&required != required {
+		return 0, publicerr.InvalidSchema
+	}
+	return seen, nil
+}
+
+func (s *jsonScanner) openContainer(open, close byte) (bool, error) {
+	if s.pos >= len(s.data) {
+		return false, errMalformedJSON
+	}
+	if s.data[s.pos] != open {
+		return false, publicerr.InvalidSchema
+	}
+	s.pos++
+	s.skipWS()
+	if s.pos >= len(s.data) {
+		return false, errMalformedJSON
+	}
+	if s.data[s.pos] == close {
+		s.pos++
+		return false, nil
+	}
+	return true, nil
+}
+
+func (s *jsonScanner) nextItem(close byte) (bool, error) {
+	s.skipWS()
+	if s.pos >= len(s.data) {
+		return false, errMalformedJSON
+	}
+	switch s.data[s.pos] {
+	case ',':
+		s.pos++
+		s.skipWS()
+		return true, nil
+	case close:
+		s.pos++
+		return false, nil
+	default:
+		return false, errMalformedJSON
+	}
+}
+
+func decodeArray[T any](s *jsonScanner, maxItems int, read func() (T, error)) ([]T, error) {
+	more, err := s.openContainer('[', ']')
+	if !more {
+		return []T{}, err
+	}
+	items := make([]T, 0, 4)
+	for more && err == nil {
+		if maxItems > 0 && len(items) >= maxItems {
+			return nil, publicerr.InvalidSchema
+		}
+		item, itemErr := read()
+		if itemErr != nil {
+			return nil, itemErr
+		}
+		items = append(items, item)
+		more, err = s.nextItem(']')
+	}
+	return items, err
+}
+
+func (s *jsonScanner) parseIngestCommand() (content.Command, error) {
+	s.skipWS()
+	const (
+		cmdKey uint16 = 1 << iota
+		cmdSource
+		cmdContent
+		cmdACL
+		cmdRevision
+		cmdPosition
+		cmdExtensions
+		cmdProvenance
+	)
+	var c content.Command
+	_, err := s.decodeObject(cmdKey|cmdSource|cmdContent, func(key []byte) (uint16, error) {
+		var err error
+		switch string(key) {
+		case "idempotency_key":
+			c.Key, err = s.decodeNonEmptyString()
+			return cmdKey, err
+		case "source":
+			c.Source, err = s.parseSourceIdentity()
+			return cmdSource, err
+		case "content":
+			c.Content, c.Manifest, err = s.parseCommandContent(true)
+			return cmdContent, err
+		case "record_acl":
+			c.ACL, err = s.parseRecordACL()
+			return cmdACL, err
+		case "source_revision":
+			c.Revision, err = s.decodeNonEmptyString()
+			return cmdRevision, err
+		case "source_position":
+			c.Position, err = s.decodeNonEmptyString()
+			if err == nil && !isDecimalDigits(c.Position) {
+				err = publicerr.InvalidSchema
+			}
+			return cmdPosition, err
+		case "extensions":
+			c.Extensions, err = s.parseExtensions()
+			return cmdExtensions, err
+		case "provenance":
+			c.Provenance, err = s.parseProvenance()
+			return cmdProvenance, err
+		default:
+			return 0, publicerr.InvalidSchema
+		}
+	})
+	return c, err
+}
+
+func (s *jsonScanner) parseSourceIdentity() (content.Source, error) {
+	const (
+		srcCorpus uint16 = 1 << iota
+		srcNamespace
+		srcRecordKey
+	)
+	var out content.Source
+	_, err := s.decodeObject(srcCorpus|srcNamespace|srcRecordKey, func(key []byte) (uint16, error) {
+		var err error
+		switch string(key) {
+		case "corpus_id":
+			out.CorpusID, err = s.decodeNonEmptyString()
+			return srcCorpus, err
+		case "namespace":
+			out.Namespace, err = s.decodeNonEmptyString()
+			return srcNamespace, err
+		case "record_key":
+			out.RecordKey, err = s.decodeNonEmptyString()
+			return srcRecordKey, err
+		default:
+			return 0, publicerr.InvalidSchema
+		}
+	})
+	return out, err
+}
+
+func (s *jsonScanner) parseRecordACL() ([]string, error) {
+	const maxRecordACLItems = 64
+	acl, err := decodeArray(s, maxRecordACLItems, s.decodeNonEmptyString)
+	if err != nil {
+		return nil, err
+	}
+	if len(acl) == 0 {
+		return nil, publicerr.InvalidSchema
+	}
+	for i, v := range acl {
+		if !isVisibilityPrincipal(v) || slices.Contains(acl[:i], v) {
+			return nil, publicerr.InvalidSchema
+		}
+	}
+	return acl, nil
 }
