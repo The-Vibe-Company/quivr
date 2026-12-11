@@ -10,6 +10,8 @@ import { SourceCard } from "./CitationPill";
 // Streamdown and its Markdown parsers load with the first answer, not with the page.
 const MarkdownMessage = lazy(() => loadMarkdown().then((m) => ({ default: m.MarkdownMessage })));
 // The Explorer's image viewer loads with the first photo opened.
+// The verified view (json-render and its renderers) loads with the first view, not with the page.
+const AnswerView = lazy(() => import("./ViewRenderers").then((m) => ({ default: m.AnswerView })));
 const ImageLightbox = lazy(() => import("../images/ImageLightbox").then((m) => ({ default: m.ImageLightbox })));
 
 const CAVEAT_TITLES: Record<CaveatData["kind"], string> = {
@@ -66,6 +68,7 @@ export const AgentTurn = memo(function AgentTurn({
     const citations = new Map<number, CitationData>();
     let text = "";
     let images: ImageData[] = [];
+    const spec: (typeof message.parts)[number][] = [];
     message.parts.forEach((part, i) => {
       if (part.type === "text") text += part.text;
       else if (part.type === "data-phase") phases.push(part.data);
@@ -73,8 +76,9 @@ export const AgentTurn = memo(function AgentTurn({
       else if (part.type === "data-caveat") caveats.push(part.data);
       else if (part.type === "data-citation") citations.set(part.data.handle, part.data);
       else if (part.type === "data-images") images = part.data.items;
+      else if (part.type === "data-spec") spec.push(part);
     });
-    return { phases, steps, caveats, citations, text, photos: images.map(imageItemOf) };
+    return { phases, steps, caveats, citations, text, photos: images.map(imageItemOf), spec };
   }, [message.parts]);
 
   if (message.role === "user") {
@@ -155,6 +159,22 @@ export const AgentTurn = memo(function AgentTurn({
           </SourceRow>
         </section>
       )}
+      {!refused && view.spec.length > 0 && (
+        <Suspense fallback={null}>
+          <AnswerView
+            parts={view.spec as never}
+            ctx={{
+              citations: view.citations,
+              onInspect,
+              onOpenPhoto: (recordId: string) => {
+                const at = photos.findIndex((p) => p.record_id === recordId);
+                if (at >= 0) setViewer(at);
+              },
+            }}
+          />
+        </Suspense>
+      )}
+      {/* A gallery in the view already shows the photos: agent.css hides this row beside one. */}
       {photos.length > 0 && !answering && (
         <section className="agent-sources agent-images" aria-label="Images">
           <h3 className="agent-sources-title">

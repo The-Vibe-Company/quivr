@@ -11,7 +11,7 @@
     "initial_js_kb": 120,
     "initial_css_kb": 25,
     "chunk_js_kb": 30,
-    "agent_about": "The Agent tab's own libraries, each chunk loaded only with that tab: agent-sdk (the AI SDK's useChat) and agent-markdown (Streamdown, after the first question is typed). Never part of a first visit.",
+    "agent_about": "The Agent tab's own libraries, each chunk loaded only with that tab: agent-sdk (the AI SDK's useChat), agent-markdown (Streamdown, after the first question is typed) and agent-view (json-render and the timeline primitive, with the first answer that carries a view). Never part of a first visit.",
     "agent_chunk_js_kb": 120
   },
   "pages": {

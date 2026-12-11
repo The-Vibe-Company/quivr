@@ -30,6 +30,11 @@ export interface AgentConfig {
    * is searched: the setting exists to compare the two on the same questions, and to go back.
    */
   initialSearch: boolean;
+  /**
+   * Whether the answer may carry a verified visual view, a json-render spec from the catalog (src/lib/viewCatalog.ts),
+   * beside its text (on by default). Off, the model is not told of the catalog and the answer is text only.
+   */
+  views: boolean;
 }
 
 type Env = Record<string, string | undefined>;
@@ -55,6 +60,7 @@ export function readAgentConfig(env: Env): AgentConfig {
     mcpKey: clean(env.QUIVR_MCP_READ_API_KEY) || clean(env.QUIVR_API_KEY),
     maxConcurrent: Math.max(1, Number.parseInt(clean(env.DEMO_AGENT_MAX_CONCURRENCY), 10) || 16),
     initialSearch: clean(env.DEMO_AGENT_INITIAL_SEARCH).toLowerCase() !== "false",
+    views: clean(env.DEMO_AGENT_VIEWS).toLowerCase() !== "false",
   };
   // `id=api` pairs, e.g. `model-a=responses,model-b=chat`. Only selectable models are read.
   const apis: Record<string, ModelApi> = {};

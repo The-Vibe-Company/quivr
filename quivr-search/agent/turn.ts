@@ -104,6 +104,8 @@ export class Turn {
   unsupported = 0;
   lowConfidence = false;
   budgetExhausted = false;
+  /** Every count a `facets` call returned this turn, `field` → value → count: the only numbers a chart may plot without a citation. */
+  readonly facetCounts = new Map<string, Map<string, number>>();
   #phase = -1;
   #caveats = new Map<string, CaveatData>();
   #steps = 0;

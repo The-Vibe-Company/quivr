@@ -21,7 +21,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         // React changes far less often than the app: its own chunk stays cached across deploys.
-        // The agent's libraries load with its tab only, in two named chunks
+        // The agent's libraries load with its tab only, in named chunks
         // with their own budget (perf/budgets.json agent_chunk_js_kb). A group
         // also takes the modules its own import, so React goes first, with
         // Vite's preload helper: both load with every page.
@@ -40,6 +40,12 @@ export default defineConfig({
             {
               name: "agent-markdown",
               test: /node_modules[\\/](streamdown|marked|remend|unified|bail|devlop|extend|is-plain-obj|trough|vfile[^\\/]*|unist-[^\\/]+|mdast-[^\\/]+|micromark[^\\/]*|hast-[^\\/]+|hastscript|rehype-[^\\/]+|remark-[^\\/]+|html-url-attributes|property-information|space-separated-tokens|comma-separated-tokens|decode-named-character-reference|character-entities[^\\/]*|ccount|escape-string-regexp|markdown-table|longest-streak|zwitch|trim-lines|web-namespaces|style-to-js|style-to-object|inline-style-parser|estree-util-[^\\/]+|@ungap[\\/]structured-clone|clsx)[\\/]|src[\\/]components[\\/]agent[\\/](noRawHtml|plainClassNames)\.ts$/,
+              priority: 1,
+            },
+            {
+              // The answer's visual view: json-render and the timeline primitive, with the first view only.
+              name: "agent-view",
+              test: /node_modules[\\/](@json-render[\\/][^\\/]+|@ui-sdk[\\/][^\\/]+)[\\/]/,
               priority: 1,
             },
           ],
