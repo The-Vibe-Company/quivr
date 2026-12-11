@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ const (
 	defaultIngestMaxBytes      = 64 << 20
 	defaultIngestQueueTimeout  = 50 * time.Millisecond
 	ingestChunkReadSize        = 32 << 10
+	idleBodySlots              = 4
 )
 
 // IngestAdmissionConfig configures generic, process-local in-flight HTTP
@@ -63,6 +65,7 @@ type IngestAdmission struct {
 	inFlight      int
 	inFlightBytes int64
 	waiters       []*ingestWaiter
+	idleBodies    [][]byte
 }
 
 // NewIngestAdmission builds a generic in-flight concurrency and byte limiter
@@ -97,6 +100,7 @@ func NewIngestAdmission(cfg IngestAdmissionConfig) *IngestAdmission {
 		maxQueue:      maxQueue,
 		queueTimeout:  queueTimeout,
 		now:           now,
+		idleBodies:    make([][]byte, 0, idleBodySlots),
 	}
 }
 
@@ -116,6 +120,7 @@ type IngestLease struct {
 	mu      sync.Mutex
 	bytes   int64
 	done    atomic.Bool
+	body    []byte
 }
 
 // Stats returns a consistent snapshot of the limiter's current state.
@@ -185,7 +190,7 @@ func (l *IngestAdmission) Acquire(ctx context.Context, estimatedBytes int64) (*I
 	select {
 	case <-w.ch:
 		if ctx.Err() != nil {
-			l.release(estimatedBytes)
+			l.release(estimatedBytes, nil)
 			return nil, l.retryAfter(), false
 		}
 		return &IngestLease{limiter: l, bytes: estimatedBytes}, 0, true
@@ -286,7 +291,35 @@ func (lease *IngestLease) ReleaseBytes(delta int64) {
 	l.mu.Unlock()
 }
 
-// Release returns the concurrency slot and all reserved bytes. Idempotent.
+// bodyBuffer is used only while reading the request, before the lease is
+// handed to the handler. Keep an exact read bound even when reusing a larger
+// allocation. Small inputs and multi-megabyte batches bypass the cache.
+func (lease *IngestLease) bodyBuffer(size int) []byte {
+	if lease == nil {
+		return make([]byte, 0, size)
+	}
+	l := lease.limiter
+	// Together the idle buffers retain at most 1/8 of the byte budget.
+	if size < ingestChunkReadSize || size > maxRequestBytes+1 || int64(size) > l.maxBytes/(8*idleBodySlots) {
+		lease.body = nil
+		return make([]byte, 0, size)
+	}
+	l.mu.Lock()
+	for i, buf := range l.idleBodies {
+		if cap(buf) >= size && cap(buf) < 2*size {
+			lease.body = buf
+			l.idleBodies = slices.Delete(l.idleBodies, i, i+1)
+			l.mu.Unlock()
+			return buf[:0:size]
+		}
+	}
+	l.mu.Unlock()
+	lease.body = make([]byte, 0, size)
+	return lease.body
+}
+
+// Release returns the concurrency slot and all reserved bytes. The handler
+// and its zero-copy JSON spans must be finished with the payload by then.
 func (lease *IngestLease) Release() {
 	if lease == nil || !lease.done.CompareAndSwap(false, true) {
 		return
@@ -295,11 +328,20 @@ func (lease *IngestLease) Release() {
 	reserved := lease.bytes
 	lease.bytes = 0
 	lease.mu.Unlock()
-	lease.limiter.release(reserved)
+	body := lease.body
+	lease.body = nil
+	clear(body[:cap(body)])
+	lease.limiter.release(reserved, body)
 }
 
-func (l *IngestAdmission) release(bytes int64) {
+func (l *IngestAdmission) release(bytes int64, body []byte) {
 	l.mu.Lock()
+	if body != nil {
+		if len(l.idleBodies) == idleBodySlots {
+			l.idleBodies = slices.Delete(l.idleBodies, 0, 1)
+		}
+		l.idleBodies = append(l.idleBodies, body)
+	}
 	l.inFlight--
 	l.inFlightBytes -= bytes
 	l.dispatchLocked()
@@ -384,7 +426,7 @@ func readBoundedIngestBody(w http.ResponseWriter, r *http.Request, limit, reserv
 	if r.ContentLength > 0 && r.ContentLength <= limit {
 		// Exact-sized buffer avoids io.ReadAll doubling allocations (16 MiB for 10 MiB).
 		// Add 1 byte so the final Read observes EOF or triggers MaxBytesReader without growing.
-		buf = make([]byte, 0, r.ContentLength+1)
+		buf = lease.bodyBuffer(int(r.ContentLength) + 1)
 	} else {
 		initial := min(limit, int64(4096))
 		if initial < 512 {
@@ -404,7 +446,7 @@ func readBoundedIngestBody(w http.ResponseWriter, r *http.Request, limit, reserv
 			if nextCap <= cap(buf) {
 				nextCap = cap(buf) + ingestChunkReadSize
 			}
-			grown := make([]byte, len(buf), nextCap)
+			grown := lease.bodyBuffer(nextCap)[:len(buf)]
 			copy(grown, buf)
 			buf = grown
 		}

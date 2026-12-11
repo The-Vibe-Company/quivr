@@ -217,6 +217,10 @@ func TestDecodeIngestCommandMatchesJSONSchemaAndWireMapping(t *testing.T) {
 			raw:  `{"idempotency_key":"k1","source":{"corpus_id":"c1","namespace":"ns","record_key":"r1"},"content":{"kind":"text","text":"hello world"}}`,
 		},
 		{
+			name: "multibyte text and simple JSON escapes",
+			raw:  `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"Une forêt 山🌲\n\"a\/b\\c\"\b\f\r\tfin"}}`,
+		},
+		{
 			name: "inline text reversed keys and whitespace",
 			raw:  " \n\t{ \"content\" : { \"text\" : \"line1\\nline2\\t\\\"quoted\\\"\\u00e9\\uD83D\\uDE00\\u0000\" , \"kind\" : \"text\" } , \"source\" : { \"record_key\" : \"r2\" , \"namespace\" : \"ns\" , \"corpus_id\" : \"c1\" } , \"idempotency_key\" : \"k2\" } \r\n",
 		},
@@ -367,7 +371,7 @@ func TestDecodeIngestCommandMatchesJSONSchemaAndWireMapping(t *testing.T) {
 		{name: "truncated object", raw: `{"idempotency_key":"k"`},
 		{name: "trailing document", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"}} {}`},
 		{name: "schema error before syntax error", raw: `{"unknown":1, broken`},
-		{name: "unescaped control char", raw: "{\"idempotency_key\":\"k\",\"source\":{\"corpus_id\":\"c\",\"namespace\":\"n\",\"record_key\":\"r\"},\"content\":{\"kind\":\"text\",\"text\":\"a\nb\"}}"},
+		{name: "unescaped control char", raw: "{\"idempotency_key\":\"k\",\"source\":{\"corpus_id\":\"c\",\"namespace\":\"n\",\"record_key\":\"r\"},\"content\":{\"kind\":\"text\",\"text\":\"multibyte forêt\nbefore the end\"}}"},
 	}
 
 	for _, tc := range cases {
@@ -378,7 +382,9 @@ func TestDecodeIngestCommandMatchesJSONSchemaAndWireMapping(t *testing.T) {
 			}
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				wantCmd, wantErr := referenceDecodeIngestCommand(t, []byte(tc.raw), checkSyntax)
-				gotCmd, gotErr := decodeIngestCommand([]byte(tc.raw), checkSyntax)
+				raw := []byte(tc.raw)
+				gotCmd, gotErr := decodeIngestCommand(raw, checkSyntax)
+				clear(raw) // Commands must outlive the reusable request buffer.
 				if !errors.Is(gotErr, wantErr) {
 					t.Fatalf("err=%v, want %v (raw=%s)", gotErr, wantErr, tc.raw)
 				}
@@ -509,7 +515,8 @@ func TestParseBatchEnvelopeEdgeCases(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := []byte(tc.raw)
-			items, err := parseBatchEnvelope(payload)
+			var entries [maxBatchEntries][]byte
+			items, err := parseBatchEnvelope(payload, &entries)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err=%v, want %v", err, tc.wantErr)
 			}

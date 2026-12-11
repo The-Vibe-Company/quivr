@@ -1,8 +1,11 @@
 package httpapi
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
@@ -36,6 +39,35 @@ func (s *jsonScanner) skipWS() {
 	s.pos = i
 }
 
+const byteLanes uint64 = 0x0101010101010101
+
+// hasZeroByte detects a zero byte in a word. Subtracting one sets its high
+// bit. A borrow can affect a neighbour only if a zero was already present.
+func hasZeroByte(w uint64) bool {
+	return (w-byteLanes)&^w&(0x80*byteLanes) != 0
+}
+
+// plainStringPrefix skips bytes that need no JSON handling. UTF-8 was
+// validated on admission. A control byte has its top three bits clear.
+// XOR turns quotes and backslashes into zeroes for the same test.
+func plainStringPrefix(b []byte) int {
+	i := 0
+	for len(b)-i >= 8 {
+		w := binary.LittleEndian.Uint64(b[i:])
+		if hasZeroByte(w&(0xe0*byteLanes)) || hasZeroByte(w^('"'*byteLanes)) || hasZeroByte(w^('\\'*byteLanes)) {
+			break
+		}
+		i += 8
+	}
+	for i < len(b) && b[i] >= ' ' && b[i] != '"' && b[i] != '\\' {
+		i++
+	}
+	return i
+}
+
+// Each non-Unicode JSON escape maps to one nonzero byte.
+var simpleEscape = [256]byte{'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
+
 // scanString scans a JSON string starting at s.pos (which must be '"').
 // It returns raw content slice (excluding quotes), whether any escape sequence
 // was present, and error.
@@ -47,42 +79,37 @@ func (s *jsonScanner) scanString() (raw []byte, escaped bool, err error) {
 	}
 	i++
 	start := i
-	for i < len(d) {
-		c := d[i]
-		if c == '"' {
+	for {
+		i += plainStringPrefix(d[i:])
+		if i >= len(d) {
+			return nil, false, errMalformedJSON
+		}
+		if d[i] == '"' {
 			s.pos = i + 1
 			return d[start:i], escaped, nil
 		}
-		if c == '\\' {
-			escaped = true
-			i++
-			if i >= len(d) {
-				return nil, false, errMalformedJSON
-			}
-			switch d[i] {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				i++
-			case 'u':
-				if i+4 >= len(d) {
-					return nil, false, errMalformedJSON
-				}
-				for k := 1; k <= 4; k++ {
-					if !isHexDigit(d[i+k]) {
-						return nil, false, errMalformedJSON
-					}
-				}
-				i += 5
-			default:
-				return nil, false, errMalformedJSON
-			}
-			continue
-		}
-		if c < 0x20 {
+		if d[i] != '\\' || i+1 >= len(d) {
 			return nil, false, errMalformedJSON
 		}
+		escaped = true
 		i++
+		switch {
+		case simpleEscape[d[i]] != 0:
+			i++
+		case d[i] == 'u':
+			if i+4 >= len(d) {
+				return nil, false, errMalformedJSON
+			}
+			for k := 1; k <= 4; k++ {
+				if !isHexDigit(d[i+k]) {
+					return nil, false, errMalformedJSON
+				}
+			}
+			i += 5
+		default:
+			return nil, false, errMalformedJSON
+		}
 	}
-	return nil, false, errMalformedJSON
 }
 
 func isHexDigit(c byte) bool {
@@ -99,11 +126,33 @@ func (s *jsonScanner) decodeString() (string, error) {
 	if !escaped {
 		return string(raw), nil
 	}
-	var out string
-	if err := json.Unmarshal(s.data[quoteStart:s.pos], &out); err != nil {
-		return "", errMalformedJSON
+	return unescapeString(s.data[quoteStart:s.pos])
+}
+
+// unescapeString receives a quoted, syntax-checked string. Most document
+// escapes are line breaks or quotes. Keep UTF-16 and surrogate handling in
+// encoding/json and copy ordinary runs once into the final string.
+func unescapeString(quoted []byte) (string, error) {
+	raw := quoted[1 : len(quoted)-1]
+	if bytes.Contains(raw, []byte(`\u`)) {
+		var out string
+		if err := json.Unmarshal(quoted, &out); err != nil {
+			return "", errMalformedJSON
+		}
+		return out, nil
 	}
-	return out, nil
+	var out strings.Builder
+	out.Grow(len(raw))
+	for {
+		i := bytes.IndexByte(raw, '\\')
+		if i < 0 {
+			out.Write(raw)
+			return out.String(), nil
+		}
+		out.Write(raw[:i])
+		out.WriteByte(simpleEscape[raw[i+1]])
+		raw = raw[i+2:]
+	}
 }
 
 // scanKey scans a JSON object key and returns a byte slice view on the
@@ -117,11 +166,8 @@ func (s *jsonScanner) scanKey() ([]byte, error) {
 	if !escaped {
 		return raw, nil
 	}
-	var out string
-	if err := json.Unmarshal(s.data[quoteStart:s.pos], &out); err != nil {
-		return nil, errMalformedJSON
-	}
-	return []byte(out), nil
+	out, err := unescapeString(s.data[quoteStart:s.pos])
+	return []byte(out), err
 }
 
 func (s *jsonScanner) expectColon() error {
@@ -284,7 +330,7 @@ func (s *jsonScanner) skipNumber() error {
 // parseBatchEnvelope validates the top-level BatchRequest envelope in a single
 // zero-copy pass over payload, returning trimmed byte slices pointing directly
 // into payload for each element of "items".
-func parseBatchEnvelope(payload []byte) ([][]byte, error) {
+func parseBatchEnvelope(payload []byte, entries *[maxBatchEntries][]byte) ([][]byte, error) {
 	s := jsonScanner{data: payload}
 	s.skipWS()
 	if s.pos >= len(payload) {
@@ -307,7 +353,7 @@ func parseBatchEnvelope(payload []byte) ([][]byte, error) {
 	s.skipWS()
 
 	var (
-		items         [][]byte
+		count         int
 		seenItems     bool
 		itemsIsArray  bool
 		extraKey      bool
@@ -343,37 +389,9 @@ func parseBatchEnvelope(payload []byte) ([][]byte, error) {
 			}
 			if isItems && s.pos < len(payload) && payload[s.pos] == '[' {
 				itemsIsArray = true
-				s.depth++
-				s.pos++ // consume '['
-				s.skipWS()
-				if s.pos < len(payload) && payload[s.pos] == ']' {
-					s.pos++
-					s.depth--
-				} else {
-					items = make([][]byte, 0, min(maxBatchEntries, 16))
-					for {
-						start := s.pos
-						if err := s.skipValue(); err != nil {
-							return nil, publicerr.MalformedJson
-						}
-						end := s.pos
-						items = append(items, payload[start:end])
-						s.skipWS()
-						if s.pos >= len(payload) {
-							return nil, publicerr.MalformedJson
-						}
-						if payload[s.pos] == ',' {
-							s.pos++
-							s.skipWS()
-							continue
-						}
-						if payload[s.pos] == ']' {
-							s.pos++
-							s.depth--
-							break
-						}
-						return nil, publicerr.MalformedJson
-					}
+				count, err = s.scanBatchItems(entries)
+				if err != nil {
+					return nil, publicerr.MalformedJson
 				}
 			} else {
 				if err := s.skipValue(); err != nil {
@@ -403,13 +421,51 @@ func parseBatchEnvelope(payload []byte) ([][]byte, error) {
 	if !seenItems || !itemsIsArray {
 		return nil, publicerr.InvalidSchema
 	}
-	if len(items) > maxBatchEntries {
+	if count > maxBatchEntries {
 		return nil, publicerr.BatchTooLarge
 	}
-	if extraKey || len(items) == 0 {
+	if extraKey || count == 0 {
 		return nil, publicerr.InvalidSchema
 	}
-	return items, nil
+	return entries[:count], nil
+}
+
+// scanBatchItems keeps only the spans the handler could actually consume.
+// Count the rest and validate their syntax too. Malformed JSON anywhere in
+// the request takes priority over an oversized batch.
+func (s *jsonScanner) scanBatchItems(entries *[maxBatchEntries][]byte) (int, error) {
+	s.depth++
+	s.pos++ // '['
+	s.skipWS()
+	if s.pos < len(s.data) && s.data[s.pos] == ']' {
+		s.pos++
+		s.depth--
+		return 0, nil
+	}
+	for count := 0; ; count++ {
+		start := s.pos
+		if err := s.skipValue(); err != nil {
+			return 0, err
+		}
+		if count < len(entries) {
+			entries[count] = s.data[start:s.pos]
+		}
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return 0, errMalformedJSON
+		}
+		switch s.data[s.pos] {
+		case ',':
+			s.pos++
+			s.skipWS()
+		case ']':
+			s.pos++
+			s.depth--
+			return count + 1, nil
+		default:
+			return 0, errMalformedJSON
+		}
+	}
 }
 
 // decodeIngestCommand parses and validates one IngestCommand directly into
