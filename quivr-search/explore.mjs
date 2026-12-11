@@ -745,7 +745,9 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     signal?.throwIfAborted();
     const cached = recordReads.getVersion(record, id);
     if (cached) return cached;
-    return coalesce(versionsInFlight, id, signal, timeout, async (sharedSignal, sharedTimeout) => {
+    const revision = recordReads.revision;
+    const key = recordReads.flightKey(record, id);
+    return coalesce(versionsInFlight, key, signal, timeout, async (sharedSignal, sharedTimeout) => {
       const cached = recordReads.getVersion(record, id);
       if (cached) return cached;
       const response = await upstream(
@@ -755,7 +757,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         sharedTimeout,
         sharedSignal,
       );
-      if (response.status === 404) return null;
+      if (recordReads.droppedSince(record, revision) || response.status === 404) return null;
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
       sharedSignal.throwIfAborted();
       rememberVersion(record, id, response.data);
@@ -822,8 +824,10 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   // The best documents for a text under the predicates, as listing rows
   // would carry them: one per Record, in rank order. Repeated queries reuse a
   // short-lived bounded LRU cache, and concurrent identical queries coalesce.
-  function searchCacheKey(ids, predicates, query, modality, profile, limit) {
-    return JSON.stringify([ids, modality, profile ?? "", limit, query, predicates]);
+  function searchKey(ids, predicates, query, modality, profile, limit, revision) {
+    const params = [ids, modality, profile ?? "", limit, query, predicates];
+    if (revision !== undefined) params.push(revision);
+    return JSON.stringify(params);
   }
   function getCachedSearchEntry(key) {
     const cached = searchCache.get(key);
@@ -840,12 +844,12 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     return undefined;
   }
   function findWarmDeepEntry(ids, predicates, query, modality, plan, limit) {
-    const direct = getCachedSearchEntry(searchCacheKey(ids, predicates, query, modality, plan.deep, limit));
+    const direct = getCachedSearchEntry(searchKey(ids, predicates, query, modality, plan.deep, limit));
     if (direct) return direct;
     if (!plan.defaultIsDeep) return undefined;
     return (
-      getCachedSearchEntry(searchCacheKey(ids, predicates, query, modality, undefined, limit)) ||
-      getCachedSearchEntry(searchCacheKey(ids, predicates, query, modality, "default", limit))
+      getCachedSearchEntry(searchKey(ids, predicates, query, modality, undefined, limit)) ||
+      getCachedSearchEntry(searchKey(ids, predicates, query, modality, "default", limit))
     );
   }
   function peekFreshCorpora(ids) {
@@ -868,7 +872,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   }
   async function searchWithEntry(ids, predicates, query, modality, profile, limit, signal, sharedSources) {
     signal?.throwIfAborted();
-    const key = searchCacheKey(ids, predicates, query, modality, profile, limit);
+    const key = searchKey(ids, predicates, query, modality, profile, limit);
     const cached = getCachedSearchEntry(key);
     if (cached) {
       if (sharedSources && Array.isArray(cached.value.rows)) {
@@ -880,16 +884,18 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       }
       return { data: cached.value, entry: cached, fromCache: true };
     }
+    // The LRU checks individual rows for withdrawals. A pending query cannot
+    // know its rows yet, so only join readers from the same revision.
+    const revision = recordReads.revision;
     return coalesce(
       searchInFlight,
-      key,
+      searchKey(ids, predicates, query, modality, profile, limit, revision),
       signal,
       SEARCH_TIMEOUT_MS,
       async (sharedSignal) => {
         const fresh = getCachedSearchEntry(key);
         if (fresh) return { data: fresh.value, entry: fresh, fromCache: true };
         const generation = searchCacheGeneration;
-        const revision = recordReads.revision;
         const value = await runSearch(ids, predicates, query, modality, profile, limit, sharedSignal, sharedSources);
         sharedSignal.throwIfAborted();
         // Do not pin degraded or legacy-fallback answers in cache so a recovering
@@ -1170,8 +1176,9 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   }
   async function sourceOf(record, signal, timeout = READ_TIMEOUT_MS) {
     signal?.throwIfAborted();
-    return coalesce(sourcesInFlight, record, signal, timeout, async (sharedSignal, sharedTimeout) => {
-      const revision = recordReads.revision;
+    const revision = recordReads.revision;
+    const key = recordReads.flightKey(record);
+    return coalesce(sourcesInFlight, key, signal, timeout, async (sharedSignal, sharedTimeout) => {
       const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, sharedTimeout, sharedSignal);
       if (recordReads.droppedSince(record, revision)) return null;
       if ([403, 404].includes(response.status) || response.data?.withdrawn) {
@@ -1764,8 +1771,10 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
      */
     async record(id, clientSignal) {
       const revision = recordReads.revision;
-      const response = await readDetail(recordsInFlight, id, `/v0/records/${encodeURIComponent(id)}`, clientSignal);
+      const key = recordReads.flightKey(id);
+      const response = await readDetail(recordsInFlight, key, `/v0/records/${encodeURIComponent(id)}`, clientSignal);
       clientSignal?.throwIfAborted();
+      if (recordReads.droppedSince(id, revision)) throw failure(404, "Document introuvable.");
       if (response.status >= 500) throw failure(503, "Ce document est momentanément indisponible. Réessayez.");
       const record = response.data;
       if ([403, 404].includes(response.status) || record?.withdrawn) {

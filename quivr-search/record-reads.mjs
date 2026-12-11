@@ -85,6 +85,11 @@ export function createRecordReads() {
       return revision;
     },
     droppedSince,
+    // A caller after a withdrawal must not inherit the previous answer. An
+    // unrelated withdrawal still allows two readers of this Record to join.
+    flightKey(recordId, versionId) {
+      return JSON.stringify([recordId, versionId, withdrawals.get(recordId) ?? oldestTrustedRevision]);
+    },
     visible(items, since) {
       return since === revision ? items : items.filter((item) => !droppedSince(item?.record_id, since));
     },

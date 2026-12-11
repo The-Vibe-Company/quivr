@@ -512,12 +512,13 @@ export function createListing({ upstream, records, rememberSources, hydrate, ver
     // Simultaneous readers of one page share its engine work, including
     // hydration. Once it settles only the routing hint can be reused.
     list(ids, predicates, limit, cursor, modality, signal) {
-      const key = JSON.stringify([ids, predicates, modality, limit, cursor || null]);
-      const splitKey = !cursor && ids.length > 1 && (predicates.length || modality !== "all") ? key : null;
+      const params = [ids, predicates, modality, limit, cursor || null];
+      const splitKey = !cursor && ids.length > 1 && (predicates.length || modality !== "all") ? JSON.stringify(params) : null;
+      const revision = records.revision;
+      const key = JSON.stringify([...params, revision]);
       const request = { ids, predicates, limit, cursor, modality };
       return coalesce(inFlight, key, signal, SEARCH_TIMEOUT_MS, async (shared) => {
         const { remaining } = createSearchBudget(shared);
-        const revision = records.revision;
         const { items = [], ...page } = await readPage(request, shared, remaining, splitKey);
         const rows = await hydrate(records.visible(items, revision), shared, remaining);
         const visible = revision === records.revision

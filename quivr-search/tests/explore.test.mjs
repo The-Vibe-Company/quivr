@@ -1768,37 +1768,54 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
   assert.equal(orphanedVersionAborted, true, "missing source must abort orphaned version prefetch instead of waiting");
 });
 
-test("Explorer discards late list and detail answers for a withdrawn Record", async () => {
-  const started = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const records = createRecordReads();
-  const item = imageRecord("removed", "c1");
-  let pending = 0;
-  const explorer = createExplorer({
-    records,
-    picked: async () => ["c1"],
-    readable: async () => ["c1"],
-    demo: () => "c1",
-    history: createHistory(),
-    upstream: async (path) => {
-      if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus" } };
-      if (path.startsWith("/v0/records?") || path === "/v0/records/removed") {
-        if (++pending === 2) started.resolve();
-        await release.promise;
-        return { status: 200, data: path.includes("?") ? { items: [item] } : item };
-      }
-      return { status: 200, data: imageVersion("removed", "Photo") };
-    },
-  });
-  const list = explorer.page(new URLSearchParams());
-  const detail = explorer.record("removed");
-  await started.promise;
-  records.dropRecord("removed");
-  release.resolve();
-  await assert.rejects(detail, { status: 404 });
-  assert.deepEqual((await list).items, []);
-  assert.equal(records.sources.has("removed"), false);
-  assert.equal(records.getVersion("removed", item.current_version_id), undefined);
+test("Explorer never joins a list or detail read begun before the Record was withdrawn", async () => {
+  for (const restored of [false, true]) {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const records = createRecordReads();
+    const item = imageRecord("removed", "c1");
+    const fresh = { ...item, current_version_id: "ver_restored" };
+    let pending = 0;
+    const explorer = createExplorer({
+      records,
+      picked: async () => ["c1"],
+      readable: async () => ["c1"],
+      demo: () => "c1",
+      history: createHistory(),
+      upstream: async (path) => {
+        if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus" } };
+        if (path.startsWith("/v0/records?") || path === "/v0/records/removed") {
+          const listing = path.includes("?");
+          if (++pending <= 2) {
+            if (pending === 2) started.resolve();
+            await release.promise;
+            // A late 404 must not invalidate an already restored Record.
+            if (restored && !listing) return { status: 404 };
+            return { status: 200, data: listing ? { items: [item] } : item };
+          }
+          if (!restored) return listing ? { status: 200, data: { items: [] } } : { status: 404 };
+          return { status: 200, data: listing ? { items: [fresh] } : fresh };
+        }
+        if (path === "/v0/records/lookup") return { status: 405 };
+        return { status: 200, data: imageVersion("restored", "Photo") };
+      },
+    });
+    const read = () => Promise.all([
+      explorer.page(new URLSearchParams()).then((page) => page.items.map((row) => row.version_id)),
+      explorer.record("removed").then((data) => data.record.current_version_id, (error) => error.status),
+    ]);
+    const before = read();
+    await started.promise;
+    records.dropRecord("removed");
+    const after = read();
+    await new Promise((resolve) => setImmediate(resolve));
+    release.resolve();
+    assert.deepEqual(await before, [[], 404]);
+    assert.deepEqual(await after, restored ? [["ver_restored"], "ver_restored"] : [[], 404]);
+    assert.equal(pending, 4);
+    assert.equal(records.sources.has("removed"), restored);
+    assert.equal(records.getVersion("removed", item.current_version_id), undefined);
+  }
 });
 
 test("Explorer cancels sibling version reads when a shared listing fails", async () => {
@@ -3593,13 +3610,16 @@ test("Explorer search() coalesces concurrent queries with abort isolation, cache
   await searchStarted.promise;
   withdrawnRecord = true;
   await assert.rejects(explorer.record("rec_late"), { status: 404 });
-  searchGate.resolve();
-  assert.deepEqual((await late).items, []);
-  assert.equal(records.sources.has("rec_late"), false);
   withdrawnRecord = false;
   const beforeRestore = searchCalls.length;
+  const restored = explorer.page(lateParams);
+  await new Promise((resolve) => setImmediate(resolve));
+  searchGate.resolve();
+  assert.deepEqual((await late).items, []);
+  assert.deepEqual((await restored).items.map((i) => i.record_id), ["rec_late"]);
+  records.dropRecord("unrelated");
   assert.deepEqual((await explorer.page(lateParams)).items.map((i) => i.record_id), ["rec_late"]);
-  assert.equal(searchCalls.length, beforeRestore + 1, "a fresh engine answer is required after withdrawal");
+  assert.equal(searchCalls.length, beforeRestore + 1, "only the fresh answer should populate the LRU");
 });
 
 const PROFILES_DEFAULT_DEEP = [
