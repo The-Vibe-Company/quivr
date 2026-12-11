@@ -3,7 +3,6 @@ import { ArrowLeft } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import { fieldLabel } from "../../lib/corpora";
 import {
-  fetchVersion,
   fieldValues,
   filenameFrom,
   imageFactRows,
@@ -16,7 +15,7 @@ import {
 } from "../../lib/explore";
 import { diffWords, summarize } from "../../lib/diff";
 import { formatAbsolute } from "../../lib/connectors";
-import { loadRecord, peekRecord, peekVersion, rememberVersion } from "../../lib/recordCache";
+import { loadRecord, loadVersion, peekRecord, peekVersion } from "../../lib/recordCache";
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
@@ -153,14 +152,11 @@ export function RecordPage({
       }
       const controller = new AbortController();
       requests.current.set(versionId, controller);
-      // This page reads its Version with its own signal rather than through the
-      // shared in-flight read, so leaving the page never aborts a fetch that a
-      // Preview, Reader or player is also waiting on.
-      fetchVersion(id, versionId, controller.signal)
+      // Leaving this page releases its reader. The shared cache owns both
+      // the request and its write, including invalidation on a scope change.
+      loadVersion(id, versionId, controller.signal)
         .then((v) => {
-          // A page left (or a session dropped) meanwhile keeps nothing.
           if (controller.signal.aborted) return;
-          rememberVersion(id, v);
           setRead((known) => new Map(known).set(v.version_id, v));
         })
         .catch((e) => {

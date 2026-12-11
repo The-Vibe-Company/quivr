@@ -9,6 +9,8 @@ import type { FeedItem } from "./feed";
 import type { Corpus, Exclusion, Field } from "./corpora";
 import type { Availability, SearchProfile, SearchResponse } from "../types";
 
+export { fetchRecordDetail, fetchVersion } from "./recordCache.ts";
+
 export type Scalar = string | number | boolean;
 
 export interface ExploreItem extends FeedItem {
@@ -673,9 +675,6 @@ export const fetchFacets = (
   );
 };
 
-export const fetchRecordDetail = (id: string, signal?: AbortSignal) =>
-  request<RecordDetail>(`/demo/explore/records/${encodeURIComponent(id)}`, undefined, signal);
-
 // Reusable French locale formatters hoisted to module scope so hot render
 // paths avoid allocating Intl formatters on every call.
 const periodMonthFormat = new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric", timeZone: "UTC" });
@@ -782,13 +781,6 @@ export function sizeLabel(bytes: number) {
   }
   return `${decimal1Format.format(n)} ${units[i]}`;
 }
-
-export const fetchVersion = (record: string, version: string, signal?: AbortSignal) =>
-  request<VersionDetail>(
-    `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(version)}`,
-    undefined,
-    signal,
-  );
 
 /** The value at a JSON Pointer (RFC 6901) in a document, or undefined. */
 export function pointerValue(doc: unknown, pointer: string): unknown {

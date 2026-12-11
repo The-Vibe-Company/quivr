@@ -60,15 +60,20 @@ test("a scope change drops pages and details, aborts shared reads and permits a 
   const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url.includes("private")) {
       signals.push(init.signal);
-      if (signals.length === 2) started.resolve();
+      if (signals.length === 3) started.resolve();
       await release.promise;
+      if (url.endsWith("/v0")) return Response.json({ version_id: "v0" });
     }
     return Response.json({ record: { record_id: "cached" }, version: { version_id: "v1" } });
   });
   await loadRecord("cached");
   recentExplore.set("*", { page: { items: [] }, lead: {} });
   const listing = recentExplore.startRead();
-  const pending = [loadRecord("private"), loadVersion("private", "v2")];
+  const pending = [
+    loadRecord("private"),
+    loadVersion("private", "v2"),
+    fetchVersion("private", "v0", new AbortController().signal).then((value) => rememberVersion("private", value)),
+  ];
   await started.promise;
   syncFacetScope(["a", "b"]);
   syncFacetScope(["b", "a"]);
@@ -85,6 +90,7 @@ test("a scope change drops pages and details, aborts shared reads and permits a 
   assert.equal(peekVersion("cached", "v1"), undefined);
   assert.equal(peekRecord("private"), undefined);
   assert.equal(peekVersion("private", "v2"), undefined);
+  assert.equal(peekVersion("private", "v0"), undefined);
 
   fetch.mock.mockImplementationOnce(async () => Response.json({ message: "Réessayez" }, { status: 503 }));
   await assert.rejects(loadRecord("private"), { status: 503 });
@@ -104,7 +110,7 @@ test("a remembered Version is served by peekVersion and loadVersion without a re
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("aborting a page's own Version read never aborts or poisons the shared one", async (t) => {
+test("aborting an independent Version read never aborts or poisons the shared one", async (t) => {
   t.after(clearExplorerCache);
   const responses = [];
   const signals = [];

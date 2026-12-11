@@ -1,11 +1,6 @@
-import {
-  fetchRecordDetail,
-  fetchVersion,
-  type ExplorePage,
-  type RecordDetail,
-  type VersionDetail,
-} from "./explore.ts";
+import type { ExplorePage, RecordDetail, VersionDetail } from "./explore.ts";
 import { onExplorerScopeChange } from "./facetCache.ts";
+import { request, requestSignal } from "./search.ts";
 
 class Recent<T> {
   private values = new Map<string, { value: T; expires: number }>();
@@ -66,6 +61,24 @@ onExplorerScopeChange(() => {
   recentExplore.changeScope();
   clearExplorerCache();
 });
+
+export const fetchRecordDetail = (id: string, signal?: AbortSignal) =>
+  request<RecordDetail>(`/demo/explore/records/${encodeURIComponent(id)}`, undefined, signal);
+
+// An independently cancelled Version read still belongs to the readable
+// scope in which it started, even if its caller hasn't unmounted yet.
+export async function fetchVersion(record: string, version: string, signal?: AbortSignal) {
+  const { combined, detach } = requestSignal(signal, recentExplore.signal);
+  try {
+    return await request<VersionDetail>(
+      `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(version)}`,
+      undefined,
+      combined,
+    );
+  } finally {
+    detach();
+  }
+}
 
 interface SharedRead<T> {
   promise: Promise<T>;
@@ -153,8 +166,7 @@ export function loadRecord(id: string, version?: string, signal?: AbortSignal) {
   if (cached) return Promise.resolve(cached);
   return readShared(id, pendingRecords, (read) => fetchRecordDetail(id, read), (detail) => {
     records.set(id, detail);
-    if (detail.version)
-      versions.set(versionKey(id, detail.version.version_id), detail.version);
+    if (detail.version) rememberVersion(id, detail.version);
   }, signal);
 }
 
