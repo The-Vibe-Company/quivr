@@ -1,6 +1,6 @@
 // Owner of the photos shown beside an answer (OpenBoard #44496): the harness, not the model, searches
 // them with the user's question over the turn's scope and predicates; only convincing matches of that
-// scope reach the browser, as one `data-images` part after the citations, with no field a browser must
+// scope that fit the question reach the browser, as one `data-images` part after the citations, with no field a browser must
 // not get; and nothing of them, caption included, is ever sent to the model. The image search is the
 // server's (images.mjs, owned by images.test.mjs); here it is the injected dependency, faked.
 import assert from "node:assert/strict";
@@ -18,7 +18,7 @@ const photo = (n, extra = {}) => ({
   record_id: `rec_photo_${n}`,
   version_id: `ver_photo_${n}`,
   corpus_id: "crp_a",
-  headline: `Photo ${n} ${CANARY}`,
+  headline: `Le pont à haubans, vue ${n} ${CANARY}`,
   caption: `${CANARY} ${n}`,
   source: "Agence exemple",
   created_at: "2025-03-03T10:00:00Z",
@@ -63,7 +63,7 @@ test("shows the convincing photos of the turn's scope after the citations, and n
     media_type: "image/jpeg",
     width: 1200,
     height: 800,
-    headline: `Photo 1 ${CANARY}`,
+    headline: `Le pont à haubans, vue 1 ${CANARY}`,
     caption: `${CANARY} 1`,
     source: "Agence exemple",
     created_at: "2025-03-03T10:00:00Z",
@@ -89,4 +89,18 @@ test("sends no photo part when the image search abstains, fails or finds nothing
     assert.deepEqual(parts(message, "data-images"), []);
     assert.equal(parts(message, "data-citation").length, 1, "the answer is unaffected");
   }
+});
+
+test("shows only the photos that fit the question, and none when every one is off-topic", async (t) => {
+  const market = (n) => photo(n, { headline: `Marché de rue, étal ${n}`, caption: "Des passants entre les étals.", score: 0.95 });
+  const items = [market(1), photo(2, { headline: "Courbe de l'inflation", caption: "" }), market(3)];
+  const { url } = await startAgent(t, { script, images: async () => ({ items }) });
+  const shown = async (question) => parts((await ask(url, question)).message, "data-images")[0]?.data.items.map((i) => i.record_id) ?? [];
+
+  // Only a photo whose headline or caption shares a word with the question ("inflation"), whatever the engine's score;
+  // with no such word, no part at all.
+  assert.deepEqual(await shown("Quels sont les chiffres mensuels de l'inflation en 2024 ?"), ["rec_photo_2"]);
+  assert.deepEqual(await shown("Quels sont les chiffres mensuels des prix en 2024 ?"), []);
+  // A question that asks for photos gets the engine's convincing ones.
+  assert.deepEqual(await shown("Montre-moi des photos des prix en 2024"), ["rec_photo_1", "rec_photo_2", "rec_photo_3"]);
 });
