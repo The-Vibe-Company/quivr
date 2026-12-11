@@ -199,25 +199,30 @@ func TestComposedCoreRetrieveProjectsOnlyInnerCandidates(t *testing.T) {
 // Budget observations are synchronous: no waits for a clock to expire. The
 // engine supplies the child with less time/cost and stops a violated chain.
 func TestCompositionSharesDeadlineAndCost(t *testing.T) {
+	type spend struct {
+		paidCalls int
+		cents     float64
+	}
 	for _, tc := range []struct {
 		name               string
 		outerMax, innerMax float64
 		calls              int
+		reported           spend
 		want               error
 	}{
-		{"shared remaining budget", 1, 1, 4, nil},
-		{"decimal allowance", 0.3, 1, 4, nil},
-		{"decimal allowance exceeded", 0.3, 1, 4, retrieval.ErrPluginInvalid},
-		{"legacy inner receives old fields", 1, 1, 4, nil},
-		{"inner mode override", 1, 1, 4, nil},
-		{"mode override requires new API", 1, 1, 1, retrieval.ErrPluginInvalid},
-		{"inner filter on legacy projection", 1, 1, 1, retrieval.ErrSourceFilterUnavailable},
-		{"outer cost includes inner", 0.4, 1, 2, retrieval.ErrPluginInvalid},
-		{"exhausted budget rejects paid final round", 0.5, 1, 4, retrieval.ErrPluginInvalid},
-		{"exhausted budget permits free final round", 0.5, 1, 4, nil},
-		{"free chain", 0, 0, 4, nil},
-		{"inner own budget", 1, 0.1, 2, retrieval.ErrPluginInvalid},
-		{"deadline expired during outer", 1, 1, 1, retrieval.ErrDeadline},
+		{"shared remaining budget", 1, 1, 4, spend{3, 0.6}, nil},
+		{"decimal allowance", 0.3, 1, 4, spend{2, 0.3}, nil},
+		{"decimal allowance exceeded", 0.3, 1, 4, spend{3, 0.3001}, retrieval.ErrPluginInvalid},
+		{"legacy inner receives old fields", 1, 1, 4, spend{3, 0.6}, nil},
+		{"inner mode override", 1, 1, 4, spend{3, 0.6}, nil},
+		{"mode override requires new API", 1, 1, 1, spend{}, retrieval.ErrPluginInvalid},
+		{"inner filter on legacy projection", 1, 1, 1, spend{1, 0.2}, retrieval.ErrSourceFilterUnavailable},
+		{"outer cost includes inner", 0.4, 1, 2, spend{2, 0.5}, retrieval.ErrPluginInvalid},
+		{"exhausted budget rejects paid final round", 0.5, 1, 4, spend{3, 0.6}, retrieval.ErrPluginInvalid},
+		{"exhausted budget permits free final round", 0.5, 1, 4, spend{2, 0.5}, nil},
+		{"free chain", 0, 0, 4, spend{}, nil},
+		{"inner own budget", 1, 0.1, 2, spend{2, 0.5}, retrieval.ErrPluginInvalid},
+		{"deadline expired during outer", 1, 1, 1, spend{1, 0.2}, retrieval.ErrDeadline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manifest := func(id string, cost float64) plugins.Manifest {
@@ -233,18 +238,17 @@ func TestCompositionSharesDeadlineAndCost(t *testing.T) {
 			}
 			outer.m.Requires = []plugins.Requirement{{Plugin: "core.retrieve", Version: ">=1.0.0", Profiles: []string{"default"}}}
 			outerCost, innerCost, finalCost := 0.2, 0.3, 0.1
-			paidCalls := 3
 			if tc.name == "decimal allowance" || tc.name == "decimal allowance exceeded" {
-				outerCost, innerCost, finalCost, paidCalls = 0.1, 0.2, 0, 2
+				outerCost, innerCost, finalCost = 0.1, 0.2, 0
 				if tc.name == "decimal allowance exceeded" {
-					finalCost, paidCalls = 0.0001, 3
+					finalCost = 0.0001
 				}
 			}
 			if tc.name == "exhausted budget permits free final round" {
-				finalCost, paidCalls = 0, 2
+				finalCost = 0
 			}
 			if tc.name == "free chain" {
-				outerCost, innerCost, finalCost, paidCalls = 0, 0, 0, 0
+				outerCost, innerCost, finalCost = 0, 0, 0
 			}
 			usage := func(cost float64) map[string]any {
 				calls := 0
@@ -316,8 +320,8 @@ func TestCompositionSharesDeadlineAndCost(t *testing.T) {
 			if (tc.want == nil && err != nil) || (tc.want != nil && !errors.Is(err, tc.want)) || calls != tc.calls {
 				t.Fatalf("result %+v error %v calls %d; want %v %d", out, err, calls, tc.want, tc.calls)
 			}
-			if err == nil && (out.Usage.PaidCalls != paidCalls || math.Abs(out.Usage.CostCents-(outerCost+innerCost+finalCost)) > 1e-9) {
-				t.Fatalf("aggregate %+v", out.Usage)
+			if u := out.Usage; u == nil || u.PaidCalls != tc.reported.paidCalls || math.Abs(u.CostCents-tc.reported.cents) > 1e-9 {
+				t.Fatalf("aggregate %+v, want reported spend %+v", u, tc.reported)
 			}
 		})
 	}

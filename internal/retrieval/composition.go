@@ -87,7 +87,6 @@ type searchChain struct {
 	profileBuf        [2]*profileSpend
 	paidCalls         int
 	totalCost         plugins.SearchCost
-	costCents         float64
 	enforce           bool
 	degraded          map[string]struct{}
 	vectors           corpusIDSet
@@ -163,7 +162,7 @@ func (c *searchChain) snapshotUsage() (paidCalls int, costCents float64, profile
 	for _, f := range c.profiles {
 		profiles = append(profiles, f.usage)
 	}
-	return c.paidCalls, c.costCents, profiles
+	return c.paidCalls, c.totalCost.Cents(), profiles
 }
 
 func (c *searchChain) degradations() []Degradation {
@@ -247,7 +246,6 @@ func (c *searchChain) record(frames []*profileSpend, u *plugins.SearchUsage) err
 			return fmt.Errorf("%w: %s for %s", ErrPluginInvalid, plugins.CodeOverBudget, f.usage.Profile)
 		}
 	}
-	c.costCents = c.totalCost.Cents()
 	return nil
 }
 
