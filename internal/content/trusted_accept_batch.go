@@ -2,6 +2,7 @@ package content
 
 import (
 	"context"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"golang.org/x/sync/errgroup"
@@ -25,7 +26,8 @@ type FirstRevisionBatch struct {
 }
 
 type firstRevisionStore interface {
-	AcceptFirstRevisions(context.Context, corpus.Scope, []Command) (FirstRevisionBatch, error)
+	// A nonzero wait limits lock contention in speculative transactions.
+	AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []Command, maxLockWait time.Duration) (FirstRevisionBatch, error)
 }
 
 // TrustedAcceptBatch accepts independent connector items after their normal

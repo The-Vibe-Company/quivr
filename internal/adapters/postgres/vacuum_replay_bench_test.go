@@ -78,7 +78,7 @@ func BenchmarkVacuumReplay(b *testing.B) {
 			}
 		}
 		before := time.Now()
-		batch, err := (postgres.SubmissionStore{Pool: pool}).AcceptFirstRevisions(write, scope, commands)
+		batch, err := (postgres.SubmissionStore{Pool: pool}).AcceptFirstRevisions(write, scope, commands, 0)
 		if wave >= warmupWaves {
 			durations = append(durations, time.Since(before))
 		}

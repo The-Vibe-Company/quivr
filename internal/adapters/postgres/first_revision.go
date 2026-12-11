@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -50,7 +52,7 @@ func makeFirstRevision(org string, c content.Command, canonical []byte, requestD
 // AcceptFirstRevisions tries one transaction for independent first revisions.
 // On a clean miss the speculative transaction is rolled back. Only the entries
 // which got as far as a receipt are candidates for a smaller batch.
-func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []content.Command) (content.FirstRevisionBatch, error) {
+func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []content.Command, maxLockWait time.Duration) (content.FirstRevisionBatch, error) {
 	if len(commands) < 2 || len(commands) > content.MaxTrustedAcceptBatch {
 		return content.FirstRevisionBatch{}, nil
 	}
@@ -81,10 +83,19 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 		revisions = append(revisions, makeFirstRevision(org, c, canonical, sha256.Sum256(canonical), recordID, receiptID, slot, digest, s.RetainImportAuditDetail))
 		receipts = append(receipts, pendingReceipt(receiptID, recordID, c.Source, true))
 	}
+	var options pgx.TxOptions
+	if maxLockWait > 0 {
+		// Cold pgx connections can take table locks while parsing a batch,
+		// before any queued statement runs. Set the limit in BEGIN itself.
+		// Leave stricter session settings intact and restore them on exit.
+		options.BeginQuery = fmt.Sprintf(`BEGIN; SELECT set_config('lock_timeout','%[1]dms',true)
+ WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1 ms' AND interval '%[1]d ms'`,
+			max(int64(1), maxLockWait.Milliseconds()))
+	}
 	var created bool
 	var inserted []string
 	err := retryJournalWriteWithLimit(ctx, "AcceptFirstRevisions", acceptJournalRetryMaxAttempts, func(ctx context.Context) error {
-		tx, err := s.Pool.Begin(ctx)
+		tx, err := s.Pool.BeginTx(ctx, options)
 		if err != nil {
 			return err
 		}

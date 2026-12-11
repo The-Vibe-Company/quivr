@@ -38,9 +38,14 @@ func (p *acquisitionTrace) record(sqls []string) {
 	p.work.Exchanges++
 	p.work.Statements += len(sqls)
 	for _, sql := range sqls {
-		switch strings.ToLower(strings.TrimSpace(sql)) {
+		first, rest, _ := strings.Cut(sql, ";")
+		switch strings.ToLower(strings.TrimSpace(first)) {
 		case "begin":
 			p.work.Begins++
+			// A public group sets its lock budget in the BEGIN exchange.
+			if strings.TrimSpace(rest) != "" {
+				p.work.Statements++
+			}
 		case "commit":
 			p.work.Commits++
 		case "rollback":

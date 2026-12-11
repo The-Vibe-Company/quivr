@@ -20,7 +20,7 @@ type batchSubmissionStore struct {
 	accept         func(context.Context, content.Command) (content.Receipt, error)
 }
 
-func (s batchSubmissionStore) AcceptFirstRevisions(ctx context.Context, _ corpus.Scope, commands []content.Command) (content.FirstRevisionBatch, error) {
+func (s batchSubmissionStore) AcceptFirstRevisions(ctx context.Context, _ corpus.Scope, commands []content.Command, _ time.Duration) (content.FirstRevisionBatch, error) {
 	return s.firstRevisions(ctx, commands)
 }
 
@@ -139,7 +139,8 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 }
 
 // A blocked entry must not get a fresh deadline when speculative
-// publication rolls back. Its neighbours still own their full budgets.
+// publication rolls back. An uncontended transaction can spend most of
+// the same budget, and one blocked entry must not starve its neighbours.
 func TestPublicBatchFallbackKeepsEntryDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -147,6 +148,7 @@ func TestPublicBatchFallbackKeepsEntryDeadline(t *testing.T) {
 		candidates []bool
 		blocked    int
 	}{
+		{name: "a slow uncontended write fits within the entry budget", blocked: -1},
 		{name: "transaction timeout"},
 		{name: "middle entry blocks an otherwise healthy transaction", blocked: 1},
 		{name: "rollback to single entries", miss: true},
@@ -156,11 +158,19 @@ func TestPublicBatchFallbackKeepsEntryDeadline(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				blockedUntil := time.Now().Add(6 * time.Second)
 				write := func(ctx context.Context, c content.Command) (content.Receipt, error) {
-					if c.Source.RecordKey == "a" && time.Until(blockedUntil) > 0 {
-						select {
-						case <-ctx.Done():
-							return content.Receipt{}, ctx.Err()
-						case <-time.After(time.Until(blockedUntil)):
+					if c.Source.RecordKey == "a" {
+						delay := time.Until(blockedUntil)
+						if tc.blocked < 0 {
+							// Three seconds of work fit in a single transaction.
+							// Restarting halfway through loses the entry.
+							delay = 3 * time.Second
+						}
+						if delay > 0 {
+							select {
+							case <-ctx.Done():
+								return content.Receipt{}, ctx.Err()
+							case <-time.After(delay):
+							}
 						}
 					}
 					return content.Receipt{ID: c.Key}, nil
@@ -189,7 +199,9 @@ func TestPublicBatchFallbackKeepsEntryDeadline(t *testing.T) {
 				service := content.Service{Submissions: store}
 				if err := service.Batch(scope(), func(submit content.Submitter) error {
 					commands := []content.Command{command("a1", "a"), command("b1", "b"), command("c1", "c"), command("a2", "a")}
-					commands[0], commands[tc.blocked] = commands[tc.blocked], commands[0]
+					if tc.blocked > 0 {
+						commands[0], commands[tc.blocked] = commands[tc.blocked], commands[0]
+					}
 					got := submit.AcceptBatch(t.Context(), commands)
 					if len(got) != len(commands) {
 						t.Fatalf("got %d results for %d commands", len(got), len(commands))

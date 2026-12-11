@@ -8,7 +8,11 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
-const batchEntryTimeout = 5 * time.Second
+const (
+	batchEntryTimeout    = 5 * time.Second
+	batchFallbackReserve = time.Second
+	batchLockWait        = 250 * time.Millisecond
+)
 
 // Submitter is a command path bound to the authenticated request's scope.
 // It keeps a batch's authorization outside the per-entry acceptance loop.
@@ -143,12 +147,12 @@ func (b *preparedBatch) acceptRun(ctx context.Context, start, end int) {
 	}
 }
 
-// A timed-out transaction cannot tell us which command was blocked. Reserve
-// at least half the shortest remaining budget for individual writes. Charge
-// the actual time to every participant, including on a smaller second attempt.
+// End an individual lock wait early. A slow transaction can still finish
+// under the shared deadline, leaving time to recover individual commands.
+// Charge every participant once per attempt, including smaller retries.
 func (b *preparedBatch) attempt(ctx context.Context, start, end int) (FirstRevisionBatch, error) {
 	if b.trusted {
-		return b.store.AcceptFirstRevisions(ctx, b.scope, b.commands[start:end])
+		return b.store.AcceptFirstRevisions(ctx, b.scope, b.commands[start:end], 0)
 	}
 	limit := b.entries[start].remaining
 	for _, entry := range b.entries[start+1 : end] {
@@ -158,9 +162,10 @@ func (b *preparedBatch) attempt(ctx context.Context, start, end int) (FirstRevis
 		return FirstRevisionBatch{}, nil
 	}
 	started := time.Now()
-	work, cancel := context.WithDeadline(ctx, started.Add(limit/2))
+	reserve := min(batchFallbackReserve, limit/2)
+	work, cancel := context.WithDeadline(ctx, started.Add(limit-reserve))
 	defer cancel()
-	attempt, err := b.store.AcceptFirstRevisions(work, b.scope, b.commands[start:end])
+	attempt, err := b.store.AcceptFirstRevisions(work, b.scope, b.commands[start:end], batchLockWait)
 	spent := time.Since(started)
 	for i := start; i < end; i++ {
 		b.entries[i].remaining -= spent
