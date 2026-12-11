@@ -20,6 +20,10 @@ import { codePointLength } from "./codepoints.ts";
 import type { AgentConfig } from "./config.ts";
 import { ABSTENTION_TEXT, FILTERED_TEXT, type AgentUsage } from "./contract.ts";
 import { AnswerGate } from "./gate.ts";
+import { ViewBuilder } from "./view.ts";
+import { catalogPrompt, specHandles } from "../src/lib/viewCatalog.ts";
+import { createJsonRenderTransform, SPEC_DATA_PART_TYPE } from "@json-render/core";
+import type { ImageData } from "./contract.ts";
 import { searchTurnImages, type ImageSearch } from "./images.ts";
 import { citationOf, frameEvidence, type Evidence } from "./ledger.ts";
 import { connectMcp, type McpGateway } from "./mcp.ts";
@@ -153,6 +157,7 @@ export function allowlist(): TransformStream<Chunk, Chunk> {
         case "data-citation":
         case "data-caveat":
         case "data-images":
+        case "data-spec":
           controller.enqueue({ type: chunk.type, id: chunk.id, data: chunk.data } as Chunk);
           return;
         default:
@@ -174,6 +179,17 @@ function failureFields(error: unknown): Pick<TurnLog, "error_code" | "error_para
   if (refusal) return { error_code: "content_filter", ...(refusal.markers.length ? { error_markers: refusal.markers } : {}) };
   const [code, param] = [codeCategory(error), paramCategory(error)];
   return { ...(code ? { error_code: code } : {}), ...(param ? { error_param: param } : {}) };
+}
+
+/** The counts a view may chart, as the answer step reads them: one line per field, its values oldest or most frequent first. */
+export function countLines(counts: ReadonlyMap<string, ReadonlyMap<string, number>>): string[] {
+  return [...counts]
+    .map(([field, values]) => {
+      const kept = [...values].filter(([, n]) => Number.isFinite(n));
+      const ordered = kept.sort((a, b) => (field === "published_at" ? a[0].localeCompare(b[0]) : b[1] - a[1]));
+      return kept.length ? `${field} : ${ordered.slice(0, 30).map(([value, n]) => `${value} (${n})`).join(", ")}` : "";
+    })
+    .filter(Boolean);
 }
 
 export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSignal): ReadableStream<Chunk> {
@@ -250,7 +266,8 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         const question = request.history.at(-1)?.text ?? "";
         // The photos beside the answer: searched by the harness with the question as the user wrote it, over the same
         // corpora and predicates, while the model researches. Nothing of them is ever given to the model.
-        const photos = searchTurnImages(deps.images, { question, corpora: scope, predicates: request.predicates }, signal);
+        let found: ImageData[] = [];
+        const photos = searchTurnImages(deps.images, { question, corpora: scope, predicates: request.predicates }, signal).then((images) => (found = images));
 
         // 1. Research.
         const tools = buildTools(turn);
@@ -342,9 +359,9 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         // the text that first carries its marker, while the answer streams, and never before it.
         const announced = new Set<number>();
         const sources = new Set<string>();
-        const announce = (): void => {
+        const announce = (backing: ReadonlySet<number> = new Set()): void => {
           for (const e of offered) {
-            if (announced.has(e.handle) || !gate.cited.has(e.handle)) continue;
+            if (announced.has(e.handle) || !(gate.cited.has(e.handle) || backing.has(e.handle))) continue;
             announced.add(e.handle);
             write({ type: "data-citation", id: `c${e.handle}`, data: citationOf(e) });
             const sourceId = `${e.record_id}@${e.version_id}`;
@@ -364,6 +381,14 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           write({ type: "text-delta", id: textId, delta: text });
           announce();
         };
+        // The visual view the model may compose from the catalog, verified leaf by leaf against this turn's evidence.
+        const view =
+          config.views && offered.length
+            ? new ViewBuilder(
+                () => ({ quotes: new Map(offered.map((e) => [e.handle, e.quote])), counts: turn.facetCounts, images: found }),
+                (data) => write({ type: "data-spec", data } as Chunk),
+              )
+            : undefined;
         // However the turn ends, the text closes with every citation of what was published.
         let published: Evidence[] | undefined;
         const publish = (): Evidence[] => {
@@ -373,7 +398,10 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             textOpen = false;
           }
           announce();
-          published = offered.filter((e) => gate.cited.has(e.handle));
+          // The view stands only beside an answer with a cited claim; the passages it rests on are published with it.
+          const backing = new Set(view ? specHandles(view.publish(gate.anyCited)) : []);
+          announce(backing);
+          published = offered.filter((e) => gate.cited.has(e.handle) || backing.has(e.handle));
           deps.seed?.(published.map((e) => ({ record_id: e.record_id, corpus_id: e.corpus_id })));
           return published;
         };
@@ -389,10 +417,18 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           where = { error_stage: "synthesis" };
           const result = streamText({
             model,
-            system: synthesisSystem({ nonce, today }),
+            system: synthesisSystem({ nonce, today, catalog: view ? catalogPrompt() : undefined }),
             messages: [
               ...conversation.slice(0, -1),
-              { role: "user", content: synthesisPrompt({ question, evidence: offered.map((e) => frameEvidence(e, nonce)).join("\n\n"), notes }) },
+              {
+                role: "user",
+                content: synthesisPrompt({
+                  question,
+                  evidence: offered.map((e) => frameEvidence(e, nonce)).join("\n\n"),
+                  notes,
+                  counts: view ? countLines(turn.facetCounts) : [],
+                }),
+              },
             ],
             providerOptions,
             ...settings,
@@ -401,10 +437,14 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
               synthesisFailure ??= error;
             },
           });
-          const ui = result.toUIMessageStream<never>({ sendStart: false, sendFinish: false, sendReasoning: false, sendSources: false, onError: () => FAILURE_TEXT });
+          const answer = result.toUIMessageStream<never>({ sendStart: false, sendFinish: false, sendReasoning: false, sendSources: false, onError: () => FAILURE_TEXT });
+          // With a view, json-render's AI SDK transform splits the answer: prose goes to the gate, the ```spec
+          // patches to the view's verifier, and neither reaches the browser as the model wrote it.
+          const ui = view ? answer.pipeThrough(createJsonRenderTransform() as unknown as TransformStream<Chunk, Chunk>) : answer;
           try {
             for await (const raw of ui as unknown as AsyncIterable<Chunk>) {
               if (raw.type === "text-delta") emit(gate.push(raw.delta));
+              else if ((raw.type as string) === SPEC_DATA_PART_TYPE) view?.push((raw as unknown as { data: { patch?: unknown } }).data.patch);
               else if (raw.type === "error") throw synthesisFailure ?? new Error("synthesis failed");
             }
             emit(gate.flush());
@@ -436,6 +476,8 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         const images = await photos;
         signal.throwIfAborted();
         if (images.length) write({ type: "data-images", id: "images", data: { items: images } });
+        // Photos found after the view was published fill a gallery it asked for.
+        view?.publish(gate.anyCited);
         if (!verified.length) turn.caveat("abstention");
         if (turn.budgetExhausted) turn.caveat("budget_exhausted");
         turn.finishPhase();

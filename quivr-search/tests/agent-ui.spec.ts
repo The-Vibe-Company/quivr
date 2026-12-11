@@ -657,6 +657,111 @@ for (const size of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) 
   });
 }
 
+// One verified view component per case (src/lib/viewCatalog.ts), as the harness sends it: json-render SpecStream patches, after the answer's text.
+const PHOTO = { record_id: "rec_photo", version_id: "ver_photo", corpus_id: "wires", part_key: "image", media_type: "image/png", width: 1600, height: 1200, headline: "Harbor at dawn", caption: "Fishing boats moored beside the northern pier." };
+/** A verified spec as the harness streams it: one `data-spec` JSON Patch per part, root first. */
+const specParts = ({ type, ...props }: { type: string } & Record<string, unknown>) =>
+  [
+    { op: "add", path: "/root", value: "view" },
+    { op: "add", path: "/elements/view", value: { type: "View", props: { title: "Vue" }, children: ["b1"] } },
+    { op: "add", path: "/elements/b1", value: { type, props, children: [] } },
+  ].map((patch) => ({ type: "data-spec", data: { type: "patch", patch } }));
+const VIEW_CASES: Array<{ name: string; block: { type: string } & Record<string, unknown>; check: (view: Locator, page: Page) => Promise<void> }> = [
+  {
+    name: "a timeline, with its dates and pills",
+    block: { type: "Timeline", title: "Les orages", events: [{ date: "2026-05-01", title: "La grêle frappe les vergers", text: "Des grêlons.", handles: [1] }, { date: "2026-05-02", title: "Le match est reporté", handles: [2] }] },
+    check: async (view, page) => {
+      await expect(view.locator(".agent-timeline-item")).toHaveCount(2);
+      await expect(view.locator("time").first()).toHaveAttribute("datetime", "2026-05-01");
+      await view.getByRole("button", { name: /^Source 2 :/ }).click();
+      await expect(page.getByRole("dialog", { name: "Source 2" })).toBeVisible();
+    },
+  },
+  {
+    name: "a chart from counts, with a tooltip per bar and its data table",
+    block: {
+      type: "Chart",
+      title: "Articles par mois",
+      mark: "bar",
+      facet: "published_at",
+      vegaLite: {
+        mark: { type: "bar" },
+        data: { values: [{ value: "2026-04", count: 3 }, { value: "2026-05", count: 7 }] },
+        encoding: { x: { field: "value", type: "ordinal", title: "Mois" }, y: { field: "count", type: "quantitative", title: "Documents" } },
+      },
+    },
+    check: async (view) => {
+      await expect(view.locator("rect[data-tip]")).toHaveCount(2);
+      await expect(view.locator("rect[data-tip]").last()).toHaveAttribute("data-tip", "2026-05 : 7");
+      await view.getByText("Voir les données").click();
+      await expect(view.getByRole("row", { name: /2026-05/ })).toContainText("7");
+    },
+  },
+  {
+    name: "a comparison table, with pills in its cells",
+    block: { type: "Table", title: "Deux événements", columns: ["Événement", "Conséquence"], rows: [{ cells: [{ text: "Grêle", handles: [] }, { text: "Vergers touchés", handles: [1] }] }, { cells: [{ text: "Orage", handles: [] }, { text: "Match reporté", handles: [2] }] }] },
+    check: async (view) => {
+      await expect(view.getByRole("columnheader")).toHaveText(["Événement", "Conséquence"]);
+      await expect(view.getByRole("row", { name: /Orage/ }).getByRole("button", { name: /^Source 2 :/ })).toBeVisible();
+    },
+  },
+  {
+    name: "key figures, counted or cited",
+    block: { type: "Stats", items: [{ label: "Articles en mai", value: "1234", facet: { field: "published_at", value: "2026-05" } }, { label: "Grêlons", value: "3 cm", handles: [1] }] },
+    check: async (view) => {
+      await expect(view.locator(".agent-stat-value")).toHaveText(["1 234", "3 cm"]);
+      await expect(view.locator(".agent-stat").first()).toContainText("comptage du moteur");
+      await expect(view.locator(".agent-stat").last().getByRole("button", { name: /^Source 1 :/ })).toBeVisible();
+    },
+  },
+  {
+    name: "a key quotation",
+    block: { type: "Quote", text: STORM_QUOTE, handle: 1, attribution: "Dépêches exemple" },
+    check: async (view) => {
+      await expect(view.locator("blockquote")).toHaveText(`« ${STORM_QUOTE} »`);
+      await expect(view.getByRole("button", { name: /^Source 1 :/ })).toBeVisible();
+    },
+  },
+  {
+    name: "a callout",
+    block: { type: "Callout", tone: "warning", text: "Une seule source pour les dégâts.", handles: [1] },
+    check: async (view) => {
+      await expect(view.getByRole("note")).toHaveAttribute("data-tone", "warning");
+      await expect(view.getByRole("note")).toContainText("Une seule source pour les dégâts.");
+    },
+  },
+  {
+    name: "a side-by-side comparison",
+    block: { type: "Comparison", title: "Avant, après", items: [{ name: "Avant", points: [{ text: "Vergers intacts", handles: [1] }] }, { name: "Après", points: [{ text: "Match reporté", handles: [2] }] }] },
+    check: async (view) => {
+      await expect(view.getByRole("region", { name: "Avant", exact: true })).toContainText("Vergers intacts");
+      await expect(view.getByRole("region", { name: "Après", exact: true }).getByRole("button", { name: /^Source 2 :/ })).toBeVisible();
+    },
+  },
+  {
+    name: "a photo gallery that opens the image viewer, in place of the Images row",
+    block: { type: "Gallery", title: "Photos", images: [PHOTO] },
+    check: async (view, page) => {
+      await expect(page.getByRole("region", { name: "Images" })).toHaveCount(0);
+      await view.getByRole("button").click();
+      await expect(page.locator("dialog.img-lightbox").getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
+    },
+  },
+];
+for (const { name, block, check } of VIEW_CASES) {
+  test(`draws a verified view: ${name}`, async ({ page }) => {
+    await serve(page);
+    await page.route("**/demo/agent/stream", (route) => {
+      const extra = [...specParts(block), { type: "data-images", id: "images", data: { items: [PHOTO] } }];
+      const closing = CLOSING.flatMap((chunk) => (chunk.type === "text-end" ? [chunk, ...extra] : [chunk]));
+      return route.fulfill({ status: 200, headers: SSE_HEADERS, body: sse([...OPENING(MODELS[0]), ...closing]) });
+    });
+    await page.goto("/?view=agent");
+    await ask(page, "Que s’est-il passé dans la vallée ?");
+    await check(answer(page).getByRole("region", { name: "Vue" }), page);
+  });
+}
+
 test("names the corpora it may not read, and refuses in the server's words", async ({ page }) => {
   await serve(page);
   await page.route("**/demo/agent/stream", (route) =>

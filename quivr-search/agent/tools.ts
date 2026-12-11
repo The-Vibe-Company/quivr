@@ -589,6 +589,14 @@ export function buildTools(turn: Turn): ToolSet {
           }
         }
       }
+      // What a chart may plot: exactly what was counted, under the field name the model reads. A value counted again over
+      // another scope is ambiguous, and no longer plottable.
+      for (const [name, values] of counted) {
+        const key = name.replace(/^metadata\./u, "");
+        const known = turn.facetCounts.get(key) ?? new Map<string, number>();
+        turn.facetCounts.set(key, known);
+        for (const [value, count] of values) known.set(value, known.has(value) && known.get(value) !== count ? Number.NaN : count);
+      }
       const lines = [...counted].map(([name, values]) => {
         // Dates read oldest first; any other field, most frequent first.
         const ordered = [...values].sort((a, b) => (name.endsWith("published_at") ? a[0].localeCompare(b[0]) : b[1] - a[1]));

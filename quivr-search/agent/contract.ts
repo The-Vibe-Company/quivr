@@ -275,19 +275,29 @@ export interface ImagesData {
 }
 export const MAX_TURN_IMAGES = 8;
 
+/**
+ * `data-spec`: the answer's visual view as json-render SpecStream, one RFC 6902 JSON Patch per part (no id: parts
+ * accumulate), as `@json-render/react`'s `useJsonRenderMessage` reads them. The patches are the harness's, never the
+ * model's: they take the browser from one verified spec to the next (catalog and rules in src/lib/viewCatalog.ts), and
+ * empty the spec to withdraw a view when the answer has no cited claim.
+ */
+export type { SpecPatchData } from "../src/lib/viewCatalog.ts";
+import type { SpecPatchData } from "../src/lib/viewCatalog.ts";
+
 export interface ResearchDataParts {
   phase: PhaseData;
   step: StepData;
   citation: CitationData;
   caveat: CaveatData;
   images: ImagesData;
+  spec: SpecPatchData;
   [key: string]: unknown;
 }
 
 /**
  * The message `useChat<ResearchUIMessage>()` holds. Parts a browser sees:
- * `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat`, `data-images` and
- * `source-document` (one per cited Record version, `sourceId` =
+ * `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat`, `data-images`,
+ * `data-spec` and `source-document` (one per cited Record version, `sourceId` =
  * `<record_id>@<version_id>`; `data-citation` is authoritative). Nothing else:
  * the server writes no `start-step`/`finish-step`, so no `step-start` part either.
  */

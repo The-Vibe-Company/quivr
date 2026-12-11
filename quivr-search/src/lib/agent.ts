@@ -7,6 +7,7 @@
 import type { UIMessage } from "ai";
 import type { MetadataFilter } from "./explore";
 import type { ImageItem } from "./images";
+import type { SpecPatchData } from "./viewCatalog";
 
 /** "Rapide" or "Approfondi": how much the agent may search before it answers. */
 export type AgentMode = "fast" | "deep";
@@ -168,7 +169,7 @@ export interface AgentMetadata {
 
 export type ResearchUIMessage = UIMessage<
   AgentMetadata,
-  { phase: PhaseData; step: StepData; citation: CitationData; caveat: CaveatData; images: { items: ImageData[] } },
+  { phase: PhaseData; step: StepData; citation: CitationData; caveat: CaveatData; images: { items: ImageData[] }; spec: SpecPatchData },
   Record<string, never>
 >;
 

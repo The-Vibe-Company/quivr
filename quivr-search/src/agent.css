@@ -1265,3 +1265,282 @@
   color: var(--muted);
   font-size: var(--text-sm);
 }
+
+/* Visual blocks beside the answer: timeline, chart, comparison table. Series
+   colours are the categorical slots validated in usage.css (dataviz six
+   checks), in the same fixed order, on each surface. */
+.agent-blocks {
+  --series-1: #5b3fd6;
+  --series-2: #1baf7a;
+  --series-3: #eb6834;
+  --series-4: #2a78d6;
+  --series-other: #c3c4cf;
+  display: grid;
+  gap: var(--space-3);
+  margin: var(--space-3) 0;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .agent-blocks {
+    --series-1: #9085e9;
+    --series-2: #199e70;
+    --series-3: #d95926;
+    --series-4: #3987e5;
+    --series-other: #4a4b5a;
+  }
+}
+:root[data-theme="dark"] .agent-blocks {
+  --series-1: #9085e9;
+  --series-2: #199e70;
+  --series-3: #d95926;
+  --series-4: #3987e5;
+  --series-other: #4a4b5a;
+}
+.agent-block {
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--agent-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.agent-block-title,
+.agent-block h4 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.agent-block-unit,
+.agent-block-note {
+  color: var(--muted);
+  font-weight: 450;
+}
+.agent-block-note {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-xs);
+}
+.agent-block-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  vertical-align: baseline;
+}
+.agent-timeline {
+  display: grid;
+  margin: 0;
+  /* Room for the markers, which sit across each event's line. */
+  padding: 2px 0 0 6px;
+}
+.agent-timeline-item {
+  position: relative;
+  display: grid;
+  grid-template-columns: 7.5em minmax(0, 1fr);
+  column-gap: var(--space-3);
+  padding: 0 0 var(--space-3) 14px;
+  border-left: 2px solid var(--agent-hairline);
+}
+.agent-timeline-item:last-child {
+  padding-bottom: 0;
+  border-left-color: transparent;
+}
+.agent-timeline-item::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 4px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+.agent-timeline-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.agent-timeline-time {
+  grid-row: span 2;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+}
+.agent-timeline-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.agent-timeline-text {
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.agent-table-scroll {
+  overflow-x: auto;
+}
+.agent-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+.agent-table :is(th, td) {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--agent-hairline);
+  text-align: left;
+  vertical-align: top;
+}
+.agent-table thead th {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.agent-table tbody th {
+  font-weight: 600;
+}
+.agent-chart-plot {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 240px;
+  overflow: visible;
+}
+.agent-chart-plot[data-kind="pie"] {
+  max-width: 200px;
+}
+.agent-chart-plot text {
+  fill: var(--muted);
+  font-size: 11px;
+}
+.agent-chart-grid line {
+  stroke: var(--agent-hairline);
+  stroke-width: 1;
+}
+.agent-chart-line {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+.agent-chart-plot circle,
+.agent-chart-slice {
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+.agent-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px var(--space-3);
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-xs);
+}
+.agent-chart-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.agent-chart-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.agent-block-data {
+  margin-top: var(--space-2);
+  font-size: var(--text-xs);
+}
+.agent-block-data summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.agent-blocks-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.agent-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.agent-stat {
+  display: grid;
+  gap: 2px;
+}
+.agent-stat-value {
+  font-size: var(--text-xl);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.agent-stat-label,
+.agent-stat-source {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.agent-quote {
+  margin: 0;
+}
+.agent-quote blockquote {
+  margin: 0;
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--accent);
+  font-size: var(--text-md);
+  font-style: italic;
+}
+.agent-quote figcaption {
+  margin-top: var(--space-1);
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.agent-callout {
+  font-size: var(--text-sm);
+  border-left: 3px solid var(--accent);
+}
+.agent-callout[data-tone="warning"] {
+  border-left-color: var(--series-3);
+}
+.agent-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-3);
+}
+.agent-comparison-item h5 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+}
+.agent-comparison-item ul {
+  margin: 0;
+  padding-left: 1.1em;
+  font-size: var(--text-sm);
+}
+.agent-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.agent-gallery-item {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  cursor: zoom-in;
+  background: var(--tint);
+}
+.agent-gallery-item img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+}
+.agent-chart-area {
+  opacity: 0.18;
+}
+
+/* A gallery in the answer's view already shows the turn's photos. */
+.agent-turn:has([data-kind="gallery"]) .agent-images {
+  display: none;
+}
