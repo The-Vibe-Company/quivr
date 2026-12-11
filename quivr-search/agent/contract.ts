@@ -302,7 +302,7 @@ export interface ImageData {
 
 /**
  * `data-images`, id = `images`, written once after the citations and only when at least one
- * photo of the turn's scope matched convincingly (at most {@link MAX_TURN_IMAGES}). Absent, there is no photo to show.
+ * photo of the turn's scope matched convincingly and fits the question (at most {@link MAX_TURN_IMAGES}). Absent, there is no photo to show.
  */
 export interface ImagesData {
   items: ImageData[];

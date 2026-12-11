@@ -21,15 +21,43 @@ const date = (v: unknown): string | undefined => {
   return s && !Number.isNaN(Date.parse(s)) ? s : undefined;
 };
 
+// Whether a photo fits the question. The engine ranks photos for any query, so its best hit for a
+// question about figures can be any photo; its score is no floor either, since its scale depends on
+// the retrieval mode. A photo is kept when its public headline or caption shares a meaningful word
+// with the question, or when the question asks for photos. A word is meaningful when it has at least
+// four letters, is not a digit run and is not a common French or English function word; words are
+// compared without case or accents, a final s or x, and past their sixth letter.
+const STOPWORDS = new Set(
+  (
+    "alors aussi autre autres avant avec avoir cela celle celui cette chez comme comment dans depuis donc dont elle elles " +
+    "encore entre faire fait leur leurs mais meme moins montre montrez nous notre peut plus pour pourquoi quand " +
+    "quel quelle quelles quels quoi sans selon sont sous suis tous tout toute toutes tres vous votre " +
+    "about after also been before does from have here into more most show tell than that their them then there these " +
+    "they this were what when where which while will with would your"
+  ).split(" "),
+);
+/** Stems of the words that ask for photos: photo(s), photographie(s), image(s), picture(s), illustration(s), cliché(s), visuel(s). */
+const PHOTO_WORDS = ["photo", "photog", "image", "pictur", "illust", "cliche", "visuel"];
+function terms(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const word of text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+    if (word.length < 4 || /^\p{N}+$/u.test(word) || STOPWORDS.has(word)) continue;
+    out.add(word.replace(/[sx]$/u, "").slice(0, 6));
+  }
+  return out;
+}
+
 /**
  * The photos of a search answer that may be shown: in the turn's scope, an image Part named,
- * a convincing match (a search that abstained, or a hit it only guessed, is left out), one per
- * Record, at most {@link MAX_TURN_IMAGES}. Only the listed fields are kept: no storage URL, score
- * or engine explanation reaches the browser.
+ * a convincing match (a search that abstained, or a hit it only guessed, is left out) that fits
+ * the question (see {@link terms}), one per Record, at most {@link MAX_TURN_IMAGES}. Only the listed
+ * fields are kept: no storage URL, score or engine explanation reaches the browser.
  */
-export function turnImages(answer: unknown, scope: readonly string[]): ImageData[] {
+export function turnImages(answer: unknown, scope: readonly string[], question: string): ImageData[] {
   const result = asObject(answer);
   if (!result || result.low_confidence === true) return [];
+  const wanted = terms(question);
+  const asked = PHOTO_WORDS.some((w) => wanted.has(w));
   const out: ImageData[] = [];
   const seen = new Set<string>();
   for (const raw of asArray(result.items)) {
@@ -40,6 +68,8 @@ export function turnImages(answer: unknown, scope: readonly string[]): ImageData
     if (!record_id || !version_id || !corpus_id || !part_key || !scope.includes(corpus_id) || seen.has(record_id)) continue;
     const mediaType = asString(media.media_type);
     if (mediaType && !mediaType.startsWith("image/")) continue;
+    const [headline, caption] = [asString(item.headline) ?? "", asString(item.caption) ?? ""];
+    if (!asked && ![...terms(`${headline} ${caption}`)].some((t) => wanted.has(t))) continue;
     seen.add(record_id);
     const [width, height, source, created_at] = [dim(media.width), dim(media.height), asString(item.source), date(item.created_at)];
     out.push({
@@ -50,8 +80,8 @@ export function turnImages(answer: unknown, scope: readonly string[]): ImageData
       ...(mediaType ? { media_type: mediaType } : {}),
       ...(width ? { width } : {}),
       ...(height ? { height } : {}),
-      headline: asString(item.headline) ?? "",
-      caption: asString(item.caption) ?? "",
+      headline,
+      caption,
       ...(source ? { source } : {}),
       ...(created_at ? { created_at } : {}),
     });
@@ -73,6 +103,6 @@ export function searchTurnImages(
   if (!search || !query || !request.corpora.length) return Promise.resolve([]);
   const bounded = AbortSignal.any([signal, AbortSignal.timeout(IMAGE_SEARCH_TIMEOUT_MS)]);
   return search({ query, corpora: request.corpora, predicates: request.predicates, limit: MAX_TURN_IMAGES * 2 }, bounded)
-    .then((answer) => turnImages(answer, request.corpora))
+    .then((answer) => turnImages(answer, request.corpora, query))
     .catch(() => []);
 }
