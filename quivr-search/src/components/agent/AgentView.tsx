@@ -139,7 +139,7 @@ export function AgentView({
   }, []);
   // New content follows the reader down unless they scrolled up to read.
   const [thread, setThread] = useState<HTMLDivElement | null>(null);
-  const follow = useFollowBottom(thread);
+  const follow = useFollowBottom(thread, busy);
   const retry = useCallback(() => {
     if (unsupportedScope(latest.current.scope)) return;
     follow();

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 
-// Keys that scroll the page up when no field has the focus.
-const UP_KEYS = new Set(["ArrowUp", "PageUp", "Home"]);
+// How far from the end still counts as being at it (fractional zoom pixels).
+const AT_END = 4;
 
 // The element that actually scrolls `el`: the page on phones, the agent board
 // on desktops, where the app shell itself never scrolls.
@@ -12,76 +12,68 @@ export function scrollParent(el: Element): Element {
   return document.scrollingElement || document.documentElement;
 }
 
-// Keeps growing content in view while the reader stays at its end. A move up
-// by the reader (wheel, keys, touch, scrollbar) lets them read in peace until
-// they come back to the end or ask again (`follow`). Moves the browser makes
-// on its own, such as scroll anchoring when a row is replaced, do not count.
-export function useFollowBottom(content: HTMLElement | null) {
+// Keeps an answer in view while it arrives (`active`) and the reader stays at
+// the end. Any move up while the content did not shrink is the reader's, by
+// whatever means (wheel, touch, keys, scrollbar, find in page): following
+// stops until they come back to the end or ask again (`follow`). A move up
+// the browser makes because content above shrank does not count.
+export function useFollowBottom(content: HTMLElement | null, active: boolean) {
   const pinned = useRef(true);
+  const following = useRef(active);
+  const jump = useRef<() => void>(() => {});
   const follow = useCallback(() => {
     pinned.current = true;
   }, []);
 
   useEffect(() => {
     if (!content) return;
-    let last = scrollParent(content).scrollTop;
-    let holding = false;
-    // Input inside the conversation's scroller, not in a dialog over it.
-    const ours = (target: EventTarget | null) => {
-      if (!(target instanceof Node)) return false;
-      if (target instanceof Element && target.closest("dialog")) return false;
-      const scroller = scrollParent(content);
-      return scroller === document.scrollingElement || scroller.contains(target);
-    };
+    let scroller = scrollParent(content);
+    let top = scroller.scrollTop;
+    let height = scroller.scrollHeight;
     const toBottom = () => {
       if (!pinned.current) return;
-      const scroller = scrollParent(content);
       scroller.scrollTop = scroller.scrollHeight;
-      last = scroller.scrollTop;
+      top = scroller.scrollTop;
+      height = scroller.scrollHeight;
     };
-    const onWheel = (event: WheelEvent) => {
-      if (event.deltaY < 0 && ours(event.target)) pinned.current = false;
-    };
-    const onKey = (event: KeyboardEvent) => {
-      const field = event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]");
-      if (UP_KEYS.has(event.key) && !field && ours(event.target)) pinned.current = false;
-    };
-    const onHold = (event: Event) => {
-      holding = event.type === "pointerdown" || event.type === "touchstart" ? ours(event.target) : false;
-    };
+    jump.current = toBottom;
     // Scroll events do not bubble; capture sees the board's and the page's.
     const onScroll = (event: Event) => {
-      const scroller = scrollParent(content);
       const target = event.target === document ? document.scrollingElement : event.target;
       if (target !== scroller) return;
-      const top = scroller.scrollTop;
-      const below = scroller.scrollHeight - scroller.clientHeight - top;
-      // Reaching the end by moving down follows again; a wheel moving up
-      // may still be within a pixel or two of it on its first frame.
-      if (below <= 2 && top >= last) pinned.current = true;
-      else if (holding && top < last && below > 2) pinned.current = false;
-      last = top;
+      const nextTop = scroller.scrollTop;
+      const nextHeight = scroller.scrollHeight;
+      if (nextTop < top - 1 && nextHeight >= height) pinned.current = false;
+      else if (nextHeight - scroller.clientHeight - nextTop <= AT_END) pinned.current = true;
+      top = nextTop;
+      height = nextHeight;
     };
-    const resized = new ResizeObserver(toBottom);
-    resized.observe(content);
-    const listeners: Array<[string, EventListener]> = [
-      ["scroll", onScroll],
-      ["wheel", onWheel as EventListener],
-      ["keydown", onKey as EventListener],
-      ["pointerdown", onHold],
-      ["pointerup", onHold],
-      ["pointercancel", onHold],
-      ["touchstart", onHold],
-      ["touchend", onHold],
-      ["touchcancel", onHold],
-    ];
-    for (const [type, listener] of listeners) document.addEventListener(type, listener, { capture: true, passive: true });
+    // The scroller changes with the layout: the board on desktops, the page on phones.
+    const onResize = () => {
+      scroller = scrollParent(content);
+      top = scroller.scrollTop;
+      height = scroller.scrollHeight;
+    };
+    const grown = new ResizeObserver(() => {
+      if (following.current) toBottom();
+    });
+    grown.observe(content);
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("resize", onResize);
     toBottom();
     return () => {
-      resized.disconnect();
-      for (const [type, listener] of listeners) document.removeEventListener(type, listener, { capture: true });
+      jump.current = () => {};
+      grown.disconnect();
+      document.removeEventListener("scroll", onScroll, { capture: true });
+      window.removeEventListener("resize", onResize);
     };
   }, [content]);
+
+  // The finished answer shows its sources once: bring them in too.
+  useEffect(() => {
+    following.current = active;
+    if (!active) jump.current();
+  }, [active]);
 
   return follow;
 }
