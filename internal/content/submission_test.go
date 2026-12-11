@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -14,16 +16,16 @@ import (
 
 type batchSubmissionStore struct {
 	content.SubmissionStore
-	firstRevisions func([]content.Command) (content.FirstRevisionBatch, error)
-	accept         func(content.Command) (content.Receipt, error)
+	firstRevisions func(context.Context, []content.Command) (content.FirstRevisionBatch, error)
+	accept         func(context.Context, content.Command) (content.Receipt, error)
 }
 
-func (s batchSubmissionStore) AcceptFirstRevisions(_ context.Context, _ corpus.Scope, commands []content.Command) (content.FirstRevisionBatch, error) {
-	return s.firstRevisions(commands)
+func (s batchSubmissionStore) AcceptFirstRevisions(ctx context.Context, _ corpus.Scope, commands []content.Command) (content.FirstRevisionBatch, error) {
+	return s.firstRevisions(ctx, commands)
 }
 
-func (s batchSubmissionStore) Accept(_ context.Context, _ corpus.Scope, c content.Command) (content.Receipt, error) {
-	return s.accept(c)
+func (s batchSubmissionStore) Accept(ctx context.Context, _ corpus.Scope, c content.Command) (content.Receipt, error) {
+	return s.accept(ctx, c)
 }
 
 func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
@@ -71,7 +73,7 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 				return content.Receipt{ID: c.Key, NewRevision: true, RecordID: "record", VersionID: "version", Availability: &content.Availability{}}
 			}
 			store := batchSubmissionStore{
-				firstRevisions: func(commands []content.Command) (content.FirstRevisionBatch, error) {
+				firstRevisions: func(_ context.Context, commands []content.Command) (content.FirstRevisionBatch, error) {
 					batches = append(batches, len(commands))
 					if tc.batchError != nil {
 						return content.FirstRevisionBatch{}, tc.batchError
@@ -85,7 +87,7 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 					}
 					return content.FirstRevisionBatch{Receipts: receipts}, nil
 				},
-				accept: func(c content.Command) (content.Receipt, error) {
+				accept: func(_ context.Context, c content.Command) (content.Receipt, error) {
 					individual = append(individual, c.Key)
 					if c.Source.Namespace == tc.conflict {
 						return content.Receipt{}, content.ErrConflict
@@ -132,6 +134,80 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 			if !slices.Equal(individual, wantIndividual) || !slices.Equal(received, wantReceived) {
 				t.Fatalf("individual writes %v, want %v. Received %v, want %v", individual, wantIndividual, received, wantReceived)
 			}
+		})
+	}
+}
+
+// A blocked entry must not get a fresh deadline when speculative
+// publication rolls back. Its neighbours still own their full budgets.
+func TestPublicBatchFallbackKeepsEntryDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		miss       bool
+		candidates []bool
+		blocked    int
+	}{
+		{name: "transaction timeout"},
+		{name: "middle entry blocks an otherwise healthy transaction", blocked: 1},
+		{name: "rollback to single entries", miss: true},
+		{name: "rollback to smaller transaction", miss: true, candidates: []bool{true, true, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				blockedUntil := time.Now().Add(6 * time.Second)
+				write := func(ctx context.Context, c content.Command) (content.Receipt, error) {
+					if c.Source.RecordKey == "a" && time.Until(blockedUntil) > 0 {
+						select {
+						case <-ctx.Done():
+							return content.Receipt{}, ctx.Err()
+						case <-time.After(time.Until(blockedUntil)):
+						}
+					}
+					return content.Receipt{ID: c.Key}, nil
+				}
+				store := batchSubmissionStore{
+					accept: write,
+					firstRevisions: func(ctx context.Context, commands []content.Command) (content.FirstRevisionBatch, error) {
+						if tc.miss && len(commands) == 3 {
+							time.Sleep(2 * time.Second) // virtual time spent discovering a replay
+							return content.FirstRevisionBatch{Candidates: tc.candidates}, nil
+						}
+						var receipts []content.Receipt
+						for _, c := range commands {
+							r, err := write(ctx, c)
+							if err != nil {
+								return content.FirstRevisionBatch{}, err
+							}
+							receipts = append(receipts, r)
+						}
+						return content.FirstRevisionBatch{Receipts: receipts}, nil
+					},
+				}
+				command := func(key, record string) content.Command {
+					return content.Command{Key: key, Source: content.Source{CorpusID: "corpus", Namespace: "feed", RecordKey: record}, Content: content.Text{Kind: "text", Text: key}}
+				}
+				service := content.Service{Submissions: store}
+				if err := service.Batch(scope(), func(submit content.Submitter) error {
+					commands := []content.Command{command("a1", "a"), command("b1", "b"), command("c1", "c"), command("a2", "a")}
+					commands[0], commands[tc.blocked] = commands[tc.blocked], commands[0]
+					got := submit.AcceptBatch(t.Context(), commands)
+					if len(got) != len(commands) {
+						t.Fatalf("got %d results for %d commands", len(got), len(commands))
+					}
+					for i, r := range got {
+						if i == tc.blocked {
+							if !errors.Is(r.Err, context.DeadlineExceeded) || r.Receipt.ID != "" {
+								t.Errorf("blocked entry passed its deadline: receipt %q, err %v", r.Receipt.ID, r.Err)
+							}
+						} else if r.Err != nil || r.Receipt.ID != commands[i].Key {
+							t.Errorf("entry %s lost its budget: receipt %q, err %v", commands[i].Key, r.Receipt.ID, r.Err)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
 		})
 	}
 }

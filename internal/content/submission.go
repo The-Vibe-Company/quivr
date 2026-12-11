@@ -50,14 +50,15 @@ func (s Submitter) AcceptBatch(ctx context.Context, commands []Command) []Accept
 
 func (s Submitter) acceptBatchGroup(ctx context.Context, store firstRevisionStore, commands []Command, results []AcceptanceResult) {
 	prepared := make([]Command, 0, len(commands))
-	indices := make([]int, 0, len(commands))
+	entries := make([]preparedEntry, 0, len(commands))
 	for i, c := range commands {
 		if err := ctx.Err(); err != nil {
 			results[i].Err = err
 			continue
 		}
 		c.ConnectorInstanceID = ""
-		work, cancel := context.WithTimeout(ctx, batchEntryTimeout)
+		start := time.Now()
+		work, cancel := context.WithDeadline(ctx, start.Add(batchEntryTimeout))
 		c, err := s.service.prepareAccept(work, s.scope, c)
 		cancel()
 		if err != nil {
@@ -65,26 +66,32 @@ func (s Submitter) acceptBatchGroup(ctx context.Context, store firstRevisionStor
 			continue
 		}
 		prepared = append(prepared, c)
-		indices = append(indices, i)
+		entries = append(entries, preparedEntry{index: i, remaining: batchEntryTimeout - time.Since(start)})
 	}
 
 	batch := preparedBatch{
 		service: &s.service, scope: s.scope, store: store,
-		commands: prepared, indices: indices, results: results,
+		commands: prepared, entries: entries, results: results,
 	}
 	batch.accept(ctx)
 }
 
+// Each valid command keeps its original result slot and, for public input,
+// the acceptance time left after preparation.
+type preparedEntry struct {
+	index     int
+	remaining time.Duration
+}
+
 // A preparedBatch shares the ordered commit path between public requests and
-// connector acquisitions. Indices map validated commands back to their own
-// result slots, leaving validation errors untouched.
+// connector acquisitions, leaving validation errors untouched.
 type preparedBatch struct {
 	service  *Service
 	scope    corpus.Scope
 	store    firstRevisionStore
 	trusted  bool
 	commands []Command
-	indices  []int
+	entries  []preparedEntry
 	results  []AcceptanceResult
 }
 
@@ -136,26 +143,47 @@ func (b *preparedBatch) acceptRun(ctx context.Context, start, end int) {
 	}
 }
 
+// A timed-out transaction cannot tell us which command was blocked. Reserve
+// at least half the shortest remaining budget for individual writes. Charge
+// the actual time to every participant, including on a smaller second attempt.
+func (b *preparedBatch) attempt(ctx context.Context, start, end int) (FirstRevisionBatch, error) {
+	if b.trusted {
+		return b.store.AcceptFirstRevisions(ctx, b.scope, b.commands[start:end])
+	}
+	limit := b.entries[start].remaining
+	for _, entry := range b.entries[start+1 : end] {
+		limit = min(limit, entry.remaining)
+	}
+	if limit <= 0 {
+		return FirstRevisionBatch{}, nil
+	}
+	started := time.Now()
+	work, cancel := context.WithDeadline(ctx, started.Add(limit/2))
+	defer cancel()
+	attempt, err := b.store.AcceptFirstRevisions(work, b.scope, b.commands[start:end])
+	spent := time.Since(started)
+	for i := start; i < end; i++ {
+		b.entries[i].remaining -= spent
+	}
+	return attempt, err
+}
+
 func (b *preparedBatch) tryBatch(ctx context.Context, start, end int) (handled bool, candidates []bool) {
 	if end-start < 2 || ctx.Err() != nil {
 		return false, nil
 	}
-	if !b.trusted {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, batchEntryTimeout)
-		defer cancel()
-	}
-	attempt, err := b.store.AcceptFirstRevisions(ctx, b.scope, b.commands[start:end])
+	attempt, err := b.attempt(ctx, start, end)
 	if err == nil && attempt.Receipts == nil {
 		return false, attempt.Candidates
 	}
-	// Public commands each get their own deadline after a batch error.
+	// Public commands can still use their remaining time individually.
 	// Connector acquisitions surface the error for the affected group.
 	if err != nil && !b.trusted {
 		return false, nil
 	}
 	reveal := b.trusted || b.scope.Allows("content:read")
-	for i, index := range b.indices[start:end] {
+	for i, entry := range b.entries[start:end] {
+		index := entry.index
 		if err != nil {
 			b.results[index].Err = err
 			continue
@@ -168,14 +196,19 @@ func (b *preparedBatch) tryBatch(ctx context.Context, start, end int) (handled b
 }
 
 func (b *preparedBatch) acceptOne(ctx context.Context, i int) {
-	result := &b.results[b.indices[i]]
+	entry := b.entries[i]
+	result := &b.results[entry.index]
 	if err := ctx.Err(); err != nil {
 		result.Err = err
 		return
 	}
 	if !b.trusted {
+		if entry.remaining <= 0 {
+			result.Err = context.DeadlineExceeded
+			return
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, batchEntryTimeout)
+		ctx, cancel = context.WithTimeout(ctx, entry.remaining)
 		defer cancel()
 	}
 	r, err := b.service.acceptPrepared(ctx, b.scope, b.commands[i])

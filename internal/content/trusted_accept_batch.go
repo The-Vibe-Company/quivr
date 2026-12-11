@@ -53,17 +53,17 @@ func (s Service) acceptTrustedGroup(ctx context.Context, scope corpus.Scope, com
 	}
 	_ = group.Wait()
 	prepared := normalized[:0]
-	indices := make([]int, 0, len(commands))
+	entries := make([]preparedEntry, 0, len(commands))
 	for i, c := range normalized {
 		if results[i].Err == nil {
 			prepared = append(prepared, c)
-			indices = append(indices, i)
+			entries = append(entries, preparedEntry{index: i})
 		}
 	}
 	store, _ := s.Submissions.(firstRevisionStore)
 	batch := preparedBatch{
 		service: &s, scope: scope, store: store, trusted: true,
-		commands: prepared, indices: indices, results: results,
+		commands: prepared, entries: entries, results: results,
 	}
 	batch.accept(ctx)
 }
