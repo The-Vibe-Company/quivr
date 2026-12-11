@@ -1,9 +1,9 @@
 import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { CaveatData, CitationData, ImageData, PhaseData, ResearchUIMessage, StepData } from "../../lib/agent";
+import type { CaveatData, CitationData, ImageData, PhaseData, ResearchUIMessage } from "../../lib/agent";
 import { imageItemOf, modelLabel } from "../../lib/agent";
 import { proxyThumbnailUrlOf } from "../../lib/images";
 import { fieldLabel } from "../../lib/corpora";
-import { ResearchTimeline } from "./ResearchTimeline";
+import { ResearchTimeline, type TraceItem } from "./ResearchTimeline";
 import { loadMarkdown } from "./loadMarkdown";
 import { SourceCard } from "./CitationPill";
 
@@ -63,7 +63,7 @@ export const AgentTurn = memo(function AgentTurn({
   const [viewer, setViewer] = useState<number | null>(null);
   const view = useMemo(() => {
     const phases: PhaseData[] = [];
-    const steps: Array<StepData & { id: string }> = [];
+    const trace: TraceItem[] = [];
     const caveats: CaveatData[] = [];
     const citations = new Map<number, CitationData>();
     let text = "";
@@ -72,13 +72,17 @@ export const AgentTurn = memo(function AgentTurn({
     message.parts.forEach((part, i) => {
       if (part.type === "text") text += part.text;
       else if (part.type === "data-phase") phases.push(part.data);
-      else if (part.type === "data-step") steps.push({ ...part.data, id: part.id || `step-${i}` });
+      else if (part.type === "data-step") trace.push({ id: part.id || `step-${i}`, step: part.data });
+      else if (part.type === "data-narration") trace.push({ id: part.id || `narration-${i}`, narration: part.data.text });
       else if (part.type === "data-caveat") caveats.push(part.data);
       else if (part.type === "data-citation") citations.set(part.data.handle, part.data);
       else if (part.type === "data-images") images = part.data.items;
       else if (part.type === "data-spec") spec.push(part);
     });
-    return { phases, steps, caveats, citations, text, photos: images.map(imageItemOf), spec };
+    // A found document opens the first passage the answer cites of it.
+    const cited = new Map<string, CitationData>();
+    for (const c of [...citations.values()].sort((a, b) => a.handle - b.handle)) if (!cited.has(c.record_id)) cited.set(c.record_id, c);
+    return { phases, trace, caveats, citations, cited, text, photos: images.map(imageItemOf), spec };
   }, [message.parts]);
 
   if (message.role === "user") {
@@ -95,7 +99,7 @@ export const AgentTurn = memo(function AgentTurn({
   const model = message.metadata?.model ? modelLabel(message.metadata.model) : fallbackModel;
   const sources = [...view.citations.values()].sort((a, b) => a.handle - b.handle);
   const answering = streaming && !!view.text;
-  const timeline = view.phases.length > 0 || view.steps.length > 0;
+  const timeline = view.phases.length > 0 || view.trace.length > 0;
   // Without a summary line to carry them, folded caveats keep their box.
   const folded = timeline ? view.caveats.filter((c) => FOLDED[c.kind]) : [];
   const photos = view.photos;
@@ -119,8 +123,11 @@ export const AgentTurn = memo(function AgentTurn({
       {timeline && (
         <ResearchTimeline
           phases={view.phases}
-          steps={view.steps}
+          trace={view.trace}
           sources={sources.length}
+          cited={view.cited}
+          onOpen={onInspect}
+          corpusName={corpusName}
           live={streaming && !view.text}
           notes={folded.map((c) => ({ id: c.id, label: FOLDED[c.kind]!(c.count), message: c.message }))}
         />

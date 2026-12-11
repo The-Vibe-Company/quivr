@@ -8,7 +8,7 @@
 import { tool, type ModelMessage, type ToolSet } from "ai";
 import { z } from "zod";
 import { codePointLength, passagesOf } from "./codepoints.ts";
-import type { MetadataFilter } from "./contract.ts";
+import { MAX_FOUND_PER_STEP, type FoundRecord, type MetadataFilter } from "./contract.ts";
 import { admitHit, classifyParts, FACET_FIELDS, mediaDerivedRole, missingParents, modelMetadata } from "./egress.ts";
 import { frameEvidence, plainTitle, type Evidence } from "./ledger.ts";
 import { McpToolError } from "./mcp.ts";
@@ -325,9 +325,23 @@ export async function runSearch(turn: Turn, input: SearchInput, title?: string):
   const headlineOnly = found !== undefined && kept.filter((e) => e.record_id === found.record_id).every((e) => titleKey(e.quote) === wanted);
   if (found)
     notes.push(`le moteur a trouvé un document au titre exact : « ${plainTitle(found.title)} » ${[...new Set(kept.map((e) => `[${e.handle}]`))].join(" ")} ; ${headlineOnly ? "cet extrait est le titre lui-même, pas le texte du document ; " : ""}lis-le avec read_record si l’extrait ne suffit pas.`);
-  turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started) });
+  turn.step(id, { ...base, status: "done", hits: kept.length, latency_ms: Math.round(turn.options.now() - started), ...foundOf(kept) });
   const text = framed(turn, kept, notes, wanted === undefined ? "Aucun passage trouvé." : "Aucun document n’a ce titre exact.").text;
   return { text, ...(found ? { titled: { record_id: found.record_id, version_id: found.version_id, headlineOnly } } : {}) };
+}
+
+/** The documents a search kept, one per Record, as the reader names them: never a passage. */
+function foundOf(kept: Evidence[]): { found?: FoundRecord[] } {
+  const found = new Map<string, FoundRecord>();
+  for (const e of kept) {
+    if (found.size >= MAX_FOUND_PER_STEP) break;
+    if (found.has(e.record_id)) continue;
+    found.set(e.record_id, {
+      record_id: e.record_id, title: plainTitle(e.title), modality: e.modality,
+      ...(e.source ? { source: plainTitle(e.source) } : {}), ...(e.published_at ? { published_at: e.published_at.slice(0, 10) } : {}),
+    });
+  }
+  return found.size ? { found: [...found.values()] } : {};
 }
 
 /** The longest query the `search` tool takes; the user's question is clipped to it, never reworded. */
@@ -530,6 +544,21 @@ export function buildTools(turn: Turn): ToolSet {
     toModelOutput: ({ output }) => ({ type: "text", value: (output as ModelText).text }),
   });
 
+  // The one public channel of the model: a sentence for the reader about its next move. Optional, free
+  // of budget, and answered the same whatever the server did with it.
+  const announce = tool({
+    description:
+      "Facultatif. Dis au lecteur, en une phrase courte (moins de 25 mots), ce que tu vas chercher ou lire et pourquoi, dans la langue de la question, " +
+      "par exemple « Je cherche les déclarations de mars 2025 pour compléter la chronologie ». Appelle-le dans le même tour que l’outil qu’il annonce. " +
+      "Le lecteur voit cette phrase : jamais d’identifiant, de numéro de passage, de lien ni d’extrait de document.",
+    inputSchema: z.object({ phrase: z.string().min(1).max(600) }),
+    execute: async ({ phrase }) => {
+      turn.narrate(phrase);
+      return { text: "Noté." };
+    },
+    toModelOutput: ({ output }) => ({ type: "text", value: (output as ModelText).text }),
+  });
+
   const facets = tool({
     description:
       "Compte les documents par valeur de champ (language, subjects, tags, country, place, source, source_type, author) ou par date (published_at avec interval day|month|year), " +
@@ -609,5 +638,5 @@ export function buildTools(turn: Turn): ToolSet {
     toModelOutput: ({ output }) => ({ type: "text", value: (output as ModelText).text }),
   });
 
-  return turn.budget.facets > 0 ? { search, read_record: readRecord, facets } : { search, read_record: readRecord };
+  return turn.budget.facets > 0 ? { search, read_record: readRecord, facets, annoncer: announce } : { search, read_record: readRecord, annoncer: announce };
 }

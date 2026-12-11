@@ -52,7 +52,7 @@ for (const { name, model, path } of ADAPTERS) {
       assert.equal(request.body.stream, true);
     }
     const [first] = modelRequests.map((r) => r.body);
-    assert.deepEqual(first.tools.map((tool) => tool.name ?? tool.function.name), ["search", "read_record"]);
+    assert.deepEqual(first.tools.map((tool) => tool.name ?? tool.function.name), ["search", "read_record", "annoncer"]);
     if (model === "model-a") {
       assert.equal(first.max_completion_tokens, 4096);
       assert.ok(!("max_tokens" in first) && !("store" in first));

@@ -286,10 +286,12 @@ test("a turn leaks no reasoning, raw tool result, photo, caption or secret to th
       synthesis(body)
         ? say(`Le pont a ouvert [${handleOf(body, "Le pont à haubans a ouvert")}].`)
         : [
-            callTool("search", { query: "pont photo haubans" }),
-            callTool("read_record", { record_id: "rec_photo" }),
+            // The model's one public channel, beside the call it announces: shown only as plain text, without what may not leave.
+            { reasoning: REASONING_CANARY, toolCalls: [{ name: "annoncer", args: { phrase: "Je cherche **l’ouverture** du pont [2] pour dater la mise en service." } }, { name: "search", args: { query: "pont photo haubans" } }] },
+            { reasoning: REASONING_CANARY, toolCalls: [{ name: "annoncer", args: { phrase: "Je relis rec_photo <img src=x> en détail." } }, { name: "read_record", args: { record_id: "rec_photo" } }] },
+            callTool("annoncer", { phrase: `Je vérifie ${seenBy(body).match(/nonce="([0-9a-f]+)"/u)?.[1]} puis ${"je compare les dates des articles ".repeat(8)}` }),
             say("Fin."),
-          ][toolResults(body)],
+          ][toolResults(body) === 0 ? 0 : toolResults(body) - 1],
   });
   const { message, chunks, raw } = await ask(url, "Quand le pont a-t-il ouvert ?");
   const everything = raw + JSON.stringify(logs);
@@ -298,9 +300,17 @@ test("a turn leaks no reasoning, raw tool result, photo, caption or secret to th
 
   // Only the contract's parts leave, and a step names only the contract's fields.
   const types = new Set(chunks.map((c) => c.type));
-  for (const type of types) assert.match(type, /^(start|finish|message-metadata|text-start|text-delta|text-end|source-document|data-(phase|step|citation|caveat))$/u);
-  const stepFields = new Set(["kind", "status", "query", "mode", "corpora", "filters", "hits", "latency_ms", "record_id", "title", "message"]);
+  for (const type of types) assert.match(type, /^(start|finish|message-metadata|text-start|text-delta|text-end|source-document|data-(phase|step|narration|citation|caveat))$/u);
+  const stepFields = new Set(["kind", "status", "query", "mode", "corpora", "filters", "hits", "latency_ms", "record_id", "title", "message", "found", "checked"]);
   for (const step of parts(message, "data-step")) for (const field of Object.keys(step.data)) assert.ok(stepFields.has(field), field);
+
+  // Narration is plain, capped public text: a line with an id, a tag or the nonce does not leave at all.
+  const said = parts(message, "data-narration").map((p) => p.data.text);
+  assert.equal(said[0], "Je cherche l’ouverture du pont pour dater la mise en service.");
+  assert.equal(said.length, 1);
+  // A search lists the documents it kept by title, never the photo it withheld.
+  const found = parts(message, "data-step").flatMap((p) => p.data.found ?? []);
+  assert.ok(found.length > 0 && found.every((f) => !/photo/iu.test(f.title)));
 
   // The photo hit was withheld and reported; the photo record cannot be read by naming it.
   const withheld = parts(message, "data-caveat").find((p) => p.data.kind === "media_withheld");

@@ -154,6 +154,7 @@ export function allowlist(): TransformStream<Chunk, Chunk> {
           return;
         case "data-phase":
         case "data-step":
+        case "data-narration":
         case "data-citation":
         case "data-caveat":
         case "data-images":
@@ -335,7 +336,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           spentCodePoints += cost;
           budgeted.push(e);
         }
-        turn.step(verifyId, { kind: "lookup", status: "done", hits: budgeted.length });
+        turn.step(verifyId, { kind: "lookup", status: "done", checked: ok.length + dropped.length, hits: budgeted.length });
         const rereadId = turn.stepId();
         if (budgeted.length) turn.step(rereadId, { kind: "lookup", status: "running" });
         const checked = await verifyPassages(budgeted, mcp, signal);
@@ -345,7 +346,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
           turn.unverified += checked.dropped.length;
           turn.caveat("unverified_dropped", { count: turn.unverified });
         }
-        if (budgeted.length) turn.step(rereadId, { kind: "lookup", status: "done", hits: offered.length });
+        if (budgeted.length) turn.step(rereadId, { kind: "lookup", status: "done", checked: budgeted.length, hits: offered.length });
 
         // 3. Synthesize.
         turn.phase("synthesize");

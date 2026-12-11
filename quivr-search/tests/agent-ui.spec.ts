@@ -188,7 +188,7 @@ test("draws the observed research, the answer and only verified citations, witho
   await ask(page, "Que s’est-il passé avec la grêle ?");
   const turn = answer(page);
 
-  const timeline = turn.getByRole("button", { name: "1 recherche · 2 étapes · 2 sources vérifiées" });
+  const timeline = turn.getByRole("button", { name: "1 recherche · 1 document vu · 2 sources vérifiées" });
   await expect(timeline).toHaveAttribute("aria-expanded", "false");
   await timeline.click();
   const steps = turn.getByRole("list", { name: "Recherches et lectures" }).getByRole("listitem");
@@ -262,6 +262,87 @@ test("streams the research live and stops it on request", async ({ page }) => {
     await page.getByRole("button", { name: "Arrêter la recherche" }).click();
     await expect.poll(() => closed).toBe(true);
     await expect(page.getByRole("button", { name: "Envoyer la question" })).toBeVisible();
+  } finally {
+    res?.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("shows the research live, its sentences and the documents each search finds, and folds it when the answer starts (390 px)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let res: http.ServerResponse | undefined;
+  const server = http.createServer((req, response) => {
+    if (req.method === "OPTIONS") return response.writeHead(204, SSE_HEADERS).end();
+    response.writeHead(200, SSE_HEADERS);
+    res = response;
+  });
+  const opened = new Promise<void>((resolve) => server.on("request", (req) => req.method === "POST" && resolve()));
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const write = (chunks: object[]) => res!.write(sse(chunks).replace("data: [DONE]\n\n", ""));
+  const narration = (id: string, text: string) => ({ type: "data-narration", id, data: { text } });
+  const found = [
+    { record_id: "rec_storm", title: CITATIONS[0].title, source: "Dépêches exemple", published_at: "2025-03-12", modality: "text" },
+    { record_id: "rec_other", title: "Bulletin agricole de la vallée", modality: "audio" },
+  ];
+  const search = { kind: "search", query: "grêle vergers", mode: "hybrid", corpora: ["demo"], filters: [] };
+  try {
+    await serve(page);
+    await page.route("**/demo/agent/stream", (route) => route.continue({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream` }));
+    await page.goto("/?view=agent");
+    await prompt(page).fill("Que s’est-il passé avec la grêle ?");
+    await prompt(page).press("Enter");
+    await opened;
+    const turn = answer(page);
+    const sentence = "Je cherche les dégâts de la grêle dans les vergers pour dater l’épisode.";
+    write([
+      { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "deep" } },
+      phase("search", "active"),
+      narration("n1", sentence),
+      step("s1", { ...search, status: "running" }),
+    ]);
+    // Open while live; the agent's sentence is shown and is the only thing announced.
+    await expect(turn.getByRole("button", { name: "Recherche multi-requêtes…" })).toHaveAttribute("aria-expanded", "true");
+    const trace = turn.getByRole("list", { name: "Recherches et lectures" });
+    await expect(trace.getByText(sentence)).toBeVisible();
+    await expect(turn.locator("[aria-live]")).toHaveText(sentence);
+    await expect(trace.locator(".agent-step").first()).toContainText("« grêle vergers »");
+
+    write([
+      step("s1", { ...search, status: "done", hits: 4, latency_ms: 380, found }),
+      step("s2", { kind: "read", status: "done", record_id: "rec_storm", title: CITATIONS[0].title, latency_ms: 90 }),
+      phase("search", "done"),
+      phase("verify", "active"),
+      step("s3", { kind: "lookup", status: "done", checked: 12, hits: 9 }),
+    ]);
+    const chips = trace.getByRole("list", { name: "Documents trouvés" }).getByRole("listitem");
+    await expect(chips).toHaveCount(2);
+    await expect(chips.first()).toContainText("Dépêches exemple · 12 mars 2025");
+    await expect(trace).toContainText(`Lecture de« ${CITATIONS[0].title} »`);
+    await expect(trace).toContainText("12 passages vérifiés, 9 retenus");
+    await expect(turn.locator(".agent-activity-stats")).toContainText("1 recherche2 documents vus12 passages vérifiés");
+    // Nothing overflows a narrow screen.
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+
+    write([
+      phase("verify", "done"),
+      phase("synthesize", "active"),
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "Des grêlons ont frappé les vergers de la vallée [1]." },
+      { type: "data-citation", id: "c1", data: CITATIONS[0] },
+      { type: "text-end", id: "t1" },
+      phase("synthesize", "done"),
+      { type: "finish", finishReason: "stop" },
+    ]);
+    res!.end("data: [DONE]\n\n");
+    // The answer folds it into its summary; reopened, a found document that is cited opens its passage.
+    const summary = turn.getByRole("button", { name: /^1 recherche · 2 documents vus · 1 source vérifiée/ });
+    await expect(summary).toHaveAttribute("aria-expanded", "false");
+    await expect(turn.locator("[aria-live]")).toHaveText("");
+    await summary.click();
+    await expect(chips.nth(1).getByRole("button")).toHaveCount(0);
+    await chips.first().getByRole("button").click();
+    await expect(page.getByRole("dialog", { name: "Source 1" })).toBeVisible();
   } finally {
     res?.destroy();
     await new Promise((resolve) => server.close(resolve));

@@ -52,6 +52,24 @@ export interface StepData {
   title?: string;
   /** On an error: a fixed sentence, never provider or engine text. */
   message?: string;
+  /** A search: the documents it kept, by title, at most eight. */
+  found?: FoundRecord[];
+  /** A verification: passages checked; `hits` is how many were kept. */
+  checked?: number;
+}
+
+/** A document a search found, as a reader names it: never a passage. */
+export interface FoundRecord {
+  record_id: string;
+  title: string;
+  source?: string;
+  published_at?: string;
+  modality: "text" | "audio";
+}
+
+/** One sentence the agent chose to tell the reader about its next move: public text, never its reasoning. */
+export interface NarrationData {
+  text: string;
 }
 
 /** A passage the harness verified against the current Version's text. */
@@ -169,7 +187,7 @@ export interface AgentMetadata {
 
 export type ResearchUIMessage = UIMessage<
   AgentMetadata,
-  { phase: PhaseData; step: StepData; citation: CitationData; caveat: CaveatData; images: { items: ImageData[] }; spec: SpecPatchData },
+  { phase: PhaseData; step: StepData; narration: NarrationData; citation: CitationData; caveat: CaveatData; images: { items: ImageData[] }; spec: SpecPatchData },
   Record<string, never>
 >;
 

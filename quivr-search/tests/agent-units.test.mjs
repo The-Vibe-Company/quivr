@@ -7,6 +7,7 @@ import { apiOf, readAgentConfig, sessionFields } from "../agent/config.ts";
 import { admitHit, admitPart, classifyParts, missingParents, modelMetadata } from "../agent/egress.ts";
 import { AbstentionGate, AnswerGate } from "../agent/gate.ts";
 import { EvidenceLedger, frameEvidence } from "../agent/ledger.ts";
+import { publicNarration } from "../agent/narration.ts";
 import { AgentHttpError, parseAgentRequest } from "../agent/request.ts";
 import { compactMessages, usageOf } from "../agent/run.ts";
 import { dateBound, mergePredicates } from "../agent/tools.ts";
@@ -585,4 +586,25 @@ test("a kept sentence keeps its line's break and block syntax, whichever sentenc
     for (let cut = 1; cut < answer.length; cut++) assert.deepEqual(run([1, 2], [answer.slice(0, cut), answer.slice(cut)]), whole, `${JSON.stringify(answer)} cut at ${cut}`);
     for (const piece of [1, 2, 3]) assert.deepEqual(run([1, 2], answer.match(new RegExp(`[^]{1,${piece}}`, "gu"))), whole, `${JSON.stringify(answer)} in pieces of ${piece}`);
   }
+});
+
+test("a narration line leaves as plain, capped text, or not at all when it carries an id, a nonce, evidence, HTML or an address", () => {
+  const forbidden = { nonce: "9f2c4e1a7b3d5f60aa11bb22", ids: ["rec_storm", "ver_storm_2", "demo"] };
+  const cases = [
+    ["Je cherche les déclarations de **mars 2025** [3] pour compléter la chronologie.", "Je cherche les déclarations de mars 2025 pour compléter la chronologie."],
+    ["Je lis\u202e l’[article](plus-bas) de `juin`\n\n# en entier", "Je lis l’article de juin en entier"],
+    ["Je relis REC_STORM pour la date.", undefined],
+    ["Je compare avec 9F2C4E1A7B3D5F60AA11BB22.", undefined],
+    ["Je cherche a1b2c3d4e5f6a7b8c9 dans le texte.", undefined],
+    ["Je cite <quivr_evidence> le passage.", undefined],
+    ["Je lis <img src=x onerror=alert(1)>", undefined],
+    ["Voir www.exemple.org pour la suite", undefined],
+    // A short corpus handle is a word, not a secret.
+    ["Je cherche dans le corpus demo.", "Je cherche dans le corpus demo."],
+    ["[1] [2]", undefined],
+    [42, undefined],
+  ];
+  for (const [raw, want] of cases) assert.equal(publicNarration(raw, forbidden), want, String(raw));
+  const long = publicNarration("Je compare les dates de publication des articles ".repeat(10), forbidden);
+  assert.ok(Array.from(long).length <= 180 && long.endsWith("…") && !long.includes("  "), long);
 });

@@ -7,7 +7,8 @@
 // What never crosses this contract, in any payload, persistence or log line:
 //   - the model's private reasoning (no `reasoning-*` chunk is ever written);
 //   - raw tool arguments or results (no `tool-*` chunk is ever written; a
-//     search or a read is reported as a sanitized `data-step` summary);
+//     search or a read is reported as a sanitized `data-step` summary, and
+//     what the model says of its next move as a sanitized `data-narration`);
 //   - evidence from photos or their captions to the model (see `media_withheld`):
 //     a photo the harness finds is shown to the browser beside the answer
 //     (`data-images`), never to the model, and never cited;
@@ -161,6 +162,39 @@ export interface StepData {
   title?: string;
   /** `status: "error"` only: a fixed French sentence, never provider or engine text. */
   message?: string;
+  /**
+   * `search`, `done`: the documents whose passages were kept for the model, at most
+   * {@link MAX_FOUND_PER_STEP}, in the engine's order, one per Record. Titles and public
+   * metadata only, never a passage: photos and their captions are not among them.
+   */
+  found?: FoundRecord[];
+  /** `lookup`, `done`: passages checked; `hits` is how many of them were kept. */
+  checked?: number;
+}
+
+/** At most this many documents are listed on one search step. */
+export const MAX_FOUND_PER_STEP = 8;
+
+/** A document a search found, as a reader would name it. */
+export interface FoundRecord {
+  record_id: string;
+  title: string;
+  source?: string;
+  published_at?: string;
+  modality: "text" | "audio";
+}
+
+/** At most this many code points of one narration line, and this many lines per turn. */
+export const NARRATION_LIMITS = { codePoints: 180, perTurn: 16 } as const;
+
+/**
+ * `data-narration`, id = `n<k>`. One short sentence the model chose to tell the reader about
+ * its next research move, through the optional `annoncer` tool: public answer text, not its
+ * reasoning. The server drops a line that carries a handle, an identifier, a nonce or framed
+ * evidence, strips Markdown and HTML, and caps it at {@link NARRATION_LIMITS}.
+ */
+export interface NarrationData {
+  text: string;
 }
 
 /**
@@ -291,12 +325,13 @@ export interface ResearchDataParts {
   caveat: CaveatData;
   images: ImagesData;
   spec: SpecPatchData;
+  narration: NarrationData;
   [key: string]: unknown;
 }
 
 /**
  * The message `useChat<ResearchUIMessage>()` holds. Parts a browser sees:
- * `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat`, `data-images`,
+ * `text`, `data-phase`, `data-step`, `data-narration`, `data-citation`, `data-caveat`, `data-images`,
  * `data-spec` and `source-document` (one per cited Record version, `sourceId` =
  * `<record_id>@<version_id>`; `data-citation` is authoritative). Nothing else:
  * the server writes no `start-step`/`finish-step`, so no `step-start` part either.
