@@ -337,63 +337,65 @@ func (s Service) minRerankBudget() time.Duration {
 	return DefaultMinRerankBudget
 }
 
-func (s Service) authorizeAndRoute(ctx context.Context, scope corpus.Scope, q Request) (generations []content.Generation, errs []error, queryBlob content.VerifiedBlob, authorized bool, err error) {
-	readQueryBlob := func(ctx context.Context) error {
-		if q.QueryBlobID == "" {
-			return nil
-		}
-		var err error
-		queryBlob, err = s.verifyQueryBlob(ctx, scope.Organization, q.QueryBlobID)
-		return err
+func (q *Request) applyDefaults() {
+	if q.Mode == "" {
+		q.Mode = "hybrid"
 	}
-	_, isBatch := s.Routing.(BatchRouting)
-	if isBatch || s.RoutingCache.enabled() {
-		route := func(ctx context.Context) error {
-			var routeErr error
-			generations, errs, routeErr = s.RoutingCache.route(ctx, s.Routing, scope, q.CorpusIDs)
-			switch {
-			case errors.Is(routeErr, corpus.ErrForbidden), errors.Is(routeErr, corpus.ErrArchived):
-				return routeErr
-			case routeErr != nil && !isBatch:
-				// Separate stores return their authorization error as is.
-				return routeErr
-			case routeErr != nil:
-				return unavailable(routeErr)
-			case len(generations) != len(q.CorpusIDs) || len(errs) != len(q.CorpusIDs):
-				return ErrUnavailable
+	if q.Profile == "" {
+		q.Profile = DefaultProfile
+	}
+	if q.Limit == 0 {
+		q.Limit = 10
+	}
+}
+
+func (q Request) validate(scope corpus.Scope) error {
+	if (q.Mode != "lexical" && q.Mode != "semantic" && q.Mode != "hybrid") || q.Limit < 1 || q.Limit > MaxLimit || len(q.CorpusIDs) == 0 || len(q.CorpusIDs) > 16 {
+		return ErrUnsupported
+	}
+	if (q.EvaluationPlugin == "") != (q.Space == "") {
+		return ErrUnsupported
+	}
+	seen := map[string]bool{}
+	for _, id := range q.CorpusIDs {
+		if id == "" || seen[id] {
+			return ErrUnsupported
+		}
+		seen[id] = true
+		if !scope.Contains(id) {
+			return corpus.ErrForbidden
+		}
+	}
+	if len(q.SourceNamespaces) > MaxSourceNamespaces {
+		return ErrUnsupported
+	}
+	namespaces := map[string]bool{}
+	for _, ns := range q.SourceNamespaces {
+		if ns == "" || namespaces[ns] {
+			return ErrUnsupported
+		}
+		namespaces[ns] = true
+	}
+	if !validModalities(q.Modalities) {
+		return ErrUnsupported
+	}
+	// An image query replaces the text query and needs vectors.
+	if q.QueryBlobID != "" && (q.Query != "" || q.Mode == "lexical" || utf8.RuneCountInString(q.QueryBlobID) > MaxQueryBlobIDLength) {
+		return ErrUnsupported
+	}
+	for _, ids := range [][]string{q.RecordIDs, q.VersionIDs} {
+		if ids != nil && len(ids) == 0 || len(ids) > 50 {
+			return publicerr.InvalidQuery
+		}
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if id == "" || utf8.RuneCountInString(id) > 200 || seen[id] {
+				return publicerr.InvalidQuery
 			}
-			authorized = true
-			return nil
+			seen[id] = true
 		}
-		if q.QueryBlobID == "" {
-			err = guard(ctx, "routing.batch", func() error { return route(ctx) })
-			return
-		}
-		// Verification reads an Organization-scoped descriptor. Authorization
-		// still decides whether the descriptor or its error can be used.
-		blobErrs, routeErr := readEachBeside(ctx, "routing.batch", route, 1, "routing.query_blob", func(ctx context.Context, _ int) error {
-			return readQueryBlob(ctx)
-		})
-		err = routeErr
-		if err == nil {
-			err = blobErrs[0]
-		}
-		return
 	}
-	// Keep authorization and the query Blob ahead of route errors. Stores
-	// with separate reads can overlap them while preserving request order.
-	generations = make([]content.Generation, len(q.CorpusIDs))
-	errs, err = readEachBeside(ctx, "routing.authorize", func(ctx context.Context) error {
-		if err := s.Routing.Authorize(ctx, scope, q.CorpusIDs); err != nil {
-			return err
-		}
-		authorized = true
-		return readQueryBlob(ctx)
-	}, len(q.CorpusIDs), "routing.generation", func(ctx context.Context, i int) (err error) {
-		generations[i], err = s.Routing.Generation(ctx, scope.Organization, q.CorpusIDs[i])
-		return err
-	})
-	return
+	return corpus.ValidateFilters(q.Metadata)
 }
 
 // Search validates and authorizes a search, routes each Corpus to its
@@ -408,15 +410,7 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		// The api refuses to start without a retrieval plugin.
 		return out, ErrUnavailable
 	}
-	if q.Mode == "" {
-		q.Mode = "hybrid"
-	}
-	if q.Profile == "" {
-		q.Profile = DefaultProfile
-	}
-	if q.Limit == 0 {
-		q.Limit = 10
-	}
+	q.applyDefaults()
 	if router, ok := s.ProfilesRouter.(SnapshotRouter); ok {
 		s.ProfilesRouter = router.Snapshot()
 	}
@@ -432,124 +426,30 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 	// profile's hard bound.
 	ctx, cancel := context.WithTimeout(ctx, s.Ranker.Manifest().Contributions.Retrieval.Profiles[q.Profile].Deadline())
 	defer cancel()
-	if (q.Mode != "lexical" && q.Mode != "semantic" && q.Mode != "hybrid") || q.Limit < 1 || q.Limit > MaxLimit || len(q.CorpusIDs) == 0 || len(q.CorpusIDs) > 16 {
-		return out, ErrUnsupported
-	}
-	if (q.EvaluationPlugin == "") != (q.Space == "") {
-		return out, ErrUnsupported
-	}
-	seen := map[string]bool{}
-	for _, id := range q.CorpusIDs {
-		if id == "" || seen[id] {
-			return out, ErrUnsupported
-		}
-		seen[id] = true
-		if !scope.Contains(id) {
-			return out, corpus.ErrForbidden
-		}
-	}
-	if len(q.SourceNamespaces) > MaxSourceNamespaces {
-		return out, ErrUnsupported
-	}
-	namespaces := map[string]bool{}
-	for _, ns := range q.SourceNamespaces {
-		if ns == "" || namespaces[ns] {
-			return out, ErrUnsupported
-		}
-		namespaces[ns] = true
-	}
-	if !validModalities(q.Modalities) {
-		return out, ErrUnsupported
-	}
-	// An image query replaces the text query and needs vectors.
-	if q.QueryBlobID != "" && (q.Query != "" || q.Mode == "lexical" || utf8.RuneCountInString(q.QueryBlobID) > MaxQueryBlobIDLength) {
-		return out, ErrUnsupported
-	}
-	for _, ids := range [][]string{q.RecordIDs, q.VersionIDs} {
-		if ids != nil && len(ids) == 0 || len(ids) > 50 {
-			return out, publicerr.InvalidQuery
-		}
-		seen := map[string]bool{}
-		for _, id := range ids {
-			if id == "" || utf8.RuneCountInString(id) > 200 || seen[id] {
-				return out, publicerr.InvalidQuery
-			}
-			seen[id] = true
-		}
-	}
-	if err := corpus.ValidateFilters(q.Metadata); err != nil {
+	if err := q.validate(scope); err != nil {
 		return out, err
 	}
 	started := time.Now()
-	generations, errs, queryBlob, authorized, leadErr := s.authorizeAndRoute(ctx, scope, q)
-	if leadErr != nil {
-		if !authorized {
-			elapsed := time.Since(started)
-			out.Usage = &Usage{Elapsed: elapsed, Phases: Phases{Routing: elapsed}}
+	reads, err := s.authorizeAndRoute(ctx, scope, q)
+	if err != nil {
+		if !reads.authorized {
+			out.Usage = routingUsage(started)
 		}
-		return out, leadErr
+		return out, err
 	}
-	routes := make([]Route, 0, len(q.CorpusIDs))
-	fields := corpus.FieldNames(q.Metadata)
-	served := ""
-	for i, id := range q.CorpusIDs {
-		g, err := generations[i], errs[i]
-		if err != nil {
-			elapsed := time.Since(started)
-			out.Usage = &Usage{Elapsed: elapsed, Phases: Phases{Routing: elapsed}}
-			return out, unavailable(err)
-		}
-		if g.ProfileVersion != ProfileVersion {
-			return out, ErrUnsupported
-		}
-		if len(q.RecordIDs) > 0 && !g.ItemKeywordsProjected {
-			return out, ErrMetadataFilterUnavailable
-		}
-		if len(q.Metadata) > 0 {
-			_, missing, resolveErr := corpus.ResolveFilters(q.Metadata, g.Fields)
-			if resolveErr != nil {
-				return out, resolveErr
-			}
-			if len(missing) > 0 {
-				out.ExcludedCorpora = append(out.ExcludedCorpora, corpus.CorpusExclusion{CorpusID: id, Fields: missing})
-				continue
-			}
-			if !g.ProjectsFilter(fields...) {
-				return out, publicerr.MetadataFilterUnavailable
-			}
-		}
-		// Objects of an older generation carry no Source Namespace, so a
-		// filter would silently drop them: refuse instead.
-		if len(q.SourceNamespaces) > 0 && !g.SourceNamespaceProjected {
-			return out, ErrSourceFilterUnavailable
-		}
-		// Likewise objects of a generation before modalities carry none.
-		if len(q.Modalities) > 0 && !g.ModalityProjected {
-			return out, ErrModalityFilterUnavailable
-		}
-		// One query ranks every Corpus in one space.
-		if q.Mode == "semantic" && q.EvaluationPlugin == "" && served != "" && g.SpaceID != served {
-			return out, ErrUnsupported
-		}
-		served = g.SpaceID
-		routes = append(routes, Route{CorpusID: id, Generation: g})
-	}
-	q.CorpusIDs = nil
-	for _, route := range routes {
-		q.CorpusIDs = append(q.CorpusIDs, route.CorpusID)
+	routes, err := reads.selectRoutes(q, started, &out)
+	if err != nil {
+		return out, err
 	}
 	if len(routes) == 0 {
-		if _, err := normalizeQuery(q.Query); err != nil && q.QueryBlobID == "" {
-			return out, ErrUnsupported
-		}
-		m := s.Ranker.Manifest()
-		out.ProfileVersion = "plugin:" + m.ID + "@" + m.Version + "/" + q.Profile
-		elapsed := time.Since(started)
-		out.Usage = &Usage{Elapsed: elapsed, Phases: Phases{Routing: elapsed}, OverObjective: elapsed > m.Contributions.Retrieval.Profiles[q.Profile].Objective()}
-		return out, nil
+		return s.noRoutes(q, started, out)
+	}
+	q.CorpusIDs = make([]string, len(routes))
+	for i, route := range routes {
+		q.CorpusIDs[i] = route.CorpusID
 	}
 	if q.QueryBlobID != "" {
-		proof := verifiedQueryBlob{org: scope.Organization, id: q.QueryBlobID, blob: queryBlob}
+		proof := verifiedQueryBlob{org: scope.Organization, id: q.QueryBlobID, blob: reads.queryBlob}
 		ctx = context.WithValue(ctx, verifiedQueryBlobKey{}, proof)
 		parentCtx = context.WithValue(parentCtx, verifiedQueryBlobKey{}, proof)
 	}
@@ -567,37 +467,21 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 			return out, err
 		}
 	}
-	out, err := s.rank(ctx, parentCtx, scope, q, routes, out, started, chain)
-	if err == nil && len(personGenerations) > 0 {
+	out, err = s.rank(ctx, parentCtx, scope, q, routes, out, started, chain)
+	if err != nil {
+		return out, err
+	}
+	if len(personGenerations) > 0 {
 		// A previous writer may have committed catalog metadata while the
 		// external index was ranking. Refuse results if coverage changed.
 		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
-		defer stop()
-		if err := s.checkPersons(check, scope.Organization, personGenerations, routes); err != nil {
+		err = s.checkPersons(check, scope.Organization, personGenerations, routes)
+		stop()
+		if err != nil {
 			return Result{}, err
 		}
 	}
-	var checked checkedCandidates
-	if err == nil && len(out.Hits) > 0 && len(chain.visibleCandidates) > 0 {
-		// A saved fallback may finish at the profile deadline. Keep this
-		// last authorization read bounded by the live request context.
-		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
-		defer stop()
-		scope.Corpora = q.CorpusIDs
-		if checked, err = s.recheckResult(check, scope, chain.visibleCandidates, &out); err != nil {
-			return Result{}, ErrUnavailable
-		}
-	}
-	if err == nil && q.IncludeMedia && len(out.Hits) > 0 {
-		// Keep signing adjacent to the final visibility fence.
-		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
-		defer stop()
-		scope.Corpora = q.CorpusIDs
-		if err = s.mintThumbnails(check, scope, q, &out, checked); err != nil {
-			return Result{}, ErrUnavailable
-		}
-	}
-	return out, err
+	return s.finalizeHits(parentCtx, scope, q, chain.visibleCandidates, out)
 }
 
 // normalizeQuery prepares a query: valid text of at most MaxQueryCodepoints,

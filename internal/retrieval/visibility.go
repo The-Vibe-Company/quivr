@@ -49,6 +49,34 @@ func (sv *server) recheckServed(ctx context.Context, q Request, served []plugins
 	return true, nil
 }
 
+// A saved fallback can finish at the profile deadline. Give the last
+// visibility check and signing their own bounds under the caller's context.
+func (s Service) finalizeHits(ctx context.Context, scope corpus.Scope, q Request, seen map[content.Candidate]struct{}, out Result) (Result, error) {
+	if len(out.Hits) == 0 {
+		return out, nil
+	}
+	scope.Corpora = q.CorpusIDs
+	var checked checkedCandidates
+	if len(seen) > 0 {
+		check, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+		var err error
+		checked, err = s.recheckResult(check, scope, seen, &out)
+		stop()
+		if err != nil {
+			return Result{}, ErrUnavailable
+		}
+	}
+	// A revoked input clears every hit, including any pending thumbnail.
+	if q.IncludeMedia && len(out.Hits) > 0 {
+		check, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer stop()
+		if err := s.mintThumbnails(check, scope, q, &out, checked); err != nil {
+			return Result{}, ErrUnavailable
+		}
+	}
+	return out, nil
+}
+
 // checkedCandidates is the successful post-rank fence for this request and
 // scope. The caller passes it directly to signing before any external work.
 type checkedCandidates map[content.Candidate]struct{}
