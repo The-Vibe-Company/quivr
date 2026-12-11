@@ -121,7 +121,7 @@ function readSplit(cursor, ids, predicates, modality) {
   };
 }
 
-export function createListing({ upstream, rememberSources, hydrate, version, prefetch }) {
+export function createListing({ upstream, records, rememberSources, hydrate, version, prefetch }) {
   let corpusGeneration = 0;
   const inFlight = new Map();
   // Remember how to ask, never the answer. Each split still reads every corpus,
@@ -157,6 +157,7 @@ export function createListing({ upstream, rememberSources, hydrate, version, pre
   // Fallback for image browse on corpora without metadata filtering: scan
   // unfiltered listing pages and keep only records carrying an image Blob Part.
   async function scanUnfilteredImages(ids, limit, signal, budget, { maxPages = MAX_FALLBACK_PAGES } = {}) {
+    const revision = records.revision;
     const pageLimit = Math.min(100, Math.max(limit * 2, 50));
     const collected = [];
     const seen = new Set();
@@ -179,8 +180,7 @@ export function createListing({ upstream, rememberSources, hydrate, version, pre
       }
       const pageRecords = Array.isArray(response.data?.items) ? response.data.items : [];
       signal?.throwIfAborted();
-      rememberSources(pageRecords);
-      const hydrated = await hydrate(pageRecords, signal, budget);
+      const hydrated = await hydrate(records.visible(pageRecords, revision), signal, budget);
       let truncatedPage = false;
       for (const entry of hydrated) {
         if (seen.has(entry.record.record_id)) continue;
@@ -258,6 +258,7 @@ export function createListing({ upstream, rememberSources, hydrate, version, pre
   // there. A corpus that fails, other than for a listing that changed, is
   // left out; one the browser left stops all.
   async function lanePage(id, lane, predicates, limit, signal, budget, modality) {
+    const revision = records.revision;
     let { cursor, skip, last } = lane;
     try {
       for (let reads = 0; reads < 3; reads++) {
@@ -267,7 +268,7 @@ export function createListing({ upstream, rememberSources, hydrate, version, pre
         if (response.status !== 200) return { id, response };
         const items = response.data?.items || [];
         signal?.throwIfAborted();
-        rememberSources(items);
+        rememberSources(records.visible(items, revision));
         const at = last ? items.findIndex((r) => r.record_id === last) : -1;
         const from = at >= 0 ? at + 1 : Math.min(skip, items.length);
         const next = response.data?.next_page_cursor;
@@ -420,7 +421,6 @@ export function createListing({ upstream, rememberSources, hydrate, version, pre
     const response = hinted ? null : await browseOnce(ids, predicates, limit, cursor, modality, listBudget, signal);
     if (response?.status === 200) {
       signal?.throwIfAborted();
-      rememberSources(response.data?.items);
       return response.data;
     }
 
@@ -456,6 +456,9 @@ export function createListing({ upstream, rememberSources, hydrate, version, pre
           if (splitHints.size > MAX_SPLIT_HINTS) splitHints.delete(splitHints.keys().next().value);
         }
       }
+      // An empty page with a cursor is waiting for the next ordered head.
+      // The bounded image scan is only a last resort for an exhausted list.
+      if (split.next_page_cursor) return split;
       if (modality === "image" && !predicates.length && !split.items?.length) {
         const broadIds = (split.excluded_corpora || [])
           .filter((e) => e?.reason === "filter_too_broad" && e?.corpus_id)
@@ -514,9 +517,12 @@ export function createListing({ upstream, rememberSources, hydrate, version, pre
       const request = { ids, predicates, limit, cursor, modality };
       return coalesce(inFlight, key, signal, SEARCH_TIMEOUT_MS, async (shared) => {
         const { remaining } = createSearchBudget(shared);
+        const revision = records.revision;
         const { items = [], ...page } = await readPage(request, shared, remaining, splitKey);
-        const rows = await hydrate(items, shared, remaining);
-        return { ...page, rows };
+        const rows = await hydrate(records.visible(items, revision), shared, remaining);
+        const visible = revision === records.revision
+          ? rows : rows.filter(({ record }) => !records.droppedSince(record.record_id, revision));
+        return { ...page, rows: visible };
       }, SEARCH_TIMEOUT_MS);
     },
     dropCorpora(ids) {

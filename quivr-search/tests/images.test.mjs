@@ -901,7 +901,7 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
           query_blob_id: body.query_blob_id,
           mode: body.mode,
         });
-        if (body.corpus_ids.includes("legacy")) {
+        if (body.corpus_ids.includes("legacy") && body.query !== "coast") {
           if (body.mode === "lexical") {
             return { status: 200, data: { items: [] } };
           }
@@ -971,6 +971,14 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
   });
   assert.equal(singleLegacy.data.items.length, 0);
   assert.equal(calls.at(-1).mode, "lexical");
+
+  // An unsupported image encoder must not hide a corpus from text searches.
+  images.dropCorpora(["legacy"]);
+  const byBlob = await images.search({ query_blob_id: "blob_seed" });
+  assert.deepEqual(byBlob.data.excluded_corpora, [{ corpus_id: "legacy", fields: ["modality"] }]);
+  const byText = await images.search({ query: "coast" });
+  assert.deepEqual(calls.at(-1).corpus_ids, ["legacy", "photos"]);
+  assert.equal(byText.data.excluded_corpora, undefined);
 
   // 4. Transport failure on one corpus during fan-out does not abort hits from healthy corpora,
   //    and multi-candidate fast-path preserves true corpus ownership for hits missing corpus_id.
@@ -1325,6 +1333,35 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
   assert.ok(!fencedSearch.items.some((item) => item.record_id === "rec_02" || item.record_id === "rec_05"));
 });
 
+
+test("a withdrawal excludes late image search hits and gallery rows before hydration", async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const records = createRecordReads();
+  let calls = 0;
+  const images = createImages({
+    readable: async () => ["photos"],
+    records,
+    upstream: async (path) => {
+      if (++calls === 2) started.resolve();
+      await release.promise;
+      if (path === "/v0/search") return { status: 200, data: { items: [{
+        record_id: "photo", version_id: "ver_photo", rank: 1, title: "Harbour", caption: "At dawn",
+        source: { corpus_id: "photos" }, media: { part_key: "image", media_type: "image/jpeg" },
+      }] } };
+      return { status: 200, data: { items: [photoRecord("photo", "photos")] } };
+    },
+  });
+  const feed = images.feed(new URLSearchParams());
+  const search = images.search({ query: "harbour" });
+  await started.promise;
+  records.dropRecord("photo");
+  release.resolve();
+  assert.deepEqual((await search).data.items, []);
+  assert.deepEqual((await feed).items, []);
+  assert.equal(calls, 2);
+  assert.equal(records.sources.has("photo"), false);
+});
 
 test("a corpus drop cancels only image pages that include the dropped corpus", async () => {
   const archive = Promise.withResolvers();

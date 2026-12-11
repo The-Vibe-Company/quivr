@@ -21,6 +21,35 @@ function gate() {
 const pathname = (url: string) => new URL(url).pathname;
 const listing = (page: Page) => page.waitForRequest((r) => pathname(r.url()) === "/demo/explore");
 
+test("All refreshes the active list and preview only when the readable corpora change", async ({ page }) => {
+  const counts = gate();
+  const kept = engine.ws.articles[0];
+  engine.explorer.listed = ["rec_wport", kept.record_id];
+  let reads = 0;
+  page.on("request", (request) => {
+    if (pathname(request.url()) === "/demo/explore") reads++;
+  });
+  await page.route("**/demo/corpora**", async (route) => {
+    if (!new URL(route.request().url()).searchParams.has("counts"))
+      return route.fulfill({ json: { items: engine.ws.corpora, counts_refreshing: true } });
+    await counts.pending;
+    return route.fulfill({ json: { items: engine.ws.corpora.filter((c) => c.demo) } });
+  });
+  const preview = page.getByRole("complementary", { name: "Aperçu" }).getByRole("heading", { level: 2 });
+  try {
+    await page.goto("/?view=explorer&modality=text&q=port");
+    await expect(preview).toHaveText("Port reopens after three-day closure");
+    await expect(page.getByRole("button", { name: /Dépêches d’agence/ })).toBeVisible();
+    expect(reads).toBe(1);
+    engine.explorer.listed = [kept.record_id];
+  } finally {
+    counts.release();
+  }
+  await expect(page.getByRole("listbox", { name: "Documents" }).getByRole("option")).toHaveCount(1);
+  await expect(preview).toHaveText(kept.title);
+  expect(reads).toBe(2);
+});
+
 for (const view of ["feed", "explorer", "images"]) {
   test(`${view} waits for the session before requesting protected data`, async ({ page }) => {
     const session = gate();

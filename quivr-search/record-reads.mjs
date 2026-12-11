@@ -42,6 +42,13 @@ export function createRecordReads() {
   });
   const sources = new Recent();
   const scopes = new Map();
+  // A read begun before a withdrawal can still complete on another route.
+  // Keep the last invalidation per Record, bounded like the other caches.
+  const withdrawals = new Map();
+  let revision = 0;
+  let oldestTrustedRevision = 0;
+  const droppedSince = (recordId, since) => since !== revision &&
+    (since < oldestTrustedRevision || (withdrawals.get(recordId) ?? 0) > since);
   let lookupUnsupportedUntil = 0;
 
   function scopeOf(id) {
@@ -63,8 +70,23 @@ export function createRecordReads() {
       versionsByRecord.get(recordId).add(versionId);
     },
     dropRecord(recordId) {
+      if (!recordId) return;
       sources.delete(recordId);
       for (const id of versionsByRecord.get(recordId) || []) versions.delete(id);
+      withdrawals.delete(recordId);
+      withdrawals.set(recordId, ++revision);
+      if (withdrawals.size > MAX_ENTRIES) {
+        const oldest = withdrawals.keys().next().value;
+        oldestTrustedRevision = withdrawals.get(oldest);
+        withdrawals.delete(oldest);
+      }
+    },
+    get revision() {
+      return revision;
+    },
+    droppedSince,
+    visible(items, since) {
+      return since === revision ? items : items.filter((item) => !droppedSince(item?.record_id, since));
     },
     signal(ids, signal) {
       const signals = ids.map(scopeOf);

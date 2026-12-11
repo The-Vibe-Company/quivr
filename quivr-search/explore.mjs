@@ -666,12 +666,6 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       if (cached.ids.includes(id)) searchCache.delete(key);
     }
   }
-  function evictSearchCacheForRecord(recordId) {
-    if (!recordId || !searchCache.size) return;
-    for (const [key, cached] of searchCache) {
-      if (cached.value.rows.some((r) => r.record.record_id === recordId)) searchCache.delete(key);
-    }
-  }
   // Corpora as the engine describes them, served stale-while-revalidate past a minute.
   const corpora = new Map();
   const corporaInFlight = new Map();
@@ -794,10 +788,14 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       // A Version already cached is not read again with its Record.
       wanted.push(needsVersion ? { record_id: record, version_id: id } : { record_id: record });
     }
+    const revision = recordReads.revision;
     await recordReads.lookup(upstream, wanted, (entry, item) => {
+      if (recordReads.droppedSince(entry.record_id, revision)) {
+        absent.add(entry.record_id);
+        return;
+      }
       if (item?.record?.withdrawn) {
         recordReads.dropRecord(entry.record_id);
-        evictSearchCacheForRecord(entry.record_id);
         sharedSources?.delete(entry.record_id);
         absent.add(entry.record_id);
         return;
@@ -811,7 +809,6 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         rememberVersion(entry.record_id, entry.version_id, item.version);
       else if (item?.error && !item.error.retryable && ["not_found", "forbidden"].includes(item.error.code)) {
         recordReads.dropRecord(entry.record_id);
-        evictSearchCacheForRecord(entry.record_id);
         sharedSources?.delete(entry.record_id);
         absent.add(entry.record_id);
       }
@@ -820,7 +817,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   }
 
   const router = createSearchRouter({ upstream, records: recordReads, onRecovery: evictSearchCacheForCorpus });
-  const listing = createListing({ upstream, rememberSources, hydrate, version, prefetch });
+  const listing = createListing({ upstream, records: recordReads, rememberSources, hydrate, version, prefetch });
 
   // The best documents for a text under the predicates, as listing rows
   // would carry them: one per Record, in rank order. Repeated queries reuse a
@@ -831,7 +828,10 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   function getCachedSearchEntry(key) {
     const cached = searchCache.get(key);
     if (!cached) return undefined;
-    if (Date.now() - cached.at < SEARCH_CACHE_TTL_MS) {
+    const stale = cached.revision !== recordReads.revision &&
+      cached.value.rows.some((row) => recordReads.droppedSince(row.record.record_id, cached.revision));
+    if (!stale && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) {
+      cached.revision = recordReads.revision;
       searchCache.delete(key);
       searchCache.set(key, cached);
       return cached;
@@ -889,14 +889,15 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         const fresh = getCachedSearchEntry(key);
         if (fresh) return { data: fresh.value, entry: fresh, fromCache: true };
         const generation = searchCacheGeneration;
+        const revision = recordReads.revision;
         const value = await runSearch(ids, predicates, query, modality, profile, limit, sharedSignal, sharedSources);
         sharedSignal.throwIfAborted();
         // Do not pin degraded or legacy-fallback answers in cache so a recovering
         // encoder or rebuilt corpus is retried promptly.
         const isDegraded = Boolean(value.fallback || value.retrieval_profile?.degraded?.length);
         let entry = null;
-        if (!isDegraded && generation === searchCacheGeneration) {
-          entry = { at: Date.now(), value, ids: [...ids], built: null };
+        if (!isDegraded && generation === searchCacheGeneration && revision === recordReads.revision) {
+          entry = { at: Date.now(), revision, value, ids: [...ids], built: null };
           searchCache.delete(key);
           searchCache.set(key, entry);
           if (searchCache.size > MAX_SEARCH_CACHE) searchCache.delete(searchCache.keys().next().value);
@@ -909,6 +910,8 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
 
   async function runSearch(ids, predicates, query, modality, profile, limit, signal, sharedSources) {
     const { timeout: budget, remaining } = createSearchBudget(signal);
+    const revision = recordReads.revision;
+    const dropped = (id) => recordReads.droppedSince(id, revision);
 
     const routed = await router.search({ ids, predicates, query, modality, profile, limit }, signal, budget);
     if (!routed) return { rows: [] };
@@ -931,6 +934,8 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       throw failure(422, "Cette recherche est trop longue.");
     if (response.status === 422 && response.data?.code === "unsupported_search")
       throw failure(422, "La recherche par sens est indisponible. Réessayez par mots-clés.", "unsupported_search");
+    if (response.status === 401 || response.status === 403)
+      throw failure(403, "Corpus non autorisé.");
     if (response.status === 409)
       throw failure(409, "La recherche est en conflit. Réessayez.", response.data?.code);
     if (response.status === 422) throw failure(422, "Cette recherche n’est pas valide.");
@@ -939,7 +944,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     const seen = new Set();
     const hits = [...(response.data.items || [])]
       .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))
-      .filter((hit) => hit?.record_id && !seen.has(hit.record_id) && seen.add(hit.record_id));
+      .filter((hit) => hit?.record_id && !dropped(hit.record_id) && !seen.has(hit.record_id) && seen.add(hit.record_id));
     // A fan-out may merge multiple rankings. Only label a wholly abstained page.
     const lowConfidence = hits.length > 0 && hits.every(
       (hit) => typeof hit.explanation === "string" && hit.explanation.endsWith(" [newsroom:low_confidence=abstained]"),
@@ -999,7 +1004,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     let hydrationFailed = false;
     for (let index = 0; index < scopedHits.length; index++) {
       const hit = scopedHits[index];
-      if (absent.has(hit.record_id)) continue;
+      if (absent.has(hit.record_id) || dropped(hit.record_id)) continue;
       if (compact.has(hit.record_id)) {
         // Use the same row formatter as browsing without caching a partial
         // Version. Opening the Record reads its full Version and provenance.
@@ -1035,6 +1040,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, async () => {
           for (let next; !signal?.aborted && queueHead < queue.length && (next = queue[queueHead++]); ) {
             const [index, hit] = next;
+            if (dropped(hit.record_id)) continue;
             const readTimeout = remaining(READ_TIMEOUT_MS);
             if (!readTimeout) {
               hydrationFailed = true;
@@ -1106,7 +1112,8 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     if (hits.length > 0 && resolvedCount === 0 && hydrationFailed)
       throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
     const timing = parseServerTiming(response.serverTiming);
-    const rows = hydratedRows.filter((value) => value && ids.includes(value.record.source?.corpus_id));
+    const rows = hydratedRows.filter((value) =>
+      value && !dropped(value.record.record_id) && ids.includes(value.record.source?.corpus_id));
     return {
       rows,
       ...(lowConfidence && rows.length ? { low_confidence: true } : {}),
@@ -1158,17 +1165,17 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     for (const item of items) {
       if (item?.withdrawn) {
         recordReads.dropRecord(item.record_id);
-        evictSearchCacheForRecord(item.record_id);
       } else rememberSource(item?.record_id, item?.source);
     }
   }
   async function sourceOf(record, signal, timeout = READ_TIMEOUT_MS) {
     signal?.throwIfAborted();
     return coalesce(sourcesInFlight, record, signal, timeout, async (sharedSignal, sharedTimeout) => {
+      const revision = recordReads.revision;
       const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, sharedTimeout, sharedSignal);
+      if (recordReads.droppedSince(record, revision)) return null;
       if ([403, 404].includes(response.status) || response.data?.withdrawn) {
         recordReads.dropRecord(record);
-        evictSearchCacheForRecord(record);
         return null;
       }
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
@@ -1180,7 +1187,12 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
 
   // One count of field values, as the engine answers it.
   async function count(body, signal, modality) {
-    const read = (request) => upstream("/v0/facets", "POST", request, FACET_TIMEOUT_MS, signal);
+    const read = async (request) => {
+      signal.throwIfAborted();
+      const response = await upstream("/v0/facets", "POST", request, FACET_TIMEOUT_MS, signal);
+      signal.throwIfAborted();
+      return response;
+    };
     let response = await read(modality === "all" ? body : { ...body, modality });
     if (modality !== "all" && response.status === 422 && ["invalid_schema", "invalid_query"].includes(rejectionCode(response))) {
       const metadata = withModalityPredicates(body.filter?.metadata || [], modality);
@@ -1200,9 +1212,9 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
   // The current Version of each listed Record, in order; withdrawn ones left out.
   async function hydrate(records, signal, remaining) {
     signal?.throwIfAborted();
+    rememberSources(records);
     const shown = records.filter((r) => !r.withdrawn && r.current_version_id);
     if (!shown.length) return [];
-    rememberSources(shown);
     const readTimeout = () => {
       const ms = remaining(READ_TIMEOUT_MS);
       if (!ms) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
@@ -1342,6 +1354,16 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     return `event: ${event}\ndata: ${JSON.stringify(page)}\n\n`;
   }
 
+  // A page can wait for corpus descriptions or a previous SSE write after the
+  // search finishes. Recheck it at delivery without altering a shared page.
+  function visiblePage(page, revision) {
+    const items = recordReads.visible(page.items, revision);
+    if (items.length === page.items.length) return page;
+    const visible = { ...page, items };
+    if (!items.length) delete visible.low_confidence;
+    return visible;
+  }
+
   /**
    * GET /demo/explore/facets: fields and their bucket counts. Fast reads
    * may use engine snapshots or samples, and share a bounded SWR cache.
@@ -1386,7 +1408,15 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         timeline,
       });
     };
-    if (accuracy === "exact") return read(signal);
+    if (accuracy === "exact") {
+      // Unlike shared fast counts, exact reads have no in-flight cache
+      // entry for dropCorpora to cancel. Tie them to the selected scope.
+      const scope = recordReads.signal(ids, signal);
+      scope.throwIfAborted();
+      const value = await read(scope);
+      scope.throwIfAborted();
+      return value;
+    }
 
     // The same set of fields shares a count, even when callers display it
     // in a different order.
@@ -1455,6 +1485,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
     },
     /** GET /demo/explore: a page of documents, newest first, or a search's best (?q=). */
     async page(params, signal) {
+      const revision = recordReads.revision;
       const { ids, predicates, modality, query, profile, limit, cursor } = await parsePageParams(params);
       signal = recordReads.signal(ids, signal);
       const dataPromise = query
@@ -1484,8 +1515,11 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         if (signal) signal.removeEventListener("abort", abortCorpora);
         if (!infos) corporaController.abort();
       }
-      if (query) return (await resolveSearchPage(result, infos, modality, signal)).page;
-      return buildPage(result, infos, modality, signal);
+      const page = query
+        ? (await resolveSearchPage(result, infos, modality, signal)).page
+        : buildPage(result, infos, modality, signal);
+      signal.throwIfAborted();
+      return visiblePage(page, revision);
     },
     /**
      * GET /demo/explore/stream: progressive two-stage SSE search.
@@ -1493,14 +1527,32 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
      * - `fast` immediately when a distinct fast profile exists for a deep search
      * - `deep` once reranking completes (reusing cached versions/sources from fast)
      * - `done` when finished cleanly (including when deep fails after fast succeeded)
-     * - `error` only when no results could be emitted
+     * - `error` when no result could be emitted or the displayed scope was revoked
      */
     async stream(params, { onStart, onEvent, signal: clientSignal } = {}) {
+      const revision = recordReads.revision;
       const { ids, predicates, modality, query, profile, limit, cursor } = await parsePageParams(params);
       const signal = recordReads.signal(ids, clientSignal);
       signal.throwIfAborted();
       onStart?.();
       if (signal.aborted) return;
+
+      let delivered;
+      const sendPage = (stage, page, frames) => {
+        if (signal.aborted) return;
+        delivered = visiblePage(page, revision);
+        return onEvent?.(stage, delivered, sseFrameFor(stage, delivered, delivered === page ? frames : null));
+      };
+      const finish = (stage, degraded = false) => {
+        if (clientSignal?.aborted) return;
+        if (signal.aborted) return onEvent?.("error", serializeError(signal.reason));
+        if (delivered && visiblePage(delivered, revision) !== delivered) {
+          return onEvent?.("error", serializeError(failure(409, "Un document a été retiré. Réessayez.")));
+        }
+        return degraded
+          ? onEvent?.("done", { stage, degraded }, DONE_FRAMES.fastDegraded)
+          : onEvent?.("done", { stage }, DONE_FRAMES[stage]);
+      };
 
       let corporaController;
       let abortCorpora;
@@ -1556,18 +1608,14 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
               const result = await searchWithEntry(ids, predicates, query, modality, profile, limit, signal);
               const infos = await resolveCorpora();
               const { page, frames } = await resolveSearchPage(result, infos, modality, signal);
-              if (signal.aborted) return;
-              await onEvent?.(stage, page, sseFrameFor(stage, page, frames));
+              await sendPage(stage, page, frames);
             } else {
               const data = await listing.list(ids, predicates, PAGE, cursor, modality, signal);
               const infos = await resolveCorpora();
               const page = buildPage(data, infos, modality, signal);
-              if (signal.aborted) return;
-              await onEvent?.(stage, page, sseFrameFor(stage, page, null));
+              await sendPage(stage, page, null);
             }
-            if (!signal.aborted) {
-              await onEvent?.("done", { stage }, stage === "fast" ? DONE_FRAMES.fast : DONE_FRAMES.deep);
-            }
+            await finish(stage);
           } catch (error) {
             if (clientSignal?.aborted) return;
             await onEvent?.("error", serializeError(error));
@@ -1587,9 +1635,8 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
               modality,
               signal,
             );
-            if (signal.aborted) return;
-            await onEvent?.("deep", deepPage, sseFrameFor("deep", deepPage, frames));
-            if (!signal.aborted) await onEvent?.("done", { stage: "deep" }, DONE_FRAMES.deep);
+            await sendPage("deep", deepPage, frames);
+            await finish("deep");
           } catch (error) {
             if (clientSignal?.aborted) return;
             await onEvent?.("error", serializeError(error));
@@ -1632,11 +1679,8 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         let deepError = null;
         // Serialize SSE writes so fast and deep frames never interleave out of order.
         let writeChain = Promise.resolve();
-        const emit = (event, payload, rawFrame) => {
-          writeChain = writeChain.then(() => {
-            if (signal.aborted) return;
-            return onEvent?.(event, payload, rawFrame);
-          });
+        const emit = (event, page, frames) => {
+          writeChain = writeChain.then(() => sendPage(event, page, frames));
           return writeChain;
         };
 
@@ -1644,7 +1688,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
           async ({ page: fastPage, frames }) => {
             if (signal.aborted || emittedDeep) return;
             emittedFast = true;
-            await emit("fast", fastPage, sseFrameFor("fast", fastPage, frames));
+            await emit("fast", fastPage, frames);
           },
           (error) => {
             fastError = error;
@@ -1659,7 +1703,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
             if (!emittedFast && !fastController.signal.aborted) {
               fastController.abort(new Error("superseded by deep"));
             }
-            await emit("deep", deepPage, sseFrameFor("deep", deepPage, frames));
+            await emit("deep", deepPage, frames);
           },
           (error) => {
             deepError = error;
@@ -1671,10 +1715,10 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
         if (clientSignal?.aborted) return;
 
         if (emittedDeep) {
-          await onEvent?.("done", { stage: "deep" }, DONE_FRAMES.deep);
-        } else if (emittedFast) {
-          // Deep failed or timed out after fast succeeded: keep fast results cleanly.
-          await onEvent?.("done", { stage: "fast", degraded: true }, DONE_FRAMES.fastDegraded);
+          await finish("deep");
+        } else if (emittedFast && ![403, 409].includes(deepError?.status)) {
+          // A transient failure can keep fast results. Lost access cannot.
+          await finish("fast", true);
         } else {
           await onEvent?.("error", serializeError(signal.aborted ? signal.reason : (deepError || fastError)));
         }
@@ -1719,15 +1763,16 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
      * descriptions (the engine serves no file's bytes).
      */
     async record(id, clientSignal) {
+      const revision = recordReads.revision;
       const response = await readDetail(recordsInFlight, id, `/v0/records/${encodeURIComponent(id)}`, clientSignal);
       clientSignal?.throwIfAborted();
       if (response.status >= 500) throw failure(503, "Ce document est momentanément indisponible. Réessayez.");
       const record = response.data;
       if ([403, 404].includes(response.status) || record?.withdrawn) {
         recordReads.dropRecord(id);
-        evictSearchCacheForRecord(id);
       }
-      if (response.status !== 200 || record?.withdrawn || !(await readable()).includes(record.source?.corpus_id))
+      if (response.status !== 200 || record?.withdrawn || !(await readable()).includes(record.source?.corpus_id) ||
+          recordReads.droppedSince(id, revision))
         throw failure(404, "Document introuvable.");
       const signal = recordReads.signal([record.source.corpus_id], clientSignal);
       signal.throwIfAborted();
@@ -1741,6 +1786,7 @@ export function createExplorer({ upstream, readable, picked: pickedOf, demo, his
       };
       const [{ current, blobs }, info] = await Promise.all([readVersion(), corpus(record.source.corpus_id, signal)]);
       signal.throwIfAborted();
+      if (recordReads.droppedSince(id, revision)) throw failure(404, "Document introuvable.");
       // The current Version heads the history, even one read long ago.
       if (current) history.note(id, current.version_id, current.accepted_at);
       return {

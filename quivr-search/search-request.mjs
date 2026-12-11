@@ -92,7 +92,7 @@ function awaitWaiter(entry, signal, timeout, ceiling = READ_TIMEOUT_MS) {
 
 // Coalesce concurrent reads under an independent AbortController and shared
 // ceiling so one caller's abort or tighter timeout never cancels other joined
-// callers. Upstream is aborted only when every waiter detaches.
+// callers. Upstream stops when every waiter detaches or the shared task fails.
 export function coalesce(inFlight, key, signal, timeout, run, ceiling = READ_TIMEOUT_MS) {
   signal?.throwIfAborted();
   let entry = inFlight.get(key);
@@ -103,6 +103,10 @@ export function coalesce(inFlight, key, signal, timeout, run, ceiling = READ_TIM
     entry.promise = (async () => {
       try {
         return await run(controller.signal, ceiling);
+      } catch (error) {
+        // A failed fan-out can leave sibling reads and queued work behind.
+        controller.abort(error);
+        throw error;
       } finally {
         entry.done = true;
         if (inFlight.get(key) === entry) inFlight.delete(key);

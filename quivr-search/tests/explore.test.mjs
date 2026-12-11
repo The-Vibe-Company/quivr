@@ -470,10 +470,19 @@ test("Explorer page forwards abort signal and stops follow-up hydration when cli
 test("Explorer facets propagates abort signal across multiple corpora without passing array indices", async () => {
   const controller = new AbortController();
   const seenSignals = [];
+  const records = createRecordReads();
+  const started = Promise.withResolvers();
+  let pending;
   const explorer = createExplorer({
+    records,
     upstream: async (path, _method, body, _timeout, signal) => {
       seenSignals.push({ path, signal });
       if (path === "/v0/facets") {
+        if (pending) {
+          started.resolve(signal);
+          await pending.promise;
+          return { status: 200, data: { items: [{ field: "metadata.source", buckets: [at("old", 3)] }] } };
+        }
         return {
           status: 200,
           data: { items: body.fields.map((f) => ({ field: f.field, buckets: [] })) },
@@ -489,13 +498,29 @@ test("Explorer facets propagates abort signal across multiple corpora without pa
   assert.equal(corpusCalls.length, 2);
   assert.ok(corpusCalls.every((c) => c.signal instanceof AbortSignal));
 
+  // The transport can finish after a corpus was removed, even after its
+  // signal was cancelled. No exact count from that scope may be delivered.
+  pending = Promise.withResolvers();
+  const exact = explorer.facets(new URLSearchParams({ field: "metadata.source", accuracy: "exact" }), controller.signal);
+  const scope = await started.promise;
+  const dropped = new Set(["c2"]);
+  records.dropCorpora(dropped);
+  explorer.dropCorpora(dropped);
+  pending.resolve();
+  await assert.rejects(exact, { status: 409 });
+  assert.equal(scope.aborted, true);
+  assert.equal(controller.signal.aborted, false);
+
   // Aborting the sole caller propagates abort to in-flight coalesced /v0/corpora/ calls.
   const abortController = new AbortController();
   const abortedSignals = [];
+  const bothStarted = Promise.withResolvers();
+  let requests = 0;
   const abortExplorer = createExplorer({
     upstream: async (path, _method, _body, _timeout, signal) => {
       if (path.startsWith("/v0/corpora/")) {
         return new Promise((_resolve, reject) => {
+          if (++requests === 2) bothStarted.resolve();
           signal.addEventListener("abort", () => {
             abortedSignals.push(path);
             reject(signal.reason);
@@ -508,7 +533,7 @@ test("Explorer facets propagates abort signal across multiple corpora without pa
     demo: () => "c1",
   });
   const pendingFacets = abortExplorer.facets(new URLSearchParams(), abortController.signal);
-  await new Promise((resolve) => setImmediate(resolve));
+  await bothStarted.promise;
   abortController.abort();
   await assert.rejects(pendingFacets, (err) => err.name === "AbortError");
   assert.deepEqual(abortedSignals.toSorted(), ["/v0/corpora/c1", "/v0/corpora/c2"]);
@@ -1743,6 +1768,73 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
   assert.equal(orphanedVersionAborted, true, "missing source must abort orphaned version prefetch instead of waiting");
 });
 
+test("Explorer discards late list and detail answers for a withdrawn Record", async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const records = createRecordReads();
+  const item = imageRecord("removed", "c1");
+  let pending = 0;
+  const explorer = createExplorer({
+    records,
+    picked: async () => ["c1"],
+    readable: async () => ["c1"],
+    demo: () => "c1",
+    history: createHistory(),
+    upstream: async (path) => {
+      if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus" } };
+      if (path.startsWith("/v0/records?") || path === "/v0/records/removed") {
+        if (++pending === 2) started.resolve();
+        await release.promise;
+        return { status: 200, data: path.includes("?") ? { items: [item] } : item };
+      }
+      return { status: 200, data: imageVersion("removed", "Photo") };
+    },
+  });
+  const list = explorer.page(new URLSearchParams());
+  const detail = explorer.record("removed");
+  await started.promise;
+  records.dropRecord("removed");
+  release.resolve();
+  await assert.rejects(detail, { status: 404 });
+  assert.deepEqual((await list).items, []);
+  assert.equal(records.sources.has("removed"), false);
+  assert.equal(records.getVersion("removed", item.current_version_id), undefined);
+});
+
+test("Explorer cancels sibling version reads when a shared listing fails", async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const records = createRecordReads();
+  const items = Array.from({ length: 20 }, (_, i) => imageRecord("r" + i, "c1"));
+  const explorer = createExplorer({
+    records,
+    picked: async () => ["c1"],
+    demo: () => "c1",
+    history: createHistory(),
+    upstream: async (path, _method, _body, _timeout, signal) => {
+      if (path.startsWith("/v0/records?")) return { status: 200, data: { items } };
+      if (path === "/v0/records/lookup") return { status: 405 };
+      if (path === "/v0/records/r0/versions/ver_r0") {
+        await started.promise;
+        return { status: 503 };
+      }
+      if (path.includes("/versions/")) {
+        started.resolve(signal);
+        await release.promise;
+        signal.throwIfAborted();
+        return { status: 200, data: imageVersion(path.split("/")[3], "Photo") };
+      }
+      return { status: 200, data: { name: "Corpus" } };
+    },
+  });
+  const page = explorer.page(new URLSearchParams());
+  const sibling = await started.promise;
+  await assert.rejects(page, { status: 503 });
+  release.resolve();
+  assert.equal(sibling.aborted, true);
+  assert.equal(records.getVersion("r1", "ver_r1"), undefined);
+});
+
 // A fake engine of 100 Records in one corpus. Search "a" hits the first 50,
 // "b" the next 50. `lookup` says how POST /v0/records/lookup answers:
 // "supported", "405" (an engine before it) or "503" (a passing failure).
@@ -2035,23 +2127,21 @@ test("Explorer page runs corpus() concurrently with search() and avoids duplicat
 });
 
 test("Explorer resumes a split modality listing through empty upstream pages without reordering corpora", async () => {
-  const metadata = [{ field: "desk", any_of: ["news"] }];
-  let unavailableReads = 0;
+  const reads = [];
   const missing = { corpus_id: "unmapped", fields: ["desk"] };
-  const excluded = [missing, { corpus_id: "unavailable", reason: "unavailable", fields: [] }];
   const explorer = createExplorer({
     upstream: async (path) => {
       if (path.startsWith("/v0/records?")) {
         const query = new URL(path, "http://local").searchParams;
         const corpus = query.get("corpus_ids");
-        assert.equal(query.get("modality"), "image");
-        assert.deepEqual(JSON.parse(query.get("metadata")), metadata);
-        if (corpus.includes(",")) return { status: 422, data: { code: "filter_too_broad" } };
+        reads.push(query);
+        if (corpus.includes(",") || (corpus === "wide" && query.has("modality")))
+          return { status: 422, data: { code: "filter_too_broad" } };
+        // A broad corpus has an image, but scanning it too early would
+        // replace the pending cursor and make both newer images unreachable.
+        if (corpus === "wide") return { status: 200, data: { items: [imageRecord("rec_wide", "wide")] } };
         if (corpus === "unmapped") return { status: 200, data: { items: [], excluded_corpora: [missing] } };
-        if (corpus === "unavailable") {
-          unavailableReads++;
-          return { status: 503, data: { code: "unavailable" } };
-        }
+        if (corpus === "unavailable") return { status: 503, data: { code: "unavailable" } };
         if (corpus === "first") {
           const cursor = Number(query.get("page_cursor"));
           if (cursor < 4) return { status: 200, data: { items: [], next_page_cursor: String(cursor + 1) } };
@@ -2063,26 +2153,45 @@ test("Explorer resumes a split modality listing through empty upstream pages wit
         return { status: 200, data: imageVersion("rec_old", "Old photo", "2026-10-04T08:00:00Z") };
       if (path === "/v0/records/rec_new/versions/ver_rec_new")
         return { status: 200, data: imageVersion("rec_new", "New photo", "2026-10-05T08:00:00Z") };
+      if (path === "/v0/records/rec_wide/versions/ver_rec_wide")
+        return { status: 200, data: imageVersion("rec_wide", "Archive photo", "2026-10-01T08:00:00Z") };
       return { status: 200, data: { effective_retrieval: { fields: [] } } };
     },
-    picked: async () => ["first", "second", "unavailable", "unmapped"],
+    picked: async (params) => params.get("corpora").split(","),
     demo: () => "first",
     history: { note() {}, of: () => [] },
   });
-  const params = new URLSearchParams({
-    modality: "image",
-    metadata: JSON.stringify(metadata),
-  });
-  const first = await explorer.page(params);
-  assert.deepEqual(first.items, []);
-  assert.ok(first.next_cursor);
-  assert.deepEqual(first.excluded_corpora, excluded);
-  params.set("cursor", first.next_cursor);
-  const next = await explorer.page(params);
-  assert.deepEqual(idsOf(next), ["rec_new", "rec_old"]);
-  assert.equal(next.next_cursor, undefined);
-  assert.deepEqual(next.excluded_corpora, excluded);
-  assert.equal(unavailableReads, 1);
+  for (const { corpora, metadata, excluded } of [
+    {
+      corpora: "first,second,unavailable,unmapped",
+      metadata: [{ field: "desk", any_of: ["news"] }],
+      excluded: [missing, { corpus_id: "unavailable", reason: "unavailable", fields: [] }],
+    },
+    {
+      corpora: "wide,first,second",
+      excluded: [{ corpus_id: "wide", reason: "filter_too_broad", fields: [] }],
+    },
+  ]) {
+    reads.length = 0;
+    const params = new URLSearchParams({ modality: "image", corpora });
+    if (metadata) params.set("metadata", JSON.stringify(metadata));
+    const first = await explorer.page(params);
+    assert.deepEqual(first.items, []);
+    assert.ok(first.next_cursor);
+    assert.deepEqual(first.excluded_corpora, excluded);
+    params.set("cursor", first.next_cursor);
+    const next = await explorer.page(params);
+    assert.deepEqual(idsOf(next), ["rec_new", "rec_old"]);
+    assert.equal(next.next_cursor, undefined);
+    assert.deepEqual(next.excluded_corpora, excluded);
+    const lane = (id) => reads.filter((query) => query.get("corpus_ids") === id);
+    for (const { corpus_id } of excluded) assert.equal(lane(corpus_id).length, 1);
+    assert.deepEqual(lane("first").map((query) => query.get("page_cursor")), [null, "1", "2", "3", "4"]);
+    for (const query of reads) {
+      assert.equal(query.get("modality"), "image");
+      assert.deepEqual(JSON.parse(query.get("metadata")), metadata ?? null);
+    }
+  }
 });
 
 test("text search retries only the native modality refusal with legacy source types", async () => {
@@ -3202,7 +3311,7 @@ test("Explorer modality=text caches negative modality support, revalidates in ba
         if (!rebuilt && body.corpus_ids.includes("legacy") && body.filter?.modalities?.includes("text")) {
           return { status: 422, data: { code: "modality_filter_unavailable" } };
         }
-        if (body.corpus_ids.includes("modern") && body.filter?.modalities?.includes("image")) {
+        if (body.profile !== "deep" && body.corpus_ids.includes("modern") && body.filter?.modalities?.includes("image")) {
           return { status: 422, data: { code: "unsupported_search" } };
         }
         return {
@@ -3253,8 +3362,12 @@ test("Explorer modality=text caches negative modality support, revalidates in ba
     { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
   ]);
 
-  // 3. Caching modern as image-unsupported must NOT poison its text modality cache.
+  // 3. A search unsupported by one profile can work with another. It
+  // also says nothing about the modality cache for a text search.
   await explorer.page(new URLSearchParams({ q: "ships", modality: "image" }));
+  const deep = await explorer.page(new URLSearchParams({ q: "ships", modality: "image", profile: "deep" }));
+  assert.deepEqual(calls.at(-1).corpus_ids, ["legacy", "modern"]);
+  assert.equal(deep.excluded_corpora, undefined);
   const beforeThird = calls.length;
   await explorer.page(new URLSearchParams({ q: "docks", modality: "text" }));
   assert.equal(calls.length, beforeThird + 1);
@@ -3334,8 +3447,10 @@ test("Explorer search() coalesces concurrent queries with abort isolation, cache
   let degradeNext = false;
   let withdrawnRecord = false;
   let activeCorpora = ["c1"];
+  const records = createRecordReads();
 
   const explorer = createExplorer({
+    records,
     upstream: async (path, _method, body, _timeout, signal) => {
       if (path === "/v0/search") {
         searchCalls.push(body);
@@ -3468,13 +3583,102 @@ test("Explorer search() coalesces concurrent queries with abort isolation, cache
   assert.equal(searchCalls.length, MAX_SEARCH_CACHE + 1);
   await explorer.page(new URLSearchParams({ q: "lru_1" }));
   assert.equal(searchCalls.length, MAX_SEARCH_CACHE + 2, "least recently used search entry must be evicted");
+
+  // Even with an empty LRU, a late engine result must not undo a withdrawal.
+  explorer.dropCorpora(new Set(["c1"]));
+  searchGate = Promise.withResolvers();
+  searchStarted = Promise.withResolvers();
+  const lateParams = new URLSearchParams({ q: "late" });
+  const late = explorer.page(lateParams);
+  await searchStarted.promise;
+  withdrawnRecord = true;
+  await assert.rejects(explorer.record("rec_late"), { status: 404 });
+  searchGate.resolve();
+  assert.deepEqual((await late).items, []);
+  assert.equal(records.sources.has("rec_late"), false);
+  withdrawnRecord = false;
+  const beforeRestore = searchCalls.length;
+  assert.deepEqual((await explorer.page(lateParams)).items.map((i) => i.record_id), ["rec_late"]);
+  assert.equal(searchCalls.length, beforeRestore + 1, "a fresh engine answer is required after withdrawal");
+});
+
+const PROFILES_DEFAULT_DEEP = [
+  { name: "deep", aliases: ["deep", "default"], provider: { kind: "plugin", plugin_id: "rerank" } },
+  { name: "default", aliases: ["fast"], provider: { kind: "engine" } },
+];
+
+test("Explorer stream() rechecks queued frames and invalidates fast results on lost access", async () => {
+  const records = createRecordReads();
+  let releaseDeep = Promise.withResolvers();
+  let deepStatus = 200;
+  const items = ["rec_a", "rec_b"].map((id, rank) => ({
+    record_id: id, rank, version_id: "v_" + id, source: { corpus_id: "c1" }, title: id,
+  }));
+  const explorer = createExplorer({
+    records,
+    profiles: async () => ({ status: 200, data: { items: PROFILES_DEFAULT_DEEP } }),
+    picked: async () => ["c1"],
+    demo: () => "c1",
+    history: createHistory(),
+    upstream: async (path, _method, body) => {
+      if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus" } };
+      assert.equal(path, "/v0/search");
+      if (body.profile !== "fast") {
+        await releaseDeep.promise;
+        if (deepStatus !== 200) return { status: deepStatus, data: {} };
+      }
+      return { status: 200, data: { items } };
+    },
+  });
+
+  // Let deep complete while the transport is still writing fast.
+  const writingFast = Promise.withResolvers();
+  const finishFast = Promise.withResolvers();
+  const params = new URLSearchParams({ q: "queued", profile: "deep" });
+  const queued = [];
+  const stream = explorer.stream(params, {
+    onEvent(event, data, frame) {
+      queued.push({ event, data, frame });
+      if (event === "fast") {
+        writingFast.resolve();
+        return finishFast.promise;
+      }
+    },
+  });
+  await writingFast.promise;
+  releaseDeep.resolve();
+  assert.equal((await explorer.page(params)).items.length, 2);
+  records.dropRecord("rec_b");
+  finishFast.resolve();
+  await stream;
+  assert.deepEqual(queued.map((e) => e.event), ["fast", "deep", "done"]);
+  assert.deepEqual(queued[1].data.items.map((item) => item.record_id), ["rec_a"]);
+  assert.ok(!queued[1].frame.includes("rec_b"));
+
+  for (const [cause, status, expected] of [
+    ["scope", 200, 409], ["withdrawal", 503, 409], ["denied", 403, 403], ["conflict", 409, 409],
+  ]) {
+    releaseDeep = Promise.withResolvers();
+    deepStatus = status;
+    const events = [];
+    await explorer.stream(new URLSearchParams({ q: cause, profile: "deep" }), {
+      onEvent(event, data) {
+        events.push([event, data.status]);
+        if (event !== "fast") return;
+        if (cause === "scope") {
+          const dropped = new Set(["c1"]);
+          records.dropCorpora(dropped);
+          explorer.dropCorpora(dropped);
+        }
+        if (cause === "withdrawal") records.dropRecord("rec_b");
+        releaseDeep.resolve();
+      },
+    });
+    assert.deepEqual(events, [["fast", undefined], ["error", expected]], cause);
+  }
 });
 
 test("Explorer stream() runs progressive fast+deep concurrently, reuses fast hydration, handles deep-first/failures, and cancels both on abort", async () => {
-  const PROFILES_DEFAULT_DEEP = [
-    { name: "deep", aliases: ["deep", "default"], provider: { kind: "plugin", plugin_id: "rerank" } },
-    { name: "default", aliases: ["fast"], provider: { kind: "engine" } },
-  ];
   const PROFILES_SINGLE = [{ name: "default", provider: { kind: "engine" } }];
   let currentProfiles = PROFILES_DEFAULT_DEEP;
 

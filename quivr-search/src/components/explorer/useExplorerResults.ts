@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   fetchExplore,
+  invalidatesExplorer,
   preserveStageLead,
   reconcileExplorePage,
   streamExplore,
@@ -11,7 +12,7 @@ import {
   type SearchTarget,
 } from "../../lib/explore";
 import { searchImages, type ImagesSearchResponse } from "../../lib/images";
-import { recentExplore } from "../../lib/recordCache";
+import { clearExplorerCache, recentExplore } from "../../lib/recordCache";
 import { APIError } from "../../lib/search";
 import { pageLead } from "./wireDays";
 
@@ -57,6 +58,7 @@ async function readPage(
 ) {
   const options = { q, modality, profile };
   let previous: Results | undefined;
+  let naturalLead: PageLead | undefined;
   let cacheable = true;
   const data = progressive
     ? await streamExplore(reading, predicates, options, {
@@ -64,9 +66,10 @@ async function readPage(
           signal.throwIfAborted();
           const page = reconcileExplorePage(previous?.page ?? null, incoming);
           const display = !previous ? "first" : page.items === previous.page.items ? "unchanged" : "reranked";
+          if (!naturalLead || display !== "unchanged") naturalLead = pageLead(page.items);
           const lead = previous && display === "unchanged"
             ? previous.lead
-            : preserveStageLead(previous?.lead, pageLead(page.items), page.items);
+            : preserveStageLead(previous?.lead, naturalLead, page.items);
           previous = { page, lead };
           cacheable = stage === "deep";
           show(previous, display, !cacheable);
@@ -74,8 +77,9 @@ async function readPage(
       }, signal)
     : await fetchExplore(reading, predicates, options, signal);
   signal.throwIfAborted();
-  // JSON (including a server without SSE) has no intermediate stages.
-  const final = previous ?? { page: data, lead: pageLead(data.items) };
+  // The temporary fast-stage anchor belongs to the mounted list. A cached
+  // page starts with its own first result, as a fresh JSON result would.
+  const final = { page: previous?.page ?? data, lead: naturalLead ?? pageLead(data.items) };
   if (!previous) show(final, "first", false);
   return { final, cacheable };
 }
@@ -84,6 +88,7 @@ async function readPage(
 export function useExplorerResults(options: Options) {
   const { reading, predicates, q, modality, profile, enabled, blobId, onUnauthorized } = options;
   const visual = blobId !== null;
+  const readable = recentExplore.signal;
   const parallel = modality === "all" && !!q && !visual;
   const listKey = useMemo(() => keyFor({ reading, predicates, q, modality, profile }),
     [reading, predicates, q, modality, profile]);
@@ -103,6 +108,19 @@ export function useExplorerResults(options: Options) {
     recentExplore.clear();
     setAttempt((n) => n + 1);
   }, []);
+  const reportError = useCallback((e: unknown) => {
+    setRefining(false);
+    if (invalidatesExplorer(e)) {
+      reads.current?.abort();
+      clearExplorerCache();
+      setResults(null);
+      setStrip(null);
+      setMore("idle");
+      if (e instanceof APIError && e.status === 401) return onUnauthorized();
+    }
+    setError(e instanceof APIError ? e.message : "Les documents ne s’affichent pas.");
+    setStatus("error");
+  }, [onUnauthorized]);
 
   const wasVisual = useRef(visual);
   useEffect(() => {
@@ -118,11 +136,11 @@ export function useExplorerResults(options: Options) {
     blobId: string; scope: string; attempt: number; data?: ImagesSearchResponse; error?: string;
   } | null>(null);
   useEffect(() => {
-    if (!blobId) {
+    if (!blobId || readable.aborted) {
       setMatches(null);
       return;
     }
-    const controller = new AbortController();
+    const controller = recentExplore.startRead();
     const { signal } = controller;
     onStart();
     searchImages({ query_blob_id: blobId, ...(scope ? { corpora: scope.split(",") } : {}), limit: VISUAL_LIMIT }, signal)
@@ -133,19 +151,20 @@ export function useExplorerResults(options: Options) {
       })
       .catch((e) => {
         if (signal.aborted) return;
+        if (invalidatesExplorer(e)) clearExplorerCache();
         if (e instanceof APIError && e.status === 401) return onUnauthorized();
         setMatches({ blobId, scope, attempt, error: e instanceof APIError ? e.message : "Les images ne s’affichent pas." });
       });
     return () => controller.abort();
-  }, [blobId, scope, attempt, onUnauthorized]);
+  }, [blobId, scope, attempt, onUnauthorized, readable]);
 
   // Capability hints arriving during a read apply to the next query.
   const currentQuery = useEffectEvent(() => options);
   useEffect(() => {
-    if (!enabled || visual) return;
+    if (!enabled || visual || readable.aborted) return;
     const query = currentQuery();
     const { progressive, stripProfile, textOnly } = query;
-    const controller = new AbortController();
+    const controller = recentExplore.startRead();
     const { signal } = controller;
     reads.current = controller;
     onStart();
@@ -169,14 +188,7 @@ export function useExplorerResults(options: Options) {
     setStatus("loading");
     setStrip(null);
     const showError = (e: unknown) => {
-      if (signal.aborted) return;
-      setRefining(false);
-      if (e instanceof APIError && e.status === 401) {
-        controller.abort();
-        return onUnauthorized();
-      }
-      setError(e instanceof APIError ? e.message : "Les documents ne s’affichent pas.");
-      setStatus("error");
+      if (!signal.aborted) reportError(e);
     };
     const loadMain = async () => {
       try {
@@ -195,7 +207,7 @@ export function useExplorerResults(options: Options) {
         if (!signal.aborted) setStrip({ key: listKey, page });
         return page;
       } catch (e) {
-        if (e instanceof APIError && e.status === 401) showError(e);
+        if (invalidatesExplorer(e)) showError(e);
         if (!signal.aborted) setStrip({ key: listKey });
       }
     };
@@ -223,7 +235,7 @@ export function useExplorerResults(options: Options) {
     };
     void load().catch(showError);
     return () => controller.abort();
-  }, [listKey, attempt, enabled, visual, parallel, onUnauthorized]);
+  }, [listKey, attempt, enabled, visual, parallel, reportError, readable]);
 
   const pageCurrent = results?.key === listKey;
   // Search results are bounded. Only browsing can continue from a cursor.
@@ -244,7 +256,7 @@ export function useExplorerResults(options: Options) {
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
-        if (e instanceof APIError && e.status === 401) return onUnauthorized();
+        if (invalidatesExplorer(e)) return reportError(e);
         setMore("error");
       })
       .finally(() => {

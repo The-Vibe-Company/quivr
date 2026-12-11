@@ -366,6 +366,11 @@ function parseSSEBlock(block: string): { event: string; data: string } | null {
   return { event, data: dataLines.join("\n") };
 }
 
+/** A temporary failure can keep a previous result. A scope change cannot. */
+export function invalidatesExplorer(error: unknown) {
+  return error instanceof APIError && [401, 403, 409].includes(error.status);
+}
+
 /**
  * Progressive two-stage SSE search over `GET /demo/explore/stream`.
  * Emits `fast` results as soon as they arrive and `deep` once reranked,
@@ -508,7 +513,7 @@ async function readExploreStream(
   }
 
   if (signal?.aborted) signal.throwIfAborted();
-  if (streamError && !latest) throw streamError;
+  if (streamError && (!latest || invalidatesExplorer(streamError))) throw streamError;
   if (latest) return latest;
   throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
 }

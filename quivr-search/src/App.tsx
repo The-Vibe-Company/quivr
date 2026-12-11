@@ -38,7 +38,7 @@ import { needsCheck } from "./lib/format";
 import { currentTheme, onSystemTheme, saveTheme, type Theme } from "./lib/theme";
 import { ChartTip } from "./components/ChartTip";
 import { fetchCorpora, scopeOf, type Corpus } from "./lib/corpora";
-import { clearFacetCache, syncFacetScope } from "./lib/facetCache";
+import { clearExplorerScope, syncFacetScope } from "./lib/facetCache";
 import type { SearchProfile } from "./types";
 import type { AgentHandoff, AgentSession, CitationAnchor } from "./lib/agent";
 
@@ -285,8 +285,7 @@ export default function App() {
     };
   }, []);
   const onUnauthorized = useCallback(() => {
-    clearFacetCache();
-    void import("./lib/recordCache").then((cache) => cache.clearExplorerCache()).catch(() => {});
+    clearExplorerScope();
     void import("./lib/history").then((cache) => cache.clearHistoryCache()).catch(() => {});
     setAuth("login");
   }, []);
@@ -408,6 +407,7 @@ function Dashboard({
   // Whether the corpora were read, or could not be: the Explorer types its
   // restored filters with them, and goes on without them on a failure.
   const [corporaRead, setCorporaRead] = useState(false);
+  const [explorerScope, setExplorerScope] = useState(0);
   const [feedCorpora, setFeedCorpora] = useState<string[]>(() =>
     initial.view === "feed" && initial.corpora.length ? initial.corpora : [corpus],
   );
@@ -501,7 +501,17 @@ function Dashboard({
     const applyCorpora = (items: Corpus[]) => {
       listedFor.current = corpus;
       const known = new Set(items.map((c) => c.corpus_id));
-      syncFacetScope(known);
+      if (syncFacetScope(known)) {
+        // Remount the detail, gallery, audio player and live facet readers
+        // together. The first corpus discovery keeps the cold list intact.
+        setExplorerScope((scope) => scope + 1);
+        openExplored(null);
+        setExplorerParams((current) => {
+          const params = new URLSearchParams(current);
+          params.delete("selected");
+          return params.toString();
+        });
+      }
       setAllCorpora(items);
       // A corpus the address names that the demo no longer reads is dropped.
       setFeedCorpora((ids) => {
@@ -533,7 +543,7 @@ function Dashboard({
         setCorporaRead(true);
       });
     return () => controller.abort();
-  }, [corpus, inExplorer, onUnauthorized]);
+  }, [corpus, inExplorer, onUnauthorized, openExplored]);
   useEffect(() => {
     const controller = new AbortController();
     Promise.resolve().then(() => {
@@ -916,6 +926,7 @@ function Dashboard({
             />
           ) : page === "explorer" ? (
             <ExplorerView
+              key={explorerScope}
               corpus={corpus}
               corpora={allCorpora}
               corporaRead={corporaRead}

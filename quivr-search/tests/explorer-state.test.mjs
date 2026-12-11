@@ -401,6 +401,16 @@ test("streamExplore parses chunked SSE stages, falls back to fetchExplore when u
   const keptFast = await streamExplore(["c1"], [], { q: "port" });
   assert.deepEqual(keptFast.items.map((i) => i.record_id), ["r1"]);
 
+  // A change in the authorized scope supersedes any result already displayed.
+  for (const status of [401, 403, 409]) {
+    t.mock.method(globalThis, "fetch", async () =>
+      new Response(streamFrom([fastBytes, `event: error\ndata: {"status":${status}}\n\n`]), {
+        headers: { "Content-Type": "text/event-stream" },
+      }),
+    );
+    await assert.rejects(streamExplore(["c1"], [], { q: "port" }), { status });
+  }
+
   // 5. event: error with no prior stage rejects with APIError.
   t.mock.method(globalThis, "fetch", async () =>
     new Response(

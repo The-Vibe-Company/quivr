@@ -1072,6 +1072,7 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
   let releaseDeep!: () => void;
   let deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
   let degradeDeep = false;
+  let revoked = false;
   const streamServer = http.createServer(async (_req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -1082,7 +1083,9 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     res.write(`event: fast\ndata: ${JSON.stringify({ items: fastItems, timing: { fuse: 18 } })}\n\n`);
     await deepPending;
     if (res.destroyed) return;
-    if (degradeDeep) {
+    if (revoked) {
+      res.write('event: error\ndata: {"status":409,"message":"La liste des corpus a changé."}\n\n');
+    } else if (degradeDeep) {
       res.write(`event: done\ndata: ${JSON.stringify({ stage: "fast", degraded: true })}\n\n`);
     } else {
       res.write(`event: deep\ndata: ${JSON.stringify({ items: deepItems, timing: { rerank: 340 } })}\n\n`);
@@ -1148,6 +1151,16 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
       "Récolte de blé : les prix reculent",
     ]);
     await expect(page.getByRole("alert")).toHaveCount(0);
+
+    // A loss of access invalidates the already painted stage, including its preview.
+    revoked = true;
+    deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+    await search.fill("retrait");
+    await expect(page.locator(".explorer-refining")).toHaveText("Affinage…");
+    releaseDeep();
+    await expect(page.getByText("La liste des corpus a changé.")).toBeVisible();
+    await expect(rows(page)).toHaveCount(0);
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveCount(0);
   } finally {
     releaseDeep();
     streamServer.closeAllConnections();
@@ -1210,10 +1223,12 @@ test("la transition SSE fast -> deep préserve les nœuds DOM/images, l’aperç
   ];
 
   let scenario: "byDay" | "sameOrder" | "scrolled" = "byDay";
+  let streams = 0;
   let releaseDeep!: () => void;
   let deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
   const streamServer = http.createServer(async (_req, res) => {
     const active = scenario;
+    streams++;
     const fastPayload = active === "byDay" ? fastByDay : active === "sameOrder" ? fastSameOrder : fastScrolled;
     const deepPayload = active === "byDay" ? deepByDay : active === "sameOrder" ? deepSameOrder : deepScrolled;
     res.writeHead(200, {
@@ -1350,6 +1365,17 @@ test("la transition SSE fast -> deep préserve les nœuds DOM/images, l’aperç
     expect(anchorAfter).not.toBeNull();
     expect(anchorAfter!.scrollTop).toBeGreaterThan(anchorBefore!.scrollTop);
     expect(Math.abs(anchorAfter!.offsetTop - anchorBefore!.offsetTop)).toBeLessThanOrEqual(2);
+
+    // A temporary fast-stage anchor belongs to the mounted list. Reopening a
+    // warm result uses the deep ranking without another stream.
+    const before = streams;
+    const nav = page.getByRole("navigation", { name: "Sections" });
+    await nav.getByRole("link", { name: "Fil" }).click();
+    await expect(rows(page)).toHaveCount(0);
+    await nav.getByRole("link", { name: "Explorer" }).click();
+    await expect(rows(page).first()).toHaveAttribute("aria-selected", "true");
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Nouveau premier 0");
+    expect(streams).toBe(before);
   } finally {
     releaseDeep();
     streamServer.closeAllConnections();

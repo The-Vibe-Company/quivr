@@ -5,6 +5,7 @@ import {
   type RecordDetail,
   type VersionDetail,
 } from "./explore.ts";
+import { onExplorerScopeChange } from "./facetCache.ts";
 
 class Recent<T> {
   private values = new Map<string, { value: T; expires: number }>();
@@ -39,11 +40,33 @@ class Recent<T> {
 
 const records = new Recent<RecordDetail>(64, 30_000);
 const versions = new Recent<VersionDetail>(26, 60_000);
-export const recentExplore = new Recent<{
+class ExplorerPages extends Recent<{
   page: ExplorePage;
   lead: { byDate?: string; byRank?: string };
   parallel?: { page?: ExplorePage; elapsedMs: number };
-}>(10, 15_000);
+}> {
+  private scope = new AbortController();
+  get signal() { return this.scope.signal; }
+
+  startRead() {
+    const read = new AbortController();
+    this.signal.addEventListener("abort", () => read.abort(), { signal: read.signal, once: true });
+    return read;
+  }
+
+  changeScope() {
+    this.scope.abort();
+    this.scope = new AbortController();
+  }
+}
+
+export const recentExplore = new ExplorerPages(10, 15_000);
+
+onExplorerScopeChange(() => {
+  recentExplore.changeScope();
+  clearExplorerCache();
+});
+
 interface SharedRead<T> {
   promise: Promise<T>;
   controller: AbortController;
@@ -71,6 +94,7 @@ function readShared<T>(
       controller,
       readers: 0,
       promise: load(controller.signal).then((value) => {
+        controller.signal.throwIfAborted();
         if (pending.get(key) === created) store(value);
         return value;
       }).finally(() => {
@@ -157,6 +181,8 @@ export function clearExplorerCache() {
   records.clear();
   versions.clear();
   recentExplore.clear();
+  for (const read of pendingRecords.values()) read.controller.abort();
+  for (const read of pendingVersions.values()) read.controller.abort();
   pendingRecords.clear();
   pendingVersions.clear();
 }

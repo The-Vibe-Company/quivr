@@ -1,5 +1,7 @@
 // One bounded cache per facade and modality. An older corpus can refuse
 // the whole mixed search even when the other corpora can answer it.
+import { rejectionCode } from "./explore-filters.mjs";
+
 const MAX_REFUSALS = 64;
 const FRESH_MS = 30_000;
 const STALE_MS = 10 * 60_000;
@@ -7,12 +9,15 @@ const STALE_MS = 10 * 60_000;
 // A metadata refusal or an overly broad filter says nothing about a
 // narrower query. Only modality failures can cross predicate boundaries.
 const applies = (reason, body) =>
-  !body.filter?.metadata?.length || reason === "modality_filter_unavailable" || reason === "unsupported_search";
+  !body.filter?.metadata?.length || reason === "modality_filter_unavailable";
 
 export function createModalityCache({ upstream, records, refusal, probeTimeout, onRecovery }) {
   const entries = new Map();
 
   function remember(id, response, body) {
+    // The encoder or profile may reject this input while accepting another.
+    // Keep this distinction before mapping failures to user-facing reasons.
+    if (rejectionCode(response) === "unsupported_search") return false;
     const reason = refusal(response);
     if (!reason || !applies(reason, body)) return false;
     entries.delete(id);

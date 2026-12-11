@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fetchVersion } from "../src/lib/explore.ts";
+import { clearExplorerScope, syncFacetScope } from "../src/lib/facetCache.ts";
 import {
   clearExplorerCache,
   loadRecord,
@@ -50,16 +51,40 @@ test("recent Explorer pages are bounded, expire, and can be cleared", (t) => {
   assert.equal(recentExplore.get("11"), undefined);
 });
 
-test("a failed read can be retried and an expired session drops pending results", async (t) => {
+test("a scope change drops pages and details, aborts shared reads and permits a fresh retry", async (t) => {
   t.after(clearExplorerCache);
-  const response = Promise.withResolvers();
-  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ record: { record_id: "private" } }));
-  fetch.mock.mockImplementationOnce(async () => response.promise, 0);
-  const pending = loadRecord("private");
-  clearExplorerCache();
-  response.resolve(Response.json({ record: { record_id: "private" } }));
-  await pending;
+  t.after(clearExplorerScope);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const signals = [];
+  const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.includes("private")) {
+      signals.push(init.signal);
+      if (signals.length === 2) started.resolve();
+      await release.promise;
+    }
+    return Response.json({ record: { record_id: "cached" }, version: { version_id: "v1" } });
+  });
+  await loadRecord("cached");
+  recentExplore.set("*", { page: { items: [] }, lead: {} });
+  const listing = recentExplore.startRead();
+  const pending = [loadRecord("private"), loadVersion("private", "v2")];
+  await started.promise;
+  syncFacetScope(["a", "b"]);
+  syncFacetScope(["b", "a"]);
+  assert.ok(recentExplore.get("*"), "first discovery and label changes keep the cold page");
+  assert.ok(signals.every((signal) => !signal.aborted));
+  assert.equal(listing.signal.aborted, false);
+  syncFacetScope(["a"]);
+  release.resolve();
+  assert.ok(signals.every((signal) => signal.aborted));
+  assert.equal(listing.signal.aborted, true);
+  for (const read of pending) await assert.rejects(read, { name: "AbortError" });
+  assert.equal(recentExplore.get("*"), undefined);
+  assert.equal(peekRecord("cached"), undefined);
+  assert.equal(peekVersion("cached", "v1"), undefined);
   assert.equal(peekRecord("private"), undefined);
+  assert.equal(peekVersion("private", "v2"), undefined);
 
   fetch.mock.mockImplementationOnce(async () => Response.json({ message: "Réessayez" }, { status: 503 }));
   await assert.rejects(loadRecord("private"), { status: 503 });

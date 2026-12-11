@@ -354,7 +354,12 @@ export function createImages({
           : { record_id: recordId },
       );
     }
+    const revision = recordReads.revision;
     await recordReads.lookup(call, wanted, (entry, item) => {
+      if (recordReads.droppedSince(entry.record_id, revision)) {
+        forbidden.add(entry.record_id);
+        return;
+      }
       if (item?.record?.withdrawn) {
         recordReads.dropRecord(entry.record_id);
         forbidden.add(entry.record_id);
@@ -395,6 +400,7 @@ export function createImages({
   }
 
   async function fetchSource(call, recordId, signal) {
+    const revision = recordReads.revision;
     const response = await call(
       `/v0/records/${encodeURIComponent(recordId)}`,
       "GET",
@@ -402,6 +408,7 @@ export function createImages({
       8000,
       signal,
     );
+    if (recordReads.droppedSince(recordId, revision)) return null;
     if (response.status === 404 || response.status === 403 || response.data?.withdrawn) {
       recordReads.dropRecord(recordId);
       return null;
@@ -635,6 +642,7 @@ export function createImages({
     signal,
     { maxPages = MAX_FALLBACK_PAGES, stopOnEmpty = false } = {},
   ) {
+    const revision = recordReads.revision;
     const pageLimit = Math.min(MAX_LIMIT, Math.max(limit * 2, 60));
     const collected = [];
     const seen = new Set();
@@ -664,7 +672,7 @@ export function createImages({
       const pageRecords = Array.isArray(response.data?.items)
         ? response.data.items
         : [];
-      const hydrated = await hydrateRecords(call, pageRecords, signal);
+      const hydrated = await hydrateRecords(call, recordReads.visible(pageRecords, revision), signal);
       for (const item of hydrated) {
         if (seen.has(item.record_id)) continue;
         seen.add(item.record_id);
@@ -675,7 +683,8 @@ export function createImages({
       if (!next || next === cursor || !pageRecords.length) break;
       cursor = next;
     }
-    return collected;
+    signal.throwIfAborted();
+    return recordReads.visible(collected, revision);
   }
 
   function mergePerCorpusSearch(entries, limit) {
@@ -749,6 +758,7 @@ export function createImages({
     },
     /** GET /demo/images/feed?corpora=...&limit=60 */
     async feed(params, signal) {
+      const revision = recordReads.revision;
       const started = performance.now();
       const rawCorpora = params.get("corpora");
       const requested =
@@ -944,7 +954,7 @@ export function createImages({
         ? cachedImageTotal(countIds.length ? countIds : listedCorpora, signal)
         : Promise.resolve(undefined);
       const [primaryItems, estimated] = await Promise.all([
-        hydrateRecords(timed.call, records, signal),
+        hydrateRecords(timed.call, recordReads.visible(records, revision), signal),
         totalPromise,
       ]);
       const excludedItems = excluded.length
@@ -988,6 +998,7 @@ export function createImages({
         merged = [...byId.values()].sort(newestFirst);
       }
 
+      merged = recordReads.visible(merged, revision);
       const items = merged.slice(0, limit);
       let total = merged.length;
       if (estimated !== undefined) {
@@ -1011,6 +1022,7 @@ export function createImages({
      * agent's mandatory predicates): every image search of the call must also satisfy them.
      */
     async search(body, signal, options = {}) {
+      const revision = recordReads.revision;
       const metadata = Array.isArray(options.metadata) ? options.metadata : [];
       const started = performance.now();
       if (!body || typeof body !== "object" || Array.isArray(body))
@@ -1227,7 +1239,8 @@ export function createImages({
       rawHits.sort((a, b) => (a?.rank ?? 0) - (b?.rank ?? 0));
       const seen = new Set();
       const hits = rawHits.filter(
-        (hit) => hit?.record_id && !seen.has(hit.record_id) && seen.add(hit.record_id),
+        (hit) => hit?.record_id && !recordReads.droppedSince(hit.record_id, revision) &&
+          !seen.has(hit.record_id) && seen.add(hit.record_id),
       );
       // Hits the engine only guessed at (it abstained): a caller that shows only convincing matches leaves them out.
       const guessed = new Set(hits.filter((hit) => hit.low_confidence === true).map((hit) => hit.record_id));
@@ -1444,10 +1457,10 @@ export function createImages({
         }
       }
       signal?.throwIfAborted();
-      if (uncaptioned.length) warmCaptions(uncaptioned, ids);
+      if (uncaptioned.length) warmCaptions(recordReads.visible(uncaptioned, revision), ids);
 
       const items = enriched
-        .filter((item) => item && ids.includes(item.corpus_id))
+        .filter((item) => item && !recordReads.droppedSince(item.record_id, revision) && ids.includes(item.corpus_id))
         .slice(0, limit)
         .map((item) => (guessed.has(item.record_id) ? { ...item, low_confidence: true } : item));
       const phases = parseServerTiming(response.serverTiming);
