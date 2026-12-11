@@ -39,13 +39,13 @@ func (s *jsonScanner) parseCommandContent(allowManifest bool) (content.Text, *co
 			if !allowManifest {
 				return 0, publicerr.InvalidSchema
 			}
-			parts, err = decodeArray(s, 0, s.parsePart)
+			parts, err = decodeArray(s, s.parsePart)
 			return fParts, err
 		case "relations":
 			if !allowManifest {
 				return 0, publicerr.InvalidSchema
 			}
-			relations, err = decodeArray(s, 0, s.parseRelation)
+			relations, err = decodeArray(s, s.parseRelation)
 			return fRelations, err
 		default:
 			return 0, publicerr.InvalidSchema
@@ -134,24 +134,23 @@ func (s *jsonScanner) parseRelation() (content.Relation, error) {
 func (s *jsonScanner) parseExtensions() (content.Extensions, error) {
 	out := make(content.Extensions)
 	var invalid map[string]bool
-	more, err := s.openContainer('{', '}')
-	for more && err == nil {
+	err := s.decodeContainer('{', '}', func() error {
 		ns, keyErr := s.decodeString()
 		if keyErr != nil {
-			return nil, keyErr
+			return keyErr
 		}
 		if err := s.expectColon(); err != nil {
-			return nil, err
+			return err
 		}
 		start := s.pos
 		ext, fieldErr := s.parseExtensionValue()
 		if fieldErr != nil {
 			if !errors.Is(fieldErr, publicerr.InvalidSchema) {
-				return nil, fieldErr
+				return fieldErr
 			}
 			s.pos = start
 			if err := s.skipValue(); err != nil {
-				return nil, err
+				return err
 			}
 			if invalid == nil {
 				invalid = make(map[string]bool)
@@ -161,8 +160,8 @@ func (s *jsonScanner) parseExtensions() (content.Extensions, error) {
 			out[ns] = ext
 			delete(invalid, ns)
 		}
-		more, err = s.nextItem('}')
-	}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +197,8 @@ func (s *jsonScanner) parseExtensionValue() (content.Extension, error) {
 			// A repeated data object replaces the entire previous object.
 			var data map[string]any
 			if err := json.Unmarshal(s.data[start:s.pos], &data); err != nil {
-				return eData, errMalformedJSON
+				// Syntax was checked above. A number can still exceed float64.
+				return eData, publicerr.InvalidSchema
 			}
 			ext.Data = data
 			return eData, nil
@@ -226,7 +226,7 @@ func (s *jsonScanner) parseProvenance() (map[string]any, error) {
 			out["producer_version"], err = s.decodeNonEmptyString()
 			return provVersion, err
 		case "source_blob_ids":
-			out["source_blob_ids"], err = decodeArray(s, 0, func() (any, error) { return s.decodeNonEmptyString() })
+			out["source_blob_ids"], err = decodeArray(s, func() (any, error) { return s.decodeNonEmptyString() })
 			return provBlobIDs, err
 		default:
 			// This includes normalization provenance, which is engine-owned.

@@ -306,7 +306,9 @@ func (lease *IngestLease) bodyBuffer(size int) []byte {
 	}
 	l.mu.Lock()
 	for i, buf := range l.idleBodies {
-		if cap(buf) >= size && cap(buf) < 2*size {
+		// The lease accounts for the payload, not the underlying array.
+		// Keep excess capacity under 1/16 even across many active leases.
+		if cap(buf) >= size && cap(buf)-size <= size/16 {
 			lease.body = buf
 			l.idleBodies = slices.Delete(l.idleBodies, i, i+1)
 			l.mu.Unlock()

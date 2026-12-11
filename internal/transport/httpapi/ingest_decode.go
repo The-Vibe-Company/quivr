@@ -246,34 +246,33 @@ func isPrincipalChar(c byte) bool {
 // validity, so a later valid occurrence can repair a schema error. Syntax
 // errors and unknown keys (bit zero) cannot be repaired.
 func (s *jsonScanner) decodeObject(required uint16, decode func(key []byte) (uint16, error)) (uint16, error) {
-	more, err := s.openContainer('{', '}')
 	var seen, invalid uint16
-	for more && err == nil {
+	err := s.decodeContainer('{', '}', func() error {
 		key, keyErr := s.scanKey()
 		if keyErr != nil {
-			return 0, keyErr
+			return keyErr
 		}
 		if err := s.expectColon(); err != nil {
-			return 0, err
+			return err
 		}
 		start := s.pos
 		bit, fieldErr := decode(key)
 		if fieldErr != nil {
 			if bit == 0 || !errors.Is(fieldErr, publicerr.InvalidSchema) {
-				return 0, fieldErr
+				return fieldErr
 			}
 			// A decoder can reject a value before reaching its end.
 			s.pos = start
 			if err := s.skipValue(); err != nil {
-				return 0, err
+				return err
 			}
 			invalid |= bit
 		} else {
 			invalid &^= bit
 		}
 		seen |= bit
-		more, err = s.nextItem('}')
-	}
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -283,60 +282,60 @@ func (s *jsonScanner) decodeObject(required uint16, decode func(key []byte) (uin
 	return seen, nil
 }
 
-func (s *jsonScanner) openContainer(open, close byte) (bool, error) {
+// Fixed schema containers count towards the same nesting limit as free-form
+// values. Restore depth even when a rejected field is rescanned for duplicates.
+func (s *jsonScanner) decodeContainer(open, close byte, read func() error) error {
 	if s.pos >= len(s.data) {
-		return false, errMalformedJSON
+		return errMalformedJSON
 	}
 	if s.data[s.pos] != open {
-		return false, publicerr.InvalidSchema
+		return publicerr.InvalidSchema
 	}
+	if s.depth >= maxJSONNestingDepth {
+		return errMalformedJSON
+	}
+	s.depth++
+	defer func() { s.depth-- }()
 	s.pos++
 	s.skipWS()
-	if s.pos >= len(s.data) {
-		return false, errMalformedJSON
-	}
-	if s.data[s.pos] == close {
+	if s.pos < len(s.data) && s.data[s.pos] == close {
 		s.pos++
-		return false, nil
+		return nil
 	}
-	return true, nil
-}
-
-func (s *jsonScanner) nextItem(close byte) (bool, error) {
-	s.skipWS()
-	if s.pos >= len(s.data) {
-		return false, errMalformedJSON
-	}
-	switch s.data[s.pos] {
-	case ',':
-		s.pos++
-		s.skipWS()
-		return true, nil
-	case close:
-		s.pos++
-		return false, nil
-	default:
-		return false, errMalformedJSON
-	}
-}
-
-func decodeArray[T any](s *jsonScanner, maxItems int, read func() (T, error)) ([]T, error) {
-	more, err := s.openContainer('[', ']')
-	if !more {
-		return []T{}, err
-	}
-	items := make([]T, 0, 4)
-	for more && err == nil {
-		if maxItems > 0 && len(items) >= maxItems {
-			return nil, publicerr.InvalidSchema
+	for {
+		if s.pos >= len(s.data) {
+			return errMalformedJSON
 		}
+		if err := read(); err != nil {
+			return err
+		}
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return errMalformedJSON
+		}
+		switch s.data[s.pos] {
+		case ',':
+			s.pos++
+			s.skipWS()
+		case close:
+			s.pos++
+			return nil
+		default:
+			return errMalformedJSON
+		}
+	}
+}
+
+func decodeArray[T any](s *jsonScanner, read func() (T, error)) ([]T, error) {
+	items := []T{}
+	err := s.decodeContainer('[', ']', func() error {
 		item, itemErr := read()
 		if itemErr != nil {
-			return nil, itemErr
+			return itemErr
 		}
 		items = append(items, item)
-		more, err = s.nextItem(']')
-	}
+		return nil
+	})
 	return items, err
 }
 
@@ -418,17 +417,26 @@ func (s *jsonScanner) parseSourceIdentity() (content.Source, error) {
 
 func (s *jsonScanner) parseRecordACL() ([]string, error) {
 	const maxRecordACLItems = 64
-	acl, err := decodeArray(s, maxRecordACLItems, s.decodeNonEmptyString)
+	var acl []string
+	err := s.decodeContainer('[', ']', func() error {
+		if len(acl) >= maxRecordACLItems {
+			return publicerr.InvalidSchema
+		}
+		principal, err := s.decodeNonEmptyString()
+		if err != nil {
+			return err
+		}
+		if !isVisibilityPrincipal(principal) || slices.Contains(acl, principal) {
+			return publicerr.InvalidSchema
+		}
+		acl = append(acl, principal)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	if len(acl) == 0 {
 		return nil, publicerr.InvalidSchema
-	}
-	for i, v := range acl {
-		if !isVisibilityPrincipal(v) || slices.Contains(acl[:i], v) {
-			return nil, publicerr.InvalidSchema
-		}
 	}
 	return acl, nil
 }
