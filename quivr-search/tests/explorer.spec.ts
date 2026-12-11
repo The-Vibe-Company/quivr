@@ -1063,7 +1063,7 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     makeItem("rec_wport", "Port reopens after three-day closure", daysAgo(0, 12)),
     makeItem("rec_wgrain", "Récolte de blé : les prix reculent", daysAgo(1, 12)),
   ];
-  const deepItems = [
+  let deepItems = [
     makeItem("rec_wvote", "Le conseil vote le budget", daysAgo(0, 14)),
     makeItem("rec_wgrain", "Récolte de blé : les prix reculent", daysAgo(1, 12)),
     makeItem("rec_wport", "Port reopens after three-day closure", daysAgo(0, 12)),
@@ -1135,7 +1135,20 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     await expect(page.getByRole("option", { name: /Récolte de blé/ })).toHaveAttribute("aria-selected", "true");
     await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Récolte de blé : les prix reculent");
 
-    // 4. When deep fails/degrades after fast succeeded, fast results stay cleanly with NO error alert.
+    // A selected fast result can disappear while deep is running.
+    deepItems = [fastItems[0]];
+    deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+    await search.fill("document");
+    await expect(page.locator(".explorer-refining")).toHaveText("Affinage…");
+    await rows(page).nth(1).click();
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Récolte de blé : les prix reculent");
+    await expect(page).toHaveURL(/selected=rec_wgrain/);
+    releaseDeep();
+    await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Port reopens after three-day closure");
+    await expect(page).not.toHaveURL(/selected=/);
+
+    // When deep degrades, the fast results stay visible without an alert.
     degradeDeep = true;
     deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
     await search.fill("blé");

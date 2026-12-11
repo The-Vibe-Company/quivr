@@ -356,7 +356,13 @@ export function ExplorerView({
       if (!visual && listBox.current && listBox.current.getBoundingClientRect().top < 0)
         listBox.current.scrollIntoView({ block: "start" });
     },
-    onRerank: captureScrollAnchor,
+    onRerank(next) {
+      captureScrollAnchor();
+      const selected = state.selected;
+      if (!selected || next.items.some((item) => item.record_id === selected)) return;
+      pickedRow.current = null;
+      setState((s) => s.selected === selected ? { ...s, selected: null } : s);
+    },
   });
   useEffect(() => {
     if (record || status !== "loading") onReady();

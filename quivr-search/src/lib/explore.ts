@@ -4,6 +4,7 @@
 // with all it holds. The view's state lives in the address (THE-1204).
 import { APIError, DEMO_SEARCH_TIMEOUT_MS, readJSON, request, requestSignal, resolveSearchProfile, responseError } from "./search.ts";
 import { diffWords } from "./diff.ts";
+import { dropMissingPreviews } from "./recordCache.ts";
 import type { AudioInfo } from "./audio.ts";
 import type { FeedItem } from "./feed";
 import type { Corpus, Exclusion, Field } from "./corpora";
@@ -445,7 +446,10 @@ async function readExploreStream(
     if (event === "fast" || event === "deep") {
       const page = JSON.parse(rawData) as ExplorePage;
       if (event === "fast" && sawDeep) return;
-      if (event === "deep") sawDeep = true;
+      if (event === "deep") {
+        sawDeep = true;
+        if (latest) dropMissingPreviews(latest, page);
+      }
       latest = page;
       callbacks.onStage?.(event, page);
     } else if (event === "done") {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchVersion } from "../src/lib/explore.ts";
+import { fetchVersion, streamExplore } from "../src/lib/explore.ts";
 import { clearExplorerScope, syncFacetScope } from "../src/lib/facetCache.ts";
 import {
   clearExplorerCache,
@@ -49,6 +49,37 @@ test("recent Explorer pages are bounded, expire, and can be cleared", (t) => {
   recentExplore.set("11", { page: { items: [] }, lead: {} });
   clearExplorerCache();
   assert.equal(recentExplore.get("11"), undefined);
+});
+
+test("a refined page drops only departing previews, pending reads and pages that include them", async (t) => {
+  t.after(clearExplorerCache);
+  const page = (...ids) => ({ items: ids.map((record_id) => ({ record_id })) });
+  const fast = page("kept", "removed", "pending");
+  const deep = page("added", "kept");
+  const release = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.startsWith("/demo/explore/stream")) {
+      return new Response(`event: fast\ndata: ${JSON.stringify(fast)}\n\nevent: deep\ndata: ${JSON.stringify(deep)}\n\n`, {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }
+    if (url.endsWith("/pending") || url.endsWith("/old")) await release.promise;
+    return Response.json({ record: { record_id: url.split("/").at(-1) }, version: { version_id: "v1" } });
+  });
+  await loadRecord("removed", "v1");
+  const kept = await loadRecord("kept", "v1");
+  const pending = [loadRecord("pending"), loadVersion("removed", "old")];
+  recentExplore.set("other", { page: page("kept"), lead: {} });
+  recentExplore.set("related", { page: fast, lead: {} });
+  await streamExplore(["c1"], [], { q: "document" });
+  release.resolve();
+  for (const read of pending) await assert.rejects(read, { name: "AbortError" });
+  assert.equal(peekRecord("removed"), undefined);
+  assert.equal(peekVersion("removed", "v1"), undefined);
+  assert.equal(recentExplore.get("related"), undefined);
+  assert.ok(recentExplore.get("other"));
+  assert.strictEqual(peekRecord("kept"), kept);
+  assert.strictEqual(peekVersion("kept", "v1"), kept.version);
 });
 
 test("a scope change drops pages and details, aborts shared reads and permits a fresh retry", async (t) => {

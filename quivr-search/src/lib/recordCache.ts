@@ -28,6 +28,12 @@ class Recent<T> {
     if (this.values.size > this.limit) this.values.delete(this.values.keys().next().value!);
   }
 
+  dropWhere(matches: (key: string, value: T) => boolean) {
+    for (const [key, entry] of this.values) {
+      if (matches(key, entry.value)) this.values.delete(key);
+    }
+  }
+
   clear() {
     this.values.clear();
   }
@@ -189,12 +195,34 @@ export function loadVersion(id: string, version: string, signal?: AbortSignal) {
     : readShared(key, pendingVersions, (read) => fetchVersion(id, version, read), (value) => versions.set(key, value), signal);
 }
 
+function abortReads<T>(pending: Map<string, SharedRead<T>>, matches?: (key: string) => boolean) {
+  for (const [key, read] of pending) {
+    if (matches && !matches(key)) continue;
+    pending.delete(key);
+    read.controller.abort();
+  }
+}
+
+// Absence from the refined page can mean a withdrawal. Require a fresh read
+// for those Records, without evicting previews that have merely moved.
+export function dropMissingPreviews(previous: ExplorePage, next: ExplorePage) {
+  const missing = new Set(previous.items.map((row) => row.record_id));
+  for (const row of next.items) missing.delete(row.record_id);
+  if (!missing.size) return;
+  const record = (id: string) => missing.has(id);
+  const version = (key: string) => missing.has(JSON.parse(key)[0]);
+  const affected = (page?: ExplorePage) => !!page?.items.some((row) => record(row.record_id));
+  records.dropWhere(record);
+  versions.dropWhere(version);
+  recentExplore.dropWhere((_, { page, parallel }) => affected(page) || affected(parallel?.page));
+  abortReads(pendingRecords, record);
+  abortReads(pendingVersions, version);
+}
+
 export function clearExplorerCache() {
   records.clear();
   versions.clear();
   recentExplore.clear();
-  for (const read of pendingRecords.values()) read.controller.abort();
-  for (const read of pendingVersions.values()) read.controller.abort();
-  pendingRecords.clear();
-  pendingVersions.clear();
+  abortReads(pendingRecords);
+  abortReads(pendingVersions);
 }

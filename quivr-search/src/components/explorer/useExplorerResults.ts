@@ -37,7 +37,7 @@ interface Options extends Query {
   onUnauthorized: () => void;
   onStart: () => void;
   onResetScroll: () => void;
-  onRerank: () => void;
+  onRerank: (next: ExplorePage) => void;
 }
 
 type Results = { page: ExplorePage; lead: PageLead };
@@ -172,7 +172,7 @@ export function useExplorerResults(options: Options) {
     setMore("idle");
 
     const show = (data: Results, display: Display, pending: boolean) => {
-      if (display === "reranked") rerank();
+      if (display === "reranked") rerank(data.page);
       setResults({ key: listKey, ...data });
       setStatus("ready");
       setRefining(pending);
