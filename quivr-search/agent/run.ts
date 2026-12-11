@@ -330,6 +330,23 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
         let synthesisSteps: { usage: LanguageModelUsage }[] = [];
         let textOpen = false;
         let wrote = false;
+        // The citations of the answer are the verified markers of the text actually published. The gate
+        // verifies a claim before it releases it (agent/claims.ts), so a citation is written right after
+        // the text that first carries its marker, while the answer streams, and never before it.
+        const announced = new Set<number>();
+        const sources = new Set<string>();
+        const announce = (): void => {
+          for (const e of offered) {
+            if (announced.has(e.handle) || !gate.cited.has(e.handle)) continue;
+            announced.add(e.handle);
+            write({ type: "data-citation", id: `c${e.handle}`, data: citationOf(e) });
+            const sourceId = `${e.record_id}@${e.version_id}`;
+            if (!sources.has(sourceId)) {
+              sources.add(sourceId);
+              write({ type: "source-document", sourceId, mediaType: "text/plain", title: e.title });
+            }
+          }
+        };
         const emit = (text: string): void => {
           if (!text) return;
           wrote = true;
@@ -338,9 +355,9 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             textOpen = true;
           }
           write({ type: "text-delta", id: textId, delta: text });
+          announce();
         };
-        // The citations of the answer are the verified markers of the text actually published, written
-        // whenever text has been, however the turn ends: text and citations are one publication.
+        // However the turn ends, the text closes with every citation of what was published.
         let published: Evidence[] | undefined;
         const publish = (): Evidence[] => {
           if (published) return published;
@@ -348,16 +365,8 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
             write({ type: "text-end", id: textId });
             textOpen = false;
           }
+          announce();
           published = offered.filter((e) => gate.cited.has(e.handle));
-          const sources = new Set<string>();
-          for (const e of published) {
-            write({ type: "data-citation", id: `c${e.handle}`, data: citationOf(e) });
-            const sourceId = `${e.record_id}@${e.version_id}`;
-            if (!sources.has(sourceId)) {
-              sources.add(sourceId);
-              write({ type: "source-document", sourceId, mediaType: "text/plain", title: e.title });
-            }
-          }
           deps.seed?.(published.map((e) => ({ record_id: e.record_id, corpus_id: e.corpus_id })));
           return published;
         };
