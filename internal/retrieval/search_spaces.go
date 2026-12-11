@@ -123,6 +123,55 @@ func searchSpaces(routes []Route, covered []routeCoverage, hybrid bool) spacePla
 	return plan
 }
 
+// rankerSpaces offers the permitted spaces for this profile. A hybrid
+// query falls back to lexical only when no served space remains.
+func (plan spacePlan) rankerSpaces(q *Request, hasRegistry bool, chain *searchChain) ([]plugins.SearchSpace, error) {
+	spaces := plan.spaces
+	if q.EvaluationPlugin == "" {
+		servingOwners := map[string]bool{}
+		for _, sp := range spaces {
+			if sp.Role == content.SpaceServed {
+				servingOwners[sp.Owner.PluginID] = true
+			}
+		}
+		spaces = slices.DeleteFunc(spaces, func(sp plugins.SearchSpace) bool { return !servingOwners[sp.Owner.PluginID] })
+	} else {
+		selected := slices.IndexFunc(spaces, func(sp plugins.SearchSpace) bool { return sp.ID == q.Space && sp.Owner.PluginID == q.EvaluationPlugin })
+		if selected < 0 {
+			return nil, ErrUnsupported
+		}
+		// The ranker sees the requested evaluation model as this query's primary space.
+		spaces = []plugins.SearchSpace{spaces[selected]}
+		spaces[0].Role = content.SpaceServed
+	}
+	// Unioning hybrid routes must still fit the existing Plugin API envelope.
+	if len(spaces) > 16 {
+		return nil, ErrUnsupported
+	}
+	hasServed := slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool { return sp.Role == content.SpaceServed })
+	if q.Mode == "hybrid" && q.EvaluationPlugin == "" && len(plan.fallback) > 0 {
+		chain.addDegraded(plan.fallback)
+		if !hasServed {
+			q.Mode = "lexical"
+		}
+	}
+	// An image query ranks only in served spaces whose owner encodes images.
+	if q.QueryBlobID != "" && !slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool {
+		return sp.Role == content.SpaceServed && slices.Contains(sp.QueryModalities, plugins.QueryModalityImage)
+	}) {
+		return nil, ErrUnsupported
+	}
+	// Nor may it rank in an evaluation space: only an explicit evaluation
+	// selection, relabeled served above, measures one.
+	if q.QueryBlobID != "" && q.EvaluationPlugin == "" {
+		spaces = slices.DeleteFunc(slices.Clone(spaces), func(sp plugins.SearchSpace) bool { return sp.Role != content.SpaceServed })
+	}
+	if q.Mode == "semantic" && hasRegistry && q.EvaluationPlugin == "" && (len(plan.fallback) > 0 || !hasServed) {
+		return nil, ErrUnsupported
+	}
+	return spaces, nil
+}
+
 func nonNil(v []string) []string {
 	if v == nil {
 		return []string{}

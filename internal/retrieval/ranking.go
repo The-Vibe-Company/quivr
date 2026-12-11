@@ -2,92 +2,45 @@ package retrieval
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"time"
 
-	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 )
 
-func fallbackDisabledByConfig(raw json.RawMessage) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	var cfg struct {
-		FallbackOnError *bool `json:"fallback_on_error"`
-	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return false
-	}
-	return cfg.FallbackOnError != nil && !*cfg.FallbackOnError
+// profileRun is one invocation of a pinned retrieval profile. A composed
+// profile has its own query, timing and result, and shares the search chain
+// and its ancestors' spending limits with the caller.
+type profileRun struct {
+	service     Service
+	scope       corpus.Scope
+	query       Request
+	routes      []Route
+	result      Result
+	started     time.Time
+	chain       *searchChain
+	ancestors   []*profileSpend
+	timing      *Phases
+	manifest    *plugins.Manifest
+	canFallback bool
 }
 
-func (s Service) canFallbackToDefault(defRanker Ranker, defLocal, local string) bool {
-	if s.DisableProfileFallback || defRanker == nil || s.Ranker == nil {
-		return false
+// rank starts the outer profile. Only the outer search may retry with
+// the default ranker. Its deadline is bounded by the original caller.
+func (r *profileRun) rank(ctx, parentCtx context.Context) (Result, error) {
+	ranker, local, ok := r.service.resolveProfile(DefaultProfile)
+	r.canFallback = ok && r.service.canFallbackToDefault(ranker, local, r.query.Profile)
+	if r.canFallback && parentCtx.Err() == nil && r.service.tooLateToRerank(ctx) {
+		deadline, _ := ctx.Deadline()
+		slog.WarnContext(ctx, "search profile degraded to default before reranking due to tight deadline",
+			"component", "search", "profile", r.result.Profile, "remaining_ms", max(0, time.Until(deadline).Milliseconds()))
+		return r.runDefault(parentCtx, ranker, local, DegradationRerankerBudgetExceeded)
 	}
-	dm := defRanker.Manifest()
-	m := s.Ranker.Manifest()
-	if dm.ID == m.ID && defLocal == local {
-		return false
-	}
-	if fallbackDisabledByConfig(s.Ranker.Configuration()) {
-		return false
-	}
-	return true
-}
-
-// fallbackContext bounds a fallback default search to both the default
-// profile's deadline and the remaining whole-search cap under HTTP WriteTimeout.
-func fallbackContext(parentCtx context.Context, started time.Time, defRanker Ranker, defLocal string) (context.Context, context.CancelFunc) {
-	bound := time.Now().Add(defRanker.Manifest().Contributions.Retrieval.Profiles[defLocal].Deadline())
-	if searchCap := started.Add(plugins.RetrievalDeadlineCap); searchCap.Before(bound) {
-		bound = searchCap
-	}
-	return context.WithDeadline(parentCtx, bound)
-}
-
-// rank answers a search through the pinned retrieval plugin: each round the
-// plugin asks for candidates, which the engine serves after authorization,
-// withdrawal fences and generation routing, or returns the ranking, which may
-// hold only served candidates. The profile's max_latency_ms is its latency
-// objective: a search over it still answers and is reported with the time
-// each phase took. ctx carries the profile's hard bound, parentCtx is the
-// caller context before applying the profile bound, and started is when Search
-// began authorizing and routing.
-func (s Service) rank(ctx, parentCtx context.Context, scope corpus.Scope, q Request, routes []Route, out Result, started time.Time, chain *searchChain) (Result, error) {
-	defRanker, defLocal, hasDefault := s.resolveProfile(DefaultProfile)
-	canFallback := hasDefault && s.canFallbackToDefault(defRanker, defLocal, q.Profile)
-	if canFallback && (parentCtx == nil || parentCtx.Err() == nil) {
-		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < s.minRerankBudget() {
-			slog.WarnContext(ctx, "search profile degraded to default before reranking due to tight deadline",
-				"component", "search", "profile", out.Profile, "remaining_ms", max(0, time.Until(deadline).Milliseconds()))
-			fallbackCtx, cancel := fallbackContext(parentCtx, started, defRanker, defLocal)
-			defer cancel()
-			return s.runDefaultFallback(fallbackCtx, scope, q, routes, out, started, chain, nil, defRanker, defLocal, DegradationRerankerBudgetExceeded)
-		}
-	}
-	return s.rankProfile(ctx, parentCtx, scope, q, routes, out, started, chain, nil, nil, canFallback)
-}
-
-func (s Service) runDefaultFallback(ctx context.Context, scope corpus.Scope, q Request, routes []Route, out Result, started time.Time, chain *searchChain, timing *Phases, defRanker Ranker, defLocal, reason string) (Result, error) {
-	fb := s
-	fb.Ranker = defRanker
-	q.Profile = defLocal
-	if chain == nil {
-		chain = &searchChain{}
-	}
-	res, err := fb.rankProfile(ctx, ctx, scope, q, routes, out, started, chain, nil, timing, false)
-	if err != nil {
-		return res, err
-	}
-	res.Degraded = appendDegradation(res.Degraded, reason, routes)
-	return res, nil
+	return r.rankProfile(ctx, parentCtx)
 }
 
 func (s Service) isDefaultResolved(m *plugins.Manifest, localProfile string) bool {
@@ -98,117 +51,100 @@ func (s Service) isDefaultResolved(m *plugins.Manifest, localProfile string) boo
 	return localProfile == DefaultProfile
 }
 
-func (s Service) degradeToSavedFallback(ctx context.Context, out Result, q Request, routes []Route, fallback *Result, reason string, chain *searchChain, timing *Phases, started time.Time, rounds int, profile plugins.RetrievalProfile) Result {
-	slog.WarnContext(ctx, "search profile degraded to default results", "component", "search", "profile", out.Profile, "fallback_version", fallback.ProfileVersion, "reason", reason)
-	out.ProfileVersion = fallback.ProfileVersion
-	out.Hits = append([]Hit{}, fallback.Hits[:min(len(fallback.Hits), q.Limit)]...)
-	out.Degraded = appendDegradation(chain.degradations(), reason, routes)
-	paidCalls, costCents, profiles := chain.snapshotUsage()
-	out.Usage = &Usage{Rounds: max(rounds, 1), Elapsed: time.Since(started), PaidCalls: paidCalls, CostCents: costCents, Objective: profile.Objective(), DefaultProfile: false, Phases: *timing, Profiles: profiles}
-	out.Usage.OverObjective = out.Usage.Elapsed > profile.Objective()
+func (r *profileRun) withUsage(rounds int) Result {
+	out := r.result
+	out.Usage = r.usage(rounds)
+	out.Usage.DefaultProfile = r.service.isDefaultResolved(r.manifest, r.query.Profile)
 	return out
 }
 
-func (s Service) buildUsage(m *plugins.Manifest, localProfile string, started time.Time, timing *Phases, chain *searchChain, profile plugins.RetrievalProfile, rounds int) *Usage {
-	paidCalls, costCents, profiles := chain.snapshotUsage()
+func (r *profileRun) usage(rounds int) *Usage {
+	paidCalls, costCents, profiles := r.chain.snapshotUsage()
+	profile := r.manifest.Contributions.Retrieval.Profiles[r.query.Profile]
 	u := &Usage{
-		Rounds:         rounds,
-		Elapsed:        time.Since(started),
-		PaidCalls:      paidCalls,
-		CostCents:      costCents,
-		Objective:      profile.Objective(),
-		DefaultProfile: s.isDefaultResolved(m, localProfile),
-		Phases:         *timing,
-		Profiles:       profiles,
+		Rounds:    rounds,
+		Elapsed:   time.Since(r.started),
+		PaidCalls: paidCalls,
+		CostCents: costCents,
+		Objective: profile.Objective(),
+		Phases:    *r.timing,
+		Profiles:  profiles,
 	}
-	u.OverObjective = u.Elapsed > profile.Objective()
+	u.OverObjective = u.Elapsed > u.Objective
 	return u
 }
 
-func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope, q Request, routes []Route, out Result, started time.Time, chain *searchChain, ancestors []*profileSpend, carriedTiming *Phases, canFallback bool) (Result, error) {
-	m := s.Ranker.Manifest()
+func (r *profileRun) rankProfile(ctx, parentCtx context.Context) (Result, error) {
+	m := r.service.Ranker.Manifest()
+	r.manifest = m
 	api := m.StrictAPI()
 	budget := m.SupportsSearchBudget()
-	if len(ancestors) == 0 {
-		chain.setEnforce(budget)
+	if len(r.ancestors) == 0 {
+		r.chain.setEnforce(budget)
 	}
-	profile := m.Contributions.Retrieval.Profiles[q.Profile]
-	timing := carriedTiming
-	if timing == nil {
-		timing = &Phases{Routing: time.Since(started)}
+	name := r.query.Profile
+	profile := m.Contributions.Retrieval.Profiles[name]
+	if r.timing == nil {
+		r.timing = &Phases{Routing: time.Since(r.started)}
 	}
-	out.ProfileVersion = "plugin:" + m.ID + "@" + m.Version + "/" + q.Profile
-	spend := &profileSpend{max: profile.MaxCostCents, usage: ProfileUsage{Profile: m.ID + "/" + q.Profile, PluginVersion: m.Version}}
-	chain.addProfile(spend)
-	frames := append(slices.Clone(ancestors), spend)
-	var query string
-	if q.QueryBlobID == "" {
+	r.result.ProfileVersion = "plugin:" + m.ID + "@" + m.Version + "/" + name
+	spend := &profileSpend{max: profile.MaxCostCents, usage: ProfileUsage{Profile: m.ID + "/" + name, PluginVersion: m.Version}}
+	r.chain.addProfile(spend)
+
+	var text string
+	if r.query.QueryBlobID == "" {
 		var err error
-		if query, err = normalizeQuery(q.Query); err != nil {
-			return out, ErrUnsupported
+		if text, err = normalizeQuery(r.query.Query); err != nil {
+			return r.result, ErrUnsupported
 		}
 	} else if !api.Speaks(plugins.FeatureMultimodalRetrieval) {
-		// Older request schemas carry no image query.
-		return out, ErrUnsupported
+		return r.result, ErrUnsupported
 	}
+
+	plan, err := r.spacePlan(ctx)
+	if err != nil {
+		return r.withUsage(0), r.unserved(ctx, unavailable(err))
+	}
+	if plan.empty && r.query.EvaluationPlugin == "" {
+		return r.result, nil
+	}
+	spaces, err := plan.rankerSpaces(&r.query, r.service.Registry != nil, r.chain)
+	if err != nil {
+		return r.result, err
+	}
+	session := r.newSession(api, text, spaces)
+	// Narrow hydration to the requested scope as well as the caller's grants.
+	r.scope.Corpora = r.query.CorpusIDs
+	sv := server{
+		s: r.service, api: api, scope: r.scope, routes: r.routes, spaces: spaces, plan: plan,
+		byGeneration: make(map[string]*Route, len(r.routes)),
+		hydrated:     map[string]hydratedCandidate{}, vectors: map[string][]float32{},
+		timing: r.timing, chain: r.chain, frames: append(slices.Clone(r.ancestors), spend),
+		canFallback: r.canFallback,
+	}
+	for i := range r.routes {
+		sv.byGeneration[r.routes[i].Generation.ID] = &r.routes[i]
+	}
+	return r.rounds(ctx, parentCtx, session, &sv, budget)
+}
+
+// Every composed profile and fallback sees the same coverage snapshot.
+func (r *profileRun) spacePlan(ctx context.Context) (spacePlan, error) {
 	phase := time.Now()
-	if len(ancestors) == 0 && chain.covered == nil && s.Registry != nil {
+	defer func() { r.timing.Coverage += time.Since(phase) }()
+	if len(r.ancestors) == 0 && r.chain.covered == nil && r.service.Registry != nil {
 		var err error
-		chain.covered, err = s.resolveCoverage(ctx, scope.Organization, routes)
+		r.chain.covered, err = r.service.resolveCoverage(ctx, r.scope.Organization, r.routes)
 		if err != nil {
-			timing.Coverage += time.Since(phase)
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, 0)
-			return out, s.unserved(ctx, m.ID, unavailable(err), timing)
+			return spacePlan{}, err
 		}
 	}
-	plan := searchSpaces(routes, chain.covered, q.Mode == "hybrid" && q.EvaluationPlugin == "")
-	timing.Coverage += time.Since(phase)
-	spaces := plan.spaces
-	if plan.empty && q.EvaluationPlugin == "" {
-		return out, nil
-	}
-	if q.EvaluationPlugin == "" {
-		servingOwners := map[string]bool{}
-		for _, sp := range spaces {
-			if sp.Role == content.SpaceServed {
-				servingOwners[sp.Owner.PluginID] = true
-			}
-		}
-		spaces = slices.DeleteFunc(spaces, func(sp plugins.SearchSpace) bool { return !servingOwners[sp.Owner.PluginID] })
-	}
-	if q.EvaluationPlugin != "" {
-		selected := slices.IndexFunc(spaces, func(sp plugins.SearchSpace) bool { return sp.ID == q.Space && sp.Owner.PluginID == q.EvaluationPlugin })
-		if selected < 0 {
-			return out, ErrUnsupported
-		}
-		// The ranker sees the requested evaluation model as this query's primary space.
-		spaces = []plugins.SearchSpace{spaces[selected]}
-		spaces[0].Role = content.SpaceServed
-	}
-	// Unioning hybrid routes must still fit the existing Plugin API envelope.
-	if len(spaces) > 16 {
-		return out, ErrUnsupported
-	}
-	if q.Mode == "hybrid" && q.EvaluationPlugin == "" && len(plan.fallback) > 0 {
-		chain.addDegraded(plan.fallback)
-		if !slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool { return sp.Role == content.SpaceServed }) {
-			q.Mode = "lexical"
-		}
-	}
-	// An image query ranks only in served spaces whose owner encodes images.
-	if q.QueryBlobID != "" && !slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool {
-		return sp.Role == content.SpaceServed && slices.Contains(sp.QueryModalities, plugins.QueryModalityImage)
-	}) {
-		return out, ErrUnsupported
-	}
-	// Nor may it rank in an evaluation space: only an explicit evaluation
-	// selection, relabeled served above, measures one.
-	if q.QueryBlobID != "" && q.EvaluationPlugin == "" {
-		spaces = slices.DeleteFunc(slices.Clone(spaces), func(sp plugins.SearchSpace) bool { return sp.Role != content.SpaceServed })
-	}
-	if q.Mode == "semantic" && s.Registry != nil && q.EvaluationPlugin == "" && (len(plan.fallback) > 0 || !slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool { return sp.Role == content.SpaceServed })) {
-		return out, ErrUnsupported
-	}
+	hybrid := r.query.Mode == "hybrid" && r.query.EvaluationPlugin == ""
+	return searchSpaces(r.routes, r.chain.covered, hybrid), nil
+}
+
+func (r *profileRun) newSession(api plugins.API, query string, spaces []plugins.SearchSpace) *plugins.RetrievalSession {
+	q := r.query
 	searchScope := plugins.SearchScope{CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces}
 	if api.Speaks(plugins.FeatureMultimodalRetrieval) {
 		// Older request schemas reject the member; the core enforces the
@@ -219,149 +155,118 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 	if q.QueryBlobID != "" {
 		searchQuery.Modality, searchQuery.BlobID = plugins.QueryModalityImage, q.QueryBlobID
 	}
-	session := plugins.NewRetrievalSession(m, plugins.SearchRequest{
-		InvocationID: invocationID(), OrganizationID: scope.Organization, Configuration: s.Ranker.Configuration(),
+	return plugins.NewRetrievalSession(r.manifest, plugins.SearchRequest{
+		InvocationID: invocationID(), OrganizationID: r.scope.Organization, Configuration: r.service.Ranker.Configuration(),
 		Profile: q.Profile, Query: searchQuery, Limit: q.Limit,
 		Scope: searchScope, Spaces: spaces,
 	})
-	// Narrow hydration to the requested scope as well as the caller's grants.
-	scope.Corpora = q.CorpusIDs
-	sv := server{
-		s: s, api: api, scope: scope, routes: routes, spaces: spaces, plan: plan,
-		byGeneration: make(map[string]*Route, len(routes)),
-		hydrated:     map[string]hydratedCandidate{}, vectors: map[string][]float32{},
-		timing: timing, chain: chain, frames: frames,
-		requestedProfile: out.Profile, localProfile: q.Profile, canFallback: canFallback,
+}
+
+// pluginRound adapts the request to the pinned plugin API without changing
+// the transcript used by the session to judge its reply.
+func (sv *server) pluginRound(ctx context.Context, session *plugins.RetrievalSession, budget bool) ([]byte, error) {
+	phase := time.Now()
+	request := session.Request()
+	if !sv.api.Speaks(plugins.FeatureCoverageSnapshots) {
+		request.Spaces = slices.Clone(request.Spaces)
+		for i := range request.Spaces {
+			request.Spaces[i].Coverage.Unknown = false
+			request.Spaces[i].Coverage.AgeMS = nil
+		}
 	}
-	for i := range routes {
-		sv.byGeneration[routes[i].Generation.ID] = &routes[i]
+	if budget {
+		deadline, _ := ctx.Deadline()
+		request.Budget = &plugins.SearchBudget{RemainingTimeMS: int(max(0, time.Until(deadline).Milliseconds())), RemainingCostCents: sv.chain.remainingCost(sv.frames)}
 	}
+	var body []byte
+	err := guard(ctx, "ranker.round", func() (err error) {
+		body, err = sv.s.Ranker.Round(ctx, request)
+		return err
+	})
+	sv.timing.PluginRounds += time.Since(phase)
+	return body, err
+}
+
+// Each round may request candidates or rank candidates already served.
+// A refusal before invoking the plugin charges only the preceding rounds.
+func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.RetrievalSession, sv *server, budget bool) (Result, error) {
+	id := r.manifest.ID
+	spend := sv.frames[len(sv.frames)-1]
 	for {
-		callerDone := parentCtx != nil && parentCtx.Err() != nil
-		if sv.fallback != nil && !callerDone {
-			if ctx.Err() != nil {
-				return s.degradeToSavedFallback(ctx, out, q, routes, sv.fallback, DegradationRerankerBudgetExceeded, chain, timing, started, session.Round(), profile), nil
-			}
-			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < s.minRerankBudget() {
-				return s.degradeToSavedFallback(ctx, out, q, routes, sv.fallback, DegradationRerankerBudgetExceeded, chain, timing, started, session.Round(), profile), nil
-			}
+		round := session.Round()
+		if sv.fallback != nil && parentCtx.Err() == nil && (ctx.Err() != nil || r.service.tooLateToRerank(ctx)) {
+			return r.savedFallback(ctx, sv.fallback, DegradationRerankerBudgetExceeded, round), nil
 		}
 		if ctx.Err() != nil {
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round()-1)
-			return out, s.deadline(ctx, m.ID, ErrUnavailable, timing)
+			return r.withUsage(round - 1), r.deadline(ctx, ErrUnavailable)
 		}
-		if sv.chain.hasVisibleCandidates() {
-			allowed, err := sv.recheckServed(ctx, q, session.Request().Served)
+		if r.chain.hasVisibleCandidates() {
+			allowed, err := sv.recheckServed(ctx, r.query, session.Request().Served)
 			if err != nil {
-				out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round()-1)
-				return out, s.unserved(ctx, m.ID, err, timing)
+				return r.withUsage(round - 1), r.unserved(ctx, err)
 			}
 			if !allowed {
-				return out, nil
+				return r.result, nil
 			}
 		}
-		phase := time.Now()
-		request := session.Request()
-		if !api.Speaks(plugins.FeatureCoverageSnapshots) {
-			request.Spaces = slices.Clone(request.Spaces)
-			for i := range request.Spaces {
-				request.Spaces[i].Coverage.Unknown = false
-				request.Spaces[i].Coverage.AgeMS = nil
-			}
-		}
-		if budget {
-			deadline, _ := ctx.Deadline()
-			request.Budget = &plugins.SearchBudget{RemainingTimeMS: int(max(0, time.Until(deadline).Milliseconds())), RemainingCostCents: chain.remainingCost(frames)}
-		}
-		var body []byte
-		err := guard(ctx, "ranker.round", func() (err error) {
-			body, err = s.Ranker.Round(ctx, request)
-			return err
-		})
-		timing.PluginRounds += time.Since(phase)
-		callerDone = parentCtx != nil && parentCtx.Err() != nil
-		switch {
-		case err == nil:
-		case errors.Is(err, content.ErrInvalid):
-			// The plugin refuses this query: it can never be answered.
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
-			return out, ErrUnsupported
-		case errors.Is(err, ErrPluginInvalid), errors.Is(err, ErrMetadataFilterUnavailable):
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
-			return out, err
-		default:
-			reason := DegradationRerankerUnavailable
-			if errors.Is(context.Cause(ctx), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDeadline) {
-				reason = DegradationRerankerBudgetExceeded
-			}
-			if sv.fallback != nil && !callerDone {
-				return s.degradeToSavedFallback(ctx, out, q, routes, sv.fallback, reason, chain, timing, started, session.Round(), profile), nil
-			}
-			if canFallback && len(ancestors) == 0 && !callerDone && parentCtx != nil {
-				if defRanker, defLocal, ok := s.resolveProfile(DefaultProfile); ok {
-					slog.WarnContext(ctx, "search profile degraded to default after reranker failure", "component", "search", "profile", out.Profile, "plugin", m.ID, "reason", reason)
-					fallbackCtx, cancel := fallbackContext(parentCtx, started, defRanker, defLocal)
-					defer cancel()
-					return s.runDefaultFallback(fallbackCtx, scope, q, routes, out, started, chain, timing, defRanker, defLocal, reason)
-				}
-			}
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
-			return out, s.deadline(ctx, m.ID, unavailable(err), timing)
+		body, err := sv.pluginRound(ctx, session, budget)
+		if err != nil {
+			return r.roundFailure(ctx, parentCtx, err, sv.fallback, round)
 		}
 		answer, issues := session.Judge(body)
 		if len(issues) > 0 {
-			slog.WarnContext(ctx, "retrieval plugin answer refused", "component", "search", "plugin", m.ID, "round", session.Round(), "code", issues[0].Code, "path", issues[0].Path, "detail", issues[0].Message)
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
-			return out, fmt.Errorf("%w: plugin %s: %s %s", ErrPluginInvalid, m.ID, issues[0].Code, issues[0].Message)
+			slog.WarnContext(ctx, "retrieval plugin answer refused", "component", "search", "plugin", id, "round", round, "code", issues[0].Code, "path", issues[0].Path, "detail", issues[0].Message)
+			return r.withUsage(round), fmt.Errorf("%w: plugin %s: %s %s", ErrPluginInvalid, id, issues[0].Code, issues[0].Message)
 		}
-		chain.setRounds(spend, session.Round())
-		if err := chain.record(frames, answer.Usage); err != nil {
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
-			return out, err
+		r.chain.setRounds(spend, round)
+		if err := r.chain.record(sv.frames, answer.Usage); err != nil {
+			return r.withUsage(round), err
 		}
 		if ctx.Err() != nil {
-			callerDone = parentCtx != nil && parentCtx.Err() != nil
-			if sv.fallback != nil && !callerDone && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-				return s.degradeToSavedFallback(ctx, out, q, routes, sv.fallback, DegradationRerankerBudgetExceeded, chain, timing, started, session.Round(), profile), nil
+			if sv.fallback != nil && parentCtx.Err() == nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+				return r.savedFallback(ctx, sv.fallback, DegradationRerankerBudgetExceeded, round), nil
 			}
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
-			return out, s.deadline(ctx, m.ID, ErrUnavailable, timing)
+			return r.withUsage(round), r.deadline(ctx, ErrUnavailable)
 		}
 		if answer.Ranking != nil {
-			out.Degraded = chain.degradations()
-			out.Hits = slices.Grow(out.Hits, len(answer.Ranking.Hits))
-			for _, h := range answer.Ranking.Hits {
-				out.Hits = append(out.Hits, Hit{Hydrated: sv.hydrated[h.SegmentID].Hydrated, Explanation: h.Explanation, Score: h.Score})
-			}
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
-			if out.Usage.OverObjective {
-				slog.WarnContext(ctx, "search over its latency objective", append([]any{"component", "search", "plugin", m.ID, "profile", q.Profile, "mode", q.Mode,
-					"elapsed_ms", out.Usage.Elapsed.Milliseconds(), "objective_ms", profile.MaxLatencyMS}, timing.attrs()...)...)
-			}
-			if issue := session.Budget(); issue != nil {
-				slog.WarnContext(ctx, "retrieval plugin over budget", "component", "search", "plugin", m.ID, "profile", q.Profile, "detail", issue.Message)
-			}
-			return out, nil
+			return r.ranked(ctx, session, sv.hydrated, answer.Ranking), nil
 		}
-		served, err := sv.serveRound(ctx, q, answer.Requests)
+		served, err := sv.serveRound(ctx, r.query, answer.Requests)
 		if err != nil {
-			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
-			return out, s.unserved(ctx, m.ID, err, timing)
+			return r.withUsage(round), r.unserved(ctx, err)
 		}
 		session.Serve(invocationID(), answer.Requests, served)
 	}
 }
 
+func (r *profileRun) ranked(ctx context.Context, session *plugins.RetrievalSession, hydrated map[string]hydratedCandidate, ranking *plugins.SearchRanking) Result {
+	r.result.Degraded = r.chain.degradations()
+	r.result.Hits = slices.Grow(r.result.Hits, len(ranking.Hits))
+	for _, h := range ranking.Hits {
+		r.result.Hits = append(r.result.Hits, Hit{Hydrated: hydrated[h.SegmentID].Hydrated, Explanation: h.Explanation, Score: h.Score})
+	}
+	out := r.withUsage(session.Round())
+	if out.Usage.OverObjective {
+		slog.WarnContext(ctx, "search over its latency objective", append([]any{"component", "search", "plugin", r.manifest.ID, "profile", r.query.Profile, "mode", r.query.Mode,
+			"elapsed_ms", out.Usage.Elapsed.Milliseconds(), "objective_ms", out.Usage.Objective.Milliseconds()}, r.timing.attrs()...)...)
+	}
+	if issue := session.Budget(); issue != nil {
+		slog.WarnContext(ctx, "retrieval plugin over budget", "component", "search", "plugin", r.manifest.ID, "profile", r.query.Profile, "detail", issue.Message)
+	}
+	return out
+}
+
 // deadline turns a failure of the plugin's round caused by the profile's
 // hard bound into ErrDeadline: the plugin outran it.
-func (s Service) deadline(ctx context.Context, plugin string, err error, timing *Phases) error {
+func (r *profileRun) deadline(ctx context.Context, err error) error {
+	plugin := r.manifest.ID
 	// A recovered panic stays one even past the bound: it is a bug, not a
 	// plugin that outran its deadline.
 	if errors.Is(err, ErrPanicked) {
 		return fmt.Errorf("plugin %s: %w", plugin, err)
 	}
 	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-		slog.WarnContext(ctx, "retrieval plugin outran the profile's hard bound", append([]any{"component", "search", "plugin", plugin}, timing.attrs()...)...)
+		slog.WarnContext(ctx, "retrieval plugin outran the profile's hard bound", append([]any{"component", "search", "plugin", plugin}, r.timing.attrs()...)...)
 		return fmt.Errorf("plugin %s: %w", plugin, ErrDeadline)
 	}
 	return fmt.Errorf("plugin %s: %w", plugin, err)
@@ -372,9 +277,10 @@ func (s Service) deadline(ctx context.Context, plugin string, err error, timing 
 // the engine (the space owner encoding the query, the index, canonical
 // storage) did not answer in time, as when the embedding service is down, so
 // the search is unavailable (retryable), not a plugin that outran its bound.
-func (s Service) unserved(ctx context.Context, plugin string, err error, timing *Phases) error {
+func (r *profileRun) unserved(ctx context.Context, err error) error {
+	plugin := r.manifest.ID
 	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-		slog.WarnContext(ctx, "search candidates not served within the profile's hard bound", append([]any{"component", "search", "plugin", plugin, "error", err.Error()}, timing.attrs()...)...)
+		slog.WarnContext(ctx, "search candidates not served within the profile's hard bound", append([]any{"component", "search", "plugin", plugin, "error", err.Error()}, r.timing.attrs()...)...)
 	}
 	return fmt.Errorf("plugin %s: %w", plugin, err)
 }

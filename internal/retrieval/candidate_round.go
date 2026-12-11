@@ -39,8 +39,6 @@ type server struct {
 	timing            *Phases
 	chain             *searchChain
 	frames            []*profileSpend
-	requestedProfile  string
-	localProfile      string
 	canFallback       bool
 	fallback          *Result
 }

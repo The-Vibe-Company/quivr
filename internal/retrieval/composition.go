@@ -324,7 +324,12 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 		// A different version may consume the full candidate transcript.
 		inner.Ranker = scoreOnlyRanker{ranker}
 	}
-	result, err := inner.rankProfile(innerCtx, innerCtx, sv.scope, q, sv.routes, Result{Hits: []Hit{}, Profile: full}, now, sv.chain, sv.frames, nil, false)
+	run := profileRun{
+		service: inner, scope: sv.scope, query: q, routes: sv.routes,
+		result: Result{Hits: []Hit{}, Profile: full}, started: now,
+		chain: sv.chain, ancestors: sv.frames,
+	}
+	result, err := run.rankProfile(innerCtx, innerCtx)
 	if err != nil {
 		return nil, nil, Phases{}, err
 	}

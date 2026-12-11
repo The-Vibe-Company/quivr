@@ -467,7 +467,10 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 			return out, err
 		}
 	}
-	out, err = s.rank(ctx, parentCtx, scope, q, routes, out, started, chain)
+	run := profileRun{
+		service: s, scope: scope, query: q, routes: routes, result: out, started: started, chain: chain,
+	}
+	out, err = run.rank(ctx, parentCtx)
 	if err != nil {
 		return out, err
 	}
