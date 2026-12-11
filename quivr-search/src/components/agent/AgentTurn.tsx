@@ -96,7 +96,10 @@ export const AgentTurn = memo(function AgentTurn({
   const folded = timeline ? view.caveats.filter((c) => FOLDED[c.kind]) : [];
   const photos = view.photos;
   // Shown photos say it better than a box: they were found for the reader, and still never given to the model.
-  const boxed = view.caveats.filter((c) => !folded.includes(c) && !(photos.length && c.kind === "media_withheld"));
+  // An abstention with photos is not a failure: the photos answer the request, and the box would say otherwise.
+  const pictured = photos.length > 0 && !answering;
+  const quiet = pictured ? view.caveats.find((c) => c.kind === "abstention") : undefined;
+  const boxed = view.caveats.filter((c) => !folded.includes(c) && c !== quiet && !(photos.length && c.kind === "media_withheld"));
   return (
     <li className="agent-turn" data-role="assistant" aria-busy={streaming || undefined}>
       <div className="agent-turn-head">
@@ -121,6 +124,11 @@ export const AgentTurn = memo(function AgentTurn({
       {boxed.map((caveat) => (
         <Caveat key={caveat.id} caveat={caveat} corpusName={corpusName} />
       ))}
+      {quiet && (
+        <p className="agent-abstained" role="note">
+          Aucun texte vérifié ne répond directement — voici les photos correspondantes.
+        </p>
+      )}
       {/* A refusal is the server's caveat, not the model's words: shown once, as the caveat. */}
       {view.text && !refused && (
         <Suspense
@@ -161,8 +169,8 @@ export const AgentTurn = memo(function AgentTurn({
                     alt={photo.headline}
                     loading="lazy"
                     decoding="async"
-                    width={photo.media.width && photo.media.height ? Math.round((96 * photo.media.width) / photo.media.height) : undefined}
-                    height={96}
+                    width={160}
+                    height={120}
                   />
                   <span className="agent-image-title" dir="auto">
                     {photo.headline}

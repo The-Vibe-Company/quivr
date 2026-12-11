@@ -617,6 +617,46 @@ test("shows the harness's photos in one row under the answer, without the withhe
   await expect(viewer).toHaveCount(0);
 });
 
+for (const size of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
+  test(`an abstention with photos is a quiet line, not a box, and each thumbnail fills its card (${size.width} px)`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await serve(page);
+    // A tall photo: at its natural width it would leave the card half empty.
+    const photo = { record_id: "rec_photo", version_id: "ver_photo", corpus_id: "wires", part_key: "image", media_type: "image/png", width: 600, height: 1200, headline: "Harbor at dawn, seen from the northern pier at low tide", source: "Example Archive" };
+    await page.route("**/demo/agent/stream", (route) =>
+      route.fulfill({
+        status: 200,
+        headers: SSE_HEADERS,
+        body: sse([
+          ...OPENING(MODELS[0]),
+          { type: "data-caveat", id: "abstention", data: { id: "abstention", kind: "abstention", message: "Aucune source vérifiée ne permet de répondre à cette question." } },
+          { type: "text-start", id: "t1" },
+          { type: "text-delta", id: "t1", delta: "Je n’ai trouvé aucune source qui permette de répondre à cette question." },
+          { type: "text-end", id: "t1" },
+          { type: "data-images", id: "images", data: { items: [photo] } },
+          { type: "finish", finishReason: "stop" },
+        ]),
+      }),
+    );
+    await page.goto("/?view=agent");
+    await prompt(page).fill("Montre-moi le port");
+    await prompt(page).press("Enter");
+    const turn = answer(page);
+    await expect(turn.getByRole("region", { name: "Images" })).toBeVisible();
+    await expect(turn.getByRole("note").filter({ hasText: "Pas de réponse sûre" })).toHaveCount(0);
+    await expect(turn.getByRole("note").filter({ hasText: "Aucun texte vérifié ne répond directement — voici les photos correspondantes." })).toBeVisible();
+
+    const card = turn.getByRole("region", { name: "Images" }).getByRole("button");
+    const img = card.getByRole("img", { name: photo.headline });
+    await expect(img).toBeVisible();
+    const [cardBox, imgBox] = [(await card.boundingBox())!, (await img.boundingBox())!];
+    // Fills the card's width (less its padding), in a 4:3 frame, the caption on one line below.
+    expect(cardBox.width - imgBox.width).toBeLessThan(12);
+    expect(Math.abs(imgBox.width / imgBox.height - 4 / 3)).toBeLessThan(0.02);
+    expect(await card.locator(".agent-image-title").evaluate((el) => el.scrollWidth > el.clientWidth && getComputedStyle(el).whiteSpace === "nowrap")).toBe(true);
+  });
+}
+
 test("names the corpora it may not read, and refuses in the server's words", async ({ page }) => {
   await serve(page);
   await page.route("**/demo/agent/stream", (route) =>
