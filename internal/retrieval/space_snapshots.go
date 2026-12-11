@@ -91,7 +91,7 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 	now := time.Now()
 	deadline := now.Add(coldCoverageWait)
 	c.mu.Lock()
-	e := c.entry(key)
+	e := c.entry(key, now)
 	for {
 		if !now.Before(e.next) {
 			c.startRefresh(org, corpusID, e)
@@ -113,8 +113,8 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 		}
 		timer.Stop()
 		c.mu.Lock()
-		e = c.entry(key)
 		now = time.Now()
+		e = c.entry(key, now)
 	}
 	e.overlay(spaces, now)
 	total := e.total
@@ -151,11 +151,10 @@ func (c *SpaceSnapshots) vectorSpacesBatch(ctx context.Context, org string, corp
 	var oldest *spaceSnapshot
 	var selected string
 	for i, id := range corpusIDs {
-		e := c.entry(keys[i])
+		e := c.entry(keys[i], now)
 		e.overlay(spacesByCorpus[id], now)
 		totals[id] = e.total
-		// Prefer the most overdue count. A cold entry has a zero deadline,
-		// and a failed count keeps its backoff even if it has no data.
+		// Prefer the most overdue count, preserving failure backoff.
 		if !now.Before(e.next) && (oldest == nil || e.next.Before(oldest.next)) {
 			oldest, selected = e, id
 		}
@@ -235,8 +234,9 @@ func (c *SpaceSnapshots) refresh(org, corpusID string, entry *spaceSnapshot) {
 }
 
 // entry returns key's snapshot as the most recently used, creating it and
-// evicting the least recently used one when full. It holds c.mu.
-func (c *SpaceSnapshots) entry(key string) *spaceSnapshot {
+// evicting the least recently used one when full. A new entry is due on its
+// first request, behind entries already waiting. The caller holds c.mu.
+func (c *SpaceSnapshots) entry(key string, now time.Time) *spaceSnapshot {
 	if el, ok := c.entries[key]; ok {
 		c.recent.MoveToFront(el)
 		return el.Value.(*spaceSnapshot)
@@ -247,7 +247,7 @@ func (c *SpaceSnapshots) entry(key string) *spaceSnapshot {
 			delete(c.entries, cold.Value.(*spaceSnapshot).key)
 		}
 	}
-	e := &spaceSnapshot{key: key}
+	e := &spaceSnapshot{key: key, next: now}
 	c.entries[key] = c.recent.PushFront(e)
 	return e
 }

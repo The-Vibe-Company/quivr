@@ -162,16 +162,16 @@ func TestResolveCoverageBatchesMultiCorpusMissesInOneCall(t *testing.T) {
 
 // A recurring batch arrives after every count is due again. Even then,
 // later Corpora must get a turn without issuing extra background counts.
-func TestCoverageRefreshFairnessWithFixedCorpusOrder(t *testing.T) {
+func TestCoverageRefreshFairness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg := &batchCountingRegistry{gens: map[string]content.Generation{}, spaces: map[string][]content.SpaceCoverage{}}
-		var routes []Route
-		for _, id := range []string{"a", "b", "c", "d"} {
+		newRoute := func(id string) Route {
 			g := content.Generation{ID: "gen-" + id, SpaceID: "space"}
 			reg.gens[id] = g
 			reg.spaces[id] = []content.SpaceCoverage{{RegisteredSpace: content.RegisteredSpace{VectorSpace: content.VectorSpace{ID: "space"}}, CoverageUnknown: true}}
-			routes = append(routes, Route{CorpusID: id, Generation: g})
+			return Route{CorpusID: id, Generation: g}
 		}
+		routes := []Route{newRoute("a"), newRoute("b"), newRoute("c"), newRoute("d")}
 		svc := Service{
 			Registry: NewSpaceSnapshots(t.Context(), reg, 10*time.Second),
 			Coverage: &CoverageCache{TTL: 5 * time.Second},
@@ -181,7 +181,13 @@ func TestCoverageRefreshFairnessWithFixedCorpusOrder(t *testing.T) {
 			if round > 0 {
 				time.Sleep(interval) // synctest virtual clock
 			}
-			covered, err := svc.resolveCoverage(t.Context(), "org", routes)
+			// A fixed order must not starve the tail. Once every Corpus has
+			// data, new arrivals must not starve overdue refreshes either.
+			batch := routes
+			if round >= len(routes) {
+				batch = append(batch, newRoute(fmt.Sprintf("new-%d", round)))
+			}
+			covered, err := svc.resolveCoverage(t.Context(), "org", batch)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -219,7 +225,7 @@ func TestResolveCoverageBatchThroughSpaceSnapshotsOverlaysCachedSnapshots(t *tes
 	ten := int64(10)
 	key0 := snapshotKey("org", "c0", g0)
 	snapshots.mu.Lock()
-	e0 := snapshots.entry(key0)
+	e0 := snapshots.entry(key0, time.Now())
 	e0.spaces = map[string]content.SpaceCoverage{"space@1": {Segments: 9, TotalSegments: &ten, VersionsCovered: 3}}
 	e0.total = 10
 	e0.observed = time.Now()
