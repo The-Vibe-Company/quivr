@@ -210,6 +210,8 @@ func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.Ret
 			}
 		}
 		body, err := sv.pluginRound(ctx, session, budget)
+		// A fallback still reports the failed invocation that triggered it.
+		r.chain.setRounds(spend, round)
 		if err != nil {
 			return r.roundFailure(ctx, parentCtx, err, sv.fallback, round)
 		}
@@ -218,7 +220,6 @@ func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.Ret
 			slog.WarnContext(ctx, "retrieval plugin answer refused", "component", "search", "plugin", id, "round", round, "code", issues[0].Code, "path", issues[0].Path, "detail", issues[0].Message)
 			return r.withUsage(round), fmt.Errorf("%w: plugin %s: %s %s", ErrPluginInvalid, id, issues[0].Code, issues[0].Message)
 		}
-		r.chain.setRounds(spend, round)
 		if err := r.chain.record(sv.frames, answer.Usage); err != nil {
 			return r.withUsage(round), err
 		}
