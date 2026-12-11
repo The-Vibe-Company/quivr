@@ -37,3 +37,12 @@ test("code, links, references and other bracket forms are left exactly as writte
   assert.equal(link("Fait [1, 2] et [^1]."), "Fait [1, 2] et [^1].");
   assert.equal(link("Fait [1](#cite-1)[2]."), "Fait [1](#cite-1)[2](#cite-2).");
 });
+
+test("while streaming, every marker links (pending until its citation arrives) and a cut marker waits", () => {
+  const stream = (text) => linkCitations(text, new Set([1]), true);
+  assert.equal(stream("Fait [1][9]."), "Fait [1](#cite-1)[9](#cite-9).");
+  assert.equal(stream("Fait [1"), "Fait ");
+  assert.equal(stream("Fait [12, "), "Fait ");
+  assert.equal(stream("Fait ["), "Fait ");
+  assert.equal(stream("Fait [1, 2] et `[3]`."), "Fait [1, 2] et `[3]`.");
+});

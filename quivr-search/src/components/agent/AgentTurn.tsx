@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useMemo } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { CaveatData, CitationData, PhaseData, ResearchUIMessage, StepData } from "../../lib/agent";
 import { modelLabel } from "../../lib/agent";
 import { fieldLabel } from "../../lib/corpora";
@@ -113,13 +113,13 @@ export const AgentTurn = memo(function AgentTurn({
           <h3 className="agent-sources-title">
             Sources <span>{sources.length}</span>
           </h3>
-          <ol className="agent-source-list">
+          <SourceRow>
             {sources.map((c) => (
               <li key={c.handle}>
                 <SourceCard citation={c} onOpen={(from) => onInspect(c, from)} />
               </li>
             ))}
-          </ol>
+          </SourceRow>
         </section>
       )}
       {last && onRegenerate && (
@@ -162,5 +162,46 @@ function Caveat({ caveat, corpusName }: { caveat: CaveatData; corpusName: (id: s
         </span>
       )}
     </div>
+  );
+}
+
+/**
+ * The sources as one row that scrolls sideways (wheel, trackpad, swipe), its
+ * edges faded where more sources lie beyond. A vertical wheel over it scrolls
+ * the conversation: the row only scrolls on the x axis.
+ */
+function SourceRow({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLOListElement>(null);
+  const [edges, setEdges] = useState({ start: false, end: false });
+  useEffect(() => {
+    const row = ref.current;
+    if (!row) return;
+    const measure = () => {
+      // scrollLeft is negative in a right-to-left row.
+      const left = Math.abs(row.scrollLeft);
+      const rest = row.scrollWidth - row.clientWidth - left;
+      setEdges((was) => {
+        const now = { start: left > 1, end: rest > 1 };
+        return was.start === now.start && was.end === now.end ? was : now;
+      });
+    };
+    measure();
+    row.addEventListener("scroll", measure, { passive: true });
+    const resized = new ResizeObserver(measure);
+    resized.observe(row);
+    return () => {
+      row.removeEventListener("scroll", measure);
+      resized.disconnect();
+    };
+  }, []);
+  return (
+    <ol
+      ref={ref}
+      className="agent-source-list"
+      data-more-start={edges.start || undefined}
+      data-more-end={edges.end || undefined}
+    >
+      {children}
+    </ol>
   );
 }

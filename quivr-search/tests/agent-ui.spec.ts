@@ -308,7 +308,7 @@ for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) 
       const composer = page.locator(".agent-composer");
       const lastSources = answer(page).getByRole("region", { name: "Sources citées" });
       // A new answer is followed down to its sources, above the composer.
-      await expectUncovered(lastSources.getByRole("button", { name: /^Source 2 :/ }));
+      await expectUncovered(lastSources.getByRole("button", { name: /^Source 1 :/ }));
       await expectUncovered(prompt(page));
 
       const first = turns(page).first();
@@ -343,6 +343,84 @@ for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) 
     }
   });
 }
+
+// An answer citing many passages: its sources are one row that scrolls sideways.
+const MANY = Array.from({ length: 33 }, (_, i) => ({ ...CITATIONS[i % 2], handle: i + 1, title: `${CITATIONS[i % 2].title} (${i + 1})` }));
+const MANY_ANSWER = [LONG_ANSWER, MANY.map((c) => `Fait ${c.handle} [${c.handle}].`).join(" ")].join("\n\n");
+for (const size of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
+  test(`draws many sources as one row that scrolls sideways, and a vertical wheel over it scrolls the thread (${size.width} px)`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await serve(page, SERVED, MANY_ANSWER);
+    await page.route("**/demo/agent/stream", (route) => {
+      const chunks = CLOSING.flatMap((chunk): object[] =>
+        chunk.type === "text-delta"
+          ? [{ ...chunk, delta: MANY_ANSWER }]
+          : chunk.type === "data-citation"
+            ? (chunk as { id: string }).id === "c1" ? MANY.map((data) => ({ type: "data-citation", id: `c${data.handle}`, data })) : []
+            : [chunk],
+      );
+      return route.fulfill({ status: 200, headers: SSE_HEADERS, body: sse([...OPENING(MODELS[0]), ...chunks]) });
+    });
+    await page.goto("/?view=agent");
+    await ask(page, "Que s’est-il passé avec la grêle ?");
+    const row = answer(page).getByRole("region", { name: "Sources citées" }).getByRole("list");
+    const cards = row.getByRole("listitem");
+    await expect(cards).toHaveCount(33);
+    const tops = await cards.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
+    expect(new Set(tops).size).toBe(1);
+
+    // Over the row once the answer is drawn in full, as a reader's trackpad does.
+    await expect(answer(page).locator(".agent-markdown").getByRole("button", { name: /^Source 33 :/ })).toBeAttached();
+    await wheelTo(page, row.getByRole("button", { name: /^Source 1 :/ }), 200);
+    // Over its upper edge: the composer's dock overlaps the end of the thread.
+    const box = (await row.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + 12);
+    await page.mouse.wheel(400, 0);
+    await expect.poll(() => row.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+    // A vertical wheel over the row scrolls the conversation, not the row.
+    await page.mouse.wheel(0, -300);
+    await expect.poll(async () => (await row.boundingBox())!.y).toBeGreaterThan(box.y + 100);
+
+    await row.evaluate((el) => (el.scrollLeft = 0));
+    await wheelTo(page, row.getByRole("button", { name: /^Source 1 :/ }), 200);
+    await row.getByRole("button", { name: /^Source 1 :/ }).click();
+    await expect(page.getByRole("dialog", { name: "Source 1" }).locator("mark[data-citation]")).toHaveText(STORM_QUOTE);
+  });
+}
+
+test("draws a citation pill as soon as its citation arrives, and a pending pill until then, never the raw marker", async ({ page }) => {
+  let res: http.ServerResponse | undefined;
+  const server = http.createServer((req, response) => {
+    if (req.method === "OPTIONS") return response.writeHead(204, SSE_HEADERS).end();
+    response.writeHead(200, SSE_HEADERS);
+    res = response;
+  });
+  const opened = new Promise<void>((resolve) => server.on("request", (req) => req.method === "POST" && resolve()));
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const live = `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream`;
+  const write = (chunks: object[]) => res!.write(sse(chunks).replace("data: [DONE]\n\n", ""));
+  try {
+    await serve(page);
+    await page.route("**/demo/agent/stream", (route) => route.continue({ url: live }));
+    await page.goto("/?view=agent");
+    await prompt(page).fill("Que s’est-il passé avec la grêle ?");
+    await prompt(page).press("Enter");
+    await opened;
+    write([...OPENING(MODELS[0]), { type: "text-start", id: "t1" }, { type: "text-delta", id: "t1", delta: "Des grêlons ont frappé les vergers [1][2], et le match [1" }]);
+    write([{ type: "data-citation", id: "c1", data: CITATIONS[0] }]);
+    const markdown = answer(page).locator(".agent-markdown");
+    await expect(markdown.getByRole("button", { name: /^Source 1 :/ })).toHaveCount(1);
+    await expect(markdown).toContainText("et le match");
+    await expect(markdown).not.toContainText(/\[\d/);
+    await expect(page.getByRole("button", { name: "Arrêter la recherche" })).toBeVisible();
+    res!.end(sse([{ type: "text-delta", id: "t1", delta: "] a été reporté [2]." }, { type: "text-end", id: "t1" }, { type: "data-citation", id: "c2", data: CITATIONS[1] }, ...CLOSING.slice(-2)]));
+    await expect(markdown.getByRole("button", { name: /^Source \d :/ })).toHaveCount(4);
+  } finally {
+    res?.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
 
 test("opens a cited passage in place, marked, and gives the focus back", async ({ page }) => {
   await serve(page);
