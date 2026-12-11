@@ -584,6 +584,39 @@ test("says it cannot search an Explorer photo scope, and sends nothing until it 
   expect(asked[0].messages).toHaveLength(1);
 });
 
+test("shows the harness's photos in one row under the answer, without the withheld-media box, and opens them in the image viewer", async ({ page }) => {
+  await serve(page);
+  const thumbnails: string[] = [];
+  page.on("request", (r) => {
+    if (r.resourceType() === "image" && /\/parts\//.test(r.url())) thumbnails.push(new URL(r.url()).pathname + new URL(r.url()).search);
+  });
+  const photo = { record_id: "rec_photo", version_id: "ver_photo", corpus_id: "wires", part_key: "image", media_type: "image/png", width: 1600, height: 1200, headline: "Harbor at dawn", caption: "Fishing boats moored beside the northern pier.", source: "Example Archive" };
+  await page.route("**/demo/agent/stream", (route) => {
+    const withheld = { type: "data-caveat", id: "media_withheld", data: { id: "media_withheld", kind: "media_withheld", message: "Des photos et leurs légendes n’ont pas été transmises au modèle.", count: 2 } };
+    const closing = CLOSING.flatMap((chunk) =>
+      chunk.type === "finish-step" ? [withheld, { type: "data-images", id: "images", data: { items: [photo] } }, chunk] : [chunk],
+    );
+    return route.fulfill({ status: 200, headers: SSE_HEADERS, body: sse([...OPENING(MODELS[0]), ...closing]) });
+  });
+  await page.goto("/?view=agent");
+  await ask(page, "Que montrent les photos du port ?");
+  const turn = answer(page);
+  const row = turn.getByRole("region", { name: "Images" });
+  await expect(row.getByRole("listitem")).toHaveCount(1);
+  await expect(row.getByRole("img", { name: "Harbor at dawn" })).toBeVisible();
+  // Read through the authenticated part route, never a storage URL.
+  expect(thumbnails).toContain("/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=thumbnail");
+  await expect(turn.getByRole("note").filter({ hasText: "Images non transmises" })).toHaveCount(0);
+
+  await row.getByRole("button").click();
+  const viewer = page.locator("dialog.img-lightbox");
+  await expect(viewer.getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
+  await expect(viewer.locator(".img-lightbox-caption")).toHaveText("Fishing boats moored beside the northern pier.");
+  await expect(viewer.getByRole("button", { name: "Similaires" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(viewer).toHaveCount(0);
+});
+
 test("names the corpora it may not read, and refuses in the server's words", async ({ page }) => {
   await serve(page);
   await page.route("**/demo/agent/stream", (route) =>

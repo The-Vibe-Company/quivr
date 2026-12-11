@@ -8,7 +8,9 @@
 //   - the model's private reasoning (no `reasoning-*` chunk is ever written);
 //   - raw tool arguments or results (no `tool-*` chunk is ever written; a
 //     search or a read is reported as a sanitized `data-step` summary);
-//   - evidence from photos or their captions (see `media_withheld`);
+//   - evidence from photos or their captions to the model (see `media_withheld`):
+//     a photo the harness finds is shown to the browser beside the answer
+//     (`data-images`), never to the model, and never cited;
 //   - API keys, the model endpoint or provider error text.
 import type { UIMessage } from "ai";
 
@@ -242,17 +244,49 @@ export interface CaveatData {
   count?: number;
 }
 
+/**
+ * One photo of `data-images`. The harness, not the model, searched for it with the user's
+ * question over the turn's corpora and predicates: no pixel, caption or field of it is sent to
+ * the model, and the answer never cites it. The browser reads its thumbnail through the demo's
+ * authenticated part content route, never from a storage URL.
+ */
+export interface ImageData {
+  record_id: string;
+  version_id: string;
+  corpus_id: string;
+  /** The image Part: `/demo/explore/records/<record_id>/versions/<version_id>/parts/<part_key>/content?variant=thumbnail`. */
+  part_key: string;
+  media_type?: string;
+  width?: number;
+  height?: number;
+  headline: string;
+  caption: string;
+  source?: string;
+  /** RFC 3339, when the engine knows it. */
+  created_at?: string;
+}
+
+/**
+ * `data-images`, id = `images`, written once after the citations and only when at least one
+ * photo of the turn's scope matched convincingly (at most {@link MAX_TURN_IMAGES}). Absent, there is no photo to show.
+ */
+export interface ImagesData {
+  items: ImageData[];
+}
+export const MAX_TURN_IMAGES = 8;
+
 export interface ResearchDataParts {
   phase: PhaseData;
   step: StepData;
   citation: CitationData;
   caveat: CaveatData;
+  images: ImagesData;
   [key: string]: unknown;
 }
 
 /**
  * The message `useChat<ResearchUIMessage>()` holds. Parts a browser sees:
- * `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat` and
+ * `text`, `data-phase`, `data-step`, `data-citation`, `data-caveat`, `data-images` and
  * `source-document` (one per cited Record version, `sourceId` =
  * `<record_id>@<version_id>`; `data-citation` is authoritative). Nothing else:
  * the server writes no `start-step`/`finish-step`, so no `step-start` part either.

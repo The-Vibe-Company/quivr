@@ -904,6 +904,46 @@
   font-size: var(--text-sm);
   font-weight: 600;
 }
+/* Photos beside the answer: the sources' row, with pictures. */
+.agent-images .agent-source-list > li {
+  width: auto;
+}
+.agent-image {
+  display: grid;
+  gap: 4px;
+  width: max-content;
+  max-width: 220px;
+  padding: 4px;
+  border: 1px solid var(--agent-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: zoom-in;
+  transition: border-color var(--duration) var(--ease);
+}
+.agent-image:hover {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+}
+.agent-image img {
+  display: block;
+  height: 96px;
+  width: auto;
+  min-width: 72px;
+  max-width: 210px;
+  object-fit: cover;
+  border-radius: calc(var(--radius-lg) - 4px);
+  background: var(--tint);
+}
+.agent-image-title {
+  max-width: 100%;
+  padding: 0 4px 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
 .agent-source-meta {
   color: var(--muted);
   font-size: var(--text-xs);

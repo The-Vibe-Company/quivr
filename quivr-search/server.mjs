@@ -1706,6 +1706,13 @@ async function loadAgent() {
       env: process.env,
       lookup: lookupRecords,
       seed: (items) => seedRecordCorpora(items),
+      // The photos beside an answer: the Explorer's image search over the turn's corpora and predicates.
+      // The browser then reads their thumbnails through the part content route, as the Explorer does.
+      images: async ({ query, corpora, predicates, limit }, signal) => {
+        const { data } = await images.search({ query, corpora, limit }, signal, { metadata: predicates });
+        await seedRecordCorpora(data.items, signal);
+        return data;
+      },
       // Counts and identifiers only: never questions, answers, reasoning or tool results.
       log: (entry) => console.log(JSON.stringify(entry)),
     });
