@@ -768,3 +768,43 @@ for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
       }
     }
   });
+
+test("keeps the corpus chooser, model and send readable at 390 px with long corpus names, and opens the docked menu above", async ({ page }) => {
+  await serve(page);
+  const long = [
+    "Archives départementales de la presse quotidienne régionale 1945–2025",
+    "Comptes rendus des séances du conseil communautaire et des commissions",
+    "Enregistrements des émissions radiophoniques locales",
+  ].map((name, i) => ({ corpus_id: `c${i}`, name, demo: i === 0, common: [], own: [] }));
+  await page.route("**/demo/corpora*", (route) => route.fulfill({ json: { items: long } }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?view=agent");
+  const chooser = page.getByRole("button", { name: /^Corpus :/ });
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: long[1].name }).click();
+  await ask(page, "Question");
+
+  const dock = page.locator(".agent-dock");
+  const box = async (locator: ReturnType<Page["locator"]>) => (await locator.boundingBox())!;
+  const picked = await box(dock.getByRole("button", { name: /^Corpus :/ }));
+  const model = await box(dock.getByRole("button", { name: /^Modèle :/ }));
+  const send = await box(dock.getByRole("button", { name: "Envoyer la question" }));
+  // Nothing scrolls sideways, and every control is inside the screen.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  for (const b of [picked, model, send]) expect(b.x + b.width).toBeLessThanOrEqual(390);
+  // The chooser has a row of its own; the model and send share the next one, the model's name shown.
+  expect(picked.y + picked.height).toBeLessThanOrEqual(model.y);
+  expect(Math.abs(send.y + send.height / 2 - (model.y + model.height / 2))).toBeLessThan(2);
+  await expect(dock.getByRole("button", { name: /^Modèle :/ })).toContainText("gpt-6.2-sol");
+  expect(model.width).toBeGreaterThan(100);
+
+  // Opened from the dock, the menu sits above the chooser, inside the screen, every name whole.
+  await dock.getByRole("button", { name: /^Corpus :/ }).click();
+  const menu = page.getByRole("menu", { name: "Corpus" });
+  await expect(menu.getByRole("menuitemradio")).toHaveText(["Tous les corpus", ...long.map((c) => c.name)]);
+  const open = await box(menu);
+  expect(open.y + open.height).toBeLessThanOrEqual(picked.y);
+  expect(open.y).toBeGreaterThanOrEqual(0);
+  expect(open.x).toBeGreaterThanOrEqual(0);
+  expect(open.x + open.width).toBeLessThanOrEqual(390);
+});

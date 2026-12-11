@@ -221,6 +221,7 @@ function PickMenu({
   label,
   onPick,
   glyph,
+  className = "",
 }: {
   /** Prefix of the button's accessible name: "Modèle", "Corpus". */
   name: string;
@@ -231,6 +232,8 @@ function PickMenu({
   label: string;
   onPick: (value: string) => void;
   glyph: ReactNode;
+  /** Added to the wrapper, for the layout of one menu. */
+  className?: string;
 }) {
   const [open, setOpen] = useState(false);
   const id = useId();
@@ -248,7 +251,7 @@ function PickMenu({
   }, [open]);
   if (options.length < 2)
     return (
-      <span className="agent-model" data-static>
+      <span className={`agent-model ${className}`.trim()} data-static>
         {glyph}
         {label}
       </span>
@@ -275,7 +278,7 @@ function PickMenu({
     } else if (event.key === "Tab") close(false);
   };
   return (
-    <div className="agent-model-wrap">
+    <div className={`agent-model-wrap ${className}`.trim()}>
       <button
         ref={button}
         type="button"
@@ -374,6 +377,7 @@ function CorpusMenu({ corpora, picked, corpusName, onPick }: {
       label={label}
       onPick={(value) => onPick(value === ALL ? [] : [value])}
       glyph={<CorpusGlyph />}
+      className="agent-corpus"
     />
   );
 }

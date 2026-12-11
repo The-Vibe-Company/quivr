@@ -1006,6 +1006,33 @@
 /* Phones: the rail is a bar at the bottom (dashboard.css), the question
    box docks above it. */
 @media (max-width: 760px) {
+  /* The corpus chooser takes its own row above the model, modes and send,
+     so neither its name nor the model's is cut down to an icon. */
+  .agent-composer-bar {
+    flex-wrap: wrap;
+  }
+  .agent-corpus {
+    order: -1;
+    flex: 1 0 100%;
+  }
+  .agent-corpus > .agent-model {
+    width: 100%;
+  }
+  .agent-corpus .agent-model-caret {
+    margin-left: auto;
+  }
+  /* The model takes what the modes and send leave, its name cut short if
+     need be, so the send button never wraps to a row of its own. */
+  .agent-model-wrap:not(.agent-corpus) {
+    flex: 1 1 0;
+  }
+  .agent-composer-bar > .agent-model[data-static] {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .agent-composer-spacer {
+    display: none;
+  }
   .agent-board {
     padding-top: var(--space-4);
   }
