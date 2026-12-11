@@ -1,4 +1,4 @@
-import { request } from "./search.ts";
+import { DEMO_SEARCH_TIMEOUT_MS, request } from "./search.ts";
 import { partContentUrl } from "./explore.ts";
 import type { Exclusion } from "./corpora";
 import type { SearchResponse } from "../types";
@@ -70,7 +70,7 @@ export function searchImages(
     payload,
     signal,
     "POST",
-    25000,
+    DEMO_SEARCH_TIMEOUT_MS,
   );
 }
 

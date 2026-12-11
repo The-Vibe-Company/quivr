@@ -1011,6 +1011,7 @@ test("une recherche et ses modes réutilisent le cache client sans nouvelle lect
 });
 
 test("Tout garde le rail d’images sur le profil rapide quand Approfondie est choisie", async ({ page }) => {
+  answer(["rec_wport", "rec_photo"]);
   engine.options.profiles = [
     { name: "default", provider: { kind: "engine" } },
     { name: "deep", aliases: ["deep"], provider: { kind: "plugin" } },
@@ -1032,6 +1033,14 @@ test("Tout garde le rail d’images sur le profil rapide quand Approfondie est c
   await expect.poll(() => searches.length).toBe(2);
   expect(searches.find((params) => params.get("modality") === "text")?.get("profile")).toBe("deep");
   expect(searches.find((params) => params.get("modality") === "image")?.get("profile")).toBe("fast");
+
+  // The fast strip is complete, but cannot answer a deep gallery search.
+  await expect(pills(page).locator(".explorer-timing")).toBeVisible();
+  await expect(page.locator(".explorer-image-strip .photo-card")).toHaveCount(1);
+  answer(["rec_photo_tram"]);
+  await page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Images" }).click();
+  await expect(page.getByRole("button", { name: /Ouvrir l’image : Morning tram/ })).toBeVisible();
+  expect(searches.at(-1)?.get("profile")).toBe("deep");
 });
 
 test("la recherche approfondie affiche les résultats rapides immédiatement puis affine sans perdre la sélection", async ({ page }) => {

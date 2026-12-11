@@ -19,7 +19,7 @@ import {
 import { loadRecord, loadVersion, peekRecord } from "../../lib/recordCache";
 import { Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
-import { dateOf, dayLabel, timeLabel } from "./WireList";
+import { dateOf, dayLabel, timeLabel } from "./wireDays";
 
 // The history shows this many Versions, the newest.
 const MAX_VERSIONS = 10;

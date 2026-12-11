@@ -1,6 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Camera, ChartBar, Image as ImageIcon, MagnifyingGlass, UploadSimple, Waveform, X } from "@phosphor-icons/react";
-import { APIError } from "../../lib/search";
 import {
   COMMON_TYPES,
   corpusNames,
@@ -15,24 +14,17 @@ import {
   countLabel,
   estimateLabel,
   explorerProfiles,
-  fetchExplore,
   formatTimingDetail,
   predicatesOf,
-  preserveStageLead,
   rangeLabel,
   readState,
-  reconcileExplorePage,
   searchTimingMs,
-  streamExplore,
   TIMELINE_FIELD,
   valueLabel,
   writeState,
   type ExploreItem,
-  type ExplorePage,
-  type ExploreStage,
   type ExplorerState,
   type Modality,
-  type PageLead,
   type Range,
 } from "../../lib/explore";
 import { recentExplore } from "../../lib/recordCache";
@@ -41,17 +33,17 @@ import type { AgentHandoff, CitationAnchor } from "../../lib/agent";
 import { AgentIcon } from "../RailIcons";
 import {
   formatImageTiming,
-  searchImages,
   type ImageItem,
-  type ImagesSearchResponse,
 } from "../../lib/images";
 import { EmptyState, Notice } from "../ui";
 import { PhotoGrid as ImageGrid, PhotoSkeleton } from "../images/PhotoGrid";
 import { IMAGE_ACCEPT, useVisualQuery, type VisualQuery } from "../images/useVisualQuery";
 import { FacetColumn, FIRST } from "./Facets";
 import { Preview } from "./Preview";
+import { useExplorerResults } from "./useExplorerResults";
 import { useFacetCounts, useNow } from "./useFacetCounts";
-import { byDate, dateOf, WireList, WireSkeleton } from "./WireList";
+import { byDate, dateOf } from "./wireDays";
+import { WireList, WireSkeleton } from "./WireList";
 import "../../explorer.css";
 
 // Loaded when first shown: the full page of a document, the timeline once
@@ -86,10 +78,6 @@ const SEARCH_PROFILES = [
   ["fast", "Rapide", "Recherche hybride sans reclassement"],
   ["deep", "Approfondie", "Recherche avec reclassement des résultats"],
 ] as const;
-// How many results a search by image shows.
-const VISUAL_LIMIT = 48;
-const PARALLEL_MODALITIES = ["text", "image"] as const;
-const IMAGE_STRIP_LIMIT = 16;
 const EMPTY_ITEMS: ExploreItem[] = [];
 // The common fields after the first ones, offered under "Autres champs".
 const REST = COMMON_TYPES.map(([name]) => name).filter((name) => name !== TIMELINE_FIELD && !FIRST.includes(name));
@@ -173,18 +161,6 @@ export function ExplorerView({
 }) {
   const [state, setState] = useState<ExplorerState>(() => readState(new URLSearchParams(initial)));
   const [searchReset, setSearchReset] = useState(0);
-  const [page, setPage] = useState<ExplorePage | null>(null);
-  const [pageKey, setPageKey] = useState("");
-  const [imageStrip, setImageStrip] = useState<{ key: string; page?: ExplorePage; elapsedMs?: number } | null>(null);
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [refining, setRefining] = useState(false);
-  const [error, setError] = useState("");
-  const [more, setMore] = useState<"idle" | "loading" | "error">("idle");
-  // With nothing selected, the preview shows the list's first row as first
-  // drawn, by date and by rank: a later page putting a newer row on top
-  // does not move it.
-  const [lead, setLead] = useState<{ key: string; byDate?: string; byRank?: string } | null>(null);
-  const [attempt, setAttempt] = useState(0);
   // Whether the other common fields were opened: they are counted then.
   const [moreOpen, setMoreOpen] = useState(false);
   // The timeline stays folded, and uncounted, until opened, unless the
@@ -203,9 +179,6 @@ export function ExplorerView({
   useEffect(() => {
     if (!record) setListOpened(true);
   }, [record]);
-  useEffect(() => {
-    if (record || status !== "loading") onReady();
-  }, [record, status, onReady]);
   // A search by image replaces the search by words.
   const dropText = useCallback(() => {
     setSearchReset((n) => n + 1);
@@ -244,12 +217,6 @@ export function ExplorerView({
     setState((s) => (s.selected ? { ...s, selected: null } : s));
   }, [reading]);
   const clearVisual = image.clear;
-  const showedVisual = useRef(!!visual);
-  useEffect(() => {
-    if (showedVisual.current === !!visual) return;
-    showedVisual.current = !!visual;
-    recentExplore.clear();
-  }, [visual]);
   const commitQuery = useCallback((q: string) => {
     if (q) clearVisual();
     setState((s) =>
@@ -298,21 +265,15 @@ export function ExplorerView({
   const gallery = modality === "image" || !!visual;
   // Recordings show as cards that open the player; a search by image leaves them.
   const audioMode = modality === "audio" && !visual;
-  const parallel = modality === "all" && !!state.q && !visual;
   const progressive = Boolean(
-    state.q && profileModes && selectedMode === "deep" && !visual && (modality === "text" || parallel),
+    state.q && profileModes && selectedMode === "deep" && !visual && (modality === "text" || modality === "all"),
   );
   const textOnly = picked.length > 0 && picked.every((id) => corpora.some((corpus) =>
     corpus.corpus_id === id && corpus.has_images === false &&
     (corpus.has_images_until === undefined || Date.now() < corpus.has_images_until),
   ));
-  const listKey = JSON.stringify([reading, predicates, state.q, modality, profile]);
   // Track rows explicitly clicked during the current list so deep rerank keeps the user's pick.
   const pickedRow = useRef<{ key: string; id: string } | null>(null);
-  // The list's current reads: a filter or corpus change aborts the page of
-  // "more" still on its way, which belongs to the list it leaves.
-  const reads = useRef<AbortController | null>(null);
-  const moreReading = useRef<AbortController | null>(null);
   // The list's own scroll, on a desktop.
   const scroller = useRef<HTMLDivElement>(null);
   const listBox = useRef<HTMLElement>(null);
@@ -344,6 +305,63 @@ export function ExplorerView({
   // Filters restored from the address wait for the fields' types, unless
   // the corpora could not be read.
   const typed = (corporaRead || !Object.keys(state.selection).length) && reading.length > 0;
+  const near = useRef(false);
+  const captureScrollAnchor = () => {
+    const container = scroller.current;
+    if (!container || container.scrollTop <= 0) {
+      scrollAnchor.current = null;
+      return;
+    }
+    const containerRect = container.getBoundingClientRect();
+    const selectedRow = container.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+    if (selectedRow) {
+      const rect = selectedRow.getBoundingClientRect();
+      if (rect.bottom > containerRect.top && rect.top < containerRect.bottom) {
+        const recordId = selectedRow.dataset.record;
+        if (recordId) {
+          scrollAnchor.current = { recordId, offsetTop: rect.top - containerRect.top };
+          return;
+        }
+      }
+    }
+    const stickyTop = containerRect.top + 30;
+    for (const row of container.querySelectorAll<HTMLElement>('[role="option"][data-record]')) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > stickyTop) {
+        const recordId = row.dataset.record;
+        if (recordId) scrollAnchor.current = { recordId, offsetTop: rect.top - containerRect.top };
+        return;
+      }
+    }
+    scrollAnchor.current = null;
+  };
+
+  const blobId = visual?.blobId ?? null;
+  const waitingForProfile = !!(state.q && state.profile && !profiles);
+  const {
+    listKey, pageCurrent, page, lead, parallel, currentStrip,
+    status, refining, error, retryList, more, nextCursor, loadMore,
+    found, foundError, foundStatus,
+  } = useExplorerResults({
+    reading, predicates, q: state.q, modality, profile,
+    enabled: listActive && typed && !waitingForProfile,
+    progressive, stripProfile: profileModes?.targets.fast, textOnly, blobId, onUnauthorized,
+    onStart() {
+      near.current = false;
+      setViewer(null);
+    },
+    onResetScroll() {
+      scrollAnchor.current = null;
+      (gallery || audioMode ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
+      if (!visual && listBox.current && listBox.current.getBoundingClientRect().top < 0)
+        listBox.current.scrollIntoView({ block: "start" });
+    },
+    onRerank: captureScrollAnchor,
+  });
+  useEffect(() => {
+    if (record || status !== "loading") onReady();
+  }, [record, status, onReady]);
+
   // The fields counted, each on its own and fast first, never holding the
   // list back: the timeline once opened; for texts, the first common
   // fields, a corpus's own when it is picked alone, the others once opened
@@ -366,251 +384,6 @@ export function ExplorerView({
     paused: Boolean(state.q && status === "loading"),
     onUnauthorized,
   });
-
-  // A search by image: its own results, from the image search.
-  const [found, setFound] = useState<ImagesSearchResponse | null>(null);
-  const [foundStatus, setFoundStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [foundError, setFoundError] = useState("");
-  const blobId = visual?.blobId || "";
-  const scope = allPicked ? "" : picked.join(",");
-  useEffect(() => {
-    if (!blobId) return;
-    const controller = new AbortController();
-    setFoundStatus("loading");
-    setViewer(null);
-    searchImages(
-      { query_blob_id: blobId, ...(scope ? { corpora: scope.split(",") } : {}), limit: VISUAL_LIMIT },
-      controller.signal,
-    )
-      .then((data) => {
-        setFound(data);
-        setFoundStatus("ready");
-        listBox.current?.scrollTo({ top: 0 });
-      })
-      .catch((e) => {
-        if (controller.signal.aborted) return;
-        if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setFoundError(e instanceof APIError ? e.message : "Les images ne s’affichent pas.");
-        setFoundStatus("error");
-      });
-    return () => controller.abort();
-  }, [blobId, scope, attempt, onUnauthorized]);
-
-  const searchingByImage = !!visual;
-  const waitingForProfile = !!(state.q && state.profile && !profiles);
-  useEffect(() => {
-    if (!listActive || !typed || searchingByImage || waitingForProfile) return;
-    const controller = new AbortController();
-    reads.current = controller;
-    near.current = false;
-    const signal = controller.signal;
-    const show = (
-      data: ExplorePage,
-      first: PageLead,
-      { resetScroll = true } = {},
-    ) => {
-      setPage(data);
-      setPageKey(listKey);
-      setLead((prev) =>
-        prev && prev.key === listKey && prev.byDate === first.byDate && prev.byRank === first.byRank
-          ? prev
-          : { key: listKey, ...first },
-      );
-      setStatus("ready");
-      if (!resetScroll) return;
-      scrollAnchor.current = null;
-      // A different result list starts at the top.
-      (gallery || audioMode ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
-      if (listBox.current && listBox.current.getBoundingClientRect().top < 0)
-        listBox.current.scrollIntoView({ block: "start" });
-    };
-    const leadOf = (data: ExplorePage): PageLead => ({
-      byDate: byDate(data.items)[0]?.record_id,
-      byRank: data.items[0]?.record_id,
-    });
-    const captureScrollAnchor = () => {
-      const container = scroller.current;
-      if (!container || container.scrollTop <= 0) {
-        scrollAnchor.current = null;
-        return;
-      }
-      const containerRect = container.getBoundingClientRect();
-      const selectedRow = container.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
-      if (selectedRow) {
-        const rect = selectedRow.getBoundingClientRect();
-        if (rect.bottom > containerRect.top && rect.top < containerRect.bottom) {
-          const recordId = selectedRow.dataset.record;
-          if (recordId) {
-            scrollAnchor.current = { recordId, offsetTop: rect.top - containerRect.top };
-            return;
-          }
-        }
-      }
-      const stickyTop = containerRect.top + 30;
-      for (const row of container.querySelectorAll<HTMLElement>('[role="option"][data-record]')) {
-        const rect = row.getBoundingClientRect();
-        if (rect.bottom > stickyTop) {
-          const recordId = row.dataset.record;
-          if (recordId) scrollAnchor.current = { recordId, offsetTop: rect.top - containerRect.top };
-          return;
-        }
-      }
-      scrollAnchor.current = null;
-    };
-
-    // Synchronous cache fast path: avoid a 1-frame loading flicker or image-strip teardown.
-    const cached = recentExplore.get(listKey);
-    if (cached) {
-      setRefining(false);
-      setMore("idle");
-      setViewer(null);
-      show(cached.page, cached.lead);
-      setImageStrip(cached.parallel ? { key: listKey, ...cached.parallel } : null);
-      return () => controller.abort();
-    }
-
-    setStatus("loading");
-    setRefining(false);
-    setMore("idle");
-    setViewer(null);
-    setImageStrip(null);
-    const showError = (e: unknown) => {
-      if (signal.aborted) return;
-      setRefining(false);
-      if (e instanceof APIError && e.status === 401) {
-        controller.abort();
-        return onUnauthorized();
-      }
-      setError(e instanceof APIError ? e.message : "Les documents ne s’affichent pas.");
-      setStatus("error");
-    };
-    const keyFor = (mode: Modality) =>
-      JSON.stringify([reading, predicates, state.q, mode, profile]);
-    const loadText = async (textModality: Modality): Promise<{ page: ExplorePage; cacheable: boolean }> => {
-      if (!progressive) {
-        const data = await fetchExplore(reading, predicates, { q: state.q, modality: textModality, profile }, signal);
-        signal.throwIfAborted();
-        show(data, leadOf(data));
-        return { page: data, cacheable: true };
-      }
-      let painted = false;
-      let lastStage: ExploreStage | null = null;
-      let lastStagePage: ExplorePage | null = null;
-      let lastStageLead: PageLead | null = null;
-      try {
-        const data = await streamExplore(
-          reading,
-          predicates,
-          { q: state.q, modality: textModality, profile },
-          {
-            onStage(stage, stagePage) {
-              if (signal.aborted) return;
-              const firstPaint = !painted;
-              const reconciled = firstPaint ? stagePage : reconcileExplorePage(lastStagePage, stagePage);
-              const nextLead = leadOf(reconciled);
-              const activeLead = firstPaint ? nextLead : preserveStageLead(lastStageLead, nextLead, reconciled.items);
-              if (!firstPaint && reconciled.items !== lastStagePage?.items) captureScrollAnchor();
-              painted = true;
-              lastStage = stage;
-              lastStagePage = reconciled;
-              lastStageLead = activeLead;
-              show(reconciled, activeLead, { resetScroll: firstPaint });
-              setRefining(stage === "fast");
-            },
-          },
-          signal,
-        );
-        signal.throwIfAborted();
-        const finalPage = lastStagePage ?? data;
-        if (!painted) show(finalPage, leadOf(finalPage));
-        // Only cache final deep (or non-SSE fallback) results under the deep key; never pin degraded fast.
-        return { page: finalPage, cacheable: lastStage !== "fast" };
-      } finally {
-        if (!signal.aborted) setRefining(false);
-      }
-    };
-    Promise.resolve().then(async () => {
-      signal.throwIfAborted();
-      if (!parallel) {
-        const { page: data, cacheable } = await loadText(modality);
-        if (signal.aborted) return;
-        const first = leadOf(data);
-        if (cacheable) recentExplore.set(listKey, { page: data, lead: first });
-        return;
-      }
-      const started = performance.now();
-      // Render each workspace as soon as its own search settles.
-      const modes = textOnly ? PARALLEL_MODALITIES.slice(0, 1) : PARALLEL_MODALITIES;
-      const settled = await Promise.allSettled(modes.map(async (mode) => {
-        try {
-          if (mode === "text") return await loadText("text");
-          const data = await fetchExplore(reading, predicates, {
-            q: state.q,
-            modality: "image",
-            limit: IMAGE_STRIP_LIMIT,
-            profile: profileModes?.targets.fast,
-          }, signal);
-          signal.throwIfAborted();
-          setImageStrip({ key: listKey, page: data });
-          return { page: data, cacheable: true };
-        } catch (e) {
-          if (mode === "text" || (e instanceof APIError && e.status === 401)) showError(e);
-          if (mode === "image" && !signal.aborted) setImageStrip({ key: listKey });
-          throw e;
-        }
-      }));
-      if (signal.aborted) return;
-      const results = new Map(modes.map((mode, index) => [mode, settled[index]]));
-      const text = results.get("text");
-      const images = results.get("image");
-      const elapsedMs = Math.round(performance.now() - started);
-      const strip = { page: images?.status === "fulfilled" ? images.value.page : undefined, elapsedMs };
-      setImageStrip({ key: listKey, ...strip });
-      if (text?.status === "fulfilled" && (!images || images.status === "fulfilled")) {
-        const textPage = text.value.page;
-        const textLead = leadOf(textPage);
-        if (text.value.cacheable) {
-          recentExplore.set(listKey, { page: textPage, lead: textLead, parallel: strip });
-          recentExplore.set(keyFor("text"), { page: textPage, lead: textLead });
-        }
-        if (
-          images?.status === "fulfilled" &&
-          !images.value.page.bounded &&
-          images.value.page.items.length < IMAGE_STRIP_LIMIT
-        )
-          recentExplore.set(keyFor("image"), { page: images.value.page, lead: leadOf(images.value.page) });
-      }
-    }).catch(showError);
-    return () => controller.abort();
-    // The key holds the corpora, predicates, query, modality and search profile.
-    // Hints arriving from the background counts read apply to the next search.
-  }, [listKey, attempt, listActive, typed, searchingByImage, waitingForProfile, onUnauthorized]);
-
-  const pageCurrent = pageKey === listKey;
-  // The facade returns one bounded set of search hits. Cursors belong to browsing.
-  const nextCursor = state.q ? undefined : page?.next_cursor;
-  const loadMore = () => {
-    const controller = reads.current;
-    if (!pageCurrent || !page || !nextCursor || more === "loading" || !controller || moreReading.current === controller) return;
-    moreReading.current = controller;
-    setMore("loading");
-    fetchExplore(reading, predicates, { cursor: nextCursor, modality }, controller.signal)
-      .then((next) => {
-        if (controller.signal.aborted) return;
-        const shown = new Set(page.items.map((item) => item.record_id));
-        const combined = { ...next, items: [...page.items, ...next.items.filter((item) => !shown.has(item.record_id))] };
-        setPage(combined);
-        setMore("idle");
-      })
-      .catch((e) => {
-        if (controller.signal.aborted) return;
-        if (e instanceof APIError && e.status === 401) return onUnauthorized();
-        setMore("error");
-      })
-      .finally(() => {
-        if (moreReading.current === controller) moreReading.current = null;
-      });
-  };
 
   // The corpora that do not fit scroll sideways, the edge faded while some
   // remain hidden past it.
@@ -635,7 +408,6 @@ export function ExplorerView({
   // coming near loads: rows a page puts back above the reader (by date)
   // leave the end in sight, and must not chain page after page unasked.
   const sentinel = useRef<HTMLDivElement>(null);
-  const near = useRef(false);
   const loadNext = useRef(loadMore);
   loadNext.current = loadMore;
   const hasMore = !record && pageCurrent && !!nextCursor && more === "idle" && status === "ready" && !visual;
@@ -753,23 +525,17 @@ export function ExplorerView({
     const delta = target.getBoundingClientRect().top - container.getBoundingClientRect().top - anchor.offsetTop;
     if (Math.abs(delta) >= 1) container.scrollTop += delta / zoom;
   }, [items]);
-  const first = lead?.key === listKey ? (byDay ? lead.byDate : lead.byRank) : undefined;
+  const first = byDay ? lead?.byDate : lead?.byRank;
   const userPickedHere = !!state.selected && pickedRow.current?.key === listKey && pickedRow.current.id === state.selected;
   const previewed = parallel && !userPickedHere && !items.some((item) => item.record_id === state.selected)
     ? first || null
     : state.selected || first || items[0]?.record_id || null;
   const previewItem = items.find((item) => item.record_id === previewed);
-  const currentStrip = parallel && imageStrip?.key === listKey ? imageStrip : null;
   const photoPage = parallel ? currentStrip?.page : page;
-  const galleryItems = useMemo(() => {
-    const raw = workspaceItems || EMPTY_ITEMS;
-    if (!state.q || state.sort === "recent") return byDate(raw);
-    return raw;
-  }, [workspaceItems, state.q, state.sort]);
   // The viewer follows the gallery or the rail, in the same order as its cards.
   const photos = useMemo(
-    () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : galleryItems).map(asImage).filter((i): i is ImageItem => !!i)),
-    [visual, found, parallel, photoPage, galleryItems],
+    () => (visual ? found?.items || [] : (parallel ? photoPage?.items || [] : items).map(asImage).filter((i): i is ImageItem => !!i)),
+    [visual, found, parallel, photoPage, items],
   );
   const stripLoading = parallel && !textOnly && !currentStrip && typed && !waitingForProfile;
   const visualReady = !!visual && !!blobId && foundStatus === "ready" && !!found;
@@ -979,11 +745,6 @@ export function ExplorerView({
             : "Les documents de ce corpus apparaîtront ici dès leur arrivée."}
     </EmptyState>
   );
-
-  const retryList = useCallback(() => {
-    recentExplore.clear();
-    setAttempt((n) => n + 1);
-  }, []);
 
   // The gallery: the search by image's results, or the documents with an image.
   const galleryStatus = visual ? (blobId ? foundStatus : "loading") : status;
@@ -1454,9 +1215,8 @@ export function ExplorerView({
             corpus={corpus}
             onClose={() => setImportingAudio(false)}
             onAdded={() => {
-              recentExplore.clear();
+              retryList();
               notify("Fichier audio importé. Il apparaît dans l’Explorer dès qu’il est transcrit.");
-              setAttempt((n) => n + 1);
             }}
             onOpen={(id) => {
               setImportingAudio(false);
@@ -1478,9 +1238,9 @@ export function ExplorerView({
             corpus={corpus}
             onClose={() => setImporting(false)}
             onAdded={() => {
-              recentExplore.clear();
+              if (visual) recentExplore.clear();
+              else retryList();
               notify("Image importée. Elle apparaît dans l’Explorer dès qu’elle est indexée.");
-              if (!visual) setAttempt((n) => n + 1);
             }}
             onOpen={(id) => {
               setImporting(false);

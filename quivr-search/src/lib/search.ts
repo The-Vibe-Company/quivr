@@ -23,12 +23,62 @@ export class APIError extends Error {
     this.field = field;
   }
 }
+
+// Explorer and Images share a 35 s server budget, plus transport headroom.
+export const DEMO_SEARCH_TIMEOUT_MS = 40_000;
+
+type ErrorBody = { code?: string; message?: string; retryable?: boolean; field?: string };
+
+export function responseError(
+  status: number,
+  data?: ErrorBody,
+) {
+  if (data?.code === "demo_corpus_changed" && typeof location !== "undefined") location.reload();
+  return new APIError(
+    status,
+    data?.code === "query_too_long"
+      ? "Cette requête est trop longue. Raccourcissez-la."
+      : data?.code === "unsupported_search"
+        ? "La recherche par sens est indisponible. Réessayez par mots-clés."
+        : typeof data?.message === "string" && data.message
+          ? data.message
+          : "La demande a échoué.",
+    data?.retryable === true,
+    typeof data?.code === "string" ? data.code : "",
+    typeof data?.field === "string" ? data.field : "",
+  );
+}
+
+// Join a caller's cancellation with an existing deadline. A stream that
+// falls back to JSON keeps the same deadline, including on older WebKit.
+export function requestSignal(signal: AbortSignal | undefined, deadline: AbortSignal) {
+  deadline.throwIfAborted();
+  const noop = () => {};
+  if (!signal) return { combined: deadline, detach: noop };
+  signal.throwIfAborted();
+  if (typeof AbortSignal.any === "function") {
+    return { combined: AbortSignal.any([signal, deadline]), detach: noop };
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal.reason);
+  const expire = () => controller.abort(deadline.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  deadline.addEventListener("abort", expire, { once: true });
+  return {
+    combined: controller.signal,
+    detach() {
+      signal.removeEventListener("abort", abort);
+      deadline.removeEventListener("abort", expire);
+    },
+  };
+}
+
 export async function request<T>(
   path: string,
   body?: unknown,
   signal?: AbortSignal,
   method: "GET" | "POST" | "PUT" = body === undefined ? "GET" : "POST",
-  timeout = 20000,
+  timeout: number | AbortSignal = 20_000,
 ): Promise<T> {
   if (signal) {
     // Give effect cleanup a turn to cancel a discarded read.
@@ -36,33 +86,20 @@ export async function request<T>(
     signal.throwIfAborted();
   }
   let detach = () => {};
-  let data: T & { code?: string; message?: string; retryable?: boolean; field?: string };
+  let data: T & ErrorBody;
   let response: Response | undefined;
   try {
-    const deadline = AbortSignal.timeout(timeout);
-    let combined = deadline;
-    if (signal && typeof AbortSignal.any === "function") {
-      combined = AbortSignal.any([signal, deadline]);
-    } else if (signal) {
-      const controller = new AbortController();
-      const abort = () => controller.abort(signal.reason);
-      const expire = () => controller.abort(deadline.reason);
-      signal.addEventListener("abort", abort, { once: true });
-      deadline.addEventListener("abort", expire, { once: true });
-      detach = () => {
-        signal.removeEventListener("abort", abort);
-        deadline.removeEventListener("abort", expire);
-      };
-      combined = controller.signal;
-    }
+    const deadline = typeof timeout === "number" ? AbortSignal.timeout(timeout) : timeout;
+    const pending = requestSignal(signal, deadline);
+    detach = pending.detach;
     response = await fetch(path, {
       method,
       headers: { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: combined,
+      signal: pending.combined,
     });
     data = await readJSON(response);
-    signal?.throwIfAborted();
+    pending.combined.throwIfAborted();
   } catch (error) {
     if (signal?.aborted) throw error;
     const status = response && !response.ok ? response.status : 503;
@@ -75,20 +112,7 @@ export async function request<T>(
   } finally {
     detach();
   }
-  // The demo's databases were reset: its session names a corpus that is gone.
-  if (data?.code === "demo_corpus_changed") location.reload();
-  if (!response.ok)
-    throw new APIError(
-      response.status,
-      data?.code === "query_too_long"
-        ? "Cette requête est trop longue. Raccourcissez-la."
-        : data?.code === "unsupported_search"
-          ? "La recherche par sens est indisponible. Réessayez par mots-clés."
-          : typeof data?.message === "string" && data.message ? data.message : "La demande a échoué.",
-      data?.retryable === true,
-      typeof data?.code === "string" ? data.code : "",
-      typeof data?.field === "string" ? data.field : "",
-    );
+  if (!response.ok) throw responseError(response.status, data);
   return data as T;
 }
 export async function readJSON(response: Response) {
