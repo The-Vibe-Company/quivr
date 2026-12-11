@@ -235,8 +235,11 @@ export function modelLabel(id: string) {
  * something other than another number (`[1][note]`) is a Markdown link or
  * reference the answer wrote itself, and stays as written.
  */
-export function linkCitations(markdown: string, handles: ReadonlySet<number>) {
+export function linkCitations(markdown: string, handles: ReadonlySet<number>, streaming = false) {
   let fenced = false;
+  // While the answer streams, every marker links (a pending pill until its citation arrives),
+  // and a marker cut by the end of a chunk (`[1`, `[12,`) waits for the next one.
+  if (streaming) markdown = markdown.replace(/\[\d{0,3}(?:,\s*\d{0,3})*,?\s*$/u, "");
   return markdown
     .split("\n")
     .map((line) => {
@@ -251,7 +254,7 @@ export function linkCitations(markdown: string, handles: ReadonlySet<number>) {
           i % 2
             ? piece
             : piece.replace(/\[(\d{1,3})\](?!\(|:|\[(?!\d{1,3}\]))/g, (marker, n: string) =>
-                handles.has(Number(n)) ? `[${n}](#cite-${n})` : marker,
+                streaming || handles.has(Number(n)) ? `[${n}](#cite-${n})` : marker,
               ),
         )
         .join("");

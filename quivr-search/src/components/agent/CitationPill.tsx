@@ -79,7 +79,19 @@ export function CitationPill({
   );
 }
 
-/** A source under the answer: its number, title, where and the passage. */
+/**
+ * A marker whose citation has not arrived yet while the answer streams: the
+ * pill's size and number, inert, until the citation upgrades it in place.
+ */
+export const PendingPill = ({ handle }: { handle: number }) => (
+  <span className="agent-cite">
+    <span className="agent-cite-pill" data-pending="" aria-hidden="true">
+      {handle}
+    </span>
+  </span>
+);
+
+/** A source under the answer, compact: its number, title and where. The passage is in the drawer. */
 export function SourceCard({ citation, onOpen }: { citation: CitationData; onOpen: (from: HTMLElement | null) => void }) {
   return (
     <button
@@ -98,9 +110,6 @@ export function SourceCard({ citation, onOpen }: { citation: CitationData; onOpe
         </span>
         <span className="agent-source-meta">
           {[citation.source, when(citation.published_at), locator(citation)].filter(Boolean).join(" · ")}
-        </span>
-        <span className="agent-source-quote" dir="auto">
-          {citation.quote}
         </span>
       </span>
     </button>

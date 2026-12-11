@@ -1,7 +1,7 @@
 import { memo, useMemo, type ComponentProps } from "react";
 import { defaultRehypePlugins, Streamdown, type Components, type StreamdownProps } from "streamdown";
 import { citeHandle, linkCitations, type CitationData } from "../../lib/agent";
-import { CitationPill } from "./CitationPill";
+import { CitationPill, PendingPill } from "./CitationPill";
 
 // The answer's Markdown, without raw HTML (no `raw` plugin), sanitized, and
 // hardened: no image of any origin (the CSP forbids them, and an image URL
@@ -41,8 +41,9 @@ function citationOf(href: string | undefined) {
 
 /**
  * An answer streamed in Markdown by Streamdown, its `[n]` markers drawn as
- * citation pills for the passages the harness verified. A marker with no
- * verified passage stays plain text.
+ * citation pills for the passages the harness verified. While the answer
+ * streams, a marker whose citation has not arrived is a pending pill; once
+ * it is done, a marker with no verified passage stays plain text.
  */
 export const MarkdownMessage = memo(function MarkdownMessage({
   text,
@@ -56,7 +57,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
   onInspect: (citation: CitationData, from: HTMLElement | null) => void;
 }) {
   const handles = useMemo(() => new Set(citations.keys()), [citations]);
-  const markdown = useMemo(() => linkCitations(text, handles), [text, handles]);
+  const markdown = useMemo(() => linkCitations(text, handles, streaming), [text, handles, streaming]);
   const plugins = useMemo(() => safety(location.origin), []);
   const components = useMemo<Components>(
     () => ({
@@ -64,7 +65,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
         const handle = citationOf(href);
         const citation = handle === undefined ? undefined : citations.get(handle);
         if (citation) return <CitationPill citation={citation} onOpen={(from) => onInspect(citation, from)} />;
-        if (handle !== undefined) return <span>{children}</span>;
+        if (handle !== undefined) return streaming ? <PendingPill handle={handle} /> : <span>{children}</span>;
         return (
           <a {...rest} href={href} target="_blank" rel="noopener noreferrer nofollow">
             {children}
@@ -88,7 +89,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
         </span>
       ),
     }),
-    [citations, onInspect],
+    [citations, onInspect, streaming],
   );
   return (
     <div className="agent-markdown" dir="auto">
