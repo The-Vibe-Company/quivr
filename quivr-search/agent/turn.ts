@@ -11,10 +11,12 @@ import {
   type CaveatData,
   type CaveatKind,
   type MetadataFilter,
+  NARRATION_LIMITS,
   type ResearchDataParts,
   type StepData,
 } from "./contract.ts";
 import { EvidenceLedger } from "./ledger.ts";
+import { publicNarration } from "./narration.ts";
 import type { McpGateway } from "./mcp.ts";
 import type { Lookup } from "./verify.ts";
 
@@ -109,6 +111,7 @@ export class Turn {
   #phase = -1;
   #caveats = new Map<string, CaveatData>();
   #steps = 0;
+  #narrations: string[] = [];
 
   constructor(options: TurnOptions) {
     this.options = options;
@@ -122,6 +125,20 @@ export class Turn {
 
   step(id: string, data: StepData): void {
     this.options.write({ type: "data-step", id, data });
+  }
+
+  /**
+   * Tells the reader, in the model's one public sentence, what it does next. A line that may not leave
+   * (see {@link publicNarration}), repeats the last one or exceeds the turn's count is dropped: whether
+   * it was shown is not the model's business, so the answer to the model is the same.
+   */
+  narrate(raw: unknown): void {
+    if (this.#narrations.length >= NARRATION_LIMITS.perTurn) return;
+    const ids = [...this.seen.keys(), ...this.ledger.all().flatMap((e) => [e.record_id, e.version_id])];
+    const text = publicNarration(raw, { nonce: this.options.nonce, ids });
+    if (!text || this.#narrations.at(-1) === text) return;
+    this.#narrations.push(text);
+    this.options.write({ type: "data-narration", id: `n${this.#narrations.length}`, data: { text } });
   }
 
   /** Moves to `phase`, finishing the one before; a phase never goes backwards. */
