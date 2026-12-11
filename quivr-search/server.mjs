@@ -1367,9 +1367,17 @@ async function reply(res, status, head, body, encoded) {
   res.writeHead(status, head);
   res.end(res.req.method === "HEAD" ? undefined : body);
 }
-// Built files, read and compressed once: the bundle does not change while
-// the server runs (a new build means a new deploy).
+// Built files, read once: the bundle does not change while the server runs
+// (a new build means a new deploy). Their compressed forms come from the build
+// (vite.config.ts writes file.br and file.gz); a bundle built without them is
+// compressed here instead.
 const files = new Map();
+const BUILT_FORM = /\.(br|gz)$/;
+const builtForm = (file, compressed) =>
+  readFile(file).catch((error) => {
+    if (error.code === "ENOENT") return compressed();
+    throw error;
+  });
 async function builtFile(file) {
   if (files.has(file)) return files.get(file);
   const loading = readFile(file).then(async (raw) => {
@@ -1383,10 +1391,12 @@ async function builtFile(file) {
         : raw.length < COMPRESS_MIN
           ? {}
           : {
-              br: await brotli(raw, {
-                params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
-              }),
-              gzip: await gzip(raw, { level: 9 }),
+              br: await builtForm(file + ".br", () =>
+                brotli(raw, {
+                  params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+                }),
+              ),
+              gzip: await builtForm(file + ".gz", () => gzip(raw, { level: 9 })),
             },
     };
   });
@@ -1401,7 +1411,9 @@ async function builtFile(file) {
 readdir(resolve(root, "assets"))
   .then((names) => [
     resolve(root, "index.html"),
-    ...names.map((name) => resolve(root, "assets", name)),
+    ...names
+      .filter((name) => !BUILT_FORM.test(name))
+      .map((name) => resolve(root, "assets", name)),
   ])
   .catch(() => [])
   .then((paths) => paths.forEach((path) => builtFile(path).catch(() => {})));
@@ -2431,7 +2443,9 @@ async function handle(req, res) {
         ? "/index.html"
         : decodeURIComponent(path);
     const file = resolve(root, "." + relative);
-    if (!file.startsWith(root + sep)) throw fail(404, "Page introuvable.");
+    // The compressed forms answer through Accept-Encoding, never by their own path.
+    if (!file.startsWith(root + sep) || BUILT_FORM.test(file))
+      throw fail(404, "Page introuvable.");
     let data;
     try {
       data = await builtFile(file);
