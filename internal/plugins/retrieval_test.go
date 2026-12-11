@@ -114,7 +114,7 @@ func TestRetrievalProfileAliases(t *testing.T) {
 				queries["acme.other_retriever/default"] = "acme.other_retriever/default"
 			}
 			for query, fullName := range queries {
-				selected, ok := set.ResolveRetrievalProfile(query, tc.aliases)
+				selected, ok := profiles.Resolve(query)
 				if ok != (fullName != "") || selected.FullName != fullName || (ok && selected.Pin.Manifest.ID+"/"+selected.Name != fullName) {
 					t.Fatalf("route %q: %+v, found %t, want %q", query, selected, ok, fullName)
 				}

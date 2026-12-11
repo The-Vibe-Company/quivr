@@ -87,7 +87,7 @@ contributions:
 	s := service(projection)
 	registry := &countedSpaceList{}
 	s.Registry = registry
-	s.ProfilesRouter = pluginhttp.LiveRetriever{Live: live, Aliases: map[string]string{"default": "example.rerank/default"}}
+	s.ProfilesRouter = pluginhttp.NewLiveRetriever(live, map[string]string{"default": "example.rerank/default"})
 	result, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "original", Mode: "lexical", CorpusIDs: []string{"corpus"}, SourceNamespaces: []string{"public"}, Limit: 2})
 	if err != nil {
 		t.Fatal(err)

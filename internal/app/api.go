@@ -71,7 +71,7 @@ func (e *engine) search(snapshots *retrieval.SpaceSnapshots) retrieval.Service {
 	s, cfg := e.settings, e.settings.cfg
 	return retrieval.Service{
 		Embedder: tei.Encoder{Endpoint: cfg.TEIURL}, Spaces: e.ingestor,
-		ProfilesRouter:         pluginhttp.LiveRetriever{Live: s.live, Aliases: cfg.Retrieval.Profiles},
+		ProfilesRouter:         pluginhttp.NewLiveRetriever(s.live, cfg.Retrieval.Profiles),
 		DisableProfileFallback: cfg.Retrieval.ProfileFallback != nil && !*cfg.Retrieval.ProfileFallback,
 		Routing:                e.baseline, Registry: snapshots, Projection: e.projection,
 		Hydrator: e.contents.Hydrator(), QueryBlobs: e.contents.BlobSource,

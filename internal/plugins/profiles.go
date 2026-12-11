@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -13,25 +14,17 @@ type PinnedProfile struct {
 	Aliases        []string
 }
 
-// ResolveRetrievalProfile selects a pin and plugin-local profile using only this
-// pin set and the deployment aliases. Callers retain the returned pin for every
-// round; replacing the active plan cannot change this selection.
-func (s *PinSet) ResolveRetrievalProfile(profile string, aliases map[string]string) (PinnedProfile, bool) {
+// PinnedProfiles is the ordered list of profiles and aliases for one plan.
+type PinnedProfiles []PinnedProfile
+
+// Resolve selects the deployment alias or full name in this plan.
+func (profiles PinnedProfiles) Resolve(profile string) (PinnedProfile, bool) {
 	if profile == "" {
 		profile = DefaultProfile
 	}
-	profiles, err := s.RetrievalProfiles(aliases)
-	if err != nil {
-		return PinnedProfile{}, false
-	}
 	for _, p := range profiles {
-		if p.FullName == profile {
+		if p.FullName == profile || slices.Contains(p.Aliases, profile) {
 			return p, true
-		}
-		for _, alias := range p.Aliases {
-			if alias == profile {
-				return p, true
-			}
 		}
 	}
 	return PinnedProfile{}, false
@@ -40,7 +33,7 @@ func (s *PinSet) ResolveRetrievalProfile(profile string, aliases map[string]stri
 // RetrievalProfiles resolves deployment aliases against all installed profiles.
 // A single plugin without a map retains its profile names as aliases. Multiple
 // plugins require an explicit map containing default. Full names always resolve.
-func (s *PinSet) RetrievalProfiles(aliases map[string]string) ([]PinnedProfile, error) {
+func (s *PinSet) RetrievalProfiles(aliases map[string]string) (PinnedProfiles, error) {
 	pins := s.Retrievals()
 	if aliases == nil && len(pins) > 1 {
 		pluginIDs := make([]string, 0, len(pins))
@@ -62,7 +55,7 @@ func (s *PinSet) RetrievalProfiles(aliases map[string]string) ([]PinnedProfile, 
 	if aliases != nil && aliases["default"] == "" {
 		return nil, fmt.Errorf("retrieval.profiles must contain default")
 	}
-	out := []PinnedProfile{}
+	out := PinnedProfiles{}
 	byName := map[string]int{}
 	for _, pin := range pins {
 		for _, name := range pin.Manifest.Contributions.Retrieval.ProfileNames() {
