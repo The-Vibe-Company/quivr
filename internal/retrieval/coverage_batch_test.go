@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -157,6 +158,47 @@ func TestResolveCoverageBatchesMultiCorpusMissesInOneCall(t *testing.T) {
 	if reg.batchCalls != 2 || reg.singleCalls != 1 {
 		t.Fatalf("single-route miss calls: batch=%d single=%d, want 2 and 1", reg.batchCalls, reg.singleCalls)
 	}
+}
+
+// A recurring batch arrives after every count is due again. Even then,
+// later Corpora must get a turn without issuing extra background counts.
+func TestCoverageRefreshFairnessWithFixedCorpusOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := &batchCountingRegistry{gens: map[string]content.Generation{}, spaces: map[string][]content.SpaceCoverage{}}
+		var routes []Route
+		for _, id := range []string{"a", "b", "c", "d"} {
+			g := content.Generation{ID: "gen-" + id, SpaceID: "space"}
+			reg.gens[id] = g
+			reg.spaces[id] = []content.SpaceCoverage{{RegisteredSpace: content.RegisteredSpace{VectorSpace: content.VectorSpace{ID: "space"}}, CoverageUnknown: true}}
+			routes = append(routes, Route{CorpusID: id, Generation: g})
+		}
+		svc := Service{
+			Registry: NewSpaceSnapshots(t.Context(), reg, 10*time.Second),
+			Coverage: &CoverageCache{TTL: 5 * time.Second},
+		}
+		const interval = 11 * time.Second // each snapshot is due again at the next search
+		for round := 0; round <= 2*len(routes); round++ {
+			if round > 0 {
+				time.Sleep(interval) // synctest virtual clock
+			}
+			covered, err := svc.resolveCoverage(t.Context(), "org", routes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if reg.vectorCountCalls != round+1 {
+				t.Fatalf("want one count per batch, got %d after %d batches", reg.vectorCountCalls, round+1)
+			}
+			if round >= len(routes) {
+				for i, r := range routes {
+					sp := covered[i].spaces[0]
+					if sp.CoverageUnknown || sp.CoverageAgeMS == nil || *sp.CoverageAgeMS > interval.Milliseconds()*int64(len(routes)) {
+						t.Errorf("Corpus %s missed its refresh after %d opportunities", r.CorpusID, round)
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestResolveCoverageBatchThroughSpaceSnapshotsOverlaysCachedSnapshots(t *testing.T) {

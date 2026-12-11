@@ -260,49 +260,6 @@ func readVectorSpacesBatch(ctx context.Context, registry SpaceRegistry, org stri
 	return gens, spaces, nil, nil
 }
 
-func (c *SpaceSnapshots) vectorSpacesBatch(ctx context.Context, org string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, map[string]int64, error) {
-	batcher := c.registry.(VectorSpaceBatchDescriber)
-	gens, spacesByCorpus, err := batcher.DescribeVectorSpacesBatch(ctx, org, corpusIDs)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	totals := make(map[string]int64, len(corpusIDs))
-	if _, enforced := visibility.Principals(ctx); enforced {
-		return gens, spacesByCorpus, totals, nil
-	}
-	now := time.Now()
-	c.mu.Lock()
-	for _, corpusID := range corpusIDs {
-		g, okG := gens[corpusID]
-		rawSpaces, okS := spacesByCorpus[corpusID]
-		if !okG || !okS {
-			c.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("vector space batch missing corpus %q", corpusID)
-		}
-		spaces := slices.Clone(rawSpaces)
-		key := snapshotKey(org, corpusID, g)
-		e := c.entry(key)
-		if c.pending == nil && !now.Before(e.next) && c.parent.Err() == nil {
-			c.pending = make(chan struct{})
-			go c.refresh(org, corpusID, key, e)
-		}
-		for i := range spaces {
-			sp := &spaces[i]
-			sp.CoverageUnknown = true
-			if old, ok := e.spaces[sp.ID]; ok {
-				sp.Segments, sp.TotalSegments, sp.VersionsCovered = old.Segments, old.TotalSegments, old.VersionsCovered
-				sp.CoverageUnknown = false
-				age := max(0, now.Sub(e.observed).Milliseconds())
-				sp.CoverageAgeMS = &age
-			}
-		}
-		spacesByCorpus[corpusID] = spaces
-		totals[corpusID] = e.total
-	}
-	c.mu.Unlock()
-	return gens, spacesByCorpus, totals, nil
-}
-
 // spacesBatch resolves coverage for multiple routes in one batched registry
 // round trip whenever registry supports VectorSpaceBatchDescriber (directly or
 // through SpaceSnapshots). It preserves CoverageCache hits, singleflight

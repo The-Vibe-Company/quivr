@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -91,9 +93,8 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 	c.mu.Lock()
 	e := c.entry(key)
 	for {
-		if c.pending == nil && !now.Before(e.next) && c.parent.Err() == nil {
-			c.pending = make(chan struct{})
-			go c.refresh(org, corpusID, key, e)
+		if !now.Before(e.next) {
+			c.startRefresh(org, corpusID, e)
 		}
 		if !waitOnCold || e.spaces != nil || c.pending == nil || now.Before(e.next) ||
 			!now.Before(deadline) || ctx.Err() != nil || c.parent.Err() != nil {
@@ -115,6 +116,57 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 		e = c.entry(key)
 		now = time.Now()
 	}
+	e.overlay(spaces, now)
+	total := e.total
+	c.mu.Unlock()
+	return g, spaces, total, nil
+}
+
+func (c *SpaceSnapshots) vectorSpacesBatch(ctx context.Context, org string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, map[string]int64, error) {
+	batcher := c.registry.(VectorSpaceBatchDescriber)
+	gens, spacesByCorpus, err := batcher.DescribeVectorSpacesBatch(ctx, org, corpusIDs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	totals := make(map[string]int64, len(corpusIDs))
+	if _, enforced := visibility.Principals(ctx); enforced {
+		return gens, spacesByCorpus, totals, nil
+	}
+	// Validate the full result and prepare the per-request copies outside
+	// the refresh lock. Registry descriptions may share backing arrays.
+	keys := make([]string, len(corpusIDs))
+	for i, id := range corpusIDs {
+		g, okG := gens[id]
+		spaces, okS := spacesByCorpus[id]
+		if !okG || !okS {
+			return nil, nil, nil, fmt.Errorf("vector space batch missing corpus %q", id)
+		}
+		keys[i] = snapshotKey(org, id, g)
+		spacesByCorpus[id] = slices.Clone(spaces)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	var oldest *spaceSnapshot
+	var selected string
+	for i, id := range corpusIDs {
+		e := c.entry(keys[i])
+		e.overlay(spacesByCorpus[id], now)
+		totals[id] = e.total
+		// Prefer the most overdue count. A cold entry has a zero deadline,
+		// and a failed count keeps its backoff even if it has no data.
+		if !now.Before(e.next) && (oldest == nil || e.next.Before(oldest.next)) {
+			oldest, selected = e, id
+		}
+	}
+	if oldest != nil {
+		c.startRefresh(org, selected, oldest)
+	}
+	return gens, spacesByCorpus, totals, nil
+}
+
+func (e *spaceSnapshot) overlay(spaces []content.SpaceCoverage, now time.Time) {
 	for i := range spaces {
 		sp := &spaces[i]
 		sp.CoverageUnknown = true
@@ -125,12 +177,19 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 			sp.CoverageAgeMS = &age
 		}
 	}
-	total := e.total
-	c.mu.Unlock()
-	return g, spaces, total, nil
 }
 
-func (c *SpaceSnapshots) refresh(org, corpusID, key string, entry *spaceSnapshot) {
+// startRefresh holds c.mu and admits at most one count per process.
+func (c *SpaceSnapshots) startRefresh(org, corpusID string, e *spaceSnapshot) {
+	if c.pending != nil || c.parent.Err() != nil {
+		return
+	}
+	c.pending = make(chan struct{})
+	go c.refresh(org, corpusID, e)
+}
+
+func (c *SpaceSnapshots) refresh(org, corpusID string, entry *spaceSnapshot) {
+	key := entry.key
 	// The refresh outlives a request deadline, but not application shutdown.
 	ctx, cancel := context.WithTimeout(c.parent, coverageRefreshTimeout)
 	defer cancel()
