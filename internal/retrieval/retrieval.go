@@ -15,7 +15,6 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
-	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
@@ -241,16 +240,15 @@ type BatchRouting interface {
 	AuthorizeAndRoute(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error)
 }
 
+// Projection is the full capability of a read/write adapter.
 type Projection interface {
 	content.ProjectionWriter
-	Search(context.Context, []Route, corpus.Scope, Request) ([]content.Candidate, error)
+	CandidateSearch
 }
 
-// LexicalProjection is an optional Projection capability that updates only
-// Segment.LexicalText on projected objects without modifying vectors or
-// re-chunking the document.
-type LexicalProjection interface {
-	UpdateLexicalText(ctx context.Context, g content.Generation, org, corpusID string, updates []content.SegmentLexicalUpdate) error
+// CandidateSearch reads candidate identities from authorized generations.
+type CandidateSearch interface {
+	Search(context.Context, []Route, corpus.Scope, Request) ([]content.Candidate, error)
 }
 
 // LeadPassageProjection is an optional Projection capability that reads the
@@ -323,7 +321,7 @@ type Service struct {
 	// default profile when a composing profile exceeds its budget or fails.
 	DisableProfileFallback bool
 	Routing                Routing
-	Projection             Projection
+	Projection             CandidateSearch
 	Content                content.Service
 	// Thumbnails signs the thumbnail URLs a search with IncludeMedia returns;
 	// nil returns none.
@@ -338,48 +336,6 @@ func (s Service) minRerankBudget() time.Duration {
 		return s.MinRerankBudget
 	}
 	return DefaultMinRerankBudget
-}
-
-func (s Service) Index(ctx context.Context, org string, v content.Version, seg content.Segmentation) error {
-	return s.IndexWithEmbeddings(ctx, org, v, seg, content.Generation{}, nil)
-}
-
-// IndexWithEmbeddings publishes the final search objects when baseline
-// derivation already persisted their vectors. Canonical promotion and the
-// subsequent enrichment commit retain their existing responsibilities.
-func (s Service) IndexWithEmbeddings(ctx context.Context, org string, v content.Version, seg content.Segmentation, derivedFor content.Generation, data []content.EmbeddingData) error {
-	r, g, err := processing.VersionRoute(ctx, org, v, s.Content, s.Routing)
-	if err != nil {
-		return err
-	}
-	v.RecordACL = r.ACL
-	if len(data) > 0 && g.ID == derivedFor.ID && g.ItemKeywordsProjected && content.CheckCoverage(seg, g, data) == nil {
-		docs := []DocumentProjection{{Namespace: r.Source.Namespace, Version: v, Segmentation: seg, Embeddings: data}}
-		err = PublishDocuments(ctx, s.Projection, g, org, r.Source.CorpusID, docs)
-	} else {
-		err = s.Projection.Publish(ctx, g, org, r.Source.CorpusID, r.Source.Namespace, v, seg)
-	}
-	if err != nil {
-		return err
-	}
-	return s.Content.Promote(ctx, org, seg, g)
-}
-
-// PrepareIndex writes the external keyword projection before the canonical
-// publication transaction. Readers still require canonical eligibility.
-func (s Service) PrepareIndex(ctx context.Context, org string, v content.Version, seg content.Segmentation) (content.Generation, error) {
-	r, g, err := processing.VersionRoute(ctx, org, v, s.Content, s.Routing)
-	if err != nil {
-		return g, err
-	}
-	return g, s.PrepareIndexRouted(ctx, org, v, seg, r, g)
-}
-
-// PrepareIndexRouted uses the canonical Record and generation resolved while
-// selecting the ingestion owner. Canonical publication rechecks the route.
-func (s Service) PrepareIndexRouted(ctx context.Context, org string, v content.Version, seg content.Segmentation, r content.Record, g content.Generation) error {
-	v.RecordACL = r.ACL
-	return s.Projection.Publish(ctx, g, org, r.Source.CorpusID, r.Source.Namespace, v, seg)
 }
 
 func (s Service) authorizeAndRoute(ctx context.Context, scope corpus.Scope, q Request) (generations []content.Generation, errs []error, queryBlob content.VerifiedBlob, authorized bool, err error) {
@@ -657,63 +613,6 @@ func normalizeQuery(q string) (string, error) {
 		return "", content.ErrInvalid
 	}
 	return q, nil
-}
-
-// IndexEmbeddings attaches a Version's vectors to its routed generation. A
-// Version that is no longer current and eligible has nothing to serve, so its
-// enrichment ends here instead of retrying against objects a rebuild never
-// projected.
-func (s Service) IndexEmbeddings(ctx context.Context, org string, v content.Version, seg content.Segmentation, data []content.EmbeddingData) error {
-	return s.IndexEmbeddingsWithLexical(ctx, org, v, seg, data, nil)
-}
-
-// IndexEmbeddingsWithLexical attaches a Version's vectors and, when lexical is
-// non-empty, updates only Segment.LexicalText on the projected objects without
-// recreating vectors or re-chunking before committing enrichment.
-func (s Service) IndexEmbeddingsWithLexical(ctx context.Context, org string, v content.Version, seg content.Segmentation, data []content.EmbeddingData, lexical []content.SegmentLexicalUpdate) error {
-	eligible, err := s.Content.EnrichmentEligible(ctx, org, v.ID)
-	if err != nil {
-		return err
-	}
-	if !eligible {
-		return s.Content.EnrichmentProgress(ctx, org, v.ID, "idle", "")
-	}
-	r, g, err := processing.VersionRoute(ctx, org, v, s.Content, s.Routing)
-	if err != nil {
-		return err
-	}
-	if content.CheckCoverage(seg, g, data) != nil {
-		// Derived for a generation of other spaces: routing moved meanwhile.
-		return ErrRouteChanged
-	}
-	publish, err := s.Content.ReconcileServingEnrichment(ctx, org, seg, g)
-	if err != nil || !publish {
-		return err
-	}
-	if err = s.Projection.PublishEmbeddings(ctx, g, org, data); err != nil {
-		if errors.Is(err, ErrProjectionMissing) {
-			// Withdrawn or superseded since the check above: end, else retry.
-			if eligible, recheck := s.Content.EnrichmentEligible(ctx, org, v.ID); recheck == nil && !eligible {
-				return s.Content.EnrichmentProgress(ctx, org, v.ID, "idle", "")
-			}
-		}
-		return err
-	}
-	if len(lexical) > 0 {
-		updater, ok := s.Projection.(LexicalProjection)
-		if !ok {
-			return errors.New("projection does not support lexical text updates")
-		}
-		if err = updater.UpdateLexicalText(ctx, g, org, r.Source.CorpusID, lexical); err != nil {
-			if errors.Is(err, ErrProjectionMissing) {
-				if eligible, recheck := s.Content.EnrichmentEligible(ctx, org, v.ID); recheck == nil && !eligible {
-					return s.Content.EnrichmentProgress(ctx, org, v.ID, "idle", "")
-				}
-			}
-			return err
-		}
-	}
-	return s.Content.CommitEnrichment(ctx, org, seg, g, data)
 }
 
 // routingEntries bounds the authorizations a RoutingCache keeps.

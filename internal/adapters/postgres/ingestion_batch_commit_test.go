@@ -509,8 +509,8 @@ func TestBulkPreparedPublicationKeepsMaterializationFallback(t *testing.T) {
 			provider.deadlineFailures = 2
 		}
 		projection := &preparedProjection{}
-		search := retrieval.Service{Routing: stores, Content: contents, Projection: projection}
-		processor := processing.Service{Content: contents, Routing: stores, Retrieval: search, Plugin: &processing.PluginDeriver{Content: contents, Plugin: provider}}
+		indexer := retrieval.Indexer{Routing: stores, Content: contents, Projection: projection}
+		processor := processing.Service{Content: contents, Routing: stores, Retrieval: indexer, Plugin: &processing.PluginDeriver{Content: contents, Plugin: provider}}
 		done := make(chan error, 1)
 		go func() { done <- processor.Run(batch, org, r.ID) }()
 		select {
@@ -621,10 +621,6 @@ func (p *preparedProvider) SegmentAndEmbed(ctx context.Context, _, _ string, v c
 }
 
 type preparedProjection struct{ acceptanceTimes []*time.Time }
-
-func (preparedProjection) Search(context.Context, []retrieval.Route, corpus.Scope, retrieval.Request) ([]content.Candidate, error) {
-	return nil, errors.New("search dependency disabled")
-}
 
 func (p *preparedProjection) Publish(_ context.Context, _ content.Generation, _, _, _ string, v content.Version, _ content.Segmentation) error {
 	p.acceptanceTimes = append(p.acceptanceTimes, v.AcceptedAt)

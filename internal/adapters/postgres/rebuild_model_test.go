@@ -232,7 +232,7 @@ contributions:
 				return pinned
 			}
 			oldPublication := &rebuildPublication{}
-			oldIndex := retrieval.Service{Routing: store, Content: contents, Projection: oldPublication}
+			oldIndex := retrieval.Indexer{Routing: store, Content: contents, Projection: oldPublication}
 			oldPipeline := processing.Service{Content: contents, Retrieval: oldIndex, Enrichment: oldIndex, Routing: store, Plugin: &processing.PluginDeriver{Content: contents, Plugin: oldPlugin}}
 			delayedEnrichment := accept("old-enrichment")
 			delayedCtx := pinWork(delayedEnrichment, originalPlan.Plan)
@@ -266,7 +266,7 @@ contributions:
 				if err := live.Store(nextPlan.Plan, next); err != nil {
 					t.Fatal(err)
 				}
-				index := retrieval.Service{Routing: store, Content: contents, Projection: &rebuildPublication{}}
+				index := retrieval.Indexer{Routing: store, Content: contents, Projection: &rebuildPublication{}}
 				pipeline := processing.Service{Content: contents, Retrieval: index, Enrichment: index, Routing: store, Plugin: &processing.PluginDeriver{Content: contents, Plugin: tuned}}
 				arrival := accept("retuned")
 				arrivalCtx := pinWork(arrival, nextPlan.Plan)
@@ -319,7 +319,7 @@ contributions:
 			publication := &rebuildPublication{}
 			newPlugin := pluginhttp.Ingestor{Pin: next.IngestionFor("text/plain")}
 			livePublication := &rebuildPublication{}
-			index := retrieval.Service{Routing: store, Content: contents, Projection: livePublication}
+			index := retrieval.Indexer{Routing: store, Content: contents, Projection: livePublication}
 			pipeline := processing.Service{Content: contents, Retrieval: index, Enrichment: index, Routing: store, Plugin: &processing.PluginDeriver{Content: contents, Plugin: newPlugin}}
 			before := accept("before")
 			beforeCtx := pinWork(before, nextPlan.Plan)
