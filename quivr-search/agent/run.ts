@@ -317,6 +317,8 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
 
         // 2. Verify.
         turn.phase("verify");
+        const passages = turn.ledger.all().length;
+        if (passages) turn.tell([`Je vérifie ${passages} passage${passages > 1 ? "s" : ""} contre le texte en vigueur de chaque document.`], true);
         const verifyId = turn.stepId();
         turn.step(verifyId, { kind: "lookup", status: "running" });
         const { ok, dropped } = await verifyCurrent(turn.ledger.all(), deps.lookup, signal);
@@ -350,6 +352,7 @@ export function runTurn(deps: RunDeps, request: ParsedRequest, signal: AbortSign
 
         // 3. Synthesize.
         turn.phase("synthesize");
+        if (offered.length) turn.tell([`Je rédige la réponse à partir de ${offered.length} passage${offered.length > 1 ? "s" : ""} vérifié${offered.length > 1 ? "s" : ""}.`], true);
         const gate = new AnswerGate(new Set(offered.map((e) => e.handle)), new Map(offered.map((e) => [e.handle, e.quote])));
         const textId = `t_${randomUUID()}`;
         let synthesisSteps: { usage: LanguageModelUsage }[] = [];

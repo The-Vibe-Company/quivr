@@ -319,7 +319,7 @@ for (const { name, model, path } of ADAPTERS) {
     const everything = raw + JSON.stringify(logs);
     for (const secret of [REASONING_CANARY, ENCRYPTED_REASONING, STUB_MODEL_KEY, STUB_KEY, "rs_stub", "resp_stub", "call_0_0"])
       assert.ok(!everything.includes(secret), `leaked ${secret}`);
-    for (const chunk of chunks) assert.match(chunk.type, /^(start|finish|message-metadata|text-start|text-delta|text-end|source-document|data-(phase|step|citation|caveat))$/u);
+    for (const chunk of chunks) assert.match(chunk.type, /^(start|finish|message-metadata|text-start|text-delta|text-end|source-document|data-(phase|step|narration|citation|caveat))$/u);
   });
 
   test(`${name}: a client that leaves aborts the provider call behind it`, async (t) => {

@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { ScrollRow } from "./ScrollRow";
 import { latencyLabel, PHASES, type CitationData, type FoundRecord, type PhaseData, type StepData } from "../../lib/agent";
 
 const KIND_LABELS: Record<StepData["kind"], string> = {
@@ -286,13 +287,13 @@ export function ToolStepCard({
         )}
       </span>
       {!!step.found?.length && (
-        <ul className="agent-found" aria-label="Documents trouvés">
+        <ScrollRow className="agent-found" label="Documents trouvés">
           {step.found.map((doc, i) => (
             <li key={doc.record_id} style={{ animationDelay: `${Math.min(i, 7) * 40}ms` }}>
               <FoundChip doc={doc} citation={cited?.get(doc.record_id)} onOpen={onOpen} />
             </li>
           ))}
-        </ul>
+        </ScrollRow>
       )}
     </li>
   );

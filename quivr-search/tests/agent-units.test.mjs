@@ -7,7 +7,7 @@ import { apiOf, readAgentConfig, sessionFields } from "../agent/config.ts";
 import { admitHit, admitPart, classifyParts, missingParents, modelMetadata } from "../agent/egress.ts";
 import { AbstentionGate, AnswerGate } from "../agent/gate.ts";
 import { EvidenceLedger, frameEvidence } from "../agent/ledger.ts";
-import { publicNarration } from "../agent/narration.ts";
+import { fallbackTitle, publicNarration, readableSource } from "../agent/narration.ts";
 import { AgentHttpError, parseAgentRequest } from "../agent/request.ts";
 import { compactMessages, usageOf } from "../agent/run.ts";
 import { dateBound, mergePredicates } from "../agent/tools.ts";
@@ -607,4 +607,27 @@ test("a narration line leaves as plain, capped text, or not at all when it carri
   for (const [raw, want] of cases) assert.equal(publicNarration(raw, forbidden), want, String(raw));
   const long = publicNarration("Je compare les dates de publication des articles ".repeat(10), forbidden);
   assert.ok(Array.from(long).length <= 180 && long.endsWith("…") && !long.includes("  "), long);
+});
+
+test("a found document reads with a source a person names and a title even when the engine has none, never a passage", () => {
+  const sources = [
+    ["https://www.news.example/feed/item?id=4", "news.example"],
+    ["www.radio.example", "radio.example"],
+    ["wireprovider:ABC-PH", undefined],
+    ["wireprovider:Dépêches exemple", "Dépêches exemple"],
+    ["chronique-locale", "Chronique locale"],
+    ["ACME", "ACME"],
+    ["R12", undefined],
+    ["a1b2c3d4e5f6a7b8c9d0", undefined],
+    [undefined, undefined],
+  ];
+  for (const [raw, want] of sources) assert.equal(readableSource(raw), want, String(raw));
+  const titles = [
+    ["imports/2025/rapport-annuel_du-port.pdf", {}, "Rapport annuel du port"],
+    ["https://news.example/2025/03/la-crue-de-mars.html?ref=x", {}, "La crue de mars"],
+    ["a1b2c3d4e5f6a7b8c9d0e1", { source: "chronique-locale", published_at: "2025-03-01T08:00:00Z" }, "Chronique locale, 2025-03-01"],
+    ["ABC-PH-20250301-0042", { source: "wireprovider:ABC-PH", published_at: "2025-03-01T08:00:00Z" }, "Document du 2025-03-01"],
+    [undefined, {}, "Document sans titre"],
+  ];
+  for (const [key, meta, want] of titles) assert.equal(fallbackTitle(key, meta), want, String(key));
 });

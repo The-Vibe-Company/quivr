@@ -107,6 +107,7 @@ export interface CaveatData {
     | "degraded"
     | "excluded_corpora"
     | "unverified_dropped"
+    | "unsupported_removed"
     | "media_withheld"
     | "budget_exhausted"
     | "provider_filtered";

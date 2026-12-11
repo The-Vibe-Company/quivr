@@ -284,6 +284,7 @@ test("shows the research live, its sentences and the documents each search finds
   const found = [
     { record_id: "rec_storm", title: CITATIONS[0].title, source: "Dépêches exemple", published_at: "2025-03-12", modality: "text" },
     { record_id: "rec_other", title: "Bulletin agricole de la vallée", modality: "audio" },
+    ...[1, 2, 3, 4].map((n) => ({ record_id: `rec_more_${n}`, title: `Note de suivi des vergers n° ${n}`, modality: "text" })),
   ];
   const search = { kind: "search", query: "grêle vergers", mode: "hybrid", corpora: ["demo"], filters: [] };
   try {
@@ -316,11 +317,16 @@ test("shows the research live, its sentences and the documents each search finds
       step("s3", { kind: "lookup", status: "done", checked: 12, hits: 9 }),
     ]);
     const chips = trace.getByRole("list", { name: "Documents trouvés" }).getByRole("listitem");
-    await expect(chips).toHaveCount(2);
+    await expect(chips).toHaveCount(6);
     await expect(chips.first()).toContainText("Dépêches exemple · 12 mars 2025");
+    // One row that scrolls sideways, not a column of chips that pushes the trace down.
+    const tops = await chips.evaluateAll((items) => items.map((li) => (li as HTMLElement).offsetTop));
+    expect(new Set(tops).size).toBe(1);
+    const row = trace.getByRole("list", { name: "Documents trouvés" });
+    expect(await row.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
     await expect(trace).toContainText(`Lecture de« ${CITATIONS[0].title} »`);
     await expect(trace).toContainText("12 passages vérifiés, 9 retenus");
-    await expect(turn.locator(".agent-activity-stats")).toContainText("1 recherche2 documents vus12 passages vérifiés");
+    await expect(turn.locator(".agent-activity-stats")).toContainText("1 recherche6 documents vus12 passages vérifiés");
     // Nothing overflows a narrow screen.
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 
@@ -336,7 +342,7 @@ test("shows the research live, its sentences and the documents each search finds
     ]);
     res!.end("data: [DONE]\n\n");
     // The answer folds it into its summary; reopened, a found document that is cited opens its passage.
-    const summary = turn.getByRole("button", { name: /^1 recherche · 2 documents vus · 1 source vérifiée/ });
+    const summary = turn.getByRole("button", { name: /^1 recherche · 6 documents vus · 1 source vérifiée/ });
     await expect(summary).toHaveAttribute("aria-expanded", "false");
     await expect(turn.locator("[aria-live]")).toHaveText("");
     await summary.click();
@@ -887,6 +893,7 @@ test("says a cut-short search and dropped citations in the research summary, not
         step("s1", { kind: "search", status: "done", query: "match", mode: "hybrid", corpora: ["demo"], filters: [], hits: 0 }),
         caveat("budget_exhausted", "La recherche a atteint son budget."),
         caveat("unverified_dropped", "Deux citations non vérifiées ont été retirées.", { count: 2 }),
+        caveat("unsupported_removed", "Des affirmations sans citation vérifiée ont été retirées de la réponse.", { count: 3 }),
         caveat("abstention", "Aucune source vérifiée ne permet de répondre à cette question."),
         { type: "finish", finishReason: "stop" },
       ]),
@@ -896,7 +903,7 @@ test("says a cut-short search and dropped citations in the research summary, not
   await prompt(page).fill("Qui a gagné le match ?");
   await prompt(page).press("Enter");
   const turn = answer(page);
-  await expect(turn.locator(".agent-timeline-summary")).toContainText("· recherche écourtée · 2 citations non vérifiées retirées");
+  await expect(turn.locator(".agent-timeline-summary")).toContainText("· recherche écourtée · 2 citations non vérifiées retirées · 3 affirmations sans citation retirées");
   await expect(turn.getByTitle("La recherche a atteint son budget.")).toBeVisible();
   await expect(turn.locator(".agent-caveat")).toHaveCount(1);
   await expect(turn.getByRole("note").filter({ hasText: "Pas de réponse sûre" })).toBeVisible();
