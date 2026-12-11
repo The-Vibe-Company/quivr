@@ -102,6 +102,17 @@ for (const { name, model, path } of ADAPTERS) {
     assert.deepEqual(logs.map((l) => l.outcome), ["ok"]);
   });
 
+  // Each citation goes out right after the text that first carries its marker, and all before the failure is reported.
+  const citedWithText = (chunks) => {
+    const error = chunks.findIndex((c) => c.type === "error");
+    return chunks.every((c, i) => {
+      if (c.type !== "data-citation") return true;
+      const marker = `[${c.data.handle}]`;
+      let text = "";
+      for (const d of chunks.slice(0, i)) if (d.type === "text-delta") text += d.delta;
+      return text.includes(marker) && (error < 0 || i < error);
+    });
+  };
   // What an answer publishes: claims a verified passage backs, and nothing else, however the model wrote it.
   const answering = (write) => ({ body }) =>
     !body.tools?.length
@@ -152,8 +163,7 @@ for (const { name, model, path } of ADAPTERS) {
       assert.equal(visible(message), GROUNDED, where);
       assert.ok(!raw.includes("40 millions"), where);
       assert.deepEqual(parts(message, "data-citation").map((p) => p.data.handle).sort(), [1, 2], where);
-      const at = (type) => chunks.findIndex((c) => c.type === type);
-      assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), `${where}: ${chunks.map((c) => c.type).join()}`);
+      assert.ok(citedWithText(chunks), `${where}: ${chunks.map((c) => c.type).join()}`);
       // The sentence that was left out is reported on this path too (plus the tail, when there is one).
       assert.equal(parts(message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, 1 + rest.length, where);
     }
@@ -202,8 +212,7 @@ for (const { name, model, path } of ADAPTERS) {
         assert.equal(visible(cut.message), GROUNDED, `${shape}: ${where}`);
         assert.ok(!cut.raw.includes("40 millions"), `${shape}: ${where}`);
         assert.deepEqual(parts(cut.message, "data-citation").map((p) => p.data.handle).sort(), [1, 2], `${shape}: ${where}`);
-        const at = (type) => cut.chunks.findIndex((c) => c.type === type);
-        assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), `${shape}: ${where}`);
+        assert.ok(citedWithText(cut.chunks), `${shape}: ${where}`);
         assert.equal(parts(cut.message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, 1 + rest.length, `${shape}: ${where}`);
       }
     }
@@ -223,8 +232,7 @@ for (const { name, model, path } of ADAPTERS) {
       assert.equal(visible(cut.message), ITEMS, where);
       assert.ok(!cut.raw.includes("40 millions") && !cut.raw.includes("Merci"), where);
       assert.deepEqual(parts(cut.message, "data-citation").map((p) => p.data.handle).sort(), [1, 2], where);
-      const at = (type) => cut.chunks.findIndex((c) => c.type === type);
-      assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), where);
+      assert.ok(citedWithText(cut.chunks), where);
       assert.equal(parts(cut.message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, 1 + rest.length, where);
     }
   });
@@ -260,8 +268,7 @@ for (const { name, model, path } of ADAPTERS) {
       assert.equal(visible(cut.message), "1. Le pont a ouvert le 3 mars [1]\n3. Les riverains ont salué l’ouverture [2]", where);
       assert.ok(!cut.raw.includes("40 millions") && !cut.raw.includes("Merci"), where);
       assert.deepEqual(parts(cut.message, "data-citation").map((p) => p.data.handle).sort(), [1, 2], where);
-      const at = (type) => cut.chunks.findIndex((c) => c.type === type);
-      assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), where);
+      assert.ok(citedWithText(cut.chunks), where);
       assert.equal(parts(cut.message, "data-caveat").find((p) => p.data.kind === "unsupported_removed").data.count, 1 + rest.length, where);
     }
   });
@@ -288,9 +295,8 @@ for (const { name, model, path } of ADAPTERS) {
       assert.equal(visible(message), "Le pont a ouvert le 3 mars [1]", where);
       assert.ok(!raw.includes("coûté"), where);
       assert.deepEqual(parts(message, "data-citation").map((p) => p.data.handle), [1], where);
-      const at = (type) => chunks.findIndex((c) => c.type === type);
-      // The text closes, its citation follows, and only then does the failure come.
-      assert.ok(at("text-end") < at("data-citation") && at("data-citation") < at("error"), `${where}: ${chunks.map((c) => c.type).join()}`);
+      // The citation follows the text that carries its marker, and only then does the failure come.
+      assert.ok(citedWithText(chunks), `${where}: ${chunks.map((c) => c.type).join()}`);
       assert.equal(chunks.find((c) => c.type === "error").errorText, "L’agent n’a pas pu terminer la recherche. Réessayez dans un instant.");
       assert.equal(logs[0].outcome, "error");
     }

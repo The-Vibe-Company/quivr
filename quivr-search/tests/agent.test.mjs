@@ -98,6 +98,31 @@ test("a search then a read streams phases, steps and verified citations the SDK 
   assert.match(raw, /^: /u, "the stream opens with an SSE comment so proxies see it start");
 });
 
+test("a citation goes out as soon as its claim is published, before the answer's text ends", async (t) => {
+  const { url } = await startAgent(t, {
+    script: ({ body }) => {
+      if (synthesis(body)) {
+        const opening = handleOf(body, "Le pont à haubans a ouvert");
+        const neighbour = handleOf(body, "Les riverains");
+        return say(`Le pont a ouvert le 3 mars 2025 [${opening}]. Les riverains ont salué l’ouverture [${neighbour}].`);
+      }
+      const step = toolResults(body);
+      if (step === 0) return callTool("search", { query: "pont à haubans ouverture" });
+      if (step === 1) return callTool("read_record", readOf(body, "Le pont à haubans a ouvert"));
+      return say("Recherche terminée.");
+    },
+  });
+  const { message, chunks } = await ask(url, "Quand le pont a-t-il ouvert ?");
+  const types = chunks.map((c) => c.type);
+  const first = types.indexOf("data-citation");
+  // The first claim's citation is written after the text that carries its marker, while the second claim still streams.
+  assert.ok(first > types.indexOf("text-delta") && first < types.indexOf("text-end"), types.join(" "));
+  assert.ok(types.lastIndexOf("text-delta") > first, "text still streams after the first citation");
+  // Each citation once, the same two the client folds as before.
+  assert.equal(parts(message, "data-citation").length, 2);
+  assert.equal(new Set(chunks.filter((c) => c.type === "data-citation").map((c) => c.id)).size, 2);
+});
+
 test("the model allowlist routes each request and an unlisted model is refused before any call", async (t) => {
   const { url, modelRequests, mcpCalls } = await startAgent(t);
   const { message } = await ask(url, "Quand le pont a-t-il ouvert ?", { model: "model-b", mode: "deep" });
