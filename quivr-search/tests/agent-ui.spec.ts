@@ -311,7 +311,8 @@ test("takes the Explorer's search and filters as removable scope", async ({ page
   await expect(prompt(page)).toHaveValue("port");
   await expect(prompt(page)).toBeFocused();
   const scope = page.getByRole("group", { name: "Périmètre de la recherche" });
-  await expect(scope).toContainText("Dépêches d’agence");
+  const chooser = page.getByRole("button", { name: /^Corpus :/ });
+  await expect(chooser).toHaveAccessibleName("Corpus : Dépêches d’agence");
   await expect(scope).toContainText("Desk : economy");
   await expect(scope).toContainText("Textes");
   await scope.getByRole("button", { name: "Retirer filtre Desk : economy" }).click();
@@ -322,12 +323,60 @@ test("takes the Explorer's search and filters as removable scope", async ({ page
   expect(asked[0]).toMatchObject({ corpora: ["wires"], modalities: ["text"] });
   expect(asked[0]).not.toHaveProperty("predicates");
 
-  // With every chip removed, the way back to the saved search stays.
-  await scope.getByRole("button", { name: "Retirer corpus Dépêches d’agence" }).click();
-  await scope.getByRole("button", { name: "Retirer type Textes" }).click();
+  // Reset to every corpus and type; the way back to the saved search stays.
+  await scope.getByRole("button", { name: "Réinitialiser le périmètre" }).click();
   await expect(scope.locator(".agent-chip")).toHaveCount(0);
+  await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
+  await expect(scope.getByRole("button", { name: "Réinitialiser le périmètre" })).toHaveCount(0);
+  await prompt(page).fill("port");
+  await prompt(page).press("Enter");
+  await expect.poll(() => asked.length).toBe(2);
+  expect(asked[1]).not.toHaveProperty("corpora");
+  expect(asked[1]).not.toHaveProperty("modalities");
   await scope.getByRole("button", { name: "Revenir à l’Explorer" }).click();
   await expect(page.locator("#explorer-search")).toHaveValue("port");
+});
+
+test("searches every corpus until one is picked, resets to all, and retries a question over its own corpus", async ({ page }) => {
+  await serve(page);
+  await page.goto("/?view=agent");
+  const chooser = page.getByRole("button", { name: /^Corpus :/ });
+  const items = page.getByRole("menu", { name: "Corpus" }).getByRole("menuitemradio");
+  await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
+  await ask(page, "Question 1");
+  expect(asked[0]).not.toHaveProperty("corpora");
+
+  // A pick is one corpus, by keyboard, and replaces the previous one.
+  await chooser.focus();
+  await chooser.press("ArrowDown");
+  await expect(items).toHaveText(["Tous les corpus", "Espace démo", "Dépêches d’agence"]);
+  await expect(page.getByRole("menuitemradio", { checked: true })).toHaveText(["Tous les corpus"]);
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await expect(chooser).toBeFocused();
+  await expect(chooser).toHaveAccessibleName("Corpus : Dépêches d’agence");
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: "Espace démo" }).click();
+  await expect(chooser).toHaveAccessibleName("Corpus : Espace démo");
+  await ask(page, "Question 2");
+  expect(asked[1]).toMatchObject({ corpora: ["demo"] });
+
+  // Back to every corpus from the chooser: the next question reads them all,
+  // while regenerating the previous answer keeps the corpus it was asked in.
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: "Tous les corpus" }).click();
+  await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
+  await page.getByRole("button", { name: "Régénérer" }).click();
+  await expect.poll(() => asked.length).toBe(3);
+  expect(asked[2]).toMatchObject({ corpora: ["demo"], trigger: "regenerate-message" });
+  await ask(page, "Question 3");
+  expect(asked[3]).not.toHaveProperty("corpora");
+
+  // The scope's reset goes back to every corpus too.
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: "Dépêches d’agence" }).click();
+  await page.getByRole("button", { name: "Réinitialiser le périmètre" }).click();
+  await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
 });
 
 test("says it cannot search an Explorer photo scope, and sends nothing until it is removed", async ({ page }) => {

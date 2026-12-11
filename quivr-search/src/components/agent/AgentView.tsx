@@ -100,6 +100,10 @@ export function AgentView({
   // The request reads the latest pick when sent, not when the hook was made.
   const latest = useRef({ model, mode, scope });
   latest.current = { model, mode, scope };
+  // The scope the last question was sent with. A retry or a regeneration
+  // repeats that question over the same corpora and filters, whatever the
+  // chooser shows since; a new question takes the chooser's.
+  const sent = useRef<AgentScope>(scope);
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
   const transport = useMemo(
@@ -107,7 +111,7 @@ export function AgentView({
       new DefaultChatTransport<ResearchUIMessage>({
         api: "/demo/agent/stream",
         credentials: "same-origin",
-        body: () => requestBody(latest.current.model, latest.current.mode, latest.current.scope),
+        body: () => requestBody(latest.current.model, latest.current.mode, sent.current),
         fetch: async (input, init) => {
           const response = await fetch(input, init);
           if (response.status === 401) {
@@ -127,7 +131,7 @@ export function AgentView({
   const busy = status === "submitted" || status === "streaming";
 
   const retry = useCallback(() => {
-    if (!unsupportedScope(latest.current.scope)) void regenerate();
+    if (!unsupportedScope(sent.current)) void regenerate();
   }, [regenerate]);
 
   // The answer renderer loads while the first question is typed.
@@ -146,6 +150,7 @@ export function AgentView({
       // A scope the agent cannot search is never sent, nor quietly widened.
       if (!prompt || busy || !model || unsupportedScope(latest.current.scope)) return;
       clearError();
+      sent.current = latest.current.scope;
       void sendMessage({ text: prompt });
       setInput("");
     },
@@ -185,6 +190,7 @@ export function AgentView({
       onMode={setMode}
       scope={scope}
       onScope={setScope}
+      corpora={corpora}
       corpusName={corpusName}
       onExplorer={scope.explorerParams !== undefined ? () => onExplorer(scope.explorerParams || "") : undefined}
     />
