@@ -19,6 +19,7 @@ import {
 } from "../../lib/agent";
 import type { Corpus } from "../../lib/corpora";
 import { AgentComposer } from "./AgentComposer";
+import { useFollowBottom } from "./followBottom";
 import { AgentTurn } from "./AgentTurn";
 import { SourceDrawer } from "./SourceDrawer";
 import { loadMarkdown } from "./loadMarkdown";
@@ -147,12 +148,6 @@ export function AgentView({
   const count = useRef(0);
   count.current = messages.length;
 
-  const retry = useCallback(() => {
-    if (unsupportedScope(sent.current)) return;
-    setScope(sent.current);
-    void regenerate();
-  }, [regenerate]);
-
   // The answer renderer loads while the first question is typed.
   const typing = !!input;
   useEffect(() => {
@@ -163,6 +158,16 @@ export function AgentView({
     setModel(next);
     saveModel(next);
   }, []);
+  // New content follows the reader down unless they scrolled up to read.
+  const [thread, setThread] = useState<HTMLDivElement | null>(null);
+  const follow = useFollowBottom(thread, busy);
+  // A retry repeats the question over the scope it was sent with, shown again in the chooser.
+  const retry = useCallback(() => {
+    if (unsupportedScope(sent.current)) return;
+    setScope(sent.current);
+    follow();
+    void regenerate();
+  }, [regenerate, follow]);
   const send = useCallback(
     (text: string) => {
       const prompt = text.trim();
@@ -171,28 +176,15 @@ export function AgentView({
       clearError();
       if (!sameScope(latest.current.scope, sent.current)) from.current = count.current;
       sent.current = latest.current.scope;
+      follow();
       void sendMessage({ text: prompt });
       setInput("");
     },
-    [busy, model, sendMessage, clearError],
+    [busy, model, sendMessage, clearError, follow],
   );
   const inspect = useCallback((citation: CitationData) => setInspected(citation), []);
   // The drawer and the player give the focus back to what opened them.
   const closeInspector = useCallback(() => setInspected(null), []);
-
-  // New content follows the reader down unless they scrolled up to read.
-  const end = useRef<HTMLDivElement>(null);
-  const pinned = useRef(true);
-  useEffect(() => {
-    const onScroll = () => {
-      pinned.current = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 160;
-    };
-    window.addEventListener("scroll", onScroll, { passive: true });
-    return () => window.removeEventListener("scroll", onScroll);
-  }, []);
-  useEffect(() => {
-    if (pinned.current && messages.length) end.current?.scrollIntoView({ block: "end" });
-  }, [messages]);
 
   const names = useMemo(() => new Map(corpora.map((c) => [c.corpus_id, c.name])), [corpora]);
   const corpusName = useCallback((id: string) => names.get(id) || id, [names]);
@@ -253,7 +245,7 @@ export function AgentView({
           </ul>
         </section>
       ) : (
-        <div className="agent-thread">
+        <div className="agent-thread" ref={setThread}>
           <ol className="agent-turns" aria-label="Conversation">
             {messages.map((message, i) => (
               <AgentTurn
@@ -286,7 +278,6 @@ export function AgentView({
               </button>
             </div>
           )}
-          <div ref={end} />
           <div className="agent-dock">{composer}</div>
         </div>
       )}

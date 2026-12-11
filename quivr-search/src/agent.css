@@ -914,6 +914,20 @@
   margin: 0;
 }
 
+/* Desktop: the shell never scrolls (dashboard.css), so the board is the
+   conversation's scroller. It spans the page so the wheel works beside the
+   column, and centres the column with its padding. The thread keeps its own
+   height, so the docked composer stays below the last answer. */
+@media (min-width: 1000px) {
+  .agent-board {
+    align-items: flex-start;
+    max-width: none;
+    min-height: 0;
+    overflow-y: auto;
+    padding-inline: max(var(--gutter), calc((100% - var(--agent-width)) / 2));
+  }
+}
+
 /* The composer docks at the bottom once the conversation starts. */
 .agent-dock {
   position: sticky;
