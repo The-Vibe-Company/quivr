@@ -1,6 +1,6 @@
 module github.com/The-Vibe-Company/quivr/plugins/image-metadata
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/The-Vibe-Company/quivr/sdks/go v0.0.0

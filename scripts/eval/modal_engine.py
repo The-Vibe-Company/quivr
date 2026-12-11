@@ -154,8 +154,8 @@ async def dispatch(store, campaign, cfg, sha, invoke, outbox):
 
 COMPOSE_VERSION = '2.39.4'
 COMPOSE_SHA = '7af95166a730b87e172d4fc9aefea8725d3c6c7327d59149267b452114ddb7d4'
-# linux/amd64 golang:1.27.4-bookworm; immutable confirmation build inputs.
-CONFIRMATION_BASE = 'golang@sha256:fb7cceb528b47141eccd9b60bf3cbd27d5ef5f8cf5b7d338bec866da495b50dc'
+# linux/amd64 golang:1.27.5-bookworm; immutable confirmation build inputs.
+CONFIRMATION_BASE = 'golang@sha256:98a349c745bacbe5a9d82c4bdf1547eae9ce476a7e40a950b9b3fde86dc958f4'
 DEBIAN_SNAPSHOT = '20261003T000000Z'
 
 
