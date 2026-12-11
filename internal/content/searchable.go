@@ -296,7 +296,7 @@ type GenerationSpace struct {
 // miss the Versions published before the field was projected: refuse it and
 // ask for a rebuild instead.
 func (g Generation) ProjectsFilter(fields ...string) bool {
-	return g.PersonsProjected || !slices.Contains(fields, corpus.PersonsField)
+	return g.MetadataProjected && (g.PersonsProjected || !slices.Contains(fields, corpus.PersonsField))
 }
 
 // ServedFor returns the served space owned by a plugin in this generation.

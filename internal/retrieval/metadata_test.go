@@ -3,10 +3,12 @@ package retrieval_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
@@ -46,10 +48,44 @@ type personsRouting struct {
 	spaceRouting
 	complete map[string]bool
 	err      error
+	reads    [][]string
 }
 
-func (r *personsRouting) PersonsComplete(_ context.Context, _, generationID string) (bool, error) {
-	return r.complete[generationID], r.err
+func (r *personsRouting) PersonsComplete(_ context.Context, _ string, generationIDs []string) (bool, error) {
+	r.reads = append(r.reads, slices.Clone(generationIDs))
+	for _, id := range generationIDs {
+		if !r.complete[id] {
+			return false, r.err
+		}
+	}
+	return true, r.err
+}
+
+// One read per fence, regardless of the number of admitted Corpora. A
+// previous writer can invalidate a different generation during ranking.
+func TestPersonsSearchChecksTheWholeSelectionBeforeAndAfterRanking(t *testing.T) {
+	s := service(&fakeProjection{}, &fakeEmbeddings{})
+	g := content.Generation{ID: "one", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", MetadataProjected: true, PersonsProjected: true}
+	excluded := g
+	excluded.ID = "excluded"
+	g.Fields = []corpus.Field{{Name: "category", Type: "string", Roles: []string{"filter"}}}
+	other := g
+	other.ID = "two"
+	routing := &personsRouting{spaceRouting: spaceRouting{"a": g, "b": excluded, "c": other}, complete: map[string]bool{"one": true, "two": true}}
+	s.Routing = routing
+	s.Ranker = &scriptedRanker{answer: func(ctx context.Context, req plugins.SearchRequest) ([]byte, error) {
+		routing.complete["two"] = false
+		return passthrough(ctx, req)
+	}}
+	q := retrieval.Request{Query: "harbour", Mode: "lexical", CorpusIDs: []string{"a", "b", "c"}, Metadata: []corpus.MetadataFilter{
+		{Field: corpus.PersonsField, AnyOf: []any{"example"}}, {Field: "category", AnyOf: []any{"outdoors"}},
+	}}
+	if _, err := s.Search(t.Context(), searchScope, q); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+		t.Fatalf("incomplete second generation after ranking: %v", err)
+	}
+	if len(routing.reads) != 2 || !slices.Equal(routing.reads[0], []string{"one", "two"}) || !slices.Equal(routing.reads[1], []string{"one", "two"}) {
+		t.Fatalf("coverage reads %v, want both included generations once per fence", routing.reads)
+	}
 }
 
 // Owns the search-side reaction to the stored-row answer: a generation that

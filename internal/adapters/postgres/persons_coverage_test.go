@@ -175,8 +175,8 @@ type personsCatalogRouting struct {
 	afterCheck func()
 }
 
-func (r *personsCatalogRouting) PersonsComplete(ctx context.Context, org, generation string) (bool, error) {
-	complete, err := r.ProjectionStore.PersonsComplete(ctx, org, generation)
+func (r *personsCatalogRouting) PersonsComplete(ctx context.Context, org string, generations []string) (bool, error) {
+	complete, err := r.ProjectionStore.PersonsComplete(ctx, org, generations)
 	if f := r.afterCheck; f != nil {
 		r.afterCheck = nil
 		f()

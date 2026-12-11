@@ -1863,7 +1863,7 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 		if len(missing) > 0 {
 			continue
 		}
-		if len(typed) > 0 && (!r.Generation.MetadataProjected || !r.Generation.ProjectsFilter(corpus.FieldNames(q.Metadata)...)) {
+		if len(typed) > 0 && !r.Generation.ProjectsFilter(corpus.FieldNames(q.Metadata)...) {
 			return nil, retrieval.ErrMetadataFilterUnavailable
 		}
 		// An empty generation may be routed before its first publication.

@@ -1,38 +1,21 @@
 package retrieval
 
-import (
-	"context"
-	"slices"
+import "context"
 
-	"github.com/The-Vibe-Company/quivr/internal/content"
-	"github.com/The-Vibe-Company/quivr/internal/corpus"
-)
-
-// PersonsCoverage is the optional Routing capability that settles, from what
-// the writers stored, whether every Version of a generation was published with
-// metadata.persons projected. PostgreSQL's ProjectionStore implements it.
+// PersonsCoverage checks whether every Version in the selected generations
+// was published with metadata.persons projected.
 type PersonsCoverage interface {
-	PersonsComplete(ctx context.Context, org, generationID string) (bool, error)
+	PersonsComplete(ctx context.Context, org string, generationIDs []string) (bool, error)
 }
 
-// ProjectsFilter reports whether generation g answers a filter, facet or
-// browse on the named fields without silently missing Versions. A generation
-// built before metadata.persons was projected never does (its recorded
-// capability). One that records the capability can still hold Versions a
-// previous binary published during a rolling upgrade or a rebuild, so persons
-// also needs the stored rows to vouch for every Version.
-func (s Service) ProjectsFilter(ctx context.Context, org string, g content.Generation, fields []string) (bool, error) {
-	if !g.ProjectsFilter(fields...) {
-		return false, nil
-	}
-	if !slices.Contains(fields, corpus.PersonsField) {
-		return true, nil
-	}
+// PersonsComplete checks all included generations in one snapshot. The
+// generation flag alone cannot rule out an older writer during a rollout.
+func (s Service) PersonsComplete(ctx context.Context, org string, generationIDs []string) (bool, error) {
 	coverage, ok := s.Routing.(PersonsCoverage)
 	if !ok {
 		return false, nil
 	}
-	return coverage.PersonsComplete(ctx, org, g.ID)
+	return coverage.PersonsComplete(ctx, org, generationIDs)
 }
 
 // PersonsObjectCoverage checks the externally stored search objects. An old
@@ -41,7 +24,16 @@ type PersonsObjectCoverage interface {
 	CheckPersonsObjects(context.Context, string, []Route) error
 }
 
-func (s Service) checkPersonsObjects(ctx context.Context, org string, routes []Route) error {
+// Both the catalog and external objects must be complete before and after
+// ranking. Neither answer may be reused across the two reads.
+func (s Service) checkPersons(ctx context.Context, org string, generations []string, routes []Route) error {
+	complete, err := s.PersonsComplete(ctx, org, generations)
+	if err != nil {
+		return unavailable(err)
+	}
+	if !complete {
+		return ErrMetadataFilterUnavailable
+	}
 	if coverage, ok := s.Projection.(PersonsObjectCoverage); ok {
 		if err := coverage.CheckPersonsObjects(ctx, org, routes); err != nil {
 			return unavailable(err)

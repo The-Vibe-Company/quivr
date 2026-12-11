@@ -535,6 +535,7 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		return out, leadErr
 	}
 	routes := make([]Route, 0, len(q.CorpusIDs))
+	fields := corpus.FieldNames(q.Metadata)
 	served := ""
 	for i, id := range q.CorpusIDs {
 		g, err := generations[i], errs[i]
@@ -558,14 +559,7 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 				out.ExcludedCorpora = append(out.ExcludedCorpora, corpus.CorpusExclusion{CorpusID: id, Fields: missing})
 				continue
 			}
-			projects := g.MetadataProjected
-			if projects {
-				var err error
-				if projects, err = s.ProjectsFilter(ctx, scope.Organization, g, corpus.FieldNames(q.Metadata)); err != nil {
-					return out, unavailable(err)
-				}
-			}
-			if !projects {
+			if !g.ProjectsFilter(fields...) {
 				return out, publicerr.MetadataFilterUnavailable
 			}
 		}
@@ -608,28 +602,23 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 	if _, enforced := visibility.Principals(ctx); enforced {
 		chain.visibleCandidates = make(map[content.Candidate]struct{})
 	}
-	persons := corpus.FiltersPersons(q.Metadata)
-	if persons {
-		if err := s.checkPersonsObjects(ctx, scope.Organization, routes); err != nil {
+	var personGenerations []string
+	if corpus.FiltersPersons(q.Metadata) {
+		personGenerations = make([]string, len(routes))
+		for i, route := range routes {
+			personGenerations[i] = route.Generation.ID
+		}
+		if err := s.checkPersons(ctx, scope.Organization, personGenerations, routes); err != nil {
 			return out, err
 		}
 	}
 	out, err := s.rank(ctx, parentCtx, scope, q, routes, out, started, chain)
-	if err == nil && persons {
+	if err == nil && len(personGenerations) > 0 {
 		// A previous writer may have committed catalog metadata while the
 		// external index was ranking. Refuse results if coverage changed.
 		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
 		defer stop()
-		for _, route := range routes {
-			complete, coverageErr := s.ProjectsFilter(check, scope.Organization, route.Generation, []string{corpus.PersonsField})
-			if coverageErr != nil {
-				return Result{}, unavailable(coverageErr)
-			}
-			if !complete {
-				return Result{}, publicerr.MetadataFilterUnavailable
-			}
-		}
-		if err := s.checkPersonsObjects(check, scope.Organization, routes); err != nil {
+		if err := s.checkPersons(check, scope.Organization, personGenerations, routes); err != nil {
 			return Result{}, err
 		}
 	}
