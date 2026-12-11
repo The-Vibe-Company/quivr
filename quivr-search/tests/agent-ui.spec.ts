@@ -615,6 +615,34 @@ test("names the corpora it may not read, and refuses in the server's words", asy
   await expect(turn.getByRole("region", { name: "Sources citées" })).toHaveCount(0);
 });
 
+test("says a cut-short search and dropped citations in the research summary, not as boxes", async ({ page }) => {
+  await serve(page);
+  const caveat = (kind: string, message: string, extra = {}) => ({ type: "data-caveat", id: kind, data: { id: kind, kind, message, ...extra } });
+  await page.route("**/demo/agent/stream", (route) =>
+    route.fulfill({
+      status: 200,
+      headers: SSE_HEADERS,
+      body: sse([
+        { type: "start", messageId: `msg_${++replies}`, messageMetadata: { model: MODELS[0], mode: "fast" } },
+        phase("search", "done"),
+        step("s1", { kind: "search", status: "done", query: "match", mode: "hybrid", corpora: ["demo"], filters: [], hits: 0 }),
+        caveat("budget_exhausted", "La recherche a atteint son budget."),
+        caveat("unverified_dropped", "Deux citations non vérifiées ont été retirées.", { count: 2 }),
+        caveat("abstention", "Aucune source vérifiée ne permet de répondre à cette question."),
+        { type: "finish", finishReason: "stop" },
+      ]),
+    }),
+  );
+  await page.goto("/?view=agent");
+  await prompt(page).fill("Qui a gagné le match ?");
+  await prompt(page).press("Enter");
+  const turn = answer(page);
+  await expect(turn.locator(".agent-timeline-summary")).toContainText("· recherche écourtée · 2 citations non vérifiées retirées");
+  await expect(turn.getByTitle("La recherche a atteint son budget.")).toBeVisible();
+  await expect(turn.locator(".agent-caveat")).toHaveCount(1);
+  await expect(turn.getByRole("note").filter({ hasText: "Pas de réponse sûre" })).toBeVisible();
+});
+
 test("a provider's safety refusal is its own caveat, in the server's words, and not the interrupted-search error", async ({ page }) => {
   await serve(page);
   await page.route("**/demo/agent/stream", (route) =>

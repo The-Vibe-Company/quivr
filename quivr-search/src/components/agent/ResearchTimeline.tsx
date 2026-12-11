@@ -20,11 +20,14 @@ export function ResearchTimeline({
   steps,
   sources,
   live,
+  notes = [],
 }: {
   phases: PhaseData[];
   steps: Array<StepData & { id: string }>;
   sources: number;
   live: boolean;
+  /** Caveats said in the summary: a short label, the full message on hover. */
+  notes?: Array<{ id: string; label: string; message: string }>;
 }) {
   const id = useId();
   const [open, setOpen] = useState(live);
@@ -60,6 +63,12 @@ export function ResearchTimeline({
         <span className="agent-timeline-pulse" aria-hidden="true" />
         <span className="agent-timeline-summary" aria-live={live ? "polite" : undefined}>
           {summary}
+          {notes.map((n) => (
+            <span key={n.id} className="agent-timeline-note" title={n.message}>
+              {" · "}
+              {n.label}
+            </span>
+          ))}
         </span>
         <svg width={14} height={14} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="agent-timeline-caret">
           <path d="m6 9 6 6 6-6" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
