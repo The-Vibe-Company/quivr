@@ -11,6 +11,7 @@ import {
   SEARCH_TIMEOUT_MS,
 } from "../explore.mjs";
 import { corporaPicker } from "../views.mjs";
+import { createRecordReads } from "../record-reads.mjs";
 
 // How the Explorer counts a date (THE-1184): the step of its histogram and
 // the filters each count keeps, against a fake engine that answers each
@@ -700,6 +701,9 @@ test("Explorer list leaves out a corpus whose filter is too broad and merges the
   assert.deepEqual(page.excluded_corpora, [{ corpus_id: "big", fields: [], reason: "filter_too_broad" }]);
   seen.push(...idsOf(page));
   assert.ok(page.items.length > 0 && page.items.length <= 25);
+  // The same fields with different values belong to a different listing.
+  const other = JSON.stringify([{ field: "metadata.source_type", any_of: ["text"] }]);
+  await assert.rejects(explorer.page(new URLSearchParams({ metadata: other, cursor: page.next_cursor })), { status: 409 });
   for (let n = 0; page.next_cursor && n < 10; n++) {
     calls.length = 0;
     page = await explorer.page(new URLSearchParams({ metadata: imageOnly, cursor: page.next_cursor }));
@@ -720,6 +724,51 @@ test("Explorer list leaves out a corpus whose filter is too broad and merges the
     `split1.${Buffer.from(JSON.stringify({ l: [["img_a", null, 0, null]], x: [["big", "filter_too_broad", []]] })).toString("base64url")}`,
   ])
     await assert.rejects(explorer.page(new URLSearchParams({ metadata: imageOnly, cursor })), (error) => error.status === 409);
+});
+
+test("Explorer avoids a repeated broad listing but still reads every corpus and sees its recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const corpora = { archive: rows("old", 1, 15), recent: rows("new", 1, 16) };
+  const tooBroad = new Set(["archive"]);
+  const calls = [];
+  const explorer = createExplorer({
+    upstream: engine({ corpora, tooBroad, calls }),
+    picked: async () => ["archive", "recent"],
+    demo: () => "recent",
+    history: createHistory(),
+  });
+  const list = async (metadata = imageOnly) => {
+    calls.length = 0;
+    const page = await explorer.page(new URLSearchParams({ metadata }));
+    const listings = calls.filter((c) => c.path.startsWith("/v0/records?"));
+    return {
+      requested: listings.map((c) => new URL(c.path, "http://engine").searchParams.get("corpus_ids")),
+      items: idsOf(page),
+      excluded: page.excluded_corpora,
+    };
+  };
+  const cold = await list();
+  assert.equal(cold.requested[0], "archive,recent");
+  assert.deepEqual(cold.items, ["new-00"]);
+  assert.deepEqual(cold.excluded, [{ corpus_id: "archive", fields: [], reason: "filter_too_broad" }]);
+  const warm = await list();
+  assert.deepEqual(warm.requested.sort(), ["archive", "recent"]);
+  assert.deepEqual(warm.items, cold.items);
+  assert.deepEqual(warm.excluded, cold.excluded);
+
+  // Neither another filter, expiry nor a change of scope may reuse this hint.
+  const other = JSON.stringify([{ field: "metadata.source_type", any_of: ["text"] }]);
+  assert.equal((await list(other)).requested[0], "archive,recent");
+  t.mock.timers.tick(30_001);
+  assert.equal((await list()).requested[0], "archive,recent");
+  explorer.dropCorpora(new Set(["archive"]));
+  assert.equal((await list()).requested[0], "archive,recent");
+
+  tooBroad.clear();
+  const recovered = await list();
+  assert.deepEqual(recovered.items, ["new-00", "old-00"]);
+  assert.equal(recovered.excluded, undefined);
+  assert.deepEqual((await list()).requested, ["archive,recent"]);
 });
 
 test("Explorer list answers 422 filter_too_broad only when every corpus is too broad, and leaves out one that fails", async () => {
@@ -1011,7 +1060,9 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
   //     legacy alone re-caches its rejection.
   t.mock.timers.tick(15_001);
   const beforeExpired = calls.length;
-  const afterExpiry = await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  const afterExpiry = await explorer.page(
+    new URLSearchParams({ q: "harbor", modality: "image", metadata: JSON.stringify(userFilter) }),
+  );
   await new Promise((resolve) => setImmediate(resolve));
   const reprobed = calls.slice(beforeExpired);
   assert.deepEqual(
@@ -1019,7 +1070,10 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
     [["legacy"], ["photos"]],
     "a stale rejection probes legacy once in the background and searches photos alone",
   );
-  assert.deepEqual(reprobed[0], { query: "harbor", corpus_ids: ["legacy"], limit: 1, filter: { modalities: ["image"] } });
+  // The detached capability check is still a search under the caller's filters.
+  assert.deepEqual(reprobed[0], {
+    query: "harbor", corpus_ids: ["legacy"], limit: 1, filter: { modalities: ["image"], metadata: userFilter },
+  });
   assert.equal(afterExpiry.items.length, 1);
   assert.deepEqual(afterExpiry.excluded_corpora, [
     { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
@@ -1125,11 +1179,19 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
 test("Explorer modality=image search searches a corpus again once its background probe finds it rebuilt", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
   const calls = [];
+  const records = createRecordReads();
+  let probe;
+  const started = Promise.withResolvers();
   let rebuilt = false;
   const explorer = createExplorer({
-    upstream: async (path, _method, body) => {
+    records,
+    upstream: async (path, _method, body, _timeout, signal) => {
       if (path === "/v0/search") {
         calls.push({ corpora: body.corpus_ids, profile: body.profile });
+        if (probe && body.limit === 1) {
+          started.resolve(signal);
+          return probe.promise;
+        }
         if (!rebuilt && body.corpus_ids.includes("legacy"))
           return { status: 422, data: { code: "modality_filter_unavailable" } };
         return { status: 200, data: { items: [{ record_id: "rec_photo", version_id: "ver_rec_photo", rank: 1 }] } };
@@ -1159,6 +1221,24 @@ test("Explorer modality=image search searches a corpus again once its background
   const fresh = await explorer.page(params);
   assert.deepEqual(calls, [{ corpora: ["legacy", "photos"], profile: "deep" }]);
   assert.equal(fresh.excluded_corpora, undefined);
+
+  // A probe that finishes late cannot put a dropped corpus back on the exclusion list.
+  rebuilt = false;
+  t.mock.timers.tick(30_001);
+  await explorer.page(params);
+  probe = Promise.withResolvers();
+  t.mock.timers.tick(30_001);
+  await explorer.page(params);
+  const scope = await started.promise;
+  const dropped = new Set(["legacy"]);
+  records.dropCorpora(dropped);
+  explorer.dropCorpora(dropped);
+  assert.ok(scope?.aborted);
+  probe.resolve({ status: 422, data: { code: "modality_filter_unavailable" } });
+  rebuilt = true;
+  calls.length = 0;
+  assert.equal((await explorer.page(params)).excluded_corpora, undefined);
+  assert.deepEqual(calls, [{ corpora: ["legacy", "photos"], profile: "deep" }]);
 });
 
 test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_unavailable via split cursor and scans legacy corpora", async () => {
@@ -2698,16 +2778,20 @@ test("Explorer resolves ?corpora=* to every readable corpus through the picker",
 
 // OpenBoard #33824: the rows a split listing merges are read in one lookup,
 // so the merge costs no Version read per emitted row, in the same order.
-test("Explorer split listing reads its merge candidates in one lookup", async () => {
+test("Explorer shares a split listing and a single lookup until its last reader leaves", async () => {
   const corpora = { big: rows("txt", 40, 20), img_a: rows("img", 33, 15), img_b: rows("pic", 31, 14) };
   const calls = [];
   const lookups = [];
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const base = engine({ corpora, tooBroad: new Set(["big"]), calls });
   const acceptedAt = new Map(Object.values(corpora).flat().map((r) => [r.record_id, r.accepted_at]));
   const explorer = createExplorer({
     upstream: async (path, method, body, timeout, signal) => {
       if (path !== "/v0/records/lookup") return base(path, method, body, timeout, signal);
       lookups.push(body.items);
+      started.resolve(signal);
+      await release.promise;
       return {
         status: 200,
         data: {
@@ -2720,7 +2804,18 @@ test("Explorer split listing reads its merge candidates in one lookup", async ()
     demo: () => "big",
     history: { note() {}, of: () => [] },
   });
-  const page = await explorer.page(new URLSearchParams({ metadata: imageOnly }));
+  const params = new URLSearchParams({ metadata: imageOnly });
+  const leaving = new AbortController();
+  const first = explorer.page(params, leaving.signal);
+  const otherReaders = Promise.all([explorer.page(params), explorer.page(params)]);
+  const read = await started.promise;
+  leaving.abort();
+  release.resolve();
+  await assert.rejects(first, { name: "AbortError" });
+  const [page, second] = await otherReaders;
+  assert.equal(read.aborted, false);
+  assert.deepEqual(page, second);
+  assert.ok(calls.filter(({ path }) => path.startsWith("/v0/records?")).length <= 4);
   assert.deepEqual(page.excluded_corpora, [{ corpus_id: "big", fields: [], reason: "filter_too_broad" }]);
   // One lookup within the engine's bound, covering every row the page shows.
   assert.equal(lookups.length, 1);
@@ -2766,20 +2861,22 @@ test("Explorer remembers an engine without the listing modality parameter", asyn
 
 // A document opened twice at once shares its Record read; a failed read is
 // shared by its waiters too, then forgotten so the next open reads it again.
-test("Explorer record() coalesces concurrent reads and never caches a failure", async () => {
+test("Explorer record() isolates cancellation of shared reads and never caches a failure", async () => {
   let records = 0;
   let fail = false;
   let gate;
-  let release;
+  let started;
   const resetGate = () => {
-    gate = new Promise((resolve) => (release = resolve));
+    gate = Promise.withResolvers();
+    started = Promise.withResolvers();
   };
   resetGate();
   const explorer = createExplorer({
-    upstream: async (path) => {
+    upstream: async (path, _method, _body, _timeout, signal) => {
       if (path === "/v0/records/rec_join") {
         records++;
-        await gate;
+        started.resolve(signal);
+        await gate.promise;
         if (fail) throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
         return {
           status: 200,
@@ -2806,11 +2903,27 @@ test("Explorer record() coalesces concurrent reads and never caches a failure", 
   });
 
   const both = Promise.all([explorer.record("rec_join"), explorer.record("rec_join")]);
-  await new Promise((resolve) => setImmediate(resolve));
-  release();
+  await started.promise;
+  gate.resolve();
   const [first, second] = await both;
   assert.equal(records, 1, "concurrent record reads share one upstream call");
   assert.deepEqual(first, second);
+
+  // The shared Record read stays live until its last caller leaves.
+  resetGate();
+  const firstReader = new AbortController();
+  const secondReader = new AbortController();
+  const leaving = explorer.record("rec_join", firstReader.signal);
+  const last = explorer.record("rec_join", secondReader.signal);
+  const shared = await started.promise;
+  assert.ok(shared instanceof AbortSignal);
+  firstReader.abort();
+  assert.equal(shared.aborted, false);
+  secondReader.abort();
+  assert.equal(shared.aborted, true);
+  gate.resolve();
+  await assert.rejects(leaving, { name: "AbortError" });
+  await assert.rejects(last, { name: "AbortError" });
 
   // A failed read is shared by its waiters, then its in-flight entry is cleaned
   // up so the next open reads upstream again instead of serving the failure.
@@ -2818,8 +2931,8 @@ test("Explorer record() coalesces concurrent reads and never caches a failure", 
   records = 0;
   resetGate();
   const failing = Promise.allSettled([explorer.record("rec_join"), explorer.record("rec_join")]);
-  await new Promise((resolve) => setImmediate(resolve));
-  release();
+  await started.promise;
+  gate.resolve();
   const settled = await failing;
   assert.equal(records, 1, "failed concurrent reads still coalesce");
   assert.ok(settled.every((result) => result.status === "rejected" && result.reason.name === "TimeoutError"));
@@ -2828,8 +2941,8 @@ test("Explorer record() coalesces concurrent reads and never caches a failure", 
   records = 0;
   resetGate();
   const retried = explorer.record("rec_join");
-  await new Promise((resolve) => setImmediate(resolve));
-  release();
+  await started.promise;
+  gate.resolve();
   assert.equal((await retried).record.record_id, "rec_join");
   assert.equal(records, 1, "a failed read is not cached");
 });
@@ -2881,8 +2994,8 @@ function blobExplorer() {
 
 test("Explorer caches immutable blob metadata in a bounded LRU and retries failed reads", async () => {
   const cached = blobExplorer();
-  const first = await cached.explorer.record("rec_shared");
-  const second = await cached.explorer.record("rec_shared");
+  const [first, second] = await Promise.all([cached.explorer.record("rec_shared"), cached.explorer.record("rec_shared")]);
+  await cached.explorer.record("rec_shared");
   assert.equal(cached.blobReads.get("blob_keep"), 1, "an immutable blob is read once");
   assert.deepEqual(second.blobs, first.blobs);
 

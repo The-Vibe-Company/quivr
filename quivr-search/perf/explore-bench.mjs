@@ -1,4 +1,4 @@
-// Paired latency and upstream-call benchmark for a cold multi-corpus
+// Paired latency and upstream-call benchmark for a cold and warm multi-corpus
 // `GET /demo/explore` (OpenBoard #33824). It drives createExplorer().page()
 // directly against a fake engine whose per-route latencies model the live
 // demo's shape: a "Tous" listing over two corpora that answer a filtered
@@ -144,6 +144,22 @@ const SCENARIOS = [
     params: { corpora: CORPORA.join(","), metadata: language },
   },
   {
+    name: "tous_filtered_warm",
+    warm: true,
+    params: { corpora: CORPORA.join(","), metadata: language },
+  },
+  {
+    name: "tous_filtered_burst_4",
+    concurrent: 4,
+    params: { corpora: CORPORA.join(","), metadata: language },
+  },
+  {
+    name: "tous_filtered_page_2",
+    warm: true,
+    nextPage: true,
+    params: { corpora: CORPORA.join(","), metadata: language },
+  },
+  {
     name: "tous_image_cold",
     params: { corpora: CORPORA.join(","), modality: "image" },
   },
@@ -174,15 +190,20 @@ async function measure(mod, scenario) {
       history: mod.createHistory(),
       records: createRecordReads(),
     });
-  let explorer = make();
+  const explorer = make();
+  const params = new URLSearchParams(scenario.params);
   if (scenario.warm) {
     // The Versions read stay cached: the second request measures the listing.
-    await explorer.page(new URLSearchParams(scenario.params));
+    const first = await explorer.page(params);
+    if (scenario.nextPage) {
+      if (!first.next_cursor) throw new Error("Missing continuation cursor");
+      params.set("cursor", first.next_cursor);
+    }
     await eng.idle();
     eng.counts.clear();
   }
   const t0 = performance.now();
-  const page = await explorer.page(new URLSearchParams(scenario.params));
+  const pages = await Promise.all(Array.from({ length: scenario.concurrent ?? 1 }, () => explorer.page(params)));
   const ms = performance.now() - t0;
   const done = new Map(eng.counts);
   await eng.idle();
@@ -193,8 +214,8 @@ async function measure(mod, scenario) {
     list: done.get("list") || 0,
     version: done.get("version") || 0,
     lookup: done.get("lookup") || 0,
-    items: page.items.length,
-    order: page.items.map((i) => i.record_id).join(","),
+    items: pages[0].items.length,
+    order: JSON.stringify(pages.map((page) => page.items.map((item) => item.record_id))),
   };
 }
 
@@ -202,9 +223,9 @@ const median = (xs) => {
   const s = [...xs].sort((a, b) => a - b);
   return s[Math.floor(s.length / 2)];
 };
-const p90 = (xs) => {
+const percentile = (xs, p) => {
   const s = [...xs].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.ceil(s.length * 0.9) - 1)];
+  return s[Math.ceil(s.length * p) - 1];
 };
 
 const rows = [];
@@ -221,7 +242,8 @@ for (const scenario of SCENARIOS) {
       scenario: scenario.name,
       module: mod.name,
       median_ms: Math.round(median(r.map((x) => x.ms))),
-      p90_ms: Math.round(p90(r.map((x) => x.ms))),
+      p90_ms: Math.round(percentile(r.map((x) => x.ms), 0.90)),
+      p95_ms: Math.round(percentile(r.map((x) => x.ms), 0.95)),
       upstream_calls: median(r.map((x) => x.calls)),
       list: median(r.map((x) => x.list)),
       version: median(r.map((x) => x.version)),
@@ -232,7 +254,7 @@ for (const scenario of SCENARIOS) {
   }
 }
 console.log(JSON.stringify({ samples, latency_ms: LATENCY, rows }, null, 2));
-const header = ["scenario", "module", "median_ms", "p90_ms", "upstream_calls", "list", "version", "lookup", "items", "same_rows"];
+const header = ["scenario", "module", "median_ms", "p90_ms", "p95_ms", "upstream_calls", "list", "version", "lookup", "items", "same_rows"];
 console.log(`| ${header.join(" | ")} |`);
 console.log(`| ${header.map(() => "---").join(" | ")} |`);
 for (const row of rows) console.log(`| ${header.map((h) => row[h]).join(" | ")} |`);

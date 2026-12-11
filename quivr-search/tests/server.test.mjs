@@ -313,18 +313,18 @@ test("the Explorer relays search phases without hashing a dynamic search answer"
   assert.deepEqual(JSON.parse(searches[0].body).corpus_ids, ["demo"]);
 });
 
-test("closing a search request aborts the engine request", { timeout: 5000 }, async (t) => {
-  const { promise: arrived, resolve: markArrived } = Promise.withResolvers();
-  const { promise: disconnected, resolve: markDisconnected } = Promise.withResolvers();
+test("closing a search or document request closes its pending engine connection", { timeout: 5000 }, async (t) => {
+  let arrived;
   const core = http.createServer((req, res) => {
     if (req.url === "/v0/corpora") {
       req.resume();
       res.writeHead(201, { "Content-Type": "application/json" });
       return res.end('{"corpus_id":"demo"}');
     }
-    if (req.url === "/v0/search") {
-      res.once("close", markDisconnected);
-      req.once("end", markArrived);
+    if (req.url === "/v0/search" || req.url === "/v0/records/doc") {
+      const disconnected = Promise.withResolvers();
+      res.once("close", disconnected.resolve);
+      req.once("end", () => arrived.resolve({ disconnected: disconnected.promise }));
       req.resume();
     }
   });
@@ -335,17 +335,27 @@ test("closing a search request aborts the engine request", { timeout: 5000 }, as
     core.close();
   });
   const { base } = await spawnDemo(t, core.address().port);
-  const browser = new AbortController();
-  const response = fetch(base + "/v0/search", {
-    method: "POST",
-    headers: { Origin: base, "Content-Type": "application/json" },
-    body: JSON.stringify({ query: "harbor", corpus_ids: ["demo"] }),
-    signal: browser.signal,
-  });
-  await Promise.race([arrived, response.then((res) => assert.fail(`Search answered early: ${res.status}`))]);
-  browser.abort();
-  await assert.rejects(response, { name: "AbortError" });
-  await disconnected;
+  for (const [path, body] of [
+    ["/v0/search", { query: "harbor", corpus_ids: ["demo"] }],
+    ["/demo/images/search", { query_blob_id: "blob_seed", corpora: ["demo"] }],
+    ["/demo/explore/records/doc"],
+  ]) {
+    arrived = Promise.withResolvers();
+    const browser = new AbortController();
+    const response = fetch(base + path, {
+      method: body ? "POST" : "GET",
+      headers: { Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: browser.signal,
+    });
+    const { disconnected } = await Promise.race([
+      arrived.promise,
+      response.then((res) => assert.fail(`${path} answered early: ${res.status}`)),
+    ]);
+    browser.abort();
+    await assert.rejects(response, { name: "AbortError" });
+    await disconnected;
+  }
 });
 
 test("connector routes are fenced to the demo corpus and mutations must be same-origin", async (t) => {

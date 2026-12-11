@@ -21,6 +21,7 @@ import { activePlugins } from "./admin-plugins.mjs";
 import { corporaPicker, createViews } from "./views.mjs";
 import { demoCorpora } from "./corpora.mjs";
 import { createExplorer, createHistory, FROM_SEARCH_CACHE, predicatesOf } from "./explore.mjs";
+import { serializeError } from "./search-request.mjs";
 import { createImages } from "./images.mjs";
 import { createRecordReads } from "./record-reads.mjs";
 import { buildPageCsp, parseThumbnailImgOrigins } from "./csp.mjs";
@@ -1710,7 +1711,7 @@ async function loadAgent() {
       // The browser then reads their thumbnails through the part content route, as the Explorer does.
       images: async ({ query, corpora, predicates, limit }, signal) => {
         const { data } = await images.search({ query, corpora, limit }, signal, { metadata: predicates });
-        await seedRecordCorpora(data.items, signal);
+        seedRecordCorpora(data.items, signal);
         return data;
       },
       // Counts and identifiers only: never questions, answers, reasoning or tool results.
@@ -1726,6 +1727,67 @@ async function loadAgent() {
 const agent = await loadAgent();
 const agentSession = () =>
   agent?.sessionFields() ?? { agent_enabled: false, agent_models: [], agent_default_model: "" };
+
+// close fires on normal completion too. A client that has already gone
+// away while its request was being parsed must cancel new work immediately.
+function abortOnDisconnect(req, res) {
+  const controller = new AbortController();
+  if (res.destroyed || req.socket?.destroyed) controller.abort();
+  else res.once("close", () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  return controller;
+}
+
+function noteExplorePage(page, signal) {
+  seedRecordCorpora(page.items, signal);
+  // Cached pages have the original engine phases. Never count them again.
+  if (page[FROM_SEARCH_CACHE] || !page.timing) return "";
+  const timing = Object.entries(page.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ");
+  if (timing) searchPhases.record(timing);
+  return timing;
+}
+
+async function streamExplorer(req, res, params) {
+  const signal = abortOnDisconnect(req, res).signal;
+  const writable = () => !signal.aborted && !res.destroyed && !res.writableEnded;
+  const writeEvent = (event, data, rawFrame) => {
+    if (writable()) res.write(rawFrame ?? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  let keepalive;
+  try {
+    await explorer.stream(params, {
+      signal,
+      onStart() {
+        if (!writable()) return;
+        req.socket?.setNoDelay?.(true);
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Accel-Buffering": "no",
+        });
+        res.flushHeaders?.();
+        keepalive = setInterval(() => {
+          if (writable()) res.write(": keepalive\n\n");
+        }, 15_000);
+        keepalive.unref?.();
+      },
+      onEvent(event, data, rawFrame) {
+        if (!writable()) return;
+        if (event === "fast" || event === "deep") noteExplorePage(data, signal);
+        writeEvent(event, data, rawFrame);
+      },
+    });
+  } catch (error) {
+    if (!writable()) return;
+    if (!res.headersSent) throw error;
+    writeEvent("error", serializeError(error));
+  } finally {
+    if (keepalive) clearInterval(keepalive);
+    if (res.headersSent && writable()) res.end();
+  }
+}
+
 let draining = false;
 const server = http.createServer((req, res) =>
   coreTime.run({ calls: 0, ms: 0 }, () => handle(req, res)),
@@ -1854,99 +1916,13 @@ async function handle(req, res) {
         return;
       }
       if (path === "/demo/explore/stream" && req.method === "GET") {
-        // Progressive two-stage SSE search: abort both upstream stages immediately if the client leaves.
-        const left = new AbortController();
-        const onClose = () => {
-          if (!res.writableEnded) left.abort();
-        };
-        res.on("close", onClose);
-        if (res.destroyed || req.socket?.destroyed) left.abort();
-        const writeEvent = (event, data, rawFrame) => {
-          if (left.signal.aborted || res.destroyed || res.writableEnded) return;
-          res.write(rawFrame ?? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-        };
-        let keepalive;
-        try {
-          await explorer.stream(url.searchParams, {
-            signal: left.signal,
-            onStart() {
-              if (left.signal.aborted || res.destroyed || res.writableEnded) return;
-              req.socket?.setNoDelay?.(true);
-              res.writeHead(200, {
-                "Content-Type": "text/event-stream; charset=utf-8",
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-              });
-              res.flushHeaders?.();
-              keepalive = setInterval(() => {
-                if (!left.signal.aborted && !res.destroyed && !res.writableEnded) {
-                  res.write(": keepalive\n\n");
-                }
-              }, 15_000);
-              keepalive.unref?.();
-            },
-            onEvent(event, data, rawFrame) {
-              if (left.signal.aborted || res.destroyed || res.writableEnded) return;
-              if (event === "fast" || event === "deep") {
-                seedRecordCorpora(data.items, left.signal);
-                if (!data[FROM_SEARCH_CACHE]) {
-                  const timing = data.timing && Object.keys(data.timing).length
-                    ? Object.entries(data.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
-                    : "";
-                  if (timing) searchPhases.record(timing);
-                }
-              }
-              writeEvent(event, data, rawFrame);
-            },
-          });
-          if (res.headersSent && !res.writableEnded && !res.destroyed) res.end();
-        } catch (error) {
-          if (left.signal.aborted || res.destroyed) return;
-          if (res.headersSent) {
-            if (!res.writableEnded) {
-              const status = error.status || 503;
-              writeEvent("error", {
-                status,
-                code:
-                  error.status && error.code
-                    ? error.code
-                    : status === 503
-                      ? "demo_unavailable"
-                      : "demo_request_failed",
-                message: error.status
-                  ? error.message
-                  : "Le moteur est momentanément indisponible. Réessayez.",
-                retryable: status === 503,
-              });
-              res.end();
-            }
-            return;
-          }
-          throw error;
-        } finally {
-          if (keepalive) clearInterval(keepalive);
-          res.off("close", onClose);
-        }
+        await streamExplorer(req, res, url.searchParams);
         return;
       }
       if (path === "/demo/explore" && req.method === "GET") {
-        // A browser that leaves stops the search and its document reads.
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        // The Explorer validates the search profile alongside the other query parameters.
-        const page = await explorer.page(url.searchParams, left.signal);
-        await seedRecordCorpora(page.items);
-        // Relay the engine's phases as the direct search route does, and keep
-        // them for the Admin tab's per-phase numbers. Skip recording stale
-        // engine phases on BFF searchCache hits. Report this request's core
-        // time even when the cache avoided every core call.
-        const timing = !page[FROM_SEARCH_CACHE] && page.timing && Object.keys(page.timing).length
-          ? Object.entries(page.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
-          : "";
-        if (timing) searchPhases.record(timing);
+        const signal = abortOnDisconnect(req, res).signal;
+        const page = await explorer.page(url.searchParams, signal);
+        const timing = noteExplorePage(page, signal);
         const searching = Boolean((url.searchParams.get("q") || "").trim());
         await send(
           res,
@@ -1959,12 +1935,8 @@ async function handle(req, res) {
       }
       if (path === "/demo/explore/facets" && req.method === "GET") {
         // A browser that leaves stops the engine's counts: it admits few at once.
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const facets = await explorer.facets(url.searchParams, left.signal);
+        const client = abortOnDisconnect(req, res).signal;
+        const facets = await explorer.facets(url.searchParams, client);
         const accuracy = url.searchParams.get("accuracy") || process.env.QUIVR_DEMO_FACET_ACCURACY;
         const cacheable = accuracy === "fast" &&
           !predicatesOf(url.searchParams.get("metadata")).length &&
@@ -1977,14 +1949,15 @@ async function handle(req, res) {
       }
       const explored = path.match(/^\/demo\/explore\/records\/([\w-]+)$/);
       if (explored && req.method === "GET") {
-        const doc = await explorer.record(explored[1]);
+        const client = abortOnDisconnect(req, res).signal;
+        const doc = await explorer.record(explored[1], client);
         if (doc?.record?.record_id && doc?.record?.source?.corpus_id) {
-          await seedRecordCorpora([
+          seedRecordCorpora([
             {
               record_id: doc.record.record_id,
               corpus_id: doc.record.source.corpus_id,
             },
-          ]);
+          ], client);
         }
         await send(res, 200, doc);
         return;
@@ -2000,12 +1973,8 @@ async function handle(req, res) {
         const variant = rawVariant === null ? "thumbnail" : rawVariant;
         if (!CONTENT_VARIANTS.has(variant))
           throw fail(422, "Variante de contenu invalide.");
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const authorized = await authorizeRecordCorpus(recordId, left.signal);
+        const transfer = abortOnDisconnect(req, res);
+        const authorized = await authorizeRecordCorpus(recordId, transfer.signal);
         if (authorized.status >= 500) {
           await send(res, authorized.status, authorized.data);
           return;
@@ -2017,7 +1986,7 @@ async function handle(req, res) {
             : undefined;
         const cacheKey = variant === "thumbnail" ? JSON.stringify([recordId, versionId, partKey, variant]) : null;
         const scope = authorized.scope;
-        const signal = AbortSignal.any([left.signal, scope]);
+        const signal = AbortSignal.any([transfer.signal, scope]);
         const cached = cacheKey && thumbnails.get(cacheKey);
         // A seek in the audio player reads one byte range of the original;
         // the engine answers 206, and the bytes stream through untouched.
@@ -2221,7 +2190,7 @@ async function handle(req, res) {
           let idle;
           const quiet = () => {
             clearTimeout(idle);
-            idle = setTimeout(() => left.abort(new DOMException("The stream stalled.", "TimeoutError")), ORIGINAL_IDLE_MS);
+            idle = setTimeout(() => transfer.abort(new DOMException("The stream stalled.", "TimeoutError")), ORIGINAL_IDLE_MS);
           };
           quiet();
           try {
@@ -2240,24 +2209,16 @@ async function handle(req, res) {
         return;
       }
       if (path === "/demo/images/feed" && req.method === "GET") {
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const feed = await images.feed(url.searchParams, left.signal);
-        await seedRecordCorpora(feed.items);
+        const client = abortOnDisconnect(req, res).signal;
+        const feed = await images.feed(url.searchParams, client);
+        seedRecordCorpora(feed.items, client);
         await send(res, 200, feed);
         return;
       }
       if (path === "/demo/images/search" && req.method === "POST") {
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const result = await images.search(await jsonBody(req), left.signal);
-        await seedRecordCorpora(result.data?.items);
+        const client = abortOnDisconnect(req, res).signal;
+        const result = await images.search(await jsonBody(req), client);
+        seedRecordCorpora(result.data?.items, client);
         if (result.serverTiming) searchPhases.record(result.serverTiming);
         await send(
           res,
@@ -2346,13 +2307,9 @@ async function handle(req, res) {
       else if (path === "/demo/sources/rename" && req.method === "POST")
         response = await renameSource(req, id);
       else if ((path === "/demo/uploads/image" || path === "/demo/uploads/audio") && req.method === "POST") {
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
+        const client = abortOnDisconnect(req, res).signal;
         const spec = path === "/demo/uploads/audio" ? UPLOAD_KINDS.audio : UPLOAD_KINDS.image;
-        response = await uploadBlob(spec, req, url, id, left.signal);
+        response = await uploadBlob(spec, req, url, id, client);
       } else if (path === "/v0/search" && req.method === "POST") {
         const body = await jsonBody(req);
         const allowed = await readable();
@@ -2366,15 +2323,11 @@ async function handle(req, res) {
           throw fail(403, "Corpus non autorisé.");
         // The body goes through unchanged, profile included. A deep search
         // may take up to the engine's 25 s hard cap before it answers.
-        const left = new AbortController();
-        res.once("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const signal = recordReads.signal(body.corpus_ids, left.signal);
+        const client = abortOnDisconnect(req, res).signal;
+        const signal = recordReads.signal(body.corpus_ids, client);
         response = await upstream(path, "POST", body, 27000, signal);
         if (response.status === 200) {
-          await seedRecordCorpora(response.data?.items, signal);
+          seedRecordCorpora(response.data?.items, signal);
           searchPhases.record(response.serverTiming);
         }
       } else if (path === "/v0/search/profiles" && req.method === "GET") {
@@ -2401,11 +2354,12 @@ async function handle(req, res) {
         );
         const receipt = path.match(/^\/v0\/ingestion-receipts\/([\w-]+)$/);
         if (record) {
+          const client = abortOnDisconnect(req, res).signal;
           response = record[2]
-            ? await authorizeRecordCorpus(record[1])
-            : await authorizeRecord(record[1]);
+            ? await authorizeRecordCorpus(record[1], client)
+            : await authorizeRecord(record[1], client);
           if (record[2] && response.status === 200) {
-            const { scope } = response;
+            const scope = AbortSignal.any([client, response.scope]);
             scope.throwIfAborted();
             // Core rechecks record ACLs, version state and relation visibility.
             response = await upstream(path, "GET", undefined, 8000, scope);
@@ -2469,19 +2423,8 @@ async function handle(req, res) {
     await reply(res, 200, head, data.raw, data.encoded);
   } catch (error) {
     if (res.headersSent || res.destroyed) return void res.destroy();
-    const status = error.status || 503;
-    await send(res, status, {
-      code:
-        error.status && error.code
-          ? error.code
-          : status === 503
-            ? "demo_unavailable"
-            : "demo_request_failed",
-      message: error.status
-        ? error.message
-        : "Le moteur est momentanément indisponible. Réessayez.",
-      retryable: status === 503,
-    });
+    const { status, ...body } = serializeError(error);
+    await send(res, status, body);
   }
 }
 // SIGTERM (a deploy or a scale-down): stop taking new connections and new turns,
