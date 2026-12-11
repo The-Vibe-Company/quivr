@@ -12,90 +12,130 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
-// hydrateRound hydrates fetched candidates across all non-profile requests in
-// the round wave-by-wave, coalescing overlapping SegmentIDs into one batch
-// lookup per wave so Postgres and blob reads are never duplicated across legs.
+// A hydrationLeg tracks one non-profile request across refill waves. Canonical
+// hits are retained alongside the plugin candidates only for attachments.
+type hydrationLeg struct {
+	request     *plugins.CandidateRequest
+	fetched     *fetchedCandidates
+	next        int
+	wave        []content.Candidate
+	indices     []int // nil when this is the only active leg
+	out         []plugins.Candidate
+	attachments []content.Hydrated
+	records     map[string]bool
+}
+
+// advance sizes a refill using the fraction of previously visible results.
+// On the last wave all remaining candidates can participate.
+func (l *hydrationLeg) advance(batch int, inlineLeads bool) {
+	l.wave, l.indices = nil, nil
+	if l.fetched == nil {
+		return
+	}
+	unique := l.fetched.unique
+	if l.next >= len(unique) || len(l.out) >= l.request.K {
+		return
+	}
+	size := l.request.K - len(l.out)
+	if l.next > 0 {
+		if len(l.out) == 0 || batch == maxHydrationBatches {
+			size = len(unique)
+		} else {
+			size = max(size, (size*l.next+len(l.out)-1)/len(l.out))
+		}
+	}
+	l.wave = unique[l.next:min(len(unique), l.next+size)]
+	l.next += len(l.wave)
+	if inlineLeads && l.request.IncludeLead {
+		// fetchCandidates owns a distinct slice per leg.
+		for i := range l.wave {
+			l.wave[i].IncludeLead = true
+		}
+	}
+}
+
+// hydrationWave joins legs by canonical lookup identity. A lone leg already
+// contains distinct segments and needs neither a copy nor an index map.
+func hydrationWave(legs []hydrationLeg, batch int, inlineLeads bool) ([]content.Candidate, bool) {
+	var single []content.Candidate
+	total := 0
+	for i := range legs {
+		legs[i].advance(batch, inlineLeads)
+		if wave := legs[i].wave; len(wave) > 0 {
+			single = wave
+			total += len(wave)
+		}
+	}
+	if len(single) == total {
+		return single, false
+	}
+	combined := make([]content.Candidate, 0, total)
+	dedup := make(map[candidateKey]int, total)
+	for i := range legs {
+		l := &legs[i]
+		if len(l.wave) == 0 {
+			continue
+		}
+		l.indices = make([]int, len(l.wave))
+		for j, f := range l.wave {
+			key := candidateKeyOf(f)
+			idx, ok := dedup[key]
+			if !ok {
+				idx = len(combined)
+				dedup[key] = idx
+				combined = append(combined, f)
+			} else if f.IncludeLead {
+				combined[idx].IncludeLead = true
+			}
+			l.indices[j] = idx
+		}
+	}
+	return combined, len(combined) < total
+}
+
+func (l *hydrationLeg) accepts(f content.Candidate, h content.Hydrated, route *Route, evaluation bool) bool {
+	if l.fetched.modalityOmitted.Load() && len(l.fetched.requestedModalities) > 0 &&
+		!slices.Contains(l.fetched.requestedModalities, h.Segment.Derivation.InferredModality()) {
+		return false
+	}
+	// A vector hit on a served space must have embedding coverage.
+	if l.request.Primitive == plugins.PrimitiveNearVector && (route.Generation.Serves(l.request.Space) || evaluation) && h.EmbeddingID == "" {
+		return false
+	}
+	if l.records != nil {
+		if l.records[h.RecordID] {
+			return false
+		}
+		l.records[h.RecordID] = true
+	}
+	return true
+}
+
+// hydrateRound coalesces the wave across all active legs, retaining each
+// leg's score and attachment requests. Profile legs already have a result.
 func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugins.CandidateRequest, fetched []*fetchedCandidates, served [][]plugins.Candidate) error {
-	type legState struct {
-		next     int
-		out      []plugins.Candidate
-		hydrated []content.Hydrated
-		records  map[string]bool
-	}
-	routed := make(map[string]Route, len(sv.routes))
-	for _, r := range sv.routes {
-		routed[r.Generation.ID] = r
-	}
-	states := make([]*legState, len(requests))
-	active := false
+	withLeads := sv.api.Speaks(plugins.FeatureRichRetrievalCandidates)
+	withThumbnails := sv.s.ThumbnailBytes != nil && sv.api.Speaks(plugins.FeatureCandidateThumbnails)
+	legs := make([]hydrationLeg, len(requests))
 	for i, fc := range fetched {
 		if fc == nil {
 			continue
 		}
-		states[i] = &legState{out: []plugins.Candidate{}, hydrated: []content.Hydrated{}, records: map[string]bool{}}
-		if len(fc.unique) > 0 && requests[i].K > 0 {
-			active = true
+		c := &requests[i]
+		capacity := min(max(0, c.K), len(fc.unique))
+		l := &legs[i]
+		l.request, l.fetched = c, fc
+		l.out = make([]plugins.Candidate, 0, capacity)
+		if (withLeads && c.IncludeLead) || (withThumbnails && c.Thumbnails > 0) {
+			l.attachments = make([]content.Hydrated, 0, capacity)
+		}
+		if c.GroupBy == plugins.GroupByRecord {
+			l.records = make(map[string]bool, capacity)
 		}
 	}
-	if !active {
-		for i, st := range states {
-			if st != nil {
-				served[i] = st.out
-			}
-		}
-		return nil
-	}
-
-	type legWave struct {
-		candidates []content.Candidate
-		indices    []int
-	}
-
-	// Lead passages of opted-in legs resolve inside the wave's own hydration
-	// lookup when the repository inlines them.
-	inlineLeads := sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) && sv.s.Hydrator.HydratesLeads()
+	inlineLeads := withLeads && sv.s.Hydrator.HydratesLeads()
 	for batch := 1; ; batch++ {
-		waves := make([]legWave, len(requests))
-		var combined []content.Candidate
-		dedup := map[candidateKey]int{}
-		overlap := false
-		for i, st := range states {
-			if st == nil {
-				continue
-			}
-			unique := fetched[i].unique
-			c := requests[i]
-			if st.next >= len(unique) || len(st.out) >= c.K {
-				continue
-			}
-			size := c.K - len(st.out)
-			if st.next > 0 {
-				if len(st.out) == 0 || batch == maxHydrationBatches {
-					size = len(unique)
-				} else {
-					size = max(size, (size*st.next+len(st.out)-1)/len(st.out))
-				}
-			}
-			wave := unique[st.next:min(len(unique), st.next+size)]
-			st.next += len(wave)
-			idxs := make([]int, len(wave))
-			for j, f := range wave {
-				key := candidateKeyOf(f)
-				idx, ok := dedup[key]
-				if !ok {
-					idx = len(combined)
-					dedup[key] = idx
-					combined = append(combined, f)
-				} else {
-					overlap = true
-				}
-				if inlineLeads && c.IncludeLead {
-					combined[idx].IncludeLead = true
-				}
-				idxs[j] = idx
-			}
-			waves[i] = legWave{candidates: wave, indices: idxs}
-		}
+		combined, overlap := hydrationWave(legs, batch, inlineLeads)
 		if len(combined) == 0 {
 			break
 		}
@@ -105,38 +145,21 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 		if err != nil {
 			return err
 		}
-		// Each leg supplies its own score and optional attachments. Reuse
-		// the common candidate fields for overlapping hits in this wave.
+		// Overlapping results share projection work, never scores.
 		var projected map[int]plugins.Candidate
 		if overlap {
 			projected = make(map[int]plugins.Candidate)
 		}
-		for i, wave := range waves {
-			if len(wave.candidates) == 0 {
-				continue
-			}
-			st := states[i]
-			c := requests[i]
-			for j, f := range wave.candidates {
-				idx := wave.indices[j]
+		for i := range legs {
+			l := &legs[i]
+			for j, f := range l.wave {
+				idx := j
+				if l.indices != nil {
+					idx = l.indices[j]
+				}
 				h, ok := hydrated[idx]
-				if !ok {
+				if !ok || !l.accepts(f, h, sv.byGeneration[f.GenerationID], q.EvaluationPlugin != "") {
 					continue
-				}
-				if fetched[i].modalityOmitted.Load() && len(fetched[i].requestedModalities) > 0 &&
-					!slices.Contains(fetched[i].requestedModalities, h.Segment.Derivation.InferredModality()) {
-					continue
-				}
-				// A vector hit on the served space counts only with its embedding
-				// coverage, as in a semantic search.
-				if c.Primitive == plugins.PrimitiveNearVector && (routed[f.GenerationID].Generation.Serves(c.Space) || q.EvaluationPlugin != "") && h.EmbeddingID == "" {
-					continue
-				}
-				if c.GroupBy == plugins.GroupByRecord {
-					if st.records[h.RecordID] {
-						continue
-					}
-					st.records[h.RecordID] = true
 				}
 				candidate, ok := projected[idx]
 				if !ok {
@@ -146,41 +169,38 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 					}
 				}
 				candidate.Score = f.Score
-				st.out = append(st.out, candidate)
-				st.hydrated = append(st.hydrated, h)
+				l.out = append(l.out, candidate)
+				if l.attachments != nil {
+					l.attachments = append(l.attachments, h)
+				}
 				sv.chain.addVisibleCandidate(visibilityCandidate(h, q))
-				if len(st.out) == c.K {
+				if len(l.out) == l.request.K {
 					break
 				}
 			}
 		}
 	}
-	withLeads := sv.api.Speaks(plugins.FeatureRichRetrievalCandidates)
-	withThumbnails := sv.s.ThumbnailBytes != nil && sv.api.Speaks(plugins.FeatureCandidateThumbnails)
 	var leadOuts [][]plugins.Candidate
 	var leadHydrated [][]content.Hydrated
 	var thumbnailLegs []thumbnailLeg
-	for i, st := range states {
-		if st == nil || len(st.out) == 0 {
+	for i := range legs {
+		l := &legs[i]
+		if l.fetched == nil {
 			continue
 		}
-		if withLeads && requests[i].IncludeLead {
-			leadOuts = append(leadOuts, st.out)
-			leadHydrated = append(leadHydrated, st.hydrated)
+		served[i] = l.out
+		if len(l.attachments) == 0 {
+			continue
 		}
-		if withThumbnails && requests[i].Thumbnails > 0 {
-			thumbnailLegs = append(thumbnailLegs, thumbnailLeg{st.out, st.hydrated, requests[i].Thumbnails})
+		if withLeads && l.request.IncludeLead {
+			leadOuts = append(leadOuts, l.out)
+			leadHydrated = append(leadHydrated, l.attachments)
 		}
-	}
-	if err := sv.attachRoundExtras(ctx, q, leadOuts, leadHydrated, thumbnailLegs); err != nil {
-		return err
-	}
-	for i, st := range states {
-		if st != nil {
-			served[i] = st.out
+		if withThumbnails && l.request.Thumbnails > 0 {
+			thumbnailLegs = append(thumbnailLegs, thumbnailLeg{l.out, l.attachments, l.request.Thumbnails})
 		}
 	}
-	return nil
+	return sv.attachRoundExtras(ctx, q, leadOuts, leadHydrated, thumbnailLegs)
 }
 
 func (sv *server) attachRoundExtras(ctx context.Context, q Request, leadOuts [][]plugins.Candidate, leadHydrated [][]content.Hydrated, thumbnailLegs []thumbnailLeg) error {
@@ -241,36 +261,47 @@ func segmentationKeyOf(h content.Hydrated, f content.Candidate) segmentationKey 
 	return segmentationKey{h.VersionID, h.SegmentationID, h.GenerationID, f.EvaluationPlugin, f.EvaluationSpace}
 }
 
+// hydrationInputs omits lookups resolved by earlier rounds. Delegated
+// queries always recheck against current grants. For the common first lookup
+// there is no remapping, so both the positions and prior hits are nil.
+func (sv *server) hydrationInputs(found []content.Candidate, enforced, inlineLeads bool) (batch []content.Candidate, at []int, out map[int]content.Hydrated) {
+	if enforced {
+		return found, nil, nil
+	}
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	if len(sv.hydrated) == 0 && len(sv.absent) == 0 {
+		return found, nil, nil
+	}
+	out = make(map[int]content.Hydrated, len(found))
+	for i, f := range found {
+		key := candidateKeyOf(f)
+		if entry, cached := sv.hydrated[f.SegmentID]; cached && entry.key == key {
+			h := entry.Hydrated
+			if f.IncludeLead && inlineLeads && h.Lead == nil && h.Segment.Derivation.Ordinal > 0 {
+				h.Lead = sv.leads[segmentationKeyOf(h, f)]
+			}
+			if !f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0 {
+				out[i] = h
+				continue
+			}
+		}
+		if sv.absent[key] {
+			continue
+		}
+		batch, at = append(batch, f), append(at, i)
+	}
+
+	return batch, at, out
+}
+
 // hydrate reads candidates from canonical storage in one batch. Within the
 // same unrestricted profile invocation, repeated lookups reuse metadata and
 // an inline lead resolved for another passage of the same segmentation.
 func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[int]content.Hydrated, error) {
-	out := make(map[int]content.Hydrated, len(found))
 	_, enforced := visibility.Principals(ctx)
-	var batch []content.Candidate
-	var at []int
 	inlineLeads := sv.s.Hydrator.HydratesLeads()
-	sv.mu.Lock()
-	for i, f := range found {
-		if !enforced {
-			key := candidateKeyOf(f)
-			if entry, cached := sv.hydrated[f.SegmentID]; cached && entry.key == key {
-				h := entry.Hydrated
-				if f.IncludeLead && inlineLeads && h.Lead == nil && h.Segment.Derivation.Ordinal > 0 {
-					h.Lead = sv.leads[segmentationKeyOf(h, f)]
-				}
-				if !f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0 {
-					out[i] = h
-					continue
-				}
-			}
-			if sv.absent[key] {
-				continue
-			}
-		}
-		batch, at = append(batch, f), append(at, i)
-	}
-	sv.mu.Unlock()
+	batch, at, out := sv.hydrationInputs(found, enforced, inlineLeads)
 	if len(batch) == 0 {
 		return out, nil
 	}
@@ -292,13 +323,17 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	if err != nil {
 		return nil, unavailable(err)
 	}
+	// A full lookup already returns the right indexes. Retain its map instead
+	// of copying every canonical hit into a second map.
+	if at == nil {
+		out = hydrated
+	}
 	sv.mu.Lock()
 	defer sv.mu.Unlock()
 	for j, f := range batch {
 		h, ok := hydrated[j]
 		if enforced {
 			if ok {
-				out[at[j]] = h
 				sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h}
 			}
 			continue
@@ -328,7 +363,9 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 		if entry := sv.hydrated[h.Segment.ID]; entry.key == key && h.Lead == nil {
 			h.Lead = entry.Lead
 		}
-		out[at[j]] = h
+		if at != nil {
+			out[at[j]] = h
+		}
 		sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h, key: key}
 	}
 	return out, nil

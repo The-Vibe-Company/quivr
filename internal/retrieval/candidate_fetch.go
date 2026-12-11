@@ -354,14 +354,11 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 			return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.SegmentID, b.SegmentID))
 		})
 	}
-	routed := map[string]Route{}
-	for _, r := range sv.routes {
-		routed[r.Generation.ID] = r
-	}
 	// Keep the first object of each segment: the index returns the best first.
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(found))
+	fc.unique = make([]content.Candidate, 0, len(found))
 	for _, f := range found {
-		if _, ok := routed[f.GenerationID]; !ok || seen[f.SegmentID] {
+		if sv.byGeneration[f.GenerationID] == nil || seen[f.SegmentID] {
 			continue
 		}
 		seen[f.SegmentID] = true

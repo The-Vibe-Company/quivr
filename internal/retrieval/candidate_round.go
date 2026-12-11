@@ -16,13 +16,14 @@ const maxHydrationBatches = 3
 
 // server serves the candidate requests of one search.
 type server struct {
-	s      Service
-	api    plugins.API
-	scope  corpus.Scope
-	routes []Route
-	spaces []plugins.SearchSpace
-	plan   spacePlan
-	mu     sync.Mutex
+	s            Service
+	api          plugins.API
+	scope        corpus.Scope
+	routes       []Route
+	byGeneration map[string]*Route
+	spaces       []plugins.SearchSpace
+	plan         spacePlan
+	mu           sync.Mutex
 	// hydrated indexes hydrated segments for ranking replies and transcript checks.
 	hydrated map[string]hydratedCandidate
 	// The hydration caches are local to this profile invocation's fixed scope.

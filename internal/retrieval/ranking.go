@@ -226,7 +226,16 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 	})
 	// Narrow hydration to the requested scope as well as the caller's grants.
 	scope.Corpora = q.CorpusIDs
-	sv := server{s: s, api: api, scope: scope, routes: routes, spaces: spaces, plan: plan, hydrated: map[string]hydratedCandidate{}, vectors: map[string][]float32{}, timing: timing, chain: chain, frames: frames, requestedProfile: out.Profile, localProfile: q.Profile, canFallback: canFallback}
+	sv := server{
+		s: s, api: api, scope: scope, routes: routes, spaces: spaces, plan: plan,
+		byGeneration: make(map[string]*Route, len(routes)),
+		hydrated:     map[string]hydratedCandidate{}, vectors: map[string][]float32{},
+		timing: timing, chain: chain, frames: frames,
+		requestedProfile: out.Profile, localProfile: q.Profile, canFallback: canFallback,
+	}
+	for i := range routes {
+		sv.byGeneration[routes[i].Generation.ID] = &routes[i]
+	}
 	for {
 		callerDone := parentCtx != nil && parentCtx.Err() != nil
 		if sv.fallback != nil && !callerDone {
@@ -320,6 +329,7 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		}
 		if answer.Ranking != nil {
 			out.Degraded = chain.degradations()
+			out.Hits = slices.Grow(out.Hits, len(answer.Ranking.Hits))
 			for _, h := range answer.Ranking.Hits {
 				out.Hits = append(out.Hits, Hit{Hydrated: sv.hydrated[h.SegmentID].Hydrated, Explanation: h.Explanation, Score: h.Score})
 			}
