@@ -78,12 +78,12 @@ func BenchmarkVacuumReplay(b *testing.B) {
 			}
 		}
 		before := time.Now()
-		receipts, err := (postgres.SubmissionStore{Pool: pool}).AcceptFirstRevisions(write, scope, commands)
+		batch, err := (postgres.SubmissionStore{Pool: pool}).AcceptFirstRevisions(write, scope, commands)
 		if wave >= warmupWaves {
 			durations = append(durations, time.Since(before))
 		}
-		if err != nil || len(receipts) != pageSize {
-			b.Fatalf("accept wave %d: %d receipts, err=%v", wave, len(receipts), err)
+		if err != nil || len(batch.Receipts) != pageSize {
+			b.Fatalf("accept wave %d: %d receipts, err=%v", wave, len(batch.Receipts), err)
 		}
 		batches, err := store.ClaimIngestionBatches(write, 1)
 		if err != nil || len(batches) != 1 || len(batches[0].Receipts) != pageSize {
@@ -93,7 +93,7 @@ func BenchmarkVacuumReplay(b *testing.B) {
 			b.Fatal(err)
 		}
 		publications := make([]content.PublicationCommit, 0, pageSize)
-		for i, receipt := range receipts {
+		for i, receipt := range batch.Receipts {
 			w, resolved, err := store.Work(ctx, org, receipt.ID)
 			if err != nil || resolved {
 				b.Fatalf("work for %s: resolved=%v, err=%v", receipt.ID, resolved, err)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -376,23 +377,52 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 			conflict.Content.Text = "Different bytes under the same request key"
 			older := commands[2]
 			older.Key, older.Revision, older.Position = "late-request", "old", "8"
-			newRecord := commands[3]
-			newRecord.Key, newRecord.Source.RecordKey = "new-request", "new-record"
-			mixed := ingest.TrustedAcceptBatch(bulk, org, c.ID, []content.Command{replay, conflict, older, newRecord}, 4)
-			if mixed[0].Err != nil || mixed[0].Receipt.ID != accepted[0].Receipt.ID || mixed[0].Receipt.NewRevision ||
-				!errors.Is(mixed[1].Err, content.ErrConflict) || mixed[2].Err != nil || !mixed[2].Receipt.NewRevision ||
-				mixed[3].Err != nil || !mixed[3].Receipt.NewRevision {
-				t.Fatalf("mixed replay, conflict, correction and first revision: %+v", mixed)
+			// A correction between two runs of new Records must keep its
+			// place in the journal without forcing one commit per peer.
+			newRecord := func(key string) content.Command {
+				cmd := commands[3]
+				cmd.Key, cmd.Source.RecordKey = key, key
+				return cmd
+			}
+			window := []content.Command{
+				newRecord("b"), newRecord("a"), newRecord("c"), replay, conflict, older,
+				newRecord("e"), newRecord("d"), newRecord("f"),
+			}
+			probe.reset()
+			mixed := ingest.TrustedAcceptBatch(bulk, org, c.ID, window, 4)
+			work = probe.snapshot()
+			if len(mixed) != len(window) || mixed[3].Err != nil || mixed[3].Receipt.ID != accepted[0].Receipt.ID ||
+				mixed[3].Receipt.NewRevision || !errors.Is(mixed[4].Err, content.ErrConflict) {
+				t.Fatalf("mixed replay and conflict: %+v", mixed)
+			}
+			for _, i := range []int{0, 1, 2, 5, 6, 7, 8} {
+				if r := mixed[i]; r.Err != nil || !r.Receipt.NewRevision || r.Receipt.Source != window[i].Source || r.Receipt.ID == "" {
+					t.Fatalf("mixed command %d: %+v", i, r)
+				}
 			}
 			var desired string
 			var receipts, events int
+			var pending []string
 			err = pool.QueryRow(ctx, `SELECT desired_position,
  (SELECT count(*) FROM ingestion_receipts WHERE organization=$1),
- (SELECT count(*) FROM change_events WHERE organization=$1 AND event_type IN ('receipt.pending','record.accepted'))
- FROM records WHERE organization=$1 AND id=$2`, org, accepted[2].Receipt.RecordID).Scan(&desired, &receipts, &events)
-			if err != nil || desired != "10" || receipts != fresh+2 || events != 2*(fresh+2) {
-				t.Fatalf("mixed batch left position=%s, receipts=%d events=%d: %v", desired, receipts, events, err)
+ (SELECT count(*) FROM change_events WHERE organization=$1 AND event_type IN ('receipt.pending','record.accepted')),
+ ARRAY(SELECT rc.request_key FROM ingestion_receipts rc JOIN change_events e
+ ON (e.organization,e.resource_id,e.event_type)=(rc.organization,rc.id,'receipt.pending')
+ WHERE rc.organization=$1 AND rc.request_key NOT LIKE 'request-%' ORDER BY e.sequence)
+ FROM records WHERE organization=$1 AND id=$2`, org, accepted[2].Receipt.RecordID).Scan(&desired, &receipts, &events, &pending)
+			want := []string{"b", "a", "c", "late-request", "e", "d", "f"}
+			if err != nil || desired != "10" || receipts != fresh+len(want) || events != 2*(fresh+len(want)) || !slices.Equal(pending, want) {
+				t.Fatalf("mixed batch left position=%s, receipts=%d events=%d pending=%v, want %v: %v", desired, receipts, events, pending, want, err)
 			}
+			if work.Commits > 3 || work.Exchanges > 17 {
+				t.Fatalf("two fresh runs around existing identities took %+v, want at most 3 commits and 17 exchanges", work)
+			}
+			if parallel {
+				if _, err := snapshots.ReconcileParallelQueue(ctx, 100); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertCatalog(fresh + 6)
 
 			if !parallel {
 				cancelledCtx, cancel := context.WithCancel(bulk)

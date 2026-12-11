@@ -51,9 +51,6 @@ func (s Submitter) AcceptBatch(ctx context.Context, commands []Command) []Accept
 func (s Submitter) acceptBatchGroup(ctx context.Context, store firstRevisionStore, commands []Command, results []AcceptanceResult) {
 	prepared := make([]Command, 0, len(commands))
 	indices := make([]int, 0, len(commands))
-	keys := make(map[string]struct{}, len(commands))
-	sources := make(map[Source]struct{}, len(commands))
-	independent := true
 	for i, c := range commands {
 		if err := ctx.Err(); err != nil {
 			results[i].Err = err
@@ -67,38 +64,122 @@ func (s Submitter) acceptBatchGroup(ctx context.Context, store firstRevisionStor
 			results[i].Err = err
 			continue
 		}
-		_, sameKey := keys[c.Key]
-		_, sameSource := sources[c.Source]
-		independent = independent && !sameKey && !sameSource
-		keys[c.Key], sources[c.Source] = struct{}{}, struct{}{}
 		prepared = append(prepared, c)
 		indices = append(indices, i)
 	}
 
-	reveal := s.scope.Allows("content:read")
-	if independent && len(prepared) > 1 && ctx.Err() == nil {
-		work, cancel := context.WithTimeout(ctx, batchEntryTimeout)
-		receipts, err := store.AcceptFirstRevisions(work, s.scope, prepared)
-		cancel()
-		if err == nil && receipts != nil {
-			for i, index := range indices {
-				s.service.received(s.scope, prepared[i], receipts[i])
-				results[index].Receipt = submissionReceipt(receipts[i], reveal)
+	batch := preparedBatch{
+		service: &s.service, scope: s.scope, store: store,
+		commands: prepared, indices: indices, results: results,
+	}
+	batch.accept(ctx)
+}
+
+// A preparedBatch shares the ordered commit path between public requests and
+// connector acquisitions. Indices map validated commands back to their own
+// result slots, leaving validation errors untouched.
+type preparedBatch struct {
+	service  *Service
+	scope    corpus.Scope
+	store    firstRevisionStore
+	trusted  bool
+	commands []Command
+	indices  []int
+	results  []AcceptanceResult
+}
+
+// A repeat needs the result of its predecessor. Flush the pending run before
+// resolving it and keep later independent commands eligible for batching.
+func (b *preparedBatch) accept(ctx context.Context) {
+	if b.store == nil || len(b.commands) < 2 {
+		for i := range b.commands {
+			b.acceptOne(ctx, i)
+		}
+		return
+	}
+	keys := make(map[string]bool, len(b.commands))
+	sources := make(map[Source]bool, len(b.commands))
+	start := 0
+	for i, c := range b.commands {
+		if keys[c.Key] || sources[c.Source] {
+			b.acceptRun(ctx, start, i)
+			b.acceptOne(ctx, i)
+			start = i + 1
+		}
+		keys[c.Key], sources[c.Source] = true, true
+	}
+	b.acceptRun(ctx, start, len(b.commands))
+}
+
+func (b *preparedBatch) acceptRun(ctx context.Context, start, end int) {
+	done, candidates := b.tryBatch(ctx, start, end)
+	if done {
+		return
+	}
+	// A correction between two runs must stay between them in the journal.
+	// Retry each contiguous fresh run just once. A concurrent winner on the
+	// second attempt sends that run to ordinary per-command acceptance.
+	for i := start; i < end; {
+		next := i + 1
+		if len(candidates) == end-start && candidates[i-start] {
+			for next < end && candidates[next-start] {
+				next++
 			}
-			return
+			if done, _ := b.tryBatch(ctx, i, next); done {
+				i = next
+				continue
+			}
+		}
+		for ; i < next; i++ {
+			b.acceptOne(ctx, i)
 		}
 	}
+}
 
-	for i, index := range indices {
-		if err := ctx.Err(); err != nil {
-			results[index].Err = err
+func (b *preparedBatch) tryBatch(ctx context.Context, start, end int) (handled bool, candidates []bool) {
+	if end-start < 2 || ctx.Err() != nil {
+		return false, nil
+	}
+	if !b.trusted {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, batchEntryTimeout)
+		defer cancel()
+	}
+	attempt, err := b.store.AcceptFirstRevisions(ctx, b.scope, b.commands[start:end])
+	if err == nil && attempt.Receipts == nil {
+		return false, attempt.Candidates
+	}
+	// Public commands each get their own deadline after a batch error.
+	// Connector acquisitions surface the error for the affected group.
+	if err != nil && !b.trusted {
+		return false, nil
+	}
+	reveal := b.trusted || b.scope.Allows("content:read")
+	for i, index := range b.indices[start:end] {
+		if err != nil {
+			b.results[index].Err = err
 			continue
 		}
-		work, cancel := context.WithTimeout(ctx, batchEntryTimeout)
-		receipt, err := s.service.acceptPrepared(work, s.scope, prepared[i])
-		cancel()
-		results[index] = AcceptanceResult{Receipt: submissionReceipt(receipt, reveal), Err: err}
+		r := attempt.Receipts[i]
+		b.service.received(b.scope, b.commands[start+i], r)
+		b.results[index].Receipt = submissionReceipt(r, reveal)
 	}
+	return true, nil
+}
+
+func (b *preparedBatch) acceptOne(ctx context.Context, i int) {
+	result := &b.results[b.indices[i]]
+	if err := ctx.Err(); err != nil {
+		result.Err = err
+		return
+	}
+	if !b.trusted {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, batchEntryTimeout)
+		defer cancel()
+	}
+	r, err := b.service.acceptPrepared(ctx, b.scope, b.commands[i])
+	result.Receipt, result.Err = submissionReceipt(r, b.trusted || b.scope.Allows("content:read")), err
 }
 
 func submissionReceipt(receipt Receipt, reveal bool) Receipt {

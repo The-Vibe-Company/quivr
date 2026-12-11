@@ -48,29 +48,30 @@ func makeFirstRevision(org string, c content.Command, canonical []byte, requestD
 }
 
 // AcceptFirstRevisions tries one transaction for independent first revisions.
-// A nil result requests the normal acceptance path for an existing identity,
-// replay or race. No speculative writes survive that fallback.
-func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []content.Command) ([]content.Receipt, error) {
+// On a clean miss the speculative transaction is rolled back. Only the entries
+// which got as far as a receipt are candidates for a smaller batch.
+func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []content.Command) (content.FirstRevisionBatch, error) {
 	if len(commands) < 2 || len(commands) > content.MaxTrustedAcceptBatch {
-		return nil, nil
+		return content.FirstRevisionBatch{}, nil
 	}
 	if _, enforced := visibility.Principals(ctx); enforced || database(ctx, s.Pool) != s.Pool {
-		return nil, nil
+		return content.FirstRevisionBatch{}, nil
 	}
 	org := scope.Organization
 	revisions := make([]firstRevision, 0, len(commands))
 	receipts := make([]content.Receipt, 0, len(commands))
-	records, keys := make(map[string]bool, len(commands)), make(map[string]bool, len(commands))
-	for _, c := range commands {
+	records := make(map[string]bool, len(commands))
+	receiptIndex := make(map[string]int, len(commands))
+	for i, c := range commands {
 		recordID := content.StableID("record", org, c.Source.CorpusID, c.Source.Namespace, c.Source.RecordKey)
-		if !scope.Contains(c.Source.CorpusID) || records[recordID] || keys[c.Key] {
-			return nil, nil
-		}
-		records[recordID], keys[c.Key] = true, true
 		receiptID := content.StableID("receipt", org, "ingestion", c.Key)
+		if _, repeated := receiptIndex[receiptID]; repeated || records[recordID] || !scope.Contains(c.Source.CorpusID) {
+			return content.FirstRevisionBatch{}, nil
+		}
+		records[recordID], receiptIndex[receiptID] = true, i
 		canonical, err := json.Marshal(c)
 		if err != nil {
-			return nil, err
+			return content.FirstRevisionBatch{}, err
 		}
 		digest := content.Digest(c)
 		slot := "digest:" + digest
@@ -81,13 +82,14 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 		receipts = append(receipts, pendingReceipt(receiptID, recordID, c.Source, true))
 	}
 	var created bool
+	var inserted []string
 	err := retryJournalWriteWithLimit(ctx, "AcceptFirstRevisions", acceptJournalRetryMaxAttempts, func(ctx context.Context) error {
 		tx, err := s.Pool.Begin(ctx)
 		if err != nil {
 			return err
 		}
 		defer rollbackTx(ctx, tx)
-		created, err = acceptFirstRevisions(ctx, tx, org, revisions)
+		created, inserted, err = acceptFirstRevisions(ctx, tx, org, revisions)
 		if err != nil || !created {
 			return err
 		}
@@ -96,16 +98,30 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 		}
 		return tx.Commit(ctx)
 	})
-	if err != nil || !created {
-		return nil, err
+	if err != nil {
+		return content.FirstRevisionBatch{}, err
 	}
-	return receipts, nil
+	if created {
+		return content.FirstRevisionBatch{Receipts: receipts}, nil
+	}
+	var candidates []bool
+	if len(inserted) > 0 {
+		candidates = make([]bool, len(revisions))
+		for _, id := range inserted {
+			if i, ok := receiptIndex[id]; ok {
+				candidates[i] = true
+			}
+		}
+	}
+	return content.FirstRevisionBatch{Candidates: candidates}, nil
 }
 
 // acceptFirstRevisions writes reservations, receipts, dispatch intents, journal
 // facts and queue observations together. The journal fence follows canonical
 // writes. The caller must roll back when any entry failed to create a receipt.
-func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions []firstRevision) (bool, error) {
+// Only a partial write returns the IDs, avoiding a second lookup to partition
+// the group without transferring the IDs on the ordinary success path.
+func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions []firstRevision) (bool, []string, error) {
 	traceContext := telemetry.Encode(ctx)
 	batch := &pgx.Batch{}
 	batch.Queue(`WITH mode AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($2))
@@ -158,7 +174,8 @@ func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions 
 ), bulk_outbox AS (
  INSERT INTO bulk_ingestion_outbox(organization,receipt_id,trace_context,work_queue)
  SELECT $1,id,$4,$3 FROM receipt WHERE $3='bulk' RETURNING receipt_id
-) SELECT count(*) FROM receipt`, org, revisions, workqueue.Class(ctx), traceContext)
+) SELECT count(*), CASE WHEN count(*) < $5 THEN ARRAY(SELECT id FROM receipt) END
+ FROM receipt`, org, revisions, workqueue.Class(ctx), traceContext, len(revisions))
 	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
 	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
 	batch.Queue(`WITH inputs AS MATERIALIZED (
@@ -177,14 +194,15 @@ func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions 
 	defer results.Close()
 	for range cteIndex {
 		if _, err := results.Exec(); err != nil {
-			return false, err
+			return false, nil, err
 		}
 	}
 	var created int
-	if err := results.QueryRow().Scan(&created); err != nil {
-		return false, err
+	var inserted []string
+	if err := results.QueryRow().Scan(&created, &inserted); err != nil {
+		return false, nil, err
 	}
-	return created == len(revisions), results.Close()
+	return created == len(revisions), inserted, results.Close()
 }
 
 func queueFirstRevisionClaims(batch *pgx.Batch, org, family string, keys []string) {
