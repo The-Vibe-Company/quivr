@@ -87,6 +87,9 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 	if _, enforced := visibility.Principals(ctx); enforced {
 		return g, spaces, 0, nil
 	}
+	// Do not write a global count into a description a delegated reader
+	// may later receive from the same registry.
+	spaces = slices.Clone(spaces)
 	key := snapshotKey(org, corpusID, g)
 	now := time.Now()
 	deadline := now.Add(coldCoverageWait)
@@ -124,20 +127,21 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 
 func (c *SpaceSnapshots) vectorSpacesBatch(ctx context.Context, org string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, map[string]int64, error) {
 	batcher := c.registry.(VectorSpaceBatchDescriber)
-	gens, spacesByCorpus, err := batcher.DescribeVectorSpacesBatch(ctx, org, corpusIDs)
+	gens, descriptions, err := batcher.DescribeVectorSpacesBatch(ctx, org, corpusIDs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	totals := make(map[string]int64, len(corpusIDs))
 	if _, enforced := visibility.Principals(ctx); enforced {
-		return gens, spacesByCorpus, totals, nil
+		return gens, descriptions, totals, nil
 	}
 	// Validate the full result and prepare the per-request copies outside
-	// the refresh lock. Registry descriptions may share backing arrays.
+	// the refresh lock. Descriptions may share both maps and backing arrays.
 	keys := make([]string, len(corpusIDs))
+	spacesByCorpus := make(map[string][]content.SpaceCoverage, len(corpusIDs))
 	for i, id := range corpusIDs {
 		g, okG := gens[id]
-		spaces, okS := spacesByCorpus[id]
+		spaces, okS := descriptions[id]
 		if !okG || !okS {
 			return nil, nil, nil, fmt.Errorf("vector space batch missing corpus %q", id)
 		}

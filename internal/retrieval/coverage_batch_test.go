@@ -53,7 +53,7 @@ func (r *batchCountingRegistry) DescribeVectorSpaces(_ context.Context, _, corpu
 	if r.err != nil {
 		return content.Generation{}, nil, r.err
 	}
-	return r.gens[corpusID], slices.Clone(r.spaces[corpusID]), nil
+	return r.gens[corpusID], r.spaces[corpusID], nil
 }
 
 func (r *batchCountingRegistry) DescribeVectorSpacesBatch(_ context.Context, _ string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, error) {
@@ -66,6 +66,11 @@ func (r *batchCountingRegistry) DescribeVectorSpacesBatch(_ context.Context, _ s
 	}
 	if r.err != nil {
 		return nil, nil, r.err
+	}
+	// A registry may reuse immutable descriptions across callers, including
+	// requests carrying delegated visibility.
+	if r.missingCorpus == "" && len(corpusIDs) == len(r.gens) {
+		return r.gens, r.spaces, nil
 	}
 	gens := make(map[string]content.Generation, len(corpusIDs))
 	spaces := make(map[string][]content.SpaceCoverage, len(corpusIDs))
@@ -263,6 +268,13 @@ func TestResolveCoverageBatchThroughSpaceSnapshotsOverlaysCachedSnapshots(t *tes
 	}
 	if coveredDel[0].total != 0 || !coveredDel[0].spaces[0].CoverageUnknown {
 		t.Fatalf("delegated search leaked non-delegated snapshot counts: %+v", coveredDel[0])
+	}
+	// The status endpoint uses the same descriptions one Corpus at a time.
+	if _, _, _, err := snapshots.StatusVectorSpaces(ctx, "org", "c0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, spaces, _, err := snapshots.StatusVectorSpaces(delegated, "org", "c0"); err != nil || !spaces[0].CoverageUnknown {
+		t.Fatalf("status leaked non-delegated counts: %v, %v", spaces, err)
 	}
 }
 
