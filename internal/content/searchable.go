@@ -359,8 +359,11 @@ func (g Generation) VectorSpaces() []string {
 
 // Carries reports whether the generation's objects carry vectors of a space.
 func (g Generation) Carries(space string) bool {
-	for _, id := range g.VectorSpaces() {
-		if id == space {
+	if !g.SpacesProjected || len(g.Spaces) == 0 {
+		return g.SpaceID == space
+	}
+	for i := range g.Spaces {
+		if g.Spaces[i].ID == space {
 			return true
 		}
 	}

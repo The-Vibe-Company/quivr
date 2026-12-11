@@ -14,11 +14,54 @@ import (
 // background snapshot may predate ingestion and cannot disable a current route.
 type spacePlan struct {
 	spaces       []plugins.SearchSpace
-	bySpace      map[string][]Route
-	carried      map[string][]Route
+	bySpace      map[string]routeIndexes
+	carried      map[string]routeIndexes
 	fallback     []Route
 	empty        bool
 	emptyCorpora map[string]bool
+}
+
+// A generation can carry several spaces. Store its position in the
+// authorized routes once per space, without copying the whole generation.
+// Contiguous selections borrow the immutable routes of this search.
+type routeIndexes []int
+
+func (indexes routeIndexes) selectFrom(routes []Route) []Route {
+	if len(indexes) == 0 {
+		return nil
+	}
+	first := indexes[0]
+	for i, index := range indexes {
+		if index != first+i {
+			selected := make([]Route, len(indexes))
+			for j, at := range indexes {
+				selected[j] = routes[at]
+			}
+			return selected
+		}
+	}
+	end := first + len(indexes)
+	return routes[first:end:end]
+}
+
+// A ranker may select an offered evaluation space of a serving owner.
+// A globally served space uses only each corpus's served routes.
+func (sv *server) routesForSpace(space string, withFallback bool) ([]Route, []Route) {
+	indexes := sv.plan.bySpace[space]
+	if slices.ContainsFunc(sv.spaces, func(sp plugins.SearchSpace) bool {
+		return sp.ID == space && sp.Role == content.SpaceEvaluation
+	}) {
+		indexes = sv.plan.carried[space]
+	}
+	var fallback []Route
+	if withFallback {
+		for i, route := range sv.routes {
+			if !sv.plan.emptyCorpora[route.CorpusID] && !slices.Contains(indexes, i) {
+				fallback = append(fallback, route)
+			}
+		}
+	}
+	return indexes.selectFrom(sv.routes), fallback
 }
 
 type routeCoverage struct {
@@ -44,83 +87,106 @@ func (s Service) resolveCoverage(ctx context.Context, org string, routes []Route
 	return covered, nil
 }
 
+// A space's role for this request can differ from the registry's role.
+// Keep it alongside a reference to the shared, immutable coverage snapshot.
+type offeredSpace struct {
+	*content.SpaceCoverage
+	role string
+}
+
 func searchSpaces(routes []Route, covered []routeCoverage, hybrid bool) spacePlan {
-	plan := spacePlan{spaces: []plugins.SearchSpace{}, bySpace: map[string][]Route{}, carried: map[string][]Route{}, empty: len(covered) > 0, emptyCorpora: map[string]bool{}}
-	var out []plugins.SearchSpace
+	plan := spacePlan{spaces: []plugins.SearchSpace{}, empty: len(covered) > 0}
+	// Only hybrid candidate requests need separate routes per vector space.
+	if hybrid {
+		plan.bySpace = map[string]routeIndexes{}
+		plan.carried = map[string]routeIndexes{}
+	}
+	byID := map[string]offeredSpace{}
 	for i, coverage := range covered {
-		r := routes[i]
-		existing := len(out)
-		spaces, total := coverage.spaces, coverage.total
-		byID := map[string]content.SpaceCoverage{}
-		corpusEmpty := len(spaces) > 0 && spaces[0].CorpusEmpty
-		plan.emptyCorpora[r.CorpusID] = corpusEmpty
-		plan.empty = plan.empty && corpusEmpty
-		served := false
-		for _, c := range spaces {
-			if r.Generation.Carries(c.ID) {
-				noProjection := c.ServingSegments != nil && *c.ServingSegments == 0
-				noVectors := !c.CoverageUnknown && c.CoverageAgeMS == nil && c.TotalSegments != nil && c.Segments == 0
-				if noProjection || noVectors {
-					c.GenerationRole = content.SpaceEvaluation
-				} else {
-					plan.carried[c.ID] = append(plan.carried[c.ID], r)
-					if c.GenerationRole == content.SpaceServed {
-						plan.bySpace[c.ID] = append(plan.bySpace[c.ID], r)
-						served = true
-					}
-				}
-				byID[c.ID] = c
-			}
-		}
-		if !served && !corpusEmpty {
-			plan.fallback = append(plan.fallback, r)
-		}
-		if i == 0 || hybrid {
-			for _, listed := range spaces {
-				c, ok := byID[listed.ID]
-				if !ok || slices.ContainsFunc(out, func(sp plugins.SearchSpace) bool { return sp.ID == c.ID }) {
-					continue
-				}
-				owner := plugins.SpaceOwner{Kind: "engine"}
-				if c.OwnerPluginID != "" {
-					owner = plugins.SpaceOwner{Kind: "plugin", PluginID: c.OwnerPluginID, PluginVersion: c.OwnerPluginVersion}
-				}
-				out = append(out, plugins.SearchSpace{ID: c.ID, Owner: owner, Model: c.Model, Dimensions: c.VectorSpace.Dimensions, Metric: c.Metric,
-					Indexes: nonNil(c.Indexes), QueryModalities: nonNil(c.QueryModalities), Role: c.GenerationRole, Coverage: plugins.SpaceCoverage{Segments: c.Segments, Total: ownerTotal(c, total), Unknown: c.CoverageUnknown, AgeMS: c.CoverageAgeMS}})
-			}
-			if i == 0 {
-				continue
-			}
-		}
-		// Explicit semantic/evaluation selections still require a common space.
-		if !hybrid {
-			out = slices.DeleteFunc(out, func(sp plugins.SearchSpace) bool {
+		clear(byID)
+		plan.collect(i, routes[i], coverage.spaces, byID)
+		if i > 0 && !hybrid {
+			// Explicit semantic and evaluation searches require a common space.
+			plan.spaces = slices.DeleteFunc(plan.spaces, func(sp plugins.SearchSpace) bool {
 				_, ok := byID[sp.ID]
 				return !ok
 			})
 		}
-		for j := range out {
-			if hybrid && j >= existing {
-				continue // A newly offered space already includes this Corpus.
+		// Merge existing offers before adding new ones, so each corpus
+		// contributes to a space's coverage exactly once.
+		for j := range plan.spaces {
+			if current, ok := byID[plan.spaces[j].ID]; ok {
+				current.merge(&plan.spaces[j], coverage.total)
 			}
-			if c, ok := byID[out[j].ID]; ok {
-				if c.GenerationRole == content.SpaceServed {
-					out[j].Role = content.SpaceServed
-				}
-				out[j].Coverage.Segments += c.Segments
-				out[j].Coverage.Total += ownerTotal(c, total)
-				out[j].Coverage.Unknown = out[j].Coverage.Unknown || c.CoverageUnknown
-				if c.CoverageAgeMS != nil && (out[j].Coverage.AgeMS == nil || *c.CoverageAgeMS > *out[j].Coverage.AgeMS) {
-					out[j].Coverage.AgeMS = c.CoverageAgeMS
+		}
+		if i == 0 || hybrid {
+			for j := range coverage.spaces {
+				current, ok := byID[coverage.spaces[j].ID]
+				if ok && !slices.ContainsFunc(plan.spaces, func(sp plugins.SearchSpace) bool { return sp.ID == current.ID }) {
+					plan.spaces = append(plan.spaces, current.describe(coverage.total))
 				}
 			}
 		}
 	}
-	if out == nil {
-		out = []plugins.SearchSpace{}
-	}
-	plan.spaces = out
 	return plan
+}
+
+func (plan *spacePlan) collect(index int, route Route, spaces []content.SpaceCoverage, byID map[string]offeredSpace) {
+	empty := len(spaces) > 0 && spaces[0].CorpusEmpty
+	plan.empty = plan.empty && empty
+	if empty && plan.bySpace != nil {
+		if plan.emptyCorpora == nil {
+			plan.emptyCorpora = make(map[string]bool)
+		}
+		plan.emptyCorpora[route.CorpusID] = true
+	}
+	served := false
+	for i := range spaces {
+		c := &spaces[i]
+		if !route.Generation.Carries(c.ID) {
+			continue
+		}
+		role := c.GenerationRole
+		noProjection := c.ServingSegments != nil && *c.ServingSegments == 0
+		noVectors := !c.CoverageUnknown && c.CoverageAgeMS == nil && c.TotalSegments != nil && c.Segments == 0
+		if noProjection || noVectors {
+			role = content.SpaceEvaluation
+		} else if plan.bySpace != nil {
+			plan.carried[c.ID] = append(plan.carried[c.ID], index)
+			if role == content.SpaceServed {
+				plan.bySpace[c.ID] = append(plan.bySpace[c.ID], index)
+			}
+		}
+		served = served || role == content.SpaceServed
+		byID[c.ID] = offeredSpace{SpaceCoverage: c, role: role}
+	}
+	if !served && !empty {
+		plan.fallback = append(plan.fallback, route)
+	}
+}
+
+func (c offeredSpace) describe(total int64) plugins.SearchSpace {
+	owner := plugins.SpaceOwner{Kind: "engine"}
+	if c.OwnerPluginID != "" {
+		owner = plugins.SpaceOwner{Kind: "plugin", PluginID: c.OwnerPluginID, PluginVersion: c.OwnerPluginVersion}
+	}
+	return plugins.SearchSpace{
+		ID: c.ID, Owner: owner, Model: c.Model, Dimensions: c.VectorSpace.Dimensions, Metric: c.Metric,
+		Indexes: nonNil(c.Indexes), QueryModalities: nonNil(c.QueryModalities), Role: c.role,
+		Coverage: plugins.SpaceCoverage{Segments: c.Segments, Total: ownerTotal(*c.SpaceCoverage, total), Unknown: c.CoverageUnknown, AgeMS: c.CoverageAgeMS},
+	}
+}
+
+func (c offeredSpace) merge(dst *plugins.SearchSpace, total int64) {
+	if c.role == content.SpaceServed {
+		dst.Role = content.SpaceServed
+	}
+	dst.Coverage.Segments += c.Segments
+	dst.Coverage.Total += ownerTotal(*c.SpaceCoverage, total)
+	dst.Coverage.Unknown = dst.Coverage.Unknown || c.CoverageUnknown
+	if c.CoverageAgeMS != nil && (dst.Coverage.AgeMS == nil || *c.CoverageAgeMS > *dst.Coverage.AgeMS) {
+		dst.Coverage.AgeMS = c.CoverageAgeMS
+	}
 }
 
 // rankerSpaces offers the permitted spaces for this profile. A hybrid

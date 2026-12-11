@@ -195,20 +195,7 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 	routes := sv.routes
 	var fallback []Route
 	if q.Mode == "hybrid" && q.EvaluationPlugin == "" && pq.Mode != "lexical" && sv.s.Registry != nil {
-		routes = sv.plan.bySpace[c.Space]
-		// A ranker may explicitly select an offered evaluation space of a
-		// serving owner. A globally served space uses only each Corpus's
-		// served routes, never another Corpus's evaluation vectors.
-		if slices.ContainsFunc(sv.spaces, func(sp plugins.SearchSpace) bool { return sp.ID == c.Space && sp.Role == content.SpaceEvaluation }) {
-			routes = sv.plan.carried[c.Space]
-		}
-		if pq.Mode == "hybrid" {
-			for _, route := range sv.routes {
-				if !sv.plan.emptyCorpora[route.CorpusID] && !slices.ContainsFunc(routes, func(vectorRoute Route) bool { return vectorRoute.CorpusID == route.CorpusID }) {
-					fallback = append(fallback, route)
-				}
-			}
-		}
+		routes, fallback = sv.routesForSpace(c.Space, pq.Mode == "hybrid")
 	}
 	pq.K = fetchFor(c.K, routes, pq.Field)
 	if c.Filter != nil && len(c.Filter.SourceNamespaces) > 0 {
