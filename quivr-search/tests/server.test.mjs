@@ -1397,6 +1397,13 @@ test("answers are compressed, revalidated with an ETag and say what they waited 
   assert.equal(asset.headers["cache-control"], "public,max-age=31536000,immutable");
   assert.deepEqual(decode(asset), readFileSync(new URL("../dist" + script, import.meta.url)));
   assert.ok(asset.body.length < decode(asset).length / 3);
+  // The build compressed it once (vite.config.ts): every demo start sends those
+  // bytes instead of spending seconds of CPU compressing the bundle again.
+  assert.deepEqual(asset.body, readFileSync(new URL("../dist" + script + ".br", import.meta.url)));
+  const gzipped = await raw(base + script, { "Accept-Encoding": "gzip" });
+  assert.deepEqual(gzipped.body, readFileSync(new URL("../dist" + script + ".gz", import.meta.url)));
+  // Those forms answer through Accept-Encoding only, never as files of their own.
+  assert.equal((await raw(base + script + ".br")).status, 404);
 });
 
 test("the demo's numbers count every article of the corpus, beyond the feed's latest 300", async (t) => {
