@@ -18,6 +18,7 @@ import {
 } from "../../lib/agent";
 import type { Corpus } from "../../lib/corpora";
 import { AgentComposer } from "./AgentComposer";
+import { useFollowBottom } from "./followBottom";
 import { AgentTurn } from "./AgentTurn";
 import { SourceDrawer } from "./SourceDrawer";
 import { loadMarkdown } from "./loadMarkdown";
@@ -126,10 +127,6 @@ export function AgentView({
   });
   const busy = status === "submitted" || status === "streaming";
 
-  const retry = useCallback(() => {
-    if (!unsupportedScope(latest.current.scope)) void regenerate();
-  }, [regenerate]);
-
   // The answer renderer loads while the first question is typed.
   const typing = !!input;
   useEffect(() => {
@@ -140,34 +137,29 @@ export function AgentView({
     setModel(next);
     saveModel(next);
   }, []);
+  // New content follows the reader down unless they scrolled up to read.
+  const [thread, setThread] = useState<HTMLDivElement | null>(null);
+  const follow = useFollowBottom(thread);
+  const retry = useCallback(() => {
+    if (unsupportedScope(latest.current.scope)) return;
+    follow();
+    void regenerate();
+  }, [regenerate, follow]);
   const send = useCallback(
     (text: string) => {
       const prompt = text.trim();
       // A scope the agent cannot search is never sent, nor quietly widened.
       if (!prompt || busy || !model || unsupportedScope(latest.current.scope)) return;
       clearError();
+      follow();
       void sendMessage({ text: prompt });
       setInput("");
     },
-    [busy, model, sendMessage, clearError],
+    [busy, model, sendMessage, clearError, follow],
   );
   const inspect = useCallback((citation: CitationData) => setInspected(citation), []);
   // The drawer and the player give the focus back to what opened them.
   const closeInspector = useCallback(() => setInspected(null), []);
-
-  // New content follows the reader down unless they scrolled up to read.
-  const end = useRef<HTMLDivElement>(null);
-  const pinned = useRef(true);
-  useEffect(() => {
-    const onScroll = () => {
-      pinned.current = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 160;
-    };
-    window.addEventListener("scroll", onScroll, { passive: true });
-    return () => window.removeEventListener("scroll", onScroll);
-  }, []);
-  useEffect(() => {
-    if (pinned.current && messages.length) end.current?.scrollIntoView({ block: "end" });
-  }, [messages]);
 
   const names = useMemo(() => new Map(corpora.map((c) => [c.corpus_id, c.name])), [corpora]);
   const corpusName = useCallback((id: string) => names.get(id) || id, [names]);
@@ -227,7 +219,7 @@ export function AgentView({
           </ul>
         </section>
       ) : (
-        <div className="agent-thread">
+        <div className="agent-thread" ref={setThread}>
           <ol className="agent-turns" aria-label="Conversation">
             {messages.map((message, i) => (
               <AgentTurn
@@ -260,7 +252,6 @@ export function AgentView({
               </button>
             </div>
           )}
-          <div ref={end} />
           <div className="agent-dock">{composer}</div>
         </div>
       )}

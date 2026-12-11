@@ -1,4 +1,4 @@
-import { test, expect, type Page, type Request } from "@playwright/test";
+import { test, expect, type Locator, type Page, type Request } from "@playwright/test";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { fakeEngine, type Engine } from "./fake-engine";
@@ -264,6 +264,82 @@ test("streams the research live and stops it on request", async ({ page }) => {
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+// Long answers, so that a thread of three turns overflows any screen.
+const LONG_ANSWER = [ANSWER, ...Array.from({ length: 24 }, (_, i) => `Paragraphe ${i + 1} : les vergers de la vallée font le compte.`)].join("\n\n");
+// The reader sees `target` itself: in the window and not under the composer.
+async function expectUncovered(target: Locator, timeout?: number) {
+  await expect(target).toBeInViewport({ timeout });
+  expect(await target.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + Math.min(box.height / 2, 12));
+    return !!hit && el.contains(hit);
+  })).toBe(true);
+}
+// Scrolls with the wheel, as a reader does, until `target` is in view.
+async function wheelTo(page: Page, target: Locator, dy: number) {
+  const size = page.viewportSize()!;
+  await page.mouse.move(size.width / 2, size.height / 3);
+  await expect(async () => {
+    await page.mouse.wheel(0, dy);
+    await expectUncovered(target, 100);
+  }).toPass({ intervals: [0], timeout: 5000 });
+}
+for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`scrolls the whole thread by hand, and keeps the reader's place while an answer streams (${size.width} px)`, async ({ page }) => {
+    await page.setViewportSize(size);
+    let res: http.ServerResponse | undefined;
+    const server = http.createServer((req, response) => {
+      if (req.method === "OPTIONS") return response.writeHead(204, SSE_HEADERS).end();
+      response.writeHead(200, SSE_HEADERS);
+      res = response;
+    });
+    const opened = new Promise<void>((resolve) => server.on("request", (req) => req.method === "POST" && resolve()));
+    server.listen(0, "127.0.0.1");
+    await new Promise((resolve) => server.once("listening", resolve));
+    try {
+      await serve(page, SERVED, LONG_ANSWER);
+      await page.goto("/?view=agent");
+      await ask(page, "Première question");
+      await ask(page, "Deuxième question");
+      const composer = page.locator(".agent-composer");
+      const lastSources = answer(page).getByRole("region", { name: "Sources citées" });
+      // A new answer is followed down to its sources, above the composer.
+      await expectUncovered(lastSources.getByRole("button", { name: /^Source 2 :/ }));
+      await expectUncovered(prompt(page));
+
+      const first = turns(page).first();
+      await wheelTo(page, first.getByText("Première question"), -400);
+      await wheelTo(page, turns(page).nth(1).getByRole("region", { name: "Sources citées" }).getByRole("button", { name: /^Source 1 :/ }), 200);
+
+      // The reader scrolls up while the next answer streams: it stays put.
+      const live = `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream`;
+      await page.route("**/demo/agent/stream", (route) => route.continue({ url: live }));
+      await prompt(page).fill("Troisième question");
+      await prompt(page).press("Enter");
+      await opened;
+      res!.write(sse([...OPENING(MODELS[0]), { type: "text-start", id: "t1" }]).replace("data: [DONE]\n\n", ""));
+      await expectUncovered(answer(page).getByRole("button", { name: "Recherche multi-requêtes…" }));
+      await wheelTo(page, first.getByText("Première question"), -400);
+      for (let i = 1; i <= 12; i++) {
+        res!.write(sse([{ type: "text-delta", id: "t1", delta: `\n\nSuite ${i} de la réponse en cours.` }]).replace("data: [DONE]\n\n", ""));
+        await expect(answer(page).getByText(`Suite ${i} de la réponse en cours.`)).toBeAttached();
+      }
+      await expectUncovered(first.getByText("Première question"));
+      res!.end(sse(CLOSING.slice(-2)));
+      await expect(page.getByRole("button", { name: "Envoyer la question" })).toBeVisible();
+      await expectUncovered(first.getByText("Première question"));
+
+      // ...and comes back down to the end and the composer.
+      await wheelTo(page, answer(page).getByText("Suite 12 de la réponse en cours."), 400);
+      await wheelTo(page, prompt(page), 400);
+      await expect(composer).toBeInViewport({ ratio: 1 });
+    } finally {
+      res?.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+}
 
 test("opens a cited passage in place, marked, and gives the focus back", async ({ page }) => {
   await serve(page);
