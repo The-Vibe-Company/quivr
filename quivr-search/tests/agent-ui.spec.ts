@@ -878,8 +878,11 @@ test("keeps the corpus chooser, model and send readable at 390 px with long corp
   await dock.getByRole("button", { name: /^Corpus :/ }).click();
   const menu = page.getByRole("menu", { name: "Corpus" });
   await expect(menu.getByRole("menuitemradio")).toHaveText(["Tous les corpus", ...long.map((c) => c.name)]);
+  // Measured together once the menu's opening animation has ended: the page may move while it opens.
+  await menu.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
   const open = await box(menu);
-  expect(open.y + open.height).toBeLessThanOrEqual(picked.y);
+  const anchor = await box(dock.getByRole("button", { name: /^Corpus :/ }));
+  expect(open.y + open.height).toBeLessThanOrEqual(anchor.y);
   expect(open.y).toBeGreaterThanOrEqual(0);
   expect(open.x).toBeGreaterThanOrEqual(0);
   expect(open.x + open.width).toBeLessThanOrEqual(390);
