@@ -112,6 +112,7 @@ export class Turn {
   #caveats = new Map<string, CaveatData>();
   #steps = 0;
   #narrations: string[] = [];
+  #modelSaid = false;
 
   constructor(options: TurnOptions) {
     this.options = options;
@@ -130,15 +131,33 @@ export class Turn {
   /**
    * Tells the reader, in the model's one public sentence, what it does next. A line that may not leave
    * (see {@link publicNarration}), repeats the last one or exceeds the turn's count is dropped: whether
-   * it was shown is not the model's business, so the answer to the model is the same.
+   * it was shown is not the model's business, so the answer to the model is the same. A line shown stands
+   * for the next move, so the harness does not add its own.
    */
   narrate(raw: unknown): void {
-    if (this.#narrations.length >= NARRATION_LIMITS.perTurn) return;
+    if (this.#emit(raw)) this.#modelSaid = true;
+  }
+
+  /**
+   * The harness's own line for a move it runs, built only from what the stream already shows (the query, a
+   * title, counts): the first of `lines` that may leave. Skipped when the model has just said its own line
+   * for this move, unless `always` (a step of the harness the model never announces: verify, synthesize).
+   */
+  tell(lines: string[], always = false): void {
+    const said = this.#modelSaid;
+    this.#modelSaid = false;
+    if (said && !always) return;
+    for (const line of lines) if (this.#emit(line)) return;
+  }
+
+  #emit(raw: unknown): boolean {
+    if (this.#narrations.length >= NARRATION_LIMITS.perTurn) return false;
     const ids = [...this.seen.keys(), ...this.ledger.all().flatMap((e) => [e.record_id, e.version_id])];
     const text = publicNarration(raw, { nonce: this.options.nonce, ids });
-    if (!text || this.#narrations.at(-1) === text) return;
+    if (!text || this.#narrations.at(-1) === text) return false;
     this.#narrations.push(text);
     this.options.write({ type: "data-narration", id: `n${this.#narrations.length}`, data: { text } });
+    return true;
   }
 
   /** Moves to `phase`, finishing the one before; a phase never goes backwards. */

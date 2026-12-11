@@ -185,13 +185,15 @@ export interface FoundRecord {
 }
 
 /** At most this many code points of one narration line, and this many lines per turn. */
-export const NARRATION_LIMITS = { codePoints: 180, perTurn: 16 } as const;
+export const NARRATION_LIMITS = { codePoints: 180, perTurn: 24 } as const;
 
 /**
  * `data-narration`, id = `n<k>`. One short sentence the model chose to tell the reader about
  * its next research move, through the optional `annoncer` tool: public answer text, not its
  * reasoning. The server drops a line that carries a handle, an identifier, a nonce or framed
- * evidence, strips Markdown and HTML, and caps it at {@link NARRATION_LIMITS}.
+ * evidence, strips Markdown and HTML, and caps it at {@link NARRATION_LIMITS}. When the model
+ * says nothing for a move, the server writes its own line from what the step shows (the query,
+ * a title, counts), so each search, read, verification and answer is told.
  */
 export interface NarrationData {
   text: string;

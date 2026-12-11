@@ -666,18 +666,43 @@
   background: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 .agent-found {
+  --fade: 24px;
   grid-column: 2 / -1;
+  position: relative;
+  min-width: 0;
   list-style: none;
   margin: -2px 0 2px;
-  padding: 0;
+  padding: 2px 0;
   display: flex;
-  flex-wrap: wrap;
   gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+.agent-found::-webkit-scrollbar {
+  display: none;
+}
+.agent-found:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+.agent-found[data-more-end] {
+  mask-image: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent);
+}
+.agent-found[data-more-start] {
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade));
+}
+.agent-found[data-more-start][data-more-end] {
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent);
 }
 .agent-found > li {
   display: flex;
-  min-width: 0;
-  max-width: min(280px, 100%);
+  flex: none;
+  max-width: 240px;
+  scroll-snap-align: start;
   animation: agent-rise 220ms var(--ease-out) both;
 }
 .agent-found-chip {

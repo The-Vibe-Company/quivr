@@ -11,6 +11,7 @@ import { codePointLength, passagesOf } from "./codepoints.ts";
 import { MAX_FOUND_PER_STEP, type FoundRecord, type MetadataFilter } from "./contract.ts";
 import { admitHit, classifyParts, FACET_FIELDS, mediaDerivedRole, missingParents, modelMetadata } from "./egress.ts";
 import { frameEvidence, plainTitle, type Evidence } from "./ledger.ts";
+import { fallbackTitle, readableSource } from "./narration.ts";
 import { McpToolError } from "./mcp.ts";
 import { metadataField, normalizePredicates, tighter } from "./predicates.ts";
 import { corporaOf } from "./verify.ts";
@@ -201,7 +202,7 @@ export interface SearchInput {
  * budget and in the steps, over the same scope, modalities and predicates, of which only a hit whose title is that
  * span is kept. What the model is told is what the engine found: a document with that exact title.
  */
-export async function runSearch(turn: Turn, input: SearchInput, title?: string): Promise<SearchOutcome> {
+export async function runSearch(turn: Turn, input: SearchInput, title?: string, opening = false): Promise<SearchOutcome> {
   const { scope } = turn.options;
   const scopeSet = new Set(scope);
   const id = turn.stepId();
@@ -226,6 +227,7 @@ export async function runSearch(turn: Turn, input: SearchInput, title?: string):
     return refuse("Budget de recherches atteint : arrête-toi.");
   }
   turn.counts.search++;
+  turn.tell(searchLines(turn, base.query, base.filters, title, opening));
   turn.step(id, { ...base, status: "running" });
   const started = turn.options.now();
   let result: Json;
@@ -259,10 +261,12 @@ export async function runSearch(turn: Turn, input: SearchInput, title?: string):
     if (!scopeSet.has(corpus_id)) return;
     const meta = modelMetadata(hit.common_metadata);
     const modality = asString(hit.modality) === "audio" ? ("audio" as const) : ("text" as const);
-    const title = asString(hit.title) ?? "Document sans titre";
     const published_at = meta.published_at;
     const accepted_at = asString(hit.accepted_at);
-    const source = meta.source ?? asString(asObject(hit.source)?.namespace);
+    // A source as a reader names it (an address as its host, no provider code), and a title even when the engine has none.
+    const rawSource = meta.source ?? asString(asObject(hit.source)?.namespace);
+    const source = readableSource(rawSource);
+    const title = asString(hit.title) ?? fallbackTitle(asString(asObject(hit.source)?.record_key), { published_at, source: rawSource });
     turn.seen.set(record_id, { corpus_id, title, modality, ...(published_at ? { published_at } : {}), ...(accepted_at ? { accepted_at } : {}), ...(source ? { source } : {}) });
     for (const p of passagesOf(text, start, PASSAGE_CODE_POINTS)) {
       const entry = turn.ledger.add({
@@ -330,6 +334,16 @@ export async function runSearch(turn: Turn, input: SearchInput, title?: string):
   return { text, ...(found ? { titled: { record_id: found.record_id, version_id: found.version_id, headlineOnly } } : {}) };
 }
 
+/** What the harness says of a search it runs, from what its step shows: the query, the filters, the count seen. */
+function searchLines(turn: Turn, query: string, filters: string[], title: string | undefined, opening: boolean): string[] {
+  if (title !== undefined) return [`Je cherche le document intitulé « ${title} ».`, "Je cherche un document cité par son titre."];
+  if (opening) return ["Je cherche d’abord la question telle qu’elle est posée."];
+  const seen = turn.seen.size;
+  const why = seen ? ` pour compléter les ${seen} document${seen > 1 ? "s" : ""} déjà vu${seen > 1 ? "s" : ""}` : "";
+  const narrowed = filters.length ? ` (${filters.slice(0, 2).join(", ")})` : "";
+  return [`Je cherche « ${query} »${narrowed}${why}.`, `Je lance une nouvelle recherche${why}.`];
+}
+
 /** The documents a search kept, one per Record, as the reader names them: never a passage. */
 function foundOf(kept: Evidence[]): { found?: FoundRecord[] } {
   const found = new Map<string, FoundRecord>();
@@ -374,7 +388,7 @@ export async function searchQuestion(turn: Turn, question: string): Promise<Mode
       asked.push({ toolCallId: `initial_title_read_${i + 1}`, toolName: "read_record", input, text: (await runRead(turn, input, true)).text });
     }
   }
-  asked.push({ toolCallId: "initial_search", toolName: "search", input: { query }, text: (await runSearch(turn, { query, mode: "hybrid" })).text });
+  asked.push({ toolCallId: "initial_search", toolName: "search", input: { query }, text: (await runSearch(turn, { query, mode: "hybrid" }, undefined, true)).text });
   return [
     { role: "assistant", content: asked.map((a) => ({ type: "tool-call" as const, toolCallId: a.toolCallId, toolName: a.toolName, input: a.input })) },
     { role: "tool", content: asked.map((a) => ({ type: "tool-result" as const, toolCallId: a.toolCallId, toolName: a.toolName, output: { type: "text" as const, value: a.text } })) },
@@ -414,6 +428,10 @@ export async function runRead(turn: Turn, input: ReadInput, afterTitle = false):
     return refuse("Budget de lectures atteint : arrête-toi.");
   }
   turn.counts.read++;
+  turn.tell([
+    ...(known && known.title !== "Document sans titre" ? [`Je lis « ${plainTitle(known.title)} » pour situer le passage dans son contexte.`] : []),
+    "Je lis un document trouvé pour situer le passage dans son contexte.",
+  ]);
   turn.step(id, { ...base, status: "running" });
   const started = turn.options.now();
   const window = Math.min(input.max_chars ?? turn.budget.readChars, turn.budget.readChars);
@@ -582,6 +600,7 @@ export function buildTools(turn: Turn): ToolSet {
         return refuse("Plus de comptages disponibles.");
       }
       turn.counts.facets++;
+      turn.tell(["Je regarde ce que contiennent les corpus (dates, langues, sujets) pour cibler les recherches."]);
       turn.step(id, { ...base, status: "running" });
       const started = turn.options.now();
       const fields = input.fields.map((f) => ({ ...f, field: field(f.field), ...(f.field === "published_at" && !f.interval ? { interval: "month" as const } : {}) }));

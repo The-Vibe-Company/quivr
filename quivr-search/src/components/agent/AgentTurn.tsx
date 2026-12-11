@@ -1,8 +1,9 @@
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useMemo, useState } from "react";
 import type { CaveatData, CitationData, ImageData, PhaseData, ResearchUIMessage } from "../../lib/agent";
 import { imageItemOf, modelLabel } from "../../lib/agent";
 import { proxyThumbnailUrlOf } from "../../lib/images";
 import { fieldLabel } from "../../lib/corpora";
+import { ScrollRow } from "./ScrollRow";
 import { ResearchTimeline, type TraceItem } from "./ResearchTimeline";
 import { loadMarkdown } from "./loadMarkdown";
 import { SourceCard } from "./CitationPill";
@@ -20,6 +21,7 @@ const CAVEAT_TITLES: Record<CaveatData["kind"], string> = {
   degraded: "Recherche dégradée",
   excluded_corpora: "Corpus écartés",
   unverified_dropped: "Citations écartées",
+  unsupported_removed: "Affirmations retirées",
   media_withheld: "Images non transmises",
   budget_exhausted: "Recherche écourtée",
   provider_filtered: "Demande refusée par le fournisseur",
@@ -28,6 +30,8 @@ const CAVEAT_TITLES: Record<CaveatData["kind"], string> = {
 /** Caveats said as a muted segment of the research summary, not as a box. */
 const FOLDED: Partial<Record<CaveatData["kind"], (count?: number) => string>> = {
   budget_exhausted: () => "recherche écourtée",
+  unsupported_removed: (n) =>
+    n ? `${n} affirmation${n > 1 ? "s" : ""} sans citation retirée${n > 1 ? "s" : ""}` : "affirmations sans citation retirées",
   unverified_dropped: (n) =>
     n ? `${n} citation${n > 1 ? "s" : ""} non vérifiée${n > 1 ? "s" : ""} retirée${n > 1 ? "s" : ""}` : "citations non vérifiées retirées",
 };
@@ -157,13 +161,13 @@ export const AgentTurn = memo(function AgentTurn({
           <h3 className="agent-sources-title">
             Sources <span>{sources.length}</span>
           </h3>
-          <SourceRow>
+          <ScrollRow className="agent-source-list">
             {sources.map((c) => (
               <li key={c.handle}>
                 <SourceCard citation={c} onOpen={(from) => onInspect(c, from)} />
               </li>
             ))}
-          </SourceRow>
+          </ScrollRow>
         </section>
       )}
       {!refused && view.spec.length > 0 && (
@@ -187,7 +191,7 @@ export const AgentTurn = memo(function AgentTurn({
           <h3 className="agent-sources-title">
             Images <span>{photos.length}</span>
           </h3>
-          <SourceRow>
+          <ScrollRow className="agent-source-list">
             {photos.map((photo, i) => (
               <li key={photo.record_id}>
                 <button type="button" className="agent-image" onClick={() => setViewer(i)} title={photo.caption || photo.headline}>
@@ -205,7 +209,7 @@ export const AgentTurn = memo(function AgentTurn({
                 </button>
               </li>
             ))}
-          </SourceRow>
+          </ScrollRow>
         </section>
       )}
       {viewer !== null && photos[viewer] && (
@@ -265,46 +269,5 @@ function Caveat({ caveat, corpusName }: { caveat: CaveatData; corpusName: (id: s
         </span>
       )}
     </div>
-  );
-}
-
-/**
- * The sources as one row that scrolls sideways (wheel, trackpad, swipe), its
- * edges faded where more sources lie beyond. A vertical wheel over it scrolls
- * the conversation: the row only scrolls on the x axis.
- */
-function SourceRow({ children }: { children: ReactNode }) {
-  const ref = useRef<HTMLOListElement>(null);
-  const [edges, setEdges] = useState({ start: false, end: false });
-  useEffect(() => {
-    const row = ref.current;
-    if (!row) return;
-    const measure = () => {
-      // scrollLeft is negative in a right-to-left row.
-      const left = Math.abs(row.scrollLeft);
-      const rest = row.scrollWidth - row.clientWidth - left;
-      setEdges((was) => {
-        const now = { start: left > 1, end: rest > 1 };
-        return was.start === now.start && was.end === now.end ? was : now;
-      });
-    };
-    measure();
-    row.addEventListener("scroll", measure, { passive: true });
-    const resized = new ResizeObserver(measure);
-    resized.observe(row);
-    return () => {
-      row.removeEventListener("scroll", measure);
-      resized.disconnect();
-    };
-  }, []);
-  return (
-    <ol
-      ref={ref}
-      className="agent-source-list"
-      data-more-start={edges.start || undefined}
-      data-more-end={edges.end || undefined}
-    >
-      {children}
-    </ol>
   );
 }

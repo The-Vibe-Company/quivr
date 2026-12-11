@@ -50,8 +50,15 @@ test("a search then a read streams phases, steps and verified citations the SDK 
 
   assert.deepEqual(
     [...new Set(message.parts.map((p) => p.type))].sort(),
-    ["data-citation", "data-phase", "data-step", "source-document", "text"],
+    ["data-citation", "data-narration", "data-phase", "data-step", "source-document", "text"],
   );
+  // A model that never calls `annoncer` still leaves the reader a line for each move, from what the steps show.
+  assert.deepEqual(parts(message, "data-narration").map((p) => p.data.text), [
+    "Je cherche « pont à haubans ouverture ».",
+    "Je lis « Chronique des travaux » pour situer le passage dans son contexte.",
+    "Je vérifie 4 passages contre le texte en vigueur de chaque document.",
+    "Je rédige la réponse à partir de 4 passages vérifiés.",
+  ]);
   assert.deepEqual(parts(message, "data-step").map((p) => [p.data.kind, p.data.status]), [
     ["search", "done"], ["read", "done"], ["lookup", "done"], ["lookup", "done"],
   ]);
@@ -307,7 +314,9 @@ test("a turn leaks no reasoning, raw tool result, photo, caption or secret to th
   // Narration is plain, capped public text: a line with an id, a tag or the nonce does not leave at all.
   const said = parts(message, "data-narration").map((p) => p.data.text);
   assert.equal(said[0], "Je cherche l’ouverture du pont pour dater la mise en service.");
-  assert.equal(said.length, 1);
+  // The model's own line stands for its search (no second line from the harness); its dropped lines leave nothing,
+  // and a refused read is not announced.
+  assert.deepEqual(said.slice(1), ["Je vérifie 2 passages contre le texte en vigueur de chaque document.", "Je rédige la réponse à partir de 2 passages vérifiés."]);
   // A search lists the documents it kept by title, never the photo it withheld.
   const found = parts(message, "data-step").flatMap((p) => p.data.found ?? []);
   assert.ok(found.length > 0 && found.every((f) => !/photo/iu.test(f.title)));
