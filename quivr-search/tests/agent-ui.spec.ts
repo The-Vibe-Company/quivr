@@ -156,6 +156,9 @@ test("switches among the served models by keyboard and sends the one picked, wit
     await picker.press("ArrowDown");
     const items = page.getByRole("menu", { name: "Modèles" }).getByRole("menuitemradio");
     await expect(items).toHaveCount(3);
+    // The menu opens on the model in use.
+    await expect(page.getByRole("menuitemradio", { checked: true })).toBeFocused();
+    await page.keyboard.press("Home");
     for (let i = 0; i < index; i++) await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Enter");
     await expect(picker).toBeFocused();
@@ -358,6 +361,10 @@ test("searches every corpus until one is picked, resets to all, and retries a qu
   await chooser.click();
   await page.getByRole("menuitemradio", { name: "Espace démo" }).click();
   await expect(chooser).toHaveAccessibleName("Corpus : Espace démo");
+  // Reopened, the menu starts on the pick, so Enter keeps it rather than widening to every corpus.
+  await chooser.press("ArrowDown");
+  await expect(page.getByRole("menuitemradio", { name: "Espace démo" })).toBeFocused();
+  await page.keyboard.press("Escape");
   await ask(page, "Question 2");
   expect(asked[1]).toMatchObject({ corpora: ["demo"] });
 
