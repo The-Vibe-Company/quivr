@@ -1,6 +1,6 @@
 module github.com/The-Vibe-Company/quivr
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.23.3

@@ -1,6 +1,6 @@
 module github.com/The-Vibe-Company/quivr/deploy/plugins
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/The-Vibe-Company/quivr/plugins/audio-transcribe v0.0.0

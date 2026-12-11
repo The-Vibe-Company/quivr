@@ -1,6 +1,6 @@
 # Documentary research evaluation
 
-Run the cold bootstrap on Linux x86-64 with Docker Compose, Go 1.27.4, Node 22,
+Run the cold bootstrap on Linux x86-64 with Docker Compose, Go 1.27.5, Node 22,
 Python 3, Git, and free Docker storage. The bootstrap owns an isolated Compose
 project and runs the engine, normalizers, and demo on loopback.
 
