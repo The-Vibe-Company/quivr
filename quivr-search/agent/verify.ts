@@ -15,6 +15,10 @@ const LOOKUP_BATCH = 100;
 /**
  * Splits evidence into what is current and not withdrawn, and what is not. A
  * record the lookup could not answer for is not verified, so it is dropped.
+ * The lookup also states the corpus that holds the record: evidence is kept
+ * only when that is the corpus it was taken under, which the turn's scope
+ * fenced. A search hit that named an in-scope corpus for a record held
+ * elsewhere, or a record the lookup cannot place, is never cited.
  */
 export async function verifyCurrent(
   entries: Evidence[],
@@ -24,7 +28,7 @@ export async function verifyCurrent(
   const wanted = new Map<string, { record_id: string; version_id: string }>();
   for (const e of entries) wanted.set(`${e.record_id}\u0000${e.version_id}`, { record_id: e.record_id, version_id: e.version_id });
   const items = [...wanted.values()];
-  const verdict = new Map<string, boolean>();
+  const verdict = new Map<string, { current: boolean; corpus?: string }>();
   for (let at = 0; at < items.length; at += LOOKUP_BATCH) {
     const batch = items.slice(at, at + LOOKUP_BATCH);
     let answers: unknown[] = [];
@@ -37,15 +41,18 @@ export async function verifyCurrent(
       const answer = asArray(answers).map(asObject).find((a) => a && asInt(a.index) === position) ?? asObject(answers[position]);
       const record = asObject(answer?.record);
       const current = asString(record?.current_version_id);
-      verdict.set(
-        `${item.record_id}\u0000${item.version_id}`,
-        Boolean(record) && record?.withdrawn === false && current === item.version_id,
-      );
+      verdict.set(`${item.record_id}\u0000${item.version_id}`, {
+        current: Boolean(record) && record?.withdrawn === false && current === item.version_id,
+        corpus: asString(asObject(record?.source)?.corpus_id),
+      });
     });
   }
   const ok: Evidence[] = [];
   const dropped: Evidence[] = [];
-  for (const e of entries) (verdict.get(`${e.record_id}\u0000${e.version_id}`) ? ok : dropped).push(e);
+  for (const e of entries) {
+    const v = verdict.get(`${e.record_id}\u0000${e.version_id}`);
+    (v?.current && v.corpus === e.corpus_id ? ok : dropped).push(e);
+  }
   return { ok, dropped };
 }
 

@@ -156,6 +156,9 @@ test("switches among the served models by keyboard and sends the one picked, wit
     await picker.press("ArrowDown");
     const items = page.getByRole("menu", { name: "Modèles" }).getByRole("menuitemradio");
     await expect(items).toHaveCount(3);
+    // The menu opens on the model in use.
+    await expect(page.getByRole("menuitemradio", { checked: true })).toBeFocused();
+    await page.keyboard.press("Home");
     for (let i = 0; i < index; i++) await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Enter");
     await expect(picker).toBeFocused();
@@ -387,7 +390,8 @@ test("takes the Explorer's search and filters as removable scope", async ({ page
   await expect(prompt(page)).toHaveValue("port");
   await expect(prompt(page)).toBeFocused();
   const scope = page.getByRole("group", { name: "Périmètre de la recherche" });
-  await expect(scope).toContainText("Dépêches d’agence");
+  const chooser = page.getByRole("button", { name: /^Corpus :/ });
+  await expect(chooser).toHaveAccessibleName("Corpus : Dépêches d’agence");
   await expect(scope).toContainText("Desk : economy");
   await expect(scope).toContainText("Textes");
   await scope.getByRole("button", { name: "Retirer filtre Desk : economy" }).click();
@@ -398,12 +402,89 @@ test("takes the Explorer's search and filters as removable scope", async ({ page
   expect(asked[0]).toMatchObject({ corpora: ["wires"], modalities: ["text"] });
   expect(asked[0]).not.toHaveProperty("predicates");
 
-  // With every chip removed, the way back to the saved search stays.
-  await scope.getByRole("button", { name: "Retirer corpus Dépêches d’agence" }).click();
-  await scope.getByRole("button", { name: "Retirer type Textes" }).click();
+  // Reset to every corpus and type; the way back to the saved search stays.
+  await scope.getByRole("button", { name: "Réinitialiser le périmètre" }).click();
   await expect(scope.locator(".agent-chip")).toHaveCount(0);
+  await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
+  await expect(scope.getByRole("button", { name: "Réinitialiser le périmètre" })).toHaveCount(0);
+  await prompt(page).fill("port");
+  await prompt(page).press("Enter");
+  await expect.poll(() => asked.length).toBe(2);
+  expect(asked[1]).not.toHaveProperty("corpora");
+  expect(asked[1]).not.toHaveProperty("modalities");
   await scope.getByRole("button", { name: "Revenir à l’Explorer" }).click();
   await expect(page.locator("#explorer-search")).toHaveValue("port");
+});
+
+test("searches every corpus until one is picked, resets to all, and retries a question over its own corpus", async ({ page }) => {
+  await serve(page);
+  await page.goto("/?view=agent");
+  const chooser = page.getByRole("button", { name: /^Corpus :/ });
+  const items = page.getByRole("menu", { name: "Corpus" }).getByRole("menuitemradio");
+  // What the model is given as conversation: the texts of the messages sent.
+  const sentTexts = (i: number) =>
+    (asked[i].messages as Array<{ parts: Array<{ type: string; text?: string }> }>).map((m) =>
+      m.parts.filter((p) => p.type === "text").map((p) => p.text).join(""),
+    );
+  await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
+  await ask(page, "Question 1");
+  expect(asked[0]).not.toHaveProperty("corpora");
+
+  // A pick is one corpus, by keyboard, and replaces the previous one.
+  await chooser.focus();
+  await chooser.press("ArrowDown");
+  await expect(items).toHaveText(["Tous les corpus", "Espace démo", "Dépêches d’agence"]);
+  await expect(page.getByRole("menuitemradio", { checked: true })).toHaveText(["Tous les corpus"]);
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await expect(chooser).toBeFocused();
+  await expect(chooser).toHaveAccessibleName("Corpus : Dépêches d’agence");
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: "Espace démo" }).click();
+  await expect(chooser).toHaveAccessibleName("Corpus : Espace démo");
+  // Reopened, the menu starts on the pick, so Enter keeps it rather than widening to every corpus.
+  await chooser.press("ArrowDown");
+  await expect(page.getByRole("menuitemradio", { name: "Espace démo" })).toBeFocused();
+  await page.keyboard.press("Escape");
+
+  // A question in another scope starts a new conversation: the earlier turn stays on
+  // screen, but its answer, drawn from every corpus, is not sent as context.
+  await ask(page, "Question 2");
+  expect(asked[1]).toMatchObject({ corpora: ["demo"] });
+  expect(sentTexts(1)).toEqual(["Question 2"]);
+  await expect(turns(page)).toHaveCount(4);
+
+  // Regenerating repeats the question over the corpus and conversation it was asked in,
+  // and puts the chooser back on that corpus: nothing is widened behind the reader's back.
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: "Tous les corpus" }).click();
+  await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
+  await page.getByRole("button", { name: "Régénérer" }).click();
+  await expect.poll(() => asked.length).toBe(3);
+  expect(asked[2]).toMatchObject({ corpora: ["demo"], trigger: "regenerate-message" });
+  expect(sentTexts(2)).toEqual(["Question 2"]);
+  await expect(chooser).toHaveAccessibleName("Corpus : Espace démo");
+
+  // A follow-up in the same scope carries the conversation on.
+  await ask(page, "Question 3");
+  expect(asked[3]).toMatchObject({ corpora: ["demo"] });
+  expect(sentTexts(3)).toHaveLength(3);
+  expect(sentTexts(3)[0]).toBe("Question 2");
+  expect(sentTexts(3)[2]).toBe("Question 3");
+
+  // Back to every corpus: a new conversation again, every turn still shown.
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: "Tous les corpus" }).click();
+  await ask(page, "Question 4");
+  expect(asked[4]).not.toHaveProperty("corpora");
+  expect(sentTexts(4)).toEqual(["Question 4"]);
+  await expect(turns(page)).toHaveCount(8);
+
+  // The scope's reset goes back to every corpus too.
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: "Dépêches d’agence" }).click();
+  await page.getByRole("button", { name: "Réinitialiser le périmètre" }).click();
+  await expect(chooser).toHaveAccessibleName("Corpus : Tous les corpus");
 });
 
 test("says it cannot search an Explorer photo scope, and sends nothing until it is removed", async ({ page }) => {
@@ -763,3 +844,46 @@ for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
       }
     }
   });
+
+test("keeps the corpus chooser, model and send readable at 390 px with long corpus names, and opens the docked menu above", async ({ page }) => {
+  await serve(page);
+  const long = [
+    "Archives départementales de la presse quotidienne régionale 1945–2025",
+    "Comptes rendus des séances du conseil communautaire et des commissions",
+    "Enregistrements des émissions radiophoniques locales",
+  ].map((name, i) => ({ corpus_id: `c${i}`, name, demo: i === 0, common: [], own: [] }));
+  await page.route("**/demo/corpora*", (route) => route.fulfill({ json: { items: long } }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?view=agent");
+  const chooser = page.getByRole("button", { name: /^Corpus :/ });
+  await chooser.click();
+  await page.getByRole("menuitemradio", { name: long[1].name }).click();
+  await ask(page, "Question");
+
+  const dock = page.locator(".agent-dock");
+  const box = async (locator: ReturnType<Page["locator"]>) => (await locator.boundingBox())!;
+  const picked = await box(dock.getByRole("button", { name: /^Corpus :/ }));
+  const model = await box(dock.getByRole("button", { name: /^Modèle :/ }));
+  const send = await box(dock.getByRole("button", { name: "Envoyer la question" }));
+  // Nothing scrolls sideways, and every control is inside the screen.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  for (const b of [picked, model, send]) expect(b.x + b.width).toBeLessThanOrEqual(390);
+  // The chooser has a row of its own; the model and send share the next one, the model's name shown.
+  expect(picked.y + picked.height).toBeLessThanOrEqual(model.y);
+  expect(Math.abs(send.y + send.height / 2 - (model.y + model.height / 2))).toBeLessThan(2);
+  await expect(dock.getByRole("button", { name: /^Modèle :/ })).toContainText("gpt-6.2-sol");
+  expect(model.width).toBeGreaterThan(100);
+
+  // Opened from the dock, the menu sits above the chooser, inside the screen, every name whole.
+  await dock.getByRole("button", { name: /^Corpus :/ }).click();
+  const menu = page.getByRole("menu", { name: "Corpus" });
+  await expect(menu.getByRole("menuitemradio")).toHaveText(["Tous les corpus", ...long.map((c) => c.name)]);
+  // Measured together once the menu's opening animation has ended: the page may move while it opens.
+  await menu.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+  const open = await box(menu);
+  const anchor = await box(dock.getByRole("button", { name: /^Corpus :/ }));
+  expect(open.y + open.height).toBeLessThanOrEqual(anchor.y);
+  expect(open.y).toBeGreaterThanOrEqual(0);
+  expect(open.x).toBeGreaterThanOrEqual(0);
+  expect(open.x + open.width).toBeLessThanOrEqual(390);
+});

@@ -6,6 +6,7 @@ import {
   modelLabel,
   requestBody,
   saveModel,
+  sameScope,
   unsupportedScope,
   scopeOfHandoff,
   type AgentHandoff,
@@ -101,6 +102,16 @@ export function AgentView({
   // The request reads the latest pick when sent, not when the hook was made.
   const latest = useRef({ model, mode, scope });
   latest.current = { model, mode, scope };
+  // The scope the last question was sent with. A retry or a regeneration
+  // repeats that question over the same corpora and filters, and puts the
+  // chooser back on them so what is shown is what is sent; a new question
+  // takes the chooser's.
+  const sent = useRef<AgentScope>(scope);
+  // Where the conversation in that scope starts. Every turn stays on screen,
+  // but the model only reads the turns asked in the scope of the question:
+  // an answer drawn from one corpus is never context for a question about
+  // another. A question in a new scope starts a new conversation.
+  const from = useRef(0);
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
   const transport = useMemo(
@@ -108,7 +119,15 @@ export function AgentView({
       new DefaultChatTransport<ResearchUIMessage>({
         api: "/demo/agent/stream",
         credentials: "same-origin",
-        body: () => requestBody(latest.current.model, latest.current.mode, latest.current.scope),
+        prepareSendMessagesRequest: ({ id, messages, trigger, messageId }) => ({
+          body: {
+            ...requestBody(latest.current.model, latest.current.mode, sent.current),
+            id,
+            messages: messages.slice(from.current),
+            trigger,
+            messageId,
+          },
+        }),
         fetch: async (input, init) => {
           const response = await fetch(input, init);
           if (response.status === 401) {
@@ -126,6 +145,8 @@ export function AgentView({
     experimental_throttle: 50,
   });
   const busy = status === "submitted" || status === "streaming";
+  const count = useRef(0);
+  count.current = messages.length;
 
   // The answer renderer loads while the first question is typed.
   const typing = !!input;
@@ -140,8 +161,10 @@ export function AgentView({
   // New content follows the reader down unless they scrolled up to read.
   const [thread, setThread] = useState<HTMLDivElement | null>(null);
   const follow = useFollowBottom(thread, busy);
+  // A retry repeats the question over the scope it was sent with, shown again in the chooser.
   const retry = useCallback(() => {
-    if (unsupportedScope(latest.current.scope)) return;
+    if (unsupportedScope(sent.current)) return;
+    setScope(sent.current);
     follow();
     void regenerate();
   }, [regenerate, follow]);
@@ -151,6 +174,8 @@ export function AgentView({
       // A scope the agent cannot search is never sent, nor quietly widened.
       if (!prompt || busy || !model || unsupportedScope(latest.current.scope)) return;
       clearError();
+      if (!sameScope(latest.current.scope, sent.current)) from.current = count.current;
+      sent.current = latest.current.scope;
       follow();
       void sendMessage({ text: prompt });
       setInput("");
@@ -177,6 +202,7 @@ export function AgentView({
       onMode={setMode}
       scope={scope}
       onScope={setScope}
+      corpora={corpora}
       corpusName={corpusName}
       onExplorer={scope.explorerParams !== undefined ? () => onExplorer(scope.explorerParams || "") : undefined}
     />
