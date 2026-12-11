@@ -386,6 +386,15 @@ test("a hit that names no corpus is placed by the corpus searched or by the engi
       assert.ok(!/Le pont à haubans a ouvert/u.test(JSON.stringify(parts(message, "data-citation"))));
     }
   });
+
+  await t.test("a hit that names the selected corpus for a record held in another is never cited", async (sub) => {
+    // The search hit says crp_a, which the user selected; the engine's lookup says the record lives in crp_b.
+    const elsewhere = async (items) => items.map((item, index) => ({ index, record: { record_id: item.record_id, source: { corpus_id: "crp_b" }, withdrawn: false, current_version_id: item.version_id } }));
+    const { url } = await startAgent(sub, { script: search, lookup: elsewhere });
+    const { message } = await ask(url, "Quand le pont a-t-il ouvert ?", { corpora: ["crp_a"] });
+    assert.deepEqual(cited(message), []);
+    assert.ok(parts(message, "data-caveat").some((p) => p.data.kind === "unverified_dropped"));
+  });
 });
 
 test("an instance at its concurrency limit answers 429 with Retry-After, and frees the slot when the turn ends", async (t) => {
