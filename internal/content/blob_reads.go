@@ -3,7 +3,9 @@ package content
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"sync"
 )
 
@@ -74,6 +76,52 @@ func (s Hydrator) readBlob(ctx context.Context, key blobCacheKey) (*blobCacheEnt
 	return s.BlobCache.flights.do(ctx, key, read)
 }
 
+// readPackedRange fetches one byte window, coalescing concurrent reads of
+// the same window across hydrations when BlobCache is available.
+func (s Hydrator) readPackedRange(ctx context.Context, key blobCacheKey, offset, count int64) (string, error) {
+	reader, ok := s.Blobs.(RangeBlobReader)
+	if !ok {
+		return "", errors.New("canonical blob range reads unavailable")
+	}
+	read := func(ctx context.Context) (*blobCacheEntry, error) {
+		body, err := reader.ReadRange(ctx, key.key, offset, count)
+		if err != nil {
+			return nil, err
+		}
+		if body == nil {
+			return nil, errors.New("canonical blob range read returned no body")
+		}
+		defer body.Close()
+		// Reserve only a bounded prefix. Probe one extra byte to reject
+		// servers that ignored the requested range.
+		var text strings.Builder
+		text.Grow(int(min(count, packedRangeMinBlobBytes)))
+		n, err := io.Copy(&text, io.LimitReader(body, count+1))
+		if err != nil {
+			return nil, err
+		}
+		if n != count {
+			return nil, ErrArtifactCorrupt
+		}
+		return &blobCacheEntry{key: key, text: text.String()}, nil
+	}
+	if s.BlobCache == nil || !key.cacheable() {
+		e, err := read(ctx)
+		if err != nil {
+			return "", err
+		}
+		return e.text, nil
+	}
+	rangeKey := key
+	rangeKey.key = fmt.Sprintf("%s#bytes:%d:%d", key.key, offset, count)
+	rangeKey.size = count
+	e, err := s.BlobCache.ranges.do(ctx, rangeKey, read)
+	if err != nil {
+		return "", err
+	}
+	return e.text, nil
+}
+
 // blobPrefetch reads the uncached blobs of a StreamingHydrator's completed
 // lookup parts while its other parts are still looked up. Its reads share one
 // set of blobReadParallelism slots with the excerpt pass. The first failed
@@ -140,18 +188,24 @@ func (p *blobPrefetch) startBlobs(l Located) {
 	}
 }
 
-// startRead starts reading blob, for its extensions metadata when metadata
-// is set, unless it has no key, is resident in BlobCache or is already being
-// read. The caller holds p.mu.
+// startRead reserves a slot before launching a prefetch, so a later range
+// read cannot take it while the goroutine is waiting to run. When all slots
+// are busy, leave the blob for the excerpt pass. The caller holds p.mu.
 func (p *blobPrefetch) startRead(blob Blob, metadata bool) {
 	key := blobCacheKey{organization: p.org, key: blob.Key, sha256: blob.SHA256, size: blob.Size, metadata: metadata}
 	if key.key == "" || p.ctx.Err() != nil || p.reads[key] != nil || p.s.BlobCache.resident(key) != nil {
+		return
+	}
+	select {
+	case p.slots <- struct{}{}:
+	default:
 		return
 	}
 	f := &prefetchedBlob{done: make(chan struct{})}
 	p.reads[key] = f
 	p.wg.Go(func() {
 		defer close(f.done)
+		defer func() { <-p.slots }()
 		defer func() {
 			if r := recover(); r != nil {
 				f.entry, f.err = nil, recoveredBlobPanic(r)
@@ -160,13 +214,10 @@ func (p *blobPrefetch) startRead(blob Blob, metadata bool) {
 				p.cancel(f.err)
 			}
 		}()
-		select {
-		case p.slots <- struct{}{}:
-		case <-p.ctx.Done():
+		if p.ctx.Err() != nil {
 			f.err = context.Cause(p.ctx)
 			return
 		}
-		defer func() { <-p.slots }()
 		if f.entry, f.err = p.s.readBlob(p.ctx, key); f.err != nil && p.ctx.Err() != nil {
 			// Cancelled by a sibling's failure: report that failure.
 			f.err = context.Cause(p.ctx)

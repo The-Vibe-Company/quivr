@@ -255,26 +255,22 @@ func (s Hydrator) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidat
 		return nil, err
 	}
 	inlineLeads := s.HydratesLeads()
-	// Distinct inline leads are cut with the candidates, at indexes after them.
-	var leadAt map[*Located]int
+	// The store can share one lead across many hits. Keep only the cut
+	// text per distinct lead, leaving its canonical descriptor untouched.
+	var leadText map[*Located]string
 	if inlineLeads {
 		for i := range cs {
 			lead := located[i].Lead
 			if lead == nil {
 				continue
 			}
-			if _, ok := leadAt[lead]; ok {
-				continue
+			if leadText == nil {
+				leadText = make(map[*Located]string)
 			}
-			if leadAt == nil {
-				leadAt = map[*Located]int{}
-			}
-			at := len(cs) + len(leadAt)
-			leadAt[lead] = at
-			located[at] = *lead
+			leadText[lead] = lead.Segment.Text
 		}
 	}
-	excerpts, readBlobs, err := s.excerpts(ctx, scope.Organization, located, pre)
+	readBlobs, err := s.excerpts(ctx, scope.Organization, located, leadText, pre)
 	if err != nil {
 		return nil, err
 	}
@@ -282,41 +278,53 @@ func (s Hydrator) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidat
 	// excerpt pass looked it up: it was still read from canonical storage.
 	readBlobs = readBlobs || pre.readAny()
 	out := make(map[int]Hydrated, len(located))
-	found := make([]int, 0, len(located))
 	for i := range cs {
 		l, ok := located[i]
 		if !ok {
 			continue
 		}
-		l.Hydrated.Segment.Text = excerpts[i]
 		l.applyTranscript(decodeTranscript(l.Transcript))
 		if inlineLeads && cs[i].IncludeLead && l.Segment.Derivation.Ordinal > 0 {
 			lead := &Lead{}
 			if l.Lead != nil && l.Lead.Segment.ID != l.Segment.ID {
-				lead = &Lead{SegmentID: l.Lead.Segment.ID, Text: excerpts[leadAt[l.Lead]]}
+				lead.SegmentID, lead.Text = l.Lead.Segment.ID, leadText[l.Lead]
 			}
 			l.Hydrated.Lead = lead
 		}
 		out[i] = l.Hydrated
-		found = append(found, i)
 	}
 	atomicLookup := true
 	if checker, ok := s.Baseline.(HydrationAtomicityChecker); ok {
 		atomicLookup = checker.HydrateIsAtomic(ctx, len(cs))
 	}
-	if len(found) == 0 || (!readBlobs && !readLeadCopies.Load() && atomicLookup) {
+	if len(out) == 0 || (!readBlobs && !readLeadCopies.Load() && atomicLookup) {
 		return out, nil
 	}
-	recheck := make([]Candidate, len(found))
-	for j, i := range found {
-		recheck[j] = cs[i]
+
+	// In a dense result the lookup and recheck share candidate indexes.
+	// Allocate a compact request and index map only when some were hidden.
+	recheck := cs
+	var indexes []int
+	if len(out) != len(cs) {
+		recheck = make([]Candidate, 0, len(out))
+		indexes = make([]int, 0, len(out))
+		for i := range cs {
+			if _, ok := out[i]; ok {
+				indexes = append(indexes, i)
+				recheck = append(recheck, cs[i])
+			}
+		}
 	}
 	still, err := s.RecheckHydration(ctx, scope, recheck)
 	if err != nil {
 		return nil, err
 	}
-	for j, i := range found {
+	for j := range recheck {
 		if !still[j] {
+			i := j
+			if indexes != nil {
+				i = indexes[j]
+			}
 			delete(out, i)
 		}
 	}
