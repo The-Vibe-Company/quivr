@@ -223,36 +223,16 @@ func backfillCandidateWindowSize(limit int) int {
 	return min(max(limit*backfillCandidateWindowFactor, backfillCandidateMinWindow), backfillCandidateMaxWindow)
 }
 
-// backfillCandidatesWindowSQL bounds each candidate lookup to at most $12
-// current Versions after cursor $11 via records_by_current_version so large
-// corpora never materialize every remaining Version just to take a small page.
-// LATERAL point lookups with OFFSET 0 keep every downstream table on primary-key
-// or unique-key seeks even when table statistics are stale, and preserving
-// current_version_id order lets LIMIT $13 stop probing once a page is full.
-// It always returns the scanned window's count and highest current_version_id
-// alongside up to $13 matching candidates so the caller can advance past
-// windows whose rows are all covered or ineligible.
-func backfillCandidatesWindowSQL() string {
-	return `WITH record_window AS MATERIALIZED (
- SELECT r.id,r.namespace,r.organization,r.current_version_id,r.withdrawn
- FROM records r
- WHERE r.organization=$1 AND r.corpus_id=$2
-  AND r.current_version_id IS NOT NULL
-  AND r.current_version_id>$11
- ORDER BY r.current_version_id ASC
- LIMIT $12
-), window_meta AS (
- SELECT count(*) AS window_count,COALESCE(max(current_version_id),'') AS last_version_id
- FROM record_window
-), ordered_window AS (
- SELECT r.id,r.namespace,r.organization,r.current_version_id,r.withdrawn
- FROM record_window r
- WHERE NOT r.withdrawn
- ORDER BY r.current_version_id ASC
-), current_versions AS (
+// backfillPointScopeCTEs applies the routing and eligibility rules using
+// lookups keyed by the current record or Version. Keep the served projection
+// lookup on the Version prefix before filtering by generation, since the
+// serving owner is unknown and the generation/owner index would scan across
+// Versions when the owner key is absent.
+func backfillPointScopeCTEs() string {
+	return `, current_versions AS (
  SELECT r.id AS record_id,r.namespace,r.current_version_id AS version_id,r.organization,
   COALESCE(NULLIF(ar.source_media_type,''),'text/plain') AS source_media_type
- FROM ordered_window r
+ FROM scope_records r
  JOIN LATERAL (
   SELECT v.organization,v.id,v.record_id,v.slot,v.acceptance_order,v.baseline_ready,v.quarantined
   FROM record_versions v
@@ -293,8 +273,13 @@ func backfillCandidatesWindowSQL() string {
  ) selected_pr ON true
  JOIN LATERAL (
   SELECT pc.plugin_id,pc.segmentation_id
-  FROM projection_coverage pc
-  WHERE pc.organization=cv.organization AND pc.version_id=cv.version_id AND pc.generation_id=$3
+  FROM (
+   SELECT pc.organization,pc.version_id,pc.generation_id,pc.plugin_id,pc.segmentation_id,pc.role
+   FROM projection_coverage pc
+   WHERE pc.organization=cv.organization AND pc.version_id=cv.version_id
+   OFFSET 0
+  ) pc
+  WHERE pc.generation_id=$3
    AND ` + effectiveCoverageSQL("pc") + `
   OFFSET 0
  ) served_pc ON true
@@ -312,7 +297,49 @@ func backfillCandidatesWindowSQL() string {
   OFFSET 0
  ) owner_s ON true
  WHERE ` + backfillRouteWhereSQL() + `
-), candidates AS (
+)`
+}
+
+// backfillScopeCountSQL counts the full scope in a single statement snapshot.
+// It starts from the full corpus and uses the candidate scan's indexed probes
+// for each current Version, without the candidate cursor or page limits.
+func backfillScopeCountSQL() string {
+	return `WITH scope_records AS (
+ SELECT r.id,r.namespace,r.organization,r.current_version_id,r.withdrawn
+ FROM records r
+ WHERE r.organization=$1 AND r.corpus_id=$2
+   AND r.current_version_id IS NOT NULL AND NOT r.withdrawn
+)` + backfillPointScopeCTEs() + `
+SELECT count(*) FROM selected WHERE ` + backfillScopeCoverageWhereSQL()
+}
+
+// backfillCandidatesWindowSQL bounds each candidate lookup to at most $12
+// current Versions after cursor $11 via records_by_current_version so large
+// corpora never materialize every remaining Version just to take a small page.
+// LATERAL point lookups with OFFSET 0 keep every downstream table on primary-key
+// or unique-key seeks even when table statistics are stale, and preserving
+// current_version_id order lets LIMIT $13 stop probing once a page is full.
+// It always returns the scanned window's count and highest current_version_id
+// alongside up to $13 matching candidates so the caller can advance past
+// windows whose rows are all covered or ineligible.
+func backfillCandidatesWindowSQL() string {
+	return `WITH record_window AS MATERIALIZED (
+ SELECT r.id,r.namespace,r.organization,r.current_version_id,r.withdrawn
+ FROM records r
+ WHERE r.organization=$1 AND r.corpus_id=$2
+  AND r.current_version_id IS NOT NULL
+  AND r.current_version_id>$11
+ ORDER BY r.current_version_id ASC
+ LIMIT $12
+), window_meta AS (
+ SELECT count(*) AS window_count,COALESCE(max(current_version_id),'') AS last_version_id
+ FROM record_window
+), scope_records AS (
+ SELECT r.id,r.namespace,r.organization,r.current_version_id,r.withdrawn
+ FROM record_window r
+ WHERE NOT r.withdrawn
+ ORDER BY r.current_version_id ASC
+)` + backfillPointScopeCTEs() + `, candidates AS (
  SELECT selected.record_id,selected.version_id,selected.namespace,selected.source_media_type,
   selected.owner_recipe,selected.plugin_id,(selected.owner_segmentation_id IS NULL) AS independent
  FROM selected
@@ -554,7 +581,7 @@ func (s BackfillStore) CarryBackfillSpaces(ctx context.Context, org, id string) 
 	// Counting is observational and can be slow. The carry is already durable;
 	// neither the routing fence nor the Operation row lock spans this query.
 	var size int64
-	if err = database(ctx, s.Pool).QueryRow(ctx, `SELECT count(*) FROM `+backfillScopeSQL("")+` scope`, org, op.CorpusID, g.ID, op.Backfill.AcceptedAfter, op.Backfill.AcceptedBefore, g.SpaceID, op.Backfill.Spaces, op.Backfill.RegistrationID, op.Backfill.PlanID, false).Scan(&size); err != nil {
+	if err = database(ctx, s.Pool).QueryRow(ctx, backfillScopeCountSQL(), org, op.CorpusID, g.ID, op.Backfill.AcceptedAfter, op.Backfill.AcceptedBefore, g.SpaceID, op.Backfill.Spaces, op.Backfill.RegistrationID, op.Backfill.PlanID, false).Scan(&size); err != nil {
 		return g, err
 	}
 	countTx, err := database(ctx, s.Pool).Begin(ctx)
