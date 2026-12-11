@@ -1508,7 +1508,7 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 
 	// Lead passages of opted-in legs resolve inside the wave's own hydration
 	// lookup when the repository inlines them.
-	inlineLeads := sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) && sv.s.Content.HydratesLeads()
+	inlineLeads := sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) && sv.s.Hydrator.HydratesLeads()
 	for batch := 1; ; batch++ {
 		waves := make([]legWave, len(requests))
 		var combined []content.Candidate
@@ -1737,7 +1737,7 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	_, enforced := visibility.Principals(ctx)
 	var batch []content.Candidate
 	var at []int
-	inlineLeads := sv.s.Content.HydratesLeads()
+	inlineLeads := sv.s.Hydrator.HydratesLeads()
 	sv.mu.Lock()
 	for i, f := range found {
 		if !enforced {
@@ -1774,7 +1774,7 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	}
 	var hydrated map[int]content.Hydrated
 	err := guard(ctx, "content.hydrate", func() (err error) {
-		hydrated, err = sv.s.Content.Hydrate(ctx, sv.scope, batch)
+		hydrated, err = sv.s.Hydrator.Hydrate(ctx, sv.scope, batch)
 		return err
 	})
 	if err != nil {
@@ -2099,7 +2099,7 @@ func (sv *server) attachLeadsBatch(ctx context.Context, q Request, outs [][]plug
 	phase := time.Now()
 	var leadIDs map[string]string
 	err := guard(ctx, "content.lead_segments", func() (err error) {
-		leadIDs, err = sv.s.Content.LeadSegments(ctx, sv.scope, refs)
+		leadIDs, err = sv.s.Hydrator.LeadSegments(ctx, sv.scope, refs)
 		return err
 	})
 	elapsed += time.Since(phase)

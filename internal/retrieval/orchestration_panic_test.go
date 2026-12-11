@@ -167,13 +167,13 @@ func TestOrchestrationPanic(t *testing.T) {
 				return nil, nil
 			}}
 		}},
-		{name: "content hydrate", setup: func(s *retrieval.Service) { s.Content.Baseline = panickingBaseline{} }},
+		{name: "content hydrate", setup: func(s *retrieval.Service) { s.Hydrator.Baseline = panickingBaseline{} }},
 		{name: "content lead segments", mode: "lexical", setup: func(s *retrieval.Service) {
 			gen := content.Generation{ID: "gen-rich", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space"}
 			s.Routing = spaceRouting{"corpus": gen}
 			s.Projection = &spaceProjection{bySpace: map[string][]content.Candidate{"": {{SegmentID: "seg-deep", GenerationID: gen.ID, Score: 0.9}}}}
 			s.Ranker = &richRanker{id: "example.rich", apiRange: ">=0.21.0 <0.22.0", includeLead: true}
-			s.Content = content.Service{Baseline: panickingLeads{&richBaseline{}}, Blobs: richBlobs{}}
+			s.Hydrator = content.Hydrator{Baseline: panickingLeads{&richBaseline{}}, Blobs: richBlobs{}}
 		}},
 		{name: "query embedder", want: retrieval.ErrModelUnavailable, setup: func(s *retrieval.Service) { s.Embedder = panickingEmbedder{} }},
 		{name: "query embedder behind the shared cache", want: retrieval.ErrModelUnavailable, setup: func(s *retrieval.Service) {
@@ -189,7 +189,7 @@ func TestOrchestrationPanic(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				baseline := bubbleGoroutines(t)
 				p := &fakeProjection{candidates: []content.Candidate{{SegmentID: "vec-a", GenerationID: "gen", Score: 1}}}
-				s := service(p, &fakeEmbeddings{})
+				s := service(p)
 				tc.setup(&s)
 				ctx := visibility.WithPrincipals(t.Context(), []string{panicPrincipal})
 				scope := searchScope

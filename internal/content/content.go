@@ -438,11 +438,16 @@ type RecordCatalog interface {
 	Records(context.Context, string, string, RecordQuery) ([]Record, error)
 	CountRecords(context.Context, string, string, RecordQuery) (int64, error)
 }
-type Blobs interface {
-	Put(context.Context, string, []byte) (Blob, error)
+type BlobReader interface {
 	// Read returns immutable bytes verified against the Blob's size and SHA-256.
 	Read(context.Context, Blob) ([]byte, error)
 }
+
+type Blobs interface {
+	BlobReader
+	Put(context.Context, string, []byte) (Blob, error)
+}
+
 type Service struct {
 	Corpora         corpus.Store
 	Submissions     SubmissionStore
@@ -1437,7 +1442,7 @@ func (s Service) versionBlob(ctx context.Context, key blobCacheKey) (*blobCacheE
 		return e, nil
 	}
 	if key.size <= c.maxBytes/versionBlobShare {
-		return s.readBlob(ctx, key)
+		return s.Hydrator().readBlob(ctx, key)
 	}
 	return c.flights.do(ctx, key, func(ctx context.Context) (*blobCacheEntry, error) {
 		if e := c.resident(key); e != nil {

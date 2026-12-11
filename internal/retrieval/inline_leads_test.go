@@ -68,7 +68,7 @@ func TestInlineLeadPassagesNeedNoSecondLookup(t *testing.T) {
 	}}}
 	search := func(t *testing.T, base *inlineLeadBaseline, ranker retrieval.Ranker, router retrieval.ProfileRouter) {
 		t.Helper()
-		svc := retrieval.Service{Routing: spaceRouting{"corpus": gen}, Projection: proj, Ranker: ranker, ProfilesRouter: router, Content: content.Service{Baseline: base, Blobs: richBlobs{}}}
+		svc := retrieval.Service{Routing: spaceRouting{"corpus": gen}, Projection: proj, Ranker: ranker, ProfilesRouter: router, Hydrator: content.Hydrator{Baseline: base, Blobs: richBlobs{}}}
 		if _, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5}); err != nil {
 			t.Fatalf("Search: %v", err)
 		}
@@ -172,7 +172,7 @@ func TestInlineLeadReuseAcrossRounds(t *testing.T) {
 			}}}
 			svc := retrieval.Service{
 				Routing:    spaceRouting{"corpus": {ID: generationID, Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space"}},
-				Projection: &proj, Ranker: ranker, Content: content.Service{Baseline: base, Blobs: richBlobs{}},
+				Projection: &proj, Ranker: ranker, Hydrator: content.Hydrator{Baseline: base, Blobs: richBlobs{}},
 			}
 			result, err := svc.Search(ctx, searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 2})
 			if err != nil || len(result.Hits) != 1 || result.Hits[0].Segment.ID != "seg-deep" {
@@ -237,7 +237,7 @@ func TestInlineLeadsReadProjectedCopiesWithinRoutes(t *testing.T) {
 		base := &leadCopyBaseline{inlineLeadBaseline: &inlineLeadBaseline{richBaseline: &richBaseline{}}}
 		ranker := &richRanker{id: "example.rich", apiRange: ">=0.21.0 <0.22.0", includeLead: includeLead}
 		svc := retrieval.Service{Routing: spaceRouting{"corpus": gen}, Projection: retrieval.MetadataProjection{Projection: proj}, Ranker: ranker,
-			Content: content.Service{Baseline: base, Blobs: richBlobs{}}}
+			Hydrator: content.Hydrator{Baseline: base, Blobs: richBlobs{}}}
 		if _, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5}); err != nil {
 			t.Fatalf("Search: %v", err)
 		}

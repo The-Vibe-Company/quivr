@@ -64,7 +64,7 @@ func TestDelegatedCandidateRoundChecksVisibilityAfterEveryLeg(t *testing.T) {
 			defer server.Close()
 			index := weaviate.New(server.URL)
 			index.Visibility = policy
-			s := service(nil, &fakeEmbeddings{})
+			s := service(nil)
 			ranker := &scriptedRanker{answer: fusion}
 			s.Projection, s.Ranker = index, ranker
 			ctx := visibility.WithPrincipals(t.Context(), []string{"role:reader"})

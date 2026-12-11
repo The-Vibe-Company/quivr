@@ -99,7 +99,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 			{SegmentID: "b", GenerationID: "gen", Score: 2},
 			{SegmentID: "c", GenerationID: "gen", Score: 1},
 		}}
-		s := service(projection, &fakeEmbeddings{})
+		s := service(projection)
 		s.Registry = nil
 		s.MinRerankBudget = 250 * time.Millisecond
 		s.ProfilesRouter = namedProfileMap{entries: map[string]struct {

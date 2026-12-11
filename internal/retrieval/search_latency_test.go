@@ -44,7 +44,7 @@ func mixedCorporaService(p *latentFallbackProjection) retrieval.Service {
 	healthy := pluginGeneration("healthy-generation", true, "space", "example.large@1")
 	healthy.Spaces[1].Role = content.SpaceServed
 	routes := spaceRouting{"healthy": healthy, "rebuilding": pluginGeneration("rebuilt-generation", true, "example.small@1")}
-	s := service(&p.fakeProjection, &fakeEmbeddings{})
+	s := service(&p.fakeProjection)
 	s.Projection, s.Routing = p, routes
 	s.Registry = rebuildingRegistry{routing: routes, missing: p.missing}
 	s.Spaces = &pluginEncoder{}
@@ -123,8 +123,8 @@ func absentCandidatesService(latency time.Duration, asked, lookups *atomic.Int64
 	for i := range 10 {
 		p.candidates = append(p.candidates, content.Candidate{SegmentID: "segment-" + strconv.Itoa(i), GenerationID: "gen"})
 	}
-	s := service(p, &fakeEmbeddings{})
-	s.Content.Baseline = latentBaseline{fakeBaseline: fakeBaseline{lookups: lookups}, latency: latency, asked: asked}
+	s := service(p)
+	s.Hydrator.Baseline = latentBaseline{fakeBaseline: fakeBaseline{lookups: lookups}, latency: latency, asked: asked}
 	s.Ranker = &scriptedRanker{answer: rerequest}
 	return s
 }

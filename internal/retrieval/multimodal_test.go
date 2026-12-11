@@ -241,7 +241,7 @@ func TestCrossModalImageSearchAndTextOnlyIsolation(t *testing.T) {
 					Spaces:     enc,
 					Projection: proj,
 					Ranker:     ranker,
-					Content:    content.Service{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
+					Hydrator:   content.Hydrator{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
 				}
 
 				res, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "red beacon top left", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "hybrid", Limit: 5, Modalities: modalities})
@@ -306,7 +306,7 @@ func TestCrossModalImageSearchAndTextOnlyIsolation(t *testing.T) {
 			Spaces:     enc,
 			Projection: proj,
 			Ranker:     ranker,
-			Content:    content.Service{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
+			Hydrator:   content.Hydrator{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
 		}
 		res, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "hybrid", Limit: 5})
 		if err != nil {
@@ -371,7 +371,7 @@ func TestCrossModalImageSearchAndTextOnlyIsolation(t *testing.T) {
 			Spaces:     &recordingEncoder{},
 			Projection: proj,
 			Ranker:     &filteredVisualRanker{},
-			Content:    content.Service{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
+			Hydrator:   content.Hydrator{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
 		}
 		res, err := svc.Search(context.Background(), searchScope, retrieval.Request{
 			Query:     "voiture",

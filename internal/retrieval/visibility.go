@@ -37,7 +37,7 @@ func (sv *server) recheckServed(ctx context.Context, q Request, served []plugins
 		}
 	}
 	sv.mu.Unlock()
-	allowed, err := sv.s.Content.RecheckHydration(ctx, sv.scope, candidates)
+	allowed, err := sv.s.Hydrator.RecheckHydration(ctx, sv.scope, candidates)
 	if err != nil {
 		return false, ErrUnavailable
 	}
@@ -62,7 +62,7 @@ func (s Service) recheckResult(ctx context.Context, scope corpus.Scope, seen map
 	for c := range seen {
 		candidates = append(candidates, c)
 	}
-	allowed, err := s.Content.RecheckHydration(ctx, scope, candidates)
+	allowed, err := s.Hydrator.RecheckHydration(ctx, scope, candidates)
 	if err != nil {
 		return nil, err
 	}

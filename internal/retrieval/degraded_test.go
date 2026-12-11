@@ -172,7 +172,7 @@ func TestHybridSearchIncludesCorporaWithoutVectors(t *testing.T) {
 				delete(missing, "rebuilding")
 			}
 			projection := &rebuildProjection{missing: missing, keywordScore: tc.keywordScore, tenantRanks: tc.tenantRanks, err: tc.indexErr}
-			s := service(&projection.fakeProjection, &fakeEmbeddings{})
+			s := service(&projection.fakeProjection)
 			s.Projection = projection
 			s.Routing = routes
 			s.Registry = rebuildingRegistry{routing: routes, missing: missing, absent: tc.absent, zeroCoverage: tc.zeroCoverage, stale: tc.stale, empty: tc.empty}

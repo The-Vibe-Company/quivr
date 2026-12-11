@@ -87,7 +87,7 @@ func TestSearchResolvesProfilesAndPinsAllRounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := service(&fakeProjection{candidates: []content.Candidate{{SegmentID: "a", GenerationID: "gen"}}}, &fakeEmbeddings{})
+	s := service(&fakeProjection{candidates: []content.Candidate{{SegmentID: "a", GenerationID: "gen"}}})
 	s.ProfilesRouter = pluginhttp.LiveRetriever{Live: live, Aliases: map[string]string{"default": "example.normal/default", "deep": "example.careful/deep"}}
 	profiles := s.Profiles()
 	if len(profiles) != 4 || profiles[0].FullName != "example.normal/default" || len(profiles[0].Aliases) != 1 || profiles[0].Aliases[0] != "default" {

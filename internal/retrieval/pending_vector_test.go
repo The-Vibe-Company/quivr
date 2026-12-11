@@ -34,7 +34,7 @@ func hybridService(proj retrieval.Projection, encode func(context.Context) ([]fl
 			}
 			return answer(map[string]any{"ranking": map[string]any{"hits": hits}})
 		}},
-		Content: content.Service{RecordStore: fakeRecords{}, Baseline: fakeBaseline{}, Blobs: fakeBlobs{}, Embeddings: &fakeEmbeddings{}},
+		Hydrator: content.Hydrator{Baseline: fakeBaseline{}, Blobs: fakeBlobs{}},
 	}
 }
 

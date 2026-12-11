@@ -322,7 +322,9 @@ type Service struct {
 	DisableProfileFallback bool
 	Routing                Routing
 	Projection             CandidateSearch
-	Content                content.Service
+	Hydrator               content.Hydrator
+	// QueryBlobs verifies image query input within its organization.
+	QueryBlobs content.BlobSource
 	// Thumbnails signs the thumbnail URLs a search with IncludeMedia returns;
 	// nil returns none.
 	Thumbnails ThumbnailSigner

@@ -210,7 +210,7 @@ func (f leadFixture) candidates(includeLead bool) []content.Candidate {
 
 // legacyLeads is the former two-step lead path: LeadSegments, then a
 // hydration of the lead segments as candidates of their own.
-func legacyLeads(ctx context.Context, reader content.Service, scope corpus.Scope, generation string, hits map[int]content.Hydrated) (map[string]string, error) {
+func legacyLeads(ctx context.Context, reader content.Hydrator, scope corpus.Scope, generation string, hits map[int]content.Hydrated) (map[string]string, error) {
 	var refs []content.LeadSegmentRef
 	seen := map[string]bool{}
 	for _, h := range hits {
@@ -274,7 +274,7 @@ func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 	if !store.HydrateIsAtomic(ctx, 200) || !store.HydrateIsAtomic(ctx, 1000) {
 		t.Fatal("sharded hydration must read one snapshot")
 	}
-	reader := content.Service{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	reader := content.Hydrator{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
 	batch := f.candidates(true)
 	if len(batch) != 200 {
 		t.Fatalf("fixture has %d candidates, want 200", len(batch))
@@ -595,7 +595,7 @@ func BenchmarkHydrateWarmLeads(b *testing.B) {
 	pool := adapterPool(b, ctx)
 	f := newLeadFixture(b, ctx, pool, 61)
 	counted, statements := leadCountedPool(b, ctx, pool)
-	reader := content.Service{Baseline: postgres.ProjectionStore{Pool: counted}, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	reader := content.Hydrator{Baseline: postgres.ProjectionStore{Pool: counted}, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
 	for _, mode := range []string{"inline", "two_step"} {
 		b.Run(mode, func(b *testing.B) {
 			batch := f.candidates(mode == "inline")
@@ -668,7 +668,7 @@ func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
 		t.Fatalf("streamed %d candidates, hydrated %d of %d; want every candidate streamed as hydrated", len(streamed), len(found), len(batch))
 	}
 
-	reader := content.Service{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	reader := content.Hydrator{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
 	var want map[int]content.Hydrated
 	for _, run := range []struct {
 		name     string

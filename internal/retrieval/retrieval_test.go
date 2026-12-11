@@ -148,9 +148,9 @@ func (f *fakeEmbeddings) EnrichmentProgress(context.Context, string, string, str
 // service answers searches through a retrieval plugin that asks, like
 // core.retrieve, for the candidates of the search's mode and ranks them as
 // served.
-func service(p *fakeProjection, e *fakeEmbeddings) retrieval.Service {
+func service(p *fakeProjection) retrieval.Service {
 	return retrieval.Service{Embedder: fakeEmbedder{}, Routing: fakeRouting{}, Projection: p, Ranker: &scriptedRanker{answer: passthrough}, Registry: spaceList{},
-		Content: content.Service{RecordStore: fakeRecords{}, Baseline: fakeBaseline{}, Blobs: fakeBlobs{}, Embeddings: e}}
+		Hydrator: content.Hydrator{Baseline: fakeBaseline{}, Blobs: fakeBlobs{}}}
 }
 
 var searchScope = corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
@@ -166,7 +166,7 @@ func TestSearchFillsPageWhileSegmentsHaveDuplicateObjects(t *testing.T) {
 			p.candidates = append(p.candidates, content.Candidate{SegmentID: id, GenerationID: "gen"})
 		}
 	}
-	out, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "lexical", Limit: retrieval.MaxLimit, CorpusIDs: []string{"corpus"}})
+	out, err := service(p).Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "lexical", Limit: retrieval.MaxLimit, CorpusIDs: []string{"corpus"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,8 +204,8 @@ func TestSearchStaleCandidatesConsumeTheCandidateBudget(t *testing.T) {
 	search := func(p *fakeProjection) int {
 		t.Helper()
 		lookups := &atomic.Int64{}
-		s := service(p, &fakeEmbeddings{})
-		s.Content.Baseline = fakeBaseline{lookups: lookups}
+		s := service(p)
+		s.Hydrator.Baseline = fakeBaseline{lookups: lookups}
 		out, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "lexical", Limit: retrieval.MaxLimit, CorpusIDs: []string{"corpus"}})
 		if err != nil {
 			t.Fatal(err)
@@ -232,8 +232,8 @@ func TestServingAsksTheSameIndexQueryAndReadsOnlyWhatItKeeps(t *testing.T) {
 		p.candidates = append(p.candidates, content.Candidate{SegmentID: "segment-" + strconv.Itoa(i), GenerationID: "gen"})
 	}
 	reads := &atomic.Int64{}
-	s := service(p, &fakeEmbeddings{})
-	s.Content.Blobs = countingBlobs{reads: reads}
+	s := service(p)
+	s.Hydrator.Blobs = countingBlobs{reads: reads}
 	out, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "hybrid", Limit: 10, CorpusIDs: []string{"corpus"}})
 	if err != nil {
 		t.Fatal(err)
@@ -267,13 +267,13 @@ func TestSearchFiltersNeedProjectedGeneration(t *testing.T) {
 			q := retrieval.Request{Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"corpus"}}
 			c.set(&q, c.values)
 			p := &fakeProjection{candidates: []content.Candidate{{SegmentID: "segment", GenerationID: "gen"}}}
-			if _, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, q); err != nil {
+			if _, err := service(p).Search(context.Background(), searchScope, q); err != nil {
 				t.Fatal(err)
 			}
 			if len(p.searched) != 1 || !slices.Equal(c.get(p.searched[0]), c.values) {
 				t.Fatalf("projection queried with %+v, want the %s filter %v", p.searched, c.name, c.values)
 			}
-			legacy := service(p, &fakeEmbeddings{})
+			legacy := service(p)
 			legacy.Routing = fakeRouting{unprojected: true}
 			if _, err := legacy.Search(context.Background(), searchScope, q); !errors.Is(err, c.unprojected) {
 				t.Fatalf("filtered search on an unprojected generation = %v, want %v", err, c.unprojected)
@@ -287,7 +287,7 @@ func TestSearchFiltersNeedProjectedGeneration(t *testing.T) {
 			}
 			for _, values := range c.invalid {
 				c.set(&q, values)
-				if _, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, q); !errors.Is(err, retrieval.ErrUnsupported) {
+				if _, err := service(p).Search(context.Background(), searchScope, q); !errors.Is(err, retrieval.ErrUnsupported) {
 					t.Errorf("%s filter %q = %v, want ErrUnsupported", c.name, values, err)
 				}
 			}

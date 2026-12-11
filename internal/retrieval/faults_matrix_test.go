@@ -386,10 +386,9 @@ func TestSearchFaultInjectionMatrixAndDegradedHeaderAccuracy(t *testing.T) {
 							Spaces:         &matrixEncoder{fault: encoderFault},
 							Projection:     &matrixProjection{fault: projectionFault},
 							ProfilesRouter: matrixRouter{rerankerFault: rerankerFault},
-							Content: content.Service{
-								RecordStore: fakeRecords{},
-								Baseline:    &matrixBaseline{fault: hydrationFault},
-								Blobs:       fakeBlobs{},
+							Hydrator: content.Hydrator{
+								Baseline: &matrixBaseline{fault: hydrationFault},
+								Blobs:    fakeBlobs{},
 							},
 						}
 						handler, err := httpapi.New(nil, content.Service{}, svc, uploads.Service{}, keys, []byte("cursor-key-0123456789abcdef0123456789"))
@@ -452,10 +451,9 @@ func TestSearchFaultInjectionMatrixAndDegradedHeaderAccuracy(t *testing.T) {
 				Spaces:         &matrixEncoder{fault: &faultController{kind: faultNone}},
 				Projection:     &matrixProjection{fault: &faultController{kind: faultNone}},
 				ProfilesRouter: matrixRouter{rerankerFault: rerankerFault},
-				Content: content.Service{
-					RecordStore: fakeRecords{},
-					Baseline:    &matrixBaseline{fault: &faultController{kind: faultNone}},
-					Blobs:       fakeBlobs{},
+				Hydrator: content.Hydrator{
+					Baseline: &matrixBaseline{fault: &faultController{kind: faultNone}},
+					Blobs:    fakeBlobs{},
 				},
 			}
 			handler, err := httpapi.New(nil, content.Service{}, svc, uploads.Service{}, keys, []byte("cursor-key-0123456789abcdef0123456789"))

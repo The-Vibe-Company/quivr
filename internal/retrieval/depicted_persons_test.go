@@ -53,7 +53,7 @@ func TestCandidateCommonMetadataPersonsFollowPluginAPI(t *testing.T) {
 				Routing:    spaceRouting{"corpus": gen},
 				Projection: proj,
 				Ranker:     ranker,
-				Content:    content.Service{Baseline: &personsBaseline{meta: tc.meta}, Blobs: richBlobs{}},
+				Hydrator:   content.Hydrator{Baseline: &personsBaseline{meta: tc.meta}, Blobs: richBlobs{}},
 			}
 			if _, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5}); err != nil {
 				t.Fatalf("Search: %v", err)

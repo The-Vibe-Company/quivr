@@ -99,7 +99,7 @@ func (spaceList) VectorSpaces(context.Context, string, string) (content.Generati
 }
 
 func rankedService(p *fakeProjection, r *scriptedRanker) retrieval.Service {
-	s := service(p, &fakeEmbeddings{})
+	s := service(p)
 	s.Ranker, s.Registry = r, spaceList{}
 	return s
 }
@@ -388,11 +388,9 @@ func TestMultiRequestRoundExecutesConcurrentlyAndCoalescesHydration(t *testing.T
 					Projection: proj,
 					Ranker:     r,
 					Registry:   spaceList{},
-					Content: content.Service{
-						RecordStore: fakeRecords{},
-						Baseline:    fakeBaseline{lookups: lookups},
-						Blobs:       countingBlobs{reads: reads},
-						Embeddings:  &fakeEmbeddings{},
+					Hydrator: content.Hydrator{
+						Baseline: fakeBaseline{lookups: lookups},
+						Blobs:    countingBlobs{reads: reads},
 					},
 				}
 				ctx := t.Context()
@@ -488,7 +486,7 @@ func TestMultiRequestRoundExecutesConcurrentlyAndCoalescesHydration(t *testing.T
 					map[string]any{"primitive": "bm25", "query_text": q.Query.Text, "k": 2},
 				}})
 			}},
-			Content: content.Service{RecordStore: fakeRecords{}, Baseline: fakeBaseline{}, Blobs: fakeBlobs{}, Embeddings: &fakeEmbeddings{}},
+			Hydrator: content.Hydrator{Baseline: fakeBaseline{}, Blobs: fakeBlobs{}},
 		}
 		_, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "lanterne", CorpusIDs: []string{"corpus"}, Profile: "default"})
 		if !errors.Is(err, retrieval.ErrQueryTooLong) {
@@ -535,7 +533,7 @@ func TestMultiRequestRoundExecutesConcurrentlyAndCoalescesHydration(t *testing.T
 				Projection: proj,
 				Ranker:     &scriptedRanker{answer: fusion},
 				Registry:   spaceList{},
-				Content:    content.Service{RecordStore: fakeRecords{}, Baseline: fakeBaseline{}, Blobs: fakeBlobs{}, Embeddings: &fakeEmbeddings{}},
+				Hydrator:   content.Hydrator{Baseline: fakeBaseline{}, Blobs: fakeBlobs{}},
 			}
 			res, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "lanterne", CorpusIDs: []string{"corpus"}, Profile: "default"})
 			if err != nil {

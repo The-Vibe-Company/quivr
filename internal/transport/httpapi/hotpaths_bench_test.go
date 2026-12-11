@@ -125,7 +125,7 @@ func hotPathFixture(b *testing.B, k int) (http.Handler, []hotPathRequest) {
 	handler, err := httpapi.New(knownCorpora{}, content.Service{
 		Catalog: store, Facets: store, RecordStore: lookup, Versions: lookup, Blobs: lookup,
 	}, retrieval.Service{Ranker: search, Routing: routes, Projection: search, Registry: search, Spaces: search,
-		Content: content.Service{Baseline: hydrator}}, uploads.Service{},
+		Hydrator: content.Hydrator{Baseline: hydrator}}, uploads.Service{},
 		map[string]corpus.Scope{observer: {Organization: "org_a", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}}, catalogCursorKey)
 	if err != nil {
 		b.Fatal(err)

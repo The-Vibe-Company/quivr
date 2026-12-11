@@ -16,7 +16,7 @@ import (
 // Engine adapter tests own matching; this test never fakes that behavior.
 func TestMetadataFiltersExcludeRoutesAndSurvivePluginRounds(t *testing.T) {
 	p := &fakeProjection{}
-	s := service(p, &fakeEmbeddings{})
+	s := service(p)
 	a := content.Generation{ID: "gen", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", MetadataProjected: true, ItemKeywordsProjected: true, Fields: []corpus.Field{{Name: "urgency", Type: "number", Roles: []string{"filter"}}}}
 	b := a
 	b.Fields = nil
@@ -64,7 +64,7 @@ func (r *personsRouting) PersonsComplete(_ context.Context, _ string, generation
 // One read per fence, regardless of the number of admitted Corpora. A
 // previous writer can invalidate a different generation during ranking.
 func TestPersonsSearchChecksTheWholeSelectionBeforeAndAfterRanking(t *testing.T) {
-	s := service(&fakeProjection{}, &fakeEmbeddings{})
+	s := service(&fakeProjection{})
 	g := content.Generation{ID: "one", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", MetadataProjected: true, PersonsProjected: true}
 	excluded := g
 	excluded.ID = "excluded"
@@ -94,7 +94,7 @@ func TestPersonsSearchChecksTheWholeSelectionBeforeAndAfterRanking(t *testing.T)
 // failed read is unavailable, not an empty or unfiltered result.
 func TestPersonsFilterRequiresEveryStoredVersionToBeProjected(t *testing.T) {
 	p := &fakeProjection{}
-	s := service(p, &fakeEmbeddings{})
+	s := service(p)
 	g := content.Generation{ID: "gen", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", MetadataProjected: true, ItemKeywordsProjected: true, PersonsProjected: true}
 	routing := &personsRouting{spaceRouting: spaceRouting{"a": g}, complete: map[string]bool{"gen": true}}
 	s.Routing = routing

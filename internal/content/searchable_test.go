@@ -1071,7 +1071,7 @@ func TestInlineLeadsShareTheExcerptPassAndFences(t *testing.T) {
 		}
 	}
 	svc := content.Service{Baseline: leads, Blobs: blobs, BlobCache: content.NewHydrationBlobCache(1 << 20)}
-	if !svc.HydratesLeads() {
+	if !svc.Hydrator().HydratesLeads() {
 		t.Fatal("a LeadHydrator's Service must report inline leads")
 	}
 	got, err := svc.Hydrate(ctx, scope, cs)
@@ -1109,7 +1109,7 @@ func TestInlineLeadsShareTheExcerptPassAndFences(t *testing.T) {
 
 	// A repository that does not inline leads never yields one.
 	plain := content.Service{Baseline: &leadRepo{fixtureHydrationRepo: repo, leads: leads.leads}, Blobs: blobs, BlobCache: content.NewHydrationBlobCache(1 << 20)}
-	if plain.HydratesLeads() {
+	if plain.Hydrator().HydratesLeads() {
 		t.Fatal("a repository without inline leads must not report them")
 	}
 	if got, err = plain.Hydrate(ctx, scope, cs); err != nil {

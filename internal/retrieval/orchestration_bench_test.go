@@ -107,7 +107,7 @@ func (c *latentControlPlane) VectorSpaces(ctx context.Context, _ string, id stri
 }
 
 func controlPlaneService(cp *latentControlPlane, r *scriptedRanker) retrieval.Service {
-	s := service(&fakeProjection{}, &fakeEmbeddings{})
+	s := service(&fakeProjection{})
 	s.Routing, s.Registry, s.Ranker = cp, cp, r
 	return s
 }
@@ -300,7 +300,7 @@ func TestEnforcedFallbackDedupe(t *testing.T) {
 			routes := spaceRouting{"healthy": healthy, "rebuilding": pluginGeneration("rebuilt-generation", true, "example.small@1")}
 			missing := map[string]bool{"rebuilding": true}
 			projection := &principalProjection{rebuildProjection: &rebuildProjection{missing: missing}}
-			s := service(&projection.fakeProjection, &fakeEmbeddings{})
+			s := service(&projection.fakeProjection)
 			s.Projection, s.Routing = projection, routes
 			s.Registry = rebuildingRegistry{routing: routes, missing: missing}
 			s.Spaces = &pluginEncoder{}
@@ -354,7 +354,7 @@ func TestEnforcedFallbackDedupe(t *testing.T) {
 			healthy.Spaces[1].Role = content.SpaceServed
 			routes := spaceRouting{"healthy": healthy, "rebuilding": pluginGeneration("rebuilt-generation", true, "example.small@1")}
 			missing := map[string]bool{"rebuilding": true}
-			s := service(&fakeProjection{}, &fakeEmbeddings{})
+			s := service(&fakeProjection{})
 			keywords := &stallingKeywords{rebuildProjection: &rebuildProjection{missing: missing}, stalled: make(chan struct{})}
 			s.Projection = keywords
 			s.Embedder = embedAfter{ready: keywords.stalled}
@@ -584,7 +584,7 @@ func attachmentSearch() (retrieval.Service, retrieval.Request, *attachmentBenchm
 			"": {{SegmentID: "seg-deep", GenerationID: gen.ID, Score: 0.9}},
 		}},
 		Ranker:         &attachmentBenchmarkRanker{richRanker{id: "example.attachments", apiRange: ">=0.24.0 <0.25.0"}},
-		Content:        content.Service{Baseline: &attachmentBenchmarkRepository{}, Blobs: richBlobs{}},
+		Hydrator:       content.Hydrator{Baseline: &attachmentBenchmarkRepository{}, Blobs: richBlobs{}},
 		ThumbnailBytes: reader,
 	}
 	q := retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 1}
@@ -635,7 +635,7 @@ func TestRoundAttachmentJoinsThumbnailOnLeadError(t *testing.T) {
 		s, q, _ := attachmentSearch()
 		reader := blockedAttachmentReader{started: make(chan struct{}), done: make(chan struct{})}
 		s.ThumbnailBytes = reader
-		s.Content.Baseline = &failingAttachmentLead{thumbnailStarted: reader.started}
+		s.Hydrator.Baseline = &failingAttachmentLead{thumbnailStarted: reader.started}
 		if _, err := s.Search(t.Context(), searchScope, q); !errors.Is(err, retrieval.ErrUnavailable) {
 			t.Fatalf("search error = %v, want unavailable from lead lookup", err)
 		}

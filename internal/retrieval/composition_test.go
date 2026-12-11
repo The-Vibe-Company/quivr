@@ -84,7 +84,7 @@ contributions:
 		t.Fatal(err)
 	}
 	projection := &fakeProjection{candidates: []content.Candidate{{SegmentID: "a", GenerationID: "gen", Score: 3}, {SegmentID: "stale-1", GenerationID: "gen"}, {SegmentID: "b", GenerationID: "gen", Score: 2}}}
-	s := service(projection, &fakeEmbeddings{})
+	s := service(projection)
 	registry := &countedSpaceList{}
 	s.Registry = registry
 	s.ProfilesRouter = pluginhttp.LiveRetriever{Live: live, Aliases: map[string]string{"default": "example.rerank/default"}}
@@ -185,7 +185,7 @@ func TestComposedCoreRetrieveProjectsOnlyInnerCandidates(t *testing.T) {
 			{SegmentID: "a", GenerationID: "gen", Score: 3},
 			{SegmentID: "b", GenerationID: "gen", Score: 2},
 		}}
-		s := service(p, &fakeEmbeddings{})
+		s := service(p)
 		s.ProfilesRouter = profileMap{"default": outer, "core.retrieve/default": inner}
 		got, err := s.Search(t.Context(), searchScope, retrieval.Request{
 			Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"corpus"}, Limit: 2,
@@ -303,7 +303,7 @@ func TestCompositionSharesDeadlineAndCost(t *testing.T) {
 				}
 				return answer(map[string]any{"ranking": map[string]any{"hits": []any{}}})
 			}
-			s := service(&fakeProjection{}, &fakeEmbeddings{})
+			s := service(&fakeProjection{})
 			if tc.name == "inner filter on legacy projection" {
 				s.Routing = fakeRouting{unprojected: true}
 			}

@@ -285,10 +285,9 @@ func testCancelledSearchesDoNotLeakGoroutinesOrFDs(t *testing.T) {
 		QueryVectors:   retrieval.NewQueryVectorCache(),
 		Projection:     cancelAwareProjection{},
 		ProfilesRouter: cancelAwareRouter{},
-		Content: content.Service{
-			RecordStore: fakeRecords{},
-			Baseline:    cancelAwareBaseline{},
-			Blobs:       cancelAwareBlobs{},
+		Hydrator: content.Hydrator{
+			Baseline: cancelAwareBaseline{},
+			Blobs:    cancelAwareBlobs{},
 		},
 	}
 

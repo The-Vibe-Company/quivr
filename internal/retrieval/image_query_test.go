@@ -217,10 +217,10 @@ func newImageSearch(apiRange string, imageQueries bool) imageSearch {
 		Projection: &spaceProjection{bySpace: map[string][]content.Candidate{imageSpace: {{SegmentID: "img-seg", GenerationID: gen.ID, Score: 0.9}}}},
 		Ranker:     ranker,
 		Thumbnails: recordingSigner{events: events},
-		Content: content.Service{Baseline: baseline, Blobs: fakeBlobs{}, BlobSource: imageBlobs{
+		Hydrator:   content.Hydrator{Baseline: baseline, Blobs: fakeBlobs{}}, QueryBlobs: imageBlobs{
 			"query-img": {ID: "query-img", MediaType: "image/jpeg", Blob: content.Blob{Key: "uploads/query-img", Size: 10, SHA256: "ab"}},
 			"query-pdf": {ID: "query-pdf", MediaType: "application/pdf", Blob: content.Blob{Key: "uploads/query-pdf", Size: 10, SHA256: "cd"}},
-		}},
+		},
 	}
 	return imageSearch{svc: svc, ranker: ranker, baseline: baseline, encoder: encoder, events: events}
 }
@@ -404,7 +404,7 @@ func TestImageQueryVerificationOverlapsBatchRouting(t *testing.T) {
 					g, err := base.Generation(ctx, scope.Organization, ids[0])
 					return []content.Generation{g}, []error{err}, nil
 				}}
-				s.svc.Content.BlobSource = gatedQueryBlobs{s.svc.Content.BlobSource, blobStarted, release}
+				s.svc.QueryBlobs = gatedQueryBlobs{s.svc.QueryBlobs, blobStarted, release}
 				done := make(chan error, 1)
 				go func() {
 					_, err := s.svc.Search(t.Context(), searchScope, retrieval.Request{QueryBlobID: tc.blobID, CorpusIDs: []string{"corpus"}, Limit: 5})

@@ -121,7 +121,7 @@ func TestModalityOmitPerfRoundDeferralAndSecondModalityRetry(t *testing.T) {
 				index.Visibility = vis
 				index.Modalities = res
 
-				s := service(nil, &fakeEmbeddings{})
+				s := service(nil)
 				s.Projection = retrieval.MetadataProjection{Projection: index}
 				ranker := &scriptedRanker{answer: fusion}
 				s.Ranker = ranker
@@ -247,7 +247,7 @@ func TestModalityOmitPerfHydrationGuardAndTargetedEncoding(t *testing.T) {
 		Routing:    fakeRouting{},
 		Projection: modalityOmitPerfLeakProjection{},
 		Ranker:     ranker,
-		Content:    content.Service{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
+		Hydrator:   content.Hydrator{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
 	}
 	res, err := svc.Search(t.Context(), searchScope, retrieval.Request{
 		Query:      "harbour",
@@ -294,8 +294,8 @@ type modalityOmitPerfRanker struct {
 	round    func(plugins.SearchRequest) []byte
 }
 
-func (r *modalityOmitPerfRanker) Manifest() *plugins.Manifest     { return r.manifest }
-func (r *modalityOmitPerfRanker) Configuration() json.RawMessage  { return nil }
+func (r *modalityOmitPerfRanker) Manifest() *plugins.Manifest    { return r.manifest }
+func (r *modalityOmitPerfRanker) Configuration() json.RawMessage { return nil }
 func (r *modalityOmitPerfRanker) Round(_ context.Context, req plugins.SearchRequest) ([]byte, error) {
 	return r.round(req), nil
 }

@@ -517,6 +517,11 @@ type BaselineRepository interface {
 	// with its structured reason, like BaselineProgress with quarantined.
 	QuarantineVersion(ctx context.Context, org, versionID string, reason Diagnostic) error
 	Promote(context.Context, string, Segmentation, Generation) error
+	HydrationStore
+}
+
+// HydrationStore is the read side of the canonical projection repository.
+type HydrationStore interface {
 	// Hydrate looks candidates up in one batch: at each candidate's index,
 	// its segment and the blob holding its Part text, or nothing when the
 	// caller may not read it or it is no longer current and routed.
@@ -1454,6 +1459,22 @@ type HydrationAtomicityChecker interface {
 	HydrateIsAtomic(ctx context.Context, candidates int) bool
 }
 
+// Hydrator reads the canonical text of authorized, current candidates. The
+// search path has no submission, materialization or publication capability.
+type Hydrator struct {
+	Baseline  HydrationStore
+	Blobs     BlobReader
+	BlobCache *HydrationBlobCache
+}
+
+func (s Service) Hydrator() Hydrator {
+	return Hydrator{Baseline: s.Baseline, Blobs: s.Blobs, BlobCache: s.BlobCache}
+}
+
+func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]Hydrated, error) {
+	return s.Hydrator().Hydrate(ctx, scope, cs)
+}
+
 // Hydrate rechecks candidates and reads their excerpts from canonical storage
 // as one batch: one lookup, one read per distinct uncached blob, then one recheck
 // when any uncached blob was read from canonical storage, while the lookup ran
@@ -1468,7 +1489,7 @@ type HydrationAtomicityChecker interface {
 // are rechecked like blobs.
 // The result holds, at each candidate's index, its hydration, or nothing when
 // the caller may not read it or it is no longer current.
-func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]Hydrated, error) {
+func (s Hydrator) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]Hydrated, error) {
 	if err := scope.Require(corpus.ActionContentHydrate); err != nil {
 		return nil, err
 	}
@@ -1593,13 +1614,13 @@ func (l *Located) applyTranscript(transcript transcriptMetadata) {
 
 // HydratesLeads reports whether Hydrate resolves Candidate.IncludeLead inline,
 // so callers need no separate LeadSegments lookup and lead hydration.
-func (s Service) HydratesLeads() bool {
+func (s Hydrator) HydratesLeads() bool {
 	h, ok := s.Baseline.(LeadHydrator)
 	return ok && h.HydratesLeads()
 }
 
 // RecheckHydration verifies currentness and access without rereading Parts.
-func (s Service) RecheckHydration(ctx context.Context, scope corpus.Scope, candidates []Candidate) (map[int]bool, error) {
+func (s Hydrator) RecheckHydration(ctx context.Context, scope corpus.Scope, candidates []Candidate) (map[int]bool, error) {
 	if err := scope.Require(corpus.ActionContentHydrate); err != nil {
 		return nil, err
 	}
@@ -1622,7 +1643,7 @@ func (s Service) RecheckHydration(ctx context.Context, scope corpus.Scope, candi
 
 // LeadSegments resolves the opening (lowest-ordinal) text segment ID per
 // segmentation when the underlying BaselineRepository supports it.
-func (s Service) LeadSegments(ctx context.Context, scope corpus.Scope, refs []LeadSegmentRef) (map[string]string, error) {
+func (s Hydrator) LeadSegments(ctx context.Context, scope corpus.Scope, refs []LeadSegmentRef) (map[string]string, error) {
 	if err := scope.Require(corpus.ActionContentHydrate); err != nil {
 		return nil, err
 	}
@@ -1643,7 +1664,7 @@ func (s Service) LeadSegments(ctx context.Context, scope corpus.Scope, refs []Le
 // failed read fails the batch at once and cancels its other reads. It also
 // reports whether any uncached blob had to be read from canonical storage.
 // A blob pre started reading during the lookup is taken from pre.
-func (s Service) excerpts(ctx context.Context, org string, located map[int]Located, pre *blobPrefetch) (_ map[int]string, _ bool, err error) {
+func (s Hydrator) excerpts(ctx context.Context, org string, located map[int]Located, pre *blobPrefetch) (_ map[int]string, _ bool, err error) {
 	var cutTime *atomic.Int64
 	if parent := trace.SpanFromContext(ctx); parent.IsRecording() {
 		var span trace.Span
@@ -2113,7 +2134,7 @@ type RangeBlobReader interface {
 // the size and SHA-256 that canonical storage recorded. A metadata key's
 // entry holds only the extensionsMetadata parsed from the blob, never its
 // raw JSON.
-func (s Service) readBlob(ctx context.Context, key blobCacheKey) (*blobCacheEntry, error) {
+func (s Hydrator) readBlob(ctx context.Context, key blobCacheKey) (*blobCacheEntry, error) {
 	read := func(ctx context.Context) (*blobCacheEntry, error) {
 		// An earlier flight may have admitted the blob since this batch missed.
 		if e := s.BlobCache.resident(key); e != nil {
@@ -2158,7 +2179,7 @@ func (s Service) readBlob(ctx context.Context, key blobCacheKey) (*blobCacheEntr
 // read cancels ctx, the lookup's context, with its error as cause. A nil
 // *blobPrefetch prefetches nothing.
 type blobPrefetch struct {
-	s   Service
+	s   Hydrator
 	org string
 	// ctx scopes the lookup and every prefetched read; cancel ends both.
 	ctx    context.Context
@@ -2176,7 +2197,7 @@ type prefetchedBlob struct {
 	err   error
 }
 
-func (s Service) newBlobPrefetch(ctx context.Context, org string) *blobPrefetch {
+func (s Hydrator) newBlobPrefetch(ctx context.Context, org string) *blobPrefetch {
 	p := &blobPrefetch{s: s, org: org, slots: make(chan struct{}, blobReadParallelism), reads: map[blobCacheKey]*prefetchedBlob{}}
 	p.ctx, p.cancel = context.WithCancelCause(ctx)
 	return p
