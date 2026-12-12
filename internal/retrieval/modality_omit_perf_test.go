@@ -186,15 +186,22 @@ func (modalityOmitPerfLeakProjection) Search(ctx context.Context, _ []retrieval.
 // Only the lexical lookup omits its filter, so every consumer must inherit
 // its check. A rejected lookup must also stay discarded in later rounds.
 func TestSharedKeywordFallbackKeepsModalityChecks(t *testing.T) {
-	for _, wantForced := range []int32{0, 1} {
-		changed := wantForced == 1
-		t.Run(fmt.Sprintf("changed=%t", changed), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		changed, resolverPanics bool
+		wantForced              int32
+	}{
+		{name: "stable"},
+		{name: "new modality", changed: true, wantForced: 1},
+		{name: "resolver panics", resolverPanics: true, wantForced: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			healthy := pluginGeneration("healthy", true, "space", "example.large@1")
 			healthy.Spaces[1].Role = content.SpaceServed
 			rebuilding := pluginGeneration("gen", true, "example.small@1")
 			healthy.ModalityProjected, rebuilding.ModalityProjected = true, true
 			routes := spaceRouting{"healthy": healthy, "rebuilding": rebuilding}
-			p := &sharedKeywordProjection{changed: changed}
+			p := &sharedKeywordProjection{changed: tc.changed, resolverPanics: tc.resolverPanics}
 			s := service(nil)
 			s.Routing, s.Projection, s.Spaces = routes, p, &pluginEncoder{}
 			s.Registry = rebuildingRegistry{routing: routes, missing: map[string]bool{"rebuilding": true}}
@@ -203,8 +210,12 @@ func TestSharedKeywordFallbackKeepsModalityChecks(t *testing.T) {
 				if req.Round == 3 {
 					return passthrough(ctx, req)
 				}
+				spaces := []string{"space", "example.large@1"}
+				if req.Round == 2 {
+					spaces = spaces[:1]
+				}
 				var asks []plugins.CandidateRequest
-				for _, space := range []string{"space", "example.large@1"}[:3-req.Round] {
+				for _, space := range spaces {
 					asks = append(asks, plugins.CandidateRequest{Primitive: plugins.PrimitiveHybrid, Space: space, QueryText: req.Query.Text, K: 2})
 				}
 				return answer(map[string]any{"requests": asks})
@@ -220,7 +231,7 @@ func TestSharedKeywordFallbackKeepsModalityChecks(t *testing.T) {
 				t.Fatalf("got %d rounds, want 3", len(ranker.sent))
 			}
 			served := ranker.sent[2].Served
-			if len(served) != 3 || p.ordinary.Load() != 1 || p.forced.Load() != wantForced {
+			if len(served) != 3 || p.ordinary.Load() != 1 || p.forced.Load() != tc.wantForced {
 				t.Fatalf("served %d requests, keyword lookups %d ordinary, %d forced", len(served), p.ordinary.Load(), p.forced.Load())
 			}
 			for i, leg := range served {
@@ -235,10 +246,16 @@ func TestSharedKeywordFallbackKeepsModalityChecks(t *testing.T) {
 type sharedKeywordProjection struct {
 	content.CorpusModalityResolver
 	changed          bool
+	resolverPanics   bool
 	ordinary, forced atomic.Int32
 }
 
-func (p *sharedKeywordProjection) ModalityResolver() content.CorpusModalityResolver { return p }
+func (p *sharedKeywordProjection) ModalityResolver() content.CorpusModalityResolver {
+	if p.resolverPanics {
+		panic("resolver unavailable")
+	}
+	return p
+}
 func (p *sharedKeywordProjection) CorpusModalitiesCurrent(context.Context, string, map[string]uint8) (bool, error) {
 	return !p.changed, nil
 }
@@ -252,7 +269,7 @@ func (p *sharedKeywordProjection) Search(ctx context.Context, routes []retrieval
 	}
 	p.ordinary.Add(1)
 	retrieval.DeferRoundModality(ctx, p, scope.Organization, map[string]uint8{"rebuilding": content.ModalityMaskText})
-	if p.changed {
+	if p.changed || p.resolverPanics {
 		retrieval.NoteModalityOmitted(ctx)
 		return []content.Candidate{{SegmentID: "old", GenerationID: "gen", Score: 1}}, nil
 	}

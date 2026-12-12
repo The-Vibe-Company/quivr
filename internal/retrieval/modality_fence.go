@@ -133,12 +133,12 @@ func (r *roundModality) current(ctx context.Context) (bool, error) {
 	r.mu.Unlock()
 
 	for scope, expected := range snapshot {
-		resolver := scope.projection.ModalityResolver()
-		if resolver == nil {
-			return false, nil
-		}
 		var current bool
 		err := guard(ctx, "projection.modality_current", func() error {
+			resolver := scope.projection.ModalityResolver()
+			if resolver == nil {
+				return nil
+			}
 			var err error
 			current, err = resolver.CorpusModalitiesCurrent(ctx, scope.org, expected)
 			return err
