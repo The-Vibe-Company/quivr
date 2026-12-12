@@ -16,35 +16,32 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 // A search has already selected one space's names when checking that all
 // routes can be ranked together. Still check every graph in each generation.
 func (s *Store) ensureNamedVectors(ctx context.Context, g content.Generation, selectedSpace string, selected vectorNames) error {
-	if !g.SpacesProjected {
-		if s.RuntimeIndex == nil || g.SpaceID == "" {
-			return nil
-		}
-		// Older generations only reconcile the built-in graph.
-		g.Spaces = []content.GenerationSpace{{ID: g.SpaceID}}
-	}
-	if len(g.Spaces) == 0 || s.vectorsKnown(g, selectedSpace, selected) {
+	if s.vectorsKnown(g, selectedSpace, selected) {
 		return nil
 	}
 	return s.reconcileNamedVectors(ctx, g)
 }
 
-func (s *Store) vectorsKnown(g content.Generation, selectedSpace string, selected vectorNames) bool {
+func (s *Store) vectorKnown(collection, name string) bool {
 	if s.vectors == nil {
 		return false
+	}
+	_, ok := s.vectors.Load(collection + "/" + name)
+	return ok
+}
+
+func (s *Store) vectorsKnown(g content.Generation, selectedSpace string, selected vectorNames) bool {
+	if !g.SpacesProjected {
+		// Older generations only reconcile the built-in graph.
+		return s.RuntimeIndex == nil || g.SpaceID == "" || s.vectorKnown(g.Collection, legacyVector)
 	}
 	for _, sp := range g.Spaces {
 		names := selected
 		if sp.ID != selectedSpace || names.primary == "" {
 			names = s.namesForSpace(g, sp.ID)
 		}
-		if _, ok := s.vectors.Load(g.Collection + "/" + names.primary); !ok {
+		if !s.vectorKnown(g.Collection, names.primary) || names.crop != "" && !s.vectorKnown(g.Collection, names.crop) {
 			return false
-		}
-		if names.crop != "" {
-			if _, ok := s.vectors.Load(g.Collection + "/" + names.crop); !ok {
-				return false
-			}
 		}
 	}
 	return true
@@ -114,8 +111,12 @@ type namedVector struct {
 }
 
 func (s *Store) namedVectors(g content.Generation) []namedVector {
-	vectors := make([]namedVector, 0, len(g.Spaces))
-	for _, sp := range g.Spaces {
+	spaces := g.Spaces
+	if !g.SpacesProjected {
+		spaces = []content.GenerationSpace{{ID: g.SpaceID}}
+	}
+	vectors := make([]namedVector, 0, len(spaces))
+	for _, sp := range spaces {
 		index, tune := s.runtimeIndex(sp)
 		names := s.namesForSpace(g, sp.ID)
 		vectors = append(vectors, namedVector{names.primary, sp.Metric, index, tune})
