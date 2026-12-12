@@ -320,6 +320,30 @@ func (lease *IngestLease) bodyBuffer(size int) []byte {
 	return lease.body
 }
 
+// growBody copies a chunked request before offering its old buffer for
+// reuse. The largest doubling steps (128 KiB to 1 MiB) fit side by side.
+// Retire them first on eviction to preserve buffers for known lengths.
+func (lease *IngestLease) growBody(buf []byte, size int) []byte {
+	var old []byte
+	if lease != nil {
+		old = lease.body
+	}
+	grown := lease.bodyBuffer(size)[:len(buf)]
+	copy(grown, buf)
+
+	const minGrowthBuffer = maxRequestBytes >> (idleBodySlots - 1)
+	if cap(old) >= minGrowthBuffer {
+		clear(old[:cap(old)])
+		l := lease.limiter
+		l.mu.Lock()
+		if len(l.idleBodies) < idleBodySlots {
+			l.idleBodies = slices.Insert(l.idleBodies, 0, old)
+		}
+		l.mu.Unlock()
+	}
+	return grown
+}
+
 // Release returns the concurrency slot and all reserved bytes. The handler
 // and its zero-copy JSON spans must be finished with the payload by then.
 func (lease *IngestLease) Release() {
@@ -448,9 +472,7 @@ func readBoundedIngestBody(w http.ResponseWriter, r *http.Request, limit, reserv
 			if nextCap <= cap(buf) {
 				nextCap = cap(buf) + ingestChunkReadSize
 			}
-			grown := lease.bodyBuffer(nextCap)[:len(buf)]
-			copy(grown, buf)
-			buf = grown
+			buf = lease.growBody(buf, nextCap)
 		}
 		avail := cap(buf) - len(buf)
 		if lease != nil && int64(len(buf)) >= accounted && avail > ingestChunkReadSize {
