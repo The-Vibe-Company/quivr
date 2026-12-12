@@ -104,9 +104,12 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 					if rerankRound1Err != nil {
 						return nil, rerankRound1Err
 					}
-					return answer(map[string]any{"requests": []any{
-						map[string]any{"primitive": "profile", "profile": map[string]any{"name": "core.retrieve/default", "mode": "hybrid", "limit": 10}},
-					}})
+					return answer(map[string]any{
+						"requests": []any{
+							map[string]any{"primitive": "profile", "profile": map[string]any{"name": "core.retrieve/default", "mode": "hybrid", "limit": 10}},
+						},
+						"usage": map[string]any{"paid_calls": 1, "cost_cents": 0.25},
+					})
 				}
 				r2Calls.Add(1)
 				return rerankRound2(ctx, q)
@@ -198,6 +201,21 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 		})
 	})
 
+	t.Run("an empty default ranking still lets the reranker answer", func(t *testing.T) {
+		s, _, r2 := newPair(func(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
+			if len(q.Served) != 1 || len(q.Served[0].Candidates) != 0 {
+				t.Fatalf("want a served request with no candidates, got %+v", q.Served)
+			}
+			return answer(map[string]any{"ranking": map[string]any{"hits": []any{}}})
+		}, nil, 0)
+		s.Projection = &fakeProjection{}
+		ctx := visibility.WithPrincipals(context.Background(), []string{"reader"})
+		res, err := s.Search(ctx, searchScope, retrieval.Request{Query: "harbour", Mode: "lexical", CorpusIDs: []string{"corpus"}, Profile: "deep", Limit: 2})
+		if err != nil || r2.Load() != 1 || len(res.Hits) != 0 || len(res.Degraded) != 0 {
+			t.Fatalf("empty default: reranker calls=%d result=%+v err=%v", r2.Load(), res, err)
+		}
+	})
+
 	type accessCheck int
 	const (
 		allow accessCheck = iota
@@ -207,15 +225,17 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 		deny
 	)
 	for _, tc := range []struct {
-		name            string
-		outer, delivery accessCheck
-		fallback        bool
-		hits            []string
-		err             error
+		name                   string
+		inner, outer, delivery accessCheck
+		fallback               bool
+		hits                   []string
+		err                    error
 	}{
 		{name: "late", outer: delay, fallback: true, hits: []string{"a", "b"}},
 		{name: "canceled", outer: interrupt, err: retrieval.ErrUnavailable},
 		{name: "expired", outer: expire, err: retrieval.ErrDeadline},
+		{name: "denied", outer: deny},
+		{name: "denied inner", inner: deny},
 		{name: "revoked at delivery", outer: delay, delivery: deny, fallback: true},
 	} {
 		t.Run("access check "+tc.name, func(t *testing.T) {
@@ -228,7 +248,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 				}, nil, 0)
 				// The uncached blob read, both plugin transcripts and the
 				// final reply each ask the store to check access.
-				checks := []accessCheck{allow, allow, tc.outer, tc.delivery}
+				checks := []accessCheck{allow, tc.inner, tc.outer, tc.delivery}
 				s.Hydrator.Baseline = rerankAccess{allow: func() bool {
 					check := checks[0]
 					if len(checks) > 1 {
@@ -247,6 +267,9 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 				res, err := s.Search(ctx, searchScope, retrieval.Request{Query: "harbour", Mode: "lexical", CorpusIDs: []string{"corpus"}, Profile: "deep", Limit: 2})
 				if r1.Load() != 1 || r2.Load() != 0 {
 					t.Fatalf("reranker rounds r1=%d r2=%d; want 1, 0", r1.Load(), r2.Load())
+				}
+				if u := res.Usage; u == nil || u.PaidCalls != 1 || u.CostCents != 0.25 {
+					t.Fatalf("missing spend for the first round: %+v", u)
 				}
 				if !errors.Is(err, tc.err) {
 					t.Fatalf("got %v, want %v", err, tc.err)

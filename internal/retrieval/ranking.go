@@ -193,6 +193,17 @@ func (sv *server) canStartRound(ctx context.Context) bool {
 	return ctx.Err() == nil && (sv.fallback == nil || !sv.s.tooLateToRerank(ctx))
 }
 
+var errTranscriptDenied = errors.New("candidate transcript no longer visible")
+
+// An inner refusal must stop the enclosing plugin too. Only the outer search
+// returns an empty result, with the work already reported by all profiles.
+func (r *profileRun) deniedTranscript(rounds int) (Result, error) {
+	if len(r.ancestors) > 0 {
+		return Result{}, errTranscriptDenied
+	}
+	return r.withUsage(rounds), nil
+}
+
 // Each round may request candidates or rank candidates already served.
 // A refusal before invoking the plugin charges only the preceding rounds.
 func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.RetrievalSession, sv *server, budget bool) (Result, error) {
@@ -206,7 +217,7 @@ func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.Ret
 				return r.withUsage(round - 1), r.unserved(ctx, err)
 			}
 			if !allowed {
-				return r.result, nil
+				return r.deniedTranscript(round - 1)
 			}
 		}
 		// The visibility read can consume the remaining budget or outlive
@@ -242,6 +253,9 @@ func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.Ret
 		}
 		served, err := sv.serveRound(ctx, r.query, answer.Requests)
 		if err != nil {
+			if errors.Is(err, errTranscriptDenied) {
+				return r.deniedTranscript(round)
+			}
 			return r.withUsage(round), r.unserved(ctx, err)
 		}
 		session.Serve(invocationID(), answer.Requests, served)
