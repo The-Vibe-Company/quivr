@@ -1,5 +1,5 @@
 import type { ReactNode, Ref } from "react";
-import { Image as ImageIcon } from "@phosphor-icons/react";
+import { Image as ImageIcon, Waveform } from "@phosphor-icons/react";
 import { countLabel } from "../../lib/explore";
 import { PhotoSkeleton } from "../images/PhotoGrid";
 import { EmptyState, Notice } from "../ui";
@@ -11,13 +11,56 @@ const labels = {
   image: { error: "Les images ne s’affichent pas.", more: "Afficher plus d’images", unit: "image" },
   audio: { error: "Les enregistrements ne s’affichent pas.", more: "Afficher plus d’enregistrements", unit: "enregistrement" },
 };
+type PageMode = keyof typeof labels | "similar";
+
+function emptyMessage(mode: PageMode, filtered: boolean, imagesAbove: boolean): [title: string, detail: string] {
+  if (mode === "similar") {
+    return ["Aucune image similaire.", "Essayez une autre image de référence, ou élargissez aux autres corpus."];
+  }
+  if (mode === "audio") {
+    if (filtered) {
+      return ["Aucun passage pour ces critères.", "Essayez d’autres mots, élargissez la période ou retirez un filtre."];
+    }
+    return [
+      "Aucun enregistrement pour l’instant.",
+      "Importez un fichier MP3, WAV, M4A, OGG, FLAC ou WebM : sa transcription le rend cherchable, passage par passage.",
+    ];
+  }
+  if (imagesAbove) return ["Aucun texte pour ces critères.", "Les images trouvées sont disponibles ci-dessus."];
+  if (filtered) {
+    return [
+      mode === "image" ? "Aucune image pour ces critères." : "Aucun document pour ces critères.",
+      "Élargissez la période ou retirez un filtre pour voir plus de documents.",
+    ];
+  }
+  if (mode === "image") {
+    return ["Aucune image pour l’instant.", "Importez une image JPEG, PNG ou WebP ou connectez un dossier d’images."];
+  }
+  return ["Aucun document pour l’instant.", "Les documents de ce corpus apparaîtront ici dès leur arrivée."];
+}
+
+/** The view supplies the actions that can relax its current filters. */
+export function EmptyResults({ mode, filtered, imagesAbove, children }: {
+  mode: PageMode;
+  filtered: boolean;
+  imagesAbove: boolean;
+  children: ReactNode;
+}) {
+  const [title, detail] = emptyMessage(mode, filtered, imagesAbove);
+  const Icon = mode === "audio" ? Waveform : mode === "text" ? null : ImageIcon;
+  return (
+    <EmptyState className="empty-state" icon={Icon && <Icon size={26} aria-hidden="true" />} title={title} actions={children}>
+      {detail}
+    </EmptyState>
+  );
+}
 
 /** Keep existing cards mounted during refresh. Only the first read replaces
  * them with a skeleton, and a later page can fail without losing the list. */
 export function ResultPage({
   mode, results, shown, sentinel, clearImage, empty, children,
 }: {
-  mode: keyof typeof labels | "similar";
+  mode: PageMode;
   results: ReturnType<typeof useExplorerResults>;
   shown: number;
   sentinel: Ref<HTMLDivElement>;

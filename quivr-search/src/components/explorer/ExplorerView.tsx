@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Camera, ChartBar, Image as ImageIcon, MagnifyingGlass, UploadSimple, Waveform, X } from "@phosphor-icons/react";
+import { Camera, ChartBar, UploadSimple, X } from "@phosphor-icons/react";
 import {
   COMMON_TYPES,
   corpusNames,
@@ -35,12 +35,14 @@ import {
   formatImageTiming,
   type ImageItem,
 } from "../../lib/images";
-import { EmptyState, Notice } from "../ui";
+import { Notice } from "../ui";
 import { PhotoGrid as ImageGrid, PhotoSkeleton } from "../images/PhotoGrid";
-import { IMAGE_ACCEPT, useVisualQuery, type VisualQuery } from "../images/useVisualQuery";
+import { useVisualQuery } from "../images/useVisualQuery";
+import { corpusSelection, CorpusSwitcher } from "./CorpusSwitcher";
+import { ExplorerSearchBar } from "./ExplorerSearchBar";
 import { FacetColumn, FIRST } from "./Facets";
 import { Preview } from "./Preview";
-import { ResultPage } from "./ResultPage";
+import { EmptyResults, ResultPage } from "./ResultPage";
 import { useExplorerNavigation } from "./useExplorerNavigation";
 import { useExplorerResults } from "./useExplorerResults";
 import { useFacetCounts, useNow } from "./useFacetCounts";
@@ -63,7 +65,6 @@ const AudioResults = lazy(() => import("../audio/AudioResults").then((m) => ({ d
 const AudioPlayer = lazy(() => import("../audio/AudioPlayer").then((m) => ({ default: m.AudioPlayer })));
 const UploadAudio = lazy(() => import("../UploadAudio").then((m) => ({ default: m.UploadAudio })));
 
-const SEARCH_DELAY_MS = 180;
 const PhotoGrid = memo(ImageGrid);
 
 // The modes of the switcher: texts and images together, images alone in the
@@ -179,7 +180,10 @@ export function ExplorerView({
   // (?corpora=*), so a cold Explorer lists and counts at once instead of
   // waiting for the corpora, and their arrival asks for nothing again.
   const reading = useMemo(() => (allPicked ? EVERY_CORPUS : picked), [allPicked, picked]);
-  const single = picked.length === 1 ? corpora.find((c) => c.corpus_id === picked[0]) : undefined;
+  const { single, all, documents } = useMemo(
+    () => corpusSelection(corpora, picked, allPicked),
+    [corpora, picked, allPicked],
+  );
   const image = useVisualQuery({
     corpus: single?.corpus_id || corpus,
     disabled: importing || viewer !== null,
@@ -319,24 +323,6 @@ export function ExplorerView({
     onUnauthorized,
   });
 
-  // The corpora that do not fit scroll sideways, the edge faded while some
-  // remain hidden past it.
-  const switchRef = useRef<HTMLDivElement>(null);
-  const [switchOverflow, setSwitchOverflow] = useState(false);
-  useEffect(() => {
-    const element = switchRef.current;
-    if (!element) return;
-    const measure = () =>
-      setSwitchOverflow(element.scrollLeft + element.clientWidth < element.scrollWidth - 1);
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    element.addEventListener("scroll", measure, { passive: true });
-    return () => {
-      observer.disconnect();
-      element.removeEventListener("scroll", measure);
-    };
-  }, [narrow, corpora, listActive]);
-
   // The next page loads as the end of the list comes near, the button
   // staying as a fallback; a failed page waits for its "Réessayer". Only
   // coming near loads: rows a page puts back above the reader (by date)
@@ -405,13 +391,6 @@ export function ExplorerView({
   const corpusById = useMemo(() => new Map(corpora.map((c) => [c.corpus_id, c])), [corpora]);
   const nameOf = useCallback((id?: string) => (id && corpusById.get(id)?.name) || id || "", [corpusById]);
   const corpusOf = useCallback((item: ExploreItem) => picked.length > 1 ? nameOf(item.corpus_id) : "", [picked.length, nameOf]);
-  const all = allPicked || (corpora.length > 0 && corpora.every((c) => picked.includes(c.corpus_id)));
-  // How many documents the corpora picked hold, once each is counted.
-  const counted = corpora.filter((c) => picked.includes(c.corpus_id));
-  const documents =
-    counted.length === new Set(picked).size && counted.every((c) => c.documents !== undefined)
-      ? counted.reduce((n, c) => n + c.documents!, 0)
-      : undefined;
   // The timeline's counts, and its total, for the filters shown.
   const timelineCount = counts.get(TIMELINE_FIELD);
   const fresh = timelineCount?.current ? timelineCount : undefined;
@@ -530,115 +509,46 @@ export function ExplorerView({
     />
   );
 
-  const switcher = corpora.length > 1 && (
-    <div
-      className="explorer-switch"
-      role="group"
-      aria-label="Corpus"
-      ref={switchRef}
-      data-overflow={switchOverflow || undefined}
-    >
-      <button type="button" aria-pressed={all} onClick={() => onPicked([])}>
-        Tous
-        {corpora.every((c) => c.documents !== undefined) && (
-          <span className="explorer-switch-count">
-            {countLabel(corpora.reduce((n, c) => n + (c.documents || 0), 0))}
-          </span>
-        )}
-      </button>
-      {corpora.map((c) => (
-        <button
-          key={c.corpus_id}
-          type="button"
-          aria-pressed={!all && single?.corpus_id === c.corpus_id}
-          onClick={() => onPicked([c.corpus_id])}
-        >
-          {c.name}
-          {c.documents !== undefined && <span className="explorer-switch-count">{countLabel(c.documents)}</span>}
-        </button>
-      ))}
-    </div>
-  );
-
+  const filtered = !!state.q || active > 0;
+  const importLabel = audioMode ? "Importer un fichier audio" : "Importer une image";
+  const openImport = () => audioMode ? setImportingAudio(true) : setImporting(true);
   const empty = shown === 0 && (
-    <EmptyState
-      className="empty-state"
-      icon={
-        gallery ? <ImageIcon size={26} aria-hidden="true" /> : audioMode ? <Waveform size={26} aria-hidden="true" /> : undefined
-      }
-      title={
-        visual
-          ? "Aucune image similaire."
-          : audioMode
-            ? state.q || active
-              ? "Aucun passage pour ces critères."
-              : "Aucun enregistrement pour l’instant."
-          : gallery
-            ? state.q || active
-              ? "Aucune image pour ces critères."
-              : "Aucune image pour l’instant."
-            : parallel && photos.length > 0
-              ? "Aucun texte pour ces critères."
-            : state.q || active
-              ? "Aucun document pour ces critères."
-              : "Aucun document pour l’instant."
-      }
-      actions={
+    <EmptyResults mode={pageMode} filtered={filtered} imagesAbove={parallel && photos.length > 0}>
+      {visual ? (
+        <button type="button" className="button" onClick={clearVisual}>
+          Effacer la recherche par image
+        </button>
+      ) : (
         <>
-          {visual && (
-            <button type="button" className="button" onClick={image.clear}>
-              Effacer la recherche par image
-            </button>
-          )}
-          {!visual && state.range && (
+          {state.range && (
             <button type="button" className="button" onClick={() => filter(() => ({ range: undefined, window: undefined }))}>
               Élargir la période
             </button>
           )}
-          {!visual && picks.length > 0 && (
+          {picks.length > 0 && (
             <button type="button" className="button" onClick={() => filter(() => ({ selection: {} }))}>
               Retirer les filtres
             </button>
           )}
-          {!visual && modality !== "all" && (
+          {modality !== "all" && (
             <button type="button" className="button" onClick={() => setModality("all")}>
               Tous les types
             </button>
           )}
-          {!visual && state.q && (
+          {state.q && (
             <button type="button" className="button" onClick={dropText}>
               Effacer la recherche
             </button>
           )}
-          {gallery && !visual && !state.q && !active && (
-            <button type="button" className="button" onClick={() => setImporting(true)}>
+          {(gallery || audioMode) && !filtered && (
+            <button type="button" className="button" onClick={openImport}>
               <UploadSimple size={16} aria-hidden="true" />
-              Importer une image
-            </button>
-          )}
-          {audioMode && !state.q && !active && (
-            <button type="button" className="button" onClick={() => setImportingAudio(true)}>
-              <UploadSimple size={16} aria-hidden="true" />
-              Importer un fichier audio
+              {importLabel}
             </button>
           )}
         </>
-      }
-    >
-      {visual
-        ? "Essayez une autre image de référence, ou élargissez aux autres corpus."
-        : audioMode
-          ? state.q || active
-            ? "Essayez d’autres mots, élargissez la période ou retirez un filtre."
-            : "Importez un fichier MP3, WAV, M4A, OGG, FLAC ou WebM : sa transcription le rend cherchable, passage par passage."
-        : parallel && photos.length > 0
-          ? "Les images trouvées sont disponibles ci-dessus."
-        : state.q || active
-          ? "Élargissez la période ou retirez un filtre pour voir plus de documents."
-          : gallery
-            ? "Importez une image JPEG, PNG ou WebP ou connectez un dossier d’images."
-            : "Les documents de ce corpus apparaîtront ici dès leur arrivée."}
-    </EmptyState>
+      )}
+    </EmptyResults>
   );
 
   const resultPage = (
@@ -736,8 +646,7 @@ export function ExplorerView({
               onCommitQuery={commitQuery}
               visual={visual}
               uploading={image.uploading}
-              gallery={gallery}
-              audio={audioMode}
+              modality={modality}
               documents={documents}
               clearImage={clearVisual}
               searchFile={image.searchFile}
@@ -767,17 +676,10 @@ export function ExplorerView({
                 <span>Demander à l’agent</span>
               </button>
             )}
-            {audioMode ? (
-              <button type="button" className="button explorer-import" onClick={() => setImportingAudio(true)}>
-                <UploadSimple size={16} aria-hidden="true" />
-                <span>Importer un fichier audio</span>
-              </button>
-            ) : (
-              <button type="button" className="button explorer-import" onClick={() => setImporting(true)}>
-                <UploadSimple size={16} aria-hidden="true" />
-                <span>Importer une image</span>
-              </button>
-            )}
+            <button type="button" className="button explorer-import" onClick={openImport}>
+              <UploadSimple size={16} aria-hidden="true" />
+              <span>{importLabel}</span>
+            </button>
           </div>
           {image.error && (
             <p className="explorer-note" data-tone="error" role="alert">
@@ -820,7 +722,9 @@ export function ExplorerView({
                 ))}
               </div>
             )}
-            {switcher}
+            {corpora.length > 1 && (
+              <CorpusSwitcher corpora={corpora} all={all} selected={single?.corpus_id} onPicked={onPicked} />
+            )}
             {!visual && (
               <button
                 type="button"
@@ -1069,156 +973,6 @@ export function ExplorerView({
 
   return <>{documentPage}{list}</>;
 }
-
-const ExplorerSearchBar = memo(function ExplorerSearchBar({
-  query,
-  onCommitQuery,
-  visual,
-  uploading,
-  gallery,
-  audio,
-  documents,
-  clearImage,
-  searchFile,
-}: {
-  query: string;
-  onCommitQuery: (query: string) => void;
-  visual: VisualQuery | null;
-  uploading: boolean;
-  gallery: boolean;
-  /** Searching recordings: the words are looked for in their transcripts. */
-  audio: boolean;
-  documents?: number;
-  clearImage: () => void;
-  searchFile: (file?: File) => Promise<void>;
-}) {
-  const [input, setInput] = useState(query);
-  const searchField = useRef<HTMLInputElement>(null);
-  const fileInput = useRef<HTMLInputElement>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const submitText = () => {
-    clearTimeout(timer.current);
-    onCommitQuery(input.trim());
-  };
-  useEffect(() => {
-    const typed = input.trim();
-    if (typed === query) return;
-    timer.current = setTimeout(() => onCommitQuery(typed), SEARCH_DELAY_MS);
-    return () => clearTimeout(timer.current);
-  }, [input, query, onCommitQuery]);
-
-  return (
-    <form
-      role="search"
-      className="explorer-search"
-      data-active={!!input || !!visual || undefined}
-      onSubmit={(event) => {
-        event.preventDefault();
-        submitText();
-      }}
-    >
-      <span className="explorer-search-icon" aria-hidden="true">
-        <MagnifyingGlass size={18} />
-      </span>
-      {visual && (
-        <span className="explorer-visual" role="status">
-          {visual.previewSrc ? (
-            <img src={visual.previewSrc} alt="" className="explorer-visual-thumb" />
-          ) : (
-            <span className="explorer-visual-thumb">
-              <ImageIcon size={14} aria-hidden="true" />
-            </span>
-          )}
-          <span className="explorer-visual-label">
-            <span className="explorer-visual-kind">
-              {uploading ? "Analyse de l’image…" : visual.kind === "similar" ? "Images similaires à" : "Recherche par image"}
-            </span>{" "}
-            <span className="explorer-visual-name">{visual.label}</span>
-          </span>
-          <button
-            type="button"
-            className="explorer-visual-clear"
-            aria-label="Effacer la recherche par image"
-            onClick={() => {
-              clearImage();
-              searchField.current?.focus();
-            }}
-          >
-            <X size={12} aria-hidden="true" />
-          </button>
-        </span>
-      )}
-      <input
-        id="explorer-search"
-        ref={searchField}
-        type="search"
-        aria-label="Chercher dans les documents"
-        placeholder={
-          visual
-            ? "Ou tapez des mots pour chercher par texte"
-            : gallery
-              ? "Décrire l’image cherchée : un lieu, un objet, une scène…"
-              : audio
-                ? "Chercher un passage dans les enregistrements"
-              : documents !== undefined
-                ? `Chercher dans ${countLabel(documents)} document${documents > 1 ? "s" : ""}`
-                : "Chercher dans les documents"
-        }
-        value={input}
-        maxLength={500}
-        autoComplete="off"
-        onChange={(event) => setInput(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && input) {
-            event.preventDefault();
-            setInput("");
-          }
-        }}
-      />
-      {input ? (
-        <button
-          type="button"
-          className="explorer-search-clear"
-          onClick={() => {
-            setInput("");
-            searchField.current?.focus();
-          }}
-        >
-          Effacer
-        </button>
-      ) : (
-        !visual && (
-          <kbd className="bar-kbd" aria-hidden="true">
-            /
-          </kbd>
-        )
-      )}
-      <input
-        ref={fileInput}
-        type="file"
-        accept={IMAGE_ACCEPT}
-        className="visually-hidden"
-        tabIndex={-1}
-        aria-label="Rechercher par image"
-        onChange={(event) => {
-          const chosen = event.target.files?.[0];
-          event.target.value = "";
-          if (chosen) void searchFile(chosen);
-        }}
-      />
-      <button
-        type="button"
-        className="explorer-camera"
-        title="Rechercher par image : choisissez ou déposez une photo"
-        disabled={uploading}
-        onClick={() => fileInput.current?.click()}
-      >
-        <Camera size={18} aria-hidden="true" />
-        <span className="visually-hidden">Rechercher par image</span>
-      </button>
-    </form>
-  );
-});
 
 /** One exclusion per corpus, with every field it lacks, or else why it was left out. */
 function mergeExclusions(list: Exclusion[]) {
