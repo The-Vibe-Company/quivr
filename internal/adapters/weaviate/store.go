@@ -56,6 +56,7 @@ type Store struct {
 	shardMemo        generationShardMemo
 	// vectors remembers the named vectors known to exist, by collection.
 	vectors               *sync.Map
+	vectorNames           vectorNameMemo
 	vectorSchema          *semaphore.Weighted
 	pathseerSupported     atomic.Bool
 	rq1CenteringSupported atomic.Bool

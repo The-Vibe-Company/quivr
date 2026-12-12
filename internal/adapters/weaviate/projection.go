@@ -34,7 +34,9 @@ func (s *Store) searchCollection(ctx context.Context, routes []retrieval.Route, 
 		}
 		item := r.Generation.ItemKeywordsProjected && q.Field != retrieval.FieldLexical
 		key := strconv.FormatBool(item)
-		if q.Mode != "lexical" {
+		// A single route already forms its own partition. Resolve its
+		// graph only when the vector branch needs it.
+		if len(routes) > 1 && q.Mode != "lexical" {
 			key += "/" + s.VectorName(r.Generation, cmp.Or(q.Space, r.Generation.SpaceID))
 		}
 		if partitions[key] == nil {
@@ -109,12 +111,12 @@ func (s *Store) vectorBranch(ctx context.Context, routes []retrieval.Route, q re
 	var target, crop string
 	for _, r := range routes {
 		space := cmp.Or(q.Space, r.Generation.SpaceID)
-		name := s.VectorName(r.Generation, space)
-		if target != "" && name != target {
+		names := s.namesForSpace(r.Generation, space)
+		if target != "" && names.primary != target {
 			return searchBranch{}, "", errMixedVectorTargets
 		}
-		target, crop = name, cropVectorName(r.Generation, space)
-		if err := s.ensureVectors(ctx, r.Generation); err != nil {
+		target, crop = names.primary, names.crop
+		if err := s.ensureNamedVectors(ctx, r.Generation, space, names); err != nil {
 			return searchBranch{}, "", err
 		}
 	}
