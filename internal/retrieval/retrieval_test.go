@@ -148,9 +148,9 @@ func (f *fakeEmbeddings) EnrichmentProgress(context.Context, string, string, str
 // service answers searches through a retrieval plugin that asks, like
 // core.retrieve, for the candidates of the search's mode and ranks them as
 // served.
-func service(p *fakeProjection, e *fakeEmbeddings) retrieval.Service {
+func service(p *fakeProjection) retrieval.Service {
 	return retrieval.Service{Embedder: fakeEmbedder{}, Routing: fakeRouting{}, Projection: p, Ranker: &scriptedRanker{answer: passthrough}, Registry: spaceList{},
-		Content: content.Service{RecordStore: fakeRecords{}, Baseline: fakeBaseline{}, Blobs: fakeBlobs{}, Embeddings: e}}
+		Hydrator: content.Hydrator{Baseline: fakeBaseline{}, Blobs: fakeBlobs{}}}
 }
 
 var searchScope = corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
@@ -166,7 +166,7 @@ func TestSearchFillsPageWhileSegmentsHaveDuplicateObjects(t *testing.T) {
 			p.candidates = append(p.candidates, content.Candidate{SegmentID: id, GenerationID: "gen"})
 		}
 	}
-	out, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "lexical", Limit: retrieval.MaxLimit, CorpusIDs: []string{"corpus"}})
+	out, err := service(p).Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "lexical", Limit: retrieval.MaxLimit, CorpusIDs: []string{"corpus"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,8 +204,8 @@ func TestSearchStaleCandidatesConsumeTheCandidateBudget(t *testing.T) {
 	search := func(p *fakeProjection) int {
 		t.Helper()
 		lookups := &atomic.Int64{}
-		s := service(p, &fakeEmbeddings{})
-		s.Content.Baseline = fakeBaseline{lookups: lookups}
+		s := service(p)
+		s.Hydrator.Baseline = fakeBaseline{lookups: lookups}
 		out, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "lexical", Limit: retrieval.MaxLimit, CorpusIDs: []string{"corpus"}})
 		if err != nil {
 			t.Fatal(err)
@@ -232,8 +232,8 @@ func TestServingAsksTheSameIndexQueryAndReadsOnlyWhatItKeeps(t *testing.T) {
 		p.candidates = append(p.candidates, content.Candidate{SegmentID: "segment-" + strconv.Itoa(i), GenerationID: "gen"})
 	}
 	reads := &atomic.Int64{}
-	s := service(p, &fakeEmbeddings{})
-	s.Content.Blobs = countingBlobs{reads: reads}
+	s := service(p)
+	s.Hydrator.Blobs = countingBlobs{reads: reads}
 	out, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", Mode: "hybrid", Limit: 10, CorpusIDs: []string{"corpus"}})
 	if err != nil {
 		t.Fatal(err)
@@ -267,13 +267,13 @@ func TestSearchFiltersNeedProjectedGeneration(t *testing.T) {
 			q := retrieval.Request{Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"corpus"}}
 			c.set(&q, c.values)
 			p := &fakeProjection{candidates: []content.Candidate{{SegmentID: "segment", GenerationID: "gen"}}}
-			if _, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, q); err != nil {
+			if _, err := service(p).Search(context.Background(), searchScope, q); err != nil {
 				t.Fatal(err)
 			}
 			if len(p.searched) != 1 || !slices.Equal(c.get(p.searched[0]), c.values) {
 				t.Fatalf("projection queried with %+v, want the %s filter %v", p.searched, c.name, c.values)
 			}
-			legacy := service(p, &fakeEmbeddings{})
+			legacy := service(p)
 			legacy.Routing = fakeRouting{unprojected: true}
 			if _, err := legacy.Search(context.Background(), searchScope, q); !errors.Is(err, c.unprojected) {
 				t.Fatalf("filtered search on an unprojected generation = %v, want %v", err, c.unprojected)
@@ -287,7 +287,7 @@ func TestSearchFiltersNeedProjectedGeneration(t *testing.T) {
 			}
 			for _, values := range c.invalid {
 				c.set(&q, values)
-				if _, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, q); !errors.Is(err, retrieval.ErrUnsupported) {
+				if _, err := service(p).Search(context.Background(), searchScope, q); !errors.Is(err, retrieval.ErrUnsupported) {
 					t.Errorf("%s filter %q = %v, want ErrUnsupported", c.name, values, err)
 				}
 			}
@@ -299,6 +299,11 @@ func unit() []float32 {
 	v := make([]float32, 384)
 	v[0] = 1
 	return v
+}
+
+func indexer(p *fakeProjection, e *fakeEmbeddings) retrieval.Indexer {
+	return retrieval.Indexer{Routing: fakeRouting{}, Projection: p,
+		Content: content.Service{RecordStore: fakeRecords{}, Embeddings: e}}
 }
 
 func attachment(t *testing.T) (content.Version, content.Segmentation, []content.EmbeddingData) {
@@ -316,7 +321,7 @@ func attachment(t *testing.T) (content.Version, content.Segmentation, []content.
 func TestEnrichmentOfIneligibleVersionEndsWithoutTouchingProjection(t *testing.T) {
 	v, seg, data := attachment(t)
 	p, e := &fakeProjection{}, &fakeEmbeddings{eligible: []bool{false}}
-	if err := service(p, e).IndexEmbeddings(context.Background(), "org", v, seg, data); err != nil {
+	if err := indexer(p, e).IndexEmbeddings(context.Background(), "org", v, seg, data); err != nil {
 		t.Fatalf("ineligible enrichment = %v, want it to end", err)
 	}
 	if p.attached != 0 || e.commits != 0 {
@@ -327,7 +332,7 @@ func TestEnrichmentOfIneligibleVersionEndsWithoutTouchingProjection(t *testing.T
 func TestEnrichmentEndsWhenVersionLeavesEligibilityDuringAttachment(t *testing.T) {
 	v, seg, data := attachment(t)
 	p, e := &fakeProjection{attachErr: retrieval.ErrProjectionMissing}, &fakeEmbeddings{eligible: []bool{true, false}}
-	if err := service(p, e).IndexEmbeddings(context.Background(), "org", v, seg, data); err != nil {
+	if err := indexer(p, e).IndexEmbeddings(context.Background(), "org", v, seg, data); err != nil {
 		t.Fatalf("enrichment of a Version withdrawn mid-attachment = %v, want it to end", err)
 	}
 	if e.commits != 0 {
@@ -338,7 +343,7 @@ func TestEnrichmentEndsWhenVersionLeavesEligibilityDuringAttachment(t *testing.T
 func TestEnrichmentOfEligibleVersionWithMissingProjectionRetries(t *testing.T) {
 	v, seg, data := attachment(t)
 	p, e := &fakeProjection{attachErr: retrieval.ErrProjectionMissing}, &fakeEmbeddings{eligible: []bool{true}}
-	if err := service(p, e).IndexEmbeddings(context.Background(), "org", v, seg, data); !errors.Is(err, retrieval.ErrProjectionMissing) {
+	if err := indexer(p, e).IndexEmbeddings(context.Background(), "org", v, seg, data); !errors.Is(err, retrieval.ErrProjectionMissing) {
 		t.Fatalf("eligible Version without projection = %v, want a retryable error", err)
 	}
 }
@@ -346,7 +351,7 @@ func TestEnrichmentOfEligibleVersionWithMissingProjectionRetries(t *testing.T) {
 func TestEnrichmentOfEligibleVersionCommits(t *testing.T) {
 	v, seg, data := attachment(t)
 	p, e := &fakeProjection{}, &fakeEmbeddings{eligible: []bool{true}}
-	if err := service(p, e).IndexEmbeddings(context.Background(), "org", v, seg, data); err != nil {
+	if err := indexer(p, e).IndexEmbeddings(context.Background(), "org", v, seg, data); err != nil {
 		t.Fatal(err)
 	}
 	if p.attached != 1 || p.lexicalCalls != 0 || e.commits != 1 {
@@ -360,7 +365,7 @@ func TestIndexEmbeddingsWithLexicalUpdatesProjectionBeforeCommit(t *testing.T) {
 
 	// MetadataProjection delegates UpdateLexicalText to the underlying Projection.
 	p, e := &fakeProjection{}, &fakeEmbeddings{eligible: []bool{true}}
-	svc := service(p, e)
+	svc := indexer(p, e)
 	svc.Projection = retrieval.MetadataProjection{Projection: p}
 	if err := svc.IndexEmbeddingsWithLexical(context.Background(), "org", v, seg, data, updates); err != nil {
 		t.Fatalf("IndexEmbeddingsWithLexical failed: %v", err)
@@ -371,7 +376,7 @@ func TestIndexEmbeddingsWithLexicalUpdatesProjectionBeforeCommit(t *testing.T) {
 
 	// Transient lexical update failure must not commit enrichment.
 	pFail, eFail := &fakeProjection{lexicalErr: errors.New("weaviate patch failed")}, &fakeEmbeddings{eligible: []bool{true}}
-	if err := service(pFail, eFail).IndexEmbeddingsWithLexical(context.Background(), "org", v, seg, data, updates); err == nil {
+	if err := indexer(pFail, eFail).IndexEmbeddingsWithLexical(context.Background(), "org", v, seg, data, updates); err == nil {
 		t.Fatal("expected error when lexical projection update fails")
 	}
 	if eFail.commits != 0 {
@@ -380,7 +385,7 @@ func TestIndexEmbeddingsWithLexicalUpdatesProjectionBeforeCommit(t *testing.T) {
 
 	// Eligible version with missing projection during lexical update must retry.
 	pRetry, eRetry := &fakeProjection{lexicalErr: retrieval.ErrProjectionMissing}, &fakeEmbeddings{eligible: []bool{true}}
-	if err := service(pRetry, eRetry).IndexEmbeddingsWithLexical(context.Background(), "org", v, seg, data, updates); !errors.Is(err, retrieval.ErrProjectionMissing) {
+	if err := indexer(pRetry, eRetry).IndexEmbeddingsWithLexical(context.Background(), "org", v, seg, data, updates); !errors.Is(err, retrieval.ErrProjectionMissing) {
 		t.Fatalf("eligible version missing projection during lexical update = %v, want ErrProjectionMissing", err)
 	}
 	if eRetry.commits != 0 {
@@ -389,7 +394,7 @@ func TestIndexEmbeddingsWithLexicalUpdatesProjectionBeforeCommit(t *testing.T) {
 
 	// Withdrawn version during lexical update settles cleanly without committing.
 	pGone, eGone := &fakeProjection{lexicalErr: retrieval.ErrProjectionMissing}, &fakeEmbeddings{eligible: []bool{true, false}}
-	if err := service(pGone, eGone).IndexEmbeddingsWithLexical(context.Background(), "org", v, seg, data, updates); err != nil {
+	if err := indexer(pGone, eGone).IndexEmbeddingsWithLexical(context.Background(), "org", v, seg, data, updates); err != nil {
 		t.Fatalf("withdrawn version during lexical update = %v, want nil", err)
 	}
 	if eGone.commits != 0 {

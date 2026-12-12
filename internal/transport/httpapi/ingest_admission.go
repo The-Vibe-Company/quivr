@@ -2,24 +2,17 @@ package httpapi
 
 import (
 	"context"
-	"errors"
-	"io"
-	"mime"
-	"net/http"
-	"strconv"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
-
-	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 )
 
 const (
 	defaultIngestMaxConcurrent = 64
 	defaultIngestMaxBytes      = 64 << 20
 	defaultIngestQueueTimeout  = 50 * time.Millisecond
-	ingestChunkReadSize        = 32 << 10
+	idleBodySlots              = 4
 )
 
 // IngestAdmissionConfig configures generic, process-local in-flight HTTP
@@ -63,6 +56,7 @@ type IngestAdmission struct {
 	inFlight      int
 	inFlightBytes int64
 	waiters       []*ingestWaiter
+	idleBodies    [][]byte
 }
 
 // NewIngestAdmission builds a generic in-flight concurrency and byte limiter
@@ -97,6 +91,7 @@ func NewIngestAdmission(cfg IngestAdmissionConfig) *IngestAdmission {
 		maxQueue:      maxQueue,
 		queueTimeout:  queueTimeout,
 		now:           now,
+		idleBodies:    make([][]byte, 0, idleBodySlots),
 	}
 }
 
@@ -116,6 +111,7 @@ type IngestLease struct {
 	mu      sync.Mutex
 	bytes   int64
 	done    atomic.Bool
+	body    []byte
 }
 
 // Stats returns a consistent snapshot of the limiter's current state.
@@ -185,7 +181,7 @@ func (l *IngestAdmission) Acquire(ctx context.Context, estimatedBytes int64) (*I
 	select {
 	case <-w.ch:
 		if ctx.Err() != nil {
-			l.release(estimatedBytes)
+			l.release(estimatedBytes, nil)
 			return nil, l.retryAfter(), false
 		}
 		return &IngestLease{limiter: l, bytes: estimatedBytes}, 0, true
@@ -286,7 +282,8 @@ func (lease *IngestLease) ReleaseBytes(delta int64) {
 	l.mu.Unlock()
 }
 
-// Release returns the concurrency slot and all reserved bytes. Idempotent.
+// Release returns the concurrency slot and all reserved bytes. The handler
+// and its zero-copy JSON spans must be finished with the payload by then.
 func (lease *IngestLease) Release() {
 	if lease == nil || !lease.done.CompareAndSwap(false, true) {
 		return
@@ -295,11 +292,20 @@ func (lease *IngestLease) Release() {
 	reserved := lease.bytes
 	lease.bytes = 0
 	lease.mu.Unlock()
-	lease.limiter.release(reserved)
+	body := lease.body
+	lease.body = nil
+	clear(body[:cap(body)])
+	lease.limiter.release(reserved, body)
 }
 
-func (l *IngestAdmission) release(bytes int64) {
+func (l *IngestAdmission) release(bytes int64, body []byte) {
 	l.mu.Lock()
+	if body != nil {
+		if len(l.idleBodies) == idleBodySlots {
+			l.idleBodies = slices.Delete(l.idleBodies, 0, 1)
+		}
+		l.idleBodies = append(l.idleBodies, body)
+	}
 	l.inFlight--
 	l.inFlightBytes -= bytes
 	l.dispatchLocked()
@@ -334,127 +340,4 @@ func (l *IngestAdmission) retryAfterLocked() int {
 		sec = 2
 	}
 	return min(max(sec, 1), 5)
-}
-
-// acquireIngestPayload validates Content-Type, enforces Content-Length bounds,
-// acquires generic ingest admission BEFORE reading the body, and reads one
-// bounded UTF-8 payload. On success the caller MUST defer lease.Release().
-func (a *API) acquireIngestPayload(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, *IngestLease, bool) {
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" {
-		writeError(w, publicerr.UnsupportedMediaType, nil)
-		return nil, nil, false
-	}
-	if r.ContentLength > limit {
-		writeError(w, publicerr.RequestTooLarge, nil)
-		return nil, nil, false
-	}
-	var estimated int64
-	if r.ContentLength > 0 {
-		estimated = r.ContentLength
-	}
-	var lease *IngestLease
-	if a.ingestAdmission != nil {
-		var retryAfter int
-		var admitted bool
-		lease, retryAfter, admitted = a.ingestAdmission.Acquire(r.Context(), estimated)
-		if !admitted {
-			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-			writeError(w, publicerr.RateLimited, nil)
-			return nil, nil, false
-		}
-	}
-	transferred := false
-	defer func() {
-		if !transferred {
-			lease.Release()
-		}
-	}()
-	payload, ok := readBoundedIngestBody(w, r, limit, estimated, lease)
-	if !ok {
-		return nil, nil, false
-	}
-	transferred = true
-	return payload, lease, true
-}
-
-func readBoundedIngestBody(w http.ResponseWriter, r *http.Request, limit, reserved int64, lease *IngestLease) ([]byte, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	var buf []byte
-	if r.ContentLength > 0 && r.ContentLength <= limit {
-		// Exact-sized buffer avoids io.ReadAll doubling allocations (16 MiB for 10 MiB).
-		// Add 1 byte so the final Read observes EOF or triggers MaxBytesReader without growing.
-		buf = make([]byte, 0, r.ContentLength+1)
-	} else {
-		initial := min(limit, int64(4096))
-		if initial < 512 {
-			initial = 512
-		}
-		buf = make([]byte, 0, initial)
-	}
-	accounted := reserved
-	for {
-		if len(buf) == cap(buf) {
-			// Grow up to limit+1 without doubling past the configured body bound.
-			nextCap := cap(buf) * 2
-			maxCap := int(limit) + 1
-			if nextCap > maxCap {
-				nextCap = maxCap
-			}
-			if nextCap <= cap(buf) {
-				nextCap = cap(buf) + ingestChunkReadSize
-			}
-			grown := make([]byte, len(buf), nextCap)
-			copy(grown, buf)
-			buf = grown
-		}
-		avail := cap(buf) - len(buf)
-		if lease != nil && int64(len(buf)) >= accounted && avail > ingestChunkReadSize {
-			// For chunked bodies, read in bounded slices so excess bytes shed early.
-			avail = ingestChunkReadSize
-		}
-		n, err := r.Body.Read(buf[len(buf) : len(buf)+avail])
-		if err != nil {
-			var large *http.MaxBytesError
-			if errors.As(err, &large) {
-				writeError(w, publicerr.RequestTooLarge, nil)
-				return nil, false
-			}
-		}
-		if n > 0 {
-			newLen := int64(len(buf) + n)
-			if lease != nil && newLen > accounted {
-				delta := newLen - accounted
-				if retryAfter, ok := lease.Reserve(delta); !ok {
-					w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-					writeError(w, publicerr.RateLimited, nil)
-					return nil, false
-				}
-				accounted = newLen
-			}
-			buf = buf[:len(buf)+n]
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			deadline, hasDeadline := r.Context().Deadline()
-			if r.Method == "POST" && r.URL.Path == "/v0/records/batch" &&
-				(r.Context().Err() != nil || hasDeadline && !time.Now().Before(deadline)) {
-				// The connection's read deadline may fire before the context timer.
-				writeError(w, publicerr.ContentUnavailable, nil)
-			} else {
-				writeDecodeError(w, r, publicerr.MalformedJson)
-			}
-			return nil, false
-		}
-	}
-	if lease != nil && int64(len(buf)) < accounted {
-		lease.ReleaseBytes(accounted - int64(len(buf)))
-	}
-	if !utf8.Valid(buf) {
-		writeDecodeError(w, r, publicerr.MalformedJson)
-		return nil, false
-	}
-	return buf, true
 }

@@ -317,7 +317,7 @@ func TestMCPSearchReleasesAdmissionWhenTheRequestEnds(t *testing.T) {
 			route := &heldSearchRouting{arrived: make(chan struct{}, 4)}
 			limiter := httpapi.NewSearchAdmission(httpapi.SearchAdmissionConfig{})
 			server := mcpServerOver(t, func(s *lookupStore) content.RecordReader { return s },
-				retrieval.Service{Routing: route, ProfilesRouter: pluginhttp.LiveRetriever{Live: live}}, httpapi.WithSearchAdmission(limiter))
+				retrieval.Service{Routing: route, ProfilesRouter: pluginhttp.NewLiveRetriever(live, nil)}, httpapi.WithSearchAdmission(limiter))
 			header, call := mcpToolRPC(protocol, "search", map[string]any{"query": "library", "corpus_ids": []string{"corpus_a"}, "profile": "deep"})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()

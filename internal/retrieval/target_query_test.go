@@ -110,8 +110,8 @@ func TestModalityFilteredTextLegTargetsQueryEncoding(t *testing.T) {
 				Projection: &spaceProjection{bySpace: map[string][]content.Candidate{
 					"crossmodal.image.vision@1": {{SegmentID: "img-seg-1", GenerationID: gen.ID, Score: 0.9}},
 				}},
-				Ranker:  &twoLegRanker{},
-				Content: content.Service{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
+				Ranker:   &twoLegRanker{},
+				Hydrator: content.Hydrator{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
 			}
 			if tc.uncached {
 				svc.QueryVectors = nil

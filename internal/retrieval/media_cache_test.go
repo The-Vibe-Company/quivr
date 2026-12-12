@@ -36,7 +36,7 @@ func TestMintThumbnailsReusesSignatureForCurrentHits(t *testing.T) {
 	expires := time.Unix(1_800_000_000, 0)
 	calls := 0
 	s := Service{
-		Content: content.Service{Baseline: thumbnailRechecker{}},
+		Hydrator: content.Hydrator{Baseline: thumbnailRechecker{}},
 		Thumbnails: thumbnailSignFunc(func(_ context.Context, objectKey string, ttl time.Duration) (string, time.Time, error) {
 			calls++
 			if objectKey != key || ttl != 2*time.Minute {
@@ -69,8 +69,8 @@ func TestMintThumbnailsReusesSignatureForCurrentHits(t *testing.T) {
 
 // addressedThumbnails stores n distinct JPEG thumbnails under content-addressed
 // keys, as Blobs.Put names them, and returns their image hits.
-func addressedThumbnails(reader *fakeThumbnailReader, n int) []content.Hydrated {
-	hits := make([]content.Hydrated, n)
+func addressedThumbnails(reader *fakeThumbnailReader, n int) []*content.Hydrated {
+	hits := make([]*content.Hydrated, n)
 	for i := range hits {
 		data := append(bytes.Clone(testJPEG), byte(i))
 		key := content.Hash([]byte("org")) + "/sha256/" + content.Hash(data)
@@ -85,7 +85,7 @@ func addressedThumbnails(reader *fakeThumbnailReader, n int) []content.Hydrated 
 func TestAttachThumbnailsReadsThroughBlobCache(t *testing.T) {
 	reader := &fakeThumbnailReader{objects: map[string][]byte{}}
 	hydrated := addressedThumbnails(reader, 12)
-	s := Service{ThumbnailBytes: reader, Content: content.Service{BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}}
+	s := Service{ThumbnailBytes: reader, Hydrator: content.Hydrator{BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}}
 	var first []plugins.Candidate
 	for i := range 3 {
 		out := make([]plugins.Candidate, len(hydrated))
@@ -121,10 +121,10 @@ func TestAttachThumbnailsNeverCachesForgedBytes(t *testing.T) {
 	reader := &fakeThumbnailReader{objects: map[string][]byte{}}
 	key := content.Hash([]byte("org")) + "/sha256/" + content.Hash([]byte("other bytes"))
 	reader.objects[key] = testJPEG
-	s := Service{ThumbnailBytes: reader, Content: content.Service{BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}}
+	s := Service{ThumbnailBytes: reader, Hydrator: content.Hydrator{BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}}
 	for range 2 {
 		out := make([]plugins.Candidate, 1)
-		s.attachThumbnails(context.Background(), out, []content.Hydrated{imageHit(key)}, 1)
+		s.attachThumbnails(context.Background(), out, []*content.Hydrated{imageHit(key)}, 1)
 		if out[0].Thumbnail == nil || !bytes.Equal(out[0].Thumbnail.Data, testJPEG) {
 			t.Fatalf("thumbnail = %+v, want the bytes read", out[0].Thumbnail)
 		}
@@ -157,7 +157,7 @@ func TestAttachThumbnailsReadsOneWave(t *testing.T) {
 		reader := &fakeThumbnailReader{objects: map[string][]byte{}}
 		hydrated := addressedThumbnails(reader, plugins.MaxCandidateThumbnails+5)
 		gated := gatedThumbnailReader{fakeThumbnailReader: reader, release: make(chan struct{}), waiting: &atomic.Int64{}}
-		s := Service{ThumbnailBytes: gated, Content: content.Service{BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}}
+		s := Service{ThumbnailBytes: gated, Hydrator: content.Hydrator{BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}}
 		out := make([]plugins.Candidate, len(hydrated))
 		done := make(chan struct{})
 		go func() {
@@ -203,7 +203,7 @@ func BenchmarkAttachThumbnails30(b *testing.B) {
 		b.Run(fmt.Sprintf("warm=%v", warm), func(b *testing.B) {
 			s := Service{ThumbnailBytes: slow}
 			if warm {
-				s.Content.BlobCache = content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)
+				s.Hydrator.BlobCache = content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)
 				s.attachThumbnails(context.Background(), make([]plugins.Candidate, len(hydrated)), hydrated, len(hydrated))
 			}
 			for b.Loop() {

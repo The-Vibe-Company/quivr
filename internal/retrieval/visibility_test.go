@@ -19,10 +19,10 @@ func (refusedHydration) RecheckHydration(context.Context, corpus.Scope, []conten
 
 func TestVisibilityTranscriptRejectsExplicitRefusal(t *testing.T) {
 	sv := server{
-		s:        Service{Content: content.Service{Baseline: refusedHydration{}}},
+		s:        Service{Hydrator: content.Hydrator{Baseline: refusedHydration{}}},
 		scope:    corpus.Scope{Actions: []string{"content:read", "search:query"}},
 		timing:   &Phases{},
-		hydrated: map[string]hydratedCandidate{"segment": {Hydrated: content.Hydrated{Segment: content.Segment{ID: "segment"}, GenerationID: "generation"}}},
+		hydrated: map[string]hydratedCandidate{"segment": {value: &content.Hydrated{Segment: content.Segment{ID: "segment"}, GenerationID: "generation"}}},
 	}
 	allowed, err := sv.recheckServed(context.Background(), Request{}, []plugins.ServedRequest{{Candidates: []plugins.Candidate{{SegmentID: "segment"}}}})
 	if err != nil || allowed {

@@ -5,7 +5,7 @@ import type { ExploreItem } from "../../lib/explore";
 import { loadVersion } from "../../lib/recordCache";
 import { tokenize } from "../../lib/search";
 import { Highlight } from "../Highlight";
-import { dateOf, dayLabel } from "../explorer/WireList";
+import { dateOf, dayLabel } from "../explorer/wireDays";
 import "./audio.css";
 
 /**

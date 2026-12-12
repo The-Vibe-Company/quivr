@@ -2,12 +2,15 @@
 // corpora picked, newest first or as a search ranks them, narrowed by
 // metadata; the values each field offers and the timeline; and one document
 // with all it holds. The view's state lives in the address (THE-1204).
-import { APIError, readJSON, request, resolveSearchProfile } from "./search.ts";
+import { APIError, DEMO_SEARCH_TIMEOUT_MS, readJSON, request, requestSignal, resolveSearchProfile, responseError } from "./search.ts";
 import { diffWords } from "./diff.ts";
+import { reconcileRecordCache } from "./recordCache.ts";
 import type { AudioInfo } from "./audio.ts";
 import type { FeedItem } from "./feed";
 import type { Corpus, Exclusion, Field } from "./corpora";
 import type { Availability, SearchProfile, SearchResponse } from "../types";
+
+export { fetchRecordDetail, fetchVersion } from "./recordCache.ts";
 
 export type Scalar = string | number | boolean;
 
@@ -211,7 +214,7 @@ export function predicatesOf(selection: Selection, types: Map<string, Field["typ
 
 export type Sort = "recent" | "relevance";
 export type ExplorerProfile = "fast" | "deep";
-type SearchTarget = ExplorerProfile | "default";
+export type SearchTarget = ExplorerProfile | "default";
 
 /** The Explorer can switch modes when the engine offers two distinct profiles. */
 export function explorerProfiles(profiles: SearchProfile[]) {
@@ -320,50 +323,34 @@ type ExploreRequest = { modality?: Modality } & (
   | { cursor?: never; q: string; profile?: SearchTarget; limit?: number }
 );
 
-export const fetchExplore = (
+function exploreParams(
   corpora: string[],
   predicates: MetadataFilter[],
   { cursor, q, modality, profile, limit }: ExploreRequest,
+) {
+  return query(corpora, predicates, {
+    ...(cursor ? { cursor } : {}),
+    ...(q ? { q, ...(profile ? { profile } : {}), ...(limit !== undefined ? { limit: String(limit) } : {}) } : {}),
+    ...(modality === "image" || modality === "text" || modality === "audio" ? { modality } : {}),
+  });
+}
+
+function jsonPage(params: URLSearchParams, signal: AbortSignal | undefined, timeout: number | AbortSignal) {
+  return request<ExplorePage>(`/demo/explore?${params}`, undefined, signal, "GET", timeout);
+}
+
+export const fetchExplore = (
+  corpora: string[],
+  predicates: MetadataFilter[],
+  opts: ExploreRequest,
   signal?: AbortSignal,
 ) =>
-  request<ExplorePage>(
-    `/demo/explore?${query(corpora, predicates, {
-      ...(cursor ? { cursor } : {}),
-      ...(q ? { q, ...(profile ? { profile } : {}), ...(limit !== undefined ? { limit: String(limit) } : {}) } : {}),
-      ...(modality === "image" || modality === "text" || modality === "audio" ? { modality } : {}),
-    })}`,
-    undefined,
-    signal,
-    "GET",
-    q ? 40_000 : 35_000,
-  );
+  jsonPage(exploreParams(corpora, predicates, opts), signal, opts.q ? DEMO_SEARCH_TIMEOUT_MS : 35_000);
 
 export type ExploreStage = "fast" | "deep";
 
 export interface StreamExploreCallbacks {
   onStage?: (stage: ExploreStage, page: ExplorePage) => void;
-}
-
-const STREAM_SEARCH_TIMEOUT_MS = 40_000;
-
-function streamApiError(
-  status: number,
-  data?: { code?: string; message?: string; retryable?: boolean; field?: string },
-) {
-  if (data?.code === "demo_corpus_changed" && typeof location !== "undefined") location.reload();
-  return new APIError(
-    status,
-    data?.code === "query_too_long"
-      ? "Cette requête est trop longue. Raccourcissez-la."
-      : data?.code === "unsupported_search"
-        ? "La recherche par sens est indisponible. Réessayez par mots-clés."
-        : typeof data?.message === "string" && data.message
-          ? data.message
-          : "La demande a échoué.",
-    data?.retryable === true,
-    typeof data?.code === "string" ? data.code : "",
-    typeof data?.field === "string" ? data.field : "",
-  );
 }
 
 function parseSSEBlock(block: string): { event: string; data: string } | null {
@@ -380,6 +367,11 @@ function parseSSEBlock(block: string): { event: string; data: string } | null {
   }
   if (!dataLines.length) return null;
   return { event, data: dataLines.join("\n") };
+}
+
+/** A temporary failure can keep a previous result. A scope change cannot. */
+export function invalidatesExplorer(error: unknown) {
+  return error instanceof APIError && [401, 403, 409].includes(error.status);
 }
 
 /**
@@ -399,79 +391,49 @@ export async function streamExplore(
     await Promise.resolve();
     signal.throwIfAborted();
   }
-  const path = `/demo/explore/stream?${query(corpora, predicates, {
-    q: opts.q,
-    ...(opts.profile ? { profile: opts.profile } : {}),
-    ...(opts.limit !== undefined ? { limit: String(opts.limit) } : {}),
-    ...(opts.modality === "image" || opts.modality === "text" || opts.modality === "audio"
-      ? { modality: opts.modality }
-      : {}),
-  })}`;
-  let detach = () => {};
-  const deadline = AbortSignal.timeout(STREAM_SEARCH_TIMEOUT_MS);
-  let combined: AbortSignal = deadline;
-  if (signal && typeof AbortSignal.any === "function") {
-    combined = AbortSignal.any([signal, deadline]);
-  } else if (signal) {
-    const controller = new AbortController();
-    const abort = () => controller.abort(signal.reason);
-    const expire = () => controller.abort(deadline.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    deadline.addEventListener("abort", expire, { once: true });
-    detach = () => {
-      signal.removeEventListener("abort", abort);
-      deadline.removeEventListener("abort", expire);
-    };
-    combined = controller.signal;
-  }
-
-  let response: Response;
+  const params = exploreParams(corpora, predicates, opts);
+  const deadline = AbortSignal.timeout(DEMO_SEARCH_TIMEOUT_MS);
+  const { combined, detach } = requestSignal(signal, deadline);
   try {
-    response = await fetch(path, {
+    const response = await fetch(`/demo/explore/stream?${params}`, {
       method: "GET",
       headers: { Accept: "text/event-stream" },
       signal: combined,
     });
-  } catch (error) {
-    detach();
-    if (signal?.aborted) throw error;
-    throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
-  }
-
-  // Seamless fallback to JSON when the endpoint is absent or mocked without SSE.
-  if (response.status === 404 || response.status === 405 || response.status === 501) {
-    detach();
-    void response.body?.cancel().catch(() => {});
-    return fetchExplore(corpora, predicates, opts, signal);
-  }
-
-  if (!response.ok) {
-    let data: { code?: string; message?: string; retryable?: boolean; field?: string } | undefined;
-    try {
-      data = await readJSON(response);
-    } catch {
-      // Non-JSON error body: preserve HTTP status below.
-    } finally {
-      detach();
+    combined.throwIfAborted();
+    const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (response.ok && contentType === "text/event-stream" && response.body) {
+      return await readExploreStream(response.body, callbacks, signal);
     }
-    if (signal?.aborted) signal.throwIfAborted();
-    if (data) throw streamApiError(response.status, data);
+    // A missing endpoint or non-SSE success can be served by the JSON route.
+    if (response.ok || [404, 405, 501].includes(response.status)) {
+      void response.body?.cancel().catch(() => {});
+      return jsonPage(params, signal, deadline);
+    }
+
+    const data = await readJSON(response).catch(() => undefined);
+    signal?.throwIfAborted();
+    if (data) throw responseError(response.status, data);
     const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
     throw new APIError(
       response.status,
       retryable ? "Connexion interrompue. Réessayez dans un instant." : "La demande a échoué.",
       retryable,
     );
-  }
-
-  const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-  if (contentType !== "text/event-stream" || !response.body) {
+  } catch (error) {
+    if (signal?.aborted || error instanceof APIError) throw error;
+    throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
+  } finally {
     detach();
-    void response.body?.cancel().catch(() => {});
-    return fetchExplore(corpora, predicates, opts, signal);
   }
+}
 
-  const reader = response.body.getReader();
+async function readExploreStream(
+  body: ReadableStream<Uint8Array>,
+  callbacks: StreamExploreCallbacks,
+  signal?: AbortSignal,
+): Promise<ExplorePage> {
+  const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let latest: ExplorePage | undefined;
@@ -484,7 +446,10 @@ export async function streamExplore(
     if (event === "fast" || event === "deep") {
       const page = JSON.parse(rawData) as ExplorePage;
       if (event === "fast" && sawDeep) return;
-      if (event === "deep") sawDeep = true;
+      if (event === "deep") {
+        sawDeep = true;
+        if (latest) reconcileRecordCache(latest, page);
+      }
       latest = page;
       callbacks.onStage?.(event, page);
     } else if (event === "done") {
@@ -497,7 +462,7 @@ export async function streamExplore(
         retryable?: boolean;
         field?: string;
       };
-      streamError = streamApiError(payload.status ?? 503, payload);
+      streamError = responseError(payload.status ?? 503, payload);
     }
   };
 
@@ -549,13 +514,12 @@ export async function streamExplore(
     if (latest) return latest;
     throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
   } finally {
-    detach();
     void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 
   if (signal?.aborted) signal.throwIfAborted();
-  if (streamError && !latest) throw streamError;
+  if (streamError && (!latest || invalidatesExplorer(streamError))) throw streamError;
   if (latest) return latest;
   throw new APIError(503, "Connexion interrompue. Réessayez dans un instant.", true);
 }
@@ -715,9 +679,6 @@ export const fetchFacets = (
   );
 };
 
-export const fetchRecordDetail = (id: string, signal?: AbortSignal) =>
-  request<RecordDetail>(`/demo/explore/records/${encodeURIComponent(id)}`, undefined, signal);
-
 // Reusable French locale formatters hoisted to module scope so hot render
 // paths avoid allocating Intl formatters on every call.
 const periodMonthFormat = new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric", timeZone: "UTC" });
@@ -824,13 +785,6 @@ export function sizeLabel(bytes: number) {
   }
   return `${decimal1Format.format(n)} ${units[i]}`;
 }
-
-export const fetchVersion = (record: string, version: string, signal?: AbortSignal) =>
-  request<VersionDetail>(
-    `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(version)}`,
-    undefined,
-    signal,
-  );
 
 /** The value at a JSON Pointer (RFC 6901) in a document, or undefined. */
 export function pointerValue(doc: unknown, pointer: string): unknown {

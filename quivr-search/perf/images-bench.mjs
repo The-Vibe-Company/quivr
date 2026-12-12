@@ -229,6 +229,7 @@ async function measure(mod, scenario) {
     calls: requestCalls,
     lookupItems,
     items: items.length,
+    order: items.map((item) => item.record_id).join(","),
     captions: items.filter((i) => i.caption).length,
     total: result.total ?? result.data?.total,
   };
@@ -238,9 +239,9 @@ const median = (xs) => {
   const s = [...xs].sort((a, b) => a - b);
   return s[Math.floor(s.length / 2)];
 };
-const p90 = (xs) => {
+const percentile = (xs, p) => {
   const s = [...xs].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.ceil(s.length * 0.9) - 1)];
+  return s[Math.ceil(s.length * p) - 1];
 };
 
 const rows = [];
@@ -251,23 +252,26 @@ for (const scenario of SCENARIOS) {
     const order = i % 2 ? [...loaded].reverse() : loaded;
     for (const mod of order) results.get(mod.name).push(await measure(mod, scenario));
   }
+  const orders = new Set(loaded.flatMap((m) => results.get(m.name).map((r) => r.order)));
   for (const mod of loaded) {
     const r = results.get(mod.name);
     rows.push({
       scenario: scenario.name,
       module: mod.name,
       median_ms: Math.round(median(r.map((x) => x.ms))),
-      p90_ms: Math.round(p90(r.map((x) => x.ms))),
+      p90_ms: Math.round(percentile(r.map((x) => x.ms), 0.90)),
+      p95_ms: Math.round(percentile(r.map((x) => x.ms), 0.95)),
       upstream_calls: median(r.map((x) => x.calls)),
       lookup_items: median(r.map((x) => x.lookupItems)),
       items: median(r.map((x) => x.items)),
       captions: median(r.map((x) => x.captions)),
       total: median(r.map((x) => x.total)),
+      same_rows: orders.size === 1,
     });
   }
 }
 console.log(JSON.stringify({ samples, latency_ms: LATENCY, rows }, null, 2));
-const header = ["scenario", "module", "median_ms", "p90_ms", "upstream_calls", "lookup_items", "items", "captions", "total"];
+const header = ["scenario", "module", "median_ms", "p90_ms", "p95_ms", "upstream_calls", "lookup_items", "items", "captions", "total", "same_rows"];
 console.log(`| ${header.join(" | ")} |`);
 console.log(`| ${header.map(() => "---").join(" | ")} |`);
 for (const row of rows) console.log(`| ${header.map((h) => row[h]).join(" | ")} |`);

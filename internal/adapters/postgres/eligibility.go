@@ -4,6 +4,13 @@ package postgres
 // workers. It requires alias r (records); the Tombstone is Organization-scoped.
 const recordGoneSQL = `(r.withdrawn OR EXISTS(SELECT 1 FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id))`
 
+// revisionRecordSQL looks up the Record of accepted revision a. Order the
+// single-key array as in versionPublicationBatch so a plan cached before
+// ANALYZE does not scan the Organization for every revision.
+const revisionRecordSQL = `LATERAL (
+  SELECT * FROM records WHERE organization=a.organization AND id=ANY(ARRAY[a.record_id]) ORDER BY id
+ ) r`
+
 // eligibleVersionSQL is the canonical eligibility predicate for a Version that
 // retrieval, enrichment and Relation expansion may expose or link. Reusing one
 // definition keeps the guards from drifting apart.

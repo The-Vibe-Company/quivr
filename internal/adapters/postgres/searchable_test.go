@@ -125,8 +125,8 @@ func TestBaselinePromotionRollbackAndHydrationFences(t *testing.T) {
 		t.Fatal("retry duplicated readiness fact", events, err)
 	}
 	candidate := content.Candidate{SegmentID: seg.Segments[0].ID, GenerationID: g.ID}
-	search := retrieval.Service{Routing: store, Content: service, Projection: coverageIndex{candidate: candidate}, Ranker: coverageRanker{}}
-	search.Content.Blobs = &objectMemory{objects: map[string][]byte{"fixture/text": []byte("Atomic baseline")}}
+	search := retrieval.Service{Routing: store, Hydrator: service.Hydrator(), Projection: coverageIndex{candidate: candidate}, Ranker: coverageRanker{}}
+	search.Hydrator.Blobs = &objectMemory{objects: map[string][]byte{"fixture/text": []byte("Atomic baseline")}}
 	result, err := search.Search(ctx, scope, retrieval.Request{Query: "Atomic baseline", Mode: "lexical", CorpusIDs: []string{c.ID}})
 	if err != nil || len(result.Hits) != 1 || result.Hits[0].Segment.ID != candidate.SegmentID {
 		t.Fatalf("search must return the promoted segment %s: %+v, %v", candidate.SegmentID, result, err)

@@ -26,11 +26,26 @@ func (s RecordStore) SaveProjectionMetadata(ctx context.Context, org, versionID,
 // record_versions, supplies the reserved identity.
 // Each generation pins immutable mappings and Version input. Repeating a
 // publish repeats exactly these values, including when a plugin adds vectors.
-var projectionMetadataUpsertSQL = `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
- SELECT $1,k.version_id,$3,($4::text[])[k.ord]::jsonb FROM unnest($2::text[]) WITH ORDINALITY k(version_id,ord)
+var projectionMetadataUpsertSQL = metadataUpsertSQL(
+	`unnest($2::text[]) WITH ORDINALITY k(version_id,ord)`,
+	`FROM accepted_revisions a JOIN records r ON(r.organization,r.id)=(a.organization,a.record_id)
+ WHERE a.organization=$1 AND a.version_id=k.version_id AND`)
+
+// A generic plan prepared before ANALYZE can scan all Records for each
+// accepted revision. Order both point lookups as in versionPublicationBatch.
+// Keep all matching revisions until the shared writability fence is applied.
+var projectionMetadataOneSQL = metadataUpsertSQL(
+	`(SELECT ($2::text[])[1] AS version_id,1::bigint AS ord OFFSET 0) k`,
+	`FROM (SELECT organization,record_id,version_id FROM accepted_revisions
+  WHERE organization=$1 AND version_id=ANY(ARRAY[k.version_id]) ORDER BY version_id) a
+ CROSS JOIN `+revisionRecordSQL+`
+ WHERE`)
+
+func metadataUpsertSQL(source, revisions string) string {
+	return `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+ SELECT $1,k.version_id,$3,($4::text[])[k.ord]::jsonb FROM ` + source + `
  WHERE EXISTS(
- SELECT 1 FROM accepted_revisions a JOIN records r ON(r.organization,r.id)=(a.organization,a.record_id)
- WHERE a.organization=$1 AND a.version_id=k.version_id AND NOT ` + recordGoneSQL + `
+ SELECT 1 ` + revisions + ` NOT ` + recordGoneSQL + `
  AND (a.version_id=r.current_version_id OR a.version_id=r.desired_version_id)
  AND ($3=` + routedGenerationSQL("r.organization", "r.corpus_id") + ` OR EXISTS(
   SELECT 1 FROM operations o WHERE o.organization=r.organization AND o.corpus_id=r.corpus_id
@@ -39,6 +54,7 @@ var projectionMetadataUpsertSQL = `INSERT INTO projection_metadata(organization,
  ON CONFLICT(organization,version_id,generation_id) DO UPDATE SET data=EXCLUDED.data
  WHERE projection_metadata.data IS DISTINCT FROM EXCLUDED.data OR NOT projection_metadata.compact_indexed
     OR (EXCLUDED.filter_indexed AND NOT projection_metadata.filter_indexed)`
+}
 
 // SaveProjectionMetadataBatch records the catalog metadata of several
 // Versions of one generation with one fenced, writability-guarded upsert sent
@@ -70,7 +86,11 @@ func (s RecordStore) SaveProjectionMetadataBatch(ctx context.Context, org, gener
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err = execJournal(ctx, tx, org, projectionMetadataUpsertSQL, org, ids, generationID, values); err != nil {
+	query := projectionMetadataUpsertSQL
+	if len(ids) == 1 {
+		query = projectionMetadataOneSQL
+	}
+	if err = execJournal(ctx, tx, org, query, org, ids, generationID, values); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

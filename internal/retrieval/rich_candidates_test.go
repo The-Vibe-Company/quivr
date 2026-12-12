@@ -197,7 +197,7 @@ func TestCandidateTemporalNegotiation(t *testing.T) {
 			ranker := &richRanker{id: "example.temporal", apiRange: tc.apiRange}
 			service := retrieval.Service{
 				Routing: spaceRouting{"corpus": gen}, Projection: projection, Ranker: ranker,
-				Content: content.Service{Baseline: &richBaseline{temporal: anchor}, Blobs: richBlobs{}},
+				Hydrator: content.Hydrator{Baseline: &richBaseline{temporal: anchor}, Blobs: richBlobs{}},
 			}
 			result, err := service.Search(t.Context(), searchScope, retrieval.Request{
 				Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5,
@@ -274,7 +274,7 @@ func TestRichRetrievalCandidatesAndOptInLeadPassage(t *testing.T) {
 			Routing:    spaceRouting{"corpus": gen},
 			Projection: proj,
 			Ranker:     ranker,
-			Content:    content.Service{Baseline: base, Blobs: richBlobs{}},
+			Hydrator:   content.Hydrator{Baseline: base, Blobs: richBlobs{}},
 		}
 		if _, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5}); err != nil {
 			t.Fatalf("Search: %v", err)
@@ -305,7 +305,7 @@ func TestRichRetrievalCandidatesAndOptInLeadPassage(t *testing.T) {
 			Routing:    spaceRouting{"corpus": gen},
 			Projection: proj,
 			Ranker:     ranker,
-			Content:    content.Service{Baseline: base, Blobs: richBlobs{}},
+			Hydrator:   content.Hydrator{Baseline: base, Blobs: richBlobs{}},
 		}
 		if _, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5}); err != nil {
 			t.Fatalf("Search: %v", err)
@@ -327,7 +327,7 @@ func TestRichRetrievalCandidatesAndOptInLeadPassage(t *testing.T) {
 					Routing:    spaceRouting{"corpus": gen},
 					Projection: proj,
 					Ranker:     ranker,
-					Content:    content.Service{Baseline: base, Blobs: richBlobs{}},
+					Hydrator:   content.Hydrator{Baseline: base, Blobs: richBlobs{}},
 				}
 				if _, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5}); err != nil {
 					t.Fatalf("Search: %v", err)
@@ -368,7 +368,7 @@ func TestRichRetrievalCandidatesAndOptInLeadPassage(t *testing.T) {
 				"default":                outer,
 				"inner.retrieve/default": inner,
 			}},
-			Content: content.Service{Baseline: base, Blobs: richBlobs{}},
+			Hydrator: content.Hydrator{Baseline: base, Blobs: richBlobs{}},
 		}
 		if _, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 5}); err != nil {
 			t.Fatalf("Search: %v", err)

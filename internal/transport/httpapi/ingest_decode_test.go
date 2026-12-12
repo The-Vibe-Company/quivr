@@ -206,6 +206,8 @@ func TestDecodeIngestCommandMatchesJSONSchemaAndWireMapping(t *testing.T) {
 	maxRight := strings.Repeat("b", 128)
 	tooLongLeft := strings.Repeat("a", 33)
 	tooLongRight := strings.Repeat("b", 129)
+	// Command, extensions, namespace and data consume four levels themselves.
+	deepData := strings.Repeat("[", 9997) + strings.Repeat("]", 9997)
 
 	cases := []struct {
 		name string
@@ -215,6 +217,10 @@ func TestDecodeIngestCommandMatchesJSONSchemaAndWireMapping(t *testing.T) {
 		{
 			name: "inline text minimal",
 			raw:  `{"idempotency_key":"k1","source":{"corpus_id":"c1","namespace":"ns","record_key":"r1"},"content":{"kind":"text","text":"hello world"}}`,
+		},
+		{
+			name: "multibyte text and simple JSON escapes",
+			raw:  `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"Une forêt 山🌲\n\"a\/b\\c\"\b\f\r\tfin"}}`,
 		},
 		{
 			name: "inline text reversed keys and whitespace",
@@ -277,6 +283,8 @@ func TestDecodeIngestCommandMatchesJSONSchemaAndWireMapping(t *testing.T) {
 		{name: "extensions data is array", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"extensions":{"ns":{"schema_version":"1","data":[]}}}`},
 		{name: "extensions data is null", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"extensions":{"ns":{"schema_version":"1","data":null}}}`},
 		{name: "extensions missing schema_version", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"extensions":{"ns":{"data":{}}}}`},
+		{name: "extensions data over total JSON nesting limit", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"extensions":{"ns":{"schema_version":"1","data":{"n":` + deepData + `}}}}`},
+		{name: "extensions data number beyond float64", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"extensions":{"ns":{"schema_version":"1","data":{"n":1e309}}}}`},
 		{name: "provenance normalization rejected", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"provenance":{"normalization":{"plugin_id":"p","plugin_version":"1","plugin_api":"0.1","contribution":"normalizer","idempotency_key":"k","input_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}`},
 		{name: "provenance empty source_blob_id element", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"provenance":{"source_blob_ids":[""]}}`},
 		{name: "record_acl empty", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"record_acl":[]}`},
@@ -367,7 +375,7 @@ func TestDecodeIngestCommandMatchesJSONSchemaAndWireMapping(t *testing.T) {
 		{name: "truncated object", raw: `{"idempotency_key":"k"`},
 		{name: "trailing document", raw: `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"}} {}`},
 		{name: "schema error before syntax error", raw: `{"unknown":1, broken`},
-		{name: "unescaped control char", raw: "{\"idempotency_key\":\"k\",\"source\":{\"corpus_id\":\"c\",\"namespace\":\"n\",\"record_key\":\"r\"},\"content\":{\"kind\":\"text\",\"text\":\"a\nb\"}}"},
+		{name: "unescaped control char", raw: "{\"idempotency_key\":\"k\",\"source\":{\"corpus_id\":\"c\",\"namespace\":\"n\",\"record_key\":\"r\"},\"content\":{\"kind\":\"text\",\"text\":\"multibyte forêt\nbefore the end\"}}"},
 	}
 
 	for _, tc := range cases {
@@ -378,7 +386,9 @@ func TestDecodeIngestCommandMatchesJSONSchemaAndWireMapping(t *testing.T) {
 			}
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				wantCmd, wantErr := referenceDecodeIngestCommand(t, []byte(tc.raw), checkSyntax)
-				gotCmd, gotErr := decodeIngestCommand([]byte(tc.raw), checkSyntax)
+				raw := []byte(tc.raw)
+				gotCmd, gotErr := decodeIngestCommand(raw, checkSyntax)
+				clear(raw) // Commands must outlive the reusable request buffer.
 				if !errors.Is(gotErr, wantErr) {
 					t.Fatalf("err=%v, want %v (raw=%s)", gotErr, wantErr, tc.raw)
 				}
@@ -418,6 +428,11 @@ func TestDecodeIngestCommandDuplicateKeysConsistentLastValueWins(t *testing.T) {
 		{
 			name:    "manifest content overwritten by inline text clears Manifest",
 			raw:     `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"manifest","parts":[{"key":"p1","role":"body","content":{"kind":"text","text":"m"}}]},"content":{"kind":"text","text":"inline"}}`,
+			wantKey: "k",
+		},
+		{
+			name:    "unrepresentable extension number overridden by valid data",
+			raw:     `{"idempotency_key":"k","source":{"corpus_id":"c","namespace":"n","record_key":"r"},"content":{"kind":"text","text":"x"},"extensions":{"ns":{"schema_version":"1","data":{"n":1e309},"data":{"ok":true}}}}`,
 			wantKey: "k",
 		},
 		{
@@ -509,7 +524,8 @@ func TestParseBatchEnvelopeEdgeCases(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := []byte(tc.raw)
-			items, err := parseBatchEnvelope(payload)
+			var entries [maxBatchEntries][]byte
+			items, err := parseBatchEnvelope(payload, &entries)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err=%v, want %v", err, tc.wantErr)
 			}

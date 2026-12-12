@@ -239,7 +239,7 @@ func TestBaselinePublishesStoredVectorsBeforePromotion(t *testing.T) {
 			projection := &baselineProjection{nextErr: unavailable}
 			service := processing.Service{
 				Content: contents, Routing: route, Plugin: &processing.PluginDeriver{Content: contents, Plugin: tc.owner},
-				Retrieval: retrieval.Service{Content: contents, Routing: route, Projection: projection},
+				Retrieval: retrieval.Indexer{Content: contents, Routing: route, Projection: projection},
 			}
 
 			if err := service.Run(ctx, "org", "receipt"); !errors.Is(err, unavailable) {
@@ -313,7 +313,7 @@ type baselineRouting struct{ generationRoute }
 func (baselineRouting) Authorize(context.Context, corpus.Scope, []string) error { return nil }
 
 type baselineProjection struct {
-	retrieval.Projection
+	content.ProjectionWriter
 	nextErr error
 	docs    []retrieval.DocumentProjection
 }

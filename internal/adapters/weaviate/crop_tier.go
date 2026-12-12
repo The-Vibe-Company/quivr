@@ -47,8 +47,8 @@ func cropIndex(g content.Generation, space string) *content.VectorIndex {
 	if !g.SpacesProjected || !g.ModalityProjected {
 		return nil
 	}
-	if index := spaceIndex(g, space); index != nil {
-		return index.Crop
+	if sp := generationSpace(g, space); sp != nil && sp.Index != nil {
+		return sp.Index.Crop
 	}
 	return nil
 }
@@ -86,11 +86,11 @@ func (s *Store) placeCropVectors(g content.Generation, object *projectionObject,
 		return
 	}
 	for _, sp := range g.Spaces {
-		crop := cropVectorName(g, sp.ID)
-		if crop == "" {
+		if cropIndex(g, sp.ID) == nil {
 			continue
 		}
-		primary := s.VectorName(g, sp.ID)
+		names := s.namesForSpace(g, sp.ID)
+		primary, crop := names.primary, names.crop
 		vector, ok := object.Vectors[primary]
 		if !ok {
 			continue

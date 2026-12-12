@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -34,63 +36,48 @@ func hybridService(proj retrieval.Projection, encode func(context.Context) ([]fl
 			}
 			return answer(map[string]any{"ranking": map[string]any{"hits": hits}})
 		}},
-		Content: content.Service{RecordStore: fakeRecords{}, Baseline: fakeBaseline{}, Blobs: fakeBlobs{}, Embeddings: &fakeEmbeddings{}},
+		Hydrator: content.Hydrator{Baseline: fakeBaseline{}, Blobs: fakeBlobs{}},
 	}
 }
 
 // In hybrid mode the projection starts its keyword leg while the query is
 // still being encoded, and gets the vector once the encoder answers.
 func TestHybridSearchStartsBeforeTheQueryEncoderReturns(t *testing.T) {
-	release := make(chan struct{})
-	searchStarted := make(chan struct{})
-	var vector []float32
-	var sawVector, sawPending bool
-	proj := pendingProjection{barrierProjection{search: func(ctx context.Context, _ []retrieval.Route, _ corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
-		sawVector, sawPending = q.Vector != nil, q.Pending != nil
-		close(searchStarted)
-		var err error
-		if vector, err = q.QueryVector(ctx); err != nil {
-			return nil, err
-		}
-		return []content.Candidate{{SegmentID: "a", GenerationID: "gen", Score: 1}}, nil
-	}}}
-	s := hybridService(proj, func(ctx context.Context) ([]float32, error) {
-		select {
-		case <-release:
-			return []float32{0.5, 0.25}, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	})
-	type outcome struct {
-		res retrieval.Result
-		err error
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		res, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "lanterne", CorpusIDs: []string{"corpus"}, Profile: "default"})
-		done <- outcome{res, err}
-	}()
-	// The encoder is blocked on release, so this receive proves the projection
-	// was called before the vector existed.
-	select {
-	case <-searchStarted:
-	case o := <-done:
-		t.Fatalf("search ended before the projection was called: %v", o.err)
-	}
-	close(release)
-	o := <-done
-	if o.err != nil {
-		t.Fatal(o.err)
-	}
-	if !sawPending || sawVector {
-		t.Fatalf("projection got pending=%v vector=%v, want only the pending vector", sawPending, sawVector)
-	}
-	if len(vector) != 2 || vector[0] != 0.5 {
-		t.Fatalf("projection waited for vector %v, want the encoder's", vector)
-	}
-	if len(o.res.Hits) == 0 || o.res.Usage == nil || o.res.Usage.Phases.QueryEncoding == 0 {
-		t.Fatalf("hits %d usage %+v; want hits and the encoder's time recorded", len(o.res.Hits), o.res.Usage)
+	for _, fail := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			var vector []float32
+			var sawPending bool
+			proj := pendingProjection{barrierProjection{search: func(ctx context.Context, _ []retrieval.Route, _ corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
+				sawPending = q.Vector == nil && q.Pending != nil
+				time.Sleep(2 * time.Millisecond) // Independent keyword work.
+				var err error
+				if vector, err = q.QueryVector(ctx); err != nil {
+					return nil, err
+				}
+				time.Sleep(4 * time.Millisecond)
+				if fail {
+					return nil, errors.New("index unavailable")
+				}
+				return []content.Candidate{{SegmentID: "a", GenerationID: "gen", Score: 1}}, nil
+			}}}
+			s := hybridService(proj, func(context.Context) ([]float32, error) {
+				time.Sleep(7 * time.Millisecond)
+				return []float32{0.5, 0.25}, nil
+			})
+			res, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "lanterne", CorpusIDs: []string{"corpus"}})
+			if fail && !errors.Is(err, retrieval.ErrUnavailable) || !fail && (err != nil || len(res.Hits) != 1) {
+				t.Fatalf("index failure=%t: hits %d error %v", fail, len(res.Hits), err)
+			}
+			if !sawPending || len(vector) != 2 || vector[0] != 0.5 {
+				t.Fatalf("pending=%t, vector %v, want the encoder's pending vector", sawPending, vector)
+			}
+			// A serial lookup would take 13 ms. Waiting for the encoder
+			// must not charge its duration to the index a second time.
+			if u := res.Usage; u == nil || u.Elapsed != 11*time.Millisecond ||
+				u.Phases.QueryEncoding != 7*time.Millisecond || u.Phases.IndexQuery != 4*time.Millisecond {
+				t.Fatalf("index failure=%t: want 7 ms encoding plus 4 ms index, got %+v", fail, u)
+			}
+		})
 	}
 }
 

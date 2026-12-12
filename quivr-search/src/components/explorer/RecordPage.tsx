@@ -3,7 +3,6 @@ import { ArrowLeft } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import { fieldLabel } from "../../lib/corpora";
 import {
-  fetchVersion,
   fieldValues,
   filenameFrom,
   imageFactRows,
@@ -16,7 +15,7 @@ import {
 } from "../../lib/explore";
 import { diffWords, summarize } from "../../lib/diff";
 import { formatAbsolute } from "../../lib/connectors";
-import { loadRecord, peekRecord, peekVersion, rememberVersion } from "../../lib/recordCache";
+import { loadRecord, loadVersion, peekRecord, peekVersion } from "../../lib/recordCache";
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
 import { ImagePreview } from "./ImagePreview";
@@ -35,19 +34,7 @@ const fullText = (version: VersionDetail) => {
   return [title, ...captions.map((c) => c.text), ...texts.map((t) => t.text)].filter(Boolean).join("\n\n");
 };
 
-/**
- * One document of the Explorer: its text, every metadata field, the
- * Versions the demo read with what changed from one to the next, and what
- * Quivr keeps of its source in a panel that opens on demand.
- */
-export function RecordPage({
-  id,
-  expectedVersion,
-  onBack,
-  onUnauthorized,
-  version: cited,
-  highlight,
-}: {
+interface RecordPageProps {
   id: string;
   expectedVersion?: string;
   onBack: () => void;
@@ -59,12 +46,36 @@ export function RecordPage({
   version?: string;
   /** A cited passage in that Version, marked and scrolled to once its text shows. */
   highlight?: RecordHighlight;
-}) {
+}
+
+/**
+ * One document of the Explorer: its text, every metadata field, the
+ * Versions the demo read with what changed from one to the next, and what
+ * Quivr keeps of its source in a panel that opens on demand.
+ */
+export function RecordPage(props: RecordPageProps) {
+  // A refinement can replace or withdraw an already open result. Discard
+  // local copies alongside the shared cache, retaining only an explicit
+  // Version choice. Otherwise follow the current Version of the document.
+  const [picked, setPicked] = useState(props.version ?? null);
+  return <RecordDocument key={props.expectedVersion} {...props} picked={picked} onPick={setPicked} />;
+}
+
+function RecordDocument({
+  id,
+  expectedVersion,
+  onBack,
+  onUnauthorized,
+  version: cited,
+  highlight,
+  picked,
+  onPick,
+}: RecordPageProps & { picked: string | null; onPick: (version: string | null) => void }) {
   const [detail, setDetail] = useState(() => peekRecord(id, expectedVersion));
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   // The Version shown, and the ones read to compare, by id.
-  const [shown, setShown] = useState<string | null>(cited || detail?.version?.version_id || null);
+  const shown = picked ?? detail?.version?.version_id;
   const [read, setRead] = useState(() =>
     new Map<string, VersionDetail>(detail?.version ? [[detail.version.version_id, detail.version]] : []),
   );
@@ -89,24 +100,16 @@ export function RecordPage({
   useEffect(() => {
     if (loaded) heading.current?.focus(marking ? { preventScroll: true } : undefined);
   }, [loaded, marking]);
-  // Another document starts with its source folded again.
-  useEffect(() => {
-    setRawOpen(false);
-  }, [id]);
 
-  // A response can be ahead of the listing. Only a change in the requested
-  // version or an explicit retry should trigger another read.
-  const currentDetail = useEffectEvent(() => detail);
+  // A response can be ahead of the listing. Accept it without retrying.
   useEffect(() => {
-    const detail = currentDetail();
-    if (detail && (!expectedVersion || detail.version?.version_id === expectedVersion)) return;
+    if (loaded) return;
     let active = true;
     setError("");
     loadRecord(id, expectedVersion)
       .then((data) => {
         if (!active) return;
         setDetail(data);
-        setShown(cited || data.version?.version_id || null);
         // Added to what was read meanwhile: a cited Version may have arrived first.
         const latest = data.version;
         if (latest) setRead((known) => (known.has(latest.version_id) ? known : new Map(known).set(latest.version_id, latest)));
@@ -117,7 +120,7 @@ export function RecordPage({
         setError(e instanceof APIError ? e.message : "Ce document ne s’affiche pas.");
       });
     return () => { active = false; };
-  }, [id, expectedVersion, cited, attempt, onUnauthorized]);
+  }, [id, expectedVersion, loaded, attempt, onUnauthorized]);
 
   // The Version shown and the one before it, read when not known yet.
   const versions = detail?.versions || [];
@@ -153,14 +156,11 @@ export function RecordPage({
       }
       const controller = new AbortController();
       requests.current.set(versionId, controller);
-      // This page reads its Version with its own signal rather than through the
-      // shared in-flight read, so leaving the page never aborts a fetch that a
-      // Preview, Reader or player is also waiting on.
-      fetchVersion(id, versionId, controller.signal)
+      // Leaving this page releases its reader. The shared cache owns both
+      // the request and its write, including invalidation on a scope change.
+      loadVersion(id, versionId, controller.signal)
         .then((v) => {
-          // A page left (or a session dropped) meanwhile keeps nothing.
           if (controller.signal.aborted) return;
-          rememberVersion(id, v);
           setRead((known) => new Map(known).set(v.version_id, v));
         })
         .catch((e) => {
@@ -322,7 +322,7 @@ export function RecordPage({
             {cited && version.version_id === cited
               ? "Vous lisez la version citée ; une version plus récente existe."
               : "Vous lisez une version antérieure."}{" "}
-            <button type="button" className="link-button" onClick={() => setShown(current.version_id)}>
+            <button type="button" className="link-button" onClick={() => onPick(null)}>
               Revenir à la version actuelle
             </button>
           </p>
@@ -435,7 +435,7 @@ export function RecordPage({
                     type="button"
                     className="version-pick"
                     aria-pressed={v.version_id === shown}
-                    onClick={() => setShown(v.version_id)}
+                    onClick={() => onPick(v.version_id === current?.version_id ? null : v.version_id)}
                   >
                     <span>{i === 0 && v.version_id === current?.version_id ? "Version actuelle" : `Version ${versions.length - i}`}</span>
                     {v.accepted_at && (

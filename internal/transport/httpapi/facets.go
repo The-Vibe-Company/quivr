@@ -1046,23 +1046,6 @@ func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.S
 	}{counts.Items, exclusionsToTransport(excluded), counts.AsOf, counts.Approximate || counts.SampleFraction > 0, counts.SampleFraction})
 }
 
-// requireProjectedFilter refuses a filter, facet or browse on fields that the
-// routed generation cannot answer completely (rebuild required), and reports a
-// failed coverage read as unavailable content.
-func (a *API) requireProjectedFilter(ctx context.Context, org string, g content.Generation, fields []string) error {
-	projects := g.MetadataProjected
-	if projects {
-		var err error
-		if projects, err = a.Retrieval.ProjectsFilter(ctx, org, g, fields); err != nil {
-			return publicerr.ContentUnavailable
-		}
-	}
-	if !projects {
-		return publicerr.MetadataFilterUnavailable
-	}
-	return nil
-}
-
 // facetFieldNames lists the fields a facet request counts or filters on.
 func facetFieldNames(q content.FacetQuery) []string {
 	names := corpus.FieldNames(q.Records.Metadata)
@@ -1076,9 +1059,20 @@ func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.Fac
 	if a.Retrieval.Routing == nil {
 		return q, nil, publicerr.ContentUnavailable
 	}
+	generations, errs := a.routedGenerations(ctx, scope.Organization, q.Records.CorpusIDs, routes)
+	q, excluded, routeErr := resolveFacetRoutes(q, generations, errs)
+	if q.UsesPersons() {
+		if err := a.requireCatalogPersons(ctx, scope.Organization, q.Records.FilterRoutes); err != nil {
+			return q, nil, err
+		}
+	}
+	return q, excluded, routeErr
+}
+
+func resolveFacetRoutes(q content.FacetQuery, generations []content.Generation, errs []error) (content.FacetQuery, []corpus.CorpusExclusion, error) {
 	var excluded []corpus.CorpusExclusion
 	types := map[string]string{}
-	generations, errs := a.routedGenerations(ctx, scope.Organization, q.Records.CorpusIDs, routes)
+	fields := facetFieldNames(q)
 	for i, id := range q.Records.CorpusIDs {
 		g := generations[i]
 		if errs[i] != nil {
@@ -1089,12 +1083,10 @@ func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.Fac
 			return q, nil, err
 		}
 		declared := map[string]corpus.Field{}
+		var snapshot []content.FacetField
 		for _, f := range corpus.FilterFields(g.Fields) {
 			declared[f.Name] = f
-		}
-		var snapshot []content.FacetField
-		if q.Fast {
-			for _, f := range corpus.FilterFields(g.Fields) {
+			if q.Fast {
 				snapshot = append(snapshot, content.FacetField{Field: f.Name, Type: f.Type})
 			}
 		}
@@ -1116,9 +1108,11 @@ func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.Fac
 			excluded = append(excluded, corpus.CorpusExclusion{CorpusID: id, Fields: fields})
 			continue
 		}
-		if err := a.requireProjectedFilter(ctx, scope.Organization, g, facetFieldNames(q)); err != nil {
-			return q, nil, err
+		if !g.ProjectsFilter(fields...) {
+			return q, nil, publicerr.MetadataFilterUnavailable
 		}
+		// The catalog coverage check precedes facet type validation.
+		q.Records.FilterRoutes = append(q.Records.FilterRoutes, content.CatalogFilterRoute{CorpusID: id, GenerationID: g.ID, Filters: filters})
 		for i, f := range q.Fields {
 			typ := declared[f.Field].Type
 			if previous, ok := types[f.Field]; ok && previous != typ {
@@ -1130,7 +1124,6 @@ func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.Fac
 			types[f.Field] = typ
 			q.Fields[i].Type = typ
 		}
-		q.Records.FilterRoutes = append(q.Records.FilterRoutes, content.CatalogFilterRoute{CorpusID: id, GenerationID: g.ID, Filters: filters})
 		if q.Fast {
 			if q.Declared == nil {
 				q.Declared = map[string][]content.FacetField{}

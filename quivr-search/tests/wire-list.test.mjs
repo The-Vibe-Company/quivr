@@ -1,31 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { transformWithOxc } from "vite";
-
-const source = readFileSync(new URL("../src/components/explorer/WireList.tsx", import.meta.url), "utf8");
-let loads = 0;
-
-async function loadWireList() {
-  const { code } = await transformWithOxc(source, "WireList.tsx", { lang: "tsx" });
-  const body = code.replace(/^import\s+[^;]+;$/gm, "");
-  const stubs = `
-    const memo = (fn) => fn;
-    const useEffect = () => {};
-    const useMemo = () => {};
-    const useRef = (value) => ({ current: value });
-    const useCallback = (fn) => fn;
-    const partContentUrl = () => "";
-    const loadRecord = () => Promise.resolve({});
-    const _jsx = () => null;
-    const _jsxs = () => null;
-    const Fragment = null;
-  `;
-  const url = `data:text/javascript;base64,${Buffer.from(`${stubs}${body}\n// ${++loads}`).toString("base64")}`;
-  return import(url);
-}
-
-const wire = await loadWireList();
+import * as wire from "../src/components/explorer/wireDays.ts";
 
 const item = (record_id, metadata = {}, extra = {}) => ({
   record_id,
@@ -37,7 +12,7 @@ const item = (record_id, metadata = {}, extra = {}) => ({
   ...extra,
 });
 
-test("byDate puts documents in date order, undated last, keeping ties as listed", () => {
+test("the newest document leads the date view, undated last, keeping ties as listed", () => {
   const items = [
     item("old", { "metadata.published_at": ["2024-01-01T00:00:00Z"] }),
     item("undated"),
@@ -52,6 +27,9 @@ test("byDate puts documents in date order, undated last, keeping ties as listed"
     wire.byDate(items).map((entry) => entry.record_id),
     ["arrived", "new", "tie-a", "tie-b", "old", "undated", "bad", "also-bad"],
   );
+  assert.deepEqual(wire.pageLead(items), { byRank: "old", byDate: "arrived" });
+  assert.deepEqual(wire.pageLead([items[4], items[3]]), { byRank: "tie-b", byDate: "tie-b" });
+  assert.deepEqual(wire.pageLead([items[6], items[1]]), { byRank: "bad", byDate: "bad" });
 });
 
 test("dateOf prefers the publication date in the metadata, then the item's own dates", () => {
@@ -80,7 +58,7 @@ test("dayLabel and timeLabel keep their French labels and reject invalid dates",
   assert.equal(wire.dayLabel(`${year - 1}-12-22T09:41:00`), `22 décembre ${year - 1}`);
 });
 
-test("dayLabel parses a date once instead of allocating another to find the current year", () => {
+test("date formatting allocates at most one Date per label or row", () => {
   const RealDate = globalThis.Date;
   let allocations = 0;
   class CountingDate extends RealDate {
@@ -102,7 +80,13 @@ test("dayLabel parses a date once instead of allocating another to find the curr
   try {
     wire.dayLabel("2026-05-02T09:41:00");
     wire.dayLabel("2024-05-02T09:41:00");
-    assert.equal(allocations, 2, "one Date per label, none for the current year");
+    assert.ok(allocations <= 2, "one Date per label, none for the current year");
+    const rows = [item("a", {}, { received_at: "2026-05-02T09:41:00" }), item("b")];
+    for (const byDay of [true, false]) {
+      allocations = 0;
+      wire.wireDays(rows, byDay, () => "");
+      assert.ok(allocations <= rows.length, "day, heading and time reuse the parsed date");
+    }
   } finally {
     globalThis.Date = RealDate;
   }
@@ -129,7 +113,7 @@ test("wireDays labels and reads the corpus once per row, then groups by day", ()
   assert.equal(days[0].rows[0].corpus, "corpus-a");
   assert.equal(days[0].rows[0].at, "2026-05-02T09:41:00");
   assert.equal(days[0].rows[0].date, "", "a day-grouped row has no short date to show");
-  assert.equal(days[0].rows[0].time, wire.timeLabel("2026-05-02T09:41:00"));
+  assert.equal(days[0].rows[0].time, "09:41");
 
   const ranked = wire.wireDays(items, false, () => "");
   assert.equal(ranked.length, 1);

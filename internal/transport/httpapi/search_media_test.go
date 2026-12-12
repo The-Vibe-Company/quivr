@@ -143,7 +143,7 @@ func TestSearchImageQueryWireContract(t *testing.T) {
 		Title:      "Harbour at dawn", CommonMetadata: json.RawMessage(`{"tags":["landscape"],"featured":true}`),
 	}}
 	handler, err := httpapi.New(knownCorpora{}, content.Service{}, retrieval.Service{Ranker: s, Routing: s, Projection: s, Registry: s, Spaces: s, Thumbnails: imageSearchSigner{},
-		Content: content.Service{Baseline: baseline, BlobSource: imageSearchBlobs{}}}, uploads.Service{},
+		Hydrator: content.Hydrator{Baseline: baseline}, QueryBlobs: imageSearchBlobs{}}, uploads.Service{},
 		map[string]corpus.Scope{observer: {Organization: "org_a", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}}, catalogCursorKey)
 	if err != nil {
 		t.Fatal(err)

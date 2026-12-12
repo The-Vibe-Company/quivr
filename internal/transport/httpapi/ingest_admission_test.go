@@ -298,41 +298,54 @@ func TestIngestAdmissionPanicDuringBodyReadReleasesLease(t *testing.T) {
 // budget, HTTP 413 RequestTooLarge takes precedence over HTTP 429 RateLimited
 // and releases all reserved tokens cleanly.
 func TestIngestAdmissionMaxBytesErrorTakesPrecedenceOver429(t *testing.T) {
-	const singleLimit = 1 << 20
+	check := func(t *testing.T, req *http.Request, budget int64) {
+		t.Helper()
+		limiter := httpapi.NewIngestAdmission(httpapi.IngestAdmissionConfig{
+			MaxConcurrent: 2,
+			MaxBytes:      budget,
+			MaxQueue:      -1,
+		})
+		handler := newAPI(t, &acceptancePort{}, httpapi.WithIngestAdmission(limiter))
 
-	// Leave 5 bytes of bucket headroom above the under-declared Content-Length
-	// so the final read spanning singleLimit returns both n=9 (> headroom) and
-	// *http.MaxBytesError in the same Read call.
-	limiter := httpapi.NewIngestAdmission(httpapi.IngestAdmissionConfig{
-		MaxConcurrent: 2,
-		MaxBytes:      singleLimit - 5,
-		MaxQueue:      -1,
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status=%d, want 413 Request Entity Too Large (body=%s)", rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode error body: %v (raw=%s)", err, rec.Body.String())
+		}
+		if resp["code"] != "request_too_large" {
+			t.Fatalf("code=%v, want request_too_large (body=%s)", resp["code"], rec.Body.String())
+		}
+
+		stats := limiter.Stats()
+		if stats.InFlight != 0 || stats.InFlightBytes != 0 || stats.Queued != 0 {
+			t.Fatalf("post-413 admission stats=%+v; want zero leaked tokens", stats)
+		}
+	}
+
+	t.Run("under-declared record", func(t *testing.T) {
+		const limit = 1 << 20
+		// Five bytes of headroom remain when the final read reports nine
+		// bytes and a MaxBytesError together.
+		req := httptest.NewRequest(http.MethodPost, "/v0/records", bytes.NewReader(make([]byte, limit+10)))
+		req.ContentLength = limit - 10
+		check(t, req, limit-5)
 	})
-	handler := newAPI(t, &acceptancePort{}, httpapi.WithIngestAdmission(limiter))
-
-	body := bytes.Repeat([]byte("a"), singleLimit+10)
-	req := httptest.NewRequest(http.MethodPost, "/v0/records", bytes.NewReader(body))
-	req.ContentLength = singleLimit - 10
-	req.Header.Set("Authorization", "Bearer "+adminKey)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("status=%d, want 413 Request Entity Too Large (body=%s)", rec.Code, rec.Body.String())
-	}
-	var resp map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode error body: %v (raw=%s)", err, rec.Body.String())
-	}
-	if resp["code"] != "request_too_large" {
-		t.Fatalf("code=%v, want request_too_large (body=%s)", resp["code"], rec.Body.String())
-	}
-
-	stats := limiter.Stats()
-	if stats.InFlight != 0 || stats.InFlightBytes != 0 || stats.Queued != 0 {
-		t.Fatalf("post-413 admission stats=%+v; want zero leaked tokens", stats)
-	}
+	t.Run("fragmented batch", func(t *testing.T) {
+		const limit = 10 << 20
+		// An uneven transport read leaves the last byte over the HTTP
+		// limit in the same read as the one that exceeds admission.
+		body := bytes.NewReader(make([]byte, limit+1))
+		stream := io.MultiReader(io.LimitReader(body, limit-(300<<10)+15), body)
+		req := httptest.NewRequest(http.MethodPost, "/v0/records/batch", stream)
+		check(t, req, limit-1)
+	})
 }
 
 // Owns generic concurrency/byte bounds, bounded FIFO queue cancellation,

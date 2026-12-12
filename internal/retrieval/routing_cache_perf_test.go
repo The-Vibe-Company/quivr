@@ -97,16 +97,16 @@ func routingCachePerfScope() corpus.Scope {
 
 func routingCachePerfRoute(t testing.TB, s Service) ([]content.Generation, error) {
 	t.Helper()
-	gens, errs, _, _, err := s.authorizeAndRoute(context.Background(), routingCachePerfScope(), Request{CorpusIDs: []string{"a", "b"}})
+	reads, err := s.authorizeAndRoute(context.Background(), routingCachePerfScope(), Request{CorpusIDs: []string{"a", "b"}})
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range errs {
+	for _, e := range reads.errs {
 		if e != nil {
 			return nil, e
 		}
 	}
-	return gens, nil
+	return reads.generations, nil
 }
 
 // Without a RoutingCache every search reads routing, so an archive and a
@@ -191,7 +191,7 @@ func TestRoutingCacheCoalescesConcurrentMisses(t *testing.T) {
 	leaving, leave := context.WithCancel(context.Background())
 	left := make(chan error, 1)
 	go func() {
-		_, _, _, _, err := s.authorizeAndRoute(leaving, routingCachePerfScope(), Request{CorpusIDs: []string{"a", "b"}})
+		_, err := s.authorizeAndRoute(leaving, routingCachePerfScope(), Request{CorpusIDs: []string{"a", "b"}})
 		left <- err
 	}()
 	routingCachePerfAwaitWaiters(t, cache, callers+1)

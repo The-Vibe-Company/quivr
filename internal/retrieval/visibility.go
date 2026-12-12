@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,12 +33,12 @@ func (sv *server) recheckServed(ctx context.Context, q Request, served []plugins
 		for _, candidate := range batch.Candidates {
 			if !seen[candidate.SegmentID] {
 				seen[candidate.SegmentID] = true
-				candidates = append(candidates, visibilityCandidate(sv.hydrated[candidate.SegmentID].Hydrated, q))
+				candidates = append(candidates, visibilityCandidate(sv.hydrated[candidate.SegmentID].hit(), q))
 			}
 		}
 	}
 	sv.mu.Unlock()
-	allowed, err := sv.s.Content.RecheckHydration(ctx, sv.scope, candidates)
+	allowed, err := sv.s.Hydrator.RecheckHydration(ctx, sv.scope, candidates)
 	if err != nil {
 		return false, ErrUnavailable
 	}
@@ -49,6 +50,44 @@ func (sv *server) recheckServed(ctx context.Context, q Request, served []plugins
 	return true, nil
 }
 
+// A saved fallback can finish at the profile deadline. Give the last
+// visibility check and signing their own bounds under the caller's context.
+func (s Service) finalizeHits(ctx context.Context, scope corpus.Scope, q Request, seen map[content.Candidate]struct{}, out Result) (Result, error) {
+	if len(out.Hits) == 0 {
+		return out, nil
+	}
+	if u := out.Usage; u != nil && (len(seen) > 0 || q.IncludeMedia) {
+		defer u.finishCheck(time.Now(), &u.Phases.Hydration)
+	}
+	scope.Corpora = q.CorpusIDs
+	var checked checkedCandidates
+	if len(seen) > 0 {
+		check, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+		var err error
+		checked, err = s.recheckResult(check, scope, seen, &out)
+		stop()
+		if err != nil {
+			return Result{Usage: out.Usage}, ErrUnavailable
+		}
+	}
+	// A revoked input clears every hit, including any pending thumbnail.
+	if q.IncludeMedia && len(out.Hits) > 0 {
+		check, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer stop()
+		if err := s.mintThumbnails(check, scope, q, &out, checked); err != nil {
+			return Result{Usage: out.Usage}, ErrUnavailable
+		}
+	}
+	// Hydration packs source excerpts for the whole candidate wave together.
+	// Detach only the returned descriptors so a hit cannot keep discarded
+	// candidates' text alive. The excerpt strings themselves are immutable.
+	for i := range out.Hits {
+		segment := &out.Hits[i].Segment
+		segment.SourceExcerpts = slices.Clone(segment.SourceExcerpts)
+	}
+	return out, nil
+}
+
 // checkedCandidates is the successful post-rank fence for this request and
 // scope. The caller passes it directly to signing before any external work.
 type checkedCandidates map[content.Candidate]struct{}
@@ -57,27 +96,20 @@ type checkedCandidates map[content.Candidate]struct{}
 // including one served by a composed profile. A revoked input invalidates the
 // whole ranking, even if the ranker left that candidate out of its final hits.
 func (s Service) recheckResult(ctx context.Context, scope corpus.Scope, seen map[content.Candidate]struct{}, result *Result) (checkedCandidates, error) {
-	start := time.Now()
 	candidates := make([]content.Candidate, 0, len(seen))
 	for c := range seen {
 		candidates = append(candidates, c)
 	}
-	allowed, err := s.Content.RecheckHydration(ctx, scope, candidates)
+	allowed, err := s.Hydrator.RecheckHydration(ctx, scope, candidates)
 	if err != nil {
 		return nil, err
 	}
 	for i := range candidates {
 		if !allowed[i] {
-			result.Hits = result.Hits[:0]
+			result.Hits = []Hit{}
 			seen = nil
 			break
 		}
-	}
-	if result.Usage != nil {
-		elapsed := time.Since(start)
-		result.Usage.Elapsed += elapsed
-		result.Usage.Phases.Hydration += elapsed
-		result.Usage.OverObjective = result.Usage.Elapsed > result.Usage.Objective
 	}
 	return seen, nil
 }

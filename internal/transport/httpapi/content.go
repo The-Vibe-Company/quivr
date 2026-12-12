@@ -112,7 +112,8 @@ func (a *API) handleIngestBatch(w http.ResponseWriter, r *http.Request, scope co
 		}
 		defer lease.Release()
 		// The envelope is bounded and rejected whole before any entry is attempted.
-		rawItems, err := parseBatchEnvelope(payload)
+		var entries [maxBatchEntries][]byte
+		rawItems, err := parseBatchEnvelope(payload, &entries)
 		if err != nil {
 			writeError(w, err, nil)
 			return nil

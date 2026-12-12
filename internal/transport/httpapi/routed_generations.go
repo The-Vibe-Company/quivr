@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 )
 
 // maxRoutedGenerationReads bounds the routing reads one request runs at once;
@@ -61,4 +62,25 @@ func (a *API) routedGenerations(ctx context.Context, org string, ids []string, r
 	}
 	wg.Wait()
 	return generations, errs
+}
+
+// An older writer can leave incomplete metadata on a capable generation.
+// Check the resolved prefix even on a routing error so an earlier incomplete
+// Corpus still decides the response for both listings and facet counts.
+func (a *API) requireCatalogPersons(ctx context.Context, org string, routes []content.CatalogFilterRoute) error {
+	if len(routes) == 0 {
+		return nil
+	}
+	generations := make([]string, len(routes))
+	for i, route := range routes {
+		generations[i] = route.GenerationID
+	}
+	complete, err := a.Retrieval.PersonsComplete(ctx, org, generations)
+	if err != nil {
+		return publicerr.ContentUnavailable
+	}
+	if !complete {
+		return publicerr.MetadataFilterUnavailable
+	}
+	return nil
 }

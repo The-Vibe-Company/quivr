@@ -1,0 +1,536 @@
+package weaviate
+
+import (
+	"errors"
+	"io"
+	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
+	"unsafe"
+
+	"github.com/The-Vibe-Company/quivr/internal/jsonscan"
+)
+
+// Streaming typed GraphQL response decoder backed by pooled read buffers.
+
+const (
+	itemStreamBufSize    = 32 << 10
+	maxStreamScratchCap  = 64 << 10
+	maxStreamNesting     = 1024
+	errInvalidJSONSyntax = "invalid projection JSON response"
+)
+
+type jsonStream struct {
+	r       io.Reader
+	buf     []byte
+	pos     int
+	end     int
+	eof     bool
+	err     error
+	scratch []byte
+}
+
+var itemStreamPool = sync.Pool{
+	New: func() any {
+		return &jsonStream{
+			buf:     make([]byte, itemStreamBufSize),
+			scratch: make([]byte, 0, 256),
+		}
+	},
+}
+
+func acquireJSONStream(r io.Reader) *jsonStream {
+	s := itemStreamPool.Get().(*jsonStream)
+	s.r = r
+	s.pos = 0
+	s.end = 0
+	s.eof = false
+	s.err = nil
+	s.scratch = s.scratch[:0]
+	return s
+}
+
+func releaseJSONStream(s *jsonStream) {
+	s.r = nil
+	s.err = nil
+	s.pos = 0
+	s.end = 0
+	s.eof = false
+	if cap(s.scratch) > maxStreamScratchCap {
+		s.scratch = make([]byte, 0, 256)
+	} else {
+		s.scratch = s.scratch[:0]
+	}
+	itemStreamPool.Put(s)
+}
+
+func (s *jsonStream) fill() bool {
+	if s.eof || s.err != nil {
+		return false
+	}
+	s.pos = 0
+	s.end = 0
+	for {
+		n, err := s.r.Read(s.buf)
+		if n > 0 {
+			s.end = n
+			if err == io.EOF {
+				s.eof = true
+			} else if err != nil {
+				s.err = err
+			}
+			return true
+		}
+		if err == io.EOF {
+			s.eof = true
+			return false
+		}
+		if err != nil {
+			s.err = err
+			return false
+		}
+	}
+}
+
+func (s *jsonStream) eofErr() error {
+	if s.err != nil {
+		return s.err
+	}
+	return io.ErrUnexpectedEOF
+}
+
+func (s *jsonStream) peek() (byte, error) {
+	for {
+		for s.pos < s.end {
+			c := s.buf[s.pos]
+			if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+				return c, nil
+			}
+			s.pos++
+		}
+		if !s.fill() {
+			return 0, s.eofErr()
+		}
+	}
+}
+
+func (s *jsonStream) nextByte() (byte, error) {
+	if s.pos >= s.end {
+		if !s.fill() {
+			return 0, s.eofErr()
+		}
+	}
+	b := s.buf[s.pos]
+	s.pos++
+	return b, nil
+}
+
+func (s *jsonStream) expectByte(want byte) error {
+	c, err := s.peek()
+	if err != nil {
+		return err
+	}
+	if c != want {
+		return errors.New(errInvalidJSONSyntax)
+	}
+	s.pos++
+	return nil
+}
+
+func (s *jsonStream) expectLiteral(lit string) error {
+	for i := 0; i < len(lit); i++ {
+		b, err := s.nextByte()
+		if err != nil {
+			return err
+		}
+		if b != lit[i] {
+			return errors.New(errInvalidJSONSyntax)
+		}
+	}
+	return nil
+}
+
+func parseHex4(s *jsonStream) (rune, error) {
+	var r rune
+	for range 4 {
+		b, err := s.nextByte()
+		if err != nil {
+			return 0, err
+		}
+		var d rune
+		switch {
+		case b >= '0' && b <= '9':
+			d = rune(b - '0')
+		case b >= 'a' && b <= 'f':
+			d = rune(b-'a') + 10
+		case b >= 'A' && b <= 'F':
+			d = rune(b-'A') + 10
+		default:
+			return 0, errors.New(errInvalidJSONSyntax)
+		}
+		r = (r << 4) | d
+	}
+	return r, nil
+}
+
+func (s *jsonStream) readStringBytes() ([]byte, error) {
+	if err := s.expectByte('"'); err != nil {
+		return nil, err
+	}
+	// Fast path: unescaped string contained completely inside the current buffer.
+	start := s.pos
+	buf := s.buf[:s.end]
+	i := start + jsonscan.PlainPrefix(buf[start:])
+	if i < s.end && buf[i] == '"' {
+		s.pos = i + 1
+		return buf[start:i], nil
+	}
+	s.scratch = append(s.scratch[:0], buf[start:i]...)
+	s.pos = i
+	return s.readStringSlow()
+}
+
+func (s *jsonStream) readStringSlow() ([]byte, error) {
+	for {
+		if s.pos == s.end && !s.fill() {
+			return nil, s.eofErr()
+		}
+		start := s.pos
+		s.pos++
+		switch s.buf[start] {
+		case '"':
+			return s.scratch, nil
+		case '\\':
+			esc, err := s.nextByte()
+			if err != nil {
+				return nil, err
+			}
+			if b := jsonscan.SimpleEscape(esc); b != 0 {
+				s.scratch = append(s.scratch, b)
+			} else if esc == 'u' {
+				if err := s.appendUnicodeEscape(); err != nil {
+					return nil, err
+				}
+			} else {
+				return nil, errors.New(errInvalidJSONSyntax)
+			}
+		default:
+			if s.buf[start] < 0x20 {
+				return nil, errors.New(errInvalidJSONSyntax)
+			}
+			s.pos += jsonscan.PlainPrefix(s.buf[s.pos:s.end])
+			s.scratch = append(s.scratch, s.buf[start:s.pos]...)
+		}
+	}
+}
+
+// A high surrogate may start a pair, even after an unpaired high
+// surrogate. Leave any non-escape byte for the normal string scanner.
+func (s *jsonStream) appendUnicodeEscape() error {
+	r, err := parseHex4(s)
+	if err != nil {
+		return err
+	}
+	for r >= 0xd800 && r <= 0xdbff {
+		b, err := s.nextByte()
+		if err != nil {
+			return err
+		}
+		if b != '\\' {
+			s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
+			s.pos--
+			return nil
+		}
+		esc, err := s.nextByte()
+		if err != nil {
+			return err
+		}
+		if esc != 'u' {
+			s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
+			b := jsonscan.SimpleEscape(esc)
+			if b == 0 {
+				return errors.New(errInvalidJSONSyntax)
+			}
+			s.scratch = append(s.scratch, b)
+			return nil
+		}
+		next, err := parseHex4(s)
+		if err != nil {
+			return err
+		}
+		if next >= 0xdc00 && next <= 0xdfff {
+			r = utf16.DecodeRune(r, next)
+			break
+		}
+		s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
+		r = next
+	}
+	s.scratch = utf8.AppendRune(s.scratch, r)
+	return nil
+}
+
+func (s *jsonStream) skipString() error {
+	if err := s.expectByte('"'); err != nil {
+		return err
+	}
+	for {
+		if s.pos == s.end && !s.fill() {
+			return s.eofErr()
+		}
+		s.pos += jsonscan.PlainPrefix(s.buf[s.pos:s.end])
+		if s.pos == s.end {
+			continue
+		}
+		c := s.buf[s.pos]
+		s.pos++
+		switch c {
+		case '"':
+			return nil
+		case '\\':
+			esc, err := s.nextByte()
+			if err != nil {
+				return err
+			}
+			if esc == 'u' {
+				if _, err := parseHex4(s); err != nil {
+					return err
+				}
+			} else if jsonscan.SimpleEscape(esc) == 0 {
+				return errors.New(errInvalidJSONSyntax)
+			}
+		default:
+			return errors.New(errInvalidJSONSyntax)
+		}
+	}
+}
+
+func isNumberChar(c byte) bool {
+	return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E'
+}
+
+func (s *jsonStream) readNumberBytes() ([]byte, error) {
+	c, err := s.peek()
+	if err != nil {
+		return nil, err
+	}
+	if (c < '0' || c > '9') && c != '-' {
+		return nil, errors.New(errInvalidJSONSyntax)
+	}
+	start := s.pos
+	buf := s.buf[:s.end]
+	i := start
+	for i < len(buf) && isNumberChar(buf[i]) {
+		i++
+	}
+	if i < len(buf) {
+		s.pos = i
+		raw := buf[start:i]
+		if !jsonscan.ValidNumber(raw) {
+			return nil, errors.New(errInvalidJSONSyntax)
+		}
+		return raw, nil
+	}
+	s.scratch = append(s.scratch[:0], buf[start:]...)
+	s.pos = s.end
+	for {
+		if !s.fill() {
+			if s.err != nil {
+				return nil, s.err
+			}
+			if !jsonscan.ValidNumber(s.scratch) {
+				return nil, errors.New(errInvalidJSONSyntax)
+			}
+			return s.scratch, nil
+		}
+		buf = s.buf[:s.end]
+		i = 0
+		for i < len(buf) && isNumberChar(buf[i]) {
+			i++
+		}
+		s.scratch = append(s.scratch, buf[:i]...)
+		s.pos = i
+		if i < len(buf) {
+			if !jsonscan.ValidNumber(s.scratch) {
+				return nil, errors.New(errInvalidJSONSyntax)
+			}
+			return s.scratch, nil
+		}
+	}
+}
+
+func (s *jsonStream) skipValue(depth int) error {
+	if depth > maxStreamNesting {
+		return errors.New(errInvalidJSONSyntax)
+	}
+	c, err := s.peek()
+	if err != nil {
+		return err
+	}
+	switch c {
+	case '"':
+		return s.skipString()
+	case '{':
+		s.pos++
+		next, err := s.peek()
+		if err != nil {
+			return err
+		}
+		if next == '}' {
+			s.pos++
+			return nil
+		}
+		for {
+			if err := s.skipString(); err != nil {
+				return err
+			}
+			if err := s.expectByte(':'); err != nil {
+				return err
+			}
+			if err := s.skipValue(depth + 1); err != nil {
+				return err
+			}
+			sep, err := s.peek()
+			if err != nil {
+				return err
+			}
+			s.pos++
+			if sep == '}' {
+				return nil
+			}
+			if sep != ',' {
+				return errors.New(errInvalidJSONSyntax)
+			}
+		}
+	case '[':
+		s.pos++
+		next, err := s.peek()
+		if err != nil {
+			return err
+		}
+		if next == ']' {
+			s.pos++
+			return nil
+		}
+		for {
+			if err := s.skipValue(depth + 1); err != nil {
+				return err
+			}
+			sep, err := s.peek()
+			if err != nil {
+				return err
+			}
+			s.pos++
+			if sep == ']' {
+				return nil
+			}
+			if sep != ',' {
+				return errors.New(errInvalidJSONSyntax)
+			}
+		}
+	case 't':
+		return s.expectLiteral("true")
+	case 'f':
+		return s.expectLiteral("false")
+	case 'n':
+		return s.expectLiteral("null")
+	default:
+		if c == '-' || (c >= '0' && c <= '9') {
+			_, err := s.readNumberBytes()
+			return err
+		}
+		return errors.New(errInvalidJSONSyntax)
+	}
+}
+
+// bytesAsString creates a non-escaping string view for immediate read-only use
+// (such as strconv.ParseFloat). Callers must never retain the returned string.
+func bytesAsString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(&b[0], len(b))
+}
+
+// The returned key aliases the read buffer or scratch space. Inspect it
+// before reading any of the value. Only a colon outside the fast path
+// can cause a refill while the name is still needed.
+func (s *jsonStream) readKey() ([]byte, error) {
+	key, err := s.readStringBytes()
+	if err != nil {
+		return nil, err
+	}
+	if s.pos < s.end && s.buf[s.pos] == ':' {
+		s.pos++
+		return key, nil
+	}
+	s.scratch = append(s.scratch[:0], key...)
+	return s.scratch, s.expectByte(':')
+}
+
+func (s *jsonStream) consumeNull() (bool, error) {
+	c, err := s.peek()
+	if err != nil || c != 'n' {
+		return false, err
+	}
+	return true, s.expectLiteral("null")
+}
+
+// members reads a possibly empty sequence after its opening delimiter.
+// The callback consumes exactly one member, excluding the comma.
+func (s *jsonStream) members(end byte, read func() error) error {
+	c, err := s.peek()
+	if err != nil {
+		return err
+	}
+	if c == end {
+		s.pos++
+		return nil
+	}
+	for {
+		if err := read(); err != nil {
+			return err
+		}
+		c, err := s.peek()
+		if err != nil {
+			return err
+		}
+		s.pos++
+		if c == end {
+			return nil
+		}
+		if c != ',' {
+			return errors.New(errInvalidJSONSyntax)
+		}
+	}
+}
+
+// readObject lends each field name to read until its first stream read.
+func (s *jsonStream) readObject(nullable bool, read func([]byte) error) error {
+	if nullable {
+		if null, err := s.consumeNull(); null || err != nil {
+			return err
+		}
+	}
+	if err := s.expectByte('{'); err != nil {
+		return err
+	}
+	return s.members('}', func() error {
+		key, err := s.readKey()
+		if err != nil {
+			return err
+		}
+		return read(key)
+	})
+}
+
+func (s *jsonStream) readOptionalString(dst *string) error {
+	if null, err := s.consumeNull(); null || err != nil {
+		return err
+	}
+	raw, err := s.readStringBytes()
+	if err != nil {
+		return err
+	}
+	*dst = string(raw)
+	return nil
+}

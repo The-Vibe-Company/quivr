@@ -368,7 +368,7 @@ func TestCanonicalVisibilityAndGrantRevocation(t *testing.T) {
 	// The ranker can receive a legitimate excerpt and take time to rank it.
 	// Revocation inside the rank call must still hide it from the response.
 	search := retrieval.Service{
-		Routing: projection, Content: service, Projection: coverageIndex{candidate: docs["allowed"].candidate},
+		Routing: projection, Hydrator: service.Hydrator(), Projection: coverageIndex{candidate: docs["allowed"].candidate},
 		Ranker: revokeDuringRanking{revoke: func(ctx context.Context) error {
 			return grants.DeleteGrant(ctx, org, c.ID, "open")
 		}},

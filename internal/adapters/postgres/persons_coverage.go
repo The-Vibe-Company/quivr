@@ -11,8 +11,8 @@ import (
 // metadata.persons. Previous writers omit the marker. Current writers also
 // omit it when a retry finds immutable search objects without expected
 // person values. The partial index holds only rows missing the marker.
-func (s ProjectionStore) PersonsComplete(ctx context.Context, org, generationID string) (bool, error) {
-	return personsComplete(ctx, database(ctx, s.Pool), org, []string{generationID})
+func (s ProjectionStore) PersonsComplete(ctx context.Context, org string, generationIDs []string) (bool, error) {
+	return personsComplete(ctx, database(ctx, s.Pool), org, generationIDs)
 }
 
 func personsComplete(ctx context.Context, db querier, org string, generationIDs []string) (bool, error) {

@@ -44,7 +44,7 @@ func TestSearchUsesRoutedProfileDeadline(t *testing.T) {
 			t.Fatal(err)
 		}
 		routing := &deadlineRouting{}
-		s := retrieval.Service{Routing: routing, ProfilesRouter: pluginhttp.LiveRetriever{Live: live}}
+		s := retrieval.Service{Routing: routing, ProfilesRouter: pluginhttp.NewLiveRetriever(live, nil)}
 		handler, err := httpapi.New(knownCorpora{}, content.Service{}, s, uploads.Service{}, map[string]corpus.Scope{
 			observer: {Organization: "org_a", Actions: []string{"search:query", "content:read"}, Corpora: []string{"*"}},
 		}, []byte("cursor-key-0123456789abcdef0123456789"))
@@ -91,7 +91,7 @@ func TestSearchProfilesExposeDeploymentNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := retrieval.Service{ProfilesRouter: pluginhttp.LiveRetriever{Live: live, Aliases: map[string]string{"default": "example.fusion_retriever/deep", "careful": "example.fusion_retriever/deep"}}}
+	s := retrieval.Service{ProfilesRouter: pluginhttp.NewLiveRetriever(live, map[string]string{"default": "example.fusion_retriever/deep", "careful": "example.fusion_retriever/deep"})}
 	handler, err := httpapi.New(knownCorpora{}, content.Service{}, s, uploads.Service{}, map[string]corpus.Scope{
 		observer:       {Organization: "org_a", Actions: []string{"search:query", "content:read"}, Corpora: []string{"*"}},
 		fencedObserver: {Organization: "org_a", Actions: []string{"content:read"}, Corpora: []string{"*"}},

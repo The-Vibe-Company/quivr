@@ -47,8 +47,8 @@ func (f *fakeThumbnailReader) ReadThumbnail(_ context.Context, key string, maxBy
 
 var testJPEG = append([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, 'J', 'F', 'I', 'F', 0}, bytes.Repeat([]byte{1}, 64)...)
 
-func imageHit(key string) content.Hydrated {
-	h := content.Hydrated{}
+func imageHit(key string) *content.Hydrated {
+	h := &content.Hydrated{}
 	h.Segment.Derivation.Modality = content.ModalityImage
 	h.Media = &content.HitMedia{PartKey: "image", MediaType: "image/jpeg", ThumbnailObjectKey: key}
 	return h
@@ -63,9 +63,9 @@ func TestAttachThumbnailsBoundedBestEffort(t *testing.T) {
 		"ok-late":   testJPEG,
 	}}
 	s := Service{ThumbnailBytes: reader}
-	text := content.Hydrated{}
+	text := &content.Hydrated{}
 	text.Media = &content.HitMedia{PartKey: "image", ThumbnailObjectKey: "ok-0"} // a text segment of an illustrated Record
-	hydrated := []content.Hydrated{imageHit("ok-0"), text, imageHit("missing"), imageHit("ok-2"), imageHit("oversized"),
+	hydrated := []*content.Hydrated{imageHit("ok-0"), text, imageHit("missing"), imageHit("ok-2"), imageHit("oversized"),
 		imageHit("not-image"), imageHit("panic"), imageHit("ok-late")}
 	out := make([]plugins.Candidate, len(hydrated))
 	s.attachThumbnails(context.Background(), out, hydrated, 6)
@@ -95,7 +95,7 @@ func TestAttachThumbnailsBoundedBestEffort(t *testing.T) {
 
 func TestAttachThumbnailsCapsCountAndConcurrency(t *testing.T) {
 	reader := &fakeThumbnailReader{objects: map[string][]byte{}}
-	var hydrated []content.Hydrated
+	var hydrated []*content.Hydrated
 	for i := range 50 {
 		key := fmt.Sprintf("k%d", i)
 		reader.objects[key] = testJPEG
@@ -118,13 +118,13 @@ func TestAttachThumbnailsCapsCountAndConcurrency(t *testing.T) {
 
 func TestAttachThumbnailsNoReaderOrCancelled(t *testing.T) {
 	out := make([]plugins.Candidate, 1)
-	if d := (Service{}).attachThumbnails(context.Background(), out, []content.Hydrated{imageHit("k")}, 5); d != 0 || out[0].Thumbnail != nil {
+	if d := (Service{}).attachThumbnails(context.Background(), out, []*content.Hydrated{imageHit("k")}, 5); d != 0 || out[0].Thumbnail != nil {
 		t.Fatal("no reader must attach nothing")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	reader := &fakeThumbnailReader{objects: map[string][]byte{"k": testJPEG}}
-	Service{ThumbnailBytes: reader}.attachThumbnails(ctx, out, []content.Hydrated{imageHit("k")}, 5)
+	Service{ThumbnailBytes: reader}.attachThumbnails(ctx, out, []*content.Hydrated{imageHit("k")}, 5)
 	if reader.calls.Load() != 0 && out[0].Thumbnail != nil {
 		// A read may race the cancellation; it must never fail the search.
 		t.Log("read raced cancellation")

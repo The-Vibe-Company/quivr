@@ -292,21 +292,35 @@ func queueJournalRecordLocks(batch *pgx.Batch, org string, records []string) {
 	batch.Queue(`SELECT id FROM records WHERE organization=$1 AND id=ANY($2) AND `+parallelJournalSQL+` ORDER BY id FOR UPDATE`, org, keys)
 }
 
-func lockJournalVersion(ctx context.Context, tx pgx.Tx, org, version string) error {
-	// The Version-to-Record identity is immutable. Acquire its Record before
-	// any shared hash or mutable guard, then read canonical state afresh.
+// A writer always acquires the mode fence before the routing fence.
+func routingLockBatch() *pgx.Batch {
 	batch := &pgx.Batch{}
+	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	return batch
+}
+
+// Before the first ANALYZE a join can scan every Version for each Record
+// in the organization. Resolve the unique Version first. As in group locks,
+// ordering a single-key array favors an index lookup on the full key.
+const publicationRecordSQL = `SELECT organization,record_id FROM record_versions
+ WHERE organization=$1 AND id=ANY(ARRAY[$2::text]) ORDER BY id`
+
+// The Version-to-Record identity is immutable. Acquire its Record after
+// the mode and routing fences and before any hash or mutable guard.
+func versionPublicationBatch(org, version string) *pgx.Batch {
+	batch := routingLockBatch()
 	batch.Queue(`INSERT INTO journal_request_claims(organization,family,request_key)
- SELECT organization,'record',record_id FROM record_versions
- WHERE organization=$1 AND id=$2 AND `+parallelJournalSQL+`
+ SELECT organization,'record',record_id FROM (`+publicationRecordSQL+`) v WHERE `+parallelJournalSQL+`
  ON CONFLICT(organization,family,request_key) DO NOTHING`, org, version)
 	batch.Queue(`SELECT c.request_key FROM journal_request_claims c
- JOIN record_versions v ON (v.organization,v.record_id)=(c.organization,c.request_key)
- WHERE v.organization=$1 AND v.id=$2 AND c.family='record' AND `+parallelJournalSQL+`
- FOR UPDATE OF c`, org, version)
-	batch.Queue(`SELECT r.id FROM records r JOIN record_versions v ON (v.organization,v.record_id)=(r.organization,r.id)
- WHERE v.organization=$1 AND v.id=$2 AND `+parallelJournalSQL+` FOR UPDATE OF r`, org, version)
-	return tx.SendBatch(ctx, batch).Close()
+ WHERE c.family='record' AND (c.organization,c.request_key)=(`+publicationRecordSQL+`)
+ AND `+parallelJournalSQL+` FOR UPDATE OF c`, org, version)
+	batch.Queue(`SELECT r.id FROM (`+publicationRecordSQL+`) v
+ CROSS JOIN LATERAL (
+  SELECT id FROM records WHERE organization=v.organization
+   AND id=ANY(ARRAY[v.record_id]) ORDER BY id FOR UPDATE
+ ) r WHERE `+parallelJournalSQL, org, version)
+	return batch
 }
 
 // batchPositionsSQL is a CTE for an ordered input batch. The writer CTE
@@ -322,17 +336,27 @@ func batchPositionsSQL(count string) string {
  UNION ALL SELECT 0,xid,true FROM writer)`
 }
 
-// subscriptionBoundarySQL includes the current edit even when its older
-// Version would still be eligible. NULL legacy fields mean the old boundary.
+// State changes count independently of the current Version's activation.
+// NULL legacy fields mean the old boundary.
+func subscriptionStatePositionsSQL(alias string) string {
+	return `COALESCE(` + alias + `.enabled_position,0),COALESCE(` + alias + `.disabled_position,0),
+ COALESCE(` + alias + `.deleted_position,0)`
+}
+
 func subscriptionBoundarySQL(alias string) string {
-	return `GREATEST(COALESCE(` + alias + `.enabled_position,0),COALESCE(` + alias + `.disabled_position,0),
- COALESCE(` + alias + `.deleted_position,0),COALESCE((SELECT activation_position FROM subscription_versions cv
+	return `GREATEST(` + subscriptionStatePositionsSQL(alias) + `,COALESCE((SELECT activation_position FROM subscription_versions cv
  WHERE (cv.organization,cv.id)=(` + alias + `.organization,` + alias + `.current_version_id)),0))`
 }
 
+// Unlike the point checks above, dispatch checks every Subscription. A
+// separate EXISTS lets PostgreSQL hash pending activations once for large
+// organizations and still use point lookups for small ones.
 func pendingSubscriptionsSQL(org string) string {
-	return `EXISTS(SELECT FROM subscriptions s WHERE s.organization=` + org + ` AND ` +
-		subscriptionBoundarySQL("s") + `>` + journalHeadSQL(org) + `)`
+	head := journalHeadSQL(org)
+	return `EXISTS(SELECT FROM subscriptions s WHERE s.organization=` + org + ` AND
+ (GREATEST(` + subscriptionStatePositionsSQL("s") + `)>` + head + `
+ OR EXISTS(SELECT FROM subscription_versions cv WHERE cv.organization=` + org + `
+ AND cv.id=s.current_version_id AND cv.activation_position>` + head + `)))`
 }
 
 // Dispatch pauses while a canonical Subscription edit is ahead of the safe

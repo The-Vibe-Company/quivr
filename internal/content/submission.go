@@ -8,7 +8,16 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
-const batchEntryTimeout = 5 * time.Second
+const (
+	batchEntryTimeout    = 5 * time.Second
+	batchFallbackReserve = time.Second
+	batchLockWait        = 250 * time.Millisecond
+
+	// A small request can expand to 50 MiB of verified text. Keep each
+	// speculative write within an ordinary inline batch's working size
+	// so one transaction cannot spend every entry's recovery time.
+	batchTextBytes = 10 << 20
+)
 
 // Submitter is a command path bound to the authenticated request's scope.
 // It keeps a batch's authorization outside the per-entry acceptance loop.
@@ -49,56 +58,196 @@ func (s Submitter) AcceptBatch(ctx context.Context, commands []Command) []Accept
 }
 
 func (s Submitter) acceptBatchGroup(ctx context.Context, store firstRevisionStore, commands []Command, results []AcceptanceResult) {
-	prepared := make([]Command, 0, len(commands))
-	indices := make([]int, 0, len(commands))
-	keys := make(map[string]struct{}, len(commands))
-	sources := make(map[Source]struct{}, len(commands))
-	independent := true
+	batch := preparedBatch{
+		service: &s.service, scope: s.scope, store: store, results: results,
+		commands: make([]Command, 0, len(commands)),
+		entries:  make([]preparedEntry, 0, len(commands)),
+	}
+	pendingBytes := 0
 	for i, c := range commands {
 		if err := ctx.Err(); err != nil {
 			results[i].Err = err
 			continue
 		}
 		c.ConnectorInstanceID = ""
-		work, cancel := context.WithTimeout(ctx, batchEntryTimeout)
+		start := time.Now()
+		work, cancel := context.WithDeadline(ctx, start.Add(batchEntryTimeout))
 		c, err := s.service.prepareAccept(work, s.scope, c)
 		cancel()
 		if err != nil {
 			results[i].Err = err
 			continue
 		}
-		_, sameKey := keys[c.Key]
-		_, sameSource := sources[c.Source]
-		independent = independent && !sameKey && !sameSource
-		keys[c.Key], sources[c.Source] = struct{}{}, struct{}{}
-		prepared = append(prepared, c)
-		indices = append(indices, i)
-	}
-
-	reveal := s.scope.Allows("content:read")
-	if independent && len(prepared) > 1 && ctx.Err() == nil {
-		work, cancel := context.WithTimeout(ctx, batchEntryTimeout)
-		receipts, err := store.AcceptFirstRevisions(work, s.scope, prepared)
-		cancel()
-		if err == nil && receipts != nil {
-			for i, index := range indices {
-				s.service.received(s.scope, prepared[i], receipts[i])
-				results[index].Receipt = submissionReceipt(receipts[i], reveal)
+		entry := preparedEntry{index: i, remaining: batchEntryTimeout - time.Since(start)}
+		size := len(c.Content.Text)
+		if c.Manifest != nil {
+			for _, part := range c.Manifest.Parts {
+				size += len(part.Content.Text)
 			}
-			return
+		}
+		if len(batch.commands) > 0 && pendingBytes+size > batchTextBytes {
+			batch.accept(ctx)
+			clear(batch.commands)
+			batch.commands = batch.commands[:0]
+			batch.entries = batch.entries[:0]
+			pendingBytes = 0
+		}
+		batch.commands = append(batch.commands, c)
+		batch.entries = append(batch.entries, entry)
+		pendingBytes += size
+	}
+	batch.accept(ctx)
+}
+
+// Each valid command keeps its original result slot and, for public input,
+// the acceptance time left after preparation.
+type preparedEntry struct {
+	index     int
+	remaining time.Duration
+}
+
+// A preparedBatch shares the ordered commit path between public requests and
+// connector acquisitions, leaving validation errors untouched.
+type preparedBatch struct {
+	service  *Service
+	scope    corpus.Scope
+	store    firstRevisionStore
+	trusted  bool
+	commands []Command
+	entries  []preparedEntry
+	results  []AcceptanceResult
+
+	// A byte-limit flush releases the text, but a later correction or
+	// replay still depends on the earlier write in this group.
+	keys    map[string]bool
+	sources map[Source]bool
+}
+
+// A repeat needs the result of its predecessor. Flush the pending run before
+// resolving it and keep later independent commands eligible for batching.
+func (b *preparedBatch) accept(ctx context.Context) {
+	if len(b.commands) == 0 {
+		return
+	}
+	// Even a one-command flush can have a successor in the same group.
+	if b.store == nil || len(b.results) < 2 {
+		for i := range b.commands {
+			b.acceptOne(ctx, i)
+		}
+		return
+	}
+	if b.keys == nil {
+		b.keys = make(map[string]bool, len(b.results))
+		b.sources = make(map[Source]bool, len(b.results))
+	}
+	start := 0
+	for i, c := range b.commands {
+		if b.keys[c.Key] || b.sources[c.Source] {
+			b.acceptRun(ctx, start, i)
+			b.acceptOne(ctx, i)
+			start = i + 1
+		}
+		b.keys[c.Key], b.sources[c.Source] = true, true
+	}
+	b.acceptRun(ctx, start, len(b.commands))
+}
+
+func (b *preparedBatch) acceptRun(ctx context.Context, start, end int) {
+	done, candidates := b.tryBatch(ctx, start, end)
+	if done {
+		return
+	}
+	// A correction between two runs must stay between them in the journal.
+	// Retry each contiguous fresh run just once. A concurrent winner on the
+	// second attempt sends that run to ordinary per-command acceptance.
+	for i := start; i < end; {
+		next := i + 1
+		if len(candidates) == end-start && candidates[i-start] {
+			for next < end && candidates[next-start] {
+				next++
+			}
+			if done, _ := b.tryBatch(ctx, i, next); done {
+				i = next
+				continue
+			}
+		}
+		for ; i < next; i++ {
+			b.acceptOne(ctx, i)
 		}
 	}
+}
 
-	for i, index := range indices {
-		if err := ctx.Err(); err != nil {
-			results[index].Err = err
+// End an individual lock wait early. A slow transaction can still finish
+// under the shared deadline, leaving time to recover individual commands.
+// Charge every participant once per attempt, including smaller retries.
+func (b *preparedBatch) attempt(ctx context.Context, start, end int) (FirstRevisionBatch, error) {
+	if b.trusted {
+		return b.store.AcceptFirstRevisions(ctx, b.scope, b.commands[start:end], 0)
+	}
+	limit := b.entries[start].remaining
+	for _, entry := range b.entries[start+1 : end] {
+		limit = min(limit, entry.remaining)
+	}
+	if limit <= 0 {
+		return FirstRevisionBatch{}, nil
+	}
+	started := time.Now()
+	reserve := min(batchFallbackReserve, limit/2)
+	work, cancel := context.WithDeadline(ctx, started.Add(limit-reserve))
+	defer cancel()
+	attempt, err := b.store.AcceptFirstRevisions(work, b.scope, b.commands[start:end], batchLockWait)
+	spent := time.Since(started)
+	for i := start; i < end; i++ {
+		b.entries[i].remaining -= spent
+	}
+	return attempt, err
+}
+
+func (b *preparedBatch) tryBatch(ctx context.Context, start, end int) (handled bool, candidates []bool) {
+	if end-start < 2 || ctx.Err() != nil {
+		return false, nil
+	}
+	attempt, err := b.attempt(ctx, start, end)
+	if err == nil && attempt.Receipts == nil {
+		return false, attempt.Candidates
+	}
+	// Public commands can still use their remaining time individually.
+	// Connector acquisitions surface the error for the affected group.
+	if err != nil && !b.trusted {
+		return false, nil
+	}
+	reveal := b.trusted || b.scope.Allows("content:read")
+	for i, entry := range b.entries[start:end] {
+		index := entry.index
+		if err != nil {
+			b.results[index].Err = err
 			continue
 		}
-		work, cancel := context.WithTimeout(ctx, batchEntryTimeout)
-		receipt, err := s.service.acceptPrepared(work, s.scope, prepared[i])
-		cancel()
-		results[index] = AcceptanceResult{Receipt: submissionReceipt(receipt, reveal), Err: err}
+		r := attempt.Receipts[i]
+		b.service.received(b.scope, b.commands[start+i], r)
+		b.results[index].Receipt = submissionReceipt(r, reveal)
 	}
+	return true, nil
+}
+
+func (b *preparedBatch) acceptOne(ctx context.Context, i int) {
+	entry := b.entries[i]
+	result := &b.results[entry.index]
+	if err := ctx.Err(); err != nil {
+		result.Err = err
+		return
+	}
+	if !b.trusted {
+		if entry.remaining <= 0 {
+			result.Err = context.DeadlineExceeded
+			return
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, entry.remaining)
+		defer cancel()
+	}
+	r, err := b.service.acceptPrepared(ctx, b.scope, b.commands[i])
+	result.Receipt, result.Err = submissionReceipt(r, b.trusted || b.scope.Allows("content:read")), err
 }
 
 func submissionReceipt(receipt Receipt, reveal bool) Receipt {

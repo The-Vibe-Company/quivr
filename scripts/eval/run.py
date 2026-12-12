@@ -264,8 +264,12 @@ def batches(commands):
 
 
 def command(corpus, namespace, key, doc):
-    parts = ([{'key': 'title', 'role': 'title', 'content': {'kind': 'text', 'text': doc['title']}}] if doc['title'].strip() else [])
-    parts.append({'key': 'body', 'role': 'body', 'content': {'kind': 'text', 'text': doc['text']}})
+    parts = []
+    for role, text in (('title', doc['title']), ('body', doc['text'])):
+        if text.strip():
+            parts.append({'key': role, 'role': role, 'content': {'kind': 'text', 'text': text}})
+    if not parts:
+        raise trec.SetError(f'document {key!r} has no title or body text')
     return {'idempotency_key': f'{corpus}:{key}', 'source': {'corpus_id': corpus, 'namespace': namespace, 'record_key': key},
             'content': {'kind': 'manifest', 'parts': parts}}
 

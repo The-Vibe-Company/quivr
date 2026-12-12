@@ -2,6 +2,7 @@ package content
 
 import (
 	"context"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"golang.org/x/sync/errgroup"
@@ -16,11 +17,18 @@ type AcceptanceResult struct {
 	Err     error
 }
 
+// FirstRevisionBatch carries one receipt per command on commit. On rollback
+// it may instead identify candidates for smaller transactions, in input order.
+// A candidate still has to pass every check at the time of its own write.
+type FirstRevisionBatch struct {
+	Receipts   []Receipt
+	Candidates []bool
+}
+
 type firstRevisionStore interface {
-	// Returns one receipt per command in order on commit. A nil slice with no
-	// error asks the caller to use normal acceptance. Uncommitted attempts leave
-	// no canonical writes.
-	AcceptFirstRevisions(context.Context, corpus.Scope, []Command) ([]Receipt, error)
+	// A nonzero wait limits contention on each entry. The context also
+	// bounds publication locks shared by every entry in the batch.
+	AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []Command, entryWait time.Duration) (FirstRevisionBatch, error)
 }
 
 // TrustedAcceptBatch accepts independent connector items after their normal
@@ -47,29 +55,18 @@ func (s Service) acceptTrustedGroup(ctx context.Context, scope corpus.Scope, com
 		})
 	}
 	_ = group.Wait()
-	prepared := make([]Command, 0, len(commands))
-	indices := make([]int, 0, len(commands))
+	prepared := normalized[:0]
+	entries := make([]preparedEntry, 0, len(commands))
 	for i, c := range normalized {
 		if results[i].Err == nil {
 			prepared = append(prepared, c)
-			indices = append(indices, i)
+			entries = append(entries, preparedEntry{index: i})
 		}
 	}
-	if store, ok := s.Submissions.(firstRevisionStore); ok && len(prepared) > 1 {
-		receipts, err := store.AcceptFirstRevisions(ctx, scope, prepared)
-		if err != nil || receipts != nil {
-			for i, index := range indices {
-				results[index].Err = err
-				if err == nil {
-					results[index].Receipt = receipts[i]
-					s.received(scope, prepared[i], receipts[i])
-				}
-			}
-			return
-		}
+	store, _ := s.Submissions.(firstRevisionStore)
+	batch := preparedBatch{
+		service: &s, scope: scope, store: store, trusted: true,
+		commands: prepared, entries: entries, results: results,
 	}
-	for i, c := range prepared {
-		index := indices[i]
-		results[index].Receipt, results[index].Err = s.acceptPrepared(ctx, scope, c)
-	}
+	batch.accept(ctx)
 }

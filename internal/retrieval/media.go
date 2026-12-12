@@ -41,11 +41,11 @@ const thumbnailReadConcurrency = plugins.MaxCandidateThumbnails
 
 type thumbnailLeg struct {
 	out      []plugins.Candidate
-	hydrated []content.Hydrated
+	hydrated []*content.Hydrated
 	limit    int
 }
 
-func (s Service) attachThumbnails(ctx context.Context, out []plugins.Candidate, hydrated []content.Hydrated, limit int) time.Duration {
+func (s Service) attachThumbnails(ctx context.Context, out []plugins.Candidate, hydrated []*content.Hydrated, limit int) time.Duration {
 	return s.attachThumbnailsBatch(ctx, []thumbnailLeg{{out, hydrated, limit}})
 }
 
@@ -105,7 +105,7 @@ func (s Service) attachThumbnailsBatch(ctx context.Context, legs []thumbnailLeg)
 		return 0
 	}
 	start := time.Now()
-	reader, cache := s.ThumbnailBytes, s.Content.BlobCache
+	reader, cache := s.ThumbnailBytes, s.Hydrator.BlobCache
 	if len(reads) == 1 {
 		reads[0].thumb = readThumbnail(ctx, reader, cache, reads[0].key)
 	} else {
@@ -181,10 +181,10 @@ var ErrQueryBlobNotImage = publicerr.WithDetail(publicerr.InvalidQuery, "query_b
 // verifyQueryBlob requires the Blob of an image query to be a verified image
 // of the Organization before anything is ranked.
 func (s Service) verifyQueryBlob(ctx context.Context, org, blobID string) (content.VerifiedBlob, error) {
-	if s.Content.BlobSource == nil {
+	if s.QueryBlobs == nil {
 		return content.VerifiedBlob{}, ErrUnsupported
 	}
-	blob, err := s.Content.BlobSource.VerifiedBlob(ctx, org, blobID)
+	blob, err := s.QueryBlobs.VerifiedBlob(ctx, org, blobID)
 	switch {
 	case errors.Is(err, content.ErrUnverifiedBlob), errors.Is(err, corpus.ErrNotFound):
 		return content.VerifiedBlob{}, ErrUnverifiedQueryBlob
@@ -223,7 +223,6 @@ func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Reque
 	if s.Thumbnails == nil {
 		return nil
 	}
-	start := time.Now()
 	var at []int
 	var candidates []content.Candidate
 	allChecked := true
@@ -242,7 +241,7 @@ func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Reque
 	var allowed map[int]bool
 	if !allChecked {
 		var err error
-		allowed, err = s.Content.RecheckHydration(ctx, scope, candidates)
+		allowed, err = s.Hydrator.RecheckHydration(ctx, scope, candidates)
 		if err != nil {
 			return err
 		}
@@ -274,19 +273,15 @@ func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Reque
 		result.Hits[i].Media = &media
 	}
 	if len(revoked) > 0 {
-		kept := result.Hits[:0]
+		// Drop the old backing array, including media and excerpts in
+		// the unused tail that would otherwise outlive their withdrawal.
+		kept := make([]Hit, 0, len(result.Hits)-len(revoked))
 		for i, h := range result.Hits {
 			if !revoked[i] {
 				kept = append(kept, h)
 			}
 		}
 		result.Hits = kept
-	}
-	if result.Usage != nil {
-		elapsed := time.Since(start)
-		result.Usage.Elapsed += elapsed
-		result.Usage.Phases.Hydration += elapsed
-		result.Usage.OverObjective = result.Usage.Elapsed > result.Usage.Objective
 	}
 	return nil
 }

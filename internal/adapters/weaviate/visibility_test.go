@@ -582,6 +582,19 @@ func TestDecodeItemRowsStreamingEdgeCases(t *testing.T) {
 		t.Fatalf("null score/distance should decode as 0")
 	}
 
+	// A refill between a field name and its colon must not change the
+	// selection, identities, passage text or ranking data.
+	for i := range len(raw) {
+		if raw[i] != ':' {
+			continue
+		}
+		parts := io.MultiReader(strings.NewReader(raw[:i]), strings.NewReader(raw[i:]))
+		split, err := decodeItemRows(parts, "ItemSearch", true, true, 10)
+		if err != nil || !slices.Equal(split, rows) {
+			t.Errorf("split at byte %d changed the projection: got %d rows, err=%v", i, len(split), err)
+		}
+	}
+
 	// wantText=false skips passageText without retaining it.
 	rowsNoText, err := decodeItemRows(strings.NewReader(raw), "ItemSearch", true, false, 10)
 	if err != nil || len(rowsNoText) != 3 || rowsNoText[0].Text != "" || rowsNoText[1].Text != "" {
@@ -589,8 +602,13 @@ func TestDecodeItemRowsStreamingEdgeCases(t *testing.T) {
 	}
 
 	// Non-empty errors fails even when data is present.
-	if _, err := decodeItemRows(strings.NewReader(`{"data":{"Get":{"ItemSearch":[]}},"errors":[{"message":"boom"}]}`), "ItemSearch", true, false, 1); err == nil {
-		t.Fatal("expected error for non-empty GraphQL errors array")
+	for _, failed := range []io.Reader{
+		strings.NewReader(`{"data":{"Get":{"ItemSearch":[]}},"errors":[{"message":"boom"}]}`),
+		io.MultiReader(strings.NewReader(`{"errors"`), strings.NewReader(`:[{"message":"boom"}],"data":{"Get":{"ItemSearch":[]}}}`)),
+	} {
+		if _, err := decodeItemRows(failed, "ItemSearch", true, false, 1); err == nil || err.Error() != "item projection query failed" {
+			t.Fatalf("expected GraphQL query failure, got %v", err)
+		}
 	}
 
 	// Missing collection fails.

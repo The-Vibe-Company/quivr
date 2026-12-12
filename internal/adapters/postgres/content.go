@@ -2,12 +2,11 @@ package postgres
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -26,11 +25,18 @@ func lockJournal(ctx context.Context, tx pgx.Tx, org string) error {
 }
 
 func journalBatch(org string) *pgx.Batch {
-	batch := &pgx.Batch{}
-	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	batch := routingLockBatch()
+	queueJournalHead(batch, org)
+	return batch
+}
+
+func queueJournalHead(batch *pgx.Batch, org string) {
 	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
 	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
-	return batch
+}
+
+func (group *journalGroup) holdsJournal(org string) bool {
+	return group.locked && group.organization == org
 }
 
 // readJournal sends the fence and its first guarded read together. They are
@@ -38,12 +44,17 @@ func journalBatch(org string) *pgx.Batch {
 // acquired, including the preceding writer's commit under READ COMMITTED.
 func readJournal(ctx context.Context, tx pgx.Tx, org, query string, args []any, destinations ...any) error {
 	if group := journalGroupOf(ctx); group != nil {
-		if !group.locked || group.organization != org {
+		if !group.holdsJournal(org) {
 			return content.ErrInvalid
 		}
 		return tx.QueryRow(ctx, query, args...).Scan(destinations...)
 	}
-	batch := journalBatch(org)
+	return readAfterLocks(ctx, tx, journalBatch(org), query, args, destinations...)
+}
+
+// Keep the guarded SELECT separate so it observes the commits of writers
+// that held the preceding locks, even in a single network exchange.
+func readAfterLocks(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, query string, args []any, destinations ...any) error {
 	batch.Queue(query, args...)
 	results := tx.SendBatch(ctx, batch)
 	defer results.Close()
@@ -121,15 +132,19 @@ func appendEventAt(ctx context.Context, tx pgx.Tx, event eventInput) (int64, err
 	return sequence, results.Close()
 }
 
+func (group *journalGroup) addEvent(event eventInput, trace string) {
+	group.events = append(group.events, journalEvent{event, trace})
+	if event.Resource == "record" {
+		group.records[event.ResourceID] = true
+	}
+}
+
 // queueEvent appends one event and observes its Record. A trailing observation
 // of the same Record moves after the next append, which changes no canonical
 // state it reads.
 func queueEvent(ctx context.Context, batch *pgx.Batch, event eventInput) {
 	if group := journalGroupOf(ctx); group != nil {
-		group.events = append(group.events, journalEvent{event, telemetry.Encode(ctx)})
-		if event.Resource == "record" {
-			group.records[event.ResourceID] = true
-		}
+		group.addEvent(event, telemetry.Encode(ctx))
 		return
 	}
 	if event.Resource == "record" && trailingObservation(batch.QueuedQueries, event.Organization, event.ResourceID) {
@@ -166,57 +181,6 @@ func notFound(err error) error {
 	return err
 }
 
-func (s MaterializationStore) Work(ctx context.Context, org, id string) (content.Work, bool, error) {
-	w, done, _, err := s.work(ctx, org, id, false)
-	return w, done, err
-}
-
-// PublicationWork joins supersession only when both reads use this database.
-// The canonical publication transaction still verifies the reservation.
-func (s MaterializationStore) PublicationWork(ctx context.Context, org, id string, supersession content.Supersession) (w content.Work, done, obsolete, handled bool, err error) {
-	store, ok := supersession.(NormalizationStore)
-	if !ok || store.Pool != s.Pool {
-		return w, false, false, false, nil
-	}
-	w, done, obsolete, err = s.work(ctx, org, id, true)
-	return w, done, obsolete, true, err
-}
-
-func (s MaterializationStore) work(ctx context.Context, org, id string, checkSupersession bool) (content.Work, bool, bool, error) {
-	w := content.Work{Organization: org, ReceiptID: id}
-	var command []byte
-	var state string
-	var obsolete bool
-	// Use the receipt that reserved the Version, as the canonical Version and
-	// Record reads do. Another receipt can reference the same accepted slot.
-	const fields = `SELECT rc.record_id,a.command,rc.state,rc.slot,rc.digest,a.version_id,
- a.acceptance_order,a.source_position,coalesce(a.predecessor_id,''),a.source_media_type,
- CASE WHEN rc.acceptance_order=a.acceptance_order THEN rc.accepted_at ELSE (
-  SELECT accepted_at FROM ingestion_receipts original
-  WHERE (original.organization,original.record_id,original.acceptance_order)=(a.organization,a.record_id,a.acceptance_order)
- ) END`
-	const accepted = ` FROM ingestion_receipts rc
- JOIN accepted_revisions a ON (a.organization,a.record_id,a.slot)=(rc.organization,rc.record_id,rc.slot)`
-	const receipt = ` WHERE rc.organization=$1 AND rc.id=$2`
-	query := fields + accepted + receipt
-	dest := []any{&w.RecordID, &command, &state, &w.Slot, &w.Digest,
-		&w.VersionID, &w.Order, &w.Position, &w.PredecessorID, &w.Command.SourceMediaType, &w.AcceptedAt}
-	if checkSupersession {
-		query = fields + `, r.id IS NULL OR ` + recordGoneSQL + ` OR coalesce(nullif(r.desired_version_id,'')<>a.version_id,false)` +
-			accepted + ` LEFT JOIN records r ON (r.organization,r.id)=(a.organization,a.record_id)` + receipt
-		dest = append(dest, &obsolete)
-	}
-	if err := s.Pool.QueryRow(ctx, query, org, id).Scan(dest...); err != nil {
-		return w, false, false, err
-	}
-	err := json.Unmarshal(command, &w.Command)
-	return w, state == "resolved", obsolete, err
-}
-
-func (s MaterializationStore) Progress(ctx context.Context, org, id, state, code string) error {
-	_, err := s.Pool.Exec(ctx, "UPDATE ingestion_receipts SET processing=$3,error_code=$4 WHERE organization=$1 AND id=$2 AND state='pending'", org, id, state, code)
-	return err
-}
 func (s MaterializationStore) Publish(ctx context.Context, w content.Work, publication content.Publication) error {
 	if publication.Quarantine == nil {
 		if handled, err := content.EnqueueIngestion(ctx, content.IngestionCommit{Kind: content.CommitMaterialization, Organization: w.Organization, RecordID: w.RecordID, Publication: content.PublicationCommit{Work: w, Publication: publication}}); handled {

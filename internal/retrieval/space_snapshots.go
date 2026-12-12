@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -85,15 +87,17 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 	if _, enforced := visibility.Principals(ctx); enforced {
 		return g, spaces, 0, nil
 	}
+	// Do not write a global count into a description a delegated reader
+	// may later receive from the same registry.
+	spaces = slices.Clone(spaces)
 	key := snapshotKey(org, corpusID, g)
 	now := time.Now()
 	deadline := now.Add(coldCoverageWait)
 	c.mu.Lock()
-	e := c.entry(key)
+	e := c.entry(key, now)
 	for {
-		if c.pending == nil && !now.Before(e.next) && c.parent.Err() == nil {
-			c.pending = make(chan struct{})
-			go c.refresh(org, corpusID, key, e)
+		if !now.Before(e.next) {
+			c.startRefresh(org, corpusID, e)
 		}
 		if !waitOnCold || e.spaces != nil || c.pending == nil || now.Before(e.next) ||
 			!now.Before(deadline) || ctx.Err() != nil || c.parent.Err() != nil {
@@ -112,9 +116,60 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 		}
 		timer.Stop()
 		c.mu.Lock()
-		e = c.entry(key)
 		now = time.Now()
+		e = c.entry(key, now)
 	}
+	e.overlay(spaces, now)
+	total := e.total
+	c.mu.Unlock()
+	return g, spaces, total, nil
+}
+
+func (c *SpaceSnapshots) vectorSpacesBatch(ctx context.Context, org string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, map[string]int64, error) {
+	batcher := c.registry.(VectorSpaceBatchDescriber)
+	gens, descriptions, err := batcher.DescribeVectorSpacesBatch(ctx, org, corpusIDs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	totals := make(map[string]int64, len(corpusIDs))
+	if _, enforced := visibility.Principals(ctx); enforced {
+		return gens, descriptions, totals, nil
+	}
+	// Validate the full result and prepare the per-request copies outside
+	// the refresh lock. Descriptions may share both maps and backing arrays.
+	keys := make([]string, len(corpusIDs))
+	spacesByCorpus := make(map[string][]content.SpaceCoverage, len(corpusIDs))
+	for i, id := range corpusIDs {
+		g, okG := gens[id]
+		spaces, okS := descriptions[id]
+		if !okG || !okS {
+			return nil, nil, nil, fmt.Errorf("vector space batch missing corpus %q", id)
+		}
+		keys[i] = snapshotKey(org, id, g)
+		spacesByCorpus[id] = slices.Clone(spaces)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	var oldest *spaceSnapshot
+	var selected string
+	for i, id := range corpusIDs {
+		e := c.entry(keys[i], now)
+		e.overlay(spacesByCorpus[id], now)
+		totals[id] = e.total
+		// Prefer the most overdue count, preserving failure backoff.
+		if !now.Before(e.next) && (oldest == nil || e.next.Before(oldest.next)) {
+			oldest, selected = e, id
+		}
+	}
+	if oldest != nil {
+		c.startRefresh(org, selected, oldest)
+	}
+	return gens, spacesByCorpus, totals, nil
+}
+
+func (e *spaceSnapshot) overlay(spaces []content.SpaceCoverage, now time.Time) {
 	for i := range spaces {
 		sp := &spaces[i]
 		sp.CoverageUnknown = true
@@ -125,12 +180,19 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 			sp.CoverageAgeMS = &age
 		}
 	}
-	total := e.total
-	c.mu.Unlock()
-	return g, spaces, total, nil
 }
 
-func (c *SpaceSnapshots) refresh(org, corpusID, key string, entry *spaceSnapshot) {
+// startRefresh holds c.mu and admits at most one count per process.
+func (c *SpaceSnapshots) startRefresh(org, corpusID string, e *spaceSnapshot) {
+	if c.pending != nil || c.parent.Err() != nil {
+		return
+	}
+	c.pending = make(chan struct{})
+	go c.refresh(org, corpusID, e)
+}
+
+func (c *SpaceSnapshots) refresh(org, corpusID string, entry *spaceSnapshot) {
+	key := entry.key
 	// The refresh outlives a request deadline, but not application shutdown.
 	ctx, cancel := context.WithTimeout(c.parent, coverageRefreshTimeout)
 	defer cancel()
@@ -176,8 +238,9 @@ func (c *SpaceSnapshots) refresh(org, corpusID, key string, entry *spaceSnapshot
 }
 
 // entry returns key's snapshot as the most recently used, creating it and
-// evicting the least recently used one when full. It holds c.mu.
-func (c *SpaceSnapshots) entry(key string) *spaceSnapshot {
+// evicting the least recently used one when full. A new entry is due on its
+// first request, behind entries already waiting. The caller holds c.mu.
+func (c *SpaceSnapshots) entry(key string, now time.Time) *spaceSnapshot {
 	if el, ok := c.entries[key]; ok {
 		c.recent.MoveToFront(el)
 		return el.Value.(*spaceSnapshot)
@@ -188,7 +251,7 @@ func (c *SpaceSnapshots) entry(key string) *spaceSnapshot {
 			delete(c.entries, cold.Value.(*spaceSnapshot).key)
 		}
 	}
-	e := &spaceSnapshot{key: key}
+	e := &spaceSnapshot{key: key, next: now}
 	c.entries[key] = c.recent.PushFront(e)
 	return e
 }

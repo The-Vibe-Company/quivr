@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -52,7 +53,7 @@ func (r *batchCountingRegistry) DescribeVectorSpaces(_ context.Context, _, corpu
 	if r.err != nil {
 		return content.Generation{}, nil, r.err
 	}
-	return r.gens[corpusID], slices.Clone(r.spaces[corpusID]), nil
+	return r.gens[corpusID], r.spaces[corpusID], nil
 }
 
 func (r *batchCountingRegistry) DescribeVectorSpacesBatch(_ context.Context, _ string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, error) {
@@ -65,6 +66,11 @@ func (r *batchCountingRegistry) DescribeVectorSpacesBatch(_ context.Context, _ s
 	}
 	if r.err != nil {
 		return nil, nil, r.err
+	}
+	// A registry may reuse immutable descriptions across callers, including
+	// requests carrying delegated visibility.
+	if r.missingCorpus == "" && len(corpusIDs) == len(r.gens) {
+		return r.gens, r.spaces, nil
 	}
 	gens := make(map[string]content.Generation, len(corpusIDs))
 	spaces := make(map[string][]content.SpaceCoverage, len(corpusIDs))
@@ -159,6 +165,53 @@ func TestResolveCoverageBatchesMultiCorpusMissesInOneCall(t *testing.T) {
 	}
 }
 
+// A recurring batch arrives after every count is due again. Even then,
+// later Corpora must get a turn without issuing extra background counts.
+func TestCoverageRefreshFairness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := &batchCountingRegistry{gens: map[string]content.Generation{}, spaces: map[string][]content.SpaceCoverage{}}
+		newRoute := func(id string) Route {
+			g := content.Generation{ID: "gen-" + id, SpaceID: "space"}
+			reg.gens[id] = g
+			reg.spaces[id] = []content.SpaceCoverage{{RegisteredSpace: content.RegisteredSpace{VectorSpace: content.VectorSpace{ID: "space"}}, CoverageUnknown: true}}
+			return Route{CorpusID: id, Generation: g}
+		}
+		routes := []Route{newRoute("a"), newRoute("b"), newRoute("c"), newRoute("d")}
+		svc := Service{
+			Registry: NewSpaceSnapshots(t.Context(), reg, 10*time.Second),
+			Coverage: &CoverageCache{TTL: 5 * time.Second},
+		}
+		const interval = 11 * time.Second // each snapshot is due again at the next search
+		for round := 0; round <= 2*len(routes); round++ {
+			if round > 0 {
+				time.Sleep(interval) // synctest virtual clock
+			}
+			// A fixed order must not starve the tail. Once every Corpus has
+			// data, new arrivals must not starve overdue refreshes either.
+			batch := routes
+			if round >= len(routes) {
+				batch = append(batch, newRoute(fmt.Sprintf("new-%d", round)))
+			}
+			covered, err := svc.resolveCoverage(t.Context(), "org", batch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if reg.vectorCountCalls != round+1 {
+				t.Fatalf("want one count per batch, got %d after %d batches", reg.vectorCountCalls, round+1)
+			}
+			if round >= len(routes) {
+				for i, r := range routes {
+					sp := covered[i].spaces[0]
+					if sp.CoverageUnknown || sp.CoverageAgeMS == nil || *sp.CoverageAgeMS > interval.Milliseconds()*int64(len(routes)) {
+						t.Errorf("Corpus %s missed its refresh after %d opportunities", r.CorpusID, round)
+					}
+				}
+			}
+		}
+	})
+}
+
 func TestResolveCoverageBatchThroughSpaceSnapshotsOverlaysCachedSnapshots(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -177,7 +230,7 @@ func TestResolveCoverageBatchThroughSpaceSnapshotsOverlaysCachedSnapshots(t *tes
 	ten := int64(10)
 	key0 := snapshotKey("org", "c0", g0)
 	snapshots.mu.Lock()
-	e0 := snapshots.entry(key0)
+	e0 := snapshots.entry(key0, time.Now())
 	e0.spaces = map[string]content.SpaceCoverage{"space@1": {Segments: 9, TotalSegments: &ten, VersionsCovered: 3}}
 	e0.total = 10
 	e0.observed = time.Now()
@@ -215,6 +268,13 @@ func TestResolveCoverageBatchThroughSpaceSnapshotsOverlaysCachedSnapshots(t *tes
 	}
 	if coveredDel[0].total != 0 || !coveredDel[0].spaces[0].CoverageUnknown {
 		t.Fatalf("delegated search leaked non-delegated snapshot counts: %+v", coveredDel[0])
+	}
+	// The status endpoint uses the same descriptions one Corpus at a time.
+	if _, _, _, err := snapshots.StatusVectorSpaces(ctx, "org", "c0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, spaces, _, err := snapshots.StatusVectorSpaces(delegated, "org", "c0"); err != nil || !spaces[0].CoverageUnknown {
+		t.Fatalf("status leaked non-delegated counts: %v, %v", spaces, err)
 	}
 }
 
@@ -361,8 +421,23 @@ func TestResolveCoverageBatchSingleflightCoalescesAndIsolatesCancellation(t *tes
 		t.Fatalf("shared batch canceled while sibling waiter on c2 still active: %v", err)
 	}
 
+	// No reader remains for c1. A new search can refresh it while the old
+	// batch is still serving c2. Both reads have the same cache timestamp.
+	fresh := &batchCountingRegistry{
+		gens:   gens,
+		spaces: map[string][]content.SpaceCoverage{"c1": {{ID: "space@1", Segments: 99}}},
+	}
+	readC1 := func() {
+		t.Helper()
+		spaces, _, err := cache.spaces(t.Context(), fresh, "org", Route{CorpusID: "c1", Generation: gens["c1"]})
+		if err != nil || len(spaces) != 1 || spaces[0].Segments != 99 || fresh.singleCalls != 1 {
+			t.Errorf("c1: want updated coverage of 99 from one read, got %+v after %d reads, err=%v", spaces, fresh.singleCalls, err)
+		}
+	}
+	readC1()
 	close(reg.batchRelease)
 	gotB := <-resBCh
+	readC1()
 	if gotB.err != nil || len(gotB.covered) != 2 || gotB.covered[0].spaces[0].ID != "c2" || gotB.covered[1].spaces[0].ID != "c4" {
 		t.Fatalf("Request B failed: %+v", gotB)
 	}
@@ -463,5 +538,49 @@ func TestResolveCoverageBatchMovedGenerationPanicAndMissingKey(t *testing.T) {
 	svc3 := Service{Registry: missingReg, Coverage: &CoverageCache{TTL: time.Minute}}
 	if _, err := svc3.resolveCoverage(t.Context(), "org", routes); err == nil {
 		t.Fatal("missing corpus in batch result unexpectedly succeeded")
+	}
+}
+
+// The routed generation and registry are read separately. A promotion
+// between those reads must never send a query into an evaluation space.
+func TestResolveCoverageRejectsPromotionDuringLookup(t *testing.T) {
+	before := content.Generation{ID: "original", SpaceID: "text", SpacesProjected: true, Spaces: []content.GenerationSpace{
+		{ID: "text", Role: content.SpaceServed, OwnerPluginID: "example.text"},
+		{ID: "image", Role: content.SpaceEvaluation, OwnerPluginID: "example.image"},
+	}}
+	other := content.Generation{ID: "stable", SpaceID: "text"}
+	for _, tc := range []struct {
+		name    string
+		current content.Generation
+		spaces  []content.SpaceCoverage
+	}{
+		{"primary space", content.Generation{ID: "rebuilt", SpaceID: "large"}, []content.SpaceCoverage{{ID: "large", GenerationRole: content.SpaceServed}}},
+		{"second owner", content.Generation{ID: "original", SpaceID: "text", SpacesProjected: true, Spaces: []content.GenerationSpace{
+			{ID: "text", Role: content.SpaceServed, OwnerPluginID: "example.text"}, {ID: "image", Role: content.SpaceServed, OwnerPluginID: "example.image"},
+		}}, []content.SpaceCoverage{{ID: "text", GenerationRole: content.SpaceServed}, {ID: "image", GenerationRole: content.SpaceServed}}},
+	} {
+		reg := &batchCountingRegistry{
+			gens:   map[string]content.Generation{"c1": other, "c2": tc.current},
+			spaces: map[string][]content.SpaceCoverage{"c1": {{ID: "text", GenerationRole: content.SpaceServed}}, "c2": tc.spaces},
+		}
+		for _, batch := range []bool{false, true} {
+			for _, cached := range []bool{false, true} {
+				routes := []Route{{CorpusID: "c2", Generation: before}}
+				if batch {
+					routes = append(routes, Route{CorpusID: "c1", Generation: other})
+				}
+				svc := Service{Registry: reg}
+				if cached {
+					svc.Coverage = &CoverageCache{TTL: time.Minute}
+				}
+				if _, err := svc.resolveCoverage(t.Context(), "org", routes); !errors.Is(err, ErrRouteChanged) {
+					t.Errorf("%s batch=%t cached=%t: got %v, want a route change before ranking", tc.name, batch, cached, err)
+				}
+				routes[0].Generation = tc.current
+				if _, err := svc.resolveCoverage(t.Context(), "org", routes); err != nil {
+					t.Fatalf("%s batch=%t cached=%t: current route failed: %v", tc.name, batch, cached, err)
+				}
+			}
+		}
 	}
 }

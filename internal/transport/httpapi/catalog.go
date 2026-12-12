@@ -495,8 +495,19 @@ func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.Reco
 		}
 		return q, nil, publicerr.ContentUnavailable
 	}
-	var excluded []corpus.CorpusExclusion
 	generations, errs := a.routedGenerations(ctx, s.Organization, q.CorpusIDs, routes)
+	q, excluded, routeErr := resolveCatalogFilters(q, generations, errs)
+	if corpus.FiltersPersons(q.Metadata) {
+		if err := a.requireCatalogPersons(ctx, s.Organization, q.FilterRoutes); err != nil {
+			return q, nil, err
+		}
+	}
+	return q, excluded, routeErr
+}
+
+func resolveCatalogFilters(q content.RecordQuery, generations []content.Generation, errs []error) (content.RecordQuery, []corpus.CorpusExclusion, error) {
+	var excluded []corpus.CorpusExclusion
+	fields := corpus.FieldNames(q.Metadata)
 	for i, id := range q.CorpusIDs {
 		g := generations[i]
 		if errs[i] != nil {
@@ -510,10 +521,8 @@ func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.Reco
 			excluded = append(excluded, corpus.CorpusExclusion{CorpusID: id, Fields: missing})
 			continue
 		}
-		if len(filters) > 0 {
-			if err := a.requireProjectedFilter(ctx, s.Organization, g, corpus.FieldNames(q.Metadata)); err != nil {
-				return q, nil, err
-			}
+		if len(filters) > 0 && !g.ProjectsFilter(fields...) {
+			return q, nil, publicerr.MetadataFilterUnavailable
 		}
 		q.FilterRoutes = append(q.FilterRoutes, content.CatalogFilterRoute{CorpusID: id, GenerationID: g.ID, Generation: g, Filters: filters})
 	}

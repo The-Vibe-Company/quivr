@@ -251,7 +251,7 @@ CREATE TRIGGER refuse_page_cleanup BEFORE DELETE ON ingestion_pages FOR EACH ROW
 	// Publish through the real processing/retrieval lifecycle, then hold this
 	// formerly searchable and enriched Version during a generation rebuild.
 	projection := &rebuildPublication{}
-	indexer := retrieval.Service{Content: contents, Routing: store, Projection: projection}
+	indexer := retrieval.Indexer{Content: contents, Routing: store, Projection: projection}
 	processor := processing.Service{Content: contents, Routing: store,
 		Plugin: &processing.PluginDeriver{Content: contents, Plugin: third}, Retrieval: indexer, Enrichment: indexer}
 	if err = processor.Run(ctx, scope.Organization, receipt.ID); err != nil {

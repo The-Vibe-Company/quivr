@@ -144,7 +144,7 @@ func TestVersionLargeBlobsShareResidentAndInFlightReads(t *testing.T) {
 	stored := putVersion(t, store, "corpus", "large", strings.Repeat("large text ", 200))
 	svc := Service{Versions: &storedVersions{byID: map[string]StoredVersion{"large": stored}}, Blobs: store, BlobCache: cache}
 	textKey := blobCacheKey{organization: "org", key: stored.TextBlob.Key, sha256: stored.TextBlob.SHA256, size: stored.TextBlob.Size}
-	if _, err := svc.readBlob(ctx, textKey); err != nil { // hydration admits it
+	if _, err := svc.Hydrator().readBlob(ctx, textKey); err != nil { // hydration admits it
 		t.Fatal(err)
 	}
 	for range 2 {

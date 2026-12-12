@@ -87,12 +87,14 @@ func TestSearchResolvesProfilesAndPinsAllRounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := service(&fakeProjection{candidates: []content.Candidate{{SegmentID: "a", GenerationID: "gen"}}}, &fakeEmbeddings{})
-	s.ProfilesRouter = pluginhttp.LiveRetriever{Live: live, Aliases: map[string]string{"default": "example.normal/default", "deep": "example.careful/deep"}}
+	s := service(&fakeProjection{candidates: []content.Candidate{{SegmentID: "a", GenerationID: "gen"}}})
+	s.ProfilesRouter = pluginhttp.NewLiveRetriever(live, map[string]string{"default": "example.normal/default", "deep": "example.careful/deep"})
 	profiles := s.Profiles()
 	if len(profiles) != 4 || profiles[0].FullName != "example.normal/default" || len(profiles[0].Aliases) != 1 || profiles[0].Aliases[0] != "default" {
 		t.Fatalf("profiles %+v", profiles)
 	}
+	// A consumer can edit its listing without changing future resolutions.
+	profiles[0].Aliases[0] = "changed"
 	for _, tc := range []struct{ profile, plugin, local, version string }{
 		{"", "normal", "default", "plugin:example.normal@1.0.0/default"},
 		{"deep", "careful", "deep", "plugin:example.careful@1.0.0/deep"},
@@ -165,7 +167,7 @@ func TestSearchResolvesProfilesAndPinsAllRounds(t *testing.T) {
 	if err = live.Store("old-dependency", oldSet); err != nil {
 		t.Fatal(err)
 	}
-	s.ProfilesRouter = pluginhttp.LiveRetriever{Live: live, Aliases: map[string]string{"default": "example.normal/default", "compose": "example.composing/default"}}
+	s.ProfilesRouter = pluginhttp.NewLiveRetriever(live, map[string]string{"default": "example.normal/default", "compose": "example.composing/default"})
 	sent = nil
 	_, err = s.Search(context.Background(), searchScope, retrieval.Request{Query: "library", Mode: "lexical", CorpusIDs: []string{"corpus"}, Profile: "compose"})
 	if err != nil || len(sent) != 2 || sent[0].plugin != "normal" || sent[1].plugin != "normal" {

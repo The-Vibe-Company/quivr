@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -63,14 +62,14 @@ type batchCancelGroup struct {
 }
 
 type coverageCall struct {
-	done     chan struct{}
-	cancel   context.CancelFunc
-	group    *batchCancelGroup
-	waiters  int
-	finished bool
-	spaces   []content.SpaceCoverage
-	total    int64
-	err      error
+	done      chan struct{}
+	cancel    context.CancelFunc
+	group     *batchCancelGroup
+	waiters   int
+	finished  bool
+	cacheable bool
+	routeCoverage
+	err error
 }
 
 type coverageWait struct {
@@ -185,8 +184,8 @@ func (c *CoverageCache) spaces(ctx context.Context, registry SpaceRegistry, org 
 	proof, _ := ctx.Value(coverageVisibilityKey{}).(delegatedCoverage)
 	revision, checked := proof.revisions[r.CorpusID]
 	if c == nil || enforced && (!checked || proof.org != org) {
-		_, spaces, total, err := registry.VectorSpaces(ctx, org, r.CorpusID)
-		return spaces, total, err
+		_, found, err := readRouteCoverage(ctx, registry, org, r)
+		return found.spaces, found.total, err
 	}
 	key := coverageCacheKey{generation: coverageKey(org, r.CorpusID, r.Generation)}
 	ttl := c.TTL
@@ -239,70 +238,6 @@ func (c *CoverageCache) spaces(ctx context.Context, registry SpaceRegistry, org 
 	}
 }
 
-func supportsVectorSpaceBatch(registry SpaceRegistry) bool {
-	if snap, ok := registry.(*SpaceSnapshots); ok {
-		_, ok = snap.registry.(VectorSpaceBatchDescriber)
-		return ok
-	}
-	_, ok := registry.(VectorSpaceBatchDescriber)
-	return ok
-}
-
-func readVectorSpacesBatch(ctx context.Context, registry SpaceRegistry, org string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, map[string]int64, error) {
-	if snap, ok := registry.(*SpaceSnapshots); ok {
-		return snap.vectorSpacesBatch(ctx, org, corpusIDs)
-	}
-	batcher := registry.(VectorSpaceBatchDescriber)
-	gens, spaces, err := batcher.DescribeVectorSpacesBatch(ctx, org, corpusIDs)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return gens, spaces, nil, nil
-}
-
-func (c *SpaceSnapshots) vectorSpacesBatch(ctx context.Context, org string, corpusIDs []string) (map[string]content.Generation, map[string][]content.SpaceCoverage, map[string]int64, error) {
-	batcher := c.registry.(VectorSpaceBatchDescriber)
-	gens, spacesByCorpus, err := batcher.DescribeVectorSpacesBatch(ctx, org, corpusIDs)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	totals := make(map[string]int64, len(corpusIDs))
-	if _, enforced := visibility.Principals(ctx); enforced {
-		return gens, spacesByCorpus, totals, nil
-	}
-	now := time.Now()
-	c.mu.Lock()
-	for _, corpusID := range corpusIDs {
-		g, okG := gens[corpusID]
-		rawSpaces, okS := spacesByCorpus[corpusID]
-		if !okG || !okS {
-			c.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("vector space batch missing corpus %q", corpusID)
-		}
-		spaces := slices.Clone(rawSpaces)
-		key := snapshotKey(org, corpusID, g)
-		e := c.entry(key)
-		if c.pending == nil && !now.Before(e.next) && c.parent.Err() == nil {
-			c.pending = make(chan struct{})
-			go c.refresh(org, corpusID, key, e)
-		}
-		for i := range spaces {
-			sp := &spaces[i]
-			sp.CoverageUnknown = true
-			if old, ok := e.spaces[sp.ID]; ok {
-				sp.Segments, sp.TotalSegments, sp.VersionsCovered = old.Segments, old.TotalSegments, old.VersionsCovered
-				sp.CoverageUnknown = false
-				age := max(0, now.Sub(e.observed).Milliseconds())
-				sp.CoverageAgeMS = &age
-			}
-		}
-		spacesByCorpus[corpusID] = spaces
-		totals[corpusID] = e.total
-	}
-	c.mu.Unlock()
-	return gens, spacesByCorpus, totals, nil
-}
-
 // spacesBatch resolves coverage for multiple routes in one batched registry
 // round trip whenever registry supports VectorSpaceBatchDescriber (directly or
 // through SpaceSnapshots). It preserves CoverageCache hits, singleflight
@@ -340,59 +275,8 @@ func (c *CoverageCache) spacesBatch(ctx context.Context, registry SpaceRegistry,
 	}
 
 	if len(bypassIdx) > 0 {
-		corpusIDs := make([]string, 0, len(bypassIdx))
-		seen := make(map[string]struct{}, len(bypassIdx))
-		for _, idx := range bypassIdx {
-			id := routes[idx].CorpusID
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
-			corpusIDs = append(corpusIDs, id)
-		}
-		if len(corpusIDs) == 1 {
-			var (
-				spaces []content.SpaceCoverage
-				total  int64
-			)
-			err := guard(ctx, "registry.vector_spaces", func() error {
-				var err error
-				_, spaces, total, err = registry.VectorSpaces(ctx, org, corpusIDs[0])
-				return err
-			})
-			if err != nil {
-				return nil, true, err
-			}
-			for _, idx := range bypassIdx {
-				covered[idx] = routeCoverage{spaces: spaces, total: total}
-			}
-		} else {
-			var (
-				gens   map[string]content.Generation
-				spaces map[string][]content.SpaceCoverage
-				totals map[string]int64
-			)
-			err := guard(ctx, "registry.vector_spaces", func() error {
-				var err error
-				gens, spaces, totals, err = readVectorSpacesBatch(ctx, registry, org, corpusIDs)
-				return err
-			})
-			if err != nil {
-				return nil, true, err
-			}
-			for _, idx := range bypassIdx {
-				id := routes[idx].CorpusID
-				_, okG := gens[id]
-				sp, okS := spaces[id]
-				if !okG || !okS {
-					return nil, true, fmt.Errorf("vector space batch missing corpus %q", id)
-				}
-				var total int64
-				if totals != nil {
-					total = totals[id]
-				}
-				covered[idx] = routeCoverage{spaces: sp, total: total}
-			}
+		if err := readUncachedCoverage(ctx, registry, org, routes, bypassIdx, covered); err != nil {
+			return nil, true, err
 		}
 	}
 
@@ -469,7 +353,7 @@ func (c *CoverageCache) spacesBatch(ctx context.Context, registry SpaceRegistry,
 				c.releaseWaiters(waiting[idx+1:])
 				return nil, true, w.call.err
 			}
-			covered[w.index] = routeCoverage{spaces: w.call.spaces, total: w.call.total}
+			covered[w.index] = w.call.routeCoverage
 		case <-ctx.Done():
 			c.releaseWaiters(waiting[idx:])
 			return nil, true, ctx.Err()
@@ -522,40 +406,22 @@ func (c *CoverageCache) loadBatch(ctx context.Context, group *batchCancelGroup, 
 		seen[item.route.CorpusID] = struct{}{}
 		corpusIDs = append(corpusIDs, item.route.CorpusID)
 	}
-	var (
-		gens   map[string]content.Generation
-		spaces map[string][]content.SpaceCoverage
-		totals map[string]int64
-	)
-	err := guard(ctx, "registry.vector_spaces", func() error {
-		var err error
-		gens, spaces, totals, err = readVectorSpacesBatch(ctx, registry, org, corpusIDs)
-		return err
-	})
+	batch, err := readCoverageBatch(ctx, registry, org, corpusIDs)
+	// Resolve each result and hash its generation before taking the cache
+	// lock. Waiting callers see these fields only after done closes.
+	for _, item := range items {
+		call := item.call
+		if err != nil {
+			call.err = err
+			continue
+		}
+		var g content.Generation
+		g, call.routeCoverage, call.err = batch.lookup(item.route)
+		call.cacheable = call.err == nil && coverageKey(org, item.route.CorpusID, g) == item.key.generation
+	}
 	c.mu.Lock()
 	for _, item := range items {
-		if err != nil {
-			item.call.err = err
-		} else {
-			g, okG := gens[item.route.CorpusID]
-			sp, okS := spaces[item.route.CorpusID]
-			if !okG || !okS {
-				item.call.err = fmt.Errorf("vector space batch missing corpus %q", item.route.CorpusID)
-			} else {
-				var total int64
-				if totals != nil {
-					total = totals[item.route.CorpusID]
-				}
-				item.call.spaces, item.call.total = sp, total
-				if coverageKey(org, item.route.CorpusID, g) == item.key.generation {
-					c.storeLocked(item.key, sp, total, now.Add(item.ttl))
-				}
-			}
-		}
-		item.call.finished = true
-		if c.inflight[item.key] == item.call {
-			delete(c.inflight, item.key)
-		}
+		c.finishLocked(item.key, item.call, now.Add(item.ttl))
 	}
 	c.mu.Unlock()
 }
@@ -565,32 +431,25 @@ func (c *CoverageCache) load(ctx context.Context, call *coverageCall, registry S
 		call.cancel()
 		close(call.done)
 	}()
-	var (
-		g      content.Generation
-		spaces []content.SpaceCoverage
-		total  int64
-	)
-	err := guard(ctx, "registry.vector_spaces", func() error {
-		var err error
-		g, spaces, total, err = registry.VectorSpaces(ctx, org, r.CorpusID)
-		return err
-	})
-	if err != nil {
-		call.err = err
-	} else {
-		call.spaces, call.total = spaces, total
-	}
+	var g content.Generation
+	g, call.routeCoverage, call.err = readRouteCoverage(ctx, registry, org, r)
+	call.cacheable = call.err == nil && coverageKey(org, r.CorpusID, g) == key.generation
 	c.mu.Lock()
-	call.finished = true
-	if c.inflight[key] == call {
-		delete(c.inflight, key)
-	}
-	// Routing or its served space moved between the two reads: serve this
-	// answer, keep nothing.
-	if err == nil && coverageKey(org, r.CorpusID, g) == key.generation {
-		c.storeLocked(key, spaces, total, now.Add(ttl))
-	}
+	c.finishLocked(key, call, now.Add(ttl))
 	c.mu.Unlock()
+}
+
+func (c *CoverageCache) finishLocked(key coverageCacheKey, call *coverageCall, expires time.Time) {
+	call.finished = true
+	if c.inflight[key] != call {
+		// Its last waiter left. A sibling may have kept the batch alive
+		// while a newer read populated this key.
+		return
+	}
+	delete(c.inflight, key)
+	if call.cacheable {
+		c.storeLocked(key, call.spaces, call.total, expires)
+	}
 }
 
 func (c *CoverageCache) storeLocked(key coverageCacheKey, spaces []content.SpaceCoverage, total int64, expires time.Time) {

@@ -219,8 +219,8 @@ func reconcileParallelQueueRecords(ctx context.Context, tx pgx.Tx, dirty []paral
 	// Canonical observations and backlog reconciliation share one round trip
 	// while remaining separate statements in exact order.
 	observations := &pgx.Batch{}
-	queueRecordCanonicalObservations(observations, orgs, records, true)
-	observations.Queue(forceParallelQueueSQL(queueRecordObservationSQL[2]), orgs, records)
+	queueRecordStatements(observations, routingCanonicalSQL, orgs, records)
+	observations.Queue(forceParallelQueueSQL(reconcileQueueBacklogSQL), orgs, records)
 	if err := tx.SendBatch(ctx, observations).Close(); err != nil {
 		return err
 	}

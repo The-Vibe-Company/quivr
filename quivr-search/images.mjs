@@ -1,10 +1,13 @@
 // Dedicated Images BFF facade (OpenBoard #3650): visual gallery feed and
 // multimodal search (Text->Image and Image->Image via query_blob_id) over the
 // corpora the demo reads, with graceful fallback for pre-0.23 generations.
+import { createModalityCache } from "./modality-cache.mjs";
 import { createRecordReads } from "./record-reads.mjs";
 import { describe } from "./feed.mjs";
 import { parseServerTiming } from "./phases.mjs";
 import { parseThumbnailImgOrigins } from "./csp.mjs";
+import { createSearchBudget, failure, SEARCH_TIMEOUT_MS } from "./search-request.mjs";
+import { IMAGE_SOURCE_TYPES, rejectionCode, searchSourceTypes } from "./explore-filters.mjs";
 
 const DEFAULT_FEED_LIMIT = 60;
 const DEFAULT_SEARCH_LIMIT = 48;
@@ -13,11 +16,6 @@ const MAX_FALLBACK_PAGES = 10;
 const MAX_CORPORA = 16;
 const QUERY_CHARS = 500;
 const HYDRATE_CONCURRENCY = 6;
-const NO_MODALITY_TTL_MS = 30_000;
-// How long past its TTL a modality rejection still leaves its corpus out of a
-// mixed search while one background probe re-checks it (as explore.mjs does):
-// an expired entry no longer costs a refused search and a per-corpus fan-out.
-const NO_MODALITY_STALE_MS = 10 * 60_000;
 // How long an engine that refused `?modality=image` on listings is read
 // through the metadata predicate instead, before the native filter is retried.
 const NATIVE_LIST_RETRY_MS = 10 * 60_000;
@@ -30,10 +28,6 @@ const MAX_IMAGE_TOTALS = 64;
 // at most this many Records at once.
 const MAX_CAPTION_WARMS = 256;
 const BLOB_ID_RE = /^[A-Za-z0-9:._-]{1,128}$/;
-const IMAGE_SOURCE_TYPES = ["image", "photo"];
-
-const failure = (status, message, code) =>
-  Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
 
 const nonEmpty = (value) =>
   typeof value === "string" && value.trim() ? value.trim() : "";
@@ -128,7 +122,7 @@ const normalizeMedia = (raw, allowedOrigins) => {
 const isBlobSchemaRejected = (response) => {
   if (!response || (response.status !== 400 && response.status !== 422))
     return false;
-  const code = String(response.data?.code || "").toLowerCase();
+  const code = rejectionCode(response);
   if (code === "unknown_query_blob") return true;
   const field = String(response.data?.field || "").toLowerCase();
   if (field.includes("query_blob_id")) return true;
@@ -156,13 +150,13 @@ const isIncludeMediaRejected = (response, allowGenericUnknown = false) => {
   const msg = String(response.data?.message || "").toLowerCase();
   if (msg.includes("include_media")) return true;
   if (!allowGenericUnknown || isQueryBlobRejected(response)) return false;
-  const code = String(response.data?.code || "").toLowerCase();
+  const code = rejectionCode(response);
   return code === "unknown_field" || code === "invalid_schema";
 };
 
 const isCorpusCapabilityRejection = (response) => {
   if (!response || isBlobSchemaRejected(response)) return false;
-  const code = String(response.data?.code || "").toLowerCase();
+  const code = rejectionCode(response);
   if (response.status === 409) return code === "modality_filter_unavailable";
   if (response.status !== 400 && response.status !== 422) return false;
   return (
@@ -175,7 +169,7 @@ const isCorpusCapabilityRejection = (response) => {
 
 const shouldFallbackModality = (response) => {
   if (!response || isQueryBlobRejected(response)) return false;
-  const code = String(response.data?.code || "").toLowerCase();
+  const code = rejectionCode(response);
   if (response.status === 409) return code === "modality_filter_unavailable";
   if (response.status !== 400 && response.status !== 422) return false;
   if (
@@ -288,75 +282,17 @@ export function createImages({
   const { sources } = recordReads;
   const allowedThumbnailOrigins = new Set(parseThumbnailImgOrigins(thumbnailOrigins));
   const includeMediaParam = allowedThumbnailOrigins.size > 0 ? { include_media: true } : {};
-  // Short-lived hint of corpora whose active generation rejects modality search
-  // (used only to skip failing corpora on multi-corpus "Tous" requests).
-  const noModalityUntil = new Map();
-  const modalityProbes = new Set();
+  const modalityCache = createModalityCache({
+    upstream,
+    records: recordReads,
+    refusal: (response) => isCorpusCapabilityRejection(response) ? rejectionCode(response) : null,
+    probeTimeout: 10_000,
+  });
   // Image totals by the corpora counted. Every caller reaches this through
   // resolveCorpora(), so a key only ever names corpora that caller may read.
   const imageTotals = new Map();
   const captionWarms = new Set();
   let nativeListUnsupportedUntil = 0;
-
-  function rememberNoModality(corpusId) {
-    noModalityUntil.delete(corpusId);
-    noModalityUntil.set(corpusId, Date.now() + NO_MODALITY_TTL_MS);
-    if (noModalityUntil.size > MAX_CORPORA * 4) {
-      noModalityUntil.delete(noModalityUntil.keys().next().value);
-    }
-  }
-
-  // Splits the corpora of a mixed image search into those to search and those
-  // a cached rejection leaves out. A rejection past its TTL but within
-  // NO_MODALITY_STALE_MS still leaves its corpus out while one background
-  // probe of that corpus alone refreshes or clears it. When stale rejections
-  // alone would leave nothing to search, the corpora are searched in line.
-  function splitModalityCache(ids, probeBody) {
-    const now = Date.now();
-    const candidates = [];
-    const skipped = [];
-    const stale = [];
-    for (const id of ids) {
-      const until = noModalityUntil.get(id);
-      if (until !== undefined && until > now) skipped.push(id);
-      else if (until !== undefined && until + NO_MODALITY_STALE_MS > now) stale.push(id);
-      else {
-        if (until !== undefined) noModalityUntil.delete(id);
-        candidates.push(id);
-      }
-    }
-    if (stale.length && candidates.length) {
-      for (const id of stale) revalidateModality(id, probeBody);
-      skipped.push(...stale);
-    } else {
-      for (const id of stale) {
-        noModalityUntil.delete(id);
-        candidates.push(id);
-      }
-    }
-    return { candidates, skipped };
-  }
-
-  // One probe at a time per corpus, detached from the browser request: the
-  // smallest image search of that corpus alone. A refusal is cached again; an
-  // answer, or a failure that says nothing of the filter, clears the entry.
-  function revalidateModality(id, probeBody) {
-    if (modalityProbes.has(id)) return;
-    modalityProbes.add(id);
-    const scope = recordReads.signal([id]);
-    const { include_media: _omit, ...probe } = probeBody;
-    (async () =>
-      upstream("/v0/search", "POST", { ...probe, corpus_ids: [id], limit: 1 }, 10000, scope))()
-      .then(
-        (response) => {
-          if (scope.aborted) return;
-          if (isCorpusCapabilityRejection(response)) rememberNoModality(id);
-          else noModalityUntil.delete(id);
-        },
-        () => noModalityUntil.delete(id),
-      )
-      .finally(() => modalityProbes.delete(id));
-  }
 
   async function resolveCorpora(requested) {
     const allowed = await readable();
@@ -372,12 +308,14 @@ export function createImages({
     return requested;
   }
 
-  function makeTimedUpstream() {
+  function makeTimedUpstream(budget) {
     let coreMs = 0;
     const call = async (path, method = "GET", body, timeout = 8000, signal) => {
       const t0 = performance.now();
       try {
-        return await upstream(path, method, body, timeout, signal);
+        const response = await upstream(path, method, body, budget ? budget.timeout(timeout) : timeout, signal);
+        signal?.throwIfAborted();
+        return response;
       } finally {
         coreMs += performance.now() - t0;
       }
@@ -416,7 +354,12 @@ export function createImages({
           : { record_id: recordId },
       );
     }
+    const revision = recordReads.revision;
     await recordReads.lookup(call, wanted, (entry, item) => {
+      if (recordReads.droppedSince(entry.record_id, revision)) {
+        forbidden.add(entry.record_id);
+        return;
+      }
       if (item?.record?.withdrawn) {
         recordReads.dropRecord(entry.record_id);
         forbidden.add(entry.record_id);
@@ -457,6 +400,7 @@ export function createImages({
   }
 
   async function fetchSource(call, recordId, signal) {
+    const revision = recordReads.revision;
     const response = await call(
       `/v0/records/${encodeURIComponent(recordId)}`,
       "GET",
@@ -464,6 +408,7 @@ export function createImages({
       8000,
       signal,
     );
+    if (recordReads.droppedSince(recordId, revision)) return null;
     if (response.status === 404 || response.status === 403 || response.data?.withdrawn) {
       recordReads.dropRecord(recordId);
       return null;
@@ -697,6 +642,7 @@ export function createImages({
     signal,
     { maxPages = MAX_FALLBACK_PAGES, stopOnEmpty = false } = {},
   ) {
+    const revision = recordReads.revision;
     const pageLimit = Math.min(MAX_LIMIT, Math.max(limit * 2, 60));
     const collected = [];
     const seen = new Set();
@@ -726,7 +672,7 @@ export function createImages({
       const pageRecords = Array.isArray(response.data?.items)
         ? response.data.items
         : [];
-      const hydrated = await hydrateRecords(call, pageRecords, signal);
+      const hydrated = await hydrateRecords(call, recordReads.visible(pageRecords, revision), signal);
       for (const item of hydrated) {
         if (seen.has(item.record_id)) continue;
         seen.add(item.record_id);
@@ -737,7 +683,8 @@ export function createImages({
       if (!next || next === cursor || !pageRecords.length) break;
       cursor = next;
     }
-    return collected;
+    signal.throwIfAborted();
+    return recordReads.visible(collected, revision);
   }
 
   function mergePerCorpusSearch(entries, limit) {
@@ -804,13 +751,14 @@ export function createImages({
   return {
     dropCorpora(ids) {
       const dropped = new Set(ids);
-      for (const id of dropped) noModalityUntil.delete(id);
+      for (const id of dropped) modalityCache.forget(id);
       for (const [key, entry] of imageTotals) {
         if (entry.ids.some((id) => dropped.has(id))) imageTotals.delete(key);
       }
     },
     /** GET /demo/images/feed?corpora=...&limit=60 */
     async feed(params, signal) {
+      const revision = recordReads.revision;
       const started = performance.now();
       const rawCorpora = params.get("corpora");
       const requested =
@@ -1006,7 +954,7 @@ export function createImages({
         ? cachedImageTotal(countIds.length ? countIds : listedCorpora, signal)
         : Promise.resolve(undefined);
       const [primaryItems, estimated] = await Promise.all([
-        hydrateRecords(timed.call, records, signal),
+        hydrateRecords(timed.call, recordReads.visible(records, revision), signal),
         totalPromise,
       ]);
       const excludedItems = excluded.length
@@ -1050,6 +998,7 @@ export function createImages({
         merged = [...byId.values()].sort(newestFirst);
       }
 
+      merged = recordReads.visible(merged, revision);
       const items = merged.slice(0, limit);
       let total = merged.length;
       if (estimated !== undefined) {
@@ -1073,6 +1022,7 @@ export function createImages({
      * agent's mandatory predicates): every image search of the call must also satisfy them.
      */
     async search(body, signal, options = {}) {
+      const revision = recordReads.revision;
       const metadata = Array.isArray(options.metadata) ? options.metadata : [];
       const started = performance.now();
       if (!body || typeof body !== "object" || Array.isArray(body))
@@ -1121,32 +1071,23 @@ export function createImages({
         };
       }
 
-      const timed = makeTimedUpstream();
-      let response;
-      let fallback = "";
-
-      const buildPrimaryBody = (corpusIds) =>
-        query
-          ? {
-              query,
-              corpus_ids: corpusIds,
-              limit,
-              ...includeMediaParam,
-              filter: { modalities: ["image"], ...(metadata.length ? { metadata } : {}) },
-            }
-          : {
-              query_blob_id: queryBlobId,
-              corpus_ids: corpusIds,
-              limit,
-              ...includeMediaParam,
-              filter: { modalities: ["image"], ...(metadata.length ? { metadata } : {}) },
-            };
+      const timed = makeTimedUpstream(createSearchBudget(signal));
+      const searchInput = {
+        ...(query ? { query } : { query_blob_id: queryBlobId }),
+        limit,
+        ...includeMediaParam,
+      };
+      const buildPrimaryBody = (corpus_ids) => ({
+        ...searchInput,
+        corpus_ids,
+        filter: { modalities: ["image"], ...(metadata.length ? { metadata } : {}) },
+      });
 
       async function callSearch(searchBody, allowGenericUnknown = false) {
-        const res = await timed.call("/v0/search", "POST", searchBody, 10000, signal);
+        const res = await timed.call("/v0/search", "POST", searchBody, SEARCH_TIMEOUT_MS, signal);
         if (searchBody.include_media && isIncludeMediaRejected(res, allowGenericUnknown)) {
           const { include_media: _omit, ...withoutMedia } = searchBody;
-          return timed.call("/v0/search", "POST", withoutMedia, 10000, signal);
+          return timed.call("/v0/search", "POST", withoutMedia, SEARCH_TIMEOUT_MS, signal);
         }
         return res;
       }
@@ -1156,7 +1097,7 @@ export function createImages({
       // corpora still return visual hits without failing on pre-0.23 corpora.
       async function runPrimarySearch() {
         if (ids.length > 1) {
-          const { candidates, skipped } = splitModalityCache(ids, buildPrimaryBody([]));
+          const { candidates, skipped } = modalityCache.split(ids, buildPrimaryBody(ids));
           if (candidates.length > 0 && skipped.length > 0) {
             const fast = await callSearch(buildPrimaryBody(candidates));
             if (fast.status === 200) {
@@ -1166,12 +1107,12 @@ export function createImages({
                     corpusId: candidates.length === 1 ? candidates[0] : "",
                     response: fast,
                   },
-                  ...skipped.map((corpusId) => ({ corpusId, excluded: true })),
+                  ...skipped.map(({ corpus_id }) => ({ corpusId: corpus_id, excluded: true })),
                 ],
                 limit,
               );
             }
-            for (const id of candidates) noModalityUntil.delete(id);
+            for (const id of candidates) modalityCache.forget(id);
           }
         }
 
@@ -1186,18 +1127,19 @@ export function createImages({
 
         const perCorpus = await Promise.all(
           ids.map(async (corpusId) => {
-            const res = await callSearch(buildPrimaryBody([corpusId]))
+            const request = buildPrimaryBody([corpusId]);
+            const res = await callSearch(request)
               .catch((err) => {
                 if (signal?.aborted) throw err;
                 return { status: 503, data: {} };
               });
             if (res.status === 200) {
-              noModalityUntil.delete(corpusId);
+              modalityCache.forget(corpusId);
               return { corpusId, response: res };
             }
             if (isCorpusCapabilityRejection(res)) {
               signal.throwIfAborted();
-              rememberNoModality(corpusId);
+              modalityCache.remember(corpusId, res, request);
               return { corpusId, excluded: true };
             }
             return { corpusId, response: res };
@@ -1209,34 +1151,40 @@ export function createImages({
         return combined;
       }
 
-      if (query) {
-        response = await runPrimarySearch();
-        if (shouldFallbackModality(response)) {
-          fallback = "source_type_metadata";
-          const fallbackBody = {
-            query,
+      // Older engines may support the query but only accept metadata filters.
+      // A rejected query_blob_id itself must fail without a schema retry.
+      let fallback = "";
+      let response = await runPrimarySearch();
+      if (shouldFallbackModality(response)) {
+        fallback = "source_type_metadata";
+        const filters = searchSourceTypes(metadata, IMAGE_SOURCE_TYPES, { first: true });
+        const legacy = { ...searchInput, corpus_ids: ids, filter: { metadata: filters } };
+        response = filters ? await callSearch(legacy, true) : { status: 200, data: { items: [] } };
+        if (
+          query && (
+            (response.status === 503 && response.data?.code === "model_unavailable") ||
+            (response.status === 422 && response.data?.code === "modality_filter_unavailable")
+          )
+        ) {
+          response = await callSearch({ ...legacy, mode: "lexical" }, true);
+        } else if (
+          queryBlobId && !metadata.length && !isQueryBlobRejected(response) &&
+          (response.status === 400 || response.status === 409 ||
+            (response.status === 422 && response.data?.code === "metadata_filter_unavailable"))
+        ) {
+          // Only a visual search without mandatory predicates can over-fetch
+          // and remove non-image hits after hydration.
+          fallback = "unfiltered_image_query";
+          response = await callSearch({
+            ...searchInput,
             corpus_ids: ids,
-            limit,
-            ...includeMediaParam,
-            filter: {
-              metadata: [
-                { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
-                ...metadata,
-              ],
-            },
-          };
-          response = await callSearch(fallbackBody, true);
-          if (
-            (response.status === 503 &&
-              response.data?.code === "model_unavailable") ||
-            (response.status === 422 &&
-              response.data?.code === "modality_filter_unavailable")
-          ) {
-            response = await callSearch({ ...fallbackBody, mode: "lexical" }, true);
-          }
+            limit: Math.min(MAX_LIMIT, Math.max(limit * 3, 60)),
+          }, true);
         }
-        if (response.status !== 200) {
-          const code = response.data?.code;
+      }
+      if (response.status !== 200) {
+        const code = response.data?.code;
+        if (query) {
           if (response.status === 422 && code === "query_too_long")
             throw failure(422, "Cette recherche est trop longue.");
           if (
@@ -1262,66 +1210,26 @@ export function createImages({
             "La recherche d’images est momentanément indisponible. Réessayez.",
           );
         }
-      } else {
-        // ADR 0010 Slice 3 public multimodal search contract (query_blob_id + filter.modalities).
-        // Pre-Slice-3 cores rejecting query_blob_id fail fast with a clear 422 instead of retrying.
-        response = await runPrimarySearch();
-        if (shouldFallbackModality(response)) {
-          // Keep an image-capable metadata predicate first so non-image hits do not starve the limit.
-          fallback = "source_type_metadata";
-          response = await callSearch({
-            query_blob_id: queryBlobId,
-            corpus_ids: ids,
-            limit,
-            ...includeMediaParam,
-            filter: {
-              metadata: [
-                { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
-                ...metadata,
-              ],
-            },
-          }, true);
-          if (
-            !isQueryBlobRejected(response) &&
-            (response.status === 400 ||
-              response.status === 409 ||
-              (response.status === 422 &&
-                response.data?.code === "metadata_filter_unavailable"))
-          ) {
-            // Over-fetch when unfiltered so removing non-image hits after hydration still fills `limit`.
-            fallback = "unfiltered_image_query";
-            const overfetchLimit = Math.min(MAX_LIMIT, Math.max(limit * 3, 60));
-            response = await callSearch({
-              query_blob_id: queryBlobId,
-              corpus_ids: ids,
-              limit: overfetchLimit,
-              ...includeMediaParam,
-            }, true);
-          }
-        }
-        if (response.status !== 200) {
-          const code = response.data?.code;
-          if (
-            response.status === 503 ||
-            code === "model_unavailable" ||
-            code === "vectors_unavailable"
-          )
-            throw failure(
-              503,
-              "Aucun espace vectoriel image n’est actif pour la recherche par image. Réessayez plus tard.",
-              code || "image_vectors_unavailable",
-            );
-          if (response.status === 422 || response.status === 400)
-            throw failure(
-              422,
-              "La recherche par image similaire n’est pas prise en charge sur ces corpus (espace vectoriel image inactif).",
-              code || "unsupported_image_search",
-            );
+        if (
+          response.status === 503 ||
+          code === "model_unavailable" ||
+          code === "vectors_unavailable"
+        )
           throw failure(
             503,
-            "La recherche par image est momentanément indisponible. Réessayez.",
+            "Aucun espace vectoriel image n’est actif pour la recherche par image. Réessayez plus tard.",
+            code || "image_vectors_unavailable",
           );
-        }
+        if (response.status === 422 || response.status === 400)
+          throw failure(
+            422,
+            "La recherche par image similaire n’est pas prise en charge sur ces corpus (espace vectoriel image inactif).",
+            code || "unsupported_image_search",
+          );
+        throw failure(
+          503,
+          "La recherche par image est momentanément indisponible. Réessayez.",
+        );
       }
 
       signal.throwIfAborted();
@@ -1331,7 +1239,8 @@ export function createImages({
       rawHits.sort((a, b) => (a?.rank ?? 0) - (b?.rank ?? 0));
       const seen = new Set();
       const hits = rawHits.filter(
-        (hit) => hit?.record_id && !seen.has(hit.record_id) && seen.add(hit.record_id),
+        (hit) => hit?.record_id && !recordReads.droppedSince(hit.record_id, revision) &&
+          !seen.has(hit.record_id) && seen.add(hit.record_id),
       );
       // Hits the engine only guessed at (it abstained): a caller that shows only convincing matches leaves them out.
       const guessed = new Set(hits.filter((hit) => hit.low_confidence === true).map((hit) => hit.record_id));
@@ -1548,10 +1457,10 @@ export function createImages({
         }
       }
       signal?.throwIfAborted();
-      if (uncaptioned.length) warmCaptions(uncaptioned, ids);
+      if (uncaptioned.length) warmCaptions(recordReads.visible(uncaptioned, revision), ids);
 
       const items = enriched
-        .filter((item) => item && ids.includes(item.corpus_id))
+        .filter((item) => item && !recordReads.droppedSince(item.record_id, revision) && ids.includes(item.corpus_id))
         .slice(0, limit)
         .map((item) => (guessed.has(item.record_id) ? { ...item, low_confidence: true } : item));
       const phases = parseServerTiming(response.serverTiming);

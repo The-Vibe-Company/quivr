@@ -197,10 +197,10 @@ func TestEnrichedHitKeepsItsArtifactInEverySearchMode(t *testing.T) {
 	if err = store.CommitEnrichment(ctx, org, seg, g, []content.Embedding{artifact}); err != nil {
 		t.Fatal(err)
 	}
-	search := retrieval.Service{Routing: store, Registry: store, Content: service,
+	search := retrieval.Service{Routing: store, Registry: store, Hydrator: service.Hydrator(),
 		Projection: coverageIndex{candidate: content.Candidate{SegmentID: seg.Segments[0].ID, GenerationID: g.ID}},
 		Ranker:     primitiveRanker{space: g.SpaceID}, Embedder: unitQueryEmbedder{space: space}}
-	search.Content.Blobs = &objectMemory{objects: map[string][]byte{text.Key: []byte("ferries to Corsica")}}
+	search.Hydrator.Blobs = &objectMemory{objects: map[string][]byte{text.Key: []byte("ferries to Corsica")}}
 	for _, mode := range []string{"lexical", "semantic", "hybrid"} {
 		result, err := search.Search(ctx, scope, retrieval.Request{Query: "ferries", Mode: mode, CorpusIDs: []string{c.ID}})
 		if err != nil || len(result.Hits) != 1 {

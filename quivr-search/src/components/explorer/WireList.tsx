@@ -1,106 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, type KeyboardEvent } from "react";
 import { partContentUrl, type ExploreItem } from "../../lib/explore";
 import { loadRecord } from "../../lib/recordCache";
-
-/** When a document dates from: its publication, else its arrival. */
-export const dateOf = (item: ExploreItem) =>
-  String(item.metadata["metadata.published_at"]?.[0] || item.published_at || item.received_at || "");
-
-const dayFormat = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long" });
-const datedFormat = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long", year: "numeric" });
-const headingFormat = new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long" });
-const datedHeadingFormat = new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
-const timeFormat = new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit" });
-const shortDayFormat = new Intl.DateTimeFormat("fr-FR", { day: "2-digit", month: "2-digit" });
-const dayKeyFormat = new Intl.DateTimeFormat("sv-SE");
-
-const thisYear = new Date().getFullYear();
-const sameYear = (at: Date) => at.getFullYear() === thisYear;
+import { wireDays } from "./wireDays";
 
 // Allow for two headline lines, a subject line, and row padding, or a thumbnail.
 const estimatedRowHeight = 68;
-
-const format = (iso: string, formatter: Intl.DateTimeFormat) => {
-  const at = new Date(iso);
-  return Number.isNaN(at.getTime()) ? "" : formatter.format(at);
-};
-
-/** "22 décembre", the year added outside the current one. */
-export function dayLabel(iso: string) {
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return "Sans date";
-  return (sameYear(at) ? dayFormat : datedFormat).format(at);
-}
-
-/** "Lundi 22 décembre", for a day's header in the list. */
-function dayHeading(iso: string) {
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return "Sans date";
-  const label = (sameYear(at) ? headingFormat : datedHeadingFormat).format(at);
-  return label.charAt(0).toUpperCase() + label.slice(1);
-}
-
-/** "09:41", in the reader's time. */
-export const timeLabel = (iso: string) => format(iso, timeFormat);
-const shortDay = (iso: string) => format(iso, shortDayFormat);
-const dayKey = (iso: string) => format(iso, dayKeyFormat);
-
-type WireRowData = {
-  item: ExploreItem;
-  at: string;
-  corpus: string;
-  date: string;
-  time: string;
-};
-
-type WireDay = { id: string; key: string; label: string; rows: WireRowData[] };
-
-/**
- * Each row's labels and corpus are worked out once per list change, and rows
- * are grouped under the day header they belong to (or one relevance group).
- * Group IDs are keyed by day occurrence (not array index) so prepending a new
- * day during progressive SSE updates never unmounts existing day groups.
- */
-export function wireDays(items: ExploreItem[], byDay: boolean, corpusOf: (item: ExploreItem) => string) {
-  const days: WireDay[] = [];
-  const seen = new Map<string, number>();
-  for (const item of items) {
-    const at = dateOf(item);
-    const key = byDay ? dayKey(at) : "all";
-    if (days.at(-1)?.key !== key) {
-      const count = seen.get(key) || 0;
-      seen.set(key, count + 1);
-      const id = count === 0 ? key : `${key}#${count}`;
-      days.push({ id, key, label: byDay ? dayHeading(at) : "Les plus pertinents d’abord", rows: [] });
-    }
-    days.at(-1)!.rows.push({
-      item,
-      at,
-      corpus: corpusOf(item),
-      date: byDay ? "" : shortDay(at),
-      time: timeLabel(at),
-    });
-  }
-  return days;
-}
-
-/**
- * Documents newest first by when they date from. The engine lists them by
- * arrival, so a correction that arrived later than its neighbours, or an
- * archive read out of order, would break the day headers: what is loaded is
- * put back in date order, undated documents last, ties kept as listed.
- */
-export function byDate(items: ExploreItem[]) {
-  const at = (item: ExploreItem) => Date.parse(dateOf(item));
-  return items
-    .map((item, i) => ({ item, i, t: at(item) }))
-    .sort((a, b) =>
-      Number.isNaN(a.t) || Number.isNaN(b.t)
-        ? Number(Number.isNaN(a.t)) - Number(Number.isNaN(b.t)) || a.i - b.i
-        : b.t - a.t || a.i - b.i,
-    )
-    .map(({ item }) => item);
-}
 
 /**
  * The wire list (THE-1204, THE-1211): one dense row per document under a

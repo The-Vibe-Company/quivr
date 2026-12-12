@@ -163,7 +163,7 @@ func TestServingEncodesTheQueryWithTheSpaceOwner(t *testing.T) {
 			encoder := &pluginEncoder{err: c.encodeErr}
 			s := retrieval.Service{Embedder: countingEmbedder{calls: &calls}, Routing: routed, Projection: p, Spaces: encoder,
 				Ranker: &scriptedRanker{answer: asking(c.request)}, Registry: spaceRegistry{routing: routed, onlyEvaluation: c.corpusOnlyEvaluation},
-				Content: content.Service{RecordStore: fakeRecords{}, Baseline: fakeBaseline{}, Blobs: fakeBlobs{}, Embeddings: &fakeEmbeddings{}}}
+				Hydrator: content.Hydrator{Baseline: fakeBaseline{}, Blobs: fakeBlobs{}}}
 			if c.noPlugin {
 				s.Spaces = nil
 			}

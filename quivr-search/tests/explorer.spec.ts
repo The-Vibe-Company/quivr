@@ -520,8 +520,11 @@ for (const view of ["explorer", "feed"] as const) {
     let degraded = true;
     let empty = false;
     let refused = false;
-    await page.route(view === "explorer" ? "**/demo/explore?**" : "**/v0/search", (route) =>
-      route.fulfill({
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(view === "explorer" ? "**/demo/explore?**" : "**/v0/search", async (route) => {
+      await pending;
+      await route.fulfill({
         status: refused ? 422 : 200,
         json: refused ? { code: "unsupported_search" } : {
           ...data,
@@ -532,17 +535,28 @@ for (const view of ["explorer", "feed"] as const) {
             ...(degraded ? { degraded: [{ reason: "vectors_unavailable", corpus_ids: ["wires"] }] } : {}),
           },
         },
-      }),
-    );
+      });
+    });
     const search = page.getByRole("searchbox", { name: view === "explorer" ? "Chercher dans les documents" : "Rechercher dans le fil" });
     await search.fill("port encore");
+    // A delayed fallback must not interrupt someone using the sort control.
+    const sort = page.getByLabel("Trier");
+    if (view === "explorer") await sort.focus();
+    release();
     const notice = page.getByRole("status").filter({ hasText: "Recherche par sens indisponible pendant la reconstruction, résultats par mots-clés" });
     await expect(notice).toBeVisible();
+    if (view === "explorer") await expect(sort).toBeFocused();
     const results = view === "explorer" ? rows(page) : page.getByRole("list", { name: "Derniers éléments" }).locator(".row");
     await expect(results.filter({ hasText: "Port reopens after three-day closure" })).toHaveCount(1);
     await page.screenshot({ path: info.outputPath(`${view}-fallback-desktop.png`), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(notice).toBeVisible();
+    if (view === "explorer") {
+      await expect(sort).toBeVisible();
+      const gap = await notice.evaluate((banner, select) =>
+        banner.getBoundingClientRect().top - select.getBoundingClientRect().bottom, await sort.elementHandle());
+      expect(gap).toBeGreaterThanOrEqual(0);
+    }
     await page.screenshot({ path: info.outputPath(`${view}-fallback-mobile.png`), fullPage: true });
 
     empty = true;
@@ -1011,6 +1025,7 @@ test("une recherche et ses modes réutilisent le cache client sans nouvelle lect
 });
 
 test("Tout garde le rail d’images sur le profil rapide quand Approfondie est choisie", async ({ page }) => {
+  answer(["rec_wport", "rec_photo"]);
   engine.options.profiles = [
     { name: "default", provider: { kind: "engine" } },
     { name: "deep", aliases: ["deep"], provider: { kind: "plugin" } },
@@ -1032,6 +1047,14 @@ test("Tout garde le rail d’images sur le profil rapide quand Approfondie est c
   await expect.poll(() => searches.length).toBe(2);
   expect(searches.find((params) => params.get("modality") === "text")?.get("profile")).toBe("deep");
   expect(searches.find((params) => params.get("modality") === "image")?.get("profile")).toBe("fast");
+
+  // The fast strip is complete, but cannot answer a deep gallery search.
+  await expect(pills(page).locator(".explorer-timing")).toBeVisible();
+  await expect(page.locator(".explorer-image-strip .photo-card")).toHaveCount(1);
+  answer(["rec_photo_tram"]);
+  await page.getByRole("group", { name: "Type de contenu" }).getByRole("button", { name: "Images" }).click();
+  await expect(page.getByRole("button", { name: /Ouvrir l’image : Morning tram/ })).toBeVisible();
+  expect(searches.at(-1)?.get("profile")).toBe("deep");
 });
 
 test("la recherche approfondie affiche les résultats rapides immédiatement puis affine sans perdre la sélection", async ({ page }) => {
@@ -1041,7 +1064,7 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
   ];
   const makeItem = (id: string, title: string, publishedAt: string) => ({
     record_id: id,
-    version_id: `ver_${id}`,
+    version_id: engine.ws.wires.find((wire) => wire.record_id === id)!.version_id,
     corpus_id: "wires",
     source: "Wire",
     title,
@@ -1054,15 +1077,16 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     makeItem("rec_wport", "Port reopens after three-day closure", daysAgo(0, 12)),
     makeItem("rec_wgrain", "Récolte de blé : les prix reculent", daysAgo(1, 12)),
   ];
-  const deepItems = [
+  let deepItems = [
     makeItem("rec_wvote", "Le conseil vote le budget", daysAgo(0, 14)),
-    makeItem("rec_wgrain", "Récolte de blé : les prix reculent", daysAgo(1, 12)),
     makeItem("rec_wport", "Port reopens after three-day closure", daysAgo(0, 12)),
+    makeItem("rec_wgrain", "Récolte de blé : les prix reculent", daysAgo(1, 12)),
   ];
 
   let releaseDeep!: () => void;
   let deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
   let degradeDeep = false;
+  let revoked = false;
   const streamServer = http.createServer(async (_req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -1073,7 +1097,9 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     res.write(`event: fast\ndata: ${JSON.stringify({ items: fastItems, timing: { fuse: 18 } })}\n\n`);
     await deepPending;
     if (res.destroyed) return;
-    if (degradeDeep) {
+    if (revoked) {
+      res.write('event: error\ndata: {"status":409,"message":"La liste des corpus a changé."}\n\n');
+    } else if (degradeDeep) {
       res.write(`event: done\ndata: ${JSON.stringify({ stage: "fast", degraded: true })}\n\n`);
     } else {
       res.write(`event: deep\ndata: ${JSON.stringify({ items: deepItems, timing: { rerank: 340 } })}\n\n`);
@@ -1115,15 +1141,54 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     releaseDeep();
     await expect(headlines(page)).toHaveText([
       "Le conseil vote le budget",
-      "Récolte de blé : les prix reculent",
       "Port reopens after three-day closure",
+      "Récolte de blé : les prix reculent",
     ]);
     await expect(page.locator(".explorer-refining")).toHaveCount(0);
     await expect(pills(page).locator(".explorer-timing")).toHaveText("340 ms");
     await expect(page.getByRole("option", { name: /Récolte de blé/ })).toHaveAttribute("aria-selected", "true");
     await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Récolte de blé : les prix reculent");
 
-    // 4. When deep fails/degrades after fast succeeded, fast results stay cleanly with NO error alert.
+    // A withdrawal can arrive while the selected document is already open.
+    deepItems = [fastItems[0]];
+    deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+    await search.fill("document");
+    await expect(page.locator(".explorer-refining")).toHaveText("Affinage…");
+    await rows(page).nth(1).click();
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Récolte de blé : les prix reculent");
+    await expect(page).toHaveURL(/selected=rec_wgrain/);
+    await rows(page).nth(1).press("Enter");
+    const article = page.getByRole("article");
+    await expect(article.getByRole("heading", { level: 2 })).toHaveText("Récolte de blé : les prix reculent");
+    const wires = engine.ws.wires;
+    engine.ws.wires = wires.filter((wire) => wire.record_id !== "rec_wgrain");
+    releaseDeep();
+    await expect(page.getByText("Document introuvable.", { exact: true })).toBeVisible();
+    await expect(article).toHaveCount(0);
+    await page.getByRole("button", { name: "Tous les documents" }).click();
+    engine.ws.wires = wires;
+    await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Port reopens after three-day closure");
+    await expect(page).not.toHaveURL(/selected=/);
+
+    // Falling off the first page need not mean a withdrawal. The reader
+    // stays on the historical Version after the document is read again.
+    deepItems = [fastItems[1]];
+    deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+    await search.fill("historique");
+    await expect(page.locator(".explorer-refining")).toHaveText("Affinage…");
+    await rows(page).first().press("Enter");
+    await article.getByRole("button", { name: /Version 1/ }).click();
+    await expect(article.getByRole("heading", { level: 2 })).toHaveText("Port remains closed for a third day");
+    const refreshed = page.waitForResponse("**/demo/explore/records/rec_wport");
+    releaseDeep();
+    await refreshed;
+    await expect(article.getByRole("heading", { level: 2 })).toHaveText("Port remains closed for a third day");
+    await article.getByRole("button", { name: "Revenir à la version actuelle" }).click();
+    await expect(article.getByRole("heading", { level: 2 })).toHaveText("Port reopens after three-day closure");
+    await article.getByRole("button", { name: "Tous les documents" }).click();
+
+    // When deep degrades, the fast results stay visible without an alert.
     degradeDeep = true;
     deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
     await search.fill("blé");
@@ -1139,6 +1204,37 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
       "Récolte de blé : les prix reculent",
     ]);
     await expect(page.getByRole("alert")).toHaveCount(0);
+
+    // In Tout, a rejected deep stage invalidates both panes and the explicit pick.
+    answer(["rec_wport", "rec_photo"]);
+    const profiles = page.waitForRequest("**/v0/search/profiles");
+    await page.goto("/?view=explorer&corpora=wires");
+    await profiles;
+    revoked = true;
+    deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
+    await search.fill("retrait");
+    await expect(page.locator(".explorer-refining")).toHaveText("Affinage…");
+    const strip = page.getByRole("region", { name: "Images trouvées" });
+    await expect(strip.locator(".photo-card")).toHaveCount(1);
+    await rows(page).nth(1).click();
+    await expect(page).toHaveURL(/selected=rec_wgrain/);
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText(fastItems[1].title);
+    releaseDeep();
+    await expect(page.getByText("La liste des corpus a changé.")).toBeVisible();
+    await expect(rows(page)).toHaveCount(0);
+    await expect(strip).toHaveCount(0);
+    await expect(page).not.toHaveURL(/selected=/);
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveCount(0);
+    await expect(page.getByLabel("Trier")).toHaveCount(0);
+
+    revoked = false;
+    degradeDeep = false;
+    deepItems = [fastItems[0]];
+    await page.getByRole("button", { name: "Réessayer" }).click();
+    await expect(rows(page)).toHaveCount(1);
+    await expect(strip.locator(".photo-card")).toHaveCount(1);
+    await expect(page.getByLabel("Trier")).toHaveValue("relevance");
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText(fastItems[0].title);
   } finally {
     releaseDeep();
     streamServer.closeAllConnections();
@@ -1201,10 +1297,12 @@ test("la transition SSE fast -> deep préserve les nœuds DOM/images, l’aperç
   ];
 
   let scenario: "byDay" | "sameOrder" | "scrolled" = "byDay";
+  let streams = 0;
   let releaseDeep!: () => void;
   let deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
   const streamServer = http.createServer(async (_req, res) => {
     const active = scenario;
+    streams++;
     const fastPayload = active === "byDay" ? fastByDay : active === "sameOrder" ? fastSameOrder : fastScrolled;
     const deepPayload = active === "byDay" ? deepByDay : active === "sameOrder" ? deepSameOrder : deepScrolled;
     res.writeHead(200, {
@@ -1341,6 +1439,17 @@ test("la transition SSE fast -> deep préserve les nœuds DOM/images, l’aperç
     expect(anchorAfter).not.toBeNull();
     expect(anchorAfter!.scrollTop).toBeGreaterThan(anchorBefore!.scrollTop);
     expect(Math.abs(anchorAfter!.offsetTop - anchorBefore!.offsetTop)).toBeLessThanOrEqual(2);
+
+    // A temporary fast-stage anchor belongs to the mounted list. Reopening a
+    // warm result uses the deep ranking without another stream.
+    const before = streams;
+    const nav = page.getByRole("navigation", { name: "Sections" });
+    await nav.getByRole("link", { name: "Fil" }).click();
+    await expect(rows(page)).toHaveCount(0);
+    await nav.getByRole("link", { name: "Explorer" }).click();
+    await expect(rows(page).first()).toHaveAttribute("aria-selected", "true");
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText("Nouveau premier 0");
+    expect(streams).toBe(before);
   } finally {
     releaseDeep();
     streamServer.closeAllConnections();

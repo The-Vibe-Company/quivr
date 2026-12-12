@@ -313,18 +313,18 @@ test("the Explorer relays search phases without hashing a dynamic search answer"
   assert.deepEqual(JSON.parse(searches[0].body).corpus_ids, ["demo"]);
 });
 
-test("closing a search request aborts the engine request", { timeout: 5000 }, async (t) => {
-  const { promise: arrived, resolve: markArrived } = Promise.withResolvers();
-  const { promise: disconnected, resolve: markDisconnected } = Promise.withResolvers();
+test("closing a search or document request closes its pending engine connection", { timeout: 5000 }, async (t) => {
+  let arrived;
   const core = http.createServer((req, res) => {
     if (req.url === "/v0/corpora") {
       req.resume();
       res.writeHead(201, { "Content-Type": "application/json" });
       return res.end('{"corpus_id":"demo"}');
     }
-    if (req.url === "/v0/search") {
-      res.once("close", markDisconnected);
-      req.once("end", markArrived);
+    if (req.url === "/v0/search" || req.url === "/v0/records/doc") {
+      const disconnected = Promise.withResolvers();
+      res.once("close", disconnected.resolve);
+      req.once("end", () => arrived.resolve({ disconnected: disconnected.promise }));
       req.resume();
     }
   });
@@ -335,17 +335,27 @@ test("closing a search request aborts the engine request", { timeout: 5000 }, as
     core.close();
   });
   const { base } = await spawnDemo(t, core.address().port);
-  const browser = new AbortController();
-  const response = fetch(base + "/v0/search", {
-    method: "POST",
-    headers: { Origin: base, "Content-Type": "application/json" },
-    body: JSON.stringify({ query: "harbor", corpus_ids: ["demo"] }),
-    signal: browser.signal,
-  });
-  await Promise.race([arrived, response.then((res) => assert.fail(`Search answered early: ${res.status}`))]);
-  browser.abort();
-  await assert.rejects(response, { name: "AbortError" });
-  await disconnected;
+  for (const [path, body] of [
+    ["/v0/search", { query: "harbor", corpus_ids: ["demo"] }],
+    ["/demo/images/search", { query_blob_id: "blob_seed", corpora: ["demo"] }],
+    ["/demo/explore/records/doc"],
+  ]) {
+    arrived = Promise.withResolvers();
+    const browser = new AbortController();
+    const response = fetch(base + path, {
+      method: body ? "POST" : "GET",
+      headers: { Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: browser.signal,
+    });
+    const { disconnected } = await Promise.race([
+      arrived.promise,
+      response.then((res) => assert.fail(`${path} answered early: ${res.status}`)),
+    ]);
+    browser.abort();
+    await assert.rejects(response, { name: "AbortError" });
+    await disconnected;
+  }
 });
 
 test("connector routes are fenced to the demo corpus and mutations must be same-origin", async (t) => {
@@ -1397,6 +1407,13 @@ test("answers are compressed, revalidated with an ETag and say what they waited 
   assert.equal(asset.headers["cache-control"], "public,max-age=31536000,immutable");
   assert.deepEqual(decode(asset), readFileSync(new URL("../dist" + script, import.meta.url)));
   assert.ok(asset.body.length < decode(asset).length / 3);
+  // The build compressed it once (vite.config.ts): every demo start sends those
+  // bytes instead of spending seconds of CPU compressing the bundle again.
+  assert.deepEqual(asset.body, readFileSync(new URL("../dist" + script + ".br", import.meta.url)));
+  const gzipped = await raw(base + script, { "Accept-Encoding": "gzip" });
+  assert.deepEqual(gzipped.body, readFileSync(new URL("../dist" + script + ".gz", import.meta.url)));
+  // Those forms answer through Accept-Encoding only, never as files of their own.
+  assert.equal((await raw(base + script + ".br")).status, 404);
 });
 
 test("the demo's numbers count every article of the corpus, beyond the feed's latest 300", async (t) => {
@@ -2585,7 +2602,8 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     },
     {
       type: "image/png",
-      bytes: SAMPLE_PNG,
+      // Large enough to span multiple reads before the signed PUT.
+      bytes: Buffer.concat([SAMPLE_PNG, Buffer.alloc(256 << 10, 0x5a)]),
       filename: `${"a".repeat(150)}.png`,
       expectSuffix: `${"a".repeat(116)}.png`,
     },
@@ -2615,6 +2633,12 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     const put = storagePuts.at(-1);
     assert.equal(put.method, "PUT");
     assert.deepEqual(put.bytes, sample.bytes);
+    assert.equal(put.headers["content-length"], String(sample.bytes.length));
+    assert.deepEqual([...sessions.values()].at(-1).req, {
+      size_bytes: sample.bytes.length,
+      sha256: sha256Hex(sample.bytes),
+      media_type: sample.type,
+    });
     assert.equal(put.headers["content-type"], undefined, "PUT must only send granted upload_headers, never synthesize Content-Type");
     assert.match(put.headers["x-upload-signature"], /^sig-/);
     assert.equal(put.headers.authorization, undefined, "core API key must never be sent to storage PUT");
@@ -3573,8 +3597,10 @@ test("previews share one engine read, stay revalidated, bounded and scoped, and 
 // Thumbnails (OpenBoard #34017): concurrent requests for one immutable
 // thumbnail share a single engine read, the shared flight keeps the exact
 // head the engine answered, and a caller that leaves only stops its own wait.
-test("concurrent thumbnails share one engine read and a caller leaving keeps the others whole", async (t) => {
+test("concurrent thumbnails share one engine read and release a stream when its last caller leaves", async (t) => {
   const thumbBytes = SAMPLE_JPEG;
+  const oversized = Buffer.alloc((2 << 20) + 1, 0x42);
+  let streaming;
   let contentReads = 0;
   let hold;
   const validators = [];
@@ -3586,6 +3612,8 @@ test("concurrent thumbnails share one engine read and a caller leaving keeps the
     };
     if (req.method === "GET" && url.pathname === "/v0/corpora")
       return json(200, { items: [{ corpus_id: "demo", name: "Espace démo" }] });
+    if (req.method === "POST" && url.pathname === "/v0/corpora")
+      return json(201, { corpus_id: "demo", name: "Espace démo" });
     if (req.method === "GET" && url.pathname === "/v0/corpora/demo")
       return json(200, { corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } });
     if (req.method === "GET" && url.pathname === "/v0/records/rec_thumb")
@@ -3598,6 +3626,12 @@ test("concurrent thumbnails share one engine read and a caller leaving keeps the
       validators.push(req.headers["if-none-match"]);
       if (hold) await hold;
       const etag = '"thumb-shared"';
+      if (content[3] === "chunked") {
+        streaming = res;
+        res.writeHead(200, { "Content-Type": "image/jpeg", ETag: etag });
+        res.write(oversized);
+        return;
+      }
       if (req.headers["if-none-match"] === etag) {
         res.writeHead(304, { ETag: etag });
         return res.end();
@@ -3617,7 +3651,8 @@ test("concurrent thumbnails share one engine read and a caller leaving keeps the
     core.closeAllConnections();
     core.close();
   });
-  const base = await startDemo(t, core.address().port);
+  // Observe the facade's upstream disconnect directly, without the test relay.
+  const { base } = await spawnDemo(t, core.address().port);
   const thumbURL = `${base}/demo/explore/records/rec_thumb/versions/v_1/parts/image/content?variant=thumbnail`;
   const expectedCsp =
     "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -3677,6 +3712,20 @@ test("concurrent thumbnails share one engine read and a caller leaving keeps the
   assert.equal(stayed.status, 200);
   assert.deepEqual(Buffer.from(await stayed.arrayBuffer()), thumbBytes);
   assert.equal(contentReads, abortBefore + 1, "the leaving caller did not abort or duplicate the shared read");
+
+  // The engine has crossed the byte cap without declaring a length. It
+  // sends nothing else, so only a downstream cancellation can free it.
+  const large = await fetch(thumbURL.replace("/image/", "/chunked/"));
+  const reader = large.body.getReader();
+  let received = 0;
+  while (received < oversized.length) {
+    const chunk = await reader.read();
+    assert.ok(!chunk.done, "the part is still streaming");
+    received += chunk.value.length;
+  }
+  const closed = once(streaming, "close", { signal: AbortSignal.timeout(2000) });
+  await reader.cancel();
+  await assert.doesNotReject(closed, "the abandoned thumbnail must release the engine connection");
 });
 
 // Connector kinds (OpenBoard #34017): a short stale-while-revalidate cache

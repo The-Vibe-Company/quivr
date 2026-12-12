@@ -59,7 +59,7 @@ func BenchmarkIngestionStageRTTs(b *testing.B) {
 	provider := &preparedProvider{space: generation.SpaceID, release: released}
 	index := &preparedProjection{}
 	service := processing.Service{Content: contents, Routing: router,
-		Retrieval: retrieval.Service{Routing: router, Content: contents, Projection: index},
+		Retrieval: retrieval.Indexer{Routing: router, Content: contents, Projection: index},
 		Plugin:    &processing.PluginDeriver{Content: contents, Plugin: provider}}
 	live, err := plugins.NewLive("benchmark-plan", nil)
 	if err != nil {

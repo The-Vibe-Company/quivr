@@ -25,19 +25,22 @@ func lockProjectionRouting(ctx context.Context, tx pgx.Tx) error {
 	return err
 }
 
-// lockProcessingVersion serializes artifact and progress writes for one
-// Version, under the same route-cutover fence as publication. These writes
-// emit no events and do not need to hold up other Versions' journal commits.
-// They never acquire a journal lock after the Version lock.
+const lockVersionSQL = "SELECT id FROM record_versions WHERE organization=$1 AND id=$2 FOR UPDATE"
+
+// Artifact writes need the routing fence but never publish queue observations.
 func lockProcessingVersion(ctx context.Context, tx pgx.Tx, org, id string) error {
 	batch := &pgx.Batch{}
-	queueProcessingVersionLocks(batch, org, id)
+	batch.Queue("SELECT pg_advisory_xact_lock_shared($1)", projectionRoutingLock)
+	batch.Queue(lockVersionSQL, org, id)
 	return tx.SendBatch(ctx, batch).Close()
 }
 
-func queueProcessingVersionLocks(batch *pgx.Batch, org, id string) {
-	batch.Queue("SELECT pg_advisory_xact_lock_shared($1)", projectionRoutingLock)
-	batch.Queue("SELECT id FROM record_versions WHERE organization=$1 AND id=$2 FOR UPDATE", org, id)
+// Progress writes read the journal mode in separate statements to mark a
+// parallel revision or update legacy counters. Hold the mode and routing
+// fences before the Version lock, without serializing on the journal row.
+func queueProgressVersionLocks(batch *pgx.Batch, org, id string) {
+	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	batch.Queue(lockVersionSQL, org, id)
 }
 
 // applyIngestionRouting swaps only source types whose serving owner changes.
@@ -266,21 +269,24 @@ func updatePinnedVersion(ctx context.Context, pool *pgxpool.Pool, org, id, updat
 	// owner snapshot after waiting for a cutover or another Version writer.
 	batch := &pgx.Batch{}
 	batch.Queue("begin")
-	queueProcessingVersionLocks(batch, org, id)
+	queueProgressVersionLocks(batch, org, id)
+	// The preceding lock statement pinned this mode until COMMIT.
+	const result = ` RETURNING record_id, ` + parallelJournalSQL + ` AS parallel`
 	args := []any{org, id, state, detail}
 	pin, pinned := plugins.WorkOf(ctx)
 	pinned = pinned && pin.Kind == plugins.WorkIngestion
 	if pinned {
 		args = append(args, pin.Plan)
 		update = `WITH owner(serves) AS MATERIALIZED (` + pinnedOwnerServesQuery("$5") + `),
- updated AS (` + update + ` AND (SELECT serves FROM owner) RETURNING record_id)
- SELECT updated.record_id FROM owner LEFT JOIN updated ON true`
+ updated AS (` + update + ` AND (SELECT serves FROM owner)` + result + `)
+ SELECT updated.record_id,COALESCE(updated.parallel,false) FROM owner LEFT JOIN updated ON true`
 	} else {
-		update += " RETURNING record_id"
+		update += result
 	}
 	var record *string
+	var parallel bool
 	batch.Queue(update, args...).QueryRow(func(row pgx.Row) error {
-		err := row.Scan(&record)
+		err := row.Scan(&record, &parallel)
 		if !pinned && err == pgx.ErrNoRows {
 			return nil
 		}
@@ -294,10 +300,16 @@ func updatePinnedVersion(ctx context.Context, pool *pgxpool.Pool, org, id, updat
 	// snapshot of the same transaction. No change means no observation work.
 	finish := &pgx.Batch{}
 	if record != nil {
-		if group := journalGroupOf(ctx); group != nil && group.organization != org {
+		group := journalGroupOf(ctx)
+		if group != nil && group.organization != org {
 			return content.ErrInvalid
 		}
-		observeRecordInBatch(ctx, finish, org, *record)
+		if parallel && group == nil {
+			// The reconciler applies the aggregates from this durable revision.
+			queueRecordStatements(finish, producerCanonicalSQL, []string{org}, []string{*record})
+		} else {
+			observeRecordInBatch(ctx, finish, org, *record)
+		}
 	}
 	finish.Queue("commit").Exec(func(tag pgconn.CommandTag) error {
 		if tag.String() != "COMMIT" {

@@ -27,3 +27,16 @@ test("the version LRU evicts old entries and record removal clears its remaining
   assert.equal(records.getVersion("archive", "latest"), undefined);
   assert.deepEqual(records.getVersion("retained", retained.version_id), retained);
 });
+
+test("withdrawals affect only older reads and stay effective when the history fills", () => {
+  const records = createRecordReads();
+  const items = [{ record_id: "gone" }, { record_id: "kept" }];
+  const before = records.revision;
+  assert.equal(records.visible(items, before), items);
+  records.dropRecord("gone");
+  assert.deepEqual(records.visible(items, before), [items[1]]);
+  const fresh = records.revision;
+  for (let i = 0; i < 5000; i++) records.dropRecord("other-" + i);
+  assert.deepEqual(records.visible(items, before), [], "a read older than the history is no longer trusted");
+  assert.deepEqual(records.visible(items, fresh), items);
+});

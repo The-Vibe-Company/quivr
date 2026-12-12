@@ -14,6 +14,8 @@ var legacyQueueObservationKeysSQL = strings.Replace(queueObservationKeysSQL,
 // statement, then read canonical state in the next READ COMMITTED snapshot.
 // Aggregate writes follow the same table/key order in every batch. The before
 // snapshot supplies the former keys without persisting them on the ledger.
+// Its ctid is used only inside this statement on the already locked rows.
+// See reconcileQueueBacklogSQL for the ordered key bounds.
 // Pass only emptied bucket keys to the following statements. The setting
 // is transaction-local and overwritten by every invocation in the batch.
 // Deletes need a new snapshot to see the upserts that emptied the buckets.
@@ -26,30 +28,41 @@ var corpusRecordObservationSQL = []string{
  WHERE (o.organization,o.record_id)=(k.organization,k.record_id) LIMIT 1 FOR UPDATE) o ON true`,
 	`WITH before AS MATERIALIZED (
  SELECT o.* FROM (` + queueObservationKeysSQL + `) k
- JOIN LATERAL (SELECT * FROM corpus_record_observations o WHERE (o.organization,o.record_id)=(k.organization,k.record_id) LIMIT 1) o ON true
+ JOIN LATERAL (SELECT o.ctid AS tid,o.* FROM corpus_record_observations o
+ WHERE (o.organization,o.record_id)=(k.organization,k.record_id) LIMIT 1) o ON true
  ), states AS MATERIALIZED (
- SELECT b.organization,b.record_id,coalesce(r.corpus_id,b.corpus_id) AS corpus_id,
+ SELECT b.tid,b.organization,b.record_id,coalesce(r.corpus_id,b.corpus_id) AS corpus_id,
  coalesce(r.namespace,b.namespace) AS namespace,
- CASE WHEN r.id IS NULL THEN b.connector_id ELSE coalesce(a.connector_instance_id,p.connector_instance_id,'unknown') END AS connector_id,
+ coalesce(CASE
+  WHEN r.id IS NULL THEN b.connector_id
+  WHEN v.id IS NOT NULL THEN
+   (SELECT connector_instance_id FROM accepted_revisions
+    WHERE organization=b.organization AND (record_id,slot) BETWEEN (b.record_id,v.slot) AND (b.record_id,v.slot)
+    ORDER BY record_id,slot LIMIT 1)
+  ELSE
+   (SELECT connector_instance_id FROM accepted_revisions
+    WHERE organization=b.organization AND version_id BETWEEN r.desired_version_id AND r.desired_version_id
+    AND accepted_at IS NOT NULL ORDER BY version_id LIMIT 1)
+  END,'unknown') AS connector_id,
  CASE WHEN r.id IS NULL THEN b.shard ELSE (hashtextextended(r.id,0) & 15)::smallint END AS shard,
  CASE WHEN r.id IS NULL THEN b.hour ELSE date_trunc('hour',r.current_accepted_at,'UTC') END AS hour,
  r.id IS NOT NULL AS catalog,
  coalesce(v.baseline_ready AND NOT v.quarantined AND NOT r.withdrawn AND
  NOT EXISTS(SELECT FROM tombstones t WHERE (t.organization,t.record_id)=(b.organization,r.id)),false) AS eligible
  FROM before b
- LEFT JOIN LATERAL (SELECT id,corpus_id,namespace,current_version_id,desired_version_id,current_accepted_at,withdrawn FROM records r
- WHERE (r.organization,r.id)=(b.organization,b.record_id) LIMIT 1) r ON true
- LEFT JOIN LATERAL (SELECT id,slot,baseline_ready,quarantined FROM record_versions v
- WHERE (v.organization,v.id)=(b.organization,r.current_version_id) LIMIT 1) v ON true
- LEFT JOIN LATERAL (SELECT connector_instance_id FROM accepted_revisions a
- WHERE (a.organization,a.record_id,a.slot)=(b.organization,b.record_id,v.slot) LIMIT 1) a ON true
- LEFT JOIN LATERAL (SELECT connector_instance_id FROM accepted_revisions p
- WHERE v.id IS NULL AND (p.organization,p.version_id)=(b.organization,r.desired_version_id)
- AND p.accepted_at IS NOT NULL LIMIT 1) p ON true
+ LEFT JOIN LATERAL (
+  SELECT organization,id,corpus_id,namespace,current_version_id,desired_version_id,current_accepted_at,withdrawn
+  FROM records WHERE (organization,id)>=(b.organization,b.record_id) ORDER BY organization,id LIMIT 1
+ ) r ON (r.organization,r.id)=(b.organization,b.record_id)
+ LEFT JOIN LATERAL (
+  SELECT id,slot,baseline_ready,quarantined FROM record_versions
+  WHERE organization=b.organization AND id BETWEEN r.current_version_id AND r.current_version_id
+  ORDER BY id LIMIT 1
+ ) v ON true
  ), updated AS (
  UPDATE corpus_record_observations o SET corpus_id=s.corpus_id,namespace=s.namespace,
  connector_id=s.connector_id,shard=s.shard,hour=s.hour,catalog=s.catalog,eligible=s.eligible
- FROM states s WHERE (o.organization,o.record_id)=(s.organization,s.record_id)
+ FROM states s WHERE o.ctid=s.tid AND (o.organization,o.record_id)=(s.organization,s.record_id)
  AND (o.corpus_id,o.namespace,o.connector_id,o.shard,o.hour,o.catalog,o.eligible)
  IS DISTINCT FROM (s.corpus_id,s.namespace,s.connector_id,s.shard,s.hour,s.catalog,s.eligible)
  RETURNING o.organization,o.record_id,o.corpus_id,o.namespace,o.connector_id,o.shard,o.hour,o.catalog,o.eligible
@@ -111,7 +124,5 @@ var corpusRecordObservationSQL = []string{
 }
 
 func queueCorpusRecordObservations(batch *pgx.Batch, organizations, records []string) {
-	for _, sql := range corpusRecordObservationSQL {
-		batch.Queue(sql, organizations, records)
-	}
+	queueRecordStatements(batch, corpusRecordObservationSQL, organizations, records)
 }

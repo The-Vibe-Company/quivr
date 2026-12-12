@@ -391,7 +391,15 @@ for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) 
       await serve(page, SERVED, LONG_ANSWER);
       await page.goto("/?view=agent");
       await ask(page, "Première question");
-      await ask(page, "Deuxième question");
+      // Scroll and submit in the same frame. The first scroll event can
+      // arrive after submission, as when typing shrinks the mobile composer.
+      await prompt(page).fill("Deuxième question");
+      await expect(page.getByRole("button", { name: "Envoyer la question" })).toBeEnabled();
+      await turns(page).first().evaluate((turn) => {
+        turn.scrollIntoView({ behavior: "instant", block: "start" });
+        document.querySelector<HTMLFormElement>(".agent-composer")!.requestSubmit();
+      });
+      await expect(turns(page)).toHaveCount(4);
       const composer = page.locator(".agent-composer");
       const lastSources = answer(page).getByRole("region", { name: "Sources citées" });
       // A new answer is followed down to its sources, above the composer.
@@ -1233,27 +1241,40 @@ test("keeps the corpus chooser, model and send readable at 390 px with long corp
   await ask(page, "Question");
 
   const dock = page.locator(".agent-dock");
-  const box = async (locator: ReturnType<Page["locator"]>) => (await locator.boundingBox())!;
-  const picked = await box(dock.getByRole("button", { name: /^Corpus :/ }));
-  const model = await box(dock.getByRole("button", { name: /^Modèle :/ }));
-  const send = await box(dock.getByRole("button", { name: "Envoyer la question" }));
+  // The first Markdown render can move the whole dock between Playwright calls.
+  // Read every rectangle being compared in a single browser task.
+  const layout = async (...controls: Locator[]) => {
+    const nodes = await Promise.all(controls.map((control) => control.elementHandle()));
+    return page.evaluate((elements) => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      boxes: elements.map((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        if (!width || !height) throw new Error("Missing control layout");
+        return { x, y, width, height };
+      }),
+    }), nodes);
+  };
+  const corpusButton = dock.getByRole("button", { name: /^Corpus :/ });
+  const modelButton = dock.getByRole("button", { name: /^Modèle :/ });
+  const { scrollWidth, boxes: [picked, model, send] } = await layout(
+    corpusButton, modelButton, dock.getByRole("button", { name: "Envoyer la question" }),
+  );
   // Nothing scrolls sideways, and every control is inside the screen.
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  expect(scrollWidth).toBe(390);
   for (const b of [picked, model, send]) expect(b.x + b.width).toBeLessThanOrEqual(390);
   // The chooser has a row of its own; the model and send share the next one, the model's name shown.
   expect(picked.y + picked.height).toBeLessThanOrEqual(model.y);
   expect(Math.abs(send.y + send.height / 2 - (model.y + model.height / 2))).toBeLessThan(2);
-  await expect(dock.getByRole("button", { name: /^Modèle :/ })).toContainText("gpt-6.2-sol");
+  await expect(modelButton).toContainText("gpt-6.2-sol");
   expect(model.width).toBeGreaterThan(100);
 
   // Opened from the dock, the menu sits above the chooser, inside the screen, every name whole.
-  await dock.getByRole("button", { name: /^Corpus :/ }).click();
+  await corpusButton.click();
   const menu = page.getByRole("menu", { name: "Corpus" });
   await expect(menu.getByRole("menuitemradio")).toHaveText(["Tous les corpus", ...long.map((c) => c.name)]);
   // Measured together once the menu's opening animation has ended: the page may move while it opens.
   await menu.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
-  const open = await box(menu);
-  const anchor = await box(dock.getByRole("button", { name: /^Corpus :/ }));
+  const { boxes: [open, anchor] } = await layout(menu, corpusButton);
   expect(open.y + open.height).toBeLessThanOrEqual(anchor.y);
   expect(open.y).toBeGreaterThanOrEqual(0);
   expect(open.x).toBeGreaterThanOrEqual(0);

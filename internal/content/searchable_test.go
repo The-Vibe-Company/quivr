@@ -1071,7 +1071,7 @@ func TestInlineLeadsShareTheExcerptPassAndFences(t *testing.T) {
 		}
 	}
 	svc := content.Service{Baseline: leads, Blobs: blobs, BlobCache: content.NewHydrationBlobCache(1 << 20)}
-	if !svc.HydratesLeads() {
+	if !svc.Hydrator().HydratesLeads() {
 		t.Fatal("a LeadHydrator's Service must report inline leads")
 	}
 	got, err := svc.Hydrate(ctx, scope, cs)
@@ -1109,7 +1109,7 @@ func TestInlineLeadsShareTheExcerptPassAndFences(t *testing.T) {
 
 	// A repository that does not inline leads never yields one.
 	plain := content.Service{Baseline: &leadRepo{fixtureHydrationRepo: repo, leads: leads.leads}, Blobs: blobs, BlobCache: content.NewHydrationBlobCache(1 << 20)}
-	if plain.HydratesLeads() {
+	if plain.Hydrator().HydratesLeads() {
 		t.Fatal("a repository without inline leads must not report them")
 	}
 	if got, err = plain.Hydrate(ctx, scope, cs); err != nil {
@@ -1243,6 +1243,17 @@ func (b streamedBlobs) Read(ctx context.Context, blob content.Blob) ([]byte, err
 	return b.read(ctx, blob)
 }
 
+type streamingLeadLookup struct{ *streamingLocatedLookup }
+
+func (streamingLeadLookup) HydratesLeads() bool { return true }
+
+type stalledRanges struct{ streamedBlobs }
+
+func (stalledRanges) ReadRange(ctx context.Context, _ string, _, _ int64) (io.ReadCloser, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 // A StreamingHydrator's completed part has its blobs read while the lookup's
 // later parts are still running. Reads prefetched into BlobCache still count
 // as canonical reads, so the batch is rechecked; a warm batch is not.
@@ -1311,6 +1322,55 @@ func TestHydrationFailsWithTheFirstPrefetchOrLookupError(t *testing.T) {
 	scope := corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
 	cs := []content.Candidate{{SegmentID: "a"}, {SegmentID: "b"}, {SegmentID: "c"}}
 	errBlob, errLookup := errors.New("blob unavailable"), errors.New("lookup failed")
+	t.Run("a failed lead cancels a page of stalled range reads", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// More distinct ranges than can be read concurrently. The lead
+			// was prefetched during lookup and fails once the slots are full.
+			_, repo, _, _, _ := packedRangeFixture(t, strings.Repeat("x", 128<<10), 0, 4)
+			page := make([]content.Candidate, 150)
+			rows := make(map[int]content.Located, len(page))
+			for i := range page {
+				row := repo.located["s"]
+				row.Segment.ID = strconv.Itoa(i)
+				row.Blob.Key += "/" + row.Segment.ID
+				if i == 0 {
+					row.Segment.Derivation.Ordinal = 1
+					row.Lead = &content.Located{
+						Hydrated: content.Hydrated{Segment: content.Segment{ID: "lead", End: 4}, TextSHA256: content.Hash([]byte("lead"))},
+						Blob:     content.Blob{Key: "lead", Size: 4, SHA256: content.Hash([]byte("lead"))},
+					}
+				}
+				page[i] = content.Candidate{SegmentID: row.Segment.ID, IncludeLead: true}
+				rows[i] = row
+			}
+			failLead := make(chan struct{})
+			h := content.Hydrator{
+				Baseline: streamingLeadLookup{&streamingLocatedLookup{parts: []map[int]content.Located{rows}}},
+				Blobs: stalledRanges{streamedBlobs{read: func(_ context.Context, b content.Blob) ([]byte, error) {
+					if b.Key != "lead" {
+						return nil, fmt.Errorf("unexpected full read of %q", b.Key)
+					}
+					<-failLead
+					return nil, errBlob
+				}}},
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { _, err := h.Hydrate(ctx, scope, page); result <- err }()
+			synctest.Wait()
+			close(failLead)
+			synctest.Wait()
+			select {
+			case err := <-result:
+				if !errors.Is(err, errBlob) {
+					t.Fatalf("got %v, want the lead read failure", err)
+				}
+			default:
+				t.Fatal("hydration is still waiting on range reads after the lead failed")
+			}
+		})
+	})
 	for _, tc := range []struct {
 		name string
 		want error

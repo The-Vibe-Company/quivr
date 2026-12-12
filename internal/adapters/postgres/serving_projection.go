@@ -15,61 +15,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// currentServingRecipe returns the active registration's recipe only when it
-// can serve this generation's primary. A retired model waits for rebuild;
-// dispatching a current-plan job into that old space would recreate retries.
-const currentServingRecipeSQL = `SELECT pr.id,pr.plugin_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings,COALESCE(rr.ingestion_recipe,''),rr.ingestion_provenance
- FROM record_versions v JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
- JOIN ` + effectiveGenerationsSQL + ` g ON g.id=$3 JOIN active_pipeline_plan a ON true
- JOIN plugin_registrations pr ON pr.plugin_id=COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')
- JOIN pipeline_plan_roles rr ON rr.plan_id=a.plan_id AND rr.registration_id=pr.id AND rr.role='ingestion:'||pr.plugin_id
- WHERE v.organization=$1 AND v.id=$2`
-
-func currentServingRecipe(ctx context.Context, q querier, org, versionID string, g content.Generation) (string, error) {
-	return scanServingRecipe(q.QueryRow(ctx, currentServingRecipeSQL, org, versionID, g.ID), g)
-}
-
-func scanServingRecipe(row pgx.Row, g content.Generation) (string, error) {
-	var r registry.Registration
-	var settings, provenance []byte
-	var recipe string
-	err := row.Scan(&r.ID, &r.PluginID, &r.Version, &r.Endpoint, &r.ManifestDigest, &r.Manifest, &settings, &recipe, &provenance)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if err = json.Unmarshal(settings, &r.Settings); err != nil {
-		return "", err
-	}
-	pin, err := r.Pin()
-	if err != nil {
-		return "", err
-	}
-	if recipe != "" {
-		pin.IngestionDerivation = &plugins.IngestionDerivation{Recipe: recipe, Provenance: provenance}
-	}
-	// Serving jobs require recorded owner/space metadata for eligibility.
-	// A legacy primary alone cannot authorize a historical handoff.
-	primary := g.ServedFor(r.PluginID)
-	known := false
-	for _, sp := range g.Spaces {
-		if sp.ID == primary && sp.OwnerPluginID == r.PluginID && sp.Role == content.SpaceServed {
-			known = true
-		}
-	}
-	if !known {
-		return "", nil
-	}
-	for _, space := range pin.EnabledSpaces() {
-		if space.Key == primary {
-			return registry.IngestionRecipe(pin), nil
-		}
-	}
-	return "", nil
-}
-
 const servingProjectionBatch = 512
 
 type servingProjectionTarget struct {
@@ -118,19 +63,11 @@ func queueServingProjectionChunk(ctx context.Context, tx pgx.Tx, targets []servi
 	}
 
 	type candidateRow struct {
-		idx              int32
-		recordID         string
-		generationID     string
-		pluginID         string
-		registrationID   string
-		planID           string
-		regVersion       string
-		endpoint         string
-		manifestDigest   string
-		manifest         []byte
-		settings         []byte
-		generationSpaces []byte
-		modelSelection   string
+		servingRegistration
+		idx                            int32
+		recordID, generationID, planID string
+		generationSpaces               []byte
+		modelSelection                 string
 	}
 
 	// Seek in primary-key order, then check exact identity and eligibility.
@@ -206,18 +143,7 @@ SELECT k.idx,v.record_id,g.id,pr.plugin_id,pr.id,a.plan_id,pr.version,pr.endpoin
 		target := targets[c.idx]
 		enabled, ok := enabledByReg[c.registrationID]
 		if !ok {
-			registration := registry.Registration{
-				ID:             c.registrationID,
-				PluginID:       c.pluginID,
-				Version:        c.regVersion,
-				Endpoint:       c.endpoint,
-				ManifestDigest: c.manifestDigest,
-				Manifest:       c.manifest,
-			}
-			if err = json.Unmarshal(c.settings, &registration.Settings); err != nil {
-				return err
-			}
-			pin, err := registration.Pin()
+			pin, err := c.pin()
 			if err != nil {
 				return err
 			}

@@ -47,7 +47,7 @@ func TestSearchCapacityRejectsExcessAndReleasesCanceledRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	route := &heldSearchRouting{arrived: make(chan struct{}, 64)}
-	service := retrieval.Service{Routing: route, ProfilesRouter: pluginhttp.LiveRetriever{Live: live}}
+	service := retrieval.Service{Routing: route, ProfilesRouter: pluginhttp.NewLiveRetriever(live, nil)}
 	keys := map[string]corpus.Scope{
 		"caller-a": {Organization: "org_a", Actions: []string{"search:query", "content:read"}, Corpora: []string{"*"}},
 		"caller-b": {Organization: "org_b", Actions: []string{"search:query", "content:read"}, Corpora: []string{"*"}},

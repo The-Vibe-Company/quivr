@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
@@ -217,4 +218,220 @@ func (s *Store) collectionRetired(ctx context.Context, collection string, err er
 	reader := &Store{Endpoint: s.Endpoint, Client: s.purgeClient(), apiKey: s.apiKey}
 	exists, err := reader.collectionExists(ctx, collection)
 	return err == nil && !exists
+}
+
+// deleteWhere runs one batch delete by filter. Weaviate deletes at most its
+// configured maximum matches per call; the result is complete only when fewer
+// objects matched than that limit and none failed.
+func (s *Store) deleteWhere(ctx context.Context, client *http.Client, collection string, where map[string]any) (retrieval.PurgeResult, error) {
+	if !className.MatchString(collection) {
+		return retrieval.PurgeResult{}, errors.New("invalid projection collection")
+	}
+	var response purgeResponse
+
+	scoped := Store{Endpoint: s.Endpoint, Client: client, apiKey: s.apiKey}
+	if err := scoped.purgeCall(ctx, "DELETE", tenantPath(ctx, "/v1/batch/objects"), map[string]any{"match": map[string]any{"class": collection, "where": where}, "output": "verbose"}, &response); err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	r := response.Results
+	if r == nil || r.Matches == nil || r.Successful == nil || r.Failed == nil || *r.Matches < 0 || *r.Successful < 0 || *r.Successful > *r.Matches || *r.Failed < 0 {
+		return retrieval.PurgeResult{}, errors.New("projection purge result missing or invalid")
+	}
+	result := retrieval.PurgeResult{Deleted: *r.Successful}
+	// Failed slots may already have committed tombstones. Only matches beyond
+	// the server's admitted delete limit are known to be outside this attempt.
+	if r.Limit > 0 {
+		result.RemainingAtLeast = max(0, *r.Matches-r.Limit)
+	}
+	if *r.Failed > 0 {
+		reason := "provider reported failed objects"
+		for _, object := range r.Objects {
+			if object.Errors != nil && len(object.Errors.Error) > 0 {
+				reason = object.Errors.Error[0].Message
+				break
+			}
+		}
+		return result, fmt.Errorf("projection delete: %d failed, %d successful: %.1024s", *r.Failed, *r.Successful, s.redact(reason))
+	}
+	// Missing limits or incomplete success counts never prove completion.
+	result.Complete = *r.Successful == *r.Matches && (*r.Matches == 0 || (r.Limit > 0 && *r.Matches < r.Limit))
+	return result, nil
+}
+
+func (s *Store) purgeClient() *http.Client {
+	c := *s.Client
+	c.Timeout = s.purgeRequestTimeout()
+	return &c
+}
+
+func equalText(path, value string) map[string]any {
+	return map[string]any{"path": []string{path}, "operator": "Equal", "valueText": value}
+}
+
+// PurgeGeneration deletes a native tenant, with every sub-tenant of a
+// sharded generation, or drains the matching objects of a legacy
+// (Organization, Corpus, generation) route.
+func (s *Store) PurgeGeneration(ctx context.Context, collection, org, corpusID, generationID string) (retrieval.PurgeResult, error) {
+	if org == "" || corpusID == "" || generationID == "" {
+		return retrieval.PurgeResult{}, errors.New("incomplete generation purge filter")
+	}
+	if collection == InitialCollection {
+		names, err := s.generationTenants(ctx, collection, org, corpusID, generationID, s.shardsByID)
+		if err != nil {
+			return retrieval.PurgeResult{}, err
+		}
+		client := Store{Endpoint: s.Endpoint, Client: s.purgeClient(), apiKey: s.apiKey}
+		status, err := client.call(ctx, "DELETE", tenantsPath(collection), names, nil)
+		if status == http.StatusNotFound {
+			return retrieval.PurgeResult{Complete: true}, nil
+		}
+		return retrieval.PurgeResult{Complete: err == nil}, err
+	}
+	result, err := s.purgeGenerationWindow(ctx, collection, org, corpusID, generationID)
+	if s.collectionRetired(ctx, collection, err) {
+		return retrieval.PurgeResult{Complete: true}, nil
+	}
+	return result, err
+}
+
+// PurgeVersion deletes every object of one Record Version, lexical and
+// enriched, in every generation of the collection, by filter.
+func (s *Store) PurgeVersion(ctx context.Context, collection, org, versionID string) (retrieval.PurgeResult, error) {
+	if collection == InitialCollection || org == "" || versionID == "" {
+		return retrieval.PurgeResult{}, errors.New("incomplete version purge filter")
+	}
+	result, err := s.deleteVersionWhere(ctx, s.purgeClient(), collection,
+		and(equal("organization", org), equal("versionId", versionID)),
+		map[string]any{"operator": "And", "operands": []any{equalText("organization", org), equalText("versionId", versionID)}})
+	if s.collectionRetired(ctx, collection, err) {
+		return retrieval.PurgeResult{Complete: true}, nil
+	}
+	return result, err
+}
+
+// PurgeVersionInGeneration deletes one dead Version within a live tenant.
+// Generation retirement uses a separate whole-tenant operation.
+func (s *Store) PurgeVersionInGeneration(ctx context.Context, collection, org, corpusID, generationID, versionID string, archived bool) (retrieval.PurgeResult, error) {
+	if collection != InitialCollection || versionID == "" {
+		return retrieval.PurgeResult{}, errors.New("invalid tenant version purge")
+	}
+	if _, err := tenantContext(ctx, collection, org, corpusID, generationID); err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	// The Version lives in one sub-tenant of a sharded generation.
+	shards, err := s.shardsByID(ctx, collection, generationID)
+	if err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	ctx, err = shardContext(ctx, collection, org, corpusID, generationID, shards, versionShard(versionID, shards))
+	if err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	client := s.purgeClient()
+	result, err := s.deleteVersionWhere(ctx, client, collection, equal("versionId", versionID), equalText("versionId", versionID))
+	if archived {
+		// Batch delete can auto-activate a tenant even with no matches.
+		cleanup, cancel := lifecycle.CleanupContext(ctx, 5*time.Second)
+		err = errors.Join(err, s.SetGenerationActive(cleanup, collection, org, corpusID, generationID, false))
+		cancel()
+	}
+	if err != nil {
+		// A rebuild may have retired this route after the claim. Missing
+		// tenants already satisfy the deletion.
+		reader := &Store{Endpoint: s.Endpoint, Client: client, apiKey: s.apiKey}
+		if exists, check := reader.tenantExists(ctx, collection); check == nil && !exists {
+			result.Complete = true
+			return result, nil
+		}
+	}
+	return result, err
+}
+
+// Version deletes use the provider cap to prove completion. Older servers
+// can omit the cap, so REST confirms an otherwise indistinguishable empty
+// protobuf reply before a purge becomes terminal.
+func (s *Store) deleteVersionWhere(ctx context.Context, client *http.Client, collection string, where filter, restWhere map[string]any) (retrieval.PurgeResult, error) {
+	if !className.MatchString(collection) {
+		return retrieval.PurgeResult{}, errors.New("invalid projection collection")
+	}
+	if s.grpc == nil {
+		return s.deleteWhere(ctx, client, collection, restWhere)
+	}
+	reply, err := s.grpcPurge(ctx, collection, where)
+	if errors.Is(err, errBatchDeleteUnavailable) {
+		return s.deleteWhere(ctx, client, collection, restWhere)
+	}
+	if err != nil {
+		return retrieval.PurgeResult{}, err
+	}
+	if reply.Limit == nil && reply.GetMatches() == 0 {
+		return s.deleteWhere(ctx, client, collection, restWhere)
+	}
+	result, err := grpcPurgeResult(reply)
+	matches, limit := reply.GetMatches(), reply.GetLimit()
+	if limit > 0 {
+		result.RemainingAtLeast = int(max(0, matches-limit))
+	}
+	result.Complete = err == nil && reply.GetSuccessful() == matches && (matches == 0 || (limit > 0 && matches < limit))
+	return result, err
+}
+
+var _ retrieval.PurgeProjection = (*Store)(nil)
+
+// observedDeleteBatch bounds the IDs named by one batch delete request.
+const observedDeleteBatch = 250
+
+// removeObserved retires exactly the given observed identities (superseded
+// enriched objects and seeds replaced by a confirmed snapshot) through gRPC
+// BatchDelete, falling back to the REST batch endpoint on older servers.
+func (s *Store) removeObserved(ctx context.Context, collection string, ids []string) error {
+	for len(ids) != 0 {
+		batchSize := observedDeleteBatch
+		if limit := s.purgeLimit.Load(); limit > 0 && limit < observedDeleteBatch {
+			batchSize = int(limit)
+		}
+		window := ids[:min(len(ids), batchSize)]
+		remaining := len(window)
+		for {
+			deleted, complete, err := s.deleteObservedWindow(ctx, collection, window)
+			if err != nil {
+				return err
+			}
+			if deleted > remaining || (!complete && deleted == 0) {
+				return errors.New("projection stale deletion made invalid progress")
+			}
+			remaining -= deleted
+			if complete {
+				break
+			}
+			// If the provider truncated this request, delete only the same
+			// observed IDs again. An absent ID means another call won.
+		}
+		ids = ids[len(window):]
+	}
+	return nil
+}
+
+func (s *Store) deleteObservedWindow(ctx context.Context, collection string, ids []string) (int, bool, error) {
+	if s.grpc != nil {
+		reply, err := s.grpcPurge(ctx, collection, containsAny("id", ids))
+		if err == nil {
+			matches, limit := reply.GetMatches(), reply.GetLimit()
+			if limit > 0 {
+				s.purgeLimit.Store(limit)
+			}
+			if matches > int64(len(ids)) {
+				return 0, false, errors.New("projection stale deletion exceeded selection")
+			}
+			result, err := grpcPurgeResult(reply)
+			complete := err == nil && reply.GetSuccessful() == matches && (matches == 0 || (limit > 0 && matches < limit))
+			return result.Deleted, complete, err
+		}
+		if !errors.Is(err, errBatchDeleteUnavailable) {
+			return 0, false, err
+		}
+	}
+	where := map[string]any{"path": []string{"id"}, "operator": "ContainsAny", "valueTextArray": ids}
+	result, err := s.deleteWhere(ctx, s.purgeClient(), collection, where)
+	return result.Deleted, result.Complete, err
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchVersion } from "../src/lib/explore.ts";
+import { fetchVersion, streamExplore } from "../src/lib/explore.ts";
+import { clearExplorerScope, syncFacetScope } from "../src/lib/facetCache.ts";
 import {
   clearExplorerCache,
   loadRecord,
@@ -50,16 +51,96 @@ test("recent Explorer pages are bounded, expire, and can be cleared", (t) => {
   assert.equal(recentExplore.get("11"), undefined);
 });
 
-test("a failed read can be retried and an expired session drops pending results", async (t) => {
+test("a refined page drops withdrawn or superseded previews without losing readable history", async (t) => {
   t.after(clearExplorerCache);
-  const response = Promise.withResolvers();
-  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ record: { record_id: "private" } }));
-  fetch.mock.mockImplementationOnce(async () => response.promise, 0);
-  const pending = loadRecord("private");
-  clearExplorerCache();
-  response.resolve(Response.json({ record: { record_id: "private" } }));
-  await pending;
+  const page = (...ids) => ({ items: ids.map((record_id) => ({ record_id, version_id: "v1" })) });
+  const fast = page("kept", "removed", "pending", "corrected");
+  const deep = page("added", "kept");
+  deep.items.push({ record_id: "corrected", version_id: "v2" });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let correctedReads = 0;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.startsWith("/demo/explore/stream")) {
+      return new Response(`event: fast\ndata: ${JSON.stringify(fast)}\n\nevent: deep\ndata: ${JSON.stringify(deep)}\n\n`, {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }
+    if (url.endsWith("/corrected")) {
+      if (++correctedReads > 1) return Response.json({ version: { version_id: "v2" } });
+      started.resolve();
+      await release.promise;
+    }
+    if (url.endsWith("/pending") || url.endsWith("/old")) await release.promise;
+    return Response.json({ record: { record_id: url.split("/").at(-1) }, version: { version_id: "v1" } });
+  });
+  await loadRecord("removed", "v1");
+  const kept = await loadRecord("kept", "v1");
+  rememberVersion("corrected", { version_id: "v0" });
+  const pending = [loadRecord("pending"), loadVersion("removed", "old"), loadRecord("corrected", "v1")];
+  await started.promise;
+  recentExplore.set("other", { page: page("kept"), lead: {} });
+  recentExplore.set("related", { page: fast, lead: {} });
+  recentExplore.set("stale", { page: page("corrected"), lead: {} });
+  recentExplore.set("current", { page: deep, lead: {} });
+  await streamExplore(["c1"], [], { q: "document" });
+  const current = loadRecord("corrected", "v2");
+  release.resolve();
+  const settled = await Promise.allSettled(pending);
+  assert.equal((await current).version.version_id, "v2");
+  for (const result of settled) assert.equal(result.reason?.name, "AbortError");
+  assert.equal(peekRecord("corrected").version.version_id, "v2");
+  assert.equal(peekVersion("corrected", "v0").version_id, "v0");
+  assert.equal(recentExplore.get("stale"), undefined);
+  assert.ok(recentExplore.get("current"));
+  assert.equal(peekRecord("removed"), undefined);
+  assert.equal(peekVersion("removed", "v1"), undefined);
+  assert.equal(recentExplore.get("related"), undefined);
+  assert.ok(recentExplore.get("other"));
+  assert.strictEqual(peekRecord("kept"), kept);
+  assert.strictEqual(peekVersion("kept", "v1"), kept.version);
+});
+
+test("a scope change drops pages and details, aborts shared reads and permits a fresh retry", async (t) => {
+  t.after(clearExplorerCache);
+  t.after(clearExplorerScope);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const signals = [];
+  const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.includes("private")) {
+      signals.push(init.signal);
+      if (signals.length === 3) started.resolve();
+      await release.promise;
+      if (url.endsWith("/v0")) return Response.json({ version_id: "v0" });
+    }
+    return Response.json({ record: { record_id: "cached" }, version: { version_id: "v1" } });
+  });
+  await loadRecord("cached");
+  recentExplore.set("*", { page: { items: [] }, lead: {} });
+  const listing = recentExplore.startRead();
+  const pending = [
+    loadRecord("private"),
+    loadVersion("private", "v2"),
+    fetchVersion("private", "v0", new AbortController().signal).then((value) => rememberVersion("private", value)),
+  ];
+  await started.promise;
+  syncFacetScope(["a", "b"]);
+  syncFacetScope(["b", "a"]);
+  assert.ok(recentExplore.get("*"), "first discovery and label changes keep the cold page");
+  assert.ok(signals.every((signal) => !signal.aborted));
+  assert.equal(listing.signal.aborted, false);
+  syncFacetScope(["a"]);
+  release.resolve();
+  assert.ok(signals.every((signal) => signal.aborted));
+  assert.equal(listing.signal.aborted, true);
+  for (const read of pending) await assert.rejects(read, { name: "AbortError" });
+  assert.equal(recentExplore.get("*"), undefined);
+  assert.equal(peekRecord("cached"), undefined);
+  assert.equal(peekVersion("cached", "v1"), undefined);
   assert.equal(peekRecord("private"), undefined);
+  assert.equal(peekVersion("private", "v2"), undefined);
+  assert.equal(peekVersion("private", "v0"), undefined);
 
   fetch.mock.mockImplementationOnce(async () => Response.json({ message: "Réessayez" }, { status: 503 }));
   await assert.rejects(loadRecord("private"), { status: 503 });
@@ -79,7 +160,7 @@ test("a remembered Version is served by peekVersion and loadVersion without a re
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("aborting a page's own Version read never aborts or poisons the shared one", async (t) => {
+test("aborting an independent Version read never aborts or poisons the shared one", async (t) => {
   t.after(clearExplorerCache);
   const responses = [];
   const signals = [];

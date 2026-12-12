@@ -424,8 +424,8 @@ func TestVectorSpaceCoverageSearchMeasurement(t *testing.T) {
 	// The external index and retrieval plugin are deterministic dependencies;
 	// this isolates the database bottleneck rather than index capacity.
 	search := retrieval.Service{Routing: postgres.ProjectionStore{Pool: f.pool}, Registry: snapshots,
-		Projection: coverageIndex{candidate: f.candidates[0]}, Ranker: coverageRanker{}, Content: f.service}
-	search.Content.Blobs = &objectMemory{objects: map[string][]byte{"fixture/evaluation-text": []byte("alpha beta gamma")}}
+		Projection: coverageIndex{candidate: f.candidates[0]}, Ranker: coverageRanker{}, Hydrator: f.service.Hydrator()}
+	search.Hydrator.Blobs = &objectMemory{objects: map[string][]byte{"fixture/evaluation-text": []byte("alpha beta gamma")}}
 	var latencies []time.Duration
 	for range 20 {
 		started := time.Now()

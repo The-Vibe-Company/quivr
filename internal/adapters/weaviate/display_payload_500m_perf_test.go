@@ -161,6 +161,42 @@ func TestDisplayPayload500mPerfReadDisplayBatchSkipsItemKindBitmap(t *testing.T)
 	}
 }
 
+// Two generations can index the same segments. The three requested copies
+// must fit in one read even when the fourth pair precedes one of them.
+func TestSharedDisplayKeepsGenerationAndSegmentPaired(t *testing.T) {
+	g, doc := displayPayload500mPerfDocument(t, nil)
+	other := g
+	other.ID = "other-generation"
+	f := newFakeWeaviate()
+	store := f.store()
+	for _, generation := range []content.Generation{g, other} {
+		if err := store.Publish(t.Context(), generation, batchOrg, "corpus", doc.Namespace, doc.Version, doc.Segmentation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, second := doc.Segmentation.Segments[0], doc.Segmentation.Segments[1]
+	// Swap the generation requesting the second segment so the regression
+	// is independent of the order in which the index returns the four pairs.
+	for _, generation := range []string{g.ID, other.ID} {
+		candidates := []content.Candidate{
+			{GenerationID: g.ID, VersionID: doc.Version.ID, SegmentID: first.ID},
+			{GenerationID: other.ID, VersionID: doc.Version.ID, SegmentID: first.ID},
+			{GenerationID: generation, VersionID: doc.Version.ID, SegmentID: second.ID},
+		}
+		f.reset()
+		store.loadCandidateDisplay(t.Context(), g.Collection, batchOrg, candidates, nil, false)
+		for i, want := range []string{first.Text, first.Text, second.Text} {
+			c := candidates[i]
+			if c.Text != want || c.DisplayPayload == nil {
+				t.Fatalf("display for %s/%s = %q, want %q", c.GenerationID, c.SegmentID, c.Text, want)
+			}
+		}
+		if calls := f.grpcCalls(); calls != 1 {
+			t.Fatalf("display used %d calls, want 1", calls)
+		}
+	}
+}
+
 // A replica that returns an item anchor despite the missing segmentId clause
 // must not shadow the segment rows. Empty segment IDs are ignored in Go.
 func TestDisplayPayload500mPerfReadDisplayRowsIgnoreEmptySegments(t *testing.T) {

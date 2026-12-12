@@ -98,7 +98,7 @@ func TestReadDerivativeIsKeyedApartFromText(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := Service{Blobs: blobs, BlobCache: c}
-	if _, err := svc.readBlob(ctx, blobCacheKey{organization: "org", key: blob.Key, sha256: blob.SHA256, size: blob.Size}); err != nil {
+	if _, err := svc.Hydrator().readBlob(ctx, blobCacheKey{organization: "org", key: blob.Key, sha256: blob.SHA256, size: blob.Size}); err != nil {
 		t.Fatal(err)
 	}
 	r := &objectReader{data: []byte("shared bytes")}
@@ -154,7 +154,7 @@ func TestReadDerivativeShareEvictsOldestDerivatives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.readBlob(ctx, blobCacheKey{organization: "org", key: blob.Key, sha256: blob.SHA256, size: blob.Size}); err != nil {
+	if _, err := svc.Hydrator().readBlob(ctx, blobCacheKey{organization: "org", key: blob.Key, sha256: blob.SHA256, size: blob.Size}); err != nil {
 		t.Fatal(err)
 	}
 	var readers []*objectReader

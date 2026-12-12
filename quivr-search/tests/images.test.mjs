@@ -226,6 +226,38 @@ test("POST /demo/images/search Text->Image sends modalities with include_media w
   assert.equal(serverTiming, "routing;dur=2.1, index;dur=19.4, total;dur=24.0");
 });
 
+test("image searches share one deadline across fallback and hydration, and stop on abort", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const calls = [];
+  const controller = new AbortController();
+  const images = createImages({
+    readable: async () => ["photos"],
+    upstream: async (path, _method, body, timeout) => {
+      calls.push([path, timeout]);
+      if (body?.query === "cancel") controller.abort();
+      if (body?.filter?.modalities) {
+        t.mock.timers.tick(26_000);
+        return { status: 422, data: { code: "modality_filter_unavailable" } };
+      }
+      if (path === "/v0/search") {
+        t.mock.timers.tick(7_000);
+        return { status: 200, data: { items: [{ record_id: "r", version_id: "v" }] } };
+      }
+      t.mock.timers.tick(2_000);
+      return { status: 503, data: {} };
+    },
+  });
+  await assert.rejects(images.search({ query_blob_id: "blob_seed" }), { status: 503 });
+  assert.deepEqual(calls, [
+    ["/v0/search", 35_000],
+    ["/v0/search", 9_000],
+    ["/v0/records/lookup", 2_000],
+  ]);
+  calls.length = 0;
+  await assert.rejects(images.search({ query: "cancel" }, controller.signal), { name: "AbortError" });
+  assert.deepEqual(calls, [["/v0/search", 35_000]]);
+});
+
 test("a server-side image search keeps the caller's metadata predicates on every engine search and marks the engine's guesses", async () => {
   // The research agent searches photos with its turn's mandatory predicates (OpenBoard #44496): no fallback may drop them,
   // and a hit the engine only guessed at must stay recognizable, since the agent shows convincing matches only.
@@ -236,6 +268,7 @@ test("a server-side image search keeps the caller's metadata predicates on every
       if (path === "/v0/search" && method === "POST") {
         sent.push(body);
         if (body.filter?.modalities) return { status: 409, data: { code: "modality_filter_unavailable" } };
+        if (body.query_blob_id && body.filter?.metadata) return { status: 422, data: { code: "metadata_filter_unavailable" } };
         return {
           status: 200,
           data: {
@@ -255,6 +288,30 @@ test("a server-side image search keeps the caller's metadata predicates on every
   ]);
   assert.equal(data.low_confidence, true);
   assert.deepEqual(data.items.map((i) => [i.record_id, i.low_confidence]), [["rec_img1", true]]);
+
+  // The legacy predicate and a selected source type must intersect in a single field.
+  sent.length = 0;
+  const selected = [{ field: "metadata.source_type", any_of: ["photo", "text"] }, ...metadata];
+  await images.search({ query: "harbor" }, undefined, { metadata: selected });
+  assert.deepEqual(sent.map((b) => b.filter), [
+    { modalities: ["image"], metadata: selected },
+    { metadata: [{ field: "metadata.source_type", any_of: ["photo"] }, ...metadata] },
+  ]);
+  sent.length = 0;
+  const text = [{ field: "metadata.source_type", any_of: ["text"] }];
+  const empty = await images.search({ query: "harbor" }, undefined, { metadata: text });
+  assert.deepEqual(empty.data.items, []);
+  assert.deepEqual(sent.map((b) => b.filter), [{ modalities: ["image"], metadata: text }]);
+
+  // An older engine unable to apply a mandatory predicate must not get an unfiltered retry.
+  sent.length = 0;
+  await assert.rejects(images.search({ query_blob_id: "blob_seed" }, undefined, { metadata }), {
+    status: 422, code: "metadata_filter_unavailable",
+  });
+  assert.deepEqual(sent.map((b) => b.filter), [
+    { modalities: ["image"], metadata },
+    { metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }, ...metadata] },
+  ]);
 });
 
 test("POST /demo/images/search requests include_media and uses hydrated hit.media without extra version reads", async () => {
@@ -844,7 +901,7 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
           query_blob_id: body.query_blob_id,
           mode: body.mode,
         });
-        if (body.corpus_ids.includes("legacy")) {
+        if (body.corpus_ids.includes("legacy") && body.query !== "coast") {
           if (body.mode === "lexical") {
             return { status: 200, data: { items: [] } };
           }
@@ -914,6 +971,14 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
   });
   assert.equal(singleLegacy.data.items.length, 0);
   assert.equal(calls.at(-1).mode, "lexical");
+
+  // An unsupported image encoder must not hide a corpus from text searches.
+  images.dropCorpora(["legacy"]);
+  const byBlob = await images.search({ query_blob_id: "blob_seed" });
+  assert.deepEqual(byBlob.data.excluded_corpora, [{ corpus_id: "legacy", fields: ["modality"] }]);
+  const byText = await images.search({ query: "coast" });
+  assert.deepEqual(calls.at(-1).corpus_ids, ["legacy", "photos"]);
+  assert.equal(byText.data.excluded_corpora, undefined);
 
   // 4. Transport failure on one corpus during fan-out does not abort hits from healthy corpora,
   //    and multi-candidate fast-path preserves true corpus ownership for hits missing corpus_id.
@@ -986,11 +1051,14 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
   assert.equal(fastRes.data.items[0].corpus_id, "photos_b");
 
   // filter_too_broad on one corpus in a mixed search is isolated cleanly too.
+  const broadSearches = [];
   const broad = createImages({
     readable: async () => ["archive", "photos"],
     upstream: async (path, method, body) => {
       if (path === "/v0/search" && method === "POST") {
-        if (body.corpus_ids.includes("archive")) {
+        broadSearches.push(body.corpus_ids);
+        const tooBroad = body.query === "pier" ? !!body.filter?.metadata : !body.filter?.metadata;
+        if (body.corpus_ids.includes("archive") && tooBroad) {
           return { status: 422, data: { code: "filter_too_broad" } };
         }
         return {
@@ -1013,12 +1081,25 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
       return { status: 404, data: {} };
     },
   });
-  const broadRes = await broad.search({ query: "pier", limit: 5 });
+  const broadRes = await broad.search({ query: "pier", limit: 5 }, undefined, {
+    metadata: [{ field: "metadata.language", any_of: ["fr"] }],
+  });
   assert.equal(broadRes.data.items.length, 1);
   assert.equal(broadRes.data.items[0].record_id, "rec_p");
   assert.deepEqual(broadRes.data.excluded_corpora, [
     { corpus_id: "archive", fields: ["modality"] },
   ]);
+  // A refusal of this metadata filter must not suppress the next unfiltered query.
+  const unfiltered = await broad.search({ query: "pier" });
+  assert.deepEqual(broadSearches.at(-1), ["archive", "photos"]);
+  assert.equal(unfiltered.data.excluded_corpora, undefined);
+  // Likewise a query too broad without filters may succeed once narrowed.
+  await broad.search({ query: "coast" });
+  const narrowed = await broad.search({ query: "coast" }, undefined, {
+    metadata: [{ field: "metadata.language", any_of: ["fr"] }],
+  });
+  assert.deepEqual(broadSearches.at(-1), ["archive", "photos"]);
+  assert.equal(narrowed.data.excluded_corpora, undefined);
 });
 
 test("GET /demo/images/feed recovers images via bounded page-1 scan when cold image corpus returns filter_too_broad and fails closed on empty partial 503", async () => {
@@ -1252,6 +1333,35 @@ test("images.mjs batches cold search and feed hydration via POST /v0/records/loo
   assert.ok(!fencedSearch.items.some((item) => item.record_id === "rec_02" || item.record_id === "rec_05"));
 });
 
+
+test("a withdrawal excludes late image search hits and gallery rows before hydration", async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const records = createRecordReads();
+  let calls = 0;
+  const images = createImages({
+    readable: async () => ["photos"],
+    records,
+    upstream: async (path) => {
+      if (++calls === 2) started.resolve();
+      await release.promise;
+      if (path === "/v0/search") return { status: 200, data: { items: [{
+        record_id: "photo", version_id: "ver_photo", rank: 1, title: "Harbour", caption: "At dawn",
+        source: { corpus_id: "photos" }, media: { part_key: "image", media_type: "image/jpeg" },
+      }] } };
+      return { status: 200, data: { items: [photoRecord("photo", "photos")] } };
+    },
+  });
+  const feed = images.feed(new URLSearchParams());
+  const search = images.search({ query: "harbour" });
+  await started.promise;
+  records.dropRecord("photo");
+  release.resolve();
+  assert.deepEqual((await search).data.items, []);
+  assert.deepEqual((await feed).items, []);
+  assert.equal(calls, 2);
+  assert.equal(records.sources.has("photo"), false);
+});
 
 test("a corpus drop cancels only image pages that include the dropped corpus", async () => {
   const archive = Promise.withResolvers();

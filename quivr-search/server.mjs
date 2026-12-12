@@ -2,16 +2,15 @@
 import http from "node:http";
 import https from "node:https";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { setTimeout as delay } from "node:timers/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { feedGuard, imageType, parseSuggestions } from "./feeds.mjs";
+import { feedGuard, parseSuggestions } from "./feeds.mjs";
 import { createFeed } from "./feed.mjs";
 import { boundsOf, createCatalog, statsQuery, topicsQuery } from "./catalog.mjs";
 import { alertRoutes } from "./alerts.mjs";
@@ -21,7 +20,10 @@ import { activePlugins } from "./admin-plugins.mjs";
 import { corporaPicker, createViews } from "./views.mjs";
 import { demoCorpora } from "./corpora.mjs";
 import { createExplorer, createHistory, FROM_SEARCH_CACHE, predicatesOf } from "./explore.mjs";
+import { serializeError } from "./search-request.mjs";
 import { createImages } from "./images.mjs";
+import { createMediaUpload } from "./media-upload.mjs";
+import { createPartContent } from "./part-content.mjs";
 import { createRecordReads } from "./record-reads.mjs";
 import { buildPageCsp, parseThumbnailImgOrigins } from "./csp.mjs";
 
@@ -60,12 +62,7 @@ const corpora = demoCorpora({
     for (const [id, owner] of logoOwners) {
       if (dropped.has(owner.corpusId)) logoOwners.delete(id);
     }
-    for (const [key, entry] of thumbnails) {
-      if (dropped.has(entry.corpusId)) evictThumbnail(key);
-    }
-    for (const [key, entry] of previews) {
-      if (dropped.has(entry.corpusId)) evictPreview(key, entry);
-    }
+    partContent.dropCorpora(dropped);
     explorer.dropCorpora(dropped);
     images.dropCorpora(dropped);
     for (const id of ids) {
@@ -214,6 +211,16 @@ const indexFor = (corpus) => {
   return catalogFor(corpus);
 };
 const readable = (options) => corpora.readable(options);
+const uploadMedia = createMediaUpload({
+  upstream,
+  written,
+  async authorizeCorpus(mode, requested, demo) {
+    const corpus = requested || demo;
+    const allowed = mode === "query" ? (await readable()).includes(corpus) : corpus === demo;
+    if (!allowed) throw fail(403, "Corpus non autorisé.");
+    return corpus;
+  },
+});
 const picked = corporaPicker({ readable, demo: corpora.demo });
 const views = createViews({ feedFor, indexFor, upstream });
 const explorer = createExplorer({
@@ -441,94 +448,6 @@ function profiles(path) {
   }
   return entry.pending;
 }
-const CONTENT_VARIANTS = new Set(["original", "thumbnail", "preview"]);
-const SAFE_INLINE_IMAGES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/gif",
-]);
-// Audio the engine offers inline; the player streams it by byte ranges.
-const SAFE_INLINE_AUDIO = new Set([
-  "audio/mpeg",
-  "audio/wav",
-  "audio/x-wav",
-  "audio/mp4",
-  "audio/ogg",
-  "audio/flac",
-  "audio/webm",
-]);
-// One closed, open-ended or suffix byte range: what the engine serves as 206.
-const SINGLE_BYTE_RANGE = /^bytes=(\d+-\d*|-\d+)$/;
-const CONTENT_RANGE = /^bytes \d+-\d+\/\d+$/;
-const CONTENT_CSP =
-  "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-// Revalidate part content through the session and corpus gates.
-const PART_CONTENT_CACHE_CONTROL = "private, no-cache";
-const MAX_THUMBNAIL_CACHE_BYTES = 64 << 20;
-const MAX_THUMBNAIL_BYTES = 2 << 20;
-const MAX_THUMBNAILS = 4096;
-const thumbnails = new Map();
-// Concurrent requests for one immutable thumbnail share one engine read; the
-// flight is deleted as soon as it settles, so this map only holds in-flight
-// keys.
-const thumbnailFlights = new Map();
-let thumbnailBytes = 0;
-
-function evictThumbnail(key) {
-  thumbnailBytes -= thumbnails.get(key)?.bytes.length ?? 0;
-  thumbnails.delete(key);
-}
-
-function rememberThumbnail(key, head, bytes, upstreamTag, corpusId) {
-  evictThumbnail(key);
-  thumbnails.set(key, { head, bytes, upstreamTag, corpusId });
-  thumbnailBytes += bytes.length;
-  while (thumbnailBytes > MAX_THUMBNAIL_CACHE_BYTES || thumbnails.size > MAX_THUMBNAILS) {
-    evictThumbnail(thumbnails.keys().next().value);
-  }
-}
-// Image previews: the photo viewer and the cards ask for the same immutable
-// (record, version, part) many times at once. A strict byte LRU keeps the
-// bytes; every use is still revalidated by the engine (withdrawal, quarantine,
-// finer authorization) and concurrent uses share one engine request. Entries
-// are scoped by the facade's engine principal and the record's corpus, which
-// the corpus gate rechecks before each use; dropped corpora are evicted.
-const MAX_PREVIEW_CACHE_BYTES = 32 << 20;
-const MAX_PREVIEW_BYTES = 256 << 10;
-const MAX_PREVIEWS = 1024;
-// Tests only may shorten the five minutes a preview is kept, never lengthen them.
-const PREVIEW_TTL_MS = Math.min(Number(process.env.DEMO_PREVIEW_TTL_MS) || Infinity, 5 * 60_000);
-const PREVIEW_PRINCIPAL = createHash("sha256").update(`quivr-demo-preview:${key}`).digest("base64url").slice(0, 16);
-const previews = new Map();
-const previewFlights = new Map();
-let previewBytes = 0;
-
-function evictPreview(key, entry) {
-  const current = previews.get(key);
-  if (!current || (entry && current !== entry)) return;
-  previewBytes -= current.bytes.length;
-  previews.delete(key);
-}
-
-function cachedPreview(key) {
-  const entry = previews.get(key);
-  if (entry && Date.now() >= entry.until) {
-    evictPreview(key, entry);
-    return undefined;
-  }
-  return entry;
-}
-
-function rememberPreview(key, entry) {
-  evictPreview(key);
-  if (entry.bytes.length > MAX_PREVIEW_BYTES) return;
-  previews.set(key, entry);
-  previewBytes += entry.bytes.length;
-  while (previewBytes > MAX_PREVIEW_CACHE_BYTES || previews.size > MAX_PREVIEWS) {
-    evictPreview(previews.keys().next().value);
-  }
-}
 
 // Share one in-flight `start(signal)` among concurrent callers of `key`. A
 // caller leaving rejects only its own wait; the shared work is aborted once
@@ -587,521 +506,7 @@ function joinFlight(flights, key, start, signal) {
   });
 }
 
-// The safe headers of part content the engine answered.
-function partContentHead(upstreamRes) {
-  const rawType = (upstreamRes.headers.get("content-type") || "").trim();
-  const mediaType = rawType.split(";", 1)[0].trim().toLowerCase();
-  const contentType = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mediaType)
-    ? mediaType
-    : "application/octet-stream";
-  const head = {
-    "Content-Type": contentType,
-    "Content-Disposition": SAFE_INLINE_IMAGES.has(contentType) || SAFE_INLINE_AUDIO.has(contentType)
-      ? "inline"
-      : "attachment",
-    "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-    "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": CONTENT_CSP,
-  };
-  const etag = upstreamRes.headers.get("etag");
-  if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
-  const rawLength = upstreamRes.headers.get("content-length");
-  const length = rawLength && /^\d+$/.test(rawLength) && !upstreamRes.headers.get("content-encoding")
-    ? rawLength
-    : undefined;
-  if (length) head["Content-Length"] = length;
-  if (/^bytes$/i.test((upstreamRes.headers.get("accept-ranges") || "").trim()))
-    head["Accept-Ranges"] = "bytes";
-  return { head, contentType, etag, length };
-}
-
-// One engine read of an image preview, shared by the requests waiting on it.
-// It settles to `{ entry }` (bytes the engine has just confirmed, cached when
-// within the caps) or `{ response }`: an engine answer that is not a cacheable
-// image (its body, if any, streams to the first request that claims it; any
-// other request reads the engine again on its own).
-async function readPreview(cacheKey, upstreamPath, corpusId, signal) {
-  const cached = cachedPreview(cacheKey);
-  const upstreamRes = await upstreamStream(upstreamPath, { ifNoneMatch: cached?.upstreamTag, signal });
-  if (upstreamRes.status === 304 && cached) {
-    await upstreamRes.body?.cancel();
-    if (previews.get(cacheKey) === cached) {
-      previews.delete(cacheKey);
-      previews.set(cacheKey, cached);
-    }
-    return { entry: cached };
-  }
-  if (upstreamRes.status !== 200 || !upstreamRes.body) {
-    await upstreamRes.body?.cancel();
-    if (upstreamRes.status === 404 || upstreamRes.status === 403) evictPreview(cacheKey);
-    return { response: { status: upstreamRes.status, headers: upstreamRes.headers, body: null } };
-  }
-  const { head, contentType, etag, length } = partContentHead(upstreamRes);
-  const passthrough = (body) => {
-    const result = { response: { status: 200, headers: upstreamRes.headers, body }, claimable: true };
-    // Nobody left to stream it: give the engine's connection back.
-    setImmediate(() => {
-      if (result.claimable) body.cancel().catch(() => {});
-    });
-    return result;
-  };
-  if (!etag || !SAFE_INLINE_IMAGES.has(contentType) || (length && Number(length) > MAX_PREVIEW_BYTES))
-    return passthrough(upstreamRes.body);
-  const reader = upstreamRes.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    size += value.byteLength;
-    if (size > MAX_PREVIEW_BYTES) {
-      // Larger than its length said, or than the cap: stream it as read.
-      return passthrough(new ReadableStream({
-        start(controller) {
-          for (const chunk of chunks) controller.enqueue(chunk);
-        },
-        async pull(controller) {
-          const next = await reader.read();
-          if (next.done) controller.close();
-          else controller.enqueue(next.value);
-        },
-        cancel(reason) {
-          return reader.cancel(reason);
-        },
-      }));
-    }
-  }
-  const bytes = Buffer.concat(chunks, size);
-  const entry = {
-    head: { ...head, "Content-Length": String(bytes.length) },
-    bytes,
-    upstreamTag: etag,
-    corpusId,
-    until: Date.now() + PREVIEW_TTL_MS,
-  };
-  if (!signal.aborted) rememberPreview(cacheKey, entry);
-  return { entry };
-}
-
-// One engine read of a thumbnail, shared by the requests waiting on it. It
-// settles to `{ entry }` (bytes the engine has just confirmed, kept in the
-// thumbnail cache) or `{ response }`: an engine answer that is not a cacheable
-// image (its body, if any, streams to the first request that claims it; any
-// other request reads the engine again on its own). The caller's own
-// If-None-Match is answered from the shared entry, so it never narrows the
-// shared read of the other waiters.
-async function readThumbnail(cacheKey, upstreamPath, corpusId, signal) {
-  const cached = thumbnails.get(cacheKey);
-  const upstreamRes = await upstreamStream(upstreamPath, {
-    ifNoneMatch: cached?.upstreamTag,
-    signal,
-  });
-  if (upstreamRes.status === 304) {
-    await upstreamRes.body?.cancel();
-    if (cached) {
-      if (thumbnails.get(cacheKey) === cached) {
-        thumbnails.delete(cacheKey);
-        thumbnails.set(cacheKey, cached);
-      }
-      return { entry: cached };
-    }
-    return { notModified: true, etag: upstreamRes.headers.get("etag") };
-  }
-  if (upstreamRes.status !== 200) {
-    await upstreamRes.body?.cancel();
-    if (upstreamRes.status === 404 || upstreamRes.status === 403) {
-      if (cached && thumbnails.get(cacheKey) === cached) evictThumbnail(cacheKey);
-    }
-    return { status: upstreamRes.status };
-  }
-  if (!upstreamRes.body)
-    return { response: { status: 200, headers: upstreamRes.headers, body: null }, claimable: true };
-  const { head, contentType, etag, length } = partContentHead(upstreamRes);
-  const passthrough = (body) => {
-    const result = { response: { status: 200, headers: upstreamRes.headers, body }, claimable: true };
-    // Nobody left to stream it: give the engine's connection back.
-    setImmediate(() => {
-      if (result.claimable) body.cancel().catch(() => {});
-    });
-    return result;
-  };
-  if (!etag || !SAFE_INLINE_IMAGES.has(contentType) || (length && Number(length) > MAX_THUMBNAIL_BYTES))
-    return passthrough(upstreamRes.body);
-  const reader = upstreamRes.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    size += value.byteLength;
-    if (size > MAX_THUMBNAIL_BYTES) {
-      // Larger than its length said, or than the cap: stream it as read.
-      return passthrough(new ReadableStream({
-        start(controller) {
-          for (const chunk of chunks) controller.enqueue(chunk);
-        },
-        async pull(controller) {
-          const next = await reader.read();
-          if (next.done) controller.close();
-          else controller.enqueue(next.value);
-        },
-        cancel(reason) {
-          return reader.cancel(reason);
-        },
-      }));
-    }
-  }
-  const bytes = Buffer.concat(chunks, size);
-  const entry = {
-    head: { ...head, "Content-Length": String(bytes.length) },
-    bytes,
-    upstreamTag: etag,
-    corpusId,
-  };
-  if (!signal.aborted) rememberThumbnail(cacheKey, entry.head, entry.bytes, etag, corpusId);
-  return { entry };
-}
-const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
-const UPLOAD_IMAGE_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-]);
-const UPLOAD_IMAGE_EXT = {
-  "image/jpeg": "jpg",
-  "image/png": "png",
-  "image/webp": "webp",
-};
-// Audio the audio-transcribe normalizer reads, sniffed from its first bytes.
-// The body is read whole within the server's 70 s request timeout: 25 MB
-// needs about 3 Mbit/s, and covers some 25 minutes of a 128 kbit/s MP3.
-const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
-// ISO base media brands of audio-only files; HEIC, AVIF and QuickTime are not.
-const AUDIO_MP4_BRANDS = new Set(["M4A ", "M4B ", "mp41", "mp42", "isom", "iso2", "iso4", "iso5", "iso6", "dash", "f4a ", "3gp4", "3gp5", "3gp6"]);
-// How long a streamed original may send nothing before its connection is released.
-const ORIGINAL_IDLE_MS = 60_000;
-const UPLOAD_AUDIO_EXT = {
-  "audio/mpeg": "mp3",
-  "audio/wav": "wav",
-  "audio/mp4": "m4a",
-  "audio/ogg": "ogg",
-  "audio/flac": "flac",
-  "audio/webm": "webm",
-};
-function audioType(bytes) {
-  if (!bytes || bytes.length < 12) return "";
-  const ascii = (from, to) => bytes.subarray(from, to).toString("latin1");
-  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WAVE") return "audio/wav";
-  if (ascii(0, 4) === "OggS") return "audio/ogg";
-  if (ascii(0, 4) === "fLaC") return "audio/flac";
-  // EBML whose DocType is webm (Matroska in general is not offered inline).
-  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3)
-    return ascii(4, 64).includes("\x42\x82\x84webm") ? "audio/webm" : "";
-  if (ascii(4, 8) === "ftyp") return AUDIO_MP4_BRANDS.has(ascii(8, 12)) ? "audio/mp4" : "";
-  if (ascii(0, 3) === "ID3") return "audio/mpeg";
-  // An MPEG layer III frame: 11 sync bits, a known version, a valid bitrate and sample rate.
-  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x18) !== 0x08 && (bytes[1] & 0x06) === 0x02 &&
-      bytes[2] >> 4 !== 0x0f && bytes[2] >> 4 !== 0 && ((bytes[2] >> 2) & 0x03) !== 0x03)
-    return "audio/mpeg";
-  return "";
-}
-// What each upload route accepts and how it names what it ingests.
-const UPLOAD_KINDS = {
-  image: {
-    types: UPLOAD_IMAGE_TYPES,
-    ext: UPLOAD_IMAGE_EXT,
-    maxBytes: MAX_IMAGE_UPLOAD_BYTES,
-    detect: imageType,
-    modes: new Set(["ingest", "query"]),
-    prefix: "img",
-    idempotency: "upload-image",
-    deadlineMs: 12000,
-    transferMs: 8000,
-    unsupported: "Format d’image non pris en charge (JPEG, PNG ou WebP attendu).",
-    tooLarge: "L’image dépasse la taille maximale de 10 Mo.",
-    empty: "Fichier image vide.",
-    mismatch: "Le contenu du fichier ne correspond pas au format d’image déclaré.",
-    slow: "La vérification de l’image a pris trop de temps. Réessayez.",
-    transferFailed: "Le transfert de l’image a échoué.",
-    rejected: "L’image a été refusée lors de la vérification.",
-  },
-  audio: {
-    types: new Set(Object.keys(UPLOAD_AUDIO_EXT)),
-    ext: UPLOAD_AUDIO_EXT,
-    maxBytes: MAX_AUDIO_UPLOAD_BYTES,
-    detect: audioType,
-    modes: new Set(["ingest"]),
-    prefix: "audio",
-    idempotency: "upload-audio",
-    deadlineMs: 60000,
-    transferMs: 45000,
-    unsupported: "Format audio non pris en charge (MP3, WAV, M4A, OGG, FLAC ou WebM attendu).",
-    tooLarge: "Le fichier audio dépasse la taille maximale de 25 Mo.",
-    empty: "Fichier audio vide.",
-    mismatch: "Le contenu du fichier ne correspond pas au format audio déclaré.",
-    slow: "La vérification du fichier audio a pris trop de temps. Réessayez.",
-    transferFailed: "Le transfert du fichier audio a échoué.",
-    rejected: "Le fichier audio a été refusé lors de la vérification.",
-  },
-};
-const UPLOAD_POLL_MAX = 25;
-const UPLOAD_POLL_DEADLINE_MS = 8500;
-function sanitizeFilename(raw) {
-  if (typeof raw !== "string") return "";
-  const base = raw.trim().split(/[/\\]+/).pop() || "";
-  const cleaned = base
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
-    .replace(/[\x00-\x1f\x7f?#%]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/[^A-Za-z0-9._-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^\.+/, "")
-    .replace(/^-+|-+$/g, "");
-  if (!cleaned || cleaned === "." || cleaned === "..") return "";
-  if (cleaned.length <= 120) return cleaned;
-  const dot = cleaned.lastIndexOf(".");
-  if (dot > 0 && cleaned.length - dot <= 8) {
-    const ext = cleaned.slice(dot);
-    return cleaned.slice(0, 120 - ext.length).replace(/-+$/, "") + ext;
-  }
-  return cleaned.slice(0, 120);
-}
-async function uploadBlob(spec, req, url, demoCorpus, signal) {
-  const rawMode = url.searchParams.get("mode");
-  const mode = rawMode === null || rawMode === "" ? "ingest" : rawMode;
-  if (!spec.modes.has(mode))
-    throw fail(400, "Mode d’envoi invalide.");
-
-  const rawKey = url.searchParams.get("idempotency_key");
-  let uploadKey = "";
-  if (rawKey !== null && rawKey !== "") {
-    if (!/^[A-Za-z0-9:._-]{8,128}$/.test(rawKey))
-      throw fail(400, "Clé d’idempotence invalide.");
-    uploadKey = rawKey;
-  }
-
-  const rawCorpus = url.searchParams.get("corpus_id");
-  const targetCorpus =
-    rawCorpus === null || rawCorpus === "" ? demoCorpus : rawCorpus;
-  if (mode === "ingest") {
-    if (targetCorpus !== demoCorpus) throw fail(403, "Corpus non autorisé.");
-  } else {
-    const allowed = await readable();
-    if (!allowed.includes(targetCorpus))
-      throw fail(403, "Corpus non autorisé.");
-  }
-
-  const declaredType = (req.headers["content-type"] || "")
-    .split(";", 1)[0]
-    .trim()
-    .toLowerCase();
-  if (!spec.types.has(declaredType))
-    throw fail(415, spec.unsupported);
-
-  const declaredLength = req.headers["content-length"];
-  if (declaredLength !== undefined) {
-    const parsedLength = Number(declaredLength);
-    if (Number.isFinite(parsedLength) && parsedLength > spec.maxBytes)
-      throw fail(413, spec.tooLarge);
-  }
-
-  const chunks = [];
-  let size = 0;
-  // Keep the socket writable if the streamed upload exceeds the cap.
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    size += chunk.length;
-    if (size > spec.maxBytes)
-      throw fail(413, spec.tooLarge);
-    chunks.push(chunk);
-  }
-  const bytes = Buffer.concat(chunks, size);
-  if (!bytes.length) throw fail(400, spec.empty);
-
-  const detected = spec.detect(bytes);
-  if (!detected || !spec.types.has(detected) || detected !== declaredType)
-    throw fail(415, spec.mismatch);
-
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const deadline = Date.now() + spec.deadlineMs;
-  const remainingMs = (cap = 8000) => {
-    const left = deadline - Date.now();
-    if (left <= 0) throw fail(503, spec.slow);
-    return Math.min(cap, left);
-  };
-
-  // 1. Create an upload session in Quivr core.
-  const created = await upstream(
-    "/v0/uploads",
-    "POST",
-    {
-      size_bytes: bytes.length,
-      sha256,
-      media_type: detected,
-    },
-    remainingMs(8000),
-    signal,
-  );
-  if (created.status < 200 || created.status >= 300) return created;
-  let session = created.data;
-  if (!session || typeof session !== "object" || typeof session.upload_id !== "string" || !session.upload_id)
-    throw fail(502, "Réponse du moteur invalide.");
-  const uploadId = session.upload_id;
-
-  // 2. Upload binary bytes and confirm when the core awaits transfer.
-  if (session.state === "awaiting_upload") {
-    if (session.upload_method && session.upload_method !== "PUT")
-      throw fail(502, "Réponse du moteur invalide.");
-    let uploadUrl;
-    try {
-      uploadUrl = new URL(session.upload_url);
-    } catch {
-      throw fail(502, "Réponse du moteur invalide.");
-    }
-    if (uploadUrl.protocol !== "http:" && uploadUrl.protocol !== "https:")
-      throw fail(502, "Réponse du moteur invalide.");
-
-    const putHeaders = {};
-    if (session.upload_headers && typeof session.upload_headers === "object") {
-      for (const [k, v] of Object.entries(session.upload_headers)) {
-        if (!k || typeof v !== "string") continue;
-        if (k.toLowerCase() === "host") continue;
-        putHeaders[k] = v;
-      }
-    }
-
-    let putRes;
-    try {
-      putRes = await fetch(uploadUrl.href, {
-        method: "PUT",
-        headers: putHeaders,
-        body: bytes,
-        redirect: "error",
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(remainingMs(spec.transferMs))])
-          : AbortSignal.timeout(remainingMs(spec.transferMs)),
-      });
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      if (error?.status) throw error;
-      throw fail(502, spec.transferFailed);
-    }
-    await putRes.body?.cancel();
-    if (!putRes.ok) {
-      if (putRes.status === 429 || putRes.status === 503)
-        throw fail(503, "Le stockage est momentanément indisponible. Réessayez.");
-      throw fail(502, spec.transferFailed);
-    }
-
-    // 3. Trigger checksum/size verification.
-    const confirmed = await upstream(
-      `/v0/uploads/${encodeURIComponent(uploadId)}/confirm`,
-      "POST",
-      undefined,
-      remainingMs(8000),
-      signal,
-    );
-    if (confirmed.status < 200 || confirmed.status >= 300) return confirmed;
-    session = confirmed.data;
-    if (!session || typeof session !== "object")
-      throw fail(502, "Réponse du moteur invalide.");
-  }
-
-  // 4. Poll until the upload reaches verified state with a blob_id.
-  // A transient verification failure returns `awaiting_upload`: retry /confirm
-  // so verification restarts instead of polling GET forever.
-  const pollStart = Date.now();
-  let attempt = 0;
-  while (session.state !== "verified") {
-    if (session.state === "rejected")
-      throw fail(422, session.error?.message || spec.rejected);
-    if (session.state === "expired")
-      throw fail(503, "La session d’envoi a expiré. Réessayez.");
-    const remaining = Math.min(
-      UPLOAD_POLL_DEADLINE_MS - (Date.now() - pollStart),
-      deadline - Date.now(),
-    );
-    if (attempt >= UPLOAD_POLL_MAX || remaining <= 0)
-      throw fail(503, spec.slow);
-    const waitMs = Math.min(50 * Math.pow(1.5, attempt), 500, remaining);
-    await delay(Math.max(10, Math.round(waitMs)), undefined, { signal });
-    attempt++;
-    const next =
-      session.state === "awaiting_upload"
-        ? await upstream(
-            `/v0/uploads/${encodeURIComponent(uploadId)}/confirm`,
-            "POST",
-            undefined,
-            remainingMs(4000),
-            signal,
-          )
-        : await upstream(
-            `/v0/uploads/${encodeURIComponent(uploadId)}`,
-            "GET",
-            undefined,
-            remainingMs(4000),
-            signal,
-          );
-    if (next.status < 200 || next.status >= 300) return next;
-    session = next.data;
-    if (!session || typeof session !== "object")
-      throw fail(502, "Réponse du moteur invalide.");
-  }
-
-  const blobId = session.blob_id;
-  if (typeof blobId !== "string" || !blobId)
-    throw fail(502, "Réponse du moteur invalide.");
-
-  if (mode === "query") {
-    return {
-      status: 200,
-      data: {
-        blob_id: blobId,
-        media_type: detected,
-        size_bytes: bytes.length,
-        sha256,
-      },
-    };
-  }
-
-  const nonce = uploadKey || randomUUID();
-  const suffix = sanitizeFilename(url.searchParams.get("filename") || "");
-  const recordKey = suffix
-    ? `${spec.prefix}/${nonce}/${suffix}`
-    : `${spec.prefix}/${nonce}.${spec.ext[detected]}`;
-  const ingest = await written(
-    await upstream(
-      "/v0/records",
-      "POST",
-      {
-        idempotency_key: `${spec.idempotency}:${nonce}`,
-        source: {
-          corpus_id: targetCorpus,
-          namespace: "web-demo",
-          record_key: recordKey,
-        },
-        content: {
-          kind: "blob",
-          blob_id: blobId,
-          media_type: detected,
-        },
-      },
-      remainingMs(8000),
-      signal,
-    ),
-  );
-  if (ingest.status < 200 || ingest.status >= 300) return ingest;
-  return {
-    status: 202,
-    data: {
-      blob_id: blobId,
-      receipt: ingest.data,
-      record_id: ingest.data?.record_id ?? null,
-    },
-  };
-}
+const CONTENT_VARIANTS = new Set(["original", "thumbnail", "preview"]);
 function decodeSegment(raw) {
   let decoded;
   try {
@@ -1367,9 +772,17 @@ async function reply(res, status, head, body, encoded) {
   res.writeHead(status, head);
   res.end(res.req.method === "HEAD" ? undefined : body);
 }
-// Built files, read and compressed once: the bundle does not change while
-// the server runs (a new build means a new deploy).
+// Built files, read once: the bundle does not change while the server runs
+// (a new build means a new deploy). Their compressed forms come from the build
+// (vite.config.ts writes file.br and file.gz); a bundle built without them is
+// compressed here instead.
 const files = new Map();
+const BUILT_FORM = /\.(br|gz)$/;
+const builtForm = (file, compressed) =>
+  readFile(file).catch((error) => {
+    if (error.code === "ENOENT") return compressed();
+    throw error;
+  });
 async function builtFile(file) {
   if (files.has(file)) return files.get(file);
   const loading = readFile(file).then(async (raw) => {
@@ -1383,10 +796,12 @@ async function builtFile(file) {
         : raw.length < COMPRESS_MIN
           ? {}
           : {
-              br: await brotli(raw, {
-                params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
-              }),
-              gzip: await gzip(raw, { level: 9 }),
+              br: await builtForm(file + ".br", () =>
+                brotli(raw, {
+                  params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+                }),
+              ),
+              gzip: await builtForm(file + ".gz", () => gzip(raw, { level: 9 })),
             },
     };
   });
@@ -1395,13 +810,14 @@ async function builtFile(file) {
   loading.catch(() => files.delete(file));
   return loading;
 }
-// Compressed as the server starts, off the request path: a request in the
-// first second waits for the same work, never redoes it. Listening does not
-// wait, so a restart answers its health check at once.
+// Warm the cache without delaying health checks. An early request shares
+// the same file reads and any fallback compression for older builds.
 readdir(resolve(root, "assets"))
   .then((names) => [
     resolve(root, "index.html"),
-    ...names.map((name) => resolve(root, "assets", name)),
+    ...names
+      .filter((name) => !BUILT_FORM.test(name))
+      .map((name) => resolve(root, "assets", name)),
   ])
   .catch(() => [])
   .then((paths) => paths.forEach((path) => builtFile(path).catch(() => {})));
@@ -1412,6 +828,13 @@ const RECORD_AUTH_TTL_MS = 60_000;
 const MAX_RECORD_AUTH = 20_000;
 const recordCorpora = new Map();
 const recordAuthInFlight = new Map();
+const partContent = createPartContent({
+  principal: createHash("sha256").update(`quivr-demo-preview:${key}`).digest("base64url").slice(0, 16),
+  previewTtlMs: process.env.DEMO_PREVIEW_TTL_MS,
+  upstreamStream,
+  joinFlight,
+  fresh,
+});
 
 function rememberRecordCorpus(recordId, corpusId) {
   if (
@@ -1710,7 +1133,7 @@ async function loadAgent() {
       // The browser then reads their thumbnails through the part content route, as the Explorer does.
       images: async ({ query, corpora, predicates, limit }, signal) => {
         const { data } = await images.search({ query, corpora, limit }, signal, { metadata: predicates });
-        await seedRecordCorpora(data.items, signal);
+        seedRecordCorpora(data.items, signal);
         return data;
       },
       // Counts and identifiers only: never questions, answers, reasoning or tool results.
@@ -1726,6 +1149,67 @@ async function loadAgent() {
 const agent = await loadAgent();
 const agentSession = () =>
   agent?.sessionFields() ?? { agent_enabled: false, agent_models: [], agent_default_model: "" };
+
+// close fires on normal completion too. A client that has already gone
+// away while its request was being parsed must cancel new work immediately.
+function abortOnDisconnect(req, res) {
+  const controller = new AbortController();
+  if (res.destroyed || req.socket?.destroyed) controller.abort();
+  else res.once("close", () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  return controller;
+}
+
+function noteExplorePage(page, signal) {
+  seedRecordCorpora(page.items, signal);
+  // Cached pages have the original engine phases. Never count them again.
+  if (page[FROM_SEARCH_CACHE] || !page.timing) return "";
+  const timing = Object.entries(page.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ");
+  if (timing) searchPhases.record(timing);
+  return timing;
+}
+
+async function streamExplorer(req, res, params) {
+  const signal = abortOnDisconnect(req, res).signal;
+  const writable = () => !signal.aborted && !res.destroyed && !res.writableEnded;
+  const writeEvent = (event, data, rawFrame) => {
+    if (writable()) res.write(rawFrame ?? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  let keepalive;
+  try {
+    await explorer.stream(params, {
+      signal,
+      onStart() {
+        if (!writable()) return;
+        req.socket?.setNoDelay?.(true);
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Accel-Buffering": "no",
+        });
+        res.flushHeaders?.();
+        keepalive = setInterval(() => {
+          if (writable()) res.write(": keepalive\n\n");
+        }, 15_000);
+        keepalive.unref?.();
+      },
+      onEvent(event, data, rawFrame) {
+        if (!writable()) return;
+        if (event === "fast" || event === "deep") noteExplorePage(data, signal);
+        writeEvent(event, data, rawFrame);
+      },
+    });
+  } catch (error) {
+    if (!writable()) return;
+    if (!res.headersSent) throw error;
+    writeEvent("error", serializeError(error));
+  } finally {
+    if (keepalive) clearInterval(keepalive);
+    if (res.headersSent && writable()) res.end();
+  }
+}
+
 let draining = false;
 const server = http.createServer((req, res) =>
   coreTime.run({ calls: 0, ms: 0 }, () => handle(req, res)),
@@ -1854,99 +1338,13 @@ async function handle(req, res) {
         return;
       }
       if (path === "/demo/explore/stream" && req.method === "GET") {
-        // Progressive two-stage SSE search: abort both upstream stages immediately if the client leaves.
-        const left = new AbortController();
-        const onClose = () => {
-          if (!res.writableEnded) left.abort();
-        };
-        res.on("close", onClose);
-        if (res.destroyed || req.socket?.destroyed) left.abort();
-        const writeEvent = (event, data, rawFrame) => {
-          if (left.signal.aborted || res.destroyed || res.writableEnded) return;
-          res.write(rawFrame ?? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-        };
-        let keepalive;
-        try {
-          await explorer.stream(url.searchParams, {
-            signal: left.signal,
-            onStart() {
-              if (left.signal.aborted || res.destroyed || res.writableEnded) return;
-              req.socket?.setNoDelay?.(true);
-              res.writeHead(200, {
-                "Content-Type": "text/event-stream; charset=utf-8",
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-              });
-              res.flushHeaders?.();
-              keepalive = setInterval(() => {
-                if (!left.signal.aborted && !res.destroyed && !res.writableEnded) {
-                  res.write(": keepalive\n\n");
-                }
-              }, 15_000);
-              keepalive.unref?.();
-            },
-            onEvent(event, data, rawFrame) {
-              if (left.signal.aborted || res.destroyed || res.writableEnded) return;
-              if (event === "fast" || event === "deep") {
-                seedRecordCorpora(data.items, left.signal);
-                if (!data[FROM_SEARCH_CACHE]) {
-                  const timing = data.timing && Object.keys(data.timing).length
-                    ? Object.entries(data.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
-                    : "";
-                  if (timing) searchPhases.record(timing);
-                }
-              }
-              writeEvent(event, data, rawFrame);
-            },
-          });
-          if (res.headersSent && !res.writableEnded && !res.destroyed) res.end();
-        } catch (error) {
-          if (left.signal.aborted || res.destroyed) return;
-          if (res.headersSent) {
-            if (!res.writableEnded) {
-              const status = error.status || 503;
-              writeEvent("error", {
-                status,
-                code:
-                  error.status && error.code
-                    ? error.code
-                    : status === 503
-                      ? "demo_unavailable"
-                      : "demo_request_failed",
-                message: error.status
-                  ? error.message
-                  : "Le moteur est momentanément indisponible. Réessayez.",
-                retryable: status === 503,
-              });
-              res.end();
-            }
-            return;
-          }
-          throw error;
-        } finally {
-          if (keepalive) clearInterval(keepalive);
-          res.off("close", onClose);
-        }
+        await streamExplorer(req, res, url.searchParams);
         return;
       }
       if (path === "/demo/explore" && req.method === "GET") {
-        // A browser that leaves stops the search and its document reads.
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        // The Explorer validates the search profile alongside the other query parameters.
-        const page = await explorer.page(url.searchParams, left.signal);
-        await seedRecordCorpora(page.items);
-        // Relay the engine's phases as the direct search route does, and keep
-        // them for the Admin tab's per-phase numbers. Skip recording stale
-        // engine phases on BFF searchCache hits. Report this request's core
-        // time even when the cache avoided every core call.
-        const timing = !page[FROM_SEARCH_CACHE] && page.timing && Object.keys(page.timing).length
-          ? Object.entries(page.timing).map(([phase, ms]) => `${phase};dur=${ms}`).join(", ")
-          : "";
-        if (timing) searchPhases.record(timing);
+        const signal = abortOnDisconnect(req, res).signal;
+        const page = await explorer.page(url.searchParams, signal);
+        const timing = noteExplorePage(page, signal);
         const searching = Boolean((url.searchParams.get("q") || "").trim());
         await send(
           res,
@@ -1959,12 +1357,8 @@ async function handle(req, res) {
       }
       if (path === "/demo/explore/facets" && req.method === "GET") {
         // A browser that leaves stops the engine's counts: it admits few at once.
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const facets = await explorer.facets(url.searchParams, left.signal);
+        const client = abortOnDisconnect(req, res).signal;
+        const facets = await explorer.facets(url.searchParams, client);
         const accuracy = url.searchParams.get("accuracy") || process.env.QUIVR_DEMO_FACET_ACCURACY;
         const cacheable = accuracy === "fast" &&
           !predicatesOf(url.searchParams.get("metadata")).length &&
@@ -1977,287 +1371,53 @@ async function handle(req, res) {
       }
       const explored = path.match(/^\/demo\/explore\/records\/([\w-]+)$/);
       if (explored && req.method === "GET") {
-        const doc = await explorer.record(explored[1]);
+        const client = abortOnDisconnect(req, res).signal;
+        const doc = await explorer.record(explored[1], client);
         if (doc?.record?.record_id && doc?.record?.source?.corpus_id) {
-          await seedRecordCorpora([
+          seedRecordCorpora([
             {
               record_id: doc.record.record_id,
               corpus_id: doc.record.source.corpus_id,
             },
-          ]);
+          ], client);
         }
         await send(res, 200, doc);
         return;
       }
-      const partContent = path.match(
+      const part = path.match(
         /^\/demo\/explore\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/,
       );
-      if (partContent && req.method === "GET") {
-        const recordId = decodeSegment(partContent[1]);
-        const versionId = decodeSegment(partContent[2]);
-        const partKey = decodeSegment(partContent[3]);
+      if (part && req.method === "GET") {
+        const recordId = decodeSegment(part[1]);
+        const versionId = decodeSegment(part[2]);
+        const partKey = decodeSegment(part[3]);
         const rawVariant = url.searchParams.get("variant");
         const variant = rawVariant === null ? "thumbnail" : rawVariant;
         if (!CONTENT_VARIANTS.has(variant))
           throw fail(422, "Variante de contenu invalide.");
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const authorized = await authorizeRecordCorpus(recordId, left.signal);
+        const transfer = abortOnDisconnect(req, res);
+        const authorized = await authorizeRecordCorpus(recordId, transfer.signal);
         if (authorized.status >= 500) {
           await send(res, authorized.status, authorized.data);
           return;
         }
-        const upstreamPath = `/v0/records/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}/parts/${encodeURIComponent(partKey)}/content?variant=${encodeURIComponent(variant)}`;
-        const ifNoneMatch =
-          typeof req.headers["if-none-match"] === "string"
-            ? req.headers["if-none-match"]
-            : undefined;
-        const cacheKey = variant === "thumbnail" ? JSON.stringify([recordId, versionId, partKey, variant]) : null;
-        const scope = authorized.scope;
-        const signal = AbortSignal.any([left.signal, scope]);
-        const cached = cacheKey && thumbnails.get(cacheKey);
-        // A seek in the audio player reads one byte range of the original;
-        // the engine answers 206, and the bytes stream through untouched.
-        const rawRange = typeof req.headers.range === "string" ? req.headers.range.replace(/\s+/g, "") : "";
-        const range = variant === "original" && SINGLE_BYTE_RANGE.test(rawRange) ? rawRange : undefined;
-        // The bytes are immutable, but the engine still checks withdrawal,
-        // version quarantine and finer-grained authorization before its 304.
-        let upstreamRes;
-        // A preview without Range is read once for every request waiting on
-        // it, and its bytes come from the preview cache once the engine
-        // confirms them. Ranges and originals read on their own; thumbnails
-        // share one engine read below.
-        if (variant === "preview" && req.headers.range === undefined) {
-          const previewKey = JSON.stringify([PREVIEW_PRINCIPAL, authorized.corpusId, recordId, versionId, partKey, variant]);
-          const shared = await joinFlight(
-            previewFlights,
-            previewKey,
-            (flight) => readPreview(previewKey, upstreamPath, authorized.corpusId, AbortSignal.any([flight, scope])),
-            signal,
-          );
-          if (shared.entry) {
-            if (scope.aborted) throw fail(404, "Document introuvable.");
-            const { head } = shared.entry;
-            if (ifNoneMatch?.trim() === "*" || fresh(req, head.ETag)) {
-              res.writeHead(304, {
-                "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": CONTENT_CSP,
-                ETag: head.ETag,
-              });
-              res.end();
-              return;
-            }
-            res.writeHead(200, head);
-            res.end(shared.entry.bytes);
-            return;
-          }
-          if (!("claimable" in shared)) upstreamRes = shared.response;
-          else if (shared.claimable) {
-            shared.claimable = false;
-            upstreamRes = shared.response;
-          }
-        }
-        // Thumbnails of one (record, version, part) are immutable and often
-        // requested together: one engine read answers every waiter, and a
-        // caller that leaves only stops its own wait. The shared read is
-        // bounded, cleaned when it settles leaving no rejected promise, and
-        // keeps the exact head the engine's answer produced.
-        if (cacheKey) {
-          const shared = await joinFlight(
-            thumbnailFlights,
-            cacheKey,
-            (flight) => readThumbnail(cacheKey, upstreamPath, authorized.corpusId, AbortSignal.any([flight, scope])),
-            signal,
-          );
-          if (shared.entry) {
-            if (scope.aborted) throw fail(404, "Document introuvable.");
-            const { head } = shared.entry;
-            if (ifNoneMatch?.trim() === "*" || fresh(req, head.ETag)) {
-              res.writeHead(304, {
-                "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": CONTENT_CSP,
-                ETag: head.ETag,
-              });
-              res.end();
-              return;
-            }
-            res.writeHead(200, head);
-            res.end(shared.entry.bytes);
-            return;
-          }
-          if (shared.notModified) {
-            if (scope.aborted) throw fail(404, "Document introuvable.");
-            const head = {
-              "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-              "X-Content-Type-Options": "nosniff",
-              "Content-Security-Policy": CONTENT_CSP,
-            };
-            if (shared.etag) head.ETag = `W/${shared.etag.replace(/^W\//, "")}`;
-            res.writeHead(304, head);
-            res.end();
-            return;
-          }
-          if (shared.status !== undefined) {
-            if (scope.aborted) throw fail(404, "Document introuvable.");
-            if (shared.status === 404 || shared.status === 403)
-              throw fail(404, "Contenu introuvable.");
-            if (shared.status === 400 || shared.status === 422)
-              throw fail(shared.status, "Requête de contenu invalide.");
-            if (shared.status === 429)
-              throw fail(429, "Trop de requêtes. Réessayez.");
-            throw fail(503, "Ce contenu est momentanément indisponible. Réessayez.");
-          }
-          if (shared.response && shared.claimable) {
-            // The first waiter streams the engine's answer; the others ask
-            // again on their own, as they would without a shared read.
-            shared.claimable = false;
-            upstreamRes = shared.response;
-          }
-        }
-        upstreamRes ??= await upstreamStream(upstreamPath, {
-          ifNoneMatch: cached?.upstreamTag ?? ifNoneMatch,
-          range,
-          signal,
-          streaming: variant === "original",
+        await partContent.serve(req, res, {
+          recordId, versionId, partKey, variant, transfer,
+          corpusId: authorized.corpusId, scope: authorized.scope,
         });
-        if (upstreamRes.status === 304) {
-          await upstreamRes.body?.cancel();
-          if (scope.aborted) throw fail(404, "Document introuvable.");
-          if (cached) {
-            if (thumbnails.get(cacheKey) === cached) {
-              thumbnails.delete(cacheKey);
-              thumbnails.set(cacheKey, cached);
-            }
-            if (ifNoneMatch?.trim() !== "*" && !fresh(req, cached.head.ETag)) {
-              res.writeHead(200, cached.head);
-              res.end(cached.bytes);
-              return;
-            }
-          }
-          const head = {
-            "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": CONTENT_CSP,
-          };
-          const etag = upstreamRes.headers.get("etag") ?? cached?.upstreamTag;
-          if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
-          res.writeHead(304, head);
-          res.end();
-          return;
-        }
-        if (upstreamRes.status === 416 && range) {
-          await upstreamRes.body?.cancel();
-          if (scope.aborted) throw fail(404, "Document introuvable.");
-          const unsatisfied = upstreamRes.headers.get("content-range") || "";
-          res.writeHead(416, {
-            "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": CONTENT_CSP,
-            ...(/^bytes \*\/\d+$/.test(unsatisfied) ? { "Content-Range": unsatisfied } : {}),
-          });
-          res.end();
-          return;
-        }
-        const partial = upstreamRes.status === 206 && !!range;
-        const contentRange = partial ? upstreamRes.headers.get("content-range") || "" : "";
-        if (partial && !CONTENT_RANGE.test(contentRange)) {
-          await upstreamRes.body?.cancel();
-          throw fail(503, "Ce contenu est momentanément indisponible. Réessayez.");
-        }
-        if (upstreamRes.status !== 200 && !partial) {
-          await upstreamRes.body?.cancel();
-          if (upstreamRes.status === 404 || upstreamRes.status === 403) {
-            if (cached && thumbnails.get(cacheKey) === cached) evictThumbnail(cacheKey);
-            throw fail(404, "Contenu introuvable.");
-          }
-          if (upstreamRes.status === 400 || upstreamRes.status === 422)
-            throw fail(upstreamRes.status, "Requête de contenu invalide.");
-          if (upstreamRes.status === 429)
-            throw fail(429, "Trop de requêtes. Réessayez.");
-          throw fail(
-            503,
-            "Ce contenu est momentanément indisponible. Réessayez.",
-          );
-        }
-        if (scope.aborted) {
-          await upstreamRes.body?.cancel();
-          throw fail(404, "Document introuvable.");
-        }
-        const { head, contentType, etag, length } = partContentHead(upstreamRes);
-        if (partial) head["Content-Range"] = contentRange;
-        res.writeHead(partial ? 206 : 200, head);
-        if (!upstreamRes.body) {
-          res.end();
-          return;
-        }
-        if (!partial && cacheKey && etag && SAFE_INLINE_IMAGES.has(contentType) &&
-            (!length || Number(length) <= MAX_THUMBNAIL_BYTES)) {
-          let size = 0;
-          const chunks = [];
-          await pipeline(Readable.fromWeb(upstreamRes.body), async function* (source) {
-            for await (const chunk of source) {
-              size += chunk.length;
-              if (size <= MAX_THUMBNAIL_BYTES) chunks.push(chunk);
-              else if (chunks.length) chunks.length = 0;
-              yield chunk;
-            }
-            if (chunks.length && !scope.aborted) {
-              const bytes = Buffer.concat(chunks, size);
-              rememberThumbnail(cacheKey, {
-                ...head,
-                "Content-Length": bytes.length,
-              }, bytes, etag, authorized.corpusId);
-            }
-          }, res);
-        } else if (variant === "original") {
-          // A stream with no byte for a minute (an engine stalled, or a player
-          // paused long enough to stop reading) gives its connection back; the
-          // player asks for the rest again by a Range when it resumes.
-          let idle;
-          const quiet = () => {
-            clearTimeout(idle);
-            idle = setTimeout(() => left.abort(new DOMException("The stream stalled.", "TimeoutError")), ORIGINAL_IDLE_MS);
-          };
-          quiet();
-          try {
-            await pipeline(Readable.fromWeb(upstreamRes.body), async function* (source) {
-              for await (const chunk of source) {
-                quiet();
-                yield chunk;
-              }
-            }, res);
-          } finally {
-            clearTimeout(idle);
-          }
-        } else {
-          await pipeline(Readable.fromWeb(upstreamRes.body), res);
-        }
         return;
       }
       if (path === "/demo/images/feed" && req.method === "GET") {
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const feed = await images.feed(url.searchParams, left.signal);
-        await seedRecordCorpora(feed.items);
+        const client = abortOnDisconnect(req, res).signal;
+        const feed = await images.feed(url.searchParams, client);
+        seedRecordCorpora(feed.items, client);
         await send(res, 200, feed);
         return;
       }
       if (path === "/demo/images/search" && req.method === "POST") {
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const result = await images.search(await jsonBody(req), left.signal);
-        await seedRecordCorpora(result.data?.items);
+        const client = abortOnDisconnect(req, res).signal;
+        const result = await images.search(await jsonBody(req), client);
+        seedRecordCorpora(result.data?.items, client);
         if (result.serverTiming) searchPhases.record(result.serverTiming);
         await send(
           res,
@@ -2346,13 +1506,12 @@ async function handle(req, res) {
       else if (path === "/demo/sources/rename" && req.method === "POST")
         response = await renameSource(req, id);
       else if ((path === "/demo/uploads/image" || path === "/demo/uploads/audio") && req.method === "POST") {
-        const left = new AbortController();
-        res.on("close", () => {
-          if (!res.writableEnded) left.abort();
+        response = await uploadMedia(req, {
+          kind: path === "/demo/uploads/audio" ? "audio" : "image",
+          params: url.searchParams,
+          demoCorpus: id,
+          signal: abortOnDisconnect(req, res).signal,
         });
-        if (res.destroyed) left.abort();
-        const spec = path === "/demo/uploads/audio" ? UPLOAD_KINDS.audio : UPLOAD_KINDS.image;
-        response = await uploadBlob(spec, req, url, id, left.signal);
       } else if (path === "/v0/search" && req.method === "POST") {
         const body = await jsonBody(req);
         const allowed = await readable();
@@ -2366,15 +1525,11 @@ async function handle(req, res) {
           throw fail(403, "Corpus non autorisé.");
         // The body goes through unchanged, profile included. A deep search
         // may take up to the engine's 25 s hard cap before it answers.
-        const left = new AbortController();
-        res.once("close", () => {
-          if (!res.writableEnded) left.abort();
-        });
-        if (res.destroyed) left.abort();
-        const signal = recordReads.signal(body.corpus_ids, left.signal);
+        const client = abortOnDisconnect(req, res).signal;
+        const signal = recordReads.signal(body.corpus_ids, client);
         response = await upstream(path, "POST", body, 27000, signal);
         if (response.status === 200) {
-          await seedRecordCorpora(response.data?.items, signal);
+          seedRecordCorpora(response.data?.items, signal);
           searchPhases.record(response.serverTiming);
         }
       } else if (path === "/v0/search/profiles" && req.method === "GET") {
@@ -2401,11 +1556,12 @@ async function handle(req, res) {
         );
         const receipt = path.match(/^\/v0\/ingestion-receipts\/([\w-]+)$/);
         if (record) {
+          const client = abortOnDisconnect(req, res).signal;
           response = record[2]
-            ? await authorizeRecordCorpus(record[1])
-            : await authorizeRecord(record[1]);
+            ? await authorizeRecordCorpus(record[1], client)
+            : await authorizeRecord(record[1], client);
           if (record[2] && response.status === 200) {
-            const { scope } = response;
+            const scope = AbortSignal.any([client, response.scope]);
             scope.throwIfAborted();
             // Core rechecks record ACLs, version state and relation visibility.
             response = await upstream(path, "GET", undefined, 8000, scope);
@@ -2438,7 +1594,9 @@ async function handle(req, res) {
         ? "/index.html"
         : decodeURIComponent(path);
     const file = resolve(root, "." + relative);
-    if (!file.startsWith(root + sep)) throw fail(404, "Page introuvable.");
+    // The compressed forms answer through Accept-Encoding, never by their own path.
+    if (!file.startsWith(root + sep) || BUILT_FORM.test(file))
+      throw fail(404, "Page introuvable.");
     let data;
     try {
       data = await builtFile(file);
@@ -2469,19 +1627,8 @@ async function handle(req, res) {
     await reply(res, 200, head, data.raw, data.encoded);
   } catch (error) {
     if (res.headersSent || res.destroyed) return void res.destroy();
-    const status = error.status || 503;
-    await send(res, status, {
-      code:
-        error.status && error.code
-          ? error.code
-          : status === 503
-            ? "demo_unavailable"
-            : "demo_request_failed",
-      message: error.status
-        ? error.message
-        : "Le moteur est momentanément indisponible. Réessayez.",
-      retryable: status === 503,
-    });
+    const { status, ...body } = serializeError(error);
+    await send(res, status, body);
   }
 }
 // SIGTERM (a deploy or a scale-down): stop taking new connections and new turns,

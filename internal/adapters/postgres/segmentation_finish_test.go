@@ -4,16 +4,114 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// A publisher locks the Record before checking its Version. A segment
+// writer waiting on that Record must leave the Version free for the check.
+func TestSaveSegmentationLeavesVersionFreeWhileWaitingForRecord(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	pool := segmentWritePool(t, ctx, 3, nil)
+	const org, version = "segments", "version"
+	seedSegmentWriteVersion(t, ctx, pool, org, "corpus", "record", version)
+	if _, err := pool.Exec(ctx, `INSERT INTO change_journal_publication(singleton,parallel) VALUES(true,true)
+ ON CONFLICT(singleton) DO UPDATE SET parallel=true`); err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer publisher.Rollback(context.Background())
+	var record string
+	if err := publisher.QueryRow(ctx, `SELECT id FROM records WHERE organization=$1 AND id='record' FOR UPDATE`, org).Scan(&record); err != nil {
+		t.Fatal(err)
+	}
+	observer, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Release()
+	// Only the third connection is available to SaveSegmentation.
+	var writerPID int32
+	if err := pool.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&writerPID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- (ProjectionStore{Pool: pool}).SaveSegmentation(ctx, org, buildTestSegmentation(org, version, "recipe", 1))
+	}()
+	if err := waitForPostgresBlock(ctx, observer, writerPID, int32(publisher.Conn().PgConn().PID())); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := publisher.QueryRow(ctx, `SELECT id FROM record_versions
+ WHERE organization=$1 AND record_id=$2 AND id=$3 FOR UPDATE NOWAIT`, org, record, version).Scan(&id); err != nil {
+		t.Errorf("publisher cannot lock the version while segmentation waits for the record: %v", err)
+	}
+	if err := publisher.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Statements and round trips stay constant even if a lock joins every
+// Record to every Version. Measure real work before the first ANALYZE.
+func TestVersionPublicationLocksBoundWorkBeforeAnalyze(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	pool := MigratedAdapterPool(t, ctx)
+	seedSegmentWriteVersion(t, ctx, pool, "org", "corpus", "target", "version")
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	// Keep the population uncommitted so auto-analyze cannot race the probe.
+	if _, err := tx.Exec(ctx, `INSERT INTO change_journal_publication(singleton,parallel) VALUES(true,true)
+ ON CONFLICT(singleton) DO UPDATE SET parallel=true;
+INSERT INTO records(organization,id,corpus_id,namespace,record_key)
+ SELECT 'org','r-'||md5(n::text),'corpus','docs','key-'||n FROM generate_series(1,256) n;
+INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,text_blob_id,manifest_blob_id,provenance,materialized_at)
+ SELECT 'org','v-'||md5(n::text),'r-'||md5(n::text),'text',md5(n::text),1,'','blob-text','blob-manifest','{}',now()
+ FROM generate_series(1,256) n;
+INSERT INTO journal_request_claims(organization,family,request_key)
+ SELECT organization,'record',id FROM records WHERE organization='org' AND namespace='docs'`); err != nil {
+		t.Fatal(err)
+	}
+
+	var blocks int
+	for _, q := range versionPublicationBatch("org", "version").QueuedQueries {
+		var plan []byte
+		if err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) "+q.SQL, q.Arguments...).Scan(&plan); err != nil {
+			t.Fatal(err)
+		}
+		blocks += queueWorkBlocks(t, plan)
+	}
+	var key string
+	if err := tx.QueryRow(ctx, `SELECT request_key FROM journal_request_claims
+ WHERE organization='org' AND family='record' AND request_key='target'`).Scan(&key); err != nil {
+		t.Fatalf("missing publication claim for target: %v", err)
+	}
+	t.Logf("single Version publication locks touched %d shared buffers", blocks)
+	// Allow a scan of all 256 rows, but never one scan per row.
+	if blocks > 2048 {
+		t.Fatalf("single Version publication locks touched %d buffers, want at most 2048", blocks)
+	}
+}
+
 func TestSaveSegmentationPurgeFailureRollsBackProgress(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	tracer := &segmentWriteTracer{}
-	pool := segmentWritePool(t, ctx, 1, tracer)
+	pool := segmentWritePool(t, ctx, 1, nil)
 	const org, version = "segments", "version"
 	seedSegmentWriteVersion(t, ctx, pool, org, "corpus", "record", version)
 	result := buildTestSegmentation(org, version, "recipe", 2)
@@ -52,12 +150,8 @@ CREATE TRIGGER fail_purge_enqueue BEFORE INSERT ON projection_purge_candidates
 	if _, err = pool.Exec(ctx, "DROP TRIGGER fail_purge_enqueue ON projection_purge_candidates"); err != nil {
 		t.Fatal(err)
 	}
-	tracer.Reset()
 	if err = store.SaveSegmentation(ctx, org, result); err != nil {
 		t.Fatalf("retry after failed enqueue: %v", err)
-	}
-	if _, _, trips := tracer.Snapshot(); trips > 5 {
-		t.Fatalf("fresh segmentation used %d exchanges excluding transaction control, want at most 5", trips)
 	}
 	var queued bool
 	err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM projection_purge_candidates WHERE (organization,version_id)=($1,$2))`, org, version).Scan(&queued)

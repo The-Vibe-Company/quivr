@@ -349,6 +349,7 @@ test("streamExplore parses chunked SSE stages, falls back to fetchExplore when u
 
   // 2. Seamless fallback to fetchExplore JSON on 404 or non-SSE content-type.
   const fallbackUrls = [];
+  const deadline = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
   t.mock.method(globalThis, "fetch", async (url) => {
     const u = String(url);
     fallbackUrls.push(new URL(u, "http://local").pathname);
@@ -365,6 +366,8 @@ test("streamExplore parses chunked SSE stages, falls back to fetchExplore when u
   });
   const fromFallback = await streamExplore(["c1"], [], { q: "port", modality: "text", profile: "deep" });
   assert.deepEqual(fallbackUrls, ["/demo/explore/stream", "/demo/explore"]);
+  assert.deepEqual(deadline.mock.calls.map((call) => call.arguments[0]), [40_000], "a JSON retry shares the SSE deadline");
+  deadline.mock.restore();
   assert.deepEqual(fromFallback.items.map((i) => i.record_id), ["r_json"]);
 
   // 3. HTTP 401/422 does NOT fall back to fetchExplore; throws APIError directly.
@@ -397,6 +400,16 @@ test("streamExplore parses chunked SSE stages, falls back to fetchExplore when u
   );
   const keptFast = await streamExplore(["c1"], [], { q: "port" });
   assert.deepEqual(keptFast.items.map((i) => i.record_id), ["r1"]);
+
+  // A change in the authorized scope supersedes any result already displayed.
+  for (const status of [401, 403, 409]) {
+    t.mock.method(globalThis, "fetch", async () =>
+      new Response(streamFrom([fastBytes, `event: error\ndata: {"status":${status}}\n\n`]), {
+        headers: { "Content-Type": "text/event-stream" },
+      }),
+    );
+    await assert.rejects(streamExplore(["c1"], [], { q: "port" }), { status });
+  }
 
   // 5. event: error with no prior stage rejects with APIError.
   t.mock.method(globalThis, "fetch", async () =>

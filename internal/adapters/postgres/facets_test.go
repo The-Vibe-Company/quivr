@@ -1155,7 +1155,6 @@ func TestFacetsPipelinedAndBounded(t *testing.T) {
 	stmtCfg.MaxConns = 1
 	stmtCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
 	stmtCfg.ConnConfig.RuntimeParams["lock_timeout"] = "0"
-	stmtCfg.ConnConfig.RuntimeParams["statement_timeout"] = "100"
 	stmtPool, err := pgxpool.NewWithConfig(ctx, stmtCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -1163,22 +1162,23 @@ func TestFacetsPipelinedAndBounded(t *testing.T) {
 	defer stmtPool.Close()
 	stmtStore := postgres.RecordStore{Pool: stmtPool}
 
-	unlock = lockFilterValues()
-	_, err = stmtStore.CountFacets(ctx, scope.Organization, filteredQ)
-	assertPGCode("cold CountFacets statement_timeout", err, "57014")
-	unlock()
+	// Only the deliberately blocked read should have a 100 ms budget.
+	// Preparing the recovery query on a busy server can itself take longer.
+	for _, state := range []string{"cold", "warm"} {
+		if _, err := stmtPool.Exec(ctx, "SET statement_timeout = '100ms'"); err != nil {
+			t.Fatal(err)
+		}
+		unlock := lockFilterValues()
+		_, err := stmtStore.CountFacets(ctx, scope.Organization, filteredQ)
+		unlock()
+		assertPGCode(state+" CountFacets statement_timeout", err, "57014")
 
-	if got, err := stmtStore.CountFacets(ctx, scope.Organization, filteredQ); err != nil || !reflect.DeepEqual(got, wantExact) {
-		t.Fatalf("post-stmt-timeout CountFacets = %#v (%v), want %#v", got, err, wantExact)
-	}
-
-	unlock = lockFilterValues()
-	_, err = stmtStore.CountFacets(ctx, scope.Organization, filteredQ)
-	assertPGCode("warm CountFacets statement_timeout", err, "57014")
-	unlock()
-
-	if got, err := stmtStore.CountFacets(ctx, scope.Organization, filteredQ); err != nil || !reflect.DeepEqual(got, wantExact) {
-		t.Fatalf("post-warm-stmt-timeout CountFacets = %#v (%v), want %#v", got, err, wantExact)
+		if _, err := stmtPool.Exec(ctx, "RESET statement_timeout"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := stmtStore.CountFacets(ctx, scope.Organization, filteredQ); err != nil || !reflect.DeepEqual(got, wantExact) {
+			t.Fatalf("after %s timeout CountFacets = %#v (%v), want %#v", state, got, err, wantExact)
+		}
 	}
 
 	// Preserve bounded()'s 1s statement_timeout (57014) -> sample fallback on

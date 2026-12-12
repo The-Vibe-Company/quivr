@@ -54,7 +54,7 @@ const reconcileQueueMetricKeysSQL = `
  WITH mode AS MATERIALIZED (SELECT ` + parallelJournalSQL + ` AS parallel),
  keys AS MATERIALIZED (SELECT k.source,k.org,k.work_id,k.sequence FROM (` + queueMetricKeyArraysSQL + `) k CROSS JOIN mode WHERE NOT mode.parallel),
  desired AS MATERIALIZED (
-  SELECT k.source,k.org,k.work_id,k.sequence,r.record_id,r.accepted_at AS admitted_at,false AS erroring
+  SELECT k.source,k.org AS organization,k.work_id,k.sequence,r.record_id,r.accepted_at AS admitted_at,false AS erroring
   FROM keys k
   JOIN LATERAL (
    SELECT record_id,accepted_at
@@ -95,23 +95,20 @@ const reconcileQueueMetricKeysSQL = `
    SELECT ctid,source,organization,work_id,sequence,erroring FROM queue_metric_items
    WHERE (source,organization,work_id,sequence)=(k.source,k.org,k.work_id,k.sequence) OFFSET 0
   ) i ON true
- ),
- old_counts AS (
-  SELECT source,(hashtextextended(organization,0)&63)::integer AS stripe,
-    count(*) AS pending,count(*) FILTER (WHERE erroring) AS erroring
-  FROM old GROUP BY source,stripe
- ),
- new_counts AS (
-  SELECT source,(hashtextextended(org,0)&63)::integer AS stripe,
-    count(*) AS pending,count(*) FILTER (WHERE erroring) AS erroring
-  FROM desired GROUP BY source,stripe
- ),
+ ),` + applyQueueMetricItemsSQL
+
+// Both reconciliation paths hold the affected stripes and supply unique
+// old and desired memberships. Subtract old rows and add desired rows in
+// one grouping, then update only changed totals and memberships.
+const applyQueueMetricItemsSQL = `
  deltas AS (
-  SELECT coalesce(n.source,o.source) AS source,
-    coalesce(n.stripe,o.stripe) AS stripe,
-    coalesce(n.pending,0)-coalesce(o.pending,0) AS pending,
-    coalesce(n.erroring,0)-coalesce(o.erroring,0) AS erroring
-  FROM old_counts o FULL JOIN new_counts n USING(source,stripe)
+  SELECT source,(hashtextextended(organization,0)&63)::integer AS stripe,
+   sum(sign) AS pending,sum(CASE WHEN erroring THEN sign ELSE 0 END) AS erroring
+  FROM (
+   SELECT source,organization,erroring,-1 AS sign FROM old
+   UNION ALL
+   SELECT source,organization,erroring,1 FROM desired
+  ) changes GROUP BY source,stripe
  ),
  adjusted AS (
   UPDATE queue_metric_totals t
@@ -124,12 +121,12 @@ const reconcileQueueMetricKeysSQL = `
  deleted AS (
   DELETE FROM queue_metric_items WHERE ctid=ANY(ARRAY(
    SELECT i.ctid FROM old i WHERE NOT EXISTS (
-      SELECT FROM desired d
-      WHERE (d.source,d.org,d.work_id,d.sequence)=(i.source,i.organization,i.work_id,i.sequence)
+     SELECT FROM desired d
+     WHERE (d.source,d.organization,d.work_id,d.sequence)=(i.source,i.organization,i.work_id,i.sequence)
     ))) RETURNING source
  )
  INSERT INTO queue_metric_items(source,organization,work_id,sequence,record_id,admitted_at,erroring)
- SELECT source,org,work_id,sequence,record_id,admitted_at,erroring
+ SELECT source,organization,work_id,sequence,record_id,admitted_at,erroring
  FROM desired
  ON CONFLICT(source,organization,work_id,sequence) DO UPDATE
  SET record_id=EXCLUDED.record_id,admitted_at=EXCLUDED.admitted_at,erroring=EXCLUDED.erroring
@@ -137,11 +134,12 @@ const reconcileQueueMetricKeysSQL = `
    IS DISTINCT FROM (EXCLUDED.record_id,EXCLUDED.admitted_at,EXCLUDED.erroring)`
 
 // queueRecordMetricObservationSQL maintains ingestion and evaluation metrics
-// for the Records already fenced by queueRecordObservationSQL. Every statement
+// for the Records already fenced by queueBacklogLocksSQL. Every statement
 // takes the same organization and record arrays so it can be appended to that
 // existing pgx batch without a round trip. The source reads are limited to
 // pending rows for those Records; prior metric memberships are reached through
 // queue_metric_items.record_id and are included so terminal rows are removed.
+// See reconcileQueueBacklogSQL for the ordered key bounds.
 const queueRecordMetricTargetsSQL = `SELECT DISTINCT organization,record_id
  FROM unnest($1::text[],$2::text[]) keys(organization,record_id)`
 
@@ -169,12 +167,10 @@ var queueRecordMetricObservationSQL = []string{
  desired AS MATERIALIZED (
   SELECT 'ingestion'::text AS source,r.organization,r.id AS work_id,0::bigint AS sequence,
     r.record_id,r.accepted_at AS admitted_at,false AS erroring
-  FROM targets k
+  FROM (SELECT organization,array_agg(record_id) AS ids FROM targets GROUP BY organization) k
   JOIN LATERAL (
-   SELECT organization,id,record_id,accepted_at
-   FROM ingestion_receipts
-   WHERE organization=k.organization AND record_id=k.record_id AND state='pending'
-   OFFSET 0
+   SELECT organization,id,record_id,accepted_at FROM ingestion_receipts
+   WHERE organization=k.organization AND record_id=ANY(k.ids) AND state='pending' OFFSET 0
   ) r ON true
   UNION ALL
   SELECT 'evaluation'::text AS source,i.organization,i.subscription_version_id AS work_id,i.sequence,
@@ -187,64 +183,30 @@ var queueRecordMetricObservationSQL = []string{
    OFFSET 0
   ) i ON true
  ),
- keys AS MATERIALIZED (
-  SELECT DISTINCT source,organization,work_id,sequence
-  FROM (
-   SELECT source,organization,work_id,sequence FROM desired
-   UNION ALL
-   SELECT i.source,i.organization,i.work_id,i.sequence
-   FROM targets k JOIN LATERAL (
-    SELECT source,organization,work_id,sequence FROM queue_metric_items
-    WHERE source IN ('evaluation','ingestion') AND (organization,record_id)=(k.organization,k.record_id) OFFSET 0
-   ) i ON true
-  ) candidates
- ),
- old AS MATERIALIZED (
-  SELECT i.ctid,i.source,i.organization,i.work_id,i.sequence,i.erroring
-  FROM keys k JOIN LATERAL (
-   SELECT ctid,source,organization,work_id,sequence,erroring FROM queue_metric_items
-   WHERE (source,organization,work_id,sequence)=(k.source,k.organization,k.work_id,k.sequence) OFFSET 0
+ -- Fetch former memberships once by Record. A desired key may still
+ -- belong to a different Record, so also look up keys absent from that set.
+ by_record AS MATERIALIZED (
+  SELECT i.* FROM targets k JOIN LATERAL (
+   SELECT ctid AS tid,source,organization,work_id,sequence,erroring FROM queue_metric_items
+   WHERE source IN ('evaluation','ingestion') AND organization=k.organization
+    AND record_id BETWEEN k.record_id AND k.record_id ORDER BY source,record_id OFFSET 0
   ) i ON true
  ),
- old_counts AS (
-  SELECT source,(hashtextextended(organization,0)&63)::integer AS stripe,
-    count(*) AS pending,count(*) FILTER (WHERE erroring) AS erroring
-  FROM old GROUP BY source,stripe
+ unmatched AS MATERIALIZED (
+  SELECT k.source,k.organization,k.work_id,k.sequence FROM desired k
+  WHERE NOT EXISTS (SELECT FROM by_record p
+   WHERE (p.source,p.organization,p.work_id,p.sequence)=(k.source,k.organization,k.work_id,k.sequence))
  ),
- new_counts AS (
-  SELECT source,(hashtextextended(organization,0)&63)::integer AS stripe,
-    count(*) AS pending,count(*) FILTER (WHERE erroring) AS erroring
-  FROM desired GROUP BY source,stripe
- ),
- deltas AS (
-  SELECT coalesce(n.source,o.source) AS source,
-    coalesce(n.stripe,o.stripe) AS stripe,
-    coalesce(n.pending,0)-coalesce(o.pending,0) AS pending,
-    coalesce(n.erroring,0)-coalesce(o.erroring,0) AS erroring
-  FROM old_counts o FULL JOIN new_counts n USING(source,stripe)
- ),
- adjusted AS (
-  UPDATE queue_metric_totals t
-  SET pending=t.pending+d.pending,erroring=t.erroring+d.erroring
-  FROM deltas d
-  WHERE (t.source,t.stripe)=(d.source,d.stripe)
-    AND (d.pending<>0 OR d.erroring<>0)
-  RETURNING t.source,t.stripe
- ),
- deleted AS (
-  DELETE FROM queue_metric_items WHERE ctid=ANY(ARRAY(
-   SELECT i.ctid FROM old i WHERE NOT EXISTS (
-     SELECT FROM desired d
-     WHERE (d.source,d.organization,d.work_id,d.sequence)=(i.source,i.organization,i.work_id,i.sequence)
-    ))) RETURNING source
- )
- INSERT INTO queue_metric_items(source,organization,work_id,sequence,record_id,admitted_at,erroring)
- SELECT source,organization,work_id,sequence,record_id,admitted_at,erroring
- FROM desired
- ON CONFLICT(source,organization,work_id,sequence) DO UPDATE
- SET record_id=EXCLUDED.record_id,admitted_at=EXCLUDED.admitted_at,erroring=EXCLUDED.erroring
- WHERE (queue_metric_items.record_id,queue_metric_items.admitted_at,queue_metric_items.erroring)
-   IS DISTINCT FROM (EXCLUDED.record_id,EXCLUDED.admitted_at,EXCLUDED.erroring)`,
+ old AS MATERIALIZED (
+  SELECT tid AS ctid,source,organization,work_id,sequence,erroring FROM by_record
+  UNION ALL
+  SELECT i.ctid,i.source,i.organization,i.work_id,i.sequence,i.erroring
+  FROM unmatched k JOIN LATERAL (
+   SELECT ctid,source,organization,work_id,sequence,erroring FROM queue_metric_items
+   WHERE (source,organization,work_id,sequence)>=(k.source,k.organization,k.work_id,k.sequence)
+   ORDER BY source,organization,work_id,sequence LIMIT 1
+  ) i ON (i.source,i.organization,i.work_id,i.sequence)=(k.source,k.organization,k.work_id,k.sequence)
+ ),` + applyQueueMetricItemsSQL,
 }
 
 // A delivery metric key has no Record identity of its own. Resolve it through
@@ -275,15 +237,6 @@ const markParallelQueueMetricKeysSQL = `WITH keys AS MATERIALIZED (` + queueMetr
  dirty_since=CASE WHEN parallel_queue_observations.revision=parallel_queue_observations.applied_revision
  THEN EXCLUDED.dirty_since ELSE parallel_queue_observations.dirty_since END`
 
-func queueRecordMetricObservations(batch *pgx.Batch, organizations, records []string, force bool) {
-	for _, sql := range queueRecordMetricObservationSQL {
-		if force {
-			sql = forceParallelQueueSQL(sql)
-		}
-		batch.Queue(sql, organizations, records)
-	}
-}
-
 // observeQueueMetricKeys maintains metric membership for one committed batch
 // of canonical source mutations. It is deliberately a batched sequence of
 // separate statements: seed and lock finish before the desired CTE gets its
@@ -306,14 +259,7 @@ func observeQueueMetricKeysForced(ctx context.Context, tx pgx.Tx, keys []queueMe
 		return nil
 	}
 	batch := &pgx.Batch{}
-	sources := make([]string, len(keys))
-	orgs := make([]string, len(keys))
-	ids := make([]string, len(keys))
-	sequences := make([]int64, len(keys))
-	for i, key := range keys {
-		sources[i], orgs[i], ids[i], sequences[i] = key.source, key.org, key.id, key.sequence
-	}
-	args := []any{sources, orgs, ids, sequences}
+	args := queueMetricArguments(keys)
 	batch.Queue(forceParallelQueueSQL(seedQueueMetricStripesSQL), args...)
 	batch.Queue(forceParallelQueueSQL(lockQueueMetricStripesSQL), args...)
 	batch.Queue(forceParallelQueueSQL(reconcileQueueMetricKeysSQL), args...)
@@ -328,19 +274,20 @@ func queueMetricObservations(batch *pgx.Batch, keys []queueMetricKey) {
 	if len(keys) == 0 {
 		return
 	}
+	args := queueMetricArguments(keys)
+	batch.Queue(seedQueueMetricStripesSQL, args...)
+	batch.Queue(lockQueueMetricStripesSQL, args...)
+	batch.Queue(reconcileQueueMetricKeysSQL, args...)
+	batch.Queue(markParallelQueueMetricKeysSQL, args...)
+}
+
+func queueMetricArguments(keys []queueMetricKey) []any {
 	sources := make([]string, len(keys))
 	orgs := make([]string, len(keys))
 	ids := make([]string, len(keys))
 	sequences := make([]int64, len(keys))
 	for i, key := range keys {
-		sources[i] = key.source
-		orgs[i] = key.org
-		ids[i] = key.id
-		sequences[i] = key.sequence
+		sources[i], orgs[i], ids[i], sequences[i] = key.source, key.org, key.id, key.sequence
 	}
-	args := []any{sources, orgs, ids, sequences}
-	batch.Queue(seedQueueMetricStripesSQL, args...)
-	batch.Queue(lockQueueMetricStripesSQL, args...)
-	batch.Queue(reconcileQueueMetricKeysSQL, args...)
-	batch.Queue(markParallelQueueMetricKeysSQL, args...)
+	return []any{sources, orgs, ids, sequences}
 }

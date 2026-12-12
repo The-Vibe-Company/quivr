@@ -3,11 +3,13 @@ package postgres_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,9 +39,14 @@ func (p *acquisitionTrace) record(sqls []string) {
 	p.work.Exchanges++
 	p.work.Statements += len(sqls)
 	for _, sql := range sqls {
-		switch strings.ToLower(strings.TrimSpace(sql)) {
+		first, rest, _ := strings.Cut(sql, ";")
+		switch strings.ToLower(strings.TrimSpace(first)) {
 		case "begin":
 			p.work.Begins++
+			// A public group sets its lock budget in the BEGIN exchange.
+			if strings.TrimSpace(rest) != "" {
+				p.work.Statements++
+			}
 		case "commit":
 			p.work.Commits++
 		case "rollback":
@@ -160,9 +167,9 @@ func TestArchiveAcquisitionWorkBudget(t *testing.T) {
 		// Non-rewriting claim locks (DO NOTHING + SELECT FOR UPDATE) and single-batch
 		// first revision keep new-records at 5 exchanges; corrections skip the
 		// speculative first-revision batch and drop from 7 to 6 exchanges.
-		{"new-records", "12", acquisitionWork{29, 5, 1, 1, 0}},
-		{"corrections", "13", acquisitionWork{35, 6, 1, 1, 0}},
-		{"older-position", "3", acquisitionWork{34, 6, 1, 1, 0}},
+		{"new-records", "12", acquisitionWork{28, 5, 1, 1, 0}},
+		{"corrections", "13", acquisitionWork{34, 6, 1, 1, 0}},
+		{"older-position", "3", acquisitionWork{33, 6, 1, 1, 0}},
 	} {
 		t.Run(page.name, func(t *testing.T) {
 			totals := map[string]acquisitionWork{}
@@ -273,6 +280,17 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
+	// Only the disposable clone may change schema. Sequence increments
+	// survive rollback, exposing work discarded by a speculative batch.
+	isolated := postgres.IsolatedAdapterDatabases()
+	if isolated {
+		if _, err := pool.Exec(ctx, `CREATE SEQUENCE batch_writes;
+ ALTER TABLE records ADD COLUMN write_attempt bigint DEFAULT nextval('batch_writes');
+ ALTER TABLE accepted_revisions ADD COLUMN write_attempt bigint DEFAULT nextval('batch_writes');
+ ALTER TABLE ingestion_receipts ADD COLUMN write_attempt bigint DEFAULT nextval('batch_writes')`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	journal := postgres.JournalStore{Pool: pool}
 	snapshots := postgres.QueueSnapshots{Pool: pool}
 	for {
@@ -321,7 +339,7 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 				commands[i] = content.Command{
 					Key:      fmt.Sprintf("request-%d", i),
 					Source:   content.Source{CorpusID: c.ID, Namespace: "archive", RecordKey: fmt.Sprintf("record-%d", i)},
-					Revision: "first", Position: "10", Content: content.Text{Kind: "text", Text: "Archive text"},
+					Revision: "first", Position: "10", Content: content.Text{Kind: "text", Text: fmt.Sprintf("Archive <été> & entry %d", i)},
 				}
 			}
 			bad := commands[0]
@@ -335,25 +353,39 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 			if len(accepted) != fresh+1 || !errors.Is(accepted[fresh].Err, content.ErrInvalid) {
 				t.Fatalf("invalid command must be refused independently: %+v", accepted)
 			}
-			for i, result := range accepted[:fresh] {
-				r := result.Receipt
-				if result.Err != nil || !r.NewRevision || r.State != "pending" || r.Source != commands[i].Source {
-					t.Fatalf("command %d acceptance: %+v", i, result)
+			assertDurable := func(cmd content.Command, r content.Receipt) {
+				t.Helper()
+				// The receipt and worker input must follow the same command,
+				// even though reservations and receipts sort by different keys.
+				canonical, err := json.Marshal(cmd)
+				if err != nil {
+					t.Fatal(err)
 				}
 				var durable bool
-				err := pool.QueryRow(ctx, `SELECT EXISTS(
+				err = pool.QueryRow(ctx, `SELECT EXISTS(
  SELECT FROM ingestion_receipts rc JOIN accepted_revisions a
  ON (a.organization,a.record_id,a.slot)=(rc.organization,rc.record_id,rc.slot)
  JOIN bulk_ingestion_outbox o ON (o.organization,o.receipt_id)=(rc.organization,rc.id)
  JOIN change_events p ON (p.organization,p.resource_id,p.event_type)=(rc.organization,rc.id,'receipt.pending')
  JOIN change_events e ON (e.organization,e.resource_id,e.event_type)=(rc.organization,rc.record_id,'record.accepted')
  WHERE rc.organization=$1 AND rc.id=$2 AND rc.record_id=$3 AND rc.request_key=$4
- AND a.source_position='10' AND p.sequence<e.sequence
+ AND a.source_position=$7 AND p.sequence<e.sequence
+ AND rc.request_digest=sha256($6::bytea)
+ AND CASE WHEN $5 THEN rc.canonical_request=$6 AND rc.command=convert_from($6,'UTF8')::jsonb AND a.command=rc.command
+ ELSE rc.canonical_request=''::bytea AND rc.command='{}'::jsonb
+ AND a.command=jsonb_build_object('source',convert_from($6,'UTF8')::jsonb->'source','content',convert_from($6,'UTF8')::jsonb->'content') END
  AND (p.writer_xid IS NOT NULL)=$5 AND p.writer_xid IS NOT DISTINCT FROM e.writer_xid)`,
-					org, r.ID, r.RecordID, commands[i].Key, parallel).Scan(&durable)
+					org, r.ID, r.RecordID, cmd.Key, parallel, canonical, cmd.Position).Scan(&durable)
 				if err != nil || !durable {
 					t.Fatalf("receipt %s missing durable facts: %t %v", r.ID, durable, err)
 				}
+			}
+			for i, result := range accepted[:fresh] {
+				r := result.Receipt
+				if result.Err != nil || !r.NewRevision || r.State != "pending" || r.Source != commands[i].Source {
+					t.Fatalf("command %d acceptance: %+v", i, result)
+				}
+				assertDurable(commands[i], r)
 			}
 			assertCatalog := func(want int) {
 				t.Helper()
@@ -376,23 +408,67 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 			conflict.Content.Text = "Different bytes under the same request key"
 			older := commands[2]
 			older.Key, older.Revision, older.Position = "late-request", "old", "8"
-			newRecord := commands[3]
-			newRecord.Key, newRecord.Source.RecordKey = "new-request", "new-record"
-			mixed := ingest.TrustedAcceptBatch(bulk, org, c.ID, []content.Command{replay, conflict, older, newRecord}, 4)
-			if mixed[0].Err != nil || mixed[0].Receipt.ID != accepted[0].Receipt.ID || mixed[0].Receipt.NewRevision ||
-				!errors.Is(mixed[1].Err, content.ErrConflict) || mixed[2].Err != nil || !mixed[2].Receipt.NewRevision ||
-				mixed[3].Err != nil || !mixed[3].Receipt.NewRevision {
-				t.Fatalf("mixed replay, conflict, correction and first revision: %+v", mixed)
+			// A correction between two runs of new Records must keep its
+			// place in the journal without forcing one commit per peer.
+			newRecord := func(key string) content.Command {
+				cmd := commands[3]
+				cmd.Key, cmd.Source.RecordKey = key, key
+				return cmd
+			}
+			window := []content.Command{
+				newRecord("b"), newRecord("a"), newRecord("c"), replay, conflict, older,
+				newRecord("e"), newRecord("d"), newRecord("f"),
+			}
+			if isolated {
+				if _, err := pool.Exec(ctx, `ALTER SEQUENCE batch_writes RESTART`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probe.reset()
+			mixed := ingest.TrustedAcceptBatch(bulk, org, c.ID, window, 4)
+			work = probe.snapshot()
+			if len(mixed) != len(window) || mixed[3].Err != nil || mixed[3].Receipt.ID != accepted[0].Receipt.ID ||
+				mixed[3].Receipt.NewRevision || !errors.Is(mixed[4].Err, content.ErrConflict) {
+				t.Fatalf("mixed replay and conflict: %+v", mixed)
+			}
+			for _, i := range []int{0, 1, 2, 5, 6, 7, 8} {
+				if r := mixed[i]; r.Err != nil || !r.Receipt.NewRevision || r.Receipt.Source != window[i].Source || r.Receipt.ID == "" {
+					t.Fatalf("mixed command %d: %+v", i, r)
+				}
+				assertDurable(window[i], mixed[i].Receipt)
 			}
 			var desired string
 			var receipts, events int
+			var pending []string
 			err = pool.QueryRow(ctx, `SELECT desired_position,
  (SELECT count(*) FROM ingestion_receipts WHERE organization=$1),
- (SELECT count(*) FROM change_events WHERE organization=$1 AND event_type IN ('receipt.pending','record.accepted'))
- FROM records WHERE organization=$1 AND id=$2`, org, accepted[2].Receipt.RecordID).Scan(&desired, &receipts, &events)
-			if err != nil || desired != "10" || receipts != fresh+2 || events != 2*(fresh+2) {
-				t.Fatalf("mixed batch left position=%s, receipts=%d events=%d: %v", desired, receipts, events, err)
+ (SELECT count(*) FROM change_events WHERE organization=$1 AND event_type IN ('receipt.pending','record.accepted')),
+ ARRAY(SELECT rc.request_key FROM ingestion_receipts rc JOIN change_events e
+ ON (e.organization,e.resource_id,e.event_type)=(rc.organization,rc.id,'receipt.pending')
+ WHERE rc.organization=$1 AND rc.request_key NOT LIKE 'request-%' ORDER BY e.sequence)
+ FROM records WHERE organization=$1 AND id=$2`, org, accepted[2].Receipt.RecordID).Scan(&desired, &receipts, &events, &pending)
+			want := []string{"b", "a", "c", "late-request", "e", "d", "f"}
+			if err != nil || desired != "10" || receipts != fresh+len(want) || events != 2*(fresh+len(want)) || !slices.Equal(pending, want) {
+				t.Fatalf("mixed batch left position=%s, receipts=%d events=%d pending=%v, want %v: %v", desired, receipts, events, pending, want, err)
 			}
+			if work.Commits > 3 || work.Exchanges > 17 {
+				t.Fatalf("two fresh runs around existing identities took %+v, want at most 3 commits and 17 exchanges", work)
+			}
+			if isolated {
+				var writes int
+				if err := pool.QueryRow(ctx, `SELECT last_value FROM batch_writes`).Scan(&writes); err != nil {
+					t.Fatal(err)
+				}
+				if writes != 6+2*len(want) {
+					t.Errorf("mixed batch attempted %d inserts, want six Records, seven revisions and seven receipts", writes)
+				}
+			}
+			if parallel {
+				if _, err := snapshots.ReconcileParallelQueue(ctx, 100); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertCatalog(fresh + 6)
 
 			if !parallel {
 				cancelledCtx, cancel := context.WithCancel(bulk)

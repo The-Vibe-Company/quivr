@@ -210,7 +210,7 @@ func (f leadFixture) candidates(includeLead bool) []content.Candidate {
 
 // legacyLeads is the former two-step lead path: LeadSegments, then a
 // hydration of the lead segments as candidates of their own.
-func legacyLeads(ctx context.Context, reader content.Service, scope corpus.Scope, generation string, hits map[int]content.Hydrated) (map[string]string, error) {
+func legacyLeads(ctx context.Context, reader content.Hydrator, scope corpus.Scope, generation string, hits map[int]*content.Hydrated) (map[string]string, error) {
 	var refs []content.LeadSegmentRef
 	seen := map[string]bool{}
 	for _, h := range hits {
@@ -274,7 +274,7 @@ func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 	if !store.HydrateIsAtomic(ctx, 200) || !store.HydrateIsAtomic(ctx, 1000) {
 		t.Fatal("sharded hydration must read one snapshot")
 	}
-	reader := content.Service{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	reader := content.Hydrator{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
 	batch := f.candidates(true)
 	if len(batch) != 200 {
 		t.Fatalf("fixture has %d candidates, want 200", len(batch))
@@ -285,7 +285,7 @@ func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 			leadOf[s.ID] = r.segments[0]
 		}
 	}
-	check := func(name string, got map[int]content.Hydrated, cs []content.Candidate, absent map[string]bool) {
+	check := func(name string, got map[int]*content.Hydrated, cs []content.Candidate, absent map[string]bool) {
 		t.Helper()
 		for i, c := range cs {
 			h, ok := got[i]
@@ -296,7 +296,7 @@ func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 				}
 				continue
 			}
-			if !ok {
+			if !ok || h == nil {
 				t.Fatalf("%s: candidate %d (%s) missing", name, i, c.SegmentID)
 			}
 			if h.Segment.ID != c.SegmentID {
@@ -351,9 +351,9 @@ func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 	}
 	for i, h := range warm {
 		p := plain[i]
-		withoutLead := h
+		withoutLead := *h
 		withoutLead.Lead = nil
-		if !reflect.DeepEqual(withoutLead, p) {
+		if !reflect.DeepEqual(&withoutLead, p) {
 			t.Fatalf("candidate %d hydrated with its lead differs from its plain hydration:\n%+v\n%+v", i, withoutLead, p)
 		}
 		if h.Lead != nil && legacy[h.SegmentationID] != h.Lead.Text {
@@ -384,6 +384,9 @@ func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 	}
 	for i, c := range repeated {
 		h, lead := again[i], leadOf[c.SegmentID]
+		if h == nil {
+			t.Fatalf("repeated candidate %d (%s) missing", i, c.SegmentID)
+		}
 		var want *content.Segment
 		for k := range packed.segments {
 			if packed.segments[k].ID == c.SegmentID {
@@ -595,7 +598,7 @@ func BenchmarkHydrateWarmLeads(b *testing.B) {
 	pool := adapterPool(b, ctx)
 	f := newLeadFixture(b, ctx, pool, 61)
 	counted, statements := leadCountedPool(b, ctx, pool)
-	reader := content.Service{Baseline: postgres.ProjectionStore{Pool: counted}, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	reader := content.Hydrator{Baseline: postgres.ProjectionStore{Pool: counted}, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
 	for _, mode := range []string{"inline", "two_step"} {
 		b.Run(mode, func(b *testing.B) {
 			batch := f.candidates(mode == "inline")
@@ -668,8 +671,8 @@ func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
 		t.Fatalf("streamed %d candidates, hydrated %d of %d; want every candidate streamed as hydrated", len(streamed), len(found), len(batch))
 	}
 
-	reader := content.Service{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
-	var want map[int]content.Hydrated
+	reader := content.Hydrator{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	var want map[int]*content.Hydrated
 	for _, run := range []struct {
 		name     string
 		rechecks int64
@@ -687,7 +690,10 @@ func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
 
 	// Keep enough canonical candidates to shard, with one verified passage
 	// whose fence must share the canonical shards' exported snapshot.
-	batch[0] = projectedPassages(batch[:1], want)[0]
+	if want[0] == nil || want[0].Segment.ID != batch[0].SegmentID {
+		t.Fatal("first canonical hit missing or misidentified")
+	}
+	batch[0] = projectedPassages(batch[:1], map[int]content.Hydrated{0: *want[0]})[0]
 	statements.reset()
 	got, err := reader.Hydrate(ctx, f.scope, batch)
 	if err != nil || !reflect.DeepEqual(got, want) {

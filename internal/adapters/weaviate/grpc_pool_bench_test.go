@@ -6,15 +6,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
@@ -31,6 +30,14 @@ type grpcBenchServer struct {
 	grouped      *pb.SearchReply
 	calls        atomic.Int64
 	groupedCalls atomic.Int64
+	wave         atomic.Pointer[groupedSearchWave]
+}
+
+// Hold each grouped response until all concurrent searches have reached
+// the server. Benchmarks leave the wave unset and measure normal replies.
+type groupedSearchWave struct {
+	size  int64
+	ready chan struct{}
 }
 
 func newGRPCBenchServer(rows int) *grpcBenchServer {
@@ -71,10 +78,20 @@ func newGRPCBenchServer(rows int) *grpcBenchServer {
 	return &grpcBenchServer{reply: reply, grouped: grouped}
 }
 
-func (s *grpcBenchServer) Search(_ context.Context, req *pb.SearchRequest) (*pb.SearchReply, error) {
+func (s *grpcBenchServer) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchReply, error) {
 	s.calls.Add(1)
 	if group := req.GetGroupBy(); group != nil {
-		s.groupedCalls.Add(1)
+		count := s.groupedCalls.Add(1)
+		if wave := s.wave.Load(); wave != nil {
+			if count == wave.size {
+				close(wave.ready)
+			}
+			select {
+			case <-wave.ready:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		if !slices.Equal(group.GetPath(), []string{"versionId"}) || group.GetObjectsPerGroup() != 2 {
 			return nil, fmt.Errorf("unexpected grouping %v", group)
 		}
@@ -85,7 +102,6 @@ func (s *grpcBenchServer) Search(_ context.Context, req *pb.SearchRequest) (*pb.
 
 type grpcBenchHarness struct {
 	store  *weaviate.Store
-	server *grpc.Server
 	fake   *grpcBenchServer
 	routes []retrieval.Route
 	scope  corpus.Scope
@@ -147,10 +163,10 @@ func newGRPCBenchHarness(tb testing.TB, rows int) *grpcBenchHarness {
 		tb.Fatalf("warmup hits = %d, want %d", len(hits), rows)
 	}
 	fake.calls.Store(0)
+	fake.groupedCalls.Store(0)
 
 	return &grpcBenchHarness{
 		store:  store,
-		server: grpcServer,
 		fake:   fake,
 		routes: routes,
 		scope:  scope,
@@ -172,71 +188,49 @@ func percentileDuration(sorted []time.Duration, p float64) time.Duration {
 	return sorted[idx]
 }
 
-type latencySummary struct {
-	p50           time.Duration
-	p95           time.Duration
-	p99           time.Duration
-	throughput    float64
-	allocBytesAvg float64
-	grpcCalls     int64
+func (s *grpcBenchServer) checkCalls(tb testing.TB, searches int) {
+	tb.Helper()
+	if got := s.groupedCalls.Load(); got != int64(searches) {
+		tb.Fatalf("%d searches made %d grouped gRPC calls, want one per search", searches, got)
+	}
+	// Two keyword copies and one grouped dense search cover every item.
+	if got, want := s.calls.Load(), int64(searches)*3; got != want {
+		tb.Fatalf("%d searches made %d gRPC calls, want %d", searches, got, want)
+	}
 }
 
-func runLatencyProfile(tb testing.TB, h *grpcBenchHarness, concurrency, perWorker int) latencySummary {
-	tb.Helper()
-	totalSearches := concurrency * perWorker
-	latencies := make([]time.Duration, totalSearches)
-	var errMu sync.Mutex
-	var firstErr error
-
-	h.fake.calls.Store(0)
-	var memBefore, memAfter runtime.MemStats
-	if concurrency == 1 {
-		runtime.GC()
-		runtime.ReadMemStats(&memBefore)
-	}
-
-	start := time.Now()
-	var wg sync.WaitGroup
-	wg.Add(concurrency)
-	for w := range concurrency {
-		go func() {
-			defer wg.Done()
-			base := w * perWorker
-			for i := range perWorker {
-				t0 := time.Now()
-				_, err := h.store.Search(context.Background(), h.routes, h.scope, h.req)
-				latencies[base+i] = time.Since(t0)
-				if err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					return
+// Exercise a shared pool under concurrent searches, then reuse it.
+// Latency distributions and allocations belong to BenchmarkGRPCPool.
+func TestConcurrentGRPCSearchCalls(t *testing.T) {
+	const rows = 150
+	h := newGRPCBenchHarness(t, rows)
+	for _, workers := range []int{1, 8, 32} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			for round := range 2 {
+				h.fake.calls.Store(0)
+				h.fake.groupedCalls.Store(0)
+				h.fake.wave.Store(&groupedSearchWave{size: int64(workers), ready: make(chan struct{})})
+				group, work := errgroup.WithContext(ctx)
+				for range workers {
+					group.Go(func() error {
+						hits, err := h.store.Search(work, h.routes, h.scope, h.req)
+						if err != nil {
+							return err
+						}
+						if len(hits) != rows {
+							return fmt.Errorf("got %d hits, want %d", len(hits), rows)
+						}
+						return nil
+					})
 				}
+				if err := group.Wait(); err != nil {
+					t.Fatalf("wave %d with %d of %d grouped calls: %v", round, h.fake.groupedCalls.Load(), workers, err)
+				}
+				h.fake.checkCalls(t, workers)
 			}
-		}()
-	}
-	wg.Wait()
-	elapsed := time.Since(start)
-
-	if firstErr != nil {
-		tb.Fatalf("conc=%d search failed: %v", concurrency, firstErr)
-	}
-	var allocAvg float64
-	if concurrency == 1 {
-		runtime.ReadMemStats(&memAfter)
-		allocAvg = float64(memAfter.TotalAlloc-memBefore.TotalAlloc) / float64(totalSearches)
-	}
-
-	slices.Sort(latencies)
-	return latencySummary{
-		p50:           percentileDuration(latencies, 0.50),
-		p95:           percentileDuration(latencies, 0.95),
-		p99:           percentileDuration(latencies, 0.99),
-		throughput:    float64(totalSearches) / elapsed.Seconds(),
-		allocBytesAvg: allocAvg,
-		grpcCalls:     h.fake.calls.Load(),
+		})
 	}
 }
 
@@ -246,86 +240,35 @@ func BenchmarkGRPCPool(b *testing.B) {
 		b.Run(fmt.Sprintf("rows=%d/conc=%d", rows, conc), func(b *testing.B) {
 			h := newGRPCBenchHarness(b, rows)
 			latencies := make([]time.Duration, b.N)
-			var nextIdx atomic.Int64
-			var errMu sync.Mutex
-			var firstErr error
-
+			group, ctx := errgroup.WithContext(b.Context())
 			b.ReportAllocs()
 			b.ResetTimer()
 			start := time.Now()
-			if conc == 1 {
-				for i := range b.N {
-					t0 := time.Now()
-					_, err := h.store.Search(context.Background(), h.routes, h.scope, h.req)
-					latencies[i] = time.Since(t0)
-					if err != nil {
-						b.Fatalf("search failed: %v", err)
-					}
-				}
-			} else {
-				var wg sync.WaitGroup
-				wg.Add(conc)
-				for range conc {
-					go func() {
-						defer wg.Done()
-						for {
-							idx := int(nextIdx.Add(1) - 1)
-							if idx >= b.N {
-								return
-							}
-							t0 := time.Now()
-							_, err := h.store.Search(context.Background(), h.routes, h.scope, h.req)
-							latencies[idx] = time.Since(t0)
-							if err != nil {
-								errMu.Lock()
-								if firstErr == nil {
-									firstErr = err
-								}
-								errMu.Unlock()
-								return
-							}
+			for worker := range min(conc, b.N) {
+				group.Go(func() error {
+					for i := worker; i < b.N; i += conc {
+						t0 := time.Now()
+						_, err := h.store.Search(ctx, h.routes, h.scope, h.req)
+						latencies[i] = time.Since(t0)
+						if err != nil {
+							return err
 						}
-					}()
-				}
-				wg.Wait()
+					}
+					return nil
+				})
 			}
+			err := group.Wait()
 			elapsed := time.Since(start)
 			b.StopTimer()
-			if firstErr != nil {
-				b.Fatalf("search failed: %v", firstErr)
+			if err != nil {
+				b.Fatalf("search failed: %v", err)
 			}
+			h.fake.checkCalls(b, b.N)
 			slices.Sort(latencies)
 			b.ReportMetric(float64(percentileDuration(latencies, 0.50).Microseconds())/1000.0, "p50-ms")
 			b.ReportMetric(float64(percentileDuration(latencies, 0.95).Microseconds())/1000.0, "p95-ms")
 			b.ReportMetric(float64(percentileDuration(latencies, 0.99).Microseconds())/1000.0, "p99-ms")
 			b.ReportMetric(float64(b.N)/elapsed.Seconds(), "search/s")
 		})
-	}
-}
-
-func TestGRPCLatencyProfile(t *testing.T) {
-	const rows = 150
-	const perWorker = 40
-	h := newGRPCBenchHarness(t, rows)
-
-	for _, conc := range []int{1, 8, 32} {
-		groupedBefore := h.fake.groupedCalls.Load()
-		res := runLatencyProfile(t, h, conc, perWorker)
-		if got := h.fake.groupedCalls.Load() - groupedBefore; got != int64(conc*perWorker) {
-			t.Fatalf("conc=%d grouped gRPC calls = %d, want one per search", conc, got)
-		}
-		// Two keyword copies and one grouped dense search cover every item.
-		wantCalls := int64(conc * perWorker * 3)
-		if res.grpcCalls != wantCalls {
-			t.Fatalf("conc=%d grpc calls = %d, want %d", conc, res.grpcCalls, wantCalls)
-		}
-		t.Logf("rows=%d conc=%d total=%d p50=%.2fms p95=%.2fms p99=%.2fms throughput=%.1f search/s alloc=%.2fMB/search",
-			rows, conc, conc*perWorker,
-			float64(res.p50.Microseconds())/1000.0,
-			float64(res.p95.Microseconds())/1000.0,
-			float64(res.p99.Microseconds())/1000.0,
-			res.throughput,
-			res.allocBytesAvg/(1024*1024),
-		)
 	}
 }

@@ -93,16 +93,14 @@ func TestParallelJournalDoesNotPublishPastAnOpenLowerPosition(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = journal.Advance(ctx); err != nil {
-				t.Fatal(err)
-			}
+			target := awaitJournalPublication(t, ctx, journal, "released writer")
 			w, err = feed.ReadChanges(ctx, org, c.ID, w.Through, 10, time.Hour)
 			want := []int64{lowPosition, secondPosition, highPosition}
 			if scenario.rollback {
 				want = want[2:]
 			}
-			if err != nil || len(w.Events) != len(want) {
-				t.Fatalf("late traversal: %+v %v; want positions %v", w, err, want)
+			if err != nil || w.Head != target || len(w.Events) != len(want) {
+				t.Fatalf("late traversal: %+v %v; want head %d and positions %v", w, err, target, want)
 			}
 			for i, event := range w.Events {
 				if event.Position != want[i] {
@@ -115,4 +113,30 @@ func TestParallelJournalDoesNotPublishPastAnOpenLowerPosition(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A transaction in any database can hold the cluster-wide horizon past
+// the sampling turn. Wait for the original target only when the test has
+// released its writers. Assertions about uncommitted events drive fixed turns.
+func awaitJournalPublication(t *testing.T, parent context.Context, journal postgres.JournalStore, phase string) int64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	defer cancel()
+	status, err := journal.Status(ctx)
+	if err != nil {
+		t.Fatalf("%s: read journal publication target: %v", phase, err)
+	}
+	// Each sample can allocate another position, so keep the original target.
+	target := status.AllocatedThrough
+	for status.PublishedThrough < target {
+		if _, err := journal.Advance(ctx); err != nil {
+			t.Fatalf("%s: advance journal from %d through %d: %v", phase, status.PublishedThrough, target, err)
+		}
+		next, err := journal.Status(ctx)
+		if err != nil {
+			t.Fatalf("%s: read journal progress from %d through %d: %v", phase, status.PublishedThrough, target, err)
+		}
+		status = next
+	}
+	return target
 }

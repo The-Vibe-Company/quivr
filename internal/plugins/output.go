@@ -16,6 +16,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/contracts"
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/jsonscan"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -475,7 +476,7 @@ func jsonSafeValue(v any, nul *bool) bool {
 		return !math.IsNaN(v) && !math.IsInf(v, 0)
 	case json.Number:
 		// json.Marshal writes "" as 0 and rejects other malformed numbers.
-		return validJSONNumber(string(v))
+		return jsonscan.ValidNumber([]byte(v))
 	case map[string]any:
 		// A nil map marshals as null, not as an object.
 		if v == nil {
@@ -507,46 +508,6 @@ func jsonSafeValue(v any, nul *bool) bool {
 	}
 	return false
 }
-
-// validJSONNumber reports whether s is a JSON number literal (RFC 8259).
-func validJSONNumber(s string) bool {
-	if s == "" {
-		return false
-	}
-	if s[0] == '-' {
-		s = s[1:]
-		if s == "" {
-			return false
-		}
-	}
-	switch {
-	case s[0] == '0':
-		s = s[1:]
-	case '1' <= s[0] && s[0] <= '9':
-		for s = s[1:]; s != "" && isDigit(s[0]); s = s[1:] {
-		}
-	default:
-		return false
-	}
-	if len(s) >= 2 && s[0] == '.' && isDigit(s[1]) {
-		for s = s[2:]; s != "" && isDigit(s[0]); s = s[1:] {
-		}
-	}
-	if len(s) >= 2 && (s[0] == 'e' || s[0] == 'E') {
-		s = s[1:]
-		if s[0] == '+' || s[0] == '-' {
-			s = s[1:]
-			if s == "" {
-				return false
-			}
-		}
-		for ; s != "" && isDigit(s[0]); s = s[1:] {
-		}
-	}
-	return s == ""
-}
-
-func isDigit(c byte) bool { return '0' <= c && c <= '9' }
 
 // containsNUL reports whether a decoded JSON value holds a NUL character in a
 // string or an object key.
