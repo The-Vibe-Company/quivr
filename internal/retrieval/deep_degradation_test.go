@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
 type namedProfileMap struct {
@@ -27,6 +29,22 @@ func (p namedProfileMap) Profiles() []retrieval.Profile { return nil }
 func (p namedProfileMap) Resolve(name string) (retrieval.Ranker, string, bool) {
 	entry, ok := p.entries[name]
 	return entry.ranker, entry.local, ok
+}
+
+type rerankAccess struct {
+	fakeBaseline
+	allow func() bool
+}
+
+func (a rerankAccess) RecheckHydration(_ context.Context, _ corpus.Scope, candidates []content.Candidate) (map[int]bool, error) {
+	if !a.allow() {
+		return nil, nil
+	}
+	allowed := make(map[int]bool, len(candidates))
+	for i := range candidates {
+		allowed[i] = true
+	}
+	return allowed, nil
 }
 
 // Search owns graceful deep -> default degradation across tight deadline budgets
@@ -179,6 +197,77 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 			}
 		})
 	})
+
+	type accessCheck int
+	const (
+		allow accessCheck = iota
+		delay
+		interrupt
+		expire
+		deny
+	)
+	for _, tc := range []struct {
+		name            string
+		outer, delivery accessCheck
+		fallback        bool
+		hits            []string
+		err             error
+	}{
+		{name: "late", outer: delay, fallback: true, hits: []string{"a", "b"}},
+		{name: "canceled", outer: interrupt, err: retrieval.ErrUnavailable},
+		{name: "expired", outer: expire, err: retrieval.ErrDeadline},
+		{name: "revoked at delivery", outer: delay, delivery: deny, fallback: true},
+	} {
+		t.Run("access check "+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent := visibility.WithPrincipals(context.Background(), []string{"reader"})
+				ctx, cancel := context.WithTimeout(parent, 450*time.Millisecond)
+				defer cancel()
+				s, r1, r2 := newPair(func(context.Context, plugins.SearchRequest) ([]byte, error) {
+					return nil, errors.New("unexpected reranking call")
+				}, nil, 0)
+				// The uncached blob read, both plugin transcripts and the
+				// final reply each ask the store to check access.
+				checks := []accessCheck{allow, allow, tc.outer, tc.delivery}
+				s.Hydrator.Baseline = rerankAccess{allow: func() bool {
+					check := checks[0]
+					if len(checks) > 1 {
+						checks = checks[1:]
+					}
+					switch check {
+					case interrupt:
+						cancel()
+					case expire:
+						<-ctx.Done()
+					case delay:
+						time.Sleep(300 * time.Millisecond)
+					}
+					return check != deny
+				}}
+				res, err := s.Search(ctx, searchScope, retrieval.Request{Query: "harbour", Mode: "lexical", CorpusIDs: []string{"corpus"}, Profile: "deep", Limit: 2})
+				if r1.Load() != 1 || r2.Load() != 0 {
+					t.Fatalf("reranker rounds r1=%d r2=%d; want 1, 0", r1.Load(), r2.Load())
+				}
+				if !errors.Is(err, tc.err) {
+					t.Fatalf("got %v, want %v", err, tc.err)
+				}
+				var hits []string
+				for _, hit := range res.Hits {
+					hits = append(hits, hit.Segment.ID)
+				}
+				if !reflect.DeepEqual(hits, tc.hits) {
+					t.Fatalf("got hits %v, want %v", hits, tc.hits)
+				}
+				if tc.fallback {
+					if len(res.Degraded) != 1 || res.Degraded[0].Reason != retrieval.DegradationRerankerBudgetExceeded {
+						t.Fatalf("expected a budget fallback, got %+v", res.Degraded)
+					}
+				} else if len(res.Degraded) != 0 {
+					t.Fatalf("unexpected fallback: %+v", res.Degraded)
+				}
+			})
+		})
+	}
 
 	// 3. Reranker timeout against the profile deadline falls back to already-retrieved default hits.
 	t.Run("reranker timeout falls back to default hits", func(t *testing.T) {

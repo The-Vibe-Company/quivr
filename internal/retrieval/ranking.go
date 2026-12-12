@@ -187,6 +187,12 @@ func (sv *server) pluginRound(ctx context.Context, session *plugins.RetrievalSes
 	return body, err
 }
 
+// If this profile has a saved ranking, leave time to return it. The first
+// invocation and profiles without a fallback keep their full deadline.
+func (sv *server) canStartRound(ctx context.Context) bool {
+	return ctx.Err() == nil && (sv.fallback == nil || !sv.s.tooLateToRerank(ctx))
+}
+
 // Each round may request candidates or rank candidates already served.
 // A refusal before invoking the plugin charges only the preceding rounds.
 func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.RetrievalSession, sv *server, budget bool) (Result, error) {
@@ -194,13 +200,7 @@ func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.Ret
 	spend := sv.frames[len(sv.frames)-1]
 	for {
 		round := session.Round()
-		if sv.fallback != nil && parentCtx.Err() == nil && (ctx.Err() != nil || r.service.tooLateToRerank(ctx)) {
-			return r.savedFallback(ctx, sv.fallback, DegradationRerankerBudgetExceeded, round), nil
-		}
-		if ctx.Err() != nil {
-			return r.withUsage(round - 1), r.deadline(ctx, ErrUnavailable)
-		}
-		if r.chain.hasVisibleCandidates() {
+		if round > 1 && r.chain.hasVisibleCandidates() && sv.canStartRound(ctx) {
 			allowed, err := sv.recheckServed(ctx, r.query, session.Request().Served)
 			if err != nil {
 				return r.withUsage(round - 1), r.unserved(ctx, err)
@@ -208,6 +208,14 @@ func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.Ret
 			if !allowed {
 				return r.result, nil
 			}
+		}
+		// The visibility read can consume the remaining budget or outlive
+		// the caller. A saved ranking still passes the final visibility check.
+		if !sv.canStartRound(ctx) {
+			if sv.fallback != nil && parentCtx.Err() == nil {
+				return r.savedFallback(ctx, sv.fallback, DegradationRerankerBudgetExceeded, round), nil
+			}
+			return r.withUsage(round - 1), r.deadline(ctx, ErrUnavailable)
 		}
 		body, err := sv.pluginRound(ctx, session, budget)
 		// A fallback still reports the failed invocation that triggered it.
