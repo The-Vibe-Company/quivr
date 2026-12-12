@@ -311,6 +311,12 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 	pendingV, pendingSeg, pendingArtifact := materialize(pendingCtx, pending)
 	late := accept("late", "eta theta iota")
 	lateCtx := pin(late)
+	// Late work can still share the pre-activation routing snapshot. The
+	// database decides where to publish without rewriting that snapshot.
+	pinnedGeneration := g
+	if pinnedGeneration.IngestionRouting == nil || pinnedGeneration.IngestionRouting.For("text/plain") != a.Manifest.ID {
+		t.Fatal("late work did not pin the original serving owner")
+	}
 	promoted, err := registryService.Activate(ctx, operator, b.Registration)
 	if err != nil {
 		t.Fatal(err)
@@ -354,8 +360,11 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 		if err != nil || before.State == "running" || after.State != before.State {
 			t.Fatalf("progress crossed the owner cutover: before=%+v after=%+v err=%v", before, after, err)
 		}
-		if err = store.Promote(old.ctx, scope.Organization, old.seg, g); err != nil {
+		if err = store.Promote(old.ctx, scope.Organization, old.seg, pinnedGeneration); err != nil {
 			t.Fatal(err)
+		}
+		if pinnedGeneration.IngestionRouting.For("text/plain") != a.Manifest.ID {
+			t.Fatal("baseline promotion rewrote the caller's routing snapshot")
 		}
 		if err = store.QuarantineVersion(old.ctx, scope.Organization, old.v.ID, content.Diagnostic{Code: "ingestion_refused", Message: "old owner refused"}); err != nil {
 			t.Fatal(err)
@@ -394,8 +403,11 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 		artifact content.Embedding
 	}{{pendingCtx, pendingV, pendingSeg, pendingArtifact}, {lateCtx, lateV, lateSeg, lateArtifact}} {
 		large := saveLarge(old.v, old.seg)
-		if err = store.CommitEnrichment(old.ctx, scope.Organization, old.seg, g, []content.Embedding{old.artifact, large}); err != nil {
+		if err = store.CommitEnrichment(old.ctx, scope.Organization, old.seg, pinnedGeneration, []content.Embedding{old.artifact, large}); err != nil {
 			t.Fatal(err)
+		}
+		if pinnedGeneration.IngestionRouting.For("text/plain") != a.Manifest.ID {
+			t.Fatal("enrichment rewrote the caller's routing snapshot")
 		}
 	}
 	// An incompatible configuration replacement restores startup plan roles,

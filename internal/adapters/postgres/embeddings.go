@@ -259,12 +259,12 @@ func prepareEnrichment(ctx context.Context, tx pgx.Tx, org string, seg content.S
 	if err = read(false); err != nil {
 		return nil, err
 	}
-	if len(routing) > 0 {
-		if err = json.Unmarshal(routing, &g.IngestionRouting); err != nil {
-			return nil, err
-		}
+	pinned := g.IngestionRouting
+	g.IngestionRouting, err = decodeIngestionRouting(routing, pinned)
+	if err != nil {
+		return nil, err
 	}
-	ownerPrepared := sourceMediaType != nil && g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType) != "" && g.IngestionRouting.For(*sourceMediaType) != content.PluginOfRecipe(seg.Recipe)
+	ownerPrepared := sourceMediaType != nil && routedToAnotherPlugin(g.IngestionRouting, *sourceMediaType, content.PluginOfRecipe(seg.Recipe))
 	var stage pgx.Tx
 	if eligible && len(artifacts) > 0 {
 		stage, err = prepareJournal(ctx, tx, func(stage pgx.Tx) error {
@@ -328,15 +328,14 @@ func prepareEnrichment(ctx context.Context, tx pgx.Tx, org string, seg content.S
 			}
 			return nil
 		}
-		if len(routing) > 0 {
-			if err = json.Unmarshal(routing, &g.IngestionRouting); err != nil {
-				return err
-			}
+		g.IngestionRouting, err = decodeIngestionRouting(routing, pinned)
+		if err != nil {
+			return err
 		}
 		if sourceMediaType == nil {
 			return pgx.ErrNoRows
 		}
-		if g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType) != "" && g.IngestionRouting.For(*sourceMediaType) != content.PluginOfRecipe(seg.Recipe) {
+		if routedToAnotherPlugin(g.IngestionRouting, *sourceMediaType, content.PluginOfRecipe(seg.Recipe)) {
 			var routed bool
 			if err = tx.QueryRow(ctx, `SELECT `+routedGenerationSQL("$1", "$2")+`=$3`, org, corpusID, g.ID).Scan(&routed); err != nil {
 				return err

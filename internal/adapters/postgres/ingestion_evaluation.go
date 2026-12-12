@@ -182,9 +182,11 @@ func loadGenerationIngestion(ctx context.Context, q interface {
 	if err := q.QueryRow(ctx, `SELECT ingestion_routing FROM `+effectiveGenerationsSQL+` WHERE id=$1`, g.ID).Scan(&raw); err != nil {
 		return err
 	}
-	if len(raw) > 0 {
-		return json.Unmarshal(raw, &g.IngestionRouting)
+	routing, err := decodeIngestionRouting(raw, g.IngestionRouting)
+	if err != nil {
+		return err
 	}
+	g.IngestionRouting = routing
 	return nil
 }
 

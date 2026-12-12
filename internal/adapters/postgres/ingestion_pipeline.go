@@ -3,7 +3,6 @@ package postgres
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -228,8 +227,8 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx, preReads *pg
 			if hasLastRouting && bytes.Equal(guard.routing, lastRoutingRaw) {
 				g.IngestionRouting = lastRouting
 			} else {
-				var parsed *content.IngestionRouting
-				if err := json.Unmarshal(guard.routing, &parsed); err != nil {
+				parsed, err := decodeIngestionRouting(guard.routing, nil)
+				if err != nil {
 					return false, err
 				}
 				lastRoutingRaw = guard.routing
@@ -239,7 +238,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx, preReads *pg
 			}
 		}
 		owner := content.PluginOfRecipe(seg.Recipe)
-		if g.IngestionRouting != nil && g.IngestionRouting.For(*guard.source) != "" && g.IngestionRouting.For(*guard.source) != owner {
+		if routedToAnotherPlugin(g.IngestionRouting, *guard.source, owner) {
 			return false, nil
 		}
 		if guard.recipe != "" && content.PluginOfRecipe(guard.recipe) == owner && guard.recipe != seg.Recipe {

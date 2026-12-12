@@ -168,10 +168,30 @@ func (r *generationRow) decode() (content.Generation, error) {
 	if g.Fields, err = retrievalFields(r.cfg); err != nil {
 		return g, err
 	}
-	if len(r.routing) > 0 {
-		err = json.Unmarshal(r.routing, &g.IngestionRouting)
-	}
+	g.IngestionRouting, err = decodeIngestionRouting(r.routing, g.IngestionRouting)
 	return g, err
+}
+
+// A generation can be shared by several publishers. Decode a stored route
+// from scratch so a removed media override cannot survive a cutover or
+// mutate the caller's map. Only SQL NULL keeps the pinned legacy route.
+func decodeIngestionRouting(raw []byte, pinned *content.IngestionRouting) (*content.IngestionRouting, error) {
+	if len(raw) == 0 {
+		return pinned, nil
+	}
+	var current *content.IngestionRouting
+	if err := json.Unmarshal(raw, &current); err != nil {
+		return nil, err
+	}
+	return current, nil
+}
+
+func routedToAnotherPlugin(route *content.IngestionRouting, mediaType, plugin string) bool {
+	if route == nil {
+		return false
+	}
+	owner := route.For(mediaType)
+	return owner != "" && owner != plugin
 }
 
 func (s ProjectionStore) Authorize(ctx context.Context, scope corpus.Scope, ids []string) error {

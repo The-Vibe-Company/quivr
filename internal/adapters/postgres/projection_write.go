@@ -389,10 +389,9 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 	if *digest != content.SegmentationDigest(seg) {
 		return content.ErrConflict
 	}
-	if len(routing) > 0 {
-		if err = json.Unmarshal(routing, &g.IngestionRouting); err != nil {
-			return err
-		}
+	g.IngestionRouting, err = decodeIngestionRouting(routing, g.IngestionRouting)
+	if err != nil {
+		return err
 	}
 	if sourceMediaType == nil {
 		return pgx.ErrNoRows
@@ -405,7 +404,7 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 		}
 		historicalRecipe = recipe != "" && content.PluginOfRecipe(recipe) == content.PluginOfRecipe(seg.Recipe) && recipe != seg.Recipe
 	}
-	if historicalRecipe || (g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType) != "" && g.IngestionRouting.For(*sourceMediaType) != content.PluginOfRecipe(seg.Recipe)) {
+	if historicalRecipe || routedToAnotherPlugin(g.IngestionRouting, *sourceMediaType, content.PluginOfRecipe(seg.Recipe)) {
 		if err = coverOwnerProjection(ctx, tx, org, g, seg, nil); err != nil {
 			return err
 		}
