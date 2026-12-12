@@ -23,6 +23,7 @@ import { demoCorpora } from "./corpora.mjs";
 import { createExplorer, createHistory, FROM_SEARCH_CACHE, predicatesOf } from "./explore.mjs";
 import { serializeError } from "./search-request.mjs";
 import { createImages } from "./images.mjs";
+import { createPartContent } from "./part-content.mjs";
 import { createRecordReads } from "./record-reads.mjs";
 import { buildPageCsp, parseThumbnailImgOrigins } from "./csp.mjs";
 
@@ -61,12 +62,7 @@ const corpora = demoCorpora({
     for (const [id, owner] of logoOwners) {
       if (dropped.has(owner.corpusId)) logoOwners.delete(id);
     }
-    for (const [key, entry] of thumbnails) {
-      if (dropped.has(entry.corpusId)) evictThumbnail(key);
-    }
-    for (const [key, entry] of previews) {
-      if (dropped.has(entry.corpusId)) evictPreview(key, entry);
-    }
+    partContent.dropCorpora(dropped);
     explorer.dropCorpora(dropped);
     images.dropCorpora(dropped);
     for (const id of ids) {
@@ -442,94 +438,6 @@ function profiles(path) {
   }
   return entry.pending;
 }
-const CONTENT_VARIANTS = new Set(["original", "thumbnail", "preview"]);
-const SAFE_INLINE_IMAGES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/gif",
-]);
-// Audio the engine offers inline; the player streams it by byte ranges.
-const SAFE_INLINE_AUDIO = new Set([
-  "audio/mpeg",
-  "audio/wav",
-  "audio/x-wav",
-  "audio/mp4",
-  "audio/ogg",
-  "audio/flac",
-  "audio/webm",
-]);
-// One closed, open-ended or suffix byte range: what the engine serves as 206.
-const SINGLE_BYTE_RANGE = /^bytes=(\d+-\d*|-\d+)$/;
-const CONTENT_RANGE = /^bytes \d+-\d+\/\d+$/;
-const CONTENT_CSP =
-  "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-// Revalidate part content through the session and corpus gates.
-const PART_CONTENT_CACHE_CONTROL = "private, no-cache";
-const MAX_THUMBNAIL_CACHE_BYTES = 64 << 20;
-const MAX_THUMBNAIL_BYTES = 2 << 20;
-const MAX_THUMBNAILS = 4096;
-const thumbnails = new Map();
-// Concurrent requests for one immutable thumbnail share one engine read; the
-// flight is deleted as soon as it settles, so this map only holds in-flight
-// keys.
-const thumbnailFlights = new Map();
-let thumbnailBytes = 0;
-
-function evictThumbnail(key) {
-  thumbnailBytes -= thumbnails.get(key)?.bytes.length ?? 0;
-  thumbnails.delete(key);
-}
-
-function rememberThumbnail(key, head, bytes, upstreamTag, corpusId) {
-  evictThumbnail(key);
-  thumbnails.set(key, { head, bytes, upstreamTag, corpusId });
-  thumbnailBytes += bytes.length;
-  while (thumbnailBytes > MAX_THUMBNAIL_CACHE_BYTES || thumbnails.size > MAX_THUMBNAILS) {
-    evictThumbnail(thumbnails.keys().next().value);
-  }
-}
-// Image previews: the photo viewer and the cards ask for the same immutable
-// (record, version, part) many times at once. A strict byte LRU keeps the
-// bytes; every use is still revalidated by the engine (withdrawal, quarantine,
-// finer authorization) and concurrent uses share one engine request. Entries
-// are scoped by the facade's engine principal and the record's corpus, which
-// the corpus gate rechecks before each use; dropped corpora are evicted.
-const MAX_PREVIEW_CACHE_BYTES = 32 << 20;
-const MAX_PREVIEW_BYTES = 256 << 10;
-const MAX_PREVIEWS = 1024;
-// Tests only may shorten the five minutes a preview is kept, never lengthen them.
-const PREVIEW_TTL_MS = Math.min(Number(process.env.DEMO_PREVIEW_TTL_MS) || Infinity, 5 * 60_000);
-const PREVIEW_PRINCIPAL = createHash("sha256").update(`quivr-demo-preview:${key}`).digest("base64url").slice(0, 16);
-const previews = new Map();
-const previewFlights = new Map();
-let previewBytes = 0;
-
-function evictPreview(key, entry) {
-  const current = previews.get(key);
-  if (!current || (entry && current !== entry)) return;
-  previewBytes -= current.bytes.length;
-  previews.delete(key);
-}
-
-function cachedPreview(key) {
-  const entry = previews.get(key);
-  if (entry && Date.now() >= entry.until) {
-    evictPreview(key, entry);
-    return undefined;
-  }
-  return entry;
-}
-
-function rememberPreview(key, entry) {
-  evictPreview(key);
-  if (entry.bytes.length > MAX_PREVIEW_BYTES) return;
-  previews.set(key, entry);
-  previewBytes += entry.bytes.length;
-  while (previewBytes > MAX_PREVIEW_CACHE_BYTES || previews.size > MAX_PREVIEWS) {
-    evictPreview(previews.keys().next().value);
-  }
-}
 
 // Share one in-flight `start(signal)` among concurrent callers of `key`. A
 // caller leaving rejects only its own wait; the shared work is aborted once
@@ -588,182 +496,6 @@ function joinFlight(flights, key, start, signal) {
   });
 }
 
-// The safe headers of part content the engine answered.
-function partContentHead(upstreamRes) {
-  const rawType = (upstreamRes.headers.get("content-type") || "").trim();
-  const mediaType = rawType.split(";", 1)[0].trim().toLowerCase();
-  const contentType = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mediaType)
-    ? mediaType
-    : "application/octet-stream";
-  const head = {
-    "Content-Type": contentType,
-    "Content-Disposition": SAFE_INLINE_IMAGES.has(contentType) || SAFE_INLINE_AUDIO.has(contentType)
-      ? "inline"
-      : "attachment",
-    "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-    "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": CONTENT_CSP,
-  };
-  const etag = upstreamRes.headers.get("etag");
-  if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
-  const rawLength = upstreamRes.headers.get("content-length");
-  const length = rawLength && /^\d+$/.test(rawLength) && !upstreamRes.headers.get("content-encoding")
-    ? rawLength
-    : undefined;
-  if (length) head["Content-Length"] = length;
-  if (/^bytes$/i.test((upstreamRes.headers.get("accept-ranges") || "").trim()))
-    head["Accept-Ranges"] = "bytes";
-  return { head, contentType, etag, length };
-}
-
-// One engine read of an image preview, shared by the requests waiting on it.
-// It settles to `{ entry }` (bytes the engine has just confirmed, cached when
-// within the caps) or `{ response }`: an engine answer that is not a cacheable
-// image (its body, if any, streams to the first request that claims it; any
-// other request reads the engine again on its own).
-async function readPreview(cacheKey, upstreamPath, corpusId, signal) {
-  const cached = cachedPreview(cacheKey);
-  const upstreamRes = await upstreamStream(upstreamPath, { ifNoneMatch: cached?.upstreamTag, signal });
-  if (upstreamRes.status === 304 && cached) {
-    await upstreamRes.body?.cancel();
-    if (previews.get(cacheKey) === cached) {
-      previews.delete(cacheKey);
-      previews.set(cacheKey, cached);
-    }
-    return { entry: cached };
-  }
-  if (upstreamRes.status !== 200 || !upstreamRes.body) {
-    await upstreamRes.body?.cancel();
-    if (upstreamRes.status === 404 || upstreamRes.status === 403) evictPreview(cacheKey);
-    return { response: { status: upstreamRes.status, headers: upstreamRes.headers, body: null } };
-  }
-  const { head, contentType, etag, length } = partContentHead(upstreamRes);
-  const passthrough = (body) => {
-    const result = { response: { status: 200, headers: upstreamRes.headers, body }, claimable: true };
-    // Nobody left to stream it: give the engine's connection back.
-    setImmediate(() => {
-      if (result.claimable) body.cancel().catch(() => {});
-    });
-    return result;
-  };
-  if (!etag || !SAFE_INLINE_IMAGES.has(contentType) || (length && Number(length) > MAX_PREVIEW_BYTES))
-    return passthrough(upstreamRes.body);
-  const reader = upstreamRes.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    size += value.byteLength;
-    if (size > MAX_PREVIEW_BYTES) {
-      // Larger than its length said, or than the cap: stream it as read.
-      return passthrough(new ReadableStream({
-        start(controller) {
-          for (const chunk of chunks) controller.enqueue(chunk);
-        },
-        async pull(controller) {
-          const next = await reader.read();
-          if (next.done) controller.close();
-          else controller.enqueue(next.value);
-        },
-        cancel(reason) {
-          return reader.cancel(reason);
-        },
-      }));
-    }
-  }
-  const bytes = Buffer.concat(chunks, size);
-  const entry = {
-    head: { ...head, "Content-Length": String(bytes.length) },
-    bytes,
-    upstreamTag: etag,
-    corpusId,
-    until: Date.now() + PREVIEW_TTL_MS,
-  };
-  if (!signal.aborted) rememberPreview(cacheKey, entry);
-  return { entry };
-}
-
-// One engine read of a thumbnail, shared by the requests waiting on it. It
-// settles to `{ entry }` (bytes the engine has just confirmed, kept in the
-// thumbnail cache) or `{ response }`: an engine answer that is not a cacheable
-// image (its body, if any, streams to the first request that claims it; any
-// other request reads the engine again on its own). The caller's own
-// If-None-Match is answered from the shared entry, so it never narrows the
-// shared read of the other waiters.
-async function readThumbnail(cacheKey, upstreamPath, corpusId, signal) {
-  const cached = thumbnails.get(cacheKey);
-  const upstreamRes = await upstreamStream(upstreamPath, {
-    ifNoneMatch: cached?.upstreamTag,
-    signal,
-  });
-  if (upstreamRes.status === 304) {
-    await upstreamRes.body?.cancel();
-    if (cached) {
-      if (thumbnails.get(cacheKey) === cached) {
-        thumbnails.delete(cacheKey);
-        thumbnails.set(cacheKey, cached);
-      }
-      return { entry: cached };
-    }
-    return { notModified: true, etag: upstreamRes.headers.get("etag") };
-  }
-  if (upstreamRes.status !== 200) {
-    await upstreamRes.body?.cancel();
-    if (upstreamRes.status === 404 || upstreamRes.status === 403) {
-      if (cached && thumbnails.get(cacheKey) === cached) evictThumbnail(cacheKey);
-    }
-    return { status: upstreamRes.status };
-  }
-  if (!upstreamRes.body)
-    return { response: { status: 200, headers: upstreamRes.headers, body: null }, claimable: true };
-  const { head, contentType, etag, length } = partContentHead(upstreamRes);
-  const passthrough = (body) => {
-    const result = { response: { status: 200, headers: upstreamRes.headers, body }, claimable: true };
-    // Nobody left to stream it: give the engine's connection back.
-    setImmediate(() => {
-      if (result.claimable) body.cancel().catch(() => {});
-    });
-    return result;
-  };
-  if (!etag || !SAFE_INLINE_IMAGES.has(contentType) || (length && Number(length) > MAX_THUMBNAIL_BYTES))
-    return passthrough(upstreamRes.body);
-  const reader = upstreamRes.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    size += value.byteLength;
-    if (size > MAX_THUMBNAIL_BYTES) {
-      // Larger than its length said, or than the cap: stream it as read.
-      return passthrough(new ReadableStream({
-        start(controller) {
-          for (const chunk of chunks) controller.enqueue(chunk);
-        },
-        async pull(controller) {
-          const next = await reader.read();
-          if (next.done) controller.close();
-          else controller.enqueue(next.value);
-        },
-        cancel(reason) {
-          return reader.cancel(reason);
-        },
-      }));
-    }
-  }
-  const bytes = Buffer.concat(chunks, size);
-  const entry = {
-    head: { ...head, "Content-Length": String(bytes.length) },
-    bytes,
-    upstreamTag: etag,
-    corpusId,
-  };
-  if (!signal.aborted) rememberThumbnail(cacheKey, entry.head, entry.bytes, etag, corpusId);
-  return { entry };
-}
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
 const UPLOAD_IMAGE_TYPES = new Set([
   "image/jpeg",
@@ -781,8 +513,6 @@ const UPLOAD_IMAGE_EXT = {
 const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
 // ISO base media brands of audio-only files; HEIC, AVIF and QuickTime are not.
 const AUDIO_MP4_BRANDS = new Set(["M4A ", "M4B ", "mp41", "mp42", "isom", "iso2", "iso4", "iso5", "iso6", "dash", "f4a ", "3gp4", "3gp5", "3gp6"]);
-// How long a streamed original may send nothing before its connection is released.
-const ORIGINAL_IDLE_MS = 60_000;
 const UPLOAD_AUDIO_EXT = {
   "audio/mpeg": "mp3",
   "audio/wav": "wav",
@@ -1103,6 +833,7 @@ async function uploadBlob(spec, req, url, demoCorpus, signal) {
     },
   };
 }
+const CONTENT_VARIANTS = new Set(["original", "thumbnail", "preview"]);
 function decodeSegment(raw) {
   let decoded;
   try {
@@ -1413,6 +1144,13 @@ const RECORD_AUTH_TTL_MS = 60_000;
 const MAX_RECORD_AUTH = 20_000;
 const recordCorpora = new Map();
 const recordAuthInFlight = new Map();
+const partContent = createPartContent({
+  principal: createHash("sha256").update(`quivr-demo-preview:${key}`).digest("base64url").slice(0, 16),
+  previewTtlMs: process.env.DEMO_PREVIEW_TTL_MS,
+  upstreamStream,
+  joinFlight,
+  fresh,
+});
 
 function rememberRecordCorpus(recordId, corpusId) {
   if (
@@ -1962,13 +1700,13 @@ async function handle(req, res) {
         await send(res, 200, doc);
         return;
       }
-      const partContent = path.match(
+      const part = path.match(
         /^\/demo\/explore\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/,
       );
-      if (partContent && req.method === "GET") {
-        const recordId = decodeSegment(partContent[1]);
-        const versionId = decodeSegment(partContent[2]);
-        const partKey = decodeSegment(partContent[3]);
+      if (part && req.method === "GET") {
+        const recordId = decodeSegment(part[1]);
+        const versionId = decodeSegment(part[2]);
+        const partKey = decodeSegment(part[3]);
         const rawVariant = url.searchParams.get("variant");
         const variant = rawVariant === null ? "thumbnail" : rawVariant;
         if (!CONTENT_VARIANTS.has(variant))
@@ -1979,237 +1717,10 @@ async function handle(req, res) {
           await send(res, authorized.status, authorized.data);
           return;
         }
-        const upstreamPath = `/v0/records/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}/parts/${encodeURIComponent(partKey)}/content?variant=${encodeURIComponent(variant)}`;
-        const ifNoneMatch =
-          typeof req.headers["if-none-match"] === "string"
-            ? req.headers["if-none-match"]
-            : undefined;
-        const cacheKey = variant === "thumbnail" ? JSON.stringify([recordId, versionId, partKey, variant]) : null;
-        const scope = authorized.scope;
-        const signal = AbortSignal.any([transfer.signal, scope]);
-        const cached = cacheKey && thumbnails.get(cacheKey);
-        // A seek in the audio player reads one byte range of the original;
-        // the engine answers 206, and the bytes stream through untouched.
-        const rawRange = typeof req.headers.range === "string" ? req.headers.range.replace(/\s+/g, "") : "";
-        const range = variant === "original" && SINGLE_BYTE_RANGE.test(rawRange) ? rawRange : undefined;
-        // The bytes are immutable, but the engine still checks withdrawal,
-        // version quarantine and finer-grained authorization before its 304.
-        let upstreamRes;
-        // A preview without Range is read once for every request waiting on
-        // it, and its bytes come from the preview cache once the engine
-        // confirms them. Ranges and originals read on their own; thumbnails
-        // share one engine read below.
-        if (variant === "preview" && req.headers.range === undefined) {
-          const previewKey = JSON.stringify([PREVIEW_PRINCIPAL, authorized.corpusId, recordId, versionId, partKey, variant]);
-          const shared = await joinFlight(
-            previewFlights,
-            previewKey,
-            (flight) => readPreview(previewKey, upstreamPath, authorized.corpusId, AbortSignal.any([flight, scope])),
-            signal,
-          );
-          if (shared.entry) {
-            if (scope.aborted) throw fail(404, "Document introuvable.");
-            const { head } = shared.entry;
-            if (ifNoneMatch?.trim() === "*" || fresh(req, head.ETag)) {
-              res.writeHead(304, {
-                "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": CONTENT_CSP,
-                ETag: head.ETag,
-              });
-              res.end();
-              return;
-            }
-            res.writeHead(200, head);
-            res.end(shared.entry.bytes);
-            return;
-          }
-          if (!("claimable" in shared)) upstreamRes = shared.response;
-          else if (shared.claimable) {
-            shared.claimable = false;
-            upstreamRes = shared.response;
-          }
-        }
-        // Thumbnails of one (record, version, part) are immutable and often
-        // requested together: one engine read answers every waiter, and a
-        // caller that leaves only stops its own wait. The shared read is
-        // bounded, cleaned when it settles leaving no rejected promise, and
-        // keeps the exact head the engine's answer produced.
-        if (cacheKey) {
-          const shared = await joinFlight(
-            thumbnailFlights,
-            cacheKey,
-            (flight) => readThumbnail(cacheKey, upstreamPath, authorized.corpusId, AbortSignal.any([flight, scope])),
-            signal,
-          );
-          if (shared.entry) {
-            if (scope.aborted) throw fail(404, "Document introuvable.");
-            const { head } = shared.entry;
-            if (ifNoneMatch?.trim() === "*" || fresh(req, head.ETag)) {
-              res.writeHead(304, {
-                "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": CONTENT_CSP,
-                ETag: head.ETag,
-              });
-              res.end();
-              return;
-            }
-            res.writeHead(200, head);
-            res.end(shared.entry.bytes);
-            return;
-          }
-          if (shared.notModified) {
-            if (scope.aborted) throw fail(404, "Document introuvable.");
-            const head = {
-              "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-              "X-Content-Type-Options": "nosniff",
-              "Content-Security-Policy": CONTENT_CSP,
-            };
-            if (shared.etag) head.ETag = `W/${shared.etag.replace(/^W\//, "")}`;
-            res.writeHead(304, head);
-            res.end();
-            return;
-          }
-          if (shared.status !== undefined) {
-            if (scope.aborted) throw fail(404, "Document introuvable.");
-            if (shared.status === 404 || shared.status === 403)
-              throw fail(404, "Contenu introuvable.");
-            if (shared.status === 400 || shared.status === 422)
-              throw fail(shared.status, "Requête de contenu invalide.");
-            if (shared.status === 429)
-              throw fail(429, "Trop de requêtes. Réessayez.");
-            throw fail(503, "Ce contenu est momentanément indisponible. Réessayez.");
-          }
-          if (shared.response && shared.claimable) {
-            // The first waiter streams the engine's answer; the others ask
-            // again on their own, as they would without a shared read.
-            shared.claimable = false;
-            upstreamRes = shared.response;
-          }
-        }
-        const direct = !upstreamRes;
-        upstreamRes ??= await upstreamStream(upstreamPath, {
-          ifNoneMatch: cached?.upstreamTag ?? ifNoneMatch,
-          range,
-          signal,
-          streaming: variant === "original",
+        await partContent.serve(req, res, {
+          recordId, versionId, partKey, variant, transfer,
+          corpusId: authorized.corpusId, scope: authorized.scope,
         });
-        if (upstreamRes.status === 304) {
-          await upstreamRes.body?.cancel();
-          if (scope.aborted) throw fail(404, "Document introuvable.");
-          if (cached) {
-            if (thumbnails.get(cacheKey) === cached) {
-              thumbnails.delete(cacheKey);
-              thumbnails.set(cacheKey, cached);
-            }
-            if (ifNoneMatch?.trim() !== "*" && !fresh(req, cached.head.ETag)) {
-              res.writeHead(200, cached.head);
-              res.end(cached.bytes);
-              return;
-            }
-          }
-          const head = {
-            "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": CONTENT_CSP,
-          };
-          const etag = upstreamRes.headers.get("etag") ?? cached?.upstreamTag;
-          if (etag) head.ETag = `W/${etag.replace(/^W\//, "")}`;
-          res.writeHead(304, head);
-          res.end();
-          return;
-        }
-        if (upstreamRes.status === 416 && range) {
-          await upstreamRes.body?.cancel();
-          if (scope.aborted) throw fail(404, "Document introuvable.");
-          const unsatisfied = upstreamRes.headers.get("content-range") || "";
-          res.writeHead(416, {
-            "Cache-Control": PART_CONTENT_CACHE_CONTROL,
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": CONTENT_CSP,
-            ...(/^bytes \*\/\d+$/.test(unsatisfied) ? { "Content-Range": unsatisfied } : {}),
-          });
-          res.end();
-          return;
-        }
-        const partial = upstreamRes.status === 206 && !!range;
-        const contentRange = partial ? upstreamRes.headers.get("content-range") || "" : "";
-        if (partial && !CONTENT_RANGE.test(contentRange)) {
-          await upstreamRes.body?.cancel();
-          throw fail(503, "Ce contenu est momentanément indisponible. Réessayez.");
-        }
-        if (upstreamRes.status !== 200 && !partial) {
-          await upstreamRes.body?.cancel();
-          if (upstreamRes.status === 404 || upstreamRes.status === 403) {
-            if (cached && thumbnails.get(cacheKey) === cached) evictThumbnail(cacheKey);
-            throw fail(404, "Contenu introuvable.");
-          }
-          if (upstreamRes.status === 400 || upstreamRes.status === 422)
-            throw fail(upstreamRes.status, "Requête de contenu invalide.");
-          if (upstreamRes.status === 429)
-            throw fail(429, "Trop de requêtes. Réessayez.");
-          throw fail(
-            503,
-            "Ce contenu est momentanément indisponible. Réessayez.",
-          );
-        }
-        if (scope.aborted) {
-          await upstreamRes.body?.cancel();
-          throw fail(404, "Document introuvable.");
-        }
-        const { head, contentType, etag, length } = partContentHead(upstreamRes);
-        if (partial) head["Content-Range"] = contentRange;
-        res.writeHead(partial ? 206 : 200, head);
-        if (!upstreamRes.body) {
-          res.end();
-          return;
-        }
-        // A claimed stream already exceeded or bypassed the cache. Reading
-        // it through a second buffer can strand a cancelled reader waiting
-        // for the next chunk. Only a separate engine read can still fit.
-        if (direct && !partial && cacheKey && etag && SAFE_INLINE_IMAGES.has(contentType) &&
-            (!length || Number(length) <= MAX_THUMBNAIL_BYTES)) {
-          let size = 0;
-          const chunks = [];
-          await pipeline(Readable.fromWeb(upstreamRes.body), async function* (source) {
-            for await (const chunk of source) {
-              size += chunk.length;
-              if (size <= MAX_THUMBNAIL_BYTES) chunks.push(chunk);
-              else if (chunks.length) chunks.length = 0;
-              yield chunk;
-            }
-            if (chunks.length && !scope.aborted) {
-              const bytes = Buffer.concat(chunks, size);
-              rememberThumbnail(cacheKey, {
-                ...head,
-                "Content-Length": bytes.length,
-              }, bytes, etag, authorized.corpusId);
-            }
-          }, res);
-        } else if (variant === "original") {
-          // A stream with no byte for a minute (an engine stalled, or a player
-          // paused long enough to stop reading) gives its connection back; the
-          // player asks for the rest again by a Range when it resumes.
-          let idle;
-          const quiet = () => {
-            clearTimeout(idle);
-            idle = setTimeout(() => transfer.abort(new DOMException("The stream stalled.", "TimeoutError")), ORIGINAL_IDLE_MS);
-          };
-          quiet();
-          try {
-            await pipeline(Readable.fromWeb(upstreamRes.body), async function* (source) {
-              for await (const chunk of source) {
-                quiet();
-                yield chunk;
-              }
-            }, res);
-          } finally {
-            clearTimeout(idle);
-          }
-        } else {
-          await pipeline(Readable.fromWeb(upstreamRes.body), res);
-        }
         return;
       }
       if (path === "/demo/images/feed" && req.method === "GET") {
