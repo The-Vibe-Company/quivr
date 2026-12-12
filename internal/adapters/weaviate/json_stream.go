@@ -560,17 +560,86 @@ func bytesAsString(b []byte) string {
 	return unsafe.String(&b[0], len(b))
 }
 
-func (s *jsonStream) readOptionalString() (string, bool, error) {
+// The returned key aliases the read buffer or scratch space. Inspect it
+// before reading any of the value. Only a colon outside the fast path
+// can cause a refill while the name is still needed.
+func (s *jsonStream) readKey() ([]byte, error) {
+	key, err := s.readStringBytes()
+	if err != nil {
+		return nil, err
+	}
+	if s.pos < s.end && s.buf[s.pos] == ':' {
+		s.pos++
+		return key, nil
+	}
+	s.scratch = append(s.scratch[:0], key...)
+	return s.scratch, s.expectByte(':')
+}
+
+func (s *jsonStream) consumeNull() (bool, error) {
+	c, err := s.peek()
+	if err != nil || c != 'n' {
+		return false, err
+	}
+	return true, s.expectLiteral("null")
+}
+
+// members reads a possibly empty sequence after its opening delimiter.
+// The callback consumes exactly one member, excluding the comma.
+func (s *jsonStream) members(end byte, read func() error) error {
 	c, err := s.peek()
 	if err != nil {
-		return "", false, err
+		return err
 	}
-	if c == 'n' {
-		return "", false, s.expectLiteral("null")
+	if c == end {
+		s.pos++
+		return nil
 	}
-	b, err := s.readStringBytes()
+	for {
+		if err := read(); err != nil {
+			return err
+		}
+		c, err := s.peek()
+		if err != nil {
+			return err
+		}
+		s.pos++
+		if c == end {
+			return nil
+		}
+		if c != ',' {
+			return errors.New(errInvalidJSONSyntax)
+		}
+	}
+}
+
+// readObject lends each field name to read until its first stream read.
+func (s *jsonStream) readObject(nullable bool, read func([]byte) error) error {
+	if nullable {
+		if null, err := s.consumeNull(); null || err != nil {
+			return err
+		}
+	}
+	if err := s.expectByte('{'); err != nil {
+		return err
+	}
+	return s.members('}', func() error {
+		key, err := s.readKey()
+		if err != nil {
+			return err
+		}
+		return read(key)
+	})
+}
+
+func (s *jsonStream) readOptionalString(dst *string) error {
+	if null, err := s.consumeNull(); null || err != nil {
+		return err
+	}
+	raw, err := s.readStringBytes()
 	if err != nil {
-		return "", false, err
+		return err
 	}
-	return string(b), true, nil
+	*dst = string(raw)
+	return nil
 }

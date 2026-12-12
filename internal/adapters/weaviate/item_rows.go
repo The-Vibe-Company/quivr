@@ -182,455 +182,161 @@ func (s *Store) searchRowFields(ctx context.Context, collection string, branch s
 }
 
 func (s *jsonStream) decodeAdditional(row *itemRow) error {
-	c, err := s.peek()
-	if err != nil {
-		return err
-	}
-	if c == 'n' {
-		return s.expectLiteral("null")
-	}
-	if err := s.expectByte('{'); err != nil {
-		return err
-	}
-	next, err := s.peek()
-	if err != nil {
-		return err
-	}
-	if next == '}' {
-		s.pos++
-		return nil
-	}
-	for {
-		key, err := s.readStringBytes()
-		if err != nil {
-			return err
-		}
-		if err := s.expectByte(':'); err != nil {
-			return err
-		}
+	return s.readObject(true, func(key []byte) error {
 		switch string(key) {
 		case "score":
-			vc, err := s.peek()
+			row.scoreVal, row.hasScore = 0, false
+			if null, err := s.consumeNull(); null || err != nil {
+				return err
+			}
+			raw, err := s.readStringBytes()
 			if err != nil {
 				return err
 			}
-			if vc == 'n' {
-				if err := s.expectLiteral("null"); err != nil {
-					return err
-				}
-				row.scoreVal = 0
-				row.hasScore = false
-				row.Additional.Score = nil
-			} else {
-				raw, err := s.readStringBytes()
-				if err != nil {
-					return err
-				}
-				row.scoreVal, _ = strconv.ParseFloat(bytesAsString(raw), 64)
-				row.hasScore = true
-				row.Additional.Score = nil
-			}
+			row.scoreVal, _ = strconv.ParseFloat(bytesAsString(raw), 64)
+			row.hasScore = true
 		case "distance":
-			vc, err := s.peek()
+			row.distanceVal, row.hasDistance = 0, false
+			if null, err := s.consumeNull(); null || err != nil {
+				return err
+			}
+			raw, err := s.readNumberBytes()
 			if err != nil {
 				return err
 			}
-			if vc == 'n' {
-				if err := s.expectLiteral("null"); err != nil {
-					return err
-				}
-				row.distanceVal = 0
-				row.hasDistance = false
-				row.Additional.Distance = nil
-			} else {
-				raw, err := s.readNumberBytes()
-				if err != nil {
-					return err
-				}
-				val, err := strconv.ParseFloat(bytesAsString(raw), 64)
-				if err != nil {
-					return errors.New(errInvalidJSONSyntax)
-				}
-				row.distanceVal = val
-				row.hasDistance = true
-				row.Additional.Distance = nil
+			row.distanceVal, err = strconv.ParseFloat(bytesAsString(raw), 64)
+			if err != nil {
+				return errors.New(errInvalidJSONSyntax)
 			}
+			row.hasDistance = true
 		default:
-			if err := s.skipValue(0); err != nil {
-				return err
-			}
+			return s.skipValue(0)
 		}
-		sep, err := s.peek()
-		if err != nil {
-			return err
-		}
-		s.pos++
-		if sep == '}' {
-			return nil
-		}
-		if sep != ',' {
-			return errors.New(errInvalidJSONSyntax)
-		}
-	}
+		return nil
+	})
 }
 
 func (s *jsonStream) decodeItemRow(wantItem, wantText bool, lastGenID *string) (itemRow, error) {
 	var row itemRow
-	c, err := s.peek()
-	if err != nil {
-		return row, err
-	}
-	if c == 'n' {
-		return row, s.expectLiteral("null")
-	}
-	if err := s.expectByte('{'); err != nil {
-		return row, err
-	}
-	next, err := s.peek()
-	if err != nil {
-		return row, err
-	}
-	if next == '}' {
-		s.pos++
-		return row, nil
-	}
-	for {
-		key, err := s.readStringBytes()
-		if err != nil {
-			return row, err
-		}
-		if err := s.expectByte(':'); err != nil {
-			return row, err
-		}
-		field := string(key)
-		switch field {
+	err := s.readObject(true, func(key []byte) error {
+		switch string(key) {
 		case "segmentId":
-			val, ok, err := s.readOptionalString()
-			if err != nil {
-				return row, err
-			}
-			if ok {
-				row.SegmentID = val
-			}
+			return s.readOptionalString(&row.SegmentID)
 		case "generationId":
-			vc, err := s.peek()
+			if null, err := s.consumeNull(); null || err != nil {
+				return err
+			}
+			raw, err := s.readStringBytes()
 			if err != nil {
-				return row, err
+				return err
 			}
-			if vc == 'n' {
-				if err := s.expectLiteral("null"); err != nil {
-					return row, err
-				}
-			} else {
-				raw, err := s.readStringBytes()
-				if err != nil {
-					return row, err
-				}
-				if *lastGenID != "" && string(raw) == *lastGenID {
-					row.GenerationID = *lastGenID
-				} else {
-					val := string(raw)
-					*lastGenID = val
-					row.GenerationID = val
-				}
+			// Consecutive rows often share the same generation.
+			if string(raw) != *lastGenID {
+				*lastGenID = string(raw)
 			}
+			row.GenerationID = *lastGenID
+			return nil
 		case "versionId":
 			if wantItem {
-				val, ok, err := s.readOptionalString()
-				if err != nil {
-					return row, err
-				}
-				if ok {
-					row.VersionID = val
-				}
-			} else {
-				if err := s.skipValue(0); err != nil {
-					return row, err
-				}
+				return s.readOptionalString(&row.VersionID)
 			}
-		case itemKind, modalityProperty:
-			// Present only when a pinned passage scan requests them.
-			val, ok, err := s.readOptionalString()
-			if err != nil {
-				return row, err
-			}
-			if ok {
-				if field == itemKind {
-					row.Kind = val
-				} else {
-					row.Modality = val
-				}
-			}
-		case passageText, displayPayload, compactDisplayProperty:
+		case itemKind:
+			return s.readOptionalString(&row.Kind)
+		case modalityProperty:
+			return s.readOptionalString(&row.Modality)
+		case passageText:
 			if wantText {
-				val, ok, err := s.readOptionalString()
-				if err != nil {
-					return row, err
-				}
-				if ok {
-					switch field {
-					case passageText:
-						row.Text = val
-					case displayPayload:
-						row.Display = val
-					case compactDisplayProperty:
-						row.CompactDisplay = val
-					}
-				}
-			} else {
-				if err := s.skipValue(0); err != nil {
-					return row, err
-				}
+				return s.readOptionalString(&row.Text)
+			}
+		case displayPayload:
+			if wantText {
+				return s.readOptionalString(&row.Display)
+			}
+		case compactDisplayProperty:
+			if wantText {
+				return s.readOptionalString(&row.CompactDisplay)
 			}
 		case "_additional":
-			if err := s.decodeAdditional(&row); err != nil {
-				return row, err
-			}
-		default:
-			if err := s.skipValue(0); err != nil {
-				return row, err
-			}
+			return s.decodeAdditional(&row)
 		}
-		sep, err := s.peek()
-		if err != nil {
-			return row, err
-		}
-		s.pos++
-		if sep == '}' {
-			return row, nil
-		}
-		if sep != ',' {
-			return row, errors.New(errInvalidJSONSyntax)
-		}
-	}
+		return s.skipValue(0)
+	})
+	return row, err
 }
 
 func (s *jsonStream) decodeItemRowSlice(wantItem, wantText bool, limit int) ([]itemRow, error) {
-	c, err := s.peek()
-	if err != nil {
+	if null, err := s.consumeNull(); null || err != nil {
 		return nil, err
-	}
-	if c == 'n' {
-		return nil, s.expectLiteral("null")
 	}
 	if err := s.expectByte('['); err != nil {
 		return nil, err
 	}
-	next, err := s.peek()
-	if err != nil {
-		return nil, err
-	}
-	if next == ']' {
-		s.pos++
-		return []itemRow{}, nil
-	}
-	initCap := min(max(limit, 8), 256)
-	rows := make([]itemRow, 0, initCap)
+	rows := []itemRow{}
 	var lastGenID string
-	for {
+	err := s.members(']', func() error {
 		row, err := s.decodeItemRow(wantItem, wantText, &lastGenID)
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if len(rows) == 0 {
+			rows = make([]itemRow, 0, min(max(limit, 8), 256))
 		}
 		rows = append(rows, row)
-		sep, err := s.peek()
-		if err != nil {
-			return nil, err
-		}
-		s.pos++
-		if sep == ']' {
-			return rows, nil
-		}
-		if sep != ',' {
-			return nil, errors.New(errInvalidJSONSyntax)
-		}
+		return nil
+	})
+	return rows, err
+}
+
+func (s *jsonStream) hasGraphQLErrors() (bool, error) {
+	if null, err := s.consumeNull(); null || err != nil {
+		return false, err
 	}
+	if err := s.expectByte('['); err != nil {
+		return false, err
+	}
+	hasErrors := false
+	err := s.members(']', func() error {
+		hasErrors = true
+		return s.skipValue(0)
+	})
+	return hasErrors, err
 }
 
 func decodeItemRows(r io.Reader, collection string, wantItem, wantText bool, limit int) ([]itemRow, error) {
 	s := acquireJSONStream(r)
 	defer releaseJSONStream(s)
 
-	if err := s.expectByte('{'); err != nil {
-		return nil, err
+	var rows []itemRow
+	var foundCollection, hasErrors bool
+	readCollection := func(key []byte) error {
+		if string(key) != collection {
+			return s.skipValue(0)
+		}
+		foundCollection = true
+		var err error
+		rows, err = s.decodeItemRowSlice(wantItem, wantText, limit)
+		return err
 	}
-	next, err := s.peek()
+	readData := func(key []byte) error {
+		if string(key) != "Get" {
+			return s.skipValue(0)
+		}
+		return s.readObject(true, readCollection)
+	}
+	err := s.readObject(false, func(key []byte) error {
+		switch string(key) {
+		case "errors":
+			var err error
+			hasErrors, err = s.hasGraphQLErrors()
+			return err
+		case "data":
+			return s.readObject(true, readData)
+		default:
+			return s.skipValue(0)
+		}
+	})
 	if err != nil {
 		return nil, err
-	}
-	var rows []itemRow
-	var foundCollection bool
-	var hasErrors bool
-	if next == '}' {
-		s.pos++
-	} else {
-		for {
-			key, err := s.readStringBytes()
-			if err != nil {
-				return nil, err
-			}
-			if err := s.expectByte(':'); err != nil {
-				return nil, err
-			}
-			switch string(key) {
-			case "errors":
-				vc, err := s.peek()
-				if err != nil {
-					return nil, err
-				}
-				if vc == 'n' {
-					if err := s.expectLiteral("null"); err != nil {
-						return nil, err
-					}
-					hasErrors = false
-				} else {
-					if err := s.expectByte('['); err != nil {
-						return nil, err
-					}
-					enext, err := s.peek()
-					if err != nil {
-						return nil, err
-					}
-					if enext == ']' {
-						s.pos++
-						hasErrors = false
-					} else {
-						hasErrors = true
-						for {
-							if err := s.skipValue(0); err != nil {
-								return nil, err
-							}
-							sep, err := s.peek()
-							if err != nil {
-								return nil, err
-							}
-							s.pos++
-							if sep == ']' {
-								break
-							}
-							if sep != ',' {
-								return nil, errors.New(errInvalidJSONSyntax)
-							}
-						}
-					}
-				}
-			case "data":
-				vc, err := s.peek()
-				if err != nil {
-					return nil, err
-				}
-				if vc == 'n' {
-					if err := s.expectLiteral("null"); err != nil {
-						return nil, err
-					}
-				} else {
-					if err := s.expectByte('{'); err != nil {
-						return nil, err
-					}
-					dnext, err := s.peek()
-					if err != nil {
-						return nil, err
-					}
-					if dnext == '}' {
-						s.pos++
-					} else {
-						for {
-							dkey, err := s.readStringBytes()
-							if err != nil {
-								return nil, err
-							}
-							if err := s.expectByte(':'); err != nil {
-								return nil, err
-							}
-							if string(dkey) == "Get" {
-								gc, err := s.peek()
-								if err != nil {
-									return nil, err
-								}
-								if gc == 'n' {
-									if err := s.expectLiteral("null"); err != nil {
-										return nil, err
-									}
-								} else {
-									if err := s.expectByte('{'); err != nil {
-										return nil, err
-									}
-									gnext, err := s.peek()
-									if err != nil {
-										return nil, err
-									}
-									if gnext == '}' {
-										s.pos++
-									} else {
-										for {
-											gkey, err := s.readStringBytes()
-											if err != nil {
-												return nil, err
-											}
-											if err := s.expectByte(':'); err != nil {
-												return nil, err
-											}
-											if string(gkey) == collection {
-												foundCollection = true
-												rows, err = s.decodeItemRowSlice(wantItem, wantText, limit)
-												if err != nil {
-													return nil, err
-												}
-											} else {
-												if err := s.skipValue(0); err != nil {
-													return nil, err
-												}
-											}
-											gsep, err := s.peek()
-											if err != nil {
-												return nil, err
-											}
-											s.pos++
-											if gsep == '}' {
-												break
-											}
-											if gsep != ',' {
-												return nil, errors.New(errInvalidJSONSyntax)
-											}
-										}
-									}
-								}
-							} else {
-								if err := s.skipValue(0); err != nil {
-									return nil, err
-								}
-							}
-							dsep, err := s.peek()
-							if err != nil {
-								return nil, err
-							}
-							s.pos++
-							if dsep == '}' {
-								break
-							}
-							if dsep != ',' {
-								return nil, errors.New(errInvalidJSONSyntax)
-							}
-						}
-					}
-				}
-			default:
-				if err := s.skipValue(0); err != nil {
-					return nil, err
-				}
-			}
-			sep, err := s.peek()
-			if err != nil {
-				return nil, err
-			}
-			s.pos++
-			if sep == '}' {
-				break
-			}
-			if sep != ',' {
-				return nil, errors.New(errInvalidJSONSyntax)
-			}
-		}
 	}
 	if hasErrors {
 		return nil, errors.New("item projection query failed")
