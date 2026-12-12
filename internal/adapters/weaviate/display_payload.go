@@ -407,6 +407,32 @@ func displayBatchVersions(batch []displayRowID) ([]string, bool) {
 	return versions, len(versions) > 0
 }
 
+// A shared collection can contain the same segment in several generations.
+// Independent sets are exact only if every generation needs every segment.
+// Otherwise, unrelated copies can displace a requested row before the limit.
+func sharedDisplayFilter(org string, batch []displayRowID, segments, generations []string) filter {
+	organization := equal("organization", org)
+	if len(generations) > 1 && len(segments) > 1 {
+		byGeneration := make(map[string][]string, len(generations))
+		pairs := 0
+		for _, id := range batch {
+			group := byGeneration[id.generationID]
+			if id.id != "" && !slices.Contains(group, id.id) {
+				byGeneration[id.generationID] = append(group, id.id)
+				pairs++
+			}
+		}
+		if pairs != len(generations)*len(segments) {
+			clauses := make([]filter, len(generations))
+			for i, generation := range generations {
+				clauses[i] = and(equal("generationId", generation), containsAny("segmentId", byGeneration[generation]))
+			}
+			return and(organization, or(clauses...))
+		}
+	}
+	return and(containsAny("segmentId", segments), organization, containsAny("generationId", generations))
+}
+
 func (s *Store) readDisplayBatch(ctx context.Context, collection, org string, batch []displayRowID, fields []string) []itemRow {
 	if ctx.Err() != nil {
 		return nil
@@ -438,9 +464,11 @@ func (s *Store) readDisplayBatch(ctx context.Context, collection, org string, ba
 	// much smaller posting list. Legacy vector objects can share a segmentId,
 	// so read the kind and apply the same clause in Go. Widening the read
 	// when those duplicates crowd the window keeps the old row selection.
-	where := containsAny("segmentId", segments)
+	var where filter
 	if tenantFrom(ctx) == "" {
-		where = and(where, equal("organization", org), containsAny("generationId", generations))
+		where = sharedDisplayFilter(org, batch, segments, generations)
+	} else {
+		where = containsAny("segmentId", segments)
 	}
 	if shardFanoutFrom(ctx) != nil {
 		// The passages belong to these Versions: pinning them sends the read
