@@ -125,7 +125,7 @@ test("sur Tous, la galerie dit sans alerte quels corpus n’ont pas d’images",
   expect(await csp(page)).toEqual([]);
 });
 
-test("la galerie signale une page sans image et laisse afficher la suite", async ({ page }) => {
+test("la galerie conserve une page sans image et reprend au même curseur après un échec", async ({ page }) => {
   const browse = (cursor?: string) => page.waitForResponse((response) => {
     const url = new URL(response.url());
     return url.pathname === "/demo/explore" &&
@@ -137,10 +137,15 @@ test("la galerie signale une page sans image et laisse afficher la suite", async
   const original = await (await initial).json();
   const [photo] = original.items;
   const caption = { ...photo, record_id: "rec_caption", media: undefined };
+  const cursors: string[] = [];
   await page.route("**/demo/explore?**", (route) => {
     const params = new URL(route.request().url()).searchParams;
     if (params.get("modality") !== "image") return route.fallback();
     const cursor = params.get("cursor");
+    if (cursor) {
+      cursors.push(cursor);
+      if (cursors.length === 1) return route.fulfill({ status: 503, json: { message: "Indisponible." } });
+    }
     return route.fulfill({
       json: cursor === "with-image"
         ? { items: [photo] }
@@ -152,9 +157,12 @@ test("la galerie signale une page sans image et laisse afficher la suite", async
   await continued;
   const emptyPage = page.getByRole("heading", { name: "Aucune image sur cette page." });
   await expect(emptyPage).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText("La suite ne s’affiche pas.");
+  await page.getByRole("button", { name: "Réessayer" }).click();
   await page.getByRole("button", { name: "Afficher plus d’images" }).click();
   await expect(cards(page).getByRole("button", { name: `Ouvrir l’image : ${photo.title}` })).toBeVisible();
   await expect(emptyPage).toHaveCount(0);
+  expect(cursors).toEqual(["another-caption", "another-caption", "with-image"]);
 });
 
 test("the Lightbox reuses hover details, paints the thumbnail first and preloads a neighbor", async ({ page }) => {

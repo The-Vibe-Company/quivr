@@ -40,6 +40,7 @@ import { PhotoGrid as ImageGrid, PhotoSkeleton } from "../images/PhotoGrid";
 import { IMAGE_ACCEPT, useVisualQuery, type VisualQuery } from "../images/useVisualQuery";
 import { FacetColumn, FIRST } from "./Facets";
 import { Preview } from "./Preview";
+import { ResultPage } from "./ResultPage";
 import { useExplorerResults } from "./useExplorerResults";
 import { useFacetCounts, useNow } from "./useFacetCounts";
 import { byDate, dateOf } from "./wireDays";
@@ -261,10 +262,11 @@ export function ExplorerView({
     () => predicatesOf(state.selection, types, state.range),
     [state.selection, state.range, types],
   );
-  // Images, or any search by image, show as a gallery.
-  const gallery = modality === "image" || !!visual;
-  // Recordings show as cards that open the player; a search by image leaves them.
-  const audioMode = modality === "audio" && !visual;
+  // "Tout" keeps the document list below its image strip. An image query
+  // temporarily replaces any list with the gallery of similar images.
+  const pageMode = visual ? "similar" : modality === "all" ? "text" : modality;
+  const gallery = pageMode === "image" || pageMode === "similar";
+  const audioMode = pageMode === "audio";
   const progressive = Boolean(
     state.q && profileModes && selectedMode === "deep" && !visual && (modality === "text" || modality === "all"),
   );
@@ -338,11 +340,7 @@ export function ExplorerView({
 
   const blobId = visual?.blobId ?? null;
   const waitingForProfile = !!(state.q && state.profile && !profiles);
-  const {
-    listKey, pageCurrent, page, lead, parallel, currentStrip,
-    status, refining, error, retryList, more, nextCursor, loadMore,
-    found, foundError, foundStatus,
-  } = useExplorerResults({
+  const results = useExplorerResults({
     reading, predicates, q: state.q, modality, profile,
     enabled: listActive && typed && !waitingForProfile,
     progressive, stripProfile: profileModes?.targets.fast, textOnly, blobId, onUnauthorized,
@@ -364,6 +362,10 @@ export function ExplorerView({
       setState((s) => s.selected === selected ? { ...s, selected: null } : s);
     },
   });
+  const {
+    listKey, pageCurrent, page, lead, parallel, currentStrip,
+    status, refining, retryList, more, nextCursor, loadMore, found, foundStatus,
+  } = results;
   useEffect(() => {
     if (record || status !== "loading") onReady();
   }, [record, status, onReady]);
@@ -514,11 +516,10 @@ export function ExplorerView({
   const timeline = timelineCount?.fields?.[0];
   // Browsing, or a search sorted by date, groups rows by day; a search otherwise keeps its rank.
   const byDay = !state.q || state.sort !== "relevance";
-  const workspacePage = page;
-  const workspaceItems = workspacePage?.items;
+  const pageItems = page?.items;
   const items = useMemo(
-    () => (byDay ? byDate(workspaceItems || EMPTY_ITEMS) : workspaceItems || EMPTY_ITEMS),
-    [workspaceItems, byDay],
+    () => (byDay ? byDate(pageItems || EMPTY_ITEMS) : pageItems || EMPTY_ITEMS),
+    [pageItems, byDay],
   );
   useLayoutEffect(() => {
     const anchor = scrollAnchor.current;
@@ -557,7 +558,7 @@ export function ExplorerView({
     : parallel && timingMs !== undefined
       ? [
           "Durée des recherches en parallèle",
-          ...([["Textes", workspacePage], ["Images", currentStrip?.page]] as const).flatMap(([label, result]) => {
+          ...([["Textes", page], ["Images", currentStrip?.page]] as const).flatMap(([label, result]) => {
             const detail = formatTimingDetail(result?.timing);
             return detail ? [`${label} : ${detail}`] : [];
           }),
@@ -571,8 +572,8 @@ export function ExplorerView({
       ? `${countLabel(found!.total)} ${noun(found!.total, "image")} ${noun(found!.total, "similaire")}`
       : ""
     : state.q
-      ? status === "ready" && workspacePage
-        ? workspacePage.bounded
+      ? status === "ready" && page
+        ? page.bounded
           ? `${countLabel(shown)} ${noun(shown, "premier")} ${noun(shown, "résultat")}`
           : `${countLabel(shown)} ${noun(shown, "résultat")}`
         : ""
@@ -644,34 +645,7 @@ export function ExplorerView({
     </div>
   );
 
-  const moreButton = (
-    pageCurrent && nextCursor && !visual ? (
-      <div className="explorer-more" ref={sentinel}>
-        {more === "error" ? (
-          <>
-            <p className="error-text" role="alert">
-              La suite ne s’affiche pas.
-            </p>
-            <button type="button" className="button" onClick={loadMore}>
-              Réessayer
-            </button>
-          </>
-        ) : (
-          <button type="button" className="link-button" disabled={more === "loading"} onClick={loadMore}>
-            {more === "loading"
-              ? "Chargement…"
-              : gallery
-                ? "Afficher plus d’images"
-                : audioMode
-                  ? "Afficher plus d’enregistrements"
-                  : "Afficher plus de documents"}
-          </button>
-        )}
-      </div>
-    ) : null
-  );
-
-  const empty = (
+  const empty = shown === 0 && (
     <EmptyState
       className="empty-state"
       icon={
@@ -752,42 +726,16 @@ export function ExplorerView({
     </EmptyState>
   );
 
-  // The gallery: the search by image's results, or the documents with an image.
-  const galleryStatus = visual ? (blobId ? foundStatus : "loading") : status;
-  const galleryBody =
-    galleryStatus === "error" ? (
-      <Notice
-        title="Les images ne s’affichent pas."
-        onRetry={retryList}
-        actions={
-          visual ? (
-            <button type="button" className="button" onClick={image.clear}>
-              Revenir à la galerie
-            </button>
-          ) : undefined
-        }
-      >
-        {visual ? foundError : error}
-      </Notice>
-    ) : photos.length === 0 && (galleryStatus === "loading" || (!visual && !pageCurrent)) ? (
-      <PhotoSkeleton />
-    ) : photos.length === 0 ? (
-      !visual && nextCursor ? (
-        <EmptyState
-          icon={<ImageIcon size={26} aria-hidden="true" />}
-          title="Aucune image sur cette page."
-          actions={moreButton}
-        >
-          Les pages suivantes peuvent contenir des images.
-        </EmptyState>
-      ) : empty
-    ) : (
-      <div data-pending={galleryStatus === "loading" || undefined} className="explorer-rows">
-        {!visual && page?.low_confidence && photos.length > 0 && (
-          <Notice tone="info" title="Aucune correspondance exacte">
-            Voici les images les plus proches.
-          </Notice>
-        )}
+  const resultPage = (
+    <ResultPage
+      mode={pageMode}
+      results={results}
+      shown={shown}
+      sentinel={sentinel}
+      clearImage={clearVisual}
+      empty={empty}
+    >
+      {gallery ? (
         <PhotoGrid
           items={photos}
           label={visual ? "Images similaires" : state.q ? "Images trouvées" : "Galerie d’images"}
@@ -796,27 +744,7 @@ export function ExplorerView({
           onSimilar={image.similar}
           onUnauthorized={onUnauthorized}
         />
-        {moreButton ||
-          (photos.length > 0 && !visual && (
-            <p className="explorer-end">
-              Fin de la galerie · {countLabel(photos.length)} image{photos.length > 1 ? "s" : ""}
-            </p>
-          ))}
-      </div>
-    );
-
-  // The recordings: cards that open the player at the passage found.
-  const audioBody =
-    status === "error" ? (
-      <Notice title="Les enregistrements ne s’affichent pas." onRetry={retryList}>
-        {error}
-      </Notice>
-    ) : items.length === 0 && (status === "loading" || !pageCurrent) ? (
-      <WireSkeleton />
-    ) : items.length === 0 && !nextCursor ? (
-      empty
-    ) : (
-      <div data-pending={status === "loading" || undefined} className="explorer-rows">
+      ) : audioMode ? (
         <Suspense fallback={<WireSkeleton />}>
           <AudioResults
             items={items}
@@ -827,14 +755,33 @@ export function ExplorerView({
             onOpen={openRecord}
           />
         </Suspense>
-        {moreButton ||
-          (items.length > 0 && (
-            <p className="explorer-end">
-              Fin de la liste · {countLabel(items.length)} enregistrement{items.length > 1 ? "s" : ""}
-            </p>
-          ))}
-      </div>
-    );
+      ) : (
+        <WireList
+          items={items}
+          byDay={byDay}
+          selected={previewed}
+          corpusOf={corpusOf}
+          onSelect={select}
+          onOpen={openRecord}
+        />
+      )}
+    </ResultPage>
+  );
+
+  const sort = state.q && !visual && (
+    <label className="explorer-sort">
+      <span className="visually-hidden">Trier</span>
+      <select
+        value={state.sort}
+        onChange={(event) =>
+          setState((s) => ({ ...s, sort: event.target.value === "recent" ? "recent" : "relevance" }))
+        }
+      >
+        <option value="relevance">Pertinence</option>
+        <option value="recent">Plus récentes</option>
+      </select>
+    </label>
+  );
 
   const documentPage = record && (
     <main className="board explorer-board" data-record>
@@ -1030,20 +977,7 @@ export function ExplorerView({
               </button>
             )}
           </div>
-          {(gallery || audioMode) && !visual && state.q && (
-            <label className="explorer-sort">
-              <span className="visually-hidden">Trier</span>
-              <select
-                value={state.sort}
-                onChange={(event) =>
-                  setState((s) => ({ ...s, sort: event.target.value === "recent" ? "recent" : "relevance" }))
-                }
-              >
-                <option value="relevance">Pertinence</option>
-                <option value="recent">Plus récentes</option>
-              </select>
-            </label>
-          )}
+          {(gallery || audioMode) && sort}
           {!gallery && !audioMode && !narrow && (
             <button
               type="button"
@@ -1082,11 +1016,11 @@ export function ExplorerView({
         )}
         {gallery ? (
           <section className="explorer-gallery" aria-label="Images trouvées" ref={listBox}>
-            {galleryBody}
+            {resultPage}
           </section>
         ) : audioMode ? (
           <section className="explorer-audio" aria-label="Enregistrements trouvés" ref={listBox}>
-            {audioBody}
+            {resultPage}
           </section>
         ) : (
           <div className="explorer-columns" data-facets={narrow || facetsOpen ? undefined : "closed"}>
@@ -1099,53 +1033,12 @@ export function ExplorerView({
               facetsOpen && facetColumn
             )}
             <section className="explorer-list" aria-label="Documents trouvés" ref={listBox}>
-              {state.q && (
-                <label className="explorer-sort">
-                  <span className="visually-hidden">Trier</span>
-                  <select
-                    value={state.sort}
-                    onChange={(event) =>
-                      setState((s) => ({ ...s, sort: event.target.value === "recent" ? "recent" : "relevance" }))
-                    }
-                  >
-                    <option value="relevance">Pertinence</option>
-                    <option value="recent">Plus récentes</option>
-                  </select>
-                </label>
-              )}
-              {!state.q && <span className="explorer-sort explorer-sort-fixed">Plus récentes</span>}
+              {sort || <span className="explorer-sort explorer-sort-fixed">Plus récentes</span>}
               <div className="explorer-scroll" ref={scroller}>
-                {state.q && status === "ready" && workspacePage?.retrieval_profile?.degraded?.some((d) => d.reason === "vectors_unavailable") && (
+                {state.q && status === "ready" && page?.retrieval_profile?.degraded?.some((d) => d.reason === "vectors_unavailable") && (
                   <Notice tone="info" title="Recherche par sens indisponible pendant la reconstruction, résultats par mots-clés pour les corpus concernés" />
                 )}
-                {items.length === 0 && status !== "error" && (status === "loading" || !pageCurrent) ? (
-                  <WireSkeleton />
-                ) : status === "error" ? (
-                  <Notice title="Les documents ne s’affichent pas." onRetry={retryList}>
-                    {error}
-                  </Notice>
-                ) : workspacePage && items.length === 0 && !nextCursor ? (
-                  empty
-                ) : (
-                  workspacePage && (
-                    <div data-pending={status === "loading" || undefined} className="explorer-rows">
-                      <WireList
-                        items={items}
-                        byDay={byDay}
-                        selected={previewed}
-                        corpusOf={corpusOf}
-                        onSelect={select}
-                        onOpen={openRecord}
-                      />
-                      {moreButton ||
-                        (items.length > 0 && (
-                          <p className="explorer-end">
-                            Fin de la liste · {countLabel(items.length)} document{items.length > 1 ? "s" : ""}
-                          </p>
-                        ))}
-                    </div>
-                  )
-                )}
+                {resultPage}
               </div>
             </section>
             {!narrow && (
