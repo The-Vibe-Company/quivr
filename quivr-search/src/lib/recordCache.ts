@@ -203,19 +203,27 @@ function abortReads<T>(pending: Map<string, SharedRead<T>>, matches?: (key: stri
   }
 }
 
-// Absence from the refined page can mean a withdrawal. Require a fresh read
-// for those Records, without evicting previews that have merely moved.
-export function dropMissingPreviews(previous: ExplorePage, next: ExplorePage) {
-  const missing = new Set(previous.items.map((row) => row.record_id));
-  for (const row of next.items) missing.delete(row.record_id);
-  if (!missing.size) return;
-  const record = (id: string) => missing.has(id);
-  const version = (key: string) => missing.has(JSON.parse(key)[0]);
-  const affected = (page?: ExplorePage) => !!page?.items.some((row) => record(row.record_id));
-  records.dropWhere(record);
-  versions.dropWhere(version);
+// A refined result may have moved, changed Version or disappeared entirely.
+// Only absence can mean a withdrawal and requires rechecking history too.
+export function reconcileRecordCache(previous: ExplorePage, next: ExplorePage) {
+  const missing = new Map(previous.items.map((row) => [row.record_id, row.version_id]));
+  const corrected = new Map<string, string>();
+  for (const { record_id, version_id } of next.items) {
+    if (missing.has(record_id) && missing.get(record_id) !== version_id) corrected.set(record_id, version_id);
+    missing.delete(record_id);
+  }
+  if (!missing.size && !corrected.size) return;
+  const stale = (id: string, version?: string) =>
+    missing.has(id) || (corrected.has(id) && corrected.get(id) !== version);
+  const affected = (page?: ExplorePage) => !!page?.items.some((row) => stale(row.record_id, row.version_id));
+  records.dropWhere((id, detail) => stale(id, detail.version?.version_id));
   recentExplore.dropWhere((_, { page, parallel }) => affected(page) || affected(parallel?.page));
-  abortReads(pendingRecords, record);
+  // Pending detail reads are shared by Record id alone. A new preview must
+  // not join a read started before its correction.
+  abortReads(pendingRecords, stale);
+  if (!missing.size) return;
+  const version = (key: string) => missing.has(JSON.parse(key)[0]);
+  versions.dropWhere(version);
   abortReads(pendingVersions, version);
 }
 

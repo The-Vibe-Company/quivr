@@ -51,29 +51,48 @@ test("recent Explorer pages are bounded, expire, and can be cleared", (t) => {
   assert.equal(recentExplore.get("11"), undefined);
 });
 
-test("a refined page drops only departing previews, pending reads and pages that include them", async (t) => {
+test("a refined page drops withdrawn or superseded previews without losing readable history", async (t) => {
   t.after(clearExplorerCache);
-  const page = (...ids) => ({ items: ids.map((record_id) => ({ record_id })) });
-  const fast = page("kept", "removed", "pending");
+  const page = (...ids) => ({ items: ids.map((record_id) => ({ record_id, version_id: "v1" })) });
+  const fast = page("kept", "removed", "pending", "corrected");
   const deep = page("added", "kept");
+  deep.items.push({ record_id: "corrected", version_id: "v2" });
+  const started = Promise.withResolvers();
   const release = Promise.withResolvers();
+  let correctedReads = 0;
   t.mock.method(globalThis, "fetch", async (url) => {
     if (url.startsWith("/demo/explore/stream")) {
       return new Response(`event: fast\ndata: ${JSON.stringify(fast)}\n\nevent: deep\ndata: ${JSON.stringify(deep)}\n\n`, {
         headers: { "Content-Type": "text/event-stream" },
       });
     }
+    if (url.endsWith("/corrected")) {
+      if (++correctedReads > 1) return Response.json({ version: { version_id: "v2" } });
+      started.resolve();
+      await release.promise;
+    }
     if (url.endsWith("/pending") || url.endsWith("/old")) await release.promise;
     return Response.json({ record: { record_id: url.split("/").at(-1) }, version: { version_id: "v1" } });
   });
   await loadRecord("removed", "v1");
   const kept = await loadRecord("kept", "v1");
-  const pending = [loadRecord("pending"), loadVersion("removed", "old")];
+  rememberVersion("corrected", { version_id: "v0" });
+  const pending = [loadRecord("pending"), loadVersion("removed", "old"), loadRecord("corrected", "v1")];
+  await started.promise;
   recentExplore.set("other", { page: page("kept"), lead: {} });
   recentExplore.set("related", { page: fast, lead: {} });
+  recentExplore.set("stale", { page: page("corrected"), lead: {} });
+  recentExplore.set("current", { page: deep, lead: {} });
   await streamExplore(["c1"], [], { q: "document" });
+  const current = loadRecord("corrected", "v2");
   release.resolve();
-  for (const read of pending) await assert.rejects(read, { name: "AbortError" });
+  const settled = await Promise.allSettled(pending);
+  assert.equal((await current).version.version_id, "v2");
+  for (const result of settled) assert.equal(result.reason?.name, "AbortError");
+  assert.equal(peekRecord("corrected").version.version_id, "v2");
+  assert.equal(peekVersion("corrected", "v0").version_id, "v0");
+  assert.equal(recentExplore.get("stale"), undefined);
+  assert.ok(recentExplore.get("current"));
   assert.equal(peekRecord("removed"), undefined);
   assert.equal(peekVersion("removed", "v1"), undefined);
   assert.equal(recentExplore.get("related"), undefined);
