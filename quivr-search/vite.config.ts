@@ -1,9 +1,41 @@
+import { readFile, readdir, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defineConfig } from "vite";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
+// The bundle's brotli and gzip forms, written once by the build next to each
+// file server.mjs serves (index.html and assets/), so no server start spends
+// seconds of CPU compressing the same bytes again.
+const brotli = promisify(zlib.brotliCompress);
+const gzip = promisify(zlib.gzip);
+function precompress(): Plugin {
+  let outDir = "";
+  return {
+    name: "quivr-precompress",
+    apply: "build",
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir);
+    },
+    async closeBundle() {
+      const assets = await readdir(join(outDir, "assets"));
+      const files = [join(outDir, "index.html"), ...assets.map((name) => join(outDir, "assets", name))];
+      await Promise.all(
+        // Images and fonts are compressed already; server.mjs sends them as they are.
+        files.filter((file) => !/\.(png|woff2|br|gz)$/.test(file)).map(async (file) => {
+          const raw = await readFile(file);
+          await writeFile(file + ".br", await brotli(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }));
+          await writeFile(file + ".gz", await gzip(raw, { level: 9 }));
+        }),
+      );
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), precompress()],
   resolve: {
     // Streamdown imports rehype-raw for raw HTML, which the agent never
     // renders (src/components/agent/MarkdownMessage.tsx), and tailwind-merge
