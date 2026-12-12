@@ -525,3 +525,47 @@ func TestResolveCoverageBatchMovedGenerationPanicAndMissingKey(t *testing.T) {
 		t.Fatal("missing corpus in batch result unexpectedly succeeded")
 	}
 }
+
+// The routed generation and registry are read separately. A promotion
+// between those reads must never send a query into an evaluation space.
+func TestResolveCoverageRejectsPromotionDuringLookup(t *testing.T) {
+	before := content.Generation{ID: "original", SpaceID: "text", SpacesProjected: true, Spaces: []content.GenerationSpace{
+		{ID: "text", Role: content.SpaceServed, OwnerPluginID: "example.text"},
+		{ID: "image", Role: content.SpaceEvaluation, OwnerPluginID: "example.image"},
+	}}
+	other := content.Generation{ID: "stable", SpaceID: "text"}
+	for _, tc := range []struct {
+		name    string
+		current content.Generation
+		spaces  []content.SpaceCoverage
+	}{
+		{"primary space", content.Generation{ID: "rebuilt", SpaceID: "large"}, []content.SpaceCoverage{{ID: "large", GenerationRole: content.SpaceServed}}},
+		{"second owner", content.Generation{ID: "original", SpaceID: "text", SpacesProjected: true, Spaces: []content.GenerationSpace{
+			{ID: "text", Role: content.SpaceServed, OwnerPluginID: "example.text"}, {ID: "image", Role: content.SpaceServed, OwnerPluginID: "example.image"},
+		}}, []content.SpaceCoverage{{ID: "text", GenerationRole: content.SpaceServed}, {ID: "image", GenerationRole: content.SpaceServed}}},
+	} {
+		reg := &batchCountingRegistry{
+			gens:   map[string]content.Generation{"c1": other, "c2": tc.current},
+			spaces: map[string][]content.SpaceCoverage{"c1": {{ID: "text", GenerationRole: content.SpaceServed}}, "c2": tc.spaces},
+		}
+		for _, batch := range []bool{false, true} {
+			for _, cached := range []bool{false, true} {
+				routes := []Route{{CorpusID: "c2", Generation: before}}
+				if batch {
+					routes = append(routes, Route{CorpusID: "c1", Generation: other})
+				}
+				svc := Service{Registry: reg}
+				if cached {
+					svc.Coverage = &CoverageCache{TTL: time.Minute}
+				}
+				if _, err := svc.resolveCoverage(t.Context(), "org", routes); !errors.Is(err, ErrRouteChanged) {
+					t.Errorf("%s batch=%t cached=%t: got %v, want a route change before ranking", tc.name, batch, cached, err)
+				}
+				routes[0].Generation = tc.current
+				if _, err := svc.resolveCoverage(t.Context(), "org", routes); err != nil {
+					t.Fatalf("%s batch=%t cached=%t: current route failed: %v", tc.name, batch, cached, err)
+				}
+			}
+		}
+	}
+}
