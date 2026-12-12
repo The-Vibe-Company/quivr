@@ -50,7 +50,7 @@ func makeFirstRevision(org string, c content.Command, canonical []byte, requestD
 // AcceptFirstRevisions tries one transaction for independent first revisions.
 // On a clean miss the speculative transaction is rolled back. Entries that
 // passed the first incomplete step can be retried in smaller batches.
-func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []content.Command, maxLockWait time.Duration) (content.FirstRevisionBatch, error) {
+func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []content.Command, entryWait time.Duration) (content.FirstRevisionBatch, error) {
 	if len(commands) < 2 || len(commands) > content.MaxTrustedAcceptBatch {
 		return content.FirstRevisionBatch{}, nil
 	}
@@ -82,13 +82,17 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 		receipts = append(receipts, pendingReceipt(receiptID, recordID, c.Source, true))
 	}
 	var options pgx.TxOptions
-	if maxLockWait > 0 {
+	if entryWait > 0 {
 		// Cold pgx connections can take table locks while parsing a batch,
 		// before any queued statement runs. Set the limit in BEGIN itself.
 		// Leave stricter session settings intact and restore them on exit.
-		options.BeginQuery = fmt.Sprintf(`BEGIN; SELECT set_config('lock_timeout','%[1]dms',true)
- WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1 ms' AND interval '%[1]d ms'`,
-			max(int64(1), maxLockWait.Milliseconds()))
+		options.BeginQuery = fmt.Sprintf(`BEGIN;
+ WITH saved AS MATERIALIZED (
+  SELECT set_config('quivr.first_lock_timeout',current_setting('lock_timeout'),true) AS original
+ )
+ SELECT set_config('lock_timeout','%[1]dms',true) FROM saved
+ WHERE original::interval NOT BETWEEN interval '1 ms' AND interval '%[1]d ms'`,
+			max(int64(1), entryWait.Milliseconds()))
 	}
 	var created bool
 	var candidates []string
@@ -98,7 +102,7 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 			return err
 		}
 		defer rollbackTx(ctx, tx)
-		created, candidates, err = s.acceptFirstRevisions(ctx, tx, org, revisions)
+		created, candidates, err = s.acceptFirstRevisions(ctx, tx, org, revisions, entryWait)
 		if err != nil || !created {
 			return err
 		}
@@ -130,19 +134,55 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 // writes. The caller must roll back when any entry failed to create a receipt.
 // Only a partial write returns the IDs, avoiding a second lookup to partition
 // the group without transferring the IDs on the ordinary success path.
-func (s SubmissionStore) acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions []firstRevision) (bool, []string, error) {
+func (s SubmissionStore) acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions []firstRevision, entryWait time.Duration) (bool, []string, error) {
 	traceContext := telemetry.Encode(ctx)
 	batch := &pgx.Batch{}
 	batch.Queue(`WITH mode AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($2))
  SELECT pg_advisory_xact_lock_shared($1) FROM mode`, projectionRoutingLock, journalModeLock)
 	orgs, records, keys := make([]string, 0, len(revisions)), make([]string, 0, len(revisions)), make([]string, 0, len(revisions))
-	receiptIDs, eventIDs := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
-	corpora, kinds := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
-	resources, resourceIDs := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
 	commands := make([][]byte, len(revisions))
 	for index, entry := range revisions {
 		commands[index] = entry.canonical
 		orgs, records, keys = append(orgs, org), append(records, entry.RecordID), append(keys, entry.Key)
+	}
+	queueFirstRevisionClaims(batch, org, "ingestion", keys)
+	queueFirstRevisionClaims(batch, org, "record", records)
+	var created int
+	var candidates []string
+	batch.Queue(firstRevisionBatchSQL, org, revisions, workqueue.Class(ctx), traceContext,
+		len(revisions), commands, s.executionOmissions(), s.RetainImportAuditDetail).QueryRow(func(row pgx.Row) error {
+		return row.Scan(&created, &candidates)
+	})
+	if entryWait > 0 {
+		// A partial public reservation must roll back. Return its candidates
+		// without waiting for the journal or updating queue counters.
+		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+			return false, nil, err
+		}
+		if created != len(revisions) {
+			return false, candidates, nil
+		}
+		batch = &pgx.Batch{}
+	}
+	queueSharedLockTimeout(batch, entryWait)
+	queueJournalHead(batch, org)
+	queueEntryLockTimeout(batch, entryWait)
+	queueFirstRevisionEvents(batch, org, revisions, traceContext)
+
+	queueRecordStatements(batch, producerCanonicalSQL, orgs, records)
+	queueSharedLockTimeout(batch, entryWait)
+	queueRecordStatements(batch, queueBacklogLocksSQL, orgs, records)
+	queueEntryLockTimeout(batch, entryWait)
+	queueRecordStatements(batch, producerAggregateSQL, orgs, records)
+	err := tx.SendBatch(ctx, batch).Close()
+	return created == len(revisions), candidates, err
+}
+
+func queueFirstRevisionEvents(batch *pgx.Batch, org string, revisions []firstRevision, traceContext string) {
+	receiptIDs, eventIDs := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
+	corpora, kinds := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
+	resources, resourceIDs := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
+	for _, entry := range revisions {
 		for _, event := range []eventInput{
 			{Organization: org, CorpusID: entry.CorpusID, Kind: "receipt.pending", Resource: "receipt", ResourceID: entry.ReceiptID},
 			{Organization: org, CorpusID: entry.CorpusID, Kind: "record.accepted", Resource: "record", ResourceID: entry.RecordID, MutationID: entry.ReceiptID},
@@ -152,13 +192,6 @@ func (s SubmissionStore) acceptFirstRevisions(ctx context.Context, tx pgx.Tx, or
 			resources, resourceIDs = append(resources, event.Resource), append(resourceIDs, event.ResourceID)
 		}
 	}
-	queueFirstRevisionClaims(batch, org, "ingestion", keys)
-	queueFirstRevisionClaims(batch, org, "record", records)
-	cteIndex := batch.Len()
-	batch.Queue(firstRevisionBatchSQL, org, revisions, workqueue.Class(ctx), traceContext,
-		len(revisions), commands, s.executionOmissions(), s.RetainImportAuditDetail)
-	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
-	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
 	// Both journal guards are point lookups. Keep the event check correlated
 	// too, or a fresh database can scan the journal on every append.
 	batch.Queue(`WITH inputs AS MATERIALIZED (
@@ -173,20 +206,29 @@ func (s SubmissionStore) acceptFirstRevisions(ctx context.Context, tx pgx.Tx, or
  SELECT $1,CASE WHEN p.parallel THEN nextval('change_event_positions') ELSE p.base+e.ordinal END,
  e.id,e.corpus_id,e.kind,e.resource,e.resource_id,NULL::text,$8,p.xid
  FROM inputs e CROSS JOIN positions p ORDER BY e.ordinal`, org, receiptIDs, eventIDs, corpora, kinds, resources, resourceIDs, traceContext)
-	queueRecordObservations(batch, orgs, records)
-	results := tx.SendBatch(ctx, batch)
-	defer results.Close()
-	for range cteIndex {
-		if _, err := results.Exec(); err != nil {
-			return false, nil, err
-		}
+}
+
+// All members acquire the same journal head and queue stripes. Giving up
+// our place here queues every fallback separately behind the same writers.
+// Restore the shorter entry limit before each individual write.
+func queueSharedLockTimeout(batch *pgx.Batch, entryWait time.Duration) {
+	if entryWait <= 0 {
+		return
 	}
-	var created int
-	var candidates []string
-	if err := results.QueryRow().Scan(&created, &candidates); err != nil {
-		return false, nil, err
+	batch.Queue(`SELECT set_config('lock_timeout',
+ CASE WHEN original::interval BETWEEN interval '1 ms' AND interval '2 seconds'
+      THEN original ELSE '2s' END,true)
+ FROM (SELECT current_setting('quivr.first_lock_timeout') AS original) saved
+ WHERE NOT ` + parallelJournalSQL)
+}
+
+func queueEntryLockTimeout(batch *pgx.Batch, entryWait time.Duration) {
+	if entryWait <= 0 {
+		return
 	}
-	return created == len(revisions), candidates, results.Close()
+	batch.Queue(`SELECT set_config('lock_timeout',$1,true)
+ WHERE current_setting('lock_timeout')::interval > $1::text::interval`,
+		fmt.Sprintf("%dms", max(int64(1), entryWait.Milliseconds())))
 }
 
 func queueFirstRevisionClaims(batch *pgx.Batch, org, family string, keys []string) {

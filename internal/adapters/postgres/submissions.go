@@ -105,7 +105,7 @@ func (s SubmissionStore) acceptAttempt(ctx context.Context, scope corpus.Scope, 
 				return content.Receipt{}, err
 			}
 			entry := makeFirstRevision(scope.Organization, c, canonical, requestDigest, recordID, receiptID, slot, digest)
-			created, _, err := s.acceptFirstRevisions(ctx, tx, scope.Organization, []firstRevision{entry})
+			created, _, err := s.acceptFirstRevisions(ctx, tx, scope.Organization, []firstRevision{entry}, 0)
 			if err != nil {
 				rollbackTx(ctx, tx)
 				return content.Receipt{}, err

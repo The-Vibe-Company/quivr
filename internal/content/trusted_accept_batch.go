@@ -26,8 +26,9 @@ type FirstRevisionBatch struct {
 }
 
 type firstRevisionStore interface {
-	// A nonzero wait limits lock contention in speculative transactions.
-	AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []Command, maxLockWait time.Duration) (FirstRevisionBatch, error)
+	// A nonzero wait limits contention on each entry. The context also
+	// bounds publication locks shared by every entry in the batch.
+	AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []Command, entryWait time.Duration) (FirstRevisionBatch, error)
 }
 
 // TrustedAcceptBatch accepts independent connector items after their normal
