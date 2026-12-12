@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -327,7 +328,7 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 				commands[i] = content.Command{
 					Key:      fmt.Sprintf("request-%d", i),
 					Source:   content.Source{CorpusID: c.ID, Namespace: "archive", RecordKey: fmt.Sprintf("record-%d", i)},
-					Revision: "first", Position: "10", Content: content.Text{Kind: "text", Text: "Archive text"},
+					Revision: "first", Position: "10", Content: content.Text{Kind: "text", Text: fmt.Sprintf("Archive <été> & entry %d", i)},
 				}
 			}
 			bad := commands[0]
@@ -341,25 +342,39 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 			if len(accepted) != fresh+1 || !errors.Is(accepted[fresh].Err, content.ErrInvalid) {
 				t.Fatalf("invalid command must be refused independently: %+v", accepted)
 			}
-			for i, result := range accepted[:fresh] {
-				r := result.Receipt
-				if result.Err != nil || !r.NewRevision || r.State != "pending" || r.Source != commands[i].Source {
-					t.Fatalf("command %d acceptance: %+v", i, result)
+			assertDurable := func(cmd content.Command, r content.Receipt) {
+				t.Helper()
+				// The receipt and worker input must follow the same command,
+				// even though reservations and receipts sort by different keys.
+				canonical, err := json.Marshal(cmd)
+				if err != nil {
+					t.Fatal(err)
 				}
 				var durable bool
-				err := pool.QueryRow(ctx, `SELECT EXISTS(
+				err = pool.QueryRow(ctx, `SELECT EXISTS(
  SELECT FROM ingestion_receipts rc JOIN accepted_revisions a
  ON (a.organization,a.record_id,a.slot)=(rc.organization,rc.record_id,rc.slot)
  JOIN bulk_ingestion_outbox o ON (o.organization,o.receipt_id)=(rc.organization,rc.id)
  JOIN change_events p ON (p.organization,p.resource_id,p.event_type)=(rc.organization,rc.id,'receipt.pending')
  JOIN change_events e ON (e.organization,e.resource_id,e.event_type)=(rc.organization,rc.record_id,'record.accepted')
  WHERE rc.organization=$1 AND rc.id=$2 AND rc.record_id=$3 AND rc.request_key=$4
- AND a.source_position='10' AND p.sequence<e.sequence
+ AND a.source_position=$7 AND p.sequence<e.sequence
+ AND rc.request_digest=sha256($6::bytea)
+ AND CASE WHEN $5 THEN rc.canonical_request=$6 AND rc.command=convert_from($6,'UTF8')::jsonb AND a.command=rc.command
+ ELSE rc.canonical_request=''::bytea AND rc.command='{}'::jsonb
+ AND a.command=jsonb_build_object('source',convert_from($6,'UTF8')::jsonb->'source','content',convert_from($6,'UTF8')::jsonb->'content') END
  AND (p.writer_xid IS NOT NULL)=$5 AND p.writer_xid IS NOT DISTINCT FROM e.writer_xid)`,
-					org, r.ID, r.RecordID, commands[i].Key, parallel).Scan(&durable)
+					org, r.ID, r.RecordID, cmd.Key, parallel, canonical, cmd.Position).Scan(&durable)
 				if err != nil || !durable {
 					t.Fatalf("receipt %s missing durable facts: %t %v", r.ID, durable, err)
 				}
+			}
+			for i, result := range accepted[:fresh] {
+				r := result.Receipt
+				if result.Err != nil || !r.NewRevision || r.State != "pending" || r.Source != commands[i].Source {
+					t.Fatalf("command %d acceptance: %+v", i, result)
+				}
+				assertDurable(commands[i], r)
 			}
 			assertCatalog := func(want int) {
 				t.Helper()
@@ -404,6 +419,7 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 				if r := mixed[i]; r.Err != nil || !r.Receipt.NewRevision || r.Receipt.Source != window[i].Source || r.Receipt.ID == "" {
 					t.Fatalf("mixed command %d: %+v", i, r)
 				}
+				assertDurable(window[i], mixed[i].Receipt)
 			}
 			var desired string
 			var receipts, events int

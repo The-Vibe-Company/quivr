@@ -17,34 +17,32 @@ import (
 
 // firstRevision carries the same canonical values for single and batched writes.
 type firstRevision struct {
-	RecordID    string          `json:"record_id"`
-	ReceiptID   string          `json:"receipt_id"`
-	CorpusID    string          `json:"corpus_id"`
-	Namespace   string          `json:"namespace"`
-	RecordKey   string          `json:"record_key"`
-	Position    string          `json:"position"`
-	VersionID   string          `json:"version_id"`
-	Slot        string          `json:"slot"`
-	Digest      string          `json:"digest"`
-	Request     []byte          `json:"request"`
-	Title       string          `json:"title"`
-	MediaType   string          `json:"media_type"`
-	Key         string          `json:"request_key"`
-	Receipt     json.RawMessage `json:"receipt"`
-	RequestHash []byte          `json:"request_hash"`
-	Execution   json.RawMessage `json:"execution"`
-	ConnectorID string          `json:"connector_id"`
-	ACL         []string        `json:"acl"`
+	RecordID    string   `json:"record_id"`
+	ReceiptID   string   `json:"receipt_id"`
+	CorpusID    string   `json:"corpus_id"`
+	Namespace   string   `json:"namespace"`
+	RecordKey   string   `json:"record_key"`
+	Position    string   `json:"position"`
+	VersionID   string   `json:"version_id"`
+	Slot        string   `json:"slot"`
+	Digest      string   `json:"digest"`
+	Title       string   `json:"title"`
+	MediaType   string   `json:"media_type"`
+	Key         string   `json:"request_key"`
+	RequestHash []byte   `json:"request_hash"`
+	ConnectorID string   `json:"connector_id"`
+	ACL         []string `json:"acl"`
+
+	canonical []byte // Passed separately in binary format.
 }
 
-func makeFirstRevision(org string, c content.Command, canonical []byte, requestDigest [32]byte, recordID, receiptID, slot, digest string, retainDetail bool) firstRevision {
-	requestCopy, receiptCommand, execution := importRequestStorage(canonical, retainDetail)
+func makeFirstRevision(org string, c content.Command, canonical []byte, requestDigest [32]byte, recordID, receiptID, slot, digest string) firstRevision {
 	return firstRevision{
 		RecordID: recordID, ReceiptID: receiptID, CorpusID: c.Source.CorpusID,
 		Namespace: c.Source.Namespace, RecordKey: c.Source.RecordKey, Position: c.Position,
 		VersionID: content.StableID("version", org, recordID, slot), Slot: slot, Digest: digest,
-		Request: requestCopy, Title: content.Title(c), MediaType: c.SourceMediaType, Key: c.Key,
-		Receipt: receiptCommand, RequestHash: requestDigest[:], Execution: execution,
+		canonical: canonical, Title: content.Title(c), MediaType: c.SourceMediaType, Key: c.Key,
+		RequestHash: requestDigest[:],
 		ConnectorID: c.ConnectorInstanceID, ACL: c.ACL,
 	}
 }
@@ -80,7 +78,7 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 		if c.Revision != "" {
 			slot = "revision:" + c.Revision
 		}
-		revisions = append(revisions, makeFirstRevision(org, c, canonical, sha256.Sum256(canonical), recordID, receiptID, slot, digest, s.RetainImportAuditDetail))
+		revisions = append(revisions, makeFirstRevision(org, c, canonical, sha256.Sum256(canonical), recordID, receiptID, slot, digest))
 		receipts = append(receipts, pendingReceipt(receiptID, recordID, c.Source, true))
 	}
 	var options pgx.TxOptions
@@ -100,7 +98,7 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 			return err
 		}
 		defer rollbackTx(ctx, tx)
-		created, inserted, err = acceptFirstRevisions(ctx, tx, org, revisions)
+		created, inserted, err = s.acceptFirstRevisions(ctx, tx, org, revisions)
 		if err != nil || !created {
 			return err
 		}
@@ -132,7 +130,7 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 // writes. The caller must roll back when any entry failed to create a receipt.
 // Only a partial write returns the IDs, avoiding a second lookup to partition
 // the group without transferring the IDs on the ordinary success path.
-func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions []firstRevision) (bool, []string, error) {
+func (s SubmissionStore) acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions []firstRevision) (bool, []string, error) {
 	traceContext := telemetry.Encode(ctx)
 	batch := &pgx.Batch{}
 	batch.Queue(`WITH mode AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($2))
@@ -141,7 +139,9 @@ func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions 
 	receiptIDs, eventIDs := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
 	corpora, kinds := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
 	resources, resourceIDs := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
-	for _, entry := range revisions {
+	commands := make([][]byte, len(revisions))
+	for index, entry := range revisions {
+		commands[index] = entry.canonical
 		orgs, records, keys = append(orgs, org), append(records, entry.RecordID), append(keys, entry.Key)
 		for _, event := range []eventInput{
 			{Organization: org, CorpusID: entry.CorpusID, Kind: "receipt.pending", Resource: "receipt", ResourceID: entry.ReceiptID},
@@ -155,13 +155,14 @@ func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions 
 	queueFirstRevisionClaims(batch, org, "ingestion", keys)
 	queueFirstRevisionClaims(batch, org, "record", records)
 	cteIndex := batch.Len()
-	// pgx marshals the typed input as JSONB. Binary audit copies and digests
-	// round-trip via base64 while the receipt and execution stay JSON objects.
+	// Keep commands out of the sorted metadata. The 1-based position
+	// pairs each record with one binary command, including when both
+	// receipt and revision must retain the full audit detail.
 	batch.Queue(`WITH inputs AS MATERIALIZED (
- SELECT * FROM jsonb_to_recordset($2::jsonb) AS i(
+ SELECT * FROM ROWS FROM (jsonb_to_recordset($2::jsonb) AS (
  record_id text,receipt_id text,corpus_id text,namespace text,record_key text,position text,version_id text,
- slot text,digest text,request text,title text,media_type text,request_key text,receipt jsonb,request_hash text,
- execution jsonb,connector_id text,acl text[])
+ slot text,digest text,title text,media_type text,request_key text,request_hash text,
+ connector_id text,acl text[])) WITH ORDINALITY AS i
 ), record AS (
  INSERT INTO records(organization,id,corpus_id,namespace,record_key,acceptance_order,desired_order,desired_position,desired_version_id,record_acl)
  SELECT $1,i.record_id,i.corpus_id,i.namespace,i.record_key,1,1,i.position,i.version_id,i.acl
@@ -172,11 +173,16 @@ func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions 
  ON CONFLICT DO NOTHING RETURNING id,organization,corpus_id,namespace,record_acl
 )`+recordVisibilityAdmissionSQL+`, revision AS (
  INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command,accepted_at,title,source_media_type,connector_instance_id)
- SELECT $1,r.id,i.slot,i.digest,i.version_id,1,i.position,i.execution,now(),nullif(i.title,''),coalesce(nullif(i.media_type,''),'text/plain'),coalesce(nullif(i.connector_id,''),'unknown')
+ SELECT $1,r.id,i.slot,i.digest,i.version_id,1,i.position,
+ convert_from(($6::bytea[])[i.ordinality],'UTF8')::jsonb - $7::text[],
+ now(),nullif(i.title,''),coalesce(nullif(i.media_type,''),'text/plain'),coalesce(nullif(i.connector_id,''),'unknown')
  FROM record r JOIN inputs i ON i.record_id=r.id RETURNING record_id
 ), receipt AS (
  INSERT INTO ingestion_receipts(organization,id,request_key,canonical_request,command,corpus_id,record_id,acceptance_order,slot,digest,work_queue,request_digest)
- SELECT $1,i.receipt_id,i.request_key,decode(i.request,'base64'),i.receipt,i.corpus_id,r.record_id,1,i.slot,i.digest,$3,decode(i.request_hash,'base64')
+ SELECT $1,i.receipt_id,i.request_key,
+ CASE WHEN $8::boolean THEN ($6::bytea[])[i.ordinality] ELSE ''::bytea END,
+ CASE WHEN $8::boolean THEN convert_from(($6::bytea[])[i.ordinality],'UTF8')::jsonb ELSE '{}'::jsonb END,
+ i.corpus_id,r.record_id,1,i.slot,i.digest,$3,decode(i.request_hash,'base64')
  FROM revision r JOIN inputs i ON i.record_id=r.record_id
  ORDER BY i.request_key COLLATE "C" ON CONFLICT DO NOTHING RETURNING id
 ), outbox AS (
@@ -186,7 +192,7 @@ func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions 
  INSERT INTO bulk_ingestion_outbox(organization,receipt_id,trace_context,work_queue)
  SELECT $1,id,$4,$3 FROM receipt WHERE $3='bulk' RETURNING receipt_id
 ) SELECT count(*), CASE WHEN count(*) < $5 THEN ARRAY(SELECT id FROM receipt) END
- FROM receipt`, org, revisions, workqueue.Class(ctx), traceContext, len(revisions))
+ FROM receipt`, org, revisions, workqueue.Class(ctx), traceContext, len(revisions), commands, s.executionOmissions(), s.RetainImportAuditDetail)
 	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
 	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
 	batch.Queue(`WITH inputs AS MATERIALIZED (

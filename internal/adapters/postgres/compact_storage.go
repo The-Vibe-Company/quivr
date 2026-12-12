@@ -3,7 +3,6 @@ package postgres
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/json"
 )
 
 func requestMatches(previous, digest, canonical []byte) bool {
@@ -17,17 +16,19 @@ func requestMatchesDigest(previous, digest, canonical []byte, sum [32]byte) bool
 	return bytes.Equal(previous, canonical)
 }
 
-// Full request identity is hashed before removing transport-only fields from
-// the one durable work input. Required source/content/provenance remain intact.
-func importRequestStorage(canonical []byte, retainDetail bool) (copy, receipt, execution []byte) {
-	if retainDetail {
-		return canonical, canonical, canonical
+// The full canonical request always supplies the digest. For compact
+// storage PostgreSQL removes just these top-level transport fields from
+// the worker command, leaving content, source and provenance unchanged.
+func (s SubmissionStore) executionOmissions() []string {
+	if s.RetainImportAuditDetail {
+		return []string{}
 	}
-	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(canonical, &fields)
-	delete(fields, "idempotency_key")
-	delete(fields, "source_revision")
-	delete(fields, "source_position")
-	execution, _ = json.Marshal(fields)
-	return []byte{}, []byte("{}"), execution
+	return []string{"idempotency_key", "source_revision", "source_position"}
+}
+
+func (s SubmissionStore) receiptRequest(canonical []byte) (request, command []byte) {
+	if s.RetainImportAuditDetail {
+		return canonical, canonical
+	}
+	return []byte{}, []byte("{}")
 }
