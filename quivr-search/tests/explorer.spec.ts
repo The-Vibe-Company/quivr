@@ -543,6 +543,13 @@ for (const view of ["explorer", "feed"] as const) {
     await page.screenshot({ path: info.outputPath(`${view}-fallback-desktop.png`), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(notice).toBeVisible();
+    if (view === "explorer") {
+      const sort = page.getByLabel("Trier");
+      await expect(sort).toBeVisible();
+      const gap = await notice.evaluate((banner, select) =>
+        banner.getBoundingClientRect().top - select.getBoundingClientRect().bottom, await sort.elementHandle());
+      expect(gap).toBeGreaterThanOrEqual(0);
+    }
     await page.screenshot({ path: info.outputPath(`${view}-fallback-mobile.png`), fullPage: true });
 
     empty = true;
