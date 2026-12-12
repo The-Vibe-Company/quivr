@@ -39,6 +39,23 @@ func (p *panickingProjection) Search(context.Context, []retrieval.Route, corpus.
 	return nil, nil
 }
 
+type panickingCapabilities struct {
+	fakeProjection
+	pending bool
+}
+
+func (p *panickingCapabilities) AcceptsPendingVector() bool {
+	if p.pending {
+		leak("pending vector")
+	}
+	return true
+}
+
+func (*panickingCapabilities) UsesRouteRankFusion([]retrieval.Route) bool {
+	leak("route rank fusion")
+	return false
+}
+
 type panickingBaseline struct{ content.BaselineRepository }
 
 func (panickingBaseline) Hydrate(context.Context, corpus.Scope, []content.Candidate) (map[int]content.Located, error) {
@@ -142,14 +159,22 @@ func (b *syncBuffer) String() string {
 // the query, Organization or principals the panic value carried.
 func TestOrchestrationPanic(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		mode  string
-		setup func(*retrieval.Service)
+		name    string
+		mode    string
+		corpora []string
+		setup   func(*retrieval.Service)
 		// want is ErrPanicked, which is ErrUnavailable, unless set: a panicking
 		// query encoder did not answer, as when it fails.
 		want error
 	}{
 		{name: "projection search", mode: "lexical", setup: func(s *retrieval.Service) { s.Projection = &panickingProjection{} }},
+		{name: "pending vector capability", mode: "semantic", setup: func(s *retrieval.Service) {
+			s.Projection = &panickingCapabilities{pending: true}
+		}},
+		{name: "route rank fusion capability", mode: "hybrid", corpora: mixedCorporaQuery.CorpusIDs, setup: func(s *retrieval.Service) {
+			*s = mixedCorporaService(&latentFallbackProjection{rebuildProjection: &rebuildProjection{missing: map[string]bool{"rebuilding": true}}})
+			s.Projection = &panickingCapabilities{}
+		}},
 		{name: "projection search in a concurrent round", setup: func(s *retrieval.Service) {
 			s.Projection = &panickingProjection{}
 			s.Ranker = &scriptedRanker{answer: fusion}
@@ -194,7 +219,11 @@ func TestOrchestrationPanic(t *testing.T) {
 				ctx := visibility.WithPrincipals(t.Context(), []string{panicPrincipal})
 				scope := searchScope
 				scope.Organization = panicOrg
-				_, err := s.Search(ctx, scope, retrieval.Request{Query: panicQuery, Mode: tc.mode, CorpusIDs: []string{"corpus"}})
+				ids := tc.corpora
+				if ids == nil {
+					ids = []string{"corpus"}
+				}
+				_, err := s.Search(ctx, scope, retrieval.Request{Query: panicQuery, Mode: tc.mode, CorpusIDs: ids})
 				want := cmp.Or[error](tc.want, retrieval.ErrPanicked)
 				if !errors.Is(err, want) {
 					t.Fatalf("search with a panicking dependency = %v, want %v", err, want)

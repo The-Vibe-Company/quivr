@@ -34,9 +34,10 @@ func (fc *fetchedCandidates) finishPending(start time.Time) {
 type candidatePlan struct {
 	query            Request
 	routes, fallback []Route
+	pendingVector    bool
 }
 
-func (sv *server) planCandidate(q Request, c plugins.CandidateRequest) (candidatePlan, error) {
+func (sv *server) planCandidate(ctx context.Context, q Request, c plugins.CandidateRequest) (candidatePlan, error) {
 	text := c.QueryText
 	if text != "" {
 		normalized, err := normalizeQuery(text)
@@ -73,7 +74,26 @@ func (sv *server) planCandidate(q Request, c plugins.CandidateRequest) (candidat
 	if err := pq.applyCandidateFilter(c.Filter, routes, fallback); err != nil {
 		return candidatePlan{}, err
 	}
-	return candidatePlan{query: pq, routes: routes, fallback: fallback}, nil
+	plan := candidatePlan{query: pq, routes: routes, fallback: fallback}
+	if pq.Mode != "lexical" {
+		if err := plan.configureProjection(ctx, sv, c.Vector == nil); err != nil {
+			return candidatePlan{}, err
+		}
+	}
+	return plan, nil
+}
+
+// Resolve optional adapter capabilities before starting either the encoder
+// or the fallback lookup. A failing adapter cannot leave either running.
+func (p *candidatePlan) configureProjection(ctx context.Context, sv *server, encode bool) (err error) {
+	defer recovered(ctx, "projection.capabilities", &err)
+	if pending, ok := sv.s.Projection.(PendingVectorProjection); ok && encode && len(p.routes) > 0 {
+		p.pendingVector = pending.AcceptsPendingVector()
+	}
+	if fusion, ok := sv.s.Projection.(RouteRankFusion); ok && len(p.fallback) > 0 {
+		p.query.RankAcrossRoutes = fusion.UsesRouteRankFusion(sv.routes)
+	}
+	return nil
 }
 
 // The outer search already checked its own filters. Validate overrides
@@ -116,7 +136,7 @@ func (q *Request) applyCandidateFilter(filter *plugins.CandidateFilter, groups .
 // merges these into the search chain only after all requests have joined.
 func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.CandidateRequest) (*fetchedCandidates, error) {
 	fc := &fetchedCandidates{}
-	plan, err := sv.planCandidate(q, c)
+	plan, err := sv.planCandidate(ctx, q, c)
 	if err != nil {
 		return fc, err
 	}
@@ -169,7 +189,7 @@ func (fc *fetchedCandidates) search(ctx context.Context, sv *server, plan candid
 		}
 		return sv.encode(ctx, space, text, queryTargets(filter))
 	}
-	if pending, ok := sv.s.Projection.(PendingVectorProjection); ok && pending.AcceptsPendingVector() {
+	if plan.pendingVector {
 		// An encoder failure stops the projection waiting for its vector.
 		// The keyword fallback inherits the original request's context.
 		searchCtx, cancel := context.WithCancel(ctx)
@@ -195,9 +215,6 @@ func (fc *fetchedCandidates) queryIndex(ctx, searchCtx context.Context, sv *serv
 	pq := &plan.query
 	var kw *keywordLeg
 	if len(plan.fallback) > 0 {
-		if fusion, ok := sv.s.Projection.(RouteRankFusion); ok {
-			pq.RankAcrossRoutes = fusion.UsesRouteRankFusion(sv.routes)
-		}
 		kw = sv.startKeywordFallback(ctx, *pq, plan.fallback)
 		defer kw.stop()
 	}
