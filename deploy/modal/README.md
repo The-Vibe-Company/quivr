@@ -174,8 +174,7 @@ INFERENCE_REGION=eu INFERENCE_ROUTING_REGION=eu-west INFERENCE_MIN_CONTAINERS=0 
 ```
 
 Set `EU_ORIGIN` to the HTTPS origin reported by Modal and load `INFERENCE_API_KEY` from your secret
-store before running either probe. This example probes only the EU gateway. Run it from the client
-network with Python 3.9+ and curl 7.72+. Expect HTTP 200 in each JSON Lines record.
+store before running either probe. This example probes only the EU gateway. Run this client-side probe from the client network with Python 3.9+ and curl 7.72+. This requirement applies only to the probe client; the Modal deployment itself requires Python 3.12. Expect HTTP 200 in each JSON Lines record.
 
 ```sh
 python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
