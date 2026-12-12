@@ -91,25 +91,42 @@ func (s VersionStore) Version(ctx context.Context, org, recordID, id string) (co
 	return read.Version, read.Err
 }
 
-// versionsByIDSQL reads, in one statement, what Version reads for many
-// Versions of one Organization ($1), named by Record ($2) and Version ($3)
-// pairs: the canonical columns, then every status and diagnostic column of
-// the Version itself. The served-vector probe runs only for a Version whose
-// enrichment awaits a rebuild ($4), as VersionStatus runs it.
-var versionsByIDSQL = `SELECT ` + storedVersionSQL + `,
+// A generic plan cannot see the length of the arrays passed to unnest.
+// A single VALUES row lets PostgreSQL plan a primary key lookup when
+// the worker requests one Version.
+var (
+	singleVersionQueries = newVersionQueries(`(VALUES ($2::text,$3::text)) x(record_id,id)`)
+	batchVersionQueries  = newVersionQueries(`(SELECT DISTINCT * FROM unnest($2::text[],$3::text[]) AS x(record_id,id)) x`)
+)
+
+type versionQueries struct{ canonical, diagnosticIDs string }
+
+// Keep the status in the canonical statement and fence each diagnostic
+// read by the same Record/Version pairs and visibility predicate.
+func newVersionQueries(refs string) versionQueries {
+	from := refs + `
+ JOIN record_versions v ON v.organization=$1 AND v.record_id=x.record_id AND v.id=x.id`
+	return versionQueries{
+		canonical: `SELECT ` + storedVersionSQL + `,
  v.baseline_ready,v.quarantined,` + recordGoneSQL + `,coalesce(r.current_version_id=v.id,false),v.processing,v.error_code,
  v.enrichment_state,v.enrichment_error,
  CASE WHEN v.baseline_ready AND NOT v.quarantined AND v.enrichment_state='blocked' AND v.enrichment_error=$4 THEN ` + servedVectorsCompleteSQL + ` ELSE false END,
  v.enrichment_reason,v.quarantine
- FROM ` + versionRefsSQL + storedVersionJoinsSQL + ` WHERE true`
+ FROM ` + from + storedVersionJoinsSQL + ` WHERE true`,
+		diagnosticIDs: ` AND version_id IN (SELECT v.id FROM ` + from + ` JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) WHERE true`,
+	}
+}
 
-const versionRefsSQL = `(SELECT DISTINCT * FROM unnest($2::text[],$3::text[]) AS x(record_id,id)) x
- JOIN record_versions v ON v.organization=$1 AND v.record_id=x.record_id AND v.id=x.id`
-
-// Both diagnostic reads use the requested Record/Version pairs and visibility
-// predicate so the batch can be sent before the canonical rows are known.
-const diagnosticVersionIDsSQL = ` AND version_id IN (SELECT v.id FROM ` + versionRefsSQL +
-	` JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) WHERE true`
+func versionQueryArgs(refs []content.VersionRef) (versionQueries, any, any) {
+	if len(refs) == 1 {
+		return singleVersionQueries, refs[0].RecordID, refs[0].ID
+	}
+	recordIDs, ids := make([]string, len(refs)), make([]string, len(refs))
+	for i, ref := range refs {
+		recordIDs[i], ids[i] = ref.RecordID, ref.ID
+	}
+	return batchVersionQueries, recordIDs, ids
+}
 
 const versionDiagnosticsByIDSQL = `SELECT version_id,diagnostic FROM ingestion_evaluations WHERE organization=$1 AND state='failed' AND diagnostic IS NOT NULL`
 
@@ -142,18 +159,15 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 	if len(refs) == 0 {
 		return out, nil
 	}
-	recordIDs, ids := make([]string, len(refs)), make([]string, len(refs))
-	for i, ref := range refs {
-		recordIDs[i], ids[i] = ref.RecordID, ref.ID
-	}
+	queries, recordIDs, ids := versionQueryArgs(refs)
 	args := []any{org, recordIDs, ids, content.CodeRebuildRequired}
 	acl := visibilityPredicate(ctx, &args, "r")
 	diagArgs := []any{org, recordIDs, ids}
 	diagACL := visibilityPredicate(ctx, &diagArgs, "r")
-	diagFilter := diagnosticVersionIDsSQL + diagACL + ")"
+	diagFilter := queries.diagnosticIDs + diagACL + ")"
 	byID := make(map[string]*batchedVersion, len(refs))
 	batch := &pgx.Batch{}
-	batch.Queue(versionsByIDSQL+acl, args...).Query(func(rows pgx.Rows) error {
+	batch.Queue(queries.canonical+acl, args...).Query(func(rows pgx.Rows) error {
 		return scanVersionsByID(rows, byID)
 	})
 	batch.Queue(versionDiagnosticsByIDSQL+diagFilter+" ORDER BY version_id,plugin_id,created_at", diagArgs...).Query(func(rows pgx.Rows) error {
