@@ -296,8 +296,8 @@ func TestImageQueryThumbnailFinalFence(t *testing.T) {
 				if len(res.Hits) != 1 || res.Hits[0].Media.ThumbnailURL == "" {
 					t.Fatalf("expected one signed hit, got %+v", res.Hits)
 				}
-			} else if len(res.Hits) != 0 {
-				t.Fatalf("a revoked ranker input must wipe all hits, got %+v", res.Hits)
+			} else if cap(res.Hits) != 0 {
+				t.Fatalf("a revoked input must release the ranking, got %d hits with capacity %d", len(res.Hits), cap(res.Hits))
 			}
 			if got := s.events.list(); !slices.Equal(got, want) {
 				t.Fatalf("events = %v, want %v", got, want)
@@ -308,8 +308,8 @@ func TestImageQueryThumbnailFinalFence(t *testing.T) {
 	s := newImageSearch(">=0.23.0 <0.24.0", true)
 	s.ranker.beforeRanking = func() { s.baseline.revokedSegment = "img-seg" }
 	res, err := s.svc.Search(t.Context(), searchScope, retrieval.Request{QueryBlobID: "query-img", IncludeMedia: true, CorpusIDs: []string{"corpus"}, Limit: 5})
-	if err != nil || len(res.Hits) != 0 || slices.Contains(s.events.list(), "sign:derivatives/thumb-img") {
-		t.Fatalf("unrestricted withdrawn hit: hits=%+v events=%v error=%v", res.Hits, s.events.list(), err)
+	if err != nil || cap(res.Hits) != 0 || slices.Contains(s.events.list(), "sign:derivatives/thumb-img") {
+		t.Fatalf("withdrawn hit: want no retained hits or signature, capacity=%d events=%v error=%v", cap(res.Hits), s.events.list(), err)
 	}
 }
 

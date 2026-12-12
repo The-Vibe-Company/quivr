@@ -274,7 +274,9 @@ func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Reque
 		result.Hits[i].Media = &media
 	}
 	if len(revoked) > 0 {
-		kept := result.Hits[:0]
+		// Drop the old backing array, including media and excerpts in
+		// the unused tail that would otherwise outlive their withdrawal.
+		kept := make([]Hit, 0, len(result.Hits)-len(revoked))
 		for i, h := range result.Hits {
 			if !revoked[i] {
 				kept = append(kept, h)

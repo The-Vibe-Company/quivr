@@ -96,7 +96,7 @@ func (s Service) recheckResult(ctx context.Context, scope corpus.Scope, seen map
 	}
 	for i := range candidates {
 		if !allowed[i] {
-			result.Hits = result.Hits[:0]
+			result.Hits = []Hit{}
 			seen = nil
 			break
 		}
