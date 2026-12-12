@@ -99,6 +99,7 @@ type ingestBody struct {
 	probe    []byte
 	lease    *IngestLease
 	limit    int
+	readEnd  int // Next boundary for reading, independent of the storage blocks.
 	reserved int64
 }
 
@@ -106,7 +107,7 @@ type ingestBody struct {
 // and join fixed-size blocks once at EOF. A slow sender then holds at
 // most one partially filled block regardless of the total batch size.
 func (b *ingestBody) grow() {
-	if b.probe != nil && (len(b.data) >= maxRequestBytes || len(b.blocks) > 0) {
+	if b.probe != nil && b.size >= maxRequestBytes {
 		b.blocks = append(b.blocks, b.data)
 		b.data = make([]byte, 0, min(ingestBlockSize, b.limit+1-b.size))
 		return
@@ -117,7 +118,7 @@ func (b *ingestBody) grow() {
 	if lease != nil {
 		old = lease.body
 	}
-	b.data = lease.bodyBuffer(min(2*cap(buf), b.limit+1))[:len(buf)]
+	b.data = lease.bodyBuffer(b.readEnd)[:len(buf)]
 	copy(b.data, buf)
 	// A buffer used for future reads must stay out of the idle cache.
 	if lease != nil && len(buf) == ingestChunkReadSize {
@@ -144,39 +145,43 @@ func (lease *IngestLease) retireGrowthBuffer(buf []byte) {
 	l.mu.Unlock()
 }
 
-// window returns the next read destination. Keep the same bounded read
-// size for streamed bytes whether they go directly into data or the probe.
+// window preserves the read boundaries of a contiguous doubling buffer.
+// A read that crosses both the HTTP limit and the admission budget must
+// still see MaxBytesError (413) before Reserve can refuse it (429).
 func (b *ingestBody) window() []byte {
-	n := len(b.data)
-	if n == cap(b.data) {
+	if b.size == b.readEnd {
+		b.readEnd = min(2*b.readEnd, b.limit+1)
+	}
+	n := b.readEnd - b.size
+	if b.lease != nil && int64(b.size) >= b.reserved {
+		n = min(n, ingestChunkReadSize)
+	}
+	if n > cap(b.data)-len(b.data) {
 		if b.probe != nil {
-			return b.probe[:min(len(b.probe), b.limit+1-b.size)]
+			return b.probe[:n]
 		}
 		b.grow()
 	}
-	space := b.data[n:cap(b.data)]
-	if b.lease != nil && int64(b.size) >= b.reserved {
-		space = space[:min(len(space), ingestChunkReadSize)]
-	}
-	return space
+	return b.data[len(b.data) : len(b.data)+n]
 }
 
-// advance accounts for bytes just read. A full buffer uses the probe,
-// so grow only after admission succeeds and copy those bytes into place.
-func (b *ingestBody) advance(n int) (int, bool) {
-	size := b.size + n
+// advance admits a single read before splitting it across storage blocks.
+// Most reads already occupy the destination and need no copy.
+func (b *ingestBody) advance(chunk []byte) (int, bool) {
+	size := b.size + len(chunk)
 	if b.lease != nil && int64(size) > b.reserved {
 		if retry, ok := b.lease.Reserve(int64(size) - b.reserved); !ok {
 			return retry, false
 		}
 		b.reserved = int64(size)
 	}
-	if len(b.data) == cap(b.data) {
+	if room := cap(b.data) - len(b.data); len(chunk) > room {
+		b.data = append(b.data, chunk[:room]...)
+		b.size += room
+		chunk = chunk[room:]
 		b.grow()
-		b.data = append(b.data, b.probe[:n]...)
-	} else {
-		b.data = b.data[:len(b.data)+n]
 	}
+	b.data = append(b.data, chunk...)
 	b.size = size
 	return 0, true
 }
@@ -206,8 +211,10 @@ func readBoundedIngestBody(w http.ResponseWriter, r *http.Request, limit, reserv
 	} else {
 		body.data = make([]byte, 0, max(512, min(limit, 4096)))
 	}
+	body.readEnd = cap(body.data)
 	for {
-		n, err := r.Body.Read(body.window())
+		window := body.window()
+		n, err := r.Body.Read(window)
 		if err != nil {
 			var large *http.MaxBytesError
 			if errors.As(err, &large) {
@@ -216,7 +223,7 @@ func readBoundedIngestBody(w http.ResponseWriter, r *http.Request, limit, reserv
 			}
 		}
 		if n > 0 {
-			if retry, ok := body.advance(n); !ok {
+			if retry, ok := body.advance(window[:n]); !ok {
 				w.Header().Set("Retry-After", strconv.Itoa(retry))
 				writeError(w, publicerr.RateLimited, nil)
 				return nil, false
