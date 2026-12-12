@@ -1,5 +1,50 @@
 # Changelog
 
+## [2.30.0](https://github.com/The-Vibe-Company/quivr/compare/v2.29.1...v2.30.0) (2026-12-12)
+
+
+### Features
+
+* **api,mcp:** serve the read-only MCP catalogue at POST /mcp ([#4750](https://github.com/The-Vibe-Company/quivr/issues/4750)) ([584f8e8](https://github.com/The-Vibe-Company/quivr/commit/584f8e8545c81e0897a6616f1003e7674068d186))
+* **eval:** add documentary research agent evaluation ([#4748](https://github.com/The-Vibe-Company/quivr/issues/4748)) ([744b338](https://github.com/The-Vibe-Company/quivr/commit/744b338d11ac626c10b9eb432f0b4d2195156b86))
+* **mcp:** enrich read-only MCP catalogue for documentary research ([#4725](https://github.com/The-Vibe-Company/quivr/issues/4725)) ([0445501](https://github.com/The-Vibe-Company/quivr/commit/0445501b3684b6b3a0daaf48537402fe2ee688eb))
+* **retrieval:** filter by person across projection upgrades ([#4747](https://github.com/The-Vibe-Company/quivr/issues/4747)) ([0b3620e](https://github.com/The-Vibe-Company/quivr/commit/0b3620ec81a245fdc1747fbd4a7013f520dd5184))
+* **web:** add a Vercel AI SDK research agent behind POST /demo/agent/stream ([#4751](https://github.com/The-Vibe-Company/quivr/issues/4751)) ([a6a1b0b](https://github.com/The-Vibe-Company/quivr/commit/a6a1b0b72ce88ec63841437dc86e30f9ce442cb3))
+* **web:** add the research agent view with citations and model switcher ([#4749](https://github.com/The-Vibe-Company/quivr/issues/4749)) ([d708567](https://github.com/The-Vibe-Company/quivr/commit/d70856731485aad0c4b1d23638296bf8af84dd5c))
+* **web:** choose the corpora the research agent searches ([#4766](https://github.com/The-Vibe-Company/quivr/issues/4766)) ([85ba314](https://github.com/The-Vibe-Company/quivr/commit/85ba314186f089ca283329466597099d779d152e))
+* **web:** let the research agent add verified json-render views to its answer ([#4773](https://github.com/The-Vibe-Company/quivr/issues/4773)) ([768e8e4](https://github.com/The-Vibe-Company/quivr/commit/768e8e462a83fbf330b0381750d1e4b5905732c7))
+* **web:** say a cut-short search and dropped citations in the research summary, not as boxes ([#4771](https://github.com/The-Vibe-Company/quivr/issues/4771)) ([081d111](https://github.com/The-Vibe-Company/quivr/commit/081d111fe5f9cd491f2e806ff87dc7e99f3bae47))
+* **web:** send each citation of the research agent's answer as soon as its claim is published ([#4770](https://github.com/The-Vibe-Company/quivr/issues/4770)) ([43b98e8](https://github.com/The-Vibe-Company/quivr/commit/43b98e8d1547018f160d14db7746c1da8f48e624))
+* **web:** show photos beside the research agent's answer, never sent to the model ([#4772](https://github.com/The-Vibe-Company/quivr/issues/4772)) ([c0a53d8](https://github.com/The-Vibe-Company/quivr/commit/c0a53d875f9b96e998245c9c5182b95e32c08e88))
+* **web:** show the agent's sources in one scrolling row and its citation pills while the answer streams ([#4769](https://github.com/The-Vibe-Company/quivr/issues/4769)) ([a90c9b6](https://github.com/The-Vibe-Company/quivr/commit/a90c9b6ee63e35a75a1310a0d62fc2fce6a81e0b))
+* **web:** show the research agent's work live, with its own sentences and the documents each search finds ([#4774](https://github.com/The-Vibe-Company/quivr/issues/4774)) ([2c51a48](https://github.com/The-Vibe-Company/quivr/commit/2c51a48b64c235928a1fff1f75e0fa545aca2932))
+
+
+### Bug Fixes
+
+* **ci:** report and bound demo unit tests ([#4742](https://github.com/The-Vibe-Company/quivr/issues/4742)) ([b54ba06](https://github.com/The-Vibe-Company/quivr/commit/b54ba06788b420d710810b1280e840b581b77c40))
+* **ci:** restore the live demo performance canary ([#4738](https://github.com/The-Vibe-Company/quivr/issues/4738)) ([5e9da1e](https://github.com/The-Vibe-Company/quivr/commit/5e9da1eb567b251f4678a7737bc062ed3dbc32fe))
+* **ci:** retry Docker registry token response deadlines ([#4743](https://github.com/The-Vibe-Company/quivr/issues/4743)) ([128f08f](https://github.com/The-Vibe-Company/quivr/commit/128f08f9ea5619bcbb005f54be2f5fbcebc74c6e))
+* **postgres:** bound backfill candidate scans per call ([#4740](https://github.com/The-Vibe-Company/quivr/issues/4740)) ([feeace2](https://github.com/The-Vibe-Company/quivr/commit/feeace2a4891693dc4cda9eea57ed867b5914b78))
+* **postgres:** bound serving projection recovery lookups ([#4753](https://github.com/The-Vibe-Company/quivr/issues/4753)) ([95e25e6](https://github.com/The-Vibe-Company/quivr/commit/95e25e6fd375ad3fa572191db2e54c4abedec497))
+* **web:** always narrate the research agent's moves, name found documents readably and keep them on one row ([#4777](https://github.com/The-Vibe-Company/quivr/issues/4777)) ([162b711](https://github.com/The-Vibe-Company/quivr/commit/162b711f0287c55e7a5ae5d1560d92e2a048d27c))
+* **web:** fill each photo card of the research answer, and say an abstention the photos answer quietly ([#4775](https://github.com/The-Vibe-Company/quivr/issues/4775)) ([95e5677](https://github.com/The-Vibe-Company/quivr/commit/95e5677796e7f1799677b61696cf60d3f527bd85))
+* **web:** find the document a question names by its quoted title ([#4761](https://github.com/The-Vibe-Company/quivr/issues/4761)) ([edc9acf](https://github.com/The-Vibe-Company/quivr/commit/edc9acf47cd740aed58e5248347263a6ec43f8a7))
+* **web:** give the research agent's tools the valid corpus handles, and bound refusals ([#4755](https://github.com/The-Vibe-Company/quivr/issues/4755)) ([4f8c054](https://github.com/The-Vibe-Company/quivr/commit/4f8c054d796967ba2df5b88ca1bc5df695daf3e6))
+* **web:** keep a verbatim quotation the cited passage holds when its attribution closes the marker ([#4764](https://github.com/The-Vibe-Company/quivr/issues/4764)) ([0b539c3](https://github.com/The-Vibe-Company/quivr/commit/0b539c3801faca9ef6cb766c2d7c9d85abdc58fa))
+* **web:** link every marker of an adjacent citation series ([#4762](https://github.com/The-Vibe-Company/quivr/issues/4762)) ([e472a9c](https://github.com/The-Vibe-Company/quivr/commit/e472a9c3b76007e80714afa81a4427da5cbd6744))
+* **web:** read the body of a document found only as its quoted headline ([#4763](https://github.com/The-Vibe-Company/quivr/issues/4763)) ([6ee5392](https://github.com/The-Vibe-Company/quivr/commit/6ee53922e04f3f8010388bd9755c249b67643c65))
+* **web:** respect the provider's safety refusal as its own outcome ([#4759](https://github.com/The-Vibe-Company/quivr/issues/4759)) ([a93d124](https://github.com/The-Vibe-Company/quivr/commit/a93d1246c008f4c676cb050095b5c017fb8e5634))
+* **web:** scroll the research conversation in its real scroller ([#4767](https://github.com/The-Vibe-Company/quivr/issues/4767)) ([4535ea8](https://github.com/The-Vibe-Company/quivr/commit/4535ea81bca13a6e7ae8da10644044fe51bfde05))
+* **web:** search the user's question as written before the research agent's own queries ([#4758](https://github.com/The-Vibe-Company/quivr/issues/4758)) ([10673fa](https://github.com/The-Vibe-Company/quivr/commit/10673fa5f01e57bf9744b314c12ab70accf7b41a))
+* **web:** show photos beside the research answer only when they fit the question ([#4776](https://github.com/The-Vibe-Company/quivr/issues/4776)) ([588645d](https://github.com/The-Vibe-Company/quivr/commit/588645d9f1d26c19688e69658f88acdc07cd7181))
+* **web:** show the research agent how to read around a passage ([#4757](https://github.com/The-Vibe-Company/quivr/issues/4757)) ([86658c9](https://github.com/The-Vibe-Company/quivr/commit/86658c95451f451e2f0f8121dfb28c685130b634))
+
+
+### Performance Improvements
+
+* **engine:** speed up mixed imports and simplify search and indexing ([#4779](https://github.com/The-Vibe-Company/quivr/issues/4779)) ([f3db606](https://github.com/The-Vibe-Company/quivr/commit/f3db6062445656c6353f635a9c1cdcd620dc6693))
+
 ## [2.29.1](https://github.com/The-Vibe-Company/quivr/compare/v2.29.0...v2.29.1) (2026-12-10)
 
 
