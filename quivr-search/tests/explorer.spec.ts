@@ -520,8 +520,11 @@ for (const view of ["explorer", "feed"] as const) {
     let degraded = true;
     let empty = false;
     let refused = false;
-    await page.route(view === "explorer" ? "**/demo/explore?**" : "**/v0/search", (route) =>
-      route.fulfill({
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(view === "explorer" ? "**/demo/explore?**" : "**/v0/search", async (route) => {
+      await pending;
+      await route.fulfill({
         status: refused ? 422 : 200,
         json: refused ? { code: "unsupported_search" } : {
           ...data,
@@ -532,19 +535,23 @@ for (const view of ["explorer", "feed"] as const) {
             ...(degraded ? { degraded: [{ reason: "vectors_unavailable", corpus_ids: ["wires"] }] } : {}),
           },
         },
-      }),
-    );
+      });
+    });
     const search = page.getByRole("searchbox", { name: view === "explorer" ? "Chercher dans les documents" : "Rechercher dans le fil" });
     await search.fill("port encore");
+    // A delayed fallback must not interrupt someone using the sort control.
+    const sort = page.getByLabel("Trier");
+    if (view === "explorer") await sort.focus();
+    release();
     const notice = page.getByRole("status").filter({ hasText: "Recherche par sens indisponible pendant la reconstruction, résultats par mots-clés" });
     await expect(notice).toBeVisible();
+    if (view === "explorer") await expect(sort).toBeFocused();
     const results = view === "explorer" ? rows(page) : page.getByRole("list", { name: "Derniers éléments" }).locator(".row");
     await expect(results.filter({ hasText: "Port reopens after three-day closure" })).toHaveCount(1);
     await page.screenshot({ path: info.outputPath(`${view}-fallback-desktop.png`), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(notice).toBeVisible();
     if (view === "explorer") {
-      const sort = page.getByLabel("Trier");
       await expect(sort).toBeVisible();
       const gap = await notice.evaluate((banner, select) =>
         banner.getBoundingClientRect().top - select.getBoundingClientRect().bottom, await sort.elementHandle());

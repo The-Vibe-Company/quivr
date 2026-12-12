@@ -1024,6 +1024,13 @@
   position: static;
   margin-left: auto;
 }
+/* A notice above the first day needs its own row. Keep the focused sort in place. */
+.explorer-sort:has(+ .explorer-scroll > .notice:first-child) {
+  position: static;
+  align-self: flex-end;
+  flex-shrink: 0;
+  margin-right: 8px;
+}
 .explorer-scroll {
   flex: 1;
   min-height: 0;

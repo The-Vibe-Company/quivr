@@ -599,10 +599,6 @@ export function ExplorerView({
     </ResultPage>
   );
 
-  const keywordFallback = !!state.q && status === "ready" &&
-    page?.retrieval_profile?.degraded?.some((d) => d.reason === "vectors_unavailable");
-  // A notice replaces the top of the list where the sort normally sits.
-  const sortInToolbar = gallery || audioMode || keywordFallback;
   const sort = state.q && !visual && (
     <label className="explorer-sort">
       <span className="visually-hidden">Trier</span>
@@ -806,7 +802,7 @@ export function ExplorerView({
               </button>
             )}
           </div>
-          {sortInToolbar && sort}
+          {(gallery || audioMode) && sort}
           {!gallery && !audioMode && !narrow && (
             <button
               type="button"
@@ -862,11 +858,9 @@ export function ExplorerView({
               facetsOpen && facetColumn
             )}
             <section className="explorer-list" aria-label="Documents trouvés" ref={listBox}>
-              {!sortInToolbar && status !== "error" && (
-                sort || <span className="explorer-sort explorer-sort-fixed">Plus récentes</span>
-              )}
+              {status !== "error" && (sort || <span className="explorer-sort explorer-sort-fixed">Plus récentes</span>)}
               <div className="explorer-scroll" ref={scroller}>
-                {keywordFallback && (
+                {state.q && status === "ready" && page?.retrieval_profile?.degraded?.some((d) => d.reason === "vectors_unavailable") && (
                   <Notice tone="info" title="Recherche par sens indisponible pendant la reconstruction, résultats par mots-clés pour les corpus concernés" />
                 )}
                 {resultPage}
