@@ -325,14 +325,17 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 		// A different version may consume the full candidate transcript.
 		inner.Ranker = scoreOnlyRanker{ranker}
 	}
+	// Routing belongs to the outer search. Measure the child's own work
+	// directly so a failed nested invocation contributes its phases too.
+	var phases Phases
 	run := profileRun{
 		service: inner, scope: sv.scope, query: q, routes: sv.routes,
 		result: Result{Hits: []Hit{}, Profile: full}, started: now,
-		chain: sv.chain, ancestors: sv.frames,
+		chain: sv.chain, ancestors: sv.frames, timing: &phases,
 	}
 	result, err := run.rankProfile(innerCtx, innerCtx)
 	if err != nil {
-		return nil, nil, Phases{}, err
+		return nil, nil, phases, err
 	}
 	var fallback *Result
 	if len(sv.frames) == 1 && sv.canFallback &&
@@ -350,16 +353,6 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 				saved.Hits = slices.Clone(result.Hits)
 				fallback = &saved
 			}
-		}
-	}
-	var phases Phases
-	if u := result.Usage; u != nil {
-		phases = Phases{
-			Coverage:      u.Phases.Coverage,
-			PluginRounds:  u.Phases.PluginRounds,
-			QueryEncoding: u.Phases.QueryEncoding,
-			IndexQuery:    u.Phases.IndexQuery,
-			Hydration:     u.Phases.Hydration,
 		}
 	}
 	out := make([]plugins.Candidate, len(result.Hits))

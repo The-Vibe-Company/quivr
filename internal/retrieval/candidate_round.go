@@ -54,13 +54,13 @@ func (sv *server) serveRound(ctx context.Context, q Request, requests []plugins.
 		c := requests[0]
 		if c.Primitive == plugins.PrimitiveProfile {
 			cands, fb, phases, err := sv.serveProfile(ctx, q, c)
+			sv.timing.add(phases)
 			if err != nil {
 				return nil, err
 			}
 			if fb != nil && sv.fallback == nil {
 				sv.fallback = fb
 			}
-			sv.timing.add(phases)
 			return [][]plugins.Candidate{cands}, nil
 		}
 		fc, err := sv.fetchCandidates(ctx, q, c)

@@ -21,6 +21,14 @@ type fetchedCandidates struct {
 	modalityOmitted     atomic.Bool
 }
 
+// A projection may start before its query vector is ready. Keep the
+// encoder duration and charge the index only for additional elapsed time,
+// including any parallel keyword lookup that outlasted the vector search.
+func (fc *fetchedCandidates) finishPending(start time.Time) {
+	remaining := max(0, time.Since(start)-fc.phases.QueryEncoding)
+	fc.phases.IndexQuery = min(fc.phases.IndexQuery, remaining)
+}
+
 // fetchCandidates runs one non-profile candidate request through query
 // encoding and the projection, returning deduplicated index candidates in best-
 // first order without mutating sv.timing or sv.chain.
@@ -117,6 +125,7 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 				var cancelSearch context.CancelFunc
 				searchCtx, cancelSearch = context.WithCancel(ctx)
 				defer cancelSearch()
+				defer fc.finishPending(time.Now())
 				enc = startEncode(ctx, encode, cancelSearch)
 				defer enc.stop()
 				pq.Pending = enc.vector

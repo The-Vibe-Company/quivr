@@ -240,6 +240,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 		{name: "expired", outer: expire, err: retrieval.ErrDeadline},
 		{name: "denied", outer: deny},
 		{name: "denied inner", inner: deny},
+		{name: "unavailable inner", inner: unavailable, err: retrieval.ErrUnavailable},
 		{name: "revoked at delivery", outer: delay, delivery: deny, fallback: true},
 		{name: "unavailable at delivery", outer: delay, delivery: unavailable, err: retrieval.ErrUnavailable},
 	} {
@@ -281,6 +282,9 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 				}
 				if !errors.Is(err, tc.err) {
 					t.Fatalf("got %v, want %v", err, tc.err)
+				}
+				if tc.inner == unavailable && (res.Usage.Elapsed != 50*time.Millisecond || res.Usage.Phases.Hydration != 50*time.Millisecond) {
+					t.Fatalf("want 50 ms for the failed inner check, got %+v", res.Usage)
 				}
 				if tc.delivery == unavailable && (res.Usage.Elapsed != 350*time.Millisecond || res.Usage.Phases.Hydration != 350*time.Millisecond) {
 					t.Fatalf("want 300 ms of revalidation and the failed 50 ms delivery check, got %+v", res.Usage)
