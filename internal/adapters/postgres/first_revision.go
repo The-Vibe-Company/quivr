@@ -48,8 +48,8 @@ func makeFirstRevision(org string, c content.Command, canonical []byte, requestD
 }
 
 // AcceptFirstRevisions tries one transaction for independent first revisions.
-// On a clean miss the speculative transaction is rolled back. Only the entries
-// which got as far as a receipt are candidates for a smaller batch.
+// On a clean miss the speculative transaction is rolled back. Entries that
+// passed the first incomplete step can be retried in smaller batches.
 func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []content.Command, maxLockWait time.Duration) (content.FirstRevisionBatch, error) {
 	if len(commands) < 2 || len(commands) > content.MaxTrustedAcceptBatch {
 		return content.FirstRevisionBatch{}, nil
@@ -91,14 +91,14 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 			max(int64(1), maxLockWait.Milliseconds()))
 	}
 	var created bool
-	var inserted []string
+	var candidates []string
 	err := retryJournalWriteWithLimit(ctx, "AcceptFirstRevisions", acceptJournalRetryMaxAttempts, func(ctx context.Context) error {
 		tx, err := s.Pool.BeginTx(ctx, options)
 		if err != nil {
 			return err
 		}
 		defer rollbackTx(ctx, tx)
-		created, inserted, err = s.acceptFirstRevisions(ctx, tx, org, revisions)
+		created, candidates, err = s.acceptFirstRevisions(ctx, tx, org, revisions)
 		if err != nil || !created {
 			return err
 		}
@@ -113,16 +113,16 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 	if created {
 		return content.FirstRevisionBatch{Receipts: receipts}, nil
 	}
-	var candidates []bool
-	if len(inserted) > 0 {
-		candidates = make([]bool, len(revisions))
-		for _, id := range inserted {
+	var retry []bool
+	if len(candidates) > 0 {
+		retry = make([]bool, len(revisions))
+		for _, id := range candidates {
 			if i, ok := receiptIndex[id]; ok {
-				candidates[i] = true
+				retry[i] = true
 			}
 		}
 	}
-	return content.FirstRevisionBatch{Candidates: candidates}, nil
+	return content.FirstRevisionBatch{Candidates: retry}, nil
 }
 
 // acceptFirstRevisions writes reservations, receipts, dispatch intents, journal
@@ -155,44 +155,8 @@ func (s SubmissionStore) acceptFirstRevisions(ctx context.Context, tx pgx.Tx, or
 	queueFirstRevisionClaims(batch, org, "ingestion", keys)
 	queueFirstRevisionClaims(batch, org, "record", records)
 	cteIndex := batch.Len()
-	// Keep commands out of the sorted metadata. The 1-based position
-	// pairs each record with one binary command, including when both
-	// receipt and revision must retain the full audit detail.
-	batch.Queue(`WITH inputs AS MATERIALIZED (
- SELECT * FROM ROWS FROM (jsonb_to_recordset($2::jsonb) AS (
- record_id text,receipt_id text,corpus_id text,namespace text,record_key text,position text,version_id text,
- slot text,digest text,title text,media_type text,request_key text,request_hash text,
- connector_id text,acl text[])) WITH ORDINALITY AS i
-), record AS (
- INSERT INTO records(organization,id,corpus_id,namespace,record_key,acceptance_order,desired_order,desired_position,desired_version_id,record_acl)
- SELECT $1,i.record_id,i.corpus_id,i.namespace,i.record_key,1,1,i.position,i.version_id,i.acl
- FROM inputs i
- WHERE EXISTS(SELECT FROM corpora WHERE organization=$1 AND id=i.corpus_id)
- AND NOT EXISTS(SELECT FROM ingestion_receipts WHERE organization=$1 AND route_family='ingestion' AND request_key=i.request_key)
- ORDER BY i.record_id COLLATE "C"
- ON CONFLICT DO NOTHING RETURNING id,organization,corpus_id,namespace,record_acl
-)`+recordVisibilityAdmissionSQL+`, revision AS (
- INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command,accepted_at,title,source_media_type,connector_instance_id)
- SELECT $1,r.id,i.slot,i.digest,i.version_id,1,i.position,
- convert_from(($6::bytea[])[i.ordinality],'UTF8')::jsonb - $7::text[],
- now(),nullif(i.title,''),coalesce(nullif(i.media_type,''),'text/plain'),coalesce(nullif(i.connector_id,''),'unknown')
- FROM record r JOIN inputs i ON i.record_id=r.id RETURNING record_id
-), receipt AS (
- INSERT INTO ingestion_receipts(organization,id,request_key,canonical_request,command,corpus_id,record_id,acceptance_order,slot,digest,work_queue,request_digest)
- SELECT $1,i.receipt_id,i.request_key,
- CASE WHEN $8::boolean THEN ($6::bytea[])[i.ordinality] ELSE ''::bytea END,
- CASE WHEN $8::boolean THEN convert_from(($6::bytea[])[i.ordinality],'UTF8')::jsonb ELSE '{}'::jsonb END,
- i.corpus_id,r.record_id,1,i.slot,i.digest,$3,decode(i.request_hash,'base64')
- FROM revision r JOIN inputs i ON i.record_id=r.record_id
- ORDER BY i.request_key COLLATE "C" ON CONFLICT DO NOTHING RETURNING id
-), outbox AS (
- INSERT INTO ingestion_outbox(organization,receipt_id,trace_context,work_queue)
- SELECT $1,id,$4,$3 FROM receipt WHERE $3<>'bulk' RETURNING receipt_id
-), bulk_outbox AS (
- INSERT INTO bulk_ingestion_outbox(organization,receipt_id,trace_context,work_queue)
- SELECT $1,id,$4,$3 FROM receipt WHERE $3='bulk' RETURNING receipt_id
-) SELECT count(*), CASE WHEN count(*) < $5 THEN ARRAY(SELECT id FROM receipt) END
- FROM receipt`, org, revisions, workqueue.Class(ctx), traceContext, len(revisions), commands, s.executionOmissions(), s.RetainImportAuditDetail)
+	batch.Queue(firstRevisionBatchSQL, org, revisions, workqueue.Class(ctx), traceContext,
+		len(revisions), commands, s.executionOmissions(), s.RetainImportAuditDetail)
 	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
 	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
 	batch.Queue(`WITH inputs AS MATERIALIZED (
@@ -215,11 +179,11 @@ func (s SubmissionStore) acceptFirstRevisions(ctx context.Context, tx pgx.Tx, or
 		}
 	}
 	var created int
-	var inserted []string
-	if err := results.QueryRow().Scan(&created, &inserted); err != nil {
+	var candidates []string
+	if err := results.QueryRow().Scan(&created, &candidates); err != nil {
 		return false, nil, err
 	}
-	return created == len(revisions), inserted, results.Close()
+	return created == len(revisions), candidates, results.Close()
 }
 
 func queueFirstRevisionClaims(batch *pgx.Batch, org, family string, keys []string) {
@@ -230,3 +194,59 @@ func queueFirstRevisionClaims(batch *pgx.Batch, org, family string, keys []strin
  WHERE organization=$1 AND family=$2 AND request_key=ANY($3::text[]) AND `+parallelJournalSQL+`
  ORDER BY request_key FOR UPDATE`, org, family, keys)
 }
+
+// firstRevisionBatchSQL returns the number of receipts and, only on a
+// miss, the IDs that can be retried in smaller batches. If the inputs
+// or reservations fall short of the batch size ($5), skip detail writes.
+//
+// A replay or missing Corpus filters inputs. Only in that case do we
+// look up existing Records to distinguish new writes from corrections.
+// Otherwise the reservation itself detects corrections and races. A late
+// conflict after reservation narrows the retry to actual receipts.
+//
+// Ordinality pairs the sorted metadata with binary commands ($6). The
+// bytes travel once even when both receipt and revision keep full detail.
+const firstRevisionBatchSQL = `WITH inputs AS MATERIALIZED (
+ SELECT * FROM ROWS FROM (jsonb_to_recordset($2::jsonb) AS (
+ record_id text,receipt_id text,corpus_id text,namespace text,record_key text,position text,version_id text,
+ slot text,digest text,title text,media_type text,request_key text,request_hash text,
+ connector_id text,acl text[])) WITH ORDINALITY AS i
+ WHERE EXISTS(SELECT FROM corpora WHERE organization=$1 AND id=i.corpus_id)
+ AND NOT EXISTS(SELECT FROM ingestion_receipts WHERE organization=$1 AND route_family='ingestion' AND request_key=i.request_key)
+), reserved AS (
+ INSERT INTO records(organization,id,corpus_id,namespace,record_key,acceptance_order,desired_order,desired_position,desired_version_id,record_acl)
+ SELECT $1,i.record_id,i.corpus_id,i.namespace,i.record_key,1,1,i.position,i.version_id,i.acl
+ FROM inputs i
+ WHERE (SELECT count(*) FROM inputs)=$5
+ ORDER BY i.record_id COLLATE "C"
+ ON CONFLICT DO NOTHING RETURNING id,organization,corpus_id,namespace,record_acl
+), record AS (
+ SELECT * FROM reserved WHERE (SELECT count(*) FROM reserved)=$5
+)` + recordVisibilityAdmissionSQL + `, revision AS (
+ INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command,accepted_at,title,source_media_type,connector_instance_id)
+ SELECT $1,r.id,i.slot,i.digest,i.version_id,1,i.position,
+ convert_from(($6::bytea[])[i.ordinality],'UTF8')::jsonb - $7::text[],
+ now(),nullif(i.title,''),coalesce(nullif(i.media_type,''),'text/plain'),coalesce(nullif(i.connector_id,''),'unknown')
+ FROM record r JOIN inputs i ON i.record_id=r.id RETURNING record_id
+), receipt AS (
+ INSERT INTO ingestion_receipts(organization,id,request_key,canonical_request,command,corpus_id,record_id,acceptance_order,slot,digest,work_queue,request_digest)
+ SELECT $1,i.receipt_id,i.request_key,
+ CASE WHEN $8::boolean THEN ($6::bytea[])[i.ordinality] ELSE ''::bytea END,
+ CASE WHEN $8::boolean THEN convert_from(($6::bytea[])[i.ordinality],'UTF8')::jsonb ELSE '{}'::jsonb END,
+ i.corpus_id,r.record_id,1,i.slot,i.digest,$3,decode(i.request_hash,'base64')
+ FROM revision r JOIN inputs i ON i.record_id=r.record_id
+ ORDER BY i.request_key COLLATE "C" ON CONFLICT DO NOTHING RETURNING id
+), outbox AS (
+ INSERT INTO ingestion_outbox(organization,receipt_id,trace_context,work_queue)
+ SELECT $1,id,$4,$3 FROM receipt WHERE $3<>'bulk' RETURNING receipt_id
+), bulk_outbox AS (
+ INSERT INTO bulk_ingestion_outbox(organization,receipt_id,trace_context,work_queue)
+ SELECT $1,id,$4,$3 FROM receipt WHERE $3='bulk' RETURNING receipt_id
+) SELECT count(*), CASE
+ WHEN count(*)=$5 THEN NULL
+ WHEN (SELECT count(*) FROM inputs)<$5 THEN ARRAY(
+  SELECT i.receipt_id FROM inputs i
+  WHERE NOT EXISTS(SELECT FROM records WHERE organization=$1 AND id=i.record_id))
+ WHEN EXISTS(SELECT FROM record) THEN ARRAY(SELECT id FROM receipt)
+ ELSE ARRAY(SELECT i.receipt_id FROM reserved r JOIN inputs i ON i.record_id=r.id) END
+ FROM receipt`

@@ -280,6 +280,17 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
+	// Only the disposable clone may change schema. Sequence increments
+	// survive rollback, exposing work discarded by a speculative batch.
+	isolated := postgres.IsolatedAdapterDatabases()
+	if isolated {
+		if _, err := pool.Exec(ctx, `CREATE SEQUENCE batch_writes;
+ ALTER TABLE records ADD COLUMN write_attempt bigint DEFAULT nextval('batch_writes');
+ ALTER TABLE accepted_revisions ADD COLUMN write_attempt bigint DEFAULT nextval('batch_writes');
+ ALTER TABLE ingestion_receipts ADD COLUMN write_attempt bigint DEFAULT nextval('batch_writes')`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	journal := postgres.JournalStore{Pool: pool}
 	snapshots := postgres.QueueSnapshots{Pool: pool}
 	for {
@@ -408,6 +419,11 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 				newRecord("b"), newRecord("a"), newRecord("c"), replay, conflict, older,
 				newRecord("e"), newRecord("d"), newRecord("f"),
 			}
+			if isolated {
+				if _, err := pool.Exec(ctx, `ALTER SEQUENCE batch_writes RESTART`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			probe.reset()
 			mixed := ingest.TrustedAcceptBatch(bulk, org, c.ID, window, 4)
 			work = probe.snapshot()
@@ -437,6 +453,15 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
 			}
 			if work.Commits > 3 || work.Exchanges > 17 {
 				t.Fatalf("two fresh runs around existing identities took %+v, want at most 3 commits and 17 exchanges", work)
+			}
+			if isolated {
+				var writes int
+				if err := pool.QueryRow(ctx, `SELECT last_value FROM batch_writes`).Scan(&writes); err != nil {
+					t.Fatal(err)
+				}
+				if writes != 6+2*len(want) {
+					t.Errorf("mixed batch attempted %d inserts, want six Records, seven revisions and seven receipts", writes)
+				}
 			}
 			if parallel {
 				if _, err := snapshots.ReconcileParallelQueue(ctx, 100); err != nil {
