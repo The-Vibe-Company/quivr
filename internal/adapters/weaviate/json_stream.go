@@ -197,132 +197,94 @@ func (s *jsonStream) readStringBytes() ([]byte, error) {
 
 func (s *jsonStream) readStringSlow() ([]byte, error) {
 	for {
-		for s.pos < s.end {
-			start := s.pos
-			buf := s.buf[:s.end]
-			i := start
-			for i < len(buf) {
-				c := buf[i]
-				if c == '"' || c == '\\' || c < 0x20 {
-					break
-				}
-				i++
-			}
-			if i > start {
-				s.scratch = append(s.scratch, buf[start:i]...)
-			}
-			s.pos = i
-			if i >= len(buf) {
-				break
-			}
-			c := buf[i]
-			if c == '"' {
-				s.pos = i + 1
-				return s.scratch, nil
-			}
-			if c < 0x20 {
-				return nil, errors.New(errInvalidJSONSyntax)
-			}
-			// Handle escape sequence.
-			s.pos = i + 1
+		if s.pos == s.end && !s.fill() {
+			return nil, s.eofErr()
+		}
+		buf := s.buf[:s.end]
+		i := s.pos
+		for i < len(buf) && buf[i] >= 0x20 && buf[i] != '"' && buf[i] != '\\' {
+			i++
+		}
+		if i > s.pos {
+			s.scratch = append(s.scratch, buf[s.pos:i]...)
+		}
+		s.pos = i
+		if i == s.end {
+			continue
+		}
+		s.pos++
+		switch buf[i] {
+		case '"':
+			return s.scratch, nil
+		case '\\':
 			esc, err := s.nextByte()
 			if err != nil {
 				return nil, err
 			}
-			switch esc {
-			case '"', '\\', '/':
-				s.scratch = append(s.scratch, esc)
-			case 'b':
-				s.scratch = append(s.scratch, '\b')
-			case 'f':
-				s.scratch = append(s.scratch, '\f')
-			case 'n':
-				s.scratch = append(s.scratch, '\n')
-			case 'r':
-				s.scratch = append(s.scratch, '\r')
-			case 't':
-				s.scratch = append(s.scratch, '\t')
-			case 'u':
-				r1, err := parseHex4(s)
-				if err != nil {
+			if b := decodedEscape[esc]; b != 0 {
+				s.scratch = append(s.scratch, b)
+			} else if esc == 'u' {
+				if err := s.appendUnicodeEscape(); err != nil {
 					return nil, err
 				}
-				for {
-					if r1 < 0xD800 || r1 > 0xDFFF {
-						s.scratch = utf8.AppendRune(s.scratch, r1)
-						break
-					}
-					if r1 >= 0xDC00 {
-						s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
-						break
-					}
-					b1, err := s.nextByte()
-					if err != nil {
-						return nil, err
-					}
-					if b1 != '\\' {
-						s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
-						if b1 == '"' {
-							return s.scratch, nil
-						}
-						if b1 < 0x20 {
-							return nil, errors.New(errInvalidJSONSyntax)
-						}
-						s.scratch = append(s.scratch, b1)
-						break
-					}
-					b2, err := s.nextByte()
-					if err != nil {
-						return nil, err
-					}
-					if b2 != 'u' {
-						s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
-						if err := s.appendSimpleEscape(b2); err != nil {
-							return nil, err
-						}
-						break
-					}
-					r2, err := parseHex4(s)
-					if err != nil {
-						return nil, err
-					}
-					if r2 >= 0xDC00 && r2 <= 0xDFFF {
-						s.scratch = utf8.AppendRune(s.scratch, utf16.DecodeRune(r1, r2))
-						break
-					}
-					// r1 was an unpaired high surrogate; emit U+FFFD and re-dispatch r2
-					// so a subsequent high surrogate can still pair with a following low surrogate.
-					s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
-					r1 = r2
-				}
-			default:
+			} else {
 				return nil, errors.New(errInvalidJSONSyntax)
 			}
-		}
-		if !s.fill() {
-			return nil, s.eofErr()
+		default:
+			return nil, errors.New(errInvalidJSONSyntax)
 		}
 	}
 }
 
-func (s *jsonStream) appendSimpleEscape(esc byte) error {
-	switch esc {
-	case '"', '\\', '/':
-		s.scratch = append(s.scratch, esc)
-	case 'b':
-		s.scratch = append(s.scratch, '\b')
-	case 'f':
-		s.scratch = append(s.scratch, '\f')
-	case 'n':
-		s.scratch = append(s.scratch, '\n')
-	case 'r':
-		s.scratch = append(s.scratch, '\r')
-	case 't':
-		s.scratch = append(s.scratch, '\t')
-	default:
-		return errors.New(errInvalidJSONSyntax)
+// A high surrogate may start a pair, even after an unpaired high
+// surrogate. Leave any non-escape byte for the normal string scanner.
+func (s *jsonStream) appendUnicodeEscape() error {
+	r, err := parseHex4(s)
+	if err != nil {
+		return err
 	}
+	for r >= 0xd800 && r <= 0xdbff {
+		b, err := s.nextByte()
+		if err != nil {
+			return err
+		}
+		if b != '\\' {
+			s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
+			s.pos--
+			return nil
+		}
+		esc, err := s.nextByte()
+		if err != nil {
+			return err
+		}
+		if esc != 'u' {
+			s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
+			b := decodedEscape[esc]
+			if b == 0 {
+				return errors.New(errInvalidJSONSyntax)
+			}
+			s.scratch = append(s.scratch, b)
+			return nil
+		}
+		next, err := parseHex4(s)
+		if err != nil {
+			return err
+		}
+		if next >= 0xdc00 && next <= 0xdfff {
+			r = utf16.DecodeRune(r, next)
+			break
+		}
+		s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
+		r = next
+	}
+	s.scratch = utf8.AppendRune(s.scratch, r)
 	return nil
+}
+
+// A zero entry is never a valid single-byte JSON escape.
+var decodedEscape = [256]byte{
+	'"': '"', '\\': '\\', '/': '/', 'b': '\b',
+	'f': '\f', 'n': '\n', 'r': '\r', 't': '\t',
 }
 
 func (s *jsonStream) skipString() error {
@@ -346,13 +308,11 @@ func (s *jsonStream) skipString() error {
 				if err != nil {
 					return err
 				}
-				switch esc {
-				case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				case 'u':
+				if esc == 'u' {
 					if _, err := parseHex4(s); err != nil {
 						return err
 					}
-				default:
+				} else if decodedEscape[esc] == 0 {
 					return errors.New(errInvalidJSONSyntax)
 				}
 				buf = s.buf[:s.end]
