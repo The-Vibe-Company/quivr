@@ -668,19 +668,18 @@ func TestParallelQueueReconcilePipelineBatchOrderAndRTT(t *testing.T) {
 			}
 		}
 
-		// op[3]: folded canonical + backlog batch — 6 statements in exact order.
+		// op[3]: folded canonical + backlog batch — 5 statements in exact order.
 		if tx.ops[3].kind != "batch" {
 			t.Fatalf("op[3].kind=%q, want batch (canonical + backlog)", tx.ops[3].kind)
 		}
 		obsBatch := tx.ops[3].batch
-		if obsBatch.Len() != 6 {
-			t.Fatalf("canonical+backlog batch len=%d, want 6", obsBatch.Len())
+		if obsBatch.Len() != 5 {
+			t.Fatalf("canonical+backlog batch len=%d, want 5", obsBatch.Len())
 		}
 		obsChecks := [][]string{
 			{"INSERT INTO queue_enrichment_records", "ON CONFLICT DO NOTHING"},
 			{"FROM queue_enrichment_records", "FOR UPDATE"},
-			{"INSERT INTO projection_purge_candidates"},
-			{"UPDATE queue_enrichment_records"},
+			{"INSERT INTO projection_purge_candidates", "UPDATE queue_enrichment_records"},
 			{"INSERT INTO routing_dirty_records"},
 			{"UPDATE queue_backlog_totals", "DELETE FROM queue_backlog_documents", "INSERT INTO queue_backlog_documents", "WHERE TRUE"},
 		}
@@ -746,7 +745,7 @@ func TestParallelQueueReconcilePipelineBatchOrderAndRTT(t *testing.T) {
 // TestParallelQueueReconcilePipelineRTTAndFreshStripeVisibility verifies on
 // real PostgreSQL that:
 //  1. ReconcileParallelQueueTx executes lockParallelQueueAggregates in 1 batch
-//     RTT (4 statements) and canonical+backlog in 1 batch RTT (6 statements),
+//     RTT (4 statements) and canonical+backlog in 1 batch RTT (5 statements),
 //     for 7 total exchanges inside the transaction (down from 11).
 //  2. Under READ COMMITTED, the pipelined SELECT ... FOR UPDATE statements see
 //     brand-new stripe rows inserted by the preceding INSERT ... ON CONFLICT DO
@@ -864,11 +863,11 @@ func TestParallelQueueReconcilePipelineRTTAndFreshStripeVisibility(t *testing.T)
 		!strings.Contains(exchanges[2].statements[3], "SELECT source,stripe FROM queue_metric_totals") {
 		t.Fatalf("unexpected aggregate lock batch statement order: %+v", exchanges[2].statements)
 	}
-	if exchanges[3].kind != "batch" || len(exchanges[3].statements) != 6 {
-		t.Fatalf("exchange[3]=%+v, want 6-statement canonical+backlog batch", exchanges[3])
+	if exchanges[3].kind != "batch" || len(exchanges[3].statements) != 5 {
+		t.Fatalf("exchange[3]=%+v, want 5-statement canonical+backlog batch", exchanges[3])
 	}
 	if !strings.Contains(exchanges[3].statements[0], "INSERT INTO queue_enrichment_records") ||
-		!strings.Contains(exchanges[3].statements[5], "UPDATE queue_backlog_totals") {
+		!strings.Contains(exchanges[3].statements[4], "UPDATE queue_backlog_totals") {
 		t.Fatalf("unexpected canonical+backlog batch order: %+v", exchanges[3].statements)
 	}
 

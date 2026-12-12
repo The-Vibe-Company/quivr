@@ -159,12 +159,15 @@ func (s SubmissionStore) acceptFirstRevisions(ctx context.Context, tx pgx.Tx, or
 		len(revisions), commands, s.executionOmissions(), s.RetainImportAuditDetail)
 	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
 	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
+	// Both journal guards are point lookups. Keep the event check correlated
+	// too, or a fresh database can scan the journal on every append.
 	batch.Queue(`WITH inputs AS MATERIALIZED (
  SELECT e.*,row_number() OVER (ORDER BY e.n) AS ordinal
  FROM unnest($2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[])
  WITH ORDINALITY e(receipt_id,id,corpus_id,kind,resource,resource_id,n)
- WHERE EXISTS(SELECT FROM ingestion_receipts WHERE organization=$1 AND id=e.receipt_id)
- AND NOT EXISTS(SELECT FROM change_events WHERE event_id=e.id)
+ WHERE (SELECT (organization,id)=($1,e.receipt_id) FROM ingestion_receipts
+  WHERE (organization,id)>=($1,e.receipt_id) ORDER BY organization,id LIMIT 1)
+ AND NOT EXISTS(SELECT FROM change_events WHERE event_id=e.id OFFSET 0)
 ), `+batchPositionsSQL("(SELECT count(*) FROM inputs)")+`
  INSERT INTO change_events(organization,sequence,event_id,corpus_id,event_type,resource_type,resource_id,record_version_id,trace_context,writer_xid)
  SELECT $1,CASE WHEN p.parallel THEN nextval('change_event_positions') ELSE p.base+e.ordinal END,
@@ -204,6 +207,10 @@ func queueFirstRevisionClaims(batch *pgx.Batch, org, family string, keys []strin
 // Otherwise the reservation itself detects corrections and races. A late
 // conflict after reservation narrows the retry to actual receipts.
 //
+// Seek the complete index key, then check equality. Before ANALYZE the
+// planner can otherwise scan every key in the Organization for each input.
+// Both the next key and no row at all count as misses.
+//
 // Ordinality pairs the sorted metadata with binary commands ($6). The
 // bytes travel once even when both receipt and revision keep full detail.
 const firstRevisionBatchSQL = `WITH inputs AS MATERIALIZED (
@@ -212,7 +219,9 @@ const firstRevisionBatchSQL = `WITH inputs AS MATERIALIZED (
  slot text,digest text,title text,media_type text,request_key text,request_hash text,
  connector_id text,acl text[])) WITH ORDINALITY AS i
  WHERE EXISTS(SELECT FROM corpora WHERE organization=$1 AND id=i.corpus_id)
- AND NOT EXISTS(SELECT FROM ingestion_receipts WHERE organization=$1 AND route_family='ingestion' AND request_key=i.request_key)
+ AND (SELECT (organization,route_family,request_key)=($1,'ingestion',i.request_key)
+  FROM ingestion_receipts WHERE (organization,route_family,request_key)>=($1,'ingestion',i.request_key)
+  ORDER BY organization,route_family,request_key LIMIT 1) IS NOT TRUE
 ), reserved AS (
  INSERT INTO records(organization,id,corpus_id,namespace,record_key,acceptance_order,desired_order,desired_position,desired_version_id,record_acl)
  SELECT $1,i.record_id,i.corpus_id,i.namespace,i.record_key,1,1,i.position,i.version_id,i.acl
@@ -246,7 +255,8 @@ const firstRevisionBatchSQL = `WITH inputs AS MATERIALIZED (
  WHEN count(*)=$5 THEN NULL
  WHEN (SELECT count(*) FROM inputs)<$5 THEN ARRAY(
   SELECT i.receipt_id FROM inputs i
-  WHERE NOT EXISTS(SELECT FROM records WHERE organization=$1 AND id=i.record_id))
+  WHERE (SELECT (organization,id)=($1,i.record_id) FROM records
+   WHERE (organization,id)>=($1,i.record_id) ORDER BY organization,id LIMIT 1) IS NOT TRUE)
  WHEN EXISTS(SELECT FROM record) THEN ARRAY(SELECT id FROM receipt)
  ELSE ARRAY(SELECT i.receipt_id FROM reserved r JOIN inputs i ON i.record_id=r.id) END
  FROM receipt`

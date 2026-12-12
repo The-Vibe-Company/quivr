@@ -25,35 +25,45 @@ var queueRecordCanonicalObservationSQL = []string{
 	`SELECT q.record_id FROM (` + queueObservationKeysSQL + `) k
  JOIN LATERAL (SELECT record_id FROM queue_enrichment_records q
  WHERE (q.organization,q.record_id)=(k.organization,k.record_id) LIMIT 1 FOR UPDATE) q ON true`,
-	// Only current/desired Versions newly become dead on a fence. Older
-	// Versions already died on pointer changes, so observation never scans a
-	// Record's entire Version history.
-	`INSERT INTO projection_purge_candidates(organization,version_id)
- SELECT DISTINCT q.organization,p.version_id FROM (` + queueObservationKeysSQL + `) k
- JOIN LATERAL (SELECT * FROM queue_enrichment_records q WHERE (q.organization,q.record_id)=(k.organization,k.record_id) LIMIT 1) q ON true
- JOIN LATERAL (SELECT current_version_id,desired_version_id,withdrawn FROM records r WHERE (r.organization,r.id)=(k.organization,k.record_id) LIMIT 1) r ON true
- CROSS JOIN LATERAL (VALUES(q.version_id,r.current_version_id),(q.desired_version_id,r.desired_version_id),
- (coalesce(r.current_version_id,''),r.current_version_id),(coalesce(r.desired_version_id,''),r.desired_version_id)) p(version_id,current_id)
- WHERE p.version_id<>'' AND (p.version_id IS DISTINCT FROM p.current_id OR
- (NOT q.gone AND (r.withdrawn OR EXISTS(SELECT FROM tombstones t WHERE (t.organization,t.record_id)=(k.organization,k.record_id)))))
- ORDER BY q.organization,p.version_id
- ON CONFLICT(organization,version_id) DO UPDATE SET version_id=EXCLUDED.version_id`,
-	`UPDATE queue_enrichment_records q SET
- version_id=coalesce(r.current_version_id,''),desired_version_id=coalesce(r.desired_version_id,''),
- gone=coalesce(r.withdrawn,true) OR EXISTS(SELECT FROM tombstones t WHERE (t.organization,t.record_id)=(q.organization,q.record_id)),
- pending=coalesce(v.baseline_ready AND NOT v.quarantined AND v.enrichment_state IN ('queued','running','retrying') AND NOT r.withdrawn
- AND NOT EXISTS(SELECT FROM tombstones t WHERE (t.organization,t.record_id)=(q.organization,q.record_id)),false)
+	// The preceding lock statement gives this read a fresh snapshot. Seek
+	// the exact Record even on a fresh database. An absent Record leaves an
+	// empty, gone observation and contributes no purge candidate.
+	//
+	// Only the old and new pointers can newly require a purge. Earlier
+	// Versions were already enqueued when the pointers moved. A concurrent
+	// purge notice can consume a candidate, so finish the sorted upserts
+	// before updating observations and keep the enqueue on conflict.
+	`WITH observed AS MATERIALIZED (
+ SELECT k.organization,k.record_id,q.ctid AS tid,q.version_id AS old_version,q.desired_version_id AS old_desired,q.gone AS was_gone,
+  r.id IS NOT NULL AS present,coalesce(r.current_version_id,'') AS version_id,coalesce(r.desired_version_id,'') AS desired_version_id,
+  coalesce(r.withdrawn,true) OR EXISTS(SELECT FROM tombstones t WHERE (t.organization,t.record_id)=(k.organization,k.record_id)) AS gone,
+  coalesce(v.baseline_ready AND NOT v.quarantined AND v.enrichment_state IN ('queued','running','retrying'),false) AS enriching
  FROM (` + queueObservationKeysSQL + `) k
- LEFT JOIN LATERAL (SELECT current_version_id,desired_version_id,withdrawn FROM records r WHERE (r.organization,r.id)=(k.organization,k.record_id) LIMIT 1) r ON true
- LEFT JOIN LATERAL (SELECT baseline_ready,quarantined,enrichment_state FROM record_versions v WHERE (v.organization,v.id)=(k.organization,r.current_version_id) LIMIT 1) v ON true
- WHERE (q.organization,q.record_id)=(k.organization,k.record_id)
- AND (q.version_id,q.desired_version_id,q.gone,q.pending) IS DISTINCT FROM (
- coalesce(r.current_version_id,''),coalesce(r.desired_version_id,''),
- coalesce(r.withdrawn,true) OR EXISTS(SELECT FROM tombstones t WHERE (t.organization,t.record_id)=(k.organization,k.record_id)),
- coalesce(v.baseline_ready AND NOT v.quarantined AND v.enrichment_state IN ('queued','running','retrying') AND NOT r.withdrawn
- AND NOT EXISTS(SELECT FROM tombstones t WHERE (t.organization,t.record_id)=(k.organization,k.record_id)),false))
- AND q.ctid=ANY(ARRAY(SELECT locked.ctid FROM (` + queueObservationKeysSQL + `) ids
- JOIN LATERAL (SELECT ctid FROM queue_enrichment_records p WHERE (p.organization,p.record_id)=(ids.organization,ids.record_id) LIMIT 1) locked ON true))`,
+ JOIN LATERAL (SELECT ctid,version_id,desired_version_id,gone FROM queue_enrichment_records q
+  WHERE (q.organization,q.record_id)=(k.organization,k.record_id) LIMIT 1) q ON true
+ LEFT JOIN LATERAL (
+  SELECT organization,id,current_version_id,desired_version_id,withdrawn FROM records r
+  WHERE (r.organization,r.id)>=(k.organization,k.record_id)
+  ORDER BY r.organization,r.id LIMIT 1
+ ) r ON (r.organization,r.id)=(k.organization,k.record_id)
+ LEFT JOIN LATERAL (SELECT baseline_ready,quarantined,enrichment_state FROM record_versions v
+  WHERE (v.organization,v.id)=(k.organization,r.current_version_id) LIMIT 1) v ON true
+), purged AS (
+ INSERT INTO projection_purge_candidates(organization,version_id)
+ SELECT DISTINCT o.organization,p.version_id FROM observed o
+ CROSS JOIN LATERAL (VALUES(o.old_version,o.version_id),(o.old_desired,o.desired_version_id),
+  (o.version_id,o.version_id),(o.desired_version_id,o.desired_version_id)) p(version_id,current_id)
+ WHERE o.present AND p.version_id<>'' AND (p.version_id<>p.current_id OR (NOT o.was_gone AND o.gone))
+ ORDER BY o.organization,p.version_id
+ ON CONFLICT(organization,version_id) DO UPDATE SET version_id=EXCLUDED.version_id RETURNING 1
+)
+UPDATE queue_enrichment_records q SET version_id=o.version_id,desired_version_id=o.desired_version_id,
+ gone=o.gone,pending=o.enriching AND NOT o.gone
+FROM observed o
+WHERE (SELECT count(*) FROM purged)>=0 AND q.ctid=o.tid
+ AND (q.organization,q.record_id)=(o.organization,o.record_id)
+ AND (q.version_id,q.desired_version_id,q.gone,q.pending)
+ IS DISTINCT FROM (o.version_id,o.desired_version_id,o.gone,o.enriching AND NOT o.gone)`,
 	markObservedRecordsSQL,
 }
 
