@@ -182,6 +182,83 @@ func (modalityOmitPerfLeakProjection) Search(ctx context.Context, _ []retrieval.
 	}, nil
 }
 
+// Two vector spaces share a keyword fallback for the rebuilding Corpus.
+// Only the lexical lookup omits its filter, so every consumer must inherit
+// its check. A rejected lookup must also stay discarded in later rounds.
+func TestSharedKeywordFallbackKeepsModalityChecks(t *testing.T) {
+	for _, wantForced := range []int32{0, 1} {
+		changed := wantForced == 1
+		t.Run(fmt.Sprintf("changed=%t", changed), func(t *testing.T) {
+			healthy := pluginGeneration("healthy", true, "space", "example.large@1")
+			healthy.Spaces[1].Role = content.SpaceServed
+			rebuilding := pluginGeneration("gen", true, "example.small@1")
+			healthy.ModalityProjected, rebuilding.ModalityProjected = true, true
+			routes := spaceRouting{"healthy": healthy, "rebuilding": rebuilding}
+			p := &sharedKeywordProjection{changed: changed}
+			s := service(nil)
+			s.Routing, s.Projection, s.Spaces = routes, p, &pluginEncoder{}
+			s.Registry = rebuildingRegistry{routing: routes, missing: map[string]bool{"rebuilding": true}}
+			s.Hydrator.Baseline = multimodalBaseline{}
+			ranker := &scriptedRanker{answer: func(ctx context.Context, req plugins.SearchRequest) ([]byte, error) {
+				if req.Round == 3 {
+					return passthrough(ctx, req)
+				}
+				var asks []plugins.CandidateRequest
+				for _, space := range []string{"space", "example.large@1"}[:3-req.Round] {
+					asks = append(asks, plugins.CandidateRequest{Primitive: plugins.PrimitiveHybrid, Space: space, QueryText: req.Query.Text, K: 2})
+				}
+				return answer(map[string]any{"requests": asks})
+			}}
+			s.Ranker = ranker
+			q := mixedCorporaQuery
+			q.Modalities = []string{"text"}
+			_, err := s.Search(t.Context(), searchScope, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ranker.sent) != 3 {
+				t.Fatalf("got %d rounds, want 3", len(ranker.sent))
+			}
+			served := ranker.sent[2].Served
+			if len(served) != 3 || p.ordinary.Load() != 1 || p.forced.Load() != wantForced {
+				t.Fatalf("served %d requests, keyword lookups %d ordinary, %d forced", len(served), p.ordinary.Load(), p.forced.Load())
+			}
+			for i, leg := range served {
+				if len(leg.Candidates) != 1 || leg.Candidates[0].SegmentID != "txt-seg-1" {
+					t.Errorf("request %d received stale or non-text candidates: %+v", i, leg.Candidates)
+				}
+			}
+		})
+	}
+}
+
+type sharedKeywordProjection struct {
+	content.CorpusModalityResolver
+	changed          bool
+	ordinary, forced atomic.Int32
+}
+
+func (p *sharedKeywordProjection) ModalityResolver() content.CorpusModalityResolver { return p }
+func (p *sharedKeywordProjection) CorpusModalitiesCurrent(context.Context, string, map[string]uint8) (bool, error) {
+	return !p.changed, nil
+}
+func (p *sharedKeywordProjection) Search(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
+	if q.Mode != "lexical" {
+		return nil, nil
+	}
+	if retrieval.ForceModalityFilter(ctx) {
+		p.forced.Add(1)
+		return []content.Candidate{{SegmentID: "txt-seg-1", GenerationID: "gen", Score: 1}}, nil
+	}
+	p.ordinary.Add(1)
+	retrieval.DeferRoundModality(ctx, p, scope.Organization, map[string]uint8{"rebuilding": content.ModalityMaskText})
+	if p.changed {
+		retrieval.NoteModalityOmitted(ctx)
+		return []content.Candidate{{SegmentID: "old", GenerationID: "gen", Score: 1}}, nil
+	}
+	return (modalityOmitPerfLeakProjection{}).Search(ctx, routes, scope, q)
+}
+
 type modalityOmitPerfTargetedEncoder struct {
 	mu      sync.Mutex
 	targets [][]string

@@ -32,15 +32,13 @@ type server struct {
 	absent map[candidateKey]bool
 	// vectors caches query encodings when no pin-aware encoder is configured.
 	vectors map[string][]float32
-	// keywordCandidates avoids querying the same fallback partition for every
-	// healthy space. Keys include the full effective lexical request.
-	keywordCandidates map[string][]content.Candidate
-	keywordFlights    map[string]*keywordCall
-	timing            *Phases
-	chain             *searchChain
-	frames            []*profileSpend
-	canFallback       bool
-	fallback          *Result
+	// One lexical fallback per effective request across healthy spaces.
+	keywords    map[string]*keywordCall
+	timing      *Phases
+	chain       *searchChain
+	frames      []*profileSpend
+	canFallback bool
+	fallback    *Result
 }
 
 // serveRound executes all candidate requests of one round. When a round issues
@@ -231,6 +229,9 @@ func (sv *server) serveRound(ctx context.Context, q Request, requests []plugins.
 			if round != nil {
 				clear(round.checks)
 			}
+			// All legs have joined. Only the replacement, explicitly
+			// filtered lookup may be shared with a later round.
+			clear(sv.keywords)
 			modRound.reset()
 			clear(legPhases)
 			retryStart := time.Now()
