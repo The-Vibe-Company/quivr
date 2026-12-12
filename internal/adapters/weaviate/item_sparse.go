@@ -2,7 +2,6 @@ package weaviate
 
 import (
 	"context"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -35,9 +34,10 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 	requests := itemBM25(p, q.Query, q.KeywordMatch)
 	query := itemPassageTerms(q.Query, p.analyzers)
 	items := make(map[candidateID]content.Candidate, limit)
+	selectK := passageSelectionLimit(q, limit)
 	stopTarget := limit
 	if grouped {
-		stopTarget = min(limit, max(passageSelectionLimit(q, limit), q.Limit))
+		stopTarget = min(limit, max(selectK, q.Limit))
 	}
 	// An ownerless item may not yet have passages from the selected
 	// ingestion owner. Allow one refill at twice the candidate depth.
@@ -72,31 +72,16 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 		if len(ranked) > depth {
 			ranked = ranked[:depth]
 		}
+		reader := s.sparsePassages(collection, passageWhere, query, q, displayRows)
 		var rows []itemRow
 		var exhausted bool
-		if !grouped {
-			scanLimit := min(maxItemPassages, max(limit, topPassageScanLimit(len(ranked))))
-			rows, err = s.searchPinnedPassages(ctx, collection, passageWhere, versionFilter(ranked), passageOrder, scanLimit, len(ranked), false)
-			if err != nil {
-				return err
-			}
-			exhausted = len(rows) == scanLimit
-			if exhausted {
-				present, _ := groupPassageRows(rows)
-				bounded := ranked[:min(len(ranked), passageSelectionLimit(q, limit))]
-				if missing := missingCandidates(bounded, present); len(missing) > 0 {
-					recovered, err := s.recoverMissingPassages(ctx, collection, passageWhere, missing, passagesPerTopItem)
-					if err != nil {
-						return err
-					}
-					rows = append(rows, recovered...)
-				}
-			}
+		if grouped {
+			rows, exhausted, err = reader.grouped(ctx, ranked, selectK, stopTarget, densePassages)
 		} else {
-			rows, exhausted, err = s.selectSparseGroupedPassages(ctx, collection, passageWhere, ranked, query, passageSelectionLimit(q, limit), stopTarget, densePassages, q, displayRows)
-			if err != nil {
-				return err
-			}
+			rows, exhausted, err = reader.ungrouped(ctx, ranked, selectK, limit)
+		}
+		if err != nil {
+			return err
 		}
 		chosen := make(map[candidateID]struct{}, len(rows))
 		for _, row := range rows {
@@ -122,201 +107,6 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 		}
 	}
 	return nil
-}
-
-func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere passageFilter, ranked []content.Candidate, query []passageTerms, selectK, minTotal int, densePassages func() map[candidateID]content.Candidate, q retrieval.Request, displayRows map[displayRowID]itemRow) ([]itemRow, bool, error) {
-	topCount := min(len(ranked), selectK)
-	top := ranked[:topCount]
-	tail := ranked[topCount:]
-
-	var denseMap map[candidateID]content.Candidate
-	if densePassages != nil {
-		// Waiting for the dense leg lets allDense skip the sparse top-passage
-		// scan on compact indexes, reducing measured hybrid RPCs from 5.56 to
-		// 4.00 and p95 latency by 34% to 40%.
-		denseMap = densePassages()
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
-		}
-	}
-	// A dense representative can supply every top item without a passage
-	// scan. For partial coverage, retain the full Version filter: removing
-	// just some Versions could move the old shared scan's cutoff within a
-	// high-passage Version, changing its representative.
-	allDense := len(top) > 0
-	for _, c := range top {
-		if _, ok := denseMap[candidateKey(c, true)]; !ok {
-			allDense = false
-			break
-		}
-	}
-
-	var topRows []itemRow
-	var inline bool
-	topLimit := topPassageScanLimit(len(top))
-	if len(top) > 0 && !allDense {
-		topPin := versionFilter(top)
-		topRows, inline = s.smallSparsePassageWindow(ctx, collection, passageWhere, topPin, len(top), topLimit)
-		if !inline && len(top) > maxInlineSparseVersions && s.grpc != nil && topLimit <= maxTopKPassageScan && slices.Equal(q.Modalities, []string{"image"}) &&
-			!slices.Contains(s.cachedDisplayFields(collection), compactDisplayProperty) {
-			topRows, inline = s.photoSparsePassageWindow(ctx, collection, and(passageWhere.exact, topPin), topLimit)
-		}
-		if !inline {
-			var err error
-			topRows, err = s.searchPinnedPassages(ctx, collection, passageWhere, topPin, passageOrder, topLimit, len(top), false)
-			if err != nil {
-				return nil, false, err
-			}
-		}
-	}
-	best, ambiguous := groupPassageRows(topRows)
-	for _, c := range top {
-		key := candidateKey(c, true)
-		if d, ok := denseMap[key]; ok {
-			delete(ambiguous, key)
-			if _, present := best[key]; !present {
-				best[key] = itemRow{SegmentID: d.SegmentID, GenerationID: d.GenerationID, VersionID: d.VersionID}
-			}
-		}
-	}
-	if inline {
-		for key, group := range ambiguous {
-			best[key] = pickBestPassage(group, query)
-		}
-		clear(ambiguous)
-		if q.IncludeLead {
-			for _, row := range topRows {
-				row.rememberDisplay(displayRows)
-			}
-		}
-	}
-
-	// If a high-passage version filled the shared segmentId-ordered scan cap,
-	// recover omitted top-ranked versions individually so none are starved.
-	if topLimit > 0 && len(topRows) == topLimit {
-		if missingTop := missingCandidates(top, best); len(missingTop) > 0 {
-			recovered, err := s.recoverMissingPassages(ctx, collection, passageWhere, missingTop, passagesPerTopItem)
-			if err != nil {
-				return nil, false, err
-			}
-			addPassageRows(best, ambiguous, recovered)
-			for key := range denseMap {
-				delete(ambiguous, key)
-			}
-		}
-	}
-
-	topCovered := 0
-	for _, c := range top {
-		if _, ok := best[candidateKey(c, true)]; ok {
-			topCovered++
-		}
-	}
-
-	var tailNeed []content.Candidate
-	for _, c := range tail {
-		key := candidateKey(c, true)
-		if denseMap != nil {
-			if d, ok := denseMap[key]; ok {
-				best[key] = itemRow{SegmentID: d.SegmentID, GenerationID: d.GenerationID, VersionID: d.VersionID}
-				continue
-			}
-		}
-		tailNeed = append(tailNeed, c)
-	}
-
-	var exhausted bool
-	// Skip tail passage scans once topCovered already satisfies selectK and
-	// the caller's requested candidate count (minTotal). Tail items that also
-	// matched dense were already populated from denseMap above.
-	needTail := len(tailNeed) > 0 && (topCovered < selectK || len(best) < minTotal)
-	if needTail {
-		tailLimit := tailPassageScanLimit(len(tailNeed))
-		tailPin := versionFilter(tailNeed)
-		fetchTail := func(tailCtx context.Context, perMissing int) (map[candidateID]itemRow, map[candidateID][]itemRow, error) {
-			tailRows, err := s.searchPinnedPassages(tailCtx, collection, passageWhere, tailPin, passageOrder, tailLimit, len(tailNeed), false)
-			if err != nil {
-				return nil, nil, err
-			}
-			tailBest, tailAmbiguous := groupPassageRows(tailRows)
-			if len(tailRows) == tailLimit {
-				if missingTail := missingCandidates(tailNeed, tailBest); len(missingTail) > 0 {
-					recovered, err := s.recoverMissingPassages(tailCtx, collection, passageWhere, missingTail, perMissing)
-					if err != nil {
-						return nil, nil, err
-					}
-					addPassageRows(tailBest, tailAmbiguous, recovered)
-				}
-			}
-			return tailBest, tailAmbiguous, nil
-		}
-		if topCovered >= selectK {
-			var tailBest map[candidateID]itemRow
-			var textExhausted bool
-			group, gctx := errgroup.WithContext(ctx)
-			goRecover(gctx, group, "resolve_ambiguous_passages", func() error {
-				var err error
-				textExhausted, err = s.resolveAmbiguousPassages(gctx, collection, passageWhere, best, ambiguous, query)
-				return err
-			})
-			goRecover(gctx, group, "fetch_tail_passages", func() error {
-				var err error
-				tailBest, _, err = fetchTail(gctx, 1)
-				return err
-			})
-			if err := group.Wait(); err != nil {
-				return nil, false, err
-			}
-			exhausted = textExhausted
-			for key, row := range tailBest {
-				if _, ok := best[key]; !ok {
-					best[key] = row
-				}
-			}
-		} else {
-			tailBest, tailAmbiguous, err := fetchTail(ctx, passagesPerTopItem)
-			if err != nil {
-				return nil, false, err
-			}
-			for _, c := range tail {
-				key := candidateKey(c, true)
-				if _, already := best[key]; already {
-					if topCovered < selectK {
-						topCovered++
-					}
-					continue
-				}
-				row, ok := tailBest[key]
-				if !ok {
-					continue
-				}
-				best[key] = row
-				if topCovered < selectK {
-					if g := tailAmbiguous[key]; len(g) > 0 {
-						ambiguous[key] = g
-					}
-					topCovered++
-				}
-			}
-			textExhausted, err := s.resolveAmbiguousPassages(ctx, collection, passageWhere, best, ambiguous, query)
-			if err != nil {
-				return nil, false, err
-			}
-			exhausted = textExhausted
-		}
-	} else {
-		textExhausted, err := s.resolveAmbiguousPassages(ctx, collection, passageWhere, best, ambiguous, query)
-		if err != nil {
-			return nil, false, err
-		}
-		exhausted = textExhausted
-	}
-
-	selected := make([]itemRow, 0, len(best))
-	for _, row := range best {
-		selected = append(selected, row)
-	}
-	return selected, exhausted, nil
 }
 
 // Read text with the ordered image window when the version count exceeds

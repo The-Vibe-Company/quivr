@@ -204,8 +204,9 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 			if tc.photo {
 				q.Modalities = []string{"image"}
 			}
-			rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, exactPassageFilter(equal(itemKind, segmentKind)),
-				top, itemPassageTerms("harbour inspection", nil), 1, 1, nil, q, nil)
+			reader := store.sparsePassages(collection, exactPassageFilter(equal(itemKind, segmentKind)),
+				itemPassageTerms("harbour inspection", nil), q, nil)
+			rows, exhausted, err := reader.grouped(t.Context(), top, 1, 1, nil)
 			if err != nil || exhausted || len(rows) != 1 || rows[0].SegmentID != wantSegment ||
 				rows[0].Text != wantText || !rows[0].passageTextRead || (rows[0].CompactDisplay != "") != tc.compact || calls != tc.wantCalls {
 				t.Fatalf("selected %+v after %d calls, exhausted=%t, err=%v", rows, calls, exhausted, err)
@@ -242,8 +243,9 @@ func TestSmallSparseWindowScoresCompleteCopiesAndRescansDuplicates(t *testing.T)
 			}
 			return &pb.SearchReply{Results: results}, nil
 		}}
-		rows, exhausted, err := store.selectSparseGroupedPassages(t.Context(), collection, exactPassageFilter(equal(itemKind, segmentKind)),
-			top, itemPassageTerms("harbour", nil), len(top), len(top), nil, retrieval.Request{Modalities: []string{"image"}}, nil)
+		reader := store.sparsePassages(collection, exactPassageFilter(equal(itemKind, segmentKind)),
+			itemPassageTerms("harbour", nil), retrieval.Request{Modalities: []string{"image"}}, nil)
+		rows, exhausted, err := reader.grouped(t.Context(), top, len(top), len(top), nil)
 		if err != nil || exhausted || len(rows) != len(top) || calls != 1 {
 			t.Fatalf("selected %d/%d rows after %d calls, exhausted=%t, err=%v", len(rows), len(top), calls, exhausted, err)
 		}
