@@ -8,12 +8,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	transport "github.com/The-Vibe-Company/quivr/internal/transport/generated"
 	"github.com/The-Vibe-Company/quivr/internal/uploads"
 )
 
@@ -62,9 +64,8 @@ func newBenchAPI(b *testing.B, options ...Option) (*API, corpus.Scope) {
 	return api, scope
 }
 
-func buildBatchPayload(b *testing.B, count, textBytes int) []byte {
-	b.Helper()
-	text := strings.Repeat("a", textBytes)
+func buildBatchPayload(t testing.TB, count int, text string) []byte {
+	t.Helper()
 	items := make([]map[string]any, count)
 	for i := range items {
 		items[i] = map[string]any{
@@ -82,7 +83,7 @@ func buildBatchPayload(b *testing.B, count, textBytes int) []byte {
 	}
 	payload, err := json.Marshal(map[string]any{"items": items})
 	if err != nil {
-		b.Fatal(err)
+		t.Fatal(err)
 	}
 	return payload
 }
@@ -90,8 +91,19 @@ func buildBatchPayload(b *testing.B, count, textBytes int) []byte {
 // BenchmarkBatchDecode measures end-to-end HTTP batch envelope + per-entry
 // decoding and validation for 100 entries x ~4 KB (~400 KB payload).
 func BenchmarkBatchDecode(b *testing.B) {
+	benchmarkBatchDecode(b, false)
+}
+
+// BenchmarkChunkedBatchDecode exercises the same payload without a known
+// length, including admission as the body grows.
+func BenchmarkChunkedBatchDecode(b *testing.B) {
+	benchmarkBatchDecode(b, true)
+}
+
+func benchmarkBatchDecode(b *testing.B, chunked bool) {
+	const entries = 100
 	api, scope := newBenchAPI(b)
-	payload := buildBatchPayload(b, 100, 3960)
+	payload := buildBatchPayload(b, entries, strings.Repeat("a", 3960))
 	b.SetBytes(int64(len(payload)))
 
 	reader := bytes.NewReader(payload)
@@ -100,14 +112,31 @@ func BenchmarkBatchDecode(b *testing.B) {
 		b.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	w := &discardResponseWriter{header: make(http.Header, 4)}
+	req.ContentLength = int64(len(payload))
+	if chunked {
+		req.ContentLength = -1
+	}
 
+	// HTTP 200 can contain per-entry refusals. Check the fixture once
+	// before timing so a rejected entry cannot look like faster decoding.
+	check := httptest.NewRecorder()
+	api.handleIngestBatch(check, req, scope)
+	var result transport.BatchResult
+	if err := json.Unmarshal(check.Body.Bytes(), &result); err != nil || len(result.Items) != entries {
+		b.Fatalf("decoded %d of %d benchmark entries, status %d, error %v", len(result.Items), entries, check.Code, err)
+	}
+	for i, item := range result.Items {
+		if item.Index != i || item.Receipt == nil || item.Error != nil {
+			b.Fatalf("entry %d: want accepted receipt, got index %d, error %+v", i, item.Index, item.Error)
+		}
+	}
+
+	w := &discardResponseWriter{header: make(http.Header, 4)}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		reader.Reset(payload)
 		req.Body = io.NopCloser(reader)
-		req.ContentLength = int64(len(payload))
 		w.status = 0
 		api.handleIngestBatch(w, req, scope)
 		if w.status != http.StatusOK {
@@ -120,7 +149,7 @@ func BenchmarkBatchDecode(b *testing.B) {
 // throughput across goroutines.
 func BenchmarkIngestAdmission(b *testing.B) {
 	api, scope := newBenchAPI(b)
-	payload := buildBatchPayload(b, 1, 256)
+	payload := buildBatchPayload(b, 1, strings.Repeat("a", 256))
 	b.SetBytes(int64(len(payload)))
 
 	b.ReportAllocs()
