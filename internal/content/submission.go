@@ -12,6 +12,11 @@ const (
 	batchEntryTimeout    = 5 * time.Second
 	batchFallbackReserve = time.Second
 	batchLockWait        = 250 * time.Millisecond
+
+	// A small request can expand to 50 MiB of verified text. Keep each
+	// speculative write within an ordinary inline batch's working size
+	// so one transaction cannot spend every entry's recovery time.
+	batchTextBytes = 10 << 20
 )
 
 // Submitter is a command path bound to the authenticated request's scope.
@@ -53,8 +58,12 @@ func (s Submitter) AcceptBatch(ctx context.Context, commands []Command) []Accept
 }
 
 func (s Submitter) acceptBatchGroup(ctx context.Context, store firstRevisionStore, commands []Command, results []AcceptanceResult) {
-	prepared := make([]Command, 0, len(commands))
-	entries := make([]preparedEntry, 0, len(commands))
+	batch := preparedBatch{
+		service: &s.service, scope: s.scope, store: store, results: results,
+		commands: make([]Command, 0, len(commands)),
+		entries:  make([]preparedEntry, 0, len(commands)),
+	}
+	pendingBytes := 0
 	for i, c := range commands {
 		if err := ctx.Err(); err != nil {
 			results[i].Err = err
@@ -69,13 +78,23 @@ func (s Submitter) acceptBatchGroup(ctx context.Context, store firstRevisionStor
 			results[i].Err = err
 			continue
 		}
-		prepared = append(prepared, c)
-		entries = append(entries, preparedEntry{index: i, remaining: batchEntryTimeout - time.Since(start)})
-	}
-
-	batch := preparedBatch{
-		service: &s.service, scope: s.scope, store: store,
-		commands: prepared, entries: entries, results: results,
+		entry := preparedEntry{index: i, remaining: batchEntryTimeout - time.Since(start)}
+		size := len(c.Content.Text)
+		if c.Manifest != nil {
+			for _, part := range c.Manifest.Parts {
+				size += len(part.Content.Text)
+			}
+		}
+		if len(batch.commands) > 0 && pendingBytes+size > batchTextBytes {
+			batch.accept(ctx)
+			clear(batch.commands)
+			batch.commands = batch.commands[:0]
+			batch.entries = batch.entries[:0]
+			pendingBytes = 0
+		}
+		batch.commands = append(batch.commands, c)
+		batch.entries = append(batch.entries, entry)
+		pendingBytes += size
 	}
 	batch.accept(ctx)
 }

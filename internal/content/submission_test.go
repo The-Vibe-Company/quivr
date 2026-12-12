@@ -1,6 +1,7 @@
 package content_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,7 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 		name        string
 		count       int
 		enforced    bool
+		blobs       bool
 		repeated    bool
 		conflict    string
 		misses      [][]bool
@@ -41,6 +43,7 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 		wantSingles []int
 	}{
 		{name: "bounded independent transactions", count: 27, wantBatches: []int{25, 2}},
+		{name: "verified text expands beyond one write", count: 7, blobs: true, wantBatches: []int{5, 2}},
 		{name: "concurrent winner invalidates candidates", count: 5, conflict: "request-1",
 			misses:      [][]bool{{true, false, true, true, true}, {false, true, true}},
 			wantBatches: []int{5, 3}, wantSingles: []int{0, 1, 2, 3, 4}},
@@ -96,6 +99,19 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 				},
 			}
 			service := content.Service{Submissions: store, Received: func(_, namespace string) { received = append(received, namespace) }}
+			if tc.blobs {
+				// Seven small references expand to 14 MiB after verification.
+				data := bytes.Repeat([]byte("x"), 2<<20)
+				ref := blobCommand().Content
+				service.Blobs = stubBlobs{data: data}
+				service.BlobSource = stubSource{verified: content.VerifiedBlob{
+					ID: ref.BlobID, MediaType: ref.MediaType,
+					Blob: content.Blob{Key: "text", SHA256: content.Hash(data), Size: int64(len(data))},
+				}}
+				for i := range commands {
+					commands[i].Content = ref
+				}
+			}
 			writeOnly := scope()
 			writeOnly.Actions = []string{"content:write"}
 			ctx := t.Context()
