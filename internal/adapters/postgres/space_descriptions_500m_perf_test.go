@@ -385,12 +385,30 @@ VALUES
 	cfg := basePool.Config()
 	cfg.MaxConns, cfg.MinConns = 1, 0
 	cfg.ConnConfig.Tracer = tracer
+	if IsolatedAdapterDatabases() {
+		// Make the default PostgreSQL compiler consider even this small
+		// fixture. The real presence probe can exceed its cost threshold
+		// before the background indexes arrive.
+		exec("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+		cfg.ConnConfig.RuntimeParams["jit"] = "on"
+		cfg.ConnConfig.RuntimeParams["jit_above_cost"] = "0"
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
 	store := SpaceStore{Pool: pool}
+
+	// Read the same noncanonical generation without a server-side type
+	// description. The client must still send the space and route as JSON.
+	unprepared := basePool.Config()
+	unprepared.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	direct, err := pgxpool.NewWithConfig(ctx, unprepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(direct.Close)
 
 	for _, delegated := range []bool{false, true} {
 		t.Run(fmt.Sprintf("delegated=%t", delegated), func(t *testing.T) {
@@ -420,14 +438,32 @@ VALUES
 				}
 			}
 
+			if IsolatedAdapterDatabases() && !delegated {
+				var calls, compiled int
+				err := basePool.QueryRow(ctx, `SELECT sum(calls)::int, sum(jit_functions)::int
+ FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+ AND query ILIKE '%vector_spaces%' AND query ILIKE '%projection_coverage%'`).Scan(&calls, &compiled)
+				if err != nil || calls < 2 || compiled != 0 {
+					t.Fatalf("single and batched descriptions: calls=%d JIT functions=%d err=%v", calls, compiled, err)
+				}
+				var jit bool
+				if err := pool.QueryRow(ctx, "SELECT current_setting('jit')::bool").Scan(&jit); err != nil || !jit {
+					t.Fatalf("description changed the next request's JIT setting: jit=%v err=%v", jit, err)
+				}
+			}
+
 			// Including mixed-case JSON corpus works on MaxConns=1 without deadlocking.
 			allGens, allSpaces, err := store.DescribeVectorSpacesBatch(runCtx, "example", corpora)
 			if err != nil {
 				t.Fatalf("DescribeVectorSpacesBatch(all): %v", err)
 			}
-			wantMixedG, wantMixedS, err := store.DescribeVectorSpaces(runCtx, "example", "batch-mixed")
+			wantMixedG, wantMixedS, err := (SpaceStore{Pool: direct}).DescribeVectorSpaces(runCtx, "example", "batch-mixed")
 			if err != nil {
 				t.Fatalf("DescribeVectorSpaces(batch-mixed): %v", err)
+			}
+			if wantMixedG.ID != "gen-mixed" || len(wantMixedS) != 1 || wantMixedS[0].ID != "served" ||
+				wantMixedS[0].ServingSegments == nil || *wantMixedS[0].ServingSegments != 1 {
+				t.Fatalf("mixed-case generation lost its served space: %+v %+v", wantMixedG, wantMixedS)
 			}
 			if !reflect.DeepEqual(allGens["batch-mixed"], wantMixedG) || !reflect.DeepEqual(allSpaces["batch-mixed"], wantMixedS) {
 				t.Fatalf("batch-mixed mismatch:\n got g=%+v s=%+v\nwant g=%+v s=%+v",

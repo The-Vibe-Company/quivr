@@ -8,12 +8,9 @@ import (
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
 	"github.com/jackc/pgx/v5"
 )
-
-type batchSender interface {
-	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
-}
 
 type scannedVectorSpaceDescription struct {
 	row       generationRow
@@ -28,17 +25,37 @@ type scannedVectorSpaceDescription struct {
 // the Corpus eligibility probe come from one statement: one round trip and
 // one snapshot per Corpus.
 func (s SpaceStore) DescribeVectorSpaces(ctx context.Context, org, corpusID string) (content.Generation, []content.SpaceCoverage, error) {
-	args := []any{org, corpusID}
+	scanned, err := s.readDescriptions(ctx, org, []string{corpusID})
+	if err != nil {
+		return content.Generation{}, nil, err
+	}
+	return s.finalizeVectorSpaceDescription(ctx, org, corpusID, scanned[0])
+}
+
+// Repeated seeks in the owner probe can look expensive to PostgreSQL
+// before the background indexes are ready. Compiling that plan can cost
+// more than a second even when the owner gate stops at the first row.
+// A pool batch owns one implicit transaction. Scope the setting to that
+// transaction and leave a caller's audit transaction unchanged.
+func (s SpaceStore) readDescriptions(ctx context.Context, org string, ids []string) ([]scannedVectorSpaceDescription, error) {
+	db := database(ctx, s.Pool)
+	batch := &pgx.Batch{}
+	if db == s.Pool {
+		batch.Queue("SET LOCAL jit=off")
+	}
+	args := []any{org, ""}
 	sql := describeVectorSpacesSQL(ctx, &args)
-	rows, err := database(ctx, s.Pool).Query(ctx, sql, args...)
-	if err != nil {
-		return content.Generation{}, nil, err
+	scanned := make([]scannedVectorSpaceDescription, len(ids))
+	for i, id := range ids {
+		params := slices.Clone(args)
+		params[1] = id
+		batch.Queue(sql, params...).Query(func(rows pgx.Rows) error {
+			var err error
+			scanned[i], err = scanVectorSpaceDescription(rows)
+			return err
+		})
 	}
-	scanned, err := scanVectorSpaceDescription(rows)
-	if err != nil {
-		return content.Generation{}, nil, err
-	}
-	return s.finalizeVectorSpaceDescription(ctx, org, corpusID, scanned)
+	return scanned, db.SendBatch(ctx, batch).Close()
 }
 
 // DescribeVectorSpacesBatch describes multiple Corpora's vector spaces in one
@@ -60,62 +77,9 @@ func (s SpaceStore) DescribeVectorSpacesBatch(ctx context.Context, org string, c
 		seen[corpusID] = struct{}{}
 		unique = append(unique, corpusID)
 	}
-	if len(unique) == 1 {
-		g, cov, err := s.DescribeVectorSpaces(ctx, org, unique[0])
-		if err != nil {
-			return nil, nil, err
-		}
-		gens[unique[0]] = g
-		spaces[unique[0]] = cov
-		return gens, spaces, nil
-	}
-	db := database(ctx, s.Pool)
-	sender, ok := db.(batchSender)
-	if !ok {
-		for _, corpusID := range unique {
-			g, cov, err := s.DescribeVectorSpaces(ctx, org, corpusID)
-			if err != nil {
-				return nil, nil, err
-			}
-			gens[corpusID] = g
-			spaces[corpusID] = cov
-		}
-		return gens, spaces, nil
-	}
-	baseArgs := []any{org, ""}
-	sql := describeVectorSpacesSQL(ctx, &baseArgs)
-	batch := &pgx.Batch{}
-	for _, corpusID := range unique {
-		qArgs := slices.Clone(baseArgs)
-		qArgs[1] = corpusID
-		batch.Queue(sql, qArgs...)
-	}
-	results := sender.SendBatch(ctx, batch)
-	scanned := make([]scannedVectorSpaceDescription, len(unique))
-	var firstErr error
-	for i := range unique {
-		rows, err := results.Query()
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			break
-		}
-		sc, err := scanVectorSpaceDescription(rows)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			break
-		}
-		scanned[i] = sc
-	}
-	closeErr := results.Close()
-	if firstErr != nil {
-		return nil, nil, firstErr
-	}
-	if closeErr != nil {
-		return nil, nil, closeErr
+	scanned, err := s.readDescriptions(ctx, org, unique)
+	if err != nil {
+		return nil, nil, err
 	}
 	for i, corpusID := range unique {
 		g, cov, err := s.finalizeVectorSpaceDescription(ctx, org, corpusID, scanned[i])
@@ -244,7 +208,9 @@ func (s SpaceStore) describeSpace(ctx context.Context, org, corpusID string, g c
 		return d, err
 	}
 	present := false
-	args := []any{org, corpusID, g.ID, d.coverage.OwnerPluginID, id, spaces, routing}
+	// Unprepared pgx modes encode []byte as bytea. These parameters
+	// are JSON text even when the server does not describe their types.
+	args := []any{org, corpusID, g.ID, d.coverage.OwnerPluginID, id, string(spaces), string(routing)}
 	decoded := `(SELECT eg.id,eg.space_id,eg.coverage_routed,$7::jsonb AS ingestion_routing,$6::jsonb AS spaces FROM ` + effectiveGenerationsSQL + ` eg)`
 	sql := presenceVisibility(ctx, spaceOwnerPresence(decoded, "$3", "$4", "$5"), &args)
 	err = database(ctx, s.Pool).QueryRow(ctx, sql, args...).Scan(&present)
@@ -252,17 +218,34 @@ func (s SpaceStore) describeSpace(ctx context.Context, org, corpusID string, g c
 	return d, err
 }
 
-// describeVectorSpacesSQL reads the generation routed for Corpus $2 of
+// The only variable part of the description is whether both presence
+// probes need a visibility predicate. Keep caller values out of the SQL.
+var (
+	allSpacesDescriptionSQL     = buildSpaceDescriptionSQL("", "")
+	visibleSpacesDescriptionSQL = buildSpaceDescriptionSQL(
+		" AND "+recordVisibilitySQL("r", "$3"), " AND "+recordVisibilitySQL("r", "$4"))
+)
+
+func describeVectorSpacesSQL(ctx context.Context, args *[]any) string {
+	principals, enforced := visibility.Principals(ctx)
+	if !enforced {
+		return allSpacesDescriptionSQL
+	}
+	*args = append(*args, principals, principals)
+	return visibleSpacesDescriptionSQL
+}
+
+// buildSpaceDescriptionSQL reads the generation routed for Corpus $2 of
 // Organization $1, then one row per space it carries (content.Generation's
 // VectorSpaces, from the same JSON): the registry row, whether
 // the generation serves the space (content.Generation's Serves), and owner
 // presence. Every row carries Corpus eligibility, evaluated once and only
 // when a served owner is absent. An unregistered space keeps zero metadata.
-func describeVectorSpacesSQL(ctx context.Context, args *[]any) string {
+func buildSpaceDescriptionSQL(ownerFilter, eligibilityFilter string) string {
 	const spaces = `(CASE WHEN jsonb_typeof(routed.spaces)='array' THEN routed.spaces ELSE '[]' END)`
 	const projected = `(routed.spaces_projected AND jsonb_array_length(` + spaces + `)>0)`
-	presence := presenceVisibility(ctx, spaceOwnerPresence(effectiveGenerationsSQL, "routed.id", "vs.owner_plugin_id", "listed.id"), args)
-	eligibility := presenceVisibility(ctx, corpusEligibilityPresenceSQL, args)
+	presence := filterPresence(spaceOwnerPresence(effectiveGenerationsSQL, "routed.id", "vs.owner_plugin_id", "listed.id"), ownerFilter)
+	eligibility := filterPresence(corpusEligibilityPresenceSQL, eligibilityFilter)
 	return `WITH routed AS MATERIALIZED (` + routedGenerationQuerySQL + `
 ), listed AS MATERIALIZED (
  SELECT l.id FROM routed CROSS JOIN LATERAL (
@@ -387,5 +370,9 @@ const corpusEligibilityPresenceSQL = `SELECT EXISTS(
 
 // Both presence queries end in the closing parenthesis of their EXISTS.
 func presenceVisibility(ctx context.Context, sql string, args *[]any) string {
-	return strings.TrimSuffix(sql, ")") + visibilityPredicate(ctx, args, "r") + ")"
+	return filterPresence(sql, visibilityPredicate(ctx, args, "r"))
+}
+
+func filterPresence(sql, predicate string) string {
+	return strings.TrimSuffix(sql, ")") + predicate + ")"
 }

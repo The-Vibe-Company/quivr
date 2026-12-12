@@ -24,6 +24,7 @@ type auditTransaction struct {
 // commands (including existing nested transactions) to the request transaction.
 type transactionalDatabase interface {
 	querier
+	SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
 	Begin(context.Context) (pgx.Tx, error)
 }
 
