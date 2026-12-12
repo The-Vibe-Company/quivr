@@ -39,9 +39,9 @@ func (p *sparsePassages) ungrouped(ctx context.Context, ranked []content.Candida
 	if err != nil || len(rows) != scanLimit {
 		return rows, false, err
 	}
-	present, _ := groupPassageRows(rows)
+	present := groupPassageRows(rows, min(len(rows), len(ranked)))
 	bounded := ranked[:min(len(ranked), selectK)]
-	if missing := missingCandidates(bounded, present); len(missing) > 0 {
+	if missing := present.missing(bounded); len(missing) > 0 {
 		recovered, err := p.store.recoverMissingPassages(ctx, p.collection, p.where, missing, passagesPerTopItem)
 		if err != nil {
 			return nil, false, err
@@ -64,11 +64,11 @@ func (p *sparsePassages) grouped(ctx context.Context, ranked []content.Candidate
 	}
 	split := min(len(ranked), selectK)
 	top, tail := ranked[:split], ranked[split:]
-	choices, err := p.readTop(ctx, top, dense)
+	choices, err := p.readTop(ctx, top, dense, coveredVersions(tail, dense))
 	if err != nil {
 		return nil, false, err
 	}
-	covered := choices.covered(top)
+	covered := coveredVersions(top, choices.index)
 	needed := choices.addDenseTail(tail, dense, covered < selectK, minTotal)
 	var exhausted bool
 	switch {
@@ -79,7 +79,7 @@ func (p *sparsePassages) grouped(ctx context.Context, ranked []content.Candidate
 		exhausted, err = p.resolveWithTail(ctx, choices, needed)
 	default:
 		// A missing top Version can promote a tail item into the scoring window.
-		var more passageChoices
+		var more *passageChoices
 		more, err = p.readTail(ctx, needed, passagesPerTopItem)
 		if err == nil {
 			choices.promote(tail, more, selectK-covered)
@@ -89,26 +89,7 @@ func (p *sparsePassages) grouped(ctx context.Context, ranked []content.Candidate
 	if err != nil {
 		return nil, false, err
 	}
-	selected := make([]itemRow, 0, len(choices.best))
-	for _, row := range choices.best {
-		selected = append(selected, row)
-	}
-	return selected, exhausted, nil
-}
-
-type passageChoices struct {
-	best      map[candidateID]itemRow
-	ambiguous map[candidateID][]itemRow
-}
-
-func (g passageChoices) covered(items []content.Candidate) int {
-	n := 0
-	for i := range items {
-		if _, ok := g.best[candidateKey(items[i], true)]; ok {
-			n++
-		}
-	}
-	return n
+	return choices.rows, exhausted, nil
 }
 
 // A partially covered window must still scan every Version. Removing one
@@ -141,26 +122,25 @@ func denseRow(c content.Candidate) itemRow {
 	return itemRow{SegmentID: c.SegmentID, GenerationID: c.GenerationID, VersionID: c.VersionID}
 }
 
-func (p *sparsePassages) readTop(ctx context.Context, top []content.Candidate, dense map[candidateID]content.Candidate) (passageChoices, error) {
+func (p *sparsePassages) readTop(ctx context.Context, top []content.Candidate, dense map[candidateID]content.Candidate, tailMatches int) (*passageChoices, error) {
 	limit := topPassageScanLimit(len(top))
 	rows, inline, err := p.topWindow(ctx, top, dense, limit)
 	if err != nil {
-		return passageChoices{}, err
+		return nil, err
 	}
-	best, ambiguous := groupPassageRows(rows)
-	g := passageChoices{best, ambiguous}
+	g := groupPassageRows(rows, min(len(top), len(rows)+len(dense))+tailMatches)
 	for i := range top {
 		key := candidateKey(top[i], true)
 		if d, ok := dense[key]; ok {
 			delete(g.ambiguous, key)
-			if _, present := g.best[key]; !present {
-				g.best[key] = denseRow(d)
+			if _, present := g.index[key]; !present {
+				g.put(key, denseRow(d))
 			}
 		}
 	}
 	if inline {
 		for key, group := range g.ambiguous {
-			g.best[key] = pickBestPassage(group, p.query)
+			g.put(key, pickBestPassage(group, p.query))
 		}
 		clear(g.ambiguous)
 		if p.includeLead {
@@ -171,7 +151,7 @@ func (p *sparsePassages) readTop(ctx context.Context, top []content.Candidate, d
 	}
 	if limit > 0 && len(rows) == limit {
 		if err := p.recover(ctx, g, top, passagesPerTopItem, dense); err != nil {
-			return passageChoices{}, err
+			return nil, err
 		}
 	}
 	return g, nil
@@ -179,8 +159,8 @@ func (p *sparsePassages) readTop(ctx context.Context, top []content.Candidate, d
 
 // A full shared scan may contain only one high-passage Version. Recover
 // omitted Versions individually, with the original per-Version limits.
-func (p *sparsePassages) recover(ctx context.Context, g passageChoices, items []content.Candidate, limit int, dense map[candidateID]content.Candidate) error {
-	missing := missingCandidates(items, g.best)
+func (p *sparsePassages) recover(ctx context.Context, g *passageChoices, items []content.Candidate, limit int, dense map[candidateID]content.Candidate) error {
+	missing := g.missing(items)
 	if len(missing) == 0 {
 		return nil
 	}
@@ -188,7 +168,7 @@ func (p *sparsePassages) recover(ctx context.Context, g passageChoices, items []
 	if err != nil {
 		return err
 	}
-	addPassageRows(g.best, g.ambiguous, rows)
+	g.addRows(rows)
 	for key := range dense {
 		delete(g.ambiguous, key)
 	}
@@ -197,18 +177,18 @@ func (p *sparsePassages) recover(ctx context.Context, g passageChoices, items []
 
 // Always keep dense tail matches for fusion. Only build a filtered slice
 // when a tail read is necessary and some of its Versions are already known.
-func (g passageChoices) addDenseTail(tail []content.Candidate, dense map[candidateID]content.Candidate, needTop bool, minTotal int) []content.Candidate {
+func (g *passageChoices) addDenseTail(tail []content.Candidate, dense map[candidateID]content.Candidate, needTop bool, minTotal int) []content.Candidate {
 	supplied := 0
 	if len(dense) > 0 {
 		for i := range tail {
 			key := candidateKey(tail[i], true)
 			if d, ok := dense[key]; ok {
-				g.best[key] = denseRow(d)
+				g.put(key, denseRow(d))
 				supplied++
 			}
 		}
 	}
-	if supplied == len(tail) || (!needTop && len(g.best) >= minTotal) {
+	if supplied == len(tail) || (!needTop && len(g.rows) >= minTotal) {
 		return nil
 	}
 	if supplied == 0 {
@@ -223,29 +203,28 @@ func (g passageChoices) addDenseTail(tail []content.Candidate, dense map[candida
 	return needed
 }
 
-func (p *sparsePassages) readTail(ctx context.Context, needed []content.Candidate, perMissing int) (passageChoices, error) {
+func (p *sparsePassages) readTail(ctx context.Context, needed []content.Candidate, perMissing int) (*passageChoices, error) {
 	limit := tailPassageScanLimit(len(needed))
 	rows, err := p.scan(ctx, needed, limit)
 	if err != nil {
-		return passageChoices{}, err
+		return nil, err
 	}
-	best, ambiguous := groupPassageRows(rows)
-	g := passageChoices{best, ambiguous}
+	g := groupPassageRows(rows, min(len(needed), len(rows)))
 	if len(rows) == limit {
 		err = p.recover(ctx, g, needed, perMissing, nil)
 	}
 	return g, err
 }
 
-func (g passageChoices) promote(tail []content.Candidate, more passageChoices, slots int) {
+func (g *passageChoices) promote(tail []content.Candidate, more *passageChoices, slots int) {
 	for i := range tail {
 		key := candidateKey(tail[i], true)
-		if _, exists := g.best[key]; !exists {
-			row, found := more.best[key]
+		if _, exists := g.index[key]; !exists {
+			pos, found := more.index[key]
 			if !found {
 				continue
 			}
-			g.best[key] = row
+			g.put(key, more.rows[pos])
 			if group := more.ambiguous[key]; slots > 0 && len(group) > 0 {
 				g.ambiguous[key] = group
 			}
@@ -256,12 +235,8 @@ func (g passageChoices) promote(tail []content.Candidate, more passageChoices, s
 	}
 }
 
-func (p *sparsePassages) resolve(ctx context.Context, g passageChoices) (bool, error) {
-	return p.store.resolveAmbiguousPassages(ctx, p.collection, p.where, g.best, g.ambiguous, p.query)
-}
-
-func (p *sparsePassages) resolveWithTail(ctx context.Context, g passageChoices, needed []content.Candidate) (bool, error) {
-	var more passageChoices
+func (p *sparsePassages) resolveWithTail(ctx context.Context, g *passageChoices, needed []content.Candidate) (bool, error) {
+	var more *passageChoices
 	var exhausted bool
 	group, gctx := errgroup.WithContext(ctx)
 	goRecover(gctx, group, "resolve_ambiguous_passages", func() error {
@@ -277,9 +252,9 @@ func (p *sparsePassages) resolveWithTail(ctx context.Context, g passageChoices, 
 	if err := group.Wait(); err != nil {
 		return false, err
 	}
-	for key, row := range more.best {
-		if _, ok := g.best[key]; !ok {
-			g.best[key] = row
+	for key, pos := range more.index {
+		if _, ok := g.index[key]; !ok {
+			g.put(key, more.rows[pos])
 		}
 	}
 	return exhausted, nil
