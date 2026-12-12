@@ -180,6 +180,22 @@ func (p *sparsePassages) recover(ctx context.Context, g *passageChoices, items [
 	return nil
 }
 
+func (g *passageChoices) setDenseFallback(key candidateID, d content.Candidate) {
+	pos, present := g.index[key]
+	if !present {
+		g.appendRow(key, denseRow(d))
+		return
+	}
+	// A top Version can also occur in a tail generation. The first
+	// alternative may borrow the representative we're about to replace.
+	// Keep the text request pinned to the original sparse window.
+	if group := g.ambiguous[key]; len(group) > 0 && group[0] == &g.rows[pos] {
+		first := *group[0]
+		group[0] = &first
+	}
+	g.rows[pos] = denseRow(d)
+}
+
 // Always keep dense tail matches for fusion. Only build a filtered slice
 // when a tail read is necessary and some of its Versions are already known.
 func (g *passageChoices) addDenseTail(tail []content.Candidate, dense map[candidateID]content.Candidate, needTop bool, minTotal int) []content.Candidate {
@@ -188,11 +204,7 @@ func (g *passageChoices) addDenseTail(tail []content.Candidate, dense map[candid
 		for i := range tail {
 			key := candidateKey(tail[i], true)
 			if d, ok := dense[key]; ok {
-				if pos, ok := g.index[key]; ok {
-					g.rows[pos] = denseRow(d)
-				} else {
-					g.appendRow(key, denseRow(d))
-				}
+				g.setDenseFallback(key, d)
 				supplied++
 			}
 		}
