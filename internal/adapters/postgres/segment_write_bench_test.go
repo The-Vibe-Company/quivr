@@ -59,7 +59,7 @@ func isLockOnlySQL(sql string) bool {
 		strings.Contains(s, "insert into journal_request_claims") ||
 		(strings.Contains(s, "from journal_request_claims ") && strings.Contains(s, "for update")) ||
 		(strings.HasPrefix(s, "select id from record_versions ") && strings.HasSuffix(s, "for update")) ||
-		(strings.HasPrefix(s, "select r.id from records r ") && strings.HasSuffix(s, "for update of r"))
+		(strings.HasPrefix(s, "select r.id from ") && strings.Contains(s, " from records ") && strings.Contains(s, " for update"))
 }
 
 func (t *segmentWriteTracer) recordStmt(sql string, isBatchMember bool) {

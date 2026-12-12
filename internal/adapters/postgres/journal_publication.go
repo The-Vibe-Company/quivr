@@ -299,20 +299,27 @@ func routingLockBatch() *pgx.Batch {
 	return batch
 }
 
+// Before the first ANALYZE a join can scan every Version for each Record
+// in the organization. Resolve the unique Version first. As in group locks,
+// ordering a single-key array favors an index lookup on the full key.
+const publicationRecordSQL = `SELECT organization,record_id FROM record_versions
+ WHERE organization=$1 AND id=ANY(ARRAY[$2::text]) ORDER BY id`
+
 // The Version-to-Record identity is immutable. Acquire its Record after
 // the mode and routing fences and before any hash or mutable guard.
 func versionPublicationBatch(org, version string) *pgx.Batch {
 	batch := routingLockBatch()
 	batch.Queue(`INSERT INTO journal_request_claims(organization,family,request_key)
- SELECT organization,'record',record_id FROM record_versions
- WHERE organization=$1 AND id=$2 AND `+parallelJournalSQL+`
+ SELECT organization,'record',record_id FROM (`+publicationRecordSQL+`) v WHERE `+parallelJournalSQL+`
  ON CONFLICT(organization,family,request_key) DO NOTHING`, org, version)
 	batch.Queue(`SELECT c.request_key FROM journal_request_claims c
- JOIN record_versions v ON (v.organization,v.record_id)=(c.organization,c.request_key)
- WHERE v.organization=$1 AND v.id=$2 AND c.family='record' AND `+parallelJournalSQL+`
- FOR UPDATE OF c`, org, version)
-	batch.Queue(`SELECT r.id FROM records r JOIN record_versions v ON (v.organization,v.record_id)=(r.organization,r.id)
- WHERE v.organization=$1 AND v.id=$2 AND `+parallelJournalSQL+` FOR UPDATE OF r`, org, version)
+ WHERE c.family='record' AND (c.organization,c.request_key)=(`+publicationRecordSQL+`)
+ AND `+parallelJournalSQL+` FOR UPDATE OF c`, org, version)
+	batch.Queue(`SELECT r.id FROM (`+publicationRecordSQL+`) v
+ CROSS JOIN LATERAL (
+  SELECT id FROM records WHERE organization=v.organization
+   AND id=ANY(ARRAY[v.record_id]) ORDER BY id FOR UPDATE
+ ) r WHERE `+parallelJournalSQL, org, version)
 	return batch
 }
 

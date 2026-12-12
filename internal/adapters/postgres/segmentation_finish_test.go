@@ -62,6 +62,52 @@ func TestSaveSegmentationLeavesVersionFreeWhileWaitingForRecord(t *testing.T) {
 	}
 }
 
+// Statements and round trips stay constant even if a lock joins every
+// Record to every Version. Measure real work before the first ANALYZE.
+func TestVersionPublicationLocksBoundWorkBeforeAnalyze(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	pool := MigratedAdapterPool(t, ctx)
+	seedSegmentWriteVersion(t, ctx, pool, "org", "corpus", "target", "version")
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	// Keep the population uncommitted so auto-analyze cannot race the probe.
+	if _, err := tx.Exec(ctx, `INSERT INTO change_journal_publication(singleton,parallel) VALUES(true,true)
+ ON CONFLICT(singleton) DO UPDATE SET parallel=true;
+INSERT INTO records(organization,id,corpus_id,namespace,record_key)
+ SELECT 'org','r-'||md5(n::text),'corpus','docs','key-'||n FROM generate_series(1,256) n;
+INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,text_blob_id,manifest_blob_id,provenance,materialized_at)
+ SELECT 'org','v-'||md5(n::text),'r-'||md5(n::text),'text',md5(n::text),1,'','blob-text','blob-manifest','{}',now()
+ FROM generate_series(1,256) n;
+INSERT INTO journal_request_claims(organization,family,request_key)
+ SELECT organization,'record',id FROM records WHERE organization='org' AND namespace='docs'`); err != nil {
+		t.Fatal(err)
+	}
+
+	var blocks int
+	for _, q := range versionPublicationBatch("org", "version").QueuedQueries {
+		var plan []byte
+		if err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) "+q.SQL, q.Arguments...).Scan(&plan); err != nil {
+			t.Fatal(err)
+		}
+		blocks += queueWorkBlocks(t, plan)
+	}
+	var key string
+	if err := tx.QueryRow(ctx, `SELECT request_key FROM journal_request_claims
+ WHERE organization='org' AND family='record' AND request_key='target'`).Scan(&key); err != nil {
+		t.Fatalf("missing publication claim for target: %v", err)
+	}
+	t.Logf("single Version publication locks touched %d shared buffers", blocks)
+	// Allow a scan of all 256 rows, but never one scan per row.
+	if blocks > 2048 {
+		t.Fatalf("single Version publication locks touched %d buffers, want at most 2048", blocks)
+	}
+}
+
 func TestSaveSegmentationPurgeFailureRollsBackProgress(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
