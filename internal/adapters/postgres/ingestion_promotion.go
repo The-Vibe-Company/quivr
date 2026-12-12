@@ -270,20 +270,23 @@ func updatePinnedVersion(ctx context.Context, pool *pgxpool.Pool, org, id, updat
 	batch := &pgx.Batch{}
 	batch.Queue("begin")
 	queueProgressVersionLocks(batch, org, id)
+	// The preceding lock statement pinned this mode until COMMIT.
+	const result = ` RETURNING record_id, ` + parallelJournalSQL + ` AS parallel`
 	args := []any{org, id, state, detail}
 	pin, pinned := plugins.WorkOf(ctx)
 	pinned = pinned && pin.Kind == plugins.WorkIngestion
 	if pinned {
 		args = append(args, pin.Plan)
 		update = `WITH owner(serves) AS MATERIALIZED (` + pinnedOwnerServesQuery("$5") + `),
- updated AS (` + update + ` AND (SELECT serves FROM owner) RETURNING record_id)
- SELECT updated.record_id FROM owner LEFT JOIN updated ON true`
+ updated AS (` + update + ` AND (SELECT serves FROM owner)` + result + `)
+ SELECT updated.record_id,COALESCE(updated.parallel,false) FROM owner LEFT JOIN updated ON true`
 	} else {
-		update += " RETURNING record_id"
+		update += result
 	}
 	var record *string
+	var parallel bool
 	batch.Queue(update, args...).QueryRow(func(row pgx.Row) error {
-		err := row.Scan(&record)
+		err := row.Scan(&record, &parallel)
 		if !pinned && err == pgx.ErrNoRows {
 			return nil
 		}
@@ -297,10 +300,16 @@ func updatePinnedVersion(ctx context.Context, pool *pgxpool.Pool, org, id, updat
 	// snapshot of the same transaction. No change means no observation work.
 	finish := &pgx.Batch{}
 	if record != nil {
-		if group := journalGroupOf(ctx); group != nil && group.organization != org {
+		group := journalGroupOf(ctx)
+		if group != nil && group.organization != org {
 			return content.ErrInvalid
 		}
-		observeRecordInBatch(ctx, finish, org, *record)
+		if parallel && group == nil {
+			// The reconciler applies the aggregates from this durable revision.
+			queueRecordCanonicalObservations(finish, []string{org}, []string{*record}, false)
+		} else {
+			observeRecordInBatch(ctx, finish, org, *record)
+		}
 	}
 	finish.Queue("commit").Exec(func(tag pgconn.CommandTag) error {
 		if tag.String() != "COMMIT" {
