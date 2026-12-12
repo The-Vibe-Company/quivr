@@ -3583,8 +3583,10 @@ test("previews share one engine read, stay revalidated, bounded and scoped, and 
 // Thumbnails (OpenBoard #34017): concurrent requests for one immutable
 // thumbnail share a single engine read, the shared flight keeps the exact
 // head the engine answered, and a caller that leaves only stops its own wait.
-test("concurrent thumbnails share one engine read and a caller leaving keeps the others whole", async (t) => {
+test("concurrent thumbnails share one engine read and release a stream when its last caller leaves", async (t) => {
   const thumbBytes = SAMPLE_JPEG;
+  const oversized = Buffer.alloc((2 << 20) + 1, 0x42);
+  let streaming;
   let contentReads = 0;
   let hold;
   const validators = [];
@@ -3596,6 +3598,8 @@ test("concurrent thumbnails share one engine read and a caller leaving keeps the
     };
     if (req.method === "GET" && url.pathname === "/v0/corpora")
       return json(200, { items: [{ corpus_id: "demo", name: "Espace démo" }] });
+    if (req.method === "POST" && url.pathname === "/v0/corpora")
+      return json(201, { corpus_id: "demo", name: "Espace démo" });
     if (req.method === "GET" && url.pathname === "/v0/corpora/demo")
       return json(200, { corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } });
     if (req.method === "GET" && url.pathname === "/v0/records/rec_thumb")
@@ -3608,6 +3612,12 @@ test("concurrent thumbnails share one engine read and a caller leaving keeps the
       validators.push(req.headers["if-none-match"]);
       if (hold) await hold;
       const etag = '"thumb-shared"';
+      if (content[3] === "chunked") {
+        streaming = res;
+        res.writeHead(200, { "Content-Type": "image/jpeg", ETag: etag });
+        res.write(oversized);
+        return;
+      }
       if (req.headers["if-none-match"] === etag) {
         res.writeHead(304, { ETag: etag });
         return res.end();
@@ -3627,7 +3637,8 @@ test("concurrent thumbnails share one engine read and a caller leaving keeps the
     core.closeAllConnections();
     core.close();
   });
-  const base = await startDemo(t, core.address().port);
+  // Observe the facade's upstream disconnect directly, without the test relay.
+  const { base } = await spawnDemo(t, core.address().port);
   const thumbURL = `${base}/demo/explore/records/rec_thumb/versions/v_1/parts/image/content?variant=thumbnail`;
   const expectedCsp =
     "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -3687,6 +3698,20 @@ test("concurrent thumbnails share one engine read and a caller leaving keeps the
   assert.equal(stayed.status, 200);
   assert.deepEqual(Buffer.from(await stayed.arrayBuffer()), thumbBytes);
   assert.equal(contentReads, abortBefore + 1, "the leaving caller did not abort or duplicate the shared read");
+
+  // The engine has crossed the byte cap without declaring a length. It
+  // sends nothing else, so only a downstream cancellation can free it.
+  const large = await fetch(thumbURL.replace("/image/", "/chunked/"));
+  const reader = large.body.getReader();
+  let received = 0;
+  while (received < oversized.length) {
+    const chunk = await reader.read();
+    assert.ok(!chunk.done, "the part is still streaming");
+    received += chunk.value.length;
+  }
+  const closed = once(streaming, "close", { signal: AbortSignal.timeout(2000) });
+  await reader.cancel();
+  await assert.doesNotReject(closed, "the abandoned thumbnail must release the engine connection");
 });
 
 // Connector kinds (OpenBoard #34017): a short stale-while-revalidate cache

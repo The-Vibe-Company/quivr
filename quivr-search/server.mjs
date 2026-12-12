@@ -2088,6 +2088,7 @@ async function handle(req, res) {
             upstreamRes = shared.response;
           }
         }
+        const direct = !upstreamRes;
         upstreamRes ??= await upstreamStream(upstreamPath, {
           ifNoneMatch: cached?.upstreamTag ?? ifNoneMatch,
           range,
@@ -2164,7 +2165,10 @@ async function handle(req, res) {
           res.end();
           return;
         }
-        if (!partial && cacheKey && etag && SAFE_INLINE_IMAGES.has(contentType) &&
+        // A claimed stream already exceeded or bypassed the cache. Reading
+        // it through a second buffer can strand a cancelled reader waiting
+        // for the next chunk. Only a separate engine read can still fit.
+        if (direct && !partial && cacheKey && etag && SAFE_INLINE_IMAGES.has(contentType) &&
             (!length || Number(length) <= MAX_THUMBNAIL_BYTES)) {
           let size = 0;
           const chunks = [];
