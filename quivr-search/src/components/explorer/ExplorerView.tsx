@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Camera, ChartBar, Image as ImageIcon, MagnifyingGlass, UploadSimple, Waveform, X } from "@phosphor-icons/react";
 import {
   COMMON_TYPES,
@@ -41,6 +41,7 @@ import { IMAGE_ACCEPT, useVisualQuery, type VisualQuery } from "../images/useVis
 import { FacetColumn, FIRST } from "./Facets";
 import { Preview } from "./Preview";
 import { ResultPage } from "./ResultPage";
+import { useExplorerNavigation } from "./useExplorerNavigation";
 import { useExplorerResults } from "./useExplorerResults";
 import { useFacetCounts, useNow } from "./useFacetCounts";
 import { byDate, dateOf } from "./wireDays";
@@ -62,8 +63,6 @@ const AudioResults = lazy(() => import("../audio/AudioResults").then((m) => ({ d
 const AudioPlayer = lazy(() => import("../audio/AudioPlayer").then((m) => ({ default: m.AudioPlayer })));
 const UploadAudio = lazy(() => import("../UploadAudio").then((m) => ({ default: m.UploadAudio })));
 
-// Below this width the page is one column and a row opens its document.
-const NARROW = "(max-width: 1099px)";
 const SEARCH_DELAY_MS = 180;
 const PhotoGrid = memo(ImageGrid);
 
@@ -99,13 +98,6 @@ const asImage = (item: ExploreItem): ImageItem | null =>
         ...(item.modality ? { modality: item.modality } : {}),
       }
     : null;
-
-const narrowQuery = () => window.matchMedia(NARROW);
-const subscribeNarrow = (change: () => void) => {
-  const query = narrowQuery();
-  query.addEventListener("change", change);
-  return () => query.removeEventListener("change", change);
-};
 
 /**
  * The Explorer (THE-1171, THE-1204), the tab after the Fil: every corpus
@@ -174,12 +166,8 @@ export function ExplorerView({
   const [importingAudio, setImportingAudio] = useState(false);
   // The recording open in the player, and where it starts.
   const [listening, setListening] = useState<{ item: ExploreItem; startMs: number } | null>(null);
-  const narrow = useSyncExternalStore(subscribeNarrow, () => narrowQuery().matches);
-  const [listOpened, setListOpened] = useState(!record);
-  const listActive = listOpened || !record;
-  useEffect(() => {
-    if (!record) setListOpened(true);
-  }, [record]);
+  const navigation = useExplorerNavigation(record, onRecord);
+  const { narrow, listActive, listBox, scroller, openRecord, closeRecord } = navigation;
   // A search by image replaces the search by words.
   const dropText = useCallback(() => {
     setSearchReset((n) => n + 1);
@@ -276,68 +264,11 @@ export function ExplorerView({
   ));
   // Track rows explicitly clicked during the current list so deep rerank keeps the user's pick.
   const pickedRow = useRef<{ key: string; id: string } | null>(null);
-  // The list's own scroll, on a desktop.
-  const scroller = useRef<HTMLDivElement>(null);
-  const listBox = useRef<HTMLElement>(null);
-  const listPosition = useRef<{ window: number; list: number; focused: HTMLElement | null }>(null);
-  // Pixel-locks the visible row when progressive SSE deep reranking updates a scrolled list.
-  const scrollAnchor = useRef<{ recordId: string; offsetTop: number } | null>(null);
-  const openRecord = useCallback((id: string) => {
-    listPosition.current = {
-      window: window.scrollY,
-      list: (scroller.current || listBox.current)?.scrollTop || 0,
-      focused: document.activeElement instanceof HTMLElement ? document.activeElement : null,
-    };
-    onRecord(id);
-  }, [onRecord]);
-  const closeRecord = useCallback(() => onRecord(null), [onRecord]);
   const playAudio = useCallback((item: ExploreItem, startMs: number) => setListening({ item, startMs }), []);
-  useLayoutEffect(() => {
-    if (record) {
-      window.scrollTo(0, 0);
-      return;
-    }
-    const old = listPosition.current;
-    if (!old) return;
-    listPosition.current = null;
-    (scroller.current || listBox.current)?.scrollTo({ top: old.list });
-    window.scrollTo(0, old.window);
-    old.focused?.focus({ preventScroll: true });
-  }, [record]);
   // Filters restored from the address wait for the fields' types, unless
   // the corpora could not be read.
   const typed = (corporaRead || !Object.keys(state.selection).length) && reading.length > 0;
   const near = useRef(false);
-  const captureScrollAnchor = () => {
-    const container = scroller.current;
-    if (!container || container.scrollTop <= 0) {
-      scrollAnchor.current = null;
-      return;
-    }
-    const containerRect = container.getBoundingClientRect();
-    const selectedRow = container.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
-    if (selectedRow) {
-      const rect = selectedRow.getBoundingClientRect();
-      if (rect.bottom > containerRect.top && rect.top < containerRect.bottom) {
-        const recordId = selectedRow.dataset.record;
-        if (recordId) {
-          scrollAnchor.current = { recordId, offsetTop: rect.top - containerRect.top };
-          return;
-        }
-      }
-    }
-    const stickyTop = containerRect.top + 30;
-    for (const row of container.querySelectorAll<HTMLElement>('[role="option"][data-record]')) {
-      const rect = row.getBoundingClientRect();
-      if (rect.bottom > stickyTop) {
-        const recordId = row.dataset.record;
-        if (recordId) scrollAnchor.current = { recordId, offsetTop: rect.top - containerRect.top };
-        return;
-      }
-    }
-    scrollAnchor.current = null;
-  };
-
   const blobId = visual?.blobId ?? null;
   const waitingForProfile = !!(state.q && state.profile && !profiles);
   const results = useExplorerResults({
@@ -348,14 +279,9 @@ export function ExplorerView({
       near.current = false;
       setViewer(null);
     },
-    onResetScroll() {
-      scrollAnchor.current = null;
-      (gallery || audioMode ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
-      if (!visual && listBox.current && listBox.current.getBoundingClientRect().top < 0)
-        listBox.current.scrollIntoView({ block: "start" });
-    },
+    onResetScroll: () => navigation.resetScroll(!visual),
     onRerank(next) {
-      captureScrollAnchor();
+      navigation.captureAnchor();
       const selected = state.selected;
       if (!selected || next.items.some((item) => item.record_id === selected)) return;
       pickedRow.current = null;
@@ -416,8 +342,7 @@ export function ExplorerView({
   // coming near loads: rows a page puts back above the reader (by date)
   // leave the end in sight, and must not chain page after page unasked.
   const sentinel = useRef<HTMLDivElement>(null);
-  const loadNext = useRef(loadMore);
-  loadNext.current = loadMore;
+  const loadNext = useEffectEvent(loadMore);
   const hasMore = !record && pageCurrent && !!nextCursor && more === "idle" && status === "ready" && !visual;
   useEffect(() => {
     const target = sentinel.current;
@@ -425,7 +350,7 @@ export function ExplorerView({
     const observer = new IntersectionObserver(
       (entries) => {
         const now = entries.some((e) => e.isIntersecting);
-        if (now && !near.current) loadNext.current();
+        if (now && !near.current) loadNext();
         near.current = now;
       },
       // On a narrow screen the page scrolls; on desktop the list or gallery scrolls itself.
@@ -521,17 +446,7 @@ export function ExplorerView({
     () => (byDay ? byDate(pageItems || EMPTY_ITEMS) : pageItems || EMPTY_ITEMS),
     [pageItems, byDay],
   );
-  useLayoutEffect(() => {
-    const anchor = scrollAnchor.current;
-    const container = scroller.current;
-    if (!anchor || !container) return;
-    scrollAnchor.current = null;
-    const target = container.querySelector<HTMLElement>(`[role="option"][data-record="${CSS.escape(anchor.recordId)}"]`);
-    if (!target) return;
-    const zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-    const delta = target.getBoundingClientRect().top - container.getBoundingClientRect().top - anchor.offsetTop;
-    if (Math.abs(delta) >= 1) container.scrollTop += delta / zoom;
-  }, [items]);
+  useLayoutEffect(navigation.restoreAnchor, [items, navigation.restoreAnchor]);
   const first = byDay ? lead?.byDate : lead?.byRank;
   const userPickedHere = !!state.selected && pickedRow.current?.key === listKey && pickedRow.current.id === state.selected;
   const previewed = parallel && !userPickedHere && !items.some((item) => item.record_id === state.selected)
