@@ -207,9 +207,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx, preReads *pg
 	if afterPreReads != nil {
 		afterPreReads()
 	}
-	var lastRoutingRaw []byte
-	var lastRouting *content.IngestionRouting
-	var hasLastRouting bool
+	var routes ingestionRouteDecoder
 	var lastSpacesRaw []byte
 	var lastSpaces []content.GenerationSpace
 	var hasLastSpaces bool
@@ -223,22 +221,12 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx, preReads *pg
 		if guard.record != e.RecordID || guard.gone || guard.quarantined || !guard.active || guard.digest == nil || *guard.digest != digest || guard.source == nil {
 			return false, nil
 		}
-		if len(guard.routing) > 0 {
-			if hasLastRouting && bytes.Equal(guard.routing, lastRoutingRaw) {
-				g.IngestionRouting = lastRouting
-			} else {
-				parsed, err := decodeIngestionRouting(guard.routing, nil)
-				if err != nil {
-					return false, err
-				}
-				lastRoutingRaw = guard.routing
-				lastRouting = parsed
-				hasLastRouting = true
-				g.IngestionRouting = parsed
-			}
+		route, err := routes.decode(guard.routing, g.IngestionRouting)
+		if err != nil {
+			return false, err
 		}
 		owner := content.PluginOfRecipe(seg.Recipe)
-		if routedToAnotherPlugin(g.IngestionRouting, *guard.source, owner) {
+		if routedToAnotherPlugin(route, *guard.source, owner) {
 			return false, nil
 		}
 		if guard.recipe != "" && content.PluginOfRecipe(guard.recipe) == owner && guard.recipe != seg.Recipe {
@@ -252,7 +240,6 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx, preReads *pg
 			if hasLastSpaces && bytes.Equal(guard.spaces, lastSpacesRaw) {
 				current.Spaces = lastSpaces
 			} else {
-				var err error
 				if current.Spaces, err = scanSpaces(guard.spaces); err != nil {
 					return false, err
 				}

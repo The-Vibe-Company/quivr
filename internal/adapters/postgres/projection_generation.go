@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -184,6 +185,29 @@ func decodeIngestionRouting(raw []byte, pinned *content.IngestionRouting) (*cont
 		return nil, err
 	}
 	return current, nil
+}
+
+// A batch or a two-phase publication often reads the same stored route
+// repeatedly. The guard rows own their bytes. Never reuse a previous
+// member's pinned route when the current generation has no stored route.
+type ingestionRouteDecoder struct {
+	raw   []byte
+	route *content.IngestionRouting
+}
+
+func (d *ingestionRouteDecoder) decode(raw []byte, pinned *content.IngestionRouting) (*content.IngestionRouting, error) {
+	if len(raw) == 0 {
+		return pinned, nil
+	}
+	if bytes.Equal(raw, d.raw) {
+		return d.route, nil
+	}
+	route, err := decodeIngestionRouting(raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	d.raw, d.route = raw, route
+	return route, nil
 }
 
 func routedToAnotherPlugin(route *content.IngestionRouting, mediaType, plugin string) bool {
