@@ -81,9 +81,13 @@ func (g *passageChoices) addRows(rows []itemRow) {
 }
 
 func (g *passageChoices) selectBest(query []passageTerms) {
+	if len(g.ambiguous) == 0 {
+		return
+	}
+	scorer := newPassageScorer(query)
 	for key, group := range g.ambiguous {
 		if len(group) > 0 {
-			g.rows[g.index[key]] = pickBestPassage(group, query)
+			g.rows[g.index[key]] = scorer.pick(group)
 		}
 	}
 	clear(g.ambiguous)
