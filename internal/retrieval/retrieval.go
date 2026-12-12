@@ -477,11 +477,15 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 	if len(personGenerations) > 0 {
 		// A previous writer may have committed catalog metadata while the
 		// external index was ranking. Refuse results if coverage changed.
+		start := time.Now()
 		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
 		err = s.checkPersons(check, scope.Organization, personGenerations, routes)
 		stop()
+		if u := out.Usage; u != nil {
+			u.finishCheck(start, &u.Phases.Coverage)
+		}
 		if err != nil {
-			return Result{}, err
+			return Result{Usage: out.Usage}, err
 		}
 	}
 	return s.finalizeHits(parentCtx, scope, q, chain.visibleCandidates, out)

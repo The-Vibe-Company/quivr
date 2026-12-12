@@ -68,6 +68,15 @@ type Usage struct {
 	Profiles []ProfileUsage
 }
 
+// Final checks happen after the ranker's usage snapshot. Include their
+// time even when a check fails and no results can be delivered.
+func (u *Usage) finishCheck(start time.Time, phase *time.Duration) {
+	elapsed := time.Since(start)
+	*phase += elapsed
+	u.Elapsed += elapsed
+	u.OverObjective = u.Elapsed > u.Objective
+}
+
 // ProfileUsage reports this plugin's own paid calls, without double counting dependencies.
 type ProfileUsage struct {
 	Profile, PluginVersion string

@@ -33,12 +33,12 @@ func (p namedProfileMap) Resolve(name string) (retrieval.Ranker, string, bool) {
 
 type rerankAccess struct {
 	fakeBaseline
-	allow func() bool
+	check func() (bool, error)
 }
 
 func (a rerankAccess) RecheckHydration(_ context.Context, _ corpus.Scope, candidates []content.Candidate) (map[int]bool, error) {
-	if !a.allow() {
-		return nil, nil
+	if ok, err := a.check(); !ok || err != nil {
+		return nil, err
 	}
 	allowed := make(map[int]bool, len(candidates))
 	for i := range candidates {
@@ -226,6 +226,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 		interrupt
 		expire
 		deny
+		unavailable
 	)
 	for _, tc := range []struct {
 		name                   string
@@ -240,6 +241,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 		{name: "denied", outer: deny},
 		{name: "denied inner", inner: deny},
 		{name: "revoked at delivery", outer: delay, delivery: deny, fallback: true},
+		{name: "unavailable at delivery", outer: delay, delivery: unavailable, err: retrieval.ErrUnavailable},
 	} {
 		t.Run("access check "+tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -252,7 +254,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 				// The uncached blob read, both plugin transcripts and the
 				// final reply each ask the store to check access.
 				checks := []accessCheck{allow, tc.inner, tc.outer, tc.delivery}
-				s.Hydrator.Baseline = rerankAccess{allow: func() bool {
+				s.Hydrator.Baseline = rerankAccess{check: func() (bool, error) {
 					check := checks[0]
 					if len(checks) > 1 {
 						checks = checks[1:]
@@ -264,8 +266,11 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 						<-ctx.Done()
 					case delay:
 						time.Sleep(300 * time.Millisecond)
+					case unavailable:
+						time.Sleep(50 * time.Millisecond)
+						return false, errors.New("visibility lookup failed")
 					}
-					return check != deny
+					return check != deny, nil
 				}}
 				res, err := s.Search(ctx, searchScope, retrieval.Request{Query: "harbour", Mode: "lexical", CorpusIDs: []string{"corpus"}, Profile: "deep", Limit: 2})
 				if r1.Load() != 1 || r2.Load() != 0 {
@@ -276,6 +281,9 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 				}
 				if !errors.Is(err, tc.err) {
 					t.Fatalf("got %v, want %v", err, tc.err)
+				}
+				if tc.delivery == unavailable && (res.Usage.Elapsed != 350*time.Millisecond || res.Usage.Phases.Hydration != 350*time.Millisecond) {
+					t.Fatalf("want 300 ms of revalidation and the failed 50 ms delivery check, got %+v", res.Usage)
 				}
 				var hits []string
 				for _, hit := range res.Hits {

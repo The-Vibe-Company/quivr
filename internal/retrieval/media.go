@@ -223,7 +223,6 @@ func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Reque
 	if s.Thumbnails == nil {
 		return nil
 	}
-	start := time.Now()
 	var at []int
 	var candidates []content.Candidate
 	allChecked := true
@@ -283,12 +282,6 @@ func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Reque
 			}
 		}
 		result.Hits = kept
-	}
-	if result.Usage != nil {
-		elapsed := time.Since(start)
-		result.Usage.Elapsed += elapsed
-		result.Usage.Phases.Hydration += elapsed
-		result.Usage.OverObjective = result.Usage.Elapsed > result.Usage.Objective
 	}
 	return nil
 }

@@ -55,6 +55,9 @@ func (s Service) finalizeHits(ctx context.Context, scope corpus.Scope, q Request
 	if len(out.Hits) == 0 {
 		return out, nil
 	}
+	if u := out.Usage; u != nil && (len(seen) > 0 || q.IncludeMedia) {
+		defer u.finishCheck(time.Now(), &u.Phases.Hydration)
+	}
 	scope.Corpora = q.CorpusIDs
 	var checked checkedCandidates
 	if len(seen) > 0 {
@@ -63,7 +66,7 @@ func (s Service) finalizeHits(ctx context.Context, scope corpus.Scope, q Request
 		checked, err = s.recheckResult(check, scope, seen, &out)
 		stop()
 		if err != nil {
-			return Result{}, ErrUnavailable
+			return Result{Usage: out.Usage}, ErrUnavailable
 		}
 	}
 	// A revoked input clears every hit, including any pending thumbnail.
@@ -71,7 +74,7 @@ func (s Service) finalizeHits(ctx context.Context, scope corpus.Scope, q Request
 		check, stop := context.WithTimeout(ctx, 250*time.Millisecond)
 		defer stop()
 		if err := s.mintThumbnails(check, scope, q, &out, checked); err != nil {
-			return Result{}, ErrUnavailable
+			return Result{Usage: out.Usage}, ErrUnavailable
 		}
 	}
 	return out, nil
@@ -85,7 +88,6 @@ type checkedCandidates map[content.Candidate]struct{}
 // including one served by a composed profile. A revoked input invalidates the
 // whole ranking, even if the ranker left that candidate out of its final hits.
 func (s Service) recheckResult(ctx context.Context, scope corpus.Scope, seen map[content.Candidate]struct{}, result *Result) (checkedCandidates, error) {
-	start := time.Now()
 	candidates := make([]content.Candidate, 0, len(seen))
 	for c := range seen {
 		candidates = append(candidates, c)
@@ -100,12 +102,6 @@ func (s Service) recheckResult(ctx context.Context, scope corpus.Scope, seen map
 			seen = nil
 			break
 		}
-	}
-	if result.Usage != nil {
-		elapsed := time.Since(start)
-		result.Usage.Elapsed += elapsed
-		result.Usage.Phases.Hydration += elapsed
-		result.Usage.OverObjective = result.Usage.Elapsed > result.Usage.Objective
 	}
 	return seen, nil
 }

@@ -80,8 +80,12 @@ func TestPersonsSearchChecksTheWholeSelectionBeforeAndAfterRanking(t *testing.T)
 	q := retrieval.Request{Query: "harbour", Mode: "lexical", CorpusIDs: []string{"a", "b", "c"}, Metadata: []corpus.MetadataFilter{
 		{Field: corpus.PersonsField, AnyOf: []any{"example"}}, {Field: "category", AnyOf: []any{"outdoors"}},
 	}}
-	if _, err := s.Search(t.Context(), searchScope, q); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+	result, err := s.Search(t.Context(), searchScope, q)
+	if !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
 		t.Fatalf("incomplete second generation after ranking: %v", err)
+	}
+	if result.Usage == nil || result.Usage.Rounds != 2 || len(result.Hits) != 0 || len(result.ExcludedCorpora) != 0 {
+		t.Fatalf("final refusal must keep both rounds and discard the result, got %+v", result)
 	}
 	if len(routing.reads) != 2 || !slices.Equal(routing.reads[0], []string{"one", "two"}) || !slices.Equal(routing.reads[1], []string{"one", "two"}) {
 		t.Fatalf("coverage reads %v, want both included generations once per fence", routing.reads)
