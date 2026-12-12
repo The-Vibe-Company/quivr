@@ -261,7 +261,7 @@ const hydrateMediaPartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.widt
   OVER (ORDER BY lower(bp.media_type) NOT LIKE 'audio/%',bp.part_key<>c.part_key,bp.role<>'source',bp.part_key)
  END AS transcript_audio
  FROM (SELECT bp.organization,bp.version_id FROM version_blob_parts bp
-  WHERE NOT c.lead AND NOT (` + hydrateNoMediaSQL + `) AND (bp.organization,bp.version_id)>=(c.organization,c.version_id)
+  WHERE (bp.organization,bp.version_id)>=(c.organization,c.version_id)
   ORDER BY bp.organization,bp.version_id LIMIT 1) present
  CROSS JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height,bp.role FROM version_blob_parts bp
   WHERE (bp.organization,bp.version_id)>=(present.organization,present.version_id)
@@ -271,7 +271,7 @@ const hydrateMediaPartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.widt
  (lower(bp.media_type) LIKE 'audio/%')<>(c.modality='audio'),
  lower(bp.media_type) LIKE 'audio/%' AND bp.role<>'source',bp.part_key LIMIT 1`
 
-const hydrateMediaFieldsSQL = `coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,''),CASE WHEN bp.modality='audio' THEN 'audio' ELSE '' END`
+const hydrateMediaFieldsSQL = `coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(bp.thumbnail_object_key,''),CASE WHEN bp.modality='audio' THEN 'audio' ELSE '' END`
 
 // A transcript can identify a text passage as belonging to the
 // audio Part even when an image is the Version's default media.
@@ -280,6 +280,15 @@ const hydrateTranscriptAudioSQL = `CASE WHEN bp.modality='image' THEN bp.transcr
 const hydrateThumbnailSQL = `LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
  WHERE bp.modality='image' AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
  ORDER BY td.organization,td.version_id,td.part_key,td.kind,td.variant LIMIT 1) td ON (td.organization,td.version_id,td.part_key,td.kind,td.variant)=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')`
+
+// Keep the media check above the Part ranking and thumbnail lookup.
+// Inside the Part seek, it leaves both sorts and WindowAgg running for
+// text-only hits. OFFSET 0 keeps PostgreSQL from flattening this lookup.
+const hydrateMediaSQL = `LEFT JOIN LATERAL (
+ SELECT bp.*,td.object_key AS thumbnail_object_key FROM (` + hydrateMediaPartSQL + `) bp
+ ` + hydrateThumbnailSQL + `
+ WHERE NOT c.lead AND NOT (` + hydrateNoMediaSQL + `) OFFSET 0
+) bp ON true`
 
 const hydrateEmbeddingSQL = `LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256,'hex') AS id,c.embedding_space AS space_id
  FROM (SELECT k.organization_id,k.id,k.segment_id FROM storage_segments k
@@ -352,11 +361,10 @@ LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_
  WHERE c.derivation->'region' IS NULL AND mb.blob_id IS NULL AND p.blob_id IS NOT NULL AND (b.organization,b.blob_id)>=(c.organization,p.blob_id)
  ORDER BY b.organization,b.blob_id LIMIT 1) b ON (b.organization,b.blob_id)=(c.organization,p.blob_id)
 ` + hydrateEmbeddingSQL + `
-LEFT JOIN LATERAL (` + hydrateMediaPartSQL + `) bp ON true
+` + hydrateMediaSQL + `
 LEFT JOIN LATERAL (SELECT xb.organization,xb.blob_id,xb.object_key,xb.sha256,xb.byte_length FROM content_blobs xb
  WHERE ` + hydrateExtensionsSQL + ` AND (xb.organization,xb.blob_id)>=(c.organization,c.extensions_blob_id)
- ORDER BY xb.organization,xb.blob_id LIMIT 1) xb ON (xb.organization,xb.blob_id)=(c.organization,c.extensions_blob_id)
-` + hydrateThumbnailSQL
+ ORDER BY xb.organization,xb.blob_id LIMIT 1) xb ON (xb.organization,xb.blob_id)=(c.organization,c.extensions_blob_id)`
 
 // prefixed qualifies each column of a comma-separated list with prefix.
 func prefixed(prefix, columns string) string {
@@ -426,7 +434,7 @@ SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.vers
  c.simple_text,c.image_region,c.temporal,c.modality,c.transcript,
  CASE WHEN bp.part_key IS NOT NULL THEN
   jsonb_build_object('PartKey',bp.part_key,'MediaType',bp.media_type,'BlobID',bp.blob_id,'Modality',CASE WHEN bp.modality='audio' THEN 'audio' ELSE '' END,
-    'Width',coalesce(bp.width,0),'Height',coalesce(bp.height,0),'ThumbnailObjectKey',coalesce(td.object_key,''))
+    'Width',coalesce(bp.width,0),'Height',coalesce(bp.height,0),'ThumbnailObjectKey',coalesce(bp.thumbnail_object_key,''))
  END,
  ` + hydrateTranscriptAudioSQL + `,
  CASE WHEN ` + hotHydrateExtensionsSQL + ` THEN
@@ -438,8 +446,7 @@ SELECT c.n,c.corpus_id,c.namespace,c.record_key,c.accepted_at,c.record_id,c.vers
  CASE WHEN c.include_lead AND c.ordinal>0 THEN coalesce(seg.lead_text_sha256,ls.text_sha256,'') ELSE '' END,
  coalesce(il.no_lead,false)
 FROM hits c
-LEFT JOIN LATERAL (` + hydrateMediaPartSQL + `) bp ON true
-` + hydrateThumbnailSQL + `
+` + hydrateMediaSQL + `
 LEFT JOIN LATERAL (
  SELECT object_key,sha256,byte_length FROM content_blobs xb
  WHERE ` + hotHydrateExtensionsSQL + `
