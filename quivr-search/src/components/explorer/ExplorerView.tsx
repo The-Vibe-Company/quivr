@@ -858,7 +858,7 @@ export function ExplorerView({
               facetsOpen && facetColumn
             )}
             <section className="explorer-list" aria-label="Documents trouvés" ref={listBox}>
-              {sort || <span className="explorer-sort explorer-sort-fixed">Plus récentes</span>}
+              {status !== "error" && (sort || <span className="explorer-sort explorer-sort-fixed">Plus récentes</span>)}
               <div className="explorer-scroll" ref={scroller}>
                 {state.q && status === "ready" && page?.retrieval_profile?.degraded?.some((d) => d.reason === "vectors_unavailable") && (
                   <Notice tone="info" title="Recherche par sens indisponible pendant la reconstruction, résultats par mots-clés pour les corpus concernés" />

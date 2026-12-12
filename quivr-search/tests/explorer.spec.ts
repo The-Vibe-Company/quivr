@@ -1211,6 +1211,16 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     await expect(strip).toHaveCount(0);
     await expect(page).not.toHaveURL(/selected=/);
     await expect(preview(page).getByRole("heading", { level: 2 })).toHaveCount(0);
+    await expect(page.getByLabel("Trier")).toHaveCount(0);
+
+    revoked = false;
+    degradeDeep = false;
+    deepItems = [fastItems[0]];
+    await page.getByRole("button", { name: "Réessayer" }).click();
+    await expect(rows(page)).toHaveCount(1);
+    await expect(strip.locator(".photo-card")).toHaveCount(1);
+    await expect(page.getByLabel("Trier")).toHaveValue("relevance");
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText(fastItems[0].title);
   } finally {
     releaseDeep();
     streamServer.closeAllConnections();
