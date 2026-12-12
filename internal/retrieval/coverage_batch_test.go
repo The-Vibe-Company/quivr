@@ -421,8 +421,23 @@ func TestResolveCoverageBatchSingleflightCoalescesAndIsolatesCancellation(t *tes
 		t.Fatalf("shared batch canceled while sibling waiter on c2 still active: %v", err)
 	}
 
+	// No reader remains for c1. A new search can refresh it while the old
+	// batch is still serving c2. Both reads have the same cache timestamp.
+	fresh := &batchCountingRegistry{
+		gens:   gens,
+		spaces: map[string][]content.SpaceCoverage{"c1": {{ID: "space@1", Segments: 99}}},
+	}
+	readC1 := func() {
+		t.Helper()
+		spaces, _, err := cache.spaces(t.Context(), fresh, "org", Route{CorpusID: "c1", Generation: gens["c1"]})
+		if err != nil || len(spaces) != 1 || spaces[0].Segments != 99 || fresh.singleCalls != 1 {
+			t.Errorf("c1: want updated coverage of 99 from one read, got %+v after %d reads, err=%v", spaces, fresh.singleCalls, err)
+		}
+	}
+	readC1()
 	close(reg.batchRelease)
 	gotB := <-resBCh
+	readC1()
 	if gotB.err != nil || len(gotB.covered) != 2 || gotB.covered[0].spaces[0].ID != "c2" || gotB.covered[1].spaces[0].ID != "c4" {
 		t.Fatalf("Request B failed: %+v", gotB)
 	}

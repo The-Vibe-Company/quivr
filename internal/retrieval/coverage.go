@@ -441,9 +441,12 @@ func (c *CoverageCache) load(ctx context.Context, call *coverageCall, registry S
 
 func (c *CoverageCache) finishLocked(key coverageCacheKey, call *coverageCall, expires time.Time) {
 	call.finished = true
-	if c.inflight[key] == call {
-		delete(c.inflight, key)
+	if c.inflight[key] != call {
+		// Its last waiter left. A sibling may have kept the batch alive
+		// while a newer read populated this key.
+		return
 	}
+	delete(c.inflight, key)
 	if call.cacheable {
 		c.storeLocked(key, call.spaces, call.total, expires)
 	}
