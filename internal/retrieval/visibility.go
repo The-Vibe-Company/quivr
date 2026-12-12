@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -76,6 +77,13 @@ func (s Service) finalizeHits(ctx context.Context, scope corpus.Scope, q Request
 		if err := s.mintThumbnails(check, scope, q, &out, checked); err != nil {
 			return Result{Usage: out.Usage}, ErrUnavailable
 		}
+	}
+	// Hydration packs source excerpts for the whole candidate wave together.
+	// Detach only the returned descriptors so a hit cannot keep discarded
+	// candidates' text alive. The excerpt strings themselves are immutable.
+	for i := range out.Hits {
+		segment := &out.Hits[i].Segment
+		segment.SourceExcerpts = slices.Clone(segment.SourceExcerpts)
 	}
 	return out, nil
 }
