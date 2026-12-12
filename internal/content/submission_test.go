@@ -31,25 +31,29 @@ func (s batchSubmissionStore) Accept(ctx context.Context, _ corpus.Scope, c cont
 
 func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		count       int
-		enforced    bool
-		blobs       bool
-		repeated    bool
-		conflict    string
-		misses      [][]bool
-		batchError  error
-		wantBatches []int
-		wantSingles []int
+		name         string
+		count        int
+		enforced     bool
+		blobs        bool
+		repeatSource int
+		repeatKey    int
+		conflict     string
+		misses       [][]bool
+		batchError   error
+		wantBatches  []int
+		wantSingles  []int
 	}{
 		{name: "bounded independent transactions", count: 27, wantBatches: []int{25, 2}},
 		{name: "verified text expands beyond one write", count: 7, blobs: true, wantBatches: []int{5, 2}},
+		{name: "verified text flush preserves earlier sources and keys", count: 10, blobs: true,
+			repeatSource: 5, repeatKey: 8, conflict: "request-8",
+			wantBatches: []int{5, 2}, wantSingles: []int{5, 8, 9}},
 		{name: "concurrent winner invalidates candidates", count: 5, conflict: "request-1",
 			misses:      [][]bool{{true, false, true, true, true}, {false, true, true}},
 			wantBatches: []int{5, 3}, wantSingles: []int{0, 1, 2, 3, 4}},
 		{name: "batch error stays isolated", count: 3, conflict: "request-1", batchError: errors.New("batch write failed"),
 			wantBatches: []int{3}, wantSingles: []int{0, 1, 2}},
-		{name: "repeated source and key keep independent neighbors batched", count: 8, repeated: true, conflict: "request-5",
+		{name: "repeated source and key keep independent neighbors batched", count: 8, repeatSource: 2, repeatKey: 5, conflict: "request-5",
 			wantBatches: []int{2, 2, 2}, wantSingles: []int{2, 5}},
 		{name: "enforced visibility uses individual acceptance", count: 2, enforced: true, wantSingles: []int{0, 1}},
 	} {
@@ -63,9 +67,11 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 					Content: content.Text{Kind: "text", Text: "text"}, Position: "0004",
 				}
 			}
-			if tc.repeated {
-				commands[2].Source = commands[0].Source
-				commands[5].Key = commands[1].Key
+			if tc.repeatSource > 0 {
+				commands[tc.repeatSource].Source = commands[0].Source
+			}
+			if tc.repeatKey > 0 {
+				commands[tc.repeatKey].Key = commands[1].Key
 			}
 			var batches []int
 			var individual, received []string
@@ -100,7 +106,7 @@ func TestAcceptBatchFirstRevisionRouting(t *testing.T) {
 			}
 			service := content.Service{Submissions: store, Received: func(_, namespace string) { received = append(received, namespace) }}
 			if tc.blobs {
-				// Seven small references expand to 14 MiB after verification.
+				// Five verified references fill one 10 MiB transaction.
 				data := bytes.Repeat([]byte("x"), 2<<20)
 				ref := blobCommand().Content
 				service.Blobs = stubBlobs{data: data}

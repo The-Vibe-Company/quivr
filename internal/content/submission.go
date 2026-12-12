@@ -116,27 +116,38 @@ type preparedBatch struct {
 	commands []Command
 	entries  []preparedEntry
 	results  []AcceptanceResult
+
+	// A byte-limit flush releases the text, but a later correction or
+	// replay still depends on the earlier write in this group.
+	keys    map[string]bool
+	sources map[Source]bool
 }
 
 // A repeat needs the result of its predecessor. Flush the pending run before
 // resolving it and keep later independent commands eligible for batching.
 func (b *preparedBatch) accept(ctx context.Context) {
-	if b.store == nil || len(b.commands) < 2 {
+	if len(b.commands) == 0 {
+		return
+	}
+	// Even a one-command flush can have a successor in the same group.
+	if b.store == nil || len(b.results) < 2 {
 		for i := range b.commands {
 			b.acceptOne(ctx, i)
 		}
 		return
 	}
-	keys := make(map[string]bool, len(b.commands))
-	sources := make(map[Source]bool, len(b.commands))
+	if b.keys == nil {
+		b.keys = make(map[string]bool, len(b.results))
+		b.sources = make(map[Source]bool, len(b.results))
+	}
 	start := 0
 	for i, c := range b.commands {
-		if keys[c.Key] || sources[c.Source] {
+		if b.keys[c.Key] || b.sources[c.Source] {
 			b.acceptRun(ctx, start, i)
 			b.acceptOne(ctx, i)
 			start = i + 1
 		}
-		keys[c.Key], sources[c.Source] = true, true
+		b.keys[c.Key], b.sources[c.Source] = true, true
 	}
 	b.acceptRun(ctx, start, len(b.commands))
 }
