@@ -15,9 +15,6 @@ func (s ProjectionStore) SaveSegmentation(ctx context.Context, org string, resul
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err = lockProcessingVersion(ctx, tx, org, result.VersionID); err != nil {
-		return err
-	}
 	if err = insertSegmentation(ctx, tx, org, result); err != nil {
 		return err
 	}
@@ -113,6 +110,11 @@ func prepareSegmentation(ctx context.Context, tx pgx.Tx, org string, result cont
 			return nil, err
 		}
 		if err := lockJournalVersion(ctx, tx, org, result.VersionID); err != nil {
+			return nil, err
+		}
+		// Parallel publishers already hold the Record when they lock its
+		// Version. Taking the Version first would invert that order.
+		if _, err := tx.Exec(ctx, lockVersionSQL, org, result.VersionID); err != nil {
 			return nil, err
 		}
 	}

@@ -4,10 +4,63 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// A publisher locks the Record before checking its Version. A segment
+// writer waiting on that Record must leave the Version free for the check.
+func TestSaveSegmentationLeavesVersionFreeWhileWaitingForRecord(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	pool := segmentWritePool(t, ctx, 3, nil)
+	const org, version = "segments", "version"
+	seedSegmentWriteVersion(t, ctx, pool, org, "corpus", "record", version)
+	if _, err := pool.Exec(ctx, `INSERT INTO change_journal_publication(singleton,parallel) VALUES(true,true)
+ ON CONFLICT(singleton) DO UPDATE SET parallel=true`); err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer publisher.Rollback(context.Background())
+	var record string
+	if err := publisher.QueryRow(ctx, `SELECT id FROM records WHERE organization=$1 AND id='record' FOR UPDATE`, org).Scan(&record); err != nil {
+		t.Fatal(err)
+	}
+	observer, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Release()
+	// Only the third connection is available to SaveSegmentation.
+	var writerPID int32
+	if err := pool.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&writerPID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- (ProjectionStore{Pool: pool}).SaveSegmentation(ctx, org, buildTestSegmentation(org, version, "recipe", 1))
+	}()
+	if err := waitForPostgresBlock(ctx, observer, writerPID, int32(publisher.Conn().PgConn().PID())); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := publisher.QueryRow(ctx, `SELECT id FROM record_versions
+ WHERE organization=$1 AND record_id=$2 AND id=$3 FOR UPDATE NOWAIT`, org, record, version).Scan(&id); err != nil {
+		t.Errorf("publisher cannot lock the version while segmentation waits for the record: %v", err)
+	}
+	if err := publisher.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestSaveSegmentationPurgeFailureRollsBackProgress(t *testing.T) {
 	t.Parallel()
