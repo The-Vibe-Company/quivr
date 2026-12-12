@@ -66,24 +66,24 @@ func (r profileRun) runDefault(parentCtx context.Context, ranker Ranker, local, 
 	return result, nil
 }
 
-func (r *profileRun) savedFallback(ctx context.Context, fallback *Result, reason string, rounds int) Result {
+func (r *profileRun) savedFallback(ctx context.Context, fallback *Result, reason string) Result {
 	out := r.result
 	slog.WarnContext(ctx, "search profile degraded to default results", "component", "search", "profile", out.Profile, "fallback_version", fallback.ProfileVersion, "reason", reason)
 	out.ProfileVersion = fallback.ProfileVersion
 	out.Hits = append([]Hit{}, fallback.Hits[:min(len(fallback.Hits), r.query.Limit)]...)
 	out.Degraded = appendDegradation(r.chain.degradations(), reason, r.routes)
-	out.Usage = r.usage(max(rounds, 1))
+	out.Usage = r.usage()
 	return out
 }
 
 // Only an unavailable ranker can yield fallback results. Query refusals,
 // invalid plugin answers and missing metadata must be returned to the caller.
-func (r *profileRun) roundFailure(ctx, parentCtx context.Context, err error, fallback *Result, rounds int) (Result, error) {
+func (r *profileRun) roundFailure(ctx, parentCtx context.Context, err error, fallback *Result) (Result, error) {
 	switch {
 	case errors.Is(err, content.ErrInvalid):
-		return r.withUsage(rounds), ErrUnsupported
+		return r.withUsage(), ErrUnsupported
 	case errors.Is(err, ErrPluginInvalid), errors.Is(err, ErrMetadataFilterUnavailable):
-		return r.withUsage(rounds), err
+		return r.withUsage(), err
 	}
 	reason := DegradationRerankerUnavailable
 	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDeadline) {
@@ -91,7 +91,7 @@ func (r *profileRun) roundFailure(ctx, parentCtx context.Context, err error, fal
 	}
 	if parentCtx.Err() == nil {
 		if fallback != nil {
-			return r.savedFallback(ctx, fallback, reason, rounds), nil
+			return r.savedFallback(ctx, fallback, reason), nil
 		}
 		if r.canFallback && len(r.ancestors) == 0 {
 			if ranker, local, ok := r.service.resolveProfile(DefaultProfile); ok {
@@ -100,5 +100,5 @@ func (r *profileRun) roundFailure(ctx, parentCtx context.Context, err error, fal
 			}
 		}
 	}
-	return r.withUsage(rounds), r.deadline(ctx, unavailable(err))
+	return r.withUsage(), r.deadline(ctx, unavailable(err))
 }

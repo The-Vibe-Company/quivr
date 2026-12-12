@@ -136,7 +136,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 	}
 
 	// A dispatched round counts even when it fails. A skipped round does not.
-	checkFallbackRounds := func(t *testing.T, usage *retrieval.Usage, deepRounds int) {
+	checkFallbackRounds := func(t *testing.T, usage *retrieval.Usage, deepRounds, answeringRounds int) {
 		t.Helper()
 		if usage == nil || len(usage.Profiles) != 2 {
 			t.Fatalf("want usage for the reranker and its fallback, got %+v", usage)
@@ -144,6 +144,9 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 		deep, base := usage.Profiles[0], usage.Profiles[1]
 		if deep.Profile != "example.rerank/deep" || deep.Rounds != deepRounds || base.Profile != "core.retrieve/default" || base.Rounds != 2 {
 			t.Fatalf("profile usage %+v, want %d reranker rounds and 2 default rounds", usage.Profiles, deepRounds)
+		}
+		if usage.Rounds != answeringRounds {
+			t.Fatalf("reported %d rounds, answering profile ran %d", usage.Rounds, answeringRounds)
 		}
 	}
 
@@ -190,7 +193,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 			if r1.Load() != 1 || r2.Load() != 0 {
 				t.Fatalf("reranker rounds r1=%d r2=%d; want 1, 0", r1.Load(), r2.Load())
 			}
-			checkFallbackRounds(t, res.Usage, 1)
+			checkFallbackRounds(t, res.Usage, 1, 1)
 			wantDegraded := []retrieval.Degradation{{Reason: retrieval.DegradationRerankerBudgetExceeded, CorpusIDs: []string{"corpus"}}}
 			if res.Profile != "deep" || res.ProfileVersion != "plugin:core.retrieve@1.0.0/default" || !reflect.DeepEqual(res.Degraded, wantDegraded) {
 				t.Fatalf("degraded metadata: profile=%q version=%q degraded=%+v", res.Profile, res.ProfileVersion, res.Degraded)
@@ -282,6 +285,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 					t.Fatalf("got hits %v, want %v", hits, tc.hits)
 				}
 				if tc.fallback {
+					checkFallbackRounds(t, res.Usage, 1, 1)
 					if len(res.Degraded) != 1 || res.Degraded[0].Reason != retrieval.DegradationRerankerBudgetExceeded {
 						t.Fatalf("expected a budget fallback, got %+v", res.Degraded)
 					}
@@ -326,7 +330,7 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 			if err != nil {
 				t.Fatalf("reranker outage deep failed: %v", err)
 			}
-			checkFallbackRounds(t, res.Usage, 2)
+			checkFallbackRounds(t, res.Usage, 2, 2)
 			if r2.Load() != 1 {
 				t.Fatalf("reranker round 2 calls=%d; want 1", r2.Load())
 			}
@@ -441,7 +445,8 @@ func TestDeepProfileDegradesToDefaultUnderBudgetAndRerankerFailure(t *testing.T)
 			if err != nil {
 				t.Fatalf("delayed round 1 fallback failed: %v", err)
 			}
-			checkFallbackRounds(t, res.Usage, 1)
+			// A fresh invocation of the default profile answered this search.
+			checkFallbackRounds(t, res.Usage, 1, 2)
 			if res.Usage.Phases.Routing >= 100*time.Millisecond {
 				t.Fatalf("Phases.Routing=%s absorbed reranker wait; want < 100ms", res.Usage.Phases.Routing)
 			}

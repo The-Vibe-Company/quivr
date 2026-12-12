@@ -102,13 +102,16 @@ func (c *searchChain) setEnforce(enforce bool) {
 	c.mu.Unlock()
 }
 
-func (c *searchChain) addProfile(spend *profileSpend) {
+// Invocations are append-only. A profile can run more than once, so its
+// position, rather than its name, identifies it in a usage snapshot.
+func (c *searchChain) addProfile(spend *profileSpend) int {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.profiles == nil {
 		c.profiles = c.profileBuf[:0]
 	}
 	c.profiles = append(c.profiles, spend)
-	c.mu.Unlock()
+	return len(c.profiles) - 1
 }
 
 func (c *searchChain) setRounds(spend *profileSpend, rounds int) {

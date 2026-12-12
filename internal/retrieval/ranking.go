@@ -23,6 +23,7 @@ type profileRun struct {
 	result      Result
 	started     time.Time
 	chain       *searchChain
+	usageIndex  int
 	ancestors   []*profileSpend
 	timing      *Phases
 	manifest    *plugins.Manifest
@@ -51,18 +52,18 @@ func (s Service) isDefaultResolved(m *plugins.Manifest, localProfile string) boo
 	return localProfile == DefaultProfile
 }
 
-func (r *profileRun) withUsage(rounds int) Result {
+func (r *profileRun) withUsage() Result {
 	out := r.result
-	out.Usage = r.usage(rounds)
+	out.Usage = r.usage()
 	out.Usage.DefaultProfile = r.service.isDefaultResolved(r.manifest, r.query.Profile)
 	return out
 }
 
-func (r *profileRun) usage(rounds int) *Usage {
+func (r *profileRun) usage() *Usage {
 	paidCalls, costCents, profiles := r.chain.snapshotUsage()
 	profile := r.manifest.Contributions.Retrieval.Profiles[r.query.Profile]
 	u := &Usage{
-		Rounds:    rounds,
+		Rounds:    profiles[r.usageIndex].Rounds,
 		Elapsed:   time.Since(r.started),
 		PaidCalls: paidCalls,
 		CostCents: costCents,
@@ -89,7 +90,7 @@ func (r *profileRun) rankProfile(ctx, parentCtx context.Context) (Result, error)
 	}
 	r.result.ProfileVersion = "plugin:" + m.ID + "@" + m.Version + "/" + name
 	spend := &profileSpend{max: profile.MaxCostCents, usage: ProfileUsage{Profile: m.ID + "/" + name, PluginVersion: m.Version}}
-	r.chain.addProfile(spend)
+	r.usageIndex = r.chain.addProfile(spend)
 
 	var text string
 	if r.query.QueryBlobID == "" {
@@ -103,7 +104,7 @@ func (r *profileRun) rankProfile(ctx, parentCtx context.Context) (Result, error)
 
 	plan, err := r.spacePlan(ctx)
 	if err != nil {
-		return r.withUsage(0), r.unserved(ctx, unavailable(err))
+		return r.withUsage(), r.unserved(ctx, unavailable(err))
 	}
 	if plan.empty && r.query.EvaluationPlugin == "" {
 		return r.result, nil
@@ -197,11 +198,11 @@ var errTranscriptDenied = errors.New("candidate transcript no longer visible")
 
 // An inner refusal must stop the enclosing plugin too. Only the outer search
 // returns an empty result, with the work already reported by all profiles.
-func (r *profileRun) deniedTranscript(rounds int) (Result, error) {
+func (r *profileRun) deniedTranscript() (Result, error) {
 	if len(r.ancestors) > 0 {
 		return Result{}, errTranscriptDenied
 	}
-	return r.withUsage(rounds), nil
+	return r.withUsage(), nil
 }
 
 // Each round may request candidates or rank candidates already served.
@@ -214,39 +215,39 @@ func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.Ret
 		if round > 1 && r.chain.hasVisibleCandidates() && sv.canStartRound(ctx) {
 			allowed, err := sv.recheckServed(ctx, r.query, session.Request().Served)
 			if err != nil {
-				return r.withUsage(round - 1), r.unserved(ctx, err)
+				return r.withUsage(), r.unserved(ctx, err)
 			}
 			if !allowed {
-				return r.deniedTranscript(round - 1)
+				return r.deniedTranscript()
 			}
 		}
 		// The visibility read can consume the remaining budget or outlive
 		// the caller. A saved ranking still passes the final visibility check.
 		if !sv.canStartRound(ctx) {
 			if sv.fallback != nil && parentCtx.Err() == nil {
-				return r.savedFallback(ctx, sv.fallback, DegradationRerankerBudgetExceeded, round), nil
+				return r.savedFallback(ctx, sv.fallback, DegradationRerankerBudgetExceeded), nil
 			}
-			return r.withUsage(round - 1), r.deadline(ctx, ErrUnavailable)
+			return r.withUsage(), r.deadline(ctx, ErrUnavailable)
 		}
 		body, err := sv.pluginRound(ctx, session, budget)
 		// A fallback still reports the failed invocation that triggered it.
 		r.chain.setRounds(spend, round)
 		if err != nil {
-			return r.roundFailure(ctx, parentCtx, err, sv.fallback, round)
+			return r.roundFailure(ctx, parentCtx, err, sv.fallback)
 		}
 		answer, issues := session.Judge(body)
 		if len(issues) > 0 {
 			slog.WarnContext(ctx, "retrieval plugin answer refused", "component", "search", "plugin", id, "round", round, "code", issues[0].Code, "path", issues[0].Path, "detail", issues[0].Message)
-			return r.withUsage(round), fmt.Errorf("%w: plugin %s: %s %s", ErrPluginInvalid, id, issues[0].Code, issues[0].Message)
+			return r.withUsage(), fmt.Errorf("%w: plugin %s: %s %s", ErrPluginInvalid, id, issues[0].Code, issues[0].Message)
 		}
 		if err := r.chain.record(sv.frames, answer.Usage); err != nil {
-			return r.withUsage(round), err
+			return r.withUsage(), err
 		}
 		if ctx.Err() != nil {
 			if sv.fallback != nil && parentCtx.Err() == nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-				return r.savedFallback(ctx, sv.fallback, DegradationRerankerBudgetExceeded, round), nil
+				return r.savedFallback(ctx, sv.fallback, DegradationRerankerBudgetExceeded), nil
 			}
-			return r.withUsage(round), r.deadline(ctx, ErrUnavailable)
+			return r.withUsage(), r.deadline(ctx, ErrUnavailable)
 		}
 		if answer.Ranking != nil {
 			return r.ranked(ctx, session, sv.hydrated, answer.Ranking), nil
@@ -254,9 +255,9 @@ func (r *profileRun) rounds(ctx, parentCtx context.Context, session *plugins.Ret
 		served, err := sv.serveRound(ctx, r.query, answer.Requests)
 		if err != nil {
 			if errors.Is(err, errTranscriptDenied) {
-				return r.deniedTranscript(round)
+				return r.deniedTranscript()
 			}
-			return r.withUsage(round), r.unserved(ctx, err)
+			return r.withUsage(), r.unserved(ctx, err)
 		}
 		session.Serve(invocationID(), answer.Requests, served)
 	}
@@ -268,7 +269,7 @@ func (r *profileRun) ranked(ctx context.Context, session *plugins.RetrievalSessi
 	for _, h := range ranking.Hits {
 		r.result.Hits = append(r.result.Hits, Hit{Hydrated: hydrated[h.SegmentID].hit(), Explanation: h.Explanation, Score: h.Score})
 	}
-	out := r.withUsage(session.Round())
+	out := r.withUsage()
 	if out.Usage.OverObjective {
 		slog.WarnContext(ctx, "search over its latency objective", append([]any{"component", "search", "plugin", r.manifest.ID, "profile", r.query.Profile, "mode", r.query.Mode,
 			"elapsed_ms", out.Usage.Elapsed.Milliseconds(), "objective_ms", out.Usage.Objective.Milliseconds()}, r.timing.attrs()...)...)
