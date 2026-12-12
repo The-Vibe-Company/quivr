@@ -1,6 +1,8 @@
 """Concurrent frontend preparation and stack startup in demo.py."""
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -12,6 +14,37 @@ import demo
 
 
 class Overlap(unittest.TestCase):
+    def test_build_cannot_make_the_stack_log_nonblocking(self):
+        # Simulate Node changing its inherited pipe flags while Compose is logging.
+        with tempfile.TemporaryDirectory() as directory:
+            npm = Path(directory) / 'npm'
+            npm.write_text(
+                f'#!{sys.executable}\n'
+                'import os, sys\n'
+                'if sys.argv[1] == "run":\n'
+                '    os.set_blocking(1, False)\n'
+                '    print("build diagnostic")\n'
+                '    sys.exit(7)\n'
+            )
+            npm.chmod(0o755)
+            probe = (
+                'import demo, subprocess, sys\n'
+                'try:\n'
+                '    demo.prepare_frontend(False)\n'
+                'except subprocess.CalledProcessError as error:\n'
+                '    sys.exit(error.returncode)\n'
+            )
+            read, write = os.pipe()
+            with os.fdopen(read) as output:
+                with os.fdopen(write, 'w') as log:
+                    result = subprocess.run(
+                        [sys.executable, '-c', probe], cwd=Path(__file__).parent, stdout=log,
+                        env={**os.environ, 'PATH': directory, 'GITHUB_ACTIONS': 'false'},
+                    )
+                    self.assertEqual(result.returncode, 7)
+                    self.assertTrue(os.get_blocking(write))
+                self.assertIn('build diagnostic', output.read())
+
     def test_frontend_preparation_overlaps_stack_up(self):
         frontend_started = threading.Event()
         stack_started = threading.Event()

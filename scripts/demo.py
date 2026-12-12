@@ -8,8 +8,11 @@ import json
 import os
 import platform
 import secrets
+import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -81,7 +84,8 @@ def chromium_installed():
             fs.accessSync(path.join(browser.directory, 'INSTALLATION_COMPLETE'));
         }
     '''
-    return subprocess.run(['node', '-e', probe], cwd=ROOT, stderr=subprocess.DEVNULL).returncode == 0
+    return subprocess.run(['node', '-e', probe], cwd=ROOT,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def stop_test_processes(tests):
@@ -111,14 +115,27 @@ def run_frontend_tests(command, env, timeout, log=None):
             raise subprocess.CalledProcessError(code, command)
 
 
+def frontend_step(runner, command):
+    # Node can mark an inherited pipe nonblocking while stack.up() writes to it.
+    # Give each step its own log and forward diagnostics even on failure.
+    with tempfile.TemporaryFile(mode='w+', errors='replace') as log:
+        try:
+            runner(command, stdout=log, stderr=subprocess.STDOUT)
+        finally:
+            log.seek(0)
+            shutil.copyfileobj(log, sys.stdout)
+            sys.stdout.flush()
+
+
 def prepare_frontend(isolated):
     if ci_dependencies_installed():
         print('Reusing quivr-search dependencies installed by CI', flush=True)
     else:
-        ci_dependencies.run_dependency(['npm', 'ci', '--prefix', 'quivr-search'])
-    run(['npm', 'run', 'build', '--prefix', 'quivr-search'])
+        frontend_step(ci_dependencies.run_dependency, ['npm', 'ci', '--prefix', 'quivr-search'])
+    frontend_step(run, ['npm', 'run', 'build', '--prefix', 'quivr-search'])
     if isolated and not chromium_installed():
-        ci_dependencies.run_dependency(['quivr-search/node_modules/.bin/playwright', 'install', 'chromium'])
+        frontend_step(ci_dependencies.run_dependency,
+                      ['quivr-search/node_modules/.bin/playwright', 'install', 'chromium'])
 
 
 def start_stack(stack, verify, described):
