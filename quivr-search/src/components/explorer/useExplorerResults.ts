@@ -36,6 +36,7 @@ interface Options extends Query {
   blobId: string | null;
   onUnauthorized: () => void;
   onStart: () => void;
+  onInvalidate: () => void;
   onResetScroll: () => void;
   onRerank: (next: ExplorePage) => void;
 }
@@ -86,7 +87,7 @@ async function readPage(
 
 /** One controller owns a result list, its optional image strip and all later pages. */
 export function useExplorerResults(options: Options) {
-  const { reading, predicates, q, modality, profile, enabled, blobId, onUnauthorized } = options;
+  const { reading, predicates, q, modality, profile, enabled, blobId, onUnauthorized, onInvalidate } = options;
   const visual = blobId !== null;
   const readable = recentExplore.signal;
   const parallel = modality === "all" && !!q && !visual;
@@ -114,13 +115,14 @@ export function useExplorerResults(options: Options) {
       reads.current?.abort();
       clearExplorerCache();
       setResults(null);
-      setStrip(null);
+      setStrip({ key: listKey });
       setMore("idle");
+      onInvalidate();
       if (e instanceof APIError && e.status === 401) return onUnauthorized();
     }
     setError(e instanceof APIError ? e.message : "Les documents ne s’affichent pas.");
     setStatus("error");
-  }, [onUnauthorized]);
+  }, [listKey, onInvalidate, onUnauthorized]);
 
   const wasVisual = useRef(visual);
   useEffect(() => {

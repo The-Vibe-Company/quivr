@@ -1191,14 +1191,25 @@ test("la recherche approfondie affiche les résultats rapides immédiatement pui
     ]);
     await expect(page.getByRole("alert")).toHaveCount(0);
 
-    // A loss of access invalidates the already painted stage, including its preview.
+    // In Tout, a rejected deep stage invalidates both panes and the explicit pick.
+    answer(["rec_wport", "rec_photo"]);
+    const profiles = page.waitForRequest("**/v0/search/profiles");
+    await page.goto("/?view=explorer&corpora=wires");
+    await profiles;
     revoked = true;
     deepPending = new Promise<void>((resolve) => { releaseDeep = resolve; });
     await search.fill("retrait");
     await expect(page.locator(".explorer-refining")).toHaveText("Affinage…");
+    const strip = page.getByRole("region", { name: "Images trouvées" });
+    await expect(strip.locator(".photo-card")).toHaveCount(1);
+    await rows(page).nth(1).click();
+    await expect(page).toHaveURL(/selected=rec_wgrain/);
+    await expect(preview(page).getByRole("heading", { level: 2 })).toHaveText(fastItems[1].title);
     releaseDeep();
     await expect(page.getByText("La liste des corpus a changé.")).toBeVisible();
     await expect(rows(page)).toHaveCount(0);
+    await expect(strip).toHaveCount(0);
+    await expect(page).not.toHaveURL(/selected=/);
     await expect(preview(page).getByRole("heading", { level: 2 })).toHaveCount(0);
   } finally {
     releaseDeep();

@@ -275,6 +275,11 @@ export function ExplorerView({
   const near = useRef(false);
   const blobId = visual?.blobId ?? null;
   const waitingForProfile = !!(state.q && state.profile && !profiles);
+  const clearPickedResult = useCallback(() => {
+    pickedRow.current = null;
+    setViewer(null);
+    setState((s) => s.selected ? { ...s, selected: null } : s);
+  }, []);
   const results = useExplorerResults({
     reading, predicates, q: state.q, modality, profile,
     enabled: listActive && typed && !waitingForProfile,
@@ -283,6 +288,7 @@ export function ExplorerView({
       near.current = false;
       setViewer(null);
     },
+    onInvalidate: clearPickedResult,
     onResetScroll: () => navigation.resetScroll(!visual),
     onRerank(next) {
       navigation.captureAnchor();
