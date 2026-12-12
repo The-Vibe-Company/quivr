@@ -59,7 +59,9 @@ func (s EmbeddingStore) BlockEnrichment(ctx context.Context, org, id string, rea
 			return err
 		}
 		defer tx.Rollback(ctx)
-		if err = lockProcessingVersion(ctx, tx, org, id); err != nil {
+		locks := &pgx.Batch{}
+		queueProgressVersionLocks(locks, org, id)
+		if err = tx.SendBatch(ctx, locks).Close(); err != nil {
 			return err
 		}
 		serves, err := pinnedOwnerServes(ctx, tx, org, id)
